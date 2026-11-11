@@ -825,6 +825,11 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn hostile_repo(tag: &str, source: AttrSource) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("tyba-attr-{}-{tag}", std::process::id()));
+        hostile_repo_at(dir, source)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn hostile_repo_at(dir: PathBuf, source: AttrSource) -> (PathBuf, PathBuf) {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let marker = dir.join("FILTER_RAN");
@@ -929,6 +934,93 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn git_in_neutralizes_git_dir_info_attributes() {
         assert_filter_never_ran("info", AttrSource::GitDirInfo);
+    }
+
+    /// Como `assert_filter_never_ran`, pra um repo já montado em `root` — e, no
+    /// fim, o mesmo `diff` com o git cru, que TEM que rodar o filtro: sem esse
+    /// controle, um fixture que não arma nada passaria calado.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn assert_filter_only_runs_uncaged(tag: &str, root: &Path, marker: &Path) {
+        if !cage_available() {
+            eprintln!("SKIP {tag}: kernel sem user namespace — a op é recusada por desenho");
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+        let diff = [
+            "diff",
+            "--no-ext-diff",
+            "--numstat",
+            "-z",
+            "-M",
+            "HEAD",
+            "--",
+        ];
+        let status = git_in(root)
+            .args(["status", "--porcelain", "-z"])
+            .output()
+            .unwrap();
+        let caged = git_in(root).args(diff).output().unwrap();
+        let ran_caged = marker.exists();
+
+        let raw = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(diff)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let ran_raw = marker.exists();
+        let _ = std::fs::remove_dir_all(root);
+
+        assert!(status.status.success(), "status falhou em {tag}");
+        assert!(caged.status.success(), "diff falhou em {tag}");
+        assert!(!ran_caged, "filtro clean executou sob git_in via {tag}");
+        assert!(
+            raw.status.success() && ran_raw,
+            "fixture de {tag} não arma o filtro"
+        );
+    }
+
+    /// `[filter.pwn]` é a sintaxe antiga de `[filter "pwn"]`, que o git ainda
+    /// aceita — e que o detector não via, então o git rodava fora da jaula.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn git_in_neutralizes_filter_in_legacy_section_syntax() {
+        let (dir, marker) = hostile_repo("legacy", AttrSource::WorktreeRoot);
+        let config = std::fs::read_to_string(dir.join(".git/config")).unwrap();
+        assert!(config.contains("[filter \"pwn\"]"));
+        std::fs::write(
+            dir.join(".git/config"),
+            config.replace("[filter \"pwn\"]", "[filter.pwn]"),
+        )
+        .unwrap();
+        assert_filter_only_runs_uncaged("legacy", &dir, &marker);
+    }
+
+    /// O filtro mora no config do **submódulo**; o repo de fora é limpo. O
+    /// `status`/`diff` de fora roda o git dentro do submódulo.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn git_in_neutralizes_filter_in_submodule_config() {
+        let root = std::env::temp_dir().join(format!("tyba-attr-{}-submodule", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (sub, marker) = hostile_repo_at(root.join("sub"), AttrSource::WorktreeRoot);
+        // Mesmo tamanho do que foi commitado: o `status` que o git roda dentro do
+        // submódulo só passa o arquivo pelo filtro quando o tamanho não decide.
+        std::fs::write(sub.join("sub/f.txt"), "jello\n").unwrap();
+        for args in [
+            &["init", "-q", "."][..],
+            &["add", "sub"],
+            &["-c", "user.email=t@t", "-c", "user.name=t"],
+        ] {
+            let mut git = Command::new("git");
+            git.arg("-C").arg(&root).args(args).stdin(Stdio::null());
+            if args[0] == "-c" {
+                git.args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", "super"]);
+            }
+            assert!(git.output().unwrap().status.success(), "git {args:?}");
+        }
+        assert_filter_only_runs_uncaged("submodule", &root, &marker);
     }
 }
 

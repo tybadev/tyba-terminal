@@ -32,48 +32,238 @@ fn push_unique(roots: &mut Vec<PathBuf>, p: PathBuf) {
 /// vira op enjaulada — caro no macOS, e quebrado no Linux onde o kernel não
 /// permite user namespace sem privilégio.
 fn cheap_git_dir(repo: &Path) -> Option<PathBuf> {
+    locate(repo).map(|(_, git_dir)| git_dir)
+}
+
+/// O `.git` de **um** diretório, sem subir: `Ok(None)` se não há, `Err` se há
+/// mas não deu pra ler ou entender — quem chama trata como fail-secure, em vez
+/// de seguir subindo e acabar olhando o config de outro repo.
+fn dot_git(dir: &Path) -> Result<Option<PathBuf>, ()> {
+    let pointer = dir.join(".git");
+    if pointer.is_dir() {
+        return Ok(Some(pointer));
+    }
+    let content = match std::fs::read(&pointer) {
+        Ok(c) => String::from_utf8(c).map_err(|_| ())?,
+        Err(_) if std::fs::symlink_metadata(&pointer).is_err() => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let rel = content
+        .lines()
+        .find_map(|l| l.strip_prefix("gitdir:"))
+        .ok_or(())?
+        .trim();
+    Ok(Some(if Path::new(rel).is_absolute() {
+        PathBuf::from(rel)
+    } else {
+        dir.join(rel)
+    }))
+}
+
+/// `(raiz do worktree, gitdir)`. Um ancestral que é ele próprio um gitdir (repo
+/// bare, ou o cwd dentro de um `.git`) faz o git usar **aquele** diretório, não
+/// o `.git` de cima — sem resposta barata, devolve `None`. O teste é mais largo
+/// que o do git de propósito: errar pra mais só custa a jaula.
+fn locate(repo: &Path) -> Option<(PathBuf, PathBuf)> {
     for dir in repo.ancestors() {
-        let pointer = dir.join(".git");
-        if pointer.is_dir() {
-            return Some(pointer);
+        if let Some(git_dir) = dot_git(dir).ok()? {
+            return Some((dir.to_path_buf(), git_dir));
         }
-        let Ok(content) = std::fs::read_to_string(&pointer) else {
-            continue;
-        };
-        let rel = content
-            .lines()
-            .find_map(|l| l.strip_prefix("gitdir:"))?
-            .trim();
-        let resolved = if Path::new(rel).is_absolute() {
-            PathBuf::from(rel)
-        } else {
-            dir.join(rel)
-        };
-        return Some(resolved);
+        if dir.join("HEAD").exists()
+            && (dir.join("objects").exists() || dir.join("commondir").exists())
+        {
+            return None;
+        }
     }
     None
 }
 
-fn config_files(repo: &Path) -> Vec<PathBuf> {
-    let Some(git_dir) = cheap_git_dir(repo) else {
-        return Vec::new();
-    };
-    let mut files = vec![git_dir.join("config"), git_dir.join("config.worktree")];
-    if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
-        let common = git_dir.join(common.trim());
-        files.push(common.join("config"));
+/// `Ok(None)` = o arquivo não existe. `Err` = existe e não deu pra ler.
+fn read_if_exists(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    files
 }
 
-fn section_name(line: &str) -> Option<String> {
-    let l = line.trim();
-    let rest = l.strip_prefix('[')?;
-    let name: String = rest
-        .chars()
-        .take_while(|c| !c.is_whitespace() && *c != ']' && *c != '"')
-        .collect();
-    Some(name.to_ascii_lowercase())
+/// Recursão máxima (submódulo dentro de submódulo, pastas em `modules/`). Além
+/// disso — ou num ciclo de symlink — a resposta é "encaixota".
+const MAX_DEPTH: usize = 8;
+
+/// O config abre uma seção `filter`, `diff`, `include` ou `includeIf`?
+///
+/// Olha **todo** `[` do arquivo, em bytes, e não "linha que começa com `[`": o
+/// parser do git aceita a sintaxe antiga `[filter.x]`, dois cabeçalhos na mesma
+/// linha (`[user][filter "x"]`), `\r` solto como espaço, BOM no começo e byte
+/// que não é UTF-8 — tudo isso escondia a seção de um leitor por linha. Um `[`
+/// dentro de valor ou comentário dá falso positivo, que só custa a jaula.
+fn defines_risky_section(config: &[u8]) -> bool {
+    config.split(|b| *b == b'[').skip(1).any(|rest| {
+        let len = rest
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
+            .count();
+        ["filter", "diff", "include", "includeif"]
+            .iter()
+            .any(|s| rest[..len].eq_ignore_ascii_case(s.as_bytes()))
+    })
+}
+
+fn mentions(config: &[u8], word: &[u8]) -> bool {
+    config
+        .windows(word.len())
+        .any(|w| w.eq_ignore_ascii_case(word))
+}
+
+/// `core.worktree` muda onde o git procura os submódulos. Só passa o config em
+/// que **toda** menção a `worktree` é uma linha `worktree = <caminho>` simples
+/// que resolve na raiz que já conhecemos (é o que o git grava no gitdir de um
+/// submódulo); qualquer outra forma é "não sei".
+fn worktree_stays_at(config: &[u8], git_dir: &Path, root: &Path) -> bool {
+    if !mentions(config, b"worktree") {
+        return true;
+    }
+    let (Ok(text), Ok(root)) = (std::str::from_utf8(config), root.canonicalize()) else {
+        return false;
+    };
+    text.lines()
+        .filter(|l| mentions(l.as_bytes(), b"worktree"))
+        .all(|l| {
+            l.split_once('=').is_some_and(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("worktree")
+                    && !value.contains(['"', '\\', '#', ';'])
+                    && git_dir
+                        .join(value.trim())
+                        .canonicalize()
+                        .is_ok_and(|p| p == root)
+            })
+        })
+}
+
+/// Caminhos dos gitlinks (modo 160000 — submódulos) do índice, que é de onde o
+/// `status`/`diff` do git tira em quais pastas entrar. `None` = não deu pra
+/// afirmar: formato desconhecido, arquivo truncado, ou uma extensão que muda de
+/// onde as entradas vêm (`link` = split index, `sdir` = sparse index,
+/// `EOIE`/`IEOT` = offsets que o git seguiria em vez de ler em sequência).
+fn index_gitlinks(index: &Path) -> Option<Vec<Vec<u8>>> {
+    let Some(data) = read_if_exists(index).ok()? else {
+        return Some(Vec::new()); // repo recém-criado, sem índice
+    };
+    let be32 = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    };
+    let version = be32(4)?;
+    if data.get(..4)? != b"DIRC" || !(2..=4).contains(&version) {
+        return None;
+    }
+    let mut links = Vec::new();
+    let mut previous: Vec<u8> = Vec::new(); // só a v4 usa
+    let mut pos = 12;
+    for _ in 0..be32(8)? {
+        let mode = be32(pos + 24)?;
+        let flags = usize::from(u16::from_be_bytes(
+            data.get(pos + 60..pos + 62)?.try_into().ok()?,
+        ));
+        let mut at = pos + 62;
+        if flags & 0x4000 != 0 {
+            at += 2; // flags estendidas (v3+)
+        }
+        if version == 4 {
+            // v4: o caminho é o anterior menos N bytes do fim, mais um sufixo.
+            let mut byte = *data.get(at)?;
+            at += 1;
+            let mut strip = usize::from(byte & 0x7f);
+            while byte & 0x80 != 0 {
+                byte = *data.get(at)?;
+                at += 1;
+                strip = (strip.checked_add(1)?.checked_mul(128)?) + usize::from(byte & 0x7f);
+            }
+            previous.truncate(previous.len().checked_sub(strip)?);
+        }
+        let name = data.get(at..)?;
+        let name = &name[..name.iter().position(|b| *b == 0)?];
+        let len = if version == 4 {
+            previous.extend_from_slice(name);
+            previous.len()
+        } else {
+            name.len()
+        };
+        // O git confia no tamanho gravado nas flags (até 0xfff); se ele não bate
+        // com o NUL, os dois leriam caminhos diferentes.
+        if flags & 0xfff != len.min(0xfff) {
+            return None;
+        }
+        match mode & 0xf000 {
+            0x8000 | 0xa000 => {}
+            0xe000 if version == 4 => links.push(previous.clone()),
+            0xe000 => links.push(name.to_vec()),
+            _ => return None, // diretório de sparse index ou modo que não conheço
+        }
+        let end = at + name.len();
+        pos = if version == 4 {
+            end + 1
+        } else {
+            pos + ((end - pos + 8) & !7) // v2/v3: entrada alinhada em 8 bytes
+        };
+    }
+    // Extensões, até o checksum final (20 bytes). Só passam as que não mexem nas
+    // entradas.
+    while pos + 20 < data.len() {
+        if ![&b"TREE"[..], b"REUC", b"UNTR", b"FSMN"].contains(&data.get(pos..pos + 4)?) {
+            return None;
+        }
+        pos = pos.checked_add(8)?.checked_add(be32(pos + 4)? as usize)?;
+    }
+    (pos + 20 == data.len()).then_some(links)
+}
+
+/// Aqui o teste é mais **estreito** que o do git: só o que o git com certeza
+/// trata como gitdir (`HEAD` arquivo comum com `ref: refs/…` ou um hash, mais
+/// `objects/` e `refs/`).
+fn is_plain_git_dir(dir: &Path) -> bool {
+    let head = dir.join("HEAD");
+    std::fs::symlink_metadata(&head).is_ok_and(|m| m.is_file())
+        && std::fs::read(&head).is_ok_and(|h| {
+            h.starts_with(b"ref: refs/")
+                || h.get(..40)
+                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        })
+        && dir.join("objects").is_dir()
+        && dir.join("refs").is_dir()
+}
+
+/// Gitdirs de submódulo absorvidos em `<gitdir>/modules/` — inclusive nome com
+/// barra (`modules/libs/x`) e submódulo de submódulo (`modules/a/modules/b`). É
+/// o que um `checkout` com `submodule.recurse` usa, mesmo sem gitlink no índice.
+/// Dentro de um gitdir só desce em `modules/`: o resto é `objects/`, `refs/`, e
+/// o git recusa usar gitdir de submódulo que esteja dentro de outro.
+fn modules_use_content_filter(modules: &Path, depth: usize) -> bool {
+    let entries = match std::fs::read_dir(modules) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    for dir in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        for name in ["config", "config.worktree"] {
+            match read_if_exists(&dir.join(name)) {
+                Ok(None) => {}
+                Ok(Some(config)) if !defines_risky_section(&config) => {}
+                _ => return true,
+            }
+        }
+        let next = if is_plain_git_dir(&dir) {
+            dir.join("modules")
+        } else {
+            dir
+        };
+        if modules_use_content_filter(&next, depth + 1) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A RCE do #42 só arma se o repo define um filtro de conteúdo (`clean`/`smudge`/
@@ -81,27 +271,71 @@ fn section_name(line: &str) -> Option<String> {
 /// `core.fsmonitor`/`core.pager`/`diff.external` já são neutralizados por `-c` no
 /// `git_in`. Detectar por leitura de arquivo (microssegundos) evita pagar a jaula
 /// nos ~99% dos repos que não têm filtro nenhum.
+///
+/// "O repo" inclui os **submódulos**: `status`/`diff` no repo de fora rodam o git
+/// dentro de cada submódulo populado, com o config (e o filtro) dele.
 pub fn repo_uses_content_filter(repo: &Path) -> bool {
-    let files = config_files(repo);
-    if files.is_empty() {
-        return true; // não consegui resolver o gitdir → fail-secure
+    match locate(repo) {
+        Some((root, git_dir)) => worktree_uses_content_filter(&root, &git_dir, 0),
+        None => true, // não consegui resolver o gitdir → fail-secure
     }
-    for cfg in files {
-        let Ok(content) = std::fs::read_to_string(&cfg) else {
-            continue;
-        };
-        for line in content.lines() {
-            if let Some(section) = section_name(line) {
-                if matches!(
-                    section.as_str(),
-                    "filter" | "diff" | "include" | "includeif"
-                ) {
-                    return true;
-                }
+}
+
+fn worktree_uses_content_filter(root: &Path, git_dir: &Path, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    let mut git_dirs = vec![git_dir.to_path_buf()];
+    match read_if_exists(&git_dir.join("commondir")).map(|c| c.map(String::from_utf8)) {
+        Ok(None) => {}
+        Ok(Some(Ok(common))) => git_dirs.push(git_dir.join(common.trim())),
+        _ => return true,
+    }
+    let mut files = vec![git_dir.join("config.worktree")];
+    files.extend(git_dirs.iter().map(|d| d.join("config")));
+    let mut configs = Vec::new();
+    for file in &files {
+        match read_if_exists(file) {
+            Ok(None) => {}
+            // `objectFormat` (sha256) muda o layout do índice; `submodulePathConfig`
+            // deixa o config dizer onde fica o gitdir de cada submódulo. Não sigo
+            // nenhum dos dois — e ler errado é pior que a jaula.
+            Ok(Some(c))
+                if !defines_risky_section(&c)
+                    && !mentions(&c, b"objectformat")
+                    && !mentions(&c, b"submodulepathconfig") =>
+            {
+                configs.push(c)
             }
+            _ => return true,
         }
     }
-    false
+    if git_dirs
+        .iter()
+        .any(|d| modules_use_content_filter(&d.join("modules"), depth + 1))
+    {
+        return true;
+    }
+    let Some(links) = index_gitlinks(&git_dir.join("index")) else {
+        return true;
+    };
+    if links.is_empty() {
+        return false;
+    }
+    if !configs.iter().all(|c| worktree_stays_at(c, git_dir, root)) {
+        return true;
+    }
+    links.into_iter().any(|link| {
+        let Ok(link) = String::from_utf8(link) else {
+            return true;
+        };
+        let sub = root.join(link);
+        match dot_git(&sub) {
+            Ok(None) => false, // submódulo não populado: o git não entra
+            Ok(Some(sub_git_dir)) => worktree_uses_content_filter(&sub, &sub_git_dir, depth + 1),
+            Err(()) => true,
+        }
+    })
 }
 
 #[cfg_attr(
@@ -424,6 +658,313 @@ mod tests {
             repo_uses_content_filter(&repo),
             "include pode esconder filtro → fail-secure"
         );
+    }
+
+    fn repo_with_config(config: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/config"), config).unwrap();
+        (tmp, repo)
+    }
+
+    fn detects(config: &[u8]) -> bool {
+        let (_tmp, repo) = repo_with_config(config);
+        repo_uses_content_filter(&repo)
+    }
+
+    /// O git ainda aceita `[secao.sub]` como sinônimo de `[secao "sub"]`.
+    #[test]
+    fn detects_legacy_dotted_section_syntax() {
+        assert!(detects(b"[core]\n[filter.evil]\n\tclean = cat\n"));
+        assert!(detects(b"[Filter.EVIL]\n\tclean = cat\n"));
+        assert!(detects(b"[diff.evil]\n\ttextconv = cat\n"));
+        assert!(detects(b"[includeIf.x]\n\tpath = /tmp/hidden\n"));
+    }
+
+    #[test]
+    fn detects_section_whatever_the_case_and_spacing() {
+        assert!(detects(b"[FILTER \"evil\"]\n\tclean = cat\n"));
+        assert!(detects(b"[filter\t\"evil\"]\n\tclean = cat\n"));
+        assert!(detects(b" \t [filter \"evil\"] clean = cat\n"));
+        assert!(detects(b"[filter \"evil\"]\r\n\tclean = cat\r\n"));
+        assert!(detects(b"[INCLUDE]\n\tPATH = /tmp/hidden\n"));
+    }
+
+    #[test]
+    fn detects_second_header_on_the_same_line() {
+        assert!(detects(b"[user][filter \"evil\"] clean = cat\n"));
+    }
+
+    #[test]
+    fn detects_section_after_a_lone_carriage_return() {
+        assert!(detects(b"[user]\r[filter \"evil\"]\r\tclean = cat\n"));
+    }
+
+    #[test]
+    fn detects_section_after_a_byte_order_mark() {
+        assert!(detects(b"\xef\xbb\xbf[filter \"evil\"]\n\tclean = cat\n"));
+    }
+
+    /// Config que não é UTF-8 o git lê do mesmo jeito; antes a leitura falhava
+    /// aqui e o arquivo era tratado como se não existisse.
+    #[test]
+    fn detects_section_in_a_config_that_is_not_utf8() {
+        assert!(detects(b"# \xff\xfe\n[filter \"evil\"]\n\tclean = cat\n"));
+    }
+
+    #[test]
+    fn config_without_risky_section_stays_uncaged() {
+        assert!(!detects(
+            b"[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://[::1]/x.git\n\
+              \tfetch = +refs/heads/*:refs/remotes/origin/*\n[difftool]\n\tprompt = false\n\
+              [submodule \"sub\"]\n\turl = ../sub\n"
+        ));
+    }
+
+    #[test]
+    fn detects_filter_in_worktree_specific_config() {
+        let (_tmp, repo) = repo_with_config(b"[extensions]\n\tworktreeConfig = true\n");
+        std::fs::write(
+            repo.join(".git/config.worktree"),
+            "[filter.evil]\n\tclean = cat\n",
+        )
+        .unwrap();
+        assert!(repo_uses_content_filter(&repo));
+    }
+
+    /// `.git` que existe mas não dá pra entender não pode fazer o detector subir
+    /// e julgar o repo pelo config limpo do diretório de cima.
+    #[test]
+    fn unreadable_gitfile_fails_secure_instead_of_using_the_parent_repo() {
+        let (_tmp, repo) = repo_with_config(b"[core]\n");
+        let inner = repo.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join(".git"), b"gitdir: \xff\xfe\n").unwrap();
+        assert!(repo_uses_content_filter(&inner));
+    }
+
+    /// Num diretório que é ele próprio um gitdir o git usa o config **dele**, não
+    /// o do `.git` de cima.
+    #[test]
+    fn directory_that_is_itself_a_gitdir_fails_secure() {
+        let (_tmp, repo) = repo_with_config(b"[core]\n");
+        let bare = repo.join("evil");
+        std::fs::create_dir_all(bare.join("objects")).unwrap();
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(bare.join("config"), "[filter \"evil\"]\n\tclean = cat\n").unwrap();
+        assert!(repo_uses_content_filter(&bare));
+    }
+
+    const FILTER: &str = "[filter \"evil\"]\n\tclean = cat\n";
+
+    fn append(path: &Path, text: &str) {
+        let mut content = std::fs::read(path).unwrap();
+        content.extend_from_slice(text.as_bytes());
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn detects_filter_in_absorbed_submodule_config() {
+        for gitdir in ["sub", "libs/sub", "a/modules/b"] {
+            let (_tmp, repo) = repo_with_config(b"[core]\n");
+            let modules = repo.join(".git/modules");
+            let module = modules.join(gitdir);
+            for dir in [&module, &modules.join("a")] {
+                std::fs::create_dir_all(dir.join("objects")).unwrap();
+                std::fs::create_dir_all(dir.join("refs")).unwrap();
+                std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            }
+            assert!(is_plain_git_dir(&module));
+            std::fs::write(module.join("config"), "[core]\n").unwrap();
+            assert!(!repo_uses_content_filter(&repo), "{gitdir} limpo");
+            append(&module.join("config"), FILTER);
+            assert!(repo_uses_content_filter(&repo), "{gitdir} com filtro");
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?} falhou: {out:?}");
+    }
+
+    fn commit_file(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "."]);
+        std::fs::write(dir.join("f.txt"), "hello\n").unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", "base"]);
+    }
+
+    /// Repo de fora com o gitlink `sub`, cujo repo vive em `sub/.git` (não
+    /// absorvido) e é limpo.
+    fn superproject() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        commit_file(&repo.join("sub"));
+        commit_file(&repo);
+        (tmp, repo)
+    }
+
+    #[test]
+    fn clean_submodule_stays_uncaged() {
+        let (_tmp, repo) = superproject();
+        assert!(!repo_uses_content_filter(&repo));
+        assert!(!repo_uses_content_filter(&repo.join("sub")));
+    }
+
+    #[test]
+    fn detects_filter_in_submodule_with_its_own_dot_git_directory() {
+        let (_tmp, repo) = superproject();
+        append(&repo.join("sub/.git/config"), FILTER);
+        assert!(repo_uses_content_filter(&repo));
+    }
+
+    /// O formato que o `git submodule` grava: gitdir em `.git/modules/sub`,
+    /// `core.worktree` apontando de volta. Limpo, não pode custar a jaula.
+    #[test]
+    fn absorbed_submodule_is_followed_through_its_gitfile() {
+        let (_tmp, repo) = superproject();
+        let module = repo.join(".git/modules/sub");
+        std::fs::create_dir_all(repo.join(".git/modules")).unwrap();
+        std::fs::rename(repo.join("sub/.git"), &module).unwrap();
+        std::fs::write(repo.join("sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        append(
+            &module.join("config"),
+            "[core]\n\tworktree = ../../../sub\n",
+        );
+        assert!(!repo_uses_content_filter(&repo));
+        assert!(!repo_uses_content_filter(&repo.join("sub")));
+        append(&module.join("config"), FILTER);
+        assert!(repo_uses_content_filter(&repo));
+    }
+
+    /// O gitfile do submódulo pode apontar pra qualquer pasta — varrer só
+    /// `.git/modules` não bastaria.
+    #[test]
+    fn detects_filter_in_submodule_whose_gitdir_is_outside_modules() {
+        let (_tmp, repo) = superproject();
+        std::fs::rename(repo.join("sub/.git"), repo.join("assets")).unwrap();
+        std::fs::write(repo.join("sub/.git"), "gitdir: ../assets\n").unwrap();
+        assert!(!repo_uses_content_filter(&repo));
+        append(&repo.join("assets/config"), FILTER);
+        assert!(repo_uses_content_filter(&repo));
+    }
+
+    #[test]
+    fn detects_filter_in_nested_submodule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        commit_file(&repo.join("sub/inner"));
+        commit_file(&repo.join("sub"));
+        commit_file(&repo);
+        assert!(!repo_uses_content_filter(&repo));
+        append(&repo.join("sub/inner/.git/config"), FILTER);
+        assert!(repo_uses_content_filter(&repo));
+    }
+
+    /// `core.worktree` leva o git a procurar `sub/.git` em outra pasta; sem saber
+    /// seguir, o detector não pode responder "limpo".
+    #[test]
+    fn redirected_core_worktree_with_submodules_fails_secure() {
+        let (_tmp, repo) = superproject();
+        std::fs::create_dir_all(repo.join("real")).unwrap();
+        std::fs::rename(repo.join("sub"), repo.join("real/sub")).unwrap();
+        append(&repo.join("real/sub/.git/config"), FILTER);
+        append(&repo.join(".git/config"), "[core]\n\tworktree = ../real\n");
+        assert!(repo_uses_content_filter(&repo));
+    }
+
+    #[test]
+    fn extensions_the_detector_does_not_follow_fail_secure() {
+        assert!(detects(b"[extensions]\n\tobjectFormat = sha256\n"));
+        assert!(detects(b"[extensions]\n\tsubmodulePathConfig = true\n"));
+    }
+
+    /// Uma pasta com `HEAD` que não é gitdir não esconde o que está embaixo dela.
+    #[test]
+    fn modules_scan_descends_into_what_is_not_really_a_gitdir() {
+        let (_tmp, repo) = repo_with_config(b"[core]\n");
+        let fake = repo.join(".git/modules/fake");
+        std::fs::create_dir_all(fake.join("objects/real")).unwrap();
+        std::fs::write(fake.join("HEAD"), "not a ref\n").unwrap();
+        std::fs::write(fake.join("objects/real/config"), FILTER).unwrap();
+        assert!(repo_uses_content_filter(&repo));
+    }
+
+    fn paths(links: Option<Vec<Vec<u8>>>) -> Option<Vec<String>> {
+        links.map(|l| {
+            l.into_iter()
+                .map(|p| String::from_utf8(p).unwrap())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn index_gitlinks_reads_every_index_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        commit_file(&repo.join("libs/one"));
+        commit_file(&repo.join("libs/two"));
+        std::fs::write(repo.join("libs/a-long-file-name-before.txt"), "x").unwrap();
+        std::fs::write(repo.join("z.txt"), "x").unwrap();
+        commit_file(&repo);
+        let index = repo.join(".git/index");
+        let expected = Some(vec!["libs/one".to_string(), "libs/two".to_string()]);
+
+        for version in ["2", "3", "4"] {
+            git(&repo, &["update-index", "--index-version", version]);
+            if version == "3" {
+                // flags estendidas, que só existem a partir da v3
+                git(&repo, &["update-index", "--skip-worktree", "z.txt"]);
+            }
+            assert_eq!(paths(index_gitlinks(&index)), expected, "v{version}");
+        }
+        assert_eq!(
+            paths(index_gitlinks(&repo.join("libs/one/.git/index"))),
+            Some(vec![])
+        );
+        assert_eq!(
+            paths(index_gitlinks(&repo.join(".git/no-index"))),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn index_gitlinks_gives_up_on_what_it_cannot_read() {
+        let (_tmp, repo) = superproject();
+        let index = repo.join(".git/index");
+        let good = std::fs::read(&index).unwrap();
+
+        std::fs::write(&index, &good[..good.len() - 1]).unwrap();
+        assert_eq!(index_gitlinks(&index), None, "truncado");
+        std::fs::write(&index, b"not an index").unwrap();
+        assert_eq!(index_gitlinks(&index), None, "lixo");
+        let mut v9 = good.clone();
+        v9[7] = 9;
+        std::fs::write(&index, v9).unwrap();
+        assert_eq!(index_gitlinks(&index), None, "versão desconhecida");
+
+        // O git usa o tamanho do nome gravado nas flags, não o NUL.
+        let flags = good.windows(4).position(|w| w == b"sub\0").unwrap() - 1;
+        let mut lying = good.clone();
+        lying[flags] = 2;
+        std::fs::write(&index, lying).unwrap();
+        assert_eq!(index_gitlinks(&index), None, "tamanho do nome não bate");
+
+        std::fs::write(&index, &good).unwrap();
+        git(&repo, &["update-index", "--split-index"]);
+        assert_eq!(index_gitlinks(&index), None, "split index");
+        assert!(repo_uses_content_filter(&repo), "sem saber, encaixota");
     }
 
     #[test]
