@@ -91,7 +91,9 @@ fn read_if_exists(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// disso — ou num ciclo de symlink — a resposta é "encaixota".
 const MAX_DEPTH: usize = 8;
 
-/// O config abre uma seção `filter`, `diff`, `include` ou `includeIf`?
+/// O config abre uma seção que faz o git executar um comando escolhido pelo
+/// repo (`filter`, `diff`, `gpg`, `merge` com subseção), ou um `include`/
+/// `includeIf`, que pode esconder qualquer uma delas?
 ///
 /// Olha **todo** `[` do arquivo, em bytes, e não "linha que começa com `[`": o
 /// parser do git aceita a sintaxe antiga `[filter.x]`, dois cabeçalhos na mesma
@@ -104,9 +106,13 @@ fn defines_risky_section(config: &[u8]) -> bool {
             .iter()
             .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
             .count();
-        ["filter", "diff", "include", "includeif"]
+        let is = |name: &str| rest[..len].eq_ignore_ascii_case(name.as_bytes());
+        // `[merge]` puro só tem `ff`, `conflictStyle`…; o comando mora em
+        // `[merge "<driver>"]` (ou `[merge.<driver>]`).
+        ["filter", "diff", "include", "includeif", "gpg"]
             .iter()
-            .any(|s| rest[..len].eq_ignore_ascii_case(s.as_bytes()))
+            .any(|name| is(name))
+            || (is("merge") && rest.get(len) != Some(&b']'))
     })
 }
 
@@ -116,36 +122,86 @@ fn mentions(config: &[u8], word: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(word))
 }
 
-/// `core.worktree` muda onde o git procura os submódulos. Só passa o config em
-/// que **toda** menção a `worktree` é uma linha `worktree = <caminho>` simples
-/// que resolve na raiz que já conhecemos (é o que o git grava no gitdir de um
-/// submódulo); qualquer outra forma é "não sei".
-fn worktree_stays_at(config: &[u8], git_dir: &Path, root: &Path) -> bool {
-    if !mentions(config, b"worktree") {
-        return true;
+/// Valores de `core.worktree` no config, lendo como o git lê: cabeçalho em
+/// qualquer sintaxe, chave na mesma linha do cabeçalho, `\r` como espaço.
+/// `None` = não deu pra afirmar. Config com `\` (continuação de linha, escape)
+/// cai aqui: sem ela, toda instrução acaba no fim da linha e a leitura é exata.
+fn core_worktree_values(config: &[u8]) -> Option<Vec<&[u8]>> {
+    if config.contains(&b'\\') {
+        return None;
     }
-    let (Ok(text), Ok(root)) = (std::str::from_utf8(config), root.canonicalize()) else {
+    let config = config.strip_prefix(b"\xef\xbb\xbf").unwrap_or(config);
+    let mut values = Vec::new();
+    let mut in_core = false;
+    for line in config.split(|b| *b == b'\n') {
+        let mut rest = line;
+        loop {
+            rest = rest.trim_ascii_start();
+            match rest.first() {
+                None | Some(b'#' | b';') => break,
+                Some(b'[') => {
+                    let name = rest[1..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
+                        .count();
+                    in_core = rest[1..=name].eq_ignore_ascii_case(b"core");
+                    // Fecha no `]` depois da subseção entre aspas, se houver.
+                    let mut end = 1 + name;
+                    if let Some(quote) = rest[end..].iter().position(|b| *b == b'"') {
+                        if rest[end..end + quote].iter().all(|b| *b != b']') {
+                            end += quote + 1;
+                            end += rest.get(end..)?.iter().position(|b| *b == b'"')? + 1;
+                        }
+                    }
+                    end += rest.get(end..)?.iter().position(|b| *b == b']')? + 1;
+                    rest = &rest[end..];
+                }
+                Some(c) if c.is_ascii_alphabetic() => {
+                    let key = rest
+                        .iter()
+                        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
+                        .count();
+                    if in_core && rest[..key].eq_ignore_ascii_case(b"worktree") {
+                        let value = rest[key..].trim_ascii_start().strip_prefix(b"=")?;
+                        values.push(value.trim_ascii());
+                    }
+                    break; // o valor vai até o fim da linha
+                }
+                Some(_) => return None,
+            }
+        }
+    }
+    Some(values)
+}
+
+/// `core.worktree` muda onde o git procura os submódulos. Só passa o config em
+/// que todo `core.worktree` é um caminho simples que resolve na raiz que já
+/// conhecemos (é o que o git grava no gitdir de um submódulo).
+fn worktree_stays_at(config: &[u8], git_dir: &Path, root: &Path) -> bool {
+    let Some(values) = core_worktree_values(config) else {
         return false;
     };
-    text.lines()
-        .filter(|l| mentions(l.as_bytes(), b"worktree"))
-        .all(|l| {
-            l.split_once('=').is_some_and(|(key, value)| {
-                key.trim().eq_ignore_ascii_case("worktree")
-                    && !value.contains(['"', '\\', '#', ';'])
-                    && git_dir
-                        .join(value.trim())
-                        .canonicalize()
-                        .is_ok_and(|p| p == root)
+    values.into_iter().all(|value| {
+        let plain = !value.iter().any(|b| matches!(b, b'"' | b'#' | b';'));
+        plain
+            && std::str::from_utf8(value).is_ok_and(|v| {
+                matches!(
+                    (git_dir.join(v).canonicalize(), root.canonicalize()),
+                    (Ok(a), Ok(b)) if a == b
+                )
             })
-        })
+    })
 }
 
 /// Caminhos dos gitlinks (modo 160000 — submódulos) do índice, que é de onde o
 /// `status`/`diff` do git tira em quais pastas entrar. `None` = não deu pra
 /// afirmar: formato desconhecido, arquivo truncado, ou uma extensão que muda de
-/// onde as entradas vêm (`link` = split index, `sdir` = sparse index,
-/// `EOIE`/`IEOT` = offsets que o git seguiria em vez de ler em sequência).
+/// onde as entradas vêm (`link` = split index, `sdir` = sparse index).
+///
+/// `EOIE`/`IEOT` (o git grava com `index.threads`) são offsets que o git segue
+/// em vez de ler em sequência. Só passam quando apontam exatamente pro que a
+/// leitura em sequência achou — o fim das entradas e o começo de cada bloco —,
+/// senão o git poderia enxergar entradas que esta função não viu.
 fn index_gitlinks(index: &Path) -> Option<Vec<Vec<u8>>> {
     let Some(data) = read_if_exists(index).ok()? else {
         return Some(Vec::new()); // repo recém-criado, sem índice
@@ -157,10 +213,19 @@ fn index_gitlinks(index: &Path) -> Option<Vec<Vec<u8>>> {
     if data.get(..4)? != b"DIRC" || !(2..=4).contains(&version) {
         return None;
     }
+    // O git procura o `EOIE` num lugar fixo: os 32 bytes antes do checksum.
+    let eoie = match data.len().checked_sub(52) {
+        Some(at) if data.get(at..at + 4)? == b"EOIE" => Some(be32(at + 8)? as usize),
+        _ => None,
+    };
+    let count = be32(8)? as usize;
     let mut links = Vec::new();
     let mut previous: Vec<u8> = Vec::new(); // só a v4 usa
+                                            // Por entrada: onde começa, e se o caminho dela não depende da anterior
+                                            // (um bloco do `IEOT` é lido sem a entrada anterior).
+    let mut starts: Vec<(usize, bool)> = Vec::new();
     let mut pos = 12;
-    for _ in 0..be32(8)? {
+    for _ in 0..count {
         let mode = be32(pos + 24)?;
         let flags = usize::from(u16::from_be_bytes(
             data.get(pos + 60..pos + 62)?.try_into().ok()?,
@@ -180,6 +245,9 @@ fn index_gitlinks(index: &Path) -> Option<Vec<Vec<u8>>> {
                 strip = (strip.checked_add(1)?.checked_mul(128)?) + usize::from(byte & 0x7f);
             }
             previous.truncate(previous.len().checked_sub(strip)?);
+        }
+        if eoie.is_some() {
+            starts.push((pos, previous.is_empty()));
         }
         let name = data.get(at..)?;
         let name = &name[..name.iter().position(|b| *b == 0)?];
@@ -207,13 +275,36 @@ fn index_gitlinks(index: &Path) -> Option<Vec<Vec<u8>>> {
             pos + ((end - pos + 8) & !7) // v2/v3: entrada alinhada em 8 bytes
         };
     }
+    if eoie.is_some_and(|end_of_entries| end_of_entries != pos) {
+        return None;
+    }
     // Extensões, até o checksum final (20 bytes). Só passam as que não mexem nas
     // entradas.
     while pos + 20 < data.len() {
-        if ![&b"TREE"[..], b"REUC", b"UNTR", b"FSMN"].contains(&data.get(pos..pos + 4)?) {
-            return None;
+        let len = be32(pos + 4)? as usize;
+        match data.get(pos..pos + 4)? {
+            b"TREE" | b"REUC" | b"UNTR" | b"FSMN" | b"EOIE" => {}
+            // Sem `EOIE` válido no fim o git nem olha o `IEOT`.
+            b"IEOT" if eoie.is_none() => {}
+            b"IEOT" => {
+                if be32(pos + 8)? != 1 || len % 8 != 4 {
+                    return None;
+                }
+                let mut entry = 0usize;
+                for block in 0..len / 8 {
+                    let at = pos + 12 + block * 8;
+                    if starts.get(entry) != Some(&(be32(at)? as usize, true)) {
+                        return None;
+                    }
+                    entry = entry.checked_add(be32(at + 4)? as usize)?;
+                }
+                if entry != count {
+                    return None;
+                }
+            }
+            _ => return None,
         }
-        pos = pos.checked_add(8)?.checked_add(be32(pos + 4)? as usize)?;
+        pos = pos.checked_add(8)?.checked_add(len)?;
     }
     (pos + 20 == data.len()).then_some(links)
 }
@@ -436,15 +527,16 @@ mod imp {
     /// AppArmor restritivo, kernels hardened) não deixa o bwrap subir. Sem esta
     /// checagem o git sairia com um erro do bwrap que ninguém sabe interpretar;
     /// com ela, a op é recusada dizendo o que fazer. Recusar é a escolha certa:
-    /// o único motivo de estarmos aqui é o repo ter filtro de conteúdo, e rodar
-    /// um filtro hostil sem jaula é justamente a RCE que a jaula existe pra
-    /// impedir (#42).
+    /// só chegamos aqui quando a configuração do repo manda o git executar um
+    /// comando, ou quando não deu pra descartar isso — e rodar comando de repo
+    /// hostil sem jaula é justamente a RCE que a jaula existe pra impedir (#42).
     fn refusal() -> Command {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg(
-            "echo 'este repositório define um filtro de conteúdo do git, que o Tyba só \
-             executa dentro de uma jaula — e o kernel não permite user namespace sem \
-             privilégio. Instale o bubblewrap e habilite user namespaces \
+            "echo 'o Tyba só roda o git deste repositório dentro de uma jaula: a \
+             configuração dele manda o git executar comandos, ou não deu para \
+             descartar isso. E o kernel não permite user namespace sem privilégio. \
+             Instale o bubblewrap e habilite user namespaces \
              (kernel.apparmor_restrict_unprivileged_userns=0 no Ubuntu 24.04).' >&2; exit 1",
         );
         cmd
@@ -504,8 +596,9 @@ pub fn wrap(git: Command, profile: GitProfile, repo: &Path, extra: &[PathBuf]) -
     if profile == GitProfile::Network {
         return git;
     }
-    // Sem filtro configurado no repo, não há RCE possível — roda direto, na
-    // velocidade nativa. A jaula só custa nos repos que de fato armam o vetor.
+    // Sem nada no repo que mande o git executar comando, roda direto, na
+    // velocidade nativa. A jaula só custa nos repos que armam o vetor — ou em
+    // que o detector não conseguiu descartá-lo.
     if !repo_uses_content_filter(repo) {
         return git;
     }
@@ -965,6 +1058,254 @@ mod tests {
         git(&repo, &["update-index", "--split-index"]);
         assert_eq!(index_gitlinks(&index), None, "split index");
         assert!(repo_uses_content_filter(&repo), "sem saber, encaixota");
+    }
+
+    #[test]
+    fn detects_merge_driver_section_but_not_plain_merge_settings() {
+        assert!(detects(b"[merge \"x\"]\n\tdriver = cat\n"));
+        assert!(detects(b"[merge.x]\n\tdriver = cat\n"));
+        assert!(detects(b"[MERGE\t\"x\"]\n\tdriver = cat\n"));
+        assert!(detects(b"[user][merge \"x\"] driver = cat\n"));
+        assert!(!detects(
+            b"[merge]\n\tff = only\n\tconflictStyle = zdiff3\n[mergetool]\n\tprompt = false\n\
+              [branch \"main\"]\n\tmerge = refs/heads/main\n"
+        ));
+    }
+
+    #[test]
+    fn detects_gpg_section_in_any_syntax() {
+        assert!(detects(b"[gpg]\n\tprogram = cat\n"));
+        assert!(detects(b"[gpg \"ssh\"]\n\tprogram = cat\n"));
+        assert!(detects(b"[GPG.x509]\n\tprogram = cat\n"));
+    }
+
+    fn worktree_values(config: &[u8]) -> Option<Vec<String>> {
+        core_worktree_values(config).map(|values| {
+            values
+                .into_iter()
+                .map(|v| String::from_utf8_lossy(v).into_owned())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn core_worktree_is_read_in_every_header_syntax() {
+        let real = Some(vec!["../real".to_string()]);
+        assert_eq!(worktree_values(b"[core]\n\tworktree = ../real\n"), real);
+        assert_eq!(worktree_values(b"[CORE]\r\n\tWorkTree=../real\r\n"), real);
+        assert_eq!(worktree_values(b"[core] worktree = ../real\n"), real);
+        assert_eq!(worktree_values(b"[user][core]\rworktree = ../real\n"), real);
+        assert_eq!(
+            worktree_values(
+                b"\xef\xbb\xbf[a \"x]#\"]\n[core]\n\tbare = false\n\tworktree = ../real\n"
+            ),
+            real
+        );
+        assert_eq!(worktree_values(b"[core]\n\tworktree = a\\\n\tb\n"), None);
+        assert_eq!(worktree_values(b"[core]\n\tworktree\n"), None);
+    }
+
+    #[test]
+    fn the_word_worktree_outside_core_is_not_a_worktree_setting() {
+        let none = Some(Vec::new());
+        assert_eq!(
+            worktree_values(b"[core]\n\tbare = false\n[extensions]\n\tworktreeConfig = true\n"),
+            none
+        );
+        assert_eq!(
+            worktree_values(
+                b"[branch \"fix/worktree-gc\"]\n\tremote = origin\n\tmerge = refs/heads/fix/worktree-gc\n"
+            ),
+            none
+        );
+        assert_eq!(
+            worktree_values(b"[remote \"origin\"]\n\turl = https://example.invalid/worktree.git\n"),
+            none
+        );
+        assert_eq!(
+            worktree_values(b"[submodule \"vendor/worktree-utils\"]\n\turl = ../utils\n"),
+            none
+        );
+    }
+
+    /// Os mesmos quatro casos, de ponta a ponta, num repo com submódulo — que é
+    /// quando o `core.worktree` passa a importar.
+    #[test]
+    fn repo_with_submodule_and_the_word_worktree_stays_uncaged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        commit_file(&repo.join("vendor/worktree-utils"));
+        commit_file(&repo);
+        append(
+            &repo.join(".git/config"),
+            "[extensions]\n\tworktreeConfig = true\n\
+             [branch \"fix/worktree-gc\"]\n\tremote = origin\n\tmerge = refs/heads/fix/worktree-gc\n\
+             [remote \"origin\"]\n\turl = https://example.invalid/worktree.git\n\
+             [submodule \"vendor/worktree-utils\"]\n\turl = ../utils\n",
+        );
+        assert!(!repo_uses_content_filter(&repo));
+    }
+
+    /// Índice com `count` arquivos e os gitlinks `libs/one` e `libs/two`, gravado
+    /// pelo git com `index.threads` ligado — é o que faz ele escrever as tabelas
+    /// de offset (`EOIE`, e `IEOT` a partir de ~20 mil entradas).
+    fn threaded_index(version: &str, count: usize) -> (tempfile::TempDir, PathBuf) {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "."]);
+        let hash = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        let mut lines = String::new();
+        for i in 0..count {
+            lines.push_str(&format!(
+                "100644 {hash}\tsrc/dir{:03}/file_{i:06}.rs\n",
+                i % 200
+            ));
+        }
+        for name in ["one", "two"] {
+            lines.push_str(&format!("160000 {hash}\tlibs/{name}\n"));
+        }
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "index.threads=4", "-c"])
+            .arg(format!("index.version={version}"))
+            .args(["update-index", "--add", "--index-info"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(lines.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let index = repo.join(".git/index");
+        (tmp, index)
+    }
+
+    fn find(data: &[u8], word: &[u8]) -> usize {
+        data.windows(word.len())
+            .rposition(|w| w == word)
+            .unwrap_or_else(|| panic!("índice sem {}", String::from_utf8_lossy(word)))
+    }
+
+    #[test]
+    fn index_with_offset_tables_written_by_git_is_read() {
+        let expected = Some(vec!["libs/one".to_string(), "libs/two".to_string()]);
+        for version in ["2", "4"] {
+            let (_tmp, index) = threaded_index(version, 25_000);
+            let data = std::fs::read(&index).unwrap();
+            assert_eq!(data[7], version.as_bytes()[0] - b'0');
+            let ieot = find(&data, b"IEOT");
+            assert!(u32::from_be_bytes(data[ieot + 4..ieot + 8].try_into().unwrap()) > 12);
+            assert_eq!(find(&data, b"EOIE"), data.len() - 52);
+            assert_eq!(paths(index_gitlinks(&index)), expected, "v{version}");
+        }
+    }
+
+    /// Tabela de offset que não bate com a leitura em sequência: o git seguiria a
+    /// tabela, então não dá pra afirmar o que ele enxerga.
+    #[test]
+    fn index_with_inconsistent_offset_tables_fails_secure() {
+        let (_tmp, index) = threaded_index("2", 25_000);
+        let good = std::fs::read(&index).unwrap();
+        let ieot = find(&good, b"IEOT");
+        let eoie = find(&good, b"EOIE");
+
+        // segundo bloco do IEOT começando 8 bytes adiante
+        let mut forged = good.clone();
+        forged[ieot + 12 + 8 + 3] ^= 0x08;
+        std::fs::write(&index, forged).unwrap();
+        assert_eq!(index_gitlinks(&index), None, "offset de bloco");
+
+        // um bloco dizendo ter uma entrada a mais
+        let mut forged = good.clone();
+        forged[ieot + 12 + 7] ^= 0x01;
+        std::fs::write(&index, forged).unwrap();
+        assert_eq!(index_gitlinks(&index), None, "tamanho de bloco");
+
+        // fim das entradas apontando pra outro lugar
+        let mut forged = good.clone();
+        forged[eoie + 8 + 3] ^= 0x10;
+        std::fs::write(&index, forged).unwrap();
+        assert_eq!(index_gitlinks(&index), None, "fim das entradas");
+
+        std::fs::write(&index, &good).unwrap();
+        assert!(index_gitlinks(&index).is_some());
+    }
+
+    /// Extensão que muda de onde as entradas vêm, ou que não conheço.
+    #[test]
+    fn index_with_sparse_or_unknown_extension_fails_secure() {
+        let (_tmp, repo) = superproject();
+        let index = repo.join(".git/index");
+        let good = std::fs::read(&index).unwrap();
+        for name in [b"sdir", b"link", b"zzzz"] {
+            let mut forged = good[..good.len() - 20].to_vec();
+            forged.extend_from_slice(name);
+            forged.extend_from_slice(&[0, 0, 0, 0]);
+            forged.extend_from_slice(&good[good.len() - 20..]);
+            std::fs::write(&index, forged).unwrap();
+            assert_eq!(index_gitlinks(&index), None);
+            assert!(repo_uses_content_filter(&repo));
+        }
+    }
+
+    #[test]
+    fn gitlink_whose_path_is_not_utf8_fails_secure() {
+        let (_tmp, repo) = superproject();
+        let index = repo.join(".git/index");
+        let mut data = std::fs::read(&index).unwrap();
+        let name = find(&data, b"sub\0");
+        data[name + 1] = 0xff;
+        std::fs::write(&index, data).unwrap();
+        assert_eq!(index_gitlinks(&index), Some(vec![b"s\xffb".to_vec()]));
+        assert!(repo_uses_content_filter(&repo));
+    }
+
+    #[test]
+    fn commondir_that_is_not_utf8_fails_secure() {
+        let (_tmp, repo) = repo_with_config(b"[core]\n");
+        assert!(!repo_uses_content_filter(&repo));
+        std::fs::write(repo.join(".git/commondir"), b"../\xff\xfe\n").unwrap();
+        assert!(repo_uses_content_filter(&repo));
+    }
+
+    #[test]
+    fn modules_scan_gives_up_past_the_depth_cap() {
+        let (_tmp, repo) = repo_with_config(b"[core]\n");
+        let mut dir = repo.join(".git/modules");
+        for _ in 0..MAX_DEPTH - 1 {
+            dir.push("d");
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!repo_uses_content_filter(&repo), "dentro do limite");
+        std::fs::create_dir_all(dir.join("d/d")).unwrap();
+        assert!(repo_uses_content_filter(&repo), "além do limite");
+    }
+
+    #[test]
+    fn nested_submodules_give_up_past_the_depth_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        let chain = |levels: usize| {
+            let mut dir = repo.clone();
+            for _ in 0..levels {
+                dir.push("s");
+            }
+            dir
+        };
+        // de dentro pra fora: cada repo commita o de dentro como gitlink
+        for levels in (0..=MAX_DEPTH + 1).rev() {
+            commit_file(&chain(levels));
+        }
+        assert!(!repo_uses_content_filter(&chain(1)), "dentro do limite");
+        assert!(repo_uses_content_filter(&repo), "além do limite");
     }
 
     #[test]

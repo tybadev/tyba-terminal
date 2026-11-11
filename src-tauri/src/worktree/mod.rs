@@ -68,6 +68,17 @@ fn defended(mut cmd: Command) -> Command {
         .env_remove("GIT_CONFIG")
         .env_remove("GIT_CONFIG_COUNT")
         .stdin(Stdio::null());
+    // Fora do perfil de rede, o git do core não fala com remoto nenhum — nem pra
+    // buscar sob demanda um objeto que falta (partial clone), o que rodaria o
+    // transporte que o config do repo escolher. `GIT_ALLOW_PROTOCOL` vazio nega
+    // todo transporte e, sendo env, ganha de qualquer `protocol.*.allow` do
+    // repo; `GIT_NO_LAZY_FETCH` (git mais novo) nem tenta. Custo conhecido: num
+    // partial clone legítimo, o diff de um blob que nunca foi baixado falha em
+    // vez de buscar.
+    if profile != crate::sandbox::git::GitProfile::Network {
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "");
+    }
     cmd
 }
 
@@ -936,6 +947,146 @@ mod tests {
         assert_filter_never_ran("info", AttrSource::GitDirInfo);
     }
 
+    /// Git cru, sem nada do `git_in` e sem o config global/de sistema de quem
+    /// roda o teste: é o controle que prova que o fixture arma alguma coisa.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn raw_git(dir: &Path) -> Command {
+        let mut git = Command::new("git");
+        git.arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null());
+        git
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn raw_git_ok(dir: &Path, args: &[&str]) {
+        let out = raw_git(dir).args(args).output().expect("git");
+        assert!(out.status.success(), "git {args:?} falhou: {out:?}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tyba-attr-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Um repo que se diz partial clone e tem um objeto faltando: o `diff` iria
+    /// buscá-lo no remoto, pelo transporte que o config do repo define. Nenhuma
+    /// seção aqui pede jaula — quem segura é o `git_in` não falar com remoto.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn git_in_never_fetches_a_missing_object() {
+        let dir = scratch_dir("lazy");
+        let marker = dir.join("TRANSPORT_RAN");
+        raw_git_ok(&dir, &["init", "-q", "."]);
+        std::fs::write(dir.join("f.txt"), "hello\n").unwrap();
+        raw_git_ok(&dir, &["add", "-A"]);
+        raw_git_ok(&dir, &["commit", "-q", "-m", "base"]);
+        let blob = raw_git(&dir)
+            .args(["rev-parse", "HEAD:f.txt"])
+            .output()
+            .unwrap();
+        let blob = String::from_utf8(blob.stdout).unwrap();
+        let (fan, rest) = blob.trim().split_at(2);
+        std::fs::remove_file(dir.join(".git/objects").join(fan).join(rest)).unwrap();
+        std::fs::write(dir.join("f.txt"), "hello\nchanged\n").unwrap();
+        let config = std::fs::read_to_string(dir.join(".git/config")).unwrap();
+        std::fs::write(
+            dir.join(".git/config"),
+            format!(
+                "{config}[extensions]\n\tpartialClone = origin\n[remote \"origin\"]\n\
+                 \turl = {}\n\tpromisor = true\n\tuploadpack = \"touch '{}'; false\"\n",
+                dir.join("nowhere").display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            !crate::sandbox::git::repo_uses_content_filter(&dir),
+            "o fixture não pode depender da jaula"
+        );
+
+        let diff = [
+            "diff",
+            "--no-ext-diff",
+            "--numstat",
+            "-z",
+            "-M",
+            "HEAD",
+            "--",
+        ];
+        let _ = git_in(&dir).args(diff).output().unwrap();
+        let ran_through_git_in = marker.exists();
+        let _ = raw_git(&dir).args(diff).output().unwrap();
+        let ran_raw = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!ran_through_git_in, "o git_in falou com o remoto do repo");
+        assert!(ran_raw, "fixture não arma a busca sob demanda");
+    }
+
+    /// O preview do merge local (`merge-tree --write-tree`) faz o merge de
+    /// conteúdo, e com ele o driver de merge que o config do repo define. Sob o
+    /// `git_in_rw` o driver roda preso: não escreve fora do repo.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn git_in_rw_cages_merge_driver_in_merge_preview() {
+        if !cage_available() {
+            eprintln!("SKIP merge: kernel sem user namespace — a op é recusada por desenho");
+            return;
+        }
+        let dir = scratch_dir("merge");
+        let outside = scratch_dir("merge-outside");
+        let marker = outside.join("DRIVER_RAN");
+        raw_git_ok(&dir, &["init", "-q", "-b", "main", "."]);
+        std::fs::write(dir.join("f.txt"), "a\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"), "f.txt merge=pwn\n").unwrap();
+        raw_git_ok(&dir, &["add", "-A"]);
+        raw_git_ok(&dir, &["commit", "-q", "-m", "base"]);
+        raw_git_ok(&dir, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.join("f.txt"), "b\n").unwrap();
+        raw_git_ok(&dir, &["commit", "-q", "-a", "-m", "side"]);
+        raw_git_ok(&dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("f.txt"), "c\n").unwrap();
+        raw_git_ok(&dir, &["commit", "-q", "-a", "-m", "main"]);
+        raw_git_ok(
+            &dir,
+            &[
+                "config",
+                "merge.pwn.driver",
+                &format!("touch '{}'; false", marker.display()),
+            ],
+        );
+
+        let preview = [
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "-z",
+            "main",
+            "side",
+        ];
+        let caged = git_in_rw(&dir).args(preview).output().unwrap();
+        let ran_caged = marker.exists();
+        let _ = raw_git(&dir).args(preview).output().unwrap();
+        let ran_raw = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+
+        assert!(
+            matches!(caged.status.code(), Some(0 | 1)),
+            "o preview tem que seguir funcionando: {caged:?}"
+        );
+        assert!(!ran_caged, "driver de merge escreveu fora do repo");
+        assert!(ran_raw, "fixture não arma o driver de merge");
+    }
+
     /// Como `assert_filter_never_ran`, pra um repo já montado em `root` — e, no
     /// fim, o mesmo `diff` com o git cru, que TEM que rodar o filtro: sem esse
     /// controle, um fixture que não arma nada passaria calado.
@@ -962,13 +1113,7 @@ mod tests {
         let caged = git_in(root).args(diff).output().unwrap();
         let ran_caged = marker.exists();
 
-        let raw = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(diff)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let raw = raw_git(root).args(diff).output().unwrap();
         let ran_raw = marker.exists();
         let _ = std::fs::remove_dir_all(root);
 
