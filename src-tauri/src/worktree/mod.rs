@@ -46,15 +46,13 @@ fn git_base(path: &Path) -> Command {
 }
 
 fn caged(path: &Path, profile: crate::sandbox::git::GitProfile, extra: &[PathBuf]) -> Command {
-    defended(crate::sandbox::git::wrap(
-        git_base(path),
+    with_git_env(
+        crate::sandbox::git::wrap(git_base(path), profile, path, extra),
         profile,
-        path,
-        extra,
-    ))
+    )
 }
 
-fn defended(mut cmd: Command) -> Command {
+fn with_git_env(mut cmd: Command, profile: crate::sandbox::git::GitProfile) -> Command {
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
@@ -111,6 +109,18 @@ pub fn git_in_scratch(path: &Path, scratch: &Path) -> Command {
 /// `worktree add`/`remove`, que escrevem no diretório gerido, fora do repo.
 pub fn git_in_rw_within(path: &Path, extra: &[PathBuf]) -> Command {
     caged(path, crate::sandbox::git::GitProfile::Write, extra)
+}
+
+/// Ops que **criam commit** (`commit`, `commit-tree`, `merge` que gera commit
+/// de merge): jaula só quando o detector vê config perigosa, porque o
+/// assinador do dono (`commit.gpgsign`) não funciona dentro dela. Ver
+/// [`crate::sandbox::git::wrap_detected`].
+pub fn git_in_signing(path: &Path) -> Command {
+    let profile = crate::sandbox::git::GitProfile::Write;
+    with_git_env(
+        crate::sandbox::git::wrap_detected(git_base(path), profile, path, &[]),
+        profile,
+    )
 }
 
 /// Ops de rede (`push`, `fetch`, `ls-remote`). Não rodam filtro de conteúdo do

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::diff::DiffScope;
-use super::{git_in, git_in_net, git_in_rw, git_text, run_git};
+use super::{git_in, git_in_net, git_in_rw, git_in_signing, git_text, run_git};
 use crate::error::AppError;
 
 fn merge_failed(detail: impl Into<String>) -> AppError {
@@ -174,7 +174,7 @@ pub fn commit(worktree: &Path, message: &str) -> Result<(), String> {
     if message.is_empty() {
         return Err("mensagem de commit vazia".into());
     }
-    let mut c = git_in_rw(worktree);
+    let mut c = git_in_signing(worktree);
     c.args(["commit", "-m", message]);
     run_git(c, "git commit")?;
     Ok(())
@@ -614,7 +614,7 @@ pub fn materialize_conflict(worktree: &Path) -> Result<(), AppError> {
         return Err(AppError::new("merge.worktree_dirty"));
     }
     let out = {
-        let mut c = git_in_rw(worktree);
+        let mut c = git_in_signing(worktree);
         c.args(["merge", "--no-edit", &plan.preview.base_branch]);
         c.output()
             .map_err(|e| merge_failed(format!("git merge: {e}")))?
@@ -671,7 +671,7 @@ pub fn merge_into_base(
             }
         });
 
-    let mut c = git_in_rw(&main);
+    let mut c = git_in_signing(&main);
     c.args(["commit-tree", &tree, "-p", &base_head]);
     if matches!(strategy, MergeStrategy::MergeCommit) {
         c.args(["-p", &source_head]);

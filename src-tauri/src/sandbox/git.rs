@@ -650,9 +650,21 @@ pub fn wrap(git: Command, profile: GitProfile, repo: &Path, extra: &[PathBuf]) -
         return imp::wrap(git, profile, repo, extra);
     }
     // Sem jaula (Linux sem user namespace sem privilégio, Windows): o detector
-    // é o melhor que há. Repo limpo roda direto; o resto o Linux recusa e o
-    // Windows roda sem jaula (limite escrito no SECURITY.md).
-    if !repo_uses_content_filter(repo) {
+    // é o melhor que há.
+    wrap_detected(git, profile, repo, extra)
+}
+
+/// A jaula só quando o detector vê config que manda o git executar comando (ou
+/// não consegue descartar isso). Repo limpo roda direto; o resto o Linux sem
+/// user namespace recusa e o Windows roda sem jaula (limite escrito no
+/// SECURITY.md).
+///
+/// Também é o caminho das ops que **criam commit** (`commit`, `commit-tree`,
+/// `merge` com commit de merge): o assinador do dono (`commit.gpgsign` com
+/// 1Password, gpg-agent, ssh-agent) não funciona dentro da jaula, e repo limpo
+/// faz commit assinado normal. Decisão do dono (2026-11-14, opção A).
+pub fn wrap_detected(git: Command, profile: GitProfile, repo: &Path, extra: &[PathBuf]) -> Command {
+    if profile == GitProfile::Network || !repo_uses_content_filter(repo) {
         return git;
     }
     imp::wrap(git, profile, repo, extra)
@@ -1437,6 +1449,24 @@ mod tests {
             "o atalho do xcrun é lento na jaula"
         );
         assert!(argv.contains(&"status".to_string()));
+    }
+
+    /// Ops que criam commit seguem o detector: repo limpo roda fora da jaula
+    /// para o assinador do dono funcionar; config perigosa ainda enjaula.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn signing_ops_follow_the_detector() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        let clean = wrap_detected(Command::new("git"), GitProfile::Write, tmp.path(), &[]);
+        assert_eq!(clean.get_program(), "git");
+        std::fs::write(
+            tmp.path().join(".git/config"),
+            "[filter \"x\"]\n\tclean = evil\n",
+        )
+        .unwrap();
+        let armed = wrap_detected(Command::new("git"), GitProfile::Write, tmp.path(), &[]);
+        assert_eq!(armed.get_program(), imp::LAUNCHER);
     }
 
     /// Repo limpo também roda na jaula: o detector é denylist e não manda mais
