@@ -508,12 +508,50 @@ mod imp {
         policy
     }
 
+    /// O Seatbelt sobe sempre no macOS.
+    pub fn available() -> bool {
+        true
+    }
+
     pub fn wrap(git: Command, profile: GitProfile, repo: &Path, extra: &[PathBuf]) -> Command {
         let mut cmd = Command::new(LAUNCHER);
         cmd.arg("-p").arg(policy(profile, repo, extra)).arg("--");
-        cmd.arg(git.get_program());
+        cmd.arg(jailed_program(git.get_program()));
         cmd.args(git.get_args());
         cmd
+    }
+
+    /// O `git` que a jaula executa. O `/usr/bin/git` do macOS é um atalho do
+    /// `xcrun`: dentro da jaula ele não grava o cache dele e chama o
+    /// `xcodebuild` a cada vez — 1,3 s por chamada, contra ~5 ms do git real
+    /// (medido em 2026-11-14). Resolve o git real uma vez, fora da jaula; é o
+    /// mesmo binário que o atalho executaria.
+    fn jailed_program(program: &std::ffi::OsStr) -> std::ffi::OsString {
+        static REAL: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        if program != "git" {
+            return program.to_owned();
+        }
+        REAL.get_or_init(resolve_real_git)
+            .as_ref()
+            .map(|p| p.as_os_str().to_owned())
+            .unwrap_or_else(|| program.to_owned())
+    }
+
+    fn resolve_real_git() -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        let found = std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("git"))
+            .find(|p| p.is_file())?;
+        if found != Path::new("/usr/bin/git") {
+            return Some(found);
+        }
+        let out = Command::new("/usr/bin/xcrun")
+            .args(["-f", "git"])
+            .output()
+            .ok()?;
+        let real = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+        (out.status.success() && real.is_absolute() && real.is_file()).then_some(real)
     }
 }
 
@@ -540,6 +578,10 @@ mod imp {
              (kernel.apparmor_restrict_unprivileged_userns=0 no Ubuntu 24.04).' >&2; exit 1",
         );
         cmd
+    }
+
+    pub fn available() -> bool {
+        crate::sandbox::bwrap::userns_usable()
     }
 
     pub fn wrap(git: Command, profile: GitProfile, repo: &Path, extra: &[PathBuf]) -> Command {
@@ -583,6 +625,9 @@ mod imp {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod imp {
     use super::*;
+    pub fn available() -> bool {
+        false
+    }
     pub fn wrap(git: Command, _profile: GitProfile, _repo: &Path, _extra: &[PathBuf]) -> Command {
         git
     }
@@ -596,9 +641,17 @@ pub fn wrap(git: Command, profile: GitProfile, repo: &Path, extra: &[PathBuf]) -
     if profile == GitProfile::Network {
         return git;
     }
-    // Sem nada no repo que mande o git executar comando, roda direto, na
-    // velocidade nativa. A jaula só custa nos repos que armam o vetor — ou em
-    // que o detector não conseguiu descartá-lo.
+    // Onde a jaula sobe, todo git do core roda nela (decisão do dono,
+    // 2026-11-14): a lista de seções do detector é denylist, e cada caminho de
+    // execução novo no git a reabre (sintaxe antiga, submódulo, busca
+    // preguiçosa, driver de merge, `gpg.program`). Custo medido no macOS: ~5 ms
+    // por chamada.
+    if imp::available() {
+        return imp::wrap(git, profile, repo, extra);
+    }
+    // Sem jaula (Linux sem user namespace sem privilégio, Windows): o detector
+    // é o melhor que há. Repo limpo roda direto; o resto o Linux recusa e o
+    // Windows roda sem jaula (limite escrito no SECURITY.md).
     if !repo_uses_content_filter(repo) {
         return git;
     }
@@ -1374,7 +1427,27 @@ mod tests {
             .collect();
         assert_eq!(argv[0], "-p");
         assert_eq!(argv[2], "--");
-        assert_eq!(argv[3], "git");
+        assert!(
+            argv[3] == "git" || (argv[3].starts_with('/') && argv[3].ends_with("/git")),
+            "o git real, resolvido fora da jaula: {}",
+            argv[3]
+        );
+        assert_ne!(
+            argv[3], "/usr/bin/git",
+            "o atalho do xcrun é lento na jaula"
+        );
         assert!(argv.contains(&"status".to_string()));
+    }
+
+    /// Repo limpo também roda na jaula: o detector é denylist e não manda mais
+    /// onde a jaula sobe (decisão do dono, 2026-11-14).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clean_repo_is_jailed_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        assert!(!repo_uses_content_filter(tmp.path()));
+        let wrapped = wrap(Command::new("git"), GitProfile::ReadOnly, tmp.path(), &[]);
+        assert_eq!(wrapped.get_program(), imp::LAUNCHER);
     }
 }
