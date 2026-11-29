@@ -1,9 +1,12 @@
 // Dados das telas cheias (Git, Arquivos, Docker, gaveta de agentes), copiados
-// dos quadros GitPRs, GitPrDetail, GitCI, Files, Docker e Agents. Sintéticos.
+// dos quadros GitPRs, GitPrDetail, GitCI, Files, Docker, Agents e SshHosts.
+// Sintéticos.
 
 import type {
   ContainerInfo,
   DirListing,
+  Host,
+  HostGroup,
   FileDecoration,
   HandoffTarget,
   LogLine,
@@ -627,3 +630,36 @@ export const ORBIT_RUN: Run = {
 function orbitNode(over: Partial<NodeRun>): NodeRun {
   return { status: "waiting", sessionId: null, startedAt: null, finishedAt: null, exitCode: null, outputs: {}, reason: null, ...over };
 }
+
+// Quadro SshHosts: cinco hosts em Produção, Staging e Sem grupo, só o prod-01
+// conectado, com duas sessões. Endereços de documentação (RFC 5737).
+export const SSH_HOST_GROUPS: HostGroup[] = [
+  { id: "grp-prod", name: "Produção", color: "red", notes: null, position: 0, created_at: ago(30 * DAY) },
+  { id: "grp-staging", name: "Staging", color: "blue", notes: null, position: 1, created_at: ago(30 * DAY) },
+];
+
+function sshHost(over: Partial<Host> & Pick<Host, "id" | "alias" | "hostname">): Host {
+  return {
+    port: null,
+    username: "deploy",
+    identity_file: "~/.ssh/id_ed25519",
+    auth_method: "file",
+    proxy_jump: null,
+    group_id: null,
+    color: null,
+    notes: null,
+    position: 0,
+    tunnels: [],
+    created_at: ago(30 * DAY),
+    last_connected_at: null,
+    ...over,
+  };
+}
+
+export const SSH_HOSTS: Host[] = [
+  sshHost({ id: "host-prod", alias: "prod-01", hostname: "203.0.113.10", group_id: "grp-prod", color: "red", last_connected_at: ago(MIN) }),
+  sshHost({ id: "host-prod-02", alias: "prod-02", hostname: "203.0.113.11", group_id: "grp-prod", color: "red", position: 1, last_connected_at: ago(3 * DAY) }),
+  sshHost({ id: "host-staging", alias: "staging", hostname: "198.51.100.7", group_id: "grp-staging", color: "blue", identity_file: null, auth_method: "password", last_connected_at: ago(DAY) }),
+  sshHost({ id: "host-vps", alias: "vps-lab", hostname: "192.0.2.24", username: "root", color: "violet", last_connected_at: ago(3 * DAY) }),
+  sshHost({ id: "host-pi", alias: "raspberry", hostname: "192.0.2.50", username: "pi", port: 2222, identity_file: "~/.ssh/id_rsa", position: 1 }),
+];

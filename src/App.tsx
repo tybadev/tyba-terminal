@@ -385,6 +385,7 @@ import { buildConflictPrompt } from "./lib/conflicts";
 import {
   connectingHostIds,
   isFinishedStatus,
+  liveSessionsByHost,
   mergeSessionUpdate,
   statusVisual,
   turnElapsedMs,
@@ -3889,6 +3890,7 @@ export default function App() {
     for (const id of connectRequests) ids.add(id);
     return ids;
   }, [sessions, connectRequests]);
+  const liveHostSessions = useMemo(() => liveSessionsByHost(sessions), [sessions]);
 
   // A troca no mesmo pane (quadros 1C/1D de SshTrocaNoPane): a marca no topo
   // do pane integrado e, na troca automática, o toast no pé dele. O que trocou
@@ -7629,6 +7631,8 @@ export default function App() {
                         onConnectGroup={(group, hosts) =>
                           void connectGroup(group, hosts)
                         }
+                        liveSessions={liveHostSessions}
+                        onOpenSession={focusSessionOrNode}
                       />
                     </div>
                   )}
