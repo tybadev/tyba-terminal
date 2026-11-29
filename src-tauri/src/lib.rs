@@ -1008,6 +1008,66 @@ fn cli_send(
     }
 }
 
+/// `tyba focus|close|resize <pane>`: o mesmo que o clique, o × e o arrasto
+/// da divisória no app, sobre o pane que o alvo nomeia.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+
+    let state = app.state::<AppState>();
+    let sessions = state.sessions.list();
+    let pane = match cli::resolve_target(
+        &state.layout.state(),
+        &sessions,
+        request.target.as_deref().unwrap_or(""),
+    ) {
+        Ok(pane) => pane,
+        Err(response) => return response,
+    };
+    let Some((session, pane_id)) = pane.parse::<SessionId>().ok().and_then(|id| {
+        let session = sessions.iter().find(|s| s.id == id)?;
+        Some((session, state.layout.pane_of_session(id)?))
+    }) else {
+        return ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela");
+    };
+    let done = match request.op.as_str() {
+        "focus" => state
+            .layout
+            .focus_pane(pane_id)
+            .map(|()| emit_layout(app, &state))
+            .map_err(|e| e.to_string()),
+        "close" => match cli::close_refusal(session) {
+            Some(reason) => return ControlResponse::error(EXIT_FAILURE, reason),
+            None => close_pane_now(app, &state, pane_id),
+        },
+        _ => match request.percent {
+            Some(percent) => match state
+                .layout
+                .set_pane_share(pane_id, f64::from(percent) / 100.0)
+            {
+                Ok(()) => {
+                    emit_layout(app, &state);
+                    Ok(())
+                }
+                Err(layout::LayoutError::NotASplit(_)) => {
+                    return ControlResponse::error(
+                        EXIT_FAILURE,
+                        "o pane está sozinho na aba; não há o que redimensionar",
+                    )
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            None => return ControlResponse::error(cli::EXIT_USAGE, "falta o tamanho (10–90)"),
+        },
+    };
+    match done
+        .and_then(|()| serde_json::to_value(cli::LayoutResult { pane }).map_err(|e| e.to_string()))
+    {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e),
+    }
+}
+
 /// `tyba run [--wait] -- <comando>`: abre uma aba com um shell novo e digita o
 /// comando nela, como o dono digitaria.
 ///
@@ -6168,6 +6228,15 @@ fn close_pane(
     state: State<'_, AppState>,
     pane_id: layout::PaneId,
 ) -> Result<(), String> {
+    close_pane_now(&app, &state, pane_id)
+}
+
+/// O × do pane: o do app e o do `tyba close`.
+fn close_pane_now(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    pane_id: layout::PaneId,
+) -> Result<(), String> {
     let viewer_session = state.layout.agent_viewer_session(pane_id);
     let unbound = state
         .layout
@@ -6175,9 +6244,9 @@ fn close_pane(
         .map_err(|e| e.to_string())?;
     match viewer_session {
         Some(session) => state.subagents.disarm_viewer(session),
-        None => dispose_shells(&state, &unbound),
+        None => dispose_shells(state, &unbound),
     }
-    emit_layout(&app, &state);
+    emit_layout(app, state);
     Ok(())
 }
 
@@ -11016,6 +11085,9 @@ pub fn run() {
                         }
                         if request.op == "send" {
                             return cli_send(&control_app, &request, connected);
+                        }
+                        if matches!(request.op.as_str(), "focus" | "close" | "resize") {
+                            return cli_layout(&control_app, &request);
                         }
                         let state = control_app.state::<AppState>();
                         cli::handle(

@@ -11,6 +11,9 @@ Todo panel de TYBA tiene el comando `tyba` en el `PATH`. Habla con la app **abie
 | `tyba capture <panel>` | Muestra lo que apareció en el panel, ya sin secretos |
 | `tyba run [--wait] [--split] -- <comando>` | Abre una pestaña con un shell y ejecuta el comando en ella |
 | `tyba events` | Imprime una línea por cada cambio: panel abierto, cerrado, agente que cambió de estado |
+| `tyba focus <panel>` | Lleva el foco al panel |
+| `tyba close <panel>` | Cierra el panel, como la × de la app |
+| `tyba resize <panel> <N>` | El panel pasa a ocupar el N% (10 a 90) del split que lo contiene |
 | `tyba send <panel> <texto>` | Le manda el texto al agente del panel cuando está parado esperándote |
 
 Todo comando acepta `--json`, con campos estables: las versiones nuevas solo agregan.
@@ -50,6 +53,14 @@ entregue a e5f6a7b8-…
 ```
 
 Le entrega el texto al Claude Code o al Codex del panel y espera hasta 10 segundos a que el agente empiece su turno. Si no empieza, sale con el código 1.
+
+## `tyba focus`, `close` y `resize`
+
+```bash
+tyba resize 2 30
+```
+
+Hacen lo mismo que el clic, la × y arrastrar el divisor en la app. `close` rechaza un panel con un agente trabajando o esperándote, que la app preguntaría antes de cerrar: ciérralo desde la app. `resize` sale con 1 si el panel está solo en su pestaña.
 
 ## Seguridad
 
