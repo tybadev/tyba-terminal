@@ -2,7 +2,7 @@
 name: tyba
 description: Use o comando `tyba` quando estiver rodando dentro de um pane do TYBA (env `TYBA_PANE` definido) para rodar comandos numa aba visível e ler o resultado, ler o que apareceu em outro pane, acompanhar outros agentes ou mandar mensagem a um agente parado.
 ---
-<!-- Gerado por `tyba skill`. Rode de novo depois de atualizar o TYBA. -->
+<!-- Gerado por `tyba skill`. Rode `tyba skill install` de novo depois de atualizar o TYBA. -->
 
 # CLI do TYBA
 
