@@ -1053,6 +1053,23 @@ fn cli_run(
     if cwd.as_deref().is_some_and(|dir| !dir.is_dir()) {
         return ControlResponse::error(cli::EXIT_USAGE, "--cwd não é uma pasta");
     }
+    // `--split`: acha o pane de quem chamou ANTES de criar a sessão — pane que
+    // não existe mais não deixa shell órfão para trás.
+    let split_origin = match request.split_of.as_deref() {
+        None => None,
+        Some(pane) => match SessionId::parse_str(pane)
+            .ok()
+            .and_then(|id| state.layout.pane_of_session(id))
+        {
+            Some(origin) => Some(origin),
+            None => {
+                return ControlResponse::error(
+                    cli::EXIT_TARGET,
+                    "o pane de onde o `--split` veio não está mais na tela",
+                )
+            }
+        },
+    };
     // Redige ANTES de cortar: cortada no meio, a senha de uma URL perde o `@`
     // e o padrão não casa mais — iria crua para o título no banco.
     let title: String = session::redact::redact(&command).chars().take(40).collect();
@@ -1085,7 +1102,21 @@ fn cli_run(
         Err(e) => return ControlResponse::error(EXIT_FAILURE, e.to_string()),
     };
     let id = session.id;
-    if let Err(e) = state.layout.open_session(id) {
+    let placed = match split_origin {
+        None => state.layout.open_session(id),
+        // Lado a lado, e o foco volta a quem chamou: o dono (ou o agente)
+        // segue digitando no pane dele, não no shell novo.
+        Some(origin) => match state.layout.split_pane(origin, layout::SplitKind::V, id) {
+            Ok(_) => state.layout.focus_pane(origin),
+            Err(e) => {
+                // O pane sumiu entre achar e dividir: o shell novo não fica
+                // rodando fora da tela.
+                dispose_shells(&state, &[id]);
+                Err(e)
+            }
+        },
+    };
+    if let Err(e) = placed {
         return ControlResponse::error(EXIT_FAILURE, e.to_string());
     }
     emit_layout(app, &state);

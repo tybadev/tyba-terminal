@@ -45,10 +45,12 @@ uso:
   tyba ls [--json]       sessões e panes do TYBA aberto, com o estado do agente
   tyba capture <pane> [--lines N] [--json]
                          o scrollback do pane, já redigido (sem segredos)
-  tyba run [--wait] [--cwd DIR] [--json] -- <comando>
+  tyba run [--wait] [--split] [--cwd DIR] [--json] -- <comando>
                          abre uma aba com um shell e digita o comando nela;
-                         com --wait, espera o fim e devolve a saída (redigida)
-                         e sai com o código do comando
+                         com --split, divide o seu pane (lado a lado) em vez
+                         de abrir aba, e o foco fica com você; com --wait,
+                         espera o fim e devolve a saída (redigida) e sai com
+                         o código do comando
   tyba send <pane> [--json] [--] <texto>
                          manda o texto ao agente (claude, codex) do pane, só
                          com ele parado esperando você; nunca a um shell nem
@@ -86,6 +88,10 @@ pub struct ControlRequest {
     /// `run --wait`: responde só quando o comando termina.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wait: bool,
+    /// `run --split`: o pane de quem chamou (`TYBA_PANE`), que o pane novo
+    /// divide lado a lado. Sem ele, o `run` abre uma aba.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_of: Option<String>,
     /// `send`: o texto a entregar ao agente do pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -519,6 +525,15 @@ pub fn maybe_run_cli_mode() -> Option<i32> {
 struct Invocation {
     request: ControlRequest,
     json: bool,
+    /// `run --split`: o pane de origem vem do env, no [`run`], não daqui.
+    split: bool,
+}
+
+/// O pane que o `run --split` divide: o `TYBA_PANE` de quem chamou. Fora de
+/// um pane do TYBA não há o que dividir — erro de uso, antes de conectar.
+fn split_origin(pane: Option<String>) -> Result<String, String> {
+    pane.filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| "--split só funciona dentro de um pane do TYBA (falta TYBA_PANE)".into())
 }
 
 fn parse_args(args: &[String]) -> Result<Invocation, String> {
@@ -526,6 +541,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
     let mut json = false;
     let mut lines = None;
     let mut wait = false;
+    let mut split = false;
     let mut cwd = None;
     let mut command = None;
     let mut positional = Vec::new();
@@ -538,6 +554,10 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             }
             "--wait" if op == "run" => {
                 wait = true;
+                continue;
+            }
+            "--split" if op == "run" => {
+                split = true;
                 continue;
             }
             "--cwd" if op == "run" => {
@@ -587,11 +607,13 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         ("ls", []) if lines.is_none() => Ok(Invocation {
             request: request("ls", None),
             json,
+            split: false,
         }),
         ("ls", _) => Err("`tyba ls` não recebe pane nem --lines".into()),
         ("capture", [target]) => Ok(Invocation {
             request: request("capture", Some(target.clone())),
             json,
+            split: false,
         }),
         ("capture", []) => Err("falta o pane: `tyba capture <pane>`".into()),
         ("capture", _) => Err("`tyba capture` recebe um pane só".into()),
@@ -604,12 +626,14 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     ..request("run", None)
                 },
                 json,
+                split,
             }),
             _ => Err("falta o comando: `tyba run -- <comando>`".into()),
         },
         ("events", []) if lines.is_none() => Ok(Invocation {
             request: request("events", None),
             json,
+            split: false,
         }),
         ("events", _) => Err("`tyba events` não recebe pane nem --lines".into()),
         ("send", [target, words @ ..]) if lines.is_none() => {
@@ -627,6 +651,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     ..request("send", Some(target.clone()))
                 },
                 json,
+                split: false,
             })
         }
         ("send", _) => Err("uso: `tyba send <pane> <texto>`".into()),
@@ -657,13 +682,22 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
             Err(_) => EXIT_FAILURE,
         };
     }
-    let invocation = match parse_args(args) {
+    let mut invocation = match parse_args(args) {
         Ok(i) => i,
         Err(message) => {
             let _ = writeln!(err, "tyba: {message}\n\n{USAGE}");
             return EXIT_USAGE;
         }
     };
+    if invocation.split {
+        match split_origin(std::env::var("TYBA_PANE").ok()) {
+            Ok(pane) => invocation.request.split_of = Some(pane),
+            Err(message) => {
+                let _ = writeln!(err, "tyba: {message}");
+                return EXIT_USAGE;
+            }
+        }
+    }
     if invocation.request.op == "events" {
         return events::watch(socket, invocation.json, out, err);
     }
