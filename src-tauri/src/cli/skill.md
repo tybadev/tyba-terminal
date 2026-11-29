@@ -18,7 +18,8 @@ tyba run --wait -- 'cargo test 2>&1 | tail -40'
 Abre uma aba nova, roda o comando, imprime a saída (redigida) e sai com o
 código do comando. Prefira isto a rodar escondido quando a pessoa quer ver o
 progresso (testes longos, build, servidor). `--cwd <pasta>` escolhe a pasta.
-Sem `--wait`, imprime o id do pane e volta na hora.
+`--split` divide o seu pane (lado a lado) em vez de abrir aba, e o foco fica
+com você. Sem `--wait`, imprime o id do pane e volta na hora.
 
 ## Ver o que existe e o que apareceu
 

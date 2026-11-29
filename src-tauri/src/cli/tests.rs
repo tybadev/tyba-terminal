@@ -826,3 +826,45 @@ fn skill_prints_a_claude_skill_without_touching_the_app() {
     }
     assert_eq!(run_capture(&["skill", "x"], &socket).0, EXIT_USAGE);
 }
+
+#[test]
+fn run_split_is_a_flag_of_run_only() {
+    let parsed = parse_args(&args(&["run", "--split", "--wait", "--", "cargo", "test"])).unwrap();
+    assert!(parsed.split && parsed.request.wait);
+    assert_eq!(parsed.request.command.as_deref(), Some("cargo test"));
+    // O pane de origem não vem do parse: o `run` lê o env depois.
+    assert_eq!(parsed.request.split_of, None);
+    assert!(!parse_args(&args(&["run", "--", "ls"])).unwrap().split);
+    // Depois do `--`, `--split` é do comando.
+    let parsed = parse_args(&args(&["run", "--", "ls", "--split"])).unwrap();
+    assert!(!parsed.split);
+    assert_eq!(parsed.request.command.as_deref(), Some("ls --split"));
+    for bad in [
+        &["ls", "--split"][..],
+        &["capture", "1", "--split"],
+        &["send", "1", "--split"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn split_outside_a_tyba_pane_is_a_usage_error() {
+    assert!(split_origin(None).is_err());
+    assert!(split_origin(Some("  ".into())).is_err());
+    let id = SessionId::new_v4().to_string();
+    assert_eq!(split_origin(Some(id.clone())), Ok(id));
+}
+
+#[test]
+fn split_origin_travels_in_the_request_and_is_omitted_without_it() {
+    let plain = serde_json::to_value(run_request("ls")).unwrap();
+    assert!(plain.get("split_of").is_none());
+    let split = ControlRequest {
+        split_of: Some("abc".into()),
+        ..run_request("ls")
+    };
+    let back: ControlRequest =
+        serde_json::from_value(serde_json::to_value(&split).unwrap()).unwrap();
+    assert_eq!(back.split_of.as_deref(), Some("abc"));
+}
