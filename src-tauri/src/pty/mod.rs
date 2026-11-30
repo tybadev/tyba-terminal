@@ -1166,7 +1166,36 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// O mesmo registro, visível de qualquer thread (a emissora, num teste de
+/// ponta a ponta): sessão, o que foi gravado, comando e início.
+#[cfg(test)]
+static PERSISTED_ROWS: std::sync::Mutex<Vec<(String, &'static str, String, i64)>> =
+    std::sync::Mutex::new(Vec::new());
+
 fn persist(work: Persist) {
+    #[cfg(test)]
+    if let Ok(mut rows) = PERSISTED_ROWS.lock() {
+        rows.push(match &work {
+            Persist::History(r) => (
+                r.session_id.clone(),
+                "history",
+                r.command.clone(),
+                r.started_at_ms,
+            ),
+            Persist::Block(b) => (
+                b.session_id.clone(),
+                "block",
+                b.command.clone(),
+                b.started_at_ms,
+            ),
+            Persist::Checkpoint(c) => (
+                c.session_id.clone(),
+                "checkpoint",
+                c.command.clone(),
+                c.started_at_ms,
+            ),
+        });
+    }
     #[cfg(test)]
     PERSISTED.with(|log| {
         log.borrow_mut().push(match &work {
@@ -5074,18 +5103,20 @@ mod daemon_pool_tests {
     }
 
     /// D4: um comando longo começa com o app aberto e o app sai (⌘Q). Devolve
-    /// o id e o pid do líder, vivo no daemon.
-    fn command_then_cmd_q(daemon: &Daemon) -> (PtyId, u32) {
+    /// o id e o pid do líder, vivo no daemon. O comando só acaba (`fim`,
+    /// `133;D`) depois de `gate` (um trecho de shell que espera), e roda
+    /// `after` logo depois.
+    fn command_then_cmd_q(daemon: &Daemon, gate: &str, after: &str) -> (PtyId, u32) {
         use tauri::Listener;
         let id = PtyId::new_v4();
         let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
         // O shell integrado, à mão: prompt, o comando começa, escreve `meio`
-        // e só acaba (`fim`, `133;D`) quando a entrada chegar.
+        // e espera `gate` para acabar.
         let script = format!(
             "printf '\\033]633;P;tyba-prompt=1\\007antes\\n\\033]633;E;{}\\007\\033]133;C\\007'; \
-             sleep 0.2; printf 'meio\\n'; read x; \
-             printf 'fim\\n\\033]133;D;0\\007\\033]133;A\\007'; sleep 300",
-            b64("sleep 60; echo fim"),
+             sleep 0.2; printf 'meio\\n'; {gate}; \
+             printf 'fim\\n\\033]133;D;0\\007\\033]133;A\\007'; {after}; sleep 300",
+            b64(COMMAND),
         );
         let (exited, exit_seen) = std::sync::mpsc::channel();
         let app = tauri::test::mock_app();
@@ -5189,35 +5220,75 @@ mod daemon_pool_tests {
         }
     }
 
-    /// O teste do plano: comando longo, ⌘Q, o comando acaba com o app
-    /// fechado, abrir — o mesmo id e processo, e o replay fecha o bloco.
+    /// O comando dos testes do D4, como o shell o anuncia no `633;E`.
+    const COMMAND: &str = "sleep 60; echo fim";
+
+    /// O que a thread emissora gravou para a sessão `id`, esperando até
+    /// aparecerem `kinds` (histórico, bloco, checkpoint).
+    fn wait_persisted(id: PtyId, kinds: &[&str]) -> Vec<(&'static str, String, i64)> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let rows: Vec<_> = super::PERSISTED_ROWS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(session, ..)| *session == id.to_string())
+                .map(|(_, kind, command, started)| (*kind, command.clone(), *started))
+                .collect();
+            if kinds
+                .iter()
+                .all(|k| rows.iter().any(|(kind, ..)| kind == k))
+            {
+                return rows;
+            }
+            assert!(Instant::now() < deadline, "sem {kinds:?}: {rows:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_file(path: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "{path:?} não apareceu");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// O teste do plano: comando longo, ⌘Q, o comando acaba SOZINHO com o app
+    /// fechado — ninguém inscrito no daemon, então o fim é `Unseen` no anel —,
+    /// abrir: o mesmo id e processo, e o replay grava o bloco e o histórico.
     #[test]
     fn o_cmd_q_desliga_e_o_replay_fecha_o_bloco_que_acabou_com_o_app_fechado() {
         let daemon = daemon();
-        let (id, leader) = command_then_cmd_q(&daemon);
+        let go = daemon.dir.join("go");
+        let done = daemon.dir.join("done");
+        let (id, leader) = command_then_cmd_q(
+            &daemon,
+            &format!("while [ ! -e '{}' ]; do sleep 0.05; done", go.display()),
+            &format!(": > '{}'", done.display()),
+        );
 
-        // Com o app fechado, o comando acaba.
-        let other = crate::daemon::client::DaemonClient::connect(&daemon.dir.join("daemon.sock"))
-            .expect("conecta");
-        let info = other
-            .list()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == id)
-            .expect("vivo no daemon");
-        let back = other.reattach(&info).expect("religa para escrever");
-        back.pair.0.take_writer().unwrap().write_all(b"\n").unwrap();
-        let master: &dyn MasterPty = &*back.pair.0;
-        let remote = master
-            .downcast_ref::<crate::daemon::client::DaemonMaster>()
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        remote.detach().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        // Com o app fechado (sem cliente nenhum no PTY), o comando acaba.
+        std::fs::write(&go, b"").unwrap();
+        wait_file(&done);
+        // O daemon lê o `fim` do PTY para o anel logo depois.
+        std::thread::sleep(Duration::from_millis(200));
 
         let (pool, _app, states) = boot(&daemon, id);
         assert_eq!(pool.leader_pid(id), Some(leader), "o mesmo processo");
         wait_command_end(&states);
+        let rows = wait_persisted(id, &["history", "block"]);
+        for kind in ["history", "block"] {
+            assert_eq!(
+                rows.iter().filter(|(k, ..)| *k == kind).count(),
+                1,
+                "um {kind} só: {rows:?}"
+            );
+        }
+        assert!(
+            rows.iter().all(|(_, command, _)| command == COMMAND),
+            "{rows:?}"
+        );
         pool.kill(id).expect("kill");
     }
 
@@ -5226,7 +5297,7 @@ mod daemon_pool_tests {
     #[test]
     fn o_boot_religa_um_comando_em_curso_com_a_tela_do_anel() {
         let daemon = daemon();
-        let (id, leader) = command_then_cmd_q(&daemon);
+        let (id, leader) = command_then_cmd_q(&daemon, "read x", ":");
         let (pool, _app, states) = boot(&daemon, id);
         wait_screen(&pool, id, "meio");
         assert_eq!(pool.leader_pid(id), Some(leader), "o mesmo processo");
