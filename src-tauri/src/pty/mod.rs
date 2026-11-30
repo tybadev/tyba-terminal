@@ -567,6 +567,11 @@ impl ReplayCursor {
         parts
     }
 
+    /// O anel inteiro já passou (ou não havia anel).
+    fn done(&self) -> bool {
+        self.at >= self.cut.ring
+    }
+
     /// [`Self::split`] já em pedaços. O anel chega num bloco só, e a tela do
     /// core se limpa no `133;C` DEPOIS de ler o pedaço inteiro: a saída do
     /// comando que viesse junto sumiria. Ao vivo ela chega em leituras
@@ -650,6 +655,52 @@ mod replay_cursor_tests {
             cursor.split(4),
             vec![(Mode::Seen, 0..2), (Mode::Live, 2..4)]
         );
+    }
+
+    /// Achado do gate do D4: o anel cru no xterm.js faz ele responder a `CSI
+    /// 6n`, `CSI c` e `OSC 11;?` pelo `onData`, e a resposta vira digitação
+    /// no shell de agora. Do anel, a janela só recebe a foto do core, e só no
+    /// fim dele.
+    #[test]
+    fn nenhum_byte_do_anel_vai_cru_ao_webview() {
+        use super::{capture, ingest_piece, ScreenState};
+        let mut state = ScreenState::new(24, 80);
+        state.attach("main");
+        let mut machine = capture::CaptureMachine::new("s".into());
+        ingest_piece(
+            &mut state,
+            &mut machine,
+            b"visto\x1b[6n\x1b]11;?\x07",
+            0,
+            Mode::Seen,
+            false,
+        );
+        assert!(state.take_pending().is_none(), "nada do anel antes do fim");
+        ingest_piece(
+            &mut state,
+            &mut machine,
+            b"\x1b[cnao-visto\r\n",
+            0,
+            Mode::Unseen,
+            true,
+        );
+        let sent = state.take_pending().expect("a foto do core no fim do anel");
+        for query in [&b"\x1b[6n"[..], b"\x1b[c", b"\x1b]11;?"] {
+            assert!(
+                !sent.windows(query.len()).any(|w| w == query),
+                "consulta crua {query:?} na janela: {:?}",
+                String::from_utf8_lossy(&sent)
+            );
+        }
+        let text = String::from_utf8_lossy(&sent);
+        assert!(
+            text.contains("visto") && text.contains("nao-visto"),
+            "{text:?}"
+        );
+
+        // Depois do anel, o ao vivo segue como sempre.
+        ingest_piece(&mut state, &mut machine, b"agora", 0, Mode::Live, false);
+        assert_eq!(state.take_pending().as_deref(), Some(&b"agora"[..]));
     }
 
     #[test]
@@ -947,6 +998,34 @@ fn ingest_chunk(
     let actions = machine.on_chunk(chunk, now_ms, alt_screen);
     apply_screen(state, chunk, &actions);
     state.prompt_ready = machine.ready_at_prompt();
+    actions
+}
+
+/// [`ingest_chunk`] para um pedaço já cortado pelo [`ReplayCursor`].
+///
+/// Nenhum byte do anel (D4) vai cru ao webview: o xterm.js responde às
+/// consultas que ele traz (`CSI 6n`, `CSI c`, `OSC 11;?`) pelo `onData`, e a
+/// resposta entraria como digitação no shell de agora. O core processa o anel
+/// e a fila da janela fica vazia; no último pedaço dele, quem já está anexado
+/// recebe a foto do core (`contents_formatted`, que começa limpando a tela),
+/// a mesma do `attach`. Quem anexar depois recebe a foto pelo `attach`.
+fn ingest_piece(
+    state: &mut ScreenState,
+    machine: &mut capture::CaptureMachine,
+    chunk: &[u8],
+    now_ms: i64,
+    mode: Mode,
+    ring_ends: bool,
+) -> Vec<capture::Action> {
+    let actions = ingest_chunk(state, machine, chunk, now_ms);
+    if mode != Mode::Live {
+        // Antes do fim do anel a fila só tem bytes dele: o ao vivo vem depois.
+        state.pending.clear();
+        if ring_ends && state.attached() {
+            let snapshot = state.parser.screen().contents_formatted();
+            state.pending.extend_from_slice(&snapshot);
+        }
+    }
     actions
 }
 
@@ -1945,7 +2024,15 @@ impl PtyPool {
                             // visto refaz tela e captura sem gravar; nada do
                             // anel responde ao programa, alimenta o palpite
                             // de tela ou guarda checkpoint — é passado.
-                            for (mode, chunk) in replay.pieces(&whole) {
+                            let pieces = replay.pieces(&whole);
+                            // O último pedaço do anel: dali sai a foto da tela
+                            // para quem já está anexado (ver `ingest_piece`).
+                            let ring_end = if replay.done() {
+                                pieces.iter().rposition(|(mode, _)| *mode != Mode::Live)
+                            } else {
+                                None
+                            };
+                            for (i, (mode, chunk)) in pieces.into_iter().enumerate() {
                                 let live = mode == Mode::Live;
                                 // ANTES de o chunk seguir para o webview: a
                                 // resposta à detecção do OSC 7501 tem de chegar ao
@@ -1965,8 +2052,14 @@ impl PtyPool {
                                 // Um lock só do parse até a fila: ver `ingest_chunk`.
                                 let (actions, bracketed, cols, rows, snapshot) = {
                                     let mut screen = reader_screen.lock();
-                                    let actions =
-                                        ingest_chunk(&mut screen, &mut machine, chunk, now_ms());
+                                    let actions = ingest_piece(
+                                        &mut screen,
+                                        &mut machine,
+                                        chunk,
+                                        now_ms(),
+                                        mode,
+                                        ring_end == Some(i),
+                                    );
                                     if due {
                                         emit_pending(&mut screen, &app, &output_event);
                                     }
@@ -2173,7 +2266,12 @@ impl PtyPool {
         Some(Arc::clone(&self.ptys.lock().get(&id)?.screen))
     }
 
-    pub fn attach(&self, app: &AppHandle, window: &str, id: PtyId) -> Result<(), PtyError> {
+    pub fn attach<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        window: &str,
+        id: PtyId,
+    ) -> Result<(), PtyError> {
         let screen = self.screen_of(id).ok_or(PtyError::NotFound(id))?;
         let event = format!("pty://output/{id}");
         let mut state = screen.lock();
@@ -5135,6 +5233,88 @@ mod daemon_pool_tests {
         pool.write(id, b"\n").expect("write");
         wait_command_end(&states);
         pool.kill(id).expect("kill");
+    }
+
+    /// Achado do gate do D4: a janela que anexa enquanto o anel ainda passa
+    /// pela thread emissora não recebe byte cru dele — senão o xterm.js
+    /// responderia ao `CSI 6n` do passado como se fosse digitação. O anel é
+    /// grande de propósito, para o `attach` cair no meio do replay.
+    #[test]
+    fn a_janela_que_anexa_no_replay_nao_recebe_o_anel_cru() {
+        use tauri::Listener;
+        let daemon = daemon();
+        let id = PtyId::new_v4();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(
+            "awk 'BEGIN { for (i = 0; i < 20000; i++) printf \"linha %d\\033[6n\\007\\n\", i }'; \
+             printf 'fim-do-anel\\n'; sleep 300",
+        );
+        let first = tauri::test::mock_app();
+        pool.spawn(
+            first.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        wait_screen(&pool, id, "fim-do-anel");
+        pool.detach_daemon(Duration::from_secs(5));
+
+        let client = crate::daemon::client::DaemonClient::connect(&daemon.dir.join("daemon.sock"))
+            .expect("conecta");
+        let app = tauri::test::mock_app();
+        let sent = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&sent);
+        app.handle()
+            .listen_any(format!("pty://output/{id}"), move |event| {
+                let payload: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+                let data = payload["data"].as_str().unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap();
+                sink.lock().extend(bytes);
+            });
+        let boot = PtyPool::new();
+        boot.set_daemon(client);
+        let info = boot
+            .daemon_alive()
+            .into_iter()
+            .find(|p| p.id == id)
+            .expect("vivo");
+        boot.reattach(
+            app.handle().clone(),
+            &info,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("reattach");
+        boot.attach(app.handle(), "main", id).expect("attach");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = String::from_utf8_lossy(&sent.lock()).into_owned();
+            if text.contains("fim-do-anel") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "a tela do anel não chegou");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // O que ainda estiver na fila sai em ~16 ms.
+        std::thread::sleep(Duration::from_millis(300));
+        let sent = sent.lock().clone();
+        assert!(
+            !sent.windows(4).any(|w| w == b"\x1b[6n"),
+            "`CSI 6n` do anel chegou cru à janela"
+        );
+        boot.kill(id).expect("kill");
     }
 
     #[test]
