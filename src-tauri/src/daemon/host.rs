@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use uuid::Uuid;
 
-use super::protocol::{Frame, PtyInfo, Reply};
+use super::protocol::{Frame, Opaque, PtyInfo, Reply};
 
 /// Quanto da saída recente fica para quem religar. A tela e o histórico de
 /// 1000 linhas do app cabem com folga.
@@ -62,6 +62,8 @@ struct Pty {
     pid: Option<u32>,
     size: Mutex<(u16, u16)>,
     output: Mutex<Output>,
+    /// O metadado do app (D5): só em memória, só de volta pelo `list`.
+    meta: Option<Opaque>,
 }
 
 #[derive(Default)]
@@ -86,6 +88,7 @@ pub struct SpawnSpec {
     pub cwd: Option<String>,
     pub cols: u16,
     pub rows: u16,
+    pub meta: Option<Opaque>,
 }
 
 fn not_found(id: Uuid) -> String {
@@ -130,7 +133,7 @@ impl Host {
             .spawn_command(cmd)
             .map_err(|e| SpawnError::Refused(e.to_string()))?;
         drop(pair.slave);
-        self.adopt(spec.id, pair.master, child, spec.cols, spec.rows)
+        self.adopt(spec.id, pair.master, child, spec.cols, spec.rows, spec.meta)
     }
 
     /// O processo já existe daqui em diante: toda falha mata o grupo inteiro
@@ -143,6 +146,7 @@ impl Host {
         child: Box<dyn Child + Send + Sync>,
         cols: u16,
         rows: u16,
+        meta: Option<Opaque>,
     ) -> Result<Option<u32>, SpawnError> {
         let pid = child.process_id();
         let mut slot = ChildSlot {
@@ -175,6 +179,7 @@ impl Host {
                 written: 0,
                 seen: 0,
             }),
+            meta,
         });
         {
             let mut ptys = self.ptys.lock();
@@ -264,6 +269,7 @@ impl Host {
                     cols,
                     rows,
                     exited: pty.output.lock().exited,
+                    meta: pty.meta.clone(),
                 }
             })
             .collect();
@@ -565,7 +571,7 @@ mod tests {
 
         let host = Host::new();
         let id = Uuid::new_v4();
-        let result = host.adopt(id, Box::new(NoReader(pair.master)), child, 80, 24);
+        let result = host.adopt(id, Box::new(NoReader(pair.master)), child, 80, 24, None);
 
         assert!(matches!(result, Err(SpawnError::Aborted(_))), "{result:?}");
         assert!(host.is_empty(), "o PTY não ficou na tabela");

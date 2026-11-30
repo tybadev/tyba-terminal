@@ -27,8 +27,14 @@ use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, Pt
 use uuid::Uuid;
 
 use super::protocol::{
-    read_frame, write_frame, Frame, PtyInfo, Reply, Request, MAX_BODY_BYTES, PROTOCOL_VERSION,
+    read_frame, write_frame, Frame, Opaque, PtyInfo, Reply, Request, MAX_BODY_BYTES,
+    PROTOCOL_VERSION,
 };
+
+/// O token do pane (M6-B) no env do processo. O daemon o guarda como
+/// metadado opaco e o devolve no `list` (D5): o app religado reconhece os
+/// eventos do plugin de um processo que nasceu antes do ⌘Q.
+const PANE_TOKEN_ENV: &str = "TYBA_PANE_TOKEN";
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Teto de uma resposta comum. O daemon responde na hora (a escrita vai para
@@ -423,7 +429,8 @@ impl DaemonClient {
 
     /// Sobe `cmd` num PTY do daemon e já liga a saída dele. O id é o da
     /// sessão. O env vai INTEIRO (o do daemon nunca vaza para o processo), e
-    /// o `cmd` chega aqui já montado — com a `Sandbox` aplicada pelo app.
+    /// o `cmd` chega aqui já montado — com a `Sandbox` aplicada pelo app. O
+    /// token do pane, se houver, vai também como metadado (D5).
     pub fn spawn(
         self: &Arc<Self>,
         id: Uuid,
@@ -451,6 +458,10 @@ impl DaemonClient {
             ),
             None => None,
         };
+        let meta = cmd
+            .get_env(PANE_TOKEN_ENV)
+            .and_then(|t| t.to_str())
+            .map(|t| Opaque(t.to_string()));
         let pid = match self.request(
             |seq| Request::Spawn {
                 seq,
@@ -460,6 +471,7 @@ impl DaemonClient {
                 cwd,
                 cols: size.cols,
                 rows: size.rows,
+                meta,
             },
             Vec::new(),
             self.spawn_timeout,

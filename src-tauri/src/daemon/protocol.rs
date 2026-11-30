@@ -13,7 +13,9 @@ use uuid::Uuid;
 /// diferentes não conversam: o `hello` recusa.
 /// v3 (D4): o `seen` do `Attached` — um daemon v2 responderia sempre 0, e o
 /// app regravaria como novo o que já tinha gravado.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// v4 (D5): o `meta` do `Spawn` e do `PtyInfo` — um daemon v3 o jogaria fora,
+/// e o app religado perderia o token do pane sem saber.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// O env inteiro de um shell de login cabe com folga; um cabeçalho maior que
 /// isto é lixo ou ataque.
@@ -38,6 +40,9 @@ pub enum Request {
         cwd: Option<String>,
         cols: u16,
         rows: u16,
+        /// Guardado só em memória e devolvido no `List` (D5).
+        #[serde(default)]
+        meta: Option<Opaque>,
     },
     /// Os bytes vão no corpo.
     Write {
@@ -82,6 +87,23 @@ pub struct PtyInfo {
     /// `None` enquanto vive; `Some(código)` depois que o processo saiu (o
     /// código é `None` quando o sistema não contou).
     pub exited: Option<Option<i32>>,
+    /// O que o app pediu para guardar no `spawn` (D5).
+    #[serde(default)]
+    pub meta: Option<Opaque>,
+}
+
+/// Um metadado do app por PTY que o daemon guarda sem ler: hoje, o
+/// `TYBA_PANE_TOKEN` do pane (D5), que o app religado precisa reconhecer.
+/// Vive só na memória do daemon e volta só pelo socket ao app; o `Debug` não
+/// o mostra, para nunca cair num log (princípio 10).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Opaque(pub String);
+
+impl std::fmt::Debug for Opaque {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opaque(..)")
+    }
 }
 
 /// O que o daemon manda.
