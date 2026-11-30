@@ -176,6 +176,7 @@ mod tests {
             hosted_agent: None,
             events: Vec::new(),
             waiting_you: None,
+            resume: None,
         };
         if started {
             n.status = NodeStatus::Done;

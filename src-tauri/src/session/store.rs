@@ -5685,6 +5685,7 @@ mod tests {
             hosted_agent: None,
             events: Vec::new(),
             waiting_you: None,
+            resume: None,
         };
         let path = dir.path().join("tyba.db");
         let graph = Graph {

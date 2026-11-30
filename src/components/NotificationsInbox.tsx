@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowRight, Check, Clock, GithubLogo, WarningCircle, X, type Icon } from "@phosphor-icons/react";
+import {
+  ArrowCounterClockwise,
+  ArrowRight,
+  Check,
+  Clock,
+  GithubLogo,
+  WarningCircle,
+  X,
+  type Icon,
+} from "@phosphor-icons/react";
 
 import { Button, buttonVariants } from "@/components/ui/button";
 import { SegmentedControl } from "@/components/ui/segmented";
@@ -36,6 +45,7 @@ import {
   type SessionId,
 } from "../lib/ipc";
 import { useNow } from "./ui/loading";
+import { InterruptedCard, useInterrupted, type ResumedNode } from "./orbit/InterruptedCard";
 
 const FILTERS: { key: NotificationFilter; label: string }[] = [
   { key: "all", label: "notifFilterAll" },
@@ -115,6 +125,7 @@ export function NotificationsInbox({
   onOpenChange,
   onGoToSession,
   onBadgeChange,
+  onResumedNode,
 }: {
   sessions: Session[];
   approvals: ApprovalRequest[];
@@ -124,6 +135,8 @@ export function NotificationsInbox({
   /** Contagem do item Inbox da lateral (quadro PropostaClaro): a coluna não
    *  tem botão próprio, quem abre é a lateral. */
   onBadgeChange: (count: number) => void;
+  /** "Retomar" de um agente interrompido (A6): ir ao nó no Orbit. */
+  onResumedNode: (node: ResumedNode) => void;
 }) {
   const { t } = useTranslation();
   const [feedbackFor, setFeedbackFor] = useState<number | null>(null);
@@ -191,11 +204,17 @@ export function NotificationsInbox({
     [history],
   );
   const shown = useMemo(() => filterEntries(past, filter), [past, filter]);
-  const badge = attentionCount(approvals.length, entries);
+  // Agentes interrompidos (A6): um card a mais em "Precisa de você".
+  const interrupted = useInterrupted((node) => {
+    onResumedNode(node);
+    onOpenChange(false);
+  });
+  const interruptedCards = interrupted.rows.length > 0 ? 1 : 0;
+  const badge = attentionCount(approvals.length, entries) + interruptedCards;
   useEffect(() => onBadgeChange(badge), [badge, onBadgeChange]);
   // Só o histórico: os pedidos pendentes do TYBA têm a seção "Precisa de você".
   const unread = unreadCount(history);
-  const liveCount = approvals.length + nativeWaiting.length;
+  const liveCount = approvals.length + nativeWaiting.length + interruptedCards;
   const now = useNow(open && liveCount > 0);
 
   const goToSession = (sessionId: SessionId) => {
@@ -526,6 +545,20 @@ export function NotificationsInbox({
             {liveCount > 0 && (
               <section aria-label={t("notifNeedsYou")}>
                 <div className={SEC}>{t("notifNeedsYou")}</div>
+                {interruptedCards > 0 && (
+                  <InterruptedCard
+                    state={interrupted}
+                    className={`motion-safe:animate-tyba-pop-in ${ITEM} ${ITEM_NEED}`}
+                    titleClass={TITLE}
+                    descClass={DESC}
+                    metaClass={META}
+                    actsClass={ACTS}
+                    glyph={<Glyph icon={ArrowCounterClockwise} tone="amber" label={t("orbitInterruptedTitle")} />}
+                    primary={BTN_PRIMARY}
+                    glass={BTN_GLASS}
+                    ghost={BTN_GHOST}
+                  />
+                )}
                 {approvals.map(approvalCard)}
                 {nativeWaiting.map(nativeCard)}
               </section>

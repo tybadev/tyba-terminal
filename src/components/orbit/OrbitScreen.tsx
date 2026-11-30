@@ -257,7 +257,9 @@ export function OrbitScreen({
  * sessão: o `nonce` repete o pedido para a mesma sessão.
  */
 export interface FocusSessionRequest {
-  sessionId: string;
+  sessionId?: string;
+  /** O nó a abrir direto, sem procurar a sessão (o "Retomar" do aviso A6). */
+  node?: { graphId: string; runId: string; nodeId: string };
   nonce: number;
 }
 
@@ -1239,10 +1241,16 @@ function OrbitInner({
   );
   useEffect(() => {
     if (!focusSession) return;
+    if (focusSession.node) {
+      setGoTo(focusSession.node);
+      return;
+    }
+    const sessionId = focusSession.sessionId;
+    if (!sessionId) return;
     let alive = true;
     void (async () => {
       for (const g of await listGraphs()) {
-        const hit = findSessionNode(await runsList(g.id), focusSession.sessionId);
+        const hit = findSessionNode(await runsList(g.id), sessionId);
         if (hit) {
           if (alive) setGoTo({ graphId: g.id, ...hit });
           return;
@@ -1260,8 +1268,14 @@ function OrbitInner({
       if (want.id !== goTo.graphId) switchTo({ id: goTo.graphId, fresh: false });
       return;
     }
-    // O histórico do grafo recém-aberto ainda está chegando.
-    if (!runView.runs.some((r) => r.id === goTo.runId)) return;
+    // O histórico do grafo recém-aberto ainda está chegando; o run que nasceu
+    // fora da tela (o "Retomar") com o grafo já aberto, a tela lê.
+    if (!runView.runs.some((r) => r.id === goTo.runId)) {
+      void runGet(goTo.runId)
+        .then((r) => r && dispatchRun({ type: "update", run: r }))
+        .catch(() => {});
+      return;
+    }
     setGoTo(null);
     dispatchRun({ type: "select", runId: goTo.runId });
     setFocusNode(goTo.nodeId);

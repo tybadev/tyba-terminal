@@ -2438,6 +2438,9 @@ pub struct FreeAgentSpec {
     /// Nó de agente do Orbit: a sessão ganha o servidor MCP do Orbit
     /// (`tyba _orbit-mcp`) e o socket dela atende as ferramentas.
     pub orbit_tools: Option<crate::orbit::orchestrator::ToolHandler>,
+    /// "Retomar" do nó ([`crate::orbit::resume`]): a conversa nativa que o
+    /// CLI retoma (`claude --resume`/`codex resume`), sem prompt.
+    pub resume: Option<String>,
 }
 
 /// O fim de turno como o hook do fio principal o viu. O status da sessão
@@ -2535,13 +2538,18 @@ pub(crate) fn build_free_command(
     exe: &Path,
     prompt: &str,
     mcp_args: &[String],
+    resume: Option<&str>,
 ) -> Result<FreeCommand, String> {
     use crate::sandbox::Sandbox;
 
+    // A última porta antes do argv: o id veio do disco (run gravado).
+    if resume.is_some_and(|id| !crate::agent::conversation::is_plausible(id)) {
+        return Err("id de conversa inválido para retomar".into());
+    }
     let worktree_root = crate::repo::toplevel(cwd)
         .map(|top| crate::repo::canonicalize_or(&top))
         .unwrap_or_else(|| cwd.to_path_buf());
-    let mut cmd = runner.build_command(cwd, env, hook_setup, None, None);
+    let mut cmd = runner.build_command(cwd, env, hook_setup, resume, None);
     // O servidor MCP do Orbit (só no orquestrador) antes do prompt.
     for arg in mcp_args {
         cmd.arg(arg);
@@ -2664,6 +2672,7 @@ pub fn spawn_free_agent(
         &exe,
         &spec.prompt,
         &mcp_args,
+        spec.resume.as_deref(),
     )?;
 
     ctx.subagents.register_session(id);
@@ -3541,6 +3550,7 @@ mod build_hosted_command_tests {
             &std::env::current_exe().unwrap(),
             prompt,
             &[],
+            None,
         )
         .expect("o agente do nó sempre monta")
     }
@@ -3622,6 +3632,7 @@ mod build_hosted_command_tests {
                 &exe,
                 "suba o ambiente",
                 &mcp,
+                None,
             )
             .unwrap();
             let argv = argv(&built.cmd);
@@ -3655,6 +3666,46 @@ mod build_hosted_command_tests {
         );
         let empty = free(&ClaudeCodeRunner, cwd.path(), runtime.path(), "");
         assert!(!argv(&empty.cmd).iter().any(|a| a.is_empty()));
+    }
+
+    /// "Retomar" do nó (A6): o CLI sobe na conversa, sem prompt, ainda atrás
+    /// do passthrough; id que não é plausível não chega ao argv.
+    #[test]
+    fn node_agent_resume_puts_the_conversation_on_the_argv() {
+        let cwd = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        // Fixture sintética: id inventado.
+        let id = "5f2a1c40-0000-4000-8000-00000000abcd";
+        let build = |runner: &dyn AgentRunner, resume: &str| {
+            let env = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
+            build_free_command(
+                runner,
+                cwd.path(),
+                &env,
+                &hook_setup(runtime.path()),
+                &runtime.path().join(HOOK_SOCKET_FILE),
+                runtime.path(),
+                &std::env::current_exe().unwrap(),
+                "",
+                &[],
+                Some(resume),
+            )
+        };
+        let claude = argv(&build(&ClaudeCodeRunner, id).unwrap().cmd);
+        let at = claude
+            .iter()
+            .position(|a| a == "--resume")
+            .expect("--resume");
+        assert_eq!(claude[at + 1], id, "{claude:?}");
+        assert_eq!(
+            claude.last().map(String::as_str),
+            Some(id),
+            "sem prompt: {claude:?}"
+        );
+        let codex = argv(&build(&CodexRunner, id).unwrap().cmd);
+        let at = codex.iter().position(|a| a == "resume").expect("resume");
+        assert_eq!(codex[at + 1], id, "{codex:?}");
+        assert!(build(&ClaudeCodeRunner, "--dangerously-skip").is_err());
     }
 
     #[test]

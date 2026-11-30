@@ -10007,6 +10007,67 @@ async fn orbit_terminal_open(
     .await?
 }
 
+/// Os agentes do Orbit que rodavam quando o app fechou (A6): o aviso do
+/// "Retomar". Nada retoma sem o clique do dono.
+#[tauri::command]
+fn orbit_interrupted(app: AppHandle) -> Vec<orbit::resume::Interrupted> {
+    app.state::<orbit::run::SharedRuns>().interrupted()
+}
+
+/// O grafo de um agente do aviso, pelas mesmas barreiras do ▶ e do Abrir
+/// (consentido, válido, segredos do chaveiro). `Ok(None)`: o grafo foi apagado.
+fn orbit_resume_graph(state: &AppState, graph_id: &str) -> Result<Option<orbit::Graph>, String> {
+    let Some(stored) = state
+        .store
+        .get_orbit_graph(graph_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let mut graph = orbit::run::startable(stored)?;
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+    orbit::secret::fill(&mut graph, &orbit::secret::Keychain)?;
+    Ok(Some(graph))
+}
+
+/// "Retomar" de um agente do aviso: `claude --resume`/`codex resume` na pasta
+/// em que ele rodava, como nó do grafo.
+#[tauri::command]
+async fn orbit_interrupted_resume(
+    app: AppHandle,
+    run_id: String,
+    node_id: String,
+) -> Result<orbit::run::Run, String> {
+    off_main(app, move |app, state| {
+        app.state::<orbit::run::SharedRuns>()
+            .resume_interrupted(&run_id, &node_id, &|g| orbit_resume_graph(&state, g))
+    })
+    .await?
+}
+
+/// "Retomar todos" do aviso (um clique do dono): o core retoma cada agente
+/// da lista e devolve o resultado de cada um; o que falha não segura os outros.
+#[tauri::command]
+async fn orbit_interrupted_resume_all(
+    app: AppHandle,
+) -> Result<Vec<orbit::resume::ResumeOutcome>, String> {
+    off_main(app, move |app, state| {
+        app.state::<orbit::run::SharedRuns>()
+            .resume_all_interrupted(&|g| orbit_resume_graph(&state, g))
+    })
+    .await
+}
+
+/// "Dispensar" o aviso do "Retomar": a lista some e nada retoma.
+#[tauri::command]
+fn orbit_interrupted_dismiss(app: AppHandle) {
+    app.state::<orbit::run::SharedRuns>().dismiss_interrupted();
+}
+
 /// Fecha o nó Terminal (⋯ → Fechar): mata o process group do shell e fecha a
 /// sessão ao vivo dele, parando os nós criados nela (salvo os mantidos).
 #[tauri::command]
@@ -11649,6 +11710,10 @@ pub fn run() {
             orbit_keep_created,
             orbit_runs_list,
             orbit_terminal_open,
+            orbit_interrupted,
+            orbit_interrupted_resume,
+            orbit_interrupted_resume_all,
+            orbit_interrupted_dismiss,
             orbit_terminal_close,
             orbit_service_logs_start,
             orbit_browser_native,

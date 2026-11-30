@@ -8112,6 +8112,12 @@ export default function App() {
                   onOpenChange={setInboxOpen}
                   onGoToSession={goToSession}
                   onBadgeChange={setInboxBadge}
+                  onResumedNode={(node) => {
+                    // Vai ao nó retomado no Orbit (o terminal de baixo larga o foco).
+                    (document.activeElement as HTMLElement | null)?.blur();
+                    setOrbitOpen(true);
+                    setOrbitFocus((f) => ({ node, nonce: (f?.nonce ?? 0) + 1 }));
+                  }}
                 />
               </ErrorBoundary>
 
