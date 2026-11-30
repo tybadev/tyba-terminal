@@ -8,7 +8,9 @@
 //! ([`target`]); `--json` estável; códigos de saída abaixo; `TYBA_SESSION` e
 //! `TYBA_PANE` no env de todo pane.
 
+pub mod events;
 pub mod target;
+pub mod waiters;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod server;
@@ -33,22 +35,47 @@ pub const EXIT_INTERRUPTED: i32 = 130;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 const CONTROL_SOCKET_FILE: &str = "control.sock";
-const SUBCOMMANDS: &[&str] = &["ls", "capture"];
+const SUBCOMMANDS: &[&str] = &[
+    "ls", "capture", "run", "events", "send", "skill", "focus", "close", "resize",
+];
 const CLI_MODE: &str = "_cli";
+/// A skill que ensina o Claude Code a usar a CLI (`tyba skill`).
+const SKILL: &str = include_str!("skill.md");
 
 const USAGE: &str = "\
 uso:
   tyba ls [--json]       sessões e panes do TYBA aberto, com o estado do agente
   tyba capture <pane> [--lines N] [--json]
                          o scrollback do pane, já redigido (sem segredos)
+  tyba run [--wait] [--split] [--cwd DIR] [--json] -- <comando>
+                         abre uma aba com um shell e digita o comando nela;
+                         com --split, divide o seu pane (lado a lado) em vez
+                         de abrir aba, e o foco fica com você; com --wait,
+                         espera o fim e devolve a saída (redigida) e sai com
+                         o código do comando
+  tyba send <pane> [--json] [--] <texto>
+                         manda o texto ao agente (claude, codex) do pane, só
+                         com ele parado esperando você; nunca a um shell nem
+                         a um prompt de permissão
+  tyba focus <pane>      leva o foco (workspace, aba e pane) para o pane
+  tyba close <pane>      fecha o pane, como o × do app; recusa agente
+                         rodando ou esperando você (feche pelo app)
+  tyba resize <pane> <N> o pane passa a ocupar N% (10–90) do split em volta
+  tyba skill             imprime a skill do Claude Code para esta CLI:
+                         mkdir -p ~/.claude/skills/tyba &&
+                         tyba skill > ~/.claude/skills/tyba/SKILL.md
+  tyba events [--json]   o que muda no TYBA aberto (pane abriu/fechou, estado
+                         do agente), uma linha por mudança, até o app fechar
 
 <pane>: id, rótulo, posição no `tyba ls` ou sufixo do id, nessa ordem.
+<comando>: uma linha de shell (`tyba run -- 'cargo test | tail'`). Passa
+pelo guarda-corpo do TYBA, e o shell nasce com o hook pre-push dele.
 
 A CLI fala com o app aberto: fechou o TYBA, os dados somem junto.
 Saída: 0 ok, 1 falha, 2 uso inválido, 3 alvo não achado/ambíguo,
        4 TYBA não está aberto, 130 interrompido.";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlRequest {
     pub v: u32,
     pub op: String,
@@ -58,6 +85,25 @@ pub struct ControlRequest {
     /// `capture --lines N`: só as últimas N linhas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines: Option<usize>,
+    /// `run`: a linha de shell a digitar no pane novo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// `run --cwd`: a pasta do pane novo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// `run --wait`: responde só quando o comando termina.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait: bool,
+    /// `run --split`: o pane de quem chamou (`TYBA_PANE`), que o pane novo
+    /// divide lado a lado. Sem ele, o `run` abre uma aba.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_of: Option<String>,
+    /// `resize`: a parte do split, em %, que o pane passa a ocupar (10–90).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+    /// `send`: o texto a entregar ao agente do pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -228,6 +274,160 @@ pub struct CaptureResult {
     pub lines: Vec<String>,
 }
 
+/// A saída de `tyba focus|close|resize --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutResult {
+    pub pane: String,
+}
+
+/// `tyba close` recusa o que o × do app perguntaria antes: agente rodando
+/// ou esperando você. A CLI não tem como perguntar ao dono.
+pub fn close_refusal(session: &Session) -> Option<&'static str> {
+    match (&session.kind, &session.status) {
+        (
+            SessionKind::Agent { .. },
+            SessionStatus::Running | SessionStatus::AwaitingInput { .. },
+        ) => Some("o agente do pane está rodando ou esperando você; feche pelo app"),
+        _ => None,
+    }
+}
+
+/// A saída do `tyba run --json`. Sem `--wait`, só o `pane`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunResult {
+    pub pane: String,
+    /// O código do comando; `null` quando o shell não disse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// A saída do comando, já redigida.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<String>>,
+}
+
+/// A saída do `tyba send --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendResult {
+    pub pane: String,
+    /// O agente começou o turno com o texto (o hook disse), dentro do prazo.
+    pub delivered: bool,
+}
+
+/// O texto do `send`, conferido antes de olhar o pane. Recusa o mesmo que o
+/// `run` (vazio, caractere de controle, o que o guarda-corpo recusa) e mais:
+/// - comando de barra (`/exit`, `/quit`…) e `exit`/`quit` soltos: fecham o
+///   agente, e o que vier depois cairia no shell de trás, sem o hook;
+/// - qualquer `/…`, porque o dono instala comandos próprios e a CLI não sabe
+///   o que cada um faz.
+pub fn checked_send_text(request: &ControlRequest) -> Result<String, ControlResponse> {
+    let raw = request.text.as_deref().unwrap_or("");
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(ControlResponse::error(EXIT_USAGE, "falta o texto"));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(ControlResponse::error(
+            EXIT_USAGE,
+            "o texto tem quebra de linha, TAB ou caractere de controle; mande uma linha só",
+        ));
+    }
+    // `!…` é o modo shell do Claude Code e do Codex: roda direto, sem
+    // ferramenta, e o hook do guarda-corpo (`PreToolUse`) nunca vê.
+    if text.starts_with('!') {
+        return Err(ControlResponse::error(
+            EXIT_FAILURE,
+            "texto que começa com `!` vira comando de shell no agente; use `tyba run`",
+        ));
+    }
+    if text.starts_with('/') || ["exit", "quit"].contains(&text.to_lowercase().as_str()) {
+        return Err(ControlResponse::error(
+            EXIT_FAILURE,
+            "comando de barra e exit/quit não passam pelo `tyba send`; digite no pane",
+        ));
+    }
+    if let Some(reason) = crate::agent::guard_rail::guard_rail(text) {
+        return Err(ControlResponse::error(EXIT_FAILURE, reason));
+    }
+    Ok(text.to_string())
+}
+
+/// Por que o `send` NÃO escreve neste pane (`None` = pode). Só entrega a um
+/// agente parado esperando o próximo prompt:
+/// - `agent_in_front`: o agente é quem está na frente do terminal (sessão de
+///   agente, ou o claude/codex digitado no shell como grupo em primeiro
+///   plano). Sem isso o texto viraria comando de um shell sem o hook
+///   pre-push, ou entrada de outro programa;
+/// - `idle`: o status `Idle`, que só vem de hook (fim de turno). Trabalhando,
+///   o agente pode abrir um prompt de permissão a qualquer instante, e um
+///   texto que começa com `1` o aprovaria; esperando aprovação, é o próprio
+///   prompt. A fila de prompts usa a mesma régua;
+/// - `at_prompt`: o shell do pane está no prompt (o agente saiu): recusa.
+pub fn send_refusal(
+    agent_in_front: bool,
+    idle: bool,
+    at_prompt: Option<bool>,
+) -> Option<&'static str> {
+    if !agent_in_front || at_prompt == Some(true) {
+        return Some("nenhum agente no pane; para rodar comando, use `tyba run`");
+    }
+    if !idle {
+        return Some(
+            "o agente não está parado esperando você (trabalhando ou pedindo permissão); tente quando o turno acabar",
+        );
+    }
+    None
+}
+
+/// O comando do `run`, conferido antes de qualquer pane nascer. Recusa:
+/// - linha vazia;
+/// - caractere de controle (quebra de linha, TAB, `ESC`, `^C`…): o texto é
+///   DIGITADO num shell, e o editor de linha age neles depois do guarda-corpo
+///   ter olhado: um `\n` vira dois comandos, um TAB completa `unset GIT_CONFI`
+///   para `GIT_CONFIG_COUNT` (no TAB, use `$'\t'`);
+/// - o que o guarda-corpo fixo recusa (merge/aprovação de PR, desligar o
+///   hook pre-push), com a mesma mensagem que o agente recebe.
+pub fn checked_run_command(request: &ControlRequest) -> Result<String, ControlResponse> {
+    let raw = request.command.as_deref().unwrap_or("");
+    let command = raw.trim();
+    if command.is_empty() {
+        return Err(ControlResponse::error(EXIT_USAGE, "falta o comando"));
+    }
+    // No texto CRU: o `trim` também come TAB e quebra de linha das pontas.
+    if raw.chars().any(char::is_control) {
+        return Err(ControlResponse::error(
+            EXIT_USAGE,
+            "o comando tem quebra de linha, TAB ou caractere de controle; mande uma linha só",
+        ));
+    }
+    if let Some(reason) = crate::agent::guard_rail::guard_rail(command) {
+        return Err(ControlResponse::error(EXIT_FAILURE, reason));
+    }
+    Ok(command.to_string())
+}
+
+/// A linha que o `run` digita: o comando inteiro entre aspas simples, dentro
+/// de um `eval`. O shell interativo expande histórico (`!#:1`, `!?texto?`)
+/// na linha DIGITADA, antes de rodar — o guarda-corpo veria uma coisa e o
+/// shell rodaria outra. Entre aspas simples nem o bash nem o zsh expandem `!`,
+/// e o `eval` não expande histórico; funções e aliases do dono seguem valendo.
+pub fn typed_run_line(command: &str) -> String {
+    format!("eval '{}'", command.replace('\'', "'\\''"))
+}
+
+/// O bloco que fechou, já como resposta: texto extraído no tamanho da tela e
+/// redigido antes de sair do app.
+pub fn run_result(pane: String, done: waiters::Done) -> RunResult {
+    let (lines, _) = crate::blocks::extract_lines(&done.bytes, done.cols, done.rows);
+    let lines = crate::blocks::redact_lines(lines)
+        .into_iter()
+        .map(|l| l.text)
+        .collect();
+    RunResult {
+        pane,
+        exit_code: done.exit_code,
+        lines: Some(lines),
+    }
+}
+
 /// Lado do app: responde um pedido já autenticado (peer do mesmo usuário).
 /// `scrollback` lê o texto CRU de um pane (`PtyPool::scrollback_lines`); a
 /// redação acontece aqui, antes de qualquer byte sair.
@@ -262,6 +462,16 @@ pub fn handle(
 }
 
 /// O id do pane que `target` nomeia, ou a resposta de erro do contrato.
+/// O alvo, como o dono digitou, para o id do pane (o mesmo contrato do
+/// `capture`).
+pub fn resolve_target(
+    layout: &LayoutState,
+    sessions: &[Session],
+    target: &str,
+) -> Result<String, ControlResponse> {
+    resolve_pane(&build_listing(layout, sessions), target)
+}
+
 fn resolve_pane(listing: &Listing, target: &str) -> Result<String, ControlResponse> {
     let panes: Vec<&PaneEntry> = listing.workspaces.iter().flat_map(|w| &w.panes).collect();
     let refs: Vec<target::PaneRef<'_>> = panes
@@ -342,18 +552,57 @@ pub fn maybe_run_cli_mode() -> Option<i32> {
 struct Invocation {
     request: ControlRequest,
     json: bool,
+    /// `run --split`: o pane de origem vem do env, no [`run`], não daqui.
+    split: bool,
+}
+
+/// O pane que o `run --split` divide: o `TYBA_PANE` de quem chamou. Fora de
+/// um pane do TYBA não há o que dividir — erro de uso, antes de conectar.
+fn split_origin(pane: Option<String>) -> Result<String, String> {
+    pane.filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| "--split só funciona dentro de um pane do TYBA (falta TYBA_PANE)".into())
 }
 
 fn parse_args(args: &[String]) -> Result<Invocation, String> {
     let (op, rest) = args.split_first().ok_or("falta o subcomando")?;
     let mut json = false;
     let mut lines = None;
+    let mut wait = false;
+    let mut split = false;
+    let mut cwd = None;
+    let mut command = None;
     let mut positional = Vec::new();
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         let value = match arg.as_str() {
             "--json" => {
                 json = true;
+                continue;
+            }
+            "--wait" if op == "run" => {
+                wait = true;
+                continue;
+            }
+            "--split" if op == "run" => {
+                split = true;
+                continue;
+            }
+            "--cwd" if op == "run" => {
+                let dir = PathBuf::from(rest.next().ok_or("--cwd pede uma pasta")?);
+                // Relativo vale a partir de quem chamou, não da pasta do app.
+                let dir = if dir.is_absolute() {
+                    dir
+                } else {
+                    std::env::current_dir()
+                        .map_err(|e| format!("--cwd relativo sem pasta atual: {e}"))?
+                        .join(dir)
+                };
+                cwd = Some(dir.to_string_lossy().into_owned());
+                continue;
+            }
+            "--" if op == "run" || op == "send" => {
+                let words: Vec<&str> = rest.by_ref().map(String::as_str).collect();
+                command = Some(words.join(" "));
                 continue;
             }
             "--lines" => Some(rest.next().ok_or("--lines pede um número")?.as_str()),
@@ -379,19 +628,88 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         op: op.into(),
         target,
         lines,
+        ..Default::default()
     };
     match (op.as_str(), positional.as_slice()) {
         ("ls", []) if lines.is_none() => Ok(Invocation {
             request: request("ls", None),
             json,
+            split: false,
         }),
         ("ls", _) => Err("`tyba ls` não recebe pane nem --lines".into()),
         ("capture", [target]) => Ok(Invocation {
             request: request("capture", Some(target.clone())),
             json,
+            split: false,
         }),
         ("capture", []) => Err("falta o pane: `tyba capture <pane>`".into()),
         ("capture", _) => Err("`tyba capture` recebe um pane só".into()),
+        ("run", []) if lines.is_none() => match command {
+            Some(command) if !command.trim().is_empty() => Ok(Invocation {
+                request: ControlRequest {
+                    command: Some(command),
+                    cwd,
+                    wait,
+                    ..request("run", None)
+                },
+                json,
+                split,
+            }),
+            _ => Err("falta o comando: `tyba run -- <comando>`".into()),
+        },
+        ("events", []) if lines.is_none() => Ok(Invocation {
+            request: request("events", None),
+            json,
+            split: false,
+        }),
+        ("events", _) => Err("`tyba events` não recebe pane nem --lines".into()),
+        ("send", [target, words @ ..]) if lines.is_none() => {
+            let text = match (command, words.is_empty()) {
+                (Some(text), true) => text,
+                (None, false) => words.join(" "),
+                _ => return Err("o texto vem depois do pane, com ou sem `--`".into()),
+            };
+            if text.trim().is_empty() {
+                return Err("falta o texto: `tyba send <pane> <texto>`".into());
+            }
+            Ok(Invocation {
+                request: ControlRequest {
+                    text: Some(text),
+                    ..request("send", Some(target.clone()))
+                },
+                json,
+                split: false,
+            })
+        }
+        ("send", _) => Err("uso: `tyba send <pane> <texto>`".into()),
+        (op @ ("focus" | "close"), [target]) if lines.is_none() => Ok(Invocation {
+            request: request(op, Some(target.clone())),
+            json,
+            split: false,
+        }),
+        (op @ ("focus" | "close"), _) => Err(format!("uso: `tyba {op} <pane>`")),
+        ("resize", [target, percent]) if lines.is_none() => {
+            let percent = percent
+                .trim_end_matches('%')
+                .parse::<u8>()
+                .ok()
+                .filter(|n| (10..=90).contains(n))
+                .ok_or(format!(
+                    "o tamanho é um número de 10 a 90, veio '{percent}'"
+                ))?;
+            Ok(Invocation {
+                request: ControlRequest {
+                    percent: Some(percent),
+                    ..request("resize", Some(target.clone()))
+                },
+                json,
+                split: false,
+            })
+        }
+        ("resize", _) => Err("uso: `tyba resize <pane> <10–90>`".into()),
+        ("run", _) => {
+            Err("`tyba run` não recebe pane nem --lines; o comando vem depois de `--`".into())
+        }
         (other, _) => Err(format!("subcomando desconhecido: {other}")),
     }
 }
@@ -406,13 +724,35 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
         let _ = writeln!(out, "{USAGE}");
         return EXIT_OK;
     }
-    let invocation = match parse_args(args) {
+    if args.first().map(String::as_str) == Some("skill") {
+        if args.len() > 1 {
+            let _ = writeln!(err, "tyba: `tyba skill` não recebe argumentos\n\n{USAGE}");
+            return EXIT_USAGE;
+        }
+        return match out.write_all(SKILL.as_bytes()) {
+            Ok(()) => EXIT_OK,
+            Err(_) => EXIT_FAILURE,
+        };
+    }
+    let mut invocation = match parse_args(args) {
         Ok(i) => i,
         Err(message) => {
             let _ = writeln!(err, "tyba: {message}\n\n{USAGE}");
             return EXIT_USAGE;
         }
     };
+    if invocation.split {
+        match split_origin(std::env::var("TYBA_PANE").ok()) {
+            Ok(pane) => invocation.request.split_of = Some(pane),
+            Err(message) => {
+                let _ = writeln!(err, "tyba: {message}");
+                return EXIT_USAGE;
+            }
+        }
+    }
+    if invocation.request.op == "events" {
+        return events::watch(socket, invocation.json, out, err);
+    }
     let response = match exchange(socket, &invocation.request) {
         Ok(r) => r,
         Err((code, message)) => {
@@ -432,11 +772,28 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
         return response.code.unwrap_or(EXIT_FAILURE);
     }
     let result = response.result.unwrap_or(serde_json::Value::Null);
+    let exit = command_exit_code(&invocation, &result);
     let rendered = if invocation.json {
         Ok(format!("{result}\n"))
     } else if invocation.request.op == "capture" {
         serde_json::from_value::<CaptureResult>(result)
             .map(|c| c.lines.iter().map(|l| format!("{l}\n")).collect::<String>())
+    } else if invocation.request.op == "run" {
+        serde_json::from_value::<RunResult>(result).map(|r| match r.lines {
+            Some(lines) => lines.iter().map(|l| format!("{l}\n")).collect(),
+            None => format!("{}\n", r.pane),
+        })
+    } else if invocation.request.op == "send" {
+        serde_json::from_value::<SendResult>(result).map(|r| {
+            if r.delivered {
+                format!("entregue a {}\n", r.pane)
+            } else {
+                format!("escrito em {}, mas o agente não começou o turno\n", r.pane)
+            }
+        })
+    } else if matches!(invocation.request.op.as_str(), "focus" | "close" | "resize") {
+        // Deu certo, nada a dizer (como o `mv`); o `--json` leva o pane.
+        Ok(String::new())
     } else {
         serde_json::from_value::<Listing>(result).map(|l| render_listing(&l))
     };
@@ -448,8 +805,26 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
         }
     };
     match written {
-        Ok(()) => EXIT_OK,
+        Ok(()) => exit,
         Err(_) => EXIT_FAILURE,
+    }
+}
+
+/// `run --wait` sai com o código do comando, como o `ssh` e o `docker run`;
+/// fora do 0..=255 (ou sem código) vira falha. O resto sai com 0.
+fn command_exit_code(invocation: &Invocation, result: &serde_json::Value) -> i32 {
+    if invocation.request.op == "send" {
+        return match result.get("delivered").and_then(serde_json::Value::as_bool) {
+            Some(true) => EXIT_OK,
+            _ => EXIT_FAILURE,
+        };
+    }
+    if invocation.request.op != "run" || !invocation.request.wait {
+        return EXIT_OK;
+    }
+    match result.get("exit_code").and_then(serde_json::Value::as_i64) {
+        Some(code @ 0..=255) => code as i32,
+        _ => EXIT_FAILURE,
     }
 }
 
@@ -517,7 +892,10 @@ fn exchange(socket: &Path, request: &ControlRequest) -> Result<ControlResponse, 
         ));
     }
     let failure = |e: std::io::Error| (EXIT_FAILURE, format!("falha falando com o TYBA: {e}"));
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    // `run --wait` espera o comando, que pode levar horas: sem teto. O resto
+    // é leitura de estado, e 10 s é muito.
+    let timeout = (!request.wait).then(|| std::time::Duration::from_secs(10));
+    let _ = stream.set_read_timeout(timeout);
     let mut payload = serde_json::to_vec(request).map_err(|e| (EXIT_FAILURE, e.to_string()))?;
     payload.push(b'\n');
     (&stream).write_all(&payload).map_err(failure)?;
