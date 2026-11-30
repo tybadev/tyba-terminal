@@ -76,8 +76,10 @@ export function RobotIcon({ size = 15, className }: { size?: number; className?:
     );
     return () => running.forEach((a) => a?.cancel());
   }, []);
-  const accent = { fill: "var(--tyba-violet)" };
-  const eye = { fill: "var(--tyba-text)", transformBox: "fill-box", transformOrigin: "center" } as const;
+  // Lilás dos quadros no claro (`--tyba-robot-*`); nos outros temas, o
+  // violeta e a tinta do tema, como antes.
+  const accent = { fill: "var(--tyba-robot-accent, var(--tyba-violet))" };
+  const eye = { fill: "var(--tyba-robot-eye, var(--tyba-text))", transformBox: "fill-box", transformOrigin: "center" } as const;
   return (
     <svg
       viewBox="4 -8 76 92"
@@ -95,11 +97,11 @@ export function RobotIcon({ size = 15, className }: { size?: number; className?:
         width="72"
         height="58"
         rx="20"
-        style={{ fill: "color-mix(in srgb, var(--tyba-violet) 22%, var(--tyba-paper-solid))" }}
+        style={{ fill: "var(--tyba-robot-body, color-mix(in srgb, var(--tyba-violet) 22%, var(--tyba-paper-solid)))" }}
       />
       <rect ref={(el) => void (eyes.current[0] = el)} x="23" y="35" width="12" height="16" rx="6" style={eye} />
       <rect ref={(el) => void (eyes.current[1] = el)} x="49" y="35" width="12" height="16" rx="6" style={eye} />
-      <rect x="22" y="74" width="40" height="8" rx="4" style={accent} />
+      <rect x="22" y="74" width="40" height="8" rx="4" style={{ fill: "var(--tyba-robot-mouth, var(--tyba-violet))" }} />
     </svg>
   );
 }
@@ -224,7 +226,7 @@ export function AgentsPanel({
         })()}
       </div>
 
-      <div className="max-h-[45vh] min-h-0 overflow-y-auto overflow-x-hidden px-3 pb-2.5 pt-1">
+      <div className="max-h-[45vh] min-h-0 overflow-y-auto overflow-x-hidden px-3 pb-2.5">
         {rounds.length === 0 ? (
           <p className="pt-2 text-[12px] leading-relaxed text-tyba-text-faint">
             {t("agentsEmpty")}
@@ -431,7 +433,7 @@ export function NowBox({
       // Quadro Agentes (g5-now): caixa clara com fio, AGORA em verde, a
       // ferramenta em azul e o comando numa linha (inteiro no hover e no
       // detalhe aberto).
-      className={`mt-2 mb-1 ml-[17px] flex min-w-0 gap-2.5 rounded-[10px] bg-tyba-paper-solid px-3 py-2 font-mono text-[12px] shadow-[inset_0_0_0_1px_var(--tyba-line),0_1px_2px_color-mix(in_srgb,var(--tyba-text)_4%,transparent)] ${
+      className={`mt-2 ml-[17px] flex min-w-0 gap-2.5 rounded-[10px] bg-[var(--tyba-control-bg)] px-3 py-2 font-mono text-[12px] shadow-[inset_0_0_0_1px_var(--tyba-line),0_1px_2px_color-mix(in_srgb,var(--tyba-text)_4%,transparent)] ${
         compact ? "items-center whitespace-nowrap" : "items-start"
       }`}
     >

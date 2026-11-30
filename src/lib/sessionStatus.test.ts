@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 
 import {
   connectingHostIds,
+  liveSessionsByHost,
   awaitingLabelKey,
   awaitsDecision,
   isFinishedStatus,
@@ -345,6 +346,34 @@ describe("connectingHostIds", () => {
     for (const connection of ["live", "reconnecting", "dropped", "failed"] as const) {
       expect(connectingHostIds([session({ connection })]).size).toBe(0);
     }
+  });
+});
+
+describe("liveSessionsByHost", () => {
+  const session = (over: Partial<Session>): Session => ({
+    id: "s",
+    kind: { type: "ssh", host_id: "h1" },
+    title: "",
+    repo_root: null,
+    worktree: null,
+    status: { state: "running" },
+    attention: false,
+    created_at: "",
+    connection: "live",
+    ...over,
+  });
+
+  test("conta só SSH Session conectada e viva, por Host, na ordem", () => {
+    const byHost = liveSessionsByHost([
+      session({ id: "a" }),
+      session({ id: "b", kind: { type: "ssh", host_id: "h2" } }),
+      session({ id: "c" }),
+      session({ id: "d", connection: "reconnecting" }),
+      session({ id: "e", connection: "connecting" }),
+      session({ id: "f", status: { state: "exited", code: 0 } as Session["status"] }),
+      session({ id: "g", kind: { type: "shell" } }),
+    ]);
+    expect(Object.fromEntries(byHost)).toEqual({ h1: ["a", "c"], h2: ["b"] });
   });
 });
 

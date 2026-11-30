@@ -114,8 +114,27 @@ export function AgentsSidebar({ rows, open, onSelect, subagents }: Props) {
   // ambígua exige olhar as outras.
   const marcas = useMemo(() => disambiguators(rows), [rows]);
   // Com algum turno rodando, redesenha a cada segundo para o tempo andar.
-  useNow(rows.some((row) => turnElapsedMs(row.session, 0) !== null));
-  if (rows.length === 0) return null;
+  useNow(
+    rows.some(
+      (row) => turnElapsedMs(row.session, 0) !== null || row.session.waiting_since_ms != null,
+    ),
+  );
+  if (rows.length === 0) {
+    // Vazia, a caixa tracejada do quadro SidebarVazia, com o robô. No trilho
+    // fechado não sobra lugar para texto.
+    if (!open) return null;
+    return (
+      <div className="tyba-vz mx-1 mb-1 mt-0.5 flex items-start gap-2.5 rounded-[12px] px-3 py-3.5 text-[12px] leading-[17px] text-tyba-text-muted">
+        <span className="opacity-80">
+          <RobotIcon size={22} />
+        </span>
+        <span className="flex flex-col gap-[3px]">
+          <b className="text-[12.5px] font-semibold text-tyba-text">{t("agentsEmptyTitle")}</b>
+          <span>{t("agentsEmptyHint")}</span>
+        </span>
+      </div>
+    );
+  }
   const now = Date.now();
 
   return (
@@ -143,17 +162,38 @@ export function AgentsSidebar({ rows, open, onSelect, subagents }: Props) {
         }
         const status = row.session.status;
         const turn = row.session.last_turn;
-        // Tempo só do que o core mediu: rodando, desde o começo do turno
-        // aberto; parado, desde o fim do último turno.
+        // Tempo só do que o core mediu: esperando o dono, desde quando ele
+        // passou a esperar; rodando, desde o começo do turno aberto; parado,
+        // desde o fim do último turno.
         const running = turnElapsedMs(row.session, now);
+        const waitingSince = row.session.waiting_since_ms;
         const time =
-          running !== null
+          marca && waitingSince != null
+            ? t("agentAgo", { time: ago(waitingSince, now) })
+            : running !== null
             ? formatElapsed(running)
             : status.state !== "running" && turn
               ? t("agentAgo", { time: ago(turn.ended_at_ms, now) })
               : null;
         const name = agentName(row);
-        const detail = values.detail ?? row.session.status_note ?? null;
+        // Quadro Sidebar: "quer rodar bun run test" quando pede permissão;
+        // rodando, o que ele faz e o saldo de linhas ("editando handoff.rs ·
+        // +18 −4"), só do que o core mandou.
+        const usage = row.session.agent_usage;
+        const lines =
+          status.state === "running" && (usage?.lines_added || usage?.lines_removed)
+            ? `+${usage?.lines_added ?? 0} −${usage?.lines_removed ?? 0}`
+            : null;
+        const asks =
+          status.state === "awaiting_input" && status.reason !== "reply" && status.hint
+            ? t("agentWantsToRun", { command: status.hint })
+            : null;
+        const detail =
+          asks ??
+          ([values.detail ?? row.session.status_note, lines].filter(Boolean).join(" · ") ||
+            null);
+        const stateText =
+          row.visual.labelKey === "sessionInProgress" ? t("sidebarRunning") : values.state_text;
         const subs = (subagents?.get(row.session.id)?.subagents ?? []).filter(
           (s) => s.status !== "done",
         );
@@ -166,7 +206,7 @@ export function AgentsSidebar({ rows, open, onSelect, subagents }: Props) {
             className={`flex shrink-0 flex-col gap-1 rounded-[10px] px-3 py-2.5 text-left transition-colors ${
               marca
                 ? "tyba-pill-on outline outline-[1.5px] -outline-offset-[1.5px] outline-tyba-amber-fill"
-                : "bg-tyba-raised/60 shadow-[inset_0_0_0_1px_var(--tyba-line)] hover:bg-tyba-raised/80"
+                : "bg-[var(--tyba-mk-ag-bg,color-mix(in_oklab,var(--tyba-raised)_60%,transparent))] shadow-[inset_0_0_0_1px_var(--tyba-line)] hover:bg-tyba-raised/80"
             }`}
           >
             <span
@@ -179,7 +219,7 @@ export function AgentsSidebar({ rows, open, onSelect, subagents }: Props) {
                 className={`size-[7px] shrink-0 rounded-full ${row.visual.dotClass}`}
               />
               <span className="min-w-0 truncate">
-                {marca ? t("agentNeedsYou") : capitalize(values.state_text)}
+                {marca ? t("agentNeedsYou") : capitalize(stateText)}
                 {time && ` · ${time}`}
               </span>
             </span>

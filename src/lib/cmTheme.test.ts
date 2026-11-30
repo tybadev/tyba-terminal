@@ -16,6 +16,10 @@ const ROLES: (keyof SyntaxPalette)[] = [
   "variable",
   "tag",
   "invalid",
+  "flow",
+  "literal",
+  "property",
+  "bracket",
 ];
 
 describe("cmPalette", () => {
@@ -28,12 +32,15 @@ describe("cmPalette", () => {
     }
   });
 
-  it("segue os mockups Editor/EditorClaro — paletas distintas", () => {
+  it("segue os mockups Editor e Files (claro) — paletas distintas", () => {
     expect(cmPalette(true).keyword).toBe("#c792ea");
     expect(cmPalette(true).string).toBe("#a8e05f");
     expect(cmPalette(false).keyword).toBe("#7a4ce8");
-    expect(cmPalette(false).function).toBe("#3b66d6");
+    expect(cmPalette(false).function).toBe("#1152d2");
     expect(cmPalette(true).string).not.toBe(cmPalette(false).string);
+    // Quadro Files: `return`/`export` e `false` no violeta da palavra-chave.
+    expect(cmPalette(false).flow).toBe(cmPalette(false).keyword);
+    expect(cmPalette(false).literal).toBe(cmPalette(false).keyword);
   });
 });
 

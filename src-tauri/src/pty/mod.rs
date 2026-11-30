@@ -963,6 +963,15 @@ impl<R: Runtime> ActionSink<R> {
                     crate::blocks::submit(crate::blocks::Work::Wipe(self.session_id.to_string()))
                 }
                 capture::Action::Finalize(block) => {
+                    // `tyba run --wait` esperando este pane? Só então copia.
+                    crate::cli::waiters::offer(&self.session_id.to_string(), || {
+                        crate::cli::waiters::Done {
+                            exit_code: block.exit_code,
+                            bytes: block.bytes.clone(),
+                            cols,
+                            rows,
+                        }
+                    });
                     let finished = crate::blocks::Finished {
                         session_id: self.session_id.to_string(),
                         command: block.command,
@@ -1955,6 +1964,14 @@ impl PtyPool {
         None
     }
 
+    /// O grupo de processos na frente do terminal do pane (quem recebe o que
+    /// se digita). `None` quando não dá para saber.
+    #[cfg(unix)]
+    pub fn foreground_group(&self, id: PtyId) -> Option<u32> {
+        let group = self.ptys.lock().get(&id)?.master.process_group_leader()?;
+        u32::try_from(group).ok()
+    }
+
     /// O shell está esperando o resto de um comando (`PS2`)? Ver
     /// [`ScreenState::continuation`].
     pub fn continuation(&self, id: PtyId) -> Option<bool> {
@@ -2048,6 +2065,18 @@ impl PtyPool {
     pub fn is_alive(&self, id: PtyId) -> bool {
         self.ptys.lock().contains_key(&id)
     }
+
+    /// Pausa (SIGSTOP) ou retoma (SIGCONT) o process group do líder — o
+    /// agente inteiro, com os filhos dele. Só o líder original: pid morto ou
+    /// reusado não recebe sinal.
+    #[cfg(unix)]
+    pub fn pause_group(&self, id: PtyId, paused: bool) -> std::io::Result<()> {
+        let pid = self
+            .leader_pid(id)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        let sig = if paused { libc::SIGSTOP } else { libc::SIGCONT };
+        signal_process_group(pid, sig)
+    }
 }
 
 fn kill_handle(mut handle: PtyHandle) {
@@ -2127,6 +2156,11 @@ fn watch_leader_exit(id: PtyId, sid: u32, leader_start: Option<u64>, reaped: Arc
 
 #[cfg(unix)]
 pub(crate) fn kill_process_group(leader_pid: u32) -> std::io::Result<()> {
+    signal_process_group(leader_pid, libc::SIGKILL)
+}
+
+#[cfg(unix)]
+fn signal_process_group(leader_pid: u32, sig: libc::c_int) -> std::io::Result<()> {
     let pgid = unsafe { libc::getpgid(leader_pid as libc::pid_t) };
     if pgid < 0 {
         let err = std::io::Error::last_os_error();
@@ -2135,7 +2169,7 @@ pub(crate) fn kill_process_group(leader_pid: u32) -> std::io::Result<()> {
             _ => Err(err),
         };
     }
-    let rc = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    let rc = unsafe { libc::killpg(pgid, sig) };
     if rc == -1 {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() != Some(libc::ESRCH) {
@@ -3870,6 +3904,25 @@ mod tests {
         assert_eq!(pool.shell_at_prompt(idle), Some(true));
         assert_eq!(pool.shell_at_prompt(busy), Some(false));
         assert_eq!(pool.shell_at_prompt(super::PtyId::new_v4()), None);
+        pool.kill_all();
+    }
+
+    #[test]
+    fn foreground_group_e_o_shell_ate_um_job_tomar_o_terminal() {
+        let pool = super::PtyPool::new();
+        let idle = pooled_script(&pool, "sleep 60");
+        assert_eq!(pool.foreground_group(idle), pool.leader_pid(idle));
+        // Com controle de job, o `sleep` vira o grupo da frente: é o claude
+        // digitado no shell.
+        let busy = pooled_script(&pool, "set -m; sleep 60; sleep 60");
+        let leader = pool.leader_pid(busy);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while pool.foreground_group(busy) == leader && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pool.foreground_group(busy).is_some());
+        assert_ne!(pool.foreground_group(busy), leader);
+        assert_eq!(pool.foreground_group(super::PtyId::new_v4()), None);
         pool.kill_all();
     }
 

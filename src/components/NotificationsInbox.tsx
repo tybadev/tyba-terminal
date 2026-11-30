@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowRight, Check, Clock, GithubLogo, WarningCircle, X, type Icon } from "@phosphor-icons/react";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { SegmentedControl } from "@/components/ui/segmented";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Textarea } from "@/components/ui/textarea";
@@ -53,12 +53,11 @@ const BUCKET_LABEL: Record<DayBucket, string> = {
 
 // Quadro Inbox (aprovado em 2026-11-15): linha solta com o ícone num
 // quadradinho por tipo; o que precisa de você vira a placa branca com
-// contorno amarelo. Botões pequenos do Muriki (primário, vidro, fantasma).
-const BTN =
-  "inline-flex h-[34px] shrink-0 items-center justify-center gap-2 rounded-[10px] px-3.5 text-[13px] font-semibold whitespace-nowrap outline-none transition-colors focus-visible:[box-shadow:var(--tyba-focus-ring)] disabled:pointer-events-none disabled:opacity-45";
-const BTN_PRIMARY = `${BTN} bg-tyba-blue text-tyba-text-inverse hover:bg-tyba-blue/90`;
-const BTN_GLASS = `${BTN} bg-[var(--tyba-glass-piece)] text-tyba-text shadow-[inset_0_0_0_1px_var(--tyba-line)] hover:bg-tyba-hover`;
-const BTN_GHOST = `${BTN} text-tyba-text-muted hover:bg-tyba-hover hover:text-tyba-text`;
+// contorno amarelo. Botões pequenos do Muriki (primário, vidro, fantasma):
+// os do Button, no tamanho sm.
+const BTN_PRIMARY = buttonVariants({ size: "sm" });
+const BTN_GLASS = buttonVariants({ variant: "outline", size: "sm" });
+const BTN_GHOST = buttonVariants({ variant: "ghost", size: "sm" });
 const ITEM = "relative mx-2 my-0.5 flex gap-2.5 rounded-[12px] px-3 py-2.5";
 const ITEM_NEED =
   "tyba-pill-on shadow-[var(--tyba-pill-on),inset_0_0_0_1.5px_var(--tyba-amber-fill)]!";
@@ -66,7 +65,7 @@ const SEC =
   "flex items-center gap-1.5 px-4 pb-1.5 pt-3.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-tyba-text-faint";
 const TITLE = "text-[13px] leading-[18px]";
 const DESC = "mt-0.5 text-[12px] leading-[17px] text-tyba-text-muted";
-const META = "mt-1 flex min-w-0 items-center gap-2 font-mono text-[10.5px] text-tyba-text-faint";
+const META = "mt-1 flex min-w-0 items-center gap-2 font-mono text-[10.5px] leading-[14px] text-tyba-text-faint";
 const ACTS = "mt-2 flex flex-wrap items-center gap-1.5";
 
 type GlyphTone = "amber" | "blue" | "red" | "neutral";
@@ -74,7 +73,7 @@ const GLYPH_TONE: Record<GlyphTone, string> = {
   amber: "bg-tyba-amber-tint text-tyba-amber",
   blue: "bg-tyba-blue-tint text-tyba-blue",
   red: "bg-tyba-red-tint text-tyba-red",
-  neutral: "bg-tyba-neutral-tint text-tyba-text-muted",
+  neutral: "bg-[var(--tyba-mk-neutral-soft,var(--tyba-neutral-tint))] text-tyba-text-muted",
 };
 
 /** O quadradinho do tipo (quadro Inbox, `.nx-gl`). */
@@ -85,12 +84,19 @@ function Glyph({ icon: Glyphicon, tone, label }: { icon: Icon; tone: GlyphTone; 
       aria-label={label}
       className={`mt-px grid size-[26px] shrink-0 place-items-center rounded-[8px] ${GLYPH_TONE[tone]}`}
     >
-      <Glyphicon size={15} weight="bold" />
+      <Glyphicon size={15} />
     </span>
   );
 }
 
 const riskTone = (risk: RiskLevel | null): GlyphTone => (risk === "red" ? "red" : "amber");
+
+/** Quadro: o aviso de limite fala o produto ("Claude Code · renova às 16:00"). */
+function productName(agent: string | null): string | null {
+  if (agent === "claude") return "Claude Code";
+  if (agent === "codex") return "Codex";
+  return agent;
+}
 
 function clock(ms: number): string {
   return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -213,7 +219,7 @@ export function NotificationsInbox({
         goToSession(sessionId);
       }}
     >
-      <ArrowRight size={16} weight="bold" />
+      <ArrowRight size={16} />
       {t("notifOpenInSession")}
     </button>
   );
@@ -355,7 +361,7 @@ export function NotificationsInbox({
   const nativeCard = (e: NotificationEntry) => (
     <div key={e.id} className={`motion-safe:animate-tyba-pop-in ${ITEM} ${ITEM_NEED}`}>
       <Glyph icon={WarningCircle} tone={riskTone(e.risk)} label={t(RISK_LABEL[e.risk ?? "yellow"])} />
-      <div className="min-w-0 flex-1 pr-3">
+      <div className="min-w-0 flex-1">
         <div className={`${TITLE} font-semibold text-tyba-text`}>{entryTitle(e)}</div>
         <div className={`${DESC} truncate`} title={e.command ?? undefined}>
           {[e.command, e.session_title && t("notifInSession", { session: e.session_title })]
@@ -367,7 +373,6 @@ export function NotificationsInbox({
         </div>
         <div className={ACTS}>{openInSessionBtn(e.session_id, () => markRead(e))}</div>
       </div>
-      {!e.read && <UnreadDot label={t("notifUnread")} />}
     </div>
   );
 
@@ -392,9 +397,13 @@ export function NotificationsInbox({
     );
     const limit = e.kind === "usage_limit";
     // Quadro: o aviso de limite diz quem e quando volta; o resto, o resumo.
+    // O que o agente disse no fim do turno vai entre aspas curvas (quadro).
+    const said = e.detail ?? e.command;
     const desc = limit
-      ? [e.agent ?? e.session_title, resets].filter(Boolean).join(" · ")
-      : (e.detail ?? e.command);
+      ? [productName(e.agent) ?? e.session_title, resets].filter(Boolean).join(" · ")
+      : e.kind === "agent_finished" && said
+        ? `“${said}”`
+        : said;
     return (
       <div
         key={e.id}
@@ -411,7 +420,8 @@ export function NotificationsInbox({
           <div className={`${TITLE} ${e.read ? "font-medium text-tyba-text-muted" : "font-semibold text-tyba-text"}`}>
             {entryTitle(e)}
           </div>
-          {desc && (
+          {/* Quadro: o lido ("Ontem") fica só com o título e a linha mono. */}
+          {desc && !e.read && (
             <div className={`${DESC} line-clamp-2 break-words`} title={desc}>
               {desc}
             </div>
@@ -427,7 +437,7 @@ export function NotificationsInbox({
                 {e.turn.files > 0 && (
                   <>
                     <span className="shrink-0 font-semibold text-tyba-green">+{e.turn.insertions}</span>
-                    <span className="-ml-1 shrink-0 font-semibold text-tyba-red">−{e.turn.deletions}</span>
+                    <span className="shrink-0 font-semibold text-tyba-red">−{e.turn.deletions}</span>
                   </>
                 )}
                 <span>·</span>
@@ -436,7 +446,7 @@ export function NotificationsInbox({
             <span className="shrink-0">{clock(e.at_ms)}</span>
           </div>
           {/* Quadro: falha e limite são só aviso, sem botões. */}
-          {e.kind === "agent_finished" && (
+          {e.kind === "agent_finished" && !e.read && (
             <div className={ACTS}>
               {diffTarget && (
                 <button
@@ -482,10 +492,10 @@ export function NotificationsInbox({
           // Inbox): a mesma seção de vidro da lateral, 360px. Entra deslizando
           // da direita, sem animação para quem pede menos movimento.
           data-inbox-section
-          className="tyba-section flex w-[360px] shrink-0 flex-col overflow-hidden motion-safe:animate-tyba-panel-in"
+          className="tyba-section tyba-mk-column flex w-[360px] shrink-0 flex-col overflow-hidden motion-safe:animate-tyba-panel-in"
         >
           <div className="flex shrink-0 items-center gap-2 px-4 pb-2.5 pt-3.5">
-            <span className="text-[15px] font-semibold text-tyba-text">{t("inbox")}</span>
+            <span className="text-[15px] font-bold text-tyba-text">{t("inbox")}</span>
             {unread > 0 && (
               <span className="text-[12px] text-tyba-text-muted">{t("notifUnreadCount", { count: unread })}</span>
             )}
@@ -493,7 +503,8 @@ export function NotificationsInbox({
               type="button"
               disabled={unread === 0}
               onClick={() => void notificationsMarkRead(null).catch(() => {})}
-              className={`${BTN_GHOST} ml-auto`}
+              // Quadro renderizado: "Marcar lidas" logo depois da contagem.
+              className={BTN_GHOST}
             >
               <Check size={16} />
               {t("notifMarkAllRead")}

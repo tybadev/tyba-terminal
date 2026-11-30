@@ -1,9 +1,8 @@
 import type { ElementType } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowBendUpLeft,
-  ArrowsLeftRight,
   CaretDown,
   CaretRight,
   Columns,
@@ -14,6 +13,7 @@ import {
   FolderSimple,
   GearSix,
   GitDiff,
+  GithubLogo,
   HardDrives,
   MagnifyingGlass,
   Monitor,
@@ -31,6 +31,8 @@ import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { Button } from "@/components/ui/button";
+import { Loader } from "@/components/ui/loader";
+import { FocusHUD } from "@/components/ui/focus-hud";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -63,11 +65,12 @@ import { NotificationToaster } from "./components/NotificationToaster";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { WindowControls, WindowResizeEdges } from "./components/WindowChrome";
 import { UpdateToast } from "./components/UpdateToast";
-import { IS_MAC } from "./lib/platform";
+import { IS_MAC, IS_WINDOWS } from "./lib/platform";
 import { AgentIcon } from "./components/icons/AgentIcon";
 import { AgentsBoard } from "./components/AgentsBoard";
 import { AgentsQueue } from "./components/AgentsQueue";
 import { AgentsSidebar, RobotIcon } from "./components/AgentsSidebar";
+import { Input } from "./components/ui/input";
 import { ClaudeIcon } from "./components/icons/ClaudeIcon";
 import { OpenAIIcon } from "./components/icons/OpenAIIcon";
 import { CommandPalette } from "./components/CommandPalette";
@@ -108,6 +111,8 @@ import {
 } from "./components/LaunchConfigScreen";
 import { OrbitScreen, type FocusSessionRequest } from "./components/orbit/OrbitScreen";
 import { onFocusSession } from "./lib/orbit";
+import { formatElapsed } from "./lib/agentTree";
+import { useNow } from "./components/ui/loading";
 import { ShortcutsPanel } from "./components/ShortcutsPanel";
 import { EmptySessions } from "./components/EmptySessions";
 import { OrbitIcon } from "./components/icons/OrbitIcon";
@@ -150,7 +155,7 @@ import { GitHistoryView } from "./components/GitHistoryView";
 import { DockerScreen } from "./components/DockerScreen";
 import { ServicesScreen } from "./components/ServicesScreen";
 import { HistoryPanel } from "./components/HistoryPanel";
-import { PanelIcon, SidePanelBar, type PanelTab } from "./components/SidePanelBar";
+import { HeaderPanelIcon, SidePanelBar, type PanelTab } from "./components/SidePanelBar";
 import {
   escClosesPanel,
   litPanel,
@@ -285,6 +290,8 @@ import {
   agentsDrawerCollapse,
   agentsDrawerOpen,
   onAgentsDrawerChanged,
+  agentPause,
+  agentStopTurn,
   type DrawerState,
   detectedAgent,
   canResumeAgentSession,
@@ -378,6 +385,7 @@ import { buildConflictPrompt } from "./lib/conflicts";
 import {
   connectingHostIds,
   isFinishedStatus,
+  liveSessionsByHost,
   mergeSessionUpdate,
   statusVisual,
   turnElapsedMs,
@@ -442,6 +450,7 @@ import {
   computeRects,
   findAncestorSplit,
   type DividerRect,
+  type PaneRect,
 } from "./lib/panes";
 import {
   DEFAULT_TOOLBAR,
@@ -594,7 +603,7 @@ import {
 } from "./lib/termRegistry";
 import { HoverCard, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Kbd, Shortcut } from "@/components/ui/kbd";
-import type { ShellBoot } from "./lib/loading";
+import { shellBootStep, type ShellBoot } from "./lib/loading";
 
 const EMPTY_LAYOUT: LayoutState = { workspaces: [], active_workspace: null };
 type MenuParts = {
@@ -686,7 +695,7 @@ function agentGlyph(label: string, size = 16): React.ReactNode {
 /** Badge amarelo do Muriki (`mk-sb-badge`): contagem que pede você. */
 function SidebarBadge({ count }: { count: number }) {
   return (
-    <span className="ml-auto grid h-[18px] min-w-[18px] place-items-center rounded-full bg-tyba-amber-fill px-[5px] text-[11px] font-bold text-[color-mix(in_srgb,var(--tyba-amber-fill)_16%,black)]">
+    <span className="ml-auto grid h-[18px] min-w-[18px] place-items-center rounded-full bg-tyba-amber-fill px-[5px] text-[11px] font-bold text-[var(--tyba-on-spark,color-mix(in_srgb,var(--tyba-amber-fill)_16%,black))]">
       {count > 9 ? "9+" : count}
     </span>
   );
@@ -762,15 +771,25 @@ function SidebarItem({
   );
 }
 
+// Ordem do quadro SessionMenu (azul, amarelo, verde, vermelho, violeta);
+// ciano e magenta por último, só fora do claro do TYBA.
 const SESSION_COLORS = [
-  "green",
-  "amber",
-  "magenta",
-  "violet",
   "blue",
-  "cyan",
+  "amber",
+  "green",
   "red",
+  "violet",
+  "cyan",
+  "magenta",
 ];
+
+/** No claro do TYBA o ciano é o azul e o magenta é o vermelho. */
+const LIGHT_REPEATED_COLORS = new Set(["cyan", "magenta"]);
+
+/** A cor como mancha (amostra, quadradinho do grupo): o tom de preenchimento
+ *  quando o tema tem um (no claro, o amarelo #fdce04 em vez do âmbar de
+ *  texto); fora dele, a cor de sempre. */
+const colorFill = (c: string) => `var(--tyba-${c}-fill, var(--tyba-${c}))`;
 
 const copyText = (text: string) => {
   void navigator.clipboard?.writeText(text).catch(() => {});
@@ -785,13 +804,63 @@ const SIDEBAR_WIDTH: Record<SidebarMode, number> = {
 };
 
 /** Listras do header só no build de dev (ver o `<header>` do App). */
-const DEV_HEADER_STYLE: React.CSSProperties | undefined = import.meta.env.DEV
+// O preview do navegador (`preview.html`) fotografa a tela para comparar com
+// o quadro: sem as listras do dev.
+const DEV_HEADER_STYLE: React.CSSProperties | undefined =
+  import.meta.env.DEV && !location.pathname.endsWith("/preview.html")
   ? {
       backgroundImage:
         // Borda em degradê (desfocada), não corte seco: presente sem pesar.
         "repeating-linear-gradient(-45deg, transparent 0, color-mix(in srgb, var(--tyba-text) 5%, transparent) 7px, transparent 14px, transparent 26px)",
     }
   : undefined;
+
+/** O tempo do turno no cabeçalho do painel ("em andamento · 1m 12s",
+ *  quadro ShellSplit). Componente próprio: só ele anda de segundo em
+ *  segundo, não o App. */
+function PaneTurnTime({ session }: { session: Session }) {
+  const now = useNow(turnElapsedMs(session, 0) !== null);
+  const ms = turnElapsedMs(session, now);
+  return ms === null ? null : <>{` · ${formatElapsed(ms)}`}</>;
+}
+
+/** "01:12", "1:02:05": o relógio do FocusHUD. */
+const hudClock = (ms: number): string => {
+  const total = Math.floor(ms / 1000);
+  const two = (n: number) => String(n).padStart(2, "0");
+  const [h, m, s] = [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60];
+  return h > 0 ? `${h}:${two(m)}:${two(s)}` : `${two(m)}:${two(s)}`;
+};
+
+/** O FocusHUD do turno que roda no painel ativo (quadro Main): tempo do
+ *  turno sem as pausas, agente · prompt, pausar (SIGSTOP no core, só agente
+ *  aberto pelo TYBA e fora do Windows) e encerrar (Esc, como o dono). Tudo
+ *  do core; componente próprio para só ele andar de segundo em segundo. */
+function PaneFocusHud({ session, agent }: { session: Session; agent: string }) {
+  const { t } = useTranslation();
+  const paused = session.paused_at_ms != null;
+  const now = useNow(!paused);
+  const ms = turnElapsedMs(session, now);
+  if (ms === null) return null;
+  const fail = (e: unknown) => toastError(t("focusHudFailed"), e);
+  return (
+    <FocusHUD
+      className="pointer-events-auto"
+      time={hudClock(ms)}
+      task={session.turn_prompt ? `${agent} · ${session.turn_prompt}` : agent}
+      paused={paused}
+      onPause={
+        !IS_WINDOWS && session.kind.type === "agent"
+          ? () => void agentPause(session.id, !paused).catch(fail)
+          : undefined
+      }
+      onStop={() => void agentStopTurn(session.id).catch(fail)}
+    />
+  );
+}
+
+/** Ícones do header no Orbit, na ordem do terminal (quadro Header). */
+const ORBIT_HEADER_PANELS: readonly PanelKind[] = ["history", "docker", "services", "git"];
 
 function IconAction({
   label,
@@ -859,6 +928,16 @@ const withHostingState = (p: AgentDetectedPayload): DetectedAgentState | null =>
  * (reinstall, limpar dados do app) é mostrar o toast de novo, nunca um gate
  * a menos: não é decisão de segurança. */
 const HOSTING_INTRO_TOAST_SEEN_KEY = "tyba.shim-v2-hosting-intro-seen";
+
+/** Descobre um painel recém-dividido a partir de `from` (um `inset` do lado
+ *  do vizinho), no mesmo tempo e curva do deslize dos painéis. */
+function revealPane(el: HTMLElement, from: string) {
+  el.style.animation = "none";
+  el.animate([{ clipPath: from }, { clipPath: "inset(0 0 0 0)" }], {
+    duration: 280,
+    easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+  });
+}
 
 export default function App() {
   const { t, i18n } = useTranslation();
@@ -2865,10 +2944,12 @@ export default function App() {
         drawer?.outcome_seen ?? false,
       ),
       turn: pillTurn(activeSession),
+      // Começo do turno somado ao tempo já pausado: a pílula desconta a pausa.
       runningSince:
-        activeSession && turnElapsedMs(activeSession, 0) !== null
-          ? (activeSession.turn_started_at_ms ?? null)
+        activeSession && turnElapsedMs(activeSession, 0) !== null && activeSession.turn_started_at_ms != null
+          ? activeSession.turn_started_at_ms + (activeSession.paused_ms ?? 0)
           : null,
+      pausedAt: activeSession?.paused_at_ms ?? null,
       open,
       onToggle: () =>
         void (
@@ -3633,12 +3714,112 @@ export default function App() {
   const paneAreaRef = useRef<HTMLDivElement>(null);
   const dragThrottle = useRef(0);
 
+  // Movimento dos painéis (dono, 2026-11-22), por FLIP: o layout vai direto
+  // ao tamanho final — terminal, blocos e linha medem certo de primeira — e
+  // só a imagem desliza do lugar antigo ao novo por `transform`. Animar
+  // left/width de verdade fazia a lista de blocos medir o painel no meio do
+  // caminho e guardar a altura errada. O arrasto do divisor não anima.
+  const lastPaneRects = useRef(new Map<string, PaneRect>());
+  const paneDragging = useRef(false);
+  // Painel novo cujo elemento ainda não montou quando o layout chegou (a
+  // sessão vem depois): o `ref` do painel aplica a revelação ao montar.
+  const pendingReveal = useRef(new Map<string, string>());
+  useLayoutEffect(() => {
+    const prev = lastPaneRects.current;
+    const next = new Map<string, PaneRect>();
+    for (const p of paneLayout?.panes ?? []) next.set(p.session, p);
+    lastPaneRects.current = next;
+    const area = paneAreaRef.current;
+    if (!area || paneDragging.current) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    // Painel que nasce de uma divisão: o vizinho que o continha antes diz de
+    // que lado ele vem. Ele já está no lugar final e vai sendo descoberto
+    // por `clip-path` junto com a borda do vizinho que recua — sem
+    // `transform`, o texto não estica. Troca de aba (nenhum painel em comum)
+    // fica no fade de sempre.
+    const sameTab = [...next.keys()].some((k) => prev.has(k));
+    for (const p of next.values()) {
+      if (prev.has(p.session) || !sameTab) continue;
+      const parent = [...prev.values()].find(
+        (q) =>
+          next.has(q.session) &&
+          q.x <= p.x + 1e-6 &&
+          q.y <= p.y + 1e-6 &&
+          q.x + q.w >= p.x + p.w - 1e-6 &&
+          q.y + q.h >= p.y + p.h - 1e-6,
+      );
+      const now = parent && next.get(parent.session);
+      if (!now) continue;
+      const from =
+        now.x < p.x
+          ? "inset(0 0 0 100%)"
+          : now.x > p.x
+            ? "inset(0 100% 0 0)"
+            : now.y < p.y
+              ? "inset(100% 0 0 0)"
+              : "inset(0 0 100% 0)";
+      const el = area.querySelector<HTMLElement>(`[data-pane-session="${p.session}"]`);
+      if (el) revealPane(el, from);
+      else pendingReveal.current.set(p.session, from);
+    }
+    for (const p of next.values()) {
+      const old = prev.get(p.session);
+      if (!old || (old.x === p.x && old.y === p.y && old.w === p.w && old.h === p.h)) continue;
+      const el = area.querySelector<HTMLElement>(`[data-pane-session="${p.session}"]`);
+      if (!el) continue;
+      const dx = ((old.x - p.x) / p.w) * 100;
+      const dy = ((old.y - p.y) / p.h) * 100;
+      el.animate(
+        [
+          { transformOrigin: "0 0", transform: `translate(${dx}%, ${dy}%) scale(${old.w / p.w}, ${old.h / p.h})` },
+          { transformOrigin: "0 0", transform: "none" },
+        ],
+        { duration: 280, easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
+      );
+    }
+  }, [paneLayout]);
+
+  /** Fecha um painel com saída: fade e uma escala leve em 160ms, e só então
+   *  pede ao core. Se o core recusar, a animação é desfeita e o painel volta.
+   *  O último painel da aba não anima (fecha a aba inteira). */
+  const closePaneAnimated = useCallback(async (pane: PaneId) => {
+    const area = paneAreaRef.current;
+    let anim: Animation | null = null;
+    const rects = [...lastPaneRects.current.values()];
+    const session = rects.find((r) => r.pane === pane)?.session;
+    if (
+      area &&
+      session &&
+      rects.length > 1 &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      const el = area.querySelector<HTMLElement>(`[data-pane-session="${session}"]`);
+      if (el) {
+        anim = el.animate(
+          [
+            { opacity: 1, transform: "none" },
+            { opacity: 0, transform: "scale(0.985)" },
+          ],
+          { duration: 160, easing: "cubic-bezier(0.4, 0, 1, 1)", fill: "forwards" },
+        );
+        await anim.finished.catch(() => {});
+      }
+    }
+    try {
+      await closePane(pane);
+    } catch (e) {
+      anim?.cancel();
+      throw e;
+    }
+  }, []);
+
   const startDividerDrag = useCallback(
     (divider: DividerRect) => (e: React.PointerEvent) => {
       e.preventDefault();
       const area = paneAreaRef.current;
       if (!area) return;
       const bounds = area.getBoundingClientRect();
+      paneDragging.current = true;
       const compute = (ev: PointerEvent) => {
         const pct =
           divider.kind === "v"
@@ -3655,7 +3836,11 @@ export default function App() {
       const up = (ev: PointerEvent) => {
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
-        void setSplitRatio(divider.split, compute(ev), true).catch(() => {});
+        void setSplitRatio(divider.split, compute(ev), true)
+          .catch(() => {})
+          .finally(() => {
+            paneDragging.current = false;
+          });
       };
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
@@ -3705,6 +3890,7 @@ export default function App() {
     for (const id of connectRequests) ids.add(id);
     return ids;
   }, [sessions, connectRequests]);
+  const liveHostSessions = useMemo(() => liveSessionsByHost(sessions), [sessions]);
 
   // A troca no mesmo pane (quadros 1C/1D de SshTrocaNoPane): a marca no topo
   // do pane integrado e, na troca automática, o toast no pé dele. O que trocou
@@ -4149,7 +4335,7 @@ export default function App() {
         ? paneRunningAgent(activeTab.root, activeTab.active_pane, sessionById)
         : null;
       if (!(await confirmCloseWithRunningAgent(running))) return;
-      await closePane(activeTab.active_pane);
+      await closePaneAnimated(activeTab.active_pane);
     } else {
       const running = tabRunningAgent(activeTab, sessionById);
       if (!(await confirmCloseWithRunningAgent(running))) return;
@@ -4164,6 +4350,7 @@ export default function App() {
     confirmCloseWithRunningAgent,
     confirmCloseDirtyEditors,
     refreshSessions,
+    closePaneAnimated,
   ]);
 
   const closeTabAndRefresh = useCallback(
@@ -4308,6 +4495,25 @@ export default function App() {
 
   useEffect(() => {
     requestTerminalRelayout();
+  }, [sidebar]);
+
+  // ⌘B com movimento (dono, 2026-11-22), por FLIP como os painéis: a área
+  // principal vai direto à largura nova e só desliza do lugar antigo; a
+  // barra entra com fade (`.tyba-sidebar-in`). `offsetLeft` não enxerga o
+  // `transform`, então um ⌘B no meio do deslize mede o lugar certo.
+  const mainLeft = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const el = mainAreaRef.current;
+    if (!el) return;
+    const left = el.offsetLeft;
+    const old = mainLeft.current;
+    mainLeft.current = left;
+    if (old === null || old === left) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    el.animate([{ transform: `translateX(${old - left}px)` }, { transform: "none" }], {
+      duration: 280,
+      easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+    });
   }, [sidebar]);
 
   useEffect(() => {
@@ -5434,25 +5640,27 @@ export default function App() {
     M: MenuParts,
   ) => (
     <>
-      <div className="px-2 pb-1 pt-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-tyba-text-faint">
+      <div className="px-3 pb-1 pt-2 text-[11px] font-semibold uppercase leading-4 tracking-[0.04em] text-tyba-text-faint">
         {t("menuSession")}
       </div>
       <M.Item
-        className="gap-2.5 text-[13px]"
         onSelect={() => setPrompt({ kind: "rename", ws: w })}
       >
-        <TextT size={15} className="shrink-0" />
+        <TextT size={18} className="shrink-0" />
         {t("menuRename")}
       </M.Item>
       <M.Sub>
-        <M.SubTrigger className="gap-2.5 text-[13px]">
-          <FolderSimple size={15} className="shrink-0" />
+        <M.SubTrigger>
+          <FolderSimple size={18} className="shrink-0" />
           {t("menuColorGroup")}
         </M.SubTrigger>
-        <M.SubContent className="w-[220px] p-2">
+        <M.SubContent className="flex w-[220px] flex-col gap-0.5 p-2">
           <div className="px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-tyba-text-faint">
             {t("menuColor")}
           </div>
+          {/* As seis do quadro, numa linha e na ordem dele: sem cor, azul,
+              amarelo, verde, vermelho e violeta. Ciano e magenta, que no
+              claro repetem o azul e o vermelho, só aparecem fora dele. */}
           <div className="grid grid-cols-6 gap-2 px-2.5 pb-2 pt-1">
             <button
               aria-label={t("noColor")}
@@ -5461,7 +5669,7 @@ export default function App() {
               className={`size-[22px] rounded-[7px] bg-tyba-raised ${
                 !w.color
                   ? "shadow-[0_0_0_2px_var(--tyba-paper-solid),0_0_0_4px_var(--tyba-blue)]"
-                  : "shadow-[inset_0_0_0_1px_var(--tyba-border-strong)]"
+                  : "shadow-[inset_0_0_0_1px_var(--tyba-mk-swatch-line,var(--tyba-border-strong))]"
               }`}
             />
             {SESSION_COLORS.map((c) => (
@@ -5471,11 +5679,13 @@ export default function App() {
                 title={c}
                 onClick={() => void setWorkspaceColor(w.id, c)}
                 className={`size-[22px] rounded-[7px] ${
+                  LIGHT_REPEATED_COLORS.has(c) ? "tyba-mk-hide" : ""
+                } ${
                   w.color === c
                     ? "shadow-[0_0_0_2px_var(--tyba-paper-solid),0_0_0_4px_var(--tyba-blue)]"
-                    : "shadow-[inset_0_0_0_1px_var(--tyba-line)]"
+                    : "shadow-[inset_0_0_0_1px_var(--tyba-mk-swatch-line,var(--tyba-line))]"
                 }`}
-                style={{ background: `var(--tyba-${c})` }}
+                style={{ background: colorFill(c) }}
               />
             ))}
           </div>
@@ -5487,7 +5697,7 @@ export default function App() {
             return (
               <M.Item
                 key={name}
-                className={`h-[34px] gap-2.5 text-[13px] ${
+                className={`h-[34px] gap-2.5 px-2.5 text-[13.5px] ${
                   w.group === name ? "tyba-pill-on font-semibold" : ""
                 }`}
                 onSelect={() =>
@@ -5497,14 +5707,14 @@ export default function App() {
                 <span
                   aria-hidden
                   className={`size-2 shrink-0 rounded-[3px] ${color ? "" : "bg-tyba-text-faint"}`}
-                  style={color ? { background: `var(--tyba-${color})` } : undefined}
+                  style={color ? { background: colorFill(color) } : undefined}
                 />
                 <span className="min-w-0 flex-1 truncate">{name}</span>
               </M.Item>
             );
           })}
           <M.Item
-            className="h-[34px] gap-2.5 text-[13px]"
+            className="h-[34px] gap-2.5 px-2.5 text-[13.5px]"
             onSelect={() => setPrompt({ kind: "group", ws: w })}
           >
             <Plus size={15} className="shrink-0" />
@@ -5514,10 +5724,10 @@ export default function App() {
       </M.Sub>
       {w.group && (
         <M.Item
-          className="gap-2.5 text-[13px]"
+          
           onSelect={() => void setWorkspaceGroup(w.id, null)}
         >
-          <ArrowBendUpLeft size={15} className="shrink-0" />
+          <ArrowBendUpLeft size={18} className="shrink-0" />
           {t("menuLeaveGroup")}
         </M.Item>
       )}
@@ -5525,59 +5735,55 @@ export default function App() {
           só aparece no menu da sessão que está na tela. */}
       {w.id === layout.active_workspace && activeTab?.active_pane && (
         <M.Item
-          className="gap-2.5 text-[13px]"
+          
           onSelect={() => void splitActive("v")}
         >
-          <Columns size={15} className="shrink-0" />
+          <Columns size={18} className="shrink-0" />
           {t("splitRight")}
           <Shortcut combo={bindings.splitRight} className="ml-auto" />
         </M.Item>
       )}
       <M.Separator />
       {branch && (
-        <M.Item className="gap-2.5 text-[13px]" onSelect={() => copyText(branch)}>
-          <Copy size={15} className="shrink-0" />
+        <M.Item onSelect={() => copyText(branch)}>
+          <Copy size={18} className="shrink-0" />
           {t("copyBranch")}
         </M.Item>
       )}
       {w.repo_root && (
         <M.Item
-          className="gap-2.5 text-[13px]"
+          
           onSelect={() => copyText(w.repo_root as string)}
         >
-          <FolderSimple size={15} className="shrink-0" />
+          <FolderSimple size={18} className="shrink-0" />
           {t("menuCopyDir")}
         </M.Item>
       )}
       <M.Item
-        className="gap-2.5 text-[13px]"
         onSelect={() => toggleWorkspaceDetails(w.id)}
       >
         {detailsFor(w.id) ? (
-          <EyeSlash size={15} className="shrink-0" />
+          <EyeSlash size={18} className="shrink-0" />
         ) : (
-          <Eye size={15} className="shrink-0" />
+          <Eye size={18} className="shrink-0" />
         )}
         {detailsFor(w.id) ? t("detailsHide") : t("detailsShow")}
       </M.Item>
       {worktreeSessionOf(w) && (
         <M.Item
-          className="gap-2.5 text-[13px]"
+          
           onSelect={() => {
             const target = worktreeSessionOf(w);
             if (target) void openDiffContentTab(target.id).catch(() => {});
           }}
         >
-          <GitDiff size={15} className="shrink-0" />
+          <GithubLogo size={18} className="shrink-0" />
           {t("diffReviewAction")}
         </M.Item>
       )}
       <M.Separator />
-      <M.Item
-        className="gap-2.5 text-[13px] text-tyba-red focus:text-tyba-red"
-        onSelect={() => void killWorkspace(w.id)}
-      >
-        <Trash size={15} className="shrink-0" />
+      <M.Item variant="destructive" onSelect={() => void killWorkspace(w.id)}>
+        <Trash size={18} className="shrink-0" />
         {t("killSession")}
       </M.Item>
     </>
@@ -5719,14 +5925,14 @@ export default function App() {
               role="img"
               aria-label={t(SESSION_DOT_LABEL_KEY[dot])}
               title={agentLabel ?? t(SESSION_DOT_LABEL_KEY[dot])}
-              className={`absolute -right-[3px] -top-0.5 size-[7px] rounded-full shadow-[0_0_0_2px_var(--tyba-paper-solid)] ${iconDot}`}
+              className={`tyba-sdot absolute -right-[3px] -top-0.5 size-[7px] rounded-full shadow-[0_0_0_2px_var(--tyba-paper-solid)] ${iconDot}`}
             />
           )}
         </span>
         {open && (
           <>
             <span className="flex min-w-0 flex-1 flex-col items-start">
-              <span className="w-full truncate text-left leading-[22px]">
+              <span className="w-full truncate text-left leading-[var(--tyba-mk-ses-lh,22px)]">
                 {isConfig
                   ? t("settings")
                   : isWtView
@@ -5828,7 +6034,7 @@ export default function App() {
                   <DotsThree size={16} weight="bold" />
                 </span>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-[270px]">
+              <DropdownMenuContent align="start" className="w-[248px]">
                 {renderWorkspaceMenuItems(w, branch, DROPDOWN_MENU_PARTS)}
               </DropdownMenuContent>
             </DropdownMenu>
@@ -5849,7 +6055,7 @@ export default function App() {
             <ContextMenuTrigger asChild>
               <HoverCardTrigger asChild>{workspaceButton}</HoverCardTrigger>
             </ContextMenuTrigger>
-            <ContextMenuContent className="w-[270px]">
+            <ContextMenuContent className="w-[248px]">
               {renderWorkspaceMenuItems(w, branch, CONTEXT_MENU_PARTS)}
             </ContextMenuContent>
           </ContextMenu>
@@ -5979,7 +6185,10 @@ export default function App() {
     const panePorts = chipText(sessionPorts[s.id] ?? []);
     const paneState = paneAgent
       ? paneVisual
-        ? t(paneVisual.labelKey)
+        ? // Quadro ShellSplit: "claude rodando · 1m 12s".
+          paneVisual.labelKey === "sessionInProgress"
+          ? t("sidebarRunning")
+          : t(paneVisual.labelKey)
         : null
       : [paneCommand, panePorts].filter(Boolean).join(" · ") || null;
     return (
@@ -5991,6 +6200,18 @@ export default function App() {
       <div
         key={`pane-${s.id}`}
         className={bare ? "absolute inset-0 flex flex-col" : "tyba-pane flex flex-col"}
+        data-pane-session={bare ? undefined : s.id}
+        ref={
+          bare
+            ? undefined
+            : (el) => {
+                const from = el && pendingReveal.current.get(s.id);
+                if (el && from) {
+                  pendingReveal.current.delete(s.id);
+                  revealPane(el, from);
+                }
+              }
+        }
         // Foco B (dono, 2026-11-18): com o terminal dividido, o painel sem
         // foco fica num papel um tom abaixo e apagado; o com foco não ganha
         // borda nenhuma.
@@ -6016,7 +6237,7 @@ export default function App() {
         {splitHeader && paneRect && (
           <div
             className={`group/ph flex h-6 shrink-0 items-center gap-1.5 px-2.5 font-sans text-[11px] text-tyba-text-faint shadow-[inset_0_-1px_0_var(--tyba-line)] ${
-              paneDimmed ? "bg-tyba-text/[.03]" : ""
+              paneDimmed ? "tyba-pane-head-dim bg-tyba-text/[.03]" : ""
             }`}
           >
             {paneAgent ? (
@@ -6038,12 +6259,13 @@ export default function App() {
                 }`}
               >
                 {paneState}
+                {paneAgent && <PaneTurnTime session={s} />}
               </span>
             )}
             <button
               aria-label={t("closePane")}
               title={t("closePane")}
-              onClick={() => void closePane(paneRect.pane).catch(() => {})}
+              onClick={() => void closePaneAnimated(paneRect.pane).catch(() => {})}
               className="ml-auto flex size-4 shrink-0 items-center justify-center rounded-[4px] opacity-0 transition-opacity hover:bg-tyba-text/[.08] hover:text-tyba-text focus-visible:opacity-100 group-hover/ph:opacity-100"
             >
               <X size={12} />
@@ -6054,6 +6276,43 @@ export default function App() {
           <ContainerShellBanner containerId={s.kind.container_id} />
         )}
         <div className="tyba-pane-body relative min-h-0 flex-1">
+          {/* Sessão abrindo (o shell ainda não chegou ao prompt): o Loader do
+              quadro Main no meio do painel, com a etapa que o core mandou. */}
+          {!bare &&
+            s.kind.type !== "agent" &&
+            line?.state === "waiting" &&
+            promptModes[s.id] !== true &&
+            !isFinishedStatus(s.status) &&
+            (blocks[s.id]?.length ?? 0) === 0 && (
+              <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center">
+                {(() => {
+                  const step = shellBootStep(
+                    shellBoots[s.id] ?? null,
+                    s.kind.type === "ssh"
+                      ? (sshHosts.find((h) => s.kind.type === "ssh" && h.id === s.kind.host_id)
+                          ?.alias ?? null)
+                      : null,
+                  );
+                  return <Loader label={t(step.key, step.params)} />;
+                })()}
+              </div>
+            )}
+          {/* Agente com turno rodando no painel ativo: o FocusHUD no canto
+              de baixo, acima do rodapé; some com a gaveta de Agentes aberta. */}
+          {!bare &&
+            s.id === activeId &&
+            !(drawers.get(s.id)?.open ?? false) &&
+            turnElapsedMs(s, 0) !== null &&
+            (s.kind.type === "agent" || detected) && (
+              <div className="pointer-events-none absolute right-4 bottom-4 z-20">
+                <PaneFocusHud
+                  session={s}
+                  agent={agentBinaryName(
+                    s.kind.type === "agent" ? s.kind.runner : detected!.kind,
+                  )}
+                />
+              </div>
+            )}
           {wrapNodeTerminal(nodeZoom, <TerminalView
             key={`${s.id}:${paneEpochs.get(s.id) ?? 0}`}
             sessionId={s.id}
@@ -6338,6 +6597,7 @@ export default function App() {
                 line.owns
               }
               focusNonce={lineFocusNonces[s.id] ?? 0}
+              onYieldFocus={() => getTerm(s.id)?.term.focus()}
               state={line.state}
               boot={shellBoots[s.id] ?? null}
               booting={
@@ -6629,23 +6889,26 @@ export default function App() {
           style={DEV_HEADER_STYLE}
           // Barra B do quadro PropostaClaro: seção de vidro na largura toda,
           // semáforos, marca, migalha, branch e, à direita, os ícones do painel.
-          // Os semáforos nativos ficam dentro dela (`trafficLightPosition`).
-          className={`tyba-section tyba-bar flex h-10 shrink-0 items-center gap-2.5 pr-2.5 ${
+          // Os semáforos nativos ficam dentro dela (`trafficLightPosition`,
+          // centrado nos 52px do `.hd` do quadro Header, em todo tema).
+          className={`tyba-section tyba-mk-glass tyba-bar flex h-[52px] shrink-0 items-center gap-2.5 pr-2.5 ${
             IS_MAC ? "pl-[84px]" : "pl-2.5"
           }`}
         >
           {/* Só o wordmark, como no quadro Header. Sem eventos: o clique cai no header, que
               arrasta a janela. */}
-          <span className="pointer-events-none flex shrink-0 items-center gap-3">
-            <span className="font-sans text-[14px] font-semibold tracking-[0.02em] text-tyba-text">
+          {/* Quadro Header: wordmark 14/700 e o fio de 1×20 a 10px, no claro
+              (`--tyba-mk-hd-*`); os outros temas ficam no 600 e no 1×18 a 12px. */}
+          <span className="pointer-events-none flex shrink-0 items-center gap-[var(--tyba-mk-hd-gap,12px)]">
+            <span className="font-sans text-[14px] [font-weight:var(--tyba-mk-wordmark-weight,600)] tracking-[0.02em] text-tyba-text">
               TYBA
             </span>
-            <span aria-hidden className="h-[18px] w-px bg-tyba-border" />
+            <span aria-hidden className="h-[var(--tyba-mk-hd-sep,18px)] w-px bg-[var(--tyba-mk-glass-line,var(--tyba-border))]" />
           </span>
 
           <nav
             aria-label={t("breadcrumb")}
-            className="flex min-w-0 items-center gap-2 text-[13px] font-medium text-tyba-text-faint"
+            className="flex min-w-0 items-center gap-[var(--tyba-mk-hd-gap,8px)] text-[13px] font-medium text-tyba-text-faint"
           >
             {/* O modo atual (Terminal ou Workspace/Orbit). Quem troca de modo é
                 a lateral — o item Workspace (dono, 2026-11-02); clicar aqui no
@@ -6659,11 +6922,8 @@ export default function App() {
               // Pílula de modo do quadro Header: branca, fio fino, ícone azul.
               className="flex h-[30px] shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-[var(--tyba-line)] bg-tyba-raised px-3 text-[13px] font-semibold text-tyba-text"
             >
-              {orbitOpen ? (
-                <OrbitIcon size={15} className="text-tyba-blue" />
-              ) : (
-                <CaretRight size={15} className="text-tyba-blue" />
-              )}
+              {/* Na tinta do texto, como sai renderizado o quadro Header. */}
+              {orbitOpen ? <OrbitIcon size={15} /> : <CaretRight size={15} />}
               {orbitOpen ? t("orbitView") : t("terminalView")}
             </button>
             {/* Com as abas na barra, o nome da sessão sai da migalha: ele
@@ -6702,7 +6962,7 @@ export default function App() {
             )}
           </nav>
           {activeChips.branch?.state === "known" && (
-            <span className="flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-tyba-blue-tint px-2.5 text-[12px] font-semibold text-tyba-blue">
+            <span className="flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--tyba-brand-soft,var(--tyba-blue-tint))] px-2.5 text-[12px] font-semibold text-tyba-blue">
               <span aria-hidden className="size-1.5 rounded-full bg-current" />
               {activeChips.branch.label}
             </span>
@@ -6710,30 +6970,42 @@ export default function App() {
 
           <div className="h-full flex-1" data-tauri-drag-region />
 
-          {/* Ícones do painel lateral: soltos na barra (opção G). */}
-          <div className="flex items-center gap-0.5">
+          {/* Ícones do painel lateral: soltos na barra (opção G). No claro,
+              a 4px um do outro, como no quadro Header. */}
+          <div className="flex items-center gap-[var(--tyba-mk-hd-icons-gap,2px)]">
             {orbitOpen ? (
-              // No Orbit não há sessão à vista: Serviços e Túneis abrem a
-              // tela da máquina por cima dele; o que depende de sessão fica
-              // desabilitado dizendo onde funciona, em vez de não fazer nada.
+              // No Orbit não há sessão à vista: Serviços abre a tela da
+              // máquina por cima dele (os túneis são uma seção dela); o que
+              // depende de sessão fica desabilitado dizendo onde funciona, em
+              // vez de não fazer nada. A ordem é a do terminal (quadro Header:
+              // relógio, Docker, plugue, Git e pasta).
               <>
-                <IconAction label={t("servicesTitle")} onClick={() => setMachineScreen("ports")}>
-                  <Plug size={18} />
-                </IconAction>
-                <IconAction label={t("tunnelsTitle")} onClick={() => setMachineScreen("tunnels")}>
-                  <ArrowsLeftRight size={18} />
-                </IconAction>
-                {panelTabs
-                  .filter((tab) => tab.kind !== "services")
-                  .map((tab) => (
-                    <IconAction
-                      key={tab.kind}
-                      disabled
-                      label={t("openInTerminalHint", { what: tab.label })}
-                    >
-                      <PanelIcon kind={tab.kind} size={18} />
-                    </IconAction>
-                  ))}
+                {ORBIT_HEADER_PANELS.filter((kind) => kind !== "docker" || showContainers).map(
+                  (kind) =>
+                    kind === "services" ? (
+                      <IconAction
+                        key={kind}
+                        label={t("servicesTitle")}
+                        onClick={() => setMachineScreen("ports")}
+                      >
+                        <Plug size={18} />
+                      </IconAction>
+                    ) : (
+                      <IconAction
+                        key={kind}
+                        disabled
+                        label={t("openInTerminalHint", {
+                          what: panelAriaLabel(
+                            kind,
+                            { ...panelIndicatorInput, gitChanged: null },
+                            t,
+                          ),
+                        })}
+                      >
+                        <HeaderPanelIcon kind={kind} />
+                      </IconAction>
+                    ),
+                )}
                 <IconAction disabled label={t("openInTerminalHint", { what: t("filesPanel") })}>
                   <FolderSimple size={18} />
                 </IconAction>
@@ -6804,7 +7076,7 @@ export default function App() {
                 >
                   <Tray size={18} />
                   {inboxBadge > 0 && (
-                    <span className="absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-tyba-amber-fill px-1 text-[10px] font-bold text-[color-mix(in_srgb,var(--tyba-amber-fill)_16%,black)]">
+                    <span className="absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-tyba-amber-fill px-1 text-[10px] font-bold text-[var(--tyba-on-spark,color-mix(in_srgb,var(--tyba-amber-fill)_16%,black))]">
                       {inboxBadge > 9 ? "9+" : inboxBadge}
                     </span>
                   )}
@@ -6883,22 +7155,19 @@ export default function App() {
                   // Barra lateral do quadro Sidebar (aprovada em 2026-11-15):
                   // busca, Nova sessão/Orbit/Conexões SSH, Sessões por grupo,
                   // Agentes em cartões e, no pé, Inbox e Configurações.
-                  className="tyba-section flex shrink-0 flex-col overflow-hidden"
+                  className="tyba-section tyba-mk-sidebar tyba-sidebar-in flex shrink-0 flex-col overflow-hidden"
                   style={{ width: SIDEBAR_WIDTH[sidebar] }}
                 >
+                  {/* A busca é o Input do Muriki com ícone (quadro Sidebar). */}
                   {open && (
-                    <label className="mx-3 mt-3 flex h-10 shrink-0 items-center gap-2 rounded-[10px] bg-tyba-raised pl-4 pr-3 text-tyba-text-faint shadow-[0_0_0_1px_var(--tyba-line)] focus-within:shadow-[0_0_0_2px_var(--tyba-blue)]">
-                      <MagnifyingGlass size={16} className="shrink-0" />
-                      <input
-                        spellCheck={false}
-                        autoCapitalize="off"
-                        autoCorrect="off"
-                        value={sessionQuery}
-                        onChange={(e) => setSessionQuery(e.target.value)}
-                        placeholder={t("searchSessions")}
-                        className="w-full min-w-0 bg-transparent text-[14px] font-medium text-tyba-text outline-none placeholder:text-tyba-text-faint"
-                      />
-                    </label>
+                    <Input
+                      icon={<MagnifyingGlass size={18} />}
+                      value={sessionQuery}
+                      onChange={(e) => setSessionQuery(e.target.value)}
+                      placeholder={t("searchSessions")}
+                      aria-label={t("searchSessions")}
+                      className="mx-3 mt-3 w-auto shrink-0"
+                    />
                   )}
                   <div className={`flex shrink-0 flex-col gap-0.5 ${open ? "mt-1.5 px-3" : "mt-2 px-1"}`}>
                     <SidebarItem
@@ -6946,10 +7215,14 @@ export default function App() {
                       open ? "px-3" : "mt-2 gap-0.5 px-1"
                     }`}
                   >
+                    {/* Vazia, a caixa tracejada do quadro SidebarVazia (`.vz`). */}
                     {open && sidebarGroups.length === 0 && (
-                      <span className="px-3 py-2 text-[12.5px] text-tyba-text-faint">
-                        {t("sidebarNoSessions")}
-                      </span>
+                      <div className="tyba-vz mx-1 mb-1 mt-0.5 flex flex-col gap-1 rounded-[12px] px-3 py-3.5 text-[12px] leading-[17px] text-tyba-text-muted">
+                        <b className="text-[12.5px] font-semibold text-tyba-text">
+                          {t("sidebarNoSessions")}
+                        </b>
+                        <span>{t("sidebarNoSessionsHint")}</span>
+                      </div>
                     )}
                     {sidebarGroups.map((g) => {
                       // Fechada, a lateral é o trilho: só os ícones.
@@ -6993,7 +7266,7 @@ export default function App() {
                               <span
                                 aria-hidden
                                 className={`size-2 shrink-0 rounded-[3px] ${g.color ? "" : "bg-tyba-text-faint"}`}
-                                style={g.color ? { background: `var(--tyba-${g.color})` } : undefined}
+                                style={g.color ? { background: colorFill(g.color) } : undefined}
                               />
                             )}
                             <span className="min-w-0 flex-1 truncate text-left">
@@ -7026,7 +7299,8 @@ export default function App() {
                                 [g.key]: !prev[g.key],
                               }))
                             }
-                            className="text-tyba-text-faint transition-colors hover:text-tyba-text"
+                            // A seta na tinta do título (`.gh2`), não apagada.
+                            className="transition-colors hover:text-tyba-text"
                           >
                             {collapsed ? <CaretRight size={13} /> : <CaretDown size={13} />}
                           </button>
@@ -7358,6 +7632,8 @@ export default function App() {
                         onConnectGroup={(group, hosts) =>
                           void connectGroup(group, hosts)
                         }
+                        liveSessions={liveHostSessions}
+                        onOpenSession={focusSessionOrNode}
                       />
                     </div>
                   )}
@@ -7493,7 +7769,7 @@ export default function App() {
                     <div
                       key={d.split}
                       onPointerDown={startDividerDrag(d)}
-                      className={`absolute z-10 flex items-center justify-center ${
+                      className={`tyba-pane-divider absolute z-10 flex items-center justify-center ${
                         d.kind === "v"
                           ? "w-[7px] -translate-x-1/2 cursor-col-resize"
                           : "h-[7px] -translate-y-1/2 cursor-row-resize"
@@ -7516,19 +7792,17 @@ export default function App() {
                         // Mesmo peso do divisor do painel lateral: são a mesma
                         // peça de linguagem visual e destoar entre elas se lê
                         // como defeito.
-                        className={`rounded-full bg-tyba-border-strong/60 transition-colors hover:bg-tyba-green/70 ${
+                        // No claro, o fio do quadro ShellSplit (`.pane+.pane`):
+                        // glass-line e sem hover (`.tyba-mk-divider`).
+                        className={`tyba-mk-divider rounded-full bg-tyba-border-strong/60 transition-colors hover:bg-tyba-green/70 ${
                           d.kind === "v" ? "h-full w-px" : "h-px w-full"
                         }`}
                       />
                     </div>
                   ))}
                   {!activeTab && (
-                    <div
-                      className="absolute inset-0 flex flex-col items-center justify-center"
-                      style={{
-                        transform: `translateX(${-SIDEBAR_WIDTH[sidebar] / 2}px)`,
-                      }}
-                    >
+                    // Quadro DirAB: centrada na área à direita da barra lateral.
+                    <div className="absolute inset-0 flex flex-col items-center justify-center">
                       <EmptySessions
                         hasWorkspaces={layout.workspaces.length > 0}
                         bindings={bindings}
