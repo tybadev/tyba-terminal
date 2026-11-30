@@ -967,8 +967,11 @@ fn the_pane_token_stays_in_the_daemon_and_comes_back_to_the_next_app() {
     }
 }
 
+/// O `meta` é opcional no fio: um `Spawn` sem ele (o cabeçalho de um app que
+/// não guarda nada) vira `None`. Não é compatibilidade com a v3 — o `hello`
+/// recusa versão diferente.
 #[test]
-fn a_v3_spawn_without_meta_still_reads() {
+fn a_spawn_without_meta_reads_as_none() {
     let header = br#"{"op":"spawn","seq":1,"id":"00000000-0000-0000-0000-000000000001","argv":["/bin/sh"],"env":[],"cwd":null,"cols":80,"rows":24}"#;
     let request: Request = serde_json::from_slice(header).unwrap();
     assert!(matches!(request, Request::Spawn { meta: None, .. }));

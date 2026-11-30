@@ -1843,57 +1843,46 @@ fn reattach_alive(
     pty_pool: &SharedPtyPool,
     alive: &[daemon::protocol::PtyInfo],
 ) {
-    let mut shells = Vec::new();
+    // D5: o retrato dos processos sai antes do laço (os do daemon já estão
+    // vivos), e o socket de hooks de cada sessão religa logo depois DELA —
+    // não no fim de todas —, para o hook que chegar no meio achar ouvinte.
+    // Antes do `reattach_session` não dá: o `register_spawned` dele põe o
+    // status em `Running` por cima do que um hook já tivesse dito.
+    let hooks = (!alive.is_empty())
+        .then(|| app.try_state::<AppState>())
+        .flatten()
+        .map(|state| {
+            let ctx = agent::session::AgentSessionCtx {
+                app: app.clone(),
+                sessions: Arc::clone(&state.sessions),
+                pty_pool: Arc::clone(&state.pty_pool),
+                approvals: Arc::clone(&state.approvals),
+                store: Arc::clone(&state.store),
+                servers: Arc::clone(&state.hook_servers),
+                subagents: Arc::clone(&state.subagents),
+            };
+            (ctx, agent::process_probe::snapshot())
+        });
     for info in alive {
         let handle = app.clone();
         match sessions.reattach_session(app.clone(), pty_pool, info, move |id| {
             session_exited(&handle, id)
         }) {
-            Ok(session) if matches!(session.kind, SessionKind::Shell) => {
-                if let Some(pid) = info.pid {
-                    shells.push((info.id, pid));
+            Ok(session) => {
+                if let Some((ctx, rows)) = &hooks {
+                    if let Err(e) = agent::session::rebind_hooks(ctx, &session, info.pid, rows) {
+                        eprintln!(
+                            "[tyba] sessão {}: hooks do agente não religaram ({e})",
+                            info.id
+                        );
+                    }
                 }
             }
-            Ok(_) => {}
             Err(e) => {
                 eprintln!("[tyba] sessão {} não religou ao daemon: {e}", info.id);
                 let failed = info.id.to_string();
                 let _ = store.drain_checkpoints_where(|id| id == failed);
             }
-        }
-    }
-    rebind_hosted_agents(app, &shells);
-}
-
-/// D5: o `claude` hospedado que seguiu vivo num shell religado volta a ter o
-/// socket de hooks no mesmo caminho — o próximo hook dele (o fim do turno)
-/// chega, e o Inbox avisa. Um retrato dos processos para todos os shells.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rebind_hosted_agents(app: &AppHandle, shells: &[(SessionId, u32)]) {
-    if shells.is_empty() {
-        return;
-    }
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
-    let ctx = agent::session::AgentSessionCtx {
-        app: app.clone(),
-        sessions: Arc::clone(&state.sessions),
-        pty_pool: Arc::clone(&state.pty_pool),
-        approvals: Arc::clone(&state.approvals),
-        store: Arc::clone(&state.store),
-        servers: Arc::clone(&state.hook_servers),
-        subagents: Arc::clone(&state.subagents),
-    };
-    let rows = agent::process_probe::snapshot();
-    for (id, leader) in shells {
-        let Some(agent) =
-            agent::process_probe::find_agent(*leader, &rows, &agent::process_probe::detect_kind)
-        else {
-            continue;
-        };
-        if let Err(e) = agent::session::rebind_hosted_agent(&ctx, *id, &agent) {
-            eprintln!("[tyba] sessão {id}: hooks do agente não religaram ({e})");
         }
     }
 }

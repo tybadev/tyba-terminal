@@ -2443,6 +2443,116 @@ fn hosted_socket_to_rebind(
     (hosted && env_socket.map(Path::new) == Some(socket.as_path())).then_some(socket)
 }
 
+/// D5: que socket de hooks uma sessão religada ao daemon no boot recebe de
+/// volta. Shell da grade: o do `claude` hospedado nele, se houver
+/// ([`rebind_hosted_agent`]). Agente da grade (novo, review, conflito,
+/// retomado — todos pelo [`spawn_prepared`]): o dela, sempre
+/// ([`rebind_grid_agent`]). Do Orbit (efêmeras incluídas): nada — não nasce
+/// no daemon.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookRebind {
+    HostedInShell,
+    GridAgent,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn hook_rebind_for(
+    kind: &SessionKind,
+    owner: crate::session::SessionOwner,
+    has_worktree: bool,
+) -> Option<HookRebind> {
+    if owner == crate::session::SessionOwner::Orbit {
+        return None;
+    }
+    match kind {
+        SessionKind::Shell => Some(HookRebind::HostedInShell),
+        SessionKind::Agent { .. } if has_worktree => Some(HookRebind::GridAgent),
+        _ => None,
+    }
+}
+
+/// D5: religa o socket de hooks de `session`, que acabou de voltar ligada ao
+/// PTY vivo no daemon. `leader` é o pid do processo do PTY; `rows`, um
+/// retrato dos processos tirado uma vez para o boot inteiro. Devolve se
+/// religou.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn rebind_hooks(
+    ctx: &AgentSessionCtx,
+    session: &Session,
+    leader: Option<u32>,
+    rows: &[crate::agent::process_probe::ProcRow],
+) -> Result<bool, String> {
+    use crate::agent::process_probe::{detect_kind, find_agent};
+
+    match hook_rebind_for(&session.kind, session.owner, session.worktree.is_some()) {
+        Some(HookRebind::HostedInShell) => {
+            match leader.and_then(|pid| find_agent(pid, rows, &detect_kind)) {
+                Some(agent) => rebind_hosted_agent(ctx, session.id, &agent),
+                None => Ok(false),
+            }
+        }
+        Some(HookRebind::GridAgent) => rebind_grid_agent(ctx, session).map(|()| true),
+        None => Ok(false),
+    }
+}
+
+/// D5: a sessão de agente da grade que seguiu viva no daemon volta a ouvir os
+/// hooks no mesmo caminho, com o `HandlerCtx` que o [`spawn_prepared`] monta
+/// — o `Stop` do turno que rodava no ⌘Q fecha o turno e avisa o Inbox.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rebind_grid_agent(ctx: &AgentSessionCtx, session: &Session) -> Result<(), String> {
+    let SessionKind::Agent { runner } = &session.kind else {
+        return Err("religar hooks de agente exige sessão de agente".into());
+    };
+    let worktree = session
+        .worktree
+        .as_ref()
+        .ok_or("sessão de agente sem pasta")?;
+    let free = runs_free(runner);
+    let id = session.id;
+    let socket_path = runtime_dir(id)?.join(HOOK_SOCKET_FILE);
+    let root = session
+        .repo_root
+        .clone()
+        .unwrap_or_else(|| worktree.path.clone());
+    // O `HOME` do agente: o do env com que ele subiu (login shell no livre).
+    let env: HashMap<String, String> = if free {
+        crate::shell_path::login_shell_vars().unwrap_or_else(|| std::env::vars().collect())
+    } else {
+        std::env::vars().collect()
+    };
+
+    ctx.subagents.register_session(id);
+    let handler_ctx = HandlerCtx {
+        app: ctx.app.clone(),
+        sessions: ctx.sessions.clone(),
+        approvals: ctx.approvals.clone(),
+        store: ctx.store.clone(),
+        subagents: ctx.subagents.clone(),
+        session_id: id,
+        runner_kind: runner.clone(),
+        worktree_root: worktree.path.clone(),
+        repo_root: crate::worktree::main_repo_of(&worktree.path)
+            .map(|r| crate::repo::canonicalize_or(&r))
+            .unwrap_or(root),
+        agent_home: agent_home(&env),
+        turn_settle: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        seen_transcript: Arc::new(Mutex::new(None)),
+        observe_only: free,
+        turn_tail: None,
+        orbit_tools: None,
+    };
+    ctx.servers.shutdown(id);
+    let server = HookServer::bind(
+        &socket_path,
+        Arc::new(move |event| handle_event(&handler_ctx, event)),
+    )
+    .map_err(|e| format!("socket de hooks: {e}"))?;
+    ctx.servers.insert(id, server);
+    Ok(())
+}
+
 /// D5: o agente hospedado (`claude` digitado no pane, [`prepare_hosted_agent`])
 /// de uma sessão religada ao daemon no boot. O processo é o mesmo de antes do
 /// ⌘Q e manda os hooks para o mesmo caminho; aqui o servidor volta a ouvir
@@ -2451,7 +2561,7 @@ fn hosted_socket_to_rebind(
 ///
 /// Sem o Orbit: nó Terminal não nasce no daemon (ainda).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn rebind_hosted_agent(
+fn rebind_hosted_agent(
     ctx: &AgentSessionCtx,
     id: SessionId,
     agent: &crate::agent::process_probe::DetectedAgent,
@@ -5177,6 +5287,38 @@ mod rebind_tests {
             None
         );
         assert_eq!(hosted_socket_to_rebind(id, true, Some("/tmp/x.sock")), None);
+    }
+
+    #[test]
+    fn grid_agents_and_shells_get_their_hooks_back_and_orbit_never_does() {
+        use crate::session::SessionOwner::{Grid, Orbit};
+        let agent = SessionKind::Agent {
+            runner: AgentRunnerKind::ClaudeCode,
+        };
+        assert_eq!(
+            hook_rebind_for(&SessionKind::Shell, Grid, false),
+            Some(HookRebind::HostedInShell)
+        );
+        assert_eq!(
+            hook_rebind_for(&agent, Grid, true),
+            Some(HookRebind::GridAgent)
+        );
+        let codex = SessionKind::Agent {
+            runner: AgentRunnerKind::Codex,
+        };
+        assert_eq!(
+            hook_rebind_for(&codex, Grid, true),
+            Some(HookRebind::GridAgent)
+        );
+        // Do Orbit (efêmeras incluídas): nunca nasce no daemon nem religa aqui.
+        assert_eq!(hook_rebind_for(&agent, Orbit, true), None);
+        assert_eq!(hook_rebind_for(&SessionKind::Shell, Orbit, false), None);
+        // Agente da grade sempre tem a pasta dele; sem ela não há o que montar.
+        assert_eq!(hook_rebind_for(&agent, Grid, false), None);
+        let ssh = SessionKind::Ssh {
+            host_id: "host-sintetico".into(),
+        };
+        assert_eq!(hook_rebind_for(&ssh, Grid, false), None);
     }
 
     #[test]
