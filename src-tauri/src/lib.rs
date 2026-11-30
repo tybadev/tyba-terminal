@@ -908,6 +908,46 @@ fn agent_in_front(state: &AppState, id: SessionId, kind: &SessionKind) -> bool {
     }
 }
 
+/// "Negar" no aviso do prompt nativo (`notifications::deny_macos`): `Esc` ao
+/// PTY, só se a sessão ainda estiver no prompt nativo. O token do aviso já foi
+/// trocado pela sessão; o estado é conferido aqui, sob a mesma trava do input
+/// rico e com a mesma régua do `tyba send` ([`cli::send_refusal`]).
+#[cfg(target_os = "macos")]
+fn deny_from_notification(app: &AppHandle, id: SessionId) {
+    let input = cli::SendInput::NotificationDeny;
+    let Some(bytes) = input.fixed_bytes() else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    let _submitting = state.rich_input_submit.lock();
+    let Some(session) = state.sessions.get(id) else {
+        return;
+    };
+    let refusal = cli::send_refusal(
+        input,
+        agent_in_front(&state, id, &session.kind),
+        &session.status,
+        state.pty_pool.shell_at_prompt(id),
+    );
+    if let Some(reason) = refusal {
+        eprintln!("[tyba] Negar do aviso de {id} ignorado: {reason}");
+        return;
+    }
+    match state.pty_pool.write(id, bytes) {
+        Ok(()) => eprintln!("[tyba] Negar do aviso: Esc enviado a {id}"),
+        Err(e) => eprintln!("[tyba] Negar do aviso de {id} falhou: {e}"),
+    }
+}
+
+/// O rótulo do botão "Negar" do aviso, no idioma do app.
+#[tauri::command]
+fn set_notification_deny_label(label: String) {
+    #[cfg(target_os = "macos")]
+    notifications::deny_macos::set_label(&label);
+    #[cfg(not(target_os = "macos"))]
+    let _ = label;
+}
+
 /// `tyba send <pane> <texto>`: entrega o texto ao agente do pane, como a fila
 /// de prompts (colagem, pausa, Enter). Ver [`cli::checked_send_text`] e
 /// [`cli::send_refusal`] para o que é recusado; a recusa é conferida de novo
@@ -11057,6 +11097,8 @@ pub fn run() {
                 let _ = main.set_title(&profile::product_name(app.config()));
             }
             app.manage(splash::SplashLatch::default());
+            #[cfg(target_os = "macos")]
+            notifications::deny_macos::register(app.handle().clone(), deny_from_notification);
             // `docker logs -f` órfãos de uma execução que não saiu direito
             // (crash, kill, reinício do dev): sem isto se acumulavam.
             std::thread::spawn(docker::logs::reap_orphan_followers);
@@ -11822,6 +11864,7 @@ pub fn run() {
             preview_notify_sound,
             open_notification_settings,
             test_notification,
+            set_notification_deny_label,
             notification_permission,
             list_approved_configs,
             splash::splash_done,

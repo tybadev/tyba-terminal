@@ -11,6 +11,8 @@
 //! Retenção: 7 dias e no máximo 500 linhas, podadas na inserção.
 
 pub mod deny;
+#[cfg(target_os = "macos")]
+pub mod deny_macos;
 pub mod permission;
 
 use std::collections::{HashMap, HashSet};
