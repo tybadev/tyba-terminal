@@ -23,8 +23,15 @@ describe("canvasKey (canvas-9)", () => {
     expect(canvasKey(key("v", { metaKey: true }), true)).toBe("paste");
     expect(canvasKey(key("a", { metaKey: true }), true)).toBe("selectAll");
     expect(canvasKey(key("0", { metaKey: true }), true)).toBe("zoomActual");
-    expect(canvasKey(key("1", { metaKey: true }), true)).toBe("fit");
+    expect(canvasKey(key("!", { metaKey: true, shiftKey: true }), true)).toBe("fit");
     expect(canvasKey(key("k", { metaKey: true }), true)).toBe("palette");
+  });
+
+  test("B1: ⌘1 é pular para o nó, não Ajustar; Ajustar é ⌘⇧1 em qualquer layout", () => {
+    expect(canvasKey(key("1", { metaKey: true }), true)).toBeNull();
+    expect(canvasKey(key("1", { metaKey: true, shiftKey: true }), true)).toBe("fit");
+    expect(canvasKey({ ...key("&", { metaKey: true, shiftKey: true }), code: "Digit1" }, true)).toBe("fit");
+    expect(canvasKey(key("!", { ctrlKey: true, shiftKey: true }), false)).toBe("fit");
   });
 
   test("fora do mac é Ctrl; ⌘ não conta", () => {

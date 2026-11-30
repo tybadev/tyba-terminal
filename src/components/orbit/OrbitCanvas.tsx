@@ -50,6 +50,7 @@ import { paletteEntries, recentDirs, type PaletteEntry } from "@/lib/graphPalett
 import { listSnippets, type Snippet } from "@/lib/ipc";
 import { ringState, visibleCardApprovalIds, waitingYouOf } from "@/lib/orbitCard";
 import { SNAP_PX, deletePlan, snapToGuides, type Guide } from "@/lib/orbitHandling";
+import { canvasOrder, followWire, jumpKey, nextWaiting, type JumpKey } from "@/lib/orbitJump";
 import { IS_MAC } from "@/lib/platform";
 import { getTerm } from "@/lib/termRegistry";
 import {
@@ -1060,11 +1061,39 @@ export function OrbitCanvas({
     return ids.size > 0 ? copyNodes(model.nodes, model.edges, ids) : null;
   };
 
+  // B1: ⌘1–9, ⌃⇧A e ⌃⇧L levam a um nó — selecionado e enquadrado, como o
+  // "ir à sessão". Os alvos são os nós do grafo e os criados, não as pílulas.
+  const wireStep = useRef<{ from: string; to: string } | null>(null);
+  const runJump = (jump: JumpKey) => {
+    const targets = shownNodes.filter((n) => !isSubagentNodeId(n.id));
+    const order = canvasOrder(targets);
+    const selected = targets.filter((n) => n.selected);
+    const current = selected.length === 1 ? selected[0].id : null;
+    let to: string | null = null;
+    if (jump.kind === "node") {
+      to = order[jump.index] ?? null;
+    } else if (jump.kind === "nextWaiting") {
+      to = nextWaiting(order, (id) => waitingYouOf(run?.nodes[id]) !== null, current);
+    } else if (current) {
+      const step = wireStep.current;
+      to = followWire(shownEdges, order, current, step?.to === current ? step.from : null);
+      if (to) wireStep.current = { from: current, to };
+    }
+    if (!to) return;
+    onNodesChange(
+      targets
+        .filter((n) => Boolean(n.selected) !== (n.id === to))
+        .map((n) => ({ type: "select" as const, id: n.id, selected: n.id === to })),
+    );
+    void fitView({ nodes: [{ id: to }], padding: 0.2, maxZoom: 1, duration: 200 });
+  };
+
   const onKey = (e: KeyboardEvent) => {
     if (e.defaultPrevented || palette || focusNode || asking) return;
     const action = canvasKey(e, IS_MAC);
     const tool = action ? null : toolKey(e);
-    if (!action && !tool) return;
+    const jump = action || tool ? null : jumpKey(e, IS_MAC);
+    if (!action && !tool && !jump) return;
     if (keyOwnedElsewhere(document.activeElement) || keyOwnedElsewhere(e.target as Element)) {
       return;
     }
@@ -1072,6 +1101,12 @@ export function OrbitCanvas({
     const active = document.activeElement;
     const screen = wrapper.current?.closest("[data-graph-screen]");
     if (active && active !== document.body && !screen?.contains(active)) return;
+    if (jump) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) runJump(jump);
+      return;
+    }
     // Texto destacado na página (uma nota, um painel): ⌘C é dele.
     if (tool) {
       e.preventDefault();
