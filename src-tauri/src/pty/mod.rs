@@ -2155,7 +2155,7 @@ fn watch_leader_exit(id: PtyId, sid: u32, leader_start: Option<u64>, reaped: Arc
 }
 
 #[cfg(unix)]
-fn kill_process_group(leader_pid: u32) -> std::io::Result<()> {
+pub(crate) fn kill_process_group(leader_pid: u32) -> std::io::Result<()> {
     signal_process_group(leader_pid, libc::SIGKILL)
 }
 
@@ -2180,7 +2180,7 @@ fn signal_process_group(leader_pid: u32, sig: libc::c_int) -> std::io::Result<()
 }
 
 #[cfg(not(unix))]
-fn kill_process_group(_leader_pid: u32) -> std::io::Result<()> {
+pub(crate) fn kill_process_group(_leader_pid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
