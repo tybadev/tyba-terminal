@@ -1833,10 +1833,12 @@ fn resume_startup(
 }
 
 /// D4: religa cada sessão cujo PTY seguiu vivo no daemon, no mesmo id. Falhou
-/// o `attach`: a aba fica como as mortas de antes, sem processo.
+/// o `attach`: a aba fica como as mortas de antes, sem processo (nem respawn),
+/// e o checkpoint dela vai pelo dreno de sempre — bloco "sem fim".
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reattach_alive(
     app: &AppHandle,
+    store: &session::store::Store,
     sessions: &SharedSessionManager,
     pty_pool: &SharedPtyPool,
     alive: &[daemon::protocol::PtyInfo],
@@ -1847,6 +1849,8 @@ fn reattach_alive(
             session_exited(&handle, id)
         }) {
             eprintln!("[tyba] sessão {} não religou ao daemon: {e}", info.id);
+            let failed = info.id.to_string();
+            let _ = store.drain_checkpoints_where(|id| id == failed);
         }
     }
 }
@@ -10828,14 +10832,11 @@ fn run_boot(
 
     // Checkpoint órfão = o app morreu com um comando rodando. Vira bloco sem
     // exit code, que é exatamente o "não terminou".
-    // O checkpoint de uma sessão religada (D4) não é órfão: o comando dele
-    // segue (ou acabou) no daemon, e o replay do anel refaz o bloco. Drenado,
-    // viraria um segundo bloco, "sem fim".
-    for id in &alive_ids {
-        let _ = store.clear_checkpoint(&id.to_string());
-    }
+    // O de uma sessão viva no daemon (D4) fica: ele dá a hora do bloco que o
+    // replay refaz, e quem decide o destino dele é o `reattach_alive`.
     let span = boot::Span::start("checkpoints.drain");
-    let _ = store.drain_checkpoints();
+    let _ =
+        store.drain_checkpoints_where(|id| !alive_ids.iter().any(|alive| alive.to_string() == id));
     span.end();
 
     // Uma vez por banco: o que versões antigas gravaram sem a redação de hoje.
@@ -10857,7 +10858,7 @@ fn run_boot(
     // Depois do `blocks::install`: o replay do anel grava os blocos que
     // acabaram com o app fechado, e antes dele o finalizador os descartaria.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    reattach_alive(&app, &sessions, &pty_pool, &alive);
+    reattach_alive(&app, &store, &sessions, &pty_pool, &alive);
 
     // Abrir o portão antes de avisar: quem for reconsultar por causa do evento
     // precisa achar `ready: true`, não uma corrida.

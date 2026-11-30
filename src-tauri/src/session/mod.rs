@@ -963,6 +963,10 @@ impl SessionManager {
     /// ao PTY que seguiu vivo no daemon — mesmo id, mesmo título, mesma pasta,
     /// sem spawn. O token do pane não volta (D5): o processo tem o antigo e o
     /// app não o guardou.
+    ///
+    /// O checkpoint dela (o comando que rodava no ⌘Q) dá a hora do bloco que o
+    /// replay refaz, e só sai do banco depois que o religar deu certo: falhou,
+    /// ele fica para o dreno de sempre.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn reattach_session(
         &self,
@@ -973,7 +977,21 @@ impl SessionManager {
     ) -> Result<Session, PtyError> {
         let id = info.id;
         let old = self.get(id).ok_or(PtyError::NotFound(id))?;
-        pty_pool.reattach(app.clone(), info, &old.kind, Box::new(move || on_exit(id)))?;
+        let started_at_ms = self
+            .store
+            .checkpoint_started_at(&id.to_string())
+            .ok()
+            .flatten();
+        pty_pool.reattach(
+            app.clone(),
+            info,
+            &old.kind,
+            started_at_ms,
+            Box::new(move || on_exit(id)),
+        )?;
+        // Não é órfão: o replay do anel refaz o bloco. Drenado, viraria um
+        // segundo bloco, "sem fim".
+        let _ = self.store.clear_checkpoint(&id.to_string());
         // O shell subiu com a integração se a preferência estava ligada (bash
         // e zsh, o caso comum): sem isto a linha do TYBA nunca espera o `633;P`.
         if matches!(old.kind, SessionKind::Shell) {

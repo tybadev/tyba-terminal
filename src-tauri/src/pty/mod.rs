@@ -507,6 +507,10 @@ struct DetachLink {
 pub struct ReplayCut {
     pub ring: usize,
     pub seen: usize,
+    /// Quando começou o comando que estava rodando no ⌘Q — o `started_at_ms`
+    /// do checkpoint dele. O que já foi visto é passado com esta hora: o
+    /// bloco e o cronômetro do cartão não recomeçam no boot.
+    pub started_at_ms: Option<i64>,
 }
 
 /// Como a thread emissora trata um pedaço da saída.
@@ -532,8 +536,8 @@ impl ReplayCursor {
         let cut = cut.unwrap_or_default();
         ReplayCursor {
             cut: ReplayCut {
-                ring: cut.ring,
                 seen: cut.seen.min(cut.ring),
+                ..cut
             },
             at: 0,
         }
@@ -603,7 +607,11 @@ mod replay_cursor_tests {
 
     #[test]
     fn o_pedaco_que_cruza_as_fronteiras_e_cortado_nelas() {
-        let mut cursor = ReplayCursor::new(Some(ReplayCut { ring: 10, seen: 4 }));
+        let mut cursor = ReplayCursor::new(Some(ReplayCut {
+            ring: 10,
+            seen: 4,
+            ..Default::default()
+        }));
         // O primeiro pedaço é o anel inteiro mais um tanto (não acontece pela
         // fila, mas o corte não pode depender disso).
         assert_eq!(
@@ -619,7 +627,11 @@ mod replay_cursor_tests {
 
     #[test]
     fn o_anel_chega_em_varios_pedacos() {
-        let mut cursor = ReplayCursor::new(Some(ReplayCut { ring: 6, seen: 3 }));
+        let mut cursor = ReplayCursor::new(Some(ReplayCut {
+            ring: 6,
+            seen: 3,
+            ..Default::default()
+        }));
         assert_eq!(cursor.split(2), vec![(Mode::Seen, 0..2)]);
         assert_eq!(cursor.split(0), vec![(Mode::Live, 0..0)], "a cutucada");
         assert_eq!(
@@ -632,7 +644,11 @@ mod replay_cursor_tests {
 
     #[test]
     fn o_anel_se_corta_depois_de_cada_bel_e_o_ao_vivo_nao() {
-        let mut cursor = ReplayCursor::new(Some(ReplayCut { ring: 9, seen: 4 }));
+        let mut cursor = ReplayCursor::new(Some(ReplayCut {
+            ring: 9,
+            seen: 4,
+            ..Default::default()
+        }));
         let whole = b"a\x07bc\x07d\x07e\x07fg\x07h";
         let got = cursor.pieces(whole);
         assert_eq!(
@@ -650,7 +666,11 @@ mod replay_cursor_tests {
 
     #[test]
     fn visto_nunca_passa_do_anel() {
-        let mut cursor = ReplayCursor::new(Some(ReplayCut { ring: 2, seen: 9 }));
+        let mut cursor = ReplayCursor::new(Some(ReplayCut {
+            ring: 2,
+            seen: 9,
+            ..Default::default()
+        }));
         assert_eq!(
             cursor.split(4),
             vec![(Mode::Seen, 0..2), (Mode::Live, 2..4)]
@@ -705,7 +725,11 @@ mod replay_cursor_tests {
 
     #[test]
     fn um_anel_todo_novo_e_so_o_que_veio_com_o_app_fechado() {
-        let mut cursor = ReplayCursor::new(Some(ReplayCut { ring: 3, seen: 0 }));
+        let mut cursor = ReplayCursor::new(Some(ReplayCut {
+            ring: 3,
+            seen: 0,
+            ..Default::default()
+        }));
         assert_eq!(cursor.split(3), vec![(Mode::Unseen, 0..3)]);
     }
 }
@@ -1378,6 +1402,7 @@ impl PtyPool {
         app: AppHandle<R>,
         info: &crate::daemon::protocol::PtyInfo,
         kind: &SessionKind,
+        started_at_ms: Option<i64>,
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<(), PtyError> {
         let daemon = self
@@ -1391,6 +1416,7 @@ impl PtyPool {
         let cut = ReplayCut {
             ring: back.ring,
             seen: back.seen,
+            started_at_ms,
         };
         self.spawn_inner(
             app,
@@ -2015,6 +2041,11 @@ impl PtyPool {
             .spawn(move || {
                 // Cai com a thread: é o sinal do `detach_daemon`.
                 let _alive = emitter_alive;
+                // O que já foi visto é passado na hora em que o comando do ⌘Q
+                // começou (o `133;C` dele está ali): o bloco e o cronômetro do
+                // cartão não recomeçam no boot. O que veio com o app fechado
+                // fica com a hora de agora.
+                let seen_clock = replay.and_then(|cut| cut.started_at_ms);
                 let mut replay = ReplayCursor::new(replay);
                 let mut queued = false;
                 let mut last_flush = Instant::now();
@@ -2085,7 +2116,10 @@ impl PtyPool {
                                         &mut screen,
                                         &mut machine,
                                         chunk,
-                                        now_ms(),
+                                        match (mode, seen_clock) {
+                                            (Mode::Seen, Some(at)) => at,
+                                            _ => now_ms(),
+                                        },
                                         mode,
                                         ring_end == Some(i),
                                     );
@@ -5179,6 +5213,7 @@ mod daemon_pool_tests {
     fn boot(
         daemon: &Daemon,
         id: PtyId,
+        started_at_ms: Option<i64>,
     ) -> (
         PtyPool,
         tauri::App<tauri::test::MockRuntime>,
@@ -5201,6 +5236,7 @@ mod daemon_pool_tests {
             app.handle().clone(),
             info,
             &SessionKind::Shell,
+            started_at_ms,
             Box::new(|| {}),
         )
         .expect("reattach");
@@ -5274,10 +5310,17 @@ mod daemon_pool_tests {
         // O daemon lê o `fim` do PTY para o anel logo depois.
         std::thread::sleep(Duration::from_millis(200));
 
-        let (pool, _app, states) = boot(&daemon, id);
+        // O checkpoint do comando, gravado com o app aberto.
+        const STARTED: i64 = 1_000;
+        let (pool, _app, states) = boot(&daemon, id, Some(STARTED));
         assert_eq!(pool.leader_pid(id), Some(leader), "o mesmo processo");
         wait_command_end(&states);
         let rows = wait_persisted(id, &["history", "block"]);
+        // Começou antes do ⌘Q: a hora é a do checkpoint, não a do boot.
+        assert!(
+            rows.iter().all(|(_, _, started)| *started == STARTED),
+            "{rows:?}"
+        );
         for kind in ["history", "block"] {
             assert_eq!(
                 rows.iter().filter(|(k, ..)| *k == kind).count(),
@@ -5298,11 +5341,64 @@ mod daemon_pool_tests {
     fn o_boot_religa_um_comando_em_curso_com_a_tela_do_anel() {
         let daemon = daemon();
         let (id, leader) = command_then_cmd_q(&daemon, "read x", ":");
-        let (pool, _app, states) = boot(&daemon, id);
+        let (pool, _app, states) = boot(&daemon, id, None);
         wait_screen(&pool, id, "meio");
         assert_eq!(pool.leader_pid(id), Some(leader), "o mesmo processo");
         pool.write(id, b"\n").expect("write");
         wait_command_end(&states);
+        pool.kill(id).expect("kill");
+    }
+
+    /// Comando que começou E acabou com o app fechado: a hora é a do boot
+    /// (a do checkpoint é de outro comando, o que rodava no ⌘Q).
+    #[test]
+    fn o_comando_que_comecou_com_o_app_fechado_fica_com_a_hora_do_boot() {
+        let daemon = daemon();
+        let id = PtyId::new_v4();
+        let go = daemon.dir.join("go");
+        let done = daemon.dir.join("done");
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let script = format!(
+            "printf '\\033]633;P;tyba-prompt=1\\007antes\\n'; \
+             while [ ! -e '{}' ]; do sleep 0.05; done; \
+             printf '\\033]633;E;{}\\007\\033]133;C\\007fim\\n\\033]133;D;0\\007\\033]133;A\\007'; \
+             : > '{}'; sleep 300",
+            go.display(),
+            b64(COMMAND),
+            done.display(),
+        );
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(&script);
+        let first = tauri::test::mock_app();
+        pool.spawn(
+            first.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        wait_screen(&pool, id, "antes");
+        pool.detach_daemon(Duration::from_secs(5));
+        std::fs::write(&go, b"").unwrap();
+        wait_file(&done);
+        std::thread::sleep(Duration::from_millis(200));
+
+        let before_boot = now_ms();
+        let (pool, _app, states) = boot(&daemon, id, Some(1_000));
+        wait_command_end(&states);
+        let rows = wait_persisted(id, &["history", "block"]);
+        assert!(
+            rows.iter().all(|(_, _, started)| *started >= before_boot),
+            "{rows:?}"
+        );
         pool.kill(id).expect("kill");
     }
 
@@ -5364,6 +5460,7 @@ mod daemon_pool_tests {
             app.handle().clone(),
             &info,
             &SessionKind::Shell,
+            None,
             Box::new(|| {}),
         )
         .expect("reattach");
