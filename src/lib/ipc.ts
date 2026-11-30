@@ -1170,6 +1170,10 @@ export const listApprovedConfigs = () => invoke<ApprovedRepoConfig[]>("list_appr
 export const testNotification = (title: string, body: string) =>
   invoke<void>("test_notification", { title, body });
 
+/** O rótulo do botão "Negar" do aviso do prompt nativo (só macOS). */
+export const setNotificationDenyLabel = (label: string) =>
+  invoke<void>("set_notification_deny_label", { label });
+
 
 /** Onde mora o `config.toml` do usuário; `null` se a pasta foi recusada. */
 export const userConfigPath = () => invoke<string | null>("user_config_path");

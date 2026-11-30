@@ -352,6 +352,7 @@ import {
   appVersion,
   updateCheck,
   setAppMenu,
+  setNotificationDenyLabel,
   onMenuAction,
   onBlockFinalized,
   onBlocksCleared,
@@ -5385,6 +5386,11 @@ export default function App() {
   useEffect(() => {
     void setAppMenu(buildMenuSpec(t, bindings)).catch(() => {});
   }, [t, bindings, i18n.language]);
+
+  // O botão "Negar" do aviso do sistema segue o idioma do app.
+  useEffect(() => {
+    void setNotificationDenyLabel(t("notifyDenyAction")).catch(() => {});
+  }, [t, i18n.language]);
 
   useEffect(() => {
     let disposed = false;
