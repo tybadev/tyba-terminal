@@ -1828,6 +1828,9 @@ pub trait RunHost: Send + Sync + 'static {
     }
     /// `orbit://run/<run_id>` com o run inteiro.
     fn emit(&self, run: &Run);
+    /// A lista do "Retomar" mudou (`orbit://interrupted`, com a lista): o
+    /// card da Inbox e a contagem dela se refazem.
+    fn emit_interrupted(&self, _list: &[Interrupted]) {}
     /// Uma ferramenta de agente na página do navegador `node_id` do grafo
     /// `graph_id` (a permissão já conferida); `by` é o título do agente,
     /// para o card. Bloqueia até a página responder.
@@ -2700,6 +2703,7 @@ impl<H: RunHost> Runs<H> {
         list.retain(|i| !drop(i));
         if list.len() != before {
             super::resume::save(&self.store, &list);
+            self.host.emit_interrupted(&list);
         }
     }
 
@@ -2708,6 +2712,7 @@ impl<H: RunHost> Runs<H> {
         let mut list = self.interrupted.lock();
         list.clear();
         super::resume::save(&self.store, &list);
+        self.host.emit_interrupted(&list);
     }
 
     /// O agente `node_id` que rodava no run `run_id` quando o app fechou.
@@ -7021,6 +7026,11 @@ impl RunHost for TauriHost {
     fn emit(&self, run: &Run) {
         use tauri::Emitter;
         let _ = self.app.emit(&format!("orbit://run/{}", run.id), run);
+    }
+
+    fn emit_interrupted(&self, list: &[Interrupted]) {
+        use tauri::Emitter;
+        let _ = self.app.emit("orbit://interrupted", list);
     }
 
     fn browser(

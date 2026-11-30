@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 
 import {
-  groupByGraph,
+  failuresFrom,
   interruptedKey,
   lastResumed,
-  outcomeErrors,
+  resumeRows,
   type Interrupted,
   type ResumeOutcome,
 } from "./orbitResume";
@@ -21,31 +21,44 @@ const item = (graphId: string, nodeId: string): Interrupted => ({
   at: 1,
 });
 
+const outcome = (it: Interrupted, resumedRun: string | null, error: string | null): ResumeOutcome => ({
+  runId: it.runId,
+  nodeId: it.nodeId,
+  graphId: it.graphId,
+  title: it.title,
+  resumedRun,
+  error,
+});
+
 describe("orbitResume", () => {
-  test("agrupa por grafo na ordem em que aparece", () => {
-    const groups = groupByGraph([item("g1", "a"), item("g2", "b"), item("g1", "c")]);
-    expect(groups.map((g) => g.graphId)).toEqual(["g1", "g2"]);
-    expect(groups[0].graphName).toBe("grafo g1");
-    expect(groups[0].items.map((i) => i.nodeId)).toEqual(["a", "c"]);
-    expect(groups[1].items.map((i) => i.nodeId)).toEqual(["b"]);
-  });
-
-  test("lista vazia não tem grupo", () => {
-    expect(groupByGraph([])).toEqual([]);
-  });
-
   test("a chave junta run e nó", () => {
     expect(interruptedKey(item("g1", "a"))).toBe("r-g1/a");
   });
 
-  test("o retomar todos mostra cada falha e vai ao último que subiu", () => {
-    const outcomes: ResumeOutcome[] = [
-      { runId: "r", nodeId: "a", graphId: "g1", title: "A", resumedRun: "n1", error: null },
-      { runId: "r", nodeId: "b", graphId: "g1", title: "B", resumedRun: null, error: "sumiu" },
-      { runId: "r", nodeId: "c", graphId: "g2", title: "C", resumedRun: "n2", error: null },
-    ];
-    expect(outcomeErrors(outcomes)).toEqual(["B: sumiu"]);
+  test("vai ao último que subiu; sem nenhum, a lugar nenhum", () => {
+    const [a, b, c] = [item("g1", "a"), item("g1", "b"), item("g2", "c")];
+    const outcomes = [outcome(a, "n1", null), outcome(b, null, "sumiu"), outcome(c, "n2", null)];
     expect(lastResumed(outcomes)).toEqual({ graphId: "g2", runId: "n2", nodeId: "c" });
     expect(lastResumed(outcomes.slice(1, 2))).toBeNull();
+  });
+
+  test("cada falha fica na linha do agente, mesmo a que o core já tirou da lista", () => {
+    const [a, b, c] = [item("g1", "a"), item("g1", "b"), item("g2", "c")];
+    const failures = failuresFrom(
+      [outcome(a, null, "terminal aberto"), outcome(b, null, "a pasta sumiu"), outcome(c, "n", null)],
+      [a, b, c],
+    );
+    // `a` falhou e segue na lista; `b` falhou de vez e saiu; `c` subiu e saiu.
+    const rows = resumeRows([a], failures);
+    expect(rows).toEqual([
+      { item: a, error: "terminal aberto", listed: true },
+      { item: b, error: "a pasta sumiu", listed: false },
+    ]);
+  });
+
+  test("sem falha, as linhas são a lista do core", () => {
+    const list = [item("g1", "a"), item("g2", "b")];
+    expect(resumeRows(list, new Map())).toEqual(list.map((i) => ({ item: i, error: null, listed: true })));
+    expect(resumeRows([], new Map())).toEqual([]);
   });
 });

@@ -110,7 +110,6 @@ import {
   type LaunchConfigDraftState,
 } from "./components/LaunchConfigScreen";
 import { OrbitScreen, type FocusSessionRequest } from "./components/orbit/OrbitScreen";
-import { OrbitResumeNotice } from "./components/orbit/OrbitResumeNotice";
 import { onFocusSession } from "./lib/orbit";
 import { formatElapsed } from "./lib/agentTree";
 import { useNow } from "./components/ui/loading";
@@ -6698,14 +6697,6 @@ export default function App() {
             setUpdate({ ...update, dismissed: true });
           }}
         />
-        <OrbitResumeNotice
-          onResumed={(node) => {
-            // Vai ao nó retomado no Orbit (o terminal de baixo larga o foco).
-            (document.activeElement as HTMLElement | null)?.blur();
-            setOrbitOpen(true);
-            setOrbitFocus((f) => ({ node, nonce: (f?.nonce ?? 0) + 1 }));
-          }}
-        />
         <NotificationToaster
           sessions={sessions}
           activeSessionId={activeId}
@@ -8121,6 +8112,12 @@ export default function App() {
                   onOpenChange={setInboxOpen}
                   onGoToSession={goToSession}
                   onBadgeChange={setInboxBadge}
+                  onResumedNode={(node) => {
+                    // Vai ao nó retomado no Orbit (o terminal de baixo larga o foco).
+                    (document.activeElement as HTMLElement | null)?.blur();
+                    setOrbitOpen(true);
+                    setOrbitFocus((f) => ({ node, nonce: (f?.nonce ?? 0) + 1 }));
+                  }}
                 />
               </ErrorBoundary>
 

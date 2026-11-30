@@ -1,8 +1,9 @@
 // Retomar agentes do Orbit ao reabrir o app (bloco A6). Quem monta a lista e
 // sobe o agente é o core (`src-tauri/src/orbit/resume.rs`); aqui é só o
-// espelho dos commands e o agrupamento para a tela. Nada retoma sem o clique.
+// espelho dos commands e as linhas do card da Inbox. Nada retoma sem o clique.
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import type { Run, Runner } from "./orbit";
 
@@ -19,6 +20,10 @@ export interface Interrupted {
 }
 
 export const interruptedList = () => invoke<Interrupted[]>("orbit_interrupted");
+
+/** O core mudou a lista (retomou, dispensou, o nó subiu de novo, grafo apagado). */
+export const onInterruptedChanged = (handler: (list: Interrupted[]) => void): Promise<UnlistenFn> =>
+  listen<Interrupted[]>("orbit://interrupted", (e) => handler(e.payload));
 
 /** O "Retomar" de um agente: volta com o run em que ele subiu. */
 export const resumeInterrupted = (item: Pick<Interrupted, "runId" | "nodeId">) =>
@@ -41,9 +46,9 @@ export const resumeAllInterrupted = () =>
 
 export const dismissInterrupted = () => invoke<void>("orbit_interrupted_dismiss");
 
-/** As falhas do "Retomar todos", uma linha por agente. */
-export const outcomeErrors = (outcomes: readonly ResumeOutcome[]): string[] =>
-  outcomes.flatMap((o) => (o.error ? [`${o.title}: ${o.error}`] : []));
+/** Chave estável de um item na lista. */
+export const interruptedKey = (item: Pick<Interrupted, "runId" | "nodeId">) =>
+  `${item.runId}/${item.nodeId}`;
 
 /** O último agente que subiu, para a tela ir até ele. */
 export function lastResumed(
@@ -54,19 +59,46 @@ export function lastResumed(
   return last ? { graphId: last.graphId, runId: last.resumedRun!, nodeId: last.nodeId } : null;
 }
 
-/** Chave estável de um item na lista. */
-export const interruptedKey = (item: Pick<Interrupted, "runId" | "nodeId">) =>
-  `${item.runId}/${item.nodeId}`;
+/** Um agente do card, com a falha do último clique nele (se houve). */
+export interface ResumeRow {
+  item: Interrupted;
+  error: string | null;
+  /** Ainda na lista do core: tem "Retomar". Falha de vez: só o motivo. */
+  listed: boolean;
+}
 
-/** Os agentes por grafo, na ordem em que o grafo aparece primeiro. */
-export function groupByGraph(
-  items: readonly Interrupted[],
-): { graphId: string; graphName: string; items: Interrupted[] }[] {
-  const groups: { graphId: string; graphName: string; items: Interrupted[] }[] = [];
-  for (const item of items) {
-    const group = groups.find((g) => g.graphId === item.graphId);
-    if (group) group.items.push(item);
-    else groups.push({ graphId: item.graphId, graphName: item.graphName, items: [item] });
+/** Falhas do último clique, por {@link interruptedKey}. */
+export type ResumeFailures = ReadonlyMap<string, { item: Interrupted; error: string }>;
+
+/** As falhas de um "Retomar todos", com o item de antes do clique. */
+export function failuresFrom(
+  outcomes: readonly ResumeOutcome[],
+  before: readonly Interrupted[],
+): Map<string, { item: Interrupted; error: string }> {
+  const out = new Map<string, { item: Interrupted; error: string }>();
+  for (const o of outcomes) {
+    if (!o.error) continue;
+    const item = before.find((i) => interruptedKey(i) === interruptedKey(o));
+    if (item) out.set(interruptedKey(item), { item, error: o.error });
   }
-  return groups;
+  return out;
+}
+
+/**
+ * As linhas do card: a lista do core, cada uma com a falha dela, e depois as
+ * que falharam de vez (o core já as tirou da lista) — a linha fica com o
+ * motivo até o próximo clique ou o "Dispensar".
+ */
+export function resumeRows(items: readonly Interrupted[], failures: ResumeFailures): ResumeRow[] {
+  const listed = new Set(items.map(interruptedKey));
+  return [
+    ...items.map((item) => ({
+      item,
+      error: failures.get(interruptedKey(item))?.error ?? null,
+      listed: true,
+    })),
+    ...[...failures.entries()]
+      .filter(([key]) => !listed.has(key))
+      .map(([, f]) => ({ item: f.item, error: f.error, listed: false })),
+  ];
 }
