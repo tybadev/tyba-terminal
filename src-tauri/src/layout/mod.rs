@@ -330,6 +330,30 @@ impl PaneNode {
         }
     }
 
+    /// Dá ao pane `target` a fração `share` do split que o contém
+    /// diretamente (o `tyba resize`). `false` quando ele não tem vizinho.
+    fn set_share(&mut self, target: PaneId, share: f64) -> bool {
+        match self {
+            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => false,
+            PaneNode::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if first.id() == target {
+                    *ratio = share.clamp(MIN_RATIO, MAX_RATIO);
+                    true
+                } else if second.id() == target {
+                    *ratio = (1.0 - share).clamp(MIN_RATIO, MAX_RATIO);
+                    true
+                } else {
+                    first.set_share(target, share) || second.set_share(target, share)
+                }
+            }
+        }
+    }
+
     /// Põe `new` no pane de terminal de `old`, no mesmo lugar da árvore e com
     /// o mesmo id: posição, tamanho e o split em volta não mudam.
     fn swap_leaf_session(&mut self, old: SessionId, new: SessionId) -> Option<PaneId> {
@@ -1347,6 +1371,22 @@ impl LayoutManager {
             Some(pane) => self.focus_pane(pane).map(|()| true),
             None => Ok(false),
         }
+    }
+
+    /// O pane `pane` passa a ocupar `share` (0.1–0.9) do split em volta
+    /// dele. Pane sozinho na aba não tem o que dividir: `NotASplit`.
+    pub fn set_pane_share(&self, pane: PaneId, share: f64) -> Result<(), LayoutError> {
+        let found = self
+            .inner
+            .write()
+            .workspaces
+            .iter_mut()
+            .flat_map(|w| w.tabs.iter_mut())
+            .any(|t| t.root.as_mut().is_some_and(|r| r.set_share(pane, share)));
+        if !found {
+            return Err(LayoutError::NotASplit(pane));
+        }
+        self.persist()
     }
 
     pub fn set_split_ratio(
@@ -2543,6 +2583,29 @@ mod tests {
             mgr.set_split_ratio(pane, 0.5, true).unwrap_err(),
             LayoutError::NotASplit(_)
         ));
+    }
+
+    #[test]
+    fn pane_share_sets_the_side_of_the_pane_and_rejects_a_lone_pane() {
+        let mgr = manager();
+        ws(&mgr);
+        let left = mgr.state().workspaces[0].tabs[0].active_pane.unwrap();
+        assert!(matches!(
+            mgr.set_pane_share(left, 0.3).unwrap_err(),
+            LayoutError::NotASplit(_)
+        ));
+        let right = mgr.split_pane(left, SplitKind::V, sid()).unwrap();
+        let ratio = |mgr: &LayoutManager| match &mgr.state().workspaces[0].tabs[0].root {
+            Some(PaneNode::Split { ratio, .. }) => *ratio,
+            _ => panic!("esperava split"),
+        };
+        mgr.set_pane_share(left, 0.3).unwrap();
+        assert!((ratio(&mgr) - 0.3).abs() < 1e-9);
+        // O pane da direita com 30% deixa 70% para o da esquerda.
+        mgr.set_pane_share(right, 0.3).unwrap();
+        assert!((ratio(&mgr) - 0.7).abs() < 1e-9);
+        mgr.set_pane_share(right, 0.99).unwrap();
+        assert!((ratio(&mgr) - MIN_RATIO).abs() < 1e-9);
     }
 
     #[test]
