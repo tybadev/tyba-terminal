@@ -720,8 +720,16 @@ fn drain(
 /// Alvo dos comandos: a máquina local ou um Host SSH (pelo alias já
 /// materializado no ssh_config). O docker fala com máquina remota nativamente
 /// por `DOCKER_HOST=ssh://`; o alias resolve porque o TYBA escreve o Include.
-pub fn docker_host_env(host: Option<&str>) -> Option<String> {
-    host.map(|alias| format!("ssh://{alias}"))
+/// Alias inválido (`-` inicial vira opção do `ssh` que o helper do docker
+/// chama) é recusado aqui, no único ponto que monta o `DOCKER_HOST`/`-H`.
+pub fn docker_host_env(host: Option<&str>) -> Result<Option<String>, crate::error::AppError> {
+    match host {
+        None => Ok(None),
+        Some(alias) if !crate::ssh::config::valid_alias(alias) => {
+            Err(crate::error::AppError::new("ssh.alias_invalid").with("alias", alias.to_string()))
+        }
+        Some(alias) => Ok(Some(format!("ssh://{alias}"))),
+    }
 }
 
 fn run_docker(args: &[&str], timeout: Duration, host: Option<&str>) -> Result<String, DockerError> {
@@ -732,7 +740,7 @@ fn run_docker(args: &[&str], timeout: Duration, host: Option<&str>) -> Result<St
     // O helper do docker chama o `ssh` com stdin nulo: host de senha só
     // conecta pelo master de uma sessão aberta. Sem master, falha na hora
     // (`ssh.password_needs_session`) em vez de esperar o timeout.
-    if let Some(target) = docker_host_env(host) {
+    if let Some(target) = docker_host_env(host).map_err(DockerError::Ssh)? {
         if let Some(alias) = host {
             crate::ssh::command::require_session_if_password(alias).map_err(DockerError::Ssh)?;
         }
@@ -907,7 +915,7 @@ fn docker_command(args: &[&str], host: Option<&str>) -> Result<Command, DockerEr
     let bin = docker_bin().ok_or(DockerError::NotInstalled)?;
     let mut cmd = Command::new(bin);
     cmd.args(args);
-    if let Some(target) = docker_host_env(host) {
+    if let Some(target) = docker_host_env(host).map_err(DockerError::Ssh)? {
         if let Some(alias) = host {
             crate::ssh::command::require_session_if_password(alias).map_err(DockerError::Ssh)?;
         }
@@ -2079,7 +2087,7 @@ não é json
 
     #[test]
     fn local_target_has_no_docker_host() {
-        assert_eq!(docker_host_env(None), None);
+        assert_eq!(docker_host_env(None).unwrap(), None);
     }
 
     #[test]
@@ -2097,9 +2105,17 @@ não é json
     #[test]
     fn ssh_target_uses_the_alias_materializado() {
         assert_eq!(
-            docker_host_env(Some("Hostinger-vps")).as_deref(),
+            docker_host_env(Some("Hostinger-vps")).unwrap().as_deref(),
             Some("ssh://Hostinger-vps")
         );
+    }
+
+    #[test]
+    fn alias_que_vira_opcao_do_ssh_nao_vira_docker_host() {
+        for alias in ["-oProxyCommand=touch /tmp/x", "vps x", ""] {
+            let err = docker_host_env(Some(alias)).unwrap_err();
+            assert_eq!(err.code, "ssh.alias_invalid", "{alias:?}");
+        }
     }
 
     const FIXTURE: &str = r#"
