@@ -163,6 +163,9 @@ fn close(state: &Mutex<State>) {
     state.waiters.clear();
 }
 
+/// Começo do erro de um daemon vivo que fala outra versão do protocolo.
+const OTHER_VERSION: &str = "o daemon que está servindo é de outra versão";
+
 /// Conecta e faz o `hello`. Só fala com um daemon do MESMO usuário (peer
 /// cred do kernel), como o daemon só aceita o mesmo usuário.
 fn open(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>, u32), String> {
@@ -194,10 +197,15 @@ fn open(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>, u32), Strin
             header: Reply::HelloOk { v, pid },
             ..
         }) if v == PROTOCOL_VERSION => pid,
+        // O daemon só recusa o `hello` por versão.
         Some(Frame {
             header: Reply::Error { message, .. },
             ..
-        }) => return Err(message),
+        }) => return Err(format!("{OTHER_VERSION}: {message}")),
+        Some(Frame {
+            header: Reply::HelloOk { v, .. },
+            ..
+        }) => return Err(format!("{OTHER_VERSION}: v{v}")),
         other => return Err(format!("hello sem resposta válida: {other:?}")),
     };
     input
@@ -773,10 +781,23 @@ impl ChildKiller for DaemonKiller {
 /// Liga o app ao daemon: conecta no que já serve, ou sobe um (`setsid`, fora
 /// do grupo do app) e espera ele publicar o socket.
 pub fn connect_or_start(socket: &Path) -> Result<Arc<DaemonClient>, String> {
-    if let Ok(client) = DaemonClient::connect(socket) {
-        return Ok(client);
+    connect_or_start_with(socket, start_daemon)
+}
+
+/// [`connect_or_start`] com o jeito de subir o daemon na mão (o teste não
+/// sobe o próprio binário).
+fn connect_or_start_with(
+    socket: &Path,
+    start: impl FnOnce() -> Result<(), String>,
+) -> Result<Arc<DaemonClient>, String> {
+    match DaemonClient::connect(socket) {
+        Ok(client) => return Ok(client),
+        // Ele segura a trava: outro daemon não subiria, e esperar só
+        // atrasaria o boot. Os PTYs ficam no app (D6 decide o resto).
+        Err(e) if e.starts_with(OTHER_VERSION) => return Err(e),
+        Err(_) => {}
     }
-    start_daemon()?;
+    start()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         match DaemonClient::connect(socket) {
@@ -836,6 +857,50 @@ mod tests {
             pending: Vec::new(),
             at: 0,
         }
+    }
+
+    /// Um daemon de outra versão (o do D2, v2) segura a trava e o socket e
+    /// recusa o `hello`. O app não sobe outro (ele não conseguiria a trava)
+    /// nem espera: desiste na hora, e os PTYs nascem no app.
+    #[test]
+    fn a_daemon_of_another_version_is_given_up_at_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdv-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let socket = dir.join("daemon.sock");
+        let published = crate::daemon::endpoint::publish(&socket).expect("publica");
+        std::thread::spawn(move || {
+            let _lock = &published;
+            for stream in published.listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut input = BufReader::new(stream.try_clone().unwrap());
+                let mut out = stream;
+                let _ = read_frame::<Request>(&mut input);
+                let _ = write_frame(
+                    &mut out,
+                    &Frame::new(Reply::Error {
+                        seq: 0,
+                        message: "protocolo do daemon é a versão 2".into(),
+                    }),
+                );
+            }
+        });
+
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let at = std::time::Instant::now();
+        let result = connect_or_start_with(&socket, || {
+            started.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(result.is_err(), "não fala com o daemon de outra versão");
+        assert!(!started.load(Ordering::SeqCst), "nem sobe outro");
+        assert!(
+            at.elapsed() < Duration::from_secs(1),
+            "nem espera: {:?}",
+            at.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

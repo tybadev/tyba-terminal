@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 /// Sobe quando um lado deixa de entender o outro. App e daemon de versões
 /// diferentes não conversam: o `hello` recusa.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// v3 (D4): o `seen` do `Attached` — um daemon v2 responderia sempre 0, e o
+/// app regravaria como novo o que já tinha gravado.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// O env inteiro de um shell de login cabe com folga; um cabeçalho maior que
 /// isto é lixo ou ataque.
@@ -104,7 +106,7 @@ pub enum Reply {
     /// O anel vai no corpo. Se o processo já saiu, `exited` diz com que código.
     /// `seen`: quantos bytes do começo do anel já tinham sido entregues a um
     /// app que desligou (D4) — quem religa os reprocessa sem gravar nem
-    /// avisar de novo. Campo novo com padrão: o v2 sem ele continua lendo.
+    /// avisar de novo. Veio com a v3; o padrão é só para ler o quadro.
     Attached {
         seq: u64,
         id: Uuid,
