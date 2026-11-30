@@ -12,9 +12,11 @@ use std::time::Duration;
 use super::host::{Host, Outbox, SpawnSpec};
 use super::protocol::{read_frame, write_frame, Frame, Reply, Request, PROTOCOL_VERSION};
 
-/// Quadros na fila de uma conexão antes de ela ser considerada lenta.
+/// Quadros na fila de uma conexão. Cheia, o PTY que manda saída para ela
+/// espera (ver `host::pump`): o teto da memória por aba.
 const OUTBOX_FRAMES: usize = 1024;
-const MAX_CONNECTIONS: usize = 16;
+/// O app abre uma conexão de controle e uma de dados por aba (D2).
+const MAX_CONNECTIONS: usize = 256;
 /// O `hello` tem de chegar logo; depois, a conexão pode ficar quieta.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);

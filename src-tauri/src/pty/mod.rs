@@ -1312,12 +1312,19 @@ impl PtyPool {
         if jail.is_none() && login.is_none() && !ephemeral && matches!(transport, Transport::Raw) {
             let daemon = self.daemon.lock().clone();
             if let Some(daemon) = daemon {
+                use crate::daemon::client::Failure;
                 match daemon.spawn(session_id, &cmd, size) {
                     Ok(pair) => remote = Some(pair),
-                    Err(e) => eprintln!(
+                    // Nada nasceu no daemon: o app sobe no lugar.
+                    Err(Failure::Refused(e)) => eprintln!(
                         "tyba: sessão {session_id} — daemon recusou o spawn ({e}); \
                          o PTY nasce no app"
                     ),
+                    // O daemon pode ter (tido) o processo: subir de novo aqui
+                    // rodaria o comando duas vezes. A sessão falha à vista.
+                    Err(Failure::Uncertain(e)) => {
+                        return Err(PtyError::Spawn(format!("daemon: {e}")));
+                    }
                 }
             }
         }
@@ -4542,6 +4549,74 @@ mod daemon_pool_tests {
         exit_seen
             .recv_timeout(Duration::from_secs(5))
             .expect("o on_exit roda quando o daemon avisa a saída");
+    }
+
+    /// Um "daemon" que demora a responder o `spawn` além do teto do cliente
+    /// e depois diz que criou. Devolve o id de cada `Kill` que receber.
+    fn slow_daemon(socket: &std::path::Path, delay: Duration) -> std::sync::mpsc::Receiver<Uuid> {
+        use crate::daemon::protocol::{read_frame, write_frame, Frame, Reply, Request};
+        let published = crate::daemon::endpoint::publish(socket).expect("publica");
+        let (killed, kills) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = published.listener.accept().unwrap();
+            let mut input = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut out = stream;
+            while let Ok(Some(frame)) = read_frame::<Request>(&mut input) {
+                let reply = match frame.header {
+                    Request::Hello { v } => Reply::HelloOk { v, pid: 1 },
+                    Request::Spawn { seq, .. } => {
+                        std::thread::sleep(delay);
+                        Reply::Spawned { seq, pid: None }
+                    }
+                    Request::Kill { seq, id } => {
+                        let _ = killed.send(id);
+                        Reply::Ok { seq }
+                    }
+                    _ => continue,
+                };
+                let _ = write_frame(&mut out, &Frame::new(reply));
+            }
+            drop(published);
+        });
+        kills
+    }
+
+    #[test]
+    fn um_spawn_que_responde_tarde_morre_no_daemon_e_nao_sobe_no_app() {
+        let dir =
+            std::env::temp_dir().join(format!("tdp-{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let socket = dir.join("daemon.sock");
+        let kills = slow_daemon(&socket, Duration::from_millis(600));
+        let client =
+            crate::daemon::client::DaemonClient::connect_with(&socket, Duration::from_millis(150))
+                .expect("conecta");
+        let pool = PtyPool::new();
+        pool.set_daemon(client);
+        let id = PtyId::new_v4();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("sleep 30");
+        let app = tauri::test::mock_app();
+        let spawned = pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        );
+
+        assert!(spawned.is_err(), "sem resposta a tempo, a sessão falha");
+        assert!(!pool.is_alive(id), "e o mesmo comando não sobe no app");
+        assert_eq!(
+            kills.recv_timeout(Duration::from_secs(5)),
+            Ok(id),
+            "o PTY que nasceu tarde é morto no daemon"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

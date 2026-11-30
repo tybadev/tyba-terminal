@@ -385,9 +385,17 @@ fn killing_a_pty_whose_process_already_exited_signals_nobody() {
     let mut client = Client::connect(&dir.socket());
     let id = Uuid::new_v4();
     client.spawn(id, &["/bin/sh", "-c", "exit 3"], &[PATH]);
-    let ring = client.attach(id);
-    let _ = ring;
-    assert_eq!(client.exit_code(), Some(3));
+    // Saiu antes do `attach`: o código vem no `Attached` e não há `Exit`.
+    let seq = client.seq();
+    client.send(Request::Attach { seq, id }, vec![]);
+    let code = match client.next() {
+        Reply::Attached {
+            exited: Some(code), ..
+        } => code,
+        Reply::Attached { exited: None, .. } => client.exit_code(),
+        other => panic!("attach: {other:?}"),
+    };
+    assert_eq!(code, Some(3));
     let seq = client.seq();
     client.send(Request::Kill { seq, id }, vec![]);
     assert!(matches!(client.next(), Reply::Ok { .. }));
@@ -681,4 +689,56 @@ fn a_write_to_a_pty_that_does_not_read_never_blocks_the_others() {
     assert!(read_until(reader, "livre:sim").contains("livre:sim"));
     other_child.wait().unwrap();
     stuck_child.kill().unwrap();
+}
+
+#[test]
+fn a_flooding_tab_neither_stops_nor_loses_the_other_tabs_output() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    // Bem mais que todas as filas do caminho juntas (daemon, socket, app).
+    const FLOOD: usize = 24 * 1024 * 1024;
+    let (flood, mut flood_child) = client
+        .spawn(
+            Uuid::new_v4(),
+            &sh(&format!("head -c {FLOOD} /dev/zero | tr '\\0' a")),
+            SIZE,
+        )
+        .unwrap();
+    let (calm, mut calm_child) = client
+        .spawn(
+            Uuid::new_v4(),
+            &sh("printf 'um\\n'; sleep 0.3; printf 'dois\\n'"),
+            SIZE,
+        )
+        .unwrap();
+
+    // Ninguém lê a enchente, e a outra aba segue inteira até o `Exit`.
+    let calm_out = read_until(calm.try_clone_reader().unwrap(), "dois");
+    assert!(calm_out.contains("um"), "{calm_out:?}");
+    assert_eq!(calm_child.wait().unwrap().exit_code(), 0);
+
+    // A enchente esperou em vez de encher a memória: o processo ainda não
+    // conseguiu terminar de escrever.
+    assert!(flood_child.try_wait().unwrap().is_none());
+
+    // Lida agora, chega inteira, e o `Exit` vem.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut reader = flood.try_clone_reader().unwrap();
+    std::thread::spawn(move || {
+        let mut count = 0usize;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => count += buf[..n].iter().filter(|b| **b == b'a').count(),
+            }
+        }
+        let _ = tx.send(count);
+    });
+    let count = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a enchente chega ao fim");
+    assert_eq!(count, FLOOD);
+    assert_eq!(flood_child.wait().unwrap().exit_code(), 0);
 }

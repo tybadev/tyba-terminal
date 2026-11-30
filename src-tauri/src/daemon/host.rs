@@ -334,8 +334,15 @@ fn push_ring(output: &mut Output, chunk: &[u8]) {
     }
 }
 
-/// Lê o PTY até fechar. Quem não dá conta da saída é desligado — perder byte
-/// no meio deixaria a tela dele errada; religar traz o anel inteiro.
+/// Lê o PTY até fechar e entrega cada pedaço a quem está ligado, ESPERANDO
+/// vaga na fila de cada um — nada se perde, e quem não dá conta segura a
+/// leitura deste PTY (o processo para de escrever, como num terminal comum).
+/// O app tem uma conexão por PTY, então a espera de uma aba nunca segura a
+/// saída de outra. Fila que fechou (conexão caiu) desliga o assinante.
+///
+/// A espera acontece FORA do lock da saída: `attach`, `list` e o resto
+/// seguem andando enquanto um assinante lento segura este PTY. Quem se liga
+/// depois do recorte recebe o pedaço pelo anel, e não de novo aqui.
 fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
     let mut buf = [0u8; READ_BUF];
     loop {
@@ -345,20 +352,34 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        let mut output = pty.output.lock();
-        push_ring(&mut output, &buf[..n]);
-        output.subscribers.retain(|_, outbox| {
-            match outbox.try_send(Frame::with_body(Reply::Output { id }, buf[..n].to_vec())) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        let subscribers: Vec<(u64, Outbox)> = {
+            let mut output = pty.output.lock();
+            push_ring(&mut output, &buf[..n]);
+            output
+                .subscribers
+                .iter()
+                .map(|(conn, outbox)| (*conn, outbox.clone()))
+                .collect()
+        };
+        for (conn, outbox) in subscribers {
+            let frame = Frame::with_body(Reply::Output { id }, buf[..n].to_vec());
+            if outbox.send(frame).is_err() {
+                pty.output.lock().subscribers.remove(&conn);
             }
-        });
+        }
     }
     let code = reap(pty);
-    let mut output = pty.output.lock();
-    output.exited = Some(code);
-    for (_, outbox) in output.subscribers.drain() {
-        let _ = outbox.try_send(Frame::new(Reply::Exit { id, code }));
+    let subscribers: Vec<Outbox> = {
+        let mut output = pty.output.lock();
+        output.exited = Some(code);
+        output
+            .subscribers
+            .drain()
+            .map(|(_, outbox)| outbox)
+            .collect()
+    };
+    for outbox in subscribers {
+        let _ = outbox.send(Frame::new(Reply::Exit { id, code }));
     }
 }
 
