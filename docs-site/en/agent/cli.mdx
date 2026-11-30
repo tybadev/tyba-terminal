@@ -84,10 +84,10 @@ Any program running as your user can call the CLI, including an agent in another
 ## Teaching the agent to use it
 
 ```bash
-mkdir -p ~/.claude/skills/tyba && tyba skill > ~/.claude/skills/tyba/SKILL.md
+tyba skill install
 ```
 
-`tyba skill` prints a ready-made skill for Claude Code. Run it again after updating TYBA, so the skill matches the version.
+`tyba skill install` installs the skill into whichever of Claude Code and Codex are on the machine (`~/.claude/skills/tyba` and `~/.codex/skills/tyba`, or `CLAUDE_CONFIG_DIR` and `CODEX_HOME`). Run it again after updating TYBA, so the skill matches the version. A `SKILL.md` you wrote yourself there is never overwritten. `tyba skill` only prints the skill.
 
 ## Exit codes
 
