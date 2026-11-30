@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  CaretLeft,
+  ArrowLeft,
   ClockCounterClockwise,
   Files,
   GitDiff,
@@ -53,6 +53,13 @@ const RAIL: Record<GitSection, { icon: Icon; label: string }> = {
   prs: { icon: GitPullRequest, label: "gitScreenPrs" },
   ci: { icon: Lightning, label: "gitScreenCi" },
 };
+
+function agentOf(session: Session): string | null {
+  if (session.kind.type !== "agent") return null;
+  const { runner } = session.kind;
+  if (typeof runner !== "string") return runner.custom;
+  return runner === "claude_code" ? "claude" : runner;
+}
 
 /**
  * Tela cheia de Git (protótipo "Git em tela cheia"). Cobre abas e shell; a
@@ -124,7 +131,11 @@ export function GitScreen({
       .then((runs) => {
         if (!alive || !runs) return;
         const branch = snapshot?.branch;
-        const latest = runs.find((r) => !branch || r.head_branch === branch);
+        // O ponto vermelho é o último resultado: um run ainda rodando não apaga
+        // a falha do anterior (quadro: CI rodando e o ponto aceso).
+        const latest = runs.find(
+          (r) => (!branch || r.head_branch === branch) && r.status === "completed",
+        );
         setCiFailing(latest?.conclusion === "failure");
       })
       .catch(() => {});
@@ -202,11 +213,11 @@ export function GitScreen({
           const on = key === place.section;
           const badge =
             key === "changes" && changed > 0 ? (
-              <span className="absolute right-0 top-px flex h-4 min-w-4 items-center justify-center rounded-full bg-tyba-amber px-1 text-[10px] font-bold text-tyba-text-inverse">
+              <span className="absolute right-0 top-px flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--tyba-spark,var(--tyba-amber))] px-1 text-[10px] font-bold text-[var(--tyba-on-spark,var(--tyba-text-inverse))]">
                 {changed > 99 ? "99+" : changed}
               </span>
             ) : key === "ci" && ciFailing ? (
-              <span className="absolute right-1.5 top-1.5 size-[7px] rounded-full bg-tyba-red-fill" />
+              <span className="absolute right-1.5 top-1.5 size-[7px] rounded-full bg-tyba-red-fill shadow-[0_0_0_2px_var(--tyba-ring-bg,transparent)]" />
             ) : null;
           return (
             <button
@@ -245,7 +256,7 @@ export function GitScreen({
               className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[12.5px] text-tyba-text-muted shadow-[inset_0_0_0_1px_var(--tyba-line)] hover:text-tyba-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               onClick={() => go({ section: "prs", pr: null })}
             >
-              <CaretLeft size={12} />
+              <ArrowLeft size={13} />
               {t("gitScreenPrs")}
             </button>
           )}
@@ -258,7 +269,11 @@ export function GitScreen({
                 {note.text}
               </span>
             ) : (
-              session.title
+              // Quadro: "api · claude" — a sessão (a pasta, como na barra
+              // lateral) e o agente dela.
+              [session.repo_root?.split("/").filter(Boolean).pop() ?? session.title, agentOf(session)]
+                .filter(Boolean)
+                .join(" · ")
             )}
           </span>
           <span className="flex shrink-0 items-center gap-2">
