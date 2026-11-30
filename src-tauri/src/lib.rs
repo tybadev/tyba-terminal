@@ -874,6 +874,371 @@ fn dispose_all(app: &AppHandle, state: &State<'_, AppState>, ids: &[SessionId]) 
     }
 }
 
+/// Quanto o `tyba run` espera o shell novo pintar o prompt antes de desistir.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CLI_RUN_PROMPT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Quanto o `tyba send` espera o agente começar o turno (o hook
+/// `UserPromptSubmit` tira a sessão do `Idle`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CLI_SEND_CONFIRM_WAIT: Duration = Duration::from_secs(10);
+
+/// Um `send` por vez no app inteiro: dois em paralelo passariam ambos pelo
+/// `Idle` e o segundo Enter poderia cair num prompt de permissão aberto pelo
+/// turno do primeiro. Quem chega com outro em curso é recusado, sem fila
+/// (fila prenderia as vagas do socket).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static CLI_SEND_BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `tyba send <pane> <texto>`: entrega o texto ao agente do pane, como a fila
+/// de prompts (colagem, pausa, Enter). Ver [`cli::checked_send_text`] e
+/// [`cli::send_refusal`] para o que é recusado; a recusa é conferida de novo
+/// antes do Enter.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_send(
+    app: &AppHandle,
+    request: &cli::ControlRequest,
+    connected: &dyn Fn() -> bool,
+) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+
+    let text = match cli::checked_send_text(request) {
+        Ok(text) => text,
+        Err(response) => return response,
+    };
+    // Envenenado (um `send` anterior entrou em pânico) não é ocupado: segue.
+    let _busy = match CLI_SEND_BUSY.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                "outro `tyba send` em andamento; tente de novo",
+            )
+        }
+    };
+    let state = app.state::<AppState>();
+    let pane = match cli::resolve_target(
+        &state.layout.state(),
+        &state.sessions.list(),
+        request.target.as_deref().unwrap_or(""),
+    ) {
+        Ok(pane) => pane,
+        Err(response) => return response,
+    };
+    let Ok(id) = pane.parse::<SessionId>() else {
+        return ControlResponse::error(EXIT_FAILURE, "pane inválido");
+    };
+    let refusal = |state: &AppState| {
+        let Some(session) = state.sessions.get(id) else {
+            return Some("o pane fechou");
+        };
+        // O agente tem de estar NA FRENTE do terminal: suspenso (Ctrl-Z), em
+        // segundo plano (`&`) ou atrás de outro programa, o texto iria para o
+        // shell — que não tem o hook — ou para o programa da frente. Sessão de
+        // agente aberta pelo TYBA não tem shell atrás.
+        let agent_in_front = match session.kind {
+            SessionKind::Agent { .. } => true,
+            SessionKind::Shell => state.agent_prober.detected(id).is_some_and(|agent| {
+                let group = unsafe { libc::getpgid(agent.pid as libc::pid_t) };
+                group > 0 && state.pty_pool.foreground_group(id) == Some(group as u32)
+            }),
+            _ => false,
+        };
+        let idle = matches!(session.status, SessionStatus::Idle { .. });
+        cli::send_refusal(agent_in_front, idle, state.pty_pool.shell_at_prompt(id))
+    };
+    let (pastes, strategy) = match rich_input_plan(&state, id) {
+        Ok(plan) => plan,
+        Err(e) => return ControlResponse::error(EXIT_FAILURE, e),
+    };
+    let (normalized, _) = rich_input::normalize(&text);
+    let payload = match rich_input::plan_injection(&normalized, pastes) {
+        Ok(payload) => payload,
+        Err(e) => return ControlResponse::error(EXIT_FAILURE, e),
+    };
+    {
+        // A trava do input rico: nem a caixa de texto nem a fila entram no
+        // meio da colagem e do Enter.
+        let _submitting = state.rich_input_submit.lock();
+        if let Some(reason) = refusal(&state) {
+            return ControlResponse::error(EXIT_FAILURE, reason);
+        }
+        if let Err(e) = state.pty_pool.write(id, &payload) {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                format!("não deu para escrever no pane: {e}"),
+            );
+        }
+        if !strategy.delay.is_zero() {
+            std::thread::sleep(strategy.delay);
+        }
+        // O agente pode ter acordado sozinho na pausa (um bash de fundo
+        // acabou) e aberto um prompt: o Enter não vai.
+        if let Some(reason) = refusal(&state) {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                format!("texto colado mas não enviado: {reason}"),
+            );
+        }
+        if let Err(e) = state.pty_pool.write(id, strategy.submit_bytes) {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                format!("não deu para escrever no pane: {e}"),
+            );
+        }
+    }
+    let deadline = std::time::Instant::now() + CLI_SEND_CONFIRM_WAIT;
+    let delivered = loop {
+        let idle = state
+            .sessions
+            .get(id)
+            .is_some_and(|s| matches!(s.status, SessionStatus::Idle { .. }));
+        if !idle {
+            break true;
+        }
+        if std::time::Instant::now() >= deadline || !connected() {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    match serde_json::to_value(cli::SendResult { pane, delivered }) {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    }
+}
+
+/// `tyba focus|close|resize <pane>`: o mesmo que o clique, o × e o arrasto
+/// da divisória no app, sobre o pane que o alvo nomeia.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+
+    let state = app.state::<AppState>();
+    let sessions = state.sessions.list();
+    let pane = match cli::resolve_target(
+        &state.layout.state(),
+        &sessions,
+        request.target.as_deref().unwrap_or(""),
+    ) {
+        Ok(pane) => pane,
+        Err(response) => return response,
+    };
+    let Some((session, pane_id)) = pane.parse::<SessionId>().ok().and_then(|id| {
+        let session = sessions.iter().find(|s| s.id == id)?;
+        Some((session, state.layout.pane_of_session(id)?))
+    }) else {
+        return ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela");
+    };
+    let done = match request.op.as_str() {
+        "focus" => state
+            .layout
+            .focus_pane(pane_id)
+            .map(|()| emit_layout(app, &state))
+            .map_err(|e| e.to_string()),
+        "close" => match cli::close_refusal(session) {
+            Some(reason) => return ControlResponse::error(EXIT_FAILURE, reason),
+            None => close_pane_now(app, &state, pane_id),
+        },
+        _ => match request.percent {
+            Some(percent) => match state
+                .layout
+                .set_pane_share(pane_id, f64::from(percent) / 100.0)
+            {
+                Ok(()) => {
+                    emit_layout(app, &state);
+                    Ok(())
+                }
+                Err(layout::LayoutError::NotASplit(_)) => {
+                    return ControlResponse::error(
+                        EXIT_FAILURE,
+                        "o pane está sozinho na aba; não há o que redimensionar",
+                    )
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            None => return ControlResponse::error(cli::EXIT_USAGE, "falta o tamanho (10–90)"),
+        },
+    };
+    match done
+        .and_then(|()| serde_json::to_value(cli::LayoutResult { pane }).map_err(|e| e.to_string()))
+    {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e),
+    }
+}
+
+/// `tyba run [--wait] -- <comando>`: abre uma aba com um shell novo e digita o
+/// comando nela, como o dono digitaria.
+///
+/// Guarda-corpo, nesta ordem e sem exceção: o texto passa pelo
+/// [`cli::checked_run_command`] (uma linha só, nada que o guarda-corpo fixo
+/// recuse); o shell nasce com o `core.hooksPath` do TYBA no env, como uma
+/// sessão de agente — sem a pasta de hooks, recusa (fail closed) em vez de
+/// abrir um shell sem o pre-push. Só digita com a integração do shell dizendo
+/// "prompt pintado, nada rodando".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_run(
+    app: &AppHandle,
+    request: &cli::ControlRequest,
+    connected: &dyn Fn() -> bool,
+) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+
+    let command = match cli::checked_run_command(request) {
+        Ok(command) => command,
+        Err(response) => return response,
+    };
+    let state = app.state::<AppState>();
+    if !state.boot.wait_ready(BOOT_WAIT) {
+        return ControlResponse::error(EXIT_FAILURE, "o TYBA ainda está abrindo; tente de novo");
+    }
+    let hooks = match session::ensure_git_hooks() {
+        Ok(dir) => dir,
+        Err(detail) => {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                format!("sem o hook pre-push do TYBA ({detail}); recusado"),
+            )
+        }
+    };
+    let mut env = agent::git_hooks::config_env(|k| std::env::var(k).ok(), &hooks.to_string_lossy());
+    // Um `git -c core.hooksPath=…` herdado venceria o nosso: o mesmo corte do
+    // agente (`with_hooks`). Vazio = nada para o git ler.
+    if let Ok(params) = std::env::var("GIT_CONFIG_PARAMETERS") {
+        let kept = agent::git_hooks::strip_hookspath_params(&params).unwrap_or_default();
+        env.push(("GIT_CONFIG_PARAMETERS".into(), kept));
+    }
+    let cwd = request.cwd.as_deref().map(std::path::PathBuf::from);
+    if cwd.as_deref().is_some_and(|dir| !dir.is_dir()) {
+        return ControlResponse::error(cli::EXIT_USAGE, "--cwd não é uma pasta");
+    }
+    // `--split`: acha o pane de quem chamou ANTES de criar a sessão — pane que
+    // não existe mais não deixa shell órfão para trás.
+    let split_origin = match request.split_of.as_deref() {
+        None => None,
+        Some(pane) => match SessionId::parse_str(pane)
+            .ok()
+            .and_then(|id| state.layout.pane_of_session(id))
+        {
+            Some(origin) => Some(origin),
+            None => {
+                return ControlResponse::error(
+                    cli::EXIT_TARGET,
+                    "o pane de onde o `--split` veio não está mais na tela",
+                )
+            }
+        },
+    };
+    // Redige ANTES de cortar: cortada no meio, a senha de uma URL perde o `@`
+    // e o padrão não casa mais — iria crua para o título no banco.
+    let title: String = session::redact::redact(&command).chars().take(40).collect();
+    let handle = app.clone();
+    let session = match state.sessions.create_shell_session_as(
+        app.clone(),
+        &state.pty_pool,
+        CreateSessionOpts {
+            kind: SessionKind::Shell,
+            title: Some(title),
+            cwd,
+            cols: 120,
+            rows: 32,
+            worktree_task: None,
+            attach_existing: false,
+            shell: None,
+            inherit_cwd_from: None,
+            initial_prompt: None,
+            agent_model: None,
+            prepared_worktree: None,
+        },
+        session::SessionOwner::Grid,
+        &env,
+        move |id| {
+            cli::waiters::cancel(&id.to_string());
+            session_exited(&handle, id);
+        },
+    ) {
+        Ok(session) => session,
+        Err(e) => return ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    };
+    let id = session.id;
+    let placed = match split_origin {
+        None => state.layout.open_session(id),
+        // Lado a lado, e o foco volta a quem chamou: o dono (ou o agente)
+        // segue digitando no pane dele, não no shell novo.
+        Some(origin) => match state.layout.split_pane(origin, layout::SplitKind::V, id) {
+            Ok(_) => state.layout.focus_pane(origin),
+            Err(e) => {
+                // O pane sumiu entre achar e dividir: o shell novo não fica
+                // rodando fora da tela.
+                dispose_shells(&state, &[id]);
+                Err(e)
+            }
+        },
+    };
+    if let Err(e) = placed {
+        return ControlResponse::error(EXIT_FAILURE, e.to_string());
+    }
+    emit_layout(app, &state);
+
+    let deadline = std::time::Instant::now() + CLI_RUN_PROMPT_WAIT;
+    while state.pty_pool.shell_at_prompt(id) != Some(true) {
+        if state.pty_pool.hook_expected(id) == Some(false) {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                "o shell padrão não tem a integração do TYBA (só bash e zsh)",
+            );
+        }
+        if std::time::Instant::now() >= deadline || !connected() {
+            return ControlResponse::error(EXIT_FAILURE, "o shell novo não chegou ao prompt");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let pane = id.to_string();
+    let done = request.wait.then(|| cli::waiters::register(&pane));
+    // A aba nova tem o foco: o que o dono digitou nela enquanto o shell subia
+    // se somaria ao comando. Limpa a linha antes, como o `--resume`.
+    let mut line = KILL_LINE.to_vec();
+    line.extend_from_slice(b"\x05\x15");
+    line.extend_from_slice(cli::typed_run_line(&command).as_bytes());
+    line.push(b'\r');
+    {
+        let _submitting = state.rich_input_submit.lock();
+        if let Err(e) = state.pty_pool.write(id, &line) {
+            cli::waiters::cancel(&pane);
+            return ControlResponse::error(EXIT_FAILURE, e.to_string());
+        }
+    }
+    let result = match done {
+        None => cli::RunResult {
+            pane,
+            exit_code: None,
+            lines: None,
+        },
+        Some(rx) => loop {
+            use std::sync::mpsc::RecvTimeoutError;
+            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(done) => break cli::run_result(pane, done),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return ControlResponse::error(EXIT_FAILURE, "o terminal fechou antes do fim")
+                }
+                // Ninguém mais lê (Ctrl-C, timeout do agente): solta a vaga.
+                // O comando segue rodando na aba.
+                Err(RecvTimeoutError::Timeout) if !connected() => {
+                    cli::waiters::cancel(&pane);
+                    return ControlResponse::error(EXIT_FAILURE, "o cliente desistiu");
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        },
+    };
+    match serde_json::to_value(result) {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    }
+}
+
 fn session_exited(app: &AppHandle, id: SessionId) {
     let state = app.state::<AppState>();
     let Some(session) = state.sessions.get(id) else {
@@ -5863,6 +6228,15 @@ fn close_pane(
     state: State<'_, AppState>,
     pane_id: layout::PaneId,
 ) -> Result<(), String> {
+    close_pane_now(&app, &state, pane_id)
+}
+
+/// O × do pane: o do app e o do `tyba close`.
+fn close_pane_now(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    pane_id: layout::PaneId,
+) -> Result<(), String> {
     let viewer_session = state.layout.agent_viewer_session(pane_id);
     let unbound = state
         .layout
@@ -5870,9 +6244,9 @@ fn close_pane(
         .map_err(|e| e.to_string())?;
     match viewer_session {
         Some(session) => state.subagents.disarm_viewer(session),
-        None => dispose_shells(&state, &unbound),
+        None => dispose_shells(state, &unbound),
     }
-    emit_layout(&app, &state);
+    emit_layout(app, state);
     Ok(())
 }
 
@@ -7180,6 +7554,63 @@ fn play_notify_sound(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// "Avisos do macOS" nas Configurações: se o sistema deixa o TYBA avisar.
+/// `None` fora do macOS (a linha some).
+#[tauri::command]
+async fn notification_permission() -> Option<notifications::permission::NotifyPermission> {
+    tauri::async_runtime::spawn_blocking(notifications::permission::current)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Um `.tyba/config.toml` aprovado, para "Ver aprovados" (Segurança).
+/// `current`: o arquivo de hoje é o mesmo que foi aprovado (mudou, vale de
+/// novo só depois de outra aprovação).
+#[derive(serde::Serialize)]
+struct ApprovedRepoConfig {
+    repo_root: String,
+    decided_at: String,
+    current: bool,
+}
+
+#[tauri::command]
+async fn list_approved_configs(app: AppHandle) -> Result<Vec<ApprovedRepoConfig>, String> {
+    off_main(app, move |_app, state| {
+        let approved = state.store.approved_configs().map_err(|e| e.to_string())?;
+        Ok(approved
+            .into_iter()
+            .map(|c| {
+                let current = repo_config::load(std::path::Path::new(&c.repo_root))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(_, hash)| hash == c.config_hash);
+                ApprovedRepoConfig {
+                    repo_root: c.repo_root,
+                    decided_at: c.decided_at,
+                    current,
+                }
+            })
+            .collect())
+    })
+    .await?
+}
+
+/// "Testar aviso" das Configurações: um aviso do sistema na hora, para ver
+/// se chega (ou se os Ajustes do Sistema o bloqueiam). O texto vem traduzido
+/// do front e é cortado: é só um teste, não um canal.
+#[tauri::command]
+fn test_notification(app: AppHandle, title: String, body: String) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    let cut = |s: &str| s.chars().take(120).collect::<String>();
+    app.notification()
+        .builder()
+        .title(cut(&title))
+        .body(cut(&body))
+        .show()
+        .map_err(|e| e.to_string())
+}
+
 /// Abre os Ajustes do Sistema em Notificações (endereço fixo, só macOS).
 #[tauri::command]
 async fn open_notification_settings() -> Result<(), String> {
@@ -8221,6 +8652,78 @@ fn write_control(state: State<'_, AppState>, id: SessionId, bytes: String) -> Re
         .pty_pool
         .write(id, bytes.as_bytes())
         .map_err(|e| e.to_string())
+}
+
+/// Pausa/retoma o agente da sessão (botão ‖ do FocusHUD): SIGSTOP/SIGCONT
+/// no process group e o estado no core. Só Unix; no Windows a UI nem
+/// mostra o botão.
+#[tauri::command]
+fn agent_pause(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+    paused: bool,
+) -> Result<(), String> {
+    pause_agent(&app, &state, id, paused)
+}
+
+#[cfg(unix)]
+fn pause_agent(
+    app: &AppHandle,
+    state: &AppState,
+    id: SessionId,
+    paused: bool,
+) -> Result<(), String> {
+    let now = approvals::now_ms();
+    let session = state.sessions.get(id).ok_or("sessão não existe")?;
+    if session.paused_at_ms.is_some() == paused {
+        return Ok(());
+    }
+    // Checa antes de mandar o sinal: nada de parar um processo que o core
+    // não vai registrar como pausado.
+    if paused {
+        if !matches!(session.kind, session::SessionKind::Agent { .. }) {
+            return Err("só dá para pausar agente aberto pelo TYBA".into());
+        }
+        if session.turn_started_at_ms.is_none() {
+            return Err("o agente não está num turno".into());
+        }
+    }
+    state
+        .pty_pool
+        .pause_group(id, paused)
+        .map_err(|e| e.to_string())?;
+    state
+        .sessions
+        .set_paused(app, id, paused, now)
+        .map_err(str::to_string)
+}
+
+#[cfg(not(unix))]
+fn pause_agent(_: &AppHandle, _: &AppState, _: SessionId, _: bool) -> Result<(), String> {
+    Err("pausar o agente só existe no macOS e no Linux".into())
+}
+
+/// Encerra o turno do agente como o dono faria: Esc no PTY (Claude Code e
+/// Codex cancelam o turno com Esc). Nunca mata a sessão. Pausado, retoma
+/// antes: parado, o agente não leria a tecla.
+#[tauri::command]
+fn agent_stop_turn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+) -> Result<(), String> {
+    if state
+        .sessions
+        .get(id)
+        .is_some_and(|s| s.paused_at_ms.is_some())
+    {
+        pause_agent(&app, &state, id, false)?;
+    }
+    state
+        .owner_input
+        .record(&id.to_string(), b"\x1b", approvals::now_ms());
+    state.pty_pool.write(id, b"\x1b").map_err(|e| e.to_string())
 }
 
 /// Consulta o modo prompt em vez de esperar o evento: quem assina depois do
@@ -10704,15 +11207,25 @@ pub fn run() {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 let control_app = app.handle().clone();
-                let control_handler: cli::server::ControlHandler = Arc::new(move |request| {
-                    let state = control_app.state::<AppState>();
-                    cli::handle(
-                        &request,
-                        &state.layout.state(),
-                        &state.sessions.list(),
-                        |id| state.pty_pool.scrollback_lines(id),
-                    )
-                });
+                let control_handler: cli::server::ControlHandler =
+                    Arc::new(move |request, connected| {
+                        if request.op == "run" {
+                            return cli_run(&control_app, &request, connected);
+                        }
+                        if request.op == "send" {
+                            return cli_send(&control_app, &request, connected);
+                        }
+                        if matches!(request.op.as_str(), "focus" | "close" | "resize") {
+                            return cli_layout(&control_app, &request);
+                        }
+                        let state = control_app.state::<AppState>();
+                        cli::handle(
+                            &request,
+                            &state.layout.state(),
+                            &state.sessions.list(),
+                            |id| state.pty_pool.scrollback_lines(id),
+                        )
+                    });
                 match cli::server::ControlServer::bind(
                     &cli::resolve_control_socket_path(),
                     control_handler,
@@ -11075,6 +11588,8 @@ pub fn run() {
             set_app_menu,
             submit_shell_line,
             write_control,
+            agent_pause,
+            agent_stop_turn,
             toggle_prompt_mode,
             session_prompt_mode,
             session_hook_expected,
@@ -11222,6 +11737,9 @@ pub fn run() {
             user_config_path,
             preview_notify_sound,
             open_notification_settings,
+            test_notification,
+            notification_permission,
+            list_approved_configs,
             splash::splash_done,
         ])
         .build(tauri::generate_context!())
@@ -12053,6 +12571,10 @@ mod tests {
             last_turn: None,
             turn_open: false,
             turn_started_at_ms: None,
+            turn_prompt: None,
+            paused_at_ms: None,
+            paused_ms: 0,
+            waiting_since_ms: None,
             last_words: None,
             shell_resume_offer: false,
             agent_conversation_cwd: None,
