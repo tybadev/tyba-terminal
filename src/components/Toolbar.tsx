@@ -95,6 +95,8 @@ interface Props {
     turn: PillTurn | null;
     /** Começo do turno que roda (ms, do core); `null` fora de rodando. */
     runningSince: number | null;
+    /** Pausado pelo dono: o tempo para aqui. */
+    pausedAt: number | null;
     open: boolean;
     onToggle: () => void;
   } | null;
@@ -314,7 +316,7 @@ export function Toolbar({
             onClick={onOpenDiff}
             title={t("gitStatusIconLabel")}
             aria-label={t("toolbarDiff")}
-            className="rounded-[4px] px-1 py-0.5 font-mono transition-colors hover:bg-tyba-text/[.06] hover:text-tyba-text"
+            className="shrink-0 whitespace-nowrap rounded-[4px] px-1 py-0.5 font-mono transition-colors hover:bg-tyba-text/[.06] hover:text-tyba-text"
           >
             {t("toolbarChanges", { count: status.changed })}{" "}
             <span className="text-tyba-green">+{status.insertions}</span>{" "}
@@ -392,7 +394,7 @@ export function Toolbar({
       // Barra de status do quadro Shell (36px): atalhos à esquerda; pasta e
       // branch em pílulas neutras e a hora com o fio. A ordem dos chips segue
       // a preferência do dono (ToolbarChipsEditor).
-      className="tyba-section flex h-9 min-w-0 shrink-0 items-center justify-between gap-4 px-2.5 text-[12px] text-tyba-text-muted shadow-[inset_0_1px_0_var(--tyba-line)]"
+      className="flex h-9 min-w-0 shrink-0 items-center justify-between gap-4 bg-[var(--tyba-statusbar-bg)] px-2.5 text-[12px] text-tyba-text-muted shadow-[inset_0_1px_0_var(--tyba-line)] backdrop-blur-[12px]"
     >
       <div className="flex min-w-0 overflow-hidden">
         <div ref={leftRef} className="flex w-max items-center gap-1">
@@ -405,7 +407,7 @@ export function Toolbar({
             >
               <TextAlignLeft size={13} />
               {keeps(FOOTER_STEP.richInputLabel) && <span>{t("richInputToggle")}</span>}
-              <Shortcut combo={richInputCombo} />
+              <Shortcut combo={richInputCombo} joined />
             </button>
           )}
           {plugin && <PluginChip sessionId={sessionId} />}
@@ -420,7 +422,7 @@ export function Toolbar({
                 title={labeled ? undefined : hint.label}
                 className="flex h-[26px] shrink-0 items-center gap-1.5 rounded-[8px] px-2 font-medium text-tyba-text-muted transition-colors hover:bg-tyba-text/[.05] hover:text-tyba-text"
               >
-                {hint.combo ? <Shortcut combo={hint.combo} /> : hint.icon}
+                {hint.combo ? <Shortcut combo={hint.combo} joined /> : hint.icon}
                 {labeled && <span>{hint.label}</span>}
               </button>
             );
@@ -435,6 +437,7 @@ export function Toolbar({
             agents={pill.agents}
             turn={pill.turn}
             runningSince={pill.runningSince}
+            pausedAt={pill.pausedAt}
             open={pill.open}
             compact={!keeps(FOOTER_STEP.pillCompact)}
             onToggle={pill.onToggle}

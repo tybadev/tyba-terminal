@@ -61,6 +61,11 @@ export function PanelIcon({
   }
 }
 
+/** O ícone no header: o Docker é a baleia do Docker (dono, 2026-11-20). */
+export function HeaderPanelIcon({ kind, size = 18 }: { kind: PanelKind; size?: number }) {
+  return <PanelIcon kind={kind} size={size} />;
+}
+
 /** Texto da cor da área, para o ícone do cabeçalho do painel. */
 export const areaText = (kind: PanelKind) => AREA[kind].text;
 
@@ -96,7 +101,7 @@ export function SidePanelBar({
   return (
     <nav
       aria-label={t("sidePanelNav")}
-      className="flex items-center gap-0.5"
+      className="flex items-center gap-[var(--tyba-mk-hd-icons-gap,2px)]"
       onKeyDown={(e) => {
         if (e.key === "Escape" && lit) {
           e.preventDefault();
@@ -121,7 +126,7 @@ export function SidePanelBar({
                     : "text-tyba-text-muted hover:text-tyba-text"
                 }`}
               >
-                <PanelIcon kind={tab.kind} size={18} />
+                <HeaderPanelIcon kind={tab.kind} />
                 {tab.indicator.dot && (
                   <span
                     aria-hidden
@@ -131,7 +136,7 @@ export function SidePanelBar({
                 {tab.indicator.count !== null && (
                   <span
                     aria-hidden
-                    className="absolute right-[3px] top-[3px] flex h-3 min-w-3 items-center justify-center rounded-[6px] bg-tyba-amber px-[3px] text-[9px] leading-none text-tyba-text-inverse"
+                    className="absolute right-[3px] top-[3px] flex h-3 min-w-3 items-center justify-center rounded-[6px] bg-[var(--tyba-spark,var(--tyba-amber))] px-[3px] text-[9px] leading-none text-[var(--tyba-on-spark,var(--tyba-text-inverse))]"
                   >
                     {tab.indicator.count > 9 ? "9+" : tab.indicator.count}
                   </span>
