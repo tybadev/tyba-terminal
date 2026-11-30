@@ -102,10 +102,15 @@ pub enum Reply {
         ptys: Vec<PtyInfo>,
     },
     /// O anel vai no corpo. Se o processo já saiu, `exited` diz com que código.
+    /// `seen`: quantos bytes do começo do anel já tinham sido entregues a um
+    /// app que desligou (D4) — quem religa os reprocessa sem gravar nem
+    /// avisar de novo. Campo novo com padrão: o v2 sem ele continua lendo.
     Attached {
         seq: u64,
         id: Uuid,
         exited: Option<Option<i32>>,
+        #[serde(default)]
+        seen: u64,
     },
     State {
         seq: u64,

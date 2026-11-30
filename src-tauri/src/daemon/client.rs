@@ -27,7 +27,7 @@ use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, Pt
 use uuid::Uuid;
 
 use super::protocol::{
-    read_frame, write_frame, Frame, Reply, Request, MAX_BODY_BYTES, PROTOCOL_VERSION,
+    read_frame, write_frame, Frame, PtyInfo, Reply, Request, MAX_BODY_BYTES, PROTOCOL_VERSION,
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -207,10 +207,24 @@ fn open(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>, u32), Strin
     Ok((out, input, daemon_pid))
 }
 
-/// A conexão de dados de um PTY: `attach` (o anel volta na resposta) e,
-/// depois, a saída dele até o `Exit`. Cada pedaço espera vaga na fila do
-/// leitor; o `Exit` (ou a queda da conexão) solta a fila, que é o EOF.
-fn attach(socket: &Path, id: Uuid) -> Result<(Receiver<Vec<u8>>, Arc<ExitSlot>), String> {
+/// A conexão de dados de um PTY, já ligada.
+struct Attachment {
+    output: Receiver<Vec<u8>>,
+    exit: Arc<ExitSlot>,
+    /// Por onde sai o `Detach` desta conexão (D4).
+    data: Arc<Mutex<UnixStream>>,
+    /// Bytes do anel que vieram na frente da fila (o primeiro pedaço).
+    ring: usize,
+    /// Quantos deles um app anterior já tinha recebido.
+    seen: usize,
+}
+
+/// A conexão de dados de um PTY: `attach` (o anel volta na resposta e entra
+/// na frente da fila) e, depois, a saída dele até o `Exit`. Cada pedaço
+/// espera vaga na fila do leitor; o `Exit` (ou a queda da conexão) solta a
+/// fila, que é o EOF. O `Ok` do `Detach` também solta a fila, mas sem dar o
+/// processo por encerrado: ele segue vivo no daemon.
+fn attach(socket: &Path, id: Uuid) -> Result<Attachment, String> {
     let (mut out, mut input, _) = open(socket)?;
     write_frame(&mut out, &Frame::new(Request::Attach { seq: 1, id }))
         .map_err(|e| e.to_string())?;
@@ -218,11 +232,11 @@ fn attach(socket: &Path, id: Uuid) -> Result<(Receiver<Vec<u8>>, Arc<ExitSlot>),
         .get_ref()
         .set_read_timeout(Some(REPLY_TIMEOUT))
         .map_err(|e| e.to_string())?;
-    let (ring, exited) = match read_frame::<Reply>(&mut input).map_err(|e| e.to_string())? {
+    let (ring, exited, seen) = match read_frame::<Reply>(&mut input).map_err(|e| e.to_string())? {
         Some(Frame {
-            header: Reply::Attached { exited, .. },
+            header: Reply::Attached { exited, seen, .. },
             body,
-        }) => (body, exited),
+        }) => (body, exited, seen),
         Some(Frame {
             header: Reply::Error { message, .. },
             ..
@@ -236,16 +250,25 @@ fn attach(socket: &Path, id: Uuid) -> Result<(Receiver<Vec<u8>>, Arc<ExitSlot>),
 
     let (data, output) = std::sync::mpsc::sync_channel(OUTPUT_CHUNKS);
     let exit = Arc::new(ExitSlot::default());
+    let ring_len = ring.len();
+    let seen = usize::try_from(seen).unwrap_or(usize::MAX).min(ring_len);
+    let out = Arc::new(Mutex::new(out));
     if !ring.is_empty() {
         // A fila está vazia: não espera.
         let _ = data.send(ring);
     }
+    let attachment = Attachment {
+        output,
+        exit: Arc::clone(&exit),
+        data: Arc::clone(&out),
+        ring: ring_len,
+        seen,
+    };
     // Já tinha saído: o daemon não liga ninguém, e não vem `Exit`.
     if let Some(code) = exited {
         exit.set(code);
-        return Ok((output, exit));
+        return Ok(attachment);
     }
-    let slot = Arc::clone(&exit);
     std::thread::Builder::new()
         .name(format!("tyba-daemon-pty-{id}"))
         .spawn(move || {
@@ -258,17 +281,28 @@ fn attach(socket: &Path, id: Uuid) -> Result<(Receiver<Vec<u8>>, Arc<ExitSlot>),
                         }
                     }
                     Reply::Exit { code, .. } => {
-                        slot.set(code);
+                        exit.set(code);
                         break;
                     }
+                    // O `Detach` foi atendido: nada mais vem, e o processo
+                    // continua vivo — a fila fecha sem `Exit`.
+                    Reply::Ok { .. } => return,
                     _ => {}
                 }
             }
             // Conexão caiu sem `Exit` (o daemon morreu): o terminal foi junto.
-            slot.set(None);
+            exit.set(None);
         })
         .map_err(|e| e.to_string())?;
-    Ok((output, exit))
+    Ok(attachment)
+}
+
+/// Um PTY religado depois do ⌘Q (D4): o par, e quanto do começo da saída é
+/// o anel (`ring`) e quanto dele um app anterior já tinha visto (`seen`).
+pub struct Reattached {
+    pub pair: PtyPair,
+    pub ring: usize,
+    pub seen: usize,
 }
 
 impl DaemonClient {
@@ -433,25 +467,56 @@ impl DaemonClient {
         };
 
         // Nasceu: daqui em diante, falhar é matar — e nunca subir de novo.
-        let (output, exit) = attach(&self.socket, id).map_err(|e| {
+        let attachment = attach(&self.socket, id).map_err(|e| {
             let _ = self.kill(id);
             Failure::Uncertain(format!("attach: {e}"))
         })?;
+        Ok(self.pair(id, pid, size, attachment))
+    }
 
+    fn pair(self: &Arc<Self>, id: Uuid, pid: Option<u32>, size: PtySize, a: Attachment) -> PtyPair {
         let master = DaemonMaster {
             client: Arc::clone(self),
             id,
             size: Mutex::new(size),
-            output: Mutex::new(Some(output)),
+            output: Mutex::new(Some(a.output)),
             writer_taken: AtomicBool::new(false),
+            data: a.data,
         };
         let child = DaemonChild {
             client: Arc::clone(self),
             id,
             pid,
-            exit,
+            exit: a.exit,
         };
-        Ok((Box::new(master), Box::new(child)))
+        (Box::new(master), Box::new(child))
+    }
+
+    /// Os PTYs que o daemon segura agora.
+    pub fn list(&self) -> Result<Vec<PtyInfo>, String> {
+        match self.request(|seq| Request::List { seq }, Vec::new(), REPLY_TIMEOUT, None) {
+            Ok(Reply::Ptys { ptys, .. }) => Ok(ptys),
+            Ok(other) => Err(format!("list: resposta inesperada {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Religa um PTY que seguiu vivo no daemon com o app fechado (D4): mesmo
+    /// id, sem spawn. A saída começa pelo anel.
+    pub fn reattach(self: &Arc<Self>, info: &PtyInfo) -> Result<Reattached, String> {
+        let attachment = attach(&self.socket, info.id)?;
+        let (ring, seen) = (attachment.ring, attachment.seen);
+        let size = PtySize {
+            rows: info.rows,
+            cols: info.cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        Ok(Reattached {
+            pair: self.pair(info.id, info.pid, size, attachment),
+            ring,
+            seen,
+        })
     }
 
     /// Mata o grupo inteiro pelo daemon (princípio 9). É o daemon que sabe se
@@ -491,9 +556,23 @@ pub struct DaemonMaster {
     size: Mutex<PtySize>,
     output: Mutex<Option<Receiver<Vec<u8>>>>,
     writer_taken: AtomicBool,
+    /// A conexão de dados, para o `Detach`.
+    data: Arc<Mutex<UnixStream>>,
 }
 
 impl DaemonMaster {
+    /// ⌘Q com o daemon (D4): para de receber a saída sem matar o processo. O
+    /// daemon responde com `Ok` DEPOIS de toda saída que já tinha posto na
+    /// fila desta conexão; ali a saída acaba (EOF) sem `Exit`, e o que veio
+    /// até então conta como visto no próximo `attach`.
+    pub fn detach(&self) -> Result<(), String> {
+        let request = Frame::new(Request::Detach {
+            seq: 2,
+            id: self.id,
+        });
+        write_frame(&mut *self.data.lock(), &request).map_err(|e| e.to_string())
+    }
+
     /// `ECHO` do termios do PTY, perguntado ao daemon (ver
     /// [`crate::pty::PtyPool::line_echo`]).
     pub fn line_echo(&self) -> Option<bool> {
