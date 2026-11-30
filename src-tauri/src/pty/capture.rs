@@ -548,6 +548,12 @@ impl CaptureMachine {
         self.finish(None, now_ms)
     }
 
+    /// Desde quando o bloco em voo está sendo capturado (D4: o replay
+    /// confere se retomou o comando do checkpoint). `None` sem bloco em voo.
+    pub(super) fn capturing_since(&self) -> Option<i64> {
+        self.capturing.then(|| self.tracker.started_at()).flatten()
+    }
+
     /// Fotografia do que já saiu, quando há bloco em voo. Não consome: o
     /// comando segue.
     pub(super) fn checkpoint(&self, now_ms: i64) -> Option<Snapshot> {

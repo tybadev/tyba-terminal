@@ -723,6 +723,43 @@ mod replay_cursor_tests {
         assert_eq!(state.take_pending().as_deref(), Some(&b"agora"[..]));
     }
 
+    /// Achado da re-revisão do D4: `contents_formatted` não leva a tela
+    /// alternativa nem os modos de entrada. Com vim aberto no ⌘Q, a janela
+    /// religada ficaria no buffer normal, e setas e rodinha chegariam erradas.
+    #[test]
+    fn a_foto_do_fim_do_anel_leva_tela_alternativa_e_modos() {
+        use super::{capture, ingest_piece, ScreenState};
+        let mut state = ScreenState::new(24, 80);
+        state.attach("main");
+        let mut machine = capture::CaptureMachine::new("s".into());
+        ingest_piece(
+            &mut state,
+            &mut machine,
+            b"\x1b[?1049h\x1b[?1h\x1b[?1000h\x1b[?1006hvim-aberto",
+            0,
+            Mode::Seen,
+            true,
+        );
+        let sent = state.take_pending().expect("a foto");
+        let at = |seq: &[u8]| sent.windows(seq.len()).position(|w| w == seq);
+        for seq in [
+            &b"\x1b[?1049h"[..],
+            b"\x1b[?1h",
+            b"\x1b[?1000h",
+            b"\x1b[?1006h",
+        ] {
+            assert!(
+                at(seq).is_some(),
+                "sem {seq:?}: {:?}",
+                String::from_utf8_lossy(&sent)
+            );
+        }
+        assert!(
+            at(b"\x1b[?1049h") < at(b"vim-aberto"),
+            "a tela alternativa entra antes do conteúdo, que é desenhado nela"
+        );
+    }
+
     #[test]
     fn um_anel_todo_novo_e_so_o_que_veio_com_o_app_fechado() {
         let mut cursor = ReplayCursor::new(Some(ReplayCut {
@@ -1025,13 +1062,30 @@ fn ingest_chunk(
     actions
 }
 
+/// A foto da tela do core que uma janela recebe ao anexar (e no fim do anel,
+/// D4). `contents_formatted` sozinho não leva a tela alternativa nem os modos
+/// de entrada: com vim aberto, a janela ficaria no buffer normal e setas e
+/// rodinha chegariam erradas. A ordem importa para o xterm.js: entrar na
+/// tela alternativa primeiro (o conteúdo é desenhado nela), depois o
+/// conteúdo, depois os modos (teclado de aplicação, cursor de aplicação,
+/// bracketed paste, mouse). Título fica de fora: ele tem caminho próprio.
+fn screen_photo(screen: &vt100::Screen) -> Vec<u8> {
+    let mut photo = Vec::new();
+    if screen.alternate_screen() {
+        photo.extend_from_slice(b"\x1b[?1049h");
+    }
+    photo.extend(screen.contents_formatted());
+    photo.extend(screen.input_mode_formatted());
+    photo
+}
+
 /// [`ingest_chunk`] para um pedaço já cortado pelo [`ReplayCursor`].
 ///
 /// Nenhum byte do anel (D4) vai cru ao webview: o xterm.js responde às
 /// consultas que ele traz (`CSI 6n`, `CSI c`, `OSC 11;?`) pelo `onData`, e a
 /// resposta entraria como digitação no shell de agora. O core processa o anel
 /// e a fila da janela fica vazia; no último pedaço dele, quem já está anexado
-/// recebe a foto do core (`contents_formatted`, que começa limpando a tela),
+/// recebe a foto do core ([`screen_photo`], que limpa a tela antes de desenhar),
 /// a mesma do `attach`. Quem anexar depois recebe a foto pelo `attach`.
 fn ingest_piece(
     state: &mut ScreenState,
@@ -1046,7 +1100,7 @@ fn ingest_piece(
         // Antes do fim do anel a fila só tem bytes dele: o ao vivo vem depois.
         state.pending.clear();
         if ring_ends && state.attached() {
-            let snapshot = state.parser.screen().contents_formatted();
+            let snapshot = screen_photo(state.parser.screen());
             state.pending.extend_from_slice(&snapshot);
         }
     }
@@ -1182,6 +1236,12 @@ enum Persist {
     History(crate::history::CommandRecord),
     Block(crate::blocks::Finished),
     Checkpoint(crate::blocks::Checkpoint),
+    /// D4: o replay retomou o comando do checkpoint e refaz o bloco — o
+    /// checkpoint sai.
+    CheckpointClear(String),
+    /// D4: o replay não retomou (anel aparado sem o `133;C`) — o checkpoint
+    /// vira o bloco "sem fim" agora, antes que um comando novo o sobrescreva.
+    CheckpointDrain(String),
 }
 
 #[cfg(test)]
@@ -1218,6 +1278,8 @@ fn persist(work: Persist) {
                 c.command.clone(),
                 c.started_at_ms,
             ),
+            Persist::CheckpointClear(s) => (s.clone(), "checkpoint-clear", String::new(), 0),
+            Persist::CheckpointDrain(s) => (s.clone(), "checkpoint-drain", String::new(), 0),
         });
     }
     #[cfg(test)]
@@ -1226,12 +1288,16 @@ fn persist(work: Persist) {
             Persist::History(_) => "history",
             Persist::Block(_) => "block",
             Persist::Checkpoint(_) => "checkpoint",
+            Persist::CheckpointClear(_) => "checkpoint-clear",
+            Persist::CheckpointDrain(_) => "checkpoint-drain",
         })
     });
     match work {
         Persist::History(record) => crate::history::record(record),
         Persist::Block(finished) => crate::blocks::finalize(finished),
         Persist::Checkpoint(cp) => crate::blocks::submit(crate::blocks::Work::Save(cp)),
+        Persist::CheckpointClear(s) => crate::blocks::submit(crate::blocks::Work::Clear(s)),
+        Persist::CheckpointDrain(s) => crate::blocks::submit(crate::blocks::Work::Drain(s)),
     }
 }
 
@@ -1344,6 +1410,22 @@ impl<R: Runtime> ActionSink<R> {
     /// sinal para reiniciar o relógio. A sessão efêmera nunca grava: o
     /// checkpoint vai para o disco (redigido, `blocks::for_disk`), e o dreno
     /// do boot o vira bloco.
+    /// D4, no fim do que o app anterior já tinha visto: a captura retomou o
+    /// comando do checkpoint (está capturando desde a hora dele)? Então o
+    /// replay refaz o bloco e o checkpoint sai. Senão — o anel aparado chegou
+    /// sem o `133;C` —, nada refaria o bloco, e o checkpoint vira o "sem fim".
+    fn settle_checkpoint(&self, machine: &capture::CaptureMachine, started_at_ms: i64) {
+        if !self.persist {
+            return;
+        }
+        let session = self.session_id.to_string();
+        persist(if machine.capturing_since() == Some(started_at_ms) {
+            Persist::CheckpointClear(session)
+        } else {
+            Persist::CheckpointDrain(session)
+        });
+    }
+
     fn checkpoint(&self, machine: &capture::CaptureMachine, cols: u16, rows: u16) -> bool {
         if !self.persist {
             return false;
@@ -2047,6 +2129,9 @@ impl PtyPool {
                 // fica com a hora de agora.
                 let seen_clock = replay.and_then(|cut| cut.started_at_ms);
                 let mut replay = ReplayCursor::new(replay);
+                // O checkpoint espera o fim do que já foi visto: ver
+                // `settle_checkpoint`. Sem anel, não há o que retomar.
+                let mut unsettled = seen_clock;
                 let mut queued = false;
                 let mut last_flush = Instant::now();
                 let mut last_bracketed = false;
@@ -2062,6 +2147,11 @@ impl PtyPool {
                     prompt_mode_event,
                     persist: !ephemeral,
                 };
+                if replay.done() {
+                    if let Some(at) = unsettled.take() {
+                        sink.settle_checkpoint(&machine, at);
+                    }
+                }
 
                 loop {
                     // O despertar extra é do assentamento: ver `observe`.
@@ -2094,6 +2184,12 @@ impl PtyPool {
                             };
                             for (i, (mode, chunk)) in pieces.into_iter().enumerate() {
                                 let live = mode == Mode::Live;
+                                // O que já foi visto acabou antes deste pedaço.
+                                if mode != Mode::Seen {
+                                    if let Some(at) = unsettled.take() {
+                                        sink.settle_checkpoint(&machine, at);
+                                    }
+                                }
                                 // ANTES de o chunk seguir para o webview: a
                                 // resposta à detecção do OSC 7501 tem de chegar ao
                                 // programa antes da resposta do xterm.js ao `CSI c`
@@ -2175,6 +2271,12 @@ impl PtyPool {
                                 }
                                 if sink.run_as(actions, cols, rows, mode) {
                                     last_checkpoint = Instant::now();
+                                }
+                                // O anel acabou no que já tinha sido visto.
+                                if ring_end == Some(i) {
+                                    if let Some(at) = unsettled.take() {
+                                        sink.settle_checkpoint(&machine, at);
+                                    }
                                 }
                                 if live
                                     && last_checkpoint.elapsed() >= crate::blocks::CHECKPOINT_EVERY
@@ -2341,7 +2443,7 @@ impl PtyPool {
 
         emit_pending(&mut state, app, &event);
 
-        let snapshot = state.parser.screen().contents_formatted();
+        let snapshot = screen_photo(state.parser.screen());
         if !snapshot.is_empty() {
             let data = base64::engine::general_purpose::STANDARD.encode(&snapshot);
             let _ = app.emit_to(window, &event, PtyOutputPayload { data });
@@ -5315,7 +5417,15 @@ mod daemon_pool_tests {
         let (pool, _app, states) = boot(&daemon, id, Some(STARTED));
         assert_eq!(pool.leader_pid(id), Some(leader), "o mesmo processo");
         wait_command_end(&states);
-        let rows = wait_persisted(id, &["history", "block"]);
+        let rows = wait_persisted(id, &["checkpoint-clear", "history", "block"]);
+        assert!(
+            !rows.iter().any(|(k, ..)| *k == "checkpoint-drain"),
+            "a captura retomou o comando: o replay refaz o bloco: {rows:?}"
+        );
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|(k, ..)| *k == "history" || *k == "block")
+            .collect();
         // Começou antes do ⌘Q: a hora é a do checkpoint, não a do boot.
         assert!(
             rows.iter().all(|(_, _, started)| *started == STARTED),
@@ -5396,7 +5506,92 @@ mod daemon_pool_tests {
         wait_command_end(&states);
         let rows = wait_persisted(id, &["history", "block"]);
         assert!(
-            rows.iter().all(|(_, _, started)| *started >= before_boot),
+            rows.iter()
+                .filter(|(k, ..)| *k == "history" || *k == "block")
+                .all(|(_, _, started)| *started >= before_boot),
+            "{rows:?}"
+        );
+        pool.kill(id).expect("kill");
+    }
+
+    /// A foto do `attach` leva os mesmos modos que a do fim do anel.
+    #[test]
+    fn a_foto_do_attach_leva_tela_alternativa_e_modos() {
+        use tauri::Listener;
+        let pool = PtyPool::new();
+        let id = PtyId::new_v4();
+        let app = tauri::test::mock_app();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("printf '\\033[?1049h\\033[?1h\\033[?1000h\\033[?1006hvim-aberto'; sleep 300");
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        wait_screen(&pool, id, "vim-aberto");
+        let sent = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&sent);
+        app.handle()
+            .listen_any(format!("pty://output/{id}"), move |event| {
+                let payload: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(payload["data"].as_str().unwrap())
+                    .unwrap();
+                sink.lock().extend(bytes);
+            });
+        pool.attach(app.handle(), "main", id).expect("attach");
+        let sent = sent.lock().clone();
+        for seq in [
+            &b"\x1b[?1049h"[..],
+            b"\x1b[?1h",
+            b"\x1b[?1000h",
+            b"\x1b[?1006h",
+        ] {
+            assert!(
+                sent.windows(seq.len()).any(|w| w == seq),
+                "sem {seq:?}: {:?}",
+                String::from_utf8_lossy(&sent)
+            );
+        }
+        pool.kill(id).expect("kill");
+    }
+
+    /// Achado da re-revisão do D4: com o app fechado o comando escreve mais
+    /// que o anel, e o anel aparado chega sem o `133;C`. A captura não retoma
+    /// o comando, o replay não refaz o bloco — e o checkpoint não pode sumir:
+    /// vira o bloco "sem fim" do dreno, como numa sessão morta.
+    #[test]
+    fn o_anel_aparado_sem_o_comeco_do_comando_drena_o_checkpoint() {
+        let daemon = daemon();
+        let go = daemon.dir.join("go");
+        let done = daemon.dir.join("done");
+        let (id, _leader) = command_then_cmd_q(
+            &daemon,
+            &format!(
+                "while [ ! -e '{}' ]; do sleep 0.05; done; \
+                 awk 'BEGIN {{ for (i = 0; i < 60000; i++) printf \"saida %06d ..........\\n\", i }}'; \
+                 : > '{}'; sleep 300",
+                go.display(),
+                done.display()
+            ),
+            ":",
+        );
+        std::fs::write(&go, b"").unwrap();
+        wait_file(&done);
+        std::thread::sleep(Duration::from_millis(300));
+
+        let (pool, _app, _states) = boot(&daemon, id, Some(1_000));
+        let rows = wait_persisted(id, &["checkpoint-drain"]);
+        assert!(
+            !rows.iter().any(|(k, ..)| *k == "checkpoint-clear"),
             "{rows:?}"
         );
         pool.kill(id).expect("kill");

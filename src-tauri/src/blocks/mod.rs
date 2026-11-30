@@ -809,6 +809,9 @@ pub enum Work {
     Show(Finished),
     Save(Checkpoint),
     Clear(String),
+    /// O checkpoint da sessão vira o bloco "sem fim", como no dreno do boot
+    /// (D4: o replay não tinha como refazer o bloco).
+    Drain(String),
     /// `clear`/`reset`: a lista de blocos some, e some do disco também.
     Wipe(String),
 }
@@ -903,6 +906,9 @@ pub fn install(app: tauri::AppHandle, store: std::sync::Arc<crate::session::stor
                     }
                     Work::Clear(session) => {
                         let _ = store.clear_checkpoint(&session);
+                    }
+                    Work::Drain(session) => {
+                        let _ = store.drain_checkpoints_where(|id| id == session);
                     }
                     Work::Wipe(session) => {
                         LIVE.forget(&session);
