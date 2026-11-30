@@ -84,10 +84,10 @@ Qualquer programa rodando como o seu usuário pode chamar a CLI, inclusive um ag
 ## Ensinar o agente a usar
 
 ```bash
-mkdir -p ~/.claude/skills/tyba && tyba skill > ~/.claude/skills/tyba/SKILL.md
+tyba skill install
 ```
 
-`tyba skill` imprime uma skill pronta para o Claude Code. Rode de novo depois de atualizar o TYBA, para a skill acompanhar a versão.
+`tyba skill install` instala a skill no Claude Code e no Codex que estiverem na máquina (`~/.claude/skills/tyba` e `~/.codex/skills/tyba`, ou `CLAUDE_CONFIG_DIR` e `CODEX_HOME`). Rode de novo depois de atualizar o TYBA, para a skill acompanhar a versão. Um `SKILL.md` que você mesmo escreveu ali não é sobrescrito. `tyba skill` só imprime a skill.
 
 ## Códigos de saída
 
