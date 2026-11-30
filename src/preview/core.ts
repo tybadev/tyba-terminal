@@ -4,7 +4,7 @@
 
 import { emit } from "@tauri-apps/api/event";
 
-import type { DrawerState, LayoutState, RepoSnapshot, Session, Workspace } from "../lib/ipc";
+import type { DrawerState, Host, HostGroup, LayoutState, RepoSnapshot, Session, Workspace } from "../lib/ipc";
 import {
   BLOCKS,
   HOME,
@@ -354,7 +354,13 @@ export function setup(opts: {
   /** Campos a mais em sessões só deste cenário (as outras telas não mudam). */
   sessions?: Record<string, Partial<Session>>;
   snapshots?: RepoSnapshot[];
+  /** Hosts e grupos SSH só deste cenário, no lugar dos de sempre. */
+  hosts?: { hosts: Host[]; groups: HostGroup[] };
 }): void {
+  if (opts.hosts) {
+    HOSTS.splice(0, HOSTS.length, ...opts.hosts.hosts);
+    HOST_GROUPS.splice(0, HOST_GROUPS.length, ...opts.hosts.groups);
+  }
   if (opts.booting) state.booting = opts.booting;
   if (opts.branch) state.branch = opts.branch;
   if (opts.snapshots) state.snapshots = opts.snapshots;

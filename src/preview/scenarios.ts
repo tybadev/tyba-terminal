@@ -9,7 +9,7 @@ import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
 import type { setup } from "./core";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
-import { GIT_SESSION } from "./fixtures-screens";
+import { GIT_SESSION, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -60,6 +60,12 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
   "git-pr-detail": { workspace: "ws-api", tab: "tab-api-claude", sessions: GIT_SESSION },
   "git-ci": { workspace: "ws-api", tab: "tab-api-claude", sessions: GIT_SESSION },
   docker: { workspace: "ws-api", tab: "tab-api-claude" },
+  // Quadro SshHosts: as duas sessões SSH do preview são do prod-01.
+  ssh: {
+    branch: "main",
+    hosts: { hosts: SSH_HOSTS, groups: SSH_HOST_GROUPS },
+    sessions: { [ID.staging]: { kind: { type: "ssh", host_id: "host-prod" } } },
+  },
   files: {
     workspace: "ws-tyba-terminal",
     files: {
@@ -137,6 +143,10 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   docker: async () => {
     await openDockerPanel(ID.claudeApi);
     await dockerScreenSelect("ws-api", "c-postgres18");
+  },
+  ssh: async () => {
+    const button = await waitFor(() => byText("button", /^Conexões SSH$/));
+    button.click();
   },
   settings: () => menu("settings"),
   "settings-appearance": () => settingsPage("Aparência"),

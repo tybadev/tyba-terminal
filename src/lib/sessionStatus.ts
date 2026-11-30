@@ -3,6 +3,7 @@ import type {
   CanoFailure,
   ObservedAgent,
   Session,
+  SessionId,
   SessionStatus,
   TurnDigest,
 } from "./ipc";
@@ -279,6 +280,22 @@ export const connectingHostIds = (sessions: Session[]): Set<string> => {
     }
   }
   return ids;
+};
+
+/**
+ * SSH Sessions conectadas (`live`, ainda não encerradas) por Host, na ordem
+ * da lista do core. O cartão de Conexões SSH mostra "Conectado · N sessões"
+ * e o "Abrir" vai para a primeira.
+ */
+export const liveSessionsByHost = (sessions: Session[]): Map<string, SessionId[]> => {
+  const byHost = new Map<string, SessionId[]>();
+  for (const s of sessions) {
+    if (s.kind.type !== "ssh" || s.connection !== "live" || isFinishedStatus(s.status)) {
+      continue;
+    }
+    byHost.set(s.kind.host_id, [...(byHost.get(s.kind.host_id) ?? []), s.id]);
+  }
+  return byHost;
 };
 
 /** O ícone de estado que substitui a palavra no cartão da barra lateral. */
