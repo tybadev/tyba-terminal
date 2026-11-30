@@ -41,6 +41,8 @@ const SUBCOMMANDS: &[&str] = &[
 const CLI_MODE: &str = "_cli";
 /// A skill que ensina o Claude Code a usar a CLI (`tyba skill`).
 const SKILL: &str = include_str!("skill.md");
+/// A linha que marca um `SKILL.md` como nosso: só esse o `install` sobrescreve.
+const SKILL_MARKER: &str = "<!-- Gerado por `tyba skill`.";
 
 const USAGE: &str = "\
 uso:
@@ -61,9 +63,12 @@ uso:
   tyba close <pane>      fecha o pane, como o × do app; recusa agente
                          rodando ou esperando você (feche pelo app)
   tyba resize <pane> <N> o pane passa a ocupar N% (10–90) do split em volta
-  tyba skill             imprime a skill do Claude Code para esta CLI:
-                         mkdir -p ~/.claude/skills/tyba &&
-                         tyba skill > ~/.claude/skills/tyba/SKILL.md
+  tyba skill             imprime a skill do Claude Code para esta CLI
+  tyba skill install     instala (ou atualiza) a skill no Claude Code e no
+                         Codex: <home>/skills/tyba/SKILL.md, para cada um que
+                         existir (CLAUDE_CONFIG_DIR ou ~/.claude, CODEX_HOME
+                         ou ~/.codex); nunca sobrescreve um SKILL.md que não
+                         seja do tyba
   tyba events [--json]   o que muda no TYBA aberto (pane abriu/fechou, estado
                          do agente), uma linha por mudança, até o app fechar
 
@@ -548,6 +553,71 @@ pub fn maybe_run_cli_mode() -> Option<i32> {
     ))
 }
 
+/// Onde cada agente lê skills: o Claude Code em `CLAUDE_CONFIG_DIR` (senão
+/// `~/.claude`), o Codex em `CODEX_HOME` (senão `~/.codex`).
+fn skill_homes(
+    env: impl Fn(&str) -> Option<String>,
+    home: Option<PathBuf>,
+) -> Vec<(&'static str, PathBuf)> {
+    [
+        ("claude", "CLAUDE_CONFIG_DIR", ".claude"),
+        ("codex", "CODEX_HOME", ".codex"),
+    ]
+    .into_iter()
+    .filter_map(|(agent, var, default)| {
+        let dir = env(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(default)))?;
+        Some((agent, dir))
+    })
+    .collect()
+}
+
+/// `tyba skill install`: grava a skill em `<home>/skills/tyba/SKILL.md` de
+/// cada agente instalado (a pasta dele existe). Agente ausente é pulado; um
+/// `SKILL.md` que não é nosso fica como está e a saída é 1.
+fn install_skill(homes: &[(&str, PathBuf)], out: &mut impl Write, err: &mut impl Write) -> i32 {
+    let mut installed = 0;
+    let mut refused = false;
+    for (agent, home) in homes {
+        if !home.is_dir() {
+            let _ = writeln!(out, "{agent}: {} não existe, pulado", home.display());
+            continue;
+        }
+        let dir = home.join("skills").join("tyba");
+        let file = dir.join("SKILL.md");
+        if let Ok(existing) = std::fs::read_to_string(&file) {
+            if !existing.contains(SKILL_MARKER) {
+                let _ = writeln!(
+                    err,
+                    "tyba: {agent}: {} não foi gerado pelo tyba; não sobrescrevi",
+                    file.display()
+                );
+                refused = true;
+                continue;
+            }
+        }
+        match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, SKILL)) {
+            Ok(()) => {
+                installed += 1;
+                let _ = writeln!(out, "{agent}: {}", file.display());
+            }
+            Err(e) => {
+                let _ = writeln!(err, "tyba: {agent}: {}: {e}", file.display());
+                refused = true;
+            }
+        }
+    }
+    if refused || installed == 0 {
+        if installed == 0 && !refused {
+            let _ = writeln!(err, "tyba: nem Claude Code nem Codex instalados");
+        }
+        return EXIT_FAILURE;
+    }
+    EXIT_OK
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Invocation {
     request: ControlRequest,
@@ -725,8 +795,15 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
         return EXIT_OK;
     }
     if args.first().map(String::as_str) == Some("skill") {
+        if args.get(1).map(String::as_str) == Some("install") && args.len() == 2 {
+            let homes = skill_homes(|k| std::env::var(k).ok(), crate::ssh::home_dir());
+            return install_skill(&homes, out, err);
+        }
         if args.len() > 1 {
-            let _ = writeln!(err, "tyba: `tyba skill` não recebe argumentos\n\n{USAGE}");
+            let _ = writeln!(
+                err,
+                "tyba: uso: `tyba skill` ou `tyba skill install`\n\n{USAGE}"
+            );
             return EXIT_USAGE;
         }
         return match out.write_all(SKILL.as_bytes()) {
