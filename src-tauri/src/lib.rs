@@ -892,6 +892,22 @@ const CLI_SEND_CONFIRM_WAIT: Duration = Duration::from_secs(10);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 static CLI_SEND_BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// O agente tem de estar NA FRENTE do terminal: suspenso (Ctrl-Z), em
+/// segundo plano (`&`) ou atrás de outro programa, o que se escreve iria para
+/// o shell — que não tem o hook — ou para o programa da frente. Sessão de
+/// agente aberta pelo TYBA não tem shell atrás.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn agent_in_front(state: &AppState, id: SessionId, kind: &SessionKind) -> bool {
+    match kind {
+        SessionKind::Agent { .. } => true,
+        SessionKind::Shell => state.agent_prober.detected(id).is_some_and(|agent| {
+            let group = unsafe { libc::getpgid(agent.pid as libc::pid_t) };
+            group > 0 && state.pty_pool.foreground_group(id) == Some(group as u32)
+        }),
+        _ => false,
+    }
+}
+
 /// `tyba send <pane> <texto>`: entrega o texto ao agente do pane, como a fila
 /// de prompts (colagem, pausa, Enter). Ver [`cli::checked_send_text`] e
 /// [`cli::send_refusal`] para o que é recusado; a recusa é conferida de novo
@@ -935,20 +951,12 @@ fn cli_send(
         let Some(session) = state.sessions.get(id) else {
             return Some("o pane fechou");
         };
-        // O agente tem de estar NA FRENTE do terminal: suspenso (Ctrl-Z), em
-        // segundo plano (`&`) ou atrás de outro programa, o texto iria para o
-        // shell — que não tem o hook — ou para o programa da frente. Sessão de
-        // agente aberta pelo TYBA não tem shell atrás.
-        let agent_in_front = match session.kind {
-            SessionKind::Agent { .. } => true,
-            SessionKind::Shell => state.agent_prober.detected(id).is_some_and(|agent| {
-                let group = unsafe { libc::getpgid(agent.pid as libc::pid_t) };
-                group > 0 && state.pty_pool.foreground_group(id) == Some(group as u32)
-            }),
-            _ => false,
-        };
-        let idle = matches!(session.status, SessionStatus::Idle { .. });
-        cli::send_refusal(agent_in_front, idle, state.pty_pool.shell_at_prompt(id))
+        cli::send_refusal(
+            cli::SendInput::Text,
+            agent_in_front(state, id, &session.kind),
+            &session.status,
+            state.pty_pool.shell_at_prompt(id),
+        )
     };
     let (pastes, strategy) = match rich_input_plan(&state, id) {
         Ok(plan) => plan,

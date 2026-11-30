@@ -771,15 +771,60 @@ fn send_refuses_slash_commands_exit_and_control_characters() {
 
 #[test]
 fn send_only_reaches_an_idle_agent_and_never_a_shell_prompt() {
+    use crate::session::SessionStatus;
+    let idle = SessionStatus::Idle { summary: None };
+    let running = SessionStatus::Running;
+    let asking = crate::status::agent_events::native_prompt_status(None);
+    let text = SendInput::Text;
     // agente no pane, parado, shell de trás fora do prompt: entrega.
-    assert_eq!(send_refusal(true, true, Some(false)), None);
-    assert_eq!(send_refusal(true, true, None), None);
+    assert_eq!(send_refusal(text, true, &idle, Some(false)), None);
+    assert_eq!(send_refusal(text, true, &idle, None), None);
     // sem agente: o texto viraria comando de shell.
-    assert!(send_refusal(false, true, Some(false)).is_some());
+    assert!(send_refusal(text, false, &idle, Some(false)).is_some());
     // o agente saiu e o shell voltou ao prompt, mesmo com status velho.
-    assert!(send_refusal(true, true, Some(true)).is_some());
+    assert!(send_refusal(text, true, &idle, Some(true)).is_some());
     // trabalhando ou pedindo permissão (não `Idle`).
-    assert!(send_refusal(true, false, Some(false)).is_some());
+    assert!(send_refusal(text, true, &running, Some(false)).is_some());
+    assert!(send_refusal(text, true, &asking, Some(false)).is_some());
+}
+
+#[test]
+fn notification_deny_only_reaches_an_open_native_prompt() {
+    use crate::session::{AwaitingReason, SessionStatus};
+    let deny = SendInput::NotificationDeny;
+    let asking = crate::status::agent_events::native_prompt_status(Some("rm -rf x".into()));
+    // o prompt nativo ainda aberto, agente na frente: o Esc vai.
+    assert_eq!(send_refusal(deny, true, &asking, Some(false)), None);
+    assert_eq!(send_refusal(deny, true, &asking, None), None);
+    // o Esc é a única coisa que passa: os bytes são fixos.
+    assert_eq!(
+        SendInput::NotificationDeny.fixed_bytes(),
+        Some(&b"\x1b"[..])
+    );
+    assert_eq!(SendInput::Text.fixed_bytes(), None);
+    // já respondido, trabalhando, parado ou outro tipo de espera: nada.
+    for status in [
+        SessionStatus::Running,
+        SessionStatus::Idle { summary: None },
+        SessionStatus::AwaitingInput {
+            hint: None,
+            reason: AwaitingReason::Reply,
+        },
+        SessionStatus::AwaitingInput {
+            hint: None,
+            reason: AwaitingReason::Approval,
+        },
+        SessionStatus::Exited { code: 0 },
+        SessionStatus::Failed { reason: "x".into() },
+    ] {
+        assert!(
+            send_refusal(deny, true, &status, Some(false)).is_some(),
+            "{status:?}"
+        );
+    }
+    // sem agente na frente, ou o shell voltou ao prompt: o Esc iria ao shell.
+    assert!(send_refusal(deny, false, &asking, Some(false)).is_some());
+    assert!(send_refusal(deny, true, &asking, Some(true)).is_some());
 }
 
 #[test]

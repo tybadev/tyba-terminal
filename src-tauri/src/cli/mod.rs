@@ -355,29 +355,65 @@ pub fn checked_send_text(request: &ControlRequest) -> Result<String, ControlResp
     Ok(text.to_string())
 }
 
+/// O que vai ser escrito no pane de um agente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendInput {
+    /// O texto do `tyba send` (e da fila de prompts).
+    Text,
+    /// A ação "Negar" do aviso do sistema: só `Esc`, nunca outro byte.
+    NotificationDeny,
+}
+
+impl SendInput {
+    /// Os bytes que a entrada escreve, quando são fixos. O `Esc` do "Negar"
+    /// mora aqui, e não em quem chama, para a exceção não virar canal de
+    /// texto.
+    pub const fn fixed_bytes(self) -> Option<&'static [u8]> {
+        match self {
+            SendInput::Text => None,
+            SendInput::NotificationDeny => Some(b"\x1b"),
+        }
+    }
+}
+
 /// Por que o `send` NÃO escreve neste pane (`None` = pode). Só entrega a um
 /// agente parado esperando o próximo prompt:
 /// - `agent_in_front`: o agente é quem está na frente do terminal (sessão de
 ///   agente, ou o claude/codex digitado no shell como grupo em primeiro
 ///   plano). Sem isso o texto viraria comando de um shell sem o hook
 ///   pre-push, ou entrada de outro programa;
-/// - `idle`: o status `Idle`, que só vem de hook (fim de turno). Trabalhando,
-///   o agente pode abrir um prompt de permissão a qualquer instante, e um
+/// - `status` `Idle`, que só vem de hook (fim de turno). Trabalhando, o
+///   agente pode abrir um prompt de permissão a qualquer instante, e um
 ///   texto que começa com `1` o aprovaria; esperando aprovação, é o próprio
 ///   prompt. A fila de prompts usa a mesma régua;
 /// - `at_prompt`: o shell do pane está no prompt (o agente saiu): recusa.
+///
+/// Exceção, estreita: [`SendInput::NotificationDeny`] escreve só `Esc`
+/// ([`SendInput::fixed_bytes`]) e só com o prompt NATIVO de permissão aberto
+/// (o contrário do `Idle`): o `Esc` ali nega o pedido, e em qualquer outro
+/// estado poderia interromper o turno. Aprovar não tem exceção nenhuma.
 pub fn send_refusal(
+    input: SendInput,
     agent_in_front: bool,
-    idle: bool,
+    status: &crate::session::SessionStatus,
     at_prompt: Option<bool>,
 ) -> Option<&'static str> {
     if !agent_in_front || at_prompt == Some(true) {
         return Some("nenhum agente no pane; para rodar comando, use `tyba run`");
     }
-    if !idle {
-        return Some(
-            "o agente não está parado esperando você (trabalhando ou pedindo permissão); tente quando o turno acabar",
-        );
+    match input {
+        SendInput::Text => {
+            if !matches!(status, crate::session::SessionStatus::Idle { .. }) {
+                return Some(
+                    "o agente não está parado esperando você (trabalhando ou pedindo permissão); tente quando o turno acabar",
+                );
+            }
+        }
+        SendInput::NotificationDeny => {
+            if !crate::status::agent_events::is_native_prompt(status) {
+                return Some("o agente não está mais no prompt de permissão");
+            }
+        }
     }
     None
 }

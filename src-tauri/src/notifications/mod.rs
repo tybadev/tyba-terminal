@@ -10,6 +10,7 @@
 //!
 //! Retenção: 7 dias e no máximo 500 linhas, podadas na inserção.
 
+pub mod deny;
 pub mod permission;
 
 use std::collections::{HashMap, HashSet};
