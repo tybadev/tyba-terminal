@@ -1875,9 +1875,15 @@ fn handle_open_url(ctx: &HandlerCtx, event: &HookEvent) -> HookAction {
     }
 }
 
-fn runtime_dir(id: SessionId) -> Result<PathBuf, String> {
+/// A pasta privada da sessão, sem criar: a mesma para o mesmo id, em todo
+/// processo do app — é o que deixa o boot religar o socket de hooks (D5).
+fn runtime_dir_path(id: SessionId) -> PathBuf {
     let short = id.simple().to_string();
-    let dir = std::env::temp_dir().join(format!("tyba-{}", &short[..12]));
+    std::env::temp_dir().join(format!("tyba-{}", &short[..12]))
+}
+
+fn runtime_dir(id: SessionId) -> Result<PathBuf, String> {
+    let dir = runtime_dir_path(id);
     crate::session::create_private_dir(&dir)
         .and_then(|_| crate::session::verify_private_dir(&dir))
         .map_err(|e| format!("dir privado da sessão de agente: {e}"))?;
@@ -2421,6 +2427,77 @@ pub fn prepare_hosted_agent(
         return Err(format!("escrita do plano de execução: {e}"));
     }
     Ok(runtime.join(LAUNCH_PLAN_FILE))
+}
+
+/// D5: onde religar o socket de hooks de um agente hospedado que seguiu vivo
+/// no daemon com o app fechado. Só quando ele é hospedado (`TYBA_HOSTED=1`)
+/// e o socket no env dele é o desta sessão: o caminho vem sempre do id,
+/// nunca do env do processo, que só confirma.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hosted_socket_to_rebind(
+    id: SessionId,
+    hosted: bool,
+    env_socket: Option<&str>,
+) -> Option<PathBuf> {
+    let socket = runtime_dir_path(id).join(HOOK_SOCKET_FILE);
+    (hosted && env_socket.map(Path::new) == Some(socket.as_path())).then_some(socket)
+}
+
+/// D5: o agente hospedado (`claude` digitado no pane, [`prepare_hosted_agent`])
+/// de uma sessão religada ao daemon no boot. O processo é o mesmo de antes do
+/// ⌘Q e manda os hooks para o mesmo caminho; aqui o servidor volta a ouvir
+/// ali, com o mesmo tratamento. O status segue do próximo hook (o `Stop` do
+/// turno que estava rodando fecha o turno e avisa). Devolve se religou.
+///
+/// Sem o Orbit: nó Terminal não nasce no daemon (ainda).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn rebind_hosted_agent(
+    ctx: &AgentSessionCtx,
+    id: SessionId,
+    agent: &crate::agent::process_probe::DetectedAgent,
+) -> Result<bool, String> {
+    use crate::agent::process_probe::{env_var, hosting_markers};
+
+    let hosted = hosting_markers(agent.pid).0;
+    let env_socket = env_var(agent.pid, "TYBA_HOOK_SOCKET");
+    let Some(socket_path) = hosted_socket_to_rebind(id, hosted, env_socket.as_deref()) else {
+        return Ok(false);
+    };
+    // Confere de novo que a pasta é privada e nossa antes de ouvir nela.
+    runtime_dir(id)?;
+    let cwd = crate::repo::process_cwd(agent.pid).ok_or("pasta do agente ilegível")?;
+    let worktree_root = crate::repo::toplevel(&cwd)
+        .map(|top| crate::repo::canonicalize_or(&top))
+        .unwrap_or(cwd);
+    let user_env: HashMap<String, String> = std::env::vars().collect();
+
+    ctx.subagents.register_session(id);
+    let handler_ctx = HandlerCtx {
+        app: ctx.app.clone(),
+        sessions: ctx.sessions.clone(),
+        approvals: ctx.approvals.clone(),
+        store: ctx.store.clone(),
+        subagents: ctx.subagents.clone(),
+        session_id: id,
+        runner_kind: agent.kind.clone(),
+        repo_root: main_repo_root(&worktree_root),
+        agent_home: agent_home(&user_env),
+        worktree_root,
+        turn_settle: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        seen_transcript: Arc::new(Mutex::new(None)),
+        observe_only: true,
+        turn_tail: None,
+        orbit_tools: None,
+    };
+    // Mesma ordem do `prepare_hosted_agent`: derruba antes de religar.
+    ctx.servers.shutdown(id);
+    let server = HookServer::bind(
+        &socket_path,
+        Arc::new(move |event| handle_event(&handler_ctx, event)),
+    )
+    .map_err(|e| format!("socket de hooks: {e}"))?;
+    ctx.servers.insert(id, server);
+    Ok(true)
 }
 
 /// O que o Orbit pede para subir o agente de um nó.
@@ -5073,5 +5150,41 @@ mod inferred_history_tests {
             1_000,
         );
         assert_eq!(decisions(&store, session).len(), 1);
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod rebind_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_hosted_agent_pointing_at_this_sessions_socket_gets_it_back() {
+        let id = SessionId::new_v4();
+        let ours = runtime_dir_path(id).join(HOOK_SOCKET_FILE);
+        let ours_str = ours.to_str().unwrap();
+        assert_eq!(
+            hosted_socket_to_rebind(id, true, Some(ours_str)),
+            Some(ours.clone())
+        );
+        // Claude cru (plugin, sem socket da sessão): nada a religar.
+        assert_eq!(hosted_socket_to_rebind(id, false, Some(ours_str)), None);
+        assert_eq!(hosted_socket_to_rebind(id, true, None), None);
+        // O env só confirma: um caminho de outra sessão ou inventado nunca
+        // vira lugar de ouvir.
+        let other = runtime_dir_path(SessionId::new_v4()).join(HOOK_SOCKET_FILE);
+        assert_eq!(
+            hosted_socket_to_rebind(id, true, Some(other.to_str().unwrap())),
+            None
+        );
+        assert_eq!(hosted_socket_to_rebind(id, true, Some("/tmp/x.sock")), None);
+    }
+
+    #[test]
+    fn the_runtime_dir_is_the_same_for_the_same_session_across_processes() {
+        let id = SessionId::new_v4();
+        assert_eq!(runtime_dir_path(id), runtime_dir_path(id));
+        let dir = runtime_dir(id).unwrap();
+        assert_eq!(dir, runtime_dir_path(id));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
