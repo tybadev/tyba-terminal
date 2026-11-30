@@ -1,5 +1,6 @@
 //! Fixtures sintéticas: títulos, nomes e ids escritos à mão.
 
+use std::fs;
 use std::sync::Arc;
 
 use super::server::{ControlHandler, ControlServer};
@@ -939,4 +940,63 @@ fn layout_ops_print_nothing_and_json_carries_the_pane() {
     let (code, out, _) = run_capture(&["close", "api", "--json"], &socket);
     assert_eq!(code, EXIT_OK);
     assert_eq!(out, "{\"pane\":\"p-1\"}\n");
+}
+
+#[test]
+fn skill_homes_follow_the_env_then_the_home() {
+    let home = Some(PathBuf::from("/h"));
+    let none = |_: &str| None;
+    assert_eq!(
+        skill_homes(none, home.clone()),
+        vec![
+            ("claude", PathBuf::from("/h/.claude")),
+            ("codex", PathBuf::from("/h/.codex"))
+        ]
+    );
+    let env = |k: &str| (k == "CODEX_HOME").then(|| "/c".to_string());
+    assert_eq!(skill_homes(env, home)[1], ("codex", PathBuf::from("/c")));
+    assert_eq!(skill_homes(env, None), vec![("codex", PathBuf::from("/c"))]);
+}
+
+#[test]
+fn skill_install_writes_each_present_agent_and_updates_only_its_own_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir.path().join(".claude");
+    let codex = dir.path().join(".codex");
+    fs::create_dir_all(&claude).unwrap();
+    let homes = vec![("claude", claude.clone()), ("codex", codex.clone())];
+    let install = |homes: &[(&str, PathBuf)]| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = install_skill(homes, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+
+    // Só o Claude existe: grava nele, pula o Codex.
+    let (code, out, _) = install(&homes);
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("codex:") && out.contains("pulado"), "{out}");
+    let file = claude.join("skills/tyba/SKILL.md");
+    assert_eq!(fs::read_to_string(&file).unwrap(), SKILL);
+
+    // Versão antiga nossa: atualiza.
+    fs::write(&file, format!("{SKILL_MARKER} velho -->\n")).unwrap();
+    assert_eq!(install(&homes).0, EXIT_OK);
+    assert_eq!(fs::read_to_string(&file).unwrap(), SKILL);
+
+    // SKILL.md do dono: fica como está e sai com 1.
+    fs::create_dir_all(codex.join("skills/tyba")).unwrap();
+    let mine = codex.join("skills/tyba/SKILL.md");
+    fs::write(&mine, "minha skill").unwrap();
+    let (code, _, err) = install(&homes);
+    assert_eq!(code, EXIT_FAILURE);
+    assert!(err.contains("não sobrescrevi"), "{err}");
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "minha skill");
+
+    // Nenhum agente: falha.
+    let empty = dir.path().join("vazio");
+    assert_eq!(install(&[("claude", empty)]).0, EXIT_FAILURE);
 }
