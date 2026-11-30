@@ -123,8 +123,7 @@ fn unknown_op_is_usage_error() {
     let request = ControlRequest {
         v: PROTOCOL_VERSION,
         op: "rm".into(),
-        target: None,
-        lines: None,
+        ..Default::default()
     };
     assert_eq!(
         handle(&request, &layout, &sessions, fake_scrollback).code,
@@ -163,6 +162,7 @@ fn capture_request(target: &str, lines: Option<usize>) -> ControlRequest {
         op: "capture".into(),
         target: Some(target.into()),
         lines,
+        ..Default::default()
     }
 }
 
@@ -262,7 +262,7 @@ fn serve_fixture(dir: &Path) -> (ControlServer, PathBuf) {
     let socket = dir.join("ctl").join("control.sock");
     let (layout, sessions) = fixture();
     let handler: ControlHandler =
-        Arc::new(move |req| handle(&req, &layout, &sessions, fake_scrollback));
+        Arc::new(move |req, _| handle(&req, &layout, &sessions, fake_scrollback));
     (ControlServer::bind(&socket, handler).unwrap(), socket)
 }
 
@@ -357,7 +357,7 @@ fn error_code_from_the_app_becomes_the_exit_code() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("ctl").join("control.sock");
     let handler: ControlHandler =
-        Arc::new(|_| ControlResponse::error(EXIT_TARGET, "alvo ambíguo: a, b"));
+        Arc::new(|_, _| ControlResponse::error(EXIT_TARGET, "alvo ambíguo: a, b"));
     let _server = ControlServer::bind(&socket, handler).unwrap();
     let (code, _, err) = run_capture(&["ls"], &socket);
     assert_eq!(code, EXIT_TARGET);
@@ -394,4 +394,553 @@ fn capture_over_the_socket_prints_redacted_text() {
     assert_clean(&result.lines);
 
     assert_eq!(run_capture(&["capture", "nada"], &socket).0, EXIT_TARGET);
+}
+
+// ================================ `tyba run` ================================
+
+fn run_request(command: &str) -> ControlRequest {
+    ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "run".into(),
+        command: Some(command.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn run_args_take_the_command_after_the_double_dash() {
+    let parsed = parse_args(&args(&[
+        "run", "--wait", "--cwd", "/tmp", "--", "cargo", "test",
+    ]))
+    .unwrap();
+    assert_eq!(parsed.request.op, "run");
+    assert_eq!(parsed.request.command.as_deref(), Some("cargo test"));
+    assert_eq!(parsed.request.cwd.as_deref(), Some("/tmp"));
+    assert!(parsed.request.wait);
+    // Depois do `--`, flag é do comando, não da CLI.
+    let parsed = parse_args(&args(&["run", "--", "ls", "--json"])).unwrap();
+    assert_eq!(parsed.request.command.as_deref(), Some("ls --json"));
+    assert!(!parsed.json && !parsed.request.wait);
+    for bad in [
+        &["run"][..],
+        &["run", "--"],
+        &["run", "--", " "],
+        &["run", "ls"],
+        &["run", "--cwd"],
+        &["run", "--lines", "3", "--", "ls"],
+        &["ls", "--wait"],
+        &["capture", "1", "--", "ls"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn run_refuses_what_the_guard_rail_refuses() {
+    for command in [
+        "gh pr merge 12",
+        "git push --no-verify origin feat",
+        "git -c core.hooksPath=/dev/null push",
+        "sh -c 'gh pr review 3 --approve'",
+    ] {
+        let response = checked_run_command(&run_request(command)).unwrap_err();
+        assert_eq!(response.code, Some(EXIT_FAILURE), "{command}");
+        assert!(response.error.unwrap().starts_with("TYBA:"), "{command}");
+    }
+    assert_eq!(
+        checked_run_command(&run_request("  cargo test --lib  ")).unwrap(),
+        "cargo test --lib"
+    );
+}
+
+#[test]
+fn run_refuses_more_than_one_line_or_control_characters() {
+    // Um `\n` digitado viraria um segundo comando, fora do guarda-corpo.
+    // E um TAB completaria `unset GIT_CONFI` para `GIT_CONFIG_COUNT` no zsh.
+    for command in [
+        "ls\ngh pr merge 1",
+        "ls\rx",
+        "ls\u{1b}[A",
+        "ls\u{3}",
+        "unset GIT_CONFI\t\t",
+        "",
+    ] {
+        let response = checked_run_command(&run_request(command)).unwrap_err();
+        assert_eq!(response.code, Some(EXIT_USAGE), "{command:?}");
+    }
+    assert!(checked_run_command(&run_request("printf 'a\\tb'")).is_ok());
+}
+
+#[test]
+fn run_output_is_redacted_before_leaving_the_app() {
+    let bytes = format!("ok\r\nexport AWS_ACCESS_KEY_ID={FAKE_AWS}\r\ntoken: {FAKE_SK}\r\nfim\r\n");
+    let result = run_result(
+        "pane-1".into(),
+        waiters::Done {
+            exit_code: Some(2),
+            bytes: bytes.into_bytes(),
+            cols: 120,
+            rows: 32,
+        },
+    );
+    assert_eq!(result.exit_code, Some(2));
+    let lines = result.lines.unwrap();
+    assert!(lines.iter().any(|l| l == "ok"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "fim"), "{lines:?}");
+    assert_clean(&lines);
+}
+
+#[test]
+fn run_wait_exits_with_the_command_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let handler: ControlHandler = Arc::new(|req, _| {
+        let code = if req.wait { Some(7) } else { None };
+        ControlResponse::ok(
+            serde_json::to_value(RunResult {
+                pane: "pane-1".into(),
+                exit_code: code,
+                lines: req.wait.then(|| vec!["saida".to_string()]),
+            })
+            .unwrap(),
+        )
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+
+    let (code, out, err) = run_capture(&["run", "--wait", "--", "false"], &socket);
+    assert_eq!(code, 7, "{err}");
+    assert_eq!(out, "saida\n");
+
+    let (code, out, _) = run_capture(&["run", "--", "sleep", "9"], &socket);
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(out, "pane-1\n");
+
+    let (code, out, _) = run_capture(&["run", "--wait", "--json", "--", "false"], &socket);
+    assert_eq!(code, 7);
+    let result: RunResult = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(result.exit_code, Some(7));
+}
+
+#[test]
+fn the_typed_line_keeps_the_command_inside_single_quotes() {
+    // `!` fora de aspas simples seria expandido pelo histórico do shell
+    // interativo DEPOIS do guarda-corpo ter olhado.
+    assert_eq!(
+        typed_run_line("echo mer ge; gh pr !#:1!#:2 12"),
+        "eval 'echo mer ge; gh pr !#:1!#:2 12'"
+    );
+    assert_eq!(typed_run_line("echo 'a b'"), r"eval 'echo '\''a b'\'''");
+}
+
+#[test]
+fn relative_cwd_is_resolved_where_the_cli_runs() {
+    let parsed = parse_args(&args(&["run", "--cwd", "sub", "--", "ls"])).unwrap();
+    let here = std::env::current_dir().unwrap().join("sub");
+    assert_eq!(parsed.request.cwd.as_deref(), here.to_str());
+    let parsed = parse_args(&args(&["run", "--cwd", "/abs", "--", "ls"])).unwrap();
+    assert_eq!(parsed.request.cwd.as_deref(), Some("/abs"));
+}
+
+#[test]
+fn the_handler_sees_when_the_client_goes_away() {
+    use std::io::Write;
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let (tx, rx) = mpsc::channel();
+    let handler: ControlHandler = Arc::new(move |_, connected| {
+        let alive_at_start = connected();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while connected() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = tx.send((alive_at_start, connected()));
+        ControlResponse::error(EXIT_FAILURE, "fim")
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    stream.write_all(b"{\"v\":1,\"op\":\"run\"}\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    drop(stream);
+    let (alive_at_start, alive_at_end) =
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert!(alive_at_start);
+    assert!(!alive_at_end);
+}
+
+// ============================== `tyba events` ==============================
+
+/// O fixture e, depois, o mesmo com o shell fechado e o claude de volta a
+/// rodar.
+fn before_and_after() -> (Listing, Listing, Vec<Session>) {
+    let (layout, sessions) = fixture();
+    let before = build_listing(&layout, &sessions);
+    let mut later: Vec<Session> = sessions[1..].to_vec();
+    later[0].status = SessionStatus::Running;
+    let after = build_listing(&layout, &later);
+    (before, after, sessions)
+}
+
+#[test]
+fn events_diff_names_what_closed_and_which_agent_changed() {
+    let (before, after, sessions) = before_and_after();
+    let events = events::diff(&before, &after);
+    assert_eq!(
+        events,
+        vec![
+            events::Event::PaneClosed {
+                pane: sessions[0].id.to_string()
+            },
+            events::Event::Agent {
+                pane: sessions[1].id.to_string(),
+                agent: Some(AgentEntry {
+                    name: "claude".into(),
+                    state: Some("running".into()),
+                    observed: false,
+                }),
+            },
+        ]
+    );
+    assert!(events::diff(&after, &after).is_empty(), "sem mudança, nada");
+}
+
+#[test]
+fn events_diff_reports_a_new_pane_with_its_redacted_label() {
+    let (layout, mut sessions) = fixture();
+    let after = build_listing(&layout, &sessions[1..]);
+    sessions[0].title = "export TOKEN=sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789".into();
+    let opened = build_listing(&layout, &sessions);
+    let events = events::diff(&after, &opened);
+    let Some(events::Event::PaneOpened {
+        pane, label, kind, ..
+    }) = events.first()
+    else {
+        panic!("esperava pane_opened: {events:?}");
+    };
+    assert_eq!(pane, &sessions[0].id.to_string());
+    assert_eq!(kind, "shell");
+    assert!(
+        !label.contains("abcdefghijklmnop"),
+        "rótulo sem redação: {label}"
+    );
+}
+
+#[test]
+fn events_json_lines_carry_the_event_name() {
+    let line = serde_json::to_value(events::Event::PaneClosed { pane: "p1".into() }).unwrap();
+    assert_eq!(
+        line,
+        serde_json::json!({"event": "pane_closed", "pane": "p1"})
+    );
+}
+
+/// Aceita `limit` linhas e depois falha, como um `| head -n limit`.
+struct Head {
+    text: Arc<std::sync::Mutex<String>>,
+    limit: usize,
+}
+
+impl Write for Head {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut text = self.text.lock().unwrap();
+        if text.matches('\n').count() >= self.limit {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        text.push_str(&String::from_utf8_lossy(buf));
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn events_over_the_socket_print_changes_and_stop_when_the_output_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let (before, after, _) = before_and_after();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    let handler: ControlHandler = Arc::new(move |req, _| {
+        assert_eq!(req.op, "ls", "events só lê o ls");
+        let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Vai e volta, para sempre haver mudança e o `Head` encher.
+        let listing = if n.is_multiple_of(2) { &before } else { &after };
+        ControlResponse::ok(serde_json::to_value(listing).unwrap())
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+
+    let text = Arc::new(std::sync::Mutex::new(String::new()));
+    let mut out = Head {
+        text: text.clone(),
+        limit: 2,
+    };
+    let mut err = Vec::new();
+    let code = run(&args(&["events"]), &socket, &mut out, &mut err);
+    assert_eq!(code, EXIT_OK, "{}", String::from_utf8_lossy(&err));
+    assert!(String::from_utf8_lossy(&err).starts_with("observando o TYBA"));
+    let text = text.lock().unwrap();
+    assert!(text.starts_with("fechou "), "{text}");
+    assert!(text.contains("claude · rodando"), "{text}");
+}
+
+#[test]
+fn events_without_the_app_is_exit_4_and_extra_args_are_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    assert_eq!(run_capture(&["events"], &socket).0, EXIT_NOT_RUNNING);
+    assert_eq!(run_capture(&["events", "p1"], &socket).0, EXIT_USAGE);
+    assert_eq!(
+        run_capture(&["events", "--lines", "3"], &socket).0,
+        EXIT_USAGE
+    );
+}
+
+// =============================== `tyba send` ===============================
+
+fn send_request(text: &str) -> ControlRequest {
+    ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "send".into(),
+        target: Some("2".into()),
+        text: Some(text.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn send_args_take_the_pane_then_the_text_with_or_without_double_dash() {
+    for list in [
+        &["send", "2", "rode", "os", "testes"][..],
+        &["send", "2", "--", "rode", "os", "testes"][..],
+        &["send", "--json", "2", "rode os testes"][..],
+    ] {
+        let invocation = parse_args(&args(list)).unwrap();
+        assert_eq!(invocation.request.op, "send");
+        assert_eq!(invocation.request.target.as_deref(), Some("2"));
+        assert_eq!(invocation.request.text.as_deref(), Some("rode os testes"));
+    }
+    for bad in [
+        &["send"][..],
+        &["send", "2"][..],
+        &["send", "2", "--wait", "oi"][..],
+        &["send", "2", "--lines", "3", "oi"][..],
+        &["send", "2", "a", "--", "b"][..],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn send_refuses_what_the_guard_rail_refuses() {
+    for text in [
+        "gh pr merge 12",
+        "git push --no-verify origin main",
+        "git -c core.hooksPath=/dev/null push",
+    ] {
+        let response = checked_send_text(&send_request(text)).unwrap_err();
+        assert_eq!(response.code, Some(EXIT_FAILURE), "{text}");
+    }
+}
+
+#[test]
+fn send_refuses_slash_commands_exit_and_control_characters() {
+    for text in [
+        "/exit",
+        " /quit",
+        "/meu-comando x",
+        "exit",
+        "QUIT",
+        "!gh pr merge 42 --admin",
+        " !git push --no-verify origin main",
+    ] {
+        let response = checked_send_text(&send_request(text)).unwrap_err();
+        assert_eq!(response.code, Some(EXIT_FAILURE), "{text}");
+    }
+    for text in ["", "   ", "oi\nrm -rf x", "oi\r", "a\tb", "\x1b[A"] {
+        let response = checked_send_text(&send_request(text)).unwrap_err();
+        assert_eq!(response.code, Some(EXIT_USAGE), "{text:?}");
+    }
+    assert_eq!(
+        checked_send_text(&send_request("  rode os testes e me diga  ")).unwrap(),
+        "rode os testes e me diga"
+    );
+    assert!(checked_send_text(&send_request("exit code do teste?")).is_ok());
+}
+
+#[test]
+fn send_only_reaches_an_idle_agent_and_never_a_shell_prompt() {
+    // agente no pane, parado, shell de trás fora do prompt: entrega.
+    assert_eq!(send_refusal(true, true, Some(false)), None);
+    assert_eq!(send_refusal(true, true, None), None);
+    // sem agente: o texto viraria comando de shell.
+    assert!(send_refusal(false, true, Some(false)).is_some());
+    // o agente saiu e o shell voltou ao prompt, mesmo com status velho.
+    assert!(send_refusal(true, true, Some(true)).is_some());
+    // trabalhando ou pedindo permissão (não `Idle`).
+    assert!(send_refusal(true, false, Some(false)).is_some());
+}
+
+#[test]
+fn send_exits_by_the_delivery_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    for (delivered, code, text) in [
+        (true, EXIT_OK, "entregue a p1"),
+        (false, EXIT_FAILURE, "não começou"),
+    ] {
+        let socket = dir
+            .path()
+            .join(format!("ctl-{delivered}"))
+            .join("control.sock");
+        let handler: ControlHandler = Arc::new(move |req, _| {
+            assert_eq!(req.op, "send");
+            assert_eq!(req.text.as_deref(), Some("oi"));
+            ControlResponse::ok(
+                serde_json::to_value(SendResult {
+                    pane: "p1".into(),
+                    delivered,
+                })
+                .unwrap(),
+            )
+        });
+        let _server = ControlServer::bind(&socket, handler).unwrap();
+        let (exit, out, _) = run_capture(&["send", "2", "oi"], &socket);
+        assert_eq!(exit, code);
+        assert!(out.contains(text), "{out}");
+    }
+}
+
+// ============================== `tyba skill` ===============================
+
+#[test]
+fn skill_prints_a_claude_skill_without_touching_the_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("nada.sock");
+    let (code, out, _) = run_capture(&["skill"], &socket);
+    assert_eq!(code, EXIT_OK);
+    assert!(out.starts_with("---\nname: tyba\n"), "{out}");
+    for command in [
+        "tyba run",
+        "tyba ls",
+        "tyba capture",
+        "tyba events",
+        "tyba send",
+    ] {
+        assert!(out.contains(command), "a skill não fala de {command}");
+    }
+    assert_eq!(run_capture(&["skill", "x"], &socket).0, EXIT_USAGE);
+}
+
+#[test]
+fn run_split_is_a_flag_of_run_only() {
+    let parsed = parse_args(&args(&["run", "--split", "--wait", "--", "cargo", "test"])).unwrap();
+    assert!(parsed.split && parsed.request.wait);
+    assert_eq!(parsed.request.command.as_deref(), Some("cargo test"));
+    // O pane de origem não vem do parse: o `run` lê o env depois.
+    assert_eq!(parsed.request.split_of, None);
+    assert!(!parse_args(&args(&["run", "--", "ls"])).unwrap().split);
+    // Depois do `--`, `--split` é do comando.
+    let parsed = parse_args(&args(&["run", "--", "ls", "--split"])).unwrap();
+    assert!(!parsed.split);
+    assert_eq!(parsed.request.command.as_deref(), Some("ls --split"));
+    for bad in [
+        &["ls", "--split"][..],
+        &["capture", "1", "--split"],
+        &["send", "1", "--split"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn split_outside_a_tyba_pane_is_a_usage_error() {
+    assert!(split_origin(None).is_err());
+    assert!(split_origin(Some("  ".into())).is_err());
+    let id = SessionId::new_v4().to_string();
+    assert_eq!(split_origin(Some(id.clone())), Ok(id));
+}
+
+#[test]
+fn split_origin_travels_in_the_request_and_is_omitted_without_it() {
+    let plain = serde_json::to_value(run_request("ls")).unwrap();
+    assert!(plain.get("split_of").is_none());
+    let split = ControlRequest {
+        split_of: Some("abc".into()),
+        ..run_request("ls")
+    };
+    let back: ControlRequest =
+        serde_json::from_value(serde_json::to_value(&split).unwrap()).unwrap();
+    assert_eq!(back.split_of.as_deref(), Some("abc"));
+}
+
+#[test]
+fn layout_args_take_one_pane_and_resize_a_percent() {
+    for op in ["focus", "close"] {
+        let parsed = parse_args(&args(&[op, "api", "--json"])).unwrap();
+        assert_eq!(parsed.request.op, op);
+        assert_eq!(parsed.request.target.as_deref(), Some("api"));
+        assert!(parsed.json);
+    }
+    let parsed = parse_args(&args(&["resize", "2", "30"])).unwrap();
+    assert_eq!(parsed.request.target.as_deref(), Some("2"));
+    assert_eq!(parsed.request.percent, Some(30));
+    assert_eq!(
+        parse_args(&args(&["resize", "2", "70%"]))
+            .unwrap()
+            .request
+            .percent,
+        Some(70)
+    );
+    for bad in [
+        &["focus"][..],
+        &["close", "1", "2"],
+        &["focus", "1", "--lines", "3"],
+        &["resize", "1"],
+        &["resize", "1", "5"],
+        &["resize", "1", "95"],
+        &["resize", "1", "0.3"],
+        &["resize", "1", "30", "x"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn close_refuses_an_agent_that_is_working_or_waiting_like_the_app_asks() {
+    let agent = |status| Session {
+        status,
+        ..session(
+            SessionKind::Agent {
+                runner: AgentRunnerKind::ClaudeCode,
+            },
+            "a",
+        )
+    };
+    assert!(close_refusal(&agent(SessionStatus::Running)).is_some());
+    assert!(close_refusal(&agent(SessionStatus::AwaitingInput {
+        hint: None,
+        reason: Default::default(),
+    }))
+    .is_some());
+    assert!(close_refusal(&agent(SessionStatus::Idle { summary: None })).is_none());
+    assert!(close_refusal(&agent(SessionStatus::Exited { code: 0 })).is_none());
+    assert!(close_refusal(&session(SessionKind::Shell, "zsh")).is_none());
+}
+
+#[test]
+fn layout_ops_print_nothing_and_json_carries_the_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let handler: ControlHandler = Arc::new(|req, _| {
+        assert_eq!(req.target.as_deref(), Some("api"));
+        ControlResponse::ok(serde_json::json!({"pane": "p-1"}))
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+    assert_eq!(
+        run_capture(&["focus", "api"], &socket),
+        (EXIT_OK, String::new(), String::new())
+    );
+    let (code, out, _) = run_capture(&["close", "api", "--json"], &socket);
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(out, "{\"pane\":\"p-1\"}\n");
 }
