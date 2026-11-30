@@ -49,6 +49,38 @@ pub struct Interrupted {
     pub at: u64,
 }
 
+/// O resultado do "Retomar todos" para um agente da lista: o run em que ele
+/// subiu, ou por que não subiu. Um que falha não segura os outros.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeOutcome {
+    pub run_id: String,
+    pub node_id: String,
+    pub graph_id: String,
+    pub title: String,
+    pub resumed_run: Option<String>,
+    pub error: Option<String>,
+}
+
+/// A pasta gravada serve para subir o agente: as réguas do `validate_graph`
+/// (absoluta, sem caractere de controle) e existe. O valor vem do banco.
+pub fn dir_ok(dir: &str) -> bool {
+    !dir.trim().is_empty()
+        && std::path::Path::new(dir).is_absolute()
+        && !super::has_control_chars(dir)
+        && std::path::Path::new(dir).is_dir()
+}
+
+/// O item ainda dá para retomar: o grafo salvo existe, o nó segue nele como
+/// agente e a pasta passa em [`dir_ok`]. O que não passa sai da lista.
+pub fn still_resumable(item: &Interrupted, graph: Option<&Graph>) -> bool {
+    graph.is_some_and(|g| {
+        g.nodes
+            .iter()
+            .any(|n| n.id == item.node_id && matches!(n.kind, NodeKind::Agent { .. }))
+    }) && dir_ok(&item.dir)
+}
+
 /// Os agentes de `run` vivos quando o app fechou e que dá para retomar: nó
 /// de agente que ainda está em `graph` (o salvo), com sessão viva (`alive`)
 /// e id de conversa plausível — o que `conversation` diz agora (a sessão
@@ -70,7 +102,7 @@ pub fn interrupted_agents(
         .filter_map(|(id, n)| {
             let session = n.session_id.as_deref()?;
             let resume = n.resume.as_ref()?;
-            if n.status == NodeStatus::Waiting || !alive(session) {
+            if n.status == NodeStatus::Waiting || !alive(session) || !dir_ok(&resume.dir) {
                 return None;
             }
             let conversation = conversation(session)
@@ -94,21 +126,6 @@ pub fn interrupted_agents(
         })
         .collect();
     out.sort_by(|a, b| a.title.cmp(&b.title).then(a.node_id.cmp(&b.node_id)));
-    out
-}
-
-/// A lista que já esperava o dono mais a nova: um nó (grafo + id) aparece
-/// uma vez só, e o mais novo vale — a conversa dele é a que rodou por último.
-pub fn merge(pending: Vec<Interrupted>, newer: Vec<Interrupted>) -> Vec<Interrupted> {
-    let mut out: Vec<Interrupted> = pending
-        .into_iter()
-        .filter(|p| {
-            !newer
-                .iter()
-                .any(|n| n.graph_id == p.graph_id && n.node_id == p.node_id)
-        })
-        .collect();
-    out.extend(newer);
     out
 }
 
@@ -169,10 +186,14 @@ mod tests {
         }
     }
 
+    fn tmp() -> String {
+        std::env::temp_dir().to_string_lossy().into_owned()
+    }
+
     fn resume(conversation: Option<&str>) -> AgentResume {
         AgentResume {
             runner: Runner::Claude,
-            dir: "/tmp/projeto".into(),
+            dir: tmp(),
             conversation: conversation.map(str::to_string),
         }
     }
@@ -204,7 +225,7 @@ mod tests {
         assert_eq!(a.title, "agente a");
         assert_eq!(a.graph_name, "grafo");
         assert_eq!(a.conversation, CONV_A);
-        assert_eq!(a.dir, "/tmp/projeto");
+        assert_eq!(a.dir, tmp());
         assert_eq!(a.at, 9);
     }
 
@@ -234,16 +255,29 @@ mod tests {
     }
 
     #[test]
-    fn merge_keeps_one_entry_per_node_and_the_newest_wins() {
+    fn folder_must_be_absolute_clean_and_exist() {
+        assert!(dir_ok(&tmp()));
+        assert!(!dir_ok(""));
+        assert!(!dir_ok("relativa/pasta"));
+        assert!(!dir_ok(&format!("{}/a\u{1b}[2J", tmp())));
+        assert!(!dir_ok("/caminho/que/nao/existe-a6"));
+        // Pasta que sumiu tira o agente da lista já na montagem.
+        let (mut run, saved) = run_with_agents();
+        run.nodes.get_mut("a").unwrap().resume.as_mut().unwrap().dir =
+            "/caminho/que/nao/existe-a6".into();
+        assert!(interrupted_agents(&run, Some(&saved), 9, |_| true, |_| None).is_empty());
+    }
+
+    #[test]
+    fn still_resumable_needs_the_graph_the_agent_node_and_the_folder() {
         let (run, saved) = run_with_agents();
-        let old = interrupted_agents(&run, Some(&saved), 1, |_| true, |_| None);
-        let mut other = old[0].clone();
-        other.node_id = "z".into();
-        let mut newer = old[0].clone();
-        newer.conversation = CONV_B.into();
-        newer.at = 2;
-        let merged = merge(vec![old[0].clone(), other.clone()], vec![newer.clone()]);
-        assert_eq!(merged, vec![other, newer]);
+        let item = interrupted_agents(&run, Some(&saved), 1, |_| true, |_| None).remove(0);
+        assert!(still_resumable(&item, Some(&saved)));
+        assert!(!still_resumable(&item, None));
+        assert!(!still_resumable(&item, Some(&graph(vec![agent("b")]))));
+        let mut gone = item.clone();
+        gone.dir = "/caminho/que/nao/existe-a6".into();
+        assert!(!still_resumable(&gone, Some(&saved)));
     }
 
     #[test]

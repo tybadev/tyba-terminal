@@ -18,6 +18,9 @@ import {
   groupByGraph,
   interruptedKey,
   interruptedList,
+  lastResumed,
+  outcomeErrors,
+  resumeAllInterrupted,
   resumeInterrupted,
   type Interrupted,
 } from "@/lib/orbitResume";
@@ -46,7 +49,7 @@ export function OrbitResumeNotice({ onResumed }: Props) {
   const { t } = useTranslation();
   const [items, setItems] = useState<Interrupted[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [errors, setErrors] = useState<string[]>([]);
   // O ✕ só esconde até o app reabrir; "Dispensar" esquece a lista no core.
   const [hidden, setHidden] = useState(false);
 
@@ -58,18 +61,32 @@ export function OrbitResumeNotice({ onResumed }: Props) {
     void refresh();
   }, []);
 
-  const resume = async (list: Interrupted[]) => {
+  const resume = async (item: Interrupted) => {
     if (busy) return;
-    setError(null);
-    for (const item of list) {
-      setBusy(interruptedKey(item));
-      try {
-        const run = await resumeInterrupted(item);
-        onResumed({ graphId: run.graphId, runId: run.id, nodeId: item.nodeId });
-      } catch (e) {
-        setError(`${item.title}: ${translateError(e, t)}`);
-        break;
-      }
+    setErrors([]);
+    setBusy(interruptedKey(item));
+    try {
+      const run = await resumeInterrupted(item);
+      onResumed({ graphId: run.graphId, runId: run.id, nodeId: item.nodeId });
+    } catch (e) {
+      setErrors([`${item.title}: ${translateError(e, t)}`]);
+    }
+    setBusy(null);
+    await refresh();
+  };
+
+  // A ordem e o que fazer com cada falha são do core; aqui só se mostra.
+  const resumeAll = async () => {
+    if (busy) return;
+    setErrors([]);
+    setBusy("all");
+    try {
+      const outcomes = await resumeAllInterrupted();
+      setErrors(outcomeErrors(outcomes));
+      const last = lastResumed(outcomes);
+      if (last) onResumed(last);
+    } catch (e) {
+      setErrors([translateError(e, t)]);
     }
     setBusy(null);
     await refresh();
@@ -77,6 +94,7 @@ export function OrbitResumeNotice({ onResumed }: Props) {
 
   const dismiss = () => {
     setItems([]);
+    setErrors([]);
     void dismissInterrupted().catch(() => {});
   };
 
@@ -88,7 +106,7 @@ export function OrbitResumeNotice({ onResumed }: Props) {
   return (
     <ToastProvider swipeDirection="left">
       <Toast
-        open={items.length > 0 && !hidden}
+        open={(items.length > 0 || errors.length > 0) && !hidden}
         duration={NEVER_AUTO_DISMISS_MS}
         onOpenChange={(open) => {
           if (!open) setHidden(true);
@@ -128,7 +146,7 @@ export function OrbitResumeNotice({ onResumed }: Props) {
                           type="button"
                           className={action}
                           disabled={busy !== null}
-                          onClick={() => void resume([item])}
+                          onClick={() => void resume(item)}
                         >
                           {busy === key ? t("orbitResuming") : t("orbitResumeOne")}
                         </button>
@@ -138,7 +156,11 @@ export function OrbitResumeNotice({ onResumed }: Props) {
                 </div>
               ))}
             </div>
-            {error && <p className="mt-2 text-[11px] text-tyba-red">{error}</p>}
+            {errors.map((line) => (
+              <p key={line} className="mt-2 text-[11px] text-tyba-red">
+                {line}
+              </p>
+            ))}
             <div className="mt-2 flex justify-end gap-1">
               <button
                 type="button"
@@ -153,7 +175,7 @@ export function OrbitResumeNotice({ onResumed }: Props) {
                   type="button"
                   className={action}
                   disabled={busy !== null}
-                  onClick={() => void resume(items)}
+                  onClick={() => void resumeAll()}
                 >
                   {t("orbitResumeAll")}
                 </button>

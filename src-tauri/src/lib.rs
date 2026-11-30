@@ -10014,8 +10014,28 @@ fn orbit_interrupted(app: AppHandle) -> Vec<orbit::resume::Interrupted> {
     app.state::<orbit::run::SharedRuns>().interrupted()
 }
 
+/// O grafo de um agente do aviso, pelas mesmas barreiras do ▶ e do Abrir
+/// (consentido, válido, segredos do chaveiro). `Ok(None)`: o grafo foi apagado.
+fn orbit_resume_graph(state: &AppState, graph_id: &str) -> Result<Option<orbit::Graph>, String> {
+    let Some(stored) = state
+        .store
+        .get_orbit_graph(graph_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let mut graph = orbit::run::startable(stored)?;
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+    orbit::secret::fill(&mut graph, &orbit::secret::Keychain)?;
+    Ok(Some(graph))
+}
+
 /// "Retomar" de um agente do aviso: `claude --resume`/`codex resume` na pasta
-/// em que ele rodava, como nó do grafo. Mesmas barreiras do ▶ e do Abrir.
+/// em que ele rodava, como nó do grafo.
 #[tauri::command]
 async fn orbit_interrupted_resume(
     app: AppHandle,
@@ -10023,25 +10043,23 @@ async fn orbit_interrupted_resume(
     node_id: String,
 ) -> Result<orbit::run::Run, String> {
     off_main(app, move |app, state| {
-        let runs = app.state::<orbit::run::SharedRuns>();
-        let item = runs
-            .interrupted_item(&run_id, &node_id)
-            .ok_or("este agente já foi retomado ou dispensado")?;
-        let stored = state
-            .store
-            .get_orbit_graph(&item.graph_id)
-            .map_err(|e| e.to_string())?
-            .ok_or("o grafo do agente não existe mais")?;
-        let mut graph = orbit::run::startable(stored)?;
-        let integrations = state
-            .store
-            .list_orbit_integrations()
-            .map_err(|e| e.to_string())?;
-        orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
-        orbit::secret::fill(&mut graph, &orbit::secret::Keychain)?;
-        runs.resume_interrupted(graph, &run_id, &node_id)
+        app.state::<orbit::run::SharedRuns>()
+            .resume_interrupted(&run_id, &node_id, &|g| orbit_resume_graph(&state, g))
     })
     .await?
+}
+
+/// "Retomar todos" do aviso (um clique do dono): o core retoma cada agente
+/// da lista e devolve o resultado de cada um; o que falha não segura os outros.
+#[tauri::command]
+async fn orbit_interrupted_resume_all(
+    app: AppHandle,
+) -> Result<Vec<orbit::resume::ResumeOutcome>, String> {
+    off_main(app, move |app, state| {
+        app.state::<orbit::run::SharedRuns>()
+            .resume_all_interrupted(&|g| orbit_resume_graph(&state, g))
+    })
+    .await
 }
 
 /// "Dispensar" o aviso do "Retomar": a lista some e nada retoma.
@@ -11694,6 +11712,7 @@ pub fn run() {
             orbit_terminal_open,
             orbit_interrupted,
             orbit_interrupted_resume,
+            orbit_interrupted_resume_all,
             orbit_interrupted_dismiss,
             orbit_terminal_close,
             orbit_service_logs_start,

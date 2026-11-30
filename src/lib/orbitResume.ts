@@ -24,7 +24,35 @@ export const interruptedList = () => invoke<Interrupted[]>("orbit_interrupted");
 export const resumeInterrupted = (item: Pick<Interrupted, "runId" | "nodeId">) =>
   invoke<Run>("orbit_interrupted_resume", { runId: item.runId, nodeId: item.nodeId });
 
+/** Resultado do "Retomar todos" por agente (espelha `resume::ResumeOutcome`). */
+export interface ResumeOutcome {
+  runId: string;
+  nodeId: string;
+  graphId: string;
+  title: string;
+  /** O run em que ele subiu; `null` quando falhou. */
+  resumedRun: string | null;
+  error: string | null;
+}
+
+/** "Retomar todos": o core retoma cada um e devolve o resultado de cada. */
+export const resumeAllInterrupted = () =>
+  invoke<ResumeOutcome[]>("orbit_interrupted_resume_all");
+
 export const dismissInterrupted = () => invoke<void>("orbit_interrupted_dismiss");
+
+/** As falhas do "Retomar todos", uma linha por agente. */
+export const outcomeErrors = (outcomes: readonly ResumeOutcome[]): string[] =>
+  outcomes.flatMap((o) => (o.error ? [`${o.title}: ${o.error}`] : []));
+
+/** O último agente que subiu, para a tela ir até ele. */
+export function lastResumed(
+  outcomes: readonly ResumeOutcome[],
+): { graphId: string; runId: string; nodeId: string } | null {
+  const ok = outcomes.filter((o) => o.resumedRun);
+  const last = ok[ok.length - 1];
+  return last ? { graphId: last.graphId, runId: last.resumedRun!, nodeId: last.nodeId } : null;
+}
 
 /** Chave estável de um item na lista. */
 export const interruptedKey = (item: Pick<Interrupted, "runId" | "nodeId">) =>

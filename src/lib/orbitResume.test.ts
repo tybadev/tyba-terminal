@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 
-import { groupByGraph, interruptedKey, type Interrupted } from "./orbitResume";
+import {
+  groupByGraph,
+  interruptedKey,
+  lastResumed,
+  outcomeErrors,
+  type Interrupted,
+  type ResumeOutcome,
+} from "./orbitResume";
 
 // Fixture sintética.
 const item = (graphId: string, nodeId: string): Interrupted => ({
@@ -29,5 +36,16 @@ describe("orbitResume", () => {
 
   test("a chave junta run e nó", () => {
     expect(interruptedKey(item("g1", "a"))).toBe("r-g1/a");
+  });
+
+  test("o retomar todos mostra cada falha e vai ao último que subiu", () => {
+    const outcomes: ResumeOutcome[] = [
+      { runId: "r", nodeId: "a", graphId: "g1", title: "A", resumedRun: "n1", error: null },
+      { runId: "r", nodeId: "b", graphId: "g1", title: "B", resumedRun: null, error: "sumiu" },
+      { runId: "r", nodeId: "c", graphId: "g2", title: "C", resumedRun: "n2", error: null },
+    ];
+    expect(outcomeErrors(outcomes)).toEqual(["B: sumiu"]);
+    expect(lastResumed(outcomes)).toEqual({ graphId: "g2", runId: "n2", nodeId: "c" });
+    expect(lastResumed(outcomes.slice(1, 2))).toBeNull();
   });
 });
