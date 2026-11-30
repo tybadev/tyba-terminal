@@ -308,7 +308,7 @@ pub(crate) fn plugin_asking(
         .is_some_and(|s| !crate::status::agent_events::is_native_prompt(&s.status))
     {
         // Prompt novo: o "Negar" de um aviso anterior deixa de valer.
-        crate::notifications::deny::tokens().opened(id);
+        crate::notifications::deny::prompt_opened(id);
         let command = summary.unwrap_or_else(|| "permissão".to_string());
         let key = format!("plugin:{}", uuid::Uuid::new_v4());
         let inferred = store
@@ -1201,7 +1201,7 @@ fn on_native_prompt(ctx: &HandlerCtx, event: &HookEvent) -> HookAction {
     .summary();
     let hint = (!summary.trim().is_empty()).then_some(summary);
     // Prompt novo: o "Negar" de um aviso anterior deixa de valer.
-    crate::notifications::deny::tokens().opened(ctx.session_id);
+    crate::notifications::deny::prompt_opened(ctx.session_id);
     ctx.sessions
         .set_status(&ctx.app, ctx.session_id, native_prompt_status(hint));
     notify_asking(

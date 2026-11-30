@@ -1,9 +1,13 @@
 //! "Negar" no aviso do sistema: o único botão de ação do aviso de que o agente
 //! pediu permissão no prompt nativo dele (decisão do dono, 2026-11-30).
 //!
-//! Clicar manda `Esc` ao PTY da sessão, e só se ela ainda estiver no MESMO
-//! prompt nativo que o aviso anunciou. Aprovar não existe aqui: continua no
-//! terminal.
+//! Clicar manda `Esc` ao PTY da sessão, e só se o token do aviso ainda vale e
+//! a sessão ainda está num prompt nativo. O token é anulado a cada prompt
+//! nativo novo e a cada escrita no PTY da sessão (o dono respondeu no
+//! terminal). Limite: no caminho do plugin (claude cru), se o prompt seguinte
+//! abrir sem nenhuma escrita entre os dois e sem passar pela abertura de
+//! prompt novo, o token pode negar esse prompt seguinte — o lado seguro.
+//! Aprovar não existe aqui: continua no terminal.
 //!
 //! O aviso não leva a sessão: leva um token aleatório que só este processo
 //! conhece ([`DenyTokens`]). Um aviso de outra execução, um identificador
@@ -56,10 +60,18 @@ pub fn sanitize_label(raw: &str) -> Option<String> {
 pub struct DenyTokens(parking_lot::Mutex<HashMap<Uuid, SessionId>>);
 
 impl DenyTokens {
-    /// Um prompt nativo abriu na sessão: o aviso de um prompt anterior deixa
-    /// de valer, saia ou não aviso para este.
-    pub fn opened(&self, session: SessionId) {
-        self.0.lock().retain(|_, s| *s != session);
+    /// O aviso da sessão deixa de valer. Devolve os tokens anulados (para
+    /// tirar o aviso da Central).
+    pub fn void(&self, session: SessionId) -> Vec<Uuid> {
+        let mut voided = Vec::new();
+        self.0.lock().retain(|token, s| {
+            let keep = *s != session;
+            if !keep {
+                voided.push(*token);
+            }
+            keep
+        });
+        voided
     }
 
     /// O token do aviso que vai sair agora para o prompt aberto da sessão.
@@ -81,6 +93,31 @@ impl DenyTokens {
 pub fn tokens() -> &'static DenyTokens {
     static TOKENS: std::sync::OnceLock<DenyTokens> = std::sync::OnceLock::new();
     TOKENS.get_or_init(DenyTokens::default)
+}
+
+/// Um prompt nativo abriu na sessão: o aviso de um prompt anterior deixa de
+/// valer, saia ou não aviso para este.
+pub fn prompt_opened(session: SessionId) {
+    void_and_withdraw(session);
+}
+
+/// Alguém escreveu no PTY da sessão (tecla do dono, colagem, input rico, fila,
+/// `tyba send`/`run`, parar o turno…). Responder ao prompt nativo não dispara
+/// hook, e o status fica no prompt até a ferramenta aprovada acabar: sem isto
+/// o "Negar" velho interromperia a ferramenta que o dono acabou de aprovar.
+/// Qualquer escrita anula, do dono ou não: é o lado seguro.
+pub fn owner_input(session: SessionId) {
+    void_and_withdraw(session);
+}
+
+fn void_and_withdraw(session: SessionId) {
+    let voided = tokens().void(session);
+    #[cfg(target_os = "macos")]
+    if !voided.is_empty() {
+        super::deny_macos::withdraw(&voided);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = voided;
 }
 
 #[cfg(test)]
@@ -130,10 +167,37 @@ mod tests {
         let old = tokens.issue(a);
         let other = tokens.issue(b);
         // Outro prompt abriu em `a` sem aviso (sessão na tela, aviso desligado).
-        tokens.opened(a);
+        tokens.void(a);
         assert_eq!(tokens.redeem(old), None);
         // A outra sessão não perde o dela.
         assert_eq!(tokens.redeem(other), Some(b));
+    }
+
+    #[test]
+    fn owner_input_after_the_prompt_voids_the_notice() {
+        let tokens = DenyTokens::default();
+        let a = SessionId::new_v4();
+        // prompt abre → aviso → o dono responde no terminal → Negar recusado.
+        tokens.void(a);
+        let token = tokens.issue(a);
+        assert_eq!(tokens.void(a), vec![token]);
+        assert_eq!(tokens.redeem(token), None);
+        // prompt abre → aviso → nenhum input → Negar passa.
+        tokens.void(a);
+        let token = tokens.issue(a);
+        assert_eq!(tokens.redeem(token), Some(a));
+        // sem token vivo, anular não devolve nada (nada a tirar da Central).
+        assert!(tokens.void(a).is_empty());
+    }
+
+    #[test]
+    fn writing_to_the_pane_voids_its_notice_and_only_its() {
+        let (a, b) = (SessionId::new_v4(), SessionId::new_v4());
+        let ta = tokens().issue(a);
+        let tb = tokens().issue(b);
+        owner_input(a);
+        assert_eq!(tokens().redeem(ta), None);
+        assert_eq!(tokens().redeem(tb), Some(b));
     }
 
     #[test]

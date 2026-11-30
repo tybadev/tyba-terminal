@@ -64,7 +64,13 @@ define_class!(
             response: &UNNotificationResponse,
             handler: &DynBlock<dyn Fn()>,
         ) {
-            on_response(response);
+            // Pânico não atravessa o ObjC: vira log, e o sistema recebe o
+            // `handler` de qualquer jeito.
+            let caught =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_response(response)));
+            if caught.is_err() {
+                eprintln!("[tyba] resposta ao aviso entrou em pânico; ignorada");
+            }
             handler.call(());
         }
     }
@@ -104,7 +110,28 @@ fn on_response(response: &UNNotificationResponse) {
     };
     let (app, on_deny) = (app.clone(), *on_deny);
     // Fora da thread do delegate: o core pega travas e escreve no PTY.
-    std::thread::spawn(move || on_deny(&app, session));
+    let spawned = std::thread::Builder::new()
+        .name("tyba-notif-deny".into())
+        .spawn(move || on_deny(&app, session));
+    if let Err(e) = spawned {
+        eprintln!("[tyba] Negar do aviso de {session} não rodou: {e}");
+    }
+}
+
+/// Tira da Central os avisos cujos tokens foram anulados: o botão "Negar"
+/// deles já não faria nada.
+pub fn withdraw(tokens: &[uuid::Uuid]) {
+    if REGISTERED.get().is_none() {
+        return;
+    }
+    let Some(center) = center() else {
+        return;
+    };
+    let ids: Vec<_> = tokens
+        .iter()
+        .map(|t| NSString::from_str(&deny::request_identifier(*t)))
+        .collect();
+    center.removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&ids));
 }
 
 fn center() -> Option<Retained<UNUserNotificationCenter>> {
