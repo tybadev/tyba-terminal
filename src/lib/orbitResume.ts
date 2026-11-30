@@ -1,0 +1,44 @@
+// Retomar agentes do Orbit ao reabrir o app (bloco A6). Quem monta a lista e
+// sobe o agente é o core (`src-tauri/src/orbit/resume.rs`); aqui é só o
+// espelho dos commands e o agrupamento para a tela. Nada retoma sem o clique.
+
+import { invoke } from "@tauri-apps/api/core";
+
+import type { Run, Runner } from "./orbit";
+
+/** Um agente que rodava quando o app fechou (espelha `resume::Interrupted`). */
+export interface Interrupted {
+  runId: string;
+  graphId: string;
+  graphName: string;
+  nodeId: string;
+  title: string;
+  runner: Runner;
+  dir: string;
+  at: number;
+}
+
+export const interruptedList = () => invoke<Interrupted[]>("orbit_interrupted");
+
+/** O "Retomar" de um agente: volta com o run em que ele subiu. */
+export const resumeInterrupted = (item: Pick<Interrupted, "runId" | "nodeId">) =>
+  invoke<Run>("orbit_interrupted_resume", { runId: item.runId, nodeId: item.nodeId });
+
+export const dismissInterrupted = () => invoke<void>("orbit_interrupted_dismiss");
+
+/** Chave estável de um item na lista. */
+export const interruptedKey = (item: Pick<Interrupted, "runId" | "nodeId">) =>
+  `${item.runId}/${item.nodeId}`;
+
+/** Os agentes por grafo, na ordem em que o grafo aparece primeiro. */
+export function groupByGraph(
+  items: readonly Interrupted[],
+): { graphId: string; graphName: string; items: Interrupted[] }[] {
+  const groups: { graphId: string; graphName: string; items: Interrupted[] }[] = [];
+  for (const item of items) {
+    const group = groups.find((g) => g.graphId === item.graphId);
+    if (group) group.items.push(item);
+    else groups.push({ graphId: item.graphId, graphName: item.graphName, items: [item] });
+  }
+  return groups;
+}

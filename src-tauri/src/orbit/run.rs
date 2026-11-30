@@ -21,6 +21,7 @@ use super::browser::AgentAction;
 use super::orchestrator::{
     self, Created, Plan, PlanStep, ToolCall, ToolHandler, ToolRequest, MAX_CREATED,
 };
+use super::resume::{AgentResume, Interrupted};
 use super::service::{self, ServiceReady, ServiceSource};
 use super::talk::{self, Mailbox, PeerState};
 use super::{Edge, EdgeKind, Graph, Integration, Node, NodeKind, OutputKind, Runner, Stored};
@@ -255,6 +256,11 @@ pub struct NodeRun {
     /// o turno ou o nó deixa de rodar. O TYBA não responde por ele.
     #[serde(default)]
     pub waiting_you: Option<WaitingYou>,
+    /// Agente: como a sessão subiu (runner, pasta, conversa nativa), para o
+    /// "Retomar" depois que o app fecha ([`super::resume`]). Posto no
+    /// spawn, com a conversa quando a sessão a reporta; sai quando ela sai.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<super::resume::AgentResume>,
 }
 
 /// O agente esperando o dono: o motivo, desde quando (ms) e o resumo do
@@ -443,6 +449,7 @@ impl NodeRun {
             hosted_agent: None,
             events: Vec::new(),
             waiting_you: None,
+            resume: None,
         }
     }
 
@@ -1748,6 +1755,9 @@ pub struct AgentLaunch {
     /// Todo nó de agente: as ferramentas do Orbit que o
     /// servidor MCP da sessão chama pelo socket de hooks.
     pub tools: Option<ToolHandler>,
+    /// "Retomar" do dono ([`super::resume`]): o id da conversa nativa que o
+    /// CLI retoma (`claude --resume`/`codex resume`). O prompt vai vazio.
+    pub resume: Option<String>,
 }
 
 /// O que o host precisa para abrir o shell de um nó Terminal.
@@ -1811,6 +1821,11 @@ pub trait RunHost: Send + Sync + 'static {
     fn resolve_service(&self, source: &ServiceSource) -> Result<ServiceReady, String>;
     /// A sessão ainda roda (não saiu nem foi morta).
     fn alive(&self, session_id: &str) -> bool;
+    /// O id da conversa nativa que o agente da sessão reportou (hook), se já
+    /// reportou: é o que o "Retomar" passa ao CLI.
+    fn conversation(&self, _session_id: &str) -> Option<String> {
+        None
+    }
     /// `orbit://run/<run_id>` com o run inteiro.
     fn emit(&self, run: &Run);
     /// Uma ferramenta de agente na página do navegador `node_id` do grafo
@@ -1836,6 +1851,12 @@ struct Active {
     /// Sessão ao vivo do Terminal: a impressão do env com que o shell abriu
     /// ([`super::env::env_prints`]); `None` até ele subir. Só na memória.
     opened_env: Option<super::env::EnvPrints>,
+    /// Run do "Retomar" ([`Runs::resume_interrupted`]): os agentes retomados
+    /// de um grafo entram todos nele.
+    resumed: bool,
+    /// Nó → conversa a retomar, tirada quando o nó sobe (reiniciar depois
+    /// sobe do zero, como o ▶).
+    resume: HashMap<String, String>,
 }
 
 /// O que sai do lock para ser executado.
@@ -1895,6 +1916,11 @@ pub struct Runs<H: RunHost> {
     /// Quanto tempo de tudo quieto assenta o run ([`SETTLE_MS`]; o teste
     /// encurta).
     settle_ms: std::sync::atomic::AtomicU64,
+    /// Agentes que rodavam quando o app fechou, esperando o "Retomar" ou o
+    /// "Dispensar" do dono ([`super::resume`]). Espelho do `settings`.
+    interrupted: Mutex<Vec<Interrupted>>,
+    /// Um "Retomar" por vez: dois cliques não abrem dois runs do grafo.
+    resuming: Mutex<()>,
     me: Weak<Runs<H>>,
 }
 
@@ -1933,6 +1959,48 @@ fn refresh_settled(a: &mut Active, live: &[String], now: u64, after: u64) -> boo
     a.sched.set_settled(quiet, now)
 }
 
+/// Grava no nó a conversa que a sessão do agente reportou agora (o CLI pode
+/// trocar de conversa no meio, `/resume`). `true` se mudou.
+fn note_conversation(
+    a: &mut Active,
+    node_id: &str,
+    conversation: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let Some(n) = a.sched.run.nodes.get_mut(node_id) else {
+        return false;
+    };
+    let (Some(session), Some(resume)) = (n.session_id.as_deref(), n.resume.as_mut()) else {
+        return false;
+    };
+    let current = conversation(session);
+    if current.is_none() || current == resume.conversation {
+        return false;
+    }
+    resume.conversation = current;
+    true
+}
+
+/// O nó como o "Retomar" o sobe: o do grafo salvo, com o runner e a pasta
+/// de quando rodou (é nela que a conversa está) e sem prompt nem papel — a
+/// conversa já os tem.
+fn resumed_node(node: &Node, item: &Interrupted) -> Node {
+    let mut node = node.clone();
+    if let NodeKind::Agent {
+        runner,
+        role,
+        prompt,
+        dir,
+        ..
+    } = &mut node.kind
+    {
+        *runner = item.runner;
+        role.clear();
+        prompt.clear();
+        *dir = item.dir.clone();
+    }
+    node
+}
+
 /// A reserva de [`Runs::reserve`]: sai de `starting` ao cair.
 struct Reserved<'a, H: RunHost> {
     runs: &'a Runs<H>,
@@ -1964,29 +2032,47 @@ fn now() -> u64 {
     crate::approvals::now_ms()
 }
 
-/// A varredura do boot (ver [`Runs::new`]).
-fn close_interrupted_runs(store: &Store) {
+/// A varredura do boot (ver [`Runs::new`]). Devolve os agentes que o run
+/// deixou vivos (app que caiu sem o [`Runs::close_for_quit`]), para retomar.
+fn close_interrupted_runs(store: &Store) -> Vec<Interrupted> {
     let open = match store.list_running_orbit_runs() {
         Ok(runs) => runs,
         Err(e) => {
             eprintln!("[orbit] ler execuções abertas: {e}");
-            return;
+            return Vec::new();
         }
     };
     let t = now();
+    let mut interrupted = Vec::new();
     for mut run in open {
+        let graph = store
+            .get_orbit_graph(&run.graph_id)
+            .ok()
+            .flatten()
+            .map(|s| s.value);
+        // Sessão que saiu antes tirou o `resume` do nó: o que sobra estava vivo.
+        interrupted.extend(super::resume::interrupted_agents(
+            &run,
+            graph.as_ref(),
+            t,
+            |_| true,
+            |_| None,
+        ));
         run.close_interrupted(t);
         if let Err(e) = store.save_orbit_run(&run) {
             eprintln!("[orbit] fechar execução {}: {e}", run.id);
         }
     }
+    interrupted
 }
 
 impl<H: RunHost> Runs<H> {
     /// Uma por app, no boot. Nenhum run nasce ativo, então todo run gravado
     /// como `running` é de um app que fechou no meio e é fechado aqui, uma vez.
     pub fn new(host: H, store: Arc<Store>, root: Option<PathBuf>) -> Arc<Self> {
-        close_interrupted_runs(&store);
+        let crashed = close_interrupted_runs(&store);
+        let interrupted = super::resume::merge(super::resume::load(&store), crashed);
+        super::resume::save(&store, &interrupted);
         Arc::new_cyclic(|me| Self {
             host,
             store,
@@ -1999,6 +2085,8 @@ impl<H: RunHost> Runs<H> {
             starting: Mutex::new(Vec::new()),
             cancelled: Mutex::new(HashMap::new()),
             settle_ms: std::sync::atomic::AtomicU64::new(SETTLE_MS),
+            interrupted: Mutex::new(interrupted),
+            resuming: Mutex::new(()),
             me: me.clone(),
         })
     }
@@ -2038,7 +2126,13 @@ impl<H: RunHost> Runs<H> {
             // Erro aqui é só "já não havia o que parar".
             let _ = self.stop(&run_id);
         }
-        self.begin(without_terminals(graph), integrations, None, None)
+        self.begin(
+            without_terminals(graph),
+            integrations,
+            None,
+            None,
+            HashMap::new(),
+        )
     }
 
     /// Checa e reserva, sob o lock de `active`, a entrada de um run no grafo
@@ -2111,7 +2205,13 @@ impl<H: RunHost> Runs<H> {
             ),
         })?;
         let single = terminal_graph(&graph, node);
-        self.begin(single, Vec::new(), None, Some(node_id.to_string()))
+        self.begin(
+            single,
+            Vec::new(),
+            None,
+            Some(node_id.to_string()),
+            HashMap::new(),
+        )
     }
 
     /// Fecha o Terminal `node_id` do grafo (⋯ → Fechar): mata o process group
@@ -2352,7 +2452,7 @@ impl<H: RunHost> Runs<H> {
             "este nó ainda não rodou: execute o grafo uma vez antes de testar com a última entrada",
         )?;
         let single = super::integration::test_graph(&graph, node_id, &integration.id)?;
-        self.begin(single, vec![integration], Some(seed), None)
+        self.begin(single, vec![integration], Some(seed), None, HashMap::new())
     }
 
     /// O ▶ num nó de integração manual de um run rodando.
@@ -2377,6 +2477,7 @@ impl<H: RunHost> Runs<H> {
         integrations: Vec<Integration>,
         seed: Option<PathBuf>,
         terminal: Option<String>,
+        resume: HashMap<String, String>,
     ) -> Result<(Run, Launching), String> {
         if let Some(bad) = graph.nodes.iter().find(|n| !safe_component(&n.id)) {
             return Err(format!(
@@ -2431,6 +2532,8 @@ impl<H: RunHost> Runs<H> {
                     dir,
                     talk: Mailbox::default(),
                     opened_env: None,
+                    resumed: !resume.is_empty(),
+                    resume,
                 },
             );
         }
@@ -2520,26 +2623,165 @@ impl<H: RunHost> Runs<H> {
     /// ([`Run::close_interrupted`]) e sai de `active` ANTES das sessões
     /// morrerem. Sem isso, a saída do processo morto pelo `kill_all` (sinal,
     /// sem `.exit`) chegava com o run aberto e virava "falhou".
+    ///
+    /// Antes, os agentes vivos (de run aberto ou já fechado) entram na lista
+    /// do "Retomar" ([`super::resume`]): as sessões ainda estão na memória.
     pub fn close_for_quit(&self) {
-        let closed: Vec<Run> = {
+        let t = now();
+        let (closed, mut open): (Vec<Run>, Vec<Run>) = {
             let mut active = self.active.lock();
             let mut stopped = self.stopped.lock();
-            let t = now();
             active
                 .drain()
                 .map(|(id, mut a)| {
                     stopped.insert(id);
-                    let mut run = a.sched.snapshot();
+                    let open = a.sched.snapshot();
+                    let mut run = open.clone();
                     run.close_interrupted(t);
-                    run
+                    (run, open)
                 })
-                .collect()
+                .unzip()
         };
+        let other: Vec<String> = self
+            .agents
+            .lock()
+            .keys()
+            .filter(|id| !open.iter().any(|r| &r.id == *id))
+            .cloned()
+            .collect();
+        open.extend(
+            other
+                .iter()
+                .filter_map(|id| self.store.get_orbit_run(id).ok().flatten()),
+        );
+        let mut newer = Vec::new();
+        for run in &open {
+            let graph = self.saved_graph(&run.graph_id).ok().flatten();
+            newer.extend(super::resume::interrupted_agents(
+                run,
+                graph.as_ref(),
+                t,
+                |s| self.host.alive(s),
+                |s| self.host.conversation(s),
+            ));
+        }
+        {
+            let mut list = self.interrupted.lock();
+            *list = super::resume::merge(std::mem::take(&mut *list), newer);
+            super::resume::save(&self.store, &list);
+        }
         for run in closed {
             if let Err(e) = self.store.save_orbit_run(&run) {
                 eprintln!("[orbit] fechar execução {} na saída: {e}", run.id);
             }
         }
+    }
+
+    /// Os agentes que rodavam quando o app fechou, esperando o dono.
+    pub fn interrupted(&self) -> Vec<Interrupted> {
+        self.interrupted.lock().clone()
+    }
+
+    /// "Dispensar": o aviso some e nada retoma.
+    pub fn dismiss_interrupted(&self) {
+        let mut list = self.interrupted.lock();
+        list.clear();
+        super::resume::save(&self.store, &list);
+    }
+
+    /// O agente `node_id` que rodava no run `run_id` quando o app fechou.
+    pub fn interrupted_item(&self, run_id: &str, node_id: &str) -> Option<Interrupted> {
+        self.interrupted
+            .lock()
+            .iter()
+            .find(|i| i.run_id == run_id && i.node_id == node_id)
+            .cloned()
+    }
+
+    /// "Retomar" do dono, um clique por agente: sobe `claude --resume` /
+    /// `codex resume` na pasta em que ele rodava, como nó do grafo (canvas,
+    /// ferramentas, ■ Parar). Os retomados de um grafo entram no mesmo run;
+    /// outro run aberto do grafo recusa. O grafo já passou pelas barreiras
+    /// do ▶ (consentido e válido). Nunca chamado sem o clique.
+    pub fn resume_interrupted(
+        &self,
+        graph: Graph,
+        run_id: &str,
+        node_id: &str,
+    ) -> Result<Run, String> {
+        let _one = self.resuming.lock();
+        let item = self
+            .interrupted_item(run_id, node_id)
+            .ok_or("este agente já foi retomado ou dispensado")?;
+        if graph.id != item.graph_id {
+            return Err("o agente é de outro grafo".into());
+        }
+        let node = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == item.node_id && matches!(n.kind, NodeKind::Agent { .. }))
+            .ok_or_else(|| format!("\"{}\": o nó não está mais no grafo", item.title))?;
+        if !Path::new(&item.dir).is_dir() {
+            return Err(format!(
+                "{}: a pasta {} não existe mais",
+                node_label(node),
+                item.dir
+            ));
+        }
+        let node = resumed_node(node, &item);
+        let resume = HashMap::from([(item.node_id.clone(), item.conversation.clone())]);
+        let joined = {
+            let mut active = self.active.lock();
+            match active.iter_mut().find(|(_, a)| a.graph.id == graph.id) {
+                Some((id, a)) if a.resumed => {
+                    if a.sched.run.nodes.contains_key(&node.id) {
+                        return Err(format!("{} já foi retomado", node_label(&node)));
+                    }
+                    let root = self.root.clone().ok_or("sem pasta para as execuções")?;
+                    for sub in ["in", "out"] {
+                        create_private_dir(&root.join(id).join(&node.id).join(sub))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    a.sched.add_node(&node.id, &[])?;
+                    a.graph.nodes.push(node.clone());
+                    a.resume.extend(resume.clone());
+                    Some(id.clone())
+                }
+                Some(_) => {
+                    return Err(
+                        "este grafo tem uma execução aberta: ■ Pare antes de retomar".into(),
+                    )
+                }
+                None => None,
+            }
+        };
+        let run = match joined {
+            Some(id) => {
+                self.publish_current(&id);
+                self.advance(&id);
+                self.get(&id).ok_or("execução não encontrada")?
+            }
+            None => {
+                let _reserved = self.reserve(&graph.id, false).map_err(|open| match open {
+                    Some(label) => {
+                        format!("{label} está aberto: feche o Terminal antes de retomar")
+                    }
+                    None => "o Terminal deste grafo está abrindo: tente retomar de novo".into(),
+                })?;
+                let single = Graph {
+                    nodes: vec![node],
+                    edges: Vec::new(),
+                    ..graph
+                };
+                self.begin(single, Vec::new(), None, None, resume)?.0
+            }
+        };
+        {
+            let mut list = self.interrupted.lock();
+            list.retain(|i| !(i.run_id == run_id && i.node_id == node_id));
+            super::resume::save(&self.store, &list);
+        }
+        Ok(run)
     }
 
     /// O ■ Parar (`closing` falso) ou o fechar do Terminal da sessão ao vivo
@@ -2754,6 +2996,15 @@ impl<H: RunHost> Runs<H> {
         let node_id = start.node.id.clone();
         let graph_id = start.graph_id.clone();
         let is_agent = matches!(start.node.kind, NodeKind::Agent { .. });
+        // Como o agente sobe: o que o "Retomar" precisa se o app fechar.
+        let agent_resume = match &start.node.kind {
+            NodeKind::Agent { runner, .. } => Some(AgentResume {
+                runner: *runner,
+                dir: start.node_dir.to_string_lossy().into_owned(),
+                conversation: None,
+            }),
+            _ => None,
+        };
         let attempt = start.attempt;
         let launched = self.launch(run_id, start);
         // `active` na mão para decidir: o Parar marca `stopped` sob o
@@ -2774,6 +3025,9 @@ impl<H: RunHost> Runs<H> {
                 (Some(a), Launched::Session(session)) => {
                     a.sched.set_session(&node_id, session.clone());
                     if is_agent {
+                        if let Some(n) = a.sched.run.nodes.get_mut(&node_id) {
+                            n.resume = agent_resume;
+                        }
                         self.register_agent(run_id, &graph_id, session);
                     }
                     None
@@ -3122,6 +3376,12 @@ impl<H: RunHost> Runs<H> {
         prompt: &str,
     ) -> Launched {
         let holds = !start.created;
+        // O "Retomar" do dono: a conversa sai do run ao subir.
+        let resume = self
+            .active
+            .lock()
+            .get_mut(run_id)
+            .and_then(|a| a.resume.remove(&start.node.id));
         let written = match materialize(&start.in_dir, &start.inputs) {
             Ok(w) => w,
             Err(e) => {
@@ -3217,10 +3477,16 @@ impl<H: RunHost> Runs<H> {
             title: start.node.title.clone(),
             cwd: start.node_dir.clone(),
             runner,
-            prompt,
+            // Retomado: a conversa já tem a tarefa; prompt novo seria ordem nova.
+            prompt: if resume.is_some() {
+                String::new()
+            } else {
+                prompt
+            },
             in_dir: start.in_dir.clone(),
             out_dir: start.out_dir.clone(),
             tools,
+            resume,
         };
         match self
             .host
@@ -3718,7 +3984,7 @@ impl<H: RunHost> Runs<H> {
                     changed
                 }
                 None => false,
-            };
+            } | note_conversation(a, node_id, |s| self.host.conversation(s));
             let session = a
                 .sched
                 .run
@@ -5819,10 +6085,11 @@ impl<H: RunHost> Runs<H> {
                 }
                 return;
             };
-            // A sessão saiu: não espera mais o dono.
+            // A sessão saiu: não espera mais o dono nem tem o que retomar.
             if a.sched.attempt(node_id) == Some(attempt) {
                 if let Some(n) = a.sched.run.nodes.get_mut(node_id) {
                     n.waiting_you = None;
+                    n.resume = None;
                 }
             }
         }
@@ -6561,6 +6828,7 @@ impl RunHost for TauriHost {
             cols: 100,
             rows: 30,
             orbit_tools: launch.tools,
+            resume: launch.resume,
         };
         let handle = self.app.clone();
         let (session, tail) = crate::agent::session::spawn_free_agent(&ctx, spec, move |id| {
@@ -6641,6 +6909,13 @@ impl RunHost for TauriHost {
                     | crate::session::SessionStatus::Failed { .. }
             )
         })
+    }
+
+    fn conversation(&self, session_id: &str) -> Option<String> {
+        use tauri::Manager;
+        let id = session_id.parse().ok()?;
+        let state = self.app.state::<crate::AppState>();
+        state.sessions.get(id)?.agent_conversation_id
     }
 
     fn session_ports(&self, session_id: &str) -> Vec<u16> {
@@ -7131,6 +7406,8 @@ mod tests {
         browser: Mutex<Vec<(String, String, AgentAction)>>,
         /// Os shells de nó Terminal abertos.
         shells: Mutex<Vec<ShellLaunch>>,
+        /// A conversa nativa que cada sessão de agente "reportou".
+        conversations: Mutex<HashMap<String, String>>,
     }
 
     impl PtyHost {
@@ -7279,6 +7556,10 @@ mod tests {
                 && !self.gone.lock().iter().any(|k| k == session_id)
         }
 
+        fn conversation(&self, session_id: &str) -> Option<String> {
+            self.conversations.lock().get(session_id).cloned()
+        }
+
         fn session_ports(&self, _session_id: &str) -> Vec<u16> {
             self.ports.lock().clone()
         }
@@ -7381,6 +7662,7 @@ mod tests {
             owner: talk::OwnerInput::default(),
             browser: Mutex::new(Vec::new()),
             shells: Mutex::new(Vec::new()),
+            conversations: Mutex::new(HashMap::new()),
         });
         (Runs::new(Arc::clone(&host), store, Some(root)), host, app)
     }
@@ -9973,6 +10255,156 @@ mod tests {
         assert_eq!(runs.get("r-aberto").unwrap().nodes["p"].session_id, None);
         // Run já fechado não muda.
         assert_eq!(store.get_orbit_run("r-pronto").unwrap(), Some(done));
+    }
+
+    // A6 · Retomar agentes ao reabrir o app. Fixtures sintéticas: ids de
+    // conversa inventados, nada de sessão real.
+    const CONV_A: &str = "5f2a1c40-0000-4000-8000-0000000000aa";
+    const CONV_B: &str = "5f2a1c40-0000-4000-8000-0000000000bb";
+
+    /// O app caiu (sem o `close_for_quit`) com o agente vivo: o boot fecha o
+    /// run como sempre e o agente vai para a lista, gravada. Nada sobe.
+    #[test]
+    fn boot_after_a_crash_lists_the_live_agent_and_starts_nothing() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let g = graph(vec![agent("a", "x"), agent("b", "y")], vec![]);
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let mut s = Scheduler::new(&g, "r-caiu".into(), 1);
+        for id in ["a", "b"] {
+            s.mark_running(id, 2);
+            s.set_session(id, format!("sessao-{id}"));
+        }
+        let mut open = s.snapshot();
+        open.nodes.get_mut("a").unwrap().resume = Some(AgentResume {
+            runner: Runner::Claude,
+            dir: g.dir.clone(),
+            conversation: Some(CONV_A.into()),
+        });
+        // `b` subiu, mas a sessão nunca reportou a conversa.
+        open.nodes.get_mut("b").unwrap().resume = Some(AgentResume {
+            runner: Runner::Claude,
+            dir: g.dir.clone(),
+            conversation: None,
+        });
+        store.save_orbit_run(&open).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs_on(dir.path().join("runs"), Arc::clone(&store));
+
+        let list = runs.interrupted();
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].node_id, "a");
+        assert_eq!(list[0].conversation, CONV_A);
+        assert_eq!(super::super::resume::load(&store), list);
+        let r = store.get_orbit_run("r-caiu").unwrap().unwrap();
+        assert_eq!(r.status, RunStatus::Stopped);
+        assert!(host.agents.lock().is_empty(), "nada retoma sozinho");
+        // O boot seguinte não tem o que fechar e a lista continua.
+        let (again, _h, _a) = pty_runs_on(dir.path().join("runs"), Arc::clone(&store));
+        assert_eq!(again.interrupted(), list);
+        again.dismiss_interrupted();
+        assert!(super::super::resume::load(&store).is_empty());
+    }
+
+    /// O caminho inteiro: o agente reporta a conversa, o app fecha (quit),
+    /// o "Retomar" sobe o CLI na conversa, na mesma pasta e sem prompt; o
+    /// segundo agente do grafo entra no mesmo run.
+    #[test]
+    fn quit_lists_live_agents_and_resume_rejoins_them_in_one_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let work = dir.path().join("projeto");
+        std::fs::create_dir(&work).unwrap();
+        let mut g = graph(vec![agent("a", "Faça."), agent("b", "Revise.")], vec![]);
+        g.dir = work.to_string_lossy().into_owned();
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let (runs, host, _app) = pty_runs_on(dir.path().join("runs"), Arc::clone(&store));
+        let run = runs.start_now(g.clone(), vec![]).unwrap();
+        wait_orchestrating(&runs, &run.id, "a");
+        let r = wait_orchestrating(&runs, &run.id, "b");
+        let session = |id: &str| r.nodes[id].session_id.clone().unwrap();
+        host.conversations
+            .lock()
+            .insert(session("a"), CONV_A.into());
+        host.conversations
+            .lock()
+            .insert(session("b"), CONV_B.into());
+        host.set_state("a", PeerState::Working);
+        host.set_state("b", PeerState::Working);
+        let r = runs.get(&run.id).unwrap();
+        let recorded = r.nodes["a"].resume.clone().unwrap();
+        assert_eq!(recorded.conversation.as_deref(), Some(CONV_A));
+        assert_eq!(recorded.dir, g.dir);
+
+        runs.close_for_quit();
+        let list = runs.interrupted();
+        assert_eq!(
+            list.iter().map(|i| i.node_id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        drop(runs);
+
+        // Reabre: nada subiu sozinho.
+        let (runs, host, _app2) = pty_runs_on(dir.path().join("runs"), Arc::clone(&store));
+        assert_eq!(runs.interrupted(), list);
+        assert!(host.agents.lock().is_empty());
+
+        let resumed = runs.resume_interrupted(g.clone(), &run.id, "a").unwrap();
+        let resumed = wait_orchestrating(&runs, &resumed.id, "a");
+        let launches = host.agents.lock().clone();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].resume.as_deref(), Some(CONV_A));
+        assert_eq!(launches[0].prompt, "");
+        assert_eq!(launches[0].cwd, work);
+        assert_eq!(runs.interrupted().len(), 1);
+        // De novo: já foi.
+        assert!(runs.resume_interrupted(g.clone(), &run.id, "a").is_err());
+
+        let joined = runs.resume_interrupted(g.clone(), &run.id, "b").unwrap();
+        assert_eq!(joined.id, resumed.id, "mesmo run do grafo");
+        wait_orchestrating(&runs, &resumed.id, "b");
+        let launches = host.agents.lock().clone();
+        assert_eq!(launches[1].resume.as_deref(), Some(CONV_B));
+        assert!(runs.interrupted().is_empty());
+        assert!(super::super::resume::load(&store).is_empty());
+    }
+
+    /// A sessão que sai tira o nó da lista; outro run aberto do grafo recusa
+    /// o "Retomar".
+    #[test]
+    fn exited_agent_is_not_listed_and_an_open_run_refuses_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let work = dir.path().join("projeto");
+        std::fs::create_dir(&work).unwrap();
+        let mut g = graph(vec![agent("a", "Faça."), agent("b", "Revise.")], vec![]);
+        g.dir = work.to_string_lossy().into_owned();
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let (runs, host, _app) = pty_runs_on(dir.path().join("runs"), Arc::clone(&store));
+        let run = runs.start_now(g.clone(), vec![]).unwrap();
+        wait_orchestrating(&runs, &run.id, "a");
+        let r = wait_orchestrating(&runs, &run.id, "b");
+        for (id, conv) in [("a", CONV_A), ("b", CONV_B)] {
+            let s = r.nodes[id].session_id.clone().unwrap();
+            host.conversations.lock().insert(s, conv.into());
+        }
+        host.set_state("a", PeerState::Working);
+        host.set_state("b", PeerState::Working);
+        host.exit_agent(&r.nodes["b"].session_id.clone().unwrap());
+        assert!(runs.get(&run.id).unwrap().nodes["b"].resume.is_none());
+
+        runs.close_for_quit();
+        let list = runs.interrupted();
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].node_id, "a");
+
+        let other = runs.start_now(g.clone(), vec![]).unwrap();
+        let err = runs
+            .resume_interrupted(g.clone(), &run.id, "a")
+            .unwrap_err();
+        assert!(err.contains("■ Pare"), "{err}");
+        assert_eq!(runs.interrupted().len(), 1, "a recusa não gasta o aviso");
+        runs.stop(&other.id).unwrap();
     }
 
     #[test]
@@ -13032,7 +13464,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (runs, host, _app) = pty_runs(dir.path().join("runs"));
         let g = graph(vec![terminal("t", dir.path())], vec![]);
-        let (run, launching) = runs.begin(g, vec![], None, None).unwrap();
+        let (run, launching) = runs.begin(g, vec![], None, None, HashMap::new()).unwrap();
         launching.join().unwrap();
         let r = wait_finished(&runs, &run.id);
         assert_eq!(r.nodes["t"].status, NodeStatus::Failed, "{r:?}");

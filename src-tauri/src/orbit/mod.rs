@@ -17,6 +17,7 @@ pub mod integration;
 pub mod log;
 pub mod mcp;
 pub mod orchestrator;
+pub mod resume;
 pub mod run;
 pub mod secret;
 pub mod service;

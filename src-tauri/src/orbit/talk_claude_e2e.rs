@@ -147,6 +147,7 @@ impl RunHost for Arc<ClaudeHost> {
             &self.tyba,
             &launch.prompt,
             &mcp_args,
+            None,
         )?
         .cmd;
 
