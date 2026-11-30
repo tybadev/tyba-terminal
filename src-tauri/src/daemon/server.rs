@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::host::{Host, Outbox, SpawnSpec};
+use super::host::{Host, Outbox, SpawnError, SpawnSpec};
 use super::protocol::{read_frame, write_frame, Frame, Reply, Request, PROTOCOL_VERSION};
 
 /// Quadros na fila de uma conexão. Cheia, o PTY que manda saída para ela
@@ -167,7 +167,8 @@ impl Server {
                     rows,
                 }) {
                     Ok(pid) => Reply::Spawned { seq, pid },
-                    Err(message) => Reply::Error { seq, message },
+                    Err(SpawnError::Refused(message)) => Reply::Error { seq, message },
+                    Err(SpawnError::Aborted(message)) => Reply::SpawnAborted { seq, message },
                 },
             ),
             Request::Write { seq, id } => done(seq, self.host.write(id, &frame.body)),

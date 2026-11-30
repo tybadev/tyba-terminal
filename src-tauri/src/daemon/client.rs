@@ -52,7 +52,8 @@ pub type PtyPair = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
 /// processo no lugar do daemon.
 #[derive(Debug)]
 pub enum Failure {
-    /// O daemon disse não (ou o pedido nem saiu): nada foi criado.
+    /// O daemon disse não (`Reply::Error`, ou o pedido nem saiu): nada foi
+    /// criado.
     Refused(String),
     /// Sem resposta, ou falhou depois de criado: o daemon pode ter (ou ter
     /// tido) um processo com este id. Subir de novo no app rodaria duas vezes.
@@ -135,7 +136,8 @@ fn seq_of(reply: &Reply) -> Option<u64> {
         | Reply::Ptys { seq, .. }
         | Reply::Attached { seq, .. }
         | Reply::State { seq, .. }
-        | Reply::Error { seq, .. } => Some(*seq),
+        | Reply::Error { seq, .. }
+        | Reply::SpawnAborted { seq, .. } => Some(*seq),
         Reply::HelloOk { .. } | Reply::Output { .. } | Reply::Exit { .. } => None,
     }
 }
@@ -368,6 +370,10 @@ impl DaemonClient {
                 header: Reply::Error { message, .. },
                 ..
             }) => Err(Failure::Refused(message)),
+            Ok(Frame {
+                header: Reply::SpawnAborted { message, .. },
+                ..
+            }) => Err(Failure::Uncertain(message)),
             Ok(frame) => Ok(frame.header),
             Err(why) => Err(Failure::Uncertain(why)),
         }

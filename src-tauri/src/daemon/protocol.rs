@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 /// Sobe quando um lado deixa de entender o outro. App e daemon de versões
 /// diferentes não conversam: o `hello` recusa.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// O env inteiro de um shell de login cabe com folga; um cabeçalho maior que
 /// isto é lixo ou ataque.
@@ -113,6 +113,13 @@ pub enum Reply {
         line_echo: Option<bool>,
     },
     Error {
+        seq: u64,
+        message: String,
+    },
+    /// O `spawn` falhou com um processo neste id — já existia, ou nasceu e
+    /// foi morto. Diferente do `Error`, quem pediu NÃO deve subir o comando
+    /// em outro lugar: ele pode ter rodado (v2).
+    SpawnAborted {
         seq: u64,
         message: String,
     },

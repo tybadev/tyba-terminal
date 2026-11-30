@@ -56,6 +56,16 @@ pub struct Host {
     ptys: Mutex<HashMap<Uuid, Arc<Pty>>>,
 }
 
+/// Por que um `spawn` não deu certo.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpawnError {
+    /// Nada foi criado: quem pediu pode subir o processo em outro lugar.
+    Refused(String),
+    /// O daemon tem (ou teve, e já matou) um processo com este id: subir de
+    /// novo rodaria o comando duas vezes.
+    Aborted(String),
+}
+
 pub struct SpawnSpec {
     pub id: Uuid,
     pub argv: Vec<String>,
@@ -74,12 +84,14 @@ impl Host {
         Self::default()
     }
 
-    pub fn spawn(&self, spec: SpawnSpec) -> Result<Option<u32>, String> {
+    pub fn spawn(&self, spec: SpawnSpec) -> Result<Option<u32>, SpawnError> {
         let Some((program, args)) = spec.argv.split_first() else {
-            return Err("spawn sem comando".into());
+            return Err(SpawnError::Refused("spawn sem comando".into()));
         };
+        // Outro processo segura este id: não é recusa limpa — quem pediu não
+        // pode subir o mesmo comando em outro lugar achando que nada existe.
         if self.ptys.lock().contains_key(&spec.id) {
-            return Err(format!("pty {} já existe", spec.id));
+            return Err(SpawnError::Aborted(format!("pty {} já existe", spec.id)));
         }
         let mut cmd = CommandBuilder::new(program);
         cmd.args(args);
@@ -99,22 +111,49 @@ impl Host {
         };
         let pair = portable_pty::native_pty_system()
             .openpty(size)
-            .map_err(|e| e.to_string())?;
-        let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+            .map_err(|e| SpawnError::Refused(e.to_string()))?;
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| SpawnError::Refused(e.to_string()))?;
         drop(pair.slave);
-        let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        self.adopt(spec.id, pair.master, child, spec.cols, spec.rows)
+    }
+
+    /// O processo já existe daqui em diante: toda falha mata o grupo inteiro
+    /// (e colhe) ANTES de responder, e a resposta é `Aborted` — nunca uma
+    /// recusa que deixaria o app subir o mesmo comando de novo.
+    fn adopt(
+        &self,
+        id: Uuid,
+        master: Box<dyn MasterPty + Send>,
+        child: Box<dyn Child + Send + Sync>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Option<u32>, SpawnError> {
         let pid = child.process_id();
+        let mut slot = ChildSlot {
+            child,
+            reaped: false,
+        };
+        let handles = master.try_clone_reader().and_then(|reader| {
+            let writer = master.take_writer()?;
+            Ok((reader, writer))
+        });
+        let (reader, writer) = match handles {
+            Ok(handles) => handles,
+            Err(e) => {
+                abort(pid, &mut slot);
+                return Err(SpawnError::Aborted(e.to_string()));
+            }
+        };
         let (input, queue) = std::sync::mpsc::sync_channel::<Vec<u8>>(INPUT_QUEUE);
         let pty = Arc::new(Pty {
-            master: Mutex::new(pair.master),
+            master: Mutex::new(master),
             input,
-            child: Mutex::new(ChildSlot {
-                child,
-                reaped: false,
-            }),
+            child: Mutex::new(slot),
             pid,
-            size: Mutex::new((spec.cols, spec.rows)),
+            size: Mutex::new((cols, rows)),
             output: Mutex::new(Output {
                 ring: VecDeque::new(),
                 trimmed: false,
@@ -124,27 +163,26 @@ impl Host {
         });
         {
             let mut ptys = self.ptys.lock();
-            if ptys.contains_key(&spec.id) {
+            if ptys.contains_key(&id) {
                 drop(ptys);
-                kill_tree(&pty);
-                return Err(format!("pty {} já existe", spec.id));
+                abort(pid, &mut pty.child.lock());
+                return Err(SpawnError::Aborted(format!("pty {id} já existe")));
             }
-            ptys.insert(spec.id, Arc::clone(&pty));
+            ptys.insert(id, Arc::clone(&pty));
         }
-        let id = spec.id;
+        let pumped = Arc::clone(&pty);
         let spawned = std::thread::Builder::new()
             .name(format!("daemon-in-{id}"))
             .spawn(move || feed(writer, queue))
             .and_then(|_| {
                 std::thread::Builder::new()
                     .name(format!("daemon-pty-{id}"))
-                    .spawn(move || pump(id, &pty, reader))
+                    .spawn(move || pump(id, &pumped, reader))
             });
         if let Err(e) = spawned {
-            if let Some(pty) = self.ptys.lock().remove(&id) {
-                kill_tree(&pty);
-            }
-            return Err(format!("thread do pty: {e}"));
+            self.ptys.lock().remove(&id);
+            abort(pid, &mut pty.child.lock());
+            return Err(SpawnError::Aborted(format!("thread do pty: {e}")));
         }
         Ok(pid)
     }
@@ -283,6 +321,20 @@ impl Host {
     }
 }
 
+/// Mata o grupo de um filho que nunca chegou a ter leitura e o colhe: sem a
+/// thread de leitura, ninguém mais faria o `wait`.
+fn abort(pid: Option<u32>, slot: &mut ChildSlot) {
+    if slot.reaped {
+        return;
+    }
+    if let Some(pid) = pid {
+        let _ = crate::pty::kill_process_group(pid);
+    }
+    let _ = slot.child.kill();
+    let _ = slot.child.wait();
+    slot.reaped = true;
+}
+
 fn kill_tree(pty: &Pty) {
     // O lock segura a colheita: enquanto ele está preso aqui e `reaped` é
     // falso, o processo é no mínimo um zumbi e o pid ainda é dele.
@@ -409,6 +461,67 @@ fn reap(pty: &Pty) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Um master que não consegue duplicar o fd de leitura (o `EMFILE` real).
+    struct NoReader(Box<dyn MasterPty + Send>);
+
+    impl MasterPty for NoReader {
+        fn resize(&self, size: PtySize) -> Result<(), anyhow::Error> {
+            self.0.resize(size)
+        }
+        fn get_size(&self) -> Result<PtySize, anyhow::Error> {
+            self.0.get_size()
+        }
+        fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, anyhow::Error> {
+            anyhow::bail!("Too many open files")
+        }
+        fn take_writer(&self) -> Result<Box<dyn Write + Send>, anyhow::Error> {
+            self.0.take_writer()
+        }
+        fn process_group_leader(&self) -> Option<libc::pid_t> {
+            self.0.process_group_leader()
+        }
+        fn as_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+            self.0.as_raw_fd()
+        }
+        fn tty_name(&self) -> Option<std::path::PathBuf> {
+            self.0.tty_name()
+        }
+    }
+
+    #[test]
+    fn a_failure_after_the_process_exists_kills_its_group_and_is_not_a_refusal() {
+        let pair = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "sleep 300 & sleep 300"]);
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let pid = child.process_id().unwrap() as libc::pid_t;
+        let group = unsafe { libc::getpgid(pid) };
+        assert!(group > 0);
+
+        let host = Host::new();
+        let id = Uuid::new_v4();
+        let result = host.adopt(id, Box::new(NoReader(pair.master)), child, 80, 24);
+
+        assert!(matches!(result, Err(SpawnError::Aborted(_))), "{result:?}");
+        assert!(host.is_empty(), "o PTY não ficou na tabela");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while unsafe { libc::killpg(group, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "o grupo {group} sobreviveu à falha"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
 
     #[test]
     fn the_ring_keeps_only_the_most_recent_bytes() {

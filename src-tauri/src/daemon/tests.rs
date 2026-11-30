@@ -124,7 +124,18 @@ fn a_live_daemon_keeps_its_name_even_when_its_socket_looks_dead() {
 fn the_lock_of_a_dead_daemon_is_free_for_the_next() {
     let dir = Dir::new();
     drop(publish(&dir.socket()).unwrap());
-    let _next = publish(&dir.socket()).unwrap();
+    // Um filho que outro teste está subindo (entre o `fork` e o `exec`) pode
+    // carregar uma cópia do fd da trava por um instante: o `flock` é da
+    // descrição do arquivo, e só o `exec` fecha a cópia (`O_CLOEXEC`).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let _next = loop {
+        match publish(&dir.socket()) {
+            Err(PublishError::AlreadyServing) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            other => break other.unwrap(),
+        }
+    };
     assert_eq!(probe(&dir.socket()), Probe::Serving);
 }
 
@@ -460,7 +471,7 @@ fn the_same_id_cannot_be_spawned_twice() {
         },
         vec![],
     );
-    assert!(matches!(client.next(), Reply::Error { .. }));
+    assert!(matches!(client.next(), Reply::SpawnAborted { .. }));
     let seq = client.seq();
     client.send(Request::Kill { seq, id }, vec![]);
 }
@@ -741,4 +752,50 @@ fn a_flooding_tab_neither_stops_nor_loses_the_other_tabs_output() {
         .expect("a enchente chega ao fim");
     assert_eq!(count, FLOOD);
     assert_eq!(flood_child.wait().unwrap().exit_code(), 0);
+}
+
+#[test]
+fn a_second_spawn_on_a_live_id_is_uncertain_not_refused() {
+    use super::client::Failure;
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    let id = Uuid::new_v4();
+    let (_master, mut child) = client.spawn(id, &sh("sleep 30"), SIZE).unwrap();
+    // O daemon segura um processo neste id: o app não pode subir no lugar.
+    assert!(matches!(
+        client.spawn(id, &sh("true"), SIZE),
+        Err(Failure::Uncertain(_))
+    ));
+    child.kill().unwrap();
+}
+
+#[test]
+fn a_command_that_does_not_exist_is_a_clean_refusal() {
+    use super::client::Failure;
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    let mut cmd = CommandBuilder::new("/nao/existe/tyba");
+    cmd.env_clear();
+    assert!(matches!(
+        client.spawn(Uuid::new_v4(), &cmd, SIZE),
+        Err(Failure::Refused(_))
+    ));
+}
+
+#[test]
+fn the_open_files_limit_goes_up_and_never_down() {
+    let mut before = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) },
+        0
+    );
+    let now = super::raise_open_files_limit().expect("sobe o limite");
+    assert!(now >= before.rlim_cur);
+    assert!(now <= before.rlim_max);
+    assert!(now >= before.rlim_max.min(super::MAX_OPEN_FILES));
 }
