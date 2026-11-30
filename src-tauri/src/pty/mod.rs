@@ -481,6 +481,7 @@ struct PtyHandle {
     /// kill vai inteiro pelo `child.kill()` (que o daemon faz com `killpg`).
     remote: bool,
     /// D4: o ⌘Q desliga a sessão do daemon sem matá-la.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     detach: DetachLink,
     /// `true` depois que o líder foi colhido (`child.kill`). Quem colhe e
     /// quem varre seguram este lock: o líder não é colhido no meio de uma
