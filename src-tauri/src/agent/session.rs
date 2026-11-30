@@ -440,6 +440,8 @@ fn notify_native_shown(
         .flatten();
     #[cfg(not(target_os = "macos"))]
     let with_deny: Option<Result<(), String>> = None;
+    // Fora do macOS `with_deny` é sempre `None`: o plugin é o único caminho.
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::unnecessary_literal_unwrap))]
     let shown = with_deny.unwrap_or_else(|| {
         let mut builder = app
             .notification()
