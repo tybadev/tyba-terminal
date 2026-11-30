@@ -12,6 +12,9 @@ Todo pane do TYBA tem o comando `tyba` no `PATH`. Ele fala com o app **aberto**:
 | `tyba run [--wait] [--split] -- <comando>` | Abre uma aba com um shell e roda o comando nela |
 | `tyba events` | Imprime uma linha a cada mudança: pane abriu, fechou, agente mudou de estado |
 | `tyba send <pane> <texto>` | Manda o texto ao agente do pane, quando ele está parado esperando você |
+| `tyba focus <pane>` | Leva o foco para o pane |
+| `tyba close <pane>` | Fecha o pane, como o × do app |
+| `tyba resize <pane> <N>` | O pane passa a ocupar N% (10 a 90) do split em volta |
 
 Todo comando aceita `--json`, com campos estáveis: versões novas só acrescentam.
 
@@ -50,6 +53,14 @@ entregue a e5f6a7b8-…
 ```
 
 Entrega o texto ao Claude Code ou ao Codex do pane e espera até 10 segundos o agente começar o turno. Se ele não começar, sai com o código 1.
+
+## `tyba focus`, `close` e `resize`
+
+```bash
+tyba resize 2 30
+```
+
+Fazem o mesmo que o clique, o × e o arrasto da divisória no app. O `close` recusa um pane com agente rodando ou esperando você, que o app perguntaria antes de fechar: feche esse pelo app. O `resize` sai com 1 se o pane estiver sozinho na aba.
 
 ## Segurança
 

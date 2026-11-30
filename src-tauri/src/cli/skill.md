@@ -49,6 +49,16 @@ tyba send <pane> 'rode os testes e me diga se passou'
 Só entrega a um Claude Code ou Codex **parado esperando**. Sai com 1 se o agente
 estiver trabalhando, num prompt de permissão, ou se o pane for um shell.
 
+## Arrumar os panes
+
+```bash
+tyba focus <pane>        # leva a pessoa ao pane
+tyba resize <pane> 30    # o pane passa a ocupar 30% do split (10–90)
+tyba close <pane>        # fecha, como o × do app
+```
+
+`close` recusa pane com agente rodando ou esperando a pessoa: peça a ela.
+
 ## Limites (não tente contornar)
 
 - `run` e `send` recusam merge e aprovação de PR, `--no-verify`, mexer em

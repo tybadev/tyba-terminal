@@ -868,3 +868,75 @@ fn split_origin_travels_in_the_request_and_is_omitted_without_it() {
         serde_json::from_value(serde_json::to_value(&split).unwrap()).unwrap();
     assert_eq!(back.split_of.as_deref(), Some("abc"));
 }
+
+#[test]
+fn layout_args_take_one_pane_and_resize_a_percent() {
+    for op in ["focus", "close"] {
+        let parsed = parse_args(&args(&[op, "api", "--json"])).unwrap();
+        assert_eq!(parsed.request.op, op);
+        assert_eq!(parsed.request.target.as_deref(), Some("api"));
+        assert!(parsed.json);
+    }
+    let parsed = parse_args(&args(&["resize", "2", "30"])).unwrap();
+    assert_eq!(parsed.request.target.as_deref(), Some("2"));
+    assert_eq!(parsed.request.percent, Some(30));
+    assert_eq!(
+        parse_args(&args(&["resize", "2", "70%"]))
+            .unwrap()
+            .request
+            .percent,
+        Some(70)
+    );
+    for bad in [
+        &["focus"][..],
+        &["close", "1", "2"],
+        &["focus", "1", "--lines", "3"],
+        &["resize", "1"],
+        &["resize", "1", "5"],
+        &["resize", "1", "95"],
+        &["resize", "1", "0.3"],
+        &["resize", "1", "30", "x"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn close_refuses_an_agent_that_is_working_or_waiting_like_the_app_asks() {
+    let agent = |status| Session {
+        status,
+        ..session(
+            SessionKind::Agent {
+                runner: AgentRunnerKind::ClaudeCode,
+            },
+            "a",
+        )
+    };
+    assert!(close_refusal(&agent(SessionStatus::Running)).is_some());
+    assert!(close_refusal(&agent(SessionStatus::AwaitingInput {
+        hint: None,
+        reason: Default::default(),
+    }))
+    .is_some());
+    assert!(close_refusal(&agent(SessionStatus::Idle { summary: None })).is_none());
+    assert!(close_refusal(&agent(SessionStatus::Exited { code: 0 })).is_none());
+    assert!(close_refusal(&session(SessionKind::Shell, "zsh")).is_none());
+}
+
+#[test]
+fn layout_ops_print_nothing_and_json_carries_the_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let handler: ControlHandler = Arc::new(|req, _| {
+        assert_eq!(req.target.as_deref(), Some("api"));
+        ControlResponse::ok(serde_json::json!({"pane": "p-1"}))
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+    assert_eq!(
+        run_capture(&["focus", "api"], &socket),
+        (EXIT_OK, String::new(), String::new())
+    );
+    let (code, out, _) = run_capture(&["close", "api", "--json"], &socket);
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(out, "{\"pane\":\"p-1\"}\n");
+}

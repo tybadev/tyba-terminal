@@ -35,7 +35,9 @@ pub const EXIT_INTERRUPTED: i32 = 130;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 const CONTROL_SOCKET_FILE: &str = "control.sock";
-const SUBCOMMANDS: &[&str] = &["ls", "capture", "run", "events", "send", "skill"];
+const SUBCOMMANDS: &[&str] = &[
+    "ls", "capture", "run", "events", "send", "skill", "focus", "close", "resize",
+];
 const CLI_MODE: &str = "_cli";
 /// A skill que ensina o Claude Code a usar a CLI (`tyba skill`).
 const SKILL: &str = include_str!("skill.md");
@@ -55,6 +57,10 @@ uso:
                          manda o texto ao agente (claude, codex) do pane, só
                          com ele parado esperando você; nunca a um shell nem
                          a um prompt de permissão
+  tyba focus <pane>      leva o foco (workspace, aba e pane) para o pane
+  tyba close <pane>      fecha o pane, como o × do app; recusa agente
+                         rodando ou esperando você (feche pelo app)
+  tyba resize <pane> <N> o pane passa a ocupar N% (10–90) do split em volta
   tyba skill             imprime a skill do Claude Code para esta CLI:
                          mkdir -p ~/.claude/skills/tyba &&
                          tyba skill > ~/.claude/skills/tyba/SKILL.md
@@ -92,6 +98,9 @@ pub struct ControlRequest {
     /// divide lado a lado. Sem ele, o `run` abre uma aba.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_of: Option<String>,
+    /// `resize`: a parte do split, em %, que o pane passa a ocupar (10–90).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
     /// `send`: o texto a entregar ao agente do pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -263,6 +272,24 @@ pub struct CaptureResult {
     pub pane: String,
     /// Já redigidas: o texto cru nunca sai do app.
     pub lines: Vec<String>,
+}
+
+/// A saída de `tyba focus|close|resize --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutResult {
+    pub pane: String,
+}
+
+/// `tyba close` recusa o que o × do app perguntaria antes: agente rodando
+/// ou esperando você. A CLI não tem como perguntar ao dono.
+pub fn close_refusal(session: &Session) -> Option<&'static str> {
+    match (&session.kind, &session.status) {
+        (
+            SessionKind::Agent { .. },
+            SessionStatus::Running | SessionStatus::AwaitingInput { .. },
+        ) => Some("o agente do pane está rodando ou esperando você; feche pelo app"),
+        _ => None,
+    }
 }
 
 /// A saída do `tyba run --json`. Sem `--wait`, só o `pane`.
@@ -655,6 +682,31 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             })
         }
         ("send", _) => Err("uso: `tyba send <pane> <texto>`".into()),
+        (op @ ("focus" | "close"), [target]) if lines.is_none() => Ok(Invocation {
+            request: request(op, Some(target.clone())),
+            json,
+            split: false,
+        }),
+        (op @ ("focus" | "close"), _) => Err(format!("uso: `tyba {op} <pane>`")),
+        ("resize", [target, percent]) if lines.is_none() => {
+            let percent = percent
+                .trim_end_matches('%')
+                .parse::<u8>()
+                .ok()
+                .filter(|n| (10..=90).contains(n))
+                .ok_or(format!(
+                    "o tamanho é um número de 10 a 90, veio '{percent}'"
+                ))?;
+            Ok(Invocation {
+                request: ControlRequest {
+                    percent: Some(percent),
+                    ..request("resize", Some(target.clone()))
+                },
+                json,
+                split: false,
+            })
+        }
+        ("resize", _) => Err("uso: `tyba resize <pane> <10–90>`".into()),
         ("run", _) => {
             Err("`tyba run` não recebe pane nem --lines; o comando vem depois de `--`".into())
         }
@@ -739,6 +791,9 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
                 format!("escrito em {}, mas o agente não começou o turno\n", r.pane)
             }
         })
+    } else if matches!(invocation.request.op.as_str(), "focus" | "close" | "resize") {
+        // Deu certo, nada a dizer (como o `mv`); o `--json` leva o pane.
+        Ok(String::new())
     } else {
         serde_json::from_value::<Listing>(result).map(|l| render_listing(&l))
     };
