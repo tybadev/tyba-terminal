@@ -476,6 +476,10 @@ struct PtyHandle {
     /// Sessão efêmera ([`PtyPool::set_ephemeral`]): o SID cujos process
     /// groups o kill derruba todos, além do grupo do líder. `None` na grade.
     sweep_session: Option<u32>,
+    /// O PTY mora no daemon: quem colhe o líder é ele, então o app nunca
+    /// sinaliza o pid sozinho — o número pode já ser de outro processo. O
+    /// kill vai inteiro pelo `child.kill()` (que o daemon faz com `killpg`).
+    remote: bool,
     /// `true` depois que o líder foi colhido (`child.kill`). Quem colhe e
     /// quem varre seguram este lock: o líder não é colhido no meio de uma
     /// varredura, e ninguém varre (nem `killpg`) o pid de um líder já
@@ -557,6 +561,10 @@ pub struct PtyPool {
     ephemeral: Mutex<std::collections::HashSet<PtyId>>,
     /// Sessões que varrem o SID também no `exit` ([`PtyPool::set_sweep_on_exit`]).
     sweep_on_exit: Mutex<std::collections::HashSet<PtyId>>,
+    /// O daemon que segura os PTYs (D2, atrás de `TYBA_DAEMON=1`). `None`:
+    /// os PTYs nascem dentro do app, como sempre.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    daemon: Mutex<Option<Arc<crate::daemon::client::DaemonClient>>>,
 }
 
 /// O histórico do `vt100` (scrollback e tela), linha lógica por linha
@@ -1046,6 +1054,12 @@ impl PtyPool {
         Self::default()
     }
 
+    /// Liga o daemon: daqui em diante as sessões da grade nascem nele.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn set_daemon(&self, client: Arc<crate::daemon::client::DaemonClient>) {
+        *self.daemon.lock() = Some(client);
+    }
+
     /// Instalada uma vez, no `setup`. Sem ela nenhuma sessão observa tela — que
     /// é o estado de um `PtyPool` de teste.
     pub fn set_screen_observers(&self, factory: ScreenObserverFactory) {
@@ -1288,9 +1302,30 @@ impl PtyPool {
         // Camada A do Windows: quando há jaula, o agente sobe pelo spawn enjaulado
         // (ConPTY sob token restrito), não pelo PTY nativo. Reader/writer/child
         // seguem idênticos daqui pra baixo — a trait devolve os mesmos objetos.
-        let (master, child) = match jail {
-            Some(spawner) => spawner.spawn_jailed(&cmd, size).map_err(PtyError::Spawn)?,
-            None => {
+        // D2: sessão da grade nasce no daemon quando ele está ligado. Fica no
+        // app o que depende de ser pai do processo ou de religar no mesmo id:
+        // a sessão efêmera (a varredura do SID usa `waitid`) e o Cano (que
+        // religa no mesmo id e sobrevive pelo tmux remoto).
+        #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
+        let mut remote: Option<JailedPtyPair> = None;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if jail.is_none() && login.is_none() && !ephemeral && matches!(transport, Transport::Raw) {
+            let daemon = self.daemon.lock().clone();
+            if let Some(daemon) = daemon {
+                match daemon.spawn(session_id, &cmd, size) {
+                    Ok(pair) => remote = Some(pair),
+                    Err(e) => eprintln!(
+                        "tyba: sessão {session_id} — daemon recusou o spawn ({e}); \
+                         o PTY nasce no app"
+                    ),
+                }
+            }
+        }
+        let is_remote = remote.is_some();
+        let (master, child) = match (remote, jail) {
+            (Some(pair), _) => pair,
+            (None, Some(spawner)) => spawner.spawn_jailed(&cmd, size).map_err(PtyError::Spawn)?,
+            (None, None) => {
                 // Windows: o ConPTY do portable-pty usa PSEUDOCONSOLE_INHERIT_CURSOR,
                 // que faz o conhost mandar `ESC[6n` e TRAVAR esperando a resposta da
                 // posição do cursor neste build (26200) — o shell nunca renderiza.
@@ -1399,6 +1434,7 @@ impl PtyPool {
                 transport,
                 control,
                 sweep_session,
+                remote: is_remote,
                 reaped,
             },
         );
@@ -1918,6 +1954,13 @@ impl PtyPool {
     pub fn line_echo(&self, id: PtyId) -> Option<bool> {
         let ptys = self.ptys.lock();
         let handle = ptys.get(&id)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let master: &dyn MasterPty = &*handle.master;
+            if let Some(remote) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() {
+                return remote.line_echo();
+            }
+        }
         let fd = handle.master.as_raw_fd()?;
         let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
         // SAFETY: `fd` é o master deste pty, vivo enquanto o handle existir, e
@@ -2024,7 +2067,7 @@ impl PtyPool {
         if *reaped {
             return Ok(());
         }
-        if let Some(pid) = handle.leader_pid {
+        if let Some(pid) = handle.leader_pid.filter(|_| !handle.remote) {
             let _ = kill_process_group(pid);
         }
         let _ = handle.child.kill();
@@ -2092,7 +2135,7 @@ fn kill_handle(mut handle: PtyHandle) {
     if let Some(sid) = handle.sweep_session {
         sweep_if_ours(sid, handle.leader_start, false);
     }
-    if let Some(pid) = handle.leader_pid {
+    if let Some(pid) = handle.leader_pid.filter(|_| !handle.remote) {
         let _ = kill_process_group(pid);
     }
     let _ = handle.child.kill();
@@ -3835,6 +3878,7 @@ mod tests {
             transport: super::Transport::Raw,
             control: None,
             sweep_session: None,
+            remote: false,
             reaped: Arc::default(),
         };
         pool.ptys.lock().insert(uuid::Uuid::new_v4(), handle);
@@ -3875,6 +3919,7 @@ mod tests {
             transport: super::Transport::Raw,
             control: None,
             sweep_session: None,
+            remote: false,
             reaped: Arc::default(),
         };
         pool.ptys.lock().insert(id, handle);
@@ -4407,5 +4452,122 @@ mod ephemeral_tests {
         super::session_kill::kill_session(own_sid);
         super::session_kill::kill_session(1);
         super::session_kill::kill_session(0);
+    }
+}
+
+/// D2: a sessão da grade nasce no daemon e o resto do pool não percebe —
+/// tela, `line_echo`, grupo em primeiro plano e kill do grupo inteiro.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod daemon_pool_tests {
+    use super::*;
+
+    struct Daemon {
+        dir: std::path::PathBuf,
+        client: Arc<crate::daemon::client::DaemonClient>,
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn daemon() -> Daemon {
+        // Pasta curta: socket unix tem teto de ~104 bytes no caminho.
+        let dir =
+            std::env::temp_dir().join(format!("tdp-{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let socket = dir.join("daemon.sock");
+        let published = crate::daemon::endpoint::publish(&socket).expect("publica");
+        let server = crate::daemon::server::Server::new(Arc::new(crate::daemon::host::Host::new()));
+        std::thread::spawn(move || server.serve(&published.listener));
+        let client = crate::daemon::client::DaemonClient::connect(&socket).expect("conecta");
+        Daemon { dir, client }
+    }
+
+    fn wait_screen(pool: &PtyPool, id: PtyId, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let lines = pool.screen_lines(id, 24).unwrap_or_default().join("\n");
+            if lines.contains(what) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "sem {what:?} na tela: {lines:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_sessao_da_grade_roda_no_daemon_sem_o_pool_perceber() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let id = PtyId::new_v4();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("printf 'pronto\\n'; read x; printf 'eco:%s\\n' \"$x\"; sleep 300 & sleep 300");
+        let (exited, exit_seen) = std::sync::mpsc::channel();
+        let app = tauri::test::mock_app();
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(move || {
+                let _ = exited.send(());
+            }),
+        )
+        .expect("spawn");
+        assert!(pool.ptys.lock()[&id].remote, "nasceu no daemon");
+
+        wait_screen(&pool, id, "pronto");
+        let leader = pool.leader_pid(id).expect("líder vivo");
+        assert_eq!(pool.foreground_group(id), Some(leader));
+        assert_eq!(pool.line_echo(id), Some(true));
+
+        pool.write(id, b"abc\n").expect("write");
+        wait_screen(&pool, id, "eco:abc");
+        pool.resize(id, 100, 30).expect("resize");
+
+        let group = unsafe { libc::getpgid(leader as libc::pid_t) };
+        pool.kill(id).expect("kill");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unsafe { libc::killpg(group, 0) } == 0 {
+            assert!(Instant::now() < deadline, "o grupo {group} continua vivo");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        exit_seen
+            .recv_timeout(Duration::from_secs(5))
+            .expect("o on_exit roda quando o daemon avisa a saída");
+    }
+
+    #[test]
+    fn a_sessao_efemera_continua_no_app() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let id = PtyId::new_v4();
+        pool.set_ephemeral(id);
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("sleep 30");
+        let app = tauri::test::mock_app();
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        assert!(!pool.ptys.lock()[&id].remote);
+        pool.kill(id).expect("kill");
     }
 }

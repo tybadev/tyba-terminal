@@ -456,3 +456,229 @@ fn the_same_id_cannot_be_spawned_twice() {
     let seq = client.seq();
     client.send(Request::Kill { seq, id }, vec![]);
 }
+
+// ============================== cliente (D2) ==============================
+
+use super::client::DaemonClient;
+use portable_pty::{CommandBuilder, PtySize};
+
+const SIZE: PtySize = PtySize {
+    rows: 24,
+    cols: 80,
+    pixel_width: 0,
+    pixel_height: 0,
+};
+
+fn sh(script: &str) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new("/bin/sh");
+    cmd.arg("-c");
+    cmd.arg(script);
+    cmd.env_clear();
+    cmd.env(PATH.0, PATH.1);
+    cmd
+}
+
+/// Lê do `Read` do master até `needle` aparecer (numa thread, com teto).
+fn read_until(reader: Box<dyn std::io::Read + Send>, needle: &'static str) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+            if String::from_utf8_lossy(&seen).contains(needle) {
+                break;
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&seen).into_owned());
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("sem {needle:?} a tempo"))
+}
+
+#[test]
+fn the_client_runs_a_shell_command_end_to_end_through_the_daemon() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    let id = Uuid::new_v4();
+    let (master, mut child) = client
+        .spawn(
+            id,
+            &sh("printf 'pronto\\n'; read x; printf 'eco:%s\\n' \"$x\"; exit 5"),
+            SIZE,
+        )
+        .unwrap();
+    assert!(child.process_id().is_some());
+    let reader = master.try_clone_reader().unwrap();
+    assert!(
+        master.try_clone_reader().is_err(),
+        "a saída tem um leitor só"
+    );
+    let mut writer = master.take_writer().unwrap();
+    assert!(master.take_writer().is_err(), "a entrada é tomada uma vez");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut all = String::new();
+        let _ = reader.read_to_string(&mut all);
+        let _ = tx.send(all);
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    writer.write_all(b"abc\n").unwrap();
+    let all = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("EOF depois do exit");
+    assert!(all.contains("pronto"), "{all:?}");
+    assert!(all.contains("eco:abc"), "{all:?}");
+    assert_eq!(child.wait().unwrap().exit_code(), 5);
+    assert_eq!(child.try_wait().unwrap().unwrap().exit_code(), 5);
+}
+
+#[test]
+fn the_client_asks_the_daemon_for_the_foreground_group_and_the_echo() {
+    use super::client::DaemonMaster;
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    let id = Uuid::new_v4();
+    let (master, mut child) = client
+        .spawn(
+            id,
+            &sh("printf 'ok\\n'; read x; stty -echo; printf 'mudo\\n'; sleep 30"),
+            SIZE,
+        )
+        .unwrap();
+    let leader = child.process_id().unwrap() as libc::pid_t;
+    let reader = master.try_clone_reader().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let wait_for = |needle: &str| {
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !String::from_utf8_lossy(&seen).contains(needle) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            seen.extend(rx.recv_timeout(left).expect("saída a tempo"));
+        }
+    };
+    wait_for("ok");
+    let remote = (&*master as &dyn portable_pty::MasterPty)
+        .downcast_ref::<DaemonMaster>()
+        .unwrap();
+    assert_eq!(master.process_group_leader(), Some(leader));
+    assert_eq!(remote.line_echo(), Some(true));
+    assert!(master.as_raw_fd().is_none(), "o fd mora no daemon");
+
+    master
+        .resize(PtySize {
+            rows: 30,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    assert_eq!(master.get_size().unwrap().cols, 100);
+
+    let mut writer = master.take_writer().unwrap();
+    writer.write_all(b"x\n").unwrap();
+    wait_for("mudo");
+    assert_eq!(remote.line_echo(), Some(false));
+
+    let group = unsafe { libc::getpgid(leader) };
+    child.kill().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::killpg(group, 0) } == 0 {
+        assert!(Instant::now() < deadline, "o grupo {group} continua vivo");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.wait().unwrap();
+}
+
+#[test]
+fn output_written_before_the_attach_comes_back_from_the_ring() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    // Sai na hora: o `attach` do cliente chega depois do fim, e o anel é
+    // tudo que há.
+    let (master, mut child) = client
+        .spawn(Uuid::new_v4(), &sh("printf 'cedo\\n'"), SIZE)
+        .unwrap();
+    let seen = read_until(master.try_clone_reader().unwrap(), "cedo");
+    assert!(seen.contains("cedo"));
+    assert_eq!(child.wait().unwrap().exit_code(), 0);
+}
+
+#[test]
+fn the_client_refuses_a_daemon_of_another_version() {
+    let dir = Dir::new();
+    let published = publish(&dir.socket()).unwrap();
+    // Um "daemon" que responde ao hello com recusa, como o de outra versão.
+    std::thread::spawn(move || {
+        let (stream, _) = published.listener.accept().unwrap();
+        let mut input = BufReader::new(stream.try_clone().unwrap());
+        let _ = read_frame::<Request>(&mut input);
+        let mut out = stream;
+        write_frame(
+            &mut out,
+            &Frame::new(Reply::Error {
+                seq: 0,
+                message: "protocolo do daemon é a versão 99".into(),
+            }),
+        )
+        .unwrap();
+    });
+    let err = DaemonClient::connect(&dir.socket()).unwrap_err();
+    assert!(err.contains("versão 99"), "{err}");
+}
+
+#[test]
+fn a_write_to_a_pty_that_does_not_read_never_blocks_the_others() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    // `stty -icanon` e ninguém lendo: o buffer de entrada do tty enche e a
+    // escrita no master trava — na thread de entrada daquele PTY só.
+    let (stuck, mut stuck_child) = client
+        .spawn(
+            Uuid::new_v4(),
+            &sh("stty -icanon -echo; printf 'parado\\n'; sleep 30"),
+            SIZE,
+        )
+        .unwrap();
+    let stuck_reader = stuck.try_clone_reader().unwrap();
+    read_until(stuck_reader, "parado");
+    let mut writer = stuck.take_writer().unwrap();
+    let chunk = vec![b'a'; 64 * 1024];
+    for _ in 0..8 {
+        if writer.write_all(&chunk).is_err() {
+            break;
+        }
+    }
+
+    let (other, mut other_child) = client
+        .spawn(
+            Uuid::new_v4(),
+            &sh("read x; printf 'livre:%s\\n' \"$x\""),
+            SIZE,
+        )
+        .unwrap();
+    let reader = other.try_clone_reader().unwrap();
+    other.take_writer().unwrap().write_all(b"sim\n").unwrap();
+    assert!(read_until(reader, "livre:sim").contains("livre:sim"));
+    other_child.wait().unwrap();
+    stuck_child.kill().unwrap();
+}

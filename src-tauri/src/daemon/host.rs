@@ -18,6 +18,9 @@ use super::protocol::{Frame, PtyInfo, Reply};
 pub const RING_BYTES: usize = 1024 * 1024;
 const READ_BUF: usize = 8 * 1024;
 const REAP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// Escritas na fila de um PTY. A conexão é uma só para todas as abas: um
+/// PTY que não lê a entrada não pode travar a escrita (nem o kill) das outras.
+const INPUT_QUEUE: usize = 256;
 
 /// Quem recebe a saída: a fila de saída de uma conexão.
 pub type Outbox = SyncSender<Frame<Reply>>;
@@ -40,7 +43,8 @@ struct ChildSlot {
 
 struct Pty {
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    /// A fila de entrada; quem escreve no PTY é a thread de [`feed`].
+    input: SyncSender<Vec<u8>>,
     child: Mutex<ChildSlot>,
     pid: Option<u32>,
     size: Mutex<(u16, u16)>,
@@ -101,9 +105,10 @@ impl Host {
         let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
         let pid = child.process_id();
+        let (input, queue) = std::sync::mpsc::sync_channel::<Vec<u8>>(INPUT_QUEUE);
         let pty = Arc::new(Pty {
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            input,
             child: Mutex::new(ChildSlot {
                 child,
                 reaped: false,
@@ -128,13 +133,18 @@ impl Host {
         }
         let id = spec.id;
         let spawned = std::thread::Builder::new()
-            .name(format!("daemon-pty-{id}"))
-            .spawn(move || pump(id, &pty, reader));
+            .name(format!("daemon-in-{id}"))
+            .spawn(move || feed(writer, queue))
+            .and_then(|_| {
+                std::thread::Builder::new()
+                    .name(format!("daemon-pty-{id}"))
+                    .spawn(move || pump(id, &pty, reader))
+            });
         if let Err(e) = spawned {
             if let Some(pty) = self.ptys.lock().remove(&id) {
                 kill_tree(&pty);
             }
-            return Err(format!("thread de leitura: {e}"));
+            return Err(format!("thread do pty: {e}"));
         }
         Ok(pid)
     }
@@ -147,11 +157,14 @@ impl Host {
             .ok_or_else(|| not_found(id))
     }
 
+    /// Põe na fila e volta logo: quem trava é a thread de entrada do PTY,
+    /// nunca a conexão.
     pub fn write(&self, id: Uuid, data: &[u8]) -> Result<(), String> {
         let pty = self.get(id)?;
-        let mut writer = pty.writer.lock();
-        writer.write_all(data).map_err(|e| e.to_string())?;
-        writer.flush().map_err(|e| e.to_string())
+        pty.input.try_send(data.to_vec()).map_err(|e| match e {
+            TrySendError::Full(_) => format!("pty {id} não está lendo a entrada"),
+            TrySendError::Disconnected(_) => format!("pty {id} fechou a entrada"),
+        })
     }
 
     pub fn resize(&self, id: Uuid, cols: u16, rows: u16) -> Result<(), String> {
@@ -281,6 +294,20 @@ fn kill_tree(pty: &Pty) {
         let _ = crate::pty::kill_process_group(pid);
     }
     let _ = slot.child.kill();
+}
+
+/// Escreve no PTY o que chega na fila, na ordem. Acaba quando o PTY é
+/// esquecido (a fila cai) ou a escrita falha (o processo fechou o terminal).
+fn feed(mut writer: Box<dyn Write + Send>, queue: std::sync::mpsc::Receiver<Vec<u8>>) {
+    for data in queue {
+        if writer
+            .write_all(&data)
+            .and_then(|()| writer.flush())
+            .is_err()
+        {
+            break;
+        }
+    }
 }
 
 /// O anel a partir do começo de uma linha quando ele já perdeu o início:

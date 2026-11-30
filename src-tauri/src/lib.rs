@@ -11007,6 +11007,15 @@ pub fn run() {
             }
 
             let pty_pool: SharedPtyPool = Arc::new(pty::PtyPool::new());
+            // D2 do daemon, só no TYBA Dev com `TYBA_DAEMON=1`. Sem daemon, os
+            // PTYs nascem no app como sempre.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if daemon::client::enabled() {
+                match daemon::client::connect_or_start(&daemon::resolve_daemon_socket_path()) {
+                    Ok(client) => pty_pool.set_daemon(client),
+                    Err(e) => eprintln!("[tyba] daemon indisponível, PTYs no app: {e}"),
+                }
+            }
             // Sobra de um processo que morreu: nenhum turno atravessa o boot.
             agent::turn::sweep(&agent::turn::private_root());
             let sessions: SharedSessionManager =

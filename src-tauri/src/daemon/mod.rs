@@ -3,9 +3,10 @@
 //! guarda-corpo e SQLite continuam no app. Plano em
 //! `swell-docs/tyba/features/daemon/daemon.md`.
 //!
-//! Nesta fatia (D1) o daemon existe e é testado sozinho; o app ainda não fala
-//! com ele.
+//! D1: o daemon sozinho. D2: o app fala com ele pelo [`client`] (atrás de
+//! `TYBA_DAEMON=1`, só no TYBA Dev), e o ⌘Q ainda mata tudo.
 
+pub mod client;
 pub mod endpoint;
 pub mod host;
 pub mod protocol;
