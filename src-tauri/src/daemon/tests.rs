@@ -124,7 +124,18 @@ fn a_live_daemon_keeps_its_name_even_when_its_socket_looks_dead() {
 fn the_lock_of_a_dead_daemon_is_free_for_the_next() {
     let dir = Dir::new();
     drop(publish(&dir.socket()).unwrap());
-    let _next = publish(&dir.socket()).unwrap();
+    // Um filho que outro teste está subindo (entre o `fork` e o `exec`) pode
+    // carregar uma cópia do fd da trava por um instante: o `flock` é da
+    // descrição do arquivo, e só o `exec` fecha a cópia (`O_CLOEXEC`).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let _next = loop {
+        match publish(&dir.socket()) {
+            Err(PublishError::AlreadyServing) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            other => break other.unwrap(),
+        }
+    };
     assert_eq!(probe(&dir.socket()), Probe::Serving);
 }
 
@@ -385,9 +396,17 @@ fn killing_a_pty_whose_process_already_exited_signals_nobody() {
     let mut client = Client::connect(&dir.socket());
     let id = Uuid::new_v4();
     client.spawn(id, &["/bin/sh", "-c", "exit 3"], &[PATH]);
-    let ring = client.attach(id);
-    let _ = ring;
-    assert_eq!(client.exit_code(), Some(3));
+    // Saiu antes do `attach`: o código vem no `Attached` e não há `Exit`.
+    let seq = client.seq();
+    client.send(Request::Attach { seq, id }, vec![]);
+    let code = match client.next() {
+        Reply::Attached {
+            exited: Some(code), ..
+        } => code,
+        Reply::Attached { exited: None, .. } => client.exit_code(),
+        other => panic!("attach: {other:?}"),
+    };
+    assert_eq!(code, Some(3));
     let seq = client.seq();
     client.send(Request::Kill { seq, id }, vec![]);
     assert!(matches!(client.next(), Reply::Ok { .. }));
@@ -452,7 +471,331 @@ fn the_same_id_cannot_be_spawned_twice() {
         },
         vec![],
     );
-    assert!(matches!(client.next(), Reply::Error { .. }));
+    assert!(matches!(client.next(), Reply::SpawnAborted { .. }));
     let seq = client.seq();
     client.send(Request::Kill { seq, id }, vec![]);
+}
+
+// ============================== cliente (D2) ==============================
+
+use super::client::DaemonClient;
+use portable_pty::{CommandBuilder, PtySize};
+
+const SIZE: PtySize = PtySize {
+    rows: 24,
+    cols: 80,
+    pixel_width: 0,
+    pixel_height: 0,
+};
+
+fn sh(script: &str) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new("/bin/sh");
+    cmd.arg("-c");
+    cmd.arg(script);
+    cmd.env_clear();
+    cmd.env(PATH.0, PATH.1);
+    cmd
+}
+
+/// Lê do `Read` do master até `needle` aparecer (numa thread, com teto).
+fn read_until(reader: Box<dyn std::io::Read + Send>, needle: &'static str) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+            if String::from_utf8_lossy(&seen).contains(needle) {
+                break;
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&seen).into_owned());
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("sem {needle:?} a tempo"))
+}
+
+#[test]
+fn the_client_runs_a_shell_command_end_to_end_through_the_daemon() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    let id = Uuid::new_v4();
+    let (master, mut child) = client
+        .spawn(
+            id,
+            &sh("printf 'pronto\\n'; read x; printf 'eco:%s\\n' \"$x\"; exit 5"),
+            SIZE,
+        )
+        .unwrap();
+    assert!(child.process_id().is_some());
+    let reader = master.try_clone_reader().unwrap();
+    assert!(
+        master.try_clone_reader().is_err(),
+        "a saída tem um leitor só"
+    );
+    let mut writer = master.take_writer().unwrap();
+    assert!(master.take_writer().is_err(), "a entrada é tomada uma vez");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut all = String::new();
+        let _ = reader.read_to_string(&mut all);
+        let _ = tx.send(all);
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    writer.write_all(b"abc\n").unwrap();
+    let all = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("EOF depois do exit");
+    assert!(all.contains("pronto"), "{all:?}");
+    assert!(all.contains("eco:abc"), "{all:?}");
+    assert_eq!(child.wait().unwrap().exit_code(), 5);
+    assert_eq!(child.try_wait().unwrap().unwrap().exit_code(), 5);
+}
+
+#[test]
+fn the_client_asks_the_daemon_for_the_foreground_group_and_the_echo() {
+    use super::client::DaemonMaster;
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    let id = Uuid::new_v4();
+    let (master, mut child) = client
+        .spawn(
+            id,
+            &sh("printf 'ok\\n'; read x; stty -echo; printf 'mudo\\n'; sleep 30"),
+            SIZE,
+        )
+        .unwrap();
+    let leader = child.process_id().unwrap() as libc::pid_t;
+    let reader = master.try_clone_reader().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let wait_for = |needle: &str| {
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !String::from_utf8_lossy(&seen).contains(needle) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            seen.extend(rx.recv_timeout(left).expect("saída a tempo"));
+        }
+    };
+    wait_for("ok");
+    let remote = (&*master as &dyn portable_pty::MasterPty)
+        .downcast_ref::<DaemonMaster>()
+        .unwrap();
+    assert_eq!(master.process_group_leader(), Some(leader));
+    assert_eq!(remote.line_echo(), Some(true));
+    assert!(master.as_raw_fd().is_none(), "o fd mora no daemon");
+
+    master
+        .resize(PtySize {
+            rows: 30,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    assert_eq!(master.get_size().unwrap().cols, 100);
+
+    let mut writer = master.take_writer().unwrap();
+    writer.write_all(b"x\n").unwrap();
+    wait_for("mudo");
+    assert_eq!(remote.line_echo(), Some(false));
+
+    let group = unsafe { libc::getpgid(leader) };
+    child.kill().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::killpg(group, 0) } == 0 {
+        assert!(Instant::now() < deadline, "o grupo {group} continua vivo");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.wait().unwrap();
+}
+
+#[test]
+fn output_written_before_the_attach_comes_back_from_the_ring() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    // Sai na hora: o `attach` do cliente chega depois do fim, e o anel é
+    // tudo que há.
+    let (master, mut child) = client
+        .spawn(Uuid::new_v4(), &sh("printf 'cedo\\n'"), SIZE)
+        .unwrap();
+    let seen = read_until(master.try_clone_reader().unwrap(), "cedo");
+    assert!(seen.contains("cedo"));
+    assert_eq!(child.wait().unwrap().exit_code(), 0);
+}
+
+#[test]
+fn the_client_refuses_a_daemon_of_another_version() {
+    let dir = Dir::new();
+    let published = publish(&dir.socket()).unwrap();
+    // Um "daemon" que responde ao hello com recusa, como o de outra versão.
+    std::thread::spawn(move || {
+        let (stream, _) = published.listener.accept().unwrap();
+        let mut input = BufReader::new(stream.try_clone().unwrap());
+        let _ = read_frame::<Request>(&mut input);
+        let mut out = stream;
+        write_frame(
+            &mut out,
+            &Frame::new(Reply::Error {
+                seq: 0,
+                message: "protocolo do daemon é a versão 99".into(),
+            }),
+        )
+        .unwrap();
+    });
+    let err = DaemonClient::connect(&dir.socket()).unwrap_err();
+    assert!(err.contains("versão 99"), "{err}");
+}
+
+#[test]
+fn a_write_to_a_pty_that_does_not_read_never_blocks_the_others() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    // `stty -icanon` e ninguém lendo: o buffer de entrada do tty enche e a
+    // escrita no master trava — na thread de entrada daquele PTY só.
+    let (stuck, mut stuck_child) = client
+        .spawn(
+            Uuid::new_v4(),
+            &sh("stty -icanon -echo; printf 'parado\\n'; sleep 30"),
+            SIZE,
+        )
+        .unwrap();
+    let stuck_reader = stuck.try_clone_reader().unwrap();
+    read_until(stuck_reader, "parado");
+    let mut writer = stuck.take_writer().unwrap();
+    let chunk = vec![b'a'; 64 * 1024];
+    for _ in 0..8 {
+        if writer.write_all(&chunk).is_err() {
+            break;
+        }
+    }
+
+    let (other, mut other_child) = client
+        .spawn(
+            Uuid::new_v4(),
+            &sh("read x; printf 'livre:%s\\n' \"$x\""),
+            SIZE,
+        )
+        .unwrap();
+    let reader = other.try_clone_reader().unwrap();
+    other.take_writer().unwrap().write_all(b"sim\n").unwrap();
+    assert!(read_until(reader, "livre:sim").contains("livre:sim"));
+    other_child.wait().unwrap();
+    stuck_child.kill().unwrap();
+}
+
+#[test]
+fn a_flooding_tab_neither_stops_nor_loses_the_other_tabs_output() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    // Bem mais que todas as filas do caminho juntas (daemon, socket, app).
+    const FLOOD: usize = 24 * 1024 * 1024;
+    let (flood, mut flood_child) = client
+        .spawn(
+            Uuid::new_v4(),
+            &sh(&format!("head -c {FLOOD} /dev/zero | tr '\\0' a")),
+            SIZE,
+        )
+        .unwrap();
+    let (calm, mut calm_child) = client
+        .spawn(
+            Uuid::new_v4(),
+            &sh("printf 'um\\n'; sleep 0.3; printf 'dois\\n'"),
+            SIZE,
+        )
+        .unwrap();
+
+    // Ninguém lê a enchente, e a outra aba segue inteira até o `Exit`.
+    let calm_out = read_until(calm.try_clone_reader().unwrap(), "dois");
+    assert!(calm_out.contains("um"), "{calm_out:?}");
+    assert_eq!(calm_child.wait().unwrap().exit_code(), 0);
+
+    // A enchente esperou em vez de encher a memória: o processo ainda não
+    // conseguiu terminar de escrever.
+    assert!(flood_child.try_wait().unwrap().is_none());
+
+    // Lida agora, chega inteira, e o `Exit` vem.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut reader = flood.try_clone_reader().unwrap();
+    std::thread::spawn(move || {
+        let mut count = 0usize;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => count += buf[..n].iter().filter(|b| **b == b'a').count(),
+            }
+        }
+        let _ = tx.send(count);
+    });
+    let count = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a enchente chega ao fim");
+    assert_eq!(count, FLOOD);
+    assert_eq!(flood_child.wait().unwrap().exit_code(), 0);
+}
+
+#[test]
+fn a_second_spawn_on_a_live_id_is_uncertain_not_refused() {
+    use super::client::Failure;
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    let id = Uuid::new_v4();
+    let (_master, mut child) = client.spawn(id, &sh("sleep 30"), SIZE).unwrap();
+    // O daemon segura um processo neste id: o app não pode subir no lugar.
+    assert!(matches!(
+        client.spawn(id, &sh("true"), SIZE),
+        Err(Failure::Uncertain(_))
+    ));
+    child.kill().unwrap();
+}
+
+#[test]
+fn a_command_that_does_not_exist_is_a_clean_refusal() {
+    use super::client::Failure;
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    let mut cmd = CommandBuilder::new("/nao/existe/tyba");
+    cmd.env_clear();
+    assert!(matches!(
+        client.spawn(Uuid::new_v4(), &cmd, SIZE),
+        Err(Failure::Refused(_))
+    ));
+}
+
+#[test]
+fn the_open_files_limit_goes_up_and_never_down() {
+    let mut before = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) },
+        0
+    );
+    let now = super::raise_open_files_limit().expect("sobe o limite");
+    assert!(now >= before.rlim_cur);
+    assert!(now <= before.rlim_max);
+    assert!(now >= before.rlim_max.min(super::MAX_OPEN_FILES));
 }

@@ -3,9 +3,10 @@
 //! guarda-corpo e SQLite continuam no app. Plano em
 //! `swell-docs/tyba/features/daemon/daemon.md`.
 //!
-//! Nesta fatia (D1) o daemon existe e é testado sozinho; o app ainda não fala
-//! com ele.
+//! D1: o daemon sozinho. D2: o app fala com ele pelo [`client`] (atrás de
+//! `TYBA_DAEMON=1`, só no TYBA Dev), e o ⌘Q ainda mata tudo.
 
+pub mod client;
 pub mod endpoint;
 pub mod host;
 pub mod protocol;
@@ -34,7 +35,37 @@ pub fn maybe_run_daemon_mode() -> Option<i32> {
     Some(run(resolve_daemon_socket_path()))
 }
 
+/// Teto do limite de arquivos abertos que o daemon pede. No macOS o kernel
+/// recusa acima de `OPEN_MAX` (10240) mesmo com o rígido "ilimitado".
+const MAX_OPEN_FILES: libc::rlim_t = 10240;
+
+/// Sobe o limite brando de fds até o rígido (com teto). Cada aba custa uns
+/// cinco fds no daemon (pty, duas conexões, cópias do master), e o brando do
+/// macOS é 256: sem isto, lá pela 50ª aba o `openpty` falha. Nunca abaixa.
+/// Devolve o limite brando que ficou.
+fn raise_open_files_limit() -> std::io::Result<libc::rlim_t> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let wanted = limit.rlim_max.min(MAX_OPEN_FILES);
+    if wanted <= limit.rlim_cur {
+        return Ok(limit.rlim_cur);
+    }
+    limit.rlim_cur = wanted;
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(wanted)
+}
+
 fn run(socket: PathBuf) -> i32 {
+    if let Err(e) = raise_open_files_limit() {
+        eprintln!("tyba _daemon: limite de arquivos abertos não subiu ({e})");
+    }
     let published = match endpoint::publish(&socket) {
         Ok(published) => published,
         // Outro daemon já serve: quem pediu este usa aquele.

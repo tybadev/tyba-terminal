@@ -1,0 +1,858 @@
+//! O lado do app: os PTYs do daemon vistos pelas traits `MasterPty`/`Child`
+//! do `portable-pty` — a mesma costura do spawn enjaulado do Windows. O
+//! `PtyPool` recebe o par `(master, child)` e segue igual: lê, escreve,
+//! redimensiona, consulta o grupo em primeiro plano e mata, tudo pelo socket.
+//!
+//! Duas espécies de conexão:
+//! - **controle**, uma só: pedidos e respostas (`spawn`, `write`, `resize`,
+//!   `kill`, consulta). Ela nunca recebe saída de PTY, então a thread que a
+//!   lê nunca espera por aba nenhuma e toda resposta chega.
+//! - **dados**, uma por PTY: só o `attach` e, depois, `Output`/`Exit`
+//!   daquele PTY. A fila até o leitor do pool tem teto e o envio espera,
+//!   como no PTY dentro do app: aba que não dá conta segura o PRÓPRIO
+//!   processo (o daemon espera para entregar), nunca a saída das outras, e
+//!   nada se perde — o `Exit` chega sempre.
+
+use std::collections::HashMap;
+use std::io::{BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::{Condvar, Mutex};
+use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize};
+use uuid::Uuid;
+
+use super::protocol::{
+    read_frame, write_frame, Frame, Reply, Request, MAX_BODY_BYTES, PROTOCOL_VERSION,
+};
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Teto de uma resposta comum. O daemon responde na hora (a escrita vai para
+/// a fila do PTY); passar disso é daemon travado, e o app não trava junto.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// `spawn` abre o PTY e faz `fork`/`exec`: mais folga.
+const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// A consulta roda sob o lock do pool (`line_echo`, `foreground_group`):
+/// curta, e na falta de resposta vale "não sei".
+const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
+/// Escrita no socket que não anda (daemon parado): erro, não app parado.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pedaços de saída entre a conexão de dados e o leitor do pool. Com a fila
+/// cheia a thread de dados para de ler o socket, e o daemon espera.
+const OUTPUT_CHUNKS: usize = 64;
+
+/// O par que o `PtyPool` recebe, igual ao do spawn enjaulado.
+pub type PtyPair = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
+
+/// Por que um pedido não deu certo — e, no `spawn`, se o app pode subir o
+/// processo no lugar do daemon.
+#[derive(Debug)]
+pub enum Failure {
+    /// O daemon disse não (`Reply::Error`, ou o pedido nem saiu): nada foi
+    /// criado.
+    Refused(String),
+    /// Sem resposta, ou falhou depois de criado: o daemon pode ter (ou ter
+    /// tido) um processo com este id. Subir de novo no app rodaria duas vezes.
+    Uncertain(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Refused(why) | Failure::Uncertain(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
+/// Como o processo saiu, para o `try_wait`/`wait` do `Child`.
+#[derive(Default)]
+struct ExitSlot {
+    code: Mutex<Option<Option<i32>>>,
+    done: Condvar,
+}
+
+impl ExitSlot {
+    fn set(&self, code: Option<i32>) {
+        let mut slot = self.code.lock();
+        if slot.is_none() {
+            *slot = Some(code);
+        }
+        self.done.notify_all();
+    }
+
+    fn get(&self) -> Option<Option<i32>> {
+        *self.code.lock()
+    }
+
+    fn wait(&self) -> Option<i32> {
+        let mut slot = self.code.lock();
+        loop {
+            if let Some(code) = *slot {
+                return code;
+            }
+            self.done.wait(&mut slot);
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// A conexão caiu: ninguém mais responde.
+    closed: bool,
+    waiters: HashMap<u64, Sender<Frame<Reply>>>,
+    /// `spawn` que desistiu de esperar: se o `Spawned` vier depois, o PTY
+    /// nasceu sem dono e é morto na hora.
+    late_kill: HashMap<u64, Uuid>,
+}
+
+pub struct DaemonClient {
+    socket: PathBuf,
+    out: Arc<Mutex<UnixStream>>,
+    state: Arc<Mutex<State>>,
+    next_seq: AtomicU64,
+    spawn_timeout: Duration,
+    /// Pid do daemon, do `hello`.
+    pub daemon_pid: u32,
+}
+
+impl std::fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonClient")
+            .field("daemon_pid", &self.daemon_pid)
+            .finish()
+    }
+}
+
+fn seq_of(reply: &Reply) -> Option<u64> {
+    match reply {
+        Reply::Ok { seq }
+        | Reply::Spawned { seq, .. }
+        | Reply::Ptys { seq, .. }
+        | Reply::Attached { seq, .. }
+        | Reply::State { seq, .. }
+        | Reply::Error { seq, .. }
+        | Reply::SpawnAborted { seq, .. } => Some(*seq),
+        Reply::HelloOk { .. } | Reply::Output { .. } | Reply::Exit { .. } => None,
+    }
+}
+
+/// Entrega uma resposta da conexão de controle a quem pediu. Devolve o id de
+/// um PTY que nasceu depois de o `spawn` desistir: quem chama o mata.
+/// Separado da thread para o teste alimentar quadros sem socket.
+fn dispatch(state: &Mutex<State>, frame: Frame<Reply>) -> Option<Uuid> {
+    let mut state = state.lock();
+    let seq = seq_of(&frame.header)?;
+    if let Some(waiter) = state.waiters.remove(&seq) {
+        let _ = waiter.send(frame);
+        return None;
+    }
+    let id = state.late_kill.remove(&seq)?;
+    matches!(frame.header, Reply::Spawned { .. }).then_some(id)
+}
+
+/// A conexão de controle acabou: quem espera resposta recebe erro.
+fn close(state: &Mutex<State>) {
+    let mut state = state.lock();
+    state.closed = true;
+    state.waiters.clear();
+}
+
+/// Conecta e faz o `hello`. Só fala com um daemon do MESMO usuário (peer
+/// cred do kernel), como o daemon só aceita o mesmo usuário.
+fn open(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>, u32), String> {
+    let stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    let own_uid = unsafe { libc::getuid() };
+    let trusted = crate::hook_ipc::peercred::peer_cred(&stream)
+        .is_some_and(|cred| crate::hook_ipc::peercred::is_trusted_peer(&cred, own_uid));
+    if !trusted {
+        return Err("o socket do daemon não é deste usuário".into());
+    }
+    stream
+        .set_write_timeout(Some(WRITE_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    let mut input = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    input
+        .get_ref()
+        .set_read_timeout(Some(HELLO_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    let mut out = stream;
+    write_frame(
+        &mut out,
+        &Frame::new(Request::Hello {
+            v: PROTOCOL_VERSION,
+        }),
+    )
+    .map_err(|e| e.to_string())?;
+    let daemon_pid = match read_frame::<Reply>(&mut input).map_err(|e| e.to_string())? {
+        Some(Frame {
+            header: Reply::HelloOk { v, pid },
+            ..
+        }) if v == PROTOCOL_VERSION => pid,
+        Some(Frame {
+            header: Reply::Error { message, .. },
+            ..
+        }) => return Err(message),
+        other => return Err(format!("hello sem resposta válida: {other:?}")),
+    };
+    input
+        .get_ref()
+        .set_read_timeout(None)
+        .map_err(|e| e.to_string())?;
+    Ok((out, input, daemon_pid))
+}
+
+/// A conexão de dados de um PTY: `attach` (o anel volta na resposta) e,
+/// depois, a saída dele até o `Exit`. Cada pedaço espera vaga na fila do
+/// leitor; o `Exit` (ou a queda da conexão) solta a fila, que é o EOF.
+fn attach(socket: &Path, id: Uuid) -> Result<(Receiver<Vec<u8>>, Arc<ExitSlot>), String> {
+    let (mut out, mut input, _) = open(socket)?;
+    write_frame(&mut out, &Frame::new(Request::Attach { seq: 1, id }))
+        .map_err(|e| e.to_string())?;
+    input
+        .get_ref()
+        .set_read_timeout(Some(REPLY_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    let (ring, exited) = match read_frame::<Reply>(&mut input).map_err(|e| e.to_string())? {
+        Some(Frame {
+            header: Reply::Attached { exited, .. },
+            body,
+        }) => (body, exited),
+        Some(Frame {
+            header: Reply::Error { message, .. },
+            ..
+        }) => return Err(message),
+        other => return Err(format!("attach sem resposta válida: {other:?}")),
+    };
+    input
+        .get_ref()
+        .set_read_timeout(None)
+        .map_err(|e| e.to_string())?;
+
+    let (data, output) = std::sync::mpsc::sync_channel(OUTPUT_CHUNKS);
+    let exit = Arc::new(ExitSlot::default());
+    if !ring.is_empty() {
+        // A fila está vazia: não espera.
+        let _ = data.send(ring);
+    }
+    // Já tinha saído: o daemon não liga ninguém, e não vem `Exit`.
+    if let Some(code) = exited {
+        exit.set(code);
+        return Ok((output, exit));
+    }
+    let slot = Arc::clone(&exit);
+    std::thread::Builder::new()
+        .name(format!("tyba-daemon-pty-{id}"))
+        .spawn(move || {
+            let _out = out;
+            while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                match frame.header {
+                    Reply::Output { .. } => {
+                        if data.send(frame.body).is_err() {
+                            break;
+                        }
+                    }
+                    Reply::Exit { code, .. } => {
+                        slot.set(code);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            // Conexão caiu sem `Exit` (o daemon morreu): o terminal foi junto.
+            slot.set(None);
+        })
+        .map_err(|e| e.to_string())?;
+    Ok((output, exit))
+}
+
+impl DaemonClient {
+    pub fn connect(socket: &Path) -> Result<Arc<DaemonClient>, String> {
+        Self::connect_with(socket, SPAWN_TIMEOUT)
+    }
+
+    /// `connect` com o teto do `spawn` na mão (o teste do `spawn` atrasado).
+    pub(crate) fn connect_with(
+        socket: &Path,
+        spawn_timeout: Duration,
+    ) -> Result<Arc<DaemonClient>, String> {
+        let (out, mut input, daemon_pid) = open(socket)?;
+        let out = Arc::new(Mutex::new(out));
+        let state: Arc<Mutex<State>> = Arc::default();
+        let reader_state = Arc::clone(&state);
+        let reader_out = Arc::clone(&out);
+        std::thread::Builder::new()
+            .name("tyba-daemon-client".into())
+            .spawn(move || {
+                while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                    if let Some(id) = dispatch(&reader_state, frame) {
+                        // Fora desta thread: ela nunca espera o socket de
+                        // escrita. A resposta (seq 0) não tem quem espere.
+                        let out = Arc::clone(&reader_out);
+                        std::thread::spawn(move || {
+                            let kill = Frame::new(Request::Kill { seq: 0, id });
+                            let _ = write_frame(&mut *out.lock(), &kill);
+                        });
+                    }
+                }
+                close(&reader_state);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::new(DaemonClient {
+            socket: socket.to_path_buf(),
+            out,
+            state,
+            next_seq: AtomicU64::new(1),
+            spawn_timeout,
+            daemon_pid,
+        }))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
+    /// Manda um pedido e espera a resposta dele. `Reply::Error` vira
+    /// `Refused`. Com `late_kill`, um `Spawned` que chegue depois do teto
+    /// mata o PTY.
+    fn request(
+        &self,
+        build: impl FnOnce(u64) -> Request,
+        body: Vec<u8>,
+        timeout: Duration,
+        late_kill: Option<Uuid>,
+    ) -> Result<Reply, Failure> {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut state = self.state.lock();
+            if state.closed {
+                return Err(Failure::Refused("a conexão com o daemon caiu".into()));
+            }
+            state.waiters.insert(seq, tx);
+        }
+        let sent = write_frame(&mut *self.out.lock(), &Frame::with_body(build(seq), body));
+        if let Err(e) = sent {
+            // Meio quadro pode ter saído: não dá para dizer que nada nasceu.
+            let mut state = self.state.lock();
+            state.waiters.remove(&seq);
+            if let Some(id) = late_kill {
+                state.late_kill.insert(seq, id);
+            }
+            return Err(Failure::Uncertain(e.to_string()));
+        }
+        let answer = match rx.recv_timeout(timeout) {
+            Ok(frame) => Ok(frame),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("a conexão com o daemon caiu".to_string())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let mut state = self.state.lock();
+                if state.waiters.remove(&seq).is_some() {
+                    if let Some(id) = late_kill {
+                        state.late_kill.insert(seq, id);
+                    }
+                    Err("o daemon não respondeu".to_string())
+                } else {
+                    // A resposta chegou entre o teto e o lock.
+                    rx.try_recv()
+                        .map_err(|_| "o daemon não respondeu".to_string())
+                }
+            }
+        };
+        match answer {
+            Ok(Frame {
+                header: Reply::Error { message, .. },
+                ..
+            }) => Err(Failure::Refused(message)),
+            Ok(Frame {
+                header: Reply::SpawnAborted { message, .. },
+                ..
+            }) => Err(Failure::Uncertain(message)),
+            Ok(frame) => Ok(frame.header),
+            Err(why) => Err(Failure::Uncertain(why)),
+        }
+    }
+
+    /// Sobe `cmd` num PTY do daemon e já liga a saída dele. O id é o da
+    /// sessão. O env vai INTEIRO (o do daemon nunca vaza para o processo), e
+    /// o `cmd` chega aqui já montado — com a `Sandbox` aplicada pelo app.
+    pub fn spawn(
+        self: &Arc<Self>,
+        id: Uuid,
+        cmd: &CommandBuilder,
+        size: PtySize,
+    ) -> Result<PtyPair, Failure> {
+        let argv = cmd
+            .get_argv()
+            .iter()
+            .map(|a| a.to_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Failure::Refused("argumento que não é UTF-8".into()))?;
+        if argv.is_empty() {
+            return Err(Failure::Refused("spawn sem comando".into()));
+        }
+        let env = cmd
+            .iter_full_env_as_str()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let cwd = match cmd.get_cwd() {
+            Some(dir) => Some(
+                dir.to_str()
+                    .ok_or_else(|| Failure::Refused("pasta que não é UTF-8".into()))?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        let pid = match self.request(
+            |seq| Request::Spawn {
+                seq,
+                id,
+                argv,
+                env,
+                cwd,
+                cols: size.cols,
+                rows: size.rows,
+            },
+            Vec::new(),
+            self.spawn_timeout,
+            Some(id),
+        )? {
+            Reply::Spawned { pid, .. } => pid,
+            other => {
+                let _ = self.kill(id);
+                return Err(Failure::Uncertain(format!(
+                    "spawn: resposta inesperada {other:?}"
+                )));
+            }
+        };
+
+        // Nasceu: daqui em diante, falhar é matar — e nunca subir de novo.
+        let (output, exit) = attach(&self.socket, id).map_err(|e| {
+            let _ = self.kill(id);
+            Failure::Uncertain(format!("attach: {e}"))
+        })?;
+
+        let master = DaemonMaster {
+            client: Arc::clone(self),
+            id,
+            size: Mutex::new(size),
+            output: Mutex::new(Some(output)),
+            writer_taken: AtomicBool::new(false),
+        };
+        let child = DaemonChild {
+            client: Arc::clone(self),
+            id,
+            pid,
+            exit,
+        };
+        Ok((Box::new(master), Box::new(child)))
+    }
+
+    /// Mata o grupo inteiro pelo daemon (princípio 9). É o daemon que sabe se
+    /// o processo já foi colhido: o app nunca sinaliza o pid sozinho.
+    fn kill(&self, id: Uuid) -> Result<(), String> {
+        self.request(
+            |seq| Request::Kill { seq, id },
+            Vec::new(),
+            REPLY_TIMEOUT,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    fn query(&self, id: Uuid) -> Option<(Option<u32>, Option<bool>)> {
+        match self.request(
+            |seq| Request::Query { seq, id },
+            Vec::new(),
+            QUERY_TIMEOUT,
+            None,
+        ) {
+            Ok(Reply::State {
+                foreground_group,
+                line_echo,
+                ..
+            }) => Some((foreground_group, line_echo)),
+            _ => None,
+        }
+    }
+}
+
+/// O `MasterPty` de um PTY do daemon.
+pub struct DaemonMaster {
+    client: Arc<DaemonClient>,
+    id: Uuid,
+    size: Mutex<PtySize>,
+    output: Mutex<Option<Receiver<Vec<u8>>>>,
+    writer_taken: AtomicBool,
+}
+
+impl DaemonMaster {
+    /// `ECHO` do termios do PTY, perguntado ao daemon (ver
+    /// [`crate::pty::PtyPool::line_echo`]).
+    pub fn line_echo(&self) -> Option<bool> {
+        self.client.query(self.id)?.1
+    }
+}
+
+impl MasterPty for DaemonMaster {
+    fn resize(&self, size: PtySize) -> Result<(), anyhow::Error> {
+        self.client
+            .request(
+                |seq| Request::Resize {
+                    seq,
+                    id: self.id,
+                    cols: size.cols,
+                    rows: size.rows,
+                },
+                Vec::new(),
+                REPLY_TIMEOUT,
+                None,
+            )
+            .map_err(anyhow::Error::msg)?;
+        *self.size.lock() = size;
+        Ok(())
+    }
+
+    fn get_size(&self) -> Result<PtySize, anyhow::Error> {
+        Ok(*self.size.lock())
+    }
+
+    /// Uma vez só: a saída é uma fila, não um fd que se duplica.
+    fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, anyhow::Error> {
+        let output = self
+            .output
+            .lock()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("a saída deste pty já tem leitor"))?;
+        Ok(Box::new(DaemonReader {
+            output,
+            pending: Vec::new(),
+            at: 0,
+        }))
+    }
+
+    fn take_writer(&self) -> Result<Box<dyn Write + Send>, anyhow::Error> {
+        if self.writer_taken.swap(true, Ordering::SeqCst) {
+            anyhow::bail!("a entrada deste pty já foi tomada");
+        }
+        Ok(Box::new(DaemonWriter {
+            client: Arc::clone(&self.client),
+            id: self.id,
+        }))
+    }
+
+    fn process_group_leader(&self) -> Option<libc::pid_t> {
+        let group = self.client.query(self.id)?.0?;
+        libc::pid_t::try_from(group).ok()
+    }
+
+    /// O fd mora no daemon.
+    fn as_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        None
+    }
+
+    fn tty_name(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+/// A saída do PTY como `Read`: cada `Output` do daemon é um pedaço; o fim da
+/// fila (o `Exit`, ou a conexão caindo) é o EOF.
+struct DaemonReader {
+    output: Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+    at: usize,
+}
+
+impl Read for DaemonReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.at >= self.pending.len() {
+            match self.output.recv() {
+                Ok(chunk) => {
+                    self.pending = chunk;
+                    self.at = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.pending.len() - self.at);
+        buf[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// A entrada do PTY como `Write`: cada `write` vira um `Write` no daemon e
+/// espera o "ok" dele (o erro volta a quem escreveu, como num fd).
+struct DaemonWriter {
+    client: Arc<DaemonClient>,
+    id: Uuid,
+}
+
+impl Write for DaemonWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = buf.len().min(MAX_BODY_BYTES as usize);
+        let id = self.id;
+        self.client
+            .request(
+                |seq| Request::Write { seq, id },
+                buf[..n].to_vec(),
+                REPLY_TIMEOUT,
+                None,
+            )
+            .map_err(std::io::Error::other)?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// O `Child` de um PTY do daemon. O pid é real (mesma máquina): serve ao
+/// prober, ao `leader_pid` e à pausa. Matar, porém, só pelo daemon.
+pub struct DaemonChild {
+    client: Arc<DaemonClient>,
+    id: Uuid,
+    pid: Option<u32>,
+    exit: Arc<ExitSlot>,
+}
+
+impl std::fmt::Debug for DaemonChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonChild")
+            .field("id", &self.id)
+            .field("pid", &self.pid)
+            .finish()
+    }
+}
+
+fn status_of(code: Option<i32>) -> ExitStatus {
+    // Sem código (sinal, ou o sistema não contou): falha genérica.
+    ExitStatus::with_exit_code(code.map_or(1, |c| c as u32))
+}
+
+impl Child for DaemonChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        Ok(self.exit.get().map(status_of))
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        Ok(status_of(self.exit.wait()))
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        self.pid
+    }
+}
+
+impl ChildKiller for DaemonChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.client.kill(self.id).map_err(std::io::Error::other)
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(DaemonKiller {
+            client: Arc::clone(&self.client),
+            id: self.id,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct DaemonKiller {
+    client: Arc<DaemonClient>,
+    id: Uuid,
+}
+
+impl ChildKiller for DaemonKiller {
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.client.kill(self.id).map_err(std::io::Error::other)
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(DaemonKiller {
+            client: Arc::clone(&self.client),
+            id: self.id,
+        })
+    }
+}
+
+/// Liga o app ao daemon: conecta no que já serve, ou sobe um (`setsid`, fora
+/// do grupo do app) e espera ele publicar o socket.
+pub fn connect_or_start(socket: &Path) -> Result<Arc<DaemonClient>, String> {
+    if let Ok(client) = DaemonClient::connect(socket) {
+        return Ok(client);
+    }
+    start_daemon()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match DaemonClient::connect(socket) {
+            Ok(client) => return Ok(client),
+            Err(e) if std::time::Instant::now() >= deadline => {
+                return Err(format!("o daemon não subiu: {e}"))
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// `tyba _daemon` em sessão própria: não recebe o SIGHUP nem o `killpg` do
+/// grupo do app. A thread colhe o processo se ele sair antes do app (outro
+/// daemon já servia), para não sobrar zumbi.
+fn start_daemon() -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(super::DAEMON_MODE)
+        .current_dir("/")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: `setsid` é async-signal-safe, e é a única coisa feita entre o
+    // `fork` e o `exec`.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let _ = std::thread::Builder::new()
+        .name("tyba-daemon-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+/// A chave do D2: só no TYBA Dev e só com `TYBA_DAEMON=1`.
+pub fn enabled() -> bool {
+    crate::profile::IS_DEV && std::env::var("TYBA_DAEMON").as_deref() == Ok("1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reader(output: Receiver<Vec<u8>>) -> DaemonReader {
+        DaemonReader {
+            output,
+            pending: Vec::new(),
+            at: 0,
+        }
+    }
+
+    #[test]
+    fn replies_go_to_who_asked() {
+        let state = Mutex::new(State::default());
+        let (w1, r1) = std::sync::mpsc::channel();
+        let (w2, r2) = std::sync::mpsc::channel();
+        state.lock().waiters.insert(1, w1);
+        state.lock().waiters.insert(2, w2);
+
+        assert_eq!(
+            dispatch(
+                &state,
+                Frame::new(Reply::Error {
+                    seq: 2,
+                    message: "não".into(),
+                }),
+            ),
+            None
+        );
+        assert_eq!(dispatch(&state, Frame::new(Reply::Ok { seq: 1 })), None);
+        // Resposta que ninguém espera é descartada, sem travar nada.
+        assert_eq!(dispatch(&state, Frame::new(Reply::Ok { seq: 0 })), None);
+
+        assert!(matches!(
+            r1.try_recv().unwrap().header,
+            Reply::Ok { seq: 1 }
+        ));
+        assert!(matches!(
+            r2.try_recv().unwrap().header,
+            Reply::Error { seq: 2, .. }
+        ));
+        assert!(state.lock().waiters.is_empty());
+    }
+
+    #[test]
+    fn a_spawn_that_answers_after_the_timeout_is_marked_for_kill() {
+        let state = Mutex::new(State::default());
+        let id = Uuid::new_v4();
+        state.lock().late_kill.insert(5, id);
+        state.lock().late_kill.insert(6, Uuid::new_v4());
+
+        assert_eq!(
+            dispatch(&state, Frame::new(Reply::Spawned { seq: 5, pid: None })),
+            Some(id)
+        );
+        // Recusado tarde: nada nasceu, nada a matar.
+        assert_eq!(
+            dispatch(
+                &state,
+                Frame::new(Reply::Error {
+                    seq: 6,
+                    message: "não".into(),
+                }),
+            ),
+            None
+        );
+        assert!(state.lock().late_kill.is_empty());
+    }
+
+    #[test]
+    fn a_dropped_connection_ends_every_wait() {
+        let state = Mutex::new(State::default());
+        let (waiter, answer) = std::sync::mpsc::channel();
+        state.lock().waiters.insert(9, waiter);
+
+        close(&state);
+
+        assert!(state.lock().closed);
+        assert!(answer.recv().is_err());
+    }
+
+    #[test]
+    fn the_reader_hands_a_big_chunk_over_in_pieces() {
+        let (data, output) = std::sync::mpsc::channel();
+        data.send(b"abcdef".to_vec()).unwrap();
+        drop(data);
+        let mut reader = reader(output);
+        let mut buf = [0u8; 4];
+        assert_eq!(reader.read(&mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"abcd");
+        assert_eq!(reader.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"ef");
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn wait_blocks_until_the_exit_arrives() {
+        let slot = Arc::new(ExitSlot::default());
+        let setter = Arc::clone(&slot);
+        let waiting = std::thread::spawn(move || slot.wait());
+        std::thread::sleep(Duration::from_millis(50));
+        setter.set(Some(2));
+        // O primeiro código vale: a queda da conexão depois do `Exit` não apaga.
+        setter.set(None);
+        assert_eq!(waiting.join().unwrap(), Some(2));
+        assert_eq!(setter.get(), Some(Some(2)));
+    }
+}
