@@ -6384,7 +6384,7 @@ fn open_container_tab(
         crate::ssh::command::require_session_if_password(alias).map_err(|e| e.to_string())?;
     }
     let bin = docker::docker_bin().ok_or("binário docker não encontrado")?;
-    let (args, title) = container_command(container_id, tab, &name, host);
+    let (args, title) = container_command(container_id, tab, &name, host)?;
 
     let session = match &remote {
         // Container do host tem workspace próprio: `create_tab` sem alvo cai no
@@ -6465,7 +6465,7 @@ fn container_command(
     tab: docker::ContainerTab,
     name: &str,
     host: Option<&str>,
-) -> (Vec<String>, String) {
+) -> Result<(Vec<String>, String), String> {
     let (args, title) = match tab {
         docker::ContainerTab::Logs => (
             vec![
@@ -6501,7 +6501,7 @@ fn container_command(
 
     // `-H` é flag global do docker e vem antes do subcomando: evita carregar
     // env pelo spawn e deixa o alvo explícito na própria linha de comando.
-    let args = match docker::docker_host_env(host) {
+    let args = match docker::docker_host_env(host).map_err(|e| e.to_string())? {
         Some(target) => {
             let mut with_host = vec!["-H".to_string(), target];
             with_host.extend(args);
@@ -6509,7 +6509,7 @@ fn container_command(
         }
         None => args,
     };
-    (args, title)
+    Ok((args, title))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7173,7 +7173,7 @@ fn screen_container_session(
                 None => None,
             };
             let bin = docker::docker_bin().ok_or("binário docker não encontrado")?;
-            let (args, title) = container_command(container_id, tab, &name, host);
+            let (args, title) = container_command(container_id, tab, &name, host)?;
             let title = match host {
                 Some(alias) => format!("{alias} · {title}"),
                 None => title,
