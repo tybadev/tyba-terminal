@@ -1936,6 +1936,78 @@ fn reattach_alive(
     }
 }
 
+/// D5 fatia 3: o agente do Orbit que seguiu vivo no daemon volta ao nó dele
+/// (mesmo id, efêmero, hooks religados, nas sessões vivas do run). O PTY do
+/// Orbit que nenhum nó reclama ([`orbit::run::Runs::kept_agent`]: grafo
+/// apagado, run podado, nó Terminal/Processo, app que caiu) morre pelo daemon
+/// com a varredura com que nasceu — não fica órfão.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reattach_orbit(
+    app: &AppHandle,
+    sessions: &SharedSessionManager,
+    pty_pool: &SharedPtyPool,
+    alive: &[daemon::protocol::PtyInfo],
+) {
+    if alive.is_empty() {
+        return;
+    }
+    let runs = app.try_state::<orbit::run::SharedRuns>();
+    let state = app.try_state::<AppState>();
+    for info in alive {
+        let id = info.id;
+        let kept = runs.as_ref().and_then(|r| r.kept_agent(&id.to_string()));
+        let (Some(kept), Some(runs), Some(state)) = (kept, runs.as_ref(), state.as_ref()) else {
+            if let Err(e) = pty_pool.kill_unclaimed(id) {
+                eprintln!("[tyba] PTY do Orbit {id} sem nó não morreu no daemon: {e}");
+            }
+            continue;
+        };
+        let runner = orbit::agent::runner_kind(kept.runner);
+        let on_exit = {
+            let (handle, runs, kept) = (app.clone(), Arc::clone(runs), kept.clone());
+            move |id| {
+                let state = handle.state::<AppState>();
+                teardown_agent_session(&handle, &state, id);
+                state
+                    .sessions
+                    .set_status(&handle, id, SessionStatus::Exited { code: -1 });
+                runs.kept_agent_exited(&kept);
+            }
+        };
+        let back = sessions.reattach_orbit_session(
+            app.clone(),
+            pty_pool,
+            info,
+            SessionKind::Agent {
+                runner: runner.clone(),
+            },
+            kept.title.clone(),
+            std::path::PathBuf::from(&kept.dir),
+            on_exit,
+        );
+        if let Err(e) = back {
+            eprintln!("[tyba] agente do Orbit {id} não religou ao daemon: {e}");
+            let _ = pty_pool.kill_unclaimed(id);
+            continue;
+        }
+        let ctx = agent::session::AgentSessionCtx {
+            app: app.clone(),
+            sessions: Arc::clone(&state.sessions),
+            pty_pool: Arc::clone(&state.pty_pool),
+            approvals: Arc::clone(&state.approvals),
+            store: Arc::clone(&state.store),
+            servers: Arc::clone(&state.hook_servers),
+            subagents: Arc::clone(&state.subagents),
+        };
+        if let Err(e) =
+            agent::session::rebind_orbit_agent(&ctx, id, &runner, std::path::Path::new(&kept.dir))
+        {
+            eprintln!("[tyba] agente do Orbit {id}: hooks não religaram ({e})");
+        }
+        runs.adopt_kept_agent(&kept, &id.to_string());
+    }
+}
+
 /// `async` de propósito: comando síncrono roda na **main thread**, e este aqui
 /// espera o boot terminar. O splash do front desiste em 4 s, então a janela fica
 /// clicável enquanto a thread de boot ainda pode estar carregando — um ⌘T nessa
@@ -10882,13 +10954,16 @@ fn run_boot(
     span.end();
 
     // D4: o que seguiu vivo no daemon com o app fechado, das sessões que o
-    // banco conhece. O que o daemon segura sem sessão aqui fica para o D6.
+    // banco conhece. D5 fatia 3: o do Orbit (nunca no banco) volta ao nó pelo
+    // run, ou morre. O resto que o daemon segura sem sessão fica para o D6.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let alive: Vec<daemon::protocol::PtyInfo> = pty_pool
+    let (alive, orbit_alive): (Vec<daemon::protocol::PtyInfo>, Vec<_>) = pty_pool
         .daemon_alive()
         .into_iter()
-        .filter(|info| sessions.get(info.id).is_some())
-        .collect();
+        .filter(|info| {
+            sessions.get(info.id).is_some() || info.sweep != daemon::protocol::Sweep::Never
+        })
+        .partition(|info| sessions.get(info.id).is_some());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let alive_ids: std::collections::HashSet<SessionId> = alive.iter().map(|i| i.id).collect();
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -10940,6 +11015,8 @@ fn run_boot(
     // acabaram com o app fechado, e antes dele o finalizador os descartaria.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     reattach_alive(&app, &store, &sessions, &pty_pool, &alive);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    reattach_orbit(&app, &sessions, &pty_pool, &orbit_alive);
 
     // Abrir o portão antes de avisar: quem for reconsultar por causa do evento
     // precisa achar `ready: true`, não uma corrida.
@@ -11190,8 +11267,8 @@ fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPro
                 .is_some_and(|runs| runs.is_process_session(&id.to_string())),
         };
         if quit::is_busy(&snapshot) {
-            // Sessão do Orbit no daemon conta como encerrada: o ⌘Q a mata
-            // (provisório até a D5 fatia 3, ver `PtyPool::survives_quit`).
+            // O nó Terminal/Processo do Orbit conta como encerrado: o ⌘Q o
+            // mata (ver `PtyPool::survives_quit`). O agente do Orbit continua.
             remote.push(state.pty_pool.survives_quit(id));
         }
     }
@@ -12069,15 +12146,16 @@ pub fn run() {
             }
             if matches!(event, tauri::RunEvent::Exit) {
                 // Antes do `kill_all`: o run fecha como "o TYBA fechou", e a
-                // saída dos processos mortos aqui não vira "falhou".
+                // saída dos processos mortos aqui não vira "falhou". O agente
+                // que segue no daemon fica no nó, para o boot religá-lo.
                 if let Some(runs) = app_handle.try_state::<orbit::run::SharedRuns>() {
                     runs.close_for_quit();
                 }
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     // D4: com a chave, o que mora no daemon só desliga — o
-                    // processo segue lá e o próximo boot o religa. A sessão
-                    // do Orbit não: fica para o `kill_all` (provisório até a
-                    // D5 fatia 3, ver `PtyPool::survives_quit`).
+                    // processo segue lá e o próximo boot o religa (o agente
+                    // do Orbit também, D5). O nó Terminal/Processo do Orbit
+                    // morre aqui (ver `PtyPool::survives_quit`).
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if daemon::client::enabled() {
                         state

@@ -1012,6 +1012,53 @@ impl SessionManager {
         ))
     }
 
+    /// D5 fatia 3: o agente de um nó do Orbit que seguiu vivo no daemon volta
+    /// no mesmo id. Não está no banco (sessão do Orbit nunca vai): tipo,
+    /// título e pasta vêm do run. Efêmera antes do `reattach`, para o replay
+    /// do anel não gravar histórico, bloco nem checkpoint (princípio 10).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reattach_orbit_session(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        info: &crate::daemon::protocol::PtyInfo,
+        kind: SessionKind,
+        title: String,
+        cwd: PathBuf,
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
+        let id = info.id;
+        pty_pool.set_ephemeral(id);
+        if let Err(e) = pty_pool.reattach(
+            app.clone(),
+            info,
+            &kind,
+            None,
+            Box::new(move || on_exit(id)),
+        ) {
+            crate::blocks::LIVE.close(&id.to_string());
+            crate::history::LIVE.close(&id.to_string());
+            return Err(e);
+        }
+        if let Some(token) = &info.meta {
+            self.restore_pane_token(id, &token.0);
+        }
+        let repo_root = crate::repo::toplevel(&cwd).map(|r| crate::repo::canonicalize_or(&r));
+        Ok(self.register_spawned(
+            &app,
+            id,
+            kind,
+            title,
+            repo_root,
+            None,
+            Some(cwd),
+            SessionOwner::Orbit,
+            ConnectionState::Live,
+            None,
+        ))
+    }
+
     /// Ambiente comum a todo spawn. Devolve o cwd que a sessão vai exibir.
     fn prepare_env(&self, cmd: &mut CommandBuilder, id: SessionId) -> Option<PathBuf> {
         cmd.env("TERM", "xterm-256color");

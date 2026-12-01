@@ -544,7 +544,7 @@ impl DaemonClient {
 
     /// Mata o grupo inteiro pelo daemon (princípio 9). É o daemon que sabe se
     /// o processo já foi colhido: o app nunca sinaliza o pid sozinho.
-    fn kill(&self, id: Uuid) -> Result<(), String> {
+    pub(crate) fn kill(&self, id: Uuid) -> Result<(), String> {
         self.request(
             |seq| Request::Kill { seq, id },
             Vec::new(),

@@ -139,7 +139,13 @@ impl Run {
     /// cada nó morreu junto (`kill_all` no quit). Rodando vira `stopped` com
     /// [`APP_CLOSED`], esperando vira `skipped`, e nenhuma sessão fica — a
     /// que estava aqui não existe mais. A versão sobe para a gravação valer.
-    fn close_interrupted(&mut self, now: u64) {
+    ///
+    /// Menos o agente cuja sessão `keep` diz que segue viva no daemon (D5
+    /// fatia 3): o nó fica pronto, sem motivo de parada, e com a sessão, que
+    /// o boot religa a ele — como o agente vivo depois do turno num run já
+    /// fechado.
+    fn close_interrupted(&mut self, now: u64, keep: impl Fn(&str) -> bool) {
+        let kept = |n: &NodeRun| n.resume.is_some() && n.session_id.as_deref().is_some_and(&keep);
         // Assentado: o trabalho já tinha acabado, só as sessões seguiam
         // abertas — fecha concluído, com o relógio onde parou.
         if self.settled {
@@ -149,7 +155,9 @@ impl Run {
                     n.status = NodeStatus::Done;
                     n.finished_at = Some(at);
                 }
-                n.session_id = None;
+                if !kept(n) {
+                    n.session_id = None;
+                }
                 n.orchestrating = false;
                 n.hosted_agent = None;
             }
@@ -159,21 +167,39 @@ impl Run {
             self.version += 1;
             return;
         }
+        let mut cut = false;
+        let mut any_kept = false;
         for n in self.nodes.values_mut() {
+            let keep_session = kept(n);
+            any_kept |= keep_session;
             match n.status {
+                NodeStatus::Running if keep_session => {
+                    n.status = NodeStatus::Done;
+                    n.finished_at = Some(now);
+                }
                 NodeStatus::Running => {
                     n.status = NodeStatus::Stopped;
                     n.finished_at = Some(now);
                     n.reason = Some(APP_CLOSED.into());
+                    cut = true;
                 }
-                NodeStatus::Waiting => n.status = NodeStatus::Skipped,
+                NodeStatus::Waiting => {
+                    n.status = NodeStatus::Skipped;
+                    cut = true;
+                }
                 _ => {}
             }
-            n.session_id = None;
+            if !keep_session {
+                n.session_id = None;
+            }
             n.orchestrating = false;
             n.hosted_agent = None;
         }
-        self.status = RunStatus::Stopped;
+        self.status = if any_kept && !cut {
+            closed_status(&self.nodes)
+        } else {
+            RunStatus::Stopped
+        };
         self.finished_at = Some(now);
         self.version += 1;
     }
@@ -1821,6 +1847,11 @@ pub trait RunHost: Send + Sync + 'static {
     fn resolve_service(&self, source: &ServiceSource) -> Result<ServiceReady, String>;
     /// A sessão ainda roda (não saiu nem foi morta).
     fn alive(&self, session_id: &str) -> bool;
+    /// A sessão segue viva no daemon depois do ⌘Q (D5 fatia 3): o agente
+    /// volta ao nó no boot, então o run a guarda e o "Retomar" não a lista.
+    fn survives_quit(&self, _session_id: &str) -> bool {
+        false
+    }
     /// O id da conversa nativa que o agente da sessão reportou (hook), se já
     /// reportou: é o que o "Retomar" passa ao CLI.
     fn conversation(&self, _session_id: &str) -> Option<String> {
@@ -1925,6 +1956,19 @@ pub struct Runs<H: RunHost> {
     /// Um "Retomar" por vez: dois cliques não abrem dois runs do grafo.
     resuming: Mutex<()>,
     me: Weak<Runs<H>>,
+}
+
+/// O agente de um nó que o app deixou vivo no daemon ao fechar (D5 fatia
+/// 3): o que o boot precisa para religá-lo ao nó ([`Runs::kept_agent`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptAgent {
+    pub run_id: String,
+    pub graph_id: String,
+    pub node_id: String,
+    pub attempt: u32,
+    pub title: String,
+    pub runner: Runner,
+    pub dir: String,
 }
 
 /// Um agente hospedado num shell de Terminal, do ponto de vista do poll de
@@ -2057,7 +2101,9 @@ fn close_interrupted_runs(store: &Store) -> Option<Vec<Interrupted>> {
             |_| true,
             |_| None,
         ));
-        run.close_interrupted(t);
+        // O app caiu: nada passou pelo ⌘Q, e o PTY que ficou no daemon
+        // morre no boot sem dono (D5 fatia 3).
+        run.close_interrupted(t, |_| false);
         if let Err(e) = store.save_orbit_run(&run) {
             eprintln!("[orbit] fechar execução {}: {e}", run.id);
         }
@@ -2625,6 +2671,8 @@ impl<H: RunHost> Runs<H> {
     ///
     /// Antes, os agentes vivos (de run aberto ou já fechado) entram na lista
     /// do "Retomar" ([`super::resume`]): as sessões ainda estão na memória.
+    /// O agente que segue vivo no daemon ([`RunHost::survives_quit`]) não:
+    /// o nó fica com a sessão e o boot o religa ([`Runs::kept_agent`]).
     pub fn close_for_quit(&self) {
         let t = now();
         let (closed, mut open): (Vec<Run>, Vec<Run>) = {
@@ -2636,7 +2684,7 @@ impl<H: RunHost> Runs<H> {
                     stopped.insert(id);
                     let open = a.sched.snapshot();
                     let mut run = open.clone();
-                    run.close_interrupted(t);
+                    run.close_interrupted(t, |s| self.host.survives_quit(s));
                     (run, open)
                 })
                 .unzip()
@@ -2660,7 +2708,9 @@ impl<H: RunHost> Runs<H> {
                 run,
                 graph.as_ref(),
                 t,
-                |s| self.host.alive(s),
+                // O que segue vivo no daemon volta sozinho ao nó: "Retomar"
+                // subiria um segundo agente na mesma conversa.
+                |s| self.host.alive(s) && !self.host.survives_quit(s),
                 |s| self.host.conversation(s),
             ));
         }
@@ -2705,6 +2755,73 @@ impl<H: RunHost> Runs<H> {
             super::resume::save(&self.store, &list);
             self.host.emit_interrupted(&list);
         }
+    }
+
+    /// Boot (D5 fatia 3): o nó de agente que ficou com a sessão `session_id`
+    /// quando o app fechou com ela viva no daemon. Só run fechado, nó de
+    /// agente pronto com o `resume` gravado, e o nó ainda no grafo salvo (ou
+    /// criado no run e não descartado): grafo apagado, run podado ou nó
+    /// tirado dão `None`, e quem chama mata o PTY.
+    pub fn kept_agent(&self, session_id: &str) -> Option<KeptAgent> {
+        let graphs = self.store.list_orbit_graphs().ok()?;
+        for graph in graphs {
+            let runs = self
+                .store
+                .list_orbit_runs(&graph.id, KEEP_RUNS)
+                .unwrap_or_default();
+            for run in runs.iter().filter(|r| r.status != RunStatus::Running) {
+                let Some((node_id, n)) = run
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.session_id.as_deref() == Some(session_id))
+                else {
+                    continue;
+                };
+                let resume = n.resume.as_ref()?;
+                if n.status != NodeStatus::Done {
+                    return None;
+                }
+                let title = graph
+                    .nodes
+                    .iter()
+                    .find(|g| &g.id == node_id && matches!(g.kind, NodeKind::Agent { .. }))
+                    .map(|g| g.title.clone())
+                    .or_else(|| {
+                        run.created
+                            .iter()
+                            .find(|c| &c.node.id == node_id && !c.discarded)
+                            .map(|c| c.node.title.clone())
+                    })?;
+                return Some(KeptAgent {
+                    run_id: run.id.clone(),
+                    graph_id: graph.id.clone(),
+                    node_id: node_id.clone(),
+                    attempt: n.attempt,
+                    title,
+                    runner: resume.runner,
+                    dir: resume.dir.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    /// O agente de `kept` voltou ligado ao PTY vivo no daemon, na sessão
+    /// `session_id`: entra nas sessões vivas do run (terminal no nó, ■ Parar)
+    /// e o retrato sai de novo.
+    pub fn adopt_kept_agent(&self, kept: &KeptAgent, session_id: &str) {
+        self.register_agent(&kept.run_id, &kept.graph_id, session_id.to_string());
+        if let Some(run) = self.stored_closed(&kept.run_id) {
+            self.host.emit(&Run {
+                live_agents: self.live_agents(&run.id),
+                ..run
+            });
+        }
+    }
+
+    /// A sessão religada de `kept` saiu: o retrato sai sem ela.
+    pub fn kept_agent_exited(&self, kept: &KeptAgent) {
+        self.agent_exited(&kept.run_id, &kept.node_id, false, kept.attempt);
     }
 
     /// "Dispensar": o aviso some e nada retoma.
@@ -7015,6 +7132,17 @@ impl RunHost for TauriHost {
         })
     }
 
+    fn survives_quit(&self, session_id: &str) -> bool {
+        use tauri::Manager;
+        let Ok(id) = session_id.parse() else {
+            return false;
+        };
+        self.app
+            .state::<crate::AppState>()
+            .pty_pool
+            .survives_quit(id)
+    }
+
     fn conversation(&self, session_id: &str) -> Option<String> {
         use tauri::Manager;
         let id = session_id.parse().ok()?;
@@ -7517,6 +7645,8 @@ mod tests {
         shells: Mutex<Vec<ShellLaunch>>,
         /// A conversa nativa que cada sessão de agente "reportou".
         conversations: Mutex<HashMap<String, String>>,
+        /// Sessões que seguem vivas no daemon depois do ⌘Q (D5 fatia 3).
+        survive: Mutex<Vec<String>>,
     }
 
     impl PtyHost {
@@ -7669,6 +7799,10 @@ mod tests {
             self.conversations.lock().get(session_id).cloned()
         }
 
+        fn survives_quit(&self, session_id: &str) -> bool {
+            self.survive.lock().iter().any(|s| s == session_id)
+        }
+
         fn session_ports(&self, _session_id: &str) -> Vec<u16> {
             self.ports.lock().clone()
         }
@@ -7772,6 +7906,7 @@ mod tests {
             browser: Mutex::new(Vec::new()),
             shells: Mutex::new(Vec::new()),
             conversations: Mutex::new(HashMap::new()),
+            survive: Mutex::new(Vec::new()),
         });
         (Runs::new(Arc::clone(&host), store, Some(root)), host, app)
     }
@@ -9199,7 +9334,7 @@ mod tests {
         assert!(!r.nodes["a"].orchestrating);
         assert!(!r.settled);
 
-        booted.close_interrupted(9_000);
+        booted.close_interrupted(9_000, |_| false);
         assert_eq!(booted.status, RunStatus::Done);
         assert_eq!(booted.finished_at, Some(5_000));
         assert_eq!(booted.nodes["a"].status, NodeStatus::Done);
@@ -10461,6 +10596,83 @@ mod tests {
         let reopened = pty_runs_on(dir.join("runs"), Arc::clone(store));
         assert!(reopened.1.agents.lock().is_empty(), "nada retoma sozinho");
         (reopened, g, work, run.id)
+    }
+
+    /// D5 fatia 3: com o daemon, o agente `a` segue vivo depois do ⌘Q. O nó
+    /// dele fica pronto e com a sessão (sem "o TYBA fechou"), fora do
+    /// "Retomar"; o reaberto o acha pela sessão e o põe nas sessões vivas do
+    /// run. O `b`, que morreu, vai para o "Retomar" como antes. Grafo
+    /// apagado: ninguém o reclama, e o boot mata o PTY.
+    #[test]
+    fn quit_keeps_the_agent_alive_in_the_daemon_on_its_node_and_out_of_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let work = dir.path().join("projeto");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut g = graph(vec![agent("a", "Faça."), agent("b", "Revise.")], vec![]);
+        g.dir = work.to_string_lossy().into_owned();
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let (runs, host, _app) = pty_runs_on(dir.path().join("runs"), Arc::clone(&store));
+        let run = runs.start_now(g.clone(), vec![]).unwrap();
+        wait_orchestrating(&runs, &run.id, "a");
+        let r = wait_orchestrating(&runs, &run.id, "b");
+        let sa = r.nodes["a"].session_id.clone().unwrap();
+        let sb = r.nodes["b"].session_id.clone().unwrap();
+        for (s, conv) in [(&sa, CONV_A), (&sb, CONV_B)] {
+            host.conversations.lock().insert(s.clone(), conv.into());
+        }
+        host.set_state("a", PeerState::Working);
+        host.set_state("b", PeerState::Working);
+        host.survive.lock().push(sa.clone());
+
+        runs.close_for_quit();
+
+        let list = runs.interrupted();
+        assert_eq!(
+            list.iter().map(|i| i.node_id.as_str()).collect::<Vec<_>>(),
+            vec!["b"],
+            "o agente vivo no daemon não entra no Retomar"
+        );
+        let closed = store.get_orbit_run(&run.id).unwrap().unwrap();
+        assert_eq!(closed.nodes["a"].status, NodeStatus::Done);
+        assert_eq!(closed.nodes["a"].session_id.as_deref(), Some(sa.as_str()));
+        assert!(
+            closed.nodes["a"].reason.is_none(),
+            "{:?}",
+            closed.nodes["a"]
+        );
+        assert_eq!(closed.nodes["b"].status, NodeStatus::Stopped);
+        assert_eq!(closed.nodes["b"].reason.as_deref(), Some(APP_CLOSED));
+        assert_eq!(closed.nodes["b"].session_id, None);
+        drop(runs);
+
+        let (reopened, again, _app) = pty_runs_on(dir.path().join("runs"), Arc::clone(&store));
+        assert!(again.agents.lock().is_empty(), "nada sobe de novo");
+        assert_eq!(reopened.interrupted().len(), 1);
+        assert_eq!(reopened.kept_agent(&sb), None);
+        let kept = reopened.kept_agent(&sa).expect("o nó reclama a sessão");
+        assert_eq!(kept.run_id, run.id);
+        assert_eq!(kept.node_id, "a");
+        assert_eq!(kept.title, "a");
+        assert_eq!(kept.dir, g.dir);
+        reopened.adopt_kept_agent(&kept, &sa);
+        assert_eq!(reopened.get(&run.id).unwrap().live_agents, vec![sa.clone()]);
+        let emitted = again.runs.lock().last().cloned().expect("retrato novo");
+        assert_eq!(emitted.live_agents, vec![sa.clone()]);
+        // O próximo ⌘Q com ele ainda vivo no daemon: segue fora do Retomar.
+        again.survive.lock().push(sa.clone());
+        reopened.close_for_quit();
+        assert_eq!(
+            reopened
+                .interrupted()
+                .iter()
+                .map(|i| i.node_id.as_str())
+                .collect::<Vec<_>>(),
+            Vec::<&str>::new()
+        );
+
+        store.delete_orbit_graph(&g.id).unwrap();
+        assert_eq!(reopened.kept_agent(&sa), None, "grafo apagado: sem dono");
     }
 
     /// O caminho inteiro: o "Retomar" sobe o CLI na conversa, na mesma pasta

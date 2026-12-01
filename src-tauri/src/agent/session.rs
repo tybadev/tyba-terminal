@@ -2464,8 +2464,8 @@ fn hosted_socket_to_rebind(
 /// volta. Shell da grade: o do `claude` hospedado nele, se houver
 /// ([`rebind_hosted_agent`]). Agente da grade (novo, review, conflito,
 /// retomado — todos pelo [`spawn_prepared`]): o dela, sempre
-/// ([`rebind_grid_agent`]). Do Orbit (efêmeras incluídas): nada — não nasce
-/// no daemon.
+/// ([`rebind_grid_agent`]). Do Orbit: nada aqui — o agente de nó religa
+/// por [`rebind_orbit_agent`], e o nó Terminal/Processo morre no ⌘Q.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookRebind {
@@ -2526,13 +2526,42 @@ fn rebind_grid_agent(ctx: &AgentSessionCtx, session: &Session) -> Result<(), Str
         .worktree
         .as_ref()
         .ok_or("sessão de agente sem pasta")?;
-    let free = runs_free(runner);
-    let id = session.id;
-    let socket_path = runtime_dir(id)?.join(HOOK_SOCKET_FILE);
     let root = session
         .repo_root
         .clone()
         .unwrap_or_else(|| worktree.path.clone());
+    rebind_agent_socket(ctx, session.id, runner, &worktree.path, root)
+}
+
+/// D5 fatia 3: o agente de um nó do Orbit religado ao daemon no boot volta a
+/// ouvir os hooks no mesmo caminho, como o [`spawn_free_agent`] os ligou —
+/// status, turno e Inbox. As ferramentas do Orbit não voltam: o run dele já
+/// fechou.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn rebind_orbit_agent(
+    ctx: &AgentSessionCtx,
+    id: SessionId,
+    runner: &AgentRunnerKind,
+    cwd: &Path,
+) -> Result<(), String> {
+    // A mesma raiz que o `build_free_command` deu ao subir.
+    let worktree_root = crate::repo::toplevel(cwd)
+        .map(|top| crate::repo::canonicalize_or(&top))
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let root = main_repo_root(&worktree_root);
+    rebind_agent_socket(ctx, id, runner, &worktree_root, root)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rebind_agent_socket(
+    ctx: &AgentSessionCtx,
+    id: SessionId,
+    runner: &AgentRunnerKind,
+    worktree_root: &Path,
+    root: PathBuf,
+) -> Result<(), String> {
+    let free = runs_free(runner);
+    let socket_path = runtime_dir(id)?.join(HOOK_SOCKET_FILE);
     // O `HOME` do agente: o do env com que ele subiu (login shell no livre).
     let env: HashMap<String, String> = if free {
         crate::shell_path::login_shell_vars().unwrap_or_else(|| std::env::vars().collect())
@@ -2549,8 +2578,8 @@ fn rebind_grid_agent(ctx: &AgentSessionCtx, session: &Session) -> Result<(), Str
         subagents: ctx.subagents.clone(),
         session_id: id,
         runner_kind: runner.clone(),
-        worktree_root: worktree.path.clone(),
-        repo_root: crate::worktree::main_repo_of(&worktree.path)
+        worktree_root: worktree_root.to_path_buf(),
+        repo_root: crate::worktree::main_repo_of(worktree_root)
             .map(|r| crate::repo::canonicalize_or(&r))
             .unwrap_or(root),
         agent_home: agent_home(&env),
