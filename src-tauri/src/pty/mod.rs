@@ -5394,6 +5394,31 @@ mod daemon_pool_tests {
         assert!(table(&daemon).is_empty(), "sem PTY: o daemon pode sair");
     }
 
+    /// D6: o "Encerrar todas as sessões" também tira da tabela do daemon a
+    /// aba da grade que já tinha saído com o app aberto (o kill dela vai ao
+    /// daemon, que esquece a entrada), além de matar a viva.
+    #[test]
+    fn terminate_all_also_clears_the_grid_tab_that_already_exited() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let app = tauri::test::mock_app();
+        let (_, exit_seen) = grid_shell(&pool, &app, "exit 0");
+        let (_, alive_exit) = grid_shell(&pool, &app, "sleep 300");
+        exit_seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a aba saiu");
+        assert_eq!(table(&daemon).len(), 2);
+
+        pool.terminate_all();
+
+        alive_exit
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a viva morreu");
+        assert!(table(&daemon).is_empty(), "sem PTY: o daemon pode sair");
+        assert_eq!(pool.ptys.lock().len(), 2, "as abas ficam");
+    }
+
     /// D6 (gate do #488): o shell da grade que sai com o app fechado fica na
     /// tabela como `exited`; o boot não o religa (aba morta) e o tira de lá.
     #[test]
