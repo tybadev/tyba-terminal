@@ -1296,6 +1296,8 @@ fn cli_run(
 struct EndingAll(parking_lot::Mutex<std::collections::HashSet<SessionId>>);
 
 impl EndingAll {
+    // Quem marca é o "Encerrar todas", que só existe com o daemon (macOS e Linux).
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     fn mark(&self, ids: impl IntoIterator<Item = SessionId>) {
         self.0.lock().extend(ids);
     }
