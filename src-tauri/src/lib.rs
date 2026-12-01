@@ -23,6 +23,7 @@ pub mod notifications;
 pub mod orbit;
 pub mod profile;
 pub mod pty;
+pub mod quit;
 pub mod repo;
 pub mod repo_config;
 pub mod rich_input;
@@ -11068,6 +11069,77 @@ fn spawn_boot(
         .expect("failed to spawn boot thread");
 }
 
+/// Um diálogo de saída por vez: ⌘Q de novo com ele aberto não empilha outro.
+#[cfg(target_os = "macos")]
+static QUIT_ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// ⌘Q pelo menu (ver [`quit`]): pergunta só com agente ou comando rodando.
+/// "Sair" chama `app.exit(0)`, que segue o caminho de sempre até o
+/// `RunEvent::Exit` (detach do daemon + `kill_all`) e não passa por aqui de
+/// novo. Quit do Dock e logout/reinício do sistema vêm pelo `terminate:` do
+/// AppKit, não por este item, e saem sem perguntar.
+#[cfg(target_os = "macos")]
+fn ask_quit(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    let Some(state) = app.try_state::<AppState>() else {
+        app.exit(0);
+        return;
+    };
+    let daemon = daemon::client::enabled();
+    let (mut kept, mut killed) = (0, 0);
+    for session in state.sessions.list() {
+        let id = session.id;
+        if !state.pty_pool.is_alive(id) {
+            continue;
+        }
+        let command_in_front = match (
+            state.pty_pool.foreground_group(id),
+            state.pty_pool.leader_pid(id),
+        ) {
+            (Some(front), Some(leader)) => Some(front != leader),
+            _ => None,
+        };
+        let snapshot = quit::Snapshot {
+            kind: &session.kind,
+            status: &session.status,
+            observed: session.observed.as_ref().and_then(|o| o.state),
+            agent_in_front: agent_in_front(&state, id, &session.kind),
+            command_in_front,
+        };
+        if quit::is_busy(&snapshot) {
+            if daemon && state.pty_pool.is_remote(id) {
+                kept += 1;
+            } else {
+                killed += 1;
+            }
+        }
+    }
+    let Some(prompt) = quit::prompt(kept, killed) else {
+        app.exit(0);
+        return;
+    };
+    if QUIT_ASKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    app.dialog()
+        .message(prompt.message)
+        .title(prompt.title)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Sair".into(),
+            "Cancelar".into(),
+        ))
+        .show(move |quit| {
+            QUIT_ASKING.store(false, Ordering::SeqCst);
+            if quit {
+                handle.exit(0);
+            }
+        });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -11078,6 +11150,11 @@ pub fn run() {
         // clique em "Nova aba" abriria uma aba em cada janela aberta.
         .on_menu_event(|app, event| {
             let action = event.id().0.clone();
+            #[cfg(target_os = "macos")]
+            if action == quit::QUIT_MENU_ID {
+                ask_quit(app);
+                return;
+            }
             let focused = app
                 .webview_windows()
                 .into_values()

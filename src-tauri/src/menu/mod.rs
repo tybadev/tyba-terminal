@@ -104,8 +104,9 @@ pub fn install(_app: &tauri::AppHandle, _spec: &MenuSpec) -> Result<(), String> 
 ///
 /// Sem ele, um front que quebrasse antes de montar o menu deixaria o app sem
 /// barra nenhuma no macOS — sem ⌘Q e sem os itens de clipboard, dos quais o
-/// webview depende. Só itens `predefined`: o rótulo vem localizado do sistema,
-/// então este menu não precisa saber o idioma escolhido pelo usuário.
+/// webview depende. Só itens `predefined` (o rótulo vem localizado do sistema,
+/// então este menu não precisa saber o idioma escolhido pelo usuário), menos o
+/// Encerrar — ver [`quit_item`].
 #[cfg(target_os = "macos")]
 pub fn install_fallback(app: &tauri::AppHandle) -> Result<(), String> {
     use tauri::menu::{MenuBuilder, SubmenuBuilder};
@@ -118,10 +119,13 @@ pub fn install_fallback(app: &tauri::AppHandle) -> Result<(), String> {
         .hide()
         .hide_others()
         .show_all()
-        .separator()
-        .quit()
-        .build()
-        .map_err(|e| e.to_string())?;
+        .separator();
+    let app_menu = match quit_item(app, None) {
+        Some(quit) => app_menu.item(&quit),
+        None => app_menu.quit(),
+    }
+    .build()
+    .map_err(|e| e.to_string())?;
     let edit = SubmenuBuilder::new(app, "Edit")
         .undo()
         .redo()
@@ -173,6 +177,11 @@ fn build_items(
                     built.push(Box::new(sep));
                 }
             }
+            ItemSpec::Predefined { name, label } if name == "quit" => {
+                if let Some(entry) = quit_item(app, label.as_deref()) {
+                    built.push(Box::new(entry));
+                }
+            }
             ItemSpec::Predefined { name, label } => {
                 if let Some(predefined) = predefined(app, name, label.as_deref()) {
                     built.push(Box::new(predefined));
@@ -201,6 +210,24 @@ fn build_items(
         }
     }
     built
+}
+
+/// "Encerrar" como item nosso, não o `PredefinedMenuItem::quit`: o
+/// predefinido chama `terminate:` direto, que no tao vira `RunEvent::Exit` sem
+/// passar por `ExitRequested` — não haveria onde perguntar. O clique cai no
+/// `ask_quit` (ver [`crate::quit`]).
+#[cfg(target_os = "macos")]
+fn quit_item(
+    app: &tauri::AppHandle,
+    label: Option<&str>,
+) -> Option<tauri::menu::MenuItem<tauri::Wry>> {
+    let label = label
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Encerrar o {}", crate::profile::product_name(app.config())));
+    tauri::menu::MenuItemBuilder::with_id(crate::quit::QUIT_MENU_ID, label)
+        .accelerator("CmdOrCtrl+Q")
+        .build(app)
+        .ok()
 }
 
 #[cfg(target_os = "macos")]
