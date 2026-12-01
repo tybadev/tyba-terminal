@@ -5068,7 +5068,7 @@ async fn attach_session(
     window: tauri::Window,
     state: State<'_, AppState>,
     id: SessionId,
-) -> Result<(), String> {
+) -> Result<pty::PtyGrid, String> {
     state
         .pty_pool
         .attach(&app, window.label(), id)

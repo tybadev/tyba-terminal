@@ -87,8 +87,11 @@ const REPO_API = SESSIONS.find((x) => x.id === ID.api)?.repo_root ?? "~/projetos
 
 const b64 = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
 
-/** O PTY "manda" a tela do agente logo depois que o terminal se liga. */
-function attach(id: unknown): null {
+/**
+ * O PTY "manda" a tela do agente logo depois que o terminal se liga. A grade
+ * devolvida é a de fábrica do xterm: a prévia não tem core para ditar outra.
+ */
+function attach(id: unknown): { cols: number; rows: number } {
   const text = SCREENS[String(id)];
   if (text) setTimeout(() => void emit(`pty://output/${String(id)}`, { data: b64(text) }), 50);
   const running = RUNNING[String(id)];
@@ -105,7 +108,7 @@ function attach(id: unknown): null {
       300,
     );
   }
-  return null;
+  return { cols: 80, rows: 24 };
 }
 
 // O shell do Terminal do Orbit (quadro Orbit) também é shell.

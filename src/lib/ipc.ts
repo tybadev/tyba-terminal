@@ -1217,7 +1217,7 @@ export const writeToSession = (id: SessionId, data: string) =>
   invoke<void>("write_to_session", { id, data: encodeBase64(data) });
 
 export const attachSession = (id: SessionId) =>
-  invoke<void>("attach_session", { id });
+  invoke<{ cols: number; rows: number }>("attach_session", { id });
 
 export const detachSession = (id: SessionId) =>
   invoke<void>("detach_session", { id });
