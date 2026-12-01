@@ -11262,6 +11262,8 @@ fn spawn_boot(
 /// não é deste app oferecer ([`daemon::previous::held_ids`]: ligada a outra
 /// instância, de daemon mais novo, ou "não sei") como a ligada a outro app:
 /// nada religa, fecha nem vai ao "Retomar".
+// Só o boot com daemon (macOS e Linux) a chama; o teste do Orbit roda em todo SO.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) fn orbit_boot_alive(
     mut alive: std::collections::HashMap<String, bool>,
     held: &std::collections::HashSet<String>,

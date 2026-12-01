@@ -243,6 +243,7 @@ pub(crate) fn exe_and_first_arg(pid: u32) -> Option<(std::path::PathBuf, Option<
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(dead_code)] // quem chama é o daemon, que só existe no macOS e no Linux
 pub(crate) fn exe_and_first_arg(_pid: u32) -> Option<(std::path::PathBuf, Option<String>)> {
     None
 }
