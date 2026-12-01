@@ -1202,3 +1202,124 @@ fn a_spawn_without_meta_reads_as_none() {
     let request: Request = serde_json::from_slice(header).unwrap();
     assert!(matches!(request, Request::Spawn { meta: None, .. }));
 }
+
+// ============================== ciclo de vida (D6) ==============================
+
+/// O daemon de verdade (`serve_until_idle`) numa thread; o `JoinHandle`
+/// termina quando ele sai.
+fn start_idle_exiting(dir: &Dir, grace: Duration) -> std::thread::JoinHandle<i32> {
+    let socket = dir.socket();
+    let handle = std::thread::spawn(move || super::serve_until_idle(&socket, grace));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe(&dir.socket()) != Probe::Serving {
+        assert!(Instant::now() < deadline, "o daemon não publicou");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    handle
+}
+
+fn exits_within(handle: &std::thread::JoinHandle<i32>, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Só o `hello` respondido prova que é o daemon novo que serve.
+fn hello_ok(socket: &Path) -> bool {
+    let Ok(mut out) = UnixStream::connect(socket) else {
+        return false;
+    };
+    let _ = out.set_read_timeout(Some(Duration::from_millis(200)));
+    let Ok(read) = out.try_clone() else {
+        return false;
+    };
+    let hello = Frame::new(Request::Hello {
+        v: PROTOCOL_VERSION,
+    });
+    if write_frame(&mut out, &hello).is_err() {
+        return false;
+    }
+    matches!(
+        read_frame::<Reply>(&mut BufReader::new(read)),
+        Ok(Some(Frame {
+            header: Reply::HelloOk { .. },
+            ..
+        }))
+    )
+}
+
+#[test]
+fn without_ptys_and_clients_the_daemon_exits_and_frees_the_lock() {
+    let dir = Dir::new();
+    let handle = start_idle_exiting(&dir, Duration::from_millis(200));
+    assert!(exits_within(&handle, Duration::from_secs(5)), "não saiu");
+    assert_eq!(handle.join().unwrap(), 0);
+    // A trava e o socket ficaram livres: o próximo daemon publica no ato.
+    assert_eq!(probe(&dir.socket()), Probe::Dead);
+    let _next = publish(&dir.socket()).expect("o próximo daemon publica");
+}
+
+#[test]
+fn a_connected_client_keeps_the_daemon_alive() {
+    let dir = Dir::new();
+    let handle = start_idle_exiting(&dir, Duration::from_millis(200));
+    let client = Client::connect(&dir.socket());
+    assert!(
+        !exits_within(&handle, Duration::from_millis(800)),
+        "saiu com um app ligado"
+    );
+    drop(client);
+    assert!(exits_within(&handle, Duration::from_secs(5)), "não saiu");
+}
+
+#[test]
+fn a_live_pty_keeps_the_daemon_alive_after_the_app_leaves() {
+    let dir = Dir::new();
+    let handle = start_idle_exiting(&dir, Duration::from_millis(200));
+    let mut client = Client::connect(&dir.socket());
+    let id = Uuid::new_v4();
+    client.spawn(id, &["/bin/sh", "-c", "sleep 30"], &[PATH]);
+    drop(client);
+    assert!(
+        !exits_within(&handle, Duration::from_millis(800)),
+        "saiu com um PTY vivo"
+    );
+    let mut client = Client::connect(&dir.socket());
+    let seq = client.seq();
+    client.send(Request::Kill { seq, id }, vec![]);
+    assert!(matches!(client.next(), Reply::Ok { .. }));
+    drop(client);
+    assert!(exits_within(&handle, Duration::from_secs(5)), "não saiu");
+}
+
+#[test]
+fn a_new_daemon_waits_for_the_one_leaving_instead_of_giving_up() {
+    let dir = Dir::new();
+    // Um "daemon" que segura a trava e larga logo depois, como o que sai por
+    // ociosidade: o que sobe nesse meio tempo espera e publica.
+    let leaving = publish(&dir.socket()).unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(leaving);
+    });
+    let handle = std::thread::spawn({
+        let socket = dir.socket();
+        move || super::serve_until_idle(&socket, Duration::from_millis(500))
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut served = false;
+    while !handle.is_finished() && Instant::now() < deadline {
+        if hello_ok(&dir.socket()) {
+            served = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(served, "o daemon novo desistiu em vez de esperar a trava");
+    assert!(exits_within(&handle, Duration::from_secs(5)));
+}
