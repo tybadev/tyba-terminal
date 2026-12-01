@@ -1132,6 +1132,11 @@ export const dismissShellResumeOffer = (id: SessionId) =>
 export const previousVersionSessions = () =>
   invoke<SessionId[]>("previous_version_sessions");
 
+/** Abre um shell novo na aba de shell que acabou sem fechar (o "Encerrar
+ * todas as sessões" a deixa mostrando o fim). */
+export const reopenShellTab = (id: SessionId) =>
+  invoke<void>("reopen_shell_tab", { id });
+
 /** Encerra a sessão da aba no daemon antigo e reabre um shell novo nela. */
 export const endPreviousSession = (id: SessionId) =>
   invoke<void>("end_previous_session", { id });

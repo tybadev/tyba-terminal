@@ -325,6 +325,7 @@ const handlers: Record<string, Handler> = {
   set_app_menu: () => null,
   previous_version_sessions: () => [],
   end_previous_session: () => null,
+  reopen_shell_tab: () => null,
   splash_done: () => null,
 
   // Intenções que mudam o que a tela mostra: o core falso aplica e avisa.

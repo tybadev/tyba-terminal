@@ -254,6 +254,7 @@ const resources = {
       menuHide: "Ocultar o Tyba",
       menuHideOthers: "Ocultar os outros",
       menuShowAll: "Mostrar tudo",
+      menuKillAllSessions: "Encerrar todas as sessões…",
       menuQuit: "Encerrar o Tyba",
       menuCloseWindow: "Fechar janela",
       menuUndo: "Desfazer",
@@ -812,6 +813,8 @@ const resources = {
       previousVersionTab:
         "Esta sessão segue rodando numa versão anterior do TYBA e não volta nesta.",
       previousVersionEnd: "Encerrar",
+      shellEndedNotice: "A sessão foi encerrada.",
+      shellReopen: "Abrir shell",
       previousVersionEndFailed:
         "Não deu para encerrar a sessão na versão anterior ({{error}}): ela pode seguir rodando.",
       shellResumeNotice:
@@ -3124,6 +3127,7 @@ const resources = {
       menuHide: "Hide Tyba",
       menuHideOthers: "Hide others",
       menuShowAll: "Show all",
+      menuKillAllSessions: "End all sessions…",
       menuQuit: "Quit Tyba",
       menuCloseWindow: "Close window",
       menuUndo: "Undo",
@@ -3739,6 +3743,8 @@ const resources = {
       previousVersionTab:
         "This session is still running in a previous version of TYBA and does not come back in this one.",
       previousVersionEnd: "End",
+      shellEndedNotice: "The session was ended.",
+      shellReopen: "Open shell",
       previousVersionEndFailed:
         "Could not end the session in the previous version ({{error}}): it may still be running.",
       shellResumeNotice:

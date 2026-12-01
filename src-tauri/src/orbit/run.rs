@@ -3050,6 +3050,19 @@ impl<H: RunHost> Runs<H> {
         self.halt(run_id, false)
     }
 
+    /// "Encerrar todas as sessões" (D6): o ■ Parar de cada run aberto e dos
+    /// agentes vivos de run já fechado. Os runs fecham parados, como no ■ do
+    /// dono — nada vai ao "Retomar": quem mandou parar foi ele.
+    pub fn stop_all(&self) {
+        let mut ids: Vec<String> = self.active.lock().keys().cloned().collect();
+        ids.extend(self.agents.lock().keys().cloned());
+        ids.sort();
+        ids.dedup();
+        for id in ids {
+            let _ = self.halt(&id, false);
+        }
+    }
+
     /// O dono encerrou sessões que seguiam num daemon de versão anterior
     /// (D6, pelo aviso da volta, pela aba ou pelo menu): vale como o ■ —
     /// o agente delas não vai ao "Retomar" no boot seguinte. Tira da marca
@@ -10196,6 +10209,37 @@ mod tests {
         runs.stop_one(&run.id, "p").unwrap();
         runs.stop(&run.id).unwrap();
         assert!(runs.stop_one("nao-existe", "p").is_err());
+    }
+
+    /// "Encerrar todas as sessões" (D6): o run aberto para (parado, não
+    /// "falhou") e o agente vivo do run já fechado morre; nada vai ao
+    /// "Retomar".
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_stops_every_run_and_kills_the_live_agents_without_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let closed = runs
+            .start_now(graph(vec![agent("a", "x")], vec![]), vec![])
+            .unwrap();
+        let closed = wait_finished(&runs, &closed.id);
+        let agent_session = host.spawned.lock()[0].clone();
+        assert_eq!(closed.live_agents, vec![agent_session.clone()]);
+        let open = runs
+            .start_now(graph(vec![process("p", "sleep 30")], vec![]), vec![])
+            .unwrap();
+        let process_session = open.nodes["p"].session_id.clone().unwrap();
+
+        runs.stop_all();
+
+        let open = runs.get(&open.id).unwrap();
+        assert_eq!(open.status, RunStatus::Stopped);
+        assert_eq!(open.nodes["p"].status, NodeStatus::Stopped);
+        assert!(!host.pool.is_alive(process_session.parse().unwrap()));
+        assert!(host.killed.lock().contains(&agent_session));
+        assert!(runs.get(&closed.id).unwrap().live_agents.is_empty());
+        assert!(runs.interrupted().is_empty(), "{:?}", runs.interrupted());
+        assert!(runs.active.lock().is_empty());
     }
 
     /// Run fechado, agente vivo depois do turno: apagar o nó mata a sessão.

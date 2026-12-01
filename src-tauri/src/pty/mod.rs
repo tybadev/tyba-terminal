@@ -2797,6 +2797,52 @@ impl PtyPool {
         }
     }
 
+    /// "Encerrar todas as sessões" (D6): derruba todo processo do pool, menos
+    /// os de `keep` (as sessões SSH: o tmux segue no host), como o
+    /// [`Self::kill_all`] — o grupo inteiro (princípio 9), a sessão POSIX da
+    /// efêmera e, no daemon, a varredura com que cada uma nasceu — mas, como o
+    /// [`Self::terminate`], deixa os handles: cada aba vê a saída e fica como
+    /// terminou. O líder local é colhido como no `terminate` (`child.kill`
+    /// espera ele sair): não fica zumbi. O kill pelo daemon é um pedido no
+    /// socket e sai fora do lock do pool (quem colhe lá é o daemon).
+    pub fn terminate_all(&self, keep: &std::collections::HashSet<PtyId>) {
+        let mut remote = Vec::new();
+        {
+            let mut ptys = self.ptys.lock();
+            for (id, handle) in ptys.iter_mut() {
+                if keep.contains(id) {
+                    continue;
+                }
+                if handle.remote {
+                    remote.push((Arc::clone(&handle.reaped), handle.child.clone_killer()));
+                    continue;
+                }
+                let reaped = Arc::clone(&handle.reaped);
+                let mut reaped = reaped.lock();
+                // Já colhido: o pid pode ser de outro processo (ver `kill_handle`).
+                if *reaped {
+                    continue;
+                }
+                if let Some(sid) = handle.sweep_session {
+                    sweep_if_ours(sid, handle.leader_start, false);
+                }
+                if let Some(pid) = handle.leader_pid {
+                    let _ = kill_process_group(pid);
+                }
+                let _ = handle.child.kill();
+                *reaped = true;
+            }
+        }
+        for (reaped, mut killer) in remote {
+            let mut reaped = reaped.lock();
+            if *reaped {
+                continue;
+            }
+            let _ = killer.kill();
+            *reaped = true;
+        }
+    }
+
     /// Pid do líder da sessão, só se o processo por trás dele ainda é o
     /// original: pid morto ou reusado pelo SO devolve `None`, nunca um pid
     /// que aponta para um processo alheio.
@@ -4810,6 +4856,41 @@ mod tests {
             "pool kept handles after kill_all"
         );
     }
+
+    /// "Encerrar todas as sessões" (D6): a árvore inteira de cada sessão
+    /// morre, como no `kill_all`, mas as abas ficam (o handle segue no pool).
+    #[test]
+    fn terminate_all_takes_every_tree_down_and_keeps_the_tabs() {
+        let pool = super::PtyPool::new();
+        let (first_leader, first_child) = pooled_session(&pool);
+        let (second_leader, second_child) = pooled_session(&pool);
+        let (kept_leader, kept_child) = pooled_session(&pool);
+        let kept = pool
+            .ptys
+            .lock()
+            .iter()
+            .find(|(_, h)| h.leader_pid == Some(kept_leader as u32))
+            .map(|(id, _)| *id)
+            .unwrap();
+
+        pool.terminate_all(&[kept].into());
+
+        // O filho que ignora o SIGHUP é a prova do grupo inteiro; o líder,
+        // colhido como no `terminate`, não fica zumbi (gate do #490).
+        for pid in [first_leader, first_child, second_leader, second_child] {
+            assert!(
+                wait_dead(pid, Duration::from_secs(2)),
+                "a árvore sobreviveu ao terminate_all: {pid}"
+            );
+        }
+        assert_eq!(pool.ptys.lock().len(), 3, "as abas sumiram");
+        assert!(
+            is_alive(kept_leader) && is_alive(kept_child),
+            "a de `keep` (SSH) fica"
+        );
+        pool.kill_all();
+        assert!(wait_dead(kept_child, Duration::from_secs(2)));
+    }
 }
 
 #[cfg(test)]
@@ -5331,6 +5412,31 @@ mod daemon_pool_tests {
         assert_eq!(left, vec![alive], "a que saiu não pode segurar o daemon");
         daemon.client.kill(alive).expect("mata a viva");
         assert!(table(&daemon).is_empty(), "sem PTY: o daemon pode sair");
+    }
+
+    /// D6: o "Encerrar todas as sessões" também tira da tabela do daemon a
+    /// aba da grade que já tinha saído com o app aberto (o kill dela vai ao
+    /// daemon, que esquece a entrada), além de matar a viva.
+    #[test]
+    fn terminate_all_also_clears_the_grid_tab_that_already_exited() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let app = tauri::test::mock_app();
+        let (_, exit_seen) = grid_shell(&pool, &app, "exit 0");
+        let (_, alive_exit) = grid_shell(&pool, &app, "sleep 300");
+        exit_seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a aba saiu");
+        assert_eq!(table(&daemon).len(), 2);
+
+        pool.terminate_all(&std::collections::HashSet::new());
+
+        alive_exit
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a viva morreu");
+        assert!(table(&daemon).is_empty(), "sem PTY: o daemon pode sair");
+        assert_eq!(pool.ptys.lock().len(), 2, "as abas ficam");
     }
 
     /// D6 (gate do #488): o shell da grade que sai com o app fechado fica na

@@ -317,6 +317,11 @@ interface Props {
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
   /**
+   * Aba de shell que acabou sem fechar (o "Encerrar todas as sessões" a deixa
+   * mostrando o fim): a faixa oferece abrir um shell novo nela.
+   */
+  onReopenShell?: () => void;
+  /**
    * O irmão do `resumeNotice` para shell: o restart trouxe de volta um shell em
    * que rodava uma conversa do Claude, e ela ainda pode ser retomada. Quem
    * decide se aparece é o core (`shell_resume_offer`); o clique só emite a
@@ -532,6 +537,7 @@ export function TerminalView({
   previousVersion = false,
   onEndPrevious,
   previousError = null,
+  onReopenShell,
   onResumeAgent,
   onDismissResume,
   shellResumeNotice,
@@ -1431,6 +1437,7 @@ export function TerminalView({
   const bar = exitedBar(
     previousVersion,
     exitedSessionNotice(authAlert?.kind ?? null, resumeNotice ?? null),
+    Boolean(onReopenShell),
   );
   const exitedNotice = bar?.kind === "exited" ? bar.notice : null;
 
@@ -1474,6 +1481,16 @@ export function TerminalView({
         }
         actionLabel={onEndPrevious ? i18n.t("previousVersionEnd") : undefined}
         onAction={onEndPrevious}
+      />
+    )}
+    {bar?.kind === "reopen" && rect && visible && exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="cyan"
+        icon={<ArrowCounterClockwise size={12} weight="bold" />}
+        message={i18n.t("shellEndedNotice")}
+        actionLabel={i18n.t("shellReopen")}
+        onAction={onReopenShell}
       />
     )}
     {exitedNotice && rect && visible && exited && (
