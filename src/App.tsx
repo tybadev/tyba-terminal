@@ -970,6 +970,29 @@ export default function App() {
   const [previousTabs, setPreviousTabs] = useState<Set<SessionId>>(
     () => new Set(),
   );
+  // O "Encerrar" que não matou a sessão lá: o erro fica na faixa da aba.
+  const [previousErrors, setPreviousErrors] = useState<
+    Map<SessionId, string>
+  >(() => new Map());
+  const endPrevious = useCallback(
+    (sessionId: SessionId) => {
+      endPreviousSession(sessionId)
+        .then(() =>
+          setPreviousErrors((prev) => {
+            if (!prev.has(sessionId)) return prev;
+            const next = new Map(prev);
+            next.delete(sessionId);
+            return next;
+          }),
+        )
+        .catch((e) =>
+          setPreviousErrors((prev) =>
+            new Map(prev).set(sessionId, translateError(e, t)),
+          ),
+        );
+    },
+    [t],
+  );
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | null = null;
@@ -6361,11 +6384,8 @@ export default function App() {
             }
             onDismissResume={() => dismissResumeInvite(s.id)}
             previousVersion={previousTabs.has(s.id)}
-            onEndPrevious={() =>
-              void endPreviousSession(s.id).catch((e) =>
-                toastError(t("previousVersionEnd"), translateError(e, t)),
-              )
-            }
+            onEndPrevious={() => endPrevious(s.id)}
+            previousError={previousErrors.get(s.id) ?? null}
             shellResumeNotice={
               !bare &&
               s.kind.type === "shell" &&

@@ -210,9 +210,28 @@ pub fn kill(found: &[Previous]) -> Vec<Uuid> {
     kill_only(found, None)
 }
 
-/// [`kill`] só da sessão `only` (a aba que o dono encerrou).
-pub fn kill_one(found: &[Previous], only: Uuid) -> Vec<Uuid> {
-    kill_only(found, Some(only))
+/// [`kill`] só da sessão `id` (a aba que o dono encerrou). `Ok`: ela morreu
+/// agora ou já tinha saído. `Err`: não deu para matar — o daemon não
+/// respondeu, um app daquela versão está ligado a ela, ou o kill foi
+/// recusado —, e ela pode seguir viva: quem chamou não dá a aba por morta.
+pub fn kill_one(found: &[Previous], id: Uuid) -> Result<(), String> {
+    let previous = found
+        .iter()
+        .find(|p| p.ids.contains(&id))
+        .ok_or("a sessão não está num daemon de versão anterior")?;
+    let mut conn = Conn::open(&previous.socket, Some(previous.version))?;
+    match conn.list()?.into_iter().find(|p| p.id == id) {
+        // Já saiu da tabela: morreu antes.
+        None => {}
+        Some(info) if info.attached => {
+            return Err("um app daquela versão está ligado a ela".into());
+        }
+        Some(_) => conn.kill(id)?,
+    }
+    if is_legacy(&previous.socket) && conn.list().is_ok_and(|left| left.is_empty()) {
+        conn.terminate_with(std::process::id(), &signal_term);
+    }
+    Ok(())
 }
 
 fn kill_only(found: &[Previous], only: Option<Uuid>) -> Vec<Uuid> {
@@ -297,12 +316,13 @@ impl Left {
         tabs
     }
 
-    /// A aba `id` deixa de estar marcada; devolve o que o boot achou para
-    /// encerrar a sessão dela. `None`: a aba não estava marcada.
-    pub fn take_tab(&self, id: Uuid) -> Option<Vec<Previous>> {
+    /// O que o boot achou, para encerrar a sessão da aba `id`. A marca fica:
+    /// só sai com [`Left::ended`], depois que a sessão morreu de fato.
+    /// `None`: a aba não está marcada.
+    pub fn found_for(&self, id: Uuid) -> Option<Vec<Previous>> {
         self.tabs
             .lock()
-            .remove(&id)
+            .contains(&id)
             .then(|| self.found.lock().clone())
     }
 
@@ -555,12 +575,14 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_is_taken_once_and_ended_sessions_unmark_theirs() {
+    fn a_tab_stays_marked_until_its_session_ends() {
         let left = Left::default();
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         left.set(Vec::new(), [a, b].into());
-        assert!(left.take_tab(a).is_some());
-        assert!(left.take_tab(a).is_none());
+        assert!(left.found_for(a).is_some());
+        assert!(left.found_for(a).is_some(), "procurar não tira a marca");
+        assert_eq!(left.ended(&[a]), vec![a]);
+        assert!(left.found_for(a).is_none());
         assert_eq!(left.ended(&[a, b]), vec![b]);
         assert!(left.tabs().is_empty());
     }

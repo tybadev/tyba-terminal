@@ -11348,18 +11348,24 @@ async fn previous_version_sessions(
 }
 
 /// O "Encerrar" da aba marcada (D6): mata a sessão dela no daemon antigo
-/// (o kill e a varredura de lá) e reabre um shell novo no pane.
+/// (o kill e a varredura de lá) e reabre um shell novo no pane. Se não deu
+/// para matar (o daemon não respondeu, um app daquela versão está ligado a
+/// ela, o kill foi recusado), nada muda — a marca e a aba ficam, o Orbit
+/// não dá o ■ — e o erro volta à faixa.
 #[tauri::command]
 async fn end_previous_session(app: AppHandle, id: SessionId) -> Result<(), String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let found = app
             .try_state::<daemon::previous::Left>()
-            .and_then(|left| left.take_tab(id))
+            .and_then(|left| left.found_for(id))
             .ok_or("esta aba não está numa versão anterior")?;
         tauri::async_runtime::spawn_blocking(move || {
-            daemon::previous::kill_one(&found, id);
+            daemon::previous::kill_one(&found, id)?;
             // Morta agora ou já antes: a aba deixa a marca e reabre.
+            if let Some(left) = app.try_state::<daemon::previous::Left>() {
+                left.ended(&[id]);
+            }
             reopen_previous_tab(&app, id);
             if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
                 runs.previous_ended(&[id.to_string()]);
@@ -11367,9 +11373,10 @@ async fn end_previous_session(app: AppHandle, id: SessionId) -> Result<(), Strin
             if let Some(left) = app.try_state::<daemon::previous::Left>() {
                 let _ = app.emit(PREVIOUS_CHANGED_EVENT, left.tabs());
             }
+            Ok(())
         })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
