@@ -31,6 +31,11 @@ use crate::session::{AgentRunnerKind, ObservedState, SessionKind, SessionStatus}
 /// front.
 pub const QUIT_MENU_ID: &str = "tyba:quit";
 
+/// Id do item "Encerrar todas as sessões" (D6): o clique cai em
+/// `ask_kill_all` (no `lib.rs`) e nunca vai ao front. O front monta o item
+/// com este id (`src/lib/appMenu.ts`).
+pub const KILL_ALL_MENU_ID: &str = "tyba:killAllSessions";
+
 /// O que o core sabe de uma sessão viva na hora do ⌘Q.
 pub struct Snapshot<'a> {
     pub kind: &'a SessionKind,
@@ -115,6 +120,43 @@ pub fn prompt(kept: usize, killed: usize) -> Option<QuitPrompt> {
         title: "Sair do TYBA?",
         message,
     })
+}
+
+/// A confirmação do "Encerrar todas as sessões" (D6). `own`: sessões
+/// abertas deste TYBA (grade e Orbit); `previous`: as que seguem rodando num
+/// daemon de versão anterior. Nada aberto = `None`, e o clique não faz nada.
+pub fn kill_all_prompt(own: usize, previous: usize) -> Option<QuitPrompt> {
+    let this = |n: usize| {
+        format!(
+            "{} deste TYBA: terminais e agentes, inclusive os do Orbit (os runs param)",
+            sessions(n)
+        )
+    };
+    let older = |n: usize| {
+        let verb = if n == 1 { "segue" } else { "seguem" };
+        format!(
+            "{} que {verb} rodando numa versão anterior do TYBA",
+            sessions(n)
+        )
+    };
+    let message = match (own, previous) {
+        (0, 0) => return None,
+        (own, 0) => format!("Isso encerra {}.", this(own)),
+        (0, previous) => format!("Isso encerra {}.", older(previous)),
+        (own, previous) => format!("Isso encerra {}; e {}.", this(own), older(previous)),
+    };
+    Some(QuitPrompt {
+        title: "Encerrar todas as sessões?",
+        message,
+    })
+}
+
+fn sessions(n: usize) -> String {
+    if n == 1 {
+        "1 sessão".into()
+    } else {
+        format!("{n} sessões")
+    }
 }
 
 fn noun(n: usize) -> &'static str {
@@ -299,6 +341,27 @@ mod tests {
             s.command_in_front = Some(true);
             assert!(!is_busy(&s));
         }
+    }
+
+    #[test]
+    fn kill_all_counts_this_tyba_and_the_previous_version() {
+        assert_eq!(kill_all_prompt(0, 0), None);
+        let p = kill_all_prompt(1, 0).unwrap();
+        assert_eq!(p.title, "Encerrar todas as sessões?");
+        assert_eq!(
+            p.message,
+            "Isso encerra 1 sessão deste TYBA: terminais e agentes, inclusive os do Orbit \
+             (os runs param)."
+        );
+        assert_eq!(
+            kill_all_prompt(0, 2).unwrap().message,
+            "Isso encerra 2 sessões que seguem rodando numa versão anterior do TYBA."
+        );
+        assert_eq!(
+            kill_all_prompt(3, 1).unwrap().message,
+            "Isso encerra 3 sessões deste TYBA: terminais e agentes, inclusive os do Orbit \
+             (os runs param); e 1 sessão que segue rodando numa versão anterior do TYBA."
+        );
     }
 
     #[test]

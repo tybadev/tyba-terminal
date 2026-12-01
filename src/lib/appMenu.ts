@@ -83,6 +83,12 @@ function action(
   };
 }
 
+/**
+ * "Encerrar todas as sessões": o core intercepta o clique (pergunta e
+ * encerra) e ele nunca volta ao front. Mesmo id de `quit::KILL_ALL_MENU_ID`.
+ */
+export const KILL_ALL_SESSIONS_ID = "tyba:killAllSessions";
+
 function extra(id: MenuExtraId, label: string): MenuItemSpec {
   return { kind: "action", id, label };
 }
@@ -117,6 +123,11 @@ export function buildMenuSpec(t: Translate, bindings: Bindings): MenuSpec {
           },
           { kind: "predefined", name: "show_all", label: t("menuShowAll") },
           { kind: "separator" },
+          {
+            kind: "action",
+            id: KILL_ALL_SESSIONS_ID,
+            label: t("menuKillAllSessions"),
+          },
           { kind: "predefined", name: "quit", label: t("menuQuit") },
         ],
       },

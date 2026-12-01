@@ -11202,6 +11202,89 @@ fn offer_to_end_previous(app: &AppHandle, found: Vec<daemon::previous::Previous>
         });
 }
 
+/// Um "Encerrar todas as sessões" por vez.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static KILL_ALL_ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// "Encerrar todas as sessões" pelo menu (D6), o `kill_all` de antes do
+/// daemon como ação explícita: pergunta (diálogo nativo, como o do ⌘Q) e
+/// encerra as sessões deste TYBA — os runs do Orbit param pelo ■ de cada um,
+/// sem ir ao "Retomar", e cada processo morre com a varredura dele — e as
+/// que seguem num daemon de versão anterior. Fora da main thread: contar
+/// pergunta aos daemons.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ask_kill_all(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    if KILL_ALL_ASKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("kill-all-ask".into())
+        .spawn(move || {
+            let Some(state) = app.try_state::<AppState>() else {
+                KILL_ALL_ASKING.store(false, Ordering::SeqCst);
+                return;
+            };
+            // Como no ⌘Q: a sessão do pool que não saiu (grade e Orbit).
+            let own = state
+                .sessions
+                .list()
+                .iter()
+                .filter(|s| {
+                    !matches!(
+                        s.status,
+                        session::SessionStatus::Exited { .. }
+                            | session::SessionStatus::Failed { .. }
+                    ) && state.pty_pool.is_alive(s.id)
+                })
+                .count();
+            let previous = if daemon::client::enabled() {
+                daemon::previous::find(&daemon::resolve_daemon_socket_path())
+            } else {
+                Vec::new()
+            };
+            let older = previous.iter().map(|p| p.alive.len()).sum();
+            let Some(prompt) = quit::kill_all_prompt(own, older) else {
+                KILL_ALL_ASKING.store(false, Ordering::SeqCst);
+                return;
+            };
+            let handle = app.clone();
+            app.dialog()
+                .message(prompt.message)
+                .title(prompt.title)
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "Encerrar".into(),
+                    "Cancelar".into(),
+                ))
+                .show(move |end| {
+                    KILL_ALL_ASKING.store(false, Ordering::SeqCst);
+                    if end {
+                        std::thread::spawn(move || kill_all_sessions(&handle, &previous));
+                    }
+                });
+        });
+    if spawned.is_err() {
+        KILL_ALL_ASKING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// O Orbit antes do pool: o run fecha parado pelo ■, e a saída dos
+/// processos que morrem depois não vira "falhou".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kill_all_sessions(app: &tauri::AppHandle, previous: &[daemon::previous::Previous]) {
+    if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
+        runs.stop_all();
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        state.pty_pool.terminate_all();
+    }
+    daemon::previous::kill(previous);
+}
+
 /// Um diálogo de saída por vez: ⌘Q de novo com ele aberto não empilha outro.
 #[cfg(target_os = "macos")]
 static QUIT_ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -11313,6 +11396,11 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if action == quit::QUIT_MENU_ID {
                 ask_quit(app);
+                return;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if action == quit::KILL_ALL_MENU_ID {
+                ask_kill_all(app);
                 return;
             }
             let focused = app

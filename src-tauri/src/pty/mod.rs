@@ -2778,6 +2778,44 @@ impl PtyPool {
         }
     }
 
+    /// "Encerrar todas as sessões" (D6): derruba todo processo do pool como
+    /// o [`Self::kill_all`] — o grupo inteiro (princípio 9), a sessão POSIX
+    /// da efêmera e, no daemon, a varredura com que cada uma nasceu — mas,
+    /// como o [`Self::terminate`], deixa os handles: cada aba vê a saída e
+    /// fica como terminou. Os sinais saem fora do lock do pool: o kill pelo
+    /// daemon é um pedido no socket.
+    pub fn terminate_all(&self) {
+        let targets: Vec<_> = self
+            .ptys
+            .lock()
+            .values()
+            .map(|h| {
+                (
+                    Arc::clone(&h.reaped),
+                    h.sweep_session,
+                    h.leader_start,
+                    h.leader_pid.filter(|_| !h.remote),
+                    h.child.clone_killer(),
+                )
+            })
+            .collect();
+        for (reaped, sweep, leader_start, group, mut killer) in targets {
+            let mut reaped = reaped.lock();
+            // Já colhido: o pid pode ser de outro processo (ver `kill_handle`).
+            if *reaped {
+                continue;
+            }
+            if let Some(sid) = sweep {
+                sweep_if_ours(sid, leader_start, false);
+            }
+            if let Some(pid) = group {
+                let _ = kill_process_group(pid);
+            }
+            let _ = killer.kill();
+            *reaped = true;
+        }
+    }
+
     /// Pid do líder da sessão, só se o processo por trás dele ainda é o
     /// original: pid morto ou reusado pelo SO devolve `None`, nunca um pid
     /// que aponta para um processo alheio.
@@ -4790,6 +4828,29 @@ mod tests {
             pool.ptys.lock().is_empty(),
             "pool kept handles after kill_all"
         );
+    }
+
+    /// "Encerrar todas as sessões" (D6): a árvore inteira de cada sessão
+    /// morre, como no `kill_all`, mas as abas ficam (o handle segue no pool).
+    #[test]
+    fn terminate_all_takes_every_tree_down_and_keeps_the_tabs() {
+        let pool = super::PtyPool::new();
+        let (_, first_child) = pooled_session(&pool);
+        let (_, second_child) = pooled_session(&pool);
+
+        pool.terminate_all();
+
+        // O líder fica zumbi (ninguém o colhe neste pool de teste): o filho
+        // que ignora o SIGHUP é a prova do grupo inteiro.
+        for pid in [first_child, second_child] {
+            assert!(
+                wait_dead(pid, Duration::from_secs(2)),
+                "a árvore sobreviveu ao terminate_all: {pid}"
+            );
+        }
+        assert_eq!(pool.ptys.lock().len(), 2, "as abas sumiram");
+        assert!(pool.ptys.lock().values().all(|h| *h.reaped.lock()));
+        pool.kill_all();
     }
 }
 
