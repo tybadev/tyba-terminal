@@ -12,8 +12,9 @@
 //! (`watch_leader_exit`, que é o que funciona no Linux).
 //! Com o daemon, a sessão do Orbit mora nele e a varredura é a do
 //! `daemon/host.rs`: `kill_tree` no kill, `reap` e o vigia `watch_leader_exit`
-//! de lá no `exit`. O ⌘Q mata essas sessões (com varredura) em vez de
-//! desligá-las — provisório até a D5 fatia 3, que as religa no boot.
+//! de lá no `exit`. No ⌘Q o agente do nó desliga e o boot o religa (D5
+//! fatia 3); o nó Terminal/Processo morre com varredura, porque o boot ainda
+//! não religa a saída dele ao run ([`super::PtyPool::survives_quit`]).
 //! A aba da grade segue com o `killpg` do líder: job com `nohup` sobreviver a
 //! uma aba fechada é decisão de produto à parte.
 //!

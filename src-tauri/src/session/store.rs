@@ -4394,6 +4394,20 @@ impl Store {
         )?)
     }
 
+    /// Grava um grafo ilegível, para o teste do banco que falha na leitura.
+    #[cfg(test)]
+    pub(crate) fn corrupt_orbit_graph_for_test(&self, id: &str) {
+        self.conn
+            .lock()
+            .execute(
+                "INSERT INTO orbit_graph
+                     (id, name, dir, body_json, updated_at_ms, imported_hash, consented)
+                 VALUES (?1, 'x', '/', '{', 0, NULL, 1)",
+                params![id],
+            )
+            .unwrap();
+    }
+
     #[cfg(test)]
     pub(crate) fn count_notification_turns(&self) -> Result<i64, StoreError> {
         let conn = self.conn.lock();
@@ -5760,6 +5774,7 @@ mod tests {
             terminal: None,
             stale_vars: Vec::new(),
             waiting_you: Vec::new(),
+            resumed: false,
         };
         {
             // Grava pelo caminho normal e devolve as tabelas ao nome antigo:
@@ -8225,6 +8240,7 @@ mod tests {
             terminal: None,
             stale_vars: Vec::new(),
             waiting_you: Vec::new(),
+            resumed: false,
         };
         for i in 0..5u64 {
             store
@@ -8277,6 +8293,7 @@ mod tests {
             terminal: None,
             stale_vars: Vec::new(),
             waiting_you: Vec::new(),
+            resumed: false,
         };
         store.save_orbit_run(&snap(1, RunStatus::Running)).unwrap();
         store.save_orbit_run(&snap(3, RunStatus::Done)).unwrap();
@@ -8309,6 +8326,7 @@ mod tests {
             terminal: None,
             stale_vars: Vec::new(),
             waiting_you: Vec::new(),
+            resumed: false,
         };
         // r0 é o mais velho e está ativo; depois dele, 3 testes e 2 runs.
         store.save_orbit_run(&run("r0", 0, false)).unwrap();

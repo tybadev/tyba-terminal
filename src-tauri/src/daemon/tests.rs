@@ -375,6 +375,53 @@ fn the_pty_outlives_its_client_and_the_next_one_gets_the_ring() {
     second.exit_code();
 }
 
+/// O `attached` do `List` (v6) para a lista de outro app.
+fn attached(client: &mut Client, id: Uuid) -> bool {
+    let seq = client.seq();
+    client.send(Request::List { seq }, vec![]);
+    loop {
+        match client.next() {
+            Reply::Ptys { ptys, .. } => {
+                return ptys.iter().find(|p| p.id == id).expect("listado").attached
+            }
+            Reply::Output { .. } | Reply::Ok { .. } => {}
+            other => panic!("list: {other:?}"),
+        }
+    }
+}
+
+/// v6: a segunda instância vê que o PTY tem app ligado — enquanto a
+/// primeira o usa, e não depois que ela desliga ou cai.
+#[test]
+fn the_list_says_whether_another_app_is_attached() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let id = Uuid::new_v4();
+    let mut second = Client::connect(&dir.socket());
+    {
+        let mut first = Client::connect(&dir.socket());
+        first.spawn(id, &["/bin/sh", "-c", "printf vivo; sleep 30"], &[PATH]);
+        assert!(!attached(&mut second, id), "ninguém ligado ainda");
+        let ring = first.attach(id);
+        first.read_until(ring, "vivo");
+        assert!(attached(&mut second, id), "a primeira está ligada");
+        let seq = first.seq();
+        first.send(Request::Detach { seq, id }, vec![]);
+        while !matches!(first.next(), Reply::Ok { seq: s } if s == seq) {}
+        assert!(!attached(&mut second, id), "desligou no ⌘Q");
+        first.attach(id);
+        assert!(attached(&mut second, id));
+    }
+    // A primeira caiu (a conexão fechou sem detach).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while attached(&mut second, id) {
+        assert!(Instant::now() < deadline, "a conexão caída seguiu ligada");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let seq = second.seq();
+    second.send(Request::Kill { seq, id }, vec![]);
+}
+
 #[test]
 fn kill_takes_the_whole_process_group_down() {
     let dir = Dir::new();

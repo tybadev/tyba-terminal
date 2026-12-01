@@ -491,9 +491,11 @@ struct PtyHandle {
     /// sinaliza o pid sozinho — o número pode já ser de outro processo. O
     /// kill vai inteiro pelo `child.kill()` (que o daemon faz com `killpg`).
     remote: bool,
-    /// Sessão do Orbit ([`PtyPool::set_ephemeral`]). No daemon, o ⌘Q a mata
-    /// em vez de desligar ([`PtyPool::survives_quit`]).
-    ephemeral: bool,
+    /// Nó Terminal/Processo do Orbit ([`PtyPool::set_ephemeral`] sem ser
+    /// agente). No daemon, o ⌘Q a mata em vez de desligar
+    /// ([`PtyPool::survives_quit`]): o boot ainda não religa a saída dele ao
+    /// run (`log.txt`, `.exit`, o shell do Terminal).
+    quit_kills: bool,
     /// D4: o ⌘Q desliga a sessão do daemon sem matá-la.
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     detach: DetachLink,
@@ -1478,16 +1480,35 @@ impl PtyPool {
     /// mesmo id. Vazio sem daemon ou se ele não responder.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn daemon_alive(&self) -> Vec<crate::daemon::protocol::PtyInfo> {
-        let Some(daemon) = self.daemon.lock().clone() else {
-            return Vec::new();
-        };
+        self.daemon_list().unwrap_or_default()
+    }
+
+    /// O que o daemon diz agora do PTY `id` (vivo ou não). `None`: sem
+    /// daemon, sem resposta, ou o daemon não o tem.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn daemon_info(&self, id: PtyId) -> Option<crate::daemon::protocol::PtyInfo> {
+        let daemon = self.daemon.lock().clone()?;
+        daemon.list().ok()?.into_iter().find(|p| p.id == id)
+    }
+
+    /// Os PTYs vivos no daemon, para o boot. `None`: sem daemon, ou ele não
+    /// respondeu — na dúvida, o boot não religa nem mata nada do Orbit.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn daemon_list(&self) -> Option<Vec<crate::daemon::protocol::PtyInfo>> {
+        let daemon = self.daemon.lock().clone()?;
         match daemon.list() {
-            Ok(ptys) => ptys.into_iter().filter(|p| p.exited.is_none()).collect(),
+            Ok(ptys) => Some(ptys.into_iter().filter(|p| p.exited.is_none()).collect()),
             Err(e) => {
                 eprintln!("tyba: daemon não listou os PTYs ({e}); nenhuma sessão religa");
-                Vec::new()
+                None
             }
         }
+    }
+
+    /// Há daemon ligado a este pool.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn has_daemon(&self) -> bool {
+        self.daemon.lock().is_some()
     }
 
     /// Religa a sessão `info.id` ao PTY que seguiu vivo no daemon (D4): mesmo
@@ -1531,14 +1552,37 @@ impl PtyPool {
         )
     }
 
+    /// [`PtyPool::reattach`] da sessão do Orbit (D5 fatia 3): efêmera ANTES
+    /// de religar — o replay do anel passa pela captura, e sem a marca o que
+    /// o agente rodou com o app fechado iria ao banco (princípio 10). Falhou:
+    /// a memória que a marca abriu fecha junto.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn reattach_ephemeral<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
+        info: &crate::daemon::protocol::PtyInfo,
+        kind: &SessionKind,
+        on_exit: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), PtyError> {
+        let id = info.id;
+        self.set_ephemeral(id);
+        let back = self.reattach(app, info, kind, None, on_exit);
+        if back.is_err() {
+            self.ephemeral.lock().remove(&id);
+            crate::blocks::LIVE.close(&id.to_string());
+            crate::history::LIVE.close(&id.to_string());
+        }
+        back
+    }
+
     /// ⌘Q com o daemon (D4): as sessões que moram nele saem do pool SEM
     /// morrer. Cada uma pede `Detach`, a thread emissora processa o que já
     /// tinha chegado e acaba sem `on_exit` (espera até `wait` no total). O
     /// resto do pool fica para o `kill_all` de sempre.
     ///
-    /// A sessão do Orbit que mora no daemon MORRE aqui (kill com varredura,
-    /// como fechar o nó) — provisório até a D5 fatia 3, ver
-    /// [`PtyPool::survives_quit`].
+    /// O nó Terminal/Processo do Orbit que mora no daemon MORRE aqui (kill
+    /// com varredura, como fechar o nó), ver [`PtyPool::survives_quit`]. O
+    /// agente do Orbit desliga como a grade: o boot o religa ao nó (D5).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn detach_daemon(&self, wait: Duration) {
         let (remote, orbit): (Vec<PtyHandle>, Vec<PtyHandle>) = {
@@ -1550,7 +1594,7 @@ impl PtyPool {
                 .collect();
             ids.into_iter()
                 .filter_map(|id| ptys.remove(&id))
-                .partition(|h| !h.ephemeral)
+                .partition(|h| !h.quit_kills)
         };
         for handle in orbit {
             kill_handle(handle);
@@ -1981,7 +2025,7 @@ impl PtyPool {
                 control,
                 sweep_session,
                 remote: is_remote,
-                ephemeral,
+                quit_kills: ephemeral && !matches!(kind, SessionKind::Agent { .. }),
                 detach,
                 reaped,
             },
@@ -2745,15 +2789,25 @@ impl PtyPool {
         self.ptys.lock().get(&id).is_some_and(|h| h.remote)
     }
 
-    /// A sessão segue viva no daemon depois do ⌘Q. A do Orbit não: o boot
-    /// ainda não a religa (não está no banco) e o A6 ofereceria "Retomar"
-    /// subindo um segundo agente, então o ⌘Q a mata com varredura, como
-    /// fechar o nó. PROVISÓRIO até a D5 fatia 3, que a religa no boot.
+    /// A sessão segue viva no daemon depois do ⌘Q. O agente do Orbit também:
+    /// o run dele fica aberto e o boot o religa ao nó (D5 fatia 3). O nó
+    /// Terminal/Processo ainda não: o boot não religa a saída dele ao run,
+    /// então o ⌘Q o mata com varredura, como fechar o nó, e o run religado
+    /// o mostra parado ("o TYBA fechou durante a execução").
     pub fn survives_quit(&self, id: PtyId) -> bool {
         self.ptys
             .lock()
             .get(&id)
-            .is_some_and(|h| h.remote && !h.ephemeral)
+            .is_some_and(|h| h.remote && !h.quit_kills)
+    }
+
+    /// Boot (D5 fatia 3): mata pelo daemon, com a varredura com que nasceu, o
+    /// PTY do Orbit que ficou vivo lá e que o boot não religa (nenhum nó o
+    /// reclama, ou o run dele não volta). Sem religar: nada passa pela tela.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn kill_unclaimed(&self, id: PtyId) -> Result<(), String> {
+        let daemon = self.daemon.lock().clone().ok_or("sem daemon")?;
+        daemon.kill(id)
     }
 
     /// Pausa (SIGSTOP) ou retoma (SIGCONT) o process group do líder — o
@@ -4541,7 +4595,7 @@ mod tests {
             control: None,
             sweep_session: None,
             remote: false,
-            ephemeral: false,
+            quit_kills: false,
             detach: Default::default(),
             reaped: Arc::default(),
         };
@@ -4584,7 +4638,7 @@ mod tests {
             control: None,
             sweep_session: None,
             remote: false,
-            ephemeral: false,
+            quit_kills: false,
             detach: Default::default(),
             reaped: Arc::default(),
         };
@@ -5852,6 +5906,39 @@ mod daemon_pool_tests {
         exit: bool,
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> super::ephemeral_tests::Job {
+        orbit_with_job(
+            pool,
+            id,
+            dir,
+            sweep_on_exit,
+            exit,
+            &SessionKind::Shell,
+            on_exit,
+        )
+    }
+
+    /// O nó de agente do Orbit (D5 fatia 3): o mesmo processo sintético, como
+    /// sessão de agente.
+    fn orbit_agent_with_job(
+        pool: &PtyPool,
+        id: PtyId,
+        dir: &std::path::Path,
+    ) -> super::ephemeral_tests::Job {
+        let kind = SessionKind::Agent {
+            runner: crate::session::AgentRunnerKind::ClaudeCode,
+        };
+        orbit_with_job(pool, id, dir, false, false, &kind, Box::new(|| {}))
+    }
+
+    fn orbit_with_job(
+        pool: &PtyPool,
+        id: PtyId,
+        dir: &std::path::Path,
+        sweep_on_exit: bool,
+        exit: bool,
+        kind: &SessionKind,
+        on_exit: Box<dyn FnOnce() + Send>,
+    ) -> super::ephemeral_tests::Job {
         let pid_file = dir.join(format!("{id}.pid"));
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
@@ -5882,7 +5969,7 @@ mod daemon_pool_tests {
             None,
             80,
             24,
-            &SessionKind::Shell,
+            kind,
             on_exit,
         )
         .expect("spawn");
@@ -5978,15 +6065,18 @@ mod daemon_pool_tests {
         assert!(died, "o job sobreviveu ao kill depois da saída: {job:?}");
     }
 
-    /// Provisório até a D5 fatia 3: o ⌘Q mata a sessão do Orbit que mora no
-    /// daemon (o boot ainda não a religa) e só desliga a da grade.
+    /// D5 fatia 3: o ⌘Q desliga o agente do Orbit como a grade (o boot o
+    /// religa ao nó) e mata o nó Terminal/Processo, que ninguém religa.
     #[test]
-    fn o_cmd_q_mata_a_sessao_do_orbit_no_daemon_e_desliga_a_da_grade() {
+    fn o_cmd_q_desliga_o_agente_do_orbit_e_mata_o_shell_do_orbit() {
         let daemon = daemon();
         let pool = PtyPool::new();
         pool.set_daemon(Arc::clone(&daemon.client));
-        let orbit = PtyId::new_v4();
-        let job = orbit_shell_with_job(&pool, orbit, &daemon.dir, false, false, Box::new(|| {}));
+        let shell = PtyId::new_v4();
+        let shell_job =
+            orbit_shell_with_job(&pool, shell, &daemon.dir, false, false, Box::new(|| {}));
+        let agent = PtyId::new_v4();
+        let agent_job = orbit_agent_with_job(&pool, agent, &daemon.dir);
         let grid = PtyId::new_v4();
         let mut cmd = CommandBuilder::new("/bin/sleep");
         cmd.arg("300");
@@ -6003,36 +6093,50 @@ mod daemon_pool_tests {
             Box::new(|| {}),
         )
         .expect("spawn da grade");
-        assert!(!pool.survives_quit(orbit), "o diálogo conta como encerrada");
+        assert!(!pool.survives_quit(shell), "o diálogo conta como encerrado");
+        assert!(pool.survives_quit(agent), "o diálogo conta como continua");
         assert!(pool.survives_quit(grid));
 
         pool.detach_daemon(Duration::from_secs(5));
 
-        let died = job.wait_dead(Duration::from_secs(5));
-        job.reap();
-        assert!(died, "o ⌘Q deixou o job do Orbit vivo: {job:?}");
+        let died = shell_job.wait_dead(Duration::from_secs(5));
+        shell_job.reap();
+        let alive = agent_job.alive();
         let listed = daemon.client.list().expect("list");
+        // Limpa antes de conferir: o daemon do teste não morre com ele.
+        let _ = daemon.client.kill(agent);
+        agent_job.reap();
+        let grid_alive = listed.iter().find(|p| p.id == grid && p.exited.is_none());
+        if let Some(pid) = grid_alive.and_then(|p| p.pid) {
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        }
         assert!(
-            listed.iter().all(|p| p.id != orbit),
-            "o PTY do Orbit ficou no daemon"
+            died,
+            "o ⌘Q deixou o job do shell do Orbit vivo: {shell_job:?}"
         );
-        let kept = listed
-            .iter()
-            .find(|p| p.id == grid && p.exited.is_none())
-            .expect("a sessão da grade morreu no ⌘Q");
-        // Limpa: o daemon do teste não morre com ele.
-        unsafe { libc::killpg(kept.pid.expect("pid") as libc::pid_t, libc::SIGKILL) };
+        assert!(
+            listed.iter().all(|p| p.id != shell),
+            "o PTY do shell do Orbit ficou no daemon"
+        );
+        assert!(grid_alive.is_some(), "a sessão da grade morreu no ⌘Q");
+        assert!(alive, "o ⌘Q matou o job do agente do Orbit: {agent_job:?}");
+        assert!(
+            listed.iter().any(|p| p.id == agent && p.exited.is_none()),
+            "o agente do Orbit morreu no ⌘Q"
+        );
     }
 
-    /// Religar a sessão do Orbit (o que a D5 fatia 3 faz no boot): o kill
-    /// depois de religar ainda varre. Sem ⌘Q no meio — ele a mata, por ora.
+    /// D5 fatia 3: o boot religa o agente do Orbit no mesmo id, efêmero
+    /// ([`PtyPool::reattach_ephemeral`]), e o kill depois ainda varre.
     #[test]
-    fn a_sessao_do_orbit_religa_no_mesmo_id_e_o_kill_varre() {
+    fn o_agente_do_orbit_religa_no_mesmo_id_e_o_kill_varre() {
         let daemon = daemon();
         let pool = PtyPool::new();
         pool.set_daemon(Arc::clone(&daemon.client));
         let id = PtyId::new_v4();
-        let job = orbit_shell_with_job(&pool, id, &daemon.dir, false, false, Box::new(|| {}));
+        let job = orbit_agent_with_job(&pool, id, &daemon.dir);
+        pool.detach_daemon(Duration::from_secs(5));
+        assert!(job.alive(), "o ⌘Q matou o agente: {job:?}");
 
         let client = crate::daemon::client::DaemonClient::connect(&daemon.dir.join("daemon.sock"))
             .expect("conecta");
@@ -6049,22 +6153,135 @@ mod daemon_pool_tests {
             "o app religado sabe que a sessão é do Orbit"
         );
         let app = tauri::test::mock_app();
-        boot.reattach(
-            app.handle().clone(),
-            &info,
-            &SessionKind::Shell,
-            None,
-            Box::new(|| {}),
-        )
-        .expect("reattach");
+        let kind = SessionKind::Agent {
+            runner: crate::session::AgentRunnerKind::ClaudeCode,
+        };
+        boot.reattach_ephemeral(app.handle().clone(), &info, &kind, Box::new(|| {}))
+            .expect("reattach");
         assert!(boot.is_remote(id));
+        assert!(boot.survives_quit(id), "o próximo ⌘Q também o mantém");
+        assert!(
+            !boot.ephemeral.lock().contains(&id),
+            "o religar consumiu a marca de efêmera"
+        );
 
         boot.kill(id).expect("kill");
         let died = job.wait_dead(Duration::from_secs(5));
         job.reap();
+        crate::blocks::LIVE.close(&id.to_string());
+        crate::history::LIVE.close(&id.to_string());
         assert!(
             died,
             "o kill depois de religar não varreu a sessão: {job:?}"
         );
+    }
+
+    /// D5 fatia 3: o comando que o agente do Orbit roda com o app fechado
+    /// volta pelo replay sem ir ao banco (princípio 10) — o
+    /// [`PtyPool::reattach_ephemeral`] o marca antes de religar; um
+    /// `reattach` sem a marca o gravaria.
+    #[test]
+    fn o_agente_do_orbit_religado_nao_grava_o_replay_no_banco() {
+        let daemon = daemon();
+        let id = PtyId::new_v4();
+        let go = daemon.dir.join("go");
+        let done = daemon.dir.join("done");
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let script = format!(
+            "printf '\\033]633;P;tyba-prompt=1\\007antes\\n'; \
+             while [ ! -e '{}' ]; do sleep 0.05; done; \
+             printf '\\033]633;E;{}\\007\\033]133;C\\007fim\\n\\033]133;D;0\\007\\033]133;A\\007'; \
+             : > '{}'; sleep 300",
+            go.display(),
+            b64(COMMAND),
+            done.display(),
+        );
+        let kind = SessionKind::Agent {
+            runner: crate::session::AgentRunnerKind::ClaudeCode,
+        };
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(&script);
+        let first = tauri::test::mock_app();
+        pool.set_ephemeral(id);
+        pool.spawn(
+            first.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &kind,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        wait_screen(&pool, id, "antes");
+        pool.detach_daemon(Duration::from_secs(5));
+        std::fs::write(&go, b"").unwrap();
+        wait_file(&done);
+
+        let client = crate::daemon::client::DaemonClient::connect(&daemon.dir.join("daemon.sock"))
+            .expect("conecta");
+        let boot = PtyPool::new();
+        boot.set_daemon(client);
+        let info = boot
+            .daemon_alive()
+            .into_iter()
+            .find(|p| p.id == id)
+            .expect("vivo no daemon");
+        let app = tauri::test::mock_app();
+        let (states, state_seen) = std::sync::mpsc::channel::<String>();
+        {
+            use tauri::Listener;
+            app.handle()
+                .listen_any(format!("session://command/{id}"), move |event| {
+                    let _ = states.send(event.payload().to_string());
+                });
+        }
+        boot.reattach_ephemeral(app.handle().clone(), &info, &kind, Box::new(|| {}))
+            .expect("reattach");
+        // O bloco que acabou com o app fechado fecha na tela viva...
+        wait_command_end(&state_seen);
+        // ...e o que a captura gravaria já teria saído junto.
+        std::thread::sleep(Duration::from_millis(300));
+        let rows: Vec<_> = super::PERSISTED_ROWS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(session, ..)| *session == id.to_string())
+            .cloned()
+            .collect();
+        boot.kill(id).expect("kill");
+        crate::blocks::LIVE.close(&id.to_string());
+        crate::history::LIVE.close(&id.to_string());
+        assert!(rows.is_empty(), "o replay do Orbit foi ao banco: {rows:?}");
+    }
+
+    /// D5 fatia 3: o PTY do Orbit que ninguém reclama no boot morre pelo
+    /// daemon, com a varredura com que nasceu — sem religar.
+    #[test]
+    fn o_pty_do_orbit_sem_dono_morre_no_boot_com_varredura() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let id = PtyId::new_v4();
+        let job = orbit_agent_with_job(&pool, id, &daemon.dir);
+        pool.detach_daemon(Duration::from_secs(5));
+        assert!(job.alive(), "o ⌘Q matou o agente: {job:?}");
+
+        let client = crate::daemon::client::DaemonClient::connect(&daemon.dir.join("daemon.sock"))
+            .expect("conecta");
+        let boot = PtyPool::new();
+        boot.set_daemon(client);
+        boot.kill_unclaimed(id).expect("kill");
+
+        let died = job.wait_dead(Duration::from_secs(5));
+        job.reap();
+        crate::blocks::LIVE.close(&id.to_string());
+        crate::history::LIVE.close(&id.to_string());
+        assert!(died, "o job do PTY sem dono sobreviveu: {job:?}");
     }
 }

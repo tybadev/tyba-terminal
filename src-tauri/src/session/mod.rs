@@ -1012,6 +1012,52 @@ impl SessionManager {
         ))
     }
 
+    /// D5 fatia 3: o agente de um nó do Orbit que seguiu vivo no daemon volta
+    /// no mesmo id. Não está no banco (sessão do Orbit nunca vai): tipo,
+    /// título e pasta vêm do run. O PTY volta efêmero
+    /// ([`crate::pty::PtyPool::reattach_ephemeral`]): o replay do anel não
+    /// grava histórico, bloco nem checkpoint (princípio 10).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reattach_orbit_session(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        info: &crate::daemon::protocol::PtyInfo,
+        kind: SessionKind,
+        title: String,
+        cwd: PathBuf,
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
+        let id = info.id;
+        pty_pool.reattach_ephemeral(app.clone(), info, &kind, Box::new(move || on_exit(id)))?;
+        if let Some(token) = &info.meta {
+            self.restore_pane_token(id, &token.0);
+        }
+        let repo_root = crate::repo::toplevel(&cwd).map(|r| crate::repo::canonicalize_or(&r));
+        Ok(self.register_spawned(
+            &app,
+            id,
+            kind,
+            title,
+            repo_root,
+            None,
+            Some(cwd),
+            SessionOwner::Orbit,
+            ConnectionState::Live,
+            None,
+        ))
+    }
+
+    /// D5 fatia 3: o status em que a sessão religada estava quando o app
+    /// fechou (o agente do Orbit parado esperando o dono), sem avisar de
+    /// novo — o aviso já saiu antes do ⌘Q. O próximo hook o corrige.
+    pub fn restore_status(&self, app: &AppHandle, id: SessionId, status: SessionStatus) {
+        if let Some((_, session)) = self.apply_status(id, status) {
+            emit_status(app, &session);
+        }
+    }
+
     /// Ambiente comum a todo spawn. Devolve o cwd que a sessão vai exibir.
     fn prepare_env(&self, cmd: &mut CommandBuilder, id: SessionId) -> Option<PathBuf> {
         cmd.env("TERM", "xterm-256color");

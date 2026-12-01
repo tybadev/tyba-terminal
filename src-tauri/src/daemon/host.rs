@@ -296,14 +296,16 @@ impl Host {
             .iter()
             .map(|(id, pty)| {
                 let (cols, rows) = *pty.size.lock();
+                let output = pty.output.lock();
                 PtyInfo {
                     id: *id,
                     pid: pty.pid,
                     cols,
                     rows,
-                    exited: pty.output.lock().exited,
+                    exited: output.exited,
                     meta: pty.meta.clone(),
                     sweep: pty.sweep,
+                    attached: !output.subscribers.is_empty(),
                 }
             })
             .collect();

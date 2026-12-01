@@ -1881,6 +1881,43 @@ fn resume_startup(
     remap
 }
 
+/// O que o boot faz com cada PTY vivo no daemon.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Default, PartialEq)]
+struct BootPtys {
+    /// Abas da grade a religar (D4): o banco as conhece e nenhum outro app
+    /// está ligado a elas.
+    grid: Vec<daemon::protocol::PtyInfo>,
+    /// Toda aba da grade viva lá, religável ou de outra instância: nenhuma é
+    /// tratada como morta (reaberta do zero, checkpoint drenado).
+    grid_alive: std::collections::HashSet<SessionId>,
+    /// As do Orbit (D5: fora do banco, nascidas com varredura) → se outro app
+    /// está ligado a ela. Quem decide é o [`orbit::run::Runs::restore`].
+    orbit: std::collections::HashMap<String, bool>,
+}
+
+/// Separa a lista do daemon (v6). A ligada a outro app é de outra instância
+/// viva (TYBA Dev de uso e build de teste no mesmo daemon e banco): o boot
+/// não a religa (roubaria a tela e o `hook.sock`) nem a mata.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sort_boot_ptys(
+    listed: Vec<daemon::protocol::PtyInfo>,
+    known: impl Fn(SessionId) -> bool,
+) -> BootPtys {
+    let mut out = BootPtys::default();
+    for info in listed {
+        if known(info.id) {
+            out.grid_alive.insert(info.id);
+            if !info.attached {
+                out.grid.push(info);
+            }
+        } else if info.sweep != daemon::protocol::Sweep::Never {
+            out.orbit.insert(info.id.to_string(), info.attached);
+        }
+    }
+    out
+}
+
 /// D4: religa cada sessão cujo PTY seguiu vivo no daemon, no mesmo id. Falhou
 /// o `attach`: a aba fica como as mortas de antes, sem processo (nem respawn),
 /// e o checkpoint dela vai pelo dreno de sempre — bloco "sem fim".
@@ -10882,15 +10919,18 @@ fn run_boot(
     span.end();
 
     // D4: o que seguiu vivo no daemon com o app fechado, das sessões que o
-    // banco conhece. O que o daemon segura sem sessão aqui fica para o D6.
+    // banco conhece. D5: o do Orbit (nunca no banco) vai ao run. O que o
+    // daemon segura sem sessão aqui nem marca do Orbit fica para o D6.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let alive: Vec<daemon::protocol::PtyInfo> = pty_pool
-        .daemon_alive()
-        .into_iter()
-        .filter(|info| sessions.get(info.id).is_some())
-        .collect();
+    let listed = pty_pool.daemon_list();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let alive_ids: std::collections::HashSet<SessionId> = alive.iter().map(|i| i.id).collect();
+    let BootPtys {
+        grid: alive,
+        grid_alive: alive_ids,
+        orbit: orbit_alive,
+    } = sort_boot_ptys(listed.clone().unwrap_or_default(), |id| {
+        sessions.get(id).is_some()
+    });
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let alive_ids = std::collections::HashSet::new();
 
@@ -10940,6 +10980,19 @@ fn run_boot(
     // acabaram com o app fechado, e antes dele o finalizador os descartaria.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     reattach_alive(&app, &store, &sessions, &pty_pool, &alive);
+    // D5 fatia 3: os runs do Orbit com sessão viva no daemon voltam ativos.
+    // Sem resposta do daemon, nada religa nem morre: fica para o próximo boot.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if listed.is_some() {
+        if let (Some(runs), Some(state)) = (
+            app.try_state::<orbit::run::SharedRuns>(),
+            app.try_state::<AppState>(),
+        ) {
+            let span = boot::Span::start("orbit.restore");
+            runs.restore(&orbit_alive, &|g| orbit_resume_graph(&state, g));
+            span.end_with(format!("{} sessões do Orbit no daemon", orbit_alive.len()));
+        }
+    }
 
     // Abrir o portão antes de avisar: quem for reconsultar por causa do evento
     // precisa achar `ready: true`, não uma corrida.
@@ -11190,8 +11243,9 @@ fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPro
                 .is_some_and(|runs| runs.is_process_session(&id.to_string())),
         };
         if quit::is_busy(&snapshot) {
-            // Sessão do Orbit no daemon conta como encerrada: o ⌘Q a mata
-            // (provisório até a D5 fatia 3, ver `PtyPool::survives_quit`).
+            // O agente do Orbit no daemon continua (o boot o religa ao nó);
+            // o nó Terminal/Processo conta como encerrado: o ⌘Q o mata (ver
+            // `PtyPool::survives_quit`).
             remote.push(state.pty_pool.survives_quit(id));
         }
     }
@@ -11430,11 +11484,22 @@ pub fn run() {
                 boot: Arc::clone(&boot_gate),
                 services: Arc::default(),
             });
-            let orbit_runs: orbit::run::SharedRuns = orbit::run::Runs::new(
-                orbit::run::TauriHost::new(app.handle().clone()),
-                Arc::clone(&store),
-                orbit::run::default_root(),
-            );
+            // Com o daemon, o run aberto no banco pode ter sessão viva lá: o
+            // boot decide ([`orbit::run::Runs::restore`]). Sem ele, fecha já.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let restoring = pty_pool.has_daemon();
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let restoring = false;
+            let orbit_host = orbit::run::TauriHost::new(app.handle().clone());
+            let orbit_runs: orbit::run::SharedRuns = if restoring {
+                orbit::run::Runs::new_restoring(
+                    orbit_host,
+                    Arc::clone(&store),
+                    orbit::run::default_root(),
+                )
+            } else {
+                orbit::run::Runs::new(orbit_host, Arc::clone(&store), orbit::run::default_root())
+            };
             app.manage(orbit_runs);
             app.manage(orbit::service::ServiceLogs::default());
             app.manage(orbit::service::StartedContainers::default());
@@ -12069,15 +12134,16 @@ pub fn run() {
             }
             if matches!(event, tauri::RunEvent::Exit) {
                 // Antes do `kill_all`: o run fecha como "o TYBA fechou", e a
-                // saída dos processos mortos aqui não vira "falhou".
+                // saída dos processos mortos aqui não vira "falhou". O run com
+                // agente que segue no daemon fica aberto: o boot o religa.
                 if let Some(runs) = app_handle.try_state::<orbit::run::SharedRuns>() {
                     runs.close_for_quit();
                 }
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     // D4: com a chave, o que mora no daemon só desliga — o
-                    // processo segue lá e o próximo boot o religa. A sessão
-                    // do Orbit não: fica para o `kill_all` (provisório até a
-                    // D5 fatia 3, ver `PtyPool::survives_quit`).
+                    // processo segue lá e o próximo boot o religa (o agente
+                    // do Orbit também, D5). O nó Terminal/Processo do Orbit
+                    // morre aqui (ver `PtyPool::survives_quit`).
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if daemon::client::enabled() {
                         state
@@ -12146,6 +12212,54 @@ mod hermetic_git_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v6 + D5 fatia 3: o boot separa o que o daemon tem vivo. Aba da grade
+    /// ligada a outro app (outra instância no mesmo daemon e banco) não
+    /// religa, mas também não conta como morta; a do Orbit vai ao run com a
+    /// marca; o que não é de ninguém aqui (sem sessão, sem varredura) fica.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_boot_sorts_the_daemon_ptys_and_skips_another_instances() {
+        use daemon::protocol::{PtyInfo, Sweep};
+        let info = |sweep: Sweep, attached: bool| PtyInfo {
+            id: uuid::Uuid::new_v4(),
+            pid: Some(1),
+            cols: 80,
+            rows: 24,
+            exited: None,
+            meta: None,
+            sweep,
+            attached,
+        };
+        let grid_free = info(Sweep::Never, false);
+        let grid_other = info(Sweep::Never, true);
+        let orbit_free = info(Sweep::OnKill, false);
+        let orbit_other = info(Sweep::OnKillAndExit, true);
+        let stranger = info(Sweep::Never, false);
+        let known = [grid_free.id, grid_other.id];
+        let sorted = sort_boot_ptys(
+            vec![
+                grid_free.clone(),
+                grid_other.clone(),
+                orbit_free.clone(),
+                orbit_other.clone(),
+                stranger,
+            ],
+            |id| known.contains(&id),
+        );
+        assert_eq!(sorted.grid, vec![grid_free.clone()]);
+        assert_eq!(
+            sorted.grid_alive,
+            std::collections::HashSet::from([grid_free.id, grid_other.id])
+        );
+        assert_eq!(
+            sorted.orbit,
+            std::collections::HashMap::from([
+                (orbit_free.id.to_string(), false),
+                (orbit_other.id.to_string(), true),
+            ])
+        );
+    }
 
     /// Nó Terminal (sessão efêmera): o histórico dele responde, o mais
     /// recente primeiro — o item que o ↑ escolhe. Sessão que não é efêmera:

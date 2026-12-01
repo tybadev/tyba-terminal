@@ -84,8 +84,8 @@ fn agent_working(s: &Snapshot) -> bool {
 
 /// Divide as sessões rodando entre as que seguem vivas no daemon (`kept`) e
 /// as que morrem no `kill_all` (`killed`). `remote`: cada sessão rodando
-/// sobrevive no daemon (`PtyPool::survives_quit` — a do Orbit não, até a D5
-/// fatia 3)? Sem a chave do daemon, nada é mantido.
+/// sobrevive no daemon (`PtyPool::survives_quit` — o agente do Orbit sim, o
+/// nó Terminal/Processo não)? Sem a chave do daemon, nada é mantido.
 pub fn split(remote: &[bool], daemon: bool) -> (usize, usize) {
     let kept = if daemon {
         remote.iter().filter(|r| **r).count()

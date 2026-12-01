@@ -340,9 +340,22 @@ fn turn_from_tail(tail: &TurnTail) -> AgentTurn {
     }
 }
 
+/// O primeiro turno que fechou com o app fechado (D5 fatia 3): o `Stop` foi
+/// a um socket sem ninguém, e quem diz é o transcript do Claude. `None`: o
+/// turno segue aberto (ou não dá para saber) e o vigia o espera.
+pub fn closed_turn(transcript: &Path) -> Option<AgentTurn> {
+    crate::status::transcript::claude_turn_closed(transcript).then(|| {
+        turn_from_tail(&TurnTail {
+            transcript_path: Some(transcript.to_path_buf()),
+            ..TurnTail::default()
+        })
+    })
+}
+
 /// Espera o primeiro turno numa thread e chama `on_turn` uma vez. O agente
-/// continua vivo depois; isto só avisa o Run. Com `on_exit` (o orquestrador),
-/// segue olhando a sessão pelo mesmo estado e chama `on_exit` quando ela sai.
+/// continua vivo depois; isto só avisa o Run. Com `on_exit`, segue olhando
+/// a sessão pelo mesmo estado e chama `on_exit` quando ela sai — também
+/// quando sai antes de fechar o turno, depois do `on_turn(Exited)`.
 /// `on_state` recebe o estado a cada poll (o turno fechado só depois do
 /// `on_turn`): é o que entrega a fila da conversa. Com `context` (o
 /// `context.md` que o `on_turn` grava), cada turno seguinte que fecha com
@@ -365,7 +378,13 @@ pub fn watch_first_turn(
                     }
                     std::thread::sleep(TURN_POLL)
                 }
-                TurnState::Gone => return on_turn(AgentTurn::Exited),
+                TurnState::Gone => {
+                    on_turn(AgentTurn::Exited);
+                    if let Some(on_exit) = on_exit {
+                        on_exit();
+                    }
+                    return;
+                }
                 TurnState::Ended => {
                     std::thread::sleep(TURN_SETTLE);
                     let tail = tail.lock().expect("turn tail lock").clone();
@@ -374,31 +393,57 @@ pub fn watch_first_turn(
                 }
             }
         }
-        let Some(on_exit) = on_exit else { return };
-        let mut ended = true;
-        loop {
-            let status = status();
-            let state = turn_state(status.as_ref());
-            if state == TurnState::Gone {
-                break;
-            }
-            if state == TurnState::Ended && !ended {
-                std::thread::sleep(TURN_SETTLE);
-                let tail = tail.lock().expect("turn tail lock").clone();
-                if let (Some(path), AgentTurn::Done { text: Some(text) }) =
-                    (&context, turn_from_tail(&tail))
-                {
-                    let _ = std::fs::write(path, context_markdown(&text));
-                }
-            }
-            ended = state == TurnState::Ended;
-            if let Some(s) = peer_state(status.as_ref()) {
-                on_state(s, waiting_you(status.as_ref()));
-            }
-            std::thread::sleep(TURN_POLL);
+        if let Some(on_exit) = on_exit {
+            watch_after_turn_here(&status, &tail, on_exit, &on_state, context.as_deref());
         }
-        on_exit();
     });
+}
+
+/// [`watch_first_turn`] depois do primeiro turno, para o agente religado no
+/// boot (D5 fatia 3) que já tinha fechado o primeiro antes do ⌘Q: só o
+/// `on_state`, o `context.md` de cada turno novo e o `on_exit`.
+pub fn watch_after_turn(
+    status: impl Fn() -> Option<SessionStatus> + Send + 'static,
+    tail: SharedTurnTail,
+    on_exit: Box<dyn FnOnce() + Send>,
+    on_state: OnState,
+    context: Option<PathBuf>,
+) {
+    std::thread::spawn(move || {
+        watch_after_turn_here(&status, &tail, on_exit, &on_state, context.as_deref())
+    });
+}
+
+fn watch_after_turn_here(
+    status: &dyn Fn() -> Option<SessionStatus>,
+    tail: &SharedTurnTail,
+    on_exit: Box<dyn FnOnce() + Send>,
+    on_state: &OnState,
+    context: Option<&Path>,
+) {
+    let mut ended = true;
+    loop {
+        let status = status();
+        let state = turn_state(status.as_ref());
+        if state == TurnState::Gone {
+            break;
+        }
+        if state == TurnState::Ended && !ended {
+            std::thread::sleep(TURN_SETTLE);
+            let tail = tail.lock().expect("turn tail lock").clone();
+            if let (Some(path), AgentTurn::Done { text: Some(text) }) =
+                (context, turn_from_tail(&tail))
+            {
+                let _ = std::fs::write(path, context_markdown(&text));
+            }
+        }
+        ended = state == TurnState::Ended;
+        if let Some(s) = peer_state(status.as_ref()) {
+            on_state(s, waiting_you(status.as_ref()));
+        }
+        std::thread::sleep(TURN_POLL);
+    }
+    on_exit();
 }
 
 /// O que o vigia da sessão avisa a cada poll: o estado para a conversa e,
@@ -487,8 +532,9 @@ fn peer_state(status: Option<&SessionStatus>) -> Option<PeerState> {
 }
 
 /// O estado da pasta na largada do nó. Sem repo git não há snapshot (e o nó
-/// não produz diff).
-#[derive(Debug, Clone)]
+/// não produz diff). Vai ao disco na pasta do run (D5 fatia 3): o agente
+/// religado no boot fecha o turno contra a largada de antes do ⌘Q.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     root: PathBuf,
     base: String,
@@ -544,6 +590,18 @@ pub fn snapshot(dir: &Path) -> Option<Snapshot> {
         base,
         untracked,
     })
+}
+
+impl Snapshot {
+    /// O snapshot lido do disco (`launch.json`) serve para o nó de `dir`: o
+    /// `base` é um sha (40 ou 64 hex — nada que o `git diff` leia como
+    /// opção, como `--output=`) e a raiz é o repositório de `dir` hoje.
+    pub fn fits(&self, dir: &Path) -> bool {
+        let hex =
+            matches!(self.base.len(), 40 | 64) && self.base.bytes().all(|b| b.is_ascii_hexdigit());
+        hex && crate::repo::toplevel(dir)
+            .is_some_and(|top| crate::repo::canonicalize_or(&top) == self.root)
+    }
 }
 
 /// `git diff <snapshot>` mais cada arquivo não rastreado que surgiu depois da
@@ -954,6 +1012,45 @@ mod tests {
         assert_eq!(rx.recv_timeout(wait).unwrap(), "saiu");
     }
 
+    /// A sessão que sai antes de fechar o turno avisa o turno e a saída: é
+    /// a saída que tira o agente do "Retomar".
+    #[test]
+    fn watcher_reports_the_exit_before_the_first_turn_too() {
+        use std::sync::{mpsc, Arc, Mutex};
+        let (tx, rx) = mpsc::channel();
+        let turn_tx = tx.clone();
+        watch_first_turn(
+            || None,
+            Arc::new(Mutex::new(TurnTail::default())),
+            Box::new(move |turn| turn_tx.send(format!("{turn:?}")).unwrap()),
+            Some(Box::new(move || tx.send("saiu".into()).unwrap())),
+            Box::new(|_, _| {}),
+            None,
+        );
+        let wait = Duration::from_secs(10);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), "Exited");
+        assert_eq!(rx.recv_timeout(wait).unwrap(), "saiu");
+    }
+
+    /// Fixture sintética: o turno fechado no transcript vira o turno do nó,
+    /// com a fala final; o aberto, nada.
+    #[test]
+    fn closed_turn_reads_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversa.jsonl");
+        let user = r#"{"type":"user","message":{"content":"faça"}}"#;
+        let done = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"feito com o app fechado"}]}}"#;
+        std::fs::write(&path, user).unwrap();
+        assert_eq!(closed_turn(&path), None);
+        std::fs::write(&path, format!("{user}\n{done}\n")).unwrap();
+        assert_eq!(
+            closed_turn(&path),
+            Some(AgentTurn::Done {
+                text: Some("feito com o app fechado".into())
+            })
+        );
+    }
+
     #[test]
     fn context_carries_the_last_turn_not_the_first() {
         use std::sync::{mpsc, Arc, Mutex};
@@ -1005,6 +1102,53 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&context).unwrap(),
             "resposta do último turno"
+        );
+    }
+
+    /// D5 fatia 3: o agente religado no boot depois do primeiro turno. O
+    /// vigia não espera turno nenhum: avisa cada estado, regrava o
+    /// `context.md` no turno que fecha e chama a saída.
+    #[test]
+    fn the_watcher_after_the_first_turn_reports_state_context_and_exit() {
+        use std::sync::{mpsc, Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let context = dir.path().join("context.md");
+        let tail = Arc::new(Mutex::new(TurnTail {
+            last_message: Some("o turno de depois do boot".into()),
+            ..TurnTail::default()
+        }));
+        // Trabalha, fecha o turno, sai.
+        let states = Arc::new(Mutex::new(vec![
+            None,
+            Some(SessionStatus::Idle { summary: None }),
+            Some(SessionStatus::Running),
+        ]));
+        let status = move || {
+            let mut s = states.lock().unwrap();
+            if s.len() > 1 {
+                s.pop().unwrap()
+            } else {
+                s[0].clone()
+            }
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::clone(&seen);
+        watch_after_turn(
+            status,
+            tail,
+            Box::new(move || tx.send(()).unwrap()),
+            Box::new(move |state, _| sink.lock().unwrap().push(state)),
+            Some(context.clone()),
+        );
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![PeerState::Working, PeerState::Ready]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&context).unwrap(),
+            "o turno de depois do boot"
         );
     }
 
@@ -1061,6 +1205,27 @@ mod tests {
         assert!(patch.contains("+depois"), "{patch}");
         assert!(!patch.contains("+antes"), "{patch}");
         assert!(!patch.contains("velho.txt"), "{patch}");
+    }
+
+    #[test]
+    fn a_snapshot_from_disk_fits_only_its_own_repo_with_a_sha_base() {
+        let dir = repo();
+        let snap = snapshot(dir.path()).unwrap();
+        assert!(snap.fits(dir.path()));
+        let other = repo();
+        assert!(!snap.fits(other.path()), "raiz de outro repositório");
+        for base in ["--output=/tmp/x", "HEAD", "abc", &"g".repeat(40)] {
+            let bad = Snapshot {
+                base: base.to_string(),
+                ..snap.clone()
+            };
+            assert!(!bad.fits(dir.path()), "{base}");
+        }
+        let long = Snapshot {
+            base: "a".repeat(64),
+            ..snap.clone()
+        };
+        assert!(long.fits(dir.path()), "sha-256");
     }
 
     #[test]
