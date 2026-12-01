@@ -47,6 +47,7 @@ import {
   authAlertMessageKey,
   exitedSessionNotice,
 } from "../lib/authAlert";
+import { exitedBar } from "../lib/previousVersion";
 import {
   COLOR_QUERY_OSC,
   QUERY_SEQUENCES,
@@ -307,6 +308,13 @@ interface Props {
   onResumeAgent?: () => void;
   onDismissResume?: () => void;
   /**
+   * D6: a sessão desta aba morta segue rodando num daemon de versão anterior
+   * do TYBA. A faixa diz isso e o "Encerrar" mata a sessão lá; o core reabre
+   * um shell novo no pane. Vence a faixa de sempre (ver `exitedBar`).
+   */
+  previousVersion?: boolean;
+  onEndPrevious?: () => void;
+  /**
    * O irmão do `resumeNotice` para shell: o restart trouxe de volta um shell em
    * que rodava uma conversa do Claude, e ela ainda pode ser retomada. Quem
    * decide se aparece é o core (`shell_resume_offer`); o clique só emite a
@@ -519,6 +527,8 @@ export function TerminalView({
   onSplit,
   remoteNotice,
   resumeNotice,
+  previousVersion = false,
+  onEndPrevious,
   onResumeAgent,
   onDismissResume,
   shellResumeNotice,
@@ -1415,10 +1425,11 @@ export function TerminalView({
   // mostrar a razão junto do convite de retomar, não só "retomar conversa"
   // sem dizer por quê -- ver `exitedSessionNotice`. A razão tem prioridade
   // (tone red) quando existe; sem ela, cai no convite puro de sempre.
-  const exitedNotice = exitedSessionNotice(
-    authAlert?.kind ?? null,
-    resumeNotice ?? null,
+  const bar = exitedBar(
+    previousVersion,
+    exitedSessionNotice(authAlert?.kind ?? null, resumeNotice ?? null),
   );
+  const exitedNotice = bar?.kind === "exited" ? bar.notice : null;
 
   return (
     <>
@@ -1446,6 +1457,16 @@ export function TerminalView({
         onAction={onResumeShell}
         dismissLabel={onDismissShellResume ? i18n.t("agentResumeIgnore") : undefined}
         onDismiss={onDismissShellResume}
+      />
+    )}
+    {bar?.kind === "previous" && rect && visible && exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="amber"
+        icon={<Info size={12} weight="fill" />}
+        message={i18n.t("previousVersionTab")}
+        actionLabel={onEndPrevious ? i18n.t("previousVersionEnd") : undefined}
+        onAction={onEndPrevious}
       />
     )}
     {exitedNotice && rect && visible && exited && (

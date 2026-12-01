@@ -1127,6 +1127,20 @@ export const resumeShellConversation = (id: SessionId) =>
 export const dismissShellResumeOffer = (id: SessionId) =>
   invoke<void>("dismiss_shell_resume_offer", { id });
 
+/** Abas cuja sessão segue rodando num daemon de versão anterior do TYBA
+ * (D6): o core as deixa mortas e marcadas em vez de abrir shell novo. */
+export const previousVersionSessions = () =>
+  invoke<SessionId[]>("previous_version_sessions");
+
+/** Encerra a sessão da aba no daemon antigo e reabre um shell novo nela. */
+export const endPreviousSession = (id: SessionId) =>
+  invoke<void>("end_previous_session", { id });
+
+export const onPreviousVersionChanged = (
+  handler: (ids: SessionId[]) => void,
+): Promise<UnlistenFn> =>
+  listen<SessionId[]>("daemon://previous-changed", (e) => handler(e.payload));
+
 export const onAgentDetected = (
   handler: (p: AgentDetectedPayload) => void,
 ): Promise<UnlistenFn> =>

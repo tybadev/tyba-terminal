@@ -1363,7 +1363,7 @@ fn sessions_left_in_an_older_daemon_are_listed_and_killed_by_it() {
         [free.to_string()].into()
     );
 
-    assert_eq!(super::previous::kill(&found), 1);
+    assert_eq!(super::previous::kill(&found), vec![free]);
     let deadline = Instant::now() + Duration::from_secs(5);
     while alive_pid(free_pid) {
         assert!(
@@ -1384,7 +1384,17 @@ fn fake_old_daemon(
     v: u32,
     ptys: Vec<super::protocol::PtyInfo>,
 ) -> Arc<parking_lot::Mutex<Vec<Uuid>>> {
-    let published = publish(&dir.socket()).unwrap();
+    fake_daemon_at(&dir.socket(), v, 0, ptys)
+}
+
+/// [`fake_old_daemon`] em `socket`, dizendo `pid` no `hello`.
+fn fake_daemon_at(
+    socket: &Path,
+    v: u32,
+    pid: u32,
+    ptys: Vec<super::protocol::PtyInfo>,
+) -> Arc<parking_lot::Mutex<Vec<Uuid>>> {
+    let published = publish(socket).unwrap();
     let killed: Arc<parking_lot::Mutex<Vec<Uuid>>> = Arc::default();
     let record = Arc::clone(&killed);
     std::thread::spawn(move || {
@@ -1398,7 +1408,7 @@ fn fake_old_daemon(
                     header: Request::Hello { v: asked },
                     ..
                 })) if asked == v => {
-                    let _ = write_frame(&mut out, &Frame::new(Reply::HelloOk { v, pid: 0 }));
+                    let _ = write_frame(&mut out, &Frame::new(Reply::HelloOk { v, pid }));
                 }
                 _ => {
                     let message = format!("protocolo do daemon é a versão {v}");
@@ -1451,11 +1461,13 @@ fn an_older_daemon_is_spoken_to_in_its_own_version() {
     let (live, gone) = (Uuid::new_v4(), Uuid::new_v4());
     let killed = fake_old_daemon(&dir, 3, vec![info(live, None), info(gone, Some(Some(0)))]);
 
-    let found = super::previous::find(&current_socket(&dir));
+    // Sem outra instância do TYBA: a v3 não diz quem está ligado, e só
+    // sem outro app rodando "ligado" deixa de ser "não sei".
+    let found = super::previous::find_with(&current_socket(&dir), &|| false, &|_| {}, 0);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].alive, vec![live], "a que já saiu não conta");
     // As duas saem da tabela; só a viva conta como encerrada.
-    assert_eq!(super::previous::kill(&found), 1);
+    assert_eq!(super::previous::kill(&found), vec![live]);
     let mut killed = killed.lock().clone();
     killed.sort();
     let mut want = vec![live, gone];
@@ -1497,4 +1509,65 @@ fn an_exited_pty_still_in_the_table_keeps_the_daemon_alive() {
     assert!(matches!(client.next(), Reply::Ok { .. }));
     drop(client);
     assert!(exits_within(&handle, Duration::from_secs(5)), "não saiu");
+}
+
+/// Gate do #489: daemon v<6 não diz se um app está ligado. Com outra
+/// instância do TYBA rodando, nada dele é oferecido (nem morre): as vivas
+/// ficam de fora, como as de outra instância.
+#[test]
+fn an_older_daemon_without_attached_is_not_offered_while_another_tyba_runs() {
+    let dir = Dir::new();
+    let live = Uuid::new_v4();
+    let killed = fake_old_daemon(&dir, 3, vec![info(live, None)]);
+    let found = super::previous::find_with(&current_socket(&dir), &|| true, &|_| {}, 0);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].alive.is_empty());
+    assert_eq!(found[0].held, vec![live]);
+    assert!(super::previous::kill(&found).is_empty());
+    assert!(killed.lock().is_empty(), "matou o que não sabe de quem é");
+}
+
+/// Gate do #489: daemon de versão mais nova não é "anterior": nada é
+/// oferecido, e as sessões vivas dele ficam de fora (o Orbit não as dá por
+/// mortas).
+#[test]
+fn a_newer_daemon_is_never_offered() {
+    let dir = Dir::new();
+    let live = Uuid::new_v4();
+    let newer = PROTOCOL_VERSION + 1;
+    let socket = dir.0.join(super::previous::socket_name(newer));
+    let killed = fake_daemon_at(&socket, newer, 0, vec![info(live, None)]);
+    let current = dir.0.join(super::previous::socket_name(PROTOCOL_VERSION));
+    let found = super::previous::find_with(&current, &|| false, &|_| {}, 0);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].alive.is_empty());
+    assert_eq!(found[0].held, vec![live]);
+    assert!(super::previous::kill(&found).is_empty());
+    assert!(killed.lock().is_empty());
+}
+
+/// Gate do #489: o daemon de antes do D6 (não sai sozinho) sem nenhuma
+/// sessão viva nem ligada sai já na procura: as entradas que saíram deixam
+/// a tabela e ele recebe o SIGTERM — o pid que ele disse é o do peer.
+#[test]
+fn an_empty_legacy_daemon_is_terminated() {
+    let dir = Dir::new();
+    let gone = Uuid::new_v4();
+    let killed = fake_daemon_at(
+        &dir.socket(),
+        6,
+        std::process::id(),
+        vec![info(gone, Some(Some(0)))],
+    );
+    let signaled = std::sync::Mutex::new(Vec::new());
+    // `own` 0: neste teste o daemon de mentira mora no próprio processo.
+    let found = super::previous::find_with(
+        &current_socket(&dir),
+        &|| false,
+        &|pid| signaled.lock().unwrap().push(pid),
+        0,
+    );
+    assert!(found.is_empty(), "nada a mostrar");
+    assert_eq!(*killed.lock(), vec![gone]);
+    assert_eq!(*signaled.lock().unwrap(), vec![std::process::id()]);
 }

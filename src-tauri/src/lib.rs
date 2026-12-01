@@ -10972,8 +10972,27 @@ fn run_boot(
         Vec::new()
     };
 
+    // D6: a aba da grade cuja sessão ficou no daemon antigo não reabre como
+    // shell novo: fica marcada "rodando numa versão anterior", com o
+    // Encerrar dela ([`end_previous_session`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let previous_tabs: std::collections::HashSet<SessionId> = previous
+        .iter()
+        .flat_map(|p| p.alive.iter().copied())
+        .filter(|id| sessions.get(*id).is_some())
+        .collect();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let kept_tabs: std::collections::HashSet<SessionId> =
+        alive_ids.union(&previous_tabs).copied().collect();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let kept_tabs = alive_ids.clone();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(left) = app.try_state::<daemon::previous::Left>() {
+        left.set(previous.clone(), previous_tabs);
+    }
+
     let span = boot::Span::start("resume_startup");
-    let remap = resume_startup(&app, &store, &sessions, &pty_pool, &alive_ids);
+    let remap = resume_startup(&app, &store, &sessions, &pty_pool, &kept_tabs);
     let valid: std::collections::HashSet<SessionId> =
         sessions.list().iter().map(|s| s.id).collect();
     span.end_with(format!(
@@ -11028,7 +11047,7 @@ fn run_boot(
         ) {
             let span = boot::Span::start("orbit.restore");
             runs.restore_with(
-                &orbit_alive,
+                &orbit_boot_alive(orbit_alive.clone(), &daemon::previous::held_ids(&previous)),
                 &daemon::previous::alive_ids(&previous),
                 &|g| orbit_resume_graph(&state, g),
             );
@@ -11198,31 +11217,165 @@ fn spawn_boot(
         .expect("failed to spawn boot thread");
 }
 
+/// D6: o boot do Orbit trata a sessão viva num daemon de outra versão que
+/// não é deste app oferecer ([`daemon::previous::held_ids`]: ligada a outra
+/// instância, de daemon mais novo, ou "não sei") como a ligada a outro app:
+/// nada religa, fecha nem vai ao "Retomar".
+pub(crate) fn orbit_boot_alive(
+    mut alive: std::collections::HashMap<String, bool>,
+    held: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, bool> {
+    for session in held {
+        alive.insert(session.clone(), true);
+    }
+    alive
+}
+
 /// D6: o app foi atualizado com sessões vivas no daemon da versão de antes.
 /// Elas não voltam nesta (o daemon de antes fala outra versão), mas seguem
 /// rodando: o dono vê quantas e escolhe encerrá-las — cada uma pelo próprio
-/// daemon, com a varredura de lá — ou deixá-las.
+/// daemon, com a varredura de lá — ou deixá-las. O botão padrão (Return) é
+/// "Deixar rodando": só o clique em "Encerrar" encerra.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn offer_to_end_previous(app: &AppHandle, found: Vec<daemon::previous::Previous>) {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+    };
 
     let alive = found.iter().map(|p| p.alive.len()).sum();
     let Some(message) = daemon::previous::prompt(alive) else {
         return;
     };
+    let handle = app.clone();
     app.dialog()
         .message(message)
         .title(daemon::previous::PROMPT_TITLE)
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
-            "Encerrar".into(),
-            "Deixar rodando".into(),
+            daemon::previous::KEEP_LABEL.into(),
+            daemon::previous::END_LABEL.into(),
         ))
-        .show(move |end| {
-            if end {
-                std::thread::spawn(move || daemon::previous::kill(&found));
+        .show_with_result(move |result| {
+            let clicked = match &result {
+                MessageDialogResult::Custom(label) => Some(label.as_str()),
+                _ => None,
+            };
+            if daemon::previous::ends(clicked) {
+                std::thread::spawn(move || {
+                    let killed = daemon::previous::kill(&found);
+                    previous_killed(&handle, &killed);
+                });
             }
         });
+}
+
+/// Sessões que o dono encerrou num daemon de versão anterior (aviso, aba ou
+/// menu): vale como o ■ — o agente do Orbit delas não vai ao "Retomar" — e
+/// a aba de cada uma deixa de estar marcada e reabre como shell novo.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn previous_killed(app: &AppHandle, killed: &[uuid::Uuid]) {
+    if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
+        let sessions: Vec<String> = killed.iter().map(uuid::Uuid::to_string).collect();
+        runs.previous_ended(&sessions);
+    }
+    let Some(left) = app.try_state::<daemon::previous::Left>() else {
+        return;
+    };
+    for tab in left.ended(killed) {
+        reopen_previous_tab(app, tab);
+    }
+    let _ = app.emit(PREVIOUS_CHANGED_EVENT, left.tabs());
+}
+
+/// As abas marcadas "rodando numa versão anterior" mudaram.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PREVIOUS_CHANGED_EVENT: &str = "daemon://previous-changed";
+
+/// A aba da sessão que morreu no daemon antigo: o shell reabre na mesma
+/// pasta, no mesmo pane (como o boot faria). Aba de agente fica como as
+/// mortas de sempre (o "Retomar conversa" dela já não abre um segundo).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reopen_previous_tab(app: &AppHandle, old: SessionId) {
+    let state = app.state::<AppState>();
+    let Some(session) = state.sessions.get(old) else {
+        return;
+    };
+    if !matches!(session.kind, SessionKind::Shell) {
+        return;
+    }
+    let handle = app.clone();
+    let opts = CreateSessionOpts {
+        kind: SessionKind::Shell,
+        title: Some(session.title.clone()),
+        cwd: session.cwd.clone().filter(|cwd| cwd.is_dir()),
+        cols: 100,
+        rows: 30,
+        worktree_task: None,
+        attach_existing: false,
+        shell: None,
+        inherit_cwd_from: None,
+        initial_prompt: None,
+        agent_model: None,
+        prepared_worktree: None,
+    };
+    match state
+        .sessions
+        .create_shell_session(app.clone(), &state.pty_pool, opts, move |id| {
+            session_exited(&handle, id)
+        }) {
+        Ok(fresh) => {
+            if let Err(e) = state.layout.replace_session(old, fresh.id) {
+                eprintln!("tyba: a aba {old} não trocou de sessão ({e})");
+            }
+            state.sessions.forget(old);
+            emit_layout(app, &state);
+        }
+        Err(e) => eprintln!("tyba: shell novo na aba {old} não abriu: {e}"),
+    }
+}
+
+/// As abas marcadas "rodando numa versão anterior" (D6).
+#[tauri::command]
+async fn previous_version_sessions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<SessionId>, String> {
+    let _ = wait_for_boot(Arc::clone(&state.boot)).await;
+    Ok(app
+        .try_state::<daemon::previous::Left>()
+        .map(|left| left.tabs())
+        .unwrap_or_default())
+}
+
+/// O "Encerrar" da aba marcada (D6): mata a sessão dela no daemon antigo
+/// (o kill e a varredura de lá) e reabre um shell novo no pane.
+#[tauri::command]
+async fn end_previous_session(app: AppHandle, id: SessionId) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let found = app
+            .try_state::<daemon::previous::Left>()
+            .and_then(|left| left.take_tab(id))
+            .ok_or("esta aba não está numa versão anterior")?;
+        tauri::async_runtime::spawn_blocking(move || {
+            daemon::previous::kill_one(&found, id);
+            // Morta agora ou já antes: a aba deixa a marca e reabre.
+            reopen_previous_tab(&app, id);
+            if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
+                runs.previous_ended(&[id.to_string()]);
+            }
+            if let Some(left) = app.try_state::<daemon::previous::Left>() {
+                let _ = app.emit(PREVIOUS_CHANGED_EVENT, left.tabs());
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (app, id);
+        Err("sem daemon nesta plataforma".into())
+    }
 }
 
 /// Um diálogo de saída por vez: ⌘Q de novo com ele aberto não empilha outro.
@@ -11571,6 +11724,7 @@ pub fn run() {
                 orbit::run::Runs::new(orbit_host, Arc::clone(&store), orbit::run::default_root())
             };
             app.manage(orbit_runs);
+            app.manage(daemon::previous::Left::default());
             app.manage(orbit::service::ServiceLogs::default());
             app.manage(orbit::service::StartedContainers::default());
             app.manage(orbit::browser::BrowserViews::default());
@@ -12017,6 +12171,8 @@ pub fn run() {
             resume_agent_session,
             resume_shell_conversation,
             dismiss_shell_resume_offer,
+            previous_version_sessions,
+            end_previous_session,
             open_subagent_viewer,
             agents_drawer_list,
             agents_drawer_open,
