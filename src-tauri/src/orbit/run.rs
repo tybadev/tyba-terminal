@@ -2228,55 +2228,71 @@ fn close_interrupted_runs(
     let t = now();
     let mut interrupted = Vec::new();
     let mut kept = Vec::new();
-    for mut run in open {
-        let graph = store
-            .get_orbit_graph(&run.graph_id)
-            .ok()
-            .flatten()
-            .map(|s| s.value);
-        // Sessão que saiu antes tirou o `resume` do nó: o que sobra estava vivo.
-        interrupted.extend(super::resume::interrupted_agents(
-            &run,
-            graph.as_ref(),
-            t,
-            |s| !in_daemon.contains(s),
-            |_| None,
-        ));
-        let elsewhere: Vec<(String, String)> = run
-            .nodes
-            .iter()
-            .filter_map(|(id, n)| {
-                let s = n.session_id.as_ref().filter(|s| in_daemon.contains(*s))?;
-                Some((id.clone(), s.clone()))
-            })
-            .collect();
-        let reasons: HashMap<String, String> = elsewhere
-            .iter()
-            .filter_map(|(id, _)| {
-                let n = run.nodes.get(id)?;
-                Some((
-                    id.clone(),
-                    daemon_elsewhere(n, run_node_kind(&run, graph.as_ref(), id)),
-                ))
-            })
-            .collect();
-        run.close_interrupted(t);
-        for (id, session) in &elsewhere {
-            if let Some(n) = run.nodes.get_mut(id) {
-                n.session_id = Some(session.clone());
-                if n.reason.as_deref() == Some(APP_CLOSED) {
-                    n.reason = reasons.get(id).cloned();
-                }
-            }
-        }
-        if !elsewhere.is_empty() {
-            kept.push(run.id.clone());
-        }
-        if let Err(e) = store.save_orbit_run(&run) {
-            eprintln!("[orbit] fechar execução {}: {e}", run.id);
+    for run in open {
+        let id = run.id.clone();
+        let (lost, elsewhere) = close_kept_elsewhere(store, run, in_daemon, daemon_elsewhere, t);
+        interrupted.extend(lost);
+        if elsewhere {
+            kept.push(id);
         }
     }
     (interrupted, kept)
+}
+
+/// Fecha `run` como interrompido sabendo que as sessões em `elsewhere`
+/// seguem vivas num daemon que este boot não usa: essas não estão mortas —
+/// o agente delas não vai ao "Retomar" (seriam dois na mesma conversa) — e
+/// o nó guarda a sessão e a conversa, parado pelo motivo de `why`. As outras
+/// sessões morreram, e o agente delas vai ao "Retomar". Devolve esses
+/// agentes e se alguma sessão do run ficou lá.
+fn close_kept_elsewhere(
+    store: &Store,
+    mut run: Run,
+    elsewhere: &HashSet<String>,
+    why: fn(&NodeRun, Option<&NodeKind>) -> String,
+    t: u64,
+) -> (Vec<Interrupted>, bool) {
+    let graph = store
+        .get_orbit_graph(&run.graph_id)
+        .ok()
+        .flatten()
+        .map(|s| s.value);
+    // Sessão que saiu antes tirou o `resume` do nó: o que sobra estava vivo.
+    let interrupted = super::resume::interrupted_agents(
+        &run,
+        graph.as_ref(),
+        t,
+        |s| !elsewhere.contains(s),
+        |_| None,
+    );
+    let kept: Vec<(String, String)> = run
+        .nodes
+        .iter()
+        .filter_map(|(id, n)| {
+            let s = n.session_id.as_ref().filter(|s| elsewhere.contains(*s))?;
+            Some((id.clone(), s.clone()))
+        })
+        .collect();
+    let reasons: HashMap<String, String> = kept
+        .iter()
+        .filter_map(|(id, _)| {
+            let n = run.nodes.get(id)?;
+            Some((id.clone(), why(n, run_node_kind(&run, graph.as_ref(), id))))
+        })
+        .collect();
+    run.close_interrupted(t);
+    for (id, session) in &kept {
+        if let Some(n) = run.nodes.get_mut(id) {
+            n.session_id = Some(session.clone());
+            if n.reason.as_deref() == Some(APP_CLOSED) {
+                n.reason = reasons.get(id).cloned();
+            }
+        }
+    }
+    if let Err(e) = store.save_orbit_run(&run) {
+        eprintln!("[orbit] fechar execução {}: {e}", run.id);
+    }
+    (interrupted, !kept.is_empty())
 }
 
 /// Chave do `settings` com os runs já fechados cujo agente seguiu vivo no
@@ -2399,6 +2415,20 @@ fn daemon_elsewhere(n: &NodeRun, kind: Option<&NodeKind>) -> String {
         Some(what) => format!(
             "o TYBA abriu sem o daemon (outra versão ou TYBA_DAEMON desligado): {what} nele"
         ),
+    }
+}
+
+/// Motivo do nó cujo agente segue vivo no daemon de uma versão anterior do
+/// TYBA (D6): o app atualizado não o religa, e ele não vai ao "Retomar"
+/// enquanto vive lá. O de outro tipo de nó: [`previous_version`].
+pub const PREVIOUS_VERSION: &str =
+    "o TYBA foi atualizado com o agente rodando: ele segue na versão anterior";
+
+/// [`PREVIOUS_VERSION`] pelo tipo do nó ([`still_alive`]).
+fn previous_version(n: &NodeRun, kind: Option<&NodeKind>) -> String {
+    match still_alive(n, kind) {
+        None => PREVIOUS_VERSION.into(),
+        Some(what) => format!("o TYBA foi atualizado com ele rodando: {what} na versão anterior"),
     }
 }
 
@@ -3018,6 +3048,29 @@ impl<H: RunHost> Runs<H> {
 
     pub fn stop(&self, run_id: &str) -> Result<(), String> {
         self.halt(run_id, false)
+    }
+
+    /// O dono encerrou sessões que seguiam num daemon de versão anterior
+    /// (D6, pelo aviso da volta, pela aba ou pelo menu): vale como o ■ —
+    /// o agente delas não vai ao "Retomar" no boot seguinte. Tira da marca
+    /// os runs fechados com essas sessões.
+    pub fn previous_ended(&self, sessions: &[String]) {
+        if sessions.is_empty() {
+            return;
+        }
+        let mut mark = read_mark(&self.store, KEPT_CLOSED_KEY);
+        let before = mark.len();
+        mark.retain(|run_id| {
+            let Ok(Some(run)) = self.store.get_orbit_run(run_id) else {
+                return true;
+            };
+            !run.nodes
+                .values()
+                .any(|n| n.session_id.as_ref().is_some_and(|s| sessions.contains(s)))
+        });
+        if mark.len() != before {
+            save_mark(&self.store, KEPT_CLOSED_KEY, &mark);
+        }
     }
 
     /// O app vai fechar (`RunEvent::Exit`, antes do `kill_all`): cada run
@@ -6963,6 +7016,20 @@ impl<H: RunHost> Runs<H> {
         alive: &HashMap<String, bool>,
         load: &dyn Fn(&str) -> Result<Option<Graph>, String>,
     ) {
+        self.restore_with(alive, &HashSet::new(), load);
+    }
+
+    /// [`Runs::restore`] sabendo das sessões que seguem vivas num daemon de
+    /// versão anterior (`previous`, D6): o app atualizado não as religa nem
+    /// mata, e o agente delas não vai ao "Retomar" enquanto vive lá. O run
+    /// aberto com sessão lá fecha, e o nó guarda a sessão com o motivo
+    /// ([`previous_version`]); o dono a encerra pelo aviso da volta.
+    pub fn restore_with(
+        &self,
+        alive: &HashMap<String, bool>,
+        previous: &HashSet<String>,
+        load: &dyn Fn(&str) -> Result<Option<Graph>, String>,
+    ) {
         let t = now();
         let running = match self.store.list_running_orbit_runs() {
             Ok(runs) => runs,
@@ -6981,6 +7048,9 @@ impl<H: RunHost> Runs<H> {
         let kept_closed = take_mark(&self.store, KEPT_CLOSED_KEY);
         // Este boot alcança o daemon: ele diz o que está vivo.
         take_mark(&self.store, KEPT_SESSIONS_KEY);
+        // Runs que seguem marcados: a sessão está viva, mas não aqui (num
+        // daemon de versão anterior, ou de outra instância).
+        let mut still_kept: Vec<String> = Vec::new();
         let mut claimed: HashSet<String> = HashSet::new();
         // Vivas no daemon num run que fechou sem religá-las (o grafo não
         // abriu): não morrem como órfãs.
@@ -7000,10 +7070,26 @@ impl<H: RunHost> Runs<H> {
                 );
                 continue;
             }
+            if sessions.iter().any(|s| previous.contains(s)) {
+                let id = run.id.clone();
+                let (gone, kept) =
+                    close_kept_elsewhere(&self.store, run, previous, previous_version, t);
+                lost.extend(gone);
+                // Marcado: se a sessão morrer lá sozinha, o boot que não a
+                // achar em daemon nenhum manda o agente ao "Retomar".
+                if kept {
+                    still_kept.push(id);
+                }
+                continue;
+            }
             lost.extend(self.restore_run(run, alive, load, &mut spared, t));
         }
         // A poupada ainda é de ninguém: o laço dos runs fechados a religa.
         claimed.retain(|s| !spared.contains(s));
+        // Para o run já fechado, a sessão viva num daemon de versão anterior
+        // é como a ligada a outro app: nem religa, nem vai ao "Retomar".
+        let mut closed_alive = alive.clone();
+        closed_alive.extend(previous.iter().map(|s| (s.clone(), true)));
         let mut doubt = false;
         for graph in &graphs {
             // Todos, não só a janela do [`KEEP_RUNS`]: o `prune` guarda fora
@@ -7017,9 +7103,25 @@ impl<H: RunHost> Runs<H> {
                 }
             };
             for run in runs.into_iter().filter(|r| r.status != RunStatus::Running) {
-                lost.extend(self.restore_closed(run, graph, alive, &kept_closed, &mut claimed, t));
+                let elsewhere = run.nodes.values().any(|n| {
+                    n.session_id
+                        .as_ref()
+                        .is_some_and(|s| closed_alive.get(s) == Some(&true))
+                });
+                if elsewhere && kept_closed.contains(&run.id) {
+                    still_kept.push(run.id.clone());
+                }
+                lost.extend(self.restore_closed(
+                    run,
+                    graph,
+                    &closed_alive,
+                    &kept_closed,
+                    &mut claimed,
+                    t,
+                ));
             }
         }
+        add_mark(&self.store, KEPT_CLOSED_KEY, still_kept);
         if doubt {
             eprintln!("[orbit] boot: com execução ilegível, nenhuma sessão sem dono morre");
         } else {
@@ -12696,6 +12798,105 @@ mod tests {
                 assert_eq!(list, vec!["a".to_string()]);
             }
         }
+    }
+
+    /// D6: o TYBA foi atualizado com o agente vivo no daemon. O daemon de
+    /// antes (outra versão) segue com ele; o app novo tem o dele. O agente
+    /// não está morto: o run fecha com o motivo, o nó guarda a sessão e a
+    /// conversa, nada vai ao "Retomar" nem morre pelo daemon novo — nem
+    /// quando um boot sem o daemon já tinha marcado o run para decidir
+    /// depois. O dono o encerra pelo aviso da volta.
+    #[cfg(unix)]
+    #[test]
+    fn the_agent_left_in_a_previous_version_daemon_is_neither_resumed_nor_killed() {
+        for marked_before in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            let ((runs, _host, _app), _g, run_id, sa) = quit_mid_first_turn(dir.path(), &store);
+            drop(runs);
+            if marked_before {
+                // Um boot sem o daemon no meio: fecha o run e o marca.
+                let (runs, _host, _app) = pty_runs_on(dir.path().join("runs"), Arc::clone(&store));
+                drop(runs);
+                assert!(read_mark(&store, KEPT_CLOSED_KEY).contains(&run_id));
+            }
+
+            let (runs, host, _app) =
+                pty_runs_restoring(dir.path().join("runs"), Arc::clone(&store));
+            let previous = HashSet::from([sa.clone()]);
+            runs.restore_with(&HashMap::new(), &previous, &saved(&store));
+
+            let r = store.get_orbit_run(&run_id).unwrap().unwrap();
+            assert_eq!(r.status, RunStatus::Stopped, "{r:?}");
+            assert_eq!(r.nodes["a"].session_id.as_deref(), Some(sa.as_str()));
+            assert!(r.nodes["a"].resume.is_some());
+            if !marked_before {
+                assert_eq!(r.nodes["a"].reason.as_deref(), Some(PREVIOUS_VERSION));
+            }
+            assert!(runs.interrupted().is_empty(), "{:?}", runs.interrupted());
+            assert!(host.orphans.lock().is_empty());
+            assert!(host.reattached.lock().is_empty());
+            drop(runs);
+
+            // Outro boot com ele ainda vivo lá: segue fora do "Retomar".
+            let (runs, _host, _app) =
+                pty_runs_restoring(dir.path().join("runs"), Arc::clone(&store));
+            runs.restore_with(&HashMap::new(), &previous, &saved(&store));
+            assert!(runs.interrupted().is_empty(), "{:?}", runs.interrupted());
+            drop(runs);
+
+            // Depois ele morre lá sozinho: o boot que não o acha em daemon
+            // nenhum o manda ao "Retomar" (orbit/rules).
+            let (runs, _host, _app) =
+                pty_runs_restoring(dir.path().join("runs"), Arc::clone(&store));
+            runs.restore_with(&HashMap::new(), &HashSet::new(), &saved(&store));
+            let list: Vec<String> = runs.interrupted().into_iter().map(|i| i.node_id).collect();
+            assert_eq!(list, vec!["a".to_string()], "marked_before={marked_before}");
+        }
+    }
+
+    /// D6: "Encerrar" no aviso (ou na aba, ou no menu) vale como o ■: o
+    /// agente que o dono encerrou no daemon de versão anterior não vai ao
+    /// "Retomar" no boot seguinte (decisão do orquestrador, 2026-12-01).
+    #[cfg(unix)]
+    #[test]
+    fn ending_the_previous_version_agent_is_a_stop_not_a_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let ((runs, _host, _app), _g, _run_id, sa) = quit_mid_first_turn(dir.path(), &store);
+        drop(runs);
+        let (runs, _host, _app) = pty_runs_restoring(dir.path().join("runs"), Arc::clone(&store));
+        runs.restore_with(
+            &HashMap::new(),
+            &HashSet::from([sa.clone()]),
+            &saved(&store),
+        );
+        runs.previous_ended(std::slice::from_ref(&sa));
+        drop(runs);
+
+        let (runs, _host, _app) = pty_runs_restoring(dir.path().join("runs"), Arc::clone(&store));
+        runs.restore_with(&HashMap::new(), &HashSet::new(), &saved(&store));
+        assert!(runs.interrupted().is_empty(), "{:?}", runs.interrupted());
+    }
+
+    /// D6: o agente vivo num daemon de outra versão e ligado a outra
+    /// instância (ou de daemon mais novo) chega ao boot como "de outro app"
+    /// (`true`): o run dele não fecha nem vai ao "Retomar".
+    #[cfg(unix)]
+    #[test]
+    fn the_agent_held_by_another_instance_in_another_version_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let ((runs, _host, _app), _g, run_id, sa) = quit_mid_first_turn(dir.path(), &store);
+        drop(runs);
+        let (runs, host, _app) = pty_runs_restoring(dir.path().join("runs"), Arc::clone(&store));
+        let alive = crate::orbit_boot_alive(HashMap::new(), &HashSet::from([sa.clone()]));
+        runs.restore_with(&alive, &HashSet::new(), &saved(&store));
+        let r = store.get_orbit_run(&run_id).unwrap().unwrap();
+        assert_eq!(r.status, RunStatus::Running, "{r:?}");
+        assert!(runs.interrupted().is_empty(), "{:?}", runs.interrupted());
+        assert!(host.orphans.lock().is_empty());
+        assert!(host.reattached.lock().is_empty());
     }
 
     /// Gate do #484: o boot sem o daemon soma à lista do "Retomar" e à marca

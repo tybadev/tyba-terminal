@@ -12,6 +12,7 @@
 pub mod client;
 pub mod endpoint;
 pub mod host;
+pub mod previous;
 pub mod protocol;
 pub mod server;
 
@@ -23,12 +24,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DAEMON_MODE: &str = "_daemon";
-const SOCKET_FILE: &str = "daemon.sock";
 
 /// Na mesma pasta privada do canal e da CLI (`tyba` ou `tyba-dev`, por
-/// usuário): o app instalado e o build de dev têm daemons separados.
+/// usuário): o app instalado e o build de dev têm daemons separados. Um
+/// socket (e uma trava) por versão do protocolo (D6): o app atualizado sobe
+/// o daemon dele com o de antes ainda vivo, e encontra o de antes pelo nome
+/// ([`previous`]).
 pub fn resolve_daemon_socket_path() -> PathBuf {
-    crate::hook_ipc::channel::resolve_channel_socket_path().with_file_name(SOCKET_FILE)
+    crate::hook_ipc::channel::resolve_channel_socket_path()
+        .with_file_name(previous::socket_name(protocol::PROTOCOL_VERSION))
 }
 
 /// `tyba _daemon` no `main`, antes do app.

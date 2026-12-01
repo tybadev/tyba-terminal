@@ -323,6 +323,8 @@ const handlers: Record<string, Handler> = {
   detected_agent: () => null,
   prompt_queue_list: ({ id }) => ({ session_id: String(id), prompts: [], paused: null }),
   set_app_menu: () => null,
+  previous_version_sessions: () => [],
+  end_previous_session: () => null,
   splash_done: () => null,
 
   // Intenções que mudam o que a tela mostra: o core falso aplica e avisa.

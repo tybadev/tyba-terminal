@@ -373,6 +373,9 @@ import {
   writeToSession,
   type UpdateStatus,
   type BootFailure,
+  previousVersionSessions,
+  endPreviousSession,
+  onPreviousVersionChanged,
 } from "./lib/ipc";
 import { bootFailureTitleKey } from "./lib/bootFailure";
 import { hiddenApprovalIds as computeHiddenApprovalIds } from "./lib/notifications";
@@ -962,6 +965,53 @@ export default function App() {
   const [dismissedResumeInvites, setDismissedResumeInvites] = useState<
     Set<SessionId>
   >(() => new Set());
+  // D6: abas cuja sessão segue rodando num daemon de versão anterior. Quem
+  // decide é o core; aqui só a marca e o clique em "Encerrar".
+  const [previousTabs, setPreviousTabs] = useState<Set<SessionId>>(
+    () => new Set(),
+  );
+  // O "Encerrar" que não matou a sessão lá: o erro fica na faixa da aba.
+  const [previousErrors, setPreviousErrors] = useState<
+    Map<SessionId, string>
+  >(() => new Map());
+  const endPrevious = useCallback(
+    (sessionId: SessionId) => {
+      endPreviousSession(sessionId)
+        .then(() =>
+          setPreviousErrors((prev) => {
+            if (!prev.has(sessionId)) return prev;
+            const next = new Map(prev);
+            next.delete(sessionId);
+            return next;
+          }),
+        )
+        .catch((e) =>
+          setPreviousErrors((prev) =>
+            new Map(prev).set(sessionId, translateError(e, t)),
+          ),
+        );
+    },
+    [t],
+  );
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void previousVersionSessions()
+      .then((ids) => {
+        if (!cancelled) setPreviousTabs(new Set(ids));
+      })
+      .catch(() => {});
+    void onPreviousVersionChanged((ids) => {
+      if (!cancelled) setPreviousTabs(new Set(ids));
+    }).then((un) => {
+      if (cancelled) un();
+      else unlisten = un;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
   // Entrega C, F2/F3: a faixa de auth de RUNTIME (fase preflight vira toast,
   // não entra aqui -- ver o listener de `agent://auth-alert`). Some da tela
   // por dois caminhos: dispensa manual (`dismissAuthAlert`) ou a sessão
@@ -6333,6 +6383,9 @@ export default function App() {
               void resumeAgentConversation(s.id)
             }
             onDismissResume={() => dismissResumeInvite(s.id)}
+            previousVersion={previousTabs.has(s.id)}
+            onEndPrevious={() => endPrevious(s.id)}
+            previousError={previousErrors.get(s.id) ?? null}
             shellResumeNotice={
               !bare &&
               s.kind.type === "shell" &&

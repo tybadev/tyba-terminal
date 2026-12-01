@@ -217,6 +217,63 @@ fn procargs2(pid: u32) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// O executável e o primeiro argumento de um processo do mesmo usuário
+/// (D6: achar outra instância do TYBA). Processo de outro usuário, ou que
+/// não dá para ler: `None`.
+#[cfg(target_os = "macos")]
+pub(crate) fn exe_and_first_arg(pid: u32) -> Option<(std::path::PathBuf, Option<String>)> {
+    procargs2(pid).as_deref().and_then(procargs2_exe_argv1)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn exe_and_first_arg(pid: u32) -> Option<(std::path::PathBuf, Option<String>)> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    // O executável trocado por uma atualização aparece como "... (deleted)".
+    let exe = match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(path) => std::path::PathBuf::from(path),
+        None => exe,
+    };
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let first = cmdline
+        .split(|b| *b == 0)
+        .nth(1)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned());
+    Some((exe, first))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(dead_code)] // quem chama é o daemon, que só existe no macOS e no Linux
+pub(crate) fn exe_and_first_arg(_pid: u32) -> Option<(std::path::PathBuf, Option<String>)> {
+    None
+}
+
+/// O caminho do executável e o `argv[1]` de um buffer de `KERN_PROCARGS2`
+/// (formato em [`procargs2_environ`]). Puro, para testar com bytes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn procargs2_exe_argv1(buf: &[u8]) -> Option<(std::path::PathBuf, Option<String>)> {
+    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
+    if argc < 0 {
+        return None;
+    }
+    let mut at = 4;
+    let len = buf.get(at..)?.iter().position(|b| *b == 0)?;
+    let exe = std::path::PathBuf::from(String::from_utf8_lossy(&buf[at..at + len]).into_owned());
+    at += len;
+    while buf.get(at) == Some(&0) {
+        at += 1;
+    }
+    let mut first = None;
+    for i in 0..argc.min(2) {
+        let len = buf.get(at..)?.iter().position(|b| *b == 0)?;
+        if i == 1 {
+            first = Some(String::from_utf8_lossy(&buf[at..at + len]).into_owned());
+        }
+        at += len + 1;
+    }
+    Some((exe, first))
+}
+
 /// O bloco de env dentro do buffer de `KERN_PROCARGS2`: `argc` (i32 nativo),
 /// o caminho do executável, NULs de alinhamento, `argc` strings de argv e,
 /// depois delas, o env — pares `KEY=VALUE` separados por NUL, a mesma forma
@@ -826,6 +883,24 @@ mod tests {
         }
         buf.extend_from_slice(&environ_of(env));
         buf
+    }
+
+    /// D6: o executável e o primeiro argumento distinguem outra instância
+    /// do app (sem argumento de modo) do daemon e dos clientes (`_daemon`).
+    #[test]
+    fn procargs2_gives_the_exec_path_and_the_first_argument() {
+        let exe = "/Applications/TYBA Dev.app/Contents/MacOS/tyba";
+        let app = procargs2_of(exe, &[exe], &["HOME=/x"]);
+        assert_eq!(
+            procargs2_exe_argv1(&app),
+            Some((std::path::PathBuf::from(exe), None))
+        );
+        let daemon = procargs2_of(exe, &[exe, "_daemon"], &[]);
+        assert_eq!(
+            procargs2_exe_argv1(&daemon).and_then(|(_, a)| a).as_deref(),
+            Some("_daemon")
+        );
+        assert_eq!(procargs2_exe_argv1(&[1, 0]), None);
     }
 
     #[test]
