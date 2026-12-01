@@ -48,6 +48,16 @@ fn last_text_with(
     pick: impl Fn(&serde_json::Value) -> Option<String>,
     finish: impl Fn(String) -> String,
 ) -> Option<String> {
+    tail_entries(path)?
+        .iter()
+        .rev()
+        .find_map(pick)
+        .map(finish)
+        .filter(|text| !text.is_empty())
+}
+
+/// As entradas do fim do arquivo (até [`TAIL_BYTES`]), na ordem do arquivo.
+fn tail_entries(path: &Path) -> Option<Vec<serde_json::Value>> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let start = len.saturating_sub(TAIL_BYTES);
@@ -59,12 +69,47 @@ fn last_text_with(
     } else {
         buf.as_str()
     };
-    tail.lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|entry| pick(&entry))
-        .map(finish)
-        .filter(|text| !text.is_empty())
+    Some(
+        tail.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect(),
+    )
+}
+
+/// O transcript do Claude Code diz que o turno do fio principal fechou: a
+/// última entrada que conta é a fala final (`stop_reason` `end_turn` ou
+/// `stop_sequence`) ou a marca `turn_duration` que o CLI grava depois do
+/// `Stop`. Prompt do usuário, resultado de ferramenta ou fala que pede
+/// ferramenta depois dela: o turno segue. Subagente (`isSidechain`), meta e
+/// as outras marcas do CLI não contam. Arquivo ilegível ou sem nada disso:
+/// `false` — na dúvida, o turno segue aberto.
+pub fn claude_turn_closed(path: &Path) -> bool {
+    let Some(entries) = tail_entries(path) else {
+        return false;
+    };
+    let flag = |e: &serde_json::Value, k: &str| e.get(k).and_then(|v| v.as_bool()) == Some(true);
+    for entry in entries.iter().rev() {
+        if flag(entry, "isSidechain") || flag(entry, "isMeta") {
+            continue;
+        }
+        match entry.get("type").and_then(|t| t.as_str()) {
+            Some("assistant") => {
+                let stop = entry
+                    .get("message")
+                    .and_then(|m| m.get("stop_reason"))
+                    .and_then(|s| s.as_str());
+                return matches!(stop, Some("end_turn" | "stop_sequence"));
+            }
+            Some("user") => return false,
+            Some("system")
+                if entry.get("subtype").and_then(|s| s.as_str()) == Some("turn_duration") =>
+            {
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn clean_summary(text: &str, max_chars: usize) -> Option<String> {
@@ -172,6 +217,43 @@ mod tests {
             "x".repeat(115),
             "A1b2C3d4E5".repeat(4).get(..36).unwrap()
         )
+    }
+
+    /// Fixture sintética, escrita à mão: nada copiado de `~/.claude/projects`.
+    #[test]
+    fn claude_turn_closed_reads_the_end_of_the_main_thread() {
+        let user = r#"{"type":"user","message":{"role":"user","content":"faça"}}"#;
+        let tool = r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use"}]}}"#;
+        let result = r#"{"type":"user","message":{"content":[{"type":"tool_result"}]}}"#;
+        let done = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"pronto"}]}}"#;
+        let summary = r#"{"type":"system","subtype":"stop_hook_summary"}"#;
+        let duration = r#"{"type":"system","subtype":"turn_duration"}"#;
+        let away = r#"{"type":"system","subtype":"away_summary"}"#;
+        let side =
+            r#"{"type":"assistant","isSidechain":true,"message":{"stop_reason":"tool_use"}}"#;
+        let meta = r#"{"type":"user","isMeta":true,"message":{"content":"x"}}"#;
+        let other = r#"{"type":"last-prompt"}"#;
+        let cases: [(&[&str], bool); 8] = [
+            (&[user, tool, result, done], true),
+            (
+                &[user, tool, result, done, summary, duration, away, other],
+                true,
+            ),
+            (&[user, done, side, meta], true),
+            (&[user, tool], false),
+            (&[user, tool, result], false),
+            (&[user, done, user], false),
+            (&[user], false),
+            (&[], false),
+        ];
+        for (lines, closed) in cases {
+            let path = write_transcript(lines);
+            assert_eq!(claude_turn_closed(&path), closed, "{lines:?}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert!(!claude_turn_closed(std::path::Path::new(
+            "/nao/existe.jsonl"
+        )));
     }
 
     #[test]
