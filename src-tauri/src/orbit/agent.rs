@@ -374,31 +374,57 @@ pub fn watch_first_turn(
                 }
             }
         }
-        let Some(on_exit) = on_exit else { return };
-        let mut ended = true;
-        loop {
-            let status = status();
-            let state = turn_state(status.as_ref());
-            if state == TurnState::Gone {
-                break;
-            }
-            if state == TurnState::Ended && !ended {
-                std::thread::sleep(TURN_SETTLE);
-                let tail = tail.lock().expect("turn tail lock").clone();
-                if let (Some(path), AgentTurn::Done { text: Some(text) }) =
-                    (&context, turn_from_tail(&tail))
-                {
-                    let _ = std::fs::write(path, context_markdown(&text));
-                }
-            }
-            ended = state == TurnState::Ended;
-            if let Some(s) = peer_state(status.as_ref()) {
-                on_state(s, waiting_you(status.as_ref()));
-            }
-            std::thread::sleep(TURN_POLL);
+        if let Some(on_exit) = on_exit {
+            watch_after_turn_here(&status, &tail, on_exit, &on_state, context.as_deref());
         }
-        on_exit();
     });
+}
+
+/// [`watch_first_turn`] depois do primeiro turno, para o agente religado no
+/// boot (D5 fatia 3) que já tinha fechado o primeiro antes do ⌘Q: só o
+/// `on_state`, o `context.md` de cada turno novo e o `on_exit`.
+pub fn watch_after_turn(
+    status: impl Fn() -> Option<SessionStatus> + Send + 'static,
+    tail: SharedTurnTail,
+    on_exit: Box<dyn FnOnce() + Send>,
+    on_state: OnState,
+    context: Option<PathBuf>,
+) {
+    std::thread::spawn(move || {
+        watch_after_turn_here(&status, &tail, on_exit, &on_state, context.as_deref())
+    });
+}
+
+fn watch_after_turn_here(
+    status: &dyn Fn() -> Option<SessionStatus>,
+    tail: &SharedTurnTail,
+    on_exit: Box<dyn FnOnce() + Send>,
+    on_state: &OnState,
+    context: Option<&Path>,
+) {
+    let mut ended = true;
+    loop {
+        let status = status();
+        let state = turn_state(status.as_ref());
+        if state == TurnState::Gone {
+            break;
+        }
+        if state == TurnState::Ended && !ended {
+            std::thread::sleep(TURN_SETTLE);
+            let tail = tail.lock().expect("turn tail lock").clone();
+            if let (Some(path), AgentTurn::Done { text: Some(text) }) =
+                (context, turn_from_tail(&tail))
+            {
+                let _ = std::fs::write(path, context_markdown(&text));
+            }
+        }
+        ended = state == TurnState::Ended;
+        if let Some(s) = peer_state(status.as_ref()) {
+            on_state(s, waiting_you(status.as_ref()));
+        }
+        std::thread::sleep(TURN_POLL);
+    }
+    on_exit();
 }
 
 /// O que o vigia da sessão avisa a cada poll: o estado para a conversa e,
@@ -487,8 +513,9 @@ fn peer_state(status: Option<&SessionStatus>) -> Option<PeerState> {
 }
 
 /// O estado da pasta na largada do nó. Sem repo git não há snapshot (e o nó
-/// não produz diff).
-#[derive(Debug, Clone)]
+/// não produz diff). Vai ao disco na pasta do run (D5 fatia 3): o agente
+/// religado no boot fecha o turno contra a largada de antes do ⌘Q.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     root: PathBuf,
     base: String,
@@ -1005,6 +1032,53 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&context).unwrap(),
             "resposta do último turno"
+        );
+    }
+
+    /// D5 fatia 3: o agente religado no boot depois do primeiro turno. O
+    /// vigia não espera turno nenhum: avisa cada estado, regrava o
+    /// `context.md` no turno que fecha e chama a saída.
+    #[test]
+    fn the_watcher_after_the_first_turn_reports_state_context_and_exit() {
+        use std::sync::{mpsc, Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let context = dir.path().join("context.md");
+        let tail = Arc::new(Mutex::new(TurnTail {
+            last_message: Some("o turno de depois do boot".into()),
+            ..TurnTail::default()
+        }));
+        // Trabalha, fecha o turno, sai.
+        let states = Arc::new(Mutex::new(vec![
+            None,
+            Some(SessionStatus::Idle { summary: None }),
+            Some(SessionStatus::Running),
+        ]));
+        let status = move || {
+            let mut s = states.lock().unwrap();
+            if s.len() > 1 {
+                s.pop().unwrap()
+            } else {
+                s[0].clone()
+            }
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::clone(&seen);
+        watch_after_turn(
+            status,
+            tail,
+            Box::new(move || tx.send(()).unwrap()),
+            Box::new(move |state, _| sink.lock().unwrap().push(state)),
+            Some(context.clone()),
+        );
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![PeerState::Working, PeerState::Ready]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&context).unwrap(),
+            "o turno de depois do boot"
         );
     }
 

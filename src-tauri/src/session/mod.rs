@@ -1014,8 +1014,9 @@ impl SessionManager {
 
     /// D5 fatia 3: o agente de um nó do Orbit que seguiu vivo no daemon volta
     /// no mesmo id. Não está no banco (sessão do Orbit nunca vai): tipo,
-    /// título e pasta vêm do run. Efêmera antes do `reattach`, para o replay
-    /// do anel não gravar histórico, bloco nem checkpoint (princípio 10).
+    /// título e pasta vêm do run. O PTY volta efêmero
+    /// ([`crate::pty::PtyPool::reattach_ephemeral`]): o replay do anel não
+    /// grava histórico, bloco nem checkpoint (princípio 10).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[allow(clippy::too_many_arguments)]
     pub fn reattach_orbit_session(
@@ -1029,18 +1030,7 @@ impl SessionManager {
         on_exit: impl FnOnce(SessionId) + Send + 'static,
     ) -> Result<Session, PtyError> {
         let id = info.id;
-        pty_pool.set_ephemeral(id);
-        if let Err(e) = pty_pool.reattach(
-            app.clone(),
-            info,
-            &kind,
-            None,
-            Box::new(move || on_exit(id)),
-        ) {
-            crate::blocks::LIVE.close(&id.to_string());
-            crate::history::LIVE.close(&id.to_string());
-            return Err(e);
-        }
+        pty_pool.reattach_ephemeral(app.clone(), info, &kind, Box::new(move || on_exit(id)))?;
         if let Some(token) = &info.meta {
             self.restore_pane_token(id, &token.0);
         }
@@ -1057,6 +1047,15 @@ impl SessionManager {
             ConnectionState::Live,
             None,
         ))
+    }
+
+    /// D5 fatia 3: o status em que a sessão religada estava quando o app
+    /// fechou (o agente do Orbit parado esperando o dono), sem avisar de
+    /// novo — o aviso já saiu antes do ⌘Q. O próximo hook o corrige.
+    pub fn restore_status(&self, app: &AppHandle, id: SessionId, status: SessionStatus) {
+        if let Some((_, session)) = self.apply_status(id, status) {
+            emit_status(app, &session);
+        }
     }
 
     /// Ambiente comum a todo spawn. Devolve o cwd que a sessão vai exibir.

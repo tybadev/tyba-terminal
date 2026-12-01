@@ -2530,26 +2530,38 @@ fn rebind_grid_agent(ctx: &AgentSessionCtx, session: &Session) -> Result<(), Str
         .repo_root
         .clone()
         .unwrap_or_else(|| worktree.path.clone());
-    rebind_agent_socket(ctx, session.id, runner, &worktree.path, root)
+    rebind_agent_socket(ctx, session.id, runner, &worktree.path, root, None, None)
 }
 
 /// D5 fatia 3: o agente de um nó do Orbit religado ao daemon no boot volta a
 /// ouvir os hooks no mesmo caminho, como o [`spawn_free_agent`] os ligou —
-/// status, turno e Inbox. As ferramentas do Orbit não voltam: o run dele já
-/// fechou.
+/// status, turno (o [`SharedTurnTail`] devolvido, de onde o run lê a fala
+/// final) e as ferramentas do Orbit (`tools`: o MCP `orbit` e o `$BROWSER`
+/// do agente falam por este socket, uma conexão por chamada).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn rebind_orbit_agent(
     ctx: &AgentSessionCtx,
     id: SessionId,
     runner: &AgentRunnerKind,
     cwd: &Path,
-) -> Result<(), String> {
+    tools: Option<crate::orbit::orchestrator::ToolHandler>,
+) -> Result<SharedTurnTail, String> {
     // A mesma raiz que o `build_free_command` deu ao subir.
     let worktree_root = crate::repo::toplevel(cwd)
         .map(|top| crate::repo::canonicalize_or(&top))
         .unwrap_or_else(|| cwd.to_path_buf());
     let root = main_repo_root(&worktree_root);
-    rebind_agent_socket(ctx, id, runner, &worktree_root, root)
+    let tail = SharedTurnTail::default();
+    rebind_agent_socket(
+        ctx,
+        id,
+        runner,
+        &worktree_root,
+        root,
+        Some(tail.clone()),
+        tools,
+    )?;
+    Ok(tail)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2559,6 +2571,8 @@ fn rebind_agent_socket(
     runner: &AgentRunnerKind,
     worktree_root: &Path,
     root: PathBuf,
+    turn_tail: Option<SharedTurnTail>,
+    orbit_tools: Option<crate::orbit::orchestrator::ToolHandler>,
 ) -> Result<(), String> {
     let free = runs_free(runner);
     let socket_path = runtime_dir(id)?.join(HOOK_SOCKET_FILE);
@@ -2586,8 +2600,8 @@ fn rebind_agent_socket(
         turn_settle: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         seen_transcript: Arc::new(Mutex::new(None)),
         observe_only: free,
-        turn_tail: None,
-        orbit_tools: None,
+        turn_tail,
+        orbit_tools,
     };
     ctx.servers.shutdown(id);
     let server = HookServer::bind(
@@ -2605,7 +2619,8 @@ fn rebind_agent_socket(
 /// ali, com o mesmo tratamento. O status segue do próximo hook (o `Stop` do
 /// turno que estava rodando fecha o turno e avisa). Devolve se religou.
 ///
-/// Sem o Orbit: nó Terminal não nasce no daemon (ainda).
+/// Só a grade: o shell do nó Terminal do Orbit morre no ⌘Q, com o `claude`
+/// digitado nele ([`hook_rebind_for`]).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rebind_hosted_agent(
     ctx: &AgentSessionCtx,

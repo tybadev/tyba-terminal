@@ -200,6 +200,7 @@ mod tests {
             terminal: None,
             stale_vars: Vec::new(),
             waiting_you: Vec::new(),
+            resumed: false,
         }
     }
 

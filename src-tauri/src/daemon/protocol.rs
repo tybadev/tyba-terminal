@@ -18,7 +18,10 @@ use uuid::Uuid;
 /// v5 (D5, fatia 2): o `sweep` do `Spawn` e do `PtyInfo` — um daemon v4
 /// mataria só o grupo do líder de uma sessão do Orbit, e os jobs de fundo
 /// do shell (cada um no próprio grupo) ficariam órfãos.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// v6 (D5, fatia 3): o `attached` do `PtyInfo` — sem ele, o boot de uma
+/// segunda instância (TYBA Dev de uso e build de teste no mesmo daemon)
+/// religaria ou mataria o PTY que a primeira está usando.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// O env inteiro de um shell de login cabe com folga; um cabeçalho maior que
 /// isto é lixo ou ataque.
@@ -98,6 +101,10 @@ pub struct PtyInfo {
     /// Como o PTY nasceu (v5): o app religado sabe que a sessão é do Orbit.
     #[serde(default)]
     pub sweep: Sweep,
+    /// Algum app está ligado à saída dele agora (v6): é de outra instância
+    /// viva, e o boot não o religa nem o mata.
+    #[serde(default)]
+    pub attached: bool,
 }
 
 /// Quando o daemon varre a sessão POSIX inteira do líder, e não só o grupo

@@ -493,7 +493,8 @@ struct PtyHandle {
     remote: bool,
     /// Nó Terminal/Processo do Orbit ([`PtyPool::set_ephemeral`] sem ser
     /// agente). No daemon, o ⌘Q a mata em vez de desligar
-    /// ([`PtyPool::survives_quit`]): ninguém religa o nó dele no boot.
+    /// ([`PtyPool::survives_quit`]): o boot ainda não religa a saída dele ao
+    /// run (`log.txt`, `.exit`, o shell do Terminal).
     quit_kills: bool,
     /// D4: o ⌘Q desliga a sessão do daemon sem matá-la.
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
@@ -1479,16 +1480,35 @@ impl PtyPool {
     /// mesmo id. Vazio sem daemon ou se ele não responder.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn daemon_alive(&self) -> Vec<crate::daemon::protocol::PtyInfo> {
-        let Some(daemon) = self.daemon.lock().clone() else {
-            return Vec::new();
-        };
+        self.daemon_list().unwrap_or_default()
+    }
+
+    /// O que o daemon diz agora do PTY `id` (vivo ou não). `None`: sem
+    /// daemon, sem resposta, ou o daemon não o tem.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn daemon_info(&self, id: PtyId) -> Option<crate::daemon::protocol::PtyInfo> {
+        let daemon = self.daemon.lock().clone()?;
+        daemon.list().ok()?.into_iter().find(|p| p.id == id)
+    }
+
+    /// Os PTYs vivos no daemon, para o boot. `None`: sem daemon, ou ele não
+    /// respondeu — na dúvida, o boot não religa nem mata nada do Orbit.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn daemon_list(&self) -> Option<Vec<crate::daemon::protocol::PtyInfo>> {
+        let daemon = self.daemon.lock().clone()?;
         match daemon.list() {
-            Ok(ptys) => ptys.into_iter().filter(|p| p.exited.is_none()).collect(),
+            Ok(ptys) => Some(ptys.into_iter().filter(|p| p.exited.is_none()).collect()),
             Err(e) => {
                 eprintln!("tyba: daemon não listou os PTYs ({e}); nenhuma sessão religa");
-                Vec::new()
+                None
             }
         }
+    }
+
+    /// Há daemon ligado a este pool.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn has_daemon(&self) -> bool {
+        self.daemon.lock().is_some()
     }
 
     /// Religa a sessão `info.id` ao PTY que seguiu vivo no daemon (D4): mesmo
@@ -1530,6 +1550,29 @@ impl PtyPool {
             Some((back.pair, cut)),
             on_exit,
         )
+    }
+
+    /// [`PtyPool::reattach`] da sessão do Orbit (D5 fatia 3): efêmera ANTES
+    /// de religar — o replay do anel passa pela captura, e sem a marca o que
+    /// o agente rodou com o app fechado iria ao banco (princípio 10). Falhou:
+    /// a memória que a marca abriu fecha junto.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn reattach_ephemeral<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
+        info: &crate::daemon::protocol::PtyInfo,
+        kind: &SessionKind,
+        on_exit: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), PtyError> {
+        let id = info.id;
+        self.set_ephemeral(id);
+        let back = self.reattach(app, info, kind, None, on_exit);
+        if back.is_err() {
+            self.ephemeral.lock().remove(&id);
+            crate::blocks::LIVE.close(&id.to_string());
+            crate::history::LIVE.close(&id.to_string());
+        }
+        back
     }
 
     /// ⌘Q com o daemon (D4): as sessões que moram nele saem do pool SEM
@@ -2747,9 +2790,10 @@ impl PtyPool {
     }
 
     /// A sessão segue viva no daemon depois do ⌘Q. O agente do Orbit também:
-    /// o boot o religa ao nó dele (D5 fatia 3). O nó Terminal/Processo não:
-    /// o run que lê a saída dele não volta, então o ⌘Q o mata com varredura,
-    /// como fechar o nó.
+    /// o run dele fica aberto e o boot o religa ao nó (D5 fatia 3). O nó
+    /// Terminal/Processo ainda não: o boot não religa a saída dele ao run,
+    /// então o ⌘Q o mata com varredura, como fechar o nó, e o run religado
+    /// o mostra parado ("o TYBA fechou durante a execução").
     pub fn survives_quit(&self, id: PtyId) -> bool {
         self.ptys
             .lock()
@@ -2758,8 +2802,8 @@ impl PtyPool {
     }
 
     /// Boot (D5 fatia 3): mata pelo daemon, com a varredura com que nasceu, o
-    /// PTY do Orbit que ficou vivo lá e que nenhum nó reclama (grafo apagado,
-    /// run podado, app que caiu). Sem religar: nada passa pela tela.
+    /// PTY do Orbit que ficou vivo lá e que o boot não religa (nenhum nó o
+    /// reclama, ou o run dele não volta). Sem religar: nada passa pela tela.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn kill_unclaimed(&self, id: PtyId) -> Result<(), String> {
         let daemon = self.daemon.lock().clone().ok_or("sem daemon")?;
@@ -6083,7 +6127,7 @@ mod daemon_pool_tests {
     }
 
     /// D5 fatia 3: o boot religa o agente do Orbit no mesmo id, efêmero
-    /// (`set_ephemeral` antes do `reattach`), e o kill depois ainda varre.
+    /// ([`PtyPool::reattach_ephemeral`]), e o kill depois ainda varre.
     #[test]
     fn o_agente_do_orbit_religa_no_mesmo_id_e_o_kill_varre() {
         let daemon = daemon();
@@ -6112,8 +6156,7 @@ mod daemon_pool_tests {
         let kind = SessionKind::Agent {
             runner: crate::session::AgentRunnerKind::ClaudeCode,
         };
-        boot.set_ephemeral(id);
-        boot.reattach(app.handle().clone(), &info, &kind, None, Box::new(|| {}))
+        boot.reattach_ephemeral(app.handle().clone(), &info, &kind, Box::new(|| {}))
             .expect("reattach");
         assert!(boot.is_remote(id));
         assert!(boot.survives_quit(id), "o próximo ⌘Q também o mantém");
@@ -6134,8 +6177,9 @@ mod daemon_pool_tests {
     }
 
     /// D5 fatia 3: o comando que o agente do Orbit roda com o app fechado
-    /// volta pelo replay sem ir ao banco (princípio 10) — sem o
-    /// `set_ephemeral` antes do `reattach`, o replay o gravaria.
+    /// volta pelo replay sem ir ao banco (princípio 10) — o
+    /// [`PtyPool::reattach_ephemeral`] o marca antes de religar; um
+    /// `reattach` sem a marca o gravaria.
     #[test]
     fn o_agente_do_orbit_religado_nao_grava_o_replay_no_banco() {
         let daemon = daemon();
@@ -6197,8 +6241,7 @@ mod daemon_pool_tests {
                     let _ = states.send(event.payload().to_string());
                 });
         }
-        boot.set_ephemeral(id);
-        boot.reattach(app.handle().clone(), &info, &kind, None, Box::new(|| {}))
+        boot.reattach_ephemeral(app.handle().clone(), &info, &kind, Box::new(|| {}))
             .expect("reattach");
         // O bloco que acabou com o app fechado fecha na tela viva...
         wait_command_end(&state_seen);
