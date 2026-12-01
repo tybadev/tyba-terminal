@@ -2676,19 +2676,20 @@ fn rebind_hosted_agent(
 
 /// D5: o `claude`/`codex` digitado no shell do nó Terminal do Orbit que o
 /// boot religou ao daemon volta a ouvir os hooks, com as ferramentas do nó
-/// (`tools`, as de [`crate::orbit::run::Runs::terminal_tools`]). `leader` é
-/// o pid do shell. Devolve se havia agente hospedado para religar.
+/// (`tools`, as de [`crate::orbit::run::Runs::terminal_tools`]; sem elas no
+/// Terminal de run já fechado). `leader` é o pid do shell. Devolve se havia
+/// agente hospedado para religar.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn rebind_orbit_terminal(
     ctx: &AgentSessionCtx,
     id: SessionId,
     leader: Option<u32>,
-    tools: crate::orbit::orchestrator::ToolHandler,
+    tools: Option<crate::orbit::orchestrator::ToolHandler>,
 ) -> Result<bool, String> {
     use crate::agent::process_probe::{detect_kind, find_agent, snapshot};
     let rows = snapshot();
     match leader.and_then(|pid| find_agent(pid, &rows, &detect_kind)) {
-        Some(agent) => rebind_hosted_agent(ctx, id, &agent, Some(tools)),
+        Some(agent) => rebind_hosted_agent(ctx, id, &agent, tools),
         None => Ok(false),
     }
 }

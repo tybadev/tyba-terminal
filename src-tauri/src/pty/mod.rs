@@ -523,7 +523,15 @@ pub struct ReplayCut {
     /// do checkpoint dele. O que já foi visto é passado com esta hora: o
     /// bloco e o cronômetro do cartão não recomeçam no boot.
     pub started_at_ms: Option<i64>,
+    /// Antes do anel houve saída que nenhum app recebeu (transbordou com o
+    /// app fechado): o tap ganha [`TAP_LOST_LINE`] antes de tudo.
+    pub lost: bool,
 }
+
+/// A linha que o tap de um PTY religado recebe quando parte da saída se
+/// perdeu com o app fechado ([`ReplayCut::lost`]): o `log.txt` do nó marca o
+/// buraco em vez de juntar as pontas sem aviso.
+pub const TAP_LOST_LINE: &[u8] = "[… saída perdida com o TYBA fechado]\n".as_bytes();
 
 /// Como a thread emissora trata um pedaço da saída.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1536,6 +1544,7 @@ impl PtyPool {
             ring: back.ring,
             seen: back.seen,
             started_at_ms,
+            lost: back.lost,
         };
         self.spawn_inner(
             app,
@@ -2062,6 +2071,11 @@ impl PtyPool {
                 // O tap (o `log.txt` do nó, D5) não vê o que o app de antes
                 // já tinha entregado a ele: só o que veio com o app fechado.
                 let mut tap_skip = replay.map_or(0, |cut| cut.seen.min(cut.ring));
+                // O que transbordou do anel com o app fechado não volta: o
+                // tap marca o buraco antes do resto.
+                if let Some(t) = tap.as_mut().filter(|_| replay.is_some_and(|cut| cut.lost)) {
+                    t(TAP_LOST_LINE);
+                }
                 let mut decoded = Vec::new();
                 loop {
                     match reader.read(&mut buf) {
@@ -6196,6 +6210,98 @@ mod daemon_pool_tests {
             !second.contains("antes"),
             "o tap regravou o que já viu: {second:?}"
         );
+        assert!(
+            !second.contains("perdida"),
+            "nada transbordou: sem marca de perda: {second:?}"
+        );
+    }
+
+    /// Gate do #485: com o app fechado o processo escreveu mais que o anel
+    /// do daemon (`RING_BYTES`). O começo do que veio não volta; o tap
+    /// religado recebe a linha que marca a perda antes do resto, e o
+    /// `log.txt` não junta as pontas sem aviso.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn o_tap_religado_marca_a_saida_que_transbordou_do_anel() {
+        let daemon = daemon();
+        let id = PtyId::new_v4();
+        let go = daemon.dir.join("go");
+        let done = daemon.dir.join("done");
+        // ~1,6 MiB de linhas, mais que o anel de 1 MiB.
+        let script = format!(
+            "printf 'antes\\n'; while [ ! -e '{}' ]; do sleep 0.05; done; \
+             i=0; while [ $i -lt 400 ]; do head -c 4095 /dev/zero | tr '\\0' x; \
+             printf '\\n'; i=$((i+1)); done; printf 'depois\\n'; : > '{}'; sleep 300",
+            go.display(),
+            done.display(),
+        );
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        pool.set_ephemeral(id);
+        pool.set_tap(id, Box::new(|_| {}));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(&script);
+        let app = tauri::test::mock_app();
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        wait_screen(&pool, id, "antes");
+        pool.detach_daemon(Duration::from_secs(5));
+        std::fs::write(&go, b"").unwrap();
+        wait_file(&done);
+
+        let client = crate::daemon::client::DaemonClient::connect(&daemon.dir.join("daemon.sock"))
+            .expect("conecta");
+        let boot = PtyPool::new();
+        boot.set_daemon(client);
+        let info = boot
+            .daemon_alive()
+            .into_iter()
+            .find(|p| p.id == id)
+            .expect("vivo no daemon");
+        let second = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&second);
+        boot.set_tap(id, Box::new(move |b| sink.lock().extend_from_slice(b)));
+        let app = tauri::test::mock_app();
+        boot.reattach_ephemeral(
+            app.handle().clone(),
+            &info,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("reattach");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !String::from_utf8_lossy(&second.lock()).contains("depois") {
+            assert!(Instant::now() < deadline, "o tap religado não viu o depois");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        boot.kill(id).expect("kill");
+        crate::blocks::LIVE.close(&id.to_string());
+        crate::history::LIVE.close(&id.to_string());
+        let second = second.lock().clone();
+        assert!(
+            second.starts_with(TAP_LOST_LINE),
+            "{:?}",
+            String::from_utf8_lossy(&second[..second.len().min(80)])
+        );
+        assert_eq!(
+            second
+                .windows(TAP_LOST_LINE.len())
+                .filter(|w| *w == TAP_LOST_LINE)
+                .count(),
+            1
+        );
+        assert!(second.len() < 1024 * 1024 + TAP_LOST_LINE.len() + 1);
     }
 
     /// D5: o processo do nó que saiu com o app fechado ainda está na lista
