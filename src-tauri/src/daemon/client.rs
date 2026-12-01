@@ -231,6 +231,8 @@ struct Attachment {
     ring: usize,
     /// Quantos deles um app anterior já tinha recebido.
     seen: usize,
+    /// Houve saída que nenhum app recebeu antes do anel (transbordou).
+    lost: bool,
 }
 
 /// A conexão de dados de um PTY: `attach` (o anel volta na resposta e entra
@@ -246,11 +248,15 @@ fn attach(socket: &Path, id: Uuid) -> Result<Attachment, String> {
         .get_ref()
         .set_read_timeout(Some(REPLY_TIMEOUT))
         .map_err(|e| e.to_string())?;
-    let (ring, exited, seen) = match read_frame::<Reply>(&mut input).map_err(|e| e.to_string())? {
+    let (ring, exited, seen, lost) = match read_frame::<Reply>(&mut input)
+        .map_err(|e| e.to_string())?
+    {
         Some(Frame {
-            header: Reply::Attached { exited, seen, .. },
+            header: Reply::Attached {
+                exited, seen, lost, ..
+            },
             body,
-        }) => (body, exited, seen),
+        }) => (body, exited, seen, lost),
         Some(Frame {
             header: Reply::Error { message, .. },
             ..
@@ -277,6 +283,7 @@ fn attach(socket: &Path, id: Uuid) -> Result<Attachment, String> {
         data: Arc::clone(&out),
         ring: ring_len,
         seen,
+        lost: lost > 0,
     };
     // Já tinha saído: o daemon não liga ninguém, e não vem `Exit`.
     if let Some(code) = exited {
@@ -317,6 +324,8 @@ pub struct Reattached {
     pub pair: PtyPair,
     pub ring: usize,
     pub seen: usize,
+    /// Saída que nenhum app recebeu saiu do anel antes desta volta.
+    pub lost: bool,
 }
 
 impl DaemonClient {
@@ -528,7 +537,7 @@ impl DaemonClient {
     /// id, sem spawn. A saída começa pelo anel.
     pub fn reattach(self: &Arc<Self>, info: &PtyInfo) -> Result<Reattached, String> {
         let attachment = attach(&self.socket, info.id)?;
-        let (ring, seen) = (attachment.ring, attachment.seen);
+        let (ring, seen, lost) = (attachment.ring, attachment.seen, attachment.lost);
         let size = PtySize {
             rows: info.rows,
             cols: info.cols,
@@ -539,6 +548,7 @@ impl DaemonClient {
             pair: self.pair(info.id, info.pid, size, attachment),
             ring,
             seen,
+            lost,
         })
     }
 

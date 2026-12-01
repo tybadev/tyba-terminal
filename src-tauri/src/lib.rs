@@ -1891,8 +1891,9 @@ struct BootPtys {
     /// Toda aba da grade viva lá, religável ou de outra instância: nenhuma é
     /// tratada como morta (reaberta do zero, checkpoint drenado).
     grid_alive: std::collections::HashSet<SessionId>,
-    /// As do Orbit (D5: fora do banco, nascidas com varredura) → se outro app
-    /// está ligado a ela. Quem decide é o [`orbit::run::Runs::restore`].
+    /// As do Orbit (D5: fora do banco, nascidas com varredura), vivas ou que
+    /// saíram com o app fechado → se outro app está ligado a ela. Quem decide
+    /// é o [`orbit::run::Runs::restore`].
     orbit: std::collections::HashMap<String, bool>,
 }
 
@@ -1906,6 +1907,11 @@ fn sort_boot_ptys(
 ) -> BootPtys {
     let mut out = BootPtys::default();
     for info in listed {
+        // A do Orbit que saiu com o app fechado religa para o nó fechar
+        // pela saída (o `.exit`, o fim do turno); a da grade é aba morta.
+        if known(info.id) && info.exited.is_some() {
+            continue;
+        }
         if known(info.id) {
             out.grid_alive.insert(info.id);
             if !info.attached {
@@ -11243,9 +11249,8 @@ fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPro
                 .is_some_and(|runs| runs.is_process_session(&id.to_string())),
         };
         if quit::is_busy(&snapshot) {
-            // O agente do Orbit no daemon continua (o boot o religa ao nó);
-            // o nó Terminal/Processo conta como encerrado: o ⌘Q o mata (ver
-            // `PtyPool::survives_quit`).
+            // A sessão do Orbit no daemon (agente, Terminal, Processo)
+            // continua: o run fica aberto e o boot a religa ao nó.
             remote.push(state.pty_pool.survives_quit(id));
         }
     }
@@ -12141,9 +12146,8 @@ pub fn run() {
                 }
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     // D4: com a chave, o que mora no daemon só desliga — o
-                    // processo segue lá e o próximo boot o religa (o agente
-                    // do Orbit também, D5). O nó Terminal/Processo do Orbit
-                    // morre aqui (ver `PtyPool::survives_quit`).
+                    // processo segue lá e o próximo boot o religa (as do
+                    // Orbit também, ao nó delas: D5).
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if daemon::client::enabled() {
                         state
@@ -12213,10 +12217,11 @@ mod hermetic_git_tests {
 mod tests {
     use super::*;
 
-    /// v6 + D5 fatia 3: o boot separa o que o daemon tem vivo. Aba da grade
-    /// ligada a outro app (outra instância no mesmo daemon e banco) não
-    /// religa, mas também não conta como morta; a do Orbit vai ao run com a
-    /// marca; o que não é de ninguém aqui (sem sessão, sem varredura) fica.
+    /// v6 + D5: o boot separa o que o daemon tem. Aba da grade ligada a outro
+    /// app (outra instância no mesmo daemon e banco) não religa, mas também
+    /// não conta como morta; a que saiu é aba morta, como antes. A do Orbit
+    /// vai ao run com a marca, viva ou não; o que não é de ninguém aqui (sem
+    /// sessão, sem varredura) fica.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_boot_sorts_the_daemon_ptys_and_skips_another_instances() {
@@ -12236,7 +12241,15 @@ mod tests {
         let orbit_free = info(Sweep::OnKill, false);
         let orbit_other = info(Sweep::OnKillAndExit, true);
         let stranger = info(Sweep::Never, false);
-        let known = [grid_free.id, grid_other.id];
+        let grid_gone = PtyInfo {
+            exited: Some(Some(0)),
+            ..info(Sweep::Never, false)
+        };
+        let orbit_gone = PtyInfo {
+            exited: Some(Some(1)),
+            ..info(Sweep::OnKill, false)
+        };
+        let known = [grid_free.id, grid_other.id, grid_gone.id];
         let sorted = sort_boot_ptys(
             vec![
                 grid_free.clone(),
@@ -12244,6 +12257,8 @@ mod tests {
                 orbit_free.clone(),
                 orbit_other.clone(),
                 stranger,
+                grid_gone,
+                orbit_gone.clone(),
             ],
             |id| known.contains(&id),
         );
@@ -12257,6 +12272,8 @@ mod tests {
             std::collections::HashMap::from([
                 (orbit_free.id.to_string(), false),
                 (orbit_other.id.to_string(), true),
+                // Saiu com o app fechado: religa para o nó fechar pela saída.
+                (orbit_gone.id.to_string(), false),
             ])
         );
     }

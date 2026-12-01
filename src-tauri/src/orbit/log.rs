@@ -156,6 +156,28 @@ impl LogWriter {
         })
     }
 
+    /// Continua o arquivo que já existe (0600), contando o que já tem para a
+    /// rotação: o processo do nó religado no boot (D5) segue no mesmo log.
+    pub fn append(path: &Path, max: u64) -> std::io::Result<Self> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path: path.to_path_buf(),
+            file: Some(BufWriter::new(file)),
+            written,
+            max,
+            split: LineSplitter::default(),
+            on_line: None,
+        })
+    }
+
     pub fn on_line(mut self, f: impl FnMut(&str) + Send + 'static) -> Self {
         self.on_line = Some(Box::new(f));
         self
@@ -407,6 +429,33 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    /// D5: o processo religado no boot continua o `log.txt` do nó (não o
+    /// zera) e a rotação conta o que já estava lá.
+    #[test]
+    fn append_continues_the_log_and_counts_it_for_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        LogWriter::create(&path, 40)
+            .unwrap()
+            .feed(b"antes do app fechar\n");
+        {
+            let mut w = LogWriter::append(&path, 40).unwrap();
+            w.feed(b"depois\n");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "antes do app fechar\ndepois\n"
+        );
+        LogWriter::append(&path, 40)
+            .unwrap()
+            .feed(b"passa do teto\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "passa do teto\n");
+        assert_eq!(
+            std::fs::read_to_string(rotated(&path)).unwrap(),
+            "antes do app fechar\ndepois\n"
+        );
     }
 
     #[test]

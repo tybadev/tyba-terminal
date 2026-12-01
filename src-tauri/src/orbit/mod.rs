@@ -415,14 +415,20 @@ fn check_text(what: impl FnOnce() -> String, text: &str) -> Result<(), OrbitErro
 /// dois sistemas, e `C:` também é raiz.
 fn check_file(what: impl FnOnce() -> String, file: Option<&str>) -> Result<(), OrbitError> {
     let Some(file) = file else { return Ok(()) };
+    if file_outside_dir(file) {
+        return Err(OrbitError::FileOutsideDir(what()));
+    }
+    check_text(what, file)
+}
+
+/// O `file` de saída sai da pasta do nó (ver [`check_file`]). O `launch.json`
+/// do boot (D5) passa pela mesma régua.
+pub(crate) fn file_outside_dir(file: &str) -> bool {
     let bytes = file.as_bytes();
     let rooted = file.starts_with(['/', '\\'])
         || std::path::Path::new(file).is_absolute()
         || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
-    if rooted || file.split(['/', '\\']).any(|part| part == "..") {
-        return Err(OrbitError::FileOutsideDir(what()));
-    }
-    check_text(what, file)
+    rooted || file.split(['/', '\\']).any(|part| part == "..")
 }
 
 pub fn validate_integration(integration: &Integration) -> Result<(), OrbitError> {
