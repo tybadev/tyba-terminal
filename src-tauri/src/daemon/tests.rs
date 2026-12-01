@@ -482,7 +482,16 @@ fn without_sweep_the_kill_stays_on_the_leader_group() {
     ));
     let seq = client.seq();
     client.send(Request::Kill { seq, id }, vec![]);
-    client.exit_code();
+    // O `Ok` do kill só vem depois do `killpg` e da colheita do líder. Não
+    // esperar o `Exit`: no Linux o job que sobrevive segura o slave e o EOF
+    // não chega.
+    loop {
+        match client.next() {
+            Reply::Ok { seq: done, .. } if done == seq => break,
+            Reply::Output { .. } | Reply::Ok { .. } | Reply::Exit { .. } => {}
+            other => panic!("esperava o ok do kill: {other:?}"),
+        }
+    }
     std::thread::sleep(Duration::from_millis(300));
     assert!(job.alive(), "a grade mudou de comportamento");
 }
