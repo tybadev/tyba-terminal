@@ -2797,38 +2797,46 @@ impl PtyPool {
         }
     }
 
-    /// "Encerrar todas as sessões" (D6): derruba todo processo do pool como
-    /// o [`Self::kill_all`] — o grupo inteiro (princípio 9), a sessão POSIX
-    /// da efêmera e, no daemon, a varredura com que cada uma nasceu — mas,
-    /// como o [`Self::terminate`], deixa os handles: cada aba vê a saída e
-    /// fica como terminou. Os sinais saem fora do lock do pool: o kill pelo
-    /// daemon é um pedido no socket.
-    pub fn terminate_all(&self) {
-        let targets: Vec<_> = self
-            .ptys
-            .lock()
-            .values()
-            .map(|h| {
-                (
-                    Arc::clone(&h.reaped),
-                    h.sweep_session,
-                    h.leader_start,
-                    h.leader_pid.filter(|_| !h.remote),
-                    h.child.clone_killer(),
-                )
-            })
-            .collect();
-        for (reaped, sweep, leader_start, group, mut killer) in targets {
+    /// "Encerrar todas as sessões" (D6): derruba todo processo do pool, menos
+    /// os de `keep` (as sessões SSH: o tmux segue no host), como o
+    /// [`Self::kill_all`] — o grupo inteiro (princípio 9), a sessão POSIX da
+    /// efêmera e, no daemon, a varredura com que cada uma nasceu — mas, como o
+    /// [`Self::terminate`], deixa os handles: cada aba vê a saída e fica como
+    /// terminou. O líder local é colhido como no `terminate` (`child.kill`
+    /// espera ele sair): não fica zumbi. O kill pelo daemon é um pedido no
+    /// socket e sai fora do lock do pool (quem colhe lá é o daemon).
+    pub fn terminate_all(&self, keep: &std::collections::HashSet<PtyId>) {
+        let mut remote = Vec::new();
+        {
+            let mut ptys = self.ptys.lock();
+            for (id, handle) in ptys.iter_mut() {
+                if keep.contains(id) {
+                    continue;
+                }
+                if handle.remote {
+                    remote.push((Arc::clone(&handle.reaped), handle.child.clone_killer()));
+                    continue;
+                }
+                let reaped = Arc::clone(&handle.reaped);
+                let mut reaped = reaped.lock();
+                // Já colhido: o pid pode ser de outro processo (ver `kill_handle`).
+                if *reaped {
+                    continue;
+                }
+                if let Some(sid) = handle.sweep_session {
+                    sweep_if_ours(sid, handle.leader_start, false);
+                }
+                if let Some(pid) = handle.leader_pid {
+                    let _ = kill_process_group(pid);
+                }
+                let _ = handle.child.kill();
+                *reaped = true;
+            }
+        }
+        for (reaped, mut killer) in remote {
             let mut reaped = reaped.lock();
-            // Já colhido: o pid pode ser de outro processo (ver `kill_handle`).
             if *reaped {
                 continue;
-            }
-            if let Some(sid) = sweep {
-                sweep_if_ours(sid, leader_start, false);
-            }
-            if let Some(pid) = group {
-                let _ = kill_process_group(pid);
             }
             let _ = killer.kill();
             *reaped = true;
@@ -4854,22 +4862,34 @@ mod tests {
     #[test]
     fn terminate_all_takes_every_tree_down_and_keeps_the_tabs() {
         let pool = super::PtyPool::new();
-        let (_, first_child) = pooled_session(&pool);
-        let (_, second_child) = pooled_session(&pool);
+        let (first_leader, first_child) = pooled_session(&pool);
+        let (second_leader, second_child) = pooled_session(&pool);
+        let (kept_leader, kept_child) = pooled_session(&pool);
+        let kept = pool
+            .ptys
+            .lock()
+            .iter()
+            .find(|(_, h)| h.leader_pid == Some(kept_leader as u32))
+            .map(|(id, _)| *id)
+            .unwrap();
 
-        pool.terminate_all();
+        pool.terminate_all(&[kept].into());
 
-        // O líder fica zumbi (ninguém o colhe neste pool de teste): o filho
-        // que ignora o SIGHUP é a prova do grupo inteiro.
-        for pid in [first_child, second_child] {
+        // O filho que ignora o SIGHUP é a prova do grupo inteiro; o líder,
+        // colhido como no `terminate`, não fica zumbi (gate do #490).
+        for pid in [first_leader, first_child, second_leader, second_child] {
             assert!(
                 wait_dead(pid, Duration::from_secs(2)),
                 "a árvore sobreviveu ao terminate_all: {pid}"
             );
         }
-        assert_eq!(pool.ptys.lock().len(), 2, "as abas sumiram");
-        assert!(pool.ptys.lock().values().all(|h| *h.reaped.lock()));
+        assert_eq!(pool.ptys.lock().len(), 3, "as abas sumiram");
+        assert!(
+            is_alive(kept_leader) && is_alive(kept_child),
+            "a de `keep` (SSH) fica"
+        );
         pool.kill_all();
+        assert!(wait_dead(kept_child, Duration::from_secs(2)));
     }
 }
 
@@ -5410,7 +5430,7 @@ mod daemon_pool_tests {
             .expect("a aba saiu");
         assert_eq!(table(&daemon).len(), 2);
 
-        pool.terminate_all();
+        pool.terminate_all(&std::collections::HashSet::new());
 
         alive_exit
             .recv_timeout(Duration::from_secs(10))

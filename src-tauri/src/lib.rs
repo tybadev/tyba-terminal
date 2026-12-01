@@ -1290,6 +1290,41 @@ fn cli_run(
     }
 }
 
+/// Sessões que o "Encerrar todas as sessões" derrubou (D6): o fim delas não
+/// fecha a aba (decisão do dono, 2026-12-01).
+#[derive(Default)]
+struct EndingAll(parking_lot::Mutex<std::collections::HashSet<SessionId>>);
+
+impl EndingAll {
+    fn mark(&self, ids: impl IntoIterator<Item = SessionId>) {
+        self.0.lock().extend(ids);
+    }
+
+    fn take(&self, id: SessionId) -> bool {
+        self.0.lock().remove(&id)
+    }
+}
+
+/// O shell da grade que saiu sozinho (`exit`) fecha a aba: some do layout e
+/// do banco. O que o dono encerrou com o "Encerrar todas as sessões" fica na
+/// aba mostrando o fim, no banco, e dá para abrir um shell novo nela
+/// ([`reopen_shell_tab`]). Devolve se o layout mudou.
+fn retire_exited_shell(
+    sessions: &session::SessionManager,
+    pty_pool: &SharedPtyPool,
+    layout: &layout::LayoutManager,
+    id: SessionId,
+    kind: &SessionKind,
+    ended_by_owner: bool,
+) -> bool {
+    if !matches!(kind, SessionKind::Shell) || ended_by_owner {
+        return false;
+    }
+    sessions.dispose(pty_pool, id);
+    let _ = layout.session_disposed(id);
+    true
+}
+
 fn session_exited(app: &AppHandle, id: SessionId) {
     let state = app.state::<AppState>();
     let Some(session) = state.sessions.get(id) else {
@@ -1305,9 +1340,15 @@ fn session_exited(app: &AppHandle, id: SessionId) {
         None,
     );
     teardown_agent_session(app, &state, id);
-    if matches!(session.kind, SessionKind::Shell) {
-        state.sessions.dispose(&state.pty_pool, id);
-        let _ = state.layout.session_disposed(id);
+    let ended_by_owner = app.try_state::<EndingAll>().is_some_and(|e| e.take(id));
+    if retire_exited_shell(
+        &state.sessions,
+        &state.pty_pool,
+        &state.layout,
+        id,
+        &session.kind,
+        ended_by_owner,
+    ) {
         emit_layout(app, &state);
     } else {
         state
@@ -11263,7 +11304,7 @@ fn offer_to_end_previous(app: &AppHandle, found: Vec<daemon::previous::Previous>
             if daemon::previous::ends(clicked) {
                 std::thread::spawn(move || {
                     let killed = daemon::previous::kill(&found);
-                    previous_killed(&handle, &killed);
+                    previous_killed(&handle, &killed, true);
                 });
             }
         });
@@ -11282,7 +11323,9 @@ static KILL_ALL_ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ask_kill_all(app: &tauri::AppHandle) {
     use std::sync::atomic::Ordering;
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+    };
 
     if KILL_ALL_ASKING.swap(true, Ordering::SeqCst) {
         return;
@@ -11295,11 +11338,12 @@ fn ask_kill_all(app: &tauri::AppHandle) {
                 KILL_ALL_ASKING.store(false, Ordering::SeqCst);
                 return;
             };
-            // Como no ⌘Q: a sessão do pool que não saiu (grade e Orbit).
-            let own = state
+            // Como no ⌘Q: a sessão do pool que não saiu (grade e Orbit). As
+            // SSH ficam de fora: o tmux segue no host (decisão do dono).
+            let open: Vec<session::Session> = state
                 .sessions
                 .list()
-                .iter()
+                .into_iter()
                 .filter(|s| {
                     !matches!(
                         s.status,
@@ -11307,14 +11351,19 @@ fn ask_kill_all(app: &tauri::AppHandle) {
                             | session::SessionStatus::Failed { .. }
                     ) && state.pty_pool.is_alive(s.id)
                 })
+                .collect();
+            let ssh = open
+                .iter()
+                .filter(|s| matches!(s.kind, SessionKind::Ssh { .. }))
                 .count();
+            let own = open.len() - ssh;
             let previous = if daemon::client::enabled() {
                 daemon::previous::find(&daemon::resolve_daemon_socket_path())
             } else {
                 Vec::new()
             };
             let older = previous.iter().map(|p| p.alive.len()).sum();
-            let Some(prompt) = quit::kill_all_prompt(own, older) else {
+            let Some(prompt) = quit::kill_all_prompt(own, older, ssh) else {
                 KILL_ALL_ASKING.store(false, Ordering::SeqCst);
                 return;
             };
@@ -11323,13 +11372,19 @@ fn ask_kill_all(app: &tauri::AppHandle) {
                 .message(prompt.message)
                 .title(prompt.title)
                 .kind(MessageDialogKind::Warning)
+                // O padrão (Return) é "Cancelar": só o clique em "Encerrar"
+                // encerra.
                 .buttons(MessageDialogButtons::OkCancelCustom(
-                    "Encerrar".into(),
-                    "Cancelar".into(),
+                    quit::KILL_ALL_CANCEL.into(),
+                    quit::KILL_ALL_END.into(),
                 ))
-                .show(move |end| {
+                .show_with_result(move |result| {
                     KILL_ALL_ASKING.store(false, Ordering::SeqCst);
-                    if end {
+                    let clicked = match &result {
+                        MessageDialogResult::Custom(label) => Some(label.as_str()),
+                        _ => None,
+                    };
+                    if quit::kill_all_confirmed(clicked) {
                         std::thread::spawn(move || kill_all_sessions(&handle, &previous));
                     }
                 });
@@ -11347,17 +11402,35 @@ fn kill_all_sessions(app: &tauri::AppHandle, previous: &[daemon::previous::Previ
         runs.stop_all();
     }
     if let Some(state) = app.try_state::<AppState>() {
-        state.pty_pool.terminate_all();
+        let sessions = state.sessions.list();
+        let ssh: std::collections::HashSet<SessionId> = sessions
+            .iter()
+            .filter(|s| matches!(s.kind, SessionKind::Ssh { .. }))
+            .map(|s| s.id)
+            .collect();
+        // Antes do kill: o fim de cada uma deixa a aba como está.
+        if let Some(ending) = app.try_state::<EndingAll>() {
+            ending.mark(
+                sessions
+                    .iter()
+                    .filter(|s| matches!(s.kind, SessionKind::Shell))
+                    .map(|s| s.id),
+            );
+        }
+        state.pty_pool.terminate_all(&ssh);
     }
     let killed = daemon::previous::kill(previous);
-    previous_killed(app, &killed);
+    // A aba que seguia numa versão anterior também fica mostrando o fim.
+    previous_killed(app, &killed, false);
 }
 
 /// Sessões que o dono encerrou num daemon de versão anterior (aviso, aba ou
 /// menu): vale como o ■ — o agente do Orbit delas não vai ao "Retomar" — e
-/// a aba de cada uma deixa de estar marcada e reabre como shell novo.
+/// a aba de cada uma deixa de estar marcada. Com `reopen` (o aviso da
+/// volta), reabre como shell novo; sem (o "Encerrar todas"), fica mostrando
+/// o fim, como as outras.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn previous_killed(app: &AppHandle, killed: &[uuid::Uuid]) {
+fn previous_killed(app: &AppHandle, killed: &[uuid::Uuid], reopen: bool) {
     if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
         let sessions: Vec<String> = killed.iter().map(uuid::Uuid::to_string).collect();
         runs.previous_ended(&sessions);
@@ -11366,7 +11439,9 @@ fn previous_killed(app: &AppHandle, killed: &[uuid::Uuid]) {
         return;
     };
     for tab in left.ended(killed) {
-        reopen_previous_tab(app, tab);
+        if reopen {
+            reopen_tab_shell(app, tab);
+        }
     }
     let _ = app.emit(PREVIOUS_CHANGED_EVENT, left.tabs());
 }
@@ -11375,17 +11450,17 @@ fn previous_killed(app: &AppHandle, killed: &[uuid::Uuid]) {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const PREVIOUS_CHANGED_EVENT: &str = "daemon://previous-changed";
 
-/// A aba da sessão que morreu no daemon antigo: o shell reabre na mesma
-/// pasta, no mesmo pane (como o boot faria). Aba de agente fica como as
-/// mortas de sempre (o "Retomar conversa" dela já não abre um segundo).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn reopen_previous_tab(app: &AppHandle, old: SessionId) {
+/// Um shell novo na aba da sessão de shell que acabou (a do daemon antigo
+/// que morreu, a que o "Encerrar todas" derrubou): na mesma pasta, no mesmo
+/// pane (como o boot faria). Aba de agente fica como as mortas de sempre
+/// (o "Retomar conversa" dela já não abre um segundo). Devolve se reabriu.
+fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
     let state = app.state::<AppState>();
     let Some(session) = state.sessions.get(old) else {
-        return;
+        return false;
     };
     if !matches!(session.kind, SessionKind::Shell) {
-        return;
+        return false;
     }
     let handle = app.clone();
     let opts = CreateSessionOpts {
@@ -11411,10 +11486,47 @@ fn reopen_previous_tab(app: &AppHandle, old: SessionId) {
             if let Err(e) = state.layout.replace_session(old, fresh.id) {
                 eprintln!("tyba: a aba {old} não trocou de sessão ({e})");
             }
-            state.sessions.forget(old);
+            // O handle morto (se houver) sai do pool junto com a sessão.
+            state.sessions.dispose(&state.pty_pool, old);
             emit_layout(app, &state);
+            true
         }
-        Err(e) => eprintln!("tyba: shell novo na aba {old} não abriu: {e}"),
+        Err(e) => {
+            eprintln!("tyba: shell novo na aba {old} não abriu: {e}");
+            false
+        }
+    }
+}
+
+/// "Abrir shell" na aba de shell que acabou sem fechar (D6: o "Encerrar
+/// todas as sessões" a deixa mostrando o fim). A aba marcada "rodando numa
+/// versão anterior" não: a sessão dela pode estar viva lá.
+#[tauri::command]
+async fn reopen_shell_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let session = state.sessions.get(id).ok_or("a sessão não existe")?;
+    if !matches!(session.kind, SessionKind::Shell)
+        || !matches!(
+            session.status,
+            session::SessionStatus::Exited { .. } | session::SessionStatus::Failed { .. }
+        )
+    {
+        return Err("só a aba de shell que acabou reabre".into());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if app
+        .try_state::<daemon::previous::Left>()
+        .is_some_and(|left| left.tabs().contains(&id))
+    {
+        return Err("a sessão desta aba segue numa versão anterior: encerre-a antes".into());
+    }
+    let reopened = tauri::async_runtime::spawn_blocking(move || reopen_tab_shell(&app, id))
+        .await
+        .map_err(|e| e.to_string())?;
+    if reopened {
+        Ok(())
+    } else {
+        Err("o shell novo não abriu".into())
     }
 }
 
@@ -11450,7 +11562,7 @@ async fn end_previous_session(app: AppHandle, id: SessionId) -> Result<(), Strin
             if let Some(left) = app.try_state::<daemon::previous::Left>() {
                 left.ended(&[id]);
             }
-            reopen_previous_tab(&app, id);
+            reopen_tab_shell(&app, id);
             if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
                 runs.previous_ended(&[id.to_string()]);
             }
@@ -11821,6 +11933,7 @@ pub fn run() {
             };
             app.manage(orbit_runs);
             app.manage(daemon::previous::Left::default());
+            app.manage(EndingAll::default());
             app.manage(orbit::service::ServiceLogs::default());
             app.manage(orbit::service::StartedContainers::default());
             app.manage(orbit::browser::BrowserViews::default());
@@ -12269,6 +12382,7 @@ pub fn run() {
             dismiss_shell_resume_offer,
             previous_version_sessions,
             end_previous_session,
+            reopen_shell_tab,
             open_subagent_viewer,
             agents_drawer_list,
             agents_drawer_open,
@@ -12533,6 +12647,56 @@ mod hermetic_git_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gate do #490 (dono, 2026-12-01): o shell da grade que o "Encerrar
+    /// todas as sessões" derrubou fica na aba mostrando o fim — layout igual,
+    /// sessão no banco. O que saiu sozinho (`exit`) fecha a aba, como antes.
+    /// Conta o layout, não só o pool.
+    #[test]
+    fn a_shell_ended_by_the_owner_keeps_its_tab_and_one_that_exits_closes_it() {
+        let store = Arc::new(session::store::Store::open_in_memory().unwrap());
+        let sessions = session::SessionManager::new(Arc::clone(&store));
+        let layout = layout::LayoutManager::new(Arc::clone(&store));
+        let pool: SharedPtyPool = Arc::new(pty::PtyPool::new());
+        let (ended, exited) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        layout.create_workspace("ws", None, ended).unwrap();
+        let pane = layout.pane_of_session(ended).unwrap();
+        layout
+            .split_pane(pane, layout::SplitKind::H, exited)
+            .unwrap();
+
+        let ending = EndingAll::default();
+        ending.mark([ended]);
+        let changed = retire_exited_shell(
+            &sessions,
+            &pool,
+            &layout,
+            ended,
+            &SessionKind::Shell,
+            ending.take(ended),
+        );
+        assert!(!changed);
+        assert!(
+            layout.pane_of_session(ended).is_some(),
+            "a aba do encerrado ficou"
+        );
+
+        let changed = retire_exited_shell(
+            &sessions,
+            &pool,
+            &layout,
+            exited,
+            &SessionKind::Shell,
+            ending.take(exited),
+        );
+        assert!(changed);
+        assert!(
+            layout.pane_of_session(exited).is_none(),
+            "a do `exit` fechou"
+        );
+        assert!(layout.pane_of_session(ended).is_some());
+        assert!(!ending.take(ended), "a marca vale uma vez");
+    }
 
     /// v6 + D5: o boot separa o que o daemon tem. Aba da grade ligada a outro
     /// app (outra instância no mesmo daemon e banco) não religa, mas também

@@ -122,10 +122,23 @@ pub fn prompt(kept: usize, killed: usize) -> Option<QuitPrompt> {
     })
 }
 
+/// Os botões da confirmação. O padrão (Return) é [`KILL_ALL_CANCEL`]: na
+/// dúvida, nada morre.
+pub const KILL_ALL_END: &str = "Encerrar";
+pub const KILL_ALL_CANCEL: &str = "Cancelar";
+
+/// O dono confirmou? Só o clique em [`KILL_ALL_END`]: Return, Esc ou fechar o
+/// diálogo cancelam.
+pub fn kill_all_confirmed(clicked: Option<&str>) -> bool {
+    clicked == Some(KILL_ALL_END)
+}
+
 /// A confirmação do "Encerrar todas as sessões" (D6). `own`: sessões
-/// abertas deste TYBA (grade e Orbit); `previous`: as que seguem rodando num
-/// daemon de versão anterior. Nada aberto = `None`, e o clique não faz nada.
-pub fn kill_all_prompt(own: usize, previous: usize) -> Option<QuitPrompt> {
+/// abertas deste TYBA (grade e Orbit), sem as SSH; `previous`: as que seguem
+/// rodando num daemon de versão anterior; `ssh`: as SSH abertas, que ficam de
+/// fora (o tmux segue no host; fechar a aba é que o encerra). Nada a
+/// encerrar = `None`, e o clique não faz nada.
+pub fn kill_all_prompt(own: usize, previous: usize, ssh: usize) -> Option<QuitPrompt> {
     let this = |n: usize| {
         format!(
             "{} deste TYBA: terminais e agentes, inclusive os do Orbit (os runs param)",
@@ -139,12 +152,22 @@ pub fn kill_all_prompt(own: usize, previous: usize) -> Option<QuitPrompt> {
             sessions(n)
         )
     };
-    let message = match (own, previous) {
+    let mut message = match (own, previous) {
         (0, 0) => return None,
         (own, 0) => format!("Isso encerra {}.", this(own)),
         (0, previous) => format!("Isso encerra {}.", older(previous)),
         (own, previous) => format!("Isso encerra {}; e {}.", this(own), older(previous)),
     };
+    if ssh > 0 {
+        let (verb, noun) = if ssh == 1 {
+            ("segue", "A sessão SSH")
+        } else {
+            ("seguem", "As sessões SSH")
+        };
+        message.push_str(&format!(
+            " {noun} {verb} rodando no host: para encerrar, feche a aba."
+        ));
+    }
     Some(QuitPrompt {
         title: "Encerrar todas as sessões?",
         message,
@@ -344,9 +367,30 @@ mod tests {
     }
 
     #[test]
+    fn only_the_end_button_ends_all() {
+        assert!(kill_all_confirmed(Some(KILL_ALL_END)));
+        assert!(!kill_all_confirmed(Some(KILL_ALL_CANCEL)));
+        assert!(!kill_all_confirmed(None), "Esc ou fechar não encerram");
+    }
+
+    #[test]
+    fn ssh_sessions_stay_out_and_the_prompt_says_so() {
+        assert_eq!(kill_all_prompt(0, 0, 2), None, "só SSH: nada a encerrar");
+        assert_eq!(
+            kill_all_prompt(1, 0, 1).unwrap().message,
+            "Isso encerra 1 sessão deste TYBA: terminais e agentes, inclusive os do Orbit \
+             (os runs param). A sessão SSH segue rodando no host: para encerrar, feche a aba."
+        );
+        assert!(kill_all_prompt(1, 0, 2)
+            .unwrap()
+            .message
+            .ends_with("As sessões SSH seguem rodando no host: para encerrar, feche a aba."));
+    }
+
+    #[test]
     fn kill_all_counts_this_tyba_and_the_previous_version() {
-        assert_eq!(kill_all_prompt(0, 0), None);
-        let p = kill_all_prompt(1, 0).unwrap();
+        assert_eq!(kill_all_prompt(0, 0, 0), None);
+        let p = kill_all_prompt(1, 0, 0).unwrap();
         assert_eq!(p.title, "Encerrar todas as sessões?");
         assert_eq!(
             p.message,
@@ -354,11 +398,11 @@ mod tests {
              (os runs param)."
         );
         assert_eq!(
-            kill_all_prompt(0, 2).unwrap().message,
+            kill_all_prompt(0, 2, 0).unwrap().message,
             "Isso encerra 2 sessões que seguem rodando numa versão anterior do TYBA."
         );
         assert_eq!(
-            kill_all_prompt(3, 1).unwrap().message,
+            kill_all_prompt(3, 1, 0).unwrap().message,
             "Isso encerra 3 sessões deste TYBA: terminais e agentes, inclusive os do Orbit \
              (os runs param); e 1 sessão que segue rodando numa versão anterior do TYBA."
         );

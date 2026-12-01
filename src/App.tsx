@@ -376,6 +376,7 @@ import {
   previousVersionSessions,
   endPreviousSession,
   onPreviousVersionChanged,
+  reopenShellTab,
 } from "./lib/ipc";
 import { bootFailureTitleKey } from "./lib/bootFailure";
 import { hiddenApprovalIds as computeHiddenApprovalIds } from "./lib/notifications";
@@ -6386,6 +6387,14 @@ export default function App() {
             previousVersion={previousTabs.has(s.id)}
             onEndPrevious={() => endPrevious(s.id)}
             previousError={previousErrors.get(s.id) ?? null}
+            onReopenShell={
+              s.kind.type === "shell" && !previousTabs.has(s.id)
+                ? () =>
+                    void reopenShellTab(s.id).catch((e) =>
+                      toastError(t("shellReopen"), translateError(e, t)),
+                    )
+                : undefined
+            }
             shellResumeNotice={
               !bare &&
               s.kind.type === "shell" &&
