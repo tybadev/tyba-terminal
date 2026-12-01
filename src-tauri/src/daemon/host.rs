@@ -321,12 +321,14 @@ impl Host {
         let mut output = pty.output.lock();
         let ring = ring_from_line_start(&output.ring, output.trimmed);
         let seen = seen_in(&output, ring.len());
+        let lost = lost_before(&output, ring.len());
         let reply = Frame::with_body(
             Reply::Attached {
                 seq,
                 id,
                 exited: output.exited,
                 seen,
+                lost,
             },
             ring,
         );
@@ -396,6 +398,14 @@ impl Host {
 fn seen_in(output: &Output, len: usize) -> u64 {
     let start = output.written.saturating_sub(len as u64);
     output.seen.saturating_sub(start).min(len as u64)
+}
+
+/// Quantos bytes, antes de um anel de `len` bytes (o fim do que o PTY
+/// escreveu), nenhum app recebeu: o que transbordou do anel com o app
+/// fechado, e o pedaço de linha que [`ring_from_line_start`] tirou.
+fn lost_before(output: &Output, len: usize) -> u64 {
+    let start = output.written.saturating_sub(len as u64);
+    start.saturating_sub(output.seen)
 }
 
 /// Fora do lock da saída enquanto espera o envio em curso: o `pump` que

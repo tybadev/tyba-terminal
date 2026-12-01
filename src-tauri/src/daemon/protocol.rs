@@ -162,12 +162,17 @@ pub enum Reply {
     /// `seen`: quantos bytes do começo do anel já tinham sido entregues a um
     /// app que desligou (D4) — quem religa os reprocessa sem gravar nem
     /// avisar de novo. Veio com a v3; o padrão é só para ler o quadro.
+    /// `lost`: bytes que nenhum app recebeu e já saíram do anel (transbordou
+    /// com o app fechado) — quem religa marca o buraco no `log.txt` do nó
+    /// (D5). O padrão (0) é o daemon de antes, que não diz.
     Attached {
         seq: u64,
         id: Uuid,
         exited: Option<Option<i32>>,
         #[serde(default)]
         seen: u64,
+        #[serde(default)]
+        lost: u64,
     },
     State {
         seq: u64,
