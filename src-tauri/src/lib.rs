@@ -1895,6 +1895,11 @@ struct BootPtys {
     /// saíram com o app fechado → se outro app está ligado a ela. Quem decide
     /// é o [`orbit::run::Runs::restore`].
     orbit: std::collections::HashMap<String, bool>,
+    /// Abas da grade que saíram (com o app fechado, ou com ele aberto e o ⌘Q
+    /// antes de fechar a aba) e que ninguém religa: o boot as tira da tabela
+    /// do daemon (D6) — senão a entrada fica para sempre e o daemon nunca
+    /// sai sozinho. A ligada a outro app é da outra instância.
+    grid_gone: Vec<SessionId>,
 }
 
 /// Separa a lista do daemon (v6). A ligada a outro app é de outra instância
@@ -1910,6 +1915,9 @@ fn sort_boot_ptys(
         // A do Orbit que saiu com o app fechado religa para o nó fechar
         // pela saída (o `.exit`, o fim do turno); a da grade é aba morta.
         if known(info.id) && info.exited.is_some() {
+            if !info.attached {
+                out.grid_gone.push(info.id);
+            }
             continue;
         }
         if known(info.id) {
@@ -1922,6 +1930,18 @@ fn sort_boot_ptys(
         }
     }
     out
+}
+
+/// D6: tira da tabela do daemon as abas da grade que saíram e que o boot
+/// não religa (ver [`BootPtys::grid_gone`]). O processo já saiu: o `Kill`
+/// só esquece a entrada (o daemon não sinaliza pid já colhido).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn forget_gone_tabs(pty_pool: &pty::PtyPool, gone: &[SessionId]) {
+    for id in gone {
+        if let Err(e) = pty_pool.kill_unclaimed(*id) {
+            eprintln!("tyba: aba {id} que saiu não saiu do daemon ({e})");
+        }
+    }
 }
 
 /// D4: religa cada sessão cujo PTY seguiu vivo no daemon, no mesmo id. Falhou
@@ -10934,9 +10954,12 @@ fn run_boot(
         grid: alive,
         grid_alive: alive_ids,
         orbit: orbit_alive,
+        grid_gone,
     } = sort_boot_ptys(listed.clone().unwrap_or_default(), |id| {
         sessions.get(id).is_some()
     });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    forget_gone_tabs(&pty_pool, &grid_gone);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let alive_ids = std::collections::HashSet::new();
     // D6: o que segue vivo num daemon de versão anterior (o app foi
@@ -12287,11 +12310,20 @@ mod tests {
             exited: Some(Some(0)),
             ..info(Sweep::Never, false)
         };
+        let grid_gone_other = PtyInfo {
+            exited: Some(Some(0)),
+            ..info(Sweep::Never, true)
+        };
         let orbit_gone = PtyInfo {
             exited: Some(Some(1)),
             ..info(Sweep::OnKill, false)
         };
-        let known = [grid_free.id, grid_other.id, grid_gone.id];
+        let known = [
+            grid_free.id,
+            grid_other.id,
+            grid_gone.id,
+            grid_gone_other.id,
+        ];
         let sorted = sort_boot_ptys(
             vec![
                 grid_free.clone(),
@@ -12299,7 +12331,8 @@ mod tests {
                 orbit_free.clone(),
                 orbit_other.clone(),
                 stranger,
-                grid_gone,
+                grid_gone.clone(),
+                grid_gone_other,
                 orbit_gone.clone(),
             ],
             |id| known.contains(&id),
@@ -12318,6 +12351,8 @@ mod tests {
                 (orbit_gone.id.to_string(), false),
             ])
         );
+        // A aba que saiu sai da tabela do daemon (D6); a de outro app, não.
+        assert_eq!(sorted.grid_gone, vec![grid_gone.id]);
     }
 
     /// Nó Terminal (sessão efêmera): o histórico dele responde, o mais

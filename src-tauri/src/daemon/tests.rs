@@ -1462,3 +1462,39 @@ fn an_older_daemon_is_spoken_to_in_its_own_version() {
     want.sort();
     assert_eq!(killed, want);
 }
+
+/// PTY que saiu e segue na tabela conta como PTY: o daemon não sai com ele
+/// lá (a sessão do Orbit que saiu com o app fechado é religada no boot). Sai
+/// depois que o app o esquece com `Kill`.
+#[test]
+fn an_exited_pty_still_in_the_table_keeps_the_daemon_alive() {
+    let dir = Dir::new();
+    let handle = start_idle_exiting(&dir, Duration::from_millis(200));
+    let mut client = Client::connect(&dir.socket());
+    let id = Uuid::new_v4();
+    client.spawn(id, &["/bin/sh", "-c", "exit 3"], &[PATH]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let seq = client.seq();
+        client.send(Request::List { seq }, vec![]);
+        let Reply::Ptys { ptys, .. } = client.next() else {
+            panic!("list");
+        };
+        if ptys.iter().any(|p| p.id == id && p.exited.is_some()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "o processo não saiu");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(client);
+    assert!(
+        !exits_within(&handle, Duration::from_millis(800)),
+        "saiu com uma entrada que saiu na tabela"
+    );
+    let mut client = Client::connect(&dir.socket());
+    let seq = client.seq();
+    client.send(Request::Kill { seq, id }, vec![]);
+    assert!(matches!(client.next(), Reply::Ok { .. }));
+    drop(client);
+    assert!(exits_within(&handle, Duration::from_secs(5)), "não saiu");
+}
