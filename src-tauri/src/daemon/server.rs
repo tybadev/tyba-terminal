@@ -7,7 +7,9 @@ use std::io::BufWriter;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use super::host::{Host, Outbox, SpawnError, SpawnSpec};
 use super::protocol::{read_frame, write_frame, Frame, Reply, Request, PROTOCOL_VERSION};
@@ -20,12 +22,22 @@ const MAX_CONNECTIONS: usize = 256;
 /// O `hello` tem de chegar logo; depois, a conexão pode ficar quieta.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// Sem PTY e sem conexão por este tempo, o daemon sai (D6). Com o app aberto
+/// a conexão de controle o segura; o que este prazo cobre é a subida (o app
+/// sobe o daemon e conecta em milissegundos, e desiste em 3 s) e o vão de um
+/// ⌘Q seguido de reabrir. Mais que isso só deixaria um processo à toa: o
+/// próximo app sobe outro na hora.
+pub const IDLE_EXIT: Duration = Duration::from_secs(10);
 
 pub struct Server {
     host: Arc<Host>,
     next_conn: AtomicU64,
     connections: Arc<AtomicUsize>,
     shutdown: AtomicBool,
+    /// A admissão de uma conexão e a decisão de sair por ociosidade, uma de
+    /// cada vez: nenhuma conexão entra entre "ninguém ligado" e a parada, e
+    /// por isso nenhum PTY nasce num daemon que já decidiu sair.
+    gate: Mutex<()>,
 }
 
 struct ConnGuard(Arc<AtomicUsize>);
@@ -43,16 +55,19 @@ impl Server {
             next_conn: AtomicU64::new(1),
             connections: Arc::new(AtomicUsize::new(0)),
             shutdown: AtomicBool::new(false),
+            gate: Mutex::new(()),
         })
     }
 
     /// Atende até `stop`. Não remove o nome do socket ao sair (ver `endpoint`).
     pub fn serve(self: &Arc<Self>, listener: &UnixListener) {
         for stream in listener.incoming() {
+            let gate = self.gate.lock();
             if self.shutdown.load(Ordering::SeqCst) {
                 break;
             }
             let Ok(stream) = stream else {
+                drop(gate);
                 // Sem fd livre o `accept` falha na hora: sem a pausa, o laço
                 // giraria a CPU inteira até sobrar um.
                 std::thread::sleep(ACCEPT_BACKOFF);
@@ -65,6 +80,7 @@ impl Server {
             if self.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
                 continue;
             }
+            drop(gate);
             let conn = self.next_conn.fetch_add(1, Ordering::SeqCst);
             let server = Arc::clone(self);
             let _ = std::thread::Builder::new()
@@ -82,6 +98,52 @@ impl Server {
     pub fn stop(&self, socket: &std::path::Path) {
         self.shutdown.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(socket);
+    }
+
+    /// Sai sozinho (D6): sem PTY e sem conexão por `grace` seguidos, para o
+    /// laço do [`Server::serve`] — quem o chamou solta a trava e o socket ao
+    /// sair. PTY que saiu e ainda está na tabela conta como PTY: a sessão
+    /// do Orbit que saiu com o app fechado é religada no boot para o nó
+    /// fechar pela saída (#485). A aba da grade que saiu não fica: o app a
+    /// tira com `Kill` no ⌘Q ou no boot.
+    pub fn exit_when_idle(self: &Arc<Self>, socket: std::path::PathBuf, grace: Duration) {
+        let server = Arc::clone(self);
+        let tick = (grace / 10).max(Duration::from_millis(10));
+        let _ = std::thread::Builder::new()
+            .name("daemon-idle".into())
+            .spawn(move || {
+                let mut idle_since: Option<Instant> = None;
+                while !server.shutdown.load(Ordering::SeqCst) {
+                    std::thread::sleep(tick);
+                    if !server.idle() {
+                        idle_since = None;
+                        continue;
+                    }
+                    if idle_since.get_or_insert_with(Instant::now).elapsed() < grace {
+                        continue;
+                    }
+                    if server.close_if_idle() {
+                        // Acorda o `accept`; a conexão é recusada pelo laço.
+                        let _ = UnixStream::connect(&socket);
+                        return;
+                    }
+                    idle_since = None;
+                }
+            });
+    }
+
+    fn idle(&self) -> bool {
+        self.connections.load(Ordering::SeqCst) == 0 && self.host.is_empty()
+    }
+
+    /// Confere de novo sob o portão da admissão e, ocioso, para de aceitar.
+    fn close_if_idle(&self) -> bool {
+        let _gate = self.gate.lock();
+        if !self.idle() {
+            return false;
+        }
+        self.shutdown.store(true, Ordering::SeqCst);
+        true
     }
 
     fn handle(&self, conn: u64, stream: UnixStream) {

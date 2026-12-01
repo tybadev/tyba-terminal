@@ -7,6 +7,7 @@
 //! `TYBA_DAEMON=1`, só no TYBA Dev). D4: o ⌘Q desliga as sessões que moram
 //! nele sem matá-las e o boot as religa. D5: a sessão do Orbit também nasce
 //! nele (e ele varre o SID), mas o ⌘Q ainda a mata — até a fatia 3.
+//! D6: sem PTY e sem app ligado por [`server::IDLE_EXIT`], ele sai sozinho.
 
 pub mod client;
 pub mod endpoint;
@@ -17,8 +18,9 @@ pub mod server;
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const DAEMON_MODE: &str = "_daemon";
 const SOCKET_FILE: &str = "daemon.sock";
@@ -68,17 +70,39 @@ fn run(socket: PathBuf) -> i32 {
     if let Err(e) = raise_open_files_limit() {
         eprintln!("tyba _daemon: limite de arquivos abertos não subiu ({e})");
     }
-    let published = match endpoint::publish(&socket) {
-        Ok(published) => published,
-        // Outro daemon já serve: quem pediu este usa aquele.
-        Err(endpoint::PublishError::AlreadyServing) => return 0,
-        Err(e) => {
-            eprintln!("tyba _daemon: {e}");
-            return 1;
+    serve_until_idle(&socket, server::IDLE_EXIT)
+}
+
+/// Quanto o daemon novo espera a trava de um anterior que está saindo por
+/// ociosidade (D6): o app que bateu nele no último instante sobe outro, e o
+/// de saída só solta a trava quando o processo acaba. Menos que os 3 s que
+/// o app espera o socket.
+const LOCK_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Publica, serve e sai quando fica `grace` sem PTY e sem conexão (D6). A
+/// trava e o listener caem juntos ao sair; o nome do socket fica (ver
+/// `endpoint`), e o próximo daemon o troca.
+fn serve_until_idle(socket: &Path, grace: Duration) -> i32 {
+    let deadline = Instant::now() + LOCK_PATIENCE;
+    let published = loop {
+        match endpoint::publish(socket) {
+            Ok(published) => break published,
+            // Outro daemon já serve (quem pediu este usa aquele) — ou está
+            // saindo e ainda segura a trava: espera um pouco antes de desistir.
+            Err(endpoint::PublishError::AlreadyServing) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(endpoint::PublishError::AlreadyServing) => return 0,
+            Err(e) => {
+                eprintln!("tyba _daemon: {e}");
+                return 1;
+            }
         }
     };
     let server = server::Server::new(Arc::new(host::Host::new()));
+    server.exit_when_idle(socket.to_path_buf(), grace);
     // `published` (listener e trava) vive enquanto o daemon serve.
     server.serve(&published.listener);
+    drop(published);
     0
 }
