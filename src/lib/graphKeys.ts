@@ -14,12 +14,15 @@ export type CanvasKey =
   | "palette"
   | "focusTerminal";
 
-type KeyLike = Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">;
+type KeyLike = Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey"> & {
+  code?: string;
+};
 
 /**
  * A ação do canvas para a tecla, ou `null`. O modificador é ⌘ no mac e Ctrl
  * fora dele; `/` sozinho também abre a paleta e Enter sozinho foca o
- * terminal do nó selecionado.
+ * terminal do nó selecionado. Ajustar é ⌘⇧1: o ⌘1–⌘9 é de pular para o nó
+ * (B1, `orbitJump`).
  */
 export function canvasKey(e: KeyLike, isMac: boolean): CanvasKey | null {
   const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
@@ -30,7 +33,11 @@ export function canvasKey(e: KeyLike, isMac: boolean): CanvasKey | null {
     return e.key === "Enter" ? "focusTerminal" : null;
   }
   const key = e.key.toLowerCase();
-  if (e.shiftKey) return key === "z" ? "redo" : null;
+  if (e.shiftKey) {
+    if (key === "z") return "redo";
+    // Com ⇧ a tecla do 1 dá "!" (ou outra coisa, conforme o layout).
+    return e.code === "Digit1" || key === "1" || key === "!" ? "fit" : null;
+  }
   switch (key) {
     case "z":
       return "undo";
@@ -44,8 +51,6 @@ export function canvasKey(e: KeyLike, isMac: boolean): CanvasKey | null {
       return "selectAll";
     case "0":
       return "zoomActual";
-    case "1":
-      return "fit";
     case "k":
       return "palette";
     default:

@@ -1660,7 +1660,10 @@ function OrbitInner({
                     >
                       <CornersOut size={13} />
                       {t("orbitFit")}
-                      <span className="ml-auto text-tyba-text-faint">{mod}1</span>
+                      {/* B1: ⌘1–9 pulam para o nó; o Ajustar ganhou o ⇧. */}
+                      <span className="ml-auto text-tyba-text-faint">
+                        {IS_MAC ? "⌘⇧1" : "Ctrl+Shift+1"}
+                      </span>
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       className="gap-2 text-xs"
