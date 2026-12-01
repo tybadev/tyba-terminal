@@ -12141,9 +12141,11 @@ pub fn run() {
                 // Antes do `kill_all`: o run fecha como "o TYBA fechou", e a
                 // saída dos processos mortos aqui não vira "falhou". O run com
                 // agente que segue no daemon fica aberto: o boot o religa.
-                if let Some(runs) = app_handle.try_state::<orbit::run::SharedRuns>() {
-                    runs.close_for_quit();
-                }
+                // D6: o contêiner que o Orbit subiu só fica de pé se alguma
+                // sessão do Orbit segue viva no daemon (sem ele, nenhuma).
+                let orbit_survives = app_handle
+                    .try_state::<orbit::run::SharedRuns>()
+                    .is_some_and(|runs| runs.close_for_quit());
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     // D4: com a chave, o que mora no daemon só desliga — o
                     // processo segue lá e o próximo boot o religa (as do
@@ -12160,13 +12162,14 @@ pub fn run() {
                 if let Some(logs) = app_handle.try_state::<orbit::service::ServiceLogs>() {
                     logs.0.stop_all();
                 }
-                // ⌘Q: o contêiner que o Orbit subiu nesta execução do TYBA
-                // para; o que já rodava antes não é tocado.
+                // ⌘Q com nada do Orbit vivo: o contêiner que o Orbit subiu
+                // nesta execução do TYBA para; o que já rodava antes não é
+                // tocado.
                 if let (Some(started), Some(state)) = (
                     app_handle.try_state::<orbit::service::StartedContainers>(),
                     app_handle.try_state::<AppState>(),
                 ) {
-                    let ids = started.take();
+                    let ids = started.take_for_quit(orbit_survives);
                     if !ids.is_empty() {
                         if let Err(e) = state.docker.stop_many(&ids) {
                             eprintln!("[orbit] parar contêineres do Orbit na saída: {e}");

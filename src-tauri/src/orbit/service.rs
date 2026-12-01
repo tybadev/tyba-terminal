@@ -651,6 +651,20 @@ impl StartedContainers {
     pub fn take(&self) -> Vec<String> {
         std::mem::take(&mut *self.0.lock())
     }
+
+    /// Os que o ⌘Q para. Com alguma sessão do Orbit viva no daemon
+    /// (`orbit_survives`, de [`super::run::Runs::close_for_quit`]), nenhum: o
+    /// dev server que volta sem o banco não serve (D6, dono 2026-12-01). Sem
+    /// nada do Orbit vivo, ou sem o daemon, todos, como antes. O registro é
+    /// só de memória: o contêiner que fica não para em ⌘Q nenhum depois.
+    pub fn take_for_quit(&self, orbit_survives: bool) -> Vec<String> {
+        let ids = self.take();
+        if orbit_survives {
+            Vec::new()
+        } else {
+            ids
+        }
+    }
 }
 
 /// O "Subir" precisa do `docker start`? Rodando: não (e não entra no
@@ -1050,5 +1064,14 @@ mod tests {
         started.record("b");
         assert_eq!(started.take(), vec!["a".to_string(), "b".to_string()]);
         assert!(started.take().is_empty());
+    }
+
+    #[test]
+    fn quit_stops_started_containers_unless_the_orbit_survives() {
+        let started = StartedContainers::default();
+        started.record("a");
+        assert!(started.take_for_quit(true).is_empty(), "o Orbit segue vivo");
+        started.record("a");
+        assert_eq!(started.take_for_quit(false), vec!["a".to_string()]);
     }
 }
