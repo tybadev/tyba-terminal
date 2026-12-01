@@ -307,6 +307,8 @@ pub(crate) fn plugin_asking(
         .get(id)
         .is_some_and(|s| !crate::status::agent_events::is_native_prompt(&s.status))
     {
+        // Prompt novo: o "Negar" de um aviso anterior deixa de valer.
+        crate::notifications::deny::prompt_opened(id);
         let command = summary.unwrap_or_else(|| "permissão".to_string());
         let key = format!("plugin:{}", uuid::Uuid::new_v4());
         let inferred = store
@@ -430,15 +432,28 @@ fn notify_native_shown(
         }
     };
     let body = crate::session::redact::redact(body);
-    let mut builder = app
-        .notification()
-        .builder()
-        .title(title)
-        .body(body.as_ref());
-    if let Some(sound) = policy.sound {
-        builder = builder.sound(sound);
-    }
-    match builder.show() {
+    // O prompt nativo ganha o botão "Negar" (só macOS, ver
+    // `notifications::deny_macos`); sem como, sai pelo plugin, sem botão.
+    #[cfg(target_os = "macos")]
+    let with_deny = (kind == notify::NotifyKind::NativePrompt)
+        .then(|| crate::notifications::deny_macos::post(&title, &body, policy.sound.as_deref(), id))
+        .flatten();
+    #[cfg(not(target_os = "macos"))]
+    let with_deny: Option<Result<(), String>> = None;
+    // Fora do macOS `with_deny` é sempre `None`: o plugin é o único caminho.
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::unnecessary_literal_unwrap))]
+    let shown = with_deny.unwrap_or_else(|| {
+        let mut builder = app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body.as_ref());
+        if let Some(sound) = policy.sound {
+            builder = builder.sound(sound);
+        }
+        builder.show().map_err(|e| e.to_string())
+    });
+    match shown {
         Ok(()) => {
             if !focused {
                 notify::click_target().shown(id, std::time::Instant::now());
@@ -1187,6 +1202,8 @@ fn on_native_prompt(ctx: &HandlerCtx, event: &HookEvent) -> HookAction {
     )
     .summary();
     let hint = (!summary.trim().is_empty()).then_some(summary);
+    // Prompt novo: o "Negar" de um aviso anterior deixa de valer.
+    crate::notifications::deny::prompt_opened(ctx.session_id);
     ctx.sessions
         .set_status(&ctx.app, ctx.session_id, native_prompt_status(hint));
     notify_asking(

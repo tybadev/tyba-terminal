@@ -1764,6 +1764,9 @@ impl PtyPool {
     /// Quem chama continua escrevendo bytes; o transporte decide se eles vão
     /// como bytes ou como `send-keys`.
     pub fn write(&self, id: PtyId, data: &[u8]) -> Result<(), PtyError> {
+        // Toda escrita no pane anula o "Negar" do aviso do prompt nativo
+        // dele (o dono pode ter respondido no terminal).
+        crate::notifications::deny::owner_input(id);
         let ptys = self.ptys.lock();
         let handle = ptys.get(&id).ok_or(PtyError::NotFound(id))?;
         let Some(target) = handle.tmux_target() else {
@@ -3143,6 +3146,21 @@ mod transport_tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn escrever_no_pane_anula_o_negar_do_aviso() {
+        let pool = PtyPool::new();
+        let id = PtyId::new_v4();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("printf 'pronto\\r\\n'; read -r l");
+        spawn(&pool, id, Transport::Raw, cmd);
+        wait_for_screen(&pool, id, "pronto");
+        let token = crate::notifications::deny::tokens().issue(id);
+        pool.write(id, b"1\r").unwrap();
+        assert_eq!(crate::notifications::deny::tokens().redeem(token), None);
+        let _ = pool.kill(id);
     }
 
     #[test]
