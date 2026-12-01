@@ -651,6 +651,18 @@ impl StartedContainers {
     pub fn take(&self) -> Vec<String> {
         std::mem::take(&mut *self.0.lock())
     }
+
+    /// Os que o ⌘Q para. Com o daemon (D6, dono 2026-12-01), nenhum: o
+    /// Processo e o Terminal do Orbit seguem vivos lá, e o dev server que
+    /// volta sem o banco não serve. Sem o daemon, todos, como antes.
+    pub fn take_for_quit(&self, daemon: bool) -> Vec<String> {
+        let ids = self.take();
+        if daemon {
+            Vec::new()
+        } else {
+            ids
+        }
+    }
 }
 
 /// O "Subir" precisa do `docker start`? Rodando: não (e não entra no
@@ -1050,5 +1062,18 @@ mod tests {
         started.record("b");
         assert_eq!(started.take(), vec!["a".to_string(), "b".to_string()]);
         assert!(started.take().is_empty());
+    }
+
+    #[test]
+    fn quit_stops_started_containers_only_without_the_daemon() {
+        let started = StartedContainers::default();
+        started.record("a");
+        assert!(
+            started.take_for_quit(true).is_empty(),
+            "com o daemon seguem"
+        );
+        assert!(started.take().is_empty(), "e saem do registro");
+        started.record("a");
+        assert_eq!(started.take_for_quit(false), vec!["a".to_string()]);
     }
 }

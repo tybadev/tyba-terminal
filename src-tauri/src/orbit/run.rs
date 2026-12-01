@@ -16830,6 +16830,53 @@ mod tests {
         assert!(runs.get(&run.id).unwrap().live_agents.is_empty());
     }
 
+    /// D6 (dono, 2026-12-01): com o daemon, o run do dev server que segue
+    /// vivo lá volta com o nó Serviço (o banco) de pé — pronto, com a url,
+    /// sem "o TYBA fechou". O contêiner não é do run: o ⌘Q com o daemon não
+    /// o para ([`super::service::StartedContainers::take_for_quit`]).
+    #[cfg(unix)]
+    #[test]
+    fn a_service_node_stays_up_when_its_run_survives_the_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let service = node(
+            "s",
+            NodeKind::Service {
+                source: ServiceSource::Port {
+                    session_id: None,
+                    port: 5432,
+                },
+            },
+        );
+        let g = graph(vec![service, process("p", "sleep 600")], vec![]);
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let root = dir.path().join("runs");
+        let (runs, host, _app) = pty_runs_on(root.clone(), Arc::clone(&store));
+        *host.service.lock() = Ok(ServiceReady {
+            url: Some("http://localhost:5432".into()),
+            log: None,
+        });
+        let run = runs.start_now(g, vec![]).unwrap();
+        wait_status(&runs, &run.id, "s", NodeStatus::Done);
+        let sp = wait_status(&runs, &run.id, "p", NodeStatus::Running).nodes["p"]
+            .session_id
+            .clone()
+            .expect("p subiu");
+        host.survive.lock().push(sp.clone());
+        runs.close_for_quit();
+        drop(runs);
+        let _ = host.pool.kill(sp.parse().unwrap());
+
+        let (runs, _host, _app) = pty_runs_restoring(root, Arc::clone(&store));
+        runs.restore(&HashMap::from([(sp, false)]), &saved(&store));
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.status, RunStatus::Running, "{r:?}");
+        let s = &r.nodes["s"];
+        assert_eq!(s.status, NodeStatus::Done, "{s:?}");
+        assert_eq!(s.reason, None);
+        assert_eq!(s.url.as_deref(), Some("http://localhost:5432"));
+    }
+
     /// Gate do #485: o grafo que não abre no boot não mata o Terminal vivo.
     /// O run fecha com o motivo de terminal, e o shell volta ao nó do run
     /// fechado sem as ferramentas; o ■ Parar do run o mata.
