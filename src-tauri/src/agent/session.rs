@@ -2464,8 +2464,9 @@ fn hosted_socket_to_rebind(
 /// volta. Shell da grade: o do `claude` hospedado nele, se houver
 /// ([`rebind_hosted_agent`]). Agente da grade (novo, review, conflito,
 /// retomado — todos pelo [`spawn_prepared`]): o dela, sempre
-/// ([`rebind_grid_agent`]). Do Orbit: nada aqui — o agente de nó religa
-/// por [`rebind_orbit_agent`], e o nó Terminal/Processo morre no ⌘Q.
+/// ([`rebind_grid_agent`]). Do Orbit: nada aqui — quem religa é o run, que
+/// sabe o nó: o agente de nó por [`rebind_orbit_agent`], o `claude`
+/// digitado no nó Terminal por [`rebind_orbit_terminal`].
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookRebind {
@@ -2505,7 +2506,7 @@ pub fn rebind_hooks(
     match hook_rebind_for(&session.kind, session.owner, session.worktree.is_some()) {
         Some(HookRebind::HostedInShell) => {
             match leader.and_then(|pid| find_agent(pid, rows, &detect_kind)) {
-                Some(agent) => rebind_hosted_agent(ctx, session.id, &agent),
+                Some(agent) => rebind_hosted_agent(ctx, session.id, &agent, None),
                 None => Ok(false),
             }
         }
@@ -2619,13 +2620,15 @@ fn rebind_agent_socket(
 /// ali, com o mesmo tratamento. O status segue do próximo hook (o `Stop` do
 /// turno que estava rodando fecha o turno e avisa). Devolve se religou.
 ///
-/// Só a grade: o shell do nó Terminal do Orbit morre no ⌘Q, com o `claude`
-/// digitado nele ([`hook_rebind_for`]).
+/// `orbit_tools`: o shell é o do nó Terminal do Orbit
+/// ([`rebind_orbit_terminal`]), e o agente volta a falar com as ferramentas
+/// dele, como no [`prepare_hosted_agent`]. `None` na grade.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rebind_hosted_agent(
     ctx: &AgentSessionCtx,
     id: SessionId,
     agent: &crate::agent::process_probe::DetectedAgent,
+    orbit_tools: Option<crate::orbit::orchestrator::ToolHandler>,
 ) -> Result<bool, String> {
     use crate::agent::process_probe::{env_var, hosting_markers};
 
@@ -2658,7 +2661,7 @@ fn rebind_hosted_agent(
         seen_transcript: Arc::new(Mutex::new(None)),
         observe_only: true,
         turn_tail: None,
-        orbit_tools: None,
+        orbit_tools,
     };
     // Mesma ordem do `prepare_hosted_agent`: derruba antes de religar.
     ctx.servers.shutdown(id);
@@ -2669,6 +2672,25 @@ fn rebind_hosted_agent(
     .map_err(|e| format!("socket de hooks: {e}"))?;
     ctx.servers.insert(id, server);
     Ok(true)
+}
+
+/// D5: o `claude`/`codex` digitado no shell do nó Terminal do Orbit que o
+/// boot religou ao daemon volta a ouvir os hooks, com as ferramentas do nó
+/// (`tools`, as de [`crate::orbit::run::Runs::terminal_tools`]). `leader` é
+/// o pid do shell. Devolve se havia agente hospedado para religar.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn rebind_orbit_terminal(
+    ctx: &AgentSessionCtx,
+    id: SessionId,
+    leader: Option<u32>,
+    tools: crate::orbit::orchestrator::ToolHandler,
+) -> Result<bool, String> {
+    use crate::agent::process_probe::{detect_kind, find_agent, snapshot};
+    let rows = snapshot();
+    match leader.and_then(|pid| find_agent(pid, &rows, &detect_kind)) {
+        Some(agent) => rebind_hosted_agent(ctx, id, &agent, Some(tools)),
+        None => Ok(false),
+    }
 }
 
 /// O que o Orbit pede para subir o agente de um nó.

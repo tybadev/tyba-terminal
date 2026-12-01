@@ -1683,11 +1683,33 @@ fn agent_process_git_env(base: HashMap<String, String>, hooks: &Path) -> Vec<(St
 }
 
 /// Exit gravado pelo wrapper. Sem `.exit` o processo morreu antes do fim.
+/// O tap do processo de um nó: o fluxo vai ao `log.txt`, e com `watch` a
+/// primeira url local impressa vai ao vigia ([`Runs::watch_ports`]); depois
+/// disso, nada.
+fn process_tap(
+    log: super::log::LogWriter,
+    watch: bool,
+) -> (crate::pty::OutputTap, std::sync::mpsc::Receiver<String>) {
+    let (tx, printed) = std::sync::mpsc::channel::<String>();
+    let mut tx = watch.then_some(tx);
+    let mut log = log.on_line(move |line| {
+        if let Some(url) = tx.as_ref().and_then(|_| super::log::printed_url(line)) {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(url);
+            }
+        }
+    });
+    (Box::new(move |bytes| log.feed(bytes)), printed)
+}
+
 /// O que a largada de um nó deixa no disco para o boot que religa a sessão
 /// dele (D5 fatia 3): `launch.json` ao lado da `out/`, 0600.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct LaunchRecord {
     snapshot: Option<super::agent::Snapshot>,
+    /// Processo e integração: como o fim dele se lê.
+    #[serde(default)]
+    process: Option<ExitConfig>,
 }
 
 const LAUNCH_RECORD: &str = "launch.json";
@@ -1895,6 +1917,32 @@ pub trait RunHost: Send + Sync + 'static {
         _on_turn: Option<Box<dyn FnOnce(AgentTurn) + Send>>,
         _on_exit: Box<dyn FnOnce() + Send>,
         _on_state: super::agent::OnState,
+    ) -> Result<(), String> {
+        Err("este app não religa sessões".into())
+    }
+    /// Boot (D5): religa no mesmo id o processo de um nó (Processo,
+    /// integração) que seguiu vivo no daemon. `tap` recebe o que veio com o
+    /// app fechado e o que vier; `on_exit` roda quando o PTY fecha.
+    fn reattach_process(
+        &self,
+        _session_id: &str,
+        _title: String,
+        _cwd: PathBuf,
+        _tap: crate::pty::OutputTap,
+        _on_exit: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), String> {
+        Err("este app não religa sessões".into())
+    }
+    /// Boot (D5): religa no mesmo id o shell do nó Terminal; o agente
+    /// digitado nele volta a falar com `tools`. `on_exit` roda quando o PTY
+    /// fecha.
+    fn reattach_shell(
+        &self,
+        _session_id: &str,
+        _title: String,
+        _cwd: PathBuf,
+        _tools: ToolHandler,
+        _on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<(), String> {
         Err("este app não religa sessões".into())
     }
@@ -2176,11 +2224,27 @@ fn take_kept_closed(store: &Store) -> HashSet<String> {
 struct Rebind {
     node_id: String,
     session: String,
-    /// O primeiro turno ainda estava aberto no ⌘Q.
-    first_turn: bool,
-    launch: AgentReattach,
-    holds: bool,
     attempt: u32,
+    what: Rebound,
+}
+
+enum Rebound {
+    Agent {
+        /// O primeiro turno ainda estava aberto no ⌘Q.
+        first_turn: bool,
+        launch: AgentReattach,
+        holds: bool,
+    },
+    /// Processo e integração: o fim se lê com a config da largada; `watch`,
+    /// o processo publica a url com ele rodando.
+    Process { config: ExitConfig, watch: bool },
+    /// O shell do nó Terminal da sessão ao vivo; `hosted`, com o agente
+    /// digitado nele.
+    Shell {
+        title: String,
+        cwd: PathBuf,
+        hosted: bool,
+    },
 }
 
 /// Motivo da fila da conversa que se perdeu com o app fechado.
@@ -2405,6 +2469,21 @@ impl<H: RunHost> Runs<H> {
         if current {
             let _ = self.close_live(run_id);
         }
+    }
+
+    fn terminal_on_exit(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        attempt: u32,
+    ) -> Box<dyn FnOnce() + Send> {
+        let me = self.me.clone();
+        let (run, node) = (run_id.to_string(), node_id.to_string());
+        Box::new(move || {
+            if let Some(runs) = me.upgrade() {
+                runs.terminal_exited(&run, &node, attempt);
+            }
+        })
     }
 
     /// [`Runs::stop`] da sessão ao vivo que fecha com o Terminal: os nós
@@ -3386,13 +3465,7 @@ impl<H: RunHost> Runs<H> {
     /// O shell do nó Terminal. Fica rodando (não é agente que fecha turno:
     /// o run não assenta) até sair; aí a sessão ao vivo fecha.
     fn launch_terminal(&self, run_id: &str, start: &Start) -> Launched {
-        let me = self.me.clone();
-        let (run, node, attempt) = (run_id.to_string(), start.node.id.clone(), start.attempt);
-        let on_exit = Box::new(move || {
-            if let Some(runs) = me.upgrade() {
-                runs.terminal_exited(&run, &node, attempt);
-            }
-        });
+        let on_exit = self.terminal_on_exit(run_id, &start.node.id, start.attempt);
         let launch = ShellLaunch {
             title: start.node.title.clone(),
             cwd: start.node_dir.clone(),
@@ -3402,7 +3475,7 @@ impl<H: RunHost> Runs<H> {
             Ok(session) => {
                 self.terminals.lock().insert(
                     session.clone(),
-                    (run_id.to_string(), start.node.id.clone(), attempt),
+                    (run_id.to_string(), start.node.id.clone(), start.attempt),
                 );
                 Launched::Session(session)
             }
@@ -3573,13 +3646,16 @@ impl<H: RunHost> Runs<H> {
             title: start.node.title.clone(),
             snapshot,
         };
-        let me = self.me.clone();
-        let (run, node, attempt) = (run_id.to_string(), start.node.id.clone(), start.attempt);
-        let on_exit = Box::new(move || {
-            if let Some(runs) = me.upgrade() {
-                runs.process_exited(&run, &node, attempt, &config);
-            }
-        });
+        // O processo sobrevive ao ⌘Q no daemon (D5): o boot que o religa
+        // lê o fim dele com esta mesma config.
+        write_launch_record(
+            &start.out_dir,
+            &LaunchRecord {
+                snapshot: None,
+                process: Some(config.clone()),
+            },
+        );
+        let on_exit = self.process_on_exit(run_id, &start.node.id, start.attempt, config);
         // `GIT_*` é reservado ([`super::env::RESERVED_PREFIXES`]): a variável
         // do grafo não desfaz o `pre-push` do nó criado por agente.
         let mut env = super::env::graph_env(&start.variables);
@@ -3608,17 +3684,7 @@ impl<H: RunHost> Runs<H> {
             Ok(log) => log,
             Err(e) => return Launched::Finished(Outcome::failed(format!("criar o log: {e}"))),
         };
-        // A primeira url local impressa vai ao vigia; depois disso, nada.
-        let (tx, printed) = std::sync::mpsc::channel::<String>();
-        let mut tx = watch.then_some(tx);
-        let mut log = log.on_line(move |line| {
-            if let Some(url) = tx.as_ref().and_then(|_| super::log::printed_url(line)) {
-                if let Some(tx) = tx.take() {
-                    let _ = tx.send(url);
-                }
-            }
-        });
-        let tap: crate::pty::OutputTap = Box::new(move |bytes| log.feed(bytes));
+        let (tap, printed) = process_tap(log, watch);
         match self.host.spawn_process(launch, tap, on_exit) {
             Ok(session) => {
                 if watch {
@@ -3711,6 +3777,7 @@ impl<H: RunHost> Runs<H> {
             &start.out_dir,
             &LaunchRecord {
                 snapshot: snapshot.clone(),
+                process: None,
             },
         );
         let (on_turn, on_state, on_exit) = self.agent_callbacks(
@@ -3751,6 +3818,24 @@ impl<H: RunHost> Runs<H> {
             Ok(session) => Launched::Session(session),
             Err(e) => Launched::Finished(Outcome::failed(format!("subir o agente: {e}"))),
         }
+    }
+
+    /// O fim do processo do nó `node_id` (tentativa `attempt`), lido com a
+    /// config da largada: o do que sobe e o do que o boot religa.
+    fn process_on_exit(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        attempt: u32,
+        config: ExitConfig,
+    ) -> Box<dyn FnOnce() + Send> {
+        let me = self.me.clone();
+        let (run, node) = (run_id.to_string(), node_id.to_string());
+        Box::new(move || {
+            if let Some(runs) = me.upgrade() {
+                runs.process_exited(&run, &node, attempt, &config);
+            }
+        })
     }
 
     /// O vigia da sessão do agente `node_id` (tentativa `attempt`) fala com
@@ -6805,7 +6890,13 @@ impl<H: RunHost> Runs<H> {
                 }
                 continue;
             };
-            let agent = match (node, n.resume.clone()) {
+            if !free(&session) {
+                gone.push((id.clone(), Some(session)));
+                continue;
+            }
+            let out_dir = root.join(&run_id).join(id).join("out");
+            let running = n.status == NodeStatus::Running;
+            let what = match (node, n.resume.clone()) {
                 (
                     Some(Node {
                         title,
@@ -6813,30 +6904,61 @@ impl<H: RunHost> Runs<H> {
                         ..
                     }),
                     Some(resume),
-                ) => Some((title.clone(), *no_create, resume)),
-                _ => None,
-            };
-            match agent {
-                Some((title, no_create, resume)) if free(&session) => {
+                ) => {
                     let is_created = created.contains(id);
                     n.waiting_you = waiting.clone();
-                    rebind.push(Rebind {
-                        node_id: id.clone(),
-                        session,
-                        first_turn: n.status == NodeStatus::Running && !n.orchestrating,
+                    Some(Rebound::Agent {
+                        first_turn: running && !n.orchestrating,
                         holds: !is_created,
-                        attempt: n.attempt,
                         launch: AgentReattach {
-                            title,
+                            title: title.clone(),
                             cwd: PathBuf::from(&resume.dir),
                             runner: resume.runner,
-                            out_dir: root.join(&run_id).join(id).join("out"),
                             tools: Some(self.tool_handler(&run_id, id, !is_created && !no_create)),
+                            out_dir,
                             waiting,
                         },
-                    });
+                    })
                 }
-                _ => gone.push((id.clone(), Some(session))),
+                (
+                    Some(Node {
+                        kind: kind @ (NodeKind::Process { .. } | NodeKind::Integration { .. }),
+                        ..
+                    }),
+                    _,
+                ) if running => {
+                    read_launch_record(&out_dir)
+                        .process
+                        .map(|config| Rebound::Process {
+                            config,
+                            watch: matches!(kind, NodeKind::Process { .. }),
+                        })
+                }
+                (
+                    Some(
+                        node @ Node {
+                            kind: NodeKind::Terminal { .. },
+                            ..
+                        },
+                    ),
+                    _,
+                ) if running && sched.run.terminal.as_deref() == Some(id.as_str()) => {
+                    Some(Rebound::Shell {
+                        title: node.title.clone(),
+                        cwd: PathBuf::from(active_graph.node_dir(node)),
+                        hosted: n.hosted_agent.is_some(),
+                    })
+                }
+                _ => None,
+            };
+            match what {
+                Some(what) => rebind.push(Rebind {
+                    node_id: id.clone(),
+                    session,
+                    attempt: n.attempt,
+                    what,
+                }),
+                None => gone.push((id.clone(), Some(session))),
             }
         }
         let mut lost = Vec::new();
@@ -6871,48 +6993,24 @@ impl<H: RunHost> Runs<H> {
             },
         );
         for r in rebind {
-            let record = read_launch_record(&r.launch.out_dir);
-            let (on_turn, on_state, on_exit) = self.agent_callbacks(
-                &run_id,
-                &r.node_id,
-                r.launch.out_dir.clone(),
-                record.snapshot,
-                r.holds,
-                r.attempt,
-            );
-            let on_turn: Option<Box<dyn FnOnce(AgentTurn) + Send>> = if r.first_turn {
-                Some(Box::new(on_turn))
-            } else {
-                None
-            };
-            match self
-                .host
-                .reattach_agent(&r.session, r.launch, on_turn, on_exit, on_state)
-            {
-                Ok(()) => self.register_agent(&run_id, &graph_id, r.session),
-                Err(e) => {
-                    eprintln!("[orbit] boot: o agente {} não religou ({e})", r.node_id);
-                    let dead = match self.host.kill_orphan(&r.session) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            eprintln!(
-                                "[orbit] boot: sessão {} não morreu ({e}): o agente dela não vai ao Retomar",
-                                r.session
-                            );
-                            false
-                        }
-                    };
-                    if let Some(a) = self.active.lock().get_mut(&run_id) {
-                        if dead {
-                            lost.extend(interrupted_node(
-                                &a.sched.run,
-                                Some(&graph),
-                                &r.node_id,
-                                t,
-                            ));
-                        }
-                        lose_node(&mut a.sched, &r.node_id, t);
+            let back = self.rebind(&run_id, &graph_id, &r);
+            if let Err(e) = back {
+                eprintln!("[orbit] boot: o nó {} não religou ({e})", r.node_id);
+                let dead = match self.host.kill_orphan(&r.session) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!(
+                            "[orbit] boot: sessão {} não morreu ({e}): o agente dela não vai ao Retomar",
+                            r.session
+                        );
+                        false
                     }
+                };
+                if let Some(a) = self.active.lock().get_mut(&run_id) {
+                    if dead {
+                        lost.extend(interrupted_node(&a.sched.run, Some(&graph), &r.node_id, t));
+                    }
+                    lose_node(&mut a.sched, &r.node_id, t);
                 }
             }
         }
@@ -6924,6 +7022,92 @@ impl<H: RunHost> Runs<H> {
             }
         });
         lost
+    }
+
+    /// Liga de volta ao run ativo `run_id` a sessão de um nó, com o que a
+    /// largada dela ligou: o vigia do agente, o `log.txt` e o `.exit` do
+    /// processo (e a url que ele publica), o shell do Terminal com as
+    /// ferramentas do agente digitado nele.
+    fn rebind(&self, run_id: &str, graph_id: &str, r: &Rebind) -> Result<(), String> {
+        let (node, session, attempt) = (r.node_id.as_str(), r.session.as_str(), r.attempt);
+        match &r.what {
+            Rebound::Agent {
+                first_turn,
+                launch,
+                holds,
+            } => {
+                let record = read_launch_record(&launch.out_dir);
+                let (on_turn, on_state, on_exit) = self.agent_callbacks(
+                    run_id,
+                    node,
+                    launch.out_dir.clone(),
+                    record.snapshot,
+                    *holds,
+                    attempt,
+                );
+                let on_turn: Option<Box<dyn FnOnce(AgentTurn) + Send>> = if *first_turn {
+                    Some(Box::new(on_turn))
+                } else {
+                    None
+                };
+                self.host
+                    .reattach_agent(session, launch.clone(), on_turn, on_exit, on_state)?;
+                self.register_agent(run_id, graph_id, session.to_string());
+            }
+            Rebound::Process { config, watch } => {
+                let log = super::log::LogWriter::append(
+                    &config.out_dir.join("log.txt"),
+                    super::log::LOG_MAX_BYTES,
+                )
+                .map_err(|e| format!("abrir o log: {e}"))?;
+                let (tap, printed) = process_tap(log, *watch);
+                let on_exit = self.process_on_exit(run_id, node, attempt, config.clone());
+                self.host.reattach_process(
+                    session,
+                    config.title.clone(),
+                    config.node_dir.clone(),
+                    tap,
+                    on_exit,
+                )?;
+                if *watch {
+                    self.watch_ports(
+                        run_id,
+                        node,
+                        session,
+                        config.out_dir.clone(),
+                        attempt,
+                        printed,
+                    );
+                }
+            }
+            Rebound::Shell { title, cwd, hosted } => {
+                // Antes de religar: o agente digitado nele pede as
+                // ferramentas por aqui ([`Runs::terminal_tools`]).
+                self.terminals.lock().insert(
+                    session.to_string(),
+                    (run_id.to_string(), node.to_string(), attempt),
+                );
+                let tools = self.tool_handler(run_id, node, true);
+                let on_exit = self.terminal_on_exit(run_id, node, attempt);
+                if let Err(e) =
+                    self.host
+                        .reattach_shell(session, title.clone(), cwd.clone(), tools, on_exit)
+                {
+                    self.terminals.lock().remove(session);
+                    return Err(e);
+                }
+                if *hosted {
+                    self.hosted.lock().insert(
+                        session.to_string(),
+                        HostedMark {
+                            since: now(),
+                            seen: false,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// [`Runs::restore`] de um run já fechado: o agente vivo dele no daemon
@@ -7296,7 +7480,9 @@ fn service_outcome(out_dir: &Path, ready: ServiceReady) -> Outcome {
 }
 
 /// O que o fim do processo precisa da largada da tentativa: o grafo do run
-/// pode ter sido editado depois, e a config nova só vale no reinício.
+/// pode ter sido editado depois, e a config nova só vale no reinício. Vai ao
+/// `launch.json` (D5): o processo religado no boot fecha com a mesma.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ExitConfig {
     out_dir: PathBuf,
     node_dir: PathBuf,
@@ -7541,6 +7727,25 @@ impl TauriHost {
     pub fn new(app: tauri::AppHandle) -> Self {
         Self { app }
     }
+
+    /// A sessão do Orbit `session_id` viva agora no daemon, para religar.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn alive_in_daemon(
+        &self,
+        session_id: &str,
+    ) -> Result<(crate::session::SessionId, crate::daemon::protocol::PtyInfo), String> {
+        use tauri::Manager;
+        let id: crate::session::SessionId = session_id
+            .parse()
+            .map_err(|_| format!("sessão inválida: {session_id}"))?;
+        let info = self
+            .app
+            .state::<crate::AppState>()
+            .pty_pool
+            .daemon_info(id)
+            .ok_or("a sessão não está mais no daemon")?;
+        Ok((id, info))
+    }
 }
 
 pub type SharedRuns = Arc<Runs<TauriHost>>;
@@ -7780,15 +7985,8 @@ impl RunHost for TauriHost {
         on_state: super::agent::OnState,
     ) -> Result<(), String> {
         use tauri::Manager;
-        let id: crate::session::SessionId = session_id
-            .parse()
-            .map_err(|_| format!("sessão inválida: {session_id}"))?;
+        let (id, info) = self.alive_in_daemon(session_id)?;
         let state = self.app.state::<crate::AppState>();
-        let info = state
-            .pty_pool
-            .daemon_info(id)
-            .filter(|i| i.exited.is_none())
-            .ok_or("a sessão não está mais viva no daemon")?;
         let runner = super::agent::runner_kind(launch.runner);
         let handle = self.app.clone();
         state
@@ -7847,6 +8045,95 @@ impl RunHost for TauriHost {
                 context,
             ),
             None => super::agent::watch_after_turn(status, tail, on_exit, on_state, context),
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn reattach_process(
+        &self,
+        session_id: &str,
+        title: String,
+        cwd: PathBuf,
+        tap: crate::pty::OutputTap,
+        on_exit: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), String> {
+        use tauri::Manager;
+        let (id, info) = self.alive_in_daemon(session_id)?;
+        let state = self.app.state::<crate::AppState>();
+        let handle = self.app.clone();
+        state.pty_pool.set_tap(id, tap);
+        let back = state.sessions.reattach_orbit_session(
+            self.app.clone(),
+            &state.pty_pool,
+            &info,
+            crate::session::SessionKind::Shell,
+            title,
+            cwd,
+            move |id| {
+                let state = handle.state::<crate::AppState>();
+                state.sessions.set_status(
+                    &handle,
+                    id,
+                    crate::session::SessionStatus::Exited { code: -1 },
+                );
+                on_exit();
+            },
+        );
+        if let Err(e) = back {
+            state.pty_pool.clear_tap(id);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn reattach_shell(
+        &self,
+        session_id: &str,
+        title: String,
+        cwd: PathBuf,
+        tools: ToolHandler,
+        on_exit: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), String> {
+        use tauri::Manager;
+        let (id, info) = self.alive_in_daemon(session_id)?;
+        let state = self.app.state::<crate::AppState>();
+        let handle = self.app.clone();
+        state
+            .sessions
+            .reattach_orbit_session(
+                self.app.clone(),
+                &state.pty_pool,
+                &info,
+                crate::session::SessionKind::Shell,
+                title,
+                cwd,
+                move |id| {
+                    let state = handle.state::<crate::AppState>();
+                    // O `claude` que rodava nele: socket de hooks e subagentes.
+                    crate::teardown_agent_session(&handle, &state, id);
+                    state.sessions.set_status(
+                        &handle,
+                        id,
+                        crate::session::SessionStatus::Exited { code: -1 },
+                    );
+                    on_exit();
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let ctx = crate::agent::session::AgentSessionCtx {
+            app: self.app.clone(),
+            sessions: Arc::clone(&state.sessions),
+            pty_pool: Arc::clone(&state.pty_pool),
+            approvals: Arc::clone(&state.approvals),
+            store: Arc::clone(&state.store),
+            servers: Arc::clone(&state.hook_servers),
+            subagents: Arc::clone(&state.subagents),
+        };
+        // O shell volta mesmo sem o agente digitado nele religar.
+        if let Err(e) = crate::agent::session::rebind_orbit_terminal(&ctx, id, info.pid, tools) {
+            eprintln!("[orbit] boot: o agente do Terminal {id} não religou os hooks: {e}");
         }
         Ok(())
     }
@@ -8383,6 +8670,10 @@ mod tests {
         /// O que o boot matou sem religar, e o que ele não consegue matar.
         orphans: Mutex<Vec<String>>,
         unkillable: Mutex<Vec<String>>,
+        /// Processos e shells que o boot religou: (sessão, título, pasta).
+        reattached_sessions: Mutex<Vec<(String, String, PathBuf)>>,
+        /// O tap de cada processo religado.
+        taps: Mutex<HashMap<String, crate::pty::OutputTap>>,
     }
 
     impl PtyHost {
@@ -8568,6 +8859,37 @@ mod tests {
             Ok(())
         }
 
+        fn reattach_process(
+            &self,
+            session_id: &str,
+            title: String,
+            cwd: PathBuf,
+            tap: crate::pty::OutputTap,
+            on_exit: Box<dyn FnOnce() + Send>,
+        ) -> Result<(), String> {
+            self.taps.lock().insert(session_id.to_string(), tap);
+            self.exits.lock().insert(session_id.to_string(), on_exit);
+            self.reattached_sessions
+                .lock()
+                .push((session_id.to_string(), title, cwd));
+            Ok(())
+        }
+
+        fn reattach_shell(
+            &self,
+            session_id: &str,
+            title: String,
+            cwd: PathBuf,
+            _tools: ToolHandler,
+            on_exit: Box<dyn FnOnce() + Send>,
+        ) -> Result<(), String> {
+            self.exits.lock().insert(session_id.to_string(), on_exit);
+            self.reattached_sessions
+                .lock()
+                .push((session_id.to_string(), title, cwd));
+            Ok(())
+        }
+
         fn kill_orphan(&self, session_id: &str) -> Result<(), String> {
             if self.unkillable.lock().iter().any(|s| s == session_id) {
                 return Err("o daemon não respondeu".into());
@@ -8686,6 +9008,8 @@ mod tests {
             refuse_reattach: Mutex::new(Vec::new()),
             orphans: Mutex::new(Vec::new()),
             unkillable: Mutex::new(Vec::new()),
+            reattached_sessions: Mutex::new(Vec::new()),
+            taps: Mutex::new(HashMap::new()),
         });
         (Runs::new(Arc::clone(&host), store, Some(root)), host, app)
     }
@@ -15284,6 +15608,109 @@ mod tests {
         // Já fechado: nada muda.
         assert!(s.close_live(4).is_empty());
         assert_eq!(s.run.finished_at, Some(3));
+    }
+    /// D5 (dono, 2026-12-01): o nó Processo sobrevive ao ⌘Q no daemon como
+    /// as abas. O boot o religa ao nó; o que ele escreve depois continua o
+    /// `log.txt`, e o fim grava o `.exit` e fecha o nó como se o app nunca
+    /// tivesse fechado.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_node_survives_quit_and_finishes_after_the_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let work = dir.path().join("projeto");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut g = graph(vec![process("p", "echo antes; sleep 600")], vec![]);
+        g.dir = work.to_string_lossy().into_owned();
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let root = dir.path().join("runs");
+        let (runs, host, _app) = pty_runs_on(root.clone(), Arc::clone(&store));
+        let run = runs.start_now(g.clone(), vec![]).unwrap();
+        let sp = run.nodes["p"].session_id.clone().expect("p subiu");
+        let log = root.join(&run.id).join("p").join("out").join("log.txt");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("antes")
+        {
+            assert!(Instant::now() < deadline, "o processo não escreveu");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        host.survive.lock().push(sp.clone());
+        runs.close_for_quit();
+        drop(runs);
+        // O PTY de verdade do teste (fora do daemon) sai agora; o run já
+        // não está ativo e nada o fecha.
+        let _ = host.pool.kill(sp.parse().unwrap());
+        let open = store.get_orbit_run(&run.id).unwrap().unwrap();
+        assert_eq!(open.status, RunStatus::Running);
+        assert_eq!(open.nodes["p"].status, NodeStatus::Running);
+
+        let (runs, host, _app) = pty_runs_restoring(root.clone(), Arc::clone(&store));
+        runs.restore(&HashMap::from([(sp.clone(), false)]), &saved(&store));
+        assert_eq!(
+            host.reattached_sessions.lock().clone(),
+            vec![(sp.clone(), "p".to_string(), work.clone())]
+        );
+        assert_eq!(runs.get(&run.id).unwrap().status, RunStatus::Running);
+
+        // Com o app reaberto: o resto da saída, o `.exit` e o fim do PTY.
+        let mut tap = host.taps.lock().remove(&sp).expect("o tap religou");
+        tap(b"depois\r\n");
+        drop(tap);
+        let out = root.join(&run.id).join("p").join("out");
+        std::fs::write(out.join(".exit"), "0\n").unwrap();
+        host.exit_agent(&sp);
+        let r = wait_finished(&runs, &run.id);
+        assert_eq!(r.status, RunStatus::Done, "{r:?}");
+        assert_eq!(r.nodes["p"].status, NodeStatus::Done);
+        assert_eq!(r.nodes["p"].exit_code, Some(0));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "antes\ndepois\n");
+    }
+
+    /// D5 (dono, 2026-12-01): o nó Terminal sobrevive ao ⌘Q no daemon. O
+    /// boot religa o shell ao nó, na sessão ao vivo aberta, e o agente
+    /// digitado nele volta a ter as ferramentas; o `exit` depois fecha a
+    /// sessão ao vivo como sempre.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_node_survives_quit_and_its_live_session_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let work = dir.path().join("projeto");
+        std::fs::create_dir_all(&work).unwrap();
+        let g = graph(vec![terminal("t", &work)], vec![]);
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let root = dir.path().join("runs");
+        let (runs, host, _app) = pty_runs_on(root.clone(), Arc::clone(&store));
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        let st = run.nodes["t"].session_id.clone().expect("o shell abriu");
+        host.survive.lock().push(st.clone());
+        runs.close_for_quit();
+        drop(runs);
+        assert_eq!(
+            store.get_orbit_run(&run.id).unwrap().unwrap().status,
+            RunStatus::Running
+        );
+
+        let (runs, host, _app) = pty_runs_restoring(root, Arc::clone(&store));
+        runs.restore(&HashMap::from([(st.clone(), false)]), &saved(&store));
+        assert_eq!(
+            host.reattached_sessions.lock().clone(),
+            vec![(st.clone(), "t".to_string(), work.clone())]
+        );
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.status, RunStatus::Running);
+        assert_eq!(r.terminal.as_deref(), Some("t"));
+        assert!(
+            runs.terminal_tools(&st).is_some(),
+            "o claude digitado no shell religado tem as ferramentas"
+        );
+
+        host.exit_agent(&st);
+        let r = wait_finished(&runs, &run.id);
+        assert_eq!(r.status, RunStatus::Done, "{r:?}");
+        assert!(runs.terminal_tools(&st).is_none());
     }
 }
 
