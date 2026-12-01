@@ -11081,14 +11081,58 @@ static QUIT_ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 #[cfg(target_os = "macos")]
 fn ask_quit(app: &tauri::AppHandle) {
     use std::sync::atomic::Ordering;
+
+    if QUIT_ASKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // A coleta pergunta ao daemon (grupo da frente de cada shell remoto, até
+    // 1 s cada com ele travado): fora da main thread, senão o ⌘Q vira
+    // beachball. O `show` do diálogo já é assíncrono.
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("quit-ask".into())
+        .spawn(move || ask_quit_off_main(&handle));
+    if spawned.is_err() {
+        QUIT_ASKING.store(false, Ordering::SeqCst);
+        app.exit(0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ask_quit_off_main(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
-    let Some(state) = app.try_state::<AppState>() else {
+    let prompt = app
+        .try_state::<AppState>()
+        .and_then(|state| quit_prompt(app, &state));
+    let Some(prompt) = prompt else {
+        QUIT_ASKING.store(false, Ordering::SeqCst);
         app.exit(0);
         return;
     };
-    let daemon = daemon::client::enabled();
-    let (mut kept, mut killed) = (0, 0);
+    let handle = app.clone();
+    app.dialog()
+        .message(prompt.message)
+        .title(prompt.title)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Sair".into(),
+            "Cancelar".into(),
+        ))
+        .show(move |quit| {
+            QUIT_ASKING.store(false, Ordering::SeqCst);
+            if quit {
+                handle.exit(0);
+            }
+        });
+}
+
+/// O que o core sabe de cada sessão viva, passado pela régua de [`quit`].
+#[cfg(target_os = "macos")]
+fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPrompt> {
+    let runs = app.try_state::<orbit::run::SharedRuns>();
+    let mut remote = Vec::new();
     for session in state.sessions.list() {
         let id = session.id;
         if !state.pty_pool.is_alive(id) {
@@ -11105,39 +11149,20 @@ fn ask_quit(app: &tauri::AppHandle) {
             kind: &session.kind,
             status: &session.status,
             observed: session.observed.as_ref().and_then(|o| o.state),
-            agent_in_front: agent_in_front(&state, id, &session.kind),
+            turn_open: session.turn_open,
+            subagents_working: session.subagents_working,
+            agent_in_front: agent_in_front(state, id, &session.kind),
             command_in_front,
+            orbit_process: runs
+                .as_ref()
+                .is_some_and(|runs| runs.is_process_session(&id.to_string())),
         };
         if quit::is_busy(&snapshot) {
-            if daemon && state.pty_pool.is_remote(id) {
-                kept += 1;
-            } else {
-                killed += 1;
-            }
+            remote.push(state.pty_pool.is_remote(id));
         }
     }
-    let Some(prompt) = quit::prompt(kept, killed) else {
-        app.exit(0);
-        return;
-    };
-    if QUIT_ASKING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let handle = app.clone();
-    app.dialog()
-        .message(prompt.message)
-        .title(prompt.title)
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "Sair".into(),
-            "Cancelar".into(),
-        ))
-        .show(move |quit| {
-            QUIT_ASKING.store(false, Ordering::SeqCst);
-            if quit {
-                handle.exit(0);
-            }
-        });
+    let (kept, killed) = quit::split(&remote, daemon::client::enabled());
+    quit::prompt(kept, killed)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

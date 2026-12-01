@@ -178,8 +178,11 @@ fn build_items(
                 }
             }
             ItemSpec::Predefined { name, label } if name == "quit" => {
+                // Item nosso falhou: o predefinido, para nunca ficar sem ⌘Q.
                 if let Some(entry) = quit_item(app, label.as_deref()) {
                     built.push(Box::new(entry));
+                } else if let Some(predefined) = predefined(app, name, label.as_deref()) {
+                    built.push(Box::new(predefined));
                 }
             }
             ItemSpec::Predefined { name, label } => {

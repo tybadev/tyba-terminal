@@ -4,51 +4,94 @@
 //! sessão e abre o diálogo nativo é o `lib.rs` (`ask_quit`).
 //!
 //! "Rodando" usa só o que o core já sabe, sem detector novo:
-//! - sessão de agente (aberta pelo TYBA): `status` em `Running` ou
-//!   `AwaitingInput` (turno em curso ou parado esperando o dono no meio dele).
-//!   `Idle` é o agente no prompt dele, sem turno — não conta.
+//! - régua de agente: com palpite de tela (`observed` com estado), ele
+//!   decide — `Running` ou `AwaitingInput`. Sem palpite, decide o hook:
+//!   `AwaitingInput` conta; `Running` só com turno aberto (`turn_open`, ligado
+//!   no `UserPromptSubmit`) ou subagente trabalhando. Toda sessão nasce
+//!   `Running` e só sai disso no primeiro `Stop`: sem essa trava, um agente
+//!   parado antes do primeiro turno (ou o Retomar, que sobe sem prompt)
+//!   contaria como rodando.
+//! - sessão de agente aberta pelo TYBA: a régua de agente. Não recebe palpite
+//!   de tela (`apply_observed` recusa), então é sempre o hook. Runner
+//!   `Custom` não tem hook nem turno: vale o `status` cru.
 //! - shell com agente digitado na frente do terminal (o mesmo teste do
-//!   `tyba send`): mesma régua, pelo `status` (hook) ou pelo palpite de tela
-//!   (`observed`).
+//!   `tyba send`): a régua de agente.
 //! - shell sem agente na frente: o grupo de processos na frente do terminal
 //!   não é o do shell (`foreground_group != leader_pid`) — há um comando em
-//!   primeiro plano. Não depende de OSC 133, então vale para shell sem a
-//!   integração.
-//! - SSH e contêiner não contam: o processo da frente é a própria conexão, e
-//!   o core não vê o que roda do outro lado.
+//!   primeiro plano (`ssh` digitado inclusive). Não depende de OSC 133, então
+//!   vale para shell sem a integração.
+//! - sessão de nó Processo do Orbit em run aberto: conta enquanto viva. O
+//!   `bash -lc` é o líder e fica na frente, então o teste acima não a vê.
+//! - sessões SSH e de contêiner não contam: o processo da frente é a própria
+//!   conexão, e o core não vê o que roda do outro lado.
 
-use crate::session::{ObservedState, SessionKind, SessionStatus};
+use crate::session::{AgentRunnerKind, ObservedState, SessionKind, SessionStatus};
 
 /// Id do item "Encerrar" do menu: o clique cai em `ask_quit` e nunca vai ao
 /// front.
 pub const QUIT_MENU_ID: &str = "tyba:quit";
 
-/// O que o core sabe de uma sessão na hora do ⌘Q.
+/// O que o core sabe de uma sessão viva na hora do ⌘Q.
 pub struct Snapshot<'a> {
     pub kind: &'a SessionKind,
     pub status: &'a SessionStatus,
     pub observed: Option<ObservedState>,
+    pub turn_open: bool,
+    pub subagents_working: bool,
     /// Shell: um agente digitado está na frente do terminal.
     pub agent_in_front: bool,
     /// Shell: o grupo na frente do terminal não é o do shell. `None` quando
     /// não dá para saber (processo morto).
     pub command_in_front: Option<bool>,
+    /// A sessão é de um nó Processo de um run aberto do Orbit.
+    pub orbit_process: bool,
 }
 
 pub fn is_busy(s: &Snapshot) -> bool {
-    let working = matches!(
+    if matches!(
         s.status,
-        SessionStatus::Running | SessionStatus::AwaitingInput { .. }
-    ) || matches!(
-        s.observed,
-        Some(ObservedState::Running | ObservedState::AwaitingInput)
-    );
+        SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+    ) {
+        return false;
+    }
+    if s.orbit_process {
+        return true;
+    }
     match s.kind {
-        SessionKind::Agent { .. } => working,
-        SessionKind::Shell if s.agent_in_front => working,
+        SessionKind::Agent {
+            runner: AgentRunnerKind::Custom(_),
+        } => matches!(
+            s.status,
+            SessionStatus::Running | SessionStatus::AwaitingInput { .. }
+        ),
+        SessionKind::Agent { .. } => agent_working(s),
+        SessionKind::Shell if s.agent_in_front => agent_working(s),
         SessionKind::Shell => s.command_in_front == Some(true),
         SessionKind::Ssh { .. } | SessionKind::Container { .. } => false,
     }
+}
+
+fn agent_working(s: &Snapshot) -> bool {
+    match s.observed {
+        Some(state) => matches!(state, ObservedState::Running | ObservedState::AwaitingInput),
+        None => match s.status {
+            SessionStatus::AwaitingInput { .. } => true,
+            SessionStatus::Running => s.turn_open || s.subagents_working,
+            _ => false,
+        },
+    }
+}
+
+/// Divide as sessões rodando entre as que seguem vivas no daemon (`kept`) e
+/// as que morrem no `kill_all` (`killed`). `remote`: cada sessão rodando mora
+/// no daemon? Sem a chave do daemon, nada é mantido.
+pub fn split(remote: &[bool], daemon: bool) -> (usize, usize) {
+    let kept = if daemon {
+        remote.iter().filter(|r| **r).count()
+    } else {
+        0
+    };
+    (kept, remote.len() - kept)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -107,7 +150,7 @@ fn ends(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{AgentRunnerKind, AwaitingReason};
+    use crate::session::AwaitingReason;
 
     fn agent() -> SessionKind {
         SessionKind::Agent {
@@ -124,15 +167,24 @@ mod tests {
             kind,
             status,
             observed: None,
+            turn_open: false,
+            subagents_working: false,
             agent_in_front: false,
             command_in_front: None,
+            orbit_process: false,
         }
     }
 
     #[test]
     fn agent_counts_while_working_or_waiting_mid_turn() {
         let kind = agent();
-        assert!(is_busy(&snap(&kind, &SessionStatus::Running)));
+        let running = SessionStatus::Running;
+        let mut s = snap(&kind, &running);
+        s.turn_open = true;
+        assert!(is_busy(&s));
+        s.turn_open = false;
+        s.subagents_working = true;
+        assert!(is_busy(&s), "subagente trabalhando conta");
         let waiting = SessionStatus::AwaitingInput {
             hint: None,
             reason: AwaitingReason::Approval,
@@ -142,6 +194,24 @@ mod tests {
         assert!(!is_busy(&snap(&kind, &SessionStatus::Exited { code: 0 })));
         let failed = SessionStatus::Failed { reason: "x".into() };
         assert!(!is_busy(&snap(&kind, &failed)));
+    }
+
+    /// Toda sessão nasce `Running`: o agente aberto sem prompt (Retomar)
+    /// fica assim, parado, até o primeiro `Stop`.
+    #[test]
+    fn agent_born_running_without_a_turn_does_not_count() {
+        let kind = agent();
+        let running = SessionStatus::Running;
+        assert!(!is_busy(&snap(&kind, &running)));
+    }
+
+    #[test]
+    fn custom_agent_follows_the_raw_status() {
+        let kind = SessionKind::Agent {
+            runner: AgentRunnerKind::Custom("x".into()),
+        };
+        assert!(is_busy(&snap(&kind, &SessionStatus::Running)));
+        assert!(!is_busy(&snap(&kind, &idle())));
     }
 
     #[test]
@@ -156,20 +226,61 @@ mod tests {
         assert!(is_busy(&s));
     }
 
+    /// `claude` digitado e parado no prompt antes do primeiro turno (ou
+    /// depois de um Ctrl-C): o shell ainda está no `Running` de nascença, e o
+    /// palpite de tela diz `Idle`. O palpite vence.
     #[test]
-    fn typed_agent_in_front_follows_the_agent_rule() {
+    fn typed_agent_in_front_the_screen_guess_wins_over_the_hook() {
         let kind = SessionKind::Shell;
-        let status = idle();
-        let mut s = snap(&kind, &status);
+        let born = SessionStatus::Running;
+        let mut s = snap(&kind, &born);
         s.agent_in_front = true;
         s.command_in_front = Some(true);
-        assert!(!is_busy(&s), "agente digitado ocioso não conta");
+        s.observed = Some(ObservedState::Idle);
+        assert!(!is_busy(&s), "Running velho não vence observed Idle");
+        s.turn_open = true;
+        assert!(!is_busy(&s), "com palpite, o hook não decide");
         s.observed = Some(ObservedState::Running);
         assert!(is_busy(&s));
-        s.observed = Some(ObservedState::Idle);
-        let working = SessionStatus::Running;
-        s.status = &working;
+        s.observed = Some(ObservedState::AwaitingInput);
         assert!(is_busy(&s));
+    }
+
+    #[test]
+    fn typed_agent_without_a_guess_follows_the_hook() {
+        let kind = SessionKind::Shell;
+        let born = SessionStatus::Running;
+        let mut s = snap(&kind, &born);
+        s.agent_in_front = true;
+        s.command_in_front = Some(true);
+        assert!(!is_busy(&s), "Running de nascença sem turno não conta");
+        s.turn_open = true;
+        assert!(is_busy(&s));
+        let stopped = idle();
+        s.status = &stopped;
+        assert!(!is_busy(&s));
+    }
+
+    #[test]
+    fn orbit_process_node_counts_while_alive() {
+        let kind = SessionKind::Shell;
+        let status = SessionStatus::Running;
+        let mut s = snap(&kind, &status);
+        s.command_in_front = Some(false);
+        assert!(!is_busy(&s), "bash -lc na frente: o shell não vê o comando");
+        s.orbit_process = true;
+        assert!(is_busy(&s));
+        let exited = SessionStatus::Exited { code: 0 };
+        s.status = &exited;
+        assert!(!is_busy(&s));
+    }
+
+    #[test]
+    fn split_keeps_only_daemon_sessions_and_only_with_the_daemon() {
+        assert_eq!(split(&[], true), (0, 0));
+        assert_eq!(split(&[true, true, false], true), (2, 1));
+        assert_eq!(split(&[false, false], true), (0, 2));
+        assert_eq!(split(&[true, false], false), (0, 2));
     }
 
     #[test]
