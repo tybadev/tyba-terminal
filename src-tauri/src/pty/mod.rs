@@ -21,7 +21,7 @@ use observe::ScreenPipe;
 mod capture;
 mod holdback;
 mod observe;
-mod session_kill;
+pub(crate) mod session_kill;
 pub mod tmux_control;
 
 #[cfg(target_os = "windows")]
@@ -1808,10 +1808,10 @@ impl PtyPool {
         // (ConPTY sob token restrito), não pelo PTY nativo. Reader/writer/child
         // seguem idênticos daqui pra baixo — a trait devolve os mesmos objetos.
         // D2: sessão da grade nasce no daemon quando ele está ligado. Fica no
-        // app o que depende de ser pai do processo ou de religar no mesmo id:
-        // a sessão efêmera (a varredura do SID usa `waitid`) e o Cano (que
-        // religa no mesmo id e sobrevive pelo tmux remoto).
+        // app o Cano (que religa no mesmo id e sobrevive pelo tmux remoto).
         // D4: o PTY religado já existe no daemon — sem spawn.
+        // D5: a sessão do Orbit (efêmera) também nasce lá, e quem varre o SID
+        // é o daemon, que é o pai do líder (a varredura usa `waitid`).
         #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
         let (mut remote, replay) = match reattach {
             Some((pair, cut)) => (Some(pair), Some(cut)),
@@ -1821,13 +1821,18 @@ impl PtyPool {
         if remote.is_none()
             && jail.is_none()
             && login.is_none()
-            && !ephemeral
             && matches!(transport, Transport::Raw)
         {
             let daemon = self.daemon.lock().clone();
             if let Some(daemon) = daemon {
                 use crate::daemon::client::Failure;
-                match daemon.spawn(session_id, &cmd, size) {
+                use crate::daemon::protocol::Sweep;
+                let sweep = match (ephemeral, sweep_on_exit) {
+                    (false, _) => Sweep::Never,
+                    (true, false) => Sweep::OnKill,
+                    (true, true) => Sweep::OnKillAndExit,
+                };
+                match daemon.spawn(session_id, &cmd, size, sweep) {
                     Ok(pair) => remote = Some(pair),
                     // Nada nasceu no daemon: o app sobe no lugar.
                     Err(Failure::Refused(e)) => eprintln!(
@@ -1884,8 +1889,9 @@ impl PtyPool {
 
         let leader_pid = child.process_id();
         let leader_start = leader_pid.and_then(crate::repo::process_start_time);
+        // No daemon quem varre é ele: o app não é o pai do líder.
         let sweep_session = leader_pid
-            .filter(|_| ephemeral)
+            .filter(|_| ephemeral && !is_remote)
             .and_then(session_kill::session_of_leader);
         let exit_sweep = sweep_session.filter(|_| sweep_on_exit);
 
@@ -4818,32 +4824,32 @@ mod ephemeral_tests {
     /// reusado derrubaria o job de outro teste rodando em paralelo.
     #[cfg(unix)]
     #[derive(Clone, Copy, Debug)]
-    struct Job {
+    pub(super) struct Job {
         pid: i32,
         start: Option<u64>,
     }
 
     #[cfg(unix)]
     impl Job {
-        fn of(pid: i32) -> Self {
+        pub(super) fn of(pid: i32) -> Self {
             let start = crate::repo::process_start_time(pid as u32);
             Job { pid, start }
         }
 
         /// Vivo E o mesmo processo. Zumbi conta como morto.
-        fn alive(&self) -> bool {
+        pub(super) fn alive(&self) -> bool {
             let now = crate::repo::process_start_time(self.pid as u32);
             alive(self.pid) && now.is_some() && now == self.start
         }
 
         /// Limpeza: só mata se ainda é o mesmo processo.
-        fn reap(&self) {
+        pub(super) fn reap(&self) {
             if self.alive() {
                 unsafe { libc::kill(self.pid, libc::SIGKILL) };
             }
         }
 
-        fn wait_dead(&self, timeout: Duration) -> bool {
+        pub(super) fn wait_dead(&self, timeout: Duration) -> bool {
             let deadline = Instant::now() + timeout;
             while Instant::now() < deadline {
                 if !self.alive() {
@@ -5808,16 +5814,31 @@ mod daemon_pool_tests {
         boot.kill(id).expect("kill");
     }
 
-    #[test]
-    fn a_sessao_efemera_continua_no_app() {
-        let daemon = daemon();
-        let pool = PtyPool::new();
-        pool.set_daemon(Arc::clone(&daemon.client));
-        let id = PtyId::new_v4();
-        pool.set_ephemeral(id);
+    /// D5, fatia 2: a sessão do Orbit (`set_ephemeral`) com um job de fundo
+    /// em grupo próprio (`set -m`), nascida no pool ligado ao daemon. Devolve
+    /// o job; `exit` decide se o shell sai logo depois de subi-lo.
+    fn orbit_shell_with_job(
+        pool: &PtyPool,
+        id: PtyId,
+        dir: &std::path::Path,
+        sweep_on_exit: bool,
+        exit: bool,
+        on_exit: Box<dyn FnOnce() + Send>,
+    ) -> super::ephemeral_tests::Job {
+        let pid_file = dir.join(format!("{id}.pid"));
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
-        cmd.arg("sleep 30");
+        cmd.arg(format!(
+            "set -m; sleep 300 & echo $! > '{}'; {}",
+            pid_file.display(),
+            if exit { "exit 0" } else { "wait" }
+        ));
+        cmd.env_clear();
+        cmd.env("PATH", "/usr/bin:/bin");
+        pool.set_ephemeral(id);
+        if sweep_on_exit {
+            pool.set_sweep_on_exit(id);
+        }
         let app = tauri::test::mock_app();
         pool.spawn(
             app.handle().clone(),
@@ -5828,10 +5849,113 @@ mod daemon_pool_tests {
             80,
             24,
             &SessionKind::Shell,
-            Box::new(|| {}),
+            on_exit,
         )
         .expect("spawn");
-        assert!(!pool.ptys.lock()[&id].remote);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "o job nunca subiu");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        super::ephemeral_tests::Job::of(pid)
+    }
+
+    #[test]
+    fn a_sessao_do_orbit_nasce_no_daemon_e_o_kill_leva_os_jobs_do_shell() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let id = PtyId::new_v4();
+        let job = orbit_shell_with_job(&pool, id, &daemon.dir, false, false, Box::new(|| {}));
+        {
+            let ptys = pool.ptys.lock();
+            assert!(ptys[&id].remote, "nasceu no daemon");
+            assert!(ptys[&id].sweep_session.is_none(), "quem varre é o daemon");
+        }
+
         pool.kill(id).expect("kill");
+
+        let died = job.wait_dead(Duration::from_secs(5));
+        job.reap();
+        assert!(died, "o job de fundo sobreviveu ao kill no daemon: {job:?}");
+    }
+
+    #[test]
+    fn exit_do_no_terminal_no_daemon_mata_o_job_que_ficou() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let id = PtyId::new_v4();
+        let (exited, exit_seen) = std::sync::mpsc::channel();
+        let job = orbit_shell_with_job(
+            &pool,
+            id,
+            &daemon.dir,
+            true,
+            true,
+            Box::new(move || {
+                let _ = exited.send(());
+            }),
+        );
+        assert!(pool.ptys.lock()[&id].remote, "nasceu no daemon");
+
+        let died = job.wait_dead(Duration::from_secs(5));
+        job.reap();
+        assert!(died, "o job sobreviveu ao exit do nó Terminal: {job:?}");
+        exit_seen
+            .recv_timeout(Duration::from_secs(5))
+            .expect("o on_exit roda quando o daemon avisa a saída");
+    }
+
+    #[test]
+    fn a_sessao_do_orbit_sobrevive_ao_detach_e_religa_no_mesmo_id() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let id = PtyId::new_v4();
+        let job = orbit_shell_with_job(&pool, id, &daemon.dir, false, false, Box::new(|| {}));
+
+        pool.detach_daemon(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(job.alive(), "o ⌘Q matou a sessão do Orbit");
+
+        let client = crate::daemon::client::DaemonClient::connect(&daemon.dir.join("daemon.sock"))
+            .expect("conecta");
+        let boot = PtyPool::new();
+        boot.set_daemon(client);
+        let info = boot
+            .daemon_alive()
+            .into_iter()
+            .find(|p| p.id == id)
+            .expect("vivo no daemon");
+        assert_eq!(
+            info.sweep,
+            crate::daemon::protocol::Sweep::OnKill,
+            "o app religado sabe que a sessão é do Orbit"
+        );
+        let app = tauri::test::mock_app();
+        boot.reattach(
+            app.handle().clone(),
+            &info,
+            &SessionKind::Shell,
+            None,
+            Box::new(|| {}),
+        )
+        .expect("reattach");
+        assert!(boot.is_remote(id));
+
+        boot.kill(id).expect("kill");
+        let died = job.wait_dead(Duration::from_secs(5));
+        job.reap();
+        assert!(
+            died,
+            "o kill depois de religar não varreu a sessão: {job:?}"
+        );
     }
 }

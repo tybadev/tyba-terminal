@@ -15,7 +15,10 @@ use uuid::Uuid;
 /// app regravaria como novo o que já tinha gravado.
 /// v4 (D5): o `meta` do `Spawn` e do `PtyInfo` — um daemon v3 o jogaria fora,
 /// e o app religado perderia o token do pane sem saber.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// v5 (D5, fatia 2): o `sweep` do `Spawn` e do `PtyInfo` — um daemon v4
+/// mataria só o grupo do líder de uma sessão do Orbit, e os jobs de fundo
+/// do shell (cada um no próprio grupo) ficariam órfãos.
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// O env inteiro de um shell de login cabe com folga; um cabeçalho maior que
 /// isto é lixo ou ataque.
@@ -43,6 +46,8 @@ pub enum Request {
         /// Guardado só em memória e devolvido no `List` (D5).
         #[serde(default)]
         meta: Option<Opaque>,
+        #[serde(default)]
+        sweep: Sweep,
     },
     /// Os bytes vão no corpo.
     Write {
@@ -90,6 +95,27 @@ pub struct PtyInfo {
     /// O que o app pediu para guardar no `spawn` (D5).
     #[serde(default)]
     pub meta: Option<Opaque>,
+    /// Como o PTY nasceu (v5): o app religado sabe que a sessão é do Orbit.
+    #[serde(default)]
+    pub sweep: Sweep,
+}
+
+/// Quando o daemon varre a sessão POSIX inteira do líder, e não só o grupo
+/// dele (D5, fatia 2). É a sessão do Orbit ([`crate::pty::PtyPool::set_ephemeral`]):
+/// cada job do shell interativo tem grupo próprio e escaparia do `killpg`.
+/// Quem varre é o daemon porque ele é o pai: só o pai sabe, sem colher, se o
+/// líder ainda é o processo que ele abriu — e então o SID é mesmo dele.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sweep {
+    /// A grade: `killpg` do líder.
+    #[default]
+    Never,
+    /// No kill (Fechar, apagar, ■).
+    OnKill,
+    /// No kill e quando o líder sai sozinho: o nó Terminal, cujo `exit`
+    /// deixaria o job de fundo órfão com a porta presa.
+    OnKillAndExit,
 }
 
 /// Um metadado do app por PTY que o daemon guarda sem ler: hoje, o

@@ -27,7 +27,7 @@
 /// sessão. Um líder que não abriu sessão própria está na sessão de outro — a
 /// do app, num caso torto — e varrer essa seria matar o terminal do dono.
 #[cfg(unix)]
-pub(super) fn session_of_leader(leader_pid: u32) -> Option<u32> {
+pub(crate) fn session_of_leader(leader_pid: u32) -> Option<u32> {
     let pid = libc::pid_t::try_from(leader_pid).ok()?;
     let sid = unsafe { libc::getsid(pid) };
     let own = unsafe { libc::getsid(0) };
@@ -35,13 +35,13 @@ pub(super) fn session_of_leader(leader_pid: u32) -> Option<u32> {
 }
 
 #[cfg(not(unix))]
-pub(super) fn session_of_leader(_leader_pid: u32) -> Option<u32> {
+pub(crate) fn session_of_leader(_leader_pid: u32) -> Option<u32> {
     None
 }
 
 /// Onde está o líder (filho direto do app) do ponto de vista do `wait`.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Leader {
+pub(crate) enum Leader {
     Running,
     /// Saiu e segue zumbi, sem `wait`: enquanto não é colhido, o número dele
     /// — que é o SID — não volta para processo nenhum, então quem ainda
@@ -54,7 +54,7 @@ pub(super) enum Leader {
 
 /// Pergunta sem colher (`WNOWAIT`): quem colhe continua sendo o `child.kill`.
 #[cfg(unix)]
-pub(super) fn leader_state(leader_pid: u32) -> Leader {
+pub(crate) fn leader_state(leader_pid: u32) -> Leader {
     let Ok(pid) = libc::pid_t::try_from(leader_pid) else {
         return Leader::Gone;
     };
@@ -78,14 +78,14 @@ pub(super) fn leader_state(leader_pid: u32) -> Leader {
 }
 
 #[cfg(not(unix))]
-pub(super) fn leader_state(_leader_pid: u32) -> Leader {
+pub(crate) fn leader_state(_leader_pid: u32) -> Leader {
     Leader::Gone
 }
 
 /// Bloqueia até o líder sair, sem colher (`WNOWAIT`). `true` quando saiu;
 /// `false` se ele não é (mais) filho nosso.
 #[cfg(unix)]
-pub(super) fn wait_leader_exit(leader_pid: u32) -> bool {
+pub(crate) fn wait_leader_exit(leader_pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(leader_pid) else {
         return false;
     };
@@ -112,7 +112,7 @@ pub(super) fn wait_leader_exit(leader_pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-pub(super) fn wait_leader_exit(_leader_pid: u32) -> bool {
+pub(crate) fn wait_leader_exit(_leader_pid: u32) -> bool {
     false
 }
 
@@ -150,7 +150,7 @@ pub(super) fn is_zombie(_pid: libc::pid_t) -> bool {
 /// Mais de uma passada: um job pode ter acabado de criar grupo novo entre a
 /// listagem e o sinal. Para quando uma passada não acha grupo nenhum.
 #[cfg(unix)]
-pub(super) fn kill_session(sid: u32) {
+pub(crate) fn kill_session(sid: u32) {
     let Ok(sid) = libc::pid_t::try_from(sid) else {
         return;
     };
@@ -171,7 +171,7 @@ pub(super) fn kill_session(sid: u32) {
 }
 
 #[cfg(not(unix))]
-pub(super) fn kill_session(_sid: u32) {}
+pub(crate) fn kill_session(_sid: u32) {}
 
 /// Os grupos dos processos vivos cuja sessão é `sid`, nunca 0, 1 nem o do app.
 #[cfg(unix)]

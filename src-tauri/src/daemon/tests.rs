@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::endpoint::{probe, publish, Probe, PublishError};
 use super::host::Host;
 use super::protocol::{
-    read_frame, write_frame, Frame, Reply, Request, MAX_HEADER_BYTES, PROTOCOL_VERSION,
+    read_frame, write_frame, Frame, Reply, Request, Sweep, MAX_HEADER_BYTES, PROTOCOL_VERSION,
 };
 use super::server::Server;
 
@@ -238,6 +238,16 @@ impl Client {
     }
 
     fn spawn(&mut self, id: Uuid, argv: &[&str], env: &[(&str, &str)]) -> Option<u32> {
+        self.spawn_sweeping(id, argv, env, Sweep::Never)
+    }
+
+    fn spawn_sweeping(
+        &mut self,
+        id: Uuid,
+        argv: &[&str],
+        env: &[(&str, &str)],
+        sweep: Sweep,
+    ) -> Option<u32> {
         let seq = self.seq();
         self.send(
             Request::Spawn {
@@ -252,6 +262,7 @@ impl Client {
                 cols: 80,
                 rows: 24,
                 meta: None,
+                sweep,
             },
             vec![],
         );
@@ -390,6 +401,123 @@ fn kill_takes_the_whole_process_group_down() {
     }
 }
 
+/// D5, fatia 2: um shell com controle de job (`set -m`) põe o `sleep` de
+/// fundo num grupo próprio, fora do `killpg` do líder. Devolve o pid do job.
+fn shell_with_background_job(client: &mut Client, id: Uuid, then: &str, sweep: Sweep) -> i32 {
+    let script = format!("set -m; sleep 300 & printf 'job:%s:fim\\n' $!; {then}");
+    client.spawn_sweeping(id, &["/bin/sh", "-c", &script], &[PATH], sweep);
+    let ring = client.attach(id);
+    let seen = client.read_until(ring, ":fim");
+    let text = String::from_utf8_lossy(&seen).into_owned();
+    let pid: i32 = text
+        .split("job:")
+        .nth(1)
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|pid| pid.trim().parse().ok())
+        .expect("pid do job");
+    pid
+}
+
+/// O job, com o início do processo: o pid sozinho pode voltar para outro
+/// processo da suíte rodando em paralelo.
+struct Job(i32, Option<u64>);
+
+impl Job {
+    fn of(pid: i32) -> Self {
+        Job(pid, crate::repo::process_start_time(pid as u32))
+    }
+    fn alive(&self) -> bool {
+        let now = crate::repo::process_start_time(self.0 as u32);
+        let exists = unsafe { libc::kill(self.0, 0) } == 0;
+        exists && now.is_some() && now == self.1
+    }
+    fn wait_dead(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !self.alive() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if self.alive() {
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+}
+
+#[test]
+fn kill_sweeps_every_group_of_the_session_when_asked() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let mut client = Client::connect(&dir.socket());
+    let id = Uuid::new_v4();
+    let job = Job::of(shell_with_background_job(
+        &mut client,
+        id,
+        "wait",
+        Sweep::OnKill,
+    ));
+    let seq = client.seq();
+    client.send(Request::Kill { seq, id }, vec![]);
+    assert!(job.wait_dead(), "o job de fundo sobreviveu ao kill");
+}
+
+#[test]
+fn without_sweep_the_kill_stays_on_the_leader_group() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let mut client = Client::connect(&dir.socket());
+    let id = Uuid::new_v4();
+    let job = Job::of(shell_with_background_job(
+        &mut client,
+        id,
+        "wait",
+        Sweep::Never,
+    ));
+    let seq = client.seq();
+    client.send(Request::Kill { seq, id }, vec![]);
+    client.exit_code();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(job.alive(), "a grade mudou de comportamento");
+}
+
+#[test]
+fn the_leader_exit_sweeps_the_session_only_when_asked() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let mut client = Client::connect(&dir.socket());
+
+    let swept = Uuid::new_v4();
+    let gone = Job::of(shell_with_background_job(
+        &mut client,
+        swept,
+        "exit 0",
+        Sweep::OnKillAndExit,
+    ));
+    assert!(gone.wait_dead(), "o job sobreviveu ao exit do nó Terminal");
+    assert_eq!(client.exit_code(), Some(0));
+
+    // Nó Processo: o `nohup … &` que sobrevive ao script é o esperado.
+    let kept = Uuid::new_v4();
+    let stays = Job::of(shell_with_background_job(
+        &mut client,
+        kept,
+        "exit 0",
+        Sweep::OnKill,
+    ));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        stays.alive(),
+        "o exit varreu uma sessão que só varre no kill"
+    );
+}
+
 #[test]
 fn killing_a_pty_whose_process_already_exited_signals_nobody() {
     let dir = Dir::new();
@@ -470,6 +598,7 @@ fn the_same_id_cannot_be_spawned_twice() {
             cols: 80,
             rows: 24,
             meta: None,
+            sweep: Sweep::Never,
         },
         vec![],
     );
@@ -532,6 +661,7 @@ fn the_client_runs_a_shell_command_end_to_end_through_the_daemon() {
             id,
             &sh("printf 'pronto\\n'; read x; printf 'eco:%s\\n' \"$x\"; exit 5"),
             SIZE,
+            Sweep::Never,
         )
         .unwrap();
     assert!(child.process_id().is_some());
@@ -573,6 +703,7 @@ fn the_client_asks_the_daemon_for_the_foreground_group_and_the_echo() {
             id,
             &sh("printf 'ok\\n'; read x; stty -echo; printf 'mudo\\n'; sleep 30"),
             SIZE,
+            Sweep::Never,
         )
         .unwrap();
     let leader = child.process_id().unwrap() as libc::pid_t;
@@ -636,7 +767,7 @@ fn output_written_before_the_attach_comes_back_from_the_ring() {
     // Sai na hora: o `attach` do cliente chega depois do fim, e o anel é
     // tudo que há.
     let (master, mut child) = client
-        .spawn(Uuid::new_v4(), &sh("printf 'cedo\\n'"), SIZE)
+        .spawn(Uuid::new_v4(), &sh("printf 'cedo\\n'"), SIZE, Sweep::Never)
         .unwrap();
     let seen = read_until(master.try_clone_reader().unwrap(), "cedo");
     assert!(seen.contains("cedo"));
@@ -678,6 +809,7 @@ fn a_write_to_a_pty_that_does_not_read_never_blocks_the_others() {
             Uuid::new_v4(),
             &sh("stty -icanon -echo; printf 'parado\\n'; sleep 30"),
             SIZE,
+            Sweep::Never,
         )
         .unwrap();
     let stuck_reader = stuck.try_clone_reader().unwrap();
@@ -695,6 +827,7 @@ fn a_write_to_a_pty_that_does_not_read_never_blocks_the_others() {
             Uuid::new_v4(),
             &sh("read x; printf 'livre:%s\\n' \"$x\""),
             SIZE,
+            Sweep::Never,
         )
         .unwrap();
     let reader = other.try_clone_reader().unwrap();
@@ -716,6 +849,7 @@ fn a_flooding_tab_neither_stops_nor_loses_the_other_tabs_output() {
             Uuid::new_v4(),
             &sh(&format!("head -c {FLOOD} /dev/zero | tr '\\0' a")),
             SIZE,
+            Sweep::Never,
         )
         .unwrap();
     let (calm, mut calm_child) = client
@@ -723,6 +857,7 @@ fn a_flooding_tab_neither_stops_nor_loses_the_other_tabs_output() {
             Uuid::new_v4(),
             &sh("printf 'um\\n'; sleep 0.3; printf 'dois\\n'"),
             SIZE,
+            Sweep::Never,
         )
         .unwrap();
 
@@ -763,10 +898,12 @@ fn a_second_spawn_on_a_live_id_is_uncertain_not_refused() {
     let _server = start(&dir);
     let client = DaemonClient::connect(&dir.socket()).unwrap();
     let id = Uuid::new_v4();
-    let (_master, mut child) = client.spawn(id, &sh("sleep 30"), SIZE).unwrap();
+    let (_master, mut child) = client
+        .spawn(id, &sh("sleep 30"), SIZE, Sweep::Never)
+        .unwrap();
     // O daemon segura um processo neste id: o app não pode subir no lugar.
     assert!(matches!(
-        client.spawn(id, &sh("true"), SIZE),
+        client.spawn(id, &sh("true"), SIZE, Sweep::Never),
         Err(Failure::Uncertain(_))
     ));
     child.kill().unwrap();
@@ -781,7 +918,7 @@ fn a_command_that_does_not_exist_is_a_clean_refusal() {
     let mut cmd = CommandBuilder::new("/nao/existe/tyba");
     cmd.env_clear();
     assert!(matches!(
-        client.spawn(Uuid::new_v4(), &cmd, SIZE),
+        client.spawn(Uuid::new_v4(), &cmd, SIZE, Sweep::Never),
         Err(Failure::Refused(_))
     ));
 }
@@ -879,6 +1016,7 @@ fn the_client_detaches_without_killing_and_another_app_reattaches_the_same_id() 
                 id,
                 &sh("printf 'antes\\n'; read x; printf 'depois:%s\\n' \"$x\"; sleep 30"),
                 SIZE,
+                Sweep::Never,
             )
             .unwrap();
         let reader = master.try_clone_reader().unwrap();
@@ -946,8 +1084,10 @@ fn the_pane_token_stays_in_the_daemon_and_comes_back_to_the_next_app() {
         let app = DaemonClient::connect(&dir.socket()).unwrap();
         let mut cmd = sh("sleep 30");
         cmd.env("TYBA_PANE_TOKEN", &token);
-        let _pair = app.spawn(id, &cmd, SIZE).unwrap();
-        let _other = app.spawn(quiet, &sh("sleep 30"), SIZE).unwrap();
+        let _pair = app.spawn(id, &cmd, SIZE, Sweep::Never).unwrap();
+        let _other = app
+            .spawn(quiet, &sh("sleep 30"), SIZE, Sweep::Never)
+            .unwrap();
     }
 
     let next = DaemonClient::connect(&dir.socket()).unwrap();
