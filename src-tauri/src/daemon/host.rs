@@ -11,7 +11,8 @@ use parking_lot::Mutex;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use uuid::Uuid;
 
-use super::protocol::{Frame, Opaque, PtyInfo, Reply};
+use super::protocol::{Frame, Opaque, PtyInfo, Reply, Sweep};
+use crate::pty::session_kill::{self, Leader};
 
 /// Quanto da saída recente fica para quem religar. A tela e o histórico de
 /// 1000 linhas do app cabem com folga.
@@ -64,6 +65,19 @@ struct Pty {
     output: Mutex<Output>,
     /// O metadado do app (D5): só em memória, só de volta pelo `list`.
     meta: Option<Opaque>,
+    sweep: Sweep,
+    /// A sessão POSIX que o líder abriu, quando o `sweep` pede varredura.
+    /// Enquanto o líder não é colhido (`ChildSlot::reaped`), o número dele —
+    /// que é o SID — não volta para processo nenhum. Por isso, com `sid`, a
+    /// saída natural NÃO colhe: o líder segue zumbi até o kill, que ainda
+    /// varre a sessão (como o app faz sem daemon).
+    sid: Option<u32>,
+}
+
+impl Pty {
+    fn exit_sweep(&self) -> Option<u32> {
+        self.sid.filter(|_| self.sweep == Sweep::OnKillAndExit)
+    }
 }
 
 #[derive(Default)]
@@ -89,6 +103,7 @@ pub struct SpawnSpec {
     pub cols: u16,
     pub rows: u16,
     pub meta: Option<Opaque>,
+    pub sweep: Sweep,
 }
 
 fn not_found(id: Uuid) -> String {
@@ -133,12 +148,21 @@ impl Host {
             .spawn_command(cmd)
             .map_err(|e| SpawnError::Refused(e.to_string()))?;
         drop(pair.slave);
-        self.adopt(spec.id, pair.master, child, spec.cols, spec.rows, spec.meta)
+        self.adopt(
+            spec.id,
+            pair.master,
+            child,
+            spec.cols,
+            spec.rows,
+            spec.meta,
+            spec.sweep,
+        )
     }
 
     /// O processo já existe daqui em diante: toda falha mata o grupo inteiro
     /// (e colhe) ANTES de responder, e a resposta é `Aborted` — nunca uma
     /// recusa que deixaria o app subir o mesmo comando de novo.
+    #[allow(clippy::too_many_arguments)]
     fn adopt(
         &self,
         id: Uuid,
@@ -147,8 +171,12 @@ impl Host {
         cols: u16,
         rows: u16,
         meta: Option<Opaque>,
+        sweep: Sweep,
     ) -> Result<Option<u32>, SpawnError> {
         let pid = child.process_id();
+        let sid = pid
+            .filter(|_| sweep != Sweep::Never)
+            .and_then(session_kill::session_of_leader);
         let mut slot = ChildSlot {
             child,
             reaped: false,
@@ -180,6 +208,8 @@ impl Host {
                 seen: 0,
             }),
             meta,
+            sweep,
+            sid,
         });
         {
             let mut ptys = self.ptys.lock();
@@ -203,6 +233,9 @@ impl Host {
             self.ptys.lock().remove(&id);
             abort(pid, &mut pty.child.lock());
             return Err(SpawnError::Aborted(format!("thread do pty: {e}")));
+        }
+        if pty.exit_sweep().is_some() {
+            watch_leader_exit(id, pty);
         }
         Ok(pid)
     }
@@ -270,6 +303,7 @@ impl Host {
                     rows,
                     exited: pty.output.lock().exited,
                     meta: pty.meta.clone(),
+                    sweep: pty.sweep,
                 }
             })
             .collect();
@@ -394,10 +428,53 @@ fn kill_tree(pty: &Pty) {
     if slot.reaped {
         return;
     }
+    // Sessão do Orbit: cada job do shell tem grupo próprio e escaparia do
+    // `killpg` do líder logo abaixo (princípio 9).
+    if let Some(sid) = pty.sid {
+        session_kill::kill_session(sid);
+    }
     if let Some(pid) = pty.pid {
         let _ = crate::pty::kill_process_group(pid);
     }
+    // Colhe aqui, já com o grupo morto: o `reap` não colhe o líder de sessão
+    // com `sid` que saiu sozinho, então ninguém mais faria o `wait`.
     let _ = slot.child.kill();
+    let _ = slot.child.wait();
+    slot.reaped = true;
+}
+
+/// Varre a sessão `sid` se o líder já saiu e segue sem colher. Quem chama
+/// segura o lock do filho e viu `reaped` falso. `false` enquanto o líder
+/// vive: aí ninguém colhe, senão o SID voltaria antes da varredura.
+fn sweep_if_exited(pid: u32, sid: u32) -> bool {
+    match session_kill::leader_state(pid) {
+        Leader::Running => false,
+        Leader::ExitedUnreaped => {
+            session_kill::kill_session(sid);
+            true
+        }
+        Leader::Gone => true,
+    }
+}
+
+/// O vigia da saída do líder do nó Terminal, sem depender do EOF: no Linux o
+/// job que herdou o slave segura o PTY aberto e o EOF nunca vem. Espera o
+/// líder sair (sem colher) e varre; com os jobs mortos o slave fecha e o
+/// `pump` segue pelo caminho normal.
+fn watch_leader_exit(id: Uuid, pty: Arc<Pty>) {
+    let (Some(pid), Some(sid)) = (pty.pid, pty.exit_sweep()) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name(format!("daemon-leader-{id}"))
+        .spawn(move || {
+            if session_kill::wait_leader_exit(pid) {
+                let slot = pty.child.lock();
+                if !slot.reaped {
+                    sweep_if_exited(pid, sid);
+                }
+            }
+        });
 }
 
 /// Escreve no PTY o que chega na fila, na ordem. Acaba quando o PTY é
@@ -500,11 +577,33 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
 /// Colhe o filho sem segurar o lock enquanto espera: `kill` continua podendo
 /// entrar (um processo que fechou o terminal e seguiu vivo). A colheita e o
 /// `reaped` acontecem juntos, sob o lock.
+///
+/// Sessão com `sid` (nó do Orbit): lê o código sem colher e deixa o líder
+/// zumbi, para o kill de depois (■/Fechar) ainda varrer o SID — que, sem a
+/// colheita, não volta para processo nenhum. Quem colhe é o `kill_tree`.
 fn reap(pty: &Pty) -> Option<i32> {
     loop {
         {
             let mut slot = pty.child.lock();
-            match slot.child.try_wait() {
+            let leader = match (pty.pid, pty.sid) {
+                (Some(pid), Some(sid)) if !slot.reaped => Some((pid, sid)),
+                _ => None,
+            };
+            let status = match leader.map(|(pid, sid)| (pid, sid, session_kill::leader_state(pid)))
+            {
+                Some((_, _, Leader::Running)) => Ok(None),
+                Some((pid, sid, Leader::ExitedUnreaped)) => {
+                    // Nó Terminal: varre já no `exit`.
+                    if pty.exit_sweep().is_some() {
+                        session_kill::kill_session(sid);
+                    }
+                    return session_kill::unreaped_exit_code(pid);
+                }
+                // Sem sessão a varrer, já colhido pelo `kill_tree` (o status
+                // fica guardado) ou o líder não é mais filho: colhe/lê aqui.
+                Some((_, _, Leader::Gone)) | None => slot.child.try_wait(),
+            };
+            match status {
                 Ok(Some(status)) => {
                     slot.reaped = true;
                     return Some(status.exit_code() as i32);
@@ -571,7 +670,15 @@ mod tests {
 
         let host = Host::new();
         let id = Uuid::new_v4();
-        let result = host.adopt(id, Box::new(NoReader(pair.master)), child, 80, 24, None);
+        let result = host.adopt(
+            id,
+            Box::new(NoReader(pair.master)),
+            child,
+            80,
+            24,
+            None,
+            Sweep::Never,
+        );
 
         assert!(matches!(result, Err(SpawnError::Aborted(_))), "{result:?}");
         assert!(host.is_empty(), "o PTY não ficou na tabela");

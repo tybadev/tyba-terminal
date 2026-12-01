@@ -10,6 +10,10 @@
 //! o nó Terminal varre ([`super::PtyPool::set_sweep_on_exit`]): pelo EOF do
 //! PTY (`sweep_after_exit`, macOS) e por um vigia da saída do líder
 //! (`watch_leader_exit`, que é o que funciona no Linux).
+//! Com o daemon, a sessão do Orbit mora nele e a varredura é a do
+//! `daemon/host.rs`: `kill_tree` no kill, `reap` e o vigia `watch_leader_exit`
+//! de lá no `exit`. O ⌘Q mata essas sessões (com varredura) em vez de
+//! desligá-las — provisório até a D5 fatia 3, que as religa no boot.
 //! A aba da grade segue com o `killpg` do líder: job com `nohup` sobreviver a
 //! uma aba fechada é decisão de produto à parte.
 //!
@@ -27,7 +31,7 @@
 /// sessão. Um líder que não abriu sessão própria está na sessão de outro — a
 /// do app, num caso torto — e varrer essa seria matar o terminal do dono.
 #[cfg(unix)]
-pub(super) fn session_of_leader(leader_pid: u32) -> Option<u32> {
+pub(crate) fn session_of_leader(leader_pid: u32) -> Option<u32> {
     let pid = libc::pid_t::try_from(leader_pid).ok()?;
     let sid = unsafe { libc::getsid(pid) };
     let own = unsafe { libc::getsid(0) };
@@ -35,13 +39,14 @@ pub(super) fn session_of_leader(leader_pid: u32) -> Option<u32> {
 }
 
 #[cfg(not(unix))]
-pub(super) fn session_of_leader(_leader_pid: u32) -> Option<u32> {
+pub(crate) fn session_of_leader(_leader_pid: u32) -> Option<u32> {
     None
 }
 
-/// Onde está o líder (filho direto do app) do ponto de vista do `wait`.
+/// Onde está o líder (filho direto de quem o abriu: o app, ou o daemon) do
+/// ponto de vista do `wait`.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Leader {
+pub(crate) enum Leader {
     Running,
     /// Saiu e segue zumbi, sem `wait`: enquanto não é colhido, o número dele
     /// — que é o SID — não volta para processo nenhum, então quem ainda
@@ -52,9 +57,10 @@ pub(super) enum Leader {
     Gone,
 }
 
-/// Pergunta sem colher (`WNOWAIT`): quem colhe continua sendo o `child.kill`.
+/// Pergunta sem colher (`WNOWAIT`): quem colhe continua sendo o `child.kill`
+/// no app, e o `kill_tree`/`reap` do `daemon/host.rs` no daemon.
 #[cfg(unix)]
-pub(super) fn leader_state(leader_pid: u32) -> Leader {
+pub(crate) fn leader_state(leader_pid: u32) -> Leader {
     let Ok(pid) = libc::pid_t::try_from(leader_pid) else {
         return Leader::Gone;
     };
@@ -78,14 +84,39 @@ pub(super) fn leader_state(leader_pid: u32) -> Leader {
 }
 
 #[cfg(not(unix))]
-pub(super) fn leader_state(_leader_pid: u32) -> Leader {
+pub(crate) fn leader_state(_leader_pid: u32) -> Leader {
     Leader::Gone
+}
+
+/// O código de saída do líder que saiu e segue zumbi, lido sem colher
+/// (`WNOWAIT`). Morto por sinal vale 1, como no `ExitStatus` do portable-pty.
+/// `None` enquanto ele vive, ou se já não é filho nosso.
+#[cfg(unix)]
+pub(crate) fn unreaped_exit_code(leader_pid: u32) -> Option<i32> {
+    let pid = libc::pid_t::try_from(leader_pid).ok().filter(|p| *p > 1)?;
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 || unsafe { info.si_pid() } != pid {
+        return None;
+    }
+    Some(if info.si_code == libc::CLD_EXITED {
+        unsafe { info.si_status() }
+    } else {
+        1
+    })
 }
 
 /// Bloqueia até o líder sair, sem colher (`WNOWAIT`). `true` quando saiu;
 /// `false` se ele não é (mais) filho nosso.
 #[cfg(unix)]
-pub(super) fn wait_leader_exit(leader_pid: u32) -> bool {
+pub(crate) fn wait_leader_exit(leader_pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(leader_pid) else {
         return false;
     };
@@ -112,7 +143,7 @@ pub(super) fn wait_leader_exit(leader_pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-pub(super) fn wait_leader_exit(_leader_pid: u32) -> bool {
+pub(crate) fn wait_leader_exit(_leader_pid: u32) -> bool {
     false
 }
 
@@ -150,7 +181,7 @@ pub(super) fn is_zombie(_pid: libc::pid_t) -> bool {
 /// Mais de uma passada: um job pode ter acabado de criar grupo novo entre a
 /// listagem e o sinal. Para quando uma passada não acha grupo nenhum.
 #[cfg(unix)]
-pub(super) fn kill_session(sid: u32) {
+pub(crate) fn kill_session(sid: u32) {
     let Ok(sid) = libc::pid_t::try_from(sid) else {
         return;
     };
@@ -171,7 +202,7 @@ pub(super) fn kill_session(sid: u32) {
 }
 
 #[cfg(not(unix))]
-pub(super) fn kill_session(_sid: u32) {}
+pub(crate) fn kill_session(_sid: u32) {}
 
 /// Os grupos dos processos vivos cuja sessão é `sid`, nunca 0, 1 nem o do app.
 #[cfg(unix)]

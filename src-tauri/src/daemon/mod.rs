@@ -4,7 +4,9 @@
 //! `swell-docs/tyba/features/daemon/daemon.md`.
 //!
 //! D1: o daemon sozinho. D2: o app fala com ele pelo [`client`] (atrás de
-//! `TYBA_DAEMON=1`, só no TYBA Dev), e o ⌘Q ainda mata tudo.
+//! `TYBA_DAEMON=1`, só no TYBA Dev). D4: o ⌘Q desliga as sessões que moram
+//! nele sem matá-las e o boot as religa. D5: a sessão do Orbit também nasce
+//! nele (e ele varre o SID), mas o ⌘Q ainda a mata — até a fatia 3.
 
 pub mod client;
 pub mod endpoint;

@@ -27,7 +27,7 @@ use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, Pt
 use uuid::Uuid;
 
 use super::protocol::{
-    read_frame, write_frame, Frame, Opaque, PtyInfo, Reply, Request, MAX_BODY_BYTES,
+    read_frame, write_frame, Frame, Opaque, PtyInfo, Reply, Request, Sweep, MAX_BODY_BYTES,
     PROTOCOL_VERSION,
 };
 
@@ -430,12 +430,14 @@ impl DaemonClient {
     /// Sobe `cmd` num PTY do daemon e já liga a saída dele. O id é o da
     /// sessão. O env vai INTEIRO (o do daemon nunca vaza para o processo), e
     /// o `cmd` chega aqui já montado — com a `Sandbox` aplicada pelo app. O
-    /// token do pane, se houver, vai também como metadado (D5).
+    /// token do pane, se houver, vai também como metadado (D5). `sweep` diz
+    /// se o daemon varre a sessão POSIX inteira (sessão do Orbit).
     pub fn spawn(
         self: &Arc<Self>,
         id: Uuid,
         cmd: &CommandBuilder,
         size: PtySize,
+        sweep: Sweep,
     ) -> Result<PtyPair, Failure> {
         let argv = cmd
             .get_argv()
@@ -472,6 +474,7 @@ impl DaemonClient {
                 cols: size.cols,
                 rows: size.rows,
                 meta,
+                sweep,
             },
             Vec::new(),
             self.spawn_timeout,
