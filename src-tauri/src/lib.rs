@@ -11537,10 +11537,17 @@ async fn previous_version_sessions(
     state: State<'_, AppState>,
 ) -> Result<Vec<SessionId>, String> {
     let _ = wait_for_boot(Arc::clone(&state.boot)).await;
-    Ok(app
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return Ok(app
         .try_state::<daemon::previous::Left>()
         .map(|left| left.tabs())
-        .unwrap_or_default())
+        .unwrap_or_default());
+    // Sem daemon no Windows: nenhuma aba fica numa versão anterior.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = app;
+        Ok(Vec::new())
+    }
 }
 
 /// O "Encerrar" da aba marcada (D6): mata a sessão dela no daemon antigo
@@ -11932,6 +11939,7 @@ pub fn run() {
                 orbit::run::Runs::new(orbit_host, Arc::clone(&store), orbit::run::default_root())
             };
             app.manage(orbit_runs);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             app.manage(daemon::previous::Left::default());
             app.manage(EndingAll::default());
             app.manage(orbit::service::ServiceLogs::default());
