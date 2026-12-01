@@ -1739,6 +1739,7 @@ fn resume_startup(
     store: &Arc<session::store::Store>,
     sessions: &SharedSessionManager,
     pty_pool: &SharedPtyPool,
+    alive: &std::collections::HashSet<SessionId>,
 ) -> std::collections::HashMap<SessionId, SessionId> {
     let mode = session::StartupMode::parse(
         store
@@ -1754,9 +1755,11 @@ fn resume_startup(
     let home = session::cwd::home();
 
     let mut reattach = sessions.boot_ssh(mode, chrono::Utc::now());
+    // D4: o PTY ainda vive no daemon — a sessão não morreu, e volta pelo
+    // `reattach_alive` com o mesmo id, seja qual for a preferência.
     let dead = dead
         .into_iter()
-        .filter(|s| sessions.get(s.id).is_some())
+        .filter(|s| sessions.get(s.id).is_some() && !alive.contains(&s.id))
         .collect::<Vec<_>>();
 
     if mode == session::StartupMode::Fresh {
@@ -1875,6 +1878,29 @@ fn resume_startup(
         }
     }
     remap
+}
+
+/// D4: religa cada sessão cujo PTY seguiu vivo no daemon, no mesmo id. Falhou
+/// o `attach`: a aba fica como as mortas de antes, sem processo (nem respawn),
+/// e o checkpoint dela vai pelo dreno de sempre — bloco "sem fim".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reattach_alive(
+    app: &AppHandle,
+    store: &session::store::Store,
+    sessions: &SharedSessionManager,
+    pty_pool: &SharedPtyPool,
+    alive: &[daemon::protocol::PtyInfo],
+) {
+    for info in alive {
+        let handle = app.clone();
+        if let Err(e) = sessions.reattach_session(app.clone(), pty_pool, info, move |id| {
+            session_exited(&handle, id)
+        }) {
+            eprintln!("[tyba] sessão {} não religou ao daemon: {e}", info.id);
+            let failed = info.id.to_string();
+            let _ = store.drain_checkpoints_where(|id| id == failed);
+        }
+    }
 }
 
 /// `async` de propósito: comando síncrono roda na **main thread**, e este aqui
@@ -10822,8 +10848,21 @@ fn run_boot(
     let _ = sessions.restore();
     span.end();
 
+    // D4: o que seguiu vivo no daemon com o app fechado, das sessões que o
+    // banco conhece. O que o daemon segura sem sessão aqui fica para o D6.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let alive: Vec<daemon::protocol::PtyInfo> = pty_pool
+        .daemon_alive()
+        .into_iter()
+        .filter(|info| sessions.get(info.id).is_some())
+        .collect();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let alive_ids: std::collections::HashSet<SessionId> = alive.iter().map(|i| i.id).collect();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let alive_ids = std::collections::HashSet::new();
+
     let span = boot::Span::start("resume_startup");
-    let remap = resume_startup(&app, &store, &sessions, &pty_pool);
+    let remap = resume_startup(&app, &store, &sessions, &pty_pool, &alive_ids);
     let valid: std::collections::HashSet<SessionId> =
         sessions.list().iter().map(|s| s.id).collect();
     span.end_with(format!(
@@ -10841,8 +10880,11 @@ fn run_boot(
 
     // Checkpoint órfão = o app morreu com um comando rodando. Vira bloco sem
     // exit code, que é exatamente o "não terminou".
+    // O de uma sessão viva no daemon (D4) fica: ele dá a hora do bloco que o
+    // replay refaz, e quem decide o destino dele é o `reattach_alive`.
     let span = boot::Span::start("checkpoints.drain");
-    let _ = store.drain_checkpoints();
+    let _ =
+        store.drain_checkpoints_where(|id| !alive_ids.iter().any(|alive| alive.to_string() == id));
     span.end();
 
     // Uma vez por banco: o que versões antigas gravaram sem a redação de hoje.
@@ -10860,6 +10902,11 @@ fn run_boot(
         }
     }
     blocks::install(app.clone(), Arc::clone(&store));
+
+    // Depois do `blocks::install`: o replay do anel grava os blocos que
+    // acabaram com o app fechado, e antes dele o finalizador os descartaria.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    reattach_alive(&app, &store, &sessions, &pty_pool, &alive);
 
     // Abrir o portão antes de avisar: quem for reconsultar por causa do evento
     // precisa achar `ready: true`, não uma corrida.
@@ -11891,6 +11938,14 @@ pub fn run() {
                     runs.close_for_quit();
                 }
                 if let Some(state) = app_handle.try_state::<AppState>() {
+                    // D4: com a chave, o que mora no daemon só desliga — o
+                    // processo segue lá e o próximo boot o religa.
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if daemon::client::enabled() {
+                        state
+                            .pty_pool
+                            .detach_daemon(std::time::Duration::from_millis(500));
+                    }
                     state.pty_pool.kill_all();
                     state.docker_logs.stop_all();
                 }

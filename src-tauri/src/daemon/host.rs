@@ -30,8 +30,21 @@ struct Output {
     /// O anel já descartou bytes do começo: o primeiro pedaço pode ser meia
     /// sequência de escape.
     trimmed: bool,
-    subscribers: HashMap<u64, Outbox>,
+    subscribers: HashMap<u64, Subscriber>,
     exited: Option<Option<i32>>,
+    /// Bytes que o PTY já escreveu desde que nasceu: a posição do fim do anel.
+    written: u64,
+    /// Até onde (em `written`) a saída já foi entregue a quem desligou (D4):
+    /// o app que volta reprocessa isso sem gravar nem avisar de novo.
+    seen: u64,
+}
+
+/// Quem está ligado: a fila e até onde (em `written`) ela já recebeu. O lock
+/// do `delivered` cobre o envio inteiro: quem desliga espera o pedaço em
+/// curso e lê a posição exata do último que entrou na fila.
+struct Subscriber {
+    outbox: Outbox,
+    delivered: Arc<Mutex<u64>>,
 }
 
 /// O filho e se ele já foi colhido, sob o MESMO lock: depois da colheita o
@@ -159,6 +172,8 @@ impl Host {
                 trimmed: false,
                 subscribers: HashMap::new(),
                 exited: None,
+                written: 0,
+                seen: 0,
             }),
         });
         {
@@ -263,11 +278,13 @@ impl Host {
         let pty = self.get(id)?;
         let mut output = pty.output.lock();
         let ring = ring_from_line_start(&output.ring, output.trimmed);
+        let seen = seen_in(&output, ring.len());
         let reply = Frame::with_body(
             Reply::Attached {
                 seq,
                 id,
                 exited: output.exited,
+                seen,
             },
             ring,
         );
@@ -277,22 +294,33 @@ impl Host {
             .try_send(reply)
             .map_err(|_| "conexão lenta ou fechada".to_string())?;
         if output.exited.is_none() {
-            output.subscribers.insert(conn, outbox.clone());
+            let delivered = Arc::new(Mutex::new(output.written));
+            output.subscribers.insert(
+                conn,
+                Subscriber {
+                    outbox: outbox.clone(),
+                    delivered,
+                },
+            );
         }
         Ok(())
     }
 
+    /// Desliga `conn` da saída de `id`. O que já foi para a fila dela conta
+    /// como visto (ver [`Output::seen`]).
     pub fn detach(&self, id: Uuid, conn: u64) {
         if let Ok(pty) = self.get(id) {
-            pty.output.lock().subscribers.remove(&conn);
+            unsubscribe(&pty, conn);
         }
     }
 
-    /// A conexão caiu: sai de todo PTY em que estava ligada.
+    /// A conexão caiu: sai de todo PTY em que estava ligada. O que a fila
+    /// dela levou conta como visto, como no `detach` — um app que caiu pode
+    /// não ter processado o fim (D6).
     pub fn drop_connection(&self, conn: u64) {
         let all: Vec<_> = self.ptys.lock().values().cloned().collect();
         for pty in all {
-            pty.output.lock().subscribers.remove(&conn);
+            unsubscribe(&pty, conn);
         }
     }
 
@@ -319,6 +347,24 @@ impl Host {
     pub fn is_empty(&self) -> bool {
         self.ptys.lock().is_empty()
     }
+}
+
+/// Quantos bytes do começo de um anel de `len` bytes (o fim do que o PTY
+/// escreveu) já tinham sido entregues a alguém.
+fn seen_in(output: &Output, len: usize) -> u64 {
+    let start = output.written.saturating_sub(len as u64);
+    output.seen.saturating_sub(start).min(len as u64)
+}
+
+/// Fora do lock da saída enquanto espera o envio em curso: o `pump` que
+/// falha no envio pega esse lock para desligar o assinante.
+fn unsubscribe(pty: &Pty, conn: u64) {
+    let Some(subscriber) = pty.output.lock().subscribers.remove(&conn) else {
+        return;
+    };
+    let delivered = *subscriber.delivered.lock();
+    let mut output = pty.output.lock();
+    output.seen = output.seen.max(delivered);
 }
 
 /// Mata o grupo de um filho que nunca chegou a ter leitura e o colhe: sem a
@@ -378,6 +424,7 @@ fn ring_from_line_start(ring: &VecDeque<u8>, trimmed: bool) -> Vec<u8> {
 }
 
 fn push_ring(output: &mut Output, chunk: &[u8]) {
+    output.written += chunk.len() as u64;
     output.ring.extend(chunk);
     let excess = output.ring.len().saturating_sub(RING_BYTES);
     if excess > 0 {
@@ -404,18 +451,27 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        let subscribers: Vec<(u64, Outbox)> = {
+        let (end, subscribers) = {
             let mut output = pty.output.lock();
             push_ring(&mut output, &buf[..n]);
-            output
+            let subscribers: Vec<(u64, Outbox, Arc<Mutex<u64>>)> = output
                 .subscribers
                 .iter()
-                .map(|(conn, outbox)| (*conn, outbox.clone()))
-                .collect()
+                .map(|(conn, sub)| (*conn, sub.outbox.clone(), Arc::clone(&sub.delivered)))
+                .collect();
+            (output.written, subscribers)
         };
-        for (conn, outbox) in subscribers {
+        for (conn, outbox, delivered) in subscribers {
             let frame = Frame::with_body(Reply::Output { id }, buf[..n].to_vec());
-            if outbox.send(frame).is_err() {
+            let sent = {
+                let mut delivered = delivered.lock();
+                let sent = outbox.send(frame).is_ok();
+                if sent {
+                    *delivered = end;
+                }
+                sent
+            };
+            if !sent {
                 pty.output.lock().subscribers.remove(&conn);
             }
         }
@@ -427,7 +483,7 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
         output
             .subscribers
             .drain()
-            .map(|(_, outbox)| outbox)
+            .map(|(_, sub)| sub.outbox)
             .collect()
     };
     for outbox in subscribers {
@@ -530,6 +586,8 @@ mod tests {
             trimmed: false,
             subscribers: HashMap::new(),
             exited: None,
+            written: 0,
+            seen: 0,
         };
         push_ring(&mut output, &vec![b'a'; RING_BYTES]);
         assert!(!output.trimmed);

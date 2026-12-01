@@ -799,3 +799,133 @@ fn the_open_files_limit_goes_up_and_never_down() {
     assert!(now <= before.rlim_max);
     assert!(now >= before.rlim_max.min(super::MAX_OPEN_FILES));
 }
+
+// ============================== D4: ⌘Q desliga ==============================
+
+/// `attach` cru devolvendo também o `seen`.
+fn attach_seen(client: &mut Client, id: Uuid) -> (u64, Vec<u8>) {
+    let seq = client.seq();
+    client.send(Request::Attach { seq, id }, vec![]);
+    match client.frame().expect("attach respondido") {
+        Frame {
+            header: Reply::Attached { seen, .. },
+            body,
+        } => (seen, body),
+        other => panic!("attach: {:?}", other.header),
+    }
+}
+
+#[test]
+fn what_went_to_a_detached_app_comes_back_marked_as_seen() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let id = Uuid::new_v4();
+    {
+        let mut first = Client::connect(&dir.socket());
+        first.spawn(
+            id,
+            &["/bin/sh", "-c", "printf um; read x; printf dois; sleep 30"],
+            &[PATH],
+        );
+        let (seen, ring) = attach_seen(&mut first, id);
+        assert_eq!(seen, 0, "ninguém viu nada ainda");
+        first.read_until(ring, "um");
+        let seq = first.seq();
+        first.send(Request::Detach { seq, id }, vec![]);
+        loop {
+            match first.next() {
+                Reply::Ok { seq: s } if s == seq => break,
+                Reply::Output { .. } => {}
+                other => panic!("detach: {other:?}"),
+            }
+        }
+        // Com o app "fechado", o processo segue e escreve.
+        let seq = first.seq();
+        first.send(Request::Write { seq, id }, b"\n".to_vec());
+        assert!(matches!(first.next(), Reply::Ok { .. }));
+    }
+    let mut second = Client::connect(&dir.socket());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (seen, ring) = loop {
+        let (seen, ring) = attach_seen(&mut second, id);
+        if String::from_utf8_lossy(&ring).contains("dois") {
+            break (seen, ring);
+        }
+        assert!(Instant::now() < deadline, "sem 'dois' no anel");
+        let seq = second.seq();
+        second.send(Request::Detach { seq, id }, vec![]);
+        while !matches!(second.next(), Reply::Ok { seq: s } if s == seq) {}
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let (old, new) = ring.split_at(seen as usize);
+    let (old, new) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
+    assert!(old.ends_with("um"), "visto: {old:?}");
+    assert!(new.contains("dois") && !new.contains("um"), "novo: {new:?}");
+    let seq = second.seq();
+    second.send(Request::Kill { seq, id }, vec![]);
+}
+
+#[test]
+fn the_client_detaches_without_killing_and_another_app_reattaches_the_same_id() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let id = Uuid::new_v4();
+    let pid = {
+        let app = DaemonClient::connect(&dir.socket()).unwrap();
+        let (master, mut child) = app
+            .spawn(
+                id,
+                &sh("printf 'antes\\n'; read x; printf 'depois:%s\\n' \"$x\"; sleep 30"),
+                SIZE,
+            )
+            .unwrap();
+        let reader = master.try_clone_reader().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = reader;
+            let mut all = String::new();
+            let _ = reader.read_to_string(&mut all);
+            let _ = tx.send(all);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let remote: &dyn portable_pty::MasterPty = &*master;
+        remote
+            .downcast_ref::<super::client::DaemonMaster>()
+            .expect("master do daemon")
+            .detach()
+            .unwrap();
+        let all = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("o detach fecha a saída");
+        assert!(all.contains("antes"), "{all:?}");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "detach não é saída do processo"
+        );
+        child.process_id().unwrap()
+    };
+    assert_eq!(
+        unsafe { libc::kill(pid as libc::pid_t, 0) },
+        0,
+        "o processo segue vivo"
+    );
+
+    let next = DaemonClient::connect(&dir.socket()).unwrap();
+    let info = next
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .expect("o daemon ainda segura o PTY");
+    assert_eq!(info.exited, None);
+    let back = next.reattach(&info).unwrap();
+    let (master, mut child) = back.pair;
+    assert_eq!(child.process_id(), Some(pid), "o mesmo processo");
+    assert!(back.ring > 0 && back.seen <= back.ring);
+    let reader = master.try_clone_reader().unwrap();
+    master.take_writer().unwrap().write_all(b"sim\n").unwrap();
+    let all = read_until(reader, "depois:sim");
+    assert!(all.starts_with("antes"), "a tela volta pelo anel: {all:?}");
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().exit_code(), 1);
+}

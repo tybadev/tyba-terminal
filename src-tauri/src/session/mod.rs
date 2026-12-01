@@ -959,6 +959,56 @@ impl SessionManager {
         ))
     }
 
+    /// D4: a sessão `info.id`, que o boot trouxe morta do banco, volta ligada
+    /// ao PTY que seguiu vivo no daemon — mesmo id, mesmo título, mesma pasta,
+    /// sem spawn. O token do pane não volta (D5): o processo tem o antigo e o
+    /// app não o guardou.
+    ///
+    /// O checkpoint dela (o comando que rodava no ⌘Q) dá a hora do bloco que o
+    /// replay refaz. Quem decide o destino dele é a thread emissora, no fim
+    /// do que já tinha sido visto (ver `PtyPool::reattach`); se o religar
+    /// falhar, ele fica para o dreno de sempre.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn reattach_session(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        info: &crate::daemon::protocol::PtyInfo,
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
+        let id = info.id;
+        let old = self.get(id).ok_or(PtyError::NotFound(id))?;
+        let started_at_ms = self
+            .store
+            .checkpoint_started_at(&id.to_string())
+            .ok()
+            .flatten();
+        pty_pool.reattach(
+            app.clone(),
+            info,
+            &old.kind,
+            started_at_ms,
+            Box::new(move || on_exit(id)),
+        )?;
+        // O shell subiu com a integração se a preferência estava ligada (bash
+        // e zsh, o caso comum): sem isto a linha do TYBA nunca espera o `633;P`.
+        if matches!(old.kind, SessionKind::Shell) {
+            pty_pool.set_hook_expected(id, self.shell_integration_enabled());
+        }
+        Ok(self.register_spawned(
+            &app,
+            id,
+            old.kind,
+            old.title,
+            old.repo_root,
+            old.worktree,
+            old.cwd,
+            SessionOwner::Grid,
+            ConnectionState::Live,
+            None,
+        ))
+    }
+
     /// Ambiente comum a todo spawn. Devolve o cwd que a sessão vai exibir.
     fn prepare_env(&self, cmd: &mut CommandBuilder, id: SessionId) -> Option<PathBuf> {
         cmd.env("TERM", "xterm-256color");

@@ -3093,11 +3093,35 @@ impl Store {
         Ok(())
     }
 
+    /// Quando começou o comando que o checkpoint de `session_id` guarda (D4:
+    /// a sessão que segue viva no daemon refaz o bloco com esta hora).
+    pub fn checkpoint_started_at(&self, session_id: &str) -> Result<Option<i64>, StoreError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT started_at_ms FROM block_checkpoint WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Checkpoints órfãos viram blocos interrompidos e são consumidos.
     ///
     /// Rodado no boot: se existe checkpoint, o app morreu com um comando
     /// rodando — `exit_code` nulo é justamente o "não terminou".
     pub fn drain_checkpoints(&self) -> Result<usize, StoreError> {
+        self.drain_checkpoints_where(|_| true)
+    }
+
+    /// [`Self::drain_checkpoints`] só das sessões em que `take` diz sim. O
+    /// boot deixa de fora as que seguem vivas no daemon (D4), e drena a de
+    /// uma delas que não religou.
+    pub fn drain_checkpoints_where(
+        &self,
+        take: impl Fn(&str) -> bool,
+    ) -> Result<usize, StoreError> {
         let rows: Vec<(String, String, i64, u16, u16, Vec<u8>)> = {
             let conn = self.conn.lock();
             let mut stmt = conn.prepare(
@@ -3118,6 +3142,7 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()?;
             mapped
         };
+        let rows: Vec<_> = rows.into_iter().filter(|row| take(&row.0)).collect();
         let count = rows.len();
         for (session_id, command, started_at_ms, cols, rows_n, bytes) in rows {
             let (lines, truncated) = match serde_json::from_slice::<CheckpointBody>(&bytes) {
@@ -7622,6 +7647,28 @@ mod tests {
         // Consumido: reabrir de novo não duplica o bloco.
         assert_eq!(store.drain_checkpoints().unwrap(), 0);
         assert_eq!(store.list_blocks("s1", 10).unwrap().len(), 1);
+    }
+
+    /// D4: o checkpoint de uma sessão que ainda vive no daemon fica fora do
+    /// dreno do boot — a hora dele é a do bloco que o replay refaz.
+    #[test]
+    fn the_boot_drain_can_leave_a_session_checkpoint_for_later() {
+        let store = Store::open_in_memory().unwrap();
+        for (id, started) in [("morta", 10), ("viva", 20)] {
+            store
+                .save_checkpoint(id, "sleep 60", started, 80, 24, &text(&["x"]), 0)
+                .unwrap();
+        }
+
+        assert_eq!(store.drain_checkpoints_where(|id| id != "viva").unwrap(), 1);
+        assert_eq!(store.list_blocks("morta", 10).unwrap().len(), 1);
+        assert!(store.list_blocks("viva", 10).unwrap().is_empty());
+        assert_eq!(store.checkpoint_started_at("morta").unwrap(), None);
+        assert_eq!(store.checkpoint_started_at("viva").unwrap(), Some(20));
+
+        // O religar falhou: o dreno dela é o de sempre, bloco "sem fim".
+        assert_eq!(store.drain_checkpoints_where(|id| id == "viva").unwrap(), 1);
+        assert_eq!(store.list_blocks("viva", 10).unwrap()[0].exit_code, None);
     }
 
     fn text(lines: &[&str]) -> Vec<crate::blocks::LogicalLine> {
