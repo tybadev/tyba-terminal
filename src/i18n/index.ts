@@ -813,6 +813,8 @@ const resources = {
       previousVersionTab:
         "Esta sessão segue rodando numa versão anterior do TYBA e não volta nesta.",
       previousVersionEnd: "Encerrar",
+      previousVersionEndFailed:
+        "Não deu para encerrar a sessão na versão anterior ({{error}}): ela pode seguir rodando.",
       shellResumeNotice:
         "A conversa do Claude que rodava aqui continua no disco. Retomar roda claude --resume neste terminal, e o TYBA segue acompanhando.",
       subagentsTitle: "Subagente",
@@ -3739,6 +3741,8 @@ const resources = {
       previousVersionTab:
         "This session is still running in a previous version of TYBA and does not come back in this one.",
       previousVersionEnd: "End",
+      previousVersionEndFailed:
+        "Could not end the session in the previous version ({{error}}): it may still be running.",
       shellResumeNotice:
         "The Claude conversation that ran here is still on disk. Resuming runs claude --resume in this terminal, and TYBA keeps following it.",
       subagentsTitle: "Subagent",

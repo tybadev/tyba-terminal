@@ -1571,3 +1571,57 @@ fn an_empty_legacy_daemon_is_terminated() {
     assert_eq!(*killed.lock(), vec![gone]);
     assert_eq!(*signaled.lock().unwrap(), vec![std::process::id()]);
 }
+
+/// Gate do #489: o "Encerrar" da aba só dá a aba por morta quando a sessão
+/// morreu de fato — agora ou antes. Ligada a um app daquela versão, ou com o
+/// daemon sem responder, é erro: a sessão pode seguir viva.
+#[test]
+fn ending_one_tab_tells_dead_from_could_not_kill() {
+    let dir = Dir::new();
+    let (server, _host) = start(&dir);
+    let mut client = Client::connect(&dir.socket());
+    let spawn = |client: &mut Client| {
+        let id = Uuid::new_v4();
+        let pid = client
+            .spawn(id, &["/bin/sh", "-c", "sleep 30"], &[PATH])
+            .unwrap() as i32;
+        (id, pid)
+    };
+    let (live, live_pid) = spawn(&mut client);
+    let (gone, _) = spawn(&mut client);
+    let (busy, busy_pid) = spawn(&mut client);
+    let (stuck, stuck_pid) = spawn(&mut client);
+    let found = super::previous::find(&current_socket(&dir));
+
+    // Viva e livre: morre, Ok.
+    super::previous::kill_one(&found, live).expect("matou");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive_pid(live_pid) {
+        assert!(Instant::now() < deadline, "não morreu");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Já tinha saído da tabela: Ok (morreu antes).
+    let seq = client.seq();
+    client.send(Request::Kill { seq, id: gone }, vec![]);
+    assert!(matches!(client.next(), Reply::Ok { .. }));
+    super::previous::kill_one(&found, gone).expect("já morta conta como morta");
+
+    // Um app daquela versão ligou nela depois da procura: erro, segue viva.
+    let mut other_app = Client::connect(&dir.socket());
+    other_app.attach(busy);
+    assert!(super::previous::kill_one(&found, busy).is_err());
+    assert!(alive_pid(busy_pid));
+
+    // O daemon parou de responder: erro, segue viva.
+    server.stop(&dir.socket());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(super::previous::kill_one(&found, stuck).is_err());
+    assert!(alive_pid(stuck_pid));
+
+    for pid in [busy_pid, stuck_pid] {
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+    }
+}

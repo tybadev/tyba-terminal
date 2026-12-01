@@ -314,6 +314,8 @@ interface Props {
    */
   previousVersion?: boolean;
   onEndPrevious?: () => void;
+  /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
+  previousError?: string | null;
   /**
    * O irmão do `resumeNotice` para shell: o restart trouxe de volta um shell em
    * que rodava uma conversa do Claude, e ela ainda pode ser retomada. Quem
@@ -529,6 +531,7 @@ export function TerminalView({
   resumeNotice,
   previousVersion = false,
   onEndPrevious,
+  previousError = null,
   onResumeAgent,
   onDismissResume,
   shellResumeNotice,
@@ -1464,7 +1467,11 @@ export function TerminalView({
         rect={rect}
         tone="amber"
         icon={<Info size={12} weight="fill" />}
-        message={i18n.t("previousVersionTab")}
+        message={
+          previousError
+            ? i18n.t("previousVersionEndFailed", { error: previousError })
+            : i18n.t("previousVersionTab")
+        }
         actionLabel={onEndPrevious ? i18n.t("previousVersionEnd") : undefined}
         onAction={onEndPrevious}
       />
