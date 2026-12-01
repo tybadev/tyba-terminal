@@ -21,6 +21,13 @@ use uuid::Uuid;
 /// v6 (D5, fatia 3): o `attached` do `PtyInfo` — sem ele, o boot de uma
 /// segunda instância (TYBA Dev de uso e build de teste no mesmo daemon)
 /// religaria ou mataria o PTY que a primeira está usando.
+/// A versão está no nome do socket (`daemon-v6.sock`, D6): versões
+/// diferentes têm daemons diferentes, e o app fala com o de outra versão só
+/// para listar e encerrar as sessões que seguem lá
+/// ([`super::previous`]). Por isso `Hello`, `List`, `Kill` e as respostas
+/// `HelloOk`, `Ptys`, `Ok` e `Error` (com a recusa "protocolo do daemon é a
+/// versão N") **nunca mudam de forma incompatível**: campo novo só com
+/// `#[serde(default)]`.
 pub const PROTOCOL_VERSION: u32 = 6;
 
 /// O env inteiro de um shell de login cabe com folga; um cabeçalho maior que

@@ -10939,6 +10939,15 @@ fn run_boot(
     });
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let alive_ids = std::collections::HashSet::new();
+    // D6: o que segue vivo num daemon de versão anterior (o app foi
+    // atualizado com sessões abertas). Não volta nesta versão; o dono decide
+    // depois do `ready` ([`offer_to_end_previous`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let previous = if daemon::client::enabled() {
+        daemon::previous::find(&daemon::resolve_daemon_socket_path())
+    } else {
+        Vec::new()
+    };
 
     let span = boot::Span::start("resume_startup");
     let remap = resume_startup(&app, &store, &sessions, &pty_pool, &alive_ids);
@@ -10995,7 +11004,11 @@ fn run_boot(
             app.try_state::<AppState>(),
         ) {
             let span = boot::Span::start("orbit.restore");
-            runs.restore(&orbit_alive, &|g| orbit_resume_graph(&state, g));
+            runs.restore_with(
+                &orbit_alive,
+                &daemon::previous::alive_ids(&previous),
+                &|g| orbit_resume_graph(&state, g),
+            );
             span.end_with(format!("{} sessões do Orbit no daemon", orbit_alive.len()));
         }
     }
@@ -11020,6 +11033,8 @@ fn run_boot(
     let _ = app.emit(layout::EVENT_CHANGED, layout.state());
     let _ = app.emit(boot::EVENT_READY, ());
     let _ = reconcile.send(());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    offer_to_end_previous(&app, previous);
 
     total.end();
 
@@ -11158,6 +11173,33 @@ fn spawn_boot(
             }
         })
         .expect("failed to spawn boot thread");
+}
+
+/// D6: o app foi atualizado com sessões vivas no daemon da versão de antes.
+/// Elas não voltam nesta (o daemon de antes fala outra versão), mas seguem
+/// rodando: o dono vê quantas e escolhe encerrá-las — cada uma pelo próprio
+/// daemon, com a varredura de lá — ou deixá-las.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn offer_to_end_previous(app: &AppHandle, found: Vec<daemon::previous::Previous>) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    let alive = found.iter().map(|p| p.alive.len()).sum();
+    let Some(message) = daemon::previous::prompt(alive) else {
+        return;
+    };
+    app.dialog()
+        .message(message)
+        .title(daemon::previous::PROMPT_TITLE)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Encerrar".into(),
+            "Deixar rodando".into(),
+        ))
+        .show(move |end| {
+            if end {
+                std::thread::spawn(move || daemon::previous::kill(&found));
+            }
+        });
 }
 
 /// Um diálogo de saída por vez: ⌘Q de novo com ele aberto não empilha outro.

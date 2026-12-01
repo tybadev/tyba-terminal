@@ -1323,3 +1323,142 @@ fn a_new_daemon_waits_for_the_one_leaving_instead_of_giving_up() {
     assert!(served, "o daemon novo desistiu em vez de esperar a trava");
     assert!(exits_within(&handle, Duration::from_secs(5)));
 }
+
+// ============================== versão anterior (D6) ==============================
+
+/// O daemon de antes do D6 servia em `daemon.sock` (o `Dir::socket` destes
+/// testes); o app de agora usa o nome da versão dele, ao lado.
+fn current_socket(dir: &Dir) -> PathBuf {
+    dir.0
+        .join(super::previous::socket_name(PROTOCOL_VERSION + 1))
+}
+
+fn alive_pid(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[test]
+fn sessions_left_in_an_older_daemon_are_listed_and_killed_by_it() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let mut client = Client::connect(&dir.socket());
+    let free = Uuid::new_v4();
+    let free_pid = client
+        .spawn(free, &["/bin/sh", "-c", "sleep 30"], &[PATH])
+        .unwrap() as i32;
+    let busy = Uuid::new_v4();
+    let busy_pid = client
+        .spawn(busy, &["/bin/sh", "-c", "sleep 30"], &[PATH])
+        .unwrap() as i32;
+    // `busy` segue ligado a um app daquela versão: não é do app novo.
+    let mut other_app = Client::connect(&dir.socket());
+    other_app.attach(busy);
+    drop(client);
+
+    let found = super::previous::find(&current_socket(&dir));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].alive, vec![free]);
+    assert_eq!(
+        super::previous::alive_ids(&found),
+        [free.to_string()].into()
+    );
+
+    assert_eq!(super::previous::kill(&found), 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive_pid(free_pid) {
+        assert!(
+            Instant::now() < deadline,
+            "a sessão da versão anterior não morreu"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(alive_pid(busy_pid), "matou a sessão de outro app");
+    let seq = other_app.seq();
+    other_app.send(Request::Kill { seq, id: busy }, vec![]);
+}
+
+/// Um daemon antigo de mentira, que só entende a versão `v` — como os de
+/// verdade, recusa o `hello` de outra dizendo qual fala.
+fn fake_old_daemon(
+    dir: &Dir,
+    v: u32,
+    ptys: Vec<super::protocol::PtyInfo>,
+) -> Arc<parking_lot::Mutex<Vec<Uuid>>> {
+    let published = publish(&dir.socket()).unwrap();
+    let killed: Arc<parking_lot::Mutex<Vec<Uuid>>> = Arc::default();
+    let record = Arc::clone(&killed);
+    std::thread::spawn(move || {
+        let _lock = &published;
+        for stream in published.listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let mut input = BufReader::new(stream.try_clone().unwrap());
+            let mut out = stream;
+            match read_frame::<Request>(&mut input) {
+                Ok(Some(Frame {
+                    header: Request::Hello { v: asked },
+                    ..
+                })) if asked == v => {
+                    let _ = write_frame(&mut out, &Frame::new(Reply::HelloOk { v, pid: 0 }));
+                }
+                _ => {
+                    let message = format!("protocolo do daemon é a versão {v}");
+                    let _ = write_frame(&mut out, &Frame::new(Reply::Error { seq: 0, message }));
+                    continue;
+                }
+            }
+            while let Ok(Some(frame)) = read_frame::<Request>(&mut input) {
+                let reply = match frame.header {
+                    Request::List { seq } => Reply::Ptys {
+                        seq,
+                        ptys: ptys
+                            .iter()
+                            .filter(|p| !record.lock().contains(&p.id))
+                            .cloned()
+                            .collect(),
+                    },
+                    Request::Kill { seq, id } => {
+                        record.lock().push(id);
+                        Reply::Ok { seq }
+                    }
+                    _ => Reply::Error {
+                        seq: 0,
+                        message: "não entendo".into(),
+                    },
+                };
+                let _ = write_frame(&mut out, &Frame::new(reply));
+            }
+        }
+    });
+    killed
+}
+
+fn info(id: Uuid, exited: Option<Option<i32>>) -> super::protocol::PtyInfo {
+    super::protocol::PtyInfo {
+        id,
+        pid: None,
+        cols: 80,
+        rows: 24,
+        exited,
+        meta: None,
+        sweep: Sweep::Never,
+        attached: false,
+    }
+}
+
+#[test]
+fn an_older_daemon_is_spoken_to_in_its_own_version() {
+    let dir = Dir::new();
+    let (live, gone) = (Uuid::new_v4(), Uuid::new_v4());
+    let killed = fake_old_daemon(&dir, 3, vec![info(live, None), info(gone, Some(Some(0)))]);
+
+    let found = super::previous::find(&current_socket(&dir));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].alive, vec![live], "a que já saiu não conta");
+    // As duas saem da tabela; só a viva conta como encerrada.
+    assert_eq!(super::previous::kill(&found), 1);
+    let mut killed = killed.lock().clone();
+    killed.sort();
+    let mut want = vec![live, gone];
+    want.sort();
+    assert_eq!(killed, want);
+}

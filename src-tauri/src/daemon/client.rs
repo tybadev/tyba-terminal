@@ -818,7 +818,9 @@ fn connect_or_start_with(
     match DaemonClient::connect(socket) {
         Ok(client) => return Ok(client),
         // Ele segura a trava: outro daemon não subiria, e esperar só
-        // atrasaria o boot. Os PTYs ficam no app (D6 decide o resto).
+        // atrasaria o boot. Os PTYs ficam no app. Desde o D6 o nome do
+        // socket leva a versão, e o daemon de outra versão mora em outro
+        // nome ([`super::previous`]): isto sobra para um nome adulterado.
         Err(e) if e.starts_with(OTHER_VERSION) => return Err(e),
         Err(_) => {}
     }
