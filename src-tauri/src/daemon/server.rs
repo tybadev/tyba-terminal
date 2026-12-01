@@ -102,8 +102,10 @@ impl Server {
 
     /// Sai sozinho (D6): sem PTY e sem conexão por `grace` seguidos, para o
     /// laço do [`Server::serve`] — quem o chamou solta a trava e o socket ao
-    /// sair. PTY que saiu e ainda está na tabela conta como PTY: o app que
-    /// volta precisa ler como ele terminou.
+    /// sair. PTY que saiu e ainda está na tabela conta como PTY: a sessão
+    /// do Orbit que saiu com o app fechado é religada no boot para o nó
+    /// fechar pela saída (#485). A aba da grade que saiu não fica: o app a
+    /// tira com `Kill` no ⌘Q ou no boot.
     pub fn exit_when_idle(self: &Arc<Self>, socket: std::path::PathBuf, grace: Duration) {
         let server = Arc::clone(self);
         let tick = (grace / 10).max(Duration::from_millis(10));

@@ -1594,15 +1594,34 @@ impl PtyPool {
     /// aberto e o boot as religa ao nó (D5, [`crate::orbit::run::Runs::restore`]).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn detach_daemon(&self, wait: Duration) {
-        let remote: Vec<PtyHandle> = {
+        let remote: Vec<(PtyId, PtyHandle)> = {
             let mut ptys = self.ptys.lock();
             let ids: Vec<PtyId> = ptys
                 .iter()
                 .filter(|(_, h)| h.remote)
                 .map(|(id, _)| *id)
                 .collect();
-            ids.into_iter().filter_map(|id| ptys.remove(&id)).collect()
+            ids.into_iter()
+                .filter_map(|id| Some((id, ptys.remove(&id)?)))
+                .collect()
         };
+        // D6: a aba da grade cujo processo já saiu (o `/exit` com a aba
+        // aberta) não volta no boot: sai da tabela do daemon com o `Kill`, em
+        // vez de ficar lá para sempre segurando o daemon vivo. O `try_wait`
+        // do filho do daemon só lê o `Exit` que chegou, não colhe nada. A do
+        // Orbit segue como antes: o boot a religa (#485).
+        let ephemeral = self.ephemeral.lock().clone();
+        let remote: Vec<PtyHandle> = remote
+            .into_iter()
+            .filter_map(|(id, mut handle)| {
+                let grid = !ephemeral.contains(&id);
+                if grid && matches!(handle.child.try_wait(), Ok(Some(_))) {
+                    let _ = handle.child.kill();
+                    return None;
+                }
+                Some(handle)
+            })
+            .collect();
         for handle in &remote {
             handle
                 .detach
@@ -5310,6 +5329,108 @@ mod daemon_pool_tests {
             assert!(Instant::now() < deadline, "sem {what:?} na tela: {lines:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// O que o daemon tem na tabela agora, por uma conexão nova.
+    fn table(daemon: &Daemon) -> Vec<crate::daemon::protocol::PtyInfo> {
+        crate::daemon::client::DaemonClient::connect(&daemon.dir.join("daemon.sock"))
+            .expect("conecta")
+            .list()
+            .expect("lista")
+    }
+
+    fn grid_shell(
+        pool: &PtyPool,
+        app: &tauri::App<tauri::test::MockRuntime>,
+        script: &str,
+    ) -> (PtyId, std::sync::mpsc::Receiver<()>) {
+        let id = PtyId::new_v4();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(script);
+        let (exited, exit_seen) = std::sync::mpsc::channel();
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(move || {
+                let _ = exited.send(());
+            }),
+        )
+        .expect("spawn");
+        (id, exit_seen)
+    }
+
+    /// D6 (gate do #488): a aba da grade cujo processo saiu com o app aberto
+    /// (o `/exit` do agente, a aba ainda aberta) sai da tabela do daemon no
+    /// ⌘Q, em vez de ficar lá para sempre — senão o daemon nunca fica sem
+    /// PTY e nunca sai sozinho. A aba viva só desliga, como antes.
+    #[test]
+    fn a_grid_tab_that_exited_leaves_the_daemon_table_on_cmd_q() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let app = tauri::test::mock_app();
+        let (gone, exit_seen) = grid_shell(&pool, &app, "exit 0");
+        let (alive, _) = grid_shell(&pool, &app, "sleep 300");
+        exit_seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a aba saiu");
+        assert!(
+            table(&daemon).iter().any(|p| p.id == gone),
+            "a que saiu segue na tabela até o ⌘Q"
+        );
+
+        pool.detach_daemon(Duration::from_millis(500));
+
+        let left: Vec<PtyId> = table(&daemon).iter().map(|p| p.id).collect();
+        assert_eq!(left, vec![alive], "a que saiu não pode segurar o daemon");
+        daemon.client.kill(alive).expect("mata a viva");
+        assert!(table(&daemon).is_empty(), "sem PTY: o daemon pode sair");
+    }
+
+    /// D6 (gate do #488): o shell da grade que sai com o app fechado fica na
+    /// tabela como `exited`; o boot não o religa (aba morta) e o tira de lá.
+    #[test]
+    fn the_boot_clears_a_grid_tab_that_exited_with_the_app_closed() {
+        let daemon = daemon();
+        let go = daemon.dir.join("go");
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let app = tauri::test::mock_app();
+        let (id, _) = grid_shell(
+            &pool,
+            &app,
+            &format!("while [ ! -e '{}' ]; do sleep 0.05; done", go.display()),
+        );
+        pool.detach_daemon(Duration::from_millis(500));
+        assert!(table(&daemon)
+            .iter()
+            .any(|p| p.id == id && p.exited.is_none()));
+
+        // Com o app fechado, o shell sai.
+        std::fs::write(&go, b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !table(&daemon)
+            .iter()
+            .any(|p| p.id == id && p.exited.is_some())
+        {
+            assert!(Instant::now() < deadline, "o shell não saiu");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // O boot: a aba é do banco, saiu, ninguém está ligado.
+        let boot = PtyPool::new();
+        boot.set_daemon(Arc::clone(&daemon.client));
+        let sorted = crate::sort_boot_ptys(boot.daemon_list().expect("lista"), |s| s == id);
+        assert!(sorted.grid.is_empty());
+        crate::forget_gone_tabs(&boot, &sorted.grid_gone);
+        assert!(table(&daemon).is_empty(), "sem PTY: o daemon pode sair");
     }
 
     #[test]
