@@ -652,12 +652,14 @@ impl StartedContainers {
         std::mem::take(&mut *self.0.lock())
     }
 
-    /// Os que o ⌘Q para. Com o daemon (D6, dono 2026-12-01), nenhum: o
-    /// Processo e o Terminal do Orbit seguem vivos lá, e o dev server que
-    /// volta sem o banco não serve. Sem o daemon, todos, como antes.
-    pub fn take_for_quit(&self, daemon: bool) -> Vec<String> {
+    /// Os que o ⌘Q para. Com alguma sessão do Orbit viva no daemon
+    /// (`orbit_survives`, de [`super::run::Runs::close_for_quit`]), nenhum: o
+    /// dev server que volta sem o banco não serve (D6, dono 2026-12-01). Sem
+    /// nada do Orbit vivo, ou sem o daemon, todos, como antes. O registro é
+    /// só de memória: o contêiner que fica não para em ⌘Q nenhum depois.
+    pub fn take_for_quit(&self, orbit_survives: bool) -> Vec<String> {
         let ids = self.take();
-        if daemon {
+        if orbit_survives {
             Vec::new()
         } else {
             ids
@@ -1065,14 +1067,10 @@ mod tests {
     }
 
     #[test]
-    fn quit_stops_started_containers_only_without_the_daemon() {
+    fn quit_stops_started_containers_unless_the_orbit_survives() {
         let started = StartedContainers::default();
         started.record("a");
-        assert!(
-            started.take_for_quit(true).is_empty(),
-            "com o daemon seguem"
-        );
-        assert!(started.take().is_empty(), "e saem do registro");
+        assert!(started.take_for_quit(true).is_empty(), "o Orbit segue vivo");
         started.record("a");
         assert_eq!(started.take_for_quit(false), vec!["a".to_string()]);
     }

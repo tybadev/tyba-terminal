@@ -3040,7 +3040,10 @@ impl<H: RunHost> Runs<H> {
     /// sessões que ficam no daemon também vão a uma marca
     /// ([`KEPT_SESSIONS_KEY`]): o boot que não alcança o daemon não as dá
     /// por mortas.
-    pub fn close_for_quit(&self) {
+    ///
+    /// Volta se alguma sessão do Orbit segue viva no daemon: o contêiner que
+    /// o Orbit subiu só fica de pé no ⌘Q se há quem precise dele (D6).
+    pub fn close_for_quit(&self) -> bool {
         let t = now();
         let survives = |s: &str| self.host.survives_quit(s);
         let conversation = |s: &str| self.host.conversation(s);
@@ -3136,6 +3139,9 @@ impl<H: RunHost> Runs<H> {
             *list = newer;
             super::resume::save(&self.store, &list);
         }
+        // Viva de fato: a que saiu (o daemon morreu com o app aberto, por
+        // exemplo) não segura contêiner nenhum.
+        let orbit_survives = in_daemon.iter().any(|s| self.host.alive(s));
         // Somadas: o que um boot sem o daemon não conferiu continua marcado.
         add_mark(&self.store, KEPT_CLOSED_KEY, kept_closed);
         add_mark(&self.store, KEPT_SESSIONS_KEY, in_daemon);
@@ -3144,6 +3150,7 @@ impl<H: RunHost> Runs<H> {
                 eprintln!("[orbit] gravar execução {} na saída: {e}", run.id);
             }
         }
+        orbit_survives
     }
 
     /// Os agentes que rodavam quando o app fechou, esperando o dono. O que
@@ -16830,51 +16837,40 @@ mod tests {
         assert!(runs.get(&run.id).unwrap().live_agents.is_empty());
     }
 
-    /// D6 (dono, 2026-12-01): com o daemon, o run do dev server que segue
-    /// vivo lá volta com o nó Serviço (o banco) de pé — pronto, com a url,
-    /// sem "o TYBA fechou". O contêiner não é do run: o ⌘Q com o daemon não
-    /// o para ([`super::service::StartedContainers::take_for_quit`]).
+    /// D6 (dono, 2026-12-01): o contêiner que o Orbit subiu fica de pé no
+    /// ⌘Q só se alguma sessão do Orbit segue viva no daemon. Com o run
+    /// mantido, não para; com o run parado no ■ antes do ⌘Q, com a sessão
+    /// que saiu (o daemon morreu com o app aberto) ou sem o daemon (nenhuma
+    /// sessão sobrevive), para como antes.
     #[cfg(unix)]
     #[test]
-    fn a_service_node_stays_up_when_its_run_survives_the_quit() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open_in_memory().unwrap());
-        let service = node(
-            "s",
-            NodeKind::Service {
-                source: ServiceSource::Port {
-                    session_id: None,
-                    port: 5432,
-                },
-            },
-        );
-        let g = graph(vec![service, process("p", "sleep 600")], vec![]);
-        store.save_orbit_graph(&g, true, None).unwrap();
-        let root = dir.path().join("runs");
-        let (runs, host, _app) = pty_runs_on(root.clone(), Arc::clone(&store));
-        *host.service.lock() = Ok(ServiceReady {
-            url: Some("http://localhost:5432".into()),
-            log: None,
-        });
-        let run = runs.start_now(g, vec![]).unwrap();
-        wait_status(&runs, &run.id, "s", NodeStatus::Done);
-        let sp = wait_status(&runs, &run.id, "p", NodeStatus::Running).nodes["p"]
-            .session_id
-            .clone()
-            .expect("p subiu");
-        host.survive.lock().push(sp.clone());
-        runs.close_for_quit();
-        drop(runs);
-        let _ = host.pool.kill(sp.parse().unwrap());
-
-        let (runs, _host, _app) = pty_runs_restoring(root, Arc::clone(&store));
-        runs.restore(&HashMap::from([(sp, false)]), &saved(&store));
-        let r = runs.get(&run.id).unwrap();
-        assert_eq!(r.status, RunStatus::Running, "{r:?}");
-        let s = &r.nodes["s"];
-        assert_eq!(s.status, NodeStatus::Done, "{s:?}");
-        assert_eq!(s.reason, None);
-        assert_eq!(s.url.as_deref(), Some("http://localhost:5432"));
+    fn quit_keeps_orbit_containers_only_while_an_orbit_session_survives() {
+        use super::super::service::StartedContainers;
+        let quit = |survive: bool, stop_first: bool, gone: bool| -> Vec<String> {
+            let dir = tempfile::tempdir().unwrap();
+            let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+            let g = graph(vec![process("p", "sleep 600")], vec![]);
+            let run = runs.start_now(g, vec![]).unwrap();
+            let sp = run.nodes["p"].session_id.clone().expect("p subiu");
+            if survive {
+                host.survive.lock().push(sp.clone());
+            }
+            if stop_first {
+                runs.stop(&run.id).unwrap();
+            }
+            if gone {
+                host.gone.lock().push(sp.clone());
+            }
+            let started = StartedContainers::default();
+            started.record("postgres");
+            let ids = started.take_for_quit(runs.close_for_quit());
+            let _ = host.pool.kill(sp.parse().unwrap());
+            ids
+        };
+        assert!(quit(true, false, false).is_empty(), "run mantido no daemon");
+        assert_eq!(quit(true, true, false), vec!["postgres"], "■ antes do ⌘Q");
+        assert_eq!(quit(false, false, false), vec!["postgres"], "sem o daemon");
+        assert_eq!(quit(true, false, true), vec!["postgres"], "daemon morreu");
     }
 
     /// Gate do #485: o grafo que não abre no boot não mata o Terminal vivo.
