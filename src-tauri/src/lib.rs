@@ -1891,14 +1891,46 @@ fn reattach_alive(
     pty_pool: &SharedPtyPool,
     alive: &[daemon::protocol::PtyInfo],
 ) {
+    // D5: o retrato dos processos sai antes do laço (os do daemon já estão
+    // vivos), e o socket de hooks de cada sessão religa logo depois DELA —
+    // não no fim de todas —, para o hook que chegar no meio achar ouvinte.
+    // Antes do `reattach_session` não dá: o `register_spawned` dele põe o
+    // status em `Running` por cima do que um hook já tivesse dito.
+    let hooks = (!alive.is_empty())
+        .then(|| app.try_state::<AppState>())
+        .flatten()
+        .map(|state| {
+            let ctx = agent::session::AgentSessionCtx {
+                app: app.clone(),
+                sessions: Arc::clone(&state.sessions),
+                pty_pool: Arc::clone(&state.pty_pool),
+                approvals: Arc::clone(&state.approvals),
+                store: Arc::clone(&state.store),
+                servers: Arc::clone(&state.hook_servers),
+                subagents: Arc::clone(&state.subagents),
+            };
+            (ctx, agent::process_probe::snapshot())
+        });
     for info in alive {
         let handle = app.clone();
-        if let Err(e) = sessions.reattach_session(app.clone(), pty_pool, info, move |id| {
+        match sessions.reattach_session(app.clone(), pty_pool, info, move |id| {
             session_exited(&handle, id)
         }) {
-            eprintln!("[tyba] sessão {} não religou ao daemon: {e}", info.id);
-            let failed = info.id.to_string();
-            let _ = store.drain_checkpoints_where(|id| id == failed);
+            Ok(session) => {
+                if let Some((ctx, rows)) = &hooks {
+                    if let Err(e) = agent::session::rebind_hooks(ctx, &session, info.pid, rows) {
+                        eprintln!(
+                            "[tyba] sessão {}: hooks do agente não religaram ({e})",
+                            info.id
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[tyba] sessão {} não religou ao daemon: {e}", info.id);
+                let failed = info.id.to_string();
+                let _ = store.drain_checkpoints_where(|id| id == failed);
+            }
         }
     }
 }
@@ -5084,7 +5116,7 @@ async fn attach_session(
     window: tauri::Window,
     state: State<'_, AppState>,
     id: SessionId,
-) -> Result<(), String> {
+) -> Result<pty::PtyGrid, String> {
     state
         .pty_pool
         .attach(&app, window.label(), id)

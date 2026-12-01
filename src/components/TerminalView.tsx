@@ -721,6 +721,9 @@ export function TerminalView({
 
     let disposed = false;
     let opened = false;
+    // O primeiro fit de verdade já rodou. Antes dele o xterm está nos 80×24
+    // de fábrica — numa aba escondida (`display:none`), até ela aparecer.
+    let fitted = false;
     // O StrictMode (dev) monta → desmonta → remonta o efeito no mesmo tick. Se
     // `term.open()` rodar na montagem DESCARTÁVEL, o xterm agenda um `setTimeout`
     // interno de layout que dispara DEPOIS do dispose — e lê `dimensions` de um
@@ -877,15 +880,32 @@ export function TerminalView({
     });
 
     const attached = (async () => {
+      // A foto do `attach` foi tirada na grade do core, que o `attach`
+      // devolve. Até ele responder, a saída espera: sem o fit (aba escondida
+      // no boot, o religar do daemon), o xterm adota essa grade antes de
+      // pintar — nos 80×24 de fábrica a foto sai torta (o CUP para na borda)
+      // e o fit depois não conserta. Ver o teste
+      // `a_foto_do_religar_so_fica_certa_na_grade_que_o_attach_devolve`.
+      let held: Uint8Array[] | null = [];
       addUnlistener(
         await onPtyOutput(sessionId, (bytes) => {
           if (disposed) return;
-          term.write(bytes);
+          if (held) held.push(bytes);
+          else term.write(bytes);
         }),
       );
       if (disposed) return;
-      await attachSession(sessionId);
-      holdsAttachment = true;
+      try {
+        const grid = await attachSession(sessionId);
+        holdsAttachment = true;
+        if (!fitted && (term.cols !== grid.cols || term.rows !== grid.rows)) {
+          term.resize(grid.cols, grid.rows);
+        }
+      } finally {
+        const queued = held;
+        held = null;
+        if (!disposed) for (const bytes of queued) term.write(bytes);
+      }
       if (disposed) releaseAttachment();
     })().catch(() => {});
 
@@ -1063,6 +1083,7 @@ export function TerminalView({
       } catch {
         return; // dimensões ainda não prontas — o ResizeObserver refaz
       }
+      fitted = true;
       if (term.cols !== lastCols || term.rows !== lastRows) {
         const rowsChanged = term.rows !== lastRows;
         const cols = term.cols;

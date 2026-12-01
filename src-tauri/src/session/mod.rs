@@ -961,8 +961,8 @@ impl SessionManager {
 
     /// D4: a sessão `info.id`, que o boot trouxe morta do banco, volta ligada
     /// ao PTY que seguiu vivo no daemon — mesmo id, mesmo título, mesma pasta,
-    /// sem spawn. O token do pane não volta (D5): o processo tem o antigo e o
-    /// app não o guardou.
+    /// sem spawn. O token do pane volta do daemon (D5): o processo segue com
+    /// o antigo, e sem ele o plugin do Claude daquele pane falaria sozinho.
     ///
     /// O checkpoint dela (o comando que rodava no ⌘Q) dá a hora do bloco que o
     /// replay refaz. Quem decide o destino dele é a thread emissora, no fim
@@ -994,6 +994,9 @@ impl SessionManager {
         // e zsh, o caso comum): sem isto a linha do TYBA nunca espera o `633;P`.
         if matches!(old.kind, SessionKind::Shell) {
             pty_pool.set_hook_expected(id, self.shell_integration_enabled());
+        }
+        if let Some(token) = &info.meta {
+            self.restore_pane_token(id, &token.0);
         }
         Ok(self.register_spawned(
             &app,
@@ -1546,6 +1549,13 @@ impl SessionManager {
         }
         s.status_note = note.map(str::to_string);
         Some(s.clone())
+    }
+
+    /// D5: o token que o processo de um PTY religado recebeu no spawn, de
+    /// volta do daemon. Só em memória, como o de um spawn novo.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn restore_pane_token(&self, id: SessionId, token: &str) {
+        self.pane_tokens.lock().insert(id, token.to_string());
     }
 
     /// A sessão dona de um token de pane (M6-B), comparando em tempo
@@ -4120,6 +4130,29 @@ echo beta
             "sem o cwd não há como reabrir a sessão no mesmo lugar"
         );
         assert_eq!(manager.dead_sessions().len(), 1);
+    }
+
+    /// D5: o token que volta do daemon autentica o plugin do pane religado,
+    /// e nunca vai ao banco — o restore seguinte não o conhece.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_pane_token_back_from_the_daemon_authenticates_and_is_never_persisted() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_session(&make(SessionKind::Shell, SessionStatus::Running))
+            .unwrap();
+        let manager = SessionManager::new(Arc::clone(&store));
+        manager.restore().unwrap();
+        let id = manager.list()[0].id;
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        assert_eq!(manager.session_for_pane_token(&token), None);
+
+        manager.restore_pane_token(id, &token);
+        assert_eq!(manager.session_for_pane_token(&token), Some(id));
+
+        let fresh = SessionManager::new(store);
+        fresh.restore().unwrap();
+        assert_eq!(fresh.session_for_pane_token(&token), None);
     }
 
     fn restored_agent() -> (Arc<Store>, SessionManager, SessionId) {

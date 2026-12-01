@@ -319,6 +319,16 @@ pub struct PtyOutputPayload {
     pub data: String,
 }
 
+/// A grade (do core) em que a foto do `attach` foi tirada. O xterm que ainda
+/// não fez o fit (aba escondida, `display:none`, fica nos 80×24 de fábrica)
+/// adota esta grade antes de pintar a foto: desenhada numa grade menor, ela
+/// sai torta — o `CUP` e o `CUF` param na borda — e o fit depois não conserta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct PtyGrid {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 #[derive(Clone, Serialize)]
 pub struct PtyExitPayload {
     pub code: Option<u32>,
@@ -2440,7 +2450,7 @@ impl PtyPool {
         app: &AppHandle<R>,
         window: &str,
         id: PtyId,
-    ) -> Result<(), PtyError> {
+    ) -> Result<PtyGrid, PtyError> {
         let screen = self.screen_of(id).ok_or(PtyError::NotFound(id))?;
         let event = format!("pty://output/{id}");
         let mut state = screen.lock();
@@ -2453,7 +2463,8 @@ impl PtyPool {
             let _ = app.emit_to(window, &event, PtyOutputPayload { data });
         }
         state.attach(window);
-        Ok(())
+        let (rows, cols) = state.parser.screen().size();
+        Ok(PtyGrid { cols, rows })
     }
 
     pub fn detach(&self, window: &str, id: PtyId) {
@@ -5475,6 +5486,98 @@ mod daemon_pool_tests {
         assert_eq!(pool.leader_pid(id), Some(leader), "o mesmo processo");
         pool.write(id, b"\n").expect("write");
         wait_command_end(&states);
+        pool.kill(id).expect("kill");
+    }
+
+    /// O claude torto do religar: um TUI (sintético, à mão) que pinta a tela
+    /// principal inteira num pane largo — réguas de largura cheia e texto
+    /// depois da coluna 80 e da linha 24. O xterm de uma aba escondida ainda
+    /// está nos 80×24 de fábrica quando a foto do `attach` chega: pintada ali,
+    /// o `CUP`/`CUF` param na borda (tudo numa faixa de 80 colunas, o rodapé
+    /// empilhado na linha 24) e o fit depois não conserta. Pintada na grade
+    /// que o `attach` devolve, ela é a tela do core.
+    #[test]
+    fn a_foto_do_religar_so_fica_certa_na_grade_que_o_attach_devolve() {
+        use tauri::Listener;
+        const COLS: u16 = 160;
+        const ROWS: u16 = 40;
+        let daemon = daemon();
+        let id = PtyId::new_v4();
+        let rule = "─".repeat(usize::from(COLS));
+        let script = format!(
+            "printf '\\033[2J\\033[1;1Htitulo-sintetico\\033[36;1H{rule}\
+             \\033[37;1H> rascunho\\033[37;120Hlado-direito\\033[38;1H{rule}\
+             \\033[40;100Hrodape-sintetico\\033[37;12H'; sleep 300"
+        );
+        let app = tauri::test::mock_app();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(&script);
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            COLS,
+            ROWS,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        wait_screen(&pool, id, "rodape-sintetico");
+        pool.detach_daemon(Duration::from_secs(5));
+
+        let (pool, app, _states) = boot(&daemon, id, None);
+        wait_screen(&pool, id, "rodape-sintetico");
+        let core = pool.screen_lines(id, usize::from(ROWS)).expect("tela");
+
+        let (photo_tx, photo_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        app.handle()
+            .listen_any(format!("pty://output/{id}"), move |event| {
+                let payload: serde_json::Value =
+                    serde_json::from_str(event.payload()).expect("json");
+                let data = payload["data"].as_str().expect("data");
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .expect("base64");
+                let _ = photo_tx.send(bytes);
+            });
+        let grid = pool.attach(app.handle(), "main", id).expect("attach");
+        assert_eq!(
+            grid,
+            PtyGrid {
+                cols: COLS,
+                rows: ROWS
+            },
+            "a grade da foto"
+        );
+        let photo = photo_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a foto chega");
+
+        let paint = |rows: u16, cols: u16| {
+            let mut xterm = vt100::Parser::new(rows, cols, 0);
+            xterm.process(&photo);
+            xterm.set_size(ROWS, COLS);
+            let mut lines: Vec<String> = xterm
+                .screen()
+                .rows(0, COLS)
+                .map(|r| r.trim_end().to_string())
+                .collect();
+            while lines.last().is_some_and(|r| r.is_empty()) {
+                lines.pop();
+            }
+            lines
+        };
+        assert_ne!(paint(24, 80), core, "nos 80×24 de fábrica a foto sai torta");
+        assert_eq!(
+            paint(grid.rows, grid.cols),
+            core,
+            "na grade devolvida, a tela"
+        );
         pool.kill(id).expect("kill");
     }
 

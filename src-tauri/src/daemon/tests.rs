@@ -251,6 +251,7 @@ impl Client {
                 cwd: None,
                 cols: 80,
                 rows: 24,
+                meta: None,
             },
             vec![],
         );
@@ -468,6 +469,7 @@ fn the_same_id_cannot_be_spawned_twice() {
             cwd: None,
             cols: 80,
             rows: 24,
+            meta: None,
         },
         vec![],
     );
@@ -928,4 +930,49 @@ fn the_client_detaches_without_killing_and_another_app_reattaches_the_same_id() 
     assert!(all.starts_with("antes"), "a tela volta pelo anel: {all:?}");
     child.kill().unwrap();
     assert_eq!(child.wait().unwrap().exit_code(), 1);
+}
+
+// ============================== D5 ==============================
+
+#[test]
+fn the_pane_token_stays_in_the_daemon_and_comes_back_to_the_next_app() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let id = Uuid::new_v4();
+    let quiet = Uuid::new_v4();
+    // Token sintético: o formato do de verdade (2 × UUID simples), sem valor.
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    {
+        let app = DaemonClient::connect(&dir.socket()).unwrap();
+        let mut cmd = sh("sleep 30");
+        cmd.env("TYBA_PANE_TOKEN", &token);
+        let _pair = app.spawn(id, &cmd, SIZE).unwrap();
+        let _other = app.spawn(quiet, &sh("sleep 30"), SIZE).unwrap();
+    }
+
+    let next = DaemonClient::connect(&dir.socket()).unwrap();
+    let ptys = next.list().unwrap();
+    let meta = |id: Uuid| ptys.iter().find(|p| p.id == id).unwrap().meta.clone();
+    assert_eq!(meta(id), Some(super::protocol::Opaque(token.clone())));
+    assert_eq!(meta(quiet), None, "pane sem token não ganha um");
+    assert!(
+        !format!("{ptys:?}").contains(&token),
+        "o token nunca sai num Debug (log)"
+    );
+    let mut raw = Client::connect(&dir.socket());
+    for id in [id, quiet] {
+        let seq = raw.seq();
+        raw.send(Request::Kill { seq, id }, vec![]);
+        assert!(matches!(raw.next(), Reply::Ok { .. }));
+    }
+}
+
+/// O `meta` é opcional no fio: um `Spawn` sem ele (o cabeçalho de um app que
+/// não guarda nada) vira `None`. Não é compatibilidade com a v3 — o `hello`
+/// recusa versão diferente.
+#[test]
+fn a_spawn_without_meta_reads_as_none() {
+    let header = br#"{"op":"spawn","seq":1,"id":"00000000-0000-0000-0000-000000000001","argv":["/bin/sh"],"env":[],"cwd":null,"cols":80,"rows":24}"#;
+    let request: Request = serde_json::from_slice(header).unwrap();
+    assert!(matches!(request, Request::Spawn { meta: None, .. }));
 }
