@@ -3875,6 +3875,7 @@ impl<H: RunHost> Runs<H> {
             },
             title: start.node.title.clone(),
             snapshot,
+            unread: false,
         };
         // O processo sobrevive ao ⌘Q no daemon (D5): o boot que o religa
         // lê o fim dele com esta mesma config.
@@ -6788,6 +6789,7 @@ impl<H: RunHost> Runs<H> {
             command,
             title,
             snapshot,
+            unread,
         } = config;
         let exit = read_exit(out_dir);
         // Caiu: o porquê numa linha (porta ocupada e por quem, ou a última
@@ -6797,6 +6799,11 @@ impl<H: RunHost> Runs<H> {
             None => Some("o processo terminou sem exit code".to_string()),
             Some(0) => None,
             Some(_) => super::failure::failure_reason(&out_dir.join("log.txt"), command, title),
+        };
+        let reason = match (*unread, reason) {
+            (false, reason) => reason,
+            (true, None) => Some(OUTPUTS_UNREAD.into()),
+            (true, Some(r)) => Some(format!("{r}; {OUTPUTS_UNREAD}")),
         };
         let outputs = match declared {
             Some((output, file)) => process_outputs(
@@ -7234,12 +7241,28 @@ impl<H: RunHost> Runs<H> {
                     ),
                     _,
                 ) if running => {
-                    read_launch_record(&out_dir, Path::new(active_graph.node_dir(process)))
+                    let node_dir = PathBuf::from(active_graph.node_dir(process));
+                    // Na dúvida, não mata: a largada que não confere com o nó
+                    // (a pasta mudou com ele rodando) só tira o que dependia
+                    // dela. A `out/` é a do nó no run: log e `.exit` seguem.
+                    let config = read_launch_record(&out_dir, &node_dir)
                         .process
-                        .map(|config| Rebound::Process {
-                            config,
-                            watch: matches!(kind, NodeKind::Process { .. }),
-                        })
+                        .unwrap_or_else(|| ExitConfig {
+                            out_dir: out_dir.clone(),
+                            node_dir,
+                            declared: None,
+                            command: match kind {
+                                NodeKind::Process { command, .. } => command.clone(),
+                                _ => String::new(),
+                            },
+                            title: process.title.clone(),
+                            snapshot: None,
+                            unread: true,
+                        });
+                    Some(Rebound::Process {
+                        config,
+                        watch: matches!(kind, NodeKind::Process { .. }),
+                    })
                 }
                 (
                     Some(
@@ -7968,7 +7991,16 @@ struct ExitConfig {
     command: String,
     title: String,
     snapshot: Option<Snapshot>,
+    /// O boot religou o processo sem a largada dele (o `launch.json` não
+    /// conferiu com o nó: a pasta mudou com ele rodando). O `log.txt` e o
+    /// `.exit` valem; as saídas declaradas não são lidas, e o fim diz por quê.
+    #[serde(skip)]
+    unread: bool,
 }
+
+/// Motivo do fim do processo religado sem a largada ([`ExitConfig::unread`]).
+pub const OUTPUTS_UNREAD: &str =
+    "as saídas declaradas não foram lidas: a pasta do nó mudou com ele rodando";
 
 /// O que o fim do primeiro turno precisa da largada do agente.
 struct TurnEnd<'a> {
@@ -16626,6 +16658,7 @@ mod tests {
                 command: "true".into(),
                 title: "p".into(),
                 snapshot: None,
+                unread: false,
             };
         let read = |c: ExitConfig| {
             write_launch_record(
@@ -16690,6 +16723,47 @@ mod tests {
         drop(runs);
         let _ = host.pool.kill(sp.parse().unwrap());
         (run, sp, g, work, root)
+    }
+
+    /// Gate do #485: o dono mudou a pasta do Processo com ele rodando e deu
+    /// ⌘Q. O `launch.json` não confere com o nó, mas na dúvida o boot não
+    /// mata: religa o processo sem a largada — o `log.txt` e o `.exit`
+    /// seguem, as saídas declaradas não são lidas e o fim diz por quê.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_whose_folder_changed_comes_back_without_its_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (run, sp, mut g, _work, root) = quit_with_live_process(dir.path(), &store, "sleep 600");
+        let moved = dir.path().join("outra");
+        std::fs::create_dir_all(&moved).unwrap();
+        g.dir = moved.to_string_lossy().into_owned();
+        store.save_orbit_graph(&g, true, None).unwrap();
+
+        let (runs, host, _app) = pty_runs_restoring(root.clone(), Arc::clone(&store));
+        runs.restore(&HashMap::from([(sp.clone(), false)]), &saved(&store));
+        assert!(host.orphans.lock().is_empty(), "{:?}", host.orphans.lock());
+        assert_eq!(
+            host.reattached_sessions.lock().clone(),
+            vec![(sp.clone(), "p".to_string(), moved)]
+        );
+        assert_eq!(runs.get(&run.id).unwrap().status, RunStatus::Running);
+
+        let mut tap = host.taps.lock().remove(&sp).expect("o tap religou");
+        tap(b"depois\r\n");
+        drop(tap);
+        let out = root.join(&run.id).join("p").join("out");
+        assert!(std::fs::read_to_string(out.join("log.txt"))
+            .unwrap()
+            .ends_with("depois\n"));
+        std::fs::write(out.join(".exit"), "0\n").unwrap();
+        host.exit_agent(&sp);
+        let r = wait_finished(&runs, &run.id);
+        let p = &r.nodes["p"];
+        assert_eq!(p.status, NodeStatus::Done, "{r:?}");
+        assert_eq!(p.exit_code, Some(0));
+        assert_eq!(p.reason.as_deref(), Some(OUTPUTS_UNREAD));
+        assert!(p.outputs.is_empty(), "{:?}", p.outputs);
     }
 
     /// Gate do #485: o boot sem o daemon guarda no nó o Processo que o ⌘Q
