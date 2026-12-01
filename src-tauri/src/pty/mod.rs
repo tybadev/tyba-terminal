@@ -2719,6 +2719,12 @@ impl PtyPool {
         self.ptys.lock().contains_key(&id)
     }
 
+    /// A sessão mora no daemon (D4): sobrevive ao ⌘Q em vez de morrer no
+    /// `kill_all`.
+    pub fn is_remote(&self, id: PtyId) -> bool {
+        self.ptys.lock().get(&id).is_some_and(|h| h.remote)
+    }
+
     /// Pausa (SIGSTOP) ou retoma (SIGCONT) o process group do líder — o
     /// agente inteiro, com os filhos dele. Só o líder original: pid morto ou
     /// reusado não recebe sinal.

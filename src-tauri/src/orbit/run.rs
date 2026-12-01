@@ -5687,6 +5687,22 @@ impl<H: RunHost> Runs<H> {
         })
     }
 
+    /// A sessão é de um nó Processo de algum run aberto (o ⌘Q pergunta antes
+    /// de matá-la: o `bash -lc` fica na frente do terminal e esconde o
+    /// comando). Mesma busca do [`Self::owner_stopped_session`].
+    pub fn is_process_session(&self, session_id: &str) -> bool {
+        self.active.lock().values().any(|a| {
+            a.sched.run.nodes.iter().any(|(node_id, n)| {
+                n.session_id.as_deref() == Some(session_id)
+                    && a.graph
+                        .nodes
+                        .iter()
+                        .chain(a.sched.run.created.iter().map(|c| &c.node))
+                        .any(|g| &g.id == node_id && matches!(g.kind, NodeKind::Process { .. }))
+            })
+        })
+    }
+
     /// O dono encerrou pela tela Ports o processo de um nó de processo: o nó
     /// vira "parado por você", como no ■, e não "falhou" — senão o agente
     /// que o criou vê uma falha e o sobe de novo. Chamado antes do sinal;
@@ -12445,6 +12461,9 @@ mod tests {
         let r = wait_status(&runs, &run.id, &api, NodeStatus::Running);
         let session = r.nodes[&api].session_id.clone().unwrap();
         let agent = r.nodes["o"].session_id.clone().unwrap();
+        assert!(runs.is_process_session(&session));
+        assert!(!runs.is_process_session(&agent));
+        assert!(!runs.is_process_session("outra-sessao"));
 
         runs.owner_stopped_session(&agent);
         assert_eq!(
