@@ -518,6 +518,36 @@ fn the_leader_exit_sweeps_the_session_only_when_asked() {
     );
 }
 
+/// O nó Processo cujo script sai e deixa um job de fundo (gate da D5 fatia 2):
+/// o `exit` não varre, mas o ■/Fechar depois tem de varrer — como no app, o
+/// líder segue zumbi até o kill e o SID continua dele.
+#[test]
+fn a_kill_after_the_natural_exit_still_sweeps_the_session() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let mut client = Client::connect(&dir.socket());
+    let id = Uuid::new_v4();
+    let script =
+        "set -m; nohup sleep 300 >/dev/null 2>&1 </dev/null & printf 'job:%s:fim\\n' $!; exit 0";
+    client.spawn_sweeping(id, &["/bin/sh", "-c", script], &[PATH], Sweep::OnKill);
+    let ring = client.attach(id);
+    let seen = client.read_until(ring, ":fim");
+    let text = String::from_utf8_lossy(&seen).into_owned();
+    let job = Job::of(
+        text.split("job:")
+            .nth(1)
+            .and_then(|rest| rest.split(':').next())
+            .and_then(|pid| pid.trim().parse().ok())
+            .expect("pid do job"),
+    );
+    assert_eq!(client.exit_code(), Some(0), "o código da saída chega");
+    assert!(job.alive(), "o exit do nó Processo não varre");
+    let seq = client.seq();
+    client.send(Request::Kill { seq, id }, vec![]);
+    assert!(matches!(client.next(), Reply::Ok { .. }));
+    assert!(job.wait_dead(), "o job sobreviveu ao kill depois da saída");
+}
+
 #[test]
 fn killing_a_pty_whose_process_already_exited_signals_nobody() {
     let dir = Dir::new();

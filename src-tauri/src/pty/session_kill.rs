@@ -10,6 +10,10 @@
 //! o nó Terminal varre ([`super::PtyPool::set_sweep_on_exit`]): pelo EOF do
 //! PTY (`sweep_after_exit`, macOS) e por um vigia da saída do líder
 //! (`watch_leader_exit`, que é o que funciona no Linux).
+//! Com o daemon, a sessão do Orbit mora nele e a varredura é a do
+//! `daemon/host.rs`: `kill_tree` no kill, `reap` e o vigia `watch_leader_exit`
+//! de lá no `exit`. O ⌘Q mata essas sessões (com varredura) em vez de
+//! desligá-las — provisório até a D5 fatia 3, que as religa no boot.
 //! A aba da grade segue com o `killpg` do líder: job com `nohup` sobreviver a
 //! uma aba fechada é decisão de produto à parte.
 //!
@@ -39,7 +43,8 @@ pub(crate) fn session_of_leader(_leader_pid: u32) -> Option<u32> {
     None
 }
 
-/// Onde está o líder (filho direto do app) do ponto de vista do `wait`.
+/// Onde está o líder (filho direto de quem o abriu: o app, ou o daemon) do
+/// ponto de vista do `wait`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Leader {
     Running,
@@ -52,7 +57,8 @@ pub(crate) enum Leader {
     Gone,
 }
 
-/// Pergunta sem colher (`WNOWAIT`): quem colhe continua sendo o `child.kill`.
+/// Pergunta sem colher (`WNOWAIT`): quem colhe continua sendo o `child.kill`
+/// no app, e o `kill_tree`/`reap` do `daemon/host.rs` no daemon.
 #[cfg(unix)]
 pub(crate) fn leader_state(leader_pid: u32) -> Leader {
     let Ok(pid) = libc::pid_t::try_from(leader_pid) else {
@@ -80,6 +86,31 @@ pub(crate) fn leader_state(leader_pid: u32) -> Leader {
 #[cfg(not(unix))]
 pub(crate) fn leader_state(_leader_pid: u32) -> Leader {
     Leader::Gone
+}
+
+/// O código de saída do líder que saiu e segue zumbi, lido sem colher
+/// (`WNOWAIT`). Morto por sinal vale 1, como no `ExitStatus` do portable-pty.
+/// `None` enquanto ele vive, ou se já não é filho nosso.
+#[cfg(unix)]
+pub(crate) fn unreaped_exit_code(leader_pid: u32) -> Option<i32> {
+    let pid = libc::pid_t::try_from(leader_pid).ok().filter(|p| *p > 1)?;
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 || unsafe { info.si_pid() } != pid {
+        return None;
+    }
+    Some(if info.si_code == libc::CLD_EXITED {
+        unsafe { info.si_status() }
+    } else {
+        1
+    })
 }
 
 /// Bloqueia até o líder sair, sem colher (`WNOWAIT`). `true` quando saiu;

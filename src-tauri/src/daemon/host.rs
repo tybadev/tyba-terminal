@@ -68,7 +68,9 @@ struct Pty {
     sweep: Sweep,
     /// A sessão POSIX que o líder abriu, quando o `sweep` pede varredura.
     /// Enquanto o líder não é colhido (`ChildSlot::reaped`), o número dele —
-    /// que é o SID — não volta para processo nenhum.
+    /// que é o SID — não volta para processo nenhum. Por isso, com `sid`, a
+    /// saída natural NÃO colhe: o líder segue zumbi até o kill, que ainda
+    /// varre a sessão (como o app faz sem daemon).
     sid: Option<u32>,
 }
 
@@ -434,7 +436,11 @@ fn kill_tree(pty: &Pty) {
     if let Some(pid) = pty.pid {
         let _ = crate::pty::kill_process_group(pid);
     }
+    // Colhe aqui, já com o grupo morto: o `reap` não colhe o líder de sessão
+    // com `sid` que saiu sozinho, então ninguém mais faria o `wait`.
     let _ = slot.child.kill();
+    let _ = slot.child.wait();
+    slot.reaped = true;
 }
 
 /// Varre a sessão `sid` se o líder já saiu e segue sem colher. Quem chama
@@ -571,19 +577,31 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
 /// Colhe o filho sem segurar o lock enquanto espera: `kill` continua podendo
 /// entrar (um processo que fechou o terminal e seguiu vivo). A colheita e o
 /// `reaped` acontecem juntos, sob o lock.
+///
+/// Sessão com `sid` (nó do Orbit): lê o código sem colher e deixa o líder
+/// zumbi, para o kill de depois (■/Fechar) ainda varrer o SID — que, sem a
+/// colheita, não volta para processo nenhum. Quem colhe é o `kill_tree`.
 fn reap(pty: &Pty) -> Option<i32> {
     loop {
         {
             let mut slot = pty.child.lock();
-            // Nó Terminal: varre ANTES de colher, enquanto o SID é dele.
-            let exited = match (pty.pid, pty.exit_sweep()) {
-                (Some(pid), Some(sid)) => sweep_if_exited(pid, sid),
-                _ => true,
+            let leader = match (pty.pid, pty.sid) {
+                (Some(pid), Some(sid)) if !slot.reaped => Some((pid, sid)),
+                _ => None,
             };
-            let status = if exited {
-                slot.child.try_wait()
-            } else {
-                Ok(None)
+            let status = match leader.map(|(pid, sid)| (pid, sid, session_kill::leader_state(pid)))
+            {
+                Some((_, _, Leader::Running)) => Ok(None),
+                Some((pid, sid, Leader::ExitedUnreaped)) => {
+                    // Nó Terminal: varre já no `exit`.
+                    if pty.exit_sweep().is_some() {
+                        session_kill::kill_session(sid);
+                    }
+                    return session_kill::unreaped_exit_code(pid);
+                }
+                // Sem sessão a varrer, já colhido pelo `kill_tree` (o status
+                // fica guardado) ou o líder não é mais filho: colhe/lê aqui.
+                Some((_, _, Leader::Gone)) | None => slot.child.try_wait(),
             };
             match status {
                 Ok(Some(status)) => {

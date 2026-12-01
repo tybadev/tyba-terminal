@@ -11190,7 +11190,9 @@ fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPro
                 .is_some_and(|runs| runs.is_process_session(&id.to_string())),
         };
         if quit::is_busy(&snapshot) {
-            remote.push(state.pty_pool.is_remote(id));
+            // Sessão do Orbit no daemon conta como encerrada: o ⌘Q a mata
+            // (provisório até a D5 fatia 3, ver `PtyPool::survives_quit`).
+            remote.push(state.pty_pool.survives_quit(id));
         }
     }
     let (kept, killed) = quit::split(&remote, daemon::client::enabled());
@@ -12073,7 +12075,9 @@ pub fn run() {
                 }
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     // D4: com a chave, o que mora no daemon só desliga — o
-                    // processo segue lá e o próximo boot o religa.
+                    // processo segue lá e o próximo boot o religa. A sessão
+                    // do Orbit não: fica para o `kill_all` (provisório até a
+                    // D5 fatia 3, ver `PtyPool::survives_quit`).
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if daemon::client::enabled() {
                         state
