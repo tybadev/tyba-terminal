@@ -504,12 +504,27 @@ struct PtyHandle {
 /// O ⌘Q com o daemon (D4) e a thread emissora: com `detached` ligado ela sai
 /// sem fechar o bloco em voo e sem `on_exit` — o processo segue vivo no
 /// daemon, e quem volta é o próximo boot. `done` desconecta quando a thread
-/// emissora acaba.
+/// emissora acaba. Com `stop` ligado ela não processa mais nada, e
+/// `progress` diz até onde foi.
 #[derive(Default)]
 struct DetachLink {
     detached: Arc<std::sync::atomic::AtomicBool>,
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     done: Option<std::sync::mpsc::Receiver<()>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    progress: Arc<Mutex<Progress>>,
+}
+
+/// O que a thread emissora já processou, sob o lock que ela segura em cada
+/// pedaço: quem pega o lock lê uma posição em que tela, captura e tap
+/// pararam juntos — o `processed` do `Detach` no ⌘Q.
+#[derive(Default)]
+struct Progress {
+    /// Bytes da saída (desde o primeiro do anel) que a thread já processou.
+    bytes: u64,
+    /// O tap mora aqui, e não na thread leitora: o que ele gravou é o que a
+    /// tela e a captura processaram, nem mais nem menos.
+    tap: Option<OutputTap>,
 }
 
 /// O que o `attach` de um PTY religado (D4) põe na frente da saída: os
@@ -848,9 +863,9 @@ pub struct LoginPipe {
 }
 
 /// Quem lê o fluxo do pane além da tela: o `log.txt` do processo do Orbit.
-/// Roda na thread leitora, com os bytes do pane (já sem o protocolo do tmux),
-/// e é solto antes do `on_exit` — o que ele grava está no disco quando a
-/// sessão avisa que saiu.
+/// Roda na thread emissora, junto com a tela, com os bytes do pane (já sem o
+/// protocolo do tmux), e é solto antes do `on_exit` — o que ele grava está
+/// no disco quando a sessão avisa que saiu.
 pub type OutputTap = Box<dyn Tap>;
 
 /// O que o tap recebe. Um `FnMut(&[u8])` é um tap que só ouve a saída nova.
@@ -1614,9 +1629,11 @@ impl PtyPool {
     }
 
     /// ⌘Q com o daemon (D4): as sessões que moram nele saem do pool SEM
-    /// morrer. Cada uma pede `Detach`, a thread emissora processa o que já
-    /// tinha chegado e acaba sem `on_exit` (espera até `wait` no total). O
-    /// resto do pool fica para o `kill_all` de sempre.
+    /// morrer. A saída de cada uma é cortada, a thread emissora processa o
+    /// que já tinha chegado e acaba sem `on_exit` (espera até `wait` no
+    /// total, e até outro `wait` pelo pedaço em curso), e o `Detach` diz ao
+    /// daemon até onde ela processou. O resto do pool fica para o
+    /// `kill_all` de sempre.
     ///
     /// As do Orbit (agente, Terminal, Processo) também: o run delas fica
     /// aberto e o boot as religa ao nó (D5, [`crate::orbit::run::Runs::restore`]).
@@ -1650,6 +1667,8 @@ impl PtyPool {
                 Some(handle)
             })
             .collect();
+        // Primeiro o corte: a saída para de chegar e a thread emissora acaba
+        // ao processar o que já tinha chegado.
         for handle in &remote {
             handle
                 .detach
@@ -1657,15 +1676,46 @@ impl PtyPool {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             let master: &dyn MasterPty = &*handle.master;
             if let Some(master) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() {
-                if let Err(e) = master.detach() {
-                    eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
-                }
+                master.cut();
             }
         }
         let deadline = Instant::now() + wait;
         for handle in &remote {
             if let Some(done) = &handle.detach.done {
                 let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+        // Decisão do dono (2026-12-02): o daemon conta como visto só o que o
+        // app processou. A thread emissora que não acabou no prazo para no
+        // fim do pedaço em curso; o resto da fila volta como não visto no
+        // boot (o bloco fecha, o `log.txt` sai inteiro). Pedaço preso além
+        // de outro `wait`: sem `processed`, tudo o que entrou na fila conta
+        // como visto (como na queda do app) — nunca repete bloco nem aviso.
+        let late = deadline + wait;
+        for handle in &remote {
+            let master: &dyn MasterPty = &*handle.master;
+            let Some(master) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() else {
+                continue;
+            };
+            handle
+                .detach
+                .stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let processed = handle
+                .detach
+                .progress
+                .try_lock_until(late)
+                .and_then(|mut progress| {
+                    if let Some(mut t) = progress.tap.take() {
+                        t.end(TapEnd::Detach);
+                    }
+                    // Em modo de controle do tmux a thread conta bytes do
+                    // pane, não do PTY: sem posição.
+                    let start = master.start().filter(|_| handle.control.is_none())?;
+                    Some(start + progress.bytes)
+                });
+            if let Err(e) = master.detach(processed) {
+                eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
             }
         }
     }
@@ -2055,9 +2105,12 @@ impl PtyPool {
         let detach = DetachLink {
             detached: Arc::default(),
             done: Some(emitter_done),
+            stop: Arc::default(),
+            progress: Arc::new(Mutex::new(Progress { bytes: 0, tap })),
         };
         let detached = Arc::clone(&detach.detached);
-        let tap_detached = Arc::clone(&detach.detached);
+        let stop = Arc::clone(&detach.stop);
+        let progress = Arc::clone(&detach.progress);
         if let Some(sid) = exit_sweep {
             watch_leader_exit(session_id, sid, leader_start, Arc::clone(&reaped));
         }
@@ -2106,7 +2159,6 @@ impl PtyPool {
                 let mut buf = [0u8; READ_BUF_SIZE];
                 let mut hold_back = holdback::HoldBack::new();
                 let mut auth_watch = auth_watch;
-                let mut tap = tap;
                 let mut login = login;
                 let mut on_login = login
                     .as_mut()
@@ -2116,16 +2168,6 @@ impl PtyPool {
                 // O anel de um PTY religado (D4) é passado: o scanner de auth
                 // não o vê, ou avisaria de novo o que já passou.
                 let mut replay_left = replay.map_or(0, |cut| cut.ring);
-                // O tap (o `log.txt` do nó, D5) não grava de novo o que o app
-                // de antes já tinha entregado a ele: o visto vai ao `prime`
-                // (o anel começa numa linha, e a linha aberta no ⌘Q se
-                // refaz), e só o que veio com o app fechado é saída nova.
-                let mut tap_skip = replay.map_or(0, |cut| cut.seen.min(cut.ring));
-                // O que transbordou do anel com o app fechado não volta: o
-                // tap marca o buraco antes do resto.
-                if let Some(t) = tap.as_mut().filter(|_| replay.is_some_and(|cut| cut.lost)) {
-                    t.feed(TAP_LOST_LINE);
-                }
                 let mut decoded = Vec::new();
                 loop {
                     match reader.read(&mut buf) {
@@ -2221,16 +2263,6 @@ impl PtyPool {
                                     w.feed(&bytes[past..]);
                                 }
                             }
-                            let seen = tap_skip.min(bytes.len());
-                            tap_skip -= seen;
-                            if let Some(t) = tap.as_mut() {
-                                if seen > 0 {
-                                    t.prime(&bytes[..seen]);
-                                }
-                                if seen < bytes.len() {
-                                    t.feed(&bytes[seen..]);
-                                }
-                            }
                             if bytes.is_empty() {
                                 continue;
                             }
@@ -2252,16 +2284,6 @@ impl PtyPool {
                 if let Some(l) = login {
                     (l.on_finish)(l.watch.finish());
                 }
-                // Idem: o tap fecha (grava o resto) antes do `on_exit`. No ⌘Q
-                // com o daemon (`detached` ligado antes de a conexão cair) a
-                // linha aberta fica para o boot que religa.
-                if let Some(mut t) = tap {
-                    t.end(if tap_detached.load(std::sync::atomic::Ordering::SeqCst) {
-                        TapEnd::Detach
-                    } else {
-                        TapEnd::Exit
-                    });
-                }
                 drop(tx);
             })
             .map_err(|e| {
@@ -2279,6 +2301,13 @@ impl PtyPool {
                 // cartão não recomeçam no boot. O que veio com o app fechado
                 // fica com a hora de agora.
                 let seen_clock = replay.and_then(|cut| cut.started_at_ms);
+                // O que transbordou do anel com o app fechado não volta: o
+                // tap marca o buraco antes do resto.
+                if replay.is_some_and(|cut| cut.lost) {
+                    if let Some(t) = progress.lock().tap.as_mut() {
+                        t.feed(TAP_LOST_LINE);
+                    }
+                }
                 let mut replay = ReplayCursor::new(replay);
                 // O checkpoint espera o fim do que já foi visto: ver
                 // `settle_checkpoint`. Sem anel, não há o que retomar.
@@ -2321,6 +2350,12 @@ impl PtyPool {
                     };
                     match chunk {
                         Some(whole) => {
+                            // Um pedaço inteiro sob o lock: o ⌘Q lê o
+                            // `processed` entre dois pedaços, nunca no meio.
+                            let mut progress = progress.lock();
+                            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                break;
+                            }
                             // Religado (D4), o começo é o anel: o que já foi
                             // visto refaz tela e captura sem gravar; nada do
                             // anel responde ao programa, alimenta o palpite
@@ -2335,6 +2370,19 @@ impl PtyPool {
                             };
                             for (i, (mode, chunk)) in pieces.into_iter().enumerate() {
                                 let live = mode == Mode::Live;
+                                // O tap (o `log.txt` do nó, D5) não grava de
+                                // novo o que o app de antes já tinha entregado
+                                // a ele: o visto vai ao `prime` (o anel começa
+                                // numa linha, e a linha aberta no ⌘Q se
+                                // refaz), e só o resto é saída nova.
+                                if let Some(t) = progress.tap.as_mut().filter(|_| !chunk.is_empty())
+                                {
+                                    if mode == Mode::Seen {
+                                        t.prime(chunk);
+                                    } else {
+                                        t.feed(chunk);
+                                    }
+                                }
                                 // O que já foi visto acabou antes deste pedaço.
                                 if mode != Mode::Seen {
                                     if let Some(at) = unsettled.take() {
@@ -2436,6 +2484,7 @@ impl PtyPool {
                                     last_checkpoint = Instant::now();
                                 }
                             }
+                            progress.bytes += whole.len() as u64;
                         }
                         None => {
                             let snapshot = {
@@ -2451,10 +2500,21 @@ impl PtyPool {
                         }
                     }
                 }
+                let detached = detached.load(std::sync::atomic::Ordering::SeqCst);
+                // O tap fecha (grava o resto) antes do `on_exit`. No ⌘Q com o
+                // daemon a linha aberta fica para o boot que religa. Se o ⌘Q
+                // já o fechou no prazo ([`PtyPool::detach_daemon`]), nada aqui.
+                if let Some(mut t) = progress.lock().tap.take() {
+                    t.end(if detached {
+                        TapEnd::Detach
+                    } else {
+                        TapEnd::Exit
+                    });
+                }
                 // ⌘Q com o daemon (D4): o processo segue vivo lá. Nada de
                 // fechar o bloco em voo (o checkpoint fica para o próximo
                 // boot) nem de dar a sessão por encerrada.
-                if detached.load(std::sync::atomic::Ordering::SeqCst) {
+                if detached {
                     return;
                 }
                 // O PTY morreu. Se havia comando em voo, o `133;D` nunca vai

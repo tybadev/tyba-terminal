@@ -276,8 +276,8 @@ impl Server {
                 Ok(()) => return None,
                 Err(message) => Frame::new(Reply::Error { seq, message }),
             },
-            Request::Detach { seq, id } => {
-                self.host.detach(id, conn);
+            Request::Detach { seq, id, processed } => {
+                self.host.detach(id, conn, processed);
                 Frame::new(Reply::Ok { seq })
             }
             Request::Query { seq, id } => Frame::new(match self.host.query(id) {
