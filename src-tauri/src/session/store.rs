@@ -1530,6 +1530,8 @@ pub struct Store {
     conn: Mutex<Connection>,
     /// Ver [`Store::degraded`].
     degraded: Option<String>,
+    /// O arquivo do banco, quando ele é do disco (`None` no de memória).
+    path: Option<PathBuf>,
 }
 
 /// Um `.tyba/config.toml` aprovado pelo dono (ver [`Store::approved_configs`]).
@@ -1565,7 +1567,10 @@ impl Store {
         conn.pragma_update(None, "wal_autocheckpoint", 512)?;
 
         let span = crate::boot::Span::start("store.init");
-        let store = Self::init(conn);
+        let store = Self::init(conn).map(|store| Self {
+            path: Some(path.to_path_buf()),
+            ..store
+        });
         span.end();
         store
     }
@@ -1584,6 +1589,7 @@ impl Store {
         let skipped = migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            path: None,
             degraded: (!skipped.is_empty()).then(|| {
                 format!(
                     "a migração do banco de sessões não aplicou {} passo(s): {}",
@@ -1604,6 +1610,69 @@ impl Store {
     /// mensagem em falha de boot (`app://boot-failed` + `bootFailure`).
     pub fn degraded(&self) -> Option<&str> {
         self.degraded.as_deref()
+    }
+
+    /// O banco é o arquivo do disco, não o de memória que o `open_store`
+    /// usa quando o do disco não abre.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub fn is_on_disk(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// Onde ficam as sessões cuja gravação falhou ([`Store::note_unsaved`]):
+    /// um arquivo ao lado do banco, porque o banco é justamente o que falhou.
+    fn unsaved_marker(&self) -> Option<PathBuf> {
+        Some(self.path.as_ref()?.with_file_name("daemon-unsaved"))
+    }
+
+    /// A sessão `id` não foi gravada (D6): o boot não a dá por órfã no
+    /// daemon só porque o banco não a conhece. Só o id, nada da sessão.
+    pub fn note_unsaved(&self, id: SessionId) {
+        use std::io::Write;
+        let Some(marker) = self.unsaved_marker() else {
+            return;
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&marker);
+        if let Ok(mut file) = file {
+            let _ = writeln!(file, "{id}");
+        }
+    }
+
+    /// As sessões que alguma execução não conseguiu gravar. `None`: há
+    /// marca e ela não dá para ler — nada é confiável.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub fn unsaved(&self) -> Option<std::collections::HashSet<SessionId>> {
+        let Some(marker) = self.unsaved_marker() else {
+            return Some(Default::default());
+        };
+        match std::fs::read_to_string(&marker) {
+            Ok(text) => Some(text.lines().filter_map(|l| l.trim().parse().ok()).collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Default::default()),
+            Err(_) => None,
+        }
+    }
+
+    /// Esquece da marca as sessões que não estão mais em `keep` (o daemon
+    /// não as tem): a lista não cresce para sempre.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub fn keep_unsaved(&self, keep: &std::collections::HashSet<SessionId>) {
+        let (Some(marker), Some(now)) = (self.unsaved_marker(), self.unsaved()) else {
+            return;
+        };
+        let left: Vec<String> = now
+            .iter()
+            .filter(|id| keep.contains(id))
+            .map(SessionId::to_string)
+            .collect();
+        if left.is_empty() {
+            let _ = std::fs::remove_file(&marker);
+        } else if left.len() != now.len() {
+            let _ = std::fs::write(&marker, left.join("\n") + "\n");
+        }
     }
 
     /// Devolve o WAL ao tamanho do que ele realmente precisa.
@@ -4592,6 +4661,33 @@ impl RawHostGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D6 (gate da fatia 2): o banco de memória não conta como lido, e a
+    /// sessão que não foi gravada fica marcada fora do banco até o daemon
+    /// não a ter mais.
+    #[test]
+    fn the_unsaved_marker_lives_beside_the_disk_database() {
+        assert!(!Store::open_in_memory().unwrap().is_on_disk());
+        let memory = Store::open_in_memory().unwrap();
+        memory.note_unsaved(uuid::Uuid::new_v4());
+        assert_eq!(memory.unsaved(), Some(Default::default()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("tyba.db")).unwrap();
+        assert!(store.is_on_disk());
+        assert_eq!(store.unsaved(), Some(Default::default()));
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        store.note_unsaved(a);
+        store.note_unsaved(b);
+        assert_eq!(
+            store.unsaved(),
+            Some(std::collections::HashSet::from([a, b]))
+        );
+        store.keep_unsaved(&std::collections::HashSet::from([b]));
+        assert_eq!(store.unsaved(), Some(std::collections::HashSet::from([b])));
+        store.keep_unsaved(&Default::default());
+        assert!(!dir.path().join("daemon-unsaved").exists());
+    }
 
     fn sample(title: &str) -> Session {
         Session {

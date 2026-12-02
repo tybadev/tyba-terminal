@@ -1192,7 +1192,11 @@ impl SessionManager {
         if s.owner == SessionOwner::Orbit {
             return;
         }
-        let _ = self.store.upsert_session(s);
+        // Sessão que não foi gravada não pode ser dada por órfã no daemon
+        // pelo próximo boot (D6): a marca fica fora do banco que falhou.
+        if self.store.upsert_session(s).is_err() {
+            self.store.note_unsaved(s.id);
+        }
     }
 
     pub fn list(&self) -> Vec<Session> {
