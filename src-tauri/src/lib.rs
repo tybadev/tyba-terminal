@@ -1943,6 +1943,11 @@ struct BootPtys {
     /// do daemon (D6) — senão a entrada fica para sempre e o daemon nunca
     /// sai sozinho. A ligada a outro app é da outra instância.
     grid_gone: Vec<SessionId>,
+    /// PTYs da grade (sem varredura) que o banco não conhece e que nenhum
+    /// app segura: de um app que caiu antes de gravar a sessão, ou de uma
+    /// aba fechada cujo kill não chegou ao daemon (D6). Ninguém os religa e,
+    /// vivos, segurariam o daemon para sempre.
+    grid_orphans: Vec<SessionId>,
 }
 
 /// Separa a lista do daemon (v6). A ligada a outro app é de outra instância
@@ -1970,6 +1975,8 @@ fn sort_boot_ptys(
             }
         } else if info.sweep != daemon::protocol::Sweep::Never {
             out.orbit.insert(info.id.to_string(), info.attached);
+        } else if !info.attached {
+            out.grid_orphans.push(info.id);
         }
     }
     out
@@ -1983,6 +1990,22 @@ fn forget_gone_tabs(pty_pool: &pty::PtyPool, gone: &[SessionId]) {
     for id in gone {
         if let Err(e) = pty_pool.kill_unclaimed(*id) {
             eprintln!("tyba: aba {id} que saiu não saiu do daemon ({e})");
+        }
+    }
+}
+
+/// D6: mata pelo daemon os PTYs da grade sem dono ([`BootPtys::grid_orphans`]).
+/// Só com o banco lido (sem ele, toda aba viva pareceria órfã) e sem outra
+/// instância do TYBA rodando: a sessão que ela acabou de abrir pode ainda
+/// não estar no banco que este boot leu.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kill_orphan_ptys(pty_pool: &pty::PtyPool, orphans: &[SessionId], sessions_read: bool) {
+    if orphans.is_empty() || !sessions_read || daemon::previous::another_instance() {
+        return;
+    }
+    for id in orphans {
+        if let Err(e) = pty_pool.kill_unclaimed(*id) {
+            eprintln!("tyba: PTY {id} sem dono não morreu no daemon ({e})");
         }
     }
 }
@@ -10984,12 +11007,16 @@ fn run_boot(
     span.end();
 
     let span = boot::Span::start("sessions.restore");
-    let _ = sessions.restore();
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unused_variables)
+    )]
+    let sessions_read = sessions.restore().is_ok();
     span.end();
 
     // D4: o que seguiu vivo no daemon com o app fechado, das sessões que o
-    // banco conhece. D5: o do Orbit (nunca no banco) vai ao run. O que o
-    // daemon segura sem sessão aqui nem marca do Orbit fica para o D6.
+    // banco conhece. D5: o do Orbit (nunca no banco) vai ao run. D6: o da
+    // grade sem sessão aqui nem ninguém ligado morre ([`kill_orphan_ptys`]).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let listed = pty_pool.daemon_list();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -10998,11 +11025,14 @@ fn run_boot(
         grid_alive: alive_ids,
         orbit: orbit_alive,
         grid_gone,
+        grid_orphans,
     } = sort_boot_ptys(listed.clone().unwrap_or_default(), |id| {
         sessions.get(id).is_some()
     });
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     forget_gone_tabs(&pty_pool, &grid_gone);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    kill_orphan_ptys(&pty_pool, &grid_orphans, sessions_read);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let alive_ids = std::collections::HashSet::new();
     // D6: o que segue vivo num daemon de versão anterior (o app foi
@@ -12716,8 +12746,8 @@ mod tests {
     /// v6 + D5: o boot separa o que o daemon tem. Aba da grade ligada a outro
     /// app (outra instância no mesmo daemon e banco) não religa, mas também
     /// não conta como morta; a que saiu é aba morta, como antes. A do Orbit
-    /// vai ao run com a marca, viva ou não; o que não é de ninguém aqui (sem
-    /// sessão, sem varredura) fica.
+    /// vai ao run com a marca, viva ou não; o da grade que não é de ninguém
+    /// aqui (sem sessão, sem varredura, sem app ligado) é órfão (D6).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_boot_sorts_the_daemon_ptys_and_skips_another_instances() {
@@ -12737,6 +12767,11 @@ mod tests {
         let orbit_free = info(Sweep::OnKill, false);
         let orbit_other = info(Sweep::OnKillAndExit, true);
         let stranger = info(Sweep::Never, false);
+        let stranger_held = info(Sweep::Never, true);
+        let stranger_gone = PtyInfo {
+            exited: Some(None),
+            ..info(Sweep::Never, false)
+        };
         let grid_gone = PtyInfo {
             exited: Some(Some(0)),
             ..info(Sweep::Never, false)
@@ -12761,7 +12796,9 @@ mod tests {
                 grid_other.clone(),
                 orbit_free.clone(),
                 orbit_other.clone(),
-                stranger,
+                stranger.clone(),
+                stranger_held,
+                stranger_gone.clone(),
                 grid_gone.clone(),
                 grid_gone_other,
                 orbit_gone.clone(),
@@ -12784,6 +12821,14 @@ mod tests {
         );
         // A aba que saiu sai da tabela do daemon (D6); a de outro app, não.
         assert_eq!(sorted.grid_gone, vec![grid_gone.id]);
+        // Sem sessão e sem app ligado, vivo ou não: órfão. O ligado a outro
+        // app é da outra instância (a sessão dela pode não estar no banco
+        // que este boot leu).
+        let mut orphans = sorted.grid_orphans.clone();
+        orphans.sort();
+        let mut want = vec![stranger.id, stranger_gone.id];
+        want.sort();
+        assert_eq!(orphans, want);
     }
 
     /// Nó Terminal (sessão efêmera): o histórico dele responde, o mais

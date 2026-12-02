@@ -272,15 +272,15 @@ fn signal_term(pid: u32) {
     }
 }
 
-/// Outro app deste MESMO executável (o mesmo perfil e bundle) rodando além
-/// deste: processo do mesmo usuário cujo executável é o nosso e cujo
-/// primeiro argumento não é um modo (`_daemon`, `_hook`, `_cli`…). Processo
-/// que não dá para ler (de outro usuário) não fala com o nosso daemon.
-fn another_instance() -> bool {
-    let Some(me) = std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-    else {
+/// Outro app TYBA rodando além deste: processo do mesmo usuário cujo
+/// executável tem o nosso nome e cujo primeiro argumento não é um modo
+/// (`_daemon`, `_hook`, `_cli`…). Pelo nome e não pelo caminho (D6): a
+/// mesma pasta de sockets serve o `.app` de um worktree, a AppImage montada
+/// em outro lugar, o build de teste — todos do mesmo perfil. Na dúvida é
+/// "há outro" (nada é oferecido nem morre). Processo que não dá para ler
+/// (de outro usuário) não fala com o nosso daemon.
+pub(crate) fn another_instance() -> bool {
+    let Some(me) = std::env::current_exe().ok() else {
         // Sem saber quem somos, não dá para dizer que não há outro.
         return true;
     };
@@ -289,10 +289,14 @@ fn another_instance() -> bool {
         .into_iter()
         .filter(|row| row.pid != own)
         .filter_map(|row| crate::agent::process_probe::exe_and_first_arg(row.pid))
-        .any(|(exe, first)| {
-            let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-            exe == me && !first.is_some_and(|a| a.starts_with('_'))
-        })
+        .any(|(exe, first)| same_app(&me, &exe, first.as_deref()))
+}
+
+/// `exe` rodando com `first` é um app como o `me` (ver [`another_instance`]).
+fn same_app(me: &Path, exe: &Path, first: Option<&str>) -> bool {
+    me.file_name().is_some()
+        && exe.file_name() == me.file_name()
+        && !first.is_some_and(|a| a.starts_with('_'))
 }
 
 /// O que o boot achou nos daemons de versão anterior (D6): o aviso da volta,
@@ -366,6 +370,24 @@ pub fn prompt(alive: usize) -> Option<String> {
             "{n} sessões (terminais ou agentes) seguem rodando numa versão anterior do TYBA \
              e não voltam nesta. Encerrar agora?"
         )),
+    }
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::same_app;
+    use std::path::Path;
+
+    /// D6 fatia 2: outra instância em outro caminho (o `.app` de um worktree,
+    /// uma AppImage) também conta; os modos do mesmo binário, não.
+    #[test]
+    fn another_instance_is_told_by_name_not_by_path() {
+        let me = Path::new("/Applications/Tyba.app/Contents/MacOS/tyba");
+        let elsewhere = Path::new("/tmp/wt/target/release/bundle/Tyba.app/Contents/MacOS/tyba");
+        assert!(same_app(me, elsewhere, None));
+        assert!(same_app(me, elsewhere, Some("--flag")));
+        assert!(!same_app(me, elsewhere, Some("_daemon")));
+        assert!(!same_app(me, Path::new("/usr/bin/zsh"), None));
     }
 }
 
