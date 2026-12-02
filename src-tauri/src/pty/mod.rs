@@ -1667,6 +1667,18 @@ impl PtyPool {
                 Some(handle)
             })
             .collect();
+        // Só há `processed` com a posição do anel (o daemon de antes não a
+        // dá) e no modo cru (no do tmux a thread conta bytes do pane, não do
+        // PTY). Sem ela, o `Detach` vai na hora, como antes: cortar no cliente
+        // só jogaria fora saída que o daemon contaria como vista.
+        fn precise(handle: &PtyHandle) -> Option<(&crate::daemon::client::DaemonMaster, u64)> {
+            let master: &dyn MasterPty = &*handle.master;
+            let master = master.downcast_ref::<crate::daemon::client::DaemonMaster>()?;
+            master
+                .start()
+                .filter(|_| handle.control.is_none())
+                .map(|start| (master, start))
+        }
         // Primeiro o corte: a saída para de chegar e a thread emissora acaba
         // ao processar o que já tinha chegado.
         for handle in &remote {
@@ -1674,9 +1686,15 @@ impl PtyPool {
                 .detach
                 .detached
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some((master, _)) = precise(handle) {
+                master.cut();
+                continue;
+            }
             let master: &dyn MasterPty = &*handle.master;
             if let Some(master) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() {
-                master.cut();
+                if let Err(e) = master.detach(None) {
+                    eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
+                }
             }
         }
         let deadline = Instant::now() + wait;
@@ -1689,12 +1707,12 @@ impl PtyPool {
         // app processou. A thread emissora que não acabou no prazo para no
         // fim do pedaço em curso; o resto da fila volta como não visto no
         // boot (o bloco fecha, o `log.txt` sai inteiro). Pedaço preso além
-        // de outro `wait`: sem `processed`, tudo o que entrou na fila conta
-        // como visto (como na queda do app) — nunca repete bloco nem aviso.
+        // de outro `wait`: sem `processed`, conta como visto o que o daemon
+        // mandou até o `Detach` — o que chegou depois do corte se perde,
+        // mas nunca repete bloco nem aviso.
         let late = deadline + wait;
         for handle in &remote {
-            let master: &dyn MasterPty = &*handle.master;
-            let Some(master) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() else {
+            let Some((master, start)) = precise(handle) else {
                 continue;
             };
             handle
@@ -1705,14 +1723,11 @@ impl PtyPool {
                 .detach
                 .progress
                 .try_lock_until(late)
-                .and_then(|mut progress| {
+                .map(|mut progress| {
                     if let Some(mut t) = progress.tap.take() {
                         t.end(TapEnd::Detach);
                     }
-                    // Em modo de controle do tmux a thread conta bytes do
-                    // pane, não do PTY: sem posição.
-                    let start = master.start().filter(|_| handle.control.is_none())?;
-                    Some(start + progress.bytes)
+                    start + progress.bytes
                 });
             if let Err(e) = master.detach(processed) {
                 eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
@@ -6800,10 +6815,15 @@ mod daemon_pool_tests {
         wait_file(&done);
         std::thread::sleep(Duration::from_millis(300));
 
-        // O ⌘Q espera 300 ms; o app só destrava depois do prazo.
-        let wait = Duration::from_millis(300);
+        // O app só destrava depois do prazo do ⌘Q: quando ele pede a parada
+        // (`stop`), por sinal e não por tempo. Daí até o fim do pedaço em
+        // curso há outro `wait` inteiro de folga.
+        let stop = Arc::clone(&pool.ptys.lock()[&id].detach.stop);
+        let wait = Duration::from_millis(500);
         let release = std::thread::spawn(move || {
-            std::thread::sleep(wait + wait / 2);
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let _ = open.send(());
         });
         pool.detach_daemon(wait);
