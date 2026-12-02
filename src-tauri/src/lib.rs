@@ -1951,8 +1951,9 @@ struct BootPtys {
 }
 
 /// Separa a lista do daemon (v6). A ligada a outro app é de outra instância
-/// viva (TYBA Dev de uso e build de teste no mesmo daemon e banco): o boot
-/// não a religa (roubaria a tela e o `hook.sock`) nem a mata.
+/// viva (TYBA Dev de uso e build de teste da mesma versão do app, no mesmo
+/// daemon e banco): o boot não a religa (roubaria a tela e o `hook.sock`)
+/// nem a mata.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sort_boot_ptys(
     listed: Vec<daemon::protocol::PtyInfo>,
@@ -1980,6 +1981,53 @@ fn sort_boot_ptys(
         }
     }
     out
+}
+
+/// As abas da grade que o boot não dá por mortas (não reabre, não esquece,
+/// não drena o checkpoint).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Default, PartialEq)]
+struct BootKeep {
+    /// Vivas num daemon de versão anterior que o dono pode encerrar: ficam
+    /// marcadas "rodando numa versão anterior" (D6).
+    previous_tabs: std::collections::HashSet<SessionId>,
+    /// Não reabrem nem saem do banco: as vivas neste daemon
+    /// ([`BootPtys::grid_alive`]), as da versão anterior e as `held` de outro
+    /// daemon (ligadas a outro app, ou de uma versão mais nova). Reabrir a
+    /// `held` esquecia a sessão, e o app dono a mataria depois como órfã.
+    kept_tabs: std::collections::HashSet<SessionId>,
+    /// O checkpoint destas fica: é de quem segue com a sessão (este app, ao
+    /// religar, ou o outro app que a segura).
+    spared_checkpoints: std::collections::HashSet<SessionId>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn boot_keep(
+    grid_alive: &std::collections::HashSet<SessionId>,
+    previous: &[daemon::previous::Previous],
+    known: impl Fn(SessionId) -> bool,
+) -> BootKeep {
+    let previous_tabs: std::collections::HashSet<SessionId> = previous
+        .iter()
+        .flat_map(|p| p.alive.iter().copied())
+        .filter(|id| known(*id))
+        .collect();
+    let held: std::collections::HashSet<SessionId> = previous
+        .iter()
+        .flat_map(|p| p.held.iter().copied())
+        .filter(|id| known(*id))
+        .collect();
+    let kept_tabs = grid_alive
+        .iter()
+        .chain(&previous_tabs)
+        .chain(&held)
+        .copied()
+        .collect();
+    BootKeep {
+        previous_tabs,
+        kept_tabs,
+        spared_checkpoints: grid_alive.union(&held).copied().collect(),
+    }
 }
 
 /// D6: tira da tabela do daemon as abas da grade que saíram e que o boot
@@ -11125,17 +11173,16 @@ fn run_boot(
     // D6: a aba da grade cuja sessão ficou no daemon antigo não reabre como
     // shell novo: fica marcada "rodando numa versão anterior", com o
     // Encerrar dela ([`end_previous_session`]).
+    // D7 (c): a `held` de outro daemon (ligada a outro app, de versão mais
+    // nova) também não é aba morta.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let previous_tabs: std::collections::HashSet<SessionId> = previous
-        .iter()
-        .flat_map(|p| p.alive.iter().copied())
-        .filter(|id| sessions.get(*id).is_some())
-        .collect();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let kept_tabs: std::collections::HashSet<SessionId> =
-        alive_ids.union(&previous_tabs).copied().collect();
+    let BootKeep {
+        previous_tabs,
+        kept_tabs,
+        spared_checkpoints,
+    } = boot_keep(&alive_ids, &previous, |id| sessions.get(id).is_some());
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let kept_tabs = alive_ids.clone();
+    let (kept_tabs, spared_checkpoints) = (alive_ids.clone(), alive_ids.clone());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(left) = app.try_state::<daemon::previous::Left>() {
         left.set(previous.clone(), previous_tabs);
@@ -11161,10 +11208,14 @@ fn run_boot(
     // Checkpoint órfão = o app morreu com um comando rodando. Vira bloco sem
     // exit code, que é exatamente o "não terminou".
     // O de uma sessão viva no daemon (D4) fica: ele dá a hora do bloco que o
-    // replay refaz, e quem decide o destino dele é o `reattach_alive`.
+    // replay refaz, e quem decide o destino dele é o `reattach_alive`. O da
+    // que segue noutro daemon com outro app (D7 (c)) é daquele app.
     let span = boot::Span::start("checkpoints.drain");
-    let _ =
-        store.drain_checkpoints_where(|id| !alive_ids.iter().any(|alive| alive.to_string() == id));
+    let _ = store.drain_checkpoints_where(|id| {
+        !spared_checkpoints
+            .iter()
+            .any(|alive| alive.to_string() == id)
+    });
     span.end();
 
     // Uma vez por banco: o que versões antigas gravaram sem a redação de hoje.
@@ -12857,11 +12908,31 @@ mod tests {
         assert!(!ending.take(ended), "a marca vale uma vez");
     }
 
+    /// Gate do #499: a aba da grade viva noutro daemon que não é deste app
+    /// oferecer (`held`: ligada a outro app, ou de versão mais nova) não é
+    /// aba morta — não reabre (o que a esquecia do banco, e o app dono a
+    /// mataria depois como órfã) e o checkpoint dela fica.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_tab_held_by_another_daemon_is_not_treated_as_dead() {
+        let [here, offered, held, unknown] = std::array::from_fn(|_| uuid::Uuid::new_v4());
+        let grid_alive = std::collections::HashSet::from([here]);
+        let previous = [daemon::previous::Previous::for_test(
+            vec![offered],
+            vec![held, unknown],
+        )];
+        let keep = boot_keep(&grid_alive, &previous, |id| id != unknown);
+        assert_eq!(keep.previous_tabs, [offered].into());
+        assert_eq!(keep.kept_tabs, [here, offered, held].into());
+        assert_eq!(keep.spared_checkpoints, [here, held].into());
+    }
+
     /// v6 + D5: o boot separa o que o daemon tem. Aba da grade ligada a outro
-    /// app (outra instância no mesmo daemon e banco) não religa, mas também
-    /// não conta como morta; a que saiu é aba morta, como antes. A do Orbit
-    /// vai ao run com a marca, viva ou não; o da grade que não é de ninguém
-    /// aqui (sem sessão, sem varredura, sem app ligado) é órfão (D6).
+    /// app (outra instância da mesma versão, no mesmo daemon e banco) não
+    /// religa, mas também não conta como morta; a que saiu é aba morta, como
+    /// antes. A do Orbit vai ao run com a marca, viva ou não; o da grade que
+    /// não é de ninguém aqui (sem sessão, sem varredura, sem app ligado) é
+    /// órfão (D6).
     /// Gate da D6 fatia 2: o órfão só morre com o banco do disco, lido, da
     /// pasta padrão do perfil, sem outra instância, e nunca a sessão que
     /// alguma execução não conseguiu gravar.

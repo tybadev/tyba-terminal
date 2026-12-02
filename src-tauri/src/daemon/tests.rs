@@ -1401,15 +1401,17 @@ fn the_daemon_leaves_even_when_its_socket_name_was_removed() {
 // ============================== versão anterior (D6) ==============================
 
 /// O daemon de antes do D6 servia em `daemon.sock` (o `Dir::socket` destes
-/// testes); o app de agora usa o nome da versão e do build dele, ao lado.
+/// testes); o app de agora usa o nome da versão do protocolo e da dele, ao
+/// lado.
 fn current_socket(dir: &Dir) -> PathBuf {
-    build_socket(dir, super::BUILD_ID)
+    let own = super::previous::own_ident().1.unwrap();
+    app_socket(dir, &own)
 }
 
-/// O socket do build `build` na versão atual do protocolo (D7 (c)).
-fn build_socket(dir: &Dir, build: u64) -> PathBuf {
+/// O socket da versão `app` do TYBA no protocolo atual (D7 (c)).
+fn app_socket(dir: &Dir, app: &semver::Version) -> PathBuf {
     dir.0
-        .join(super::previous::socket_name(PROTOCOL_VERSION, build))
+        .join(super::previous::socket_name(PROTOCOL_VERSION, app))
 }
 
 fn alive_pid(pid: i32) -> bool {
@@ -1614,7 +1616,8 @@ fn a_newer_daemon_is_never_offered() {
     let dir = Dir::new();
     let live = Uuid::new_v4();
     let newer = PROTOCOL_VERSION + 1;
-    let socket = dir.0.join(super::previous::socket_name(newer, 0));
+    let own = super::previous::own_ident().1.unwrap();
+    let socket = dir.0.join(super::previous::socket_name(newer, &own));
     let killed = fake_daemon_at(&socket, newer, 0, vec![info(live, None)]);
     let found = super::previous::find_with(&current_socket(&dir), &|| false, &|_| {}, 0);
     assert_eq!(found.len(), 1);
@@ -1704,19 +1707,7 @@ fn ending_one_tab_tells_dead_from_could_not_kill() {
     }
 }
 
-// ============================== daemon por build (D7 (c)) ==============================
-
-fn listed(client: &mut Client) -> Vec<super::protocol::PtyInfo> {
-    let seq = client.seq();
-    client.send(Request::List { seq }, vec![]);
-    loop {
-        match client.next() {
-            Reply::Ptys { ptys, .. } => return ptys,
-            Reply::Output { .. } | Reply::Ok { .. } => {}
-            other => panic!("list: {other:?}"),
-        }
-    }
-}
+// ============================== daemon por versão do app (D7 (c)) ==============================
 
 fn sleeper(client: &mut Client) -> (Uuid, i32) {
     let id = Uuid::new_v4();
@@ -1732,67 +1723,103 @@ fn kill_group(pid: i32) {
     }
 }
 
-/// D7 (c): o app usa o daemon do próprio build. Outro build (outra
-/// atualização, outro build Dev) sobe o dele ao lado em vez de usar o que
-/// já serve, e um não vê os PTYs do outro.
-#[test]
-fn two_builds_do_not_share_a_daemon() {
-    let dir = Dir::new();
-    let (a, b) = (super::BUILD_ID, super::BUILD_ID + 1);
-    assert_ne!(build_socket(&dir, a), build_socket(&dir, b));
-    let _a = start_at(&build_socket(&dir, a));
-    assert!(
-        !hello_ok(&build_socket(&dir, b)),
-        "o daemon do build A não serve no nome do B"
-    );
-    let _b = start_at(&build_socket(&dir, b));
+/// O app abre o daemon do jeito de verdade ([`super::client::connect_or_start`]):
+/// conecta no que serve no nome dele ou sobe um ali. `started` conta as
+/// subidas — o `tyba _daemon` aqui é uma thread servindo naquele nome.
+fn app_boots(socket: &Path, started: &std::sync::atomic::AtomicUsize) -> Arc<DaemonClient> {
+    super::client::connect_or_start_with(socket, || {
+        started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let socket = socket.to_path_buf();
+        std::thread::spawn(move || super::serve_until_idle(&socket, Duration::from_millis(300)));
+        Ok(())
+    })
+    .expect("o app chegou a um daemon")
+}
 
-    let mut in_a = Client::connect(&build_socket(&dir, a));
-    let (id, pid) = sleeper(&mut in_a);
-    let mut in_b = Client::connect(&build_socket(&dir, b));
-    assert!(listed(&mut in_b).is_empty(), "o B viu o PTY do A");
-    assert!(listed(&mut in_a).iter().any(|p| p.id == id));
+fn ids(client: &DaemonClient) -> Vec<Uuid> {
+    client.list().unwrap().into_iter().map(|p| p.id).collect()
+}
+
+/// D7 (c): duas versões do app não dividem daemon. Com o daemon da versão
+/// anterior servindo (e um PTY nele), o app novo não o usa: sobe o dele, não
+/// vê o PTY de lá, e acha o de antes como "versão anterior".
+#[test]
+fn two_app_versions_do_not_share_a_daemon() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = Dir::new();
+    crate::session::create_private_dir(&dir.0).unwrap();
+    let (older, _) = super::previous::other_app_versions();
+    let (old_socket, new_socket) = (app_socket(&dir, &older), current_socket(&dir));
+    let started = AtomicUsize::new(0);
+
+    let old_app = app_boots(&old_socket, &started);
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    let mut raw = Client::connect(&old_socket);
+    let (id, pid) = sleeper(&mut raw);
+    drop(raw);
+
+    let new_app = app_boots(&new_socket, &started);
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        2,
+        "o app novo usou o daemon da versão anterior em vez de subir o dele"
+    );
+    assert!(ids(&new_app).is_empty(), "o app novo viu o PTY de lá");
+    assert_eq!(
+        ids(&old_app),
+        vec![id],
+        "o daemon de antes segue com o dele"
+    );
+
+    let found = super::previous::find_with(&new_socket, &|| false, &|_| {}, 0);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].alive,
+        vec![id],
+        "não caiu no aviso da versão anterior"
+    );
     kill_group(pid);
 }
 
-/// D7 (c): o mesmo build volta ao mesmo daemon (o ⌘Q e a volta), e um
-/// segundo daemon desse build não sobe ao lado. O nome de verdade é o da
-/// versão e do build deste binário.
+/// D7 (c): a mesma versão volta ao mesmo daemon (o ⌘Q e a volta, ou dois
+/// builds Dev da mesma versão), sem subir outro. O nome de verdade é o da
+/// versão do protocolo e da versão deste app.
 #[test]
-fn the_same_build_comes_back_to_its_own_daemon() {
+fn the_same_app_version_comes_back_to_its_own_daemon() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let own = super::previous::own_ident().1.unwrap();
     assert_eq!(
         super::resolve_daemon_socket_path()
             .file_name()
             .and_then(|n| n.to_str()),
-        Some(super::previous::socket_name(PROTOCOL_VERSION, super::BUILD_ID).as_str())
+        Some(super::previous::socket_name(PROTOCOL_VERSION, &own).as_str())
     );
     let dir = Dir::new();
+    crate::session::create_private_dir(&dir.0).unwrap();
     let socket = current_socket(&dir);
-    let _daemon = start_at(&socket);
-    let mut before = Client::connect(&socket);
-    let (id, pid) = sleeper(&mut before);
+    let started = AtomicUsize::new(0);
+
+    let before = app_boots(&socket, &started);
+    let mut raw = Client::connect(&socket);
+    let (id, pid) = sleeper(&mut raw);
+    drop(raw);
     drop(before);
 
-    assert!(matches!(
-        publish(&socket),
-        Err(PublishError::AlreadyServing)
-    ));
-    let mut after = Client::connect(&socket);
-    assert!(listed(&mut after)
-        .iter()
-        .any(|p| p.id == id && p.exited.is_none()));
+    let after = app_boots(&socket, &started);
+    assert_eq!(started.load(Ordering::SeqCst), 1, "subiu um segundo daemon");
+    assert_eq!(ids(&after), vec![id]);
     kill_group(pid);
 }
 
-/// D7 (c): o daemon v6 de hoje (`daemon-v6.sock`, sem build no nome) é de
-/// um build anterior a qualquer um que tenha: o app novo o acha e oferece
-/// encerrar as sessões dele.
+/// D7 (c): o daemon v6 de hoje (`daemon-v6.sock`, sem a versão do app no
+/// nome) é anterior a qualquer versão: o app novo o acha e oferece encerrar
+/// as sessões dele.
 #[test]
-fn todays_v6_daemon_without_a_build_is_a_previous_one() {
+fn todays_v6_daemon_without_an_app_version_is_a_previous_one() {
     let dir = Dir::new();
     let legacy = dir
         .0
-        .join(super::previous::unbuilt_socket_name(PROTOCOL_VERSION));
+        .join(super::previous::unversioned_socket_name(PROTOCOL_VERSION));
     let _old = start_at(&legacy);
     let mut client = Client::connect(&legacy);
     let (free, free_pid) = sleeper(&mut client);
@@ -1810,15 +1837,15 @@ fn todays_v6_daemon_without_a_build_is_a_previous_one() {
     }
 }
 
-/// D7 (c), segurança do gate do #489: sessão de outro build com um app
-/// ligado nunca é oferecida nem morre — mesmo de um build anterior —, e a de
-/// um build mais novo também não, ligada ou não. As vivas ficam de fora
-/// (`held`): o Orbit não as dá por mortas.
+/// D7 (c), segurança do gate do #489: sessão de outra versão com um app
+/// ligado nunca é oferecida nem morre — mesmo de uma versão anterior —, e a
+/// de uma versão mais nova também não, ligada ou não. As vivas ficam de
+/// fora (`held`): o boot não as dá por mortas.
 #[test]
-fn another_builds_session_with_an_app_attached_is_neither_offered_nor_killed() {
+fn another_versions_session_with_an_app_attached_is_neither_offered_nor_killed() {
     let dir = Dir::new();
-    let older = build_socket(&dir, super::BUILD_ID - 1);
-    let newer = build_socket(&dir, super::BUILD_ID + 1);
+    let (older, newer) = super::previous::other_app_versions();
+    let (older, newer) = (app_socket(&dir, &older), app_socket(&dir, &newer));
     let _older = start_at(&older);
     let _newer = start_at(&newer);
 
@@ -1839,8 +1866,8 @@ fn another_builds_session_with_an_app_attached_is_neither_offered_nor_killed() {
     assert!(super::previous::kill(&found).is_empty());
     assert!(super::previous::kill_one(&found, busy).is_err());
     std::thread::sleep(Duration::from_millis(100));
-    assert!(alive_pid(busy_pid), "matou a sessão ligada de outro build");
-    assert!(alive_pid(fresh_pid), "matou a sessão do build mais novo");
+    assert!(alive_pid(busy_pid), "matou a sessão ligada de outra versão");
+    assert!(alive_pid(fresh_pid), "matou a sessão da versão mais nova");
     kill_group(busy_pid);
     kill_group(fresh_pid);
 }

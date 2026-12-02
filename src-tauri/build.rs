@@ -52,29 +52,6 @@ fn emit_git_info(dir: &Path) {
     }
 }
 
-/// A identidade do build para o daemon (D7, decisão (c) do dono): o app só
-/// usa o daemon do próprio build, e toda atualização cai no aviso "Sessões
-/// numa versão anterior". É a hora da compilação em nanossegundos: distingue
-/// dois `target/debug/tyba` de branches (ou worktrees) diferentes, é a mesma
-/// no app e no `tyba _daemon` (mesmo binário) e dá a ordem "anterior"/"mais
-/// novo". Muda quando o código ou as dependências mudam: o build script roda
-/// de novo com `src/` e `Cargo.lock` (sem isso, só com o HEAD e a config do
-/// Tauri, e um daemon editado sem commit reusaria o id).
-fn emit_build_id() {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1);
-    let out = std::env::var("OUT_DIR").expect("OUT_DIR");
-    std::fs::write(
-        Path::new(&out).join("build_id.rs"),
-        format!("pub const BUILD_ID: u64 = {nanos:#018x};\n"),
-    )
-    .expect("build_id.rs");
-    println!("cargo:rerun-if-changed=src");
-    println!("cargo:rerun-if-changed=Cargo.lock");
-}
-
 fn main() {
     // Binários de teste no Windows NÃO herdam o manifesto que o `tauri_build`
     // embute no exe principal, então o comctl32 v6 (que `rfd`/`muda` importam via
@@ -91,6 +68,5 @@ fn main() {
     }
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into());
     emit_git_info(Path::new(&manifest));
-    emit_build_id();
     tauri_build::build()
 }
