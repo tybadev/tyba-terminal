@@ -3,7 +3,7 @@ title: "TYBA CLI"
 description: "The `tyba` command lets an agent (or you) list panes, read what showed up in them, run a command in a new tab, follow what changes, and message another agent."
 ---
 
-Every TYBA pane has the `tyba` command on its `PATH`. It talks to the **running** app: once TYBA is closed, the CLI exits with code 4 and nothing keeps running behind it.
+Every TYBA pane has the `tyba` command on its `PATH`. It talks to the **running** app: with TYBA closed, the CLI exits with code 4. On macOS and Linux the terminals [keep running](/en/terminal/sessions-keep-running) while the app is closed, but the CLI only reaches them again once you open TYBA.
 
 | Command | What it does |
 | --- | --- |
