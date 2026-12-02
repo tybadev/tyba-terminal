@@ -63,8 +63,9 @@ jobs:
           conf=$(jq -r .version src-tauri/tauri.conf.json)
           pkg=$(jq -r .version package.json)
           cargo=$(grep -m1 '^version = ' src-tauri/Cargo.toml | cut -d'"' -f2)
-          echo "tag=$tag tauri.conf=$conf package.json=$pkg Cargo.toml=$cargo"
-          for got in "$conf" "$pkg" "$cargo"; do
+          ptyd=$(grep -m1 '^version = ' src-tauri/crates/tyba-ptyd/Cargo.toml | cut -d'"' -f2)
+          echo "tag=$tag tauri.conf=$conf package.json=$pkg Cargo.toml=$cargo tyba-ptyd=$ptyd"
+          for got in "$conf" "$pkg" "$cargo" "$ptyd"; do
             if [ "$got" != "$tag" ]; then
               echo "::error::version mismatch: tag is $tag but a manifest says $got"
               exit 1

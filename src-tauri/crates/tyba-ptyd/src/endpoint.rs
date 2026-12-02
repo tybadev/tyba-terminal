@@ -121,8 +121,8 @@ pub fn publish(canonical: &Path) -> Result<Published, PublishError> {
     let dir = canonical
         .parent()
         .ok_or_else(|| PublishError::Undecided("socket sem pasta".into()))?;
-    crate::session::create_private_dir(dir)?;
-    crate::session::verify_private_dir(dir)?;
+    crate::private_dir::create_private_dir(dir)?;
+    crate::private_dir::verify_private_dir(dir)?;
     let lock = hold_lock(&canonical.with_extension("lock"))?;
 
     let scratch = private_name(dir);

@@ -306,7 +306,6 @@ fn readable(listener: &UnixListener, wait: Duration) -> bool {
 }
 
 fn trusted(stream: &UnixStream) -> bool {
-    crate::hook_ipc::peercred::peer_cred(stream).is_some_and(|cred| {
-        crate::hook_ipc::peercred::is_trusted_peer(&cred, unsafe { libc::getuid() })
-    })
+    crate::peercred::peer_cred(stream)
+        .is_some_and(|cred| crate::peercred::is_trusted_peer(&cred, unsafe { libc::getuid() }))
 }

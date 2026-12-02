@@ -4,7 +4,7 @@ mod framing;
 // O canal shim↔core (shim v2) existe no Linux (SO_PEERCRED) e, desde o M3 do
 // claude-monitor, no macOS (getpeereid + LOCAL_PEERPID). Windows não tem shim.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub mod peercred;
+pub use tyba_ptyd::peercred;
 #[cfg(windows)]
 mod pipe;
 mod protocol;
