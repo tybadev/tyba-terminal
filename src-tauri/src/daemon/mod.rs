@@ -104,7 +104,7 @@ fn serve_until_idle(socket: &Path, grace: Duration) -> i32 {
         }
     };
     let server = server::Server::new(Arc::new(host::Host::new()));
-    server.exit_when_idle(socket.to_path_buf(), grace);
+    server.exit_when_idle(grace);
     // `published` (listener e trava) vive enquanto o daemon serve.
     server.serve(&published.listener);
     drop(published);

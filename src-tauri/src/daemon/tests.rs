@@ -1324,6 +1324,22 @@ fn a_new_daemon_waits_for_the_one_leaving_instead_of_giving_up() {
     assert!(exits_within(&handle, Duration::from_secs(5)));
 }
 
+/// D6 fatia 2: a saída por ociosidade não depende de alguém conectar pelo
+/// nome do socket. Com o nome apagado de fora, o daemon sai do mesmo jeito
+/// e solta a trava (antes ficava preso no `accept` segurando-a).
+#[test]
+fn the_daemon_leaves_even_when_its_socket_name_was_removed() {
+    let dir = Dir::new();
+    let handle = start_idle_exiting(&dir, Duration::from_millis(200));
+    std::fs::remove_file(dir.socket()).unwrap();
+    assert!(
+        exits_within(&handle, Duration::from_secs(5)),
+        "preso no accept"
+    );
+    assert_eq!(handle.join().unwrap(), 0);
+    let _next = publish(&dir.socket()).expect("a trava ficou livre");
+}
+
 // ============================== versão anterior (D6) ==============================
 
 /// O daemon de antes do D6 servia em `daemon.sock` (o `Dir::socket` destes
