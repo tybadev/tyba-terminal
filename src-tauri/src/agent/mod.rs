@@ -75,6 +75,7 @@ pub fn submit_strategy_for(kind: &SessionKind) -> SubmitStrategy {
         SessionKind::Agent { runner } => match runner {
             AgentRunnerKind::ClaudeCode => ClaudeCodeRunner.submit_strategy(),
             AgentRunnerKind::Codex => CodexRunner.submit_strategy(),
+            AgentRunnerKind::Opencode => OpencodeRunner.submit_strategy(),
             AgentRunnerKind::Custom(_) => SubmitStrategy::default(),
         },
     }
@@ -261,6 +262,7 @@ pub fn runner_binary(kind: &AgentRunnerKind) -> Option<&'static str> {
     match kind {
         AgentRunnerKind::ClaudeCode => Some("claude"),
         AgentRunnerKind::Codex => Some("codex"),
+        AgentRunnerKind::Opencode => Some("opencode"),
         AgentRunnerKind::Custom(_) => None,
     }
 }
@@ -716,6 +718,44 @@ impl AgentRunner for CodexRunner {
     }
 }
 
+/// OpenCode (`opencode`, TUI). Núcleo só (b6, PR 1): sem hook ainda — o
+/// sinal de fim de turno e o guarda-corpo por texto de comando chegam no
+/// PR 2 —, sem MCP do Orbit, sem Retomar e sem arquivo de settings. O
+/// guarda-corpo de push vale pelo env (`core.hooksPath`), que os comandos
+/// dele herdam.
+pub struct OpencodeRunner;
+
+impl AgentRunner for OpencodeRunner {
+    fn kind(&self) -> AgentRunnerKind {
+        AgentRunnerKind::Opencode
+    }
+
+    fn build_command(
+        &self,
+        worktree_path: &Path,
+        env: &HashMap<String, String>,
+        _hooks: &HookSetup,
+        // Retomar fica fora do v1 (dono, 2026-12-02): `resumes_conversations`
+        // é falso e nenhum id chega aqui.
+        _resume: Option<&str>,
+        // Modelo/provider é da config do usuário, sem seletor no nó.
+        _model: Option<&str>,
+    ) -> CommandBuilder {
+        // Sem o posicional `[project]`: o TUI abre no cwd.
+        let mut cmd = CommandBuilder::new("opencode");
+        cmd.cwd(worktree_path);
+        cmd.env_clear();
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    fn needs_network(&self) -> bool {
+        true
+    }
+}
+
 pub fn resolved_binary(kind: &AgentRunnerKind) -> Option<PathBuf> {
     let name = runner_binary(kind)?;
     std::env::split_paths(&crate::shell_path::agent_path())
@@ -747,7 +787,28 @@ mod tests {
     fn runner_binary_maps_kinds() {
         assert_eq!(runner_binary(&AgentRunnerKind::ClaudeCode), Some("claude"));
         assert_eq!(runner_binary(&AgentRunnerKind::Codex), Some("codex"));
+        assert_eq!(runner_binary(&AgentRunnerKind::Opencode), Some("opencode"));
         assert_eq!(runner_binary(&AgentRunnerKind::Custom("x".into())), None);
+    }
+
+    /// OpenCode: só o binário, sem settings, MCP nem resume (b6, PR 1).
+    #[test]
+    fn opencode_command_is_bare_and_ignores_resume_and_model() {
+        let env = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
+        let cmd = OpencodeRunner.build_command(
+            Path::new("/wt"),
+            &env,
+            &hooks(),
+            Some("abc-123"),
+            Some("opus"),
+        );
+        assert_eq!(argv_strings(&cmd), vec!["opencode"]);
+        assert_eq!(
+            cmd.get_cwd().map(|c| c.as_os_str()),
+            Some(OsStr::new("/wt"))
+        );
+        assert!(!OpencodeRunner.resumes_conversations());
+        assert!(!OpencodeRunner.supports_hooks());
     }
 
     #[test]

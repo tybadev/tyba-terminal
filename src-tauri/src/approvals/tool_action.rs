@@ -159,7 +159,7 @@ pub fn normalize_tool_use(
     match runner {
         AgentRunnerKind::ClaudeCode => normalize_claude(tool_name, tool_input),
         AgentRunnerKind::Codex => normalize_codex(tool_name, tool_input),
-        AgentRunnerKind::Custom(_) => NormalizedToolUse {
+        AgentRunnerKind::Opencode | AgentRunnerKind::Custom(_) => NormalizedToolUse {
             action: ToolAction::Unknown,
             description: tool_name.to_string(),
         },

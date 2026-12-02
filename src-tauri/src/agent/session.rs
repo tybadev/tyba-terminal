@@ -14,7 +14,7 @@ use crate::agent::hooks_settings::{observer_hook_command, observer_session_setti
 use crate::agent::subagents::SharedSubagents;
 use crate::agent::turn::{OpenTurn, TurnEnding, TurnOutcome};
 use crate::agent::usage::{AgentAlert, AgentUsage, EVENT_AGENT_ALERT, STATUSLINE_HOOK_EVENT};
-use crate::agent::{AgentRunner, ClaudeCodeRunner, CodexRunner, HookSetup};
+use crate::agent::{AgentRunner, ClaudeCodeRunner, CodexRunner, HookSetup, OpencodeRunner};
 use crate::approvals::hybrid::{plan_pre_tool_use, HybridDecision, PreToolUsePlan};
 use crate::approvals::tool_action::{normalize_tool_use, ToolAction};
 use crate::approvals::{now_ms, ApprovalAsk, Decision, RiskLevel, SharedApprovals};
@@ -2780,6 +2780,20 @@ fn prompt_arg(prompt: &str) -> String {
     }
 }
 
+/// O prompt inicial no argv. Claude e Codex: posicional ([`prompt_arg`]).
+/// OpenCode: o posicional dele é a pasta do projeto, então vai por
+/// `--prompt=<texto>` — numa peça só, para um texto que começa com `-` não
+/// virar flag. A confirmar (b6, PR 2, e2e com o `opencode` real): o
+/// `opencode --help` 1.17 lista `--prompt` no TUI, mas não diz se ele submete
+/// o texto ou só o deixa na caixa de entrada.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn initial_prompt_arg(kind: &AgentRunnerKind, prompt: &str) -> String {
+    match kind {
+        AgentRunnerKind::Opencode => format!("--prompt={prompt}"),
+        _ => prompt_arg(prompt),
+    }
+}
+
 /// O env do agente do nó: o do agente livre ([`free_agent_env`] — shell de
 /// login, guarda-corpo de push, sem o que desligaria os hooks) mais o que o
 /// nó pede, por cima.
@@ -2826,7 +2840,7 @@ pub(crate) fn build_free_command(
         cmd.arg(arg);
     }
     if !prompt.is_empty() {
-        cmd.arg(prompt_arg(prompt));
+        cmd.arg(initial_prompt_arg(&runner.kind(), prompt));
     }
     cmd.env("TYBA_HOOK_SOCKET", socket_path);
     cmd.env("TYBA_JAILED", "0");
@@ -3119,6 +3133,7 @@ fn build_runner(kind: &AgentRunnerKind) -> Result<Box<dyn AgentRunner>, String> 
     let runner: Box<dyn AgentRunner> = match kind {
         AgentRunnerKind::ClaudeCode => Box::new(ClaudeCodeRunner),
         AgentRunnerKind::Codex => Box::new(CodexRunner),
+        AgentRunnerKind::Opencode => Box::new(OpencodeRunner),
         AgentRunnerKind::Custom(_) => {
             return Err("runner custom disponível em fase futura".into());
         }
@@ -3919,6 +3934,29 @@ mod build_hosted_command_tests {
         // Fora do Orbit, nada de MCP do Orbit.
         let plain = argv(&free(&ClaudeCodeRunner, cwd.path(), runtime.path(), "x").cmd);
         assert!(!plain.iter().any(|a| a.contains("mcp")), "{plain:?}");
+    }
+
+    /// OpenCode: o posicional dele é a pasta do projeto; o prompt vai por
+    /// `--prompt=` numa peça só, sem MCP, ainda atrás do passthrough.
+    #[test]
+    fn opencode_node_prompt_goes_by_flag_not_positional() {
+        let cwd = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let built = free(&OpencodeRunner, cwd.path(), runtime.path(), "-revise");
+        assert_eq!(argv(&built.cmd), vec!["opencode", "--prompt=-revise"]);
+        assert!(built.observe_only);
+        let exe = std::env::current_exe().unwrap();
+        let socket = runtime.path().join(HOOK_SOCKET_FILE);
+        let mcp = crate::orbit::mcp::agent_args(
+            &AgentRunnerKind::Opencode,
+            &exe,
+            &socket,
+            Path::new("/tmp/mcp.json"),
+            true,
+        );
+        assert!(mcp.is_empty(), "{mcp:?}");
+        let empty = free(&OpencodeRunner, cwd.path(), runtime.path(), "");
+        assert_eq!(argv(&empty.cmd), vec!["opencode"]);
     }
 
     #[test]

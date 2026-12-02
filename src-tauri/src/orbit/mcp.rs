@@ -1177,8 +1177,12 @@ fn args_for(
             }))
             .collect()
         }
+        // Sem MCP do Orbit no OpenCode no v1 (dono, 2026-12-02): nenhum
+        // argumento, nunca o caminho do Claude.
+        crate::session::AgentRunnerKind::Opencode => Vec::new(),
         // Numa peça só, como o --mcp-config: a opção é variádica.
-        _ => {
+        crate::session::AgentRunnerKind::ClaudeCode
+        | crate::session::AgentRunnerKind::Custom(_) => {
             let mut args = vec![
                 format!("--mcp-config={}", claude_config_path.to_string_lossy()),
                 format!("--append-system-prompt={prompt}"),

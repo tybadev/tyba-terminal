@@ -185,6 +185,9 @@ impl Graph {
 pub enum Runner {
     Claude,
     Codex,
+    /// Sem MCP do Orbit e sem Retomar no v1 (dono, 2026-12-02).
+    #[serde(rename = "opencode")]
+    Opencode,
 }
 
 /// Tipo do valor que uma ligação leva.
@@ -814,6 +817,16 @@ fn check_acyclic(graph: &Graph) -> Result<(), OrbitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_runner_round_trips_as_opencode() {
+        let json = serde_json::to_string(&Runner::Opencode).unwrap();
+        assert_eq!(json, "\"opencode\"");
+        assert_eq!(
+            serde_json::from_str::<Runner>(&json).unwrap(),
+            Runner::Opencode
+        );
+    }
 
     fn node(id: &str, kind: NodeKind) -> Node {
         Node {

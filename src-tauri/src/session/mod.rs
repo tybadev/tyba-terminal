@@ -62,6 +62,8 @@ pub enum SessionOwner {
 pub enum AgentRunnerKind {
     ClaudeCode,
     Codex,
+    #[serde(rename = "opencode")]
+    Opencode,
     Custom(String),
 }
 
@@ -2743,6 +2745,16 @@ mod hook_zsh_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_runner_kind_round_trips_as_opencode() {
+        let json = serde_json::to_string(&AgentRunnerKind::Opencode).unwrap();
+        assert_eq!(json, "\"opencode\"");
+        assert_eq!(
+            serde_json::from_str::<AgentRunnerKind>(&json).unwrap(),
+            AgentRunnerKind::Opencode
+        );
+    }
 
     #[test]
     fn recent_folder_only_for_local_sessions_in_a_chosen_folder() {

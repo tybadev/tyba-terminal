@@ -401,7 +401,8 @@ fn agent_id(kind: &AgentRunnerKind) -> Option<&'static str> {
     match kind {
         AgentRunnerKind::ClaudeCode => Some("claude"),
         AgentRunnerKind::Codex => Some("codex"),
-        AgentRunnerKind::Custom(_) => None,
+        // Sem transcript, o OpenCode não entra no handoff no v1.
+        AgentRunnerKind::Opencode | AgentRunnerKind::Custom(_) => None,
     }
 }
 

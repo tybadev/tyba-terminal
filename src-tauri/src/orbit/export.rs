@@ -919,6 +919,23 @@ mod tests {
 
     /// O toggle "orquestrar" saiu (todo agente tem as ferramentas): o
     /// arquivo novo não leva o campo, e o arquivo antigo com
+    /// Grafo com nó OpenCode importa e mantém o runner.
+    #[test]
+    fn opencode_runner_imports() {
+        let (graph, integrations) = sample();
+        let (text, _) = export_toml(&graph, &integrations, &[]).unwrap();
+        assert!(text.contains("runner = \"claude\""), "{text}");
+        let text = text.replacen("runner = \"claude\"", "runner = \"opencode\"", 1);
+        let imported = parse_import(text.as_bytes()).unwrap();
+        assert!(imported.graph.nodes.iter().any(|n| matches!(
+            n.kind,
+            NodeKind::Agent {
+                runner: Runner::Opencode,
+                ..
+            }
+        )));
+    }
+
     /// `orchestrate = true` ainda importa (o campo é ignorado).
     #[test]
     fn old_orchestrate_flag_is_ignored_on_import() {
