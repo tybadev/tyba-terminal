@@ -1081,6 +1081,21 @@ fn attach_seen(client: &mut Client, id: Uuid) -> (u64, Vec<u8>) {
     }
 }
 
+/// O PTY já saiu (a leitura fechou), pelo `List`.
+fn exited(client: &mut Client, id: Uuid) -> bool {
+    let seq = client.seq();
+    client.send(Request::List { seq }, vec![]);
+    match client.next() {
+        Reply::Ptys { ptys, .. } => ptys
+            .iter()
+            .find(|p| p.id == id)
+            .expect("listado")
+            .exited
+            .is_some(),
+        other => panic!("list: {other:?}"),
+    }
+}
+
 #[test]
 fn what_went_to_a_detached_app_comes_back_marked_as_seen() {
     let dir = Dir::new();
@@ -1090,7 +1105,7 @@ fn what_went_to_a_detached_app_comes_back_marked_as_seen() {
         let mut first = Client::connect(&dir.socket());
         first.spawn(
             id,
-            &["/bin/sh", "-c", "printf um; read x; printf dois; sleep 30"],
+            &["/bin/sh", "-c", "printf um; read x; printf dois"],
             &[PATH],
         );
         let (seen, ring) = attach_seen(&mut first, id);
@@ -1110,19 +1125,17 @@ fn what_went_to_a_detached_app_comes_back_marked_as_seen() {
         first.send(Request::Write { seq, id }, b"\n".to_vec());
         assert!(matches!(first.next(), Reply::Ok { .. }));
     }
+    // Espera o processo acabar pelo `list`, sem se ligar: um `attach` de
+    // sondagem seguido de `Detach` marcaria como visto o "dois" que chegasse
+    // no meio (era a instabilidade deste teste). Saído, a leitura já fechou
+    // e o anel tem tudo.
     let mut second = Client::connect(&dir.socket());
     let deadline = Instant::now() + Duration::from_secs(10);
-    let (seen, ring) = loop {
-        let (seen, ring) = attach_seen(&mut second, id);
-        if String::from_utf8_lossy(&ring).contains("dois") {
-            break (seen, ring);
-        }
-        assert!(Instant::now() < deadline, "sem 'dois' no anel");
-        let seq = second.seq();
-        second.send(Request::Detach { seq, id }, vec![]);
-        while !matches!(second.next(), Reply::Ok { seq: s } if s == seq) {}
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    while !exited(&mut second, id) {
+        assert!(Instant::now() < deadline, "o processo não saiu");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (seen, ring) = attach_seen(&mut second, id);
     let (old, new) = ring.split_at(seen as usize);
     let (old, new) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
     assert!(old.ends_with("um"), "visto: {old:?}");

@@ -45,7 +45,38 @@ struct Output {
 /// curso e lê a posição exata do último que entrou na fila.
 struct Subscriber {
     outbox: Outbox,
-    delivered: Arc<Mutex<u64>>,
+    delivered: Arc<Mutex<Delivery>>,
+}
+
+/// Até onde a fila recebeu e se ela ainda recebe. Fechada pelo
+/// [`unsubscribe`] sob o mesmo lock em que lê `pos`: o `pump` que pegou o
+/// assinante antes do desligamento e só chega ao envio depois não põe mais
+/// nada na fila — senão o pedaço iria ao app sem contar como visto, e o
+/// próximo app o reprocessaria (bloco duplicado).
+struct Delivery {
+    pos: u64,
+    open: bool,
+}
+
+/// Põe `frame` na fila se ela ainda recebe. `false` só quando a fila caiu
+/// (a conexão fechou): quem chama desliga o assinante.
+fn deliver(delivery: &Mutex<Delivery>, outbox: &Outbox, frame: Frame<Reply>, end: u64) -> bool {
+    let mut delivery = delivery.lock();
+    if !delivery.open {
+        return true;
+    }
+    let sent = outbox.send(frame).is_ok();
+    if sent {
+        delivery.pos = end;
+    }
+    sent
+}
+
+/// Fecha a entrega e diz até onde ela foi: daqui em diante nada mais entra.
+fn close_delivery(delivery: &Mutex<Delivery>) -> u64 {
+    let mut delivery = delivery.lock();
+    delivery.open = false;
+    delivery.pos
 }
 
 /// O filho e se ele já foi colhido, sob o MESMO lock: depois da colheita o
@@ -338,7 +369,10 @@ impl Host {
             .try_send(reply)
             .map_err(|_| "conexão lenta ou fechada".to_string())?;
         if output.exited.is_none() {
-            let delivered = Arc::new(Mutex::new(output.written));
+            let delivered = Arc::new(Mutex::new(Delivery {
+                pos: output.written,
+                open: true,
+            }));
             output.subscribers.insert(
                 conn,
                 Subscriber {
@@ -414,7 +448,7 @@ fn unsubscribe(pty: &Pty, conn: u64) {
     let Some(subscriber) = pty.output.lock().subscribers.remove(&conn) else {
         return;
     };
-    let delivered = *subscriber.delivered.lock();
+    let delivered = close_delivery(&subscriber.delivered);
     let mut output = pty.output.lock();
     output.seen = output.seen.max(delivered);
 }
@@ -549,7 +583,7 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
         let (end, subscribers) = {
             let mut output = pty.output.lock();
             push_ring(&mut output, &buf[..n]);
-            let subscribers: Vec<(u64, Outbox, Arc<Mutex<u64>>)> = output
+            let subscribers: Vec<(u64, Outbox, Arc<Mutex<Delivery>>)> = output
                 .subscribers
                 .iter()
                 .map(|(conn, sub)| (*conn, sub.outbox.clone(), Arc::clone(&sub.delivered)))
@@ -558,15 +592,7 @@ fn pump(id: Uuid, pty: &Pty, mut reader: Box<dyn Read + Send>) {
         };
         for (conn, outbox, delivered) in subscribers {
             let frame = Frame::with_body(Reply::Output { id }, buf[..n].to_vec());
-            let sent = {
-                let mut delivered = delivered.lock();
-                let sent = outbox.send(frame).is_ok();
-                if sent {
-                    *delivered = end;
-                }
-                sent
-            };
-            if !sent {
+            if !deliver(&delivered, &outbox, frame, end) {
                 pty.output.lock().subscribers.remove(&conn);
             }
         }
@@ -702,6 +728,45 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    /// D6 fatia 3: o `pump` pegou o assinante antes do `detach` e só chega
+    /// ao envio depois. O pedaço não pode ir à fila: o `detach` já disse até
+    /// onde ela foi, e o que entrasse agora voltaria como não visto.
+    #[test]
+    fn a_chunk_late_for_a_closed_delivery_does_not_reach_the_queue() {
+        let (outbox, queue) = std::sync::mpsc::sync_channel(4);
+        let delivery = Mutex::new(Delivery { pos: 3, open: true });
+        let id = Uuid::new_v4();
+        assert!(deliver(
+            &delivery,
+            &outbox,
+            Frame::with_body(Reply::Output { id }, b"um".to_vec()),
+            5
+        ));
+        assert_eq!(close_delivery(&delivery), 5);
+        assert!(deliver(
+            &delivery,
+            &outbox,
+            Frame::with_body(Reply::Output { id }, b"dois".to_vec()),
+            9
+        ));
+        assert_eq!(
+            queue.try_iter().count(),
+            1,
+            "só o pedaço de antes do detach"
+        );
+        assert_eq!(delivery.lock().pos, 5);
+    }
+
+    #[test]
+    fn a_queue_that_fell_drops_the_subscriber() {
+        let (outbox, queue) = std::sync::mpsc::sync_channel(4);
+        drop(queue);
+        let delivery = Mutex::new(Delivery { pos: 0, open: true });
+        let frame = Frame::with_body(Reply::Output { id: Uuid::new_v4() }, b"x".to_vec());
+        assert!(!deliver(&delivery, &outbox, frame, 1));
+        assert_eq!(delivery.lock().pos, 0);
     }
 
     #[test]
