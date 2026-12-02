@@ -18,8 +18,8 @@ use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
@@ -283,6 +283,11 @@ struct Attachment {
     seen: usize,
     /// Houve saída que nenhum app recebeu antes do anel (transbordou).
     lost: bool,
+    /// A posição absoluta do primeiro byte do anel (`None`: daemon de antes).
+    start: Option<u64>,
+    /// O corte do ⌘Q: ver [`DaemonMaster::cut`].
+    cut: Arc<AtomicBool>,
+    wake: Weak<SyncSender<Vec<u8>>>,
 }
 
 /// A conexão de dados de um PTY: `attach` (o anel volta na resposta e entra
@@ -298,27 +303,34 @@ fn attach(socket: &Path, id: Uuid) -> Result<Attachment, String> {
         .get_ref()
         .set_read_timeout(Some(REPLY_TIMEOUT))
         .map_err(|e| e.to_string())?;
-    let (ring, exited, seen, lost) = match read_frame::<Reply>(&mut input)
-        .map_err(|e| e.to_string())?
-    {
-        Some(Frame {
-            header: Reply::Attached {
-                exited, seen, lost, ..
-            },
-            body,
-        }) => (body, exited, seen, lost),
-        Some(Frame {
-            header: Reply::Error { message, .. },
-            ..
-        }) => return Err(message),
-        other => return Err(format!("attach sem resposta válida: {other:?}")),
-    };
+    let (ring, exited, seen, lost, start) =
+        match read_frame::<Reply>(&mut input).map_err(|e| e.to_string())? {
+            Some(Frame {
+                header:
+                    Reply::Attached {
+                        exited,
+                        seen,
+                        lost,
+                        start,
+                        ..
+                    },
+                body,
+            }) => (body, exited, seen, lost, start),
+            Some(Frame {
+                header: Reply::Error { message, .. },
+                ..
+            }) => return Err(message),
+            other => return Err(format!("attach sem resposta válida: {other:?}")),
+        };
     input
         .get_ref()
         .set_read_timeout(None)
         .map_err(|e| e.to_string())?;
 
     let (data, output) = std::sync::mpsc::sync_channel(OUTPUT_CHUNKS);
+    // A única ponta forte é da thread abaixo: a fila fecha (EOF) com ela.
+    let data = Arc::new(data);
+    let cut = Arc::new(AtomicBool::new(false));
     let exit = Arc::new(ExitSlot::default());
     let ring_len = ring.len();
     let seen = usize::try_from(seen).unwrap_or(usize::MAX).min(ring_len);
@@ -334,6 +346,9 @@ fn attach(socket: &Path, id: Uuid) -> Result<Attachment, String> {
         ring: ring_len,
         seen,
         lost: lost > 0,
+        start,
+        cut: Arc::clone(&cut),
+        wake: Arc::downgrade(&data),
     };
     // Já tinha saído: o daemon não liga ninguém, e não vem `Exit`.
     if let Some(code) = exited {
@@ -346,6 +361,10 @@ fn attach(socket: &Path, id: Uuid) -> Result<Attachment, String> {
             let _out = out;
             while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
                 match frame.header {
+                    // Depois do corte, o que chega não é do app: volta como
+                    // não visto no próximo `attach`. A leitura segue para o
+                    // daemon não esperar até o `Detach`.
+                    Reply::Output { .. } if cut.load(Ordering::SeqCst) => {}
                     Reply::Output { .. } => {
                         if data.send(frame.body).is_err() {
                             break;
@@ -651,6 +670,9 @@ impl DaemonClient {
             output: Mutex::new(Some(a.output)),
             writer_taken: AtomicBool::new(false),
             data: a.data,
+            start: a.start,
+            cut: a.cut,
+            wake: a.wake,
         };
         let child = DaemonChild {
             client: Arc::clone(self),
@@ -730,17 +752,40 @@ pub struct DaemonMaster {
     writer_taken: AtomicBool,
     /// A conexão de dados, para o `Detach`.
     data: Arc<Mutex<UnixStream>>,
+    start: Option<u64>,
+    cut: Arc<AtomicBool>,
+    wake: Weak<SyncSender<Vec<u8>>>,
 }
 
 impl DaemonMaster {
+    /// ⌘Q com o daemon: a saída para de chegar ao leitor. O que já está na
+    /// fila dele segue; depois, EOF sem `Exit`. O que o daemon mandar daqui
+    /// até o [`Self::detach`] é jogado fora (volta como não visto).
+    pub fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        // Leitor parado na fila vazia: acorda e vê o corte. Fila cheia: ele
+        // está lendo e vê o corte ao esvaziá-la.
+        if let Some(data) = self.wake.upgrade() {
+            let _ = data.try_send(Vec::new());
+        }
+    }
+
+    /// A posição absoluta do primeiro byte que o leitor recebe (o começo do
+    /// anel). `None`: daemon de antes, que não diz.
+    pub fn start(&self) -> Option<u64> {
+        self.start
+    }
+
     /// ⌘Q com o daemon (D4): para de receber a saída sem matar o processo. O
     /// daemon responde com `Ok` DEPOIS de toda saída que já tinha posto na
-    /// fila desta conexão; ali a saída acaba (EOF) sem `Exit`, e o que veio
-    /// até então conta como visto no próximo `attach`.
-    pub fn detach(&self) -> Result<(), String> {
+    /// fila desta conexão; ali a saída acaba (EOF) sem `Exit`. No próximo
+    /// `attach` conta como visto até `processed` (a posição absoluta até onde
+    /// o app processou) ou, sem ele, tudo o que o daemon mandou.
+    pub fn detach(&self, processed: Option<u64>) -> Result<(), String> {
         let request = Frame::new(Request::Detach {
             seq: 2,
             id: self.id,
+            processed,
         });
         write_frame(&mut *self.data.lock(), &request).map_err(|e| e.to_string())
     }
@@ -786,6 +831,7 @@ impl MasterPty for DaemonMaster {
             output,
             pending: Vec::new(),
             at: 0,
+            cut: Arc::clone(&self.cut),
         }))
     }
 
@@ -815,11 +861,13 @@ impl MasterPty for DaemonMaster {
 }
 
 /// A saída do PTY como `Read`: cada `Output` do daemon é um pedaço; o fim da
-/// fila (o `Exit`, ou a conexão caindo) é o EOF.
+/// fila (o `Exit`, ou a conexão caindo) é o EOF. Depois do corte do ⌘Q
+/// ([`DaemonMaster::cut`]), a fila vazia também é.
 struct DaemonReader {
     output: Receiver<Vec<u8>>,
     pending: Vec<u8>,
     at: usize,
+    cut: Arc<AtomicBool>,
 }
 
 impl Read for DaemonReader {
@@ -828,12 +876,17 @@ impl Read for DaemonReader {
             return Ok(0);
         }
         while self.at >= self.pending.len() {
-            match self.output.recv() {
-                Ok(chunk) => {
+            let next = if self.cut.load(Ordering::SeqCst) {
+                self.output.try_recv().ok()
+            } else {
+                self.output.recv().ok()
+            };
+            match next {
+                Some(chunk) => {
                     self.pending = chunk;
                     self.at = 0;
                 }
-                Err(_) => return Ok(0),
+                None => return Ok(0),
             }
         }
         let n = buf.len().min(self.pending.len() - self.at);
@@ -1030,6 +1083,7 @@ mod tests {
             output,
             pending: Vec::new(),
             at: 0,
+            cut: Arc::default(),
         }
     }
 

@@ -410,7 +410,14 @@ fn the_list_says_whether_another_app_is_attached() {
         first.read_until(ring, "vivo");
         assert!(attached(&mut second, id), "a primeira está ligada");
         let seq = first.seq();
-        first.send(Request::Detach { seq, id }, vec![]);
+        first.send(
+            Request::Detach {
+                seq,
+                id,
+                processed: None,
+            },
+            vec![],
+        );
         while !matches!(first.next(), Reply::Ok { seq: s } if s == seq) {}
         assert!(!attached(&mut second, id), "desligou no ⌘Q");
         first.attach(id);
@@ -1116,7 +1123,14 @@ fn what_went_to_a_detached_app_comes_back_marked_as_seen() {
         assert_eq!(seen, 0, "ninguém viu nada ainda");
         first.read_until(ring, "um");
         let seq = first.seq();
-        first.send(Request::Detach { seq, id }, vec![]);
+        first.send(
+            Request::Detach {
+                seq,
+                id,
+                processed: None,
+            },
+            vec![],
+        );
         loop {
             match first.next() {
                 Reply::Ok { seq: s } if s == seq => break,
@@ -1144,6 +1158,86 @@ fn what_went_to_a_detached_app_comes_back_marked_as_seen() {
     let (old, new) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
     assert!(old.ends_with("um"), "visto: {old:?}");
     assert!(new.contains("dois") && !new.contains("um"), "novo: {new:?}");
+    let seq = second.seq();
+    second.send(Request::Kill { seq, id }, vec![]);
+}
+
+/// Liga, recebe `um` e `dois`, e devolve a posição absoluta logo depois de
+/// `um` no que recebeu (pelo `start` do `Attached`).
+fn received_um_dois(first: &mut Client, id: Uuid) -> u64 {
+    first.spawn(
+        id,
+        &["/bin/sh", "-c", "printf um; read x; printf dois; sleep 30"],
+        &[PATH],
+    );
+    let seq = first.seq();
+    first.send(Request::Attach { seq, id }, vec![]);
+    let (start, ring) = match first.frame().expect("attach respondido") {
+        Frame {
+            header: Reply::Attached { start, .. },
+            body,
+        } => (start.expect("o daemon diz o começo do anel"), body),
+        other => panic!("attach: {:?}", other.header),
+    };
+    let got = first.read_until(ring, "um");
+    let seq = first.seq();
+    first.send(Request::Write { seq, id }, b"\n".to_vec());
+    let got = first.read_until(got, "dois");
+    let um = String::from_utf8_lossy(&got).find("um").expect("um") + 2;
+    start + um as u64
+}
+
+/// Decisão do dono (2026-12-02): o `Detach` do ⌘Q diz até onde o app
+/// processou; o que foi para a fila dele depois disso volta como não visto.
+#[test]
+fn a_detach_with_processed_leaves_the_rest_unseen() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let id = Uuid::new_v4();
+    let mut first = Client::connect(&dir.socket());
+    let processed = received_um_dois(&mut first, id);
+    let seq = first.seq();
+    first.send(
+        Request::Detach {
+            seq,
+            id,
+            processed: Some(processed),
+        },
+        vec![],
+    );
+    while !matches!(first.next(), Reply::Ok { seq: s } if s == seq) {}
+    drop(first);
+
+    let mut second = Client::connect(&dir.socket());
+    let (seen, ring) = attach_seen(&mut second, id);
+    let (old, new) = ring.split_at(seen as usize);
+    let (old, new) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
+    assert!(old.ends_with("um"), "visto: {old:?}");
+    assert!(new.contains("dois") && !new.contains("um"), "novo: {new:?}");
+    let seq = second.seq();
+    second.send(Request::Kill { seq, id }, vec![]);
+}
+
+/// Na queda do app (sem `Detach`), tudo o que entrou na fila segue contando
+/// como visto: o religar nunca repete bloco nem aviso.
+#[test]
+fn a_dropped_connection_still_counts_the_queue_as_seen() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let id = Uuid::new_v4();
+    let mut first = Client::connect(&dir.socket());
+    received_um_dois(&mut first, id);
+    drop(first);
+
+    let mut second = Client::connect(&dir.socket());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while attached(&mut second, id) {
+        assert!(Instant::now() < deadline, "a queda não chegou ao daemon");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (seen, ring) = attach_seen(&mut second, id);
+    let seen = String::from_utf8_lossy(&ring[..seen as usize]).into_owned();
+    assert!(seen.ends_with("dois"), "visto: {seen:?}");
     let seq = second.seq();
     second.send(Request::Kill { seq, id }, vec![]);
 }
@@ -1176,7 +1270,7 @@ fn the_client_detaches_without_killing_and_another_app_reattaches_the_same_id() 
         remote
             .downcast_ref::<super::client::DaemonMaster>()
             .expect("master do daemon")
-            .detach()
+            .detach(None)
             .unwrap();
         let all = rx
             .recv_timeout(Duration::from_secs(10))

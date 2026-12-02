@@ -85,9 +85,14 @@ pub enum Request {
         seq: u64,
         id: Uuid,
     },
+    /// `processed`: até onde (na posição absoluta do `start` do `Attached`) o
+    /// app processou a saída — o resto volta como não visto no próximo
+    /// `attach`. Sem ele, conta como visto tudo o que entrou na fila.
     Detach {
         seq: u64,
         id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        processed: Option<u64>,
     },
     Query {
         seq: u64,
@@ -174,6 +179,9 @@ pub enum Reply {
     /// `lost`: bytes que nenhum app recebeu e já saíram do anel (transbordou
     /// com o app fechado) — quem religa marca o buraco no `log.txt` do nó
     /// (D5). O padrão (0) é o daemon de antes, que não diz.
+    /// `start`: a posição absoluta (bytes que o PTY escreveu desde que
+    /// nasceu) do primeiro byte do anel — a base do `processed` do `Detach`.
+    /// `None` é o daemon de antes.
     Attached {
         seq: u64,
         id: Uuid,
@@ -182,6 +190,8 @@ pub enum Reply {
         seen: u64,
         #[serde(default)]
         lost: u64,
+        #[serde(default)]
+        start: Option<u64>,
     },
     State {
         seq: u64,

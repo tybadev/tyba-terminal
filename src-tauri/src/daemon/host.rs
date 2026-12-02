@@ -353,6 +353,7 @@ impl Host {
         let ring = ring_from_line_start(&output.ring, output.trimmed);
         let seen = seen_in(&output, ring.len());
         let lost = lost_before(&output, ring.len());
+        let start = output.written.saturating_sub(ring.len() as u64);
         let reply = Frame::with_body(
             Reply::Attached {
                 seq,
@@ -360,6 +361,7 @@ impl Host {
                 exited: output.exited,
                 seen,
                 lost,
+                start: Some(start),
             },
             ring,
         );
@@ -384,11 +386,12 @@ impl Host {
         Ok(())
     }
 
-    /// Desliga `conn` da saída de `id`. O que já foi para a fila dela conta
-    /// como visto (ver [`Output::seen`]).
-    pub fn detach(&self, id: Uuid, conn: u64) {
+    /// Desliga `conn` da saída de `id`. Conta como visto (ver
+    /// [`Output::seen`]) até onde o app disse que processou (`processed`, o
+    /// ⌘Q) ou, sem isso, o que já foi para a fila dela.
+    pub fn detach(&self, id: Uuid, conn: u64, processed: Option<u64>) {
         if let Ok(pty) = self.get(id) {
-            unsubscribe(&pty, conn);
+            unsubscribe(&pty, conn, processed);
         }
     }
 
@@ -398,7 +401,7 @@ impl Host {
     pub fn drop_connection(&self, conn: u64) {
         let all: Vec<_> = self.ptys.lock().values().cloned().collect();
         for pty in all {
-            unsubscribe(&pty, conn);
+            unsubscribe(&pty, conn, None);
         }
     }
 
@@ -443,14 +446,16 @@ fn lost_before(output: &Output, len: usize) -> u64 {
 }
 
 /// Fora do lock da saída enquanto espera o envio em curso: o `pump` que
-/// falha no envio pega esse lock para desligar o assinante.
-fn unsubscribe(pty: &Pty, conn: u64) {
+/// falha no envio pega esse lock para desligar o assinante. `processed` nunca
+/// passa do que foi entregue nem recua o visto de um app anterior.
+fn unsubscribe(pty: &Pty, conn: u64, processed: Option<u64>) {
     let Some(subscriber) = pty.output.lock().subscribers.remove(&conn) else {
         return;
     };
     let delivered = close_delivery(&subscriber.delivered);
+    let upto = processed.map_or(delivered, |p| p.min(delivered));
     let mut output = pty.output.lock();
-    output.seen = output.seen.max(delivered);
+    output.seen = output.seen.max(upto);
 }
 
 /// Mata o grupo de um filho que nunca chegou a ter leitura e o colhe: sem a
