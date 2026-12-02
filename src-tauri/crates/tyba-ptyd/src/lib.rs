@@ -1,8 +1,10 @@
 //! O lado servidor do daemon de PTY (`tyba _daemon`), sem Tauri: protocolo,
 //! host dos PTYs, servidor e endpoint, e os ajudantes que eles usam. O app
 //! depende deste crate e reexporta os módulos de onde sempre estiveram
-//! (`daemon::*`, `pty::session_kill`, `hook_ipc::peercred`); o `tyba-ptyd`
-//! enxuto para servidor remoto (bloco R1 do remoto) sai daqui.
+//! (`daemon::*`, `pty::session_kill`, `hook_ipc::peercred`). O laço do
+//! daemon ([`run`]) e o endereço do socket ([`paths`]) são os mesmos para o
+//! `tyba _daemon` do app e para o binário `tyba-ptyd` do servidor remoto
+//! (bloco R1), que acrescenta o `_remote ensure` ([`remote`]).
 //!
 //! Nenhuma dependência de Tauri, wry, WebKitGTK ou GTK — um teste confere.
 
@@ -10,6 +12,7 @@
 /// leva a versão do app, e o binário remoto tem que achar o mesmo nome.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod paths;
 pub mod private_dir;
 pub mod process_group;
 pub mod session_kill;
@@ -22,6 +25,10 @@ pub mod host;
 pub mod peercred;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod protocol;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod remote;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod run;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod server;
 

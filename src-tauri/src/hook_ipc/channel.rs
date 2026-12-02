@@ -22,62 +22,23 @@ const SOCKET_FILE: &str = "channel.sock";
 /// `session::integration_dir` já usa para não colidir entre usuários numa
 /// `/tmp` compartilhada. Puro sobre o valor de env e o uid: o caller resolve
 /// os dois, para que o teste não precise mutar `std::env` (global e frágil
-/// entre threads de teste).
+/// entre threads de teste). A pasta é a do daemon, e sai do crate
+/// `tyba-ptyd` ([`tyba_ptyd::paths::private_dir`]).
 pub fn channel_socket_path(xdg_runtime_dir: Option<&Path>, uid: &str) -> PathBuf {
-    match xdg_runtime_dir {
-        // `tyba` ou `tyba-dev` (ver [`crate::profile`]): o app instalado e o
-        // build de dev têm canais separados, e o `_jail` de cada um acha o seu.
-        Some(dir) if !dir.as_os_str().is_empty() => {
-            dir.join(crate::profile::CHANNEL_TAG).join(SOCKET_FILE)
-        }
-        _ => std::env::temp_dir()
-            .join(format!("{}-channel-{uid}", crate::profile::CHANNEL_TAG))
-            .join(SOCKET_FILE),
-    }
+    // `tyba` ou `tyba-dev` (ver [`crate::profile`]): o app instalado e o
+    // build de dev têm canais separados, e o `_jail` de cada um acha o seu.
+    tyba_ptyd::paths::private_dir(xdg_runtime_dir, crate::profile::CHANNEL_TAG, uid)
+        .join(SOCKET_FILE)
 }
 
-#[cfg(unix)]
-fn current_uid_string() -> String {
-    unsafe { libc::getuid() }.to_string()
-}
-
-#[cfg(not(unix))]
-fn current_uid_string() -> String {
-    "user".to_string()
-}
-
-/// Resolve o endereço real desta máquina, lendo `XDG_RUNTIME_DIR` e o uid uma
-/// única vez. Fora de teste — [`channel_socket_path`] é a peça pura.
+/// Resolve o endereço real desta máquina, lendo `XDG_RUNTIME_DIR` (no macOS,
+/// o temp dir do usuário por `confstr`, nunca o `$TMPDIR`) e o uid uma única
+/// vez. Fora de teste — [`channel_socket_path`] é a peça pura.
 pub fn resolve_channel_socket_path() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    let base = darwin_user_temp_dir();
-    #[cfg(not(target_os = "macos"))]
-    let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    channel_socket_path(base.as_deref(), &current_uid_string())
-}
-
-/// macOS não tem `XDG_RUNTIME_DIR`. O equivalente é o temp dir por usuário
-/// do sistema (`/var/folders/.../T/`, 0700 e do dono), lido por `confstr` —
-/// nunca de `$TMPDIR`: um `.envrc` ou profile mudando o env não pode apontar
-/// o `_jail` para um socket de outro lugar, e app (lançado pelo launchd) e
-/// shell chegam no MESMO caminho.
-#[cfg(target_os = "macos")]
-fn darwin_user_temp_dir() -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-
-    let mut buf = vec![0u8; libc::PATH_MAX as usize];
-    let len = unsafe {
-        libc::confstr(
-            libc::_CS_DARWIN_USER_TEMP_DIR,
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-        )
-    };
-    if len == 0 || len > buf.len() {
-        return None;
-    }
-    buf.truncate(len - 1);
-    Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+    channel_socket_path(
+        tyba_ptyd::paths::local_runtime_dir().as_deref(),
+        &tyba_ptyd::paths::current_uid(),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1328,7 +1289,8 @@ mod address_tests {
     #[cfg(target_os = "macos")]
     fn macos_socket_lives_in_the_darwin_user_temp_dir() {
         use std::os::unix::fs::MetadataExt;
-        let base = darwin_user_temp_dir().expect("confstr devolve o temp dir do usuário");
+        let base = tyba_ptyd::paths::darwin_user_temp_dir()
+            .expect("confstr devolve o temp dir do usuário");
         assert_eq!(
             resolve_channel_socket_path(),
             base.join("tyba").join(SOCKET_FILE)
