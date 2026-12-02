@@ -22,6 +22,15 @@ const MAX_CONNECTIONS: usize = 256;
 /// O `hello` tem de chegar logo; depois, a conexão pode ficar quieta.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// De quanto em quanto o laço do `accept` olha se é hora de parar (D6): a
+/// parada não depende de alguém conectar pelo nome do socket, que pode ter
+/// sido apagado de fora.
+const ACCEPT_TICK: Duration = Duration::from_millis(200);
+/// Prazo de escrita no socket de uma conexão (D6). O app vivo lê o que
+/// chega em milissegundos; parado isso tudo sem andar um byte é cliente que
+/// não lê — uma conexão do mesmo usuário que deu `attach` e largou —, e ela
+/// cai: senão seguraria a saída do PTY (e a aba do app) para sempre.
+const WRITE_STALL: Duration = Duration::from_secs(120);
 /// Sem PTY e sem conexão por este tempo, o daemon sai (D6). Com o app aberto
 /// a conexão de controle o segura; o que este prazo cobre é a subida (o app
 /// sobe o daemon e conecta em milissegundos, e desiste em 3 s) e o vão de um
@@ -34,6 +43,7 @@ pub struct Server {
     next_conn: AtomicU64,
     connections: Arc<AtomicUsize>,
     shutdown: AtomicBool,
+    write_stall: Duration,
     /// A admissão de uma conexão e a decisão de sair por ociosidade, uma de
     /// cada vez: nenhuma conexão entra entre "ninguém ligado" e a parada, e
     /// por isso nenhum PTY nasce num daemon que já decidiu sair.
@@ -50,30 +60,54 @@ impl Drop for ConnGuard {
 
 impl Server {
     pub fn new(host: Arc<Host>) -> Arc<Self> {
+        Self::with_write_stall(host, WRITE_STALL)
+    }
+
+    /// [`Server::new`] com o prazo de escrita na mão (o teste não espera 2 min).
+    pub(super) fn with_write_stall(host: Arc<Host>, write_stall: Duration) -> Arc<Self> {
         Arc::new(Server {
             host,
             next_conn: AtomicU64::new(1),
             connections: Arc::new(AtomicUsize::new(0)),
             shutdown: AtomicBool::new(false),
+            write_stall,
             gate: Mutex::new(()),
         })
     }
 
     /// Atende até `stop`. Não remove o nome do socket ao sair (ver `endpoint`).
     pub fn serve(self: &Arc<Self>, listener: &UnixListener) {
-        for stream in listener.incoming() {
+        // Sem bloquear no `accept`: o laço vê a parada a cada `ACCEPT_TICK`.
+        let _ = listener.set_nonblocking(true);
+        while !self.shutdown.load(Ordering::SeqCst) {
+            if !readable(listener, ACCEPT_TICK) {
+                continue;
+            }
+            let accepted = listener.accept();
             let gate = self.gate.lock();
             if self.shutdown.load(Ordering::SeqCst) {
                 break;
             }
-            let Ok(stream) = stream else {
-                drop(gate);
-                // Sem fd livre o `accept` falha na hora: sem a pausa, o laço
-                // giraria a CPU inteira até sobrar um.
-                std::thread::sleep(ACCEPT_BACKOFF);
-                continue;
+            let stream = match accepted {
+                Ok((stream, _)) => stream,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue
+                }
+                Err(_) => {
+                    drop(gate);
+                    // Sem fd livre o `accept` falha na hora: sem a pausa, o
+                    // laço giraria a CPU inteira até sobrar um.
+                    std::thread::sleep(ACCEPT_BACKOFF);
+                    continue;
+                }
             };
-            if !trusted(&stream) {
+            // No macOS a conexão aceita herda o `O_NONBLOCK` do listener.
+            if stream.set_nonblocking(false).is_err() || !trusted(&stream) {
                 continue;
             }
             let guard = ConnGuard(Arc::clone(&self.connections));
@@ -93,20 +127,20 @@ impl Server {
         }
     }
 
-    /// Para o laço (para testes e para o encerramento). Acorda o `accept` com
-    /// uma conexão própria, que é recusada logo depois.
+    /// Para o laço (para testes e para o encerramento). Acorda o `accept` na
+    /// hora com uma conexão própria, que é recusada logo depois.
     pub fn stop(&self, socket: &std::path::Path) {
         self.shutdown.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(socket);
     }
 
     /// Sai sozinho (D6): sem PTY e sem conexão por `grace` seguidos, para o
-    /// laço do [`Server::serve`] — quem o chamou solta a trava e o socket ao
-    /// sair. PTY que saiu e ainda está na tabela conta como PTY: a sessão
+    /// laço do [`Server::serve`] (que vê a parada sozinho, sem conexão pelo
+    /// nome) — quem o chamou solta a trava e o socket ao sair. PTY que saiu e ainda está na tabela conta como PTY: a sessão
     /// do Orbit que saiu com o app fechado é religada no boot para o nó
     /// fechar pela saída (#485). A aba da grade que saiu não fica: o app a
     /// tira com `Kill` no ⌘Q ou no boot.
-    pub fn exit_when_idle(self: &Arc<Self>, socket: std::path::PathBuf, grace: Duration) {
+    pub fn exit_when_idle(self: &Arc<Self>, grace: Duration) {
         let server = Arc::clone(self);
         let tick = (grace / 10).max(Duration::from_millis(10));
         let _ = std::thread::Builder::new()
@@ -123,8 +157,6 @@ impl Server {
                         continue;
                     }
                     if server.close_if_idle() {
-                        // Acorda o `accept`; a conexão é recusada pelo laço.
-                        let _ = UnixStream::connect(&socket);
                         return;
                     }
                     idle_since = None;
@@ -150,6 +182,12 @@ impl Server {
         let Ok(write_half) = stream.try_clone() else {
             return;
         };
+        if write_half
+            .set_write_timeout(Some(self.write_stall))
+            .is_err()
+        {
+            return;
+        }
         let (outbox, queue) = std::sync::mpsc::sync_channel::<Frame<Reply>>(OUTBOX_FRAMES);
         let writer = std::thread::Builder::new()
             .name(format!("daemon-out-{conn}"))
@@ -269,6 +307,19 @@ impl Server {
             }),
         })
     }
+}
+
+/// O listener tem conexão esperando, em até `wait`.
+fn readable(listener: &UnixListener, wait: Duration) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: um `pollfd` válido, do listener vivo durante a chamada.
+    unsafe { libc::poll(&mut fd, 1, ms) > 0 }
 }
 
 fn trusted(stream: &UnixStream) -> bool {

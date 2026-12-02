@@ -1324,6 +1324,62 @@ fn a_new_daemon_waits_for_the_one_leaving_instead_of_giving_up() {
     assert!(exits_within(&handle, Duration::from_secs(5)));
 }
 
+/// D6 fatia 2: a saída por ociosidade não depende de alguém conectar pelo
+/// nome do socket. Com o nome apagado de fora, o daemon sai do mesmo jeito
+/// e solta a trava (antes ficava preso no `accept` segurando-a).
+#[test]
+fn the_daemon_leaves_even_when_its_socket_name_was_removed() {
+    let dir = Dir::new();
+    let handle = start_idle_exiting(&dir, Duration::from_millis(200));
+    std::fs::remove_file(dir.socket()).unwrap();
+    assert!(
+        exits_within(&handle, Duration::from_secs(5)),
+        "preso no accept"
+    );
+    assert_eq!(handle.join().unwrap(), 0);
+    let _next = publish(&dir.socket()).expect("a trava ficou livre");
+}
+
+/// D6 fatia 2: uma conexão do mesmo usuário que dá `attach` e não lê não
+/// segura a saída do PTY para sempre: passado o prazo de escrita, ela cai
+/// e o app que lê segue recebendo.
+#[test]
+fn a_client_that_attaches_and_never_reads_does_not_stall_the_tab() {
+    let dir = Dir::new();
+    let published = publish(&dir.socket()).unwrap();
+    let server = Server::with_write_stall(Arc::new(Host::new()), Duration::from_millis(300));
+    std::thread::spawn(move || server.serve(&published.listener));
+
+    let mut app = Client::connect(&dir.socket());
+    let id = Uuid::new_v4();
+    app.spawn(id, &["/usr/bin/yes"], &[PATH]);
+    let mut stuck = Client::connect(&dir.socket());
+    stuck.attach(id);
+    app.attach(id);
+
+    // Bem mais que a fila (1024 quadros) e o buffer do socket de quem parou.
+    let want = 16 * 1024 * 1024;
+    let mut got = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while got < want {
+        assert!(
+            Instant::now() < deadline,
+            "a aba parou em {got} bytes com outra conexão sem ler"
+        );
+        match app.frame() {
+            Some(Frame {
+                header: Reply::Output { .. },
+                body,
+            }) => got += body.len(),
+            Some(_) => {}
+            None => panic!("a conexão do app caiu"),
+        }
+    }
+    let seq = app.seq();
+    app.send(Request::Kill { seq, id }, vec![]);
+    drop(stuck);
+}
+
 // ============================== versão anterior (D6) ==============================
 
 /// O daemon de antes do D6 servia em `daemon.sock` (o `Dir::socket` destes
