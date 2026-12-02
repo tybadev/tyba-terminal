@@ -2367,6 +2367,9 @@ pub fn prepare_hosted_agent(
         (AgentRunnerKind::Codex, None) => {
             return Err("o codex só é hospedado no nó Terminal do Orbit".into())
         }
+        // O `opencode` digitado no pane não é hospedado (b6: só o nó
+        // Agente): nunca cai no `claude` abaixo.
+        (AgentRunnerKind::Opencode, _) => return Err("o opencode não é hospedado no pane".into()),
         _ => {
             let claude = build_runner(&AgentRunnerKind::ClaudeCode)?;
             let hook_cmd = observer_hook_command(&exe);
@@ -2787,9 +2790,8 @@ fn prompt_arg(prompt: &str) -> String {
 /// O prompt inicial no argv. Claude e Codex: posicional ([`prompt_arg`]).
 /// OpenCode: o posicional dele é a pasta do projeto, então vai por
 /// `--prompt=<texto>` — numa peça só, para um texto que começa com `-` não
-/// virar flag. A confirmar (b6, PR 2, e2e com o `opencode` real): o
-/// `opencode --help` 1.17 lista `--prompt` no TUI, mas não diz se ele submete
-/// o texto ou só o deixa na caixa de entrada.
+/// virar flag. O TUI do `opencode` 1.17.13 submete o texto sozinho
+/// (conferido no e2e do b6, PR 2: o turno roda sem Enter).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn initial_prompt_arg(kind: &AgentRunnerKind, prompt: &str) -> String {
     match kind {
@@ -2918,6 +2920,10 @@ pub fn spawn_free_agent(
             .map_err(|e| format!("settings de hooks: {e}"))?;
         crate::session::write_private(&runtime, HOOK_SETTINGS_FILE, &settings_body)
             .map_err(|e| format!("escrita dos settings de hooks: {e}"))?;
+    }
+    // OpenCode: o plugin dos hooks no runtime dir (o runner aponta o env).
+    if matches!(runner.kind(), AgentRunnerKind::Opencode) {
+        crate::agent::opencode_hooks::install(&runtime, &exe)?;
     }
     let hook_setup = HookSetup {
         settings_path: runtime.join(HOOK_SETTINGS_FILE),
@@ -3138,7 +3144,7 @@ fn build_runner(kind: &AgentRunnerKind) -> Result<Box<dyn AgentRunner>, String> 
         AgentRunnerKind::ClaudeCode => Box::new(ClaudeCodeRunner),
         AgentRunnerKind::Codex => Box::new(CodexRunner),
         // Toda sessão de agente (grade, review, Orbit, retomar) passa por
-        // aqui: o OpenCode não abre até a liberação (b6, PR 2).
+        // aqui: o OpenCode só abre liberado (b6).
         AgentRunnerKind::Opencode if !crate::orbit::OPENCODE_RELEASED => {
             return Err(crate::orbit::OPENCODE_NOT_RELEASED.into());
         }
@@ -3330,6 +3336,9 @@ fn spawn_prepared(
             .map_err(|e| format!("settings de hooks: {e}"))?;
         crate::session::write_private(&runtime, HOOK_SETTINGS_FILE, &settings_body)
             .map_err(|e| format!("escrita dos settings de hooks: {e}"))?;
+    }
+    if matches!(runner.kind(), AgentRunnerKind::Opencode) {
+        crate::agent::opencode_hooks::install(&runtime, &exe)?;
     }
     let hook_setup = HookSetup {
         settings_path: runtime.join(HOOK_SETTINGS_FILE),
@@ -4481,13 +4490,13 @@ mod free_session_tests {
     }
 
     /// `create_agent_session` e `attach_agent_session` (a grade) e o agente
-    /// do Orbit sobem o runner por `build_runner`: o OpenCode é recusado
-    /// antes de olhar o PATH.
+    /// do Orbit sobem o runner por `build_runner`: liberado o OpenCode (b6,
+    /// PR 2), a trava não recusa mais.
     #[test]
-    fn opencode_session_is_refused_until_released() {
-        match build_runner(&AgentRunnerKind::Opencode) {
-            Err(e) => assert_eq!(e, crate::orbit::OPENCODE_NOT_RELEASED),
-            Ok(_) => panic!("OpenCode subiu antes da liberação"),
+    fn opencode_session_is_no_longer_refused_once_released() {
+        // Sem o `opencode` no PATH o motivo é o binário, nunca a trava.
+        if let Err(e) = build_runner(&AgentRunnerKind::Opencode) {
+            assert_ne!(e, crate::orbit::OPENCODE_NOT_RELEASED);
         }
     }
 

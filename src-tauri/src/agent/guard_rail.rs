@@ -832,10 +832,12 @@ fn git_verdict(args: &[String], depth: usize) -> Option<&'static str> {
     git_verdict(&words, depth + 1)
 }
 
-/// Ferramentas de shell do Claude Code e do Codex: o guarda-corpo vale para
-/// todas (`PowerShell` no Windows).
+/// Ferramentas de shell do Claude Code, do Codex e do OpenCode (`bash`, pelo
+/// plugin da sessão): o guarda-corpo vale para todas (`PowerShell` no
+/// Windows).
 const SHELL_TOOLS: &[&str] = &[
     "Bash",
+    "bash",
     "PowerShell",
     "shell",
     "local_shell",

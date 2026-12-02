@@ -257,10 +257,14 @@ fn hosted_runner(agent: &str, with_orbit_tools: bool) -> Option<crate::session::
 }
 
 /// O nome que o `hostedAgent` do nó Terminal leva: `"codex"` ou `"claude"`.
+/// O OpenCode não é hospedado ([`hosted_runner`] nunca o devolve), mas o
+/// nome dele é o dele, nunca o do claude.
 pub(crate) fn hosted_agent_name(runner: &crate::session::AgentRunnerKind) -> &'static str {
+    use crate::session::AgentRunnerKind;
     match runner {
-        crate::session::AgentRunnerKind::Codex => HOST_AGENT_CODEX,
-        _ => HOST_AGENT_AGENT,
+        AgentRunnerKind::Codex => HOST_AGENT_CODEX,
+        AgentRunnerKind::Opencode => "opencode",
+        AgentRunnerKind::ClaudeCode | AgentRunnerKind::Custom(_) => HOST_AGENT_AGENT,
     }
 }
 
@@ -312,6 +316,8 @@ mod resolve_tests {
         use crate::session::AgentRunnerKind;
         assert_eq!(hosted_agent_name(&AgentRunnerKind::ClaudeCode), "claude");
         assert_eq!(hosted_agent_name(&AgentRunnerKind::Codex), "codex");
+        assert_eq!(hosted_agent_name(&AgentRunnerKind::Opencode), "opencode");
+        assert_eq!(hosted_runner("opencode", true), None);
     }
 
     fn row(pid: u32, ppid: u32) -> ProcRow {
