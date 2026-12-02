@@ -851,7 +851,35 @@ pub struct LoginPipe {
 /// Roda na thread leitora, com os bytes do pane (já sem o protocolo do tmux),
 /// e é solto antes do `on_exit` — o que ele grava está no disco quando a
 /// sessão avisa que saiu.
-pub type OutputTap = Box<dyn FnMut(&[u8]) + Send>;
+pub type OutputTap = Box<dyn Tap>;
+
+/// O que o tap recebe. Um `FnMut(&[u8])` é um tap que só ouve a saída nova.
+pub trait Tap: Send {
+    /// Saída nova.
+    fn feed(&mut self, bytes: &[u8]);
+    /// O começo do anel de um PTY religado (D4) que um app anterior já tinha
+    /// entregue a este tap: refaz o estado (linha aberta, CSI, `\r`) sem
+    /// gravar nada.
+    fn prime(&mut self, _bytes: &[u8]) {}
+    /// O fluxo acabou, e por quê. Vem antes de o tap ser solto.
+    fn end(&mut self, _why: TapEnd) {}
+}
+
+impl<F: FnMut(&[u8]) + Send> Tap for F {
+    fn feed(&mut self, bytes: &[u8]) {
+        self(bytes)
+    }
+}
+
+/// Por que o fluxo do tap acabou.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapEnd {
+    /// O processo saiu (ou foi morto): a linha aberta é o fim dele.
+    Exit,
+    /// ⌘Q com o daemon: o processo segue vivo lá e o próximo boot continua
+    /// a linha aberta (ver [`Tap::prime`]).
+    Detach,
+}
 
 #[derive(Default)]
 pub struct PtyPool {
@@ -2029,6 +2057,7 @@ impl PtyPool {
             done: Some(emitter_done),
         };
         let detached = Arc::clone(&detach.detached);
+        let tap_detached = Arc::clone(&detach.detached);
         if let Some(sid) = exit_sweep {
             watch_leader_exit(session_id, sid, leader_start, Arc::clone(&reaped));
         }
@@ -2087,13 +2116,15 @@ impl PtyPool {
                 // O anel de um PTY religado (D4) é passado: o scanner de auth
                 // não o vê, ou avisaria de novo o que já passou.
                 let mut replay_left = replay.map_or(0, |cut| cut.ring);
-                // O tap (o `log.txt` do nó, D5) não vê o que o app de antes
-                // já tinha entregado a ele: só o que veio com o app fechado.
+                // O tap (o `log.txt` do nó, D5) não grava de novo o que o app
+                // de antes já tinha entregado a ele: o visto vai ao `prime`
+                // (o anel começa numa linha, e a linha aberta no ⌘Q se
+                // refaz), e só o que veio com o app fechado é saída nova.
                 let mut tap_skip = replay.map_or(0, |cut| cut.seen.min(cut.ring));
                 // O que transbordou do anel com o app fechado não volta: o
                 // tap marca o buraco antes do resto.
                 if let Some(t) = tap.as_mut().filter(|_| replay.is_some_and(|cut| cut.lost)) {
-                    t(TAP_LOST_LINE);
+                    t.feed(TAP_LOST_LINE);
                 }
                 let mut decoded = Vec::new();
                 loop {
@@ -2192,8 +2223,13 @@ impl PtyPool {
                             }
                             let seen = tap_skip.min(bytes.len());
                             tap_skip -= seen;
-                            if let Some(t) = tap.as_mut().filter(|_| seen < bytes.len()) {
-                                t(&bytes[seen..]);
+                            if let Some(t) = tap.as_mut() {
+                                if seen > 0 {
+                                    t.prime(&bytes[..seen]);
+                                }
+                                if seen < bytes.len() {
+                                    t.feed(&bytes[seen..]);
+                                }
                             }
                             if bytes.is_empty() {
                                 continue;
@@ -2216,8 +2252,16 @@ impl PtyPool {
                 if let Some(l) = login {
                     (l.on_finish)(l.watch.finish());
                 }
-                // Idem: o tap fecha (grava o resto) antes do `on_exit`.
-                drop(tap);
+                // Idem: o tap fecha (grava o resto) antes do `on_exit`. No ⌘Q
+                // com o daemon (`detached` ligado antes de a conexão cair) a
+                // linha aberta fica para o boot que religa.
+                if let Some(mut t) = tap {
+                    t.end(if tap_detached.load(std::sync::atomic::Ordering::SeqCst) {
+                        TapEnd::Detach
+                    } else {
+                        TapEnd::Exit
+                    });
+                }
                 drop(tx);
             })
             .map_err(|e| {
@@ -6401,7 +6445,10 @@ mod daemon_pool_tests {
         let first = Arc::new(Mutex::new(Vec::<u8>::new()));
         let sink = Arc::clone(&first);
         pool.set_ephemeral(id);
-        pool.set_tap(id, Box::new(move |b| sink.lock().extend_from_slice(b)));
+        pool.set_tap(
+            id,
+            Box::new(move |b: &[u8]| sink.lock().extend_from_slice(b)),
+        );
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
         cmd.arg(&script);
@@ -6434,7 +6481,10 @@ mod daemon_pool_tests {
             .expect("vivo no daemon");
         let second = Arc::new(Mutex::new(Vec::<u8>::new()));
         let sink = Arc::clone(&second);
-        boot.set_tap(id, Box::new(move |b| sink.lock().extend_from_slice(b)));
+        boot.set_tap(
+            id,
+            Box::new(move |b: &[u8]| sink.lock().extend_from_slice(b)),
+        );
         let app = tauri::test::mock_app();
         boot.reattach_ephemeral(
             app.handle().clone(),
@@ -6466,6 +6516,135 @@ mod daemon_pool_tests {
         );
     }
 
+    /// O que um tap ouviu, na ordem: `F` saída nova, `P` o visto (preparar),
+    /// e o fim.
+    type TapEvents = Arc<Mutex<Vec<(char, Vec<u8>)>>>;
+
+    #[derive(Clone, Default)]
+    struct RecordTap(TapEvents);
+
+    impl Tap for RecordTap {
+        fn feed(&mut self, bytes: &[u8]) {
+            self.0.lock().push(('F', bytes.to_vec()));
+        }
+        fn prime(&mut self, bytes: &[u8]) {
+            self.0.lock().push(('P', bytes.to_vec()));
+        }
+        fn end(&mut self, why: TapEnd) {
+            let tag = match why {
+                TapEnd::Exit => 'X',
+                TapEnd::Detach => 'D',
+            };
+            self.0.lock().push((tag, Vec::new()));
+        }
+    }
+
+    impl RecordTap {
+        fn text(&self, tag: char) -> String {
+            let events = self.0.lock();
+            let bytes: Vec<u8> = events
+                .iter()
+                .filter(|(t, _)| *t == tag)
+                .flat_map(|(_, b)| b.clone())
+                .collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        fn ends(&self) -> Vec<char> {
+            self.0
+                .lock()
+                .iter()
+                .map(|(t, _)| *t)
+                .filter(|t| matches!(t, 'X' | 'D'))
+                .collect()
+        }
+    }
+
+    /// A linha aberta no ⌘Q: o tap do app que fecha ouve que foi o
+    /// desligamento (não a saída), e o religado recebe o visto em `prime`
+    /// para continuar a linha, não como saída nova.
+    #[test]
+    fn o_tap_ouve_o_desligamento_e_o_religado_prepara_com_o_visto() {
+        let daemon = daemon();
+        let id = PtyId::new_v4();
+        let go = daemon.dir.join("go");
+        let done = daemon.dir.join("done");
+        let script = format!(
+            "printf 'antes\\nmeio'; while [ ! -e '{}' ]; do sleep 0.05; done; \
+             printf 'fim\\n'; : > '{}'; sleep 300",
+            go.display(),
+            done.display(),
+        );
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let first = RecordTap::default();
+        pool.set_ephemeral(id);
+        pool.set_tap(id, Box::new(first.clone()));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(&script);
+        let app = tauri::test::mock_app();
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        wait_screen(&pool, id, "meio");
+        pool.detach_daemon(Duration::from_secs(5));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while first.ends().is_empty() {
+            assert!(Instant::now() < deadline, "o tap do ⌘Q não acabou");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(first.ends(), vec!['D']);
+        std::fs::write(&go, b"").unwrap();
+        wait_file(&done);
+
+        let client = crate::daemon::client::DaemonClient::connect(&daemon.dir.join("daemon.sock"))
+            .expect("conecta");
+        let boot = PtyPool::new();
+        boot.set_daemon(client);
+        let info = boot
+            .daemon_alive()
+            .into_iter()
+            .find(|p| p.id == id)
+            .expect("vivo no daemon");
+        let second = RecordTap::default();
+        boot.set_tap(id, Box::new(second.clone()));
+        let app = tauri::test::mock_app();
+        boot.reattach_ephemeral(
+            app.handle().clone(),
+            &info,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("reattach");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !second.text('F').contains("fim") {
+            assert!(Instant::now() < deadline, "o tap religado não viu o fim");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        boot.kill(id).expect("kill");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while second.ends().is_empty() {
+            assert!(Instant::now() < deadline, "o tap religado não acabou");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        crate::blocks::LIVE.close(&id.to_string());
+        crate::history::LIVE.close(&id.to_string());
+        assert!(second.text('P').ends_with("meio"), "{:?}", second.text('P'));
+        assert!(!second.text('F').contains("meio"), "{:?}", second.text('F'));
+        assert_eq!(second.ends(), vec!['X']);
+        // O `prime` vem antes de toda saída nova.
+        assert_eq!(second.0.lock().first().map(|(t, _)| *t), Some('P'));
+    }
+
     /// Gate do #485: com o app fechado o processo escreveu mais que o anel
     /// do daemon (`RING_BYTES`). O começo do que veio não volta; o tap
     /// religado recebe a linha que marca a perda antes do resto, e o
@@ -6488,7 +6667,7 @@ mod daemon_pool_tests {
         let pool = PtyPool::new();
         pool.set_daemon(Arc::clone(&daemon.client));
         pool.set_ephemeral(id);
-        pool.set_tap(id, Box::new(|_| {}));
+        pool.set_tap(id, Box::new(|_: &[u8]| {}));
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
         cmd.arg(&script);
@@ -6521,7 +6700,10 @@ mod daemon_pool_tests {
             .expect("vivo no daemon");
         let second = Arc::new(Mutex::new(Vec::<u8>::new()));
         let sink = Arc::clone(&second);
-        boot.set_tap(id, Box::new(move |b| sink.lock().extend_from_slice(b)));
+        boot.set_tap(
+            id,
+            Box::new(move |b: &[u8]| sink.lock().extend_from_slice(b)),
+        );
         let app = tauri::test::mock_app();
         boot.reattach_ephemeral(
             app.handle().clone(),
@@ -6612,7 +6794,10 @@ mod daemon_pool_tests {
         );
         let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
         let sink = Arc::clone(&seen);
-        boot.set_tap(id, Box::new(move |b| sink.lock().extend_from_slice(b)));
+        boot.set_tap(
+            id,
+            Box::new(move |b: &[u8]| sink.lock().extend_from_slice(b)),
+        );
         let (exited, exit_seen) = std::sync::mpsc::channel();
         let app = tauri::test::mock_app();
         boot.reattach_ephemeral(

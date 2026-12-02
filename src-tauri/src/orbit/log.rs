@@ -221,6 +221,28 @@ impl LogWriter {
     }
 }
 
+impl crate::pty::Tap for LogWriter {
+    fn feed(&mut self, bytes: &[u8]) {
+        LogWriter::feed(self, bytes)
+    }
+
+    /// O que o app de antes já gravou: refaz a linha aberta, o CSI e o `\r`
+    /// em que ele parou; as linhas que fecham aqui já estão no disco.
+    fn prime(&mut self, bytes: &[u8]) {
+        self.split.feed(bytes);
+    }
+
+    /// No ⌘Q a linha aberta não vai ao disco: o boot que religa a refaz
+    /// ([`Self::prime`]) e a grava inteira — partida, ela sairia em duas e
+    /// um segredo cortado escaparia da redação (princípio 10). Na saída do
+    /// processo ela é o fim, e o `Drop` a grava.
+    fn end(&mut self, why: crate::pty::TapEnd) {
+        if why == crate::pty::TapEnd::Detach {
+            self.split = LineSplitter::default();
+        }
+    }
+}
+
 impl Drop for LogWriter {
     fn drop(&mut self) {
         if let Some(rest) = self.split.finish() {
@@ -456,6 +478,78 @@ mod tests {
             std::fs::read_to_string(rotated(&path)).unwrap(),
             "antes do app fechar\ndepois\n"
         );
+    }
+
+    /// ⌘Q com o daemon no meio de uma linha: o app de antes recebe `before`
+    /// e para com [`crate::pty::TapEnd::Detach`]; o boot religa com o anel
+    /// (o visto, desde o começo de uma linha) em `prime` e segue com `after`.
+    fn quit_mid_line(path: &Path, before: &[u8], after: &[u8]) -> String {
+        use crate::pty::{Tap, TapEnd};
+        {
+            let mut w = LogWriter::create(path, LOG_MAX_BYTES).unwrap();
+            Tap::feed(&mut w, before);
+            w.end(TapEnd::Detach);
+        }
+        {
+            let mut w = LogWriter::append(path, LOG_MAX_BYTES).unwrap();
+            w.prime(before);
+            Tap::feed(&mut w, after);
+            w.end(TapEnd::Exit);
+        }
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// Princípio 10: o segredo partido pelo ⌘Q não sai em claro em pedaços
+    /// que a redação não reconhece.
+    #[test]
+    fn secret_cut_by_quit_is_redacted_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        // Falso, escrito à mão: `sk-` + lixo inventado.
+        let head = "sk-FAKEfake01";
+        let tail = "23456789FAKEfakeZZ";
+        let text = quit_mid_line(
+            &path,
+            format!("pronto\ntoken: {head}").as_bytes(),
+            format!("{tail} ok\n").as_bytes(),
+        );
+        assert!(!text.contains(head), "{text:?}");
+        assert!(!text.contains(tail), "{text:?}");
+        assert_eq!(text, "pronto\ntoken: [REDACTED] ok\n");
+    }
+
+    /// A linha cortada no ⌘Q vira uma linha só, e CSI, UTF-8 e `\r`
+    /// cortados seguem o estado de antes (nada vira texto).
+    #[test]
+    fn line_cut_by_quit_stays_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        // `ó` é \xc3\xb3: o corte cai entre os dois bytes; o CSI `ESC [32m`
+        // é cortado depois do `3`.
+        let text = quit_mid_line(
+            &path,
+            b"baixando 10%\rcompilando m\xc3",
+            b"\xb3dulo \x1b[32mverde\x1b[0m\n",
+        );
+        assert_eq!(text, "compilando m\u{f3}dulo verde\n");
+        let text = quit_mid_line(&path, b"x \x1b[3", b"2mverde\x1b[0m\n");
+        assert_eq!(text, "x verde\n");
+        let text = quit_mid_line(&path, b"baixando 10%\r", b"baixando 90%\n");
+        assert_eq!(text, "baixando 90%\n");
+    }
+
+    /// A saída do processo (não o ⌘Q) grava a linha aberta, como sempre.
+    #[test]
+    fn process_exit_writes_the_open_line() {
+        use crate::pty::{Tap, TapEnd};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        {
+            let mut w = LogWriter::create(&path, LOG_MAX_BYTES).unwrap();
+            Tap::feed(&mut w, b"um\nsem fim");
+            w.end(TapEnd::Exit);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "um\nsem fim\n");
     }
 
     #[test]
