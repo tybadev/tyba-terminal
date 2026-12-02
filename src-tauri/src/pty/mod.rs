@@ -6645,6 +6645,153 @@ mod daemon_pool_tests {
         assert_eq!(second.0.lock().first().map(|(t, _)| *t), Some('P'));
     }
 
+    /// Um [`RecordTap`] que trava no primeiro pedaço com `hold` até `open`:
+    /// é o app lento no ⌘Q, com saída na fila que ninguém processou.
+    struct GateTap {
+        record: RecordTap,
+        hold: &'static str,
+        held: Option<std::sync::mpsc::Sender<()>>,
+        open: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Tap for GateTap {
+        fn feed(&mut self, bytes: &[u8]) {
+            self.record.feed(bytes);
+            if String::from_utf8_lossy(bytes).contains(self.hold) {
+                if let Some(held) = self.held.take() {
+                    let _ = held.send(());
+                    let _ = self.open.recv();
+                }
+            }
+        }
+        fn prime(&mut self, bytes: &[u8]) {
+            self.record.prime(bytes);
+        }
+        fn end(&mut self, why: TapEnd) {
+            self.record.end(why);
+        }
+    }
+
+    /// Decisão do dono (2026-12-02): o ⌘Q diz ao daemon até onde o app
+    /// processou (`processed` no `Detach`). A saída que entrou na fila do app
+    /// e não foi processada até o prazo do ⌘Q volta no religar como não
+    /// vista — o bloco fecha e o `log.txt` sai inteiro —, e o que foi
+    /// processado não se repete.
+    #[test]
+    fn a_saida_na_fila_do_app_no_cmd_q_volta_como_nao_vista() {
+        use tauri::Listener;
+        let daemon = daemon();
+        let id = PtyId::new_v4();
+        let go = daemon.dir.join("go");
+        let done = daemon.dir.join("done");
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let script = format!(
+            "printf '\\033]633;P;tyba-prompt=1\\007antes\\n\\033]633;E;{}\\007\\033]133;C\\007'; \
+             sleep 0.2; printf 'meio\\n'; while [ ! -e '{}' ]; do sleep 0.05; done; \
+             printf 'fim\\n\\033]133;D;0\\007\\033]133;A\\007'; : > '{}'; sleep 300",
+            b64(COMMAND),
+            go.display(),
+            done.display(),
+        );
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let first = RecordTap::default();
+        let (held, held_seen) = std::sync::mpsc::channel();
+        let (open, opened) = std::sync::mpsc::channel();
+        pool.set_tap(
+            id,
+            Box::new(GateTap {
+                record: first.clone(),
+                hold: "meio",
+                held: Some(held),
+                open: opened,
+            }),
+        );
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(&script);
+        let app = tauri::test::mock_app();
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        held_seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("o app travou no meio");
+        // O `fim` sai e entra na fila do app, que segue travado.
+        std::fs::write(&go, b"").unwrap();
+        wait_file(&done);
+        std::thread::sleep(Duration::from_millis(300));
+
+        // O ⌘Q espera 300 ms; o app só destrava depois do prazo.
+        let wait = Duration::from_millis(300);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(wait + wait / 2);
+            let _ = open.send(());
+        });
+        pool.detach_daemon(wait);
+        release.join().unwrap();
+
+        let client = crate::daemon::client::DaemonClient::connect(&daemon.dir.join("daemon.sock"))
+            .expect("conecta");
+        let boot = PtyPool::new();
+        boot.set_daemon(client);
+        let info = boot
+            .daemon_alive()
+            .into_iter()
+            .find(|p| p.id == id)
+            .expect("vivo no daemon");
+        let second = RecordTap::default();
+        boot.set_tap(id, Box::new(second.clone()));
+        let app = tauri::test::mock_app();
+        let (states, state_seen) = std::sync::mpsc::channel::<String>();
+        app.handle()
+            .listen_any(format!("session://command/{id}"), move |event| {
+                let _ = states.send(event.payload().to_string());
+            });
+        boot.reattach(
+            app.handle().clone(),
+            &info,
+            &SessionKind::Shell,
+            None,
+            Box::new(|| {}),
+        )
+        .expect("reattach");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !second.text('F').contains("fim") {
+            assert!(
+                Instant::now() < deadline,
+                "o religar não trouxe o fim: P={:?} F={:?}",
+                second.text('P'),
+                second.text('F')
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        wait_command_end(&state_seen);
+        boot.kill(id).expect("kill");
+        crate::blocks::LIVE.close(&id.to_string());
+        crate::history::LIVE.close(&id.to_string());
+        assert!(
+            !first.text('F').contains("fim"),
+            "o app que fechou não processa depois do ⌘Q: {:?}",
+            first.text('F')
+        );
+        assert!(second.text('P').contains("meio"), "{:?}", second.text('P'));
+        assert!(
+            !second.text('F').contains("meio") && !second.text('F').contains("antes"),
+            "o processado não se repete: {:?}",
+            second.text('F')
+        );
+    }
+
     /// Gate do #485: com o app fechado o processo escreveu mais que o anel
     /// do daemon (`RING_BYTES`). O começo do que veio não volta; o tap
     /// religado recebe a linha que marca a perda antes do resto, e o
