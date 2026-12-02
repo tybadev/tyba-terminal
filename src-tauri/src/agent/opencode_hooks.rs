@@ -284,6 +284,27 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_installs_all_succeed_with_the_whole_plugin() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = Path::new("/usr/bin/tyba");
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| s.spawn(|| install_in(dir.path(), exe)))
+                .collect();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+        });
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let body = std::fs::read_to_string(dir.path().join(&files[0])).unwrap();
+        assert_eq!(body, plugin_source(exe));
+    }
+
+    #[test]
     fn env_adds_the_plugin_and_drops_pure_mode() {
         let mut env = HashMap::from([
             ("OPENCODE_PURE".to_string(), "1".to_string()),
