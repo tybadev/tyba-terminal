@@ -270,6 +270,11 @@ pub struct NodeRun {
     /// spawn, com a conversa quando a sessão a reporta; sai quando ela sai.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<super::resume::AgentResume>,
+    /// Integração manual: o dono já deu o ▶ nela neste run. Gravado para o
+    /// boot que religa o run (D6 fatia 3) não a segurar de novo — o
+    /// [`Scheduler`] só vive na memória.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub released: bool,
 }
 
 /// O agente esperando o dono: o motivo, desde quando (ms) e o resumo do
@@ -459,6 +464,7 @@ impl NodeRun {
             events: Vec::new(),
             waiting_you: None,
             resume: None,
+            released: false,
         }
     }
 
@@ -632,7 +638,22 @@ impl Scheduler {
         if !self.held.remove(id) {
             return Err("o nó não é de integração manual".into());
         }
+        if let Some(n) = self.run.nodes.get_mut(id) {
+            n.released = true;
+        }
         Ok(())
+    }
+
+    /// Boot que refaz o `Scheduler` de um run gravado (D6 fatia 3): segura
+    /// de novo a integração manual que ainda espera, menos a que o dono já
+    /// soltou com o ▶ ([`NodeRun::released`]).
+    fn hold_again(&mut self, manual: impl IntoIterator<Item = String>) {
+        for id in manual {
+            let free = self.run.nodes.get(&id).is_some_and(|n| n.released);
+            if self.status(&id) == Some(NodeStatus::Waiting) && !free {
+                self.hold(&id);
+            }
+        }
     }
 
     pub fn run(&self) -> &Run {
@@ -2408,6 +2429,20 @@ fn still_alive(n: &NodeRun, kind: Option<&NodeKind>) -> Option<&'static str> {
     })
 }
 
+/// Motivo do nó do run que o boot fechou porque o daemon não respondeu ao
+/// `List` ([`Runs::close_unlisted`]). O de outro tipo de nó:
+/// [`daemon_unlisted`].
+pub const DAEMON_UNLISTED: &str =
+    "o daemon não respondeu na volta do TYBA: o run fechou e o agente pode seguir rodando nele";
+
+/// [`DAEMON_UNLISTED`] pelo tipo do nó ([`still_alive`]).
+fn daemon_unlisted(n: &NodeRun, kind: Option<&NodeKind>) -> String {
+    match still_alive(n, kind) {
+        None => DAEMON_UNLISTED.into(),
+        Some(what) => format!("o daemon não respondeu na volta do TYBA: {what} nele, talvez"),
+    }
+}
+
 /// [`DAEMON_ELSEWHERE`] pelo tipo do nó ([`still_alive`]).
 fn daemon_elsewhere(n: &NodeRun, kind: Option<&NodeKind>) -> String {
     match still_alive(n, kind) {
@@ -2895,6 +2930,9 @@ impl<H: RunHost> Runs<H> {
                 .release(node_id)
                 .map_err(|e| format!("{}: {e}", active_label(a, node_id)))?;
         }
+        // Grava o ▶ já: com as entradas ainda faltando, o `advance` não
+        // grava nada, e o boot depois de um ⌘Q a seguraria de novo.
+        self.publish_current(run_id);
         self.advance(run_id);
         Ok(())
     }
@@ -3050,16 +3088,25 @@ impl<H: RunHost> Runs<H> {
         self.halt(run_id, false)
     }
 
-    /// "Encerrar todas as sessões" (D6): o ■ Parar de cada run aberto e dos
-    /// agentes vivos de run já fechado. Os runs fecham parados, como no ■ do
-    /// dono — nada vai ao "Retomar": quem mandou parar foi ele.
-    pub fn stop_all(&self) {
+    /// Os runs que o "Encerrar todas as sessões" (D6) encerra: os abertos e
+    /// os já fechados com agente vivo. Lidos quando a confirmação abre, para
+    /// o encerrar valer só para o que ela contou.
+    pub fn open_runs(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.active.lock().keys().cloned().collect();
         ids.extend(self.agents.lock().keys().cloned());
         ids.sort();
         ids.dedup();
+        ids
+    }
+
+    /// "Encerrar todas as sessões" (D6): o ■ Parar de cada run de `ids`
+    /// ([`Runs::open_runs`] de quando a confirmação abriu). Os runs fecham
+    /// parados, como no ■ do dono — nada vai ao "Retomar": quem mandou parar
+    /// foi ele. O run que começou com a confirmação na tela segue rodando:
+    /// ela não o contou (D6 fatia 3).
+    pub fn stop_these(&self, ids: &[String]) {
         for id in ids {
-            let _ = self.halt(&id, false);
+            let _ = self.halt(id, false);
         }
     }
 
@@ -7043,6 +7090,24 @@ impl<H: RunHost> Runs<H> {
         previous: &HashSet<String>,
         load: &dyn Fn(&str) -> Result<Option<Graph>, String>,
     ) {
+        self.restore_on_boot(alive, previous, &|| false, load);
+    }
+
+    /// [`Runs::restore_with`] do boot, sabendo se há outro TYBA aberto
+    /// (`others`, perguntado só quando preciso). O banco é o mesmo: o run
+    /// `running` sem sessão viva no daemon pode ser de lá — entre um nó e
+    /// outro, ou num nó que não abre sessão —, e fechá-lo aqui o daria por
+    /// interrompido debaixo do outro app. Com outro aberto, ele fica como
+    /// está (D6 fatia 3; na dúvida, não mexe).
+    pub fn restore_on_boot(
+        &self,
+        alive: &HashMap<String, bool>,
+        previous: &HashSet<String>,
+        others: &dyn Fn() -> bool,
+        load: &dyn Fn(&str) -> Result<Option<Graph>, String>,
+    ) {
+        // Feita no máximo uma vez, e só se algum run precisar.
+        let mut asked: Option<bool> = None;
         let t = now();
         let running = match self.store.list_running_orbit_runs() {
             Ok(runs) => runs,
@@ -7079,6 +7144,17 @@ impl<H: RunHost> Runs<H> {
             if sessions.iter().any(|s| alive.get(s) == Some(&true)) {
                 eprintln!(
                     "[orbit] boot: execução {} é de outro TYBA aberto: fica como está",
+                    run.id
+                );
+                continue;
+            }
+            if !sessions
+                .iter()
+                .any(|s| alive.contains_key(s) || previous.contains(s))
+                && *asked.get_or_insert_with(others)
+            {
+                eprintln!(
+                    "[orbit] boot: execução {} sem sessão no daemon com outro TYBA aberto: fica como está",
                     run.id
                 );
                 continue;
@@ -7146,19 +7222,67 @@ impl<H: RunHost> Runs<H> {
                 }
             }
         }
-        if !lost.is_empty() {
-            let mut list = self.interrupted.lock();
-            for item in lost {
-                if !list
-                    .iter()
-                    .any(|i| i.run_id == item.run_id && i.node_id == item.node_id)
-                {
-                    list.push(item);
-                }
-            }
-            super::resume::save(&self.store, &list);
-            self.host.emit_interrupted(&list);
+        self.add_interrupted(lost);
+    }
+
+    /// Soma `lost` à lista do "Retomar" (sem repetir), grava e avisa.
+    fn add_interrupted(&self, lost: Vec<Interrupted>) {
+        if lost.is_empty() {
+            return;
         }
+        let mut list = self.interrupted.lock();
+        for item in lost {
+            if !list
+                .iter()
+                .any(|i| i.run_id == item.run_id && i.node_id == item.node_id)
+            {
+                list.push(item);
+            }
+        }
+        super::resume::save(&self.store, &list);
+        self.host.emit_interrupted(&list);
+    }
+
+    /// Boot com o daemon que não respondeu ao `List` (D6 fatia 3). Antes, o
+    /// run `running` ficava aberto sem `Active`: nada o movia e o ■ não o
+    /// achava. Agora fecha como no boot sem o daemon ([`Runs::new`]), mas com
+    /// TODA sessão dele tida por viva lá — sem a lista, ninguém sabe: nada
+    /// morre, nada vai ao "Retomar" (seriam dois agentes na mesma conversa),
+    /// o nó guarda a sessão e a conversa com o motivo ([`daemon_unlisted`]) e
+    /// o run vai à marca [`KEPT_CLOSED_KEY`]. O boot seguinte que listar o
+    /// daemon religa o agente ao nó do run fechado ou, sem ele lá, o retoma.
+    /// Com outro TYBA aberto (`others`) nada muda: o run pode ser de lá.
+    pub fn close_unlisted(&self, others: &dyn Fn() -> bool) {
+        let running = match self.store.list_running_orbit_runs() {
+            Ok(runs) => runs,
+            Err(e) => {
+                eprintln!("[orbit] boot: execuções abertas ilegíveis ({e}); nada fecha");
+                return;
+            }
+        };
+        if running.is_empty() || others() {
+            return;
+        }
+        take_mark(&self.store, KEPT_SESSIONS_KEY);
+        let t = now();
+        let mut lost = Vec::new();
+        let mut kept = Vec::new();
+        for run in running {
+            let id = run.id.clone();
+            let sessions: HashSet<String> = run
+                .nodes
+                .values()
+                .filter_map(|n| n.session_id.clone())
+                .collect();
+            let (gone, elsewhere) =
+                close_kept_elsewhere(&self.store, run, &sessions, daemon_unlisted, t);
+            lost.extend(gone);
+            if elsewhere {
+                kept.push(id);
+            }
+        }
+        add_mark(&self.store, KEPT_CLOSED_KEY, kept);
+        self.add_interrupted(lost);
     }
 
     /// O run que nada religa fecha como interrompido ([`Run::close_interrupted`]),
@@ -7266,11 +7390,10 @@ impl<H: RunHost> Runs<H> {
         let (run_id, graph_id) = (run.id.clone(), run.graph_id.clone());
         let mut sched = Scheduler::new(&active_graph, run_id.clone(), run.started_at);
         sched.run = run;
-        for id in super::integration::manual_nodes(&active_graph, &integrations) {
-            if sched.status(&id) == Some(NodeStatus::Waiting) {
-                sched.hold(&id);
-            }
-        }
+        sched.hold_again(super::integration::manual_nodes(
+            &active_graph,
+            &integrations,
+        ));
         let created: HashSet<String> = sched
             .run
             .created
@@ -10230,7 +10353,7 @@ mod tests {
             .unwrap();
         let process_session = open.nodes["p"].session_id.clone().unwrap();
 
-        runs.stop_all();
+        runs.stop_these(&runs.open_runs());
 
         let open = runs.get(&open.id).unwrap();
         assert_eq!(open.status, RunStatus::Stopped);
@@ -10240,6 +10363,32 @@ mod tests {
         assert!(runs.get(&closed.id).unwrap().live_agents.is_empty());
         assert!(runs.interrupted().is_empty(), "{:?}", runs.interrupted());
         assert!(runs.active.lock().is_empty());
+    }
+
+    /// D6 fatia 3: o run que começa com a confirmação do "Encerrar todas" na
+    /// tela não foi contado por ela, e segue rodando.
+    #[cfg(unix)]
+    #[test]
+    fn stop_these_leaves_the_run_that_started_after_the_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let counted = runs
+            .start_now(graph(vec![process("p", "sleep 30")], vec![]), vec![])
+            .unwrap();
+        let ids = runs.open_runs();
+        assert_eq!(ids, vec![counted.id.clone()]);
+        let mut other = graph(vec![process("q", "sleep 30")], vec![]);
+        other.id = "g-2".into();
+        let later = runs.start_now(other, vec![]).unwrap();
+        let later_session = later.nodes["q"].session_id.clone().unwrap();
+
+        runs.stop_these(&ids);
+
+        assert_eq!(runs.get(&counted.id).unwrap().status, RunStatus::Stopped);
+        let later = runs.get(&later.id).unwrap();
+        assert_eq!(later.status, RunStatus::Running);
+        assert!(host.pool.is_alive(later_session.parse().unwrap()));
+        runs.stop_these(&[later.id]);
     }
 
     /// Run fechado, agente vivo depois do turno: apagar o nó mata a sessão.
@@ -10497,6 +10646,35 @@ mod tests {
         s.release("m").unwrap();
         assert_eq!(s.ready(), vec!["m".to_string()]);
         assert!(s.release("m").is_err(), "▶ duas vezes");
+    }
+
+    /// D6 fatia 3: o `Scheduler` refeito no boot (do run gravado) não segura
+    /// de novo a integração manual que o dono já soltou com o ▶.
+    #[test]
+    fn a_released_manual_node_is_not_held_again_by_the_boot() {
+        let g = graph(
+            vec![
+                process("p", "x"),
+                integration_node("m", "i"),
+                integration_node("n", "i"),
+            ],
+            vec![
+                edge("e1", "p", "m", EdgeKind::Log),
+                edge("e2", "p", "n", EdgeKind::Log),
+            ],
+        );
+        let mut s = Scheduler::new(&g, "r".into(), 0);
+        s.hold("m");
+        s.hold("n");
+        s.mark_running("p", 1);
+        s.release("m").unwrap();
+        let saved: Run = serde_json::from_str(&serde_json::to_string(s.run()).unwrap()).unwrap();
+
+        let mut back = Scheduler::new(&g, "r".into(), 0);
+        back.run = saved;
+        back.hold_again(["m".to_string(), "n".to_string()]);
+        back.finish("p", ok(), 2);
+        assert_eq!(back.ready(), vec!["m".to_string()], "só o solto roda");
     }
 
     fn wait_status(runs: &Runs<Arc<PtyHost>>, run: &str, node: &str, want: NodeStatus) -> Run {
@@ -12897,6 +13075,55 @@ mod tests {
             let list: Vec<String> = runs.interrupted().into_iter().map(|i| i.node_id).collect();
             assert_eq!(list, vec!["a".to_string()], "marked_before={marked_before}");
         }
+    }
+
+    /// D6 fatia 3: o daemon não respondeu ao `List` no boot. O run aberto
+    /// fecha (antes ficava `running` sem `Active`), sem matar nada e sem
+    /// mandar o agente ao "Retomar" — ele pode estar vivo lá —, e o boot
+    /// seguinte que listar o daemon decide.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlisted_daemon_closes_the_open_run_without_resume_or_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let ((runs, host, _app), _g, run_id, sa) = quit_mid_first_turn(dir.path(), &store);
+
+        runs.close_unlisted(&|| false);
+
+        let r = store.get_orbit_run(&run_id).unwrap().unwrap();
+        assert_ne!(r.status, RunStatus::Running, "{r:?}");
+        assert_eq!(r.nodes["a"].session_id.as_deref(), Some(sa.as_str()));
+        assert!(r.nodes["a"].resume.is_some());
+        assert_eq!(r.nodes["a"].reason.as_deref(), Some(DAEMON_UNLISTED));
+        assert!(runs.interrupted().is_empty(), "{:?}", runs.interrupted());
+        assert!(host.orphans.lock().is_empty());
+        assert!(read_mark(&store, KEPT_CLOSED_KEY).contains(&run_id));
+        drop(runs);
+
+        // O boot seguinte lista o daemon e ele não tem mais o agente: Retomar.
+        let (runs, _host, _app) = pty_runs_restoring(dir.path().join("runs"), Arc::clone(&store));
+        runs.restore(&HashMap::new(), &saved(&store));
+        let list: Vec<String> = runs.interrupted().into_iter().map(|i| i.node_id).collect();
+        assert_eq!(list, vec!["a".to_string()]);
+    }
+
+    /// D6 fatia 3: com outro TYBA aberto no mesmo banco, o run aberto sem
+    /// sessão no daemon pode ser dele: nem o boot que listou nem o que não
+    /// listou o fecham.
+    #[cfg(unix)]
+    #[test]
+    fn with_another_instance_open_a_run_without_sessions_here_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let ((runs, host, _app), _g, run_id, _sa) = quit_mid_first_turn(dir.path(), &store);
+
+        runs.close_unlisted(&|| true);
+        runs.restore_on_boot(&HashMap::new(), &HashSet::new(), &|| true, &saved(&store));
+
+        let r = store.get_orbit_run(&run_id).unwrap().unwrap();
+        assert_eq!(r.status, RunStatus::Running, "{r:?}");
+        assert!(runs.interrupted().is_empty(), "{:?}", runs.interrupted());
+        assert!(host.orphans.lock().is_empty());
     }
 
     /// D6: "Encerrar" no aviso (ou na aba, ou no menu) vale como o ■: o

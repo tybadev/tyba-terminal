@@ -2797,20 +2797,27 @@ impl PtyPool {
         }
     }
 
-    /// "Encerrar todas as sessões" (D6): derruba todo processo do pool, menos
-    /// os de `keep` (as sessões SSH: o tmux segue no host), como o
+    /// Os ids que o pool segura agora (o "Encerrar todas" os lê quando a
+    /// confirmação abre).
+    pub fn ids(&self) -> std::collections::HashSet<PtyId> {
+        self.ptys.lock().keys().copied().collect()
+    }
+
+    /// "Encerrar todas as sessões" (D6): derruba os processos de `only` — o
+    /// que a confirmação contou, sem as sessões SSH (o tmux segue no host);
+    /// a sessão aberta depois dela fica (D6 fatia 3) —, como o
     /// [`Self::kill_all`] — o grupo inteiro (princípio 9), a sessão POSIX da
     /// efêmera e, no daemon, a varredura com que cada uma nasceu — mas, como o
     /// [`Self::terminate`], deixa os handles: cada aba vê a saída e fica como
     /// terminou. O líder local é colhido como no `terminate` (`child.kill`
     /// espera ele sair): não fica zumbi. O kill pelo daemon é um pedido no
     /// socket e sai fora do lock do pool (quem colhe lá é o daemon).
-    pub fn terminate_all(&self, keep: &std::collections::HashSet<PtyId>) {
+    pub fn terminate_these(&self, only: &std::collections::HashSet<PtyId>) {
         let mut remote = Vec::new();
         {
             let mut ptys = self.ptys.lock();
             for (id, handle) in ptys.iter_mut() {
-                if keep.contains(id) {
+                if !only.contains(id) {
                     continue;
                 }
                 if handle.remote {
@@ -4896,7 +4903,9 @@ mod tests {
             .map(|(id, _)| *id)
             .unwrap();
 
-        pool.terminate_all(&[kept].into());
+        let counted: std::collections::HashSet<_> =
+            pool.ids().into_iter().filter(|id| *id != kept).collect();
+        pool.terminate_these(&counted);
 
         // O filho que ignora o SIGHUP é a prova do grupo inteiro; o líder,
         // colhido como no `terminate`, não fica zumbi (gate do #490).
@@ -4909,7 +4918,7 @@ mod tests {
         assert_eq!(pool.ptys.lock().len(), 3, "as abas sumiram");
         assert!(
             is_alive(kept_leader) && is_alive(kept_child),
-            "a de `keep` (SSH) fica"
+            "a de fora da conta (SSH, ou aberta depois) fica"
         );
         pool.kill_all();
         assert!(wait_dead(kept_child, Duration::from_secs(2)));
@@ -5453,7 +5462,7 @@ mod daemon_pool_tests {
             .expect("a aba saiu");
         assert_eq!(table(&daemon).len(), 2);
 
-        pool.terminate_all(&std::collections::HashSet::new());
+        pool.terminate_these(&pool.ids());
 
         alive_exit
             .recv_timeout(Duration::from_secs(10))

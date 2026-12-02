@@ -177,6 +177,7 @@ mod tests {
             events: Vec::new(),
             waiting_you: None,
             resume: None,
+            released: false,
         };
         if started {
             n.status = NodeStatus::Done;
