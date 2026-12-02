@@ -1714,14 +1714,14 @@ fn process_tap(
 ) -> (crate::pty::OutputTap, std::sync::mpsc::Receiver<String>) {
     let (tx, printed) = std::sync::mpsc::channel::<String>();
     let mut tx = watch.then_some(tx);
-    let mut log = log.on_line(move |line| {
+    let log = log.on_line(move |line| {
         if let Some(url) = tx.as_ref().and_then(|_| super::log::printed_url(line)) {
             if let Some(tx) = tx.take() {
                 let _ = tx.send(url);
             }
         }
     });
-    (Box::new(move |bytes| log.feed(bytes)), printed)
+    (Box::new(log), printed)
 }
 
 /// O que a largada de um nó deixa no disco para o boot que religa a sessão
@@ -17061,7 +17061,7 @@ mod tests {
 
         // Com o app reaberto: o resto da saída, o `.exit` e o fim do PTY.
         let mut tap = host.taps.lock().remove(&sp).expect("o tap religou");
-        tap(b"depois\r\n");
+        tap.feed(b"depois\r\n");
         drop(tap);
         let out = root.join(&run.id).join("p").join("out");
         std::fs::write(out.join(".exit"), "0\n").unwrap();
@@ -17229,7 +17229,7 @@ mod tests {
         assert_eq!(runs.get(&run.id).unwrap().status, RunStatus::Running);
 
         let mut tap = host.taps.lock().remove(&sp).expect("o tap religou");
-        tap(b"depois\r\n");
+        tap.feed(b"depois\r\n");
         drop(tap);
         let out = root.join(&run.id).join("p").join("out");
         assert!(std::fs::read_to_string(out.join("log.txt"))
@@ -17283,7 +17283,7 @@ mod tests {
         );
 
         let mut tap = host.taps.lock().remove(&sp).expect("o tap religou");
-        tap(b"depois\r\n");
+        tap.feed(b"depois\r\n");
         drop(tap);
         let out = root.join(&run.id).join("p").join("out");
         assert!(std::fs::read_to_string(out.join("log.txt"))
