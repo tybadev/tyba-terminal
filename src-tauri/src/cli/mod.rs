@@ -245,6 +245,7 @@ fn agent_of(session: &Session) -> Option<AgentEntry> {
             name: match runner {
                 AgentRunnerKind::ClaudeCode => "claude".into(),
                 AgentRunnerKind::Codex => "codex".into(),
+                AgentRunnerKind::Opencode => "opencode".into(),
                 AgentRunnerKind::Custom(name) => redact::redact(name).into_owned(),
             },
             state: Some(

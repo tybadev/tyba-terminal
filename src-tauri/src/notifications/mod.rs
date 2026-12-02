@@ -190,12 +190,13 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// `"claude" | "codex" | nome do custom`; `None` fora de sessão de agente.
+/// `"claude" | "codex" | "opencode" | nome do custom`; `None` fora de sessão de agente.
 fn agent_name(kind: &SessionKind) -> Option<String> {
     match kind {
         SessionKind::Agent { runner } => Some(match runner {
             AgentRunnerKind::ClaudeCode => "claude".to_string(),
             AgentRunnerKind::Codex => "codex".to_string(),
+            AgentRunnerKind::Opencode => "opencode".to_string(),
             AgentRunnerKind::Custom(name) => name.clone(),
         }),
         _ => None,

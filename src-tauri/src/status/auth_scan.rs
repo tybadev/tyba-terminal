@@ -44,7 +44,7 @@ const CLAUDE_PATTERNS: &[(&str, AuthAlertKind)] = &[
 pub fn patterns_for(kind: &AgentRunnerKind) -> &'static [(&'static str, AuthAlertKind)] {
     match kind {
         AgentRunnerKind::ClaudeCode => CLAUDE_PATTERNS,
-        AgentRunnerKind::Codex | AgentRunnerKind::Custom(_) => &[],
+        AgentRunnerKind::Codex | AgentRunnerKind::Opencode | AgentRunnerKind::Custom(_) => &[],
     }
 }
 

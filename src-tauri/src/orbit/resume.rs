@@ -105,6 +105,11 @@ pub fn interrupted_agents(
             if n.status == NodeStatus::Waiting || !alive(session) || !dir_ok(&resume.dir) {
                 return None;
             }
+            // Sem Retomar no OpenCode no v1 (dono, 2026-12-02), mesmo que um
+            // id de conversa apareça: o runner dele ignora o `resume`.
+            if resume.runner == Runner::Opencode {
+                return None;
+            }
             let conversation = conversation(session)
                 .or_else(|| resume.conversation.clone())
                 .filter(|c| crate::agent::conversation::is_plausible(c))?;
@@ -252,6 +257,20 @@ mod tests {
         assert!(interrupted_agents(&run, Some(&saved), 9, |_| true, |_| None).is_empty());
         let (run, _) = run_with_agents();
         assert!(interrupted_agents(&run, None, 9, |_| true, |_| None).is_empty());
+    }
+
+    #[test]
+    fn opencode_agents_are_never_listed() {
+        let (mut run, saved) = run_with_agents();
+        for conversation in [None, Some(CONV_A)] {
+            let r = run.nodes.get_mut("a").unwrap().resume.as_mut().unwrap();
+            r.runner = Runner::Opencode;
+            r.conversation = conversation.map(str::to_string);
+            assert!(
+                interrupted_agents(&run, Some(&saved), 9, |_| true, |_| None).is_empty(),
+                "{conversation:?}"
+            );
+        }
     }
 
     #[test]

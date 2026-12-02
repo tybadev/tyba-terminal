@@ -30,6 +30,7 @@ pub fn runner_kind(runner: Runner) -> AgentRunnerKind {
     match runner {
         Runner::Claude => AgentRunnerKind::ClaudeCode,
         Runner::Codex => AgentRunnerKind::Codex,
+        Runner::Opencode => AgentRunnerKind::Opencode,
     }
 }
 
@@ -255,6 +256,7 @@ fn describe(
             let runner = match runner {
                 Runner::Claude => "Claude",
                 Runner::Codex => "Codex",
+                Runner::Opencode => "OpenCode",
             };
             let role = super::talk::clean_title(role.trim());
             if role.is_empty() {
