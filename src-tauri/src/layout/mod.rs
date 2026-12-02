@@ -1183,6 +1183,11 @@ impl LayoutManager {
         find_session_pane(&inner.workspaces, session).map(|(ws, _, _)| ws)
     }
 
+    pub fn tab_of_session(&self, session: SessionId) -> Option<TabId> {
+        let inner = self.inner.read();
+        find_session_pane(&inner.workspaces, session).map(|(_, tab, _)| tab)
+    }
+
     pub fn pane_of_session(&self, session: SessionId) -> Option<PaneId> {
         let inner = self.inner.read();
         find_session_pane(&inner.workspaces, session).map(|(_, _, pane)| pane)

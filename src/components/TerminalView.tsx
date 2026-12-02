@@ -313,6 +313,11 @@ interface Props {
    * um shell novo no pane. Vence a faixa de sempre (ver `exitedBar`).
    */
   previousVersion?: boolean;
+  /**
+   * D7 (c): a sessão desta aba segue aberta em outro TYBA. A faixa diz isso,
+   * sem ação: nada de reabrir nem retomar aqui. Vence as outras.
+   */
+  elsewhere?: boolean;
   onEndPrevious?: () => void;
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
@@ -535,6 +540,7 @@ export function TerminalView({
   remoteNotice,
   resumeNotice,
   previousVersion = false,
+  elsewhere = false,
   onEndPrevious,
   previousError = null,
   onReopenShell,
@@ -1438,6 +1444,7 @@ export function TerminalView({
     previousVersion,
     exitedSessionNotice(authAlert?.kind ?? null, resumeNotice ?? null),
     Boolean(onReopenShell),
+    elsewhere,
   );
   const exitedNotice = bar?.kind === "exited" ? bar.notice : null;
 
@@ -1467,6 +1474,14 @@ export function TerminalView({
         onAction={onResumeShell}
         dismissLabel={onDismissShellResume ? i18n.t("agentResumeIgnore") : undefined}
         onDismiss={onDismissShellResume}
+      />
+    )}
+    {bar?.kind === "elsewhere" && rect && visible && exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="amber"
+        icon={<Info size={12} weight="fill" />}
+        message={i18n.t("otherInstanceTab")}
       />
     )}
     {bar?.kind === "previous" && rect && visible && exited && (

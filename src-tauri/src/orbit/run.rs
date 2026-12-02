@@ -12733,8 +12733,8 @@ mod tests {
         assert!(host.orphans.lock().is_empty());
     }
 
-    /// D5 fatia 3: duas instâncias no mesmo daemon e banco (TYBA Dev de uso
-    /// e build de teste de PR). A sessão ligada a outro app não é religada
+    /// D5 fatia 3: duas instâncias da mesma versão do app, no mesmo daemon
+    /// e banco (TYBA Dev de uso e build de teste de PR). A sessão ligada a outro app não é religada
     /// nem morta, e o run dela fica como está; a do Orbit que ninguém
     /// reclama morre.
     #[cfg(unix)]

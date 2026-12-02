@@ -1016,7 +1016,7 @@ pub fn connect_or_start(socket: &Path) -> Result<Arc<DaemonClient>, String> {
 
 /// [`connect_or_start`] com o jeito de subir o daemon na mão (o teste não
 /// sobe o próprio binário).
-fn connect_or_start_with(
+pub(super) fn connect_or_start_with(
     socket: &Path,
     start: impl FnOnce() -> Result<(), String>,
 ) -> Result<Arc<DaemonClient>, String> {

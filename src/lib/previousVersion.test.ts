@@ -16,6 +16,13 @@ describe("exitedBar", () => {
     expect(exitedBar(false, null)).toBeNull();
   });
 
+  it("a aba aberta em outro TYBA mostra a faixa dela, sem Retomar nem Abrir shell", () => {
+    expect(exitedBar(false, { resume: true }, true, true)).toEqual({
+      kind: "elsewhere",
+    });
+    expect(exitedBar(true, null, false, true)).toEqual({ kind: "elsewhere" });
+  });
+
   it("o shell que acabou sem fechar a aba oferece abrir um shell novo", () => {
     expect(exitedBar(false, null, true)).toEqual({ kind: "reopen" });
   });

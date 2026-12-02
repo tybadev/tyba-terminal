@@ -374,6 +374,7 @@ import {
   type UpdateStatus,
   type BootFailure,
   previousVersionSessions,
+  otherInstanceSessions,
   endPreviousSession,
   onPreviousVersionChanged,
   reopenShellTab,
@@ -971,6 +972,22 @@ export default function App() {
   const [previousTabs, setPreviousTabs] = useState<Set<SessionId>>(
     () => new Set(),
   );
+  // D7 (c): abas cuja sessão segue aberta em outro TYBA. Quem decide é o
+  // core, no boot; aqui só a faixa, sem reabrir nem retomar.
+  const [elsewhereTabs, setElsewhereTabs] = useState<Set<SessionId>>(
+    () => new Set(),
+  );
+  useEffect(() => {
+    let cancelled = false;
+    void otherInstanceSessions()
+      .then((ids) => {
+        if (!cancelled) setElsewhereTabs(new Set(ids));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   // O "Encerrar" que não matou a sessão lá: o erro fica na faixa da aba.
   const [previousErrors, setPreviousErrors] = useState<
     Map<SessionId, string>
@@ -4337,10 +4354,16 @@ export default function App() {
       const ws = layout.workspaces.find((w) => w.id === id);
       const running = ws ? workspaceRunningAgent(ws, sessionById) : null;
       if (!(await confirmCloseWithRunningAgent(running))) return;
-      await closeWorkspace(id);
+      // O core recusa fechar sessão aberta em outro TYBA: a recusa vira aviso.
+      try {
+        await closeWorkspace(id);
+      } catch (e) {
+        toastError(t("closeFailed"), translateError(e, t));
+        return;
+      }
       await refreshSessions();
     },
-    [layout.workspaces, sessionById, confirmCloseWithRunningAgent, refreshSessions],
+    [layout.workspaces, sessionById, confirmCloseWithRunningAgent, refreshSessions, t],
   );
 
   /** Editores com alteração não salva que fechar esta aba levaria junto: o
@@ -4387,14 +4410,25 @@ export default function App() {
         ? paneRunningAgent(activeTab.root, activeTab.active_pane, sessionById)
         : null;
       if (!(await confirmCloseWithRunningAgent(running))) return;
-      await closePaneAnimated(activeTab.active_pane);
+      try {
+        await closePaneAnimated(activeTab.active_pane);
+      } catch (e) {
+        toastError(t("closeFailed"), translateError(e, t));
+        return;
+      }
     } else {
       const running = tabRunningAgent(activeTab, sessionById);
       if (!(await confirmCloseWithRunningAgent(running))) return;
-      await closeTab(activeTab.id);
+      try {
+        await closeTab(activeTab.id);
+      } catch (e) {
+        toastError(t("closeFailed"), translateError(e, t));
+        return;
+      }
     }
     await refreshSessions();
   }, [
+    t,
     sideView,
     activeWorkspace,
     activeTab,
@@ -4413,10 +4447,16 @@ export default function App() {
       const running = tab ? tabRunningAgent(tab, sessionById) : null;
       if (!(await confirmCloseWithRunningAgent(running))) return;
       if (tab && !(await confirmCloseDirtyEditors(tab))) return;
-      await closeTab(id);
+      try {
+        await closeTab(id);
+      } catch (e) {
+        toastError(t("closeFailed"), translateError(e, t));
+        return;
+      }
       await refreshSessions();
     },
     [
+      t,
       layout.workspaces,
       sessionById,
       confirmCloseWithRunningAgent,
@@ -6385,10 +6425,13 @@ export default function App() {
             }
             onDismissResume={() => dismissResumeInvite(s.id)}
             previousVersion={previousTabs.has(s.id)}
+            elsewhere={elsewhereTabs.has(s.id)}
             onEndPrevious={() => endPrevious(s.id)}
             previousError={previousErrors.get(s.id) ?? null}
             onReopenShell={
-              s.kind.type === "shell" && !previousTabs.has(s.id)
+              s.kind.type === "shell" &&
+              !previousTabs.has(s.id) &&
+              !elsewhereTabs.has(s.id)
                 ? () =>
                     void reopenShellTab(s.id).catch((e) =>
                       toastError(t("shellReopen"), translateError(e, t)),

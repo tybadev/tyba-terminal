@@ -61,13 +61,10 @@ Linux has no menu bar yet, so this item doesn't exist there. To end sessions, cl
 
 ## Sessions in a previous version
 
-When TYBA is updated with sessions running, what happens depends on the process that holds the terminals:
+When TYBA is updated to a new version with sessions running, they stay alive in the previous version, but they don't come back in the new one. On launch, TYBA warns you with the **"Sessões numa versão anterior"** dialog (sessions in a previous version) and asks whether to end them:
 
-- **The update didn't change that process**: the new TYBA connects to the same process and the sessions come back like on any reopen.
-- **The update changed that process:** the sessions stay alive in the previous version's process, but they don't come back in the new one. On launch, TYBA warns you with the **"Sessões numa versão anterior"** dialog (sessions in a previous version) and asks whether to end them:
-
-  - **Deixar rodando** (keep running, the default): they stay as they are. Each one's tab shows the bar *"This session is still running in a previous version of TYBA and does not come back in this one."* and an **End** button just for it.
-  - **Encerrar** (end): TYBA ends all of them.
+- **Deixar rodando** (keep running, the default): they stay as they are. Each one's tab shows the bar *"This session is still running in a previous version of TYBA and does not come back in this one."* and an **End** button just for it.
+- **Encerrar** (end): TYBA ends all of them.
 
 The **End all sessions…** menu item also counts and ends the ones in the previous version.
 

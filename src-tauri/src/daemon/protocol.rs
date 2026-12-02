@@ -19,10 +19,12 @@ use uuid::Uuid;
 /// mataria só o grupo do líder de uma sessão do Orbit, e os jobs de fundo
 /// do shell (cada um no próprio grupo) ficariam órfãos.
 /// v6 (D5, fatia 3): o `attached` do `PtyInfo` — sem ele, o boot de uma
-/// segunda instância (TYBA Dev de uso e build de teste no mesmo daemon)
-/// religaria ou mataria o PTY que a primeira está usando.
-/// A versão está no nome do socket (`daemon-v6.sock`, D6): versões
-/// diferentes têm daemons diferentes, e o app fala com o de outra versão só
+/// segunda instância (TYBA Dev de uso e build de teste da mesma versão do
+/// app, no mesmo daemon) religaria ou mataria o PTY que a primeira está
+/// usando.
+/// A versão está no nome do socket, junto com a do app
+/// (`daemon-v6-2.0.0.sock`; D6, e a do app no D7 (c)): versões diferentes
+/// têm daemons diferentes, e o app fala com o de outra versão só
 /// para listar e encerrar as sessões que seguem lá
 /// ([`super::previous`]). Por isso `Hello`, `List`, `Kill` e as respostas
 /// `HelloOk`, `Ptys`, `Ok` e `Error` (com a recusa "protocolo do daemon é a

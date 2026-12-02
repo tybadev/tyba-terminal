@@ -28,12 +28,15 @@ const DAEMON_MODE: &str = "_daemon";
 
 /// Na mesma pasta privada do canal e da CLI (`tyba` ou `tyba-dev`, por
 /// usuário): o app instalado e o build de dev têm daemons separados. Um
-/// socket (e uma trava) por versão do protocolo (D6): o app atualizado sobe
-/// o daemon dele com o de antes ainda vivo, e encontra o de antes pelo nome
-/// ([`previous`]).
+/// socket (e uma trava) por versão do protocolo e por versão do app (D6; a
+/// do app no D7, decisão (c) do dono): o app atualizado sobe o daemon dele
+/// com o de antes ainda vivo, e encontra o de antes pelo nome
+/// ([`previous`]). Builds Dev da mesma versão dividem o daemon.
 pub fn resolve_daemon_socket_path() -> PathBuf {
+    let (v, app) = previous::own_ident();
+    let app = app.expect("este app tem versão");
     crate::hook_ipc::channel::resolve_channel_socket_path()
-        .with_file_name(previous::socket_name(protocol::PROTOCOL_VERSION))
+        .with_file_name(previous::socket_name(v, &app))
 }
 
 /// `tyba _daemon` no `main`, antes do app.
