@@ -26,11 +26,6 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// parada não depende de alguém conectar pelo nome do socket, que pode ter
 /// sido apagado de fora.
 const ACCEPT_TICK: Duration = Duration::from_millis(200);
-/// Prazo de escrita no socket de uma conexão (D6). O app vivo lê o que
-/// chega em milissegundos; parado isso tudo sem andar um byte é cliente que
-/// não lê — uma conexão do mesmo usuário que deu `attach` e largou —, e ela
-/// cai: senão seguraria a saída do PTY (e a aba do app) para sempre.
-const WRITE_STALL: Duration = Duration::from_secs(120);
 /// Sem PTY e sem conexão por este tempo, o daemon sai (D6). Com o app aberto
 /// a conexão de controle o segura; o que este prazo cobre é a subida (o app
 /// sobe o daemon e conecta em milissegundos, e desiste em 3 s) e o vão de um
@@ -43,7 +38,6 @@ pub struct Server {
     next_conn: AtomicU64,
     connections: Arc<AtomicUsize>,
     shutdown: AtomicBool,
-    write_stall: Duration,
     /// A admissão de uma conexão e a decisão de sair por ociosidade, uma de
     /// cada vez: nenhuma conexão entra entre "ninguém ligado" e a parada, e
     /// por isso nenhum PTY nasce num daemon que já decidiu sair.
@@ -60,17 +54,11 @@ impl Drop for ConnGuard {
 
 impl Server {
     pub fn new(host: Arc<Host>) -> Arc<Self> {
-        Self::with_write_stall(host, WRITE_STALL)
-    }
-
-    /// [`Server::new`] com o prazo de escrita na mão (o teste não espera 2 min).
-    pub(super) fn with_write_stall(host: Arc<Host>, write_stall: Duration) -> Arc<Self> {
         Arc::new(Server {
             host,
             next_conn: AtomicU64::new(1),
             connections: Arc::new(AtomicUsize::new(0)),
             shutdown: AtomicBool::new(false),
-            write_stall,
             gate: Mutex::new(()),
         })
     }
@@ -136,8 +124,9 @@ impl Server {
 
     /// Sai sozinho (D6): sem PTY e sem conexão por `grace` seguidos, para o
     /// laço do [`Server::serve`] (que vê a parada sozinho, sem conexão pelo
-    /// nome) — quem o chamou solta a trava e o socket ao sair. PTY que saiu e ainda está na tabela conta como PTY: a sessão
-    /// do Orbit que saiu com o app fechado é religada no boot para o nó
+    /// nome) — quem o chamou solta a trava e o socket ao sair. PTY que saiu
+    /// e ainda está na tabela conta como PTY: a sessão do Orbit que saiu com
+    /// o app fechado é religada no boot para o nó
     /// fechar pela saída (#485). A aba da grade que saiu não fica: o app a
     /// tira com `Kill` no ⌘Q ou no boot.
     pub fn exit_when_idle(self: &Arc<Self>, grace: Duration) {
@@ -182,12 +171,6 @@ impl Server {
         let Ok(write_half) = stream.try_clone() else {
             return;
         };
-        if write_half
-            .set_write_timeout(Some(self.write_stall))
-            .is_err()
-        {
-            return;
-        }
         let (outbox, queue) = std::sync::mpsc::sync_channel::<Frame<Reply>>(OUTBOX_FRAMES);
         let writer = std::thread::Builder::new()
             .name(format!("daemon-out-{conn}"))
