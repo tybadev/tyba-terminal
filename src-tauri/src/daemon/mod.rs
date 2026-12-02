@@ -11,11 +11,10 @@
 //! no Linux; sem daemon (não subiu) e no Windows, os PTYs nascem no app.
 
 pub mod client;
-pub mod endpoint;
-pub mod host;
 pub mod previous;
-pub mod protocol;
-pub mod server;
+// O lado servidor mora no crate `tyba-ptyd` (sem Tauri); daqui, os caminhos
+// de sempre.
+pub use tyba_ptyd::{endpoint, host, protocol, server};
 
 #[cfg(test)]
 mod tests;
@@ -113,4 +112,14 @@ fn serve_until_idle(socket: &Path, grace: Duration) -> i32 {
     server.serve(&published.listener);
     drop(published);
     0
+}
+
+#[cfg(test)]
+mod version_tests {
+    /// O nome do socket leva a versão do app: o `tyba-ptyd` remoto só acha o
+    /// mesmo socket se as versões andarem juntas.
+    #[test]
+    fn ptyd_crate_version_matches_the_app() {
+        assert_eq!(tyba_ptyd::VERSION, env!("CARGO_PKG_VERSION"));
+    }
 }

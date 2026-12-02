@@ -21,7 +21,7 @@ use observe::ScreenPipe;
 mod capture;
 mod holdback;
 mod observe;
-pub(crate) mod session_kill;
+pub(crate) use tyba_ptyd::session_kill;
 pub mod tmux_control;
 
 #[cfg(target_os = "windows")]
@@ -3099,35 +3099,9 @@ fn watch_leader_exit(id: PtyId, sid: u32, leader_start: Option<u64>, reaped: Arc
         });
 }
 
+pub(crate) use tyba_ptyd::process_group::kill_process_group;
 #[cfg(unix)]
-pub(crate) fn kill_process_group(leader_pid: u32) -> std::io::Result<()> {
-    signal_process_group(leader_pid, libc::SIGKILL)
-}
-
-#[cfg(unix)]
-fn signal_process_group(leader_pid: u32, sig: libc::c_int) -> std::io::Result<()> {
-    let pgid = unsafe { libc::getpgid(leader_pid as libc::pid_t) };
-    if pgid < 0 {
-        let err = std::io::Error::last_os_error();
-        return match err.raw_os_error() {
-            Some(libc::ESRCH) => Ok(()),
-            _ => Err(err),
-        };
-    }
-    let rc = unsafe { libc::killpg(pgid, sig) };
-    if rc == -1 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ESRCH) {
-            return Err(err);
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn kill_process_group(_leader_pid: u32) -> std::io::Result<()> {
-    Ok(())
-}
+use tyba_ptyd::process_group::signal_process_group;
 
 pub type SharedPtyPool = Arc<PtyPool>;
 

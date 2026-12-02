@@ -26,7 +26,7 @@ use uuid::Uuid;
 /// (`daemon-v6-2.0.0.sock`; D6, e a do app no D7 (c)): versões diferentes
 /// têm daemons diferentes, e o app fala com o de outra versão só
 /// para listar e encerrar as sessões que seguem lá
-/// ([`super::previous`]). Por isso `Hello`, `List`, `Kill` e as respostas
+/// (`previous`, no app). Por isso `Hello`, `List`, `Kill` e as respostas
 /// `HelloOk`, `Ptys`, `Ok` e `Error` (com a recusa "protocolo do daemon é a
 /// versão N") **nunca mudam de forma incompatível**: campo novo só com
 /// `#[serde(default)]`.
@@ -122,7 +122,7 @@ pub struct PtyInfo {
 }
 
 /// Quando o daemon varre a sessão POSIX inteira do líder, e não só o grupo
-/// dele (D5, fatia 2). É a sessão do Orbit ([`crate::pty::PtyPool::set_ephemeral`]):
+/// dele (D5, fatia 2). É a sessão do Orbit (`PtyPool::set_ephemeral` no app):
 /// cada job do shell interativo tem grupo próprio e escaparia do `killpg`.
 /// Quem varre é o daemon porque ele é o pai: só o pai sabe, sem colher, se o
 /// líder ainda é o processo que ele abriu — e então o SID é mesmo dele.

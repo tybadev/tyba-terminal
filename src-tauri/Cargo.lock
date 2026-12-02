@@ -5107,6 +5107,7 @@ dependencies = [
  "toml 0.8.2",
  "toml_edit 0.20.2",
  "trash",
+ "tyba-ptyd",
  "uuid",
  "vt100",
  "webkit2gtk",
@@ -5115,6 +5116,20 @@ dependencies = [
  "windows-sys 0.59.0",
  "wry",
  "zip",
+]
+
+[[package]]
+name = "tyba-ptyd"
+version = "0.8.1"
+dependencies = [
+ "anyhow",
+ "libc",
+ "parking_lot",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

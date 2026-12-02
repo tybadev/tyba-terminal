@@ -12,7 +12,8 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use uuid::Uuid;
 
 use super::protocol::{Frame, Opaque, PtyInfo, Reply, Sweep};
-use crate::pty::session_kill::{self, Leader};
+use crate::process_group::kill_process_group;
+use crate::session_kill::{self, Leader};
 
 /// Quanto da saída recente fica para quem religar. A tela e o histórico de
 /// 1000 linhas do app cabem com folga.
@@ -465,7 +466,7 @@ fn abort(pid: Option<u32>, slot: &mut ChildSlot) {
         return;
     }
     if let Some(pid) = pid {
-        let _ = crate::pty::kill_process_group(pid);
+        let _ = kill_process_group(pid);
     }
     let _ = slot.child.kill();
     let _ = slot.child.wait();
@@ -485,7 +486,7 @@ fn kill_tree(pty: &Pty) {
         session_kill::kill_session(sid);
     }
     if let Some(pid) = pty.pid {
-        let _ = crate::pty::kill_process_group(pid);
+        let _ = kill_process_group(pid);
     }
     // Colhe aqui, já com o grupo morto: o `reap` não colhe o líder de sessão
     // com `sid` que saiu sozinho, então ninguém mais faria o `wait`.

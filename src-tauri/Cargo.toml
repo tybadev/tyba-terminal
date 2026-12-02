@@ -6,6 +6,12 @@ authors = ["TYBA contributors"]
 license = "Apache-2.0"
 edition = "2021"
 
+# O daemon de PTY sem Tauri (`crates/tyba-ptyd`) mora no mesmo workspace e
+# entra no `cargo test`/`clippy` daqui por `default-members`.
+[workspace]
+members = ["crates/tyba-ptyd"]
+default-members = [".", "crates/tyba-ptyd"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -41,6 +47,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 flate2 = "1"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+tyba-ptyd = { path = "crates/tyba-ptyd" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
