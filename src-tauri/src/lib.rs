@@ -10251,6 +10251,11 @@ fn orbit_rename_role(
 /// tela; os nós sobem depois, em outra thread (ver `Runs::start`).
 #[tauri::command]
 async fn orbit_run_start(app: AppHandle, graph_id: String) -> Result<String, String> {
+    // D6 fatia 3: antes do boot religar os runs do Orbit (`Runs::restore`),
+    // o ▶ não via o run que ia voltar e subia um segundo agente ao lado.
+    if !wait_for_boot(Arc::clone(&app.state::<AppState>().boot)).await {
+        return Err(BOOT_NOT_READY.into());
+    }
     off_main(app, move |app, state| {
         let stored = state
             .store
@@ -10280,6 +10285,10 @@ async fn orbit_terminal_open(
     graph_id: String,
     node_id: String,
 ) -> Result<orbit::run::Run, String> {
+    // Ver `orbit_run_start`: só depois do boot religar os runs.
+    if !wait_for_boot(Arc::clone(&app.state::<AppState>().boot)).await {
+        return Err(BOOT_NOT_READY.into());
+    }
     off_main(app, move |app, state| {
         let stored = state
             .store
@@ -10334,6 +10343,10 @@ async fn orbit_interrupted_resume(
     run_id: String,
     node_id: String,
 ) -> Result<orbit::run::Run, String> {
+    // Ver `orbit_run_start`: só depois do boot religar os runs.
+    if !wait_for_boot(Arc::clone(&app.state::<AppState>().boot)).await {
+        return Err(BOOT_NOT_READY.into());
+    }
     off_main(app, move |app, state| {
         app.state::<orbit::run::SharedRuns>()
             .resume_interrupted(&run_id, &node_id, &|g| orbit_resume_graph(&state, g))
@@ -10347,6 +10360,10 @@ async fn orbit_interrupted_resume(
 async fn orbit_interrupted_resume_all(
     app: AppHandle,
 ) -> Result<Vec<orbit::resume::ResumeOutcome>, String> {
+    // Ver `orbit_run_start`: só depois do boot religar os runs.
+    if !wait_for_boot(Arc::clone(&app.state::<AppState>().boot)).await {
+        return Err(BOOT_NOT_READY.into());
+    }
     off_main(app, move |app, state| {
         app.state::<orbit::run::SharedRuns>()
             .resume_all_interrupted(&|g| orbit_resume_graph(&state, g))
@@ -11103,11 +11120,7 @@ fn run_boot(
     // atualizado com sessões abertas). Não volta nesta versão; o dono decide
     // depois do `ready` ([`offer_to_end_previous`]).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let previous = if daemon::client::enabled() {
-        daemon::previous::find(&daemon::resolve_daemon_socket_path())
-    } else {
-        Vec::new()
-    };
+    let previous = daemon::previous::find(&daemon::resolve_daemon_socket_path());
 
     // D6: a aba da grade cuja sessão ficou no daemon antigo não reabre como
     // shell novo: fica marcada "rodando numa versão anterior", com o
@@ -11175,20 +11188,26 @@ fn run_boot(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     reattach_alive(&app, &store, &sessions, &pty_pool, &alive);
     // D5 fatia 3: os runs do Orbit com sessão viva no daemon voltam ativos.
-    // Sem resposta do daemon, nada religa nem morre: fica para o próximo boot.
+    // Sem resposta do daemon, nada religa nem morre: o run aberto fecha sem
+    // ir ao "Retomar" e o próximo boot decide (D6 fatia 3). O run aberto sem
+    // sessão aqui, com outro TYBA no mesmo banco, pode ser dele: fica.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if listed.is_some() {
-        if let (Some(runs), Some(state)) = (
-            app.try_state::<orbit::run::SharedRuns>(),
-            app.try_state::<AppState>(),
-        ) {
+    if let (Some(runs), Some(state)) = (
+        app.try_state::<orbit::run::SharedRuns>(),
+        app.try_state::<AppState>(),
+    ) {
+        let others = daemon::previous::another_instance;
+        if listed.is_some() {
             let span = boot::Span::start("orbit.restore");
-            runs.restore_with(
+            runs.restore_on_boot(
                 &orbit_boot_alive(orbit_alive.clone(), &daemon::previous::held_ids(&previous)),
                 &daemon::previous::alive_ids(&previous),
+                &others,
                 &|g| orbit_resume_graph(&state, g),
             );
             span.end_with(format!("{} sessões do Orbit no daemon", orbit_alive.len()));
+        } else if pty_pool.has_daemon() {
+            runs.close_unlisted(&others);
         }
     }
 
@@ -11455,11 +11474,12 @@ fn ask_kill_all(app: &tauri::AppHandle) {
                 .filter(|s| matches!(s.kind, SessionKind::Ssh { .. }))
                 .count();
             let own = open.len() - ssh;
-            let previous = if daemon::client::enabled() {
-                daemon::previous::find(&daemon::resolve_daemon_socket_path())
-            } else {
-                Vec::new()
-            };
+            // O que a confirmação conta é o que o "Encerrar" encerra: a sessão
+            // ou o run que começa com ela na tela fica (D6 fatia 3). O pool
+            // antes dos runs: o run que começa entre as duas leituras para
+            // pelo ■ dele, que mata as sessões dele.
+            let counted = KillAllCount::read(&app, &state);
+            let previous = daemon::previous::find(&daemon::resolve_daemon_socket_path());
             let older = previous.iter().map(|p| p.alive.len()).sum();
             let Some(prompt) = quit::kill_all_prompt(own, older, ssh) else {
                 KILL_ALL_ASKING.store(false, Ordering::SeqCst);
@@ -11483,7 +11503,7 @@ fn ask_kill_all(app: &tauri::AppHandle) {
                         _ => None,
                     };
                     if quit::kill_all_confirmed(clicked) {
-                        std::thread::spawn(move || kill_all_sessions(&handle, &previous));
+                        std::thread::spawn(move || kill_all_sessions(&handle, &counted, &previous));
                     }
                 });
         });
@@ -11492,30 +11512,64 @@ fn ask_kill_all(app: &tauri::AppHandle) {
     }
 }
 
-/// O Orbit antes do pool: o run fecha parado pelo ■, e a saída dos
-/// processos que morrem depois não vira "falhou".
+/// O que o "Encerrar todas" encerra, lido quando a confirmação abre.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn kill_all_sessions(app: &tauri::AppHandle, previous: &[daemon::previous::Previous]) {
-    if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
-        runs.stop_all();
-    }
-    if let Some(state) = app.try_state::<AppState>() {
-        let sessions = state.sessions.list();
-        let ssh: std::collections::HashSet<SessionId> = sessions
+struct KillAllCount {
+    /// Sessões do pool, sem as SSH (o tmux segue no host).
+    ptys: std::collections::HashSet<SessionId>,
+    runs: Vec<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl KillAllCount {
+    fn read(app: &tauri::AppHandle, state: &AppState) -> Self {
+        let ssh: std::collections::HashSet<SessionId> = state
+            .sessions
+            .list()
             .iter()
             .filter(|s| matches!(s.kind, SessionKind::Ssh { .. }))
             .map(|s| s.id)
             .collect();
+        let ptys = state
+            .pty_pool
+            .ids()
+            .into_iter()
+            .filter(|id| !ssh.contains(id))
+            .collect();
+        let runs = app
+            .try_state::<orbit::run::SharedRuns>()
+            .map(|runs| runs.open_runs())
+            .unwrap_or_default();
+        Self { ptys, runs }
+    }
+}
+
+/// O Orbit antes do pool: o run fecha parado pelo ■, e a saída dos
+/// processos que morrem depois não vira "falhou".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kill_all_sessions(
+    app: &tauri::AppHandle,
+    counted: &KillAllCount,
+    previous: &[daemon::previous::Previous],
+) {
+    if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
+        runs.stop_these(&counted.runs);
+    }
+    if let Some(state) = app.try_state::<AppState>() {
         // Antes do kill: o fim de cada uma deixa a aba como está.
         if let Some(ending) = app.try_state::<EndingAll>() {
             ending.mark(
-                sessions
+                state
+                    .sessions
+                    .list()
                     .iter()
-                    .filter(|s| matches!(s.kind, SessionKind::Shell))
+                    .filter(|s| {
+                        matches!(s.kind, SessionKind::Shell) && counted.ptys.contains(&s.id)
+                    })
                     .map(|s| s.id),
             );
         }
-        state.pty_pool.terminate_all(&ssh);
+        state.pty_pool.terminate_these(&counted.ptys);
     }
     let killed = daemon::previous::kill(previous);
     // A aba que seguia numa versão anterior também fica mostrando o fim.
@@ -11780,7 +11834,7 @@ fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPro
             remote.push(state.pty_pool.survives_quit(id));
         }
     }
-    let (kept, killed) = quit::split(&remote, daemon::client::enabled());
+    let (kept, killed) = quit::split(&remote);
     quit::prompt(kept, killed)
 }
 
@@ -11891,14 +11945,12 @@ pub fn run() {
             }
 
             let pty_pool: SharedPtyPool = Arc::new(pty::PtyPool::new());
-            // D2 do daemon, só no TYBA Dev com `TYBA_DAEMON=1`. Sem daemon, os
-            // PTYs nascem no app como sempre.
+            // Os PTYs moram no daemon (macOS e Linux). Sem ele (não subiu,
+            // não respondeu) e no Windows, nascem no app como antes.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if daemon::client::enabled() {
-                match daemon::client::connect_or_start(&daemon::resolve_daemon_socket_path()) {
-                    Ok(client) => pty_pool.set_daemon(client),
-                    Err(e) => eprintln!("[tyba] daemon indisponível, PTYs no app: {e}"),
-                }
+            match daemon::client::connect_or_start(&daemon::resolve_daemon_socket_path()) {
+                Ok(client) => pty_pool.set_daemon(client),
+                Err(e) => eprintln!("[tyba] daemon indisponível, PTYs no app: {e}"),
             }
             // Sobra de um processo que morreu: nenhum turno atravessa o boot.
             agent::turn::sweep(&agent::turn::private_root());
@@ -12684,15 +12736,13 @@ pub fn run() {
                     .try_state::<orbit::run::SharedRuns>()
                     .is_some_and(|runs| runs.close_for_quit());
                 if let Some(state) = app_handle.try_state::<AppState>() {
-                    // D4: com a chave, o que mora no daemon só desliga — o
-                    // processo segue lá e o próximo boot o religa (as do
-                    // Orbit também, ao nó delas: D5).
+                    // D4: o que mora no daemon só desliga — o processo segue
+                    // lá e o próximo boot o religa (as do Orbit também, ao
+                    // nó delas: D5).
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if daemon::client::enabled() {
-                        state
-                            .pty_pool
-                            .detach_daemon(std::time::Duration::from_millis(500));
-                    }
+                    state
+                        .pty_pool
+                        .detach_daemon(std::time::Duration::from_millis(500));
                     state.pty_pool.kill_all();
                     state.docker_logs.stop_all();
                 }

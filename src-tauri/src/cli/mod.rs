@@ -2,7 +2,8 @@
 //!
 //! O mesmo binário do app, num modo (como o `tyba _hook`): `tyba ls` fala com
 //! o socket de controle do app que está rodando e imprime o que ele responde.
-//! Não há daemon — fechou o app, os dados somem e a CLI sai com 4.
+//! A CLI não fala com o daemon: com o app fechado ela sai com 4, mesmo com
+//! os terminais vivos no daemon (macOS e Linux).
 //!
 //! Contrato (plano `tyba-cli`): alvo por ID → rótulo → posição → sufixo
 //! ([`target`]); `--json` estável; códigos de saída abaixo; `TYBA_SESSION` e
@@ -76,7 +77,9 @@ uso:
 <comando>: uma linha de shell (`tyba run -- 'cargo test | tail'`). Passa
 pelo guarda-corpo do TYBA, e o shell nasce com o hook pre-push dele.
 
-A CLI fala com o app aberto: fechou o TYBA, os dados somem junto.
+A CLI fala com o app aberto: com o TYBA fechado, ela sai com 4. No macOS e
+no Linux, com o processo das sessões de pé, os terminais seguem rodando e
+voltam quando o app abre; sem ele, fecham com o app.
 Saída: 0 ok, 1 falha, 2 uso inválido, 3 alvo não achado/ambíguo,
        4 TYBA não está aberto, 130 interrompido.";
 

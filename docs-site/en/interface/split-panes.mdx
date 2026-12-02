@@ -121,7 +121,9 @@ Closing the last pane closes the tab along with it. The neighboring panes rearra
 
 The pane tree, the proportions and the active pane are saved on every change. Close and reopen TYBA and the layout comes back.
 
-What comes back *inside* the panes depends on **Settings → Code → On app start**:
+On macOS and Linux, a session that stayed alive while the app was closed comes back in the same pane, with the same process, whatever the option below. See [Sessions that keep running](/en/terminal/sessions-keep-running).
+
+What comes back *inside* panes whose session died (machine restarted, Windows, terminals' process down) depends on **Settings → Code → On app start**:
 
 | Option | What it does |
 | --- | --- |
@@ -130,11 +132,11 @@ What comes back *inside* the panes depends on **Settings → Code → On app sta
 | **New window** | Starts clean |
 
 <Note>
-SSH panes are the only ones that bring work back: the remote shell never stopped, and the reattach hands you back whatever was running. See [session persistence](/en/ssh/persistence).
+SSH panes also bring work back, another way: the remote shell never stopped, and the reattach hands you back whatever was running. See [session persistence](/en/ssh/persistence).
 </Note>
 
 <Warning>
-**Agent sessions never restart on their own**, under any of the options. An agent coming back out of nowhere, unasked, would do work you didn't ask for.
+**An agent session that died never restarts on its own**, under any of the options. An agent coming back out of nowhere, unasked, would do work you didn't ask for. An agent that stayed alive isn't restarted: it just kept going.
 </Warning>
 
 ## What doesn't exist

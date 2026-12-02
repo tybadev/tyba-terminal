@@ -5821,6 +5821,7 @@ mod tests {
             events: Vec::new(),
             waiting_you: None,
             resume: None,
+            released: false,
         };
         let path = dir.path().join("tyba.db");
         let graph = Graph {

@@ -121,7 +121,9 @@ Fechando o último painel, a aba fecha junto. Os painéis vizinhos se reacomodam
 
 A árvore de painéis, as proporções e o painel ativo são gravados a cada mudança. Fechou e abriu o TYBA, o desenho volta.
 
-O que volta *dentro* dos painéis depende de **Configurações → Code → Ao abrir o app**:
+No macOS e no Linux, a sessão que seguiu viva com o app fechado volta no mesmo painel, com o mesmo processo, qualquer que seja a opção abaixo. Ver [Sessões que continuam](/pt-br/terminal/sessoes-que-continuam).
+
+O que volta *dentro* dos painéis cuja sessão morreu (máquina reiniciada, Windows, processo dos terminais fora do ar) depende de **Configurações → Code → Ao abrir o app**:
 
 | Opção | O que faz |
 | --- | --- |
@@ -130,11 +132,11 @@ O que volta *dentro* dos painéis depende de **Configurações → Code → Ao a
 | **Janela nova** | Começa limpo |
 
 <Note>
-Painel SSH é o único que traz trabalho de volta: o shell remoto nunca parou, e o reattach devolve o que estava rodando. Veja [persistência da sessão](/pt-br/ssh/persistencia).
+Painel SSH também traz trabalho de volta, por outro caminho: o shell remoto nunca parou, e o reattach devolve o que estava rodando. Veja [persistência da sessão](/pt-br/ssh/persistencia).
 </Note>
 
 <Warning>
-**Sessões de agente nunca religam sozinhas**, em nenhuma das opções. Um agente que volta do nada, sem você pedir, faria trabalho que você não pediu.
+**Sessão de agente que morreu nunca religa sozinha**, em nenhuma das opções. Um agente que volta do nada, sem você pedir, faria trabalho que você não pediu. O agente que seguiu vivo não é religado: ele só continuou.
 </Warning>
 
 ## O que não existe

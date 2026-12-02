@@ -90,13 +90,9 @@ fn agent_working(s: &Snapshot) -> bool {
 /// Divide as sessões rodando entre as que seguem vivas no daemon (`kept`) e
 /// as que morrem no `kill_all` (`killed`). `remote`: cada sessão rodando
 /// sobrevive no daemon (`PtyPool::survives_quit`, as do Orbit inclusive)?
-/// Sem a chave do daemon, nada é mantido.
-pub fn split(remote: &[bool], daemon: bool) -> (usize, usize) {
-    let kept = if daemon {
-        remote.iter().filter(|r| **r).count()
-    } else {
-        0
-    };
+/// Sem daemon (não subiu), nenhuma sobrevive.
+pub fn split(remote: &[bool]) -> (usize, usize) {
+    let kept = remote.iter().filter(|r| **r).count();
     (kept, remote.len() - kept)
 }
 
@@ -342,11 +338,10 @@ mod tests {
     }
 
     #[test]
-    fn split_keeps_only_daemon_sessions_and_only_with_the_daemon() {
-        assert_eq!(split(&[], true), (0, 0));
-        assert_eq!(split(&[true, true, false], true), (2, 1));
-        assert_eq!(split(&[false, false], true), (0, 2));
-        assert_eq!(split(&[true, false], false), (0, 2));
+    fn split_keeps_only_daemon_sessions() {
+        assert_eq!(split(&[]), (0, 0));
+        assert_eq!(split(&[true, true, false]), (2, 1));
+        assert_eq!(split(&[false, false]), (0, 2));
     }
 
     #[test]

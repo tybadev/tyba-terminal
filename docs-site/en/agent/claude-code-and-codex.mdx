@@ -84,7 +84,7 @@ The status shows on the **sidebar entry** and on the **hover card** — not on t
 
 When the app reopens, it restores workspaces, tabs, panes, folder and layout. A pane that was an agent session used to come back as a bare shell, and the conversation was lost — even with Claude Code or Codex still holding its history on disk.
 
-Now the pane comes back as a shell, just as before, and **offers to resume**.
+On macOS and Linux, an agent that stayed alive while the app was closed comes back in the same pane, still running — there's nothing to resume ([Sessions that keep running](/en/terminal/sessions-keep-running)). When the agent died (machine restarted, Windows, terminals' process down), the pane comes back as a shell and **offers to resume**.
 
 <Note>
 **Never automatic.** Resuming starts a process with history and context that can act again. Agent action does not begin without your intent — not even at boot.

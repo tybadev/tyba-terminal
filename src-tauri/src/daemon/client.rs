@@ -1074,11 +1074,6 @@ fn start_daemon() -> Result<(), String> {
     Ok(())
 }
 
-/// A chave do D2: só no TYBA Dev e só com `TYBA_DAEMON=1`.
-pub fn enabled() -> bool {
-    crate::profile::IS_DEV && std::env::var("TYBA_DAEMON").as_deref() == Ok("1")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
