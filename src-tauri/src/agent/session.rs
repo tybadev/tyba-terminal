@@ -2011,10 +2011,14 @@ pub fn attach_agent_session(
 /// ou sem `isolate`, retomar — rodam como o agente digitado: hooks que só
 /// observam (`_hook --observe`, com o guarda-corpo), sem card, sem jaula do
 /// TYBA e com o env do shell de login ([`free_agent_env`]). Quem pergunta é o
-/// próprio CLI (o prompt do Claude; o sandbox e a aprovação do Codex). Só um
-/// runner custom segue no caminho antigo.
+/// próprio CLI (o prompt do Claude; o sandbox e a aprovação do Codex). O
+/// OpenCode também, quando liberado (b6). Só um runner custom segue no
+/// caminho antigo.
 fn runs_free(runner: &AgentRunnerKind) -> bool {
-    matches!(runner, AgentRunnerKind::ClaudeCode | AgentRunnerKind::Codex)
+    matches!(
+        runner,
+        AgentRunnerKind::ClaudeCode | AgentRunnerKind::Codex | AgentRunnerKind::Opencode
+    )
 }
 
 /// O que sai do env do agente livre: o que desligaria os hooks do
@@ -3133,6 +3137,11 @@ fn build_runner(kind: &AgentRunnerKind) -> Result<Box<dyn AgentRunner>, String> 
     let runner: Box<dyn AgentRunner> = match kind {
         AgentRunnerKind::ClaudeCode => Box::new(ClaudeCodeRunner),
         AgentRunnerKind::Codex => Box::new(CodexRunner),
+        // Toda sessão de agente (grade, review, Orbit, retomar) passa por
+        // aqui: o OpenCode não abre até a liberação (b6, PR 2).
+        AgentRunnerKind::Opencode if !crate::orbit::OPENCODE_RELEASED => {
+            return Err(crate::orbit::OPENCODE_NOT_RELEASED.into());
+        }
         AgentRunnerKind::Opencode => Box::new(OpencodeRunner),
         AgentRunnerKind::Custom(_) => {
             return Err("runner custom disponível em fase futura".into());
@@ -4465,9 +4474,21 @@ mod free_session_tests {
     }
 
     #[test]
-    fn claude_and_codex_run_free() {
+    fn claude_codex_and_opencode_run_free() {
         assert!(runs_free(&AgentRunnerKind::ClaudeCode));
         assert!(runs_free(&AgentRunnerKind::Codex));
+        assert!(runs_free(&AgentRunnerKind::Opencode));
+    }
+
+    /// `create_agent_session` e `attach_agent_session` (a grade) e o agente
+    /// do Orbit sobem o runner por `build_runner`: o OpenCode é recusado
+    /// antes de olhar o PATH.
+    #[test]
+    fn opencode_session_is_refused_until_released() {
+        match build_runner(&AgentRunnerKind::Opencode) {
+            Err(e) => assert_eq!(e, crate::orbit::OPENCODE_NOT_RELEASED),
+            Ok(_) => panic!("OpenCode subiu antes da liberação"),
+        }
     }
 
     #[test]

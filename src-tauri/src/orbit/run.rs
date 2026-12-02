@@ -4069,6 +4069,11 @@ impl<H: RunHost> Runs<H> {
         role: &str,
         prompt: &str,
     ) -> Launched {
+        // Defesa em profundidade: grafo gravado antes da trava (ou por um
+        // caminho que pulou o `validate_graph`) não sobe o OpenCode.
+        if !runner.released() {
+            return Launched::Finished(Outcome::failed(super::OPENCODE_NOT_RELEASED));
+        }
         let holds = !start.created;
         // O "Retomar" do dono: a conversa sai do run ao subir.
         let resume = self
@@ -10419,6 +10424,28 @@ mod tests {
                 no_create: false,
             },
         )
+    }
+
+    /// Nó OpenCode que chegou ao run sem passar pela trava do grafo falha
+    /// com o motivo, sem chamar o host.
+    #[test]
+    fn opencode_agent_node_fails_without_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let mut a = agent("a", "x");
+        if let NodeKind::Agent { runner, .. } = &mut a.kind {
+            *runner = Runner::Opencode;
+        }
+        let mut g = graph(vec![a], vec![]);
+        g.dir = dir.path().to_string_lossy().into_owned();
+        let run = runs.start_now(g, vec![]).unwrap();
+        let run = wait_finished(&runs, &run.id);
+        assert_eq!(run.nodes["a"].status, NodeStatus::Failed, "{run:?}");
+        assert_eq!(
+            run.nodes["a"].reason.as_deref(),
+            Some(crate::orbit::OPENCODE_NOT_RELEASED)
+        );
+        assert!(host.agents.lock().is_empty());
     }
 
     fn git(dir: &Path, args: &[&str]) {
