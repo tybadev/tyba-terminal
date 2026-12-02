@@ -78,7 +78,8 @@ uso:
 pelo guarda-corpo do TYBA, e o shell nasce com o hook pre-push dele.
 
 A CLI fala com o app aberto: com o TYBA fechado, ela sai com 4. No macOS e
-no Linux os terminais seguem rodando e voltam quando o app abre.
+no Linux, com o processo das sessões de pé, os terminais seguem rodando e
+voltam quando o app abre; sem ele, fecham com o app.
 Saída: 0 ok, 1 falha, 2 uso inválido, 3 alvo não achado/ambíguo,
        4 TYBA não está aberto, 130 interrompido.";
 
