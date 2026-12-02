@@ -185,6 +185,24 @@ impl Graph {
 pub enum Runner {
     Claude,
     Codex,
+    /// Sem MCP do Orbit e sem Retomar no v1 (dono, 2026-12-02).
+    #[serde(rename = "opencode")]
+    Opencode,
+}
+
+/// O OpenCode só roda quando o b6 PR 2 entregar o fim de turno e o
+/// guarda-corpo (dono, 2026-12-02). Até lá o core recusa em todo caminho:
+/// importar, gravar o grafo, subir o nó e abrir a sessão de agente.
+pub(crate) const OPENCODE_RELEASED: bool = false;
+
+/// O motivo da recusa enquanto [`OPENCODE_RELEASED`] for falso.
+pub(crate) const OPENCODE_NOT_RELEASED: &str = "OpenCode ainda não está liberado no TYBA";
+
+impl Runner {
+    /// Se o runner pode rodar neste TYBA (ver [`OPENCODE_RELEASED`]).
+    pub(crate) fn released(self) -> bool {
+        self != Runner::Opencode || OPENCODE_RELEASED
+    }
 }
 
 /// Tipo do valor que uma ligação leva.
@@ -374,6 +392,8 @@ pub enum OrbitError {
     InvalidRoleName(String),
     #[error("instruções do papel {0} passam do teto de {MAX_ROLE_INSTRUCTIONS_CHARS} caracteres")]
     RoleInstructionsTooLong(String),
+    #[error("nó \"{0}\": {reason}", reason = OPENCODE_NOT_RELEASED)]
+    RunnerNotReleased(String),
 }
 
 /// O título do nó entra no bloco que outro agente recebe ("mensagem de
@@ -644,7 +664,14 @@ pub fn validate_structure(graph: &Graph, integrations: &[Integration]) -> Result
             check_text(|| format!("pasta do nó \"{}\"", title_or_id(node)), dir)?;
         }
         match &node.kind {
-            NodeKind::Agent { prompt, .. } => check_text(what, prompt)?,
+            NodeKind::Agent { prompt, runner, .. } => {
+                check_text(what, prompt)?;
+                // Importar e gravar passam por aqui: a porta do OpenCode
+                // fica fechada até a liberação.
+                if !runner.released() {
+                    return Err(OrbitError::RunnerNotReleased(title_or_id(node)));
+                }
+            }
             NodeKind::Process { command, file, .. } => {
                 check_text(what, command)?;
                 check_file(what, file.as_deref())?;
@@ -814,6 +841,16 @@ fn check_acyclic(graph: &Graph) -> Result<(), OrbitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_runner_round_trips_as_opencode() {
+        let json = serde_json::to_string(&Runner::Opencode).unwrap();
+        assert_eq!(json, "\"opencode\"");
+        assert_eq!(
+            serde_json::from_str::<Runner>(&json).unwrap(),
+            Runner::Opencode
+        );
+    }
 
     fn node(id: &str, kind: NodeKind) -> Node {
         Node {
@@ -1177,6 +1214,21 @@ mod tests {
             validate_graph(&g, &[i]),
             Err(OrbitError::FileOutsideDir(_))
         ));
+    }
+
+    /// Todo comando que grava o grafo vindo do webview passa por
+    /// `validate_graph`: nó OpenCode é recusado enquanto não liberado.
+    #[test]
+    fn opencode_agent_is_refused_on_save_until_released() {
+        let mut a = agent("a");
+        if let NodeKind::Agent { runner, .. } = &mut a.kind {
+            *runner = Runner::Opencode;
+        }
+        let err = validate_graph(&graph(vec![a], vec![]), &[]).unwrap_err();
+        assert_eq!(err, OrbitError::RunnerNotReleased("a".into()));
+        assert!(err.to_string().contains(OPENCODE_NOT_RELEASED), "{err}");
+        assert!(!Runner::Opencode.released());
+        assert!(Runner::Claude.released() && Runner::Codex.released());
     }
 
     #[test]

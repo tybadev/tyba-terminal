@@ -4249,6 +4249,7 @@ fn pr_session_link(
         session::SessionKind::Agent { runner } => Some(match runner {
             session::AgentRunnerKind::ClaudeCode => "claude".to_string(),
             session::AgentRunnerKind::Codex => "codex".to_string(),
+            session::AgentRunnerKind::Opencode => "opencode".to_string(),
             session::AgentRunnerKind::Custom(name) => name.clone(),
         }),
         _ => None,

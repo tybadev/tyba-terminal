@@ -563,6 +563,12 @@ pub fn parse_call(tool: &str, value: &Value) -> Result<ToolCall, String> {
         }
         "orbit_create_agent" => {
             let a: AgentArgs = args(tool, value)?;
+            // O enum do schema é `claude|codex`; o serde do `Runner` aceita
+            // `opencode`, então a recusa é aqui (sem MCP do Orbit no OpenCode
+            // no v1, dono 2026-12-02).
+            if a.runner == Runner::Opencode {
+                return Err("runner: use claude ou codex".into());
+            }
             node_title(&a.title)?;
             required("prompt", &a.prompt)?;
             existing_dir(&a.dir)?;
@@ -1348,6 +1354,10 @@ mod tests {
             (
                 "orbit_create_agent",
                 json!({"title": "a", "runner": "gpt", "prompt": "x", "dir": dir()}),
+            ),
+            (
+                "orbit_create_agent",
+                json!({"title": "a", "runner": "opencode", "prompt": "x", "dir": dir()}),
             ),
             (
                 "orbit_create_process",
