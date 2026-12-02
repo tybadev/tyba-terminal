@@ -508,7 +508,7 @@ fn may_terminate(said: u32, peer: u32, own: u32) -> bool {
 
 /// `connect` com teto: no Linux, socket com a fila de `accept` cheia
 /// bloqueia o `connect`. A thread fica para trás se ele não voltar.
-fn connect_within(socket: &Path, limit: Duration) -> Result<UnixStream, String> {
+pub(super) fn connect_within(socket: &Path, limit: Duration) -> Result<UnixStream, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let target = socket.to_path_buf();
     std::thread::Builder::new()
