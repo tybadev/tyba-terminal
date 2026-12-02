@@ -21,8 +21,9 @@ use uuid::Uuid;
 /// v6 (D5, fatia 3): o `attached` do `PtyInfo` — sem ele, o boot de uma
 /// segunda instância (TYBA Dev de uso e build de teste no mesmo daemon)
 /// religaria ou mataria o PTY que a primeira está usando.
-/// A versão está no nome do socket (`daemon-v6.sock`, D6): versões
-/// diferentes têm daemons diferentes, e o app fala com o de outra versão só
+/// A versão está no nome do socket, junto com o build (`daemon-v6-b….sock`;
+/// D6, e o build no D7 (c)): versões e builds diferentes têm daemons
+/// diferentes, e o app fala com o de outra versão ou outro build só
 /// para listar e encerrar as sessões que seguem lá
 /// ([`super::previous`]). Por isso `Hello`, `List`, `Kill` e as respostas
 /// `HelloOk`, `Ptys`, `Ok` e `Error` (com a recusa "protocolo do daemon é a

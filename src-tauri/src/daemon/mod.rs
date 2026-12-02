@@ -25,14 +25,18 @@ use std::time::{Duration, Instant};
 
 const DAEMON_MODE: &str = "_daemon";
 
+// `BUILD_ID`: gerado pelo `build.rs` (a hora da compilação).
+include!(concat!(env!("OUT_DIR"), "/build_id.rs"));
+
 /// Na mesma pasta privada do canal e da CLI (`tyba` ou `tyba-dev`, por
 /// usuário): o app instalado e o build de dev têm daemons separados. Um
-/// socket (e uma trava) por versão do protocolo (D6): o app atualizado sobe
-/// o daemon dele com o de antes ainda vivo, e encontra o de antes pelo nome
+/// socket (e uma trava) por versão do protocolo e por build (D6; build no
+/// D7, decisão (c) do dono): o app atualizado — ou outro build Dev — sobe o
+/// daemon dele com o de antes ainda vivo, e encontra o de antes pelo nome
 /// ([`previous`]).
 pub fn resolve_daemon_socket_path() -> PathBuf {
     crate::hook_ipc::channel::resolve_channel_socket_path()
-        .with_file_name(previous::socket_name(protocol::PROTOCOL_VERSION))
+        .with_file_name(previous::socket_name(protocol::PROTOCOL_VERSION, BUILD_ID))
 }
 
 /// `tyba _daemon` no `main`, antes do app.

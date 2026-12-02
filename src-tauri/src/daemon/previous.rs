@@ -1,6 +1,7 @@
-//! Daemons de outra versão do protocolo (D6). O app de uma versão não usa o
-//! daemon de outra: cada versão tem o próprio socket e a própria trava
-//! (`daemon-v{N}.sock`; antes do D6, todas em `daemon.sock`), e por isso o
+//! Daemons de outra versão (D6). O app de uma versão não usa o daemon de
+//! outra: cada versão do protocolo e cada build têm o próprio socket e a
+//! própria trava (`daemon-v{N}-b{build}.sock`; de #489 até o D7 (c),
+//! `daemon-v{N}.sock`; antes do D6, todas em `daemon.sock`), e por isso o
 //! app atualizado sobe o daemon dele mesmo com o antigo vivo. As sessões que
 //! seguem no antigo continuam do dono: o app novo as mostra como "rodando
 //! numa versão anterior" e as encerra quando ele pede.
@@ -21,6 +22,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use super::protocol::{read_frame, write_frame, Frame, PtyInfo, Reply, Request, PROTOCOL_VERSION};
+use super::BUILD_ID;
 
 /// Onde todo daemon servia antes do endereço por versão (v1 a v6).
 pub(crate) const LEGACY_SOCKET: &str = "daemon.sock";
@@ -49,16 +51,40 @@ pub struct Previous {
     pub held: Vec<Uuid>,
 }
 
-/// O nome do socket da versão `v` do protocolo.
-pub(crate) fn socket_name(v: u32) -> String {
+/// O nome do socket do build `build` na versão `v` do protocolo (D7 (c)).
+/// O build é a hora da compilação ([`BUILD_ID`]), em hexa de largura fixa.
+pub(crate) fn socket_name(v: u32, build: u64) -> String {
+    format!("daemon-v{v}-b{build:016x}.sock")
+}
+
+/// O nome de #489 até o D7 (c), sem o build: o daemon desse nome conta como
+/// o build 0, anterior a qualquer outro da mesma versão.
+pub(crate) fn unbuilt_socket_name(v: u32) -> String {
     format!("daemon-v{v}.sock")
 }
 
-/// Os sockets de outras versões ao lado de `current`: o [`LEGACY_SOCKET`]
-/// (versão a descobrir) e os `daemon-v{N}.sock` com N diferente da atual —
-/// os de versão mais nova também, para as sessões deles não serem dadas por
-/// mortas ([`classify`]). Pasta que não é privada nem é lida.
-fn candidates(current: &Path) -> Vec<(PathBuf, Option<u32>)> {
+/// Versão e build de um nome de socket de daemon; só o nome canônico vale
+/// (`parse` aceita "+6" e "06").
+fn parse_socket_name(name: &str) -> Option<(u32, u64)> {
+    let rest = name.strip_prefix("daemon-v")?.strip_suffix(".sock")?;
+    let (v, build) = match rest.split_once("-b") {
+        Some((v, build)) => (v.parse().ok()?, u64::from_str_radix(build, 16).ok()?),
+        None => (rest.parse().ok()?, 0),
+    };
+    let canonical = if rest.contains("-b") {
+        socket_name(v, build)
+    } else {
+        unbuilt_socket_name(v)
+    };
+    (name == canonical).then_some((v, build))
+}
+
+/// Os sockets de outros daemons ao lado de `current`: o [`LEGACY_SOCKET`]
+/// (versão a descobrir) e os de outra versão ou de outro build — os mais
+/// novos também, para as sessões deles não serem dadas por mortas
+/// ([`classify`]). Cada um com a versão (`None`: a descobrir) e o build.
+/// Pasta que não é privada nem é lida.
+fn candidates(current: &Path) -> Vec<(PathBuf, Option<u32>, u64)> {
     let Some(dir) = current.parent() else {
         return Vec::new();
     };
@@ -68,42 +94,39 @@ fn candidates(current: &Path) -> Vec<(PathBuf, Option<u32>)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut found: Vec<(PathBuf, Option<u32>)> = entries
+    let mut found: Vec<(PathBuf, Option<u32>, u64)> = entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let version = if name == LEGACY_SOCKET {
-                None
-            } else {
-                let v: u32 = name
-                    .strip_prefix("daemon-v")?
-                    .strip_suffix(".sock")?
-                    .parse()
-                    .ok()?;
-                // `parse` aceita "+6" e "06": só o nome canônico vale.
-                if name != socket_name(v) || v == PROTOCOL_VERSION {
-                    return None;
-                }
-                Some(v)
-            };
-            Some((e.path(), version))
+            if name == LEGACY_SOCKET {
+                return Some((e.path(), None, 0));
+            }
+            let (v, build) = parse_socket_name(&name)?;
+            if (v, build) == (PROTOCOL_VERSION, BUILD_ID) {
+                return None;
+            }
+            Some((e.path(), Some(v), build))
         })
-        .filter(|(path, _)| path != current)
+        .filter(|(path, _, _)| path != current)
         .collect();
     found.sort();
     found
 }
 
-/// O que este app pode oferecer de um daemon da versão `version`: as
-/// entradas que o dono pode encerrar e as vivas que ficam de fora (`held`).
-/// - Versão mais nova: não é "anterior" — nada a oferecer, e todas as vivas
-///   ficam de fora.
+/// O que este app pode oferecer de um daemon da versão `version` e do build
+/// `build`: as entradas que o dono pode encerrar e as vivas que ficam de
+/// fora (`held`).
+/// - Mais novo (versão mais nova, ou a mesma com build mais novo): não é
+///   "anterior" — nada a oferecer, e todas as vivas ficam de fora. Builds
+///   Dev de branches diferentes não têm ordem de verdade: a hora do build é
+///   a aproximação, e o mais novo segue de fora como no gate do #489.
 /// - Com `attached` (v6+): a ligada a um app é de outra instância.
 /// - Sem `attached` (v1–v5): com outra instância do TYBA rodando, "ligada"
 ///   é "não sei", e nada é oferecido; sem outra, todas.
 fn classify(
     version: u32,
+    build: u64,
     ptys: Vec<PtyInfo>,
     another_instance: &dyn Fn() -> bool,
 ) -> (Vec<PtyInfo>, Vec<Uuid>) {
@@ -113,7 +136,7 @@ fn classify(
             .map(|p| p.id)
             .collect()
     };
-    if version > PROTOCOL_VERSION {
+    if (version, build) > (PROTOCOL_VERSION, BUILD_ID) {
         return (Vec::new(), held(&ptys));
     }
     if version >= ATTACHED_SINCE {
@@ -148,9 +171,10 @@ pub(super) fn find_with(
 ) -> Vec<Previous> {
     candidates(current)
         .into_iter()
-        .filter_map(|(socket, hint)| {
+        .filter_map(|(socket, hint, build)| {
             let mut conn = Conn::open(&socket, hint).ok()?;
-            let (offer, held) = classify(conn.version, conn.list().ok()?, another_instance);
+            let ptys = conn.list().ok()?;
+            let (offer, held) = classify(conn.version, build, ptys, another_instance);
             let alive: Vec<Uuid> = offer
                 .iter()
                 .filter(|p| p.exited.is_none())
@@ -576,24 +600,32 @@ mod tests {
         let all = vec![free.clone(), busy.clone(), gone.clone()];
         let ids = |v: &[PtyInfo]| v.iter().map(|p| p.id).collect::<Vec<_>>();
 
-        let (offer, held) = classify(6, all.clone(), &|| panic!("v6 diz quem está ligado"));
+        let (offer, held) = classify(6, 0, all.clone(), &|| panic!("v6 diz quem está ligado"));
         assert_eq!(ids(&offer), vec![free.id, gone.id]);
         assert_eq!(held, vec![busy.id]);
 
         let v5 = vec![free.clone(), gone.clone()];
-        let (offer, held) = classify(5, v5.clone(), &|| false);
+        let (offer, held) = classify(5, 0, v5.clone(), &|| false);
         assert_eq!(ids(&offer), vec![free.id, gone.id], "sem outra instância");
         assert!(held.is_empty());
-        let (offer, held) = classify(5, v5, &|| true);
+        let (offer, held) = classify(5, 0, v5, &|| true);
         assert!(
             offer.is_empty(),
             "com outra instância, não sei: nada a oferecer"
         );
         assert_eq!(held, vec![free.id]);
 
-        let (offer, held) = classify(PROTOCOL_VERSION + 1, all, &|| false);
+        let (offer, held) = classify(PROTOCOL_VERSION + 1, 0, all.clone(), &|| false);
         assert!(offer.is_empty(), "versão mais nova não é anterior");
         assert_eq!(held, vec![free.id, busy.id]);
+
+        // D7 (c): na mesma versão, o build decide.
+        let (offer, held) = classify(PROTOCOL_VERSION, BUILD_ID + 1, all.clone(), &|| false);
+        assert!(offer.is_empty(), "build mais novo não é anterior");
+        assert_eq!(held, vec![free.id, busy.id]);
+        let (offer, held) = classify(PROTOCOL_VERSION, BUILD_ID - 1, all, &|| false);
+        assert_eq!(ids(&offer), vec![free.id, gone.id], "build mais velho é");
+        assert_eq!(held, vec![busy.id], "menos a ligada a outro app");
     }
 
     #[test]
@@ -616,33 +648,44 @@ mod tests {
     }
 
     #[test]
-    /// Só nomes canônicos de outra versão. A mais nova entra aqui só para as
-    /// sessões dela ficarem de fora ([`classify`]): nunca é oferecida.
-    fn only_other_versions_are_candidates() {
+    /// Só nomes canônicos de outra versão ou de outro build. Os mais novos
+    /// entram aqui só para as sessões deles ficarem de fora ([`classify`]):
+    /// nunca são oferecidos.
+    fn only_other_versions_and_builds_are_candidates() {
         let dir =
             std::env::temp_dir().join(format!("tdp-{}", &Uuid::new_v4().simple().to_string()[..8]));
         crate::session::create_private_dir(&dir).unwrap();
-        let current = dir.join(socket_name(PROTOCOL_VERSION));
+        let v = PROTOCOL_VERSION;
+        let current = dir.join(socket_name(v, BUILD_ID));
         let bind = |name: &str| std::os::unix::net::UnixListener::bind(dir.join(name)).unwrap();
-        let _a = bind(&socket_name(PROTOCOL_VERSION));
+        let _a = bind(&socket_name(v, BUILD_ID));
         let _b = bind(LEGACY_SOCKET);
-        let _c = bind(&socket_name(PROTOCOL_VERSION + 1));
+        let _c = bind(&socket_name(v + 1, 7));
         let _d = bind("daemon-v07.sock");
         let _e = bind("outro.sock");
-        let _f = bind(&socket_name(PROTOCOL_VERSION - 1));
-        std::fs::write(dir.join(socket_name(2)), b"arquivo, nao socket").unwrap();
+        let _f = bind(&unbuilt_socket_name(v - 1));
+        let _g = bind(&unbuilt_socket_name(v));
+        let _h = bind(&socket_name(v, BUILD_ID - 1));
+        let _i = bind(&socket_name(v, BUILD_ID + 1));
+        let _j = bind(&format!("daemon-v{v}-b{:x}.sock", 255));
+        std::fs::write(dir.join(unbuilt_socket_name(2)), b"arquivo, nao socket").unwrap();
 
         let mut found = candidates(&current);
         found.sort();
         let mut want = vec![
-            (dir.join(LEGACY_SOCKET), None),
+            (dir.join(LEGACY_SOCKET), None, 0),
+            (dir.join(unbuilt_socket_name(v - 1)), Some(v - 1), 0),
+            (dir.join(unbuilt_socket_name(v)), Some(v), 0),
+            (dir.join(socket_name(v + 1, 7)), Some(v + 1), 7),
             (
-                dir.join(socket_name(PROTOCOL_VERSION - 1)),
-                Some(PROTOCOL_VERSION - 1),
+                dir.join(socket_name(v, BUILD_ID - 1)),
+                Some(v),
+                BUILD_ID - 1,
             ),
             (
-                dir.join(socket_name(PROTOCOL_VERSION + 1)),
-                Some(PROTOCOL_VERSION + 1),
+                dir.join(socket_name(v, BUILD_ID + 1)),
+                Some(v),
+                BUILD_ID + 1,
             ),
         ];
         want.sort();
