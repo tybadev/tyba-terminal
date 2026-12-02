@@ -139,6 +139,8 @@ pub struct LogWriter {
     written: u64,
     max: u64,
     split: LineSplitter,
+    /// Lembra do bloco de chave aberto: o corpo do PEM vem em linhas próprias.
+    redactor: crate::session::redact::LineRedactor,
     /// Cada linha limpa, antes da redação (a url impressa sai dela).
     on_line: Option<OnLine>,
 }
@@ -152,6 +154,7 @@ impl LogWriter {
             written: 0,
             max,
             split: LineSplitter::default(),
+            redactor: Default::default(),
             on_line: None,
         })
     }
@@ -174,6 +177,7 @@ impl LogWriter {
             written,
             max,
             split: LineSplitter::default(),
+            redactor: Default::default(),
             on_line: None,
         })
     }
@@ -197,7 +201,7 @@ impl LogWriter {
         if let Some(f) = self.on_line.as_mut() {
             f(line);
         }
-        let clean = crate::session::redact::redact(line);
+        let clean = self.redactor.line(line);
         let size = clean.len() as u64 + 1;
         if self.written > 0 && self.written + size > self.max {
             self.rotate();
@@ -218,6 +222,31 @@ impl LogWriter {
         let _ = std::fs::rename(&self.path, rotated(&self.path));
         self.file = open_private(&self.path).ok().map(BufWriter::new);
         self.written = 0;
+    }
+}
+
+impl crate::pty::Tap for LogWriter {
+    fn feed(&mut self, bytes: &[u8]) {
+        LogWriter::feed(self, bytes)
+    }
+
+    /// O que o app de antes já gravou: refaz a linha aberta, o CSI e o `\r`
+    /// em que ele parou; as linhas que fecham aqui já estão no disco, mas
+    /// passam pelo redator para ele saber se um PEM ficou aberto.
+    fn prime(&mut self, bytes: &[u8]) {
+        for line in self.split.feed(bytes) {
+            self.redactor.line(&line);
+        }
+    }
+
+    /// No ⌘Q a linha aberta não vai ao disco: o boot que religa a refaz
+    /// ([`Self::prime`]) e a grava inteira — partida, ela sairia em duas e
+    /// um segredo cortado escaparia da redação (princípio 10). Na saída do
+    /// processo ela é o fim, e o `Drop` a grava.
+    fn end(&mut self, why: crate::pty::TapEnd) {
+        if why == crate::pty::TapEnd::Detach {
+            self.split = LineSplitter::default();
+        }
     }
 }
 
@@ -456,6 +485,131 @@ mod tests {
             std::fs::read_to_string(rotated(&path)).unwrap(),
             "antes do app fechar\ndepois\n"
         );
+    }
+
+    /// ⌘Q com o daemon no meio de uma linha: o app de antes recebe `before`
+    /// e para com [`crate::pty::TapEnd::Detach`]; o boot religa com o anel
+    /// (o visto, desde o começo de uma linha) em `prime` e segue com `after`.
+    fn quit_mid_line(path: &Path, before: &[u8], after: &[u8]) -> String {
+        use crate::pty::{Tap, TapEnd};
+        {
+            let mut w = LogWriter::create(path, LOG_MAX_BYTES).unwrap();
+            Tap::feed(&mut w, before);
+            w.end(TapEnd::Detach);
+        }
+        {
+            let mut w = LogWriter::append(path, LOG_MAX_BYTES).unwrap();
+            w.prime(before);
+            Tap::feed(&mut w, after);
+            w.end(TapEnd::Exit);
+        }
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// Princípio 10: o segredo partido pelo ⌘Q não sai em claro em pedaços
+    /// que a redação não reconhece.
+    #[test]
+    fn secret_cut_by_quit_is_redacted_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        // Falso, escrito à mão: `sk-` + lixo inventado.
+        let head = "sk-FAKEfake01";
+        let tail = "23456789FAKEfakeZZ";
+        let text = quit_mid_line(
+            &path,
+            format!("pronto\ntoken: {head}").as_bytes(),
+            format!("{tail} ok\n").as_bytes(),
+        );
+        assert!(!text.contains(head), "{text:?}");
+        assert!(!text.contains(tail), "{text:?}");
+        assert_eq!(text, "pronto\ntoken: [REDACTED] ok\n");
+    }
+
+    /// PEM falso, escrito à mão: o corpo não é base64 de chave nenhuma.
+    const FAKE_BODY: [&str; 3] = [
+        "FAKEpemBODYlinha1naoEhChaveNenhumaAAAAAAAAAAAAAAAAAAAA",
+        "FAKEpemBODYlinha2inventadaAmaoBBBBBBBBBBBBBBBBBBBBBBBB",
+        "FAKEpemBODYlinha3fimCCCC==",
+    ];
+
+    fn fake_pem() -> String {
+        format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            FAKE_BODY.join("\n")
+        )
+    }
+
+    fn assert_no_body(text: &str) {
+        for body in FAKE_BODY {
+            assert!(!text.contains(body), "corpo em claro: {text:?}");
+        }
+    }
+
+    /// Princípio 10: o corpo do PEM — a chave em si — chega em linhas
+    /// próprias e não pode ir ao disco em claro.
+    #[test]
+    fn pem_body_is_redacted_before_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        {
+            let mut w = LogWriter::create(&path, LOG_MAX_BYTES).unwrap();
+            w.feed(format!("antes\n{}depois\n", fake_pem()).as_bytes());
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_no_body(&text);
+        assert!(text.starts_with("antes\n"), "{text:?}");
+        assert!(text.ends_with("depois\n"), "{text:?}");
+    }
+
+    /// O PEM cortado pelo ⌘Q segue redigido depois do religar: o `prime`
+    /// refaz o bloco aberto, com o corte entre linhas e no meio de uma.
+    #[test]
+    fn pem_cut_by_quit_stays_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        let pem = fake_pem();
+        let begin = pem.find('\n').unwrap() + 1;
+        let mid = pem.find(FAKE_BODY[1]).unwrap() + 10;
+        for cut in [begin, mid] {
+            let (before, after) = pem.as_bytes().split_at(cut);
+            let text = quit_mid_line(&path, before, &[after, b"depois\n"].concat());
+            assert_no_body(&text);
+            assert!(text.ends_with("depois\n"), "{text:?}");
+        }
+    }
+
+    /// A linha cortada no ⌘Q vira uma linha só, e CSI, UTF-8 e `\r`
+    /// cortados seguem o estado de antes (nada vira texto).
+    #[test]
+    fn line_cut_by_quit_stays_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        // `ó` é \xc3\xb3: o corte cai entre os dois bytes; o CSI `ESC [32m`
+        // é cortado depois do `3`.
+        let text = quit_mid_line(
+            &path,
+            b"baixando 10%\rcompilando m\xc3",
+            b"\xb3dulo \x1b[32mverde\x1b[0m\n",
+        );
+        assert_eq!(text, "compilando m\u{f3}dulo verde\n");
+        let text = quit_mid_line(&path, b"x \x1b[3", b"2mverde\x1b[0m\n");
+        assert_eq!(text, "x verde\n");
+        let text = quit_mid_line(&path, b"baixando 10%\r", b"baixando 90%\n");
+        assert_eq!(text, "baixando 90%\n");
+    }
+
+    /// A saída do processo (não o ⌘Q) grava a linha aberta, como sempre.
+    #[test]
+    fn process_exit_writes_the_open_line() {
+        use crate::pty::{Tap, TapEnd};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        {
+            let mut w = LogWriter::create(&path, LOG_MAX_BYTES).unwrap();
+            Tap::feed(&mut w, b"um\nsem fim");
+            w.end(TapEnd::Exit);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "um\nsem fim\n");
     }
 
     #[test]

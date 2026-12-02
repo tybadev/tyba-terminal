@@ -32,6 +32,7 @@
             "group": "O terminal",
             "pages": [
               "pt-br/terminal/usando-o-terminal",
+              "pt-br/terminal/sessoes-que-continuam",
               "pt-br/terminal/busca",
               "pt-br/terminal/colar-com-seguranca",
               "pt-br/terminal/shell-integration",
@@ -161,6 +162,7 @@
             "group": "The terminal",
             "pages": [
               "en/terminal/using-the-terminal",
+              "en/terminal/sessions-keep-running",
               "en/terminal/search",
               "en/terminal/safe-paste",
               "en/terminal/shell-integration",
@@ -290,6 +292,7 @@
             "group": "La terminal",
             "pages": [
               "es/terminal/usando-la-terminal",
+              "es/terminal/sesiones-que-siguen",
               "es/terminal/busqueda",
               "es/terminal/pegar-con-seguridad",
               "es/terminal/shell-integration",

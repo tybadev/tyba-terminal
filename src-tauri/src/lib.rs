@@ -11120,11 +11120,7 @@ fn run_boot(
     // atualizado com sessões abertas). Não volta nesta versão; o dono decide
     // depois do `ready` ([`offer_to_end_previous`]).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let previous = if daemon::client::enabled() {
-        daemon::previous::find(&daemon::resolve_daemon_socket_path())
-    } else {
-        Vec::new()
-    };
+    let previous = daemon::previous::find(&daemon::resolve_daemon_socket_path());
 
     // D6: a aba da grade cuja sessão ficou no daemon antigo não reabre como
     // shell novo: fica marcada "rodando numa versão anterior", com o
@@ -11483,11 +11479,7 @@ fn ask_kill_all(app: &tauri::AppHandle) {
             // antes dos runs: o run que começa entre as duas leituras para
             // pelo ■ dele, que mata as sessões dele.
             let counted = KillAllCount::read(&app, &state);
-            let previous = if daemon::client::enabled() {
-                daemon::previous::find(&daemon::resolve_daemon_socket_path())
-            } else {
-                Vec::new()
-            };
+            let previous = daemon::previous::find(&daemon::resolve_daemon_socket_path());
             let older = previous.iter().map(|p| p.alive.len()).sum();
             let Some(prompt) = quit::kill_all_prompt(own, older, ssh) else {
                 KILL_ALL_ASKING.store(false, Ordering::SeqCst);
@@ -11842,7 +11834,7 @@ fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPro
             remote.push(state.pty_pool.survives_quit(id));
         }
     }
-    let (kept, killed) = quit::split(&remote, daemon::client::enabled());
+    let (kept, killed) = quit::split(&remote);
     quit::prompt(kept, killed)
 }
 
@@ -11953,14 +11945,12 @@ pub fn run() {
             }
 
             let pty_pool: SharedPtyPool = Arc::new(pty::PtyPool::new());
-            // D2 do daemon, só no TYBA Dev com `TYBA_DAEMON=1`. Sem daemon, os
-            // PTYs nascem no app como sempre.
+            // Os PTYs moram no daemon (macOS e Linux). Sem ele (não subiu,
+            // não respondeu) e no Windows, nascem no app como antes.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if daemon::client::enabled() {
-                match daemon::client::connect_or_start(&daemon::resolve_daemon_socket_path()) {
-                    Ok(client) => pty_pool.set_daemon(client),
-                    Err(e) => eprintln!("[tyba] daemon indisponível, PTYs no app: {e}"),
-                }
+            match daemon::client::connect_or_start(&daemon::resolve_daemon_socket_path()) {
+                Ok(client) => pty_pool.set_daemon(client),
+                Err(e) => eprintln!("[tyba] daemon indisponível, PTYs no app: {e}"),
             }
             // Sobra de um processo que morreu: nenhum turno atravessa o boot.
             agent::turn::sweep(&agent::turn::private_root());
@@ -12746,15 +12736,13 @@ pub fn run() {
                     .try_state::<orbit::run::SharedRuns>()
                     .is_some_and(|runs| runs.close_for_quit());
                 if let Some(state) = app_handle.try_state::<AppState>() {
-                    // D4: com a chave, o que mora no daemon só desliga — o
-                    // processo segue lá e o próximo boot o religa (as do
-                    // Orbit também, ao nó delas: D5).
+                    // D4: o que mora no daemon só desliga — o processo segue
+                    // lá e o próximo boot o religa (as do Orbit também, ao
+                    // nó delas: D5).
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if daemon::client::enabled() {
-                        state
-                            .pty_pool
-                            .detach_daemon(std::time::Duration::from_millis(500));
-                    }
+                    state
+                        .pty_pool
+                        .detach_daemon(std::time::Duration::from_millis(500));
                     state.pty_pool.kill_all();
                     state.docker_logs.stop_all();
                 }
