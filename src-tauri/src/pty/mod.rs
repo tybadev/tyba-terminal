@@ -865,7 +865,7 @@ pub struct PtyPool {
     ephemeral: Mutex<std::collections::HashSet<PtyId>>,
     /// Sessões que varrem o SID também no `exit` ([`PtyPool::set_sweep_on_exit`]).
     sweep_on_exit: Mutex<std::collections::HashSet<PtyId>>,
-    /// O daemon que segura os PTYs (D2, atrás de `TYBA_DAEMON=1`). `None`:
+    /// O daemon que segura os PTYs (D2; padrão desde o D7). `None`:
     /// os PTYs nascem dentro do app, como sempre.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     daemon: Mutex<Option<Arc<crate::daemon::client::DaemonClient>>>,

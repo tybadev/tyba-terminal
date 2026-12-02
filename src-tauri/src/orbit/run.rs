@@ -2206,7 +2206,7 @@ fn now() -> u64 {
 /// A varredura do boot sem o daemon (ver [`Runs::new`]): fecha os runs
 /// gravados `running` — o app caiu sem o [`Runs::close_for_quit`], ou o ⌘Q
 /// os deixou abertos com sessão no daemon (D5 fatia 3) que este boot não
-/// alcança (daemon de outra versão, chave desligada). Devolve os agentes
+/// alcança (daemon de outra versão ou que não subiu). Devolve os agentes
 /// que vão ao "Retomar" e os runs com sessão que segue no daemon.
 ///
 /// A sessão que o ⌘Q deixou no daemon (`in_daemon`) não está morta: o agente
@@ -2380,7 +2380,7 @@ pub const QUEUE_LOST: &str = "o TYBA fechou com mensagens na fila: elas não che
 /// Motivo do nó cujo agente o ⌘Q deixou no daemon e que o boot não alcança.
 /// O de outro tipo de nó: [`daemon_elsewhere`].
 pub const DAEMON_ELSEWHERE: &str =
-    "o TYBA abriu sem o daemon (outra versão ou TYBA_DAEMON desligado): o agente segue rodando nele";
+    "o TYBA abriu sem o daemon (outra versão ou o daemon não respondeu): o agente segue rodando nele";
 
 /// Motivo do nó cujo agente seguia vivo no daemon, mas o grafo não abriu no
 /// boot: o run fecha e o agente segue vivo, fora do "Retomar". O de outro
@@ -2413,7 +2413,7 @@ fn daemon_elsewhere(n: &NodeRun, kind: Option<&NodeKind>) -> String {
     match still_alive(n, kind) {
         None => DAEMON_ELSEWHERE.into(),
         Some(what) => format!(
-            "o TYBA abriu sem o daemon (outra versão ou TYBA_DAEMON desligado): {what} nele"
+            "o TYBA abriu sem o daemon (outra versão ou o daemon não respondeu): {what} nele"
         ),
     }
 }
@@ -7010,7 +7010,7 @@ impl<H: RunHost> Runs<H> {
     ///   as saídas saem e os dependentes rodam. A sessão que não voltou
     ///   (morreu com o app) para o nó dela, e o agente vai ao "Retomar".
     /// - Run `running` sem nada vivo (Mac reiniciado, daemon morto ou de
-    ///   versão recusada, chave desligada) fecha como interrompido, e o
+    ///   versão recusada, daemon que não subiu) fecha como interrompido, e o
     ///   agente vai ao "Retomar" como antes.
     /// - O primeiro turno que fechou com o app fechado fecha o nó na volta,
     ///   pelo transcript ([`RunHost::transcript`]).
@@ -12798,7 +12798,7 @@ mod tests {
     }
 
     /// Gate do #484: o ⌘Q deixou `a` vivo no daemon e o boot seguinte não o
-    /// alcança (daemon de outra versão, chave desligada). `a` não está
+    /// alcança (daemon de outra versão ou que não subiu). `a` não está
     /// morto: não vai ao "Retomar" (seriam dois claude), o run fecha com o
     /// motivo, e o nó guarda a sessão e a conversa. O boot com o daemon
     /// depois o religa ou, sem ele lá, o manda ao "Retomar".
@@ -12823,7 +12823,7 @@ mod tests {
             assert!(read_mark(&store, KEPT_CLOSED_KEY).contains(&run_id));
             drop(runs);
 
-            // A chave volta: o boot com o daemon decide.
+            // O daemon volta: o boot com ele decide.
             let (runs, host, _app) =
                 pty_runs_restoring(dir.path().join("runs"), Arc::clone(&store));
             let alive = if in_daemon {
