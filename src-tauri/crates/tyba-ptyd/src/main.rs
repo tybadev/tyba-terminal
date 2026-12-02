@@ -5,7 +5,8 @@
 //! - `tyba-ptyd _remote ensure [--socket <caminho>]` — acha ou sobe o daemon
 //!   e imprime `{"socket", "v", "app", "pid"}` numa linha.
 //!
-//! Sem `--socket`, o endereço é o do remoto ([`tyba_ptyd::paths::remote_daemon_socket`]).
+//! Sem `--socket`, o endereço é o do remoto ([`tyba_ptyd::paths::remote_daemon_sockets`]).
+//! Com `--socket`, o caminho é absoluto e a pasta já é privada.
 
 /// O perfil, como o do app (`profile::CHANNEL_TAG`): o build de dev tem a
 /// pasta dele.
@@ -38,9 +39,19 @@ fn dispatch(args: &[std::ffi::OsString]) -> i32 {
         [Some("_remote"), Some("ensure"), ..] => ("ensure", &args[2..]),
         _ => return usage(),
     };
-    let socket = match rest {
-        [] => tyba_ptyd::paths::remote_daemon_socket(TAG),
-        [flag, path] if flag == "--socket" => PathBuf::from(path),
+    let (socket, desktop, create_dir) = match rest {
+        [] => {
+            let sockets = tyba_ptyd::paths::remote_daemon_sockets(TAG);
+            (sockets.socket, sockets.desktop, true)
+        }
+        [flag, path] if flag == "--socket" => {
+            let socket = PathBuf::from(path);
+            if let Err(e) = explicit_socket(&socket) {
+                eprintln!("tyba-ptyd: {e}");
+                return 2;
+            }
+            (socket, None, false)
+        }
         _ => return usage(),
     };
     if mode == "daemon" {
@@ -53,7 +64,7 @@ fn dispatch(args: &[std::ffi::OsString]) -> i32 {
             return 1;
         }
     };
-    match tyba_ptyd::remote::ensure(&socket, &exe) {
+    match tyba_ptyd::remote::ensure(&socket, desktop.as_deref(), create_dir, &exe) {
         Ok(ensured) => {
             println!(
                 "{}",
@@ -66,6 +77,22 @@ fn dispatch(args: &[std::ffi::OsString]) -> i32 {
             1
         }
     }
+}
+
+/// O `--socket` de quem chama: absoluto (o daemon roda com cwd `/`) e numa
+/// pasta que JÁ é privada do usuário. Nunca se cria nem se faz `chmod` numa
+/// pasta qualquer; só a pasta padrão é criada ou apertada.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn explicit_socket(socket: &std::path::Path) -> Result<(), String> {
+    if !socket.is_absolute() {
+        return Err(format!(
+            "--socket precisa de caminho absoluto (o daemon roda em /): {}",
+            socket.display()
+        ));
+    }
+    let dir = socket.parent().ok_or("--socket sem pasta")?;
+    tyba_ptyd::private_dir::check_private_dir(dir)
+        .map_err(|e| format!("--socket precisa de uma pasta já privada (do usuário, 0700): {e}"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

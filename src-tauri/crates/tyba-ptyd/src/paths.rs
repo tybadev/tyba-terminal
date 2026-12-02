@@ -104,19 +104,57 @@ pub fn remote_runtime_dir(xdg_runtime_dir: Option<PathBuf>, lingers: bool) -> Op
     xdg_runtime_dir.filter(|_| lingers)
 }
 
-/// O socket do daemon do `tyba-ptyd` num servidor. No macOS, o mesmo do app
-/// local (não há logind): divide o daemon com um TYBA de mesa da mesma
-/// versão. No Linux, [`remote_runtime_dir`].
+/// Onde o `ensure` procura e sobe o daemon num servidor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSockets {
+    /// Onde sobe (e procura) o daemon do remoto.
+    pub socket: PathBuf,
+    /// O socket de um TYBA de mesa vivo no mesmo servidor, procurado antes
+    /// (decisão 4 do dono: dividir o daemon). `None` quando é o mesmo
+    /// caminho de `socket`.
+    pub desktop: Option<PathBuf>,
+}
+
+/// [`RemoteSockets`] no Linux, puro sobre o env e o linger. Sem linger, o
+/// daemon sobe na `/tmp` (decisão 5: nada de depender de linger), mas um
+/// TYBA de mesa já vivo no `XDG_RUNTIME_DIR` — o mesmo caminho do
+/// [`local_daemon_socket`] — é procurado primeiro.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn remote_daemon_socket(tag: &str) -> PathBuf {
+pub fn remote_sockets(
+    xdg_runtime_dir: Option<PathBuf>,
+    lingers: bool,
+    tag: &str,
+    uid: &str,
+) -> RemoteSockets {
+    let desktop = daemon_socket(&private_dir(xdg_runtime_dir.as_deref(), tag, uid));
+    let socket = daemon_socket(&private_dir(
+        remote_runtime_dir(xdg_runtime_dir, lingers).as_deref(),
+        tag,
+        uid,
+    ));
+    RemoteSockets {
+        desktop: (desktop != socket).then_some(desktop),
+        socket,
+    }
+}
+
+/// Os sockets do daemon do `tyba-ptyd` num servidor. No macOS, o mesmo do
+/// app local (não há logind): divide o daemon com um TYBA de mesa da mesma
+/// versão. No Linux, [`remote_sockets`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn remote_daemon_sockets(tag: &str) -> RemoteSockets {
     #[cfg(target_os = "macos")]
-    let runtime = darwin_user_temp_dir();
+    return RemoteSockets {
+        socket: local_daemon_socket(tag),
+        desktop: None,
+    };
     #[cfg(not(target_os = "macos"))]
-    let runtime = remote_runtime_dir(
+    return remote_sockets(
         std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
         lingers(Path::new(LINGER_DIR), user_name().as_deref()),
+        tag,
+        &current_uid(),
     );
-    daemon_socket(&private_dir(runtime.as_deref(), tag, &current_uid()))
 }
 
 /// O nome do usuário pelo uid (`getpwuid_r`), nunca pelo `$USER` do env.
@@ -190,6 +228,37 @@ mod tests {
         assert_eq!(
             private_dir(remote_runtime_dir(None, false).as_deref(), "tyba", "1000"),
             std::env::temp_dir().join("tyba-channel-1000")
+        );
+    }
+
+    /// Sem linger, o daemon sobe na `/tmp`, mas o do TYBA de mesa (no
+    /// `XDG_RUNTIME_DIR`, como o app local) é procurado antes; com linger, é
+    /// um caminho só.
+    #[test]
+    fn remote_looks_for_the_desktop_daemon_before_the_tmp_fallback() {
+        let xdg = PathBuf::from("/run/user/1000");
+        let desktop = daemon_socket(Path::new("/run/user/1000/tyba"));
+        let tmp = daemon_socket(&std::env::temp_dir().join("tyba-channel-1000"));
+        assert_eq!(
+            remote_sockets(Some(xdg.clone()), false, "tyba", "1000"),
+            RemoteSockets {
+                socket: tmp.clone(),
+                desktop: Some(desktop.clone()),
+            }
+        );
+        assert_eq!(
+            remote_sockets(Some(xdg), true, "tyba", "1000"),
+            RemoteSockets {
+                socket: desktop,
+                desktop: None,
+            }
+        );
+        assert_eq!(
+            remote_sockets(None, false, "tyba", "1000"),
+            RemoteSockets {
+                socket: tmp,
+                desktop: None,
+            }
         );
     }
 }
