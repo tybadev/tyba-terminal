@@ -2851,7 +2851,9 @@ impl PtyPool {
         let handle = ptys.get_mut(&id)?;
         let pid = handle.leader_pid?;
         let current = crate::repo::process_start_time(pid);
-        if handle.leader_start.is_none() && current.is_some() {
+        // O do daemon é colhido lá: adotar agora pegaria o início de quem
+        // estiver no pid, talvez outro processo (a pausa iria a um estranho).
+        if handle.leader_start.is_none() && current.is_some() && !handle.remote {
             handle.leader_start = current;
         }
         (current == handle.leader_start).then_some(pid)
@@ -4715,6 +4717,27 @@ mod tests {
         };
         pool.ptys.lock().insert(id, handle);
         id
+    }
+
+    /// D6 fatia 2: o líder de uma sessão do daemon é colhido LÁ, e o pid
+    /// pode já ser de outro processo quando o app o lê. Sem o início lido no
+    /// spawn, o pool não adota o do processo que está no pid agora: a pausa
+    /// (SIGSTOP no grupo) nunca vai a um estranho.
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_leader_without_its_start_is_never_adopted() {
+        let pool = super::PtyPool::new();
+        let local = pooled_script(&pool, "sleep 60");
+        let remote = pooled_script(&pool, "sleep 60");
+        pool.ptys.lock().get_mut(&remote).unwrap().remote = true;
+
+        assert!(
+            pool.leader_pid(local).is_some(),
+            "o local adota (o app colhe)"
+        );
+        assert_eq!(pool.leader_pid(remote), None);
+        assert!(pool.pause_group(remote, true).is_err());
+        pool.kill_all();
     }
 
     #[test]

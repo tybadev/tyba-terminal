@@ -125,6 +125,8 @@ pub struct DaemonClient {
     spawn_timeout: Duration,
     /// Pid do daemon, do `hello`.
     pub daemon_pid: u32,
+    /// Uma reabertura da conexão de controle de cada vez ([`DaemonClient::reopen`]).
+    reopening: Mutex<()>,
 }
 
 impl std::fmt::Debug for DaemonClient {
@@ -219,6 +221,33 @@ fn open(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>, u32), Strin
         .set_read_timeout(None)
         .map_err(|e| e.to_string())?;
     Ok((out, input, daemon_pid))
+}
+
+/// A thread que lê a conexão de controle e entrega cada resposta a quem
+/// pediu. Quando a conexão acaba, ninguém mais espera ([`close`]).
+fn listen(
+    mut input: BufReader<UnixStream>,
+    state: Arc<Mutex<State>>,
+    out: Arc<Mutex<UnixStream>>,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("tyba-daemon-client".into())
+        .spawn(move || {
+            while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
+                if let Some(id) = dispatch(&state, frame) {
+                    // Fora desta thread: ela nunca espera o socket de
+                    // escrita. A resposta (seq 0) não tem quem espere.
+                    let out = Arc::clone(&out);
+                    std::thread::spawn(move || {
+                        let kill = Frame::new(Request::Kill { seq: 0, id });
+                        let _ = write_frame(&mut *out.lock(), &kill);
+                    });
+                }
+            }
+            close(&state);
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// A conexão de dados de um PTY, já ligada.
@@ -338,28 +367,10 @@ impl DaemonClient {
         socket: &Path,
         spawn_timeout: Duration,
     ) -> Result<Arc<DaemonClient>, String> {
-        let (out, mut input, daemon_pid) = open(socket)?;
+        let (out, input, daemon_pid) = open(socket)?;
         let out = Arc::new(Mutex::new(out));
         let state: Arc<Mutex<State>> = Arc::default();
-        let reader_state = Arc::clone(&state);
-        let reader_out = Arc::clone(&out);
-        std::thread::Builder::new()
-            .name("tyba-daemon-client".into())
-            .spawn(move || {
-                while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
-                    if let Some(id) = dispatch(&reader_state, frame) {
-                        // Fora desta thread: ela nunca espera o socket de
-                        // escrita. A resposta (seq 0) não tem quem espere.
-                        let out = Arc::clone(&reader_out);
-                        std::thread::spawn(move || {
-                            let kill = Frame::new(Request::Kill { seq: 0, id });
-                            let _ = write_frame(&mut *out.lock(), &kill);
-                        });
-                    }
-                }
-                close(&reader_state);
-            })
-            .map_err(|e| e.to_string())?;
+        listen(input, Arc::clone(&state), Arc::clone(&out))?;
         Ok(Arc::new(DaemonClient {
             socket: socket.to_path_buf(),
             out,
@@ -367,11 +378,47 @@ impl DaemonClient {
             next_seq: AtomicU64::new(1),
             spawn_timeout,
             daemon_pid,
+            reopening: Mutex::new(()),
         }))
     }
 
     pub fn is_closed(&self) -> bool {
         self.state.lock().closed
+    }
+
+    /// A conexão de controle caiu com o daemon vivo (D6): sem ela nenhuma
+    /// aba escreveria nem morreria, e cada PTY fecharia como órfão lá. Abre
+    /// outra no MESMO daemon (o pid do `hello` confere) e mata os `spawn`
+    /// que desistiram de esperar na velha: a resposta deles não vem mais.
+    fn reopen(&self) -> Result<(), String> {
+        let _one = self.reopening.lock();
+        if !self.state.lock().closed {
+            return Ok(());
+        }
+        let (out, input, pid) = open(&self.socket)?;
+        if pid != self.daemon_pid {
+            return Err("outro daemon serve no socket agora".into());
+        }
+        *self.out.lock() = out;
+        let orphans: Vec<Uuid> = {
+            let mut state = self.state.lock();
+            state.closed = false;
+            state.late_kill.drain().map(|(_, id)| id).collect()
+        };
+        if let Err(e) = listen(input, Arc::clone(&self.state), Arc::clone(&self.out)) {
+            close(&self.state);
+            return Err(e);
+        }
+        for id in orphans {
+            let _ = self.kill(id);
+        }
+        Ok(())
+    }
+
+    /// Derruba a conexão de controle sem mexer no daemon (o teste da queda).
+    #[cfg(test)]
+    pub(crate) fn break_control(&self) {
+        let _ = self.out.lock().shutdown(std::net::Shutdown::Both);
     }
 
     /// Manda um pedido e espera a resposta dele. `Reply::Error` vira
@@ -384,6 +431,10 @@ impl DaemonClient {
         timeout: Duration,
         late_kill: Option<Uuid>,
     ) -> Result<Reply, Failure> {
+        if self.is_closed() {
+            self.reopen()
+                .map_err(|e| Failure::Refused(format!("a conexão com o daemon caiu ({e})")))?;
+        }
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
         {
@@ -456,6 +507,13 @@ impl DaemonClient {
             .ok_or_else(|| Failure::Refused("argumento que não é UTF-8".into()))?;
         if argv.is_empty() {
             return Err(Failure::Refused("spawn sem comando".into()));
+        }
+        // O protocolo leva o env em texto: o par que não é UTF-8 ficaria
+        // para trás em silêncio. Recusado, o PTY nasce no app com o env todo.
+        if carries_non_utf8(cmd, std::env::vars_os()) {
+            return Err(Failure::Refused(
+                "variável de ambiente que não é UTF-8".into(),
+            ));
         }
         let env = cmd
             .iter_full_env_as_str()
@@ -803,6 +861,19 @@ impl ChildKiller for DaemonKiller {
     }
 }
 
+/// O `cmd` leva algum par do env de `base` que não é UTF-8? O env que o app
+/// monta é texto; o que não é texto só chega pelo env herdado do processo
+/// (`base`), que o `CommandBuilder` copia quando o app não limpa o env.
+fn carries_non_utf8(
+    cmd: &CommandBuilder,
+    base: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> bool {
+    base.into_iter().any(|(key, _)| {
+        cmd.get_env(&key)
+            .is_some_and(|value| key.to_str().is_none() || value.to_str().is_none())
+    })
+}
+
 /// Liga o app ao daemon: conecta no que já serve, ou sobe um (`setsid`, fora
 /// do grupo do app) e espera ele publicar o socket.
 pub fn connect_or_start(socket: &Path) -> Result<Arc<DaemonClient>, String> {
@@ -928,6 +999,36 @@ mod tests {
             at.elapsed()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D6 fatia 2: o env que não é UTF-8 não cabe no protocolo — o spawn é
+    /// recusado (o PTY nasce no app) em vez de perder a variável calado.
+    #[test]
+    fn an_inherited_env_that_is_not_utf8_is_noticed() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::ffi::OsStrExt;
+        let bad = OsStr::from_bytes(b"caf\xe9").to_os_string();
+        let base = || {
+            vec![
+                (OsString::from("PATH"), OsString::from("/bin")),
+                (OsString::from("TYBA_FIXTURE_BAD"), bad.clone()),
+                (bad.clone(), OsString::from("x")),
+            ]
+            .into_iter()
+        };
+
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.env_clear();
+        cmd.env("PATH", "/bin");
+        assert!(!carries_non_utf8(&cmd, base()), "env limpo, só texto");
+
+        cmd.env("TYBA_FIXTURE_BAD", &bad);
+        assert!(carries_non_utf8(&cmd, base()), "valor que não é texto");
+
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.env_clear();
+        cmd.env(&bad, "x");
+        assert!(carries_non_utf8(&cmd, base()), "nome que não é texto");
     }
 
     #[test]

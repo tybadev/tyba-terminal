@@ -995,6 +995,47 @@ fn a_second_spawn_on_a_live_id_is_uncertain_not_refused() {
     child.kill().unwrap();
 }
 
+/// D6 fatia 2: a conexão de controle cai com o daemon vivo. O próximo
+/// pedido reabre a conexão no mesmo daemon: a aba ainda escreve e ainda
+/// morre pelo daemon, em vez de o PTY ficar órfão lá.
+#[test]
+fn a_dropped_control_connection_is_reopened_on_the_same_daemon() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let client = DaemonClient::connect(&dir.socket()).unwrap();
+    let id = Uuid::new_v4();
+    let (master, mut child) = client
+        .spawn(
+            id,
+            &sh("read x; printf 'ainda:%s\\n' \"$x\"; sleep 30"),
+            SIZE,
+            Sweep::Never,
+        )
+        .unwrap();
+    let reader = master.try_clone_reader().unwrap();
+    let mut writer = master.take_writer().unwrap();
+
+    client.break_control();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !client.is_closed() {
+        assert!(Instant::now() < deadline, "a conexão não caiu");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    writer
+        .write_all(b"aqui\n")
+        .expect("escreve depois da queda");
+    assert!(read_until(reader, "ainda:aqui").contains("ainda:aqui"));
+    child.kill().expect("mata pelo daemon depois da queda");
+    let mut table = Client::connect(&dir.socket());
+    let seq = table.seq();
+    table.send(Request::List { seq }, vec![]);
+    match table.next() {
+        Reply::Ptys { ptys, .. } => assert!(ptys.is_empty(), "sobrou órfão: {ptys:?}"),
+        other => panic!("list: {other:?}"),
+    }
+}
+
 #[test]
 fn a_command_that_does_not_exist_is_a_clean_refusal() {
     use super::client::Failure;
