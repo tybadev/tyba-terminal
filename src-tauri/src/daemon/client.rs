@@ -50,6 +50,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pedaços de saída entre a conexão de dados e o leitor do pool. Com a fila
 /// cheia a thread de dados para de ler o socket, e o daemon espera.
 const OUTPUT_CHUNKS: usize = 64;
+/// Teto da reabertura da conexão de controle, do `connect` ao `hello` (D6):
+/// quem pede pode estar segurando o lock do pool.
+const REOPEN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// O par que o `PtyPool` recebe, igual ao do spawn enjaulado.
 pub type PtyPair = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
@@ -111,7 +114,12 @@ impl ExitSlot {
 struct State {
     /// A conexão caiu: ninguém mais responde.
     closed: bool,
-    waiters: HashMap<u64, Sender<Frame<Reply>>>,
+    /// Quantas vezes a conexão foi reaberta: um pedido só sai pela conexão
+    /// em que registrou quem espera a resposta.
+    generation: u64,
+    /// Quem espera cada resposta e, no `spawn`, o id a matar se a resposta
+    /// não vier (a conexão caiu com ele em voo).
+    waiters: HashMap<u64, (Sender<Frame<Reply>>, Option<Uuid>)>,
     /// `spawn` que desistiu de esperar: se o `Spawned` vier depois, o PTY
     /// nasceu sem dono e é morto na hora.
     late_kill: HashMap<u64, Uuid>,
@@ -127,6 +135,8 @@ pub struct DaemonClient {
     pub daemon_pid: u32,
     /// Uma reabertura da conexão de controle de cada vez ([`DaemonClient::reopen`]).
     reopening: Mutex<()>,
+    /// Este cliente, para matar os órfãos fora de quem pediu a reabertura.
+    me: std::sync::Weak<DaemonClient>,
 }
 
 impl std::fmt::Debug for DaemonClient {
@@ -156,7 +166,7 @@ fn seq_of(reply: &Reply) -> Option<u64> {
 fn dispatch(state: &Mutex<State>, frame: Frame<Reply>) -> Option<Uuid> {
     let mut state = state.lock();
     let seq = seq_of(&frame.header)?;
-    if let Some(waiter) = state.waiters.remove(&seq) {
+    if let Some((waiter, _)) = state.waiters.remove(&seq) {
         let _ = waiter.send(frame);
         return None;
     }
@@ -164,11 +174,18 @@ fn dispatch(state: &Mutex<State>, frame: Frame<Reply>) -> Option<Uuid> {
     matches!(frame.header, Reply::Spawned { .. }).then_some(id)
 }
 
-/// A conexão de controle acabou: quem espera resposta recebe erro.
+/// A conexão de controle acabou: quem espera resposta recebe erro. O
+/// `spawn` em voo pode ter nascido no daemon: vai para o `late_kill`, e a
+/// próxima conexão o mata.
 fn close(state: &Mutex<State>) {
     let mut state = state.lock();
     state.closed = true;
-    state.waiters.clear();
+    let spawns: Vec<(u64, Uuid)> = state
+        .waiters
+        .drain()
+        .filter_map(|(seq, (_, spawn))| spawn.map(|id| (seq, id)))
+        .collect();
+    state.late_kill.extend(spawns);
 }
 
 /// Começo do erro de um daemon vivo que fala outra versão do protocolo.
@@ -177,7 +194,11 @@ const OTHER_VERSION: &str = "o daemon que está servindo é de outra versão";
 /// Conecta e faz o `hello`. Só fala com um daemon do MESMO usuário (peer
 /// cred do kernel), como o daemon só aceita o mesmo usuário.
 fn open(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>, u32), String> {
-    let stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    handshake(UnixStream::connect(socket).map_err(|e| e.to_string())?)
+}
+
+/// O `hello` numa conexão já aberta (ver [`open`]).
+fn handshake(stream: UnixStream) -> Result<(UnixStream, BufReader<UnixStream>, u32), String> {
     let own_uid = unsafe { libc::getuid() };
     let trusted = crate::hook_ipc::peercred::peer_cred(&stream)
         .is_some_and(|cred| crate::hook_ipc::peercred::is_trusted_peer(&cred, own_uid));
@@ -371,7 +392,7 @@ impl DaemonClient {
         let out = Arc::new(Mutex::new(out));
         let state: Arc<Mutex<State>> = Arc::default();
         listen(input, Arc::clone(&state), Arc::clone(&out))?;
-        Ok(Arc::new(DaemonClient {
+        Ok(Arc::new_cyclic(|me| DaemonClient {
             socket: socket.to_path_buf(),
             out,
             state,
@@ -379,6 +400,7 @@ impl DaemonClient {
             spawn_timeout,
             daemon_pid,
             reopening: Mutex::new(()),
+            me: me.clone(),
         }))
     }
 
@@ -387,32 +409,64 @@ impl DaemonClient {
     }
 
     /// A conexão de controle caiu com o daemon vivo (D6): sem ela nenhuma
-    /// aba escreveria nem morreria, e cada PTY fecharia como órfão lá. Abre
-    /// outra no MESMO daemon (o pid do `hello` confere) e mata os `spawn`
-    /// que desistiram de esperar na velha: a resposta deles não vem mais.
+    /// aba escreveria nem morreria, e cada PTY ficaria órfão lá. Abre outra
+    /// no MESMO daemon (o pid do `hello` confere), com teto, e manda matar
+    /// numa thread à parte os `spawn` que ficaram sem resposta na velha —
+    /// nada de rede com a trava da reabertura presa, nem esperando kill na
+    /// thread de quem pediu (que pode segurar o lock do pool).
     fn reopen(&self) -> Result<(), String> {
-        let _one = self.reopening.lock();
-        if !self.state.lock().closed {
-            return Ok(());
+        {
+            let _one = self.reopening.lock();
+            if !self.state.lock().closed {
+                return Ok(());
+            }
+            // O `hello` tem o teto dele (`HELLO_TIMEOUT`).
+            let stream = super::previous::connect_within(&self.socket, REOPEN_TIMEOUT)?;
+            let (out, input, pid) = handshake(stream)?;
+            if pid != self.daemon_pid {
+                return Err("outro daemon serve no socket agora".into());
+            }
+            *self.out.lock() = out;
+            {
+                let mut state = self.state.lock();
+                state.closed = false;
+                state.generation += 1;
+            }
+            if let Err(e) = listen(input, Arc::clone(&self.state), Arc::clone(&self.out)) {
+                close(&self.state);
+                return Err(e);
+            }
         }
-        let (out, input, pid) = open(&self.socket)?;
-        if pid != self.daemon_pid {
-            return Err("outro daemon serve no socket agora".into());
-        }
-        *self.out.lock() = out;
-        let orphans: Vec<Uuid> = {
-            let mut state = self.state.lock();
-            state.closed = false;
-            state.late_kill.drain().map(|(_, id)| id).collect()
-        };
-        if let Err(e) = listen(input, Arc::clone(&self.state), Arc::clone(&self.out)) {
-            close(&self.state);
-            return Err(e);
-        }
-        for id in orphans {
-            let _ = self.kill(id);
+        if let Some(me) = self.me.upgrade() {
+            let _ = std::thread::Builder::new()
+                .name("tyba-daemon-orphans".into())
+                .spawn(move || me.kill_orphans());
         }
         Ok(())
+    }
+
+    /// Mata os `spawn` sem resposta ([`State::late_kill`]) sem reabrir a
+    /// conexão. Cada um só sai da lista depois de o daemon dizer que matou;
+    /// o que falhou fica para a próxima reabertura.
+    fn kill_orphans(&self) {
+        let orphans: Vec<(u64, Uuid)> = self
+            .state
+            .lock()
+            .late_kill
+            .iter()
+            .map(|(seq, id)| (*seq, *id))
+            .collect();
+        for (seq, id) in orphans {
+            let killed = self.send(
+                |s| Request::Kill { seq: s, id },
+                Vec::new(),
+                REPLY_TIMEOUT,
+                None,
+            );
+            if killed.is_ok() {
+                self.state.lock().late_kill.remove(&seq);
+            }
+        }
     }
 
     /// Derruba a conexão de controle sem mexer no daemon (o teste da queda).
@@ -435,16 +489,41 @@ impl DaemonClient {
             self.reopen()
                 .map_err(|e| Failure::Refused(format!("a conexão com o daemon caiu ({e})")))?;
         }
+        self.send(build, body, timeout, late_kill)
+    }
+
+    /// [`DaemonClient::request`] sem reabrir a conexão caída.
+    fn send(
+        &self,
+        build: impl FnOnce(u64) -> Request,
+        body: Vec<u8>,
+        timeout: Duration,
+        late_kill: Option<Uuid>,
+    ) -> Result<Reply, Failure> {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
-        {
+        let generation = {
             let mut state = self.state.lock();
             if state.closed {
                 return Err(Failure::Refused("a conexão com o daemon caiu".into()));
             }
-            state.waiters.insert(seq, tx);
-        }
-        let sent = write_frame(&mut *self.out.lock(), &Frame::with_body(build(seq), body));
+            state.waiters.insert(seq, (tx, late_kill));
+            state.generation
+        };
+        let sent = {
+            let mut out = self.out.lock();
+            // Só pela conexão em que quem espera foi registrado: se ela caiu
+            // (ou outra entrou no lugar) entre o registro e aqui, nada sai.
+            {
+                let mut state = self.state.lock();
+                if state.closed || state.generation != generation {
+                    state.waiters.remove(&seq);
+                    state.late_kill.remove(&seq);
+                    return Err(Failure::Refused("a conexão com o daemon caiu".into()));
+                }
+            }
+            write_frame(&mut *out, &Frame::with_body(build(seq), body))
+        };
         if let Err(e) = sent {
             // Meio quadro pode ter saído: não dá para dizer que nada nasceu.
             let mut state = self.state.lock();
@@ -623,8 +702,10 @@ impl DaemonClient {
         .map_err(|e| e.to_string())
     }
 
+    /// Roda sob o lock do pool: com a conexão caída, "não sei" na hora, sem
+    /// reabrir (quem reabre é o próximo pedido de fora do lock).
     fn query(&self, id: Uuid) -> Option<(Option<u32>, Option<bool>)> {
-        match self.request(
+        match self.send(
             |seq| Request::Query { seq, id },
             Vec::new(),
             QUERY_TIMEOUT,
@@ -1031,13 +1112,190 @@ mod tests {
         assert!(carries_non_utf8(&cmd, base()), "nome que não é texto");
     }
 
+    /// O que cada conexão do daemon de mentira faz depois do `hello`.
+    #[derive(Clone, Copy)]
+    enum Script {
+        /// Responde o `hello` e fecha.
+        DropAfterHello,
+        /// Responde tudo com `Ok`, e fecha ao receber um `Spawn`.
+        DropOnSpawn,
+        /// Responde `list` vazio e cada `Kill` com `Ok` (ou erro, se `false`),
+        /// contando os ids mortos.
+        AnswerKills(bool),
+    }
+
+    const FAKE_PID: u32 = 4242;
+
+    /// Um daemon de mentira: a conexão N segue `scripts[N]` (a última se
+    /// repete). Devolve a pasta e os ids que recebeu em `Kill`.
+    fn fake_daemon(scripts: Vec<Script>) -> (PathBuf, Receiver<Uuid>) {
+        let dir = std::env::temp_dir().join(format!(
+            "tdr-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let socket = dir.join("daemon.sock");
+        let published = crate::daemon::endpoint::publish(&socket).expect("publica");
+        let (killed, kills) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _lock = &published;
+            for (n, stream) in published.listener.incoming().enumerate() {
+                let Ok(stream) = stream else { break };
+                let script = scripts[n.min(scripts.len() - 1)];
+                let killed = killed.clone();
+                std::thread::spawn(move || serve_fake(stream, script, killed));
+            }
+        });
+        (dir, kills)
+    }
+
+    fn serve_fake(stream: UnixStream, script: Script, killed: Sender<Uuid>) {
+        let mut input = BufReader::new(stream.try_clone().unwrap());
+        let mut out = stream;
+        let _ = read_frame::<Request>(&mut input);
+        let hello = Frame::new(Reply::HelloOk {
+            v: PROTOCOL_VERSION,
+            pid: FAKE_PID,
+        });
+        if write_frame(&mut out, &hello).is_err() {
+            return;
+        }
+        if matches!(script, Script::DropAfterHello) {
+            return;
+        }
+        while let Ok(Some(frame)) = read_frame::<Request>(&mut input) {
+            let reply = match (script, frame.header) {
+                (Script::DropOnSpawn, Request::Spawn { .. }) => return,
+                (Script::AnswerKills(ok), Request::Kill { seq, id }) => {
+                    let _ = killed.send(id);
+                    if ok {
+                        Reply::Ok { seq }
+                    } else {
+                        Reply::Error {
+                            seq,
+                            message: "não".into(),
+                        }
+                    }
+                }
+                (_, Request::List { seq }) => Reply::Ptys {
+                    seq,
+                    ptys: Vec::new(),
+                },
+                (_, Request::Kill { seq, .. }) | (_, Request::Write { seq, .. }) => {
+                    Reply::Ok { seq }
+                }
+                _ => continue,
+            };
+            if write_frame(&mut out, &Frame::new(reply)).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn wait_closed(client: &DaemonClient) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !client.is_closed() {
+            assert!(std::time::Instant::now() < deadline, "a conexão não caiu");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn late_kills(client: &DaemonClient) -> Vec<Uuid> {
+        client.state.lock().late_kill.values().copied().collect()
+    }
+
+    fn true_cmd() -> CommandBuilder {
+        let mut cmd = CommandBuilder::new("/bin/true");
+        cmd.env_clear();
+        cmd
+    }
+
+    /// Gate da D6 fatia 2: o `spawn` em voo quando a conexão cai pode ter
+    /// nascido lá. Ele vai ao `late_kill`, a conexão nova o mata, e ele só
+    /// sai da lista depois que o daemon diz que matou.
+    #[test]
+    fn a_spawn_in_flight_when_the_connection_drops_is_killed_after_reopening() {
+        let (dir, kills) = fake_daemon(vec![Script::DropOnSpawn, Script::AnswerKills(true)]);
+        let client = DaemonClient::connect(&dir.join("daemon.sock")).unwrap();
+        let id = Uuid::new_v4();
+        assert!(matches!(
+            client.spawn(id, &true_cmd(), PtySize::default(), Sweep::Never),
+            Err(Failure::Uncertain(_))
+        ));
+        wait_closed(&client);
+        assert_eq!(late_kills(&client), vec![id]);
+
+        client.list().expect("reabre e lista");
+        assert_eq!(kills.recv_timeout(Duration::from_secs(5)), Ok(id));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !late_kills(&client).is_empty() {
+            assert!(std::time::Instant::now() < deadline, "ficou na lista");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O kill do órfão que o daemon recusou não tira o órfão da lista.
+    #[test]
+    fn an_orphan_stays_listed_until_the_daemon_kills_it() {
+        let (dir, kills) = fake_daemon(vec![Script::DropOnSpawn, Script::AnswerKills(false)]);
+        let client = DaemonClient::connect(&dir.join("daemon.sock")).unwrap();
+        let id = Uuid::new_v4();
+        let _ = client.spawn(id, &true_cmd(), PtySize::default(), Sweep::Never);
+        wait_closed(&client);
+        client.list().expect("reabre e lista");
+        assert_eq!(kills.recv_timeout(Duration::from_secs(5)), Ok(id));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(late_kills(&client), vec![id]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Órfão na lista e a conexão nova caindo logo depois do `hello`: a
+    /// reabertura não trava (antes o kill do órfão reabria de novo com a
+    /// trava presa, na mesma thread).
+    #[test]
+    fn reopening_with_an_orphan_on_a_connection_that_drops_again_does_not_hang() {
+        let (dir, _kills) = fake_daemon(vec![Script::DropOnSpawn, Script::DropAfterHello]);
+        let client = DaemonClient::connect(&dir.join("daemon.sock")).unwrap();
+        let _ = client.spawn(
+            Uuid::new_v4(),
+            &true_cmd(),
+            PtySize::default(),
+            Sweep::Never,
+        );
+        wait_closed(&client);
+        let (done, finished) = std::sync::mpsc::channel();
+        let asking = Arc::clone(&client);
+        std::thread::spawn(move || {
+            let _ = asking.kill(Uuid::new_v4());
+            let _ = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "a reabertura travou"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A consulta roda com o lock do pool preso: com a conexão caída ela
+    /// responde "não sei" na hora e não reabre.
+    #[test]
+    fn a_query_on_a_dropped_connection_does_not_reopen() {
+        let (dir, _kills) = fake_daemon(vec![Script::AnswerKills(true)]);
+        let client = DaemonClient::connect(&dir.join("daemon.sock")).unwrap();
+        client.break_control();
+        wait_closed(&client);
+        assert_eq!(client.query(Uuid::new_v4()), None);
+        assert!(client.is_closed(), "a consulta reabriu a conexão");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn replies_go_to_who_asked() {
         let state = Mutex::new(State::default());
         let (w1, r1) = std::sync::mpsc::channel();
         let (w2, r2) = std::sync::mpsc::channel();
-        state.lock().waiters.insert(1, w1);
-        state.lock().waiters.insert(2, w2);
+        state.lock().waiters.insert(1, (w1, None));
+        state.lock().waiters.insert(2, (w2, None));
 
         assert_eq!(
             dispatch(
@@ -1093,7 +1351,7 @@ mod tests {
     fn a_dropped_connection_ends_every_wait() {
         let state = Mutex::new(State::default());
         let (waiter, answer) = std::sync::mpsc::channel();
-        state.lock().waiters.insert(9, waiter);
+        state.lock().waiters.insert(9, (waiter, None));
 
         close(&state);
 
