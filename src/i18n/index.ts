@@ -813,6 +813,8 @@ const resources = {
       previousVersionTab:
         "Esta sessão segue rodando numa versão anterior do TYBA e não volta nesta.",
       previousVersionEnd: "Encerrar",
+      otherInstanceTab: "Esta sessão segue aberta em outro TYBA.",
+      closeFailed: "Não deu para fechar",
       shellEndedNotice: "A sessão foi encerrada.",
       shellReopen: "Abrir shell",
       previousVersionEndFailed:
@@ -3743,6 +3745,8 @@ const resources = {
       previousVersionTab:
         "This session is still running in a previous version of TYBA and does not come back in this one.",
       previousVersionEnd: "End",
+      otherInstanceTab: "This session is still open in another TYBA.",
+      closeFailed: "Could not close",
       shellEndedNotice: "The session was ended.",
       shellReopen: "Open shell",
       previousVersionEndFailed:

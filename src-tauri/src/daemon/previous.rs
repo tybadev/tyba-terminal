@@ -54,8 +54,24 @@ pub struct Previous {
 
 /// Quem é um daemon: a versão do protocolo e a versão do app que o subiu
 /// (D7 (c)). `None` na do app: o nome de #489 até o D7 (c), anterior a
-/// qualquer versão do app no mesmo protocolo. A ordem é a do semver.
+/// qualquer versão do app no mesmo protocolo. A ordem é a do semver
+/// ([`is_older`]).
 pub(crate) type Ident = (u32, Option<Version>);
+
+/// `a` é de uma versão anterior a `b`: protocolo menor, ou o mesmo com a
+/// versão do app de precedência menor. A precedência do semver ignora o
+/// build (`+x`) — o `Ord` do `semver` não: `2.0.0+a` e `2.0.0+b` são a
+/// mesma versão, e nenhuma é anterior à outra.
+pub(crate) fn is_older(a: &Ident, b: &Ident) -> bool {
+    match a.0.cmp(&b.0) {
+        std::cmp::Ordering::Equal => match (&a.1, &b.1) {
+            (None, Some(_)) => true,
+            (Some(a), Some(b)) => a.cmp_precedence(b).is_lt(),
+            _ => false,
+        },
+        order => order.is_lt(),
+    }
+}
 
 /// Este app: a versão do protocolo e a do `Cargo.toml` (a mesma do
 /// `tauri.conf.json`). App e `tyba _daemon` são o mesmo binário.
@@ -156,9 +172,9 @@ fn candidates(current: &Path) -> Vec<(PathBuf, Option<Ident>)> {
 /// O que este app pode oferecer de um daemon `ident` (a versão do protocolo
 /// que ele fala e a do app que o subiu): as entradas que o dono pode
 /// encerrar e as vivas que ficam de fora (`held`).
-/// - Mais novo (protocolo mais novo, ou o mesmo com versão do app mais
-///   nova): não é "anterior" — nada a oferecer, e todas as vivas ficam de
-///   fora.
+/// - Não anterior ([`is_older`]: protocolo mais novo, ou o mesmo com versão
+///   do app mais nova ou de mesma precedência): nada a oferecer, e todas as
+///   vivas ficam de fora.
 /// - Com `attached` (v6+): a ligada a um app é de outra instância.
 /// - Sem `attached` (v1–v5): com outra instância do TYBA rodando, "ligada"
 ///   é "não sei", e nada é oferecido; sem outra, todas.
@@ -173,7 +189,7 @@ fn classify(
             .map(|p| p.id)
             .collect()
     };
-    if *ident > own_ident() {
+    if !is_older(ident, &own_ident()) {
         return (Vec::new(), held(&ptys));
     }
     if ident.0 >= ATTACHED_SINCE {
@@ -667,9 +683,17 @@ mod tests {
         let (offer, held) = classify(&(PROTOCOL_VERSION, Some(older)), all.clone(), &|| false);
         assert_eq!(ids(&offer), vec![free.id, gone.id], "versão mais velha é");
         assert_eq!(held, vec![busy.id], "menos a ligada a outro app");
-        let (offer, held) = classify(&(PROTOCOL_VERSION, None), all, &|| false);
+        let (offer, held) = classify(&(PROTOCOL_VERSION, None), all.clone(), &|| false);
         assert_eq!(ids(&offer), vec![free.id, gone.id], "o daemon-v6.sock é");
         assert_eq!(held, vec![busy.id]);
+        let mut same = own_ident().1.unwrap();
+        same.build = semver::BuildMetadata::new("outro").unwrap();
+        let (offer, held) = classify(&(PROTOCOL_VERSION, Some(same)), all, &|| false);
+        assert!(
+            offer.is_empty(),
+            "a mesma versão com outro +build não é anterior"
+        );
+        assert_eq!(held, vec![free.id, busy.id]);
     }
 
     /// D7 (c): a ordem é a do semver, não a do texto: "0.10.0" vem depois de
@@ -677,11 +701,22 @@ mod tests {
     #[test]
     fn app_versions_are_ordered_as_semver() {
         let ident = |name: &str| parse_socket_name(name).expect(name);
-        assert!(ident("daemon-v6-0.9.0.sock") < ident("daemon-v6-0.10.0.sock"));
-        assert!(ident("daemon-v6-2.0.0-beta.1.sock") < ident("daemon-v6-2.0.0.sock"));
-        assert!(ident("daemon-v6-2.0.0-beta.2.sock") < ident("daemon-v6-2.0.0-beta.10.sock"));
-        assert!(ident("daemon-v6.sock") < ident("daemon-v6-0.0.1.sock"));
-        assert!(ident("daemon-v6-9.0.0.sock") < ident("daemon-v7.sock"));
+        let older = |a: &str, b: &str| is_older(&ident(a), &ident(b));
+        assert!(older("daemon-v6-0.9.0.sock", "daemon-v6-0.10.0.sock"));
+        assert!(older("daemon-v6-2.0.0-beta.1.sock", "daemon-v6-2.0.0.sock"));
+        assert!(older(
+            "daemon-v6-2.0.0-beta.2.sock",
+            "daemon-v6-2.0.0-beta.10.sock"
+        ));
+        assert!(older("daemon-v6.sock", "daemon-v6-0.0.1.sock"));
+        assert!(older("daemon-v6-9.0.0.sock", "daemon-v7.sock"));
+        assert!(!older("daemon-v6-0.10.0.sock", "daemon-v6-0.9.0.sock"));
+        assert!(!older("daemon-v6-2.0.0.sock", "daemon-v6-2.0.0.sock"));
+        // O build (`+x`) não conta: nenhuma das duas é anterior à outra.
+        assert!(!older("daemon-v6-2.0.0+a.sock", "daemon-v6-2.0.0+b.sock"));
+        assert!(!older("daemon-v6-2.0.0+b.sock", "daemon-v6-2.0.0+a.sock"));
+        assert!(!older("daemon-v6-2.0.0+z.sock", "daemon-v6-2.0.0.sock"));
+        assert!(older("daemon-v6-1.9.9+z.sock", "daemon-v6-2.0.0+a.sock"));
         for bad in [
             "daemon-v6-2.0.sock",
             "daemon-v6-02.0.0.sock",

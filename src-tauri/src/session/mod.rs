@@ -366,6 +366,10 @@ pub struct SessionManager {
     /// [`crate::agent::turn`]). Aqui porque um turno fecha em mais de um
     /// lugar, e todos eles têm o `SessionManager` na mão.
     pub(crate) turns: crate::agent::turn::Turns,
+    /// Sessões do banco que seguem vivas com outro TYBA (D7 (c)): ligadas a
+    /// outro app no mesmo daemon, ou `held` num daemon de outra versão. O
+    /// banco é o mesmo; a linha é daquele app, e este nunca a apaga.
+    elsewhere: parking_lot::Mutex<std::collections::HashSet<SessionId>>,
 }
 
 impl SessionManager {
@@ -446,7 +450,25 @@ impl SessionManager {
             host_queries: OnceLock::new(),
             pane_tokens: parking_lot::Mutex::new(HashMap::new()),
             turns: Default::default(),
+            elsewhere: Default::default(),
         }
+    }
+
+    /// As sessões que o boot achou abertas em outro TYBA (ver `elsewhere`).
+    pub fn set_elsewhere(&self, ids: std::collections::HashSet<SessionId>) {
+        *self.elsewhere.lock() = ids;
+    }
+
+    /// Se a sessão segue aberta em outro TYBA: a aba dela não reabre, não
+    /// retoma e não fecha aqui.
+    pub fn is_elsewhere(&self, id: SessionId) -> bool {
+        self.elsewhere.lock().contains(&id)
+    }
+
+    pub fn elsewhere(&self) -> Vec<SessionId> {
+        let mut ids: Vec<SessionId> = self.elsewhere.lock().iter().copied().collect();
+        ids.sort();
+        ids
     }
 
     /// Liga os canais próprios por Host, no boot. Sem eles o `dispose` não tem
@@ -1810,7 +1832,10 @@ impl SessionManager {
         // `close` também barra o que o finalizador entregar mais tarde.
         crate::blocks::LIVE.close(&id.to_string());
         crate::history::LIVE.close(&id.to_string());
-        let _ = self.store.remove_session(id);
+        // A linha da sessão aberta em outro TYBA é daquele app (D7 (c)).
+        if !self.is_elsewhere(id) {
+            let _ = self.store.remove_session(id);
+        }
     }
 
     /// Traz de volta as sessões persistidas, todas mortas: o PTY não sobrevive ao
@@ -4180,6 +4205,35 @@ echo beta
             "sem o cwd não há como reabrir a sessão no mesmo lugar"
         );
         assert_eq!(manager.dead_sessions().len(), 1);
+    }
+
+    /// Gate do #499: a sessão aberta em outro TYBA (mesmo banco) nunca sai
+    /// do banco por este app — o dono dela a religaria sem a linha e a
+    /// mataria como órfã.
+    #[test]
+    fn disposing_a_session_open_in_another_tyba_keeps_its_row() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (theirs, ours) = (
+            make(SessionKind::Shell, SessionStatus::Running),
+            make(SessionKind::Shell, SessionStatus::Running),
+        );
+        store.upsert_session(&theirs).unwrap();
+        store.upsert_session(&ours).unwrap();
+        let manager = SessionManager::new(Arc::clone(&store));
+        manager.restore().unwrap();
+        manager.set_elsewhere([theirs.id].into());
+        let pool: SharedPtyPool = Arc::new(crate::pty::PtyPool::new());
+
+        manager.dispose(&pool, theirs.id);
+        manager.dispose(&pool, ours.id);
+        let left: Vec<SessionId> = store
+            .load_sessions()
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(left, vec![theirs.id]);
+        assert!(manager.get(theirs.id).is_none(), "sai da memória deste app");
     }
 
     /// D5: o token que volta do daemon autentica o plugin do pane religado,

@@ -1934,6 +1934,8 @@ struct BootPtys {
     /// Toda aba da grade viva lá, religável ou de outra instância: nenhuma é
     /// tratada como morta (reaberta do zero, checkpoint drenado).
     grid_alive: std::collections::HashSet<SessionId>,
+    /// Destas, as ligadas a outro app (outra instância da mesma versão).
+    grid_attached: std::collections::HashSet<SessionId>,
     /// As do Orbit (D5: fora do banco, nascidas com varredura), vivas ou que
     /// saíram com o app fechado → se outro app está ligado a ela. Quem decide
     /// é o [`orbit::run::Runs::restore`].
@@ -1971,7 +1973,9 @@ fn sort_boot_ptys(
         }
         if known(info.id) {
             out.grid_alive.insert(info.id);
-            if !info.attached {
+            if info.attached {
+                out.grid_attached.insert(info.id);
+            } else {
                 out.grid.push(info);
             }
         } else if info.sweep != daemon::protocol::Sweep::Never {
@@ -1999,11 +2003,16 @@ struct BootKeep {
     /// O checkpoint destas fica: é de quem segue com a sessão (este app, ao
     /// religar, ou o outro app que a segura).
     spared_checkpoints: std::collections::HashSet<SessionId>,
+    /// Abertas em outro TYBA: ligadas a outro app neste daemon, ou `held`
+    /// noutro. A aba mostra "segue aberta em outro TYBA" e não reabre, não
+    /// retoma nem fecha aqui ([`session::SessionManager::is_elsewhere`]).
+    elsewhere_tabs: std::collections::HashSet<SessionId>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn boot_keep(
     grid_alive: &std::collections::HashSet<SessionId>,
+    grid_attached: &std::collections::HashSet<SessionId>,
     previous: &[daemon::previous::Previous],
     known: impl Fn(SessionId) -> bool,
 ) -> BootKeep {
@@ -2027,6 +2036,7 @@ fn boot_keep(
         previous_tabs,
         kept_tabs,
         spared_checkpoints: grid_alive.union(&held).copied().collect(),
+        elsewhere_tabs: grid_attached.union(&held).copied().collect(),
     }
 }
 
@@ -6076,6 +6086,7 @@ fn close_workspace(
     state: State<'_, AppState>,
     id: layout::WorkspaceId,
 ) -> Result<(), String> {
+    refuse_closing_elsewhere(&state, |s| state.layout.workspace_of_session(s) == Some(id))?;
     let bound = state
         .layout
         .close_workspace(id)
@@ -6124,6 +6135,7 @@ fn close_tab(app: AppHandle, state: State<'_, AppState>, id: layout::TabId) -> R
         .flat_map(|w| w.tabs.iter())
         .find(|t| t.id == id)
         .and_then(|t| t.view.clone());
+    refuse_closing_elsewhere(&state, |s| state.layout.tab_of_session(s) == Some(id))?;
     let bound = state.layout.close_tab(id).map_err(|e| e.to_string())?;
     if let Some(view) = view {
         release_content_view(&state, &view);
@@ -6580,6 +6592,9 @@ fn close_pane_now(
     pane_id: layout::PaneId,
 ) -> Result<(), String> {
     let viewer_session = state.layout.agent_viewer_session(pane_id);
+    if viewer_session.is_none() {
+        refuse_closing_elsewhere(state, |s| state.layout.pane_of_session(s) == Some(pane_id))?;
+    }
     let unbound = state
         .layout
         .close_pane(pane_id)
@@ -8377,11 +8392,12 @@ async fn can_resume_agent_session(
     id: SessionId,
 ) -> Result<bool, String> {
     let _ = wait_for_boot(Arc::clone(&state.boot)).await;
-    Ok(state
-        .sessions
-        .get(id)
-        .map(|s| agent::session::can_resume(&s))
-        .unwrap_or(false))
+    Ok(!state.sessions.is_elsewhere(id)
+        && state
+            .sessions
+            .get(id)
+            .map(|s| agent::session::can_resume(&s))
+            .unwrap_or(false))
 }
 
 /// Retoma a conversa nativa do agente na sessão morta `id`, com o comando de
@@ -8402,6 +8418,10 @@ async fn resume_agent_session(
     // Mensagens deste caminho são texto direto, como as do resto do
     // `agent::session`: o `translateError` do front repassa string crua.
     let dead = state.sessions.get(id).ok_or("a sessão não existe mais")?;
+    // Dois agentes na mesma conversa: o dela segue no outro TYBA.
+    if state.sessions.is_elsewhere(id) {
+        return Err(ELSEWHERE_REFUSAL.into());
+    }
     let ctx = agent::session::AgentSessionCtx {
         app: app.clone(),
         sessions: Arc::clone(&state.sessions),
@@ -11144,6 +11164,7 @@ fn run_boot(
     let BootPtys {
         grid: alive,
         grid_alive: alive_ids,
+        grid_attached,
         orbit: orbit_alive,
         grid_gone,
         grid_orphans,
@@ -11180,7 +11201,12 @@ fn run_boot(
         previous_tabs,
         kept_tabs,
         spared_checkpoints,
-    } = boot_keep(&alive_ids, &previous, |id| sessions.get(id).is_some());
+        elsewhere_tabs,
+    } = boot_keep(&alive_ids, &grid_attached, &previous, |id| {
+        sessions.get(id).is_some()
+    });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    sessions.set_elsewhere(elsewhere_tabs);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let (kept_tabs, spared_checkpoints) = (alive_ids.clone(), alive_ids.clone());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -11716,6 +11742,9 @@ async fn reopen_shell_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
     {
         return Err("só a aba de shell que acabou reabre".into());
     }
+    if state.sessions.is_elsewhere(id) {
+        return Err(ELSEWHERE_REFUSAL.into());
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if app
         .try_state::<daemon::previous::Left>()
@@ -11731,6 +11760,29 @@ async fn reopen_shell_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
     } else {
         Err("o shell novo não abriu".into())
     }
+}
+
+/// A recusa de mexer na aba aberta em outro TYBA (D7 (c)).
+const ELSEWHERE_REFUSAL: &str = "esta sessão segue aberta em outro TYBA: feche-a lá";
+
+/// Recusa fechar o que tem sessão aberta em outro TYBA: o layout é do banco
+/// que os dois dividem, e a aba sumiria também do app dono dela.
+fn refuse_closing_elsewhere(
+    state: &AppState,
+    closes: impl Fn(SessionId) -> bool,
+) -> Result<(), String> {
+    if state.sessions.elsewhere().into_iter().any(closes) {
+        return Err(ELSEWHERE_REFUSAL.into());
+    }
+    Ok(())
+}
+
+/// As abas abertas em outro TYBA (D7 (c)): mortas aqui, marcadas, sem
+/// reabrir nem retomar.
+#[tauri::command]
+async fn other_instance_sessions(state: State<'_, AppState>) -> Result<Vec<SessionId>, String> {
+    let _ = wait_for_boot(Arc::clone(&state.boot)).await;
+    Ok(state.sessions.elsewhere())
 }
 
 /// As abas marcadas "rodando numa versão anterior" (D6).
@@ -12590,6 +12642,7 @@ pub fn run() {
             resume_shell_conversation,
             dismiss_shell_resume_offer,
             previous_version_sessions,
+            other_instance_sessions,
             end_previous_session,
             reopen_shell_tab,
             open_subagent_viewer,
@@ -12921,10 +12974,19 @@ mod tests {
             vec![offered],
             vec![held, unknown],
         )];
-        let keep = boot_keep(&grid_alive, &previous, |id| id != unknown);
+        let attached = uuid::Uuid::new_v4();
+        let grid_alive = grid_alive.into_iter().chain([attached]).collect();
+        let keep = boot_keep(&grid_alive, &[attached].into(), &previous, |id| {
+            id != unknown
+        });
         assert_eq!(keep.previous_tabs, [offered].into());
-        assert_eq!(keep.kept_tabs, [here, offered, held].into());
-        assert_eq!(keep.spared_checkpoints, [here, held].into());
+        assert_eq!(keep.kept_tabs, [here, attached, offered, held].into());
+        assert_eq!(keep.spared_checkpoints, [here, attached, held].into());
+        assert_eq!(
+            keep.elsewhere_tabs,
+            [attached, held].into(),
+            "abertas em outro TYBA"
+        );
     }
 
     /// v6 + D5: o boot separa o que o daemon tem. Aba da grade ligada a outro

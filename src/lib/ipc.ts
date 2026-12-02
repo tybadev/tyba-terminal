@@ -1132,6 +1132,11 @@ export const dismissShellResumeOffer = (id: SessionId) =>
 export const previousVersionSessions = () =>
   invoke<SessionId[]>("previous_version_sessions");
 
+/** Abas cuja sessão segue aberta em outro TYBA (D7 (c)): ligada a outro app
+ * no mesmo daemon, ou viva no daemon de outra versão sem ser oferecida. */
+export const otherInstanceSessions = () =>
+  invoke<SessionId[]>("other_instance_sessions");
+
 /** Abre um shell novo na aba de shell que acabou sem fechar (o "Encerrar
  * todas as sessões" a deixa mostrando o fim). */
 export const reopenShellTab = (id: SessionId) =>
