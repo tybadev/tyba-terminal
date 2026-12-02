@@ -234,6 +234,7 @@ mod tests {
     /// Sem linger, o daemon sobe na `/tmp`, mas o do TYBA de mesa (no
     /// `XDG_RUNTIME_DIR`, como o app local) é procurado antes; com linger, é
     /// um caminho só.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn remote_looks_for_the_desktop_daemon_before_the_tmp_fallback() {
         let xdg = PathBuf::from("/run/user/1000");
