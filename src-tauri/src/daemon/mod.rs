@@ -3,11 +3,12 @@
 //! guarda-corpo e SQLite continuam no app. Plano em
 //! `swell-docs/tyba/features/daemon/daemon.md`.
 //!
-//! D1: o daemon sozinho. D2: o app fala com ele pelo [`client`] (atrás de
-//! `TYBA_DAEMON=1`, só no TYBA Dev). D4: o ⌘Q desliga as sessões que moram
-//! nele sem matá-las e o boot as religa. D5: a sessão do Orbit também nasce
-//! nele (e ele varre o SID), mas o ⌘Q ainda a mata — até a fatia 3.
-//! D6: sem PTY e sem app ligado por [`server::IDLE_EXIT`], ele sai sozinho.
+//! D1: o daemon sozinho. D2: o app fala com ele pelo [`client`]. D4: o ⌘Q
+//! desliga as sessões que moram nele sem matá-las e o boot as religa. D5: a
+//! sessão do Orbit também nasce nele (e ele varre o SID) e atravessa o ⌘Q
+//! como as da grade. D6: sem PTY e sem app ligado por
+//! [`server::IDLE_EXIT`], ele sai sozinho. D7: é o caminho padrão no macOS e
+//! no Linux; sem daemon (não subiu) e no Windows, os PTYs nascem no app.
 
 pub mod client;
 pub mod endpoint;

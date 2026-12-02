@@ -121,7 +121,9 @@ Al cerrar el último panel, la pestaña se cierra con él. Los paneles vecinos s
 
 El árbol de paneles, las proporciones y el panel activo se graban en cada cambio. Cerraste y abriste TYBA, el diseño vuelve.
 
-Lo que vuelve *dentro* de los paneles depende de **Settings → Code → On app start**:
+En macOS y Linux, la sesión que siguió viva con la app cerrada vuelve en el mismo panel, con el mismo proceso, sea cual sea la opción de abajo. Ver [Sesiones que siguen](/es/terminal/sesiones-que-siguen).
+
+Lo que vuelve *dentro* de los paneles cuya sesión murió (máquina reiniciada, Windows, proceso de las terminales caído) depende de **Settings → Code → On app start**:
 
 | Opción | Qué hace |
 | --- | --- |
@@ -130,11 +132,11 @@ Lo que vuelve *dentro* de los paneles depende de **Settings → Code → On app 
 | **New window** | Empieza limpio |
 
 <Note>
-El panel SSH es el único que devuelve trabajo: la shell remota nunca se detuvo, y el reattach te entrega lo que estaba corriendo. Ver [persistencia de la sesión](/es/ssh/persistencia).
+El panel SSH también devuelve trabajo, por otro camino: la shell remota nunca se detuvo, y el reattach te entrega lo que estaba corriendo. Ver [persistencia de la sesión](/es/ssh/persistencia).
 </Note>
 
 <Warning>
-**Las sesiones de agente nunca se vuelven a levantar solas**, en ninguna de las opciones. Un agente que vuelve de la nada, sin que se lo pidas, haría trabajo que no pediste.
+**Una sesión de agente que murió nunca se vuelve a levantar sola**, en ninguna de las opciones. Un agente que vuelve de la nada, sin que se lo pidas, haría trabajo que no pediste. El agente que siguió vivo no se vuelve a levantar: solo siguió.
 </Warning>
 
 ## Lo que no existe
