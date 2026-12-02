@@ -721,12 +721,12 @@ impl AgentRunner for CodexRunner {
     }
 }
 
-/// OpenCode (`opencode`, TUI). Os hooks são o plugin da sessão
-/// ([`opencode_hooks`]): quem chama o grava no runtime dir, ao lado do
-/// `hooks.json` de `hooks.settings_path`, e o env aponta para ele — fim de
-/// turno e guarda-corpo por texto de comando. Sem MCP do Orbit e sem
-/// Retomar. O guarda-corpo de push vale pelo env (`core.hooksPath`), que os
-/// comandos dele herdam.
+/// OpenCode (`opencode`, TUI). Os hooks são o plugin do TYBA
+/// ([`opencode_hooks`]): quem sobe a sessão o grava e o põe no env
+/// (`OPENCODE_CONFIG_CONTENT`, [`opencode_hooks::prepare`]) antes de chamar
+/// o runner — fim de turno e guarda-corpo por texto de comando. Sem MCP do
+/// Orbit e sem Retomar. O guarda-corpo de push vale pelo env
+/// (`core.hooksPath`), que os comandos dele herdam.
 pub struct OpencodeRunner;
 
 impl AgentRunner for OpencodeRunner {
@@ -738,7 +738,7 @@ impl AgentRunner for OpencodeRunner {
         &self,
         worktree_path: &Path,
         env: &HashMap<String, String>,
-        hooks: &HookSetup,
+        _hooks: &HookSetup,
         // Retomar fica fora do v1 (dono, 2026-12-02): `resumes_conversations`
         // é falso e nenhum id chega aqui.
         _resume: Option<&str>,
@@ -749,10 +749,7 @@ impl AgentRunner for OpencodeRunner {
         let mut cmd = CommandBuilder::new("opencode");
         cmd.cwd(worktree_path);
         cmd.env_clear();
-        let mut env = env.clone();
-        let runtime = hooks.settings_path.parent().unwrap_or(Path::new(""));
-        opencode_hooks::apply_env(&mut env, &opencode_hooks::config_dir(runtime));
-        for (k, v) in &env {
+        for (k, v) in env {
             cmd.env(k, v);
         }
         cmd
@@ -802,14 +799,11 @@ mod tests {
         assert_eq!(runner_binary(&AgentRunnerKind::Custom("x".into())), None);
     }
 
-    /// OpenCode: só o binário, sem MCP nem resume; o plugin da sessão pelo
-    /// env, ao lado do `hooks.json` (b6).
+    /// OpenCode: só o binário e o env de quem chama (o plugin já vem nele,
+    /// [`opencode_hooks::prepare`]), sem MCP nem resume (b6).
     #[test]
     fn opencode_command_is_bare_and_ignores_resume_and_model() {
-        let env = HashMap::from([
-            ("PATH".to_string(), "/usr/bin".to_string()),
-            ("OPENCODE_PURE".to_string(), "1".to_string()),
-        ]);
+        let env = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
         let cmd = OpencodeRunner.build_command(
             Path::new("/wt"),
             &env,
@@ -822,11 +816,6 @@ mod tests {
             cmd.get_cwd().map(|c| c.as_os_str()),
             Some(OsStr::new("/wt"))
         );
-        assert_eq!(
-            cmd.get_env(opencode_hooks::CONFIG_DIR_ENV),
-            Some(OsStr::new("/tmp/opencode"))
-        );
-        assert_eq!(cmd.get_env("OPENCODE_PURE"), None);
         assert_eq!(cmd.get_env("PATH"), Some(OsStr::new("/usr/bin")));
         assert!(!OpencodeRunner.resumes_conversations());
         assert!(OpencodeRunner.supports_hooks());

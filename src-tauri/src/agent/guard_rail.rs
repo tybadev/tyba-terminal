@@ -911,7 +911,11 @@ pub fn hook_output(payload: &Value) -> Option<String> {
         return None;
     }
     let tool = field("tool_name")?;
-    let reason = if tool.starts_with("mcp__") {
+    // O OpenCode (o plugin marca o payload) nomeia a ferramenta MCP
+    // `<servidor>_<ferramenta>`, sem o `mcp__`: toda ferramenta dele fora do
+    // shell passa pelo `mcp_verdict`, que só casa nomes de MCP.
+    let opencode = field("tyba_runner") == Some("opencode");
+    let reason = if tool.starts_with("mcp__") || (opencode && !SHELL_TOOLS.contains(&tool)) {
         mcp_verdict(tool, payload.get("tool_input"))?
     } else {
         if !SHELL_TOOLS.contains(&tool) {
@@ -1267,6 +1271,20 @@ mod tests {
         ] {
             assert_eq!(deny(tool, input), None, "{tool}");
         }
+    }
+
+    /// Sem a marca do plugin do OpenCode, nome sem `mcp__` segue como antes
+    /// no Claude e no Codex: só shell e `mcp__` têm veredito.
+    #[test]
+    fn bare_mcp_like_names_need_the_opencode_mark() {
+        let merge = json!({"pullNumber": 1});
+        assert_eq!(
+            hook_output(&pre_tool_use("github_merge_pull_request", merge.clone())),
+            None
+        );
+        let mut marked = pre_tool_use("github_merge_pull_request", merge);
+        marked["tyba_runner"] = json!("opencode");
+        assert!(hook_output(&marked).is_some());
     }
 
     #[test]

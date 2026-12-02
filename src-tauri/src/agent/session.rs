@@ -2921,9 +2921,9 @@ pub fn spawn_free_agent(
         crate::session::write_private(&runtime, HOOK_SETTINGS_FILE, &settings_body)
             .map_err(|e| format!("escrita dos settings de hooks: {e}"))?;
     }
-    // OpenCode: o plugin dos hooks no runtime dir (o runner aponta o env).
+    // OpenCode: o plugin dos hooks, pelo `OPENCODE_CONFIG_CONTENT` do env.
     if matches!(runner.kind(), AgentRunnerKind::Opencode) {
-        crate::agent::opencode_hooks::install(&runtime, &exe)?;
+        crate::agent::opencode_hooks::prepare(&mut env, &exe)?;
     }
     let hook_setup = HookSetup {
         settings_path: runtime.join(HOOK_SETTINGS_FILE),
@@ -3144,7 +3144,7 @@ fn build_runner(kind: &AgentRunnerKind) -> Result<Box<dyn AgentRunner>, String> 
         AgentRunnerKind::ClaudeCode => Box::new(ClaudeCodeRunner),
         AgentRunnerKind::Codex => Box::new(CodexRunner),
         // Toda sessão de agente (grade, review, Orbit, retomar) passa por
-        // aqui: o OpenCode só abre liberado (b6).
+        // aqui: o OpenCode não abre até a liberação (b6, PR 3).
         AgentRunnerKind::Opencode if !crate::orbit::OPENCODE_RELEASED => {
             return Err(crate::orbit::OPENCODE_NOT_RELEASED.into());
         }
@@ -3337,16 +3337,13 @@ fn spawn_prepared(
         crate::session::write_private(&runtime, HOOK_SETTINGS_FILE, &settings_body)
             .map_err(|e| format!("escrita dos settings de hooks: {e}"))?;
     }
-    if matches!(runner.kind(), AgentRunnerKind::Opencode) {
-        crate::agent::opencode_hooks::install(&runtime, &exe)?;
-    }
     let hook_setup = HookSetup {
         settings_path: runtime.join(HOOK_SETTINGS_FILE),
         hook_command: hook_cmd,
     };
 
     let user_env: HashMap<String, String> = std::env::vars().collect();
-    let env = if free {
+    let mut env = if free {
         free_agent_env(
             crate::shell_path::login_shell_vars().unwrap_or_else(|| user_env.clone()),
             crate::shell_path::agent_path(),
@@ -3359,6 +3356,9 @@ fn spawn_prepared(
         apply_git_overrides(&mut env);
         env
     };
+    if matches!(runner.kind(), AgentRunnerKind::Opencode) {
+        crate::agent::opencode_hooks::prepare(&mut env, &exe)?;
+    }
 
     let mut cmd = runner.build_command(
         &worktree.path,
@@ -4490,13 +4490,13 @@ mod free_session_tests {
     }
 
     /// `create_agent_session` e `attach_agent_session` (a grade) e o agente
-    /// do Orbit sobem o runner por `build_runner`: liberado o OpenCode (b6,
-    /// PR 2), a trava não recusa mais.
+    /// do Orbit sobem o runner por `build_runner`: o OpenCode é recusado
+    /// antes de olhar o PATH.
     #[test]
-    fn opencode_session_is_no_longer_refused_once_released() {
-        // Sem o `opencode` no PATH o motivo é o binário, nunca a trava.
-        if let Err(e) = build_runner(&AgentRunnerKind::Opencode) {
-            assert_ne!(e, crate::orbit::OPENCODE_NOT_RELEASED);
+    fn opencode_session_is_refused_until_released() {
+        match build_runner(&AgentRunnerKind::Opencode) {
+            Err(e) => assert_eq!(e, crate::orbit::OPENCODE_NOT_RELEASED),
+            Ok(_) => panic!("OpenCode subiu antes da liberação"),
         }
     }
 

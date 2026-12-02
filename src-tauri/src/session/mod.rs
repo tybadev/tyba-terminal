@@ -2137,7 +2137,7 @@ fn integration_dir_name(name: &str) -> String {
     format!("{}-{name}-{}", crate::profile::CHANNEL_TAG, current_uid())
 }
 
-fn integration_dir(name: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn integration_dir(name: &str) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join(integration_dir_name(name));
     create_private_dir(&dir)?;
     verify_private_dir(&dir)?;

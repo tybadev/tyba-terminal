@@ -9,13 +9,15 @@
 //!   cargo test --lib opencode_e2e -- --ignored --nocapture
 //! ```
 //!
-//! O agente sobe como o nó Agente sobe — TUI, `--prompt=`, plugin da sessão
-//! por `OPENCODE_CONFIG_DIR`, `tyba _hook --observe` falando com um
-//! `HookServer` —, e o modelo é um servidor local no formato OpenAI (provider
-//! `@ai-sdk/openai-compatible` do próprio OpenCode) que pede a ferramenta
-//! `bash` com um `gh pr merge` e, depois, responde texto. Sem conta nem
-//! quota. O que trava: o plugin carrega, o turno fecha (`Stop`), e o
-//! guarda-corpo recusa o comando antes de ele rodar.
+//! O agente sobe como o nó Agente sobe — TUI, `--prompt=`, plugin do TYBA
+//! somado ao `OPENCODE_CONFIG_CONTENT` que já está no env, `tyba _hook
+//! --observe` falando com um `HookServer` —, e o modelo é um servidor local
+//! no formato OpenAI (provider `@ai-sdk/openai-compatible` do próprio
+//! OpenCode) que pede a ferramenta `bash` e, depois, responde texto. Sem
+//! conta nem quota. HOME e XDG_* numa pasta temporária: a config, os plugins
+//! e as chaves do dono nunca carregam. O que trava: o plugin carrega sem
+//! `npm install`, o turno fecha (`Stop`), o guarda-corpo recusa o comando
+//! antes de ele rodar, e o pedido de permissão chega ao core.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -120,9 +122,17 @@ fn opencode_path() -> String {
     format!("{home}/.opencode/bin:{path}")
 }
 
-#[test]
-#[ignore = "exige o binário opencode e ./target/debug/tyba compilado"]
-fn opencode_real_fecha_o_turno_e_recusa_merge_pelo_guarda_corpo() {
+/// O que uma rodada do `opencode` real deixou: eventos no core, chamadas ao
+/// modelo e se o comando rodou.
+struct Run {
+    events: Vec<Seen>,
+    requests: Vec<Value>,
+    ran: bool,
+}
+
+/// Sobe o `opencode` real como o nó Agente, com o modelo local pedindo
+/// `bash` com `command`, até `until` aparecer no core (ou 120 s).
+fn run_opencode(command: &'static str, permission: Value, until: &str) -> Run {
     let tyba = tyba_binary();
     assert!(
         tyba.exists(),
@@ -132,12 +142,14 @@ fn opencode_real_fecha_o_turno_e_recusa_merge_pelo_guarda_corpo() {
     let dir = tempfile::TempDir::new().unwrap();
     let work = dir.path().join("work");
     let runtime = dir.path().join("rt");
-    let data = dir.path().join("data");
-    std::fs::create_dir_all(&work).unwrap();
-    std::fs::create_dir_all(&data).unwrap();
-    crate::session::create_private_dir(&runtime).unwrap();
-    let marker = work.join("RODOU");
-    let command: &'static str = "touch RODOU && gh pr merge 1 --merge";
+    let plugin_dir = dir.path().join("plugin");
+    let home = dir.path().join("home");
+    for d in [&work, &home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for d in [&runtime, &plugin_dir] {
+        crate::session::create_private_dir(d).unwrap();
+    }
     let (port, requests) = fake_model(command);
 
     let socket = runtime.join("h.sock");
@@ -154,15 +166,15 @@ fn opencode_real_fecha_o_turno_e_recusa_merge_pelo_guarda_corpo() {
     )
     .expect("hook server");
 
-    // O que o spawn do nó faz: plugin no runtime dir, argv/env do runner.
-    crate::agent::opencode_hooks::install(&runtime, &tyba).expect("plugin");
     let hooks = HookSetup {
         settings_path: runtime.join("hooks.json"),
         hook_command: crate::agent::hooks_settings::observer_hook_command(&tyba),
     };
+    // A config do "dono" (o provider local) já no env: o plugin soma a ela.
     let config = json!({
         "model": "fake/m",
         "small_model": "fake/m",
+        "permission": permission,
         "provider": {"fake": {
             "npm": "@ai-sdk/openai-compatible",
             "name": "Fake",
@@ -171,18 +183,31 @@ fn opencode_real_fecha_o_turno_e_recusa_merge_pelo_guarda_corpo() {
         }},
     });
     let mut env = HashMap::new();
-    for key in ["HOME", "TMPDIR", "USER"] {
-        if let Ok(value) = std::env::var(key) {
-            env.insert(key.to_string(), value);
-        }
-    }
     env.insert("PATH".into(), opencode_path());
     env.insert("TERM".into(), "xterm-256color".into());
-    // Sessões do teste fora do banco do dono.
-    env.insert("XDG_DATA_HOME".into(), data.display().to_string());
-    env.insert("XDG_STATE_HOME".into(), data.display().to_string());
-    env.insert("OPENCODE_CONFIG_CONTENT".into(), config.to_string());
+    if let Ok(user) = std::env::var("USER") {
+        env.insert("USER".into(), user);
+    }
+    // Tudo do OpenCode dentro da pasta do teste: nada do dono carrega.
+    env.insert("HOME".into(), home.display().to_string());
+    env.insert("TMPDIR".into(), dir.path().display().to_string());
+    for (key, sub) in [
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_STATE_HOME", "state"),
+    ] {
+        env.insert(key.into(), home.join(sub).display().to_string());
+    }
+    env.insert(
+        crate::agent::opencode_hooks::CONFIG_CONTENT_ENV.into(),
+        config.to_string(),
+    );
     env.insert("OPENCODE_PURE".into(), "1".into());
+    // O que o spawn do nó faz (`opencode_hooks::prepare`), com o plugin na
+    // pasta do teste.
+    let plugin = crate::agent::opencode_hooks::install_in(&plugin_dir, &tyba).expect("plugin");
+    crate::agent::opencode_hooks::apply_env(&mut env, &plugin).expect("env do plugin");
     let built = crate::agent::session::build_free_command(
         &OpencodeRunner,
         &work,
@@ -213,16 +238,43 @@ fn opencode_real_fecha_o_turno_e_recusa_merge_pelo_guarda_corpo() {
     });
 
     let deadline = Instant::now() + Duration::from_secs(120);
-    let stopped = || seen.lock().unwrap().iter().any(|(e, _)| e == "Stop");
-    while !stopped() && Instant::now() < deadline {
+    let arrived = || seen.lock().unwrap().iter().any(|(e, _)| e == until);
+    while !arrived() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
     }
+    // A fila do plugin: o que vem logo depois do evento esperado.
+    std::thread::sleep(Duration::from_secs(1));
     let _ = child.kill();
     server.shutdown();
 
+    // O plugin carregou direto do arquivo: nada instalado ao lado dele.
+    let beside: Vec<_> = std::fs::read_dir(&plugin_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(beside, vec![plugin.file_name().unwrap().to_owned()]);
+
     let events = seen.lock().unwrap().clone();
-    let names: Vec<&str> = events.iter().map(|(e, _)| e.as_str()).collect();
     eprintln!("eventos no core: {events:?}");
+    let requests = requests.lock().unwrap().clone();
+    Run {
+        events,
+        requests,
+        ran: work.join("RODOU").exists(),
+    }
+}
+
+#[test]
+#[ignore = "exige o binário opencode e ./target/debug/tyba compilado"]
+fn opencode_real_fecha_o_turno_e_recusa_merge_pelo_guarda_corpo() {
+    let run = run_opencode(
+        "touch RODOU && gh pr merge 1 --merge",
+        json!({"bash": "allow"}),
+        "Stop",
+    );
+    let events = &run.events;
+    let names: Vec<&str> = events.iter().map(|(e, _)| e.as_str()).collect();
     for name in ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"] {
         assert!(names.contains(&name), "{name} não chegou: {names:?}");
     }
@@ -232,16 +284,13 @@ fn opencode_real_fecha_o_turno_e_recusa_merge_pelo_guarda_corpo() {
             .any(|(e, t)| e == "PreToolUse" && t.as_deref() == Some("bash")),
         "{events:?}"
     );
-    // A ordem do turno: abre, ferramenta, fecha.
+    // A ordem do turno: abre, ferramenta, fecha — e nada reabre depois.
     let at = |n: &str| names.iter().position(|e| *e == n).unwrap();
     assert!(at("UserPromptSubmit") < at("PreToolUse") && at("PreToolUse") < at("Stop"));
-    assert!(
-        !marker.exists(),
-        "o comando rodou: o guarda-corpo não recusou"
-    );
-    let tool_results: Vec<String> = requests
-        .lock()
-        .unwrap()
+    assert_eq!(names.last(), Some(&"Stop"), "{names:?}");
+    assert!(!run.ran, "o comando rodou: o guarda-corpo não recusou");
+    let tool_results: Vec<String> = run
+        .requests
         .iter()
         .flat_map(|r| r["messages"].as_array().cloned().unwrap_or_default())
         .filter(|m| m["role"] == "tool")
@@ -253,4 +302,22 @@ fn opencode_real_fecha_o_turno_e_recusa_merge_pelo_guarda_corpo() {
             .any(|c| c.contains("merge de PR/MR por agente é recusado")),
         "o modelo não recebeu a recusa: {tool_results:?}"
     );
+}
+
+/// Comando que o guarda-corpo deixa passar e a config do dono manda
+/// perguntar: o pedido chega ao core como o do Claude, e ninguém responde
+/// por ele — o comando não roda.
+#[test]
+#[ignore = "exige o binário opencode e ./target/debug/tyba compilado"]
+fn opencode_real_avisa_o_pedido_de_permissao_sem_responder() {
+    let run = run_opencode("touch RODOU", json!({"bash": "ask"}), "PermissionRequest");
+    let names: Vec<&str> = run.events.iter().map(|(e, _)| e.as_str()).collect();
+    assert!(
+        run.events
+            .iter()
+            .any(|(e, t)| e == "PermissionRequest" && t.as_deref() == Some("bash")),
+        "{names:?}"
+    );
+    assert!(!names.contains(&"Stop"), "{names:?}");
+    assert!(!run.ran, "o comando rodou sem o dono responder");
 }
