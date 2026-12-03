@@ -346,12 +346,15 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        // Sem isto o canal do forward seguraria o daemon de lá (o `-O
-        // cancel` não fecha canal aberto).
-        self.client.close_control();
+        // Primeiro o estado: o fechamento abaixo chega ao `closed` (pelo
+        // `on_close`), que só derruba um link `Up` — sem esta ordem, o link
+        // largado viraria `Down` antes de `Released`.
         if let Some(inner) = self.registry.upgrade() {
             inner.released(&self.host_id, self.generation);
         }
+        // Sem isto o canal do forward seguraria o daemon de lá (o `-O
+        // cancel` não fecha canal aberto).
+        self.client.close_control();
     }
 }
 
