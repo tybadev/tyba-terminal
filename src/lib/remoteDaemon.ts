@@ -118,6 +118,14 @@ export function liveCounts(sessions: RemoteSession[] | null | undefined): {
   return { alive: alive.length, attached: alive.filter((s) => s.attached).length };
 }
 
+/** As sessões vivas que a confirmação do "Remover" mostra: o core só
+ * encerra se as vivas no clique forem exatamente estas. */
+export function confirmedSessionIds(daemon: RemoteHostDaemon | undefined): string[] {
+  const d = daemon?.checked?.daemon;
+  if (d?.state !== "installed") return [];
+  return (d.sessions ?? []).filter((s) => s.alive).map((s) => s.id);
+}
+
 /** "hoje 14:03" ou "02/12 14:03": quando foi a última conferência. */
 export function checkedAt(ms: number, now: number = Date.now()): { key: string; time: string; date: string } {
   const d = new Date(ms);

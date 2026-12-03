@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { RemoteDaemon, RemoteHostDaemon } from "./ipc";
-import { checkedAt, daemonRow, liveCounts, socketDirLabel, targetLabel } from "./remoteDaemon";
+import { checkedAt, confirmedSessionIds, daemonRow, liveCounts, socketDirLabel, targetLabel } from "./remoteDaemon";
 
 const host = (daemon: RemoteDaemon | null, consent: RemoteHostDaemon["consent"] = { kind: "ask" }) =>
   ({
@@ -19,6 +19,16 @@ const installed: RemoteDaemon = {
   link: "forwarded",
   sessions: [],
 };
+
+describe("confirmedSessionIds (gate do #512)", () => {
+  test("só as vivas da última conferência, de todos os daemons", () => {
+    const s = (id: string, alive: boolean) => ({ id, cols: 80, rows: 24, alive, exit_code: null, attached: false });
+    const d: RemoteDaemon = { ...installed, sessions: [s("a", true), s("b", false), s("c", true)] };
+    expect(confirmedSessionIds(host(d))).toEqual(["a", "c"]);
+    expect(confirmedSessionIds(host({ state: "missing" }))).toEqual([]);
+    expect(confirmedSessionIds(undefined)).toEqual([]);
+  });
+});
 
 describe("daemonRow (quadro 2)", () => {
   test("um estado por host, como o quadro", () => {

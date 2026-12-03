@@ -27,7 +27,8 @@ import {
 } from "../../lib/ipc";
 import { dayMonth, targetLabel } from "../../lib/typedSsh";
 import { toastError } from "../../lib/toast";
-import { translateError } from "../../lib/errors";
+import { errorCode, translateError } from "../../lib/errors";
+import { confirmedSessionIds } from "../../lib/remoteDaemon";
 import { IS_WINDOWS } from "../../lib/platform";
 import { DaemonCaret, DaemonDetail, DaemonReason, DaemonStatusRight, RemoveDaemonDialog } from "./RemoteDaemon";
 import { SETTING_FIELD, SettingButton, SettingGroup, SettingLine, SettingNote, SettingSegment } from "./rows";
@@ -76,11 +77,23 @@ export function SshSection() {
     };
   }, []);
 
-  const runDaemon = (hostId: string, call: () => Promise<RemoteHostDaemon>) => {
+  const runDaemon = (
+    hostId: string,
+    call: () => Promise<RemoteHostDaemon>,
+    onSessionsChanged?: () => void,
+  ) => {
     setBusyHosts((prev) => new Set(prev).add(hostId));
     void call()
       .then((next) => setDaemons((prev) => ({ ...(prev ?? {}), [hostId]: next })))
-      .catch((e) => toastError(t("remoteDaemonActionFailed"), translateError(e, t)))
+      .catch((e) => {
+        // As vivas mudaram desde a confirmação: nada parou, e ela reabre
+        // com o número novo (o estado já chegou pelo `changed`).
+        if (onSessionsChanged && errorCode(e) === "remote.sessions_changed") {
+          onSessionsChanged();
+          return;
+        }
+        toastError(t("remoteDaemonActionFailed"), translateError(e, t));
+      })
       .finally(() =>
         setBusyHosts((prev) => {
           const next = new Set(prev);
@@ -201,9 +214,14 @@ export function SshSection() {
           busy={busyHosts.has(removing.id)}
           onCancel={() => setRemoving(null)}
           onConfirm={() => {
-            const id = removing.id;
+            const host = removing;
+            const ids = confirmedSessionIds(daemons?.[host.id]);
             setRemoving(null);
-            runDaemon(id, () => remoteDaemonRemove(id));
+            runDaemon(
+              host.id,
+              () => remoteDaemonRemove(host.id, ids),
+              () => setRemoving(host),
+            );
           }}
         />
       )}
