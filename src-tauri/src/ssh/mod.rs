@@ -9,6 +9,8 @@ pub mod config;
 pub mod connect_gate;
 pub mod query;
 pub mod remote_rc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod stream_forward;
 pub mod test_conn;
 pub mod tmux;
 pub mod tunnel;
