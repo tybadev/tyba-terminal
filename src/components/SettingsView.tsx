@@ -188,7 +188,9 @@ function launchHint(config: LaunchConfig, t: ReturnType<typeof useTranslation>["
         ? "Claude"
         : runner === "codex"
           ? "Codex"
-          : runner.custom;
+          : runner === "opencode"
+            ? "OpenCode"
+            : runner.custom;
   return t(config.slots.length > 1 ? "launchHintPanes" : "launchHintOne", {
     who,
     path: config.repo_root,

@@ -17,6 +17,7 @@ import {
   missingImportDirs,
   rememberDir,
   revealHidden,
+  runnerName,
   sourceDetail,
   unusedImportIntegrations,
   type ImportDir,
@@ -129,7 +130,7 @@ function ItemView({ item, dir }: { item: ImportItem; dir: ReactNode }) {
     case "agent":
       return (
         <div className="flex flex-col gap-1.5">
-          {head(item.runner === "claude" ? "Claude" : "Codex", revealHidden(item.role))}
+          {head(runnerName(item.runner), revealHidden(item.role))}
           {dir}
           <Code>{item.prompt}</Code>
         </div>

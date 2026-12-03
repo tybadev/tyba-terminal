@@ -917,27 +917,25 @@ mod tests {
         assert_eq!(imported.hash, sha256_hex(text.as_bytes()));
     }
 
-    /// Grafo com nó OpenCode: o `runner = "opencode"` é lido (não é erro de
-    /// parse), mas a importação recusa enquanto o OpenCode não for liberado.
+    /// Grafo com nó OpenCode: o `runner = "opencode"` é lido e, liberado,
+    /// importa como OpenCode (nunca como outro runner).
     #[test]
-    fn opencode_runner_import_is_refused_until_released() {
+    fn opencode_runner_import_keeps_the_runner() {
         let (graph, integrations) = sample();
         let (text, _) = export_toml(&graph, &integrations, &[]).unwrap();
         assert!(text.contains("runner = \"claude\""), "{text}");
         let text = text.replacen("runner = \"claude\"", "runner = \"opencode\"", 1);
-        let err = match parse_import(text.as_bytes()) {
-            Err(e) => e,
-            Ok(_) => panic!("importou nó OpenCode"),
-        };
-        assert!(
-            matches!(err, ExportError::Invalid(OrbitError::RunnerNotReleased(_))),
-            "{err:?}"
-        );
-        assert!(
-            err.to_string()
-                .contains(crate::orbit::OPENCODE_NOT_RELEASED),
-            "{err}"
-        );
+        let imported = parse_import(text.as_bytes()).unwrap();
+        let runners: Vec<Runner> = imported
+            .graph
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.kind {
+                NodeKind::Agent { runner, .. } => Some(*runner),
+                _ => None,
+            })
+            .collect();
+        assert!(runners.contains(&Runner::Opencode), "{runners:?}");
     }
 
     /// O toggle "orquestrar" saiu (todo agente tem as ferramentas): o

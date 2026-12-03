@@ -11,6 +11,7 @@ import {
   type NodeKind,
   type NodeRun,
   type OrbitNode,
+  runnerName,
   type Run,
   type Runner,
   type WaitReason,
@@ -139,7 +140,7 @@ export interface AgentTelemetry {
 
 /** "Claude · Opus 5.5" (quadro OrbitCardsD: "Claude · Opus"); sem modelo, só o agente. */
 export function agentName(runner: Runner, model: string | null | undefined): string {
-  const base = runner === "claude" ? "Claude" : "Codex";
+  const base = runnerName(runner);
   const m = model?.replace(/^claude[\s-]+/i, "").trim();
   return m ? `${base} · ${m}` : base;
 }
@@ -192,7 +193,7 @@ export function approvalLine(
 ): { who: string; ago: string } {
   const who =
     kind.type === "agent"
-      ? [kind.runner === "claude" ? "Claude" : "Codex", kind.role.trim()].filter(Boolean).join(" · ")
+      ? [runnerName(kind.runner), kind.role.trim()].filter(Boolean).join(" · ")
       : "";
   return { who, ago: formatDuration(Math.max(0, now - requestedAtMs)) };
 }

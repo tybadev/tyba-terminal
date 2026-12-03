@@ -901,6 +901,7 @@ export function OrbitCanvas({
         labels: {
           claude: t("graphAgentClaude"),
           codex: t("graphAgentCodex"),
+          opencode: t("graphAgentOpencode"),
           process: t("orbitKindProcess"),
           terminal: t("orbitKindTerminal"),
           service: t("orbitKindService"),

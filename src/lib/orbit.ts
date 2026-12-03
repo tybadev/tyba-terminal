@@ -6,7 +6,26 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export type Runner = "claude" | "codex";
+export type Runner = "claude" | "codex" | "opencode";
+
+/** Os runners do nó Agente, na ordem do seletor. */
+export const RUNNERS: readonly Runner[] = ["claude", "codex", "opencode"];
+
+/** O runner que o Terminal hospeda com as ferramentas do Orbit: sem MCP do
+ *  Orbit no OpenCode no v1 (dono, 2026-12-02), ele nunca é hospedado. */
+export type HostedRunner = Exclude<Runner, "opencode">;
+
+/** O nome do runner como a tela escreve: "Claude", "Codex", "OpenCode". */
+export function runnerName(runner: Runner): string {
+  switch (runner) {
+    case "claude":
+      return "Claude";
+    case "codex":
+      return "Codex";
+    case "opencode":
+      return "OpenCode";
+  }
+}
 
 /** Tipo do valor que uma ligação leva. */
 export type DataKind = "context" | "diff" | "file" | "log" | "json" | "url";
@@ -381,6 +400,8 @@ export const integrationsById = (list: readonly Integration[]): IntegrationsById
 export function produces(kind: NodeKind, integrations: IntegrationsById): EdgeKind[] {
   switch (kind.type) {
     case "agent":
+      // OpenCode sem MCP do Orbit e sem transcript (dono, 2026-12-02): só o diff.
+      if (kind.runner === "opencode") return ["diff"];
       return ["context", "diff", "plan", "control", "talk", "memory"];
     case "process":
       // A url só fica disponível quando a sessão do processo abre porta.
@@ -405,6 +426,8 @@ export function produces(kind: NodeKind, integrations: IntegrationsById): EdgeKi
 export function accepts(kind: NodeKind, integrations: IntegrationsById): EdgeKind[] {
   switch (kind.type) {
     case "agent":
+      // Sem conversa no OpenCode: responder pede `orbit_send`.
+      if (kind.runner === "opencode") return [...DATA_KINDS];
       return [...DATA_KINDS, "talk"];
     case "process":
       return [...DATA_KINDS];
@@ -422,6 +445,24 @@ export function accepts(kind: NodeKind, integrations: IntegrationsById): EdgeKin
       return carriesData(trigger.kind) ? [trigger.kind] : [];
     }
   }
+}
+
+/**
+ * As ligações de `nodeId` que um agente OpenCode não leva (espelha o core):
+ * plano, memória, controla e conversa, nos dois sentidos, e o contexto que
+ * sai dele. Com alguma, o seletor desliga o OpenCode (não apaga ligação).
+ * Sem repetir, na ordem das ligações.
+ */
+export function opencodeBlockers(nodeId: string, edges: readonly OrbitEdge[]): EdgeKind[] {
+  const out: EdgeKind[] = [];
+  for (const e of edges) {
+    const blocks =
+      (e.from === nodeId || e.to === nodeId) &&
+      (["plan", "memory", "control", "talk"].includes(e.kind) ||
+        (e.kind === "context" && e.from === nodeId));
+    if (blocks && !out.includes(e.kind)) out.push(e.kind);
+  }
+  return out;
 }
 
 /** `to` alcança `from` pelas ligações existentes? Então `from → to` fecha ciclo. */
@@ -809,7 +850,7 @@ export interface NodeRun {
    * Terminal: o claude/codex digitado no shell do nó, rodando COM as
    * ferramentas do Orbit. `null` sem agente ou sem as ferramentas.
    */
-  hostedAgent?: Runner | null;
+  hostedAgent?: HostedRunner | null;
   /** O log da sessão do nó neste run (o ⋯ do card), do mais velho ao mais novo. */
   events?: NodeEvent[];
   /**
@@ -1301,7 +1342,7 @@ export function toggleDrawer(
 }
 
 /** O agente com as ferramentas do Orbit no shell do Terminal `nodeId` (ver `NodeRun.hostedAgent`). */
-export const hostedAgentOf = (runs: readonly Run[], nodeId: string): Runner | null =>
+export const hostedAgentOf = (runs: readonly Run[], nodeId: string): HostedRunner | null =>
   terminalRun(runs, nodeId)?.nodes[nodeId]?.hostedAgent ?? null;
 
 /**

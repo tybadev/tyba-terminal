@@ -4490,13 +4490,13 @@ mod free_session_tests {
     }
 
     /// `create_agent_session` e `attach_agent_session` (a grade) e o agente
-    /// do Orbit sobem o runner por `build_runner`: o OpenCode é recusado
-    /// antes de olhar o PATH.
+    /// do Orbit sobem o runner por `build_runner`: liberado, o OpenCode só
+    /// esbarra no PATH (como Claude e Codex), nunca na trava.
     #[test]
-    fn opencode_session_is_refused_until_released() {
-        match build_runner(&AgentRunnerKind::Opencode) {
-            Err(e) => assert_eq!(e, crate::orbit::OPENCODE_NOT_RELEASED),
-            Ok(_) => panic!("OpenCode subiu antes da liberação"),
+    fn opencode_session_passes_the_release_gate() {
+        if let Err(e) = build_runner(&AgentRunnerKind::Opencode) {
+            assert_ne!(e, crate::orbit::OPENCODE_NOT_RELEASED);
+            assert_eq!(e, "binário `opencode` não encontrado no PATH");
         }
     }
 

@@ -2,17 +2,20 @@ import { useTranslation } from "react-i18next";
 import { CircleHalf } from "@phosphor-icons/react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 
+import { AgentIcon } from "@/components/icons/AgentIcon";
 import { ClaudeIcon } from "@/components/icons/ClaudeIcon";
 import { OpenAIIcon } from "@/components/icons/OpenAIIcon";
 import { Switch } from "@/components/ui/switch";
 import {
   ORCHESTRATOR_HANDLE,
+  RUNNERS,
   createdInOpenRun,
   nodeDir,
   nodeSession,
+  opencodeBlockers,
+  runnerName,
   shortDir,
   type NodeKind,
-  type Runner,
 } from "@/lib/orbit";
 import { SUBAGENT_HANDLE, groupRounds, roundTally } from "@/lib/orbitSubagents";
 import { agentDetailRows, diffSummary } from "@/lib/orbitCard";
@@ -31,9 +34,7 @@ import { RolePicker } from "./RolePicker";
 
 type AgentKind = Extract<NodeKind, { type: "agent" }>;
 
-const RUNNERS: Runner[] = ["claude", "codex"];
-
-/** Nó de agente: Claude (âmbar) ou Codex (ciano), papel, pasta e a tarefa. */
+/** Nó de agente: Claude (âmbar), Codex (ciano) ou OpenCode (neutro), papel, pasta e a tarefa. */
 export function AgentNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
   const { t } = useTranslation();
   const { updateNode, run, live, subagents, createdBy, graphDir, telemetry, graph, roles, openRoles } =
@@ -45,7 +46,14 @@ export function AgentNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
   const tally = rounds ? roundTally(rounds.current) : null;
   const set = (patch: Partial<AgentKind>) =>
     updateNode(id, (n) => ({ ...n, kind: { ...(n.kind as AgentKind), ...patch } }));
-  const claude = kind.runner === "claude";
+  // Sem MCP do Orbit no OpenCode no v1 (dono, 2026-12-02): não cria nós.
+  const orbitTools = kind.runner !== "opencode";
+  // O seletor não apaga ligação: com alguma que o OpenCode não leva, ele fica desligado.
+  const blockers = opencodeBlockers(id, graph.edges);
+  const opencodeHint =
+    blockers.length > 0
+      ? t("orbitOpencodeBlocked", { kinds: blockers.map((k) => t(`orbitEdge_${k}`)).join(", ") })
+      : undefined;
   // Todo agente do grafo cria nós (porta das tracejadas); o criado por
   // outro agente não (sem cascata), nem depois do Manter, até a próxima ▶.
   const created = createdBy.has(id) || createdInOpenRun(run, id);
@@ -109,8 +117,22 @@ export function AgentNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
       id={id}
       node={node}
       selected={selected}
-      mark={claude ? <ClaudeIcon size={13} /> : <OpenAIIcon size={13} />}
-      markTone={claude ? "text-tyba-amber" : "text-tyba-cyan"}
+      mark={
+        kind.runner === "claude" ? (
+          <ClaudeIcon size={13} />
+        ) : kind.runner === "codex" ? (
+          <OpenAIIcon size={13} />
+        ) : (
+          <AgentIcon size={13} />
+        )
+      }
+      markTone={
+        kind.runner === "claude"
+          ? "text-tyba-amber"
+          : kind.runner === "codex"
+            ? "text-tyba-cyan"
+            : "text-tyba-text"
+      }
       meta={footer.length > 0 ? footer : undefined}
       extra={
         inbox > 0 && (
@@ -132,8 +154,9 @@ export function AgentNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
           label: t(row.key),
           value: row.value === null ? nodeRun && <Elapsed nodeRun={nodeRun} /> : row.value,
         })),
-        // O criado por outro agente já nasce sem criar (sem cascata).
-        ...(created
+        // O criado por outro agente já nasce sem criar (sem cascata); o
+        // OpenCode não tem as ferramentas do Orbit.
+        ...(created || !orbitTools
           ? []
           : [
               {
@@ -168,7 +191,7 @@ export function AgentNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
         style={hidden}
       />
       {/* Saída invisível das ligações tracejadas até os nós que ele criou. */}
-      {!created && (
+      {!created && orbitTools && (
         <Handle
           type="source"
           id={ORCHESTRATOR_HANDLE}
@@ -186,12 +209,14 @@ export function AgentNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
                 key={r}
                 type="button"
                 aria-pressed={kind.runner === r}
+                disabled={r === "opencode" && kind.runner !== r && opencodeHint !== undefined}
+                title={r === "opencode" && kind.runner !== r ? opencodeHint : undefined}
                 onClick={() => set({ runner: r })}
-                className={`rounded-[4px] px-2 text-[11px] leading-[20px] ${
+                className={`rounded-[4px] px-2 text-[11px] leading-[20px] disabled:cursor-not-allowed ${
                   kind.runner === r ? "bg-tyba-raised text-tyba-text" : "text-tyba-text-faint"
                 }`}
               >
-                {r === "claude" ? "Claude" : "Codex"}
+                {runnerName(r)}
               </button>
             ))}
           </div>

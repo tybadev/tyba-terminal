@@ -11,6 +11,7 @@ import {
   TerminalWindow,
 } from "@phosphor-icons/react";
 
+import { AgentIcon } from "@/components/icons/AgentIcon";
 import { ClaudeIcon } from "@/components/icons/ClaudeIcon";
 import { OpenAIIcon } from "@/components/icons/OpenAIIcon";
 import {
@@ -24,6 +25,7 @@ import { IS_MAC } from "@/lib/platform";
 const ICON: Record<PaletteIcon, ReactNode> = {
   claude: <ClaudeIcon size={13} />,
   codex: <OpenAIIcon size={13} />,
+  opencode: <AgentIcon size={13} />,
   process: <TerminalWindow size={13} />,
   terminal: <Terminal size={13} />,
   service: <Cube size={13} />,

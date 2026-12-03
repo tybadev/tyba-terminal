@@ -165,7 +165,22 @@ pub fn linked_lines(
     let mut order: Vec<&str> = Vec::new();
     let mut incoming: std::collections::HashMap<&str, Vec<EdgeKind>> = Default::default();
     let mut outgoing: std::collections::HashMap<&str, Vec<EdgeKind>> = Default::default();
+    // OpenCode sem MCP do Orbit (dono, 2026-12-02): o prompt não oferece o
+    // que só anda pelas ferramentas (o `validate_graph` já recusa).
+    let no_tools = nodes.iter().any(|n| {
+        n.id == me
+            && matches!(
+                n.kind,
+                NodeKind::Agent {
+                    runner: Runner::Opencode,
+                    ..
+                }
+            )
+    });
     for e in edges {
+        if no_tools && super::needs_orbit_tools(e.kind) {
+            continue;
+        }
         let (other, bucket) = if e.to == me && e.from != me {
             (e.from.as_str(), &mut incoming)
         } else if e.from == me && e.to != me {
@@ -908,6 +923,22 @@ mod tests {
             ]
         );
         assert!(linked_lines(&nodes, &[], &integrations, "rev").is_empty());
+
+        // OpenCode sem as ferramentas do Orbit: memória, conversa e controla
+        // somem do prompt; o dado continua.
+        let mut nodes = nodes;
+        if let NodeKind::Agent { runner, .. } = &mut nodes[0].kind {
+            *runner = Runner::Opencode;
+        }
+        assert_eq!(nodes[0].id, "rev");
+        assert_eq!(
+            linked_lines(&nodes, &edges, &integrations, "rev"),
+            vec![
+                "dev · Desenvolvedor (Claude) → manda contexto e diff para você",
+                "testes · processo \"cargo test\" → manda log para você",
+                "lint · integração \"Lint\" → recebe diff de você",
+            ]
+        );
     }
 
     #[test]

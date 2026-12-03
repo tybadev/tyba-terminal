@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { ApprovalRequest } from "./ipc";
-import { newNode, type NodeRun, type Run } from "./orbit";
+import { newNode, type NodeRun, type Run, type Runner } from "./orbit";
 import {
   agentDetailRows,
   agentName,
@@ -142,7 +142,7 @@ describe("visibleCardApprovalIds: o toast só sai com a cápsula à vista", () =
 });
 
 describe("cards no quadro OrbitCardsD", () => {
-  const agent = (runner: "claude" | "codex", role: string) =>
+  const agent = (runner: Runner, role: string) =>
     ({ type: "agent", runner, role, prompt: "", dir: "/p" }) as const;
   const process = { type: "process", command: "bun test", output: "log", file: null, dir: "/p" } as const;
 
@@ -178,6 +178,7 @@ describe("cards no quadro OrbitCardsD", () => {
   test("nome do modelo: o id do Claude perde o prefixo", () => {
     expect(agentName("claude", "claude-opus-5-5")).toBe("Claude · opus-5-5");
     expect(agentName("claude", null)).toBe("Claude");
+    expect(agentName("opencode", null)).toBe("OpenCode");
     expect(diffSummary({ linesAdded: 3, linesRemoved: null })).toBe("+3 −0");
   });
 
@@ -187,6 +188,7 @@ describe("cards no quadro OrbitCardsD", () => {
       ago: "40s",
     });
     expect(approvalLine(agent("claude", " "), 0, 0).who).toBe("Claude");
+    expect(approvalLine(agent("opencode", "dev"), 0, 0).who).toBe("OpenCode · dev");
   });
 
   test("processo que falhou: código de saída e 'Ver log inteiro'", () => {

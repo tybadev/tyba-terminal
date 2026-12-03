@@ -4,11 +4,12 @@
 // origem produz. Puro: as entradas e o filtro; quem desenha é o componente.
 
 import type { Snippet } from "./ipc";
-import { connectionKinds, shortDir, type Integration, type NodeKind } from "./orbit";
+import { connectionKinds, shortDir, type Integration, type NodeKind, type Runner } from "./orbit";
 
 export type PaletteIcon =
   | "claude"
   | "codex"
+  | "opencode"
   | "process"
   | "terminal"
   | "service"
@@ -38,6 +39,7 @@ export interface PaletteEntry {
 export interface PaletteLabels {
   claude: string;
   codex: string;
+  opencode: string;
   process: string;
   terminal: string;
   service: string;
@@ -55,7 +57,7 @@ export interface PaletteInput {
   dirs: readonly string[];
 }
 
-const agent = (runner: "claude" | "codex", dir: string): NodeKind => ({
+const agent = (runner: Runner, dir: string): NodeKind => ({
   type: "agent",
   runner,
   role: "",
@@ -73,7 +75,7 @@ const process = (command: string, dir: string): NodeKind => ({
 
 /**
  * Tudo que a paleta oferece, na ordem do quadro: os tipos (Agente Claude,
- * Agente Codex, Processo, Terminal, Serviço, Navegador, Nota), as integrações salvas,
+ * Agente Codex, Agente OpenCode, Processo, Terminal, Serviço, Navegador, Nota), as integrações salvas,
  * os snippets (viram Processo com o comando) e as pastas recentes.
  */
 export function paletteEntries({
@@ -98,6 +100,13 @@ export function paletteEntries({
         label: labels.codex,
         title: "Codex",
         kind: agent("codex", dir),
+      },
+      {
+        id: "type:opencode",
+        icon: "opencode",
+        label: labels.opencode,
+        title: "OpenCode",
+        kind: agent("opencode", dir),
       },
       {
         id: "type:process",
