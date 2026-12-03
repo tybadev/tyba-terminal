@@ -469,24 +469,44 @@ pub fn install(
     )
 }
 
-/// Apaga `~/.tyba/remote-server` (o binário e a pasta de hooks, que é 0500
-/// e tem a escrita aberta antes) sem seguir symlink: `~/.tyba` ou a pasta
-/// como link recusa (o `locate` já recusou cadeia de outro dono), com o
-/// motivo no stderr. Uma linha sem aspas simples nem barra invertida, como
-/// os outros scripts do R1.
+/// Apaga o que há em `~/.tyba/remote-server` (binários, a pasta de hooks
+/// deste build `$1`, temporários), menos as pastas `hooks-*` de outros ids:
+/// o daemon de outra versão pode seguir vivo com sessões que usam a dele
+/// (decisão do dono, re-gate do #516); a sobra é inofensiva, e a pasta que
+/// fica não vazia por causa dela não é erro. Sem seguir symlink: `~/.tyba`
+/// ou a pasta como link recusa (o `locate` já recusou cadeia de outro dono),
+/// com o motivo no stderr; uma entrada link é apagada como link. A escrita
+/// (pastas 0500) só se abre no que vai ser apagado. Uma linha sem aspas
+/// simples nem barra invertida, como os outros scripts do R1.
 const REMOVE_SCRIPT: &str = "case $HOME in /*) ;; *) exit 3;; esac; \
 t=\"$HOME/.tyba\"; d=\"$t/remote-server\"; \
 if [ -L \"$t\" ] || [ -L \"$d\" ]; then echo \"~/.tyba ou ~/.tyba/remote-server é link simbólico: nada apagado\" >&2; exit 4; fi; \
 if [ ! -e \"$d\" ]; then exit 0; fi; \
 if [ ! -d \"$d\" ]; then echo \"~/.tyba/remote-server não é pasta: nada apagado\" >&2; exit 5; fi; \
-find \"$d\" -type d -exec chmod u+w {} + ; \
-exec rm -rf -- \"$d\"";
+r=0; \
+for e in \"$d\"/* \"$d\"/.*; do \
+n=${e##*/}; \
+case $n in .|..) continue;; esac; \
+if [ ! -e \"$e\" ] && [ ! -L \"$e\" ]; then continue; fi; \
+case $n in hooks-*) if [ \"$n\" != \"$1\" ]; then continue; fi;; esac; \
+if [ ! -L \"$e\" ] && [ -d \"$e\" ]; then find \"$e\" -type d -exec chmod u+w {} + ; fi; \
+rm -rf -- \"$e\" || r=1; \
+done; \
+rmdir -- \"$d\" 2>/dev/null; \
+exit $r";
 
+/// `$1` é o nome da pasta de hooks deste build, a única `hooks-*` apagada.
 fn remove_command() -> String {
+    use crate::files::remote::sftpwire::sh_quote;
     format!(
-        "sh -c {} tyba-remove",
-        crate::files::remote::sftpwire::sh_quote(REMOVE_SCRIPT)
+        "sh -c {} tyba-remove {}",
+        sh_quote(REMOVE_SCRIPT),
+        sh_quote(&own_hooks_dir())
     )
+}
+
+fn own_hooks_dir() -> String {
+    format!("hooks-{}", hooks::HookSet::current().id())
 }
 
 /// Esquece o consentimento e marca o host sem daemon (escolha 8).
@@ -765,6 +785,7 @@ mod tests {
             .arg("-c")
             .arg(REMOVE_SCRIPT)
             .arg("tyba-remove")
+            .arg(own_hooks_dir())
             .env("HOME", home)
             .status()
             .unwrap()
@@ -775,7 +796,7 @@ mod tests {
         assert!(!REMOVE_SCRIPT.contains(['\'', '\\', '\n']));
         assert_eq!(
             remove_command(),
-            format!("sh -c '{REMOVE_SCRIPT}' tyba-remove")
+            format!("sh -c '{REMOVE_SCRIPT}' tyba-remove '{}'", own_hooks_dir())
         );
         // A pasta que o script apaga é a da instalação.
         assert!(REMOVE_SCRIPT.contains("$HOME/.tyba\"; d=\"$t/remote-server\""));
@@ -804,7 +825,7 @@ mod tests {
     fn remover_apaga_a_pasta_de_hooks_fechada() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(locate::REMOTE_INSTALL_DIR);
-        let hooks = dir.join("hooks-9.9.9");
+        let hooks = dir.join(own_hooks_dir());
         std::fs::create_dir_all(&hooks).unwrap();
         std::fs::write(hooks.join("pre-push"), b"x").unwrap();
         let ro = std::fs::Permissions::from_mode(0o500);
@@ -823,6 +844,61 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o500);
         std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Re-gate do #516: a pasta de hooks de outro id (outra versão, daemon
+    /// talvez vivo) fica intacta, 0500; o resto sai, e `remote-server` não
+    /// vazio por causa dela não é erro.
+    #[test]
+    fn remover_deixa_a_pasta_de_hooks_de_outro_id() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(locate::REMOTE_INSTALL_DIR);
+        let ro = || std::fs::Permissions::from_mode(0o500);
+        let sealed = |name: &str| {
+            let p = dir.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("pre-push"), b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(p.join("pre-push"), ro()).unwrap();
+            std::fs::set_permissions(&p, ro()).unwrap();
+            p
+        };
+        let other = sealed("hooks-0123456789abcdef");
+        let ours = sealed(&own_hooks_dir());
+        let tmp = sealed(&format!(".{}.{}.tmp", own_hooks_dir(), "a".repeat(32)));
+        std::fs::write(dir.join("tyba-ptyd-9.9.9"), b"x").unwrap();
+        std::fs::write(dir.join("tyba-ptyd-1.0.0"), b"x").unwrap();
+        std::fs::write(dir.join(".escondido"), b"x").unwrap();
+
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(REMOVE_SCRIPT)
+            .arg("tyba-remove")
+            .arg(own_hooks_dir())
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!ours.exists() && !tmp.exists());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["hooks-0123456789abcdef".to_string()]);
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&other), 0o500);
+        assert_eq!(mode(&other.join("pre-push")), 0o500);
+        assert_eq!(
+            std::fs::read(other.join("pre-push")).unwrap(),
+            b"#!/bin/sh\n"
+        );
+        // De novo: só a sobra, nada a fazer.
+        assert!(run_remove(home.path()).success());
+        assert!(other.join("pre-push").exists());
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
