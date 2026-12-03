@@ -569,11 +569,12 @@ pub(crate) fn produces(
     integrations: &HashMap<&str, &Integration>,
 ) -> Vec<EdgeKind> {
     match kind {
-        // Só o que sai do turno, sem as ligações das ferramentas do Orbit.
+        // Sem as ligações das ferramentas do Orbit e sem transcript: só o
+        // diff do turno (dono, 2026-12-02).
         NodeKind::Agent {
             runner: Runner::Opencode,
             ..
-        } => vec![EdgeKind::Context, EdgeKind::Diff],
+        } => vec![EdgeKind::Diff],
         NodeKind::Agent { .. } => vec![
             EdgeKind::Context,
             EdgeKind::Diff,
@@ -1275,7 +1276,8 @@ mod tests {
     }
 
     /// Sem MCP do Orbit no OpenCode: plano, memória, conversa e controla
-    /// são recusados nos dois sentidos, com o motivo; contexto e diff valem.
+    /// são recusados nos dois sentidos, com o motivo; sem transcript, ele só
+    /// manda diff (contexto que sai dele é recusado) e recebe todo dado.
     #[test]
     fn opencode_agent_takes_only_links_without_orbit_tools() {
         let opencode = |id: &str| {
@@ -1306,14 +1308,16 @@ mod tests {
             assert!(err.to_string().contains("ferramentas do Orbit"), "{err}");
         }
         let none = HashMap::new();
-        assert_eq!(
-            produces(&opencode("o").kind, &none),
-            vec![EdgeKind::Context, EdgeKind::Diff]
-        );
+        assert_eq!(produces(&opencode("o").kind, &none), vec![EdgeKind::Diff]);
         assert_eq!(accepts(&opencode("o").kind, &none), EdgeKind::data());
+        let e = edge("e", "o", "c", EdgeKind::Context);
+        assert!(matches!(
+            validate_graph(&graph(vec![opencode("o"), agent("c")], vec![e]), &[]),
+            Err(OrbitError::NotProduced { .. })
+        ));
         for (from, to, kind) in [
-            (opencode("o"), agent("c"), EdgeKind::Context),
-            (agent("c"), opencode("o"), EdgeKind::Diff),
+            (opencode("o"), agent("c"), EdgeKind::Diff),
+            (agent("c"), opencode("o"), EdgeKind::Context),
         ] {
             let e = edge("e", &from.id, &to.id, kind);
             validate_graph(&graph(vec![from, to], vec![e]), &[]).unwrap();

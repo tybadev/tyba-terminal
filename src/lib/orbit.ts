@@ -400,8 +400,8 @@ export const integrationsById = (list: readonly Integration[]): IntegrationsById
 export function produces(kind: NodeKind, integrations: IntegrationsById): EdgeKind[] {
   switch (kind.type) {
     case "agent":
-      // OpenCode sem MCP do Orbit (dono, 2026-12-02): só o que sai do turno.
-      if (kind.runner === "opencode") return ["context", "diff"];
+      // OpenCode sem MCP do Orbit e sem transcript (dono, 2026-12-02): só o diff.
+      if (kind.runner === "opencode") return ["diff"];
       return ["context", "diff", "plan", "control", "talk", "memory"];
     case "process":
       // A url só fica disponível quando a sessão do processo abre porta.
@@ -445,6 +445,24 @@ export function accepts(kind: NodeKind, integrations: IntegrationsById): EdgeKin
       return carriesData(trigger.kind) ? [trigger.kind] : [];
     }
   }
+}
+
+/**
+ * As ligações de `nodeId` que um agente OpenCode não leva (espelha o core):
+ * plano, memória, controla e conversa, nos dois sentidos, e o contexto que
+ * sai dele. Com alguma, o seletor desliga o OpenCode (não apaga ligação).
+ * Sem repetir, na ordem das ligações.
+ */
+export function opencodeBlockers(nodeId: string, edges: readonly OrbitEdge[]): EdgeKind[] {
+  const out: EdgeKind[] = [];
+  for (const e of edges) {
+    const blocks =
+      (e.from === nodeId || e.to === nodeId) &&
+      (["plan", "memory", "control", "talk"].includes(e.kind) ||
+        (e.kind === "context" && e.from === nodeId));
+    if (blocks && !out.includes(e.kind)) out.push(e.kind);
+  }
+  return out;
 }
 
 /** `to` alcança `from` pelas ligações existentes? Então `from → to` fecha ciclo. */

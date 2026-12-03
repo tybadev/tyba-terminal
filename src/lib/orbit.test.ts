@@ -26,6 +26,7 @@ import {
   rememberDir,
   rememberGraph,
   RUNNERS,
+  opencodeBlockers,
   runnerName,
   shortDir,
 } from "./orbit";
@@ -114,13 +115,33 @@ describe("produces / accepts", () => {
 
   test("OpenCode sem MCP do Orbit: nada de plano, controla, conversa nem memória", () => {
     const opencode = { ...claude.kind, runner: "opencode" } as const;
-    expect(produces(opencode, integrations)).toEqual(["context", "diff"]);
+    expect(produces(opencode, integrations)).toEqual(["diff"]);
     expect(accepts(opencode, integrations)).toEqual(["context", "diff", "file", "log", "json", "url"]);
     // Nota não recebe memória nem plano dele; conversa não liga nos dois sentidos.
     expect(connectionKinds(opencode, note.kind, integrations)).toEqual([]);
-    expect(connectionKinds(opencode, claude.kind, integrations)).toEqual(["context", "diff"]);
+    expect(connectionKinds(opencode, claude.kind, integrations)).toEqual(["diff"]);
     expect(connectionKinds(claude.kind, opencode, integrations)).toEqual(["context", "diff"]);
     expect(connectionKinds(opencode, { type: "browser", url: "" }, integrations)).toEqual([]);
+  });
+
+  test("opencodeBlockers: o que desliga o OpenCode no seletor", () => {
+    const e = (id: string, from: string, to: string, kind: EdgeKind) => ({ id, from, to, kind });
+    expect(opencodeBlockers("a", [])).toEqual([]);
+    // Dado que chega e diff que sai não bloqueiam.
+    expect(
+      opencodeBlockers("a", [e("1", "n", "a", "context"), e("2", "a", "t", "diff"), e("3", "n", "a", "file")]),
+    ).toEqual([]);
+    expect(
+      opencodeBlockers("a", [
+        e("1", "a", "n", "memory"),
+        e("2", "b", "a", "talk"),
+        e("3", "a", "x", "context"),
+        e("4", "a", "w", "control"),
+        e("5", "a", "p", "plan"),
+        e("6", "a", "m", "memory"),
+        e("7", "b", "c", "talk"),
+      ]),
+    ).toEqual(["memory", "talk", "context", "control", "plan"]);
   });
 
   test("integração apagada não produz nem aceita nada", () => {

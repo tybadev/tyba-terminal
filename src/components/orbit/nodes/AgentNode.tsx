@@ -12,6 +12,7 @@ import {
   createdInOpenRun,
   nodeDir,
   nodeSession,
+  opencodeBlockers,
   runnerName,
   shortDir,
   type NodeKind,
@@ -47,6 +48,12 @@ export function AgentNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
     updateNode(id, (n) => ({ ...n, kind: { ...(n.kind as AgentKind), ...patch } }));
   // Sem MCP do Orbit no OpenCode no v1 (dono, 2026-12-02): não cria nós.
   const orbitTools = kind.runner !== "opencode";
+  // O seletor não apaga ligação: com alguma que o OpenCode não leva, ele fica desligado.
+  const blockers = opencodeBlockers(id, graph.edges);
+  const opencodeHint =
+    blockers.length > 0
+      ? t("orbitOpencodeBlocked", { kinds: blockers.map((k) => t(`orbitEdge_${k}`)).join(", ") })
+      : undefined;
   // Todo agente do grafo cria nós (porta das tracejadas); o criado por
   // outro agente não (sem cascata), nem depois do Manter, até a próxima ▶.
   const created = createdBy.has(id) || createdInOpenRun(run, id);
@@ -202,8 +209,10 @@ export function AgentNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
                 key={r}
                 type="button"
                 aria-pressed={kind.runner === r}
+                disabled={r === "opencode" && kind.runner !== r && opencodeHint !== undefined}
+                title={r === "opencode" && kind.runner !== r ? opencodeHint : undefined}
                 onClick={() => set({ runner: r })}
-                className={`rounded-[4px] px-2 text-[11px] leading-[20px] ${
+                className={`rounded-[4px] px-2 text-[11px] leading-[20px] disabled:cursor-not-allowed ${
                   kind.runner === r ? "bg-tyba-raised text-tyba-text" : "text-tyba-text-faint"
                 }`}
               >
