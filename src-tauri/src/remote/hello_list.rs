@@ -161,15 +161,15 @@ impl HelloListError {
 /// formato; nunca é usado.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Ensured {
-    socket: String,
+pub(super) struct Ensured {
+    pub(super) socket: String,
     v: u32,
     app: String,
     #[serde(rename = "pid")]
     _pid: u32,
     /// O daemon do remoto vivo ao lado do de mesa (Linux sem linger).
     #[serde(default)]
-    also: Option<String>,
+    pub(super) also: Option<String>,
 }
 
 fn bad_ensure(detail: impl Into<String>) -> HelloListError {
@@ -272,7 +272,7 @@ fn is_eof(e: &std::io::Error) -> bool {
 
 /// `os`/`arch` do `Unsupported` vêm do `uname` remoto: texto do host,
 /// redigido antes de ir ao webview.
-fn for_webview(located: Located) -> Located {
+pub(super) fn for_webview(located: Located) -> Located {
     use crate::session::redact::redact;
     match located {
         Located::Unsupported { os, arch } => Located::Unsupported {
@@ -537,7 +537,7 @@ fn talked<T>(ensured: Ensured, via: Via, out: T) -> Reached<T> {
 }
 
 /// `_remote ensure` no binário conferido, com prazo, e a linha conferida.
-fn ensure(env: &Env<'_>, alias: &str, path: &str) -> Result<Ensured, HelloListError> {
+pub(super) fn ensure(env: &Env<'_>, alias: &str, path: &str) -> Result<Ensured, HelloListError> {
     let raw = locate::run_in(env.make, alias, &ensure_command(path), env.deadline)
         .map_err(HelloListError::Ensure)?;
     parse_ensure(&raw)
@@ -707,7 +707,7 @@ fn with_real_env<T>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -793,12 +793,12 @@ while True:
     out.flush()
 "#;
 
-    fn chmod(path: &Path, mode: u32) {
+    pub(in crate::remote) fn chmod(path: &Path, mode: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
     /// Pasta privada curta: o `sun_path` não cabe no `TMPDIR` do macOS.
-    fn short_dir(prefix: &str) -> tempfile::TempDir {
+    pub(in crate::remote) fn short_dir(prefix: &str) -> tempfile::TempDir {
         let dir = tempfile::Builder::new()
             .prefix(prefix)
             .tempdir_in("/tmp")
@@ -808,13 +808,13 @@ while True:
     }
 
     /// Um daemon de verdade (o servidor do `tyba-ptyd`) numa pasta de teste.
-    struct Daemon {
+    pub(in crate::remote) struct Daemon {
         dir: tempfile::TempDir,
         server: Arc<tyba_ptyd::server::Server>,
     }
 
     impl Daemon {
-        fn start() -> Self {
+        pub(in crate::remote) fn start() -> Self {
             let dir = short_dir("thd");
             let published = tyba_ptyd::endpoint::publish(&dir.path().join("d.sock")).unwrap();
             let host = Arc::new(tyba_ptyd::host::Host::new());
@@ -824,12 +824,12 @@ while True:
             Self { dir, server }
         }
 
-        fn socket(&self) -> PathBuf {
+        pub(in crate::remote) fn socket(&self) -> PathBuf {
             self.dir.path().join("d.sock")
         }
 
         /// Uma conexão crua, com `hello` feito.
-        fn client(&self) -> (UnixStream, std::io::BufReader<UnixStream>) {
+        pub(in crate::remote) fn client(&self) -> (UnixStream, std::io::BufReader<UnixStream>) {
             let out = UnixStream::connect(self.socket()).unwrap();
             out.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let mut input = std::io::BufReader::new(out.try_clone().unwrap());
@@ -871,7 +871,7 @@ while True:
             id
         }
 
-        fn kill(&self, id: Uuid) {
+        pub(in crate::remote) fn kill(&self, id: Uuid) {
             let (out, mut input) = self.client();
             let mut w = &out;
             write_frame(&mut w, &Frame::new(Request::Kill { seq: 1, id })).unwrap();
@@ -888,17 +888,17 @@ while True:
     /// O host falso: o `ssh` roda o comando remoto com `sh` local num
     /// `$HOME` de teste e faz o `-O forward|cancel` com o [`RELAY`]. O
     /// "binário" instalado imprime a linha de `ensure-out`.
-    struct FakeHost {
-        home: tempfile::TempDir,
-        state: tempfile::TempDir,
-        forward_dir: tempfile::TempDir,
-        ssh: PathBuf,
-        binary_sha: [u8; 32],
+    pub(in crate::remote) struct FakeHost {
+        pub(in crate::remote) home: tempfile::TempDir,
+        pub(in crate::remote) state: tempfile::TempDir,
+        pub(in crate::remote) forward_dir: tempfile::TempDir,
+        pub(in crate::remote) ssh: PathBuf,
+        pub(in crate::remote) binary_sha: [u8; 32],
         talk_deadline: Duration,
     }
 
     impl FakeHost {
-        fn new(mode: &str) -> Self {
+        pub(in crate::remote) fn new(mode: &str) -> Self {
             let home = tempfile::tempdir().unwrap();
             chmod(home.path(), 0o700);
             let state = tempfile::tempdir().unwrap();
@@ -983,7 +983,7 @@ while True:
             self
         }
 
-        fn without_binary(self) -> Self {
+        pub(in crate::remote) fn without_binary(self) -> Self {
             std::fs::remove_file(self.candidate()).unwrap();
             self
         }
@@ -992,7 +992,7 @@ while True:
             std::fs::write(self.state.path().join("ensure-out"), line).unwrap();
         }
 
-        fn ensure_says(&self, socket: &Path, app: &str) {
+        pub(in crate::remote) fn ensure_says(&self, socket: &Path, app: &str) {
             self.ensure_out(&format!(
                 "{{\"socket\":\"{}\",\"v\":{PROTOCOL_VERSION},\"app\":\"{app}\",\"pid\":4242}}\n",
                 socket.display()
@@ -1041,7 +1041,7 @@ while True:
             )
         }
 
-        fn lines(&self, name: &str) -> Vec<String> {
+        pub(in crate::remote) fn lines(&self, name: &str) -> Vec<String> {
             std::fs::read_to_string(self.state.path().join(name))
                 .unwrap_or_default()
                 .lines()
@@ -1049,11 +1049,11 @@ while True:
                 .collect()
         }
 
-        fn ensures(&self) -> usize {
+        pub(in crate::remote) fn ensures(&self) -> usize {
             self.lines("ensure-argv").len()
         }
 
-        fn bridges(&self) -> usize {
+        pub(in crate::remote) fn bridges(&self) -> usize {
             self.lines("bridge-argv").len()
         }
 
@@ -1061,7 +1061,7 @@ while True:
             std::fs::write(self.state.path().join("bridge-fail"), stderr).unwrap();
         }
 
-        fn forwards(&self) -> usize {
+        pub(in crate::remote) fn forwards(&self) -> usize {
             self.lines("argv")
                 .iter()
                 .filter(|l| l.starts_with("-O forward"))
@@ -1703,7 +1703,9 @@ while True:
     use portable_pty::PtySize;
 
     /// Manda o que `reader` lê para a fila, até o EOF.
-    fn pump(mut reader: Box<dyn Read + Send>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    pub(in crate::remote) fn pump(
+        mut reader: Box<dyn Read + Send>,
+    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -1717,7 +1719,11 @@ while True:
     }
 
     /// Junta a saída até `needle` aparecer, com prazo.
-    fn wait_for(rx: &std::sync::mpsc::Receiver<Vec<u8>>, seen: &mut Vec<u8>, needle: &str) {
+    pub(in crate::remote) fn wait_for(
+        rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+        seen: &mut Vec<u8>,
+        needle: &str,
+    ) {
         let until = Instant::now() + Duration::from_secs(15);
         while !String::from_utf8_lossy(seen).contains(needle) {
             let left = until.saturating_duration_since(Instant::now());
@@ -1729,7 +1735,7 @@ while True:
     }
 
     /// O que sobe no daemon remoto: tudo explícito, nada do env local.
-    fn remote_spawn(script: &str) -> RemoteSpawn {
+    pub(in crate::remote) fn remote_spawn(script: &str) -> RemoteSpawn {
         RemoteSpawn {
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: vec![

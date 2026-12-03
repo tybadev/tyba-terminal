@@ -243,6 +243,20 @@ struct State {
     /// `spawn` que desistiu de esperar: se o `Spawned` vier depois, o PTY
     /// nasceu sem dono e é morto na hora.
     late_kill: HashMap<u64, Uuid>,
+    /// Quem quer saber da queda da conexão de controle (o `RemoteLink`).
+    on_close: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// O daemon que respondeu o `hello`, opaco: só se compara com outro do
+/// mesmo host. No remoto o pid é de outra máquina e nunca sai daqui (nem no
+/// `Debug`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DaemonId(u32);
+
+impl std::fmt::Debug for DaemonId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DaemonId(..)")
+    }
 }
 
 pub struct DaemonClient {
@@ -305,14 +319,21 @@ fn dispatch(state: &Mutex<State>, frame: Frame<Reply>) -> Option<Uuid> {
 /// `spawn` em voo pode ter nascido no daemon: vai para o `late_kill`, e a
 /// próxima conexão o mata.
 fn close(state: &Mutex<State>) {
-    let mut state = state.lock();
-    state.closed = true;
-    let spawns: Vec<(u64, Uuid)> = state
-        .waiters
-        .drain()
-        .filter_map(|(seq, (_, spawn))| spawn.map(|id| (seq, id)))
-        .collect();
-    state.late_kill.extend(spawns);
+    let notify = {
+        let mut state = state.lock();
+        state.closed = true;
+        let spawns: Vec<(u64, Uuid)> = state
+            .waiters
+            .drain()
+            .filter_map(|(seq, (_, spawn))| spawn.map(|id| (seq, id)))
+            .collect();
+        state.late_kill.extend(spawns);
+        state.on_close.clone()
+    };
+    // Fora do lock: quem ouve pode olhar o cliente.
+    if let Some(notify) = notify {
+        notify();
+    }
 }
 
 /// Começo do erro de um daemon vivo que fala outra versão do protocolo.
@@ -639,6 +660,27 @@ impl DaemonClient {
 
     pub fn is_closed(&self) -> bool {
         self.state.lock().closed
+    }
+
+    /// Chama `notify` a cada queda da conexão de controle (EOF ou erro), e
+    /// na hora se ela já caiu (R2, bloco 2: o `RemoteLink` detecta a queda
+    /// do ssh assim). Pode chamar mais de uma vez pela mesma queda: quem
+    /// ouve tem de aguentar.
+    pub fn on_close(&self, notify: Arc<dyn Fn() + Send + Sync>) {
+        let closed = {
+            let mut state = self.state.lock();
+            state.on_close = Some(Arc::clone(&notify));
+            state.closed
+        };
+        if closed {
+            notify();
+        }
+    }
+
+    /// Quem respondeu o `hello`, só para saber se é o mesmo daemon de antes
+    /// (R2: o `hello` anterior do MESMO host). Não abre o pid.
+    pub fn daemon_id(&self) -> DaemonId {
+        DaemonId(self.daemon_pid)
     }
 
     /// O daemon mora em outra máquina: os pids dele não valem aqui. O par
@@ -1951,6 +1993,30 @@ mod tests {
         client.list().expect("reabre pela ponte e lista");
         assert_eq!(dial.dials.load(Ordering::SeqCst), 2);
         assert_eq!(dropped.recv_timeout(Duration::from_secs(5)), Ok(0));
+    }
+
+    /// Quem ouve a queda (o `RemoteLink`) é avisado a cada queda da conexão
+    /// de controle, e na hora se ela já caiu antes de ouvir.
+    #[test]
+    fn a_dropped_control_connection_is_told_to_who_listens() {
+        let (dial, _metas, _dropped) = pair_dial(true);
+        let client = DaemonClient::connect_via(Connector::Bridge(dial), SPAWN_TIMEOUT).unwrap();
+        let (tx, falls) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        client.on_close(Arc::new(move || {
+            let _ = tx.lock().send(());
+        }));
+        assert!(falls.recv_timeout(Duration::from_millis(100)).is_err());
+        client.break_control();
+        assert_eq!(falls.recv_timeout(Duration::from_secs(5)), Ok(()));
+
+        let (late_tx, late) = std::sync::mpsc::channel();
+        let late_tx = Mutex::new(late_tx);
+        client.on_close(Arc::new(move || {
+            let _ = late_tx.lock().send(());
+        }));
+        assert_eq!(late.recv_timeout(Duration::from_secs(1)), Ok(()));
+        assert_eq!(format!("{:?}", client.daemon_id()), "DaemonId(..)");
     }
 
     /// Fechou antes do `hello` (o encaminhamento recusado, o daemon que saiu
