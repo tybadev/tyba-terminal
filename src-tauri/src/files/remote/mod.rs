@@ -750,14 +750,20 @@ mod tests {
                 Some(Node::File { bytes, perm }) => Ok(RemoteStat {
                     size: bytes.len() as u64,
                     mode: fs::mode_file(*perm),
+                    uid: None,
+                    mtime: None,
                 }),
                 Some(Node::Dir) => Ok(RemoteStat {
                     size: 0,
                     mode: mode_dir(),
+                    uid: None,
+                    mtime: None,
                 }),
                 Some(Node::Symlink { .. }) => Ok(RemoteStat {
                     size: 0,
                     mode: fs::mode_symlink(),
+                    uid: None,
+                    mtime: None,
                 }),
                 None => Err(RemoteError::NotFound),
             }

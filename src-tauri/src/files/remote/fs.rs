@@ -49,6 +49,10 @@ const S_IFREG: u32 = 0o100000;
 pub struct RemoteStat {
     pub size: u64,
     pub mode: u32,
+    /// Dono, quando o servidor manda (`SSH_FILEXFER_ATTR_UIDGID`).
+    pub uid: Option<u32>,
+    /// mtime em segundos Unix, quando o servidor manda.
+    pub mtime: Option<u32>,
 }
 
 impl RemoteStat {

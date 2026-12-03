@@ -9,7 +9,8 @@
 //! temporário único na mesma pasta (criação exclusiva, 0700) → sha256 do
 //! temporário no host → `rename` atômico sobre o nome final → `locate` de
 //! novo, que tem de dar `Ready`. Qualquer falha depois de criado o
-//! temporário o apaga.
+//! temporário tenta apagá-lo; com a conexão SFTP caída ele fica, e o próximo
+//! `install` varre os temporários desta versão com mais de uma hora.
 //!
 //! Sem `fsync`: o binário só é usado depois de um `locate` que confere o
 //! sha256 (decisão 10), então um arquivo truncado por queda de energia vira
@@ -37,19 +38,21 @@ const MAX_BINARY: u64 = 64 * 1024 * 1024;
 /// SSH, e a pasta já é 0700; ninguém mais precisa dele.
 const BINARY_MODE: u32 = 0o700;
 const DIR_MODE: u32 = 0o700;
-/// SSH_FX_OP_UNSUPPORTED: servidor sem `posix-rename@openssh.com`.
-const FX_OP_UNSUPPORTED: u32 = 8;
+/// Temporário mais velho que isto é de um `install` que perdeu a conexão.
+const STALE_TMP: u64 = 60 * 60;
 
-/// Só imprime o `$HOME` do shell de login. Mesmas regras do script do
-/// `locate`: sem aspas simples nem barra invertida.
-const HOME_SCRIPT: &str = "echo \"home $HOME\"";
+/// `$HOME` e uid do shell de login. `printf "%s"` e não `echo`: o `echo` do
+/// dash e do `sh` do macOS interpreta barra invertida (`\0102` vira `B`) e
+/// escaparia do filtro. Mesmas regras do script do `locate`: sem aspas
+/// simples nem barra invertida; o `echo` sozinho só põe a quebra.
+const HOME_SCRIPT: &str = "printf \"home %s\" \"$HOME\"; echo; echo \"uid $(id -u)\"";
 /// sha256 do arquivo `$1` pelo stdin, como o `locate`.
 const HASH_SCRIPT: &str =
     "if command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum < \"$1\") || exit 3; \
 elif command -v shasum >/dev/null 2>&1; then h=$(shasum -a 256 < \"$1\") || exit 3; \
 else echo nohash; exit 0; fi; \
 echo \"hash $h\"";
-/// `mv` para servidor sem `posix-rename`; destino pasta ou symlink recusado
+/// `mv` para servidor sem (ou que recusa) `posix-rename`; destino pasta ou symlink recusado
 /// (o `mv` entraria nela).
 const MV_SCRIPT: &str =
     "if [ -L \"$2\" ] || [ -d \"$2\" ]; then exit 3; fi; exec mv -f -- \"$1\" \"$2\"";
@@ -124,7 +127,7 @@ impl From<RemoteError> for InstallError {
 
 /// Lê o binário local inteiro (os bytes que serão enviados são os mesmos
 /// conferidos) e exige o sha256 esperado.
-fn read_verified(local: &Path, expected: &[u8; 32]) -> Result<Vec<u8>, InstallError> {
+pub(super) fn read_verified(local: &Path, expected: &[u8; 32]) -> Result<Vec<u8>, InstallError> {
     let file = std::fs::File::open(local).map_err(|e| InstallError::LocalRead(e.to_string()))?;
     let mut bytes = Vec::new();
     file.take(MAX_BINARY + 1)
@@ -150,15 +153,23 @@ fn sh_command(script: &str, arg0: &str, args: &[&str]) -> String {
     cmd
 }
 
-/// `$HOME` absoluto, sem barra final, e que passa entre aspas simples por
-/// sh, bash, zsh, fish e csh (sem `'`, `\`, `!` nem controle).
-fn parse_home(raw: &[u8]) -> Result<String, InstallError> {
+/// `(home, uid)`: `$HOME` absoluto, sem barra final, e que passa entre aspas
+/// simples por sh, bash, zsh, fish e csh (sem `'`, `\`, `!` nem controle).
+fn parse_home(raw: &[u8]) -> Result<(String, u32), InstallError> {
     let bad = |d: &str| InstallError::Home(d.to_string());
     let text = std::str::from_utf8(raw).map_err(|_| bad("não é UTF-8"))?;
-    let home = text
-        .strip_prefix("home ")
-        .and_then(|t| t.strip_suffix('\n'))
+    let (home_line, uid_line) = text
+        .strip_suffix('\n')
+        .and_then(|t| t.rsplit_once('\n'))
         .ok_or_else(|| bad("resposta fora do formato"))?;
+    let home = home_line
+        .strip_prefix("home ")
+        .ok_or_else(|| bad("resposta fora do formato"))?;
+    let uid = uid_line
+        .strip_prefix("uid ")
+        .filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|u| u.parse().ok())
+        .ok_or_else(|| bad("uid fora do formato"))?;
     if !home.starts_with('/') {
         return Err(bad("não é absoluto"));
     }
@@ -168,7 +179,7 @@ fn parse_home(raw: &[u8]) -> Result<String, InstallError> {
     {
         return Err(bad("caractere que não passa pelo shell"));
     }
-    Ok(home.trim_end_matches('/').to_string())
+    Ok((home.trim_end_matches('/').to_string(), uid))
 }
 
 fn remote_hash(
@@ -241,28 +252,62 @@ fn upload(
         if &remote_hash(make, alias, &tmp, deadline)? != expected {
             return Err(InstallError::RemoteMismatch);
         }
-        match fs.posix_rename(&tmp, final_path) {
-            Ok(()) => Ok(()),
-            Err(RemoteError::Sftp {
-                code: FX_OP_UNSUPPORTED,
-                ..
-            }) => {
-                run_in(
-                    make,
-                    alias,
-                    &sh_command(MV_SCRIPT, "tyba-mv", &[&tmp, final_path]),
-                    deadline,
-                )?;
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
+        // Servidor sem a extensão, ou que a recusa: `mv` pelo exec. O
+        // `locate` final confere o resultado de qualquer jeito.
+        if fs.posix_rename(&tmp, final_path).is_err() {
+            run_in(
+                make,
+                alias,
+                &sh_command(MV_SCRIPT, "tyba-mv", &[&tmp, final_path]),
+                deadline,
+            )?;
         }
+        Ok(())
     })();
     if result.is_err() {
-        // Já renomeado não existe mais; ausente é o esperado.
+        // Com a conexão caída não apaga; a varredura do próximo `install`
+        // leva.
         let _ = fs.remove(&tmp);
     }
     result
+}
+
+/// `.tyba-ptyd-<versão>.<32 hex>.tmp`, o nome que [`upload`] dá.
+fn is_our_tmp(name: &str, version: &str) -> bool {
+    name.strip_prefix(&format!(".tyba-ptyd-{version}."))
+        .and_then(|r| r.strip_suffix(".tmp"))
+        .is_some_and(|id| {
+            id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Apaga temporários desta versão largados por um `install` que perdeu a
+/// conexão: só arquivo comum, do uid do SSH, com mtime de mais de uma hora
+/// (um `install` em curso noutra janela é mais novo). Melhor esforço: erro
+/// aqui não impede o envio.
+fn sweep_stale(fs: &dyn RemoteFs, dir: &str, version: &str, uid: u32) {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFREG: u32 = 0o100000;
+    let Ok(entries) = fs.readdir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for e in entries {
+        let stale = e
+            .stat
+            .mtime
+            .is_some_and(|m| now.saturating_sub(u64::from(m)) > STALE_TMP);
+        if is_our_tmp(&e.name, version)
+            && e.stat.mode & S_IFMT == S_IFREG
+            && e.stat.uid == Some(uid)
+            && stale
+        {
+            let _ = fs.remove(&format!("{dir}/{}", e.name));
+        }
+    }
 }
 
 /// O `install` sem I/O fixo: `make` é o `ssh` (exec), `connect` abre o SFTP
@@ -292,7 +337,7 @@ pub(super) fn install_with(
     let rel = candidate_path(version).ok_or_else(|| LocateError::Malformed {
         detail: format!("versão {version:?} não cabe num nome de arquivo"),
     })?;
-    let home = parse_home(&run_in(
+    let (home, uid) = parse_home(&run_in(
         make,
         alias,
         &sh_command(HOME_SCRIPT, "tyba-home", &[]),
@@ -314,6 +359,7 @@ pub(super) fn install_with(
             refused => return Ok(Installed::Refused(refused)),
         }
     }
+    sweep_stale(fs.as_ref(), &install_dir, version, uid);
     upload(
         make,
         fs.as_ref(),
@@ -332,8 +378,8 @@ pub(super) fn install_with(
 }
 
 /// Põe no host `alias` o `tyba-ptyd` desta versão para `target`, a partir do
-/// binário do bundle `local_binary` com sha256 `expected_sha` (do
-/// [`super::manifest`]). Chamar só depois do consentimento do dono (decisão 2).
+/// binário do bundle `local_binary` ([`super::bundle::binary`]) com o sha256
+/// compilado `expected_sha` ([`super::bundle::expected`]). Chamar só depois do consentimento do dono (decisão 2).
 pub fn install(
     alias: &str,
     target: Target,
@@ -394,20 +440,31 @@ mod tests {
     }
 
     /// Falhas que o SFTP falso injeta.
-    #[derive(Default, Clone, Copy)]
+    #[derive(Default, Clone)]
     struct Faults {
-        /// Cria o arquivo e falha no meio da escrita.
-        write_fails: bool,
+        /// Cria o arquivo e a conexão cai no meio da escrita.
+        write_drops: bool,
         /// Grava um byte trocado.
         corrupt: bool,
-        /// Servidor sem `posix-rename`.
-        no_posix_rename: bool,
+        /// O que o servidor responde ao `posix-rename`.
+        posix_rename: Option<RemoteError>,
     }
 
     /// SFTP falso sobre o disco local: os caminhos absolutos do `$HOME` de
-    /// teste são os mesmos dos dois lados.
+    /// teste são os mesmos dos dois lados. Como o real, depois de cair não
+    /// faz mais nada.
     struct LocalFs {
         faults: Faults,
+        dead: std::sync::atomic::AtomicBool,
+    }
+
+    impl LocalFs {
+        fn alive(&self) -> RemoteResult<()> {
+            if self.dead.load(Ordering::SeqCst) {
+                return Err(RemoteError::Disconnected);
+            }
+            Ok(())
+        }
     }
 
     fn io_err(e: std::io::Error) -> RemoteError {
@@ -421,6 +478,16 @@ mod tests {
         }
     }
 
+    fn stat_of(m: &std::fs::Metadata) -> RemoteStat {
+        use std::os::unix::fs::MetadataExt;
+        RemoteStat {
+            size: m.len(),
+            mode: m.mode(),
+            uid: Some(m.uid()),
+            mtime: u32::try_from(m.mtime()).ok(),
+        }
+    }
+
     impl RemoteFs for LocalFs {
         fn host(&self) -> &str {
             "local"
@@ -428,16 +495,22 @@ mod tests {
         fn realpath(&self, _: &str) -> RemoteResult<String> {
             unimplemented!()
         }
-        fn readdir(&self, _: &str) -> RemoteResult<Vec<RemoteDirEntry>> {
-            unimplemented!()
+        fn readdir(&self, path: &str) -> RemoteResult<Vec<RemoteDirEntry>> {
+            self.alive()?;
+            std::fs::read_dir(path)
+                .map_err(io_err)?
+                .map(|e| {
+                    let e = e.map_err(io_err)?;
+                    Ok(RemoteDirEntry {
+                        name: e.file_name().to_string_lossy().into_owned(),
+                        stat: stat_of(&std::fs::symlink_metadata(e.path()).map_err(io_err)?),
+                    })
+                })
+                .collect()
         }
         fn lstat(&self, path: &str) -> RemoteResult<RemoteStat> {
-            use std::os::unix::fs::MetadataExt;
-            let m = std::fs::symlink_metadata(path).map_err(io_err)?;
-            Ok(RemoteStat {
-                size: m.len(),
-                mode: m.mode(),
-            })
+            self.alive()?;
+            Ok(stat_of(&std::fs::symlink_metadata(path).map_err(io_err)?))
         }
         fn stat(&self, _: &str) -> RemoteResult<RemoteStat> {
             unimplemented!()
@@ -447,14 +520,16 @@ mod tests {
         }
         fn write_new(&self, path: &str, data: &[u8], mode: u32) -> RemoteResult<()> {
             use std::io::Write;
+            self.alive()?;
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(mode)
                 .open(path)
                 .map_err(io_err)?;
-            if self.faults.write_fails {
+            if self.faults.write_drops {
                 f.write_all(&data[..data.len() / 2]).unwrap();
+                self.dead.store(true, Ordering::SeqCst);
                 return Err(RemoteError::Disconnected);
             }
             let mut data = data.to_vec();
@@ -464,11 +539,9 @@ mod tests {
             f.write_all(&data).map_err(io_err)
         }
         fn posix_rename(&self, from: &str, to: &str) -> RemoteResult<()> {
-            if self.faults.no_posix_rename {
-                return Err(RemoteError::Sftp {
-                    code: FX_OP_UNSUPPORTED,
-                    message: "unsupported".into(),
-                });
+            self.alive()?;
+            if let Some(e) = &self.faults.posix_rename {
+                return Err(e.clone());
             }
             std::fs::rename(from, to).map_err(io_err)
         }
@@ -476,6 +549,7 @@ mod tests {
             unimplemented!()
         }
         fn remove(&self, path: &str) -> RemoteResult<()> {
+            self.alive()?;
             std::fs::remove_file(path).map_err(io_err)
         }
         fn rmdir(&self, _: &str) -> RemoteResult<()> {
@@ -483,6 +557,7 @@ mod tests {
         }
         fn mkdir(&self, path: &str, mode: u32) -> RemoteResult<()> {
             use std::os::unix::fs::DirBuilderExt;
+            self.alive()?;
             std::fs::DirBuilder::new()
                 .mode(mode)
                 .create(path)
@@ -566,12 +641,15 @@ mod tests {
         fn run_for(&self, target: Target, want: [u8; 32]) -> Result<Installed, InstallError> {
             let script = self.script.clone();
             let connects = self.connects.clone();
-            let faults = self.faults;
+            let faults = self.faults.clone();
             install_with(
                 &move || Command::new(&script),
                 &move || {
                     connects.fetch_add(1, Ordering::SeqCst);
-                    Ok(Box::new(LocalFs { faults }) as Box<dyn RemoteFs>)
+                    Ok(Box::new(LocalFs {
+                        faults: faults.clone(),
+                        dead: Default::default(),
+                    }) as Box<dyn RemoteFs>)
                 },
                 "host-de-teste",
                 "9.9.9",
@@ -733,18 +811,58 @@ mod tests {
         assert!(host.leftovers().is_empty(), "{:?}", host.leftovers());
     }
 
+    fn age(path: &Path, secs: u64) {
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
+            .unwrap();
+    }
+
     #[test]
-    fn falha_no_envio_apaga_o_temporario() {
+    fn conexao_caida_larga_o_temporario_e_a_varredura_leva() {
         let mut host = Host::new();
-        host.faults.write_fails = true;
+        host.faults.write_drops = true;
         let got = host.run();
         assert!(
             matches!(got, Err(InstallError::Sftp(RemoteError::Disconnected))),
             "{got:?}"
         );
-        assert!(host.install_dir().is_dir());
-        assert!(host.leftovers().is_empty(), "{:?}", host.leftovers());
         assert!(!host.final_path().exists());
+        // Sem conexão o `remove` não roda: o temporário fica.
+        let left = host.leftovers();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(is_our_tmp(&left[0], "9.9.9"), "{left:?}");
+        let stale = host.install_dir().join(&left[0]);
+
+        // Vizinhos que a varredura não toca: temporário novo (install em
+        // curso), de outra versão, nome parecido e pasta com o nome certo.
+        let id = "0123456789abcdef0123456789abcdef";
+        let keep = [
+            format!(".tyba-ptyd-9.9.9.{}.tmp", "f".repeat(32)),
+            format!(".tyba-ptyd-1.0.0.{id}.tmp"),
+            format!(".tyba-ptyd-9.9.9.{id}.tmp.bak"),
+            format!(".tyba-ptyd-9.9.9.{}.tmp", "A".repeat(32)),
+            "notas.txt".to_string(),
+        ];
+        for (i, name) in keep.iter().enumerate() {
+            let p = host.install_dir().join(name);
+            std::fs::write(&p, b"x").unwrap();
+            if i > 0 {
+                age(&p, 2 * STALE_TMP);
+            }
+        }
+        let old_dir = host
+            .install_dir()
+            .join(format!(".tyba-ptyd-9.9.9.{id}.tmp"));
+        std::fs::create_dir(&old_dir).unwrap();
+        age(&stale, 2 * STALE_TMP);
+
+        host.faults.write_drops = false;
+        assert!(matches!(host.run().unwrap(), Installed::Installed { .. }));
+        assert!(!stale.exists(), "temporário velho desta versão é varrido");
+        for name in &keep {
+            assert!(host.install_dir().join(name).exists(), "{name}");
+        }
+        assert!(old_dir.is_dir());
     }
 
     #[test]
@@ -766,10 +884,26 @@ mod tests {
     fn sem_posix_rename_usa_mv() {
         let mut host = Host::new();
         host.put(b"binario de outro", 0o755);
-        host.faults.no_posix_rename = true;
-        assert!(matches!(host.run().unwrap(), Installed::Installed { .. }));
-        assert_eq!(std::fs::read(host.final_path()).unwrap(), BODY);
-        assert!(host.leftovers().is_empty());
+        for err in [
+            RemoteError::Sftp {
+                code: 8,
+                message: "unsupported".into(),
+            },
+            RemoteError::Denied,
+            RemoteError::Sftp {
+                code: 4,
+                message: "failure".into(),
+            },
+        ] {
+            std::fs::write(host.final_path(), b"binario de outro").unwrap();
+            host.faults.posix_rename = Some(err.clone());
+            assert!(
+                matches!(host.run().unwrap(), Installed::Installed { .. }),
+                "{err:?}"
+            );
+            assert_eq!(std::fs::read(host.final_path()).unwrap(), BODY);
+            assert!(host.leftovers().is_empty());
+        }
     }
 
     #[test]
@@ -796,27 +930,62 @@ mod tests {
 
     #[test]
     fn home_estrito() {
-        assert_eq!(parse_home(b"home /home/u\n").unwrap(), "/home/u");
-        assert_eq!(parse_home(b"home /home/u/\n").unwrap(), "/home/u");
-        assert_eq!(parse_home(b"home /\n").unwrap(), "");
+        let ok = |raw: &[u8]| parse_home(raw).unwrap();
+        assert_eq!(ok(b"home /home/u\nuid 1000\n"), ("/home/u".into(), 1000));
+        assert_eq!(ok(b"home /home/u/\nuid 0\n"), ("/home/u".into(), 0));
+        assert_eq!(ok(b"home /\nuid 501\n"), (String::new(), 501));
         for bad in [
-            &b"home \n"[..],
-            b"home rel\n",
-            b"home /a\n\n",
-            b"home /a",
-            b"/a\n",
-            b"home /a'b\n",
-            b"home /a\\b\n",
-            b"home /a!b\n",
-            b"home /a\tb\n",
-            b"home /a\rb\n",
-            b"home /\xff\n",
+            &b"home \nuid 1\n"[..],
+            b"home rel\nuid 1\n",
+            b"home /a\n",
+            b"home /a\nuid 1",
+            b"home /a\nuid \n",
+            b"home /a\nuid -1\n",
+            b"home /a\nuid 1 \n",
+            b"home /a\n\nuid 1\n",
+            b"home /a\nb\nuid 1\n",
+            b"/a\nuid 1\n",
+            b"home /a'b\nuid 1\n",
+            b"home /a\\b\nuid 1\n",
+            b"home /a!b\nuid 1\n",
+            b"home /a\tb\nuid 1\n",
+            b"home /a\rb\nuid 1\n",
+            b"home /\xff\nuid 1\n",
         ] {
             assert!(
                 matches!(parse_home(bad), Err(InstallError::Home(_))),
                 "{bad:?}"
             );
         }
+    }
+
+    /// `echo` do dash e do `sh` do macOS trocaria `\0102` por `B`, e o `$HOME`
+    /// com barra invertida passaria pelo filtro.
+    #[test]
+    fn home_com_barra_invertida_chega_literal_e_e_recusado() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("a\\0102c");
+        std::fs::create_dir(&home).unwrap();
+        let script = root.path().join("fake-ssh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor a; do last=$a; done\nHOME='{}' exec /bin/sh -c \"$last\"\n",
+                home.display()
+            ),
+        )
+        .unwrap();
+        chmod(&script, 0o755);
+        let raw = run_in(
+            &move || Command::new(&script),
+            "h",
+            &sh_command(HOME_SCRIPT, "tyba-home", &[]),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let text = String::from_utf8(raw.clone()).unwrap();
+        assert!(text.contains("a\\0102c"), "{text:?}");
+        assert!(matches!(parse_home(&raw), Err(InstallError::Home(_))));
     }
 
     #[test]
