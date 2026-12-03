@@ -229,8 +229,9 @@ fn transient(e: &HelloListError) -> bool {
         e,
         HelloListError::Locate(
             LocateError::Session(_) | LocateError::Failed { .. } | LocateError::Timeout
-        ) | HelloListError::Ensure(LocateError::Session(_) | LocateError::Timeout)
-            | HelloListError::Forward(_)
+        ) | HelloListError::Ensure(
+            LocateError::Session(_) | LocateError::Failed { .. } | LocateError::Timeout
+        ) | HelloListError::Forward(_)
     )
 }
 
@@ -467,15 +468,6 @@ pub fn quiet_installed(
     host_id: &str,
 ) -> Result<HostDaemon, AppError> {
     save(store, &webview(app), host_id, |h| h.quiet_installed = true)
-}
-
-/// O destino de um registro mudou de servidor: o consentimento era dado
-/// àquele servidor, não ao id.
-pub fn destination_changed(old: &crate::ssh::Host, new: &crate::ssh::Host) -> bool {
-    old.hostname != new.hostname
-        || old.username != new.username
-        || old.port != new.port
-        || old.proxy_jump != new.proxy_jump
 }
 
 pub(crate) fn forget_with(
@@ -928,7 +920,14 @@ mod tests {
     fn conferir_com_erro_de_caminho_nao_sobrescreve() {
         let store = Store::open_in_memory().unwrap();
         record(&store, &|_, _, _| {}, "h-tr", Daemon::NoHashTool).unwrap();
-        let transients: [fn() -> Result<HelloList, HelloListError>; 3] = [
+        let transients: [fn() -> Result<HelloList, HelloListError>; 4] = [
+            // O `ssh` caiu entre o `locate` e o `ensure` (re-gate do #512).
+            || {
+                Err(HelloListError::Ensure(LocateError::Failed {
+                    code: Some(255),
+                    detail: "Connection reset".into(),
+                }))
+            },
             || {
                 Err(HelloListError::Locate(LocateError::Session(AppError::new(
                     "ssh.session_required",
@@ -1046,25 +1045,28 @@ mod tests {
             f(&mut h);
             h
         };
-        assert!(!destination_changed(&base, &base));
-        assert!(!destination_changed(
+        assert!(!crate::destination_changed(&base, &base));
+        assert!(!crate::destination_changed(
             &base,
             &with(&|h| h.alias = "b".into())
         ));
-        assert!(!destination_changed(
+        assert!(!crate::destination_changed(
             &base,
             &with(&|h| h.notes = Some("n".into()))
         ));
-        assert!(destination_changed(
+        assert!(crate::destination_changed(
             &base,
             &with(&|h| h.hostname = "outro.exemplo".into())
         ));
-        assert!(destination_changed(
+        assert!(crate::destination_changed(
             &base,
             &with(&|h| h.username = Some("u".into()))
         ));
-        assert!(destination_changed(&base, &with(&|h| h.port = Some(2222))));
-        assert!(destination_changed(
+        assert!(crate::destination_changed(
+            &base,
+            &with(&|h| h.port = Some(2222))
+        ));
+        assert!(crate::destination_changed(
             &base,
             &with(&|h| h.proxy_jump = Some("j".into()))
         ));

@@ -2691,22 +2691,72 @@ fn update_host(
     // O canal em cache fala pelo Host de ANTES da edição: alias, autenticação e
     // a chave de integração podem ter mudado, e o shell detectado com eles.
     state.host_queries.forget_host(&host.id);
+    edit_host(
+        &state.store,
+        home.as_deref(),
+        host,
+        confirmed,
+        &|| notify_hosts_changed(&app),
+        &|id| forget_remote_daemon(&app, &state.store, id),
+    )
+}
+
+/// O consentimento do daemon remoto do host some (`remote::flow::forget`).
+fn forget_remote_daemon(
+    app: &AppHandle,
+    store: &Store,
+    host_id: &str,
+) -> Result<(), crate::error::AppError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let before = state
-        .store
+    return crate::remote::flow::forget(app, store, host_id);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (app, store, host_id);
+        Ok(())
+    }
+}
+
+/// Editar um Host. O consentimento do daemon remoto era dado àquele
+/// servidor, não ao id: com o destino mudado (hostname, usuário, porta,
+/// proxy_jump), ele é esquecido ANTES de gravar, e uma escrita que falha
+/// no meio (banco ou `~/.ssh/config.d`) não deixa "Sempre" valendo para o
+/// destino novo.
+fn edit_host(
+    store: &Store,
+    home: Option<&std::path::Path>,
+    host: crate::ssh::Host,
+    confirmed: Option<bool>,
+    written: &dyn Fn(),
+    forget_daemon: &dyn Fn(&str) -> Result<(), crate::error::AppError>,
+) -> Result<crate::ssh::Host, crate::error::AppError> {
+    let before = store
         .load_hosts()
         .map_err(store_err)?
         .into_iter()
         .find(|h| h.id == host.id);
-    let saved = save_host(&state.store, home.as_deref(), host, confirmed, &|| {
-        notify_hosts_changed(&app)
-    })?;
-    // O consentimento do daemon era dado àquele servidor, não ao id.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if before.is_some_and(|b| crate::remote::flow::destination_changed(&b, &saved)) {
-        crate::remote::flow::forget(&app, &state.store, &saved.id)?;
+    if before.is_some_and(|b| destination_changed(&b, &host)) {
+        forget_daemon(&host.id)?;
     }
-    Ok(saved)
+    save_host(store, home, host, confirmed, written)
+}
+
+/// O mesmo servidor? hostname, usuário, porta e salto.
+fn destination_changed(old: &crate::ssh::Host, new: &crate::ssh::Host) -> bool {
+    old.hostname != new.hostname
+        || old.username != new.username
+        || old.port != new.port
+        || old.proxy_jump != new.proxy_jump
+}
+
+/// Apagar um Host: o consentimento do daemon some primeiro, para uma falha
+/// dele não deixar o host fora do banco mas ainda no `tyba.conf`.
+fn remove_host_and_daemon(
+    store: &Store,
+    id: &str,
+    forget_daemon: &dyn Fn(&str) -> Result<(), crate::error::AppError>,
+) -> Result<(), crate::error::AppError> {
+    forget_daemon(id)?;
+    store.remove_host(id).map_err(store_err)
 }
 
 fn save_new_host(
@@ -2914,10 +2964,10 @@ fn delete_host(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), crate::error::AppError> {
-    state.store.remove_host(&id).map_err(store_err)?;
+    remove_host_and_daemon(&state.store, &id, &|id| {
+        forget_remote_daemon(&app, &state.store, id)
+    })?;
     state.host_queries.forget_host(&id);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    crate::remote::flow::forget(&app, &state.store, &id)?;
     notify_hosts_changed(&app);
     rematerialize_hosts(&state)?;
     Ok(())
@@ -13496,6 +13546,66 @@ mod tests {
         assert_eq!(err.code, "ssh.config_invalid");
         assert_eq!(store.load_hosts().unwrap()[0].port, None);
         assert_eq!(std::fs::read_to_string(&conf).unwrap(), before);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn forget_daemon_in(store: &Store) -> impl Fn(&str) -> Result<(), crate::error::AppError> + '_ {
+        move |id| crate::remote::flow::forget_with(store, &|_, _, _| {}, id)
+    }
+
+    /// Re-gate do #512 (1): destino mudado esquece o consentimento antes de
+    /// gravar, mesmo quando a gravação falha; outra edição não esquece.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn editar_destino_do_host_esquece_o_daemon_antes_de_gravar() {
+        use crate::remote::state::{self, Consent};
+        let store = Store::open_in_memory().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = save_new_host(&store, Some(home.path()), host_form("d"), None, &|| {}).unwrap();
+        let forget = forget_daemon_in(&store);
+        let always = || state::update(&store, &host.id, |h| h.consent = Consent::Always).unwrap();
+        let kept = || state::load(&store).contains_key(&host.id);
+
+        always();
+        let mut notes = host.clone();
+        notes.notes = Some("só nota".into());
+        edit_host(&store, Some(home.path()), notes, None, &|| {}, &forget).unwrap();
+        assert!(kept(), "nota não muda o servidor");
+
+        // Destino novo com porta inválida: a gravação falha, e "Sempre" já
+        // não vale.
+        let mut moved = host.clone();
+        moved.hostname = "outro.exemplo".into();
+        moved.port = Some(0);
+        let err = edit_host(&store, Some(home.path()), moved, None, &|| {}, &forget).unwrap_err();
+        assert_eq!(err.code, "ssh.config_invalid");
+        assert!(!kept());
+
+        always();
+        let mut user = host.clone();
+        user.username = Some("outro".into());
+        edit_host(&store, Some(home.path()), user, None, &|| {}, &forget).unwrap();
+        assert!(!kept());
+    }
+
+    /// Re-gate do #512 (3): apagar esquece o daemon antes de tirar o host
+    /// do banco; se esquecer falha, o host fica.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn apagar_host_esquece_o_daemon_antes() {
+        use crate::remote::state::{self, Consent};
+        let store = Store::open_in_memory().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = save_new_host(&store, Some(home.path()), host_form("x"), None, &|| {}).unwrap();
+        state::update(&store, &host.id, |h| h.consent = Consent::Always).unwrap();
+
+        let failing = |_: &str| Err(crate::error::AppError::new("remote.state_failed"));
+        assert!(remove_host_and_daemon(&store, &host.id, &failing).is_err());
+        assert_eq!(store.load_hosts().unwrap().len(), 1, "o host fica");
+
+        remove_host_and_daemon(&store, &host.id, &forget_daemon_in(&store)).unwrap();
+        assert!(store.load_hosts().unwrap().is_empty());
+        assert!(!state::load(&store).contains_key(&host.id));
     }
 
     #[test]
