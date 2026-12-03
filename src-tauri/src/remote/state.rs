@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::hello_list::{HelloList, HelloListError, RemoteSession};
+use super::hello_list::{HelloList, HelloListError, RemoteSession, Via};
 use super::locate::{Component, Located, UnsafeReason};
 use crate::session::store::Store;
 
@@ -64,8 +64,8 @@ pub enum Link {
     /// Socket Unix encaminhado pelo `ssh`.
     Forwarded,
     /// O servidor recusa encaminhar socket Unix (`AllowStreamLocalForwarding
-    /// no`). A ponte por stdio (#511) ainda não entra aqui.
-    Refused,
+    /// no`), e o TYBA fala pela ponte por stdio (escolha 9: a linha azul).
+    Bridged,
 }
 
 /// O estado do daemon no host, como a última conferência viu. Texto que veio
@@ -184,24 +184,23 @@ impl Daemon {
         match result {
             Ok(HelloList::NotReady { located }) => Self::from_located(located),
             Ok(HelloList::Listed {
-                socket, sessions, ..
+                socket,
+                via,
+                sessions,
+                ..
             }) => Self::Installed {
                 version: tyba_ptyd::VERSION.to_string(),
                 path: format!("~/{}", path()),
                 socket_dir: socket_dir(socket).map(|d| redacted(&d)),
                 linger: Some(!without_linger(socket)),
-                link: Some(Link::Forwarded),
+                link: Some(match via {
+                    Via::Forward => Link::Forwarded,
+                    Via::Bridge => Link::Bridged,
+                }),
                 sessions: Some(sessions.clone()),
             },
-            // Só se chega ao túnel com o `locate` em `Ready`.
-            Err(HelloListError::StreamLocalRefused) => Self::Installed {
-                version: tyba_ptyd::VERSION.to_string(),
-                path: format!("~/{}", path()),
-                socket_dir: None,
-                linger: None,
-                link: Some(Link::Refused),
-                sessions: None,
-            },
+            // Túnel e ponte recusados (`StreamLocalRefused`) = nenhuma
+            // conversa com o daemon: falha, nunca "instalado".
             Err(e) => Self::Failed {
                 detail: redacted(&e.to_string()),
             },
@@ -301,6 +300,7 @@ mod tests {
             v: 6,
             app: tyba_ptyd::VERSION.into(),
             socket: "/tmp/tyba-channel-1000/d.sock".into(),
+            via: Via::Forward,
             sessions: vec![],
         }));
         match got {
@@ -325,17 +325,41 @@ mod tests {
         }
     }
 
+    /// Encaixe com o #511: a conversa que passou pela ponte fica marcada
+    /// (a linha azul da escolha 9).
     #[test]
-    fn recusa_do_tunel_e_instalado_sem_sessoes() {
-        let got = Daemon::from_hello(&Err(HelloListError::StreamLocalRefused));
+    fn conferencia_pela_ponte_marca_a_ligacao() {
+        let got = Daemon::from_hello(&Ok(HelloList::Listed {
+            v: 6,
+            app: tyba_ptyd::VERSION.into(),
+            socket: "/tmp/tyba-channel-1000/d.sock".into(),
+            via: Via::Bridge,
+            sessions: vec![],
+        }));
         assert!(matches!(
             got,
             Daemon::Installed {
-                link: Some(Link::Refused),
-                sessions: None,
+                link: Some(Link::Bridged),
                 ..
             }
         ));
+    }
+
+    /// Encaixe com o #511: túnel e ponte recusados = sem conversa, e o texto
+    /// do host chega redigido.
+    #[test]
+    fn tunel_e_ponte_recusados_nao_e_instalado() {
+        let secret = format!("sk-{}", "c".repeat(40));
+        let got = Daemon::from_hello(&Err(HelloListError::StreamLocalRefused {
+            bridge: format!("recusado {secret}"),
+        }));
+        match got {
+            Daemon::Failed { detail } => {
+                assert!(detail.contains("AllowStreamLocalForwarding"), "{detail}");
+                assert!(!detail.contains(&secret), "{detail}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -433,6 +457,7 @@ mod tests {
             v: 6,
             app: tyba_ptyd::VERSION.into(),
             socket: format!("/run/user/{secret}/tyba/d.sock"),
+            via: Via::Forward,
             sessions: vec![],
         }));
         match got {

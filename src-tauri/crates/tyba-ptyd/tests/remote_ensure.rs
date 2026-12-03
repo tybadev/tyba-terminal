@@ -270,3 +270,138 @@ fn unknown_arguments_print_usage() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// `_remote bridge --socket <s>` com stdin/stdout em pipe, como o `ssh`
+/// deixa o exec.
+fn bridge_cli(socket: &Path) -> std::process::Child {
+    Command::new(exe())
+        .args(["_remote", "bridge", "--socket"])
+        .arg(socket)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// A ponte que saiu com erro: código, stdout vazio e o motivo.
+fn bridge_refused(socket: &Path) -> (Option<i32>, String) {
+    let out = bridge_cli(socket).wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A ponte até um daemon de verdade: `hello` e `list` pelo stdin/stdout, e
+/// o fim do stdin encerra a ponte com código 0.
+#[test]
+fn bridge_talks_to_a_real_daemon_over_stdio() {
+    use tyba_ptyd::protocol::{read_frame, write_frame, Frame, Reply, Request};
+
+    let mut sandbox = Sandbox::new();
+    let socket = sandbox.socket();
+    let ensured = sandbox.ensure_lib(&socket, None).expect("o daemon sobe");
+
+    let mut child = bridge_cli(&socket);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    write_frame(
+        &mut stdin,
+        &Frame::new(Request::Hello {
+            v: PROTOCOL_VERSION,
+        }),
+    )
+    .unwrap();
+    match read_frame::<Reply>(&mut stdout).unwrap().unwrap().header {
+        Reply::HelloOk { v, pid } => {
+            assert_eq!(v, PROTOCOL_VERSION);
+            assert_eq!(pid, ensured.pid);
+        }
+        other => panic!("{other:?}"),
+    }
+    write_frame(&mut stdin, &Frame::new(Request::List { seq: 7 })).unwrap();
+    match read_frame::<Reply>(&mut stdout).unwrap().unwrap().header {
+        Reply::Ptys { seq: 7, ptys } => assert!(ptys.is_empty()),
+        other => panic!("{other:?}"),
+    }
+
+    drop(stdin);
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a ponte não saiu com o fim do stdin"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status}");
+}
+
+/// Symlink no lugar do socket, apontando para um daemon vivo do mesmo
+/// usuário: a ponte recusa sem conectar.
+#[test]
+fn bridge_refuses_a_symlink_to_a_live_daemon() {
+    let mut live = Sandbox::new();
+    let target = live.socket();
+    live.ensure_lib(&target, None).expect("o daemon sobe");
+
+    let trap = Sandbox::new();
+    let socket = trap.socket();
+    std::os::unix::fs::symlink(&target, &socket).unwrap();
+    let (code, stderr) = bridge_refused(&socket);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("não é um socket"), "{stderr}");
+}
+
+/// Pasta aberta (0755): recusada, e nunca apertada.
+#[test]
+fn bridge_refuses_a_dir_open_to_others_without_chmod() {
+    let mut sandbox = Sandbox::new();
+    let socket = sandbox.socket();
+    sandbox.ensure_lib(&socket, None).expect("o daemon sobe");
+    std::fs::set_permissions(&sandbox.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (code, stderr) = bridge_refused(&socket);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("acessível a outros usuários"), "{stderr}");
+    let mode = std::fs::metadata(&sandbox.dir)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755);
+}
+
+/// `/` é do root: pasta de outro dono é recusada antes de conectar.
+#[test]
+fn bridge_refuses_a_dir_owned_by_someone_else() {
+    if unsafe { libc::getuid() } == 0 {
+        return;
+    }
+    let (code, stderr) = bridge_refused(Path::new("/tyba-ptyd-teste.sock"));
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("pertence a outro usuário"), "{stderr}");
+}
+
+#[test]
+fn bridge_refuses_relative_missing_and_no_socket_flag() {
+    let (code, stderr) = bridge_refused(Path::new("rel/daemon.sock"));
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("absoluto"), "{stderr}");
+
+    let sandbox = Sandbox::new();
+    let (code, stderr) = bridge_refused(&sandbox.socket());
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("não existe"), "{stderr}");
+
+    let out = Command::new(exe())
+        .args(["_remote", "bridge"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}

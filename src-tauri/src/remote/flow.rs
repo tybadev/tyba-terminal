@@ -383,7 +383,7 @@ pub(crate) fn remove_with(
     confirmed: &[Uuid],
 ) -> Result<HostDaemon, AppError> {
     let _busy = Busy::take(host_id)?;
-    let (v, app, socket, sessions) = match host.kill_all(confirmed) {
+    let (v, app, socket, via, sessions) = match host.kill_all(confirmed) {
         Ok(Reached::Talked {
             out: Killed::Done(_),
             ..
@@ -397,8 +397,9 @@ pub(crate) fn remove_with(
             v,
             app,
             socket,
+            via,
             out: Killed::Changed(sessions),
-        }) => (v, app, socket, sessions),
+        }) => (v, app, socket, via, sessions),
         // Nada desta versão lá: só o estado volta ao começo.
         Ok(Reached::NotReady(Located::Missing { .. })) => return reset(store, notify, host_id),
         // Sem falar com um daemon conferido, nada é apagado.
@@ -420,6 +421,7 @@ pub(crate) fn remove_with(
             v,
             app,
             socket,
+            via,
             sessions,
         })),
     )?;
@@ -805,6 +807,7 @@ mod tests {
                     v: 6,
                     app: tyba_ptyd::VERSION.into(),
                     socket: "/tmp/tyba-channel-1000/d.sock".into(),
+                    via: hello_list::Via::Forward,
                     out: Killed::Changed(vec![session(ID_A), session(ID_B)]),
                 })
             }),
@@ -837,6 +840,7 @@ mod tests {
                     v: 6,
                     app: tyba_ptyd::VERSION.into(),
                     socket: "/tmp/tyba-channel-1000/d.sock".into(),
+                    via: hello_list::Via::Forward,
                     out: Killed::Done(1),
                 })
             }),
