@@ -54,6 +54,126 @@ const OUTPUT_CHUNKS: usize = 64;
 /// quem pede pode estar segurando o lock do pool.
 const REOPEN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Os tetos de uma conversa com o daemon. O local responde na hora; o
+/// remoto passa pelo SSH (master, Wi-Fi, ponte que sobe um `ssh` exec por
+/// conexão) e tem os dele, na ordem do `TALK_DEADLINE` do R1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Deadlines {
+    hello: Duration,
+    reply: Duration,
+    query: Duration,
+    write: Duration,
+    reopen: Duration,
+}
+
+const LOCAL_DEADLINES: Deadlines = Deadlines {
+    hello: HELLO_TIMEOUT,
+    reply: REPLY_TIMEOUT,
+    query: QUERY_TIMEOUT,
+    write: WRITE_TIMEOUT,
+    reopen: REOPEN_TIMEOUT,
+};
+
+/// A consulta (`line_echo`) roda sob o lock do pool: no remoto tem mais
+/// folga que no local, mas não os 20 s das outras — o pool inteiro
+/// esperaria por ela.
+const REMOTE_DEADLINES: Deadlines = Deadlines {
+    hello: Duration::from_secs(20),
+    reply: Duration::from_secs(20),
+    query: Duration::from_secs(5),
+    write: Duration::from_secs(20),
+    reopen: Duration::from_secs(20),
+};
+
+/// O que segura uma conexão aberta por um conector remoto (o `ssh` da
+/// ponte): vive enquanto a conexão for usada e, ao sair, derruba o que
+/// subiu para ela.
+pub type Keep = Arc<dyn Send + Sync>;
+
+/// Abre uma conexão com um daemon remoto que não é um caminho local: a
+/// ponte por stdio (`remote::bridge`). Cada chamada é uma conexão nova (a
+/// de controle, a de cada PTY e a da reabertura).
+pub trait Dial: Send + Sync {
+    fn dial(&self) -> Result<(UnixStream, Keep), String>;
+}
+
+/// Por onde o cliente abre cada conexão com o daemon (R2, bloco 1).
+///
+/// - `Local`: o daemon desta máquina. Só ele é subido pelo app
+///   ([`connect_or_start`], `setsid`), e só o pid dele é real aqui.
+/// - `Forwarded`: o socket local de um `-O forward` (`ssh::stream_forward`)
+///   até o daemon de um host SSH.
+/// - `Bridge`: a ponte por stdio até o daemon de um host SSH.
+///
+/// Os dois remotos nunca sobem nada local: quem põe o daemon de lá de pé é o
+/// `_remote ensure`, antes do conector existir. Os pids que vêm deles são de
+/// outra máquina e não saem do cliente (ver [`DaemonClient::is_remote`]).
+#[derive(Clone)]
+pub enum Connector {
+    Local(PathBuf),
+    Forwarded(PathBuf),
+    Bridge(Arc<dyn Dial>),
+}
+
+impl Connector {
+    fn is_remote(&self) -> bool {
+        !matches!(self, Connector::Local(_))
+    }
+
+    fn deadlines(&self) -> Deadlines {
+        if self.is_remote() {
+            REMOTE_DEADLINES
+        } else {
+            LOCAL_DEADLINES
+        }
+    }
+
+    /// Texto que veio do daemon (erro, resposta fora do esperado): no
+    /// remoto é do host, e sai daqui redigido.
+    fn told(&self, text: String) -> String {
+        if self.is_remote() {
+            crate::session::redact::redact(&text).into_owned()
+        } else {
+            text
+        }
+    }
+
+    /// "`what` <resposta>". No remoto, sem a resposta: o `Debug` dela pode
+    /// trazer pid ou `meta` do host (`HelloOk`, `Spawned`, `Ptys`).
+    fn unexpected(&self, what: &str, reply: &impl std::fmt::Debug) -> String {
+        if self.is_remote() {
+            what.trim_end_matches(':').to_string()
+        } else {
+            format!("{what} {reply:?}")
+        }
+    }
+
+    /// Uma conexão nova. `limit`: teto do `connect` (a reabertura); sem ele,
+    /// o `connect` de sempre.
+    fn dial(&self, limit: Option<Duration>) -> Result<(UnixStream, Option<Keep>), String> {
+        match self {
+            Connector::Local(socket) | Connector::Forwarded(socket) => match limit {
+                Some(limit) => super::previous::connect_within(socket, limit),
+                None => UnixStream::connect(socket).map_err(|e| e.to_string()),
+            }
+            .map(|stream| (stream, None)),
+            Connector::Bridge(bridge) => bridge.dial().map(|(stream, keep)| (stream, Some(keep))),
+        }
+    }
+}
+
+/// Um processo no daemon remoto ([`DaemonClient::spawn_remote`]): tudo
+/// explícito, montado para o servidor. Nada do `CommandBuilder` local (env,
+/// pasta, token do pane) passa por aqui.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteSpawn {
+    pub argv: Vec<String>,
+    /// O env INTEIRO do processo lá (o do daemon nunca vaza para ele).
+    pub env: Vec<(String, String)>,
+    /// Pasta no servidor; `None`, a do daemon.
+    pub cwd: Option<String>,
+}
+
 /// O par que o `PtyPool` recebe, igual ao do spawn enjaulado.
 pub type PtyPair = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
 
@@ -126,13 +246,17 @@ struct State {
 }
 
 pub struct DaemonClient {
-    socket: PathBuf,
+    connector: Connector,
     out: Arc<Mutex<UnixStream>>,
+    /// O que segura a conexão de controle de agora (a ponte); trocado na
+    /// reabertura.
+    control_keep: Mutex<Option<Keep>>,
     state: Arc<Mutex<State>>,
     next_seq: AtomicU64,
     spawn_timeout: Duration,
-    /// Pid do daemon, do `hello`.
-    pub daemon_pid: u32,
+    /// Pid do daemon, do `hello`. No remoto é de outra máquina: só serve
+    /// para a reabertura saber se o daemon é o mesmo, e nunca sai daqui.
+    daemon_pid: u32,
     /// Uma reabertura da conexão de controle de cada vez ([`DaemonClient::reopen`]).
     reopening: Mutex<()>,
     /// Este cliente, para matar os órfãos fora de quem pediu a reabertura.
@@ -141,8 +265,11 @@ pub struct DaemonClient {
 
 impl std::fmt::Debug for DaemonClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // O pid remoto nunca vai para log.
+        let pid = (!self.is_remote()).then_some(self.daemon_pid);
         f.debug_struct("DaemonClient")
-            .field("daemon_pid", &self.daemon_pid)
+            .field("daemon_pid", &pid)
+            .field("remote", &self.is_remote())
             .finish()
     }
 }
@@ -191,28 +318,87 @@ fn close(state: &Mutex<State>) {
 /// Começo do erro de um daemon vivo que fala outra versão do protocolo.
 const OTHER_VERSION: &str = "o daemon que está servindo é de outra versão";
 
-/// Conecta e faz o `hello`. Só fala com um daemon do MESMO usuário (peer
-/// cred do kernel), como o daemon só aceita o mesmo usuário.
-fn open(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>, u32), String> {
-    handshake(UnixStream::connect(socket).map_err(|e| e.to_string())?)
+/// Por que a conexão com o daemon não abriu.
+#[derive(Debug)]
+pub enum OpenError {
+    /// O outro lado fechou antes do `hello` (EOF, reset). No socket
+    /// encaminhado é assim que aparece o servidor que recusa o `-O forward`
+    /// (gate do #505), ou o daemon remoto que saiu por ociosidade: quem liga
+    /// o remoto refaz o `ensure` ou troca para a ponte.
+    Closed(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::Closed(why) | OpenError::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<OpenError> for String {
+    fn from(e: OpenError) -> String {
+        e.to_string()
+    }
+}
+
+/// Erro de E/S no `hello`: o lado de lá fechado é [`OpenError::Closed`].
+/// No macOS, `setsockopt` num socket cujo outro lado já fechou dá `EINVAL`
+/// (como no `remote::hello_list`).
+fn io_failure(e: std::io::Error) -> OpenError {
+    use std::io::ErrorKind::*;
+    let closed = matches!(
+        e.kind(),
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
+    ) || e.raw_os_error() == Some(libc::EINVAL);
+    if closed {
+        OpenError::Closed(e.to_string())
+    } else {
+        OpenError::Failed(e.to_string())
+    }
+}
+
+/// Uma conexão com `hello` feito: escrita, leitura, pid do `hello` e o que a
+/// segura.
+type Opened = (UnixStream, BufReader<UnixStream>, u32, Option<Keep>);
+
+/// Conecta pelo conector e faz o `hello`. Só fala com um daemon do MESMO
+/// usuário (peer cred do kernel), como o daemon só aceita o mesmo usuário.
+/// No socket encaminhado o peer é o `ssh` local; na ponte, este processo.
+fn open(connector: &Connector, limit: Option<Duration>) -> Result<Opened, OpenError> {
+    let (stream, keep) = connector
+        .dial(limit)
+        .map_err(|e| OpenError::Failed(connector.told(e)))?;
+    let (out, input, pid) = handshake(connector, stream).map_err(|e| match e {
+        OpenError::Closed(why) => OpenError::Closed(connector.told(why)),
+        OpenError::Failed(why) => OpenError::Failed(connector.told(why)),
+    })?;
+    Ok((out, input, pid, keep))
 }
 
 /// O `hello` numa conexão já aberta (ver [`open`]).
-fn handshake(stream: UnixStream) -> Result<(UnixStream, BufReader<UnixStream>, u32), String> {
+fn handshake(
+    connector: &Connector,
+    stream: UnixStream,
+) -> Result<(UnixStream, BufReader<UnixStream>, u32), OpenError> {
+    let deadlines = connector.deadlines();
     let own_uid = unsafe { libc::getuid() };
     let trusted = crate::hook_ipc::peercred::peer_cred(&stream)
         .is_some_and(|cred| crate::hook_ipc::peercred::is_trusted_peer(&cred, own_uid));
     if !trusted {
-        return Err("o socket do daemon não é deste usuário".into());
+        return Err(OpenError::Failed(
+            "o socket do daemon não é deste usuário".into(),
+        ));
     }
     stream
-        .set_write_timeout(Some(WRITE_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    let mut input = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+        .set_write_timeout(Some(deadlines.write))
+        .map_err(io_failure)?;
+    let mut input = BufReader::new(stream.try_clone().map_err(io_failure)?);
     input
         .get_ref()
-        .set_read_timeout(Some(HELLO_TIMEOUT))
-        .map_err(|e| e.to_string())?;
+        .set_read_timeout(Some(deadlines.hello))
+        .map_err(io_failure)?;
     let mut out = stream;
     write_frame(
         &mut out,
@@ -220,8 +406,8 @@ fn handshake(stream: UnixStream) -> Result<(UnixStream, BufReader<UnixStream>, u
             v: PROTOCOL_VERSION,
         }),
     )
-    .map_err(|e| e.to_string())?;
-    let daemon_pid = match read_frame::<Reply>(&mut input).map_err(|e| e.to_string())? {
+    .map_err(io_failure)?;
+    let daemon_pid = match read_frame::<Reply>(&mut input).map_err(io_failure)? {
         Some(Frame {
             header: Reply::HelloOk { v, pid },
             ..
@@ -230,17 +416,19 @@ fn handshake(stream: UnixStream) -> Result<(UnixStream, BufReader<UnixStream>, u
         Some(Frame {
             header: Reply::Error { message, .. },
             ..
-        }) => return Err(format!("{OTHER_VERSION}: {message}")),
+        }) => return Err(OpenError::Failed(format!("{OTHER_VERSION}: {message}"))),
         Some(Frame {
             header: Reply::HelloOk { v, .. },
             ..
-        }) => return Err(format!("{OTHER_VERSION}: v{v}")),
-        other => return Err(format!("hello sem resposta válida: {other:?}")),
+        }) => return Err(OpenError::Failed(format!("{OTHER_VERSION}: v{v}"))),
+        None => return Err(OpenError::Closed("hello sem resposta válida: None".into())),
+        Some(other) => {
+            return Err(OpenError::Failed(
+                connector.unexpected("hello sem resposta válida:", &Some(other)),
+            ))
+        }
     };
-    input
-        .get_ref()
-        .set_read_timeout(None)
-        .map_err(|e| e.to_string())?;
+    input.get_ref().set_read_timeout(None).map_err(io_failure)?;
     Ok((out, input, daemon_pid))
 }
 
@@ -288,6 +476,8 @@ struct Attachment {
     /// O corte do ⌘Q: ver [`DaemonMaster::cut`].
     cut: Arc<AtomicBool>,
     wake: Weak<SyncSender<Vec<u8>>>,
+    /// O que segura esta conexão (a ponte): com o master e com a thread.
+    keep: Option<Keep>,
 }
 
 /// A conexão de dados de um PTY: `attach` (o anel volta na resposta e entra
@@ -295,37 +485,34 @@ struct Attachment {
 /// espera vaga na fila do leitor; o `Exit` (ou a queda da conexão) solta a
 /// fila, que é o EOF. O `Ok` do `Detach` também solta a fila, mas sem dar o
 /// processo por encerrado: ele segue vivo no daemon.
-fn attach(socket: &Path, id: Uuid) -> Result<Attachment, String> {
-    let (mut out, mut input, _) = open(socket)?;
-    write_frame(&mut out, &Frame::new(Request::Attach { seq: 1, id }))
-        .map_err(|e| e.to_string())?;
+fn attach(connector: &Connector, id: Uuid) -> Result<Attachment, String> {
+    let (mut out, mut input, _, keep) = open(connector, None)?;
+    // A decodificação lê bytes do host: o erro dela também é redigido.
+    let failed = |e: std::io::Error| connector.told(e.to_string());
+    write_frame(&mut out, &Frame::new(Request::Attach { seq: 1, id })).map_err(failed)?;
     input
         .get_ref()
-        .set_read_timeout(Some(REPLY_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    let (ring, exited, seen, lost, start) =
-        match read_frame::<Reply>(&mut input).map_err(|e| e.to_string())? {
-            Some(Frame {
-                header:
-                    Reply::Attached {
-                        exited,
-                        seen,
-                        lost,
-                        start,
-                        ..
-                    },
-                body,
-            }) => (body, exited, seen, lost, start),
-            Some(Frame {
-                header: Reply::Error { message, .. },
-                ..
-            }) => return Err(message),
-            other => return Err(format!("attach sem resposta válida: {other:?}")),
-        };
-    input
-        .get_ref()
-        .set_read_timeout(None)
-        .map_err(|e| e.to_string())?;
+        .set_read_timeout(Some(connector.deadlines().reply))
+        .map_err(failed)?;
+    let (ring, exited, seen, lost, start) = match read_frame::<Reply>(&mut input).map_err(failed)? {
+        Some(Frame {
+            header:
+                Reply::Attached {
+                    exited,
+                    seen,
+                    lost,
+                    start,
+                    ..
+                },
+            body,
+        }) => (body, exited, seen, lost, start),
+        Some(Frame {
+            header: Reply::Error { message, .. },
+            ..
+        }) => return Err(connector.told(message)),
+        other => return Err(connector.unexpected("attach sem resposta válida:", &other)),
+    };
+    input.get_ref().set_read_timeout(None).map_err(failed)?;
 
     let (data, output) = std::sync::mpsc::sync_channel(OUTPUT_CHUNKS);
     // A única ponta forte é da thread abaixo: a fila fecha (EOF) com ela.
@@ -349,6 +536,7 @@ fn attach(socket: &Path, id: Uuid) -> Result<Attachment, String> {
         start,
         cut: Arc::clone(&cut),
         wake: Arc::downgrade(&data),
+        keep: keep.clone(),
     };
     // Já tinha saído: o daemon não liga ninguém, e não vem `Exit`.
     if let Some(code) = exited {
@@ -359,6 +547,7 @@ fn attach(socket: &Path, id: Uuid) -> Result<Attachment, String> {
         .name(format!("tyba-daemon-pty-{id}"))
         .spawn(move || {
             let _out = out;
+            let _keep = keep;
             while let Ok(Some(frame)) = read_frame::<Reply>(&mut input) {
                 match frame.header {
                     // Depois do corte, o que chega não é do app: volta como
@@ -398,6 +587,7 @@ pub struct Reattached {
 }
 
 impl DaemonClient {
+    /// O daemon local, no caminho `socket`.
     pub fn connect(socket: &Path) -> Result<Arc<DaemonClient>, String> {
         Self::connect_with(socket, SPAWN_TIMEOUT)
     }
@@ -407,13 +597,26 @@ impl DaemonClient {
         socket: &Path,
         spawn_timeout: Duration,
     ) -> Result<Arc<DaemonClient>, String> {
-        let (out, input, daemon_pid) = open(socket)?;
+        Self::connect_via(Connector::Local(socket.to_path_buf()), spawn_timeout)
+            .map_err(String::from)
+    }
+
+    /// O daemon atrás de `connector`. Nada sobe aqui: no local quem sobe é o
+    /// [`connect_or_start`]; no remoto, o `_remote ensure`, antes. O
+    /// [`OpenError::Closed`] deixa quem liga o remoto refazer o `ensure` ou
+    /// trocar o encaminhamento pela ponte.
+    pub fn connect_via(
+        connector: Connector,
+        spawn_timeout: Duration,
+    ) -> Result<Arc<DaemonClient>, OpenError> {
+        let (out, input, daemon_pid, keep) = open(&connector, None)?;
         let out = Arc::new(Mutex::new(out));
         let state: Arc<Mutex<State>> = Arc::default();
-        listen(input, Arc::clone(&state), Arc::clone(&out))?;
+        listen(input, Arc::clone(&state), Arc::clone(&out)).map_err(OpenError::Failed)?;
         Ok(Arc::new_cyclic(|me| DaemonClient {
-            socket: socket.to_path_buf(),
+            connector,
             out,
+            control_keep: Mutex::new(keep),
             state,
             next_seq: AtomicU64::new(1),
             spawn_timeout,
@@ -427,9 +630,27 @@ impl DaemonClient {
         self.state.lock().closed
     }
 
+    /// O daemon mora em outra máquina: os pids dele não valem aqui. O par
+    /// devolve `process_id() = None` e `process_group_leader() = None`, e
+    /// nada local (prober, cwd, pausa, kill) recebe pid dele.
+    pub fn is_remote(&self) -> bool {
+        self.connector.is_remote()
+    }
+
+    /// O pid que o daemon disse, só se ele é desta máquina.
+    fn local_pid(&self, pid: Option<u32>) -> Option<u32> {
+        if self.is_remote() {
+            None
+        } else {
+            pid
+        }
+    }
+
     /// A conexão de controle caiu com o daemon vivo (D6): sem ela nenhuma
     /// aba escreveria nem morreria, e cada PTY ficaria órfão lá. Abre outra
-    /// no MESMO daemon (o pid do `hello` confere), com teto, e manda matar
+    /// pelo mesmo conector no MESMO daemon (o pid do `hello` confere com o
+    /// `hello` anterior deste cliente — no remoto, o do mesmo host, e só
+    /// para isso), com teto, e manda matar
     /// numa thread à parte os `spawn` que ficaram sem resposta na velha —
     /// nada de rede com a trava da reabertura presa, nem esperando kill na
     /// thread de quem pediu (que pode segurar o lock do pool).
@@ -440,12 +661,13 @@ impl DaemonClient {
                 return Ok(());
             }
             // O `hello` tem o teto dele (`HELLO_TIMEOUT`).
-            let stream = super::previous::connect_within(&self.socket, REOPEN_TIMEOUT)?;
-            let (out, input, pid) = handshake(stream)?;
+            let (out, input, pid, keep) =
+                open(&self.connector, Some(self.connector.deadlines().reopen))?;
             if pid != self.daemon_pid {
                 return Err("outro daemon serve no socket agora".into());
             }
             *self.out.lock() = out;
+            *self.control_keep.lock() = keep;
             {
                 let mut state = self.state.lock();
                 state.closed = false;
@@ -479,7 +701,7 @@ impl DaemonClient {
             let killed = self.send(
                 |s| Request::Kill { seq: s, id },
                 Vec::new(),
-                REPLY_TIMEOUT,
+                self.connector.deadlines().reply,
                 None,
             );
             if killed.is_ok() {
@@ -575,11 +797,11 @@ impl DaemonClient {
             Ok(Frame {
                 header: Reply::Error { message, .. },
                 ..
-            }) => Err(Failure::Refused(message)),
+            }) => Err(Failure::Refused(self.connector.told(message))),
             Ok(Frame {
                 header: Reply::SpawnAborted { message, .. },
                 ..
-            }) => Err(Failure::Uncertain(message)),
+            }) => Err(Failure::Uncertain(self.connector.told(message))),
             Ok(frame) => Ok(frame.header),
             Err(why) => Err(Failure::Uncertain(why)),
         }
@@ -590,6 +812,10 @@ impl DaemonClient {
     /// o `cmd` chega aqui já montado — com a `Sandbox` aplicada pelo app. O
     /// token do pane, se houver, vai também como metadado (D5). `sweep` diz
     /// se o daemon varre a sessão POSIX inteira (sessão do Orbit).
+    ///
+    /// Só no daemon local: o `cmd` leva o env e a pasta desta máquina
+    /// (tokens, chaves, o env do shell do dono). O remoto sobe por
+    /// [`Self::spawn_remote`], e aqui é recusado.
     pub fn spawn(
         self: &Arc<Self>,
         id: Uuid,
@@ -597,6 +823,11 @@ impl DaemonClient {
         size: PtySize,
         sweep: Sweep,
     ) -> Result<PtyPair, Failure> {
+        if self.is_remote() {
+            return Err(Failure::Refused(
+                "o daemon remoto não recebe o comando montado para esta máquina".into(),
+            ));
+        }
         let argv = cmd
             .get_argv()
             .iter()
@@ -629,6 +860,43 @@ impl DaemonClient {
             .get_env(PANE_TOKEN_ENV)
             .and_then(|t| t.to_str())
             .map(|t| Opaque(t.to_string()));
+        self.spawn_request(id, argv, env, cwd, meta, size, sweep)
+    }
+
+    /// Sobe um processo no daemon REMOTO. Só vai o que está em `remote`:
+    /// nada do env, da pasta nem do token deste app (`meta` é sempre
+    /// `None`). Quem monta o env do servidor é o bloco 3 (decisão 9).
+    pub fn spawn_remote(
+        self: &Arc<Self>,
+        id: Uuid,
+        remote: RemoteSpawn,
+        size: PtySize,
+        sweep: Sweep,
+    ) -> Result<PtyPair, Failure> {
+        if !self.is_remote() {
+            return Err(Failure::Refused(
+                "spawn_remote é só para o daemon remoto".into(),
+            ));
+        }
+        if remote.argv.is_empty() {
+            return Err(Failure::Refused("spawn sem comando".into()));
+        }
+        let RemoteSpawn { argv, env, cwd } = remote;
+        self.spawn_request(id, argv, env, cwd, None, size, sweep)
+    }
+
+    /// O `Spawn` e o `attach` que liga a saída.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_request(
+        self: &Arc<Self>,
+        id: Uuid,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: Option<String>,
+        meta: Option<Opaque>,
+        size: PtySize,
+        sweep: Sweep,
+    ) -> Result<PtyPair, Failure> {
         let pid = match self.request(
             |seq| Request::Spawn {
                 seq,
@@ -648,14 +916,15 @@ impl DaemonClient {
             Reply::Spawned { pid, .. } => pid,
             other => {
                 let _ = self.kill(id);
-                return Err(Failure::Uncertain(format!(
-                    "spawn: resposta inesperada {other:?}"
-                )));
+                return Err(Failure::Uncertain(
+                    self.connector
+                        .unexpected("spawn: resposta inesperada", &other),
+                ));
             }
         };
 
         // Nasceu: daqui em diante, falhar é matar — e nunca subir de novo.
-        let attachment = attach(&self.socket, id).map_err(|e| {
+        let attachment = attach(&self.connector, id).map_err(|e| {
             let _ = self.kill(id);
             Failure::Uncertain(format!("attach: {e}"))
         })?;
@@ -663,6 +932,7 @@ impl DaemonClient {
     }
 
     fn pair(self: &Arc<Self>, id: Uuid, pid: Option<u32>, size: PtySize, a: Attachment) -> PtyPair {
+        let pid = self.local_pid(pid);
         let master = DaemonMaster {
             client: Arc::clone(self),
             id,
@@ -673,6 +943,7 @@ impl DaemonClient {
             start: a.start,
             cut: a.cut,
             wake: a.wake,
+            _keep: a.keep,
         };
         let child = DaemonChild {
             client: Arc::clone(self),
@@ -683,11 +954,27 @@ impl DaemonClient {
         (Box::new(master), Box::new(child))
     }
 
-    /// Os PTYs que o daemon segura agora.
+    /// Os PTYs que o daemon segura agora. No remoto, sem `pid` e sem `meta`
+    /// (são do host), como no par.
     pub fn list(&self) -> Result<Vec<PtyInfo>, String> {
-        match self.request(|seq| Request::List { seq }, Vec::new(), REPLY_TIMEOUT, None) {
-            Ok(Reply::Ptys { ptys, .. }) => Ok(ptys),
-            Ok(other) => Err(format!("list: resposta inesperada {other:?}")),
+        match self.request(
+            |seq| Request::List { seq },
+            Vec::new(),
+            self.connector.deadlines().reply,
+            None,
+        ) {
+            Ok(Reply::Ptys { mut ptys, .. }) => {
+                if self.is_remote() {
+                    for pty in &mut ptys {
+                        pty.pid = None;
+                        pty.meta = None;
+                    }
+                }
+                Ok(ptys)
+            }
+            Ok(other) => Err(self
+                .connector
+                .unexpected("list: resposta inesperada", &other)),
             Err(e) => Err(e.to_string()),
         }
     }
@@ -695,7 +982,7 @@ impl DaemonClient {
     /// Religa um PTY que seguiu vivo no daemon com o app fechado (D4): mesmo
     /// id, sem spawn. A saída começa pelo anel.
     pub fn reattach(self: &Arc<Self>, info: &PtyInfo) -> Result<Reattached, String> {
-        let attachment = attach(&self.socket, info.id)?;
+        let attachment = attach(&self.connector, info.id)?;
         let (ring, seen, lost) = (attachment.ring, attachment.seen, attachment.lost);
         let size = PtySize {
             rows: info.rows,
@@ -717,7 +1004,7 @@ impl DaemonClient {
         self.request(
             |seq| Request::Kill { seq, id },
             Vec::new(),
-            REPLY_TIMEOUT,
+            self.connector.deadlines().reply,
             None,
         )
         .map(|_| ())
@@ -730,7 +1017,7 @@ impl DaemonClient {
         match self.send(
             |seq| Request::Query { seq, id },
             Vec::new(),
-            QUERY_TIMEOUT,
+            self.connector.deadlines().query,
             None,
         ) {
             Ok(Reply::State {
@@ -755,6 +1042,8 @@ pub struct DaemonMaster {
     start: Option<u64>,
     cut: Arc<AtomicBool>,
     wake: Weak<SyncSender<Vec<u8>>>,
+    /// O que segura a conexão de dados (a ponte), com a thread dela.
+    _keep: Option<Keep>,
 }
 
 impl DaemonMaster {
@@ -808,7 +1097,7 @@ impl MasterPty for DaemonMaster {
                     rows: size.rows,
                 },
                 Vec::new(),
-                REPLY_TIMEOUT,
+                self.client.connector.deadlines().reply,
                 None,
             )
             .map_err(anyhow::Error::msg)?;
@@ -845,7 +1134,11 @@ impl MasterPty for DaemonMaster {
         }))
     }
 
+    /// No remoto, `None` sem perguntar: o grupo de lá não é desta máquina.
     fn process_group_leader(&self) -> Option<libc::pid_t> {
+        if self.client.is_remote() {
+            return None;
+        }
         let group = self.client.query(self.id)?.0?;
         libc::pid_t::try_from(group).ok()
     }
@@ -914,7 +1207,7 @@ impl Write for DaemonWriter {
             .request(
                 |seq| Request::Write { seq, id },
                 buf[..n].to_vec(),
-                REPLY_TIMEOUT,
+                self.client.connector.deadlines().reply,
                 None,
             )
             .map_err(std::io::Error::other)?;
@@ -926,8 +1219,9 @@ impl Write for DaemonWriter {
     }
 }
 
-/// O `Child` de um PTY do daemon. O pid é real (mesma máquina): serve ao
-/// prober, ao `leader_pid` e à pausa. Matar, porém, só pelo daemon.
+/// O `Child` de um PTY do daemon. No local o pid é real (mesma máquina):
+/// serve ao prober, ao `leader_pid` e à pausa. No remoto é sempre `None`.
+/// Matar, nos dois, só pelo daemon.
 pub struct DaemonChild {
     client: Arc<DaemonClient>,
     id: Uuid,
@@ -1008,8 +1302,9 @@ fn carries_non_utf8(
     })
 }
 
-/// Liga o app ao daemon: conecta no que já serve, ou sobe um (`setsid`, fora
-/// do grupo do app) e espera ele publicar o socket.
+/// Liga o app ao daemon LOCAL: conecta no que já serve, ou sobe um
+/// (`setsid`, fora do grupo do app) e espera ele publicar o socket. O
+/// remoto nunca passa por aqui ([`DaemonClient::connect_via`]).
 pub fn connect_or_start(socket: &Path) -> Result<Arc<DaemonClient>, String> {
     connect_or_start_with(socket, start_daemon)
 }
@@ -1336,6 +1631,328 @@ mod tests {
         assert_eq!(client.query(Uuid::new_v4()), None);
         assert!(client.is_closed(), "a consulta reabriu a conexão");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O que o daemon de mentira recebeu num `Spawn`: `meta`, env e pasta.
+    type SpawnSeen = (Option<String>, Vec<(String, String)>, Option<String>);
+
+    /// R2 bloco 1: um daemon de mentira por `socketpair`, como a ponte. Cada
+    /// `dial` é um par novo; a ponta de lá responde `hello` (pid de outra
+    /// máquina, depois de `hello_delay`), `spawn` (com pid), `attach`,
+    /// `query` (com grupo) e `list` (com pid e `meta` do host), e anota o
+    /// que cada `spawn` levou. O `Keep` de cada conexão avisa quando é
+    /// largado (o `ssh` da ponte sairia ali).
+    struct PairDial {
+        dials: AtomicU64,
+        spawns: Mutex<Sender<SpawnSeen>>,
+        dropped: Mutex<Sender<u64>>,
+        /// `false`: a ponta de lá fecha antes de responder o `hello`.
+        answers: bool,
+        /// Latência do SSH, de mentira.
+        hello_delay: Duration,
+    }
+
+    struct DropFlag(u64, Mutex<Sender<u64>>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            let _ = self.1.lock().send(self.0);
+        }
+    }
+
+    impl Dial for PairDial {
+        fn dial(&self) -> Result<(UnixStream, Keep), String> {
+            let n = self.dials.fetch_add(1, Ordering::SeqCst);
+            let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+            if self.answers {
+                let spawns = self.spawns.lock().clone();
+                let delay = self.hello_delay;
+                std::thread::spawn(move || serve_pair(theirs, spawns, delay));
+            } else {
+                // Lê o `hello` e fecha sem responder.
+                std::thread::spawn(move || {
+                    let mut input = BufReader::new(theirs);
+                    let _ = read_frame::<Request>(&mut input);
+                });
+            }
+            let flag = DropFlag(n, Mutex::new(self.dropped.lock().clone()));
+            Ok((ours, Arc::new(flag)))
+        }
+    }
+
+    fn serve_pair(stream: UnixStream, spawns: Sender<SpawnSeen>, hello_delay: Duration) {
+        let mut input = BufReader::new(stream.try_clone().unwrap());
+        let mut out = stream;
+        while let Ok(Some(frame)) = read_frame::<Request>(&mut input) {
+            let reply = match frame.header {
+                Request::Hello { .. } => {
+                    std::thread::sleep(hello_delay);
+                    Reply::HelloOk {
+                        v: PROTOCOL_VERSION,
+                        pid: FAKE_PID,
+                    }
+                }
+                Request::Spawn {
+                    seq,
+                    meta,
+                    env,
+                    cwd,
+                    ..
+                } => {
+                    let _ = spawns.send((meta.map(|m| m.0), env, cwd));
+                    Reply::Spawned {
+                        seq,
+                        pid: Some(FAKE_PID + 1),
+                    }
+                }
+                // Cabeçalho que não decodifica, com o texto do host dentro
+                // (o erro do serde o repete).
+                Request::Attach { id, .. } if id == Uuid::max() => {
+                    let header = format!("{{\"msg\":\"attached\",\"seq\":\"{SYNTHETIC_KEY}\"}}");
+                    let mut raw = (header.len() as u32).to_be_bytes().to_vec();
+                    raw.extend_from_slice(&0u32.to_be_bytes());
+                    raw.extend_from_slice(header.as_bytes());
+                    let _ = out.write_all(&raw);
+                    continue;
+                }
+                Request::Attach { seq, id } => Reply::Attached {
+                    seq,
+                    id,
+                    exited: None,
+                    seen: 0,
+                    lost: 0,
+                    start: Some(0),
+                },
+                Request::Query { seq, .. } => Reply::State {
+                    seq,
+                    foreground_group: Some(FAKE_PID + 2),
+                    line_echo: Some(true),
+                },
+                Request::List { seq } => Reply::Ptys {
+                    seq,
+                    ptys: vec![PtyInfo {
+                        id: Uuid::nil(),
+                        pid: Some(FAKE_PID + 1),
+                        cols: 80,
+                        rows: 24,
+                        exited: None,
+                        meta: Some(Opaque("token-do-host".into())),
+                        sweep: Sweep::Never,
+                        attached: false,
+                    }],
+                },
+                Request::Kill { seq, .. } | Request::Write { seq, .. } => Reply::Ok { seq },
+                // Texto do host com cara de segredo (a chave de exemplo da
+                // documentação da AWS).
+                Request::Resize { seq, .. } => Reply::Error {
+                    seq,
+                    message: format!("recusado: {SYNTHETIC_KEY}"),
+                },
+                _ => continue,
+            };
+            if write_frame(&mut out, &Frame::new(reply)).is_err() {
+                return;
+            }
+        }
+    }
+
+    const SYNTHETIC_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+
+    fn pair_dial_with(
+        answers: bool,
+        hello_delay: Duration,
+    ) -> (Arc<PairDial>, Receiver<SpawnSeen>, Receiver<u64>) {
+        let (spawns, spawns_rx) = std::sync::mpsc::channel();
+        let (dropped, dropped_rx) = std::sync::mpsc::channel();
+        let dial = Arc::new(PairDial {
+            dials: AtomicU64::new(0),
+            spawns: Mutex::new(spawns),
+            dropped: Mutex::new(dropped),
+            answers,
+            hello_delay,
+        });
+        (dial, spawns_rx, dropped_rx)
+    }
+
+    fn pair_dial(answers: bool) -> (Arc<PairDial>, Receiver<SpawnSeen>, Receiver<u64>) {
+        pair_dial_with(answers, Duration::ZERO)
+    }
+
+    /// O par de um daemon remoto nunca entrega pid: nem o do `spawn`, nem o
+    /// grupo em primeiro plano (que nem é perguntado). Do lado de lá chega
+    /// só o que o `RemoteSpawn` disse: nem o env, nem a pasta, nem o token
+    /// deste app. O `spawn` com o `CommandBuilder` local é recusado.
+    #[test]
+    fn a_remote_pair_has_no_pid_and_sends_only_the_remote_spawn() {
+        let (dial, spawns, _dropped) = pair_dial(true);
+        let client =
+            DaemonClient::connect_via(Connector::Bridge(dial.clone()), SPAWN_TIMEOUT).unwrap();
+        assert!(client.is_remote());
+        let debug = format!("{client:?}");
+        assert!(!debug.contains(&FAKE_PID.to_string()), "{debug}");
+
+        let mut cmd = true_cmd();
+        cmd.env(PANE_TOKEN_ENV, "token-sintetico-de-teste");
+        cmd.cwd("/pasta/local");
+        assert!(matches!(
+            client.spawn(Uuid::new_v4(), &cmd, PtySize::default(), Sweep::Never),
+            Err(Failure::Refused(_))
+        ));
+
+        let remote = RemoteSpawn {
+            argv: vec!["/bin/sh".into(), "-l".into()],
+            env: vec![("HOME".into(), "/home/remoto".into())],
+            cwd: None,
+        };
+        let (master, child) = client
+            .spawn_remote(Uuid::new_v4(), remote, PtySize::default(), Sweep::Never)
+            .unwrap();
+        assert_eq!(
+            spawns.recv_timeout(Duration::from_secs(5)),
+            Ok((None, vec![("HOME".into(), "/home/remoto".into())], None))
+        );
+        assert!(spawns.try_recv().is_err(), "só um spawn chegou lá");
+        assert_eq!(child.process_id(), None);
+        assert_eq!(master.process_group_leader(), None);
+        // Controle + dados do PTY: duas conexões pelo conector.
+        assert_eq!(dial.dials.load(Ordering::SeqCst), 2);
+        // O erro que o host mandou chega redigido.
+        let err = master.resize(PtySize::default()).unwrap_err().to_string();
+        assert!(err.starts_with("recusado"), "{err}");
+        assert!(!err.contains(SYNTHETIC_KEY), "{err}");
+        // A lista do host sai sem pid e sem `meta`.
+        let listed = client.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].pid, None);
+        assert!(listed[0].meta.is_none());
+    }
+
+    /// O `attach` que não decodifica: o erro (que repete o texto do host)
+    /// chega redigido.
+    #[test]
+    fn a_remote_attach_that_does_not_decode_is_redacted() {
+        let (dial, _spawns, _dropped) = pair_dial(true);
+        let client = DaemonClient::connect_via(Connector::Bridge(dial), SPAWN_TIMEOUT).unwrap();
+        let err = match client.spawn_remote(
+            Uuid::max(),
+            RemoteSpawn {
+                argv: vec!["/bin/true".into()],
+                ..Default::default()
+            },
+            PtySize::default(),
+            Sweep::Never,
+        ) {
+            Err(Failure::Uncertain(err)) => err,
+            other => panic!("{:?}", other.map(|_| ())),
+        };
+        assert!(err.starts_with("attach"), "{err}");
+        assert!(!err.contains(SYNTHETIC_KEY), "{err}");
+    }
+
+    /// No local, `spawn_remote` não existe.
+    #[test]
+    fn spawn_remote_is_refused_by_a_local_daemon() {
+        let (dir, _kills) = fake_daemon(vec![Script::AnswerKills(true)]);
+        let client = DaemonClient::connect(&dir.join("daemon.sock")).unwrap();
+        assert!(matches!(
+            client.spawn_remote(
+                Uuid::new_v4(),
+                RemoteSpawn {
+                    argv: vec!["/bin/true".into()],
+                    ..Default::default()
+                },
+                PtySize::default(),
+                Sweep::Never
+            ),
+            Err(Failure::Refused(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Prazos do remoto: um `hello` que leva mais que o teto do local (a
+    /// latência do SSH) ainda liga.
+    #[test]
+    fn a_remote_hello_slower_than_the_local_deadline_still_connects() {
+        let slow = HELLO_TIMEOUT + Duration::from_millis(500);
+        assert!(REMOTE_DEADLINES.hello > slow);
+        let (dial, _spawns, _dropped) = pair_dial_with(true, slow);
+        let client = DaemonClient::connect_via(Connector::Bridge(dial), SPAWN_TIMEOUT)
+            .expect("o hello lento do remoto passa");
+        assert!(client.is_remote());
+    }
+
+    /// O mesmo daemon de mentira pelo caminho local: o pid e o token vão,
+    /// como sempre.
+    #[test]
+    fn a_local_pair_keeps_its_pid_and_pane_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdl-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let socket = dir.join("daemon.sock");
+        let published = crate::daemon::endpoint::publish(&socket).expect("publica");
+        let (metas, metas_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _lock = &published;
+            for stream in published.listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let metas = metas.clone();
+                std::thread::spawn(move || serve_pair(stream, metas, Duration::ZERO));
+            }
+        });
+        let client = DaemonClient::connect(&socket).unwrap();
+        assert!(!client.is_remote());
+        let mut cmd = true_cmd();
+        cmd.env(PANE_TOKEN_ENV, "token-sintetico-de-teste");
+        cmd.cwd("/pasta/local");
+        let (master, child) = client
+            .spawn(Uuid::new_v4(), &cmd, PtySize::default(), Sweep::Never)
+            .unwrap();
+        let (meta, env, cwd) = metas_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(meta.as_deref(), Some("token-sintetico-de-teste"));
+        assert!(env.contains(&(PANE_TOKEN_ENV.into(), "token-sintetico-de-teste".into())));
+        assert_eq!(cwd.as_deref(), Some("/pasta/local"));
+        // A lista do local segue com pid e `meta`.
+        let listed = client.list().unwrap();
+        assert_eq!(listed[0].pid, Some(FAKE_PID + 1));
+        assert!(listed[0].meta.is_some());
+        assert_eq!(child.process_id(), Some(FAKE_PID + 1));
+        assert_eq!(
+            master.process_group_leader(),
+            Some((FAKE_PID + 2) as libc::pid_t)
+        );
+        // O erro do daemon local chega como sempre chegou.
+        let err = master.resize(PtySize::default()).unwrap_err().to_string();
+        assert_eq!(err, format!("recusado: {SYNTHETIC_KEY}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reabertura do remoto passa pelo conector (nunca por caminho local),
+    /// confere o pid só com o `hello` anterior deste cliente, e larga o que
+    /// segurava a conexão de controle velha.
+    #[test]
+    fn a_remote_client_reopens_through_its_connector() {
+        let (dial, _metas, dropped) = pair_dial(true);
+        let client =
+            DaemonClient::connect_via(Connector::Bridge(dial.clone()), SPAWN_TIMEOUT).unwrap();
+        client.break_control();
+        wait_closed(&client);
+        client.list().expect("reabre pela ponte e lista");
+        assert_eq!(dial.dials.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped.recv_timeout(Duration::from_secs(5)), Ok(0));
+    }
+
+    /// Fechou antes do `hello` (o encaminhamento recusado, o daemon que saiu
+    /// ocioso): `Closed`, para quem liga o remoto refazer o `ensure` ou ir
+    /// para a ponte. O que segurava a conexão é largado.
+    #[test]
+    fn a_connection_closed_before_hello_is_told_apart() {
+        let (dial, _metas, dropped) = pair_dial(false);
+        match DaemonClient::connect_via(Connector::Bridge(dial), SPAWN_TIMEOUT) {
+            Err(OpenError::Closed(_)) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(dropped.recv_timeout(Duration::from_secs(5)), Ok(0));
     }
 
     #[test]

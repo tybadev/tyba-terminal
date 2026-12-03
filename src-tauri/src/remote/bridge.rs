@@ -139,6 +139,31 @@ impl Bridge {
     }
 }
 
+/// A ponte como conector do [`crate::daemon::client::DaemonClient`] (R2,
+/// bloco 1): cada conexão (controle, dados de cada PTY, reabertura) é um
+/// `ssh` exec novo até o mesmo socket. O `ssh` vive com a conexão e sai
+/// com o grupo quando ela é largada. `socket` é o do `_remote ensure`,
+/// conferido de novo pelo [`Bridge::open`] a cada conexão; `path`, o
+/// binário que o `locate` conferiu. Quem monta é o `RemoteLink` (bloco 2).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct BridgeDial {
+    pub make: std::sync::Arc<dyn Fn() -> Command + Send + Sync>,
+    pub alias: String,
+    pub path: String,
+    pub socket: String,
+}
+
+impl crate::daemon::client::Dial for BridgeDial {
+    fn dial(&self) -> Result<(UnixStream, crate::daemon::client::Keep), String> {
+        let bridge = Bridge::open(&*self.make, &self.alias, &self.path, &self.socket)
+            .map_err(|e| e.to_string())?;
+        // O `shutdown` do `Drop` vale para o socket, não só para esta cópia:
+        // largar a ponte fecha a conexão que o cliente usa.
+        let stream = bridge.stream().try_clone().map_err(|e| e.to_string())?;
+        Ok((stream, std::sync::Arc::new(bridge)))
+    }
+}
+
 impl Drop for Bridge {
     fn drop(&mut self) {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
