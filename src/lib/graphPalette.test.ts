@@ -7,6 +7,7 @@ import type { Integration, NodeKind } from "./orbit";
 const labels = {
   claude: "Agente Claude",
   codex: "Agente Codex",
+  opencode: "Agente OpenCode",
   process: "Processo",
   terminal: "Terminal",
   service: "Serviço",
@@ -44,11 +45,18 @@ describe("paletteEntries", () => {
       "type",
       "type",
       "type",
+      "type",
       "integration",
       "snippet",
       "folder",
     ]);
-    expect(labelsOf(entries.slice(0, 7))).toEqual(Object.values(labels));
+    expect(labelsOf(entries.slice(0, 8))).toEqual(Object.values(labels));
+  });
+
+  test("OpenCode nasce como nó Agente com o runner opencode", () => {
+    const oc = entries.find((e) => e.id === "type:opencode");
+    expect(oc?.title).toBe("OpenCode");
+    expect(oc?.kind).toMatchObject({ type: "agent", runner: "opencode", dir: "/srv/api" });
   });
 
   test("Terminal nasce com a pasta da paleta", () => {
@@ -93,6 +101,7 @@ describe("filterPalette", () => {
     expect(labelsOf(filterPalette(entries, "agente"))).toEqual([
       "Agente Claude",
       "Agente Codex",
+      "Agente OpenCode",
       "/srv/web",
     ]);
     expect(labelsOf(filterPalette(entries, "claude"))[0]).toBe("Agente Claude");
@@ -108,11 +117,12 @@ describe("filterPalette", () => {
     };
     const link = { source, integrations: new Map([[integration.id, integration]]) };
     const nav = filterPalette(entries, "nav", link);
-    expect(labelsOf(nav)).toEqual(["Navegador", "Agente Claude", "Agente Codex", "Processo"]);
+    expect(labelsOf(nav)).toEqual(["Navegador", "Agente Claude", "Agente Codex", "Agente OpenCode", "Processo"]);
     // Nota e Serviço não aceitam nada; a integração só aceita diff.
     expect(labelsOf(filterPalette(entries, "", link))).toEqual([
       "Agente Claude",
       "Agente Codex",
+      "Agente OpenCode",
       "Processo",
       "Navegador",
     ]);

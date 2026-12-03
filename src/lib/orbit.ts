@@ -6,7 +6,26 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export type Runner = "claude" | "codex";
+export type Runner = "claude" | "codex" | "opencode";
+
+/** Os runners do nó Agente, na ordem do seletor. */
+export const RUNNERS: readonly Runner[] = ["claude", "codex", "opencode"];
+
+/** O runner que o Terminal hospeda com as ferramentas do Orbit: sem MCP do
+ *  Orbit no OpenCode no v1 (dono, 2026-12-02), ele nunca é hospedado. */
+export type HostedRunner = Exclude<Runner, "opencode">;
+
+/** O nome do runner como a tela escreve: "Claude", "Codex", "OpenCode". */
+export function runnerName(runner: Runner): string {
+  switch (runner) {
+    case "claude":
+      return "Claude";
+    case "codex":
+      return "Codex";
+    case "opencode":
+      return "OpenCode";
+  }
+}
 
 /** Tipo do valor que uma ligação leva. */
 export type DataKind = "context" | "diff" | "file" | "log" | "json" | "url";
@@ -809,7 +828,7 @@ export interface NodeRun {
    * Terminal: o claude/codex digitado no shell do nó, rodando COM as
    * ferramentas do Orbit. `null` sem agente ou sem as ferramentas.
    */
-  hostedAgent?: Runner | null;
+  hostedAgent?: HostedRunner | null;
   /** O log da sessão do nó neste run (o ⋯ do card), do mais velho ao mais novo. */
   events?: NodeEvent[];
   /**
@@ -1301,7 +1320,7 @@ export function toggleDrawer(
 }
 
 /** O agente com as ferramentas do Orbit no shell do Terminal `nodeId` (ver `NodeRun.hostedAgent`). */
-export const hostedAgentOf = (runs: readonly Run[], nodeId: string): Runner | null =>
+export const hostedAgentOf = (runs: readonly Run[], nodeId: string): HostedRunner | null =>
   terminalRun(runs, nodeId)?.nodes[nodeId]?.hostedAgent ?? null;
 
 /**

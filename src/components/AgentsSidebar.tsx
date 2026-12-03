@@ -79,6 +79,7 @@ function agentName(row: AgentRow): string | null {
     if (kind.type !== "agent") return null;
     if (kind.runner === "claude_code") return "claude";
     if (kind.runner === "codex") return "codex";
+    if (kind.runner === "opencode") return "opencode";
     return kind.runner.custom;
   })();
   if (raw === "claude") return "Claude Code";

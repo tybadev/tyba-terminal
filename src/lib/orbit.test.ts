@@ -25,6 +25,8 @@ import {
   pickGraph,
   rememberDir,
   rememberGraph,
+  RUNNERS,
+  runnerName,
   shortDir,
 } from "./orbit";
 
@@ -399,5 +401,11 @@ describe("conversa e memória", () => {
     expect(problem([], "a", "n", "memory")).toBeNull();
     expect(problem([], "a", "a2", "memory")).toBe("notAccepted");
     expect(problem([], "n", "a", "memory")).toBe("notProduced");
+  });
+});
+
+describe("runners do nó Agente (b6)", () => {
+  test("seletor oferece Claude, Codex e OpenCode, nessa ordem", () => {
+    expect(RUNNERS.map(runnerName)).toEqual(["Claude", "Codex", "OpenCode"]);
   });
 });

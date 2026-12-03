@@ -10426,26 +10426,26 @@ mod tests {
         )
     }
 
-    /// Nó OpenCode que chegou ao run sem passar pela trava do grafo falha
-    /// com o motivo, sem chamar o host.
+    /// Liberado, o nó OpenCode sobe pelo host como OpenCode (nunca como
+    /// outro runner).
+    #[cfg(unix)]
     #[test]
-    fn opencode_agent_node_fails_without_spawning() {
+    fn opencode_agent_node_launches_as_opencode() {
         let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
         let (runs, host, _app) = pty_runs(dir.path().join("runs"));
-        let mut a = agent("a", "x");
+        let mut a = in_dir(agent("a", "x"), &repo);
         if let NodeKind::Agent { runner, .. } = &mut a.kind {
             *runner = Runner::Opencode;
         }
         let mut g = graph(vec![a], vec![]);
-        g.dir = dir.path().to_string_lossy().into_owned();
+        g.dir = repo.to_string_lossy().into_owned();
         let run = runs.start_now(g, vec![]).unwrap();
-        let run = wait_finished(&runs, &run.id);
-        assert_eq!(run.nodes["a"].status, NodeStatus::Failed, "{run:?}");
-        assert_eq!(
-            run.nodes["a"].reason.as_deref(),
-            Some(crate::orbit::OPENCODE_NOT_RELEASED)
-        );
-        assert!(host.agents.lock().is_empty());
+        let run = wait_orchestrating(&runs, &run.id, "a");
+        let launch = host.agents.lock()[0].clone();
+        assert_eq!(launch.runner, Runner::Opencode);
+        runs.stop(&run.id).unwrap();
     }
 
     fn git(dir: &Path, args: &[&str]) {

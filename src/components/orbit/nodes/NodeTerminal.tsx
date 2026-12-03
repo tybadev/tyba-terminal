@@ -6,7 +6,7 @@ import { HostedTerminalPane, useTerminalPane } from "@/components/TerminalPaneHo
 import { TerminalView } from "@/components/TerminalView";
 import { sessionScreenLines } from "@/lib/ipc";
 import { nodeRect, onScreen } from "@/lib/graphLayout";
-import type { Runner } from "@/lib/orbit";
+import type { HostedRunner } from "@/lib/orbit";
 import { canvasWheel, nodeTerminalClass } from "@/lib/nodeTerminal";
 import { getTerm } from "@/lib/termRegistry";
 import { useOrbit } from "./NodeFrame";
@@ -49,7 +49,7 @@ export function NodeTerminal({
   selected: boolean;
   tyba?: boolean;
   /** Nó Terminal: o agente com as ferramentas do Orbit no shell. */
-  hostedAgent?: Runner | null;
+  hostedAgent?: HostedRunner | null;
 }) {
   const { focusNode } = useOrbit();
   const paneHost = useTerminalPane();

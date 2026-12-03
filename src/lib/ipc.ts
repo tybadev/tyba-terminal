@@ -13,7 +13,7 @@ export type SessionId = string;
 
 export type SessionKind =
   | { type: "shell" }
-  | { type: "agent"; runner: "claude_code" | "codex" | { custom: string } }
+  | { type: "agent"; runner: AgentRunner }
   | { type: "ssh"; host_id: string }
   | { type: "container"; host_id: string | null; container_id: string };
 
@@ -1058,7 +1058,7 @@ export const promptQueueClear = (id: SessionId) =>
 export const focusSession = (id: SessionId) =>
   invoke<void>("focus_session", { id });
 
-export type AgentRunner = "claude_code" | "codex" | { custom: string };
+export type AgentRunner = "claude_code" | "codex" | "opencode" | { custom: string };
 
 export interface DetectedAgent {
   pid: number;
