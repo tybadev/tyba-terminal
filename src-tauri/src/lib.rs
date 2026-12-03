@@ -2510,11 +2510,14 @@ async fn remote_daemon_remove(
     app: AppHandle,
     state: State<'_, AppState>,
     host_id: String,
+    session_ids: Vec<uuid::Uuid>,
 ) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
     let alias = remote_host_alias(&state, &host_id)?;
     let store = Arc::clone(&state.store);
-    remote_daemon_blocking(move || crate::remote::flow::remove(&app, &store, &host_id, &alias))
-        .await
+    remote_daemon_blocking(move || {
+        crate::remote::flow::remove(&app, &store, &host_id, &alias, &session_ids)
+    })
+    .await
 }
 
 /// "Nunca neste host" / "Permitir".
@@ -2572,8 +2575,11 @@ fn remote_daemon_install(host_id: String, choice: String) -> Result<(), crate::e
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[tauri::command]
-fn remote_daemon_remove(host_id: String) -> Result<(), crate::error::AppError> {
-    let _ = host_id;
+fn remote_daemon_remove(
+    host_id: String,
+    session_ids: Vec<String>,
+) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, session_ids);
     Err(remote_daemon_unsupported())
 }
 
@@ -2685,9 +2691,22 @@ fn update_host(
     // O canal em cache fala pelo Host de ANTES da edição: alias, autenticação e
     // a chave de integração podem ter mudado, e o shell detectado com eles.
     state.host_queries.forget_host(&host.id);
-    save_host(&state.store, home.as_deref(), host, confirmed, &|| {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let before = state
+        .store
+        .load_hosts()
+        .map_err(store_err)?
+        .into_iter()
+        .find(|h| h.id == host.id);
+    let saved = save_host(&state.store, home.as_deref(), host, confirmed, &|| {
         notify_hosts_changed(&app)
-    })
+    })?;
+    // O consentimento do daemon era dado àquele servidor, não ao id.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if before.is_some_and(|b| crate::remote::flow::destination_changed(&b, &saved)) {
+        crate::remote::flow::forget(&app, &state.store, &saved.id)?;
+    }
+    Ok(saved)
 }
 
 fn save_new_host(
@@ -2897,6 +2916,8 @@ fn delete_host(
 ) -> Result<(), crate::error::AppError> {
     state.store.remove_host(&id).map_err(store_err)?;
     state.host_queries.forget_host(&id);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::remote::flow::forget(&app, &state.store, &id)?;
     notify_hosts_changed(&app);
     rematerialize_hosts(&state)?;
     Ok(())

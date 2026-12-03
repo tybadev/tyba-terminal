@@ -8,19 +8,21 @@
 //! - `Unsafe` para e avisa, nunca sobrescreve nem apaga;
 //! - texto do host em erro passa pela redação antes da tela;
 //! - nada que o host diz (pid) aciona algo local: as sessões do "Remover"
-//!   param pelo protocolo do daemon, por id.
+//!   param pelo protocolo do daemon, por id;
+//! - toda gravação de estado avisa o webview ([`Notify`]).
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
+use uuid::Uuid;
 
 use super::bundle;
-use super::hello_list::{self, Reached};
+use super::hello_list::{self, HelloList, HelloListError, Killed, Reached};
 use super::install::{self, Installed};
-use super::locate::{self, Located, Target};
+use super::locate::{self, LocateError, Located, Target};
 use super::state::{self, Checked, Consent, Daemon, HostDaemon, Offer};
 use crate::error::AppError;
 use crate::session::store::Store;
@@ -105,30 +107,156 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn changed(app: &AppHandle, host_id: &str, daemon: &HostDaemon, installed_in: Option<SessionId>) {
-    let _ = app.emit(
-        EVENT_CHANGED,
-        ChangedEvent {
-            host_id: host_id.to_string(),
-            daemon: daemon.clone(),
-            installed_in,
-        },
-    );
+/// Quem fica sabendo de cada gravação: `(host_id, estado, installed_in)`.
+/// Em produção, o [`EVENT_CHANGED`] para o webview.
+pub(crate) type Notify<'a> = &'a dyn Fn(&str, &HostDaemon, Option<SessionId>);
+
+fn webview(app: &AppHandle) -> impl Fn(&str, &HostDaemon, Option<SessionId>) + '_ {
+    move |host_id, daemon, installed_in| {
+        let _ = app.emit(
+            EVENT_CHANGED,
+            ChangedEvent {
+                host_id: host_id.to_string(),
+                daemon: daemon.clone(),
+                installed_in,
+            },
+        );
+    }
 }
 
-fn record(store: &Store, host_id: &str, daemon: Daemon) -> Result<HostDaemon, AppError> {
-    state::update(store, host_id, |h| {
+/// A única porta de gravação: grava e avisa (gate do #512, item 4).
+fn save(
+    store: &Store,
+    notify: Notify<'_>,
+    host_id: &str,
+    change: impl FnOnce(&mut HostDaemon),
+) -> Result<HostDaemon, AppError> {
+    let out = state::update(store, host_id, change).map_err(store_err)?;
+    notify(host_id, &out, None);
+    Ok(out)
+}
+
+fn record(
+    store: &Store,
+    notify: Notify<'_>,
+    host_id: &str,
+    daemon: Daemon,
+) -> Result<HostDaemon, AppError> {
+    save(store, notify, host_id, |h| {
         h.checked = Some(Checked {
             at_ms: now_ms(),
             daemon,
         })
     })
-    .map_err(store_err)
 }
 
-fn conference(store: &Store, host_id: &str, alias: &str) -> Result<HostDaemon, AppError> {
-    let result = hello_list::hello_list(alias, &bundle::expected);
-    record(store, host_id, Daemon::from_hello(&result))
+/// Por que a instalação não aconteceu.
+pub(crate) enum InstallFail {
+    /// O app não traz o binário (ou o hash) deste alvo.
+    NoBundle,
+    /// Falhou no host; o texto já redigido.
+    Failed(String),
+}
+
+/// O que as ações fazem no host. Em produção, [`RealHost`]; nos testes, um
+/// host de mentira que diz o que cada passo devolve.
+pub(crate) trait Host {
+    fn locate(&self) -> Result<Located, LocateError>;
+    fn install(&self, target: Target) -> Result<Installed, InstallFail>;
+    fn hello_list(&self) -> Result<HelloList, HelloListError>;
+    fn kill_all(&self, confirmed: &[Uuid]) -> Result<Reached<Killed>, HelloListError>;
+    fn remove_dir(&self) -> Result<(), AppError>;
+}
+
+pub(crate) struct RealHost<'a> {
+    alias: &'a str,
+    resource_dir: Option<PathBuf>,
+}
+
+impl<'a> RealHost<'a> {
+    fn new(app: &AppHandle, alias: &'a str) -> Self {
+        Self {
+            alias,
+            resource_dir: app.path().resource_dir().ok(),
+        }
+    }
+}
+
+impl Host for RealHost<'_> {
+    fn locate(&self) -> Result<Located, LocateError> {
+        locate::locate(self.alias, &bundle::expected)
+    }
+
+    fn install(&self, target: Target) -> Result<Installed, InstallFail> {
+        // O `locate` só dá `Missing`/`Mismatch` para alvo com hash compilado.
+        let (Some(sha), Some(binary)) = (
+            bundle::expected(target),
+            self.resource_dir
+                .as_deref()
+                .and_then(|dir| bundle::binary(dir, target)),
+        ) else {
+            return Err(InstallFail::NoBundle);
+        };
+        install::install(self.alias, target, &binary, sha)
+            .map_err(|e| InstallFail::Failed(redacted(&e.to_string())))
+    }
+
+    fn hello_list(&self) -> Result<HelloList, HelloListError> {
+        hello_list::hello_list(self.alias, &bundle::expected)
+    }
+
+    fn kill_all(&self, confirmed: &[Uuid]) -> Result<Reached<Killed>, HelloListError> {
+        hello_list::kill_all(self.alias, &bundle::expected, confirmed)
+    }
+
+    fn remove_dir(&self) -> Result<(), AppError> {
+        locate::run_in(
+            &crate::ssh::command::std_command,
+            self.alias,
+            &remove_command(),
+            locate::DEADLINE,
+        )
+        .map(|_| ())
+        .map_err(|e| AppError::new("remote.remove_failed").with("detail", redacted(&e.to_string())))
+    }
+}
+
+/// Erro de caminho, não do daemon: host de senha sem sessão, `ssh` que caiu
+/// ou estourou o prazo, encaminhamento que não abriu. Não diz nada sobre o
+/// host, então não sobrescreve a última conferência (gate do #512, item 5).
+fn transient(e: &HelloListError) -> bool {
+    matches!(
+        e,
+        HelloListError::Locate(
+            LocateError::Session(_) | LocateError::Failed { .. } | LocateError::Timeout
+        ) | HelloListError::Ensure(LocateError::Session(_) | LocateError::Timeout)
+            | HelloListError::Forward(_)
+    )
+}
+
+fn conference(
+    store: &Store,
+    notify: Notify<'_>,
+    host_id: &str,
+    host: &dyn Host,
+) -> Result<HostDaemon, AppError> {
+    let result = host.hello_list();
+    if let Err(e) = &result {
+        if transient(e) {
+            return Err(e.to_app_error());
+        }
+    }
+    record(store, notify, host_id, Daemon::from_hello(&result))
+}
+
+pub(crate) fn check_with(
+    store: &Store,
+    notify: Notify<'_>,
+    host_id: &str,
+    host: &dyn Host,
+) -> Result<HostDaemon, AppError> {
+    let _busy = Busy::take(host_id)?;
+    conference(store, notify, host_id, host)
 }
 
 /// "Conferir de novo": `locate` e, com o binário conferido, `hello`+`list`.
@@ -138,46 +266,37 @@ pub fn check(
     host_id: &str,
     alias: &str,
 ) -> Result<HostDaemon, AppError> {
-    let _busy = Busy::take(host_id)?;
-    let out = conference(store, host_id, alias)?;
-    changed(app, host_id, &out, None);
-    Ok(out)
+    check_with(store, &webview(app), host_id, &RealHost::new(app, alias))
 }
 
 /// Põe o binário desta versão (se falta) e confere. `Unsafe`,
 /// `Unsupported` e `NoHashTool` só se registram: nada é tocado.
 fn install_and_check(
     store: &Store,
+    notify: Notify<'_>,
     host_id: &str,
-    alias: &str,
-    resource_dir: &Path,
+    host: &dyn Host,
 ) -> Result<HostDaemon, AppError> {
-    let located = locate::locate(alias, &bundle::expected).map_err(|e| match e {
-        locate::LocateError::Session(err) => err,
+    let located = host.locate().map_err(|e| match e {
+        LocateError::Session(err) => err,
         other => AppError::new("remote.locate_failed").with("detail", redacted(&other.to_string())),
     })?;
     let target = match &located {
         Located::Ready { .. } => None,
         Located::Missing { target } | Located::Mismatch { target, .. } => Some(*target),
-        _ => return record(store, host_id, Daemon::from_located(&located)),
+        _ => return record(store, notify, host_id, Daemon::from_located(&located)),
     };
     if let Some(target) = target {
-        // O `locate` só dá `Missing`/`Mismatch` para alvo com hash compilado.
-        let (Some(sha), Some(binary)) = (
-            bundle::expected(target),
-            bundle::binary(resource_dir, target),
-        ) else {
-            return Err(AppError::new("remote.unsupported_target"));
-        };
-        match install::install(alias, target, &binary, sha) {
+        match host.install(target) {
             Ok(Installed::Installed { .. } | Installed::AlreadyReady { .. }) => {}
             Ok(Installed::Refused(other)) => {
-                return record(store, host_id, Daemon::from_located(&other))
+                return record(store, notify, host_id, Daemon::from_located(&other))
             }
-            Err(e) => {
-                let detail = redacted(&e.to_string());
+            Err(InstallFail::NoBundle) => return Err(AppError::new("remote.unsupported_target")),
+            Err(InstallFail::Failed(detail)) => {
                 record(
                     store,
+                    notify,
                     host_id,
                     Daemon::Failed {
                         detail: detail.clone(),
@@ -187,7 +306,25 @@ fn install_and_check(
             }
         }
     }
-    conference(store, host_id, alias)
+    conference(store, notify, host_id, host)
+}
+
+pub(crate) fn install_with(
+    store: &Store,
+    notify: Notify<'_>,
+    host_id: &str,
+    host: &dyn Host,
+    choice: Choice,
+) -> Result<HostDaemon, AppError> {
+    let _busy = Busy::take(host_id)?;
+    let consent = match choice {
+        Choice::Once => Consent::Version {
+            version: tyba_ptyd::VERSION.to_string(),
+        },
+        Choice::Always => Consent::Always,
+    };
+    save(store, notify, host_id, |h| h.consent = consent)?;
+    install_and_check(store, notify, host_id, host)
 }
 
 /// "Instalar" / "Sempre neste host" (cartão do pane ou linha do host): o
@@ -199,33 +336,24 @@ pub fn install(
     alias: &str,
     choice: Choice,
 ) -> Result<HostDaemon, AppError> {
-    let _busy = Busy::take(host_id)?;
-    let consent = match choice {
-        Choice::Once => Consent::Version {
-            version: tyba_ptyd::VERSION.to_string(),
-        },
-        Choice::Always => Consent::Always,
-    };
-    state::update(store, host_id, |h| h.consent = consent).map_err(store_err)?;
-    let resource_dir = app
-        .path()
-        .resource_dir()
-        .map_err(|e| AppError::new("remote.install_failed").with("detail", e.to_string()))?;
-    let out = install_and_check(store, host_id, alias, &resource_dir);
-    if let Ok(daemon) = &out {
-        changed(app, host_id, daemon, None);
-    }
-    out
+    install_with(
+        store,
+        &webview(app),
+        host_id,
+        &RealHost::new(app, alias),
+        choice,
+    )
 }
 
 /// Apaga `~/.tyba/remote-server` sem seguir symlink: `~/.tyba` ou a pasta
-/// como link recusa (o `locate` já recusou cadeia de outro dono). Uma linha
-/// sem aspas simples nem barra invertida, como os outros scripts do R1.
+/// como link recusa (o `locate` já recusou cadeia de outro dono), com o
+/// motivo no stderr. Uma linha sem aspas simples nem barra invertida, como
+/// os outros scripts do R1.
 const REMOVE_SCRIPT: &str = "case $HOME in /*) ;; *) exit 3;; esac; \
 t=\"$HOME/.tyba\"; d=\"$t/remote-server\"; \
-if [ -L \"$t\" ] || [ -L \"$d\" ]; then exit 4; fi; \
+if [ -L \"$t\" ] || [ -L \"$d\" ]; then echo \"~/.tyba ou ~/.tyba/remote-server é link simbólico: nada apagado\" >&2; exit 4; fi; \
 if [ ! -e \"$d\" ]; then exit 0; fi; \
-if [ ! -d \"$d\" ]; then exit 5; fi; \
+if [ ! -d \"$d\" ]; then echo \"~/.tyba/remote-server não é pasta: nada apagado\" >&2; exit 5; fi; \
 exec rm -rf -- \"$d\"";
 
 fn remove_command() -> String {
@@ -235,42 +363,86 @@ fn remove_command() -> String {
     )
 }
 
-/// "Remover do servidor": encerra as sessões do daemon (pelo protocolo, por
-/// id), apaga a pasta da instalação e zera o consentimento (escolha 8). Sem
-/// conseguir falar com o daemon que está lá, nada é apagado.
-pub fn remove(
-    app: &AppHandle,
-    store: &Store,
-    host_id: &str,
-    alias: &str,
-) -> Result<HostDaemon, AppError> {
-    let _busy = Busy::take(host_id)?;
-    match hello_list::kill_all(alias, &bundle::expected) {
-        Ok(Reached::NotReady(located @ Located::Unsafe { .. })) => {
-            let out = record(store, host_id, Daemon::from_located(&located))?;
-            changed(app, host_id, &out, None);
-            return Err(AppError::new("remote.unsafe"));
-        }
-        Ok(_) => {}
-        Err(e) => return Err(e.to_app_error()),
-    }
-    locate::run_in(
-        &crate::ssh::command::std_command,
-        alias,
-        &remove_command(),
-        locate::DEADLINE,
-    )
-    .map_err(|e| AppError::new("remote.remove_failed").with("detail", redacted(&e.to_string())))?;
-    let out = state::update(store, host_id, |h| {
+/// Esquece o consentimento e marca o host sem daemon (escolha 8).
+fn reset(store: &Store, notify: Notify<'_>, host_id: &str) -> Result<HostDaemon, AppError> {
+    save(store, notify, host_id, |h| {
         h.consent = Consent::Ask;
         h.checked = Some(Checked {
             at_ms: now_ms(),
             daemon: Daemon::Missing,
         });
     })
-    .map_err(store_err)?;
-    changed(app, host_id, &out, None);
-    Ok(out)
+}
+
+pub(crate) fn remove_with(
+    store: &Store,
+    notify: Notify<'_>,
+    host_id: &str,
+    host: &dyn Host,
+    confirmed: &[Uuid],
+) -> Result<HostDaemon, AppError> {
+    let _busy = Busy::take(host_id)?;
+    let (v, app, socket, sessions) = match host.kill_all(confirmed) {
+        Ok(Reached::Talked {
+            out: Killed::Done(_),
+            ..
+        }) => {
+            host.remove_dir()?;
+            return reset(store, notify, host_id);
+        }
+        // As vivas não são as que a confirmação mostrou: nada parou. O
+        // estado novo vai para a tela confirmar de novo.
+        Ok(Reached::Talked {
+            v,
+            app,
+            socket,
+            out: Killed::Changed(sessions),
+        }) => (v, app, socket, sessions),
+        // Nada desta versão lá: só o estado volta ao começo.
+        Ok(Reached::NotReady(Located::Missing { .. })) => return reset(store, notify, host_id),
+        // Sem falar com um daemon conferido, nada é apagado.
+        Ok(Reached::NotReady(located)) => {
+            let code = match &located {
+                Located::Unsafe { .. } => "remote.unsafe",
+                _ => "remote.remove_refused",
+            };
+            record(store, notify, host_id, Daemon::from_located(&located))?;
+            return Err(AppError::new(code));
+        }
+        Err(e) => return Err(e.to_app_error()),
+    };
+    record(
+        store,
+        notify,
+        host_id,
+        Daemon::from_hello(&Ok(HelloList::Listed {
+            v,
+            app,
+            socket,
+            sessions,
+        })),
+    )?;
+    Err(AppError::new("remote.sessions_changed"))
+}
+
+/// "Remover do servidor": com as sessões vivas iguais às `confirmed` (as
+/// que a confirmação mostrou), encerra todas pelo protocolo, por id, em
+/// cada daemon desta versão, apaga a pasta da instalação e zera o
+/// consentimento (escolha 8). Sem `Ready` e o kill feito, nada é apagado.
+pub fn remove(
+    app: &AppHandle,
+    store: &Store,
+    host_id: &str,
+    alias: &str,
+    confirmed: &[Uuid],
+) -> Result<HostDaemon, AppError> {
+    remove_with(
+        store,
+        &webview(app),
+        host_id,
+        &RealHost::new(app, alias),
+        confirmed,
+    )
 }
 
 /// "Nunca neste host" / "Permitir".
@@ -280,15 +452,12 @@ pub fn set_consent(
     host_id: &str,
     to: SetConsent,
 ) -> Result<HostDaemon, AppError> {
-    let out = state::update(store, host_id, |h| {
+    save(store, &webview(app), host_id, |h| {
         h.consent = match to {
             SetConsent::Ask => Consent::Ask,
             SetConsent::Never => Consent::Never,
         }
     })
-    .map_err(store_err)?;
-    changed(app, host_id, &out, None);
-    Ok(out)
 }
 
 /// "Não avisar de novo em <host>".
@@ -297,9 +466,33 @@ pub fn quiet_installed(
     store: &Store,
     host_id: &str,
 ) -> Result<HostDaemon, AppError> {
-    let out = state::update(store, host_id, |h| h.quiet_installed = true).map_err(store_err)?;
-    changed(app, host_id, &out, None);
-    Ok(out)
+    save(store, &webview(app), host_id, |h| h.quiet_installed = true)
+}
+
+/// O destino de um registro mudou de servidor: o consentimento era dado
+/// àquele servidor, não ao id.
+pub fn destination_changed(old: &crate::ssh::Host, new: &crate::ssh::Host) -> bool {
+    old.hostname != new.hostname
+        || old.username != new.username
+        || old.port != new.port
+        || old.proxy_jump != new.proxy_jump
+}
+
+pub(crate) fn forget_with(
+    store: &Store,
+    notify: Notify<'_>,
+    host_id: &str,
+) -> Result<(), AppError> {
+    if state::forget(store, host_id).map_err(store_err)? {
+        notify(host_id, &HostDaemon::default(), None);
+    }
+    Ok(())
+}
+
+/// Registro apagado, ou com outro destino: a entrada do host some e a tela
+/// volta a "não conferido" (gate do #512, item 3).
+pub fn forget(app: &AppHandle, store: &Store, host_id: &str) -> Result<(), AppError> {
+    forget_with(store, &webview(app), host_id)
 }
 
 /// As sessões cujo primeiro login já passou por aqui: religar (queda e volta
@@ -331,27 +524,49 @@ pub fn on_login(app: &AppHandle, store: &Arc<Store>, session_id: SessionId, host
     let host_id = host_id.to_string();
     let _ = std::thread::Builder::new()
         .name("remote-daemon-offer".into())
-        .spawn(move || offer_on_login(&app, &store, session_id, &host_id, offer));
+        .spawn(move || {
+            let Some(alias) = store
+                .load_hosts()
+                .ok()
+                .and_then(|hosts| hosts.into_iter().find(|h| h.id == host_id).map(|h| h.alias))
+            else {
+                return;
+            };
+            let emit_offer = |target| {
+                let _ = app.emit(
+                    EVENT_OFFER,
+                    OfferEvent {
+                        session_id,
+                        host_id: host_id.clone(),
+                        target,
+                    },
+                );
+            };
+            offer_on_login(
+                &store,
+                &webview(&app),
+                &emit_offer,
+                session_id,
+                &host_id,
+                &RealHost::new(&app, &alias),
+                offer,
+            );
+        });
 }
 
-fn offer_on_login(
-    app: &AppHandle,
+pub(crate) fn offer_on_login(
     store: &Store,
+    notify: Notify<'_>,
+    emit_offer: &dyn Fn(Target),
     session_id: SessionId,
     host_id: &str,
+    host: &dyn Host,
     offer: Offer,
 ) {
-    let Some(alias) = store
-        .load_hosts()
-        .ok()
-        .and_then(|hosts| hosts.into_iter().find(|h| h.id == host_id).map(|h| h.alias))
-    else {
-        return;
-    };
     let Ok(_busy) = Busy::take(host_id) else {
         return;
     };
-    let Ok(located) = locate::locate(&alias, &bundle::expected) else {
+    let Ok(located) = host.locate() else {
         return;
     };
     let target = match &located {
@@ -364,41 +579,26 @@ fn offer_on_login(
                 .and_then(|h| h.checked.clone())
                 .is_some_and(|c| matches!(c.daemon, Daemon::Installed { .. }));
             if !had {
-                if let Ok(out) = record(store, host_id, Daemon::from_located(&located)) {
-                    changed(app, host_id, &out, None);
-                }
+                let _ = record(store, notify, host_id, Daemon::from_located(&located));
             }
             return;
         }
         _ => {
-            if let Ok(out) = record(store, host_id, Daemon::from_located(&located)) {
-                changed(app, host_id, &out, None);
-            }
+            let _ = record(store, notify, host_id, Daemon::from_located(&located));
             return;
         }
     };
-    let Ok(out) = record(store, host_id, Daemon::Missing) else {
+    if record(store, notify, host_id, Daemon::Missing).is_err() {
         return;
-    };
-    changed(app, host_id, &out, None);
+    }
     match offer {
-        Offer::Ask => {
-            let _ = app.emit(
-                EVENT_OFFER,
-                OfferEvent {
-                    session_id,
-                    host_id: host_id.to_string(),
-                    target,
-                },
-            );
-        }
+        Offer::Ask => emit_offer(target),
         Offer::Install => {
-            let Ok(resource_dir) = app.path().resource_dir() else {
-                return;
-            };
-            if let Ok(out) = install_and_check(store, host_id, &alias, &resource_dir) {
-                let pane = (!out.quiet_installed).then_some(session_id);
-                changed(app, host_id, &out, pane);
+            // A falha já foi gravada e avisada (`Failed`) no caminho.
+            if let Ok(out) = install_and_check(store, notify, host_id, host) {
+                if !out.quiet_installed {
+                    notify(host_id, &out, Some(session_id));
+                }
             }
         }
         Offer::Quiet => {}
@@ -411,7 +611,7 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::process::Command;
 
-    fn run_remove(home: &Path) -> std::process::ExitStatus {
+    fn run_remove(home: &std::path::Path) -> std::process::ExitStatus {
         Command::new("/bin/sh")
             .arg("-c")
             .arg(REMOVE_SCRIPT)
@@ -483,6 +683,391 @@ mod tests {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(3));
+    }
+
+    #[test]
+    fn remover_recusado_diz_o_motivo_no_stderr() {
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        symlink(elsewhere.path(), home.path().join(".tyba")).unwrap();
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(REMOVE_SCRIPT)
+            .arg("tyba-remove")
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("link simbólico"));
+
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".tyba")).unwrap();
+        std::fs::write(home.path().join(locate::REMOTE_INSTALL_DIR), b"x").unwrap();
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(REMOVE_SCRIPT)
+            .arg("tyba-remove")
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(5));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("não é pasta"));
+    }
+
+    // --- As ações sobre um host de mentira (gate do #512) ---
+
+    use std::cell::RefCell;
+
+    const T: Target = Target::LinuxX86_64;
+
+    type KillFn = fn() -> Result<Reached<Killed>, HelloListError>;
+
+    /// Cada passo devolve o que o teste mandou; `calls` registra a ordem.
+    #[derive(Default)]
+    struct FakeHost {
+        located: Option<fn() -> Result<Located, LocateError>>,
+        installed: Option<fn() -> Result<Installed, InstallFail>>,
+        listed: Option<fn() -> Result<HelloList, HelloListError>>,
+        killed: Option<KillFn>,
+        calls: RefCell<Vec<String>>,
+        confirmed: RefCell<Vec<Uuid>>,
+    }
+
+    impl Host for FakeHost {
+        fn locate(&self) -> Result<Located, LocateError> {
+            self.calls.borrow_mut().push("locate".into());
+            (self.located.expect("locate não esperado"))()
+        }
+        fn install(&self, _: Target) -> Result<Installed, InstallFail> {
+            self.calls.borrow_mut().push("install".into());
+            (self.installed.expect("install não esperado"))()
+        }
+        fn hello_list(&self) -> Result<HelloList, HelloListError> {
+            self.calls.borrow_mut().push("hello_list".into());
+            (self.listed.expect("hello_list não esperado"))()
+        }
+        fn kill_all(&self, confirmed: &[Uuid]) -> Result<Reached<Killed>, HelloListError> {
+            self.calls.borrow_mut().push("kill_all".into());
+            *self.confirmed.borrow_mut() = confirmed.to_vec();
+            (self.killed.expect("kill_all não esperado"))()
+        }
+        fn remove_dir(&self) -> Result<(), AppError> {
+            self.calls.borrow_mut().push("rm".into());
+            Ok(())
+        }
+    }
+
+    impl FakeHost {
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    /// Guarda cada aviso ao webview.
+    #[derive(Default)]
+    struct Seen(RefCell<Vec<(String, HostDaemon, Option<SessionId>)>>);
+
+    impl Seen {
+        fn notify(&self) -> impl Fn(&str, &HostDaemon, Option<SessionId>) + '_ {
+            |id: &str, d: &HostDaemon, pane: Option<SessionId>| {
+                self.0.borrow_mut().push((id.into(), d.clone(), pane))
+            }
+        }
+        fn count(&self) -> usize {
+            self.0.borrow().len()
+        }
+        fn last(&self) -> HostDaemon {
+            self.0.borrow().last().expect("avisou").1.clone()
+        }
+    }
+
+    fn daemon_of(store: &Store, host_id: &str) -> Option<Daemon> {
+        state::load(store)
+            .get(host_id)
+            .and_then(|h| h.checked.clone())
+            .map(|c| c.daemon)
+    }
+
+    fn session(id: Uuid) -> hello_list::RemoteSession {
+        hello_list::RemoteSession {
+            id,
+            cols: 80,
+            rows: 24,
+            alive: true,
+            exit_code: None,
+            attached: false,
+        }
+    }
+
+    const ID_A: Uuid = Uuid::from_u128(0xa);
+    const ID_B: Uuid = Uuid::from_u128(0xb);
+
+    /// Gate do #512 (1).
+    #[test]
+    fn remover_com_sessoes_mudadas_nao_apaga_e_grava_as_novas() {
+        let store = Store::open_in_memory().unwrap();
+        state::update(&store, "h-chg", |h| h.consent = Consent::Always).unwrap();
+        let host = FakeHost {
+            killed: Some(|| {
+                Ok(Reached::Talked {
+                    v: 6,
+                    app: tyba_ptyd::VERSION.into(),
+                    socket: "/tmp/tyba-channel-1000/d.sock".into(),
+                    out: Killed::Changed(vec![session(ID_A), session(ID_B)]),
+                })
+            }),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        let err = remove_with(&store, &seen.notify(), "h-chg", &host, &[ID_A]).unwrap_err();
+
+        assert_eq!(err.code, "remote.sessions_changed");
+        assert_eq!(*host.confirmed.borrow(), vec![ID_A]);
+        assert_eq!(host.calls(), vec!["kill_all"], "nada apagado");
+        match daemon_of(&store, "h-chg") {
+            Some(Daemon::Installed {
+                sessions: Some(s), ..
+            }) => assert_eq!(s.iter().map(|s| s.id).collect::<Vec<_>>(), vec![ID_A, ID_B]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(seen.count(), 1, "a tela fica sabendo");
+        assert_eq!(state::load(&store)["h-chg"].consent, Consent::Always);
+    }
+
+    /// Gate do #512 (6).
+    #[test]
+    fn remover_so_apaga_depois_do_kill() {
+        let store = Store::open_in_memory().unwrap();
+        state::update(&store, "h-done", |h| h.consent = Consent::Always).unwrap();
+        let host = FakeHost {
+            killed: Some(|| {
+                Ok(Reached::Talked {
+                    v: 6,
+                    app: tyba_ptyd::VERSION.into(),
+                    socket: "/tmp/tyba-channel-1000/d.sock".into(),
+                    out: Killed::Done(1),
+                })
+            }),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        let out = remove_with(&store, &seen.notify(), "h-done", &host, &[ID_A]).unwrap();
+        assert_eq!(host.calls(), vec!["kill_all", "rm"]);
+        assert_eq!(out.consent, Consent::Ask);
+        assert_eq!(daemon_of(&store, "h-done"), Some(Daemon::Missing));
+        assert_eq!(seen.count(), 1);
+    }
+
+    /// Gate do #512 (6).
+    #[test]
+    fn remover_sem_daemon_conferido_recusa_ou_so_zera() {
+        let refuse: [KillFn; 4] = [
+            || {
+                Ok(Reached::NotReady(Located::Unsupported {
+                    os: "Plan9".into(),
+                    arch: "mips".into(),
+                }))
+            },
+            || {
+                Ok(Reached::NotReady(Located::NoHashTool {
+                    target: T,
+                    path: "p".into(),
+                }))
+            },
+            || {
+                Ok(Reached::NotReady(Located::Mismatch {
+                    target: T,
+                    path: "p".into(),
+                }))
+            },
+            || {
+                Ok(Reached::NotReady(Located::Unsafe {
+                    target: T,
+                    path: "p".into(),
+                    component: locate::Component::TybaDir,
+                    reason: locate::UnsafeReason::Writable,
+                }))
+            },
+        ];
+        let store = Store::open_in_memory().unwrap();
+        for (n, killed) in refuse.into_iter().enumerate() {
+            let id = format!("h-refuse-{n}");
+            state::update(&store, &id, |h| h.consent = Consent::Always).unwrap();
+            let host = FakeHost {
+                killed: Some(killed),
+                ..Default::default()
+            };
+            let seen = Seen::default();
+            let err = remove_with(&store, &seen.notify(), &id, &host, &[]).unwrap_err();
+            let want = if n == 3 {
+                "remote.unsafe"
+            } else {
+                "remote.remove_refused"
+            };
+            assert_eq!(err.code, want);
+            assert_eq!(host.calls(), vec!["kill_all"], "nada apagado ({n})");
+            assert_eq!(seen.count(), 1);
+            assert_eq!(state::load(&store)[&id].consent, Consent::Always);
+        }
+
+        // Nada desta versão lá: só o estado volta ao começo.
+        state::update(&store, "h-missing", |h| h.consent = Consent::Always).unwrap();
+        let host = FakeHost {
+            killed: Some(|| Ok(Reached::NotReady(Located::Missing { target: T }))),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        let out = remove_with(&store, &seen.notify(), "h-missing", &host, &[]).unwrap();
+        assert_eq!(host.calls(), vec!["kill_all"]);
+        assert_eq!(out.consent, Consent::Ask);
+        assert_eq!(seen.count(), 1);
+    }
+
+    /// Gate do #512 (5).
+    #[test]
+    fn conferir_com_erro_de_caminho_nao_sobrescreve() {
+        let store = Store::open_in_memory().unwrap();
+        record(&store, &|_, _, _| {}, "h-tr", Daemon::NoHashTool).unwrap();
+        let transients: [fn() -> Result<HelloList, HelloListError>; 3] = [
+            || {
+                Err(HelloListError::Locate(LocateError::Session(AppError::new(
+                    "ssh.session_required",
+                ))))
+            },
+            || Err(HelloListError::Locate(LocateError::Timeout)),
+            || {
+                Err(HelloListError::Locate(LocateError::Failed {
+                    code: Some(255),
+                    detail: "Connection refused".into(),
+                }))
+            },
+        ];
+        for listed in transients {
+            let host = FakeHost {
+                listed: Some(listed),
+                ..Default::default()
+            };
+            let seen = Seen::default();
+            assert!(check_with(&store, &seen.notify(), "h-tr", &host).is_err());
+            assert_eq!(daemon_of(&store, "h-tr"), Some(Daemon::NoHashTool));
+            assert_eq!(seen.count(), 0);
+        }
+        // O daemon que respondeu errado é sobre o host: fica gravado.
+        let host = FakeHost {
+            listed: Some(|| Err(HelloListError::Daemon("lixo".into()))),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        check_with(&store, &seen.notify(), "h-tr", &host).unwrap();
+        assert!(matches!(
+            daemon_of(&store, "h-tr"),
+            Some(Daemon::Failed { .. })
+        ));
+        assert_eq!(seen.count(), 1);
+    }
+
+    /// Gate do #512 (4).
+    #[test]
+    fn instalar_que_falha_grava_e_avisa() {
+        let store = Store::open_in_memory().unwrap();
+        let host = FakeHost {
+            located: Some(|| Ok(Located::Missing { target: T })),
+            installed: Some(|| Err(InstallFail::Failed("sftp caiu".into()))),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        let err =
+            install_with(&store, &seen.notify(), "h-inst", &host, Choice::Always).unwrap_err();
+        assert_eq!(err.code, "remote.install_failed");
+        assert!(matches!(
+            seen.last().checked.unwrap().daemon,
+            Daemon::Failed { .. }
+        ));
+        assert_eq!(seen.count(), 2, "o consentimento e a falha");
+    }
+
+    /// Gate do #512 (4): a falha da instalação automática ("Sempre") chega
+    /// à tela.
+    #[test]
+    fn instalar_no_login_que_falha_avisa_a_tela() {
+        let store = Store::open_in_memory().unwrap();
+        let host = FakeHost {
+            located: Some(|| Ok(Located::Missing { target: T })),
+            installed: Some(|| Err(InstallFail::Failed("sem espaço".into()))),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        let offered = RefCell::new(0);
+        offer_on_login(
+            &store,
+            &seen.notify(),
+            &|_| *offered.borrow_mut() += 1,
+            SessionId::new_v4(),
+            "h-login",
+            &host,
+            Offer::Install,
+        );
+        assert_eq!(*offered.borrow(), 0);
+        assert_eq!(host.calls(), vec!["locate", "locate", "install"]);
+        assert!(matches!(
+            seen.last().checked.unwrap().daemon,
+            Daemon::Failed { .. }
+        ));
+        assert!(matches!(
+            daemon_of(&store, "h-login"),
+            Some(Daemon::Failed { .. })
+        ));
+    }
+
+    /// Gate do #512 (3).
+    #[test]
+    fn esquecer_o_host_avisa_so_se_havia_entrada() {
+        let store = Store::open_in_memory().unwrap();
+        state::update(&store, "h-fg", |h| h.consent = Consent::Always).unwrap();
+        let seen = Seen::default();
+        forget_with(&store, &seen.notify(), "h-fg").unwrap();
+        assert_eq!(seen.count(), 1);
+        assert_eq!(seen.last(), HostDaemon::default());
+        assert!(!state::load(&store).contains_key("h-fg"));
+        forget_with(&store, &seen.notify(), "h-fg").unwrap();
+        assert_eq!(seen.count(), 1);
+    }
+
+    /// Gate do #512 (3).
+    #[test]
+    fn destino_mudado_e_hostname_usuario_porta_ou_salto() {
+        let base: crate::ssh::Host = serde_json::from_value(serde_json::json!({
+            "id": "h", "alias": "a", "hostname": "build.exemplo",
+            "created_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let with = |f: &dyn Fn(&mut crate::ssh::Host)| {
+            let mut h = base.clone();
+            f(&mut h);
+            h
+        };
+        assert!(!destination_changed(&base, &base));
+        assert!(!destination_changed(
+            &base,
+            &with(&|h| h.alias = "b".into())
+        ));
+        assert!(!destination_changed(
+            &base,
+            &with(&|h| h.notes = Some("n".into()))
+        ));
+        assert!(destination_changed(
+            &base,
+            &with(&|h| h.hostname = "outro.exemplo".into())
+        ));
+        assert!(destination_changed(
+            &base,
+            &with(&|h| h.username = Some("u".into()))
+        ));
+        assert!(destination_changed(&base, &with(&|h| h.port = Some(2222))));
+        assert!(destination_changed(
+            &base,
+            &with(&|h| h.proxy_jump = Some("j".into()))
+        ));
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //! - `tyba-ptyd _daemon [--socket <caminho>]` — o mesmo daemon do
 //!   `tyba _daemon` do app.
 //! - `tyba-ptyd _remote ensure [--socket <caminho>]` — acha ou sobe o daemon
-//!   e imprime `{"socket", "v", "app", "pid"}` numa linha.
+//!   e imprime `{"socket", "v", "app", "pid"}` numa linha (mais `"also"`
+//!   quando o daemon do remoto está vivo ao lado do de mesa).
 //!
 //! Sem `--socket`, o endereço é o do remoto ([`tyba_ptyd::paths::remote_daemon_sockets`]).
 //! Com `--socket`, o caminho é absoluto e a pasta já é privada.

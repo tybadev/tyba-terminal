@@ -227,6 +227,7 @@ fn ensure_reuses_a_live_desktop_daemon_before_starting_one() {
     let socket = fallback.socket();
     let reused = fallback.ensure_lib(&socket, Some(&desktop_socket)).unwrap();
     assert_eq!(reused, first);
+    assert_eq!(reused.also, None, "nada vivo na /tmp");
     assert!(
         std::fs::symlink_metadata(&socket).is_err(),
         "nada subiu na /tmp"
@@ -237,6 +238,28 @@ fn ensure_reuses_a_live_desktop_daemon_before_starting_one() {
     let started = fallback.ensure_lib(&socket, Some(&desktop_socket)).unwrap();
     assert_eq!(started.socket, socket.to_str().unwrap());
     assert_ne!(started.pid, first.pid);
+}
+
+/// O de mesa e o do remoto vivos ao mesmo tempo: o `ensure` devolve o de
+/// mesa e diz do outro em `also` (o "Remover" encerra os dois).
+#[test]
+fn ensure_reports_the_remote_daemon_alive_beside_the_desktop_one() {
+    let mut desktop = Sandbox::new();
+    let desktop_socket = desktop.socket();
+    let first = desktop.ensure_lib(&desktop_socket, None).unwrap();
+    let mut remote = Sandbox::new();
+    let socket = remote.socket();
+    let own = remote.ensure_lib(&socket, None).unwrap();
+    assert_ne!(own.pid, first.pid);
+
+    let got = remote.ensure_lib(&socket, Some(&desktop_socket)).unwrap();
+    assert_eq!(got.socket, desktop_socket.to_str().unwrap());
+    assert_eq!(got.also.as_deref(), socket.to_str());
+
+    // Pasta do remoto aberta: não passa pela conferência, não vai junto.
+    std::fs::set_permissions(&remote.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let got = remote.ensure_lib(&socket, Some(&desktop_socket)).unwrap();
+    assert_eq!(got.also, None);
 }
 
 #[test]
