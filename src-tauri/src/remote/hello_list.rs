@@ -348,8 +348,10 @@ fn trust(stream: UnixStream) -> Result<UnixStream, Talk> {
     let own_uid = unsafe { libc::getuid() };
     // Sem credencial legível o lado de lá já fechou: no macOS o `ssh` larga
     // o socket logo depois do `connect` quando o servidor recusa o túnel, e
-    // ler o par dá erro. Conta como EOF (o chamador refaz o `ensure` ou vai
-    // pela ponte); este socket nunca é usado. Par lido e de outro dono é
+    // o pid do par passa a dar ENOTCONN (o uid continua legível, mas o
+    // `peer_cred` precisa dos dois). Conta como EOF (o chamador refaz o
+    // `ensure` ou vai pela ponte); este socket nunca é lido. No Linux o
+    // `SO_PEERCRED` segue legível e nada muda. Par lido e de outro dono é
     // falha.
     let Some(cred) = crate::hook_ipc::peercred::peer_cred(&stream) else {
         return Err(Talk::Eof);
@@ -714,19 +716,21 @@ mod tests {
     use std::sync::Arc;
     use tyba_ptyd::protocol::{Opaque, Sweep, PROTOCOL_VERSION};
 
-    /// O par que já fechou não vira "não é deste usuário": no macOS a
-    /// credencial deixa de ser legível e isso é EOF (vai pela ponte); onde
-    /// ela continua legível, o socket do próprio dono passa.
+    /// O par que já fechou não vira "não é deste usuário": no macOS o pid
+    /// do par dá ENOTCONN e isso é EOF (vai pela ponte); no Linux a
+    /// credencial segue legível e o socket do próprio dono passa. Par vivo
+    /// passa nos dois.
     #[test]
     fn par_fechado_antes_da_conferencia_e_eof_nunca_falha() {
+        let (alive, _peer) = UnixStream::pair().unwrap();
+        assert!(trust(alive).is_ok(), "par vivo do dono passa");
+
         let (mine, theirs) = UnixStream::pair().unwrap();
         drop(theirs);
-        let readable = crate::hook_ipc::peercred::peer_cred(&mine).is_some();
-        match trust(mine) {
-            Ok(_) => assert!(readable),
-            Err(Talk::Eof) => assert!(!readable),
-            Err(other) => panic!("{other:?}"),
-        }
+        #[cfg(target_os = "macos")]
+        assert!(matches!(trust(mine), Err(Talk::Eof)));
+        #[cfg(target_os = "linux")]
+        assert!(trust(mine).is_ok());
     }
 
     /// O master falso: liga o socket local e repassa cada conexão ao socket
