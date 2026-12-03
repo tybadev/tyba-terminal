@@ -6,6 +6,7 @@ import type {
   SessionId,
   TypedSshDetected,
 } from "./ipc";
+import type { PaneDaemonNote } from "./remoteDaemon";
 
 /**
  * A lista vazia, com identidade fixa.
@@ -56,6 +57,11 @@ export interface SessionBlocksData {
   sshNoteAlias: string | null;
   /** A troca no mesmo pane, quando esta sessão substituiu um shell — a referência do estado do `App`. */
   swapMark: ReplacedShell | null;
+  /** O cartão do daemon remoto neste pane — a referência do estado do `App`. */
+  daemonNote: PaneDaemonNote | null;
+  /** Alias e usuário do Host do cartão (texto do cadastro). */
+  daemonNoteAlias: string | null;
+  daemonNoteUser: string | null;
 }
 
 /**
@@ -86,6 +92,9 @@ export function sessionBlocksData(input: {
   sshNote?: TypedSshDetected | null;
   sshNoteAlias?: string | null;
   swapMark?: ReplacedShell | null;
+  daemonNote?: PaneDaemonNote | null;
+  daemonNoteAlias?: string | null;
+  daemonNoteUser?: string | null;
 }): SessionBlocksData {
   return {
     sessionId: input.session.id,
@@ -112,5 +121,8 @@ export function sessionBlocksData(input: {
     sshNote: input.sshNote ?? null,
     sshNoteAlias: input.sshNoteAlias ?? null,
     swapMark: input.swapMark ?? null,
+    daemonNote: input.daemonNote ?? null,
+    daemonNoteAlias: input.daemonNoteAlias ?? null,
+    daemonNoteUser: input.daemonNoteUser ?? null,
   };
 }

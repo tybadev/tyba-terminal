@@ -4,7 +4,7 @@
 
 import { emit } from "@tauri-apps/api/event";
 
-import type { DrawerState, Host, HostGroup, LayoutState, RepoSnapshot, Session, Workspace } from "../lib/ipc";
+import type { DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
 import {
   BLOCKS,
   HOME,
@@ -125,6 +125,8 @@ const themeState = () => ({
 const PREFS: Record<string, string> = { "pref.code.show_containers": "on" };
 const LSP_READY = { state: "ready", server: "typescript", diagnostics: 0, truncated: false };
 
+const REMOTE_DAEMON_STATES: Record<string, RemoteHostDaemon> = {};
+
 const handlers: Record<string, Handler> = {
   boot_snapshot: () => ({
     ready: true,
@@ -176,6 +178,9 @@ const handlers: Record<string, Handler> = {
   update_check: () => null,
   config_warnings: () => [],
   list_hosts: () => HOSTS,
+  // Quadro RemotoR1: a última conferência guardada; as ações devolvem o mesmo.
+  remote_daemon_states: () => REMOTE_DAEMON_STATES,
+  remote_daemon_check: ({ hostId }) => REMOTE_DAEMON_STATES[String(hostId)],
   list_host_groups: () => HOST_GROUPS,
   list_recent_folders: () => [],
   list_approvals: () => [],
@@ -362,7 +367,10 @@ export function setup(opts: {
   snapshots?: RepoSnapshot[];
   /** Hosts e grupos SSH só deste cenário, no lugar dos de sempre. */
   hosts?: { hosts: Host[]; groups: HostGroup[] };
+  /** O daemon remoto de cada Host (quadro RemotoR1). */
+  remoteDaemons?: Record<string, RemoteHostDaemon>;
 }): void {
+  if (opts.remoteDaemons) Object.assign(REMOTE_DAEMON_STATES, opts.remoteDaemons);
   if (opts.hosts) {
     HOSTS.splice(0, HOSTS.length, ...opts.hosts.hosts);
     HOST_GROUPS.splice(0, HOST_GROUPS.length, ...opts.hosts.groups);

@@ -8,6 +8,8 @@ import {
 } from "./ActiveBlock";
 import { BLOCK_GAP_PX, BlockList } from "./BlockList";
 import { SshTypedNote, type SshNoteAction } from "./SshTypedNote";
+import { RemoteDaemonNote } from "./RemoteDaemonNote";
+import type { DaemonNoteAction } from "../lib/remoteDaemon";
 import { LIVE_PAD_Y_PX } from "./TerminalView";
 import type { PaneId, SessionId } from "../lib/ipc";
 import type { SessionBlocksData } from "../lib/sessionBlocks";
@@ -32,6 +34,8 @@ interface Props extends SessionBlocksData {
   onHeaderPx: (id: SessionId, px: number) => void;
   /** Resposta ao aviso do `ssh` digitado; a sessão vai junto, como no `onInject`. */
   onSshNote: (sessionId: SessionId, action: SshNoteAction) => void;
+  /** Resposta ao cartão do daemon remoto; a sessão vai junto, como no `onInject`. */
+  onDaemonNote: (sessionId: SessionId, action: DaemonNoteAction) => void;
 }
 
 /**
@@ -75,12 +79,16 @@ export const SessionBlocks = memo(function SessionBlocks({
   sshNote,
   sshNoteAlias,
   swapMark,
+  daemonNote,
+  daemonNoteAlias,
+  daemonNoteUser,
   onInject,
   onFocusPane,
   onPick,
   onClearPick,
   onHeaderPx,
   onSshNote,
+  onDaemonNote,
 }: Props) {
   const pane = useMemo(
     () => ({ left, top, width, height }),
@@ -109,6 +117,19 @@ export const SessionBlocks = memo(function SessionBlocks({
     (action: SshNoteAction) => onSshNote(sessionId, action),
     [onSshNote, sessionId],
   );
+  // Elemento memoizado: a `BlockList` é `memo` e o recebe como prop.
+  const daemonCard = useMemo(
+    () =>
+      daemonNote && daemonNoteAlias ? (
+        <RemoteDaemonNote
+          note={daemonNote}
+          alias={daemonNoteAlias}
+          user={daemonNoteUser}
+          onAction={(action) => onDaemonNote(sessionId, action)}
+        />
+      ) : null,
+    [daemonNote, daemonNoteAlias, daemonNoteUser, onDaemonNote, sessionId],
+  );
   const reportHeaderPx = useCallback(
     (px: number) => onHeaderPx(sessionId, px),
     [onHeaderPx, sessionId],
@@ -130,6 +151,7 @@ export const SessionBlocks = memo(function SessionBlocks({
         cellWidthPx={cellWidthPx}
         opened={opened}
         swapMark={swapMark}
+        tail={daemonCard}
         onInject={active ? inject : undefined}
         onActivate={active ? undefined : activate}
         marked={marked}

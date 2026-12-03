@@ -143,6 +143,8 @@ import {
   targetLabel,
 } from "./lib/typedSsh";
 import type { SshNoteAction } from "./components/SshTypedNote";
+import { daemonRow, type DaemonNoteAction, type PaneDaemonNote } from "./lib/remoteDaemon";
+import { RemoteDaemonNote } from "./components/RemoteDaemonNote";
 import { SshSwapToast } from "./components/SshSwap";
 import { DockerIcon } from "./components/icons/DockerIcon";
 import { NewSessionPrompt } from "./components/NewSessionPrompt";
@@ -258,6 +260,11 @@ import {
   onSessionCommand,
   onSessionCwd,
   onTypedSshDetected,
+  onRemoteDaemonChanged,
+  onRemoteDaemonOffer,
+  remoteDaemonConsent,
+  remoteDaemonInstall,
+  remoteDaemonQuiet,
   sshTypedDeny,
   type TypedSshDetected,
   type ReplacedShell,
@@ -4096,6 +4103,86 @@ export default function App() {
     [sshNotes, openDetectedHost, connectToHost, t],
   );
 
+  // O daemon do TYBA no host (RemotoR1, quadros 1 e 3): o core decide se o
+  // cartão sai (`remote-daemon://offer`) e quando a instalação automática do
+  // "Sempre" mostra o resultado (`installed_in`); aqui só se mostra e responde.
+  const [daemonNotes, setDaemonNotes] = useState<Record<SessionId, PaneDaemonNote>>({});
+  const daemonNotesRef = useRef(daemonNotes);
+  daemonNotesRef.current = daemonNotes;
+  useEffect(() => {
+    let disposed = false;
+    const offs: (() => void)[] = [];
+    const keep = (un: () => void) => (disposed ? un() : offs.push(un));
+    void onRemoteDaemonOffer((e) =>
+      setDaemonNotes((prev) => ({
+        ...prev,
+        [e.session_id]: { kind: "offer", hostId: e.host_id, target: e.target, busy: false },
+      })),
+    ).then(keep);
+    void onRemoteDaemonChanged((e) => {
+      const pane = e.installed_in;
+      if (!pane) return;
+      setDaemonNotes((prev) => ({
+        ...prev,
+        [pane]: { kind: "installed", hostId: e.host_id, daemon: e.daemon },
+      }));
+    }).then(keep);
+    return () => {
+      disposed = true;
+      offs.forEach((off) => off());
+    };
+  }, []);
+  const answerDaemonNote = useCallback(
+    (sessionId: SessionId, action: DaemonNoteAction) => {
+      const note = daemonNotesRef.current[sessionId];
+      if (!note) return;
+      const drop = () =>
+        setDaemonNotes((prev) => {
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+      const fail = (e: unknown) => toastError(t("remoteDaemonActionFailed"), translateError(e, t));
+      switch (action) {
+        case "install":
+        case "always": {
+          if (note.kind !== "offer") return;
+          setDaemonNotes((prev) => ({ ...prev, [sessionId]: { ...note, busy: true } }));
+          void remoteDaemonInstall(note.hostId, action === "always" ? "always" : "once")
+            .then((daemon) => {
+              if (daemon.checked?.daemon.state === "installed") {
+                setDaemonNotes((prev) => ({
+                  ...prev,
+                  [sessionId]: { kind: "installed", hostId: note.hostId, daemon },
+                }));
+                return;
+              }
+              drop();
+              toastError(t("remoteDaemonInstallFailed"), t(daemonRow(daemon).labelKey));
+            })
+            .catch((e) => {
+              setDaemonNotes((prev) => ({ ...prev, [sessionId]: { ...note, busy: false } }));
+              toastError(t("remoteDaemonInstallFailed"), translateError(e, t));
+            });
+          return;
+        }
+        case "never":
+          drop();
+          void remoteDaemonConsent(note.hostId, "never").catch(fail);
+          return;
+        case "quiet":
+          drop();
+          void remoteDaemonQuiet(note.hostId).catch(fail);
+          return;
+        case "not_now":
+        case "got_it":
+          drop();
+          return;
+      }
+    },
+    [t],
+  );
+
   const newAgentSession = useCallback(
     async (
       cwd: string,
@@ -6235,6 +6322,11 @@ export default function App() {
     const terminalBox =
       pane && blocked ? termRect(pane) : pane;
     const detected = detectedBySession.get(s.id) ?? null;
+    // O cartão do daemon remoto deste pane e o Host dele (RemotoR1).
+    const daemonNote = daemonNotes[s.id];
+    const daemonHost = daemonNote
+      ? sshHosts.find((h) => h.id === daemonNote.hostId)
+      : undefined;
     const sshHostId =
       s.kind.type === "ssh" ? s.kind.host_id : null;
     const resumeInvite = showAgentResumeInvite(
@@ -6416,6 +6508,16 @@ export default function App() {
             sessionId={s.id}
             transport={transports[s.id] ?? INITIAL_TRANSPORT}
             remoteNotice={bare ? null : remoteNotice}
+            paneCard={
+              !bare && !blocked && daemonNote && daemonHost ? (
+                <RemoteDaemonNote
+                  note={daemonNote}
+                  alias={daemonHost.alias}
+                  user={daemonHost.username}
+                  onAction={(action) => answerDaemonNote(s.id, action)}
+                />
+              ) : null
+            }
             resumeNotice={
               !bare && resumeInvite && s.kind.type === "agent"
                 ? { binary: agentBinaryName(s.kind.runner) }
@@ -6594,6 +6696,9 @@ export default function App() {
                 sshNoteAlias:
                   sshHosts.find((h) => h.id === sshNotes[s.id]?.host_id)?.alias ?? null,
                 swapMark: swapMarks[s.id],
+                daemonNote: daemonNote ?? null,
+                daemonNoteAlias: daemonHost?.alias ?? null,
+                daemonNoteUser: daemonHost?.username ?? null,
               })}
               onInject={injectInto}
               onFocusPane={bare ? noFocusPane : focusPane}
@@ -6601,6 +6706,7 @@ export default function App() {
               onClearPick={clearPick}
               onHeaderPx={reportHeaderPx}
               onSshNote={answerSshNote}
+              onDaemonNote={answerDaemonNote}
             />
           )}
           {/* Gaveta Fila/Agentes, só no pane ATIVO com agente (a sessão de

@@ -681,6 +681,8 @@ interface Props {
   opened?: { cwd: string | null; atMs: number | null };
   /** A sessão integrada que substituiu o shell do `ssh` digitado: a marca vai acima do cartão-zero. */
   swapMark?: ReplacedShell | null;
+  /** O cartão do daemon remoto (RemotoR1): depois do último bloco, colado no prompt. Estável (useMemo). */
+  tail?: React.ReactNode;
 }
 
 /**
@@ -705,6 +707,7 @@ export const BlockList = memo(function BlockList({
   cellWidthPx,
   opened,
   swapMark,
+  tail,
   onInject,
   onActivate,
   marked,
@@ -1144,6 +1147,7 @@ export const BlockList = memo(function BlockList({
               </div>
             ))}
           </div>
+          {tail}
         </div>
       </div>
 

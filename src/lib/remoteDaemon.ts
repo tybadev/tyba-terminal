@@ -1,0 +1,141 @@
+import type { RemoteDaemon, RemoteHostDaemon, RemoteSession, RemoteTarget } from "./ipc";
+
+/**
+ * Como a linha do Host em Configurações › Hosts SSH mostra o daemon remoto
+ * (quadro 2 de RemotoR1). Só tradução do estado que o core guardou
+ * (`remote::state`) em texto e botão; nenhuma decisão de instalar mora aqui.
+ */
+export type DaemonTone = "green" | "faint" | "amber" | "red";
+
+export interface DaemonRow {
+  tone: DaemonTone;
+  /** Bolinha vazada: estado sem daemon de pé. */
+  hollow: boolean;
+  labelKey: string;
+  labelParams?: Record<string, string>;
+  /** O botão entre o estado e o Editar. */
+  action: "install" | "allow" | null;
+  /** O motivo na linha de baixo (slot `below`), com "Conferir de novo" quando cabe. */
+  reason: { key: string; params?: Record<string, string>; recheck: boolean } | null;
+  /** Instalado: a seta que abre o detalhe. */
+  detail: boolean;
+}
+
+const COMPONENT_PATH: Record<Extract<RemoteDaemon, { state: "unsafe" }>["component"], string> = {
+  home: "~",
+  tyba_dir: "~/.tyba",
+  install_dir: "~/.tyba/remote-server",
+  binary: "~/.tyba/remote-server/tyba-ptyd",
+};
+
+/** `Darwin` do `uname` como o dono lê. */
+function osLabel(os: string): string {
+  return os === "Darwin" ? "macOS" : os;
+}
+
+export function daemonRow(host: RemoteHostDaemon | undefined): DaemonRow {
+  const base = { action: null, reason: null, detail: false } as const;
+  if (host?.consent.kind === "never") {
+    return { ...base, tone: "faint", hollow: true, labelKey: "remoteDaemonNever", action: "allow" };
+  }
+  const daemon = host?.checked?.daemon;
+  if (!daemon) {
+    return { ...base, tone: "faint", hollow: true, labelKey: "remoteDaemonUnchecked" };
+  }
+  switch (daemon.state) {
+    case "installed":
+      return {
+        ...base,
+        tone: "green",
+        hollow: false,
+        labelKey: "remoteDaemonInstalled",
+        labelParams: { version: daemon.version },
+        detail: true,
+      };
+    case "missing":
+      return { ...base, tone: "faint", hollow: true, labelKey: "remoteDaemonMissing", action: "install" };
+    case "unsupported":
+      return {
+        ...base,
+        tone: "faint",
+        hollow: true,
+        labelKey: "remoteDaemonUnsupported",
+        reason: {
+          key: "remoteDaemonUnsupportedReason",
+          params: { os: osLabel(daemon.os), arch: daemon.arch },
+          recheck: false,
+        },
+      };
+    case "no_hash_tool":
+      return {
+        ...base,
+        tone: "faint",
+        hollow: true,
+        labelKey: "remoteDaemonUnsupported",
+        reason: { key: "remoteDaemonNoHashReason", recheck: false },
+      };
+    case "unsafe": {
+      const path = COMPONENT_PATH[daemon.component];
+      return {
+        ...base,
+        tone: "red",
+        hollow: false,
+        labelKey: "remoteDaemonUnsafe",
+        reason: {
+          key: daemon.reason === "writable" ? "remoteDaemonUnsafeWritable" : "remoteDaemonUnsafeOther",
+          params: { path, why: `remoteDaemonWhy_${daemon.reason}` },
+          recheck: true,
+        },
+      };
+    }
+    case "failed":
+      return {
+        ...base,
+        tone: "amber",
+        hollow: false,
+        labelKey: "remoteDaemonFailed",
+        reason: { key: "remoteDaemonFailedReason", params: { detail: daemon.detail }, recheck: true },
+      };
+  }
+}
+
+/** "Linux x86_64" — o chip do cartão de consentimento. */
+export function targetLabel(target: RemoteTarget): string {
+  return {
+    linux_x86_64: "Linux x86_64",
+    linux_aarch64: "Linux aarch64",
+    macos_x86_64: "macOS x86_64",
+    macos_aarch64: "macOS arm64",
+  }[target];
+}
+
+/** Sessões vivas e, delas, as anexadas em outro TYBA: o que o "Remover" encerra. */
+export function liveCounts(sessions: RemoteSession[] | null | undefined): {
+  alive: number;
+  attached: number;
+} {
+  const alive = (sessions ?? []).filter((s) => s.alive);
+  return { alive: alive.length, attached: alive.filter((s) => s.attached).length };
+}
+
+/** "hoje 14:03" ou "02/12 14:03": quando foi a última conferência. */
+export function checkedAt(ms: number, now: number = Date.now()): { key: string; time: string; date: string } {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const date = `${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
+  return { key: new Date(now).toDateString() === d.toDateString() ? "remoteDaemonCheckedToday" : "remoteDaemonCheckedOn", time, date };
+}
+
+/** O cartão do daemon no pane de uma sessão integrada (quadros 1 e 3). */
+export type PaneDaemonNote =
+  | { kind: "offer"; hostId: string; target: RemoteTarget; busy: boolean }
+  | { kind: "installed"; hostId: string; daemon: RemoteHostDaemon };
+
+export type DaemonNoteAction = "install" | "always" | "not_now" | "never" | "got_it" | "quiet";
+
+/** A pasta do socket sem a barra final ("/tmp/tyba-channel-1000"), como o aviso de linger cita. */
+export function socketDirLabel(dir: string | null): string {
+  if (!dir) return "";
+  return dir.length > 1 ? dir.replace(/\/+$/, "") : dir;
+}

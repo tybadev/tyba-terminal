@@ -13,6 +13,7 @@ import type {
   PrDetail,
   PrListItem,
   PrPage,
+  RemoteHostDaemon,
   RunLog,
   Session,
   SubagentRun,
@@ -663,3 +664,59 @@ export const SSH_HOSTS: Host[] = [
   sshHost({ id: "host-vps", alias: "vps-lab", hostname: "192.0.2.24", username: "root", color: "violet", last_connected_at: ago(3 * DAY) }),
   sshHost({ id: "host-pi", alias: "raspberry", hostname: "192.0.2.50", username: "pi", port: 2222, identity_file: "~/.ssh/id_rsa", position: 1 }),
 ];
+
+/** Quadro RemotoR1: um host por estado do daemon (sintéticos, domínio `exemplo`). */
+export const REMOTE_HOSTS: Host[] = [
+  sshHost({ id: "host-build", alias: "build-01", hostname: "build-01.exemplo", username: "dev", port: 22 }),
+  sshHost({ id: "host-gpu", alias: "gpu-02", hostname: "gpu-02.exemplo", username: "ml", port: 2222, position: 1 }),
+  sshHost({ id: "host-ci", alias: "ci-03", hostname: "ci-03.exemplo", username: "ci", port: 22, position: 2 }),
+  sshHost({ id: "host-legado", alias: "legado-04", hostname: "legado-04.exemplo", username: "dev", port: 22, position: 3 }),
+  sshHost({ id: "host-mac", alias: "mac-05", hostname: "mac-05.exemplo", username: "dev", port: 22, position: 4 }),
+  sshHost({ id: "host-stage", alias: "stage-06", hostname: "stage-06.exemplo", username: "deploy", port: 22, position: 5 }),
+];
+
+const remoteSession = (id: string, cols: number, rows: number, alive: boolean, attached: boolean) => ({
+  id,
+  cols,
+  rows,
+  alive,
+  exit_code: alive ? null : 0,
+  attached,
+});
+
+export const REMOTE_DAEMONS: Record<string, RemoteHostDaemon> = {
+  "host-build": {
+    consent: { kind: "always" },
+    quiet_installed: false,
+    checked: {
+      at_ms: new Date(new Date(NOW).setHours(14, 3, 0, 0)).getTime(),
+      daemon: {
+        state: "installed",
+        version: "2.0.1",
+        path: "~/.tyba/remote-server/tyba-ptyd-2.0.1",
+        socket_dir: "/tmp/tyba-channel-1000/",
+        linger: false,
+        link: "forwarded",
+        sessions: [
+          remoteSession("7f3a91c2-0000-4000-8000-000000000001", 132, 38, true, true),
+          remoteSession("b04e6d17-0000-4000-8000-000000000002", 120, 36, true, false),
+          remoteSession("e91c0a5f-0000-4000-8000-000000000003", 80, 24, false, false),
+        ],
+      },
+    },
+  },
+  "host-gpu": { consent: { kind: "ask" }, quiet_installed: false, checked: { at_ms: NOW, daemon: { state: "missing" } } },
+  "host-ci": { consent: { kind: "never" }, quiet_installed: false, checked: null },
+  // "Outra versão" ainda chega do core como "Sem daemon" (escolha 5).
+  "host-legado": { consent: { kind: "ask" }, quiet_installed: false, checked: { at_ms: NOW, daemon: { state: "missing" } } },
+  "host-mac": {
+    consent: { kind: "ask" },
+    quiet_installed: false,
+    checked: { at_ms: NOW, daemon: { state: "unsupported", os: "Darwin", arch: "arm64" } },
+  },
+  "host-stage": {
+    consent: { kind: "ask" },
+    quiet_installed: false,
+    checked: { at_ms: NOW, daemon: { state: "unsafe", component: "tyba_dir", reason: "writable" } },
+  },
+};
