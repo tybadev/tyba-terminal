@@ -12469,6 +12469,18 @@ pub fn run() {
             app.manage(orbit_runs);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             app.manage(daemon::previous::Left::default());
+            // Os links com o daemon de cada host SSH (R2, bloco 2). Sem
+            // chamador de `connect` até o bloco 3; o `forget` já vale.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            match remote::link::LinkEnv::real() {
+                Ok(env) => {
+                    let handle = app.handle().clone();
+                    app.manage(remote::link::Links::new(env, move |event| {
+                        let _ = handle.emit(remote::link::EVENT_LINK, event);
+                    }));
+                }
+                Err(e) => eprintln!("[tyba] links remotos desligados: {e}"),
+            }
             app.manage(EndingAll::default());
             app.manage(orbit::service::ServiceLogs::default());
             app.manage(orbit::service::StartedContainers::default());

@@ -88,6 +88,12 @@ impl Bridge {
         })
     }
 
+    /// O `ssh` da ponte segue de pé? O stderr dele só acaba quando ele sai
+    /// (ou é colhido): conta no teto do `RemoteLink` só a ponte viva.
+    pub(super) fn alive(&self) -> bool {
+        !self.reaped && self.stderr.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
     /// A ponta que fala com o daemon, como o socket encaminhado.
     pub(super) fn stream(&self) -> &UnixStream {
         &self.stream
@@ -145,7 +151,6 @@ impl Bridge {
 /// com o grupo quando ela é largada. `socket` é o do `_remote ensure`,
 /// conferido de novo pelo [`Bridge::open`] a cada conexão; `path`, o
 /// binário que o `locate` conferiu. Quem monta é o `RemoteLink` (bloco 2).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct BridgeDial {
     pub make: std::sync::Arc<dyn Fn() -> Command + Send + Sync>,
     pub alias: String,
@@ -153,14 +158,23 @@ pub(crate) struct BridgeDial {
     pub socket: String,
 }
 
+impl BridgeDial {
+    /// Uma ponte nova, para quem quer acompanhar a vida dela (o teto do
+    /// `RemoteLink`).
+    pub(super) fn open(&self) -> Result<std::sync::Arc<Bridge>, String> {
+        Bridge::open(&*self.make, &self.alias, &self.path, &self.socket)
+            .map(std::sync::Arc::new)
+            .map_err(|e| e.to_string())
+    }
+}
+
 impl crate::daemon::client::Dial for BridgeDial {
     fn dial(&self) -> Result<(UnixStream, crate::daemon::client::Keep), String> {
-        let bridge = Bridge::open(&*self.make, &self.alias, &self.path, &self.socket)
-            .map_err(|e| e.to_string())?;
+        let bridge = self.open()?;
         // O `shutdown` do `Drop` vale para o socket, não só para esta cópia:
         // largar a ponte fecha a conexão que o cliente usa.
         let stream = bridge.stream().try_clone().map_err(|e| e.to_string())?;
-        Ok((stream, std::sync::Arc::new(bridge)))
+        Ok((stream, bridge))
     }
 }
 

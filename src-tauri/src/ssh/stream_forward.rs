@@ -31,6 +31,9 @@ pub struct StreamForward {
     pub alias: String,
     pub local: PathBuf,
     pub remote: String,
+    /// Qual registro deste socket local o valor conta: depois de um
+    /// [`invalidate`], o cancel de um valor velho não mexe no forward novo.
+    generation: u64,
 }
 
 #[derive(Debug)]
@@ -218,9 +221,23 @@ fn private_dir(dir: &Path) -> Result<(), StreamForwardError> {
 
 /// Quantos valores [`StreamForward`] seguram cada socket local. O lock fica
 /// preso durante as chamadas ao `ssh`: um pedido não desfaz o do outro.
-fn registry() -> &'static parking_lot::Mutex<HashMap<PathBuf, usize>> {
-    static REGISTRY: OnceLock<parking_lot::Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+/// Junto da contagem, a geração do registro ([`invalidate`]).
+fn registry() -> &'static parking_lot::Mutex<HashMap<PathBuf, (usize, u64)>> {
+    static REGISTRY: OnceLock<parking_lot::Mutex<HashMap<PathBuf, (usize, u64)>>> = OnceLock::new();
     REGISTRY.get_or_init(Default::default)
+}
+
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// O destino do host mudou ou o daemon foi removido (R2, gate do #518): o
+/// próximo [`forward_in`] deste socket local não herda o forward de pé, e
+/// refaz `cancel` + `forward`. Os valores velhos seguem válidos para o
+/// próprio cancel, que não toca no registro novo.
+pub(crate) fn invalidate(local: &Path) {
+    registry().lock().remove(local);
 }
 
 fn is_socket(path: &Path) -> bool {
@@ -236,15 +253,17 @@ pub(crate) fn forward_in(
 ) -> Result<StreamForward, StreamForwardError> {
     validate_remote_socket(remote)?;
     private_dir(dir)?;
-    let fwd = StreamForward {
+    let mut fwd = StreamForward {
         alias: alias.to_string(),
         local: local_socket_path(dir, alias, remote)?,
         remote: remote.to_string(),
+        generation: 0,
     };
     let mut registry = registry().lock();
-    if let Some(count) = registry.get_mut(&fwd.local) {
+    if let Some((count, generation)) = registry.get_mut(&fwd.local) {
         if *count > 0 && is_socket(&fwd.local) {
             *count += 1;
+            fwd.generation = *generation;
             return Ok(fwd);
         }
     }
@@ -256,7 +275,11 @@ pub(crate) fn forward_in(
     if out.status.success() {
         // Arquivo sumido com referências vivas: elas voltam a valer com o
         // forward refeito, e continuam contadas.
-        *registry.entry(fwd.local.clone()).or_insert(0) += 1;
+        let entry = registry
+            .entry(fwd.local.clone())
+            .or_insert((0, next_generation()));
+        entry.0 += 1;
+        fwd.generation = entry.1;
         Ok(fwd)
     } else {
         Err(classify_failure(&out.stderr))
@@ -270,7 +293,9 @@ pub(crate) fn cancel_in(
 ) -> Result<(), StreamForwardError> {
     let mut registry = registry().lock();
     match registry.get_mut(&fwd.local) {
-        Some(count) if *count > 1 => {
+        // Um registro mais novo (depois do `invalidate`): não é deste valor.
+        Some((_, generation)) if *generation != fwd.generation => return Ok(()),
+        Some((count, _)) if *count > 1 => {
             *count -= 1;
             return Ok(());
         }
@@ -579,6 +604,36 @@ mod tests {
         cancel_in(&ssh.make(), dir.path(), b).unwrap();
         assert!(std::fs::symlink_metadata(&local).is_err());
         assert!(ssh.argv().last().unwrap().starts_with("-O cancel"));
+        assert!(!registry().lock().contains_key(&local));
+    }
+
+    /// Depois do `invalidate` (host esquecido), o próximo pedido não herda o
+    /// forward de pé: refaz `cancel` + `forward`. O cancel do valor velho não
+    /// derruba o novo.
+    #[test]
+    fn invalidado_nao_e_herdado_e_o_cancel_velho_nao_derruba_o_novo() {
+        let ssh = FakeSsh::new(BIND_LOCAL);
+        let dir = short_dir();
+        let old = forward_in(&ssh.make(), dir.path(), "vps2", REMOTE).unwrap();
+        let local = old.local.clone();
+        invalidate(&local);
+
+        let new = forward_in(&ssh.make(), dir.path(), "vps2", REMOTE).unwrap();
+        assert_eq!(
+            ssh.argv()
+                .iter()
+                .filter(|l| l.starts_with("-O forward"))
+                .count(),
+            2,
+            "o novo encaminhou de novo"
+        );
+        let calls = ssh.argv().len();
+        cancel_in(&ssh.make(), dir.path(), old).unwrap();
+        assert_eq!(ssh.argv().len(), calls, "o cancel velho nem chama o ssh");
+        assert!(is_socket(&local), "o forward novo segue de pé");
+
+        cancel_in(&ssh.make(), dir.path(), new).unwrap();
+        assert!(std::fs::symlink_metadata(&local).is_err());
         assert!(!registry().lock().contains_key(&local));
     }
 

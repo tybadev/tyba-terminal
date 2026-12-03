@@ -598,6 +598,7 @@ pub fn remove(
     alias: &str,
     confirmed: &[Uuid],
 ) -> Result<HostDaemon, AppError> {
+    forget_link(app, host_id);
     remove_with(
         store,
         &webview(app),
@@ -645,7 +646,17 @@ pub(crate) fn forget_with(
 /// Registro apagado, ou com outro destino: a entrada do host some e a tela
 /// volta a "não conferido" (gate do #512, item 3).
 pub fn forget(app: &AppHandle, store: &Store, host_id: &str) -> Result<(), AppError> {
+    forget_link(app, host_id);
     forget_with(store, &webview(app), host_id)
+}
+
+/// O link com o daemon do host (bloco 2 do R2) não sobrevive a "Remover do
+/// servidor", a destino mudado nem a host apagado (gate do #518): sai do
+/// registro, e o próximo `connect` confere binário e hooks de novo.
+fn forget_link(app: &AppHandle, host_id: &str) {
+    if let Some(links) = app.try_state::<super::link::Links>() {
+        links.forget(host_id);
+    }
 }
 
 /// As sessões cujo primeiro login já passou por aqui: religar (queda e volta

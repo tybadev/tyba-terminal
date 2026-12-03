@@ -1000,7 +1000,7 @@ while True:
         }
 
         /// O `ensure` que achou o de mesa e o do remoto vivo ao lado.
-        fn ensure_says_both(&self, socket: &Path, also: &Path, app: &str) {
+        pub(in crate::remote) fn ensure_says_both(&self, socket: &Path, also: &Path, app: &str) {
             self.ensure_out(&format!(
                 "{{\"socket\":\"{}\",\"v\":{PROTOCOL_VERSION},\"app\":\"{app}\",\"pid\":4242,\"also\":\"{}\"}}\n",
                 socket.display(),

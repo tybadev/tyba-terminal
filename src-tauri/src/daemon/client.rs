@@ -245,7 +245,26 @@ struct State {
     late_kill: HashMap<u64, Uuid>,
     /// Quem quer saber da queda da conexão de controle (o `RemoteLink`).
     on_close: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Este cliente não abre mais conexão nenhuma (reabertura, `attach`):
+    /// o link dele foi largado ([`DaemonClient::close_control`]).
+    retired: bool,
+    /// O mesmo, decidido de fora para vários clientes de uma vez (o host
+    /// esquecido: destino mudado ou daemon removido).
+    retired_by: Option<Arc<AtomicBool>>,
 }
+
+impl State {
+    fn retired(&self) -> bool {
+        self.retired
+            || self
+                .retired_by
+                .as_ref()
+                .is_some_and(|r| r.load(Ordering::SeqCst))
+    }
+}
+
+/// O erro de quem pede conexão nova a um cliente aposentado.
+const RETIRED: &str = "este link com o daemon remoto foi encerrado";
 
 /// O daemon que respondeu o `hello`, opaco: só se compara com outro do
 /// mesmo host. No remoto o pid é de outra máquina e nunca sai daqui (nem no
@@ -677,6 +696,20 @@ impl DaemonClient {
         }
     }
 
+    /// Nenhuma conexão nova sai deste cliente enquanto `flag` valer
+    /// (reabertura, `attach`); as abertas seguem.
+    pub fn refuse_new_connections(&self, flag: Arc<AtomicBool>) {
+        self.state.lock().retired_by = Some(flag);
+    }
+
+    /// Fecha a conexão de controle e não abre mais nenhuma: o último link do
+    /// host foi largado. No forward o `-O cancel` não fecha canal aberto, e
+    /// sem isto a conexão seguraria o daemon de lá (que sai por ociosidade).
+    pub fn close_control(&self) {
+        self.state.lock().retired = true;
+        let _ = self.out.lock().shutdown(std::net::Shutdown::Both);
+    }
+
     /// Quem respondeu o `hello`, só para saber se é o mesmo daemon de antes
     /// (R2: o `hello` anterior do MESMO host). Não abre o pid.
     pub fn daemon_id(&self) -> DaemonId {
@@ -710,8 +743,14 @@ impl DaemonClient {
     fn reopen(&self) -> Result<(), String> {
         {
             let _one = self.reopening.lock();
-            if !self.state.lock().closed {
-                return Ok(());
+            {
+                let state = self.state.lock();
+                if !state.closed {
+                    return Ok(());
+                }
+                if state.retired() {
+                    return Err(RETIRED.into());
+                }
             }
             // O `hello` tem o teto dele (`HELLO_TIMEOUT`).
             let (out, input, pid, keep) =
@@ -950,6 +989,10 @@ impl DaemonClient {
         size: PtySize,
         sweep: Sweep,
     ) -> Result<PtyPair, Failure> {
+        // Cada PTY abre uma conexão de dados: cliente aposentado não sobe nada.
+        if self.state.lock().retired() {
+            return Err(Failure::Refused(RETIRED.into()));
+        }
         let pid = match self.request(
             |seq| Request::Spawn {
                 seq,
@@ -1035,6 +1078,9 @@ impl DaemonClient {
     /// Religa um PTY que seguiu vivo no daemon com o app fechado (D4): mesmo
     /// id, sem spawn. A saída começa pelo anel.
     pub fn reattach(self: &Arc<Self>, info: &PtyInfo) -> Result<Reattached, String> {
+        if self.state.lock().retired() {
+            return Err(RETIRED.into());
+        }
         let attachment = attach(&self.connector, info.id)?;
         let (ring, seen, lost) = (attachment.ring, attachment.seen, attachment.lost);
         let size = PtySize {
@@ -2017,6 +2063,44 @@ mod tests {
         }));
         assert_eq!(late.recv_timeout(Duration::from_secs(1)), Ok(()));
         assert_eq!(format!("{:?}", client.daemon_id()), "DaemonId(..)");
+    }
+
+    /// O link largado fecha a conexão de controle e o cliente não abre mais
+    /// nenhuma; o host esquecido recusa conexão nova sem fechar a aberta.
+    #[test]
+    fn a_retired_client_opens_nothing_new() {
+        let (dial, _metas, _dropped) = pair_dial(true);
+        let client =
+            DaemonClient::connect_via(Connector::Bridge(dial.clone()), SPAWN_TIMEOUT).unwrap();
+        let forgotten = Arc::new(AtomicBool::new(false));
+        client.refuse_new_connections(Arc::clone(&forgotten));
+        client.list().expect("antes do esquecimento");
+        forgotten.store(true, Ordering::SeqCst);
+        client.list().expect("a aberta segue");
+        assert!(matches!(
+            client.spawn_remote(
+                Uuid::new_v4(),
+                RemoteSpawn {
+                    argv: vec!["true".into()],
+                    ..Default::default()
+                },
+                PtySize::default(),
+                Sweep::Never
+            ),
+            Err(Failure::Refused(_))
+        ));
+        client.break_control();
+        wait_closed(&client);
+        assert!(client.list().is_err(), "nem reabre");
+
+        let (dial, _metas, _dropped) = pair_dial(true);
+        let client =
+            DaemonClient::connect_via(Connector::Bridge(dial.clone()), SPAWN_TIMEOUT).unwrap();
+        client.close_control();
+        wait_closed(&client);
+        let err = client.list().unwrap_err();
+        assert!(err.contains(RETIRED), "{err}");
+        assert_eq!(dial.dials.load(Ordering::SeqCst), 1, "nenhuma conexão nova");
     }
 
     /// Fechou antes do `hello` (o encaminhamento recusado, o daemon que saiu
