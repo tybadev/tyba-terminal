@@ -198,9 +198,10 @@ impl LinkEnv {
         })
     }
 
-    fn talk(&self) -> hello_list::Env<'_> {
+    fn talk<'a>(&'a self, host: &'a str) -> hello_list::Env<'a> {
         hello_list::Env {
             make: &*self.make,
+            host,
             forward_dir: &self.forward_dir,
             version: &self.version,
             deadline: self.deadline,
@@ -218,8 +219,8 @@ struct ForwardGuard {
 }
 
 impl ForwardGuard {
-    fn open(env: &LinkEnv, alias: &str, remote: &str) -> Result<Self, LinkError> {
-        let fwd = stream_forward::forward_in(&*env.make, &env.forward_dir, alias, remote)
+    fn open(env: &LinkEnv, host: &str, alias: &str, remote: &str) -> Result<Self, LinkError> {
+        let fwd = stream_forward::forward_in(&*env.make, &env.forward_dir, host, alias, remote)
             .map_err(|e| LinkError::Path(HelloListError::Forward(e)))?;
         Ok(Self {
             make: Arc::clone(&env.make),
@@ -465,13 +466,15 @@ impl Inner {
         candidate.filter(|link| !link.client.is_closed() && !link.forgotten.load(Ordering::SeqCst))
     }
 
-    fn ensure(&self, alias: &str, path: &str) -> Result<Ensured, LinkError> {
-        hello_list::ensure(&self.env.talk(), alias, path).map_err(LinkError::Path)
+    fn ensure(&self, host: &str, alias: &str, path: &str) -> Result<Ensured, LinkError> {
+        hello_list::ensure(&self.env.talk(host), alias, path).map_err(LinkError::Path)
     }
 
     /// Um cliente para o daemon de `socket`, pelo forward ou pela ponte.
+    #[allow(clippy::too_many_arguments)]
     fn attempt(
         &self,
+        host: &str,
         alias: &str,
         path: &str,
         socket: &str,
@@ -482,7 +485,8 @@ impl Inner {
         let env = &self.env;
         let (connector, forward) = match via {
             Via::Forward => {
-                let forward = ForwardGuard::open(env, alias, socket).map_err(Attempt::Link)?;
+                let forward =
+                    ForwardGuard::open(env, host, alias, socket).map_err(Attempt::Link)?;
                 (
                     Connector::Forwarded(forward.local().to_path_buf()),
                     Some(forward),
@@ -522,6 +526,7 @@ impl Inner {
 
     fn open(
         &self,
+        host: &str,
         alias: &str,
         bridges: &Bridges,
         forgotten: &Arc<AtomicBool>,
@@ -556,11 +561,11 @@ impl Inner {
             other => return Err(LinkError::HooksNotReady(other)),
         }
 
-        let mut ensured = self.ensure(alias, &path)?;
+        let mut ensured = self.ensure(host, alias, &path)?;
         let mut via = Via::Forward;
         let mut retried = false;
         loop {
-            match self.attempt(alias, &path, &ensured.socket, via, bridges, forgotten) {
+            match self.attempt(host, alias, &path, &ensured.socket, via, bridges, forgotten) {
                 Ok((client, forward)) => {
                     return Ok(Opened {
                         client,
@@ -575,7 +580,7 @@ impl Inner {
                 // (e o `ensure` não estica a vida dele, gate do #511).
                 Err(Attempt::Closed(_)) if !retried => {
                     retried = true;
-                    ensured = self.ensure(alias, &path)?;
+                    ensured = self.ensure(host, alias, &path)?;
                 }
                 // De novo no forward: o servidor recusa o túnel (gate do
                 // #505). Vai pela ponte, com o mesmo `ensure`.
@@ -598,6 +603,7 @@ impl Inner {
     /// vivo ao lado). Se o do `also` é o de antes, o link vai para ele.
     fn prefer_before(
         &self,
+        host: &str,
         alias: &str,
         opened: Opened,
         before: Option<DaemonId>,
@@ -610,7 +616,15 @@ impl Inner {
         if opened.client.daemon_id() == before {
             return opened;
         }
-        match self.attempt(alias, &opened.path, &also, opened.via, bridges, forgotten) {
+        match self.attempt(
+            host,
+            alias,
+            &opened.path,
+            &also,
+            opened.via,
+            bridges,
+            forgotten,
+        ) {
             Ok((client, forward)) if client.daemon_id() == before => {
                 opened.client.close_control();
                 Opened {
@@ -680,25 +694,29 @@ impl Links {
         };
 
         self.inner.set(host_id, LinkState::Connecting, None);
-        let opened = match self.inner.open(alias, &bridges, &forgotten) {
+        let opened = match self.inner.open(host_id, alias, &bridges, &forgotten) {
             Ok(opened) => self
                 .inner
-                .prefer_before(alias, opened, before, &bridges, &forgotten),
+                .prefer_before(host_id, alias, opened, before, &bridges, &forgotten),
             Err(e) => {
                 self.inner.set(host_id, LinkState::Down, None);
                 return Err(e);
             }
         };
-        // Esquecido no meio: o que abriu pode ser do destino antigo.
-        if forgotten.load(Ordering::SeqCst) {
-            opened.client.close_control();
-            drop(opened);
-            return Err(LinkError::Forgotten);
-        }
-
         let link = {
             let mut hosts = self.inner.hosts.lock();
-            let host = hosts.entry(host_id.to_string()).or_default();
+            // A entrada tem de ser a mesma que o `connect` leu: esquecida e
+            // recriada no meio (o `forget` tira a entrada antes de marcar o
+            // `forgotten`), a nova herdaria o daemon do destino antigo.
+            let host = match hosts.get_mut(host_id) {
+                Some(host) if Arc::ptr_eq(&host.forgotten, &forgotten) => host,
+                _ => {
+                    drop(hosts);
+                    opened.client.close_control();
+                    drop(opened);
+                    return Err(LinkError::Forgotten);
+                }
+            };
             let id = opened.client.daemon_id();
             let replaced = host.daemon.is_some_and(|before| before != id);
             host.daemon = Some(id);
@@ -1281,6 +1299,121 @@ mod tests {
         let new = links.connect("h1", "host-de-teste").unwrap();
         assert_eq!(new.via(), Via::Bridge);
         new.client().list().unwrap();
+    }
+
+    /// Re-gate do #518 (1): o host A foi renomeado e o B ganhou o alias
+    /// antigo. O B não herda o forward do A (o nome local leva o id do host).
+    #[test]
+    fn outro_host_com_o_mesmo_alias_nao_herda_o_forward() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, _) = links(&host);
+
+        let a = links.connect("A", "host-de-teste").unwrap();
+        assert_eq!(host.forwards(), 1);
+        let b = links.connect("B", "host-de-teste").unwrap();
+        assert_eq!(host.forwards(), 2, "o B encaminhou o dele");
+        assert!(!Arc::ptr_eq(&a, &b));
+        let specs: Vec<String> = host
+            .lines("argv")
+            .into_iter()
+            .filter(|l| l.starts_with("-O forward"))
+            .collect();
+        assert_ne!(specs[0], specs[1], "sockets locais diferentes");
+        a.client().list().unwrap();
+        b.client().list().unwrap();
+    }
+
+    /// Re-gate do #518 (2): esquecido no meio do `connect` (a entrada sai e
+    /// pode ser recriada antes do `forgotten` valer), o link não é gravado
+    /// na entrada nova e o daemon do destino antigo não fica como "o de
+    /// antes".
+    #[test]
+    fn esquecido_durante_o_connect_nao_grava_na_entrada_nova() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let me: Arc<std::sync::OnceLock<Links>> = Arc::default();
+        let once = Arc::new(AtomicBool::new(true));
+        let (inner_me, inner_once) = (Arc::clone(&me), Arc::clone(&once));
+        let links = Links::new(env_of(&host), move |e| {
+            if e.state == LinkState::Connecting && inner_once.swap(false, Ordering::SeqCst) {
+                inner_me.get().unwrap().forget(&e.host_id);
+            }
+        });
+        me.set(links.clone()).ok().unwrap();
+
+        let err = links.connect("h1", "host-de-teste").unwrap_err();
+        assert!(matches!(err, LinkError::Forgotten), "{err:?}");
+        assert_eq!(links.state("h1"), None, "a entrada não foi recriada");
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        assert!(!link.replaced(), "sem daemon de antes herdado");
+        drop(me);
+    }
+
+    /// Re-gate do #518 (3): o "Remover do servidor" e o `forget` (destino
+    /// mudado, host apagado) do `flow` chegam ao link pelo estado do app.
+    #[test]
+    fn remover_e_forget_do_flow_esquecem_o_link() {
+        use tauri::Manager;
+
+        /// Um host em que o `kill_all` falha: o `remove` para ali.
+        struct Refuses;
+        impl crate::remote::flow::Host for Refuses {
+            fn locate(&self) -> Result<Located, LocateError> {
+                unreachable!()
+            }
+            fn install(
+                &self,
+                _: Target,
+            ) -> Result<super::super::install::Installed, crate::remote::flow::InstallFail>
+            {
+                unreachable!()
+            }
+            fn locate_hooks(&self) -> Result<HooksLocated, LocateError> {
+                unreachable!()
+            }
+            fn install_hooks(
+                &self,
+            ) -> Result<super::super::hooks::HooksInstalled, crate::remote::flow::InstallFail>
+            {
+                unreachable!()
+            }
+            fn hello_list(&self) -> Result<hello_list::HelloList, HelloListError> {
+                unreachable!()
+            }
+            fn kill_all(
+                &self,
+                _: &[Uuid],
+            ) -> Result<hello_list::Reached<hello_list::Killed>, HelloListError> {
+                Err(HelloListError::Daemon("recusado no teste".into()))
+            }
+            fn remove_dir(&self) -> Result<(), AppError> {
+                unreachable!()
+            }
+        }
+
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, _) = links(&host);
+        let app = tauri::test::mock_app();
+        app.manage(links.clone());
+        let store = crate::session::store::Store::open_in_memory().unwrap();
+
+        let old = links.connect("h1", "host-de-teste").unwrap();
+        assert!(crate::remote::flow::remove_in(app.handle(), &store, "h1", &Refuses, &[]).is_err());
+        assert!(matches!(old.room_for_session(), Err(LinkError::Forgotten)));
+        assert_eq!(links.state("h1"), None);
+
+        let new = links.connect("h1", "host-de-teste").unwrap();
+        crate::remote::flow::forget(app.handle(), &store, "h1").unwrap();
+        assert!(matches!(new.room_for_session(), Err(LinkError::Forgotten)));
+        assert_eq!(links.state("h1"), None);
     }
 
     #[test]

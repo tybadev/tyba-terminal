@@ -216,6 +216,8 @@ fn ensure_command(path: &str) -> String {
 /// Onde e como falar com o host. Os testes trocam o `ssh` e a pasta.
 pub(crate) struct Env<'a> {
     pub make: &'a dyn Fn() -> Command,
+    /// O id do host no registro: o forward local é dele, não só do alias.
+    pub host: &'a str,
     /// A pasta privada onde o socket encaminhado mora.
     pub forward_dir: &'a Path,
     pub version: &'a str,
@@ -232,7 +234,7 @@ struct Forwarded<'a> {
 
 impl<'a> Forwarded<'a> {
     fn open(env: &'a Env<'a>, alias: &str, remote: &str) -> Result<Self, HelloListError> {
-        let fwd = stream_forward::forward_in(env.make, env.forward_dir, alias, remote)
+        let fwd = stream_forward::forward_in(env.make, env.forward_dir, env.host, alias, remote)
             .map_err(HelloListError::Forward)?;
         Ok(Self {
             env,
@@ -674,23 +676,28 @@ pub(crate) fn kill_all_with(
 /// de pé, e lista as sessões dele. `expected` é o sha256 do `tyba-ptyd` de
 /// cada alvo, como no [`locate::locate`].
 pub fn hello_list(
+    host: &str,
     alias: &str,
     expected: &dyn Fn(Target) -> Option<[u8; 32]>,
 ) -> Result<HelloList, HelloListError> {
-    with_real_env(alias, |env| hello_list_with(env, alias, expected))
+    with_real_env(host, alias, |env| hello_list_with(env, alias, expected))
 }
 
 /// As sessões do daemon do host param ("Remover do servidor"). Ver
 /// [`kill_all_with`].
 pub fn kill_all(
+    host: &str,
     alias: &str,
     expected: &dyn Fn(Target) -> Option<[u8; 32]>,
     confirmed: &[Uuid],
 ) -> Result<Reached<Killed>, HelloListError> {
-    with_real_env(alias, |env| kill_all_with(env, alias, expected, confirmed))
+    with_real_env(host, alias, |env| {
+        kill_all_with(env, alias, expected, confirmed)
+    })
 }
 
 fn with_real_env<T>(
+    host: &str,
     alias: &str,
     run: impl FnOnce(&Env<'_>) -> Result<T, HelloListError>,
 ) -> Result<T, HelloListError> {
@@ -699,6 +706,7 @@ fn with_real_env<T>(
     let dir = stream_forward::daemon_dir().map_err(HelloListError::Forward)?;
     run(&Env {
         make: &crate::ssh::command::std_command,
+        host,
         forward_dir: &dir,
         version: tyba_ptyd::VERSION,
         deadline: locate::DEADLINE,
@@ -1014,6 +1022,7 @@ while True:
             hello_list_with(
                 &Env {
                     make: &move || Command::new(&ssh),
+                    host: "h1",
                     forward_dir: self.forward_dir.path(),
                     version: "9.9.9",
                     deadline: Duration::from_secs(20),
@@ -1030,6 +1039,7 @@ while True:
             kill_all_with(
                 &Env {
                     make: &move || Command::new(&ssh),
+                    host: "h1",
                     forward_dir: self.forward_dir.path(),
                     version: "9.9.9",
                     deadline: Duration::from_secs(20),
@@ -1855,9 +1865,14 @@ while True:
         let ssh = host.ssh.clone();
         let make = move || Command::new(&ssh);
         let socket = daemon.socket().display().to_string();
-        let fwd =
-            stream_forward::forward_in(&make, host.forward_dir.path(), "host-de-teste", &socket)
-                .unwrap();
+        let fwd = stream_forward::forward_in(
+            &make,
+            host.forward_dir.path(),
+            "h1",
+            "host-de-teste",
+            &socket,
+        )
+        .unwrap();
 
         let client = DaemonClient::connect_via(
             Connector::Forwarded(fwd.local.clone()),

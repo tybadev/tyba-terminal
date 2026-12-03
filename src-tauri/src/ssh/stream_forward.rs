@@ -93,10 +93,12 @@ pub fn validate_remote_socket(path: &str) -> Result<(), StreamForwardError> {
     }
 }
 
-/// Nome fixo por host e socket remoto: o mesmo encaminhamento cai sempre no
-/// mesmo arquivo, e o que sobrou de antes é achado.
-fn local_name(alias: &str, remote: &str) -> String {
-    let digest = Sha256::digest(format!("{alias}\0{remote}").as_bytes());
+/// Nome fixo por host (id do registro e alias) e socket remoto: o mesmo
+/// encaminhamento cai sempre no mesmo arquivo, e o que sobrou de antes é
+/// achado. O id entra porque o alias muda de dono: renomear o host A e criar
+/// B com o alias antigo não pode dar a B o forward de A (re-gate do #518).
+fn local_name(host: &str, alias: &str, remote: &str) -> String {
+    let digest = Sha256::digest(format!("{host}\0{alias}\0{remote}").as_bytes());
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("remote-{hex}.sock")
 }
@@ -104,10 +106,11 @@ fn local_name(alias: &str, remote: &str) -> String {
 /// O socket local em `dir`, conferido: cabe no `sun_path` e é seguro na `-L`.
 pub fn local_socket_path(
     dir: &Path,
+    host: &str,
     alias: &str,
     remote: &str,
 ) -> Result<PathBuf, StreamForwardError> {
-    let path = dir.join(local_name(alias, remote));
+    let path = dir.join(local_name(host, alias, remote));
     let text = path
         .to_str()
         .ok_or_else(|| StreamForwardError::LocalSocket {
@@ -248,6 +251,7 @@ fn is_socket(path: &Path) -> bool {
 pub(crate) fn forward_in(
     make: &dyn Fn() -> Command,
     dir: &Path,
+    host: &str,
     alias: &str,
     remote: &str,
 ) -> Result<StreamForward, StreamForwardError> {
@@ -255,7 +259,7 @@ pub(crate) fn forward_in(
     private_dir(dir)?;
     let mut fwd = StreamForward {
         alias: alias.to_string(),
-        local: local_socket_path(dir, alias, remote)?,
+        local: local_socket_path(dir, host, alias, remote)?,
         remote: remote.to_string(),
         generation: 0,
     };
@@ -319,12 +323,18 @@ pub(crate) fn daemon_dir() -> Result<PathBuf, StreamForwardError> {
 }
 
 /// Encaminha `remote` (o `socket` do `_remote ensure`) no master de `alias`
-/// para um socket local na pasta privada do daemon.
-pub fn stream_forward(alias: &str, remote: &str) -> Result<StreamForward, StreamForwardError> {
+/// (do host `host`, o id do registro) para um socket local na pasta privada
+/// do daemon.
+pub fn stream_forward(
+    host: &str,
+    alias: &str,
+    remote: &str,
+) -> Result<StreamForward, StreamForwardError> {
     crate::ssh::command::require_session_if_password(alias).map_err(StreamForwardError::Session)?;
     forward_in(
         &crate::ssh::command::std_command,
         &daemon_dir()?,
+        host,
         alias,
         remote,
     )
@@ -404,10 +414,12 @@ mod tests {
 
     #[test]
     fn nome_local_e_fixo_por_host_e_socket() {
-        let a = local_name("vps", "/tmp/x.sock");
-        assert_eq!(a, local_name("vps", "/tmp/x.sock"));
-        assert_ne!(a, local_name("outro", "/tmp/x.sock"));
-        assert_ne!(a, local_name("vps", "/tmp/y.sock"));
+        let a = local_name("h1", "vps", "/tmp/x.sock");
+        assert_eq!(a, local_name("h1", "vps", "/tmp/x.sock"));
+        assert_ne!(a, local_name("h1", "outro", "/tmp/x.sock"));
+        assert_ne!(a, local_name("h1", "vps", "/tmp/y.sock"));
+        // Outro host com o mesmo alias (o A renomeado, o B com o alias antigo).
+        assert_ne!(a, local_name("h2", "vps", "/tmp/x.sock"));
         assert_eq!(a.len(), "remote-".len() + 16 + ".sock".len());
     }
 
@@ -415,13 +427,13 @@ mod tests {
     fn caminho_que_nao_cabe_no_sun_path_falha_com_motivo() {
         let max = sun_path_max();
         assert!(max == 104 || max == 108, "{max}");
-        let name_len = local_name("vps", "/r.sock").len() + 1;
+        let name_len = local_name("h1", "vps", "/r.sock").len() + 1;
         let fits = PathBuf::from(format!("/{}", "a".repeat(max - 2 - name_len)));
-        let path = local_socket_path(&fits, "vps", "/r.sock").unwrap();
+        let path = local_socket_path(&fits, "h1", "vps", "/r.sock").unwrap();
         assert_eq!(path.as_os_str().len(), max - 1, "o último byte é o NUL");
 
         let long = PathBuf::from(format!("/{}", "a".repeat(max - 1 - name_len)));
-        let err = local_socket_path(&long, "vps", "/r.sock").unwrap_err();
+        let err = local_socket_path(&long, "h1", "vps", "/r.sock").unwrap_err();
         let msg = err.to_string();
         assert!(matches!(err, StreamForwardError::LocalSocket { .. }));
         assert!(msg.contains("no máximo"), "{msg}");
@@ -430,7 +442,7 @@ mod tests {
     #[test]
     fn pasta_local_com_separador_e_recusada() {
         assert!(matches!(
-            local_socket_path(Path::new("/tmp/a:b"), "vps", "/r.sock"),
+            local_socket_path(Path::new("/tmp/a:b"), "h1", "vps", "/r.sock"),
             Err(StreamForwardError::LocalSocket { .. })
         ));
     }
@@ -440,7 +452,7 @@ mod tests {
         for dir in ["/tmp/%u", "/tmp/$HOME", "/tmp/${X}"] {
             assert!(
                 matches!(
-                    local_socket_path(Path::new(dir), "vps", "/r.sock"),
+                    local_socket_path(Path::new(dir), "h1", "vps", "/r.sock"),
                     Err(StreamForwardError::LocalSocket { .. })
                 ),
                 "{dir}: o ssh expandiria e criaria outro caminho"
@@ -544,10 +556,10 @@ mod tests {
     fn forward_limpa_o_velho_encaminha_e_cancel_apaga() {
         let ssh = FakeSsh::new("exit 0");
         let dir = short_dir();
-        let stale = local_socket_path(dir.path(), "vps", REMOTE).unwrap();
+        let stale = local_socket_path(dir.path(), "h1", "vps", REMOTE).unwrap();
         let _old = std::os::unix::net::UnixListener::bind(&stale).unwrap();
 
-        let fwd = forward_in(&ssh.make(), dir.path(), "vps", REMOTE).unwrap();
+        let fwd = forward_in(&ssh.make(), dir.path(), "h1", "vps", REMOTE).unwrap();
         assert_eq!(fwd.local, stale);
         assert!(std::fs::symlink_metadata(&stale).is_err(), "o velho saiu");
         let spec = format!("-L {}:{REMOTE} -- vps", stale.display());
@@ -567,9 +579,9 @@ mod tests {
     fn forward_recusado_nao_entra_na_contagem() {
         let ssh = FakeSsh::new("echo 'muxclient: master forward request failed' >&2\nexit 255");
         let dir = short_dir();
-        let err = forward_in(&ssh.make(), dir.path(), "vps", REMOTE).unwrap_err();
+        let err = forward_in(&ssh.make(), dir.path(), "h1", "vps", REMOTE).unwrap_err();
         assert!(matches!(err, StreamForwardError::Failed { .. }), "{err:?}");
-        let local = local_socket_path(dir.path(), "vps", REMOTE).unwrap();
+        let local = local_socket_path(dir.path(), "h1", "vps", REMOTE).unwrap();
         assert!(!registry().lock().contains_key(&local));
     }
 
@@ -581,8 +593,8 @@ mod tests {
     fn dois_pedidos_dividem_o_forward_e_so_o_ultimo_desfaz() {
         let ssh = FakeSsh::new(BIND_LOCAL);
         let dir = short_dir();
-        let a = forward_in(&ssh.make(), dir.path(), "vps", REMOTE).unwrap();
-        let b = forward_in(&ssh.make(), dir.path(), "vps", REMOTE).unwrap();
+        let a = forward_in(&ssh.make(), dir.path(), "h1", "vps", REMOTE).unwrap();
+        let b = forward_in(&ssh.make(), dir.path(), "h1", "vps", REMOTE).unwrap();
         let local = a.local.clone();
         assert_eq!(a, b);
         assert_eq!(
@@ -614,11 +626,11 @@ mod tests {
     fn invalidado_nao_e_herdado_e_o_cancel_velho_nao_derruba_o_novo() {
         let ssh = FakeSsh::new(BIND_LOCAL);
         let dir = short_dir();
-        let old = forward_in(&ssh.make(), dir.path(), "vps2", REMOTE).unwrap();
+        let old = forward_in(&ssh.make(), dir.path(), "h1", "vps2", REMOTE).unwrap();
         let local = old.local.clone();
         invalidate(&local);
 
-        let new = forward_in(&ssh.make(), dir.path(), "vps2", REMOTE).unwrap();
+        let new = forward_in(&ssh.make(), dir.path(), "h1", "vps2", REMOTE).unwrap();
         assert_eq!(
             ssh.argv()
                 .iter()
@@ -648,7 +660,7 @@ mod tests {
             for _ in 0..4 {
                 s.spawn(|| {
                     for _ in 0..5 {
-                        let fwd = forward_in(&ssh.make(), dir.path(), "vps", REMOTE).unwrap();
+                        let fwd = forward_in(&ssh.make(), dir.path(), "h1", "vps", REMOTE).unwrap();
                         assert!(is_socket(&fwd.local), "Ok sem socket");
                         std::thread::yield_now();
                         assert!(is_socket(&fwd.local), "o outro desfez o meu");
@@ -657,7 +669,7 @@ mod tests {
                 });
             }
         });
-        let local = local_socket_path(dir.path(), "vps", REMOTE).unwrap();
+        let local = local_socket_path(dir.path(), "h1", "vps", REMOTE).unwrap();
         assert!(std::fs::symlink_metadata(&local).is_err());
         assert!(!registry().lock().contains_key(&local));
     }
@@ -666,7 +678,7 @@ mod tests {
     fn socket_remoto_invalido_nem_chama_o_ssh() {
         let ssh = FakeSsh::new("exit 0");
         let dir = short_dir();
-        assert!(forward_in(&ssh.make(), dir.path(), "vps", "/tmp/a:b").is_err());
+        assert!(forward_in(&ssh.make(), dir.path(), "h1", "vps", "/tmp/a:b").is_err());
         assert!(ssh.argv().is_empty());
     }
 
@@ -675,7 +687,7 @@ mod tests {
         let ssh = FakeSsh::new("exit 0");
         let dir = short_dir();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        forward_in(&ssh.make(), dir.path(), "vps", REMOTE).unwrap();
+        forward_in(&ssh.make(), dir.path(), "h1", "vps", REMOTE).unwrap();
         let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
     }
