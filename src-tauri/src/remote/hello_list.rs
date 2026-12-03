@@ -156,6 +156,9 @@ struct Ensured {
     app: String,
     #[serde(rename = "pid")]
     _pid: u32,
+    /// O daemon do remoto vivo ao lado do de mesa (Linux sem linger).
+    #[serde(default)]
+    also: Option<String>,
 }
 
 fn bad_ensure(detail: impl Into<String>) -> HelloListError {
@@ -181,8 +184,9 @@ fn parse_ensure(raw: &[u8]) -> Result<Ensured, HelloListError> {
         .ok_or_else(|| bad_ensure("a saída não é uma linha só"))?;
     let ensured: Ensured =
         serde_json::from_str(line).map_err(|e| bad_ensure(format!("JSON do ensure: {e}")))?;
-    stream_forward::validate_remote_socket(&ensured.socket)
-        .map_err(|e| bad_ensure(e.to_string()))?;
+    for socket in std::iter::once(&ensured.socket).chain(&ensured.also) {
+        stream_forward::validate_remote_socket(socket).map_err(|e| bad_ensure(e.to_string()))?;
+    }
     if !safe_app_version(&ensured.app) {
         return Err(bad_ensure("versão do app fora do formato"));
     }
@@ -378,25 +382,69 @@ impl Talking<'_> {
     }
 }
 
-/// `hello` e `list`, tudo dentro de `limit`. Nada mais vai ao daemon.
-fn hello_and_list(socket: &Path, v: u32, limit: Duration) -> Result<Vec<PtyInfo>, Talk> {
+/// `hello` e `list` em cada daemon, tudo dentro de `limit`. Nada mais vai
+/// ao daemon.
+fn hello_and_list(sockets: &[&Path], v: u32, limit: Duration) -> Result<Vec<PtyInfo>, Talk> {
     let until = Instant::now() + limit;
-    let stream = UnixStream::connect(socket).map_err(|e| Talk::Failed(e.to_string()))?;
-    hello(&stream, v, until)?.list(1)
+    let mut all = Vec::new();
+    for socket in sockets {
+        let stream = UnixStream::connect(socket).map_err(|e| Talk::Failed(e.to_string()))?;
+        all.extend(hello(&stream, v, until)?.list(1)?);
+    }
+    Ok(all)
 }
 
-/// `hello`, `list` e `kill` de cada sessão listada ("Remover do servidor"):
-/// as sessões param lá, e o daemon sem sessão sai sozinho por ociosidade.
-/// Devolve quantas foram encerradas.
-fn hello_and_kill_all(socket: &Path, v: u32, limit: Duration) -> Result<usize, Talk> {
+/// O que o "Remover do servidor" fez com as sessões.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Killed {
+    /// As vivas eram as confirmadas: todas (de todos os daemons) encerradas.
+    Done(usize),
+    /// As vivas agora não são as que a confirmação mostrou: nada foi
+    /// encerrado. A lista nova vai para a tela confirmar de novo.
+    Changed(Vec<RemoteSession>),
+}
+
+/// Os ids vivos, sem ordem nem repetição.
+fn alive_ids(ptys: &[PtyInfo]) -> std::collections::BTreeSet<Uuid> {
+    ptys.iter()
+        .filter(|p| p.exited.is_none())
+        .map(|p| p.id)
+        .collect()
+}
+
+/// `hello` e `list` em todos os daemons; com as vivas iguais às
+/// `confirmed`, `kill` de cada sessão listada. As sessões param lá, e o
+/// daemon sem sessão sai sozinho por ociosidade.
+fn hello_and_kill_confirmed(
+    sockets: &[&Path],
+    v: u32,
+    limit: Duration,
+    confirmed: &std::collections::BTreeSet<Uuid>,
+) -> Result<Killed, Talk> {
     let until = Instant::now() + limit;
-    let stream = UnixStream::connect(socket).map_err(|e| Talk::Failed(e.to_string()))?;
-    let mut talking = hello(&stream, v, until)?;
-    let ptys = talking.list(1)?;
-    for (n, pty) in ptys.iter().enumerate() {
-        talking.kill(2 + n as u64, pty.id)?;
+    let mut streams = Vec::new();
+    for socket in sockets {
+        streams.push(UnixStream::connect(socket).map_err(|e| Talk::Failed(e.to_string()))?);
     }
-    Ok(ptys.len())
+    let mut talks = Vec::new();
+    let mut listed = Vec::new();
+    for stream in &streams {
+        let mut talking = hello(stream, v, until)?;
+        let ptys = talking.list(1)?;
+        listed.extend(ptys.iter().cloned());
+        talks.push((talking, ptys));
+    }
+    if &alive_ids(&listed) != confirmed {
+        return Ok(Killed::Changed(
+            listed.into_iter().map(RemoteSession::from).collect(),
+        ));
+    }
+    for (talking, ptys) in &mut talks {
+        for (n, pty) in ptys.iter().enumerate() {
+            talking.kill(2 + n as u64, pty.id)?;
+        }
+    }
+    Ok(Killed::Done(listed.len()))
 }
 
 /// Até onde se chegou no daemon do host.
@@ -407,17 +455,22 @@ pub enum Reached<T> {
     Talked {
         v: u32,
         app: String,
+        /// O socket que o `ensure` disse (o do TYBA de mesa, se ele serve).
         socket: String,
         out: T,
     },
 }
 
-/// `locate` → `ensure` → forward → `talk`, com a volta a mais do EOF.
+/// A conversa com os daemons encaminhados: sockets locais, versão, prazo.
+type TalkFn<'a, T> = dyn Fn(&[&Path], u32, Duration) -> Result<T, Talk> + 'a;
+
+/// `locate` → `ensure` → forward de cada daemon desta versão (o que o
+/// `ensure` disse e o `also`, quando há) → `talk`, com a volta a mais do EOF.
 fn with_daemon<T>(
     env: &Env<'_>,
     alias: &str,
     expected: &dyn Fn(Target) -> Option<[u8; 32]>,
-    talk: &dyn Fn(&Path, u32, Duration) -> Result<T, Talk>,
+    talk: &TalkFn<'_, T>,
 ) -> Result<Reached<T>, HelloListError> {
     let located = locate::locate_with(env.make, alias, env.version, expected, env.deadline)
         .map_err(HelloListError::Locate)?;
@@ -430,8 +483,12 @@ fn with_daemon<T>(
         let raw = locate::run_in(env.make, alias, &ensure_command(&path), env.deadline)
             .map_err(HelloListError::Ensure)?;
         let ensured = parse_ensure(&raw)?;
-        let forwarded = Forwarded::open(env, alias, &ensured.socket)?;
-        match talk(forwarded.local(), ensured.v, env.talk_deadline) {
+        let mut forwarded = vec![Forwarded::open(env, alias, &ensured.socket)?];
+        if let Some(also) = &ensured.also {
+            forwarded.push(Forwarded::open(env, alias, also)?);
+        }
+        let locals: Vec<&Path> = forwarded.iter().map(Forwarded::local).collect();
+        match talk(&locals, ensured.v, env.talk_deadline) {
             Ok(out) => {
                 return Ok(Reached::Talked {
                     v: ensured.v,
@@ -470,13 +527,18 @@ pub(crate) fn hello_list_with(
     })
 }
 
-/// Encerra todas as sessões do daemon do host, pelo protocolo.
+/// Encerra as sessões de todos os daemons desta versão do host, pelo
+/// protocolo, só se as vivas forem exatamente as `confirmed`.
 pub(crate) fn kill_all_with(
     env: &Env<'_>,
     alias: &str,
     expected: &dyn Fn(Target) -> Option<[u8; 32]>,
-) -> Result<Reached<usize>, HelloListError> {
-    with_daemon(env, alias, expected, &hello_and_kill_all)
+    confirmed: &[Uuid],
+) -> Result<Reached<Killed>, HelloListError> {
+    let confirmed: std::collections::BTreeSet<Uuid> = confirmed.iter().copied().collect();
+    with_daemon(env, alias, expected, &|sockets, v, limit| {
+        hello_and_kill_confirmed(sockets, v, limit, &confirmed)
+    })
 }
 
 /// O daemon do TYBA no host `alias`: acha (sem instalar), garante que está
@@ -494,8 +556,9 @@ pub fn hello_list(
 pub fn kill_all(
     alias: &str,
     expected: &dyn Fn(Target) -> Option<[u8; 32]>,
-) -> Result<Reached<usize>, HelloListError> {
-    with_real_env(alias, |env| kill_all_with(env, alias, expected))
+    confirmed: &[Uuid],
+) -> Result<Reached<Killed>, HelloListError> {
+    with_real_env(alias, |env| kill_all_with(env, alias, expected, confirmed))
 }
 
 fn with_real_env<T>(
@@ -682,10 +745,10 @@ while True:
                        if [ \"$2\" = forward ]; then\n\
                          python3 \"$S/relay.py\" \"$l\" \"$r\" \"$(cat \"$S/mode\")\" \"$S/eof-flag\" \
                            </dev/null >/dev/null 2>&1 &\n\
-                         echo $! > \"$S/relay.pid\"\n\
+                         echo $! > \"$S/relay-${{l##*/}}.pid\"\n\
                          i=0; while [ ! -S \"$l\" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n\
-                       elif [ -f \"$S/relay.pid\" ]; then\n\
-                         kill \"$(cat \"$S/relay.pid\")\" 2>/dev/null; rm -f \"$S/relay.pid\"\n\
+                       elif [ -f \"$S/relay-${{l##*/}}.pid\" ]; then\n\
+                         kill \"$(cat \"$S/relay-${{l##*/}}.pid\")\" 2>/dev/null; rm -f \"$S/relay-${{l##*/}}.pid\"\n\
                        fi\n\
                        exit 0\n\
                      fi\n\
@@ -747,6 +810,15 @@ while True:
             ));
         }
 
+        /// O `ensure` que achou o de mesa e o do remoto vivo ao lado.
+        fn ensure_says_both(&self, socket: &Path, also: &Path, app: &str) {
+            self.ensure_out(&format!(
+                "{{\"socket\":\"{}\",\"v\":{PROTOCOL_VERSION},\"app\":\"{app}\",\"pid\":4242,\"also\":\"{}\"}}\n",
+                socket.display(),
+                also.display()
+            ));
+        }
+
         fn run(&self) -> Result<HelloList, HelloListError> {
             let ssh = self.ssh.clone();
             let sha = self.binary_sha;
@@ -763,7 +835,7 @@ while True:
             )
         }
 
-        fn run_kill_all(&self) -> Result<Reached<usize>, HelloListError> {
+        fn run_kill_all(&self, confirmed: &[Uuid]) -> Result<Reached<Killed>, HelloListError> {
             let ssh = self.ssh.clone();
             let sha = self.binary_sha;
             kill_all_with(
@@ -776,6 +848,7 @@ while True:
                 },
                 "host-de-teste",
                 &move |_| Some(sha),
+                confirmed,
             )
         }
 
@@ -806,7 +879,12 @@ while True:
                 argv.last().is_some_and(|l| l.starts_with("-O cancel")),
                 "o último passo é o cancel: {argv:?}"
             );
-            assert!(!self.state.path().join("relay.pid").exists());
+            let relays: Vec<_> = std::fs::read_dir(self.state.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("relay-"))
+                .collect();
+            assert!(relays.is_empty(), "relay de pé: {relays:?}");
             let left: Vec<_> = std::fs::read_dir(self.forward_dir.path())
                 .unwrap()
                 .map(|e| e.unwrap().file_name())
@@ -869,13 +947,13 @@ while True:
     #[test]
     fn kill_all_encerra_as_sessoes_pelo_protocolo_e_desfaz_o_forward() {
         let daemon = Daemon::start();
-        daemon.spawn_with_token("token-sintetico-a");
-        daemon.spawn_with_token("token-sintetico-b");
+        let a = daemon.spawn_with_token("token-sintetico-a");
+        let b = daemon.spawn_with_token("token-sintetico-b");
         let host = FakeHost::new("relay");
         host.ensure_says(&daemon.socket(), "9.9.9");
 
-        match host.run_kill_all().unwrap() {
-            Reached::Talked { out, .. } => assert_eq!(out, 2),
+        match host.run_kill_all(&[b, a]).unwrap() {
+            Reached::Talked { out, .. } => assert_eq!(out, Killed::Done(2)),
             other => panic!("{other:?}"),
         }
         host.assert_forward_undone();
@@ -887,10 +965,90 @@ while True:
         }
     }
 
+    /// Gate do #512 (1): a confirmação contou outras sessões que as vivas
+    /// agora: nada é encerrado, e a lista nova volta.
+    #[test]
+    fn kill_all_com_sessoes_diferentes_das_confirmadas_nao_encerra_nada() {
+        let daemon = Daemon::start();
+        let a = daemon.spawn_with_token("token-sintetico-a");
+        let b = daemon.spawn_with_token("token-sintetico-b");
+        let host = FakeHost::new("relay");
+        host.ensure_says(&daemon.socket(), "9.9.9");
+
+        match host.run_kill_all(&[a]).unwrap() {
+            Reached::Talked {
+                out: Killed::Changed(now),
+                ..
+            } => {
+                let mut ids: Vec<_> = now.iter().map(|s| s.id).collect();
+                ids.sort();
+                let mut want = vec![a, b];
+                want.sort();
+                assert_eq!(ids, want);
+            }
+            other => panic!("{other:?}"),
+        }
+        match host.run().unwrap() {
+            HelloList::Listed { sessions, .. } => assert_eq!(sessions.len(), 2, "nada morreu"),
+            other => panic!("{other:?}"),
+        }
+        host.assert_forward_undone();
+    }
+
+    /// Gate do #512 (2): Linux sem linger com TYBA de mesa vivo. O `ensure`
+    /// diz o de mesa e o do remoto (`also`); listar e remover alcançam os
+    /// dois daemons de verdade.
+    #[test]
+    fn kill_all_alcanca_o_daemon_de_mesa_e_o_do_remoto() {
+        let desktop = Daemon::start();
+        let remote = Daemon::start();
+        let a = desktop.spawn_with_token("token-sintetico-a");
+        let b = remote.spawn_with_token("token-sintetico-b");
+        let host = FakeHost::new("relay");
+        host.ensure_says_both(&desktop.socket(), &remote.socket(), "9.9.9");
+
+        match host.run().unwrap() {
+            HelloList::Listed {
+                sessions, socket, ..
+            } => {
+                assert_eq!(socket, desktop.socket().display().to_string());
+                assert_eq!(sessions.len(), 2, "{sessions:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Só a de mesa confirmada: a do remoto vivo muda a conta.
+        assert!(matches!(
+            host.run_kill_all(&[a]).unwrap(),
+            Reached::Talked {
+                out: Killed::Changed(_),
+                ..
+            }
+        ));
+        match host.run_kill_all(&[a, b]).unwrap() {
+            Reached::Talked { out, .. } => assert_eq!(out, Killed::Done(2)),
+            other => panic!("{other:?}"),
+        }
+        host.assert_forward_undone();
+        match host.run().unwrap() {
+            HelloList::Listed { sessions, .. } => assert!(sessions.is_empty(), "{sessions:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ensure_com_also_fora_do_formato_e_recusado() {
+        let err = parse_ensure(
+            br#"{"socket":"/tmp/tyba-channel-1000/daemon-v6-9.9.9.sock","v":6,"app":"9.9.9","pid":1,"also":"relativo.sock"}
+"#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HelloListError::Ensure(_)), "{err:?}");
+    }
+
     #[test]
     fn kill_all_sem_binario_conferido_nao_executa_nada() {
         let host = FakeHost::new("relay").without_binary();
-        match host.run_kill_all().unwrap() {
+        match host.run_kill_all(&[]).unwrap() {
             Reached::NotReady(Located::Missing { .. }) => {}
             other => panic!("{other:?}"),
         }

@@ -188,7 +188,7 @@ impl Daemon {
             }) => Self::Installed {
                 version: tyba_ptyd::VERSION.to_string(),
                 path: format!("~/{}", path()),
-                socket_dir: socket_dir(socket),
+                socket_dir: socket_dir(socket).map(|d| redacted(&d)),
                 linger: Some(!without_linger(socket)),
                 link: Some(Link::Forwarded),
                 sessions: Some(sessions.clone()),
@@ -211,34 +211,56 @@ impl Daemon {
 
 pub type States = BTreeMap<String, HostDaemon>;
 
-/// Valor ausente ou quebrado vira vazio: tudo volta a "perguntar".
+/// Valor ausente ou quebrado vira vazio: tudo volta a "perguntar". Uma
+/// entrada ilegível some sozinha; os outros hosts ficam (gate do #512).
 pub fn load(store: &Store) -> States {
-    store
-        .get_setting(SETTING_KEY)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    let Some(raw) = store.get_setting(SETTING_KEY).ok().flatten() else {
+        return States::new();
+    };
+    let Ok(entries) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&raw) else {
+        return States::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|(id, value)| Some((id, serde_json::from_value(value).ok()?)))
+        .collect()
 }
 
 /// Ler, mudar o host e gravar sob um lock: o login de uma sessão e um clique
 /// nas Configurações não perdem um ao outro.
+static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+fn save(store: &Store, all: &States) -> Result<(), String> {
+    let raw = serde_json::to_string(all).map_err(|e| e.to_string())?;
+    store
+        .set_setting(SETTING_KEY, &raw)
+        .map_err(|e| e.to_string())
+}
+
 pub fn update(
     store: &Store,
     host_id: &str,
     change: impl FnOnce(&mut HostDaemon),
 ) -> Result<HostDaemon, String> {
-    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _guard = LOCK.lock();
     let mut all = load(store);
     let entry = all.entry(host_id.to_string()).or_default();
     change(entry);
     let out = entry.clone();
-    let raw = serde_json::to_string(&all).map_err(|e| e.to_string())?;
-    store
-        .set_setting(SETTING_KEY, &raw)
-        .map_err(|e| e.to_string())?;
+    save(store, &all)?;
     Ok(out)
+}
+
+/// Esquece o host (registro apagado, ou o destino mudou): o consentimento
+/// era dado àquele servidor, não ao id. `true` se havia entrada.
+pub fn forget(store: &Store, host_id: &str) -> Result<bool, String> {
+    let _guard = LOCK.lock();
+    let mut all = load(store);
+    if all.remove(host_id).is_none() {
+        return Ok(false);
+    }
+    save(store, &all)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -370,6 +392,56 @@ mod tests {
 
         store.set_setting(SETTING_KEY, "{quebrado").unwrap();
         assert!(load(&store).is_empty());
+    }
+
+    /// Gate do #512 (7): uma entrada ilegível não leva os outros hosts.
+    #[test]
+    fn entrada_ilegivel_nao_zera_os_outros_hosts() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set_setting(
+                SETTING_KEY,
+                r#"{"h1":{"consent":{"kind":"always"}},"h2":{"consent":{"kind":"de-outra-versao"}},"h3":7}"#,
+            )
+            .unwrap();
+        let all = load(&store);
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all["h1"].consent, Consent::Always);
+        update(&store, "h4", |h| h.quiet_installed = true).unwrap();
+        assert_eq!(load(&store)["h1"].consent, Consent::Always);
+    }
+
+    /// Gate do #512 (3): esquecer um host só tira a entrada dele.
+    #[test]
+    fn esquecer_tira_so_o_host() {
+        let store = Store::open_in_memory().unwrap();
+        update(&store, "h1", |h| h.consent = Consent::Always).unwrap();
+        update(&store, "h2", |h| h.consent = Consent::Never).unwrap();
+        assert!(forget(&store, "h1").unwrap());
+        assert!(!forget(&store, "h1").unwrap());
+        let all = load(&store);
+        assert!(!all.contains_key("h1"));
+        assert_eq!(all["h2"].consent, Consent::Never);
+    }
+
+    /// Gate do #512 (8): a pasta do socket passa pela redação antes de
+    /// ser gravada.
+    #[test]
+    fn pasta_do_socket_gravada_redigida() {
+        let secret = format!("sk-{}", "b".repeat(40));
+        let got = Daemon::from_hello(&Ok(HelloList::Listed {
+            v: 6,
+            app: tyba_ptyd::VERSION.into(),
+            socket: format!("/run/user/{secret}/tyba/d.sock"),
+            sessions: vec![],
+        }));
+        match got {
+            Daemon::Installed { socket_dir, .. } => {
+                let dir = socket_dir.unwrap();
+                assert!(!dir.contains(&secret), "{dir}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
