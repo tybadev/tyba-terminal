@@ -4,7 +4,7 @@
 //! (`daemon::*`, `pty::session_kill`, `hook_ipc::peercred`). O laço do
 //! daemon ([`run`]) e o endereço do socket ([`paths`]) são os mesmos para o
 //! `tyba _daemon` do app e para o binário `tyba-ptyd` do servidor remoto
-//! (bloco R1), que acrescenta o `_remote ensure` ([`remote`]).
+//! (bloco R1), que acrescenta o `_remote ensure` e a `_remote bridge` ([`remote`]).
 //!
 //! Nenhuma dependência de Tauri, wry, WebKitGTK ou GTK — um teste confere.
 
