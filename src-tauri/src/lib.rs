@@ -2390,6 +2390,44 @@ async fn ssh_typed_host(
     Ok(crate::ssh::typed::live_host_id(&command, &hosts))
 }
 
+/// As sessões do daemon do TYBA no Host (remoto, bloco R1.6), só leitura:
+/// nada se instala nem se mata. Ver [`crate::remote::hello_list`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_hello_list(
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::HelloList, crate::error::AppError> {
+    let alias = state
+        .store
+        .load_hosts()
+        .map_err(store_err)?
+        .into_iter()
+        .find(|h| h.id == host_id)
+        .map(|h| h.alias)
+        .ok_or_else(|| crate::error::AppError::new("ssh.host_not_found").with("id", host_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // O sha256 esperado por alvo vem do bundle (bloco R1.5, ainda fora
+        // da integração). Sem ele, nenhum alvo tem hash: o `locate` dá
+        // `Unsupported` e nada roda no host (fail-closed).
+        crate::remote::hello_list(&alias, &|_| None).map_err(|e| e.to_app_error())
+    })
+    .await
+    .map_err(|e| {
+        crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+    })?
+}
+
+/// O cliente Windows não tem ControlMaster (fora do 2.0): o comando existe
+/// para a superfície de IPC ser a mesma, e sempre recusa.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+async fn remote_daemon_hello_list(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(crate::error::AppError::new("remote.unsupported_platform")
+        .with("detail", "o remoto só existe no TYBA de macOS e Linux"))
+}
+
 /// Configurações › SSH › Integração: detectar, "Quando detectar" e os hosts
 /// negados. Ver [`crate::ssh::typed_prefs`].
 #[tauri::command]
@@ -12469,6 +12507,7 @@ pub fn run() {
             test_host_connection,
             list_hosts,
             ssh_typed_host,
+            remote_daemon_hello_list,
             ssh_typed_prefs,
             ssh_typed_set,
             ssh_typed_deny,

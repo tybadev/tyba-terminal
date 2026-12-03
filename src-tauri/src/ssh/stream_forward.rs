@@ -226,7 +226,7 @@ fn is_socket(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
 }
 
-fn forward_in(
+pub(crate) fn forward_in(
     make: &dyn Fn() -> Command,
     dir: &Path,
     alias: &str,
@@ -261,7 +261,7 @@ fn forward_in(
     }
 }
 
-fn cancel_in(
+pub(crate) fn cancel_in(
     make: &dyn Fn() -> Command,
     dir: &Path,
     fwd: StreamForward,
@@ -282,7 +282,7 @@ fn cancel_in(
 }
 
 /// A pasta privada do daemon local, onde o socket encaminhado mora.
-fn daemon_dir() -> Result<PathBuf, StreamForwardError> {
+pub(crate) fn daemon_dir() -> Result<PathBuf, StreamForwardError> {
     crate::daemon::resolve_daemon_socket_path()
         .parent()
         .map(Path::to_path_buf)

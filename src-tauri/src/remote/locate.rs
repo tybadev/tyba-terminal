@@ -29,7 +29,7 @@ pub const REMOTE_INSTALL_DIR: &str = ".tyba/remote-server";
 const MAX_OUTPUT: u64 = 4096;
 /// Prazo da ida inteira. O sha256 de um binário de poucos MB é rápido; o
 /// resto é latência.
-const DEADLINE: Duration = Duration::from_secs(30);
+pub(super) const DEADLINE: Duration = Duration::from_secs(30);
 
 /// Uma linha, sem aspas simples nem barra invertida: passa igual por sh,
 /// bash, zsh, fish e csh como shell de login do host. Os argumentos são a
@@ -59,7 +59,8 @@ else echo nohash; exit 0; fi; \
 echo \"hash $h\"";
 
 /// Os alvos para que o TYBA leva o `tyba-ptyd`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Target {
     LinuxX86_64,
     LinuxAarch64,
@@ -82,7 +83,8 @@ impl Target {
 
 /// Os elos da cadeia, do `$HOME` ao binário. Qualquer um que outro usuário
 /// possa trocar troca o binário depois da conferência.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Component {
     Home,
     /// `~/.tyba`
@@ -100,7 +102,8 @@ const CHAIN: [Component; 4] = [
 ];
 
 /// Por que um elo não é confiável o bastante nem para conferir o hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UnsafeReason {
     Symlink,
     /// Pasta da cadeia que não é pasta.
@@ -113,7 +116,8 @@ pub enum UnsafeReason {
 }
 
 /// O que se achou no host. `path` é relativo ao `$HOME` remoto.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub enum Located {
     /// Cadeia inteira do usuário, sem escrita de outros, binário executável
     /// pelo dono e com o sha256 esperado.
@@ -457,10 +461,12 @@ fn capped(stream: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>
     })
 }
 
-fn run_in(
+/// Roda `remote` (já com quoting) no host pelo construtor único, com prazo,
+/// saída capada e `killpg` no estouro. O `install` usa o mesmo caminho.
+pub(super) fn run_in(
     make: &dyn Fn() -> Command,
     alias: &str,
-    path: &str,
+    remote: &str,
     deadline: Duration,
 ) -> Result<Vec<u8>, LocateError> {
     use std::os::unix::process::CommandExt;
@@ -469,7 +475,7 @@ fn run_in(
     cmd.args(crate::files::remote::sftpwire::SSH_LIVENESS_OPTS)
         .arg("--")
         .arg(alias)
-        .arg(remote_command(path))
+        .arg(remote)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -518,7 +524,7 @@ fn run_in(
     Ok(out)
 }
 
-fn locate_with(
+pub(super) fn locate_with(
     make: &dyn Fn() -> Command,
     alias: &str,
     version: &str,
@@ -527,7 +533,7 @@ fn locate_with(
 ) -> Result<Located, LocateError> {
     let path = candidate_path(version)
         .ok_or_else(|| malformed(format!("versão {version:?} não cabe num nome de arquivo")))?;
-    let raw = run_in(make, alias, &path, deadline)?;
+    let raw = run_in(make, alias, &remote_command(&path), deadline)?;
     decide(parse_probe(&raw)?, &path, expected)
 }
 
