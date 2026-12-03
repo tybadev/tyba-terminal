@@ -2407,10 +2407,10 @@ async fn remote_daemon_hello_list(
         .map(|h| h.alias)
         .ok_or_else(|| crate::error::AppError::new("ssh.host_not_found").with("id", host_id))?;
     tauri::async_runtime::spawn_blocking(move || {
-        // O sha256 esperado por alvo vem do bundle (bloco R1.5, ainda fora
-        // da integração). Sem ele, nenhum alvo tem hash: o `locate` dá
-        // `Unsupported` e nada roda no host (fail-closed).
-        crate::remote::hello_list(&alias, &|_| None).map_err(|e| e.to_app_error())
+        // O sha256 esperado por alvo vem compilado no app (bloco R1.5); build
+        // sem ele dá `Unsupported` e nada roda no host (fail-closed).
+        crate::remote::hello_list(&alias, &crate::remote::bundle::expected)
+            .map_err(|e| e.to_app_error())
     })
     .await
     .map_err(|e| {
