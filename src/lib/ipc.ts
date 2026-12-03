@@ -1409,6 +1409,43 @@ export const sshTypedSet = (change: { detect?: boolean; mode?: TypedSshMode }) =
 export const sshTypedDeny = (target: string) => invoke<TypedSshPrefs>("ssh_typed_deny", { target });
 export const sshTypedAllow = (target: string) => invoke<TypedSshPrefs>("ssh_typed_allow", { target });
 
+/** Remoto (R1.6) — espelho de `remote::locate::Located` no core. */
+export type RemoteTarget = "linux_x86_64" | "linux_aarch64" | "macos_x86_64" | "macos_aarch64";
+export type RemoteLocated =
+  | { state: "ready"; target: RemoteTarget; path: string }
+  | { state: "missing"; target: RemoteTarget }
+  | { state: "mismatch"; target: RemoteTarget; path: string }
+  | {
+      state: "unsafe";
+      target: RemoteTarget;
+      path: string;
+      component: "home" | "tyba_dir" | "install_dir" | "binary";
+      reason: "symlink" | "not_directory" | "not_regular_file" | "not_owned" | "writable";
+    }
+  | { state: "unsupported"; os: string; arch: string }
+  | { state: "no_hash_tool"; target: RemoteTarget; path: string };
+/** Uma sessão do daemon remoto, sem pid nem meta. */
+export interface RemoteSession {
+  id: string;
+  cols: number;
+  rows: number;
+  alive: boolean;
+  exit_code: number | null;
+  attached: boolean;
+}
+/** Espelho de `remote::hello_list::HelloList`. */
+export type RemoteHelloList =
+  | { state: "not_ready"; located: RemoteLocated }
+  | { state: "listed"; v: number; app: string; sessions: RemoteSession[] };
+/**
+ * As sessões do daemon do TYBA no Host, só leitura. Erros: `ssh.*` (Host
+ * desconhecido, host de senha sem sessão aberta) ou `remote.*`
+ * (`remote.stream_local_refused`: o servidor recusa encaminhar o socket);
+ * no Windows, sempre `remote.unsupported_platform`.
+ */
+export const remoteDaemonHelloList = (hostId: string) =>
+  invoke<RemoteHelloList>("remote_daemon_hello_list", { hostId });
+
 /** `ssh-typed://detected`: um `ssh` digitado logou (espelho de `DetectedEvent`). */
 export interface TypedSshDetected {
   session_id: SessionId;

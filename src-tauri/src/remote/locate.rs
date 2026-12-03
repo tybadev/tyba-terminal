@@ -59,7 +59,8 @@ else echo nohash; exit 0; fi; \
 echo \"hash $h\"";
 
 /// Os alvos para que o TYBA leva o `tyba-ptyd`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Target {
     LinuxX86_64,
     LinuxAarch64,
@@ -82,7 +83,8 @@ impl Target {
 
 /// Os elos da cadeia, do `$HOME` ao binário. Qualquer um que outro usuário
 /// possa trocar troca o binário depois da conferência.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Component {
     Home,
     /// `~/.tyba`
@@ -100,7 +102,8 @@ const CHAIN: [Component; 4] = [
 ];
 
 /// Por que um elo não é confiável o bastante nem para conferir o hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UnsafeReason {
     Symlink,
     /// Pasta da cadeia que não é pasta.
@@ -113,7 +116,8 @@ pub enum UnsafeReason {
 }
 
 /// O que se achou no host. `path` é relativo ao `$HOME` remoto.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub enum Located {
     /// Cadeia inteira do usuário, sem escrita de outros, binário executável
     /// pelo dono e com o sha256 esperado.
