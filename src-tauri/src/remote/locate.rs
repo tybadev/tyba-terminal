@@ -275,7 +275,7 @@ fn parse_stat(rest: &str) -> Option<Stat> {
 }
 
 /// `<64 hex>  -`, a saída de `sha256sum`/`shasum -a 256` lendo do stdin.
-fn parse_hash(rest: &str) -> Option<[u8; 32]> {
+pub(super) fn parse_hash(rest: &str) -> Option<[u8; 32]> {
     let (hex, tail) = rest.split_once("  ")?;
     if tail != "-" || hex.len() != 64 {
         return None;

@@ -128,3 +128,33 @@ jobs:
         working-directory: src-tauri
         env:
           TYBA_LSP_STDERR: "1"
+
+  # O daemon remoto sai no release como musl estático (release.yml, `ptyd-musl`).
+  # Este job pega no PR o que quebraria só no dia do release: uma dependência
+  # nova com código C, ou algo que não compila para musl. Só x86_64 — o aarch64
+  # é o mesmo código, e o release confere os dois.
+  ptyd-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@a45951ff880207c249adf57334cf2e9bd81d6e1e # v2
+        with:
+          workspaces: src-tauri
+          key: x86_64-unknown-linux-musl
+      - run: cargo build -p tyba-ptyd --release --locked --target x86_64-unknown-linux-musl
+        working-directory: src-tauri
+      - name: Conferir que é estático
+        run: |
+          set -euo pipefail
+          bin=src-tauri/target/x86_64-unknown-linux-musl/release/tyba-ptyd
+          file "$bin"
+          # Saída em variável antes do grep: `grep -q` num pipe com pipefail pode
+          # matar o readelf de SIGPIPE e o `if` ler falha onde havia achado.
+          headers=$(readelf -lW "$bin")
+          dynamic=$(readelf -dW "$bin")
+          if grep -q INTERP <<<"$headers" || grep -q NEEDED <<<"$dynamic"; then
+            echo "::error::tyba-ptyd não saiu estático"; exit 1
+          fi
