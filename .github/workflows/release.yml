@@ -251,6 +251,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           targets: ${{ matrix.target }}
+      # Sem `cache-workspace-crates` (padrão false): o cache guarda só as
+      # dependências, e o crate do app compila do zero a cada run — então ele
+      # nunca sai de cache com hash do daemon velho ou ausente (TYBA_PTYD_SHA256_*).
       - uses: Swatinem/rust-cache@a45951ff880207c249adf57334cf2e9bd81d6e1e # v2
         with:
           workspaces: src-tauri
@@ -278,11 +281,15 @@ jobs:
       # de mesmo nome. Os bytes são conferidos contra o hash que o `ptyd-musl`
       # publicou como output, e só então o manifesto é escrito.
       #
-      # Formato (lido pelo app; documentado no PR #508):
-      #   remote-server/tyba-ptyd-<versão>-<alvo>   (um por alvo)
+      # Layout (documentado no PR #508):
+      #   remote-server/tyba-ptyd-<versão>-<alvo>   (um por alvo; o que o app envia)
       #   remote-server/tyba-ptyd.sha256            (`<hex>  tyba-ptyd-<versão>-<alvo>`)
-      # A versão no nome é a trava contra manifesto de outra versão: o app só
-      # aceita a linha cujo nome traz a versão DELE.
+      # O manifesto é só conferência de build (aqui, no bundle e no tarball): o
+      # app NÃO o lê. A raiz de confiança é o hash COMPILADO no app — no Linux o
+      # resource_dir pode cair numa pasta que outro usuário local planta (tarball
+      # rodado de /tmp/x → /tmp/lib/Tyba). Este passo exporta, só depois de
+      # conferir os bytes, `TYBA_PTYD_SHA256_<ALVO>` para o build do Tauri; o
+      # build.rs do app os declara com rerun-if-env-changed.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: "!startsWith(matrix.os, 'windows')"
         with:
@@ -337,6 +344,11 @@ jobs:
           fi
           (cd "$out" && shasum -a 256 -c tyba-ptyd.sha256)
           cat "$out/tyba-ptyd.sha256"
+          # Para os passos seguintes deste job (o build do Tauri), já conferidos.
+          {
+            echo "TYBA_PTYD_SHA256_X86_64_UNKNOWN_LINUX_MUSL=$SHA_X86_64"
+            echo "TYBA_PTYD_SHA256_AARCH64_UNKNOWN_LINUX_MUSL=$SHA_AARCH64"
+          } >> "$GITHUB_ENV"
 
       # Signed build — tags only, because tags are the only path that publishes.
       # Without the certificate, Gatekeeper marks the app as "damaged" and nobody
