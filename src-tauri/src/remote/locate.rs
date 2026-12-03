@@ -2,15 +2,17 @@
 //! nada é instalado, nenhum daemon sobe, nada é encaminhado.
 //!
 //! Uma ida só pelo construtor único do `ssh` (o master do host): `uname -s -m`,
-//! `id -u`, o `stat` do candidato sem seguir symlink e o sha256 dele. O
+//! `id -u`, o `stat` sem seguir symlink de cada elo da cadeia (`$HOME`,
+//! `~/.tyba`, `~/.tyba/remote-server`, o binário; todos do usuário e sem
+//! escrita de grupo/outros) e o sha256 do binário. O
 //! candidato **nunca é executado** — nem `--version`. Decisão 10 do dono
 //! (2026-12-02): o binário que já está no host só serve se o sha256 bater com
 //! o que o TYBA leva para aquele alvo; senão é `Mismatch` e o TYBA envia o
 //! dele (bloco seguinte).
 //!
-//! O script remoto é texto fixo; o único dado que entra é o caminho do
-//! candidato, montado aqui com a versão do crate (conferida) e passado como
-//! `$1`, entre aspas simples.
+//! O script remoto é texto fixo; o único dado que entra é a cadeia até o
+//! candidato, montada aqui com a versão do crate (conferida) e passada como
+//! argumentos, entre aspas simples.
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -30,20 +32,29 @@ const MAX_OUTPUT: u64 = 4096;
 const DEADLINE: Duration = Duration::from_secs(30);
 
 /// Uma linha, sem aspas simples nem barra invertida: passa igual por sh,
-/// bash, zsh, fish e csh como shell de login do host. `$1` é o caminho
-/// relativo ao `$HOME`. Só um arquivo comum (`-f`, depois de recusado o
-/// symlink) é lido: FIFO ou dispositivo no lugar não trava a leitura.
-const SCRIPT: &str = "p=\"$HOME/$1\"; \
-echo \"os $(uname -s -m)\"; \
+/// bash, zsh, fish e csh como shell de login do host. Os argumentos são a
+/// cadeia relativa ao `$HOME` (`.tyba`, `.tyba/remote-server`, o binário);
+/// cada elo, a começar pelo próprio `$HOME`, sai num `stat` sem seguir
+/// symlink, e o primeiro symlink ou ausente encerra. No macOS o `stat` é o
+/// `/usr/bin/stat`: um GNU do Homebrew no PATH não entende `-f`. Só um
+/// arquivo comum (`-f`, depois de recusado o symlink) é lido: FIFO ou
+/// dispositivo no lugar não trava a leitura.
+const SCRIPT: &str = "echo \"os $(uname -s -m)\"; \
 echo \"uid $(id -u)\"; \
-if [ -L \"$p\" ]; then echo link; exit 0; fi; \
-if [ ! -e \"$p\" ]; then echo missing; exit 0; fi; \
-if [ \"$(uname -s)\" = Darwin ]; then s=$(stat -f \"bsd %p %u\" \"$p\"); \
-else s=$(stat -c \"gnu %f %u\" \"$p\"); fi || exit 3; \
-echo \"stat $s\"; \
-if [ ! -f \"$p\" ]; then echo notfile; exit 0; fi; \
-if command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum < \"$p\") || exit 3; \
-elif command -v shasum >/dev/null 2>&1; then h=$(shasum -a 256 < \"$p\") || exit 3; \
+if [ \"$(uname -s)\" = Darwin ]; then st() { /usr/bin/stat -f \"bsd %p %u\" \"$1\"; }; \
+else st() { stat -c \"gnu %f %u\" \"$1\"; }; fi; \
+n=0; q=$HOME; \
+for c in \"\" \"$@\"; do \
+if [ -n \"$c\" ]; then q=\"$HOME/$c\"; fi; \
+if [ -L \"$q\" ]; then echo \"link $n\"; exit 0; fi; \
+if [ ! -e \"$q\" ]; then echo \"missing $n\"; exit 0; fi; \
+s=$(st \"$q\") || exit 3; \
+echo \"stat $n $s\"; \
+n=$((n+1)); \
+done; \
+if [ ! -f \"$q\" ]; then echo notfile; exit 0; fi; \
+if command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum < \"$q\") || exit 3; \
+elif command -v shasum >/dev/null 2>&1; then h=$(shasum -a 256 < \"$q\") || exit 3; \
 else echo nohash; exit 0; fi; \
 echo \"hash $h\"";
 
@@ -69,10 +80,31 @@ impl Target {
     }
 }
 
-/// Por que o candidato não é confiável o bastante nem para conferir o hash.
+/// Os elos da cadeia, do `$HOME` ao binário. Qualquer um que outro usuário
+/// possa trocar troca o binário depois da conferência.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Component {
+    Home,
+    /// `~/.tyba`
+    TybaDir,
+    /// `~/.tyba/remote-server`
+    InstallDir,
+    Binary,
+}
+
+const CHAIN: [Component; 4] = [
+    Component::Home,
+    Component::TybaDir,
+    Component::InstallDir,
+    Component::Binary,
+];
+
+/// Por que um elo não é confiável o bastante nem para conferir o hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsafeReason {
     Symlink,
+    /// Pasta da cadeia que não é pasta.
+    NotDirectory,
     NotRegularFile,
     /// Dono diferente do usuário do SSH.
     NotOwned,
@@ -83,36 +115,27 @@ pub enum UnsafeReason {
 /// O que se achou no host. `path` é relativo ao `$HOME` remoto.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Located {
-    /// Arquivo do usuário, não gravável por outros, com o sha256 esperado.
-    Ready {
-        target: Target,
-        path: String,
-    },
-    Missing {
-        target: Target,
-    },
-    /// Existe e é seguro de ler, mas o sha256 não é o do TYBA.
-    Mismatch {
-        target: Target,
-        path: String,
-    },
-    /// Existe mas não se confere: symlink, outro tipo, outro dono, gravável.
+    /// Cadeia inteira do usuário, sem escrita de outros, binário executável
+    /// pelo dono e com o sha256 esperado.
+    Ready { target: Target, path: String },
+    /// O binário (ou a pasta dele) não existe; a cadeia que existe é segura.
+    Missing { target: Target },
+    /// Existe e é seguro, mas o sha256 não é o do TYBA ou o dono não pode
+    /// executar: o bloco seguinte reinstala.
+    Mismatch { target: Target, path: String },
+    /// Um elo da cadeia não se confere: symlink, outro tipo, outro dono,
+    /// gravável. Nunca se sobrescreve; o dono é avisado.
     Unsafe {
         target: Target,
         path: String,
+        component: Component,
         reason: UnsafeReason,
     },
     /// SO/arquitetura sem binário do TYBA (inclusive alvo para o qual o
     /// `expected` não tem hash).
-    Unsupported {
-        os: String,
-        arch: String,
-    },
+    Unsupported { os: String, arch: String },
     /// O host não tem `sha256sum` nem `shasum`: não há como conferir.
-    NoHashTool {
-        target: Target,
-        path: String,
-    },
+    NoHashTool { target: Target, path: String },
 }
 
 #[derive(Debug)]
@@ -163,10 +186,29 @@ pub fn candidate_path(version: &str) -> Option<String> {
     safe_version(version).then(|| format!("{REMOTE_INSTALL_DIR}/tyba-ptyd-{version}"))
 }
 
+/// Os elos depois do `$HOME`: `.tyba`, `.tyba/remote-server`, o binário.
+fn chain_args(path: &str) -> Vec<String> {
+    let mut acc = String::new();
+    path.split('/')
+        .map(|part| {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            acc.clone()
+        })
+        .collect()
+}
+
 /// O comando que o shell de login do host recebe.
 fn remote_command(path: &str) -> String {
     use crate::files::remote::sftpwire::sh_quote;
-    format!("sh -c {} tyba-locate {}", sh_quote(SCRIPT), sh_quote(path))
+    let mut cmd = format!("sh -c {} tyba-locate", sh_quote(SCRIPT));
+    for arg in chain_args(path) {
+        cmd.push(' ');
+        cmd.push_str(&sh_quote(&arg));
+    }
+    cmd
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,11 +224,13 @@ enum Hash {
     NotFile,
 }
 
+/// Como a cadeia terminou depois dos `stat`.
 #[derive(Debug, PartialEq, Eq)]
-enum FileState {
-    Missing,
-    Link,
-    Present { stat: Stat, hash: Hash },
+enum End {
+    Missing(usize),
+    Link(usize),
+    /// Os quatro elos existem; o que veio do binário.
+    Hash(Hash),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -194,7 +238,8 @@ struct Probe {
     os: String,
     arch: String,
     uid: u32,
-    file: FileState,
+    stats: Vec<Stat>,
+    end: End,
 }
 
 fn parse_uid(s: &str) -> Option<u32> {
@@ -242,6 +287,13 @@ fn parse_hash(rest: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// `<palavra> <n>[ <resto>]`, com `n` exatamente o índice esperado.
+fn indexed<'a>(line: &'a str, word: &str, n: usize) -> Option<&'a str> {
+    let rest = line.strip_prefix(word)?.strip_prefix(' ')?;
+    let (idx, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+    (idx == n.to_string()).then_some(tail)
+}
+
 /// Linha a linha, na ordem do script, e nada além: linha a mais, a menos ou
 /// fora do formato é `Malformed`.
 fn parse_probe(raw: &[u8]) -> Result<Probe, LocateError> {
@@ -271,15 +323,12 @@ fn parse_probe(raw: &[u8]) -> Result<Probe, LocateError> {
         .and_then(parse_uid)
         .ok_or_else(|| malformed(format!("linha do id: {uid_line:?}")))?;
 
-    let file = match next("do arquivo")? {
-        "link" => FileState::Link,
-        "missing" => FileState::Missing,
-        line => {
-            let stat = line
-                .strip_prefix("stat ")
-                .and_then(parse_stat)
-                .ok_or_else(|| malformed(format!("linha do stat: {line:?}")))?;
-            let hash = match next("do hash")? {
+    let mut stats = Vec::new();
+    let end = loop {
+        let n = stats.len();
+        let line = next("da cadeia")?;
+        if n == CHAIN.len() {
+            break End::Hash(match line {
                 "notfile" => Hash::NotFile,
                 "nohash" => Hash::NoTool,
                 line => Hash::Sum(
@@ -287,9 +336,18 @@ fn parse_probe(raw: &[u8]) -> Result<Probe, LocateError> {
                         .and_then(parse_hash)
                         .ok_or_else(|| malformed(format!("linha do hash: {line:?}")))?,
                 ),
-            };
-            FileState::Present { stat, hash }
+            });
         }
+        if indexed(line, "link", n) == Some("") {
+            break End::Link(n);
+        }
+        if indexed(line, "missing", n) == Some("") {
+            break End::Missing(n);
+        }
+        let stat = indexed(line, "stat", n)
+            .and_then(parse_stat)
+            .ok_or_else(|| malformed(format!("linha do stat: {line:?}")))?;
+        stats.push(stat);
     };
     if lines.next().is_some() {
         return Err(malformed("linhas a mais"));
@@ -298,11 +356,13 @@ fn parse_probe(raw: &[u8]) -> Result<Probe, LocateError> {
         os: os.to_string(),
         arch: arch.to_string(),
         uid,
-        file,
+        stats,
+        end,
     })
 }
 
 const S_IFMT: u32 = 0o170000;
+const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
 
 /// A decisão, sem I/O.
@@ -322,33 +382,56 @@ fn decide(
         return Ok(unsupported());
     };
     let path = path.to_string();
-    let unsafe_ = |reason| Located::Unsafe {
+    let unsafe_ = |component, reason| Located::Unsafe {
         target,
         path: path.clone(),
+        component,
         reason,
     };
-    let (stat, hash) = match probe.file {
-        FileState::Missing => return Ok(Located::Missing { target }),
-        FileState::Link => return Ok(unsafe_(UnsafeReason::Symlink)),
-        FileState::Present { stat, hash } => (stat, hash),
+    for (stat, &component) in probe.stats.iter().zip(CHAIN.iter()) {
+        let kind = stat.mode & S_IFMT;
+        if component == Component::Binary {
+            if kind != S_IFREG {
+                return match probe.end {
+                    End::Hash(Hash::NotFile) => {
+                        Ok(unsafe_(component, UnsafeReason::NotRegularFile))
+                    }
+                    _ => Err(malformed("stat diz que não é arquivo comum e o hash veio")),
+                };
+            }
+        } else if kind != S_IFDIR {
+            return Ok(unsafe_(component, UnsafeReason::NotDirectory));
+        }
+        if stat.uid != probe.uid {
+            return Ok(unsafe_(component, UnsafeReason::NotOwned));
+        }
+        if stat.mode & 0o022 != 0 {
+            return Ok(unsafe_(component, UnsafeReason::Writable));
+        }
+    }
+    let got = match probe.end {
+        End::Link(n) => return Ok(unsafe_(CHAIN[n], UnsafeReason::Symlink)),
+        End::Missing(0) => {
+            return Err(LocateError::Failed {
+                code: None,
+                detail: "o $HOME do host não existe".into(),
+            })
+        }
+        End::Missing(_) => return Ok(Located::Missing { target }),
+        End::Hash(Hash::NotFile) => {
+            return Err(malformed("stat diz arquivo comum e o teste -f não"))
+        }
+        End::Hash(Hash::NoTool) => None,
+        End::Hash(Hash::Sum(got)) => Some(got),
     };
-    if stat.mode & S_IFMT != S_IFREG {
-        return match hash {
-            Hash::NotFile => Ok(unsafe_(UnsafeReason::NotRegularFile)),
-            _ => Err(malformed("stat diz que não é arquivo comum e o hash veio")),
-        };
+    // Sem execução para o dono o `exec` do bloco seguinte daria EACCES.
+    if probe.stats[CHAIN.len() - 1].mode & 0o100 == 0 {
+        return Ok(Located::Mismatch { target, path });
     }
-    if stat.uid != probe.uid {
-        return Ok(unsafe_(UnsafeReason::NotOwned));
-    }
-    if stat.mode & 0o022 != 0 {
-        return Ok(unsafe_(UnsafeReason::Writable));
-    }
-    match hash {
-        Hash::NotFile => Err(malformed("stat diz arquivo comum e o teste -f não")),
-        Hash::NoTool => Ok(Located::NoHashTool { target, path }),
-        Hash::Sum(got) if got == want => Ok(Located::Ready { target, path }),
-        Hash::Sum(_) => Ok(Located::Mismatch { target, path }),
+    match got {
+        None => Ok(Located::NoHashTool { target, path }),
+        Some(got) if got == want => Ok(Located::Ready { target, path }),
+        Some(_) => Ok(Located::Mismatch { target, path }),
     }
 }
 
@@ -526,8 +609,16 @@ mod tests {
     fn script_atravessa_qualquer_shell_de_login() {
         assert!(!SCRIPT.contains(['\'', '\\', '\n']));
         assert_eq!(
-            remote_command("a/b"),
-            format!("sh -c '{SCRIPT}' tyba-locate 'a/b'")
+            remote_command(".tyba/remote-server/tyba-ptyd-1"),
+            format!(
+                "sh -c '{SCRIPT}' tyba-locate '.tyba' '.tyba/remote-server' \
+                 '.tyba/remote-server/tyba-ptyd-1'"
+            )
+        );
+        assert_eq!(
+            chain_args(&candidate_path("0.8.1").unwrap()).len() + 1,
+            CHAIN.len(),
+            "um argumento por elo depois do $HOME"
         );
     }
 
@@ -585,73 +676,80 @@ mod tests {
         }
     }
 
+    /// Saída de um Linux com as três pastas sãs, `uid 1000`, e o resto.
+    fn linux(tail: &str) -> String {
+        format!(
+            "os Linux x86_64\nuid 1000\nstat 0 gnu 41ed 1000\nstat 1 gnu 41c0 1000\n\
+             stat 2 gnu 41c0 1000\n{tail}"
+        )
+    }
+
+    fn unsafe_at(component: Component, reason: UnsafeReason) -> Located {
+        Located::Unsafe {
+            target: Target::LinuxX86_64,
+            path: "p".into(),
+            component,
+            reason,
+        }
+    }
+
     #[test]
     fn cada_resultado_pela_saida() {
-        let ok = |tail: &str| format!("os Linux x86_64\nuid 1000\n{tail}");
+        let t = Target::LinuxX86_64;
+        let p = || "p".to_string();
         assert_eq!(
-            canned(&ok(&format!("stat gnu 81ed 1000\nhash {HASH_A}  -\n"))).unwrap(),
+            canned(&linux(&format!("stat 3 gnu 81ed 1000\nhash {HASH_A}  -\n"))).unwrap(),
             Located::Ready {
-                target: Target::LinuxX86_64,
-                path: "p".into()
+                target: t,
+                path: p()
             }
         );
         assert_eq!(
-            canned(&ok(&format!(
-                "stat gnu 81ed 1000\nhash {}  -\n",
+            canned(&linux(&format!(
+                "stat 3 gnu 81ed 1000\nhash {}  -\n",
                 "b".repeat(64)
             )))
             .unwrap(),
             Located::Mismatch {
-                target: Target::LinuxX86_64,
-                path: "p".into()
+                target: t,
+                path: p()
             }
         );
         assert_eq!(
-            canned(&ok("missing\n")).unwrap(),
-            Located::Missing {
-                target: Target::LinuxX86_64
-            }
+            canned(&linux("missing 3\n")).unwrap(),
+            Located::Missing { target: t }
         );
-        assert_eq!(
-            canned(&ok("stat gnu 81ed 1000\nnohash\n")).unwrap(),
-            Located::NoHashTool {
-                target: Target::LinuxX86_64,
-                path: "p".into()
-            }
-        );
-        let unsafe_ = |reason| Located::Unsafe {
-            target: Target::LinuxX86_64,
-            path: "p".into(),
-            reason,
-        };
-        assert_eq!(
-            canned(&ok("link\n")).unwrap(),
-            unsafe_(UnsafeReason::Symlink)
-        );
-        assert_eq!(
-            canned(&ok("stat gnu 41ed 1000\nnotfile\n")).unwrap(),
-            unsafe_(UnsafeReason::NotRegularFile)
-        );
-        assert_eq!(
-            canned(&ok(&format!("stat gnu 81ed 0\nhash {HASH_A}  -\n"))).unwrap(),
-            unsafe_(UnsafeReason::NotOwned)
-        );
-        for mode in ["81fd", "81ef"] {
+        // Pasta ainda não criada é o mesmo que binário ausente.
+        for out in [
+            "os Linux x86_64\nuid 1000\nstat 0 gnu 41ed 1000\nmissing 1\n",
+            "os Linux x86_64\nuid 1000\nstat 0 gnu 41ed 1000\nstat 1 gnu 41c0 1000\nmissing 2\n",
+        ] {
             assert_eq!(
-                canned(&ok(&format!("stat gnu {mode} 1000\nhash {HASH_A}  -\n"))).unwrap(),
-                unsafe_(UnsafeReason::Writable),
-                "{mode}"
+                canned(out).unwrap(),
+                Located::Missing { target: t },
+                "{out}"
             );
         }
         assert_eq!(
-            canned("os Darwin arm64\nuid 501\nstat bsd 100755 501\nnohash\n").unwrap(),
+            canned(&linux("stat 3 gnu 81ed 1000\nnohash\n")).unwrap(),
             Located::NoHashTool {
-                target: Target::MacosAarch64,
-                path: "p".into()
+                target: t,
+                path: p()
             }
         );
         assert_eq!(
-            canned("os FreeBSD amd64\nuid 1001\nmissing\n").unwrap(),
+            canned(
+                "os Darwin arm64\nuid 501\nstat 0 bsd 40755 501\nstat 1 bsd 40700 501\n\
+                 stat 2 bsd 40700 501\nstat 3 bsd 100755 501\nnohash\n"
+            )
+            .unwrap(),
+            Located::NoHashTool {
+                target: Target::MacosAarch64,
+                path: p()
+            }
+        );
+        assert_eq!(
+            canned("os FreeBSD amd64\nuid 1001\nstat 0 gnu 41ed 1001\nmissing 1\n").unwrap(),
             Located::Unsupported {
                 os: "FreeBSD".into(),
                 arch: "amd64".into()
@@ -660,8 +758,103 @@ mod tests {
     }
 
     #[test]
+    fn binario_sem_execucao_do_dono_e_mismatch() {
+        // 0644 com o hash certo: o `exec` do bloco seguinte daria EACCES.
+        assert_eq!(
+            canned(&linux(&format!("stat 3 gnu 81a4 1000\nhash {HASH_A}  -\n"))).unwrap(),
+            Located::Mismatch {
+                target: Target::LinuxX86_64,
+                path: "p".into()
+            }
+        );
+    }
+
+    #[test]
+    fn cada_elo_da_cadeia_e_conferido() {
+        use Component::*;
+        use UnsafeReason::*;
+        let binary_ok = format!("stat 3 gnu 81ed 1000\nhash {HASH_A}  -\n");
+        // (modo e dono dos elos 0..=2, elo e motivo esperados)
+        let cases = [
+            (["41ff 1000", "41c0 1000", "41c0 1000"], Home, Writable),
+            (["41ed 0", "41c0 1000", "41c0 1000"], Home, NotOwned),
+            (["41ed 1000", "41c0 1001", "41c0 1000"], TybaDir, NotOwned),
+            (["41ed 1000", "41f0 1000", "41c0 1000"], TybaDir, Writable),
+            (
+                ["41ed 1000", "81c0 1000", "41c0 1000"],
+                TybaDir,
+                NotDirectory,
+            ),
+            (
+                ["41ed 1000", "41c0 1000", "41ff 1000"],
+                InstallDir,
+                Writable,
+            ),
+            (
+                ["41ed 1000", "41c0 1000", "41c6 1000"],
+                InstallDir,
+                Writable,
+            ),
+            (["41ed 1000", "41c0 1000", "41c0 0"], InstallDir, NotOwned),
+            (
+                ["41ed 1000", "41c0 1000", "a1ff 1000"],
+                InstallDir,
+                NotDirectory,
+            ),
+        ];
+        for (dirs, component, reason) in cases {
+            let mut out = "os Linux x86_64\nuid 1000\n".to_string();
+            for (i, d) in dirs.iter().enumerate() {
+                out.push_str(&format!("stat {i} gnu {d}\n"));
+            }
+            out.push_str(&binary_ok);
+            assert_eq!(canned(&out).unwrap(), unsafe_at(component, reason), "{out}");
+        }
+        // Elo inseguro antes de uma pasta ausente ainda é inseguro.
+        assert_eq!(
+            canned("os Linux x86_64\nuid 1000\nstat 0 gnu 41ff 1000\nmissing 1\n").unwrap(),
+            unsafe_at(Home, Writable)
+        );
+        for (n, component) in [(0, Home), (1, TybaDir), (2, InstallDir), (3, Binary)] {
+            let mut out = "os Linux x86_64\nuid 1000\n".to_string();
+            for i in 0..n {
+                out.push_str(&format!("stat {i} gnu 41c0 1000\n"));
+            }
+            out.push_str(&format!("link {n}\n"));
+            assert_eq!(
+                canned(&out).unwrap(),
+                unsafe_at(component, Symlink),
+                "{out}"
+            );
+        }
+        assert_eq!(
+            canned(&linux("stat 3 gnu 41c0 1000\nnotfile\n")).unwrap(),
+            unsafe_at(Binary, NotRegularFile)
+        );
+        assert_eq!(
+            canned(&linux(&format!("stat 3 gnu 81ed 0\nhash {HASH_A}  -\n"))).unwrap(),
+            unsafe_at(Binary, NotOwned)
+        );
+        for mode in ["81fd", "81ef"] {
+            assert_eq!(
+                canned(&linux(&format!(
+                    "stat 3 gnu {mode} 1000\nhash {HASH_A}  -\n"
+                )))
+                .unwrap(),
+                unsafe_at(Binary, Writable),
+                "{mode}"
+            );
+        }
+        assert!(matches!(
+            canned("os Linux x86_64\nuid 1000\nmissing 0\n"),
+            Err(LocateError::Failed { .. })
+        ));
+    }
+
+    #[test]
     fn alvo_sem_hash_esperado_e_unsupported() {
-        let probe = parse_probe(b"os Linux aarch64\nuid 1\nmissing\n").unwrap();
+        let out = linux("missing 3\n").replace("x86_64", "aarch64");
+        let probe = parse_probe(out.as_bytes()).unwrap();
         let only_x86 = |t| (t == Target::LinuxX86_64).then_some([0; 32]);
         assert_eq!(
             decide(probe, "p", &only_x86).unwrap(),
@@ -675,26 +868,39 @@ mod tests {
     #[test]
     fn saida_hostil_falha_fechado() {
         let good_hash = format!("hash {HASH_A}  -");
+        let head = "os Linux x86_64\nuid 1000\n";
         for out in [
             String::new(),
-            "os Linux x86_64\nuid 1000\nmissing".into(),
-            "os Linux x86_64\nuid 1000\nmissing\nextra\n".into(),
-            "banner do bashrc\nos Linux x86_64\nuid 1000\nmissing\n".into(),
-            "os Linux x86_64\nuid 1000\r\nmissing\n".into(),
-            "os Linux\nuid 1000\nmissing\n".into(),
-            "os Linux x86_64 extra\nuid 1000\nmissing\n".into(),
-            "os Linux x86_64\nuid mil\nmissing\n".into(),
-            "os Linux x86_64\nuid 1000\nstat gnu 81ed 1000\n".into(),
-            format!("os Linux x86_64\nuid 1000\nstat gnu 81ed 1000\n{good_hash}\n{good_hash}\n"),
-            format!(
-                "os Linux x86_64\nuid 1000\nstat gnu 81ed 1000\nhash {}  -\n",
+            linux("missing 3"),
+            linux("missing 3\nextra\n"),
+            format!("banner do bashrc\n{}", linux("missing 3\n")),
+            "os Linux x86_64\nuid 1000\r\nmissing 1\n".into(),
+            "os Linux\nuid 1000\nmissing 1\n".into(),
+            "os Linux x86_64 extra\nuid 1000\nmissing 1\n".into(),
+            "os Linux x86_64\nuid mil\nmissing 1\n".into(),
+            // Índice fora de ordem, repetido ou sem índice.
+            format!("{head}stat 1 gnu 41ed 1000\nmissing 2\n"),
+            format!("{head}stat 0 gnu 41ed 1000\nstat 0 gnu 41ed 1000\nmissing 2\n"),
+            format!("{head}stat 0 gnu 41ed 1000\nmissing\n"),
+            format!("{head}stat 0 gnu 41ed 1000\nmissing 1 x\n"),
+            format!("{head}link 00\n"),
+            format!("{head}stat gnu 41ed 1000\nmissing 1\n"),
+            // A saída da versão sem cadeia.
+            format!("{head}stat gnu 81ed 1000\n{good_hash}\n"),
+            linux("stat 3 gnu 81ed 1000\n"),
+            linux(&format!("stat 3 gnu 81ed 1000\n{good_hash}\n{good_hash}\n")),
+            linux(&format!(
+                "stat 3 gnu 81ed 1000\nstat 4 gnu 81ed 1000\n{good_hash}\n"
+            )),
+            linux(&format!(
+                "stat 3 gnu 81ed 1000\nhash {}  -\n",
                 &HASH_A[..60]
-            ),
-            format!("os Linux x86_64\nuid 1000\nstat gnu 81ed 1000\nhash {HASH_A}  /x\n"),
-            format!("os Linux x86_64\nuid 1000\n{good_hash}\n"),
+            )),
+            linux(&format!("stat 3 gnu 81ed 1000\nhash {HASH_A}  /x\n")),
+            linux(&format!("{good_hash}\n")),
             // Inconsistências entre stat e o teste `-f`.
-            "os Linux x86_64\nuid 1000\nstat gnu 81ed 1000\nnotfile\n".into(),
-            format!("os Linux x86_64\nuid 1000\nstat gnu 41ed 1000\n{good_hash}\n"),
+            linux("stat 3 gnu 81ed 1000\nnotfile\n"),
+            linux(&format!("stat 3 gnu 41ed 1000\n{good_hash}\n")),
         ] {
             assert!(
                 matches!(canned(&out), Err(LocateError::Malformed { .. })),
@@ -703,7 +909,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            parse_probe(b"os Linux x86_64\nuid 1\nmissing\n\xff\n"),
+            parse_probe(b"os Linux x86_64\nuid 1\nmissing 0\n\xff\n"),
             Err(LocateError::Malformed { .. })
         ));
     }
@@ -719,16 +925,19 @@ mod tests {
 
     impl FakeHost {
         fn new() -> Self {
-            Self::with_body(None)
+            Self::build(None, None)
         }
 
-        fn with_body(body: Option<&str>) -> Self {
+        /// `path`: o PATH do "host"; `body`: corpo inteiro no lugar do `sh`.
+        fn build(path: Option<&str>, body: Option<&str>) -> Self {
             let home = tempfile::tempdir().unwrap();
+            chmod(home.path(), 0o700);
             let record = tempfile::tempdir().unwrap();
             let script = record.path().join("fake-ssh");
+            let path = path.map(|p| format!("PATH='{p}' ")).unwrap_or_default();
             let body = body.map(str::to_string).unwrap_or_else(|| {
                 format!(
-                    "for a; do last=$a; done\nHOME='{}' exec /bin/sh -c \"$last\"",
+                    "for a; do last=$a; done\nHOME='{}' {path}exec /bin/sh -c \"$last\"",
                     home.path().display()
                 )
             });
@@ -740,7 +949,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            chmod(&script, 0o755);
             Self {
                 home,
                 record,
@@ -748,15 +957,35 @@ mod tests {
             }
         }
 
+        fn with_body(body: &str) -> Self {
+            Self::build(None, Some(body))
+        }
+
+        fn tyba_dir(&self) -> PathBuf {
+            self.home.path().join(".tyba")
+        }
+
+        fn install_dir(&self) -> PathBuf {
+            self.home.path().join(REMOTE_INSTALL_DIR)
+        }
+
         fn candidate(&self) -> PathBuf {
             self.home.path().join(candidate_path("9.9.9").unwrap())
         }
 
+        /// As pastas 0700 (como o bloco 5 cria), sem o binário.
+        fn dirs(&self) {
+            for dir in [self.tyba_dir(), self.install_dir()] {
+                std::fs::create_dir_all(&dir).unwrap();
+                chmod(&dir, 0o700);
+            }
+        }
+
         fn install(&self, content: &[u8], mode: u32) -> PathBuf {
+            self.dirs();
             let path = self.candidate();
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, content).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            chmod(&path, mode);
             path
         }
 
@@ -784,11 +1013,18 @@ mod tests {
         Sha256::digest(bytes).into()
     }
 
-    fn path_of(located: &Located) -> Option<&str> {
-        match located {
-            Located::Ready { path, .. } | Located::Mismatch { path, .. } => Some(path),
-            _ => None,
-        }
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn assert_unsafe(got: Located, component: Component, reason: UnsafeReason) {
+        assert!(
+            matches!(
+                got,
+                Located::Unsafe { component: c, reason: r, .. } if c == component && r == reason
+            ),
+            "{got:?}, esperado {component:?}/{reason:?}"
+        );
     }
 
     #[test]
@@ -800,8 +1036,12 @@ mod tests {
 
         let got = host.locate(sha(body.as_bytes())).unwrap();
 
-        assert!(matches!(got, Located::Ready { .. }), "{got:?}");
-        assert_eq!(path_of(&got), Some(".tyba/remote-server/tyba-ptyd-9.9.9"));
+        match &got {
+            Located::Ready { path, .. } => {
+                assert_eq!(path, ".tyba/remote-server/tyba-ptyd-9.9.9")
+            }
+            other => panic!("{other:?}"),
+        }
         assert!(!marker.exists(), "locate nunca executa o candidato");
         let argv = host.argv();
         let dash = argv
@@ -819,6 +1059,11 @@ mod tests {
             host.locate([0; 32]).unwrap(),
             Located::Missing { .. }
         ));
+        host.dirs();
+        assert!(matches!(
+            host.locate([0; 32]).unwrap(),
+            Located::Missing { .. }
+        ));
 
         let path = host.install(b"outro binario", 0o755);
         assert!(matches!(
@@ -826,17 +1071,21 @@ mod tests {
             Located::Mismatch { .. }
         ));
 
+        chmod(&path, 0o644);
+        assert!(
+            matches!(
+                host.locate(sha(b"outro binario")).unwrap(),
+                Located::Mismatch { .. }
+            ),
+            "hash certo sem execução do dono"
+        );
+
         for mode in [0o775, 0o757] {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-            assert!(
-                matches!(
-                    host.locate(sha(b"outro binario")).unwrap(),
-                    Located::Unsafe {
-                        reason: UnsafeReason::Writable,
-                        ..
-                    }
-                ),
-                "{mode:o}"
+            chmod(&path, mode);
+            assert_unsafe(
+                host.locate(sha(b"outro binario")).unwrap(),
+                Component::Binary,
+                UnsafeReason::Writable,
             );
         }
 
@@ -844,47 +1093,114 @@ mod tests {
         let real = host.home.path().join("real");
         std::fs::write(&real, b"tyba").unwrap();
         std::os::unix::fs::symlink(&real, &path).unwrap();
-        assert!(matches!(
+        assert_unsafe(
             host.locate(sha(b"tyba")).unwrap(),
-            Located::Unsafe {
-                reason: UnsafeReason::Symlink,
-                ..
-            }
-        ));
+            Component::Binary,
+            UnsafeReason::Symlink,
+        );
 
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(matches!(
+        assert_unsafe(
             host.locate(sha(b"tyba")).unwrap(),
-            Located::Unsafe {
-                reason: UnsafeReason::NotRegularFile,
-                ..
-            }
+            Component::Binary,
+            UnsafeReason::NotRegularFile,
+        );
+    }
+
+    #[test]
+    fn host_falso_pasta_da_cadeia_insegura() {
+        let host = FakeHost::new();
+        let body = b"tyba";
+        host.install(body, 0o755);
+        assert!(matches!(
+            host.locate(sha(body)).unwrap(),
+            Located::Ready { .. }
         ));
+
+        chmod(&host.install_dir(), 0o777);
+        assert_unsafe(
+            host.locate(sha(body)).unwrap(),
+            Component::InstallDir,
+            UnsafeReason::Writable,
+        );
+        chmod(&host.install_dir(), 0o700);
+
+        chmod(&host.tyba_dir(), 0o770);
+        assert_unsafe(
+            host.locate(sha(body)).unwrap(),
+            Component::TybaDir,
+            UnsafeReason::Writable,
+        );
+        chmod(&host.tyba_dir(), 0o700);
+
+        chmod(host.home.path(), 0o777);
+        assert_unsafe(
+            host.locate(sha(body)).unwrap(),
+            Component::Home,
+            UnsafeReason::Writable,
+        );
+        chmod(host.home.path(), 0o700);
+
+        // ~/.tyba apontando para uma pasta aberta a todos, com o binário certo
+        // lá dentro.
+        let open = tempfile::tempdir().unwrap();
+        chmod(open.path(), 0o777);
+        let inner = open.path().join("remote-server");
+        std::fs::create_dir(&inner).unwrap();
+        chmod(&inner, 0o700);
+        std::fs::write(inner.join("tyba-ptyd-9.9.9"), body).unwrap();
+        chmod(&inner.join("tyba-ptyd-9.9.9"), 0o755);
+        std::fs::remove_dir_all(host.tyba_dir()).unwrap();
+        std::os::unix::fs::symlink(open.path(), host.tyba_dir()).unwrap();
+        assert_unsafe(
+            host.locate(sha(body)).unwrap(),
+            Component::TybaDir,
+            UnsafeReason::Symlink,
+        );
     }
 
     #[test]
     fn fifo_no_lugar_nao_trava() {
         let host = FakeHost::new();
-        let path = host.candidate();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        host.dirs();
+        let c = std::ffi::CString::new(host.candidate().as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: caminho válido terminado em NUL.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        assert!(matches!(
+        assert_unsafe(
             host.locate([0; 32]).unwrap(),
-            Located::Unsafe {
-                reason: UnsafeReason::NotRegularFile,
-                ..
-            }
+            Component::Binary,
+            UnsafeReason::NotRegularFile,
+        );
+    }
+
+    /// Homebrew com gnubin no PATH: o `stat` achado primeiro é GNU e não
+    /// entende `-f`. No macOS o script usa o `/usr/bin/stat`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ignora_stat_gnu_no_path() {
+        let gnubin = tempfile::tempdir().unwrap();
+        let fake = gnubin.path().join("stat");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho 'stat: invalid option -- f' >&2\nexit 1\n",
+        )
+        .unwrap();
+        chmod(&fake, 0o755);
+        let path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", gnubin.path().display());
+        let host = FakeHost::build(Some(&path), None);
+        host.install(b"tyba", 0o755);
+
+        assert!(matches!(
+            host.locate(sha(b"tyba")).unwrap(),
+            Located::Ready { .. }
         ));
     }
 
     #[test]
     fn ssh_que_falha_e_erro_com_motivo() {
-        let host = FakeHost::with_body(Some(
-            "echo 'ssh: connect to host x: Connection refused' >&2\nexit 255",
-        ));
+        let host =
+            FakeHost::with_body("echo 'ssh: connect to host x: Connection refused' >&2\nexit 255");
         match host.locate([0; 32]) {
             Err(LocateError::Failed { code, detail }) => {
                 assert_eq!(code, Some(255));
@@ -896,7 +1212,7 @@ mod tests {
 
     #[test]
     fn host_mudo_estoura_o_prazo() {
-        let host = FakeHost::with_body(Some("sleep 30"));
+        let host = FakeHost::with_body("sleep 30");
         let script = host.script.clone();
         let start = Instant::now();
         let got = locate_with(
@@ -912,7 +1228,7 @@ mod tests {
 
     #[test]
     fn saida_gigante_e_recusada() {
-        let host = FakeHost::with_body(Some("yes os Linux x86_64 | head -c 100000"));
+        let host = FakeHost::with_body("yes os Linux x86_64 | head -c 100000");
         assert!(matches!(
             host.locate([0; 32]),
             Err(LocateError::Malformed { .. })
@@ -931,18 +1247,10 @@ mod tests {
                 .unwrap();
             std::os::unix::fs::symlink(found, bin.path().join(tool)).unwrap();
         }
-        let home = tempfile::tempdir().unwrap();
-        let host = FakeHost::with_body(Some(&format!(
-            "for a; do last=$a; done\nHOME='{}' PATH='{}' exec /bin/sh -c \"$last\"",
-            home.path().display(),
-            bin.path().display()
-        )));
-        let path = home.path().join(candidate_path("9.9.9").unwrap());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"x").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         // O `sh -c` do comando remoto também precisa achar o `sh`.
         std::os::unix::fs::symlink("/bin/sh", bin.path().join("sh")).unwrap();
+        let host = FakeHost::build(Some(&bin.path().display().to_string()), None);
+        host.install(b"x", 0o755);
 
         assert!(matches!(
             host.locate(sha(b"x")).unwrap(),
