@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { PLATE, PLATE_ACRYLIC, PLATE_LINE } from "@/components/plate";
 import type { RemoteHostDaemon } from "../../lib/ipc";
-import { checkedAt, daemonRow, liveCounts, socketDirLabel } from "../../lib/remoteDaemon";
+import { checkedAt, daemonRow, liveCounts, removableSessions, socketDirLabel } from "../../lib/remoteDaemon";
 import { SettingButton, SettingStatus } from "./rows";
 
 /** O `code.c` do quadro: mono, fundo leve. */
@@ -82,18 +82,23 @@ export function DaemonCaret({
   );
 }
 
-/** O motivo na linha de baixo (`below`), sem caixa: não suportado, inseguro. */
+/** O motivo na linha de baixo (`below`), sem caixa: não suportado, inseguro.
+ * Na falha só da pasta de hooks, o "Remover do servidor" do detalhe (quadro
+ * 4) vem junto: é o reparo de uma pasta mexida. */
 export function DaemonReason({
   daemon,
   busy,
   onCheck,
+  onRemove,
 }: {
   daemon: RemoteHostDaemon | undefined;
   busy: boolean;
   onCheck: () => void;
+  onRemove: () => void;
 }) {
   const { t } = useTranslation();
-  const reason = daemonRow(daemon).reason;
+  const row = daemonRow(daemon);
+  const reason = row.reason;
   if (!reason) return null;
   const params = { ...reason.params, why: reason.params?.why ? t(reason.params.why) : undefined };
   return (
@@ -105,6 +110,12 @@ export function DaemonReason({
         <Button type="button" variant="outline" className={SM} onClick={onCheck} disabled={busy}>
           <ArrowClockwise size={14} />
           {t("remoteDaemonRecheck")}
+        </Button>
+      )}
+      {row.remove && (
+        <Button type="button" variant="destructive" className={SM} onClick={onRemove} disabled={busy}>
+          <Trash size={14} />
+          {t("remoteDaemonRemove")}
         </Button>
       )}
     </div>
@@ -278,8 +289,7 @@ export function RemoveDaemonDialog({
   onConfirm: () => void;
 }) {
   const { t } = useTranslation();
-  const d = daemon?.checked?.daemon;
-  const { alive, attached } = liveCounts(d?.state === "installed" ? d.sessions : null);
+  const { alive, attached } = liveCounts(removableSessions(daemon));
   const attachedKey =
     attached === 0 ? null : alive === 1 ? "remoteDaemonRemoveAttachedOnly" : "remoteDaemonRemoveAttached";
   return (

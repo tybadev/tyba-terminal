@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test";
 
 import type { RemoteDaemon, RemoteHostDaemon } from "./ipc";
-import { checkedAt, confirmedSessionIds, daemonRow, liveCounts, socketDirLabel, targetLabel } from "./remoteDaemon";
+import {
+  checkedAt,
+  confirmedSessionIds,
+  daemonRow,
+  liveCounts,
+  removableSessions,
+  socketDirLabel,
+  targetLabel,
+} from "./remoteDaemon";
 
 const host = (daemon: RemoteDaemon | null, consent: RemoteHostDaemon["consent"] = { kind: "ask" }) =>
   ({
@@ -104,5 +112,45 @@ test("textos pequenos", () => {
   expect(checkedAt(new Date(2026, 11, 2, 9, 5).getTime(), now)).toMatchObject({
     key: "remoteDaemonCheckedOn",
     date: "02/12",
+  });
+});
+
+describe("falha só da pasta de hooks (gate do #516)", () => {
+  const s = (id: string, alive: boolean, attached = false) => ({
+    id,
+    cols: 80,
+    rows: 24,
+    alive,
+    exit_code: null,
+    attached,
+  });
+
+  test("com o binário conferido, a linha oferece Remover e a confirmação conta as vivas", () => {
+    const d: RemoteDaemon = {
+      state: "failed",
+      detail: "a pasta de hooks do TYBA no host foi mexida",
+      remove: [s("a", true, true), s("b", false), s("c", true)],
+    };
+    expect(daemonRow(host(d))).toMatchObject({
+      tone: "amber",
+      labelKey: "remoteDaemonFailed",
+      remove: true,
+      detail: false,
+      reason: { key: "remoteDaemonFailedReason", recheck: true },
+    });
+    expect(confirmedSessionIds(host(d))).toEqual(["a", "c"]);
+    expect(liveCounts(removableSessions(host(d)))).toEqual({ alive: 2, attached: 1 });
+  });
+
+  test("falha comum (sem remove) não oferece Remover", () => {
+    const plain: RemoteDaemon[] = [
+      { state: "failed", detail: "ssh caiu" },
+      { state: "failed", detail: "ssh caiu", remove: null },
+    ];
+    for (const d of plain) {
+      expect(daemonRow(host(d)).remove).toBe(false);
+      expect(confirmedSessionIds(host(d))).toEqual([]);
+    }
+    expect(daemonRow(host(installed)).remove).toBe(false);
   });
 });
