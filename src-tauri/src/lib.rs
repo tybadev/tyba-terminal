@@ -24,6 +24,8 @@ pub mod orbit;
 pub mod profile;
 pub mod pty;
 pub mod quit;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod remote;
 pub mod repo;
 pub mod repo_config;
 pub mod rich_input;

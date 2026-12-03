@@ -48,7 +48,7 @@ const SFTP_VERSION: u32 = 3;
 /// ControlMaster já autenticou), `ConnectTimeout` (host morto não trava minutos
 /// — mesmo valor do tmux.rs) e keepalive (detecta o canal morto em ~45s em vez
 /// de pendurar para sempre).
-const SSH_LIVENESS_OPTS: &[&str] = &[
+pub(crate) const SSH_LIVENESS_OPTS: &[&str] = &[
     "-o",
     "BatchMode=yes",
     "-o",
@@ -721,7 +721,7 @@ fn stat_op(remote: &SshRemote, ty: u8, path: &str) -> RemoteResult<RemoteStat> {
 
 /// Escapa um argumento para o shell remoto (single-quote POSIX). O git remoto
 /// recebe o path da raiz e, no gutter, o rel — nomes hostis não escapam do quote.
-fn sh_quote(arg: &str) -> String {
+pub(crate) fn sh_quote(arg: &str) -> String {
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('\'');
     for ch in arg.chars() {
