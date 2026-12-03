@@ -9,24 +9,30 @@
 //! config de antes do TYBA). O sha256 de cada arquivo é derivado no app
 //! desses textos; nada é lido do disco.
 //!
-//! Lugar: `~/.tyba/remote-server/hooks-<versão>/`, dentro da pasta da
-//! instalação: a mesma cadeia que o `locate` confere (`$HOME`, `~/.tyba`,
-//! `~/.tyba/remote-server`, do usuário e sem escrita de outros), e "Remover
-//! do servidor" já apaga a pasta inteira. Pasta e scripts ficam 0500, como no
-//! local: instalador de hook (lefthook, git-lfs) rodado numa sessão não grava
-//! nela.
+//! Lugar: `~/.tyba/remote-server/hooks-<id>/`, dentro da pasta da instalação
+//! (a mesma cadeia que o `locate` confere: `$HOME`, `~/.tyba`,
+//! `~/.tyba/remote-server`, do usuário e sem escrita de outros; "Remover do
+//! servidor" apaga tudo). O `<id>` é o sha256 (curto) do conjunto de
+//! scripts: a pasta é endereçada pelo conteúdo (gate do #516). Pasta e
+//! scripts ficam 0500, como no local: instalador de hook (lefthook,
+//! git-lfs) rodado numa sessão não grava nela.
+//!
+//! Uma pasta posta no lugar nunca é trocada nem apagada por instalar,
+//! conferir ou login: o `core.hooksPath` de uma sessão viva aponta para ela,
+//! e sem a pasta o git não roda hook nenhum (o push para main passaria).
+//! Builds com hooks diferentes (TYBA Dev e release da mesma versão) têm
+//! pastas diferentes e convivem. Pasta com o `<id>` certo que não confere
+//! (mexida à mão) é `Mismatch` e não se toca: o reparo é "Remover do
+//! servidor", que encerra as sessões do daemon antes de apagar, e instalar
+//! de novo — sem sessão viva, não há quem fique sem hook.
 //!
 //! Ordem, a mesma do binário ([`super::install`]): conferência (`Ready` não
-//! faz nada; `Unsafe` e `NoHashTool` param sem tocar em nada) → `$HOME` lido
-//! uma vez → pastas 0700 se faltam e de novo a conferência → a pasta inteira
-//! montada por SFTP num nome temporário único (criação exclusiva, scripts
-//! 0500) → sha256 de cada script no host e a pasta fechada em 0500 → a
-//! pasta antiga (se havia, e não conferia) vai para o lado → `rename` da nova
-//! sobre o nome final → conferência final, que tem de dar `Ready`.
-//!
-//! Entre tirar a antiga e pôr a nova há um instante sem pasta: só acontece
-//! quando a antiga já não conferia (`Mismatch`), e a sessão que a usasse
-//! estava com hooks que não são os do TYBA.
+//! faz nada; `Mismatch`, `Unsafe` e `NoHashTool` param sem tocar em nada) →
+//! `$HOME` lido uma vez → pastas 0700 se faltam e de novo a conferência → a
+//! pasta inteira montada por SFTP num nome temporário único (criação
+//! exclusiva, scripts 0500) → sha256 de cada script no host e a pasta
+//! fechada em 0500 → `rename` para o nome final, que não existe (um destino
+//! que apareceu no meio recusa o `rename`) → conferência final `Ready`.
 //!
 //! Fica para o bloco 3: pôr o `core.hooksPath` no env do spawn remoto
 //! ([`with_remote_hooks`] já monta o env).
@@ -49,10 +55,18 @@ use crate::files::remote::sftpwire::{sh_quote, SshRemote};
 
 /// Pasta e scripts: só o dono lê e executa, como a pasta local.
 const SEALED: u32 = 0o500;
+/// Setgid de pasta: herdado de um `$HOME` com g+s, e o `chmod 500` do GNU o
+/// preserva em pasta. Só decide o grupo dos arquivos criados nela; não dá
+/// escrita a ninguém, então a pasta de hooks o aceita.
+const S_ISGID: u32 = 0o2000;
 
 /// Os elos antes dos scripts: `$HOME`, `~/.tyba`, `~/.tyba/remote-server`,
 /// a pasta de hooks.
 const DIRS: usize = 4;
+
+/// Hex do sha256 do conjunto que dá nome à pasta: 64 bits bastam para dois
+/// builds não colidirem (e a conferência compara os 25 hashes inteiros).
+const ID_HEX: usize = 16;
 
 /// Uma linha, sem aspas simples nem barra invertida (passa por qualquer shell
 /// de login). Argumentos: `.tyba`, `.tyba/remote-server`, a pasta de hooks e
@@ -100,34 +114,69 @@ echo sealed";
 const MV_DIR_SCRIPT: &str =
     "if [ -e \"$2\" ] || [ -L \"$2\" ]; then exit 3; fi; exec mv -- \"$1\" \"$2\"";
 
-/// Apaga pastas nossas (temporária, antiga): abre a escrita das pastas (0500)
-/// sem seguir symlink e apaga. Symlink ou não-pasta é pulado.
+/// Apaga temporárias nossas: abre a escrita das pastas (0500) sem seguir
+/// symlink e apaga. Symlink ou não-pasta é pulado.
 const CLEAN_SCRIPT: &str = "for d; do \
 if [ -L \"$d\" ] || [ ! -d \"$d\" ]; then continue; fi; \
 find \"$d\" -type d -exec chmod u+w {} + ; \
 rm -rf -- \"$d\"; \
 done";
 
-/// Os scripts que vão ao host: nome e conteúdo, os mesmos do local.
-pub fn files() -> Vec<(&'static str, String)> {
-    git_hooks::HOOK_NAMES
-        .iter()
-        .map(|name| (*name, git_hooks::script(name)))
-        .collect()
+/// Um conjunto de scripts de hook: o deste build ([`HookSet::current`]) e,
+/// nos testes, o de outro build.
+#[derive(Debug, Clone)]
+pub struct HookSet {
+    files: Vec<(&'static str, String)>,
 }
 
-/// O sha256 de cada script, derivado no app (nunca lido do disco).
-fn expected() -> Vec<[u8; 32]> {
-    files()
-        .iter()
-        .map(|(_, body)| Sha256::digest(body.as_bytes()).into())
-        .collect()
+impl HookSet {
+    /// Os scripts deste build, os mesmos do local.
+    pub fn current() -> Self {
+        Self {
+            files: git_hooks::HOOK_NAMES
+                .iter()
+                .map(|name| (*name, git_hooks::script(name)))
+                .collect(),
+        }
+    }
+
+    pub fn files(&self) -> &[(&'static str, String)] {
+        &self.files
+    }
+
+    fn names(&self) -> Vec<&'static str> {
+        self.files.iter().map(|(n, _)| *n).collect()
+    }
+
+    /// O sha256 de cada script, derivado no app (nunca lido do disco).
+    fn hashes(&self) -> Vec<[u8; 32]> {
+        self.files
+            .iter()
+            .map(|(_, body)| Sha256::digest(body.as_bytes()).into())
+            .collect()
+    }
+
+    /// O nome da pasta: sha256 do manifesto `<nome>\0<sha256 hex>\n` de cada
+    /// script, em hex curto.
+    pub fn id(&self) -> String {
+        let mut manifest = Sha256::new();
+        for ((name, _), hash) in self.files.iter().zip(self.hashes()) {
+            manifest.update(name.as_bytes());
+            manifest.update([0]);
+            manifest.update(hex(&hash).as_bytes());
+            manifest.update(b"\n");
+        }
+        hex(&manifest.finalize())[..ID_HEX].to_string()
+    }
+
+    /// `.tyba/remote-server/hooks-<id>`, relativo ao `$HOME` remoto.
+    pub fn path(&self) -> String {
+        format!("{REMOTE_INSTALL_DIR}/hooks-{}", self.id())
+    }
 }
 
-/// `.tyba/remote-server/hooks-<versão>`, relativo ao `$HOME` remoto. Mesmas
-/// regras de versão do binário.
-pub fn hooks_path(version: &str) -> Option<String> {
-    super::locate::candidate_path(version).map(|_| format!("{REMOTE_INSTALL_DIR}/hooks-{version}"))
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Um elo da conferência da pasta de hooks.
@@ -145,11 +194,10 @@ pub enum HooksLocated {
     /// Cadeia segura, pasta e scripts 0500, só os scripts do TYBA, cada um
     /// com o sha256 esperado.
     Ready { path: String },
-    /// A pasta (ou um script, ou uma pasta da cadeia) não existe; o que
-    /// existe é seguro.
+    /// A pasta (ou uma pasta da cadeia) não existe; o que existe é seguro.
     Missing,
-    /// Existe e é segura, mas algo não confere (conteúdo, modo, arquivo a
-    /// mais): a instalação troca a pasta inteira.
+    /// A pasta existe e é segura, mas algo não confere (conteúdo, modo,
+    /// script faltando ou a mais). Nunca se toca: pode estar em uso.
     Mismatch { path: String },
     /// Um elo não se confere: nunca se sobrescreve; o dono é avisado.
     Unsafe {
@@ -282,6 +330,7 @@ fn decide(
             return Ok(unsafe_(n, UnsafeReason::Writable));
         }
     }
+    let path = path.to_string();
     let count = match probe.end {
         End::Link(n) => return Ok(unsafe_(n, UnsafeReason::Symlink)),
         End::Missing(0) => {
@@ -290,16 +339,19 @@ fn decide(
                 detail: "o $HOME do host não existe".into(),
             })
         }
-        End::Missing(_) => return Ok(HooksLocated::Missing),
+        // A pasta de hooks (ou antes dela) não existe: instalar põe.
+        End::Missing(n) if n < DIRS => return Ok(HooksLocated::Missing),
+        // A pasta existe sem um script: não é uma pasta nossa inteira.
+        End::Missing(_) => return Ok(HooksLocated::Mismatch { path }),
         End::NotFile(_) => return Err(malformed("stat diz arquivo comum e o teste -f não")),
         End::NoHash => return Ok(HooksLocated::NoHashTool),
         End::Count(count) => count,
     };
-    let path = path.to_string();
-    let sealed = probe.stats[DIRS - 1..]
+    let dir_sealed = probe.stats[DIRS - 1].mode & 0o7777 & !S_ISGID == SEALED;
+    let files_sealed = probe.stats[DIRS..]
         .iter()
         .all(|s| s.mode & 0o7777 == SEALED);
-    if sealed && count == names.len() && probe.hashes == want {
+    if dir_sealed && files_sealed && count == names.len() && probe.hashes == want {
         Ok(HooksLocated::Ready { path })
     } else {
         Ok(HooksLocated::Mismatch { path })
@@ -324,28 +376,27 @@ fn remote_command(path: &str, names: &[&str]) -> String {
 pub(super) fn locate_hooks_with(
     make: &dyn Fn() -> Command,
     alias: &str,
-    version: &str,
+    set: &HookSet,
     deadline: Duration,
 ) -> Result<HooksLocated, LocateError> {
-    let path = hooks_path(version)
-        .ok_or_else(|| malformed(format!("versão {version:?} não cabe num nome de arquivo")))?;
-    let names: Vec<&'static str> = git_hooks::HOOK_NAMES.to_vec();
+    let path = set.path();
+    let names = set.names();
     let raw = run_in(make, alias, &remote_command(&path, &names), deadline)?;
     decide(
         parse_probe(&raw, DIRS + names.len())?,
         &path,
         &names,
-        &expected(),
+        &set.hashes(),
     )
 }
 
-/// Confere a pasta de hooks desta versão no host `alias`. Só leitura.
+/// Confere a pasta de hooks deste build no host `alias`. Só leitura.
 pub fn locate_hooks(alias: &str) -> Result<HooksLocated, LocateError> {
     crate::ssh::command::require_session_if_password(alias).map_err(LocateError::Session)?;
     locate_hooks_with(
         &crate::ssh::command::std_command,
         alias,
-        tyba_ptyd::VERSION,
+        &HookSet::current(),
         DEADLINE,
     )
 }
@@ -359,17 +410,16 @@ pub enum HooksInstalled {
     Installed {
         path: String,
     },
-    /// A conferência mandou parar (`Unsafe`, `NoHashTool`): nada foi tocado.
+    /// A conferência mandou parar (`Mismatch`, `Unsafe`, `NoHashTool`): nada
+    /// foi tocado.
     Refused(HooksLocated),
 }
 
-/// `.hooks-<versão>.<32 hex>.tmp` (montagem) ou `.old` (a antiga, de lado).
-fn is_our_dir(name: &str, version: &str) -> bool {
-    name.strip_prefix(&format!(".hooks-{version}."))
-        .and_then(|r| r.strip_suffix(".tmp").or_else(|| r.strip_suffix(".old")))
-        .is_some_and(|id| {
-            id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
+/// `.hooks-<id>.<32 hex>.tmp`, a pasta em montagem.
+fn is_our_tmp(name: &str, id: &str) -> bool {
+    name.strip_prefix(&format!(".hooks-{id}."))
+        .and_then(|r| r.strip_suffix(".tmp"))
+        .is_some_and(|u| u.len() == 32 && u.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 fn clean(make: &dyn Fn() -> Command, alias: &str, dirs: &[&str], deadline: Duration) {
@@ -384,14 +434,15 @@ fn clean(make: &dyn Fn() -> Command, alias: &str, dirs: &[&str], deadline: Durat
     );
 }
 
-/// Pastas desta versão largadas por uma instalação que perdeu a conexão: só
-/// pasta, do uid do SSH, com mtime de mais de uma hora. Melhor esforço.
+/// Temporárias deste conjunto largadas por uma instalação que perdeu a
+/// conexão: só pasta, do uid do SSH, com mtime de mais de uma hora. Nunca uma
+/// pasta de hooks posta no lugar. Melhor esforço.
 fn sweep_stale(
     make: &dyn Fn() -> Command,
     fs: &dyn RemoteFs,
     alias: &str,
     dir: &str,
-    version: &str,
+    id: &str,
     uid: u32,
     deadline: Duration,
 ) {
@@ -405,7 +456,7 @@ fn sweep_stale(
     let stale: Vec<String> = entries
         .into_iter()
         .filter(|e| {
-            is_our_dir(&e.name, version)
+            is_our_tmp(&e.name, id)
                 && e.stat.mode & S_IFMT == S_IFDIR
                 && e.stat.uid == Some(uid)
                 && e.stat
@@ -418,6 +469,8 @@ fn sweep_stale(
     clean(make, alias, &refs, deadline);
 }
 
+/// `rename` para um nome que não existe: `posix-rename` não troca pasta com
+/// conteúdo, e o `mv` de reserva recusa destino que existe.
 fn rename_dir(
     make: &dyn Fn() -> Command,
     fs: &dyn RemoteFs,
@@ -437,7 +490,7 @@ fn rename_dir(
     Ok(())
 }
 
-/// O sha256 de cada script da pasta temporária, na ordem de [`files`], e a
+/// O sha256 de cada script da pasta temporária, na ordem do conjunto, e a
 /// pasta fechada.
 fn seal(
     make: &dyn Fn() -> Command,
@@ -470,51 +523,36 @@ fn seal(
     Ok(hashes)
 }
 
-/// Monta, confere, fecha e põe no lugar. Em erro tenta apagar o temporário;
-/// a pasta antiga posta de lado é apagada sempre.
-#[allow(clippy::too_many_arguments)]
+/// Monta, confere, fecha e põe no lugar (nome final ausente). Em erro tenta
+/// apagar só a temporária; o que já está no lugar não é tocado.
 fn upload(
     make: &dyn Fn() -> Command,
     fs: &dyn RemoteFs,
     alias: &str,
     dir: &str,
     final_path: &str,
-    version: &str,
+    set: &HookSet,
     deadline: Duration,
 ) -> Result<(), InstallError> {
-    let id = uuid::Uuid::new_v4().simple();
-    let tmp = format!("{dir}/.hooks-{version}.{id}.tmp");
-    let old = format!("{dir}/.hooks-{version}.{id}.old");
-    let files = files();
-    let names: Vec<&str> = files.iter().map(|(n, _)| *n).collect();
+    let tmp = format!(
+        "{dir}/.hooks-{}.{}.tmp",
+        set.id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let names = set.names();
     fs.mkdir(&tmp, super::install::DIR_MODE)?;
-    let mut moved_old = false;
     let result = (|| {
-        for (name, body) in &files {
+        for (name, body) in set.files() {
             fs.write_new(&format!("{tmp}/{name}"), body.as_bytes(), SEALED)?;
         }
-        if seal(make, alias, &tmp, &names, deadline)? != expected() {
+        if seal(make, alias, &tmp, &names, deadline)? != set.hashes() {
             return Err(InstallError::HooksRemoteMismatch);
-        }
-        match fs.lstat(final_path) {
-            Ok(st) if st.is_dir() => {
-                rename_dir(make, fs, alias, final_path, &old, deadline)?;
-                moved_old = true;
-            }
-            Ok(_) => return Err(InstallError::NotDirectory(final_path.to_string())),
-            Err(RemoteError::NotFound) => {}
-            Err(e) => return Err(e.into()),
         }
         rename_dir(make, fs, alias, &tmp, final_path, deadline)
     })();
-    let mut leftovers = Vec::new();
     if result.is_err() {
-        leftovers.push(tmp.as_str());
+        clean(make, alias, &[tmp.as_str()], deadline);
     }
-    if moved_old {
-        leftovers.push(old.as_str());
-    }
-    clean(make, alias, &leftovers, deadline);
     result
 }
 
@@ -524,21 +562,15 @@ pub(super) fn install_hooks_with(
     make: &dyn Fn() -> Command,
     connect: &dyn Fn() -> Result<Box<dyn RemoteFs>, RemoteError>,
     alias: &str,
-    version: &str,
+    set: &HookSet,
     deadline: Duration,
 ) -> Result<HooksInstalled, InstallError> {
-    let rel = hooks_path(version).ok_or_else(|| {
-        InstallError::Ssh(malformed(format!(
-            "versão {version:?} não cabe num nome de arquivo"
-        )))
-    })?;
-    let locate = || locate_hooks_with(make, alias, version, deadline);
-    let fresh = match locate()? {
+    let locate = || locate_hooks_with(make, alias, set, deadline);
+    match locate()? {
         HooksLocated::Ready { path } => return Ok(HooksInstalled::AlreadyReady { path }),
-        HooksLocated::Missing => true,
-        HooksLocated::Mismatch { .. } => false,
+        HooksLocated::Missing => {}
         refused => return Ok(HooksInstalled::Refused(refused)),
-    };
+    }
     let (home, uid) = parse_home(&run_in(
         make,
         alias,
@@ -546,23 +578,22 @@ pub(super) fn install_hooks_with(
         deadline,
     )?)?;
     let install_dir = format!("{home}/{REMOTE_INSTALL_DIR}");
-    let final_path = format!("{home}/{rel}");
+    let final_path = format!("{home}/{}", set.path());
     let fs = connect()?;
-    if fresh {
-        ensure_dir(fs.as_ref(), &format!("{home}/.tyba"))?;
-        ensure_dir(fs.as_ref(), &install_dir)?;
-        match locate()? {
-            HooksLocated::Ready { path } => return Ok(HooksInstalled::AlreadyReady { path }),
-            HooksLocated::Missing | HooksLocated::Mismatch { .. } => {}
-            refused => return Ok(HooksInstalled::Refused(refused)),
-        }
+    ensure_dir(fs.as_ref(), &format!("{home}/.tyba"))?;
+    ensure_dir(fs.as_ref(), &install_dir)?;
+    // Confere as pastas criadas (ou que outro criou no meio).
+    match locate()? {
+        HooksLocated::Ready { path } => return Ok(HooksInstalled::AlreadyReady { path }),
+        HooksLocated::Missing => {}
+        refused => return Ok(HooksInstalled::Refused(refused)),
     }
     sweep_stale(
         make,
         fs.as_ref(),
         alias,
         &install_dir,
-        version,
+        &set.id(),
         uid,
         deadline,
     );
@@ -572,7 +603,7 @@ pub(super) fn install_hooks_with(
         alias,
         &install_dir,
         &final_path,
-        version,
+        set,
         deadline,
     )?;
     match locate()? {
@@ -581,7 +612,7 @@ pub(super) fn install_hooks_with(
     }
 }
 
-/// Põe no host `alias` a pasta de hooks desta versão. Chamar só depois do
+/// Põe no host `alias` a pasta de hooks deste build. Chamar só depois do
 /// consentimento do dono (decisão 2), no mesmo passo do binário.
 pub fn install_hooks(alias: &str) -> Result<HooksInstalled, InstallError> {
     crate::ssh::command::require_session_if_password(alias)
@@ -590,26 +621,30 @@ pub fn install_hooks(alias: &str) -> Result<HooksInstalled, InstallError> {
         &crate::ssh::command::std_command,
         &|| SshRemote::connect(alias).map(|r| Box::new(r) as Box<dyn RemoteFs>),
         alias,
-        tyba_ptyd::VERSION,
+        &HookSet::current(),
         DEADLINE,
     )
 }
 
 /// O env completo do processo que o daemon remoto sobe, com o
-/// `core.hooksPath` da pasta de hooks desta versão somado ao `GIT_CONFIG_*`
+/// `core.hooksPath` da pasta de hooks deste build somado ao `GIT_CONFIG_*`
 /// que já houver (e o `core.hookspath` de um `GIT_CONFIG_PARAMETERS` herdado
 /// tirado), como o local ([`git_hooks::with_hooks`]). `home` é o `$HOME`
-/// remoto absoluto. `None` se o `home` não é absoluto ou a versão não cabe
-/// num nome. Sem chamador até o bloco 3.
-pub fn with_remote_hooks(
+/// remoto absoluto; `None` se não for. Sem chamador até o bloco 3, que só
+/// deve usá-lo com [`locate_hooks`] em `Ready`.
+pub fn with_remote_hooks(env: Vec<(String, String)>, home: &str) -> Option<Vec<(String, String)>> {
+    with_hooks_of(env, home, &HookSet::current())
+}
+
+fn with_hooks_of(
     env: Vec<(String, String)>,
     home: &str,
-    version: &str,
+    set: &HookSet,
 ) -> Option<Vec<(String, String)>> {
     if !home.starts_with('/') {
         return None;
     }
-    let dir = format!("{}/{}", home.trim_end_matches('/'), hooks_path(version)?);
+    let dir = format!("{}/{}", home.trim_end_matches('/'), set.path());
     let mut map: HashMap<String, String> = env.into_iter().collect();
     git_hooks::with_hooks(&mut map, Path::new(&dir));
     let mut out: Vec<(String, String)> = map.into_iter().collect();
@@ -625,25 +660,42 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    const V: &str = "9.9.9";
+    /// Os hooks de outro build (TYBA Dev × release da mesma versão).
+    fn other_build() -> HookSet {
+        let mut set = HookSet::current();
+        for (name, body) in &mut set.files {
+            if *name == "pre-push" {
+                body.push_str("# outro build\n");
+            }
+        }
+        set
+    }
 
     impl Host {
-        fn hooks_dir(&self) -> PathBuf {
-            self.install_dir().join(format!("hooks-{V}"))
+        fn dir_of(&self, set: &HookSet) -> PathBuf {
+            self.home.path().join(set.path())
         }
 
-        fn locate_hooks(&self) -> HooksLocated {
+        fn hooks_dir(&self) -> PathBuf {
+            self.dir_of(&HookSet::current())
+        }
+
+        fn locate_of(&self, set: &HookSet) -> HooksLocated {
             let script = self.script.clone();
             locate_hooks_with(
                 &move || Command::new(&script),
                 "h",
-                V,
+                set,
                 Duration::from_secs(10),
             )
             .unwrap()
         }
 
-        fn install_hooks(&self) -> Result<HooksInstalled, InstallError> {
+        fn locate_hooks(&self) -> HooksLocated {
+            self.locate_of(&HookSet::current())
+        }
+
+        fn install_of(&self, set: &HookSet) -> Result<HooksInstalled, InstallError> {
             let script = self.script.clone();
             let connects = self.connects.clone();
             let faults: Faults = self.faults.clone();
@@ -657,17 +709,21 @@ mod tests {
                     }) as Box<dyn RemoteFs>)
                 },
                 "host-de-teste",
-                V,
+                set,
                 Duration::from_secs(10),
             )
         }
 
-        /// O que há em `remote-server` além do binário e da pasta de hooks.
+        fn install_hooks(&self) -> Result<HooksInstalled, InstallError> {
+            self.install_of(&HookSet::current())
+        }
+
+        /// O que há em `remote-server` além de binários e pastas de hooks.
         fn hook_leftovers(&self) -> Vec<String> {
             match std::fs::read_dir(self.install_dir()) {
                 Ok(rd) => rd
                     .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                    .filter(|n| n != &format!("hooks-{V}") && n != &format!("tyba-ptyd-{V}"))
+                    .filter(|n| !n.starts_with("hooks-") && !n.starts_with("tyba-ptyd-"))
                     .collect(),
                 Err(_) => Vec::new(),
             }
@@ -680,22 +736,39 @@ mod tests {
     }
 
     /// Pastas 0500 deixadas pelo teste: o tempdir não as apagaria.
-    struct Unseal<'a>(&'a Host);
+    struct Unseal(PathBuf);
 
-    impl Drop for Unseal<'_> {
+    impl Drop for Unseal {
         fn drop(&mut self) {
             let _ = Command::new("chmod")
                 .args(["-R", "u+w"])
-                .arg(self.0.home.path())
+                .arg(&self.0)
                 .status();
         }
     }
 
+    /// Conteúdo e modo de cada arquivo da pasta, para ver que nada mudou.
+    fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>, u32)> {
+        let mut out: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let p = e.unwrap().path();
+                (
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    std::fs::read(&p).unwrap_or_default(),
+                    mode(&p),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     #[test]
     fn scripts_sao_os_do_local_e_nao_chamam_o_tyba() {
-        let files = files();
-        assert_eq!(files.len(), git_hooks::HOOK_NAMES.len());
-        for (name, body) in &files {
+        let set = HookSet::current();
+        assert_eq!(set.files().len(), git_hooks::HOOK_NAMES.len());
+        for (name, body) in set.files() {
             assert_eq!(body, &git_hooks::script(name));
             assert!(body.starts_with("#!/bin/sh\n"), "{name}");
             for bad in [
@@ -718,11 +791,16 @@ mod tests {
                 );
             }
         }
-        let pre_push = &files.iter().find(|(n, _)| *n == "pre-push").unwrap().1;
+        let pre_push = &set
+            .files()
+            .iter()
+            .find(|(n, _)| *n == "pre-push")
+            .unwrap()
+            .1;
         assert!(pre_push.contains("refs/heads/main|refs/heads/master"));
         // O hash é derivado do texto no app.
         let first: [u8; 32] = Sha256::digest(git_hooks::script(git_hooks::HOOK_NAMES[0])).into();
-        assert_eq!(expected()[0], first);
+        assert_eq!(set.hashes()[0], first);
     }
 
     #[test]
@@ -733,13 +811,18 @@ mod tests {
     }
 
     #[test]
-    fn pasta_mora_na_instalacao() {
-        assert_eq!(hooks_path(V).unwrap(), ".tyba/remote-server/hooks-9.9.9");
-        assert!(hooks_path(V)
-            .unwrap()
-            .starts_with(&format!("{REMOTE_INSTALL_DIR}/")));
-        assert_eq!(hooks_path("1.0/../x"), None);
-        assert_eq!(hooks_path(""), None);
+    fn pasta_e_endereçada_pelo_conteudo() {
+        let set = HookSet::current();
+        let id = set.id();
+        assert_eq!(id.len(), ID_HEX);
+        assert!(id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(set.path(), format!("{REMOTE_INSTALL_DIR}/hooks-{id}"));
+        assert_eq!(HookSet::current().id(), id, "determinístico");
+        assert_ne!(other_build().id(), id, "outro conteúdo, outra pasta");
+        // Trocar o nome de um script também muda o id.
+        let mut renamed = HookSet::current();
+        renamed.files[0].0 = "pre-commit-x";
+        assert_ne!(renamed.id(), id);
     }
 
     #[test]
@@ -754,32 +837,29 @@ mod tests {
                 "'core.hooksPath'='/dev/null' 'color.ui'='never'".to_string(),
             ),
         ];
-        let out = with_remote_hooks(env, "/home/u/", V).unwrap();
+        let out = with_remote_hooks(env, "/home/u/").unwrap();
         let get = |k: &str| {
             out.iter()
                 .find(|(key, _)| key == k)
                 .map(|(_, v)| v.as_str())
         };
+        let dir = format!("/home/u/{}", HookSet::current().path());
         assert_eq!(get("PATH"), Some("/usr/bin"));
         assert_eq!(get("GIT_CONFIG_COUNT"), Some("2"));
         assert_eq!(get("GIT_CONFIG_KEY_0"), Some("user.name"));
         assert_eq!(get("GIT_CONFIG_KEY_1"), Some("core.hooksPath"));
-        assert_eq!(
-            get("GIT_CONFIG_VALUE_1"),
-            Some("/home/u/.tyba/remote-server/hooks-9.9.9")
-        );
+        assert_eq!(get("GIT_CONFIG_VALUE_1"), Some(dir.as_str()));
         assert_eq!(get(git_hooks::BASE_ENV), Some("1"));
         assert_eq!(get("GIT_CONFIG_PARAMETERS"), Some("'color.ui'='never'"));
         // Aplicado de novo (agente aninhado), não duplica.
-        assert_eq!(with_remote_hooks(out.clone(), "/home/u", V).unwrap(), out);
+        assert_eq!(with_remote_hooks(out.clone(), "/home/u").unwrap(), out);
 
-        let empty = with_remote_hooks(Vec::new(), "/", V).unwrap();
+        let empty = with_remote_hooks(Vec::new(), "/").unwrap();
         assert!(empty.contains(&(
             "GIT_CONFIG_VALUE_0".to_string(),
-            "/.tyba/remote-server/hooks-9.9.9".to_string()
+            format!("/{}", HookSet::current().path())
         )));
-        assert_eq!(with_remote_hooks(Vec::new(), "home/u", V), None);
-        assert_eq!(with_remote_hooks(Vec::new(), "/home/u", "a b"), None);
+        assert_eq!(with_remote_hooks(Vec::new(), "home/u"), None);
     }
 
     #[test]
@@ -817,6 +897,7 @@ mod tests {
             (good.replace("8140", "81c0"), want),
             (good.replace("4140", "41c0"), want),
             (good.replace("count 1", "count 2"), want),
+            (good.replace("8140", "8540"), want),
             (good.clone(), [[0xac; 32]]),
         ] {
             let p = parse_probe(text.as_bytes(), DIRS + 1).unwrap();
@@ -828,24 +909,70 @@ mod tests {
                 "{text}"
             );
         }
+        // Pasta sem um script: Mismatch (não é Missing, que instalaria por
+        // cima); sem a pasta: Missing.
+        let p = parse_probe(
+            ok.replace("stat 4 gnu 8140 1\n", "missing 4\n").as_bytes(),
+            DIRS + 1,
+        );
+        assert!(matches!(
+            decide(p.unwrap(), "p", &names, &want).unwrap(),
+            HooksLocated::Mismatch { .. }
+        ));
+        let p = parse_probe(
+            b"uid 1\nstat 0 gnu 41c0 1\nstat 1 gnu 41c0 1\nstat 2 gnu 41c0 1\nmissing 3\n",
+            DIRS + 1,
+        );
+        assert_eq!(
+            decide(p.unwrap(), "p", &names, &want).unwrap(),
+            HooksLocated::Missing
+        );
+    }
+
+    /// Gate do #516 (2): `$HOME` com setgid num GNU — a pasta herda o g+s e o
+    /// `chmod 500` o preserva (`stat -c %f` dá 4540).
+    #[test]
+    fn pasta_com_setgid_herdado_e_ready() {
+        let names = ["pre-push"];
+        let text = format!(
+            "uid 1\nstat 0 gnu 45c0 1\nstat 1 gnu 45c0 1\nstat 2 gnu 45c0 1\nstat 3 gnu 4540 1\nstat 4 gnu 8140 1\nhash 4 {}  -\ncount 1\n",
+            "ab".repeat(32)
+        );
+        let p = parse_probe(text.as_bytes(), DIRS + 1).unwrap();
+        assert_eq!(
+            decide(p, "p", &names, &[[0xab; 32]]).unwrap(),
+            HooksLocated::Ready { path: "p".into() }
+        );
+        // O setgid não abre nada além disso: com escrita do dono, Mismatch;
+        // setuid na pasta, Mismatch.
+        for dir in ["45c0", "4940"] {
+            let p = parse_probe(text.replace("4540", dir).as_bytes(), DIRS + 1).unwrap();
+            assert!(
+                matches!(
+                    decide(p, "p", &names, &[[0xab; 32]]).unwrap(),
+                    HooksLocated::Mismatch { .. }
+                ),
+                "{dir}"
+            );
+        }
     }
 
     #[test]
     fn instala_do_zero_e_termina_ready() {
         let host = Host::new();
-        let _unseal = Unseal(&host);
+        let _unseal = Unseal(host.home.path().to_path_buf());
         assert_eq!(host.locate_hooks(), HooksLocated::Missing);
         let got = host.install_hooks().unwrap();
         assert_eq!(
             got,
             HooksInstalled::Installed {
-                path: ".tyba/remote-server/hooks-9.9.9".into()
+                path: HookSet::current().path()
             }
         );
         assert_eq!(mode(&host.hooks_dir()), SEALED);
-        for (name, body) in files() {
+        for (name, body) in HookSet::current().files() {
             let p = host.hooks_dir().join(name);
-            assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
+            assert_eq!(&std::fs::read_to_string(&p).unwrap(), body);
             assert_eq!(mode(&p), SEALED, "{name}");
         }
         assert_eq!(mode(&host.install_dir()), 0o700);
@@ -865,66 +992,158 @@ mod tests {
         assert_eq!(host.ssh_calls(), ssh + 1, "só a conferência");
     }
 
+    /// Gate do #516 (1): a pasta no lugar pode estar em uso por uma sessão
+    /// viva; mexida, é `Mismatch` e nada a troca nem apaga.
     #[test]
-    fn pasta_mexida_e_trocada_inteira() {
+    fn pasta_mexida_nunca_e_trocada_no_lugar() {
         let host = Host::new();
-        let _unseal = Unseal(&host);
+        let _unseal = Unseal(host.home.path().to_path_buf());
         host.install_hooks().unwrap();
-        // Conteúdo trocado (o dono mexeu, ou um instalador de hook).
-        host.open_hooks();
         let pre_push = host.hooks_dir().join("pre-push");
-        chmod(&pre_push, 0o700);
-        std::fs::write(&pre_push, "#!/bin/sh\nexit 0\n").unwrap();
-        chmod(&pre_push, 0o500);
-        chmod(&host.hooks_dir(), 0o500);
-        assert!(matches!(host.locate_hooks(), HooksLocated::Mismatch { .. }));
+
+        let tamper: [&dyn Fn(); 4] = [
+            // Conteúdo trocado.
+            &|| {
+                chmod(&pre_push, 0o700);
+                std::fs::write(&pre_push, "#!/bin/sh\nexit 0\n").unwrap();
+                chmod(&pre_push, 0o500);
+            },
+            // Um hook a mais (que o git rodaria).
+            &|| {
+                std::fs::write(
+                    host.hooks_dir().join("reference-transaction"),
+                    "#!/bin/sh\n",
+                )
+                .unwrap()
+            },
+            // Um script faltando.
+            &|| std::fs::remove_file(host.hooks_dir().join("pre-commit")).unwrap(),
+            // Só a pasta aberta para escrita do dono (fica 0700 abaixo).
+            &|| {},
+        ];
+        for (i, change) in tamper.iter().enumerate() {
+            host.open_hooks();
+            change();
+            if i < 3 {
+                chmod(&host.hooks_dir(), 0o500);
+            }
+            let before = snapshot(&host.hooks_dir());
+            let before_mode = mode(&host.hooks_dir());
+            assert!(
+                matches!(host.locate_hooks(), HooksLocated::Mismatch { .. }),
+                "caso {i}"
+            );
+            let calls = host.connects.load(Ordering::SeqCst);
+            assert!(
+                matches!(
+                    host.install_hooks().unwrap(),
+                    HooksInstalled::Refused(HooksLocated::Mismatch { .. })
+                ),
+                "caso {i}"
+            );
+            assert_eq!(host.connects.load(Ordering::SeqCst), calls, "caso {i}");
+            assert_eq!(snapshot(&host.hooks_dir()), before, "caso {i}");
+            assert_eq!(mode(&host.hooks_dir()), before_mode, "caso {i}");
+            // Reparo do dono ("Remover do servidor"): sem a pasta, instala.
+            host.open_hooks();
+            std::fs::remove_dir_all(host.hooks_dir()).unwrap();
+            host.install_hooks().unwrap();
+            assert!(matches!(host.locate_hooks(), HooksLocated::Ready { .. }));
+        }
+    }
+
+    /// Gate do #516 (1): TYBA Dev e release da mesma versão, com hooks
+    /// diferentes, não tocam a pasta um do outro.
+    #[test]
+    fn dois_builds_com_hooks_diferentes_convivem() {
+        let host = Host::new();
+        let _unseal = Unseal(host.home.path().to_path_buf());
+        let (a, b) = (HookSet::current(), other_build());
+        host.install_of(&a).unwrap();
+        let before = snapshot(&host.dir_of(&a));
+        assert_eq!(host.locate_of(&b), HooksLocated::Missing);
         assert!(matches!(
-            host.install_hooks().unwrap(),
+            host.install_of(&b).unwrap(),
             HooksInstalled::Installed { .. }
         ));
-        assert_eq!(
-            std::fs::read_to_string(&pre_push).unwrap(),
-            git_hooks::script("pre-push")
-        );
+        // E de volta (login com "Sempre" em cada um): nada é trocado.
+        for set in [&a, &b, &a] {
+            assert!(matches!(
+                host.install_of(set).unwrap(),
+                HooksInstalled::AlreadyReady { .. }
+            ));
+        }
+        assert_eq!(snapshot(&host.dir_of(&a)), before);
+        assert!(matches!(host.locate_of(&a), HooksLocated::Ready { .. }));
+        assert!(matches!(host.locate_of(&b), HooksLocated::Ready { .. }));
+        assert_ne!(host.dir_of(&a), host.dir_of(&b));
+        // Cada build aponta o env para a sua.
+        let home = host.home.path().to_str().unwrap();
+        let env_b = with_hooks_of(Vec::new(), home, &b).unwrap();
+        assert!(env_b.contains(&(
+            "GIT_CONFIG_VALUE_0".to_string(),
+            host.dir_of(&b).display().to_string()
+        )));
+    }
+
+    /// PATH do "host" com só estas ferramentas (e `sh`).
+    fn path_with(tools: &[&str]) -> tempfile::TempDir {
+        let bin = tempfile::tempdir().unwrap();
+        for tool in tools {
+            let found = ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("{tool} não achado"));
+            std::os::unix::fs::symlink(found, bin.path().join(tool)).unwrap();
+        }
+        std::os::unix::fs::symlink("/bin/sh", bin.path().join("sh")).unwrap();
+        bin
+    }
+
+    const BASE_TOOLS: [&str; 9] = [
+        "uname", "id", "stat", "ls", "wc", "chmod", "find", "rm", "cat",
+    ];
+
+    fn hash_tool() -> &'static str {
+        if Path::new("/usr/bin/sha256sum").exists() || Path::new("/bin/sha256sum").exists() {
+            "sha256sum"
+        } else {
+            "shasum"
+        }
+    }
+
+    /// Gate do #516 (1): o `rename` que falha não deixa o host sem a pasta de
+    /// hooks que as sessões usam.
+    #[test]
+    fn rename_que_falha_nao_deixa_o_host_sem_pasta() {
+        let a = HookSet::current();
+        let b = other_build();
+        // Sem `posix-rename` e sem `mv`: o `rename` da nova falha.
+        let mut tools = BASE_TOOLS.to_vec();
+        tools.push(hash_tool());
+        let bin = path_with(&tools);
+        let mut host = Host::with_path(Some(&bin.path().display().to_string()));
+        let _unseal = Unseal(host.home.path().to_path_buf());
+        host.install_of(&a).unwrap_or_else(|e| panic!("{e}"));
+        let before = snapshot(&host.dir_of(&a));
+        host.faults.posix_rename = Some(RemoteError::Denied);
+        let got = host.install_of(&b);
+        assert!(matches!(got, Err(InstallError::Ssh(_))), "{got:?}");
+        assert!(!host.dir_of(&b).exists());
         assert!(
             host.hook_leftovers().is_empty(),
             "{:?}",
             host.hook_leftovers()
         );
-
-        // Um hook a mais (que o git rodaria) também.
-        host.open_hooks();
-        let extra = host.hooks_dir().join("reference-transaction");
-        std::fs::write(&extra, "#!/bin/sh\n").unwrap();
-        chmod(&host.hooks_dir(), 0o500);
-        assert!(matches!(host.locate_hooks(), HooksLocated::Mismatch { .. }));
-        host.install_hooks().unwrap();
-        assert!(!extra.exists());
-
-        // Pasta aberta para escrita do dono: um instalador gravaria nela.
-        host.open_hooks();
-        assert!(matches!(host.locate_hooks(), HooksLocated::Mismatch { .. }));
-        host.install_hooks().unwrap();
-        assert_eq!(mode(&host.hooks_dir()), SEALED);
-
-        // Um script faltando.
-        host.open_hooks();
-        std::fs::remove_file(host.hooks_dir().join("pre-commit")).unwrap();
-        chmod(&host.hooks_dir(), 0o500);
-        assert_eq!(host.locate_hooks(), HooksLocated::Missing);
-        host.install_hooks().unwrap();
-        assert!(host.hooks_dir().join("pre-commit").exists());
-        assert!(
-            host.hook_leftovers().is_empty(),
-            "{:?}",
-            host.hook_leftovers()
-        );
+        assert_eq!(snapshot(&host.dir_of(&a)), before);
+        assert!(matches!(host.locate_of(&a), HooksLocated::Ready { .. }));
     }
 
     #[test]
     fn unsafe_para_sem_tocar() {
         let host = Host::new();
-        let _unseal = Unseal(&host);
+        let _unseal = Unseal(host.home.path().to_path_buf());
         host.install_hooks().unwrap();
         let pre_push = host.hooks_dir().join("pre-push");
 
@@ -1009,10 +1228,7 @@ mod tests {
     #[test]
     fn hash_remoto_diferente_aborta_e_limpa() {
         let mut host = Host::new();
-        host.install_hooks().unwrap();
-        host.open_hooks();
-        std::fs::write(host.hooks_dir().join("x"), "a mais").unwrap();
-        chmod(&host.hooks_dir(), 0o500);
+        let _unseal = Unseal(host.home.path().to_path_buf());
         host.faults.corrupt = true;
         let got = host.install_hooks();
         assert!(
@@ -1024,26 +1240,17 @@ mod tests {
             "{:?}",
             host.hook_leftovers()
         );
-        assert!(
-            host.hooks_dir().join("x").exists(),
-            "a antiga fica até uma pasta conferida"
-        );
-        let _unseal = Unseal(&host);
+        assert!(!host.hooks_dir().exists());
     }
 
     #[test]
     fn sem_posix_rename_usa_mv() {
         let mut host = Host::new();
+        let _unseal = Unseal(host.home.path().to_path_buf());
         host.faults.posix_rename = Some(RemoteError::Sftp {
             code: 8,
             message: "unsupported".into(),
         });
-        assert!(matches!(
-            host.install_hooks().unwrap(),
-            HooksInstalled::Installed { .. }
-        ));
-        // E por cima de uma antiga que não confere.
-        host.open_hooks();
         assert!(matches!(
             host.install_hooks().unwrap(),
             HooksInstalled::Installed { .. }
@@ -1053,7 +1260,6 @@ mod tests {
             "{:?}",
             host.hook_leftovers()
         );
-        let _unseal = Unseal(&host);
     }
 
     #[test]
@@ -1078,9 +1284,17 @@ mod tests {
         assert!(from.is_dir() && !to.join("a").exists());
     }
 
+    fn age(dir: &Path, secs: u64) {
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
+            .unwrap();
+    }
+
     #[test]
     fn conexao_caida_limpa_e_a_varredura_leva_as_velhas() {
         let mut host = Host::new();
+        let _unseal = Unseal(host.home.path().to_path_buf());
         host.faults.write_drops = true;
         let got = host.install_hooks();
         assert!(
@@ -1095,23 +1309,23 @@ mod tests {
         );
         assert!(!host.hooks_dir().exists());
 
-        // Pastas largadas por uma instalação que caiu de vez.
-        let id = "0123456789abcdef0123456789abcdef";
-        let stale = [
-            host.install_dir().join(format!(".hooks-9.9.9.{id}.tmp")),
-            host.install_dir().join(format!(".hooks-9.9.9.{id}.old")),
-        ];
-        for d in &stale {
-            std::fs::create_dir(d).unwrap();
-            std::fs::write(d.join("pre-push"), "x").unwrap();
-            age(d, 2 * STALE_TMP);
-            chmod(d, 0o500);
-        }
+        // Temporária largada por uma instalação que caiu de vez.
+        let id = HookSet::current().id();
+        let u = "0123456789abcdef0123456789abcdef";
+        let stale = host.install_dir().join(format!(".hooks-{id}.{u}.tmp"));
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join("pre-push"), "x").unwrap();
+        age(&stale, 2 * STALE_TMP);
+        chmod(&stale, 0o500);
+        // Ficam: temporária nova (instalação em curso), de outro conjunto,
+        // nome parecido, e a pasta de hooks de outro build (em uso).
+        let other = other_build().id();
         let keep = [
             host.install_dir()
-                .join(format!(".hooks-9.9.9.{}.tmp", "f".repeat(32))),
-            host.install_dir().join(format!(".hooks-1.0.0.{id}.tmp")),
-            host.install_dir().join(format!(".hooks-9.9.9.{id}.bak")),
+                .join(format!(".hooks-{id}.{}.tmp", "f".repeat(32))),
+            host.install_dir().join(format!(".hooks-{other}.{u}.tmp")),
+            host.install_dir().join(format!(".hooks-{id}.{u}.old")),
+            host.install_dir().join(format!("hooks-{other}")),
         ];
         for (i, d) in keep.iter().enumerate() {
             std::fs::create_dir(d).unwrap();
@@ -1124,44 +1338,19 @@ mod tests {
             host.install_hooks().unwrap(),
             HooksInstalled::Installed { .. }
         ));
-        for d in &stale {
-            assert!(!d.exists(), "{d:?}");
-        }
+        assert!(!stale.exists());
         for d in &keep {
             assert!(d.is_dir(), "{d:?}");
         }
-        let _unseal = Unseal(&host);
-    }
-
-    fn age(dir: &Path, secs: u64) {
-        std::fs::File::open(dir)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
-            .unwrap();
-    }
-
-    /// PATH do "host" sem `sha256sum`/`shasum`.
-    fn no_hash_path() -> tempfile::TempDir {
-        let bin = tempfile::tempdir().unwrap();
-        for tool in [
-            "uname", "id", "stat", "mv", "ls", "wc", "chmod", "find", "rm",
-        ] {
-            let found = ["/usr/bin", "/bin"]
-                .iter()
-                .map(|d| Path::new(d).join(tool))
-                .find(|p| p.exists())
-                .unwrap();
-            std::os::unix::fs::symlink(found, bin.path().join(tool)).unwrap();
-        }
-        std::os::unix::fs::symlink("/bin/sh", bin.path().join("sh")).unwrap();
-        bin
     }
 
     #[test]
     fn sem_ferramenta_de_hash() {
-        let bin = no_hash_path();
+        let mut tools = BASE_TOOLS.to_vec();
+        tools.push("mv");
+        let bin = path_with(&tools);
         let host = Host::with_path(Some(&bin.path().display().to_string()));
-        let _unseal = Unseal(&host);
+        let _unseal = Unseal(host.home.path().to_path_buf());
         // Ausente: a conferência não chega ao hash; o envio para no hash da
         // temporária e a apaga.
         let got = host.install_hooks();
@@ -1188,10 +1377,10 @@ mod tests {
     #[test]
     fn push_para_main_recusado_no_host_e_hook_do_usuario_encadeado() {
         let host = Host::new();
-        let _unseal = Unseal(&host);
+        let _unseal = Unseal(host.home.path().to_path_buf());
         host.install_hooks().unwrap();
         let home = host.home.path().to_str().unwrap().to_string();
-        let env = with_remote_hooks(Vec::new(), &home, V).unwrap();
+        let env = with_remote_hooks(Vec::new(), &home).unwrap();
 
         let lab = tempfile::tempdir().unwrap();
         let bare = lab.path().join("remote.git");

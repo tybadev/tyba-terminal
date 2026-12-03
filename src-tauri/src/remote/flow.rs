@@ -283,13 +283,15 @@ fn conference(
 }
 
 /// A pasta de hooks que não está pronta, como a tela já sabe mostrar: elo da
-/// cadeia comum ao binário vira o mesmo `Unsafe`; a pasta ou um script
-/// inseguro vira falha com o motivo (nada é tocado).
+/// cadeia comum ao binário vira o mesmo `Unsafe`; a pasta mexida, ou a pasta
+/// ou um script inseguro, vira falha com o motivo (nada é tocado).
 fn from_hooks(located: &HooksLocated) -> Daemon {
     match located {
-        HooksLocated::Ready { .. } | HooksLocated::Missing | HooksLocated::Mismatch { .. } => {
-            Daemon::Missing
-        }
+        HooksLocated::Ready { .. } | HooksLocated::Missing => Daemon::Missing,
+        // Pode estar em uso por uma sessão viva: nada a troca (gate do #516).
+        HooksLocated::Mismatch { .. } => Daemon::Failed {
+            detail: "a pasta de hooks do TYBA no host foi mexida e não confere: nada foi tocado. Remova do servidor e instale de novo".into(),
+        },
         HooksLocated::NoHashTool => Daemon::NoHashTool,
         HooksLocated::Unsafe {
             element: Element::Chain(component),
@@ -643,9 +645,10 @@ pub(crate) fn offer_on_login(
     let target = match &located {
         Located::Missing { target } | Located::Mismatch { target, .. } => *target,
         Located::Ready { target, .. } => match host.locate_hooks() {
-            // Binário pronto, pasta de hooks faltando (instalação de antes do
-            // R2, ou mexida): o mesmo caminho de oferecer/instalar.
-            Ok(HooksLocated::Missing | HooksLocated::Mismatch { .. }) => *target,
+            // Binário pronto, pasta de hooks deste build faltando (instalação
+            // de antes do R2, ou outro build): o mesmo caminho de
+            // oferecer/instalar.
+            Ok(HooksLocated::Missing) => *target,
             Ok(HooksLocated::Ready { .. }) => {
                 ready_on_login(store, notify, host_id, &located);
                 return;
@@ -1304,6 +1307,55 @@ mod tests {
         assert!(check_with(&store, &seen.notify(), "h-ck", &host).is_err());
         assert_eq!(daemon_of(&store, "h-ck"), Some(Daemon::Missing));
         assert_eq!(seen.count(), 1);
+    }
+
+    /// Gate do #516 (1): pasta mexida pode estar em uso; não se oferece
+    /// instalar por cima, a tela vê a falha.
+    #[test]
+    fn hooks_mexidos_viram_falha_sem_instalar() {
+        let store = Store::open_in_memory().unwrap();
+        let host = FakeHost {
+            listed: Some(listed),
+            hooks_located: Some(|| Ok(HooksLocated::Mismatch { path: "h".into() })),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        check_with(&store, &seen.notify(), "h-mm", &host).unwrap();
+        assert!(matches!(
+            daemon_of(&store, "h-mm"),
+            Some(Daemon::Failed { .. })
+        ));
+
+        let host = FakeHost {
+            located: Some(|| {
+                Ok(Located::Ready {
+                    target: T,
+                    path: "p".into(),
+                })
+            }),
+            hooks_located: Some(|| Ok(HooksLocated::Mismatch { path: "h".into() })),
+            ..Default::default()
+        };
+        let offered = RefCell::new(None);
+        offer_on_login(
+            &store,
+            &seen.notify(),
+            &|t| *offered.borrow_mut() = Some(t),
+            SessionId::new_v4(),
+            "h-mm",
+            &host,
+            Offer::Install,
+        );
+        assert_eq!(*offered.borrow(), None);
+        assert_eq!(
+            host.calls(),
+            vec!["locate", "locate_hooks"],
+            "nada instalado"
+        );
+        assert!(matches!(
+            daemon_of(&store, "h-mm"),
+            Some(Daemon::Failed { .. })
+        ));
     }
 
     #[test]
