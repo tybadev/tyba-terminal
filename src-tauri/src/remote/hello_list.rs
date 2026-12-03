@@ -1669,8 +1669,8 @@ while True:
     // --- R2 bloco 1: o `DaemonClient` por um conector remoto, com o daemon
     // de verdade atrás do relay (forward) ou da ponte do host falso.
 
-    use crate::daemon::client::{Connector, DaemonClient};
-    use portable_pty::{CommandBuilder, PtySize};
+    use crate::daemon::client::{Connector, DaemonClient, RemoteSpawn};
+    use portable_pty::PtySize;
 
     /// Manda o que `reader` lê para a fila, até o EOF.
     fn pump(mut reader: Box<dyn Read + Send>) -> std::sync::mpsc::Receiver<Vec<u8>> {
@@ -1698,25 +1698,46 @@ while True:
         }
     }
 
-    fn remote_cmd(script: &str) -> CommandBuilder {
-        let mut cmd = CommandBuilder::new("/bin/sh");
-        cmd.args(["-c", script]);
-        cmd.env_clear();
-        cmd.env("PATH", "/usr/bin:/bin");
-        cmd.env("TYBA_PANE_TOKEN", "token-sintetico-de-teste");
-        cmd
+    /// O que sobe no daemon remoto: tudo explícito, nada do env local.
+    fn remote_spawn(script: &str) -> RemoteSpawn {
+        RemoteSpawn {
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            env: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("TYBA_REMOTO_TESTE".into(), "1".into()),
+            ],
+            cwd: Some("/".into()),
+        }
+    }
+
+    /// As chaves do env que o processo remoto imprimiu entre os marcos.
+    fn printed_env_keys(out: &str) -> Vec<String> {
+        let start = out.find("inicio-env").expect("marco") + "inicio-env".len();
+        let end = out.find("fim-env").expect("marco");
+        out[start..end]
+            .lines()
+            .filter_map(|l| l.trim().split_once('=').map(|(k, _)| k.to_string()))
+            .collect()
     }
 
     /// Sobe um shell no daemon remoto pelo cliente, conversa com ele e o
     /// mata pelo daemon. O par nunca tem pid: nem o do processo, nem o do
-    /// grupo em primeiro plano; e o token do pane não chega ao daemon.
+    /// grupo em primeiro plano. O processo lá recebe só o env e a pasta do
+    /// `RemoteSpawn` — nem o token do pane nem o env deste processo (o do
+    /// teste, que traz `HOME`, `USER`, `CARGO_*`…).
     fn exercise_remote_client(client: &Arc<DaemonClient>, daemon: &Daemon) {
         assert!(client.is_remote());
+        // Mesmo que o env deste processo tenha o token, ele não vai.
+        assert!(std::env::var_os("HOME").is_some());
         let id = Uuid::new_v4();
         let (master, mut child) = client
-            .spawn(
+            .spawn_remote(
                 id,
-                &remote_cmd("printf pronto; read x; printf 'eco:%s' \"$x\"; sleep 30"),
+                remote_spawn(
+                    "printf 'inicio-env\\n'; env; printf 'fim-env\\n'; \
+                     printf 'cwd:%s\\n' \"$(pwd)\"; printf pronto; read x; \
+                     printf 'eco:%s' \"$x\"; sleep 30",
+                ),
                 PtySize::default(),
                 Sweep::Never,
             )
@@ -1727,10 +1748,32 @@ while True:
         let output = pump(master.try_clone_reader().unwrap());
         let mut seen = Vec::new();
         wait_for(&output, &mut seen, "pronto");
+        let text = String::from_utf8_lossy(&seen).into_owned();
+        let keys = printed_env_keys(&text);
+        assert!(keys.contains(&"TYBA_REMOTO_TESTE".to_string()), "{keys:?}");
+        // `PWD`/`SHLVL`/`_`/`OLDPWD` são do `sh`; `SHELL` o `portable-pty` do
+        // daemon põe sempre, pelo passwd DA MÁQUINA DO DAEMON (lá).
+        for key in &keys {
+            assert!(
+                [
+                    "PATH",
+                    "TYBA_REMOTO_TESTE",
+                    "PWD",
+                    "SHLVL",
+                    "_",
+                    "OLDPWD",
+                    "SHELL"
+                ]
+                .contains(&key.as_str()),
+                "o processo remoto recebeu {key}: {keys:?}"
+            );
+        }
+        assert!(text.contains("cwd:/\r\n"), "{text:?}");
         master.take_writer().unwrap().write_all(b"oi\n").unwrap();
         wait_for(&output, &mut seen, "eco:oi");
 
-        // Do lado do daemon: a sessão existe, o token deste app não.
+        // Do lado do daemon: a sessão existe, sem `meta`. E o cliente lista
+        // sem pid nem `meta`, mesmo quando o host tem.
         let (out, mut input) = daemon.client();
         let mut w = &out;
         write_frame(&mut w, &Frame::new(Request::List { seq: 1 })).unwrap();
@@ -1738,9 +1781,13 @@ while True:
             Reply::Ptys { ptys, .. } => {
                 let pty = ptys.iter().find(|p| p.id == id).expect("listada");
                 assert!(pty.meta.is_none(), "o token foi ao daemon remoto");
+                assert!(pty.pid.is_some(), "o daemon de lá sabe o pid");
             }
             other => panic!("{other:?}"),
         }
+        let listed = client.list().unwrap();
+        let pty = listed.iter().find(|p| p.id == id).expect("listada");
+        assert_eq!(pty.pid, None);
 
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
@@ -1876,9 +1923,9 @@ while True:
         // sai com o cliente.
         let id = Uuid::new_v4();
         let pair = client
-            .spawn(
+            .spawn_remote(
                 id,
-                &remote_cmd("sleep 30"),
+                remote_spawn("sleep 30"),
                 PtySize::default(),
                 Sweep::Never,
             )
