@@ -22,15 +22,14 @@
 //! privada local: o socket encaminhado é só o caminho que o `stream_forward`
 //! devolveu.
 
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tyba_ptyd::protocol::{
-    read_frame, write_frame, Frame, PtyInfo, Reply, Request, PROTOCOL_VERSION,
-};
+use tyba_ptyd::protocol::{read_frame, write_frame, Frame, PtyInfo, Reply, Request};
 use uuid::Uuid;
 
 use super::locate::{self, LocateError, Located, Target};
@@ -43,9 +42,10 @@ use crate::ssh::stream_forward::{self, StreamForward, StreamForwardError};
 const ENSURE_SCRIPT: &str =
     "case $HOME in /*) ;; *) exit 3;; esac; exec \"$HOME/$1\" _remote ensure";
 
-/// Teto de cada passo com o daemon pelo socket encaminhado: a latência do
-/// SSH entra aqui.
-const TALK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Teto da conversa inteira com o daemon pelo socket encaminhado (connect,
+/// `hello` e `list`), com a latência do SSH: um daemon hostil que pinga um
+/// byte por vez não segura o comando além disto.
+const TALK_DEADLINE: Duration = Duration::from_secs(20);
 
 /// O que volta ao webview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -53,12 +53,10 @@ const TALK_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum HelloList {
     /// O `locate` não deu `Ready`: nada foi executado no host.
     NotReady { located: Located },
-    /// O daemon atendeu. `version_mismatch` (decisão 9): daemon de outra
-    /// versão só é listado, marcado.
+    /// O daemon atendeu.
     Listed {
         v: u32,
         app: String,
-        version_mismatch: bool,
         sessions: Vec<RemoteSession>,
     },
 }
@@ -202,6 +200,8 @@ pub(crate) struct Env<'a> {
     pub forward_dir: &'a Path,
     pub version: &'a str,
     pub deadline: Duration,
+    /// Teto da conversa com o daemon ([`TALK_DEADLINE`]).
+    pub talk_deadline: Duration,
 }
 
 /// O encaminhamento de pé; sai de cena com `-O cancel` em todo caminho.
@@ -250,9 +250,62 @@ fn is_eof(e: &std::io::Error) -> bool {
     )
 }
 
+/// `os`/`arch` do `Unsupported` vêm do `uname` remoto: texto do host,
+/// redigido antes de ir ao webview.
+fn for_webview(located: Located) -> Located {
+    use crate::session::redact::redact;
+    match located {
+        Located::Unsupported { os, arch } => Located::Unsupported {
+            os: redact(&os).into_owned(),
+            arch: redact(&arch).into_owned(),
+        },
+        other => other,
+    }
+}
+
+/// O socket com um prazo para a conversa inteira: antes de cada leitura ou
+/// escrita, o timeout do socket vira o que resta do prazo.
+struct Deadlined<'a> {
+    stream: &'a UnixStream,
+    until: Instant,
+}
+
+impl Deadlined<'_> {
+    fn left(&self) -> std::io::Result<Duration> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "o daemon não respondeu no prazo",
+            ));
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Deadlined<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.left()?))?;
+        (&mut &*self.stream).read(buf)
+    }
+}
+
+impl Write for Deadlined<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.left()?))?;
+        (&mut &*self.stream).write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&mut &*self.stream).flush()
+    }
+}
+
 /// `hello` na versão que o `ensure` disse (o `hello` e o `list` não mudam
-/// de forma incompatível entre versões) e `list`. Nada mais vai ao daemon.
-fn hello_and_list(socket: &Path, v: u32) -> Result<Vec<PtyInfo>, Talk> {
+/// de forma incompatível entre versões) e `list`, tudo dentro de `limit`.
+/// Nada mais vai ao daemon.
+fn hello_and_list(socket: &Path, v: u32, limit: Duration) -> Result<Vec<PtyInfo>, Talk> {
+    let until = Instant::now() + limit;
     let failed = |e: std::io::Error| Talk::Failed(e.to_string());
     let stream = UnixStream::connect(socket).map_err(failed)?;
     // O peer local é o `ssh` (ou quem o socket encaminhado é): do dono.
@@ -264,12 +317,14 @@ fn hello_and_list(socket: &Path, v: u32) -> Result<Vec<PtyInfo>, Talk> {
             "o socket encaminhado não é deste usuário".into(),
         ));
     }
-    stream
-        .set_read_timeout(Some(TALK_TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(TALK_TIMEOUT)))
-        .map_err(failed)?;
-    let mut out = &stream;
-    let mut input = std::io::BufReader::new(&stream);
+    let mut out = Deadlined {
+        stream: &stream,
+        until,
+    };
+    let mut input = std::io::BufReader::new(Deadlined {
+        stream: &stream,
+        until,
+    });
 
     let eof_or = |e: std::io::Error| if is_eof(&e) { Talk::Eof } else { failed(e) };
     write_frame(&mut out, &Frame::new(Request::Hello { v })).map_err(eof_or)?;
@@ -311,7 +366,11 @@ pub(crate) fn hello_list_with(
         .map_err(HelloListError::Locate)?;
     let path = match &located {
         Located::Ready { path, .. } => path.clone(),
-        _ => return Ok(HelloList::NotReady { located }),
+        _ => {
+            return Ok(HelloList::NotReady {
+                located: for_webview(located),
+            })
+        }
     };
     let mut retried = false;
     loop {
@@ -319,10 +378,9 @@ pub(crate) fn hello_list_with(
             .map_err(HelloListError::Ensure)?;
         let ensured = parse_ensure(&raw)?;
         let forwarded = Forwarded::open(env, alias, &ensured.socket)?;
-        match hello_and_list(forwarded.local(), ensured.v) {
+        match hello_and_list(forwarded.local(), ensured.v, env.talk_deadline) {
             Ok(ptys) => {
                 return Ok(HelloList::Listed {
-                    version_mismatch: ensured.v != PROTOCOL_VERSION || ensured.app != env.version,
                     v: ensured.v,
                     app: ensured.app,
                     sessions: ptys.into_iter().map(RemoteSession::from).collect(),
@@ -353,6 +411,7 @@ pub fn hello_list(
             forward_dir: &dir,
             version: tyba_ptyd::VERSION,
             deadline: locate::DEADLINE,
+            talk_deadline: TALK_DEADLINE,
         },
         alias,
         expected,
@@ -367,7 +426,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use tyba_ptyd::protocol::{Opaque, Sweep};
+    use tyba_ptyd::protocol::{Opaque, Sweep, PROTOCOL_VERSION};
 
     /// O master falso: liga o socket local e repassa cada conexão ao socket
     /// "remoto" (`relay`), fecha toda conexão na hora (`eof`, a recusa do
@@ -504,6 +563,7 @@ while True:
         forward_dir: tempfile::TempDir,
         ssh: PathBuf,
         binary_sha: [u8; 32],
+        talk_deadline: Duration,
     }
 
     impl FakeHost {
@@ -557,6 +617,7 @@ while True:
                 forward_dir: short_dir("thf"),
                 ssh,
                 binary_sha,
+                talk_deadline: TALK_DEADLINE,
             }
             .with_binary(&binary)
         }
@@ -599,6 +660,7 @@ while True:
                     forward_dir: self.forward_dir.path(),
                     version: "9.9.9",
                     deadline: Duration::from_secs(20),
+                    talk_deadline: self.talk_deadline,
                 },
                 "host-de-teste",
                 &move |_| Some(sha),
@@ -654,15 +716,9 @@ while True:
         let got = got.unwrap();
 
         match &got {
-            HelloList::Listed {
-                v,
-                app,
-                version_mismatch,
-                sessions,
-            } => {
+            HelloList::Listed { v, app, sessions } => {
                 assert_eq!(*v, PROTOCOL_VERSION);
                 assert_eq!(app, "9.9.9");
-                assert!(!version_mismatch);
                 assert_eq!(sessions.len(), 1);
                 assert_eq!(sessions[0].id, id);
                 assert!(sessions[0].alive);
@@ -719,6 +775,7 @@ while True:
 
         assert!(matches!(got, HelloList::Listed { .. }), "{got:?}");
         assert_eq!(host.ensures(), 2);
+        assert_eq!(host.forwards(), 2);
         host.assert_forward_undone();
     }
 
@@ -780,21 +837,6 @@ while True:
     }
 
     #[test]
-    fn daemon_de_outra_versao_so_e_marcado() {
-        let daemon = Daemon::start();
-        let host = FakeHost::new("relay");
-        host.ensure_says(&daemon.socket(), "9.9.8");
-
-        match host.run().unwrap() {
-            HelloList::Listed {
-                version_mismatch, ..
-            } => assert!(version_mismatch),
-            other => panic!("{other:?}"),
-        }
-        host.assert_forward_undone();
-    }
-
-    #[test]
     fn daemon_que_recusa_o_hello_e_erro_redigido_e_o_forward_sai() {
         let dir = short_dir("thr");
         let socket = dir.path().join("r.sock");
@@ -823,6 +865,59 @@ while True:
         assert_eq!(app.code, "remote.daemon_failed");
         assert!(!app.params["detail"].contains("sk-abcdef"), "{app:?}");
         host.assert_forward_undone();
+    }
+
+    #[test]
+    fn daemon_que_pinga_bytes_estoura_o_prazo_da_conversa() {
+        let dir = short_dir("ths");
+        let socket = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut input = std::io::BufReader::new(conn.try_clone().unwrap());
+            let _ = read_frame::<Request>(&mut input);
+            // Um cabeçalho que nunca termina, um byte a cada 100 ms: bem
+            // abaixo de qualquer timeout por leitura.
+            let mut out = &conn;
+            for b in [0u8, 0, 1, 0, 0, 0, 0, 0]
+                .into_iter()
+                .chain(std::iter::repeat(b'x'))
+            {
+                if out.write_all(&[b]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let mut host = FakeHost::new("relay");
+        host.talk_deadline = Duration::from_secs(2);
+        host.ensure_says(&socket, "9.9.9");
+
+        let started = Instant::now();
+        let err = host.run().unwrap_err();
+
+        assert!(matches!(err, HelloListError::Daemon(_)), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        host.assert_forward_undone();
+    }
+
+    #[test]
+    fn uname_remoto_vai_ao_webview_redigido() {
+        let got = for_webview(Located::Unsupported {
+            os: "AKIAIOSFODNN7EXAMPLE".into(),
+            arch: "x86_64".into(),
+        });
+        let json = serde_json::to_string(&got).unwrap();
+        assert!(!json.contains("AKIAIOSFODNN7EXAMPLE"), "{json}");
+        assert!(json.contains("x86_64"), "{json}");
+        let missing = Located::Missing {
+            target: Target::LinuxX86_64,
+        };
+        assert_eq!(for_webview(missing.clone()), missing);
     }
 
     #[test]

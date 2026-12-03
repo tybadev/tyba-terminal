@@ -1436,11 +1436,12 @@ export interface RemoteSession {
 /** Espelho de `remote::hello_list::HelloList`. */
 export type RemoteHelloList =
   | { state: "not_ready"; located: RemoteLocated }
-  | { state: "listed"; v: number; app: string; version_mismatch: boolean; sessions: RemoteSession[] };
+  | { state: "listed"; v: number; app: string; sessions: RemoteSession[] };
 /**
- * As sessões do daemon do TYBA no Host, só leitura. Erros com código
- * `remote.*` (`remote.stream_local_refused`: o servidor recusa encaminhar o
- * socket); no Windows, sempre `remote.unsupported_platform`.
+ * As sessões do daemon do TYBA no Host, só leitura. Erros: `ssh.*` (Host
+ * desconhecido, host de senha sem sessão aberta) ou `remote.*`
+ * (`remote.stream_local_refused`: o servidor recusa encaminhar o socket);
+ * no Windows, sempre `remote.unsupported_platform`.
  */
 export const remoteDaemonHelloList = (hostId: string) =>
   invoke<RemoteHelloList>("remote_daemon_hello_list", { hostId });
