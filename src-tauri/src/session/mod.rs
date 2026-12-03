@@ -1726,6 +1726,12 @@ impl SessionManager {
         if let (_, Some(session)) = self.apply_cano_login(id, now) {
             emit_status(app, &session);
         }
+        // Remoto R1: o daemon do TYBA no host (consentimento no pane). Em
+        // segundo plano; com "Nunca neste host", nada.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(SessionKind::Ssh { host_id }) = self.get(id).map(|s| s.kind) {
+            crate::remote::flow::on_login(app, &self.store, id, &host_id);
+        }
     }
 
     /// Tentativa pedida pelo dono. Sessão sem ciclo em memória (layout mantido

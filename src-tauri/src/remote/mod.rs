@@ -2,9 +2,11 @@
 //! macOS: o cliente Windows não tem ControlMaster (fora do 2.0).
 
 pub mod bundle;
+pub mod flow;
 pub mod hello_list;
 pub mod install;
 pub mod locate;
+pub mod state;
 
 pub use hello_list::{hello_list, HelloList, HelloListError};
 pub use install::{install, InstallError, Installed};

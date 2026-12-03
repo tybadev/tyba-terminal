@@ -83,7 +83,7 @@ impl Target {
 
 /// Os elos da cadeia, do `$HOME` ao binário. Qualquer um que outro usuário
 /// possa trocar troca o binário depois da conferência.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Component {
     Home,
@@ -102,7 +102,7 @@ const CHAIN: [Component; 4] = [
 ];
 
 /// Por que um elo não é confiável o bastante nem para conferir o hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnsafeReason {
     Symlink,

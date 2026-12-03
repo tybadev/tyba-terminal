@@ -2428,6 +2428,169 @@ async fn remote_daemon_hello_list(host_id: String) -> Result<(), crate::error::A
         .with("detail", "o remoto só existe no TYBA de macOS e Linux"))
 }
 
+/// O alias do Host cadastrado, ou `ssh.host_not_found`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remote_host_alias(state: &AppState, host_id: &str) -> Result<String, crate::error::AppError> {
+    state
+        .store
+        .load_hosts()
+        .map_err(store_err)?
+        .into_iter()
+        .find(|h| h.id == host_id)
+        .map(|h| h.alias)
+        .ok_or_else(|| crate::error::AppError::new("ssh.host_not_found").with("id", host_id))
+}
+
+/// Roda uma ação do [`crate::remote::flow`] fora da thread do IPC.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn remote_daemon_blocking<T: Send + 'static>(
+    run: impl FnOnce() -> Result<T, crate::error::AppError> + Send + 'static,
+) -> Result<T, crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(run)
+        .await
+        .map_err(|e| {
+            crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+        })?
+}
+
+/// Configurações › Hosts SSH: o daemon de cada Host como a última
+/// conferência viu, sem conectar a nada (escolha 4 do quadro RemotoR1).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+fn remote_daemon_states(
+    state: State<'_, AppState>,
+) -> Result<crate::remote::state::States, crate::error::AppError> {
+    let hosts: std::collections::HashSet<String> = state
+        .store
+        .load_hosts()
+        .map_err(store_err)?
+        .into_iter()
+        .map(|h| h.id)
+        .collect();
+    let mut all = crate::remote::state::load(&state.store);
+    all.retain(|id, _| hosts.contains(id));
+    Ok(all)
+}
+
+/// "Conferir de novo".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_check(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || crate::remote::flow::check(&app, &store, &host_id, &alias)).await
+}
+
+/// "Instalar" / "Sempre neste host": o clique é o consentimento.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_install(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    choice: crate::remote::flow::Choice,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || {
+        crate::remote::flow::install(&app, &store, &host_id, &alias, choice)
+    })
+    .await
+}
+
+/// "Remover do servidor": encerra as sessões do daemon, apaga a pasta e
+/// zera o consentimento.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_remove(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || crate::remote::flow::remove(&app, &store, &host_id, &alias))
+        .await
+}
+
+/// "Nunca neste host" / "Permitir".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+fn remote_daemon_consent(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    consent: crate::remote::flow::SetConsent,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    remote_host_alias(&state, &host_id)?;
+    crate::remote::flow::set_consent(&app, &state.store, &host_id, consent)
+}
+
+/// "Não avisar de novo em <host>".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+fn remote_daemon_quiet(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    remote_host_alias(&state, &host_id)?;
+    crate::remote::flow::quiet_installed(&app, &state.store, &host_id)
+}
+
+/// Windows: a parte do daemon não existe (escolha 10). A lista vem vazia e
+/// as ações recusam, para a superfície de IPC ser a mesma.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_states() -> std::collections::BTreeMap<String, ()> {
+    std::collections::BTreeMap::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn remote_daemon_unsupported() -> crate::error::AppError {
+    crate::error::AppError::new("remote.unsupported_platform")
+        .with("detail", "o remoto só existe no TYBA de macOS e Linux")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_check(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_install(host_id: String, choice: String) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, choice);
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_remove(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_consent(host_id: String, consent: String) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, consent);
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_quiet(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(remote_daemon_unsupported())
+}
+
 /// Configurações › SSH › Integração: detectar, "Quando detectar" e os hosts
 /// negados. Ver [`crate::ssh::typed_prefs`].
 #[tauri::command]
@@ -12508,6 +12671,12 @@ pub fn run() {
             list_hosts,
             ssh_typed_host,
             remote_daemon_hello_list,
+            remote_daemon_states,
+            remote_daemon_check,
+            remote_daemon_install,
+            remote_daemon_remove,
+            remote_daemon_consent,
+            remote_daemon_quiet,
             ssh_typed_prefs,
             ssh_typed_set,
             ssh_typed_deny,
