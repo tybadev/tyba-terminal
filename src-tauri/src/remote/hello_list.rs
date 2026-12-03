@@ -1665,4 +1665,230 @@ while True:
             })
         );
     }
+
+    // --- R2 bloco 1: o `DaemonClient` por um conector remoto, com o daemon
+    // de verdade atrás do relay (forward) ou da ponte do host falso.
+
+    use crate::daemon::client::{Connector, DaemonClient};
+    use portable_pty::{CommandBuilder, PtySize};
+
+    /// Manda o que `reader` lê para a fila, até o EOF.
+    fn pump(mut reader: Box<dyn Read + Send>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    }
+
+    /// Junta a saída até `needle` aparecer, com prazo.
+    fn wait_for(rx: &std::sync::mpsc::Receiver<Vec<u8>>, seen: &mut Vec<u8>, needle: &str) {
+        let until = Instant::now() + Duration::from_secs(15);
+        while !String::from_utf8_lossy(seen).contains(needle) {
+            let left = until.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(chunk) => seen.extend(chunk),
+                Err(_) => panic!("{needle} não chegou: {:?}", String::from_utf8_lossy(seen)),
+            }
+        }
+    }
+
+    fn remote_cmd(script: &str) -> CommandBuilder {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd.env_clear();
+        cmd.env("PATH", "/usr/bin:/bin");
+        cmd.env("TYBA_PANE_TOKEN", "token-sintetico-de-teste");
+        cmd
+    }
+
+    /// Sobe um shell no daemon remoto pelo cliente, conversa com ele e o
+    /// mata pelo daemon. O par nunca tem pid: nem o do processo, nem o do
+    /// grupo em primeiro plano; e o token do pane não chega ao daemon.
+    fn exercise_remote_client(client: &Arc<DaemonClient>, daemon: &Daemon) {
+        assert!(client.is_remote());
+        let id = Uuid::new_v4();
+        let (master, mut child) = client
+            .spawn(
+                id,
+                &remote_cmd("printf pronto; read x; printf 'eco:%s' \"$x\"; sleep 30"),
+                PtySize::default(),
+                Sweep::Never,
+            )
+            .unwrap();
+        assert_eq!(child.process_id(), None);
+        assert_eq!(master.process_group_leader(), None);
+
+        let output = pump(master.try_clone_reader().unwrap());
+        let mut seen = Vec::new();
+        wait_for(&output, &mut seen, "pronto");
+        master.take_writer().unwrap().write_all(b"oi\n").unwrap();
+        wait_for(&output, &mut seen, "eco:oi");
+
+        // Do lado do daemon: a sessão existe, o token deste app não.
+        let (out, mut input) = daemon.client();
+        let mut w = &out;
+        write_frame(&mut w, &Frame::new(Request::List { seq: 1 })).unwrap();
+        match read_frame::<Reply>(&mut input).unwrap().unwrap().header {
+            Reply::Ptys { ptys, .. } => {
+                let pty = ptys.iter().find(|p| p.id == id).expect("listada");
+                assert!(pty.meta.is_none(), "o token foi ao daemon remoto");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+    }
+
+    /// Alguma sessão do daemon tem assinante (conexão de dados ligada)?
+    fn attached(daemon: &Daemon, id: Uuid) -> bool {
+        let (out, mut input) = daemon.client();
+        let mut w = &out;
+        write_frame(&mut w, &Frame::new(Request::List { seq: 1 })).unwrap();
+        match read_frame::<Reply>(&mut input).unwrap().unwrap().header {
+            Reply::Ptys { ptys, .. } => ptys.iter().any(|p| p.id == id && p.attached),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn wait_closed(client: &DaemonClient) {
+        let started = Instant::now();
+        while !client.is_closed() {
+            assert!(started.elapsed() < Duration::from_secs(5), "não caiu");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn cliente_pelo_socket_encaminhado_fala_com_o_daemon_sem_pid() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let ssh = host.ssh.clone();
+        let make = move || Command::new(&ssh);
+        let socket = daemon.socket().display().to_string();
+        let fwd =
+            stream_forward::forward_in(&make, host.forward_dir.path(), "host-de-teste", &socket)
+                .unwrap();
+
+        let client = DaemonClient::connect_via(
+            Connector::Forwarded(fwd.local.clone()),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        exercise_remote_client(&client, &daemon);
+
+        // A conexão de controle cai com o daemon vivo: a reabertura passa
+        // pelo socket encaminhado e acha o mesmo daemon.
+        client.break_control();
+        wait_closed(&client);
+        client.list().expect("reabre pelo forward");
+
+        drop(client);
+        stream_forward::cancel_in(&make, host.forward_dir.path(), fwd).unwrap();
+        host.assert_forward_undone();
+    }
+
+    /// A [`BridgeDial`](super::super::bridge::BridgeDial) de verdade, contando
+    /// quantas pontes (o `ssh` de cada conexão) seguem de pé.
+    struct CountedDial {
+        inner: super::super::bridge::BridgeDial,
+        alive: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct Counted {
+        _bridge: crate::daemon::client::Keep,
+        alive: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.alive.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl crate::daemon::client::Dial for CountedDial {
+        fn dial(&self) -> Result<(UnixStream, crate::daemon::client::Keep), String> {
+            let (stream, bridge) = self.inner.dial()?;
+            self.alive.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let counted = Counted {
+                _bridge: bridge,
+                alive: Arc::clone(&self.alive),
+            };
+            Ok((stream, Arc::new(counted)))
+        }
+    }
+
+    fn wait_alive(alive: &std::sync::atomic::AtomicUsize, want: usize) {
+        let started = Instant::now();
+        while alive.load(std::sync::atomic::Ordering::SeqCst) != want {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "pontes de pé: {} (esperado {want})",
+                alive.load(std::sync::atomic::Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn cliente_pela_ponte_fala_com_o_daemon_sem_pid_e_larga_cada_ssh() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let ssh = host.ssh.clone();
+        let socket = daemon.socket().display().to_string();
+        let alive = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dial = CountedDial {
+            inner: super::super::bridge::BridgeDial {
+                make: Arc::new(move || Command::new(&ssh)),
+                alias: "host-de-teste".into(),
+                path: locate::candidate_path("9.9.9").unwrap(),
+                socket: socket.clone(),
+            },
+            alive: Arc::clone(&alive),
+        };
+
+        let client =
+            DaemonClient::connect_via(Connector::Bridge(Arc::new(dial)), Duration::from_secs(10))
+                .unwrap();
+        exercise_remote_client(&client, &daemon);
+        // Controle + dados do PTY: um `ssh` exec cada, para o mesmo socket.
+        let argv = host.lines("bridge-argv");
+        assert_eq!(argv.len(), 2, "{argv:?}");
+        assert!(argv.iter().all(|l| l.ends_with(&socket)), "{argv:?}");
+        // O PTY saiu: a ponte dos dados dele sai junto; a do controle fica.
+        wait_alive(&alive, 1);
+
+        // A reabertura sobe outra ponte e larga a velha.
+        client.break_control();
+        wait_closed(&client);
+        client.list().expect("reabre por outra ponte");
+        assert_eq!(host.bridges(), 3);
+        wait_alive(&alive, 1);
+
+        // Uma sessão viva e o app larga o par e o cliente: como no local, a
+        // conexão de dados fica até o `Exit` (ou o `Detach`); a de controle
+        // sai com o cliente.
+        let id = Uuid::new_v4();
+        let pair = client
+            .spawn(
+                id,
+                &remote_cmd("sleep 30"),
+                PtySize::default(),
+                Sweep::Never,
+            )
+            .unwrap();
+        assert!(attached(&daemon, id));
+        wait_alive(&alive, 2);
+        drop(pair);
+        drop(client);
+        wait_alive(&alive, 1);
+        daemon.kill(id);
+        wait_alive(&alive, 0);
+    }
 }
