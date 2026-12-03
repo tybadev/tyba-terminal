@@ -154,12 +154,20 @@ jobs:
     needs: [gates, version]
     permissions:
       contents: read
+    # O hash de cada binário sai daqui como output do job, calculado logo depois
+    # do strip — o `build` confere os bytes baixados contra ELE, não contra o
+    # que estiver no disco. Uma saída por alvo, com nome próprio: numa matriz,
+    # cada perna só preenche a sua (o `build` recusa hash vazio ou malformado,
+    # então um merge errado falha alto em vez de passar).
+    outputs:
+      sha_x86_64: ${{ steps.out.outputs.sha_x86_64 }}
+      sha_aarch64: ${{ steps.out.outputs.sha_aarch64 }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl, key: sha_x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, key: sha_aarch64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -175,27 +183,38 @@ jobs:
         working-directory: src-tauri
         run: cargo build -p tyba-ptyd --release --locked --target ${{ matrix.target }}
 
+      # Strip ANTES de conferir e de calcular o hash: o que se confere é o que sai.
       # "Estático" conferido no ELF, não na palavra do `file`: o x86_64 sai como
       # static-pie e o aarch64 como estático puro. O que importa nos dois é não
-      # haver interpretador (ld.so) nem biblioteca dinâmica pedida. E roda: o
-      # runner é da mesma arquitetura, e sem argumento ele imprime o uso e sai 2.
-      - name: Conferir que é estático e roda
+      # haver interpretador (ld.so) nem biblioteca dinâmica pedida. A saída do
+      # readelf vai para variável antes do grep: `grep -q` num pipe com pipefail
+      # pode fechar o pipe cedo, o readelf morre de SIGPIPE e o `if` lê falha
+      # onde havia achado. E roda: o runner é da mesma arquitetura, e sem
+      # argumento ele imprime o uso e sai 2.
+      - name: Strip, conferir que é estático e roda
+        id: out
         run: |
           set -euo pipefail
-          bin=src-tauri/target/${{ matrix.target }}/release/tyba-ptyd
+          mkdir -p dist
+          bin="dist/tyba-ptyd-${{ matrix.target }}"
+          cp "src-tauri/target/${{ matrix.target }}/release/tyba-ptyd" "$bin"
+          strip "$bin"
           file "$bin"
-          if readelf -lW "$bin" | grep -q INTERP; then
+          headers=$(readelf -lW "$bin")
+          dynamic=$(readelf -dW "$bin")
+          if grep -q INTERP <<<"$headers"; then
             echo "::error::tyba-ptyd pede interpretador dinâmico"; exit 1
           fi
-          if readelf -dW "$bin" | grep -q NEEDED; then
+          if grep -q NEEDED <<<"$dynamic"; then
             echo "::error::tyba-ptyd pede biblioteca dinâmica"; exit 1
           fi
           code=0; "$bin" >/dev/null 2>&1 || code=$?
           if [ "$code" -ne 2 ]; then
             echo "::error::tyba-ptyd sem argumento saiu $code (esperado 2, o uso)"; exit 1
           fi
-          mkdir -p dist
-          cp "$bin" "dist/tyba-ptyd-${{ matrix.target }}"
+          sha=$(sha256sum "$bin" | cut -d' ' -f1)
+          echo "$sha  $bin"
+          echo "${{ matrix.key }}=$sha" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -254,32 +273,70 @@ jobs:
       # como resource — só o release passa esse --config; `tauri dev` e o build
       # local seguem sem musl.
       #
-      # O manifesto `tyba-ptyd.sha256` é o formato do `sha256sum` (`<hex>  <nome>`,
-      # uma linha por alvo), calculado AQUI sobre os bytes que o bundler copia, e
-      # conferido de novo dentro do bundle pronto (passo de verificação abaixo).
-      # O app lê o hash esperado dele; nada é baixado no servidor.
+      # Cada artifact é baixado pelo nome EXATO, numa pasta só dele — nada de
+      # glob: outro job do mesmo run poderia subir um `tyba-ptyd-zz` com arquivo
+      # de mesmo nome. Os bytes são conferidos contra o hash que o `ptyd-musl`
+      # publicou como output, e só então o manifesto é escrito.
+      #
+      # Formato (lido pelo app; documentado no PR #508):
+      #   remote-server/tyba-ptyd-<versão>-<alvo>   (um por alvo)
+      #   remote-server/tyba-ptyd.sha256            (`<hex>  tyba-ptyd-<versão>-<alvo>`)
+      # A versão no nome é a trava contra manifesto de outra versão: o app só
+      # aceita a linha cujo nome traz a versão DELE.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: "!startsWith(matrix.os, 'windows')"
         with:
-          pattern: tyba-ptyd-*
-          path: src-tauri/remote-server
-          merge-multiple: true
+          name: tyba-ptyd-x86_64-unknown-linux-musl
+          path: ptyd-in/x86_64-unknown-linux-musl
 
-      - name: Manifesto sha256 do daemon remoto
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: "!startsWith(matrix.os, 'windows')"
-        working-directory: src-tauri/remote-server
+        with:
+          name: tyba-ptyd-aarch64-unknown-linux-musl
+          path: ptyd-in/aarch64-unknown-linux-musl
+
+      - name: Conferir o daemon remoto e escrever o manifesto
+        if: "!startsWith(matrix.os, 'windows')"
+        env:
+          SHA_X86_64: ${{ needs.ptyd-musl.outputs.sha_x86_64 }}
+          SHA_AARCH64: ${{ needs.ptyd-musl.outputs.sha_aarch64 }}
         run: |
           set -euo pipefail
-          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            [ -s "tyba-ptyd-$t" ] || { echo "::error::falta tyba-ptyd-$t"; exit 1; }
+          ver=$(jq -r .version src-tauri/tauri.conf.json)
+          out=src-tauri/remote-server
+          rm -rf "$out"
+          mkdir -p "$out"
+          : > "$out/tyba-ptyd.sha256"
+          for pair in "x86_64-unknown-linux-musl:$SHA_X86_64" "aarch64-unknown-linux-musl:$SHA_AARCH64"; do
+            t=${pair%%:*}; want=${pair#*:}
+            if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::hash do ptyd-musl para $t vazio ou malformado: '$want'"; exit 1
+            fi
+            in="ptyd-in/$t"
+            got_files=$(cd "$in" && find . -mindepth 1 | sort)
+            if [ "$got_files" != "./tyba-ptyd-$t" ]; then
+              echo "::error::artifact de $t traz outra coisa além de tyba-ptyd-$t: $got_files"; exit 1
+            fi
+            got=$(shasum -a 256 "$in/tyba-ptyd-$t" | cut -d' ' -f1)
+            if [ "$got" != "$want" ]; then
+              echo "::error::tyba-ptyd-$t baixado ($got) difere do que o ptyd-musl gerou ($want)"; exit 1
+            fi
+            name="tyba-ptyd-$ver-$t"
+            # O artifact zip perde o bit de execução. O app não executa estes
+            # arquivos (só lê os bytes para o SFTP, que define o modo no
+            # servidor); o 0755 é só para o arquivo no bundle não parecer dado.
+            install -m 0755 "$in/tyba-ptyd-$t" "$out/$name"
+            printf '%s  %s\n' "$want" "$name" >> "$out/tyba-ptyd.sha256"
           done
-          # O artifact zip perde o bit de execução. O app não executa estes
-          # arquivos (só lê os bytes para o SFTP, que define o modo no servidor);
-          # o 0755 é só para o arquivo no bundle não parecer dado.
-          chmod 0755 tyba-ptyd-*
-          shasum -a 256 tyba-ptyd-x86_64-unknown-linux-musl tyba-ptyd-aarch64-unknown-linux-musl \
-            > tyba-ptyd.sha256
-          cat tyba-ptyd.sha256
+          rm -rf ptyd-in
+          # Nada além dos dois binários e do manifesto entra no bundle.
+          extra=$(cd "$out" && find . -mindepth 1 | sort)
+          expected=$(printf './%s\n' tyba-ptyd.sha256 "tyba-ptyd-$ver-aarch64-unknown-linux-musl" "tyba-ptyd-$ver-x86_64-unknown-linux-musl" | sort)
+          if [ "$extra" != "$expected" ]; then
+            echo "::error::remote-server/ tem arquivo inesperado: $extra"; exit 1
+          fi
+          (cd "$out" && shasum -a 256 -c tyba-ptyd.sha256)
+          cat "$out/tyba-ptyd.sha256"
 
       # Signed build — tags only, because tags are the only path that publishes.
       # Without the certificate, Gatekeeper marks the app as "damaged" and nobody
@@ -326,22 +383,34 @@ jobs:
           args: --target ${{ matrix.target }}
 
       # O bundler do Tauri não gera tarball. Ele existe para quem não quer
-      # gerenciador de pacote nem AppImage — joga o binário em ~/.local/bin e pronto.
+      # gerenciador de pacote nem AppImage — extrai em ~/.local e pronto.
       # Mora dentro de bundle/ de propósito: é o diretório que o checksum, a
       # attestation e o upload varrem.
+      #
+      # O layout é `bin/tyba` + `lib/<productName>/remote-server/`: o
+      # `resource_dir` do Tauri no Linux é `<pasta do exe>/../lib/<productName>`
+      # (tauri-utils, platform.rs), então `tar -xzf … -C ~/.local` põe o daemon
+      # remoto onde o app procura. Sem isso o app cairia em /usr/lib/<productName>
+      # — o de um .deb, possivelmente de outra versão.
       - name: Tarball do binário (Linux)
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           set -euo pipefail
           rel=src-tauri/target/${{ matrix.target }}/release
           ver=$(jq -r .version src-tauri/tauri.conf.json)
+          product=$(jq -r .productName src-tauri/tauri.conf.json)
           if [ ! -x "$rel/tyba" ]; then
             echo "::error::binário não encontrado em $rel/tyba"
             exit 1
           fi
+          stage=$(mktemp -d)
+          mkdir -p "$stage/bin" "$stage/lib/$product"
+          install -m 0755 "$rel/tyba" "$stage/bin/tyba"
+          cp -R src-tauri/remote-server "$stage/lib/$product/remote-server"
+          (cd "$stage/lib/$product/remote-server" && shasum -a 256 -c tyba-ptyd.sha256)
           mkdir -p "$rel/bundle/tarball"
-          tar -czf "$rel/bundle/tarball/tyba-${ver}-linux-x86_64.tar.gz" -C "$rel" tyba
-          ls -la "$rel/bundle/tarball"
+          tar -czf "$rel/bundle/tarball/tyba-${ver}-linux-x86_64.tar.gz" -C "$stage" bin lib
+          tar -tzvf "$rel/bundle/tarball/tyba-${ver}-linux-x86_64.tar.gz"
 
       # Enforced on tags — which is the only path that publishes. A dry run
       # (workflow_dispatch) skips it on purpose: without the certificate the app is
@@ -554,7 +623,7 @@ jobs:
             if [ -n "$tgz" ]; then
               echo '```bash'
               echo "# Binário cru, sem gerenciador de pacote"
-              echo "tar -xzf $tgz && install -Dm755 tyba ~/.local/bin/tyba"
+              echo "mkdir -p ~/.local && tar -xzf $tgz -C ~/.local   # bin/tyba e lib/"
               echo '```'
             fi
             if printf '%s\n' "${files[@]}" | grep -q '\.dmg$'; then

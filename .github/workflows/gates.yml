@@ -151,6 +151,10 @@ jobs:
           set -euo pipefail
           bin=src-tauri/target/x86_64-unknown-linux-musl/release/tyba-ptyd
           file "$bin"
-          if readelf -lW "$bin" | grep -q INTERP || readelf -dW "$bin" | grep -q NEEDED; then
+          # Saída em variável antes do grep: `grep -q` num pipe com pipefail pode
+          # matar o readelf de SIGPIPE e o `if` ler falha onde havia achado.
+          headers=$(readelf -lW "$bin")
+          dynamic=$(readelf -dW "$bin")
+          if grep -q INTERP <<<"$headers" || grep -q NEEDED <<<"$dynamic"; then
             echo "::error::tyba-ptyd não saiu estático"; exit 1
           fi
