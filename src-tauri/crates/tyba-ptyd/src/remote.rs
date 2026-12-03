@@ -24,6 +24,11 @@ pub struct Ensured {
     pub v: u32,
     pub app: String,
     pub pid: u32,
+    /// Quando o `socket` é o do TYBA de mesa: o daemon do remoto desta
+    /// versão que TAMBÉM está vivo no lugar de sempre (conferido como o
+    /// outro). O "Remover do servidor" encerra os dois (gate do #512).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub also: Option<String>,
 }
 
 /// Por que o `hello` não deu certo.
@@ -162,13 +167,23 @@ pub fn ensure(
             v: PROTOCOL_VERSION,
             app: crate::VERSION.to_owned(),
             pid,
+            also: None,
         })
     };
     // O de mesa é só um atalho: qualquer coisa estranha nele é ignorada, e
     // o daemon do remoto sobe no lugar de sempre.
     if let Some(desktop) = desktop {
         if let Ok(Some(pid)) = live(desktop) {
-            return ensured(desktop, pid);
+            // O do remoto vivo ao lado vai junto, só se passar pela mesma
+            // conferência; nada sobe aqui.
+            let also = match live(socket) {
+                Ok(Some(_)) => socket.to_str().map(str::to_owned),
+                _ => None,
+            };
+            return Ok(Ensured {
+                also,
+                ..ensured(desktop, pid)?
+            });
         }
     }
     socket.to_str().ok_or("o caminho do socket não é UTF-8")?;
@@ -332,6 +347,7 @@ mod tests {
             v: 6,
             app: "2.0.0".into(),
             pid: 4242,
+            also: None,
         })
         .unwrap();
         assert_eq!(

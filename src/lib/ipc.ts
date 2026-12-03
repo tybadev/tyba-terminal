@@ -1436,7 +1436,7 @@ export interface RemoteSession {
 /** Espelho de `remote::hello_list::HelloList`. */
 export type RemoteHelloList =
   | { state: "not_ready"; located: RemoteLocated }
-  | { state: "listed"; v: number; app: string; sessions: RemoteSession[] };
+  | { state: "listed"; v: number; app: string; socket: string; via: "forward" | "bridge"; sessions: RemoteSession[] };
 /**
  * As sessões do daemon do TYBA no Host, só leitura. Erros: `ssh.*` (Host
  * desconhecido, host de senha sem sessão aberta) ou `remote.*`
@@ -1446,6 +1446,75 @@ export type RemoteHelloList =
  */
 export const remoteDaemonHelloList = (hostId: string) =>
   invoke<RemoteHelloList>("remote_daemon_hello_list", { hostId });
+
+/** Espelho de `remote::state` (tela do R1): consentimento e última conferência por Host. */
+export type RemoteConsent =
+  | { kind: "ask" }
+  | { kind: "version"; version: string }
+  | { kind: "always" }
+  | { kind: "never" };
+export type RemoteDaemon =
+  | {
+      state: "installed";
+      version: string;
+      path: string;
+      socket_dir: string | null;
+      /** `false`: socket na `/tmp`, o host não tem linger para o usuário. */
+      linger: boolean | null;
+      link: "forwarded" | "bridged" | null;
+      sessions: RemoteSession[] | null;
+    }
+  | { state: "missing" }
+  | {
+      state: "unsafe";
+      component: "home" | "tyba_dir" | "install_dir" | "binary";
+      reason: "symlink" | "not_directory" | "not_regular_file" | "not_owned" | "writable";
+    }
+  | { state: "unsupported"; os: string; arch: string }
+  | { state: "no_hash_tool" }
+  | { state: "failed"; detail: string };
+export interface RemoteHostDaemon {
+  consent: RemoteConsent;
+  quiet_installed: boolean;
+  checked: { at_ms: number; daemon: RemoteDaemon } | null;
+}
+/** Por id de Host; Host nunca conferido nem respondido não aparece. Vazio no Windows. */
+export const remoteDaemonStates = () =>
+  invoke<Record<string, RemoteHostDaemon>>("remote_daemon_states");
+/** "Conferir de novo". Erro `remote.busy` com outra ação em curso no Host. */
+export const remoteDaemonCheck = (hostId: string) =>
+  invoke<RemoteHostDaemon>("remote_daemon_check", { hostId });
+/** "Instalar" (`once`, só esta versão) ou "Sempre neste host" (`always`). */
+export const remoteDaemonInstall = (hostId: string, choice: "once" | "always") =>
+  invoke<RemoteHostDaemon>("remote_daemon_install", { hostId, choice });
+/** "Remover do servidor": encerra as sessões, apaga a pasta, volta a perguntar. */
+export const remoteDaemonRemove = (hostId: string) =>
+  invoke<RemoteHostDaemon>("remote_daemon_remove", { hostId });
+/** "Nunca neste host" (`never`) ou "Permitir" (`ask`). */
+export const remoteDaemonConsent = (hostId: string, consent: "ask" | "never") =>
+  invoke<RemoteHostDaemon>("remote_daemon_consent", { hostId, consent });
+/** "Não avisar de novo em <host>". */
+export const remoteDaemonQuiet = (hostId: string) =>
+  invoke<RemoteHostDaemon>("remote_daemon_quiet", { hostId });
+
+/** `remote-daemon://offer`: sessão integrada logou num host sem o daemon desta versão. */
+export interface RemoteDaemonOffer {
+  session_id: SessionId;
+  host_id: string;
+  target: RemoteTarget;
+}
+export const onRemoteDaemonOffer = (handler: (e: RemoteDaemonOffer) => void): Promise<UnlistenFn> =>
+  listen<RemoteDaemonOffer>("remote-daemon://offer", (e) => handler(e.payload));
+/** `remote-daemon://changed`; `installed_in`: a sessão onde o "Sempre" instalou sozinho. */
+export interface RemoteDaemonChanged {
+  host_id: string;
+  daemon: RemoteHostDaemon;
+  installed_in: SessionId | null;
+}
+export const onRemoteDaemonChanged = (
+  handler: (e: RemoteDaemonChanged) => void,
+): Promise<UnlistenFn> =>
+  listen<RemoteDaemonChanged>("remote-daemon://changed", (e) => handler(e.payload));
 
 /** `ssh-typed://detected`: um `ssh` digitado logou (espelho de `DetectedEvent`). */
 export interface TypedSshDetected {

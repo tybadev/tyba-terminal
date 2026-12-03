@@ -2428,6 +2428,175 @@ async fn remote_daemon_hello_list(host_id: String) -> Result<(), crate::error::A
         .with("detail", "o remoto só existe no TYBA de macOS e Linux"))
 }
 
+/// O alias do Host cadastrado, ou `ssh.host_not_found`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remote_host_alias(state: &AppState, host_id: &str) -> Result<String, crate::error::AppError> {
+    state
+        .store
+        .load_hosts()
+        .map_err(store_err)?
+        .into_iter()
+        .find(|h| h.id == host_id)
+        .map(|h| h.alias)
+        .ok_or_else(|| crate::error::AppError::new("ssh.host_not_found").with("id", host_id))
+}
+
+/// Roda uma ação do [`crate::remote::flow`] fora da thread do IPC.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn remote_daemon_blocking<T: Send + 'static>(
+    run: impl FnOnce() -> Result<T, crate::error::AppError> + Send + 'static,
+) -> Result<T, crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(run)
+        .await
+        .map_err(|e| {
+            crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+        })?
+}
+
+/// Configurações › Hosts SSH: o daemon de cada Host como a última
+/// conferência viu, sem conectar a nada (escolha 4 do quadro RemotoR1).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+fn remote_daemon_states(
+    state: State<'_, AppState>,
+) -> Result<crate::remote::state::States, crate::error::AppError> {
+    let hosts: std::collections::HashSet<String> = state
+        .store
+        .load_hosts()
+        .map_err(store_err)?
+        .into_iter()
+        .map(|h| h.id)
+        .collect();
+    let mut all = crate::remote::state::load(&state.store);
+    all.retain(|id, _| hosts.contains(id));
+    Ok(all)
+}
+
+/// "Conferir de novo".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_check(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || crate::remote::flow::check(&app, &store, &host_id, &alias)).await
+}
+
+/// "Instalar" / "Sempre neste host": o clique é o consentimento.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_install(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    choice: crate::remote::flow::Choice,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || {
+        crate::remote::flow::install(&app, &store, &host_id, &alias, choice)
+    })
+    .await
+}
+
+/// "Remover do servidor": encerra as sessões do daemon, apaga a pasta e
+/// zera o consentimento.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_remove(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    session_ids: Vec<uuid::Uuid>,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || {
+        crate::remote::flow::remove(&app, &store, &host_id, &alias, &session_ids)
+    })
+    .await
+}
+
+/// "Nunca neste host" / "Permitir".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+fn remote_daemon_consent(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    consent: crate::remote::flow::SetConsent,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    remote_host_alias(&state, &host_id)?;
+    crate::remote::flow::set_consent(&app, &state.store, &host_id, consent)
+}
+
+/// "Não avisar de novo em <host>".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+fn remote_daemon_quiet(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    remote_host_alias(&state, &host_id)?;
+    crate::remote::flow::quiet_installed(&app, &state.store, &host_id)
+}
+
+/// Windows: a parte do daemon não existe (escolha 10). A lista vem vazia e
+/// as ações recusam, para a superfície de IPC ser a mesma.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_states() -> std::collections::BTreeMap<String, ()> {
+    std::collections::BTreeMap::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn remote_daemon_unsupported() -> crate::error::AppError {
+    crate::error::AppError::new("remote.unsupported_platform")
+        .with("detail", "o remoto só existe no TYBA de macOS e Linux")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_check(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_install(host_id: String, choice: String) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, choice);
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_remove(
+    host_id: String,
+    session_ids: Vec<String>,
+) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, session_ids);
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_consent(host_id: String, consent: String) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, consent);
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_quiet(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(remote_daemon_unsupported())
+}
+
 /// Configurações › SSH › Integração: detectar, "Quando detectar" e os hosts
 /// negados. Ver [`crate::ssh::typed_prefs`].
 #[tauri::command]
@@ -2522,9 +2691,72 @@ fn update_host(
     // O canal em cache fala pelo Host de ANTES da edição: alias, autenticação e
     // a chave de integração podem ter mudado, e o shell detectado com eles.
     state.host_queries.forget_host(&host.id);
-    save_host(&state.store, home.as_deref(), host, confirmed, &|| {
-        notify_hosts_changed(&app)
-    })
+    edit_host(
+        &state.store,
+        home.as_deref(),
+        host,
+        confirmed,
+        &|| notify_hosts_changed(&app),
+        &|id| forget_remote_daemon(&app, &state.store, id),
+    )
+}
+
+/// O consentimento do daemon remoto do host some (`remote::flow::forget`).
+fn forget_remote_daemon(
+    app: &AppHandle,
+    store: &Store,
+    host_id: &str,
+) -> Result<(), crate::error::AppError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return crate::remote::flow::forget(app, store, host_id);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (app, store, host_id);
+        Ok(())
+    }
+}
+
+/// Editar um Host. O consentimento do daemon remoto era dado àquele
+/// servidor, não ao id: com o destino mudado (hostname, usuário, porta,
+/// proxy_jump), ele é esquecido ANTES de gravar, e uma escrita que falha
+/// no meio (banco ou `~/.ssh/config.d`) não deixa "Sempre" valendo para o
+/// destino novo.
+fn edit_host(
+    store: &Store,
+    home: Option<&std::path::Path>,
+    host: crate::ssh::Host,
+    confirmed: Option<bool>,
+    written: &dyn Fn(),
+    forget_daemon: &dyn Fn(&str) -> Result<(), crate::error::AppError>,
+) -> Result<crate::ssh::Host, crate::error::AppError> {
+    let before = store
+        .load_hosts()
+        .map_err(store_err)?
+        .into_iter()
+        .find(|h| h.id == host.id);
+    if before.is_some_and(|b| destination_changed(&b, &host)) {
+        forget_daemon(&host.id)?;
+    }
+    save_host(store, home, host, confirmed, written)
+}
+
+/// O mesmo servidor? hostname, usuário, porta e salto.
+fn destination_changed(old: &crate::ssh::Host, new: &crate::ssh::Host) -> bool {
+    old.hostname != new.hostname
+        || old.username != new.username
+        || old.port != new.port
+        || old.proxy_jump != new.proxy_jump
+}
+
+/// Apagar um Host: o consentimento do daemon some primeiro, para uma falha
+/// dele não deixar o host fora do banco mas ainda no `tyba.conf`.
+fn remove_host_and_daemon(
+    store: &Store,
+    id: &str,
+    forget_daemon: &dyn Fn(&str) -> Result<(), crate::error::AppError>,
+) -> Result<(), crate::error::AppError> {
+    forget_daemon(id)?;
+    store.remove_host(id).map_err(store_err)
 }
 
 fn save_new_host(
@@ -2732,7 +2964,9 @@ fn delete_host(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), crate::error::AppError> {
-    state.store.remove_host(&id).map_err(store_err)?;
+    remove_host_and_daemon(&state.store, &id, &|id| {
+        forget_remote_daemon(&app, &state.store, id)
+    })?;
     state.host_queries.forget_host(&id);
     notify_hosts_changed(&app);
     rematerialize_hosts(&state)?;
@@ -12508,6 +12742,12 @@ pub fn run() {
             list_hosts,
             ssh_typed_host,
             remote_daemon_hello_list,
+            remote_daemon_states,
+            remote_daemon_check,
+            remote_daemon_install,
+            remote_daemon_remove,
+            remote_daemon_consent,
+            remote_daemon_quiet,
             ssh_typed_prefs,
             ssh_typed_set,
             ssh_typed_deny,
@@ -13306,6 +13546,66 @@ mod tests {
         assert_eq!(err.code, "ssh.config_invalid");
         assert_eq!(store.load_hosts().unwrap()[0].port, None);
         assert_eq!(std::fs::read_to_string(&conf).unwrap(), before);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn forget_daemon_in(store: &Store) -> impl Fn(&str) -> Result<(), crate::error::AppError> + '_ {
+        move |id| crate::remote::flow::forget_with(store, &|_, _, _| {}, id)
+    }
+
+    /// Re-gate do #512 (1): destino mudado esquece o consentimento antes de
+    /// gravar, mesmo quando a gravação falha; outra edição não esquece.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn editar_destino_do_host_esquece_o_daemon_antes_de_gravar() {
+        use crate::remote::state::{self, Consent};
+        let store = Store::open_in_memory().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = save_new_host(&store, Some(home.path()), host_form("d"), None, &|| {}).unwrap();
+        let forget = forget_daemon_in(&store);
+        let always = || state::update(&store, &host.id, |h| h.consent = Consent::Always).unwrap();
+        let kept = || state::load(&store).contains_key(&host.id);
+
+        always();
+        let mut notes = host.clone();
+        notes.notes = Some("só nota".into());
+        edit_host(&store, Some(home.path()), notes, None, &|| {}, &forget).unwrap();
+        assert!(kept(), "nota não muda o servidor");
+
+        // Destino novo com porta inválida: a gravação falha, e "Sempre" já
+        // não vale.
+        let mut moved = host.clone();
+        moved.hostname = "outro.exemplo".into();
+        moved.port = Some(0);
+        let err = edit_host(&store, Some(home.path()), moved, None, &|| {}, &forget).unwrap_err();
+        assert_eq!(err.code, "ssh.config_invalid");
+        assert!(!kept());
+
+        always();
+        let mut user = host.clone();
+        user.username = Some("outro".into());
+        edit_host(&store, Some(home.path()), user, None, &|| {}, &forget).unwrap();
+        assert!(!kept());
+    }
+
+    /// Re-gate do #512 (3): apagar esquece o daemon antes de tirar o host
+    /// do banco; se esquecer falha, o host fica.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn apagar_host_esquece_o_daemon_antes() {
+        use crate::remote::state::{self, Consent};
+        let store = Store::open_in_memory().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = save_new_host(&store, Some(home.path()), host_form("x"), None, &|| {}).unwrap();
+        state::update(&store, &host.id, |h| h.consent = Consent::Always).unwrap();
+
+        let failing = |_: &str| Err(crate::error::AppError::new("remote.state_failed"));
+        assert!(remove_host_and_daemon(&store, &host.id, &failing).is_err());
+        assert_eq!(store.load_hosts().unwrap().len(), 1, "o host fica");
+
+        remove_host_and_daemon(&store, &host.id, &forget_daemon_in(&store)).unwrap();
+        assert!(store.load_hosts().unwrap().is_empty());
+        assert!(!state::load(&store).contains_key(&host.id));
     }
 
     #[test]

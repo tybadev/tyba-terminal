@@ -3,7 +3,8 @@
 //! - `tyba-ptyd _daemon [--socket <caminho>]` — o mesmo daemon do
 //!   `tyba _daemon` do app.
 //! - `tyba-ptyd _remote ensure [--socket <caminho>]` — acha ou sobe o daemon
-//!   e imprime `{"socket", "v", "app", "pid"}` numa linha.
+//!   e imprime `{"socket", "v", "app", "pid"}` numa linha (mais `"also"`
+//!   quando o daemon do remoto está vivo ao lado do de mesa).
 //! - `tyba-ptyd _remote bridge --socket <caminho>` — repassa stdin/stdout
 //!   para o socket do daemon (plano B do servidor sem StreamLocal); o
 //!   `--socket` é obrigatório.

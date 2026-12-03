@@ -60,12 +60,19 @@ pub enum HelloList {
     Listed {
         v: u32,
         app: String,
+        /// O caminho do socket no host, como o `ensure` disse (conferido por
+        /// `validate_remote_socket`): onde o daemon mora e se o host tem
+        /// linger ([`super::state::without_linger`]).
+        socket: String,
+        /// Pelo socket encaminhado ou pela ponte por stdio.
+        via: Via,
         sessions: Vec<RemoteSession>,
     },
 }
 
-/// Uma sessão do daemon remoto, sem `pid` nem `meta`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Uma sessão do daemon remoto, sem `pid` nem `meta`. `Deserialize`: a
+/// última conferência fica guardada ([`super::state`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSession {
     pub id: Uuid,
     pub cols: u16,
@@ -160,6 +167,9 @@ struct Ensured {
     app: String,
     #[serde(rename = "pid")]
     _pid: u32,
+    /// O daemon do remoto vivo ao lado do de mesa (Linux sem linger).
+    #[serde(default)]
+    also: Option<String>,
 }
 
 fn bad_ensure(detail: impl Into<String>) -> HelloListError {
@@ -185,8 +195,9 @@ fn parse_ensure(raw: &[u8]) -> Result<Ensured, HelloListError> {
         .ok_or_else(|| bad_ensure("a saída não é uma linha só"))?;
     let ensured: Ensured =
         serde_json::from_str(line).map_err(|e| bad_ensure(format!("JSON do ensure: {e}")))?;
-    stream_forward::validate_remote_socket(&ensured.socket)
-        .map_err(|e| bad_ensure(e.to_string()))?;
+    for socket in std::iter::once(&ensured.socket).chain(&ensured.also) {
+        stream_forward::validate_remote_socket(socket).map_err(|e| bad_ensure(e.to_string()))?;
+    }
     if !safe_app_version(&ensured.app) {
         return Err(bad_ensure("versão do app fora do formato"));
     }
@@ -292,16 +303,31 @@ impl Deadlined<'_> {
     }
 }
 
+/// No macOS, `setsockopt` num socket cujo outro lado já fechou dá `EINVAL`
+/// (o encaminhamento recusado fecha logo depois do `connect`): é EOF, não
+/// erro do daemon, senão a troca para a ponte não acontece.
+fn closed_as_eof(e: std::io::Error) -> std::io::Error {
+    if e.raw_os_error() == Some(libc::EINVAL) {
+        std::io::Error::new(std::io::ErrorKind::ConnectionReset, e)
+    } else {
+        e
+    }
+}
+
 impl Read for Deadlined<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.left()?))?;
+        self.stream
+            .set_read_timeout(Some(self.left()?))
+            .map_err(closed_as_eof)?;
         (&mut &*self.stream).read(buf)
     }
 }
 
 impl Write for Deadlined<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.left()?))?;
+        self.stream
+            .set_write_timeout(Some(self.left()?))
+            .map_err(closed_as_eof)?;
         (&mut &*self.stream).write(buf)
     }
 
@@ -325,12 +351,17 @@ fn connect(socket: &Path) -> Result<UnixStream, Talk> {
     Ok(stream)
 }
 
-/// `hello` na versão que o `ensure` disse (o `hello` e o `list` não mudam
-/// de forma incompatível entre versões) e `list`, tudo dentro de `limit`.
-/// Nada mais vai ao daemon. `stream` é o socket encaminhado ou a ponta da
-/// ponte por stdio.
-fn hello_and_list(stream: &UnixStream, v: u32, limit: Duration) -> Result<Vec<PtyInfo>, Talk> {
-    let until = Instant::now() + limit;
+/// Um daemon com `hello` feito, dentro do prazo da conversa.
+struct Talking<'a> {
+    out: Deadlined<'a>,
+    input: std::io::BufReader<Deadlined<'a>>,
+}
+
+/// `hello` na versão que o `ensure` disse (o `hello`, o `list` e o `kill`
+/// não mudam de forma incompatível entre versões), tudo dentro de `until`.
+/// `stream` é o socket encaminhado (conferido por [`connect`]) ou a ponta
+/// da ponte por stdio.
+fn hello(stream: &UnixStream, v: u32, until: Instant) -> Result<Talking<'_>, Talk> {
     let failed = |e: std::io::Error| Talk::Failed(e.to_string());
     let mut out = Deadlined { stream, until };
     let mut input = std::io::BufReader::new(Deadlined { stream, until });
@@ -338,74 +369,157 @@ fn hello_and_list(stream: &UnixStream, v: u32, limit: Duration) -> Result<Vec<Pt
     let eof_or = |e: std::io::Error| if is_eof(&e) { Talk::Eof } else { failed(e) };
     write_frame(&mut out, &Frame::new(Request::Hello { v })).map_err(eof_or)?;
     match read_frame::<Reply>(&mut input).map_err(eof_or)? {
-        None => return Err(Talk::Eof),
+        None => Err(Talk::Eof),
         Some(Frame {
             header: Reply::HelloOk { v: got, .. },
             ..
-        }) if got == v => {}
-        Some(Frame {
-            header: Reply::Error { message, .. },
-            ..
-        }) => return Err(Talk::Failed(message)),
-        Some(_) => return Err(Talk::Failed("resposta inesperada ao hello".into())),
-    }
-
-    const SEQ: u64 = 1;
-    write_frame(&mut out, &Frame::new(Request::List { seq: SEQ })).map_err(failed)?;
-    match read_frame::<Reply>(&mut input).map_err(failed)? {
-        Some(Frame {
-            header: Reply::Ptys { seq: SEQ, ptys },
-            ..
-        }) => Ok(ptys),
+        }) if got == v => Ok(Talking { out, input }),
         Some(Frame {
             header: Reply::Error { message, .. },
             ..
         }) => Err(Talk::Failed(message)),
-        None => Err(Talk::Failed("o daemon fechou a conexão no list".into())),
-        Some(_) => Err(Talk::Failed("resposta inesperada ao list".into())),
+        Some(_) => Err(Talk::Failed("resposta inesperada ao hello".into())),
     }
 }
 
-pub(crate) fn hello_list_with(
-    env: &Env<'_>,
-    alias: &str,
-    expected: &dyn Fn(Target) -> Option<[u8; 32]>,
-) -> Result<HelloList, HelloListError> {
-    let located = locate::locate_with(env.make, alias, env.version, expected, env.deadline)
-        .map_err(HelloListError::Locate)?;
-    let path = match &located {
-        Located::Ready { path, .. } => path.clone(),
-        _ => {
-            return Ok(HelloList::NotReady {
-                located: for_webview(located),
-            })
+impl Talking<'_> {
+    fn list(&mut self, seq: u64) -> Result<Vec<PtyInfo>, Talk> {
+        let failed = |e: std::io::Error| Talk::Failed(e.to_string());
+        write_frame(&mut self.out, &Frame::new(Request::List { seq })).map_err(failed)?;
+        match read_frame::<Reply>(&mut self.input).map_err(failed)? {
+            Some(Frame {
+                header: Reply::Ptys { seq: got, ptys },
+                ..
+            }) if got == seq => Ok(ptys),
+            Some(Frame {
+                header: Reply::Error { message, .. },
+                ..
+            }) => Err(Talk::Failed(message)),
+            None => Err(Talk::Failed("o daemon fechou a conexão no list".into())),
+            Some(_) => Err(Talk::Failed("resposta inesperada ao list".into())),
         }
-    };
-    let mut retried = false;
-    loop {
-        let ensured = ensure(env, alias, &path)?;
-        let forwarded = Forwarded::open(env, alias, &ensured.socket)?;
-        let talk = connect(forwarded.local())
-            .and_then(|stream| hello_and_list(&stream, ensured.v, env.talk_deadline));
-        match talk {
-            Ok(ptys) => return Ok(listed(ensured, ptys)),
-            // O daemon pode ter saído por ociosidade logo depois do
-            // `ensure`: mais uma volta, com o encaminhamento refeito.
-            Err(Talk::Eof) if !retried => retried = true,
-            Err(Talk::Eof) => {
-                drop(forwarded);
-                return via_bridge(env, alias, &path, ensured);
-            }
-            Err(Talk::Failed(e)) => return Err(HelloListError::Daemon(e)),
+    }
+
+    /// `kill` de uma sessão pelo id que o próprio daemon listou: o grupo de
+    /// processos morre **lá**, pelo daemon. Nada local usa pid remoto.
+    fn kill(&mut self, seq: u64, id: Uuid) -> Result<(), Talk> {
+        let failed = |e: std::io::Error| Talk::Failed(e.to_string());
+        write_frame(&mut self.out, &Frame::new(Request::Kill { seq, id })).map_err(failed)?;
+        match read_frame::<Reply>(&mut self.input).map_err(failed)? {
+            Some(Frame {
+                header: Reply::Error { message, .. },
+                ..
+            }) => Err(Talk::Failed(message)),
+            Some(_) => Ok(()),
+            None => Err(Talk::Failed("o daemon fechou a conexão no kill".into())),
         }
     }
 }
 
-fn listed(ensured: Ensured, ptys: Vec<PtyInfo>) -> HelloList {
-    HelloList::Listed {
+/// `hello` e `list` em cada daemon, tudo dentro de `limit`. Nada mais vai
+/// ao daemon.
+fn hello_and_list(streams: &[&UnixStream], v: u32, limit: Duration) -> Result<Vec<PtyInfo>, Talk> {
+    let until = Instant::now() + limit;
+    let mut all = Vec::new();
+    for stream in streams {
+        all.extend(hello(stream, v, until)?.list(1)?);
+    }
+    Ok(all)
+}
+
+/// O que o "Remover do servidor" fez com as sessões.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Killed {
+    /// As vivas eram as confirmadas: todas (de todos os daemons) encerradas.
+    Done(usize),
+    /// As vivas agora não são as que a confirmação mostrou: nada foi
+    /// encerrado. A lista nova vai para a tela confirmar de novo.
+    Changed(Vec<RemoteSession>),
+}
+
+/// Os ids vivos, sem ordem nem repetição.
+fn alive_ids(ptys: &[PtyInfo]) -> std::collections::BTreeSet<Uuid> {
+    ptys.iter()
+        .filter(|p| p.exited.is_none())
+        .map(|p| p.id)
+        .collect()
+}
+
+/// `hello` e `list` em todos os daemons; com as vivas iguais às
+/// `confirmed`, `kill` de cada sessão listada. As sessões param lá, e o
+/// daemon sem sessão sai sozinho por ociosidade. Nenhum `kill` sai antes
+/// de todos os `list`: um EOF (que refaz a volta) nunca pega um kill feito.
+fn hello_and_kill_confirmed(
+    streams: &[&UnixStream],
+    v: u32,
+    limit: Duration,
+    confirmed: &std::collections::BTreeSet<Uuid>,
+) -> Result<Killed, Talk> {
+    let until = Instant::now() + limit;
+    let mut talks = Vec::new();
+    let mut listed = Vec::new();
+    for stream in streams {
+        let mut talking = hello(stream, v, until)?;
+        let ptys = talking.list(1)?;
+        listed.extend(ptys.iter().cloned());
+        talks.push((talking, ptys));
+    }
+    if &alive_ids(&listed) != confirmed {
+        return Ok(Killed::Changed(
+            listed.into_iter().map(RemoteSession::from).collect(),
+        ));
+    }
+    for (talking, ptys) in &mut talks {
+        for (n, pty) in ptys.iter().enumerate() {
+            talking.kill(2 + n as u64, pty.id)?;
+        }
+    }
+    Ok(Killed::Done(listed.len()))
+}
+
+/// Por onde a conversa com o daemon passou.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Via {
+    /// O socket encaminhado pelo master (`-O forward`).
+    Forward,
+    /// A ponte por stdio (servidor com `AllowStreamLocalForwarding no`).
+    Bridge,
+}
+
+/// Até onde se chegou no daemon do host.
+#[derive(Debug)]
+pub enum Reached<T> {
+    /// O `locate` não deu `Ready`: nada foi executado no host.
+    NotReady(Located),
+    Talked {
+        v: u32,
+        app: String,
+        /// O socket que o `ensure` disse (o do TYBA de mesa, se ele serve).
+        socket: String,
+        via: Via,
+        out: T,
+    },
+}
+
+/// A conversa com os daemons: um stream por daemon, versão, prazo.
+type TalkFn<'a, T> = dyn Fn(&[&UnixStream], u32, Duration) -> Result<T, Talk> + 'a;
+
+/// Os sockets dos daemons desta versão que o `ensure` disse: o dele e o
+/// `also`, quando há.
+fn sockets(ensured: &Ensured) -> Vec<&str> {
+    std::iter::once(ensured.socket.as_str())
+        .chain(ensured.also.as_deref())
+        .collect()
+}
+
+fn talked<T>(ensured: Ensured, via: Via, out: T) -> Reached<T> {
+    Reached::Talked {
         v: ensured.v,
         app: ensured.app,
-        sessions: ptys.into_iter().map(RemoteSession::from).collect(),
+        socket: ensured.socket,
+        via,
+        out,
     }
 }
 
@@ -416,41 +530,131 @@ fn ensure(env: &Env<'_>, alias: &str, path: &str) -> Result<Ensured, HelloListEr
     parse_ensure(&raw)
 }
 
-/// Plano B: o servidor recusou o encaminhamento duas vezes. A mesma conversa
-/// (com o mesmo prazo) pela ponte por stdio; a ponte sai com o grupo no
-/// `Drop`. O `ensure` não estica a vida do daemon (gate do #511): ele pode
-/// sair por ociosidade logo antes da ponte conectar, e a ponte fecha antes
-/// do `hello`. Então, no primeiro EOF, mais um `ensure` e mais uma ponte;
-/// só o segundo EOF é [`HelloListError::StreamLocalRefused`].
-fn via_bridge(
+/// `locate` → `ensure` → forward de cada daemon desta versão (o que o
+/// `ensure` disse e o `also`) → `talk`. O primeiro EOF refaz o `ensure` e
+/// o forward; o segundo troca para a ponte ([`via_bridge`]).
+fn with_daemon<T>(
     env: &Env<'_>,
     alias: &str,
-    path: &str,
-    mut ensured: Ensured,
-) -> Result<HelloList, HelloListError> {
+    expected: &dyn Fn(Target) -> Option<[u8; 32]>,
+    talk: &TalkFn<'_, T>,
+) -> Result<Reached<T>, HelloListError> {
+    let located = locate::locate_with(env.make, alias, env.version, expected, env.deadline)
+        .map_err(HelloListError::Locate)?;
+    let path = match &located {
+        Located::Ready { path, .. } => path.clone(),
+        _ => return Ok(Reached::NotReady(for_webview(located))),
+    };
     let mut retried = false;
     loop {
-        let bridge =
-            super::bridge::Bridge::open(env.make, alias, path, &ensured.socket).map_err(|e| {
-                HelloListError::StreamLocalRefused {
-                    bridge: e.to_string(),
-                }
-            })?;
-        match hello_and_list(bridge.stream(), ensured.v, env.talk_deadline) {
-            Ok(ptys) => return Ok(listed(ensured, ptys)),
-            Err(Talk::Eof) if !retried => {
-                retried = true;
-                drop(bridge);
-                ensured = ensure(env, alias, path)?;
-            }
+        let ensured = ensure(env, alias, &path)?;
+        let forwarded = sockets(&ensured)
+            .into_iter()
+            .map(|socket| Forwarded::open(env, alias, socket))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = forwarded
+            .iter()
+            .map(|f| connect(f.local()))
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|streams| {
+                let refs: Vec<&UnixStream> = streams.iter().collect();
+                talk(&refs, ensured.v, env.talk_deadline)
+            });
+        match result {
+            Ok(out) => return Ok(talked(ensured, Via::Forward, out)),
+            // O daemon pode ter saído por ociosidade logo depois do
+            // `ensure`: mais uma volta, com o encaminhamento refeito.
+            Err(Talk::Eof) if !retried => retried = true,
             Err(Talk::Eof) => {
-                return Err(HelloListError::StreamLocalRefused {
-                    bridge: bridge.finish(),
-                })
+                drop(forwarded);
+                return via_bridge(env, alias, &path, ensured, talk);
             }
             Err(Talk::Failed(e)) => return Err(HelloListError::Daemon(e)),
         }
     }
+}
+
+/// Plano B: o servidor recusou o encaminhamento duas vezes. A mesma conversa
+/// (com o mesmo prazo) por uma ponte por stdio para cada daemon (o do
+/// `ensure` e o `also`); lá, o `tyba-ptyd _remote bridge` só repassa com a
+/// pasta privada, a entrada um socket e o peer do mesmo usuário. As pontes
+/// saem com o grupo no `Drop`. O `ensure` não estica a vida do daemon (gate
+/// do #511): ele pode sair por ociosidade logo antes da ponte conectar, e a
+/// ponte fecha antes do `hello`. Então, no primeiro EOF, mais um `ensure` e
+/// mais pontes; só o segundo EOF é [`HelloListError::StreamLocalRefused`].
+fn via_bridge<T>(
+    env: &Env<'_>,
+    alias: &str,
+    path: &str,
+    mut ensured: Ensured,
+    talk: &TalkFn<'_, T>,
+) -> Result<Reached<T>, HelloListError> {
+    let mut retried = false;
+    loop {
+        let bridges = sockets(&ensured)
+            .into_iter()
+            .map(|socket| super::bridge::Bridge::open(env.make, alias, path, socket))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| HelloListError::StreamLocalRefused {
+                bridge: e.to_string(),
+            })?;
+        let streams: Vec<&UnixStream> = bridges.iter().map(|b| b.stream()).collect();
+        match talk(&streams, ensured.v, env.talk_deadline) {
+            Ok(out) => return Ok(talked(ensured, Via::Bridge, out)),
+            Err(Talk::Eof) if !retried => {
+                retried = true;
+                drop(bridges);
+                ensured = ensure(env, alias, path)?;
+            }
+            Err(Talk::Eof) => {
+                let bridge = bridges
+                    .into_iter()
+                    .map(super::bridge::Bridge::finish)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(HelloListError::StreamLocalRefused { bridge });
+            }
+            Err(Talk::Failed(e)) => return Err(HelloListError::Daemon(e)),
+        }
+    }
+}
+
+pub(crate) fn hello_list_with(
+    env: &Env<'_>,
+    alias: &str,
+    expected: &dyn Fn(Target) -> Option<[u8; 32]>,
+) -> Result<HelloList, HelloListError> {
+    Ok(match with_daemon(env, alias, expected, &hello_and_list)? {
+        Reached::NotReady(located) => HelloList::NotReady { located },
+        Reached::Talked {
+            v,
+            app,
+            socket,
+            via,
+            out,
+        } => HelloList::Listed {
+            v,
+            app,
+            socket,
+            via,
+            sessions: out.into_iter().map(RemoteSession::from).collect(),
+        },
+    })
+}
+
+/// Encerra as sessões de todos os daemons desta versão do host, pelo
+/// protocolo, só se as vivas forem exatamente as `confirmed`.
+pub(crate) fn kill_all_with(
+    env: &Env<'_>,
+    alias: &str,
+    expected: &dyn Fn(Target) -> Option<[u8; 32]>,
+    confirmed: &[Uuid],
+) -> Result<Reached<Killed>, HelloListError> {
+    let confirmed: std::collections::BTreeSet<Uuid> = confirmed.iter().copied().collect();
+    with_daemon(env, alias, expected, &|sockets, v, limit| {
+        hello_and_kill_confirmed(sockets, v, limit, &confirmed)
+    })
 }
 
 /// O daemon do TYBA no host `alias`: acha (sem instalar), garante que está
@@ -460,20 +664,33 @@ pub fn hello_list(
     alias: &str,
     expected: &dyn Fn(Target) -> Option<[u8; 32]>,
 ) -> Result<HelloList, HelloListError> {
+    with_real_env(alias, |env| hello_list_with(env, alias, expected))
+}
+
+/// As sessões do daemon do host param ("Remover do servidor"). Ver
+/// [`kill_all_with`].
+pub fn kill_all(
+    alias: &str,
+    expected: &dyn Fn(Target) -> Option<[u8; 32]>,
+    confirmed: &[Uuid],
+) -> Result<Reached<Killed>, HelloListError> {
+    with_real_env(alias, |env| kill_all_with(env, alias, expected, confirmed))
+}
+
+fn with_real_env<T>(
+    alias: &str,
+    run: impl FnOnce(&Env<'_>) -> Result<T, HelloListError>,
+) -> Result<T, HelloListError> {
     crate::ssh::command::require_session_if_password(alias)
         .map_err(|e| HelloListError::Locate(LocateError::Session(e)))?;
     let dir = stream_forward::daemon_dir().map_err(HelloListError::Forward)?;
-    hello_list_with(
-        &Env {
-            make: &crate::ssh::command::std_command,
-            forward_dir: &dir,
-            version: tyba_ptyd::VERSION,
-            deadline: locate::DEADLINE,
-            talk_deadline: TALK_DEADLINE,
-        },
-        alias,
-        expected,
-    )
+    run(&Env {
+        make: &crate::ssh::command::std_command,
+        forward_dir: &dir,
+        version: tyba_ptyd::VERSION,
+        deadline: locate::DEADLINE,
+        talk_deadline: TALK_DEADLINE,
+    })
 }
 
 #[cfg(test)]
@@ -670,10 +887,10 @@ while True:
                        if [ \"$2\" = forward ]; then\n\
                          python3 \"$S/relay.py\" \"$l\" \"$r\" \"$(cat \"$S/mode\")\" \"$S/eof-flag\" \
                            </dev/null >/dev/null 2>&1 &\n\
-                         echo $! > \"$S/relay.pid\"\n\
+                         echo $! > \"$S/relay-${{l##*/}}.pid\"\n\
                          i=0; while [ ! -S \"$l\" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n\
-                       elif [ -f \"$S/relay.pid\" ]; then\n\
-                         kill \"$(cat \"$S/relay.pid\")\" 2>/dev/null; rm -f \"$S/relay.pid\"\n\
+                       elif [ -f \"$S/relay-${{l##*/}}.pid\" ]; then\n\
+                         kill \"$(cat \"$S/relay-${{l##*/}}.pid\")\" 2>/dev/null; rm -f \"$S/relay-${{l##*/}}.pid\"\n\
                        fi\n\
                        exit 0\n\
                      fi\n\
@@ -752,6 +969,15 @@ while True:
             ));
         }
 
+        /// O `ensure` que achou o de mesa e o do remoto vivo ao lado.
+        fn ensure_says_both(&self, socket: &Path, also: &Path, app: &str) {
+            self.ensure_out(&format!(
+                "{{\"socket\":\"{}\",\"v\":{PROTOCOL_VERSION},\"app\":\"{app}\",\"pid\":4242,\"also\":\"{}\"}}\n",
+                socket.display(),
+                also.display()
+            ));
+        }
+
         fn run(&self) -> Result<HelloList, HelloListError> {
             let ssh = self.ssh.clone();
             let sha = self.binary_sha;
@@ -765,6 +991,23 @@ while True:
                 },
                 "host-de-teste",
                 &move |_| Some(sha),
+            )
+        }
+
+        fn run_kill_all(&self, confirmed: &[Uuid]) -> Result<Reached<Killed>, HelloListError> {
+            let ssh = self.ssh.clone();
+            let sha = self.binary_sha;
+            kill_all_with(
+                &Env {
+                    make: &move || Command::new(&ssh),
+                    forward_dir: self.forward_dir.path(),
+                    version: "9.9.9",
+                    deadline: Duration::from_secs(20),
+                    talk_deadline: self.talk_deadline,
+                },
+                "host-de-teste",
+                &move |_| Some(sha),
+                confirmed,
             )
         }
 
@@ -803,7 +1046,12 @@ while True:
                 argv.last().is_some_and(|l| l.starts_with("-O cancel")),
                 "o último passo é o cancel: {argv:?}"
             );
-            assert!(!self.state.path().join("relay.pid").exists());
+            let relays: Vec<_> = std::fs::read_dir(self.state.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("relay-"))
+                .collect();
+            assert!(relays.is_empty(), "relay de pé: {relays:?}");
             let left: Vec<_> = std::fs::read_dir(self.forward_dir.path())
                 .unwrap()
                 .map(|e| e.unwrap().file_name())
@@ -825,9 +1073,17 @@ while True:
         let got = got.unwrap();
 
         match &got {
-            HelloList::Listed { v, app, sessions } => {
+            HelloList::Listed {
+                v,
+                app,
+                socket,
+                via,
+                sessions,
+            } => {
                 assert_eq!(*v, PROTOCOL_VERSION);
                 assert_eq!(app, "9.9.9");
+                assert_eq!(socket, &daemon.socket().display().to_string());
+                assert_eq!(*via, Via::Forward);
                 assert_eq!(sessions.len(), 1);
                 assert_eq!(sessions[0].id, id);
                 assert!(sessions[0].alive);
@@ -857,6 +1113,204 @@ while True:
         host.assert_forward_undone();
     }
 
+    #[test]
+    fn kill_all_encerra_as_sessoes_pelo_protocolo_e_desfaz_o_forward() {
+        let daemon = Daemon::start();
+        let a = daemon.spawn_with_token("token-sintetico-a");
+        let b = daemon.spawn_with_token("token-sintetico-b");
+        let host = FakeHost::new("relay");
+        host.ensure_says(&daemon.socket(), "9.9.9");
+
+        match host.run_kill_all(&[b, a]).unwrap() {
+            Reached::Talked { out, .. } => assert_eq!(out, Killed::Done(2)),
+            other => panic!("{other:?}"),
+        }
+        host.assert_forward_undone();
+
+        // O daemon esqueceu as duas: a lista seguinte vem vazia.
+        match host.run().unwrap() {
+            HelloList::Listed { sessions, .. } => assert!(sessions.is_empty(), "{sessions:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Gate do #512 (1): a confirmação contou outras sessões que as vivas
+    /// agora: nada é encerrado, e a lista nova volta.
+    #[test]
+    fn kill_all_com_sessoes_diferentes_das_confirmadas_nao_encerra_nada() {
+        let daemon = Daemon::start();
+        let a = daemon.spawn_with_token("token-sintetico-a");
+        let b = daemon.spawn_with_token("token-sintetico-b");
+        let host = FakeHost::new("relay");
+        host.ensure_says(&daemon.socket(), "9.9.9");
+
+        match host.run_kill_all(&[a]).unwrap() {
+            Reached::Talked {
+                out: Killed::Changed(now),
+                ..
+            } => {
+                let mut ids: Vec<_> = now.iter().map(|s| s.id).collect();
+                ids.sort();
+                let mut want = vec![a, b];
+                want.sort();
+                assert_eq!(ids, want);
+            }
+            other => panic!("{other:?}"),
+        }
+        match host.run().unwrap() {
+            HelloList::Listed { sessions, .. } => assert_eq!(sessions.len(), 2, "nada morreu"),
+            other => panic!("{other:?}"),
+        }
+        host.assert_forward_undone();
+    }
+
+    /// Gate do #512 (2): Linux sem linger com TYBA de mesa vivo. O `ensure`
+    /// diz o de mesa e o do remoto (`also`); listar e remover alcançam os
+    /// dois daemons de verdade.
+    #[test]
+    fn kill_all_alcanca_o_daemon_de_mesa_e_o_do_remoto() {
+        let desktop = Daemon::start();
+        let remote = Daemon::start();
+        let a = desktop.spawn_with_token("token-sintetico-a");
+        let b = remote.spawn_with_token("token-sintetico-b");
+        let host = FakeHost::new("relay");
+        host.ensure_says_both(&desktop.socket(), &remote.socket(), "9.9.9");
+
+        match host.run().unwrap() {
+            HelloList::Listed {
+                sessions, socket, ..
+            } => {
+                assert_eq!(socket, desktop.socket().display().to_string());
+                assert_eq!(sessions.len(), 2, "{sessions:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Só a de mesa confirmada: a do remoto vivo muda a conta.
+        assert!(matches!(
+            host.run_kill_all(&[a]).unwrap(),
+            Reached::Talked {
+                out: Killed::Changed(_),
+                ..
+            }
+        ));
+        match host.run_kill_all(&[a, b]).unwrap() {
+            Reached::Talked { out, .. } => assert_eq!(out, Killed::Done(2)),
+            other => panic!("{other:?}"),
+        }
+        host.assert_forward_undone();
+        match host.run().unwrap() {
+            HelloList::Listed { sessions, .. } => assert!(sessions.is_empty(), "{sessions:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ensure_com_also_fora_do_formato_e_recusado() {
+        let err = parse_ensure(
+            br#"{"socket":"/tmp/tyba-channel-1000/daemon-v6-9.9.9.sock","v":6,"app":"9.9.9","pid":1,"also":"relativo.sock"}
+"#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HelloListError::Ensure(_)), "{err:?}");
+    }
+
+    #[test]
+    fn kill_all_sem_binario_conferido_nao_executa_nada() {
+        let host = FakeHost::new("relay").without_binary();
+        match host.run_kill_all(&[]).unwrap() {
+            Reached::NotReady(Located::Missing { .. }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(host.ensures(), 0);
+        assert_eq!(host.forwards(), 0);
+    }
+
+    #[test]
+    fn einval_do_socket_fechado_e_eof() {
+        let einval = std::io::Error::from_raw_os_error(libc::EINVAL);
+        assert!(is_eof(&closed_as_eof(einval)));
+        let other = std::io::Error::from_raw_os_error(libc::EACCES);
+        assert!(!is_eof(&closed_as_eof(other)));
+    }
+
+    /// Encaixe com o #511: servidor sem StreamLocal e os dois daemons desta
+    /// versão (o de mesa e o `also`). Listar e remover vão pela ponte, uma
+    /// para cada socket, com os ids confirmados valendo do mesmo jeito.
+    #[test]
+    fn kill_all_pela_ponte_alcanca_os_dois_daemons() {
+        let desktop = Daemon::start();
+        let remote = Daemon::start();
+        let a = desktop.spawn_with_token("token-sintetico-a");
+        let b = remote.spawn_with_token("token-sintetico-b");
+        let host = FakeHost::new("eof");
+        host.ensure_says_both(&desktop.socket(), &remote.socket(), "9.9.9");
+
+        match host.run().unwrap() {
+            HelloList::Listed { via, sessions, .. } => {
+                assert_eq!(via, Via::Bridge);
+                assert_eq!(sessions.len(), 2, "{sessions:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut sockets = host.lines("bridge-argv");
+        sockets.sort();
+        let mut want = vec![
+            format!("_remote bridge --socket {}", desktop.socket().display()),
+            format!("_remote bridge --socket {}", remote.socket().display()),
+        ];
+        want.sort();
+        assert_eq!(sockets, want, "uma ponte por daemon");
+
+        // Só a de mesa confirmada: a do remoto viva muda a conta, nada para.
+        match host.run_kill_all(&[a]).unwrap() {
+            Reached::Talked {
+                via: Via::Bridge,
+                out: Killed::Changed(now),
+                ..
+            } => assert_eq!(now.len(), 2),
+            other => panic!("{other:?}"),
+        }
+        match host.run_kill_all(&[a, b]).unwrap() {
+            Reached::Talked { via, out, .. } => {
+                assert_eq!(via, Via::Bridge);
+                assert_eq!(out, Killed::Done(2));
+            }
+            other => panic!("{other:?}"),
+        }
+        match host.run().unwrap() {
+            HelloList::Listed { sessions, .. } => assert!(sessions.is_empty(), "{sessions:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Túnel e ponte recusados no "Remover": erro, nada encerrado.
+    #[test]
+    fn kill_all_com_tunel_e_ponte_recusados_e_erro() {
+        let daemon = Daemon::start();
+        let a = daemon.spawn_with_token("token-sintetico-a");
+        let host = FakeHost::new("eof");
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        host.bridge_fails_with("tyba-ptyd: recusado\n");
+
+        let err = host.run_kill_all(&[a]).unwrap_err();
+        assert!(
+            matches!(&err, HelloListError::StreamLocalRefused { .. }),
+            "{err:?}"
+        );
+        // Ninguém encerrou a sessão.
+        let (out, mut input) = daemon.client();
+        let mut w = &out;
+        write_frame(&mut w, &Frame::new(Request::List { seq: 1 })).unwrap();
+        match read_frame::<Reply>(&mut input).unwrap() {
+            Some(Frame {
+                header: Reply::Ptys { ptys, .. },
+                ..
+            }) => assert!(ptys.iter().any(|p| p.id == a && p.exited.is_none())),
+            other => panic!("{other:?}"),
+        }
+        daemon.kill(a);
+    }
+
     /// Servidor sem StreamLocal: o forward sempre dá EOF, e a ponte por
     /// stdio, com o binário conferido e o socket do `ensure`, lista.
     #[test]
@@ -872,9 +1326,16 @@ while True:
         let got = got.unwrap();
 
         match &got {
-            HelloList::Listed { v, app, sessions } => {
+            HelloList::Listed {
+                v,
+                app,
+                via,
+                sessions,
+                ..
+            } => {
                 assert_eq!(*v, PROTOCOL_VERSION);
                 assert_eq!(app, "9.9.9");
+                assert_eq!(*via, Via::Bridge);
                 assert_eq!(sessions.len(), 1);
                 assert_eq!(sessions[0].id, id);
             }
