@@ -1,6 +1,9 @@
 node_modules/
 dist/
 src-tauri/target/
+# Daemon remoto (musl) + manifesto sha256: o release.yml põe aqui antes do
+# bundle (ver src-tauri/tauri.remote-server.conf.json). Nunca versionado.
+src-tauri/remote-server/
 src-tauri/gen/schemas/
 .DS_Store
 *.local

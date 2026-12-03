@@ -109,11 +109,12 @@ O que acontece, em ordem:
    - **`macos` → PAUSA.** O build vai para o Environment `release`, que exige **revisor humano (o dono)**. Aparece como *"Review deployments"* na aba Actions. **Não é bug — é a trava funcionando, e ninguém além do dono aprova.**
    - **`linux`/`windows` → NÃO pausa.** Eles buildam no Environment **`release-unsigned`**, que não tem revisor.
 
-   Não é inconsistência: **o revisor protege o segredo, não a publicação.** Quem aprova o `release` está liberando o uso do certificado Developer ID; o `release-unsigned` não tem segredo nenhum a proteger. Quem protege a publicação é o **rascunho** do passo 4.
+   Não é inconsistência: **o revisor protege o segredo, não a publicação.** Quem aprova o `release` está liberando o uso do certificado Developer ID; o `release-unsigned` não tem segredo nenhum a proteger. Quem protege a publicação é o **rascunho** do passo 5.
 
    Enquanto o certificado da Apple não existir, **nenhum release pausa** — não fique esperando um botão que não vai aparecer. (Verificado na v0.1.3: esta página afirmava a pausa como incondicional e fez a sessão anunciar ao dono uma trava que não existia naquele caminho.)
-3. Build → checksums → attestation de procedência.
-4. `publish` cria o release como **rascunho**, de propósito: o dono confere os artefatos e publica na mão.
+3. `ptyd-musl` compila o daemon remoto `tyba-ptyd` estático (musl) para `x86_64` e `aarch64` — o aarch64 no runner `ubuntu-24.04-arm` — faz strip, confere no ELF que é estático e publica o sha256 de cada um como output do job. O build do macOS e do Linux baixa cada artifact pelo nome exato, confere os bytes contra esses outputs, grava `src-tauri/remote-server/tyba-ptyd-<versão>-<alvo>` + o manifesto `tyba-ptyd.sha256` (formato `sha256sum`; só conferência de build, o app **não** lê), exporta `TYBA_PTYD_SHA256_X86_64_UNKNOWN_LINUX_MUSL`/`…_AARCH64_…` — o hash que o app **compila** como raiz de confiança — e empacota com `--config src-tauri/tauri.remote-server.conf.json`; depois confere o manifesto **dentro** do `.app`/`.deb`. O tarball do Linux sai como `bin/tyba` + `lib/Tyba/remote-server/` (instala com `tar -xzf … -C ~/.local`), porque é ali que o `resource_dir` do Tauri procura. O Windows não leva (cliente remoto fora do 2.0). Se o `ptyd-musl` falhar, nenhum build começa.
+4. Build → checksums → attestation de procedência.
+5. `publish` cria o release como **rascunho**, de propósito: o dono confere os artefatos e publica na mão.
 
 ## Depois: anexar o macOS quando o certificado chegar
 
@@ -133,6 +134,7 @@ Disparar **na tag** faz `github.ref` ser `refs/tags/v0.1.0`: assina, verifica e 
 - **O input `dry_run` era decorativo — foi REMOVIDO.** Estava declarado e não era lido em lugar nenhum: um botão que prometia ensaiar e não ensaiava. Quem decide tudo é o `github.ref`.
 - **Ensaio só sai da `main` ou de tag.** Os Environments recusam branch arbitrária — o job nem começa, zero steps. É o custo consciente da proteção.
 - **O `publish` agora CONFERE o que publicou** — consulta os assets do release e falha se faltar algum, ou se algum vier com tamanho zero (upload truncado volta `success` e só quebra na mão de quem baixa). "Não deu erro" não é prova.
+- **O `--config` do daemon remoto é só do release.** `tauri.remote-server.conf.json` declara `remote-server/` como resource, e o Tauri **falha o build** se a pasta não existir. Por isso ele não entra no `tauri.conf.json`: `tauri dev` e o build local seguem sem musl (o app sem os binários só não oferece instalar no servidor). Se o Windows um dia levar o daemon, o passo de download e o `--config` precisam entrar nele junto.
 - **Nunca gere a chave de assinatura de update no CI.** ADR aceita: o app verifica com a chave pública embutida, então canal e chave são defesas independentes; pôr a chave no CI colapsa as duas numa só. E o updater **não tem revogação**.
 
 ## Fechar
