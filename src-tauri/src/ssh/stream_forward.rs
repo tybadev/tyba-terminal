@@ -5,19 +5,28 @@
 //!
 //! O socket local mora na pasta privada do daemon local (0700, do dono), com
 //! nome fixo por host e socket remoto: um arquivo que sobrou de uma execução
-//! anterior é achado e apagado antes de encaminhar de novo.
+//! anterior é achado e apagado antes de encaminhar de novo. Dentro do
+//! processo, quem pede o mesmo encaminhamento divide o que já está de pé
+//! (contagem por socket local): só o último a cancelar desfaz.
+//!
+//! Servidor com `AllowStreamLocalForwarding no` não aparece aqui: o
+//! `-O forward` só liga o lado local e sai 0. A recusa só se vê no primeiro
+//! uso (EOF antes do `hello`), e é lá que se detecta.
 //!
 //! Só Linux e macOS: o cliente Windows não tem ControlMaster (fora do 2.0).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
 use crate::error::AppError;
 
-/// Um encaminhamento de pé: quem o abriu guarda para cancelar.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Um encaminhamento de pé: quem o abriu guarda para cancelar. Cada valor é
+/// uma referência na contagem; por isso não é `Clone`.
+#[derive(Debug, PartialEq, Eq)]
 pub struct StreamForward {
     pub alias: String,
     pub local: PathBuf,
@@ -30,10 +39,7 @@ pub enum StreamForwardError {
     InvalidRemoteSocket { path: String },
     /// O socket local não pode ser criado: pasta, tamanho ou arquivo no lugar.
     LocalSocket { reason: String },
-    /// O servidor recusa encaminhar socket Unix (`AllowStreamLocalForwarding
-    /// no`): é aqui que entra o plano B (ponte por stdio).
-    StreamLocalRefused { detail: String },
-    /// O `ssh` recusou por outro motivo.
+    /// O `ssh` recusou o encaminhamento.
     Failed { detail: String },
     /// Host de senha sem sessão aberta (regra 27), ou `ssh` que não roda.
     Session(AppError),
@@ -44,13 +50,9 @@ impl std::fmt::Display for StreamForwardError {
         match self {
             Self::InvalidRemoteSocket { path } => write!(
                 f,
-                "o socket remoto {path:?} não é um caminho absoluto sem ':' nem espaços"
+                "o socket remoto {path:?} não é um caminho absoluto sem ':', '%', '$' nem espaços"
             ),
             Self::LocalSocket { reason } => write!(f, "socket local do remoto: {reason}"),
-            Self::StreamLocalRefused { detail } => write!(
-                f,
-                "o servidor não permite encaminhar socket Unix ({detail})"
-            ),
             Self::Failed { detail } => write!(f, "o ssh recusou o encaminhamento: {detail}"),
             Self::Session(err) => write!(f, "{err}"),
         }
@@ -67,10 +69,12 @@ fn sun_path_max() -> usize {
 }
 
 /// Caminho de socket que a `-L local:remoto` lê sem ambiguidade: absoluto,
-/// sem `:` (o separador) e sem espaço, controle ou quebra de linha.
+/// sem `:` (o separador), sem `%` e `$` (o `ssh` expande `%u` e `${VAR}`, e
+/// o caminho criado deixaria de ser o que se guarda) e sem espaço, controle
+/// ou quebra de linha.
 fn safe_socket_path(path: &str) -> bool {
     path.starts_with('/')
-        && !path.contains(':')
+        && !path.contains([':', '%', '$'])
         && !path.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
@@ -117,7 +121,7 @@ pub fn local_socket_path(
     }
     if !safe_socket_path(text) {
         return Err(StreamForwardError::LocalSocket {
-            reason: format!("o caminho {text:?} tem ':' ou espaço e quebraria a -L"),
+            reason: format!("o caminho {text:?} tem ':', '%', '$' ou espaço e quebraria a -L"),
         });
     }
     Ok(path)
@@ -185,8 +189,7 @@ fn control(
         })
 }
 
-/// Por que o `ssh` recusou, pelo stderr. "administratively prohibited" é a
-/// resposta do `sshd` com `AllowStreamLocalForwarding no`.
+/// Por que o `ssh` recusou, pelo stderr.
 pub fn classify_failure(stderr: &[u8]) -> StreamForwardError {
     let text = String::from_utf8_lossy(stderr);
     let lines: Vec<&str> = text
@@ -194,14 +197,6 @@ pub fn classify_failure(stderr: &[u8]) -> StreamForwardError {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    if let Some(line) = lines.iter().find(|l| {
-        l.to_ascii_lowercase()
-            .contains("administratively prohibited")
-    }) {
-        return StreamForwardError::StreamLocalRefused {
-            detail: line.to_string(),
-        };
-    }
     let detail = lines
         .iter()
         .find(|l| l.contains("failed"))
@@ -219,6 +214,18 @@ fn private_dir(dir: &Path) -> Result<(), StreamForwardError> {
         })
 }
 
+/// Quantos valores [`StreamForward`] seguram cada socket local. O lock fica
+/// preso durante as chamadas ao `ssh`: um pedido não desfaz o do outro.
+fn registry() -> &'static parking_lot::Mutex<HashMap<PathBuf, usize>> {
+    static REGISTRY: OnceLock<parking_lot::Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+fn is_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+}
+
 fn forward_in(
     make: &dyn Fn() -> Command,
     dir: &Path,
@@ -232,12 +239,22 @@ fn forward_in(
         local: local_socket_path(dir, alias, remote)?,
         remote: remote.to_string(),
     };
+    let mut registry = registry().lock();
+    if let Some(count) = registry.get_mut(&fwd.local) {
+        if *count > 0 && is_socket(&fwd.local) {
+            *count += 1;
+            return Ok(fwd);
+        }
+    }
     // Um master que sobreviveu ao app ainda tem este forward registrado, e
     // aceitaria o novo como repetido sem religar o arquivo apagado abaixo.
     let _ = control(make, "cancel", &fwd);
     remove_stale_socket(dir, &fwd.local)?;
     let out = control(make, "forward", &fwd)?;
     if out.status.success() {
+        // Arquivo sumido com referências vivas: elas voltam a valer com o
+        // forward refeito, e continuam contadas.
+        *registry.entry(fwd.local.clone()).or_insert(0) += 1;
         Ok(fwd)
     } else {
         Err(classify_failure(&out.stderr))
@@ -247,10 +264,20 @@ fn forward_in(
 fn cancel_in(
     make: &dyn Fn() -> Command,
     dir: &Path,
-    fwd: &StreamForward,
+    fwd: StreamForward,
 ) -> Result<(), StreamForwardError> {
+    let mut registry = registry().lock();
+    match registry.get_mut(&fwd.local) {
+        Some(count) if *count > 1 => {
+            *count -= 1;
+            return Ok(());
+        }
+        _ => {
+            registry.remove(&fwd.local);
+        }
+    }
     // Master que já caiu levou o forward junto: o arquivo é o que resta.
-    control(make, "cancel", fwd)?;
+    control(make, "cancel", &fwd)?;
     remove_stale_socket(dir, &fwd.local)
 }
 
@@ -276,8 +303,9 @@ pub fn stream_forward(alias: &str, remote: &str) -> Result<StreamForward, Stream
     )
 }
 
-/// Desfaz o encaminhamento e apaga o socket local.
-pub fn cancel_stream_forward(fwd: &StreamForward) -> Result<(), StreamForwardError> {
+/// Solta esta referência; a última desfaz o encaminhamento e apaga o socket
+/// local.
+pub fn cancel_stream_forward(fwd: StreamForward) -> Result<(), StreamForwardError> {
     cancel_in(&crate::ssh::command::std_command, &daemon_dir()?, fwd)
 }
 
@@ -330,6 +358,9 @@ mod tests {
             "/tmp/a.sock\n",
             "/tmp/a\0b",
             "localhost:22",
+            "/tmp/%u/daemon.sock",
+            "/tmp/${HOME}/daemon.sock",
+            "/tmp/$USER.sock",
         ] {
             assert!(
                 matches!(
@@ -375,12 +406,20 @@ mod tests {
     }
 
     #[test]
-    fn recusa_de_streamlocal_e_variante_propria() {
-        let stderr = b"channel 2: open failed: administratively prohibited: open failed\n";
-        assert!(matches!(
-            classify_failure(stderr),
-            StreamForwardError::StreamLocalRefused { .. }
-        ));
+    fn pasta_local_com_expansao_do_ssh_e_recusada() {
+        for dir in ["/tmp/%u", "/tmp/$HOME", "/tmp/${X}"] {
+            assert!(
+                matches!(
+                    local_socket_path(Path::new(dir), "vps", "/r.sock"),
+                    Err(StreamForwardError::LocalSocket { .. })
+                ),
+                "{dir}: o ssh expandiria e criaria outro caminho"
+            );
+        }
+    }
+
+    #[test]
+    fn falha_do_ssh_vira_failed_com_motivo() {
         let other = b"mux_client_forward: forwarding request failed: Port forwarding failed\n\
                       muxclient: master forward request failed\n";
         match classify_failure(other) {
@@ -488,22 +527,79 @@ mod tests {
         );
 
         let _new = std::os::unix::net::UnixListener::bind(&fwd.local).unwrap();
-        cancel_in(&ssh.make(), dir.path(), &fwd).unwrap();
-        assert!(std::fs::symlink_metadata(&fwd.local).is_err());
+        let local = fwd.local.clone();
+        cancel_in(&ssh.make(), dir.path(), fwd).unwrap();
+        assert!(std::fs::symlink_metadata(&local).is_err());
         assert_eq!(ssh.argv().last().unwrap(), &format!("-O cancel {spec}"));
     }
 
     #[test]
-    fn servidor_sem_streamlocal_vira_a_variante_do_plano_b() {
-        let ssh = FakeSsh::new(
-            "echo 'channel 3: open failed: administratively prohibited: open failed' >&2\nexit 255",
-        );
+    fn forward_recusado_nao_entra_na_contagem() {
+        let ssh = FakeSsh::new("echo 'muxclient: master forward request failed' >&2\nexit 255");
         let dir = short_dir();
         let err = forward_in(&ssh.make(), dir.path(), "vps", REMOTE).unwrap_err();
-        assert!(
-            matches!(err, StreamForwardError::StreamLocalRefused { .. }),
-            "{err:?}"
+        assert!(matches!(err, StreamForwardError::Failed { .. }), "{err:?}");
+        let local = local_socket_path(dir.path(), "vps", REMOTE).unwrap();
+        assert!(!registry().lock().contains_key(&local));
+    }
+
+    /// O `-O forward` falso faz o que o master faz: liga o socket local.
+    const BIND_LOCAL: &str = "python3 -c 'import socket,sys; \
+        socket.socket(socket.AF_UNIX).bind(sys.argv[1])' \"${4%%:*}\"";
+
+    #[test]
+    fn dois_pedidos_dividem_o_forward_e_so_o_ultimo_desfaz() {
+        let ssh = FakeSsh::new(BIND_LOCAL);
+        let dir = short_dir();
+        let a = forward_in(&ssh.make(), dir.path(), "vps", REMOTE).unwrap();
+        let b = forward_in(&ssh.make(), dir.path(), "vps", REMOTE).unwrap();
+        let local = a.local.clone();
+        assert_eq!(a, b);
+        assert_eq!(
+            ssh.argv()
+                .iter()
+                .filter(|l| l.starts_with("-O forward"))
+                .count(),
+            1,
+            "o segundo reusa o que está de pé"
         );
+
+        cancel_in(&ssh.make(), dir.path(), a).unwrap();
+        assert!(
+            is_socket(&local),
+            "o primeiro cancel não derruba o do outro"
+        );
+        assert_eq!(ssh.argv().len(), 2, "nem chama o ssh");
+
+        cancel_in(&ssh.make(), dir.path(), b).unwrap();
+        assert!(std::fs::symlink_metadata(&local).is_err());
+        assert!(ssh.argv().last().unwrap().starts_with("-O cancel"));
+        assert!(!registry().lock().contains_key(&local));
+    }
+
+    /// A cancela, B cancela, A apaga, A encaminha, B apaga, B encaminha: sem
+    /// a contagem, os dois recebiam Ok sem arquivo. Com ela, todo Ok tem o
+    /// socket de pé até o cancel do próprio dono.
+    #[test]
+    fn pedidos_concorrentes_nunca_recebem_ok_sem_socket() {
+        let ssh = FakeSsh::new(BIND_LOCAL);
+        let dir = short_dir();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..5 {
+                        let fwd = forward_in(&ssh.make(), dir.path(), "vps", REMOTE).unwrap();
+                        assert!(is_socket(&fwd.local), "Ok sem socket");
+                        std::thread::yield_now();
+                        assert!(is_socket(&fwd.local), "o outro desfez o meu");
+                        cancel_in(&ssh.make(), dir.path(), fwd).unwrap();
+                    }
+                });
+            }
+        });
+        let local = local_socket_path(dir.path(), "vps", REMOTE).unwrap();
+        assert!(std::fs::symlink_metadata(&local).is_err());
+        assert!(!registry().lock().contains_key(&local));
     }
 
     #[test]
