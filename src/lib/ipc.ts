@@ -1440,7 +1440,8 @@ export type RemoteHelloList =
 /**
  * As sessões do daemon do TYBA no Host, só leitura. Erros: `ssh.*` (Host
  * desconhecido, host de senha sem sessão aberta) ou `remote.*`
- * (`remote.stream_local_refused`: o servidor recusa encaminhar o socket);
+ * (`remote.stream_local_refused`: o servidor recusa encaminhar o socket e
+ * a ponte por stdio também falhou);
  * no Windows, sempre `remote.unsupported_platform`.
  */
 export const remoteDaemonHelloList = (hostId: string) =>
