@@ -98,7 +98,7 @@ impl Previous {
 /// (D7 (c)). Curto de propósito: o caminho inteiro cabe no `sun_path` (~104
 /// bytes) mesmo num `TMPDIR` comprido. O semver só tem `[0-9A-Za-z.+-]`.
 pub(crate) fn socket_name(v: u32, app: &Version) -> String {
-    format!("daemon-v{v}-{app}.sock")
+    tyba_ptyd::paths::socket_name(v, &app.to_string())
 }
 
 /// O nome de #489 até o D7 (c), sem a versão do app.

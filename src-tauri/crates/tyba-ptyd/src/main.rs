@@ -1,0 +1,102 @@
+//! `tyba-ptyd`: o daemon de PTY sem interface, para servidor remoto.
+//!
+//! - `tyba-ptyd _daemon [--socket <caminho>]` — o mesmo daemon do
+//!   `tyba _daemon` do app.
+//! - `tyba-ptyd _remote ensure [--socket <caminho>]` — acha ou sobe o daemon
+//!   e imprime `{"socket", "v", "app", "pid"}` numa linha.
+//!
+//! Sem `--socket`, o endereço é o do remoto ([`tyba_ptyd::paths::remote_daemon_sockets`]).
+//! Com `--socket`, o caminho é absoluto e a pasta já é privada.
+
+/// O perfil, como o do app (`profile::CHANNEL_TAG`): o build de dev tem a
+/// pasta dele.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TAG: &str = if cfg!(debug_assertions) {
+    "tyba-dev"
+} else {
+    "tyba"
+};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    std::process::exit(dispatch(&args));
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn main() {
+    eprintln!("tyba-ptyd: só roda no Linux e no macOS");
+    std::process::exit(1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn dispatch(args: &[std::ffi::OsString]) -> i32 {
+    use std::path::PathBuf;
+
+    let words: Vec<Option<&str>> = args.iter().map(|a| a.to_str()).collect();
+    let (mode, rest) = match words.as_slice() {
+        [Some("_daemon"), ..] => ("daemon", &args[1..]),
+        [Some("_remote"), Some("ensure"), ..] => ("ensure", &args[2..]),
+        _ => return usage(),
+    };
+    let (socket, desktop, create_dir) = match rest {
+        [] => {
+            let sockets = tyba_ptyd::paths::remote_daemon_sockets(TAG);
+            (sockets.socket, sockets.desktop, true)
+        }
+        [flag, path] if flag == "--socket" => {
+            let socket = PathBuf::from(path);
+            if let Err(e) = explicit_socket(&socket) {
+                eprintln!("tyba-ptyd: {e}");
+                return 2;
+            }
+            (socket, None, false)
+        }
+        _ => return usage(),
+    };
+    if mode == "daemon" {
+        return tyba_ptyd::run::run(&socket);
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("tyba-ptyd: {e}");
+            return 1;
+        }
+    };
+    match tyba_ptyd::remote::ensure(&socket, desktop.as_deref(), create_dir, &exe) {
+        Ok(ensured) => {
+            println!(
+                "{}",
+                serde_json::to_string(&ensured).expect("só texto e números")
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("tyba-ptyd: {e}");
+            1
+        }
+    }
+}
+
+/// O `--socket` de quem chama: absoluto (o daemon roda com cwd `/`) e numa
+/// pasta que JÁ é privada do usuário. Nunca se cria nem se faz `chmod` numa
+/// pasta qualquer; só a pasta padrão é criada ou apertada.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn explicit_socket(socket: &std::path::Path) -> Result<(), String> {
+    if !socket.is_absolute() {
+        return Err(format!(
+            "--socket precisa de caminho absoluto (o daemon roda em /): {}",
+            socket.display()
+        ));
+    }
+    let dir = socket.parent().ok_or("--socket sem pasta")?;
+    tyba_ptyd::private_dir::check_private_dir(dir)
+        .map_err(|e| format!("--socket precisa de uma pasta já privada (do usuário, 0700): {e}"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn usage() -> i32 {
+    eprintln!("uso: tyba-ptyd _daemon [--socket <caminho>] | _remote ensure [--socket <caminho>]");
+    2
+}
