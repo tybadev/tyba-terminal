@@ -141,7 +141,12 @@ export function DaemonDetail({
     [t("remoteDaemonKvChecked"), t(when.key, when), false],
   ];
   if (d.socket_dir) kv.push([t("remoteDaemonKvSocket"), d.socket_dir, true]);
-  if (d.link === "forwarded") kv.push([t("remoteDaemonKvLink"), t("remoteDaemonLinkForwarded"), false]);
+  if (d.link)
+    kv.push([
+      t("remoteDaemonKvLink"),
+      t(d.link === "bridged" ? "remoteDaemonLinkBridged" : "remoteDaemonLinkForwarded"),
+      false,
+    ]);
   kv.push([t("remoteDaemonKvConsent"), consent, false]);
   const sessions = d.sessions;
   return (
@@ -154,11 +159,14 @@ export function DaemonDetail({
           </div>
         ))}
       </dl>
-      {d.link === "refused" && (
+      {d.link === "bridged" && (
         <div className="flex items-start gap-2 text-[12.5px] leading-[18px] text-tyba-text-muted">
           <ArrowsLeftRight size={14} className="mt-px shrink-0 text-tyba-blue" />
           <span>
-            <Trans i18nKey="remoteDaemonRefused" components={{ c: C }} />
+            <Trans
+              i18nKey="remoteDaemonBridged"
+              components={{ c: C, b: <b className="font-medium text-tyba-text" /> }}
+            />
           </span>
         </div>
       )}
