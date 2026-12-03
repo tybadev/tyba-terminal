@@ -171,6 +171,7 @@ export function SshSection() {
                   daemon={daemon}
                   busy={busy}
                   onCheck={() => runDaemon(host.id, () => remoteDaemonCheck(host.id))}
+                  onRemove={() => setRemoving(host)}
                 />
               ))
             }

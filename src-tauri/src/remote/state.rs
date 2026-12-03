@@ -99,8 +99,16 @@ pub enum Daemon {
     Unsupported { os: String, arch: String },
     /// Sem `sha256sum` nem `shasum` no host: "Não suportado" (escolha 6).
     NoHashTool,
-    /// A conferência não chegou ao fim (ssh, ensure, daemon).
-    Failed { detail: String },
+    /// A conferência não chegou ao fim (ssh, ensure, daemon), ou a pasta de
+    /// hooks não se confere.
+    Failed {
+        detail: String,
+        /// `Some`: o binário confere e o daemon atendeu, só a pasta de hooks
+        /// falhou. A linha mostra "Remover do servidor" (o único reparo de
+        /// uma pasta mexida), e estas são as sessões que a confirmação conta.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remove: Option<Vec<RemoteSession>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +211,7 @@ impl Daemon {
             // conversa com o daemon: falha, nunca "instalado".
             Err(e) => Self::Failed {
                 detail: redacted(&e.to_string()),
+                remove: None,
             },
         }
     }
@@ -354,7 +363,7 @@ mod tests {
             bridge: format!("recusado {secret}"),
         }));
         match got {
-            Daemon::Failed { detail } => {
+            Daemon::Failed { detail, .. } => {
                 assert!(detail.contains("AllowStreamLocalForwarding"), "{detail}");
                 assert!(!detail.contains(&secret), "{detail}");
             }
@@ -398,7 +407,7 @@ mod tests {
         let secret = format!("sk-{}", "a".repeat(40));
         let got = Daemon::from_hello(&Err(HelloListError::Daemon(format!("falhou {secret}"))));
         match got {
-            Daemon::Failed { detail } => assert!(!detail.contains(&secret), "{detail}"),
+            Daemon::Failed { detail, .. } => assert!(!detail.contains(&secret), "{detail}"),
             other => panic!("{other:?}"),
         }
     }

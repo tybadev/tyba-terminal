@@ -1472,7 +1472,14 @@ export type RemoteDaemon =
     }
   | { state: "unsupported"; os: string; arch: string }
   | { state: "no_hash_tool" }
-  | { state: "failed"; detail: string };
+  | {
+      state: "failed";
+      detail: string;
+      /** Só a pasta de hooks falhou, com o binário conferido e o daemon de
+       * pé: a linha mostra "Remover do servidor", e estas são as sessões
+       * que a confirmação conta. */
+      remove?: RemoteSession[] | null;
+    };
 export interface RemoteHostDaemon {
   consent: RemoteConsent;
   quiet_installed: boolean;

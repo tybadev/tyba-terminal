@@ -19,6 +19,9 @@ export interface DaemonRow {
   reason: { key: string; params?: Record<string, string>; recheck: boolean } | null;
   /** Instalado: a seta que abre o detalhe. */
   detail: boolean;
+  /** "Remover do servidor" na linha do motivo: falha só da pasta de hooks,
+   * com o binário conferido (o reparo de uma pasta mexida). */
+  remove: boolean;
 }
 
 const COMPONENT_PATH: Record<Extract<RemoteDaemon, { state: "unsafe" }>["component"], string> = {
@@ -34,7 +37,7 @@ function osLabel(os: string): string {
 }
 
 export function daemonRow(host: RemoteHostDaemon | undefined): DaemonRow {
-  const base = { action: null, reason: null, detail: false } as const;
+  const base = { action: null, reason: null, detail: false, remove: false } as const;
   if (host?.consent.kind === "never") {
     return { ...base, tone: "faint", hollow: true, labelKey: "remoteDaemonNever", action: "allow" };
   }
@@ -95,6 +98,7 @@ export function daemonRow(host: RemoteHostDaemon | undefined): DaemonRow {
         hollow: false,
         labelKey: "remoteDaemonFailed",
         reason: { key: "remoteDaemonFailedReason", params: { detail: daemon.detail }, recheck: true },
+        remove: daemon.remove != null,
       };
   }
 }
@@ -109,6 +113,14 @@ export function targetLabel(target: RemoteTarget): string {
   }[target];
 }
 
+/** As sessões que o "Remover" conta: as do instalado, ou as da falha só dos hooks. */
+export function removableSessions(daemon: RemoteHostDaemon | undefined): RemoteSession[] {
+  const d = daemon?.checked?.daemon;
+  if (d?.state === "installed") return d.sessions ?? [];
+  if (d?.state === "failed") return d.remove ?? [];
+  return [];
+}
+
 /** Sessões vivas e, delas, as anexadas em outro TYBA: o que o "Remover" encerra. */
 export function liveCounts(sessions: RemoteSession[] | null | undefined): {
   alive: number;
@@ -121,9 +133,9 @@ export function liveCounts(sessions: RemoteSession[] | null | undefined): {
 /** As sessões vivas que a confirmação do "Remover" mostra: o core só
  * encerra se as vivas no clique forem exatamente estas. */
 export function confirmedSessionIds(daemon: RemoteHostDaemon | undefined): string[] {
-  const d = daemon?.checked?.daemon;
-  if (d?.state !== "installed") return [];
-  return (d.sessions ?? []).filter((s) => s.alive).map((s) => s.id);
+  return removableSessions(daemon)
+    .filter((s) => s.alive)
+    .map((s) => s.id);
 }
 
 /** "hoje 14:03" ou "02/12 14:03": quando foi a última conferência. */

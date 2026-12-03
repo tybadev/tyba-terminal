@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use super::bundle;
 use super::hello_list::{self, HelloList, HelloListError, Killed, Reached};
+use super::hooks::{self, Element, HooksInstalled, HooksLocated};
 use super::install::{self, Installed};
 use super::locate::{self, LocateError, Located, Target};
 use super::state::{self, Checked, Consent, Daemon, HostDaemon, Offer};
@@ -163,6 +164,10 @@ pub(crate) enum InstallFail {
 pub(crate) trait Host {
     fn locate(&self) -> Result<Located, LocateError>;
     fn install(&self, target: Target) -> Result<Installed, InstallFail>;
+    /// A pasta de hooks do guarda-corpo (`pre-push`), só leitura.
+    fn locate_hooks(&self) -> Result<HooksLocated, LocateError>;
+    /// Põe a pasta de hooks desta versão, conferida como o binário.
+    fn install_hooks(&self) -> Result<HooksInstalled, InstallFail>;
     fn hello_list(&self) -> Result<HelloList, HelloListError>;
     fn kill_all(&self, confirmed: &[Uuid]) -> Result<Reached<Killed>, HelloListError>;
     fn remove_dir(&self) -> Result<(), AppError>;
@@ -199,6 +204,14 @@ impl Host for RealHost<'_> {
         };
         install::install(self.alias, target, &binary, sha)
             .map_err(|e| InstallFail::Failed(redacted(&e.to_string())))
+    }
+
+    fn locate_hooks(&self) -> Result<HooksLocated, LocateError> {
+        hooks::locate_hooks(self.alias)
+    }
+
+    fn install_hooks(&self) -> Result<HooksInstalled, InstallFail> {
+        hooks::install_hooks(self.alias).map_err(|e| InstallFail::Failed(redacted(&e.to_string())))
     }
 
     fn hello_list(&self) -> Result<HelloList, HelloListError> {
@@ -247,7 +260,90 @@ fn conference(
             return Err(e.to_app_error());
         }
     }
+    // Com o daemon de pé, a instalação só está completa com a pasta de hooks
+    // conferida: sem ela, "Instalar" completa.
+    if let Ok(HelloList::Listed { sessions, .. }) = &result {
+        let removable = Some(sessions.clone());
+        match host.locate_hooks() {
+            Ok(HooksLocated::Ready { .. }) => {}
+            Ok(other) => {
+                return record(
+                    store,
+                    notify,
+                    host_id,
+                    with_remove(from_hooks(&other), || removable),
+                )
+            }
+            Err(
+                e @ (LocateError::Session(_) | LocateError::Failed { .. } | LocateError::Timeout),
+            ) => {
+                return Err(
+                    AppError::new("remote.locate_failed").with("detail", redacted(&e.to_string()))
+                )
+            }
+            Err(e) => {
+                let detail = redacted(&e.to_string());
+                let failed = Daemon::Failed {
+                    detail,
+                    remove: removable,
+                };
+                return record(store, notify, host_id, failed);
+            }
+        }
+    }
     record(store, notify, host_id, Daemon::from_hello(&result))
+}
+
+/// A pasta de hooks que não está pronta, como a tela já sabe mostrar: elo da
+/// cadeia comum ao binário vira o mesmo `Unsafe`; a pasta mexida, ou a pasta
+/// ou um script inseguro, vira falha com o motivo (nada é tocado).
+fn from_hooks(located: &HooksLocated) -> Daemon {
+    match located {
+        HooksLocated::Ready { .. } | HooksLocated::Missing => Daemon::Missing,
+        // Pode estar em uso por uma sessão viva: nada a troca (gate do #516).
+        HooksLocated::Mismatch { .. } => Daemon::Failed {
+            detail: "a pasta de hooks do TYBA no host foi mexida e não confere: nada foi tocado. Remova do servidor e instale de novo".into(),
+            remove: None,
+        },
+        HooksLocated::NoHashTool => Daemon::NoHashTool,
+        HooksLocated::Unsafe {
+            element: Element::Chain(component),
+            reason,
+        } => Daemon::Unsafe {
+            component: *component,
+            reason: *reason,
+        },
+        HooksLocated::Unsafe { element, reason } => Daemon::Failed {
+            detail: format!(
+                "a pasta de hooks do TYBA no host não se confere ({element:?}, {reason:?}): nada foi tocado"
+            ),
+            remove: None,
+        },
+    }
+}
+
+/// A falha só dos hooks, com o binário conferido: leva as sessões vivas para
+/// o "Remover do servidor" da linha (decisão do gate do #516). Outro estado
+/// passa igual.
+fn with_remove(
+    daemon: Daemon,
+    sessions: impl FnOnce() -> Option<Vec<hello_list::RemoteSession>>,
+) -> Daemon {
+    match daemon {
+        Daemon::Failed { detail, .. } => Daemon::Failed {
+            detail,
+            remove: sessions(),
+        },
+        other => other,
+    }
+}
+
+/// As sessões do daemon, para a confirmação do "Remover": só se ele atende.
+fn live_sessions(host: &dyn Host) -> Option<Vec<hello_list::RemoteSession>> {
+    match host.hello_list() {
+        Ok(HelloList::Listed { sessions, .. }) => Some(sessions),
+        _ => None,
+    }
 }
 
 pub(crate) fn check_with(
@@ -295,19 +391,46 @@ fn install_and_check(
             }
             Err(InstallFail::NoBundle) => return Err(AppError::new("remote.unsupported_target")),
             Err(InstallFail::Failed(detail)) => {
-                record(
-                    store,
-                    notify,
-                    host_id,
-                    Daemon::Failed {
-                        detail: detail.clone(),
-                    },
-                )?;
-                return Err(AppError::new("remote.install_failed").with("detail", detail));
+                return install_failed(store, notify, host_id, detail, None)
             }
         }
     }
+    // O guarda-corpo vai junto: sem a pasta de hooks conferida, a instalação
+    // não terminou.
+    // Daqui em diante o binário confere: uma falha dos hooks leva as
+    // sessões para o "Remover".
+    match host.install_hooks() {
+        Ok(HooksInstalled::Installed { .. } | HooksInstalled::AlreadyReady { .. }) => {}
+        Ok(HooksInstalled::Refused(other)) => {
+            let daemon = with_remove(from_hooks(&other), || live_sessions(host));
+            return record(store, notify, host_id, daemon);
+        }
+        Err(InstallFail::NoBundle) => return Err(AppError::new("remote.unsupported_target")),
+        Err(InstallFail::Failed(detail)) => {
+            let remove = live_sessions(host);
+            return install_failed(store, notify, host_id, detail, remove);
+        }
+    }
     conference(store, notify, host_id, host)
+}
+
+fn install_failed(
+    store: &Store,
+    notify: Notify<'_>,
+    host_id: &str,
+    detail: String,
+    remove: Option<Vec<hello_list::RemoteSession>>,
+) -> Result<HostDaemon, AppError> {
+    record(
+        store,
+        notify,
+        host_id,
+        Daemon::Failed {
+            detail: detail.clone(),
+            remove,
+        },
+    )?;
+    Err(AppError::new("remote.install_failed").with("detail", detail))
 }
 
 pub(crate) fn install_with(
@@ -346,22 +469,44 @@ pub fn install(
     )
 }
 
-/// Apaga `~/.tyba/remote-server` sem seguir symlink: `~/.tyba` ou a pasta
-/// como link recusa (o `locate` já recusou cadeia de outro dono), com o
-/// motivo no stderr. Uma linha sem aspas simples nem barra invertida, como
-/// os outros scripts do R1.
+/// Apaga o que há em `~/.tyba/remote-server` (binários, a pasta de hooks
+/// deste build `$1`, temporários), menos as pastas `hooks-*` de outros ids:
+/// o daemon de outra versão pode seguir vivo com sessões que usam a dele
+/// (decisão do dono, re-gate do #516); a sobra é inofensiva, e a pasta que
+/// fica não vazia por causa dela não é erro. Sem seguir symlink: `~/.tyba`
+/// ou a pasta como link recusa (o `locate` já recusou cadeia de outro dono),
+/// com o motivo no stderr; uma entrada link é apagada como link. A escrita
+/// (pastas 0500) só se abre no que vai ser apagado. Uma linha sem aspas
+/// simples nem barra invertida, como os outros scripts do R1.
 const REMOVE_SCRIPT: &str = "case $HOME in /*) ;; *) exit 3;; esac; \
 t=\"$HOME/.tyba\"; d=\"$t/remote-server\"; \
 if [ -L \"$t\" ] || [ -L \"$d\" ]; then echo \"~/.tyba ou ~/.tyba/remote-server é link simbólico: nada apagado\" >&2; exit 4; fi; \
 if [ ! -e \"$d\" ]; then exit 0; fi; \
 if [ ! -d \"$d\" ]; then echo \"~/.tyba/remote-server não é pasta: nada apagado\" >&2; exit 5; fi; \
-exec rm -rf -- \"$d\"";
+r=0; \
+for e in \"$d\"/* \"$d\"/.*; do \
+n=${e##*/}; \
+case $n in .|..) continue;; esac; \
+if [ ! -e \"$e\" ] && [ ! -L \"$e\" ]; then continue; fi; \
+case $n in hooks-*) if [ \"$n\" != \"$1\" ]; then continue; fi;; esac; \
+if [ ! -L \"$e\" ] && [ -d \"$e\" ]; then find \"$e\" -type d -exec chmod u+w {} + ; fi; \
+rm -rf -- \"$e\" || r=1; \
+done; \
+rmdir -- \"$d\" 2>/dev/null; \
+exit $r";
 
+/// `$1` é o nome da pasta de hooks deste build, a única `hooks-*` apagada.
 fn remove_command() -> String {
+    use crate::files::remote::sftpwire::sh_quote;
     format!(
-        "sh -c {} tyba-remove",
-        crate::files::remote::sftpwire::sh_quote(REMOVE_SCRIPT)
+        "sh -c {} tyba-remove {}",
+        sh_quote(REMOVE_SCRIPT),
+        sh_quote(&own_hooks_dir())
     )
+}
+
+fn own_hooks_dir() -> String {
+    format!("hooks-{}", hooks::HookSet::current().id())
 }
 
 /// Esquece o consentimento e marca o host sem daemon (escolha 8).
@@ -413,18 +558,32 @@ pub(crate) fn remove_with(
         }
         Err(e) => return Err(e.to_app_error()),
     };
-    record(
-        store,
-        notify,
-        host_id,
-        Daemon::from_hello(&Ok(HelloList::Listed {
+    // Falha dos hooks com o "Remover" na linha: continua falha, com as vivas
+    // novas para a confirmação reabrir.
+    let hooks_failed = state::load(store)
+        .get(host_id)
+        .and_then(|h| h.checked.clone())
+        .and_then(|c| match c.daemon {
+            Daemon::Failed {
+                detail,
+                remove: Some(_),
+            } => Some(detail),
+            _ => None,
+        });
+    let daemon = match hooks_failed {
+        Some(detail) => Daemon::Failed {
+            detail,
+            remove: Some(sessions),
+        },
+        None => Daemon::from_hello(&Ok(HelloList::Listed {
             v,
             app,
             socket,
             via,
             sessions,
         })),
-    )?;
+    };
+    record(store, notify, host_id, daemon)?;
     Err(AppError::new("remote.sessions_changed"))
 }
 
@@ -565,18 +724,22 @@ pub(crate) fn offer_on_login(
     };
     let target = match &located {
         Located::Missing { target } | Located::Mismatch { target, .. } => *target,
-        Located::Ready { .. } => {
-            // Mantém o detalhe da última conferência; só registra quem não
-            // tinha o daemon como instalado.
-            let had = state::load(store)
-                .get(host_id)
-                .and_then(|h| h.checked.clone())
-                .is_some_and(|c| matches!(c.daemon, Daemon::Installed { .. }));
-            if !had {
-                let _ = record(store, notify, host_id, Daemon::from_located(&located));
+        Located::Ready { target, .. } => match host.locate_hooks() {
+            // Binário pronto, pasta de hooks deste build faltando (instalação
+            // de antes do R2, ou outro build): o mesmo caminho de
+            // oferecer/instalar.
+            Ok(HooksLocated::Missing) => *target,
+            Ok(HooksLocated::Ready { .. }) => {
+                ready_on_login(store, notify, host_id, &located);
+                return;
             }
-            return;
-        }
+            Ok(other) => {
+                let daemon = with_remove(from_hooks(&other), || live_sessions(host));
+                let _ = record(store, notify, host_id, daemon);
+                return;
+            }
+            Err(_) => return,
+        },
         _ => {
             let _ = record(store, notify, host_id, Daemon::from_located(&located));
             return;
@@ -599,6 +762,18 @@ pub(crate) fn offer_on_login(
     }
 }
 
+/// Binário e hooks prontos: mantém o detalhe da última conferência; só
+/// registra quem não tinha o daemon como instalado.
+fn ready_on_login(store: &Store, notify: Notify<'_>, host_id: &str, located: &Located) {
+    let had = state::load(store)
+        .get(host_id)
+        .and_then(|h| h.checked.clone())
+        .is_some_and(|c| matches!(c.daemon, Daemon::Installed { .. }));
+    if !had {
+        let _ = record(store, notify, host_id, Daemon::from_located(located));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,6 +785,7 @@ mod tests {
             .arg("-c")
             .arg(REMOVE_SCRIPT)
             .arg("tyba-remove")
+            .arg(own_hooks_dir())
             .env("HOME", home)
             .status()
             .unwrap()
@@ -620,7 +796,7 @@ mod tests {
         assert!(!REMOVE_SCRIPT.contains(['\'', '\\', '\n']));
         assert_eq!(
             remove_command(),
-            format!("sh -c '{REMOVE_SCRIPT}' tyba-remove")
+            format!("sh -c '{REMOVE_SCRIPT}' tyba-remove '{}'", own_hooks_dir())
         );
         // A pasta que o script apaga é a da instalação.
         assert!(REMOVE_SCRIPT.contains("$HOME/.tyba\"; d=\"$t/remote-server\""));
@@ -641,6 +817,88 @@ mod tests {
         assert!(home.path().join(".tyba/outra-coisa").exists());
         // Já removido: sucesso, nada a fazer.
         assert!(run_remove(home.path()).success());
+    }
+
+    /// A pasta de hooks é 0500 (pasta e scripts): o `rm -rf` sozinho não
+    /// apagaria o que há dentro.
+    #[test]
+    fn remover_apaga_a_pasta_de_hooks_fechada() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(locate::REMOTE_INSTALL_DIR);
+        let hooks = dir.join(own_hooks_dir());
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("pre-push"), b"x").unwrap();
+        let ro = std::fs::Permissions::from_mode(0o500);
+        std::fs::set_permissions(hooks.join("pre-push"), ro.clone()).unwrap();
+        std::fs::set_permissions(&hooks, ro).unwrap();
+        // Um link para fora não tem a permissão mudada.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        symlink(elsewhere.path(), dir.join("link")).unwrap();
+
+        assert!(run_remove(home.path()).success());
+        assert!(!dir.exists());
+        let mode = std::fs::metadata(elsewhere.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o500);
+        std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Re-gate do #516: a pasta de hooks de outro id (outra versão, daemon
+    /// talvez vivo) fica intacta, 0500; o resto sai, e `remote-server` não
+    /// vazio por causa dela não é erro.
+    #[test]
+    fn remover_deixa_a_pasta_de_hooks_de_outro_id() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(locate::REMOTE_INSTALL_DIR);
+        let ro = || std::fs::Permissions::from_mode(0o500);
+        let sealed = |name: &str| {
+            let p = dir.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("pre-push"), b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(p.join("pre-push"), ro()).unwrap();
+            std::fs::set_permissions(&p, ro()).unwrap();
+            p
+        };
+        let other = sealed("hooks-0123456789abcdef");
+        let ours = sealed(&own_hooks_dir());
+        let tmp = sealed(&format!(".{}.{}.tmp", own_hooks_dir(), "a".repeat(32)));
+        std::fs::write(dir.join("tyba-ptyd-9.9.9"), b"x").unwrap();
+        std::fs::write(dir.join("tyba-ptyd-1.0.0"), b"x").unwrap();
+        std::fs::write(dir.join(".escondido"), b"x").unwrap();
+
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(REMOVE_SCRIPT)
+            .arg("tyba-remove")
+            .arg(own_hooks_dir())
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!ours.exists() && !tmp.exists());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["hooks-0123456789abcdef".to_string()]);
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&other), 0o500);
+        assert_eq!(mode(&other.join("pre-push")), 0o500);
+        assert_eq!(
+            std::fs::read(other.join("pre-push")).unwrap(),
+            b"#!/bin/sh\n"
+        );
+        // De novo: só a sobra, nada a fazer.
+        assert!(run_remove(home.path()).success());
+        assert!(other.join("pre-push").exists());
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
@@ -721,6 +979,8 @@ mod tests {
     struct FakeHost {
         located: Option<fn() -> Result<Located, LocateError>>,
         installed: Option<fn() -> Result<Installed, InstallFail>>,
+        hooks_located: Option<fn() -> Result<HooksLocated, LocateError>>,
+        hooks_installed: Option<fn() -> Result<HooksInstalled, InstallFail>>,
         listed: Option<fn() -> Result<HelloList, HelloListError>>,
         killed: Option<KillFn>,
         calls: RefCell<Vec<String>>,
@@ -735,6 +995,14 @@ mod tests {
         fn install(&self, _: Target) -> Result<Installed, InstallFail> {
             self.calls.borrow_mut().push("install".into());
             (self.installed.expect("install não esperado"))()
+        }
+        fn locate_hooks(&self) -> Result<HooksLocated, LocateError> {
+            self.calls.borrow_mut().push("locate_hooks".into());
+            (self.hooks_located.expect("locate_hooks não esperado"))()
+        }
+        fn install_hooks(&self) -> Result<HooksInstalled, InstallFail> {
+            self.calls.borrow_mut().push("install_hooks".into());
+            (self.hooks_installed.expect("install_hooks não esperado"))()
         }
         fn hello_list(&self) -> Result<HelloList, HelloListError> {
             self.calls.borrow_mut().push("hello_list".into());
@@ -1019,6 +1287,363 @@ mod tests {
         assert!(matches!(
             daemon_of(&store, "h-login"),
             Some(Daemon::Failed { .. })
+        ));
+    }
+
+    fn listed() -> Result<HelloList, HelloListError> {
+        Ok(HelloList::Listed {
+            v: 6,
+            app: tyba_ptyd::VERSION.into(),
+            socket: "/run/user/1000/tyba/d.sock".into(),
+            via: hello_list::Via::Forward,
+            sessions: vec![],
+        })
+    }
+
+    fn listed_one() -> Result<HelloList, HelloListError> {
+        Ok(HelloList::Listed {
+            v: 6,
+            app: tyba_ptyd::VERSION.into(),
+            socket: "/run/user/1000/tyba/d.sock".into(),
+            via: hello_list::Via::Forward,
+            sessions: vec![session(ID_A)],
+        })
+    }
+
+    /// Decisão do gate do #516: hooks em falha com o binário conferido, o
+    /// "Remover" é o reparo. Sessões mudadas no clique: continua falha, com
+    /// as vivas novas; confirmadas: apaga.
+    #[test]
+    fn remover_com_hooks_em_falha() {
+        let store = Store::open_in_memory().unwrap();
+        let host = FakeHost {
+            listed: Some(listed_one),
+            hooks_located: Some(|| Ok(HooksLocated::Mismatch { path: "h".into() })),
+            killed: Some(|| {
+                Ok(Reached::Talked {
+                    v: 6,
+                    app: tyba_ptyd::VERSION.into(),
+                    socket: "/tmp/tyba-channel-1000/d.sock".into(),
+                    via: hello_list::Via::Forward,
+                    out: Killed::Changed(vec![session(ID_A), session(ID_B)]),
+                })
+            }),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        check_with(&store, &seen.notify(), "h-rm", &host).unwrap();
+        assert!(matches!(
+            daemon_of(&store, "h-rm"),
+            Some(Daemon::Failed { remove: Some(ref s), .. }) if s.len() == 1
+        ));
+        let err = remove_with(&store, &seen.notify(), "h-rm", &host, &[ID_A]).unwrap_err();
+        assert_eq!(err.code, "remote.sessions_changed");
+        match daemon_of(&store, "h-rm") {
+            Some(Daemon::Failed {
+                remove: Some(s), ..
+            }) => assert_eq!(s.iter().map(|s| s.id).collect::<Vec<_>>(), vec![ID_A, ID_B]),
+            other => panic!("{other:?}"),
+        }
+
+        let host = FakeHost {
+            killed: Some(|| {
+                Ok(Reached::Talked {
+                    v: 6,
+                    app: tyba_ptyd::VERSION.into(),
+                    socket: "/tmp/tyba-channel-1000/d.sock".into(),
+                    via: hello_list::Via::Forward,
+                    out: Killed::Done(2),
+                })
+            }),
+            ..Default::default()
+        };
+        remove_with(&store, &seen.notify(), "h-rm", &host, &[ID_A, ID_B]).unwrap();
+        assert_eq!(host.calls(), vec!["kill_all", "rm"]);
+        assert_eq!(daemon_of(&store, "h-rm"), Some(Daemon::Missing));
+    }
+
+    #[test]
+    fn instalar_leva_a_pasta_de_hooks_junto() {
+        let store = Store::open_in_memory().unwrap();
+        let host = FakeHost {
+            located: Some(|| Ok(Located::Missing { target: T })),
+            installed: Some(|| {
+                Ok(Installed::Installed {
+                    target: T,
+                    path: "p".into(),
+                })
+            }),
+            hooks_installed: Some(|| Ok(HooksInstalled::Installed { path: "h".into() })),
+            hooks_located: Some(|| Ok(HooksLocated::Ready { path: "h".into() })),
+            listed: Some(listed),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        install_with(&store, &seen.notify(), "h-hk", &host, Choice::Once).unwrap();
+        assert_eq!(
+            host.calls(),
+            vec![
+                "locate",
+                "install",
+                "install_hooks",
+                "hello_list",
+                "locate_hooks"
+            ]
+        );
+        assert!(matches!(
+            daemon_of(&store, "h-hk"),
+            Some(Daemon::Installed { .. })
+        ));
+
+        // Binário já pronto: os hooks vão mesmo assim.
+        let host = FakeHost {
+            located: Some(|| {
+                Ok(Located::Ready {
+                    target: T,
+                    path: "p".into(),
+                })
+            }),
+            hooks_installed: Some(|| Ok(HooksInstalled::Installed { path: "h".into() })),
+            hooks_located: Some(|| Ok(HooksLocated::Ready { path: "h".into() })),
+            listed: Some(listed),
+            ..Default::default()
+        };
+        install_with(&store, &seen.notify(), "h-hk", &host, Choice::Once).unwrap();
+        assert_eq!(
+            host.calls(),
+            vec!["locate", "install_hooks", "hello_list", "locate_hooks"]
+        );
+    }
+
+    #[test]
+    fn hooks_que_falham_ou_inseguros_nao_terminam_a_instalacao() {
+        let store = Store::open_in_memory().unwrap();
+        let host = FakeHost {
+            located: Some(|| {
+                Ok(Located::Ready {
+                    target: T,
+                    path: "p".into(),
+                })
+            }),
+            hooks_installed: Some(|| Err(InstallFail::Failed("sftp caiu".into()))),
+            listed: Some(listed),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        let err = install_with(&store, &seen.notify(), "h-hf", &host, Choice::Once).unwrap_err();
+        assert_eq!(err.code, "remote.install_failed");
+        // O binário confere: a falha leva as sessões para o "Remover".
+        assert!(matches!(
+            daemon_of(&store, "h-hf"),
+            Some(Daemon::Failed {
+                remove: Some(_),
+                ..
+            })
+        ));
+
+        // Pasta de hooks insegura: nada tocado, a tela vê a falha com o motivo.
+        let host = FakeHost {
+            located: Some(|| {
+                Ok(Located::Ready {
+                    target: T,
+                    path: "p".into(),
+                })
+            }),
+            hooks_installed: Some(|| {
+                Ok(HooksInstalled::Refused(HooksLocated::Unsafe {
+                    element: Element::HooksDir,
+                    reason: locate::UnsafeReason::Writable,
+                }))
+            }),
+            listed: Some(listed_one),
+            ..Default::default()
+        };
+        install_with(&store, &seen.notify(), "h-hf", &host, Choice::Once).unwrap();
+        assert_eq!(host.calls(), vec!["locate", "install_hooks", "hello_list"]);
+        match daemon_of(&store, "h-hf") {
+            Some(Daemon::Failed {
+                detail,
+                remove: Some(s),
+            }) => {
+                assert!(detail.contains("hooks"), "{detail}");
+                assert_eq!(s.iter().map(|s| s.id).collect::<Vec<_>>(), vec![ID_A]);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Daemon que não atende: sem sessões confirmáveis, sem "Remover".
+        let host = FakeHost {
+            located: Some(|| {
+                Ok(Located::Ready {
+                    target: T,
+                    path: "p".into(),
+                })
+            }),
+            hooks_installed: Some(|| {
+                Ok(HooksInstalled::Refused(HooksLocated::Mismatch {
+                    path: "h".into(),
+                }))
+            }),
+            listed: Some(|| Err(HelloListError::Locate(LocateError::Timeout))),
+            ..Default::default()
+        };
+        install_with(&store, &seen.notify(), "h-hf", &host, Choice::Once).unwrap();
+        assert!(matches!(
+            daemon_of(&store, "h-hf"),
+            Some(Daemon::Failed { remove: None, .. })
+        ));
+
+        // Elo comum ao binário: o mesmo `Unsafe` que a tela já mostra.
+        let host = FakeHost {
+            located: Some(|| {
+                Ok(Located::Ready {
+                    target: T,
+                    path: "p".into(),
+                })
+            }),
+            hooks_installed: Some(|| {
+                Ok(HooksInstalled::Refused(HooksLocated::Unsafe {
+                    element: Element::Chain(locate::Component::TybaDir),
+                    reason: locate::UnsafeReason::NotOwned,
+                }))
+            }),
+            ..Default::default()
+        };
+        install_with(&store, &seen.notify(), "h-hf", &host, Choice::Once).unwrap();
+        assert_eq!(
+            daemon_of(&store, "h-hf"),
+            Some(Daemon::Unsafe {
+                component: locate::Component::TybaDir,
+                reason: locate::UnsafeReason::NotOwned
+            })
+        );
+    }
+
+    #[test]
+    fn conferir_sem_a_pasta_de_hooks_e_sem_daemon() {
+        let store = Store::open_in_memory().unwrap();
+        let host = FakeHost {
+            listed: Some(listed),
+            hooks_located: Some(|| Ok(HooksLocated::Missing)),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        check_with(&store, &seen.notify(), "h-ck", &host).unwrap();
+        assert_eq!(daemon_of(&store, "h-ck"), Some(Daemon::Missing));
+
+        // Erro de caminho não sobrescreve.
+        let host = FakeHost {
+            listed: Some(listed),
+            hooks_located: Some(|| Err(LocateError::Timeout)),
+            ..Default::default()
+        };
+        assert!(check_with(&store, &seen.notify(), "h-ck", &host).is_err());
+        assert_eq!(daemon_of(&store, "h-ck"), Some(Daemon::Missing));
+        assert_eq!(seen.count(), 1);
+    }
+
+    /// Gate do #516 (1): pasta mexida pode estar em uso; não se oferece
+    /// instalar por cima, a tela vê a falha.
+    #[test]
+    fn hooks_mexidos_viram_falha_sem_instalar() {
+        let store = Store::open_in_memory().unwrap();
+        let host = FakeHost {
+            listed: Some(listed),
+            hooks_located: Some(|| Ok(HooksLocated::Mismatch { path: "h".into() })),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        check_with(&store, &seen.notify(), "h-mm", &host).unwrap();
+        assert!(matches!(
+            daemon_of(&store, "h-mm"),
+            Some(Daemon::Failed { .. })
+        ));
+
+        let host = FakeHost {
+            located: Some(|| {
+                Ok(Located::Ready {
+                    target: T,
+                    path: "p".into(),
+                })
+            }),
+            hooks_located: Some(|| Ok(HooksLocated::Mismatch { path: "h".into() })),
+            listed: Some(listed),
+            ..Default::default()
+        };
+        let offered = RefCell::new(None);
+        offer_on_login(
+            &store,
+            &seen.notify(),
+            &|t| *offered.borrow_mut() = Some(t),
+            SessionId::new_v4(),
+            "h-mm",
+            &host,
+            Offer::Install,
+        );
+        assert_eq!(*offered.borrow(), None);
+        assert_eq!(
+            host.calls(),
+            vec!["locate", "locate_hooks", "hello_list"],
+            "nada instalado"
+        );
+        assert!(matches!(
+            daemon_of(&store, "h-mm"),
+            Some(Daemon::Failed { .. })
+        ));
+    }
+
+    #[test]
+    fn login_com_binario_pronto_e_sem_hooks_oferece() {
+        let store = Store::open_in_memory().unwrap();
+        let host = FakeHost {
+            located: Some(|| {
+                Ok(Located::Ready {
+                    target: T,
+                    path: "p".into(),
+                })
+            }),
+            hooks_located: Some(|| Ok(HooksLocated::Missing)),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        let offered = RefCell::new(None);
+        offer_on_login(
+            &store,
+            &seen.notify(),
+            &|t| *offered.borrow_mut() = Some(t),
+            SessionId::new_v4(),
+            "h-lg",
+            &host,
+            Offer::Ask,
+        );
+        assert_eq!(*offered.borrow(), Some(T));
+        assert_eq!(daemon_of(&store, "h-lg"), Some(Daemon::Missing));
+
+        // Com os dois prontos, nada é oferecido.
+        let host = FakeHost {
+            located: Some(|| {
+                Ok(Located::Ready {
+                    target: T,
+                    path: "p".into(),
+                })
+            }),
+            hooks_located: Some(|| Ok(HooksLocated::Ready { path: "h".into() })),
+            ..Default::default()
+        };
+        let offered = RefCell::new(None);
+        offer_on_login(
+            &store,
+            &seen.notify(),
+            &|t| *offered.borrow_mut() = Some(t),
+            SessionId::new_v4(),
+            "h-lg",
+            &host,
+            Offer::Ask,
+        );
+        assert_eq!(*offered.borrow(), None);
+        assert!(matches!(
+            daemon_of(&store, "h-lg"),
+            Some(Daemon::Installed { .. })
         ));
     }
 
