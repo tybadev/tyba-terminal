@@ -9,7 +9,7 @@ import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
 import type { setup } from "./core";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
-import { GIT_SESSION, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
+import { GIT_SESSION, REMOTE_DAEMONS, REMOTE_HOSTS, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -36,6 +36,33 @@ async function settingsPage(label: string) {
     [...document.querySelectorAll<HTMLElement>('nav[aria-label="Seções"] button')].find((b) => b.textContent?.trim() === label),
   );
   item.click();
+}
+
+const REMOTE_SETUP: Parameters<typeof setup>[0] = {
+  branch: "main",
+  hosts: { hosts: REMOTE_HOSTS, groups: [] },
+  remoteDaemons: REMOTE_DAEMONS,
+};
+const REMOTE_PANE_SETUP: Parameters<typeof setup>[0] = {
+  ...REMOTE_SETUP,
+  workspace: "ws-prod-01",
+  sessions: { [ID.prod]: { kind: { type: "ssh", host_id: "host-build" }, title: "build-01" } },
+};
+
+/** Configurações › Integrações, rolada até Hosts SSH. */
+async function remoteSettings() {
+  await settingsPage("Integrações");
+  const title = await waitFor(() => byText("h2", /^Hosts SSH$/));
+  title.scrollIntoView({ block: "start" });
+}
+
+/** O detalhe de build-01 aberto pela seta. */
+async function remoteDetail() {
+  await remoteSettings();
+  const caret = await waitFor(() => document.querySelector<HTMLElement>('button[aria-label="Ver detalhe"]'));
+  caret.click();
+  await sleep(100);
+  byText("h2", /^Hosts SSH$/)?.scrollIntoView({ block: "start" });
 }
 
 /** Estado inicial do core falso por cenário (antes do app montar). */
@@ -66,6 +93,13 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     hosts: { hosts: SSH_HOSTS, groups: SSH_HOST_GROUPS },
     sessions: { [ID.staging]: { kind: { type: "ssh", host_id: "host-prod" } } },
   },
+  // Quadro RemotoR1: Configurações › Hosts SSH com um host por estado do daemon.
+  "settings-remote": REMOTE_SETUP,
+  "settings-remote-detail": REMOTE_SETUP,
+  "settings-remote-remove": REMOTE_SETUP,
+  // Quadros 1 e 3: a sessão integrada de build-01 (a SSH do preview, renomeada).
+  "pane-remote-offer": REMOTE_PANE_SETUP,
+  "pane-remote-installed": REMOTE_PANE_SETUP,
   files: {
     workspace: "ws-tyba-terminal",
     files: {
@@ -149,6 +183,21 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     button.click();
   },
   settings: () => menu("settings"),
+  "settings-remote": remoteSettings,
+  "settings-remote-detail": remoteDetail,
+  "settings-remote-remove": async () => {
+    await remoteDetail();
+    const remove = await waitFor(() => byText("button", /^Remover do servidor$/));
+    remove.click();
+  },
+  "pane-remote-offer": () =>
+    emit("remote-daemon://offer", { session_id: ID.prod, host_id: "host-build", target: "linux_x86_64" }),
+  "pane-remote-installed": () =>
+    emit("remote-daemon://changed", {
+      host_id: "host-build",
+      daemon: REMOTE_DAEMONS["host-build"],
+      installed_in: ID.prod,
+    }),
   "settings-appearance": () => settingsPage("Aparência"),
   "settings-terminal": () => settingsPage("Terminal"),
   "settings-agents": () => settingsPage("Agentes"),

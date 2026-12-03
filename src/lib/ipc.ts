@@ -1487,9 +1487,12 @@ export const remoteDaemonCheck = (hostId: string) =>
 /** "Instalar" (`once`, só esta versão) ou "Sempre neste host" (`always`). */
 export const remoteDaemonInstall = (hostId: string, choice: "once" | "always") =>
   invoke<RemoteHostDaemon>("remote_daemon_install", { hostId, choice });
-/** "Remover do servidor": encerra as sessões, apaga a pasta, volta a perguntar. */
-export const remoteDaemonRemove = (hostId: string) =>
-  invoke<RemoteHostDaemon>("remote_daemon_remove", { hostId });
+/** "Remover do servidor": encerra as sessões, apaga a pasta, volta a perguntar.
+ * `sessionIds` são as vivas que a confirmação mostrou; se as vivas agora
+ * forem outras, nada para e o erro é `remote.sessions_changed` (o estado
+ * novo chega por `remote-daemon://changed`). */
+export const remoteDaemonRemove = (hostId: string, sessionIds: string[]) =>
+  invoke<RemoteHostDaemon>("remote_daemon_remove", { hostId, sessionIds });
 /** "Nunca neste host" (`never`) ou "Permitir" (`ask`). */
 export const remoteDaemonConsent = (hostId: string, consent: "ask" | "never") =>
   invoke<RemoteHostDaemon>("remote_daemon_consent", { hostId, consent });

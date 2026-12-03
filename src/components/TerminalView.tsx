@@ -299,6 +299,12 @@ interface Props {
    */
   remoteNotice?: PaneNotice | null;
   /**
+   * O cartão do daemon remoto (RemotoR1, quadros 1 e 3) quando o painel não
+   * está em blocos: sem lista onde entrar entre o login e o prompt, ele fica
+   * no pé do painel, por cima do terminal, sem bloquear o resto do pane.
+   */
+  paneCard?: React.ReactNode;
+  /**
    * Convite de retomar a conversa nativa do agente numa sessão que morreu com o
    * app anterior. Só o core decide se ele aparece — ver `canResumeAgentSession`.
    *
@@ -538,6 +544,7 @@ export function TerminalView({
   onReclaimFocus,
   onSplit,
   remoteNotice,
+  paneCard,
   resumeNotice,
   previousVersion = false,
   elsewhere = false,
@@ -1463,6 +1470,20 @@ export function TerminalView({
         }
         message={i18n.t(remoteNotice.messageKey, remoteNotice.params)}
       />
+    )}
+    {paneCard && rect && visible && !exited && (
+      <div
+        className="pointer-events-none z-10 flex flex-col justify-end [&>*]:pointer-events-auto"
+        style={{
+          position: "absolute",
+          left: `${rect.left}%`,
+          top: `${rect.top}%`,
+          width: `${rect.width}%`,
+          height: `${rect.height}%`,
+        }}
+      >
+        {paneCard}
+      </div>
     )}
     {shellResumeNotice && rect && visible && !exited && (
       <SessionNoticeBar

@@ -9,8 +9,15 @@ import {
   listHostGroups,
   listHosts,
   onHostsChanged,
+  onRemoteDaemonChanged,
+  remoteDaemonCheck,
+  remoteDaemonConsent,
+  remoteDaemonInstall,
+  remoteDaemonRemove,
+  remoteDaemonStates,
   type Host,
   type HostGroup,
+  type RemoteHostDaemon,
   sshTypedAllow,
   sshTypedDeny,
   sshTypedPrefs,
@@ -20,6 +27,10 @@ import {
 } from "../../lib/ipc";
 import { dayMonth, targetLabel } from "../../lib/typedSsh";
 import { toastError } from "../../lib/toast";
+import { errorCode, translateError } from "../../lib/errors";
+import { confirmedSessionIds } from "../../lib/remoteDaemon";
+import { IS_WINDOWS } from "../../lib/platform";
+import { DaemonCaret, DaemonDetail, DaemonReason, DaemonStatusRight, RemoveDaemonDialog } from "./RemoteDaemon";
 import { SETTING_FIELD, SettingButton, SettingGroup, SettingLine, SettingNote, SettingSegment } from "./rows";
 
 const MODES: { id: TypedSshMode; label: string }[] = [
@@ -43,6 +54,54 @@ export function SshSection() {
   const [hosts, setHosts] = useState<Host[]>([]);
   const [groups, setGroups] = useState<HostGroup[]>([]);
   const [editor, setEditor] = useState<HostDialogState>(null);
+  // O daemon remoto de cada Host (quadro RemotoR1): a última conferência que
+  // o core guardou, sem conectar a nada ao abrir. `null` no Windows: a parte
+  // do daemon não aparece (escolha 10).
+  const [daemons, setDaemons] = useState<Record<string, RemoteHostDaemon> | null>(
+    IS_WINDOWS ? null : {},
+  );
+  const [openDetail, setOpenDetail] = useState<Set<string>>(new Set());
+  const [busyHosts, setBusyHosts] = useState<Set<string>>(new Set());
+  const [removing, setRemoving] = useState<Host | null>(null);
+
+  useEffect(() => {
+    if (IS_WINDOWS) return;
+    void remoteDaemonStates()
+      .then(setDaemons)
+      .catch(() => {});
+    const unlisten = onRemoteDaemonChanged((e) =>
+      setDaemons((prev) => ({ ...(prev ?? {}), [e.host_id]: e.daemon })),
+    );
+    return () => {
+      void unlisten.then((off) => off());
+    };
+  }, []);
+
+  const runDaemon = (
+    hostId: string,
+    call: () => Promise<RemoteHostDaemon>,
+    onSessionsChanged?: () => void,
+  ) => {
+    setBusyHosts((prev) => new Set(prev).add(hostId));
+    void call()
+      .then((next) => setDaemons((prev) => ({ ...(prev ?? {}), [hostId]: next })))
+      .catch((e) => {
+        // As vivas mudaram desde a confirmação: nada parou, e ela reabre
+        // com o número novo (o estado já chegou pelo `changed`).
+        if (onSessionsChanged && errorCode(e) === "remote.sessions_changed") {
+          onSessionsChanged();
+          return;
+        }
+        toastError(t("remoteDaemonActionFailed"), translateError(e, t));
+      })
+      .finally(() =>
+        setBusyHosts((prev) => {
+          const next = new Set(prev);
+          next.delete(hostId);
+          return next;
+        }),
+      );
+  };
 
   useEffect(() => {
     void sshTypedPrefs()
@@ -82,28 +141,90 @@ export function SshSection() {
   if (!prefs) return null;
   return (
     <SettingGroup title={t("cfgGroupSsh")}>
-      {hosts.map((host) => (
-        <SettingLine
-          key={host.id}
-          label={host.alias}
-          hint={
-            <span className="font-mono">
-              {host.username ? `${host.username}@` : ""}
-              {host.hostname}
-              {host.port ? `:${host.port}` : ""}
-            </span>
-          }
-        >
-          <SettingButton
-            tone="ghost"
-            icon={<PenNib size={16} />}
-            onClick={() => setEditor({ mode: "edit", host })}
-            aria-label={t("cfgSshHostEditAria", { host: host.alias })}
+      {hosts.map((host) => {
+        const daemon = daemons?.[host.id];
+        const open = openDetail.has(host.id);
+        const busy = busyHosts.has(host.id);
+        return (
+          <SettingLine
+            key={host.id}
+            label={host.alias}
+            hint={
+              <span className="font-mono">
+                {host.username ? `${host.username}@` : ""}
+                {host.hostname}
+                {host.port ? `:${host.port}` : ""}
+              </span>
+            }
+            below={
+              daemons &&
+              (open && daemon ? (
+                <DaemonDetail
+                  daemon={daemon}
+                  user={host.username}
+                  busy={busy}
+                  onCheck={() => runDaemon(host.id, () => remoteDaemonCheck(host.id))}
+                  onRemove={() => setRemoving(host)}
+                />
+              ) : (
+                <DaemonReason
+                  daemon={daemon}
+                  busy={busy}
+                  onCheck={() => runDaemon(host.id, () => remoteDaemonCheck(host.id))}
+                />
+              ))
+            }
           >
-            {t("cfgSshHostEdit")}
-          </SettingButton>
-        </SettingLine>
-      ))}
+            {daemons && (
+              <DaemonStatusRight
+                daemon={daemon}
+                busy={busy}
+                onInstall={() => runDaemon(host.id, () => remoteDaemonInstall(host.id, "once"))}
+                onAllow={() => runDaemon(host.id, () => remoteDaemonConsent(host.id, "ask"))}
+              />
+            )}
+            <SettingButton
+              tone="ghost"
+              icon={<PenNib size={16} />}
+              onClick={() => setEditor({ mode: "edit", host })}
+              aria-label={t("cfgSshHostEditAria", { host: host.alias })}
+            >
+              {t("cfgSshHostEdit")}
+            </SettingButton>
+            {daemons && (
+              <DaemonCaret
+                daemon={daemon}
+                open={open}
+                onToggle={() =>
+                  setOpenDetail((prev) => {
+                    const next = new Set(prev);
+                    if (!next.delete(host.id)) next.add(host.id);
+                    return next;
+                  })
+                }
+              />
+            )}
+          </SettingLine>
+        );
+      })}
+      {removing && (
+        <RemoveDaemonDialog
+          alias={removing.alias}
+          daemon={daemons?.[removing.id]}
+          busy={busyHosts.has(removing.id)}
+          onCancel={() => setRemoving(null)}
+          onConfirm={() => {
+            const host = removing;
+            const ids = confirmedSessionIds(daemons?.[host.id]);
+            setRemoving(null);
+            runDaemon(
+              host.id,
+              () => remoteDaemonRemove(host.id, ids),
+              () => setRemoving(host),
+            );
+          }}
+        />
+      )}
       <SettingLine>
         <SettingButton icon={<Plus size={16} />} onClick={() => setEditor({ mode: "create" })}>
           {t("cfgSshHostAdd")}

@@ -82,7 +82,16 @@ export function SettingNote({
 }
 
 /** "● Conectado" ao lado de um controle: o estado de agora, não a escolha. */
-export function SettingStatus({ tone, children }: { tone: "green" | "faint" | "amber" | "red"; children: React.ReactNode }) {
+export function SettingStatus({
+  tone,
+  hollow = false,
+  children,
+}: {
+  tone: "green" | "faint" | "amber" | "red";
+  /** Bolinha vazada: nada de pé (ex.: "Sem daemon"). */
+  hollow?: boolean;
+  children: React.ReactNode;
+}) {
   const color = {
     green: "text-tyba-green",
     faint: "text-tyba-text-faint",
@@ -91,7 +100,10 @@ export function SettingStatus({ tone, children }: { tone: "green" | "faint" | "a
   }[tone];
   return (
     <span className={`inline-flex items-center gap-[7px] text-[13px] font-semibold ${color}`}>
-      <i className="block size-2 rounded-full bg-current" aria-hidden />
+      <i
+        className={`block size-2 rounded-full ${hollow ? "shadow-[inset_0_0_0_1.5px_currentColor]" : "bg-current"}`}
+        aria-hidden
+      />
       {children}
     </span>
   );
