@@ -439,7 +439,7 @@ fn decide(
     }
 }
 
-fn kill_group(child: &mut Child) {
+pub(super) fn kill_group(child: &mut Child) {
     // O `ssh` pode ter filhos (ProxyJump, ProxyCommand): o grupo inteiro sai.
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
         // SAFETY: `killpg` só manda um sinal ao grupo que o filho lidera.
@@ -450,7 +450,7 @@ fn kill_group(child: &mut Child) {
     let _ = child.kill();
 }
 
-fn capped(stream: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+pub(super) fn capped(stream: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut stream = stream;
         let mut buf = Vec::new();

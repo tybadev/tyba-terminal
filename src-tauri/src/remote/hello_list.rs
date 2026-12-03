@@ -12,8 +12,11 @@
 //! Servidor com `AllowStreamLocalForwarding no`: o `-O forward` sai 0 e a
 //! recusa só aparece como EOF antes do `hello` (gate do #505). Como o daemon
 //! recém-achado pode ter saído por ociosidade entre o `ensure` e a conexão
-//! (nota do #504), o primeiro EOF refaz o `ensure` uma vez; o segundo é
-//! [`HelloListError::StreamLocalRefused`].
+//! (nota do #504), o primeiro EOF refaz o `ensure` uma vez; o segundo troca
+//! para a ponte por stdio ([`super::bridge`], decisão 6), com o mesmo
+//! binário conferido e o socket do último `ensure`; a ponte que fecha antes
+//! do `hello` refaz o `ensure` uma vez. Só se a segunda ponte também fechar
+//! o erro é [`HelloListError::StreamLocalRefused`].
 //!
 //! Tudo que vem do host é dado não confiável: o `pid` do `ensure`, do
 //! `hello` e de cada PTY nunca sai daqui nem entra em kill ou comparação; o
@@ -61,6 +64,8 @@ pub enum HelloList {
         /// `validate_remote_socket`): onde o daemon mora e se o host tem
         /// linger ([`super::state::without_linger`]).
         socket: String,
+        /// Pelo socket encaminhado ou pela ponte por stdio.
+        via: Via,
         sessions: Vec<RemoteSession>,
     },
 }
@@ -99,8 +104,12 @@ pub enum HelloListError {
     Ensure(LocateError),
     Forward(StreamForwardError),
     /// EOF antes do `hello`, duas vezes: o servidor recusa encaminhar socket
-    /// Unix (`AllowStreamLocalForwarding no`).
-    StreamLocalRefused,
+    /// Unix (`AllowStreamLocalForwarding no`); e a ponte por stdio também
+    /// fechou antes do `hello`. `bridge` é a última linha do stderr dela
+    /// (texto do host, redigido no [`Self::to_app_error`]).
+    StreamLocalRefused {
+        bridge: String,
+    },
     /// O daemon atendeu e o `hello`/`list` falhou.
     Daemon(String),
 }
@@ -111,10 +120,12 @@ impl std::fmt::Display for HelloListError {
             Self::Locate(e) => write!(f, "{e}"),
             Self::Ensure(e) => write!(f, "falha ao achar o daemon no host: {e}"),
             Self::Forward(e) => write!(f, "{e}"),
-            Self::StreamLocalRefused => f.write_str(
+            Self::StreamLocalRefused { bridge } => write!(
+                f,
                 "o servidor SSH recusa encaminhar o socket do daemon \
-                 (AllowStreamLocalForwarding no). Peça ao administrador para \
-                 liberar, ou use a ponte por stdio quando ela estiver disponível",
+                 (AllowStreamLocalForwarding no) e a ponte por stdio também \
+                 falhou ({bridge}). Peça ao administrador para liberar o \
+                 encaminhamento"
             ),
             Self::Daemon(e) => write!(f, "o daemon do host não respondeu como esperado: {e}"),
         }
@@ -129,7 +140,7 @@ impl HelloListError {
             Self::Locate(_) => "remote.locate_failed",
             Self::Ensure(_) => "remote.ensure_failed",
             Self::Forward(_) => "remote.forward_failed",
-            Self::StreamLocalRefused => "remote.stream_local_refused",
+            Self::StreamLocalRefused { .. } => "remote.stream_local_refused",
             Self::Daemon(_) => "remote.daemon_failed",
         }
     }
@@ -292,16 +303,31 @@ impl Deadlined<'_> {
     }
 }
 
+/// No macOS, `setsockopt` num socket cujo outro lado já fechou dá `EINVAL`
+/// (o encaminhamento recusado fecha logo depois do `connect`): é EOF, não
+/// erro do daemon, senão a troca para a ponte não acontece.
+fn closed_as_eof(e: std::io::Error) -> std::io::Error {
+    if e.raw_os_error() == Some(libc::EINVAL) {
+        std::io::Error::new(std::io::ErrorKind::ConnectionReset, e)
+    } else {
+        e
+    }
+}
+
 impl Read for Deadlined<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.left()?))?;
+        self.stream
+            .set_read_timeout(Some(self.left()?))
+            .map_err(closed_as_eof)?;
         (&mut &*self.stream).read(buf)
     }
 }
 
 impl Write for Deadlined<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.left()?))?;
+        self.stream
+            .set_write_timeout(Some(self.left()?))
+            .map_err(closed_as_eof)?;
         (&mut &*self.stream).write(buf)
     }
 
@@ -310,7 +336,22 @@ impl Write for Deadlined<'_> {
     }
 }
 
-/// Um socket com `hello` feito, dentro do prazo da conversa.
+/// Conecta no socket encaminhado. O peer local é o `ssh` (ou quem o socket
+/// encaminhado é): tem de ser do dono.
+fn connect(socket: &Path) -> Result<UnixStream, Talk> {
+    let stream = UnixStream::connect(socket).map_err(|e| Talk::Failed(e.to_string()))?;
+    let own_uid = unsafe { libc::getuid() };
+    let trusted = crate::hook_ipc::peercred::peer_cred(&stream)
+        .is_some_and(|cred| crate::hook_ipc::peercred::is_trusted_peer(&cred, own_uid));
+    if !trusted {
+        return Err(Talk::Failed(
+            "o socket encaminhado não é deste usuário".into(),
+        ));
+    }
+    Ok(stream)
+}
+
+/// Um daemon com `hello` feito, dentro do prazo da conversa.
 struct Talking<'a> {
     out: Deadlined<'a>,
     input: std::io::BufReader<Deadlined<'a>>,
@@ -318,17 +359,10 @@ struct Talking<'a> {
 
 /// `hello` na versão que o `ensure` disse (o `hello`, o `list` e o `kill`
 /// não mudam de forma incompatível entre versões), tudo dentro de `until`.
+/// `stream` é o socket encaminhado (conferido por [`connect`]) ou a ponta
+/// da ponte por stdio.
 fn hello(stream: &UnixStream, v: u32, until: Instant) -> Result<Talking<'_>, Talk> {
     let failed = |e: std::io::Error| Talk::Failed(e.to_string());
-    // O peer local é o `ssh` (ou quem o socket encaminhado é): do dono.
-    let own_uid = unsafe { libc::getuid() };
-    let trusted = crate::hook_ipc::peercred::peer_cred(stream)
-        .is_some_and(|cred| crate::hook_ipc::peercred::is_trusted_peer(&cred, own_uid));
-    if !trusted {
-        return Err(Talk::Failed(
-            "o socket encaminhado não é deste usuário".into(),
-        ));
-    }
     let mut out = Deadlined { stream, until };
     let mut input = std::io::BufReader::new(Deadlined { stream, until });
 
@@ -384,12 +418,11 @@ impl Talking<'_> {
 
 /// `hello` e `list` em cada daemon, tudo dentro de `limit`. Nada mais vai
 /// ao daemon.
-fn hello_and_list(sockets: &[&Path], v: u32, limit: Duration) -> Result<Vec<PtyInfo>, Talk> {
+fn hello_and_list(streams: &[&UnixStream], v: u32, limit: Duration) -> Result<Vec<PtyInfo>, Talk> {
     let until = Instant::now() + limit;
     let mut all = Vec::new();
-    for socket in sockets {
-        let stream = UnixStream::connect(socket).map_err(|e| Talk::Failed(e.to_string()))?;
-        all.extend(hello(&stream, v, until)?.list(1)?);
+    for stream in streams {
+        all.extend(hello(stream, v, until)?.list(1)?);
     }
     Ok(all)
 }
@@ -414,21 +447,18 @@ fn alive_ids(ptys: &[PtyInfo]) -> std::collections::BTreeSet<Uuid> {
 
 /// `hello` e `list` em todos os daemons; com as vivas iguais às
 /// `confirmed`, `kill` de cada sessão listada. As sessões param lá, e o
-/// daemon sem sessão sai sozinho por ociosidade.
+/// daemon sem sessão sai sozinho por ociosidade. Nenhum `kill` sai antes
+/// de todos os `list`: um EOF (que refaz a volta) nunca pega um kill feito.
 fn hello_and_kill_confirmed(
-    sockets: &[&Path],
+    streams: &[&UnixStream],
     v: u32,
     limit: Duration,
     confirmed: &std::collections::BTreeSet<Uuid>,
 ) -> Result<Killed, Talk> {
     let until = Instant::now() + limit;
-    let mut streams = Vec::new();
-    for socket in sockets {
-        streams.push(UnixStream::connect(socket).map_err(|e| Talk::Failed(e.to_string()))?);
-    }
     let mut talks = Vec::new();
     let mut listed = Vec::new();
-    for stream in &streams {
+    for stream in streams {
         let mut talking = hello(stream, v, until)?;
         let ptys = talking.list(1)?;
         listed.extend(ptys.iter().cloned());
@@ -447,6 +477,16 @@ fn hello_and_kill_confirmed(
     Ok(Killed::Done(listed.len()))
 }
 
+/// Por onde a conversa com o daemon passou.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Via {
+    /// O socket encaminhado pelo master (`-O forward`).
+    Forward,
+    /// A ponte por stdio (servidor com `AllowStreamLocalForwarding no`).
+    Bridge,
+}
+
 /// Até onde se chegou no daemon do host.
 #[derive(Debug)]
 pub enum Reached<T> {
@@ -457,15 +497,42 @@ pub enum Reached<T> {
         app: String,
         /// O socket que o `ensure` disse (o do TYBA de mesa, se ele serve).
         socket: String,
+        via: Via,
         out: T,
     },
 }
 
-/// A conversa com os daemons encaminhados: sockets locais, versão, prazo.
-type TalkFn<'a, T> = dyn Fn(&[&Path], u32, Duration) -> Result<T, Talk> + 'a;
+/// A conversa com os daemons: um stream por daemon, versão, prazo.
+type TalkFn<'a, T> = dyn Fn(&[&UnixStream], u32, Duration) -> Result<T, Talk> + 'a;
+
+/// Os sockets dos daemons desta versão que o `ensure` disse: o dele e o
+/// `also`, quando há.
+fn sockets(ensured: &Ensured) -> Vec<&str> {
+    std::iter::once(ensured.socket.as_str())
+        .chain(ensured.also.as_deref())
+        .collect()
+}
+
+fn talked<T>(ensured: Ensured, via: Via, out: T) -> Reached<T> {
+    Reached::Talked {
+        v: ensured.v,
+        app: ensured.app,
+        socket: ensured.socket,
+        via,
+        out,
+    }
+}
+
+/// `_remote ensure` no binário conferido, com prazo, e a linha conferida.
+fn ensure(env: &Env<'_>, alias: &str, path: &str) -> Result<Ensured, HelloListError> {
+    let raw = locate::run_in(env.make, alias, &ensure_command(path), env.deadline)
+        .map_err(HelloListError::Ensure)?;
+    parse_ensure(&raw)
+}
 
 /// `locate` → `ensure` → forward de cada daemon desta versão (o que o
-/// `ensure` disse e o `also`, quando há) → `talk`, com a volta a mais do EOF.
+/// `ensure` disse e o `also`) → `talk`. O primeiro EOF refaz o `ensure` e
+/// o forward; o segundo troca para a ponte ([`via_bridge`]).
 fn with_daemon<T>(
     env: &Env<'_>,
     alias: &str,
@@ -480,27 +547,74 @@ fn with_daemon<T>(
     };
     let mut retried = false;
     loop {
-        let raw = locate::run_in(env.make, alias, &ensure_command(&path), env.deadline)
-            .map_err(HelloListError::Ensure)?;
-        let ensured = parse_ensure(&raw)?;
-        let mut forwarded = vec![Forwarded::open(env, alias, &ensured.socket)?];
-        if let Some(also) = &ensured.also {
-            forwarded.push(Forwarded::open(env, alias, also)?);
-        }
-        let locals: Vec<&Path> = forwarded.iter().map(Forwarded::local).collect();
-        match talk(&locals, ensured.v, env.talk_deadline) {
-            Ok(out) => {
-                return Ok(Reached::Talked {
-                    v: ensured.v,
-                    app: ensured.app,
-                    socket: ensured.socket,
-                    out,
-                })
-            }
+        let ensured = ensure(env, alias, &path)?;
+        let forwarded = sockets(&ensured)
+            .into_iter()
+            .map(|socket| Forwarded::open(env, alias, socket))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = forwarded
+            .iter()
+            .map(|f| connect(f.local()))
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|streams| {
+                let refs: Vec<&UnixStream> = streams.iter().collect();
+                talk(&refs, ensured.v, env.talk_deadline)
+            });
+        match result {
+            Ok(out) => return Ok(talked(ensured, Via::Forward, out)),
             // O daemon pode ter saído por ociosidade logo depois do
             // `ensure`: mais uma volta, com o encaminhamento refeito.
             Err(Talk::Eof) if !retried => retried = true,
-            Err(Talk::Eof) => return Err(HelloListError::StreamLocalRefused),
+            Err(Talk::Eof) => {
+                drop(forwarded);
+                return via_bridge(env, alias, &path, ensured, talk);
+            }
+            Err(Talk::Failed(e)) => return Err(HelloListError::Daemon(e)),
+        }
+    }
+}
+
+/// Plano B: o servidor recusou o encaminhamento duas vezes. A mesma conversa
+/// (com o mesmo prazo) por uma ponte por stdio para cada daemon (o do
+/// `ensure` e o `also`); lá, o `tyba-ptyd _remote bridge` só repassa com a
+/// pasta privada, a entrada um socket e o peer do mesmo usuário. As pontes
+/// saem com o grupo no `Drop`. O `ensure` não estica a vida do daemon (gate
+/// do #511): ele pode sair por ociosidade logo antes da ponte conectar, e a
+/// ponte fecha antes do `hello`. Então, no primeiro EOF, mais um `ensure` e
+/// mais pontes; só o segundo EOF é [`HelloListError::StreamLocalRefused`].
+fn via_bridge<T>(
+    env: &Env<'_>,
+    alias: &str,
+    path: &str,
+    mut ensured: Ensured,
+    talk: &TalkFn<'_, T>,
+) -> Result<Reached<T>, HelloListError> {
+    let mut retried = false;
+    loop {
+        let bridges = sockets(&ensured)
+            .into_iter()
+            .map(|socket| super::bridge::Bridge::open(env.make, alias, path, socket))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| HelloListError::StreamLocalRefused {
+                bridge: e.to_string(),
+            })?;
+        let streams: Vec<&UnixStream> = bridges.iter().map(|b| b.stream()).collect();
+        match talk(&streams, ensured.v, env.talk_deadline) {
+            Ok(out) => return Ok(talked(ensured, Via::Bridge, out)),
+            Err(Talk::Eof) if !retried => {
+                retried = true;
+                drop(bridges);
+                ensured = ensure(env, alias, path)?;
+            }
+            Err(Talk::Eof) => {
+                let bridge = bridges
+                    .into_iter()
+                    .map(super::bridge::Bridge::finish)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(HelloListError::StreamLocalRefused { bridge });
+            }
             Err(Talk::Failed(e)) => return Err(HelloListError::Daemon(e)),
         }
     }
@@ -517,11 +631,13 @@ pub(crate) fn hello_list_with(
             v,
             app,
             socket,
+            via,
             out,
         } => HelloList::Listed {
             v,
             app,
             socket,
+            via,
             sessions: out.into_iter().map(RemoteSession::from).collect(),
         },
     })
@@ -619,6 +735,32 @@ while True:
     r.connect(remote)
     threading.Thread(target=pipe, args=(c, r), daemon=True).start()
     threading.Thread(target=pipe, args=(r, c), daemon=True).start()
+"#;
+
+    /// A ponte falsa do lado "remoto": stdin → socket e socket → stdout até
+    /// um lado fechar, como o `tyba-ptyd _remote bridge`.
+    const BRIDGE: &str = r#"
+import os, socket, sys, threading
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+def up():
+    while True:
+        d = os.read(0, 65536)
+        if not d:
+            break
+        s.sendall(d)
+    try:
+        s.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+threading.Thread(target=up, daemon=True).start()
+out = sys.stdout.buffer
+while True:
+    d = s.recv(65536)
+    if not d:
+        break
+    out.write(d)
+    out.flush()
 "#;
 
     fn chmod(path: &Path, mode: u32) {
@@ -765,8 +907,25 @@ while True:
             std::fs::create_dir_all(&install).unwrap();
             chmod(&home.path().join(".tyba"), 0o700);
             chmod(&install, 0o700);
+            std::fs::write(s.join("bridge.py"), BRIDGE).unwrap();
+            // `_remote ensure` imprime `ensure-out`; `_remote bridge` faz o
+            // papel do `tyba-ptyd` (testado de verdade no crate) com o
+            // [`BRIDGE`], ou falha com `bridge-fail` no stderr (sempre, ou
+            // só a primeira vez com `bridge-fail-once`: o daemon que saiu
+            // ocioso logo antes), ou trava com `bridge-hang`. Cada modo anota
+            // o argv em `<modo>-argv`.
             let binary = format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{s}/ensure-argv'\ncat '{s}/ensure-out'\n",
+                "#!/bin/sh\n\
+                 S='{s}'\n\
+                 printf '%s\\n' \"$*\" >> \"$S/$2-argv\"\n\
+                 if [ \"$2\" = bridge ]; then\n\
+                   [ -f \"$S/bridge-fail-once\" ] && {{ rm \"$S/bridge-fail-once\"; \
+                 echo 'tyba-ptyd: Connection refused' >&2; exit 1; }}\n\
+                   [ -f \"$S/bridge-fail\" ] && {{ cat \"$S/bridge-fail\" >&2; exit 1; }}\n\
+                   [ -f \"$S/bridge-hang\" ] && exec sleep 30\n\
+                   exec python3 \"$S/bridge.py\" \"$4\"\n\
+                 fi\n\
+                 cat \"$S/ensure-out\"\n",
                 s = s.display()
             );
             let binary_sha = Sha256::digest(binary.as_bytes()).into();
@@ -864,6 +1023,14 @@ while True:
             self.lines("ensure-argv").len()
         }
 
+        fn bridges(&self) -> usize {
+            self.lines("bridge-argv").len()
+        }
+
+        fn bridge_fails_with(&self, stderr: &str) {
+            std::fs::write(self.state.path().join("bridge-fail"), stderr).unwrap();
+        }
+
         fn forwards(&self) -> usize {
             self.lines("argv")
                 .iter()
@@ -910,11 +1077,13 @@ while True:
                 v,
                 app,
                 socket,
+                via,
                 sessions,
             } => {
                 assert_eq!(*v, PROTOCOL_VERSION);
                 assert_eq!(app, "9.9.9");
                 assert_eq!(socket, &daemon.socket().display().to_string());
+                assert_eq!(*via, Via::Forward);
                 assert_eq!(sessions.len(), 1);
                 assert_eq!(sessions[0].id, id);
                 assert!(sessions[0].alive);
@@ -1057,20 +1226,235 @@ while True:
     }
 
     #[test]
-    fn eof_antes_do_hello_duas_vezes_e_stream_local_refused() {
+    fn einval_do_socket_fechado_e_eof() {
+        let einval = std::io::Error::from_raw_os_error(libc::EINVAL);
+        assert!(is_eof(&closed_as_eof(einval)));
+        let other = std::io::Error::from_raw_os_error(libc::EACCES);
+        assert!(!is_eof(&closed_as_eof(other)));
+    }
+
+    /// Encaixe com o #511: servidor sem StreamLocal e os dois daemons desta
+    /// versão (o de mesa e o `also`). Listar e remover vão pela ponte, uma
+    /// para cada socket, com os ids confirmados valendo do mesmo jeito.
+    #[test]
+    fn kill_all_pela_ponte_alcanca_os_dois_daemons() {
+        let desktop = Daemon::start();
+        let remote = Daemon::start();
+        let a = desktop.spawn_with_token("token-sintetico-a");
+        let b = remote.spawn_with_token("token-sintetico-b");
+        let host = FakeHost::new("eof");
+        host.ensure_says_both(&desktop.socket(), &remote.socket(), "9.9.9");
+
+        match host.run().unwrap() {
+            HelloList::Listed { via, sessions, .. } => {
+                assert_eq!(via, Via::Bridge);
+                assert_eq!(sessions.len(), 2, "{sessions:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut sockets = host.lines("bridge-argv");
+        sockets.sort();
+        let mut want = vec![
+            format!("_remote bridge --socket {}", desktop.socket().display()),
+            format!("_remote bridge --socket {}", remote.socket().display()),
+        ];
+        want.sort();
+        assert_eq!(sockets, want, "uma ponte por daemon");
+
+        // Só a de mesa confirmada: a do remoto viva muda a conta, nada para.
+        match host.run_kill_all(&[a]).unwrap() {
+            Reached::Talked {
+                via: Via::Bridge,
+                out: Killed::Changed(now),
+                ..
+            } => assert_eq!(now.len(), 2),
+            other => panic!("{other:?}"),
+        }
+        match host.run_kill_all(&[a, b]).unwrap() {
+            Reached::Talked { via, out, .. } => {
+                assert_eq!(via, Via::Bridge);
+                assert_eq!(out, Killed::Done(2));
+            }
+            other => panic!("{other:?}"),
+        }
+        match host.run().unwrap() {
+            HelloList::Listed { sessions, .. } => assert!(sessions.is_empty(), "{sessions:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Túnel e ponte recusados no "Remover": erro, nada encerrado.
+    #[test]
+    fn kill_all_com_tunel_e_ponte_recusados_e_erro() {
         let daemon = Daemon::start();
+        let a = daemon.spawn_with_token("token-sintetico-a");
+        let host = FakeHost::new("eof");
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        host.bridge_fails_with("tyba-ptyd: recusado\n");
+
+        let err = host.run_kill_all(&[a]).unwrap_err();
+        assert!(
+            matches!(&err, HelloListError::StreamLocalRefused { .. }),
+            "{err:?}"
+        );
+        // Ninguém encerrou a sessão.
+        let (out, mut input) = daemon.client();
+        let mut w = &out;
+        write_frame(&mut w, &Frame::new(Request::List { seq: 1 })).unwrap();
+        match read_frame::<Reply>(&mut input).unwrap() {
+            Some(Frame {
+                header: Reply::Ptys { ptys, .. },
+                ..
+            }) => assert!(ptys.iter().any(|p| p.id == a && p.exited.is_none())),
+            other => panic!("{other:?}"),
+        }
+        daemon.kill(a);
+    }
+
+    /// Servidor sem StreamLocal: o forward sempre dá EOF, e a ponte por
+    /// stdio, com o binário conferido e o socket do `ensure`, lista.
+    #[test]
+    fn forward_sempre_eof_cai_na_ponte_e_lista() {
+        let daemon = Daemon::start();
+        let token = "token-sintetico-de-teste";
+        let id = daemon.spawn_with_token(token);
         let host = FakeHost::new("eof");
         host.ensure_says(&daemon.socket(), "9.9.9");
 
-        let err = host.run().unwrap_err();
+        let got = host.run();
+        daemon.kill(id);
+        let got = got.unwrap();
 
-        assert!(matches!(err, HelloListError::StreamLocalRefused), "{err:?}");
+        match &got {
+            HelloList::Listed {
+                v,
+                app,
+                via,
+                sessions,
+                ..
+            } => {
+                assert_eq!(*v, PROTOCOL_VERSION);
+                assert_eq!(app, "9.9.9");
+                assert_eq!(*via, Via::Bridge);
+                assert_eq!(sessions.len(), 1);
+                assert_eq!(sessions[0].id, id);
+            }
+            other => panic!("{other:?}"),
+        }
+        let json = serde_json::to_string(&got).unwrap();
+        assert!(!json.contains(token), "{json}");
+        assert!(!json.contains("pid") && !json.contains("meta"), "{json}");
+
         assert_eq!(host.ensures(), 2, "o ensure refeito uma vez");
         assert_eq!(host.forwards(), 2);
-        host.assert_forward_undone();
+        assert_eq!(host.bridges(), 1, "a ponte, uma vez");
+        assert_eq!(
+            host.lines("bridge-argv"),
+            vec![format!(
+                "_remote bridge --socket {}",
+                daemon.socket().display()
+            )]
+        );
+        let exec = host
+            .lines("argv")
+            .into_iter()
+            .find(|l| l.contains("tyba-bridge"))
+            .expect("a ponte passou pelo ssh");
+        assert!(
+            exec.contains("-- host-de-teste sh -c "),
+            "-- antes do alias: {exec}"
+        );
+        assert!(
+            exec.ends_with(&format!(
+                " tyba-bridge '.tyba/remote-server/tyba-ptyd-9.9.9' '{}'",
+                daemon.socket().display()
+            )),
+            "o caminho que o locate conferiu e o socket do ensure: {exec}"
+        );
+        let argv = host.lines("argv");
+        assert!(
+            argv[argv.len() - 2].starts_with("-O cancel") && argv[argv.len() - 1] == exec,
+            "o forward foi desfeito antes da ponte: {argv:?}"
+        );
+        assert!(!host.state.path().join("relay.pid").exists());
+    }
+
+    /// O daemon saiu ocioso logo antes da ponte conectar (a primeira ponte
+    /// vê `Connection refused`): mais um `ensure`, mais uma ponte, e lista.
+    #[test]
+    fn primeira_ponte_sem_daemon_refaz_o_ensure_e_lista() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("eof");
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        std::fs::write(host.state.path().join("bridge-fail-once"), "").unwrap();
+
+        let got = host.run().unwrap();
+
+        assert!(matches!(got, HelloList::Listed { .. }), "{got:?}");
+        assert_eq!(host.ensures(), 3, "mais um ensure antes da segunda ponte");
+        assert_eq!(host.forwards(), 2);
+        assert_eq!(host.bridges(), 2);
+    }
+
+    #[test]
+    fn forward_e_ponte_recusados_e_stream_local_refused_redigido() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("eof");
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        host.bridge_fails_with("tyba-ptyd: recusado sk-abcdef1234567890ABCDEFghijkl\n");
+
+        let err = host.run().unwrap_err();
+
+        assert!(
+            matches!(&err, HelloListError::StreamLocalRefused { bridge } if bridge.contains("recusado")),
+            "{err:?}"
+        );
+        assert_eq!(host.ensures(), 3, "mais um ensure antes da segunda ponte");
+        assert_eq!(host.forwards(), 2);
+        assert_eq!(host.bridges(), 2, "a ponte refeita uma vez só");
         let app = err.to_app_error();
         assert_eq!(app.code, "remote.stream_local_refused");
         assert!(app.params["detail"].contains("AllowStreamLocalForwarding"));
+        assert!(app.params["detail"].contains("recusado"), "{app:?}");
+        assert!(!app.params["detail"].contains("sk-abcdef"), "{app:?}");
+    }
+
+    /// O `ssh` da ponte (e o que ele subiu no grupo) sai no `Drop`.
+    #[test]
+    fn ponte_derruba_o_grupo_do_ssh_no_drop() {
+        let host = FakeHost::new("relay");
+        std::fs::write(host.state.path().join("bridge-hang"), "").unwrap();
+        let ssh = host.ssh.clone();
+        let make = move || Command::new(&ssh);
+        let bridge = super::super::bridge::Bridge::open(
+            &make,
+            "host-de-teste",
+            ".tyba/remote-server/tyba-ptyd-9.9.9",
+            "/tmp/tyba-teste/d.sock",
+        )
+        .unwrap();
+        let pgid = bridge.pid() as libc::pid_t;
+        let started = Instant::now();
+        while host.bridges() == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "a ponte não subiu"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: sinal 0 só pergunta se o grupo existe.
+        assert_eq!(unsafe { libc::killpg(pgid, 0) }, 0, "o grupo está de pé");
+
+        drop(bridge);
+
+        let started = Instant::now();
+        while unsafe { libc::killpg(pgid, 0) } == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "o grupo da ponte sobreviveu ao drop"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

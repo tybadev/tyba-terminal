@@ -5,6 +5,9 @@
 //! - `tyba-ptyd _remote ensure [--socket <caminho>]` — acha ou sobe o daemon
 //!   e imprime `{"socket", "v", "app", "pid"}` numa linha (mais `"also"`
 //!   quando o daemon do remoto está vivo ao lado do de mesa).
+//! - `tyba-ptyd _remote bridge --socket <caminho>` — repassa stdin/stdout
+//!   para o socket do daemon (plano B do servidor sem StreamLocal); o
+//!   `--socket` é obrigatório.
 //!
 //! Sem `--socket`, o endereço é o do remoto ([`tyba_ptyd::paths::remote_daemon_sockets`]).
 //! Com `--socket`, o caminho é absoluto e a pasta já é privada.
@@ -38,9 +41,11 @@ fn dispatch(args: &[std::ffi::OsString]) -> i32 {
     let (mode, rest) = match words.as_slice() {
         [Some("_daemon"), ..] => ("daemon", &args[1..]),
         [Some("_remote"), Some("ensure"), ..] => ("ensure", &args[2..]),
+        [Some("_remote"), Some("bridge"), ..] => ("bridge", &args[2..]),
         _ => return usage(),
     };
     let (socket, desktop, create_dir) = match rest {
+        [] if mode == "bridge" => return usage(),
         [] => {
             let sockets = tyba_ptyd::paths::remote_daemon_sockets(TAG);
             (sockets.socket, sockets.desktop, true)
@@ -57,6 +62,15 @@ fn dispatch(args: &[std::ffi::OsString]) -> i32 {
     };
     if mode == "daemon" {
         return tyba_ptyd::run::run(&socket);
+    }
+    if mode == "bridge" {
+        return match tyba_ptyd::remote::bridge(&socket, std::io::stdin(), std::io::stdout()) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("tyba-ptyd: {e}");
+                1
+            }
+        };
     }
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
@@ -98,6 +112,9 @@ fn explicit_socket(socket: &std::path::Path) -> Result<(), String> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn usage() -> i32 {
-    eprintln!("uso: tyba-ptyd _daemon [--socket <caminho>] | _remote ensure [--socket <caminho>]");
+    eprintln!(
+        "uso: tyba-ptyd _daemon [--socket <caminho>] | _remote ensure [--socket <caminho>] \
+         | _remote bridge --socket <caminho>"
+    );
     2
 }

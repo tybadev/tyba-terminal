@@ -224,6 +224,71 @@ pub fn ensure(
     }
 }
 
+/// `tyba-ptyd _remote bridge --socket <socket>` (plano B do remoto, decisão
+/// 6): o servidor SSH recusa encaminhar socket Unix
+/// (`AllowStreamLocalForwarding no`), então o app fala com o daemon pelo
+/// stdin/stdout de um exec do `ssh`, e esta ponte repassa os bytes
+/// `input` → socket e socket → `output` até um dos lados fechar. Nada além
+/// do próprio binário roda no servidor (sem `socat`/`nc`).
+///
+/// A mesma regra do `ensure` ([`inspect`]): caminho absoluto, pasta privada
+/// conferida (do usuário, 0700, sem symlink; só olha) e a entrada um SOCKET
+/// por `lstat`; depois de conectar, o peer tem de ser do mesmo usuário. A
+/// ponte nunca repassa para um caminho fora de uma pasta assim.
+pub fn bridge(
+    socket: &Path,
+    input: impl std::io::Read + Send + 'static,
+    output: impl std::io::Write,
+) -> Result<(), String> {
+    if !socket.is_absolute() {
+        return Err(format!(
+            "a ponte precisa de caminho absoluto: {}",
+            socket.display()
+        ));
+    }
+    if inspect(socket)? == Endpoint::Absent {
+        return Err(format!("{} não existe", socket.display()));
+    }
+    let stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    let own_uid = unsafe { libc::getuid() };
+    let trusted = crate::peercred::peer_cred(&stream)
+        .is_some_and(|cred| crate::peercred::is_trusted_peer(&cred, own_uid));
+    if !trusted {
+        return Err("o socket do daemon não é deste usuário".into());
+    }
+    let to_daemon = stream.try_clone().map_err(|e| e.to_string())?;
+    // Fim do `input` (o app fechou): meia-volta no socket, e o daemon fecha
+    // a conexão, o que encerra o laço de baixo.
+    std::thread::spawn(move || {
+        let mut input = input;
+        let mut to_daemon = to_daemon;
+        let _ = pump(&mut input, &mut to_daemon);
+        let _ = to_daemon.shutdown(std::net::Shutdown::Write);
+    });
+    let mut from_daemon = stream;
+    let mut output = output;
+    // Saída fechada (o `ssh` caiu) também é o fim, não um erro.
+    let _ = pump(&mut from_daemon, &mut output);
+    let _ = from_daemon.shutdown(std::net::Shutdown::Both);
+    Ok(())
+}
+
+/// Copia até o EOF, com `flush` a cada bloco: o stdout do Rust é por linha,
+/// e um frame do protocolo não termina em quebra de linha.
+fn pump(from: &mut impl std::io::Read, to: &mut impl std::io::Write) -> std::io::Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        to.write_all(&buf[..n])?;
+        to.flush()?;
+    }
+}
+
 /// O stderr do daemon que já saiu, numa linha e com teto: é o motivo real
 /// (pasta recusada, trava, etc.).
 fn child_stderr(child: &mut std::process::Child) -> String {
@@ -289,6 +354,53 @@ mod tests {
             line,
             r#"{"socket":"/tmp/tyba-channel-1000/daemon-v6-2.0.0.sock","v":6,"app":"2.0.0","pid":4242}"#
         );
+    }
+
+    /// A ponte repassa nos dois sentidos e termina quando a entrada fecha
+    /// (meia-volta no socket, o outro lado fecha).
+    #[test]
+    fn bridge_pumps_both_ways_until_input_closes() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .prefix("tpb")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.path().join("e.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // Eco: devolve tudo e fecha no EOF.
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut all = Vec::new();
+            conn.read_to_end(&mut all).unwrap();
+            conn.write_all(&all).unwrap();
+        });
+        let mut out = Vec::new();
+        bridge(
+            &socket,
+            std::io::Cursor::new(b"frame\0sem quebra".to_vec()),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, b"frame\0sem quebra");
+    }
+
+    #[test]
+    fn bridge_refuses_relative_and_missing_sockets() {
+        let err = bridge(Path::new("rel.sock"), std::io::empty(), std::io::sink()).unwrap_err();
+        assert!(err.contains("absoluto"), "{err}");
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = bridge(
+            &dir.path().join("x.sock"),
+            std::io::empty(),
+            std::io::sink(),
+        )
+        .unwrap_err();
+        assert!(err.contains("não existe"), "{err}");
     }
 
     #[test]
