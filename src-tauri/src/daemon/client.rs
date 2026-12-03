@@ -384,8 +384,19 @@ fn handshake(
 ) -> Result<(UnixStream, BufReader<UnixStream>, u32), OpenError> {
     let deadlines = connector.deadlines();
     let own_uid = unsafe { libc::getuid() };
-    let trusted = crate::hook_ipc::peercred::peer_cred(&stream)
-        .is_some_and(|cred| crate::hook_ipc::peercred::is_trusted_peer(&cred, own_uid));
+    let cred = crate::hook_ipc::peercred::peer_cred(&stream);
+    // No remoto, credencial ilegível = o lado de lá já fechou (o `ssh` larga
+    // o socket encaminhado quando o servidor recusa o túnel, e no macOS o pid
+    // do par passa a dar ENOTCONN): `Closed`, como um EOF no `hello`, para o
+    // chamador trocar de caminho; o socket não é lido. O local segue tratando
+    // isso como falha.
+    if cred.is_none() && connector.is_remote() {
+        return Err(OpenError::Closed(
+            "o socket do daemon fechou antes da conferência".into(),
+        ));
+    }
+    let trusted =
+        cred.is_some_and(|cred| crate::hook_ipc::peercred::is_trusted_peer(&cred, own_uid));
     if !trusted {
         return Err(OpenError::Failed(
             "o socket do daemon não é deste usuário".into(),
