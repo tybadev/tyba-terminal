@@ -112,6 +112,17 @@ describe("produces / accepts", () => {
     expect(accepts(manualHook.kind, integrations)).toHaveLength(6);
   });
 
+  test("OpenCode sem MCP do Orbit: nada de plano, controla, conversa nem memória", () => {
+    const opencode = { ...claude.kind, runner: "opencode" } as const;
+    expect(produces(opencode, integrations)).toEqual(["context", "diff"]);
+    expect(accepts(opencode, integrations)).toEqual(["context", "diff", "file", "log", "json", "url"]);
+    // Nota não recebe memória nem plano dele; conversa não liga nos dois sentidos.
+    expect(connectionKinds(opencode, note.kind, integrations)).toEqual([]);
+    expect(connectionKinds(opencode, claude.kind, integrations)).toEqual(["context", "diff"]);
+    expect(connectionKinds(claude.kind, opencode, integrations)).toEqual(["context", "diff"]);
+    expect(connectionKinds(opencode, { type: "browser", url: "" }, integrations)).toEqual([]);
+  });
+
   test("integração apagada não produz nem aceita nada", () => {
     const orphan = { type: "integration", integrationId: "sumiu", dir: "" } as const;
     expect(produces(orphan, integrations)).toEqual([]);

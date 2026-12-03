@@ -395,6 +395,11 @@ pub enum OrbitError {
     RoleInstructionsTooLong(String),
     #[error("nó \"{0}\": {reason}", reason = OPENCODE_NOT_RELEASED)]
     RunnerNotReleased(String),
+    #[error(
+        "ligação {edge}: o OpenCode (nó \"{node}\") não tem as ferramentas do Orbit; \
+         plano, memória, conversa e controla não valem para ele"
+    )]
+    OpencodeWithoutOrbitTools { edge: String, node: String },
 }
 
 /// O título do nó entra no bloco que outro agente recebe ("mensagem de
@@ -537,12 +542,38 @@ pub fn rename_role_in(graph: &mut Graph, from: &str, to: &str) -> usize {
     n
 }
 
+/// Ligações que só andam pelas ferramentas do Orbit (MCP): plano
+/// (`orbit_plan`), memória (`orbit_note_*`), conversa (`orbit_send`,
+/// `orbit_peers`) e controla (as do navegador).
+pub(crate) fn needs_orbit_tools(kind: EdgeKind) -> bool {
+    matches!(
+        kind,
+        EdgeKind::Plan | EdgeKind::Memory | EdgeKind::Talk | EdgeKind::Control
+    )
+}
+
+/// Agente OpenCode: sem MCP do Orbit no v1 (dono, 2026-12-02).
+fn is_opencode(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Agent {
+            runner: Runner::Opencode,
+            ..
+        }
+    )
+}
+
 /// O que o nó produz (tabela de rules).
 pub(crate) fn produces(
     kind: &NodeKind,
     integrations: &HashMap<&str, &Integration>,
 ) -> Vec<EdgeKind> {
     match kind {
+        // Só o que sai do turno, sem as ligações das ferramentas do Orbit.
+        NodeKind::Agent {
+            runner: Runner::Opencode,
+            ..
+        } => vec![EdgeKind::Context, EdgeKind::Diff],
         NodeKind::Agent { .. } => vec![
             EdgeKind::Context,
             EdgeKind::Diff,
@@ -575,6 +606,11 @@ pub(crate) fn accepts(
     integrations: &HashMap<&str, &Integration>,
 ) -> Vec<EdgeKind> {
     match kind {
+        // Sem conversa: responder pede `orbit_send`.
+        NodeKind::Agent {
+            runner: Runner::Opencode,
+            ..
+        } => EdgeKind::data(),
         NodeKind::Agent { .. } => {
             let mut kinds = EdgeKind::data();
             kinds.push(EdgeKind::Talk);
@@ -717,6 +753,14 @@ pub fn validate_structure(graph: &Graph, integrations: &[Integration]) -> Result
         let to = lookup(&edge.to)?;
         if edge.from == edge.to {
             return Err(OrbitError::Cycle(edge.id.clone()));
+        }
+        if needs_orbit_tools(edge.kind) {
+            if let Some(oc) = [from, to].into_iter().find(|n| is_opencode(&n.kind)) {
+                return Err(OrbitError::OpencodeWithoutOrbitTools {
+                    edge: edge.id.clone(),
+                    node: title_or_id(oc),
+                });
+            }
         }
         if !produces(&from.kind, &by_id).contains(&edge.kind) {
             return Err(OrbitError::NotProduced {
@@ -1228,6 +1272,52 @@ mod tests {
         validate_graph(&graph(vec![a], vec![]), &[]).unwrap();
         assert!(Runner::Opencode.released());
         assert!(Runner::Claude.released() && Runner::Codex.released());
+    }
+
+    /// Sem MCP do Orbit no OpenCode: plano, memória, conversa e controla
+    /// são recusados nos dois sentidos, com o motivo; contexto e diff valem.
+    #[test]
+    fn opencode_agent_takes_only_links_without_orbit_tools() {
+        let opencode = |id: &str| {
+            let mut a = agent(id);
+            if let NodeKind::Agent { runner, .. } = &mut a.kind {
+                *runner = Runner::Opencode;
+            }
+            a
+        };
+        let refused = [
+            (opencode("o"), note("n"), EdgeKind::Plan),
+            (opencode("o"), note("n"), EdgeKind::Memory),
+            (opencode("o"), browser("b", ""), EdgeKind::Control),
+            (opencode("o"), agent("c"), EdgeKind::Talk),
+            (agent("c"), opencode("o"), EdgeKind::Talk),
+        ];
+        for (from, to, kind) in refused {
+            let e = edge("e", &from.id, &to.id, kind);
+            let err = validate_graph(&graph(vec![from, to], vec![e]), &[]).unwrap_err();
+            assert_eq!(
+                err,
+                OrbitError::OpencodeWithoutOrbitTools {
+                    edge: "e".into(),
+                    node: "o".into(),
+                },
+                "{kind:?}"
+            );
+            assert!(err.to_string().contains("ferramentas do Orbit"), "{err}");
+        }
+        let none = HashMap::new();
+        assert_eq!(
+            produces(&opencode("o").kind, &none),
+            vec![EdgeKind::Context, EdgeKind::Diff]
+        );
+        assert_eq!(accepts(&opencode("o").kind, &none), EdgeKind::data());
+        for (from, to, kind) in [
+            (opencode("o"), agent("c"), EdgeKind::Context),
+            (agent("c"), opencode("o"), EdgeKind::Diff),
+        ] {
+            let e = edge("e", &from.id, &to.id, kind);
+            validate_graph(&graph(vec![from, to], vec![e]), &[]).unwrap();
+        }
     }
 
     #[test]

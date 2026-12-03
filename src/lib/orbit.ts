@@ -400,6 +400,8 @@ export const integrationsById = (list: readonly Integration[]): IntegrationsById
 export function produces(kind: NodeKind, integrations: IntegrationsById): EdgeKind[] {
   switch (kind.type) {
     case "agent":
+      // OpenCode sem MCP do Orbit (dono, 2026-12-02): só o que sai do turno.
+      if (kind.runner === "opencode") return ["context", "diff"];
       return ["context", "diff", "plan", "control", "talk", "memory"];
     case "process":
       // A url só fica disponível quando a sessão do processo abre porta.
@@ -424,6 +426,8 @@ export function produces(kind: NodeKind, integrations: IntegrationsById): EdgeKi
 export function accepts(kind: NodeKind, integrations: IntegrationsById): EdgeKind[] {
   switch (kind.type) {
     case "agent":
+      // Sem conversa no OpenCode: responder pede `orbit_send`.
+      if (kind.runner === "opencode") return [...DATA_KINDS];
       return [...DATA_KINDS, "talk"];
     case "process":
       return [...DATA_KINDS];

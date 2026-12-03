@@ -4153,7 +4153,11 @@ impl<H: RunHost> Runs<H> {
                 ..
             }
         );
-        let tools = Some(self.tool_handler(run_id, &start.node.id, !start.created && !no_create));
+        // Sem MCP do Orbit no OpenCode no v1 (dono, 2026-12-02): sem
+        // ToolHandler, o `OrbitTool` no socket dele é recusado e o `$BROWSER`
+        // do Orbit não entra no env.
+        let tools = (runner != Runner::Opencode)
+            .then(|| self.tool_handler(run_id, &start.node.id, !start.created && !no_create));
         let launch = AgentLaunch {
             title: start.node.title.clone(),
             cwd: start.node_dir.clone(),
@@ -10445,6 +10449,8 @@ mod tests {
         let run = wait_orchestrating(&runs, &run.id, "a");
         let launch = host.agents.lock()[0].clone();
         assert_eq!(launch.runner, Runner::Opencode);
+        // Sem as ferramentas do Orbit: nenhum ToolHandler atende o socket.
+        assert!(launch.tools.is_none());
         runs.stop(&run.id).unwrap();
     }
 
