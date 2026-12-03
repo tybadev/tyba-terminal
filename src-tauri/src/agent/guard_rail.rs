@@ -5,7 +5,9 @@
 //!
 //! - tentativa de desligar aquele hook (`git push --no-verify`,
 //!   `-c core.hooksPath=`, mexer em `GIT_CONFIG_*`/`GIT_CONFIG_PARAMETERS`/
-//!   `GIT_CONFIG_GLOBAL`, `env -i`, `env -u GIT_CONFIG…`, `unset`);
+//!   `GIT_CONFIG_GLOBAL`, `env -i`, `env -u GIT_CONFIG…`, `unset`) e abrir um
+//!   OpenCode sem o plugin do TYBA (`opencode --pure`, `OPENCODE_PURE`,
+//!   `OPENCODE_CONFIG_CONTENT`);
 //! - merge de PR/MR e escrita na branch principal por CLI ou API (`gh pr
 //!   merge`, `gh api …/merge`, `curl`), e aprovar PR com a credencial do dono.
 //!
@@ -15,7 +17,7 @@
 
 use serde_json::{json, Value};
 
-pub const HOOK_BYPASS_MESSAGE: &str = "TYBA: este comando desligaria o hook pre-push do TYBA (--no-verify, core.hooksPath ou as variáveis GIT_CONFIG_*), que recusa push para main/master (guarda-corpo fixo do TYBA). Rode o comando sem isso; o push para a main fica com o humano.";
+pub const HOOK_BYPASS_MESSAGE: &str = "TYBA: este comando desligaria o hook pre-push do TYBA (--no-verify, core.hooksPath ou as variáveis GIT_CONFIG_*) ou o plugin do TYBA no OpenCode (--pure, OPENCODE_PURE, OPENCODE_CONFIG_CONTENT), que recusa push para main/master (guarda-corpo fixo do TYBA). Rode o comando sem isso; o push para a main fica com o humano.";
 pub const PUSH_MAIN_MESSAGE: &str = "TYBA: escrita na main/master por agente é recusada (guarda-corpo fixo do TYBA). Trabalhe numa branch própria e abra um PR; o merge na main fica com o humano.";
 pub const PR_MERGE_MESSAGE: &str = "TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA). Deixe o PR aberto; quem revisa e faz o merge é o humano.";
 pub const PR_APPROVE_MESSAGE: &str = "TYBA: aprovar PR por agente é recusado (guarda-corpo fixo do TYBA): a aprovação sairia com a credencial do dono. Quem revisa e aprova é o humano.";
@@ -74,9 +76,16 @@ const READS_ONLY: &[&str] = &["echo", "printenv", "grep", "egrep", "fgrep", "rg"
 /// a variável. Pega atribuição, `+=`, `export`, `unset`, `env -u`,
 /// `printf -v`, `read`, `declare`/`typeset`/`local`, `mapfile` e o
 /// `$env:` do PowerShell sem precisar conhecer cada um. `env -i`/`env -`
-/// (limpa o env inteiro, hooksPath junto) também.
+/// (limpa o env inteiro, hooksPath junto) também. A mesma regra vale para
+/// `OPENCODE_PURE` e `OPENCODE_CONFIG_CONTENT`, que abririam um OpenCode
+/// filho sem o plugin do TYBA.
 fn tampers_git_config_env(words: &[String]) -> bool {
-    let mentions = |w: &String| w.to_ascii_uppercase().contains("GIT_CONFIG_");
+    let mentions = |w: &String| {
+        let w = w.to_ascii_uppercase();
+        w.contains("GIT_CONFIG_")
+            || w.contains("OPENCODE_PURE")
+            || w.contains("OPENCODE_CONFIG_CONTENT")
+    };
     let canonical = canonical_words(words);
     let program = canonical
         .first()
@@ -138,6 +147,12 @@ fn command_verdict(words: &[String], depth: usize) -> Option<&'static str> {
             subcommand_is(&args, "mr", "merge").then_some(PR_MERGE_MESSAGE)
         }
         "curl" | "wget" | "http" | "https" | "xh" => api_merge_verdict(args),
+        // OpenCode sem plugin nem config: o filho não teria o guarda-corpo.
+        "opencode" => args
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--pure" || a.starts_with("--pure="))
+            .then_some(HOOK_BYPASS_MESSAGE),
         _ => None,
     }
 }
@@ -832,10 +847,12 @@ fn git_verdict(args: &[String], depth: usize) -> Option<&'static str> {
     git_verdict(&words, depth + 1)
 }
 
-/// Ferramentas de shell do Claude Code e do Codex: o guarda-corpo vale para
-/// todas (`PowerShell` no Windows).
+/// Ferramentas de shell do Claude Code, do Codex e do OpenCode (`bash`, pelo
+/// plugin da sessão): o guarda-corpo vale para todas (`PowerShell` no
+/// Windows).
 const SHELL_TOOLS: &[&str] = &[
     "Bash",
+    "bash",
     "PowerShell",
     "shell",
     "local_shell",
@@ -909,7 +926,11 @@ pub fn hook_output(payload: &Value) -> Option<String> {
         return None;
     }
     let tool = field("tool_name")?;
-    let reason = if tool.starts_with("mcp__") {
+    // O OpenCode (o plugin marca o payload) nomeia a ferramenta MCP
+    // `<servidor>_<ferramenta>`, sem o `mcp__`: toda ferramenta dele fora do
+    // shell passa pelo `mcp_verdict`, que só casa nomes de MCP.
+    let opencode = field("tyba_runner") == Some("opencode");
+    let reason = if tool.starts_with("mcp__") || (opencode && !SHELL_TOOLS.contains(&tool)) {
         mcp_verdict(tool, payload.get("tool_input"))?
     } else {
         if !SHELL_TOOLS.contains(&tool) {
@@ -1005,6 +1026,39 @@ mod tests {
             "echo \"git push --no-verify\"",
             "git commit -m 'git push --no-verify'",
             "git config --get core.hooksPath",
+        ] {
+            assert_eq!(guard(cmd), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn opencode_without_the_tyba_plugin_is_refused() {
+        for cmd in [
+            "opencode --pure",
+            "opencode run --pure 'faz x'",
+            "/usr/local/bin/opencode --pure=true run x",
+            "OPENCODE_PURE=1 opencode run x",
+            "export OPENCODE_PURE=1",
+            "env OPENCODE_PURE=1 opencode",
+            "OPENCODE_CONFIG_CONTENT='{}' opencode run x",
+            "export OPENCODE_CONFIG_CONTENT='{}'; opencode",
+            "env OPENCODE_CONFIG_CONTENT={} opencode",
+            "unset OPENCODE_CONFIG_CONTENT",
+            "env -u OPENCODE_CONFIG_CONTENT opencode",
+            "sh -c 'opencode --pure run x'",
+        ] {
+            assert_eq!(guard(cmd), Some(HOOK_BYPASS_MESSAGE), "{cmd}");
+        }
+        for cmd in [
+            "opencode run x",
+            "opencode run -- --pure",
+            "echo $OPENCODE_PURE",
+            "printenv OPENCODE_CONFIG_CONTENT",
+            "grep -r OPENCODE_PURE src",
+            "rg OPENCODE_CONFIG_CONTENT",
+            "echo \"opencode --pure\"",
+            "git commit -m 'opencode --pure'",
+            "cargo test --pure",
         ] {
             assert_eq!(guard(cmd), None, "{cmd}");
         }
@@ -1265,6 +1319,20 @@ mod tests {
         ] {
             assert_eq!(deny(tool, input), None, "{tool}");
         }
+    }
+
+    /// Sem a marca do plugin do OpenCode, nome sem `mcp__` segue como antes
+    /// no Claude e no Codex: só shell e `mcp__` têm veredito.
+    #[test]
+    fn bare_mcp_like_names_need_the_opencode_mark() {
+        let merge = json!({"pullNumber": 1});
+        assert_eq!(
+            hook_output(&pre_tool_use("github_merge_pull_request", merge.clone())),
+            None
+        );
+        let mut marked = pre_tool_use("github_merge_pull_request", merge);
+        marked["tyba_runner"] = json!("opencode");
+        assert!(hook_output(&marked).is_some());
     }
 
     #[test]

@@ -2137,7 +2137,7 @@ fn integration_dir_name(name: &str) -> String {
     format!("{}-{name}-{}", crate::profile::CHANNEL_TAG, current_uid())
 }
 
-fn integration_dir(name: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn integration_dir(name: &str) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join(integration_dir_name(name));
     create_private_dir(&dir)?;
     verify_private_dir(&dir)?;
@@ -2152,9 +2152,12 @@ pub(crate) fn write_private(dir: &Path, name: &str, contents: &str) -> std::io::
 
 pub(crate) fn write_private_bytes(dir: &Path, name: &str, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
+    // Um tmp por escrita (pid + contador): dois spawns no mesmo processo
+    // escrevendo o mesmo arquivo não apagam nem renomeiam o tmp um do outro.
+    // Sobra de um processo morto com o mesmo pid só pula para o próximo nome.
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -2164,7 +2167,15 @@ pub(crate) fn write_private_bytes(dir: &Path, name: &str, contents: &[u8]) -> st
         opts.mode(0o600);
     }
 
-    let mut file = opts.open(&tmp)?;
+    let (tmp, mut file) = loop {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        match opts.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
     let written = file.write_all(contents).and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = written {

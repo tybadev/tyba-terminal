@@ -267,6 +267,22 @@ mod tests {
         assert!(!is_busy(&snap(&kind, &running)));
     }
 
+    /// OpenCode (b6): com o plugin dos hooks ele segue a régua do Claude e
+    /// do Codex — conta com turno aberto, não no `Running` de nascença nem
+    /// depois do `Stop` —, e não o status cru do runner custom.
+    #[test]
+    fn opencode_agent_follows_the_hook_like_claude() {
+        let kind = SessionKind::Agent {
+            runner: AgentRunnerKind::Opencode,
+        };
+        let running = SessionStatus::Running;
+        let mut s = snap(&kind, &running);
+        assert!(!is_busy(&s), "Running de nascença sem turno não conta");
+        s.turn_open = true;
+        assert!(is_busy(&s));
+        assert!(!is_busy(&snap(&kind, &idle())));
+    }
+
     #[test]
     fn custom_agent_follows_the_raw_status() {
         let kind = SessionKind::Agent {

@@ -24,6 +24,7 @@ pub mod handoff;
 pub mod hooks_settings;
 pub mod inherited_env;
 pub mod notify;
+pub mod opencode_hooks;
 pub mod process_probe;
 pub mod prompt_queue;
 pub mod session;
@@ -35,6 +36,8 @@ pub mod usage;
 
 #[cfg(test)]
 mod codex_e2e_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod opencode_e2e_tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -718,11 +721,12 @@ impl AgentRunner for CodexRunner {
     }
 }
 
-/// OpenCode (`opencode`, TUI). Núcleo só (b6, PR 1): sem hook ainda — o
-/// sinal de fim de turno e o guarda-corpo por texto de comando chegam no
-/// PR 2 —, sem MCP do Orbit, sem Retomar e sem arquivo de settings. O
-/// guarda-corpo de push vale pelo env (`core.hooksPath`), que os comandos
-/// dele herdam.
+/// OpenCode (`opencode`, TUI). Os hooks são o plugin do TYBA
+/// ([`opencode_hooks`]): quem sobe a sessão o grava e o põe no env
+/// (`OPENCODE_CONFIG_CONTENT`, [`opencode_hooks::prepare`]) antes de chamar
+/// o runner — fim de turno e guarda-corpo por texto de comando. Sem MCP do
+/// Orbit e sem Retomar. O guarda-corpo de push vale pelo env
+/// (`core.hooksPath`), que os comandos dele herdam.
 pub struct OpencodeRunner;
 
 impl AgentRunner for OpencodeRunner {
@@ -749,6 +753,10 @@ impl AgentRunner for OpencodeRunner {
             cmd.env(k, v);
         }
         cmd
+    }
+
+    fn supports_hooks(&self) -> bool {
+        true
     }
 
     fn needs_network(&self) -> bool {
@@ -791,7 +799,8 @@ mod tests {
         assert_eq!(runner_binary(&AgentRunnerKind::Custom("x".into())), None);
     }
 
-    /// OpenCode: só o binário, sem settings, MCP nem resume (b6, PR 1).
+    /// OpenCode: só o binário e o env de quem chama (o plugin já vem nele,
+    /// [`opencode_hooks::prepare`]), sem MCP nem resume (b6).
     #[test]
     fn opencode_command_is_bare_and_ignores_resume_and_model() {
         let env = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
@@ -807,8 +816,9 @@ mod tests {
             cmd.get_cwd().map(|c| c.as_os_str()),
             Some(OsStr::new("/wt"))
         );
+        assert_eq!(cmd.get_env("PATH"), Some(OsStr::new("/usr/bin")));
         assert!(!OpencodeRunner.resumes_conversations());
-        assert!(!OpencodeRunner.supports_hooks());
+        assert!(OpencodeRunner.supports_hooks());
     }
 
     #[test]
