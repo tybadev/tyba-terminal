@@ -5,6 +5,7 @@ mod bridge;
 pub mod bundle;
 pub mod flow;
 pub mod hello_list;
+pub mod hooks;
 pub mod install;
 pub mod locate;
 pub mod state;

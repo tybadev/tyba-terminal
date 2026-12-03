@@ -172,7 +172,7 @@ impl std::fmt::Display for LocateError {
 
 impl std::error::Error for LocateError {}
 
-fn malformed(detail: impl Into<String>) -> LocateError {
+pub(super) fn malformed(detail: impl Into<String>) -> LocateError {
     LocateError::Malformed {
         detail: detail.into(),
     }
@@ -216,9 +216,9 @@ fn remote_command(path: &str) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Stat {
-    mode: u32,
-    uid: u32,
+pub(super) struct Stat {
+    pub(super) mode: u32,
+    pub(super) uid: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -246,7 +246,7 @@ struct Probe {
     end: End,
 }
 
-fn parse_uid(s: &str) -> Option<u32> {
+pub(super) fn parse_uid(s: &str) -> Option<u32> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -255,7 +255,7 @@ fn parse_uid(s: &str) -> Option<u32> {
 
 /// `gnu <modo hex> <uid>` (`stat -c "%f %u"`) ou `bsd <modo octal> <uid>`
 /// (`stat -f "%p %u"`). Os dois trazem o tipo junto das permissões.
-fn parse_stat(rest: &str) -> Option<Stat> {
+pub(super) fn parse_stat(rest: &str) -> Option<Stat> {
     let fields: Vec<&str> = rest.split(' ').collect();
     let [flavor, mode, uid] = fields.as_slice() else {
         return None;
@@ -292,7 +292,7 @@ pub(super) fn parse_hash(rest: &str) -> Option<[u8; 32]> {
 }
 
 /// `<palavra> <n>[ <resto>]`, com `n` exatamente o índice esperado.
-fn indexed<'a>(line: &'a str, word: &str, n: usize) -> Option<&'a str> {
+pub(super) fn indexed<'a>(line: &'a str, word: &str, n: usize) -> Option<&'a str> {
     let rest = line.strip_prefix(word)?.strip_prefix(' ')?;
     let (idx, tail) = rest.split_once(' ').unwrap_or((rest, ""));
     (idx == n.to_string()).then_some(tail)
@@ -365,9 +365,9 @@ fn parse_probe(raw: &[u8]) -> Result<Probe, LocateError> {
     })
 }
 
-const S_IFMT: u32 = 0o170000;
-const S_IFDIR: u32 = 0o040000;
-const S_IFREG: u32 = 0o100000;
+pub(super) const S_IFMT: u32 = 0o170000;
+pub(super) const S_IFDIR: u32 = 0o040000;
+pub(super) const S_IFREG: u32 = 0o100000;
 
 /// A decisão, sem I/O.
 fn decide(

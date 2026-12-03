@@ -37,15 +37,15 @@ const MAX_BINARY: u64 = 64 * 1024 * 1024;
 /// Modo do binário: só o dono lê e executa. O daemon roda como o usuário do
 /// SSH, e a pasta já é 0700; ninguém mais precisa dele.
 const BINARY_MODE: u32 = 0o700;
-const DIR_MODE: u32 = 0o700;
+pub(super) const DIR_MODE: u32 = 0o700;
 /// Temporário mais velho que isto é de um `install` que perdeu a conexão.
-const STALE_TMP: u64 = 60 * 60;
+pub(super) const STALE_TMP: u64 = 60 * 60;
 
 /// `$HOME` e uid do shell de login. `printf "%s"` e não `echo`: o `echo` do
 /// dash e do `sh` do macOS interpreta barra invertida (`\0102` vira `B`) e
 /// escaparia do filtro. Mesmas regras do script do `locate`: sem aspas
 /// simples nem barra invertida; o `echo` sozinho só põe a quebra.
-const HOME_SCRIPT: &str = "printf \"home %s\" \"$HOME\"; echo; echo \"uid $(id -u)\"";
+pub(super) const HOME_SCRIPT: &str = "printf \"home %s\" \"$HOME\"; echo; echo \"uid $(id -u)\"";
 /// sha256 do arquivo `$1` pelo stdin, como o `locate`.
 const HASH_SCRIPT: &str =
     "if command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum < \"$1\") || exit 3; \
@@ -91,6 +91,10 @@ pub enum InstallError {
     RemoteMismatch,
     /// Depois do `rename`, o `locate` não deu `Ready`.
     NotReady(Located),
+    /// Os hooks que chegaram ao host não são os que saíram daqui.
+    HooksRemoteMismatch,
+    /// Depois do `rename`, a pasta de hooks não se confirmou.
+    HooksNotReady(super::hooks::HooksLocated),
 }
 
 impl std::fmt::Display for InstallError {
@@ -107,6 +111,12 @@ impl std::fmt::Display for InstallError {
             Self::NoHashTool => f.write_str("o host não tem sha256sum nem shasum"),
             Self::RemoteMismatch => f.write_str("o tyba-ptyd chegou ao host diferente do enviado"),
             Self::NotReady(l) => write!(f, "o tyba-ptyd instalado não se confirmou: {l:?}"),
+            Self::HooksRemoteMismatch => {
+                f.write_str("os hooks do TYBA chegaram ao host diferentes do enviado")
+            }
+            Self::HooksNotReady(l) => {
+                write!(f, "a pasta de hooks instalada não se confirmou: {l:?}")
+            }
         }
     }
 }
@@ -144,7 +154,7 @@ pub(super) fn read_verified(local: &Path, expected: &[u8; 32]) -> Result<Vec<u8>
 }
 
 /// `sh -c '<script>' <arg0> '<args>'...` para o shell de login do host.
-fn sh_command(script: &str, arg0: &str, args: &[&str]) -> String {
+pub(super) fn sh_command(script: &str, arg0: &str, args: &[&str]) -> String {
     let mut cmd = format!("sh -c {} {arg0}", sh_quote(script));
     for a in args {
         cmd.push(' ');
@@ -155,7 +165,7 @@ fn sh_command(script: &str, arg0: &str, args: &[&str]) -> String {
 
 /// `(home, uid)`: `$HOME` absoluto, sem barra final, e que passa entre aspas
 /// simples por sh, bash, zsh, fish e csh (sem `'`, `\`, `!` nem controle).
-fn parse_home(raw: &[u8]) -> Result<(String, u32), InstallError> {
+pub(super) fn parse_home(raw: &[u8]) -> Result<(String, u32), InstallError> {
     let bad = |d: &str| InstallError::Home(d.to_string());
     let text = std::str::from_utf8(raw).map_err(|_| bad("não é UTF-8"))?;
     let (home_line, uid_line) = text
@@ -211,7 +221,7 @@ fn remote_hash(
 
 /// Cria a pasta 0700 se falta. Nunca muda o modo de uma que existe; se outro
 /// criou no meio, o `locate` que vem depois confere.
-fn ensure_dir(fs: &dyn RemoteFs, path: &str) -> Result<(), InstallError> {
+pub(super) fn ensure_dir(fs: &dyn RemoteFs, path: &str) -> Result<(), InstallError> {
     let is_dir = |fs: &dyn RemoteFs| match fs.lstat(path) {
         Ok(st) if st.is_dir() => Ok(true),
         Ok(_) => Err(InstallError::NotDirectory(path.to_string())),
@@ -401,7 +411,7 @@ pub fn install(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::files::remote::fs::{ExecOutput, RemoteDirEntry, RemoteResult, RemoteStat};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -435,27 +445,27 @@ mod tests {
         Sha256::digest(bytes).into()
     }
 
-    fn chmod(path: &Path, mode: u32) {
+    pub(in crate::remote) fn chmod(path: &Path, mode: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
     /// Falhas que o SFTP falso injeta.
     #[derive(Default, Clone)]
-    struct Faults {
+    pub(in crate::remote) struct Faults {
         /// Cria o arquivo e a conexão cai no meio da escrita.
-        write_drops: bool,
+        pub(in crate::remote) write_drops: bool,
         /// Grava um byte trocado.
-        corrupt: bool,
+        pub(in crate::remote) corrupt: bool,
         /// O que o servidor responde ao `posix-rename`.
-        posix_rename: Option<RemoteError>,
+        pub(in crate::remote) posix_rename: Option<RemoteError>,
     }
 
     /// SFTP falso sobre o disco local: os caminhos absolutos do `$HOME` de
     /// teste são os mesmos dos dois lados. Como o real, depois de cair não
     /// faz mais nada.
-    struct LocalFs {
-        faults: Faults,
-        dead: std::sync::atomic::AtomicBool,
+    pub(in crate::remote) struct LocalFs {
+        pub(in crate::remote) faults: Faults,
+        pub(in crate::remote) dead: std::sync::atomic::AtomicBool,
     }
 
     impl LocalFs {
@@ -570,23 +580,23 @@ mod tests {
 
     /// `ssh` falso que roda o comando remoto com `sh` local num `$HOME` de
     /// teste e conta as idas; o SFTP falso escreve no mesmo `$HOME`.
-    struct Host {
-        home: tempfile::TempDir,
+    pub(in crate::remote) struct Host {
+        pub(in crate::remote) home: tempfile::TempDir,
         _bin: tempfile::TempDir,
-        script: PathBuf,
+        pub(in crate::remote) script: PathBuf,
         local: PathBuf,
-        connects: Arc<AtomicUsize>,
-        faults: Faults,
+        pub(in crate::remote) connects: Arc<AtomicUsize>,
+        pub(in crate::remote) faults: Faults,
     }
 
     const BODY: &[u8] = b"#!/bin/sh\necho tyba-ptyd de teste\n";
 
     impl Host {
-        fn new() -> Self {
+        pub(in crate::remote) fn new() -> Self {
             Self::with_path(None)
         }
 
-        fn with_path(path: Option<&str>) -> Self {
+        pub(in crate::remote) fn with_path(path: Option<&str>) -> Self {
             let home = tempfile::tempdir().unwrap();
             chmod(home.path(), 0o700);
             let bin = tempfile::tempdir().unwrap();
@@ -615,13 +625,13 @@ mod tests {
             }
         }
 
-        fn ssh_calls(&self) -> usize {
+        pub(in crate::remote) fn ssh_calls(&self) -> usize {
             std::fs::read_to_string(self._bin.path().join("count"))
                 .map(|s| s.lines().count())
                 .unwrap_or(0)
         }
 
-        fn install_dir(&self) -> PathBuf {
+        pub(in crate::remote) fn install_dir(&self) -> PathBuf {
             self.home.path().join(".tyba/remote-server")
         }
 
@@ -676,7 +686,7 @@ mod tests {
         }
     }
 
-    fn mode(path: &Path) -> u32 {
+    pub(in crate::remote) fn mode(path: &Path) -> u32 {
         std::fs::symlink_metadata(path)
             .unwrap()
             .permissions()
