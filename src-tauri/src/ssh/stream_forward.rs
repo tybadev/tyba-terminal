@@ -70,11 +70,13 @@ fn sun_path_max() -> usize {
 
 /// Caminho de socket que a `-L local:remoto` lê sem ambiguidade: absoluto,
 /// sem `:` (o separador), sem `%` e `$` (o `ssh` expande `%u` e `${VAR}`, e
-/// o caminho criado deixaria de ser o que se guarda) e sem espaço, controle
-/// ou quebra de linha.
+/// o caminho criado deixaria de ser o que se guarda), sem espaço, controle
+/// ou quebra de linha, e sem `\` e `'`: o caminho vai entre aspas simples
+/// na linha de comando remota da ponte, e no fish `\'` dentro de aspas
+/// simples é aspa escapada (sairia do `sh_quote`).
 fn safe_socket_path(path: &str) -> bool {
     path.starts_with('/')
-        && !path.contains([':', '%', '$'])
+        && !path.contains([':', '%', '$', '\\', '\''])
         && !path.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
@@ -361,6 +363,9 @@ mod tests {
             "/tmp/%u/daemon.sock",
             "/tmp/${HOME}/daemon.sock",
             "/tmp/$USER.sock",
+            "/tmp/a\\'; touch x; '.sock",
+            "/tmp/a'b.sock",
+            "/tmp/a\\b.sock",
         ] {
             assert!(
                 matches!(

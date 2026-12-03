@@ -162,6 +162,59 @@ mod tests {
         );
     }
 
+    /// A linha inteira (script + argumentos entre aspas) rodada como o
+    /// `sshd` roda: `<shell de login> -c <linha>`. Em todo shell presente o
+    /// binário recebe exatamente `_remote bridge --socket <socket>`. `sh` é
+    /// obrigatório; os outros entram se existirem.
+    #[test]
+    fn linha_da_ponte_chega_igual_em_cada_shell_de_login() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let out = home.path().join("argv");
+        let rel = ".tyba/remote-server/tyba-ptyd-9.9.9";
+        let bin = home.path().join(rel);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", out.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = "/tmp/tyba-channel-1000/daemon-v6-2.0.0.sock";
+        let line = bridge_command(rel, socket);
+
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let find = |name: &str| {
+            std::env::split_paths(&path)
+                .map(|d| d.join(name))
+                .find(|p| p.is_file())
+        };
+        let mut ran = Vec::new();
+        for shell in ["sh", "bash", "zsh", "dash", "fish", "tcsh"] {
+            let Some(exe) = find(shell) else {
+                assert_ne!(shell, "sh", "sem sh no PATH");
+                continue;
+            };
+            let _ = std::fs::remove_file(&out);
+            let status = Command::new(&exe)
+                .arg("-c")
+                .arg(&line)
+                .env("HOME", home.path())
+                .stdin(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{shell}: {status}");
+            assert_eq!(
+                std::fs::read_to_string(&out).unwrap(),
+                format!("_remote\nbridge\n--socket\n{socket}\n"),
+                "{shell}"
+            );
+            ran.push(shell);
+        }
+        assert!(ran.contains(&"sh"), "{ran:?}");
+    }
+
     #[test]
     fn socket_fora_do_formato_nao_sobe_ssh() {
         let called = std::cell::Cell::new(false);
@@ -169,7 +222,13 @@ mod tests {
             called.set(true);
             Command::new("/nonexistent")
         };
-        for bad in ["relativo.sock", "/tmp/a:b", "/tmp/a b", "/tmp/$x"] {
+        for bad in [
+            "relativo.sock",
+            "/tmp/a:b",
+            "/tmp/a b",
+            "/tmp/$x",
+            "/tmp/a\\'; touch x; '",
+        ] {
             assert!(Bridge::open(&make, "h", ".tyba/x", bad).is_err(), "{bad}");
         }
         assert!(!called.get());
