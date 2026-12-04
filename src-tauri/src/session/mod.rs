@@ -502,7 +502,7 @@ impl SessionManager {
     ///
     /// Quem decide se o shell nasce em modo prompt é ESTE lado: é ele que põe
     /// `TYBA_PROMPT_MODE` no ambiente antes do spawn. O webview só desenha.
-    pub(crate) fn prompt_mode_enabled(&self) -> bool {
+    fn prompt_mode_enabled(&self) -> bool {
         self.store
             .get_setting("pref.promptMode")
             .ok()
@@ -805,7 +805,7 @@ impl SessionManager {
         // os nomes de lá a completação fica vazia, nunca a do disco local.
         crate::completion::binary::set_remote_names(&id.to_string(), Vec::new());
         let kind = SessionKind::Remote { host_id };
-        pty_pool.spawn_on_host(
+        if let Err(e) = pty_pool.spawn_on_host(
             app.clone(),
             id,
             &client,
@@ -815,7 +815,12 @@ impl SessionManager {
             rows,
             &kind,
             Box::new(move || on_exit(id)),
-        )?;
+        ) {
+            // Não nasceu: nada do que foi ligado a este id fica.
+            crate::history::forget_session_host(&id.to_string());
+            crate::completion::binary::forget_reported(&id.to_string());
+            return Err(e);
+        }
         Ok(self.register_spawned(
             &app,
             id,

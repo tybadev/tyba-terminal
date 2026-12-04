@@ -2468,10 +2468,11 @@ async fn remote_session_create(
             .ok_or_else(|| refused("o servidor não informou o $HOME do login"))?;
         let id = uuid::Uuid::new_v4();
         let spawn = crate::remote::spawn::remote_spawn(
-            account,
-            hooks_home,
-            id,
-            state.sessions.prompt_mode_enabled(),
+            account, hooks_home, id,
+            // Sem o modo prompt até o front tratar a aba `remote` como
+            // integrada (bloco 9): com ele, o rc troca o prompt pela linha do
+            // TYBA, que nessa aba não aparece — e não sobra onde digitar.
+            false,
         )
         .map_err(|e| refused(&format!("{e:?}")))?;
         let exit_app = app.clone();
@@ -9964,6 +9965,11 @@ fn remote_path_suggestions(
     token: &str,
 ) -> Option<Vec<String>> {
     let id = SessionId::parse_str(session_id?).ok()?;
+    // A sessão no daemon de um host: o painel de arquivos de lá ainda não
+    // existe (R2), e o disco local responderia sobre outra máquina (regra 25).
+    if matches!(state.sessions.get(id)?.kind, SessionKind::Remote { .. }) {
+        return Some(Vec::new());
+    }
     let (host_id, alias, _) = ssh_target(state, id)?;
     let panel = state
         .remote_files
