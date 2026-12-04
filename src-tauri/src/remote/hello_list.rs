@@ -181,12 +181,18 @@ pub(super) struct Ensured {
 
 /// A conta do servidor, como o `_remote ensure` a leu do `passwd` (dado do
 /// servidor: conferido em [`parse_ensure`]). Monta o env da sessão no daemon
-/// de lá; nunca vai a log nem banco.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// de lá; nunca vai a log nem banco (o `Debug` não mostra os valores).
+#[derive(Clone, PartialEq, Eq)]
 pub struct RemoteAccount {
     pub user: String,
     pub home: String,
     pub shell: String,
+}
+
+impl std::fmt::Debug for RemoteAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemoteAccount(..)")
+    }
 }
 
 impl Ensured {
@@ -233,18 +239,18 @@ fn parse_ensure(raw: &[u8]) -> Result<Ensured, HelloListError> {
     if !safe_app_version(&ensured.app) {
         return Err(bad_ensure("versão do app fora do formato"));
     }
-    // A conta vem inteira ou não vem; caminho absoluto em `home`/`shell`.
+    // A conta vem inteira, com `home`/`shell` absolutos; fora disso vale
+    // como ausente (a sessão no daemon é recusada, listar e remover não).
+    let mut ensured = ensured;
     let parts = [&ensured.user, &ensured.home, &ensured.shell];
-    if parts.iter().any(|p| p.is_some()) {
-        let ok = parts
+    let ok = parts
+        .iter()
+        .all(|p| p.as_deref().is_some_and(safe_account_text))
+        && [&ensured.home, &ensured.shell]
             .iter()
-            .all(|p| p.as_deref().is_some_and(safe_account_text))
-            && [&ensured.home, &ensured.shell]
-                .iter()
-                .all(|p| p.as_deref().is_some_and(|v| v.starts_with('/')));
-        if !ok {
-            return Err(bad_ensure("conta do servidor fora do formato"));
-        }
+            .all(|p| p.as_deref().is_some_and(|v| v.starts_with('/')));
+    if !ok {
+        (ensured.user, ensured.home, ensured.shell) = (None, None, None);
     }
     Ok(ensured)
 }
@@ -1725,7 +1731,8 @@ while True:
     }
 
     /// R2, decisão 9: a conta de lá vem inteira, com caminhos absolutos e
-    /// sem controle; sem ela o `ensure` segue valendo (sem sessão no daemon).
+    /// sem controle; fora disso vale como ausente e o `ensure` segue valendo
+    /// para listar e remover (só a sessão no daemon é recusada).
     #[test]
     fn conta_do_ensure_inteira_e_conferida() {
         let base = "{\"socket\":\"/tmp/x/d.sock\",\"v\":6,\"app\":\"1.2.3\",\"pid\":1";
@@ -1748,7 +1755,8 @@ while True:
             line(",\"user\":\"u\\n\",\"home\":\"/home/u\",\"shell\":\"/bin/sh\""),
             line(",\"user\":\"u\",\"home\":\"/home/u\\u001b]0;x\",\"shell\":\"/bin/sh\""),
         ] {
-            assert!(parse_ensure(bad.as_bytes()).is_err(), "{bad:?}");
+            let parsed = parse_ensure(bad.as_bytes()).expect("o ensure segue valendo");
+            assert_eq!(parsed.account(), None, "{bad:?}");
         }
     }
 

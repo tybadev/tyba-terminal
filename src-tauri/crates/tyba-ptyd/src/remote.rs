@@ -76,9 +76,15 @@ pub fn account() -> Option<Account> {
     } else {
         text(pwd.pw_shell)?
     };
+    let (user, home) = (text(pwd.pw_name)?, text(pwd.pw_dir)?);
+    // Conta que o app recusaria (home vazio ou relativo) não vai: sem ela o
+    // `ensure` segue valendo para listar e remover.
+    if user.is_empty() || !home.starts_with('/') || !shell.is_empty() && !shell.starts_with('/') {
+        return None;
+    }
     Some(Account {
-        user: text(pwd.pw_name)?,
-        home: text(pwd.pw_dir)?,
+        user,
+        home,
         shell: if shell.is_empty() {
             "/bin/sh".into()
         } else {
