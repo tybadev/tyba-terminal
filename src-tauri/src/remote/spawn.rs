@@ -18,12 +18,19 @@ use crate::ssh::remote_rc::{daemon_command, RemoteShell};
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// O usuário remoto, como o `_remote ensure` o relata. Dado do servidor: não
-/// confiável até passar por [`remote_spawn`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// confiável até passar por [`remote_spawn`]. Nunca vai a log (o `Debug`
+/// não mostra os valores).
+#[derive(Clone, PartialEq, Eq)]
 pub struct RemotePasswd {
     pub user: String,
     pub home: String,
     pub shell: String,
+}
+
+impl std::fmt::Debug for RemotePasswd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemotePasswd(..)")
+    }
 }
 
 /// Por que a sessão não nasce.
@@ -232,7 +239,7 @@ mod tests {
             assert_eq!(
                 remote_spawn(&p, HOOKS_HOME, id(), true).err(),
                 Some(SpawnRefused::Passwd(campo)),
-                "{p:?}"
+                "{campo}"
             );
         }
     }
@@ -268,9 +275,10 @@ mod tests {
         };
 
         let bash = argv("/bin/bash", true);
-        assert!(bash.contains("bash --rcfile") && bash.contains("TYBA_PROMPT_MODE=1"));
+        // O shell sobe pelo caminho do passwd (`$SHELL`), não pelo nome.
+        assert!(bash.contains("\"$SHELL\" --rcfile") && bash.contains("TYBA_PROMPT_MODE=1"));
         let zsh = argv("/usr/bin/zsh", false);
-        assert!(zsh.contains("zsh -l -i") && !zsh.contains("TYBA_PROMPT_MODE"));
+        assert!(zsh.contains("\"$SHELL\" -l -i") && !zsh.contains("TYBA_PROMPT_MODE"));
         for script in [&bash, &zsh] {
             assert!(script.ends_with("exec \"${SHELL:-/bin/sh}\" -l"));
             assert!(!script.contains("tmux") && !script.contains("tyba-ssh-login="));
