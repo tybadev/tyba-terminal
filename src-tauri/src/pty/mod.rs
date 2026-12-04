@@ -300,6 +300,7 @@ pub struct HostOps {
 enum HostOp {
     Write(Vec<u8>),
     Resize(u16, u16),
+    #[cfg_attr(not(unix), allow(dead_code))]
     Echo,
     Kill,
 }
@@ -313,8 +314,10 @@ enum HostOp {
 struct OnHost {
     queue: std::sync::mpsc::Sender<HostOp>,
     /// O último `ECHO` que o daemon de lá respondeu (`None`: não sei).
+    #[cfg_attr(not(unix), allow(dead_code))]
     echo: Arc<Mutex<Option<bool>>>,
     /// Uma consulta de eco já está na fila.
+    #[cfg_attr(not(unix), allow(dead_code))]
     echo_asked: Arc<std::sync::atomic::AtomicBool>,
     /// O último tamanho enfileirado. A fila guarda o que lá recusou e tenta
     /// de novo antes de cada pedido seguinte: o front não repete o resize
@@ -408,6 +411,7 @@ impl OnHost {
     }
 
     /// O último eco conhecido, sem esperar; pede o próximo à fila.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn line_echo(&self) -> Option<bool> {
         if !self
             .echo_asked
