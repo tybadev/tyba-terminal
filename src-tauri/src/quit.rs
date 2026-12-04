@@ -72,7 +72,9 @@ pub fn is_busy(s: &Snapshot) -> bool {
         SessionKind::Agent { .. } => agent_working(s),
         SessionKind::Shell if s.agent_in_front => agent_working(s),
         SessionKind::Shell => s.command_in_front == Some(true),
-        SessionKind::Ssh { .. } | SessionKind::Container { .. } => false,
+        SessionKind::Ssh { .. } | SessionKind::Container { .. } | SessionKind::Remote { .. } => {
+            false
+        }
     }
 }
 

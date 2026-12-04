@@ -1110,6 +1110,29 @@ impl DaemonClient {
         .map_err(|e| e.to_string())
     }
 
+    /// Redimensiona o PTY `id` no daemon. No remoto quem chama está fora do
+    /// lock do pool (`PtyPool::resize`).
+    pub(crate) fn resize_pty(&self, id: Uuid, cols: u16, rows: u16) -> Result<(), String> {
+        self.request(
+            |seq| Request::Resize {
+                seq,
+                id,
+                cols,
+                rows,
+            },
+            Vec::new(),
+            self.connector.deadlines().reply,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    /// `ECHO` do termios do PTY `id`, perguntado ao daemon.
+    pub(crate) fn line_echo(&self, id: Uuid) -> Option<bool> {
+        self.query(id)?.1
+    }
+
     /// Roda sob o lock do pool: com a conexão caída, "não sei" na hora, sem
     /// reabrir (quem reabre é o próximo pedido de fora do lock).
     fn query(&self, id: Uuid) -> Option<(Option<u32>, Option<bool>)> {
@@ -1181,24 +1204,14 @@ impl DaemonMaster {
     /// `ECHO` do termios do PTY, perguntado ao daemon (ver
     /// [`crate::pty::PtyPool::line_echo`]).
     pub fn line_echo(&self) -> Option<bool> {
-        self.client.query(self.id)?.1
+        self.client.line_echo(self.id)
     }
 }
 
 impl MasterPty for DaemonMaster {
     fn resize(&self, size: PtySize) -> Result<(), anyhow::Error> {
         self.client
-            .request(
-                |seq| Request::Resize {
-                    seq,
-                    id: self.id,
-                    cols: size.cols,
-                    rows: size.rows,
-                },
-                Vec::new(),
-                self.client.connector.deadlines().reply,
-                None,
-            )
+            .resize_pty(self.id, size.cols, size.rows)
             .map_err(anyhow::Error::msg)?;
         *self.size.lock() = size;
         Ok(())

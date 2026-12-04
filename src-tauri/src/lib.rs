@@ -2243,8 +2243,9 @@ async fn create_session(
                 })
                 .map_err(|e| e.to_string())?
         }
-        // Container nasce pelo painel de Docker (open_container_tab), não por aqui.
-        SessionKind::Container { .. } => {
+        // Container nasce pelo painel de Docker (open_container_tab), e a
+        // sessão no daemon de um host pelo `remote_session_create`.
+        SessionKind::Container { .. } | SessionKind::Remote { .. } => {
             return Err(crate::error::AppError::new("session.kind_unsupported").to_string())
         }
         SessionKind::Ssh { host_id } => {
@@ -8743,6 +8744,14 @@ async fn resume_shell_conversation(
     id: SessionId,
 ) -> Result<(), String> {
     let _ = wait_for_boot(Arc::clone(&state.boot)).await;
+    // A sessão no daemon de um host (R2): nada dela é desta máquina (nem o
+    // prompt pelo grupo, nem a pasta do `claude`), então não se digita nada.
+    if matches!(
+        state.sessions.get(id).map(|s| s.kind),
+        Some(SessionKind::Remote { .. })
+    ) {
+        return Err("esta sessão roda no servidor: rode o claude --resume você mesmo nela".into());
+    }
     let (conversation, recorded) = state.sessions.shell_resume_target(id)?;
     if state.agent_prober.detected(id).is_some() {
         return Err("já há um agente rodando neste terminal".into());
@@ -11832,10 +11841,7 @@ fn ask_kill_all(app: &tauri::AppHandle) {
                     ) && state.pty_pool.is_alive(s.id)
                 })
                 .collect();
-            let ssh = open
-                .iter()
-                .filter(|s| matches!(s.kind, SessionKind::Ssh { .. }))
-                .count();
+            let ssh = open.iter().filter(|s| s.kind.stays_on_host()).count();
             let own = open.len() - ssh;
             // O que a confirmação conta é o que o "Encerrar" encerra: a sessão
             // ou o run que começa com ela na tela fica (D6 fatia 3). O pool
@@ -11890,7 +11896,7 @@ impl KillAllCount {
             .sessions
             .list()
             .iter()
-            .filter(|s| matches!(s.kind, SessionKind::Ssh { .. }))
+            .filter(|s| s.kind.stays_on_host())
             .map(|s| s.id)
             .collect();
         let ptys = state
