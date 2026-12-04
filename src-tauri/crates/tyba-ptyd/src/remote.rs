@@ -29,6 +29,62 @@ pub struct Ensured {
     /// outro). O "Remover do servidor" encerra os dois (gate do #512).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub also: Option<String>,
+    /// A conta pelo uid (`getpwuid_r`), nunca pelo env do `ssh`: o app monta
+    /// o env da sessão no daemon com ela (R2, decisão 9). Ausente quando a
+    /// conta não se lê (LDAP num binário estático): o app recusa a sessão.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub account: Option<Account>,
+}
+
+/// O `passwd` da conta que roda o `ensure`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Account {
+    pub user: String,
+    pub home: String,
+    /// `pw_shell` vazio é o `/bin/sh` (POSIX).
+    pub shell: String,
+}
+
+/// A conta do uid atual, ou `None` se o `passwd` não se lê ou não é UTF-8.
+pub fn account() -> Option<Account> {
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `pwd`, `buf` e `found` vivem até o fim da função; o
+    // `getpwuid_r` só escreve dentro de `buf` (tamanho passado).
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut pwd,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 || found.is_null() || pwd.pw_name.is_null() || pwd.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: ponteiros não nulos para strings C dentro de `buf`.
+    let text = |p: *const libc::c_char| {
+        unsafe { std::ffi::CStr::from_ptr(p) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    };
+    let shell = if pwd.pw_shell.is_null() {
+        String::new()
+    } else {
+        text(pwd.pw_shell)?
+    };
+    Some(Account {
+        user: text(pwd.pw_name)?,
+        home: text(pwd.pw_dir)?,
+        shell: if shell.is_empty() {
+            "/bin/sh".into()
+        } else {
+            shell
+        },
+    })
 }
 
 /// Por que o `hello` não deu certo.
@@ -168,6 +224,7 @@ pub fn ensure(
             app: crate::VERSION.to_owned(),
             pid,
             also: None,
+            account: account(),
         })
     };
     // O de mesa é só um atalho: qualquer coisa estranha nele é ignorada, e
@@ -348,12 +405,44 @@ mod tests {
             app: "2.0.0".into(),
             pid: 4242,
             also: None,
+            account: None,
         })
         .unwrap();
         assert_eq!(
             line,
             r#"{"socket":"/tmp/tyba-channel-1000/daemon-v6-2.0.0.sock","v":6,"app":"2.0.0","pid":4242}"#
         );
+    }
+
+    /// A conta vai achatada na mesma linha (R2, decisão 9).
+    #[test]
+    fn ensured_json_carries_the_account_flat() {
+        let line = serde_json::to_string(&Ensured {
+            socket: "/tmp/s.sock".into(),
+            v: 6,
+            app: "2.0.0".into(),
+            pid: 1,
+            also: None,
+            account: Some(Account {
+                user: "u".into(),
+                home: "/home/u".into(),
+                shell: "/bin/bash".into(),
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            line,
+            r#"{"socket":"/tmp/s.sock","v":6,"app":"2.0.0","pid":1,"user":"u","home":"/home/u","shell":"/bin/bash"}"#
+        );
+    }
+
+    /// A conta é a do uid de quem roda, lida do `passwd`.
+    #[test]
+    fn account_is_the_current_uid() {
+        let account = account().expect("conta legível");
+        assert!(account.home.starts_with('/'), "{account:?}");
+        assert!(account.shell.starts_with('/'), "{account:?}");
+        assert!(!account.user.is_empty());
     }
 
     /// A ponte repassa nos dois sentidos e termina quando a entrada fecha

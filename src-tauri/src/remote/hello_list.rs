@@ -170,6 +170,38 @@ pub(super) struct Ensured {
     /// O daemon do remoto vivo ao lado do de mesa (Linux sem linger).
     #[serde(default)]
     pub(super) also: Option<String>,
+    /// A conta de lá (R2, decisão 9). Ausente quando o servidor não a lê.
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    home: Option<String>,
+    #[serde(default)]
+    shell: Option<String>,
+}
+
+/// A conta do servidor, como o `_remote ensure` a leu do `passwd` (dado do
+/// servidor: conferido em [`parse_ensure`]). Monta o env da sessão no daemon
+/// de lá; nunca vai a log nem banco.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAccount {
+    pub user: String,
+    pub home: String,
+    pub shell: String,
+}
+
+impl Ensured {
+    pub(super) fn account(&self) -> Option<RemoteAccount> {
+        Some(RemoteAccount {
+            user: self.user.clone()?,
+            home: self.home.clone()?,
+            shell: self.shell.clone()?,
+        })
+    }
+}
+
+/// Texto de conta que pode ir a um env: curto, sem controle nem NUL.
+fn safe_account_text(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control)
 }
 
 fn bad_ensure(detail: impl Into<String>) -> HelloListError {
@@ -200,6 +232,19 @@ fn parse_ensure(raw: &[u8]) -> Result<Ensured, HelloListError> {
     }
     if !safe_app_version(&ensured.app) {
         return Err(bad_ensure("versão do app fora do formato"));
+    }
+    // A conta vem inteira ou não vem; caminho absoluto em `home`/`shell`.
+    let parts = [&ensured.user, &ensured.home, &ensured.shell];
+    if parts.iter().any(|p| p.is_some()) {
+        let ok = parts
+            .iter()
+            .all(|p| p.as_deref().is_some_and(safe_account_text))
+            && [&ensured.home, &ensured.shell]
+                .iter()
+                .all(|p| p.as_deref().is_some_and(|v| v.starts_with('/')));
+        if !ok {
+            return Err(bad_ensure("conta do servidor fora do formato"));
+        }
     }
     Ok(ensured)
 }
@@ -1007,6 +1052,14 @@ while True:
             ));
         }
 
+        /// O `ensure` com a conta de lá (R2, decisão 9).
+        pub(in crate::remote) fn ensure_says_with_account(&self, socket: &Path, app: &str) {
+            self.ensure_out(&format!(
+                "{{\"socket\":\"{}\",\"v\":{PROTOCOL_VERSION},\"app\":\"{app}\",\"pid\":4242,\"user\":\"u\",\"home\":\"/home/u\",\"shell\":\"/bin/bash\"}}\n",
+                socket.display()
+            ));
+        }
+
         /// O `ensure` que achou o de mesa e o do remoto vivo ao lado.
         pub(in crate::remote) fn ensure_says_both(&self, socket: &Path, also: &Path, app: &str) {
             self.ensure_out(&format!(
@@ -1666,6 +1719,34 @@ while True:
             ok.replace("1.2.3", "1.2.3; rm"),
             ok.replace("1.2.3", ""),
             ok.replace("\"pid\":1", "\"pid\":-1"),
+        ] {
+            assert!(parse_ensure(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    /// R2, decisão 9: a conta de lá vem inteira, com caminhos absolutos e
+    /// sem controle; sem ela o `ensure` segue valendo (sem sessão no daemon).
+    #[test]
+    fn conta_do_ensure_inteira_e_conferida() {
+        let base = "{\"socket\":\"/tmp/x/d.sock\",\"v\":6,\"app\":\"1.2.3\",\"pid\":1";
+        let line = |extra: &str| format!("{base}{extra}}}\n");
+        assert_eq!(parse_ensure(line("").as_bytes()).unwrap().account(), None);
+        let ok = line(",\"user\":\"u\",\"home\":\"/home/u\",\"shell\":\"/bin/zsh\"");
+        assert_eq!(
+            parse_ensure(ok.as_bytes()).unwrap().account(),
+            Some(RemoteAccount {
+                user: "u".into(),
+                home: "/home/u".into(),
+                shell: "/bin/zsh".into(),
+            })
+        );
+        for bad in [
+            line(",\"user\":\"u\",\"home\":\"/home/u\""),
+            line(",\"user\":\"u\",\"home\":\"home/u\",\"shell\":\"/bin/sh\""),
+            line(",\"user\":\"u\",\"home\":\"/home/u\",\"shell\":\"sh\""),
+            line(",\"user\":\"\",\"home\":\"/home/u\",\"shell\":\"/bin/sh\""),
+            line(",\"user\":\"u\\n\",\"home\":\"/home/u\",\"shell\":\"/bin/sh\""),
+            line(",\"user\":\"u\",\"home\":\"/home/u\\u001b]0;x\",\"shell\":\"/bin/sh\""),
         ] {
             assert!(parse_ensure(bad.as_bytes()).is_err(), "{bad:?}");
         }
