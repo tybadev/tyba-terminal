@@ -41,6 +41,12 @@ pub enum SessionKind {
         host_id: Option<String>,
         container_id: String,
     },
+    /// Sessão no daemon do TYBA num host SSH (R2): o PTY mora lá, o id é o
+    /// dele. O banco guarda só o tipo, o host e o id (decisão 14) — nunca
+    /// socket, pid nem `meta`. Nenhum pid dela é desta máquina.
+    Remote {
+        host_id: String,
+    },
 }
 
 /// Marca o shell de um nó Terminal do Orbit para o rc instalar a função
@@ -1908,7 +1914,14 @@ pub const STARTUP_PREF_KEY: &str = "pref.startup";
 
 impl SessionKind {
     pub fn forgettable_on_fresh(&self) -> bool {
-        !matches!(self, SessionKind::Ssh { .. })
+        !self.stays_on_host()
+    }
+
+    /// O processo segue no host quando a aba sai deste TYBA: a SSH (o tmux
+    /// de lá) e a do daemon de um host (R2). O "Encerrar todas as sessões"
+    /// não as toca (decisão 7) e o boot não as esquece.
+    pub fn stays_on_host(&self) -> bool {
+        matches!(self, SessionKind::Ssh { .. } | SessionKind::Remote { .. })
     }
 }
 

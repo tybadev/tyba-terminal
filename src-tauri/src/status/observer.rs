@@ -343,7 +343,9 @@ fn fingerprint_with(snapshot: &ScreenSnapshot, process: Option<&str>) -> u64 {
 fn scope_of(kind: &SessionKind) -> Option<Scope> {
     match kind {
         SessionKind::Shell => Some(Scope::Shell),
-        SessionKind::Ssh { .. } => Some(Scope::Ssh),
+        // A sessão no daemon de um host é um shell lá: o manifesto do SSH
+        // (só a tela; nenhum processo de lá é visto daqui).
+        SessionKind::Ssh { .. } | SessionKind::Remote { .. } => Some(Scope::Ssh),
         SessionKind::Container { .. } => Some(Scope::Container),
         SessionKind::Agent { .. } => None,
     }

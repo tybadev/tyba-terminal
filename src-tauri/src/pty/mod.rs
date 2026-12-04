@@ -20,6 +20,8 @@ use observe::ScreenPipe;
 
 mod capture;
 mod holdback;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod host_tests;
 mod observe;
 pub(crate) use tyba_ptyd::session_kill;
 pub mod tmux_control;
@@ -275,6 +277,152 @@ struct Inherited {
 /// objects boxed dispara `clippy::type_complexity` no gate.
 type JailedPtyPair = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
 
+/// O PTY já nasceu fora do app antes de entrar no pool: religado no daemon
+/// local (D4, com o anel a refazer) ou subido no daemon de um host SSH (R2).
+struct Born {
+    pair: JailedPtyPair,
+    replay: Option<ReplayCut>,
+    host: Option<HostOps>,
+}
+
+/// O que fala com o daemon de um host SSH (R2 bloco 3) além do par.
+pub struct HostOps {
+    /// O redimensionamento no daemon de lá.
+    pub resize: Box<dyn Fn(u16, u16) -> Result<(), String> + Send + Sync>,
+    /// O `ECHO` do termios do PTY de lá (`Query`).
+    pub line_echo: Box<dyn Fn() -> Option<bool> + Send + Sync>,
+    /// O que mantém a conexão com o host de pé enquanto a aba vive (o
+    /// `Arc<Link>`): largado quando a fila da aba acaba.
+    pub keep: Box<dyn std::any::Any + Send + Sync>,
+}
+
+/// Um pedido ao daemon do host, na ordem em que a aba o fez.
+enum HostOp {
+    Write(Vec<u8>),
+    Resize(u16, u16),
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Echo,
+    Kill,
+}
+
+/// A sessão mora no daemon de um host SSH (R2 bloco 3). Tudo que fala com
+/// ele pela rede (escrever, redimensionar, matar, perguntar o eco) vai a
+/// uma fila com thread própria: quem chama (o command síncrono, na main
+/// thread, e o pool sob o lock `ptys`) só enfileira. Um `ssh` travado
+/// segura só a aba dele, nunca a janela nem os panes locais (gate do 3a).
+/// O pid de lá nunca chega aqui.
+struct OnHost {
+    queue: std::sync::mpsc::Sender<HostOp>,
+    /// O último `ECHO` que o daemon de lá respondeu (`None`: não sei).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    echo: Arc<Mutex<Option<bool>>>,
+    /// Uma consulta de eco já está na fila.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    echo_asked: Arc<std::sync::atomic::AtomicBool>,
+    /// O último tamanho enfileirado. A fila guarda o que lá recusou e tenta
+    /// de novo antes de cada pedido seguinte: o front não repete o resize
+    /// que recebeu `Ok`.
+    sent_size: Mutex<Option<(u16, u16)>>,
+    /// A aba fechou: o que ainda está na fila antes do kill não vai mais.
+    closing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl OnHost {
+    fn start(
+        session_id: PtyId,
+        ops: HostOps,
+        writer: SharedWriter,
+        mut killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    ) -> Result<Self, PtyError> {
+        let (queue, ops_rx) = std::sync::mpsc::channel::<HostOp>();
+        let echo = Arc::new(Mutex::new(None));
+        let echo_asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (echo_w, asked_w, closing_w) = (
+            Arc::clone(&echo),
+            Arc::clone(&echo_asked),
+            Arc::clone(&closing),
+        );
+        std::thread::Builder::new()
+            .name(format!("host-ops-{session_id}"))
+            .spawn(move || {
+                // `ops` inteiro (com o `keep`, que nenhum braço usa) vive até
+                // a fila acabar: o kill da aba fechada ainda sai pelo link.
+                let ops = ops;
+                // O tamanho que lá ainda não aceitou.
+                let mut owed: Option<(u16, u16)> = None;
+                for op in ops_rx {
+                    let closing = closing_w.load(std::sync::atomic::Ordering::SeqCst);
+                    if closing && !matches!(op, HostOp::Kill) {
+                        continue;
+                    }
+                    if let HostOp::Resize(cols, rows) = op {
+                        owed = Some((cols, rows));
+                    }
+                    if let Some((cols, rows)) = owed.filter(|_| !closing) {
+                        if (ops.resize)(cols, rows).is_ok() {
+                            owed = None;
+                        }
+                    }
+                    match op {
+                        HostOp::Write(data) => {
+                            let mut w = writer.lock();
+                            let _ = w.write_all(&data).and_then(|_| w.flush());
+                        }
+                        HostOp::Resize(..) => {}
+                        HostOp::Echo => {
+                            asked_w.store(false, std::sync::atomic::Ordering::SeqCst);
+                            *echo_w.lock() = (ops.line_echo)();
+                        }
+                        HostOp::Kill => {
+                            let _ = killer.kill();
+                        }
+                    }
+                }
+            })
+            .map_err(|e| PtyError::Open(e.to_string()))?;
+        Ok(Self {
+            queue,
+            echo,
+            echo_asked,
+            sent_size: Mutex::new(None),
+            closing,
+        })
+    }
+
+    fn send(&self, op: HostOp) {
+        let _ = self.queue.send(op);
+    }
+
+    /// Encerra a sessão lá: o que estava na fila antes não vai mais.
+    fn kill(&self) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.send(HostOp::Kill);
+    }
+
+    /// Pede o tamanho ao daemon de lá, a não ser que já seja o último pedido.
+    fn resize(&self, cols: u16, rows: u16) {
+        let mut sent = self.sent_size.lock();
+        if *sent != Some((cols, rows)) {
+            *sent = Some((cols, rows));
+            self.send(HostOp::Resize(cols, rows));
+        }
+    }
+
+    /// O último eco conhecido, sem esperar; pede o próximo à fila.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn line_echo(&self) -> Option<bool> {
+        if !self
+            .echo_asked
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.send(HostOp::Echo);
+        }
+        *self.echo.lock()
+    }
+}
+
 /// Estratégia de spawn enjaulado (Camada A do Windows, decisão de integração
 /// Opção B). Quando o `PtyPool` recebe uma, sobe o processo por ela — ConPTY sob
 /// token restrito — em vez do `portable-pty` nativo. A trait é cross-platform de
@@ -487,10 +635,13 @@ struct PtyHandle {
     /// groups o kill derruba todos, além do grupo do líder. `None` na grade
     /// e na sessão do Orbit que mora no daemon: quem varre ali é ele.
     sweep_session: Option<u32>,
-    /// O PTY mora no daemon: quem colhe o líder é ele, então o app nunca
-    /// sinaliza o pid sozinho — o número pode já ser de outro processo. O
-    /// kill vai inteiro pelo `child.kill()` (que o daemon faz com `killpg`).
-    remote: bool,
+    /// O PTY mora num daemon (o local, ou o de um host SSH): quem colhe o
+    /// líder é ele, então o app nunca sinaliza o pid sozinho — o número pode
+    /// já ser de outro processo. O kill vai inteiro pelo `child.kill()` (que
+    /// o daemon faz com `killpg`).
+    in_daemon: bool,
+    /// O daemon é o de um host SSH (R2), não o local: ver [`OnHost`].
+    on_host: Option<Arc<OnHost>>,
     /// D4: o ⌘Q desliga a sessão do daemon sem matá-la.
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     detach: DetachLink,
@@ -1600,7 +1751,11 @@ impl PtyPool {
             kind,
             None,
             Transport::Raw,
-            Some((back.pair, cut)),
+            Some(Born {
+                pair: back.pair,
+                replay: Some(cut),
+                host: None,
+            }),
             on_exit,
         )
     }
@@ -1628,6 +1783,75 @@ impl PtyPool {
         back
     }
 
+    /// R2 bloco 3: uma sessão nova no daemon de um host SSH, pelo `client`
+    /// do link dele. Só vai o `spawn` montado para o servidor (nunca o env,
+    /// a pasta nem o token deste app). Qualquer falha é a falha da aba: o
+    /// PTY nunca nasce no app no lugar (uma aba remota não vira shell local
+    /// em silêncio). `keep` segura o link enquanto a aba vive.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_on_host<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
+        session_id: PtyId,
+        client: &Arc<crate::daemon::client::DaemonClient>,
+        spawn: crate::daemon::client::RemoteSpawn,
+        keep: Box<dyn std::any::Any + Send + Sync>,
+        cols: u16,
+        rows: u16,
+        kind: &SessionKind,
+        on_exit: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), PtyError> {
+        if !client.is_remote() {
+            return Err(PtyError::Spawn(
+                "a sessão de host só nasce no daemon remoto".into(),
+            ));
+        }
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let pair = client
+            .spawn_remote(
+                session_id,
+                spawn,
+                size,
+                crate::daemon::protocol::Sweep::Never,
+            )
+            .map_err(|e| PtyError::Spawn(format!("daemon do host: {e}")))?;
+        let (resizer, asker) = (Arc::clone(client), Arc::clone(client));
+        let on_host = HostOps {
+            resize: Box::new(move |cols, rows| resizer.resize_pty(session_id, cols, rows)),
+            line_echo: Box::new(move || asker.line_echo(session_id)),
+            keep,
+        };
+        let spawned = self.spawn_inner(
+            app,
+            session_id,
+            CommandBuilder::new(""),
+            None,
+            None,
+            cols,
+            rows,
+            kind,
+            None,
+            Transport::Raw,
+            Some(Born {
+                pair,
+                replay: None,
+                host: Some(on_host),
+            }),
+            on_exit,
+        );
+        if spawned.is_err() {
+            // Nasceu lá e a aba não abriu: não fica processo sem dono.
+            let _ = client.kill(session_id);
+        }
+        spawned
+    }
+
     /// ⌘Q com o daemon (D4): as sessões que moram nele saem do pool SEM
     /// morrer. A saída de cada uma é cortada, a thread emissora processa o
     /// que já tinha chegado e acaba sem `on_exit` (espera até `wait` no
@@ -1643,7 +1867,7 @@ impl PtyPool {
             let mut ptys = self.ptys.lock();
             let ids: Vec<PtyId> = ptys
                 .iter()
-                .filter(|(_, h)| h.remote)
+                .filter(|(_, h)| h.in_daemon)
                 .map(|(id, _)| *id)
                 .collect();
             ids.into_iter()
@@ -1661,7 +1885,12 @@ impl PtyPool {
             .filter_map(|(id, mut handle)| {
                 let grid = !ephemeral.contains(&id);
                 if grid && matches!(handle.child.try_wait(), Ok(Some(_))) {
-                    let _ = handle.child.kill();
+                    match &handle.on_host {
+                        Some(host) => host.kill(),
+                        None => {
+                            let _ = handle.child.kill();
+                        }
+                    }
                     return None;
                 }
                 Some(handle)
@@ -1727,7 +1956,7 @@ impl PtyPool {
                     if let Some(mut t) = progress.tap.take() {
                         t.end(TapEnd::Detach);
                     }
-                    start + progress.bytes
+                    start.saturating_add(progress.bytes)
                 });
             if let Err(e) = master.detach(processed) {
                 eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
@@ -1948,7 +2177,7 @@ impl PtyPool {
         kind: &SessionKind,
         login: Option<LoginPipe>,
         transport: Transport,
-        reattach: Option<(JailedPtyPair, ReplayCut)>,
+        born: Option<Born>,
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<(), PtyError> {
         let inherited = self.inherited_screen(session_id, kind);
@@ -1986,9 +2215,9 @@ impl PtyPool {
         // D5: a sessão do Orbit (efêmera) também nasce lá, e quem varre o SID
         // é o daemon, que é o pai do líder (a varredura usa `waitid`).
         #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
-        let (mut remote, replay) = match reattach {
-            Some((pair, cut)) => (Some(pair), Some(cut)),
-            None => (None, None),
+        let (mut remote, replay, on_host) = match born {
+            Some(born) => (Some(born.pair), born.replay, born.host),
+            None => (None, None, None),
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if remote.is_none()
@@ -2020,7 +2249,7 @@ impl PtyPool {
                 }
             }
         }
-        let is_remote = remote.is_some();
+        let is_in_daemon = remote.is_some();
         let (master, child) = match (remote, jail) {
             (Some(pair), _) => pair,
             (None, Some(spawner)) => spawner.spawn_jailed(&cmd, size).map_err(PtyError::Spawn)?,
@@ -2064,7 +2293,7 @@ impl PtyPool {
         let leader_start = leader_pid.and_then(crate::repo::process_start_time);
         // No daemon quem varre é ele: o app não é o pai do líder.
         let sweep_session = leader_pid
-            .filter(|_| ephemeral && !is_remote)
+            .filter(|_| ephemeral && !is_in_daemon)
             .and_then(session_kill::session_of_leader);
         let exit_sweep = sweep_session.filter(|_| sweep_on_exit);
 
@@ -2076,6 +2305,15 @@ impl PtyPool {
                 .take_writer()
                 .map_err(|e| PtyError::Open(e.to_string()))?,
         ));
+        let on_host = match on_host {
+            Some(ops) => Some(Arc::new(OnHost::start(
+                session_id,
+                ops,
+                Arc::clone(&writer),
+                child.clone_killer(),
+            )?)),
+            None => None,
+        };
 
         // Nasce antes do handle porque o handle guarda a outra ponta: quem
         // chama `write` precisa saber em que fase o fluxo está.
@@ -2144,7 +2382,8 @@ impl PtyPool {
                 transport,
                 control,
                 sweep_session,
-                remote: is_remote,
+                in_daemon: is_in_daemon,
+                on_host,
                 detach,
                 reaped,
             },
@@ -2578,6 +2817,11 @@ impl PtyPool {
         crate::notifications::deny::owner_input(id);
         let ptys = self.ptys.lock();
         let handle = ptys.get(&id).ok_or(PtyError::NotFound(id))?;
+        if let Some(host) = &handle.on_host {
+            // Cada escrita é um pedido ao daemon do host: vai à fila da aba.
+            host.send(HostOp::Write(data.to_vec()));
+            return Ok(());
+        }
         let Some(target) = handle.tmux_target() else {
             return handle.write_raw(data);
         };
@@ -2595,6 +2839,16 @@ impl PtyPool {
     pub fn resize(&self, id: PtyId, cols: u16, rows: u16) -> Result<(), PtyError> {
         let mut ptys = self.ptys.lock();
         let handle = ptys.get_mut(&id).ok_or(PtyError::NotFound(id))?;
+        if let Some(host) = handle.on_host.clone() {
+            // A tela segue o xterm na hora; o pedido ao daemon de lá vai à
+            // fila. Só o tamanho que lá não aceitou é pedido de novo.
+            if handle.size != (cols, rows) {
+                handle.size = (cols, rows);
+                handle.screen.lock().parser.set_size(rows, cols);
+            }
+            host.resize(cols, rows);
+            return Ok(());
+        }
         if handle.size == (cols, rows) {
             return Ok(());
         }
@@ -2779,6 +3033,10 @@ impl PtyPool {
     pub fn line_echo(&self, id: PtyId) -> Option<bool> {
         let ptys = self.ptys.lock();
         let handle = ptys.get(&id)?;
+        if let Some(host) = &handle.on_host {
+            // O daemon do host responde pela fila: aqui vai o último eco.
+            return host.line_echo();
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let master: &dyn MasterPty = &*handle.master;
@@ -2887,12 +3145,21 @@ impl PtyPool {
     pub fn terminate(&self, id: PtyId) -> Result<(), PtyError> {
         let mut ptys = self.ptys.lock();
         let handle = ptys.get_mut(&id).ok_or(PtyError::NotFound(id))?;
+        if let Some(host) = &handle.on_host {
+            // O kill é um pedido ao daemon do host: vai à fila da aba.
+            let mut reaped = handle.reaped.lock();
+            if !*reaped {
+                host.kill();
+                *reaped = true;
+            }
+            return Ok(());
+        }
         let reaped = Arc::clone(&handle.reaped);
         let mut reaped = reaped.lock();
         if *reaped {
             return Ok(());
         }
-        if let Some(pid) = handle.leader_pid.filter(|_| !handle.remote) {
+        if let Some(pid) = handle.leader_pid.filter(|_| !handle.in_daemon) {
             let _ = kill_process_group(pid);
         }
         let _ = handle.child.kill();
@@ -2939,7 +3206,7 @@ impl PtyPool {
                 if !only.contains(id) {
                     continue;
                 }
-                if handle.remote {
+                if handle.in_daemon {
                     remote.push((Arc::clone(&handle.reaped), handle.child.clone_killer()));
                     continue;
                 }
@@ -2979,7 +3246,7 @@ impl PtyPool {
         let current = crate::repo::process_start_time(pid);
         // O do daemon é colhido lá: adotar agora pegaria o início de quem
         // estiver no pid, talvez outro processo (a pausa iria a um estranho).
-        if handle.leader_start.is_none() && current.is_some() && !handle.remote {
+        if handle.leader_start.is_none() && current.is_some() && !handle.in_daemon {
             handle.leader_start = current;
         }
         (current == handle.leader_start).then_some(pid)
@@ -2991,15 +3258,15 @@ impl PtyPool {
 
     /// A sessão mora no daemon (D4): sobrevive ao ⌘Q em vez de morrer no
     /// `kill_all`.
-    pub fn is_remote(&self, id: PtyId) -> bool {
-        self.ptys.lock().get(&id).is_some_and(|h| h.remote)
+    pub fn in_daemon(&self, id: PtyId) -> bool {
+        self.ptys.lock().get(&id).is_some_and(|h| h.in_daemon)
     }
 
     /// A sessão segue viva no daemon depois do ⌘Q. As do Orbit também (o
     /// agente, o shell do Terminal, o processo): o run delas fica aberto e o
     /// boot as religa ao nó (D5).
     pub fn survives_quit(&self, id: PtyId) -> bool {
-        self.ptys.lock().get(&id).is_some_and(|h| h.remote)
+        self.ptys.lock().get(&id).is_some_and(|h| h.in_daemon)
     }
 
     /// Boot (D5 fatia 3): mata pelo daemon, com a varredura com que nasceu, o
@@ -3034,10 +3301,17 @@ fn kill_handle(mut handle: PtyHandle) {
     }
     // Sessão efêmera: cada job do shell interativo tem grupo próprio e
     // escaparia do `killpg` do líder logo abaixo (princípio #9).
+    // Sessão de host: o kill vai à fila da aba, que sai pelo link depois
+    // (a main thread não espera a rede).
+    if let Some(host) = &handle.on_host {
+        host.kill();
+        *reaped = true;
+        return;
+    }
     if let Some(sid) = handle.sweep_session {
         sweep_if_ours(sid, handle.leader_start, false);
     }
-    if let Some(pid) = handle.leader_pid.filter(|_| !handle.remote) {
+    if let Some(pid) = handle.leader_pid.filter(|_| !handle.in_daemon) {
         let _ = kill_process_group(pid);
     }
     let _ = handle.child.kill();
@@ -4769,7 +5043,8 @@ mod tests {
             transport: super::Transport::Raw,
             control: None,
             sweep_session: None,
-            remote: false,
+            in_daemon: false,
+            on_host: None,
             detach: Default::default(),
             reaped: Arc::default(),
         };
@@ -4811,7 +5086,8 @@ mod tests {
             transport: super::Transport::Raw,
             control: None,
             sweep_session: None,
-            remote: false,
+            in_daemon: false,
+            on_host: None,
             detach: Default::default(),
             reaped: Arc::default(),
         };
@@ -4829,7 +5105,7 @@ mod tests {
         let pool = super::PtyPool::new();
         let local = pooled_script(&pool, "sleep 60");
         let remote = pooled_script(&pool, "sleep 60");
-        pool.ptys.lock().get_mut(&remote).unwrap().remote = true;
+        pool.ptys.lock().get_mut(&remote).unwrap().in_daemon = true;
 
         assert!(
             pool.leader_pid(local).is_some(),
@@ -5628,7 +5904,7 @@ mod daemon_pool_tests {
             }),
         )
         .expect("spawn");
-        assert!(pool.ptys.lock()[&id].remote, "nasceu no daemon");
+        assert!(pool.ptys.lock()[&id].in_daemon, "nasceu no daemon");
 
         wait_screen(&pool, id, "pronto");
         let leader = pool.leader_pid(id).expect("líder vivo");
@@ -5823,7 +6099,7 @@ mod daemon_pool_tests {
             Box::new(|| {}),
         )
         .expect("reattach");
-        assert!(pool.ptys.lock()[&id].remote);
+        assert!(pool.ptys.lock()[&id].in_daemon);
         (pool, app, state_seen)
     }
 
@@ -6354,7 +6630,7 @@ mod daemon_pool_tests {
         let job = orbit_shell_with_job(&pool, id, &daemon.dir, false, false, Box::new(|| {}));
         {
             let ptys = pool.ptys.lock();
-            assert!(ptys[&id].remote, "nasceu no daemon");
+            assert!(ptys[&id].in_daemon, "nasceu no daemon");
             assert!(ptys[&id].sweep_session.is_none(), "quem varre é o daemon");
         }
 
@@ -6382,7 +6658,7 @@ mod daemon_pool_tests {
                 let _ = exited.send(());
             }),
         );
-        assert!(pool.ptys.lock()[&id].remote, "nasceu no daemon");
+        assert!(pool.ptys.lock()[&id].in_daemon, "nasceu no daemon");
 
         let died = job.wait_dead(Duration::from_secs(5));
         job.reap();
@@ -7061,7 +7337,7 @@ mod daemon_pool_tests {
         };
         boot.reattach_ephemeral(app.handle().clone(), &info, &kind, Box::new(|| {}))
             .expect("reattach");
-        assert!(boot.is_remote(id));
+        assert!(boot.in_daemon(id));
         assert!(boot.survives_quit(id), "o próximo ⌘Q também o mantém");
         assert!(
             !boot.ephemeral.lock().contains(&id),

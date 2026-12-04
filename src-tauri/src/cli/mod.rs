@@ -233,6 +233,7 @@ fn kind_name(kind: &SessionKind) -> &'static str {
         SessionKind::Agent { .. } => "agent",
         SessionKind::Ssh { .. } => "ssh",
         SessionKind::Container { .. } => "container",
+        SessionKind::Remote { .. } => "remote",
     }
 }
 

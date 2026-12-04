@@ -74,9 +74,9 @@ const LOCAL_DEADLINES: Deadlines = Deadlines {
     reopen: REOPEN_TIMEOUT,
 };
 
-/// A consulta (`line_echo`) roda sob o lock do pool: no remoto tem mais
-/// folga que no local, mas não os 20 s das outras — o pool inteiro
-/// esperaria por ela.
+/// No remoto a consulta (`line_echo`) sai da fila da aba de host
+/// (`pty::OnHost`), fora do lock do pool e da main thread; o prazo menor
+/// só encurta a fila que espera atrás dela.
 const REMOTE_DEADLINES: Deadlines = Deadlines {
     hello: Duration::from_secs(20),
     reply: Duration::from_secs(20),
@@ -1110,8 +1110,32 @@ impl DaemonClient {
         .map_err(|e| e.to_string())
     }
 
-    /// Roda sob o lock do pool: com a conexão caída, "não sei" na hora, sem
-    /// reabrir (quem reabre é o próximo pedido de fora do lock).
+    /// Redimensiona o PTY `id` no daemon. No remoto quem chama está fora do
+    /// lock do pool (`PtyPool::resize`).
+    pub(crate) fn resize_pty(&self, id: Uuid, cols: u16, rows: u16) -> Result<(), String> {
+        self.request(
+            |seq| Request::Resize {
+                seq,
+                id,
+                cols,
+                rows,
+            },
+            Vec::new(),
+            self.connector.deadlines().reply,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    /// `ECHO` do termios do PTY `id`, perguntado ao daemon.
+    pub(crate) fn line_echo(&self, id: Uuid) -> Option<bool> {
+        self.query(id)?.1
+    }
+
+    /// Com a conexão caída, "não sei" na hora, sem reabrir (quem reabre é o
+    /// próximo pedido). No local roda sob o lock do pool; no remoto, na fila
+    /// da aba de host.
     fn query(&self, id: Uuid) -> Option<(Option<u32>, Option<bool>)> {
         match self.send(
             |seq| Request::Query { seq, id },
@@ -1181,24 +1205,14 @@ impl DaemonMaster {
     /// `ECHO` do termios do PTY, perguntado ao daemon (ver
     /// [`crate::pty::PtyPool::line_echo`]).
     pub fn line_echo(&self) -> Option<bool> {
-        self.client.query(self.id)?.1
+        self.client.line_echo(self.id)
     }
 }
 
 impl MasterPty for DaemonMaster {
     fn resize(&self, size: PtySize) -> Result<(), anyhow::Error> {
         self.client
-            .request(
-                |seq| Request::Resize {
-                    seq,
-                    id: self.id,
-                    cols: size.cols,
-                    rows: size.rows,
-                },
-                Vec::new(),
-                self.client.connector.deadlines().reply,
-                None,
-            )
+            .resize_pty(self.id, size.cols, size.rows)
             .map_err(anyhow::Error::msg)?;
         *self.size.lock() = size;
         Ok(())
