@@ -74,9 +74,9 @@ const LOCAL_DEADLINES: Deadlines = Deadlines {
     reopen: REOPEN_TIMEOUT,
 };
 
-/// A consulta (`line_echo`) roda sob o lock do pool: no remoto tem mais
-/// folga que no local, mas não os 20 s das outras — o pool inteiro
-/// esperaria por ela.
+/// No remoto a consulta (`line_echo`) sai da fila da aba de host
+/// (`pty::OnHost`), fora do lock do pool e da main thread; o prazo menor
+/// só encurta a fila que espera atrás dela.
 const REMOTE_DEADLINES: Deadlines = Deadlines {
     hello: Duration::from_secs(20),
     reply: Duration::from_secs(20),
@@ -1133,8 +1133,9 @@ impl DaemonClient {
         self.query(id)?.1
     }
 
-    /// Roda sob o lock do pool: com a conexão caída, "não sei" na hora, sem
-    /// reabrir (quem reabre é o próximo pedido de fora do lock).
+    /// Com a conexão caída, "não sei" na hora, sem reabrir (quem reabre é o
+    /// próximo pedido). No local roda sob o lock do pool; no remoto, na fila
+    /// da aba de host.
     fn query(&self, id: Uuid) -> Option<(Option<u32>, Option<bool>)> {
         match self.send(
             |seq| Request::Query { seq, id },

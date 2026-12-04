@@ -166,11 +166,18 @@ fn a_sessao_de_host_nasce_la_e_vive_sem_pid() {
 
     pool.write(id, b"eco-do-host\n").expect("escreve");
     wait_screen(&pool, id, "eco-do-host");
-    assert_eq!(pool.line_echo(id), Some(true), "o eco vem do daemon de lá");
+    // O eco vem do daemon de lá pela fila: a 1ª consulta não espera.
+    wait_until("o eco vem do daemon de lá", || {
+        pool.line_echo(id) == Some(true)
+    });
 
     pool.resize(id, 101, 33).expect("redimensiona");
-    let info = daemon.table().into_iter().find(|p| p.id == id).unwrap();
-    assert_eq!((info.cols, info.rows), (101, 33));
+    wait_until("o tamanho chega lá", || {
+        daemon
+            .table()
+            .iter()
+            .any(|p| p.id == id && (p.cols, p.rows) == (101, 33))
+    });
 
     // Pid nenhum: prober, cwd, pausa, `tyba run` e quit não têm o que olhar.
     assert_eq!(pool.leader_pid(id), None);
@@ -194,7 +201,9 @@ fn a_sessao_de_host_nasce_la_e_vive_sem_pid() {
             .any(|p| p.id == id && p.exited.is_none())
     });
     pool.kill(id).expect("fecha a aba");
-    assert_eq!(Arc::strong_count(&keep), 1, "a aba fechada larga o link");
+    wait_until("a aba fechada larga o link", || {
+        Arc::strong_count(&keep) == 1
+    });
 }
 
 /// `Refused` do daemon do host é a falha da aba: o PTY nunca nasce no app.
@@ -247,14 +256,15 @@ fn recusa_do_host_nunca_vira_shell_local() {
     assert!(local.table().is_empty());
 }
 
-/// Gate do #515: um `ssh` travado segura a aba dele, nunca os panes locais
-/// — escrever, redimensionar e encerrar na aba de host correm fora do lock
-/// `ptys`.
+/// Gate do #515 e do 3a: um `ssh` travado segura a aba dele, nunca os
+/// panes locais nem quem chama (o command síncrono roda na main thread):
+/// escrever, redimensionar, perguntar o eco e encerrar na aba de host só
+/// enfileiram. Destravado, o que ficou na fila chega lá em ordem.
 #[test]
 fn host_travado_nao_trava_o_pane_local() {
     let daemon = Daemon::start();
     let (client, frozen) = host_client(&daemon);
-    let pool = Arc::new(PtyPool::new());
+    let pool = PtyPool::new();
     let app = tauri::test::mock_app();
     let host = PtyId::new_v4();
     pool.spawn_on_host(
@@ -288,40 +298,92 @@ fn host_travado_nao_trava_o_pane_local() {
     .unwrap();
 
     frozen.store(true, Ordering::SeqCst);
-    let stuck: Vec<_> = [0, 1, 2]
-        .into_iter()
-        .map(|what| {
-            let pool = Arc::clone(&pool);
-            std::thread::spawn(move || match what {
-                0 => pool.write(host, b"x").map(|_| ()),
-                1 => pool.resize(host, 90, 30),
-                _ => {
-                    let _ = pool.line_echo(host);
-                    Ok(())
-                }
-            })
-        })
-        .collect();
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        stuck.iter().all(|t| !t.is_finished()),
-        "o host está travado"
-    );
-
     let started = Instant::now();
+    pool.write(host, b"um-").unwrap();
+    pool.resize(host, 90, 30).unwrap();
+    let _ = pool.line_echo(host);
+    pool.write(host, b"dois\n").unwrap();
     pool.write(local, b"local\n").unwrap();
     pool.resize(local, 100, 40).unwrap();
     assert!(pool.is_alive(local) && pool.is_alive(host));
     pool.terminate(local).unwrap();
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "o pane local esperou o host: {:?}",
+        started.elapsed() < Duration::from_secs(1),
+        "quem chamou esperou o host: {:?}",
         started.elapsed()
     );
 
     frozen.store(false, Ordering::SeqCst);
-    for t in stuck {
-        t.join().unwrap().unwrap();
-    }
+    wait_screen(&pool, host, "um-dois");
+    wait_until("o tamanho chega lá", || {
+        daemon
+            .table()
+            .iter()
+            .any(|p| p.id == host && (p.cols, p.rows) == (90, 30))
+    });
+    let started = Instant::now();
     pool.kill(host).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    wait_until("o kill sai pela fila", || {
+        !daemon
+            .table()
+            .iter()
+            .any(|p| p.id == host && p.exited.is_none())
+    });
+}
+
+#[derive(Debug)]
+struct NoKill;
+
+impl portable_pty::ChildKiller for NoKill {
+    fn kill(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(NoKill)
+    }
+}
+
+/// Gate do 3a: o tamanho que o daemon de lá recusou é pedido de novo no
+/// próximo resize igual (o xterm só repete quando o tamanho muda); o aceito
+/// não vai duas vezes.
+#[test]
+fn resize_recusado_la_e_pedido_de_novo() {
+    let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let refuse = Arc::new(AtomicBool::new(true));
+    let (log, no) = (Arc::clone(&asked), Arc::clone(&refuse));
+    let host = super::OnHost::start(
+        PtyId::new_v4(),
+        super::HostOps {
+            resize: Box::new(move |cols, rows| {
+                log.lock().push((cols, rows));
+                if no.load(Ordering::SeqCst) {
+                    Err("o link caiu".into())
+                } else {
+                    Ok(())
+                }
+            }),
+            line_echo: Box::new(|| None),
+            keep: Box::new(()),
+        },
+        Arc::new(parking_lot::Mutex::new(Box::new(std::io::sink()))),
+        Box::new(NoKill),
+    )
+    .unwrap();
+
+    host.resize(100, 40);
+    wait_until("o 1º pedido falhou", || {
+        asked.lock().len() == 1 && host.sent_size.lock().is_none()
+    });
+    refuse.store(false, Ordering::SeqCst);
+    host.resize(100, 40);
+    wait_until("o mesmo tamanho foi de novo", || asked.lock().len() == 2);
+    host.resize(100, 40);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        *asked.lock(),
+        vec![(100, 40), (100, 40)],
+        "o aceito não repete"
+    );
 }

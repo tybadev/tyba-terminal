@@ -282,37 +282,123 @@ type JailedPtyPair = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
 struct Born {
     pair: JailedPtyPair,
     replay: Option<ReplayCut>,
-    host: Option<Arc<OnHost>>,
+    host: Option<HostOps>,
 }
 
-/// A sessão mora no daemon de um host SSH (R2 bloco 3). Tudo que fala com
-/// ele pela rede (escrever, redimensionar, matar, perguntar o eco) corre
-/// FORA do lock `ptys`: um `ssh` travado segura só a aba dele, nunca os
-/// panes locais (gate do #515). O pid de lá nunca chega aqui.
-pub struct OnHost {
+/// O que fala com o daemon de um host SSH (R2 bloco 3) além do par.
+pub struct HostOps {
     /// O redimensionamento no daemon de lá.
     pub resize: Box<dyn Fn(u16, u16) -> Result<(), String> + Send + Sync>,
     /// O `ECHO` do termios do PTY de lá (`Query`).
     pub line_echo: Box<dyn Fn() -> Option<bool> + Send + Sync>,
     /// O que mantém a conexão com o host de pé enquanto a aba vive (o
-    /// `Arc<Link>`): largado com o handle.
+    /// `Arc<Link>`): largado quando a fila da aba acaba.
     pub keep: Box<dyn std::any::Any + Send + Sync>,
-    /// Um redimensionamento de cada vez, na ordem em que o tamanho mudou.
-    resizing: Mutex<()>,
+}
+
+/// Um pedido ao daemon do host, na ordem em que a aba o fez.
+enum HostOp {
+    Write(Vec<u8>),
+    Resize(u16, u16),
+    Echo,
+    Kill,
+}
+
+/// A sessão mora no daemon de um host SSH (R2 bloco 3). Tudo que fala com
+/// ele pela rede (escrever, redimensionar, matar, perguntar o eco) vai a
+/// uma fila com thread própria: quem chama (o command síncrono, na main
+/// thread, e o pool sob o lock `ptys`) só enfileira. Um `ssh` travado
+/// segura só a aba dele, nunca a janela nem os panes locais (gate do 3a).
+/// O pid de lá nunca chega aqui.
+struct OnHost {
+    queue: std::sync::mpsc::Sender<HostOp>,
+    /// O último `ECHO` que o daemon de lá respondeu (`None`: não sei).
+    echo: Arc<Mutex<Option<bool>>>,
+    /// Uma consulta de eco já está na fila.
+    echo_asked: Arc<std::sync::atomic::AtomicBool>,
+    /// O tamanho pedido ao daemon de lá; volta a `None` se o pedido falha,
+    /// para o mesmo tamanho ser pedido de novo.
+    sent_size: Arc<Mutex<Option<(u16, u16)>>>,
 }
 
 impl OnHost {
-    pub fn new(
-        resize: Box<dyn Fn(u16, u16) -> Result<(), String> + Send + Sync>,
-        line_echo: Box<dyn Fn() -> Option<bool> + Send + Sync>,
-        keep: Box<dyn std::any::Any + Send + Sync>,
-    ) -> Self {
-        Self {
-            resize,
-            line_echo,
-            keep,
-            resizing: Mutex::new(()),
+    fn start(
+        session_id: PtyId,
+        ops: HostOps,
+        writer: SharedWriter,
+        mut killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    ) -> Result<Self, PtyError> {
+        let (queue, ops_rx) = std::sync::mpsc::channel::<HostOp>();
+        let echo = Arc::new(Mutex::new(None));
+        let echo_asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent_size = Arc::new(Mutex::new(None));
+        let (echo_w, asked_w, sent_w) = (
+            Arc::clone(&echo),
+            Arc::clone(&echo_asked),
+            Arc::clone(&sent_size),
+        );
+        std::thread::Builder::new()
+            .name(format!("host-ops-{session_id}"))
+            .spawn(move || {
+                // `ops` inteiro (com o `keep`, que nenhum braço usa) vive até
+                // a fila acabar: o kill da aba fechada ainda sai pelo link.
+                let ops = ops;
+                for op in ops_rx {
+                    match op {
+                        HostOp::Write(data) => {
+                            let mut w = writer.lock();
+                            let _ = w.write_all(&data).and_then(|_| w.flush());
+                        }
+                        HostOp::Resize(cols, rows) => {
+                            if (ops.resize)(cols, rows).is_err() {
+                                let mut sent = sent_w.lock();
+                                if *sent == Some((cols, rows)) {
+                                    *sent = None;
+                                }
+                            }
+                        }
+                        HostOp::Echo => {
+                            asked_w.store(false, std::sync::atomic::Ordering::SeqCst);
+                            *echo_w.lock() = (ops.line_echo)();
+                        }
+                        HostOp::Kill => {
+                            let _ = killer.kill();
+                        }
+                    }
+                }
+            })
+            .map_err(|e| PtyError::Open(e.to_string()))?;
+        Ok(Self {
+            queue,
+            echo,
+            echo_asked,
+            sent_size,
+        })
+    }
+
+    fn send(&self, op: HostOp) {
+        let _ = self.queue.send(op);
+    }
+
+    /// Pede o tamanho ao daemon de lá, a não ser que já tenha sido pedido e
+    /// não recusado.
+    fn resize(&self, cols: u16, rows: u16) {
+        let mut sent = self.sent_size.lock();
+        if *sent != Some((cols, rows)) {
+            *sent = Some((cols, rows));
+            self.send(HostOp::Resize(cols, rows));
         }
+    }
+
+    /// O último eco conhecido, sem esperar; pede o próximo à fila.
+    fn line_echo(&self) -> Option<bool> {
+        if !self
+            .echo_asked
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.send(HostOp::Echo);
+        }
+        *self.echo.lock()
     }
 }
 
@@ -1715,11 +1801,11 @@ impl PtyPool {
             )
             .map_err(|e| PtyError::Spawn(format!("daemon do host: {e}")))?;
         let (resizer, asker) = (Arc::clone(client), Arc::clone(client));
-        let on_host = OnHost::new(
-            Box::new(move |cols, rows| resizer.resize_pty(session_id, cols, rows)),
-            Box::new(move || asker.line_echo(session_id)),
+        let on_host = HostOps {
+            resize: Box::new(move |cols, rows| resizer.resize_pty(session_id, cols, rows)),
+            line_echo: Box::new(move || asker.line_echo(session_id)),
             keep,
-        );
+        };
         let spawned = self.spawn_inner(
             app,
             session_id,
@@ -1734,7 +1820,7 @@ impl PtyPool {
             Some(Born {
                 pair,
                 replay: None,
-                host: Some(Arc::new(on_host)),
+                host: Some(on_host),
             }),
             on_exit,
         );
@@ -1778,7 +1864,12 @@ impl PtyPool {
             .filter_map(|(id, mut handle)| {
                 let grid = !ephemeral.contains(&id);
                 if grid && matches!(handle.child.try_wait(), Ok(Some(_))) {
-                    let _ = handle.child.kill();
+                    match &handle.on_host {
+                        Some(host) => host.send(HostOp::Kill),
+                        None => {
+                            let _ = handle.child.kill();
+                        }
+                    }
                     return None;
                 }
                 Some(handle)
@@ -1844,7 +1935,7 @@ impl PtyPool {
                     if let Some(mut t) = progress.tap.take() {
                         t.end(TapEnd::Detach);
                     }
-                    start + progress.bytes
+                    start.saturating_add(progress.bytes)
                 });
             if let Err(e) = master.detach(processed) {
                 eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
@@ -2193,6 +2284,15 @@ impl PtyPool {
                 .take_writer()
                 .map_err(|e| PtyError::Open(e.to_string()))?,
         ));
+        let on_host = match on_host {
+            Some(ops) => Some(Arc::new(OnHost::start(
+                session_id,
+                ops,
+                Arc::clone(&writer),
+                child.clone_killer(),
+            )?)),
+            None => None,
+        };
 
         // Nasce antes do handle porque o handle guarda a outra ponta: quem
         // chama `write` precisa saber em que fase o fluxo está.
@@ -2696,13 +2796,9 @@ impl PtyPool {
         crate::notifications::deny::owner_input(id);
         let ptys = self.ptys.lock();
         let handle = ptys.get(&id).ok_or(PtyError::NotFound(id))?;
-        if handle.on_host.is_some() {
-            // Cada escrita é um pedido ao daemon do host: fora do lock.
-            let writer = Arc::clone(&handle.writer);
-            drop(ptys);
-            let mut writer = writer.lock();
-            writer.write_all(data)?;
-            writer.flush()?;
+        if let Some(host) = &handle.on_host {
+            // Cada escrita é um pedido ao daemon do host: vai à fila da aba.
+            host.send(HostOp::Write(data.to_vec()));
             return Ok(());
         }
         let Some(target) = handle.tmux_target() else {
@@ -2720,16 +2816,18 @@ impl PtyPool {
     }
 
     pub fn resize(&self, id: PtyId, cols: u16, rows: u16) -> Result<(), PtyError> {
-        let on_host = {
-            let ptys = self.ptys.lock();
-            let handle = ptys.get(&id).ok_or(PtyError::NotFound(id))?;
-            handle.on_host.clone()
-        };
-        if let Some(host) = on_host {
-            return self.resize_on_host(id, &host, cols, rows);
-        }
         let mut ptys = self.ptys.lock();
         let handle = ptys.get_mut(&id).ok_or(PtyError::NotFound(id))?;
+        if let Some(host) = handle.on_host.clone() {
+            // A tela segue o xterm na hora; o pedido ao daemon de lá vai à
+            // fila. Só o tamanho que lá não aceitou é pedido de novo.
+            if handle.size != (cols, rows) {
+                handle.size = (cols, rows);
+                handle.screen.lock().parser.set_size(rows, cols);
+            }
+            host.resize(cols, rows);
+            return Ok(());
+        }
         if handle.size == (cols, rows) {
             return Ok(());
         }
@@ -2760,29 +2858,6 @@ impl PtyPool {
         handle.size = (cols, rows);
         handle.screen.lock().parser.set_size(rows, cols);
         Ok(())
-    }
-
-    /// O [`Self::resize`] da sessão de host: a tela muda sob o lock, o
-    /// pedido ao daemon de lá sai fora dele. A trava do [`OnHost`] põe os
-    /// pedidos na ordem em que o tamanho mudou.
-    fn resize_on_host(
-        &self,
-        id: PtyId,
-        host: &OnHost,
-        cols: u16,
-        rows: u16,
-    ) -> Result<(), PtyError> {
-        let _one = host.resizing.lock();
-        {
-            let mut ptys = self.ptys.lock();
-            let handle = ptys.get_mut(&id).ok_or(PtyError::NotFound(id))?;
-            if handle.size == (cols, rows) {
-                return Ok(());
-            }
-            handle.size = (cols, rows);
-            handle.screen.lock().parser.set_size(rows, cols);
-        }
-        (host.resize)(cols, rows).map_err(PtyError::Open)
     }
 
     /// Redesenha a tela de uma sessão reatada a partir do que o tmux guardou
@@ -2937,10 +3012,9 @@ impl PtyPool {
     pub fn line_echo(&self, id: PtyId) -> Option<bool> {
         let ptys = self.ptys.lock();
         let handle = ptys.get(&id)?;
-        if let Some(host) = handle.on_host.clone() {
-            // Pergunta ao daemon do host, fora do lock.
-            drop(ptys);
-            return (host.line_echo)();
+        if let Some(host) = &handle.on_host {
+            // O daemon do host responde pela fila: aqui vai o último eco.
+            return host.line_echo();
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -3050,14 +3124,11 @@ impl PtyPool {
     pub fn terminate(&self, id: PtyId) -> Result<(), PtyError> {
         let mut ptys = self.ptys.lock();
         let handle = ptys.get_mut(&id).ok_or(PtyError::NotFound(id))?;
-        if handle.on_host.is_some() {
-            // O kill é um pedido ao daemon do host: fora do lock do pool.
-            let reaped = Arc::clone(&handle.reaped);
-            let mut killer = handle.child.clone_killer();
-            drop(ptys);
-            let mut reaped = reaped.lock();
+        if let Some(host) = &handle.on_host {
+            // O kill é um pedido ao daemon do host: vai à fila da aba.
+            let mut reaped = handle.reaped.lock();
             if !*reaped {
-                let _ = killer.kill();
+                host.send(HostOp::Kill);
                 *reaped = true;
             }
             return Ok(());
@@ -3209,6 +3280,13 @@ fn kill_handle(mut handle: PtyHandle) {
     }
     // Sessão efêmera: cada job do shell interativo tem grupo próprio e
     // escaparia do `killpg` do líder logo abaixo (princípio #9).
+    // Sessão de host: o kill vai à fila da aba, que sai pelo link depois
+    // (a main thread não espera a rede).
+    if let Some(host) = &handle.on_host {
+        host.send(HostOp::Kill);
+        *reaped = true;
+        return;
+    }
     if let Some(sid) = handle.sweep_session {
         sweep_if_ours(sid, handle.leader_start, false);
     }
