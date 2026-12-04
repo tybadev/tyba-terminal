@@ -15,6 +15,8 @@ export type SessionKind =
   | { type: "shell" }
   | { type: "agent"; runner: AgentRunner }
   | { type: "ssh"; host_id: string }
+  /** Sessão no daemon do TYBA de um host SSH (R2): o PTY mora lá. */
+  | { type: "remote"; host_id: string }
   | { type: "container"; host_id: string | null; container_id: string };
 
 export type AwaitingReason = "approval" | "reply" | "native_prompt";
@@ -1446,6 +1448,10 @@ export type RemoteHelloList =
  */
 export const remoteDaemonHelloList = (hostId: string) =>
   invoke<RemoteHelloList>("remote_daemon_hello_list", { hostId });
+
+/** R2: uma sessão nova no daemon do TYBA do host (fora da main thread). */
+export const remoteSessionCreate = (hostId: string, cols: number, rows: number) =>
+  invoke<Session>("remote_session_create", { hostId, cols, rows });
 
 /** Espelho de `remote::state` (tela do R1): consentimento e última conferência por Host. */
 export type RemoteConsent =

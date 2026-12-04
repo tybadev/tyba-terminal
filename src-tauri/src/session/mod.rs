@@ -502,7 +502,7 @@ impl SessionManager {
     ///
     /// Quem decide se o shell nasce em modo prompt é ESTE lado: é ele que põe
     /// `TYBA_PROMPT_MODE` no ambiente antes do spawn. O webview só desenha.
-    fn prompt_mode_enabled(&self) -> bool {
+    pub(crate) fn prompt_mode_enabled(&self) -> bool {
         self.store
             .get_setting("pref.promptMode")
             .ok()
@@ -775,6 +775,59 @@ impl SessionManager {
             self.canos.lock().remove(&id);
         }
         result
+    }
+
+    /// R2 bloco 3: uma sessão nova no daemon do TYBA de um host SSH. O PTY
+    /// nasce lá pelo `link` (que a aba segura até fechar) com o `spawn`
+    /// montado para o servidor ([`crate::remote::spawn::remote_spawn`]): nada
+    /// do env, da pasta nem do token deste app vai junto. `id` é o mesmo do
+    /// `TYBA_SESSION_ID` do `spawn`. Qualquer falha é a falha da aba (nunca um
+    /// shell local).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_remote_session(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        id: SessionId,
+        host_id: String,
+        alias: &str,
+        link: Arc<crate::remote::link::Link>,
+        spawn: crate::daemon::client::RemoteSpawn,
+        cols: u16,
+        rows: u16,
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
+        let client = Arc::clone(link.client());
+        // Regra 18: o histórico do que for digitado ali é do Host.
+        crate::history::bind_session_host(&id.to_string(), &host_id);
+        // Regra 25: o `$PATH` que o shell de lá reportar é do servidor; sem
+        // os nomes de lá a completação fica vazia, nunca a do disco local.
+        crate::completion::binary::set_remote_names(&id.to_string(), Vec::new());
+        let kind = SessionKind::Remote { host_id };
+        pty_pool.spawn_on_host(
+            app.clone(),
+            id,
+            &client,
+            spawn,
+            Box::new(link),
+            cols,
+            rows,
+            &kind,
+            Box::new(move || on_exit(id)),
+        )?;
+        Ok(self.register_spawned(
+            &app,
+            id,
+            kind,
+            alias.to_string(),
+            None,
+            None,
+            None,
+            SessionOwner::Grid,
+            ConnectionState::Live,
+            None,
+        ))
     }
 
     /// Sobe um Cano. `lifecycle` é `Some` para quem começa um ciclo (primeira

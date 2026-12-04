@@ -17,21 +17,9 @@ use crate::ssh::remote_rc::{daemon_command, RemoteShell};
 /// O PATH da sessão antes de o perfil de login completá-lo.
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
-/// O usuário remoto, como o `_remote ensure` o relata. Dado do servidor: não
-/// confiável até passar por [`remote_spawn`]. Nunca vai a log (o `Debug`
-/// não mostra os valores).
-#[derive(Clone, PartialEq, Eq)]
-pub struct RemotePasswd {
-    pub user: String,
-    pub home: String,
-    pub shell: String,
-}
-
-impl std::fmt::Debug for RemotePasswd {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RemotePasswd(..)")
-    }
-}
+/// A conta de lá, como o `_remote ensure` a relata (3b-1). Dado do
+/// servidor: conferida de novo em [`remote_spawn`].
+pub use super::hello_list::RemoteAccount as RemotePasswd;
 
 /// Por que a sessão não nasce.
 #[derive(Debug, Clone, PartialEq, Eq)]

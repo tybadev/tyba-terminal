@@ -177,6 +177,9 @@ pub(super) struct Ensured {
     home: Option<String>,
     #[serde(default)]
     shell: Option<String>,
+    /// O `$HOME` do login do `ssh`, onde o `locate` confere os hooks.
+    #[serde(default)]
+    login_home: Option<String>,
 }
 
 /// A conta do servidor, como o `_remote ensure` a leu do `passwd` (dado do
@@ -196,6 +199,11 @@ impl std::fmt::Debug for RemoteAccount {
 }
 
 impl Ensured {
+    /// O `$HOME` do login do `ssh` (o dos hooks conferidos), se veio certo.
+    pub(super) fn login_home(&self) -> Option<String> {
+        self.login_home.clone()
+    }
+
     pub(super) fn account(&self) -> Option<RemoteAccount> {
         Some(RemoteAccount {
             user: self.user.clone()?,
@@ -251,6 +259,13 @@ fn parse_ensure(raw: &[u8]) -> Result<Ensured, HelloListError> {
             .all(|p| p.as_deref().is_some_and(|v| v.starts_with('/')));
     if !ok {
         (ensured.user, ensured.home, ensured.shell) = (None, None, None);
+    }
+    if !ensured
+        .login_home
+        .as_deref()
+        .is_some_and(|h| safe_account_text(h) && h.starts_with('/'))
+    {
+        ensured.login_home = None;
     }
     Ok(ensured)
 }
@@ -1066,6 +1081,22 @@ while True:
             ));
         }
 
+        /// O `ensure` com a conta e o `$HOME` do login dados (R2, 3b-3).
+        pub(in crate::remote) fn ensure_says_account(
+            &self,
+            socket: &Path,
+            app: &str,
+            home: &Path,
+            login_home: &Path,
+        ) {
+            self.ensure_out(&format!(
+                "{{\"socket\":\"{}\",\"v\":{PROTOCOL_VERSION},\"app\":\"{app}\",\"pid\":4242,\"user\":\"u\",\"home\":\"{}\",\"shell\":\"/bin/sh\",\"login_home\":\"{}\"}}\n",
+                socket.display(),
+                home.display(),
+                login_home.display()
+            ));
+        }
+
         /// O `ensure` que achou o de mesa e o do remoto vivo ao lado.
         pub(in crate::remote) fn ensure_says_both(&self, socket: &Path, also: &Path, app: &str) {
             self.ensure_out(&format!(
@@ -1758,6 +1789,15 @@ while True:
             let parsed = parse_ensure(bad.as_bytes()).expect("o ensure segue valendo");
             assert_eq!(parsed.account(), None, "{bad:?}");
         }
+        // O `$HOME` do login (o dos hooks) também: absoluto e sem controle.
+        let home = |v: &str| {
+            parse_ensure(line(&format!(",\"login_home\":\"{v}\"")).as_bytes())
+                .unwrap()
+                .login_home()
+        };
+        assert_eq!(home("/home/u"), Some("/home/u".into()));
+        assert_eq!(home("home/u"), None);
+        assert_eq!(home("/home/u\\n"), None);
     }
 
     #[test]

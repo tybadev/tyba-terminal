@@ -290,6 +290,7 @@ pub struct Link {
     socket: String,
     also: Option<String>,
     account: Option<RemoteAccount>,
+    login_home: Option<String>,
     replaced: bool,
     bridges: Bridges,
     forgotten: Arc<AtomicBool>,
@@ -328,6 +329,13 @@ impl Link {
     /// A conta de lá, como o `ensure` a leu (`None`: o servidor não a lê).
     pub fn account(&self) -> Option<&RemoteAccount> {
         self.account.as_ref()
+    }
+
+    /// O `$HOME` do login do `ssh`, onde os hooks deste build foram
+    /// conferidos (`locate_hooks` em `Ready` antes de o link subir): o
+    /// `core.hooksPath` da sessão sai daqui.
+    pub fn hooks_home(&self) -> Option<&str> {
+        self.login_home.as_deref()
     }
 
     /// O daemon deste link não é o do link anterior do host: as sessões de
@@ -400,6 +408,7 @@ struct Opened {
     socket: String,
     also: Option<String>,
     account: Option<RemoteAccount>,
+    login_home: Option<String>,
     forward: Option<ForwardGuard>,
 }
 
@@ -582,6 +591,7 @@ impl Inner {
                         via,
                         path,
                         account: ensured.account(),
+                        login_home: ensured.login_home(),
                         socket: ensured.socket,
                         also: ensured.also,
                         forward,
@@ -744,6 +754,7 @@ impl Links {
                 socket: opened.socket,
                 also: opened.also,
                 account: opened.account,
+                login_home: opened.login_home,
                 replaced,
                 bridges,
                 forgotten,
@@ -999,6 +1010,81 @@ mod tests {
             !format!("{link:?}").contains("/home/u"),
             "conta fora do Debug"
         );
+    }
+
+    /// R2 3b-3, a cadeia inteira até o processo de lá: a conta e o `$HOME`
+    /// do login vêm do `ensure`, o `remote_spawn` monta o env da decisão 9 e
+    /// o PTY nasce no daemon pelo link. Lá chega o env da allowlist, com o
+    /// `core.hooksPath` do `$HOME` do login (não o do passwd) e nada daqui.
+    #[test]
+    fn a_sessao_no_daemon_recebe_so_o_env_de_la() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        let (home_dir, login_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // Caminho real: no macOS `/var` é link para `/private/var` e o `$PWD`
+        // sai com o real.
+        let (home, login) = (
+            home_dir.path().canonicalize().unwrap(),
+            login_dir.path().canonicalize().unwrap(),
+        );
+        host.ensure_says_account(&daemon.socket(), "9.9.9", &home, &login);
+        let (links, _) = links(&host);
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        let id = Uuid::new_v4();
+        let spawn = crate::remote::spawn::remote_spawn(
+            link.account().expect("conta"),
+            link.hooks_home().expect("$HOME do login"),
+            id,
+            false,
+        )
+        .unwrap();
+
+        let pool = crate::pty::PtyPool::new();
+        let app = tauri::test::mock_app();
+        let client = Arc::clone(link.client());
+        pool.spawn_on_host(
+            app.handle().clone(),
+            id,
+            &client,
+            spawn,
+            Box::new(link),
+            80,
+            24,
+            &crate::session::SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            Box::new(|| {}),
+        )
+        .unwrap();
+        pool.write(
+            id,
+            b"echo \"[$HOME|$USER|$PWD|$TYBA_SESSION_ID|$GIT_CONFIG_VALUE_0|${TYBA_PANE_TOKEN-sem}]\"\n",
+        )
+        .unwrap();
+        let want = format!(
+            "[{}|u|{}|{id}|{}/.tyba/remote-server/hooks-",
+            home.display(),
+            home.display(),
+            login.display(),
+        );
+        let started = Instant::now();
+        while !pool
+            .screen_lines(id, 24)
+            .unwrap_or_default()
+            .join("")
+            .contains(&want)
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "sem {want:?} na tela: {:?}",
+                pool.screen_lines(id, 24)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let screen = pool.screen_lines(id, 24).unwrap().join("");
+        assert!(screen.contains("|sem]"), "token daqui foi junto: {screen}");
+        pool.kill(id).unwrap();
     }
 
     #[test]
