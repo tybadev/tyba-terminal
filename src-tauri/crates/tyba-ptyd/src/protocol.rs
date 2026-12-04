@@ -37,6 +37,17 @@ pub const PROTOCOL_VERSION: u32 = 6;
 pub const MAX_HEADER_BYTES: u32 = 1024 * 1024;
 /// Uma colagem grande ou o anel inteiro de um `attach`.
 pub const MAX_BODY_BYTES: u32 = 4 * 1024 * 1024;
+/// O nome da aba que o app grava no `spawn` (decisão 13 do R2).
+pub const MAX_LABEL_BYTES: usize = 256;
+
+/// O `label` que dá para guardar e mostrar: não vazio, até
+/// [`MAX_LABEL_BYTES`] e sem caractere de controle (vai a uma lista na tela de
+/// outro app). Fora disso, nenhum — o nome é enfeite, nunca motivo de recusa.
+pub fn clean_label(label: Option<String>) -> Option<String> {
+    label.filter(|l| {
+        !l.trim().is_empty() && l.len() <= MAX_LABEL_BYTES && !l.chars().any(char::is_control)
+    })
+}
 
 /// Pedido do app. `seq` volta na resposta; eventos (`Output`, `Exit`) não têm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +71,10 @@ pub enum Request {
         meta: Option<Opaque>,
         #[serde(default)]
         sweep: Sweep,
+        /// O nome da aba no app que criou (decisão 13 do R2): sem subir a
+        /// versão, como todo campo novo. Fora do formato, o daemon descarta.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     /// Os bytes vão no corpo.
     Write {
@@ -119,6 +134,9 @@ pub struct PtyInfo {
     /// viva, e o boot não o religa nem o mata.
     #[serde(default)]
     pub attached: bool,
+    /// O nome que o app que criou gravou no `spawn` (decisão 13 do R2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// Quando o daemon varre a sessão POSIX inteira do líder, e não só o grupo

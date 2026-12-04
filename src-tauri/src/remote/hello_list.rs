@@ -928,6 +928,7 @@ while True:
             write_frame(
                 &mut w,
                 &Frame::new(Request::Spawn {
+                    label: None,
                     seq: 1,
                     id,
                     argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
@@ -1876,6 +1877,7 @@ while True:
     /// O que sobe no daemon remoto: tudo explícito, nada do env local.
     pub(in crate::remote) fn remote_spawn(script: &str) -> RemoteSpawn {
         RemoteSpawn {
+            label: None,
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: vec![
                 ("PATH".into(), "/usr/bin:/bin".into()),

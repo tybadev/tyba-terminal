@@ -110,6 +110,8 @@ fn spawn_with(
         argv: vec!["/bin/sh".into(), "-c".into(), script],
         env,
         cwd: Some(passwd.home.clone()),
+        // O nome da aba é de quem cria a sessão (`create_remote_session`).
+        label: None,
     })
 }
 

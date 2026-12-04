@@ -13443,6 +13443,7 @@ mod tests {
     fn the_boot_sorts_the_daemon_ptys_and_skips_another_instances() {
         use daemon::protocol::{PtyInfo, Sweep};
         let info = |sweep: Sweep, attached: bool| PtyInfo {
+            label: None,
             id: uuid::Uuid::new_v4(),
             pid: Some(1),
             cols: 80,

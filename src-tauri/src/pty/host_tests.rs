@@ -104,6 +104,7 @@ fn host_client(daemon: &Daemon) -> (Arc<DaemonClient>, Arc<AtomicBool>) {
 
 fn remote_spawn(script: &str) -> RemoteSpawn {
     RemoteSpawn {
+        label: None,
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         env: vec![("PATH".into(), "/usr/bin:/bin".into())],
         cwd: None,

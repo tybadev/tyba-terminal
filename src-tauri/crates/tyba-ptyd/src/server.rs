@@ -242,6 +242,7 @@ impl Server {
                 rows,
                 meta,
                 sweep,
+                label,
             } => Frame::new(
                 match self.host.spawn(SpawnSpec {
                     id,
@@ -252,6 +253,7 @@ impl Server {
                     rows,
                     meta,
                     sweep,
+                    label,
                 }) {
                     Ok(pid) => Reply::Spawned { seq, pid },
                     Err(SpawnError::Refused(message)) => Reply::Error { seq, message },

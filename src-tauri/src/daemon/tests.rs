@@ -255,6 +255,7 @@ impl Client {
         let seq = self.seq();
         self.send(
             Request::Spawn {
+                label: None,
                 seq,
                 id,
                 argv: argv.iter().map(|s| s.to_string()).collect(),
@@ -687,6 +688,7 @@ fn the_same_id_cannot_be_spawned_twice() {
     let seq = client.seq();
     client.send(
         Request::Spawn {
+            label: None,
             seq,
             id,
             argv: vec!["/bin/sh".into()],
@@ -759,6 +761,7 @@ fn the_client_runs_a_shell_command_end_to_end_through_the_daemon() {
             &sh("printf 'pronto\\n'; read x; printf 'eco:%s\\n' \"$x\"; exit 5"),
             SIZE,
             Sweep::Never,
+            None,
         )
         .unwrap();
     assert!(child.process_id().is_some());
@@ -801,6 +804,7 @@ fn the_client_asks_the_daemon_for_the_foreground_group_and_the_echo() {
             &sh("printf 'ok\\n'; read x; stty -echo; printf 'mudo\\n'; sleep 30"),
             SIZE,
             Sweep::Never,
+            None,
         )
         .unwrap();
     let leader = child.process_id().unwrap() as libc::pid_t;
@@ -864,7 +868,13 @@ fn output_written_before_the_attach_comes_back_from_the_ring() {
     // Sai na hora: o `attach` do cliente chega depois do fim, e o anel é
     // tudo que há.
     let (master, mut child) = client
-        .spawn(Uuid::new_v4(), &sh("printf 'cedo\\n'"), SIZE, Sweep::Never)
+        .spawn(
+            Uuid::new_v4(),
+            &sh("printf 'cedo\\n'"),
+            SIZE,
+            Sweep::Never,
+            None,
+        )
         .unwrap();
     let seen = read_until(master.try_clone_reader().unwrap(), "cedo");
     assert!(seen.contains("cedo"));
@@ -907,6 +917,7 @@ fn a_write_to_a_pty_that_does_not_read_never_blocks_the_others() {
             &sh("stty -icanon -echo; printf 'parado\\n'; sleep 30"),
             SIZE,
             Sweep::Never,
+            None,
         )
         .unwrap();
     let stuck_reader = stuck.try_clone_reader().unwrap();
@@ -925,6 +936,7 @@ fn a_write_to_a_pty_that_does_not_read_never_blocks_the_others() {
             &sh("read x; printf 'livre:%s\\n' \"$x\""),
             SIZE,
             Sweep::Never,
+            None,
         )
         .unwrap();
     let reader = other.try_clone_reader().unwrap();
@@ -947,6 +959,7 @@ fn a_flooding_tab_neither_stops_nor_loses_the_other_tabs_output() {
             &sh(&format!("head -c {FLOOD} /dev/zero | tr '\\0' a")),
             SIZE,
             Sweep::Never,
+            None,
         )
         .unwrap();
     let (calm, mut calm_child) = client
@@ -955,6 +968,7 @@ fn a_flooding_tab_neither_stops_nor_loses_the_other_tabs_output() {
             &sh("printf 'um\\n'; sleep 0.3; printf 'dois\\n'"),
             SIZE,
             Sweep::Never,
+            None,
         )
         .unwrap();
 
@@ -996,11 +1010,11 @@ fn a_second_spawn_on_a_live_id_is_uncertain_not_refused() {
     let client = DaemonClient::connect(&dir.socket()).unwrap();
     let id = Uuid::new_v4();
     let (_master, mut child) = client
-        .spawn(id, &sh("sleep 30"), SIZE, Sweep::Never)
+        .spawn(id, &sh("sleep 30"), SIZE, Sweep::Never, None)
         .unwrap();
     // O daemon segura um processo neste id: o app não pode subir no lugar.
     assert!(matches!(
-        client.spawn(id, &sh("true"), SIZE, Sweep::Never),
+        client.spawn(id, &sh("true"), SIZE, Sweep::Never, None),
         Err(Failure::Uncertain(_))
     ));
     child.kill().unwrap();
@@ -1021,6 +1035,7 @@ fn a_dropped_control_connection_is_reopened_on_the_same_daemon() {
             &sh("read x; printf 'ainda:%s\\n' \"$x\"; sleep 30"),
             SIZE,
             Sweep::Never,
+            None,
         )
         .unwrap();
     let reader = master.try_clone_reader().unwrap();
@@ -1056,7 +1071,7 @@ fn a_command_that_does_not_exist_is_a_clean_refusal() {
     let mut cmd = CommandBuilder::new("/nao/existe/tyba");
     cmd.env_clear();
     assert!(matches!(
-        client.spawn(Uuid::new_v4(), &cmd, SIZE, Sweep::Never),
+        client.spawn(Uuid::new_v4(), &cmd, SIZE, Sweep::Never, None),
         Err(Failure::Refused(_))
     ));
 }
@@ -1255,6 +1270,7 @@ fn the_client_detaches_without_killing_and_another_app_reattaches_the_same_id() 
                 &sh("printf 'antes\\n'; read x; printf 'depois:%s\\n' \"$x\"; sleep 30"),
                 SIZE,
                 Sweep::Never,
+                None,
             )
             .unwrap();
         let reader = master.try_clone_reader().unwrap();
@@ -1322,9 +1338,9 @@ fn the_pane_token_stays_in_the_daemon_and_comes_back_to_the_next_app() {
         let app = DaemonClient::connect(&dir.socket()).unwrap();
         let mut cmd = sh("sleep 30");
         cmd.env("TYBA_PANE_TOKEN", &token);
-        let _pair = app.spawn(id, &cmd, SIZE, Sweep::Never).unwrap();
+        let _pair = app.spawn(id, &cmd, SIZE, Sweep::Never, None).unwrap();
         let _other = app
-            .spawn(quiet, &sh("sleep 30"), SIZE, Sweep::Never)
+            .spawn(quiet, &sh("sleep 30"), SIZE, Sweep::Never, None)
             .unwrap();
     }
 
@@ -1353,6 +1369,91 @@ fn a_spawn_without_meta_reads_as_none() {
     let header = br#"{"op":"spawn","seq":1,"id":"00000000-0000-0000-0000-000000000001","argv":["/bin/sh"],"env":[],"cwd":null,"cols":80,"rows":24}"#;
     let request: Request = serde_json::from_slice(header).unwrap();
     assert!(matches!(request, Request::Spawn { meta: None, .. }));
+}
+
+// ============================== R2, decisão 13 ==============================
+
+/// O nome da aba fica no daemon e volta na lista de outro app; fora do
+/// formato (controle, longo demais, vazio), o daemon descarta e a sessão
+/// nasce do mesmo jeito.
+#[test]
+fn the_tab_label_comes_back_in_the_list_and_a_bad_one_is_dropped() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let cases = [
+        (Some("build · api"), Some("build · api")),
+        (None, None),
+        (Some("tab\x1b]0;x\x07"), None),
+        (Some("   "), None),
+    ];
+    let long = "x".repeat(super::protocol::MAX_LABEL_BYTES + 1);
+    let mut ids = Vec::new();
+    {
+        let app = DaemonClient::connect(&dir.socket()).unwrap();
+        for (label, _) in cases {
+            let id = Uuid::new_v4();
+            let _pair = app
+                .spawn(
+                    id,
+                    &sh("sleep 30"),
+                    SIZE,
+                    Sweep::Never,
+                    label.map(str::to_string),
+                )
+                .unwrap();
+            ids.push(id);
+        }
+        // Direto no fio, sem o filtro do cliente: o daemon confere também.
+        let mut raw = Client::connect(&dir.socket());
+        let id = Uuid::new_v4();
+        let seq = raw.seq();
+        raw.send(
+            Request::Spawn {
+                seq,
+                id,
+                argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                env: vec![],
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                meta: None,
+                sweep: Sweep::Never,
+                label: Some(long),
+            },
+            vec![],
+        );
+        assert!(matches!(raw.next(), Reply::Spawned { .. }));
+        ids.push(id);
+    }
+
+    let next = DaemonClient::connect(&dir.socket()).unwrap();
+    let ptys = next.list().unwrap();
+    let label = |id: Uuid| ptys.iter().find(|p| p.id == id).unwrap().label.clone();
+    for ((_, want), id) in cases.iter().zip(&ids) {
+        assert_eq!(label(*id).as_deref(), *want);
+    }
+    assert_eq!(label(ids[4]), None, "longo demais");
+    let mut raw = Client::connect(&dir.socket());
+    for id in ids {
+        let seq = raw.seq();
+        raw.send(Request::Kill { seq, id }, vec![]);
+        assert!(matches!(raw.next(), Reply::Ok { .. }));
+    }
+}
+
+/// Sem `label`, o fio não muda (campo omitido) e o cabeçalho sem ele lê
+/// `None`: app e daemon da mesma v6 de antes seguem se entendendo.
+#[test]
+fn a_missing_label_keeps_the_wire_as_it_was() {
+    let header = br#"{"op":"spawn","seq":1,"id":"00000000-0000-0000-0000-000000000001","argv":["/bin/sh"],"env":[],"cwd":null,"cols":80,"rows":24}"#;
+    let request: Request = serde_json::from_slice(header).unwrap();
+    assert!(matches!(request, Request::Spawn { label: None, .. }));
+    assert!(!serde_json::to_string(&request).unwrap().contains("label"));
+    let info: super::protocol::PtyInfo = serde_json::from_str(
+        r#"{"id":"00000000-0000-0000-0000-000000000001","pid":1,"cols":80,"rows":24,"exited":null}"#,
+    )
+    .unwrap();
+    assert_eq!(info.label, None);
 }
 
 // ============================== ciclo de vida (D6) ==============================
@@ -1619,6 +1720,7 @@ fn fake_daemon_at(
 
 fn info(id: Uuid, exited: Option<Option<i32>>) -> super::protocol::PtyInfo {
     super::protocol::PtyInfo {
+        label: None,
         id,
         pid: None,
         cols: 80,

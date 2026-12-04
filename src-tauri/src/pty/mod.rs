@@ -1057,6 +1057,8 @@ pub struct PtyPool {
     taps: Mutex<HashMap<PtyId, OutputTap>>,
     /// Sessões marcadas efêmeras esperando o spawn ([`PtyPool::set_ephemeral`]).
     ephemeral: Mutex<std::collections::HashSet<PtyId>>,
+    /// O nome da aba esperando o spawn no daemon ([`PtyPool::set_label`]).
+    labels: Mutex<HashMap<PtyId, String>>,
     /// Sessões que varrem o SID também no `exit` ([`PtyPool::set_sweep_on_exit`]).
     sweep_on_exit: Mutex<std::collections::HashSet<PtyId>>,
     /// O daemon que segura os PTYs (D2; padrão desde o D7). `None`:
@@ -2012,6 +2014,13 @@ impl PtyPool {
     /// cujo `exit` deixaria o job de fundo órfão com a porta presa. Os outros
     /// nós (Processo, Agente) não: um `nohup bun run dev &` que sobrevive à
     /// saída do script é o comportamento esperado ali. Consumido pelo spawn.
+    /// O nome da aba que o próximo spawn de `id` grava no daemon (decisão 13
+    /// do R2): a lista de outro TYBA mostra a sessão por ele. Consumido pelo
+    /// spawn, com ou sem daemon.
+    pub fn set_label(&self, id: PtyId, label: String) {
+        self.labels.lock().insert(id, label);
+    }
+
     pub fn set_sweep_on_exit(&self, id: PtyId) {
         self.sweep_on_exit.lock().insert(id);
     }
@@ -2191,6 +2200,11 @@ impl PtyPool {
         let mut typed_ssh = self.typed_ssh_pipe(session_id, kind);
         let tap = self.taps.lock().remove(&session_id);
         let ephemeral = self.ephemeral.lock().remove(&session_id);
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "macos")),
+            allow(unused_variables)
+        )]
+        let label = self.labels.lock().remove(&session_id);
         let sweep_on_exit = self.sweep_on_exit.lock().remove(&session_id);
         if let Some(env) = env {
             cmd.env_clear();
@@ -2234,7 +2248,7 @@ impl PtyPool {
                     (true, false) => Sweep::OnKill,
                     (true, true) => Sweep::OnKillAndExit,
                 };
-                match daemon.spawn(session_id, &cmd, size, sweep) {
+                match daemon.spawn(session_id, &cmd, size, sweep, label) {
                     Ok(pair) => remote = Some(pair),
                     // Nada nasceu no daemon: o app sobe no lugar.
                     Err(Failure::Refused(e)) => eprintln!(
@@ -5785,6 +5799,45 @@ mod daemon_pool_tests {
         )
         .expect("spawn");
         (id, exit_seen)
+    }
+
+    /// Decisão 13 do R2: o nome posto com `set_label` vai no spawn ao daemon
+    /// e é consumido por ele — o spawn seguinte do mesmo id não o repete.
+    #[test]
+    fn the_label_goes_with_the_spawn_to_the_daemon_once() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let app = tauri::test::mock_app();
+        let id = PtyId::new_v4();
+        pool.set_label(id, "api · dev".into());
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "sleep 300"]);
+        pool.spawn(
+            app.handle().clone(),
+            id,
+            cmd,
+            None,
+            None,
+            80,
+            24,
+            &SessionKind::Shell,
+            Box::new(|| {}),
+        )
+        .expect("spawn");
+        let (other, _) = grid_shell(&pool, &app, "sleep 300");
+        let label = |id| {
+            table(&daemon)
+                .into_iter()
+                .find(|p| p.id == id)
+                .and_then(|p| p.label)
+        };
+        assert_eq!(label(id).as_deref(), Some("api · dev"));
+        assert_eq!(label(other), None);
+        assert!(pool.labels.lock().is_empty(), "consumido pelo spawn");
+        for id in [id, other] {
+            daemon.client.kill(id).expect("mata");
+        }
     }
 
     /// D6 (gate do #488): a aba da grade cujo processo saiu com o app aberto
