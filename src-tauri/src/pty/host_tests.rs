@@ -110,6 +110,14 @@ fn remote_spawn(script: &str) -> RemoteSpawn {
     }
 }
 
+fn daemon_size(daemon: &Daemon, id: PtyId) -> Option<(u16, u16)> {
+    daemon
+        .table()
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| (p.cols, p.rows))
+}
+
 fn kind() -> SessionKind {
     SessionKind::Remote {
         host_id: "h1".into(),
@@ -313,6 +321,8 @@ fn host_travado_nao_trava_o_pane_local() {
         started.elapsed()
     );
 
+    // A fila estava presa mesmo: nada chegou lá ainda.
+    assert_eq!(daemon_size(&daemon, host), Some((80, 24)));
     frozen.store(false, Ordering::SeqCst);
     wait_screen(&pool, host, "um-dois");
     wait_until("o tamanho chega lá", || {
@@ -345,9 +355,9 @@ impl portable_pty::ChildKiller for NoKill {
     }
 }
 
-/// Gate do 3a: o tamanho que o daemon de lá recusou é pedido de novo no
-/// próximo resize igual (o xterm só repete quando o tamanho muda); o aceito
-/// não vai duas vezes.
+/// Gate do 3a: o front não repete o resize que recebeu `Ok`, então o
+/// tamanho que o daemon de lá recusou fica devido na fila e vai de novo
+/// antes do próximo pedido; o aceito não vai duas vezes.
 #[test]
 fn resize_recusado_la_e_pedido_de_novo() {
     let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -373,17 +383,31 @@ fn resize_recusado_la_e_pedido_de_novo() {
     .unwrap();
 
     host.resize(100, 40);
-    wait_until("o 1º pedido falhou", || {
-        asked.lock().len() == 1 && host.sent_size.lock().is_none()
-    });
+    wait_until("o 1º pedido falhou", || asked.lock().len() == 1);
     refuse.store(false, Ordering::SeqCst);
+    // O mesmo tamanho de novo não sai do front; a próxima tecla leva junto.
     host.resize(100, 40);
-    wait_until("o mesmo tamanho foi de novo", || asked.lock().len() == 2);
+    host.send(super::HostOp::Write(b"x".to_vec()));
+    wait_until("o devido foi de novo", || asked.lock().len() == 2);
+    host.send(super::HostOp::Write(b"y".to_vec()));
     host.resize(100, 40);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(
         *asked.lock(),
         vec![(100, 40), (100, 40)],
         "o aceito não repete"
+    );
+
+    // Fechada a aba, o que estava na fila não vai mais.
+    refuse.store(true, Ordering::SeqCst);
+    host.resize(120, 50);
+    wait_until("o 120x50 falhou", || asked.lock().len() == 3);
+    host.kill();
+    host.send(super::HostOp::Write(b"z".to_vec()));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        asked.lock().len(),
+        3,
+        "depois do kill, nada de resize devido"
     );
 }

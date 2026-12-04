@@ -316,9 +316,12 @@ struct OnHost {
     echo: Arc<Mutex<Option<bool>>>,
     /// Uma consulta de eco já está na fila.
     echo_asked: Arc<std::sync::atomic::AtomicBool>,
-    /// O tamanho pedido ao daemon de lá; volta a `None` se o pedido falha,
-    /// para o mesmo tamanho ser pedido de novo.
-    sent_size: Arc<Mutex<Option<(u16, u16)>>>,
+    /// O último tamanho enfileirado. A fila guarda o que lá recusou e tenta
+    /// de novo antes de cada pedido seguinte: o front não repete o resize
+    /// que recebeu `Ok`.
+    sent_size: Mutex<Option<(u16, u16)>>,
+    /// A aba fechou: o que ainda está na fila antes do kill não vai mais.
+    closing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl OnHost {
@@ -331,11 +334,11 @@ impl OnHost {
         let (queue, ops_rx) = std::sync::mpsc::channel::<HostOp>();
         let echo = Arc::new(Mutex::new(None));
         let echo_asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sent_size = Arc::new(Mutex::new(None));
-        let (echo_w, asked_w, sent_w) = (
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (echo_w, asked_w, closing_w) = (
             Arc::clone(&echo),
             Arc::clone(&echo_asked),
-            Arc::clone(&sent_size),
+            Arc::clone(&closing),
         );
         std::thread::Builder::new()
             .name(format!("host-ops-{session_id}"))
@@ -343,20 +346,27 @@ impl OnHost {
                 // `ops` inteiro (com o `keep`, que nenhum braço usa) vive até
                 // a fila acabar: o kill da aba fechada ainda sai pelo link.
                 let ops = ops;
+                // O tamanho que lá ainda não aceitou.
+                let mut owed: Option<(u16, u16)> = None;
                 for op in ops_rx {
+                    let closing = closing_w.load(std::sync::atomic::Ordering::SeqCst);
+                    if closing && !matches!(op, HostOp::Kill) {
+                        continue;
+                    }
+                    if let HostOp::Resize(cols, rows) = op {
+                        owed = Some((cols, rows));
+                    }
+                    if let Some((cols, rows)) = owed.filter(|_| !closing) {
+                        if (ops.resize)(cols, rows).is_ok() {
+                            owed = None;
+                        }
+                    }
                     match op {
                         HostOp::Write(data) => {
                             let mut w = writer.lock();
                             let _ = w.write_all(&data).and_then(|_| w.flush());
                         }
-                        HostOp::Resize(cols, rows) => {
-                            if (ops.resize)(cols, rows).is_err() {
-                                let mut sent = sent_w.lock();
-                                if *sent == Some((cols, rows)) {
-                                    *sent = None;
-                                }
-                            }
-                        }
+                        HostOp::Resize(..) => {}
                         HostOp::Echo => {
                             asked_w.store(false, std::sync::atomic::Ordering::SeqCst);
                             *echo_w.lock() = (ops.line_echo)();
@@ -372,7 +382,8 @@ impl OnHost {
             queue,
             echo,
             echo_asked,
-            sent_size,
+            sent_size: Mutex::new(None),
+            closing,
         })
     }
 
@@ -380,8 +391,14 @@ impl OnHost {
         let _ = self.queue.send(op);
     }
 
-    /// Pede o tamanho ao daemon de lá, a não ser que já tenha sido pedido e
-    /// não recusado.
+    /// Encerra a sessão lá: o que estava na fila antes não vai mais.
+    fn kill(&self) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.send(HostOp::Kill);
+    }
+
+    /// Pede o tamanho ao daemon de lá, a não ser que já seja o último pedido.
     fn resize(&self, cols: u16, rows: u16) {
         let mut sent = self.sent_size.lock();
         if *sent != Some((cols, rows)) {
@@ -1865,7 +1882,7 @@ impl PtyPool {
                 let grid = !ephemeral.contains(&id);
                 if grid && matches!(handle.child.try_wait(), Ok(Some(_))) {
                     match &handle.on_host {
-                        Some(host) => host.send(HostOp::Kill),
+                        Some(host) => host.kill(),
                         None => {
                             let _ = handle.child.kill();
                         }
@@ -3128,7 +3145,7 @@ impl PtyPool {
             // O kill é um pedido ao daemon do host: vai à fila da aba.
             let mut reaped = handle.reaped.lock();
             if !*reaped {
-                host.send(HostOp::Kill);
+                host.kill();
                 *reaped = true;
             }
             return Ok(());
@@ -3283,7 +3300,7 @@ fn kill_handle(mut handle: PtyHandle) {
     // Sessão de host: o kill vai à fila da aba, que sai pelo link depois
     // (a main thread não espera a rede).
     if let Some(host) = &handle.on_host {
-        host.send(HostOp::Kill);
+        host.kill();
         *reaped = true;
         return;
     }
