@@ -2405,11 +2405,13 @@ async fn remote_daemon_hello_list(
         .into_iter()
         .find(|h| h.id == host_id)
         .map(|h| h.alias)
-        .ok_or_else(|| crate::error::AppError::new("ssh.host_not_found").with("id", host_id))?;
+        .ok_or_else(|| {
+            crate::error::AppError::new("ssh.host_not_found").with("id", host_id.clone())
+        })?;
     tauri::async_runtime::spawn_blocking(move || {
         // O sha256 esperado por alvo vem compilado no app (bloco R1.5); build
         // sem ele dá `Unsupported` e nada roda no host (fail-closed).
-        crate::remote::hello_list(&alias, &crate::remote::bundle::expected)
+        crate::remote::hello_list(&host_id, &alias, &crate::remote::bundle::expected)
             .map_err(|e| e.to_app_error())
     })
     .await
@@ -2720,7 +2722,7 @@ fn forget_remote_daemon(
 /// servidor, não ao id: com o destino mudado (hostname, usuário, porta,
 /// proxy_jump), ele é esquecido ANTES de gravar, e uma escrita que falha
 /// no meio (banco ou `~/.ssh/config.d`) não deixa "Sempre" valendo para o
-/// destino novo.
+/// destino novo; e de novo DEPOIS, para o que ligou no meio.
 fn edit_host(
     store: &Store,
     home: Option<&std::path::Path>,
@@ -2734,10 +2736,19 @@ fn edit_host(
         .map_err(store_err)?
         .into_iter()
         .find(|h| h.id == host.id);
-    if before.is_some_and(|b| destination_changed(&b, &host)) {
-        forget_daemon(&host.id)?;
+    let changed = before.is_some_and(|b| destination_changed(&b, &host));
+    let id = host.id.clone();
+    if changed {
+        forget_daemon(&id)?;
     }
-    save_host(store, home, host, confirmed, written)
+    let saved = save_host(store, home, host, confirmed, written)?;
+    // De novo depois de gravar (re-gate do #518): um `connect` que correu
+    // entre o primeiro `forget` e a gravação pode ter ligado o link (e o
+    // "Sempre") pelo destino antigo.
+    if changed {
+        forget_daemon(&id)?;
+    }
+    Ok(saved)
 }
 
 /// O mesmo servidor? hostname, usuário, porta e salto.
@@ -12469,6 +12480,18 @@ pub fn run() {
             app.manage(orbit_runs);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             app.manage(daemon::previous::Left::default());
+            // Os links com o daemon de cada host SSH (R2, bloco 2). Sem
+            // chamador de `connect` até o bloco 3; o `forget` já vale.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            match remote::link::LinkEnv::real() {
+                Ok(env) => {
+                    let handle = app.handle().clone();
+                    app.manage(remote::link::Links::new(env, move |event| {
+                        let _ = handle.emit(remote::link::EVENT_LINK, event);
+                    }));
+                }
+                Err(e) => eprintln!("[tyba] links remotos desligados: {e}"),
+            }
             app.manage(EndingAll::default());
             app.manage(orbit::service::ServiceLogs::default());
             app.manage(orbit::service::StartedContainers::default());
@@ -13586,6 +13609,41 @@ mod tests {
         user.username = Some("outro".into());
         edit_host(&store, Some(home.path()), user, None, &|| {}, &forget).unwrap();
         assert!(!kept());
+    }
+
+    /// Re-gate do #518 (2): destino mudado esquece antes E depois de gravar
+    /// (o que ligou no meio, pelo destino antigo, também sai).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn editar_destino_esquece_de_novo_depois_de_gravar() {
+        let store = Store::open_in_memory().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = save_new_host(&store, Some(home.path()), host_form("e"), None, &|| {}).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let forget = |id: &str| {
+            let saved = store
+                .load_hosts()
+                .unwrap()
+                .into_iter()
+                .find(|h| h.id == id)
+                .unwrap()
+                .hostname;
+            seen.borrow_mut().push(saved);
+            Ok(())
+        };
+        let mut moved = host.clone();
+        moved.hostname = "novo.exemplo".into();
+        edit_host(&store, Some(home.path()), moved, None, &|| {}, &forget).unwrap();
+        assert_eq!(
+            *seen.borrow(),
+            [host.hostname.clone(), "novo.exemplo".to_string()]
+        );
+
+        seen.borrow_mut().clear();
+        let mut notes = store.load_hosts().unwrap().remove(0);
+        notes.notes = Some("só nota".into());
+        edit_host(&store, Some(home.path()), notes, None, &|| {}, &forget).unwrap();
+        assert!(seen.borrow().is_empty());
     }
 
     /// Re-gate do #512 (3): apagar esquece o daemon antes de tirar o host

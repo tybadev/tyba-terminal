@@ -112,7 +112,9 @@ fn now_ms() -> i64 {
 /// Em produção, o [`EVENT_CHANGED`] para o webview.
 pub(crate) type Notify<'a> = &'a dyn Fn(&str, &HostDaemon, Option<SessionId>);
 
-fn webview(app: &AppHandle) -> impl Fn(&str, &HostDaemon, Option<SessionId>) + '_ {
+fn webview<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> impl Fn(&str, &HostDaemon, Option<SessionId>) + '_ {
     move |host_id, daemon, installed_in| {
         let _ = app.emit(
             EVENT_CHANGED,
@@ -174,13 +176,16 @@ pub(crate) trait Host {
 }
 
 pub(crate) struct RealHost<'a> {
+    /// O id do registro: o forward local é do host, não só do alias.
+    id: &'a str,
     alias: &'a str,
     resource_dir: Option<PathBuf>,
 }
 
 impl<'a> RealHost<'a> {
-    fn new(app: &AppHandle, alias: &'a str) -> Self {
+    fn new(app: &AppHandle, id: &'a str, alias: &'a str) -> Self {
         Self {
+            id,
             alias,
             resource_dir: app.path().resource_dir().ok(),
         }
@@ -215,11 +220,11 @@ impl Host for RealHost<'_> {
     }
 
     fn hello_list(&self) -> Result<HelloList, HelloListError> {
-        hello_list::hello_list(self.alias, &bundle::expected)
+        hello_list::hello_list(self.id, self.alias, &bundle::expected)
     }
 
     fn kill_all(&self, confirmed: &[Uuid]) -> Result<Reached<Killed>, HelloListError> {
-        hello_list::kill_all(self.alias, &bundle::expected, confirmed)
+        hello_list::kill_all(self.id, self.alias, &bundle::expected, confirmed)
     }
 
     fn remove_dir(&self) -> Result<(), AppError> {
@@ -363,7 +368,12 @@ pub fn check(
     host_id: &str,
     alias: &str,
 ) -> Result<HostDaemon, AppError> {
-    check_with(store, &webview(app), host_id, &RealHost::new(app, alias))
+    check_with(
+        store,
+        &webview(app),
+        host_id,
+        &RealHost::new(app, host_id, alias),
+    )
 }
 
 /// Põe o binário desta versão (se falta) e confere. `Unsafe`,
@@ -464,7 +474,7 @@ pub fn install(
         store,
         &webview(app),
         host_id,
-        &RealHost::new(app, alias),
+        &RealHost::new(app, host_id, alias),
         choice,
     )
 }
@@ -598,13 +608,26 @@ pub fn remove(
     alias: &str,
     confirmed: &[Uuid],
 ) -> Result<HostDaemon, AppError> {
-    remove_with(
+    remove_in(
+        app,
         store,
-        &webview(app),
         host_id,
-        &RealHost::new(app, alias),
+        &RealHost::new(app, host_id, alias),
         confirmed,
     )
+}
+
+/// [`remove`] com o host na mão (o teste passa o dele): o link do host é
+/// esquecido antes de tudo.
+pub(crate) fn remove_in<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    store: &Store,
+    host_id: &str,
+    host: &dyn Host,
+    confirmed: &[Uuid],
+) -> Result<HostDaemon, AppError> {
+    forget_link(app, host_id);
+    remove_with(store, &webview(app), host_id, host, confirmed)
 }
 
 /// "Nunca neste host" / "Permitir".
@@ -644,8 +667,22 @@ pub(crate) fn forget_with(
 
 /// Registro apagado, ou com outro destino: a entrada do host some e a tela
 /// volta a "não conferido" (gate do #512, item 3).
-pub fn forget(app: &AppHandle, store: &Store, host_id: &str) -> Result<(), AppError> {
+pub fn forget<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    store: &Store,
+    host_id: &str,
+) -> Result<(), AppError> {
+    forget_link(app, host_id);
     forget_with(store, &webview(app), host_id)
+}
+
+/// O link com o daemon do host (bloco 2 do R2) não sobrevive a "Remover do
+/// servidor", a destino mudado nem a host apagado (gate do #518): sai do
+/// registro, e o próximo `connect` confere binário e hooks de novo.
+fn forget_link<R: tauri::Runtime>(app: &AppHandle<R>, host_id: &str) {
+    if let Some(links) = app.try_state::<super::link::Links>() {
+        links.forget(host_id);
+    }
 }
 
 /// As sessões cujo primeiro login já passou por aqui: religar (queda e volta
@@ -701,7 +738,7 @@ pub fn on_login(app: &AppHandle, store: &Arc<Store>, session_id: SessionId, host
                 &emit_offer,
                 session_id,
                 &host_id,
-                &RealHost::new(&app, &alias),
+                &RealHost::new(&app, &host_id, &alias),
                 offer,
             );
         });

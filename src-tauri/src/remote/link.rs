@@ -1,0 +1,1471 @@
+//! O `RemoteLink` (R2, bloco 2): um registro por host SSH que entrega um
+//! [`DaemonClient`] pronto para o daemon do TYBA de lá e o mantém de pé
+//! enquanto alguém segura o [`Link`].
+//!
+//! Abrir: host de senha sem master é recusado na hora
+//! (`ssh.password_needs_session`, nunca se pede senha) → `locate` `Ready`
+//! do binário deste build e da pasta de hooks deste build → `_remote
+//! ensure` → forward do socket que o `ensure` disse → `connect_via`. O
+//! primeiro `Closed` (EOF antes do `hello`: daemon que saiu ocioso) refaz o
+//! `ensure`; o segundo é o servidor que recusa o túnel, e vai pela ponte
+//! por stdio (decisão 6), que também refaz o `ensure` uma vez — o mesmo
+//! caminho do `hello_list` do R1.
+//!
+//! Confiança: o binário da ponte é só o `candidate_path` desta versão que o
+//! `locate` deu `Ready` (o `BridgeDial.path` não se valida sozinho, gate do
+//! #515); o socket é o do `ensure`, conferido no parse e de novo a cada
+//! ponte. No forward cada conexão não reconfere o socket: a confiança vem do
+//! `ensure` de agora. Um host esquecido ([`Links::forget`]: destino mudado,
+//! host apagado, "Remover do servidor") larga o registro e o forward do
+//! #505, e os links velhos dele não abrem conexão nova: o próximo
+//! [`Links::connect`] confere tudo de novo.
+//!
+//! Queda: a conexão de controle que cai (EOF, erro) põe o host em
+//! [`LinkState::Down`] e emite o evento. Nada se refaz sozinho: quem volta
+//! é o bloco 5, chamando [`Links::connect`] de novo. A volta compara o
+//! daemon do `hello` com o do link anterior DO MESMO HOST ([`DaemonId`],
+//! opaco), pelo socket do `ensure` e pelo `also` (Linux sem linger: o de
+//! mesa passou a servir e o de antes segue vivo ao lado). Nenhum dos dois
+//! é o de antes: [`LinkState::Gone`] (as sessões de antes não existem mais)
+//! e o link novo segue de pé. O pid remoto nunca sai do cliente.
+//!
+//! Teto da ponte (decisão 12): cada conexão pela ponte é um `ssh` exec no
+//! master, e o `MaxSessions` do sshd é 10 por conexão (com as abas SSH e o
+//! SFTP do host). A conta é por host, de todas as gerações do link, e só de
+//! ponte viva (o `ssh` que saiu devolve a vaga, mesmo com o par velho
+//! segurado): controle e dados. 7 abas + a de controle = [`BRIDGE_LIMIT`];
+//! a conexão seguinte (a 8ª aba) é recusada com `remote.bridge_limit`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde::Serialize;
+
+use super::bridge::{Bridge, BridgeDial};
+use super::hello_list::{self, Ensured, HelloListError, Via};
+use super::hooks::{self, HookSet, HooksLocated};
+use super::locate::{self, LocateError, Located, Target};
+use crate::daemon::client::{Connector, DaemonClient, DaemonId, Dial, Keep, OpenError};
+use crate::error::AppError;
+use crate::ssh::stream_forward::{self, StreamForward};
+
+/// O evento de cada mudança de estado de um host.
+pub const EVENT_LINK: &str = "remote://link";
+
+/// Conexões pela ponte vivas por host: 7 abas + a de controle. A seguinte é
+/// recusada.
+pub const BRIDGE_LIMIT: usize = 8;
+
+/// O texto da recusa pelo teto, que volta como erro do [`Dial`] (e do
+/// `spawn` do cliente): [`is_bridge_limit`] o reconhece.
+const BRIDGE_LIMIT_REASON: &str = "a ponte por stdio deste host já usa 8 conexões (7 abas \
+     e a de controle; o MaxSessions do sshd é 10 por conexão, com as abas SSH \
+     e o SFTP). Feche uma aba do daemon ou peça para ligar \
+     AllowStreamLocalForwarding no servidor";
+
+/// A recusa de um link de host esquecido.
+const FORGOTTEN_REASON: &str = "o host mudou de destino ou o daemon foi removido: \
+     este link não abre conexão nova";
+
+/// O erro (de `connect_via`, `spawn_remote`, `reattach`) é a recusa do teto
+/// da ponte?
+pub fn is_bridge_limit(error: &str) -> bool {
+    error.contains(BRIDGE_LIMIT_REASON)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkState {
+    /// `locate` → `ensure` → forward/ponte em curso.
+    Connecting,
+    /// O cliente fala com o daemon.
+    Up,
+    /// A conexão caiu (ssh, master, daemon parado) ou não abriu. As sessões
+    /// podem seguir vivas lá.
+    Down,
+    /// A volta achou outro daemon: as sessões do link anterior não existem
+    /// mais. Logo depois vem `Up`, com o daemon novo.
+    Gone,
+    /// Ninguém segura mais o link (ou o host foi esquecido): forward
+    /// desfeito e conexão de controle fechada.
+    Released,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkEvent {
+    pub host_id: String,
+    pub state: LinkState,
+    /// Só no `Up`.
+    pub via: Option<Via>,
+}
+
+#[derive(Debug)]
+pub enum LinkError {
+    /// Host de senha sem master (`ssh.password_needs_session`).
+    Session(AppError),
+    /// O binário deste build não está `Ready` no host: nada rodou lá.
+    NotReady(Located),
+    /// A pasta de hooks deste build não está `Ready`: sem ela, a sessão
+    /// remota não teria o `pre-push`.
+    HooksNotReady(HooksLocated),
+    /// `locate`, `ensure`, forward, ponte ou `hello` falharam.
+    Path(HelloListError),
+    /// A conexão passaria do [`BRIDGE_LIMIT`].
+    BridgeLimit,
+    /// O host foi esquecido ([`Links::forget`]) no meio.
+    Forgotten,
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Session(e) => write!(f, "{e}"),
+            Self::NotReady(located) => write!(f, "o tyba-ptyd não está pronto: {located:?}"),
+            Self::HooksNotReady(hooks) => {
+                write!(f, "os hooks do TYBA não estão prontos no host: {hooks:?}")
+            }
+            Self::Path(e) => write!(f, "{e}"),
+            Self::BridgeLimit => f.write_str(BRIDGE_LIMIT_REASON),
+            Self::Forgotten => f.write_str(FORGOTTEN_REASON),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+impl LinkError {
+    /// Para o webview: texto do host redigido (o do `Path` já é).
+    pub fn to_app_error(&self) -> AppError {
+        match self {
+            Self::Session(e) => e.clone(),
+            Self::Path(e) => e.to_app_error(),
+            Self::NotReady(_) => AppError::new("remote.not_ready").with(
+                "detail",
+                crate::session::redact::redact(&self.to_string()).into_owned(),
+            ),
+            Self::HooksNotReady(_) => AppError::new("remote.hooks_not_ready").with(
+                "detail",
+                crate::session::redact::redact(&self.to_string()).into_owned(),
+            ),
+            Self::BridgeLimit => AppError::new("remote.bridge_limit")
+                .with("limit", BRIDGE_LIMIT.to_string())
+                .with("detail", BRIDGE_LIMIT_REASON),
+            Self::Forgotten => AppError::new("remote.link_forgotten"),
+        }
+    }
+}
+
+/// A conferência do host de senha (`require_session_if_password`).
+pub type SessionCheck = Arc<dyn Fn(&str) -> Result<(), AppError> + Send + Sync>;
+
+/// Onde e como falar com os hosts. Os testes trocam o `ssh`, a pasta, a
+/// versão, o hash esperado e a conferência da senha.
+pub struct LinkEnv {
+    pub make: Arc<dyn Fn() -> Command + Send + Sync>,
+    /// A pasta privada onde o socket encaminhado mora.
+    pub forward_dir: PathBuf,
+    pub version: String,
+    /// Teto do `locate` e do `ensure`.
+    pub deadline: Duration,
+    pub expected: Arc<dyn Fn(Target) -> Option<[u8; 32]> + Send + Sync>,
+    pub hooks: HookSet,
+    /// Host de senha sem master: erro, nunca pedido de senha.
+    pub session: SessionCheck,
+    /// Teto do `spawn` no daemon remoto.
+    pub spawn_timeout: Duration,
+}
+
+impl LinkEnv {
+    /// O `ssh` do app, a pasta do daemon local, o hash compilado.
+    pub fn real() -> Result<Self, LinkError> {
+        let dir = stream_forward::daemon_dir()
+            .map_err(|e| LinkError::Path(HelloListError::Forward(e)))?;
+        Ok(Self {
+            make: Arc::new(crate::ssh::command::std_command),
+            forward_dir: dir,
+            version: tyba_ptyd::VERSION.to_string(),
+            deadline: locate::DEADLINE,
+            expected: Arc::new(super::bundle::expected),
+            hooks: HookSet::current(),
+            session: Arc::new(crate::ssh::command::require_session_if_password),
+            spawn_timeout: Duration::from_secs(20),
+        })
+    }
+
+    fn talk<'a>(&'a self, host: &'a str) -> hello_list::Env<'a> {
+        hello_list::Env {
+            make: &*self.make,
+            host,
+            forward_dir: &self.forward_dir,
+            version: &self.version,
+            deadline: self.deadline,
+            // Sem uso aqui: o cliente tem os prazos remotos dele.
+            talk_deadline: self.deadline,
+        }
+    }
+}
+
+/// O forward de pé enquanto o [`Link`] viver; `-O cancel` no `Drop`.
+struct ForwardGuard {
+    make: Arc<dyn Fn() -> Command + Send + Sync>,
+    dir: PathBuf,
+    fwd: Option<StreamForward>,
+}
+
+impl ForwardGuard {
+    fn open(env: &LinkEnv, host: &str, alias: &str, remote: &str) -> Result<Self, LinkError> {
+        let fwd = stream_forward::forward_in(&*env.make, &env.forward_dir, host, alias, remote)
+            .map_err(|e| LinkError::Path(HelloListError::Forward(e)))?;
+        Ok(Self {
+            make: Arc::clone(&env.make),
+            dir: env.forward_dir.clone(),
+            fwd: Some(fwd),
+        })
+    }
+
+    fn local(&self) -> &Path {
+        &self.fwd.as_ref().expect("até o drop").local
+    }
+}
+
+impl Drop for ForwardGuard {
+    fn drop(&mut self) {
+        if let Some(fwd) = self.fwd.take() {
+            // Falhando, o socket fica e o próximo forward o limpa (#505).
+            let _ = stream_forward::cancel_in(&*self.make, &self.dir, fwd);
+        }
+    }
+}
+
+/// As pontes de um host, para a conta do teto.
+type Bridges = Arc<Mutex<Vec<Weak<Bridge>>>>;
+
+/// Quantas pontes do host seguem vivas: largadas ou com o `ssh` que saiu
+/// (master caiu, daemon morreu) saem da conta, mesmo com o par velho
+/// segurando a ponta.
+fn live_bridges(bridges: &mut Vec<Weak<Bridge>>) -> usize {
+    bridges.retain(|bridge| bridge.upgrade().is_some_and(|b| b.alive()));
+    bridges.len()
+}
+
+/// A ponte que conta: cada conexão confere a vaga e sobe o `ssh` sob a
+/// trava da conta, e entra nela até o `ssh` sair.
+struct CountedBridge {
+    inner: BridgeDial,
+    bridges: Bridges,
+    forgotten: Arc<AtomicBool>,
+}
+
+impl Dial for CountedBridge {
+    fn dial(&self) -> Result<(std::os::unix::net::UnixStream, Keep), String> {
+        if self.forgotten.load(Ordering::SeqCst) {
+            return Err(FORGOTTEN_REASON.into());
+        }
+        let mut bridges = self.bridges.lock();
+        if live_bridges(&mut bridges) >= BRIDGE_LIMIT {
+            return Err(BRIDGE_LIMIT_REASON.into());
+        }
+        let bridge = self.inner.open()?;
+        bridges.push(Arc::downgrade(&bridge));
+        drop(bridges);
+        let stream = bridge.stream().try_clone().map_err(|e| e.to_string())?;
+        Ok((stream, bridge))
+    }
+}
+
+/// Um cliente de pé para o daemon de um host. Quem abre sessão nele segura
+/// o `Arc<Link>` enquanto a sessão viver: o último a largar fecha a conexão
+/// de controle e desfaz o forward (os pares do cliente sozinhos não seguram
+/// nada disso).
+pub struct Link {
+    host_id: String,
+    generation: u64,
+    via: Via,
+    socket: String,
+    also: Option<String>,
+    replaced: bool,
+    bridges: Bridges,
+    forgotten: Arc<AtomicBool>,
+    registry: Weak<Inner>,
+    // Nesta ordem: o cliente sai antes do forward que ele usa.
+    client: Arc<DaemonClient>,
+    _forward: Option<ForwardGuard>,
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Sem o socket: caminho do host não vai para log.
+        f.debug_struct("Link")
+            .field("host_id", &self.host_id)
+            .field("via", &self.via)
+            .field("replaced", &self.replaced)
+            .finish()
+    }
+}
+
+impl Link {
+    pub fn client(&self) -> &Arc<DaemonClient> {
+        &self.client
+    }
+
+    pub fn via(&self) -> Via {
+        self.via
+    }
+
+    /// O socket do daemon deste link e o outro que o `ensure` disse (nunca
+    /// para log nem banco).
+    pub fn ensured(&self) -> (&str, Option<&str>) {
+        (&self.socket, self.also.as_deref())
+    }
+
+    /// O daemon deste link não é o do link anterior do host: as sessões de
+    /// antes não existem mais.
+    pub fn replaced(&self) -> bool {
+        self.replaced
+    }
+
+    /// Cabe mais uma sessão? Na ponte, cada sessão é mais uma conexão (a de
+    /// dados): perguntar antes do `spawn` evita subir um processo lá que o
+    /// `attach` recusaria. A conexão em si é que conta de verdade.
+    pub fn room_for_session(&self) -> Result<(), LinkError> {
+        if self.forgotten.load(Ordering::SeqCst) {
+            return Err(LinkError::Forgotten);
+        }
+        if self.via == Via::Bridge && live_bridges(&mut self.bridges.lock()) >= BRIDGE_LIMIT {
+            return Err(LinkError::BridgeLimit);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // Primeiro o estado: o fechamento abaixo chega ao `closed` (pelo
+        // `on_close`), que só derruba um link `Up` — sem esta ordem, o link
+        // largado viraria `Down` antes de `Released`.
+        if let Some(inner) = self.registry.upgrade() {
+            inner.released(&self.host_id, self.generation);
+        }
+        // Sem isto o canal do forward seguraria o daemon de lá (o `-O
+        // cancel` não fecha canal aberto).
+        self.client.close_control();
+    }
+}
+
+#[derive(Default)]
+struct Host {
+    state: Option<LinkState>,
+    /// O daemon do último link deste host.
+    daemon: Option<DaemonId>,
+    generation: u64,
+    current: Weak<Link>,
+    /// As pontes de todas as gerações.
+    bridges: Bridges,
+    /// Um `connect` de cada vez por host.
+    gate: Arc<Mutex<()>>,
+    /// Vale para todos os links desta entrada ([`Links::forget`]).
+    forgotten: Arc<AtomicBool>,
+    /// Os sockets locais dos forwards que os links desta entrada abriram.
+    forwards: Vec<PathBuf>,
+}
+
+type Sink = Arc<dyn Fn(LinkEvent) + Send + Sync>;
+
+struct Inner {
+    env: LinkEnv,
+    sink: Sink,
+    hosts: Mutex<HashMap<String, Host>>,
+    /// A geração de cada link, única no registro: um link de uma entrada
+    /// esquecida nunca se confunde com o da entrada nova do mesmo host.
+    generations: AtomicU64,
+}
+
+/// O que o caminho de abertura entrega.
+struct Opened {
+    client: Arc<DaemonClient>,
+    via: Via,
+    path: String,
+    socket: String,
+    also: Option<String>,
+    forward: Option<ForwardGuard>,
+}
+
+/// Como uma tentativa num socket acabou mal.
+enum Attempt {
+    /// Fechou antes do `hello`: refazer o `ensure` ou ir para a ponte.
+    Closed(String),
+    Link(LinkError),
+}
+
+impl Inner {
+    fn set(&self, host_id: &str, state: LinkState, via: Option<Via>) {
+        if let Some(host) = self.hosts.lock().get_mut(host_id) {
+            host.state = Some(state);
+        }
+        self.emit(host_id, state, via);
+    }
+
+    fn emit(&self, host_id: &str, state: LinkState, via: Option<Via>) {
+        (self.sink)(LinkEvent {
+            host_id: host_id.to_string(),
+            state,
+            via,
+        });
+    }
+
+    /// A conexão de controle do link `generation` caiu.
+    fn closed(&self, host_id: &str, generation: u64) {
+        let fell = {
+            let mut hosts = self.hosts.lock();
+            match hosts.get_mut(host_id) {
+                Some(host)
+                    if host.generation == generation && host.state == Some(LinkState::Up) =>
+                {
+                    host.state = Some(LinkState::Down);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if fell {
+            self.emit(host_id, LinkState::Down, None);
+        }
+    }
+
+    /// Ninguém mais segura o link `generation` (a conta da ponte e o daemon
+    /// de antes ficam).
+    fn released(&self, host_id: &str, generation: u64) {
+        let released = {
+            let mut hosts = self.hosts.lock();
+            match hosts.get_mut(host_id) {
+                Some(host) if host.generation == generation => {
+                    host.state = Some(LinkState::Released);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if released {
+            self.emit(host_id, LinkState::Released, None);
+        }
+    }
+
+    /// O link de pé do host, se há. O `Arc` recusado cai FORA da trava
+    /// `hosts`: pode ser o último, e o `Drop` dele pede a trava e roda o
+    /// `-O cancel`.
+    fn reuse(&self, host_id: &str) -> Option<Arc<Link>> {
+        let candidate = self
+            .hosts
+            .lock()
+            .get(host_id)
+            .filter(|host| host.state == Some(LinkState::Up))
+            .and_then(|host| host.current.upgrade());
+        candidate.filter(|link| !link.client.is_closed() && !link.forgotten.load(Ordering::SeqCst))
+    }
+
+    fn ensure(&self, host: &str, alias: &str, path: &str) -> Result<Ensured, LinkError> {
+        hello_list::ensure(&self.env.talk(host), alias, path).map_err(LinkError::Path)
+    }
+
+    /// Um cliente para o daemon de `socket`, pelo forward ou pela ponte.
+    #[allow(clippy::too_many_arguments)]
+    fn attempt(
+        &self,
+        host: &str,
+        alias: &str,
+        path: &str,
+        socket: &str,
+        via: Via,
+        bridges: &Bridges,
+        forgotten: &Arc<AtomicBool>,
+    ) -> Result<(Arc<DaemonClient>, Option<ForwardGuard>), Attempt> {
+        let env = &self.env;
+        let (connector, forward) = match via {
+            Via::Forward => {
+                let forward =
+                    ForwardGuard::open(env, host, alias, socket).map_err(Attempt::Link)?;
+                (
+                    Connector::Forwarded(forward.local().to_path_buf()),
+                    Some(forward),
+                )
+            }
+            Via::Bridge => (
+                Connector::Bridge(Arc::new(CountedBridge {
+                    inner: BridgeDial {
+                        make: Arc::clone(&env.make),
+                        alias: alias.to_string(),
+                        path: path.to_string(),
+                        socket: socket.to_string(),
+                    },
+                    bridges: Arc::clone(bridges),
+                    forgotten: Arc::clone(forgotten),
+                })),
+                None,
+            ),
+        };
+        match DaemonClient::connect_via(connector, env.spawn_timeout) {
+            Ok(client) => {
+                client.refuse_new_connections(Arc::clone(forgotten));
+                Ok((client, forward))
+            }
+            Err(OpenError::Closed(why)) => Err(Attempt::Closed(why)),
+            Err(OpenError::Failed(e)) if is_bridge_limit(&e) => {
+                Err(Attempt::Link(LinkError::BridgeLimit))
+            }
+            Err(OpenError::Failed(e)) if e.contains(FORGOTTEN_REASON) => {
+                Err(Attempt::Link(LinkError::Forgotten))
+            }
+            Err(OpenError::Failed(e)) => {
+                Err(Attempt::Link(LinkError::Path(HelloListError::Daemon(e))))
+            }
+        }
+    }
+
+    fn open(
+        &self,
+        host: &str,
+        alias: &str,
+        bridges: &Bridges,
+        forgotten: &Arc<AtomicBool>,
+    ) -> Result<Opened, LinkError> {
+        let env = &self.env;
+        (env.session)(alias).map_err(LinkError::Session)?;
+        let located = locate::locate_with(
+            &*env.make,
+            alias,
+            &env.version,
+            &*env.expected,
+            env.deadline,
+        )
+        .map_err(|e| LinkError::Path(HelloListError::Locate(e)))?;
+        let path = match located {
+            Located::Ready { path, .. } => path,
+            other => return Err(LinkError::NotReady(hello_list::for_webview(other))),
+        };
+        // O binário que a ponte roda é só o desta versão no lugar de sempre
+        // (gate do #515: o `BridgeDial.path` não se valida sozinho).
+        if locate::candidate_path(&env.version).as_deref() != Some(path.as_str()) {
+            return Err(LinkError::Path(HelloListError::Locate(
+                LocateError::Malformed {
+                    detail: "caminho do binário fora do lugar".into(),
+                },
+            )));
+        }
+        match hooks::locate_hooks_with(&*env.make, alias, &env.hooks, env.deadline)
+            .map_err(|e| LinkError::Path(HelloListError::Locate(e)))?
+        {
+            HooksLocated::Ready { .. } => {}
+            other => return Err(LinkError::HooksNotReady(other)),
+        }
+
+        let mut ensured = self.ensure(host, alias, &path)?;
+        let mut via = Via::Forward;
+        let mut retried = false;
+        loop {
+            match self.attempt(host, alias, &path, &ensured.socket, via, bridges, forgotten) {
+                Ok((client, forward)) => {
+                    return Ok(Opened {
+                        client,
+                        via,
+                        path,
+                        socket: ensured.socket,
+                        also: ensured.also,
+                        forward,
+                    })
+                }
+                // O daemon pode ter saído ocioso logo depois do `ensure`
+                // (e o `ensure` não estica a vida dele, gate do #511).
+                Err(Attempt::Closed(_)) if !retried => {
+                    retried = true;
+                    ensured = self.ensure(host, alias, &path)?;
+                }
+                // De novo no forward: o servidor recusa o túnel (gate do
+                // #505). Vai pela ponte, com o mesmo `ensure`.
+                Err(Attempt::Closed(_)) if via == Via::Forward => {
+                    via = Via::Bridge;
+                    retried = false;
+                }
+                Err(Attempt::Closed(why)) => {
+                    return Err(LinkError::Path(HelloListError::StreamLocalRefused {
+                        bridge: why,
+                    }))
+                }
+                Err(Attempt::Link(e)) => return Err(e),
+            }
+        }
+    }
+
+    /// O `ensure` disse outro daemon que o de antes, mas há o `also` (Linux
+    /// sem linger: o TYBA de mesa passou a servir e o daemon de antes segue
+    /// vivo ao lado). Se o do `also` é o de antes, o link vai para ele.
+    fn prefer_before(
+        &self,
+        host: &str,
+        alias: &str,
+        opened: Opened,
+        before: Option<DaemonId>,
+        bridges: &Bridges,
+        forgotten: &Arc<AtomicBool>,
+    ) -> Opened {
+        let (Some(before), Some(also)) = (before, opened.also.clone()) else {
+            return opened;
+        };
+        if opened.client.daemon_id() == before {
+            return opened;
+        }
+        match self.attempt(
+            host,
+            alias,
+            &opened.path,
+            &also,
+            opened.via,
+            bridges,
+            forgotten,
+        ) {
+            Ok((client, forward)) if client.daemon_id() == before => {
+                opened.client.close_control();
+                Opened {
+                    client,
+                    forward,
+                    also: Some(opened.socket.clone()),
+                    socket: also,
+                    ..opened
+                }
+            }
+            Ok((client, _)) => {
+                client.close_control();
+                opened
+            }
+            Err(_) => opened,
+        }
+    }
+}
+
+/// O registro dos links, um por host (`host_id` do banco; `alias` o do
+/// `tyba.conf`). No app vive no estado do Tauri (`app.state::<Links>()`).
+#[derive(Clone)]
+pub struct Links {
+    inner: Arc<Inner>,
+}
+
+impl Links {
+    /// `sink` recebe cada [`LinkEvent`] (no app: `emit(EVENT_LINK, …)`).
+    pub fn new(env: LinkEnv, sink: impl Fn(LinkEvent) + Send + Sync + 'static) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                env,
+                sink: Arc::new(sink),
+                hosts: Mutex::new(HashMap::new()),
+                generations: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    /// O link de pé do host, ou um novo. Sem laço de reconexão: cada
+    /// chamada é uma tentativa (o bloco 5 decide quando chamar).
+    pub fn connect(&self, host_id: &str, alias: &str) -> Result<Arc<Link>, LinkError> {
+        if let Some(link) = self.inner.reuse(host_id) {
+            return Ok(link);
+        }
+        let gate = Arc::clone(
+            &self
+                .inner
+                .hosts
+                .lock()
+                .entry(host_id.to_string())
+                .or_default()
+                .gate,
+        );
+        let _one = gate.lock();
+        if let Some(link) = self.inner.reuse(host_id) {
+            return Ok(link);
+        }
+        let (bridges, forgotten, before) = {
+            let mut hosts = self.inner.hosts.lock();
+            let host = hosts.entry(host_id.to_string()).or_default();
+            (
+                Arc::clone(&host.bridges),
+                Arc::clone(&host.forgotten),
+                host.daemon,
+            )
+        };
+
+        self.inner.set(host_id, LinkState::Connecting, None);
+        let opened = match self.inner.open(host_id, alias, &bridges, &forgotten) {
+            Ok(opened) => self
+                .inner
+                .prefer_before(host_id, alias, opened, before, &bridges, &forgotten),
+            Err(e) => {
+                self.inner.set(host_id, LinkState::Down, None);
+                return Err(e);
+            }
+        };
+        let link = {
+            let mut hosts = self.inner.hosts.lock();
+            // A entrada tem de ser a mesma que o `connect` leu: esquecida e
+            // recriada no meio (o `forget` tira a entrada antes de marcar o
+            // `forgotten`), a nova herdaria o daemon do destino antigo.
+            let host = match hosts.get_mut(host_id) {
+                Some(host) if Arc::ptr_eq(&host.forgotten, &forgotten) => host,
+                _ => {
+                    drop(hosts);
+                    opened.client.close_control();
+                    drop(opened);
+                    return Err(LinkError::Forgotten);
+                }
+            };
+            let id = opened.client.daemon_id();
+            let replaced = host.daemon.is_some_and(|before| before != id);
+            host.daemon = Some(id);
+            host.generation = self.inner.generations.fetch_add(1, Ordering::SeqCst);
+            if let Some(local) = opened.forward.as_ref().map(ForwardGuard::local) {
+                if !host.forwards.iter().any(|f| f == local) {
+                    host.forwards.push(local.to_path_buf());
+                }
+            }
+            let link = Arc::new(Link {
+                host_id: host_id.to_string(),
+                generation: host.generation,
+                via: opened.via,
+                socket: opened.socket,
+                also: opened.also,
+                replaced,
+                bridges,
+                forgotten,
+                registry: Arc::downgrade(&self.inner),
+                client: opened.client,
+                _forward: opened.forward,
+            });
+            host.current = Arc::downgrade(&link);
+            link
+        };
+        if link.replaced {
+            self.inner.set(host_id, LinkState::Gone, None);
+        }
+        self.inner.set(host_id, LinkState::Up, Some(link.via));
+
+        let registry = Arc::downgrade(&self.inner);
+        let (host, generation) = (host_id.to_string(), link.generation);
+        link.client.on_close(Arc::new(move || {
+            if let Some(inner) = registry.upgrade() {
+                inner.closed(&host, generation);
+            }
+        }));
+        Ok(link)
+    }
+
+    /// O host mudou de destino, foi apagado, ou o daemon dele foi removido:
+    /// a entrada sai do registro, os links dela não abrem conexão nova
+    /// (reabertura, `attach`, ponte), e o forward do #505 deles não é
+    /// herdado por um link novo. O próximo `connect` confere tudo de novo.
+    pub fn forget(&self, host_id: &str) {
+        let Some(host) = self.inner.hosts.lock().remove(host_id) else {
+            return;
+        };
+        host.forgotten.store(true, Ordering::SeqCst);
+        for local in &host.forwards {
+            stream_forward::invalidate(local);
+        }
+        if host.state.is_some() {
+            self.inner.emit(host_id, LinkState::Released, None);
+        }
+    }
+
+    pub fn state(&self, host_id: &str) -> Option<LinkState> {
+        self.inner.hosts.lock().get(host_id).and_then(|h| h.state)
+    }
+
+    /// Conexões pela ponte vivas no host (controle + dados).
+    pub fn bridge_connections(&self, host_id: &str) -> usize {
+        let bridges = match self.inner.hosts.lock().get(host_id) {
+            Some(host) => Arc::clone(&host.bridges),
+            None => return 0,
+        };
+        let count = live_bridges(&mut bridges.lock());
+        count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::client::PtyPair;
+    use crate::remote::hello_list::tests::{
+        chmod, pump, remote_spawn, short_dir, wait_for, Daemon, FakeHost,
+    };
+    use portable_pty::PtySize;
+    use std::time::Instant;
+    use tyba_ptyd::protocol::Sweep;
+    use uuid::Uuid;
+
+    /// A pasta de hooks deste build, `Ready`, no `$HOME` do host falso. No
+    /// `Drop` a pasta volta a 0700 (senão o `TempDir` não apaga).
+    struct Hooks(PathBuf);
+
+    impl Hooks {
+        fn place(host: &FakeHost) -> Self {
+            let set = HookSet::current();
+            let dir = host.home.path().join(set.path());
+            std::fs::create_dir(&dir).unwrap();
+            for (name, body) in set.files() {
+                let file = dir.join(name);
+                std::fs::write(&file, body).unwrap();
+                chmod(&file, 0o500);
+            }
+            chmod(&dir, 0o500);
+            Self(dir)
+        }
+    }
+
+    impl Drop for Hooks {
+        fn drop(&mut self) {
+            chmod(&self.0, 0o700);
+        }
+    }
+
+    type Events = Arc<Mutex<Vec<LinkEvent>>>;
+
+    fn env_of(host: &FakeHost) -> LinkEnv {
+        let ssh = host.ssh.clone();
+        let sha = host.binary_sha;
+        LinkEnv {
+            make: Arc::new(move || Command::new(&ssh)),
+            forward_dir: host.forward_dir.path().to_path_buf(),
+            version: "9.9.9".into(),
+            deadline: Duration::from_secs(20),
+            expected: Arc::new(move |_| Some(sha)),
+            hooks: HookSet::current(),
+            session: Arc::new(|_| Ok(())),
+            spawn_timeout: Duration::from_secs(10),
+        }
+    }
+
+    fn links_with(env: LinkEnv) -> (Links, Events) {
+        let events: Events = Arc::default();
+        let seen = Arc::clone(&events);
+        (Links::new(env, move |e| seen.lock().push(e)), events)
+    }
+
+    fn links(host: &FakeHost) -> (Links, Events) {
+        links_with(env_of(host))
+    }
+
+    fn states(events: &Events) -> Vec<LinkState> {
+        events.lock().iter().map(|e| e.state).collect()
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_state(links: &Links, want: LinkState) {
+        wait_until(&format!("estado {want:?}"), || {
+            links.state("h1") == Some(want)
+        });
+    }
+
+    fn wait_bridges(links: &Links, want: usize) {
+        wait_until(&format!("{want} pontes"), || {
+            links.bridge_connections("h1") == want
+        });
+    }
+
+    /// O master do host falso cai: o relay de cada forward morre, e as
+    /// conexões encaminhadas fecham.
+    fn kill_master(host: &FakeHost) {
+        for entry in std::fs::read_dir(host.state.path()).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("relay-") {
+                let pid = std::fs::read_to_string(&path).unwrap();
+                Command::new("kill")
+                    .args(["-9", pid.trim()])
+                    .status()
+                    .unwrap();
+            }
+        }
+    }
+
+    const DAEMON_ENV: &str = "TYBA_LINK_TEST_DAEMON";
+
+    /// Um daemon de verdade em outro processo (o pid do `hello` é outro):
+    /// este binário de teste rodando só [`daemon_em_outro_processo`].
+    struct ChildDaemon {
+        child: std::process::Child,
+        dir: tempfile::TempDir,
+    }
+
+    impl ChildDaemon {
+        fn start() -> Self {
+            let dir = short_dir("tld");
+            let socket = dir.path().join("d.sock");
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "remote::link::tests::daemon_em_outro_processo",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env(DAEMON_ENV, &socket)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            wait_until("o daemon de outro processo subir", || {
+                std::os::unix::net::UnixStream::connect(&socket).is_ok()
+            });
+            Self { child, dir }
+        }
+
+        fn socket(&self) -> PathBuf {
+            self.dir.path().join("d.sock")
+        }
+
+        /// O daemon morre (servidor reiniciado): as conexões dele fecham.
+        fn kill(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Drop for ChildDaemon {
+        fn drop(&mut self) {
+            self.kill();
+        }
+    }
+
+    #[test]
+    #[ignore = "o daemon de outro processo dos testes do link; sozinho não faz nada"]
+    fn daemon_em_outro_processo() {
+        let Some(socket) = std::env::var_os(DAEMON_ENV) else {
+            return;
+        };
+        let published = tyba_ptyd::endpoint::publish(Path::new(&socket)).unwrap();
+        let server = tyba_ptyd::server::Server::new(Arc::new(tyba_ptyd::host::Host::new()));
+        server.serve(&published.listener);
+    }
+
+    /// Uma sessão no daemon remoto pelo link: o par sem pid.
+    fn spawn(link: &Link) -> Result<PtyPair, String> {
+        let (master, child) = link
+            .client()
+            .spawn_remote(
+                Uuid::new_v4(),
+                remote_spawn("printf pronto; sleep 30"),
+                PtySize::default(),
+                Sweep::Never,
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(child.process_id(), None);
+        assert_eq!(master.process_group_leader(), None);
+        Ok((master, child))
+    }
+
+    #[test]
+    fn pelo_forward_liga_reusa_e_desfaz_no_fim() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, events) = links(&host);
+
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        assert_eq!(link.via(), Via::Forward);
+        assert!(!link.replaced());
+        assert_eq!(link.ensured().0, daemon.socket().display().to_string());
+        assert_eq!(links.state("h1"), Some(LinkState::Up));
+        assert_eq!(states(&events), [LinkState::Connecting, LinkState::Up]);
+        assert_eq!(events.lock()[1].via, Some(Via::Forward));
+        assert!(link.room_for_session().is_ok());
+        assert_eq!(links.bridge_connections("h1"), 0);
+
+        let pair = spawn(&link).unwrap();
+        let output = pump(pair.0.try_clone_reader().unwrap());
+        wait_for(&output, &mut Vec::new(), "pronto");
+
+        // Outra aba do mesmo host: o mesmo link, sem `ensure` novo.
+        let again = links.connect("h1", "host-de-teste").unwrap();
+        assert!(Arc::ptr_eq(&link, &again));
+        assert_eq!(host.ensures(), 1);
+        assert_eq!(host.forwards(), 1);
+
+        // Nem o pid remoto nem o socket vão para o `Debug`.
+        let debug = format!("{link:?} {:?}", link.client());
+        assert!(!debug.contains("d.sock"), "{debug}");
+        assert!(!debug.contains(&std::process::id().to_string()), "{debug}");
+
+        // O último link largado fecha a conexão de controle (o `-O cancel`
+        // real não fecha canal aberto) e o cliente não reabre.
+        let client = Arc::clone(link.client());
+        drop((pair, again, link));
+        assert_eq!(links.state("h1"), Some(LinkState::Released));
+        let argv = host.lines("argv");
+        assert!(
+            argv.last().is_some_and(|l| l.starts_with("-O cancel")),
+            "o forward sai com o último link: {argv:?}"
+        );
+        assert_eq!(
+            states(&events),
+            [LinkState::Connecting, LinkState::Up, LinkState::Released]
+        );
+        assert!(client.is_closed());
+        assert!(client.list().is_err(), "o cliente largado não reabre");
+    }
+
+    #[test]
+    fn queda_do_master_e_down_e_a_volta_no_mesmo_daemon_e_up() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, events) = links(&host);
+
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        kill_master(&host);
+        wait_state(&links, LinkState::Down);
+        // Nada se refaz sozinho.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(host.ensures(), 1);
+        assert_eq!(
+            states(&events),
+            [LinkState::Connecting, LinkState::Up, LinkState::Down]
+        );
+
+        // A volta (bloco 5): o mesmo daemon, sem `Gone`.
+        drop(link);
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        assert!(!link.replaced());
+        assert_eq!(
+            states(&events)[3..],
+            [LinkState::Released, LinkState::Connecting, LinkState::Up]
+        );
+        link.client().list().unwrap();
+    }
+
+    #[test]
+    fn daemon_trocado_e_gone_e_o_link_novo_fica_de_pe() {
+        let mut first = ChildDaemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&first.socket(), "9.9.9");
+        let (links, events) = links(&host);
+
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        first.kill();
+        wait_state(&links, LinkState::Down);
+        drop(link);
+
+        // O servidor reiniciou: o `ensure` sobe outro daemon.
+        let second = ChildDaemon::start();
+        host.ensure_says(&second.socket(), "9.9.9");
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        assert!(link.replaced());
+        assert_eq!(
+            states(&events)[3..],
+            [
+                LinkState::Released,
+                LinkState::Connecting,
+                LinkState::Gone,
+                LinkState::Up
+            ]
+        );
+        assert_eq!(links.state("h1"), Some(LinkState::Up));
+        assert!(link.client().list().unwrap().is_empty());
+
+        // O próximo link do mesmo daemon não é "trocado".
+        drop(link);
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        assert!(!link.replaced());
+    }
+
+    /// Servidor sem StreamLocal: o forward dá EOF duas vezes, a ponte liga e
+    /// conta a conexão de controle. O daemon que morre derruba o link.
+    #[test]
+    fn sem_streamlocal_vai_pela_ponte_e_cai_com_o_daemon() {
+        let mut daemon = ChildDaemon::start();
+        let host = FakeHost::new("eof");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, events) = links(&host);
+
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        assert_eq!(link.via(), Via::Bridge);
+        assert_eq!(events.lock().last().unwrap().via, Some(Via::Bridge));
+        assert_eq!(host.ensures(), 2, "o primeiro EOF refaz o ensure");
+        assert_eq!(host.bridges(), 1);
+        assert_eq!(links.bridge_connections("h1"), 1);
+        assert_eq!(
+            host.lines("bridge-argv"),
+            [format!(
+                "_remote bridge --socket {}",
+                daemon.socket().display()
+            )]
+        );
+
+        daemon.kill();
+        wait_state(&links, LinkState::Down);
+        drop(link);
+        wait_bridges(&links, 0);
+    }
+
+    /// Decisão 12: 7 abas + a de controle pela ponte; a 8ª aba (a 9ª
+    /// conexão) é recusada com `remote.bridge_limit`, e a vaga volta quando
+    /// uma sessão sai.
+    #[test]
+    fn teto_da_ponte_recusa_a_oitava_aba() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("eof");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, _) = links(&host);
+
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        let mut pairs: Vec<_> = (0..BRIDGE_LIMIT - 1)
+            .map(|_| spawn(&link).unwrap())
+            .collect();
+        assert_eq!(links.bridge_connections("h1"), BRIDGE_LIMIT);
+        let refused = link.room_for_session().unwrap_err();
+        assert_eq!(refused.to_app_error().code, "remote.bridge_limit");
+
+        // Quem não pergunta antes recebe a recusa do próprio `attach`, sem
+        // ssh a mais, e o processo que nasceu lá é morto.
+        let before = host.bridges();
+        let Err(err) = spawn(&link) else {
+            panic!("a oitava aba passou")
+        };
+        assert!(is_bridge_limit(&err), "{err}");
+        assert_eq!(host.bridges(), before, "nenhum ssh a mais");
+        assert_eq!(links.bridge_connections("h1"), BRIDGE_LIMIT);
+        wait_until("o processo recusado morre lá", || {
+            link.client()
+                .list()
+                .unwrap()
+                .iter()
+                .filter(|p| p.exited.is_none())
+                .count()
+                == BRIDGE_LIMIT - 1
+        });
+
+        // Uma sessão sai e a aba fecha: a ponte dos dados dela sai junto, e
+        // cabe outra.
+        let (master, mut child) = pairs.pop().unwrap();
+        child.kill().unwrap();
+        drop(master);
+        wait_bridges(&links, BRIDGE_LIMIT - 1);
+        assert!(link.room_for_session().is_ok());
+        let pair = spawn(&link).unwrap();
+        assert_eq!(links.bridge_connections("h1"), BRIDGE_LIMIT);
+        drop(pair);
+        for (_, mut child) in pairs {
+            child.kill().unwrap();
+        }
+        drop(daemon);
+    }
+
+    /// A queda leva as pontes: a vaga volta com o `ssh` que saiu, mesmo com
+    /// os pares velhos segurados, e a volta liga (gate do #518, item 4).
+    #[test]
+    fn pontes_mortas_devolvem_a_vaga_com_os_pares_velhos_segurados() {
+        let mut first = ChildDaemon::start();
+        let host = FakeHost::new("eof");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&first.socket(), "9.9.9");
+        let (links, _) = links(&host);
+
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        let held: Vec<_> = (0..BRIDGE_LIMIT - 1)
+            .map(|_| spawn(&link).unwrap())
+            .collect();
+        assert_eq!(links.bridge_connections("h1"), BRIDGE_LIMIT);
+
+        first.kill();
+        wait_state(&links, LinkState::Down);
+        wait_bridges(&links, 0);
+        drop(link);
+
+        let second = ChildDaemon::start();
+        host.ensure_says(&second.socket(), "9.9.9");
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        assert_eq!(link.via(), Via::Bridge);
+        assert!(link.room_for_session().is_ok());
+        drop(held);
+    }
+
+    /// Linux sem linger: o TYBA de mesa passou a servir e o daemon de antes
+    /// segue vivo no `also`. O link volta para ele, sem `Gone`. Com o `also`
+    /// sendo um terceiro daemon, é `Gone`.
+    #[test]
+    fn daemon_de_antes_vivo_no_also_nao_e_gone() {
+        let before = ChildDaemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&before.socket(), "9.9.9");
+        let (links, events) = links(&host);
+        drop(links.connect("h1", "host-de-teste").unwrap());
+
+        let desk = ChildDaemon::start();
+        host.ensure_says_both(&desk.socket(), &before.socket(), "9.9.9");
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        assert!(!link.replaced());
+        let before_socket = before.socket().display().to_string();
+        let desk_socket = desk.socket().display().to_string();
+        assert_eq!(
+            link.ensured(),
+            (before_socket.as_str(), Some(desk_socket.as_str()))
+        );
+        assert!(!states(&events).contains(&LinkState::Gone));
+        link.client().list().unwrap();
+        drop(link);
+
+        let other = Daemon::start();
+        host.ensure_says_both(&desk.socket(), &other.socket(), "9.9.9");
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        assert!(link.replaced());
+        assert_eq!(link.ensured().0, desk_socket);
+    }
+
+    fn runs(host: &FakeHost, what: &str) -> usize {
+        host.lines("argv")
+            .iter()
+            .filter(|l| l.contains(what))
+            .count()
+    }
+
+    /// "Remover do servidor" com o link de pé (e destino mudado, que chama o
+    /// mesmo `forget`): o link velho não abre nada novo, e o próximo
+    /// `connect` confere binário e hooks de novo e não herda o forward.
+    #[test]
+    fn esquecido_recusa_conexao_nova_e_o_proximo_confere_tudo() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, events) = links(&host);
+
+        let old = links.connect("h1", "host-de-teste").unwrap();
+        let (locates, hooks, forwards) = (
+            runs(&host, "tyba-locate"),
+            runs(&host, "tyba-hooks"),
+            host.forwards(),
+        );
+        links.forget("h1");
+        assert_eq!(links.state("h1"), None);
+        assert_eq!(events.lock().last().unwrap().state, LinkState::Released);
+        assert_eq!(
+            old.room_for_session().unwrap_err().to_app_error().code,
+            "remote.link_forgotten"
+        );
+        assert!(spawn(&old).is_err(), "nenhum attach novo");
+
+        let new = links.connect("h1", "host-de-teste").unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(runs(&host, "tyba-locate"), locates + 1);
+        assert_eq!(runs(&host, "tyba-hooks"), hooks + 1);
+        assert_eq!(host.forwards(), forwards + 1, "o forward não foi herdado");
+        new.client().list().unwrap();
+
+        // O link velho, largado depois, não derruba o forward do novo.
+        drop(old);
+        new.client().list().unwrap();
+        assert_eq!(links.state("h1"), Some(LinkState::Up));
+    }
+
+    /// Na ponte: o link esquecido não reabre nem sobe `ssh` novo.
+    #[test]
+    fn esquecido_pela_ponte_nao_sobe_ssh_novo() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("eof");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, _) = links(&host);
+
+        let old = links.connect("h1", "host-de-teste").unwrap();
+        links.forget("h1");
+        let bridges = host.bridges();
+        old.client().break_control();
+        wait_until("a conexão velha cair", || old.client().is_closed());
+        assert!(old.client().list().is_err(), "não reabre");
+        assert!(spawn(&old).is_err());
+        assert_eq!(host.bridges(), bridges, "nenhuma ponte nova");
+
+        let new = links.connect("h1", "host-de-teste").unwrap();
+        assert_eq!(new.via(), Via::Bridge);
+        new.client().list().unwrap();
+    }
+
+    /// Re-gate do #518 (1): o host A foi renomeado e o B ganhou o alias
+    /// antigo. O B não herda o forward do A (o nome local leva o id do host).
+    #[test]
+    fn outro_host_com_o_mesmo_alias_nao_herda_o_forward() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, _) = links(&host);
+
+        let a = links.connect("A", "host-de-teste").unwrap();
+        assert_eq!(host.forwards(), 1);
+        let b = links.connect("B", "host-de-teste").unwrap();
+        assert_eq!(host.forwards(), 2, "o B encaminhou o dele");
+        assert!(!Arc::ptr_eq(&a, &b));
+        let specs: Vec<String> = host
+            .lines("argv")
+            .into_iter()
+            .filter(|l| l.starts_with("-O forward"))
+            .collect();
+        assert_ne!(specs[0], specs[1], "sockets locais diferentes");
+        a.client().list().unwrap();
+        b.client().list().unwrap();
+    }
+
+    /// Re-gate do #518 (2): esquecido no meio do `connect` (a entrada sai e
+    /// pode ser recriada antes do `forgotten` valer), o link não é gravado
+    /// na entrada nova e o daemon do destino antigo não fica como "o de
+    /// antes".
+    #[test]
+    fn esquecido_durante_o_connect_nao_grava_na_entrada_nova() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let me: Arc<std::sync::OnceLock<Links>> = Arc::default();
+        let once = Arc::new(AtomicBool::new(true));
+        let (inner_me, inner_once) = (Arc::clone(&me), Arc::clone(&once));
+        let links = Links::new(env_of(&host), move |e| {
+            if e.state == LinkState::Connecting && inner_once.swap(false, Ordering::SeqCst) {
+                inner_me.get().unwrap().forget(&e.host_id);
+            }
+        });
+        me.set(links.clone()).ok().unwrap();
+
+        let err = links.connect("h1", "host-de-teste").unwrap_err();
+        assert!(matches!(err, LinkError::Forgotten), "{err:?}");
+        assert_eq!(links.state("h1"), None, "a entrada não foi recriada");
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        assert!(!link.replaced(), "sem daemon de antes herdado");
+        drop(me);
+    }
+
+    /// Re-gate do #518 (3): o "Remover do servidor" e o `forget` (destino
+    /// mudado, host apagado) do `flow` chegam ao link pelo estado do app.
+    #[test]
+    fn remover_e_forget_do_flow_esquecem_o_link() {
+        use tauri::Manager;
+
+        /// Um host em que o `kill_all` falha: o `remove` para ali.
+        struct Refuses;
+        impl crate::remote::flow::Host for Refuses {
+            fn locate(&self) -> Result<Located, LocateError> {
+                unreachable!()
+            }
+            fn install(
+                &self,
+                _: Target,
+            ) -> Result<super::super::install::Installed, crate::remote::flow::InstallFail>
+            {
+                unreachable!()
+            }
+            fn locate_hooks(&self) -> Result<HooksLocated, LocateError> {
+                unreachable!()
+            }
+            fn install_hooks(
+                &self,
+            ) -> Result<super::super::hooks::HooksInstalled, crate::remote::flow::InstallFail>
+            {
+                unreachable!()
+            }
+            fn hello_list(&self) -> Result<hello_list::HelloList, HelloListError> {
+                unreachable!()
+            }
+            fn kill_all(
+                &self,
+                _: &[Uuid],
+            ) -> Result<hello_list::Reached<hello_list::Killed>, HelloListError> {
+                Err(HelloListError::Daemon("recusado no teste".into()))
+            }
+            fn remove_dir(&self) -> Result<(), AppError> {
+                unreachable!()
+            }
+        }
+
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, _) = links(&host);
+        let app = tauri::test::mock_app();
+        app.manage(links.clone());
+        let store = crate::session::store::Store::open_in_memory().unwrap();
+
+        let old = links.connect("h1", "host-de-teste").unwrap();
+        assert!(crate::remote::flow::remove_in(app.handle(), &store, "h1", &Refuses, &[]).is_err());
+        assert!(matches!(old.room_for_session(), Err(LinkError::Forgotten)));
+        assert_eq!(links.state("h1"), None);
+
+        let new = links.connect("h1", "host-de-teste").unwrap();
+        crate::remote::flow::forget(app.handle(), &store, "h1").unwrap();
+        assert!(matches!(new.room_for_session(), Err(LinkError::Forgotten)));
+        assert_eq!(links.state("h1"), None);
+    }
+
+    #[test]
+    fn host_de_senha_sem_master_e_erro_sem_ssh() {
+        let host = FakeHost::new("relay");
+        let mut env = env_of(&host);
+        env.session =
+            Arc::new(|alias| Err(AppError::new("ssh.password_needs_session").with("alias", alias)));
+        let (links, events) = links_with(env);
+        let err = links.connect("h1", "host-de-teste").unwrap_err();
+        assert_eq!(err.to_app_error().code, "ssh.password_needs_session");
+        assert!(host.lines("argv").is_empty(), "nenhum ssh rodou");
+        assert_eq!(states(&events), [LinkState::Connecting, LinkState::Down]);
+    }
+
+    #[test]
+    fn sem_hooks_deste_build_nao_liga() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, _) = links(&host);
+        let err = links.connect("h1", "host-de-teste").unwrap_err();
+        assert!(
+            matches!(err, LinkError::HooksNotReady(HooksLocated::Missing)),
+            "{err:?}"
+        );
+        assert_eq!(err.to_app_error().code, "remote.hooks_not_ready");
+        assert_eq!(host.ensures(), 0, "só as conferências rodaram");
+        assert_eq!(links.state("h1"), Some(LinkState::Down));
+    }
+
+    #[test]
+    fn binario_que_nao_e_ready_nao_liga() {
+        let host = FakeHost::new("relay").without_binary();
+        let _hooks = Hooks::place(&host);
+        let (links, _) = links(&host);
+        let err = links.connect("h1", "host-de-teste").unwrap_err();
+        assert!(
+            matches!(err, LinkError::NotReady(Located::Missing { .. })),
+            "{err:?}"
+        );
+        assert_eq!(err.to_app_error().code, "remote.not_ready");
+        assert_eq!(host.ensures(), 0);
+    }
+
+    #[test]
+    fn recusa_do_teto_atravessa_a_redacao() {
+        let told = crate::session::redact::redact(BRIDGE_LIMIT_REASON);
+        assert!(is_bridge_limit(&told));
+        assert!(BRIDGE_LIMIT_REASON.contains(&BRIDGE_LIMIT.to_string()));
+    }
+}
