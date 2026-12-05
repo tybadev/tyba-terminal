@@ -2335,6 +2335,19 @@ impl PtyPool {
             }
         }
         let is_in_daemon = remote.is_some();
+        // Sessão de host (R2 bloco 5): a queda da conexão de dados sem `Exit`
+        // acaba a saída, mas não o processo de lá.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let host_dropped = on_host
+            .as_ref()
+            .and(remote.as_ref())
+            .and_then(|(master, _)| {
+                let master: &dyn MasterPty = &**master;
+                master.downcast_ref::<crate::daemon::client::DaemonMaster>()
+            })
+            .map(|master| master.dropped_flag());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let host_dropped: Option<Arc<std::sync::atomic::AtomicBool>> = None;
         let (master, child) = match (remote, jail) {
             (Some(pair), _) => pair,
             (None, Some(spawner)) => spawner.spawn_jailed(&cmd, size).map_err(PtyError::Spawn)?,
@@ -2840,11 +2853,14 @@ impl PtyPool {
                     }
                 }
                 let detached = detached.load(std::sync::atomic::Ordering::SeqCst);
+                let dropped = host_dropped
+                    .as_ref()
+                    .is_some_and(|d| d.load(std::sync::atomic::Ordering::SeqCst));
                 // O tap fecha (grava o resto) antes do `on_exit`. No ⌘Q com o
                 // daemon a linha aberta fica para o boot que religa. Se o ⌘Q
                 // já o fechou no prazo ([`PtyPool::detach_daemon`]), nada aqui.
                 if let Some(mut t) = progress.lock().tap.take() {
-                    t.end(if detached {
+                    t.end(if detached || dropped {
                         TapEnd::Detach
                     } else {
                         TapEnd::Exit
@@ -2854,6 +2870,18 @@ impl PtyPool {
                 // fechar o bloco em voo (o checkpoint fica para o próximo
                 // boot) nem de dar a sessão por encerrada.
                 if detached {
+                    return;
+                }
+                // Queda da sessão de host (R2 bloco 5): como no ⌘Q, nada de
+                // fechar o bloco em voo nem de avisar a saída à tela — o
+                // processo segue lá e a volta religa no mesmo id. O `on_exit`
+                // roda para quem cuida da sessão ver a queda
+                // ([`PtyPool::release_dropped`]).
+                if dropped {
+                    let mut screen = reader_screen.lock();
+                    emit_pending(&mut screen, &app, &output_event);
+                    drop(screen);
+                    on_exit();
                     return;
                 }
                 // O PTY morreu. Se havia comando em voo, o `133;D` nunca vai
@@ -3372,6 +3400,28 @@ impl PtyPool {
             handle.leader_start = current;
         }
         (current == handle.leader_start).then_some(pid)
+    }
+
+    /// A sessão de host `id` caiu (a conexão de dados sem `Exit`, R2 bloco
+    /// 5)? Se sim, devolve o daemon dela, e o handle sai do pool SEM matar
+    /// nada lá: a escrita passa a
+    /// dar `NotFound` (a entrada trava) e a fila da aba larga o link dela.
+    /// O handle cai fora da trava `ptys` — o link largado pode fazer rede.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn release_dropped(&self, id: PtyId) -> Option<crate::daemon::client::DaemonId> {
+        let (handle, daemon) = {
+            let mut ptys = self.ptys.lock();
+            let daemon = ptys.get(&id).and_then(|h| {
+                let master: &dyn MasterPty = &*h.master;
+                master
+                    .downcast_ref::<crate::daemon::client::DaemonMaster>()
+                    .filter(|m| h.on_host.is_some() && m.dropped())
+                    .map(|m| m.daemon_id())
+            })?;
+            (ptys.remove(&id), daemon)
+        };
+        drop(handle);
+        Some(daemon)
     }
 
     pub fn is_alive(&self, id: PtyId) -> bool {

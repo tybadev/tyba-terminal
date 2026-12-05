@@ -52,6 +52,8 @@ impl Drop for Daemon {
 struct FreezeDial {
     socket: std::path::PathBuf,
     frozen: Arc<AtomicBool>,
+    /// A ponta de cada conexão do lado do app: fechá-las é a queda do ssh.
+    links: Arc<parking_lot::Mutex<Vec<UnixStream>>>,
 }
 
 fn pump(mut from: UnixStream, mut to: UnixStream, frozen: Option<Arc<AtomicBool>>) {
@@ -78,6 +80,7 @@ impl Dial for FreezeDial {
     fn dial(&self) -> Result<(UnixStream, Keep), String> {
         let daemon = UnixStream::connect(&self.socket).map_err(|e| e.to_string())?;
         let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+        self.links.lock().push(theirs.try_clone().unwrap());
         pump(
             theirs.try_clone().unwrap(),
             daemon.try_clone().unwrap(),
@@ -89,17 +92,33 @@ impl Dial for FreezeDial {
 }
 
 fn host_client(daemon: &Daemon) -> (Arc<DaemonClient>, Arc<AtomicBool>) {
+    let (client, frozen, _) = host_client_with_links(daemon);
+    (client, frozen)
+}
+
+type Links = Arc<parking_lot::Mutex<Vec<UnixStream>>>;
+
+/// O ssh do host cai: todas as conexões do app com o daemon fecham.
+fn drop_ssh(links: &Links) {
+    for link in links.lock().drain(..) {
+        let _ = link.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn host_client_with_links(daemon: &Daemon) -> (Arc<DaemonClient>, Arc<AtomicBool>, Links) {
     let frozen = Arc::new(AtomicBool::new(false));
+    let links: Links = Arc::default();
     let client = DaemonClient::connect_via(
         Connector::Bridge(Arc::new(FreezeDial {
             socket: daemon.socket(),
             frozen: Arc::clone(&frozen),
+            links: Arc::clone(&links),
         })),
         Duration::from_secs(10),
     )
     .expect("conecta pelo conector remoto");
     assert!(client.is_remote());
-    (client, frozen)
+    (client, frozen, links)
 }
 
 fn remote_spawn(script: &str) -> RemoteSpawn {
@@ -412,4 +431,103 @@ fn resize_recusado_la_e_pedido_de_novo() {
         3,
         "depois do kill, nada de resize devido"
     );
+}
+
+/// R2 bloco 5: o ssh cai com a aba aberta. A saída acaba, mas não é a saída
+/// do processo: ele segue vivo lá, a aba sai do pool sem matar nada (a
+/// entrada trava) e larga o link.
+#[test]
+fn queda_do_ssh_nao_e_saida_e_o_processo_segue_la() {
+    let daemon = Daemon::start();
+    let (client, _, links) = host_client_with_links(&daemon);
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let id = PtyId::new_v4();
+    let keep = Arc::new(());
+    let screen_exits = listen_exits(&app, id);
+    let (exited, exit_seen) = std::sync::mpsc::channel();
+    pool.spawn_on_host(
+        app.handle().clone(),
+        id,
+        &client,
+        remote_spawn("printf pronto; cat"),
+        Box::new(Arc::clone(&keep)),
+        80,
+        24,
+        &kind(),
+        Box::new(move || {
+            let _ = exited.send(());
+        }),
+    )
+    .expect("nasce no host");
+    wait_screen(&pool, id, "pronto");
+    assert!(pool.release_dropped(id).is_none(), "de pé, não caiu");
+
+    drop_ssh(&links);
+    exit_seen
+        .recv_timeout(Duration::from_secs(10))
+        .expect("quem cuida da aba vê a queda");
+    // A tela não ouve saída: a emissora acabou como no ⌘Q.
+    assert_eq!(
+        screen_exits.load(Ordering::SeqCst),
+        0,
+        "a queda não é pty://exit"
+    );
+    assert!(pool.release_dropped(id).is_some(), "caiu sem Exit");
+    assert!(!pool.is_alive(id));
+    assert!(matches!(pool.write(id, b"x"), Err(PtyError::NotFound(_))));
+    wait_until("a aba larga o link", || Arc::strong_count(&keep) == 1);
+    assert!(
+        daemon
+            .table()
+            .iter()
+            .any(|p| p.id == id && p.exited.is_none()),
+        "o processo segue vivo lá"
+    );
+}
+
+/// A saída de verdade (o `Exit` do daemon) continua sendo saída.
+#[test]
+fn saida_do_processo_la_nao_e_queda() {
+    let daemon = Daemon::start();
+    let (client, _) = host_client(&daemon);
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let id = PtyId::new_v4();
+    let screen_exits = listen_exits(&app, id);
+    let (exited, exit_seen) = std::sync::mpsc::channel();
+    pool.spawn_on_host(
+        app.handle().clone(),
+        id,
+        &client,
+        remote_spawn("printf tchau"),
+        Box::new(()),
+        80,
+        24,
+        &kind(),
+        Box::new(move || {
+            let _ = exited.send(());
+        }),
+    )
+    .expect("nasce no host");
+    exit_seen
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a aba vê a saída");
+    assert_eq!(screen_exits.load(Ordering::SeqCst), 1, "a saída vai à tela");
+    assert!(pool.release_dropped(id).is_none(), "saiu: não é queda");
+    assert!(pool.is_alive(id), "a aba que saiu fica até fechar");
+}
+
+/// Quantos `pty://exit` a tela de `id` ouviu.
+fn listen_exits(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    id: PtyId,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    use tauri::Listener;
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    app.listen(format!("pty://exit/{id}"), move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    count
 }
