@@ -1865,7 +1865,9 @@ impl PtyPool {
     /// (criada por outro TYBA, ou por este antes). A tela se refaz pelo anel
     /// em modo replay, como no [`PtyPool::reattach`]; o resto é o caminho do
     /// [`PtyPool::spawn_on_host`]. Se a aba não abrir, a sessão segue lá:
-    /// ela não nasceu aqui, então nada é morto.
+    /// ela não nasceu aqui, então nada é morto — salvo quando a thread
+    /// leitora ou a emissora não sobe (o `spawn_inner` mata pelo caminho de
+    /// sempre; registrado no gate do 4b).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn attach_on_host<R: Runtime>(
         &self,

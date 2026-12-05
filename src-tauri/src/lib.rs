@@ -2531,7 +2531,11 @@ async fn remote_session_open(
             crate::error::AppError::new("remote.daemon_failed")
                 .with("detail", session::redact::redact(&e).into_owned())
         })?;
-        let here = state.sessions.get(id).is_some() || state.pty_pool.is_alive(id);
+        // Reservado até o registro: o id vem de fora e pode chegar duas vezes.
+        let opening = crate::remote::open::Opening::reserve(id);
+        let here = opening.is_none()
+            || state.sessions.get(id).is_some()
+            || state.pty_pool.is_alive(id);
         let info = crate::remote::open::pick(list, id, here)
             .map_err(|refused| crate::error::AppError::new(refused.code()))?;
         let exit_app = app.clone();
@@ -2549,6 +2553,7 @@ async fn remote_session_open(
             .map_err(|e| {
                 crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
             })?;
+        drop(opening);
         Ok(RemoteOpened {
             session,
             elsewhere: info.attached,
