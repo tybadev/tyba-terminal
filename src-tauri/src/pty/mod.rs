@@ -3466,6 +3466,49 @@ impl PtyPool {
         Some(daemon)
     }
 
+    /// "Desanexar" a sessão de host `id` (decisão 5 do R2): o handle sai do
+    /// pool SEM matar nada lá, como no ⌘Q sem `processed` — o `Detach` vai
+    /// na hora, a thread emissora acaba sem `on_exit` e o daemon conta como
+    /// visto o que mandou. `false`: `id` não é sessão de host deste pool.
+    /// A sonda da volta religou `id`, mas a aba já não está aqui (R2): a
+    /// aba fechada encerra lá (decisão 5); a desanexada (`detached`) só
+    /// solta, e a sessão segue viva na lista do daemon.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn settle_late_back(&self, id: PtyId, detached: bool) {
+        if detached {
+            self.detach_on_host(id);
+        } else {
+            let _ = self.kill(id);
+        }
+    }
+
+    /// O handle cai fora da trava `ptys` (a fila larga o link).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn detach_on_host(&self, id: PtyId) -> bool {
+        let handle = {
+            let mut ptys = self.ptys.lock();
+            if ptys.get(&id).is_none_or(|h| h.on_host.is_none()) {
+                return false;
+            }
+            ptys.remove(&id)
+        };
+        let Some(handle) = handle else {
+            return false;
+        };
+        handle
+            .detach
+            .detached
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let master: &dyn MasterPty = &*handle.master;
+        if let Some(master) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() {
+            if let Err(e) = master.detach(None) {
+                eprintln!("tyba: detach no daemon do host falhou ({e}); o PTY segue vivo lá");
+            }
+        }
+        drop(handle);
+        true
+    }
+
     pub fn is_alive(&self, id: PtyId) -> bool {
         self.ptys.lock().contains_key(&id)
     }

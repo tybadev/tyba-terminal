@@ -159,3 +159,63 @@ export function socketDirLabel(dir: string | null): string {
   if (!dir) return "";
   return dir.length > 1 ? dir.replace(/\/+$/, "") : dir;
 }
+
+/** O daemon do Host está pronto para abrir sessão (R2, decisão 2): instalado e conferido. */
+export function daemonReady(daemon: RemoteHostDaemon | undefined): boolean {
+  return daemon?.consent.kind !== "never" && daemon?.checked?.daemon.state === "installed";
+}
+
+/** Onde uma sessão do daemon está (coluna "Onde" do quadro 4 do RemotoR2). */
+export type RemoteSessionWhere = "here" | "elsewhere" | "orbit" | "none";
+
+/** Uma linha da lista de sessões do daemon, como ⌘T, paleta e Configurações mostram. */
+export interface RemoteSessionRow {
+  id: string;
+  /** O `label` que o core já conferiu e redigiu; `null` sem nome. */
+  label: string | null;
+  /** O que a lista mostra como nome: o rótulo, ou o id curto. */
+  name: string;
+  shortId: string;
+  size: string;
+  alive: boolean;
+  exitCode: number | null;
+  where: RemoteSessionWhere;
+  /** Pode virar uma aba aqui: viva, fora do Orbit de lá (decisão 4) e ainda
+   * não aberta neste TYBA. Quem confere de verdade é o core, no "Abrir". */
+  canOpen: boolean;
+}
+
+/** As sessões da lista do daemon em linhas. `here`: ids das sessões deste app. */
+export function remoteSessionRows(
+  sessions: RemoteSession[] | null | undefined,
+  here: ReadonlySet<string>,
+): RemoteSessionRow[] {
+  return (sessions ?? []).map((s) => {
+    const label = s.label?.trim() ? s.label.trim() : null;
+    const shortId = s.id.slice(0, 8);
+    const where: RemoteSessionWhere = here.has(s.id)
+      ? "here"
+      : s.orbit
+        ? "orbit"
+        : s.attached && s.alive
+          ? "elsewhere"
+          : "none";
+    return {
+      id: s.id,
+      label,
+      name: label ?? shortId,
+      shortId,
+      size: `${s.cols}×${s.rows}`,
+      alive: s.alive,
+      exitCode: s.exit_code,
+      where,
+      canOpen: s.alive && (where === "none" || where === "elsewhere"),
+    };
+  });
+}
+
+/** O que o ⌘T e a paleta listam embaixo do Host (quadro 3): as vivas que não
+ * estão numa aba daqui, com as do Orbit de lá apagadas. */
+export function promptSessionRows(rows: RemoteSessionRow[]): RemoteSessionRow[] {
+  return rows.filter((r) => r.alive && r.where !== "here");
+}

@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 
-import type { RemoteDaemon, RemoteHostDaemon } from "./ipc";
+import type { RemoteDaemon, RemoteHostDaemon, RemoteSession } from "./ipc";
 import {
   checkedAt,
   confirmedSessionIds,
+  daemonReady,
   daemonRow,
   liveCounts,
+  promptSessionRows,
+  remoteSessionRows,
   removableSessions,
   socketDirLabel,
   targetLabel,
@@ -152,5 +155,64 @@ describe("falha só da pasta de hooks (gate do #516)", () => {
       expect(confirmedSessionIds(host(d))).toEqual([]);
     }
     expect(daemonRow(host(installed)).remove).toBe(false);
+  });
+});
+
+describe("sessões do daemon como linhas (R2, quadros 3 e 4)", () => {
+  const s = (id: string, over: Partial<RemoteSession> = {}): RemoteSession => ({
+    id,
+    cols: 120,
+    rows: 36,
+    alive: true,
+    exit_code: null,
+    attached: false,
+    ...over,
+  });
+
+  test("pronto só com o daemon instalado e sem 'nunca'", () => {
+    expect(daemonReady(host(installed))).toBe(true);
+    expect(daemonReady(host(installed, { kind: "never" }))).toBe(false);
+    expect(daemonReady(host({ state: "missing" }))).toBe(false);
+    expect(daemonReady(host(null))).toBe(false);
+    expect(daemonReady(undefined)).toBe(false);
+  });
+
+  test("nome é o rótulo; sem rótulo, o id curto", () => {
+    const [a, b, c] = remoteSessionRows(
+      [s("aaaaaaaa-1", { label: "deploy-log" }), s("bbbbbbbb-2", { label: "  " }), s("cccccccc-3")],
+      new Set(),
+    );
+    expect(a.name).toBe("deploy-log");
+    expect(b.name).toBe("bbbbbbbb");
+    expect(b.label).toBeNull();
+    expect(c.size).toBe("120×36");
+  });
+
+  test("onde: aqui vence; Orbit não abre; outro TYBA abre", () => {
+    const rows = remoteSessionRows(
+      [
+        s("here-1", { attached: true }),
+        s("orbit-1", { orbit: true }),
+        s("other-1", { attached: true }),
+        s("free-1"),
+        s("gone-1", { alive: false, exit_code: 0 }),
+      ],
+      new Set(["here-1"]),
+    );
+    expect(rows.map((r) => [r.where, r.canOpen])).toEqual([
+      ["here", false],
+      ["orbit", false],
+      ["elsewhere", true],
+      ["none", true],
+      ["none", false],
+    ]);
+  });
+
+  test("⌘T lista as vivas que não estão aqui, com as do Orbit", () => {
+    const rows = remoteSessionRows(
+      [s("here-1"), s("orbit-1", { orbit: true }), s("free-1"), s("gone-1", { alive: false })],
+      new Set(["here-1"]),
+    );
+    expect(promptSessionRows(rows).map((r) => r.id)).toEqual(["orbit-1", "free-1"]);
   });
 });

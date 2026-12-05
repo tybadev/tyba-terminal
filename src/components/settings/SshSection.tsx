@@ -33,6 +33,8 @@ import { IS_WINDOWS } from "../../lib/platform";
 import { DaemonCaret, DaemonDetail, DaemonReason, DaemonStatusRight, RemoveDaemonDialog } from "./RemoteDaemon";
 import { SETTING_FIELD, SettingButton, SettingGroup, SettingLine, SettingNote, SettingSegment } from "./rows";
 
+const NO_IDS: ReadonlySet<string> = new Set();
+
 const MODES: { id: TypedSshMode; label: string }[] = [
   { id: "ask", label: "sshTypedAsk" },
   { id: "open", label: "sshTypedOpen" },
@@ -45,7 +47,12 @@ const MODES: { id: TypedSshMode; label: string }[] = [
  * estado mora no core (`ssh::typed_prefs`), que é quem decide se o aviso sai;
  * aqui só se lê e se pede mudança.
  */
-export function SshSection() {
+export function SshSection({
+  remote,
+}: {
+  /** R2: abrir a sessão do daemon do Host como aba (`id` nulo: nova). */
+  remote?: { hereIds: ReadonlySet<string>; onOpen: (hostId: string, id: string | null) => void };
+} = {}) {
   const { t } = useTranslation();
   const [prefs, setPrefs] = useState<TypedSshPrefs | null>(null);
   const [draft, setDraft] = useState("");
@@ -165,6 +172,8 @@ export function SshSection() {
                   busy={busy}
                   onCheck={() => runDaemon(host.id, () => remoteDaemonCheck(host.id))}
                   onRemove={() => setRemoving(host)}
+                  here={remote?.hereIds ?? NO_IDS}
+                  onOpen={remote ? (id) => remote.onOpen(host.id, id) : undefined}
                 />
               ) : (
                 <DaemonReason

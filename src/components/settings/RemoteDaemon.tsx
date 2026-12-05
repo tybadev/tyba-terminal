@@ -4,6 +4,7 @@ import {
   ArrowsLeftRight,
   CaretDown,
   CaretRight,
+  Plus,
   Trash,
   UploadSimple,
   Warning,
@@ -13,7 +14,14 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { PLATE, PLATE_ACRYLIC, PLATE_LINE } from "@/components/plate";
 import type { RemoteHostDaemon } from "../../lib/ipc";
-import { checkedAt, daemonRow, liveCounts, removableSessions, socketDirLabel } from "../../lib/remoteDaemon";
+import {
+  checkedAt,
+  daemonRow,
+  liveCounts,
+  remoteSessionRows,
+  removableSessions,
+  socketDirLabel,
+} from "../../lib/remoteDaemon";
 import { SettingButton, SettingStatus } from "./rows";
 
 /** O `code.c` do quadro: mono, fundo leve. */
@@ -129,12 +137,19 @@ export function DaemonDetail({
   busy,
   onCheck,
   onRemove,
+  here,
+  onOpen,
 }: {
   daemon: RemoteHostDaemon;
   user: string | null;
   busy: boolean;
   onCheck: () => void;
   onRemove: () => void;
+  /** Ids das sessões deste app: a que já está numa aba diz "na aba". */
+  here: ReadonlySet<string>;
+  /** R2: "Abrir" por linha e "Nova sessão no daemon" (`id` nulo). Sem ela,
+   * a tabela é só leitura. */
+  onOpen?: (id: string | null) => void;
 }) {
   const { t } = useTranslation();
   const checked = daemon.checked;
@@ -158,8 +173,12 @@ export function DaemonDetail({
       t(d.link === "bridged" ? "remoteDaemonLinkBridged" : "remoteDaemonLinkForwarded"),
       false,
     ]);
+  // Instalado só fica com a pasta de hooks conferida (R2 bloco 7): sem ela o
+  // estado é a falha, com "Remover do servidor".
+  kv.push([t("remoteDaemonKvGuard"), t("remoteDaemonGuardChecked"), false]);
   kv.push([t("remoteDaemonKvConsent"), consent, false]);
   const sessions = d.sessions;
+  const rows = remoteSessionRows(sessions, here);
   return (
     <div className="my-0.5 grid gap-3">
       <dl className="m-0 grid grid-cols-[120px_minmax(0,1fr)] gap-x-3.5 gap-y-[5px] text-[12.5px] leading-[18px]">
@@ -201,51 +220,70 @@ export function DaemonDetail({
               {t("remoteDaemonSessionsMeta", { count: sessions.length })}
             </span>
           </div>
-          {sessions.length > 0 && (
+          {rows.length > 0 && (
             <table className="w-full border-collapse text-[12.5px]">
               <thead>
-                <tr className="text-left text-[11.5px] text-tyba-text-faint">
-                  <th className="w-[150px] border-b border-[var(--tyba-line)] pb-1.5 font-medium">
-                    {t("remoteDaemonColSession")}
+                <tr className="text-left text-[11.5px] text-tyba-text-faint [&>th]:pr-3 [&>th:last-child]:pr-0">
+                  <th className="w-[130px] border-b border-[var(--tyba-line)] pb-1.5 font-medium">
+                    {t("remoteDaemonColName")}
                   </th>
                   <th className="w-[110px] border-b border-[var(--tyba-line)] pb-1.5 font-medium">
+                    {t("remoteDaemonColSession")}
+                  </th>
+                  <th className="w-[90px] border-b border-[var(--tyba-line)] pb-1.5 font-medium">
                     {t("remoteDaemonColSize")}
                   </th>
-                  <th className="w-[170px] border-b border-[var(--tyba-line)] pb-1.5 font-medium">
+                  <th className="w-[150px] border-b border-[var(--tyba-line)] pb-1.5 font-medium">
                     {t("remoteDaemonColState")}
                   </th>
                   <th className="border-b border-[var(--tyba-line)] pb-1.5 font-medium">
-                    {t("remoteDaemonColAttached")}
+                    {t("remoteDaemonColWhere")}
                   </th>
+                  <th className="w-[80px] border-b border-[var(--tyba-line)] pb-1.5" />
                 </tr>
               </thead>
               <tbody className="[&>tr:last-child>td]:border-b-0">
-                {sessions.map((s) => (
-                  <tr key={s.id} className="[&>td]:border-b [&>td]:border-[var(--tyba-border-soft)] [&>td]:py-[7px] [&>td]:whitespace-nowrap [&>td]:text-tyba-text-muted">
-                    <td className="font-mono text-tyba-text!">{s.id.slice(0, 8)}</td>
-                    <td className="font-mono">
-                      {s.cols}×{s.rows}
-                    </td>
+                {rows.map((r) => (
+                  <tr key={r.id} className="[&>td]:border-b [&>td]:border-[var(--tyba-border-soft)] [&>td]:py-[7px] [&>td]:whitespace-nowrap [&>td]:text-tyba-text-muted [&>td]:pr-3 [&>td:last-child]:pr-0">
+                    <td className="max-w-[130px] truncate text-tyba-text!">{r.label ?? "—"}</td>
+                    <td className="font-mono">{r.shortId}</td>
+                    <td className="font-mono">{r.size}</td>
                     <td>
-                      {s.alive ? (
+                      {r.alive ? (
                         <SettingStatus tone="green">{t("remoteDaemonAlive")}</SettingStatus>
                       ) : (
                         <SettingStatus tone="faint" hollow>
-                          {s.exit_code === null
+                          {r.exitCode === null
                             ? t("remoteDaemonExitedNoCode")
-                            : t("remoteDaemonExited", { code: s.exit_code })}
+                            : t("remoteDaemonExited", { code: r.exitCode })}
                         </SettingStatus>
                       )}
                     </td>
                     <td>
-                      {s.attached ? (
-                        <>
-                          <span className="text-tyba-blue">{t("remoteDaemonAttachedYes")}</span>{" "}
-                          <span className="text-tyba-text-faint">{t("remoteDaemonAttachedOther")}</span>
-                        </>
+                      {r.where === "here" ? (
+                        <span className="text-tyba-cyan">{t("remoteDaemonWhereHere")}</span>
+                      ) : r.where === "elsewhere" ? (
+                        <span className="text-tyba-blue">{t("remoteDaemonWhereElsewhere")}</span>
+                      ) : r.where === "orbit" ? (
+                        <span className="text-tyba-text-faint">{t("remoteSessionOrbit")}</span>
                       ) : (
-                        <span className="text-tyba-text-faint">{t("remoteDaemonAttachedNo")}</span>
+                        <span className="text-tyba-text-faint">—</span>
                       )}
+                    </td>
+                    <td className="text-right">
+                      {r.where === "here" ? (
+                        <span className="text-[12px] text-tyba-text-faint">{t("remoteDaemonInTab")}</span>
+                      ) : r.canOpen && onOpen ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className={SM}
+                          onClick={() => onOpen(r.id)}
+                          disabled={busy}
+                        >
+                          {t("remoteDaemonOpen")}
+                        </Button>
+                      ) : null}
                     </td>
                   </tr>
                 ))}
@@ -255,6 +293,12 @@ export function DaemonDetail({
         </>
       )}
       <div className="flex items-center gap-2">
+        {onOpen && (
+          <Button type="button" variant="outline" className={SM} onClick={() => onOpen(null)} disabled={busy}>
+            <Plus size={14} />
+            {t("remoteDaemonNewSession")}
+          </Button>
+        )}
         <Button type="button" variant="outline" className={SM} onClick={onCheck} disabled={busy}>
           <ArrowClockwise size={14} />
           {t("remoteDaemonRecheck")}
