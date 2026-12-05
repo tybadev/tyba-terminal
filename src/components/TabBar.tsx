@@ -99,7 +99,7 @@ function tabCwd(tab: Tab, cwds: Record<string, SessionCwd>): string | null {
   return null;
 }
 
-function tabLabel(
+export function tabLabel(
   tab: Tab,
   sessions: Map<SessionId, Session>,
   cwds: Record<string, SessionCwd>,

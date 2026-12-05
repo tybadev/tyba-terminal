@@ -98,8 +98,9 @@ struct Pty {
     /// O metadado do app (D5): só em memória, só de volta pelo `list`.
     meta: Option<Opaque>,
     sweep: Sweep,
-    /// O nome da aba no app que criou (decisão 13 do R2), já conferido.
-    label: Option<String>,
+    /// O nome da aba no app (decisão 13 do R2), já conferido; o `Label`
+    /// troca.
+    label: Mutex<Option<String>>,
     /// A sessão POSIX que o líder abriu, quando o `sweep` pede varredura.
     /// Enquanto o líder não é colhido (`ChildSlot::reaped`), o número dele —
     /// que é o SID — não volta para processo nenhum. Por isso, com `sid`, a
@@ -246,7 +247,7 @@ impl Host {
             }),
             meta,
             sweep,
-            label,
+            label: Mutex::new(label),
             sid,
         });
         {
@@ -294,6 +295,13 @@ impl Host {
             TrySendError::Full(_) => format!("pty {id} não está lendo a entrada"),
             TrySendError::Disconnected(_) => format!("pty {id} fechou a entrada"),
         })
+    }
+
+    /// Troca o nome da aba (v7). Fora do formato, apaga: o nome velho já não
+    /// é o da aba.
+    pub fn set_label(&self, id: Uuid, label: Option<String>) -> Result<(), String> {
+        *self.get(id)?.label.lock() = crate::protocol::clean_label(label);
+        Ok(())
     }
 
     pub fn resize(&self, id: Uuid, cols: u16, rows: u16) -> Result<(), String> {
@@ -344,7 +352,7 @@ impl Host {
                     meta: pty.meta.clone(),
                     sweep: pty.sweep,
                     attached: !output.subscribers.is_empty(),
-                    label: pty.label.clone(),
+                    label: pty.label.lock().clone(),
                 }
             })
             .collect();

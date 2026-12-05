@@ -1441,6 +1441,48 @@ fn the_tab_label_comes_back_in_the_list_and_a_bad_one_is_dropped() {
     }
 }
 
+/// v7: o `Label` troca o nome guardado e apaga com `None`; o daemon confere
+/// o que recebe direto no fio (bidi, largura zero) como no spawn.
+#[test]
+fn the_label_request_renames_and_the_daemon_checks_it() {
+    let dir = Dir::new();
+    let _server = start(&dir);
+    let app = DaemonClient::connect(&dir.socket()).unwrap();
+    let id = Uuid::new_v4();
+    let _pair = app
+        .spawn(id, &sh("sleep 30"), SIZE, Sweep::Never, Some("zsh".into()))
+        .unwrap();
+    let label = || {
+        app.list()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .label
+    };
+    app.set_label(id, Some("tyba-terminal".into())).unwrap();
+    assert_eq!(label().as_deref(), Some("tyba-terminal"));
+    let mut raw = Client::connect(&dir.socket());
+    for bad in ["api\u{202E}tibrO od", "\u{200B}", "a\u{2028}b"] {
+        let seq = raw.seq();
+        raw.send(
+            Request::Label {
+                seq,
+                id,
+                label: Some(bad.into()),
+            },
+            vec![],
+        );
+        assert!(matches!(raw.next(), Reply::Ok { .. }));
+        assert_eq!(label(), None, "{bad:?}");
+    }
+    app.set_label(id, Some("x".into())).unwrap();
+    app.set_label(id, None).unwrap();
+    assert_eq!(label(), None);
+    assert!(app.set_label(Uuid::new_v4(), Some("y".into())).is_err());
+    app.kill(id).unwrap();
+}
+
 /// Sem `label`, o fio não muda (campo omitido) e o cabeçalho sem ele lê
 /// `None`: app e daemon da mesma v6 de antes seguem se entendendo.
 #[test]

@@ -386,6 +386,7 @@ import {
   onPreviousVersionChanged,
   reopenShellTab,
 } from "./lib/ipc";
+import { useDaemonLabels } from "./lib/daemonLabels";
 import { bootFailureTitleKey } from "./lib/bootFailure";
 import { hiddenApprovalIds as computeHiddenApprovalIds } from "./lib/notifications";
 import {
@@ -2722,6 +2723,8 @@ export default function App() {
   const [sessionCwds, setSessionCwds] = useState<Record<string, SessionCwd>>(
     {},
   );
+  // v7, decisão 13 do R2: o daemon lista cada sessão pelo nome da aba.
+  useDaemonLabels(layout.workspaces, sessions, sessionCwds);
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];

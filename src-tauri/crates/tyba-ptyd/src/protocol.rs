@@ -22,6 +22,9 @@ use uuid::Uuid;
 /// segunda instância (TYBA Dev de uso e build de teste da mesma versão do
 /// app, no mesmo daemon) religaria ou mataria o PTY que a primeira está
 /// usando.
+/// v7 (R2, decisão 13): o `label` do `Spawn`/`PtyInfo` e o pedido `Label`,
+/// que o app manda quando o nome da aba muda — um daemon v6 não decodifica
+/// o pedido e derrubaria a conexão de controle com todas as abas dela.
 /// A versão está no nome do socket, junto com a do app
 /// (`daemon-v6-2.0.0.sock`; D6, e a do app no D7 (c)): versões diferentes
 /// têm daemons diferentes, e o app fala com o de outra versão só
@@ -30,7 +33,7 @@ use uuid::Uuid;
 /// `HelloOk`, `Ptys`, `Ok` e `Error` (com a recusa "protocolo do daemon é a
 /// versão N") **nunca mudam de forma incompatível**: campo novo só com
 /// `#[serde(default)]`.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// O env inteiro de um shell de login cabe com folga; um cabeçalho maior que
 /// isto é lixo ou ataque.
@@ -41,12 +44,38 @@ pub const MAX_BODY_BYTES: u32 = 4 * 1024 * 1024;
 pub const MAX_LABEL_BYTES: usize = 256;
 
 /// O `label` que dá para guardar e mostrar: não vazio, até
-/// [`MAX_LABEL_BYTES`] e sem caractere de controle (vai a uma lista na tela de
-/// outro app). Fora disso, nenhum — o nome é enfeite, nunca motivo de recusa.
+/// [`MAX_LABEL_BYTES`], sem caractere de controle e sem os que mudam a ordem
+/// ou somem na tela (bidi, largura zero, separador de linha, preenchedor em
+/// branco) — vai a uma lista na tela de outro app, e um nome que se desenha
+/// diferente do que é engana quem escolhe a sessão. Fora disso, nenhum: o
+/// nome é enfeite, nunca motivo de recusa. Vale nos dois lados: o daemon
+/// confere o que recebe e o app, o que lê de um daemon de outra máquina.
 pub fn clean_label(label: Option<String>) -> Option<String> {
     label.filter(|l| {
-        !l.trim().is_empty() && l.len() <= MAX_LABEL_BYTES && !l.chars().any(char::is_control)
+        !l.trim().is_empty()
+            && l.len() <= MAX_LABEL_BYTES
+            && !l.chars().any(|c| c.is_control() || invisible(c))
     })
+}
+
+/// Formatação e branco que não se vê (Unicode Cf, Zl, Zp e os preenchedores).
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
 }
 
 /// Pedido do app. `seq` volta na resposta; eventos (`Output`, `Exit`) não têm.
@@ -74,6 +103,14 @@ pub enum Request {
         /// O nome da aba no app que criou (decisão 13 do R2): sem subir a
         /// versão, como todo campo novo. Fora do formato, o daemon descarta.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    /// O nome da aba mudou (v7): troca o `label` guardado. `None` (ou fora
+    /// do formato) apaga.
+    Label {
+        seq: u64,
+        id: Uuid,
+        #[serde(default)]
         label: Option<String>,
     },
     /// Os bytes vão no corpo.

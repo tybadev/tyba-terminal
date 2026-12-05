@@ -376,6 +376,7 @@ fn resize_recusado_la_e_pedido_de_novo() {
                 }
             }),
             line_echo: Box::new(|| None),
+            label: Box::new(|_| Ok(())),
             keep: Box::new(()),
         },
         Arc::new(parking_lot::Mutex::new(Box::new(std::io::sink()))),

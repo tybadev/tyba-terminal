@@ -1014,7 +1014,9 @@ impl SessionManager {
         }
         // Decisão 13 do R2: no daemon, a sessão leva o nome da aba, para a
         // lista de um TYBA de outro computador.
-        pty_pool.set_label(id, title.clone());
+        // Redigido como o título que vai ao banco (princípio 10): o daemon o
+        // mostra a quem lista, inclusive um TYBA de outro computador.
+        pty_pool.set_label(id, redact::redact(&title).into_owned());
 
         // O tipo vai junto porque o palpite de tela depende dele: sessão de
         // agente do TYBA não recebe nenhum, e a sessão só entra no mapa DEPOIS

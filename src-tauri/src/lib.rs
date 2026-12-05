@@ -2535,6 +2535,24 @@ async fn remote_daemon_blocking<T: Send + 'static>(
         })?
 }
 
+/// O nome que a aba mostra mudou (pasta, renomear): o daemon que segura a
+/// sessão passa a listá-la com ele (v7, decisão 13 do R2). Redigido antes de
+/// sair do core (princípio 10). Fora da main thread: o daemon local responde
+/// por socket, e o de um host só enfileira.
+#[tauri::command]
+async fn session_set_label(
+    app: AppHandle,
+    id: SessionId,
+    label: String,
+) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let label = session::redact::redact(&label).into_owned();
+        app.state::<AppState>().pty_pool.relabel(id, Some(label));
+    })
+    .await
+    .map_err(|e| crate::error::AppError::new("session.label_failed").with("detail", e.to_string()))
+}
+
 /// Configurações › Hosts SSH: o daemon de cada Host como a última
 /// conferência viu, sem conectar a nada (escolha 4 do quadro RemotoR1).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -12847,6 +12865,7 @@ pub fn run() {
             session_handoff_open,
             detected_agent,
             create_session,
+            session_set_label,
             broadcast_write,
             broadcast_submit,
             connect_host,

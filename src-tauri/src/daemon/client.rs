@@ -1138,6 +1138,23 @@ impl DaemonClient {
         .map_err(|e| e.to_string())
     }
 
+    /// O nome da aba mudou (v7, decisão 13 do R2): o daemon troca o
+    /// `label`. Quem chama já redigiu; aqui só o formato.
+    pub(crate) fn set_label(&self, id: Uuid, label: Option<String>) -> Result<(), String> {
+        self.request(
+            |seq| Request::Label {
+                seq,
+                id,
+                label: crate::daemon::protocol::clean_label(label),
+            },
+            Vec::new(),
+            self.connector.deadlines().reply,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
     /// `ECHO` do termios do PTY `id`, perguntado ao daemon.
     pub(crate) fn line_echo(&self, id: Uuid) -> Option<bool> {
         self.query(id)?.1
@@ -1216,6 +1233,11 @@ impl DaemonMaster {
     /// [`crate::pty::PtyPool::line_echo`]).
     pub fn line_echo(&self) -> Option<bool> {
         self.client.line_echo(self.id)
+    }
+
+    /// O nome da aba mudou (v7).
+    pub fn set_label(&self, label: Option<String>) -> Result<(), String> {
+        self.client.set_label(self.id, label)
     }
 }
 

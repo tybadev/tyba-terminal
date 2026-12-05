@@ -1449,6 +1449,10 @@ export type RemoteHelloList =
 export const remoteDaemonHelloList = (hostId: string) =>
   invoke<RemoteHelloList>("remote_daemon_hello_list", { hostId });
 
+/** O nome que a aba mostra, para a lista do daemon (v7, decisão 13 do R2). */
+export const sessionSetLabel = (id: SessionId, label: string) =>
+  invoke<void>("session_set_label", { id, label });
+
 /** R2: uma sessão nova no daemon do TYBA do host (fora da main thread). */
 export const remoteSessionCreate = (hostId: string, cols: number, rows: number) =>
   invoke<Session>("remote_session_create", { hostId, cols, rows });

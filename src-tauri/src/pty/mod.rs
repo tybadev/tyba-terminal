@@ -291,6 +291,8 @@ pub struct HostOps {
     pub resize: Box<dyn Fn(u16, u16) -> Result<(), String> + Send + Sync>,
     /// O `ECHO` do termios do PTY de lá (`Query`).
     pub line_echo: Box<dyn Fn() -> Option<bool> + Send + Sync>,
+    /// O nome da aba, para a lista de outro TYBA (v7, decisão 13).
+    pub label: Box<dyn Fn(Option<String>) -> Result<(), String> + Send + Sync>,
     /// O que mantém a conexão com o host de pé enquanto a aba vive (o
     /// `Arc<Link>`): largado quando a fila da aba acaba.
     pub keep: Box<dyn std::any::Any + Send + Sync>,
@@ -302,6 +304,7 @@ enum HostOp {
     Resize(u16, u16),
     #[cfg_attr(not(unix), allow(dead_code))]
     Echo,
+    Label(Option<String>),
     Kill,
 }
 
@@ -373,6 +376,9 @@ impl OnHost {
                         HostOp::Echo => {
                             asked_w.store(false, std::sync::atomic::Ordering::SeqCst);
                             *echo_w.lock() = (ops.line_echo)();
+                        }
+                        HostOp::Label(label) => {
+                            let _ = (ops.label)(label);
                         }
                         HostOp::Kill => {
                             let _ = killer.kill();
@@ -1823,10 +1829,11 @@ impl PtyPool {
                 crate::daemon::protocol::Sweep::Never,
             )
             .map_err(|e| PtyError::Spawn(format!("daemon do host: {e}")))?;
-        let (resizer, asker) = (Arc::clone(client), Arc::clone(client));
+        let (resizer, asker, namer) = (Arc::clone(client), Arc::clone(client), Arc::clone(client));
         let on_host = HostOps {
             resize: Box::new(move |cols, rows| resizer.resize_pty(session_id, cols, rows)),
             line_echo: Box::new(move || asker.line_echo(session_id)),
+            label: Box::new(move |label| namer.set_label(session_id, label)),
             keep,
         };
         let spawned = self.spawn_inner(
@@ -2009,11 +2016,6 @@ impl PtyPool {
         crate::history::LIVE.open(&id.to_string());
     }
 
-    /// O próximo spawn de `id` (já efêmero) varre a sessão POSIX também
-    /// quando o próprio líder sai, não só no kill: é o nó Terminal do Orbit,
-    /// cujo `exit` deixaria o job de fundo órfão com a porta presa. Os outros
-    /// nós (Processo, Agente) não: um `nohup bun run dev &` que sobrevive à
-    /// saída do script é o comportamento esperado ali. Consumido pelo spawn.
     /// O nome da aba que o próximo spawn de `id` grava no daemon (decisão 13
     /// do R2): a lista de outro TYBA mostra a sessão por ele. Consumido pelo
     /// spawn, com ou sem daemon.
@@ -2021,6 +2023,11 @@ impl PtyPool {
         self.labels.lock().insert(id, label);
     }
 
+    /// O próximo spawn de `id` (já efêmero) varre a sessão POSIX também
+    /// quando o próprio líder sai, não só no kill: é o nó Terminal do Orbit,
+    /// cujo `exit` deixaria o job de fundo órfão com a porta presa. Os outros
+    /// nós (Processo, Agente) não: um `nohup bun run dev &` que sobrevive à
+    /// saída do script é o comportamento esperado ali. Consumido pelo spawn.
     pub fn set_sweep_on_exit(&self, id: PtyId) {
         self.sweep_on_exit.lock().insert(id);
     }
@@ -3072,6 +3079,33 @@ impl PtyPool {
     #[cfg(not(unix))]
     pub fn line_echo(&self, _id: PtyId) -> Option<bool> {
         None
+    }
+
+    /// O nome da aba mudou (v7, decisão 13 do R2): o daemon que segura a
+    /// sessão troca o `label` que a lista de outro TYBA mostra. A aba de host
+    /// manda pela fila (nunca rede sob o lock nem na main thread); a do
+    /// daemon local, direto. Sessão fora de daemon: nada a fazer. Quem chama
+    /// já redigiu.
+    pub fn relabel(&self, id: PtyId, label: Option<String>) {
+        let ptys = self.ptys.lock();
+        let Some(handle) = ptys.get(&id) else {
+            return;
+        };
+        if let Some(host) = &handle.on_host {
+            host.send(HostOp::Label(label));
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let master: &dyn MasterPty = &*handle.master;
+            if let Some(local) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() {
+                if let Err(e) = local.set_label(label) {
+                    eprintln!("sessão {id}: nome não gravado no daemon ({e})");
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = label;
     }
 
     /// O shell da sessão está no prompt: a integração (OSC 133) diz que o
@@ -5802,7 +5836,7 @@ mod daemon_pool_tests {
     }
 
     /// Decisão 13 do R2: o nome posto com `set_label` vai no spawn ao daemon
-    /// e é consumido por ele — o spawn seguinte do mesmo id não o repete.
+    /// e é consumido por ele (o mapa esvazia); o `relabel` troca depois.
     #[test]
     fn the_label_goes_with_the_spawn_to_the_daemon_once() {
         let daemon = daemon();
@@ -5835,6 +5869,9 @@ mod daemon_pool_tests {
         assert_eq!(label(id).as_deref(), Some("api · dev"));
         assert_eq!(label(other), None);
         assert!(pool.labels.lock().is_empty(), "consumido pelo spawn");
+        // v7: o nome da aba mudou (pasta, renomear) e o daemon acompanha.
+        pool.relabel(other, Some("tyba-terminal".into()));
+        assert_eq!(label(other).as_deref(), Some("tyba-terminal"));
         for id in [id, other] {
             daemon.client.kill(id).expect("mata");
         }
