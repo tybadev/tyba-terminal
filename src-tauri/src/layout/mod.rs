@@ -846,9 +846,38 @@ fn drop_stale_diff_views(inner: &mut Inner) {
     }
 }
 
+/// O lock do layout com um contador de gerações: toda escrita sobe a
+/// geração DENTRO do lock, então quem lê `(geração, estado)` sob o lock de
+/// leitura recebe um par coerente — geração maior é estado mais novo. É o que
+/// deixa o `tyba events` descartar um layout lido antes de outro mais novo.
+struct Versioned {
+    lock: RwLock<Inner>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl Versioned {
+    fn new(inner: Inner) -> Self {
+        Self {
+            lock: RwLock::new(inner),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, Inner> {
+        self.lock.read()
+    }
+
+    fn write(&self) -> parking_lot::RwLockWriteGuard<'_, Inner> {
+        let guard = self.lock.write();
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        guard
+    }
+}
+
 pub struct LayoutManager {
     store: Arc<Store>,
-    inner: RwLock<Inner>,
+    inner: Versioned,
 }
 
 pub type SharedLayout = Arc<LayoutManager>;
@@ -857,7 +886,7 @@ impl LayoutManager {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             store,
-            inner: RwLock::new(Inner {
+            inner: Versioned::new(Inner {
                 workspaces: Vec::new(),
                 active: None,
                 focus_history: Vec::new(),
@@ -961,11 +990,23 @@ impl LayoutManager {
     }
 
     pub fn state(&self) -> LayoutState {
+        self.versioned_state().1
+    }
+
+    /// O estado e a geração dele ([`Versioned`]), lidos juntos.
+    pub fn versioned_state(&self) -> (u64, LayoutState) {
         let inner = self.inner.read();
-        LayoutState {
-            workspaces: inner.workspaces.clone(),
-            active_workspace: inner.active,
-        }
+        let generation = self
+            .inner
+            .generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        (
+            generation,
+            LayoutState {
+                workspaces: inner.workspaces.clone(),
+                active_workspace: inner.active,
+            },
+        )
     }
 
     pub fn create_workspace(

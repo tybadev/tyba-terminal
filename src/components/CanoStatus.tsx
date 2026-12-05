@@ -30,6 +30,9 @@ interface Props {
   knownHostsCommand: string | null;
   onRetry?: () => void;
   onEditHost?: () => void;
+  /** Sessão no daemon deste Host (R2, quadro 2): os textos dizem o Host, e
+   * o "Reconectar" vale também enquanto a volta espera. */
+  host?: string | null;
 }
 
 const paneBox = (rect: CanoRect) => ({
@@ -71,6 +74,7 @@ export function CanoStatus({
   knownHostsCommand,
   onRetry,
   onEditHost,
+  host = null,
 }: Props) {
   // Ajuste de estado durante o render: a fase anterior decide se um
   // `connecting` é tentativa dentro de uma queda.
@@ -82,6 +86,13 @@ export function CanoStatus({
   }
 
   const display = canoDisplay(connection, failure, inDrop);
+  // Na aba do daemon, "conectando a <host>…" e "desconectada" (quadro 2a/2d).
+  const label = (key: string) =>
+    host && key === "sshConnecting"
+      ? i18n.t("remoteConnecting", { host })
+      : host && key === "sshDropped"
+        ? i18n.t("remoteDropped")
+        : i18n.t(key);
 
   if (display.kind === "none" || !visible || !paneRect) return null;
   const rect = paneRect;
@@ -101,7 +112,7 @@ export function CanoStatus({
             weight="bold"
           />
           <span className="font-mono text-[11px] text-tyba-text-faint">
-            {i18n.t(display.labelKey)}
+            {label(display.labelKey)}
           </span>
         </div>
       </div>
@@ -122,17 +133,18 @@ export function CanoStatus({
           />
         )}
         <span className="font-mono text-[11px] text-tyba-text-faint">
-          {i18n.t(display.labelKey)}
+          {label(display.labelKey)}
         </span>
         <span className="font-mono text-[10px] text-tyba-text-faint/70">
-          {i18n.t("sshSessionAlive")}
+          {host ? i18n.t("remoteSessionAliveOn", { host }) : i18n.t("sshSessionAlive")}
         </span>
-        {display.retry && onRetry && (
+        {(display.retry || host) && onRetry && (
           <button
             type="button"
             onClick={onRetry}
-            className="mt-1 rounded-[6px] border border-tyba-border px-2 py-1 font-mono text-[10px] text-tyba-text hover:bg-tyba-raised"
+            className="mt-1 flex items-center gap-1 rounded-[6px] border border-tyba-border px-2 py-1 font-mono text-[10px] text-tyba-text hover:bg-tyba-raised"
           >
+            {host && <ArrowClockwise size={11} />}
             {i18n.t("sshReconnect")}
           </button>
         )}

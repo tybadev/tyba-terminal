@@ -456,6 +456,8 @@ interface Props {
   onEditorChange: (value: string) => void;
   reviewAgent: string;
   onReviewAgentChange: (value: string) => void;
+  /** R2: "Abrir" e "Nova sessão no daemon" no detalhe do Host. */
+  remote?: { hereIds: ReadonlySet<string>; onOpen: (hostId: string, id: string | null) => void };
 }
 
 type RichInputToggle = {
@@ -872,6 +874,7 @@ export function SettingsView({
   onEditorChange,
   reviewAgent,
   onReviewAgentChange,
+  remote,
 }: Props) {
   const { t, i18n } = useTranslation();
   // O SSH de antes mora em Integrações › Hosts SSH.
@@ -1439,7 +1442,7 @@ export function SettingsView({
                   />
                 </SettingLine>
               </SettingGroup>
-              <SshSection />
+              <SshSection remote={remote} />
               <SettingGroup title={t("settingsEditor")}>
                 <SettingLine label={t("cfgEditor")} hint={editorPath ?? t("cfgEditorHint")}>
                   <Select

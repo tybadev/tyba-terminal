@@ -1203,6 +1203,91 @@ mod tests {
         pool.kill(id).unwrap();
     }
 
+    /// R2 bloco 7 (2ª metade), ponta a ponta no host falso: numa sessão do
+    /// daemon de lá, aberta pela cadeia de produção (`ensure` → link →
+    /// `remote_spawn` com `with_remote_hooks` → PTY no daemon), `git push
+    /// origin HEAD:main` é recusado pelo `pre-push` da pasta conferida, sem
+    /// rodar o hook do usuário nem chegar ao remoto; o push para uma branch
+    /// passa pelo `pre-push` do usuário (encadeado) e chega.
+    #[test]
+    fn push_para_main_no_servidor_e_recusado_e_o_hook_do_usuario_encadeia() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "init.defaultBranch=work",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        // O repo do servidor: um `origin` nu e um clone com um commit.
+        let origin = home.join("origin.git");
+        let work = home.join("work");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        git(&origin, &["init", "-q", "--bare"]);
+        git(&work, &["init", "-q"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        git(
+            &work,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        // O `pre-push` do usuário: anota o que recebeu.
+        let marker = home.join("hook-do-usuario");
+        let user_hook = work.join(".git/hooks/pre-push");
+        std::fs::write(
+            &user_hook,
+            format!(
+                "#!/bin/sh\n{{ echo \"$1\"; cat; }} > '{}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        chmod(&user_hook, 0o755);
+
+        let (pool, id, _, _, _daemon, _host, _hooks) = open_on_daemon(&home, None);
+        let cd = format!("cd '{}'\n", work.display());
+        pool.write(id, cd.as_bytes()).unwrap();
+        pool.write(id, b"git push -q origin HEAD:main; echo \"[main:$?]\"\n")
+            .unwrap();
+        wait_screen(&pool, id, "[main:1]");
+        assert!(
+            !marker.exists(),
+            "o push recusado não chega ao hook do usuário"
+        );
+        assert!(
+            git(&origin, &["for-each-ref", "--format=%(refname)"]).is_empty(),
+            "nada chegou ao remoto"
+        );
+
+        pool.write(
+            id,
+            b"git push -q origin HEAD:feature; echo \"[feature:$?]\"\n",
+        )
+        .unwrap();
+        wait_screen(&pool, id, "[feature:0]");
+        let seen = std::fs::read_to_string(&marker).expect("o hook do usuário rodou");
+        assert!(seen.starts_with("origin\n"), "{seen:?}");
+        assert!(seen.contains(" refs/heads/feature "), "{seen:?}");
+        assert_eq!(
+            git(&origin, &["for-each-ref", "--format=%(refname)"]).trim(),
+            "refs/heads/feature"
+        );
+        pool.kill(id).unwrap();
+    }
+
     /// Gate do 3b-3: o `core.hooksPath` aponta para onde não há `pre-push`
     /// (link reusado depois de outro TYBA remover a pasta, ou `$HOME` do
     /// login diferente do conferido) → a sessão não abre lá, nem como shell.

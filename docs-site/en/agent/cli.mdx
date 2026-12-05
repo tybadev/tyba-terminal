@@ -47,7 +47,7 @@ agente   e5f6a7b8  claude · esperando você
 fechou   a1b2c3d4
 ```
 
-Keeps running until you press Ctrl-C or the app closes. It only writes when something changes, so sitting still is normal. The initial state comes from `tyba ls`. A change that comes and goes in under a quarter of a second may not show up.
+Keeps running until you press Ctrl-C or the app closes. It only writes when something changes, so sitting still is normal. The initial state comes from `tyba ls`, and the app reports each change the moment it happens: one that comes and goes shows up twice. With `--json`, each line carries `seq` (counts without gaps within the connection) and `revision` (goes up with every change in the app). If the CLI can't keep up, it rereads the state and carries on; lines from that reread have no `seq`.
 
 ## `tyba send`
 
@@ -57,6 +57,8 @@ entregue a e5f6a7b8-…
 ```
 
 Delivers the text to the pane's Claude Code or Codex and waits up to 10 seconds for the agent to start its turn. If it doesn't, it exits with code 1.
+
+`run` and `send` accept `--idempotency-key <key>`: repeating the same request with the same key within 10 minutes returns the first answer instead of typing again. Useful for an agent that retries after a timeout.
 
 ## `tyba focus`, `close` and `resize`
 

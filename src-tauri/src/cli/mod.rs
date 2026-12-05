@@ -10,6 +10,7 @@
 //! `TYBA_PANE` no env de todo pane.
 
 pub mod events;
+pub mod idempotency;
 pub mod target;
 pub mod waiters;
 
@@ -51,13 +52,13 @@ uso:
   tyba ls [--json]       sessões e panes do TYBA aberto, com o estado do agente
   tyba capture <pane> [--lines N] [--json]
                          o scrollback do pane, já redigido (sem segredos)
-  tyba run [--wait] [--split] [--cwd DIR] [--json] -- <comando>
+  tyba run [--wait] [--split] [--cwd DIR] [--idempotency-key K] [--json] -- <comando>
                          abre uma aba com um shell e digita o comando nela;
                          com --split, divide o seu pane (lado a lado) em vez
                          de abrir aba, e o foco fica com você; com --wait,
                          espera o fim e devolve a saída (redigida) e sai com
                          o código do comando
-  tyba send <pane> [--json] [--] <texto>
+  tyba send <pane> [--idempotency-key K] [--json] [--] <texto>
                          manda o texto ao agente (claude, codex) do pane, só
                          com ele parado esperando você; nunca a um shell nem
                          a um prompt de permissão
@@ -85,7 +86,16 @@ uso:
                          ou ~/.codex); nunca sobrescreve um SKILL.md que não
                          seja do tyba
   tyba events [--json]   o que muda no TYBA aberto (pane abriu/fechou, estado
-                         do agente), uma linha por mudança, até o app fechar
+                         do agente), uma linha por mudança, até o app fechar;
+                         o app empurra cada mudança na hora. Com --json, cada
+                         linha leva `seq` (sem buraco na conexão) e
+                         `revision` (sobe a cada mudança no app); se a CLI
+                         não acompanhar, ela relê o estado e segue, e as
+                         linhas da releitura vêm sem `seq`
+
+--idempotency-key K (run e send): repetir o mesmo pedido com a mesma chave
+devolve a resposta da primeira vez em vez de rodar de novo (até 10 min;
+chave de 1 a 128 caracteres de A-Z a-z 0-9 . _ : -).
 
 <pane>: id, rótulo, posição no `tyba ls` ou sufixo do id, nessa ordem.
 <comando>: uma linha de shell (`tyba run -- 'cargo test | tail'`). Passa
@@ -132,6 +142,11 @@ pub struct ControlRequest {
     /// `move`: o lado da âncora; `focus --<direção>`: a direção, ou `back`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
+    /// `run`/`send --idempotency-key`: repetir a chave com o mesmo pedido
+    /// devolve a resposta anterior em vez de rodar de novo
+    /// ([`idempotency`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -447,6 +462,41 @@ pub fn send_refusal(
     None
 }
 
+/// A resposta do `run --wait` cujo cliente parou de esperar depois de o
+/// comando já ter sido digitado. É ela que a idempotência guarda: quem repetir
+/// com a mesma chave fica sabendo do pane, e nunca roda de novo às cegas.
+pub fn abandoned_run(pane: &str) -> ControlResponse {
+    ControlResponse {
+        result: Some(serde_json::json!({ "pane": pane })),
+        ..ControlResponse::error(
+            EXIT_FAILURE,
+            format!(
+                "o comando já foi digitado no pane {pane} e segue rodando; quem pediu parou de esperar. Veja com `tyba capture {pane}`"
+            ),
+        )
+    }
+}
+
+/// Espera o agente começar o turno (`started`) até `deadline`. De propósito
+/// sem olhar se o cliente ainda está lá: o texto já foi enviado, e a resposta
+/// (que a idempotência guarda) tem de dizer se ele entrou, não que o cliente
+/// saiu.
+pub fn confirm_delivery(
+    started: impl Fn() -> bool,
+    deadline: std::time::Instant,
+    step: std::time::Duration,
+) -> bool {
+    loop {
+        if started() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(step);
+    }
+}
+
 /// O comando do `run`, conferido antes de qualquer pane nascer. Recusa:
 /// - linha vazia;
 /// - caractere de controle (quebra de linha, TAB, `ESC`, `^C`…): o texto é
@@ -705,6 +755,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
     let mut wait = false;
     let mut split = false;
     let mut direction: Option<String> = None;
+    let mut idempotency_key = None;
     let mut cwd = None;
     let mut command = None;
     let mut positional = Vec::new();
@@ -728,6 +779,17 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     return Err("`tyba focus` recebe uma direção só".into());
                 }
                 direction = Some(flag.trim_start_matches('-').into());
+                continue;
+            }
+            "--idempotency-key" if op == "run" || op == "send" => {
+                let key = rest.next().ok_or("--idempotency-key pede uma chave")?;
+                if !idempotency::valid_key(key) {
+                    return Err(format!(
+                        "a chave tem de ter 1 a {} caracteres de A-Z a-z 0-9 . _ : -",
+                        idempotency::MAX_KEY_LEN
+                    ));
+                }
+                idempotency_key = Some(key.clone());
                 continue;
             }
             "--cwd" if op == "run" => {
@@ -793,6 +855,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     command: Some(command),
                     cwd,
                     wait,
+                    idempotency_key,
                     ..request("run", None)
                 },
                 json,
@@ -818,6 +881,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             Ok(Invocation {
                 request: ControlRequest {
                     text: Some(text),
+                    idempotency_key,
                     ..request("send", Some(target.clone()))
                 },
                 json,
@@ -1059,9 +1123,38 @@ fn state_label(state: Option<&str>) -> &'static str {
     }
 }
 
+/// Teto de uma linha de resposta: um scrollback inteiro cabe com folga.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn exchange(socket: &Path, request: &ControlRequest) -> Result<ControlResponse, (i32, String)> {
     use std::io::{BufRead, BufReader, Read};
+
+    // `run --wait` espera o comando, que pode levar horas: sem teto. O resto
+    // é leitura de estado, e 10 s é muito.
+    let timeout = (!request.wait).then(|| std::time::Duration::from_secs(10));
+    let stream = open_request(socket, request, timeout)?;
+    let failure = |e: std::io::Error| (EXIT_FAILURE, format!("falha falando com o TYBA: {e}"));
+    let mut line = String::new();
+    BufReader::new((&stream).take(MAX_RESPONSE_BYTES))
+        .read_line(&mut line)
+        .map_err(failure)?;
+    if line.is_empty() {
+        return Err((EXIT_FAILURE, "o TYBA fechou a conexão sem responder".into()));
+    }
+    serde_json::from_str(line.trim_end())
+        .map_err(|e| (EXIT_FAILURE, format!("resposta inválida do TYBA: {e}")))
+}
+
+/// Conecta (com as mesmas recusas de sempre: pasta que não é privada, peer de
+/// outro usuário) e manda o pedido. Quem chama lê a resposta.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_request(
+    socket: &Path,
+    request: &ControlRequest,
+    timeout: Option<std::time::Duration>,
+) -> Result<std::os::unix::net::UnixStream, (i32, String)> {
     use std::os::unix::net::UnixStream;
 
     const NOT_RUNNING: &str = "o TYBA não está aberto (a CLI fala com o app aberto)";
@@ -1087,23 +1180,11 @@ fn exchange(socket: &Path, request: &ControlRequest) -> Result<ControlResponse, 
         ));
     }
     let failure = |e: std::io::Error| (EXIT_FAILURE, format!("falha falando com o TYBA: {e}"));
-    // `run --wait` espera o comando, que pode levar horas: sem teto. O resto
-    // é leitura de estado, e 10 s é muito.
-    let timeout = (!request.wait).then(|| std::time::Duration::from_secs(10));
     let _ = stream.set_read_timeout(timeout);
     let mut payload = serde_json::to_vec(request).map_err(|e| (EXIT_FAILURE, e.to_string()))?;
     payload.push(b'\n');
     (&stream).write_all(&payload).map_err(failure)?;
-    let mut line = String::new();
-    // Teto da resposta: um scrollback inteiro cabe com folga.
-    BufReader::new((&stream).take(64 * 1024 * 1024))
-        .read_line(&mut line)
-        .map_err(failure)?;
-    if line.is_empty() {
-        return Err((EXIT_FAILURE, "o TYBA fechou a conexão sem responder".into()));
-    }
-    serde_json::from_str(line.trim_end())
-        .map_err(|e| (EXIT_FAILURE, format!("resposta inválida do TYBA: {e}")))
+    Ok(stream)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
