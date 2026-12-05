@@ -27,7 +27,7 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 
-use super::{AgentEntry, Listing, PaneEntry, WorkspaceEntry, EXIT_FAILURE, EXIT_OK};
+use super::{AgentEntry, Listing, PaneEntry, WorkspaceEntry, EXIT_FAILURE};
 use crate::layout::LayoutState;
 use crate::session::{Session, SessionId};
 
@@ -37,6 +37,9 @@ pub const BACKLOG_BYTES: usize = 1024 * 1024;
 /// Quantos `tyba events` ao mesmo tempo. Cada um prende uma das vagas do
 /// socket ([`super::server`]); sobram vagas para `ls`, `run` e companhia.
 pub const MAX_SUBSCRIBERS: usize = 8;
+/// Quantas sessões sem pane o hub lembra (a última cópia de cada), para o
+/// pane que nasce logo depois não sair com status velho.
+const MAX_UNPLACED: usize = 256;
 
 /// Uma linha do `tyba events --json`. Campos estáveis: só se acrescenta.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,23 +257,48 @@ fn layout_sessions(layout: &LayoutState) -> HashSet<SessionId> {
 struct Inner {
     revision: u64,
     layout: Option<LayoutState>,
-    /// As sessões com pane no layout: só essas o hub guarda.
+    /// A geração do layout guardado (`LayoutManager::versioned_state`): um
+    /// layout mais velho, lido antes de outro que já chegou, é descartado.
+    layout_generation: Option<u64>,
+    /// As sessões com pane no layout.
     panes: HashSet<SessionId>,
     /// A última versão de cada sessão na tela, como o `emit_status` mandou.
     sessions: HashMap<SessionId, Session>,
+    /// A última versão de sessão que ainda não tem pane, com a ordem de
+    /// chegada (para descartar a mais velha acima de [`MAX_UNPLACED`]).
+    unplaced: HashMap<SessionId, (u64, Session)>,
+    unplaced_seq: u64,
     listing: Listing,
     subscribers: Vec<Arc<Subscriber>>,
 }
 
 impl Inner {
-    /// Novo layout. Sessão que o hub já tem NÃO é trocada pela lista que veio
-    /// junto: a lista foi lida antes do lock, e um `emit_status` mais novo
-    /// pode ter chegado no meio. Só entra quem faltava.
-    fn set_layout(&mut self, layout: &LayoutState, sessions: Vec<Session>) {
+    /// Novo layout, se não for mais velho que o guardado. Sessão que o hub já
+    /// tem NÃO é trocada pela lista que veio junto (lida antes do lock; um
+    /// `emit_status` mais novo pode ter chegado no meio). Quem faltava entra
+    /// pela última cópia do `emit_status`, se houver, senão pela lista.
+    fn set_layout(&mut self, generation: u64, layout: &LayoutState, sessions: Vec<Session>) {
+        if self
+            .layout_generation
+            .is_some_and(|known| generation < known)
+        {
+            return;
+        }
+        self.layout_generation = Some(generation);
         self.panes = layout_sessions(layout);
-        for s in sessions {
-            if self.panes.contains(&s.id) {
-                self.sessions.entry(s.id).or_insert(s);
+        let mut listed: HashMap<SessionId, Session> =
+            sessions.into_iter().map(|s| (s.id, s)).collect();
+        for id in &self.panes {
+            if self.sessions.contains_key(id) {
+                continue;
+            }
+            let latest = self
+                .unplaced
+                .remove(id)
+                .map(|(_, s)| s)
+                .or_else(|| listed.remove(id));
+            if let Some(session) = latest {
+                self.sessions.insert(*id, session);
             }
         }
         let panes = &self.panes;
@@ -278,22 +306,43 @@ impl Inner {
         self.layout = Some(layout.clone());
     }
 
+    fn remember_unplaced(&mut self, session: &Session) {
+        self.unplaced_seq += 1;
+        self.unplaced
+            .insert(session.id, (self.unplaced_seq, session.clone()));
+        if self.unplaced.len() > MAX_UNPLACED {
+            if let Some(oldest) = self
+                .unplaced
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(id, _)| *id)
+            {
+                self.unplaced.remove(&oldest);
+            }
+        }
+    }
+
     /// Recalcula o `ls` e manda a diferença a quem assina. Sem ninguém
     /// assinando não faz nada: a próxima assinatura recalcula.
     fn refresh(&mut self) {
-        if self.subscribers.is_empty() {
-            return;
+        if !self.subscribers.is_empty() {
+            self.recompute();
         }
+    }
+
+    /// O `ls` mudou (até só um rótulo ou o workspace ativo): a `revision`
+    /// sobe. O que vira evento sai para quem assina, nessa revisão.
+    fn recompute(&mut self) {
         let Some(layout) = &self.layout else {
             return;
         };
         let sessions: Vec<Session> = self.sessions.values().cloned().collect();
         let listing = super::build_listing(layout, &sessions);
-        let events = diff(&self.listing, &listing);
-        self.listing = listing;
-        if events.is_empty() {
+        if listing == self.listing {
             return;
         }
+        let events = diff(&self.listing, &listing);
+        self.listing = listing;
         self.revision += 1;
         for event in &events {
             let Ok(payload) = serde_json::to_string(event) else {
@@ -337,8 +386,11 @@ impl Hub {
             inner: Mutex::new(Inner {
                 revision: 0,
                 layout: None,
+                layout_generation: None,
                 panes: HashSet::new(),
                 sessions: HashMap::new(),
+                unplaced: HashMap::new(),
+                unplaced_seq: 0,
                 listing: Listing {
                     workspaces: Vec::new(),
                 },
@@ -348,10 +400,16 @@ impl Hub {
         }
     }
 
-    /// O layout mudou. `sessions` só é lida quando falta sessão no hub, e
-    /// FORA do lock do hub: o `SessionManager` chama o `emit_status` com o
-    /// lock dele na mão, e ler a lista com o nosso na mão inverteria a ordem.
-    pub fn layout_changed(&self, layout: &LayoutState, sessions: impl FnOnce() -> Vec<Session>) {
+    /// O layout mudou; `generation` é a de `LayoutManager::versioned_state`.
+    /// `sessions` só é lida quando falta sessão no hub, e FORA do lock do
+    /// hub: o `SessionManager` chama o `emit_status` com o lock dele na mão,
+    /// e ler a lista com o nosso na mão inverteria a ordem.
+    pub fn layout_changed(
+        &self,
+        generation: u64,
+        layout: &LayoutState,
+        sessions: impl FnOnce() -> Vec<Session>,
+    ) {
         let missing = {
             let inner = self.inner.lock();
             layout_sessions(layout)
@@ -360,16 +418,17 @@ impl Hub {
         };
         let list = if missing { sessions() } else { Vec::new() };
         let mut inner = self.inner.lock();
-        inner.set_layout(layout, list);
+        inner.set_layout(generation, layout, list);
         inner.refresh();
     }
 
     /// Uma sessão mudou (status, agente observado, título): a cópia que o
-    /// `emit_status` manda para a tela. Sessão fora da tela é ignorada; ela
-    /// entra pelo layout quando ganhar um pane.
+    /// `emit_status` manda para a tela. Sessão ainda sem pane fica guardada
+    /// à parte e entra pelo layout quando ganhar um.
     pub fn session_changed(&self, session: &Session) {
         let mut inner = self.inner.lock();
         if !inner.panes.contains(&session.id) {
+            inner.remember_unplaced(session);
             return;
         }
         inner.sessions.insert(session.id, session.clone());
@@ -383,6 +442,7 @@ impl Hub {
     /// snapshot.
     pub fn subscribe(
         &self,
+        generation: u64,
         layout: &LayoutState,
         sessions: Vec<Session>,
     ) -> Result<(Arc<Subscriber>, u64, Snapshot), &'static str> {
@@ -390,22 +450,12 @@ impl Hub {
         if inner.subscribers.len() >= MAX_SUBSCRIBERS {
             return Err("muitos `tyba events` abertos; feche algum e tente de novo");
         }
-        inner.set_layout(layout, sessions);
-        if inner.subscribers.is_empty() {
-            // Sem assinante o `refresh` não roda: o `ls` guardado pode estar
-            // velho. Recalcula; a `revision` sobe se algo mudou.
-            if let Some(layout) = &inner.layout {
-                let sessions: Vec<Session> = inner.sessions.values().cloned().collect();
-                let listing = super::build_listing(layout, &sessions);
-                if listing != inner.listing {
-                    inner.revision += 1;
-                    inner.listing = listing;
-                }
-            }
-        } else {
-            // Quem já assina recebe o que o hub ainda não tinha visto.
-            inner.refresh();
-        }
+        // Layout mais velho que o do hub (um `emit_layout` chegou entre a
+        // leitura e o lock) é descartado aqui dentro.
+        inner.set_layout(generation, layout, sessions);
+        // Sem assinante o `refresh` não roda e o `ls` guardado pode estar
+        // velho; com assinante, quem já assina recebe o que faltava.
+        inner.recompute();
         let sub = Arc::new(Subscriber {
             queue: Mutex::new(Queue::default()),
             ready: Condvar::new(),
@@ -571,7 +621,7 @@ fn watch_once(
         Some(old) => {
             for event in diff(&old, &snapshot.listing) {
                 if write(out, &event, None, revision).is_err() {
-                    return Ended::Exit(EXIT_OK);
+                    return Ended::Exit(super::EXIT_OK);
                 }
             }
         }
@@ -607,7 +657,7 @@ fn watch_once(
         };
         apply(listing, &event);
         if write(out, &event, Some(frame.seq), frame.revision).is_err() {
-            return Ended::Exit(EXIT_OK);
+            return Ended::Exit(super::EXIT_OK);
         }
     }
 }

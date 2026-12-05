@@ -724,6 +724,152 @@ impl Write for Head {
     }
 }
 
+fn gen(mgr: &LayoutManager) -> u64 {
+    mgr.versioned_state().0
+}
+
+#[test]
+fn every_layout_write_raises_the_generation_read_with_the_state() {
+    let (mgr, sessions) = live_fixture();
+    let (before, state) = mgr.versioned_state();
+    assert_eq!(state.workspaces.len(), 2);
+    mgr.focus_session(sessions[0].id).unwrap();
+    assert!(gen(&mgr) > before);
+}
+
+#[test]
+fn subscribe_with_a_layout_read_before_a_newer_emit_does_not_regress() {
+    let (mgr, mut sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (a, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    // B lê o layout (L0)…
+    let (old_gen, old_layout) = mgr.versioned_state();
+    // …um pane abre e o emit_layout (L1) chega antes do lock de B.
+    let fresh = session(SessionKind::Shell, "novo");
+    sessions.push(fresh.clone());
+    mgr.open_session(fresh.id).unwrap();
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    let (frames, _) = drain(&a);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, "pane_opened");
+
+    let (_b, _, snapshot) = hub
+        .subscribe(old_gen, &old_layout, sessions.clone())
+        .unwrap();
+    let (frames, _) = drain(&a);
+    assert!(frames.is_empty(), "pane_closed falso: {frames:?}");
+    let id = fresh.id.to_string();
+    assert!(
+        snapshot
+            .listing
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.panes)
+            .any(|p| p.id == id),
+        "o snapshot perdeu o pane"
+    );
+    // E o hub segue ouvindo o pane novo.
+    let mut observed = fresh.clone();
+    observed.observed = Some(ObservedAgent {
+        agent: "codex".into(),
+        state: Some(ObservedState::Idle),
+        kind: None,
+    });
+    hub.session_changed(&observed);
+    let (frames, _) = drain(&a);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].kind, "agent");
+}
+
+#[test]
+fn a_status_emitted_between_the_list_and_the_lock_is_not_lost() {
+    let (mgr, mut sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    let mut agent = session(
+        SessionKind::Agent {
+            runner: AgentRunnerKind::ClaudeCode,
+        },
+        "a",
+    );
+    sessions.push(agent.clone()); // a lista diz "rodando"
+    mgr.open_session(agent.id).unwrap();
+    agent.status = idle();
+    hub.layout_changed(gen(&mgr), &mgr.state(), || {
+        // O emit_status de "parado" chega com a lista já lida.
+        let list = sessions.clone();
+        hub.session_changed(&agent);
+        list
+    });
+    let (frames, _) = drain(&sub);
+    let last: serde_json::Value = serde_json::from_str(&frames.last().unwrap().payload).unwrap();
+    // Seja no pane_opened, seja num quadro depois: o último diz "parado".
+    assert_eq!(last["agent"]["state"], "idle", "{frames:?}");
+}
+
+#[test]
+fn a_label_only_change_still_raises_the_revision() {
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (_sub, before, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    let mut renamed = sessions[0].clone();
+    renamed.title = "outro nome".into();
+    hub.session_changed(&renamed);
+    let (_other, after, snapshot) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    assert!(after > before, "o ls mudou e a revision ficou");
+    assert_eq!(snapshot.listing.workspaces[0].panes[0].label, "outro nome");
+}
+
+#[test]
+fn an_abandoned_run_is_replayed_with_its_pane_and_never_runs_again() {
+    let cache = idempotency::Cache::default();
+    let request = ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "run".into(),
+        command: Some("make".into()),
+        wait: true,
+        idempotency_key: Some("k".into()),
+        ..Default::default()
+    };
+    let runs = std::cell::Cell::new(0);
+    let first = cache.run(&request, || {
+        runs.set(runs.get() + 1);
+        abandoned_run("pane-7")
+    });
+    let again = cache.run(&request, || {
+        runs.set(runs.get() + 1);
+        ControlResponse::ok(serde_json::json!({}))
+    });
+    assert_eq!(runs.get(), 1, "não roda de novo");
+    assert_eq!(again, first);
+    assert!(again.error.as_deref().unwrap().contains("pane-7"));
+    assert_eq!(again.result.unwrap()["pane"], "pane-7");
+}
+
+#[test]
+fn send_confirmation_waits_for_the_agent_not_for_the_client() {
+    let start = std::time::Instant::now();
+    let step = std::time::Duration::from_millis(5);
+    // O agente começa depois de alguns giros: entregue, mesmo que o cliente
+    // já tenha ido embora (a função nem sabe do cliente).
+    let delivered = confirm_delivery(
+        || start.elapsed() >= std::time::Duration::from_millis(30),
+        start + std::time::Duration::from_secs(5),
+        step,
+    );
+    assert!(delivered);
+    let never = confirm_delivery(|| false, std::time::Instant::now(), step);
+    assert!(!never, "no prazo, sem turno, não entregue");
+}
+
 /// O layout vivo do fixture (dá para abrir pane depois) e as sessões.
 fn live_fixture() -> (LayoutManager, Vec<Session>) {
     let (_, sessions) = fixture();
@@ -753,7 +899,9 @@ fn drain(sub: &events::Subscriber) -> (Vec<events::Pending>, bool) {
 fn hub_snapshot_is_the_ls_and_a_change_that_comes_and_goes_shows_twice() {
     let (mgr, sessions) = live_fixture();
     let hub = events::Hub::default();
-    let (sub, revision, snapshot) = hub.subscribe(&mgr.state(), sessions.clone()).unwrap();
+    let (sub, revision, snapshot) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
     assert_eq!(snapshot.through_seq, 0);
     assert_eq!(snapshot.listing, build_listing(&mgr.state(), &sessions));
     assert_eq!(revision, 1, "o primeiro estado já é uma revisão");
@@ -787,7 +935,9 @@ fn hub_snapshot_is_the_ls_and_a_change_that_comes_and_goes_shows_twice() {
 fn hub_layout_change_opens_and_closes_panes_with_redacted_label() {
     let (mgr, mut sessions) = live_fixture();
     let hub = events::Hub::default();
-    let (sub, _, _) = hub.subscribe(&mgr.state(), sessions.clone()).unwrap();
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
 
     let secret = session(
         SessionKind::Shell,
@@ -797,7 +947,7 @@ fn hub_layout_change_opens_and_closes_panes_with_redacted_label() {
     hub.session_changed(&secret);
     sessions.push(secret.clone());
     mgr.open_session(secret.id).unwrap();
-    hub.layout_changed(&mgr.state(), || sessions.clone());
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
     let (frames, _) = drain(&sub);
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert_eq!(frames[0].kind, "pane_opened");
@@ -810,7 +960,7 @@ fn hub_layout_change_opens_and_closes_panes_with_redacted_label() {
 
     let pane = mgr.pane_of_session(secret.id).unwrap();
     mgr.close_pane(pane).unwrap();
-    hub.layout_changed(&mgr.state(), Vec::new);
+    hub.layout_changed(gen(&mgr), &mgr.state(), Vec::new);
     let (frames, _) = drain(&sub);
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert_eq!(frames[0].kind, "pane_closed");
@@ -820,11 +970,13 @@ fn hub_layout_change_opens_and_closes_panes_with_redacted_label() {
 fn hub_layout_never_overwrites_a_newer_session_with_the_list_read_before() {
     let (mgr, sessions) = live_fixture();
     let hub = events::Hub::default();
-    let (sub, _, _) = hub.subscribe(&mgr.state(), sessions.clone()).unwrap();
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
     hub.session_changed(&with_status(&sessions[1], idle()));
     let _ = drain(&sub);
     // A lista velha (claude esperando) chega depois do emit mais novo.
-    hub.layout_changed(&mgr.state(), || sessions.clone());
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
     let (frames, _) = drain(&sub);
     assert!(frames.is_empty(), "voltou ao estado velho: {frames:?}");
 }
@@ -833,7 +985,9 @@ fn hub_layout_never_overwrites_a_newer_session_with_the_list_read_before() {
 fn hub_backlog_overflow_drops_the_queue_and_flags_it() {
     let (mgr, sessions) = live_fixture();
     let hub = events::Hub::with_backlog(200);
-    let (sub, _, _) = hub.subscribe(&mgr.state(), sessions.clone()).unwrap();
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
     for i in 0..10 {
         let status = if i % 2 == 0 {
             idle()
@@ -855,11 +1009,19 @@ fn hub_caps_how_many_streams_are_open() {
     let (mgr, sessions) = live_fixture();
     let hub = events::Hub::default();
     let subs: Vec<_> = (0..events::MAX_SUBSCRIBERS)
-        .map(|_| hub.subscribe(&mgr.state(), sessions.clone()).unwrap().0)
+        .map(|_| {
+            hub.subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+                .unwrap()
+                .0
+        })
         .collect();
-    assert!(hub.subscribe(&mgr.state(), sessions.clone()).is_err());
+    assert!(hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .is_err());
     hub.unsubscribe(&subs[0]);
-    assert!(hub.subscribe(&mgr.state(), sessions.clone()).is_ok());
+    assert!(hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .is_ok());
 }
 
 #[test]
@@ -885,7 +1047,10 @@ fn serve_events(dir: &Path, hub: Arc<events::Hub>, shared: Shared) -> (ControlSe
         Arc::new(|_, _| ControlResponse::error(EXIT_FAILURE, "só events"));
     let feed = super::server::EventsFeed {
         hub,
-        state: Arc::new(move || shared.lock().unwrap().clone()),
+        state: Arc::new(move || {
+            let (layout, sessions) = shared.lock().unwrap().clone();
+            (0, layout, sessions)
+        }),
     };
     (
         ControlServer::bind_with_events(&socket, handler, Some(feed)).unwrap(),
@@ -940,7 +1105,7 @@ fn events_stream_has_gapless_seq_and_a_snapshot_that_says_where_it_stops() {
     );
     sessions.push(secret.clone());
     mgr.open_session(secret.id).unwrap();
-    hub.layout_changed(&mgr.state(), || sessions.clone());
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
     hub.session_changed(&sessions[1]);
 
     let frames = [next(), next(), next()];

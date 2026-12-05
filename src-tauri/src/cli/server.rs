@@ -31,7 +31,8 @@ pub type ControlHandler =
 #[derive(Clone)]
 pub struct EventsFeed {
     pub hub: Arc<super::events::Hub>,
-    pub state: Arc<dyn Fn() -> (LayoutState, Vec<Session>) + Send + Sync>,
+    /// `(geração do layout, layout, sessões)`, lidos agora.
+    pub state: Arc<dyn Fn() -> (u64, LayoutState, Vec<Session>) + Send + Sync>,
 }
 
 /// Quanto o core espera um cliente de `events` ler um quadro; parado mais
@@ -228,8 +229,8 @@ fn write_line(mut stream: &UnixStream, line: &str) -> std::io::Result<()> {
 /// estoura (avisa com `closed`/`backlog`) ou o app fecha (`closed`/
 /// `shutdown`). Sai sempre desassinando.
 fn stream_events(stream: UnixStream, feed: &EventsFeed, shutdown: &AtomicBool) {
-    let (layout, sessions) = (feed.state)();
-    let (sub, revision, snapshot) = match feed.hub.subscribe(&layout, sessions) {
+    let (generation, layout, sessions) = (feed.state)();
+    let (sub, revision, snapshot) = match feed.hub.subscribe(generation, &layout, sessions) {
         Ok(subscribed) => subscribed,
         Err(message) => {
             let response = ControlResponse::error(super::EXIT_FAILURE, message);

@@ -753,7 +753,7 @@ fn drive_disk_observer(
 }
 
 fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
-    let snapshot = state.layout.state();
+    let (generation, snapshot) = state.layout.versioned_state();
     // Toda mudança de layout passa aqui: seguidor de logs sem aba morre.
     state
         .docker_logs
@@ -761,7 +761,7 @@ fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
     // E o shell/logs da tela de Docker, se a tela fechou por qualquer caminho.
     release_docker_screen_sessions(state, &snapshot);
     // O `tyba events` fica sabendo junto com a tela.
-    cli::events::hub().layout_changed(&snapshot, || state.sessions.list());
+    cli::events::hub().layout_changed(generation, &snapshot, || state.sessions.list());
     let _ = app.emit(layout::EVENT_CHANGED, snapshot);
     let _ = state.repo_reconcile.send(());
 }
@@ -965,7 +965,7 @@ fn set_notification_deny_label(label: String) {
 fn cli_send(
     app: &AppHandle,
     request: &cli::ControlRequest,
-    connected: &dyn Fn() -> bool,
+    _connected: &dyn Fn() -> bool,
 ) -> cli::ControlResponse {
     use cli::{ControlResponse, EXIT_FAILURE};
 
@@ -1047,20 +1047,18 @@ fn cli_send(
             );
         }
     }
-    let deadline = std::time::Instant::now() + CLI_SEND_CONFIRM_WAIT;
-    let delivered = loop {
-        let idle = state
-            .sessions
-            .get(id)
-            .is_some_and(|s| matches!(s.status, SessionStatus::Idle { .. }));
-        if !idle {
-            break true;
-        }
-        if std::time::Instant::now() >= deadline || !connected() {
-            break false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    // O texto já foi enviado: espera o prazo inteiro mesmo com o cliente
+    // fora, para a resposta (que a idempotência guarda) ser a verdadeira.
+    let delivered = cli::confirm_delivery(
+        || {
+            !state
+                .sessions
+                .get(id)
+                .is_some_and(|s| matches!(s.status, SessionStatus::Idle { .. }))
+        },
+        std::time::Instant::now() + CLI_SEND_CONFIRM_WAIT,
+        Duration::from_millis(100),
+    );
     match serde_json::to_value(cli::SendResult { pane, delivered }) {
         Ok(value) => ControlResponse::ok(value),
         Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
@@ -1286,7 +1284,9 @@ fn cli_run(
                 // O comando segue rodando na aba.
                 Err(RecvTimeoutError::Timeout) if !connected() => {
                     cli::waiters::cancel(&pane);
-                    return ControlResponse::error(EXIT_FAILURE, "o cliente desistiu");
+                    // Já foi digitado: a resposta (que a idempotência guarda)
+                    // diz onde, para quem repetir não rodar de novo às cegas.
+                    return cli::abandoned_run(&pane);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -13031,7 +13031,8 @@ pub fn run() {
                     hub: cli::events::hub().clone(),
                     state: Arc::new(move || {
                         let state = events_app.state::<AppState>();
-                        (state.layout.state(), state.sessions.list())
+                        let (generation, layout) = state.layout.versioned_state();
+                        (generation, layout, state.sessions.list())
                     }),
                 };
                 match cli::server::ControlServer::bind_with_events(

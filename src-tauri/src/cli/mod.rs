@@ -438,6 +438,41 @@ pub fn send_refusal(
     None
 }
 
+/// A resposta do `run --wait` cujo cliente parou de esperar depois de o
+/// comando já ter sido digitado. É ela que a idempotência guarda: quem repetir
+/// com a mesma chave fica sabendo do pane, e nunca roda de novo às cegas.
+pub fn abandoned_run(pane: &str) -> ControlResponse {
+    ControlResponse {
+        result: Some(serde_json::json!({ "pane": pane })),
+        ..ControlResponse::error(
+            EXIT_FAILURE,
+            format!(
+                "o comando já foi digitado no pane {pane} e segue rodando; quem pediu parou de esperar. Veja com `tyba capture {pane}`"
+            ),
+        )
+    }
+}
+
+/// Espera o agente começar o turno (`started`) até `deadline`. De propósito
+/// sem olhar se o cliente ainda está lá: o texto já foi enviado, e a resposta
+/// (que a idempotência guarda) tem de dizer se ele entrou, não que o cliente
+/// saiu.
+pub fn confirm_delivery(
+    started: impl Fn() -> bool,
+    deadline: std::time::Instant,
+    step: std::time::Duration,
+) -> bool {
+    loop {
+        if started() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(step);
+    }
+}
+
 /// O comando do `run`, conferido antes de qualquer pane nascer. Recusa:
 /// - linha vazia;
 /// - caractere de controle (quebra de linha, TAB, `ESC`, `^C`…): o texto é
