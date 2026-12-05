@@ -1071,6 +1071,11 @@ pub struct PtyPool {
     /// os PTYs nascem dentro do app, como sempre.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     daemon: Mutex<Option<Arc<crate::daemon::client::DaemonClient>>>,
+    /// As janelas e o tamanho da aba de host que caiu (R2 5c): a volta no
+    /// mesmo id as herda, como o Cano religado ([`PtyPool::inherited_screen`]).
+    /// Sai na volta ou no kill da aba.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    dropped_screens: Mutex<HashMap<PtyId, Inherited>>,
 }
 
 /// O histórico do `vt100` (scrollback e tela), linha lógica por linha
@@ -1889,6 +1894,18 @@ impl PtyPool {
             ));
         }
         let session_id = info.id;
+        // A volta de uma queda (R2 5c): o PTY de lá ganha o tamanho que o
+        // pane tem agora (o resize da queda deu `NotFound`), e o
+        // `spawn_inner` herda as janelas.
+        let resized = self
+            .dropped_screens
+            .lock()
+            .get(&session_id)
+            .map(|i| i.size)
+            .filter(|&(cols, rows)| (cols, rows) != (info.cols, info.rows));
+        if let Some((cols, rows)) = resized {
+            let _ = client.resize_pty(session_id, cols, rows);
+        }
         let back = client
             .reattach(info)
             .map_err(|e| PtyError::Spawn(format!("daemon do host: {e}")))?;
@@ -2232,6 +2249,10 @@ impl PtyPool {
     /// continua anexado e o PTY novo nasce do tamanho que o pane tem agora.
     /// Sem isso o `ScreenState` novo nasce sem janelas e o pane fica mudo.
     fn inherited_screen(&self, id: PtyId, kind: &SessionKind) -> Option<Inherited> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if matches!(kind, SessionKind::Remote { .. }) {
+            return self.dropped_screens.lock().remove(&id);
+        }
         if !matches!(kind, SessionKind::Ssh { .. }) {
             return None;
         }
@@ -2951,6 +2972,14 @@ impl PtyPool {
 
     pub fn resize(&self, id: PtyId, cols: u16, rows: u16) -> Result<(), PtyError> {
         let mut ptys = self.ptys.lock();
+        // Aba de host caída (R2 5c): o tamanho fica para a volta levar.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !ptys.contains_key(&id) {
+            if let Some(dropped) = self.dropped_screens.lock().get_mut(&id) {
+                dropped.size = (cols, rows);
+                return Ok(());
+            }
+        }
         let handle = ptys.get_mut(&id).ok_or(PtyError::NotFound(id))?;
         if let Some(host) = handle.on_host.clone() {
             // A tela segue o xterm na hora; o pedido ao daemon de lá vai à
@@ -3318,6 +3347,8 @@ impl PtyPool {
     }
 
     pub fn kill(&self, id: PtyId) -> Result<(), PtyError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.dropped_screens.lock().remove(&id);
         let handle = {
             let mut ptys = self.ptys.lock();
             ptys.remove(&id).ok_or(PtyError::NotFound(id))?
@@ -3418,7 +3449,18 @@ impl PtyPool {
                     .filter(|m| h.on_host.is_some() && m.dropped())
                     .map(|m| m.daemon_id())
             })?;
-            (ptys.remove(&id), daemon)
+            let handle = ptys.remove(&id);
+            if let Some(h) = &handle {
+                let attachers = h.screen.lock().attachers.clone();
+                self.dropped_screens.lock().insert(
+                    id,
+                    Inherited {
+                        size: h.size,
+                        attachers,
+                    },
+                );
+            }
+            (handle, daemon)
         };
         drop(handle);
         Some(daemon)

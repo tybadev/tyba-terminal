@@ -512,6 +512,7 @@ fn spawn_and_drop(
     )
     .expect("nasce no host");
     wait_screen(pool, id, "pronto");
+    pool.attach(app.handle(), "main", id).expect("o pane anexa");
     drop_ssh(&links);
     exit_seen
         .recv_timeout(Duration::from_secs(10))
@@ -560,8 +561,49 @@ fn a_volta_religa_no_mesmo_id_com_a_tela_e_a_entrada() {
 
     let _exit = come_back(&pool, &app, &daemon, id);
     wait_screen(&pool, id, "pronto");
+    // O pane segue anexado (gate do 5c): sem isso a saída nova ficaria no
+    // core e a tela do pane congelaria no que mostrava antes da queda.
+    let sent = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+    let sink = Arc::clone(&sent);
+    {
+        use base64::Engine;
+        use tauri::Listener;
+        app.listen_any(format!("pty://output/{id}"), move |event| {
+            let payload: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(payload["data"].as_str().unwrap())
+                .unwrap();
+            sink.lock().extend(bytes);
+        });
+    }
     pool.write(id, b"de-volta\n").expect("a entrada destrava");
     wait_screen(&pool, id, "de-volta");
+    wait_until("a saída nova chega ao pane", || {
+        String::from_utf8_lossy(&sent.lock()).contains("de-volta")
+    });
+}
+
+/// A volta leva ao PTY de lá o tamanho que o pane tem agora, inclusive o
+/// de um resize feito durante a queda (gate do 5c).
+#[test]
+fn a_volta_leva_o_tamanho_do_pane() {
+    let daemon = Daemon::start();
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let id = spawn_and_drop(&pool, &app, &daemon, "printf pronto; cat");
+    assert_eq!(daemon_size(&daemon, id), Some((80, 24)));
+
+    pool.resize(id, 100, 40)
+        .expect("o pane mudou de tamanho na queda");
+    assert_eq!(daemon_size(&daemon, id), Some((80, 24)), "sem conexão");
+
+    let _exit = come_back(&pool, &app, &daemon, id);
+    assert_eq!(daemon_size(&daemon, id), Some((100, 40)), "a volta leva");
+    assert_eq!(
+        pool.screen_lines(id, 1).map(|_| ()),
+        Some(()),
+        "a aba de pé"
+    );
 }
 
 /// O master cai no meio de uma saída contínua: na volta, cada linha aparece

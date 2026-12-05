@@ -7,7 +7,8 @@
 //! login do tmux, que aqui não existem. A sonda é `Links::connect` + `list`
 //! (+ o `attach` quando dá): mesmo daemon da queda e o id na lista → a
 //! sessão volta no mesmo id, com replay; outro daemon ou o id fora da lista
-//! → a sessão não existe mais; sem conexão → espera e tenta de novo.
+//! → a sessão não existe mais (a aba termina como saída); sem conexão →
+//! espera e tenta de novo.
 
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,8 @@ pub enum Decision {
     Probe {
         token: u64,
     },
-    /// A sessão não existe mais lá: fechar a aba.
+    /// A sessão não existe mais lá: a aba termina como saída e fica, com o
+    /// histórico (quem fecha é o dono).
     Gone,
     /// Passou o prazo: a aba fica em `Dropped`, à espera do "Reconectar".
     GaveUp,

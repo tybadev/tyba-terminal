@@ -2660,14 +2660,19 @@ fn apply_back(
     let (now, cycle) = (entry.back.state(), entry.cycle);
     // Voltou, ou não existe mais lá: a queda acaba aqui. Fechar a aba de
     // uma sessão que sumiu não manda `Kill` (o `on_orphaned` não a acha).
-    if now == session::ConnectionState::Live || decision == Decision::Gone {
+    let gone = decision == Decision::Gone;
+    if now == session::ConnectionState::Live || gone {
         drops.remove(&id);
     }
-    if decision != Decision::Gone {
-        app.state::<AppState>()
-            .sessions
-            .set_connection(app, id, now);
-    }
+    // A que sumiu termina como saída (`conduct_back`): sem véu de conexão.
+    let shown = if gone {
+        session::ConnectionState::Live
+    } else {
+        now
+    };
+    app.state::<AppState>()
+        .sessions
+        .set_connection(app, id, shown);
     Some((cycle, decision))
 }
 
@@ -2717,12 +2722,9 @@ fn conduct_back(
                     }
                 });
         }
-        Decision::Gone => {
-            let state = app.state::<AppState>();
-            state.sessions.dispose(&state.pty_pool, id);
-            let _ = state.layout.session_disposed(id);
-            emit_layout(&app, &state);
-        }
+        // A aba termina como uma saída e fica, com o histórico: o servidor
+        // não decide apagar nada daqui (gate do 5c). Quem fecha é o dono.
+        Decision::Gone => session_exited(&app, id),
     }
 }
 
@@ -2750,8 +2752,11 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
         return Verdict::Gone;
     };
     // Host apagado: o `delete_host` já esqueceu o link e o daemon dele.
-    let Ok(alias) = remote_host_alias(&state, host_id) else {
-        return Verdict::Gone;
+    // Erro de leitura do banco é passageiro (gate do 5c).
+    let alias = match remote_host_alias(&state, host_id) {
+        Ok(alias) => alias,
+        Err(e) if e.code == "ssh.host_not_found" => return Verdict::Gone,
+        Err(_) => return Verdict::Unreachable,
     };
     let Some(links) = app.try_state::<crate::remote::link::Links>() else {
         return Verdict::Unreachable;
@@ -2761,6 +2766,10 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
     };
     if link.client().daemon_id() != daemon {
         return Verdict::Gone;
+    }
+    // O teto da ponte (decisão 12) vale para a volta como para o "Abrir".
+    if link.room_for_session().is_err() {
+        return Verdict::Unreachable;
     }
     let Ok(list) = link.client().list() else {
         return Verdict::Unreachable;
