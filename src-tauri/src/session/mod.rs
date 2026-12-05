@@ -889,7 +889,7 @@ impl SessionManager {
             crate::completion::binary::forget_reported(&id.to_string());
             return Err(e);
         }
-        Ok(exit.registered(self.register_spawned(
+        self.as_registered(exit.registered(self.register_spawned(
             &app,
             id,
             kind,
@@ -938,7 +938,7 @@ impl SessionManager {
             return Err(e);
         }
         let title = info.label.clone().unwrap_or_else(|| alias.to_string());
-        Ok(exit.registered(self.register_spawned(
+        self.as_registered(exit.registered(self.register_spawned(
             &app,
             id,
             kind,
@@ -1413,6 +1413,16 @@ impl SessionManager {
         let mut v: Vec<_> = self.sessions.read().values().cloned().collect();
         v.sort_by_key(|s| s.created_at);
         v
+    }
+
+    /// A sessão remota recém-registrada como está AGORA: se ela saiu antes
+    /// do registro, o `on_exit` já rodou ([`ExitAfterRegister`]) e o
+    /// `Running` do registro estaria velho na resposta do comando (gate do
+    /// 5a). Retirada nesse meio, a abertura falha.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn as_registered(&self, registered: Session) -> Result<Session, PtyError> {
+        self.get(registered.id)
+            .ok_or_else(|| PtyError::Spawn("a sessão saiu no host antes de abrir".into()))
     }
 
     pub fn get(&self, id: SessionId) -> Option<Session> {

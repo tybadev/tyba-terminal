@@ -720,24 +720,37 @@ impl DaemonClient {
     /// ([`State::late_kill`]): fechada a conexão, o `Spawned` atrasado não
     /// teria mais quem o lesse e o processo ficaria lá sem dono (gate do
     /// 3b-3). O daemon atende cada conexão em ordem, então o `Kill` só é lido
-    /// depois do `spawn` em curso. Devolve os que não saíram (a conexão já
-    /// tinha caído): quem abrir o próximo cliente do mesmo daemon os mata.
+    /// depois do `spawn` em curso. Cada `Kill` espera a resposta: escrito e
+    /// não lido, ele morreria com a ponte (o `ssh` dela é morto logo depois
+    /// que o cliente cai; gate do 5a). A primeira sem resposta encerra a
+    /// tentativa (as outras também esperariam o prazo inteiro). Devolve os
+    /// que não foram atendidos: quem abrir o próximo cliente do mesmo daemon
+    /// os mata.
     pub fn close_control(&self) -> Vec<Uuid> {
-        let (pending, open) = {
+        let pending = {
             let mut state = self.state.lock();
             state.retired = true;
-            (std::mem::take(&mut state.late_kill), !state.closed)
+            std::mem::take(&mut state.late_kill)
         };
-        let mut out = self.out.lock();
         let mut unsent = Vec::new();
         for id in pending.into_values() {
-            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
-            let kill = Frame::new(Request::Kill { seq, id });
-            if !open || write_frame(&mut *out, &kill).is_err() {
+            let answered = unsent.is_empty()
+                && !matches!(
+                    self.send(
+                        |seq| Request::Kill { seq, id },
+                        Vec::new(),
+                        self.connector.deadlines().reply,
+                        None,
+                    ),
+                    // `Refused`: o daemon respondeu (não havia o que matar).
+                    Err(Failure::Uncertain(_))
+                )
+                && !self.is_closed();
+            if !answered {
                 unsent.push(id);
             }
         }
-        let _ = out.shutdown(std::net::Shutdown::Both);
+        let _ = self.out.lock().shutdown(std::net::Shutdown::Both);
         unsent
     }
 
