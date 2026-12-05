@@ -2648,6 +2648,16 @@ impl RemoteMarks {
     fn is_detached(&self, id: SessionId) -> bool {
         self.detached.contains(&id)
     }
+
+    /// A volta religou a aba (a sonda da queda ou o "Reconectar" do dono,
+    /// também na aba do boot): com outro cliente lá, ganha a faixa como no
+    /// abrir. A marca de desanexada fica: só o abrir de novo a limpa, e a
+    /// sonda tardia depois do "Desanexar" tem de seguir só soltando.
+    fn came_back(&mut self, id: SessionId, attached: bool) {
+        if attached {
+            self.elsewhere.insert(id);
+        }
+    }
 }
 
 static REMOTE_MARKS: std::sync::LazyLock<parking_lot::Mutex<RemoteMarks>> =
@@ -3020,7 +3030,10 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
         &session.kind,
         Box::new(move || session_exited(&exit_app, id)),
     ) {
-        Ok(()) => Verdict::Back,
+        Ok(()) => {
+            REMOTE_MARKS.lock().came_back(id, info.attached);
+            Verdict::Back
+        }
         Err(_) => Verdict::Unreachable,
     }
 }
@@ -13967,6 +13980,24 @@ mod tests {
             "fechada não deixa marca velha"
         );
         assert!(!marks.is_detached(id));
+    }
+
+    /// "Reconectar" numa aba do boot aberta em outro TYBA: a volta anexa
+    /// e a aba ganha a faixa e a confirmação de fechar (decisão 5), sem
+    /// perder a marca de desanexada.
+    #[test]
+    fn a_volta_com_outro_cliente_la_poe_a_marca_de_outro_tyba() {
+        let id = uuid::Uuid::new_v4();
+        let mut marks = RemoteMarks::default();
+        marks.came_back(id, false);
+        assert!(!marks.elsewhere.contains(&id), "sozinha não tem faixa");
+        marks.came_back(id, true);
+        assert!(marks.elsewhere.contains(&id), "outro TYBA anexado lá");
+
+        let gone = uuid::Uuid::new_v4();
+        marks.detaching(gone);
+        marks.came_back(gone, true);
+        assert!(marks.is_detached(gone), "a sonda tardia segue só soltando");
     }
 
     /// Gate do #490 (dono, 2026-12-01): o shell da grade que o "Encerrar
