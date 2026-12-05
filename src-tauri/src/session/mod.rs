@@ -2084,6 +2084,36 @@ impl SessionManager {
         }
     }
 
+    /// "Desanexar" a sessão de host `id` (R2, decisão do dono 2026-12-05):
+    /// a aba sai, a sessão segue viva lá (o PTY já saiu do pool com
+    /// `Detach`) e o histórico daqui fica, como o de uma sessão encerrada
+    /// aqui — linha no banco, blocos, scrollback. Ela vira morta (`Exited`)
+    /// e sem aba: o boot não a religa; quem a reabre é o dono, pelo "Abrir".
+    pub fn detach_here(&self, id: SessionId) {
+        crate::agent::asking::book().clear(id);
+        crate::agent::prompt_queue::book().forget(id);
+        self.canos.lock().remove(&id);
+        self.pane_tokens.lock().remove(&id);
+        self.turns.forget(id);
+        crate::history::forget_session_host(&id.to_string());
+        if let Some(queries) = self.host_queries.get() {
+            queries.forget_session(id);
+        }
+        crate::blocks::LIVE.close(&id.to_string());
+        crate::history::LIVE.close(&id.to_string());
+        let ended = {
+            let mut sessions = self.sessions.write();
+            let Some(s) = sessions.get_mut(&id) else {
+                return;
+            };
+            s.status = SessionStatus::Exited { code: -1 };
+            s.connection = ConnectionState::Live;
+            s.observed = None;
+            s.clone()
+        };
+        self.persist(&ended);
+    }
+
     /// Traz de volta as sessões persistidas, todas mortas: o PTY não sobrevive ao
     /// processo. Antes as linhas de shell eram **apagadas** aqui — e com elas o
     /// cwd, que é justamente o que permite reabrir a sessão no mesmo lugar. Quem
@@ -4518,6 +4548,62 @@ echo beta
 
         manager.dispose(&pool, dropped.id);
         assert_eq!(*handed.lock(), vec![(dropped.id, Some("h1".to_string()))]);
+    }
+
+    /// R2, decisão do dono (2026-12-05): "Desanexar" guarda o histórico
+    /// daqui — a linha e os blocos ficam, a sessão vira morta — e o boot
+    /// seguinte não a religa (nem a SSH do Cano, nem o "esquecer" do Fresh).
+    #[test]
+    fn detaching_keeps_the_history_and_the_boot_does_not_reattach_it() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let session = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        let id = session.id;
+        manager.sessions.write().insert(id, session.clone());
+        store.upsert_session(&session).unwrap();
+        store
+            .insert_block(&crate::blocks::Block {
+                id: 0,
+                session_id: id.to_string(),
+                command: "make deploy".into(),
+                exit_code: Some(0),
+                cwd: None,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                lines: Vec::new(),
+                truncated: 0,
+                alt_screen: false,
+            })
+            .unwrap();
+
+        manager.detach_here(id);
+        let row = store.load_sessions().unwrap();
+        assert_eq!(row.len(), 1, "a linha fica");
+        assert!(matches!(row[0].status, SessionStatus::Exited { .. }));
+        assert_eq!(store.list_blocks(&id.to_string(), 10).unwrap().len(), 1);
+        assert!(matches!(
+            manager.get(id).unwrap().status,
+            SessionStatus::Exited { .. }
+        ));
+
+        // Boot seguinte: volta morta, e nada a religa.
+        let booted = SessionManager::new(Arc::clone(&store));
+        booted.restore().unwrap();
+        assert!(booted.boot_ssh(StartupMode::Resume, Utc::now()).is_empty());
+        assert_eq!(
+            booted
+                .dead_sessions()
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![id]
+        );
+        assert!(!booted.get(id).unwrap().kind.forgettable_on_fresh());
     }
 
     /// D5: o token que volta do daemon autentica o plugin do pane religado,

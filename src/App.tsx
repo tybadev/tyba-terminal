@@ -1892,8 +1892,9 @@ export default function App() {
   );
   // As sessões deste app: a lista do daemon de um Host não oferece abrir de
   // novo a que já está aqui (R2, quadros 3 e 4).
+  // A desanexada fica, morta e sem aba (o histórico): abrir de novo pode.
   const hereSessionIds = useMemo<ReadonlySet<string>>(
-    () => new Set(sessions.map((s) => s.id)),
+    () => new Set(sessions.filter((s) => !isFinishedStatus(s.status)).map((s) => s.id)),
     [sessions],
   );
 
