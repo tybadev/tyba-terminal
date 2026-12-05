@@ -172,6 +172,8 @@ pub struct RemoteSpawn {
     pub env: Vec<(String, String)>,
     /// Pasta no servidor; `None`, a do daemon.
     pub cwd: Option<String>,
+    /// O nome da aba, gravado lá para a lista de outro TYBA (decisão 13).
+    pub label: Option<String>,
 }
 
 /// O par que o `PtyPool` recebe, igual ao do spawn enjaulado.
@@ -914,6 +916,7 @@ impl DaemonClient {
         cmd: &CommandBuilder,
         size: PtySize,
         sweep: Sweep,
+        label: Option<String>,
     ) -> Result<PtyPair, Failure> {
         if self.is_remote() {
             return Err(Failure::Refused(
@@ -952,7 +955,7 @@ impl DaemonClient {
             .get_env(PANE_TOKEN_ENV)
             .and_then(|t| t.to_str())
             .map(|t| Opaque(t.to_string()));
-        self.spawn_request(id, argv, env, cwd, meta, size, sweep)
+        self.spawn_request(id, argv, env, cwd, meta, size, sweep, label)
     }
 
     /// Sobe um processo no daemon REMOTO. Só vai o que está em `remote`:
@@ -973,8 +976,13 @@ impl DaemonClient {
         if remote.argv.is_empty() {
             return Err(Failure::Refused("spawn sem comando".into()));
         }
-        let RemoteSpawn { argv, env, cwd } = remote;
-        self.spawn_request(id, argv, env, cwd, None, size, sweep)
+        let RemoteSpawn {
+            argv,
+            env,
+            cwd,
+            label,
+        } = remote;
+        self.spawn_request(id, argv, env, cwd, None, size, sweep, label)
     }
 
     /// O `Spawn` e o `attach` que liga a saída.
@@ -988,6 +996,7 @@ impl DaemonClient {
         meta: Option<Opaque>,
         size: PtySize,
         sweep: Sweep,
+        label: Option<String>,
     ) -> Result<PtyPair, Failure> {
         // Cada PTY abre uma conexão de dados: cliente aposentado não sobe nada.
         if self.state.lock().retired() {
@@ -1004,6 +1013,7 @@ impl DaemonClient {
                 rows: size.rows,
                 meta,
                 sweep,
+                label: crate::daemon::protocol::clean_label(label),
             },
             Vec::new(),
             self.spawn_timeout,
@@ -1128,6 +1138,23 @@ impl DaemonClient {
         .map_err(|e| e.to_string())
     }
 
+    /// O nome da aba mudou (v7, decisão 13 do R2): o daemon troca o
+    /// `label`. Quem chama já redigiu; aqui só o formato.
+    pub(crate) fn set_label(&self, id: Uuid, label: Option<String>) -> Result<(), String> {
+        self.request(
+            |seq| Request::Label {
+                seq,
+                id,
+                label: crate::daemon::protocol::clean_label(label),
+            },
+            Vec::new(),
+            self.connector.deadlines().reply,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
     /// `ECHO` do termios do PTY `id`, perguntado ao daemon.
     pub(crate) fn line_echo(&self, id: Uuid) -> Option<bool> {
         self.query(id)?.1
@@ -1206,6 +1233,11 @@ impl DaemonMaster {
     /// [`crate::pty::PtyPool::line_echo`]).
     pub fn line_echo(&self) -> Option<bool> {
         self.client.line_echo(self.id)
+    }
+
+    /// Quem troca o nome da aba (v7), para chamar fora do lock do pool.
+    pub fn labeler(&self) -> (Arc<DaemonClient>, Uuid) {
+        (Arc::clone(&self.client), self.id)
     }
 }
 
@@ -1675,7 +1707,7 @@ mod tests {
         let client = DaemonClient::connect(&dir.join("daemon.sock")).unwrap();
         let id = Uuid::new_v4();
         assert!(matches!(
-            client.spawn(id, &true_cmd(), PtySize::default(), Sweep::Never),
+            client.spawn(id, &true_cmd(), PtySize::default(), Sweep::Never, None),
             Err(Failure::Uncertain(_))
         ));
         wait_closed(&client);
@@ -1697,7 +1729,7 @@ mod tests {
         let (dir, kills) = fake_daemon(vec![Script::DropOnSpawn, Script::AnswerKills(false)]);
         let client = DaemonClient::connect(&dir.join("daemon.sock")).unwrap();
         let id = Uuid::new_v4();
-        let _ = client.spawn(id, &true_cmd(), PtySize::default(), Sweep::Never);
+        let _ = client.spawn(id, &true_cmd(), PtySize::default(), Sweep::Never, None);
         wait_closed(&client);
         client.list().expect("reabre e lista");
         assert_eq!(kills.recv_timeout(Duration::from_secs(5)), Ok(id));
@@ -1718,6 +1750,7 @@ mod tests {
             &true_cmd(),
             PtySize::default(),
             Sweep::Never,
+            None,
         );
         wait_closed(&client);
         let (done, finished) = std::sync::mpsc::channel();
@@ -1844,6 +1877,7 @@ mod tests {
                 Request::List { seq } => Reply::Ptys {
                     seq,
                     ptys: vec![PtyInfo {
+                        label: None,
                         id: Uuid::nil(),
                         pid: Some(FAKE_PID + 1),
                         cols: 80,
@@ -1908,11 +1942,12 @@ mod tests {
         cmd.env(PANE_TOKEN_ENV, "token-sintetico-de-teste");
         cmd.cwd("/pasta/local");
         assert!(matches!(
-            client.spawn(Uuid::new_v4(), &cmd, PtySize::default(), Sweep::Never),
+            client.spawn(Uuid::new_v4(), &cmd, PtySize::default(), Sweep::Never, None),
             Err(Failure::Refused(_))
         ));
 
         let remote = RemoteSpawn {
+            label: None,
             argv: vec!["/bin/sh".into(), "-l".into()],
             env: vec![("HOME".into(), "/home/remoto".into())],
             cwd: None,
@@ -2019,7 +2054,7 @@ mod tests {
         cmd.env(PANE_TOKEN_ENV, "token-sintetico-de-teste");
         cmd.cwd("/pasta/local");
         let (master, child) = client
-            .spawn(Uuid::new_v4(), &cmd, PtySize::default(), Sweep::Never)
+            .spawn(Uuid::new_v4(), &cmd, PtySize::default(), Sweep::Never, None)
             .unwrap();
         let (meta, env, cwd) = metas_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(meta.as_deref(), Some("token-sintetico-de-teste"));

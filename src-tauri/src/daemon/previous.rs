@@ -635,6 +635,7 @@ mod tests {
 
     fn pty(attached: bool, exited: Option<Option<i32>>) -> PtyInfo {
         PtyInfo {
+            label: None,
             id: Uuid::new_v4(),
             pid: None,
             cols: 80,

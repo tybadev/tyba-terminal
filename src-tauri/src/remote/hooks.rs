@@ -156,10 +156,29 @@ impl HookSet {
             .collect()
     }
 
-    /// O nome da pasta: sha256 do manifesto `<nome>\0<sha256 hex>\n` de cada
-    /// script, em hex curto.
+    /// O nome da pasta: sha256 da versão do protocolo e do app e do manifesto
+    /// `<nome>\0<sha256 hex>\n` de cada script, em hex curto. A versão entra
+    /// porque o "Remover do servidor" deixa as `hooks-*` de outro id e só
+    /// encerra o daemon desta versão: duas versões com os mesmos scripts
+    /// dividiriam a pasta, e remover por uma tiraria o `pre-push` das sessões
+    /// vivas da outra (gate do 3b-3).
     pub fn id(&self) -> String {
+        // A identidade do daemon, como no nome do socket: protocolo e app.
+        // Dois builds da mesma versão do app com protocolos diferentes têm
+        // daemons diferentes, e remover por um não pode tirar a pasta das
+        // sessões vivas do outro (re-gate do 4a).
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let protocol = tyba_ptyd::protocol::PROTOCOL_VERSION;
+        // Sem daemon no Windows: o remoto não roda dali (ver `remote`).
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let protocol = 0;
+        self.id_of(&format!("v{protocol}-{}", env!("CARGO_PKG_VERSION")))
+    }
+
+    fn id_of(&self, version: &str) -> String {
         let mut manifest = Sha256::new();
+        manifest.update(version.as_bytes());
+        manifest.update([0]);
         for ((name, _), hash) in self.files.iter().zip(self.hashes()) {
             manifest.update(name.as_bytes());
             manifest.update([0]);
@@ -819,6 +838,10 @@ mod tests {
         assert_eq!(set.path(), format!("{REMOTE_INSTALL_DIR}/hooks-{id}"));
         assert_eq!(HookSet::current().id(), id, "determinístico");
         assert_ne!(other_build().id(), id, "outro conteúdo, outra pasta");
+        // Mesmos scripts, outra versão: outra pasta (gate do 3b-3).
+        let set = HookSet::current();
+        assert_ne!(set.id_of("v7-2.0.0"), set.id_of("v7-2.0.1"));
+        assert_ne!(set.id_of("v6-2.0.0"), set.id_of("v7-2.0.0"));
         // Trocar o nome de um script também muda o id.
         let mut renamed = HookSet::current();
         renamed.files[0].0 = "pre-commit-x";
