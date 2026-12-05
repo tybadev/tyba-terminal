@@ -47,7 +47,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 
 use super::bridge::{Bridge, BridgeDial};
-use super::hello_list::{self, Ensured, HelloListError, Via};
+use super::hello_list::{self, Ensured, HelloListError, RemoteAccount, Via};
 use super::hooks::{self, HookSet, HooksLocated};
 use super::locate::{self, LocateError, Located, Target};
 use crate::daemon::client::{Connector, DaemonClient, DaemonId, Dial, Keep, OpenError};
@@ -289,6 +289,7 @@ pub struct Link {
     via: Via,
     socket: String,
     also: Option<String>,
+    account: Option<RemoteAccount>,
     replaced: bool,
     bridges: Bridges,
     forgotten: Arc<AtomicBool>,
@@ -322,6 +323,11 @@ impl Link {
     /// para log nem banco).
     pub fn ensured(&self) -> (&str, Option<&str>) {
         (&self.socket, self.also.as_deref())
+    }
+
+    /// A conta de lá, como o `ensure` a leu (`None`: o servidor não a lê).
+    pub fn account(&self) -> Option<&RemoteAccount> {
+        self.account.as_ref()
     }
 
     /// O daemon deste link não é o do link anterior do host: as sessões de
@@ -393,6 +399,7 @@ struct Opened {
     path: String,
     socket: String,
     also: Option<String>,
+    account: Option<RemoteAccount>,
     forward: Option<ForwardGuard>,
 }
 
@@ -574,6 +581,7 @@ impl Inner {
                         client,
                         via,
                         path,
+                        account: ensured.account(),
                         socket: ensured.socket,
                         also: ensured.also,
                         forward,
@@ -735,6 +743,7 @@ impl Links {
                 via: opened.via,
                 socket: opened.socket,
                 also: opened.also,
+                account: opened.account,
                 replaced,
                 bridges,
                 forgotten,
@@ -970,6 +979,26 @@ mod tests {
         assert_eq!(child.process_id(), None);
         assert_eq!(master.process_group_leader(), None);
         Ok((master, child))
+    }
+
+    #[test]
+    fn a_conta_do_ensure_fica_no_link() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says_with_account(&daemon.socket(), "9.9.9");
+        let (links, _) = links(&host);
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        let account = link.account().expect("conta de lá");
+        assert_eq!(
+            (account.user.as_str(), account.home.as_str()),
+            ("u", "/home/u")
+        );
+        assert_eq!(account.shell, "/bin/bash");
+        assert!(
+            !format!("{link:?}").contains("/home/u"),
+            "conta fora do Debug"
+        );
     }
 
     #[test]
