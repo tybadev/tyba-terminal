@@ -7,6 +7,7 @@ import {
   awaitingLabelKey,
   awaitsDecision,
   isFinishedStatus,
+  applySessionFromCommand,
   mergeSessionUpdate,
   sameSessionStatus,
   statusGlyph,
@@ -460,5 +461,18 @@ describe("mergeSessionUpdate e a reabertura (época)", () => {
   test("o fim da época anterior, chegando depois, não derruba a reaberta", () => {
     const reopened = remote({ status: { state: "running" }, epoch: 1 });
     expect(mergeSessionUpdate(reopened, remote({ epoch: 0 }))).toBeNull();
+  });
+
+  test("a cópia do comando: época nova ressuscita; o encerrado já recebido segura", () => {
+    const detached = remote();
+    const copy = remote({ status: { state: "running" }, epoch: 1 });
+    expect(applySessionFromCommand([detached], copy)[0]?.status).toEqual({ state: "running" });
+    // O `Exited` da época 1 chegou antes da resposta do "Abrir".
+    const endedFirst = remote({ epoch: 1 });
+    expect(applySessionFromCommand([endedFirst], copy)[0]?.status).toEqual({
+      state: "exited",
+      code: -1,
+    });
+    expect(applySessionFromCommand([], copy)).toEqual([copy]);
   });
 });

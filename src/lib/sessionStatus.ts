@@ -329,3 +329,22 @@ export const statusGlyph = (labelKey: string): StatusGlyph => {
       return "resting";
   }
 };
+
+/**
+ * A sessão que um comando devolveu (o "Abrir" de uma de host) entrando na
+ * lista. Passa pela mesma regra de época dos eventos: a época nova (a
+ * reabertura) entra inteira; na mesma época, um encerrado que o evento já
+ * trouxe segura contra a cópia viva que chegou depois.
+ */
+export const applySessionFromCommand = (
+  list: readonly Session[],
+  incoming: Session,
+): Session[] => {
+  const current = list.find((s) => s.id === incoming.id);
+  if (!current) return [...list, incoming];
+  const next =
+    (incoming.epoch ?? 0) > (current.epoch ?? 0)
+      ? incoming
+      : mergeSessionUpdate(current, incoming);
+  return next ? list.map((s) => (s.id === incoming.id ? next : s)) : [...list];
+};

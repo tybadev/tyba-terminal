@@ -3680,7 +3680,7 @@ impl PtyPool {
     }
 
     /// A tela que a volta de `id` herdaria (só testes).
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn has_dropped_screen(&self, id: PtyId) -> bool {
         self.dropped_screens.lock().contains_key(&id)
     }

@@ -410,6 +410,7 @@ import {
 import { basename } from "@/lib/utils";
 import { buildConflictPrompt } from "./lib/conflicts";
 import {
+  applySessionFromCommand,
   connectingHostIds,
   isFinishedStatus,
   liveSessionsByHost,
@@ -4133,13 +4134,9 @@ export default function App() {
         // Sempre: a marca do core vale para este id agora (com ou sem outro
         // TYBA), e o espelho não guarda a de uma aba fechada antes.
         refreshRemoteElsewhere();
-        // A versão do core substitui a de cá: a reaberta (época nova) volta
-        // viva no lugar da desanexada que ficou encerrada na lista.
-        setSessions((prev) =>
-          prev.some((x) => x.id === session.id)
-            ? prev.map((x) => (x.id === session.id ? session : x))
-            : [...prev, session],
-        );
+        // Pela regra de época: a reaberta volta viva no lugar da desanexada,
+        // e um encerrado que o evento já trouxe não é desfeito pela cópia.
+        setSessions((prev) => applySessionFromCommand(prev, session));
         try {
           await createTab(session.id, activeWorkspace?.id);
         } catch (e) {
