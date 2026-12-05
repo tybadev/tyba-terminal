@@ -270,6 +270,9 @@ type SharedScreen = Arc<Mutex<ScreenState>>;
 /// terminal.
 struct Inherited {
     size: (u16, u16),
+    /// O `size` é o do pane. `false` só na aba de host do boot antes do
+    /// primeiro resize do pane: a volta fica com o tamanho de lá.
+    sized: bool,
     attachers: HashMap<String, usize>,
 }
 
@@ -1074,6 +1077,10 @@ pub enum TapEnd {
     /// a linha aberta (ver [`Tap::prime`]).
     Detach,
 }
+
+/// O token do pane (`SessionManager::prepare_env`), que o daemon guarda
+/// como `meta`.
+const PANE_TOKEN_ENV: &str = "TYBA_PANE_TOKEN";
 
 /// Quanto o ⌘Q espera, depois do `Detach`, as filas das abas de host
 /// acabarem (o `Kill` da aba já encerrada, o link largado). Passou: o app
@@ -1934,6 +1941,7 @@ impl PtyPool {
             .dropped_screens
             .lock()
             .get(&session_id)
+            .filter(|i| i.sized)
             .map(|i| i.size)
             .filter(|&(cols, rows)| (cols, rows) != (info.cols, info.rows));
         if let Some((cols, rows)) = resized {
@@ -2326,6 +2334,7 @@ impl PtyPool {
         let screen = previous.screen.lock();
         Some(Inherited {
             size: previous.size,
+            sized: true,
             attachers: screen.attachers.clone(),
         })
     }
@@ -2347,7 +2356,10 @@ impl PtyPool {
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<(), PtyError> {
         let inherited = self.inherited_screen(session_id, kind);
-        let (cols, rows) = inherited.as_ref().map_or((cols, rows), |i| i.size);
+        let (cols, rows) = inherited
+            .as_ref()
+            .filter(|i| i.sized)
+            .map_or((cols, rows), |i| i.size);
         // O palpite de tela nasce com o PTY e morre com ele. Sessão de agente
         // do TYBA não recebe nenhum: onde há hook, a tela não opina.
         let pipe = self.screen_pipe(session_id, kind);
@@ -2364,9 +2376,15 @@ impl PtyPool {
         let label = self.labels.lock().remove(&session_id);
         let sweep_on_exit = self.sweep_on_exit.lock().remove(&session_id);
         if let Some(env) = env {
+            // O token do pane fica: é ele que vai como `meta` ao daemon, e o
+            // PTY da grade sem `meta` o boot não mata como órfão (bloco 6).
+            let token = cmd.get_env(PANE_TOKEN_ENV).map(|t| t.to_os_string());
             cmd.env_clear();
             for (k, v) in env {
                 cmd.env(k, v);
+            }
+            if let Some(token) = token {
+                cmd.env(PANE_TOKEN_ENV, token);
             }
         }
 
@@ -3042,6 +3060,7 @@ impl PtyPool {
         if !ptys.contains_key(&id) {
             if let Some(dropped) = self.dropped_screens.lock().get_mut(&id) {
                 dropped.size = (cols, rows);
+                dropped.sized = true;
                 return Ok(());
             }
         }
@@ -3558,6 +3577,7 @@ impl PtyPool {
                     id,
                     Inherited {
                         size: h.size,
+                        sized: true,
                         attachers,
                     },
                 );
@@ -3586,7 +3606,8 @@ impl PtyPool {
 
     /// Boot (R2 bloco 6): a aba de host que voltou desligada espera a volta
     /// como a de uma queda — o pane que anexar antes dela entra nas janelas
-    /// que a volta herda ([`Self::attach`]), com o tamanho do boot do Cano.
+    /// que a volta herda ([`Self::attach`]). O tamanho fica desconhecido até
+    /// o primeiro resize do pane: sem ele, a volta não muda o de lá.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn await_host(&self, id: PtyId) {
         if self.ptys.lock().contains_key(&id) {
@@ -3597,6 +3618,7 @@ impl PtyPool {
             .entry(id)
             .or_insert_with(|| Inherited {
                 size: (100, 30),
+                sized: false,
                 attachers: HashMap::new(),
             });
     }
@@ -6134,6 +6156,43 @@ mod daemon_pool_tests {
         )
         .expect("spawn");
         (id, exit_seen)
+    }
+
+    /// Gate do bloco 6: todo PTY da grade no daemon leva o token do pane como
+    /// `meta` — o boot só mata como órfão o PTY sem dono que tem `meta` (o
+    /// sem `meta` é de um TYBA de outra máquina). Vale também para o spawn
+    /// com o env inteiro na mão (`env: Some`).
+    #[test]
+    fn every_grid_pty_in_the_daemon_carries_the_pane_token() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let app = tauri::test::mock_app();
+        let env = HashMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        let ids = [PtyId::new_v4(), PtyId::new_v4()];
+        for (id, env) in [(ids[0], None), (ids[1], Some(&env))] {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "sleep 300"]);
+            cmd.env(PANE_TOKEN_ENV, "token-sintetico");
+            pool.spawn(
+                app.handle().clone(),
+                id,
+                cmd,
+                env,
+                None,
+                80,
+                24,
+                &SessionKind::Shell,
+                Box::new(|| {}),
+            )
+            .expect("spawn");
+        }
+        let listed = table(&daemon);
+        for id in ids {
+            let info = listed.iter().find(|p| p.id == id).expect("no daemon");
+            assert!(info.meta.is_some(), "PTY da grade sem meta");
+            let _ = pool.kill(id);
+        }
     }
 
     /// Decisão 13 do R2: o nome posto com `set_label` vai no spawn ao daemon

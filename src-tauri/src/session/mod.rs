@@ -4491,6 +4491,19 @@ echo beta
         assert_eq!(manager.dead_sessions().len(), 1);
     }
 
+    /// Gate do bloco 6: todo spawn da grade passa pelo `prepare_env`, que
+    /// põe o token do pane — o `meta` que o boot usa para separar o PTY
+    /// desta máquina do aberto por um TYBA de outra.
+    #[test]
+    fn every_grid_spawn_env_carries_the_pane_token() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        manager.prepare_env(&mut cmd, SessionId::new_v4());
+        let token = cmd.get_env("TYBA_PANE_TOKEN").expect("token do pane");
+        assert_eq!(token.len(), 64);
+    }
+
     /// R2 bloco 6: a aba de host que o ⌘Q desanexou volta do banco viva e
     /// desligada (o processo segue lá), nunca como encerrada — e o banco não
     /// a regrava morta. A que já tinha saído segue encerrada e fica fora da

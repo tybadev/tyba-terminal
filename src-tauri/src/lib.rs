@@ -1333,6 +1333,14 @@ fn retire_exited_shell(
     true
 }
 
+/// O que a saída de `id` é, se a sessão é de host (`None`: não é). Com
+/// `Some(Dropped | Quit)`, o [`session_exited`] para ali: a aba não vai ao
+/// banco como encerrada.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn host_exit_of(pool: &pty::PtyPool, kind: &SessionKind, id: SessionId) -> Option<pty::HostExit> {
+    matches!(kind, SessionKind::Remote { .. }).then(|| pool.host_exit(id))
+}
+
 fn session_exited(app: &AppHandle, id: SessionId) {
     let state = app.state::<AppState>();
     let Some(session) = state.sessions.get(id) else {
@@ -1345,17 +1353,14 @@ fn session_exited(app: &AppHandle, id: SessionId) {
     // queda que chegou junto não é a saída, e a aba não vai ao banco como
     // encerrada (o boot a religa).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if matches!(session.kind, SessionKind::Remote { .. }) {
-        match state.pty_pool.host_exit(id) {
-            pty::HostExit::Dropped(daemon) => {
-                let (back, decision) =
-                    crate::remote::back::Back::dropped(std::time::Instant::now());
-                track_host_drop(app, id, Some(daemon), back, decision);
-                return;
-            }
-            pty::HostExit::Quit => return,
-            pty::HostExit::Exited => {}
+    match host_exit_of(&state.pty_pool, &session.kind, id) {
+        Some(pty::HostExit::Dropped(daemon)) => {
+            let (back, decision) = crate::remote::back::Back::dropped(std::time::Instant::now());
+            track_host_drop(app, id, Some(daemon), back, decision);
+            return;
         }
+        Some(pty::HostExit::Quit) => return,
+        Some(pty::HostExit::Exited) | None => {}
     }
     // O processo morreu sem `SessionEnd` (crash, SIGKILL): o turno que
     // estava aberto acaba aqui.
@@ -1975,6 +1980,15 @@ struct BootPtys {
     /// aba fechada cujo kill não chegou ao daemon (D6). Ninguém os religa e,
     /// vivos, segurariam o daemon para sempre.
     grid_orphans: Vec<SessionId>,
+}
+
+/// A sessão do banco é da grade do daemon local? A de host (R2) nunca é,
+/// mesmo quando o host é esta máquina e o id aparece na lista do daemon
+/// daqui (no macOS o remoto usa o mesmo socket): quem a religa é o
+/// `boot_remote`, e nada do boot local (religar, esquecer, matar) a toca.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn local_grid_knows(kind: Option<&SessionKind>) -> bool {
+    kind.is_some_and(|k| !matches!(k, SessionKind::Remote { .. }))
 }
 
 /// Separa a lista do daemon (v6). A ligada a outro app é de outra instância
@@ -2639,6 +2653,17 @@ struct HostDrop {
     daemon: Option<daemon::client::DaemonId>,
     back: crate::remote::back::Back,
     cycle: u64,
+    /// A volta é a do boot, sem o "Reconectar" do dono: a sessão ligada a
+    /// outro TYBA não é religada (gate do bloco 6, [`boot_leaves_it`]).
+    boot: bool,
+}
+
+/// No boot, a sessão de host que outro TYBA tem aberta (a outra instância
+/// no mesmo banco) fica com ele, como a da grade local (`elsewhere_tabs`).
+/// O "Reconectar" do dono anexa mesmo assim.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn boot_leaves_it(boot: bool, attached: bool) -> bool {
+    boot && attached
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2654,6 +2679,7 @@ fn track_host_drop(
     back: crate::remote::back::Back,
     decision: crate::remote::back::Decision,
 ) {
+    let boot = daemon.is_none();
     let cycle = NEXT_BACK_CYCLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let shown = back.state();
     if let Some(dropped) = app.try_state::<DroppedOnHost>() {
@@ -2663,6 +2689,7 @@ fn track_host_drop(
                 daemon,
                 back,
                 cycle,
+                boot,
             },
         );
     }
@@ -2734,26 +2761,47 @@ fn boot_remote(
             .as_deref(),
     );
     let hosts = store.load_hosts().unwrap_or_default();
-    let now = std::time::Instant::now();
-    for (id, host_id) in detached {
-        let asks = hosts
+    let alias_of = |host_id: &str| {
+        hosts
             .iter()
             .find(|h| h.id == host_id)
-            .map(|h| crate::ssh::command::require_session_if_password(&h.alias).is_err());
-        let (back, decision) =
-            crate::remote::back::Back::booted(remote_boots_alone(mode, asks), now);
+            .map(|h| h.alias.clone())
+    };
+    let plan = remote_boot_plan(mode, &detached, alias_of, |alias| {
+        crate::ssh::command::require_session_if_password(alias).is_err()
+    });
+    let now = std::time::Instant::now();
+    for (id, alone) in plan {
+        let (back, decision) = crate::remote::back::Back::booted(alone, now);
         pty_pool.await_host(id);
         track_host_drop(app, id, None, back, decision);
     }
 }
 
-/// A aba de host religa sozinha no boot? Só com o "Retomar" do arranque e
-/// com host que autentica sem perguntar (`asks == Some(false)`). Host de
-/// senha sem master espera o "Reconectar" (decisão 8); host que sumiu do
-/// cadastro (`None`) sonda para a aba terminar como saída ("sumiu").
+/// Que aba de host religa sozinha no boot: só com o "Retomar" do arranque
+/// e com host que autentica sem perguntar. Host de senha sem master espera
+/// o "Reconectar" (decisão 8); host que sumiu do cadastro sonda para a aba
+/// terminar como saída ("sumiu"). `asks` (o `ssh -O check` do host de
+/// senha) roda só no "Retomar" e uma vez por host, não por aba.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn remote_boots_alone(mode: session::StartupMode, asks: Option<bool>) -> bool {
-    mode == session::StartupMode::Resume && asks != Some(true)
+fn remote_boot_plan(
+    mode: session::StartupMode,
+    detached: &[(SessionId, String)],
+    alias_of: impl Fn(&str) -> Option<String>,
+    mut asks: impl FnMut(&str) -> bool,
+) -> Vec<(SessionId, bool)> {
+    let resume = mode == session::StartupMode::Resume;
+    let mut asked: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    detached
+        .iter()
+        .map(|(id, host_id)| {
+            let alone = resume
+                && !*asked
+                    .entry(host_id.as_str())
+                    .or_insert_with(|| alias_of(host_id).is_some_and(|a| asks(&a)));
+            (*id, alone)
+        })
+        .collect()
 }
 
 /// Executa a decisão da máquina da volta (R2 5c). Esperas e sondas em
@@ -2817,11 +2865,11 @@ fn conduct_back(
 fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back::Verdict {
     use crate::remote::back::Verdict;
     let state = app.state::<AppState>();
-    let Some(daemon) = app.try_state::<DroppedOnHost>().and_then(|d| {
+    let Some((daemon, boot)) = app.try_state::<DroppedOnHost>().and_then(|d| {
         d.0.lock()
             .get(&id)
             .filter(|e| e.cycle == cycle)
-            .map(|e| e.daemon)
+            .map(|e| (e.daemon, e.boot))
     }) else {
         return Verdict::Unreachable;
     };
@@ -2857,6 +2905,9 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
     let Some(mut info) = list.into_iter().find(|p| p.id == id) else {
         return Verdict::Gone;
     };
+    if boot_leaves_it(boot, info.attached) {
+        return Verdict::Elsewhere;
+    }
     info.cols = info.cols.clamp(1, crate::remote::open::MAX_DIM);
     info.rows = info.rows.clamp(1, crate::remote::open::MAX_DIM);
     let client = Arc::clone(link.client());
@@ -6925,6 +6976,12 @@ fn reconnect_ssh(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> R
     // A aba de host que desistiu de voltar sozinha (R2 5c): um ciclo novo.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if matches!(session.kind, SessionKind::Remote { .. }) {
+        // O dono pediu: a sessão aberta em outro TYBA anexa também.
+        if let Some(dropped) = app.try_state::<DroppedOnHost>() {
+            if let Some(entry) = dropped.0.lock().get_mut(&id) {
+                entry.boot = false;
+            }
+        }
         let now = std::time::Instant::now();
         if let Some((cycle, decision)) = apply_back(&app, id, None, |b| b.retry(now)) {
             conduct_back(app.clone(), id, cycle, decision);
@@ -11964,7 +12021,7 @@ fn run_boot(
         grid_gone,
         grid_orphans,
     } = sort_boot_ptys(listed.clone().unwrap_or_default(), |id| {
-        sessions.get(id).is_some()
+        local_grid_knows(sessions.get(id).map(|s| s.kind).as_ref())
     });
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     forget_gone_tabs(&pty_pool, &grid_gone);
@@ -11998,7 +12055,7 @@ fn run_boot(
         spared_checkpoints,
         elsewhere_tabs,
     } = boot_keep(&alive_ids, &grid_attached, &previous, |id| {
-        sessions.get(id).is_some()
+        local_grid_knows(sessions.get(id).map(|s| s.kind).as_ref())
     });
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     sessions.set_elsewhere(elsewhere_tabs);
@@ -13895,15 +13952,37 @@ mod tests {
     #[test]
     fn a_host_tab_comes_back_alone_only_with_resume_and_no_password() {
         use session::StartupMode::{Fresh, KeepLayout, Resume};
-        assert!(remote_boots_alone(Resume, Some(false)));
-        assert!(!remote_boots_alone(Resume, Some(true)), "senha sem master");
-        assert!(
-            remote_boots_alone(Resume, None),
-            "host apagado: sonda e some"
+        let (a1, a2, b, gone) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
         );
+        let detached = vec![
+            (a1, "senha".to_string()),
+            (a2, "senha".to_string()),
+            (b, "chave".to_string()),
+            (gone, "apagado".to_string()),
+        ];
+        let alias_of = |h: &str| (h != "apagado").then(|| format!("{h}-alias"));
+        let checks = std::cell::Cell::new(0);
+        let plan = remote_boot_plan(Resume, &detached, alias_of, |alias| {
+            checks.set(checks.get() + 1);
+            alias == "senha-alias"
+        });
+        assert_eq!(
+            plan,
+            vec![(a1, false), (a2, false), (b, true), (gone, true)]
+        );
+        assert_eq!(checks.get(), 2, "um `ssh -O check` por host, não por aba");
         for mode in [KeepLayout, Fresh] {
-            assert!(!remote_boots_alone(mode, Some(false)));
+            let plan = remote_boot_plan(mode, &detached, alias_of, |_| {
+                checks.set(checks.get() + 1);
+                false
+            });
+            assert!(plan.iter().all(|(_, alone)| !alone));
         }
+        assert_eq!(checks.get(), 2, "sem \"Retomar\", nenhum `ssh -O check`");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -14008,6 +14087,65 @@ mod tests {
             assert!(!sorted.grid_alive.contains(&theirs));
             assert!(!sorted.grid_gone.contains(&theirs));
         }
+    }
+
+    /// Gate do bloco 6: host = esta máquina. A aba de host deste banco
+    /// aparece na lista do daemon local (mesmo socket), viva ou encerrada:
+    /// o boot da grade não a religa, não a esquece nem a mata.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_boot_of_the_local_grid_never_takes_a_host_session() {
+        use daemon::protocol::{PtyInfo, Sweep};
+        let info = |exited| PtyInfo {
+            label: None,
+            id: uuid::Uuid::new_v4(),
+            pid: None,
+            cols: 80,
+            rows: 24,
+            exited,
+            meta: None,
+            sweep: Sweep::Never,
+            attached: false,
+        };
+        let (alive, ended) = (info(None), info(Some(Some(0))));
+        let remote = SessionKind::Remote {
+            host_id: "h1".into(),
+        };
+        let kinds =
+            std::collections::HashMap::from([(alive.id, remote.clone()), (ended.id, remote)]);
+        let known = |id| local_grid_knows(kinds.get(&id));
+        let sorted = sort_boot_ptys(vec![alive.clone(), ended.clone()], known);
+        assert_eq!(sorted, BootPtys::default());
+        assert!(local_grid_knows(Some(&SessionKind::Shell)));
+        assert!(!local_grid_knows(None));
+    }
+
+    /// Gate do bloco 6: no ⌘Q a saída da aba de host é `Quit` (o
+    /// `session_exited` para e não grava `Exited`); fora dele, saída. A aba
+    /// local nunca passa por aqui.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_host_exit_during_quit_is_not_written_as_ended() {
+        let remote = SessionKind::Remote {
+            host_id: "h1".into(),
+        };
+        let pool = pty::PtyPool::new();
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            host_exit_of(&pool, &remote, id),
+            Some(pty::HostExit::Exited)
+        );
+        pool.detach_daemon(std::time::Duration::from_millis(10));
+        assert_eq!(host_exit_of(&pool, &remote, id), Some(pty::HostExit::Quit));
+        assert_eq!(host_exit_of(&pool, &SessionKind::Shell, id), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn at_boot_a_host_session_open_in_another_tyba_stays_with_it() {
+        assert!(boot_leaves_it(true, true));
+        assert!(!boot_leaves_it(true, false));
+        assert!(!boot_leaves_it(false, true), "o Reconectar anexa");
     }
 
     /// Nó Terminal (sessão efêmera): o histórico dele responde, o mais

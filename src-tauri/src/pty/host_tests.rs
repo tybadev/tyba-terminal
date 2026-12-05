@@ -930,3 +930,42 @@ fn cmd_q_e_boot_religam_a_aba_de_host_com_o_pane_anexado() {
         String::from_utf8_lossy(&sent.lock()).contains("de-volta")
     });
 }
+
+/// Gate do bloco 6: no boot, sem resize do pane, a volta não muda o tamanho
+/// do PTY de lá (antes mandava o 100×30 de reserva); com resize, leva o dele.
+#[test]
+fn boot_sem_tamanho_do_pane_nao_redimensiona_la() {
+    let daemon = Daemon::start();
+    let app = tauri::test::mock_app();
+    let (client, _) = host_client(&daemon);
+    let before = PtyPool::new();
+    let (quiet, sized) = (PtyId::new_v4(), PtyId::new_v4());
+    for id in [quiet, sized] {
+        before
+            .spawn_on_host(
+                app.handle().clone(),
+                id,
+                &client,
+                remote_spawn("printf pronto; cat"),
+                Box::new(()),
+                80,
+                24,
+                &kind(),
+                Box::new(|| {}),
+            )
+            .expect("nasce no host");
+        wait_screen(&before, id, "pronto");
+    }
+    before.detach_daemon(Duration::from_millis(300));
+    drop(before);
+
+    let pool = PtyPool::new();
+    for id in [quiet, sized] {
+        pool.await_host(id);
+    }
+    pool.resize(sized, 120, 40).expect("o pane deu o tamanho");
+    let _a = come_back(&pool, &app, &daemon, quiet);
+    let _b = come_back(&pool, &app, &daemon, sized);
+    assert_eq!(daemon_size(&daemon, quiet), Some((80, 24)));
+    assert_eq!(daemon_size(&daemon, sized), Some((120, 40)));
+}

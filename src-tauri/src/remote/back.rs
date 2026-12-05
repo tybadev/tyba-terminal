@@ -24,6 +24,10 @@ pub enum Verdict {
     Gone,
     /// Sem conexão com o host (ou o `attach` falhou): tentar de novo.
     Unreachable,
+    /// A sessão está viva lá, mas outro TYBA está ligado a ela (no boot,
+    /// a segunda instância no mesmo banco): não religa sozinha; fica
+    /// desligada à espera do "Reconectar" (R2 bloco 6).
+    Elsewhere,
 }
 
 /// O que o driver tem de fazer depois de cada evento.
@@ -120,6 +124,10 @@ impl Back {
                 Decision::Nothing
             }
             Verdict::Gone => Decision::Gone,
+            Verdict::Elsewhere => {
+                self.state = ConnectionState::Dropped;
+                Decision::GaveUp
+            }
             Verdict::Unreachable if self.deadline_passed(now) => {
                 self.state = ConnectionState::Dropped;
                 Decision::GaveUp
@@ -268,6 +276,21 @@ mod tests {
         assert_eq!(back.state(), ConnectionState::Connecting);
         assert_eq!(back.probed(probe, Verdict::Back, t0), Decision::Nothing);
         assert_eq!(back.state(), ConnectionState::Live);
+    }
+
+    /// Gate do bloco 6: aberta em outro TYBA, a sonda do boot não religa;
+    /// a aba fica desligada e o "Reconectar" do dono sonda de novo.
+    #[test]
+    fn aberta_em_outro_tyba_fica_desligada_ate_o_reconectar() {
+        let t0 = Instant::now();
+        let (mut back, first) = Back::booted(true, t0);
+        assert_eq!(
+            back.probed(probe_token(&first), Verdict::Elsewhere, t0),
+            Decision::GaveUp
+        );
+        assert_eq!(back.state(), ConnectionState::Dropped);
+        probe_token(&back.retry(t0));
+        assert_eq!(back.state(), ConnectionState::Connecting);
     }
 
     #[test]
