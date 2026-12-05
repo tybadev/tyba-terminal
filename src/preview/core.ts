@@ -178,9 +178,21 @@ const handlers: Record<string, Handler> = {
   update_check: () => null,
   config_warnings: () => [],
   list_hosts: () => HOSTS,
+  // O ⌘T (NewSessionPrompt) só mostra os shells com mais de um.
+  list_shells: () => [],
+  // Listas que o Inbox e o boot leem: vazias no preview (null derrubava o Inbox).
+  orbit_interrupted: () => [],
+  other_instance_sessions: () => [],
   // Quadro RemotoR1: a última conferência guardada; as ações devolvem o mesmo.
   remote_daemon_states: () => REMOTE_DAEMON_STATES,
   remote_daemon_check: ({ hostId }) => REMOTE_DAEMON_STATES[String(hostId)],
+  // R2: a lista viva do daemon é a mesma da última conferência.
+  remote_daemon_hello_list: ({ hostId }) => {
+    const d = REMOTE_DAEMON_STATES[String(hostId)]?.checked?.daemon;
+    return d?.state === "installed"
+      ? { state: "listed", v: 7, app: "2.0.1", socket: "", via: "forward", sessions: d.sessions ?? [] }
+      : { state: "not_ready", located: { state: "missing", target: "linux_x86_64" } };
+  },
   list_host_groups: () => HOST_GROUPS,
   list_recent_folders: () => [],
   list_approvals: () => [],

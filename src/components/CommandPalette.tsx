@@ -57,10 +57,12 @@ import {
 } from "../font";
 import {
   importThemeCmd,
+  listHosts,
   listSnippets,
   listThemes,
   searchCommandHistory,
   type FileSearchResult,
+  type Host,
   type HistoryFilter,
   type HistoryHit,
   type HistoryScope,
@@ -75,6 +77,8 @@ import { type Bindings, type KeyAction, formatCombo } from "../lib/keys";
 import { nextPaletteMode, type PaletteMode } from "../lib/paletteMode";
 import { fileIcon } from "../lib/fileIcon";
 import { toastError } from "../lib/toast";
+import { useRemoteDaemons } from "../lib/useRemoteDaemons";
+import { RemoteDaemonItems } from "./RemoteDaemonItems";
 
 const THEME_ICONS: Record<ThemeMode, typeof Moon> = {
   dark: Moon,
@@ -162,6 +166,10 @@ interface Props {
   /** "Passar para outro agente" (HandoffAgentes H4): só em sessão de agente.
    *  `detail` é o texto da direita; desligado enquanto o turno está aberto. */
   handoff?: { detail: string; disabled: boolean; onRun: () => void };
+  /** R2: a mesma lista do ⌘T › Conexões para o daemon dos Hosts (decisão 2). */
+  onOpenRemote?: (hostId: string, id: string | null) => void;
+  /** Ids das sessões deste app: a que já está numa aba não aparece. */
+  hereIds?: ReadonlySet<string>;
 }
 
 const HISTORY_SCOPES: Array<{ id: HistoryScope; label: string }> = [
@@ -291,8 +299,20 @@ export function CommandPalette({
   onPickHistory,
   onPickSnippet,
   handoff,
+  onOpenRemote,
+  hereIds,
 }: Props) {
   const { t, i18n } = useTranslation();
+  const remoteActive = open && mode === "actions" && Boolean(onOpenRemote);
+  const daemons = useRemoteDaemons(remoteActive);
+  const [hosts, setHosts] = useState<Host[]>([]);
+  useEffect(() => {
+    if (!remoteActive) return;
+    void listHosts()
+      .then(setHosts)
+      .catch(() => setHosts([]));
+  }, [remoteActive]);
+  const readyHosts = hosts.filter((h) => daemons[h.id]);
   const [selectableThemes, setSelectableThemes] = useState<Theme[]>([]);
   const [query, setQuery] = useState("");
   const [fileResults, setFileResults] = useState<string[]>([]);
@@ -664,6 +684,21 @@ export function CommandPalette({
                   {config.slots.length === 1 ? "pane" : "panes"}
                 </span>
               </CommandItem>
+            ))}
+          </CommandGroup>
+        )}
+
+        {mode === "actions" && onOpenRemote && readyHosts.length > 0 && (
+          <CommandGroup heading={t("connectionsTitle")}>
+            {readyHosts.map((host) => (
+              <RemoteDaemonItems
+                key={host.id}
+                host={host}
+                daemon={daemons[host.id]}
+                here={hereIds ?? new Set()}
+                nested={false}
+                onOpen={(hostId, id) => run(() => onOpenRemote(hostId, id))()}
+              />
             ))}
           </CommandGroup>
         )}

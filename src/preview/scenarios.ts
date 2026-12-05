@@ -100,6 +100,8 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
   // Quadros 1 e 3: a sessão integrada de build-01 (a SSH do preview, renomeada).
   "pane-remote-offer": REMOTE_PANE_SETUP,
   "pane-remote-installed": REMOTE_PANE_SETUP,
+  // Quadro 3 do RemotoR2: ⌘T › Conexões com o daemon de build-01.
+  "new-session-remote": REMOTE_SETUP,
   files: {
     workspace: "ws-tyba-terminal",
     files: {
@@ -190,6 +192,7 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     const remove = await waitFor(() => byText("button", /^Remover do servidor$/));
     remove.click();
   },
+  "new-session-remote": () => menu("newSession"),
   "pane-remote-offer": () =>
     emit("remote-daemon://offer", { session_id: ID.prod, host_id: "host-build", target: "linux_x86_64" }),
   "pane-remote-installed": () =>

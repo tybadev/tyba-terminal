@@ -79,7 +79,7 @@ import { HandoffSheet } from "./components/HandoffSheet";
 import { handoffReady, handoffSource, requestHandoff } from "./lib/handoff";
 import { ToastHost } from "./components/ToastHost";
 import { requestConfirm } from "./lib/confirm";
-import { translateError } from "./lib/errors";
+import { errorCode, translateError } from "./lib/errors";
 import { agentBinaryName } from "./lib/shellAgentNotice";
 import { resumeCandidates, showAgentResumeInvite } from "./lib/agentResume";
 import {
@@ -144,6 +144,7 @@ import {
 } from "./lib/typedSsh";
 import type { SshNoteAction } from "./components/SshTypedNote";
 import { daemonRow, type DaemonNoteAction, type PaneDaemonNote } from "./lib/remoteDaemon";
+import { RemotePasswordNote } from "./components/RemotePasswordNote";
 import { RemoteDaemonNote } from "./components/RemoteDaemonNote";
 import { SshSwapToast } from "./components/SshSwap";
 import { DockerIcon } from "./components/icons/DockerIcon";
@@ -273,6 +274,8 @@ import {
   onSessionStatus,
   onSessionTransport,
   remoteAgentWithoutJail,
+  remoteSessionCreate,
+  remoteSessionOpen,
   sessionIntegration as fetchSessionIntegration,
   sessionRemoteChips,
   type Integration,
@@ -1875,6 +1878,12 @@ export default function App() {
 
   const sessionById = useMemo(
     () => new Map(sessions.map((s) => [s.id, s])),
+    [sessions],
+  );
+  // As sessões deste app: a lista do daemon de um Host não oferece abrir de
+  // novo a que já está aqui (R2, quadros 3 e 4).
+  const hereSessionIds = useMemo<ReadonlySet<string>>(
+    () => new Set(sessions.map((s) => s.id)),
     [sessions],
   );
 
@@ -4026,6 +4035,44 @@ export default function App() {
       });
     }
   }, [refreshSessions, t]);
+
+  // R2 decisão 8: Host de senha sem conexão aberta. O cartão fica no pane de
+  // onde se pediu, até abrir a aba SSH ou fechar; nada pede nem guarda senha.
+  const [passwordNote, setPasswordNote] = useState<
+    { sessionId: SessionId; hostId: string } | null
+  >(null);
+
+  // R2: a sessão no daemon do TYBA de um Host vira uma aba (`id` nulo: uma
+  // nova; senão a que já vive lá). Quem confere tudo é o core; aqui só se
+  // pede e se põe a sessão devolvida numa aba.
+  const openRemoteSession = useCallback(
+    async (hostId: string, id: string | null) => {
+      const from = activeId;
+      try {
+        const session = id
+          ? (await remoteSessionOpen(hostId, id)).session
+          : await remoteSessionCreate(hostId, 100, 30);
+        setSessions((prev) =>
+          prev.some((x) => x.id === session.id) ? prev : [...prev, session],
+        );
+        try {
+          await createTab(session.id, activeWorkspace?.id);
+        } catch (e) {
+          // A nova nasceu agora: sem aba, encerra lá. A aberta segue viva lá.
+          if (!id) void disposeSession(session.id).catch(() => {});
+          throw e;
+        }
+        setPasswordNote((prev) => (prev?.hostId === hostId ? null : prev));
+      } catch (e) {
+        if (errorCode(e) === "ssh.password_needs_session" && from) {
+          setPasswordNote({ sessionId: from, hostId });
+          return;
+        }
+        toastError(t("remoteOpenFailed"), translateError(e, t));
+      }
+    },
+    [activeId, activeWorkspace, t],
+  );
 
   // O `ssh` digitado que logou (`ssh-typed://detected`): o aviso no bloco vivo,
   // por sessão. O core já decidiu se ele sai (detecção, modo, negados); aqui só
@@ -6469,6 +6516,25 @@ export default function App() {
           <ContainerShellBanner containerId={s.kind.container_id} />
         )}
         <div className="tyba-pane-body relative min-h-0 flex-1">
+          {/* R2 decisão 8: o Host de senha sem conexão aberta (quadro 8). */}
+          {!bare &&
+            passwordNote?.sessionId === s.id &&
+            (() => {
+              const host = sshHosts.find((h) => h.id === passwordNote.hostId);
+              if (!host) return null;
+              return (
+                <div className="absolute inset-x-0 top-0 z-20">
+                  <RemotePasswordNote
+                    alias={host.alias}
+                    onOpenSsh={() => {
+                      setPasswordNote(null);
+                      void connectToHost(host);
+                    }}
+                    onClose={() => setPasswordNote(null)}
+                  />
+                </div>
+              );
+            })()}
           {/* Sessão abrindo (o shell ainda não chegou ao prompt): o Loader do
               quadro Main no meio do painel, com a etapa que o core mandou. */}
           {!bare &&
@@ -6991,6 +7057,8 @@ export default function App() {
         onPickHistory={injectIntoActive}
         onPickSnippet={pickSnippet}
         handoff={paletteHandoff}
+        onOpenRemote={(hostId, id) => void openRemoteSession(hostId, id)}
+        hereIds={hereSessionIds}
       />
       <HostFormDialog
         state={hostEditor}
@@ -7030,6 +7098,8 @@ export default function App() {
       />
       <NewSessionPrompt
         onConnectHost={(host) => void connectToHost(host)}
+        onOpenRemote={(hostId, id) => void openRemoteSession(hostId, id)}
+        hereIds={hereSessionIds}
         onOpenOrbit={() => {
           (document.activeElement as HTMLElement | null)?.blur();
           setOrbitOpen(true);
@@ -7948,6 +8018,10 @@ export default function App() {
                         onEditorChange={changeEditor}
                         reviewAgent={reviewAgent}
                         onReviewAgentChange={changeReviewAgent}
+                        remote={{
+                          hereIds: hereSessionIds,
+                          onOpen: (hostId, id) => void openRemoteSession(hostId, id),
+                        }}
                       />
                     </div>
                   )}
