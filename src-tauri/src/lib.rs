@@ -1065,38 +1065,123 @@ fn cli_send(
     }
 }
 
-/// `tyba focus|close|resize <pane>`: o mesmo que o clique, o × e o arrasto
-/// da divisória no app, sobre o pane que o alvo nomeia.
+/// `tyba focus|close|resize|zoom|swap|move`: o mesmo que o clique, o × e o
+/// arrasto da divisória no app, sobre o pane que o alvo nomeia.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlResponse {
     use cli::{ControlResponse, EXIT_FAILURE};
 
     let state = app.state::<AppState>();
+    let respond = |result: Result<cli::LayoutResult, String>| match result
+        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+    {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e),
+    };
+    // `focus --<direção>`/`--back`: parte do foco do app, sem alvo.
+    if request.op == "focus" {
+        if let Some(direction) = request.direction.as_deref() {
+            let moved = match direction {
+                "back" => state.layout.focus_back(),
+                other => match layout::arrange::Direction::parse(other) {
+                    Some(dir) => state.layout.focus_direction(dir),
+                    None => return ControlResponse::error(cli::EXIT_USAGE, "direção desconhecida"),
+                },
+            };
+            let pane = match moved {
+                Ok(Some(pane)) => pane,
+                Ok(None) if direction == "back" => {
+                    return ControlResponse::error(EXIT_FAILURE, "não há foco anterior para voltar")
+                }
+                Ok(None) => {
+                    return ControlResponse::error(EXIT_FAILURE, "nenhum pane naquela direção")
+                }
+                Err(e) => return ControlResponse::error(EXIT_FAILURE, e.to_string()),
+            };
+            emit_layout(app, &state);
+            let session = state.layout.session_of_pane(pane);
+            return respond(Ok(cli::LayoutResult {
+                pane: session.map(|s| s.to_string()).unwrap_or_default(),
+                zoomed: None,
+            }));
+        }
+    }
     let sessions = state.sessions.list();
-    let pane = match cli::resolve_target(
-        &state.layout.state(),
-        &sessions,
-        request.target.as_deref().unwrap_or(""),
-    ) {
-        Ok(pane) => pane,
+    // O alvo como o dono digitou → (sessão, pane na tela).
+    let locate =
+        |target: Option<&str>| -> Result<(String, SessionId, layout::PaneId), ControlResponse> {
+            let pane = cli::resolve_target(&state.layout.state(), &sessions, target.unwrap_or(""))?;
+            pane.parse::<SessionId>()
+                .ok()
+                .and_then(|id| Some((pane.clone(), id, state.layout.pane_of_session(id)?)))
+                .ok_or_else(|| ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela"))
+        };
+    let (pane, session_id, pane_id) = match locate(request.target.as_deref()) {
+        Ok(found) => found,
         Err(response) => return response,
     };
-    let Some((session, pane_id)) = pane.parse::<SessionId>().ok().and_then(|id| {
-        let session = sessions.iter().find(|s| s.id == id)?;
-        Some((session, state.layout.pane_of_session(id)?))
-    }) else {
-        return ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela");
-    };
+    let mut zoomed = None;
     let done = match request.op.as_str() {
         "focus" => state
             .layout
             .focus_pane(pane_id)
             .map(|()| emit_layout(app, &state))
             .map_err(|e| e.to_string()),
-        "close" => match cli::close_refusal(session) {
-            Some(reason) => return ControlResponse::error(EXIT_FAILURE, reason),
-            None => close_pane_now(app, &state, pane_id),
+        "close" => {
+            let Some(session) = sessions.iter().find(|s| s.id == session_id) else {
+                return ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela");
+            };
+            match cli::close_refusal(session) {
+                Some(reason) => return ControlResponse::error(EXIT_FAILURE, reason),
+                None => close_pane_now(app, &state, pane_id),
+            }
+        }
+        "zoom" => match state.layout.toggle_zoom(pane_id) {
+            Ok(now) => {
+                zoomed = Some(now);
+                emit_layout(app, &state);
+                Ok(())
+            }
+            Err(layout::LayoutError::NotASplit(_)) => {
+                return ControlResponse::error(
+                    EXIT_FAILURE,
+                    "o pane está sozinho na aba; não há o que maximizar",
+                )
+            }
+            Err(e) => Err(e.to_string()),
         },
+        "swap" | "move" => {
+            let (_, _, other) = match locate(request.other.as_deref()) {
+                Ok(found) => found,
+                Err(response) => return response,
+            };
+            let result = if request.op == "swap" {
+                state.layout.swap_panes(pane_id, other)
+            } else {
+                let Some(side) = request
+                    .direction
+                    .as_deref()
+                    .and_then(layout::arrange::Direction::parse)
+                else {
+                    return ControlResponse::error(
+                        cli::EXIT_USAGE,
+                        "falta o lado (left, right, up, down)",
+                    );
+                };
+                let share = request.percent.map(|p| f64::from(p) / 100.0);
+                state.layout.move_pane(pane_id, other, side, share)
+            };
+            match result {
+                Ok(()) => {
+                    emit_layout(app, &state);
+                    Ok(())
+                }
+                Err(layout::LayoutError::SamePane(_)) => {
+                    return ControlResponse::error(EXIT_FAILURE, "os dois alvos são o mesmo pane")
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
         _ => match request.percent {
             Some(percent) => match state
                 .layout
@@ -1117,12 +1202,7 @@ fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
             None => return ControlResponse::error(cli::EXIT_USAGE, "falta o tamanho (10–90)"),
         },
     };
-    match done
-        .and_then(|()| serde_json::to_value(cli::LayoutResult { pane }).map_err(|e| e.to_string()))
-    {
-        Ok(value) => ControlResponse::ok(value),
-        Err(e) => ControlResponse::error(EXIT_FAILURE, e),
-    }
+    respond(done.map(|()| cli::LayoutResult { pane, zoomed }))
 }
 
 /// `tyba run [--wait] -- <comando>`: abre uma aba com um shell novo e digita o
@@ -7321,6 +7401,82 @@ fn focus_pane(
     Ok(())
 }
 
+/// Maximiza o pane na aba (ou desfaz). Devolve se ficou com zoom.
+#[tauri::command]
+fn toggle_pane_zoom(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: layout::PaneId,
+) -> Result<bool, String> {
+    let zoomed = state
+        .layout
+        .toggle_zoom(pane_id)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(zoomed)
+}
+
+/// Troca dois panes de lugar, sem mexer no foco.
+#[tauri::command]
+fn swap_panes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    a: layout::PaneId,
+    b: layout::PaneId,
+) -> Result<(), String> {
+    state.layout.swap_panes(a, b).map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Leva o pane para um lado de `anchor_id`, com a sessão de sempre.
+#[tauri::command]
+fn move_pane(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: layout::PaneId,
+    anchor_id: layout::PaneId,
+    side: layout::arrange::Direction,
+    share: Option<f64>,
+) -> Result<(), String> {
+    state
+        .layout
+        .move_pane(pane_id, anchor_id, side, share)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Foca o vizinho do pane com foco na direção pedida; `null` sem vizinho.
+#[tauri::command]
+fn focus_direction(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    direction: layout::arrange::Direction,
+) -> Result<Option<layout::PaneId>, String> {
+    let to = state
+        .layout
+        .focus_direction(direction)
+        .map_err(|e| e.to_string())?;
+    if to.is_some() {
+        emit_layout(&app, &state);
+    }
+    Ok(to)
+}
+
+/// Volta ao pane que tinha o foco antes; `null` sem histórico.
+#[tauri::command]
+fn focus_back(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<layout::PaneId>, String> {
+    let to = state.layout.focus_back().map_err(|e| e.to_string())?;
+    if to.is_some() {
+        emit_layout(&app, &state);
+    }
+    Ok(to)
+}
+
 #[tauri::command]
 fn set_split_ratio(
     app: AppHandle,
@@ -13009,7 +13165,10 @@ pub fn run() {
                         if request.op == "send" {
                             return cli_send(&control_app, &request, connected);
                         }
-                        if matches!(request.op.as_str(), "focus" | "close" | "resize") {
+                        if matches!(
+                            request.op.as_str(),
+                            "focus" | "close" | "resize" | "zoom" | "swap" | "move"
+                        ) {
                             return cli_layout(&control_app, &request);
                         }
                         let state = control_app.state::<AppState>();
@@ -13510,6 +13669,11 @@ pub fn run() {
             split_pane,
             close_pane,
             focus_pane,
+            toggle_pane_zoom,
+            swap_panes,
+            move_pane,
+            focus_direction,
+            focus_back,
             set_split_ratio,
             get_pref,
             ack_drift_warning,
@@ -14876,6 +15040,7 @@ mod tests {
                 view: None,
                 active_pane: None,
                 root: Some(root),
+                zoomed: None,
                 created_at: chrono::Utc::now(),
             })
             .collect();

@@ -952,6 +952,74 @@ fn layout_args_take_one_pane_and_resize_a_percent() {
 }
 
 #[test]
+fn zoom_swap_move_and_directional_focus_args() {
+    let zoom = parse_args(&args(&["zoom", "api"])).unwrap();
+    assert_eq!(
+        (zoom.request.op.as_str(), zoom.request.target.as_deref()),
+        ("zoom", Some("api"))
+    );
+
+    let swap = parse_args(&args(&["swap", "1", "3", "--json"])).unwrap();
+    assert_eq!(swap.request.target.as_deref(), Some("1"));
+    assert_eq!(swap.request.other.as_deref(), Some("3"));
+    assert!(swap.json);
+
+    let moved = parse_args(&args(&["move", "1", "right", "api", "30%"])).unwrap();
+    assert_eq!(moved.request.target.as_deref(), Some("1"));
+    assert_eq!(moved.request.direction.as_deref(), Some("right"));
+    assert_eq!(moved.request.other.as_deref(), Some("api"));
+    assert_eq!(moved.request.percent, Some(30));
+    let plain = parse_args(&args(&["move", "1", "up", "2"])).unwrap();
+    assert_eq!(plain.request.percent, None);
+
+    for dir in ["left", "right", "up", "down", "back"] {
+        let focus = parse_args(&args(&["focus", &format!("--{dir}")])).unwrap();
+        assert_eq!(focus.request.direction.as_deref(), Some(dir));
+        assert_eq!(focus.request.target, None);
+    }
+    // Sem direção, `focus` segue pedindo um pane.
+    assert_eq!(
+        parse_args(&args(&["focus", "api"]))
+            .unwrap()
+            .request
+            .direction,
+        None
+    );
+
+    for bad in [
+        &["zoom"][..],
+        &["zoom", "1", "2"],
+        &["swap", "1"],
+        &["swap", "1", "2", "3"],
+        &["move", "1", "right"],
+        &["move", "1", "sideways", "2"],
+        &["move", "1", "left", "2", "95"],
+        &["move", "1", "left", "2", "30", "x"],
+        &["focus", "--left", "api"],
+        &["focus", "--left", "--back"],
+        &["zoom", "--left"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn layout_result_json_only_carries_zoomed_for_zoom() {
+    let plain = serde_json::to_value(LayoutResult {
+        pane: "p".into(),
+        zoomed: None,
+    })
+    .unwrap();
+    assert_eq!(plain, serde_json::json!({"pane": "p"}));
+    let zoom = serde_json::to_value(LayoutResult {
+        pane: "p".into(),
+        zoomed: Some(true),
+    })
+    .unwrap();
+    assert_eq!(zoom, serde_json::json!({"pane": "p", "zoomed": true}));
+}
+
+#[test]
 fn close_refuses_an_agent_that_is_working_or_waiting_like_the_app_asks() {
     let agent = |status| Session {
         status,

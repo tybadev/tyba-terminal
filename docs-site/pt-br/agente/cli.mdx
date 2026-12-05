@@ -15,6 +15,10 @@ Todo pane do TYBA tem o comando `tyba` no `PATH`. Ele fala com o app **aberto**:
 | `tyba focus <pane>` | Leva o foco para o pane |
 | `tyba close <pane>` | Fecha o pane, como o × do app |
 | `tyba resize <pane> <N>` | O pane passa a ocupar N% (10 a 90) do split em volta |
+| `tyba swap <pane> <pane>` | Troca os dois panes de lugar, sem mexer no foco |
+| `tyba move <pane> <lado> <outro> [N]` | Leva o pane para um lado (`left`, `right`, `up`, `down`) de outro, com o mesmo processo |
+| `tyba focus --left` (`--right`, `--up`, `--down`, `--back`) | Foca o vizinho naquela direção, ou volta ao foco anterior |
+| `tyba zoom <pane>` | Maximiza o pane na aba; de novo, desfaz |
 
 Todo comando aceita `--json`, com campos estáveis: versões novas só acrescentam.
 
@@ -61,6 +65,8 @@ tyba resize 2 30
 ```
 
 Fazem o mesmo que o clique, o × e o arrasto da divisória no app. O `close` recusa um pane com agente rodando ou esperando você, que o app perguntaria antes de fechar: feche esse pelo app. O `resize` sai com 1 se o pane estiver sozinho na aba.
+
+O `move` leva o pane, com o processo dele, para junto de outro, até em outra aba; de onde ele saiu fecha como o ×. O `N` opcional é quanto ele ocupa ali. O `focus --left` (e as outras direções) vai para o vizinho mais próximo daquele lado, sem dar a volta; o `--back` volta ao pane que tinha o foco antes.
 
 ## Segurança
 
