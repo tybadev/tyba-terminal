@@ -760,6 +760,8 @@ fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
         .retain(&layout::open_log_containers(&snapshot));
     // E o shell/logs da tela de Docker, se a tela fechou por qualquer caminho.
     release_docker_screen_sessions(state, &snapshot);
+    // O `tyba events` fica sabendo junto com a tela.
+    cli::events::hub().layout_changed(&snapshot, || state.sessions.list());
     let _ = app.emit(layout::EVENT_CHANGED, snapshot);
     let _ = state.repo_reconcile.send(());
 }
@@ -13003,11 +13005,15 @@ pub fn run() {
                 let control_app = app.handle().clone();
                 let control_handler: cli::server::ControlHandler =
                     Arc::new(move |request, connected| {
+                        // Com `idempotency_key`, repetir devolve a resposta
+                        // anterior em vez de digitar de novo.
                         if request.op == "run" {
-                            return cli_run(&control_app, &request, connected);
+                            return cli::idempotency::cache()
+                                .run(&request, || cli_run(&control_app, &request, connected));
                         }
                         if request.op == "send" {
-                            return cli_send(&control_app, &request, connected);
+                            return cli::idempotency::cache()
+                                .run(&request, || cli_send(&control_app, &request, connected));
                         }
                         if matches!(request.op.as_str(), "focus" | "close" | "resize") {
                             return cli_layout(&control_app, &request);
@@ -13020,9 +13026,18 @@ pub fn run() {
                             |id| state.pty_pool.scrollback_lines(id),
                         )
                     });
-                match cli::server::ControlServer::bind(
+                let events_app = app.handle().clone();
+                let events = cli::server::EventsFeed {
+                    hub: cli::events::hub().clone(),
+                    state: Arc::new(move || {
+                        let state = events_app.state::<AppState>();
+                        (state.layout.state(), state.sessions.list())
+                    }),
+                };
+                match cli::server::ControlServer::bind_with_events(
                     &cli::resolve_control_socket_path(),
                     control_handler,
+                    Some(events),
                 ) {
                     Ok(server) => {
                         app.manage(server);
