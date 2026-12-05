@@ -774,6 +774,7 @@ fn dispose_shells(state: &State<'_, AppState>, ids: &[SessionId]) {
             ) {
                 end_ssh_session_on_host(state, &s);
                 state.sessions.dispose(&state.pty_pool, *id);
+                REMOTE_MARKS.lock().closed(*id);
             }
         }
     }
@@ -880,6 +881,7 @@ fn dispose_all(app: &AppHandle, state: &State<'_, AppState>, ids: &[SessionId]) 
             end_ssh_session_on_host(state, &s);
         }
         state.sessions.dispose(&state.pty_pool, *id);
+        REMOTE_MARKS.lock().closed(*id);
     }
 }
 
@@ -1343,6 +1345,11 @@ fn session_exited(app: &AppHandle, id: SessionId) {
     // de saída.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(daemon) = state.pty_pool.release_dropped(id) {
+        // Caiu no meio do "Desanexar": não há volta a esperar nem `Kill` a
+        // mandar — a sessão segue lá, como o dono pediu.
+        if REMOTE_MARKS.lock().is_detached(id) {
+            return;
+        }
         let (back, decision) = crate::remote::back::Back::dropped(std::time::Instant::now());
         let cycle = NEXT_BACK_CYCLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(dropped) = app.try_state::<DroppedOnHost>() {
@@ -2576,11 +2583,7 @@ async fn remote_session_open(
                 crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
             })?;
         drop(opening);
-        if info.attached {
-            if let Some(elsewhere) = app.try_state::<RemoteElsewhere>() {
-                elsewhere.0.lock().insert(session.id);
-            }
-        }
+        REMOTE_MARKS.lock().opened(session.id, info.attached);
         Ok(RemoteOpened {
             session,
             elsewhere: info.attached,
@@ -2594,22 +2597,56 @@ async fn remote_session_open(
 /// O daemon v7 só diz se há alguém anexado, sem contar quantos: depois de
 /// abrir, este app conta como um deles, e um outro que chegue ou saia depois
 /// não muda a marca.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+///
+/// E as desanexadas (gate C1 do R2): uma sonda da volta que já estava no ar
+/// e religa depois do "Desanexar" só solta — o `Kill` é da aba fechada. A
+/// marca vale até a sessão abrir de novo aqui.
 #[derive(Default)]
-struct RemoteElsewhere(parking_lot::Mutex<std::collections::HashSet<SessionId>>);
+struct RemoteMarks {
+    elsewhere: std::collections::HashSet<SessionId>,
+    detached: std::collections::HashSet<SessionId>,
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+impl RemoteMarks {
+    /// Aberta aqui: com outro cliente lá (`attached`) ou sozinha.
+    fn opened(&mut self, id: SessionId, attached: bool) {
+        self.detached.remove(&id);
+        if attached {
+            self.elsewhere.insert(id);
+        } else {
+            self.elsewhere.remove(&id);
+        }
+    }
+
+    /// O dono desanexou: antes de soltar o PTY, para a sonda tardia achar.
+    fn detaching(&mut self, id: SessionId) {
+        self.elsewhere.remove(&id);
+        self.detached.insert(id);
+    }
+
+    /// A aba fechou (fechar encerra lá): a faixa não tem mais de quem falar.
+    fn closed(&mut self, id: SessionId) {
+        self.elsewhere.remove(&id);
+    }
+
+    fn is_detached(&self, id: SessionId) -> bool {
+        self.detached.contains(&id)
+    }
+}
+
+static REMOTE_MARKS: std::sync::LazyLock<parking_lot::Mutex<RemoteMarks>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// As abas de host marcadas "também aberta em outro TYBA" que seguem aqui.
 #[tauri::command]
 fn remote_elsewhere_sessions(app: AppHandle) -> Vec<SessionId> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(elsewhere) = app.try_state::<RemoteElsewhere>() {
-        let state = app.state::<AppState>();
-        let mut marked = elsewhere.0.lock();
-        marked.retain(|id| state.sessions.get(*id).is_some());
-        return marked.iter().copied().collect();
-    }
-    let _ = app;
-    Vec::new()
+    let state = app.state::<AppState>();
+    let mut marks = REMOTE_MARKS.lock();
+    marks
+        .elsewhere
+        .retain(|id| state.sessions.get(*id).is_some());
+    marks.elsewhere.iter().copied().collect()
 }
 
 /// "Desanexar" a aba de host `id` (decisão 5 do R2): a aba fecha e a sessão
@@ -2627,6 +2664,10 @@ fn remote_session_detach(app: AppHandle, id: SessionId) -> Result<(), crate::err
     if !is_remote {
         return Err(crate::error::AppError::new("remote.not_a_host_session"));
     }
+    // A marca vem antes de tudo: uma queda que chegue entre a remoção da
+    // entrada e o `detach_on_host` não recria a entrada (`session_exited`),
+    // e a sonda já no ar solta em vez de matar (`conduct_back`).
+    REMOTE_MARKS.lock().detaching(id);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         // Antes do `dispose`: sem a entrada, o `on_orphaned` não manda `Kill`.
@@ -2634,9 +2675,6 @@ fn remote_session_detach(app: AppHandle, id: SessionId) -> Result<(), crate::err
             dropped.0.lock().remove(&id);
         }
         state.pty_pool.detach_on_host(id);
-        if let Some(elsewhere) = app.try_state::<RemoteElsewhere>() {
-            elsewhere.0.lock().remove(&id);
-        }
     }
     // O PTY já saiu do pool: o `dispose` não acha o que matar.
     dispose_session_now(&app, &state, id);
@@ -2771,11 +2809,13 @@ fn conduct_back(
                     match apply_back(&app, id, Some(cycle), |b| b.probed(token, verdict, now)) {
                         Some((cycle, next)) => conduct_back(app, id, cycle, next),
                         // Religou, mas a queda já não era esta: a aba fechou
-                        // no meio da sonda. Fechar encerra lá (decisão 5).
+                        // no meio da sonda. Fechar encerra lá (decisão 5);
+                        // desanexar só solta (gate C1).
                         None if verdict == crate::remote::back::Verdict::Back => {
                             let state = app.state::<AppState>();
                             if state.sessions.get(id).is_none() {
-                                let _ = state.pty_pool.kill(id);
+                                let detached = REMOTE_MARKS.lock().is_detached(id);
+                                state.pty_pool.settle_late_back(id, detached);
                             }
                         }
                         None => {}
@@ -2864,6 +2904,9 @@ fn kill_dropped_on_host(app: &AppHandle, session: &Session) {
     let SessionKind::Remote { host_id } = &session.kind else {
         return;
     };
+    if REMOTE_MARKS.lock().is_detached(session.id) {
+        return;
+    }
     let Some(daemon) = app
         .try_state::<DroppedOnHost>()
         .and_then(|dropped| dropped.0.lock().remove(&session.id))
@@ -3205,6 +3248,7 @@ fn edit_host(
     let id = host.id.clone();
     if changed {
         forget_daemon(&id)?;
+        forget_guard_quiet(store, &id)?;
     }
     let saved = save_host(store, home, host, confirmed, written)?;
     // De novo depois de gravar (re-gate do #518): um `connect` que correu
@@ -3214,6 +3258,19 @@ fn edit_host(
         forget_daemon(&id)?;
     }
     Ok(saved)
+}
+
+/// "Não avisar em <host>" da faixa do guarda-corpo parcial (decisão 10 do
+/// R2): uma chave por Host, gravada pelo front. Vale para aquele servidor,
+/// como o consentimento: destino mudado ou host apagado a esquecem.
+fn guard_quiet_key(host_id: &str) -> String {
+    format!("pref.remote_guard_quiet.{host_id}")
+}
+
+fn forget_guard_quiet(store: &Store, host_id: &str) -> Result<(), crate::error::AppError> {
+    store
+        .set_setting(&guard_quiet_key(host_id), "")
+        .map_err(store_err)
 }
 
 /// O mesmo servidor? hostname, usuário, porta e salto.
@@ -3232,6 +3289,7 @@ fn remove_host_and_daemon(
     forget_daemon: &dyn Fn(&str) -> Result<(), crate::error::AppError>,
 ) -> Result<(), crate::error::AppError> {
     forget_daemon(id)?;
+    forget_guard_quiet(store, id)?;
     store.remove_host(id).map_err(store_err)
 }
 
@@ -12849,7 +12907,6 @@ pub fn run() {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 app.manage(DroppedOnHost::default());
-                app.manage(RemoteElsewhere::default());
                 let handle = app.handle().clone();
                 sessions.on_orphaned(move |session| kill_dropped_on_host(&handle, session));
             }
@@ -13723,6 +13780,29 @@ mod hermetic_git_tests {
 mod tests {
     use super::*;
 
+    /// Gate do R2 (C1, marca velha): as marcas de "outro TYBA" e de
+    /// "desanexada" seguem a aba, e abrir de novo limpa as duas.
+    #[test]
+    fn marcas_da_aba_de_host_seguem_abrir_desanexar_e_fechar() {
+        let id = uuid::Uuid::new_v4();
+        let mut marks = RemoteMarks::default();
+        marks.opened(id, true);
+        assert!(marks.elsewhere.contains(&id));
+        marks.detaching(id);
+        assert!(marks.is_detached(id), "a sonda tardia só solta");
+        assert!(!marks.elsewhere.contains(&id));
+        marks.opened(id, false);
+        assert!(!marks.is_detached(id), "de volta aqui: fechar encerra lá");
+        assert!(!marks.elsewhere.contains(&id), "sozinha não tem faixa");
+        marks.opened(id, true);
+        marks.closed(id);
+        assert!(
+            !marks.elsewhere.contains(&id),
+            "fechada não deixa marca velha"
+        );
+        assert!(!marks.is_detached(id));
+    }
+
     /// Gate do #490 (dono, 2026-12-01): o shell da grade que o "Encerrar
     /// todas as sessões" derrubou fica na aba mostrando o fim — layout igual,
     /// sessão no banco. O que saiu sozinho (`exit`) fecha a aba, como antes.
@@ -14117,6 +14197,34 @@ mod tests {
         user.username = Some("outro".into());
         edit_host(&store, Some(home.path()), user, None, &|| {}, &forget).unwrap();
         assert!(!kept());
+    }
+
+    /// Gate do R2 (S3): "Não avisar em <host>" era para aquele servidor;
+    /// destino mudado ou host apagado volta a avisar. Nota não muda nada.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn destino_mudado_volta_a_avisar_do_guarda_corpo() {
+        let store = Store::open_in_memory().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = save_new_host(&store, Some(home.path()), host_form("g"), None, &|| {}).unwrap();
+        let forget = |_: &str| Ok(());
+        let key = guard_quiet_key(&host.id);
+        let quiet = || store.get_setting(&key).unwrap().is_some_and(|v| v == "1");
+        store.set_setting(&key, "1").unwrap();
+
+        let mut notes = host.clone();
+        notes.notes = Some("só nota".into());
+        edit_host(&store, Some(home.path()), notes, None, &|| {}, &forget).unwrap();
+        assert!(quiet(), "nota não muda o servidor");
+
+        let mut moved = host.clone();
+        moved.hostname = "outro.exemplo".into();
+        edit_host(&store, Some(home.path()), moved, None, &|| {}, &forget).unwrap();
+        assert!(!quiet(), "servidor novo, aviso de volta");
+
+        store.set_setting(&key, "1").unwrap();
+        remove_host_and_daemon(&store, &host.id, &forget).unwrap();
+        assert!(!quiet(), "host apagado não deixa a chave");
     }
 
     /// Re-gate do #518 (2): destino mudado esquece antes E depois de gravar

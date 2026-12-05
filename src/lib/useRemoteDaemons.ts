@@ -9,6 +9,10 @@ import {
 } from "./ipc";
 import { daemonReady } from "./remoteDaemon";
 import { IS_WINDOWS } from "./platform";
+import { createHelloCache } from "./remoteHelloCache";
+
+/** Uma consulta por Host a cada 10 s, por mais que o ⌘T abra (gate C3). */
+const helloList = createHelloCache(remoteDaemonHelloList, 10_000);
 
 /** O daemon de um Host pronto (R2, decisão 2) e as sessões dele. */
 export interface ReadyDaemon {
@@ -47,7 +51,7 @@ export function useRemoteDaemons(active: boolean): Record<string, ReadyDaemon> {
         for (const [hostId, daemon] of Object.entries(states)) {
           apply(hostId, daemon);
           if (!daemonReady(daemon)) continue;
-          void remoteDaemonHelloList(hostId)
+          void helloList(hostId)
             .then((list) => {
               if (!alive || list.state !== "listed") return;
               setReady((prev) =>

@@ -753,3 +753,48 @@ fn desanexar_larga_a_aba_e_a_sessao_segue_la() {
     pool.write(id, b"de-volta\n").expect("escreve");
     wait_screen(&pool, id, "de-volta");
 }
+
+/// Gate C1: "Desanexar" com a sonda da volta em curso. A sonda termina
+/// depois, religa no mesmo id e acha a aba fora: tem de soltar, não matar.
+#[test]
+fn sonda_tardia_depois_de_desanexar_solta_e_nao_mata() {
+    let daemon = Daemon::start();
+    let (client, _) = host_client(&daemon);
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let id = PtyId::new_v4();
+    pool.spawn_on_host(
+        app.handle().clone(),
+        id,
+        &client,
+        remote_spawn("printf pronto; cat"),
+        Box::new(()),
+        80,
+        24,
+        &kind(),
+        Box::new(|| {}),
+    )
+    .expect("nasce no host");
+    wait_screen(&pool, id, "pronto");
+    assert!(pool.detach_on_host(id), "o dono desanexou");
+    // A sonda que já estava no ar religa depois do Desanexar.
+    let _late = come_back(&pool, &app, &daemon, id);
+    pool.settle_late_back(id, true);
+    assert!(!pool.is_alive(id), "a aba não volta");
+    wait_until("solta lá, sem matar", || {
+        daemon
+            .table()
+            .iter()
+            .any(|p| p.id == id && p.exited.is_none() && !p.attached)
+    });
+
+    // A aba fechada (não desanexada) encerra lá, como antes.
+    let _late = come_back(&pool, &app, &daemon, id);
+    pool.settle_late_back(id, false);
+    wait_until("fechar encerra lá", || {
+        !daemon
+            .table()
+            .iter()
+            .any(|p| p.id == id && p.exited.is_none())
+    });
+}

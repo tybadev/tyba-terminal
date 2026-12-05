@@ -3470,6 +3470,18 @@ impl PtyPool {
     /// pool SEM matar nada lá, como no ⌘Q sem `processed` — o `Detach` vai
     /// na hora, a thread emissora acaba sem `on_exit` e o daemon conta como
     /// visto o que mandou. `false`: `id` não é sessão de host deste pool.
+    /// A sonda da volta religou `id`, mas a aba já não está aqui (R2): a
+    /// aba fechada encerra lá (decisão 5); a desanexada (`detached`) só
+    /// solta, e a sessão segue viva na lista do daemon.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn settle_late_back(&self, id: PtyId, detached: bool) {
+        if detached {
+            self.detach_on_host(id);
+        } else {
+            let _ = self.kill(id);
+        }
+    }
+
     /// O handle cai fora da trava `ptys` (a fila larga o link).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn detach_on_host(&self, id: PtyId) -> bool {

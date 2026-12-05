@@ -962,8 +962,10 @@ function revealPane(el: HTMLElement, from: string) {
   });
 }
 
-/** Hosts em que a faixa do guarda-corpo parcial não aparece (decisão 10 do R2). */
-const REMOTE_GUARD_QUIET_KEY = "pref.remote_guard_quiet";
+/** "Não avisar em <host>" da faixa do guarda-corpo parcial (decisão 10 do
+ * R2). A mesma chave do `guard_quiet_key` do core, que a esquece quando o
+ * destino do Host muda. */
+const remoteGuardQuietKey = (hostId: string) => `pref.remote_guard_quiet.${hostId}`;
 
 export default function App() {
   const { t, i18n } = useTranslation();
@@ -4071,22 +4073,40 @@ export default function App() {
   // Decisão 10: "Entendi" vale para a sessão; "Não avisar em <host>" fica
   // gravado por Host.
   const [guardDismissed, setGuardDismissed] = useState<ReadonlySet<SessionId>>(new Set());
+  // Uma chave por Host, que o core esquece quando o destino muda (S3).
   const [guardQuietHosts, setGuardQuietHosts] = useState<ReadonlySet<string>>(new Set());
+  // Ordem das leituras e escritas: um "Não avisar" clicado depois que a
+  // leitura começou não some quando ela volta (gate do R2).
+  const guardQuietSeq = useRef(0);
+  const guardQuietWrites = useRef(new Map<string, number>());
   useEffect(() => {
     if (!bootReady) return;
-    void getPref(REMOTE_GUARD_QUIET_KEY)
-      .then((raw) => {
-        const ids: unknown = raw ? JSON.parse(raw) : [];
-        if (Array.isArray(ids)) setGuardQuietHosts(new Set(ids.filter((x) => typeof x === "string")));
-      })
-      .catch(() => {});
-  }, [bootReady]);
-  const quietGuardOn = useCallback((hostId: string) => {
-    setGuardQuietHosts((prev) => {
-      const next = new Set(prev).add(hostId);
-      void setPref(REMOTE_GUARD_QUIET_KEY, JSON.stringify([...next])).catch(() => {});
-      return next;
+    let alive = true;
+    const started = ++guardQuietSeq.current;
+    void Promise.all(
+      sshHosts.map((h) =>
+        getPref(remoteGuardQuietKey(h.id))
+          .then((v) => (v === "1" ? h.id : null))
+          .catch(() => null),
+      ),
+    ).then((ids) => {
+      if (!alive) return;
+      setGuardQuietHosts((prev) => {
+        const next = new Set(ids.filter((x): x is string => x !== null));
+        for (const id of prev) {
+          if ((guardQuietWrites.current.get(id) ?? 0) > started) next.add(id);
+        }
+        return next;
+      });
     });
+    return () => {
+      alive = false;
+    };
+  }, [bootReady, sshHosts]);
+  const quietGuardOn = useCallback((hostId: string) => {
+    guardQuietWrites.current.set(hostId, ++guardQuietSeq.current);
+    setGuardQuietHosts((prev) => new Set(prev).add(hostId));
+    void setPref(remoteGuardQuietKey(hostId), "1").catch(() => {});
   }, []);
 
   // R2: a sessão no daemon do TYBA de um Host vira uma aba (`id` nulo: uma
@@ -4100,15 +4120,19 @@ export default function App() {
           ? await remoteSessionOpen(hostId, id)
           : { session: await remoteSessionCreate(hostId, 100, 30), elsewhere: false };
         const session = opened.session;
-        if (opened.elsewhere) refreshRemoteElsewhere();
+        // Sempre: a marca do core vale para este id agora (com ou sem outro
+        // TYBA), e o espelho não guarda a de uma aba fechada antes.
+        refreshRemoteElsewhere();
         setSessions((prev) =>
           prev.some((x) => x.id === session.id) ? prev : [...prev, session],
         );
         try {
           await createTab(session.id, activeWorkspace?.id);
         } catch (e) {
-          // A nova nasceu agora: sem aba, encerra lá. A aberta segue viva lá.
+          // A nova nasceu agora: sem aba, encerra lá. A aberta segue viva
+          // lá, desanexada (sem aba, ninguém a fecharia).
           if (!id) void disposeSession(session.id).catch(() => {});
+          else void remoteSessionDetach(session.id).catch(() => {});
           throw e;
         }
         setPasswordNote((prev) => (prev?.hostId === hostId ? null : prev));
@@ -4591,6 +4615,9 @@ export default function App() {
       const ws = layout.workspaces.find((w) => w.id === id);
       const running = ws ? workspaceRunningAgent(ws, sessionById) : null;
       if (!(await confirmCloseWithRunningAgent(running))) return;
+      // Decisão 5: uma aba de host com outro TYBA nela confirma uma vez.
+      const bound = ws?.tabs.flatMap((tab) => (tab.root ? leafSessions(tab.root) : [])) ?? [];
+      if (!(await confirmCloseRemote(bound))) return;
       // O core recusa fechar sessão aberta em outro TYBA: a recusa vira aviso.
       try {
         await closeWorkspace(id);
@@ -4600,7 +4627,7 @@ export default function App() {
       }
       await refreshSessions();
     },
-    [layout.workspaces, sessionById, confirmCloseWithRunningAgent, refreshSessions, t],
+    [layout.workspaces, sessionById, confirmCloseWithRunningAgent, confirmCloseRemote, refreshSessions, t],
   );
 
   /** Editores com alteração não salva que fechar esta aba levaria junto: o
@@ -6617,7 +6644,11 @@ export default function App() {
             <button
               aria-label={t("closePane")}
               title={t("closePane")}
-              onClick={() => void closePaneAnimated(paneRect.pane).catch(() => {})}
+              onClick={() =>
+                void confirmCloseRemote([s.id]).then((go) =>
+                  go ? closePaneAnimated(paneRect.pane).catch(() => {}) : undefined,
+                )
+              }
               className="ml-auto flex size-4 shrink-0 items-center justify-center rounded-[4px] opacity-0 transition-opacity hover:bg-tyba-text/[.08] hover:text-tyba-text focus-visible:opacity-100 group-hover/ph:opacity-100"
             >
               <X size={12} />
