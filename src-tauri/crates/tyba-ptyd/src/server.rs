@@ -242,6 +242,7 @@ impl Server {
                 rows,
                 meta,
                 sweep,
+                label,
             } => Frame::new(
                 match self.host.spawn(SpawnSpec {
                     id,
@@ -252,6 +253,7 @@ impl Server {
                     rows,
                     meta,
                     sweep,
+                    label,
                 }) {
                     Ok(pid) => Reply::Spawned { seq, pid },
                     Err(SpawnError::Refused(message)) => Reply::Error { seq, message },
@@ -265,6 +267,7 @@ impl Server {
                 cols,
                 rows,
             } => done(seq, self.host.resize(id, cols, rows)),
+            Request::Label { seq, id, label } => done(seq, self.host.set_label(id, label)),
             Request::Kill { seq, id } => done(seq, self.host.kill(id)),
             Request::List { seq } => Frame::new(Reply::Ptys {
                 seq,

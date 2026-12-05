@@ -793,12 +793,14 @@ impl SessionManager {
         host_id: String,
         alias: &str,
         link: Arc<crate::remote::link::Link>,
-        spawn: crate::daemon::client::RemoteSpawn,
+        mut spawn: crate::daemon::client::RemoteSpawn,
         cols: u16,
         rows: u16,
         on_exit: impl FnOnce(SessionId) + Send + 'static,
     ) -> Result<Session, PtyError> {
         let client = Arc::clone(link.client());
+        // Decisão 13: a lista de outro TYBA mostra a sessão pelo nome da aba.
+        spawn.label = Some(redact::redact(alias).into_owned());
         // Regra 18: o histórico do que for digitado ali é do Host.
         crate::history::bind_session_host(&id.to_string(), &host_id);
         // Regra 25: o `$PATH` que o shell de lá reportar é do servidor; sem
@@ -1010,6 +1012,11 @@ impl SessionManager {
         if owner == SessionOwner::Orbit {
             pty_pool.set_ephemeral(id);
         }
+        // Decisão 13 do R2: no daemon, a sessão leva o nome da aba, para a
+        // lista de um TYBA de outro computador.
+        // Redigido como o título que vai ao banco (princípio 10): o daemon o
+        // mostra a quem lista, inclusive um TYBA de outro computador.
+        pty_pool.set_label(id, redact::redact(&title).into_owned());
 
         // O tipo vai junto porque o palpite de tela depende dele: sessão de
         // agente do TYBA não recebe nenhum, e a sessão só entra no mapa DEPOIS

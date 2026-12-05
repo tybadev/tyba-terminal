@@ -1108,6 +1108,25 @@ mod tests {
             ),
         );
         assert!(screen.contains("|sem]"), "token daqui foi junto: {screen}");
+        // v7: o nome da aba vai ao daemon de lá pela fila da aba.
+        pool.relabel(id, Some("api".into()));
+        let lister = DaemonClient::connect(&_daemon.socket()).unwrap();
+        let started = Instant::now();
+        while lister
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.label)
+            .as_deref()
+            != Some("api")
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "o nome não chegou lá"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         pool.kill(id).unwrap();
     }
 

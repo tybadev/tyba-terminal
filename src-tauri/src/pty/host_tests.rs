@@ -104,6 +104,7 @@ fn host_client(daemon: &Daemon) -> (Arc<DaemonClient>, Arc<AtomicBool>) {
 
 fn remote_spawn(script: &str) -> RemoteSpawn {
     RemoteSpawn {
+        label: None,
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         env: vec![("PATH".into(), "/usr/bin:/bin".into())],
         cwd: None,
@@ -375,6 +376,7 @@ fn resize_recusado_la_e_pedido_de_novo() {
                 }
             }),
             line_echo: Box::new(|| None),
+            label: Box::new(|_| Ok(())),
             keep: Box::new(()),
         },
         Arc::new(parking_lot::Mutex::new(Box::new(std::io::sink()))),
