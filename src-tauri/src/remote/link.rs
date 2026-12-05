@@ -368,7 +368,15 @@ impl Drop for Link {
         }
         // Sem isto o canal do forward seguraria o daemon de lá (o `-O
         // cancel` não fecha canal aberto).
-        self.client.close_control();
+        let left = self.client.close_control();
+        if let (false, Some(inner)) = (left.is_empty(), self.registry.upgrade()) {
+            inner.left_behind(
+                &self.host_id,
+                &self.forgotten,
+                self.client.daemon_id(),
+                left,
+            );
+        }
     }
 }
 
@@ -387,6 +395,9 @@ struct Host {
     forgotten: Arc<AtomicBool>,
     /// Os sockets locais dos forwards que os links desta entrada abriram.
     forwards: Vec<PathBuf>,
+    /// `spawn` sem dono que um link largado do daemon `daemon` não matou
+    /// (a conexão dele já tinha caído): o próximo link do MESMO daemon mata.
+    left_behind: Vec<uuid::Uuid>,
 }
 
 type Sink = Arc<dyn Fn(LinkEvent) + Send + Sync>;
@@ -469,6 +480,43 @@ impl Inner {
         };
         if released {
             self.emit(host_id, LinkState::Released, None);
+        }
+    }
+
+    /// O link largado do daemon `daemon` deixou `ids` sem matar. Com um link
+    /// de pé no mesmo daemon, ele mata agora; sem, ficam para o próximo
+    /// (`connect`). Daemon de outro (host esquecido, daemon trocado): as
+    /// sessões dele não existem mais, nada a matar. A entrada tem de ser a
+    /// mesma do link largado (`forgotten`), não só o mesmo pid: esquecido o
+    /// host, o destino novo pode ter um daemon de pid igual (gate do 5a). O
+    /// `Arc` do link de pé sai da trava antes de qualquer coisa (pode ser o
+    /// último).
+    fn left_behind(
+        &self,
+        host_id: &str,
+        forgotten: &Arc<AtomicBool>,
+        daemon: DaemonId,
+        ids: Vec<uuid::Uuid>,
+    ) {
+        let same =
+            |host: &Host| Arc::ptr_eq(&host.forgotten, forgotten) && host.daemon == Some(daemon);
+        let current = {
+            let hosts = self.hosts.lock();
+            match hosts.get(host_id).filter(|h| same(h)) {
+                Some(host) => host.current.upgrade(),
+                None => return,
+            }
+        };
+        // Um link que caiu e ainda é segurado não tem por onde matar. O
+        // `Arc` dele cai aqui, fora da trava.
+        match current {
+            Some(link) if !link.client.is_closed() => kill_left_behind(link, ids),
+            other => {
+                drop(other);
+                if let Some(host) = self.hosts.lock().get_mut(host_id).filter(|h| same(h)) {
+                    host.left_behind.extend(ids);
+                }
+            }
         }
     }
 
@@ -665,6 +713,14 @@ impl Inner {
     }
 }
 
+/// Mata `ids` pelo cliente de `link` numa thread: é rede, e quem chama
+/// pode estar no `Drop` de outro link.
+fn kill_left_behind(link: Arc<Link>, ids: Vec<uuid::Uuid>) {
+    let _ = std::thread::Builder::new()
+        .name("tyba-remote-left-behind".into())
+        .spawn(move || link.client.kill_left_behind(ids));
+}
+
 /// O registro dos links, um por host (`host_id` do banco; `alias` o do
 /// `tyba.conf`). No app vive no estado do Tauri (`app.state::<Links>()`).
 #[derive(Clone)]
@@ -724,6 +780,7 @@ impl Links {
                 return Err(e);
             }
         };
+        let left_over;
         let link = {
             let mut hosts = self.inner.hosts.lock();
             // A entrada tem de ser a mesma que o `connect` leu: esquecida e
@@ -741,6 +798,9 @@ impl Links {
             let id = opened.client.daemon_id();
             let replaced = host.daemon.is_some_and(|before| before != id);
             host.daemon = Some(id);
+            // De outro daemon, as sessões deixadas não existem mais.
+            let left = std::mem::take(&mut host.left_behind);
+            left_over = (!replaced).then_some(left).filter(|l| !l.is_empty());
             host.generation = self.inner.generations.fetch_add(1, Ordering::SeqCst);
             if let Some(local) = opened.forward.as_ref().map(ForwardGuard::local) {
                 if !host.forwards.iter().any(|f| f == local) {
@@ -769,6 +829,10 @@ impl Links {
             self.inner.set(host_id, LinkState::Gone, None);
         }
         self.inner.set(host_id, LinkState::Up, Some(link.via));
+
+        if let Some(ids) = left_over {
+            kill_left_behind(Arc::clone(&link), ids);
+        }
 
         let registry = Arc::downgrade(&self.inner);
         let (host, generation) = (host_id.to_string(), link.generation);
@@ -1296,6 +1360,102 @@ mod tests {
             [LinkState::Released, LinkState::Connecting, LinkState::Up]
         );
         link.client().list().unwrap();
+    }
+
+    /// Gate do 3b-3: o `spawn` sem resposta quando o master cai. O link
+    /// largado não tem por onde matar; o próximo link do mesmo daemon mata.
+    #[test]
+    fn spawn_sem_dono_do_link_caido_morre_pelo_proximo() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, _) = links(&host);
+        let alive = |id: Uuid| {
+            DaemonClient::connect(&daemon.socket())
+                .unwrap()
+                .list()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == id && p.exited.is_none())
+        };
+
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        let id = Uuid::new_v4();
+        let pair = link
+            .client()
+            .spawn_remote(
+                id,
+                remote_spawn("sleep 30"),
+                PtySize::default(),
+                Sweep::Never,
+            )
+            .unwrap();
+        drop(pair);
+        link.client().lose_spawn_answer(id);
+        kill_master(&host);
+        wait_state(&links, LinkState::Down);
+        drop(link);
+        assert!(alive(id), "sem conexão, nada morreu ainda");
+
+        let _back = links.connect("h1", "host-de-teste").unwrap();
+        wait_until("o próximo link mata o que ficou", || !alive(id));
+    }
+
+    /// Um link caído com um `spawn` sem resposta, no daemon `daemon`.
+    fn link_com_spawn_perdido(links: &Links, host: &FakeHost) -> (Arc<Link>, Uuid) {
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        let id = Uuid::new_v4();
+        drop(
+            link.client()
+                .spawn_remote(
+                    id,
+                    remote_spawn("sleep 30"),
+                    PtySize::default(),
+                    Sweep::Never,
+                )
+                .unwrap(),
+        );
+        link.client().lose_spawn_answer(id);
+        kill_master(host);
+        wait_state(links, LinkState::Down);
+        (link, id)
+    }
+
+    fn vivo(daemon: &Daemon, id: Uuid) -> bool {
+        DaemonClient::connect(&daemon.socket())
+            .unwrap()
+            .list()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == id && p.exited.is_none())
+    }
+
+    /// Gate do 5a: esquecido o host, o kill guardado não vai à entrada nova,
+    /// nem com o mesmo pid de daemon (aqui é o mesmo daemon de propósito: o
+    /// pid não separa destinos).
+    #[test]
+    fn spawn_sem_dono_de_host_esquecido_nao_vai_ao_destino_novo() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, _) = links(&host);
+        let (old, id) = link_com_spawn_perdido(&links, &host);
+
+        links.forget("h1");
+        let _novo = links.connect("h1", "host-de-teste").unwrap();
+        drop(old);
+        let _de_novo = {
+            drop(_novo);
+            links.connect("h1", "host-de-teste").unwrap()
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(vivo(&daemon, id), "o kill do host esquecido não sai");
+        DaemonClient::connect(&daemon.socket())
+            .unwrap()
+            .kill(id)
+            .unwrap();
     }
 
     #[test]

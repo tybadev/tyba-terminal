@@ -715,9 +715,57 @@ impl DaemonClient {
     /// Fecha a conexão de controle e não abre mais nenhuma: o último link do
     /// host foi largado. No forward o `-O cancel` não fecha canal aberto, e
     /// sem isto a conexão seguraria o daemon de lá (que sai por ociosidade).
-    pub fn close_control(&self) {
-        self.state.lock().retired = true;
+    ///
+    /// Antes de fechar, manda matar os `spawn` que desistiram de esperar
+    /// ([`State::late_kill`]): fechada a conexão, o `Spawned` atrasado não
+    /// teria mais quem o lesse e o processo ficaria lá sem dono (gate do
+    /// 3b-3). O daemon atende cada conexão em ordem, então o `Kill` só é lido
+    /// depois do `spawn` em curso. Cada `Kill` espera a resposta: escrito e
+    /// não lido, ele morreria com a ponte (o `ssh` dela é morto logo depois
+    /// que o cliente cai; gate do 5a). A primeira sem resposta encerra a
+    /// tentativa (as outras também esperariam o prazo inteiro). Devolve os
+    /// que não foram atendidos: quem abrir o próximo cliente do mesmo daemon
+    /// os mata.
+    pub fn close_control(&self) -> Vec<Uuid> {
+        let pending = {
+            let mut state = self.state.lock();
+            state.retired = true;
+            std::mem::take(&mut state.late_kill)
+        };
+        let mut unsent = Vec::new();
+        for id in pending.into_values() {
+            let answered = unsent.is_empty()
+                && !matches!(
+                    self.send(
+                        |seq| Request::Kill { seq, id },
+                        Vec::new(),
+                        self.connector.deadlines().reply,
+                        None,
+                    ),
+                    // `Refused`: o daemon respondeu (não havia o que matar).
+                    Err(Failure::Uncertain(_))
+                )
+                && !self.is_closed();
+            if !answered {
+                unsent.push(id);
+            }
+        }
         let _ = self.out.lock().shutdown(std::net::Shutdown::Both);
+        unsent
+    }
+
+    /// Mata `ids` neste daemon, sem esperar nem reabrir: os `spawn` sem
+    /// dono que um cliente anterior do mesmo daemon não conseguiu matar
+    /// ([`DaemonClient::close_control`]). O que falhar se perde.
+    pub(crate) fn kill_left_behind(&self, ids: Vec<Uuid>) {
+        for id in ids {
+            let _ = self.send(
+                |seq| Request::Kill { seq, id },
+                Vec::new(),
+                self.connector.deadlines().reply,
+                None,
+            );
+        }
     }
 
     /// Quem respondeu o `hello`, só para saber se é o mesmo daemon de antes
@@ -810,6 +858,14 @@ impl DaemonClient {
                 self.state.lock().late_kill.remove(&seq);
             }
         }
+    }
+
+    /// Como se a resposta do `spawn` de `id` nunca tivesse chegado (o teste
+    /// do `late_kill` de outro módulo).
+    #[cfg(test)]
+    pub(crate) fn lose_spawn_answer(&self, id: Uuid) {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        self.state.lock().late_kill.insert(seq, id);
     }
 
     /// Derruba a conexão de controle sem mexer no daemon (o teste da queda).
@@ -1744,6 +1800,44 @@ mod tests {
         assert_eq!(kills.recv_timeout(Duration::from_secs(5)), Ok(id));
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(late_kills(&client), vec![id]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gate do 3b-3: o `spawn` que desistiu de esperar e o link largado logo
+    /// depois. Fechada a conexão, o `Spawned` atrasado não teria quem o
+    /// lesse: o `Kill` sai antes, pela mesma conexão.
+    #[test]
+    fn closing_the_control_kills_the_late_spawns_first() {
+        let (dir, kills) = fake_daemon(vec![Script::AnswerKills(true)]);
+        let client = DaemonClient::connect(&dir.join("daemon.sock")).unwrap();
+        let id = Uuid::new_v4();
+        client.state.lock().late_kill.insert(77, id);
+
+        assert!(
+            client.close_control().is_empty(),
+            "saiu pela conexão aberta"
+        );
+        assert_eq!(kills.recv_timeout(Duration::from_secs(5)), Ok(id));
+        assert!(late_kills(&client).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Com a conexão já caída, o `Kill` não tem por onde sair: volta para
+    /// quem abrir o próximo cliente do mesmo daemon.
+    #[test]
+    fn closing_a_dropped_control_hands_the_late_spawns_back() {
+        let (dir, kills) = fake_daemon(vec![Script::DropOnSpawn, Script::AnswerKills(true)]);
+        let client = DaemonClient::connect(&dir.join("daemon.sock")).unwrap();
+        let id = Uuid::new_v4();
+        let _ = client.spawn(id, &true_cmd(), PtySize::default(), Sweep::Never, None);
+        wait_closed(&client);
+
+        assert_eq!(client.close_control(), vec![id]);
+        assert!(kills.recv_timeout(Duration::from_millis(200)).is_err());
+
+        let next = DaemonClient::connect(&dir.join("daemon.sock")).unwrap();
+        next.kill_left_behind(vec![id]);
+        assert_eq!(kills.recv_timeout(Duration::from_secs(5)), Ok(id));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

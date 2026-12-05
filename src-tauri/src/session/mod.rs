@@ -355,6 +355,75 @@ pub struct CreateSessionOpts {
     pub prepared_worktree: Option<(crate::worktree::Worktree, PathBuf)>,
 }
 
+/// O `on_exit` de uma sessão remota que pode chegar antes do registro dela
+/// (gate do 4b: a sessão sai lá entre o `list` e o `attach`, ou logo depois
+/// do `spawn`): sem o registro, o `on_exit` não acha a sessão, e ela ficaria
+/// `Running` para sempre. Antes do registro ele só marca; o registro roda o
+/// que ficou marcado.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ExitAfterRegister {
+    state: Arc<parking_lot::Mutex<ExitLatch>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ExitLatch {
+    registered: bool,
+    exited: bool,
+    /// `None`: já rodou.
+    run: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ExitLatch {
+    /// O `on_exit`, se é a hora dele: saída vista e sessão registrada.
+    fn due(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        (self.registered && self.exited)
+            .then(|| self.run.take())
+            .flatten()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ExitAfterRegister {
+    fn new(on_exit: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            state: Arc::new(parking_lot::Mutex::new(ExitLatch {
+                registered: false,
+                exited: false,
+                run: Some(Box::new(on_exit)),
+            })),
+        }
+    }
+
+    /// O que vai ao pool.
+    fn on_exit(&self) -> Box<dyn FnOnce() + Send> {
+        let state = Arc::clone(&self.state);
+        Box::new(move || {
+            let run = {
+                let mut latch = state.lock();
+                latch.exited = true;
+                latch.due()
+            };
+            if let Some(run) = run {
+                run();
+            }
+        })
+    }
+
+    /// A sessão está registrada: se a saída já veio, roda agora.
+    fn registered<T>(self, session: T) -> T {
+        let run = {
+            let mut latch = self.state.lock();
+            latch.registered = true;
+            latch.due()
+        };
+        if let Some(run) = run {
+            run();
+        }
+        session
+    }
+}
+
 pub struct SessionManager {
     sessions: RwLock<HashMap<SessionId, Session>>,
     store: Arc<Store>,
@@ -807,6 +876,7 @@ impl SessionManager {
         // os nomes de lá a completação fica vazia, nunca a do disco local.
         crate::completion::binary::set_remote_names(&id.to_string(), Vec::new());
         let kind = SessionKind::Remote { host_id };
+        let exit = ExitAfterRegister::new(move || on_exit(id));
         if let Err(e) = pty_pool.spawn_on_host(
             app.clone(),
             id,
@@ -816,14 +886,14 @@ impl SessionManager {
             cols,
             rows,
             &kind,
-            Box::new(move || on_exit(id)),
+            exit.on_exit(),
         ) {
             // Não nasceu: nada do que foi ligado a este id fica.
             crate::history::forget_session_host(&id.to_string());
             crate::completion::binary::forget_reported(&id.to_string());
             return Err(e);
         }
-        Ok(self.register_spawned(
+        self.as_registered(exit.registered(self.register_spawned(
             &app,
             id,
             kind,
@@ -834,7 +904,7 @@ impl SessionManager {
             SessionOwner::Grid,
             ConnectionState::Live,
             None,
-        ))
+        )))
     }
 
     /// R2 bloco 4: abre aqui a sessão `info` que já vive no daemon do host
@@ -858,20 +928,21 @@ impl SessionManager {
         crate::history::bind_session_host(&id.to_string(), &host_id);
         crate::completion::binary::set_remote_names(&id.to_string(), Vec::new());
         let kind = SessionKind::Remote { host_id };
+        let exit = ExitAfterRegister::new(move || on_exit(id));
         if let Err(e) = pty_pool.attach_on_host(
             app.clone(),
             info,
             &client,
             Box::new(link),
             &kind,
-            Box::new(move || on_exit(id)),
+            exit.on_exit(),
         ) {
             crate::history::forget_session_host(&id.to_string());
             crate::completion::binary::forget_reported(&id.to_string());
             return Err(e);
         }
         let title = info.label.clone().unwrap_or_else(|| alias.to_string());
-        Ok(self.register_spawned(
+        self.as_registered(exit.registered(self.register_spawned(
             &app,
             id,
             kind,
@@ -882,7 +953,7 @@ impl SessionManager {
             SessionOwner::Grid,
             ConnectionState::Live,
             None,
-        ))
+        )))
     }
 
     /// Sobe um Cano. `lifecycle` é `Some` para quem começa um ciclo (primeira
@@ -1346,6 +1417,16 @@ impl SessionManager {
         let mut v: Vec<_> = self.sessions.read().values().cloned().collect();
         v.sort_by_key(|s| s.created_at);
         v
+    }
+
+    /// A sessão remota recém-registrada como está AGORA: se ela saiu antes
+    /// do registro, o `on_exit` já rodou ([`ExitAfterRegister`]) e o
+    /// `Running` do registro estaria velho na resposta do comando (gate do
+    /// 5a). Retirada nesse meio, a abertura falha.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn as_registered(&self, registered: Session) -> Result<Session, PtyError> {
+        self.get(registered.id)
+            .ok_or_else(|| PtyError::Spawn("a sessão saiu no host antes de abrir".into()))
     }
 
     pub fn get(&self, id: SessionId) -> Option<Session> {
@@ -2836,6 +2917,38 @@ mod hook_zsh_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gate do 4b: a sessão remota que sai antes do registro (entre o
+    /// `list` e o `attach`) não fica `Running`: o `on_exit` roda quando o
+    /// registro acaba, uma vez só.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_exit_before_the_register_runs_after_it() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&runs);
+        let exit = ExitAfterRegister::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        exit.on_exit()();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(exit.registered("sessão"), "sessão");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_exit_after_the_register_runs_at_once() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&runs);
+        let exit = ExitAfterRegister::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let on_exit = exit.on_exit();
+        exit.registered(());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        on_exit();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn opencode_runner_kind_round_trips_as_opencode() {
