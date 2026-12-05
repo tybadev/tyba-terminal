@@ -1208,7 +1208,11 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("fechar aqui encerra lá");
         assert!(
-            !other.list().unwrap().iter().any(|p| p.id == id && p.exited.is_none()),
+            !other
+                .list()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == id && p.exited.is_none()),
             "a sessão seguiu viva lá"
         );
     }

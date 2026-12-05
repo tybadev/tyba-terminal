@@ -46,10 +46,7 @@ pub fn pick(list: Vec<PtyInfo>, id: Uuid, here: bool) -> Result<PtyInfo, Refused
     if here {
         return Err(Refused::Here);
     }
-    let info = list
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or(Refused::Gone)?;
+    let info = list.into_iter().find(|p| p.id == id).ok_or(Refused::Gone)?;
     if info.exited.is_some() {
         return Err(Refused::Exited);
     }
