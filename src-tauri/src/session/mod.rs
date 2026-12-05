@@ -360,10 +360,12 @@ pub struct CreateSessionOpts {
 /// do `spawn`): sem o registro, o `on_exit` não acha a sessão, e ela ficaria
 /// `Running` para sempre. Antes do registro ele só marca; o registro roda o
 /// que ficou marcado.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ExitAfterRegister {
     state: Arc<parking_lot::Mutex<ExitLatch>>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ExitLatch {
     registered: bool,
     exited: bool,
@@ -371,6 +373,7 @@ struct ExitLatch {
     run: Option<Box<dyn FnOnce() + Send>>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ExitLatch {
     /// O `on_exit`, se é a hora dele: saída vista e sessão registrada.
     fn due(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
@@ -380,6 +383,7 @@ impl ExitLatch {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ExitAfterRegister {
     fn new(on_exit: impl FnOnce() + Send + 'static) -> Self {
         Self {
@@ -2917,6 +2921,7 @@ mod tests {
     /// Gate do 4b: a sessão remota que sai antes do registro (entre o
     /// `list` e o `attach`) não fica `Running`: o `on_exit` roda quando o
     /// registro acaba, uma vez só.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_exit_before_the_register_runs_after_it() {
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2930,6 +2935,7 @@ mod tests {
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_exit_after_the_register_runs_at_once() {
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
