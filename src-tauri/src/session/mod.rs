@@ -1805,6 +1805,28 @@ impl SessionManager {
     }
 
     /// Põe ou tira a nota de atividade da sessão. Não vai ao SQLite.
+    /// O estado de conexão de uma sessão sem Cano (a de host, R2 bloco 5).
+    pub fn set_connection(&self, app: &AppHandle, id: SessionId, connection: ConnectionState) {
+        if let Some(session) = self.apply_connection(id, connection) {
+            emit_status(app, &session);
+        }
+    }
+
+    /// A mutação de [`Self::set_connection`], sem IPC.
+    pub(crate) fn apply_connection(
+        &self,
+        id: SessionId,
+        connection: ConnectionState,
+    ) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        if s.connection == connection {
+            return None;
+        }
+        s.connection = connection;
+        Some(s.clone())
+    }
+
     pub fn set_status_note(&self, app: &AppHandle, id: SessionId, note: Option<&str>) {
         if let Some(session) = self.apply_status_note(id, note) {
             emit_status(app, &session);

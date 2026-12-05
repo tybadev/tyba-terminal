@@ -528,6 +528,8 @@ struct Attachment {
     start: Option<u64>,
     /// O corte do ⌘Q: ver [`DaemonMaster::cut`].
     cut: Arc<AtomicBool>,
+    /// A conexão remota caiu sem `Exit`: ver [`DaemonMaster::dropped`].
+    dropped: Arc<AtomicBool>,
     wake: Weak<SyncSender<Vec<u8>>>,
     /// O que segura esta conexão (a ponte): com o master e com a thread.
     keep: Option<Keep>,
@@ -579,6 +581,8 @@ fn attach(connector: &Connector, id: Uuid) -> Result<Attachment, String> {
     // A única ponta forte é da thread abaixo: a fila fecha (EOF) com ela.
     let data = Arc::new(data);
     let cut = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let remote = connector.is_remote();
     let exit = Arc::new(ExitSlot::default());
     let ring_len = ring.len();
     let seen = usize::try_from(seen).unwrap_or(usize::MAX).min(ring_len);
@@ -596,6 +600,7 @@ fn attach(connector: &Connector, id: Uuid) -> Result<Attachment, String> {
         lost: lost > 0,
         start,
         cut: Arc::clone(&cut),
+        dropped: Arc::clone(&dropped),
         wake: Arc::downgrade(&data),
         keep: keep.clone(),
     };
@@ -630,8 +635,17 @@ fn attach(connector: &Connector, id: Uuid) -> Result<Attachment, String> {
                     _ => {}
                 }
             }
-            // Conexão caiu sem `Exit` (o daemon morreu): o terminal foi junto.
-            exit.set(None);
+            // Conexão caiu sem `Exit`. Local: o daemon morreu, e o terminal
+            // foi junto (D6). Remoto: o caso comum é o ssh (master, Wi-Fi,
+            // notebook dormindo), e o processo segue vivo lá (R2 bloco 5):
+            // a fila fecha sem dar o processo por encerrado.
+            if exit.get().is_some() {
+                // Veio o `Exit` (o `break` acima): saída de verdade.
+            } else if remote {
+                dropped.store(true, Ordering::SeqCst);
+            } else {
+                exit.set(None);
+            }
         })
         .map_err(|e| e.to_string())?;
     Ok(attachment)
@@ -1112,6 +1126,7 @@ impl DaemonClient {
             data: a.data,
             start: a.start,
             cut: a.cut,
+            dropped: a.dropped,
             wake: a.wake,
             _keep: a.keep,
         };
@@ -1256,12 +1271,26 @@ pub struct DaemonMaster {
     data: Arc<Mutex<UnixStream>>,
     start: Option<u64>,
     cut: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
     wake: Weak<SyncSender<Vec<u8>>>,
     /// O que segura a conexão de dados (a ponte), com a thread dela.
     _keep: Option<Keep>,
 }
 
 impl DaemonMaster {
+    /// A conexão de dados com o daemon REMOTO caiu sem `Exit` (R2 bloco 5):
+    /// a saída acabou (EOF), mas o processo não. Vale depois do EOF; no
+    /// daemon local é sempre `false` (lá a queda é a saída, D6).
+    pub fn dropped(&self) -> bool {
+        self.dropped.load(Ordering::SeqCst)
+    }
+
+    /// O mesmo, para quem fica com a saída depois que o master vai embora
+    /// (a thread emissora do pool).
+    pub(crate) fn dropped_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.dropped)
+    }
+
     /// ⌘Q com o daemon: a saída para de chegar ao leitor. O que já está na
     /// fila dele segue; depois, EOF sem `Exit`. O que o daemon mandar daqui
     /// até o [`Self::detach`] é jogado fora (volta como não visto).

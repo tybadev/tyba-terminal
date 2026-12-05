@@ -1338,6 +1338,16 @@ fn session_exited(app: &AppHandle, id: SessionId) {
     let Some(session) = state.sessions.get(id) else {
         return;
     };
+    // Sessão de host cuja conexão caiu (R2 bloco 5): o processo segue lá. A
+    // aba fica, sem entrada, e espera a volta — nada de turno encerrado nem
+    // de saída.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if state.pty_pool.release_dropped(id) {
+        state
+            .sessions
+            .set_connection(app, id, session::ConnectionState::Reconnecting);
+        return;
+    }
     // O processo morreu sem `SessionEnd` (crash, SIGKILL): o turno que
     // estava aberto acaba aqui.
     agent::session::close_turn(
