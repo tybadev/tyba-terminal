@@ -425,3 +425,40 @@ describe("turnElapsedMs", () => {
     expect(turnElapsedMs({ status: idle, turn_started_at_ms: 1 }, 5)).toBeNull();
   });
 });
+
+// Gate do R2: o "Abrir" religa a sessão de host desanexada no MESMO id. Só a
+// época nova que o core declara troca o "encerrada" pelo vivo.
+describe("mergeSessionUpdate e a reabertura (época)", () => {
+  const remote = (over: Partial<Session> = {}): Session => ({
+    id: "s1",
+    kind: { type: "remote", host_id: "h1" },
+    title: "api",
+    repo_root: null,
+    worktree: null,
+    status: { state: "exited", code: -1 },
+    attention: false,
+    created_at: "",
+    observed: null,
+    connection: "live",
+    connection_failure: null,
+    ...over,
+  });
+
+  test("evento atrasado da mesma época não ressuscita", () => {
+    expect(mergeSessionUpdate(remote(), remote({ status: { state: "running" } }))).toBeNull();
+  });
+
+  test("reabertura com época nova ressuscita", () => {
+    const merged = mergeSessionUpdate(
+      remote(),
+      remote({ status: { state: "running" }, epoch: 1 }),
+    );
+    expect(merged?.status).toEqual({ state: "running" });
+    expect(merged?.epoch).toBe(1);
+  });
+
+  test("o fim da época anterior, chegando depois, não derruba a reaberta", () => {
+    const reopened = remote({ status: { state: "running" }, epoch: 1 });
+    expect(mergeSessionUpdate(reopened, remote({ epoch: 0 }))).toBeNull();
+  });
+});

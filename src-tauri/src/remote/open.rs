@@ -40,6 +40,42 @@ impl Refused {
     }
 }
 
+/// O que este app sabe da sessão que já tem o id pedido.
+#[derive(Debug, Clone, Copy)]
+pub struct Known<'a> {
+    pub kind: &'a crate::session::SessionKind,
+    /// `Exited` ou `Failed`.
+    pub finished: bool,
+    /// Ainda está num pane do layout.
+    pub has_pane: bool,
+}
+
+/// O id já é de uma sessão deste app (o `here` do [`pick`])? A única que o
+/// "Abrir" pode religar no mesmo id é a desanexada (decisão do dono,
+/// 2026-12-05): sessão de host do MESMO host, encerrada e sem pane — a do
+/// Desanexar, ou a que o boot trouxe assim. Shell, agente ou SSH
+/// encerrados, sessão de outro host e a de host encerrada que ainda tem
+/// aba (essa volta pelo "Reconectar") contam como daqui.
+pub fn taken(
+    host_id: &str,
+    opening_taken: bool,
+    pty_alive: bool,
+    known: Option<Known<'_>>,
+) -> bool {
+    if opening_taken || pty_alive {
+        return true;
+    }
+    let Some(known) = known else {
+        return false;
+    };
+    let reopenable = matches!(
+        known.kind,
+        crate::session::SessionKind::Remote { host_id: h } if h == host_id
+    ) && known.finished
+        && !known.has_pane;
+    !reopenable
+}
+
 /// A entrada de `id` em `list`, se ela pode abrir aqui. `here`: o id já é
 /// de uma sessão deste app.
 pub fn pick(list: Vec<PtyInfo>, id: Uuid, here: bool) -> Result<PtyInfo, Refused> {
@@ -100,6 +136,56 @@ mod tests {
             attached: true,
             label: Some("api".into()),
         }
+    }
+
+    /// Gate do R2: o "Abrir" só religa a desanexada do mesmo host, sem
+    /// pane; qualquer outro id já conhecido aqui é recusado.
+    #[test]
+    fn so_a_desanexada_do_mesmo_host_sem_pane_reabre() {
+        use crate::session::SessionKind;
+        let id = Uuid::new_v4();
+        let list = || vec![info(id)];
+        let remote = |h: &str| SessionKind::Remote { host_id: h.into() };
+        let ssh = SessionKind::Ssh {
+            host_id: "a".into(),
+        };
+        let (a, b) = (remote("a"), remote("b"));
+        let known = |kind, finished, has_pane| {
+            Some(Known {
+                kind,
+                finished,
+                has_pane,
+            })
+        };
+        let open = |k: Option<Known<'_>>| pick(list(), id, taken("a", false, false, k));
+
+        assert_eq!(
+            open(known(&ssh, true, false)),
+            Err(Refused::Here),
+            "SSH morta"
+        );
+        assert_eq!(
+            open(known(&SessionKind::Shell, true, false)),
+            Err(Refused::Here)
+        );
+        assert_eq!(
+            open(known(&b, true, false)),
+            Err(Refused::Here),
+            "outro host"
+        );
+        assert_eq!(
+            open(known(&a, true, true)),
+            Err(Refused::Here),
+            "ainda com aba"
+        );
+        assert_eq!(open(known(&a, false, false)), Err(Refused::Here), "viva");
+        assert_eq!(open(known(&a, true, false)), Ok(info(id)), "desanexada");
+        assert_eq!(open(None), Ok(info(id)));
+        assert!(taken("a", true, false, None), "abertura em curso");
+        assert!(
+            taken("a", false, true, known(&a, true, false)),
+            "PTY vivo aqui"
+        );
     }
 
     #[test]

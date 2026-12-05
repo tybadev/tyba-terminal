@@ -200,6 +200,7 @@ mod tests {
             waiting_since_ms: None,
             last_words: None,
             shell_resume_offer: false,
+            epoch: 0,
             agent_conversation_cwd: None,
             owner: Default::default(),
         };
@@ -526,6 +527,7 @@ mod tests {
                 waiting_since_ms: None,
                 last_words: None,
                 shell_resume_offer: false,
+                epoch: 0,
                 agent_conversation_cwd: None,
                 owner: Default::default(),
             })

@@ -227,11 +227,16 @@ export const mergeSessionUpdate = (
   current: Session,
   incoming: Session,
 ): Session | null => {
-  // Sessão que já terminou não ressuscita por evento atrasado.
-  if (isFinishedStatus(current.status) && !isFinishedStatus(incoming.status)) {
+  // Sessão que já terminou não ressuscita por evento atrasado. Só a
+  // reabertura que o core declara (época nova) a traz de volta.
+  const reopened = (incoming.epoch ?? 0) > (current.epoch ?? 0);
+  if (isFinishedStatus(current.status) && !isFinishedStatus(incoming.status) && !reopened) {
     return null;
   }
+  // Evento de uma época anterior chegando depois da reabertura: velho.
+  if ((incoming.epoch ?? 0) < (current.epoch ?? 0)) return null;
   if (
+    !reopened &&
     sameSessionStatus(current.status, incoming.status) &&
     current.attention === incoming.attention &&
     sameObserved(current.observed, incoming.observed) &&
@@ -265,6 +270,7 @@ export const mergeSessionUpdate = (
     shell_resume_offer: incoming.shell_resume_offer ?? false,
     connection: incoming.connection,
     connection_failure: incoming.connection_failure ?? null,
+    epoch: incoming.epoch ?? current.epoch,
   };
 };
 

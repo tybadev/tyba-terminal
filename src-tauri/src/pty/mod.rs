@@ -3658,6 +3658,9 @@ impl PtyPool {
     /// O handle cai fora da trava `ptys` (a fila larga o link).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn detach_on_host(&self, id: PtyId) -> bool {
+        // A tela herdada de uma queda (`release_dropped`) não vale para o
+        // próximo "Abrir": nasceria com o tamanho e as janelas de antes.
+        self.dropped_screens.lock().remove(&id);
         let handle = {
             let mut ptys = self.ptys.lock();
             if ptys.get(&id).is_none_or(|h| h.on_host.is_none()) {
@@ -3674,6 +3677,12 @@ impl PtyPool {
         detach_handles(std::slice::from_ref(&handle), DETACH_ON_HOST_WAIT);
         drop(handle);
         true
+    }
+
+    /// A tela que a volta de `id` herdaria (só testes).
+    #[cfg(test)]
+    pub(crate) fn has_dropped_screen(&self, id: PtyId) -> bool {
+        self.dropped_screens.lock().contains_key(&id)
     }
 
     pub fn is_alive(&self, id: PtyId) -> bool {

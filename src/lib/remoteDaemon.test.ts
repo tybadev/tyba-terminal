@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 
-import type { RemoteDaemon, RemoteHostDaemon, RemoteSession } from "./ipc";
+import type { RemoteDaemon, RemoteHostDaemon, RemoteSession, Session } from "./ipc";
 import {
   checkedAt,
   confirmedSessionIds,
   daemonReady,
   daemonRow,
+  hereSessionIds,
   liveCounts,
   promptSessionRows,
   remoteSessionRows,
@@ -214,5 +215,31 @@ describe("sessões do daemon como linhas (R2, quadros 3 e 4)", () => {
       new Set(["here-1"]),
     );
     expect(promptSessionRows(rows).map((r) => r.id)).toEqual(["orbit-1", "free-1"]);
+  });
+});
+
+// Gate do R2: só a desanexada (de host, encerrada, sem pane) sai do "aqui".
+describe("o que já é sessão deste app (espelho do core)", () => {
+  const s = (id: string, kind: Session["kind"], done: boolean): Session =>
+    ({
+      id,
+      kind,
+      title: id,
+      repo_root: null,
+      worktree: null,
+      status: done ? { state: "exited", code: -1 } : { state: "running" },
+      attention: false,
+      created_at: "",
+    }) as Session;
+  test("encerrada de shell ou SSH, ou de host com aba, segue daqui", () => {
+    const sessions = [
+      s("detached", { type: "remote", host_id: "a" }, true),
+      s("tabbed", { type: "remote", host_id: "a" }, true),
+      s("live", { type: "remote", host_id: "a" }, false),
+      s("ssh-dead", { type: "ssh", host_id: "a" }, true),
+      s("shell-dead", { type: "shell" }, true),
+    ];
+    const here = hereSessionIds(sessions, new Set(["tabbed", "live"]));
+    expect([...here].sort()).toEqual(["live", "shell-dead", "ssh-dead", "tabbed"]);
   });
 });

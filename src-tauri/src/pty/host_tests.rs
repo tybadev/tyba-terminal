@@ -1065,3 +1065,16 @@ fn sonda_tardia_depois_de_desanexar_solta_e_nao_mata() {
             .any(|p| p.id == id && p.exited.is_none())
     });
 }
+
+/// Gate do R2 (desanexar na queda): a tela herdada da queda sai com o
+/// Desanexar — o "Abrir" seguinte não herda tamanho nem janelas velhas.
+#[test]
+fn desanexar_na_queda_esquece_a_tela_herdada() {
+    let daemon = Daemon::start();
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let id = spawn_and_drop(&pool, &app, &daemon, "printf pronto; cat");
+    assert!(pool.has_dropped_screen(id), "a queda guarda a tela");
+    assert!(!pool.detach_on_host(id), "o PTY já saiu do pool");
+    assert!(!pool.has_dropped_screen(id));
+}
