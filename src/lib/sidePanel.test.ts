@@ -164,6 +164,10 @@ describe("visiblePanels", () => {
     ).toEqual(["history", "services"]);
   });
 
+  test("sessão no daemon de um host: nada que mostraria a máquina local", () => {
+    expect(visiblePanels({ ...all, onHostDaemon: true })).toEqual(["history"]);
+  });
+
   test("sem sessão, sem abas", () => {
     expect(visiblePanels({ ...all, hasSession: false })).toEqual([]);
   });

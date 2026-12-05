@@ -2576,12 +2576,72 @@ async fn remote_session_open(
                 crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
             })?;
         drop(opening);
+        if info.attached {
+            if let Some(elsewhere) = app.try_state::<RemoteElsewhere>() {
+                elsewhere.0.lock().insert(session.id);
+            }
+        }
         Ok(RemoteOpened {
             session,
             elsewhere: info.attached,
         })
     })
     .await
+}
+
+/// As sessões de host que, ao abrir aqui, já tinham outro TYBA anexado
+/// (decisão 3 do R2): a faixa do pane e a confirmação de fechar (decisão 5).
+/// O daemon v7 só diz se há alguém anexado, sem contar quantos: depois de
+/// abrir, este app conta como um deles, e um outro que chegue ou saia depois
+/// não muda a marca.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct RemoteElsewhere(parking_lot::Mutex<std::collections::HashSet<SessionId>>);
+
+/// As abas de host marcadas "também aberta em outro TYBA" que seguem aqui.
+#[tauri::command]
+fn remote_elsewhere_sessions(app: AppHandle) -> Vec<SessionId> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(elsewhere) = app.try_state::<RemoteElsewhere>() {
+        let state = app.state::<AppState>();
+        let mut marked = elsewhere.0.lock();
+        marked.retain(|id| state.sessions.get(*id).is_some());
+        return marked.iter().copied().collect();
+    }
+    let _ = app;
+    Vec::new()
+}
+
+/// "Desanexar" a aba de host `id` (decisão 5 do R2): a aba fecha e a sessão
+/// segue viva lá, na lista do daemon, para abrir de novo daqui ou de outro
+/// TYBA. Nada é morto: o PTY sai do pool com `Detach` (o daemon conta como
+/// visto o que mandou), e a queda em curso, se houver, é esquecida sem o
+/// `Kill` que fechar mandaria.
+#[tauri::command]
+fn remote_session_detach(app: AppHandle, id: SessionId) -> Result<(), crate::error::AppError> {
+    let state = app.state::<AppState>();
+    let is_remote = state
+        .sessions
+        .get(id)
+        .is_some_and(|s| matches!(s.kind, SessionKind::Remote { .. }));
+    if !is_remote {
+        return Err(crate::error::AppError::new("remote.not_a_host_session"));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Antes do `dispose`: sem a entrada, o `on_orphaned` não manda `Kill`.
+        if let Some(dropped) = app.try_state::<DroppedOnHost>() {
+            dropped.0.lock().remove(&id);
+        }
+        state.pty_pool.detach_on_host(id);
+        if let Some(elsewhere) = app.try_state::<RemoteElsewhere>() {
+            elsewhere.0.lock().remove(&id);
+        }
+    }
+    // O PTY já saiu do pool: o `dispose` não acha o que matar.
+    dispose_session_now(&app, &state, id);
+    emit_layout(&app, &state);
+    Ok(())
 }
 
 /// O cliente Windows não tem ControlMaster (fora do 2.0).
@@ -5603,6 +5663,14 @@ fn write_to_session(state: State<'_, AppState>, id: SessionId, data: String) -> 
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&data)
         .map_err(|e| e.to_string())?;
+    // Aba de host fora do ar (R2, decisão 4 do quadro): a tecla não chega a
+    // lugar nenhum nem fica guardada para depois — e não é erro.
+    if state.sessions.get(id).is_some_and(|s| {
+        matches!(s.kind, SessionKind::Remote { .. })
+            && s.connection != session::ConnectionState::Live
+    }) {
+        return Ok(());
+    }
     state
         .owner_input
         .record(&id.to_string(), &bytes, approvals::now_ms());
@@ -6842,7 +6910,8 @@ fn reconnect_ssh(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> R
         .sessions
         .get(id)
         .ok_or_else(|| crate::error::AppError::new("ssh.session_not_found").to_string())?;
-    // A aba de host que desistiu de voltar sozinha (R2 5c): um ciclo novo.
+    // A aba de host (R2 5c): no meio da espera, sonda já; depois do prazo,
+    // um ciclo novo.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if matches!(session.kind, SessionKind::Remote { .. }) {
         let now = std::time::Instant::now();
@@ -12780,6 +12849,7 @@ pub fn run() {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 app.manage(DroppedOnHost::default());
+                app.manage(RemoteElsewhere::default());
                 let handle = app.handle().clone();
                 sessions.on_orphaned(move |session| kill_dropped_on_host(&handle, session));
             }
@@ -13200,6 +13270,8 @@ pub fn run() {
             remote_daemon_hello_list,
             remote_session_create,
             remote_session_open,
+            remote_session_detach,
+            remote_elsewhere_sessions,
             remote_daemon_states,
             remote_daemon_check,
             remote_daemon_install,

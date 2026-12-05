@@ -183,6 +183,7 @@ const handlers: Record<string, Handler> = {
   // Listas que o Inbox e o boot leem: vazias no preview (null derrubava o Inbox).
   orbit_interrupted: () => [],
   other_instance_sessions: () => [],
+  remote_elsewhere_sessions: () => REMOTE_ELSEWHERE,
   // Quadro RemotoR1: a última conferência guardada; as ações devolvem o mesmo.
   remote_daemon_states: () => REMOTE_DAEMON_STATES,
   remote_daemon_check: ({ hostId }) => REMOTE_DAEMON_STATES[String(hostId)],
@@ -367,6 +368,9 @@ const handlers: Record<string, Handler> = {
 };
 
 /** Estado de partida do cenário: qual workspace e qual aba estão à frente. */
+/** Abas de host com outro TYBA nelas (decisão 3 do R2), por cenário. */
+const REMOTE_ELSEWHERE: string[] = [];
+
 export function setup(opts: {
   workspace?: string;
   tab?: string;
@@ -381,7 +385,9 @@ export function setup(opts: {
   hosts?: { hosts: Host[]; groups: HostGroup[] };
   /** O daemon remoto de cada Host (quadro RemotoR1). */
   remoteDaemons?: Record<string, RemoteHostDaemon>;
+  remoteElsewhere?: string[];
 }): void {
+  if (opts.remoteElsewhere) REMOTE_ELSEWHERE.push(...opts.remoteElsewhere);
   if (opts.remoteDaemons) Object.assign(REMOTE_DAEMON_STATES, opts.remoteDaemons);
   if (opts.hosts) {
     HOSTS.splice(0, HOSTS.length, ...opts.hosts.hosts);

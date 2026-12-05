@@ -128,12 +128,18 @@ export type VisibilityInput = {
   isSsh: boolean;
   showDocker: boolean;
   hasRepo: boolean;
+  /** A sessão em foco mora no daemon de um host (R2): Docker, Serviços e
+   * Git daqui mostrariam a máquina local como se fosse a de lá. */
+  onHostDaemon?: boolean;
 };
 
 /** Quais abas existem para a sessão em foco — as mesmas regras de antes. */
 export function visiblePanels(input: VisibilityInput): PanelKind[] {
   if (!input.hasSession) return [];
   return PANEL_ORDER.filter((kind) => {
+    if (input.onHostDaemon && (kind === "docker" || kind === "services" || kind === "git")) {
+      return false;
+    }
     switch (kind) {
       case "docker":
         return input.showDocker;

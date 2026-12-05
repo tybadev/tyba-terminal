@@ -1463,6 +1463,12 @@ export const remoteSessionCreate = (hostId: string, cols: number, rows: number) 
 /** Abre aqui uma sessão que já vive no daemon do host; `elsewhere`: outro app está nela. */
 export const remoteSessionOpen = (hostId: string, id: string) =>
   invoke<{ session: Session; elsewhere: boolean }>("remote_session_open", { hostId, id });
+/** "Desanexar" (decisão 5 do R2): a aba fecha e a sessão segue viva lá. */
+export const remoteSessionDetach = (id: SessionId) =>
+  invoke<void>("remote_session_detach", { id });
+/** As abas de host que, ao abrir, já tinham outro TYBA nelas (decisão 3). */
+export const remoteElsewhereSessions = () =>
+  invoke<SessionId[]>("remote_elsewhere_sessions");
 
 /** Espelho de `remote::state` (tela do R1): consentimento e última conferência por Host. */
 export type RemoteConsent =

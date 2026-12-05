@@ -106,13 +106,19 @@ impl Back {
         }
     }
 
-    /// "Reconectar" do dono, depois do prazo: um ciclo novo, sondando já.
+    /// "Reconectar" do dono. Depois do prazo: um ciclo novo, sondando já.
+    /// No meio da espera (quadro 2c do RemotoR2, "Reconectar tenta já"):
+    /// sonda agora no mesmo ciclo (mesmo prazo, mesmas esperas); o token
+    /// novo tira a validade do timer que estava correndo. Já sondando: nada.
     pub fn retry(&mut self, now: Instant) -> Decision {
-        if self.state != ConnectionState::Dropped {
-            return Decision::Nothing;
+        match self.state {
+            ConnectionState::Dropped => {
+                self.started = now;
+                self.attempt = 0;
+            }
+            ConnectionState::Reconnecting => {}
+            _ => return Decision::Nothing,
         }
-        self.started = now;
-        self.attempt = 0;
         self.state = ConnectionState::Connecting;
         Decision::Probe {
             token: self.next_token(),
@@ -222,10 +228,33 @@ mod tests {
     }
 
     #[test]
-    fn reconectar_so_depois_do_prazo_e_recomeca_o_ciclo() {
+    fn reconectar_na_espera_sonda_ja_no_mesmo_ciclo() {
         let t0 = Instant::now();
         let (mut back, first) = Back::dropped(t0);
-        assert_eq!(back.retry(t0), Decision::Nothing, "ainda tentando sozinha");
+        let (timer, _) = wait_token(&first);
+        let probe = probe_token(&back.retry(t0));
+        assert_eq!(back.state(), ConnectionState::Connecting);
+        assert_eq!(back.retry(t0), Decision::Nothing, "já sondando");
+        assert_eq!(
+            back.timer_fired(timer, t0),
+            Decision::Nothing,
+            "o timer de antes não vale"
+        );
+        // Sem conexão: segue as esperas do mesmo ciclo, sem prazo novo.
+        let (_, delay) = wait_token(&back.probed(probe, Verdict::Unreachable, t0));
+        assert_eq!(delay, Duration::from_secs(2));
+        let late = t0 + RECONNECT_DEADLINE;
+        let probe = probe_token(&back.retry(late));
+        assert_eq!(
+            back.probed(probe, Verdict::Unreachable, late),
+            Decision::GaveUp
+        );
+    }
+
+    #[test]
+    fn reconectar_depois_do_prazo_recomeca_o_ciclo() {
+        let t0 = Instant::now();
+        let (mut back, first) = Back::dropped(t0);
         let late = t0 + RECONNECT_DEADLINE;
         assert_eq!(
             back.timer_fired(wait_token(&first).0, late),

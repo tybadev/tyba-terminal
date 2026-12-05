@@ -145,6 +145,8 @@ import {
 import type { SshNoteAction } from "./components/SshTypedNote";
 import { daemonRow, type DaemonNoteAction, type PaneDaemonNote } from "./lib/remoteDaemon";
 import { RemotePasswordNote } from "./components/RemotePasswordNote";
+import { RemoteCloseDialog, type RemoteCloseAnswer } from "./components/RemoteCloseDialog";
+import { hostDaemonId, showsRemoteGuard } from "./lib/remoteTab";
 import { RemoteDaemonNote } from "./components/RemoteDaemonNote";
 import { SshSwapToast } from "./components/SshSwap";
 import { DockerIcon } from "./components/icons/DockerIcon";
@@ -276,6 +278,9 @@ import {
   remoteAgentWithoutJail,
   remoteSessionCreate,
   remoteSessionOpen,
+  remoteSessionDetach,
+  remoteElsewhereSessions,
+  getPref,
   sessionIntegration as fetchSessionIntegration,
   sessionRemoteChips,
   type Integration,
@@ -956,6 +961,9 @@ function revealPane(el: HTMLElement, from: string) {
     easing: "cubic-bezier(0.16, 1, 0.3, 1)",
   });
 }
+
+/** Hosts em que a faixa do guarda-corpo parcial não aparece (decisão 10 do R2). */
+const REMOTE_GUARD_QUIET_KEY = "pref.remote_guard_quiet";
 
 export default function App() {
   const { t, i18n } = useTranslation();
@@ -1892,6 +1900,11 @@ export default function App() {
   >({});
   const [sshHosts, setSshHosts] = useState<Host[]>([]);
   const [hostGroups, setHostGroups] = useState<HostGroup[]>([]);
+  // A cor de cada Host, para o glifo da aba de sessão no daemon dele (R2).
+  const hostColors = useMemo(
+    () => Object.fromEntries(sshHosts.map((h) => [h.id, h.color])),
+    [sshHosts],
+  );
   const [hostPickerOpen, setHostPickerOpen] = useState(false);
   // Uma falha de conexão pode vir de Host criado depois da última leitura;
   // o cartão precisa dele para o "Editar host" e o `ssh-keygen -R`.
@@ -3095,6 +3108,7 @@ export default function App() {
     isSsh: activeSession?.kind.type === "ssh",
     showDocker: showContainers,
     hasRepo: gitTone != null,
+    onHostDaemon: activeSession?.kind.type === "remote",
   }).map((kind) => {
     const label = panelAriaLabel(
       kind,
@@ -3428,7 +3442,8 @@ export default function App() {
   const activeChips = useMemo(
     () =>
       toolbarChips({
-        remote: activeSession?.kind.type === "ssh",
+        // A do daemon de um host também: o disco daqui não é o de lá (R2).
+        remote: activeSession?.kind.type === "ssh" || activeSession?.kind.type === "remote",
         chips: activeId ? remoteChips[activeId] : undefined,
         local: {
           cwd: activeWorkspace ? workspaceCwd(activeWorkspace) : null,
@@ -4042,6 +4057,38 @@ export default function App() {
     { sessionId: SessionId; hostId: string } | null
   >(null);
 
+  // Decisão 3: as abas de host que já tinham outro TYBA ao abrir (o core
+  // guarda; aqui só o espelho para desenhar a faixa e pedir confirmação).
+  const [remoteElsewhere, setRemoteElsewhere] = useState<ReadonlySet<SessionId>>(new Set());
+  const refreshRemoteElsewhere = useCallback(() => {
+    void remoteElsewhereSessions()
+      .then((ids) => setRemoteElsewhere(new Set(ids)))
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (bootReady) refreshRemoteElsewhere();
+  }, [bootReady, refreshRemoteElsewhere]);
+  // Decisão 10: "Entendi" vale para a sessão; "Não avisar em <host>" fica
+  // gravado por Host.
+  const [guardDismissed, setGuardDismissed] = useState<ReadonlySet<SessionId>>(new Set());
+  const [guardQuietHosts, setGuardQuietHosts] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    if (!bootReady) return;
+    void getPref(REMOTE_GUARD_QUIET_KEY)
+      .then((raw) => {
+        const ids: unknown = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(ids)) setGuardQuietHosts(new Set(ids.filter((x) => typeof x === "string")));
+      })
+      .catch(() => {});
+  }, [bootReady]);
+  const quietGuardOn = useCallback((hostId: string) => {
+    setGuardQuietHosts((prev) => {
+      const next = new Set(prev).add(hostId);
+      void setPref(REMOTE_GUARD_QUIET_KEY, JSON.stringify([...next])).catch(() => {});
+      return next;
+    });
+  }, []);
+
   // R2: a sessão no daemon do TYBA de um Host vira uma aba (`id` nulo: uma
   // nova; senão a que já vive lá). Quem confere tudo é o core; aqui só se
   // pede e se põe a sessão devolvida numa aba.
@@ -4049,9 +4096,11 @@ export default function App() {
     async (hostId: string, id: string | null) => {
       const from = activeId;
       try {
-        const session = id
-          ? (await remoteSessionOpen(hostId, id)).session
-          : await remoteSessionCreate(hostId, 100, 30);
+        const opened = id
+          ? await remoteSessionOpen(hostId, id)
+          : { session: await remoteSessionCreate(hostId, 100, 30), elsewhere: false };
+        const session = opened.session;
+        if (opened.elsewhere) refreshRemoteElsewhere();
         setSessions((prev) =>
           prev.some((x) => x.id === session.id) ? prev : [...prev, session],
         );
@@ -4071,7 +4120,57 @@ export default function App() {
         toastError(t("remoteOpenFailed"), translateError(e, t));
       }
     },
-    [activeId, activeWorkspace, t],
+    [activeId, activeWorkspace, t, refreshRemoteElsewhere],
+  );
+
+  // "Desanexar" (decisão 5): a aba fecha e a sessão segue viva lá.
+  const detachRemote = useCallback(
+    async (id: SessionId) => {
+      try {
+        await remoteSessionDetach(id);
+      } catch (e) {
+        toastError(t("closeFailed"), translateError(e, t));
+        return;
+      }
+      setRemoteElsewhere((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+      await refreshSessions();
+    },
+    [t, refreshSessions],
+  );
+
+  // Decisão 5: fechar a aba de host com outro TYBA nela pede confirmação
+  // (Cancelar · Desanexar · Encerrar). `true`: pode fechar (encerra lá).
+  const [remoteCloseAsk, setRemoteCloseAsk] = useState<{
+    name: string;
+    host: string;
+    resolve: (answer: RemoteCloseAnswer) => void;
+  } | null>(null);
+  const confirmCloseRemote = useCallback(
+    async (ids: SessionId[]): Promise<boolean> => {
+      const target = ids
+        .map((id) => sessionById.get(id))
+        .find(
+          (x): x is Session =>
+            Boolean(x && hostDaemonId(x) && remoteElsewhere.has(x.id) && !isFinishedStatus(x.status)),
+        );
+      if (!target) return true;
+      const hostId = hostDaemonId(target) ?? "";
+      const host = sshHosts.find((h) => h.id === hostId)?.alias ?? hostId;
+      const answer = await new Promise<RemoteCloseAnswer>((resolve) =>
+        setRemoteCloseAsk({ name: target.title, host, resolve }),
+      );
+      setRemoteCloseAsk(null);
+      if (answer === "detach") {
+        await detachRemote(target.id);
+        return false;
+      }
+      return answer === "end";
+    },
+    [sessionById, remoteElsewhere, sshHosts, detachRemote],
   );
 
   // O `ssh` digitado que logou (`ssh-typed://detected`): o aviso no bloco vivo,
@@ -4548,6 +4647,10 @@ export default function App() {
         ? paneRunningAgent(activeTab.root, activeTab.active_pane, sessionById)
         : null;
       if (!(await confirmCloseWithRunningAgent(running))) return;
+      const paneSid = activeTab.root
+        ? paneSession(activeTab.root, activeTab.active_pane)
+        : null;
+      if (paneSid && !(await confirmCloseRemote([paneSid]))) return;
       try {
         await closePaneAnimated(activeTab.active_pane);
       } catch (e) {
@@ -4557,6 +4660,7 @@ export default function App() {
     } else {
       const running = tabRunningAgent(activeTab, sessionById);
       if (!(await confirmCloseWithRunningAgent(running))) return;
+      if (activeTab.root && !(await confirmCloseRemote(leafSessions(activeTab.root)))) return;
       try {
         await closeTab(activeTab.id);
       } catch (e) {
@@ -4573,6 +4677,7 @@ export default function App() {
     sessionById,
     confirmCloseWithRunningAgent,
     confirmCloseDirtyEditors,
+    confirmCloseRemote,
     refreshSessions,
     closePaneAnimated,
   ]);
@@ -4585,6 +4690,7 @@ export default function App() {
       const running = tab ? tabRunningAgent(tab, sessionById) : null;
       if (!(await confirmCloseWithRunningAgent(running))) return;
       if (tab && !(await confirmCloseDirtyEditors(tab))) return;
+      if (tab?.root && !(await confirmCloseRemote(leafSessions(tab.root)))) return;
       try {
         await closeTab(id);
       } catch (e) {
@@ -4599,6 +4705,7 @@ export default function App() {
       sessionById,
       confirmCloseWithRunningAgent,
       confirmCloseDirtyEditors,
+      confirmCloseRemote,
       refreshSessions,
     ],
   );
@@ -6379,6 +6486,11 @@ export default function App() {
       : undefined;
     const sshHostId =
       s.kind.type === "ssh" ? s.kind.host_id : null;
+    // Sessão no daemon de um Host (R2): o alias para as faixas e o véu.
+    const daemonHostId = hostDaemonId(s);
+    const daemonHostAlias = daemonHostId
+      ? (sshHosts.find((h) => h.id === daemonHostId)?.alias ?? daemonHostId)
+      : null;
     const resumeInvite = showAgentResumeInvite(
       s,
       resumableAgents.get(s.id),
@@ -6646,16 +6758,43 @@ export default function App() {
             focused={bare ? nodeZoom === undefined : s.id === activeId}
             reattaches={!ptyExitEndsSession(s.kind)}
             connection={
-              s.kind.type === "ssh" ? s.connection : undefined
+              s.kind.type === "ssh" || daemonHostId ? s.connection : undefined
             }
             connectionFailure={
               s.kind.type === "ssh" ? s.connection_failure : null
+            }
+            remoteHost={bare ? null : daemonHostAlias}
+            remoteElsewhere={remoteElsewhere.has(s.id)}
+            remoteEnded={
+              daemonHostId
+                ? {
+                    code:
+                      s.status.state === "exited" && s.status.code >= 0
+                        ? s.status.code
+                        : null,
+                    onReopen: () => void openRemoteSession(daemonHostId, null),
+                  }
+                : null
+            }
+            remoteGuard={
+              showsRemoteGuard({
+                session: s,
+                agentSeen: detected !== null || Boolean(s.observed),
+                dismissed: guardDismissed.has(s.id),
+                quietHosts: guardQuietHosts,
+              }) && daemonHostId
+                ? {
+                    onGotIt: () =>
+                      setGuardDismissed((prev) => new Set(prev).add(s.id)),
+                    onQuiet: () => quietGuardOn(daemonHostId),
+                  }
+                : null
             }
             knownHostsCommand={
               sshHostId ? knownHostsCommandFor(sshHostId) : null
             }
             onReconnect={
-              s.kind.type === "ssh"
+              s.kind.type === "ssh" || daemonHostId
                 ? () =>
                     void reconnectSsh(s.id).catch((e) =>
                       toastError(
@@ -6859,7 +6998,7 @@ export default function App() {
               // chip da barra (sem emprestar de outro repo).
               // SSH fica sem: o snapshot é local.
               branch={(() => {
-                if (s.kind.type === "ssh") return null;
+                if (s.kind.type === "ssh" || s.kind.type === "remote") return null;
                 const chip = toolbarBranchChip({
                   session: {
                     id: s.id,
@@ -6975,6 +7114,13 @@ export default function App() {
       <ErrorBoundary region="notificações">
         <ToastHost />
         <ConfirmHost />
+        {remoteCloseAsk && (
+          <RemoteCloseDialog
+            name={remoteCloseAsk.name}
+            host={remoteCloseAsk.host}
+            onAnswer={remoteCloseAsk.resolve}
+          />
+        )}
         <HandoffSheet onOpened={adoptHandoffSession} />
         <UpdateToast
           status={update}
@@ -7232,6 +7378,8 @@ export default function App() {
               <>
                 <span aria-hidden>/</span>
                 <TabBar
+                  hostColors={hostColors}
+                  onDetach={(id) => void detachRemote(id)}
                   tabs={activeWorkspace.tabs}
                   activeTab={activeWorkspace.active_tab}
                   sessions={sessions}

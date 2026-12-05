@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { CaretDown, GitPullRequest, Plus, X } from "@phosphor-icons/react";
+import { CaretDown, Eject, GitPullRequest, HardDrive, Plus, X } from "@phosphor-icons/react";
 
 import {
   DropdownMenu,
@@ -24,6 +24,13 @@ import {
   type TabId,
 } from "../lib/ipc";
 import { tabAttention } from "../lib/sessionStatus";
+import { remoteTabGlyph } from "../lib/remoteTab";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "./ui/context-menu";
 import { splitTabs } from "../lib/tabOverflow";
 import {
   baseName,
@@ -50,6 +57,20 @@ interface Props {
   onActivate: (id: TabId) => void;
   onClose: (id: TabId) => void;
   onNew: () => void;
+  /** Cor de cada Host (`Host.color`), para o glifo da aba de sessão no daemon dele. */
+  hostColors?: Record<string, string | null>;
+  /** "Desanexar" no menu da aba de sessão no daemon de um host (decisão 5 do R2). */
+  onDetach?: (sessionId: SessionId) => void;
+}
+
+/** A sessão no daemon de um host (R2) que a aba mostra, se for o caso. */
+function hostDaemonSession(tab: Tab, sessions: Map<SessionId, Session>): Session | null {
+  if (!tab.root || tab.view) return null;
+  for (const sid of leafSessions(tab.root)) {
+    const session = sessions.get(sid);
+    if (session?.kind.type === "remote") return session;
+  }
+  return null;
 }
 
 /** Sessão de container (shell `docker exec`) que a aba mostra, se for o caso. */
@@ -65,7 +86,24 @@ function containerSession(tab: Tab, sessions: Map<SessionId, Session>): Session 
 // Só os glifos que os mockups mostram: selo de linguagem no editor, docker
 // azul no container, git no diff/histórico e o glifo do agente. Terminal e as
 // demais abas são só texto (mockup Proposta) — `null` aqui.
-function tabIcon(tab: Tab, sessions: Map<SessionId, Session>): React.ReactNode {
+function tabIcon(
+  tab: Tab,
+  sessions: Map<SessionId, Session>,
+  hostColors: Record<string, string | null>,
+): React.ReactNode {
+  // Sessão no daemon de um host (escolhas 1 e 2 do RemotoR2): o glifo de
+  // servidor na cor do Host ao vivo, apagado fora do ar.
+  const glyph = remoteTabGlyph(hostDaemonSession(tab, sessions));
+  if (glyph) {
+    const color = hostColors[glyph.hostId];
+    return (
+      <HardDrive
+        size={13}
+        className={glyph.live ? undefined : "text-tyba-text-faint"}
+        style={glyph.live && color ? { color: `var(--tyba-${color})` } : undefined}
+      />
+    );
+  }
   const content = parseContentView(tab.view);
   if (content?.kind === "editor") {
     const glyph = langGlyph(content.rel);
@@ -142,6 +180,8 @@ export function TabBar({
   onActivate,
   onClose,
   onNew,
+  hostColors = {},
+  onDetach,
 }: Props) {
   const { t } = useTranslation();
   const byId = new Map(sessions.map((s) => [s.id, s]));
@@ -245,8 +285,9 @@ export function TabBar({
         // Selo de "parou por sua causa" — decidido em `tabAttention` (testado);
         // aqui só se pinta, no mesmo desenho do ponto da barra lateral.
         const attention = attentionOf(tab);
-        const icon = tabIcon(tab, byId);
-        return (
+        const icon = tabIcon(tab, byId, hostColors);
+        const onHost = onDetach ? hostDaemonSession(tab, byId) : null;
+        const pill = (
           <button
             key={tab.id}
             ref={isActive ? ativaRef : undefined}
@@ -317,6 +358,18 @@ export function TabBar({
               <X size={11} weight="bold" />
             </span>
           </button>
+        );
+        if (!onHost || !onDetach) return pill;
+        return (
+          <ContextMenu key={tab.id}>
+            <ContextMenuTrigger asChild>{pill}</ContextMenuTrigger>
+            <ContextMenuContent>
+              <ContextMenuItem onSelect={() => onDetach(onHost.id)}>
+                <Eject size={15} />
+                {t("remoteDetach")}
+              </ContextMenuItem>
+            </ContextMenuContent>
+          </ContextMenu>
         );
       })}
       {hidden.length > 0 && (
