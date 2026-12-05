@@ -735,6 +735,7 @@ mod tests {
             paused_ms: 0,
             waiting_since_ms: None,
             shell_resume_offer: false,
+            epoch: 0,
             agent_conversation_cwd: None,
             owner: Default::default(),
         }

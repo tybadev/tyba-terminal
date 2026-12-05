@@ -7,6 +7,7 @@ import {
   awaitingLabelKey,
   awaitsDecision,
   isFinishedStatus,
+  applySessionFromCommand,
   mergeSessionUpdate,
   sameSessionStatus,
   statusGlyph,
@@ -423,5 +424,55 @@ describe("turnElapsedMs", () => {
     const idle = { state: "idle", summary: null } as SessionStatus;
     expect(turnElapsedMs({ status: running, turn_started_at_ms: null }, 5)).toBeNull();
     expect(turnElapsedMs({ status: idle, turn_started_at_ms: 1 }, 5)).toBeNull();
+  });
+});
+
+// Gate do R2: o "Abrir" religa a sessão de host desanexada no MESMO id. Só a
+// época nova que o core declara troca o "encerrada" pelo vivo.
+describe("mergeSessionUpdate e a reabertura (época)", () => {
+  const remote = (over: Partial<Session> = {}): Session => ({
+    id: "s1",
+    kind: { type: "remote", host_id: "h1" },
+    title: "api",
+    repo_root: null,
+    worktree: null,
+    status: { state: "exited", code: -1 },
+    attention: false,
+    created_at: "",
+    observed: null,
+    connection: "live",
+    connection_failure: null,
+    ...over,
+  });
+
+  test("evento atrasado da mesma época não ressuscita", () => {
+    expect(mergeSessionUpdate(remote(), remote({ status: { state: "running" } }))).toBeNull();
+  });
+
+  test("reabertura com época nova ressuscita", () => {
+    const merged = mergeSessionUpdate(
+      remote(),
+      remote({ status: { state: "running" }, epoch: 1 }),
+    );
+    expect(merged?.status).toEqual({ state: "running" });
+    expect(merged?.epoch).toBe(1);
+  });
+
+  test("o fim da época anterior, chegando depois, não derruba a reaberta", () => {
+    const reopened = remote({ status: { state: "running" }, epoch: 1 });
+    expect(mergeSessionUpdate(reopened, remote({ epoch: 0 }))).toBeNull();
+  });
+
+  test("a cópia do comando: época nova ressuscita; o encerrado já recebido segura", () => {
+    const detached = remote();
+    const copy = remote({ status: { state: "running" }, epoch: 1 });
+    expect(applySessionFromCommand([detached], copy)[0]?.status).toEqual({ state: "running" });
+    // O `Exited` da época 1 chegou antes da resposta do "Abrir".
+    const endedFirst = remote({ epoch: 1 });
+    expect(applySessionFromCommand([endedFirst], copy)[0]?.status).toEqual({
+      state: "exited",
+      code: -1,
+    });
+    expect(applySessionFromCommand([], copy)).toEqual([copy]);
   });
 });

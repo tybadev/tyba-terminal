@@ -1,4 +1,5 @@
-import type { RemoteDaemon, RemoteHostDaemon, RemoteSession, RemoteTarget } from "./ipc";
+import type { RemoteDaemon, RemoteHostDaemon, RemoteSession, RemoteTarget, Session } from "./ipc";
+import { isFinishedStatus } from "./sessionStatus";
 
 /**
  * Como a linha do Host em Configurações › Hosts SSH mostra o daemon remoto
@@ -218,4 +219,24 @@ export function remoteSessionRows(
  * estão numa aba daqui, com as do Orbit de lá apagadas. */
 export function promptSessionRows(rows: RemoteSessionRow[]): RemoteSessionRow[] {
   return rows.filter((r) => r.alive && r.where !== "here");
+}
+
+/**
+ * Os ids que já são sessões deste app, para o ⌘T e Configurações não
+ * oferecerem "Abrir" (espelho do `remote::open::taken` do core, que é quem
+ * decide). Fica de fora só a desanexada: sessão de host encerrada e sem
+ * pane, que o "Abrir" religa no mesmo id. Shell, agente ou SSH encerrados e
+ * a de host encerrada que ainda tem aba continuam "daqui".
+ */
+export function hereSessionIds(
+  sessions: readonly Session[],
+  bound: ReadonlySet<string>,
+): ReadonlySet<string> {
+  return new Set(
+    sessions
+      .filter(
+        (s) => !(s.kind.type === "remote" && isFinishedStatus(s.status) && !bound.has(s.id)),
+      )
+      .map((s) => s.id),
+  );
 }

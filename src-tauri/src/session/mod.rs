@@ -284,6 +284,12 @@ pub struct Session {
     /// `claude --resume` no clique ([`SessionManager::shell_resume_target`]).
     #[serde(default, skip_deserializing)]
     pub shell_resume_offer: bool,
+    /// Quantas vezes esta sessão foi reaberta neste app (R2: o "Abrir" de
+    /// uma sessão de host desanexada religa o MESMO id). Só a época nova
+    /// autoriza o front a trocar o "encerrada" pelo vivo; evento atrasado da
+    /// mesma época nunca ressuscita a aba. Só memória.
+    #[serde(default, skip_deserializing)]
+    pub epoch: u32,
     /// A pasta em que a conversa `agent_conversation_id` rodava — é ela que dá
     /// o slug onde o `claude --resume` procura o transcript. Anda sempre em par
     /// com o id (gravar um id novo troca a pasta junto) e vai ao SQLite com
@@ -1404,6 +1410,7 @@ impl SessionManager {
             waiting_since_ms: None,
             last_words: None,
             shell_resume_offer: false,
+            epoch: reopened_epoch(previous.as_ref()),
             agent_conversation_cwd: previous.and_then(|s| s.agent_conversation_cwd),
             owner,
         };
@@ -2084,6 +2091,51 @@ impl SessionManager {
         }
     }
 
+    /// "Desanexar" a sessão de host `id` (R2, decisão do dono 2026-12-05):
+    /// a aba sai, a sessão segue viva lá e o histórico daqui fica, como o
+    /// de uma sessão encerrada aqui — linha no banco, blocos, scrollback.
+    /// Ela vira morta (`Exited`) e sem aba: o boot não a religa; quem a
+    /// reabre é o dono, pelo "Abrir".
+    ///
+    /// Primeiro passo, ANTES do `Detach` na rede (gate do R2): grava a morte
+    /// já, para um ⌘Q no meio não deixar a linha `Running` que o boot
+    /// religaria, e avisa a tela e o `tyba events`.
+    pub fn mark_detached(&self, app: &AppHandle, id: SessionId) {
+        if let Some(ended) = self.mark_detached_quiet(id) {
+            emit_status(app, &ended);
+        }
+    }
+
+    fn mark_detached_quiet(&self, id: SessionId) -> Option<Session> {
+        let ended = {
+            let mut sessions = self.sessions.write();
+            let s = sessions.get_mut(&id)?;
+            s.status = SessionStatus::Exited { code: -1 };
+            s.connection = ConnectionState::Live;
+            s.observed = None;
+            s.clone()
+        };
+        self.persist(&ended);
+        Some(ended)
+    }
+
+    /// Segundo passo do Desanexar, depois do `Detach`: o que a sessão
+    /// segurava em memória sai, e o bloco em voo fecha (a saída que a
+    /// emissora processou até o corte já entrou nele).
+    pub fn detach_here(&self, id: SessionId) {
+        crate::agent::asking::book().clear(id);
+        crate::agent::prompt_queue::book().forget(id);
+        self.canos.lock().remove(&id);
+        self.pane_tokens.lock().remove(&id);
+        self.turns.forget(id);
+        crate::history::forget_session_host(&id.to_string());
+        if let Some(queries) = self.host_queries.get() {
+            queries.forget_session(id);
+        }
+        crate::blocks::LIVE.close(&id.to_string());
+        crate::history::LIVE.close(&id.to_string());
+    }
+
     /// Traz de volta as sessões persistidas, todas mortas: o PTY não sobrevive ao
     /// processo. Antes as linhas de shell eram **apagadas** aqui — e com elas o
     /// cwd, que é justamente o que permite reabrir a sessão no mesmo lugar. Quem
@@ -2157,6 +2209,24 @@ impl SessionManager {
         self.pane_tokens.lock().remove(&id);
         self.turns.forget(id);
         let _ = self.store.remove_session(id);
+    }
+}
+
+/// A época de quem sobe no id de `previous`: a mesma, salvo se ela tinha
+/// encerrado — subir de novo uma sessão encerrada (o "Abrir" de uma de host
+/// desanexada, retomar um agente) é uma reabertura, e só ela muda a época.
+fn reopened_epoch(previous: Option<&Session>) -> u32 {
+    match previous {
+        Some(s)
+            if matches!(
+                s.status,
+                SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+            ) =>
+        {
+            s.epoch + 1
+        }
+        Some(s) => s.epoch,
+        None => 0,
     }
 }
 
@@ -3144,6 +3214,7 @@ mod tests {
             waiting_since_ms: None,
             last_words: None,
             shell_resume_offer: false,
+            epoch: 0,
             agent_conversation_cwd: None,
             owner: Default::default(),
         }
@@ -4603,6 +4674,102 @@ echo beta
 
         manager.dispose(&pool, dropped.id);
         assert_eq!(*handed.lock(), vec![(dropped.id, Some("h1".to_string()))]);
+    }
+
+    /// R2, decisão do dono (2026-12-05): "Desanexar" guarda o histórico
+    /// daqui — a linha e os blocos ficam, a sessão vira morta — e o boot
+    /// seguinte não a religa (nem a SSH do Cano, nem o "esquecer" do Fresh).
+    #[test]
+    fn detaching_keeps_the_history_and_the_boot_does_not_reattach_it() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let session = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        let id = session.id;
+        manager.sessions.write().insert(id, session.clone());
+        store.upsert_session(&session).unwrap();
+        store
+            .insert_block(&crate::blocks::Block {
+                id: 0,
+                session_id: id.to_string(),
+                command: "make deploy".into(),
+                exit_code: Some(0),
+                cwd: None,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                lines: Vec::new(),
+                truncated: 0,
+                alt_screen: false,
+            })
+            .unwrap();
+
+        // Gravada morta antes do `Detach` na rede: um ⌘Q no meio já a acha
+        // assim no banco.
+        manager.mark_detached_quiet(id).expect("a sessão existe");
+        assert!(matches!(
+            store.load_sessions().unwrap()[0].status,
+            SessionStatus::Exited { .. }
+        ));
+        manager.detach_here(id);
+        let row = store.load_sessions().unwrap();
+        assert_eq!(row.len(), 1, "a linha fica");
+        assert!(matches!(row[0].status, SessionStatus::Exited { .. }));
+        assert_eq!(store.list_blocks(&id.to_string(), 10).unwrap().len(), 1);
+        assert!(matches!(
+            manager.get(id).unwrap().status,
+            SessionStatus::Exited { .. }
+        ));
+
+        // Uma irmã que o ⌘Q desanexou (gravada viva): o bloco 6 a religa.
+        let quit = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        store.upsert_session(&quit).unwrap();
+
+        // Boot seguinte, pelo `restore` de verdade: a desanexada volta morta,
+        // sem véu de queda, e fica fora do que o `boot_remote` sonda.
+        let booted = SessionManager::new(Arc::clone(&store));
+        booted.restore().unwrap();
+        let back = booted.get(id).unwrap();
+        assert!(matches!(back.status, SessionStatus::Exited { .. }));
+        assert_eq!(back.connection, ConnectionState::Live, "não espera volta");
+        assert_eq!(
+            booted.detached_on_host(),
+            vec![(quit.id, "h1".to_string())],
+            "só a do ⌘Q entra no boot_remote"
+        );
+        assert_eq!(
+            booted.get(quit.id).unwrap().connection,
+            ConnectionState::Dropped
+        );
+        assert!(booted.boot_ssh(StartupMode::Resume, Utc::now()).is_empty());
+        assert!(booted.dead_sessions().iter().any(|s| s.id == id));
+        assert!(!back.kind.forgettable_on_fresh());
+    }
+
+    /// Gate do R2: só subir de novo uma sessão encerrada muda a época — é
+    /// o sinal que deixa o front trocar o "encerrada" pelo vivo.
+    #[test]
+    fn reopening_a_finished_session_bumps_the_epoch() {
+        let mut s = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        assert_eq!(reopened_epoch(None), 0);
+        assert_eq!(reopened_epoch(Some(&s)), 0, "religar viva não é reabrir");
+        s.status = SessionStatus::Exited { code: -1 };
+        assert_eq!(reopened_epoch(Some(&s)), 1);
+        s.epoch = 1;
+        assert_eq!(reopened_epoch(Some(&s)), 2);
     }
 
     /// D5: o token que volta do daemon autentica o plugin do pane religado,

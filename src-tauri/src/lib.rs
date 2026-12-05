@@ -1442,6 +1442,9 @@ fn session_exited(app: &AppHandle, id: SessionId) {
             // Caiu no meio do "Desanexar": não há volta a esperar nem `Kill`
             // a mandar — a sessão segue lá, como o dono pediu.
             if REMOTE_MARKS.lock().is_detached(id) {
+                // A tela herdada que o `release_dropped` acabou de guardar
+                // não vale para o próximo "Abrir".
+                state.pty_pool.detach_on_host(id);
                 return;
             }
             let (back, decision) = crate::remote::back::Back::dropped(std::time::Instant::now());
@@ -2660,8 +2663,22 @@ async fn remote_session_open(
         })?;
         // Reservado até o registro: o id vem de fora e pode chegar duas vezes.
         let opening = crate::remote::open::Opening::reserve(id);
-        let here =
-            opening.is_none() || state.sessions.get(id).is_some() || state.pty_pool.is_alive(id);
+        // Só a desanexada (do mesmo host, encerrada, sem pane) religa no
+        // mesmo id, com o histórico dela (`remote::open::taken`).
+        let known = state.sessions.get(id);
+        let here = crate::remote::open::taken(
+            &host_id,
+            opening.is_none(),
+            state.pty_pool.is_alive(id),
+            known.as_ref().map(|s| crate::remote::open::Known {
+                kind: &s.kind,
+                finished: matches!(
+                    s.status,
+                    session::SessionStatus::Exited { .. } | session::SessionStatus::Failed { .. }
+                ),
+                has_pane: state.layout.tab_of_session(id).is_some(),
+            }),
+        );
         let info = crate::remote::open::pick(list, id, here)
             .map_err(|refused| crate::error::AppError::new(refused.code()))?;
         let exit_app = app.clone();
@@ -2761,8 +2778,23 @@ fn remote_elsewhere_sessions(app: AppHandle) -> Vec<SessionId> {
 /// TYBA. Nada é morto: o PTY sai do pool com `Detach` (o daemon conta como
 /// visto o que mandou), e a queda em curso, se houver, é esquecida sem o
 /// `Kill` que fechar mandaria.
+///
+/// O histórico daqui fica (decisão do dono, 2026-12-05): a linha, os blocos
+/// e o scrollback, como os de uma sessão encerrada aqui. Fora da main
+/// thread: o `Detach` espera a thread emissora processar o que já chegou.
 #[tauri::command]
-fn remote_session_detach(app: AppHandle, id: SessionId) -> Result<(), crate::error::AppError> {
+async fn remote_session_detach(
+    app: AppHandle,
+    id: SessionId,
+) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || detach_host_session(&app, id))
+        .await
+        .map_err(|e| {
+            crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+        })?
+}
+
+fn detach_host_session(app: &AppHandle, id: SessionId) -> Result<(), crate::error::AppError> {
     let state = app.state::<AppState>();
     let is_remote = state
         .sessions
@@ -2775,17 +2807,24 @@ fn remote_session_detach(app: AppHandle, id: SessionId) -> Result<(), crate::err
     // entrada e o `detach_on_host` não recria a entrada (`session_exited`),
     // e a sonda já no ar solta em vez de matar (`conduct_back`).
     REMOTE_MARKS.lock().detaching(id);
+    // Morta e sem aba ANTES do `Detach` na rede (até ~1 s): um ⌘Q nessa
+    // janela já acha a linha encerrada, e o boot não a religa.
+    state.sessions.mark_detached(app, id);
+    let _ = state.layout.session_disposed(id);
+    emit_layout(app, &state);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        // Antes do `dispose`: sem a entrada, o `on_orphaned` não manda `Kill`.
+        // Sem a entrada, o `on_orphaned` não manda `Kill`.
         if let Some(dropped) = app.try_state::<DroppedOnHost>() {
             dropped.0.lock().remove(&id);
         }
         state.pty_pool.detach_on_host(id);
     }
-    // O PTY já saiu do pool: o `dispose` não acha o que matar.
-    dispose_session_now(&app, &state, id);
-    emit_layout(&app, &state);
+    // Sem `dispose`: nada a matar (o PTY já saiu do pool) e a linha fica.
+    teardown_agent_session(app, &state, id);
+    state.sessions.detach_here(id);
+    state.typed_seen.forget(id);
+    close_files_panel(&state, id);
     Ok(())
 }
 
@@ -3031,10 +3070,12 @@ fn conduct_back(
                         // Religou, mas a queda já não era esta: a aba fechou
                         // no meio da sonda. Fechar encerra lá (decisão 5);
                         // desanexar só solta (gate C1).
+                        // A desanexada fica no banco (morta, sem aba): a marca
+                        // decide antes de "a aba existe?".
                         None if verdict == crate::remote::back::Verdict::Back => {
                             let state = app.state::<AppState>();
-                            if state.sessions.get(id).is_none() {
-                                let detached = REMOTE_MARKS.lock().is_detached(id);
+                            let detached = REMOTE_MARKS.lock().is_detached(id);
+                            if detached || state.sessions.get(id).is_none() {
                                 state.pty_pool.settle_late_back(id, detached);
                             }
                         }
@@ -15384,6 +15425,7 @@ mod tests {
             waiting_since_ms: None,
             last_words: None,
             shell_resume_offer: false,
+            epoch: 0,
             agent_conversation_cwd: None,
             owner: Default::default(),
         }

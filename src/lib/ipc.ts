@@ -128,6 +128,10 @@ export interface Session {
   /** Shell restaurado com uma conversa do Claude que ainda dá para retomar.
    * Decidido pelo core no boot; só em memória. */
   shell_resume_offer?: boolean;
+  /** Sobe quando o core reabre uma sessão encerrada no mesmo id (o "Abrir"
+   * de uma de host desanexada). Só ela deixa a tela trocar o "encerrada"
+   * pelo vivo. */
+  epoch?: number;
 }
 
 export interface RateWindow {

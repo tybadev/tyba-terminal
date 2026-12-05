@@ -697,6 +697,87 @@ struct Progress {
     tap: Option<OutputTap>,
 }
 
+/// O `Detach` de PTYs que já saíram do pool (D4): o ⌘Q de todas as do
+/// daemon e o "Desanexar" de uma aba de host (R2). A saída é cortada, a
+/// thread emissora processa o que já tinha chegado e acaba sem `on_exit`, e
+/// o daemon conta como visto só o que o app processou — o que ficou na fila
+/// volta como não visto no próximo `attach`, e o histórico daqui não perde
+/// trecho.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn detach_handles(remote: &[PtyHandle], wait: Duration) {
+    // Só há `processed` com a posição do anel (o daemon de antes não a
+    // dá) e no modo cru (no do tmux a thread conta bytes do pane, não do
+    // PTY). Sem ela, o `Detach` vai na hora, como antes: cortar no cliente
+    // só jogaria fora saída que o daemon contaria como vista.
+    fn precise(handle: &PtyHandle) -> Option<(&crate::daemon::client::DaemonMaster, u64)> {
+        let master: &dyn MasterPty = &*handle.master;
+        let master = master.downcast_ref::<crate::daemon::client::DaemonMaster>()?;
+        master
+            .start()
+            .filter(|_| handle.control.is_none())
+            .map(|start| (master, start))
+    }
+    // Primeiro o corte: a saída para de chegar e a thread emissora acaba
+    // ao processar o que já tinha chegado.
+    for handle in remote {
+        handle
+            .detach
+            .detached
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some((master, _)) = precise(handle) {
+            master.cut();
+            continue;
+        }
+        let master: &dyn MasterPty = &*handle.master;
+        if let Some(master) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() {
+            if let Err(e) = master.detach(None, Instant::now() + wait) {
+                eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
+            }
+        }
+    }
+    let deadline = Instant::now() + wait;
+    for handle in remote {
+        if let Some(done) = &handle.detach.done {
+            let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+    // Decisão do dono (2026-12-02): o daemon conta como visto só o que o
+    // app processou. A thread emissora que não acabou no prazo para no
+    // fim do pedaço em curso; o resto da fila volta como não visto no
+    // boot (o bloco fecha, o `log.txt` sai inteiro). Pedaço preso além
+    // de outro `wait`: sem `processed`, conta como visto o que o daemon
+    // mandou até o `Detach` — o que chegou depois do corte se perde,
+    // mas nunca repete bloco nem aviso.
+    let late = deadline + wait;
+    for handle in remote {
+        let Some((master, start)) = precise(handle) else {
+            continue;
+        };
+        handle
+            .detach
+            .stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let processed = handle
+            .detach
+            .progress
+            .try_lock_until(late)
+            .map(|mut progress| {
+                if let Some(mut t) = progress.tap.take() {
+                    t.end(TapEnd::Detach);
+                }
+                start.saturating_add(progress.bytes)
+            });
+        if let Err(e) = master.detach(processed, late) {
+            eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
+        }
+    }
+}
+
+/// Quanto o "Desanexar" espera a thread emissora processar o que já chegou
+/// (o mesmo do ⌘Q).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const DETACH_ON_HOST_WAIT: Duration = Duration::from_millis(500);
+
 /// O que o `attach` de um PTY religado (D4) põe na frente da saída: os
 /// primeiros `ring` bytes são o anel, e os primeiros `seen` deles um app
 /// anterior já tinha processado.
@@ -2040,72 +2121,7 @@ impl PtyPool {
                 Some(handle)
             })
             .collect();
-        // Só há `processed` com a posição do anel (o daemon de antes não a
-        // dá) e no modo cru (no do tmux a thread conta bytes do pane, não do
-        // PTY). Sem ela, o `Detach` vai na hora, como antes: cortar no cliente
-        // só jogaria fora saída que o daemon contaria como vista.
-        fn precise(handle: &PtyHandle) -> Option<(&crate::daemon::client::DaemonMaster, u64)> {
-            let master: &dyn MasterPty = &*handle.master;
-            let master = master.downcast_ref::<crate::daemon::client::DaemonMaster>()?;
-            master
-                .start()
-                .filter(|_| handle.control.is_none())
-                .map(|start| (master, start))
-        }
-        // Primeiro o corte: a saída para de chegar e a thread emissora acaba
-        // ao processar o que já tinha chegado.
-        for handle in &remote {
-            handle
-                .detach
-                .detached
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some((master, _)) = precise(handle) {
-                master.cut();
-                continue;
-            }
-            let master: &dyn MasterPty = &*handle.master;
-            if let Some(master) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() {
-                if let Err(e) = master.detach(None, Instant::now() + wait) {
-                    eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
-                }
-            }
-        }
-        let deadline = Instant::now() + wait;
-        for handle in &remote {
-            if let Some(done) = &handle.detach.done {
-                let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-            }
-        }
-        // Decisão do dono (2026-12-02): o daemon conta como visto só o que o
-        // app processou. A thread emissora que não acabou no prazo para no
-        // fim do pedaço em curso; o resto da fila volta como não visto no
-        // boot (o bloco fecha, o `log.txt` sai inteiro). Pedaço preso além
-        // de outro `wait`: sem `processed`, conta como visto o que o daemon
-        // mandou até o `Detach` — o que chegou depois do corte se perde,
-        // mas nunca repete bloco nem aviso.
-        let late = deadline + wait;
-        for handle in &remote {
-            let Some((master, start)) = precise(handle) else {
-                continue;
-            };
-            handle
-                .detach
-                .stop
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let processed = handle
-                .detach
-                .progress
-                .try_lock_until(late)
-                .map(|mut progress| {
-                    if let Some(mut t) = progress.tap.take() {
-                        t.end(TapEnd::Detach);
-                    }
-                    start.saturating_add(progress.bytes)
-                });
-            if let Err(e) = master.detach(processed, late) {
-                eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
-            }
-        }
+        detach_handles(&remote, wait);
         // As filas das abas de host acabam quando o handle sai: cada uma larga
         // o link dela, e a última de um host fecha a conexão de controle.
         hosts.extend(
@@ -3623,10 +3639,6 @@ impl PtyPool {
             });
     }
 
-    /// "Desanexar" a sessão de host `id` (decisão 5 do R2): o handle sai do
-    /// pool SEM matar nada lá, como no ⌘Q sem `processed` — o `Detach` vai
-    /// na hora, a thread emissora acaba sem `on_exit` e o daemon conta como
-    /// visto o que mandou. `false`: `id` não é sessão de host deste pool.
     /// A sonda da volta religou `id`, mas a aba já não está aqui (R2): a
     /// aba fechada encerra lá (decisão 5); a desanexada (`detached`) só
     /// solta, e a sessão segue viva na lista do daemon.
@@ -3639,9 +3651,16 @@ impl PtyPool {
         }
     }
 
+    /// "Desanexar" a sessão de host `id` (decisão 5 do R2): o handle sai do
+    /// pool SEM matar nada lá, como no ⌘Q — corte, a thread emissora acaba
+    /// sem `on_exit`, e o `Detach` leva o `processed` e o prazo de escrita.
+    /// `false`: `id` não é sessão de host deste pool.
     /// O handle cai fora da trava `ptys` (a fila larga o link).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn detach_on_host(&self, id: PtyId) -> bool {
+        // A tela herdada de uma queda (`release_dropped`) não vale para o
+        // próximo "Abrir": nasceria com o tamanho e as janelas de antes.
+        self.dropped_screens.lock().remove(&id);
         let handle = {
             let mut ptys = self.ptys.lock();
             if ptys.get(&id).is_none_or(|h| h.on_host.is_none()) {
@@ -3652,21 +3671,18 @@ impl PtyPool {
         let Some(handle) = handle else {
             return false;
         };
-        handle
-            .detach
-            .detached
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let master: &dyn MasterPty = &*handle.master;
-        if let Some(master) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() {
-            // O mesmo prazo do ⌘Q: o comando não fica preso na fila de
-            // dados; se vencer, largar o handle fecha a conexão e o daemon
-            // solta do mesmo jeito.
-            if let Err(e) = master.detach(None, Instant::now() + HOST_QUIT_WAIT) {
-                eprintln!("tyba: detach no daemon do host falhou ({e}); o PTY segue vivo lá");
-            }
-        }
+        // Com `processed`, como o ⌘Q: o histórico daqui fica (o Desanexar
+        // não apaga a linha), e o que não chegou a ser processado volta no
+        // próximo "Abrir" em vez de sumir.
+        detach_handles(std::slice::from_ref(&handle), DETACH_ON_HOST_WAIT);
         drop(handle);
         true
+    }
+
+    /// A tela que a volta de `id` herdaria (só testes).
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn has_dropped_screen(&self, id: PtyId) -> bool {
+        self.dropped_screens.lock().contains_key(&id)
     }
 
     pub fn is_alive(&self, id: PtyId) -> bool {
