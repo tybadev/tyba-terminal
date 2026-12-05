@@ -444,6 +444,7 @@ fn queda_do_ssh_nao_e_saida_e_o_processo_segue_la() {
     let app = tauri::test::mock_app();
     let id = PtyId::new_v4();
     let keep = Arc::new(());
+    let screen_exits = listen_exits(&app, id);
     let (exited, exit_seen) = std::sync::mpsc::channel();
     pool.spawn_on_host(
         app.handle().clone(),
@@ -460,13 +461,19 @@ fn queda_do_ssh_nao_e_saida_e_o_processo_segue_la() {
     )
     .expect("nasce no host");
     wait_screen(&pool, id, "pronto");
-    assert!(!pool.release_dropped(id), "de pé, não caiu");
+    assert!(pool.release_dropped(id).is_none(), "de pé, não caiu");
 
     drop_ssh(&links);
     exit_seen
         .recv_timeout(Duration::from_secs(10))
         .expect("quem cuida da aba vê a queda");
-    assert!(pool.release_dropped(id), "caiu sem Exit");
+    // A tela não ouve saída: a emissora acabou como no ⌘Q.
+    assert_eq!(
+        screen_exits.load(Ordering::SeqCst),
+        0,
+        "a queda não é pty://exit"
+    );
+    assert!(pool.release_dropped(id).is_some(), "caiu sem Exit");
     assert!(!pool.is_alive(id));
     assert!(matches!(pool.write(id, b"x"), Err(PtyError::NotFound(_))));
     wait_until("a aba larga o link", || Arc::strong_count(&keep) == 1);
@@ -487,6 +494,7 @@ fn saida_do_processo_la_nao_e_queda() {
     let pool = PtyPool::new();
     let app = tauri::test::mock_app();
     let id = PtyId::new_v4();
+    let screen_exits = listen_exits(&app, id);
     let (exited, exit_seen) = std::sync::mpsc::channel();
     pool.spawn_on_host(
         app.handle().clone(),
@@ -505,6 +513,21 @@ fn saida_do_processo_la_nao_e_queda() {
     exit_seen
         .recv_timeout(Duration::from_secs(10))
         .expect("a aba vê a saída");
-    assert!(!pool.release_dropped(id), "saiu: não é queda");
+    assert_eq!(screen_exits.load(Ordering::SeqCst), 1, "a saída vai à tela");
+    assert!(pool.release_dropped(id).is_none(), "saiu: não é queda");
     assert!(pool.is_alive(id), "a aba que saiu fica até fechar");
+}
+
+/// Quantos `pty://exit` a tela de `id` ouviu.
+fn listen_exits(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    id: PtyId,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    use tauri::Listener;
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    app.listen(format!("pty://exit/{id}"), move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    count
 }

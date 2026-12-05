@@ -1285,6 +1285,12 @@ impl DaemonMaster {
         self.dropped.load(Ordering::SeqCst)
     }
 
+    /// O daemon desta sessão, opaco (para a volta e o kill depois da queda
+    /// conferirem que é o mesmo).
+    pub fn daemon_id(&self) -> DaemonId {
+        self.client.daemon_id()
+    }
+
     /// O mesmo, para quem fica com a saída depois que o master vai embora
     /// (a thread emissora do pool).
     pub(crate) fn dropped_flag(&self) -> Arc<AtomicBool> {

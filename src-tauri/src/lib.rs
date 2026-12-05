@@ -1342,7 +1342,10 @@ fn session_exited(app: &AppHandle, id: SessionId) {
     // aba fica, sem entrada, e espera a volta — nada de turno encerrado nem
     // de saída.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if state.pty_pool.release_dropped(id) {
+    if let Some(daemon) = state.pty_pool.release_dropped(id) {
+        if let Some(dropped) = app.try_state::<DroppedOnHost>() {
+            dropped.0.lock().insert(id, daemon);
+        }
         state
             .sessions
             .set_connection(app, id, session::ConnectionState::Reconnecting);
@@ -2604,6 +2607,50 @@ fn remote_host_alias(state: &AppState, host_id: &str) -> Result<String, crate::e
         .find(|h| h.id == host_id)
         .map(|h| h.alias)
         .ok_or_else(|| crate::error::AppError::new("ssh.host_not_found").with("id", host_id))
+}
+
+/// As sessões de host que caíram (R2 bloco 5) e o daemon em que cada uma
+/// vive: o pool já largou o PTY, e quem as encerra ou religa confere que o
+/// daemon de agora é o mesmo.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct DroppedOnHost(
+    parking_lot::Mutex<std::collections::HashMap<SessionId, daemon::client::DaemonId>>,
+);
+
+/// O dono fechou a aba de uma sessão de host caída: a sessão segue viva lá,
+/// e fechar a aba a encerra lá (decisão 5 do R2). Sai por um link novo,
+/// numa thread (é rede), e só se o daemon de agora é o mesmo da queda —
+/// outro daemon não tem a sessão (o id nem vai a ele). Sem link (host fora
+/// do ar, senha sem master), a sessão fica lá até "Remover do servidor".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kill_dropped_on_host(app: &AppHandle, session: &Session) {
+    let SessionKind::Remote { host_id } = &session.kind else {
+        return;
+    };
+    let Some(daemon) = app
+        .try_state::<DroppedOnHost>()
+        .and_then(|dropped| dropped.0.lock().remove(&session.id))
+    else {
+        return;
+    };
+    let (app, host_id, id) = (app.clone(), host_id.clone(), session.id);
+    let _ = std::thread::Builder::new()
+        .name("tyba-remote-close".into())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            let (Ok(alias), Some(links)) = (
+                remote_host_alias(&state, &host_id),
+                app.try_state::<crate::remote::link::Links>(),
+            ) else {
+                return;
+            };
+            if let Ok(link) = links.connect(&host_id, &alias) {
+                if link.client().daemon_id() == daemon {
+                    let _ = link.client().kill(id);
+                }
+            }
+        });
 }
 
 /// Roda uma ação do [`crate::remote::flow`] fora da thread do IPC.
@@ -12544,6 +12591,12 @@ pub fn run() {
             // canal por Host precisa ser avisado de lá, não de cada um dos
             // pontos que fecham sessão.
             sessions.attach_host_queries(Arc::clone(&host_queries));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                app.manage(DroppedOnHost::default());
+                let handle = app.handle().clone();
+                sessions.on_orphaned(move |session| kill_dropped_on_host(&handle, session));
+            }
             // Antes de qualquer sessão ou pedido poder gravar no histórico; o
             // `new` encerra os pedidos pendentes do processo anterior.
             app.manage(notifications::Notifications::new(

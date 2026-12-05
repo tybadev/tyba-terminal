@@ -3403,27 +3403,25 @@ impl PtyPool {
     }
 
     /// A sessão de host `id` caiu (a conexão de dados sem `Exit`, R2 bloco
-    /// 5)? Se sim, o handle sai do pool SEM matar nada lá: a escrita passa a
+    /// 5)? Se sim, devolve o daemon dela, e o handle sai do pool SEM matar
+    /// nada lá: a escrita passa a
     /// dar `NotFound` (a entrada trava) e a fila da aba larga o link dela.
     /// O handle cai fora da trava `ptys` — o link largado pode fazer rede.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn release_dropped(&self, id: PtyId) -> bool {
-        let handle = {
+    pub fn release_dropped(&self, id: PtyId) -> Option<crate::daemon::client::DaemonId> {
+        let (handle, daemon) = {
             let mut ptys = self.ptys.lock();
-            let dropped = ptys.get(&id).is_some_and(|h| {
+            let daemon = ptys.get(&id).and_then(|h| {
                 let master: &dyn MasterPty = &*h.master;
-                h.on_host.is_some()
-                    && master
-                        .downcast_ref::<crate::daemon::client::DaemonMaster>()
-                        .is_some_and(|m| m.dropped())
-            });
-            if !dropped {
-                return false;
-            }
-            ptys.remove(&id)
+                master
+                    .downcast_ref::<crate::daemon::client::DaemonMaster>()
+                    .filter(|m| h.on_host.is_some() && m.dropped())
+                    .map(|m| m.daemon_id())
+            })?;
+            (ptys.remove(&id), daemon)
         };
         drop(handle);
-        true
+        Some(daemon)
     }
 
     pub fn is_alive(&self, id: PtyId) -> bool {

@@ -424,6 +424,8 @@ impl ExitAfterRegister {
     }
 }
 
+type Orphaned = Box<dyn Fn(&Session) + Send + Sync>;
+
 pub struct SessionManager {
     sessions: RwLock<HashMap<SessionId, Session>>,
     store: Arc<Store>,
@@ -436,6 +438,8 @@ pub struct SessionManager {
     /// `SessionManager` nasce antes do `AppState` — e porque o construtor é o
     /// mesmo que os testes de outros módulos usam.
     host_queries: OnceLock<crate::ssh::query::SharedHostQueries>,
+    /// Quem encerra a sessão que fecha sem PTY no pool ([`Self::on_orphaned`]).
+    orphaned: OnceLock<Orphaned>,
     /// M6-B: o token de cada pane (`TYBA_PANE_TOKEN`). O plugin do Claude
     /// Code o manda em todo evento; sem um token válido o core ignora.
     pane_tokens: parking_lot::Mutex<HashMap<SessionId, String>>,
@@ -525,6 +529,7 @@ impl SessionManager {
             store,
             canos: parking_lot::Mutex::new(HashMap::new()),
             host_queries: OnceLock::new(),
+            orphaned: OnceLock::new(),
             pane_tokens: parking_lot::Mutex::new(HashMap::new()),
             turns: Default::default(),
             elsewhere: Default::default(),
@@ -550,6 +555,13 @@ impl SessionManager {
 
     /// Liga os canais próprios por Host, no boot. Sem eles o `dispose` não tem
     /// a quem avisar — e é só isso que muda: nada aqui abre conexão.
+    /// `hook` recebe a sessão que o dono fechou quando o pool já não tinha o
+    /// PTY dela: a de host que caiu (R2 bloco 5) segue viva lá, e fechar a aba
+    /// a encerra lá (decisão 5) — por um link novo, que o app monta.
+    pub fn on_orphaned(&self, hook: impl Fn(&Session) + Send + Sync + 'static) {
+        let _ = self.orphaned.set(Box::new(hook));
+    }
+
     pub fn attach_host_queries(&self, queries: crate::ssh::query::SharedHostQueries) {
         let _ = self.host_queries.set(queries);
     }
@@ -1808,7 +1820,6 @@ impl SessionManager {
         Some(s.clone())
     }
 
-    /// Põe ou tira a nota de atividade da sessão. Não vai ao SQLite.
     /// O estado de conexão de uma sessão sem Cano (a de host, R2 bloco 5).
     pub fn set_connection(&self, app: &AppHandle, id: SessionId, connection: ConnectionState) {
         if let Some(session) = self.apply_connection(id, connection) {
@@ -1831,6 +1842,7 @@ impl SessionManager {
         Some(s.clone())
     }
 
+    /// Põe ou tira a nota de atividade da sessão. Não vai ao SQLite.
     pub fn set_status_note(&self, app: &AppHandle, id: SessionId, note: Option<&str>) {
         if let Some(session) = self.apply_status_note(id, note) {
             emit_status(app, &session);
@@ -2044,7 +2056,7 @@ impl SessionManager {
     }
 
     pub fn dispose(&self, pty_pool: &SharedPtyPool, id: SessionId) {
-        self.sessions.write().remove(&id);
+        let removed = self.sessions.write().remove(&id);
         crate::agent::asking::book().clear(id);
         crate::agent::prompt_queue::book().forget(id);
         self.canos.lock().remove(&id);
@@ -2057,7 +2069,11 @@ impl SessionManager {
         if let Some(queries) = self.host_queries.get() {
             queries.forget_session(id);
         }
-        let _ = pty_pool.kill(id);
+        if pty_pool.kill(id).is_err() {
+            if let (Some(session), Some(hook)) = (&removed, self.orphaned.get()) {
+                hook(session);
+            }
+        }
         // Depois do kill: o EOF que ele provoca finaliza o bloco em voo. O
         // `close` também barra o que o finalizador entregar mais tarde.
         crate::blocks::LIVE.close(&id.to_string());
@@ -4472,6 +4488,36 @@ echo beta
             .collect();
         assert_eq!(left, vec![theirs.id]);
         assert!(manager.get(theirs.id).is_none(), "sai da memória deste app");
+    }
+
+    /// R2 bloco 5: a aba de host que caiu já não tem PTY no pool; fechá-la
+    /// passa a sessão a quem a encerra lá (decisão 5). Com o PTY no pool, o
+    /// kill de sempre basta e o gancho não roda.
+    #[test]
+    fn closing_a_session_without_pty_hands_it_to_the_orphan_hook() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let dropped = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        store.upsert_session(&dropped).unwrap();
+        let manager = SessionManager::new(Arc::clone(&store));
+        manager.restore().unwrap();
+        let handed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&handed);
+        manager.on_orphaned(move |s| {
+            let host = match &s.kind {
+                SessionKind::Remote { host_id } => Some(host_id.clone()),
+                _ => None,
+            };
+            seen.lock().push((s.id, host));
+        });
+        let pool: SharedPtyPool = Arc::new(crate::pty::PtyPool::new());
+
+        manager.dispose(&pool, dropped.id);
+        assert_eq!(*handed.lock(), vec![(dropped.id, Some("h1".to_string()))]);
     }
 
     /// D5: o token que volta do daemon autentica o plugin do pane religado,
