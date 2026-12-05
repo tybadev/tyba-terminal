@@ -43,6 +43,10 @@ pub enum LayoutError {
     NotASplit(PaneId),
     #[error("o pane não pode ir para junto dele mesmo: {0}")]
     SamePane(PaneId),
+    #[error("a aba ativa não é de terminal")]
+    NotATerminalTab,
+    #[error("é o último pane do workspace; mover fecharia o workspace: {0}")]
+    LastPaneOfWorkspace(PaneId),
     #[error("processo já aberto em um pane: {0}")]
     SessionAlreadyBound(SessionId),
     #[error("sessão sem pane no workspace ativo: {0}")]
@@ -818,6 +822,13 @@ struct Inner {
     /// "voltar o foco" ([`LayoutManager::focus_back`]). Memória de uso, não
     /// persiste, como o histórico de abas.
     focus_history: Vec<PaneId>,
+    /// O pane com foco na última gravação: a régua para ver, a cada
+    /// mutação, se o foco mudou (e registrar no histórico), venha a mudança
+    /// de onde vier (split, fechar, trocar de aba, swap…).
+    last_focused: Option<PaneId>,
+    /// As folhas de cada aba com zoom no momento do zoom: se o conjunto muda
+    /// (pane entrou ou saiu), o zoom cai.
+    zoom_leaves: std::collections::HashMap<TabId, Vec<PaneId>>,
 }
 
 /// O painel de diff mostra staged/unstaged do repo da SESSÃO — aberto com o
@@ -850,6 +861,8 @@ impl LayoutManager {
                 workspaces: Vec::new(),
                 active: None,
                 focus_history: Vec::new(),
+                last_focused: None,
+                zoom_leaves: std::collections::HashMap::new(),
             }),
         }
     }
@@ -941,6 +954,8 @@ impl LayoutManager {
         inner.workspaces = workspaces;
         inner.active = active;
         inner.focus_history.clear();
+        inner.last_focused = None;
+        arrange::remember_zoom_leaves(&mut inner);
         drop(inner);
         let _ = self.persist();
     }
@@ -1378,14 +1393,12 @@ impl LayoutManager {
         let Some((wi, ti)) = found else {
             return Err(LayoutError::PaneNotFound(pane));
         };
-        let previous = arrange::focused_pane(&inner);
         let ws = &mut inner.workspaces[wi];
         ws.tabs[ti].active_pane = Some(pane);
         let tab_id = ws.tabs[ti].id;
         ws.set_active_tab(tab_id);
         let ws_id = ws.id;
         inner.active = Some(ws_id);
-        arrange::record_focus(&mut inner, previous, pane);
         drop_stale_diff_views(&mut inner);
         drop(inner);
         self.persist()
@@ -1828,7 +1841,11 @@ impl LayoutManager {
     fn persist(&self) -> Result<(), LayoutError> {
         // Toda mutação passa aqui: zoom que perdeu o sentido (foco saiu do
         // pane, pane fechou, aba sem split) cai antes de gravar e de emitir.
-        arrange::normalize_zoom(&mut self.inner.write());
+        {
+            let mut inner = self.inner.write();
+            arrange::normalize_zoom(&mut inner);
+            arrange::track_focus(&mut inner);
+        }
         let state = self.state();
         let rows = workspaces_to_rows(&state.workspaces);
         self.store.save_layout(&rows)?;

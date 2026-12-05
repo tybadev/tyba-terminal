@@ -55,14 +55,16 @@ estiver trabalhando, num prompt de permissão, ou se o pane for um shell.
 tyba focus <pane>        # leva a pessoa ao pane
 tyba resize <pane> 30    # o pane passa a ocupar 30% do split (10–90)
 tyba close <pane>        # fecha, como o × do app
-tyba swap <pane> <pane>  # troca os dois de lugar, o foco fica onde está
+tyba swap <pane> <pane>  # troca os dois de lugar, o foco fica na mesma aba
 tyba move <pane> right <outro> 40   # leva o pane para a direita do outro (40%)
 tyba focus --left        # foca o vizinho à esquerda (--right, --up, --down)
 tyba focus --back        # volta ao pane que tinha o foco antes
 ```
 
-`move` mantém o processo do pane; de onde ele saiu fecha como o ×. `tyba zoom
-<pane>` marca o pane como maximizado na aba (de novo desfaz).
+`move` mantém o processo do pane; de onde ele saiu fecha como o × (a aba que
+fica vazia fecha), mas recusa tirar o último pane de um workspace. `tyba zoom
+<pane>` só marca o pane como maximizado no estado do app (de novo desfaz): a
+tela ainda não desenha o zoom, então não conte com ele para a pessoa ver.
 
 `close` recusa pane com agente rodando ou esperando a pessoa: peça a ela.
 

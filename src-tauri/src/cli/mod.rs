@@ -65,13 +65,16 @@ uso:
   tyba focus --left|--right|--up|--down
                          foca o vizinho do pane com foco naquela direção
   tyba focus --back      volta ao pane que tinha o foco antes
-  tyba zoom <pane>       maximiza o pane na aba (de novo desfaz); foca nele
+  tyba zoom <pane>       marca o pane como maximizado na aba (de novo desfaz)
+                         e foca nele; por enquanto só no estado do app: a
+                         tela ainda não desenha o zoom (chega com a UI)
   tyba swap <pane> <pane>
-                         troca os dois de lugar, sem mexer no foco
+                         troca os dois de lugar; o foco fica na mesma aba
   tyba move <pane> <left|right|up|down> <outro> [N]
                          leva o pane para aquele lado do outro (até em outra
                          aba), com o mesmo processo; N = % (10–90) que ele
-                         ocupa ali
+                         ocupa ali; recusa tirar o último pane de um
+                         workspace
   tyba close <pane>      fecha o pane, como o × do app; recusa agente
                          rodando ou esperando você (feche pelo app)
   tyba resize <pane> <N> o pane passa a ocupar N% (10–90) do split em volta

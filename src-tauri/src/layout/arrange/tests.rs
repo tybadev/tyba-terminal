@@ -242,22 +242,38 @@ fn move_without_share_evens_the_row_and_left_goes_first() {
 }
 
 #[test]
-fn moving_the_last_pane_of_a_tab_closes_it_and_focus_follows() {
+fn moving_the_last_pane_of_a_tab_closes_only_the_tab_and_focus_follows() {
     let (mgr, [(a, _), ..]) = three(mem());
-    let lonely = sid();
-    mgr.create_workspace("web", None, lonely).unwrap();
+    // "web" tem duas abas: tirar o pane de uma fecha só ela.
+    let (kept, lonely) = (sid(), sid());
+    let web = mgr.create_workspace("web", None, kept).unwrap();
+    mgr.create_tab(lonely, Some(web)).unwrap();
     let x = mgr.pane_of_session(lonely).unwrap();
     let workspaces = mgr.state().workspaces.len();
 
     mgr.move_pane(x, a, Direction::Right, None).unwrap();
     let state = mgr.state();
-    assert_eq!(
-        state.workspaces.len(),
-        workspaces - 1,
-        "workspace vazio fechou"
-    );
+    assert_eq!(state.workspaces.len(), workspaces, "o workspace fica");
+    let web_tabs = state.workspaces.iter().find(|w| w.id == web).unwrap();
+    assert_eq!(web_tabs.tabs.len(), 1, "a aba vazia fechou");
     assert_eq!(mgr.pane_of_session(lonely), Some(x));
     assert_eq!(tab(&state).active_pane, Some(x), "o foco seguiu o pane");
+}
+
+#[test]
+fn moving_the_last_pane_of_a_workspace_is_refused_and_changes_nothing() {
+    let (mgr, [(a, _), ..]) = three(mem());
+    let lonely = sid();
+    mgr.create_workspace("web", None, lonely).unwrap();
+    let x = mgr.pane_of_session(lonely).unwrap();
+    let before = serde_json::to_value(mgr.state()).unwrap();
+
+    assert!(matches!(
+        mgr.move_pane(x, a, Direction::Right, None),
+        Err(LayoutError::LastPaneOfWorkspace(_))
+    ));
+    assert_eq!(serde_json::to_value(mgr.state()).unwrap(), before);
+    assert_eq!(mgr.pane_of_session(lonely), Some(x), "o pane segue na tela");
 }
 
 #[test]
@@ -323,4 +339,104 @@ fn focus_back_without_history_changes_nothing() {
     let s = sid();
     mgr.create_workspace("dev", None, s).unwrap();
     assert_eq!(mgr.focus_back().unwrap(), None);
+}
+
+// ======================= achados do gate (2026-12-05) =======================
+
+#[test]
+fn zoom_drops_when_a_pane_is_moved_into_the_tab_without_focus() {
+    let (mgr, [(a, _), ..]) = three(mem());
+    let (kept, other) = (sid(), sid());
+    let web = mgr.create_workspace("web", None, kept).unwrap();
+    mgr.create_tab(other, Some(web)).unwrap();
+    let y = mgr.pane_of_session(other).unwrap();
+    mgr.focus_pane(a).unwrap();
+    mgr.toggle_zoom(a).unwrap();
+    // `y` não tem o foco: o ativo da aba continua `a`.
+    mgr.move_pane(y, a, Direction::Right, None).unwrap();
+    let state = mgr.state();
+    assert_eq!(tab(&state).active_pane, Some(a));
+    assert_eq!(
+        tab(&state).zoomed,
+        None,
+        "pane novo escondido atrás do zoom"
+    );
+}
+
+#[test]
+fn zoom_drops_when_a_swap_brings_a_pane_from_another_tab() {
+    let (mgr, [(a, _), (b, _), _]) = three(mem());
+    let other = sid();
+    mgr.create_workspace("web", None, other).unwrap();
+    let x = mgr.pane_of_session(other).unwrap();
+    mgr.focus_pane(a).unwrap();
+    mgr.toggle_zoom(a).unwrap();
+    mgr.swap_panes(b, x).unwrap();
+    assert_eq!(tab(&mgr.state()).zoomed, None);
+}
+
+#[test]
+fn zoom_drops_when_an_agent_viewer_joins_the_tab() {
+    let (mgr, [(a, _), (_, sb), _]) = three(mem());
+    mgr.toggle_zoom(a).unwrap();
+    assert!(mgr.ensure_agent_viewer(sb));
+    assert_eq!(tab(&mgr.state()).zoomed, None);
+}
+
+#[test]
+fn zoom_survives_a_change_that_keeps_the_same_panes() {
+    let (mgr, [(a, _), ..]) = three(mem());
+    mgr.toggle_zoom(a).unwrap();
+    mgr.set_pane_share(a, 0.4).unwrap();
+    assert_eq!(tab(&mgr.state()).zoomed, Some(a));
+}
+
+#[test]
+fn directional_focus_on_a_content_tab_says_so() {
+    let (mgr, _) = three(mem());
+    mgr.open_view_tab("settings").unwrap();
+    let err = mgr.focus_direction(Direction::Left).unwrap_err();
+    assert!(matches!(err, LayoutError::NotATerminalTab), "{err}");
+    assert!(err.to_string().contains("não é de terminal"));
+}
+
+#[test]
+fn back_remembers_focus_changed_by_split_tab_switch_and_swap() {
+    // split: o foco vai para o pane novo; voltar volta ao que dividiu.
+    let (mgr, [(a, _), ..]) = three(mem());
+    mgr.focus_pane(a).unwrap();
+    let fresh = mgr.split_pane(a, SplitKind::H, sid()).unwrap();
+    assert_eq!(focused(&mgr), Some(fresh));
+    assert_eq!(mgr.focus_back().unwrap(), Some(a), "split");
+
+    // activate_tab: trocar de aba também conta.
+    let (mgr, [(a, _), ..]) = three(mem());
+    mgr.focus_pane(a).unwrap();
+    let ws = mgr.state().active_workspace.unwrap();
+    let other = sid();
+    let first_tab = tab(&mgr.state()).id;
+    mgr.create_tab(other, Some(ws)).unwrap();
+    mgr.activate_tab(first_tab).unwrap();
+    assert_eq!(focused(&mgr), Some(a));
+    let x = mgr.pane_of_session(other).unwrap();
+    let second_tab = mgr
+        .state()
+        .workspaces
+        .iter()
+        .flat_map(|w| w.tabs.iter())
+        .find(|t| t.active_pane == Some(x))
+        .unwrap()
+        .id;
+    mgr.activate_tab(second_tab).unwrap();
+    assert_eq!(mgr.focus_back().unwrap(), Some(a), "activate_tab");
+
+    // swap entre abas: o pane ativo da aba muda; voltar acha o de antes.
+    let (mgr, [(a, _), ..]) = three(mem());
+    let far = sid();
+    mgr.create_workspace("web", None, far).unwrap();
+    let y = mgr.pane_of_session(far).unwrap();
+    mgr.focus_pane(a).unwrap();
+    mgr.swap_panes(a, y).unwrap();
+    assert_eq!(focused(&mgr), Some(y));
+    assert_eq!(mgr.focus_back().unwrap(), Some(a), "swap");
 }

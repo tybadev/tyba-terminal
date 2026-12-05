@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    drop_stale_diff_views, remove_workspace_if_empty, Inner, LayoutError, LayoutManager, PaneId,
-    PaneNode, SplitKind, Workspace, MAX_RATIO, MIN_RATIO,
+    drop_stale_diff_views, Inner, LayoutError, LayoutManager, PaneId, PaneNode, SplitKind,
+    Workspace, MAX_RATIO, MIN_RATIO,
 };
 
 /// Quantos focos antigos o "voltar" lembra.
@@ -160,20 +160,73 @@ pub(super) fn record_focus(inner: &mut Inner, previous: Option<PaneId>, now: Pan
     inner.focus_history.drain(..excess);
 }
 
-/// Zoom só vale no pane ativo de uma aba que tem split: qualquer outro caso
-/// (foco foi para outro pane, pane fechou ou saiu da aba) desfaz.
+/// As folhas da aba, em ordem estável (para comparar conjuntos).
+fn tab_leaves(root: Option<&PaneNode>) -> Vec<PaneId> {
+    let mut rects = Vec::new();
+    if let Some(root) = root {
+        root.rects(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+            &mut rects,
+        );
+    }
+    let mut ids: Vec<PaneId> = rects.into_iter().map(|(id, _)| id).collect();
+    ids.sort();
+    ids
+}
+
+/// Zoom só vale no pane ativo de uma aba que tem split e cujas folhas são as
+/// mesmas do momento do zoom. Qualquer outro caso desfaz: foco foi para
+/// outro pane, pane fechou, saiu ou CHEGOU (move, swap entre abas, visor de
+/// agente). Um pane novo nunca fica escondido atrás do zoom.
 pub(super) fn normalize_zoom(inner: &mut Inner) {
+    let mut kept = std::collections::HashMap::new();
     for tab in inner.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()) {
         let keep = match (tab.zoomed, &tab.root) {
             (Some(pane), Some(root @ PaneNode::Split { .. })) => {
-                tab.active_pane == Some(pane) && root.is_leaf(pane)
+                tab.active_pane == Some(pane)
+                    && root.is_leaf(pane)
+                    && inner.zoom_leaves.get(&tab.id) == Some(&tab_leaves(Some(root)))
             }
             _ => false,
         };
-        if !keep {
+        if keep {
+            kept.insert(tab.id, tab_leaves(tab.root.as_ref()));
+        } else {
             tab.zoomed = None;
         }
     }
+    inner.zoom_leaves = kept;
+}
+
+/// Guarda as folhas de cada aba que está com zoom (zoom novo, ou o que voltou
+/// do disco).
+pub(super) fn remember_zoom_leaves(inner: &mut Inner) {
+    inner.zoom_leaves = inner
+        .workspaces
+        .iter()
+        .flat_map(|w| w.tabs.iter())
+        .filter(|t| t.zoomed.is_some())
+        .map(|t| (t.id, tab_leaves(t.root.as_ref())))
+        .collect();
+}
+
+/// Registra no histórico do "voltar" toda troca de foco desde a última
+/// gravação, venha de onde vier (clique, split, fechar, trocar de aba,
+/// swap, move).
+pub(super) fn track_focus(inner: &mut Inner) {
+    let now = focused_pane(inner);
+    if now == inner.last_focused {
+        return;
+    }
+    if let Some(now) = now {
+        record_focus(inner, inner.last_focused, now);
+    }
+    inner.last_focused = now;
 }
 
 /// O que o `persist` grava: `{ <tab>: <pane> }` das abas com zoom.
@@ -218,18 +271,30 @@ fn locate(inner: &Inner, pane: PaneId) -> Option<(usize, usize)> {
     })
 }
 
-/// Foca a folha `pane` (workspace, aba e pane), guardando o foco anterior.
+/// Foca a folha `pane` (workspace, aba e pane). O histórico do foco é
+/// registrado no `persist` ([`track_focus`]).
 fn focus_locked(inner: &mut Inner, pane: PaneId) -> Result<(), LayoutError> {
     let (wi, ti) = locate(inner, pane).ok_or(LayoutError::PaneNotFound(pane))?;
-    let previous = focused_pane(inner);
     let ws = &mut inner.workspaces[wi];
     ws.tabs[ti].active_pane = Some(pane);
     let tab_id = ws.tabs[ti].id;
     ws.set_active_tab(tab_id);
     inner.active = Some(ws.id);
-    record_focus(inner, previous, pane);
     drop_stale_diff_views(inner);
     Ok(())
+}
+
+/// O pane com foco, ou por que não há: sem workspace ativo, ou a aba ativa
+/// é de conteúdo (arquivo, diff…), não de terminal.
+fn focused_or_why(inner: &Inner) -> Result<PaneId, LayoutError> {
+    if let Some(pane) = focused_pane(inner) {
+        return Ok(pane);
+    }
+    if inner.active.is_some() {
+        Err(LayoutError::NotATerminalTab)
+    } else {
+        Err(LayoutError::NoActiveWorkspace)
+    }
 }
 
 /// O vizinho de `from` na direção `dir`: o mais perto que encosta (ou fica
@@ -298,6 +363,10 @@ impl LayoutManager {
         }
         let zoomed = tab.zoomed != Some(pane);
         tab.zoomed = zoomed.then_some(pane);
+        let (tab_id, leaves) = (tab.id, tab_leaves(tab.root.as_ref()));
+        if zoomed {
+            inner.zoom_leaves.insert(tab_id, leaves);
+        }
         focus_locked(&mut inner, pane)?;
         drop(inner);
         self.persist()?;
@@ -381,16 +450,32 @@ impl LayoutManager {
         }
         let mut inner = self.inner.write();
         let (wi, ti) = locate(&inner, pane).ok_or(LayoutError::PaneNotFound(pane))?;
-        locate(&inner, anchor).ok_or(LayoutError::PaneNotFound(anchor))?;
-        let was_focused = focused_pane(&inner) == Some(pane);
+        let (aw, at) = locate(&inner, anchor).ok_or(LayoutError::PaneNotFound(anchor))?;
+        // Tudo conferido ANTES de tirar o pane do lugar: depois disso nada
+        // pode falhar, ou o pane (e o processo dele) sumiria da tela.
         let tab = inner.workspaces[wi].tabs[ti].clone();
         let root = tab.root.clone().ok_or(LayoutError::PaneNotFound(pane))?;
         let node = root
             .leaf_node(pane)
             .cloned()
             .ok_or(LayoutError::PaneNotFound(pane))?;
+        let anchor_node = inner.workspaces[aw].tabs[at]
+            .root
+            .as_ref()
+            .and_then(|r| r.leaf_node(anchor))
+            .cloned()
+            .ok_or(LayoutError::PaneNotFound(anchor))?;
+        let anchor_tab = inner.workspaces[aw].tabs[at].id;
+        let rest = root.clone().remove_leaf(pane);
+        // Tirar o último pane fecharia o workspace inteiro (e a launch config
+        // dele abriria tudo de novo no próximo clique): recusa.
+        if rest.is_none() && inner.workspaces[wi].tabs.len() == 1 {
+            return Err(LayoutError::LastPaneOfWorkspace(pane));
+        }
+        let was_focused = focused_pane(&inner) == Some(pane);
+
         let hint = root.close_hint(pane);
-        match root.remove_leaf(pane) {
+        match rest {
             Some(mut rest) => {
                 if let Some((kind, neighbor)) = hint {
                     rest.equalize_toward(neighbor, kind);
@@ -404,20 +489,11 @@ impl LayoutManager {
                 slot.active_pane = active_pane;
             }
             None => {
+                // Só a aba fecha: o workspace tem outras (conferido acima).
                 inner.workspaces[wi].remove_tab_at(ti);
-                remove_workspace_if_empty(&mut inner, wi);
             }
         }
-        // Os índices podem ter mudado (aba ou workspace fechou): acha de novo.
-        let (aw, at) = locate(&inner, anchor).ok_or(LayoutError::PaneNotFound(anchor))?;
         let kind = side.split();
-        let split_id = Uuid::new_v4();
-        let anchor_node = inner.workspaces[aw].tabs[at]
-            .root
-            .as_ref()
-            .and_then(|r| r.leaf_node(anchor))
-            .cloned()
-            .ok_or(LayoutError::PaneNotFound(anchor))?;
         let ratio = share.map_or(0.5, |s| {
             let s = s.clamp(MIN_RATIO, MAX_RATIO);
             if side.comes_first() {
@@ -432,22 +508,27 @@ impl LayoutManager {
             (anchor_node, node)
         };
         let split = PaneNode::Split {
-            id: split_id,
+            id: Uuid::new_v4(),
             split: kind,
             ratio,
             first: Box::new(first),
             second: Box::new(second),
         };
-        let tab = &mut inner.workspaces[aw].tabs[at];
-        let root = tab.root.as_mut().ok_or(LayoutError::PaneNotFound(anchor))?;
-        if root.replace_leaf(anchor, split).is_err() {
-            return Err(LayoutError::PaneNotFound(anchor));
-        }
-        if share.is_none() {
-            root.equalize_toward(pane, kind);
+        // A aba da âncora segue de pé (ela não é a aba que pode ter fechado:
+        // a âncora é outra folha), achada pelo id porque os índices mudam.
+        if let Some(root) = inner
+            .workspaces
+            .iter_mut()
+            .flat_map(|w| w.tabs.iter_mut())
+            .find(|t| t.id == anchor_tab)
+            .and_then(|t| t.root.as_mut())
+        {
+            if root.replace_leaf(anchor, split).is_ok() && share.is_none() {
+                root.equalize_toward(pane, kind);
+            }
         }
         if was_focused {
-            focus_locked(&mut inner, pane)?;
+            let _ = focus_locked(&mut inner, pane);
         }
         drop_stale_diff_views(&mut inner);
         drop(inner);
@@ -458,7 +539,7 @@ impl LayoutManager {
     /// aba. `None` quando não há ninguém daquele lado (nada muda).
     pub fn focus_direction(&self, dir: Direction) -> Result<Option<PaneId>, LayoutError> {
         let mut inner = self.inner.write();
-        let from = focused_pane(&inner).ok_or(LayoutError::NoActiveWorkspace)?;
+        let from = focused_or_why(&inner)?;
         let (wi, ti) = locate(&inner, from).ok_or(LayoutError::PaneNotFound(from))?;
         let mut rects = Vec::new();
         if let Some(root) = &inner.workspaces[wi].tabs[ti].root {

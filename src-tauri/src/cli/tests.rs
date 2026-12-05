@@ -1117,3 +1117,11 @@ fn skill_install_writes_each_present_agent_and_updates_only_its_own_file() {
     let empty = dir.path().join("vazio");
     assert_eq!(install(&[("claude", empty)]).0, EXIT_FAILURE);
 }
+
+#[test]
+fn zoom_help_says_the_screen_does_not_draw_it_yet() {
+    // A tela ainda não desenha o zoom: a ajuda e a skill não podem prometer.
+    assert!(USAGE.contains("tela ainda não desenha o zoom"), "{USAGE}");
+    assert!(SKILL.contains("tela ainda não desenha o zoom"));
+    assert!(!USAGE.contains("maximiza o pane na aba"));
+}
