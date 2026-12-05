@@ -43,7 +43,7 @@ agente   e5f6a7b8  claude · esperando você
 fechou   a1b2c3d4
 ```
 
-Fica rodando até você apertar Ctrl-C ou o app fechar. Ele só escreve quando algo muda, então ficar parado é o normal. O estado inicial vem do `tyba ls`. Uma mudança que vai e volta em menos de um quarto de segundo pode não aparecer.
+Fica rodando até você apertar Ctrl-C ou o app fechar. Ele só escreve quando algo muda, então ficar parado é o normal. O estado inicial vem do `tyba ls`, e o app avisa cada mudança na hora em que ela acontece: uma que vai e volta aparece duas vezes. Com `--json`, cada linha leva `seq` (conta sem pular dentro da conexão) e `revision` (sobe a cada mudança no app). Se a CLI não der conta de ler, ela relê o estado e segue; as linhas dessa releitura vêm sem `seq`.
 
 ## `tyba send`
 
@@ -53,6 +53,8 @@ entregue a e5f6a7b8-…
 ```
 
 Entrega o texto ao Claude Code ou ao Codex do pane e espera até 10 segundos o agente começar o turno. Se ele não começar, sai com o código 1.
+
+`run` e `send` aceitam `--idempotency-key <chave>`: repetir o mesmo pedido com a mesma chave, em até 10 minutos, devolve a resposta da primeira vez em vez de digitar de novo. Serve para o agente que repete o pedido depois de estourar o prazo.
 
 ## `tyba focus`, `close` e `resize`
 

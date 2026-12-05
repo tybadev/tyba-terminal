@@ -36,9 +36,10 @@ tyba capture <pane> --lines 80 # as últimas linhas do pane, já sem segredos
 tyba events --json
 ```
 
-Uma linha JSON por mudança (`pane_opened`, `pane_closed`, `agent`), até o app
-fechar. Nunca termina sozinho: leia com um limite (`| head -n 1`) ou num
-processo em segundo plano.
+Uma linha JSON por mudança (`pane_opened`, `pane_closed`, `agent`), na hora
+em que acontece, até o app fechar; cada uma com `seq` e `revision`. Nunca
+termina sozinho: leia com um limite (`| head -n 1`) ou num processo em segundo
+plano.
 
 ## Mandar mensagem a outro agente
 
@@ -48,6 +49,10 @@ tyba send <pane> 'rode os testes e me diga se passou'
 
 Só entrega a um Claude Code ou Codex **parado esperando**. Sai com 1 se o agente
 estiver trabalhando, num prompt de permissão, ou se o pane for um shell.
+
+Vai repetir um `run` ou `send` (timeout, conexão caiu)? Passe
+`--idempotency-key <chave>` nos dois: com a mesma chave e o mesmo pedido, a
+segunda vez devolve a resposta da primeira em vez de rodar de novo.
 
 ## Arrumar os panes
 
