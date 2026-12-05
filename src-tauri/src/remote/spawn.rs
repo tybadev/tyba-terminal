@@ -17,21 +17,9 @@ use crate::ssh::remote_rc::{daemon_command, RemoteShell};
 /// O PATH da sessão antes de o perfil de login completá-lo.
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
-/// O usuário remoto, como o `_remote ensure` o relata. Dado do servidor: não
-/// confiável até passar por [`remote_spawn`]. Nunca vai a log (o `Debug`
-/// não mostra os valores).
-#[derive(Clone, PartialEq, Eq)]
-pub struct RemotePasswd {
-    pub user: String,
-    pub home: String,
-    pub shell: String,
-}
-
-impl std::fmt::Debug for RemotePasswd {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RemotePasswd(..)")
-    }
-}
+/// A conta de lá, como o `_remote ensure` a relata (3b-1). Dado do
+/// servidor: conferida de novo em [`remote_spawn`].
+pub use super::hello_list::RemoteAccount as RemotePasswd;
 
 /// Por que a sessão não nasce.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,11 +83,35 @@ fn spawn_with(
     .chain([("TYBA_SESSION_ID".to_string(), id.to_string())])
     .collect();
     let env = hooks(base, hooks_home).ok_or(SpawnRefused::Hooks)?;
-    let script = daemon_command(&RemoteShell::from_path(&passwd.shell), prompt_mode);
+    // Qual `GIT_CONFIG_VALUE_<n>` é o `core.hooksPath` que acabou de entrar.
+    let slot = env
+        .iter()
+        .find_map(|(k, v)| {
+            (v == "core.hooksPath")
+                .then(|| k.strip_prefix("GIT_CONFIG_KEY_"))
+                .flatten()
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .ok_or(SpawnRefused::Hooks)?
+        .to_string();
+    // A pasta de hooks foi conferida no `connect` do link, não agora: um link
+    // reusado depois de outro TYBA remover a pasta, ou um `$HOME` de login
+    // diferente do conferido, deixaria o `core.hooksPath` numa pasta que não
+    // existe — e aí o git não roda hook e o push para main passa (#516). Lá
+    // mesmo, antes do shell, a sessão confere o `pre-push` e não abre sem ele
+    // (gate do 3b-3). O caminho vai pelo env, nunca interpolado no script.
+    let script = format!(
+        "[ -f \"$GIT_CONFIG_VALUE_{slot}/pre-push\" ] || {{ \
+         echo 'tyba: o guarda-corpo (pre-push) do TYBA não está neste servidor; a sessão não abre.' >&2; \
+         exit 1; }}; {}",
+        daemon_command(&RemoteShell::from_path(&passwd.shell), prompt_mode)
+    );
     Ok(RemoteSpawn {
         argv: vec!["/bin/sh".into(), "-c".into(), script],
         env,
         cwd: Some(passwd.home.clone()),
+        // O nome da aba é de quem cria a sessão (`create_remote_session`).
+        label: None,
     })
 }
 
@@ -283,6 +295,11 @@ mod tests {
             assert!(script.ends_with("exec \"${SHELL:-/bin/sh}\" -l"));
             assert!(!script.contains("tmux") && !script.contains("tyba-ssh-login="));
         }
-        assert_eq!(argv("/usr/bin/fish", true), "exec \"${SHELL:-/bin/sh}\" -l");
+        let fish = argv("/usr/bin/fish", true);
+        assert!(fish.ends_with("}; exec \"${SHELL:-/bin/sh}\" -l"), "{fish}");
+        // Antes de qualquer shell, o `pre-push` lá (gate do 3b-3).
+        for script in [&bash, &zsh, &fish] {
+            assert!(script.starts_with("[ -f \"$GIT_CONFIG_VALUE_0/pre-push\" ] || {"));
+        }
     }
 }

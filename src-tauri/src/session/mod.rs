@@ -777,6 +777,114 @@ impl SessionManager {
         result
     }
 
+    /// R2 bloco 3: uma sessão nova no daemon do TYBA de um host SSH. O PTY
+    /// nasce lá pelo `link` (que a aba segura até fechar) com o `spawn`
+    /// montado para o servidor ([`crate::remote::spawn::remote_spawn`]): nada
+    /// do env, da pasta nem do token deste app vai junto. `id` é o mesmo do
+    /// `TYBA_SESSION_ID` do `spawn`. Qualquer falha é a falha da aba (nunca um
+    /// shell local).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_remote_session(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        id: SessionId,
+        host_id: String,
+        alias: &str,
+        link: Arc<crate::remote::link::Link>,
+        mut spawn: crate::daemon::client::RemoteSpawn,
+        cols: u16,
+        rows: u16,
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
+        let client = Arc::clone(link.client());
+        // Decisão 13: a lista de outro TYBA mostra a sessão pelo nome da aba.
+        spawn.label = Some(redact::redact(alias).into_owned());
+        // Regra 18: o histórico do que for digitado ali é do Host.
+        crate::history::bind_session_host(&id.to_string(), &host_id);
+        // Regra 25: o `$PATH` que o shell de lá reportar é do servidor; sem
+        // os nomes de lá a completação fica vazia, nunca a do disco local.
+        crate::completion::binary::set_remote_names(&id.to_string(), Vec::new());
+        let kind = SessionKind::Remote { host_id };
+        if let Err(e) = pty_pool.spawn_on_host(
+            app.clone(),
+            id,
+            &client,
+            spawn,
+            Box::new(link),
+            cols,
+            rows,
+            &kind,
+            Box::new(move || on_exit(id)),
+        ) {
+            // Não nasceu: nada do que foi ligado a este id fica.
+            crate::history::forget_session_host(&id.to_string());
+            crate::completion::binary::forget_reported(&id.to_string());
+            return Err(e);
+        }
+        Ok(self.register_spawned(
+            &app,
+            id,
+            kind,
+            alias.to_string(),
+            None,
+            None,
+            None,
+            SessionOwner::Grid,
+            ConnectionState::Live,
+            None,
+        ))
+    }
+
+    /// R2 bloco 4: abre aqui a sessão `info` que já vive no daemon do host
+    /// (o [`crate::remote::open::pick`] já a conferiu). O título é o nome que
+    /// o TYBA que a criou gravou, já limpo e redigido pelo cliente; sem ele,
+    /// o alias do host.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_remote_session(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        info: &crate::daemon::protocol::PtyInfo,
+        host_id: String,
+        alias: &str,
+        link: Arc<crate::remote::link::Link>,
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
+        let id = info.id;
+        let client = Arc::clone(link.client());
+        crate::history::bind_session_host(&id.to_string(), &host_id);
+        crate::completion::binary::set_remote_names(&id.to_string(), Vec::new());
+        let kind = SessionKind::Remote { host_id };
+        if let Err(e) = pty_pool.attach_on_host(
+            app.clone(),
+            info,
+            &client,
+            Box::new(link),
+            &kind,
+            Box::new(move || on_exit(id)),
+        ) {
+            crate::history::forget_session_host(&id.to_string());
+            crate::completion::binary::forget_reported(&id.to_string());
+            return Err(e);
+        }
+        let title = info.label.clone().unwrap_or_else(|| alias.to_string());
+        Ok(self.register_spawned(
+            &app,
+            id,
+            kind,
+            title,
+            None,
+            None,
+            None,
+            SessionOwner::Grid,
+            ConnectionState::Live,
+            None,
+        ))
+    }
+
     /// Sobe um Cano. `lifecycle` é `Some` para quem começa um ciclo (primeira
     /// conexão, boot); o respawn de uma queda passa `None` e herda o que está
     /// em curso. `on_exit` recebe o desfecho que o observador do marco viu.
@@ -952,6 +1060,11 @@ impl SessionManager {
         if owner == SessionOwner::Orbit {
             pty_pool.set_ephemeral(id);
         }
+        // Decisão 13 do R2: no daemon, a sessão leva o nome da aba, para a
+        // lista de um TYBA de outro computador.
+        // Redigido como o título que vai ao banco (princípio 10): o daemon o
+        // mostra a quem lista, inclusive um TYBA de outro computador.
+        pty_pool.set_label(id, redact::redact(&title).into_owned());
 
         // O tipo vai junto porque o palpite de tela depende dele: sessão de
         // agente do TYBA não recebe nenhum, e a sessão só entra no mapa DEPOIS

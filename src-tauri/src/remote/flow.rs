@@ -1095,6 +1095,8 @@ mod tests {
             alive: true,
             exit_code: None,
             attached: false,
+            label: None,
+            orbit: false,
         }
     }
 

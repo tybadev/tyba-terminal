@@ -290,6 +290,7 @@ pub struct Link {
     socket: String,
     also: Option<String>,
     account: Option<RemoteAccount>,
+    login_home: Option<String>,
     replaced: bool,
     bridges: Bridges,
     forgotten: Arc<AtomicBool>,
@@ -328,6 +329,13 @@ impl Link {
     /// A conta de lá, como o `ensure` a leu (`None`: o servidor não a lê).
     pub fn account(&self) -> Option<&RemoteAccount> {
         self.account.as_ref()
+    }
+
+    /// O `$HOME` do login do `ssh`, onde os hooks deste build foram
+    /// conferidos (`locate_hooks` em `Ready` antes de o link subir): o
+    /// `core.hooksPath` da sessão sai daqui.
+    pub fn hooks_home(&self) -> Option<&str> {
+        self.login_home.as_deref()
     }
 
     /// O daemon deste link não é o do link anterior do host: as sessões de
@@ -400,6 +408,7 @@ struct Opened {
     socket: String,
     also: Option<String>,
     account: Option<RemoteAccount>,
+    login_home: Option<String>,
     forward: Option<ForwardGuard>,
 }
 
@@ -582,6 +591,7 @@ impl Inner {
                         via,
                         path,
                         account: ensured.account(),
+                        login_home: ensured.login_home(),
                         socket: ensured.socket,
                         also: ensured.also,
                         forward,
@@ -744,6 +754,7 @@ impl Links {
                 socket: opened.socket,
                 also: opened.also,
                 account: opened.account,
+                login_home: opened.login_home,
                 replaced,
                 bridges,
                 forgotten,
@@ -998,6 +1009,207 @@ mod tests {
         assert!(
             !format!("{link:?}").contains("/home/u"),
             "conta fora do Debug"
+        );
+    }
+
+    /// Abre uma sessão no daemon pela cadeia do 3b-3, com a conta em `home`
+    /// e o `$HOME` do login em `login` (o `None` mantém o do host falso, onde
+    /// os hooks estão). Devolve o pool, o id e o aviso de saída.
+    fn open_on_daemon(
+        home: &std::path::Path,
+        login: Option<&std::path::Path>,
+    ) -> (
+        crate::pty::PtyPool,
+        Uuid,
+        std::path::PathBuf,
+        std::sync::mpsc::Receiver<()>,
+        Daemon,
+        FakeHost,
+        Hooks,
+    ) {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let hooks = Hooks::place(&host);
+        // Caminho real: no macOS `/var` é link para `/private/var` e o `$PWD`
+        // sai com o real.
+        let installed = host.home.path().canonicalize().unwrap();
+        let login = login.map_or(installed.clone(), |l| l.to_path_buf());
+        host.ensure_says_account(&daemon.socket(), "9.9.9", home, &login);
+        let (links, _) = links(&host);
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        let id = Uuid::new_v4();
+        let spawn = crate::remote::spawn::remote_spawn(
+            link.account().expect("conta"),
+            link.hooks_home().expect("$HOME do login"),
+            id,
+            false,
+        )
+        .unwrap();
+        let pool = crate::pty::PtyPool::new();
+        let app = tauri::test::mock_app();
+        let client = Arc::clone(link.client());
+        let (exited, exit_seen) = std::sync::mpsc::channel();
+        pool.spawn_on_host(
+            app.handle().clone(),
+            id,
+            &client,
+            spawn,
+            Box::new(link),
+            80,
+            24,
+            &crate::session::SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            Box::new(move || {
+                let _ = exited.send(());
+            }),
+        )
+        .unwrap();
+        (pool, id, login, exit_seen, daemon, host, hooks)
+    }
+
+    fn wait_screen(pool: &crate::pty::PtyPool, id: Uuid, want: &str) -> String {
+        let started = Instant::now();
+        loop {
+            let screen = pool.screen_lines(id, 24).unwrap_or_default().join("");
+            if screen.contains(want) {
+                return screen;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "sem {want:?} na tela: {screen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// R2 3b-3, a cadeia inteira até o processo de lá: a conta e o `$HOME`
+    /// do login vêm do `ensure`, o `remote_spawn` monta o env da decisão 9 e
+    /// o PTY nasce no daemon pelo link. Lá chega o env da allowlist, com o
+    /// `core.hooksPath` da pasta conferida e nada daqui.
+    #[test]
+    fn a_sessao_no_daemon_recebe_so_o_env_de_la() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        let (pool, id, login, _, _daemon, _host, _hooks) = open_on_daemon(&home, None);
+        pool.write(
+            id,
+            b"echo \"[$HOME|$USER|$PWD|$TYBA_SESSION_ID|$GIT_CONFIG_VALUE_0|${TYBA_PANE_TOKEN-sem}]\"\n",
+        )
+        .unwrap();
+        let screen = wait_screen(
+            &pool,
+            id,
+            &format!(
+                "[{}|u|{}|{id}|{}/.tyba/remote-server/hooks-",
+                home.display(),
+                home.display(),
+                login.display(),
+            ),
+        );
+        assert!(screen.contains("|sem]"), "token daqui foi junto: {screen}");
+        // v7: o nome da aba vai ao daemon de lá pela fila da aba.
+        pool.relabel(id, Some("api".into()));
+        let lister = DaemonClient::connect(&_daemon.socket()).unwrap();
+        let started = Instant::now();
+        while lister
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.label)
+            .as_deref()
+            != Some("api")
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "o nome não chegou lá"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        pool.kill(id).unwrap();
+    }
+
+    /// Gate do 3b-3: o `core.hooksPath` aponta para onde não há `pre-push`
+    /// (link reusado depois de outro TYBA remover a pasta, ou `$HOME` do
+    /// login diferente do conferido) → a sessão não abre lá, nem como shell.
+    #[test]
+    fn sem_pre_push_la_a_sessao_nao_abre() {
+        let (home_dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (pool, id, _, exit_seen, _daemon, _host, _hooks) =
+            open_on_daemon(home_dir.path(), Some(elsewhere.path()));
+        wait_screen(&pool, id, "guarda-corpo");
+        exit_seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a sessão sai sem abrir o shell");
+    }
+
+    /// R2 bloco 4: a sessão que outro TYBA abriu no daemon de lá abre aqui
+    /// pelo link, com a tela de antes (anel), o nome redigido e o aviso de
+    /// que o outro está ligado. Fechar a aba aqui a encerra lá (decisão 5).
+    #[test]
+    fn a_sessao_de_outro_tyba_abre_aqui_com_a_tela_de_antes() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        // O outro TYBA: o app de lá, ligado à saída pelo socket local dele.
+        let other = DaemonClient::connect(&daemon.socket()).unwrap();
+        let id = Uuid::new_v4();
+        let mut cmd = portable_pty::CommandBuilder::new("sh");
+        cmd.args(["-c", "printf antes; read l; echo \"[$l]\"; sleep 30"]);
+        let (master, _child) = other
+            .spawn(
+                id,
+                &cmd,
+                PtySize::default(),
+                Sweep::Never,
+                Some("api AKIAIOSFODNN7EXAMPLE".into()),
+            )
+            .unwrap();
+        wait_for(
+            &pump(master.try_clone_reader().unwrap()),
+            &mut Vec::new(),
+            "antes",
+        );
+
+        let (links, _) = links(&host);
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        let info = crate::remote::open::pick(link.client().list().unwrap(), id, false).unwrap();
+        assert!(info.attached, "o outro TYBA está ligado");
+        let label = info.label.clone().expect("nome de lá");
+        assert!(
+            label.starts_with("api ") && !label.contains("AKIA"),
+            "nome sem redação: {label}"
+        );
+
+        let pool = crate::pty::PtyPool::new();
+        let app = tauri::test::mock_app();
+        let client = Arc::clone(link.client());
+        let (exited, exit_seen) = std::sync::mpsc::channel();
+        pool.attach_on_host(
+            app.handle().clone(),
+            &info,
+            &client,
+            Box::new(link),
+            &crate::session::SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            Box::new(move || {
+                let _ = exited.send(());
+            }),
+        )
+        .unwrap();
+        wait_screen(&pool, id, "antes");
+        pool.write(id, b"oi\n").unwrap();
+        wait_screen(&pool, id, "[oi]");
+        pool.kill(id).unwrap();
+        exit_seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("fechar aqui encerra lá");
+        assert!(
+            !other.list().unwrap().iter().any(|p| p.id == id && p.exited.is_none()),
+            "a sessão seguiu viva lá"
         );
     }
 

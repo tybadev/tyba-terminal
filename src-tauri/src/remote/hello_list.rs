@@ -80,6 +80,14 @@ pub struct RemoteSession {
     pub alive: bool,
     pub exit_code: Option<i32>,
     pub attached: bool,
+    /// O nome que o TYBA que a criou gravou (v7), conferido e redigido aqui.
+    /// Texto puro: a tela não interpreta nada dele.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Do Orbit do TYBA de lá (`sweep ≠ Never`): aparece, mas não abre
+    /// (decisão 4). Fica fora do nome, como o `attached`.
+    #[serde(default)]
+    pub orbit: bool,
 }
 
 impl From<PtyInfo> for RemoteSession {
@@ -91,6 +99,8 @@ impl From<PtyInfo> for RemoteSession {
             alive: info.exited.is_none(),
             exit_code: info.exited.flatten(),
             attached: info.attached,
+            label: crate::daemon::client::foreign_label(info.label),
+            orbit: info.sweep != tyba_ptyd::protocol::Sweep::Never,
         }
     }
 }
@@ -177,6 +187,9 @@ pub(super) struct Ensured {
     home: Option<String>,
     #[serde(default)]
     shell: Option<String>,
+    /// O `$HOME` do login do `ssh`, onde o `locate` confere os hooks.
+    #[serde(default)]
+    login_home: Option<String>,
 }
 
 /// A conta do servidor, como o `_remote ensure` a leu do `passwd` (dado do
@@ -196,6 +209,11 @@ impl std::fmt::Debug for RemoteAccount {
 }
 
 impl Ensured {
+    /// O `$HOME` do login do `ssh` (o dos hooks conferidos), se veio certo.
+    pub(super) fn login_home(&self) -> Option<String> {
+        self.login_home.clone()
+    }
+
     pub(super) fn account(&self) -> Option<RemoteAccount> {
         Some(RemoteAccount {
             user: self.user.clone()?,
@@ -251,6 +269,13 @@ fn parse_ensure(raw: &[u8]) -> Result<Ensured, HelloListError> {
             .all(|p| p.as_deref().is_some_and(|v| v.starts_with('/')));
     if !ok {
         (ensured.user, ensured.home, ensured.shell) = (None, None, None);
+    }
+    if !ensured
+        .login_home
+        .as_deref()
+        .is_some_and(|h| safe_account_text(h) && h.starts_with('/'))
+    {
+        ensured.login_home = None;
     }
     Ok(ensured)
 }
@@ -913,6 +938,7 @@ while True:
             write_frame(
                 &mut w,
                 &Frame::new(Request::Spawn {
+                    label: None,
                     seq: 1,
                     id,
                     argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
@@ -1063,6 +1089,22 @@ while True:
             self.ensure_out(&format!(
                 "{{\"socket\":\"{}\",\"v\":{PROTOCOL_VERSION},\"app\":\"{app}\",\"pid\":4242,\"user\":\"u\",\"home\":\"/home/u\",\"shell\":\"/bin/bash\"}}\n",
                 socket.display()
+            ));
+        }
+
+        /// O `ensure` com a conta e o `$HOME` do login dados (R2, 3b-3).
+        pub(in crate::remote) fn ensure_says_account(
+            &self,
+            socket: &Path,
+            app: &str,
+            home: &Path,
+            login_home: &Path,
+        ) {
+            self.ensure_out(&format!(
+                "{{\"socket\":\"{}\",\"v\":{PROTOCOL_VERSION},\"app\":\"{app}\",\"pid\":4242,\"user\":\"u\",\"home\":\"{}\",\"shell\":\"/bin/sh\",\"login_home\":\"{}\"}}\n",
+                socket.display(),
+                home.display(),
+                login_home.display()
             ));
         }
 
@@ -1758,6 +1800,15 @@ while True:
             let parsed = parse_ensure(bad.as_bytes()).expect("o ensure segue valendo");
             assert_eq!(parsed.account(), None, "{bad:?}");
         }
+        // O `$HOME` do login (o dos hooks) também: absoluto e sem controle.
+        let home = |v: &str| {
+            parse_ensure(line(&format!(",\"login_home\":\"{v}\"")).as_bytes())
+                .unwrap()
+                .login_home()
+        };
+        assert_eq!(home("/home/u"), Some("/home/u".into()));
+        assert_eq!(home("home/u"), None);
+        assert_eq!(home("/home/u\\n"), None);
     }
 
     #[test]
@@ -1836,6 +1887,7 @@ while True:
     /// O que sobe no daemon remoto: tudo explícito, nada do env local.
     pub(in crate::remote) fn remote_spawn(script: &str) -> RemoteSpawn {
         RemoteSpawn {
+            label: None,
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: vec![
                 ("PATH".into(), "/usr/bin:/bin".into()),
