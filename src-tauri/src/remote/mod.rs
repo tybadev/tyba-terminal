@@ -9,6 +9,7 @@ pub mod hooks;
 pub mod install;
 pub mod link;
 pub mod locate;
+pub mod spawn;
 pub mod state;
 
 pub use hello_list::{hello_list, HelloList, HelloListError};
