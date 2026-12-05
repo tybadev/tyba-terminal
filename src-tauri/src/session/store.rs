@@ -4736,6 +4736,49 @@ mod tests {
         assert_eq!(loaded[0].repo_root, Some(PathBuf::from("/repo")));
     }
 
+    /// R2 bloco 6 (decisão 14): a sessão de host vai ao banco só com o tipo,
+    /// o host e o id (o do daemon de lá) — sem socket, pid nem `meta` — e
+    /// volta igual. O título (nome de outra máquina) vai redigido.
+    #[test]
+    fn a_host_session_row_holds_only_kind_host_and_id() {
+        let store = Store::open_in_memory().unwrap();
+        let sk = format!("sk-{}", "FAKE0".repeat(5));
+        let mut s = sample(&format!("build {sk}"));
+        s.kind = SessionKind::Remote {
+            host_id: "h1".into(),
+        };
+        s.repo_root = None;
+        s.cwd = None;
+        store.upsert_session(&s).unwrap();
+
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let (kind, title, repo_root, worktree, cwd): Row = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT kind, title, repo_root, worktree, cwd FROM sessions WHERE id = ?1",
+                params![s.id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, r#"{"type":"remote","host_id":"h1"}"#);
+        assert_eq!(title, "build [REDACTED]");
+        assert_eq!((repo_root, worktree, cwd), (None, None, None));
+
+        let loaded = store.load_sessions().unwrap();
+        assert!(matches!(
+            &loaded[0].kind,
+            SessionKind::Remote { host_id } if host_id == "h1"
+        ));
+        assert_eq!(loaded[0].id, s.id);
+    }
+
     /// O título vem do terminal (OSC 0/2) e vai para o disco redigido.
     #[test]
     fn session_title_is_redacted_on_write() {

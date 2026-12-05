@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize};
@@ -1320,13 +1320,27 @@ impl DaemonMaster {
     /// fila desta conexão; ali a saída acaba (EOF) sem `Exit`. No próximo
     /// `attach` conta como visto até `processed` (a posição absoluta até onde
     /// o app processou) ou, sem ele, tudo o que o daemon mandou.
-    pub fn detach(&self, processed: Option<u64>) -> Result<(), String> {
+    ///
+    /// `by`: o ⌘Q não espera além dele (R2 bloco 6). A escrita que não anda
+    /// até lá (o `ssh` de um host parado, que não lê mais o socket) desiste;
+    /// a conexão fecha com o app, e o daemon conta como visto o que mandou.
+    pub fn detach(&self, processed: Option<u64>, by: Instant) -> Result<(), String> {
         let request = Frame::new(Request::Detach {
             seq: 2,
             id: self.id,
             processed,
         });
-        write_frame(&mut *self.data.lock(), &request).map_err(|e| e.to_string())
+        let mut data = self
+            .data
+            .try_lock_until(by)
+            .ok_or_else(|| "a conexão de dados está ocupada".to_string())?;
+        // `set_write_timeout` recusa zero: o prazo vencido ainda tenta 1 ms.
+        let left = by
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        data.set_write_timeout(Some(left.min(self.client.connector.deadlines().write)))
+            .map_err(|e| e.to_string())?;
+        write_frame(&mut *data, &request).map_err(|e| e.to_string())
     }
 
     /// `ECHO` do termios do PTY, perguntado ao daemon (ver
@@ -2133,6 +2147,91 @@ mod tests {
         };
         assert!(err.starts_with("attach"), "{err}");
         assert!(!err.contains(SYNTHETIC_KEY), "{err}");
+    }
+
+    /// Um daemon remoto que responde o `attach` e depois para de ler a
+    /// conexão de dados (o `ssh` de um host parado).
+    struct StallDial;
+
+    impl Dial for StallDial {
+        fn dial(&self) -> Result<(UnixStream, Keep), String> {
+            let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+            std::thread::spawn(move || {
+                let mut input = BufReader::new(theirs.try_clone().unwrap());
+                let mut out = theirs;
+                while let Ok(Some(frame)) = read_frame::<Request>(&mut input) {
+                    let reply = match frame.header {
+                        Request::Hello { .. } => Reply::HelloOk {
+                            v: PROTOCOL_VERSION,
+                            pid: FAKE_PID,
+                        },
+                        Request::Spawn { seq, .. } => Reply::Spawned { seq, pid: None },
+                        Request::Attach { seq, id } => {
+                            let _ = write_frame(
+                                &mut out,
+                                &Frame::new(Reply::Attached {
+                                    seq,
+                                    id,
+                                    exited: None,
+                                    seen: 0,
+                                    lost: 0,
+                                    start: Some(0),
+                                }),
+                            );
+                            // Não lê mais nada: segura a ponta até o teste acabar.
+                            std::thread::sleep(Duration::from_secs(60));
+                            return;
+                        }
+                        Request::Kill { seq, .. } => Reply::Ok { seq },
+                        _ => continue,
+                    };
+                    if write_frame(&mut out, &Frame::new(reply)).is_err() {
+                        return;
+                    }
+                }
+            });
+            Ok((ours, Arc::new(())))
+        }
+    }
+
+    /// R2 bloco 6: o `Detach` do ⌘Q numa conexão de dados que não anda
+    /// (o buffer cheio, o servidor parado) desiste no prazo do ⌘Q — antes,
+    /// cada aba de host segurava o fim do app pelo prazo de escrita remoto
+    /// inteiro (20 s), uma depois da outra.
+    #[test]
+    fn the_quit_detach_gives_up_at_the_quit_deadline() {
+        let client =
+            DaemonClient::connect_via(Connector::Bridge(Arc::new(StallDial)), SPAWN_TIMEOUT)
+                .unwrap();
+        let (master, _child) = client
+            .spawn_remote(
+                Uuid::new_v4(),
+                RemoteSpawn {
+                    argv: vec!["/bin/sh".into()],
+                    ..Default::default()
+                },
+                PtySize::default(),
+                Sweep::Never,
+            )
+            .unwrap();
+        let master: &dyn MasterPty = &*master;
+        let master = master.downcast_ref::<DaemonMaster>().unwrap();
+        // Enche o buffer da conexão de dados: lá ninguém lê.
+        {
+            let data = master.data.lock();
+            data.set_nonblocking(true).unwrap();
+            let junk = [0u8; 65536];
+            while (&*data).write(&junk).is_ok() {}
+            data.set_nonblocking(false).unwrap();
+        }
+        let started = Instant::now();
+        let result = master.detach(Some(0), started + Duration::from_millis(300));
+        assert!(result.is_err(), "a escrita não andou");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "o ⌘Q esperou {:?}",
+            started.elapsed()
+        );
     }
 
     /// No local, `spawn_remote` não existe.
