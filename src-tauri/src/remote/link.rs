@@ -1144,6 +1144,79 @@ mod tests {
             .expect("a sessão sai sem abrir o shell");
     }
 
+    /// R2 bloco 4: a sessão que outro TYBA abriu no daemon de lá abre aqui
+    /// pelo link, com a tela de antes (anel), o nome redigido e o aviso de
+    /// que o outro está ligado. Fechar a aba aqui a encerra lá (decisão 5).
+    #[test]
+    fn a_sessao_de_outro_tyba_abre_aqui_com_a_tela_de_antes() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        // O outro TYBA: o app de lá, ligado à saída pelo socket local dele.
+        let other = DaemonClient::connect(&daemon.socket()).unwrap();
+        let id = Uuid::new_v4();
+        let mut cmd = portable_pty::CommandBuilder::new("sh");
+        cmd.args(["-c", "printf antes; read l; echo \"[$l]\"; sleep 30"]);
+        let (master, _child) = other
+            .spawn(
+                id,
+                &cmd,
+                PtySize::default(),
+                Sweep::Never,
+                Some("api AKIAIOSFODNN7EXAMPLE".into()),
+            )
+            .unwrap();
+        wait_for(
+            &pump(master.try_clone_reader().unwrap()),
+            &mut Vec::new(),
+            "antes",
+        );
+
+        let (links, _) = links(&host);
+        let link = links.connect("h1", "host-de-teste").unwrap();
+        let info = crate::remote::open::pick(link.client().list().unwrap(), id, false).unwrap();
+        assert!(info.attached, "o outro TYBA está ligado");
+        let label = info.label.clone().expect("nome de lá");
+        assert!(
+            label.starts_with("api ") && !label.contains("AKIA"),
+            "nome sem redação: {label}"
+        );
+
+        let pool = crate::pty::PtyPool::new();
+        let app = tauri::test::mock_app();
+        let client = Arc::clone(link.client());
+        let (exited, exit_seen) = std::sync::mpsc::channel();
+        pool.attach_on_host(
+            app.handle().clone(),
+            &info,
+            &client,
+            Box::new(link),
+            &crate::session::SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            Box::new(move || {
+                let _ = exited.send(());
+            }),
+        )
+        .unwrap();
+        wait_screen(&pool, id, "antes");
+        pool.write(id, b"oi\n").unwrap();
+        wait_screen(&pool, id, "[oi]");
+        pool.kill(id).unwrap();
+        exit_seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("fechar aqui encerra lá");
+        assert!(
+            !other
+                .list()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == id && p.exited.is_none()),
+            "a sessão seguiu viva lá"
+        );
+    }
+
     #[test]
     fn pelo_forward_liga_reusa_e_desfaz_no_fim() {
         let daemon = Daemon::start();

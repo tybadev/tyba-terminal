@@ -1434,6 +1434,10 @@ export interface RemoteSession {
   alive: boolean;
   exit_code: number | null;
   attached: boolean;
+  /** Nome que o TYBA que a criou gravou, já conferido e redigido no core. Texto puro. */
+  label?: string | null;
+  /** Do Orbit do TYBA de lá: aparece, mas não abre. */
+  orbit?: boolean;
 }
 /** Espelho de `remote::hello_list::HelloList`. */
 export type RemoteHelloList =
@@ -1456,6 +1460,9 @@ export const sessionSetLabel = (id: SessionId, label: string) =>
 /** R2: uma sessão nova no daemon do TYBA do host (fora da main thread). */
 export const remoteSessionCreate = (hostId: string, cols: number, rows: number) =>
   invoke<Session>("remote_session_create", { hostId, cols, rows });
+/** Abre aqui uma sessão que já vive no daemon do host; `elsewhere`: outro app está nela. */
+export const remoteSessionOpen = (hostId: string, id: string) =>
+  invoke<{ session: Session; elsewhere: boolean }>("remote_session_open", { hostId, id });
 
 /** Espelho de `remote::state` (tela do R1): consentimento e última conferência por Host. */
 export type RemoteConsent =
