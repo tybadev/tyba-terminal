@@ -38,7 +38,8 @@ pub const EXIT_INTERRUPTED: i32 = 130;
 pub const PROTOCOL_VERSION: u32 = 1;
 const CONTROL_SOCKET_FILE: &str = "control.sock";
 const SUBCOMMANDS: &[&str] = &[
-    "ls", "capture", "run", "events", "send", "skill", "focus", "close", "resize",
+    "ls", "capture", "run", "events", "send", "skill", "focus", "close", "resize", "zoom", "swap",
+    "move",
 ];
 const CLI_MODE: &str = "_cli";
 /// A skill que ensina o Claude Code a usar a CLI (`tyba skill`).
@@ -62,6 +63,19 @@ uso:
                          com ele parado esperando você; nunca a um shell nem
                          a um prompt de permissão
   tyba focus <pane>      leva o foco (workspace, aba e pane) para o pane
+  tyba focus --left|--right|--up|--down
+                         foca o vizinho do pane com foco naquela direção
+  tyba focus --back      volta ao pane que tinha o foco antes
+  tyba zoom <pane>       marca o pane como maximizado na aba (de novo desfaz)
+                         e foca nele; por enquanto só no estado do app: a
+                         tela ainda não desenha o zoom (chega com a UI)
+  tyba swap <pane> <pane>
+                         troca os dois de lugar; o foco fica na mesma aba
+  tyba move <pane> <left|right|up|down> <outro> [N]
+                         leva o pane para aquele lado do outro (até em outra
+                         aba), com o mesmo processo; N = % (10–90) que ele
+                         ocupa ali; recusa tirar o último pane de um
+                         workspace
   tyba close <pane>      fecha o pane, como o × do app; recusa agente
                          rodando ou esperando você (feche pelo app)
   tyba resize <pane> <N> o pane passa a ocupar N% (10–90) do split em volta
@@ -122,6 +136,12 @@ pub struct ControlRequest {
     /// `send`: o texto a entregar ao agente do pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// `swap`: o segundo pane; `move`: a âncora. Como o dono digitou.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+    /// `move`: o lado da âncora; `focus --<direção>`: a direção, ou `back`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
     /// `run`/`send --idempotency-key`: repetir a chave com o mesmo pedido
     /// devolve a resposta anterior em vez de rodar de novo
     /// ([`idempotency`]).
@@ -299,10 +319,14 @@ pub struct CaptureResult {
     pub lines: Vec<String>,
 }
 
-/// A saída de `tyba focus|close|resize --json`.
+/// A saída de `tyba focus|close|resize|zoom|swap|move --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutResult {
+    /// O pane mexido; no foco por direção ou `--back`, o que ganhou o foco.
     pub pane: String,
+    /// `zoom`: se o pane ficou maximizado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoomed: Option<bool>,
 }
 
 /// `tyba close` recusa o que o × do app perguntaria antes: agente rodando
@@ -730,6 +754,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
     let mut lines = None;
     let mut wait = false;
     let mut split = false;
+    let mut direction: Option<String> = None;
     let mut idempotency_key = None;
     let mut cwd = None;
     let mut command = None;
@@ -747,6 +772,13 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             }
             "--split" if op == "run" => {
                 split = true;
+                continue;
+            }
+            flag @ ("--left" | "--right" | "--up" | "--down" | "--back") if op == "focus" => {
+                if direction.is_some() {
+                    return Err("`tyba focus` recebe uma direção só".into());
+                }
+                direction = Some(flag.trim_start_matches('-').into());
                 continue;
             }
             "--idempotency-key" if op == "run" || op == "send" => {
@@ -857,21 +889,54 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             })
         }
         ("send", _) => Err("uso: `tyba send <pane> <texto>`".into()),
-        (op @ ("focus" | "close"), [target]) if lines.is_none() => Ok(Invocation {
+        ("focus", []) if lines.is_none() && direction.is_some() => Ok(Invocation {
+            request: ControlRequest {
+                direction,
+                ..request("focus", None)
+            },
+            json,
+            split: false,
+        }),
+        ("focus", _) if direction.is_some() => {
+            Err("`tyba focus --<direção>` não recebe pane: parte do pane com foco".into())
+        }
+        (op @ ("focus" | "close" | "zoom"), [target]) if lines.is_none() => Ok(Invocation {
             request: request(op, Some(target.clone())),
             json,
             split: false,
         }),
-        (op @ ("focus" | "close"), _) => Err(format!("uso: `tyba {op} <pane>`")),
+        (op @ ("focus" | "close" | "zoom"), _) => Err(format!("uso: `tyba {op} <pane>`")),
+        ("swap", [a, b]) if lines.is_none() => Ok(Invocation {
+            request: ControlRequest {
+                other: Some(b.clone()),
+                ..request("swap", Some(a.clone()))
+            },
+            json,
+            split: false,
+        }),
+        ("swap", _) => Err("uso: `tyba swap <pane> <pane>`".into()),
+        ("move", [pane, side, anchor, rest @ ..]) if lines.is_none() && rest.len() <= 1 => {
+            if crate::layout::arrange::Direction::parse(side).is_none() {
+                return Err(format!("o lado é left, right, up ou down, veio '{side}'"));
+            }
+            let percent = match rest.first() {
+                None => None,
+                Some(n) => Some(parse_percent(n)?),
+            };
+            Ok(Invocation {
+                request: ControlRequest {
+                    other: Some(anchor.clone()),
+                    direction: Some(side.clone()),
+                    percent,
+                    ..request("move", Some(pane.clone()))
+                },
+                json,
+                split: false,
+            })
+        }
+        ("move", _) => Err("uso: `tyba move <pane> <left|right|up|down> <outro> [10–90]`".into()),
         ("resize", [target, percent]) if lines.is_none() => {
-            let percent = percent
-                .trim_end_matches('%')
-                .parse::<u8>()
-                .ok()
-                .filter(|n| (10..=90).contains(n))
-                .ok_or(format!(
-                    "o tamanho é um número de 10 a 90, veio '{percent}'"
-                ))?;
+            let percent = parse_percent(percent)?;
             Ok(Invocation {
                 request: ControlRequest {
                     percent: Some(percent),
@@ -887,6 +952,15 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         }
         (other, _) => Err(format!("subcomando desconhecido: {other}")),
     }
+}
+
+/// `N` ou `N%`, de 10 a 90 (`resize`, `move`).
+fn parse_percent(text: &str) -> Result<u8, String> {
+    text.trim_end_matches('%')
+        .parse::<u8>()
+        .ok()
+        .filter(|n| (10..=90).contains(n))
+        .ok_or(format!("o tamanho é um número de 10 a 90, veio '{text}'"))
 }
 
 /// O cliente inteiro, com o endereço e as saídas na mão (o teste usa um
@@ -973,7 +1047,10 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
                 format!("escrito em {}, mas o agente não começou o turno\n", r.pane)
             }
         })
-    } else if matches!(invocation.request.op.as_str(), "focus" | "close" | "resize") {
+    } else if matches!(
+        invocation.request.op.as_str(),
+        "focus" | "close" | "resize" | "zoom" | "swap" | "move"
+    ) {
         // Deu certo, nada a dizer (como o `mv`); o `--json` leva o pane.
         Ok(String::new())
     } else {

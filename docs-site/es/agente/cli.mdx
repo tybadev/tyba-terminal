@@ -14,6 +14,10 @@ Todo panel de TYBA tiene el comando `tyba` en el `PATH`. Habla con la app **abie
 | `tyba focus <panel>` | Lleva el foco al panel |
 | `tyba close <panel>` | Cierra el panel, como la × de la app |
 | `tyba resize <panel> <N>` | El panel pasa a ocupar el N% (10 a 90) del split que lo contiene |
+| `tyba swap <panel> <panel>` | Intercambia los dos paneles de lugar; el foco queda en la misma pestaña |
+| `tyba move <panel> <lado> <otro> [N]` | Lleva el panel a un lado (`left`, `right`, `up`, `down`) de otro, con el mismo proceso |
+| `tyba focus --left` (`--right`, `--up`, `--down`, `--back`) | Enfoca al vecino en esa dirección, o vuelve al foco anterior |
+| `tyba zoom <panel>` | Marca el panel como maximizado en su pestaña (de nuevo, lo deshace). Por ahora solo en el estado de la app: la pantalla todavía no dibuja el zoom |
 | `tyba send <panel> <texto>` | Le manda el texto al agente del panel cuando está parado esperándote |
 
 Todo comando acepta `--json`, con campos estables: las versiones nuevas solo agregan.
@@ -63,6 +67,8 @@ tyba resize 2 30
 ```
 
 Hacen lo mismo que el clic, la × y arrastrar el divisor en la app. `close` rechaza un panel con un agente trabajando o esperándote, que la app preguntaría antes de cerrar: ciérralo desde la app. `resize` sale con 1 si el panel está solo en su pestaña.
+
+`move` lleva el panel, con su proceso, junto a otro, incluso en otra pestaña; de donde salió se cierra como con la × (la pestaña que queda vacía se cierra), pero rechaza sacar el último panel de un workspace. El `N` opcional es cuánto ocupa ahí. `focus --left` (y las otras direcciones) va al vecino más cercano de ese lado, sin dar la vuelta; `--back` vuelve al panel que tenía el foco antes.
 
 ## Seguridad
 
