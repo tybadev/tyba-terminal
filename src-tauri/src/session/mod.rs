@@ -2248,6 +2248,8 @@ fn shell_resume_target_of(s: &Session) -> Result<(String, Option<PathBuf>), Stri
 }
 
 fn emit_status(app: &AppHandle, session: &Session) {
+    // O `tyba events` vê a mesma cópia que a tela, na mesma ordem.
+    crate::cli::events::hub().session_changed(session);
     let _ = app.emit(&format!("session://status/{}", session.id), session.clone());
 }
 

@@ -753,13 +753,15 @@ fn drive_disk_observer(
 }
 
 fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
-    let snapshot = state.layout.state();
+    let (generation, snapshot) = state.layout.versioned_state();
     // Toda mudança de layout passa aqui: seguidor de logs sem aba morre.
     state
         .docker_logs
         .retain(&layout::open_log_containers(&snapshot));
     // E o shell/logs da tela de Docker, se a tela fechou por qualquer caminho.
     release_docker_screen_sessions(state, &snapshot);
+    // O `tyba events` fica sabendo junto com a tela.
+    cli::events::hub().layout_changed(generation, &snapshot, || state.sessions.list());
     let _ = app.emit(layout::EVENT_CHANGED, snapshot);
     let _ = state.repo_reconcile.send(());
 }
@@ -965,7 +967,7 @@ fn set_notification_deny_label(label: String) {
 fn cli_send(
     app: &AppHandle,
     request: &cli::ControlRequest,
-    connected: &dyn Fn() -> bool,
+    _connected: &dyn Fn() -> bool,
 ) -> cli::ControlResponse {
     use cli::{ControlResponse, EXIT_FAILURE};
 
@@ -1047,20 +1049,18 @@ fn cli_send(
             );
         }
     }
-    let deadline = std::time::Instant::now() + CLI_SEND_CONFIRM_WAIT;
-    let delivered = loop {
-        let idle = state
-            .sessions
-            .get(id)
-            .is_some_and(|s| matches!(s.status, SessionStatus::Idle { .. }));
-        if !idle {
-            break true;
-        }
-        if std::time::Instant::now() >= deadline || !connected() {
-            break false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    // O texto já foi enviado: espera o prazo inteiro mesmo com o cliente
+    // fora, para a resposta (que a idempotência guarda) ser a verdadeira.
+    let delivered = cli::confirm_delivery(
+        || {
+            !state
+                .sessions
+                .get(id)
+                .is_some_and(|s| matches!(s.status, SessionStatus::Idle { .. }))
+        },
+        std::time::Instant::now() + CLI_SEND_CONFIRM_WAIT,
+        Duration::from_millis(100),
+    );
     match serde_json::to_value(cli::SendResult { pane, delivered }) {
         Ok(value) => ControlResponse::ok(value),
         Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
@@ -1286,7 +1286,9 @@ fn cli_run(
                 // O comando segue rodando na aba.
                 Err(RecvTimeoutError::Timeout) if !connected() => {
                     cli::waiters::cancel(&pane);
-                    return ControlResponse::error(EXIT_FAILURE, "o cliente desistiu");
+                    // Já foi digitado: a resposta (que a idempotência guarda)
+                    // diz onde, para quem repetir não rodar de novo às cegas.
+                    return cli::abandoned_run(&pane);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -13309,11 +13311,15 @@ pub fn run() {
                 let control_app = app.handle().clone();
                 let control_handler: cli::server::ControlHandler =
                     Arc::new(move |request, connected| {
+                        // Com `idempotency_key`, repetir devolve a resposta
+                        // anterior em vez de digitar de novo.
                         if request.op == "run" {
-                            return cli_run(&control_app, &request, connected);
+                            return cli::idempotency::cache()
+                                .run(&request, || cli_run(&control_app, &request, connected));
                         }
                         if request.op == "send" {
-                            return cli_send(&control_app, &request, connected);
+                            return cli::idempotency::cache()
+                                .run(&request, || cli_send(&control_app, &request, connected));
                         }
                         if matches!(request.op.as_str(), "focus" | "close" | "resize") {
                             return cli_layout(&control_app, &request);
@@ -13326,9 +13332,19 @@ pub fn run() {
                             |id| state.pty_pool.scrollback_lines(id),
                         )
                     });
-                match cli::server::ControlServer::bind(
+                let events_app = app.handle().clone();
+                let events = cli::server::EventsFeed {
+                    hub: cli::events::hub().clone(),
+                    state: Arc::new(move || {
+                        let state = events_app.state::<AppState>();
+                        let (generation, layout) = state.layout.versioned_state();
+                        (generation, layout, state.sessions.list())
+                    }),
+                };
+                match cli::server::ControlServer::bind_with_events(
                     &cli::resolve_control_socket_path(),
                     control_handler,
+                    Some(events),
                 ) {
                     Ok(server) => {
                         app.manage(server);
