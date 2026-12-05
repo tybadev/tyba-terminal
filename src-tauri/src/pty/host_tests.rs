@@ -54,6 +54,8 @@ struct FreezeDial {
     frozen: Arc<AtomicBool>,
     /// A ponta de cada conexão do lado do app: fechá-las é a queda do ssh.
     links: Arc<parking_lot::Mutex<Vec<UnixStream>>>,
+    /// Congela também os pedidos do app (nada chega ao daemon).
+    both: bool,
 }
 
 fn pump(mut from: UnixStream, mut to: UnixStream, frozen: Option<Arc<AtomicBool>>) {
@@ -84,7 +86,7 @@ impl Dial for FreezeDial {
         pump(
             theirs.try_clone().unwrap(),
             daemon.try_clone().unwrap(),
-            None,
+            self.both.then(|| Arc::clone(&self.frozen)),
         );
         pump(daemon, theirs, Some(Arc::clone(&self.frozen)));
         Ok((ours, Arc::new(())))
@@ -106,6 +108,10 @@ fn drop_ssh(links: &Links) {
 }
 
 fn host_client_with_links(daemon: &Daemon) -> (Arc<DaemonClient>, Arc<AtomicBool>, Links) {
+    host_client_frozen(daemon, false)
+}
+
+fn host_client_frozen(daemon: &Daemon, both: bool) -> (Arc<DaemonClient>, Arc<AtomicBool>, Links) {
     let frozen = Arc::new(AtomicBool::new(false));
     let links: Links = Arc::default();
     let client = DaemonClient::connect_via(
@@ -113,6 +119,7 @@ fn host_client_with_links(daemon: &Daemon) -> (Arc<DaemonClient>, Arc<AtomicBool
             socket: daemon.socket(),
             frozen: Arc::clone(&frozen),
             links: Arc::clone(&links),
+            both,
         })),
         Duration::from_secs(10),
     )
@@ -701,4 +708,225 @@ fn listen_exits(
         seen.fetch_add(1, Ordering::SeqCst);
     });
     count
+}
+
+/// R2 bloco 6: no ⌘Q a aba de host já encerrada sai da tabela de lá, e a
+/// viva larga o link, ANTES de o `detach_daemon` voltar — antes, o `Kill`
+/// só ia para a fila e o link era largado numa thread que disputava com o
+/// fim do processo (o `Kill` se perdia e a entrada `exited` segurava o
+/// daemon de lá).
+#[test]
+fn o_cmd_q_espera_o_kill_e_o_link_das_abas_de_host() {
+    let daemon = Daemon::start();
+    let (client, frozen, _links) = host_client_frozen(&daemon, true);
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let (live, ended) = (PtyId::new_v4(), PtyId::new_v4());
+    let keep = Arc::new(());
+    let (ended_tx, ended_seen) = std::sync::mpsc::channel();
+    for (id, script, tx) in [
+        (live, "printf pronto; cat", None),
+        (ended, "printf tchau", Some(ended_tx)),
+    ] {
+        pool.spawn_on_host(
+            app.handle().clone(),
+            id,
+            &client,
+            remote_spawn(script),
+            Box::new(Arc::clone(&keep)),
+            80,
+            24,
+            &kind(),
+            Box::new(move || {
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+            }),
+        )
+        .expect("nasce no host");
+    }
+    wait_screen(&pool, live, "pronto");
+    ended_seen
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a aba vê a saída");
+
+    // O ssh fica lento: nada vai nem volta por 400 ms.
+    frozen.store(true, Ordering::SeqCst);
+    pool.write(live, b"x").expect("uma tecla na fila");
+    let thaw = Arc::clone(&frozen);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        thaw.store(false, Ordering::SeqCst);
+    });
+    pool.detach_daemon(Duration::from_millis(200));
+
+    assert_eq!(Arc::strong_count(&keep), 1, "as duas filas largaram o link");
+    assert!(
+        !daemon.table().iter().any(|p| p.id == ended),
+        "a encerrada saiu da tabela de lá"
+    );
+    assert!(
+        daemon
+            .table()
+            .iter()
+            .any(|p| p.id == live && p.exited.is_none()),
+        "a viva segue lá"
+    );
+}
+
+/// R2 bloco 6: a queda que chega junto com o ⌘Q (o `on_exit` antes do
+/// `release_dropped`, o handle já fora do pool pelo `detach_daemon`) não é
+/// a saída do processo — senão a aba ia ao banco como encerrada e voltava
+/// morta com o processo vivo lá.
+#[test]
+fn queda_no_meio_do_cmd_q_nao_e_saida() {
+    let daemon = Daemon::start();
+    let (client, _, links) = host_client_with_links(&daemon);
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let id = PtyId::new_v4();
+    let (exited, exit_seen) = std::sync::mpsc::channel();
+    pool.spawn_on_host(
+        app.handle().clone(),
+        id,
+        &client,
+        remote_spawn("printf pronto; cat"),
+        Box::new(()),
+        80,
+        24,
+        &kind(),
+        Box::new(move || {
+            let _ = exited.send(());
+        }),
+    )
+    .expect("nasce no host");
+    wait_screen(&pool, id, "pronto");
+    drop_ssh(&links);
+    exit_seen
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a queda chega");
+    // O ⌘Q passa antes de quem cuida da aba ler a queda.
+    pool.detach_daemon(Duration::from_millis(200));
+    assert_eq!(pool.host_exit(id), super::HostExit::Quit);
+}
+
+/// Fora do ⌘Q, a mesma queda é queda; e a saída de lá é saída.
+#[test]
+fn fora_do_cmd_q_a_queda_e_queda_e_a_saida_e_saida() {
+    let daemon = Daemon::start();
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let (client, _, links) = host_client_with_links(&daemon);
+    let id = PtyId::new_v4();
+    let (exited, exit_seen) = std::sync::mpsc::channel();
+    pool.spawn_on_host(
+        app.handle().clone(),
+        id,
+        &client,
+        remote_spawn("printf pronto; cat"),
+        Box::new(()),
+        80,
+        24,
+        &kind(),
+        Box::new(move || {
+            let _ = exited.send(());
+        }),
+    )
+    .expect("nasce no host");
+    wait_screen(&pool, id, "pronto");
+    drop_ssh(&links);
+    exit_seen.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(pool.host_exit(id), super::HostExit::Dropped(_)));
+    assert_eq!(pool.host_exit(PtyId::new_v4()), super::HostExit::Exited);
+}
+
+/// O fim do app nunca mata a sessão de host (decisão 6): a que entrou no
+/// pool depois do `detach_daemon` (a volta no meio do ⌘Q) só larga a
+/// conexão no `kill_all`.
+#[test]
+fn kill_all_nao_mata_a_sessao_de_host() {
+    let daemon = Daemon::start();
+    let (client, _) = host_client(&daemon);
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let id = PtyId::new_v4();
+    let keep = Arc::new(());
+    pool.spawn_on_host(
+        app.handle().clone(),
+        id,
+        &client,
+        remote_spawn("printf pronto; cat"),
+        Box::new(Arc::clone(&keep)),
+        80,
+        24,
+        &kind(),
+        Box::new(|| {}),
+    )
+    .expect("nasce no host");
+    wait_screen(&pool, id, "pronto");
+    pool.kill_all();
+    wait_until("a fila larga o link", || Arc::strong_count(&keep) == 1);
+    assert!(
+        daemon
+            .table()
+            .iter()
+            .any(|p| p.id == id && p.exited.is_none()),
+        "o processo segue lá"
+    );
+}
+
+/// R2 bloco 6, ⌘Q e boot pelo pool: o ⌘Q desanexa a aba de host; no boot
+/// seguinte (outro pool, outro cliente) a aba espera a volta, o pane que
+/// monta antes dela fica anexado, e a volta no mesmo id traz a tela (com o
+/// que saiu com o app fechado) e a entrada.
+#[test]
+fn cmd_q_e_boot_religam_a_aba_de_host_com_o_pane_anexado() {
+    let daemon = Daemon::start();
+    let (client, _) = host_client(&daemon);
+    let before = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let id = PtyId::new_v4();
+    before
+        .spawn_on_host(
+            app.handle().clone(),
+            id,
+            &client,
+            remote_spawn("printf pronto; sleep 0.5; printf depois; cat"),
+            Box::new(()),
+            80,
+            24,
+            &kind(),
+            Box::new(|| {}),
+        )
+        .expect("nasce no host");
+    wait_screen(&before, id, "pronto");
+    before.detach_daemon(Duration::from_millis(500));
+    drop(before);
+    drop(client);
+    std::thread::sleep(Duration::from_millis(700));
+
+    // O boot: a aba volta desligada e o pane anexa antes da volta.
+    let pool = PtyPool::new();
+    pool.await_host(id);
+    pool.attach(app.handle(), "main", id)
+        .expect("o pane anexa à aba que espera a volta");
+    let sent = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+    let sink = Arc::clone(&sent);
+    {
+        use base64::Engine;
+        use tauri::Listener;
+        app.listen_any(format!("pty://output/{id}"), move |event| {
+            let payload: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(payload["data"].as_str().unwrap())
+                .unwrap();
+            sink.lock().extend(bytes);
+        });
+    }
+    let _exit = come_back(&pool, &app, &daemon, id);
+    wait_screen(&pool, id, "depois");
+    pool.write(id, b"de-volta\n").expect("a entrada destrava");
+    wait_until("a saída nova chega ao pane montado antes da volta", || {
+        String::from_utf8_lossy(&sent.lock()).contains("de-volta")
+    });
 }

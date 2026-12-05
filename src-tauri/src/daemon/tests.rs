@@ -1286,7 +1286,7 @@ fn the_client_detaches_without_killing_and_another_app_reattaches_the_same_id() 
         remote
             .downcast_ref::<super::client::DaemonMaster>()
             .expect("master do daemon")
-            .detach(None)
+            .detach(None, std::time::Instant::now() + Duration::from_secs(5))
             .unwrap();
         let all = rx
             .recv_timeout(Duration::from_secs(10))

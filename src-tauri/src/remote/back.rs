@@ -70,6 +70,28 @@ impl Back {
         (back, decision)
     }
 
+    /// Boot (R2 bloco 6, decisão 6): a aba que o ⌘Q desanexou volta
+    /// desligada. `auto` (host que autentica sem perguntar, com o "Retomar"
+    /// do arranque): sonda já, com as esperas e o prazo da queda. Senão
+    /// (host de senha sem master, ou o arranque que não retoma): fica em
+    /// `Dropped`, sem sondar, até o "Reconectar" ([`Self::retry`]).
+    pub fn booted(auto: bool, now: Instant) -> (Self, Decision) {
+        let mut back = Self {
+            state: ConnectionState::Dropped,
+            token: 0,
+            started: now,
+            attempt: 0,
+        };
+        if !auto {
+            return (back, Decision::Nothing);
+        }
+        back.state = ConnectionState::Connecting;
+        let decision = Decision::Probe {
+            token: back.next_token(),
+        };
+        (back, decision)
+    }
+
     pub fn state(&self) -> ConnectionState {
         self.state
     }
@@ -219,6 +241,33 @@ mod tests {
         );
         assert_eq!(back.probed(probe + 1, Verdict::Back, t0), Decision::Nothing);
         assert_eq!(back.state(), ConnectionState::Connecting);
+    }
+
+    /// Boot (bloco 6, decisão 6): host que autentica sozinho sonda já, sem
+    /// a primeira espera, e segue as esperas da queda se não chega.
+    #[test]
+    fn boot_com_chave_sonda_ja_e_segue_como_a_queda() {
+        let t0 = Instant::now();
+        let (mut back, first) = Back::booted(true, t0);
+        assert_eq!(back.state(), ConnectionState::Connecting);
+        let probe = probe_token(&first);
+        let (_, delay) = wait_token(&back.probed(probe, Verdict::Unreachable, t0));
+        assert_eq!(delay, Duration::from_secs(1));
+        assert_eq!(back.state(), ConnectionState::Reconnecting);
+    }
+
+    /// Boot com host de senha (ou arranque sem "Retomar"): desligada, sem
+    /// sondar nada, até o "Reconectar" (decisões 6 e 8).
+    #[test]
+    fn boot_de_senha_espera_o_reconectar() {
+        let t0 = Instant::now();
+        let (mut back, first) = Back::booted(false, t0);
+        assert_eq!(first, Decision::Nothing);
+        assert_eq!(back.state(), ConnectionState::Dropped);
+        let probe = probe_token(&back.retry(t0));
+        assert_eq!(back.state(), ConnectionState::Connecting);
+        assert_eq!(back.probed(probe, Verdict::Back, t0), Decision::Nothing);
+        assert_eq!(back.state(), ConnectionState::Live);
     }
 
     #[test]
