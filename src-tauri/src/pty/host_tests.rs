@@ -486,6 +486,135 @@ fn queda_do_ssh_nao_e_saida_e_o_processo_segue_la() {
     );
 }
 
+/// Derruba o ssh da aba `id` e espera a queda chegar ao pool (o caminho do
+/// R2 5b), com o processo vivo lá.
+fn spawn_and_drop(
+    pool: &PtyPool,
+    app: &tauri::App<tauri::test::MockRuntime>,
+    daemon: &Daemon,
+    script: &str,
+) -> PtyId {
+    let (client, _, links) = host_client_with_links(daemon);
+    let id = PtyId::new_v4();
+    let (exited, exit_seen) = std::sync::mpsc::channel();
+    pool.spawn_on_host(
+        app.handle().clone(),
+        id,
+        &client,
+        remote_spawn(script),
+        Box::new(()),
+        80,
+        24,
+        &kind(),
+        Box::new(move || {
+            let _ = exited.send(());
+        }),
+    )
+    .expect("nasce no host");
+    wait_screen(pool, id, "pronto");
+    drop_ssh(&links);
+    exit_seen
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a queda chega");
+    assert!(pool.release_dropped(id).is_some(), "caiu sem Exit");
+    id
+}
+
+/// A volta (R2 5c) pelo caminho do `lib.rs`: um cliente novo, o id na lista
+/// do mesmo daemon, `attach_on_host` no mesmo id.
+fn come_back(
+    pool: &PtyPool,
+    app: &tauri::App<tauri::test::MockRuntime>,
+    daemon: &Daemon,
+    id: PtyId,
+) -> std::sync::mpsc::Receiver<()> {
+    let (client, _) = host_client(daemon);
+    let info = client
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .expect("o mesmo daemon tem o id");
+    let (exited, exit_seen) = std::sync::mpsc::channel();
+    pool.attach_on_host(
+        app.handle().clone(),
+        &info,
+        &client,
+        Box::new(()),
+        &kind(),
+        Box::new(move || {
+            let _ = exited.send(());
+        }),
+    )
+    .expect("religa no mesmo id");
+    exit_seen
+}
+
+/// A volta: a tela se refaz pelo anel e a entrada destrava no mesmo id.
+#[test]
+fn a_volta_religa_no_mesmo_id_com_a_tela_e_a_entrada() {
+    let daemon = Daemon::start();
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let id = spawn_and_drop(&pool, &app, &daemon, "printf pronto; cat");
+
+    let _exit = come_back(&pool, &app, &daemon, id);
+    wait_screen(&pool, id, "pronto");
+    pool.write(id, b"de-volta\n").expect("a entrada destrava");
+    wait_screen(&pool, id, "de-volta");
+}
+
+/// O master cai no meio de uma saída contínua: na volta, cada linha aparece
+/// uma vez só e em ordem — nada some no corte nem se repete no replay.
+#[test]
+fn corte_no_meio_da_saida_volta_sem_buraco_nem_repeticao() {
+    let daemon = Daemon::start();
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let id = spawn_and_drop(
+        &pool,
+        &app,
+        &daemon,
+        "printf 'pronto\\n'; i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo L$i; \
+         sleep 0.01; done; echo fim; cat",
+    );
+
+    let _exit = come_back(&pool, &app, &daemon, id);
+    wait_screen(&pool, id, "fim");
+    let lines: Vec<String> = pool
+        .scrollback_lines(id)
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.starts_with('L'))
+        .collect();
+    let expected: Vec<String> = (1..=40).map(|i| format!("L{i}")).collect();
+    assert_eq!(lines, expected);
+}
+
+/// O processo saiu enquanto a aba estava caída: a volta mostra o fim pelo
+/// anel e a saída chega como saída (não como outra queda).
+#[test]
+fn saiu_durante_a_queda_a_volta_mostra_o_fim_e_sai() {
+    let daemon = Daemon::start();
+    let pool = PtyPool::new();
+    let app = tauri::test::mock_app();
+    let id = spawn_and_drop(&pool, &app, &daemon, "printf pronto; sleep 1; printf fim");
+    wait_until("saiu lá", || {
+        daemon
+            .table()
+            .iter()
+            .any(|p| p.id == id && p.exited.is_some())
+    });
+
+    let screen_exits = listen_exits(&app, id);
+    let exit = come_back(&pool, &app, &daemon, id);
+    exit.recv_timeout(Duration::from_secs(10))
+        .expect("a saída chega");
+    wait_screen(&pool, id, "fim");
+    assert!(pool.release_dropped(id).is_none(), "saída, não queda");
+    assert_eq!(screen_exits.load(Ordering::SeqCst), 1, "a tela vê a saída");
+}
+
 /// A saída de verdade (o `Exit` do daemon) continua sendo saída.
 #[test]
 fn saida_do_processo_la_nao_e_queda() {

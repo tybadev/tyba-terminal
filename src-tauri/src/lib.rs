@@ -1343,12 +1343,22 @@ fn session_exited(app: &AppHandle, id: SessionId) {
     // de saída.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(daemon) = state.pty_pool.release_dropped(id) {
+        let (back, decision) = crate::remote::back::Back::dropped(std::time::Instant::now());
+        let cycle = NEXT_BACK_CYCLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(dropped) = app.try_state::<DroppedOnHost>() {
-            dropped.0.lock().insert(id, daemon);
+            dropped.0.lock().insert(
+                id,
+                HostDrop {
+                    daemon,
+                    back,
+                    cycle,
+                },
+            );
         }
         state
             .sessions
             .set_connection(app, id, session::ConnectionState::Reconnecting);
+        conduct_back(app.clone(), id, cycle, decision);
         return;
     }
     // O processo morreu sem `SessionEnd` (crash, SIGKILL): o turno que
@@ -2614,9 +2624,166 @@ fn remote_host_alias(state: &AppState, host_id: &str) -> Result<String, crate::e
 /// daemon de agora é o mesmo.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Default)]
-struct DroppedOnHost(
-    parking_lot::Mutex<std::collections::HashMap<SessionId, daemon::client::DaemonId>>,
-);
+struct DroppedOnHost(parking_lot::Mutex<std::collections::HashMap<SessionId, HostDrop>>);
+
+/// Uma queda em curso (R2 5c): o daemon da queda e a máquina da volta.
+/// `cycle` é único no app: uma espera ou sonda de uma queda anterior da
+/// mesma sessão (que voltou e caiu de novo) não age sobre esta.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct HostDrop {
+    daemon: daemon::client::DaemonId,
+    back: crate::remote::back::Back,
+    cycle: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static NEXT_BACK_CYCLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Roda um evento na máquina da volta da queda `cycle` (`None`: a de agora)
+/// e copia o estado para a aba, sob a trava do `DroppedOnHost`: uma queda
+/// nova da mesma sessão entra depois, nunca no meio. `None`: a queda não é
+/// mais esta (voltou, caiu de novo, ou a aba fechou).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn apply_back(
+    app: &AppHandle,
+    id: SessionId,
+    cycle: Option<u64>,
+    event: impl FnOnce(&mut crate::remote::back::Back) -> crate::remote::back::Decision,
+) -> Option<(u64, crate::remote::back::Decision)> {
+    use crate::remote::back::Decision;
+    let dropped = app.try_state::<DroppedOnHost>()?;
+    let mut drops = dropped.0.lock();
+    let entry = drops
+        .get_mut(&id)
+        .filter(|e| cycle.is_none_or(|c| c == e.cycle))?;
+    let decision = event(&mut entry.back);
+    let (now, cycle) = (entry.back.state(), entry.cycle);
+    // Voltou, ou não existe mais lá: a queda acaba aqui. Fechar a aba de
+    // uma sessão que sumiu não manda `Kill` (o `on_orphaned` não a acha).
+    if now == session::ConnectionState::Live || decision == Decision::Gone {
+        drops.remove(&id);
+    }
+    if decision != Decision::Gone {
+        app.state::<AppState>()
+            .sessions
+            .set_connection(app, id, now);
+    }
+    Some((cycle, decision))
+}
+
+/// Executa a decisão da máquina da volta (R2 5c). Esperas e sondas em
+/// threads: é rede, e o `session_exited` que começa a queda pode estar na
+/// thread emissora.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn conduct_back(
+    app: AppHandle,
+    id: SessionId,
+    cycle: u64,
+    decision: crate::remote::back::Decision,
+) {
+    use crate::remote::back::Decision;
+    match decision {
+        Decision::Nothing | Decision::GaveUp => {}
+        Decision::Wait { token, delay } => {
+            let _ = std::thread::Builder::new()
+                .name("tyba-remote-back".into())
+                .spawn(move || {
+                    std::thread::sleep(delay);
+                    let now = std::time::Instant::now();
+                    if let Some((cycle, next)) =
+                        apply_back(&app, id, Some(cycle), |b| b.timer_fired(token, now))
+                    {
+                        conduct_back(app, id, cycle, next);
+                    }
+                });
+        }
+        Decision::Probe { token } => {
+            let _ = std::thread::Builder::new()
+                .name("tyba-remote-back".into())
+                .spawn(move || {
+                    let verdict = probe_back(&app, id, cycle);
+                    let now = std::time::Instant::now();
+                    match apply_back(&app, id, Some(cycle), |b| b.probed(token, verdict, now)) {
+                        Some((cycle, next)) => conduct_back(app, id, cycle, next),
+                        // Religou, mas a queda já não era esta: a aba fechou
+                        // no meio da sonda. Fechar encerra lá (decisão 5).
+                        None if verdict == crate::remote::back::Verdict::Back => {
+                            let state = app.state::<AppState>();
+                            if state.sessions.get(id).is_none() {
+                                let _ = state.pty_pool.kill(id);
+                            }
+                        }
+                        None => {}
+                    }
+                });
+        }
+        Decision::Gone => {
+            let state = app.state::<AppState>();
+            state.sessions.dispose(&state.pty_pool, id);
+            let _ = state.layout.session_disposed(id);
+            emit_layout(&app, &state);
+        }
+    }
+}
+
+/// A sonda da volta: o link de agora, o mesmo daemon da queda e o id na
+/// lista dele → o `attach` no mesmo id, com replay (o daemon já contou como
+/// visto o que estava em voo na queda). Outro daemon, ou o id fora da
+/// lista → a sessão não existe mais. O pid de lá nunca entra: a comparação
+/// é só o [`daemon::client::DaemonId`] da queda.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back::Verdict {
+    use crate::remote::back::Verdict;
+    let state = app.state::<AppState>();
+    let Some(daemon) = app.try_state::<DroppedOnHost>().and_then(|d| {
+        d.0.lock()
+            .get(&id)
+            .filter(|e| e.cycle == cycle)
+            .map(|e| e.daemon)
+    }) else {
+        return Verdict::Unreachable;
+    };
+    let Some(session) = state.sessions.get(id) else {
+        return Verdict::Unreachable;
+    };
+    let SessionKind::Remote { host_id } = &session.kind else {
+        return Verdict::Gone;
+    };
+    // Host apagado: o `delete_host` já esqueceu o link e o daemon dele.
+    let Ok(alias) = remote_host_alias(&state, host_id) else {
+        return Verdict::Gone;
+    };
+    let Some(links) = app.try_state::<crate::remote::link::Links>() else {
+        return Verdict::Unreachable;
+    };
+    let Ok(link) = links.connect(host_id, &alias) else {
+        return Verdict::Unreachable;
+    };
+    if link.client().daemon_id() != daemon {
+        return Verdict::Gone;
+    }
+    let Ok(list) = link.client().list() else {
+        return Verdict::Unreachable;
+    };
+    let Some(mut info) = list.into_iter().find(|p| p.id == id) else {
+        return Verdict::Gone;
+    };
+    info.cols = info.cols.clamp(1, crate::remote::open::MAX_DIM);
+    info.rows = info.rows.clamp(1, crate::remote::open::MAX_DIM);
+    let client = Arc::clone(link.client());
+    let exit_app = app.clone();
+    match state.pty_pool.attach_on_host(
+        app.clone(),
+        &info,
+        &client,
+        Box::new(link),
+        &session.kind,
+        Box::new(move || session_exited(&exit_app, id)),
+    ) {
+        Ok(()) => Verdict::Back,
+        Err(_) => Verdict::Unreachable,
+    }
+}
 
 /// O dono fechou a aba de uma sessão de host caída: a sessão segue viva lá,
 /// e fechar a aba a encerra lá (decisão 5 do R2). Sai por um link novo,
@@ -2631,6 +2798,7 @@ fn kill_dropped_on_host(app: &AppHandle, session: &Session) {
     let Some(daemon) = app
         .try_state::<DroppedOnHost>()
         .and_then(|dropped| dropped.0.lock().remove(&session.id))
+        .map(|drop| drop.daemon)
     else {
         return;
     };
@@ -6665,6 +6833,15 @@ fn reconnect_ssh(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> R
         .sessions
         .get(id)
         .ok_or_else(|| crate::error::AppError::new("ssh.session_not_found").to_string())?;
+    // A aba de host que desistiu de voltar sozinha (R2 5c): um ciclo novo.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if matches!(session.kind, SessionKind::Remote { .. }) {
+        let now = std::time::Instant::now();
+        if let Some((cycle, decision)) = apply_back(&app, id, None, |b| b.retry(now)) {
+            conduct_back(app.clone(), id, cycle, decision);
+        }
+        return Ok(());
+    }
     if !matches!(session.kind, SessionKind::Ssh { .. }) {
         return Err(crate::error::AppError::new("ssh.not_an_ssh_session").to_string());
     }

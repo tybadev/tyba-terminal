@@ -66,7 +66,7 @@ fn to_chrono(d: Duration) -> chrono::Duration {
     chrono::Duration::from_std(d).unwrap_or(chrono::Duration::MAX)
 }
 
-const BACKOFF_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
+pub(crate) const BACKOFF_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
 
 /// O que o driver (`lib.rs`) tem de executar depois de cada evento.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,0 +1,237 @@
+//! R2 bloco 5c: a volta de uma sessão de host cuja conexão caiu. Pura: o
+//! relógio entra por parâmetro, e quem espera, sonda e religa é o driver
+//! (`lib.rs`).
+//!
+//! Mesmas esperas e mesmo prazo do Cano (1-2-4-8-16-30 s, 5 min), mas
+//! máquina própria: a do Cano classifica o stderr do `ssh` e o marco de
+//! login do tmux, que aqui não existem. A sonda é `Links::connect` + `list`
+//! (+ o `attach` quando dá): mesmo daemon da queda e o id na lista → a
+//! sessão volta no mesmo id, com replay; outro daemon ou o id fora da lista
+//! → a sessão não existe mais; sem conexão → espera e tenta de novo.
+
+use std::time::{Duration, Instant};
+
+use crate::session::cano::{BACKOFF_SECS, RECONNECT_DEADLINE};
+use crate::session::ConnectionState;
+
+/// O que a sonda achou.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Religada: o mesmo daemon tinha o id, e o `attach` subiu.
+    Back,
+    /// O daemon de agora é outro, ou não tem mais o id.
+    Gone,
+    /// Sem conexão com o host (ou o `attach` falhou): tentar de novo.
+    Unreachable,
+}
+
+/// O que o driver tem de fazer depois de cada evento.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Nothing,
+    /// Esperar `delay` e chamar [`Back::timer_fired`] com `token`.
+    Wait {
+        token: u64,
+        delay: Duration,
+    },
+    /// Sondar e chamar [`Back::probed`] com `token`.
+    Probe {
+        token: u64,
+    },
+    /// A sessão não existe mais lá: fechar a aba.
+    Gone,
+    /// Passou o prazo: a aba fica em `Dropped`, à espera do "Reconectar".
+    GaveUp,
+}
+
+#[derive(Debug, Clone)]
+pub struct Back {
+    state: ConnectionState,
+    /// Muda a cada decisão que espera resposta: timer ou sonda com token
+    /// velho chegou atrasado e não vale mais.
+    token: u64,
+    started: Instant,
+    /// Esperas já agendadas: índice do [`BACKOFF_SECS`].
+    attempt: usize,
+}
+
+impl Back {
+    /// A conexão caiu agora: primeira espera.
+    pub fn dropped(now: Instant) -> (Self, Decision) {
+        let mut back = Self {
+            state: ConnectionState::Reconnecting,
+            token: 0,
+            started: now,
+            attempt: 0,
+        };
+        let decision = back.schedule();
+        (back, decision)
+    }
+
+    pub fn state(&self) -> ConnectionState {
+        self.state
+    }
+
+    pub fn timer_fired(&mut self, token: u64, now: Instant) -> Decision {
+        if token != self.token || self.state != ConnectionState::Reconnecting {
+            return Decision::Nothing;
+        }
+        if self.deadline_passed(now) {
+            self.state = ConnectionState::Dropped;
+            return Decision::GaveUp;
+        }
+        self.state = ConnectionState::Connecting;
+        Decision::Probe {
+            token: self.next_token(),
+        }
+    }
+
+    pub fn probed(&mut self, token: u64, verdict: Verdict, now: Instant) -> Decision {
+        if token != self.token || self.state != ConnectionState::Connecting {
+            return Decision::Nothing;
+        }
+        match verdict {
+            Verdict::Back => {
+                self.state = ConnectionState::Live;
+                Decision::Nothing
+            }
+            Verdict::Gone => Decision::Gone,
+            Verdict::Unreachable if self.deadline_passed(now) => {
+                self.state = ConnectionState::Dropped;
+                Decision::GaveUp
+            }
+            Verdict::Unreachable => self.schedule(),
+        }
+    }
+
+    /// "Reconectar" do dono, depois do prazo: um ciclo novo, sondando já.
+    pub fn retry(&mut self, now: Instant) -> Decision {
+        if self.state != ConnectionState::Dropped {
+            return Decision::Nothing;
+        }
+        self.started = now;
+        self.attempt = 0;
+        self.state = ConnectionState::Connecting;
+        Decision::Probe {
+            token: self.next_token(),
+        }
+    }
+
+    fn next_token(&mut self) -> u64 {
+        self.token += 1;
+        self.token
+    }
+
+    fn deadline_passed(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= RECONNECT_DEADLINE
+    }
+
+    fn schedule(&mut self) -> Decision {
+        let secs = BACKOFF_SECS[self.attempt.min(BACKOFF_SECS.len() - 1)];
+        self.attempt += 1;
+        self.state = ConnectionState::Reconnecting;
+        Decision::Wait {
+            token: self.next_token(),
+            delay: Duration::from_secs(secs),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_token(decision: &Decision) -> (u64, Duration) {
+        match decision {
+            Decision::Wait { token, delay } => (*token, *delay),
+            other => panic!("esperava espera, veio {other:?}"),
+        }
+    }
+
+    fn probe_token(decision: &Decision) -> u64 {
+        match decision {
+            Decision::Probe { token } => *token,
+            other => panic!("esperava sonda, veio {other:?}"),
+        }
+    }
+
+    #[test]
+    fn queda_espera_sonda_e_volta() {
+        let t0 = Instant::now();
+        let (mut back, first) = Back::dropped(t0);
+        assert_eq!(back.state(), ConnectionState::Reconnecting);
+        let (token, delay) = wait_token(&first);
+        assert_eq!(delay, Duration::from_secs(1));
+        let probe = probe_token(&back.timer_fired(token, t0 + delay));
+        assert_eq!(back.state(), ConnectionState::Connecting);
+        assert_eq!(
+            back.probed(probe, Verdict::Back, t0 + delay),
+            Decision::Nothing
+        );
+        assert_eq!(back.state(), ConnectionState::Live);
+    }
+
+    #[test]
+    fn sem_conexao_as_esperas_do_cano_ate_o_prazo() {
+        let t0 = Instant::now();
+        let (mut back, mut decision) = Back::dropped(t0);
+        let mut now = t0;
+        let mut delays = Vec::new();
+        loop {
+            let (token, delay) = wait_token(&decision);
+            delays.push(delay.as_secs());
+            now += delay;
+            match back.timer_fired(token, now) {
+                Decision::GaveUp => break,
+                fired => {
+                    decision = back.probed(probe_token(&fired), Verdict::Unreachable, now);
+                    if decision == Decision::GaveUp {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(&delays[..7], &[1, 2, 4, 8, 16, 30, 30]);
+        assert!(now - t0 >= RECONNECT_DEADLINE);
+        assert_eq!(back.state(), ConnectionState::Dropped);
+    }
+
+    #[test]
+    fn outro_daemon_ou_id_sumido_fecha_a_aba() {
+        let t0 = Instant::now();
+        let (mut back, first) = Back::dropped(t0);
+        let probe = probe_token(&back.timer_fired(wait_token(&first).0, t0));
+        assert_eq!(back.probed(probe, Verdict::Gone, t0), Decision::Gone);
+    }
+
+    #[test]
+    fn token_velho_nao_vale() {
+        let t0 = Instant::now();
+        let (mut back, first) = Back::dropped(t0);
+        let (token, _) = wait_token(&first);
+        let probe = probe_token(&back.timer_fired(token, t0));
+        assert_eq!(
+            back.timer_fired(token, t0),
+            Decision::Nothing,
+            "já sondando"
+        );
+        assert_eq!(back.probed(probe + 1, Verdict::Back, t0), Decision::Nothing);
+        assert_eq!(back.state(), ConnectionState::Connecting);
+    }
+
+    #[test]
+    fn reconectar_so_depois_do_prazo_e_recomeca_o_ciclo() {
+        let t0 = Instant::now();
+        let (mut back, first) = Back::dropped(t0);
+        assert_eq!(back.retry(t0), Decision::Nothing, "ainda tentando sozinha");
+        let late = t0 + RECONNECT_DEADLINE;
+        assert_eq!(
+            back.timer_fired(wait_token(&first).0, late),
+            Decision::GaveUp
+        );
+        let probe = probe_token(&back.retry(late));
+        assert_eq!(back.state(), ConnectionState::Connecting);
+        let (_, delay) = wait_token(&back.probed(probe, Verdict::Unreachable, late));
+        assert_eq!(delay, Duration::from_secs(1), "ciclo novo, prazo novo");
+    }
+}

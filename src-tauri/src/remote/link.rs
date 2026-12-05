@@ -763,6 +763,15 @@ impl Links {
         let (bridges, forgotten, before) = {
             let mut hosts = self.inner.hosts.lock();
             let host = hosts.entry(host_id.to_string()).or_default();
+            // Um link ainda segurado e não reusado caiu (R2 5c, condição do
+            // #518): o forward dele morreu com o master, e o registro do
+            // #505 o daria de novo (`Connection refused`). O link novo refaz
+            // o forward; o cancel do velho não toca no registro novo.
+            if host.current.strong_count() > 0 {
+                for local in &host.forwards {
+                    stream_forward::invalidate(local);
+                }
+            }
             (
                 Arc::clone(&host.bridges),
                 Arc::clone(&host.forgotten),
@@ -1360,6 +1369,29 @@ mod tests {
             [LinkState::Released, LinkState::Connecting, LinkState::Up]
         );
         link.client().list().unwrap();
+    }
+
+    /// R2 5c, condição do #518: a volta com o link caído ainda segurado (uma
+    /// aba do host que não viu a queda) não herda o forward morto.
+    #[test]
+    fn volta_com_o_link_caido_segurado_refaz_o_forward() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place(&host);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (links, _) = links(&host);
+
+        let old = links.connect("h1", "host-de-teste").unwrap();
+        kill_master(&host);
+        wait_state(&links, LinkState::Down);
+
+        let back = links.connect("h1", "host-de-teste").unwrap();
+        assert!(!back.replaced());
+        back.client().list().unwrap();
+        drop(old);
+        back.client()
+            .list()
+            .expect("largar o link velho não desfaz o forward da volta");
     }
 
     /// Gate do 3b-3: o `spawn` sem resposta quando o master cai. O link
