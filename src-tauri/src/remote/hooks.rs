@@ -156,10 +156,20 @@ impl HookSet {
             .collect()
     }
 
-    /// O nome da pasta: sha256 do manifesto `<nome>\0<sha256 hex>\n` de cada
-    /// script, em hex curto.
+    /// O nome da pasta: sha256 da versão do app e do manifesto
+    /// `<nome>\0<sha256 hex>\n` de cada script, em hex curto. A versão entra
+    /// porque o "Remover do servidor" deixa as `hooks-*` de outro id e só
+    /// encerra o daemon desta versão: duas versões com os mesmos scripts
+    /// dividiriam a pasta, e remover por uma tiraria o `pre-push` das sessões
+    /// vivas da outra (gate do 3b-3).
     pub fn id(&self) -> String {
+        self.id_of(env!("CARGO_PKG_VERSION"))
+    }
+
+    fn id_of(&self, version: &str) -> String {
         let mut manifest = Sha256::new();
+        manifest.update(version.as_bytes());
+        manifest.update([0]);
         for ((name, _), hash) in self.files.iter().zip(self.hashes()) {
             manifest.update(name.as_bytes());
             manifest.update([0]);
@@ -819,6 +829,9 @@ mod tests {
         assert_eq!(set.path(), format!("{REMOTE_INSTALL_DIR}/hooks-{id}"));
         assert_eq!(HookSet::current().id(), id, "determinístico");
         assert_ne!(other_build().id(), id, "outro conteúdo, outra pasta");
+        // Mesmos scripts, outra versão: outra pasta (gate do 3b-3).
+        let set = HookSet::current();
+        assert_ne!(set.id_of("2.0.0"), set.id_of("2.0.1"));
         // Trocar o nome de um script também muda o id.
         let mut renamed = HookSet::current();
         renamed.files[0].0 = "pre-commit-x";
