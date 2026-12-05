@@ -110,7 +110,16 @@ fn ensure_starts_a_daemon_that_answers_hello_and_reuses_it() {
     // A conta de lá (R2, decisão 9) vai junto quando o passwd se lê.
     assert_eq!(
         keys(&first),
-        ["app", "home", "pid", "shell", "socket", "user", "v"]
+        [
+            "app",
+            "home",
+            "login_home",
+            "pid",
+            "shell",
+            "socket",
+            "user",
+            "v"
+        ]
     );
     assert_eq!(first["socket"], socket.to_str().unwrap());
     assert_eq!(first["v"], PROTOCOL_VERSION);

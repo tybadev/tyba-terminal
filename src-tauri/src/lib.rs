@@ -767,7 +767,11 @@ fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
 fn dispose_shells(state: &State<'_, AppState>, ids: &[SessionId]) {
     for id in ids {
         if let Some(s) = state.sessions.get(*id) {
-            if matches!(s.kind, SessionKind::Shell | SessionKind::Ssh { .. }) {
+            // A do daemon de um host também: fechar encerra lá (decisão 5).
+            if matches!(
+                s.kind,
+                SessionKind::Shell | SessionKind::Ssh { .. } | SessionKind::Remote { .. }
+            ) {
                 end_ssh_session_on_host(state, &s);
                 state.sessions.dispose(&state.pty_pool, *id);
             }
@@ -2427,6 +2431,81 @@ async fn remote_daemon_hello_list(
 #[tauri::command]
 async fn remote_daemon_hello_list(host_id: String) -> Result<(), crate::error::AppError> {
     let _ = host_id;
+    Err(crate::error::AppError::new("remote.unsupported_platform")
+        .with("detail", "o remoto só existe no TYBA de macOS e Linux"))
+}
+
+/// R2 bloco 3: uma sessão nova no daemon do TYBA do Host (decisão 1). Tudo
+/// que fala com o servidor (link, `spawn`) roda fora da main thread. A aba
+/// segura o link até fechar; sem a conta de lá ou sem os hooks deste build
+/// conferidos, a sessão não nasce (nunca vira shell local).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_session_create(
+    app: AppHandle,
+    host_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<Session, crate::error::AppError> {
+    remote_daemon_blocking(move || {
+        let state = app.state::<AppState>();
+        let alias = remote_host_alias(&state, &host_id)?;
+        let links = app
+            .try_state::<crate::remote::link::Links>()
+            .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
+        let link = links
+            .connect(&host_id, &alias)
+            .map_err(|e| e.to_app_error())?;
+        link.room_for_session().map_err(|e| e.to_app_error())?;
+        let refused = |why: &str| {
+            crate::error::AppError::new("remote.spawn_refused").with("detail", why.to_string())
+        };
+        let account = link
+            .account()
+            .ok_or_else(|| refused("o servidor não informou a conta"))?;
+        let hooks_home = link
+            .hooks_home()
+            .ok_or_else(|| refused("o servidor não informou o $HOME do login"))?;
+        let id = uuid::Uuid::new_v4();
+        let spawn = crate::remote::spawn::remote_spawn(
+            account, hooks_home, id,
+            // Sem o modo prompt até o front tratar a aba `remote` como
+            // integrada (bloco 9): com ele, o rc troca o prompt pela linha do
+            // TYBA, que nessa aba não aparece — e não sobra onde digitar.
+            false,
+        )
+        .map_err(|e| refused(&format!("{e:?}")))?;
+        let exit_app = app.clone();
+        state
+            .sessions
+            .create_remote_session(
+                app.clone(),
+                &state.pty_pool,
+                id,
+                host_id,
+                &alias,
+                link,
+                spawn,
+                cols,
+                rows,
+                move |id| session_exited(&exit_app, id),
+            )
+            .map_err(|e| {
+                crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+            })
+    })
+    .await
+}
+
+/// O cliente Windows não tem ControlMaster (fora do 2.0).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+async fn remote_session_create(
+    host_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, cols, rows);
     Err(crate::error::AppError::new("remote.unsupported_platform")
         .with("detail", "o remoto só existe no TYBA de macOS e Linux"))
 }
@@ -9886,6 +9965,11 @@ fn remote_path_suggestions(
     token: &str,
 ) -> Option<Vec<String>> {
     let id = SessionId::parse_str(session_id?).ok()?;
+    // A sessão no daemon de um host: o painel de arquivos de lá ainda não
+    // existe (R2), e o disco local responderia sobre outra máquina (regra 25).
+    if matches!(state.sessions.get(id)?.kind, SessionKind::Remote { .. }) {
+        return Some(Vec::new());
+    }
     let (host_id, alias, _) = ssh_target(state, id)?;
     let panel = state
         .remote_files
@@ -9901,8 +9985,10 @@ fn remote_path_suggestions(
 /// O Host de uma sessão SSH, pelo id que o front manda como texto.
 fn host_of_session(state: &AppState, session_id: &str) -> Option<String> {
     let id = SessionId::parse_str(session_id).ok()?;
+    // A sessão no daemon de um host também é do servidor: sem os nomes de
+    // lá a lista fica vazia, nunca a do disco local (regra 25).
     match state.sessions.get(id)?.kind {
-        SessionKind::Ssh { host_id } => Some(host_id),
+        SessionKind::Ssh { host_id } | SessionKind::Remote { host_id } => Some(host_id),
         _ => None,
     }
 }
@@ -12771,6 +12857,7 @@ pub fn run() {
             list_hosts,
             ssh_typed_host,
             remote_daemon_hello_list,
+            remote_session_create,
             remote_daemon_states,
             remote_daemon_check,
             remote_daemon_install,

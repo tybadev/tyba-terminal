@@ -34,6 +34,11 @@ pub struct Ensured {
     /// conta não se lê (LDAP num binário estático): o app recusa a sessão.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub account: Option<Account>,
+    /// O `$HOME` do login do `ssh` (o mesmo que o `locate` dos hooks usa
+    /// para conferir `~/.tyba/remote-server/hooks-<id>`): o `core.hooksPath`
+    /// da sessão sai dele, nunca do `home` do passwd (gate do 3b-1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_home: Option<String>,
 }
 
 /// O `passwd` da conta que roda o `ensure`.
@@ -231,6 +236,7 @@ pub fn ensure(
             pid,
             also: None,
             account: account(),
+            login_home: std::env::var("HOME").ok().filter(|h| h.starts_with('/')),
         })
     };
     // O de mesa é só um atalho: qualquer coisa estranha nele é ignorada, e
@@ -412,6 +418,7 @@ mod tests {
             pid: 4242,
             also: None,
             account: None,
+            login_home: None,
         })
         .unwrap();
         assert_eq!(
@@ -434,11 +441,12 @@ mod tests {
                 home: "/home/u".into(),
                 shell: "/bin/bash".into(),
             }),
+            login_home: Some("/home/u".into()),
         })
         .unwrap();
         assert_eq!(
             line,
-            r#"{"socket":"/tmp/s.sock","v":6,"app":"2.0.0","pid":1,"user":"u","home":"/home/u","shell":"/bin/bash"}"#
+            r#"{"socket":"/tmp/s.sock","v":6,"app":"2.0.0","pid":1,"user":"u","home":"/home/u","shell":"/bin/bash","login_home":"/home/u"}"#
         );
     }
 
