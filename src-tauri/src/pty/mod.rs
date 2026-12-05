@@ -1829,12 +1829,16 @@ impl PtyPool {
                 crate::daemon::protocol::Sweep::Never,
             )
             .map_err(|e| PtyError::Spawn(format!("daemon do host: {e}")))?;
+        // O link fica de pé até o kill abaixo: largado antes (o `spawn_inner`
+        // que falha solta o `keep` dele), o cliente já estaria fechado e o
+        // processo ficaria lá sem dono (gate do 3b-3).
+        let keep: Arc<dyn std::any::Any + Send + Sync> = Arc::from(keep);
         let (resizer, asker, namer) = (Arc::clone(client), Arc::clone(client), Arc::clone(client));
         let on_host = HostOps {
             resize: Box::new(move |cols, rows| resizer.resize_pty(session_id, cols, rows)),
             line_echo: Box::new(move || asker.line_echo(session_id)),
             label: Box::new(move |label| namer.set_label(session_id, label)),
-            keep,
+            keep: Box::new(Arc::clone(&keep)),
         };
         let spawned = self.spawn_inner(
             app,
@@ -1858,6 +1862,7 @@ impl PtyPool {
             // Nasceu lá e a aba não abriu: não fica processo sem dono.
             let _ = client.kill(session_id);
         }
+        drop(keep);
         spawned
     }
 
