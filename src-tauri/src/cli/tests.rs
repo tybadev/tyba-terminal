@@ -523,6 +523,75 @@ fn run_wait_exits_with_the_command_code() {
 }
 
 #[test]
+fn idempotency_key_travels_only_with_run_and_send_and_is_checked_locally() {
+    let run = parse_args(&args(&["run", "--idempotency-key", "k-1", "--", "make"])).unwrap();
+    assert_eq!(run.request.idempotency_key.as_deref(), Some("k-1"));
+    let send = parse_args(&args(&[
+        "send",
+        "2",
+        "--idempotency-key",
+        "k-2",
+        "--",
+        "oi",
+    ]))
+    .unwrap();
+    assert_eq!(send.request.idempotency_key.as_deref(), Some("k-2"));
+    assert!(parse_args(&args(&["run", "--", "make"]))
+        .unwrap()
+        .request
+        .idempotency_key
+        .is_none());
+    assert!(parse_args(&args(&["capture", "1", "--idempotency-key", "k"])).is_err());
+    assert!(parse_args(&args(&[
+        "run",
+        "--idempotency-key",
+        "com espaço",
+        "--",
+        "x"
+    ]))
+    .is_err());
+    assert!(parse_args(&args(&["run", "--idempotency-key"])).is_err());
+}
+
+#[test]
+fn a_repeated_run_with_the_same_key_gets_the_first_answer_over_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let cache = Arc::new(idempotency::Cache::default());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, keys) = (calls.clone(), cache.clone());
+    let handler: ControlHandler = Arc::new(move |req, _| {
+        keys.run(&req, || {
+            let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ControlResponse::ok(
+                serde_json::to_value(RunResult {
+                    pane: format!("pane-{n}"),
+                    exit_code: None,
+                    lines: None,
+                })
+                .unwrap(),
+            )
+        })
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+
+    let line = ["run", "--idempotency-key", "build-1", "--", "make"];
+    assert_eq!(run_capture(&line, &socket).1, "pane-0\n");
+    assert_eq!(
+        run_capture(&line, &socket).1,
+        "pane-0\n",
+        "não rodou de novo"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let other = run_capture(
+        &["run", "--idempotency-key", "build-1", "--", "rm"],
+        &socket,
+    );
+    assert_eq!(other.0, EXIT_USAGE, "{}", other.2);
+    assert_eq!(run_capture(&["run", "--", "make"], &socket).1, "pane-1\n");
+}
+
+#[test]
 fn the_typed_line_keeps_the_command_inside_single_quotes() {
     // `!` fora de aspas simples seria expandido pelo histórico do shell
     // interativo DEPOIS do guarda-corpo ter olhado.
@@ -655,34 +724,571 @@ impl Write for Head {
     }
 }
 
+fn gen(mgr: &LayoutManager) -> u64 {
+    mgr.versioned_state().0
+}
+
 #[test]
-fn events_over_the_socket_print_changes_and_stop_when_the_output_closes() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("ctl").join("control.sock");
-    let (before, after, _) = before_and_after();
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let seen = calls.clone();
-    let handler: ControlHandler = Arc::new(move |req, _| {
-        assert_eq!(req.op, "ls", "events só lê o ls");
-        let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // Vai e volta, para sempre haver mudança e o `Head` encher.
-        let listing = if n.is_multiple_of(2) { &before } else { &after };
-        ControlResponse::ok(serde_json::to_value(listing).unwrap())
+fn every_layout_write_raises_the_generation_read_with_the_state() {
+    let (mgr, sessions) = live_fixture();
+    let (before, state) = mgr.versioned_state();
+    assert_eq!(state.workspaces.len(), 2);
+    mgr.focus_session(sessions[0].id).unwrap();
+    assert!(gen(&mgr) > before);
+}
+
+#[test]
+fn subscribe_with_a_layout_read_before_a_newer_emit_does_not_regress() {
+    let (mgr, mut sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (a, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    // B lê o layout (L0)…
+    let (old_gen, old_layout) = mgr.versioned_state();
+    // …um pane abre e o emit_layout (L1) chega antes do lock de B.
+    let fresh = session(SessionKind::Shell, "novo");
+    sessions.push(fresh.clone());
+    mgr.open_session(fresh.id).unwrap();
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    let (frames, _) = drain(&a);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, "pane_opened");
+
+    let (_b, _, snapshot) = hub
+        .subscribe(old_gen, &old_layout, sessions.clone())
+        .unwrap();
+    let (frames, _) = drain(&a);
+    assert!(frames.is_empty(), "pane_closed falso: {frames:?}");
+    let id = fresh.id.to_string();
+    assert!(
+        snapshot
+            .listing
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.panes)
+            .any(|p| p.id == id),
+        "o snapshot perdeu o pane"
+    );
+    // E o hub segue ouvindo o pane novo.
+    let mut observed = fresh.clone();
+    observed.observed = Some(ObservedAgent {
+        agent: "codex".into(),
+        state: Some(ObservedState::Idle),
+        kind: None,
     });
-    let _server = ControlServer::bind(&socket, handler).unwrap();
+    hub.session_changed(&observed);
+    let (frames, _) = drain(&a);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].kind, "agent");
+}
+
+#[test]
+fn a_status_emitted_between_the_list_and_the_lock_is_not_lost() {
+    let (mgr, mut sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    let mut agent = session(
+        SessionKind::Agent {
+            runner: AgentRunnerKind::ClaudeCode,
+        },
+        "a",
+    );
+    sessions.push(agent.clone()); // a lista diz "rodando"
+    mgr.open_session(agent.id).unwrap();
+    agent.status = idle();
+    hub.layout_changed(gen(&mgr), &mgr.state(), || {
+        // O emit_status de "parado" chega com a lista já lida.
+        let list = sessions.clone();
+        hub.session_changed(&agent);
+        list
+    });
+    let (frames, _) = drain(&sub);
+    let last: serde_json::Value = serde_json::from_str(&frames.last().unwrap().payload).unwrap();
+    // Seja no pane_opened, seja num quadro depois: o último diz "parado".
+    assert_eq!(last["agent"]["state"], "idle", "{frames:?}");
+}
+
+#[test]
+fn a_label_only_change_still_raises_the_revision() {
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (_sub, before, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    let mut renamed = sessions[0].clone();
+    renamed.title = "outro nome".into();
+    hub.session_changed(&renamed);
+    let (_other, after, snapshot) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    assert!(after > before, "o ls mudou e a revision ficou");
+    assert_eq!(snapshot.listing.workspaces[0].panes[0].label, "outro nome");
+}
+
+#[test]
+fn an_abandoned_run_is_replayed_with_its_pane_and_never_runs_again() {
+    let cache = idempotency::Cache::default();
+    let request = ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "run".into(),
+        command: Some("make".into()),
+        wait: true,
+        idempotency_key: Some("k".into()),
+        ..Default::default()
+    };
+    let runs = std::cell::Cell::new(0);
+    let first = cache.run(&request, || {
+        runs.set(runs.get() + 1);
+        abandoned_run("pane-7")
+    });
+    let again = cache.run(&request, || {
+        runs.set(runs.get() + 1);
+        ControlResponse::ok(serde_json::json!({}))
+    });
+    assert_eq!(runs.get(), 1, "não roda de novo");
+    assert_eq!(again, first);
+    assert!(again.error.as_deref().unwrap().contains("pane-7"));
+    assert_eq!(again.result.unwrap()["pane"], "pane-7");
+}
+
+#[test]
+fn send_confirmation_waits_for_the_agent_not_for_the_client() {
+    let start = std::time::Instant::now();
+    let step = std::time::Duration::from_millis(5);
+    // O agente começa depois de alguns giros: entregue, mesmo que o cliente
+    // já tenha ido embora (a função nem sabe do cliente).
+    let delivered = confirm_delivery(
+        || start.elapsed() >= std::time::Duration::from_millis(30),
+        start + std::time::Duration::from_secs(5),
+        step,
+    );
+    assert!(delivered);
+    let never = confirm_delivery(|| false, std::time::Instant::now(), step);
+    assert!(!never, "no prazo, sem turno, não entregue");
+}
+
+/// O layout vivo do fixture (dá para abrir pane depois) e as sessões.
+fn live_fixture() -> (LayoutManager, Vec<Session>) {
+    let (_, sessions) = fixture();
+    let mgr = LayoutManager::new(Arc::new(Store::open_in_memory().unwrap()));
+    mgr.create_workspace("api", None, sessions[0].id).unwrap();
+    let pane = mgr.state().workspaces[0].tabs[0].active_pane.unwrap();
+    mgr.split_pane(pane, SplitKind::V, sessions[1].id).unwrap();
+    mgr.create_workspace("web", None, sessions[2].id).unwrap();
+    (mgr, sessions)
+}
+
+fn with_status(session: &Session, status: SessionStatus) -> Session {
+    let mut s = session.clone();
+    s.status = status;
+    s
+}
+
+fn idle() -> SessionStatus {
+    SessionStatus::Idle { summary: None }
+}
+
+fn drain(sub: &events::Subscriber) -> (Vec<events::Pending>, bool) {
+    sub.next_batch(std::time::Duration::from_millis(1))
+}
+
+#[test]
+fn hub_snapshot_is_the_ls_and_a_change_that_comes_and_goes_shows_twice() {
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (sub, revision, snapshot) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    assert_eq!(snapshot.through_seq, 0);
+    assert_eq!(snapshot.listing, build_listing(&mgr.state(), &sessions));
+    assert_eq!(revision, 1, "o primeiro estado já é uma revisão");
+
+    // Esperando → parado → esperando, sem ninguém ler no meio: o polling
+    // antigo não via nada; aqui são dois eventos, cada um na sua revisão.
+    let claude = &sessions[1];
+    hub.session_changed(&with_status(claude, idle()));
+    hub.session_changed(claude);
+    let (frames, overflow) = drain(&sub);
+    assert!(!overflow);
+    let states: Vec<(&str, u64, serde_json::Value)> = frames
+        .iter()
+        .map(|f| {
+            let payload: serde_json::Value = serde_json::from_str(&f.payload).unwrap();
+            (f.kind, f.revision, payload["agent"]["state"].clone())
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            ("agent", 2, serde_json::json!("idle")),
+            ("agent", 3, serde_json::json!("awaiting_input")),
+        ]
+    );
+    hub.unsubscribe(&sub);
+    assert_eq!(hub.subscriber_count(), 0);
+}
+
+#[test]
+fn hub_layout_change_opens_and_closes_panes_with_redacted_label() {
+    let (mgr, mut sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+
+    let secret = session(
+        SessionKind::Shell,
+        "export TOKEN=sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKEFAKE",
+    );
+    // Nasce (emit_status) antes de ter pane: o hub ignora e pega pelo layout.
+    hub.session_changed(&secret);
+    sessions.push(secret.clone());
+    mgr.open_session(secret.id).unwrap();
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    let (frames, _) = drain(&sub);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].kind, "pane_opened");
+    assert!(frames[0].payload.contains(&secret.id.to_string()));
+    assert!(
+        !frames[0].payload.contains("FAKEFAKE"),
+        "rótulo sem redação: {}",
+        frames[0].payload
+    );
+
+    let pane = mgr.pane_of_session(secret.id).unwrap();
+    mgr.close_pane(pane).unwrap();
+    hub.layout_changed(gen(&mgr), &mgr.state(), Vec::new);
+    let (frames, _) = drain(&sub);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].kind, "pane_closed");
+}
+
+/// `swap` e `move` passam pelo `write()` do layout: a geração sobe, a
+/// revisão do hub também, e o pane segue o mesmo (nem fecha nem abre). Um
+/// layout lido antes deles, que chega atrasado, não desfaz a mudança.
+#[test]
+fn hub_swap_and_move_raise_generation_and_revision_without_closing_panes() {
+    use crate::layout::arrange::Direction;
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (sub, first, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    let pane_of = |i: usize| mgr.pane_of_session(sessions[i].id).unwrap();
+    let ids = |listing: &Listing| -> Vec<Vec<String>> {
+        listing
+            .workspaces
+            .iter()
+            .map(|w| w.panes.iter().map(|p| p.id.clone()).collect())
+            .collect()
+    };
+    let (stale_gen, stale) = mgr.versioned_state();
+
+    mgr.swap_panes(pane_of(0), pane_of(1)).unwrap();
+    assert!(gen(&mgr) > stale_gen, "swap sem subir a geração");
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    let (_s, after_swap, snapshot) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    assert!(after_swap > first, "swap sem subir a revisão");
+    let id = |i: usize| sessions[i].id.to_string();
+    assert_eq!(
+        ids(&snapshot.listing),
+        vec![vec![id(1), id(0)], vec![id(2)]]
+    );
+
+    let before_move = gen(&mgr);
+    mgr.move_pane(pane_of(0), pane_of(2), Direction::Right, None)
+        .unwrap();
+    assert!(gen(&mgr) > before_move, "move sem subir a geração");
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    let (frames, overflow) = drain(&sub);
+    assert!(!overflow);
+    assert!(
+        frames.is_empty(),
+        "swap/move não abrem nem fecham pane: {frames:?}"
+    );
+
+    // O layout de antes do swap chega atrasado: o hub não regride.
+    hub.layout_changed(stale_gen, &stale, || sessions.clone());
+    let (_m, after_move, snapshot) = hub.subscribe(stale_gen, &stale, sessions.clone()).unwrap();
+    assert!(after_move > after_swap, "move sem subir a revisão");
+    assert_eq!(
+        ids(&snapshot.listing),
+        vec![vec![id(1)], vec![id(2), id(0)]]
+    );
+    assert!(drain(&sub).0.is_empty());
+}
+
+#[test]
+fn hub_layout_never_overwrites_a_newer_session_with_the_list_read_before() {
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    hub.session_changed(&with_status(&sessions[1], idle()));
+    let _ = drain(&sub);
+    // A lista velha (claude esperando) chega depois do emit mais novo.
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    let (frames, _) = drain(&sub);
+    assert!(frames.is_empty(), "voltou ao estado velho: {frames:?}");
+}
+
+#[test]
+fn hub_backlog_overflow_drops_the_queue_and_flags_it() {
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::with_backlog(200);
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    for i in 0..10 {
+        let status = if i % 2 == 0 {
+            idle()
+        } else {
+            SessionStatus::Running
+        };
+        hub.session_changed(&with_status(&sessions[1], status));
+    }
+    let (frames, overflow) = drain(&sub);
+    assert!(overflow, "a fila tinha de estourar");
+    assert!(frames.is_empty(), "nada da fila estourada sai");
+    // Estourada, fica estourada até a conexão fechar.
+    hub.session_changed(&sessions[1]);
+    assert!(drain(&sub).1);
+}
+
+#[test]
+fn hub_caps_how_many_streams_are_open() {
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let subs: Vec<_> = (0..events::MAX_SUBSCRIBERS)
+        .map(|_| {
+            hub.subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+                .unwrap()
+                .0
+        })
+        .collect();
+    assert!(hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .is_err());
+    hub.unsubscribe(&subs[0]);
+    assert!(hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .is_ok());
+}
+
+#[test]
+fn json_line_keeps_the_old_fields_and_adds_seq_and_revision() {
+    let event = events::Event::PaneClosed { pane: "p1".into() };
+    let line: serde_json::Value =
+        serde_json::from_str(&events::line_of(&event, true, Some(4), 9)).unwrap();
+    assert_eq!(
+        line,
+        serde_json::json!({"event": "pane_closed", "pane": "p1", "seq": 4, "revision": 9})
+    );
+    assert_eq!(
+        events::line_of(&event, false, Some(4), 9),
+        events::render(&event)
+    );
+}
+
+type Shared = Arc<std::sync::Mutex<(LayoutState, Vec<Session>)>>;
+
+fn serve_events(dir: &Path, hub: Arc<events::Hub>, shared: Shared) -> (ControlServer, PathBuf) {
+    let socket = dir.join("ctl").join("control.sock");
+    let handler: ControlHandler =
+        Arc::new(|_, _| ControlResponse::error(EXIT_FAILURE, "só events"));
+    let feed = super::server::EventsFeed {
+        hub,
+        state: Arc::new(move || {
+            let (layout, sessions) = shared.lock().unwrap().clone();
+            (0, layout, sessions)
+        }),
+    };
+    (
+        ControlServer::bind_with_events(&socket, handler, Some(feed)).unwrap(),
+        socket,
+    )
+}
+
+fn wait_for(cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "esperou demais");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn events_stream_has_gapless_seq_and_a_snapshot_that_says_where_it_stops() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mgr, mut sessions) = live_fixture();
+    let hub = Arc::new(events::Hub::default());
+    let shared: Shared = Arc::new(std::sync::Mutex::new((mgr.state(), sessions.clone())));
+    let (_server, socket) = serve_events(dir.path(), hub.clone(), shared);
+
+    let stream = UnixStream::connect(&socket).unwrap();
+    (&stream)
+        .write_all(b"{\"v\":1,\"op\":\"events\"}\n")
+        .unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut lines = BufReader::new(&stream).lines();
+    let mut next =
+        || -> serde_json::Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    let snapshot = next();
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(snapshot["seq"], 0);
+    assert_eq!(snapshot["payload"]["through_seq"], 0);
+    let base = snapshot["revision"].as_u64().unwrap();
+    let api_panes = snapshot["payload"]["listing"]["workspaces"][0]["panes"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(api_panes, 2);
+
+    hub.session_changed(&with_status(&sessions[1], idle()));
+    let secret = session(
+        SessionKind::Shell,
+        "curl -H 'Authorization: Bearer sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKE'",
+    );
+    sessions.push(secret.clone());
+    mgr.open_session(secret.id).unwrap();
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    hub.session_changed(&sessions[1]);
+
+    let frames = [next(), next(), next()];
+    let seqs: Vec<u64> = frames.iter().map(|f| f["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, [1, 2, 3], "seq sem buraco");
+    let revisions: Vec<u64> = frames
+        .iter()
+        .map(|f| f["revision"].as_u64().unwrap())
+        .collect();
+    assert_eq!(revisions, [base + 1, base + 2, base + 3]);
+    assert_eq!(frames[0]["type"], "agent");
+    assert_eq!(frames[0]["payload"]["agent"]["state"], "idle");
+    assert_eq!(frames[1]["type"], "pane_opened");
+    assert!(
+        !frames[1].to_string().contains("FAKEFAKE"),
+        "rótulo sem redação: {}",
+        frames[1]
+    );
+    assert_eq!(frames[2]["payload"]["agent"]["state"], "awaiting_input");
+}
+
+#[test]
+fn events_stream_with_another_protocol_version_is_refused_without_subscribing() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mgr, sessions) = live_fixture();
+    let shared: Shared = Arc::new(std::sync::Mutex::new((mgr.state(), sessions)));
+    let hub = Arc::new(events::Hub::default());
+    let (_server, socket) = serve_events(dir.path(), hub.clone(), shared);
+    let stream = UnixStream::connect(&socket).unwrap();
+    (&stream)
+        .write_all(b"{\"v\":99,\"op\":\"events\"}\n")
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).unwrap();
+    assert!(line.contains("\"ok\":false"), "{line}");
+    assert_eq!(hub.subscriber_count(), 0);
+}
+
+#[test]
+fn events_client_prints_pushed_changes_and_stops_when_the_output_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mgr, sessions) = live_fixture();
+    let hub = Arc::new(events::Hub::default());
+    let shared: Shared = Arc::new(std::sync::Mutex::new((mgr.state(), sessions.clone())));
+    let (_server, socket) = serve_events(dir.path(), hub.clone(), shared);
 
     let text = Arc::new(std::sync::Mutex::new(String::new()));
-    let mut out = Head {
-        text: text.clone(),
-        limit: 2,
-    };
-    let mut err = Vec::new();
-    let code = run(&args(&["events"]), &socket, &mut out, &mut err);
-    assert_eq!(code, EXIT_OK, "{}", String::from_utf8_lossy(&err));
-    assert!(String::from_utf8_lossy(&err).starts_with("observando o TYBA"));
+    let printed = text.clone();
+    let client = std::thread::spawn(move || {
+        let mut out = Head {
+            text: printed,
+            limit: 2,
+        };
+        let mut err = Vec::new();
+        let code = run(&args(&["events"]), &socket, &mut out, &mut err);
+        (code, String::from_utf8(err).unwrap())
+    });
+    wait_for(|| hub.subscriber_count() == 1);
+    // Vai e volta até a saída fechar (o `Head` aceita duas linhas).
+    let mut i = 0;
+    while !client.is_finished() {
+        let status = if i % 2 == 0 {
+            SessionStatus::Running
+        } else {
+            sessions[1].status.clone()
+        };
+        hub.session_changed(&with_status(&sessions[1], status));
+        i += 1;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(i < 250, "o cliente não saiu");
+    }
+    let (code, err) = client.join().unwrap();
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(err.starts_with("observando o TYBA"), "{err}");
     let text = text.lock().unwrap();
-    assert!(text.starts_with("fechou "), "{text}");
-    assert!(text.contains("claude · rodando"), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].contains("claude · rodando"), "{text}");
+    assert!(lines[1].contains("claude · esperando você"), "{text}");
+}
+
+#[test]
+fn events_client_rereads_when_its_queue_overflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mgr, sessions) = live_fixture();
+    // Qualquer evento estoura a fila: toda mudança vira "feche e releia".
+    let hub = Arc::new(events::Hub::with_backlog(1));
+    let shared: Shared = Arc::new(std::sync::Mutex::new((mgr.state(), sessions.clone())));
+    let (_server, socket) = serve_events(dir.path(), hub.clone(), shared.clone());
+
+    let text = Arc::new(std::sync::Mutex::new(String::new()));
+    let printed = text.clone();
+    let client = std::thread::spawn(move || {
+        let mut out = Head {
+            text: printed,
+            limit: 1,
+        };
+        let mut err = Vec::new();
+        let code = run(&args(&["events", "--json"]), &socket, &mut out, &mut err);
+        (code, String::from_utf8(err).unwrap())
+    });
+    wait_for(|| hub.subscriber_count() == 1);
+    let mut i = 0;
+    while !client.is_finished() {
+        let status = if i % 2 == 0 {
+            SessionStatus::Running
+        } else {
+            sessions[1].status.clone()
+        };
+        let changed = with_status(&sessions[1], status);
+        shared.lock().unwrap().1[1] = changed.clone();
+        hub.session_changed(&changed);
+        i += 1;
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(i < 200, "o cliente não saiu");
+    }
+    let (code, err) = client.join().unwrap();
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(err.contains("relendo o estado"), "{err}");
+    let text = text.lock().unwrap();
+    let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(first["event"], "agent");
+    assert!(first.get("seq").is_none(), "linha de releitura não tem seq");
+    assert!(first["revision"].as_u64().is_some());
 }
 
 #[test]
@@ -952,6 +1558,74 @@ fn layout_args_take_one_pane_and_resize_a_percent() {
 }
 
 #[test]
+fn zoom_swap_move_and_directional_focus_args() {
+    let zoom = parse_args(&args(&["zoom", "api"])).unwrap();
+    assert_eq!(
+        (zoom.request.op.as_str(), zoom.request.target.as_deref()),
+        ("zoom", Some("api"))
+    );
+
+    let swap = parse_args(&args(&["swap", "1", "3", "--json"])).unwrap();
+    assert_eq!(swap.request.target.as_deref(), Some("1"));
+    assert_eq!(swap.request.other.as_deref(), Some("3"));
+    assert!(swap.json);
+
+    let moved = parse_args(&args(&["move", "1", "right", "api", "30%"])).unwrap();
+    assert_eq!(moved.request.target.as_deref(), Some("1"));
+    assert_eq!(moved.request.direction.as_deref(), Some("right"));
+    assert_eq!(moved.request.other.as_deref(), Some("api"));
+    assert_eq!(moved.request.percent, Some(30));
+    let plain = parse_args(&args(&["move", "1", "up", "2"])).unwrap();
+    assert_eq!(plain.request.percent, None);
+
+    for dir in ["left", "right", "up", "down", "back"] {
+        let focus = parse_args(&args(&["focus", &format!("--{dir}")])).unwrap();
+        assert_eq!(focus.request.direction.as_deref(), Some(dir));
+        assert_eq!(focus.request.target, None);
+    }
+    // Sem direção, `focus` segue pedindo um pane.
+    assert_eq!(
+        parse_args(&args(&["focus", "api"]))
+            .unwrap()
+            .request
+            .direction,
+        None
+    );
+
+    for bad in [
+        &["zoom"][..],
+        &["zoom", "1", "2"],
+        &["swap", "1"],
+        &["swap", "1", "2", "3"],
+        &["move", "1", "right"],
+        &["move", "1", "sideways", "2"],
+        &["move", "1", "left", "2", "95"],
+        &["move", "1", "left", "2", "30", "x"],
+        &["focus", "--left", "api"],
+        &["focus", "--left", "--back"],
+        &["zoom", "--left"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn layout_result_json_only_carries_zoomed_for_zoom() {
+    let plain = serde_json::to_value(LayoutResult {
+        pane: "p".into(),
+        zoomed: None,
+    })
+    .unwrap();
+    assert_eq!(plain, serde_json::json!({"pane": "p"}));
+    let zoom = serde_json::to_value(LayoutResult {
+        pane: "p".into(),
+        zoomed: Some(true),
+    })
+    .unwrap();
+    assert_eq!(zoom, serde_json::json!({"pane": "p", "zoomed": true}));
+}
+
+#[test]
 fn close_refuses_an_agent_that_is_working_or_waiting_like_the_app_asks() {
     let agent = |status| Session {
         status,
@@ -1048,4 +1722,12 @@ fn skill_install_writes_each_present_agent_and_updates_only_its_own_file() {
     // Nenhum agente: falha.
     let empty = dir.path().join("vazio");
     assert_eq!(install(&[("claude", empty)]).0, EXIT_FAILURE);
+}
+
+#[test]
+fn zoom_help_says_the_screen_does_not_draw_it_yet() {
+    // A tela ainda não desenha o zoom: a ajuda e a skill não podem prometer.
+    assert!(USAGE.contains("tela ainda não desenha o zoom"), "{USAGE}");
+    assert!(SKILL.contains("tela ainda não desenha o zoom"));
+    assert!(!USAGE.contains("maximiza o pane na aba"));
 }

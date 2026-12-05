@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::session::store::Store;
 use crate::session::SessionId;
 
+pub mod arrange;
 pub mod history;
 pub mod screens;
 
@@ -18,6 +19,9 @@ const KEY_ACTIVE_WORKSPACE: &str = "layout.active_workspace";
 /// JSON `{ <workspace id>: FilesScreen }` — a tela de Arquivos de cada
 /// workspace, que não cabe nas linhas de layout.
 const KEY_FILE_SCREENS: &str = "layout.file_screens";
+/// JSON `{ <tab id>: <pane id> }` — o pane maximizado de cada aba
+/// (`Tab::zoomed`), que não cabe nas linhas de layout.
+const KEY_ZOOMED_PANES: &str = "layout.zoomed_panes";
 const MIN_RATIO: f64 = 0.1;
 const MAX_RATIO: f64 = 0.9;
 
@@ -37,6 +41,12 @@ pub enum LayoutError {
     PaneNotFound(PaneId),
     #[error("pane não é um split: {0}")]
     NotASplit(PaneId),
+    #[error("o pane não pode ir para junto dele mesmo: {0}")]
+    SamePane(PaneId),
+    #[error("a aba ativa não é de terminal")]
+    NotATerminalTab,
+    #[error("é o último pane do workspace; mover fecharia o workspace: {0}")]
+    LastPaneOfWorkspace(PaneId),
     #[error("processo já aberto em um pane: {0}")]
     SessionAlreadyBound(SessionId),
     #[error("sessão sem pane no workspace ativo: {0}")]
@@ -619,6 +629,10 @@ pub struct Tab {
     pub view: Option<String>,
     pub active_pane: Option<PaneId>,
     pub root: Option<PaneNode>,
+    /// O pane maximizado na aba (`tyba zoom`): ocupa a aba inteira, sem
+    /// mexer nos ratios guardados. Sempre o `active_pane`; sair dele (foco
+    /// em outro pane, split, fechar) desfaz o zoom (`arrange::normalize_zoom`).
+    pub zoomed: Option<PaneId>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -634,6 +648,7 @@ impl Tab {
             view: None,
             active_pane: Some(leaf.id()),
             root: Some(leaf),
+            zoomed: None,
             created_at: Utc::now(),
         }
     }
@@ -645,6 +660,7 @@ impl Tab {
             view: Some(view.to_string()),
             active_pane: None,
             root: None,
+            zoomed: None,
             created_at: Utc::now(),
         }
     }
@@ -802,6 +818,17 @@ pub struct LayoutRows {
 struct Inner {
     workspaces: Vec<Workspace>,
     active: Option<WorkspaceId>,
+    /// Panes focados antes do atual, do mais antigo ao mais recente: o
+    /// "voltar o foco" ([`LayoutManager::focus_back`]). Memória de uso, não
+    /// persiste, como o histórico de abas.
+    focus_history: Vec<PaneId>,
+    /// O pane com foco na última gravação: a régua para ver, a cada
+    /// mutação, se o foco mudou (e registrar no histórico), venha a mudança
+    /// de onde vier (split, fechar, trocar de aba, swap…).
+    last_focused: Option<PaneId>,
+    /// As folhas de cada aba com zoom no momento do zoom: se o conjunto muda
+    /// (pane entrou ou saiu), o zoom cai.
+    zoom_leaves: std::collections::HashMap<TabId, Vec<PaneId>>,
 }
 
 /// O painel de diff mostra staged/unstaged do repo da SESSÃO — aberto com o
@@ -819,9 +846,38 @@ fn drop_stale_diff_views(inner: &mut Inner) {
     }
 }
 
+/// O lock do layout com um contador de gerações: toda escrita sobe a
+/// geração DENTRO do lock, então quem lê `(geração, estado)` sob o lock de
+/// leitura recebe um par coerente — geração maior é estado mais novo. É o que
+/// deixa o `tyba events` descartar um layout lido antes de outro mais novo.
+struct Versioned {
+    lock: RwLock<Inner>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl Versioned {
+    fn new(inner: Inner) -> Self {
+        Self {
+            lock: RwLock::new(inner),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, Inner> {
+        self.lock.read()
+    }
+
+    fn write(&self) -> parking_lot::RwLockWriteGuard<'_, Inner> {
+        let guard = self.lock.write();
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        guard
+    }
+}
+
 pub struct LayoutManager {
     store: Arc<Store>,
-    inner: RwLock<Inner>,
+    inner: Versioned,
 }
 
 pub type SharedLayout = Arc<LayoutManager>;
@@ -830,9 +886,12 @@ impl LayoutManager {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             store,
-            inner: RwLock::new(Inner {
+            inner: Versioned::new(Inner {
                 workspaces: Vec::new(),
                 active: None,
+                focus_history: Vec::new(),
+                last_focused: None,
+                zoom_leaves: std::collections::HashMap::new(),
             }),
         }
     }
@@ -917,19 +976,37 @@ impl LayoutManager {
             }
         }
 
+        let saved_zoom = self.store.get_setting(KEY_ZOOMED_PANES).ok().flatten();
+        arrange::restore_zoom(&mut workspaces, saved_zoom.as_deref());
+
         let mut inner = self.inner.write();
         inner.workspaces = workspaces;
         inner.active = active;
+        inner.focus_history.clear();
+        inner.last_focused = None;
+        arrange::remember_zoom_leaves(&mut inner);
         drop(inner);
         let _ = self.persist();
     }
 
     pub fn state(&self) -> LayoutState {
+        self.versioned_state().1
+    }
+
+    /// O estado e a geração dele ([`Versioned`]), lidos juntos.
+    pub fn versioned_state(&self) -> (u64, LayoutState) {
         let inner = self.inner.read();
-        LayoutState {
-            workspaces: inner.workspaces.clone(),
-            active_workspace: inner.active,
-        }
+        let generation = self
+            .inner
+            .generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        (
+            generation,
+            LayoutState {
+                workspaces: inner.workspaces.clone(),
+                active_workspace: inner.active,
+            },
+        )
     }
 
     pub fn create_workspace(
@@ -1803,6 +1880,13 @@ impl LayoutManager {
     }
 
     fn persist(&self) -> Result<(), LayoutError> {
+        // Toda mutação passa aqui: zoom que perdeu o sentido (foco saiu do
+        // pane, pane fechou, aba sem split) cai antes de gravar e de emitir.
+        {
+            let mut inner = self.inner.write();
+            arrange::normalize_zoom(&mut inner);
+            arrange::track_focus(&mut inner);
+        }
         let state = self.state();
         let rows = workspaces_to_rows(&state.workspaces);
         self.store.save_layout(&rows)?;
@@ -1827,6 +1911,8 @@ impl LayoutManager {
             serde_json::to_string(&saved).unwrap_or_default()
         };
         self.store.set_setting(KEY_FILE_SCREENS, &json)?;
+        let zoomed = arrange::zoomed_panes_json(&self.inner.read());
+        self.store.set_setting(KEY_ZOOMED_PANES, &zoomed)?;
         Ok(())
     }
 }
@@ -2158,6 +2244,7 @@ fn build_tab(row: &TabRow, panes: &[PaneRow], valid: &HashSet<SessionId>) -> Opt
             view: Some(view.clone()),
             active_pane: None,
             root: None,
+            zoomed: None,
             created_at,
         });
     }
@@ -2177,6 +2264,7 @@ fn build_tab(row: &TabRow, panes: &[PaneRow], valid: &HashSet<SessionId>) -> Opt
         view: None,
         active_pane: Some(active_pane),
         root: Some(root),
+        zoomed: None,
         created_at,
     })
 }

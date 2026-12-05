@@ -270,6 +270,9 @@ type SharedScreen = Arc<Mutex<ScreenState>>;
 /// terminal.
 struct Inherited {
     size: (u16, u16),
+    /// O `size` é o do pane. `false` só na aba de host do boot antes do
+    /// primeiro resize do pane: a volta fica com o tamanho de lá.
+    sized: bool,
     attachers: HashMap<String, usize>,
 }
 
@@ -328,6 +331,10 @@ struct OnHost {
     sent_size: Mutex<Option<(u16, u16)>>,
     /// A aba fechou: o que ainda está na fila antes do kill não vai mais.
     closing: Arc<std::sync::atomic::AtomicBool>,
+    /// Desconecta quando a thread da fila acaba, depois de largar o link
+    /// (o `keep`): o ⌘Q espera por ele (R2 bloco 6, [`PtyPool::detach_daemon`]).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    finished: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl OnHost {
@@ -335,9 +342,10 @@ impl OnHost {
         session_id: PtyId,
         ops: HostOps,
         writer: SharedWriter,
-        mut killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+        killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     ) -> Result<Self, PtyError> {
         let (queue, ops_rx) = std::sync::mpsc::channel::<HostOp>();
+        let (finished_tx, finished) = std::sync::mpsc::channel::<()>();
         let echo = Arc::new(Mutex::new(None));
         let echo_asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -349,9 +357,13 @@ impl OnHost {
         std::thread::Builder::new()
             .name(format!("host-ops-{session_id}"))
             .spawn(move || {
+                // Declarado antes de tudo: sai por último, depois do link.
+                let _finished = finished_tx;
                 // `ops` inteiro (com o `keep`, que nenhum braço usa) vive até
                 // a fila acabar: o kill da aba fechada ainda sai pelo link.
                 let ops = ops;
+                let mut killer = killer;
+                let writer = writer;
                 // O tamanho que lá ainda não aceitou.
                 let mut owed: Option<(u16, u16)> = None;
                 for op in ops_rx {
@@ -393,6 +405,7 @@ impl OnHost {
             echo_asked,
             sent_size: Mutex::new(None),
             closing,
+            finished: Mutex::new(Some(finished)),
         })
     }
 
@@ -717,7 +730,7 @@ fn detach_handles(remote: &[PtyHandle], wait: Duration) {
         }
         let master: &dyn MasterPty = &*handle.master;
         if let Some(master) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() {
-            if let Err(e) = master.detach(None) {
+            if let Err(e) = master.detach(None, Instant::now() + wait) {
                 eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
             }
         }
@@ -754,7 +767,7 @@ fn detach_handles(remote: &[PtyHandle], wait: Duration) {
                 }
                 start.saturating_add(progress.bytes)
             });
-        if let Err(e) = master.detach(processed) {
+        if let Err(e) = master.detach(processed, late) {
             eprintln!("tyba: detach no daemon falhou ({e}); o PTY segue vivo lá");
         }
     }
@@ -1124,6 +1137,18 @@ impl<F: FnMut(&[u8]) + Send> Tap for F {
     }
 }
 
+/// O que o `on_exit` de uma sessão de host quer dizer ([`PtyPool::host_exit`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostExit {
+    /// A conexão caiu sem `Exit`: o processo segue no daemon de lá.
+    Dropped(crate::daemon::client::DaemonId),
+    /// O ⌘Q desligou o app: o processo segue lá e o boot religa.
+    Quit,
+    /// O processo saiu lá.
+    Exited,
+}
+
 /// Por que o fluxo do tap acabou.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TapEnd {
@@ -1133,6 +1158,16 @@ pub enum TapEnd {
     /// a linha aberta (ver [`Tap::prime`]).
     Detach,
 }
+
+/// O token do pane (`SessionManager::prepare_env`), que o daemon guarda
+/// como `meta`.
+const PANE_TOKEN_ENV: &str = "TYBA_PANE_TOKEN";
+
+/// Quanto o ⌘Q espera, depois do `Detach`, as filas das abas de host
+/// acabarem (o `Kill` da aba já encerrada, o link largado). Passou: o app
+/// sai mesmo assim, e o que ficou para trás lá é o mesmo da queda do `ssh`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub const HOST_QUIT_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub struct PtyPool {
@@ -1157,6 +1192,11 @@ pub struct PtyPool {
     /// Sai na volta ou no kill da aba.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     dropped_screens: Mutex<HashMap<PtyId, Inherited>>,
+    /// O ⌘Q começou ([`PtyPool::detach_daemon`]): a saída de uma sessão de
+    /// host que chegar daqui em diante é o desligar do app, não o fim do
+    /// processo lá (R2 bloco 6, ver [`PtyPool::host_exit`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    quitting: std::sync::atomic::AtomicBool,
 }
 
 /// O histórico do `vt100` (scrollback e tela), linha lógica por linha
@@ -1982,6 +2022,7 @@ impl PtyPool {
             .dropped_screens
             .lock()
             .get(&session_id)
+            .filter(|i| i.sized)
             .map(|i| i.size)
             .filter(|&(cols, rows)| (cols, rows) != (info.cols, info.rows));
         if let Some((cols, rows)) = resized {
@@ -2032,8 +2073,17 @@ impl PtyPool {
     ///
     /// As do Orbit (agente, Terminal, Processo) também: o run delas fica
     /// aberto e o boot as religa ao nó (D5, [`crate::orbit::run::Runs::restore`]).
+    ///
+    /// Sessão de host (R2 bloco 6): a escrita do `Detach` tem o mesmo prazo
+    /// (um `ssh` parado não segura o ⌘Q); a já encerrada sai da tabela de lá
+    /// com o `Kill` que, como o de sempre, vai pela fila da aba; e o ⌘Q
+    /// espera, até [`HOST_QUIT_WAIT`], cada fila acabar e largar o link
+    /// (o `Kill` dos `late_kill`, o `-O cancel` do forward), em vez de deixar
+    /// isso disputando com o fim do processo.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn detach_daemon(&self, wait: Duration) {
+        self.quitting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let remote: Vec<(PtyId, PtyHandle)> = {
             let mut ptys = self.ptys.lock();
             let ids: Vec<PtyId> = ptys
@@ -2051,13 +2101,17 @@ impl PtyPool {
         // do filho do daemon só lê o `Exit` que chegou, não colhe nada. A do
         // Orbit segue como antes: o boot a religa (#485).
         let ephemeral = self.ephemeral.lock().clone();
+        let mut hosts = Vec::new();
         let remote: Vec<PtyHandle> = remote
             .into_iter()
             .filter_map(|(id, mut handle)| {
                 let grid = !ephemeral.contains(&id);
                 if grid && matches!(handle.child.try_wait(), Ok(Some(_))) {
                     match &handle.on_host {
-                        Some(host) => host.kill(),
+                        Some(host) => {
+                            host.kill();
+                            hosts.extend(host.finished.lock().take());
+                        }
                         None => {
                             let _ = handle.child.kill();
                         }
@@ -2068,6 +2122,25 @@ impl PtyPool {
             })
             .collect();
         detach_handles(&remote, wait);
+        // As filas das abas de host acabam quando o handle sai: cada uma larga
+        // o link dela, e a última de um host fecha a conexão de controle.
+        hosts.extend(
+            remote
+                .iter()
+                .filter_map(|h| h.on_host.as_ref())
+                .filter_map(|host| host.finished.lock().take()),
+        );
+        drop(remote);
+        let end = Instant::now() + HOST_QUIT_WAIT;
+        for finished in hosts {
+            let _ = finished.recv_timeout(end.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    /// O ⌘Q começou ([`Self::detach_daemon`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn quitting(&self) -> bool {
+        self.quitting.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Instalada uma vez, no `setup`. Sem ela nenhuma sessão observa tela — que
@@ -2277,6 +2350,7 @@ impl PtyPool {
         let screen = previous.screen.lock();
         Some(Inherited {
             size: previous.size,
+            sized: true,
             attachers: screen.attachers.clone(),
         })
     }
@@ -2298,7 +2372,10 @@ impl PtyPool {
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<(), PtyError> {
         let inherited = self.inherited_screen(session_id, kind);
-        let (cols, rows) = inherited.as_ref().map_or((cols, rows), |i| i.size);
+        let (cols, rows) = inherited
+            .as_ref()
+            .filter(|i| i.sized)
+            .map_or((cols, rows), |i| i.size);
         // O palpite de tela nasce com o PTY e morre com ele. Sessão de agente
         // do TYBA não recebe nenhum: onde há hook, a tela não opina.
         let pipe = self.screen_pipe(session_id, kind);
@@ -2315,9 +2392,15 @@ impl PtyPool {
         let label = self.labels.lock().remove(&session_id);
         let sweep_on_exit = self.sweep_on_exit.lock().remove(&session_id);
         if let Some(env) = env {
+            // O token do pane fica: é ele que vai como `meta` ao daemon, e o
+            // PTY da grade sem `meta` o boot não mata como órfão (bloco 6).
+            let token = cmd.get_env(PANE_TOKEN_ENV).map(|t| t.to_os_string());
             cmd.env_clear();
             for (k, v) in env {
                 cmd.env(k, v);
+            }
+            if let Some(token) = token {
+                cmd.env(PANE_TOKEN_ENV, token);
             }
         }
 
@@ -2993,6 +3076,7 @@ impl PtyPool {
         if !ptys.contains_key(&id) {
             if let Some(dropped) = self.dropped_screens.lock().get_mut(&id) {
                 dropped.size = (cols, rows);
+                dropped.sized = true;
                 return Ok(());
             }
         }
@@ -3078,6 +3162,12 @@ impl PtyPool {
         window: &str,
         id: PtyId,
     ) -> Result<PtyGrid, PtyError> {
+        // Aba de host desligada (a queda, o boot): a janela entra nas que a
+        // volta herda. Sem isso o pane montado antes da volta ficava mudo.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(grid) = self.attach_awaiting(window, id) {
+            return Ok(grid);
+        }
         let screen = self.screen_of(id).ok_or(PtyError::NotFound(id))?;
         let event = format!("pty://output/{id}");
         let mut state = screen.lock();
@@ -3096,9 +3186,33 @@ impl PtyPool {
 
     pub fn detach(&self, window: &str, id: PtyId) {
         let Some(screen) = self.screen_of(id) else {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(waiting) = self.dropped_screens.lock().get_mut(&id) {
+                if let Some(count) = waiting.attachers.get_mut(window) {
+                    *count -= 1;
+                    if *count == 0 {
+                        waiting.attachers.remove(window);
+                    }
+                }
+            }
             return;
         };
         screen.lock().detach(window);
+    }
+
+    /// A janela anexa à aba de host que espera a volta. `None`: a aba está no
+    /// pool (ou nem é de host).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn attach_awaiting(&self, window: &str, id: PtyId) -> Option<PtyGrid> {
+        let ptys = self.ptys.lock();
+        if ptys.contains_key(&id) {
+            return None;
+        }
+        let mut waiting = self.dropped_screens.lock();
+        let entry = waiting.get_mut(&id)?;
+        *entry.attachers.entry(window.to_string()).or_insert(0) += 1;
+        let (cols, rows) = entry.size;
+        Some(PtyGrid { cols, rows })
     }
 
     pub fn drop_window_attachers(&self, window: &str) {
@@ -3373,9 +3487,16 @@ impl PtyPool {
         Ok(())
     }
 
+    /// Só no fim do app (⌘Q), depois do [`Self::detach_daemon`]. A sessão de
+    /// host nunca morre aqui (decisão 6 do R2): a que entrou no pool depois
+    /// do `detach_daemon` (a volta de uma queda no meio do ⌘Q) só larga a
+    /// conexão, e o processo segue lá.
     pub fn kill_all(&self) {
         let handles: Vec<PtyHandle> = self.ptys.lock().drain().map(|(_, h)| h).collect();
         for handle in handles {
+            if handle.on_host.is_some() {
+                continue;
+            }
             kill_handle(handle);
         }
     }
@@ -3472,6 +3593,7 @@ impl PtyPool {
                     id,
                     Inherited {
                         size: h.size,
+                        sized: true,
                         attachers,
                     },
                 );
@@ -3482,10 +3604,41 @@ impl PtyPool {
         Some(daemon)
     }
 
-    /// "Desanexar" a sessão de host `id` (decisão 5 do R2): o handle sai do
-    /// pool SEM matar nada lá, como no ⌘Q sem `processed` — o `Detach` vai
-    /// na hora, a thread emissora acaba sem `on_exit` e o daemon conta como
-    /// visto o que mandou. `false`: `id` não é sessão de host deste pool.
+    /// A saída que o `on_exit` de uma sessão de host avisou (R2 blocos 5 e 6):
+    /// a conexão caiu ([`Self::release_dropped`]), o ⌘Q desligou o app, ou o
+    /// processo saiu lá. No ⌘Q o handle já saiu do pool pelo
+    /// [`Self::detach_daemon`], e a queda que chegou junto não é a saída do
+    /// processo: o banco não pode gravar a aba como encerrada.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn host_exit(&self, id: PtyId) -> HostExit {
+        if let Some(daemon) = self.release_dropped(id) {
+            return HostExit::Dropped(daemon);
+        }
+        if self.quitting() {
+            return HostExit::Quit;
+        }
+        HostExit::Exited
+    }
+
+    /// Boot (R2 bloco 6): a aba de host que voltou desligada espera a volta
+    /// como a de uma queda — o pane que anexar antes dela entra nas janelas
+    /// que a volta herda ([`Self::attach`]). O tamanho fica desconhecido até
+    /// o primeiro resize do pane: sem ele, a volta não muda o de lá.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn await_host(&self, id: PtyId) {
+        if self.ptys.lock().contains_key(&id) {
+            return;
+        }
+        self.dropped_screens
+            .lock()
+            .entry(id)
+            .or_insert_with(|| Inherited {
+                size: (100, 30),
+                sized: false,
+                attachers: HashMap::new(),
+            });
+    }
+
     /// A sonda da volta religou `id`, mas a aba já não está aqui (R2): a
     /// aba fechada encerra lá (decisão 5); a desanexada (`detached`) só
     /// solta, e a sessão segue viva na lista do daemon.
@@ -3498,6 +3651,10 @@ impl PtyPool {
         }
     }
 
+    /// "Desanexar" a sessão de host `id` (decisão 5 do R2): o handle sai do
+    /// pool SEM matar nada lá, como no ⌘Q — corte, a thread emissora acaba
+    /// sem `on_exit`, e o `Detach` leva o `processed` e o prazo de escrita.
+    /// `false`: `id` não é sessão de host deste pool.
     /// O handle cai fora da trava `ptys` (a fila larga o link).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn detach_on_host(&self, id: PtyId) -> bool {
@@ -6052,6 +6209,43 @@ mod daemon_pool_tests {
         )
         .expect("spawn");
         (id, exit_seen)
+    }
+
+    /// Gate do bloco 6: todo PTY da grade no daemon leva o token do pane como
+    /// `meta` — o boot só mata como órfão o PTY sem dono que tem `meta` (o
+    /// sem `meta` é de um TYBA de outra máquina). Vale também para o spawn
+    /// com o env inteiro na mão (`env: Some`).
+    #[test]
+    fn every_grid_pty_in_the_daemon_carries_the_pane_token() {
+        let daemon = daemon();
+        let pool = PtyPool::new();
+        pool.set_daemon(Arc::clone(&daemon.client));
+        let app = tauri::test::mock_app();
+        let env = HashMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        let ids = [PtyId::new_v4(), PtyId::new_v4()];
+        for (id, env) in [(ids[0], None), (ids[1], Some(&env))] {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", "sleep 300"]);
+            cmd.env(PANE_TOKEN_ENV, "token-sintetico");
+            pool.spawn(
+                app.handle().clone(),
+                id,
+                cmd,
+                env,
+                None,
+                80,
+                24,
+                &SessionKind::Shell,
+                Box::new(|| {}),
+            )
+            .expect("spawn");
+        }
+        let listed = table(&daemon);
+        for id in ids {
+            let info = listed.iter().find(|p| p.id == id).expect("no daemon");
+            assert!(info.meta.is_some(), "PTY da grade sem meta");
+            let _ = pool.kill(id);
+        }
     }
 
     /// Decisão 13 do R2: o nome posto com `set_label` vai no spawn ao daemon

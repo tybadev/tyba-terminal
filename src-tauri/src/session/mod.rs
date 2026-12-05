@@ -2122,16 +2122,46 @@ impl SessionManager {
         let persisted = self.store.load_sessions()?;
         let mut sessions = self.sessions.write();
         for mut s in persisted {
-            if !matches!(
+            let ended = matches!(
                 s.status,
                 SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
-            ) {
+            );
+            // A sessão de host (R2 bloco 6): o ⌘Q a desanexou e o processo
+            // segue no daemon de lá. Volta desligada, à espera da volta
+            // (`boot_remote` no `lib.rs`), nunca como encerrada.
+            if !ended && matches!(s.kind, SessionKind::Remote { .. }) {
+                s.connection = ConnectionState::Dropped;
+            } else if !ended {
                 s.status = SessionStatus::Exited { code: -1 };
                 let _ = self.store.upsert_session(&s);
             }
             sessions.entry(s.id).or_insert(s);
         }
         Ok(())
+    }
+
+    /// As abas de host que o boot religa (R2 bloco 6): as que o banco
+    /// trouxe vivas, com o host de cada uma.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub fn detached_on_host(&self) -> Vec<(SessionId, String)> {
+        let mut out: Vec<(SessionId, String, DateTime<Utc>)> = self
+            .sessions
+            .read()
+            .values()
+            .filter_map(|s| match &s.kind {
+                SessionKind::Remote { host_id }
+                    if !matches!(
+                        s.status,
+                        SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+                    ) =>
+                {
+                    Some((s.id, host_id.clone(), s.created_at))
+                }
+                _ => None,
+            })
+            .collect();
+        out.sort_by_key(|(_, _, at)| *at);
+        out.into_iter().map(|(id, host, _)| (id, host)).collect()
     }
 
     /// Sessões mortas herdadas do processo anterior, na ordem de criação.
@@ -2248,6 +2278,8 @@ fn shell_resume_target_of(s: &Session) -> Result<(String, Option<PathBuf>), Stri
 }
 
 fn emit_status(app: &AppHandle, session: &Session) {
+    // O `tyba events` vê a mesma cópia que a tela, na mesma ordem.
+    crate::cli::events::hub().session_changed(session);
     let _ = app.emit(&format!("session://status/{}", session.id), session.clone());
 }
 
@@ -4491,6 +4523,59 @@ echo beta
         assert_eq!(manager.dead_sessions().len(), 1);
     }
 
+    /// Gate do bloco 6: todo spawn da grade passa pelo `prepare_env`, que
+    /// põe o token do pane — o `meta` que o boot usa para separar o PTY
+    /// desta máquina do aberto por um TYBA de outra.
+    #[test]
+    fn every_grid_spawn_env_carries_the_pane_token() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        manager.prepare_env(&mut cmd, SessionId::new_v4());
+        let token = cmd.get_env("TYBA_PANE_TOKEN").expect("token do pane");
+        assert_eq!(token.len(), 64);
+    }
+
+    /// R2 bloco 6: a aba de host que o ⌘Q desanexou volta do banco viva e
+    /// desligada (o processo segue lá), nunca como encerrada — e o banco não
+    /// a regrava morta. A que já tinha saído segue encerrada e fica fora da
+    /// volta.
+    #[test]
+    fn restore_brings_the_host_session_back_detached_not_dead() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let remote = |status| {
+            make(
+                SessionKind::Remote {
+                    host_id: "h1".into(),
+                },
+                status,
+            )
+        };
+        let alive = remote(SessionStatus::Running);
+        let ended = remote(SessionStatus::Exited { code: 0 });
+        store.upsert_session(&alive).unwrap();
+        store.upsert_session(&ended).unwrap();
+
+        let manager = SessionManager::new(Arc::clone(&store));
+        manager.restore().unwrap();
+
+        let back = manager.get(alive.id).unwrap();
+        assert_eq!(back.status, SessionStatus::Running);
+        assert_eq!(back.connection, ConnectionState::Dropped);
+        assert!(manager.dead_sessions().iter().all(|s| s.id != alive.id));
+        assert_eq!(
+            manager.detached_on_host(),
+            vec![(alive.id, "h1".to_string())]
+        );
+        let row = store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == alive.id)
+            .unwrap();
+        assert_eq!(row.status, SessionStatus::Running, "o banco não a mata");
+    }
+
     /// Gate do #499: a sessão aberta em outro TYBA (mesmo banco) nunca sai
     /// do banco por este app — o dono dela a religaria sem a linha e a
     /// mataria como órfã.
@@ -4591,19 +4676,34 @@ echo beta
             SessionStatus::Exited { .. }
         ));
 
-        // Boot seguinte: volta morta, e nada a religa.
+        // Uma irmã que o ⌘Q desanexou (gravada viva): o bloco 6 a religa.
+        let quit = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        store.upsert_session(&quit).unwrap();
+
+        // Boot seguinte, pelo `restore` de verdade: a desanexada volta morta,
+        // sem véu de queda, e fica fora do que o `boot_remote` sonda.
         let booted = SessionManager::new(Arc::clone(&store));
         booted.restore().unwrap();
-        assert!(booted.boot_ssh(StartupMode::Resume, Utc::now()).is_empty());
+        let back = booted.get(id).unwrap();
+        assert!(matches!(back.status, SessionStatus::Exited { .. }));
+        assert_eq!(back.connection, ConnectionState::Live, "não espera volta");
         assert_eq!(
-            booted
-                .dead_sessions()
-                .iter()
-                .map(|s| s.id)
-                .collect::<Vec<_>>(),
-            vec![id]
+            booted.detached_on_host(),
+            vec![(quit.id, "h1".to_string())],
+            "só a do ⌘Q entra no boot_remote"
         );
-        assert!(!booted.get(id).unwrap().kind.forgettable_on_fresh());
+        assert_eq!(
+            booted.get(quit.id).unwrap().connection,
+            ConnectionState::Dropped
+        );
+        assert!(booted.boot_ssh(StartupMode::Resume, Utc::now()).is_empty());
+        assert!(booted.dead_sessions().iter().any(|s| s.id == id));
+        assert!(!back.kind.forgettable_on_fresh());
     }
 
     /// D5: o token que volta do daemon autentica o plugin do pane religado,

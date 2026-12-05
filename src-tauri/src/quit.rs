@@ -24,6 +24,9 @@
 //!   `bash -lc` é o líder e fica na frente, então o teste acima não a vê.
 //! - sessões SSH e de contêiner não contam: o processo da frente é a própria
 //!   conexão, e o core não vê o que roda do outro lado.
+//! - sessão no daemon de um host (R2): conta o agente que o observador de
+//!   tela vê trabalhando, e o diálogo diz que ela continua no servidor (o
+//!   ⌘Q só a desanexa).
 
 use crate::session::{AgentRunnerKind, ObservedState, SessionKind, SessionStatus};
 
@@ -72,9 +75,13 @@ pub fn is_busy(s: &Snapshot) -> bool {
         SessionKind::Agent { .. } => agent_working(s),
         SessionKind::Shell if s.agent_in_front => agent_working(s),
         SessionKind::Shell => s.command_in_front == Some(true),
-        SessionKind::Ssh { .. } | SessionKind::Container { .. } | SessionKind::Remote { .. } => {
-            false
-        }
+        SessionKind::Ssh { .. } | SessionKind::Container { .. } => false,
+        // R2 bloco 6: o pid de lá não é desta máquina; conta só o agente que
+        // o observador de tela vê trabalhando (sem hook no servidor). O ⌘Q
+        // não o encerra: ele segue no servidor ([`prompt`]).
+        SessionKind::Remote { .. } => s
+            .observed
+            .is_some_and(|o| matches!(o, ObservedState::Running | ObservedState::AwaitingInput)),
     }
 }
 
@@ -105,15 +112,25 @@ pub struct QuitPrompt {
 }
 
 /// `kept`: rodando numa sessão que mora no daemon (segue viva e volta).
-/// `killed`: rodando numa sessão que morre com o app. Nada rodando = `None`,
-/// e o ⌘Q fecha direto.
-pub fn prompt(kept: usize, killed: usize) -> Option<QuitPrompt> {
-    let message = match (kept, killed) {
-        (0, 0) => return None,
+/// `killed`: rodando numa sessão que morre com o app. `on_host`: rodando
+/// numa sessão do daemon de um host SSH (R2 bloco 6) — o ⌘Q só a desanexa e
+/// ela continua no servidor. Nada rodando = `None`, e o ⌘Q fecha direto.
+pub fn prompt(kept: usize, killed: usize, on_host: usize) -> Option<QuitPrompt> {
+    let mut message = match (kept, killed) {
+        (0, 0) => String::new(),
         (kept, 0) => format!("{}.", continues(kept)),
         (0, killed) => format!("Isso encerra {}.", running(killed)),
         (kept, killed) => format!("{}; {}", continues(kept), ends(killed)),
     };
+    if on_host > 0 {
+        if !message.is_empty() {
+            message.push(' ');
+        }
+        message.push_str(&format!("{}.", on_server(on_host)));
+    }
+    if message.is_empty() {
+        return None;
+    }
     Some(QuitPrompt {
         title: "Sair do TYBA?",
         message,
@@ -134,9 +151,15 @@ pub fn kill_all_confirmed(clicked: Option<&str>) -> bool {
 /// A confirmação do "Encerrar todas as sessões" (D6). `own`: sessões
 /// abertas deste TYBA (grade e Orbit), sem as SSH; `previous`: as que seguem
 /// rodando num daemon de versão anterior; `ssh`: as SSH abertas, que ficam de
-/// fora (o tmux segue no host; fechar a aba é que o encerra). Nada a
-/// encerrar = `None`, e o clique não faz nada.
-pub fn kill_all_prompt(own: usize, previous: usize, ssh: usize) -> Option<QuitPrompt> {
+/// fora (o tmux segue no host; fechar a aba é que o encerra); `on_host`: as
+/// abas de sessão no daemon de um host (R2, decisão 7), que também ficam de
+/// fora. Nada a encerrar = `None`, e o clique não faz nada.
+pub fn kill_all_prompt(
+    own: usize,
+    previous: usize,
+    ssh: usize,
+    on_host: usize,
+) -> Option<QuitPrompt> {
     let this = |n: usize| {
         format!(
             "{} deste TYBA: terminais e agentes, inclusive os do Orbit (os runs param)",
@@ -164,6 +187,16 @@ pub fn kill_all_prompt(own: usize, previous: usize, ssh: usize) -> Option<QuitPr
         };
         message.push_str(&format!(
             " {noun} {verb} rodando no host: para encerrar, feche a aba."
+        ));
+    }
+    if on_host > 0 {
+        let (verb, noun) = if on_host == 1 {
+            ("segue", "A sessão no servidor")
+        } else {
+            ("seguem", "As sessões no servidor")
+        };
+        message.push_str(&format!(
+            " {noun} {verb} rodando lá: para encerrar, feche a aba."
         ));
     }
     Some(QuitPrompt {
@@ -200,6 +233,14 @@ fn continues(n: usize) -> String {
             "{n} {} continuam rodando e voltam quando você abrir",
             noun(n)
         )
+    }
+}
+
+fn on_server(n: usize) -> String {
+    if n == 1 {
+        format!("{n} {} continua rodando no servidor", noun(n))
+    } else {
+        format!("{n} {} continuam rodando no servidor", noun(n))
     }
 }
 
@@ -379,6 +420,52 @@ mod tests {
         }
     }
 
+    /// R2 bloco 6: a aba de host conta só com agente visto trabalhando pela
+    /// tela (o pid de lá não é desta máquina), e o ⌘Q diz que ela continua
+    /// no servidor.
+    #[test]
+    fn host_sessions_count_by_the_screen_and_continue_on_the_server() {
+        let kind = SessionKind::Remote {
+            host_id: "h".into(),
+        };
+        let status = SessionStatus::Running;
+        let mut s = snap(&kind, &status);
+        s.command_in_front = Some(true);
+        s.turn_open = true;
+        assert!(!is_busy(&s), "sem palpite de tela, nada conta");
+        s.observed = Some(ObservedState::Idle);
+        assert!(!is_busy(&s));
+        s.observed = Some(ObservedState::Running);
+        assert!(is_busy(&s));
+        s.observed = Some(ObservedState::AwaitingInput);
+        assert!(is_busy(&s));
+
+        assert_eq!(
+            prompt(0, 0, 1).unwrap().message,
+            "1 agente/comando continua rodando no servidor."
+        );
+        assert_eq!(
+            prompt(1, 1, 2).unwrap().message,
+            "1 agente/comando continua rodando e volta quando você abrir; \
+             1 agente/comando é encerrado. 2 agentes/comandos continuam rodando no servidor."
+        );
+    }
+
+    #[test]
+    fn host_sessions_stay_out_of_end_all_and_the_prompt_says_so() {
+        assert_eq!(kill_all_prompt(0, 0, 0, 2), None, "nada a encerrar");
+        assert_eq!(
+            kill_all_prompt(1, 0, 1, 1).unwrap().message,
+            "Isso encerra 1 sessão deste TYBA: terminais e agentes, inclusive os do Orbit \
+             (os runs param). A sessão SSH segue rodando no host: para encerrar, feche a aba. \
+             A sessão no servidor segue rodando lá: para encerrar, feche a aba."
+        );
+        assert!(kill_all_prompt(1, 0, 0, 3)
+            .unwrap()
+            .message
+            .ends_with("As sessões no servidor seguem rodando lá: para encerrar, feche a aba."));
+    }
+
     #[test]
     fn only_the_end_button_ends_all() {
         assert!(kill_all_confirmed(Some(KILL_ALL_END)));
@@ -388,13 +475,13 @@ mod tests {
 
     #[test]
     fn ssh_sessions_stay_out_and_the_prompt_says_so() {
-        assert_eq!(kill_all_prompt(0, 0, 2), None, "só SSH: nada a encerrar");
+        assert_eq!(kill_all_prompt(0, 0, 2, 0), None, "só SSH: nada a encerrar");
         assert_eq!(
-            kill_all_prompt(1, 0, 1).unwrap().message,
+            kill_all_prompt(1, 0, 1, 0).unwrap().message,
             "Isso encerra 1 sessão deste TYBA: terminais e agentes, inclusive os do Orbit \
              (os runs param). A sessão SSH segue rodando no host: para encerrar, feche a aba."
         );
-        assert!(kill_all_prompt(1, 0, 2)
+        assert!(kill_all_prompt(1, 0, 2, 0)
             .unwrap()
             .message
             .ends_with("As sessões SSH seguem rodando no host: para encerrar, feche a aba."));
@@ -402,8 +489,8 @@ mod tests {
 
     #[test]
     fn kill_all_counts_this_tyba_and_the_previous_version() {
-        assert_eq!(kill_all_prompt(0, 0, 0), None);
-        let p = kill_all_prompt(1, 0, 0).unwrap();
+        assert_eq!(kill_all_prompt(0, 0, 0, 0), None);
+        let p = kill_all_prompt(1, 0, 0, 0).unwrap();
         assert_eq!(p.title, "Encerrar todas as sessões?");
         assert_eq!(
             p.message,
@@ -411,11 +498,11 @@ mod tests {
              (os runs param)."
         );
         assert_eq!(
-            kill_all_prompt(0, 2, 0).unwrap().message,
+            kill_all_prompt(0, 2, 0, 0).unwrap().message,
             "Isso encerra 2 sessões que seguem rodando numa versão anterior do TYBA."
         );
         assert_eq!(
-            kill_all_prompt(3, 1, 0).unwrap().message,
+            kill_all_prompt(3, 1, 0, 0).unwrap().message,
             "Isso encerra 3 sessões deste TYBA: terminais e agentes, inclusive os do Orbit \
              (os runs param); e 1 sessão que segue rodando numa versão anterior do TYBA."
         );
@@ -423,30 +510,30 @@ mod tests {
 
     #[test]
     fn nothing_running_quits_without_asking() {
-        assert_eq!(prompt(0, 0), None);
+        assert_eq!(prompt(0, 0, 0), None);
     }
 
     #[test]
     fn with_the_daemon_they_keep_running() {
-        let p = prompt(1, 0).unwrap();
+        let p = prompt(1, 0, 0).unwrap();
         assert_eq!(p.title, "Sair do TYBA?");
         assert_eq!(
             p.message,
             "1 agente/comando continua rodando e volta quando você abrir."
         );
         assert_eq!(
-            prompt(3, 0).unwrap().message,
+            prompt(3, 0, 0).unwrap().message,
             "3 agentes/comandos continuam rodando e voltam quando você abrir."
         );
     }
 
     #[test]
     fn without_the_daemon_they_end() {
-        let p = prompt(0, 1).unwrap();
+        let p = prompt(0, 1, 0).unwrap();
         assert_eq!(p.title, "Sair do TYBA?");
         assert_eq!(p.message, "Isso encerra 1 agente/comando rodando.");
         assert_eq!(
-            prompt(0, 2).unwrap().message,
+            prompt(0, 2, 0).unwrap().message,
             "Isso encerra 2 agentes/comandos rodando."
         );
     }
@@ -454,7 +541,7 @@ mod tests {
     #[test]
     fn mixed_says_both() {
         assert_eq!(
-            prompt(2, 1).unwrap().message,
+            prompt(2, 1, 0).unwrap().message,
             "2 agentes/comandos continuam rodando e voltam quando você abrir; \
              1 agente/comando é encerrado."
         );

@@ -36,9 +36,10 @@ tyba capture <pane> --lines 80 # as últimas linhas do pane, já sem segredos
 tyba events --json
 ```
 
-Uma linha JSON por mudança (`pane_opened`, `pane_closed`, `agent`), até o app
-fechar. Nunca termina sozinho: leia com um limite (`| head -n 1`) ou num
-processo em segundo plano.
+Uma linha JSON por mudança (`pane_opened`, `pane_closed`, `agent`), na hora
+em que acontece, até o app fechar; cada uma com `seq` e `revision`. Nunca
+termina sozinho: leia com um limite (`| head -n 1`) ou num processo em segundo
+plano.
 
 ## Mandar mensagem a outro agente
 
@@ -49,13 +50,26 @@ tyba send <pane> 'rode os testes e me diga se passou'
 Só entrega a um Claude Code ou Codex **parado esperando**. Sai com 1 se o agente
 estiver trabalhando, num prompt de permissão, ou se o pane for um shell.
 
+Vai repetir um `run` ou `send` (timeout, conexão caiu)? Passe
+`--idempotency-key <chave>` nos dois: com a mesma chave e o mesmo pedido, a
+segunda vez devolve a resposta da primeira em vez de rodar de novo.
+
 ## Arrumar os panes
 
 ```bash
 tyba focus <pane>        # leva a pessoa ao pane
 tyba resize <pane> 30    # o pane passa a ocupar 30% do split (10–90)
 tyba close <pane>        # fecha, como o × do app
+tyba swap <pane> <pane>  # troca os dois de lugar, o foco fica na mesma aba
+tyba move <pane> right <outro> 40   # leva o pane para a direita do outro (40%)
+tyba focus --left        # foca o vizinho à esquerda (--right, --up, --down)
+tyba focus --back        # volta ao pane que tinha o foco antes
 ```
+
+`move` mantém o processo do pane; de onde ele saiu fecha como o × (a aba que
+fica vazia fecha), mas recusa tirar o último pane de um workspace. `tyba zoom
+<pane>` só marca o pane como maximizado no estado do app (de novo desfaz): a
+tela ainda não desenha o zoom, então não conte com ele para a pessoa ver.
 
 `close` recusa pane com agente rodando ou esperando a pessoa: peça a ela.
 

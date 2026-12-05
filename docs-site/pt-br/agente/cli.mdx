@@ -15,6 +15,10 @@ Todo pane do TYBA tem o comando `tyba` no `PATH`. Ele fala com o app **aberto**:
 | `tyba focus <pane>` | Leva o foco para o pane |
 | `tyba close <pane>` | Fecha o pane, como o × do app |
 | `tyba resize <pane> <N>` | O pane passa a ocupar N% (10 a 90) do split em volta |
+| `tyba swap <pane> <pane>` | Troca os dois panes de lugar; o foco fica na mesma aba |
+| `tyba move <pane> <lado> <outro> [N]` | Leva o pane para um lado (`left`, `right`, `up`, `down`) de outro, com o mesmo processo |
+| `tyba focus --left` (`--right`, `--up`, `--down`, `--back`) | Foca o vizinho naquela direção, ou volta ao foco anterior |
+| `tyba zoom <pane>` | Marca o pane como maximizado na aba (de novo, desfaz). Por enquanto só no estado do app: a tela ainda não desenha o zoom |
 
 Todo comando aceita `--json`, com campos estáveis: versões novas só acrescentam.
 
@@ -43,7 +47,7 @@ agente   e5f6a7b8  claude · esperando você
 fechou   a1b2c3d4
 ```
 
-Fica rodando até você apertar Ctrl-C ou o app fechar. Ele só escreve quando algo muda, então ficar parado é o normal. O estado inicial vem do `tyba ls`. Uma mudança que vai e volta em menos de um quarto de segundo pode não aparecer.
+Fica rodando até você apertar Ctrl-C ou o app fechar. Ele só escreve quando algo muda, então ficar parado é o normal. O estado inicial vem do `tyba ls`, e o app avisa cada mudança na hora em que ela acontece: uma que vai e volta aparece duas vezes. Com `--json`, cada linha leva `seq` (conta sem pular dentro da conexão) e `revision` (sobe a cada mudança no app). Se a CLI não der conta de ler, ela relê o estado e segue; as linhas dessa releitura vêm sem `seq`.
 
 ## `tyba send`
 
@@ -54,6 +58,8 @@ entregue a e5f6a7b8-…
 
 Entrega o texto ao Claude Code ou ao Codex do pane e espera até 10 segundos o agente começar o turno. Se ele não começar, sai com o código 1.
 
+`run` e `send` aceitam `--idempotency-key <chave>`: repetir o mesmo pedido com a mesma chave, em até 10 minutos, devolve a resposta da primeira vez em vez de digitar de novo. Serve para o agente que repete o pedido depois de estourar o prazo.
+
 ## `tyba focus`, `close` e `resize`
 
 ```bash
@@ -61,6 +67,8 @@ tyba resize 2 30
 ```
 
 Fazem o mesmo que o clique, o × e o arrasto da divisória no app. O `close` recusa um pane com agente rodando ou esperando você, que o app perguntaria antes de fechar: feche esse pelo app. O `resize` sai com 1 se o pane estiver sozinho na aba.
+
+O `move` leva o pane, com o processo dele, para junto de outro, até em outra aba; de onde ele saiu fecha como o × (a aba que fica vazia fecha), mas ele recusa tirar o último pane de um workspace. O `N` opcional é quanto ele ocupa ali. O `focus --left` (e as outras direções) vai para o vizinho mais próximo daquele lado, sem dar a volta; o `--back` volta ao pane que tinha o foco antes.
 
 ## Segurança
 

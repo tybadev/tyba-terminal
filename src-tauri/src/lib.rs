@@ -753,13 +753,15 @@ fn drive_disk_observer(
 }
 
 fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
-    let snapshot = state.layout.state();
+    let (generation, snapshot) = state.layout.versioned_state();
     // Toda mudança de layout passa aqui: seguidor de logs sem aba morre.
     state
         .docker_logs
         .retain(&layout::open_log_containers(&snapshot));
     // E o shell/logs da tela de Docker, se a tela fechou por qualquer caminho.
     release_docker_screen_sessions(state, &snapshot);
+    // O `tyba events` fica sabendo junto com a tela.
+    cli::events::hub().layout_changed(generation, &snapshot, || state.sessions.list());
     let _ = app.emit(layout::EVENT_CHANGED, snapshot);
     let _ = state.repo_reconcile.send(());
 }
@@ -965,7 +967,7 @@ fn set_notification_deny_label(label: String) {
 fn cli_send(
     app: &AppHandle,
     request: &cli::ControlRequest,
-    connected: &dyn Fn() -> bool,
+    _connected: &dyn Fn() -> bool,
 ) -> cli::ControlResponse {
     use cli::{ControlResponse, EXIT_FAILURE};
 
@@ -1047,58 +1049,141 @@ fn cli_send(
             );
         }
     }
-    let deadline = std::time::Instant::now() + CLI_SEND_CONFIRM_WAIT;
-    let delivered = loop {
-        let idle = state
-            .sessions
-            .get(id)
-            .is_some_and(|s| matches!(s.status, SessionStatus::Idle { .. }));
-        if !idle {
-            break true;
-        }
-        if std::time::Instant::now() >= deadline || !connected() {
-            break false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    // O texto já foi enviado: espera o prazo inteiro mesmo com o cliente
+    // fora, para a resposta (que a idempotência guarda) ser a verdadeira.
+    let delivered = cli::confirm_delivery(
+        || {
+            !state
+                .sessions
+                .get(id)
+                .is_some_and(|s| matches!(s.status, SessionStatus::Idle { .. }))
+        },
+        std::time::Instant::now() + CLI_SEND_CONFIRM_WAIT,
+        Duration::from_millis(100),
+    );
     match serde_json::to_value(cli::SendResult { pane, delivered }) {
         Ok(value) => ControlResponse::ok(value),
         Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
     }
 }
 
-/// `tyba focus|close|resize <pane>`: o mesmo que o clique, o × e o arrasto
-/// da divisória no app, sobre o pane que o alvo nomeia.
+/// `tyba focus|close|resize|zoom|swap|move`: o mesmo que o clique, o × e o
+/// arrasto da divisória no app, sobre o pane que o alvo nomeia.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlResponse {
     use cli::{ControlResponse, EXIT_FAILURE};
 
     let state = app.state::<AppState>();
+    let respond = |result: Result<cli::LayoutResult, String>| match result
+        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+    {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e),
+    };
+    // `focus --<direção>`/`--back`: parte do foco do app, sem alvo.
+    if request.op == "focus" {
+        if let Some(direction) = request.direction.as_deref() {
+            let moved = match direction {
+                "back" => state.layout.focus_back(),
+                other => match layout::arrange::Direction::parse(other) {
+                    Some(dir) => state.layout.focus_direction(dir),
+                    None => return ControlResponse::error(cli::EXIT_USAGE, "direção desconhecida"),
+                },
+            };
+            let pane = match moved {
+                Ok(Some(pane)) => pane,
+                Ok(None) if direction == "back" => {
+                    return ControlResponse::error(EXIT_FAILURE, "não há foco anterior para voltar")
+                }
+                Ok(None) => {
+                    return ControlResponse::error(EXIT_FAILURE, "nenhum pane naquela direção")
+                }
+                Err(e) => return ControlResponse::error(EXIT_FAILURE, e.to_string()),
+            };
+            emit_layout(app, &state);
+            let session = state.layout.session_of_pane(pane);
+            return respond(Ok(cli::LayoutResult {
+                pane: session.map(|s| s.to_string()).unwrap_or_default(),
+                zoomed: None,
+            }));
+        }
+    }
     let sessions = state.sessions.list();
-    let pane = match cli::resolve_target(
-        &state.layout.state(),
-        &sessions,
-        request.target.as_deref().unwrap_or(""),
-    ) {
-        Ok(pane) => pane,
+    // O alvo como o dono digitou → (sessão, pane na tela).
+    let locate =
+        |target: Option<&str>| -> Result<(String, SessionId, layout::PaneId), ControlResponse> {
+            let pane = cli::resolve_target(&state.layout.state(), &sessions, target.unwrap_or(""))?;
+            pane.parse::<SessionId>()
+                .ok()
+                .and_then(|id| Some((pane.clone(), id, state.layout.pane_of_session(id)?)))
+                .ok_or_else(|| ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela"))
+        };
+    let (pane, session_id, pane_id) = match locate(request.target.as_deref()) {
+        Ok(found) => found,
         Err(response) => return response,
     };
-    let Some((session, pane_id)) = pane.parse::<SessionId>().ok().and_then(|id| {
-        let session = sessions.iter().find(|s| s.id == id)?;
-        Some((session, state.layout.pane_of_session(id)?))
-    }) else {
-        return ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela");
-    };
+    let mut zoomed = None;
     let done = match request.op.as_str() {
         "focus" => state
             .layout
             .focus_pane(pane_id)
             .map(|()| emit_layout(app, &state))
             .map_err(|e| e.to_string()),
-        "close" => match cli::close_refusal(session) {
-            Some(reason) => return ControlResponse::error(EXIT_FAILURE, reason),
-            None => close_pane_now(app, &state, pane_id),
+        "close" => {
+            let Some(session) = sessions.iter().find(|s| s.id == session_id) else {
+                return ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela");
+            };
+            match cli::close_refusal(session) {
+                Some(reason) => return ControlResponse::error(EXIT_FAILURE, reason),
+                None => close_pane_now(app, &state, pane_id),
+            }
+        }
+        "zoom" => match state.layout.toggle_zoom(pane_id) {
+            Ok(now) => {
+                zoomed = Some(now);
+                emit_layout(app, &state);
+                Ok(())
+            }
+            Err(layout::LayoutError::NotASplit(_)) => {
+                return ControlResponse::error(
+                    EXIT_FAILURE,
+                    "o pane está sozinho na aba; não há o que maximizar",
+                )
+            }
+            Err(e) => Err(e.to_string()),
         },
+        "swap" | "move" => {
+            let (_, _, other) = match locate(request.other.as_deref()) {
+                Ok(found) => found,
+                Err(response) => return response,
+            };
+            let result = if request.op == "swap" {
+                state.layout.swap_panes(pane_id, other)
+            } else {
+                let Some(side) = request
+                    .direction
+                    .as_deref()
+                    .and_then(layout::arrange::Direction::parse)
+                else {
+                    return ControlResponse::error(
+                        cli::EXIT_USAGE,
+                        "falta o lado (left, right, up, down)",
+                    );
+                };
+                let share = request.percent.map(|p| f64::from(p) / 100.0);
+                state.layout.move_pane(pane_id, other, side, share)
+            };
+            match result {
+                Ok(()) => {
+                    emit_layout(app, &state);
+                    Ok(())
+                }
+                Err(layout::LayoutError::SamePane(_)) => {
+                    return ControlResponse::error(EXIT_FAILURE, "os dois alvos são o mesmo pane")
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
         _ => match request.percent {
             Some(percent) => match state
                 .layout
@@ -1119,12 +1204,7 @@ fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
             None => return ControlResponse::error(cli::EXIT_USAGE, "falta o tamanho (10–90)"),
         },
     };
-    match done
-        .and_then(|()| serde_json::to_value(cli::LayoutResult { pane }).map_err(|e| e.to_string()))
-    {
-        Ok(value) => ControlResponse::ok(value),
-        Err(e) => ControlResponse::error(EXIT_FAILURE, e),
-    }
+    respond(done.map(|()| cli::LayoutResult { pane, zoomed }))
 }
 
 /// `tyba run [--wait] -- <comando>`: abre uma aba com um shell novo e digita o
@@ -1286,7 +1366,9 @@ fn cli_run(
                 // O comando segue rodando na aba.
                 Err(RecvTimeoutError::Timeout) if !connected() => {
                     cli::waiters::cancel(&pane);
-                    return ControlResponse::error(EXIT_FAILURE, "o cliente desistiu");
+                    // Já foi digitado: a resposta (que a idempotência guarda)
+                    // diz onde, para quem repetir não rodar de novo às cegas.
+                    return cli::abandoned_run(&pane);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -1335,6 +1417,14 @@ fn retire_exited_shell(
     true
 }
 
+/// O que a saída de `id` é, se a sessão é de host (`None`: não é). Com
+/// `Some(Dropped | Quit)`, o [`session_exited`] para ali: a aba não vai ao
+/// banco como encerrada.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn host_exit_of(pool: &pty::PtyPool, kind: &SessionKind, id: SessionId) -> Option<pty::HostExit> {
+    matches!(kind, SessionKind::Remote { .. }).then(|| pool.host_exit(id))
+}
+
 fn session_exited(app: &AppHandle, id: SessionId) {
     let state = app.state::<AppState>();
     let Some(session) = state.sessions.get(id) else {
@@ -1343,30 +1433,23 @@ fn session_exited(app: &AppHandle, id: SessionId) {
     // Sessão de host cuja conexão caiu (R2 bloco 5): o processo segue lá. A
     // aba fica, sem entrada, e espera a volta — nada de turno encerrado nem
     // de saída.
+    // No ⌘Q (R2 bloco 6) o `detach_daemon` já tirou o handle do pool: a
+    // queda que chegou junto não é a saída, e a aba não vai ao banco como
+    // encerrada (o boot a religa).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(daemon) = state.pty_pool.release_dropped(id) {
-        // Caiu no meio do "Desanexar": não há volta a esperar nem `Kill` a
-        // mandar — a sessão segue lá, como o dono pediu.
-        if REMOTE_MARKS.lock().is_detached(id) {
+    match host_exit_of(&state.pty_pool, &session.kind, id) {
+        Some(pty::HostExit::Dropped(daemon)) => {
+            // Caiu no meio do "Desanexar": não há volta a esperar nem `Kill`
+            // a mandar — a sessão segue lá, como o dono pediu.
+            if REMOTE_MARKS.lock().is_detached(id) {
+                return;
+            }
+            let (back, decision) = crate::remote::back::Back::dropped(std::time::Instant::now());
+            track_host_drop(app, id, Some(daemon), back, decision);
             return;
         }
-        let (back, decision) = crate::remote::back::Back::dropped(std::time::Instant::now());
-        let cycle = NEXT_BACK_CYCLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some(dropped) = app.try_state::<DroppedOnHost>() {
-            dropped.0.lock().insert(
-                id,
-                HostDrop {
-                    daemon,
-                    back,
-                    cycle,
-                },
-            );
-        }
-        state
-            .sessions
-            .set_connection(app, id, session::ConnectionState::Reconnecting);
-        conduct_back(app.clone(), id, cycle, decision);
-        return;
+        Some(pty::HostExit::Quit) => return,
+        Some(pty::HostExit::Exited) | None => {}
     }
     // O processo morreu sem `SessionEnd` (crash, SIGKILL): o turno que
     // estava aberto acaba aqui.
@@ -1988,6 +2071,15 @@ struct BootPtys {
     grid_orphans: Vec<SessionId>,
 }
 
+/// A sessão do banco é da grade do daemon local? A de host (R2) nunca é,
+/// mesmo quando o host é esta máquina e o id aparece na lista do daemon
+/// daqui (no macOS o remoto usa o mesmo socket): quem a religa é o
+/// `boot_remote`, e nada do boot local (religar, esquecer, matar) a toca.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn local_grid_knows(kind: Option<&SessionKind>) -> bool {
+    kind.is_some_and(|k| !matches!(k, SessionKind::Remote { .. }))
+}
+
 /// Separa a lista do daemon (v6). A ligada a outro app é de outra instância
 /// viva (TYBA Dev de uso e build de teste da mesma versão do app, no mesmo
 /// daemon e banco): o boot não a religa (roubaria a tela e o `hook.sock`)
@@ -2016,9 +2108,14 @@ fn sort_boot_ptys(
             }
         } else if info.sweep != daemon::protocol::Sweep::Never {
             out.orbit.insert(info.id.to_string(), info.attached);
-        } else if !info.attached {
+        } else if !info.attached && info.meta.is_some() {
             out.grid_orphans.push(info.id);
         }
+        // Sem `meta`: não nasceu de um pane desta máquina (todo spawn da
+        // grade leva o `TYBA_PANE_TOKEN`). É a sessão que um TYBA de outra
+        // máquina abriu neste daemon pelo SSH (R2, decisão 4 do R1; o spawn
+        // remoto nunca leva `meta`): não está no banco daqui e não é órfã —
+        // quem a encerra é a aba de lá ou o "Remover do servidor" (bloco 6).
     }
     out
 }
@@ -2641,6 +2738,16 @@ impl RemoteMarks {
     fn is_detached(&self, id: SessionId) -> bool {
         self.detached.contains(&id)
     }
+
+    /// A volta religou a aba (a sonda da queda ou o "Reconectar" do dono,
+    /// também na aba do boot): com outro cliente lá, ganha a faixa como no
+    /// abrir. A marca de desanexada fica: só o abrir de novo a limpa, e a
+    /// sonda tardia depois do "Desanexar" tem de seguir só soltando.
+    fn came_back(&mut self, id: SessionId, attached: bool) {
+        if attached {
+            self.elsewhere.insert(id);
+        }
+    }
 }
 
 static REMOTE_MARKS: std::sync::LazyLock<parking_lot::Mutex<RemoteMarks>> =
@@ -2754,15 +2861,60 @@ struct DroppedOnHost(parking_lot::Mutex<std::collections::HashMap<SessionId, Hos
 /// Uma queda em curso (R2 5c): o daemon da queda e a máquina da volta.
 /// `cycle` é único no app: uma espera ou sonda de uma queda anterior da
 /// mesma sessão (que voltou e caiu de novo) não age sobre esta.
+///
+/// `daemon` é `None` na aba que voltou desligada do boot (R2 bloco 6): o
+/// `DaemonId` nunca vai ao banco (é o pid de lá), então a volta e o kill
+/// conferem só o id da sessão (UUID v4) na lista do daemon de agora.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct HostDrop {
-    daemon: daemon::client::DaemonId,
+    daemon: Option<daemon::client::DaemonId>,
     back: crate::remote::back::Back,
     cycle: u64,
+    /// A volta é a do boot, sem o "Reconectar" do dono: a sessão ligada a
+    /// outro TYBA não é religada (gate do bloco 6, [`boot_leaves_it`]).
+    boot: bool,
+}
+
+/// No boot, a sessão de host que outro TYBA tem aberta (a outra instância
+/// no mesmo banco) fica com ele, como a da grade local (`elsewhere_tabs`).
+/// O "Reconectar" do dono anexa mesmo assim.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn boot_leaves_it(boot: bool, attached: bool) -> bool {
+    boot && attached
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 static NEXT_BACK_CYCLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Registra a queda (ou o desligado do boot) da aba `id` e executa a
+/// primeira decisão da máquina da volta.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn track_host_drop(
+    app: &AppHandle,
+    id: SessionId,
+    daemon: Option<daemon::client::DaemonId>,
+    back: crate::remote::back::Back,
+    decision: crate::remote::back::Decision,
+) {
+    let boot = daemon.is_none();
+    let cycle = NEXT_BACK_CYCLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let shown = back.state();
+    if let Some(dropped) = app.try_state::<DroppedOnHost>() {
+        dropped.0.lock().insert(
+            id,
+            HostDrop {
+                daemon,
+                back,
+                cycle,
+                boot,
+            },
+        );
+    }
+    app.state::<AppState>()
+        .sessions
+        .set_connection(app, id, shown);
+    conduct_back(app.clone(), id, cycle, decision);
+}
 
 /// Roda um evento na máquina da volta da queda `cycle` (`None`: a de agora)
 /// e copia o estado para a aba, sob a trava do `DroppedOnHost`: uma queda
@@ -2799,6 +2951,74 @@ fn apply_back(
         .sessions
         .set_connection(app, id, shown);
     Some((cycle, decision))
+}
+
+/// Boot (R2 bloco 6, decisões 6 e 8): cada aba de host que o banco trouxe
+/// viva volta desligada e espera a volta como a de uma queda. Religa
+/// sozinha quando o arranque retoma e o host autentica sem perguntar
+/// (chave/agente); host de senha sem master, ou arranque que não retoma,
+/// espera o "Reconectar". Nada aqui olha o daemon local: órfão, `previous`
+/// e "Encerrar todas" nunca veem estas abas (decisão 7).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn boot_remote(
+    app: &AppHandle,
+    store: &session::store::Store,
+    sessions: &SharedSessionManager,
+    pty_pool: &SharedPtyPool,
+) {
+    let detached = sessions.detached_on_host();
+    if detached.is_empty() {
+        return;
+    }
+    let mode = session::StartupMode::parse(
+        store
+            .get_setting(session::STARTUP_PREF_KEY)
+            .ok()
+            .flatten()
+            .as_deref(),
+    );
+    let hosts = store.load_hosts().unwrap_or_default();
+    let alias_of = |host_id: &str| {
+        hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| h.alias.clone())
+    };
+    let plan = remote_boot_plan(mode, &detached, alias_of, |alias| {
+        crate::ssh::command::require_session_if_password(alias).is_err()
+    });
+    let now = std::time::Instant::now();
+    for (id, alone) in plan {
+        let (back, decision) = crate::remote::back::Back::booted(alone, now);
+        pty_pool.await_host(id);
+        track_host_drop(app, id, None, back, decision);
+    }
+}
+
+/// Que aba de host religa sozinha no boot: só com o "Retomar" do arranque
+/// e com host que autentica sem perguntar. Host de senha sem master espera
+/// o "Reconectar" (decisão 8); host que sumiu do cadastro sonda para a aba
+/// terminar como saída ("sumiu"). `asks` (o `ssh -O check` do host de
+/// senha) roda só no "Retomar" e uma vez por host, não por aba.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remote_boot_plan(
+    mode: session::StartupMode,
+    detached: &[(SessionId, String)],
+    alias_of: impl Fn(&str) -> Option<String>,
+    mut asks: impl FnMut(&str) -> bool,
+) -> Vec<(SessionId, bool)> {
+    let resume = mode == session::StartupMode::Resume;
+    let mut asked: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    detached
+        .iter()
+        .map(|(id, host_id)| {
+            let alone = resume
+                && !*asked
+                    .entry(host_id.as_str())
+                    .or_insert_with(|| alias_of(host_id).is_some_and(|a| asks(&a)));
+            (*id, alone)
+        })
+        .collect()
 }
 
 /// Executa a decisão da máquina da volta (R2 5c). Esperas e sondas em
@@ -2866,11 +3086,11 @@ fn conduct_back(
 fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back::Verdict {
     use crate::remote::back::Verdict;
     let state = app.state::<AppState>();
-    let Some(daemon) = app.try_state::<DroppedOnHost>().and_then(|d| {
+    let Some((daemon, boot)) = app.try_state::<DroppedOnHost>().and_then(|d| {
         d.0.lock()
             .get(&id)
             .filter(|e| e.cycle == cycle)
-            .map(|e| e.daemon)
+            .map(|e| (e.daemon, e.boot))
     }) else {
         return Verdict::Unreachable;
     };
@@ -2893,7 +3113,7 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
     let Ok(link) = links.connect(host_id, &alias) else {
         return Verdict::Unreachable;
     };
-    if link.client().daemon_id() != daemon {
+    if daemon.is_some_and(|daemon| link.client().daemon_id() != daemon) {
         return Verdict::Gone;
     }
     // O teto da ponte (decisão 12) vale para a volta como para o "Abrir".
@@ -2906,6 +3126,9 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
     let Some(mut info) = list.into_iter().find(|p| p.id == id) else {
         return Verdict::Gone;
     };
+    if boot_leaves_it(boot, info.attached) {
+        return Verdict::Elsewhere;
+    }
     info.cols = info.cols.clamp(1, crate::remote::open::MAX_DIM);
     info.rows = info.rows.clamp(1, crate::remote::open::MAX_DIM);
     let client = Arc::clone(link.client());
@@ -2918,7 +3141,10 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
         &session.kind,
         Box::new(move || session_exited(&exit_app, id)),
     ) {
-        Ok(()) => Verdict::Back,
+        Ok(()) => {
+            REMOTE_MARKS.lock().came_back(id, info.attached);
+            Verdict::Back
+        }
         Err(_) => Verdict::Unreachable,
     }
 }
@@ -2955,7 +3181,7 @@ fn kill_dropped_on_host(app: &AppHandle, session: &Session) {
                 return;
             };
             if let Ok(link) = links.connect(&host_id, &alias) {
-                if link.client().daemon_id() == daemon {
+                if daemon.is_none_or(|daemon| link.client().daemon_id() == daemon) {
                     let _ = link.client().kill(id);
                 }
             }
@@ -7001,6 +7227,12 @@ fn reconnect_ssh(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> R
     // um ciclo novo.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if matches!(session.kind, SessionKind::Remote { .. }) {
+        // O dono pediu: a sessão aberta em outro TYBA anexa também.
+        if let Some(dropped) = app.try_state::<DroppedOnHost>() {
+            if let Some(entry) = dropped.0.lock().get_mut(&id) {
+                entry.boot = false;
+            }
+        }
         let now = std::time::Instant::now();
         if let Some((cycle, decision)) = apply_back(&app, id, None, |b| b.retry(now)) {
             conduct_back(app.clone(), id, cycle, decision);
@@ -7475,6 +7707,82 @@ fn focus_pane(
         .map_err(|e| e.to_string())?;
     emit_layout(&app, &state);
     Ok(())
+}
+
+/// Maximiza o pane na aba (ou desfaz). Devolve se ficou com zoom.
+#[tauri::command]
+fn toggle_pane_zoom(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: layout::PaneId,
+) -> Result<bool, String> {
+    let zoomed = state
+        .layout
+        .toggle_zoom(pane_id)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(zoomed)
+}
+
+/// Troca dois panes de lugar, sem mexer no foco.
+#[tauri::command]
+fn swap_panes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    a: layout::PaneId,
+    b: layout::PaneId,
+) -> Result<(), String> {
+    state.layout.swap_panes(a, b).map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Leva o pane para um lado de `anchor_id`, com a sessão de sempre.
+#[tauri::command]
+fn move_pane(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: layout::PaneId,
+    anchor_id: layout::PaneId,
+    side: layout::arrange::Direction,
+    share: Option<f64>,
+) -> Result<(), String> {
+    state
+        .layout
+        .move_pane(pane_id, anchor_id, side, share)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Foca o vizinho do pane com foco na direção pedida; `null` sem vizinho.
+#[tauri::command]
+fn focus_direction(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    direction: layout::arrange::Direction,
+) -> Result<Option<layout::PaneId>, String> {
+    let to = state
+        .layout
+        .focus_direction(direction)
+        .map_err(|e| e.to_string())?;
+    if to.is_some() {
+        emit_layout(&app, &state);
+    }
+    Ok(to)
+}
+
+/// Volta ao pane que tinha o foco antes; `null` sem histórico.
+#[tauri::command]
+fn focus_back(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<layout::PaneId>, String> {
+    let to = state.layout.focus_back().map_err(|e| e.to_string())?;
+    if to.is_some() {
+        emit_layout(&app, &state);
+    }
+    Ok(to)
 }
 
 #[tauri::command]
@@ -12040,7 +12348,7 @@ fn run_boot(
         grid_gone,
         grid_orphans,
     } = sort_boot_ptys(listed.clone().unwrap_or_default(), |id| {
-        sessions.get(id).is_some()
+        local_grid_knows(sessions.get(id).map(|s| s.kind).as_ref())
     });
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     forget_gone_tabs(&pty_pool, &grid_gone);
@@ -12074,7 +12382,7 @@ fn run_boot(
         spared_checkpoints,
         elsewhere_tabs,
     } = boot_keep(&alive_ids, &grid_attached, &previous, |id| {
-        sessions.get(id).is_some()
+        local_grid_knows(sessions.get(id).map(|s| s.kind).as_ref())
     });
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     sessions.set_elsewhere(elsewhere_tabs);
@@ -12135,6 +12443,10 @@ fn run_boot(
     // acabaram com o app fechado, e antes dele o finalizador os descartaria.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     reattach_alive(&app, &store, &sessions, &pty_pool, &alive);
+    // R2 bloco 6: as abas de host que o ⌘Q desanexou. Pelo mesmo motivo,
+    // depois do `blocks::install` (a volta refaz a tela pelo anel).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    boot_remote(&app, &store, &sessions, &pty_pool);
     // D5 fatia 3: os runs do Orbit com sessão viva no daemon voltam ativos.
     // Sem resposta do daemon, nada religa nem morre: o run aberto fecha sem
     // ir ao "Retomar" e o próximo boot decide (D6 fatia 3). O run aberto sem
@@ -12417,8 +12729,26 @@ fn ask_kill_all(app: &tauri::AppHandle) {
                     ) && state.pty_pool.is_alive(s.id)
                 })
                 .collect();
-            let ssh = open.iter().filter(|s| s.kind.stays_on_host()).count();
-            let own = open.len() - ssh;
+            let ssh = open
+                .iter()
+                .filter(|s| matches!(s.kind, SessionKind::Ssh { .. }))
+                .count();
+            let own = open.iter().filter(|s| !s.kind.stays_on_host()).count();
+            // As de host contam vivas ou desligadas (a queda, o boot): o
+            // processo segue lá do mesmo jeito (decisão 7).
+            let on_host = state
+                .sessions
+                .list()
+                .iter()
+                .filter(|s| {
+                    matches!(s.kind, SessionKind::Remote { .. })
+                        && !matches!(
+                            s.status,
+                            session::SessionStatus::Exited { .. }
+                                | session::SessionStatus::Failed { .. }
+                        )
+                })
+                .count();
             // O que a confirmação conta é o que o "Encerrar" encerra: a sessão
             // ou o run que começa com ela na tela fica (D6 fatia 3). O pool
             // antes dos runs: o run que começa entre as duas leituras para
@@ -12426,7 +12756,7 @@ fn ask_kill_all(app: &tauri::AppHandle) {
             let counted = KillAllCount::read(&app, &state);
             let previous = daemon::previous::find(&daemon::resolve_daemon_socket_path());
             let older = previous.iter().map(|p| p.alive.len()).sum();
-            let Some(prompt) = quit::kill_all_prompt(own, older, ssh) else {
+            let Some(prompt) = quit::kill_all_prompt(own, older, ssh, on_host) else {
                 KILL_ALL_ASKING.store(false, Ordering::SeqCst);
                 return;
             };
@@ -12775,6 +13105,7 @@ fn ask_quit_off_main(app: &tauri::AppHandle) {
 fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPrompt> {
     let runs = app.try_state::<orbit::run::SharedRuns>();
     let mut remote = Vec::new();
+    let mut on_host = 0;
     for session in state.sessions.list() {
         let id = session.id;
         if !state.pty_pool.is_alive(id) {
@@ -12799,14 +13130,20 @@ fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPro
                 .as_ref()
                 .is_some_and(|runs| runs.is_process_session(&id.to_string())),
         };
-        if quit::is_busy(&snapshot) {
-            // A sessão do Orbit no daemon (agente, Terminal, Processo)
-            // continua: o run fica aberto e o boot a religa ao nó.
-            remote.push(state.pty_pool.survives_quit(id));
+        if !quit::is_busy(&snapshot) {
+            continue;
         }
+        // R2 bloco 6: a sessão de host só é desanexada e continua lá.
+        if matches!(session.kind, SessionKind::Remote { .. }) {
+            on_host += 1;
+            continue;
+        }
+        // A sessão do Orbit no daemon (agente, Terminal, Processo)
+        // continua: o run fica aberto e o boot a religa ao nó.
+        remote.push(state.pty_pool.survives_quit(id));
     }
     let (kept, killed) = quit::split(&remote);
-    quit::prompt(kept, killed)
+    quit::prompt(kept, killed, on_host)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -13159,13 +13496,20 @@ pub fn run() {
                 let control_app = app.handle().clone();
                 let control_handler: cli::server::ControlHandler =
                     Arc::new(move |request, connected| {
+                        // Com `idempotency_key`, repetir devolve a resposta
+                        // anterior em vez de digitar de novo.
                         if request.op == "run" {
-                            return cli_run(&control_app, &request, connected);
+                            return cli::idempotency::cache()
+                                .run(&request, || cli_run(&control_app, &request, connected));
                         }
                         if request.op == "send" {
-                            return cli_send(&control_app, &request, connected);
+                            return cli::idempotency::cache()
+                                .run(&request, || cli_send(&control_app, &request, connected));
                         }
-                        if matches!(request.op.as_str(), "focus" | "close" | "resize") {
+                        if matches!(
+                            request.op.as_str(),
+                            "focus" | "close" | "resize" | "zoom" | "swap" | "move"
+                        ) {
                             return cli_layout(&control_app, &request);
                         }
                         let state = control_app.state::<AppState>();
@@ -13176,9 +13520,19 @@ pub fn run() {
                             |id| state.pty_pool.scrollback_lines(id),
                         )
                     });
-                match cli::server::ControlServer::bind(
+                let events_app = app.handle().clone();
+                let events = cli::server::EventsFeed {
+                    hub: cli::events::hub().clone(),
+                    state: Arc::new(move || {
+                        let state = events_app.state::<AppState>();
+                        let (generation, layout) = state.layout.versioned_state();
+                        (generation, layout, state.sessions.list())
+                    }),
+                };
+                match cli::server::ControlServer::bind_with_events(
                     &cli::resolve_control_socket_path(),
                     control_handler,
+                    Some(events),
                 ) {
                     Ok(server) => {
                         app.manage(server);
@@ -13668,6 +14022,11 @@ pub fn run() {
             split_pane,
             close_pane,
             focus_pane,
+            toggle_pane_zoom,
+            swap_panes,
+            move_pane,
+            focus_direction,
+            focus_back,
             set_split_ratio,
             get_pref,
             ack_drift_warning,
@@ -13832,6 +14191,24 @@ mod tests {
         assert!(!marks.is_detached(id));
     }
 
+    /// "Reconectar" numa aba do boot aberta em outro TYBA: a volta anexa
+    /// e a aba ganha a faixa e a confirmação de fechar (decisão 5), sem
+    /// perder a marca de desanexada.
+    #[test]
+    fn a_volta_com_outro_cliente_la_poe_a_marca_de_outro_tyba() {
+        let id = uuid::Uuid::new_v4();
+        let mut marks = RemoteMarks::default();
+        marks.came_back(id, false);
+        assert!(!marks.elsewhere.contains(&id), "sozinha não tem faixa");
+        marks.came_back(id, true);
+        assert!(marks.elsewhere.contains(&id), "outro TYBA anexado lá");
+
+        let gone = uuid::Uuid::new_v4();
+        marks.detaching(gone);
+        marks.came_back(gone, true);
+        assert!(marks.is_detached(gone), "a sonda tardia segue só soltando");
+    }
+
     /// Gate do #490 (dono, 2026-12-01): o shell da grade que o "Encerrar
     /// todas as sessões" derrubou fica na aba mostrando o fim — layout igual,
     /// sessão no banco. O que saiu sozinho (`exit`) fecha a aba, como antes.
@@ -13961,6 +14338,45 @@ mod tests {
         assert!(orphans_to_kill(&orphans, trust, Some(&none), || true).is_empty());
     }
 
+    /// R2 bloco 6 (decisões 6 e 8): a aba de host religa sozinha só com o
+    /// "Retomar" do arranque e host que não pede senha.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_host_tab_comes_back_alone_only_with_resume_and_no_password() {
+        use session::StartupMode::{Fresh, KeepLayout, Resume};
+        let (a1, a2, b, gone) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        let detached = vec![
+            (a1, "senha".to_string()),
+            (a2, "senha".to_string()),
+            (b, "chave".to_string()),
+            (gone, "apagado".to_string()),
+        ];
+        let alias_of = |h: &str| (h != "apagado").then(|| format!("{h}-alias"));
+        let checks = std::cell::Cell::new(0);
+        let plan = remote_boot_plan(Resume, &detached, alias_of, |alias| {
+            checks.set(checks.get() + 1);
+            alias == "senha-alias"
+        });
+        assert_eq!(
+            plan,
+            vec![(a1, false), (a2, false), (b, true), (gone, true)]
+        );
+        assert_eq!(checks.get(), 2, "um `ssh -O check` por host, não por aba");
+        for mode in [KeepLayout, Fresh] {
+            let plan = remote_boot_plan(mode, &detached, alias_of, |_| {
+                checks.set(checks.get() + 1);
+                false
+            });
+            assert!(plan.iter().all(|(_, alone)| !alone));
+        }
+        assert_eq!(checks.get(), 2, "sem \"Retomar\", nenhum `ssh -O check`");
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_boot_sorts_the_daemon_ptys_and_skips_another_instances() {
@@ -13972,7 +14388,8 @@ mod tests {
             cols: 80,
             rows: 24,
             exited: None,
-            meta: None,
+            // Todo pane desta máquina nasce com o token (sintético aqui).
+            meta: Some(daemon::protocol::Opaque("token-sintetico".into())),
             sweep,
             attached,
         };
@@ -13998,6 +14415,17 @@ mod tests {
             exited: Some(Some(1)),
             ..info(Sweep::OnKill, false)
         };
+        // R2 bloco 6: aberta aqui por um TYBA de outra máquina (sem `meta`),
+        // desanexada (o ⌘Q de lá) — viva ou já encerrada.
+        let foreign = PtyInfo {
+            meta: None,
+            ..info(Sweep::Never, false)
+        };
+        let foreign_gone = PtyInfo {
+            meta: None,
+            exited: Some(Some(0)),
+            ..info(Sweep::Never, false)
+        };
         let known = [
             grid_free.id,
             grid_other.id,
@@ -14016,6 +14444,8 @@ mod tests {
                 grid_gone.clone(),
                 grid_gone_other,
                 orbit_gone.clone(),
+                foreign.clone(),
+                foreign_gone.clone(),
             ],
             |id| known.contains(&id),
         );
@@ -14043,6 +14473,71 @@ mod tests {
         let mut want = vec![stranger.id, stranger_gone.id];
         want.sort();
         assert_eq!(orphans, want);
+        // A sessão de outra máquina não é órfã daqui, nem aba desta grade.
+        for theirs in [foreign.id, foreign_gone.id] {
+            assert!(!sorted.grid_orphans.contains(&theirs));
+            assert!(!sorted.grid_alive.contains(&theirs));
+            assert!(!sorted.grid_gone.contains(&theirs));
+        }
+    }
+
+    /// Gate do bloco 6: host = esta máquina. A aba de host deste banco
+    /// aparece na lista do daemon local (mesmo socket), viva ou encerrada:
+    /// o boot da grade não a religa, não a esquece nem a mata.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_boot_of_the_local_grid_never_takes_a_host_session() {
+        use daemon::protocol::{PtyInfo, Sweep};
+        let info = |exited| PtyInfo {
+            label: None,
+            id: uuid::Uuid::new_v4(),
+            pid: None,
+            cols: 80,
+            rows: 24,
+            exited,
+            meta: None,
+            sweep: Sweep::Never,
+            attached: false,
+        };
+        let (alive, ended) = (info(None), info(Some(Some(0))));
+        let remote = SessionKind::Remote {
+            host_id: "h1".into(),
+        };
+        let kinds =
+            std::collections::HashMap::from([(alive.id, remote.clone()), (ended.id, remote)]);
+        let known = |id| local_grid_knows(kinds.get(&id));
+        let sorted = sort_boot_ptys(vec![alive.clone(), ended.clone()], known);
+        assert_eq!(sorted, BootPtys::default());
+        assert!(local_grid_knows(Some(&SessionKind::Shell)));
+        assert!(!local_grid_knows(None));
+    }
+
+    /// Gate do bloco 6: no ⌘Q a saída da aba de host é `Quit` (o
+    /// `session_exited` para e não grava `Exited`); fora dele, saída. A aba
+    /// local nunca passa por aqui.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_host_exit_during_quit_is_not_written_as_ended() {
+        let remote = SessionKind::Remote {
+            host_id: "h1".into(),
+        };
+        let pool = pty::PtyPool::new();
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            host_exit_of(&pool, &remote, id),
+            Some(pty::HostExit::Exited)
+        );
+        pool.detach_daemon(std::time::Duration::from_millis(10));
+        assert_eq!(host_exit_of(&pool, &remote, id), Some(pty::HostExit::Quit));
+        assert_eq!(host_exit_of(&pool, &SessionKind::Shell, id), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn at_boot_a_host_session_open_in_another_tyba_stays_with_it() {
+        assert!(boot_leaves_it(true, true));
+        assert!(!boot_leaves_it(true, false));
+        assert!(!boot_leaves_it(false, true), "o Reconectar anexa");
     }
 
     /// Nó Terminal (sessão efêmera): o histórico dele responde, o mais
@@ -15085,6 +15580,7 @@ mod tests {
                 view: None,
                 active_pane: None,
                 root: Some(root),
+                zoomed: None,
                 created_at: chrono::Utc::now(),
             })
             .collect();
