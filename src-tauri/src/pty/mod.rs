@@ -3084,28 +3084,38 @@ impl PtyPool {
     /// O nome da aba mudou (v7, decisão 13 do R2): o daemon que segura a
     /// sessão troca o `label` que a lista de outro TYBA mostra. A aba de host
     /// manda pela fila (nunca rede sob o lock nem na main thread); a do
-    /// daemon local, direto. Sessão fora de daemon: nada a fazer. Quem chama
-    /// já redigiu.
+    /// daemon local, direto, fora do lock `ptys` (um daemon travado não
+    /// segura o pool). Sessão fora de daemon: nada a fazer. Quem chama já
+    /// redigiu.
     pub fn relabel(&self, id: PtyId, label: Option<String>) {
-        let ptys = self.ptys.lock();
-        let Some(handle) = ptys.get(&id) else {
-            return;
-        };
-        if let Some(host) = &handle.on_host {
-            host.send(HostOp::Label(label));
-            return;
-        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
+        let local = {
+            let ptys = self.ptys.lock();
+            let Some(handle) = ptys.get(&id) else {
+                return;
+            };
+            if let Some(host) = &handle.on_host {
+                host.send(HostOp::Label(label));
+                return;
+            }
             let master: &dyn MasterPty = &*handle.master;
-            if let Some(local) = master.downcast_ref::<crate::daemon::client::DaemonMaster>() {
-                if let Err(e) = local.set_label(label) {
-                    eprintln!("sessão {id}: nome não gravado no daemon ({e})");
-                }
+            master
+                .downcast_ref::<crate::daemon::client::DaemonMaster>()
+                .map(|m| m.labeler())
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some((client, pty)) = local {
+            if let Err(e) = client.set_label(pty, label) {
+                eprintln!("sessão {id}: nome não gravado no daemon ({e})");
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = label;
+        {
+            let ptys = self.ptys.lock();
+            if let Some(host) = ptys.get(&id).and_then(|h| h.on_host.as_ref()) {
+                host.send(HostOp::Label(label));
+            }
+        }
     }
 
     /// O shell da sessão está no prompt: a integração (OSC 133) diz que o

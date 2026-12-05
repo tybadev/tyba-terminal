@@ -13,7 +13,8 @@ import {
 } from "./ipc";
 import { changedLabels } from "./labelDiff";
 
-/** O nome da aba de cada sessão de terminal (aba de conteúdo fica de fora). */
+/** O nome de cada sessão de terminal como a aba o mostraria só com ela
+ * (aba de conteúdo fica de fora). */
 export function sessionLabels(
   workspaces: { tabs: Tab[] }[],
   sessions: Map<SessionId, Session>,
@@ -23,8 +24,12 @@ export function sessionLabels(
   for (const workspace of workspaces) {
     for (const tab of workspace.tabs) {
       if (!tab.root || tab.view) continue;
-      const label = tabLabel(tab, sessions, cwds);
-      for (const id of leafSessions(tab.root)) labels.set(id, label);
+      // A pasta de cada sessão é a dela: numa aba dividida entre um painel
+      // local e um do servidor, o nome da pasta local não vai para lá.
+      for (const id of leafSessions(tab.root)) {
+        const own = cwds[id];
+        labels.set(id, tabLabel(tab, sessions, own ? { [id]: own } : {}));
+      }
     }
   }
   return labels;
@@ -34,13 +39,20 @@ export function useDaemonLabels(
   workspaces: { tabs: Tab[] }[],
   sessions: Session[],
   cwds: Record<string, SessionCwd>,
+  epochs: Map<SessionId, number>,
 ): void {
-  const sent = useRef(new Map<SessionId, string>());
+  const sent = useRef(new Map<string, string>());
   useEffect(() => {
     const byId = new Map(sessions.map((s) => [s.id, s] as const));
-    for (const [id, label] of changedLabels(sessionLabels(workspaces, byId, cwds), sent.current)) {
-      // O nome é enfeite: falhar não avisa ninguém.
-      void sessionSetLabel(id, label).catch(() => {});
+    // A época do pane entra na chave: o PTY novo no mesmo id (retomar o
+    // agente) nasce com o título da sessão, e o nome da aba vai de novo.
+    const keyed = new Map<string, string>();
+    for (const [id, label] of sessionLabels(workspaces, byId, cwds)) {
+      keyed.set(`${id}\u0000${epochs.get(id) ?? 0}`, label);
     }
-  }, [workspaces, sessions, cwds]);
+    for (const [key, label] of changedLabels(keyed, sent.current)) {
+      // O nome é enfeite: falhar não avisa ninguém.
+      void sessionSetLabel(key.split("\u0000")[0], label).catch(() => {});
+    }
+  }, [workspaces, sessions, cwds, epochs]);
 }

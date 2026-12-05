@@ -2724,7 +2724,7 @@ export default function App() {
     {},
   );
   // v7, decisão 13 do R2: o daemon lista cada sessão pelo nome da aba.
-  useDaemonLabels(layout.workspaces, sessions, sessionCwds);
+  useDaemonLabels(layout.workspaces, sessions, sessionCwds, paneEpochs);
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];

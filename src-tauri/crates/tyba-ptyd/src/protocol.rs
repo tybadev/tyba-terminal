@@ -100,8 +100,8 @@ pub enum Request {
         meta: Option<Opaque>,
         #[serde(default)]
         sweep: Sweep,
-        /// O nome da aba no app que criou (decisão 13 do R2): sem subir a
-        /// versão, como todo campo novo. Fora do formato, o daemon descarta.
+        /// O nome da aba no app que criou (decisão 13 do R2, v7); o `Label`
+        /// troca depois. Fora do formato, o daemon descarta.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },

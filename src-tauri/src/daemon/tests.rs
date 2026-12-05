@@ -1484,7 +1484,7 @@ fn the_label_request_renames_and_the_daemon_checks_it() {
 }
 
 /// Sem `label`, o fio não muda (campo omitido) e o cabeçalho sem ele lê
-/// `None`: app e daemon da mesma v6 de antes seguem se entendendo.
+/// `None`. Só a forma do serde: entre v6 e v7 quem recusa é o `hello`.
 #[test]
 fn a_missing_label_keeps_the_wire_as_it_was() {
     let header = br#"{"op":"spawn","seq":1,"id":"00000000-0000-0000-0000-000000000001","argv":["/bin/sh"],"env":[],"cwd":null,"cols":80,"rows":24}"#;

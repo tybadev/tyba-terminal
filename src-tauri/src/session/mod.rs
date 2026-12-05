@@ -800,7 +800,7 @@ impl SessionManager {
     ) -> Result<Session, PtyError> {
         let client = Arc::clone(link.client());
         // Decisão 13: a lista de outro TYBA mostra a sessão pelo nome da aba.
-        spawn.label = Some(alias.to_string());
+        spawn.label = Some(redact::redact(alias).into_owned());
         // Regra 18: o histórico do que for digitado ali é do Host.
         crate::history::bind_session_host(&id.to_string(), &host_id);
         // Regra 25: o `$PATH` que o shell de lá reportar é do servidor; sem

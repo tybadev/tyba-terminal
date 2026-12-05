@@ -1235,9 +1235,9 @@ impl DaemonMaster {
         self.client.line_echo(self.id)
     }
 
-    /// O nome da aba mudou (v7).
-    pub fn set_label(&self, label: Option<String>) -> Result<(), String> {
-        self.client.set_label(self.id, label)
+    /// Quem troca o nome da aba (v7), para chamar fora do lock do pool.
+    pub fn labeler(&self) -> (Arc<DaemonClient>, Uuid) {
+        (Arc::clone(&self.client), self.id)
     }
 }
 
