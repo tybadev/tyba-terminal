@@ -533,6 +533,14 @@ struct Attachment {
     keep: Option<Keep>,
 }
 
+/// O nome de uma sessão lido do daemon de outra máquina (R2, gate do 4a):
+/// aquele daemon não passou pelo filtro deste build, então o app confere de
+/// novo (`clean_label`) e redige antes de o nome ir à tela.
+pub(crate) fn foreign_label(label: Option<String>) -> Option<String> {
+    super::protocol::clean_label(label)
+        .map(|label| crate::session::redact::redact(&label).into_owned())
+}
+
 /// A conexão de dados de um PTY: `attach` (o anel volta na resposta e entra
 /// na frente da fila) e, depois, a saída dele até o `Exit`. Cada pedaço
 /// espera vaga na fila do leitor; o `Exit` (ou a queda da conexão) solta a
@@ -1074,6 +1082,7 @@ impl DaemonClient {
                     for pty in &mut ptys {
                         pty.pid = None;
                         pty.meta = None;
+                        pty.label = foreign_label(pty.label.take());
                     }
                 }
                 Ok(ptys)

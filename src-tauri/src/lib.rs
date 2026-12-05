@@ -2497,6 +2497,78 @@ async fn remote_session_create(
     .await
 }
 
+/// A sessão aberta e se outro app está ligado a ela agora (a faixa da
+/// decisão 3 do R2).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(serde::Serialize)]
+struct RemoteOpened {
+    session: Session,
+    elsewhere: bool,
+}
+
+/// R2 bloco 4: abre aqui a sessão `id` que já vive no daemon do host (de
+/// outro TYBA, ou deste antes). A tela volta pelo anel. Só abre a que a
+/// lista de lá tem viva e fora do Orbit de lá (decisão 4), e nunca um id que
+/// já é de uma sessão deste app.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_session_open(
+    app: AppHandle,
+    host_id: String,
+    id: SessionId,
+) -> Result<RemoteOpened, crate::error::AppError> {
+    remote_daemon_blocking(move || {
+        let state = app.state::<AppState>();
+        let alias = remote_host_alias(&state, &host_id)?;
+        let links = app
+            .try_state::<crate::remote::link::Links>()
+            .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
+        let link = links
+            .connect(&host_id, &alias)
+            .map_err(|e| e.to_app_error())?;
+        link.room_for_session().map_err(|e| e.to_app_error())?;
+        let list = link.client().list().map_err(|e| {
+            crate::error::AppError::new("remote.daemon_failed")
+                .with("detail", session::redact::redact(&e).into_owned())
+        })?;
+        let here = state.sessions.get(id).is_some() || state.pty_pool.is_alive(id);
+        let info = crate::remote::open::pick(list, id, here)
+            .map_err(|refused| crate::error::AppError::new(refused.code()))?;
+        let exit_app = app.clone();
+        let session = state
+            .sessions
+            .open_remote_session(
+                app.clone(),
+                &state.pty_pool,
+                &info,
+                host_id,
+                &alias,
+                link,
+                move |id| session_exited(&exit_app, id),
+            )
+            .map_err(|e| {
+                crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+            })?;
+        Ok(RemoteOpened {
+            session,
+            elsewhere: info.attached,
+        })
+    })
+    .await
+}
+
+/// O cliente Windows não tem ControlMaster (fora do 2.0).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+async fn remote_session_open(
+    host_id: String,
+    id: SessionId,
+) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, id);
+    Err(crate::error::AppError::new("remote.unsupported_platform")
+        .with("detail", "o remoto só existe no TYBA de macOS e Linux"))
+}
+
 /// O cliente Windows não tem ControlMaster (fora do 2.0).
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[tauri::command]
@@ -12877,6 +12949,7 @@ pub fn run() {
             ssh_typed_host,
             remote_daemon_hello_list,
             remote_session_create,
+            remote_session_open,
             remote_daemon_states,
             remote_daemon_check,
             remote_daemon_install,

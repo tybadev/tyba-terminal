@@ -80,6 +80,14 @@ pub struct RemoteSession {
     pub alive: bool,
     pub exit_code: Option<i32>,
     pub attached: bool,
+    /// O nome que o TYBA que a criou gravou (v7), conferido e redigido aqui.
+    /// Texto puro: a tela não interpreta nada dele.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Do Orbit do TYBA de lá (`sweep ≠ Never`): aparece, mas não abre
+    /// (decisão 4). Fica fora do nome, como o `attached`.
+    #[serde(default)]
+    pub orbit: bool,
 }
 
 impl From<PtyInfo> for RemoteSession {
@@ -91,6 +99,8 @@ impl From<PtyInfo> for RemoteSession {
             alive: info.exited.is_none(),
             exit_code: info.exited.flatten(),
             attached: info.attached,
+            label: crate::daemon::client::foreign_label(info.label),
+            orbit: info.sweep != tyba_ptyd::protocol::Sweep::Never,
         }
     }
 }

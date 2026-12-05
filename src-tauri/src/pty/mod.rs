@@ -1861,6 +1861,63 @@ impl PtyPool {
         spawned
     }
 
+    /// R2 bloco 4: abre aqui uma sessão que já vive no daemon de um host
+    /// (criada por outro TYBA, ou por este antes). A tela se refaz pelo anel
+    /// em modo replay, como no [`PtyPool::reattach`]; o resto é o caminho do
+    /// [`PtyPool::spawn_on_host`]. Se a aba não abrir, a sessão segue lá:
+    /// ela não nasceu aqui, então nada é morto.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn attach_on_host<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
+        info: &crate::daemon::protocol::PtyInfo,
+        client: &Arc<crate::daemon::client::DaemonClient>,
+        keep: Box<dyn std::any::Any + Send + Sync>,
+        kind: &SessionKind,
+        on_exit: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), PtyError> {
+        if !client.is_remote() {
+            return Err(PtyError::Spawn(
+                "a sessão de host só abre pelo daemon remoto".into(),
+            ));
+        }
+        let session_id = info.id;
+        let back = client
+            .reattach(info)
+            .map_err(|e| PtyError::Spawn(format!("daemon do host: {e}")))?;
+        let cut = ReplayCut {
+            ring: back.ring,
+            seen: back.seen,
+            started_at_ms: None,
+            lost: back.lost,
+        };
+        let (resizer, asker, namer) = (Arc::clone(client), Arc::clone(client), Arc::clone(client));
+        let on_host = HostOps {
+            resize: Box::new(move |cols, rows| resizer.resize_pty(session_id, cols, rows)),
+            line_echo: Box::new(move || asker.line_echo(session_id)),
+            label: Box::new(move |label| namer.set_label(session_id, label)),
+            keep,
+        };
+        self.spawn_inner(
+            app,
+            session_id,
+            CommandBuilder::new(""),
+            None,
+            None,
+            info.cols,
+            info.rows,
+            kind,
+            None,
+            Transport::Raw,
+            Some(Born {
+                pair: back.pair,
+                replay: Some(cut),
+                host: Some(on_host),
+            }),
+            on_exit,
+        )
+    }
+
     /// ⌘Q com o daemon (D4): as sessões que moram nele saem do pool SEM
     /// morrer. A saída de cada uma é cortada, a thread emissora processa o
     /// que já tinha chegado e acaba sem `on_exit` (espera até `wait` no

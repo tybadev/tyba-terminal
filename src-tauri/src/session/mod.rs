@@ -837,6 +837,54 @@ impl SessionManager {
         ))
     }
 
+    /// R2 bloco 4: abre aqui a sessão `info` que já vive no daemon do host
+    /// (o [`crate::remote::open::pick`] já a conferiu). O título é o nome que
+    /// o TYBA que a criou gravou, já limpo e redigido pelo cliente; sem ele,
+    /// o alias do host.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_remote_session(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        info: &crate::daemon::protocol::PtyInfo,
+        host_id: String,
+        alias: &str,
+        link: Arc<crate::remote::link::Link>,
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
+        let id = info.id;
+        let client = Arc::clone(link.client());
+        crate::history::bind_session_host(&id.to_string(), &host_id);
+        crate::completion::binary::set_remote_names(&id.to_string(), Vec::new());
+        let kind = SessionKind::Remote { host_id };
+        if let Err(e) = pty_pool.attach_on_host(
+            app.clone(),
+            info,
+            &client,
+            Box::new(link),
+            &kind,
+            Box::new(move || on_exit(id)),
+        ) {
+            crate::history::forget_session_host(&id.to_string());
+            crate::completion::binary::forget_reported(&id.to_string());
+            return Err(e);
+        }
+        let title = info.label.clone().unwrap_or_else(|| alias.to_string());
+        Ok(self.register_spawned(
+            &app,
+            id,
+            kind,
+            title,
+            None,
+            None,
+            None,
+            SessionOwner::Grid,
+            ConnectionState::Live,
+            None,
+        ))
+    }
+
     /// Sobe um Cano. `lifecycle` é `Some` para quem começa um ciclo (primeira
     /// conexão, boot); o respawn de uma queda passa `None` e herda o que está
     /// em curso. `on_exit` recebe o desfecho que o observador do marco viu.
