@@ -324,6 +324,17 @@ interface Props {
    * sem ação: nada de reabrir nem retomar aqui. Vence as outras.
    */
   elsewhere?: boolean;
+  /**
+   * Sessão no daemon de um Host (R2): o alias dele. Os estados de conexão
+   * dizem o Host (quadro 2 do RemotoR2).
+   */
+  remoteHost?: string | null;
+  /** Decisão 3: também aberta em outro TYBA (faixa âmbar, sem ação). */
+  remoteElsewhere?: boolean;
+  /** Quadro 2f: a sessão de lá acabou; `code` nulo quando não se sabe. */
+  remoteEnded?: { code: number | null; onReopen: () => void } | null;
+  /** Decisão 10: agente visto na aba de host, onde só o pre-push vale. */
+  remoteGuard?: { onGotIt: () => void; onQuiet: () => void } | null;
   onEndPrevious?: () => void;
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
@@ -548,6 +559,10 @@ export function TerminalView({
   resumeNotice,
   previousVersion = false,
   elsewhere = false,
+  remoteHost = null,
+  remoteElsewhere = false,
+  remoteEnded = null,
+  remoteGuard = null,
   onEndPrevious,
   previousError = null,
   onReopenShell,
@@ -1471,6 +1486,40 @@ export function TerminalView({
         message={i18n.t(remoteNotice.messageKey, remoteNotice.params)}
       />
     )}
+    {remoteHost && remoteElsewhere && rect && visible && !exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="amber"
+        icon={<Info size={12} weight="fill" />}
+        message={i18n.t("remoteElsewhereNotice")}
+      />
+    )}
+    {remoteHost && remoteGuard && rect && visible && !exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="amber"
+        icon={<ShieldSlash size={12} weight="fill" />}
+        message={i18n.t("remoteGuardNotice", { host: remoteHost })}
+        actionLabel={i18n.t("remoteGuardGotIt")}
+        onAction={remoteGuard.onGotIt}
+        dismissLabel={i18n.t("remoteGuardQuiet", { host: remoteHost })}
+        onDismiss={remoteGuard.onQuiet}
+      />
+    )}
+    {remoteHost && remoteEnded && rect && visible && exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="cyan"
+        icon={<ArrowCounterClockwise size={12} weight="bold" />}
+        message={
+          remoteEnded.code === null
+            ? i18n.t("remoteEndedNotice", { host: remoteHost })
+            : i18n.t("remoteEndedNoticeCode", { host: remoteHost, code: remoteEnded.code })
+        }
+        actionLabel={i18n.t("remoteEndedReopen")}
+        onAction={remoteEnded.onReopen}
+      />
+    )}
     {paneCard && rect && visible && !exited && (
       <div
         className="pointer-events-none z-10 flex flex-col justify-end [&>*]:pointer-events-auto"
@@ -1590,6 +1639,7 @@ export function TerminalView({
         knownHostsCommand={knownHostsCommand ?? null}
         onRetry={onReconnect}
         onEditHost={onEditHost}
+        host={remoteHost}
       />
     )}
     <ContextMenu

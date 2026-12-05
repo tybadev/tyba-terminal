@@ -675,13 +675,23 @@ export const REMOTE_HOSTS: Host[] = [
   sshHost({ id: "host-stage", alias: "stage-06", hostname: "stage-06.exemplo", username: "deploy", port: 22, position: 5 }),
 ];
 
-const remoteSession = (id: string, cols: number, rows: number, alive: boolean, attached: boolean) => ({
+const remoteSession = (
+  id: string,
+  cols: number,
+  rows: number,
+  alive: boolean,
+  attached: boolean,
+  label: string | null = null,
+  orbit = false,
+) => ({
   id,
   cols,
   rows,
   alive,
   exit_code: alive ? null : 0,
   attached,
+  label,
+  orbit,
 });
 
 export const REMOTE_DAEMONS: Record<string, RemoteHostDaemon> = {
@@ -697,10 +707,13 @@ export const REMOTE_DAEMONS: Record<string, RemoteHostDaemon> = {
         socket_dir: "/tmp/tyba-channel-1000/",
         linger: false,
         link: "forwarded",
+        // Quadro 4 do RemotoR2: a "api" é a sessão do pane do preview (aberta aqui).
         sessions: [
-          remoteSession("7f3a91c2-0000-4000-8000-000000000001", 132, 38, true, true),
-          remoteSession("b04e6d17-0000-4000-8000-000000000002", 120, 36, true, false),
-          remoteSession("e91c0a5f-0000-4000-8000-000000000003", 80, 24, false, false),
+          remoteSession(ID.prod, 132, 38, true, true, "api"),
+          remoteSession("c51d0e88-0000-4000-8000-000000000004", 120, 36, true, true, "deploy-log"),
+          remoteSession("a20f7b3e-0000-4000-8000-000000000005", 120, 36, true, false, "migração-db"),
+          remoteSession("b04e6d17-0000-4000-8000-000000000002", 100, 30, true, false, null, true),
+          remoteSession("e91c0a5f-0000-4000-8000-000000000003", 80, 24, false, false, "build"),
         ],
       },
     },

@@ -7,6 +7,7 @@ import { EditorView } from "@codemirror/view";
 import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
+import type { Session } from "../lib/ipc";
 import type { setup } from "./core";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
 import { GIT_SESSION, REMOTE_DAEMONS, REMOTE_HOSTS, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
@@ -48,6 +49,15 @@ const REMOTE_PANE_SETUP: Parameters<typeof setup>[0] = {
   workspace: "ws-prod-01",
   sessions: { [ID.prod]: { kind: { type: "ssh", host_id: "host-build" }, title: "build-01" } },
 };
+
+// RemotoR2: a aba de sessão no daemon de build-01 (a do preview, virada remota).
+const daemonTab = (patch: Partial<Session> = {}): Parameters<typeof setup>[0] => ({
+  ...REMOTE_SETUP,
+  workspace: "ws-prod-01",
+  sessions: {
+    [ID.prod]: { kind: { type: "remote", host_id: "host-build" }, title: "api", connection: "live", ...patch },
+  },
+});
 
 /** Configurações › Integrações, rolada até Hosts SSH. */
 async function remoteSettings() {
@@ -100,6 +110,16 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
   // Quadros 1 e 3: a sessão integrada de build-01 (a SSH do preview, renomeada).
   "pane-remote-offer": REMOTE_PANE_SETUP,
   "pane-remote-installed": REMOTE_PANE_SETUP,
+  // Quadro 3 do RemotoR2: ⌘T › Conexões com o daemon de build-01.
+  "new-session-remote": REMOTE_SETUP,
+  // Quadros 1, 2, 5 e 7 do RemotoR2: a aba de sessão no daemon.
+  "pane-daemon-live": daemonTab(),
+  "pane-daemon-connecting": daemonTab({ connection: "connecting" }),
+  "pane-daemon-reconnecting": daemonTab({ connection: "reconnecting" }),
+  "pane-daemon-dropped": daemonTab({ connection: "dropped" }),
+  "pane-daemon-ended": daemonTab({ status: { state: "exited", code: 0 } }),
+  "pane-daemon-elsewhere": { ...daemonTab(), remoteElsewhere: [ID.prod] },
+  "pane-daemon-guard": daemonTab({ observed: { agent: "claude", state: null } }),
   files: {
     workspace: "ws-tyba-terminal",
     files: {
@@ -190,6 +210,7 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     const remove = await waitFor(() => byText("button", /^Remover do servidor$/));
     remove.click();
   },
+  "new-session-remote": () => menu("newSession"),
   "pane-remote-offer": () =>
     emit("remote-daemon://offer", { session_id: ID.prod, host_id: "host-build", target: "linux_x86_64" }),
   "pane-remote-installed": () =>
