@@ -122,7 +122,21 @@ export function TerminalNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
             <LiveChip>{t("orbitTerminalLive")}</LiveChip>
           </>
         ) : (
-          false
+          // Quadro TerminaisAoVivo V4: fechado, o Abrir no cabeçalho ao lado
+          // da tinta "fechado" (o Abrir do corpo fica).
+          <>
+            <button
+              type="button"
+              disabled={opening}
+              onClick={openNow}
+              className="nodrag shrink-0 rounded-[6px] px-2 py-px text-[11px] whitespace-nowrap text-tyba-text-muted shadow-[inset_0_0_0_1px_var(--tyba-line)] hover:text-tyba-text disabled:opacity-60"
+            >
+              {t("orbitTerminalOpen")}
+            </button>
+            <span className="inline-flex shrink-0 items-center rounded-full bg-tyba-text-muted/[.12] px-2 py-0.5 text-[10.5px] whitespace-nowrap text-tyba-text-muted">
+              {t("orbitTerminalClosedTint")}
+            </span>
+          </>
         )
       }
       meta={footer.length > 0 ? footer : undefined}
