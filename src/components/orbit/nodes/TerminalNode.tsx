@@ -63,7 +63,11 @@ export function TerminalNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
       </div>
     ),
     inboxLine && (
-      <div key="inbox" className="truncate text-tyba-amber">
+      <div
+        key="inbox"
+        className={`truncate ${inboxLine.lost ? "text-tyba-red" : "text-tyba-amber"}`}
+        title={inboxLine.lost ? liveRun?.nodes[id]?.undelivered ?? undefined : undefined}
+      >
         {t(inboxLine.key, inboxLine.params)}
       </div>
     ),

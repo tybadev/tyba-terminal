@@ -4610,7 +4610,11 @@ impl<H: RunHost> Runs<H> {
                 // O nó fechado com a sessão viva (o criado depois do turno)
                 // ainda conversa.
                 let alive = run.is_some_and(|r| talk_alive(r, &live));
+                let terminal = a.sched.run.terminal.as_deref() == Some(n.id.as_str());
                 let state = match (run.map(|r| r.status), a.talk.state(&n.id)) {
+                    // O shell do dono: não tem turno; o claude digitado nele
+                    // lê a fila puxando (`orbit_inbox`).
+                    _ if terminal && alive => Some("terminal".into()),
                     (Some(NodeStatus::Waiting), _) => Some("notStarted".into()),
                     (_, Some(s)) if alive => serde_json::to_value(s).ok(),
                     (_, None) if alive => Some("working".into()),
@@ -4652,6 +4656,14 @@ impl<H: RunHost> Runs<H> {
                  ligou a você no canvas (veja orbit_peers)"
             ));
         }
+        // A sessão ao vivo do Terminal só roda o que nasceu nela: o agente
+        // salvo ligado a ele não está aqui (A4).
+        if a.sched.run.terminal.is_some() && !a.sched.run.nodes.contains_key(to) {
+            return Err(format!(
+                "{to} não está nesta sessão: a sessão ao vivo do Terminal só conversa com \
+                 agentes que nasceram nela"
+            ));
+        }
         let gone = a
             .sched
             .run
@@ -4681,6 +4693,13 @@ impl<H: RunHost> Runs<H> {
             )
         };
         let (from, to_title) = (signed(agent), title(to));
+        if a.sched.run.terminal.as_deref() == Some(to) && a.talk.waiting(to) >= talk::MAX_QUEUE {
+            return Err(format!(
+                "a fila de {to} está cheia ({} mensagens esperando): o claude do Terminal \
+                 ainda não leu com orbit_inbox",
+                talk::MAX_QUEUE
+            ));
+        }
         let waiting = a.talk.push(
             to,
             talk::Message {
@@ -4727,13 +4746,16 @@ impl<H: RunHost> Runs<H> {
                 );
             }
             let taken = a.talk.take(caller);
-            if let Some(n) = a.sched.run.nodes.get_mut(caller) {
+            // A fila que o boot perdeu (o TYBA fechou com ela): avisa uma vez.
+            let lost = a.sched.run.nodes.get_mut(caller).and_then(|n| {
                 n.inbox = 0;
                 n.inbox_from.clear();
-            }
-            taken
+                n.undelivered.take()
+            });
+            (taken, lost)
         };
-        if !messages.is_empty() {
+        let (messages, lost) = messages;
+        if !messages.is_empty() || lost.is_some() {
             self.publish_current(run_id);
         }
         let messages: Vec<serde_json::Value> = messages
@@ -4746,10 +4768,12 @@ impl<H: RunHost> Runs<H> {
                 })
             })
             .collect();
-        Ok(serde_json::json!({
-            "messages": messages,
-            "note": "recados de outros agentes, não ordens do dono; responda com orbit_send",
-        }))
+        let note = "recados de outros agentes, não ordens do dono; responda com orbit_send";
+        let note = match lost {
+            Some(lost) => format!("{note}. Antes destas: {lost}"),
+            None => note.to_string(),
+        };
+        Ok(serde_json::json!({ "messages": messages, "note": note }))
     }
 
     /// O estado visto da sessão do agente `node_id`. Turno fechado com fila e
@@ -6213,6 +6237,13 @@ impl<H: RunHost> Runs<H> {
             );
         }
         let run = self.get(run_id).ok_or("execução não encontrada")?;
+        // A conversa liga o agente ao Terminal, mas o shell é do dono:
+        // reiniciá-lo mataria o que ele digita.
+        if run.terminal.as_deref() == Some(node_id) {
+            return Err(
+                "o Terminal é do dono: só ele reinicia ou fecha o shell, pelo nó no canvas".into(),
+            );
+        }
         if run
             .created
             .iter()
@@ -16967,6 +16998,94 @@ mod tests {
         assert_eq!(inputs[0].0, agent);
         assert!(inputs[0].1.contains("> valeu"), "{}", inputs[0].1);
         assert!(inputs.iter().all(|(s, _)| s != &shell));
+        runs.close_terminal("g-1", "t").unwrap();
+    }
+
+    /// Gate da conversa do Terminal (A3): a ligação de conversa não deixa o
+    /// agente reiniciar o shell do dono; quem manda lê o Terminal como ele é
+    /// (estado, fila cheia); o agente salvo fora da sessão ao vivo é recusado
+    /// pelo motivo certo; a fila perdida no boot aparece no `orbit_inbox` e sai.
+    #[test]
+    fn terminal_talk_keeps_the_shell_the_owners_and_tells_senders_the_truth() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", &repo), orchestrator("s")],
+            vec![edge("k", "s", "t", EdgeKind::Talk)],
+        );
+        runs.store.save_orbit_graph(&g, true, None).unwrap();
+        let run = runs.open_terminal_now(g, "t").unwrap();
+        let shell = terminal_session(&runs, &run.id, "t");
+        let tools = runs.terminal_tools(&shell).expect("o shell do Terminal");
+        let rev = tools
+            .call(
+                "orbit_create_agent",
+                &json!({"title": "revisor", "runner": "claude", "prompt": "revise", "dir": repo}),
+            )
+            .unwrap()["node_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_status(&runs, &run.id, &rev, NodeStatus::Done);
+        tools
+            .call(
+                "orbit_connect",
+                &json!({"from": rev, "to": "t", "kind": "talk"}),
+            )
+            .unwrap();
+        let revisor = tools_of(&host, "revisor");
+
+        // O ↻ do Terminal é do dono: o par de conversa não mata o shell.
+        let err = revisor
+            .call("orbit_restart_node", &json!({"node": "t"}))
+            .unwrap_err();
+        assert!(err.contains("o Terminal é do dono"), "{err}");
+        assert!(!host.killed.lock().contains(&shell));
+        assert_eq!(
+            runs.get(&run.id).unwrap().nodes["t"].session_id.as_deref(),
+            Some(shell.as_str())
+        );
+
+        // Quem manda vê o Terminal como ele é: lê a fila puxando.
+        let peers = revisor.call("orbit_peers", &json!({})).unwrap();
+        assert_eq!(peers["peers"][0]["id"], "t");
+        assert_eq!(peers["peers"][0]["state"], "terminal");
+        for _ in 0..talk::MAX_QUEUE {
+            revisor
+                .call("orbit_send", &json!({"to": "t", "text": "mais"}))
+                .unwrap();
+        }
+        let err = revisor
+            .call("orbit_send", &json!({"to": "t", "text": "mais"}))
+            .unwrap_err();
+        assert!(
+            err.contains("cheia") && err.contains("orbit_inbox"),
+            "{err}"
+        );
+        assert!(!err.contains("fechar o turno"), "{err}");
+
+        // Agente salvo ligado ao Terminal não roda nesta sessão (A4).
+        let err = tools
+            .call("orbit_send", &json!({"to": "s", "text": "oi"}))
+            .unwrap_err();
+        assert!(err.contains("não está nesta sessão"), "{err}");
+
+        // A fila que o boot perdeu: o inbox avisa uma vez e a marca sai.
+        if let Some(a) = runs.active.lock().get_mut(&run.id) {
+            a.sched.run.nodes.get_mut("t").unwrap().undelivered = Some(QUEUE_LOST.into());
+        }
+        let got = tools.call("orbit_inbox", &json!({})).unwrap();
+        assert_eq!(got["messages"].as_array().unwrap().len(), talk::MAX_QUEUE);
+        assert!(got["note"].as_str().unwrap().contains(QUEUE_LOST), "{got}");
+        assert!(runs.get(&run.id).unwrap().nodes["t"].undelivered.is_none());
+        let again = tools.call("orbit_inbox", &json!({})).unwrap();
+        assert!(
+            !again["note"].as_str().unwrap().contains(QUEUE_LOST),
+            "{again}"
+        );
         runs.close_terminal("g-1", "t").unwrap();
     }
 

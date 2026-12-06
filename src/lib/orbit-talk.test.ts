@@ -288,6 +288,16 @@ describe("fila do nó Terminal", () => {
     });
   });
 
+  test("a fila que o boot perdeu: a linha do não entregue, no lugar da fila", () => {
+    const lost = "o TYBA fechou com mensagens na fila: elas não chegaram";
+    const run = live({ inbox: 0, inboxFrom: {}, undelivered: `não entregue: ${lost}` });
+    expect(terminalInboxLine(run, "t", [], "claude")).toEqual({
+      key: "orbitUndelivered",
+      params: { reason: lost },
+      lost: true,
+    });
+  });
+
   test("fila vazia (leu) ou sem sessão: nada", () => {
     expect(terminalInboxLine(live({ inbox: 0, inboxFrom: {} }), "t", [], "claude")).toBeNull();
     expect(terminalInboxLine(null, "t", [], "claude")).toBeNull();

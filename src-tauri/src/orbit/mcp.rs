@@ -964,7 +964,8 @@ pub fn tool_list(caller: Caller) -> Vec<Value> {
             "name": "orbit_peers",
             "description": "List the agents linked to you by a talk link on the canvas: \
                 id, title, state (working, waiting = waiting for the owner, ready = turn \
-                ended, notStarted, gone) and how many messages wait for them.",
+                ended, notStarted, gone, terminal = the owner's Terminal, whose claude reads \
+                its queue with orbit_inbox) and how many messages wait for them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -976,7 +977,8 @@ pub fn tool_list(caller: Caller) -> Vec<Value> {
             "description": format!(
                 "Send a message to an agent linked to you by a talk link (see orbit_peers). \
                  It waits in a queue and is typed into their terminal when their turn ends, \
-                 marked as a message from you (never as the owner). Plain text, line \
+                 marked as a message from you (never as the owner); an owner's Terminal is \
+                 never typed into: its claude reads the queue with orbit_inbox. Plain text, line \
                  breaks allowed, up to {} characters; secrets are redacted; at most {} \
                  messages wait per agent.",
                 super::talk::MAX_MESSAGE_CHARS,

@@ -140,15 +140,19 @@ export function lineAuthor(line: string): { text: string; author: string } | nul
  * esperam e de quem. Nada é escrito no shell: com o agente digitado rodando,
  * ele lê com `orbit_inbox`; sem ele, o dono digita `claude`. `run` é a sessão
  * ao vivo do Terminal — quem manda nasceu nela, e o título vem do `created`.
- * Fila vazia, nada.
+ * A fila que o boot perdeu (`undelivered`) vem no lugar dela, como no nó
+ * Agente (`lost`: a linha vermelha), até o `orbit_inbox` ler. Fila vazia, nada.
  */
 export function terminalInboxLine(
   run: Pick<Run, "nodes" | "created"> | null,
   nodeId: string,
   nodes: readonly Titled[],
   hostedAgent: string | null,
-): Label | null {
+): (Label & { lost?: boolean }) | null {
   const nodeRun = run?.nodes[nodeId];
+  if (nodeRun?.undelivered) {
+    return { key: "orbitUndelivered", params: { reason: undeliveredReason(nodeRun.undelivered) }, lost: true };
+  }
   const count = nodeRun?.inbox ?? 0;
   if (!run || count === 0) return null;
   const all = [...nodes, ...(run.created ?? []).map((c) => c.node)];
