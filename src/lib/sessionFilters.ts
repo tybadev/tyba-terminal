@@ -64,3 +64,7 @@ export const sessionFilterValues = (
 
 export const activeSessionFilterCount = (filters: SessionFilters): number =>
   SESSION_FILTER_KEYS.filter((key) => filters[key] !== undefined).length;
+
+/** Tecla que tira o filtro de um chip aceso (o X é só do mouse). */
+export const isRemoveFilterKey = (key: string): boolean =>
+  key === "Backspace" || key === "Delete";

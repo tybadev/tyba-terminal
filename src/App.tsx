@@ -430,6 +430,7 @@ import { basename } from "@/lib/utils";
 import {
   SESSION_FILTER_STATES,
   activeSessionFilterCount,
+  isRemoveFilterKey,
   matchesSessionFilters,
   sessionFilterState,
   sessionFilterValues,
@@ -6465,6 +6466,12 @@ export default function App() {
       ended: <Stop size={16} />,
     } as Record<string, React.ReactNode>;
     const pick = (v: string) => setSessionFilters((prev) => ({ ...prev, [key]: v }));
+    const remove = () =>
+      setSessionFilters((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
     return (
       <DropdownMenu key={key}>
         <DropdownMenuTrigger asChild>
@@ -6480,19 +6487,25 @@ export default function App() {
               )
             }
             title={value === undefined ? undefined : `${label} ${labelOf(value)}`}
-            onRemove={() =>
-              setSessionFilters((prev) => {
-                const next = { ...prev };
-                delete next[key];
-                return next;
-              })
+            aria-label={
+              value === undefined
+                ? undefined
+                : t("sessionFilterActiveLabel", { label, value: labelOf(value) })
             }
+            // Pelo teclado, Backspace/Delete no chip aceso tira o filtro.
+            onKeyDown={(e) => {
+              if (value !== undefined && isRemoveFilterKey(e.key)) {
+                e.preventDefault();
+                remove();
+              }
+            }}
+            onRemove={remove}
           />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="w-[180px]">
           <DropdownMenuLabel>{label}</DropdownMenuLabel>
           {items.map((v) => (
-            <DropdownMenuItem key={v} onSelect={() => pick(v)} title={v}>
+            <DropdownMenuItem key={v} onSelect={() => pick(v)} title={labelOf(v)}>
               {key === "state" && stateIcon[v]}
               <span className="min-w-0 truncate">{labelOf(v)}</span>
             </DropdownMenuItem>
@@ -8048,9 +8061,22 @@ export default function App() {
                     {open && visibleGroups.length === 0 && (
                       <div className="tyba-vz mx-1 mb-1 mt-0.5 flex flex-col gap-1 rounded-[12px] px-3 py-3.5 text-[12px] leading-[17px] text-tyba-text-muted">
                         <b className="text-[12.5px] font-semibold text-tyba-text">
-                          {t("sidebarNoSessions")}
+                          {activeFilters > 0
+                            ? t("sessionFilterEmpty")
+                            : sessionQuery.trim()
+                              ? t("sessionSearchEmpty")
+                              : t("sidebarNoSessions")}
                         </b>
-                        <span>{t("sidebarNoSessionsHint")}</span>
+                        {activeFilters > 0 ? (
+                          <button
+                            onClick={() => setSessionFilters({})}
+                            className="self-start font-semibold text-tyba-blue hover:underline"
+                          >
+                            {t("sessionFilterClear")}
+                          </button>
+                        ) : (
+                          !sessionQuery.trim() && <span>{t("sidebarNoSessionsHint")}</span>
+                        )}
                       </div>
                     )}
                     {visibleGroups.map((g) => {

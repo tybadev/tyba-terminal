@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   activeSessionFilterCount,
+  isRemoveFilterKey,
   matchesSessionFilters,
   sessionFilterState,
   sessionFilterValues,
@@ -72,4 +73,10 @@ describe("sessionFilterState", () => {
 test("activeSessionFilterCount conta os chips acesos", () => {
   expect(activeSessionFilterCount({})).toBe(0);
   expect(activeSessionFilterCount({ agent: "claude", state: "idle" })).toBe(2);
+});
+
+test("Backspace e Delete tiram o filtro; Enter não", () => {
+  expect(isRemoveFilterKey("Backspace")).toBe(true);
+  expect(isRemoveFilterKey("Delete")).toBe(true);
+  expect(isRemoveFilterKey("Enter")).toBe(false);
 });
