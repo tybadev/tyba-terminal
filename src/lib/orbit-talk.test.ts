@@ -21,6 +21,7 @@ import {
   noteMemoryLabel,
   roomAgents,
   talkQueued,
+  terminalInboxLine,
   undeliveredReason,
   writeOnBlur,
 } from "./orbitTalk";
@@ -231,5 +232,48 @@ describe("lineAuthor", () => {
     expect(lineAuthor("x (dev, 1422)")).toBeNull();
     expect(lineAuthor("x (dev, 14:22) depois")).toBeNull();
     expect(lineAuthor("")).toBeNull();
+  });
+});
+
+// Quadro TerminalConversa (T1/T2): a fila do nó Terminal, que o claude
+// digitado nele puxa com orbit_inbox.
+describe("fila do nó Terminal", () => {
+  const nr = (extra: Partial<NodeRun>): NodeRun => ({
+    status: "running",
+    sessionId: "shell-1",
+    startedAt: 1,
+    finishedAt: null,
+    exitCode: null,
+    outputs: {},
+    reason: null,
+    ...extra,
+  });
+  // O revisor nasceu na sessão ao vivo: o título vem do `created` do run.
+  const live = (t: Partial<NodeRun>): Pick<Run, "nodes" | "created"> => ({
+    nodes: { t: nr(t) },
+    created: [
+      { node: agent("orq-1"), createdBy: "t", createdAt: 1, edges: [], kept: false, discarded: false },
+    ].map((c) => ({ ...c, node: { ...c.node, title: "revisor" } })),
+  });
+
+  test("com o claude rodando: N de quem · o claude lê com orbit_inbox", () => {
+    const run = live({ inbox: 2, inboxFrom: { "orq-1": 2 } });
+    expect(terminalInboxLine(run, "t", [], "claude")).toEqual({
+      key: "orbitTerminalInboxRead",
+      params: { count: 2, names: "revisor", agent: "claude" },
+    });
+  });
+
+  test("sem claude no shell: digite claude para ler", () => {
+    const run = live({ inbox: 1, inboxFrom: { "orq-1": 1 } });
+    expect(terminalInboxLine(run, "t", [], null)).toEqual({
+      key: "orbitTerminalInboxType",
+      params: { count: 1, names: "revisor" },
+    });
+  });
+
+  test("fila vazia (leu) ou sem sessão: nada", () => {
+    expect(terminalInboxLine(live({ inbox: 0, inboxFrom: {} }), "t", [], "claude")).toBeNull();
+    expect(terminalInboxLine(null, "t", [], "claude")).toBeNull();
   });
 });

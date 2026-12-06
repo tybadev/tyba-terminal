@@ -131,3 +131,26 @@ export function lineAuthor(line: string): { text: string; author: string } | nul
   const m = /^(.*\S) (\([^()\n]+, \d{2}:\d{2}\))$/.exec(line);
   return m ? { text: m[1], author: m[2] } : null;
 }
+
+/**
+ * O rodapé da fila do nó Terminal (quadro TerminalConversa T1/T2): quantas
+ * esperam e de quem. Nada é escrito no shell: com o agente digitado rodando,
+ * ele lê com `orbit_inbox`; sem ele, o dono digita `claude`. `run` é a sessão
+ * ao vivo do Terminal — quem manda nasceu nela, e o título vem do `created`.
+ * Fila vazia, nada.
+ */
+export function terminalInboxLine(
+  run: Pick<Run, "nodes" | "created"> | null,
+  nodeId: string,
+  nodes: readonly Titled[],
+  hostedAgent: string | null,
+): Label | null {
+  const nodeRun = run?.nodes[nodeId];
+  const count = nodeRun?.inbox ?? 0;
+  if (!run || count === 0) return null;
+  const all = [...nodes, ...(run.created ?? []).map((c) => c.node)];
+  const names = inboxSenders(nodeRun, all).join(", ");
+  return hostedAgent
+    ? { key: "orbitTerminalInboxRead", params: { count, names, agent: hostedAgent } }
+    : { key: "orbitTerminalInboxType", params: { count, names } };
+}

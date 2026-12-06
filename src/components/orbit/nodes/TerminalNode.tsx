@@ -14,6 +14,7 @@ import {
   terminalStaleVars,
   type NodeKind,
 } from "@/lib/orbit";
+import { lastNoteWritten, terminalInboxLine } from "@/lib/orbitTalk";
 import { LiveChip, NodeDir, NodeFrame, useOrbit, type OrbitFlowNode } from "./NodeFrame";
 import { NodeTerminal } from "./NodeTerminal";
 
@@ -28,11 +29,12 @@ const hidden = { opacity: 0, width: 1, height: 1, minWidth: 0, minHeight: 0, bor
  */
 export function TerminalNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
   const { t } = useTranslation();
-  const { run, runs, live, graphDir, openTerminal } = useOrbit();
+  const { run, runs, live, graph, graphDir, openTerminal } = useOrbit();
   const node = data.node;
   const kind = node.kind as TerminalKind;
   // Aberto pela sessão ao vivo que o segura, não pelo run à vista.
-  const open = terminalRun(runs, id) !== null;
+  const liveRun = terminalRun(runs, id);
+  const open = liveRun !== null;
   const session = shownSession(kind, run, runs, id, live);
   const dir = nodeDir(kind, graphDir);
   // O claude/codex digitado no shell, com as ferramentas do Orbit (quadro
@@ -41,6 +43,36 @@ export function TerminalNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
   // Quadro GavetasOrbit O2: variável mudou depois que o shell abriu (o core
   // compara); ele segue com o valor de antes até o dono parar e abrir de novo.
   const staleVars = terminalStaleVars(runs, id);
+  // Quadro TerminalConversa: a fila que o claude digitado puxa com
+  // orbit_inbox (nada é escrito no shell), a última mensagem que ele mandou
+  // e a nota em que escreveu — as linhas do rodapé do nó Agente.
+  const inbox = liveRun?.nodes[id]?.inbox ?? 0;
+  const inboxLine = terminalInboxLine(liveRun, id, graph.nodes, hostedAgent);
+  const sent = liveRun?.nodes[id]?.sent ?? null;
+  const wroteIn = lastNoteWritten(id, graph.nodes, graph.edges, liveRun);
+  const footer = [
+    sent && (
+      <div key="sent" className="truncate">
+        <span className="text-tyba-amber">{t("orbitSentTo", { name: sent.to })}</span>{" "}
+        <span className="text-tyba-text-muted">“{sent.text}”</span>
+      </div>
+    ),
+    wroteIn && (
+      <div key="wrote" className="truncate text-tyba-violet">
+        {t("orbitWroteIn", { name: wroteIn })}
+      </div>
+    ),
+    inboxLine && (
+      <div key="inbox" className="truncate text-tyba-amber">
+        {t(inboxLine.key, inboxLine.params)}
+      </div>
+    ),
+    open && dir && (
+      <div key="dir" className="truncate">
+        {shortDir(dir)}
+      </div>
+    ),
+  ].filter(Boolean);
   // Trava o Abrir até o core responder: sem dois cliques abrindo dois shells.
   const [opening, setOpening] = useState(false);
   const openNow = () => {
@@ -69,6 +101,11 @@ export function TerminalNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
                 {t("orbitStaleVars")}
               </span>
             )}
+            {inbox > 0 && (
+              <span className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-[7px] text-[10.5px] whitespace-nowrap text-tyba-amber shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--tyba-amber)_45%,transparent)]">
+                {t("orbitInboxWaiting", { count: inbox })}
+              </span>
+            )}
             {hostedAgent === "claude" && (
               <span className="shrink-0 text-[11.5px] leading-[20px] text-tyba-amber">✳ claude</span>
             )}
@@ -84,7 +121,7 @@ export function TerminalNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
           false
         )
       }
-      meta={open && dir ? shortDir(dir) : undefined}
+      meta={footer.length > 0 ? footer : undefined}
       details={[{ label: t("orbitDetailDir"), value: dir ? shortDir(dir) : "" }]}
     >
       {/* Saída invisível das ligações tracejadas até os nós que o claude/codex digitado criou. */}
