@@ -132,6 +132,14 @@ export function ActiveBlockHeader({
         top: `max(calc(${rect.top}% - ${liftPx}px), calc(${paneTop}% + ${Math.max(38, height)}px))`,
         width: `calc(${rect.width}% - ${LIVE_INSET_X_PX * 2}px)`,
         transform: "translateY(-100%)",
+        // Bloco de agente (quadro Shell, `.blk.agent`): só o degradê no
+        // fundo, sobre o papel; o corpo segue a TUI do agente.
+        ...(agent
+          ? {
+              backgroundImage:
+                "linear-gradient(90deg, rgba(217,119,87,.06), transparent 40%)",
+            }
+          : {}),
       }}
     >
       {/* O filete de luz que atravessa a tampa do cartão enquanto o comando
