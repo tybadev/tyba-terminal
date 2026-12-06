@@ -229,6 +229,11 @@ pub struct NodeRun {
     /// novo (o canvas o copia para o nó, como a url do navegador).
     #[serde(default)]
     pub written: Option<NoteWritten>,
+    /// Quem escreveu: a última nota fora do run em que ele escreveu (a ligada
+    /// por memória ao Terminal mora no grafo salvo, não na sessão ao vivo).
+    /// A nota do run leva a marca nela ([`Self::written`]), não aqui.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrote_note: Option<WroteNote>,
     /// Agente: a última entrega da fila falhou, com o motivo. As mensagens
     /// seguem na fila e saem na próxima tentativa; some quando uma entrega
     /// dá certo.
@@ -430,6 +435,14 @@ pub struct NoteWritten {
     pub markdown: String,
 }
 
+/// A nota fora do run em que o nó escreveu por último, e quando (ms).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WroteNote {
+    pub note: String,
+    pub at: u64,
+}
+
 /// Quem abriu a página do navegador e quando (ms).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -456,6 +469,7 @@ impl NodeRun {
             inbox_from: HashMap::new(),
             sent: None,
             written: None,
+            wrote_note: None,
             undelivered: None,
             attempt: 0,
             stale: false,
@@ -5069,11 +5083,15 @@ impl<H: RunHost> Runs<H> {
             n.kind = kind;
         }
         let chars = markdown.chars().count();
+        let at = now();
         if let Some(n) = a.sched.run.nodes.get_mut(node) {
-            n.written = Some(NoteWritten {
-                by,
-                at: now(),
-                markdown,
+            n.written = Some(NoteWritten { by, at, markdown });
+        } else if let Some(n) = a.sched.run.nodes.get_mut(agent) {
+            // A nota fora do run (a do Terminal, no grafo salvo): a marca do
+            // "✎ escreveu em" fica em quem escreveu.
+            n.wrote_note = Some(WroteNote {
+                note: node.to_string(),
+                at,
             });
         }
         drop(active);
@@ -14455,6 +14473,8 @@ mod tests {
             .unwrap();
         assert_eq!(written.by, "Front");
         assert_eq!(&written.markdown, markdown);
+        // A nota está no run: a marca fica nela, não em quem escreveu.
+        assert!(runs.get(&run.id).unwrap().nodes["a"].wrote_note.is_none());
         // A leitura seguinte vê a escrita.
         let got = front
             .call("orbit_note_read", &json!({"node": "m"}))
@@ -16833,6 +16853,16 @@ mod tests {
             panic!("nota");
         };
         assert!(markdown.starts_with("do claude"), "{markdown}");
+        // A nota fica fora da sessão ao vivo: o "✎ escreveu em" mora no nó
+        // de quem escreveu (quadro TerminalConversa T3).
+        let r = runs.get(&run.id).unwrap();
+        assert!(!r.nodes.contains_key("m"));
+        let wrote = r.nodes["t"]
+            .wrote_note
+            .clone()
+            .expect("a marca no Terminal");
+        assert_eq!(wrote.note, "m");
+        assert!(wrote.at > 0);
 
         for (name, args) in [
             ("orbit_note_read", json!({"node": "o"})),

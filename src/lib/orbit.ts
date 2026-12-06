@@ -839,6 +839,8 @@ export interface NodeRun {
   sent?: SentMessage | null;
   /** Nota: a última escrita de um agente ligado por `memory`, com o texto novo. */
   written?: NoteWritten | null;
+  /** Quem escreveu: a última nota fora do run em que ele escreveu (a do Terminal) e quando. */
+  wroteNote?: { note: string; at: number } | null;
   /** Agente: a última entrega da fila falhou ("não entregue: <motivo>"); as mensagens seguem na fila. */
   undelivered?: string | null;
   /** Quantas vezes o nó foi reiniciado ou rodado de novo neste run. */

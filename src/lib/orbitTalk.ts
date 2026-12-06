@@ -84,7 +84,8 @@ export function browserControllers(
 
 /**
  * A nota mais recente que este agente escreveu no run ("✎ escreveu em X"):
- * nota ligada a ele por memória cuja última escrita é dele.
+ * nota ligada a ele por memória cuja última escrita é dele, ou a que o core
+ * marcou no próprio nó (`wroteNote`: a nota fora do run, a do Terminal).
  */
 export function lastNoteWritten(
   agentId: string,
@@ -100,6 +101,8 @@ export function lastNoteWritten(
     const w = run.nodes[e.to]?.written;
     if (w && w.by === me && (!best || w.at > best.at)) best = { id: e.to, at: w.at };
   }
+  const own = run.nodes[agentId]?.wroteNote;
+  if (own && (!best || own.at > best.at)) best = { id: own.note, at: own.at };
   return best && titleOf(nodes, best.id);
 }
 

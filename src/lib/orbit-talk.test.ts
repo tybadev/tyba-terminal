@@ -197,6 +197,22 @@ describe("conversa e memória nos cards e na barra", () => {
     expect(lastNoteWritten("dev", nodes, [], run)).toBeNull();
   });
 
+  test("Terminal: a nota fora do run leva a marca no nó de quem escreveu", () => {
+    // Quadro TerminalConversa T3: a nota ligada ao Terminal não está na
+    // sessão ao vivo; o core grava `wroteNote` no próprio Terminal.
+    const run = { nodes: { dev: nr({ wroteNote: { note: "dec", at: 30 } }) } };
+    expect(lastNoteWritten("dev", nodes, edges, run)).toBe("decisoes.md");
+    // A mais recente vence quando há as duas marcas.
+    const both = {
+      nodes: {
+        dev: nr({ wroteNote: { note: "dec", at: 5 } }),
+        out: nr({ written: { by: "Claude · dev", at: 20, markdown: "" } }),
+      },
+    };
+    expect(lastNoteWritten("dev", nodes, edges, both)).toBe("outra.md");
+    expect(lastNoteWritten("rev", nodes, edges, run)).toBeNull();
+  });
+
   test("destino: quem tem mensagem na fila, pelo título", () => {
     expect(inboxSenders(nr({ inboxFrom: { dev: 1, rev: 0 } }), nodes)).toEqual(["Claude · dev"]);
     expect(inboxSenders(nr({}), nodes)).toEqual([]);
