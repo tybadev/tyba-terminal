@@ -225,7 +225,9 @@ impl LimitTracker {
             }
             if !state.fired && w.pct >= USAGE_WARN_PCT {
                 state.fired = true;
-                state.fired_resets_at = w.resets_at;
+                // Só um fim de janela FUTURO: um já vencido rearmaria a cada
+                // evento.
+                state.fired_resets_at = w.resets_at.filter(|r| *r > now_secs);
                 out.push(LimitWarning {
                     window: kind,
                     pct: w.pct,
@@ -288,7 +290,8 @@ pub fn limit_warning_text(w: &LimitWarning, now_secs: u64) -> String {
 }
 
 /// O motivo em pt-BR de um `StopFailure`, pelo campo `error` do payload
-/// (lista conferida em code.claude.com/docs/en/hooks, out/2026). Valor que
+/// (lista conferida em code.claude.com/docs/en/hooks, out/2026, e no
+/// matcher do StopFailure do Claude Code 2.1.337, dez/2026). Valor que
 /// não está na lista cai no genérico — o Claude pode ganhar tipos novos.
 pub fn stop_failure_reason(error: Option<&str>) -> &'static str {
     match error {
@@ -297,6 +300,7 @@ pub fn stop_failure_reason(error: Option<&str>) -> &'static str {
         Some("authentication_failed") => "falha de autenticação",
         Some("oauth_org_not_allowed") => "organização não permitida neste login",
         Some("account_on_hold") => "conta suspensa",
+        Some("verification_required") => "a organização precisa de verificação",
         Some("billing_error") => "problema de cobrança",
         Some("invalid_request") => "requisição inválida",
         Some("model_not_found") => "modelo não encontrado",
@@ -518,6 +522,22 @@ mod tests {
         assert_eq!(t.observe(&with_5h(91.0, 40000), 19001).len(), 1);
     }
 
+    /// `resets_at` já vencido (leitura velha do Claude depois do reset, ou um
+    /// `_statusline` forjado pelo socket) não pode rearmar a cada evento: o
+    /// aviso do sistema sairia a cada mensagem. Mesma régua do
+    /// `notifications::UsageWindowState`.
+    #[test]
+    fn limite_com_reset_ja_vencido_nao_avisa_a_cada_evento() {
+        let mut t = LimitTracker::default();
+        assert_eq!(t.observe(&with_5h(90.0, 500), 1000).len(), 1);
+        for now in 1001..1010 {
+            assert!(t.observe(&with_5h(90.0, 500), now).is_empty());
+        }
+        // E segue rearmando pelo caminho normal: caiu abaixo de 85.
+        assert!(t.observe(&with_5h(10.0, 19000), 1100).is_empty());
+        assert_eq!(t.observe(&with_5h(86.0, 19000), 1200).len(), 1);
+    }
+
     #[test]
     fn limite_primeira_leitura_ja_acima_avisa() {
         let mut t = LimitTracker::default();
@@ -590,6 +610,12 @@ mod tests {
         assert_eq!(
             stop_failure_reason(Some("overloaded")),
             "API sobrecarregada"
+        );
+        // Tipo que o Claude Code 2.1.337 lista no matcher do StopFailure e a
+        // primeira versão do mapa não tinha.
+        assert_eq!(
+            stop_failure_reason(Some("verification_required")),
+            "a organização precisa de verificação"
         );
         assert_eq!(stop_failure_reason(Some("unknown")), "erro da API");
         assert_eq!(stop_failure_reason(Some("tipo_novo")), "erro da API");
