@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  accepts,
   createdFlow,
   hostedAgentOf,
   importItems,
@@ -10,6 +11,7 @@ import {
   newNode,
   nodeControls,
   nodeSession,
+  produces,
   shownSession,
   terminalLive,
   terminalRun,
@@ -184,5 +186,12 @@ describe("hostedAgentOf", () => {
     const closed = { ...live({ hostedAgent: "claude" }), status: "done" as const };
     expect(hostedAgentOf([closed], "t")).toBeNull();
     expect(hostedAgentOf([live({ hostedAgent: "claude" })], "outro")).toBeNull();
+  });
+});
+
+describe("ligações do nó Terminal (espelha o core)", () => {
+  test("produz plano, controla e memória (A3); não aceita nada", () => {
+    expect(produces(termKind, new Map())).toEqual(["plan", "control", "memory"]);
+    expect(accepts(termKind, new Map())).toEqual([]);
   });
 });

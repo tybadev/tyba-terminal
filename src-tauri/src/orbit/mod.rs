@@ -596,8 +596,9 @@ pub(crate) fn produces(
         NodeKind::Service { .. } => vec![EdgeKind::Log, EdgeKind::Url],
         // Nenhum valor. Só as ligações que o core cria a partir de quem chama
         // as ferramentas (o `claude` digitado nele): a nota de plano
-        // (`orbit_plan`) e o navegador que ele cria (controla).
-        NodeKind::Terminal { .. } => vec![EdgeKind::Plan, EdgeKind::Control],
+        // (`orbit_plan`) e o navegador que ele cria (controla); e a nota que
+        // ele lê e escreve (memória, A3).
+        NodeKind::Terminal { .. } => vec![EdgeKind::Plan, EdgeKind::Control, EdgeKind::Memory],
     }
 }
 
@@ -1858,7 +1859,7 @@ mod tests {
     }
 
     /// Não aceita ligação nem produz valor; só o plano e o controla que o
-    /// core cria a partir do `claude` digitado nele.
+    /// core cria a partir do `claude` digitado nele, e a memória (A3).
     #[test]
     fn terminal_node_accepts_nothing_and_gives_only_plan_and_control() {
         let browser = node("b", NodeKind::Browser { url: String::new() });
@@ -1881,6 +1882,12 @@ mod tests {
                 edge("p", "t", "n", EdgeKind::Plan),
                 edge("c", "t", "b", EdgeKind::Control),
             ],
+        );
+        assert_eq!(validate_graph(&g, &[]), Ok(()));
+        // A3: o `claude` digitado nele lê e escreve a nota ligada por memória.
+        let g = graph(
+            vec![terminal("t", "/srv"), note("n")],
+            vec![edge("m", "t", "n", EdgeKind::Memory)],
         );
         assert_eq!(validate_graph(&g, &[]), Ok(()));
         let g = graph(

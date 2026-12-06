@@ -417,8 +417,9 @@ export function produces(kind: NodeKind, integrations: IntegrationsById): EdgeKi
     case "service":
       return ["log", "url"];
     case "terminal":
-      // Só o que o core cria a partir do `claude` digitado nele.
-      return ["plan", "control"];
+      // O que o core cria a partir do `claude` digitado nele, e a nota que
+      // ele lê e escreve (memória, A3).
+      return ["plan", "control", "memory"];
   }
 }
 

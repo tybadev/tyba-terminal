@@ -16744,6 +16744,62 @@ mod tests {
         runs.close_terminal("g-1", "t").unwrap();
     }
 
+    /// A3: o `claude` digitado no Terminal (quem chama = o nó Terminal) lê
+    /// e escreve a nota ligada a ele por memória no grafo salvo — a nota
+    /// fica fora da sessão ao vivo — e não alcança a nota sem ligação.
+    #[test]
+    fn terminal_tools_read_and_write_only_the_note_linked_by_memory() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("api");
+        std::fs::create_dir(&work).unwrap();
+        let (runs, _host, _app) = pty_runs(dir.path().join("runs"));
+        let mut linked = note("m");
+        linked.kind = NodeKind::Note {
+            markdown: "do dono".into(),
+            locked: false,
+        };
+        let g = graph(
+            vec![terminal("t", &work), linked, note("o")],
+            vec![edge("m1", "t", "m", EdgeKind::Memory)],
+        );
+        runs.store.save_orbit_graph(&g, true, None).unwrap();
+        let run = runs.open_terminal_now(g, "t").unwrap();
+        let shell = terminal_session(&runs, &run.id, "t");
+        let tools = runs.terminal_tools(&shell).expect("o shell do Terminal");
+
+        let got = tools
+            .call("orbit_note_read", &json!({"node": "m"}))
+            .unwrap();
+        assert_eq!(got["markdown"], "do dono");
+        tools
+            .call(
+                "orbit_note_write",
+                &json!({"node": "m", "text": "do claude", "mode": "replace"}),
+            )
+            .unwrap();
+        let saved = runs.store.get_orbit_graph("g-1").unwrap().unwrap().value;
+        let NodeKind::Note { markdown, .. } = &saved.nodes[1].kind else {
+            panic!("nota");
+        };
+        assert!(markdown.starts_with("do claude"), "{markdown}");
+
+        for (name, args) in [
+            ("orbit_note_read", json!({"node": "o"})),
+            (
+                "orbit_note_write",
+                json!({"node": "o", "text": "x", "mode": "replace"}),
+            ),
+        ] {
+            let err = tools.call(name, &args).unwrap_err();
+            assert!(
+                err.contains("não é uma nota ligada a você"),
+                "{name}: {err}"
+            );
+        }
+        runs.close_terminal("g-1", "t").unwrap();
+    }
+
     /// Pasta que não existe: recusa citando o nó, sem abrir shell.
     #[test]
     fn terminal_in_a_missing_folder_is_refused() {
