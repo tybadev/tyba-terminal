@@ -50,6 +50,18 @@ export const NOTIFY_KINDS = [
     defaultSound: "Ping",
     defaultEnabled: false,
   },
+  // Quadro de Configurações: "O limite de uso está perto". Espécie própria
+  // porque o interruptor é próprio; nasce ligada porque o aviso já saía antes
+  // de ter interruptor (pela preferência de pedido), com o som do pedido.
+  {
+    id: "usageLimit",
+    label: "cfgNotifyUsageLimit",
+    hint: "cfgNotifyUsageLimitHint",
+    enabledKey: "pref.notify.usage_limit.enabled",
+    soundKey: "pref.notify.usage_limit.sound",
+    defaultSound: "Ping",
+    defaultEnabled: true,
+  },
 ] as const;
 
 export type NotifyKindSpec = (typeof NOTIFY_KINDS)[number];
@@ -91,8 +103,16 @@ export function soundChoice(sounds: SoundByKind): { when: SoundWhen; sound: stri
   return { when, sound: sounds.request || sounds.done || DEFAULT_SOUNDS.request };
 }
 
-/** O som de cada espécie para o par escolhido. O palpite da tela é pedido. */
+/**
+ * O som de cada espécie para o par escolhido. O palpite da tela é pedido, e o
+ * limite de uso também: é o som que ele tinha antes de ter interruptor.
+ */
 export function soundsFor(when: SoundWhen, sound: string): SoundByKind {
   const need = when === "off" ? "" : sound;
-  return { request: need, observedRequest: need, done: when === "all" ? sound : "" };
+  return {
+    request: need,
+    observedRequest: need,
+    usageLimit: need,
+    done: when === "all" ? sound : "",
+  };
 }

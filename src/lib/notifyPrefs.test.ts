@@ -24,6 +24,8 @@ describe("chaves de preferência", () => {
     expect(byId("observedRequest").soundKey).toBe(
       "pref.notify.observed_request.sound",
     );
+    expect(byId("usageLimit").enabledKey).toBe("pref.notify.usage_limit.enabled");
+    expect(byId("usageLimit").soundKey).toBe("pref.notify.usage_limit.sound");
   });
 
   test("nenhuma espécie divide chave com outra", () => {
@@ -36,6 +38,13 @@ describe("default por espécie", () => {
   test("o que o hook declara nasce ligado", () => {
     expect(byId("request").defaultEnabled).toBe(true);
     expect(byId("done").defaultEnabled).toBe(true);
+  });
+
+  // O aviso de 85% já saía antes de ter interruptor; ganhar um não pode
+  // calá-lo para quem nunca mexeu.
+  test("o aviso de limite de uso nasce ligado, com o som do pedido", () => {
+    expect(byId("usageLimit").defaultEnabled).toBe(true);
+    expect(byId("usageLimit").defaultSound).toBe(byId("request").defaultSound);
   });
 
   // Quem autoriza um palpite a interromper é o `notifies` do manifesto, que é
@@ -75,22 +84,33 @@ describe("som do quadro: Quando tocar + Qual som", () => {
     expect(soundsFor("need", "Glass")).toEqual({
       request: "Glass",
       observedRequest: "Glass",
+      usageLimit: "Glass",
       done: "",
     });
     expect(soundChoice(soundsFor("need", "Glass"))).toEqual({ when: "need", sound: "Glass" });
   });
 
   test("nunca: tudo em silêncio, e o som escolhido volta ao de fábrica", () => {
-    expect(soundsFor("off", "Hero")).toEqual({ request: "", observedRequest: "", done: "" });
+    expect(soundsFor("off", "Hero")).toEqual({
+      request: "",
+      observedRequest: "",
+      usageLimit: "",
+      done: "",
+    });
     expect(soundChoice(soundsFor("off", "Hero")).when).toBe("off");
   });
 
   test("sempre: um som só para tudo", () => {
-    expect(soundsFor("all", "Funk")).toEqual({ request: "Funk", observedRequest: "Funk", done: "Funk" });
+    expect(soundsFor("all", "Funk")).toEqual({
+      request: "Funk",
+      observedRequest: "Funk",
+      usageLimit: "Funk",
+      done: "Funk",
+    });
   });
 
   test("pedido mudo e turno tocando é lido como sempre", () => {
-    expect(soundChoice({ request: "", observedRequest: "", done: "Glass" })).toEqual({
+    expect(soundChoice({ request: "", observedRequest: "", usageLimit: "", done: "Glass" })).toEqual({
       when: "all",
       sound: "Glass",
     });
