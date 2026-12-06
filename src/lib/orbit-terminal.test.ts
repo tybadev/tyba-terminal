@@ -51,7 +51,7 @@ describe("nó Terminal: sessão ao vivo", () => {
       t: nodeRun({ status: "running", sessionId: "shell-1" }),
       c: nodeRun({ status: "running", sessionId: "s-c" }),
     },
-    { terminal: "t" },
+    { terminals: ["t"] },
   );
 
   test("o Terminal aberto mostra o shell dele", () => {
@@ -61,7 +61,7 @@ describe("nó Terminal: sessão ao vivo", () => {
 
   test("fechado (run concluído), sem terminal e sem 'ao vivo'", () => {
     const closed = run({ t: nodeRun({ status: "done", sessionId: "shell-1" }) }, {
-      terminal: "t",
+      terminals: ["t"],
       status: "done",
     });
     expect(nodeSession(termKind, closed, "t", true)).toBeNull();
@@ -70,7 +70,7 @@ describe("nó Terminal: sessão ao vivo", () => {
   });
 
   test("o run do ▶ não é sessão ao vivo", () => {
-    const played = run({ t: nodeRun({ status: "running", sessionId: "x" }) }, { terminal: null });
+    const played = run({ t: nodeRun({ status: "running", sessionId: "x" }) }, { terminals: [] });
     expect(isLiveRun(played)).toBe(false);
     expect(terminalLive(played, "t")).toBe(false);
     expect(isLiveRun(null)).toBe(false);
@@ -113,11 +113,11 @@ describe("terminalTitle", () => {
 });
 
 describe("Terminal aberto com outro run à vista", () => {
-  const held = run({ t: nodeRun({ status: "running", sessionId: "shell-1" }) }, { id: "live", terminal: "t" });
+  const held = run({ t: nodeRun({ status: "running", sessionId: "shell-1" }) }, { id: "live", terminals: ["t"] });
   // Testar uma integração abre run novo e ele vai para a vista.
   const tested = run(
     { i: nodeRun({ status: "running", sessionId: "s-i" }) },
-    { id: "test", terminal: null },
+    { id: "test", terminals: [] },
   );
   const runs = [tested, held];
 
@@ -154,7 +154,7 @@ describe("Terminal como orquestrador", () => {
     const term = newNode("t", "Terminal · api", termKind, { x: 0, y: 0 });
     const child = newNode("n1", "web", { type: "browser", url: "" }, { x: 0, y: 0 });
     const r = run({}, {
-      terminal: "t",
+      terminals: ["t"],
       created: [{ node: child, createdBy: "t", createdAt: 1, edges: [], kept: false }],
     });
     expect(createdFlow(r, [term]).byEdges.map((e) => [e.source, e.target, e.sourceHandle])).toEqual([
@@ -173,7 +173,7 @@ describe("importação com Terminal", () => {
 
 describe("hostedAgentOf", () => {
   const live = (patch: Partial<NodeRun>) =>
-    run({ t: nodeRun({ status: "running", sessionId: "shell-1", ...patch }) }, { id: "live", terminal: "t" });
+    run({ t: nodeRun({ status: "running", sessionId: "shell-1", ...patch }) }, { id: "live", terminals: ["t"] });
 
   test("o agente com as ferramentas do Orbit, do run que segura o Terminal", () => {
     expect(hostedAgentOf([live({ hostedAgent: "claude" })], "t")).toBe("claude");

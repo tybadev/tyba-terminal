@@ -199,7 +199,7 @@ mod tests {
             created: Vec::new(),
             plans: Vec::new(),
             number: 0,
-            terminal: None,
+            terminals: Vec::new(),
             stale_vars: Vec::new(),
             waiting_you: Vec::new(),
             resumed: false,

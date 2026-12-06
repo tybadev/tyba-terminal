@@ -614,7 +614,7 @@ export const ORBIT_RUN: Run = {
   startedAt: NOW - 13_000,
   finishedAt: null,
   status: "running",
-  terminal: "n-term",
+  terminals: ["n-term"],
   waitingYou: ["n-rev"],
   nodes: {
     "n-term": orbitNode({ status: "running", sessionId: ORBIT_SESSION.term, startedAt: NOW - 13_000 }),
