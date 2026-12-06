@@ -961,8 +961,15 @@ impl Scheduler {
             self.skip_dependents(id);
         }
         // O shell do Terminal só "termina" sem subir (falhou ao abrir): com
-        // outro aberto, ele sai da sessão ao vivo e o Abrir volta a valer.
-        if self.run.has_terminal(id) && self.run.terminals.len() > 1 {
+        // outro aberto, ou com o run vivo por outro nó (o que o ▶ rodou
+        // nele), ele sai da sessão ao vivo e o Abrir volta a valer. Sem nada
+        // mais, o run fecha com ele, como antes.
+        let alive = self
+            .run
+            .nodes
+            .iter()
+            .any(|(other, n)| other != id && !n.status.is_terminal());
+        if self.run.has_terminal(id) && (self.run.terminals.len() > 1 || alive) {
             self.run.terminals.retain(|t| t != id);
         }
         self.settle(now);
@@ -1084,11 +1091,32 @@ impl Scheduler {
 
     pub fn rerun(&mut self, id: &str) -> Result<Option<String>, String> {
         self.can_rerun(id)?;
-        let n = self
-            .run
-            .nodes
-            .get_mut(id)
-            .ok_or_else(|| format!("nó não existe neste run: {id}"))?;
+        Ok(self.reset(id))
+    }
+
+    /// O ▶ com a sessão ao vivo aberta (A4, P2): o nó salvo que já está no
+    /// run e já acabou (pronto, falhou, parou ou foi pulado) roda de novo,
+    /// numa tentativa nova, como no [`Scheduler::rerun`] — segurado até
+    /// [`Scheduler::unhold`]. Rodando ou esperando, fica como está: o ▶ não
+    /// o duplica (`None`). `Some`: a sessão de antes, para matar.
+    pub fn replay(&mut self, id: &str, now: u64) -> Option<Option<String>> {
+        match self.status(id)? {
+            NodeStatus::Running | NodeStatus::Waiting => None,
+            _ => {
+                let session = self.reset(id);
+                let what = NodeEventKind::Restarted {
+                    by: Actor::You,
+                    rerun: true,
+                };
+                self.log(id, now, what);
+                Some(session)
+            }
+        }
+    }
+
+    /// O corpo do [`Scheduler::rerun`], sem a checagem.
+    fn reset(&mut self, id: &str) -> Option<String> {
+        let n = self.run.nodes.get_mut(id)?;
         let session = n.session_id.take();
         let mut fresh = NodeRun::waiting();
         fresh.attempt = n.attempt + 1;
@@ -1108,7 +1136,7 @@ impl Scheduler {
             }
         }
         self.unskip_dependents(id);
-        Ok(session)
+        session
     }
 
     /// [`Scheduler::rerun`] com quem reiniciou no log da sessão.
@@ -2628,14 +2656,25 @@ impl<H: RunHost> Runs<H> {
         graph: Graph,
         integrations: Vec<Integration>,
     ) -> Result<(Run, Launching), String> {
-        // O ▶ mata os runs de antes do grafo; matar o shell do dono por um
-        // clique no ▶ seria pior que recusar.
-        let _reserved = self.reserve(&graph.id, false).map_err(|open| match open {
-            Some(label) => format!(
-                "{label} está aberto: feche o Terminal ou ■ Pare a sessão ao vivo antes do ▶"
-            ),
-            None => "o Terminal deste grafo está abrindo: espere ou feche-o antes do ▶".into(),
-        })?;
+        // Com Terminal aberto, o ▶ roda dentro da sessão ao vivo (A4, P2):
+        // matar o shell do dono por um clique no ▶ seria pior.
+        if let Some(played) = self.play_live(&graph, &integrations)? {
+            return Ok(played);
+        }
+        let _reserved = match self.reserve(&graph.id, false) {
+            Ok(reserved) => reserved,
+            // A sessão ao vivo abriu entre a checagem e a reserva: entra nela.
+            Err(Some(_)) => {
+                return self.play_live(&graph, &integrations)?.ok_or_else(|| {
+                    "a sessão ao vivo deste grafo acabou de fechar: ▶ Executar de novo".into()
+                })
+            }
+            Err(None) => {
+                return Err(
+                    "o Terminal deste grafo está abrindo: espere e ▶ Executar de novo".into(),
+                )
+            }
+        };
         let previous: Vec<String> = self
             .agents
             .lock()
@@ -2654,6 +2693,183 @@ impl<H: RunHost> Runs<H> {
             None,
             HashMap::new(),
         )
+    }
+
+    /// O ▶ com a sessão ao vivo do grafo aberta (A4, P2): roda os nós salvos,
+    /// menos os Terminais, dentro dela — sem tocar nos shells (nem reinício,
+    /// nem kill, nada digitado) e sem abrir o Terminal fechado. Nó salvo que
+    /// ainda não está no run entra; o que já acabou (pronto, falhou, parou,
+    /// pulado) roda de novo numa tentativa nova, com a sessão de antes morta;
+    /// o que roda ou espera fica como está ([`Scheduler::replay`]). Os runs
+    /// de antes do grafo (do ▶, fora dela) param, como no ▶ de sempre.
+    /// `Ok(None)`: o grafo não tem sessão ao vivo.
+    fn play_live(
+        &self,
+        graph: &Graph,
+        integrations: &[Integration],
+    ) -> Result<Option<(Run, Launching)>, String> {
+        let live = |a: &Active| a.graph.id == graph.id && !a.sched.run.terminals.is_empty();
+        let saved = without_terminals(graph.clone());
+        // Quem o ▶ sobe (o que já roda ou espera fica): a nota de plano zera
+        // só para o orquestrador que sobe de novo.
+        let (live_id, rest) = {
+            let active = self.active.lock();
+            let Some((id, a)) = active.iter().find(|(_, a)| live(a)) else {
+                return Ok(None);
+            };
+            let rest: HashSet<String> = saved
+                .nodes
+                .iter()
+                .filter(|n| {
+                    matches!(
+                        a.sched.status(&n.id),
+                        Some(NodeStatus::Running | NodeStatus::Waiting)
+                    )
+                })
+                .map(|n| n.id.clone())
+                .collect();
+            (id.clone(), rest)
+        };
+        if let Some(bad) = saved.nodes.iter().find(|n| !safe_component(&n.id)) {
+            return Err(format!(
+                "{}: id de nó inválido para execução ({:?}; use letras, números, - e _)",
+                node_label(bad),
+                bad.id
+            ));
+        }
+        let integration_list: Vec<&Integration> = integrations.iter().collect();
+        missing_variable(&saved, &integration_list)?;
+        let previous: Vec<String> = self
+            .agents
+            .lock()
+            .iter()
+            .filter(|(id, a)| a.graph_id == graph.id && **id != live_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for run_id in previous {
+            // Erro aqui é só "já não havia o que parar".
+            let _ = self.stop(&run_id);
+        }
+        let mut fresh = saved;
+        fresh.nodes.retain(|n| !rest.contains(&n.id));
+        let plans = self.reset_plans(&mut fresh);
+
+        let (run_id, dir, kill, cleared, held) = {
+            let mut active = self.active.lock();
+            let Some((run_id, a)) = active.iter_mut().find(|(_, a)| live(a)) else {
+                return Ok(None);
+            };
+            // O que pode falhar vem antes de mexer em qualquer nó.
+            for node in fresh
+                .nodes
+                .iter()
+                .filter(|n| a.sched.status(&n.id).is_none())
+            {
+                for sub in ["in", "out"] {
+                    create_private_dir(&a.dir.join(&node.id).join(sub))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            for i in integrations {
+                a.integrations.insert(i.id.clone(), i.clone());
+            }
+            let manual: HashSet<String> = super::integration::manual_nodes(&fresh, &a.integrations)
+                .into_iter()
+                .collect();
+            let t = now();
+            let (mut kill, mut cleared, mut held) = (Vec::new(), Vec::new(), Vec::new());
+            for node in &fresh.nodes {
+                if a.sched.status(&node.id).is_none() {
+                    // Não falha: o run roda e o nó não está nele.
+                    if a.sched.add_node(&node.id, &[]).is_err() {
+                        continue;
+                    }
+                } else {
+                    // Um ▶ em paralelo já o pôs para rodar: não duplica.
+                    let Some(session) = a.sched.replay(&node.id, t) else {
+                        continue;
+                    };
+                    // O estado da sessão velha (turno fechado) não vale
+                    // para a nova, como no ↻.
+                    a.talk.reset_state(&node.id);
+                    kill.extend(session);
+                    cleared.push(node.id.clone());
+                }
+                // Segurado até a `out/` de antes sumir; o manual, até o ▶ dele.
+                a.sched.hold(&node.id);
+                if !manual.contains(&node.id) {
+                    held.push(node.id.clone());
+                }
+                match a.graph.nodes.iter_mut().find(|n| n.id == node.id) {
+                    Some(n) => *n = node.clone(),
+                    None => a.graph.nodes.push(node.clone()),
+                }
+            }
+            for plan in plans {
+                a.sched
+                    .run
+                    .plans
+                    .retain(|p| p.orchestrator != plan.orchestrator);
+                a.sched.run.plans.push(plan);
+            }
+            let ids: HashSet<&str> = a.graph.nodes.iter().map(|n| n.id.as_str()).collect();
+            let edges: Vec<Edge> = current_edges(Some(graph), &a.sched.run.created)
+                .into_iter()
+                .filter(|e| ids.contains(e.from.as_str()) && ids.contains(e.to.as_str()))
+                .collect();
+            a.sched.rewire(&edges);
+            a.graph.edges = edges;
+            (run_id.clone(), a.dir.clone(), kill, cleared, held)
+        };
+        if let Some(a) = self.agents.lock().get_mut(&run_id) {
+            a.sessions.retain(|s| !kill.contains(s));
+        }
+        for session in &kill {
+            self.host.kill(session);
+        }
+        // `in/` e `out/` da tentativa de antes saem, como no ↻.
+        let failed: Vec<(String, std::io::Error)> = cleared
+            .iter()
+            .filter_map(|id| {
+                let dir = dir.join(id);
+                ["in", "out"]
+                    .iter()
+                    .try_for_each(|sub| {
+                        let dir = dir.join(sub);
+                        match std::fs::remove_dir_all(&dir) {
+                            Ok(()) => Ok(()),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                        .and_then(|()| create_private_dir(&dir))
+                    })
+                    .err()
+                    .map(|e| (id.clone(), e))
+            })
+            .collect();
+        if let Some(a) = self.active.lock().get_mut(&run_id) {
+            for id in &held {
+                a.sched.unhold(id);
+            }
+            for (id, e) in failed {
+                a.sched.unhold(&id);
+                a.sched.mark_running(&id, now());
+                a.sched.finish(
+                    &id,
+                    Outcome::failed(format!("limpar a tentativa anterior: {e}")),
+                    now(),
+                );
+            }
+        }
+        self.publish_current(&run_id);
+        let run = self.get(&run_id).ok_or("execução não encontrada")?;
+        let me = self.me.clone();
+        let launching = std::thread::spawn(move || {
+            if let Some(runs) = me.upgrade() {
+                runs.advance(&run_id);
+            }
+        });
+        Ok(Some((run, launching)))
     }
 
     /// Checa e reserva, sob o lock de `active`, a entrada de um run no grafo
@@ -7280,7 +7496,8 @@ impl<H: RunHost> Runs<H> {
 
 /// O grafo que o run religado no boot agenda (D5 fatia 3), refeito do salvo
 /// como o [`Runs::begin`] o montou: o do ▶ sem os Terminal, o da sessão ao
-/// vivo só com os Terminais dela, o do "Retomar" só com os retomados (no
+/// vivo com os Terminais dela e os nós salvos que o ▶ rodou nela
+/// ([`Runs::play_live`]), o do "Retomar" só com os retomados (no
 /// runner e na pasta em que rodavam); só os nós do run, mais os que os
 /// agentes criaram nele, com as ligações de agora. `None`: todo nó Terminal
 /// aberto na sessão ao vivo saiu do grafo (o que saiu sozinho se perde).
@@ -7291,13 +7508,9 @@ fn restored_graph(run: &Run, saved: &Graph) -> Option<Graph> {
         if !saved.nodes.iter().any(|n| run.has_terminal(&n.id)) {
             return None;
         }
+        // Os Terminais e os nós salvos que o ▶ rodou nela (A4, P2): o
+        // `retain` abaixo deixa só os do run.
         Graph {
-            nodes: saved
-                .nodes
-                .iter()
-                .filter(|n| matches!(n.kind, NodeKind::Terminal { .. }))
-                .cloned()
-                .collect(),
             edges: Vec::new(),
             ..saved.clone()
         }
@@ -10000,13 +10213,13 @@ mod tests {
             launch: ShellLaunch,
             on_exit: Box<dyn FnOnce() + Send>,
         ) -> Result<String, String> {
-            if let Some(e) = self.shell_error.lock().take() {
-                return Err(e);
-            }
             let hold = self.hold_shell.lock().take();
             if let Some((entered, release)) = hold {
                 entered.send(()).unwrap();
                 release.recv().unwrap();
+            }
+            if let Some(e) = self.shell_error.lock().take() {
+                return Err(e);
             }
             self.shells.lock().push(launch);
             let session = format!("terminal-{}", uuid::Uuid::new_v4());
@@ -16985,8 +17198,8 @@ mod tests {
 
     /// Abrir o Terminal: sessão ao vivo só com ele (o resto do grafo não
     /// roda), o shell na pasta do nó, `running` e sem assentar enquanto o
-    /// shell vive. Abrir de novo o aberto recusa; o ▶ recusa em vez de
-    /// matar o shell.
+    /// shell vive. Abrir de novo o aberto recusa; o ▶ entra na sessão em vez
+    /// de matar o shell (A4, P2).
     #[test]
     fn terminal_opens_a_live_run_that_never_settles_and_refuses_a_second_and_the_play() {
         let dir = tempfile::tempdir().unwrap();
@@ -17019,12 +17232,9 @@ mod tests {
 
         let err = runs.open_terminal_now(g.clone(), "t").unwrap_err();
         assert!(err.contains("\"t\" já está aberto"), "{err}");
-        let err = runs.start_now(g.clone(), vec![]).unwrap_err();
-        assert!(
-            err.contains("feche o Terminal ou ■ Pare a sessão ao vivo antes do ▶"),
-            "{err}"
-        );
-        assert!(err.contains("\"t\""), "{err}");
+        // O ▶ entra na sessão ao vivo (A4, P2), sem matar o shell.
+        let played = runs.start_now(g.clone(), vec![]).unwrap();
+        assert_eq!(played.id, run.id);
         assert!(!host.killed.lock().contains(&shell), "o ▶ não mata o shell");
         assert_eq!(host.shells.lock().len(), 1);
 
@@ -17095,7 +17305,7 @@ mod tests {
         let err = runs.open_terminal_now(g.clone(), "t2").unwrap_err();
         assert!(err.contains("está começando"), "{err}");
         let err = runs.start_now(g.clone(), vec![]).unwrap_err();
-        assert!(err.contains("antes do ▶"), "{err}");
+        assert!(err.contains("está abrindo: espere e ▶"), "{err}");
         assert!(runs.reserve("g-2", true).is_ok(), "outro grafo não espera");
         drop(opening);
 
@@ -18220,8 +18430,7 @@ mod tests {
     // ── A4a: vários nós Terminal por grafo (dono, 2026-12-06: R1) ──
 
     /// R1: o segundo Terminal entra na mesma sessão ao vivo do primeiro, os
-    /// dois shells vivos. Abrir de novo um já aberto recusa; o ▶ segue
-    /// recusando com Terminal aberto (o ▶ na sessão viva é o A4b).
+    /// dois shells vivos. Abrir de novo um já aberto recusa.
     #[test]
     fn a_second_terminal_joins_the_live_run_and_both_shells_live() {
         let dir = tempfile::tempdir().unwrap();
@@ -18252,8 +18461,6 @@ mod tests {
 
         let err = runs.open_terminal_now(g.clone(), "t2").unwrap_err();
         assert!(err.contains("\"t2\" já está aberto"), "{err}");
-        let err = runs.start_now(g, vec![]).unwrap_err();
-        assert!(err.contains("antes do ▶"), "{err}");
         assert_eq!(host.shells.lock().len(), 2);
         runs.stop(&run.id).unwrap();
     }
@@ -18749,6 +18956,381 @@ mod tests {
         let err = tools.call("orbit_list_nodes", &json!({})).unwrap_err();
         assert!(err.contains("este Terminal foi fechado"), "{err}");
         runs.stop(&run.id).unwrap();
+    }
+
+    // ── A4b: ▶ na sessão ao vivo (dono, 2026-12-06: P2 + S2) ──
+
+    /// O grafo dos testes do A4b: dois Terminais, um terceiro fechado, o
+    /// agente salvo `a` ligado por conversa aos dois abertos, e `q` → `p`
+    /// (log) entre nós salvos.
+    fn live_play_graph(dir: &Path, repo: &Path) -> Graph {
+        graph(
+            vec![
+                terminal("t", dir),
+                terminal("t2", dir),
+                terminal("t3", dir),
+                in_dir(agent("a", "x"), repo),
+                process("q", "true"),
+                process("p", "sleep 30"),
+            ],
+            vec![
+                edge("e1", "a", "t", EdgeKind::Talk),
+                edge("e2", "t2", "a", EdgeKind::Talk),
+                edge("e3", "q", "p", EdgeKind::Log),
+            ],
+        )
+    }
+
+    /// Os nós salvos subiram no run: o agente fechou o turno e o processo
+    /// `p` (que espera `q`) tem sessão.
+    fn played(r: &Run) -> bool {
+        r.nodes.get("a").is_some_and(|n| n.orchestrating)
+            && r.nodes.get("p").is_some_and(|n| n.session_id.is_some())
+    }
+
+    /// S2: abrir o Terminal e o segundo que entra na sessão ao vivo nunca
+    /// sobem o agente salvo ligado a eles. P2: o ▶ com os Terminais abertos
+    /// roda os nós salvos dentro da mesma sessão (as ligações entre eles
+    /// valem), sem tocar nos shells — nem kill, nem reinício, nada digitado
+    /// — e sem abrir o Terminal fechado. ■ fecha tudo.
+    #[cfg(unix)]
+    #[test]
+    fn play_with_open_terminals_runs_the_saved_nodes_in_the_live_run_and_opening_never_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = live_play_graph(dir.path(), &repo);
+
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        runs.open_terminal_now(g.clone(), "t2").unwrap();
+        let st2 = terminal_session(&runs, &run.id, "t2");
+        let r = runs.get(&run.id).unwrap();
+        let mut ids: Vec<&String> = r.nodes.keys().collect();
+        ids.sort();
+        assert_eq!(ids, ["t", "t2"], "abrir não sobe nó salvo");
+        assert!(
+            host.agents.lock().is_empty(),
+            "o agente ligado só sobe no ▶"
+        );
+
+        let first = runs.start_now(g.clone(), vec![]).unwrap();
+        assert_eq!(first.id, run.id, "o ▶ entra na sessão ao vivo");
+        let r = wait_until(&runs, &run.id, "o ▶ sobe os nós salvos", played);
+        assert_eq!(r.status, RunStatus::Running);
+        assert_eq!(r.terminals, ["t", "t2"]);
+        assert!(!r.nodes.contains_key("t3"), "o ▶ não abre Terminal");
+        assert_eq!(r.nodes["q"].status, NodeStatus::Done);
+        assert_eq!(r.nodes["p"].status, NodeStatus::Running);
+        assert_eq!(r.nodes["t"].session_id.as_deref(), Some(st.as_str()));
+        assert_eq!(r.nodes["t2"].session_id.as_deref(), Some(st2.as_str()));
+        assert_eq!(r.nodes["t"].attempt, 0);
+        assert_eq!(host.agents.lock().len(), 1);
+        assert_eq!(host.shells.lock().len(), 2, "nenhum shell novo");
+        let killed = host.killed.lock().clone();
+        assert!(
+            !killed.contains(&st) && !killed.contains(&st2),
+            "{killed:?}"
+        );
+        let typed = host.inputs.lock().clone();
+        assert!(
+            typed.iter().all(|(s, _)| s != &st && s != &st2),
+            "nada digitado nos shells: {typed:?}"
+        );
+        assert!(runs.terminal_tools(&st).is_some());
+        assert!(runs.terminal_tools(&st2).is_some());
+
+        let sp = r.nodes["p"].session_id.clone().unwrap();
+        let sa = r.nodes["a"].session_id.clone().unwrap();
+        runs.stop(&run.id).unwrap();
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.status, RunStatus::Stopped, "{r:?}");
+        assert_eq!(r.nodes["p"].status, NodeStatus::Stopped);
+        let killed = host.killed.lock().clone();
+        for s in [&st, &st2, &sp, &sa] {
+            assert!(killed.contains(s), "{s}: {killed:?}");
+        }
+    }
+
+    /// P2, o ▶ de novo na sessão ao vivo: o que roda (o agente que segura o
+    /// run, o processo) não duplica; o que acabou roda numa tentativa nova.
+    #[cfg(unix)]
+    #[test]
+    fn play_again_in_the_live_run_skips_what_runs_and_reruns_what_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = live_play_graph(dir.path(), &repo);
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        runs.start_now(g.clone(), vec![]).unwrap();
+        let first = wait_until(&runs, &run.id, "o ▶ sobe os nós salvos", played);
+        let sp = first.nodes["p"].session_id.clone().unwrap();
+        let sa = first.nodes["a"].session_id.clone().unwrap();
+        assert_eq!(first.nodes["q"].attempt, 0);
+
+        let again = runs.start_now(g, vec![]).unwrap();
+        assert_eq!(again.id, run.id);
+        let r = wait_until(&runs, &run.id, "q roda de novo", |r| {
+            r.nodes["q"].attempt == 1 && r.nodes["q"].status == NodeStatus::Done
+        });
+        assert_eq!(r.nodes["p"].session_id.as_deref(), Some(sp.as_str()));
+        assert_eq!(r.nodes["p"].attempt, 0, "rodando não duplica");
+        assert_eq!(r.nodes["a"].session_id.as_deref(), Some(sa.as_str()));
+        assert_eq!(r.nodes["a"].attempt, 0);
+        assert_eq!(host.agents.lock().len(), 1, "o agente não sobe duas vezes");
+        let killed = host.killed.lock().clone();
+        assert!(
+            !killed.contains(&sp) && !killed.contains(&sa) && !killed.contains(&st),
+            "{killed:?}"
+        );
+        assert_eq!(r.nodes["t"].attempt, 0, "o shell não reinicia");
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Os nós do ▶ não têm Terminal criador: fechar um Terminal com outro
+    /// aberto não os mata; o último Terminal que fecha encerra a sessão ao
+    /// vivo e eles param com ela.
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_terminal_keeps_what_the_play_ran_until_the_last_one_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = live_play_graph(dir.path(), &repo);
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.open_terminal_now(g.clone(), "t2").unwrap();
+        terminal_session(&runs, &run.id, "t");
+        terminal_session(&runs, &run.id, "t2");
+        runs.start_now(g, vec![]).unwrap();
+        let r = wait_until(&runs, &run.id, "o ▶ sobe os nós salvos", played);
+        let sp = r.nodes["p"].session_id.clone().unwrap();
+        let sa = r.nodes["a"].session_id.clone().unwrap();
+
+        runs.close_terminal("g-1", "t").unwrap();
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.status, RunStatus::Running, "{r:?}");
+        assert_eq!(r.nodes["p"].status, NodeStatus::Running);
+        assert_eq!(r.nodes["a"].status, NodeStatus::Running);
+        let killed = host.killed.lock().clone();
+        assert!(!killed.contains(&sp) && !killed.contains(&sa), "{killed:?}");
+
+        runs.close_terminal("g-1", "t2").unwrap();
+        let r = runs.get(&run.id).unwrap();
+        assert_ne!(r.status, RunStatus::Running, "{r:?}");
+        assert_eq!(r.nodes["p"].status, NodeStatus::Stopped);
+        let killed = host.killed.lock().clone();
+        assert!(killed.contains(&sp) && killed.contains(&sa), "{killed:?}");
+    }
+
+    /// Corridas: dois ▶ ao mesmo tempo na sessão ao vivo, com o shell do
+    /// Terminal ainda subindo, entram nela e sobem cada nó salvo uma vez; o
+    /// shell abre depois, sem duplicar.
+    #[cfg(unix)]
+    #[test]
+    fn plays_racing_on_the_live_run_start_each_saved_node_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = live_play_graph(dir.path(), &repo);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *host.hold_shell.lock() = Some((entered_tx, release_rx));
+        let opening = {
+            let (runs, g) = (Arc::clone(&runs), g.clone());
+            std::thread::spawn(move || runs.open_terminal_now(g, "t").unwrap())
+        };
+        entered_rx.recv().unwrap();
+        let plays: Vec<_> = (0..2)
+            .map(|_| {
+                let (runs, g) = (Arc::clone(&runs), g.clone());
+                std::thread::spawn(move || runs.start_now(g, vec![]).unwrap().id)
+            })
+            .collect();
+        let ids: Vec<String> = plays.into_iter().map(|p| p.join().unwrap()).collect();
+        release_tx.send(()).unwrap();
+        let run = opening.join().unwrap();
+        assert!(ids.iter().all(|id| *id == run.id), "{ids:?} {}", run.id);
+        let r = wait_until(&runs, &run.id, "tudo sobe", |r| {
+            r.nodes["t"].session_id.is_some() && played(r)
+        });
+        assert_eq!(r.terminals, ["t"]);
+        assert_eq!(host.agents.lock().len(), 1, "o agente sobe uma vez");
+        assert_eq!(host.shells.lock().len(), 1);
+        assert_eq!(r.nodes["a"].attempt, 0, "{r:?}");
+        assert_eq!(r.nodes["t"].attempt, 0, "{r:?}");
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Persistência: o agente que o ▶ subiu na sessão ao vivo volta com o
+    /// shell depois do ⌘Q, no mesmo run, sem subir de novo; o `exit` do
+    /// último Terminal o para.
+    #[cfg(unix)]
+    #[test]
+    fn the_play_nodes_of_a_live_run_come_back_with_it_after_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let g = graph(
+            vec![terminal("t", dir.path()), in_dir(agent("a", "x"), &repo)],
+            vec![edge("e1", "a", "t", EdgeKind::Talk)],
+        );
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let root = dir.path().join("runs");
+        let (runs, host, _app) = pty_runs_on(root.clone(), Arc::clone(&store));
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        runs.start_now(g.clone(), vec![]).unwrap();
+        let r = wait_orchestrating(&runs, &run.id, "a");
+        let sa = r.nodes["a"].session_id.clone().expect("a subiu");
+        host.survive.lock().extend([st.clone(), sa.clone()]);
+        runs.close_for_quit();
+        drop(runs);
+
+        let (runs, host, _app) = pty_runs_restoring(root, Arc::clone(&store));
+        runs.restore(
+            &HashMap::from([(st.clone(), false), (sa.clone(), false)]),
+            &saved(&store),
+        );
+        let back = host.reattached.lock().clone();
+        assert_eq!(back.len(), 1, "{back:?}");
+        assert_eq!(back[0].0, sa);
+        assert!(host.orphans.lock().is_empty(), "nada morre");
+        assert!(host.agents.lock().is_empty(), "nada sobe de novo");
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.status, RunStatus::Running, "{r:?}");
+        assert_eq!(r.terminals, ["t"]);
+        assert_eq!(r.nodes["a"].status, NodeStatus::Running);
+        assert!(runs.terminal_tools(&st).is_some());
+
+        host.exit_agent(&st);
+        let r = wait_finished(&runs, &run.id);
+        assert_eq!(r.nodes["a"].status, NodeStatus::Stopped, "{r:?}");
+        assert!(host.killed.lock().contains(&sa));
+    }
+
+    /// Gate do A4b: o agente salvo que o ▶ roda de novo na sessão ao vivo
+    /// não herda o turno fechado da sessão velha (o `orbit_wait` e o
+    /// `orbit_peers` diriam "pronto" antes de a nova começar).
+    #[cfg(unix)]
+    #[test]
+    fn a_replayed_agent_starts_without_the_old_turn_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), in_dir(agent("a", "x"), &repo)],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        terminal_session(&runs, &run.id, "t");
+        runs.start_now(g.clone(), vec![]).unwrap();
+        let r = wait_orchestrating(&runs, &run.id, "a");
+        let sa = r.nodes["a"].session_id.clone().unwrap();
+        host.set_state("a", PeerState::Ready);
+        let state =
+            |runs: &Runs<Arc<PtyHost>>| runs.active.lock().get(&run.id).unwrap().talk.state("a");
+        assert_eq!(state(&runs), Some(PeerState::Ready));
+        host.exit_agent(&sa);
+        wait_until(&runs, &run.id, "o agente sai", |r| {
+            r.nodes["a"].status.is_terminal()
+        });
+
+        *host.defer_turn.lock() = true;
+        runs.start_now(g, vec![]).unwrap();
+        let r = wait_until(&runs, &run.id, "o agente sobe de novo", |r| {
+            r.nodes["a"].attempt == 1 && r.nodes["a"].session_id.is_some()
+        });
+        assert_ne!(r.nodes["a"].session_id.as_deref(), Some(sa.as_str()));
+        assert_eq!(state(&runs), None, "o turno fechado era da sessão velha");
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Gate do A4b: a pasta de um nó novo que não dá para criar recusa o ▶
+    /// antes de mexer em qualquer nó — o que já acabou não fica segurado
+    /// sem sessão, e a sessão de antes não fica viva sem dono.
+    #[cfg(unix)]
+    #[test]
+    fn a_play_that_cannot_make_a_node_folder_touches_no_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), process("q", "true")],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        terminal_session(&runs, &run.id, "t");
+        runs.start_now(g.clone(), vec![]).unwrap();
+        wait_until(&runs, &run.id, "q acaba", |r| {
+            r.nodes
+                .get("q")
+                .is_some_and(|n| n.status == NodeStatus::Done)
+        });
+        // `n` não pode virar pasta: um arquivo com o nome dela no run.
+        std::fs::write(dir.path().join("runs").join(&run.id).join("n"), "").unwrap();
+        let mut g2 = g.clone();
+        g2.nodes.push(process("n", "true"));
+        let killed = host.killed.lock().len();
+        assert!(runs.start_now(g2, vec![]).is_err());
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.nodes["q"].status, NodeStatus::Done, "{r:?}");
+        assert_eq!(r.nodes["q"].attempt, 0);
+        assert!(!r.nodes.contains_key("n"));
+        assert!(!runs.active.lock()[&run.id].sched.held.contains("q"));
+        assert_eq!(host.killed.lock().len(), killed);
+        assert_eq!(r.status, RunStatus::Running);
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Gate do A4b: o único Terminal cujo shell não sobe, com o ▶ já rodando
+    /// na sessão ao vivo, sai da lista (o Abrir volta a valer) e o run
+    /// segue com os nós do ▶. Sem nada mais no run, fecha como antes.
+    #[test]
+    fn a_lone_terminal_that_fails_to_open_leaves_the_list_while_play_nodes_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), process("p", "sleep 30")],
+            vec![],
+        );
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *host.hold_shell.lock() = Some((entered_tx, release_rx));
+        *host.shell_error.lock() = Some("sem pty".into());
+        let opening = {
+            let (runs, g) = (Arc::clone(&runs), g.clone());
+            std::thread::spawn(move || runs.open_terminal_now(g, "t").unwrap())
+        };
+        entered_rx.recv().unwrap();
+        runs.start_now(g.clone(), vec![]).unwrap();
+        release_tx.send(()).unwrap();
+        let run = opening.join().unwrap();
+        let r = wait_until(&runs, &run.id, "o shell falha", |r| {
+            r.nodes["t"].status == NodeStatus::Failed
+        });
+        assert!(r.terminals.is_empty(), "{r:?}");
+        assert_eq!(r.status, RunStatus::Running);
+        assert_eq!(r.nodes["p"].status, NodeStatus::Running);
+        let again = runs.open_terminal_now(g.clone(), "t").unwrap();
+        terminal_session(&runs, &again.id, "t");
+        assert_eq!(again.terminals, ["t"]);
+        runs.stop(&again.id).unwrap();
+        runs.stop(&run.id).unwrap();
+
+        // Só o Terminal no run: ele fecha com a falha, como antes.
+        *host.shell_error.lock() = Some("sem pty".into());
+        let alone = runs
+            .open_terminal_now(graph(vec![terminal("t", dir.path())], vec![]), "t")
+            .unwrap();
+        let r = wait_finished(&runs, &alone.id);
+        assert_eq!(r.status, RunStatus::Failed, "{r:?}");
+        assert_eq!(r.terminals, ["t"]);
     }
 }
 
