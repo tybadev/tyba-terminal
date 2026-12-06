@@ -101,11 +101,14 @@ pub struct Run {
     /// poda tira as velhas. 0 = gravada antes da numeração.
     #[serde(default)]
     pub number: u32,
-    /// Sessão ao vivo (sem ▶): o id do nó Terminal cujo shell a segura. Ela
-    /// segue `running` enquanto o shell vive, não assenta, e fecha quando ele
-    /// sai ou o dono o fecha ([`Runs::open_terminal`]). `None` no run do ▶.
-    #[serde(default)]
-    pub terminal: Option<String>,
+    /// Sessão ao vivo (sem ▶): os ids dos nós Terminal abertos nela, na
+    /// ordem em que abriram — uma por grafo; o Terminal aberto depois entra
+    /// nela (A4, R1). Ela segue `running` enquanto um shell vive, não
+    /// assenta; fechar um Terminal o tira da lista ([`Runs::close_terminal`])
+    /// e fechar o último fecha a sessão. Vazio no run do ▶. Lê o `terminal`
+    /// único gravado antes da lista.
+    #[serde(default, alias = "terminal", deserialize_with = "one_or_many")]
+    pub terminals: Vec<String>,
     /// Sessão ao vivo do Terminal: as variáveis do grafo (só nomes) cujo
     /// valor mudou depois que o shell abriu — ele segue com o de antes até
     /// o dono parar e abrir de novo (quadro GavetasOrbit O2). Sai da lista
@@ -122,6 +125,28 @@ pub struct Run {
     /// recebendo os retomados.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resumed: bool,
+}
+
+impl Run {
+    /// `node` é um Terminal aberto na sessão ao vivo deste run.
+    pub fn has_terminal(&self, node: &str) -> bool {
+        self.terminals.iter().any(|t| t == node)
+    }
+}
+
+/// [`Run::terminals`] gravado como lista ou, antes do A4, como um id só
+/// (`null` no run do ▶).
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<String>),
+        One(Option<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::Many(v) => v,
+        OneOrMany::One(one) => one.into_iter().collect(),
+    })
 }
 
 /// Como fecha um run sem nada rodando: falhou se algum nó falhou.
@@ -615,7 +640,7 @@ impl Scheduler {
             created: Vec::new(),
             plans: Vec::new(),
             number: 0,
-            terminal: None,
+            terminals: Vec::new(),
             stale_vars: Vec::new(),
             waiting_you: Vec::new(),
             resumed: false,
@@ -1321,18 +1346,41 @@ impl Scheduler {
     pub fn close_live(&mut self, now: u64) -> Vec<String> {
         let open = self.run.status == RunStatus::Running;
         let kill = self.stop(now);
-        if let Some(n) = self
-            .run
-            .terminal
-            .clone()
-            .and_then(|t| self.run.nodes.get_mut(&t))
-        {
-            if n.status == NodeStatus::Stopped {
-                n.status = NodeStatus::Done;
+        for t in &self.run.terminals {
+            if let Some(n) = self.run.nodes.get_mut(t) {
+                if n.status == NodeStatus::Stopped {
+                    n.status = NodeStatus::Done;
+                }
             }
         }
         if open {
             self.run.status = closed_status(&self.run.nodes);
+        }
+        kill
+    }
+
+    /// Fecha um Terminal só da sessão ao vivo (A4, R1), com outro ainda
+    /// aberto: ele sai de [`Run::terminals`], o shell dele fica pronto e os
+    /// nós que o agente digitado nele criou param, como no
+    /// [`Scheduler::close_live`]; o resto da sessão segue. Devolve as sessões
+    /// a matar (a do agente vivo depois do turno quem sabe é o [`Runs`]).
+    pub fn close_terminal(&mut self, id: &str, now: u64) -> Vec<String> {
+        self.run.terminals.retain(|t| t != id);
+        let created: Vec<String> = self
+            .run
+            .created
+            .iter()
+            .filter(|c| c.created_by == id)
+            .map(|c| c.node.id.clone())
+            .collect();
+        let mut kill: Vec<String> = created
+            .iter()
+            .filter_map(|c| self.stop_node(c, now))
+            .collect();
+        let shell = self.status(id) == Some(NodeStatus::Running);
+        kill.extend(self.stop_node(id, now));
+        if let Some(n) = self.run.nodes.get_mut(id).filter(|_| shell) {
+            n.status = NodeStatus::Done;
         }
         kill
     }
@@ -2062,9 +2110,10 @@ struct Active {
     dir: PathBuf,
     /// Filas da conversa entre agentes deste run.
     talk: Mailbox,
-    /// Sessão ao vivo do Terminal: a impressão do env com que o shell abriu
-    /// ([`super::env::env_prints`]); `None` até ele subir. Só na memória.
-    opened_env: Option<super::env::EnvPrints>,
+    /// Sessão ao vivo: por nó Terminal aberto, a impressão do env com que o
+    /// shell dele abriu ([`super::env::env_prints`]); sem entrada até ele
+    /// subir. Só na memória.
+    opened_env: HashMap<String, super::env::EnvPrints>,
     /// Run do "Retomar" ([`Runs::resume_interrupted`]): os agentes retomados
     /// de um grafo entram todos nele.
     resumed: bool,
@@ -2399,13 +2448,15 @@ enum Rebound {
     /// Processo e integração: o fim se lê com a config da largada; `watch`,
     /// o processo publica a url com ele rodando.
     Process { config: ExitConfig, watch: bool },
-    /// O shell do nó Terminal da sessão ao vivo; `hosted`, com o agente
-    /// digitado nele.
+    /// O shell de um nó Terminal da sessão ao vivo; `hosted`, com o agente
+    /// digitado nele; `stale_at_quit`, as variáveis mudadas da sessão no ⌘Q
+    /// (o religar de um Terminal não as refaz antes do outro).
     Shell {
         title: String,
         cwd: PathBuf,
         hosted: bool,
         out_dir: PathBuf,
+        stale_at_quit: Vec<String>,
     },
 }
 
@@ -2609,7 +2660,7 @@ impl<H: RunHost> Runs<H> {
     fn reserve(&self, graph_id: &str, terminal: bool) -> Result<Reserved<'_, H>, Option<String>> {
         let active = self.active.lock();
         let open = active.values().find_map(|a| {
-            let node = a.sched.run.terminal.as_deref()?;
+            let node = a.sched.run.terminals.first()?;
             (a.graph.id == graph_id).then(|| active_label(a, node))
         });
         if let Some(label) = open {
@@ -2632,8 +2683,9 @@ impl<H: RunHost> Runs<H> {
 
     /// Abre o nó Terminal `node_id`: uma sessão ao vivo (sem ▶) sobre um
     /// grafo derivado só com ele, cujo único nó é o shell do dono na pasta do
-    /// nó. Segue `running` enquanto o shell vive e fecha quando ele sai
-    /// ([`Runs::close_terminal`]). Um Terminal aberto por grafo.
+    /// nó. Segue `running` enquanto um shell vive e fecha quando o último
+    /// sai ([`Runs::close_terminal`]). Uma sessão ao vivo por grafo: com ela
+    /// aberta, o Terminal entra nela ([`Runs::join_terminal`]).
     pub fn open_terminal(&self, graph: Graph, node_id: &str) -> Result<Run, String> {
         self.open_terminal_launching(graph, node_id)
             .map(|(run, _)| run)
@@ -2659,15 +2711,21 @@ impl<H: RunHost> Runs<H> {
                 node_label(node)
             ));
         }
-        let _reserved = self.reserve(&graph.id, true).map_err(|open| match open {
-            Some(open) => format!(
-                "{open} já está aberto neste grafo: um Terminal por grafo — feche-o antes de abrir {}",
+        if let Some(joined) = self.join_terminal(&graph.id, node)? {
+            return Ok(joined);
+        }
+        let reserved = self.reserve(&graph.id, true);
+        // A sessão ao vivo abriu entre a checagem e a reserva: entra nela.
+        if let Err(Some(_)) = reserved {
+            if let Some(joined) = self.join_terminal(&graph.id, node)? {
+                return Ok(joined);
+            }
+        }
+        let _reserved = reserved.map_err(|_| {
+            format!(
+                "outro ▶ ou Terminal deste grafo está começando: tente abrir {} de novo",
                 node_label(node)
-            ),
-            None => format!(
-                "outro ▶ ou Terminal deste grafo está começando: um Terminal por grafo — tente abrir {} de novo",
-                node_label(node)
-            ),
+            )
         })?;
         let single = terminal_graph(&graph, node);
         self.begin(
@@ -2679,29 +2737,135 @@ impl<H: RunHost> Runs<H> {
         )
     }
 
-    /// Fecha o Terminal `node_id` do grafo (⋯ → Fechar): mata o process group
-    /// do shell e fecha a sessão ao vivo dele ([`Scheduler::close_live`]).
-    /// Já fechado: nada a fazer.
-    pub fn close_terminal(&self, graph_id: &str, node_id: &str) -> Result<(), String> {
-        let run_id = self.active.lock().iter().find_map(|(id, a)| {
-            (a.graph.id == graph_id && a.sched.run.terminal.as_deref() == Some(node_id))
-                .then(|| id.clone())
-        });
-        match run_id {
-            Some(run_id) => {
-                if let Some(a) = self.active.lock().get_mut(&run_id) {
-                    a.sched
-                        .log(node_id, now(), NodeEventKind::Closed { by: Actor::You });
-                }
-                self.close_live(&run_id)
+    /// O Terminal `node` entra na sessão ao vivo já aberta do grafo (A4,
+    /// R1): o nó vai ao grafo e ao agendador do run e o shell dele sobe como
+    /// o de quem abriu primeiro. O que já esteve aberto nela (fechado com
+    /// outro aberto) volta com uma tentativa nova. `Ok(None)`: o grafo não
+    /// tem sessão ao vivo.
+    fn join_terminal(
+        &self,
+        graph_id: &str,
+        node: &Node,
+    ) -> Result<Option<(Run, Launching)>, String> {
+        let (run_id, reopen) = {
+            let mut active = self.active.lock();
+            let Some((run_id, a)) = active
+                .iter_mut()
+                .find(|(_, a)| a.graph.id == graph_id && !a.sched.run.terminals.is_empty())
+            else {
+                return Ok(None);
+            };
+            if a.sched.run.has_terminal(&node.id) {
+                return Err(format!("{} já está aberto neste grafo", node_label(node)));
             }
+            let reopen = a.sched.run.nodes.contains_key(&node.id);
+            if !reopen {
+                for sub in ["in", "out"] {
+                    create_private_dir(&a.dir.join(&node.id).join(sub))
+                        .map_err(|e| e.to_string())?;
+                }
+                a.sched.add_node(&node.id, &[])?;
+            }
+            match a.graph.nodes.iter_mut().find(|n| n.id == node.id) {
+                Some(n) => *n = node.clone(),
+                None => a.graph.nodes.push(node.clone()),
+            }
+            a.sched.run.terminals.push(node.id.clone());
+            (run_id.clone(), reopen)
+        };
+        if reopen {
+            if let Err(e) = self.restart_node(&run_id, &node.id) {
+                if let Some(a) = self.active.lock().get_mut(&run_id) {
+                    a.sched.run.terminals.retain(|t| *t != node.id);
+                }
+                return Err(e);
+            }
+        } else {
+            self.publish_current(&run_id);
+        }
+        let run = self.get(&run_id).ok_or("execução não encontrada")?;
+        let me = self.me.clone();
+        let launching = std::thread::spawn(move || {
+            if let Some(runs) = me.upgrade() {
+                runs.advance(&run_id);
+            }
+        });
+        Ok(Some((run, launching)))
+    }
+
+    /// Fecha o Terminal `node_id` do grafo (⋯ → Fechar): mata o process group
+    /// do shell. O último aberto fecha a sessão ao vivo
+    /// ([`Scheduler::close_live`]); com outro aberto, fecha só a parte dele
+    /// ([`Runs::close_one_terminal`]). Já fechado: nada a fazer.
+    pub fn close_terminal(&self, graph_id: &str, node_id: &str) -> Result<(), String> {
+        let open = self.active.lock().iter_mut().find_map(|(id, a)| {
+            (a.graph.id == graph_id && a.sched.run.has_terminal(node_id)).then(|| {
+                a.sched
+                    .log(node_id, now(), NodeEventKind::Closed { by: Actor::You });
+                (id.clone(), a.sched.run.terminals.len() > 1)
+            })
+        });
+        match open {
+            Some((run_id, true)) => {
+                self.close_one_terminal(&run_id, node_id);
+                Ok(())
+            }
+            Some((run_id, false)) => self.close_live(&run_id),
             None => Ok(()),
         }
     }
 
-    /// O shell do Terminal saiu (`exit`, ou morto pelo fechar/■ Parar): a
-    /// sessão ao vivo fecha. A saída de uma tentativa velha (reiniciada) não
-    /// fecha a nova.
+    /// Fecha só o Terminal `node_id` da sessão ao vivo `run_id`, que segue
+    /// com os outros ([`Scheduler::close_terminal`]): o shell dele e os nós
+    /// que ele criou morrem (process group), o agente criado vivo depois do
+    /// turno inclusive; a fila de conversa dele some com ele.
+    fn close_one_terminal(&self, run_id: &str, node_id: &str) {
+        let (mut kill, created) = {
+            let mut active = self.active.lock();
+            let Some(a) = active.get_mut(run_id) else {
+                return;
+            };
+            let kill = a.sched.close_terminal(node_id, now());
+            let created: Vec<String> = a
+                .sched
+                .run
+                .created
+                .iter()
+                .filter(|c| c.created_by == node_id)
+                .filter_map(|c| a.sched.run.nodes.get(&c.node.id)?.session_id.clone())
+                .collect();
+            a.talk.take(node_id);
+            if let Some(n) = a.sched.run.nodes.get_mut(node_id) {
+                n.inbox = 0;
+                n.inbox_from.clear();
+                n.waiting_you = None;
+            }
+            a.opened_env.remove(node_id);
+            refresh_stale_vars(a);
+            (kill, created)
+        };
+        if let Some(a) = self.agents.lock().get_mut(run_id) {
+            a.sessions.retain(|s| {
+                let mine = created.contains(s);
+                if mine {
+                    kill.push(s.clone());
+                }
+                !mine
+            });
+        }
+        self.publish_current(run_id);
+        let mut seen = HashSet::new();
+        for session in kill {
+            if seen.insert(session.clone()) {
+                self.host.kill(&session);
+            }
+        }
+    }
+
+    /// O shell do Terminal saiu (`exit`, ou morto pelo fechar/■ Parar): fecha
+    /// a parte dele da sessão ao vivo, ou a sessão, se era o último aberto.
+    /// A saída de uma tentativa velha (reiniciada) não fecha a nova, nem a
+    /// de um Terminal que já saiu da lista.
     fn terminal_exited(&self, run_id: &str, node_id: &str, attempt: u32) {
         let mut gone = Vec::new();
         self.terminals.lock().retain(|session, t| {
@@ -2718,7 +2882,9 @@ impl<H: RunHost> Runs<H> {
             .active
             .lock()
             .get_mut(run_id)
-            .filter(|a| a.sched.attempt(node_id) == Some(attempt))
+            .filter(|a| {
+                a.sched.attempt(node_id) == Some(attempt) && a.sched.run.has_terminal(node_id)
+            })
             .map(|a| {
                 // O shell saiu sozinho (`exit`): o fechar pelo ■ já tirou o run.
                 let what = NodeEventKind::Exited {
@@ -2726,10 +2892,14 @@ impl<H: RunHost> Runs<H> {
                     code: None,
                 };
                 a.sched.log(node_id, now(), what);
-            })
-            .is_some();
-        if current {
-            let _ = self.close_live(run_id);
+                a.sched.run.terminals.len() > 1
+            });
+        match current {
+            Some(true) => self.close_one_terminal(run_id, node_id),
+            Some(false) => {
+                let _ = self.close_live(run_id);
+            }
+            None => {}
         }
     }
 
@@ -2995,7 +3165,7 @@ impl<H: RunHost> Runs<H> {
             .collect();
         let mut sched = Scheduler::new(&graph, run_id.clone(), now());
         sched.run.test = seed.is_some();
-        sched.run.terminal = terminal;
+        sched.run.terminals = terminal.into_iter().collect();
         sched.run.number = self.next_number(&graph.id);
         if seed.is_none() {
             for id in super::integration::manual_nodes(&graph, &integrations) {
@@ -3015,7 +3185,7 @@ impl<H: RunHost> Runs<H> {
                     sched,
                     dir,
                     talk: Mailbox::default(),
-                    opened_env: None,
+                    opened_env: HashMap::new(),
                     resumed: !resume.is_empty(),
                     resume,
                 },
@@ -3430,7 +3600,7 @@ impl<H: RunHost> Runs<H> {
                 }
                 None => {
                     if let Some(a) = active.values().find(|a| a.graph.id == graph.id) {
-                        return Err(match a.sched.run.terminal.as_deref() {
+                        return Err(match a.sched.run.terminals.first() {
                             Some(t) => format!(
                                 "{} está aberto: feche o Terminal antes de retomar",
                                 active_label(a, t)
@@ -3639,10 +3809,11 @@ impl<H: RunHost> Runs<H> {
                         }
                         let start = prepare_start(a, id)?;
                         // O shell do Terminal leva o env de agora: a lista de
-                        // variáveis mudadas recomeça daqui.
-                        if a.sched.run.terminal.as_deref() == Some(id.as_str()) {
-                            a.opened_env = Some(super::env::env_prints(&start.variables));
-                            a.sched.run.stale_vars.clear();
+                        // variáveis mudadas dele recomeça daqui.
+                        if a.sched.run.has_terminal(id) {
+                            a.opened_env
+                                .insert(id.clone(), super::env::env_prints(&start.variables));
+                            refresh_stale_vars(a);
                         }
                         Some(start)
                     })
@@ -4610,7 +4781,7 @@ impl<H: RunHost> Runs<H> {
                 // O nó fechado com a sessão viva (o criado depois do turno)
                 // ainda conversa.
                 let alive = run.is_some_and(|r| talk_alive(r, &live));
-                let terminal = a.sched.run.terminal.as_deref() == Some(n.id.as_str());
+                let terminal = a.sched.run.has_terminal(&n.id);
                 let state = match (run.map(|r| r.status), a.talk.state(&n.id)) {
                     // O shell do dono: não tem turno; o claude digitado nele
                     // lê a fila puxando (`orbit_inbox`).
@@ -4658,7 +4829,7 @@ impl<H: RunHost> Runs<H> {
         }
         // A sessão ao vivo do Terminal só roda o que nasceu nela: o agente
         // salvo ligado a ele não está aqui (A4).
-        if a.sched.run.terminal.is_some() && !a.sched.run.nodes.contains_key(to) {
+        if !a.sched.run.terminals.is_empty() && !a.sched.run.nodes.contains_key(to) {
             return Err(format!(
                 "{to} não está nesta sessão: a sessão ao vivo do Terminal só conversa com \
                  agentes que nasceram nela"
@@ -4693,7 +4864,7 @@ impl<H: RunHost> Runs<H> {
             )
         };
         let (from, to_title) = (signed(agent), title(to));
-        if a.sched.run.terminal.as_deref() == Some(to) && a.talk.waiting(to) >= talk::MAX_QUEUE {
+        if a.sched.run.has_terminal(to) && a.talk.waiting(to) >= talk::MAX_QUEUE {
             return Err(format!(
                 "a fila de {to} está cheia ({} mensagens esperando): o claude do Terminal \
                  ainda não leu com orbit_inbox",
@@ -4738,7 +4909,7 @@ impl<H: RunHost> Runs<H> {
             let a = active
                 .get_mut(run_id)
                 .ok_or("esta execução já terminou: ▶ Executar de novo para conversar")?;
-            if a.sched.run.terminal.as_deref() != Some(caller) {
+            if !a.sched.run.has_terminal(caller) {
                 return Err(
                     "orbit_inbox só vale no Terminal: a mensagem de outro agente chega \
                      escrita no seu terminal quando o seu turno fecha"
@@ -4805,9 +4976,7 @@ impl<H: RunHost> Runs<H> {
             // A sessão velha de um nó reiniciado não fala pela nova; e o
             // Terminal nunca recebe por escrita (o shell é do dono: puxa pelo
             // `orbit_inbox`).
-            if a.sched.attempt(node_id) != Some(attempt)
-                || a.sched.run.terminal.as_deref() == Some(node_id)
-            {
+            if a.sched.attempt(node_id) != Some(attempt) || a.sched.run.has_terminal(node_id) {
                 return;
             }
             let at = now();
@@ -6239,7 +6408,13 @@ impl<H: RunHost> Runs<H> {
         let run = self.get(run_id).ok_or("execução não encontrada")?;
         // A conversa liga o agente ao Terminal, mas o shell é do dono:
         // reiniciá-lo mataria o que ele digita.
-        if run.terminal.as_deref() == Some(node_id) {
+        // Também o que já saiu da sessão ao vivo (fechado com outro aberto).
+        let terminal = run.has_terminal(node_id)
+            || matches!(
+                self.node_kind(run_id, node_id),
+                Some(NodeKind::Terminal { .. })
+            );
+        if terminal {
             return Err(
                 "o Terminal é do dono: só ele reinicia ou fecha o shell, pelo nó no canvas".into(),
             );
@@ -6732,7 +6907,7 @@ impl<H: RunHost> Runs<H> {
             let mut active = self.active.lock();
             for (run_id, a) in active
                 .iter_mut()
-                .filter(|(_, a)| a.graph.id == graph_id && a.sched.run.terminal.is_some())
+                .filter(|(_, a)| a.graph.id == graph_id && !a.sched.run.terminals.is_empty())
             {
                 if !a.graph.secrets.contains(name) {
                     continue;
@@ -7067,14 +7242,27 @@ impl<H: RunHost> Runs<H> {
 
 /// O grafo que o run religado no boot agenda (D5 fatia 3), refeito do salvo
 /// como o [`Runs::begin`] o montou: o do ▶ sem os Terminal, o da sessão ao
-/// vivo só com o Terminal dela, o do "Retomar" só com os retomados (no
+/// vivo só com os Terminais dela, o do "Retomar" só com os retomados (no
 /// runner e na pasta em que rodavam); só os nós do run, mais os que os
-/// agentes criaram nele, com as ligações de agora. `None`: o nó Terminal da
-/// sessão ao vivo saiu do grafo.
+/// agentes criaram nele, com as ligações de agora. `None`: todo nó Terminal
+/// aberto na sessão ao vivo saiu do grafo (o que saiu sozinho se perde).
 fn restored_graph(run: &Run, saved: &Graph) -> Option<Graph> {
-    let mut graph = match &run.terminal {
-        Some(t) => terminal_graph(saved, saved.nodes.iter().find(|n| &n.id == t)?),
-        None => without_terminals(saved.clone()),
+    let mut graph = if run.terminals.is_empty() {
+        without_terminals(saved.clone())
+    } else {
+        if !saved.nodes.iter().any(|n| run.has_terminal(&n.id)) {
+            return None;
+        }
+        Graph {
+            nodes: saved
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.kind, NodeKind::Terminal { .. }))
+                .cloned()
+                .collect(),
+            edges: Vec::new(),
+            ..saved.clone()
+        }
     };
     graph.nodes.retain(|n| run.nodes.contains_key(&n.id));
     if run.resumed {
@@ -7625,14 +7813,13 @@ impl<H: RunHost> Runs<H> {
                         },
                     ),
                     _,
-                ) if running && sched.run.terminal.as_deref() == Some(id.as_str()) => {
-                    Some(Rebound::Shell {
-                        title: node.title.clone(),
-                        cwd: PathBuf::from(active_graph.node_dir(node)),
-                        hosted: n.hosted_agent.is_some(),
-                        out_dir,
-                    })
-                }
+                ) if running && sched.run.terminals.contains(id) => Some(Rebound::Shell {
+                    title: node.title.clone(),
+                    cwd: PathBuf::from(active_graph.node_dir(node)),
+                    hosted: n.hosted_agent.is_some(),
+                    out_dir,
+                    stale_at_quit: sched.run.stale_vars.clone(),
+                }),
                 _ => None,
             };
             match what {
@@ -7645,6 +7832,14 @@ impl<H: RunHost> Runs<H> {
                 None => gone.push((id.clone(), Some(session))),
             }
         }
+        // O shell de um Terminal que não volta: com outro aberto, fecha só a
+        // parte dele, depois de religado o que ele criou (para morrer).
+        let mut lost_shells: Vec<String> = gone
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|id| sched.run.has_terminal(id))
+            .cloned()
+            .collect();
         let mut lost = Vec::new();
         for (id, session) in &gone {
             let dead = match session {
@@ -7671,7 +7866,7 @@ impl<H: RunHost> Runs<H> {
                 sched,
                 dir: root.join(&run_id),
                 talk: Mailbox::default(),
-                opened_env: None,
+                opened_env: HashMap::new(),
                 resumed,
                 resume: HashMap::new(),
             },
@@ -7701,6 +7896,18 @@ impl<H: RunHost> Runs<H> {
                     }
                     lose_node(&mut a.sched, &r.node_id, t);
                 }
+                if matches!(r.what, Rebound::Shell { .. }) {
+                    lost_shells.push(r.node_id.clone());
+                }
+            }
+        }
+        for id in lost_shells {
+            let others =
+                self.active.lock().get(&run_id).is_some_and(|a| {
+                    a.sched.run.has_terminal(&id) && a.sched.run.terminals.len() > 1
+                });
+            if others {
+                self.close_one_terminal(&run_id, &id);
             }
         }
         self.publish_current(&run_id);
@@ -7783,6 +7990,7 @@ impl<H: RunHost> Runs<H> {
                 cwd,
                 hosted,
                 out_dir,
+                stale_at_quit,
             } => {
                 // O "↻ variáveis" volta com a impressão de quando o shell
                 // abriu, refeita do `launch.json` ([`restored_opened_env`]).
@@ -7791,8 +7999,8 @@ impl<H: RunHost> Runs<H> {
                         if let Some(def) = a.graph.nodes.iter().find(|n| n.id == node) {
                             let vars = start_variables(a, def, is_created(a, node));
                             let now = super::env::env_prints(&vars);
-                            let opened = restored_opened_env(&env, &now, &a.sched.run.stale_vars);
-                            a.opened_env = Some(opened);
+                            let opened = restored_opened_env(&env, &now, stale_at_quit);
+                            a.opened_env.insert(node.to_string(), opened);
                             refresh_stale_vars(a);
                         }
                     }
@@ -8454,18 +8662,27 @@ fn start_variables(a: &Active, node: &Node, created: bool) -> Vec<(String, Strin
         .collect()
 }
 
-/// Refaz a lista de variáveis mudadas do Terminal aberto ([`Run::stale_vars`])
-/// comparando a impressão de agora com a de quando o shell abriu. Devolve
-/// `true` se a lista mudou.
+/// Refaz a lista de variáveis mudadas dos Terminais abertos
+/// ([`Run::stale_vars`], a união deles) comparando a impressão de agora com
+/// a de quando cada shell abriu. Devolve `true` se a lista mudou.
 fn refresh_stale_vars(a: &mut Active) -> bool {
-    let (Some(id), Some(opened)) = (a.sched.run.terminal.as_deref(), a.opened_env.as_ref()) else {
+    let mut stale = BTreeSet::new();
+    let mut any = false;
+    for id in &a.sched.run.terminals {
+        let (Some(opened), Some(node)) = (
+            a.opened_env.get(id),
+            a.graph.nodes.iter().find(|n| &n.id == id),
+        ) else {
+            continue;
+        };
+        any = true;
+        let now = super::env::env_prints(&start_variables(a, node, is_created(a, id)));
+        stale.extend(super::env::changed_names(opened, &now));
+    }
+    if !any {
         return false;
-    };
-    let Some(node) = a.graph.nodes.iter().find(|n| n.id == id) else {
-        return false;
-    };
-    let now = super::env::env_prints(&start_variables(a, node, is_created(a, id)));
-    let stale = super::env::changed_names(opened, &now);
+    }
+    let stale: Vec<String> = stale.into_iter().collect();
     if stale == a.sched.run.stale_vars {
         return false;
     }
@@ -8563,7 +8780,7 @@ impl<H: RunHost> Runs<H> {
         self.active
             .lock()
             .get(run_id)
-            .is_some_and(|a| a.sched.run.terminal.as_deref() == Some(node))
+            .is_some_and(|a| a.sched.run.has_terminal(node))
     }
 }
 
@@ -16716,7 +16933,8 @@ mod tests {
 
     /// Abrir o Terminal: sessão ao vivo só com ele (o resto do grafo não
     /// roda), o shell na pasta do nó, `running` e sem assentar enquanto o
-    /// shell vive. Um Terminal por grafo; o ▶ recusa em vez de matar o shell.
+    /// shell vive. Abrir de novo o aberto recusa; o ▶ recusa em vez de
+    /// matar o shell.
     #[test]
     fn terminal_opens_a_live_run_that_never_settles_and_refuses_a_second_and_the_play() {
         let dir = tempfile::tempdir().unwrap();
@@ -16734,7 +16952,7 @@ mod tests {
             vec![],
         );
         let run = runs.open_terminal_now(g.clone(), "t").unwrap();
-        assert_eq!(run.terminal.as_deref(), Some("t"));
+        assert_eq!(run.terminals, ["t"]);
         assert_eq!(run.status, RunStatus::Running);
         assert_eq!(run.nodes.keys().collect::<Vec<_>>(), ["t"]);
         let shell = terminal_session(&runs, &run.id, "t");
@@ -16747,11 +16965,8 @@ mod tests {
         assert!(!r.settled, "a sessão ao vivo não assenta: {r:?}");
         assert_eq!(r.nodes["t"].status, NodeStatus::Running);
 
-        let err = runs.open_terminal_now(g.clone(), "t2").unwrap_err();
-        assert!(err.contains("\"t\" já está aberto"), "{err}");
-        assert!(err.contains("um Terminal por grafo"), "{err}");
         let err = runs.open_terminal_now(g.clone(), "t").unwrap_err();
-        assert!(err.contains("um Terminal por grafo"), "{err}");
+        assert!(err.contains("\"t\" já está aberto"), "{err}");
         let err = runs.start_now(g.clone(), vec![]).unwrap_err();
         assert!(
             err.contains("feche o Terminal ou ■ Pare a sessão ao vivo antes do ▶"),
@@ -16780,7 +16995,7 @@ mod tests {
         );
         let run = runs.start_now(g.clone(), vec![]).unwrap();
         assert_eq!(run.nodes.keys().collect::<Vec<_>>(), ["p"]);
-        assert_eq!(run.terminal, None);
+        assert!(run.terminals.is_empty());
         let r = wait_finished(&runs, &run.id);
         assert_eq!(r.status, RunStatus::Done, "{r:?}");
         assert_eq!(r.nodes["p"].status, NodeStatus::Done);
@@ -16826,7 +17041,7 @@ mod tests {
         );
         let opening = runs.reserve("g-1", true).ok().unwrap();
         let err = runs.open_terminal_now(g.clone(), "t2").unwrap_err();
-        assert!(err.contains("um Terminal por grafo"), "{err}");
+        assert!(err.contains("está começando"), "{err}");
         let err = runs.start_now(g.clone(), vec![]).unwrap_err();
         assert!(err.contains("antes do ▶"), "{err}");
         assert!(runs.reserve("g-2", true).is_ok(), "outro grafo não espera");
@@ -16834,7 +17049,7 @@ mod tests {
 
         let playing = runs.reserve("g-1", false).ok().unwrap();
         let err = runs.open_terminal_now(g.clone(), "t").unwrap_err();
-        assert!(err.contains("um Terminal por grafo"), "{err}");
+        assert!(err.contains("está começando"), "{err}");
         assert!(runs.reserve("g-1", false).is_ok(), "▶ com ▶ segue como era");
         drop(playing);
         assert!(runs.starting.lock().is_empty());
@@ -17349,7 +17564,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let g = graph(vec![terminal("t", dir.path())], vec![]);
         let mut s = Scheduler::new(&g, "r-vivo".into(), 1);
-        s.run.terminal = Some("t".into());
+        s.run.terminals = vec!["t".into()];
         s.mark_running("t", 2);
         s.set_session("t", "shell-morto".into());
         store.save_orbit_run(&s.snapshot()).unwrap();
@@ -17357,7 +17572,7 @@ mod tests {
         let (runs, host, _app) = pty_runs_on(dir.path().join("runs"), Arc::clone(&store));
         let r = store.get_orbit_run("r-vivo").unwrap().unwrap();
         assert_eq!(r.status, RunStatus::Stopped, "{r:?}");
-        assert_eq!(r.terminal.as_deref(), Some("t"));
+        assert_eq!(r.terminals, ["t"]);
         assert_eq!(r.nodes["t"].status, NodeStatus::Stopped);
         assert_eq!(r.nodes["t"].reason.as_deref(), Some(APP_CLOSED));
         assert_eq!(r.nodes["t"].session_id, None);
@@ -17375,7 +17590,7 @@ mod tests {
             vec![],
         );
         let mut s = Scheduler::new(&g, "r".into(), 1);
-        s.run.terminal = Some("t".into());
+        s.run.terminals = vec!["t".into()];
         s.mark_running("t", 2);
         s.set_session("t", "shell".into());
         s.mark_running("c", 2);
@@ -17484,7 +17699,7 @@ mod tests {
         );
         let r = runs.get(&run.id).unwrap();
         assert_eq!(r.status, RunStatus::Running);
-        assert_eq!(r.terminal.as_deref(), Some("t"));
+        assert_eq!(r.terminals, ["t"]);
         assert!(
             runs.terminal_tools(&st).is_some(),
             "o claude digitado no shell religado tem as ferramentas"
@@ -17948,6 +18163,357 @@ mod tests {
         let r = store.get_orbit_run(&run.id).unwrap().unwrap();
         assert_eq!(r.status, RunStatus::Done, "{r:?}");
         assert_eq!(r.nodes[&created].status, NodeStatus::Stopped);
+    }
+
+    // ── A4a: vários nós Terminal por grafo (dono, 2026-12-06: R1) ──
+
+    /// R1: o segundo Terminal entra na mesma sessão ao vivo do primeiro, os
+    /// dois shells vivos. Abrir de novo um já aberto recusa; o ▶ segue
+    /// recusando com Terminal aberto (o ▶ na sessão viva é o A4b).
+    #[test]
+    fn a_second_terminal_joins_the_live_run_and_both_shells_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![
+                terminal("t", dir.path()),
+                terminal("t2", dir.path()),
+                process("p", "sleep 30"),
+            ],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let joined = runs.open_terminal_now(g.clone(), "t2").unwrap();
+        assert_eq!(joined.id, run.id, "uma sessão ao vivo por grafo");
+        let st2 = terminal_session(&runs, &run.id, "t2");
+        assert_ne!(st, st2);
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.terminals, ["t", "t2"]);
+        assert_eq!(r.status, RunStatus::Running);
+        assert_eq!(r.nodes["t"].status, NodeStatus::Running);
+        assert_eq!(r.nodes["t2"].status, NodeStatus::Running);
+        assert!(!r.nodes.contains_key("p"), "o resto do grafo não roda");
+        assert_eq!(host.shells.lock().len(), 2);
+        assert!(runs.terminal_tools(&st).is_some());
+        assert!(runs.terminal_tools(&st2).is_some());
+
+        let err = runs.open_terminal_now(g.clone(), "t2").unwrap_err();
+        assert!(err.contains("\"t2\" já está aberto"), "{err}");
+        let err = runs.start_now(g, vec![]).unwrap_err();
+        assert!(err.contains("antes do ▶"), "{err}");
+        assert_eq!(host.shells.lock().len(), 2);
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Fechar um Terminal com outro aberto: mata só o shell dele e os nós
+    /// que o agente digitado nele criou; a sessão ao vivo segue com o outro.
+    /// O `exit` no último fecha a sessão como sempre.
+    #[cfg(unix)]
+    #[test]
+    fn closing_one_terminal_stops_only_its_shell_and_what_it_created() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), terminal("t2", dir.path())],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.open_terminal_now(g.clone(), "t2").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let st2 = terminal_session(&runs, &run.id, "t2");
+        let create = |shell: &str, title: &str| {
+            let id = runs
+                .terminal_tools(shell)
+                .unwrap()
+                .call(
+                    "orbit_create_process",
+                    &json!({"title": title, "command": "sleep 30", "dir": dir.path()}),
+                )
+                .unwrap()["node_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let session = wait_until(&runs, &run.id, "o processo sobe", |r| {
+                r.nodes[&id].session_id.is_some()
+            })
+            .nodes[&id]
+                .session_id
+                .clone()
+                .unwrap();
+            (id, session)
+        };
+        let (a, sa) = create(&st, "a");
+        let (b, sb) = create(&st2, "b");
+
+        runs.close_terminal("g-1", "t").unwrap();
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.status, RunStatus::Running, "{r:?}");
+        assert_eq!(r.terminals, ["t2"]);
+        assert_eq!(r.nodes["t"].status, NodeStatus::Done);
+        assert_eq!(r.nodes[&a].status, NodeStatus::Stopped);
+        assert_eq!(r.nodes["t2"].status, NodeStatus::Running);
+        assert_eq!(r.nodes[&b].status, NodeStatus::Running);
+        let killed = host.killed.lock().clone();
+        assert!(killed.contains(&st) && killed.contains(&sa), "{killed:?}");
+        assert!(
+            !killed.contains(&st2) && !killed.contains(&sb),
+            "{killed:?}"
+        );
+        assert!(runs.terminal_tools(&st).is_none());
+        assert!(runs.terminal_tools(&st2).is_some());
+        // Já fechado: nada a fazer, e a sessão segue.
+        runs.close_terminal("g-1", "t").unwrap();
+        assert_eq!(runs.get(&run.id).unwrap().status, RunStatus::Running);
+
+        host.exit_agent(&st2);
+        let r = wait_until(&runs, &run.id, "a sessão ao vivo fecha", |r| {
+            r.status != RunStatus::Running
+        });
+        assert_eq!(r.status, RunStatus::Done, "{r:?}");
+        assert_eq!(r.nodes["t2"].status, NodeStatus::Done);
+        assert_eq!(r.nodes[&b].status, NodeStatus::Stopped);
+        assert!(host.killed.lock().contains(&sb));
+    }
+
+    /// `exit` num dos Terminais: fecha só a parte dele. Reabrir o fechado
+    /// volta à mesma sessão ao vivo, com um shell novo.
+    #[cfg(unix)]
+    #[test]
+    fn exit_in_one_terminal_closes_only_its_part_and_it_reopens_in_the_live_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), terminal("t2", dir.path())],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.open_terminal_now(g.clone(), "t2").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let st2 = terminal_session(&runs, &run.id, "t2");
+
+        host.exit_agent(&st);
+        let r = wait_until(&runs, &run.id, "o Terminal sai", |r| r.terminals == ["t2"]);
+        assert_eq!(r.status, RunStatus::Running, "{r:?}");
+        assert_eq!(r.nodes["t"].status, NodeStatus::Done);
+        assert!(!host.killed.lock().contains(&st2));
+
+        let again = runs.open_terminal_now(g, "t").unwrap();
+        assert_eq!(again.id, run.id);
+        let fresh = wait_until(&runs, &run.id, "o shell novo abre", |r| {
+            r.nodes["t"].status == NodeStatus::Running
+                && r.nodes["t"].session_id.as_deref().is_some_and(|s| s != st)
+        })
+        .nodes["t"]
+            .session_id
+            .clone()
+            .unwrap();
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.terminals, ["t2", "t"]);
+        assert!(runs.terminal_tools(&fresh).is_some());
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// ■ fecha todos os Terminais da sessão ao vivo.
+    #[test]
+    fn stop_closes_every_terminal_of_the_live_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), terminal("t2", dir.path())],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.open_terminal_now(g, "t2").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let st2 = terminal_session(&runs, &run.id, "t2");
+        runs.stop(&run.id).unwrap();
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.status, RunStatus::Stopped, "{r:?}");
+        let killed = host.killed.lock().clone();
+        assert!(killed.contains(&st) && killed.contains(&st2), "{killed:?}");
+        assert!(runs.terminal_tools(&st).is_none());
+        assert!(runs.terminal_tools(&st2).is_none());
+    }
+
+    /// O ↻ de cada Terminal é do dono: o agente ligado por conversa não
+    /// reinicia nenhum shell. E cada `orbit_inbox` lê só a fila do seu.
+    #[test]
+    fn each_terminal_keeps_its_shell_and_reads_only_its_own_queue() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(vec![terminal("t", &repo), terminal("t2", &repo)], vec![]);
+        runs.store.save_orbit_graph(&g, true, None).unwrap();
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.open_terminal_now(g, "t2").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let st2 = terminal_session(&runs, &run.id, "t2");
+        let tools = runs.terminal_tools(&st).unwrap();
+        let tools2 = runs.terminal_tools(&st2).unwrap();
+        let rev = tools
+            .call(
+                "orbit_create_agent",
+                &json!({"title": "revisor", "runner": "claude", "prompt": "revise", "dir": repo}),
+            )
+            .unwrap()["node_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_status(&runs, &run.id, &rev, NodeStatus::Done);
+        tools
+            .call(
+                "orbit_connect",
+                &json!({"from": rev, "to": "t", "kind": "talk"}),
+            )
+            .unwrap();
+        // Cada Terminal liga só o que ele criou.
+        let err = tools2
+            .call(
+                "orbit_connect",
+                &json!({"from": rev, "to": "t2", "kind": "talk"}),
+            )
+            .unwrap_err();
+        assert!(err.contains("só liga nós seus"), "{err}");
+        let revisor = tools_of(&host, "revisor");
+        for t in ["t", "t2"] {
+            let err = revisor
+                .call("orbit_restart_node", &json!({"node": t}))
+                .unwrap_err();
+            assert!(err.contains("o Terminal é do dono"), "{t}: {err}");
+        }
+        assert!(!host.killed.lock().contains(&st));
+        assert!(!host.killed.lock().contains(&st2));
+        let peers = revisor.call("orbit_peers", &json!({})).unwrap();
+        assert_eq!(peers["peers"].as_array().unwrap().len(), 1, "{peers}");
+        assert_eq!(peers["peers"][0]["id"], "t");
+        assert_eq!(peers["peers"][0]["state"], "terminal");
+
+        revisor
+            .call("orbit_send", &json!({"to": "t", "text": "só para t"}))
+            .unwrap();
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.nodes["t"].inbox, 1);
+        assert_eq!(r.nodes["t2"].inbox, 0);
+        let got = tools2.call("orbit_inbox", &json!({})).unwrap();
+        assert!(got["messages"].as_array().unwrap().is_empty(), "{got}");
+        assert_eq!(runs.get(&run.id).unwrap().nodes["t"].inbox, 1);
+        let got = tools.call("orbit_inbox", &json!({})).unwrap();
+        assert_eq!(got["messages"][0]["text"], "só para t", "{got}");
+
+        // Fechar t mata o agente que ele criou, vivo depois do turno.
+        let agent = runs.get(&run.id).unwrap().nodes[&rev]
+            .session_id
+            .clone()
+            .unwrap();
+        runs.close_terminal("g-1", "t").unwrap();
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.status, RunStatus::Running, "{r:?}");
+        assert!(host.killed.lock().contains(&agent));
+        assert!(!r.live_agents.contains(&agent), "{r:?}");
+        assert!(!host.killed.lock().contains(&st2));
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// O run gravado antes do A4a (um `terminal` só, ou `null`) ainda abre;
+    /// o novo grava a lista.
+    #[test]
+    fn a_stored_run_with_the_old_single_terminal_still_loads() {
+        let g = graph(
+            vec![node("t", NodeKind::Terminal { dir: String::new() })],
+            vec![],
+        );
+        let mut s = Scheduler::new(&g, "r".into(), 1);
+        s.run.terminals = vec!["t".into()];
+        let mut json = serde_json::to_value(s.snapshot()).unwrap();
+        assert_eq!(json["terminals"], serde_json::json!(["t"]));
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("terminals");
+        obj.insert("terminal".into(), serde_json::json!("t"));
+        let old: Run = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(old.terminals, ["t"]);
+        let obj = json.as_object_mut().unwrap();
+        obj.insert("terminal".into(), serde_json::Value::Null);
+        let play: Run = serde_json::from_value(json.clone()).unwrap();
+        assert!(play.terminals.is_empty());
+        json.as_object_mut().unwrap().remove("terminal");
+        let none: Run = serde_json::from_value(json).unwrap();
+        assert!(none.terminals.is_empty());
+    }
+
+    /// D5 com dois Terminais: o boot religa os dois shells; o que saiu com o
+    /// app fechado fecha só a parte dele (e para o que ele criou), a sessão
+    /// segue com o outro.
+    #[cfg(unix)]
+    #[test]
+    fn two_terminals_rebind_after_quit_and_one_that_exited_closes_only_its_part() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let work = dir.path().join("projeto");
+        std::fs::create_dir_all(&work).unwrap();
+        let g = graph(vec![terminal("t", &work), terminal("t2", &work)], vec![]);
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let root = dir.path().join("runs");
+        let (runs, host, _app) = pty_runs_on(root.clone(), Arc::clone(&store));
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.open_terminal_now(g, "t2").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let st2 = terminal_session(&runs, &run.id, "t2");
+        let created = runs
+            .terminal_tools(&st)
+            .unwrap()
+            .call(
+                "orbit_create_process",
+                &json!({"title": "api", "command": "sleep 600", "dir": work}),
+            )
+            .unwrap()["node_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let sc = wait_until(&runs, &run.id, "o processo sobe", |r| {
+            r.nodes[&created].session_id.is_some()
+        })
+        .nodes[&created]
+            .session_id
+            .clone()
+            .unwrap();
+        host.survive
+            .lock()
+            .extend([st.clone(), st2.clone(), sc.clone()]);
+        runs.close_for_quit();
+        drop(runs);
+        let _ = host.pool.kill(sc.parse().unwrap());
+
+        let (runs, host, _app) = pty_runs_restoring(root, Arc::clone(&store));
+        host.exit_on_reattach.lock().push(st.clone());
+        runs.restore(
+            &HashMap::from([
+                (st.clone(), false),
+                (st2.clone(), false),
+                (sc.clone(), false),
+            ]),
+            &saved(&store),
+        );
+        let back: Vec<String> = host
+            .reattached_sessions
+            .lock()
+            .iter()
+            .map(|r| r.0.clone())
+            .collect();
+        assert!(back.contains(&st) && back.contains(&st2), "{back:?}");
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.status, RunStatus::Running, "{r:?}");
+        assert_eq!(r.terminals, ["t2"]);
+        assert_eq!(r.nodes["t"].status, NodeStatus::Done);
+        assert_eq!(r.nodes[&created].status, NodeStatus::Stopped);
+        assert!(host.killed.lock().contains(&sc));
+        assert!(!host.killed.lock().contains(&st2));
+        assert!(runs.terminal_tools(&st2).is_some());
+        runs.stop(&run.id).unwrap();
     }
 }
 

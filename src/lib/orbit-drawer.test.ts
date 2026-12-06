@@ -21,7 +21,7 @@ const terminal = (id: string, node: string, staleVars: string[], patch: Partial<
   finishedAt: null,
   status: "running",
   nodes: { [node]: nodeRun() },
-  terminal: node,
+  terminals: [node],
   staleVars,
   ...patch,
 });
@@ -55,7 +55,7 @@ describe("aviso de reaplicar (O2)", () => {
   });
 
   test("run do ▶ não conta", () => {
-    const played = terminal("r1", "dev", ["API_URL"], { terminal: null });
+    const played = terminal("r1", "dev", ["API_URL"], { terminals: [] });
     expect(staleTerminals([played])).toEqual({ nodes: [], vars: [] });
   });
 });

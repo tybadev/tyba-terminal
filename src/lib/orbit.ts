@@ -956,10 +956,11 @@ export interface Run {
   /** "#N" dado pelo core no ▶ (estável na poda); 0/ausente = gravada antes da numeração. */
   number?: number;
   /**
-   * Sessão ao vivo (sem ▶): o id do nó Terminal cujo shell a segura
-   * (`orbit_terminal_open`). Ausente/null no run do ▶.
+   * Sessão ao vivo (sem ▶): os ids dos nós Terminal abertos nela, na ordem em
+   * que abriram (`orbit_terminal_open`; uma por grafo, o Terminal aberto
+   * depois entra nela). Vazio/ausente no run do ▶.
    */
-  terminal?: string | null;
+  terminals?: string[];
   /**
    * Sessão ao vivo do Terminal: as variáveis do grafo (só nomes) que mudaram
    * depois que o shell abriu — ele segue com os valores de antes. O core
@@ -1293,21 +1294,22 @@ export const terminalClose = (graphId: string, nodeId: string) =>
   invoke<void>("orbit_terminal_close", { graphId, nodeId });
 
 /** A sessão ao vivo de um Terminal, ainda aberta (o core manda `terminal`). */
-export const isLiveRun = (run: Pick<Run, "terminal" | "status"> | null): boolean =>
-  Boolean(run?.terminal) && run?.status === "running";
+export const isLiveRun = (run: Pick<Run, "terminals" | "status"> | null): boolean =>
+  Boolean(run?.terminals?.length) && run?.status === "running";
 
 /** O Terminal `nodeId` está aberto no run à vista: a cápsula diz "ao vivo". */
 export const terminalLive = (
-  run: Pick<Run, "terminal" | "status" | "nodes"> | null,
+  run: Pick<Run, "terminals" | "status" | "nodes"> | null,
   nodeId: string,
-): boolean => isLiveRun(run) && run?.terminal === nodeId && run.nodes[nodeId]?.status === "running";
+): boolean =>
+  isLiveRun(run) && Boolean(run?.terminals?.includes(nodeId)) && run?.nodes[nodeId]?.status === "running";
 
 /**
  * A sessão ao vivo que segura o Terminal `nodeId`, entre os runs da tela —
  * qualquer que seja o run à vista (testar uma integração abre run novo e ele
  * vai para a vista, mas o Terminal continua aberto no dele).
  */
-export const terminalRun = <R extends Pick<Run, "terminal" | "status" | "nodes">>(
+export const terminalRun = <R extends Pick<Run, "terminals" | "status" | "nodes">>(
   runs: readonly R[],
   nodeId: string,
 ): R | null => runs.find((r) => terminalLive(r, nodeId)) ?? null;
@@ -1321,8 +1323,10 @@ export function staleTerminals(runs: readonly Run[]): { nodes: string[]; vars: s
   const nodes: string[] = [];
   const vars = new Set<string>();
   for (const r of runs) {
-    if (!r.terminal || !terminalLive(r, r.terminal) || !r.staleVars?.length) continue;
-    nodes.push(r.terminal);
+    if (!r.staleVars?.length) continue;
+    const live = (r.terminals ?? []).filter((t) => terminalLive(r, t));
+    if (!live.length) continue;
+    nodes.push(...live);
     for (const v of r.staleVars) vars.add(v);
   }
   return { nodes, vars: [...vars] };
@@ -1370,13 +1374,11 @@ export function shownSession(
 /** Os nós da sessão ao vivo na faixa de baixo: o Terminal e, depois, os que ela criou. */
 export function liveRunNodes(
   graph: Pick<Graph, "nodes">,
-  run: Pick<Run, "terminal" | "nodes">,
+  run: Pick<Run, "terminals" | "nodes">,
 ): string[] {
   const ids = graph.nodes.map((n) => n.id).filter((id) => id in run.nodes);
-  return [
-    ...ids.filter((id) => id === run.terminal),
-    ...ids.filter((id) => id !== run.terminal),
-  ];
+  const terminal = (id: string) => Boolean(run.terminals?.includes(id));
+  return [...ids.filter(terminal), ...ids.filter((id) => !terminal(id))];
 }
 
 /** "Terminal · api": o nome do nó Terminal novo, pela pasta onde ele roda. */
