@@ -471,6 +471,23 @@ fn swap_with_neighbor_without_side_tries_right_down_left_up() {
     assert_eq!(mgr.swap_with_neighbor(c, None).unwrap(), Some(a));
 }
 
+// ====================== pane que precisa do dono =========================
+
+#[test]
+fn a_session_that_needs_the_owner_is_never_hidden_behind_the_zoom() {
+    let (mgr, [(a, sa), (_, sb), _]) = three(mem());
+    mgr.toggle_zoom(a).unwrap();
+    // O maximizado é da própria sessão: nada muda.
+    assert!(!mgr.reveal_session(sa).unwrap());
+    assert_eq!(tab(&mgr.state()).zoomed, Some(a));
+    // Sessão fora de tela: nada muda.
+    assert!(!mgr.reveal_session(sid()).unwrap());
+    assert_eq!(tab(&mgr.state()).zoomed, Some(a));
+    // `b` está escondido atrás do zoom de `a`: o zoom cai.
+    assert!(mgr.reveal_session(sb).unwrap());
+    assert_eq!(tab(&mgr.state()).zoomed, None);
+}
+
 // ========================= mover para outra aba ==========================
 
 #[test]

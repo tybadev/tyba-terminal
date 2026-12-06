@@ -139,6 +139,11 @@ export type PaneDrop =
 /** O miolo que troca: o retângulo sem 22% de cada lado (quadro Z3). */
 export const DROP_SWAP_INSET = 0.22;
 
+/** O arrasto segue só enquanto o pane de origem está na tela. */
+export function paneDragAlive(from: PaneId, shown: PaneRect[]): boolean {
+  return shown.length > 1 && shown.some((p) => p.pane === from);
+}
+
 /**
  * O alvo do arrasto no ponto (x, y), em % da área dos panes. Fora de pane,
  * ou sobre o próprio pane arrastado, `null` (soltar ali cancela).

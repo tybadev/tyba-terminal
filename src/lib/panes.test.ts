@@ -3,6 +3,7 @@ import { describe, expect, it } from "bun:test";
 import type { PaneNode } from "./ipc";
 import {
   computeRects,
+  paneDragAlive,
   paneDropAt,
   zoomCapsule,
   zoomedLayout,
@@ -72,5 +73,18 @@ describe("paneDropAt (Z3/Z4)", () => {
   it("sobre a própria origem ou fora de pane, cancela", () => {
     expect(paneDropAt(panes, "b", 75, 25)).toBeNull();
     expect(paneDropAt(panes, "b", 120, 25)).toBeNull();
+  });
+});
+
+describe("paneDragAlive", () => {
+  const panes: PaneRect[] = computeRects(three).panes;
+
+  it("segue enquanto a origem está na tela", () => {
+    expect(paneDragAlive("b", panes)).toBe(true);
+  });
+
+  it("cancela se a origem sumiu ou a aba ficou com um pane só (zoom)", () => {
+    expect(paneDragAlive("x", panes)).toBe(false);
+    expect(paneDragAlive("b", zoomedLayout(computeRects(three), "b").panes)).toBe(false);
   });
 });

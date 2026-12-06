@@ -18,6 +18,7 @@ import {
   isTabDigitChord,
   keydownGoesToPty,
   optionBaseKey,
+  paneZoomRoute,
   swapHintLabel,
   parseBindings,
   bindingOverrides,
@@ -53,7 +54,7 @@ function chord(
 describe.each(TABLES)("tabela de %s", (_name, table) => {
   it("cobre toda ação sem deixar buraco", () => {
     for (const action of KEY_ACTIONS) {
-      expect(table[action]).toBeTruthy();
+      expect(typeof table[action]).toBe("string");
     }
   });
 
@@ -61,6 +62,7 @@ describe.each(TABLES)("tabela de %s", (_name, table) => {
     const seen = new Map<string, string>();
     for (const action of KEY_ACTIONS) {
       const combo = table[action];
+      if (!combo) continue; // sem atalho de fábrica
       expect(seen.get(combo) ?? action).toBe(action);
       seen.set(combo, action);
     }
@@ -68,6 +70,7 @@ describe.each(TABLES)("tabela de %s", (_name, table) => {
 
   it("usa a ordem canônica de modificadores do comboOf", () => {
     for (const action of KEY_ACTIONS) {
+      if (!table[action]) continue;
       const parts = table[action].split("+");
       const mods = parts.slice(0, -1);
       expect(mods).toEqual(MODIFIERS.filter((m) => mods.includes(m)));
@@ -76,6 +79,7 @@ describe.each(TABLES)("tabela de %s", (_name, table) => {
 
   it("todo default tem pelo menos um modificador", () => {
     for (const action of KEY_ACTIONS) {
+      if (!table[action]) continue;
       expect(table[action].split("+").length).toBeGreaterThan(1);
     }
   });
@@ -387,7 +391,7 @@ describe("nos-2: com o Orbit aberto, o teclado é dele", () => {
 describe("atalhos de panes (quadro PanesZoomTroca, Z5)", () => {
   it("maximizar, trocar e voltar são da categoria Panes nas duas tabelas", () => {
     expect(MAC_BINDINGS.paneZoom).toBe("meta+shift+enter");
-    expect(PC_BINDINGS.paneZoom).toBe("ctrl+shift+enter");
+    expect(PC_BINDINGS.paneZoom).toBe("");
     expect(MAC_BINDINGS.paneSwapLeft).toBe("meta+alt+shift+arrowleft");
     expect(MAC_BINDINGS.paneBack).toBe("meta+alt+[");
   });
@@ -404,9 +408,38 @@ describe("atalhos de panes (quadro PanesZoomTroca, Z5)", () => {
     expect(combo).toBe("meta+shift+enter");
   });
 
-  it("trocar com a seta não vai para o PTY", () => {
+  it("no PC os atalhos novos nascem sem tecla (AltGr+[, CodeMirror, quebra de linha)", () => {
+    for (const action of [
+      "paneZoom",
+      "paneSwapLeft",
+      "paneSwapRight",
+      "paneSwapUp",
+      "paneSwapDown",
+      "paneBack",
+    ] as const) {
+      expect(PC_BINDINGS[action]).toBe("");
+    }
+    // AltGr+[ (Ctrl+Alt+[ no Windows) e Alt+Shift+seta seguem livres.
+    expect(isBoundCombo(PC_BINDINGS, "ctrl+alt+[")).toBe(false);
     const e = chord({ key: "ArrowLeft", altKey: true, shiftKey: true });
-    expect(keydownGoesToPty(e, PC_BINDINGS, false)).toBe(false);
+    expect(keydownGoesToPty(e, PC_BINDINGS, false)).toBe(true);
+  });
+
+  it("ação sem atalho não mostra tecla nenhuma", () => {
+    expect(comboKeys("")).toEqual([]);
+    expect(swapHintLabel(PC_BINDINGS)).toBe("");
+  });
+
+  it("trocar no mac não vai para o PTY", () => {
+    const e = chord({ key: "ArrowLeft", metaKey: true, altKey: true, shiftKey: true });
+    expect(keydownGoesToPty(e, MAC_BINDINGS, false)).toBe(false);
+  });
+
+  it("⌘⇧↩ na caixa de prompt é dela; fora, maximiza", () => {
+    expect(paneZoomRoute("meta+shift+enter", MAC_BINDINGS, true)).toBe("native");
+    expect(paneZoomRoute("meta+shift+enter", MAC_BINDINGS, false)).toBe("zoom");
+    expect(paneZoomRoute("meta+enter", MAC_BINDINGS, true)).toBeNull();
+    expect(paneZoomRoute(null, MAC_BINDINGS, false)).toBeNull();
   });
 });
 

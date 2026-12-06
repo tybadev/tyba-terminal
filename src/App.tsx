@@ -489,6 +489,7 @@ import {
   findAncestorSplit,
   paneCount,
   paneDropAt,
+  paneDragAlive,
   zoomedLayout,
   type DividerRect,
   type DropSide,
@@ -610,6 +611,7 @@ import {
   isPaneResizeChord,
   isTabDigitChord,
   swapHintLabel,
+  paneZoomRoute,
   type Bindings,
   type KeyAction,
 } from "./lib/keys";
@@ -3831,7 +3833,9 @@ export default function App() {
         title: t("paneMoveRefusedTitle"),
         detail: t("paneMoveRefusedLastPane"),
       });
+      return;
     }
+    pushToast({ tone: "warning", title: t("paneMoveFailed") });
   }, [t]);
 
   const toggleZoomOf = useCallback((pane: string) => {
@@ -3849,6 +3853,9 @@ export default function App() {
   const resizeActivePane = useCallback(
     (kind: SplitKind, delta: number) => {
       if (!activeTab?.root || !activeTab.active_pane) return;
+      // Com um pane maximizado as divisórias estão escondidas: redimensionar
+      // mexeria em proporções que ninguém vê.
+      if (activeTab.zoomed) return;
       const split = findAncestorSplit(
         activeTab.root,
         activeTab.active_pane,
@@ -3942,18 +3949,41 @@ export default function App() {
     paneDragRef.current = next;
     setPaneDragState(next);
   };
+  const dragging = paneDrag !== null;
   useEffect(() => {
-    if (!paneDrag) return;
+    if (!dragging) return;
+    const cancel = () => {
+      paneDragRef.current = null;
+      setPaneDragState(null);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
+      cancel();
+    };
+    // A alça pode sumir no meio do arrasto (pane fechou, zoom): o soltar cai
+    // na janela e não nela. Depois do soltar da alça (que já fez a troca),
+    // isto só limpa o que sobrou. Janela sem foco também cancela.
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("pointerup", cancel);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("pointerup", cancel);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [dragging]);
+  // A origem saiu da tela no meio do arrasto: cancela (some o fantasma e a
+  // opacidade volta).
+  useEffect(() => {
+    if (paneDrag && !paneDragAlive(paneDrag.from, paneLayout?.panes ?? [])) {
       paneDragRef.current = null;
       setPaneDragState(null);
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [paneDrag]);
+    }
+  }, [paneDrag, paneLayout]);
   const paneGripHandlers = (pane: string, label: string) => {
     const point = (e: React.PointerEvent) => {
       const box = paneAreaRef.current?.getBoundingClientRect();
@@ -3991,6 +4021,9 @@ export default function App() {
         void done.catch(paneArrangeFailed);
       },
       onPointerCancel: () => setPaneDrag(null),
+      onLostPointerCapture: () => {
+        if (paneDragRef.current?.from === pane) setPaneDrag(null);
+      },
     };
   };
   // O bloco de arrumar o pane no menu do terminal (quadro Z1/Z5b). Só lê o
@@ -6018,6 +6051,8 @@ export default function App() {
         Boolean((document.activeElement as HTMLElement | null)?.closest?.(".cm-editor")),
       );
       if (backRoute === "native") return;
+      // ⌘⇧↩ na caixa de prompt é dela (quebra a linha), não maximizar.
+      if (paneZoomRoute(combo, bindings, richInputFocused.current) === "native") return;
       if (backRoute === "back") {
         e.preventDefault();
         e.stopPropagation();

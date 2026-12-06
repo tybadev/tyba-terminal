@@ -637,6 +637,31 @@ impl LayoutManager {
         self.persist()
     }
 
+    /// Um pane que precisa do dono (pedido de aprovação, aviso de agente
+    /// remoto) nunca fica escondido atrás do zoom: desfaz o zoom da aba que
+    /// mostra a sessão quando o maximizado é outro pane. Devolve se mudou.
+    pub fn reveal_session(&self, session: crate::session::SessionId) -> Result<bool, LayoutError> {
+        let mut changed = false;
+        {
+            let mut inner = self.inner.write();
+            for tab in inner.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()) {
+                let (Some(root), Some(zoomed)) = (&tab.root, tab.zoomed) else {
+                    continue;
+                };
+                let mut shown = Vec::new();
+                root.leaf_sessions(&mut shown);
+                if shown.contains(&session) && root.leaf_session(zoomed) != Some(session) {
+                    tab.zoomed = None;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.persist()?;
+        }
+        Ok(changed)
+    }
+
     /// Foca o vizinho do pane com foco na direção `dir`, pela geometria da
     /// aba. `None` quando não há ninguém daquele lado (nada muda).
     pub fn focus_direction(&self, dir: Direction) -> Result<Option<PaneId>, LayoutError> {

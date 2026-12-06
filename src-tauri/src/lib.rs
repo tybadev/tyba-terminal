@@ -752,6 +752,17 @@ fn drive_disk_observer(
     }
 }
 
+/// Algo da sessão precisa do dono (pedido de aprovação, aviso de agente
+/// remoto): se o pane dela está escondido atrás de um zoom, o zoom cai.
+pub(crate) fn reveal_for_owner(app: &AppHandle, session: SessionId) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if state.layout.reveal_session(session).unwrap_or(false) {
+        emit_layout(app, &state);
+    }
+}
+
 fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
     let (generation, snapshot) = state.layout.versioned_state();
     // Toda mudança de layout passa aqui: seguidor de logs sem aba morre.
@@ -6397,11 +6408,21 @@ fn session_integration(
 /// desenha a faixa. Nada é instalado, interceptado ou bloqueado no servidor: a
 /// faixa diz que ali não há jaula nem inbox de aprovações, e é só o que ela faz.
 #[tauri::command]
-fn remote_agent_without_jail(state: State<'_, AppState>, id: SessionId, command: String) -> bool {
-    matches!(
+fn remote_agent_without_jail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+    command: String,
+) -> bool {
+    let agent = matches!(
         state.sessions.get(id).map(|s| s.kind),
         Some(SessionKind::Ssh { .. })
-    ) && rich_input::agent_matcher().matches(&command)
+    ) && rich_input::agent_matcher().matches(&command);
+    // A faixa do agente sem jaula precisa ser vista: o zoom não a esconde.
+    if agent {
+        reveal_for_owner(&app, id);
+    }
+    agent
 }
 
 #[tauri::command]

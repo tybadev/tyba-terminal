@@ -298,13 +298,15 @@ export const PC_BINDINGS: Bindings = {
   paneRight: "ctrl+alt+arrowright",
   paneUp: "ctrl+alt+arrowup",
   paneDown: "ctrl+alt+arrowdown",
-  paneZoom: "ctrl+shift+enter",
-  // Ctrl+Alt+Shift+setas já é o redimensionar do PC (`isPaneResizeChord`).
-  paneSwapLeft: "alt+shift+arrowleft",
-  paneSwapRight: "alt+shift+arrowright",
-  paneSwapUp: "alt+shift+arrowup",
-  paneSwapDown: "alt+shift+arrowdown",
-  paneBack: "ctrl+alt+[",
+  // Sem tecla de fábrica no PC (o dono escolhe no editor de atalhos).
+  // Ctrl+Alt+[ é o AltGr+[ de teclados europeus, Alt+Shift+setas é do
+  // CodeMirror e das TUIs, Ctrl+Shift+Enter é a quebra de linha do agente.
+  paneZoom: "",
+  paneSwapLeft: "",
+  paneSwapRight: "",
+  paneSwapUp: "",
+  paneSwapDown: "",
+  paneBack: "",
   copy: "ctrl+shift+c",
   paste: "ctrl+shift+v",
   search: "ctrl+shift+f",
@@ -441,6 +443,8 @@ export function formatCombo(combo: string): string {
 }
 
 export function comboKeys(combo: string): string[] {
+  // Ação sem atalho ("" — ver `PC_BINDINGS`): nenhuma tecla.
+  if (!combo) return [];
   return combo
     .split("+")
     .map((part) => SYMBOLS[part] ?? part.toUpperCase());
@@ -465,7 +469,20 @@ export function swapHintLabel(bindings: Bindings): string {
     const mods = comboKeys(`${prefixes[0]}+x`).slice(0, -1).join(COMBO_SEPARATOR);
     return `${mods} ←→↑↓`;
   }
-  return combos.map(formatCombo).join(" ");
+  return combos.filter(Boolean).map(formatCombo).join(" ");
+}
+
+/**
+ * Quem fica com o acorde de maximizar: com o foco na caixa de prompt
+ * (RichInput), ⌘⇧↩ é dela (Shift+Enter quebra a linha); fora, maximiza.
+ */
+export function paneZoomRoute(
+  combo: string | null,
+  bindings: Bindings,
+  inRichInput: boolean,
+): "zoom" | "native" | null {
+  if (!combo || combo !== bindings.paneZoom) return null;
+  return inRichInput ? "native" : "zoom";
 }
 
 /**

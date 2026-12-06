@@ -1152,6 +1152,7 @@ impl ApprovalsManager {
         )?;
         crate::notifications::record(app, |n| n.approval_requested(&request));
         self.enqueue(&request, None);
+        crate::reveal_for_owner(app, session_id);
         let _ = app.emit("approvals://requested", request.clone());
         Ok(request)
     }
@@ -1168,6 +1169,7 @@ impl ApprovalsManager {
         let request = self.new_request(session_id, ask, agent_id)?;
         crate::notifications::record(app, |n| n.approval_requested(&request));
         self.enqueue(&request, Some(tx));
+        crate::reveal_for_owner(app, session_id);
         let _ = app.emit("approvals://requested", request.clone());
         let resolution = rx.recv().unwrap_or_else(|_| Resolution::denied());
         Ok((request, resolution))

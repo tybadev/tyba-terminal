@@ -247,12 +247,13 @@ pub const PC_BINDINGS: &[(&str, &str)] = &[
     ("paneRight", "ctrl+alt+arrowright"),
     ("paneUp", "ctrl+alt+arrowup"),
     ("paneDown", "ctrl+alt+arrowdown"),
-    ("paneZoom", "ctrl+shift+enter"),
-    ("paneSwapLeft", "alt+shift+arrowleft"),
-    ("paneSwapRight", "alt+shift+arrowright"),
-    ("paneSwapUp", "alt+shift+arrowup"),
-    ("paneSwapDown", "alt+shift+arrowdown"),
-    ("paneBack", "ctrl+alt+["),
+    // Sem tecla de fábrica no PC: "" é "sem atalho" (ver `src/lib/keys.ts`).
+    ("paneZoom", ""),
+    ("paneSwapLeft", ""),
+    ("paneSwapRight", ""),
+    ("paneSwapUp", ""),
+    ("paneSwapDown", ""),
+    ("paneBack", ""),
     ("copy", "ctrl+shift+c"),
     ("paste", "ctrl+shift+v"),
     ("search", "ctrl+shift+f"),
@@ -907,6 +908,10 @@ mod tests {
             known.sort();
             assert_eq!(sorted, known, "{name} precisa cobrir toda ação");
             for (a, c) in &front {
+                // "" é ação sem atalho de fábrica.
+                if c.is_empty() {
+                    continue;
+                }
                 assert_eq!(
                     normalize_combo(c).as_deref(),
                     Some(c.as_str()),
