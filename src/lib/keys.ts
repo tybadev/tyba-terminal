@@ -30,6 +30,12 @@ export type KeyAction =
   | "paneRight"
   | "paneUp"
   | "paneDown"
+  | "paneZoom"
+  | "paneSwapLeft"
+  | "paneSwapRight"
+  | "paneSwapUp"
+  | "paneSwapDown"
+  | "paneBack"
   | "copy"
   | "paste"
   | "search"
@@ -67,6 +73,12 @@ export const KEY_ACTIONS: KeyAction[] = [
   "paneRight",
   "paneUp",
   "paneDown",
+  "paneZoom",
+  "paneSwapLeft",
+  "paneSwapRight",
+  "paneSwapUp",
+  "paneSwapDown",
+  "paneBack",
   "copy",
   "paste",
   "search",
@@ -122,6 +134,12 @@ export const KEY_ACTION_CATEGORY: Record<KeyAction, KeyCategory> = {
   paneRight: "navigation",
   paneUp: "navigation",
   paneDown: "navigation",
+  paneZoom: "panes",
+  paneSwapLeft: "panes",
+  paneSwapRight: "panes",
+  paneSwapUp: "panes",
+  paneSwapDown: "panes",
+  paneBack: "panes",
   copy: "terminal",
   paste: "terminal",
   search: "terminal",
@@ -160,6 +178,12 @@ export const ACTION_LABEL_KEYS: Record<KeyAction, string> = {
   paneRight: "paneRight",
   paneUp: "paneUp",
   paneDown: "paneDown",
+  paneZoom: "paneZoom",
+  paneSwapLeft: "paneSwapLeft",
+  paneSwapRight: "paneSwapRight",
+  paneSwapUp: "paneSwapUp",
+  paneSwapDown: "paneSwapDown",
+  paneBack: "paneBack",
   copy: "copySelection",
   paste: "pasteClipboard",
   search: "searchTerminal",
@@ -230,6 +254,12 @@ export const MAC_BINDINGS: Bindings = {
   paneRight: "meta+alt+arrowright",
   paneUp: "meta+alt+arrowup",
   paneDown: "meta+alt+arrowdown",
+  paneZoom: "meta+shift+enter",
+  paneSwapLeft: "meta+alt+shift+arrowleft",
+  paneSwapRight: "meta+alt+shift+arrowright",
+  paneSwapUp: "meta+alt+shift+arrowup",
+  paneSwapDown: "meta+alt+shift+arrowdown",
+  paneBack: "meta+alt+[",
   copy: "meta+c",
   paste: "meta+v",
   search: "meta+f",
@@ -268,6 +298,15 @@ export const PC_BINDINGS: Bindings = {
   paneRight: "ctrl+alt+arrowright",
   paneUp: "ctrl+alt+arrowup",
   paneDown: "ctrl+alt+arrowdown",
+  // Sem tecla de fábrica no PC (o dono escolhe no editor de atalhos).
+  // Ctrl+Alt+[ é o AltGr+[ de teclados europeus, Alt+Shift+setas é do
+  // CodeMirror e das TUIs, Ctrl+Shift+Enter é a quebra de linha do agente.
+  paneZoom: "",
+  paneSwapLeft: "",
+  paneSwapRight: "",
+  paneSwapUp: "",
+  paneSwapDown: "",
+  paneBack: "",
   copy: "ctrl+shift+c",
   paste: "ctrl+shift+v",
   search: "ctrl+shift+f",
@@ -332,8 +371,26 @@ export const BINDINGS_PREF_KEY = "pref.keybindings";
 
 export const captureState = { active: false };
 
+/**
+ * No mac, Option troca a tecla pelo caractere dela (⌥[ vira "“"), e o combo
+ * ⌘⌥[ nunca casaria. Caractere fora do ASCII com Option: a tecla do
+ * `code` (posição do teclado americano). Só no mac — no PC Ctrl+Alt é o
+ * AltGr, e "€" (AltGr+E) viraria um atalho.
+ */
+export function optionBaseKey(key: string, code: string | undefined): string {
+  if (key.length !== 1 || key.charCodeAt(0) < 128 || !code) return key;
+  if (code === "BracketLeft") return "[";
+  if (code === "BracketRight") return "]";
+  const letter = /^Key([A-Z])$/.exec(code);
+  if (letter) return letter[1].toLowerCase();
+  const digit = /^Digit(\d)$/.exec(code);
+  return digit ? digit[1] : key;
+}
+
 export function comboOf(e: KeyboardEvent): string | null {
-  const key = e.key.toLowerCase();
+  const key = (
+    IS_MAC && e.altKey ? optionBaseKey(e.key, e.code) : e.key
+  ).toLowerCase();
   if (["meta", "control", "alt", "shift"].includes(key)) return null;
   const parts: string[] = [];
   if (e.metaKey) parts.push("meta");
@@ -386,9 +443,46 @@ export function formatCombo(combo: string): string {
 }
 
 export function comboKeys(combo: string): string[] {
+  // Ação sem atalho ("" — ver `PC_BINDINGS`): nenhuma tecla.
+  if (!combo) return [];
   return combo
     .split("+")
     .map((part) => SYMBOLS[part] ?? part.toUpperCase());
+}
+
+/**
+ * O atalho do "Trocar com o vizinho" no menu do pane (quadro Z1: ⌘⌥⇧
+ * ←→↑↓): os modificadores comuns às quatro trocas e as setas. Se o dono
+ * separou as quatro em acordes diferentes, cada uma com o seu.
+ */
+export function swapHintLabel(bindings: Bindings): string {
+  const combos = [
+    bindings.paneSwapLeft,
+    bindings.paneSwapRight,
+    bindings.paneSwapUp,
+    bindings.paneSwapDown,
+  ];
+  const prefixes = combos.map((c) => c.split("+").slice(0, -1).join("+"));
+  const keys = combos.map((c) => c.split("+").pop() ?? "");
+  const arrows = ["arrowleft", "arrowright", "arrowup", "arrowdown"];
+  if (prefixes.every((p) => p === prefixes[0]) && keys.every((k, i) => k === arrows[i])) {
+    const mods = comboKeys(`${prefixes[0]}+x`).slice(0, -1).join(COMBO_SEPARATOR);
+    return `${mods} ←→↑↓`;
+  }
+  return combos.filter(Boolean).map(formatCombo).join(" ");
+}
+
+/**
+ * Quem fica com o acorde de maximizar: com o foco na caixa de prompt
+ * (RichInput), ⌘⇧↩ é dela (Shift+Enter quebra a linha); fora, maximiza.
+ */
+export function paneZoomRoute(
+  combo: string | null,
+  bindings: Bindings,
+  inRichInput: boolean,
+): "zoom" | "native" | null {
+  if (!combo || combo !== bindings.paneZoom) return null;
+  return inRichInput ? "native" : "zoom";
 }
 
 /**

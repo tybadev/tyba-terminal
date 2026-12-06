@@ -752,6 +752,17 @@ fn drive_disk_observer(
     }
 }
 
+/// Algo da sessão precisa do dono (pedido de aprovação, aviso de agente
+/// remoto): se o pane dela está escondido atrás de um zoom, o zoom cai.
+pub(crate) fn reveal_for_owner(app: &AppHandle, session: SessionId) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if state.layout.reveal_session(session).unwrap_or(false) {
+        emit_layout(app, &state);
+    }
+}
+
 fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
     let (generation, snapshot) = state.layout.versioned_state();
     // Toda mudança de layout passa aqui: seguidor de logs sem aba morre.
@@ -6397,11 +6408,21 @@ fn session_integration(
 /// desenha a faixa. Nada é instalado, interceptado ou bloqueado no servidor: a
 /// faixa diz que ali não há jaula nem inbox de aprovações, e é só o que ela faz.
 #[tauri::command]
-fn remote_agent_without_jail(state: State<'_, AppState>, id: SessionId, command: String) -> bool {
-    matches!(
+fn remote_agent_without_jail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+    command: String,
+) -> bool {
+    let agent = matches!(
         state.sessions.get(id).map(|s| s.kind),
         Some(SessionKind::Ssh { .. })
-    ) && rich_input::agent_matcher().matches(&command)
+    ) && rich_input::agent_matcher().matches(&command);
+    // A faixa do agente sem jaula precisa ser vista: o zoom não a esconde.
+    if agent {
+        reveal_for_owner(&app, id);
+    }
+    agent
 }
 
 #[tauri::command]
@@ -7721,17 +7742,26 @@ fn focus_pane(
     Ok(())
 }
 
+/// O erro de arrumar panes como a tela o lê: código estável para o que ela
+/// trata (o aviso de "último pane da sessão"), o texto do core no resto.
+fn layout_ui_error(e: layout::LayoutError) -> crate::error::AppError {
+    match e {
+        layout::LayoutError::LastPaneOfWorkspace(_) => {
+            crate::error::AppError::new("layout.last_pane_of_workspace")
+        }
+        layout::LayoutError::NotASplit(_) => crate::error::AppError::new("layout.not_a_split"),
+        other => crate::error::AppError::new("layout.failed").with("detail", other.to_string()),
+    }
+}
+
 /// Maximiza o pane na aba (ou desfaz). Devolve se ficou com zoom.
 #[tauri::command]
 fn toggle_pane_zoom(
     app: AppHandle,
     state: State<'_, AppState>,
     pane_id: layout::PaneId,
-) -> Result<bool, String> {
-    let zoomed = state
-        .layout
-        .toggle_zoom(pane_id)
-        .map_err(|e| e.to_string())?;
+) -> Result<bool, crate::error::AppError> {
+    let zoomed = state.layout.toggle_zoom(pane_id).map_err(layout_ui_error)?;
     emit_layout(&app, &state);
     Ok(zoomed)
 }
@@ -7743,10 +7773,29 @@ fn swap_panes(
     state: State<'_, AppState>,
     a: layout::PaneId,
     b: layout::PaneId,
-) -> Result<(), String> {
-    state.layout.swap_panes(a, b).map_err(|e| e.to_string())?;
+) -> Result<(), crate::error::AppError> {
+    state.layout.swap_panes(a, b).map_err(layout_ui_error)?;
     emit_layout(&app, &state);
     Ok(())
+}
+
+/// Troca o pane com o vizinho daquele lado (sem lado: o primeiro que houver);
+/// `null` sem vizinho.
+#[tauri::command]
+fn swap_pane_with_neighbor(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: layout::PaneId,
+    direction: Option<layout::arrange::Direction>,
+) -> Result<Option<layout::PaneId>, crate::error::AppError> {
+    let other = state
+        .layout
+        .swap_with_neighbor(pane_id, direction)
+        .map_err(layout_ui_error)?;
+    if other.is_some() {
+        emit_layout(&app, &state);
+    }
+    Ok(other)
 }
 
 /// Leva o pane para um lado de `anchor_id`, com a sessão de sempre.
@@ -7758,11 +7807,27 @@ fn move_pane(
     anchor_id: layout::PaneId,
     side: layout::arrange::Direction,
     share: Option<f64>,
-) -> Result<(), String> {
+) -> Result<(), crate::error::AppError> {
     state
         .layout
         .move_pane(pane_id, anchor_id, side, share)
-        .map_err(|e| e.to_string())?;
+        .map_err(layout_ui_error)?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Leva o pane para outra aba (`tab_id`) ou para uma aba nova (`null`).
+#[tauri::command]
+fn move_pane_to_tab(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: layout::PaneId,
+    tab_id: Option<layout::TabId>,
+) -> Result<(), crate::error::AppError> {
+    state
+        .layout
+        .move_pane_to_tab(pane_id, tab_id)
+        .map_err(layout_ui_error)?;
     emit_layout(&app, &state);
     Ok(())
 }
@@ -14036,7 +14101,9 @@ pub fn run() {
             focus_pane,
             toggle_pane_zoom,
             swap_panes,
+            swap_pane_with_neighbor,
             move_pane,
+            move_pane_to_tab,
             focus_direction,
             focus_back,
             set_split_ratio,
@@ -14179,6 +14246,23 @@ mod hermetic_git_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tela trata o "último pane da sessão" pelo código, nunca pelo texto.
+    #[test]
+    fn layout_ui_error_gives_the_screen_stable_codes() {
+        let pane = uuid::Uuid::new_v4();
+        assert_eq!(
+            layout_ui_error(layout::LayoutError::LastPaneOfWorkspace(pane)).code,
+            "layout.last_pane_of_workspace"
+        );
+        assert_eq!(
+            layout_ui_error(layout::LayoutError::NotASplit(pane)).code,
+            "layout.not_a_split"
+        );
+        let other = layout_ui_error(layout::LayoutError::SamePane(pane));
+        assert_eq!(other.code, "layout.failed");
+        assert!(other.params["detail"].contains(&pane.to_string()));
+    }
 
     /// Gate do R2 (C1, marca velha): as marcas de "outro TYBA" e de
     /// "desanexada" seguem a aba, e abrir de novo limpa as duas.

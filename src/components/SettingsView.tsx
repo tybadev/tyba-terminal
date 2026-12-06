@@ -831,7 +831,13 @@ function ShortcutRow({
             : "hover:bg-tyba-hover"
         }`}
       >
-        {listening ? t("pressKeys") : <Shortcut combo={combo} />}
+        {listening ? (
+          t("pressKeys")
+        ) : combo ? (
+          <Shortcut combo={combo} />
+        ) : (
+          <span className="text-tyba-text-faint">{t("shortcutUnbound")}</span>
+        )}
       </button>
     </SettingLine>
   );

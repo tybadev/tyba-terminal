@@ -7,6 +7,7 @@ import {
   CaretRight,
   Columns,
   Copy,
+  DotsSixVertical,
   DotsThree,
   Eye,
   EyeSlash,
@@ -21,6 +22,7 @@ import {
   Plus,
   Rows,
   SquaresFour,
+  Terminal as TerminalGlyph,
   TextT,
   Trash,
   Tray,
@@ -208,7 +210,7 @@ import {
   type DetailsPref,
   type StartupMode,
 } from "./components/SettingsView";
-import { TabBar } from "./components/TabBar";
+import { TabBar, tabLabel } from "./components/TabBar";
 import {
   requestTerminalRelayout,
   FONT_SIZE_EVENT,
@@ -217,6 +219,7 @@ import {
   TERMINAL_CELL_WIDTH,
   TERMINAL_LINE_HEIGHT,
   TerminalView,
+  type PaneMenu,
 } from "./components/TerminalView";
 import { PromptQueue } from "./components/PromptQueue";
 import { usePromptQueue } from "./components/usePromptQueue";
@@ -249,6 +252,13 @@ import {
   onAppReady,
   onBootFailed,
   focusPane,
+  focusBack,
+  focusDirection,
+  movePane,
+  movePaneToTab,
+  swapPaneWithNeighbor,
+  swapPanes,
+  togglePaneZoom,
   layoutState,
   leafSessions,
   listApprovals,
@@ -477,7 +487,13 @@ import {
 import {
   computeRects,
   findAncestorSplit,
+  paneCount,
+  paneDropAt,
+  paneDragAlive,
+  zoomedLayout,
   type DividerRect,
+  type DropSide,
+  type PaneDrop,
   type PaneRect,
 } from "./lib/panes";
 import {
@@ -526,6 +542,14 @@ const MAIN_MIN_PX = 320;
  * (`sameRect`), e o fit só roda quando o invólucro muda de tamanho de verdade.
  */
 const PANE_BOX = { left: 0, top: 0, width: 100, height: 100 } as const;
+
+/** A metade do alvo que acende ao arrastar um pane para a borda (quadro Z4). */
+const DROP_EDGE_STYLE: Record<DropSide, React.CSSProperties> = {
+  down: { left: 6, right: 6, bottom: 6, height: "44%" },
+  up: { left: 6, right: 6, top: 6, height: "44%" },
+  left: { top: 6, bottom: 6, left: 6, width: "44%" },
+  right: { top: 6, bottom: 6, right: 6, width: "44%" },
+};
 /** O nó do Orbit não está no layout do core: não há painel para focar. */
 const noFocusPane = async (_pane: PaneId) => {};
 /**
@@ -586,6 +610,8 @@ import {
   isTerminalAction,
   isPaneResizeChord,
   isTabDigitChord,
+  swapHintLabel,
+  paneZoomRoute,
   type Bindings,
   type KeyAction,
 } from "./lib/keys";
@@ -1520,9 +1546,15 @@ export default function App() {
     if (bootReady) window.dispatchEvent(new Event(SPLASH_DONE_EVENT));
   }, [bootReady]);
 
-  const paneLayout = useMemo(
+  // Todos os panes da aba, e o que a tela mostra: com um maximizado (quadro
+  // PanesZoomTroca Z2), só ele.
+  const fullPaneLayout = useMemo(
     () => (activeTab?.root ? computeRects(activeTab.root) : null),
     [activeTab],
+  );
+  const paneLayout = useMemo(
+    () => fullPaneLayout && zoomedLayout(fullPaneLayout, activeTab?.zoomed),
+    [fullPaneLayout, activeTab],
   );
 
   /**
@@ -3761,13 +3793,13 @@ export default function App() {
   );
 
   const cyclePane = useCallback(() => {
-    if (!activeTab || !paneLayout || paneLayout.panes.length < 2) return;
-    const idx = paneLayout.panes.findIndex(
+    if (!activeTab || !fullPaneLayout || fullPaneLayout.panes.length < 2) return;
+    const idx = fullPaneLayout.panes.findIndex(
       (p) => p.pane === activeTab.active_pane,
     );
-    const next = paneLayout.panes[(idx + 1) % paneLayout.panes.length];
+    const next = fullPaneLayout.panes[(idx + 1) % fullPaneLayout.panes.length];
     if (next) void focusPane(next.pane);
-  }, [activeTab, paneLayout]);
+  }, [activeTab, fullPaneLayout]);
 
   const cycleTab = useCallback(
     (dir: 1 | -1) => {
@@ -3785,39 +3817,45 @@ export default function App() {
     [activeWorkspace],
   );
 
+  // Foco por direção: o vizinho é calculado no core (`focus_direction`).
   const focusPaneInDirection = useCallback(
     (dir: "left" | "right" | "up" | "down") => {
-      if (!activeTab || !paneLayout || paneLayout.panes.length < 2) return;
-      const current = paneLayout.panes.find(
-        (p) => p.pane === activeTab.active_pane,
-      );
-      if (!current) return;
-      const cx = current.x + current.w / 2;
-      const cy = current.y + current.h / 2;
-      let best: (typeof paneLayout.panes)[number] | null = null;
-      let bestScore = Infinity;
-      for (const p of paneLayout.panes) {
-        if (p.pane === current.pane) continue;
-        const dx = p.x + p.w / 2 - cx;
-        const dy = p.y + p.h / 2 - cy;
-        const forward =
-          dir === "left" ? -dx : dir === "right" ? dx : dir === "up" ? -dy : dy;
-        if (forward <= 0.5) continue;
-        const lateral = dir === "left" || dir === "right" ? dy : dx;
-        const score = forward + Math.abs(lateral) * 2;
-        if (score < bestScore) {
-          bestScore = score;
-          best = p;
-        }
-      }
-      if (best) void focusPane(best.pane);
+      void focusDirection(dir).catch(() => {});
     },
-    [activeTab, paneLayout],
+    [],
+  );
+
+  // Recusa de mover (quadro Z5b): o último pane da sessão não sai dela.
+  const paneArrangeFailed = useCallback((e: unknown) => {
+    if (errorCode(e) === "layout.last_pane_of_workspace") {
+      pushToast({
+        tone: "warning",
+        title: t("paneMoveRefusedTitle"),
+        detail: t("paneMoveRefusedLastPane"),
+      });
+      return;
+    }
+    pushToast({ tone: "warning", title: t("paneMoveFailed") });
+  }, [t]);
+
+  const toggleZoomOf = useCallback((pane: string) => {
+    void togglePaneZoom(pane).catch(() => {});
+  }, []);
+
+  const swapActiveWith = useCallback(
+    (dir: "left" | "right" | "up" | "down") => {
+      const pane = activeTab?.active_pane;
+      if (pane) void swapPaneWithNeighbor(pane, dir).catch(paneArrangeFailed);
+    },
+    [activeTab, paneArrangeFailed],
   );
 
   const resizeActivePane = useCallback(
     (kind: SplitKind, delta: number) => {
       if (!activeTab?.root || !activeTab.active_pane) return;
+      // Com um pane maximizado as divisórias estão escondidas: redimensionar
+      // mexeria em proporções que ninguém vê.
+      if (activeTab.zoomed) return;
       const split = findAncestorSplit(
         activeTab.root,
         activeTab.active_pane,
@@ -3895,6 +3933,136 @@ export default function App() {
       );
     }
   }, [paneLayout]);
+
+  // Arrastar o pane pela alça (quadros PanesZoomTroca Z3/Z4). Só o alvo sai
+  // daqui (`paneDropAt`); trocar e mover são do core.
+  type PaneDragState = {
+    from: string;
+    label: string;
+    x: number;
+    y: number;
+    drop: PaneDrop | null;
+  };
+  const paneDragRef = useRef<PaneDragState | null>(null);
+  const [paneDrag, setPaneDragState] = useState<PaneDragState | null>(null);
+  const setPaneDrag = (next: PaneDragState | null) => {
+    paneDragRef.current = next;
+    setPaneDragState(next);
+  };
+  const dragging = paneDrag !== null;
+  useEffect(() => {
+    if (!dragging) return;
+    const cancel = () => {
+      paneDragRef.current = null;
+      setPaneDragState(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+    };
+    // A alça pode sumir no meio do arrasto (pane fechou, zoom): o soltar cai
+    // na janela e não nela. Depois do soltar da alça (que já fez a troca),
+    // isto só limpa o que sobrou. Janela sem foco também cancela.
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("pointerup", cancel);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("pointerup", cancel);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [dragging]);
+  // A origem saiu da tela no meio do arrasto: cancela (some o fantasma e a
+  // opacidade volta).
+  useEffect(() => {
+    if (paneDrag && !paneDragAlive(paneDrag.from, paneLayout?.panes ?? [])) {
+      paneDragRef.current = null;
+      setPaneDragState(null);
+    }
+  }, [paneDrag, paneLayout]);
+  const paneGripHandlers = (pane: string, label: string) => {
+    const point = (e: React.PointerEvent) => {
+      const box = paneAreaRef.current?.getBoundingClientRect();
+      if (!box || box.width === 0 || box.height === 0) return null;
+      const x = e.clientX - box.left;
+      const y = e.clientY - box.top;
+      return { x, y, px: (x / box.width) * 100, py: (y / box.height) * 100 };
+    };
+    return {
+      onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+        if (e.button !== 0) return;
+        const at = point(e);
+        if (!at) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setPaneDrag({ from: pane, label, x: at.x, y: at.y, drop: null });
+      },
+      onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
+        const current = paneDragRef.current;
+        const at = point(e);
+        if (!current || current.from !== pane || !at) return;
+        const drop = paneDropAt(paneLayout?.panes ?? [], pane, at.px, at.py);
+        setPaneDrag({ ...current, x: at.x, y: at.y, drop });
+      },
+      onPointerUp: () => {
+        const current = paneDragRef.current;
+        setPaneDrag(null);
+        const drop = current?.from === pane ? current.drop : null;
+        if (!drop) return;
+        const done =
+          drop.kind === "swap"
+            ? swapPanes(pane, drop.pane)
+            : movePane(pane, drop.pane, drop.side);
+        void done.catch(paneArrangeFailed);
+      },
+      onPointerCancel: () => setPaneDrag(null),
+      onLostPointerCapture: () => {
+        if (paneDragRef.current?.from === pane) setPaneDrag(null);
+      },
+    };
+  };
+  // O bloco de arrumar o pane no menu do terminal (quadro Z1/Z5b). Só lê o
+  // estado do core; as recusas finais também são dele.
+  const paneMenuFor = (pane: string): PaneMenu | null => {
+    if (!activeTab || !activeWorkspace || !fullPaneLayout) return null;
+    const lonely = paneCount(fullPaneLayout) < 2;
+    return {
+      zoomed: activeTab.zoomed === pane,
+      canZoom: !lonely,
+      canSwap: !lonely,
+      canMove: !(lonely && activeWorkspace.tabs.length === 1),
+      canNewTab: !lonely,
+      zoomCombo: formatCombo(bindings.paneZoom),
+      swapHint: swapHintLabel(bindings),
+      tabs: activeWorkspace.tabs
+        .filter((tab) => tab.id !== activeTab.id && tab.root && !tab.view)
+        .map((tab) => ({
+          id: tab.id,
+          label: tabLabel(tab, sessionById, sessionCwds),
+        })),
+      onZoom: () => toggleZoomOf(pane),
+      onSwap: () => void swapPaneWithNeighbor(pane, null).catch(paneArrangeFailed),
+      onMoveToTab: (tab) => void movePaneToTab(pane, tab).catch(paneArrangeFailed),
+    };
+  };
+  // O nome do pane como o cabeçalho dele mostra (agente ou título).
+  const paneHeadName = (s: Session): string => {
+    const detected = detectedBySession.get(s.id) ?? null;
+    const command = sessionCommands[s.id]?.running
+      ? (sessionCommands[s.id]?.command ?? null)
+      : null;
+    return (
+      runnerLabel(s.kind) ??
+      (detected ? agentBinaryName(detected.kind) : null) ??
+      agentFromCommand(command) ??
+      s.title
+    );
+  };
 
   /** Fecha um painel com saída: fade e uma escala leve em 160ms, e só então
    *  pede ao core. Se o core recusar, a animação é desfeita e o painel volta.
@@ -5142,6 +5310,18 @@ export default function App() {
         focusPaneInDirection("up");
       } else if (action === "paneDown") {
         focusPaneInDirection("down");
+      } else if (action === "paneZoom") {
+        if (activeTab?.active_pane) toggleZoomOf(activeTab.active_pane);
+      } else if (action === "paneSwapLeft") {
+        swapActiveWith("left");
+      } else if (action === "paneSwapRight") {
+        swapActiveWith("right");
+      } else if (action === "paneSwapUp") {
+        swapActiveWith("up");
+      } else if (action === "paneSwapDown") {
+        swapActiveWith("down");
+      } else if (action === "paneBack") {
+        void focusBack().catch(() => {});
       } else if (action === "settings") {
         toggleSettings();
       } else if (action === "splitRight") {
@@ -5179,6 +5359,9 @@ export default function App() {
       cycleWorkspace,
       cycleTab,
       focusPaneInDirection,
+      activeTab,
+      toggleZoomOf,
+      swapActiveWith,
       toggleSettings,
       splitActive,
       cyclePane,
@@ -5868,6 +6051,8 @@ export default function App() {
         Boolean((document.activeElement as HTMLElement | null)?.closest?.(".cm-editor")),
       );
       if (backRoute === "native") return;
+      // ⌘⇧↩ na caixa de prompt é dela (quebra a linha), não maximizar.
+      if (paneZoomRoute(combo, bindings, richInputFocused.current) === "native") return;
       if (backRoute === "back") {
         e.preventDefault();
         e.stopPropagation();
@@ -6626,10 +6811,22 @@ export default function App() {
       >
         {splitHeader && paneRect && (
           <div
-            className={`group/ph flex h-6 shrink-0 items-center gap-1.5 px-2.5 font-sans text-[11px] text-tyba-text-faint shadow-[inset_0_-1px_0_var(--tyba-line)] ${
+            className={`group/ph relative flex h-6 shrink-0 items-center gap-1.5 px-2.5 font-sans text-[11px] text-tyba-text-faint shadow-[inset_0_-1px_0_var(--tyba-line)] ${
               paneDimmed ? "tyba-pane-head-dim bg-tyba-text/[.03]" : ""
             }`}
           >
+            {/* Quadro Z3: a alça "⠿ mover" no topo do pane, no hover. */}
+            <span
+              role="button"
+              aria-label={t("paneGrip")}
+              {...paneGripHandlers(paneRect.pane, paneCommand ?? paneAgent ?? s.title)}
+              className={`absolute left-1/2 top-[3px] z-[1] flex h-[18px] -translate-x-1/2 cursor-grab touch-none select-none items-center gap-1 rounded-full bg-[var(--tyba-glass-float)] px-[7px] text-[10.5px] text-tyba-text-muted transition-opacity [box-shadow:var(--tyba-lens)] active:cursor-grabbing group-hover/ph:opacity-100 ${
+                paneDrag?.from === paneRect.pane ? "opacity-100" : "opacity-0"
+              }`}
+            >
+              <DotsSixVertical size={11} weight="bold" />
+              {t("paneGrip")}
+            </span>
             {paneAgent ? (
               agentGlyph(paneAgent, 11)
             ) : (
@@ -6669,7 +6866,10 @@ export default function App() {
         {s.kind.type === "container" && (
           <ContainerShellBanner containerId={s.kind.container_id} />
         )}
-        <div className="tyba-pane-body relative min-h-0 flex-1">
+        <div
+          className="tyba-pane-body relative min-h-0 flex-1"
+          style={paneRect && paneDrag?.from === paneRect.pane ? { opacity: 0.45 } : undefined}
+        >
           {/* R2 decisão 8: o Host de senha sem conexão aberta (quadro 8). */}
           {!bare &&
             passwordNote?.sessionId === s.id &&
@@ -6794,6 +6994,7 @@ export default function App() {
               )
             }
             onSplit={bare ? undefined : (kind) => void splitActive(kind)}
+            paneMenu={bare || !paneRect ? null : paneMenuFor(paneRect.pane)}
             visible={bare || paneRect !== null}
             // No nó, selecionar não foca o terminal (ver `NodeTerminal`);
             // no modo foco ele já nasce com o teclado.
@@ -7429,6 +7630,8 @@ export default function App() {
                   onActivate={(id) => void activateTab(id)}
                   onClose={(id) => void closeTabAndRefresh(id)}
                   onNew={() => void newTab()}
+                  onRestoreZoom={toggleZoomOf}
+                  zoomCombo={formatCombo(bindings.paneZoom)}
                 />
               </>
             ) : (
@@ -8250,6 +8453,55 @@ export default function App() {
                       />
                     );
                   })}
+                  {paneDrag &&
+                    (() => {
+                      // Quadros Z3/Z4: o alvo acende (centro troca, borda
+                      // move) e o fantasma segue o mouse.
+                      const drop = paneDrag.drop;
+                      const target = drop
+                        ? paneLayout?.panes.find((p) => p.pane === drop.pane)
+                        : undefined;
+                      const targetSession = target
+                        ? sessionById.get(target.session)
+                        : undefined;
+                      return (
+                        <>
+                          {drop && target && (
+                            <div
+                              className="pointer-events-none absolute z-30"
+                              style={{
+                                left: `${target.x}%`,
+                                top: `${target.y}%`,
+                                width: `${target.w}%`,
+                                height: `${target.h}%`,
+                              }}
+                            >
+                              {drop.kind === "swap" ? (
+                                <div className="absolute inset-[22%] flex items-center justify-center rounded-[6px] bg-[color-mix(in_srgb,var(--tyba-primary)_14%,transparent)] text-[11.5px] font-medium text-[var(--tyba-primary)] [box-shadow:inset_0_0_0_1.5px_var(--tyba-primary)]">
+                                  {t("paneDropSwap")}
+                                </div>
+                              ) : (
+                                <div
+                                  className="absolute flex items-center justify-center rounded-[6px] bg-[color-mix(in_srgb,var(--tyba-cyan)_14%,transparent)] text-[11.5px] font-medium text-[var(--tyba-cyan)] [box-shadow:inset_0_0_0_1.5px_var(--tyba-cyan)]"
+                                  style={DROP_EDGE_STYLE[drop.side]}
+                                >
+                                  {t(`paneDropMove_${drop.side}`, {
+                                    title: targetSession ? paneHeadName(targetSession) : "",
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          <div
+                            className="pointer-events-none absolute z-40 flex w-[150px] items-center gap-1.5 rounded-[8px] bg-[var(--tyba-glass-float)] px-[9px] py-1.5 text-[11px] text-tyba-text [box-shadow:var(--tyba-lens),var(--tyba-shadow-md)]"
+                            style={{ left: paneDrag.x + 12, top: paneDrag.y + 12 }}
+                          >
+                            <TerminalGlyph size={11} className="shrink-0" />
+                            <span className="truncate">{paneDrag.label}</span>
+                          </div>
+                        </>
+                      );
+                    })()}
                   {paneLayout?.dividers.map((d) => (
                     <div
                       key={d.split}

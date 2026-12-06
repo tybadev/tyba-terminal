@@ -76,7 +76,11 @@ export function ShortcutsPanel({
                         <Shortcut combo={TAB_BACK_EDITOR_COMBO} />
                       </span>
                     ) : (
-                      <Shortcut combo={bindings[action]} />
+                      bindings[action] ? (
+                        <Shortcut combo={bindings[action]} />
+                      ) : (
+                        <span className="text-[11px] text-tyba-text-faint">{t("shortcutUnbound")}</span>
+                      )
                     )}
                   </div>
                 ))}

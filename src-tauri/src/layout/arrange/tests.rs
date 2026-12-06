@@ -440,3 +440,126 @@ fn back_remembers_focus_changed_by_split_tab_switch_and_swap() {
     assert_eq!(focused(&mgr), Some(y));
     assert_eq!(mgr.focus_back().unwrap(), Some(a), "swap");
 }
+
+// ======================== trocar com o vizinho (UI) ========================
+
+#[test]
+fn swap_with_neighbor_takes_the_pane_on_that_side_and_focus_follows() {
+    let (mgr, [(a, _), (b, _), (c, _)]) = three(mem());
+    assert_eq!(focused(&mgr), Some(c));
+    assert_eq!(
+        mgr.swap_with_neighbor(c, Some(Direction::Up)).unwrap(),
+        Some(b)
+    );
+    assert_eq!(order(&mgr.state()), vec![a, c, b]);
+    assert_eq!(focused(&mgr), Some(c), "o foco vai junto");
+    assert_eq!(
+        mgr.swap_with_neighbor(c, Some(Direction::Up)).unwrap(),
+        None,
+        "sem vizinho em cima, nada muda"
+    );
+    assert_eq!(order(&mgr.state()), vec![a, c, b]);
+}
+
+#[test]
+fn swap_with_neighbor_without_side_tries_right_down_left_up() {
+    // `a` só tem vizinhos à direita: o primeiro da lista.
+    let (mgr, [(a, _), (b, _), _]) = three(mem());
+    assert_eq!(mgr.swap_with_neighbor(a, None).unwrap(), Some(b));
+    // `c` (embaixo à direita) não tem ninguém à direita nem embaixo: esquerda.
+    let (mgr, [(a, _), _, (c, _)]) = three(mem());
+    assert_eq!(mgr.swap_with_neighbor(c, None).unwrap(), Some(a));
+}
+
+// ====================== pane que precisa do dono =========================
+
+#[test]
+fn a_session_that_needs_the_owner_is_never_hidden_behind_the_zoom() {
+    let (mgr, [(a, sa), (_, sb), _]) = three(mem());
+    mgr.toggle_zoom(a).unwrap();
+    // O maximizado é da própria sessão: nada muda.
+    assert!(!mgr.reveal_session(sa).unwrap());
+    assert_eq!(tab(&mgr.state()).zoomed, Some(a));
+    // Sessão fora de tela: nada muda.
+    assert!(!mgr.reveal_session(sid()).unwrap());
+    assert_eq!(tab(&mgr.state()).zoomed, Some(a));
+    // `b` está escondido atrás do zoom de `a`: o zoom cai.
+    assert!(mgr.reveal_session(sb).unwrap());
+    assert_eq!(tab(&mgr.state()).zoomed, None);
+}
+
+// ========================= mover para outra aba ==========================
+
+#[test]
+fn move_to_another_tab_goes_beside_its_active_pane() {
+    let (mgr, [(a, sa), (b, _), (c, _)]) = three(mem());
+    let ws = mgr.state().active_workspace.unwrap();
+    let other = sid();
+    let web = mgr.create_tab(other, Some(ws)).unwrap();
+    let x = mgr.pane_of_session(other).unwrap();
+
+    mgr.move_pane_to_tab(a, Some(web)).unwrap();
+    let state = mgr.state();
+    let tabs: Vec<&Tab> = state.workspaces.iter().flat_map(|w| &w.tabs).collect();
+    let web_tab = tabs.iter().find(|t| t.id == web).unwrap();
+    let mut rects = Vec::new();
+    web_tab.root.as_ref().unwrap().rects(
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        },
+        &mut rects,
+    );
+    let ids: Vec<PaneId> = rects.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, vec![x, a], "à direita do ativo");
+    assert_eq!(mgr.pane_of_session(sa), Some(a), "a sessão vai junto");
+    let first = tabs
+        .iter()
+        .find(|t| t.root.as_ref().is_some_and(|r| r.is_leaf(b)))
+        .unwrap();
+    assert!(first.root.as_ref().unwrap().is_leaf(c));
+}
+
+#[test]
+fn move_to_a_new_tab_opens_a_tab_with_only_the_pane() {
+    let (mgr, [(a, sa), (b, _), (c, _)]) = three(mem());
+    let tabs_before = mgr.state().workspaces[0].tabs.len();
+
+    mgr.move_pane_to_tab(c, None).unwrap();
+    let state = mgr.state();
+    assert_eq!(state.workspaces[0].tabs.len(), tabs_before + 1);
+    let now = tab(&state);
+    assert_eq!(now.active_pane, Some(c), "a aba nova fica ativa");
+    assert!(matches!(now.root, Some(PaneNode::Leaf { id, .. }) if id == c));
+    let old = &state.workspaces[0].tabs[0];
+    assert!(old.root.as_ref().unwrap().is_leaf(a));
+    assert!(old.root.as_ref().unwrap().is_leaf(b));
+    assert_eq!(mgr.pane_of_session(sa), Some(a));
+}
+
+#[test]
+fn move_to_a_new_tab_refuses_a_lonely_pane_and_the_last_of_the_workspace() {
+    let mgr = LayoutManager::new(mem());
+    let only = sid();
+    mgr.create_workspace("dev", None, only).unwrap();
+    let x = mgr.pane_of_session(only).unwrap();
+    let before = serde_json::to_value(mgr.state()).unwrap();
+    assert!(matches!(
+        mgr.move_pane_to_tab(x, None),
+        Err(LayoutError::NotASplit(_))
+    ));
+    assert_eq!(serde_json::to_value(mgr.state()).unwrap(), before);
+
+    // Último pane do workspace indo para a aba de outro workspace.
+    let (mgr, _) = three(mem());
+    let dev_tab = mgr.state().workspaces[0].tabs[0].id;
+    let lonely = sid();
+    mgr.create_workspace("web", None, lonely).unwrap();
+    let y = mgr.pane_of_session(lonely).unwrap();
+    assert!(matches!(
+        mgr.move_pane_to_tab(y, Some(dev_tab)),
+        Err(LayoutError::LastPaneOfWorkspace(_))
+    ));
+}

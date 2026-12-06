@@ -155,6 +155,12 @@ pub const KEY_ACTIONS: &[&str] = &[
     "paneRight",
     "paneUp",
     "paneDown",
+    "paneZoom",
+    "paneSwapLeft",
+    "paneSwapRight",
+    "paneSwapUp",
+    "paneSwapDown",
+    "paneBack",
     "copy",
     "paste",
     "search",
@@ -197,6 +203,12 @@ pub const MAC_BINDINGS: &[(&str, &str)] = &[
     ("paneRight", "meta+alt+arrowright"),
     ("paneUp", "meta+alt+arrowup"),
     ("paneDown", "meta+alt+arrowdown"),
+    ("paneZoom", "meta+shift+enter"),
+    ("paneSwapLeft", "meta+alt+shift+arrowleft"),
+    ("paneSwapRight", "meta+alt+shift+arrowright"),
+    ("paneSwapUp", "meta+alt+shift+arrowup"),
+    ("paneSwapDown", "meta+alt+shift+arrowdown"),
+    ("paneBack", "meta+alt+["),
     ("copy", "meta+c"),
     ("paste", "meta+v"),
     ("search", "meta+f"),
@@ -235,6 +247,13 @@ pub const PC_BINDINGS: &[(&str, &str)] = &[
     ("paneRight", "ctrl+alt+arrowright"),
     ("paneUp", "ctrl+alt+arrowup"),
     ("paneDown", "ctrl+alt+arrowdown"),
+    // Sem tecla de fábrica no PC: "" é "sem atalho" (ver `src/lib/keys.ts`).
+    ("paneZoom", ""),
+    ("paneSwapLeft", ""),
+    ("paneSwapRight", ""),
+    ("paneSwapUp", ""),
+    ("paneSwapDown", ""),
+    ("paneBack", ""),
     ("copy", "ctrl+shift+c"),
     ("paste", "ctrl+shift+v"),
     ("search", "ctrl+shift+f"),
@@ -889,6 +908,10 @@ mod tests {
             known.sort();
             assert_eq!(sorted, known, "{name} precisa cobrir toda ação");
             for (a, c) in &front {
+                // "" é ação sem atalho de fábrica.
+                if c.is_empty() {
+                    continue;
+                }
                 assert_eq!(
                     normalize_combo(c).as_deref(),
                     Some(c.as_str()),

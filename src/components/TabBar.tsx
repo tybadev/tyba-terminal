@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { CaretDown, Eject, GitPullRequest, HardDrive, Plus, X } from "@phosphor-icons/react";
+import {
+  CaretDown,
+  CornersOut,
+  Eject,
+  GitPullRequest,
+  HardDrive,
+  Plus,
+  X,
+} from "@phosphor-icons/react";
 
 import {
   DropdownMenu,
@@ -20,9 +28,11 @@ import {
   type Session,
   type SessionCwd,
   type SessionId,
+  type PaneId,
   type Tab,
   type TabId,
 } from "../lib/ipc";
+import { zoomCapsule } from "../lib/panes";
 import { tabAttention } from "../lib/sessionStatus";
 import { remoteTabGlyph } from "../lib/remoteTab";
 import {
@@ -61,6 +71,10 @@ interface Props {
   hostColors?: Record<string, string | null>;
   /** "Desanexar" no menu da aba de sessão no daemon de um host (decisão 5 do R2). */
   onDetach?: (sessionId: SessionId) => void;
+  /** Clique na cápsula "⤢ 1 de N" da aba maximizada (quadro PanesZoomTroca Z2). */
+  onRestoreZoom?: (pane: PaneId) => void;
+  /** O atalho de maximizar, para o tooltip da cápsula. */
+  zoomCombo?: string;
 }
 
 /** A sessão no daemon de um host (R2) que a aba mostra, se for o caso. */
@@ -182,6 +196,8 @@ export function TabBar({
   onNew,
   hostColors = {},
   onDetach,
+  onRestoreZoom,
+  zoomCombo,
 }: Props) {
   const { t } = useTranslation();
   const byId = new Map(sessions.map((s) => [s.id, s]));
@@ -338,6 +354,25 @@ export function TabBar({
             <span className="min-w-0 flex-1 truncate text-left">
               {tabLabel(tab, byId, cwds)}
             </span>
+            {(() => {
+              const capsule = zoomCapsule(tab.root, tab.zoomed);
+              const zoomed = tab.zoomed;
+              if (!capsule || !zoomed) return null;
+              return (
+                <span
+                  role="button"
+                  title={zoomCombo ? t("paneZoomRestore", { combo: zoomCombo }) : undefined}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRestoreZoom?.(zoomed);
+                  }}
+                  className="flex h-[18px] shrink-0 items-center gap-1 rounded-full px-1.5 text-[10.5px] font-medium text-[var(--tyba-primary)] [box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--tyba-primary)_45%,transparent)] group-hover:mr-2.5"
+                >
+                  <CornersOut size={10} />
+                  {t("paneZoomCapsule", capsule)}
+                </span>
+              );
+            })()}
             {isEditorDirty(tab.view) && (
               <span
                 role="img"

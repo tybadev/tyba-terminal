@@ -185,6 +185,7 @@ export function buildMenuSpec(t: Translate, bindings: Bindings): MenuSpec {
         items: [
           action("splitRight", t, bindings),
           action("splitDown", t, bindings),
+          action("paneZoom", t, bindings),
           { kind: "separator" },
           action("nextPane", t, bindings),
           action("prevTab", t, bindings),
