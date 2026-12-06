@@ -960,6 +960,11 @@ impl Scheduler {
         if !outcome.ok {
             self.skip_dependents(id);
         }
+        // O shell do Terminal só "termina" sem subir (falhou ao abrir): com
+        // outro aberto, ele sai da sessão ao vivo e o Abrir volta a valer.
+        if self.run.has_terminal(id) && self.run.terminals.len() > 1 {
+            self.run.terminals.retain(|t| t != id);
+        }
         self.settle(now);
         true
     }
@@ -2747,6 +2752,14 @@ impl<H: RunHost> Runs<H> {
         graph_id: &str,
         node: &Node,
     ) -> Result<Option<(Run, Launching)>, String> {
+        // O id vira pasta em `runs/<run>/`, como no [`Runs::begin`].
+        if !safe_component(&node.id) {
+            return Err(format!(
+                "{}: id de nó inválido para execução ({:?}; use letras, números, - e _)",
+                node_label(node),
+                node.id
+            ));
+        }
         let (run_id, reopen) = {
             let mut active = self.active.lock();
             let Some((run_id, a)) = active
@@ -3853,6 +3866,7 @@ impl<H: RunHost> Runs<H> {
         let node_id = start.node.id.clone();
         let graph_id = start.graph_id.clone();
         let is_agent = matches!(start.node.kind, NodeKind::Agent { .. });
+        let shell = matches!(start.node.kind, NodeKind::Terminal { .. });
         // O nó subiu de novo (▶, ↻ ou o próprio "Retomar"): a conversa do
         // fechamento de antes já não é a dele.
         if is_agent {
@@ -3883,6 +3897,15 @@ impl<H: RunHost> Runs<H> {
                 }
                 (Some(a), Launched::Finished(_)) if a.sched.attempt(&node_id) != Some(attempt) => {
                     None
+                }
+                // Fechado enquanto subia (o Terminal, ou o nó que ele criou,
+                // fechou sem ▶ no meio): parar não muda a tentativa e não
+                // tinha sessão a matar — ela morre aqui, não fica órfã.
+                (Some(a), Launched::Session(session))
+                    if a.sched.status(&node_id) == Some(NodeStatus::Stopped)
+                        || (shell && !a.sched.run.has_terminal(&node_id)) =>
+                {
+                    Some(session)
                 }
                 (Some(a), Launched::Session(session)) => {
                     a.sched.set_session(&node_id, session.clone());
@@ -4547,6 +4570,21 @@ impl<H: RunHost> Runs<H> {
         args: &serde_json::Value,
         call_id: Option<&str>,
     ) -> Result<serde_json::Value, String> {
+        // O Terminal fechado (com outro aberto, a sessão segue) não fala
+        // mais por ela: o `claude` que sobrou no shell morto perde as
+        // ferramentas.
+        let closed = self.active.lock().get(run_id).is_some_and(|a| {
+            !a.sched.run.has_terminal(orchestrator)
+                && a.graph
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == orchestrator && matches!(n.kind, NodeKind::Terminal { .. }))
+        });
+        if closed {
+            return Err(format!(
+                "{tool}: este Terminal foi fechado; abra-o de novo para usar o Orbit"
+            ));
+        }
         // Sem cascata: o agente criado por outro não cria nós, nem o que o
         // dono marcou "Não criar nós" — anuncie o `tools/list` dele o que
         // anunciar.
@@ -9804,6 +9842,10 @@ mod tests {
         browser: Mutex<Vec<(String, String, AgentAction)>>,
         /// Os shells de nó Terminal abertos.
         shells: Mutex<Vec<ShellLaunch>>,
+        /// Como `hold_spawn`, para o próximo `spawn_shell`.
+        hold_shell: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        /// Quando presente, o próximo `spawn_shell` falha com este motivo.
+        shell_error: Mutex<Option<String>>,
         /// A conversa nativa que cada sessão de agente "reportou".
         conversations: Mutex<HashMap<String, String>>,
         /// O transcript de cada conversa no disco (fixture sintética).
@@ -9958,6 +10000,14 @@ mod tests {
             launch: ShellLaunch,
             on_exit: Box<dyn FnOnce() + Send>,
         ) -> Result<String, String> {
+            if let Some(e) = self.shell_error.lock().take() {
+                return Err(e);
+            }
+            let hold = self.hold_shell.lock().take();
+            if let Some((entered, release)) = hold {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
             self.shells.lock().push(launch);
             let session = format!("terminal-{}", uuid::Uuid::new_v4());
             self.exits.lock().insert(session.clone(), on_exit);
@@ -10156,6 +10206,8 @@ mod tests {
             killed: Mutex::new(Vec::new()),
             spawned: Mutex::new(Vec::new()),
             hold_spawn: Mutex::new(None),
+            hold_shell: Mutex::new(None),
+            shell_error: Mutex::new(None),
             ports: Mutex::new(Vec::new()),
             service: Mutex::new(Err("sem serviço".into())),
             exits: Mutex::new(HashMap::new()),
@@ -18513,6 +18565,189 @@ mod tests {
         assert!(host.killed.lock().contains(&sc));
         assert!(!host.killed.lock().contains(&st2));
         assert!(runs.terminal_tools(&st2).is_some());
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Gate A4a: o id do Terminal que entra vira pasta em `runs/<run>/`:
+    /// o que escaparia dela é recusado como no `begin`, sem pasta nem shell.
+    #[test]
+    fn a_terminal_with_an_unsafe_id_never_joins_the_live_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runs");
+        let (runs, host, _app) = pty_runs(root.clone());
+        let g = graph(
+            vec![terminal("t", dir.path()), terminal("../fora", dir.path())],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        terminal_session(&runs, &run.id, "t");
+        let err = runs.open_terminal_now(g, "../fora").unwrap_err();
+        assert!(err.contains("id de nó inválido"), "{err}");
+        assert_eq!(runs.get(&run.id).unwrap().terminals, ["t"]);
+        assert!(!root.join("fora").exists());
+        assert!(!dir.path().join("fora").exists());
+        assert_eq!(host.shells.lock().len(), 1);
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Gate A4a: o shell que não abre ao entrar sai da sessão ao vivo
+    /// (falhou), e o Abrir volta a valer para ele.
+    #[test]
+    fn a_terminal_whose_shell_fails_to_open_leaves_the_live_run_and_opens_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), terminal("t2", dir.path())],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        terminal_session(&runs, &run.id, "t");
+        *host.shell_error.lock() = Some("sem pty".into());
+        runs.open_terminal_now(g.clone(), "t2").unwrap();
+        let r = wait_status(&runs, &run.id, "t2", NodeStatus::Failed);
+        assert_eq!(r.terminals, ["t"]);
+        assert_eq!(r.status, RunStatus::Running, "{r:?}");
+        assert!(r.nodes["t2"]
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("sem pty"));
+
+        let again = runs.open_terminal_now(g, "t2").unwrap();
+        assert_eq!(again.id, run.id);
+        terminal_session(&runs, &run.id, "t2");
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.terminals, ["t", "t2"]);
+        assert_eq!(r.nodes["t2"].status, NodeStatus::Running);
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Gate A4a: o Terminal fechado enquanto o shell dele subia não deixa o
+    /// shell órfão: a sessão que chega depois morre na hora.
+    #[test]
+    fn a_terminal_closed_while_its_shell_launches_kills_the_late_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), terminal("t2", dir.path())],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *host.hold_shell.lock() = Some((entered_tx, release_rx));
+        let (_, launching) = runs.open_terminal_launching(g, "t2").unwrap();
+        entered.recv_timeout(Duration::from_secs(20)).unwrap();
+        runs.close_terminal("g-1", "t2").unwrap();
+        release.send(()).unwrap();
+        launching.join().unwrap();
+
+        let late = host.spawned.lock().last().cloned().unwrap();
+        assert_ne!(late, st);
+        assert!(
+            host.killed.lock().contains(&late),
+            "o shell novo ficou órfão"
+        );
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.terminals, ["t"]);
+        assert_eq!(r.status, RunStatus::Running, "{r:?}");
+        assert_eq!(r.nodes["t2"].session_id, None);
+        assert!(runs.terminal_tools(&late).is_none());
+        assert!(!host.killed.lock().contains(&st));
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Gate A4a: o agente que o Terminal criou e que ainda subia quando ele
+    /// fechou morre ao chegar, em vez de ficar vivo sem nó.
+    #[cfg(unix)]
+    #[test]
+    fn a_created_agent_launching_when_its_terminal_closes_is_killed() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(vec![terminal("t", &repo), terminal("t2", &repo)], vec![]);
+        runs.store.save_orbit_graph(&g, true, None).unwrap();
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.open_terminal_now(g, "t2").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let st2 = terminal_session(&runs, &run.id, "t2");
+        let tools = runs.terminal_tools(&st).unwrap();
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *host.hold_spawn.lock() = Some((entered_tx, release_rx));
+        let (created_tx, created) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = tools.call(
+                "orbit_create_agent",
+                &json!({"title": "lento", "runner": "claude", "prompt": "x", "dir": repo}),
+            );
+            created_tx.send(out).unwrap();
+        });
+        entered.recv_timeout(Duration::from_secs(20)).unwrap();
+        runs.close_terminal("g-1", "t").unwrap();
+        release.send(()).unwrap();
+        let id = created
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap()
+            .unwrap()["node_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let agent = loop {
+            let spawned = host
+                .spawned
+                .lock()
+                .iter()
+                .find(|s| s.starts_with("agente-"))
+                .cloned();
+            if let Some(s) = spawned.filter(|s| host.killed.lock().contains(s)) {
+                break s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "o agente que chegou tarde ficou vivo"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.nodes[&id].status, NodeStatus::Stopped, "{r:?}");
+        assert_eq!(r.nodes[&id].session_id, None);
+        assert!(!r.live_agents.contains(&agent));
+        assert!(!host.killed.lock().contains(&st2));
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Gate A4a: as ferramentas do Terminal fechado (com outro aberto, a
+    /// sessão segue) param de valer — o `claude` que sobrou não cria nada.
+    #[test]
+    fn a_closed_terminal_tools_are_refused_while_the_live_run_goes_on() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, _host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), terminal("t2", dir.path())],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.open_terminal_now(g, "t2").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        terminal_session(&runs, &run.id, "t2");
+        let tools = runs.terminal_tools(&st).unwrap();
+        runs.close_terminal("g-1", "t").unwrap();
+        assert_eq!(runs.get(&run.id).unwrap().status, RunStatus::Running);
+        let err = tools
+            .call(
+                "orbit_create_process",
+                &json!({"title": "x", "command": "true", "dir": dir.path()}),
+            )
+            .unwrap_err();
+        assert!(err.contains("este Terminal foi fechado"), "{err}");
+        let err = tools.call("orbit_list_nodes", &json!({})).unwrap_err();
+        assert!(err.contains("este Terminal foi fechado"), "{err}");
         runs.stop(&run.id).unwrap();
     }
 }
