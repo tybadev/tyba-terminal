@@ -190,8 +190,8 @@ describe("hostedAgentOf", () => {
 });
 
 describe("ligações do nó Terminal (espelha o core)", () => {
-  test("produz plano, controla e memória (A3); não aceita nada", () => {
+  test("produz plano, controla e memória (A3); aceita só conversa (A3)", () => {
     expect(produces(termKind, new Map())).toEqual(["plan", "control", "memory"]);
-    expect(accepts(termKind, new Map())).toEqual([]);
+    expect(accepts(termKind, new Map())).toEqual(["talk"]);
   });
 });

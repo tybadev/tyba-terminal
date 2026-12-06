@@ -435,8 +435,11 @@ export function accepts(kind: NodeKind, integrations: IntegrationsById): EdgeKin
     case "note":
       return ["plan", "memory"];
     case "service":
-    case "terminal":
       return [];
+    case "terminal":
+      // Só a conversa de um agente da sessão ao vivo (A3): o `claude`
+      // digitado nele puxa a fila. Contexto não: a nota chega pela memória.
+      return ["talk"];
     case "browser":
       return ["url", "control"];
     case "integration": {

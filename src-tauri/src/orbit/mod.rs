@@ -620,7 +620,11 @@ pub(crate) fn accepts(
         }
         NodeKind::Process { .. } => EdgeKind::data(),
         NodeKind::Note { .. } => vec![EdgeKind::Plan, EdgeKind::Memory],
-        NodeKind::Service { .. } | NodeKind::Terminal { .. } => Vec::new(),
+        NodeKind::Service { .. } => Vec::new(),
+        // Só a conversa de um agente da sessão ao vivo (A3): o `claude`
+        // digitado nele puxa a fila com `orbit_inbox`. Contexto nunca: a nota
+        // chega pela memória.
+        NodeKind::Terminal { .. } => vec![EdgeKind::Talk],
         NodeKind::Browser { .. } => vec![EdgeKind::Url, EdgeKind::Control],
         NodeKind::Integration { integration_id, .. } => {
             match integrations.get(integration_id.as_str()).map(|i| i.trigger) {
@@ -1858,10 +1862,10 @@ mod tests {
         assert_eq!(n.kind.dir(), Some("/srv/api"));
     }
 
-    /// Não aceita ligação nem produz valor; só o plano e o controla que o
-    /// core cria a partir do `claude` digitado nele, e a memória (A3).
+    /// Não produz valor; só o plano e o controla que o core cria a partir do
+    /// `claude` digitado nele, e a memória (A3). Aceita só a conversa (A3).
     #[test]
-    fn terminal_node_accepts_nothing_and_gives_only_plan_and_control() {
+    fn terminal_node_accepts_only_talk_and_gives_only_plan_control_and_memory() {
         let browser = node("b", NodeKind::Browser { url: String::new() });
         for kind in [EdgeKind::Context, EdgeKind::Log, EdgeKind::Url] {
             let g = graph(
@@ -1897,6 +1901,21 @@ mod tests {
         assert!(matches!(
             validate_graph(&g, &[]),
             Err(OrbitError::NotProduced { .. })
+        ));
+        // A3: conversa de um agente com ele; a nota não entra por contexto
+        // (só pela memória).
+        let g = graph(
+            vec![agent("a"), terminal("t", "/srv")],
+            vec![edge("k", "a", "t", EdgeKind::Talk)],
+        );
+        assert_eq!(validate_graph(&g, &[]), Ok(()));
+        let g = graph(
+            vec![note("n"), terminal("t", "/srv")],
+            vec![edge("x", "n", "t", EdgeKind::Context)],
+        );
+        assert!(matches!(
+            validate_graph(&g, &[]),
+            Err(OrbitError::NotAccepted { .. })
         ));
     }
 }
