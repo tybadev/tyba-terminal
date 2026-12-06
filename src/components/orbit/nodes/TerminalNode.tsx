@@ -10,6 +10,7 @@ import {
   nodeDir,
   shownSession,
   shortDir,
+  terminalClosedInLive,
   terminalRun,
   terminalStaleVars,
   type NodeKind,
@@ -35,6 +36,8 @@ export function TerminalNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
   // Aberto pela sessão ao vivo que o segura, não pelo run à vista.
   const liveRun = terminalRun(runs, id);
   const open = liveRun !== null;
+  // Quadro TerminaisAoVivo V4: fechado com a sessão ao vivo seguindo.
+  const closedInLive = !open && terminalClosedInLive(runs, id);
   const session = shownSession(kind, run, runs, id, live);
   const dir = nodeDir(kind, graphDir);
   // O claude/codex digitado no shell, com as ferramentas do Orbit (quadro
@@ -121,9 +124,9 @@ export function TerminalNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
             )}
             <LiveChip>{t("orbitTerminalLive")}</LiveChip>
           </>
-        ) : (
-          // Quadro TerminaisAoVivo V4: fechado, o Abrir no cabeçalho ao lado
-          // da tinta "fechado" (o Abrir do corpo fica).
+        ) : closedInLive ? (
+          // Quadro TerminaisAoVivo V4: o Abrir no cabeçalho ao lado da tinta
+          // "fechado"; o corpo fica só com a pasta.
           <>
             <button
               type="button"
@@ -137,6 +140,8 @@ export function TerminalNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
               {t("orbitTerminalClosedTint")}
             </span>
           </>
+        ) : (
+          false
         )
       }
       meta={footer.length > 0 ? footer : undefined}
@@ -160,15 +165,17 @@ export function TerminalNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 bg-tyba-sunken">
-          <button
-            type="button"
-            disabled={opening}
-            onClick={openNow}
-            className="nodrag inline-flex items-center gap-1.5 rounded-full border border-tyba-green/45 bg-tyba-green-tint px-3.5 py-1 text-[12px] font-medium text-tyba-green hover:border-tyba-green disabled:opacity-60"
-          >
-            <Terminal size={13} weight="bold" />
-            {t("orbitTerminalOpen")}
-          </button>
+          {!closedInLive && (
+            <button
+              type="button"
+              disabled={opening}
+              onClick={openNow}
+              className="nodrag inline-flex items-center gap-1.5 rounded-full border border-tyba-green/45 bg-tyba-green-tint px-3.5 py-1 text-[12px] font-medium text-tyba-green hover:border-tyba-green disabled:opacity-60"
+            >
+              <Terminal size={13} weight="bold" />
+              {t("orbitTerminalOpen")}
+            </button>
+          )}
           <NodeDir id={id} kind={kind} />
         </div>
       )}

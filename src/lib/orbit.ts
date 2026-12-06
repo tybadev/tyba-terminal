@@ -1316,6 +1316,17 @@ export const terminalRun = <R extends Pick<Run, "terminals" | "status" | "nodes"
 ): R | null => runs.find((r) => terminalLive(r, nodeId)) ?? null;
 
 /**
+ * Quadro TerminaisAoVivo V4: o Terminal `nodeId` fechou dentro de uma sessão
+ * ao vivo que segue aberta (está no run, fora de `terminals`). O nó mostra
+ * Abrir e "fechado" no cabeçalho; o salvo nunca aberto não conta.
+ */
+export const terminalClosedInLive = (
+  runs: readonly Pick<Run, "terminals" | "status" | "nodes">[],
+  nodeId: string,
+): boolean =>
+  runs.some((r) => isLiveRun(r) && nodeId in r.nodes && !r.terminals?.includes(nodeId));
+
+/**
  * Quadro GavetasOrbit O2: os Terminais ao vivo que abriram com valores que
  * mudaram depois (um chip por nó) e as variáveis mudadas (o ↻ na linha). A
  * lista de cada Terminal vem pronta do core (`NodeRun.staleVars`, quadro

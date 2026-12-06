@@ -13,6 +13,7 @@ import {
   nodeSession,
   produces,
   shownSession,
+  terminalClosedInLive,
   terminalLive,
   terminalRun,
   terminalTitle,
@@ -155,6 +156,21 @@ describe("barra da sessão ao vivo (quadro TerminaisAoVivo)", () => {
       { terminals: ["front"], created: [created("rev", "api")] },
     );
     expect(liveRunNodes(graph, live)).toEqual(["front", "tests"]);
+  });
+});
+
+describe("Terminal fechado na sessão ao vivo (V4)", () => {
+  test("fechado com a sessão seguindo: sim; aberto, salvo ou sessão fechada: não", () => {
+    const live = run(
+      { api: nodeRun({ status: "done" }), front: nodeRun({ status: "running" }) },
+      { terminals: ["front"] },
+    );
+    expect(terminalClosedInLive([live], "api")).toBe(true);
+    expect(terminalClosedInLive([live], "front")).toBe(false);
+    expect(terminalClosedInLive([live], "nunca-aberto")).toBe(false);
+    expect(terminalClosedInLive([], "api")).toBe(false);
+    const ended = run({ api: nodeRun({ status: "done" }) }, { terminals: ["api"], status: "done" });
+    expect(terminalClosedInLive([ended], "api")).toBe(false);
   });
 });
 
