@@ -3,8 +3,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useTranslation } from "react-i18next";
 import {
   ArrowBendUpLeft,
+  Bell,
   CaretDown,
   CaretRight,
+  Check,
   Columns,
   Copy,
   DotsSixVertical,
@@ -12,16 +14,21 @@ import {
   Eye,
   EyeSlash,
   FolderSimple,
+  Funnel,
   GearSix,
   GitDiff,
   GithubLogo,
   HardDrives,
   MagnifyingGlass,
   Monitor,
+  Play,
   Plug,
   Plus,
   Rows,
+  Sparkle,
   SquaresFour,
+  Stop,
+  Tag,
   Terminal as TerminalGlyph,
   TextT,
   Trash,
@@ -39,6 +46,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
@@ -73,6 +81,7 @@ import { AgentsBoard } from "./components/AgentsBoard";
 import { AgentsQueue } from "./components/AgentsQueue";
 import { AgentsSidebar, RobotIcon } from "./components/AgentsSidebar";
 import { Input } from "./components/ui/input";
+import { FilterChip } from "./components/ui/filter-chip";
 import { ClaudeIcon } from "./components/icons/ClaudeIcon";
 import { OpenAIIcon } from "./components/icons/OpenAIIcon";
 import { CommandPalette } from "./components/CommandPalette";
@@ -418,6 +427,16 @@ import {
   withoutResolved,
 } from "./lib/approvalPanel";
 import { basename } from "@/lib/utils";
+import {
+  SESSION_FILTER_STATES,
+  activeSessionFilterCount,
+  matchesSessionFilters,
+  sessionFilterState,
+  sessionFilterValues,
+  type SessionFacets,
+  type SessionFilterKey,
+  type SessionFilters,
+} from "./lib/sessionFilters";
 import { buildConflictPrompt } from "./lib/conflicts";
 import {
   applySessionFromCommand,
@@ -1105,6 +1124,7 @@ export default function App() {
   const [bindings, setBindings] = useState<Bindings>(DEFAULT_BINDINGS);
   const [accountName, setAccountName] = useState("");
   const [sessionQuery, setSessionQuery] = useState("");
+  const [sessionFilters, setSessionFilters] = useState<SessionFilters>({});
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteMode, setPaletteMode] = useState<PaletteMode>("actions");
   const [newSessionOpen, setNewSessionOpen] = useState(false);
@@ -6368,12 +6388,125 @@ export default function App() {
     });
   };
 
+  // De onde branch e diff de uma linha vêm (regra 23) — a decisão mora em
+  // `sidebarChips`, testada; aqui só se junta o estado.
+  const workspaceChipsOf = (w: Workspace) => {
+    const gitDir = workspaceGitDir(w);
+    const snapshot = gitDir ? snapshotForDir(repoSnapshots, gitDir) : undefined;
+    const remoteSessionId =
+      isConfigWorkspace(w) || isWorktreesWorkspace(w) ? null : workspaceRemoteSessionId(w);
+    return sidebarChips({
+      remote: remoteSessionId !== null,
+      showStatus: showGitStatus,
+      chips: remoteSessionId ? remoteChips[remoteSessionId] : undefined,
+      local: { branch: snapshot?.branch, status: snapshot?.status },
+    });
+  };
+
+  // O agente digitado no pane (palpite de tela ou sonda de processo) também
+  // dá o logo e o nome da linha, não só o lançado pelo TYBA.
+  const workspaceAgentNameOf = (w: Workspace): string | null => {
+    if (isConfigWorkspace(w) || isWorktreesWorkspace(w)) return null;
+    const agentStatus = workspaceAgentStatus(w);
+    return (
+      workspaceAgent(w) ??
+      (agentStatus?.observed ? agentLabelOf(agentStatus.observed.agent) : null) ??
+      agentFromCommand(workspaceCommand(w))
+    );
+  };
+
+  /** O que a linha mostra, no formato dos chips de filtro (quadro SidebarFiltros). */
+  const workspaceFacetsOf = (w: Workspace): SessionFacets => {
+    const ids = w.tabs.flatMap((tab) => (tab.root ? leafSessions(tab.root) : []));
+    const allExited =
+      ids.length > 0 && ids.every((id) => sessionById.get(id)?.status.state === "exited");
+    return {
+      agent: workspaceAgentNameOf(w),
+      branch: workspaceChipsOf(w).branch ?? null,
+      folder: workspaceCwd(w) ?? w.repo_root ?? null,
+      state: sessionFilterState(workspaceDotOf(w), allExited),
+    };
+  };
+
+  // Os chips filtram o que a busca por texto deixou (E entre todos); os
+  // valores de cada menu saem dessas mesmas linhas.
+  const searchedRows = sidebarGroups.flatMap((g) => g.list);
+  const facetsById = new Map(searchedRows.map((w) => [w.id, workspaceFacetsOf(w)]));
+  const activeFilters = activeSessionFilterCount(sessionFilters);
+  const visibleGroups =
+    activeFilters === 0
+      ? sidebarGroups
+      : sidebarGroups
+          .map((g) => ({
+            ...g,
+            list: g.list.filter((w) => {
+              const facets = facetsById.get(w.id);
+              return facets ? matchesSessionFilters(facets, sessionFilters) : false;
+            }),
+          }))
+          .filter((g) => g.list.length > 0);
+  const visibleRowCount = visibleGroups.reduce((n, g) => n + g.list.length, 0);
+
+  /** Um chip do quadro SidebarFiltros: apagado abre o menu de valores; aceso
+   *  mostra o valor em negrito e o X que tira o filtro. */
+  const renderFilterChip = (key: SessionFilterKey, icon: React.ReactNode) => {
+    const value = sessionFilters[key];
+    const label = t(`sessionFilter_${key}`);
+    const labelOf = (v: string) =>
+      key === "state" ? t(`sessionFilterState_${v}`) : key === "folder" ? basename(v) : v;
+    const items =
+      key === "state"
+        ? [...SESSION_FILTER_STATES]
+        : sessionFilterValues([...facetsById.values()], key);
+    const stateIcon = {
+      attention: <Bell size={16} />,
+      running: <Play size={16} />,
+      idle: <Check size={16} />,
+      ended: <Stop size={16} />,
+    } as Record<string, React.ReactNode>;
+    const pick = (v: string) => setSessionFilters((prev) => ({ ...prev, [key]: v }));
+    return (
+      <DropdownMenu key={key}>
+        <DropdownMenuTrigger asChild>
+          <FilterChip
+            icon={icon}
+            label={label}
+            active={value !== undefined}
+            value={
+              value === undefined ? undefined : (
+                <span className="inline-block max-w-[96px] truncate align-bottom">
+                  {labelOf(value)}
+                </span>
+              )
+            }
+            title={value === undefined ? undefined : `${label} ${labelOf(value)}`}
+            onRemove={() =>
+              setSessionFilters((prev) => {
+                const next = { ...prev };
+                delete next[key];
+                return next;
+              })
+            }
+          />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="w-[180px]">
+          <DropdownMenuLabel>{label}</DropdownMenuLabel>
+          {items.map((v) => (
+            <DropdownMenuItem key={v} onSelect={() => pick(v)} title={v}>
+              {key === "state" && stateIcon[v]}
+              <span className="min-w-0 truncate">{labelOf(v)}</span>
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    );
+  };
+
   const renderWorkspace = (w: Workspace) => {
     const isActive = w.id === layout.active_workspace;
     const isConfig = isConfigWorkspace(w);
     const isWtView = isWorktreesWorkspace(w);
     const showDetails = open && detailsFor(w.id) && !isConfig && !isWtView;
-    const gitDir = workspaceGitDir(w);
     const sshHost = workspaceSshHost(w);
     const displayDir = workspaceCwd(w) ?? w.repo_root;
     // Nome automático segue o cwd vivo (cd troca o contexto da sessão);
@@ -6383,28 +6516,12 @@ export default function App() {
       : displayDir
         ? basename(displayDir)
         : w.name;
-    const snapshot = gitDir ? snapshotForDir(repoSnapshots, gitDir) : undefined;
-    // De onde branch e diff desta linha vêm (regra 23) — a decisão mora em
-    // `sidebarChips`, testada; aqui só se junta o estado.
-    const remoteSessionId =
-      isConfig || isWtView ? null : workspaceRemoteSessionId(w);
-    const chips = sidebarChips({
-      remote: remoteSessionId !== null,
-      showStatus: showGitStatus,
-      chips: remoteSessionId ? remoteChips[remoteSessionId] : undefined,
-      local: { branch: snapshot?.branch, status: snapshot?.status },
-    });
+    const chips = workspaceChipsOf(w);
     const branch = chips.branch ?? undefined;
     const gitStatus = chips.status;
-    const runner = isConfig || isWtView ? null : workspaceAgent(w);
     const runningCmd = isConfig || isWtView ? null : workspaceCommand(w);
     const agentStatus = isConfig || isWtView ? null : workspaceAgentStatus(w);
-    // O agente digitado no pane (palpite de tela ou sonda de processo) também
-    // dá o logo e o nome da linha, não só o lançado pelo TYBA.
-    const hoverAgent =
-      runner ??
-      (agentStatus?.observed ? agentLabelOf(agentStatus.observed.agent) : null) ??
-      agentFromCommand(runningCmd);
+    const hoverAgent = workspaceAgentNameOf(w);
     const agentLabel = agentStatus ? t(agentStatus.visual.labelKey) : null;
     const agentDetail = (() => {
       if (!agentStatus) return null;
@@ -7853,6 +7970,15 @@ export default function App() {
                       className="mx-3 mt-3 w-auto shrink-0"
                     />
                   )}
+                  {/* Chips de filtro sob a busca (quadro SidebarFiltros). */}
+                  {open && (
+                    <div className="mx-3 flex shrink-0 flex-wrap gap-1.5 px-0.5 pt-2">
+                      {renderFilterChip("agent", <Sparkle />)}
+                      {renderFilterChip("branch", <Tag />)}
+                      {renderFilterChip("folder", <FolderSimple />)}
+                      {renderFilterChip("state", <Funnel />)}
+                    </div>
+                  )}
                   <div className={`flex shrink-0 flex-col gap-0.5 ${open ? "mt-1.5 px-3" : "mt-2 px-1"}`}>
                     <SidebarItem
                       open={open}
@@ -7889,18 +8015,37 @@ export default function App() {
                       cada uma com o seu título, o seu espaço e a sua rolagem,
                       separadas por uma linha. "Sessões" aparece mesmo vazia,
                       e toda sessão nova abre dentro dela. */}
-                  {open && (
+                  {/* Com filtro, a contagem toma o lugar do título (quadro
+                      SidebarFiltros F2/F3); "Limpar filtros" com dois ou mais. */}
+                  {open && activeFilters > 0 ? (
+                    <div className="mx-3 flex shrink-0 items-center justify-between px-3 pb-1.5 pt-4 text-[11.5px] leading-4 text-tyba-text-faint">
+                      <span>
+                        {t("sessionFilterCount", {
+                          shown: visibleRowCount,
+                          count: searchedRows.length,
+                        })}
+                      </span>
+                      {activeFilters > 1 && (
+                        <button
+                          onClick={() => setSessionFilters({})}
+                          className="font-semibold text-tyba-blue hover:underline"
+                        >
+                          {t("sessionFilterClear")}
+                        </button>
+                      )}
+                    </div>
+                  ) : open ? (
                     <span className="mx-3 shrink-0 px-3 pb-1.5 pt-4 text-[11px] font-semibold uppercase tracking-[0.04em] text-tyba-text-faint">
                       {t("sessionsTitle")}
                     </span>
-                  )}
+                  ) : null}
                   <nav
                     className={`tyba-scroll-fade flex min-h-[96px] flex-[3] flex-col overflow-y-auto pb-2 ${
                       open ? "px-3" : "mt-2 gap-0.5 px-1"
                     }`}
                   >
                     {/* Vazia, a caixa tracejada do quadro SidebarVazia (`.vz`). */}
-                    {open && sidebarGroups.length === 0 && (
+                    {open && visibleGroups.length === 0 && (
                       <div className="tyba-vz mx-1 mb-1 mt-0.5 flex flex-col gap-1 rounded-[12px] px-3 py-3.5 text-[12px] leading-[17px] text-tyba-text-muted">
                         <b className="text-[12.5px] font-semibold text-tyba-text">
                           {t("sidebarNoSessions")}
@@ -7908,7 +8053,7 @@ export default function App() {
                         <span>{t("sidebarNoSessionsHint")}</span>
                       </div>
                     )}
-                    {sidebarGroups.map((g) => {
+                    {visibleGroups.map((g) => {
                       // Fechada, a lateral é o trilho: só os ícones.
                       if (!open) return g.list.map(renderWorkspace);
                       const collapsed = !!collapsedGroups[g.key];
