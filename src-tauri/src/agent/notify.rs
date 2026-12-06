@@ -41,6 +41,14 @@ pub enum NotifyKind {
     /// pergunta do gate do TYBA ou do prompt nativo. Espécie separada só para
     /// o core saber de onde o aviso saiu — nunca um interruptor a mais.
     NativePrompt,
+    /// O uso da conta cruzou 85% de uma janela de limite (ver
+    /// `agent::usage::LimitTracker`).
+    ///
+    /// Espécie própria porque o quadro de Configurações dá a ela um interruptor
+    /// próprio ("O limite de uso está perto"): não é o agente parado esperando
+    /// alguém, é um aviso de que ele vai parar em breve. Quem desliga o pedido
+    /// não perde este, e vice-versa.
+    UsageLimit,
 }
 
 impl NotifyKind {
@@ -51,6 +59,7 @@ impl NotifyKind {
             NotifyKind::Request | NotifyKind::NativePrompt => "pref.notify.request.enabled",
             NotifyKind::Done => "pref.notify.done.enabled",
             NotifyKind::ObservedRequest => "pref.notify.observed_request.enabled",
+            NotifyKind::UsageLimit => "pref.notify.usage_limit.enabled",
         }
     }
 
@@ -59,6 +68,7 @@ impl NotifyKind {
             NotifyKind::Request | NotifyKind::NativePrompt => "pref.notify.request.sound",
             NotifyKind::Done => "pref.notify.done.sound",
             NotifyKind::ObservedRequest => "pref.notify.observed_request.sound",
+            NotifyKind::UsageLimit => "pref.notify.usage_limit.sound",
         }
     }
 }
@@ -79,7 +89,13 @@ impl NotifyKind {
 /// agente com hook.
 pub const fn default_enabled(kind: NotifyKind) -> bool {
     match kind {
-        NotifyKind::Request | NotifyKind::NativePrompt | NotifyKind::Done => true,
+        // O limite nasce ligado: é o aviso que já saía antes de ter
+        // interruptor (pela preferência de pedido), e é fato da conta, não
+        // palpite.
+        NotifyKind::Request
+        | NotifyKind::NativePrompt
+        | NotifyKind::Done
+        | NotifyKind::UsageLimit => true,
         NotifyKind::ObservedRequest => false,
     }
 }
@@ -102,6 +118,8 @@ pub const fn default_sound(kind: NotifyKind) -> Option<&'static str> {
             // da tela. O que separa as duas espécies é o interruptor, não o
             // timbre — e quem quiser distinguir de ouvido troca este aqui.
             NotifyKind::ObservedRequest => Some("Ping"),
+            // O som que ele tinha quando saía pela preferência de pedido.
+            NotifyKind::UsageLimit => Some("Ping"),
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -337,10 +355,11 @@ mod tests {
     /// Espécies com interruptor próprio. `NativePrompt` fica de fora de
     /// propósito: divide as chaves de `Request` (ver
     /// `prompt_nativo_segue_a_preferencia_de_pedido`).
-    const ESPECIES: [NotifyKind; 3] = [
+    const ESPECIES: [NotifyKind; 4] = [
         NotifyKind::Request,
         NotifyKind::Done,
         NotifyKind::ObservedRequest,
+        NotifyKind::UsageLimit,
     ];
 
     #[test]
@@ -410,6 +429,41 @@ mod tests {
         assert!(resolve(NotifyKind::NativePrompt, None, None).enabled);
         assert!(!resolve(NotifyKind::NativePrompt, Some("off"), None).enabled);
         assert!(resolve(NotifyKind::NativePrompt, Some("talvez"), None).enabled);
+    }
+
+    /// O interruptor "O limite de uso está perto": nasce ligado, desliga só
+    /// ele, e o pedido desligado não o leva junto.
+    #[test]
+    fn limite_de_uso_tem_interruptor_proprio() {
+        assert_eq!(
+            NotifyKind::UsageLimit.enabled_key(),
+            "pref.notify.usage_limit.enabled"
+        );
+        assert_eq!(
+            NotifyKind::UsageLimit.sound_key(),
+            "pref.notify.usage_limit.sound"
+        );
+        assert!(resolve(NotifyKind::UsageLimit, None, None).enabled);
+        assert!(!resolve(NotifyKind::UsageLimit, Some("off"), None).enabled);
+        assert!(resolve(NotifyKind::UsageLimit, Some("talvez"), None).enabled);
+        assert_eq!(
+            default_sound(NotifyKind::UsageLimit),
+            default_sound(NotifyKind::Request)
+        );
+
+        let gravado = [(NotifyKind::Request.enabled_key(), "off")];
+        let leia = |kind: NotifyKind| {
+            let bruto = gravado
+                .iter()
+                .find(|(chave, _)| *chave == kind.enabled_key())
+                .map(|(_, valor)| *valor);
+            resolve(kind, bruto, None)
+        };
+        assert!(!leia(NotifyKind::Request).enabled);
+        assert!(
+            leia(NotifyKind::UsageLimit).enabled,
+            "desligar o pedido calou o aviso de limite"
+        );
     }
 
     #[cfg(target_os = "macos")]

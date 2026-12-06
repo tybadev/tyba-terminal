@@ -1857,7 +1857,7 @@ fn on_statusline(ctx: &HandlerCtx, event: &HookEvent) -> HookAction {
             &ctx.app,
             &ctx.sessions,
             &ctx.store,
-            notify::NotifyKind::Request,
+            notify::NotifyKind::UsageLimit,
             ctx.session_id,
             &crate::agent::usage::limit_warning_text(&w, now),
         );
