@@ -4,7 +4,9 @@
 //! sentidos. `orbit_send` põe o texto numa fila do core por destino
 //! ([`Mailbox`]); a fila só é entregue quando o destino fecha o turno (`Idle`),
 //! escrita no terminal dele como um bloco marcado "mensagem de <agente>" —
-//! nunca passa pelo dono nem vira ordem dele. Memória: a ligação `memory`
+//! nunca passa pelo dono nem vira ordem dele. O nó Terminal é a exceção: o
+//! shell é do dono, então nada é escrito nele — o `claude` digitado ali puxa
+//! a própria fila (`orbit_inbox`). Memória: a ligação `memory`
 //! ("memória") dá ao agente ler e escrever uma nota; a nota com cadeado
 //! (`locked`) só se lê.
 //!
@@ -167,6 +169,15 @@ impl Mailbox {
             count: messages.len(),
             block: delivery_block(&messages),
         })
+    }
+
+    /// A fila inteira de `to`, que sai dela: a leitura do `orbit_inbox` (o nó
+    /// Terminal puxa; nada é escrito no terminal dele).
+    pub fn take(&mut self, to: &str) -> Vec<Message> {
+        self.queues
+            .get_mut(to)
+            .map(|q| q.drain(..).collect())
+            .unwrap_or_default()
     }
 
     /// O envio de [`Delivery`] deu certo: as `count` primeiras saem da fila
@@ -434,6 +445,21 @@ mod tests {
         // Outro destino tem a própria fila.
         assert_eq!(m.push("c", msg("A", "oi")).unwrap(), 1);
         assert_eq!(m.waiting("b"), MAX_QUEUE);
+    }
+
+    /// `orbit_inbox` (nó Terminal): leva a fila inteira de um destino, na
+    /// ordem, e só a dele.
+    #[test]
+    fn take_drains_only_that_destination_in_order() {
+        let mut m = Mailbox::default();
+        m.push("t", msg("A", "um")).unwrap();
+        m.push("t", msg("B", "dois")).unwrap();
+        m.push("c", msg("A", "outro")).unwrap();
+        let got = m.take("t");
+        assert_eq!(got, vec![msg("A", "um"), msg("B", "dois")]);
+        assert_eq!(m.waiting("t"), 0);
+        assert!(m.take("t").is_empty());
+        assert_eq!(m.waiting("c"), 1);
     }
 
     /// O tempo de turno fechado conta da primeira vez que o agente ficou

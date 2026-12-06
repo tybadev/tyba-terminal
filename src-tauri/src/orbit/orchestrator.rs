@@ -181,6 +181,8 @@ pub enum ToolCall {
     },
     /// Os agentes ligados por `talk`.
     Peers,
+    /// Ler (e esvaziar) a própria fila de conversa: só o nó Terminal.
+    Inbox,
     /// Fechar a própria sessão (como sair do CLI) quando o turno fechar.
     Finish,
     /// Texto (já pela régua de [`super::talk::message_text`]) para a fila de `to`.
@@ -785,6 +787,10 @@ pub fn parse_call(tool: &str, value: &Value) -> Result<ToolCall, String> {
         "orbit_finish" => {
             let _: EmptyArgs = args(tool, value)?;
             Ok(ToolCall::Finish)
+        }
+        "orbit_inbox" => {
+            let _: EmptyArgs = args(tool, value)?;
+            Ok(ToolCall::Inbox)
         }
         "orbit_send" => {
             let a: SendArgs = args(tool, value)?;
@@ -1571,6 +1577,9 @@ mod tests {
         // Sem argumento: não há como apontar a sessão de outro.
         assert_eq!(parse_call("orbit_finish", &json!({})), Ok(ToolCall::Finish));
         assert!(parse_call("orbit_finish", &json!({"node": "b"})).is_err());
+        // Sem argumento: a fila lida é sempre a de quem chama.
+        assert_eq!(parse_call("orbit_inbox", &json!({})), Ok(ToolCall::Inbox));
+        assert!(parse_call("orbit_inbox", &json!({"node": "b"})).is_err());
         assert_eq!(
             parse_call("orbit_restart_node", &json!({"node": "p"})),
             Ok(ToolCall::Restart { node: "p".into() })

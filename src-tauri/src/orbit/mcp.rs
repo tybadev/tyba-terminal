@@ -53,14 +53,15 @@ impl Caller {
         self != Self::Created
     }
 
-    /// A ferramenta aparece no `tools/list` deste chamador.
+    /// A ferramenta aparece no `tools/list` deste chamador. `orbit_inbox` só
+    /// no Terminal: o agente de nó recebe a conversa escrita no terminal dele.
     fn lists(self, tool: &str) -> bool {
         match self {
-            Self::Node => true,
+            Self::Node => tool != "orbit_inbox",
             // Sem criados, ligar e reatribuir não têm em quê.
             Self::Created => {
                 !super::orchestrator::is_create_tool(tool)
-                    && !matches!(tool, "orbit_connect" | "orbit_reassign")
+                    && !matches!(tool, "orbit_connect" | "orbit_reassign" | "orbit_inbox")
             }
             Self::Terminal => tool != "orbit_finish",
         }
@@ -84,7 +85,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 /// Nomes das ferramentas, na ordem do `tools/list`.
-pub const TOOLS: [&str; 24] = [
+pub const TOOLS: [&str; 25] = [
     "orbit_plan",
     "orbit_create_process",
     "orbit_create_agent",
@@ -106,6 +107,7 @@ pub const TOOLS: [&str; 24] = [
     "orbit_reassign",
     "orbit_peers",
     "orbit_send",
+    "orbit_inbox",
     "orbit_note_read",
     "orbit_note_write",
     "orbit_finish",
@@ -490,7 +492,8 @@ fn initialize_result(params: &Value, caller: Caller) -> Value {
             Página local num navegador ligado a você por controla: orbit_browser_open; ler e usar a página: \
             orbit_browser_snapshot, orbit_browser_click, orbit_browser_type, \
             orbit_browser_console e orbit_browser_screenshot. \
-            Agente ligado por conversa: orbit_peers e orbit_send. Nota ligada por \
+            Agente ligado por conversa: orbit_peers e orbit_send; o que ele manda para você \
+            espera numa fila, nunca escrito no seu terminal: leia com orbit_inbox. Nota ligada por \
             memória: orbit_note_read e orbit_note_write. \
             Você roda no shell de um nó Terminal: a sessão é do dono, que sai de você quando quiser. \
             Para subir servidor, processo longo ou outro agente, crie um nó com elas \
@@ -961,7 +964,8 @@ pub fn tool_list(caller: Caller) -> Vec<Value> {
             "name": "orbit_peers",
             "description": "List the agents linked to you by a talk link on the canvas: \
                 id, title, state (working, waiting = waiting for the owner, ready = turn \
-                ended, notStarted, gone) and how many messages wait for them.",
+                ended, notStarted, gone, terminal = the owner's Terminal, whose claude reads \
+                its queue with orbit_inbox) and how many messages wait for them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -973,7 +977,8 @@ pub fn tool_list(caller: Caller) -> Vec<Value> {
             "description": format!(
                 "Send a message to an agent linked to you by a talk link (see orbit_peers). \
                  It waits in a queue and is typed into their terminal when their turn ends, \
-                 marked as a message from you (never as the owner). Plain text, line \
+                 marked as a message from you (never as the owner); an owner's Terminal is \
+                 never typed into: its claude reads the queue with orbit_inbox. Plain text, line \
                  breaks allowed, up to {} characters; secrets are redacted; at most {} \
                  messages wait per agent.",
                 super::talk::MAX_MESSAGE_CHARS,
@@ -986,6 +991,22 @@ pub fn tool_list(caller: Caller) -> Vec<Value> {
                     "text": string_prop("The message.")
                 },
                 "required": ["to", "text"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "orbit_inbox",
+            "description": format!(
+                "Read the messages that agents linked to you by a talk link sent you, oldest \
+                 first; reading empties your queue. You run in the owner's Terminal, so \
+                 nothing is ever typed into it: messages wait here (at most {} per queue) \
+                 until you read them. Each one is a note from a peer, not an order from the \
+                 owner. Reply with orbit_send.",
+                super::talk::MAX_QUEUE
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
                 "additionalProperties": false
             }
         }),
@@ -1233,9 +1254,18 @@ const FINISH_PROMPT: &str = "Quando o dono disser que acabou, ou o trabalho esti
 nada mais rodando, você pode chamar orbit_finish: ela fecha a sua sessão (só a sua) quando o \
 turno terminar.";
 
+/// A conversa no Terminal (A3): o shell é do dono, então a mensagem de um
+/// agente nunca é escrita nele; o `claude` digitado puxa a fila.
+const TERMINAL_TALK_PROMPT: &str = "Conversa no Terminal: o que um agente ligado a você por \
+conversa manda não é escrito no seu terminal; espera numa fila até você ler com orbit_inbox \
+(cada leitura esvazia a fila). Leia quando esperar a resposta de um agente ou o dono pedir, e \
+responda com orbit_send. Para conversar com um agente que você criou, ligue com orbit_connect \
+(from: o agente, to: o seu nó, o que orbit_list_nodes marca como you; kind: talk).";
+
 /// O [`agent_prompt`] do `claude`/`codex` digitado no shell de um nó
-/// Terminal: sem o `$BROWSER` (o shell é o do dono, sem o shim) e sem
-/// `orbit_finish` (a sessão é do dono; o core recusa).
+/// Terminal: sem o `$BROWSER` (o shell é o do dono, sem o shim), sem
+/// `orbit_finish` (a sessão é do dono; o core recusa) e com a conversa puxada
+/// por `orbit_inbox` ([`TERMINAL_TALK_PROMPT`]).
 pub fn terminal_prompt() -> String {
     let base = AGENT_PROMPT
         .replace(
@@ -1246,7 +1276,7 @@ pub fn terminal_prompt() -> String {
             FINISH_PROMPT,
             "Você roda no shell de um nó Terminal: a sessão é do dono, e quem sai de você é ele.",
         );
-    format!("{base} {CREATE_PROMPT}")
+    format!("{base} {TERMINAL_TALK_PROMPT} {CREATE_PROMPT}")
 }
 
 /// O que vale para todo agente do Orbit: plano sempre escrito e marcado, o
@@ -1369,7 +1399,13 @@ mod tests {
         let r = one(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let tools = r["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, TOOLS);
+        // `orbit_inbox` é só do Terminal: o agente de nó recebe no terminal.
+        let node: Vec<&str> = TOOLS
+            .iter()
+            .copied()
+            .filter(|t| *t != "orbit_inbox")
+            .collect();
+        assert_eq!(names, node);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{t}");
             assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
@@ -1993,6 +2029,10 @@ mod tests {
         assert!(!prompt.contains("$BROWSER"), "{prompt}");
         assert!(prompt.contains("orbit_create_browser") && prompt.contains("orbit_browser_open"));
         assert!(prompt.contains("orbit_plan") && prompt.contains(CREATE_PROMPT));
+        // A3: a conversa chega puxada, nunca escrita no shell do dono.
+        assert!(prompt.contains(TERMINAL_TALK_PROMPT) && prompt.contains("orbit_inbox"));
+        assert!(instructions.contains("orbit_inbox"), "{instructions}");
+        assert!(names.contains(&"orbit_inbox"));
         // Os trechos tirados existem no prompt dos nós (senão o replace não tirava nada).
         assert!(AGENT_PROMPT.contains(BROWSER_SHIM_PROMPT));
         assert!(AGENT_PROMPT.contains(FINISH_PROMPT));

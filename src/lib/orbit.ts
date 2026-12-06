@@ -435,8 +435,11 @@ export function accepts(kind: NodeKind, integrations: IntegrationsById): EdgeKin
     case "note":
       return ["plan", "memory"];
     case "service":
-    case "terminal":
       return [];
+    case "terminal":
+      // Só a conversa de um agente da sessão ao vivo (A3): o `claude`
+      // digitado nele puxa a fila. Contexto não: a nota chega pela memória.
+      return ["talk"];
     case "browser":
       return ["url", "control"];
     case "integration": {
@@ -836,6 +839,8 @@ export interface NodeRun {
   sent?: SentMessage | null;
   /** Nota: a última escrita de um agente ligado por `memory`, com o texto novo. */
   written?: NoteWritten | null;
+  /** Quem escreveu: a última nota fora do run em que ele escreveu (a do Terminal) e quando. */
+  wroteNote?: { note: string; at: number } | null;
   /** Agente: a última entrega da fila falhou ("não entregue: <motivo>"); as mensagens seguem na fila. */
   undelivered?: string | null;
   /** Quantas vezes o nó foi reiniciado ou rodado de novo neste run. */

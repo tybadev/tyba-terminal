@@ -84,7 +84,8 @@ export function browserControllers(
 
 /**
  * A nota mais recente que este agente escreveu no run ("✎ escreveu em X"):
- * nota ligada a ele por memória cuja última escrita é dele.
+ * nota ligada a ele por memória cuja última escrita é dele, ou a que o core
+ * marcou no próprio nó (`wroteNote`: a nota fora do run, a do Terminal).
  */
 export function lastNoteWritten(
   agentId: string,
@@ -100,6 +101,8 @@ export function lastNoteWritten(
     const w = run.nodes[e.to]?.written;
     if (w && w.by === me && (!best || w.at > best.at)) best = { id: e.to, at: w.at };
   }
+  const own = run.nodes[agentId]?.wroteNote;
+  if (own && (!best || own.at > best.at)) best = { id: own.note, at: own.at };
   return best && titleOf(nodes, best.id);
 }
 
@@ -130,4 +133,31 @@ export const roomAgents = (edges: readonly Linked[]): number =>
 export function lineAuthor(line: string): { text: string; author: string } | null {
   const m = /^(.*\S) (\([^()\n]+, \d{2}:\d{2}\))$/.exec(line);
   return m ? { text: m[1], author: m[2] } : null;
+}
+
+/**
+ * O rodapé da fila do nó Terminal (quadro TerminalConversa T1/T2): quantas
+ * esperam e de quem. Nada é escrito no shell: com o agente digitado rodando,
+ * ele lê com `orbit_inbox`; sem ele, o dono digita `claude`. `run` é a sessão
+ * ao vivo do Terminal — quem manda nasceu nela, e o título vem do `created`.
+ * A fila que o boot perdeu (`undelivered`) vem no lugar dela, como no nó
+ * Agente (`lost`: a linha vermelha), até o `orbit_inbox` ler. Fila vazia, nada.
+ */
+export function terminalInboxLine(
+  run: Pick<Run, "nodes" | "created"> | null,
+  nodeId: string,
+  nodes: readonly Titled[],
+  hostedAgent: string | null,
+): (Label & { lost?: boolean }) | null {
+  const nodeRun = run?.nodes[nodeId];
+  if (nodeRun?.undelivered) {
+    return { key: "orbitUndelivered", params: { reason: undeliveredReason(nodeRun.undelivered) }, lost: true };
+  }
+  const count = nodeRun?.inbox ?? 0;
+  if (!run || count === 0) return null;
+  const all = [...nodes, ...(run.created ?? []).map((c) => c.node)];
+  const names = inboxSenders(nodeRun, all).join(", ");
+  return hostedAgent
+    ? { key: "orbitTerminalInboxRead", params: { count, names, agent: hostedAgent } }
+    : { key: "orbitTerminalInboxType", params: { count, names } };
 }

@@ -21,6 +21,7 @@ import {
   noteMemoryLabel,
   roomAgents,
   talkQueued,
+  terminalInboxLine,
   undeliveredReason,
   writeOnBlur,
 } from "./orbitTalk";
@@ -196,6 +197,22 @@ describe("conversa e memória nos cards e na barra", () => {
     expect(lastNoteWritten("dev", nodes, [], run)).toBeNull();
   });
 
+  test("Terminal: a nota fora do run leva a marca no nó de quem escreveu", () => {
+    // Quadro TerminalConversa T3: a nota ligada ao Terminal não está na
+    // sessão ao vivo; o core grava `wroteNote` no próprio Terminal.
+    const run = { nodes: { dev: nr({ wroteNote: { note: "dec", at: 30 } }) } };
+    expect(lastNoteWritten("dev", nodes, edges, run)).toBe("decisoes.md");
+    // A mais recente vence quando há as duas marcas.
+    const both = {
+      nodes: {
+        dev: nr({ wroteNote: { note: "dec", at: 5 } }),
+        out: nr({ written: { by: "Claude · dev", at: 20, markdown: "" } }),
+      },
+    };
+    expect(lastNoteWritten("dev", nodes, edges, both)).toBe("outra.md");
+    expect(lastNoteWritten("rev", nodes, edges, run)).toBeNull();
+  });
+
   test("destino: quem tem mensagem na fila, pelo título", () => {
     expect(inboxSenders(nr({ inboxFrom: { dev: 1, rev: 0 } }), nodes)).toEqual(["Claude · dev"]);
     expect(inboxSenders(nr({}), nodes)).toEqual([]);
@@ -231,5 +248,58 @@ describe("lineAuthor", () => {
     expect(lineAuthor("x (dev, 1422)")).toBeNull();
     expect(lineAuthor("x (dev, 14:22) depois")).toBeNull();
     expect(lineAuthor("")).toBeNull();
+  });
+});
+
+// Quadro TerminalConversa (T1/T2): a fila do nó Terminal, que o claude
+// digitado nele puxa com orbit_inbox.
+describe("fila do nó Terminal", () => {
+  const nr = (extra: Partial<NodeRun>): NodeRun => ({
+    status: "running",
+    sessionId: "shell-1",
+    startedAt: 1,
+    finishedAt: null,
+    exitCode: null,
+    outputs: {},
+    reason: null,
+    ...extra,
+  });
+  // O revisor nasceu na sessão ao vivo: o título vem do `created` do run.
+  const live = (t: Partial<NodeRun>): Pick<Run, "nodes" | "created"> => ({
+    nodes: { t: nr(t) },
+    created: [
+      { node: agent("orq-1"), createdBy: "t", createdAt: 1, edges: [], kept: false, discarded: false },
+    ].map((c) => ({ ...c, node: { ...c.node, title: "revisor" } })),
+  });
+
+  test("com o claude rodando: N de quem · o claude lê com orbit_inbox", () => {
+    const run = live({ inbox: 2, inboxFrom: { "orq-1": 2 } });
+    expect(terminalInboxLine(run, "t", [], "claude")).toEqual({
+      key: "orbitTerminalInboxRead",
+      params: { count: 2, names: "revisor", agent: "claude" },
+    });
+  });
+
+  test("sem claude no shell: digite claude para ler", () => {
+    const run = live({ inbox: 1, inboxFrom: { "orq-1": 1 } });
+    expect(terminalInboxLine(run, "t", [], null)).toEqual({
+      key: "orbitTerminalInboxType",
+      params: { count: 1, names: "revisor" },
+    });
+  });
+
+  test("a fila que o boot perdeu: a linha do não entregue, no lugar da fila", () => {
+    const lost = "o TYBA fechou com mensagens na fila: elas não chegaram";
+    const run = live({ inbox: 0, inboxFrom: {}, undelivered: `não entregue: ${lost}` });
+    expect(terminalInboxLine(run, "t", [], "claude")).toEqual({
+      key: "orbitUndelivered",
+      params: { reason: lost },
+      lost: true,
+    });
+  });
+
+  test("fila vazia (leu) ou sem sessão: nada", () => {
+    expect(terminalInboxLine(live({ inbox: 0, inboxFrom: {} }), "t", [], "claude")).toBeNull();
+    expect(terminalInboxLine(null, "t", [], "claude")).toBeNull();
   });
 });

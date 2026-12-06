@@ -5857,6 +5857,7 @@ mod tests {
             inbox: 0,
             sent: None,
             written: None,
+            wrote_note: None,
             undelivered: None,
             inbox_from: Default::default(),
             attempt: 0,
