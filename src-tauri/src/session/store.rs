@@ -5868,6 +5868,7 @@ mod tests {
             waiting_you: None,
             resume: None,
             released: false,
+            stale_vars: Vec::new(),
         };
         let path = dir.path().join("tyba.db");
         let graph = Graph {
@@ -5915,7 +5916,7 @@ mod tests {
             plans: Vec::new(),
             number: 0,
             terminals: Vec::new(),
-            stale_vars: Vec::new(),
+            legacy_stale_vars: Vec::new(),
             waiting_you: Vec::new(),
             resumed: false,
         };
@@ -8381,7 +8382,7 @@ mod tests {
             plans: Vec::new(),
             number: 0,
             terminals: Vec::new(),
-            stale_vars: Vec::new(),
+            legacy_stale_vars: Vec::new(),
             waiting_you: Vec::new(),
             resumed: false,
         };
@@ -8434,7 +8435,7 @@ mod tests {
             plans: Vec::new(),
             number: 0,
             terminals: Vec::new(),
-            stale_vars: Vec::new(),
+            legacy_stale_vars: Vec::new(),
             waiting_you: Vec::new(),
             resumed: false,
         };
@@ -8467,7 +8468,7 @@ mod tests {
             plans: Vec::new(),
             number: 0,
             terminals: Vec::new(),
-            stale_vars: Vec::new(),
+            legacy_stale_vars: Vec::new(),
             waiting_you: Vec::new(),
             resumed: false,
         };

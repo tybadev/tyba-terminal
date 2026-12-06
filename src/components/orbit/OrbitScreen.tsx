@@ -1488,7 +1488,7 @@ function OrbitInner({
                   </span>
                 )}
                 {sep}
-                {/* Com Terminal aberto o ▶ fica clicável: o core recusa e diz por quê. */}
+                {/* Quadro TerminaisAoVivo V2: com Terminal aberto o ▶ roda os nós salvos na mesma sessão ao vivo. */}
                 <StripTip label={t("orbitRun")} on={strip >= 4}>
                   <button
                     type="button"

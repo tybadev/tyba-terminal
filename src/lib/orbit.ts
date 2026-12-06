@@ -857,6 +857,13 @@ export interface NodeRun {
    * ferramentas do Orbit. `null` sem agente ou sem as ferramentas.
    */
   hostedAgent?: HostedRunner | null;
+  /**
+   * Terminal aberto: as variáveis do grafo (só nomes) que mudaram depois que
+   * o shell DELE abriu — ele segue com os valores de antes (quadro
+   * TerminaisAoVivo V3). O core compara (a secreta pela impressão), tira da
+   * lista o que voltou e zera ao reabrir.
+   */
+  staleVars?: string[];
   /** O log da sessão do nó neste run (o ⋯ do card), do mais velho ao mais novo. */
   events?: NodeEvent[];
   /**
@@ -961,12 +968,6 @@ export interface Run {
    * depois entra nela). Vazio/ausente no run do ▶.
    */
   terminals?: string[];
-  /**
-   * Sessão ao vivo do Terminal: as variáveis do grafo (só nomes) que mudaram
-   * depois que o shell abriu — ele segue com os valores de antes. O core
-   * compara (a secreta pela impressão) e tira da lista o que voltou.
-   */
-  staleVars?: string[];
   /** A fila de atenção do core: ids dos nós que esperam o dono, o mais antigo primeiro. */
   waitingYou?: string[];
 }
@@ -1317,24 +1318,26 @@ export const terminalRun = <R extends Pick<Run, "terminals" | "status" | "nodes"
 /**
  * Quadro GavetasOrbit O2: os Terminais ao vivo que abriram com valores que
  * mudaram depois (um chip por nó) e as variáveis mudadas (o ↻ na linha). A
- * lista vem pronta do core (`Run.staleVars`); aqui só junta os runs.
+ * lista de cada Terminal vem pronta do core (`NodeRun.staleVars`, quadro
+ * TerminaisAoVivo V3); aqui só junta.
  */
 export function staleTerminals(runs: readonly Run[]): { nodes: string[]; vars: string[] } {
   const nodes: string[] = [];
   const vars = new Set<string>();
   for (const r of runs) {
-    if (!r.staleVars?.length) continue;
-    const live = (r.terminals ?? []).filter((t) => terminalLive(r, t));
-    if (!live.length) continue;
-    nodes.push(...live);
-    for (const v of r.staleVars) vars.add(v);
+    for (const t of r.terminals ?? []) {
+      const list = terminalLive(r, t) ? r.nodes[t]?.staleVars : undefined;
+      if (!list?.length) continue;
+      nodes.push(t);
+      for (const v of list) vars.add(v);
+    }
   }
   return { nodes, vars: [...vars] };
 }
 
 /** As variáveis que mudaram desde que o Terminal `nodeId` abriu (o chip "↻ variáveis"). */
 export const terminalStaleVars = (runs: readonly Run[], nodeId: string): string[] =>
-  terminalRun(runs, nodeId)?.staleVars ?? [];
+  terminalRun(runs, nodeId)?.nodes[nodeId]?.staleVars ?? [];
 
 /** As gavetas do Orbit (Variáveis, Integrações, Papéis): uma por vez. */
 export type OrbitDrawer =
@@ -1371,14 +1374,28 @@ export function shownSession(
   return held ? nodeSession(kind, held, nodeId, true) : null;
 }
 
-/** Os nós da sessão ao vivo na faixa de baixo: o Terminal e, depois, os que ela criou. */
+/**
+ * Os nós da sessão ao vivo na barra de baixo (quadro TerminaisAoVivo): cada
+ * Terminal aberto, na ordem em que abriu, seguido dos nós que ele criou;
+ * depois os que o ▶ rodou na sessão (e os criados por eles), na ordem do
+ * grafo. O Terminal fechado sai, e com ele o que ele criou.
+ */
 export function liveRunNodes(
   graph: Pick<Graph, "nodes">,
-  run: Pick<Run, "terminals" | "nodes">,
+  run: Pick<Run, "terminals" | "nodes" | "created">,
 ): string[] {
   const ids = graph.nodes.map((n) => n.id).filter((id) => id in run.nodes);
-  const terminal = (id: string) => Boolean(run.terminals?.includes(id));
-  return [...ids.filter(terminal), ...ids.filter((id) => !terminal(id))];
+  const open = (run.terminals ?? []).filter((t) => t in run.nodes);
+  const terminal = (id: string) => graph.nodes.some((n) => n.id === id && n.kind.type === "terminal");
+  const creator = new Map((run.created ?? []).map((c) => [c.node.id, c.createdBy]));
+  const fromTerminal = (id: string) => {
+    const by = creator.get(id);
+    return by !== undefined && terminal(by);
+  };
+  return [
+    ...open.flatMap((t) => [t, ...ids.filter((id) => creator.get(id) === t)]),
+    ...ids.filter((id) => !terminal(id) && !fromTerminal(id)),
+  ];
 }
 
 /** "Terminal · api": o nome do nó Terminal novo, pela pasta onde ele roda. */
