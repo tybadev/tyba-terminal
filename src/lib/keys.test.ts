@@ -17,6 +17,8 @@ import {
   isPaneResizeChord,
   isTabDigitChord,
   keydownGoesToPty,
+  optionBaseKey,
+  swapHintLabel,
   parseBindings,
   bindingOverrides,
   PTY_NEWLINE,
@@ -379,5 +381,59 @@ describe("nos-2: com o Orbit aberto, o teclado é dele", () => {
 
   it("alternar Terminal / Orbit vale dentro do Orbit, senão não se volta", () => {
     expect(allowedUnderOrbit("toggleOrbit")).toBe(true);
+  });
+});
+
+describe("atalhos de panes (quadro PanesZoomTroca, Z5)", () => {
+  it("maximizar, trocar e voltar são da categoria Panes nas duas tabelas", () => {
+    expect(MAC_BINDINGS.paneZoom).toBe("meta+shift+enter");
+    expect(PC_BINDINGS.paneZoom).toBe("ctrl+shift+enter");
+    expect(MAC_BINDINGS.paneSwapLeft).toBe("meta+alt+shift+arrowleft");
+    expect(MAC_BINDINGS.paneBack).toBe("meta+alt+[");
+  });
+
+  it("trocar no PC não pisa no redimensionar (Ctrl+Alt+Shift+setas)", () => {
+    for (const action of KEY_ACTIONS) {
+      expect(PC_BINDINGS[action].startsWith("ctrl+alt+shift+arrow")).toBe(false);
+      expect(MAC_BINDINGS[action].startsWith("meta+ctrl+arrow")).toBe(false);
+    }
+  });
+
+  it("⌘⇧↩ chega como combo do app", () => {
+    const combo = comboOf(chord({ key: "Enter", metaKey: true, shiftKey: true }));
+    expect(combo).toBe("meta+shift+enter");
+  });
+
+  it("trocar com a seta não vai para o PTY", () => {
+    const e = chord({ key: "ArrowLeft", altKey: true, shiftKey: true });
+    expect(keydownGoesToPty(e, PC_BINDINGS, false)).toBe(false);
+  });
+});
+
+describe("optionBaseKey", () => {
+  it("devolve a tecla de baixo quando Option trocou o caractere", () => {
+    expect(optionBaseKey("“", "BracketLeft")).toBe("[");
+    expect(optionBaseKey("‘", "BracketRight")).toBe("]");
+    expect(optionBaseKey("å", "KeyA")).toBe("a");
+    expect(optionBaseKey("¡", "Digit1")).toBe("1");
+  });
+
+  it("deixa em paz o que já é ASCII ou tecla com nome", () => {
+    expect(optionBaseKey("[", "BracketLeft")).toBe("[");
+    expect(optionBaseKey("ArrowLeft", "ArrowLeft")).toBe("ArrowLeft");
+    expect(optionBaseKey("ç", "Semicolon")).toBe("ç");
+    expect(optionBaseKey("“", undefined)).toBe("“");
+  });
+});
+
+describe("swapHintLabel", () => {
+  it("junta as quatro trocas em modificadores + setas", () => {
+    const label = swapHintLabel(MAC_BINDINGS);
+    expect(label).toBe(IS_MAC ? "⌘⌥⇧ ←→↑↓" : "Super+Alt+Shift ←→↑↓");
+  });
+
+  it("com acordes diferentes, mostra cada um", () => {
+    const custom = { ...MAC_BINDINGS, paneSwapLeft: "meta+j" };
+    expect(swapHintLabel(custom).split(" ")).toHaveLength(4);
   });
 });

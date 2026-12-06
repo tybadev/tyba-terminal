@@ -63,6 +63,7 @@ const ACCELERATOR_ALLOWED: &[&str] = &[
     "splitRight",
     "splitDown",
     "nextPane",
+    "paneZoom",
 ];
 
 pub fn sanitize_accelerator(id: &str, accelerator: Option<&str>) -> Option<String> {

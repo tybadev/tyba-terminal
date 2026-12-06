@@ -1983,6 +1983,9 @@ export interface Tab {
   view: string | null;
   active_pane: PaneId | null;
   root: PaneNode | null;
+  /** O pane maximizado na aba (quadro PanesZoomTroca Z2); as regras de
+   * quando o zoom cai são do core. */
+  zoomed?: PaneId | null;
   created_at: string;
 }
 
@@ -2438,6 +2441,31 @@ export const closePane = (paneId: PaneId) =>
 
 export const focusPane = (paneId: PaneId) =>
   invoke<void>("focus_pane", { paneId });
+
+export type PaneDirection = "left" | "right" | "up" | "down";
+
+/** Maximiza o pane (ou desfaz); devolve se ficou com zoom. */
+export const togglePaneZoom = (paneId: PaneId) =>
+  invoke<boolean>("toggle_pane_zoom", { paneId });
+
+export const swapPanes = (a: PaneId, b: PaneId) =>
+  invoke<void>("swap_panes", { a, b });
+
+/** Troca com o vizinho daquele lado (sem lado: o primeiro que houver). */
+export const swapPaneWithNeighbor = (paneId: PaneId, direction: PaneDirection | null) =>
+  invoke<PaneId | null>("swap_pane_with_neighbor", { paneId, direction });
+
+export const movePane = (paneId: PaneId, anchorId: PaneId, side: PaneDirection) =>
+  invoke<void>("move_pane", { paneId, anchorId, side, share: null });
+
+/** Leva o pane para outra aba, ou para uma aba nova (`null`). */
+export const movePaneToTab = (paneId: PaneId, tabId: TabId | null) =>
+  invoke<void>("move_pane_to_tab", { paneId, tabId });
+
+export const focusDirection = (direction: PaneDirection) =>
+  invoke<PaneId | null>("focus_direction", { direction });
+
+export const focusBack = () => invoke<PaneId | null>("focus_back");
 
 export const setSplitRatio = (paneId: PaneId, ratio: number, commit = true) =>
   invoke<void>("set_split_ratio", { paneId, ratio, commit });

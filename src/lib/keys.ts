@@ -30,6 +30,12 @@ export type KeyAction =
   | "paneRight"
   | "paneUp"
   | "paneDown"
+  | "paneZoom"
+  | "paneSwapLeft"
+  | "paneSwapRight"
+  | "paneSwapUp"
+  | "paneSwapDown"
+  | "paneBack"
   | "copy"
   | "paste"
   | "search"
@@ -67,6 +73,12 @@ export const KEY_ACTIONS: KeyAction[] = [
   "paneRight",
   "paneUp",
   "paneDown",
+  "paneZoom",
+  "paneSwapLeft",
+  "paneSwapRight",
+  "paneSwapUp",
+  "paneSwapDown",
+  "paneBack",
   "copy",
   "paste",
   "search",
@@ -122,6 +134,12 @@ export const KEY_ACTION_CATEGORY: Record<KeyAction, KeyCategory> = {
   paneRight: "navigation",
   paneUp: "navigation",
   paneDown: "navigation",
+  paneZoom: "panes",
+  paneSwapLeft: "panes",
+  paneSwapRight: "panes",
+  paneSwapUp: "panes",
+  paneSwapDown: "panes",
+  paneBack: "panes",
   copy: "terminal",
   paste: "terminal",
   search: "terminal",
@@ -160,6 +178,12 @@ export const ACTION_LABEL_KEYS: Record<KeyAction, string> = {
   paneRight: "paneRight",
   paneUp: "paneUp",
   paneDown: "paneDown",
+  paneZoom: "paneZoom",
+  paneSwapLeft: "paneSwapLeft",
+  paneSwapRight: "paneSwapRight",
+  paneSwapUp: "paneSwapUp",
+  paneSwapDown: "paneSwapDown",
+  paneBack: "paneBack",
   copy: "copySelection",
   paste: "pasteClipboard",
   search: "searchTerminal",
@@ -230,6 +254,12 @@ export const MAC_BINDINGS: Bindings = {
   paneRight: "meta+alt+arrowright",
   paneUp: "meta+alt+arrowup",
   paneDown: "meta+alt+arrowdown",
+  paneZoom: "meta+shift+enter",
+  paneSwapLeft: "meta+alt+shift+arrowleft",
+  paneSwapRight: "meta+alt+shift+arrowright",
+  paneSwapUp: "meta+alt+shift+arrowup",
+  paneSwapDown: "meta+alt+shift+arrowdown",
+  paneBack: "meta+alt+[",
   copy: "meta+c",
   paste: "meta+v",
   search: "meta+f",
@@ -268,6 +298,13 @@ export const PC_BINDINGS: Bindings = {
   paneRight: "ctrl+alt+arrowright",
   paneUp: "ctrl+alt+arrowup",
   paneDown: "ctrl+alt+arrowdown",
+  paneZoom: "ctrl+shift+enter",
+  // Ctrl+Alt+Shift+setas já é o redimensionar do PC (`isPaneResizeChord`).
+  paneSwapLeft: "alt+shift+arrowleft",
+  paneSwapRight: "alt+shift+arrowright",
+  paneSwapUp: "alt+shift+arrowup",
+  paneSwapDown: "alt+shift+arrowdown",
+  paneBack: "ctrl+alt+[",
   copy: "ctrl+shift+c",
   paste: "ctrl+shift+v",
   search: "ctrl+shift+f",
@@ -332,8 +369,26 @@ export const BINDINGS_PREF_KEY = "pref.keybindings";
 
 export const captureState = { active: false };
 
+/**
+ * No mac, Option troca a tecla pelo caractere dela (⌥[ vira "“"), e o combo
+ * ⌘⌥[ nunca casaria. Caractere fora do ASCII com Option: a tecla do
+ * `code` (posição do teclado americano). Só no mac — no PC Ctrl+Alt é o
+ * AltGr, e "€" (AltGr+E) viraria um atalho.
+ */
+export function optionBaseKey(key: string, code: string | undefined): string {
+  if (key.length !== 1 || key.charCodeAt(0) < 128 || !code) return key;
+  if (code === "BracketLeft") return "[";
+  if (code === "BracketRight") return "]";
+  const letter = /^Key([A-Z])$/.exec(code);
+  if (letter) return letter[1].toLowerCase();
+  const digit = /^Digit(\d)$/.exec(code);
+  return digit ? digit[1] : key;
+}
+
 export function comboOf(e: KeyboardEvent): string | null {
-  const key = e.key.toLowerCase();
+  const key = (
+    IS_MAC && e.altKey ? optionBaseKey(e.key, e.code) : e.key
+  ).toLowerCase();
   if (["meta", "control", "alt", "shift"].includes(key)) return null;
   const parts: string[] = [];
   if (e.metaKey) parts.push("meta");
@@ -389,6 +444,28 @@ export function comboKeys(combo: string): string[] {
   return combo
     .split("+")
     .map((part) => SYMBOLS[part] ?? part.toUpperCase());
+}
+
+/**
+ * O atalho do "Trocar com o vizinho" no menu do pane (quadro Z1: ⌘⌥⇧
+ * ←→↑↓): os modificadores comuns às quatro trocas e as setas. Se o dono
+ * separou as quatro em acordes diferentes, cada uma com o seu.
+ */
+export function swapHintLabel(bindings: Bindings): string {
+  const combos = [
+    bindings.paneSwapLeft,
+    bindings.paneSwapRight,
+    bindings.paneSwapUp,
+    bindings.paneSwapDown,
+  ];
+  const prefixes = combos.map((c) => c.split("+").slice(0, -1).join("+"));
+  const keys = combos.map((c) => c.split("+").pop() ?? "");
+  const arrows = ["arrowleft", "arrowright", "arrowup", "arrowdown"];
+  if (prefixes.every((p) => p === prefixes[0]) && keys.every((k, i) => k === arrows[i])) {
+    const mods = comboKeys(`${prefixes[0]}+x`).slice(0, -1).join(COMBO_SEPARATOR);
+    return `${mods} ←→↑↓`;
+  }
+  return combos.map(formatCombo).join(" ");
 }
 
 /**

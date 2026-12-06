@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    drop_stale_diff_views, Inner, LayoutError, LayoutManager, PaneId, PaneNode, SplitKind,
-    Workspace, MAX_RATIO, MIN_RATIO,
+    drop_stale_diff_views, tab_index, Inner, LayoutError, LayoutManager, PaneId, PaneNode,
+    SplitKind, Tab, TabId, Workspace, MAX_RATIO, MIN_RATIO,
 };
 
 /// Quantos focos antigos o "voltar" lembra.
@@ -530,6 +530,108 @@ impl LayoutManager {
         if was_focused {
             let _ = focus_locked(&mut inner, pane);
         }
+        drop_stale_diff_views(&mut inner);
+        drop(inner);
+        self.persist()
+    }
+
+    /// Troca o pane com o vizinho daquele lado na aba; o foco vai junto (ver
+    /// [`Self::swap_panes`]). Sem lado (o item do menu), o primeiro vizinho
+    /// em direita, baixo, esquerda, cima. `None` sem vizinho (nada muda).
+    pub fn swap_with_neighbor(
+        &self,
+        pane: PaneId,
+        dir: Option<Direction>,
+    ) -> Result<Option<PaneId>, LayoutError> {
+        let other = {
+            let inner = self.inner.read();
+            let (wi, ti) = locate(&inner, pane).ok_or(LayoutError::PaneNotFound(pane))?;
+            let mut rects = Vec::new();
+            if let Some(root) = &inner.workspaces[wi].tabs[ti].root {
+                root.rects(
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 1.0,
+                        h: 1.0,
+                    },
+                    &mut rects,
+                );
+            }
+            let order = [
+                Direction::Right,
+                Direction::Down,
+                Direction::Left,
+                Direction::Up,
+            ];
+            let dirs: &[Direction] = match &dir {
+                Some(d) => std::slice::from_ref(d),
+                None => &order,
+            };
+            dirs.iter().find_map(|d| neighbor(&rects, pane, *d))
+        };
+        let Some(other) = other else {
+            return Ok(None);
+        };
+        self.swap_panes(pane, other)?;
+        Ok(Some(other))
+    }
+
+    /// Leva o pane para outra aba: à direita do pane ativo dela, ou, sem
+    /// aba, para uma aba nova só dele no mesmo workspace. As recusas são as
+    /// do [`Self::move_pane`]; pane sozinho na aba não tem o que levar para
+    /// uma aba nova (`NotASplit`), e aba de conteúdo não recebe pane.
+    pub fn move_pane_to_tab(&self, pane: PaneId, tab: Option<TabId>) -> Result<(), LayoutError> {
+        if let Some(tab) = tab {
+            let anchor = {
+                let inner = self.inner.read();
+                let (wi, ti) = tab_index(&inner.workspaces, tab)?;
+                let target = &inner.workspaces[wi].tabs[ti];
+                let root = target.root.as_ref().ok_or(LayoutError::NotATerminalTab)?;
+                target
+                    .active_pane
+                    .filter(|p| root.is_leaf(*p))
+                    .unwrap_or_else(|| root.first_leaf())
+            };
+            return self.move_pane(pane, anchor, Direction::Right, None);
+        }
+        let mut inner = self.inner.write();
+        let (wi, ti) = locate(&inner, pane).ok_or(LayoutError::PaneNotFound(pane))?;
+        let tab = inner.workspaces[wi].tabs[ti].clone();
+        let root = tab.root.clone().ok_or(LayoutError::PaneNotFound(pane))?;
+        let node = root
+            .leaf_node(pane)
+            .cloned()
+            .ok_or(LayoutError::PaneNotFound(pane))?;
+        let hint = root.close_hint(pane);
+        let Some(mut rest) = root.remove_leaf(pane) else {
+            return Err(LayoutError::NotASplit(pane));
+        };
+        if let Some((kind, neighbor)) = hint {
+            rest.equalize_toward(neighbor, kind);
+        }
+        let active_pane = match tab.active_pane {
+            Some(current) if rest.contains(current) => Some(current),
+            _ => Some(rest.first_leaf()),
+        };
+        let slot = &mut inner.workspaces[wi].tabs[ti];
+        slot.root = Some(rest);
+        slot.active_pane = active_pane;
+        let fresh = Tab {
+            id: Uuid::new_v4(),
+            title: None,
+            view: None,
+            active_pane: Some(pane),
+            root: Some(node),
+            zoomed: None,
+            created_at: chrono::Utc::now(),
+        };
+        let fresh_id = fresh.id;
+        let ws = &mut inner.workspaces[wi];
+        ws.tabs.push(fresh);
+        ws.set_active_tab(fresh_id);
+        let ws_id = ws.id;
+        inner.active = Some(ws_id);
         drop_stale_diff_views(&mut inner);
         drop(inner);
         self.persist()

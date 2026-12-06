@@ -91,3 +91,81 @@ export function findAncestorSplit(
   contains(root);
   return found;
 }
+
+/**
+ * A aba com um pane maximizado (quadro PanesZoomTroca Z2): só ele, na aba
+ * inteira, sem divisórias. Os outros seguem montados (sem retângulo, ficam
+ * escondidos). Zoom num pane que não está na aba não muda nada: quem decide
+ * quando o zoom cai é o core.
+ */
+export function zoomedLayout(
+  layout: PaneLayout,
+  zoomed: PaneId | null | undefined,
+): PaneLayout {
+  if (!zoomed) return layout;
+  const full = { x: 0, y: 0, w: 100, h: 100 };
+  const pane = layout.panes.find((p) => p.pane === zoomed);
+  const viewer = layout.agentViewers.find((p) => p.pane === zoomed);
+  if (!pane && !viewer) return layout;
+  return {
+    panes: pane ? [{ ...pane, ...full }] : [],
+    dividers: [],
+    agentViewers: viewer ? [{ ...viewer, ...full }] : [],
+  };
+}
+
+/** Quantos panes a aba tem (terminais e visores de agente). */
+export function paneCount(layout: PaneLayout): number {
+  return layout.panes.length + layout.agentViewers.length;
+}
+
+/** A cápsula "⤢ 1 de N" da aba maximizada; `null` sem zoom. */
+export function zoomCapsule(
+  root: PaneNode | null,
+  zoomed: PaneId | null | undefined,
+): { shown: number; total: number } | null {
+  if (!root || !zoomed) return null;
+  const total = paneCount(computeRects(root));
+  return total > 1 ? { shown: 1, total } : null;
+}
+
+export type DropSide = "left" | "right" | "up" | "down";
+
+/** Onde soltar o pane arrastado: no centro troca, na borda move. */
+export type PaneDrop =
+  | { pane: PaneId; kind: "swap" }
+  | { pane: PaneId; kind: "move"; side: DropSide };
+
+/** O miolo que troca: o retângulo sem 22% de cada lado (quadro Z3). */
+export const DROP_SWAP_INSET = 0.22;
+
+/**
+ * O alvo do arrasto no ponto (x, y), em % da área dos panes. Fora de pane,
+ * ou sobre o próprio pane arrastado, `null` (soltar ali cancela).
+ */
+export function paneDropAt(
+  panes: PaneRect[],
+  from: PaneId,
+  x: number,
+  y: number,
+): PaneDrop | null {
+  const target = panes.find(
+    (p) => x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h,
+  );
+  if (!target || target.pane === from) return null;
+  const fx = (x - target.x) / target.w;
+  const fy = (y - target.y) / target.h;
+  const lo = DROP_SWAP_INSET;
+  const hi = 1 - DROP_SWAP_INSET;
+  if (fx >= lo && fx <= hi && fy >= lo && fy <= hi) {
+    return { pane: target.pane, kind: "swap" };
+  }
+  const edges: [DropSide, number][] = [
+    ["left", fx],
+    ["right", 1 - fx],
+    ["up", fy],
+    ["down", 1 - fy],
+  ];
+  const [side] = edges.reduce((best, e) => (e[1] < best[1] ? e : best));
+  return { pane: target.pane, kind: "move", side };
+}

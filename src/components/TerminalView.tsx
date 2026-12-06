@@ -2,8 +2,14 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { TERMINAL_FONT_EVENT, getTerminalFont, terminalFontFamily } from "@/lib/terminalFont";
 import {
   ArrowCounterClockwise,
+  ArrowsLeftRight,
+  CaretDoubleRight,
+  CornersIn,
+  CornersOut,
   Info,
+  Plus,
   ShieldSlash,
+  Terminal as TerminalGlyph,
   WarningOctagon,
 } from "@phosphor-icons/react";
 import { Terminal } from "@xterm/xterm";
@@ -23,6 +29,10 @@ import {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuShortcut,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import {
@@ -231,6 +241,28 @@ export interface PaneRectStyle {
   height: number;
 }
 
+/**
+ * O bloco do menu que arruma o pane (quadro PanesZoomTroca Z1): o que
+ * habilita e para onde ir vem do App, que lê o estado do core.
+ */
+export interface PaneMenu {
+  zoomed: boolean;
+  /** Pane sozinho na aba não tem o que maximizar nem com quem trocar. */
+  canZoom: boolean;
+  canSwap: boolean;
+  /** O último pane da sessão não sai dela (o core recusa). */
+  canMove: boolean;
+  /** Sozinho na aba, levar para uma aba nova não muda nada. */
+  canNewTab: boolean;
+  zoomCombo: string;
+  swapHint: string;
+  /** As outras abas de terminal da sessão. */
+  tabs: { id: string; label: string }[];
+  onZoom: () => void;
+  onSwap: () => void;
+  onMoveToTab: (tab: string | null) => void;
+}
+
 interface Props {
   sessionId: SessionId;
   visible: boolean;
@@ -290,6 +322,7 @@ interface Props {
   /** Clique sem seleção devolve o foco para a linha. */
   onReclaimFocus?: () => void;
   onSplit?: (kind: "v" | "h") => void;
+  paneMenu?: PaneMenu | null;
   /**
    * A faixa da SSH Session: por que a sessão abriu como terminal comum (regras
    * 8, 12 e 13) ou que há um agente rodando no servidor sem jaula (regra 26).
@@ -554,6 +587,7 @@ export function TerminalView({
   readOnly,
   onReclaimFocus,
   onSplit,
+  paneMenu,
   remoteNotice,
   paneCard,
   resumeNotice,
@@ -1736,6 +1770,52 @@ export function TerminalView({
           {i18n.t("searchTerminal")}
         </ContextMenuItem>
         <ContextMenuSeparator />
+        {paneMenu && (
+          <>
+            <ContextMenuItem
+              disabled={!paneMenu.canZoom}
+              onSelect={paneMenu.onZoom}
+            >
+              {paneMenu.zoomed ? <CornersIn size={15} /> : <CornersOut size={15} />}
+              {i18n.t(paneMenu.zoomed ? "paneRestore" : "paneMaximize")}
+              <ContextMenuShortcut>{paneMenu.zoomCombo}</ContextMenuShortcut>
+            </ContextMenuItem>
+            <ContextMenuItem
+              disabled={!paneMenu.canSwap}
+              onSelect={paneMenu.onSwap}
+            >
+              <ArrowsLeftRight size={15} />
+              {i18n.t("paneSwapNeighbor")}
+              <ContextMenuShortcut>{paneMenu.swapHint}</ContextMenuShortcut>
+            </ContextMenuItem>
+            <ContextMenuSub>
+              <ContextMenuSubTrigger disabled={!paneMenu.canMove}>
+                <CaretDoubleRight size={15} />
+                {i18n.t("paneMoveToTab")}
+              </ContextMenuSubTrigger>
+              <ContextMenuSubContent>
+                {paneMenu.tabs.map((tab) => (
+                  <ContextMenuItem
+                    key={tab.id}
+                    onSelect={() => paneMenu.onMoveToTab(tab.id)}
+                  >
+                    <TerminalGlyph size={15} />
+                    {tab.label}
+                  </ContextMenuItem>
+                ))}
+                {paneMenu.tabs.length > 0 && <ContextMenuSeparator />}
+                <ContextMenuItem
+                  disabled={!paneMenu.canNewTab}
+                  onSelect={() => paneMenu.onMoveToTab(null)}
+                >
+                  <Plus size={15} />
+                  {i18n.t("paneMoveNewTab")}
+                </ContextMenuItem>
+              </ContextMenuSubContent>
+            </ContextMenuSub>
+            <ContextMenuSeparator />
+          </>
+        )}
         <ContextMenuItem onSelect={() => onSplit?.("v")}>
           {i18n.t("splitRight")}
         </ContextMenuItem>
