@@ -8261,14 +8261,29 @@ impl<H: RunHost> Runs<H> {
             } => {
                 // O "↻ variáveis" volta com a impressão de quando o shell
                 // abriu, refeita do `launch.json` ([`restored_opened_env`]).
-                if let Some(env) = read_launch_record(out_dir, cwd).terminal_env {
-                    if let Some(a) = self.active.lock().get_mut(run_id) {
-                        if let Some(def) = a.graph.nodes.iter().find(|n| n.id == node) {
-                            let vars = start_variables(a, def, is_created(a, node));
-                            let now = super::env::env_prints(&vars);
-                            let opened = restored_opened_env(&env, &now, stale_at_quit);
-                            a.opened_env.insert(node.to_string(), opened);
-                            refresh_stale_vars(a);
+                // Sem ela, nada a comparar: o aviso fica o do ⌘Q, até o
+                // shell reabrir — o shell segue com o valor de antes.
+                let record = read_launch_record(out_dir, cwd).terminal_env;
+                if let Some(a) = self.active.lock().get_mut(run_id) {
+                    match record {
+                        Some(env) => {
+                            if let Some(def) = a.graph.nodes.iter().find(|n| n.id == node) {
+                                let vars = start_variables(a, def, is_created(a, node));
+                                let now = super::env::env_prints(&vars);
+                                let opened = restored_opened_env(&env, &now, stale_at_quit);
+                                a.opened_env.insert(node.to_string(), opened);
+                                refresh_stale_vars(a);
+                            }
+                        }
+                        None => {
+                            if let Some(n) = a.sched.run.nodes.get_mut(node) {
+                                n.stale_vars = stale_at_quit
+                                    .iter()
+                                    .cloned()
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect();
+                            }
                         }
                     }
                 }
@@ -18530,6 +18545,57 @@ mod tests {
         runs.secret_changed(&g.id, "TOKEN", other);
         assert!(stale_vars_of(&runs, &run.id, "t2").is_empty());
         // O de antes do ⌘Q do t não está em lugar nenhum: segue.
+        assert_eq!(stale_vars_of(&runs, &run.id, "t"), ["TOKEN"]);
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Gate do A4c: run gravado antes do A4c (a lista única `staleVars` no
+    /// run) e Terminal sem a impressão no `launch.json`: o boot não tem com
+    /// o que comparar, e o "↻ variáveis" do ⌘Q fica até o shell reabrir —
+    /// o shell segue com o valor de antes.
+    #[cfg(unix)]
+    #[test]
+    fn the_rebound_terminal_without_its_env_record_keeps_the_quit_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let work = dir.path().join("projeto");
+        std::fs::create_dir_all(&work).unwrap();
+        // Fixtura sintética.
+        let fake = "fixture-open-secret-Hp27";
+        let mut g = graph(vec![terminal("t", &work)], vec![]);
+        g.variables.insert("TOKEN".into(), fake.into());
+        g.secrets.insert("TOKEN".into());
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let root = dir.path().join("runs");
+        let (runs, host, _app) = pty_runs_on(root.clone(), Arc::clone(&store));
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        host.survive.lock().push(st.clone());
+        runs.close_for_quit();
+        drop(runs);
+        // O formato de antes: a lista no run, nada no nó, `launch.json` sem
+        // `terminal_env`.
+        let mut body =
+            serde_json::to_value(store.get_orbit_run(&run.id).unwrap().unwrap()).unwrap();
+        body["staleVars"] = serde_json::json!(["TOKEN"]);
+        store
+            .put_orbit_run_body(&run.id, &body.to_string())
+            .unwrap();
+        let launch = root.join(&run.id).join("t").join(LAUNCH_RECORD);
+        let mut record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&launch).unwrap()).unwrap();
+        record.as_object_mut().unwrap().remove("terminal_env");
+        std::fs::write(&launch, record.to_string()).unwrap();
+
+        let (runs, _host, _app) = pty_runs_restoring(root, Arc::clone(&store));
+        let loaded = g.clone();
+        runs.restore(&HashMap::from([(st.clone(), false)]), &move |_| {
+            Ok(Some(loaded.clone()))
+        });
+        assert_eq!(stale_vars_of(&runs, &run.id, "t"), ["TOKEN"]);
+        assert_eq!(runs.get(&run.id).unwrap().nodes["t"].stale_vars, ["TOKEN"]);
+        // Mexer nas variáveis não apaga: não há impressão para comparar.
+        runs.graph_saved(&g);
         assert_eq!(stale_vars_of(&runs, &run.id, "t"), ["TOKEN"]);
         runs.stop(&run.id).unwrap();
     }

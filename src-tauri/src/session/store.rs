@@ -3641,6 +3641,17 @@ impl Store {
         Ok(())
     }
 
+    /// Testes: grava o corpo de um run como veio, para simular o formato de
+    /// uma versão anterior (campo que a de agora não grava mais).
+    #[cfg(test)]
+    pub(crate) fn put_orbit_run_body(&self, id: &str, body: &str) -> Result<(), StoreError> {
+        self.conn.lock().execute(
+            "UPDATE orbit_run SET body_json = ?2 WHERE id = ?1",
+            params![id, body],
+        )?;
+        Ok(())
+    }
+
     pub fn get_orbit_run(&self, id: &str) -> Result<Option<crate::orbit::run::Run>, StoreError> {
         use rusqlite::OptionalExtension;
         let conn = self.conn.lock();
