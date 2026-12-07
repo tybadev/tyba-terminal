@@ -9,6 +9,7 @@ import {
   PaperPlaneRight,
   Paperclip,
   PencilSimple,
+  Play,
   Terminal,
   Warning,
   X,
@@ -41,6 +42,7 @@ import {
   SEND_PROMPT_COMBO,
 } from "@/lib/keys";
 import {
+  nodeControls,
   noteStates,
   shownStatus,
   type Graph,
@@ -52,25 +54,32 @@ import {
 } from "@/lib/orbit";
 import {
   composeFiles,
+  composeGoes,
   composeSend,
   composeState,
   composeTarget,
+  composeWaiting,
+  draftFits,
   eraseChip,
   getDraft,
   goesEmpty,
-  goesOf,
   insertMention,
   liveMentions,
   liveRunOf,
+  MAX_DRAFT_CHARS,
+  MAX_MENTIONS,
   mentionItems,
   mentionSpans,
   mentionTone,
+  NO_GOES,
   notePath,
   ORBIT_COMPOSE_EVENT,
   relToGraph,
   segments,
+  sendBlocked,
   setDraft,
   type ComposeFiles,
+  type Goes,
   type Mention,
   type MentionItem,
   type MentionTone,
@@ -83,7 +92,7 @@ import {
   RICH_INPUT_PREF_KEY,
   type RichInputPref,
 } from "@/lib/richInput";
-import { DraftPill, STATUS_TONE, type OrbitFlowNode } from "./nodes/NodeFrame";
+import { DraftPill, STATUS_TONE, useOrbit, type OrbitFlowNode } from "./nodes/NodeFrame";
 
 const SAVE_DEBOUNCE_MS = 200;
 const QUERY_DEBOUNCE_MS = 80;
@@ -188,6 +197,12 @@ export function OrbitComposer({
   const targetRun = target ? liveRunOf(runs, target) : null;
   const alive = targetRun !== null;
   const session = target && targetRun ? (targetRun.nodes[target.id]?.sessionId ?? null) : null;
+  // Esperando o dono no terminal (permissão, pergunta): o Enter responderia (D1).
+  const waiting = target !== null && composeWaiting(targetRun, target.id);
+  // C5 "Rodar nó": o ↻ do nó, só no run aberto e com o nó terminado, falho ou parado.
+  const { run: openRun, live, restartNode } = useOrbit();
+  const rerun =
+    target !== null && !alive && nodeControls(target.kind, openRun, target.id, live).rerun;
   const stateOf = useCallback(
     (node: OrbitNode) => {
       const r = liveRunOf(runs, node);
@@ -232,6 +247,7 @@ export function OrbitComposer({
   latest.current = { text, caret, mentions };
   const timer = useRef<number | null>(null);
   const dirty = useRef(false);
+  const sending = useRef(false);
   const onDraftsRef = useRef(onDrafts);
   onDraftsRef.current = onDrafts;
   const flush = useCallback(() => {
@@ -243,7 +259,12 @@ export function OrbitComposer({
     const { text: tx, caret: c, mentions: ms } = latest.current;
     void setDraft(graphId, node, { text: tx, caret: c, mentions: liveMentions(tx, ms) })
       .then((ids) => onDraftsRef.current(ids))
-      .catch(() => {});
+      .catch((e) => {
+        // Não guardou: o texto segue na caixa, e a próxima pausa tenta de novo.
+        if (owner.current !== node) return;
+        dirty.current = true;
+        setError(String(e));
+      });
   }, [graphId]);
   const schedule = useCallback(() => {
     dirty.current = true;
@@ -364,12 +385,17 @@ export function OrbitComposer({
       setFound({ orphans: [], files: [] });
       return;
     }
+    // Resposta de uma consulta velha que chega depois da nova não vale.
+    let current = true;
     const timer = window.setTimeout(() => {
       void composeFiles(graphId, active.query, FILE_LIMIT)
-        .then(setFound)
-        .catch(() => setFound({ orphans: [], files: [] }));
+        .then((f) => current && setFound(f))
+        .catch(() => current && setFound({ orphans: [], files: [] }));
     }, QUERY_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
   }, [graphId, active?.query, active !== null]);
 
   const items: MentionItem[] = useMemo(
@@ -393,8 +419,37 @@ export function OrbitComposer({
   );
   const menuOpen = items.length > 0;
   useEffect(() => setSelected(0), [active?.query, active !== null]);
+  // A lista muda por baixo (resposta nova): o item marcado nunca sai dela.
+  const current = Math.min(selected, Math.max(items.length - 1, 0));
+
+  // O que chega ao agente, perguntado ao core (a mesma resolução do envio).
+  const [goes, setGoes] = useState<Goes>(NO_GOES);
+  const goesKey = JSON.stringify(liveMentions(text, mentions));
+  useEffect(() => {
+    if (!open || !target || goesKey === "[]") {
+      setGoes(NO_GOES);
+      return;
+    }
+    let current = true;
+    const draft = { text, caret: 0, mentions: JSON.parse(goesKey) as Mention[] };
+    const timer = window.setTimeout(() => {
+      void composeGoes(graphId, target.id, draft)
+        .then((g) => current && setGoes(g))
+        .catch(() => current && setGoes(NO_GOES));
+    }, QUERY_DEBOUNCE_MS);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+    // O texto só importa pelas menções vivas (a chave); o resto não refaz.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, target?.id, graphId, goesKey, runs]);
 
   const edit = (next: string, at: number, ms: Mention[] = mentions) => {
+    if (!draftFits(next)) {
+      setError(t("orbitComposeTooLong", { max: MAX_DRAFT_CHARS }));
+      return;
+    }
     setText(next);
     setCaret(at);
     setMentions(liveMentions(next, ms));
@@ -403,9 +458,13 @@ export function OrbitComposer({
     schedule();
   };
 
-  const pick = (item: MentionItem) => {
-    if (!active) return;
+  const pick = (item: MentionItem | undefined) => {
+    if (!active || !item) return;
     const d = insertMention(text, caret, active, item.mention, mentions);
+    if (d.mentions.length > MAX_MENTIONS) {
+      setError(t("orbitComposeTooManyMentions", { max: MAX_MENTIONS }));
+      return;
+    }
     edit(d.text, d.caret, d.mentions);
     focusAt(d.caret);
   };
@@ -432,10 +491,19 @@ export function OrbitComposer({
   };
 
   const sendCombo = pref.submitWithCtrlEnter ? formatCombo(SEND_PROMPT_COMBO) : "↵";
-  const canSend = alive && text.trim().length > 0;
+  const canSend = alive && !waiting && text.trim().length > 0;
 
   const submit = async () => {
-    if (!target || !canSend) return;
+    if (!target || !canSend || sending.current) return;
+    sending.current = true;
+    try {
+      await send(target.id);
+    } finally {
+      sending.current = false;
+    }
+  };
+
+  const send = async (nodeId: string) => {
     setError(null);
     if (pref.warnOnSensitivePrompt && !warnArmed) {
       const sensitive = await promptMentionsSensitive(text).catch(() => false);
@@ -445,12 +513,13 @@ export function OrbitComposer({
       }
     }
     setWarnArmed(false);
-    // O envio leva o rascunho de agora; nada de guardar por cima depois.
+    // O envio leva o rascunho de agora (o core o guarda antes de escrever, e
+    // ele fica se a escrita falhar); nada de guardar por cima depois.
     if (timer.current !== null) window.clearTimeout(timer.current);
     timer.current = null;
     dirty.current = false;
     try {
-      const left = await composeSend(graphId, target.id, {
+      const left = await composeSend(graphId, nodeId, {
         text,
         caret,
         mentions: liveMentions(text, mentions),
@@ -472,12 +541,12 @@ export function OrbitComposer({
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
         const delta = e.key === "ArrowDown" ? 1 : -1;
-        setSelected((prev) => (prev + delta + items.length) % items.length);
+        setSelected((current + delta + items.length) % items.length);
         return;
       }
       if (e.key === "Tab" || e.key === "Enter") {
         e.preventDefault();
-        pick(items[selected]);
+        pick(items[current]);
         return;
       }
       if (e.key === "Escape") {
@@ -503,7 +572,7 @@ export function OrbitComposer({
       );
       if (action === "submit") {
         e.preventDefault();
-        void submit();
+        if (!sendBlocked({ repeat: e.repeat, sending: sending.current })) void submit();
         return;
       }
       if (action === "none" || !multiline) {
@@ -554,7 +623,6 @@ export function OrbitComposer({
     );
   }
 
-  const goes = goesOf(text, mentions, graph.nodes, notes);
   const goesParts: ReactNode[] = [
     ...goes.paths.map((p) => (
       <span key={`p:${p}`} className="font-mono text-tyba-text-muted">
@@ -617,15 +685,15 @@ export function OrbitComposer({
                         key={item.key}
                         type="button"
                         role="option"
-                        aria-selected={index === selected}
+                        aria-selected={index === current}
                         onMouseDown={(e) => {
                           e.preventDefault();
                           pick(item);
                         }}
                         onMouseEnter={() => setSelected(index)}
                         className={`flex min-w-0 items-center gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] whitespace-nowrap text-tyba-text ${
-                          index === selected
-                            ? "bg-[var(--tyba-glass-active)] [box-shadow:var(--tyba-pill-on)]"
+                          index === current
+                            ?"bg-[var(--tyba-glass-active)] [box-shadow:var(--tyba-pill-on)]"
                             : ""
                         }`}
                       >
@@ -744,17 +812,31 @@ export function OrbitComposer({
             </button>
           </div>
 
-          {!alive && (
-            <div className="mx-3.5 mt-2.5 grid grid-cols-[auto_1fr] items-center gap-2.5 rounded-[8px] border border-[var(--tyba-border-field)] bg-tyba-text/[.02] px-2.5 py-[9px] text-[11.5px] leading-[17px] text-tyba-text-muted">
+          {(!alive || waiting) && (
+            <div className="mx-3.5 mt-2.5 grid grid-cols-[auto_1fr_auto] items-center gap-2.5 rounded-[8px] border border-[var(--tyba-border-field)] bg-tyba-text/[.02] px-2.5 py-[9px] text-[11.5px] leading-[17px] text-tyba-text-muted">
               <span className="flex size-[22px] items-center justify-center rounded-[6px] bg-[color-mix(in_srgb,currentColor_var(--tyba-tint-alpha),transparent)] text-tyba-amber">
                 <Warning size={13} />
               </span>
               <span>
                 <b className="font-medium text-tyba-text">
-                  {t("orbitComposeNotRunning", { name: target.title })}
+                  {alive
+                    ? t("orbitComposeWaiting", { name: target.title })
+                    : t("orbitComposeNotRunning", { name: target.title })}
                 </b>{" "}
-                {t("orbitComposeNotRunningBody")}
+                {alive ? t("orbitComposeWaitingBody") : t("orbitComposeNotRunningBody")}
               </span>
+              {rerun ? (
+                <button
+                  type="button"
+                  onClick={() => restartNode(target.id)}
+                  className="inline-flex h-[26px] items-center gap-1.5 rounded-[6px] px-2.5 text-[11.5px] font-medium whitespace-nowrap text-tyba-text shadow-[inset_0_0_0_1px_var(--tyba-border-field)] hover:bg-tyba-text/[.06]"
+                >
+                  <Play size={11} weight="fill" />
+                  {t("orbitComposeRunNode")}
+                </button>
+              ) : (
+                <span />
+              )}
             </div>
           )}
 

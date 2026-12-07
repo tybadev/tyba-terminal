@@ -59,6 +59,24 @@ export const composeFiles = (graphId: string, query: string, limit: number) =>
 export const composeSend = (graphId: string, nodeId: string, draft: Draft) =>
   invoke<string[]>("orbit_compose_send", { graphId, nodeId, draft });
 
+/** A linha "chega ao…": o core resolve as menções como no envio. */
+export const composeGoes = (graphId: string, nodeId: string, draft: Draft) =>
+  invoke<Goes>("orbit_compose_goes", { graphId, nodeId, draft });
+
+/** Os tetos do core (`compose::MAX_DRAFT_CHARS`, `MAX_MENTIONS`). */
+export const MAX_DRAFT_CHARS = 64 * 1024;
+export const MAX_MENTIONS = 64;
+
+/** O texto cabe no teto do rascunho (o core conta caracteres, não UTF-16). */
+export const draftFits = (text: string) =>
+  text.length <= MAX_DRAFT_CHARS || [...text].length <= MAX_DRAFT_CHARS;
+
+/**
+ * A trava do ⌘↵: tecla repetida (segurar o Enter) ou envio já em curso não
+ * mandam de novo.
+ */
+export const sendBlocked = (p: { repeat: boolean; sending: boolean }) => p.repeat || p.sending;
+
 // ------------------------------------------------------------ chips
 
 export interface Span {
@@ -154,7 +172,11 @@ export function eraseChip(
   return { text: text.slice(0, span.start) + text.slice(span.end), caret: span.start };
 }
 
-/** Insere a menção no lugar do `@consulta` (com um espaço depois, como o Rich Input). */
+/**
+ * Insere a menção no lugar do `@consulta` (com um espaço depois, como o Rich
+ * Input). Outra menção com o mesmo rótulo sai: o rótulo é o que o chip casa,
+ * e dois alvos com o mesmo nome levariam o chip ao primeiro.
+ */
 export function insertMention(
   text: string,
   caret: number,
@@ -164,10 +186,11 @@ export function insertMention(
 ): Draft {
   const token = `@${mention.label} `;
   const next = text.slice(0, at.start) + token + text.slice(caret);
+  const others = mentions.filter((m) => m.label !== mention.label);
   return {
     text: next,
     caret: at.start + token.length,
-    mentions: liveMentions(next, [...mentions, mention]),
+    mentions: liveMentions(next, [...others, mention]),
   };
 }
 
@@ -229,19 +252,29 @@ export function mentionItems(input: {
   const { nodes, edges, target, notes, orphans, files, query } = input;
   const keep = (label: string) => !query || matchOf(label, query) !== null;
   const targetTitle = nodes.find((n) => n.id === target)?.title ?? target;
+  // Rótulo único: nomes repetidos ganham " · 2", " · 3", na ordem do grafo
+  // (nós, notas, depois arquivos) — a contagem não depende da consulta.
+  const used = new Set<string>();
+  const unique = (label: string) => {
+    let out = label;
+    for (let i = 2; used.has(out); i += 1) out = `${label} · ${i}`;
+    used.add(out);
+    return out;
+  };
   const out: MentionItem[] = [];
   for (const n of nodes) {
     if (n.id === target) continue;
     if (n.kind.type !== "agent" && n.kind.type !== "terminal") continue;
-    if (!keep(n.title)) continue;
+    const label = unique(n.title);
+    if (!keep(label)) continue;
     const tone: MentionTone = n.kind.type === "agent" ? "agent" : "terminal";
     out.push({
       group: "nodes",
       key: `node:${n.id}`,
-      label: n.title,
+      label,
       tone,
-      mention: { kind: "node", label: n.title, nodeId: n.id },
-      match: matchOf(n.title, query),
+      mention: { kind: "node", label, nodeId: n.id },
+      match: matchOf(label, query),
       sub: {
         key: tone === "agent" ? "orbitComposeSubAgent" : "orbitComposeSubTerminal",
         params: { state: input.nodeState(n) },
@@ -253,7 +286,7 @@ export function mentionItems(input: {
     if (n.kind.type !== "note") continue;
     const path = notePath(notes.find((s) => s.nodeId === n.id));
     if (path) notePaths.add(path);
-    const label = path ? baseName(path) : n.title;
+    const label = unique(path ? baseName(path) : n.title);
     if (!keep(label)) continue;
     const link = edges.find(
       (e) => (e.from === target && e.to === n.id) || (e.from === n.id && e.to === target),
@@ -272,7 +305,7 @@ export function mentionItems(input: {
   }
   for (const path of orphans) {
     if (notePaths.has(path)) continue;
-    const label = baseName(path);
+    const label = unique(baseName(path));
     if (!keep(label)) continue;
     out.push({
       group: "notes",
@@ -285,13 +318,14 @@ export function mentionItems(input: {
     });
   }
   for (const path of files) {
+    const label = unique(path);
     out.push({
       group: "files",
       key: `file:${path}`,
-      label: path,
+      label,
       tone: "file",
-      mention: { kind: "file", label: path, path },
-      match: matchOf(path, query),
+      mention: { kind: "file", label, path },
+      match: matchOf(label, query),
       sub: null,
     });
   }
@@ -308,8 +342,9 @@ export function mentionTone(mention: Mention, nodes: readonly OrbitNode[]): Ment
 
 // ------------------------------------------------------- o que chega
 
+/** Espelha `compose::Goes`: o que o core levaria agora, além do texto. */
 export interface Goes {
-  /** Caminhos `@…` (arquivo e nota no disco), relativos à pasta do grafo. */
+  /** Caminhos `@…`, como chegam (relativos à pasta do agente). */
   paths: string[];
   /** Agentes cujo último turno vai junto, redigido. */
   turns: string[];
@@ -319,34 +354,7 @@ export interface Goes {
   texts: string[];
 }
 
-/** A linha "chega ao revisor:" (C3), do que está no texto agora. */
-export function goesOf(
-  text: string,
-  mentions: readonly Mention[],
-  nodes: readonly OrbitNode[],
-  notes: readonly NoteState[],
-): Goes {
-  const goes: Goes = { paths: [], turns: [], screens: [], texts: [] };
-  const add = (list: string[], v: string) => {
-    if (!list.includes(v)) list.push(v);
-  };
-  for (const m of liveMentions(text, mentions)) {
-    if (m.kind === "file") add(goes.paths, m.path);
-    else if (m.kind === "note") {
-      if (m.path) add(goes.paths, m.path);
-      else {
-        const path = notePath(notes.find((s) => s.nodeId === m.nodeId));
-        if (path) add(goes.paths, path);
-        else add(goes.texts, m.label);
-      }
-    } else {
-      const node = nodes.find((n) => n.id === m.nodeId);
-      if (node?.kind.type === "terminal") add(goes.screens, m.label);
-      else add(goes.turns, m.label);
-    }
-  }
-  return goes;
-}
+export const NO_GOES: Goes = { paths: [], turns: [], screens: [], texts: [] };
 
 export const goesEmpty = (g: Goes) =>
   g.paths.length + g.turns.length + g.screens.length + g.texts.length === 0;
@@ -369,6 +377,17 @@ export function composeTarget(
   if (selected.length !== 1) return null;
   const node = selected[0].data.node;
   return node.kind.type === "agent" ? node : null;
+}
+
+/**
+ * O agente está esperando o dono no terminal (pedido de permissão, pergunta):
+ * o Enviar apaga — o Enter responderia ao pedido. O core confere de novo na
+ * hora da escrita.
+ */
+export function composeWaiting(run: Run | null, nodeId: string): boolean {
+  const reason = run?.nodes[nodeId]?.waitingYou?.reason;
+  // Fim de turno também é "esperando você", mas ali o envio é o próximo turno.
+  return reason === "permission" || reason === "question";
 }
 
 /** O estado que o compositor mostra do nó: o do canvas, ou "salvo" sem sessão viva (C5). */

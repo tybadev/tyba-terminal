@@ -358,6 +358,16 @@ const handlers: Record<string, Handler> = {
     DRAFTS.delete(String(nodeId));
     return [...DRAFTS.keys()];
   },
+  // A linha "chega ao…": arquivo e nota no disco como caminho, nó como turno.
+  orbit_compose_goes: ({ draft }) => {
+    const goes = { paths: [] as string[], turns: [] as string[], screens: [] as string[], texts: [] as string[] };
+    for (const m of (draft as { mentions: { kind: string; label: string; path?: string }[] }).mentions) {
+      if (m.kind === "file") goes.paths.push(String(m.path));
+      else if (m.kind === "note") goes.paths.push(m.path ?? `.tyba/notas/${m.label}`);
+      else goes.turns.push(m.label);
+    }
+    return goes;
+  },
   orbit_compose_files: ({ query }) => {
     const q = String(query).toLowerCase();
     return {

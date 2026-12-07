@@ -6317,8 +6317,8 @@ impl<H: RunHost> Runs<H> {
     }
 
     /// O último turno fechado do agente `node_id` (o `context.md`, já
-    /// redigido), do run mais novo que o tem. Até o teto do
-    /// `orbit_node_status`.
+    /// redigido), do run mais novo que o tem. Longo, fica o fim (a
+    /// conclusão) com a marca do corte ([`super::compose::turn_tail`]).
     pub fn last_turn(&self, graph_id: &str, node_id: &str) -> Option<String> {
         self.list(graph_id).into_iter().find_map(|r| {
             let path = r
@@ -6327,7 +6327,8 @@ impl<H: RunHost> Runs<H> {
                 .outputs
                 .get(&EdgeKind::Context)?
                 .clone();
-            orchestrator::turn_text(Path::new(&path)).map(|(text, _)| text)
+            let text = std::fs::read_to_string(Path::new(&path)).ok()?;
+            Some(super::compose::turn_tail(&text)).filter(|t| !t.is_empty())
         })
     }
 

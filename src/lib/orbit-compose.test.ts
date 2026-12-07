@@ -4,9 +4,11 @@ import { newNode, type NodeRun, type NoteState, type OrbitEdge, type Run } from 
 import {
   composeState,
   composeTarget,
+  composeWaiting,
+  draftFits,
   eraseChip,
-  goesOf,
   insertMention,
+  MAX_DRAFT_CHARS,
   liveMentions,
   liveRunOf,
   mentionItems,
@@ -14,6 +16,7 @@ import {
   mentionTone,
   relToGraph,
   segments,
+  sendBlocked,
   type Mention,
 } from "./orbitCompose";
 
@@ -99,6 +102,12 @@ describe("chips no texto", () => {
     const d = insertMention("Siga @pla agora", 9, { start: 5, query: "pla" }, plano, []);
     expect(d).toEqual({ text: "Siga @plano.md  agora", caret: 15, mentions: [plano] });
   });
+
+  test("inserir com o rótulo de outra menção: a nova fica, nada colapsa no primeiro", () => {
+    const outro: Mention = { kind: "node", label: "testes", nodeId: "u" };
+    const d = insertMention("@testes e @", 11, { start: 10, query: "" }, outro, [testes]);
+    expect(d.mentions).toEqual([outro]);
+  });
 });
 
 describe("menu do @ (C2)", () => {
@@ -168,6 +177,40 @@ describe("menu do @ (C2)", () => {
     });
   });
 
+  test("títulos repetidos ganham rótulo único, cada um com o seu nó", () => {
+    const dup = mentionItems({
+      nodes: [agent("r"), agent("a", "Claude"), agent("b", "Claude"), note("n", "Claude")],
+      edges: [],
+      target: "r",
+      notes: [],
+      orphans: [],
+      files: ["Claude"],
+      query: "",
+      nodeState: () => "salvo",
+    });
+    expect(dup.map((i) => i.mention)).toEqual([
+      { kind: "node", label: "Claude", nodeId: "a" },
+      { kind: "node", label: "Claude · 2", nodeId: "b" },
+      { kind: "note", label: "Claude · 3", nodeId: "n", path: null },
+      { kind: "file", label: "Claude · 4", path: "Claude" },
+    ]);
+    // A consulta não muda o rótulo de ninguém.
+    const two = mentionItems({
+      nodes: [agent("r"), agent("a", "Claude"), agent("b", "Claude")],
+      edges: [],
+      target: "r",
+      notes: [],
+      orphans: [],
+      files: [],
+      query: "· 2",
+      nodeState: () => "salvo",
+    });
+    expect(two.map((i) => i.label)).toEqual(["Claude · 2"]);
+    // No texto, cada chip casa com o seu alvo.
+    const ms = dup.slice(0, 2).map((i) => i.mention);
+    expect(mentionSpans("@Claude e @Claude · 2", ms).map((s) => s.index)).toEqual([0, 1]);
+  });
+
   test("cor do chip pelo tipo", () => {
     expect(mentionTone(testes, [agent("t")])).toBe("agent");
     expect(mentionTone({ kind: "node", label: "s", nodeId: "s" }, [terminal("s")])).toBe(
@@ -178,28 +221,33 @@ describe("menu do @ (C2)", () => {
   });
 });
 
-describe("o que chega ao agente (C3)", () => {
-  test("arquivo e nota no disco vão como caminho; nó como turno ou tela; nota só no TYBA como texto", () => {
-    const nodes = [agent("t", "testes"), terminal("s", "shell"), note("n"), note("l")];
-    const notes: NoteState[] = [
-      { nodeId: "n", hash: "h", status: "sensitive", path: ".tyba/notas/plano.md" },
-      { nodeId: "l", hash: "h", status: "local" },
-    ];
-    const ms: Mention[] = [
-      plano,
-      health,
-      testes,
-      { kind: "node", label: "shell", nodeId: "s" },
-      { kind: "note", label: "ideia", nodeId: "l" },
-      { kind: "note", label: "fora.md", path: ".tyba/notas/fora.md" },
-    ];
-    const text = "@plano.md @api/routes/health.ts @testes @shell @ideia @fora.md";
-    expect(goesOf(text, ms, nodes, notes)).toEqual({
-      paths: [".tyba/notas/plano.md", "api/routes/health.ts", ".tyba/notas/fora.md"],
-      turns: ["testes"],
-      screens: ["shell"],
-      texts: ["ideia"],
+describe("tetos e trava do envio", () => {
+  test("o teto do rascunho conta caracteres, como o core", () => {
+    expect(draftFits("x".repeat(MAX_DRAFT_CHARS))).toBe(true);
+    expect(draftFits("x".repeat(MAX_DRAFT_CHARS + 1))).toBe(false);
+    // Emoji é 2 unidades UTF-16 e 1 caractere.
+    expect(draftFits("😀".repeat(MAX_DRAFT_CHARS))).toBe(true);
+  });
+
+  test("Enter repetido ou envio em curso não mandam de novo", () => {
+    expect(sendBlocked({ repeat: false, sending: false })).toBe(false);
+    expect(sendBlocked({ repeat: true, sending: false })).toBe(true);
+    expect(sendBlocked({ repeat: false, sending: true })).toBe(true);
+  });
+
+  test("agente esperando o dono apaga o Enviar", () => {
+    const r = run("r", {
+      a: nodeRun({ status: "running", waitingYou: { reason: "permission", since: 1 } }),
+      q: nodeRun({ status: "running", waitingYou: { reason: "question", since: 1 } }),
+      t: nodeRun({ status: "running", waitingYou: { reason: "turnEnd", since: 1 } }),
+      b: nodeRun({ status: "running" }),
     });
+    expect(composeWaiting(r, "a")).toBe(true);
+    expect(composeWaiting(r, "q")).toBe(true);
+    // Fim de turno: o envio é o próximo turno.
+    expect(composeWaiting(r, "t")).toBe(false);
+    expect(composeWaiting(r, "b")).toBe(false);
+    expect(composeWaiting(null, "a")).toBe(false);
   });
 });
 
