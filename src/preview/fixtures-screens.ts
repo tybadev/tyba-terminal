@@ -796,3 +796,107 @@ export const ORBIT_TEMPLATES: Template[] = [
     secrets: [],
   },
 ];
+
+// --- Orbit · grupos (quadro GruposOrbit, B3) --------------------------------
+
+const groupAgent = (id: string, title: string, runner: "claude" | "codex", role: string) => ({
+  id,
+  title,
+  kind: { type: "agent" as const, runner, role, prompt: `Revise o diff: ${role}.`, dir: REPO.api },
+  position: { x: 380, y: 60 },
+  size: { w: 520, h: 270 },
+});
+
+/** O grupo do quadro: quatro revisores, a tarefa que entra e o sintetizador que espera todos. */
+export const ORBIT_GROUP_ID = "grp-revisao";
+export const ORBIT_GROUP_GRAPH: Graph = {
+  id: "graph-grupos",
+  name: "revisão em banda",
+  dir: REPO.api,
+  nodes: [
+    {
+      id: "g-task",
+      title: "tarefa.md",
+      kind: { type: "note", markdown: "Revise o diff da branch: cada um no seu tema." },
+      position: { x: 0, y: 120 },
+      size: { w: 260, h: 150 },
+    },
+    groupAgent("g-a", "revisor-a", "claude", "segurança"),
+    groupAgent("g-b", "revisor-b", "codex", "desempenho"),
+    groupAgent("g-c", "revisor-c", "claude", "testes"),
+    groupAgent("g-d", "revisor-d", "codex", "docs"),
+    {
+      id: "g-sint",
+      title: "sintetizador",
+      kind: { type: "agent", runner: "claude", role: "", prompt: "Junte as quatro revisões.", dir: REPO.api },
+      position: { x: 1040, y: 100 },
+      size: { w: 420, h: 220 },
+    },
+  ],
+  edges: [
+    { id: "ge-in", from: "g-task", to: ORBIT_GROUP_ID, kind: "context" },
+    { id: "ge-out", from: ORBIT_GROUP_ID, to: "g-sint", kind: "context" },
+  ],
+  groups: [{ id: ORBIT_GROUP_ID, name: "Revisão em banda", members: ["g-a", "g-b", "g-c", "g-d"] }],
+  variables: {},
+  secrets: [],
+};
+
+/** G1: os quatro ainda soltos, em coluna, antes de agrupar. */
+export const ORBIT_GROUP_LOOSE: Graph = {
+  ...ORBIT_GROUP_GRAPH,
+  nodes: ORBIT_GROUP_GRAPH.nodes.map((n, i) =>
+    n.id.startsWith("g-") && n.kind.type === "agent" && n.id !== "g-sint"
+      ? { ...n, position: { x: 380, y: (i - 1) * 300 }, size: { w: 420, h: 220 } }
+      : n,
+  ),
+  edges: [{ id: "ge-in", from: "g-task", to: "g-a", kind: "context" }],
+  groups: [],
+};
+
+const memberSessions = { a: "grp-a", b: "grp-b", c: "grp-c", d: "grp-d" };
+
+/** G2/G4/G6: um rodando, um esperando você, um pronto, um que falhou. */
+export const ORBIT_GROUP_RUN: Run = {
+  id: "run-31",
+  graphId: "graph-grupos",
+  number: 31,
+  startedAt: NOW - 95_000,
+  finishedAt: null,
+  status: "running",
+  waitingYou: ["g-b"],
+  liveAgents: [memberSessions.c],
+  nodes: {
+    "g-task": orbitNode({ status: "done", startedAt: NOW - 95_000, finishedAt: NOW - 94_000 }),
+    "g-a": orbitNode({ status: "running", sessionId: memberSessions.a, startedAt: NOW - 90_000 }),
+    "g-b": orbitNode({
+      status: "running",
+      sessionId: memberSessions.b,
+      startedAt: NOW - 90_000,
+      waitingYou: { reason: "permission", since: NOW - 20_000, hint: "Rodar bun run bench?" },
+    }),
+    "g-c": orbitNode({
+      status: "done",
+      sessionId: memberSessions.c,
+      startedAt: NOW - 90_000,
+      finishedAt: NOW - 30_000,
+      exitCode: 0,
+    }),
+    "g-d": orbitNode({
+      status: "failed",
+      sessionId: memberSessions.d,
+      startedAt: NOW - 90_000,
+      finishedAt: NOW - 40_000,
+      exitCode: 1,
+    }),
+    "g-sint": orbitNode({ status: "waiting" }),
+  },
+};
+
+/** G5: o d ainda não rodou (sem sessão); o b segue esperando você. */
+export const ORBIT_GROUP_RUN_G5: Run = {
+  ...ORBIT_GROUP_RUN,
+  nodes: Object.fromEntries(
+    Object.entries(ORBIT_GROUP_RUN.nodes).filter(([id]) => id !== "g-d"),
+  ),
+};
