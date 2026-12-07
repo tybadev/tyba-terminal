@@ -374,20 +374,33 @@ fn replace_in_dir(
     dir: &Path,
     name: &std::ffi::OsStr,
     contents: &str,
-    _expect: Expect,
+    expect: Expect,
 ) -> Result<(), String> {
     let target = dir.join(name);
-    if let Ok(meta) = fs::metadata(&target) {
-        if !meta.is_file() {
+    let changed = || err(path, "o arquivo mudou durante a gravação; nada foi gravado");
+    // Sem inode fora do Unix: `Same` confere só que o arquivo ainda está lá.
+    match (fs::symlink_metadata(&target), expect) {
+        (Ok(meta), _) if !meta.is_file() => {
             return Err(err(path, "não é um arquivo comum; não gravei"));
         }
+        (Ok(_), Expect::Absent) => return Err(changed()),
+        (Err(_), Expect::Same(_)) => return Err(changed()),
+        _ => {}
     }
     let tmp = dir.join(format!(".tyba-{}.tmp", uuid::Uuid::new_v4()));
     let write = || -> std::io::Result<()> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
-        fs::rename(&tmp, &target)
+        drop(file);
+        if expect == Expect::Absent {
+            // `rename` do Windows substitui o destino; o link duro falha se
+            // alguém criou o arquivo entre a conferência e aqui.
+            fs::hard_link(&tmp, &target)?;
+            fs::remove_file(&tmp)
+        } else {
+            fs::rename(&tmp, &target)
+        }
     };
     write().map_err(|e| {
         let _ = fs::remove_file(&tmp);

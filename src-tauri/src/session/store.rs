@@ -293,6 +293,8 @@ CREATE TABLE IF NOT EXISTS orbit_note_file (
     dir TEXT NOT NULL,
     file TEXT NOT NULL,
     hash TEXT NOT NULL,
+    conflict_disk TEXT,
+    conflict_mine TEXT,
     PRIMARY KEY (graph_id, node_id)
 );
 CREATE TABLE IF NOT EXISTS orbit_template (
@@ -3492,15 +3494,24 @@ impl Store {
         graph_id: &str,
     ) -> Result<Vec<crate::orbit::note_file::Link>, StoreError> {
         let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT node_id, dir, file, hash FROM orbit_note_file WHERE graph_id = ?1")?;
+        let mut stmt = conn.prepare(
+            "SELECT node_id, dir, file, hash, conflict_disk, conflict_mine
+             FROM orbit_note_file WHERE graph_id = ?1",
+        )?;
         let rows = stmt
             .query_map(params![graph_id], |row| {
+                let disk: Option<String> = row.get(4)?;
+                let mine: Option<String> = row.get(5)?;
                 Ok(crate::orbit::note_file::Link {
                     node_id: row.get(0)?,
                     dir: row.get(1)?,
                     file: row.get(2)?,
                     hash: row.get(3)?,
+                    // A versão do dono só fica no banco enquanto o conflito
+                    // está pendente (decisão do dono, B5).
+                    conflict: disk
+                        .zip(mine)
+                        .map(|(disk, mine)| crate::orbit::note_file::Pending { disk, mine }),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3514,10 +3525,20 @@ impl Store {
     ) -> Result<(), StoreError> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO orbit_note_file (graph_id, node_id, dir, file, hash)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(graph_id, node_id) DO UPDATE SET dir = ?3, file = ?4, hash = ?5",
-            params![graph_id, link.node_id, link.dir, link.file, link.hash],
+            "INSERT INTO orbit_note_file
+                 (graph_id, node_id, dir, file, hash, conflict_disk, conflict_mine)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(graph_id, node_id) DO UPDATE SET
+                 dir = ?3, file = ?4, hash = ?5, conflict_disk = ?6, conflict_mine = ?7",
+            params![
+                graph_id,
+                link.node_id,
+                link.dir,
+                link.file,
+                link.hash,
+                link.conflict.as_ref().map(|p| &p.disk),
+                link.conflict.as_ref().map(|p| &p.mine),
+            ],
         )?;
         Ok(())
     }

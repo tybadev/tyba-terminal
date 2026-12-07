@@ -52,6 +52,15 @@ fn note(id: &str, title: &str, text: &str) -> Node {
     }
 }
 
+fn locked(id: &str, title: &str, text: &str) -> Node {
+    let mut n = note(id, title, text);
+    n.kind = NodeKind::Note {
+        markdown: text.into(),
+        locked: true,
+    };
+    n
+}
+
 impl Fx {
     fn graph(&self, nodes: Vec<Node>) -> Graph {
         Graph {
@@ -69,26 +78,36 @@ impl Fx {
         self.root.join(".tyba/notas")
     }
 
-    /// O que o `orbit_save_graph` faz: acerta com o disco e grava no banco.
-    fn owner_save(&self, mut g: Graph, bases: &[(&str, &str)]) -> Graph {
-        let before = self.store.get_orbit_graph(&g.id).unwrap().map(|s| s.value);
+    fn persist(&self, consented: bool) -> impl FnMut(&Graph) -> Result<(), String> + '_ {
+        move |g| {
+            self.store
+                .save_orbit_graph(g, consented, None)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    /// O que o `orbit_save_graph` faz.
+    fn owner_save(&self, g: Graph, bases: &[(&str, &str)]) -> Graph {
         let bases = bases
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         self.files
-            .owner_save(before.as_ref(), &mut g, &bases)
-            .unwrap();
-        self.store.save_orbit_graph(&g, true, None).unwrap();
-        g
+            .owner_save(g, &bases, &mut self.persist(true))
+            .unwrap()
+    }
+
+    fn core_save(&self, before: &Graph, after: &mut Graph) -> Result<(), String> {
+        self.files
+            .core_save(Some(before), after, true, &mut self.persist(true))
+    }
+
+    fn saved(&self) -> Graph {
+        self.store.get_orbit_graph("g").unwrap().unwrap().value
     }
 
     fn saved_text(&self, node: &str) -> String {
-        note_text(
-            &self.store.get_orbit_graph("g").unwrap().unwrap().value,
-            node,
-        )
-        .unwrap()
+        note_text(&self.saved(), node).unwrap()
     }
 
     fn take_events(&self) -> Vec<NoteEvent> {
@@ -98,6 +117,22 @@ impl Fx {
     fn rescan(&self) {
         self.files
             .rescan(&std::fs::canonicalize(self.notes()).unwrap());
+    }
+
+    fn open(&self) -> Graph {
+        let mut stored = self.store.get_orbit_graph("g").unwrap().unwrap();
+        self.files
+            .open(&mut stored, &mut self.persist(true))
+            .unwrap();
+        stored.value
+    }
+
+    fn refresh(&self) -> Graph {
+        let mut stored = self.store.get_orbit_graph("g").unwrap().unwrap();
+        self.files
+            .refresh(&mut stored, &mut self.persist(true))
+            .unwrap();
+        stored.value
     }
 
     fn state(&self, node: &str) -> NoteStatus {
@@ -110,10 +145,20 @@ impl Fx {
             .unwrap()
             .status
     }
+
+    fn write(&self, file: &str, text: &str) {
+        std::fs::write(self.notes().join(file), text).unwrap();
+    }
+
+    fn read(&self, file: &str) -> String {
+        std::fs::read_to_string(self.notes().join(file)).unwrap()
+    }
 }
 
-fn read(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap()
+fn with_text(g: &Graph, node: &str, text: &str) -> Graph {
+    let mut g = g.clone();
+    set_text(&mut g, node, text);
+    g
 }
 
 #[test]
@@ -124,6 +169,12 @@ fn slug_is_safe_and_readable() {
     assert_eq!(slug("../../etc/passwd"), "etc-passwd");
     assert_eq!(slug("???"), "nota");
     assert_eq!(slug(""), "nota");
+    // Nomes reservados do Windows ganham sufixo.
+    assert_eq!(slug("CON"), "con-nota");
+    assert_eq!(slug("nul"), "nul-nota");
+    assert_eq!(slug("Com1"), "com1-nota");
+    assert_eq!(slug("lpt9.md"), "lpt9-nota");
+    assert_eq!(slug("console"), "console");
     assert!(slug(&"x".repeat(500)).len() <= MAX_SLUG_CHARS);
     for t in ["a/b", "..", "C:\\x", "\u{202e}rtl", "nota\n"] {
         assert!(
@@ -138,10 +189,21 @@ fn slug_is_safe_and_readable() {
 }
 
 #[test]
+fn title_from_a_moved_file_follows_the_title_rule() {
+    let long = format!("{}.md", "a".repeat(300));
+    let t = title_from_file(&long);
+    assert_eq!(t.chars().count(), crate::orbit::MAX_TITLE_CHARS);
+    assert!(crate::orbit::title_problem(&t).is_none());
+    let t = title_from_file("linha\u{2028}quebrada\u{85}.md");
+    assert!(crate::orbit::title_problem(&t).is_none(), "{t:?}");
+    assert_eq!(title_from_file(".md"), "nota");
+}
+
+#[test]
 fn owner_save_writes_the_md_and_keeps_the_cache() {
     let f = fx();
     let g = f.owner_save(f.graph(vec![note("n", "Plano", "# plano\n")]), &[]);
-    assert_eq!(read(&f.notes().join("plano.md")), "# plano\n");
+    assert_eq!(f.read("plano.md"), "# plano\n");
     assert_eq!(f.saved_text("n"), "# plano\n");
     assert_eq!(
         f.state("n"),
@@ -149,17 +211,33 @@ fn owner_save_writes_the_md_and_keeps_the_cache() {
             path: ".tyba/notas/plano.md".into()
         }
     );
-    // Editar de novo (sem base explícita): a base é a que o core guardou da
-    // última gravação do dono.
-    let mut g2 = g.clone();
-    set_text(&mut g2, "n", "# plano\n- a\n");
+    // Editar de novo (sem base explícita): a base é a que o core guardou.
+    let g2 = with_text(&g, "n", "# plano\n- a\n");
     f.owner_save(g2.clone(), &[]);
-    set_text(&mut g2, "n", "# plano\n- a\n- b\n");
-    f.owner_save(g2, &[]);
-    assert_eq!(read(&f.notes().join("plano.md")), "# plano\n- a\n- b\n");
+    f.owner_save(with_text(&g2, "n", "# plano\n- a\n- b\n"), &[]);
+    assert_eq!(f.read("plano.md"), "# plano\n- a\n- b\n");
     // Eco da própria gravação: o watcher não vê mudança.
     f.rescan();
     assert!(f.take_events().is_empty());
+}
+
+#[test]
+fn created_notes_dir_gets_a_gitignore_that_is_never_overwritten() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "x")]), &[]);
+    assert_eq!(f.read(".gitignore"), "*\n");
+    // O `.gitignore` do projeto não é tocado.
+    assert!(!f.root.join(".gitignore").exists());
+    // Pasta que já existia (do dono): nada é criado nela.
+    let g = fx();
+    std::fs::create_dir_all(g.notes()).unwrap();
+    std::fs::write(g.notes().join(".gitignore"), "meu\n").unwrap();
+    g.owner_save(g.graph(vec![note("n", "Plano", "x")]), &[]);
+    assert_eq!(g.read(".gitignore"), "meu\n");
+    let h = fx();
+    std::fs::create_dir_all(h.notes()).unwrap();
+    h.owner_save(h.graph(vec![note("n", "Plano", "x")]), &[]);
+    assert!(!h.notes().join(".gitignore").exists());
 }
 
 #[test]
@@ -172,14 +250,13 @@ fn graph_without_dir_or_consent_stays_in_the_db() {
     assert!(!f.notes().exists());
 
     let mut g = f.graph(vec![note("n", "Plano", "x")]);
-    f.files.core_save(None, &mut g, false).unwrap();
+    f.files
+        .core_save(None, &mut g, false, &mut f.persist(false))
+        .unwrap();
     assert!(!f.notes().exists(), "importado sem consentimento não grava");
-    let mut stored = Stored {
-        value: g,
-        consented: false,
-        imported_hash: None,
-    };
-    assert!(!f.files.open(&mut stored).unwrap());
+    let mut stored = f.store.get_orbit_graph("g").unwrap().unwrap();
+    assert!(!stored.consented);
+    f.files.open(&mut stored, &mut f.persist(false)).unwrap();
     assert!(!f.notes().exists());
 }
 
@@ -187,15 +264,15 @@ fn graph_without_dir_or_consent_stays_in_the_db() {
 fn choosing_the_folder_writes_without_overwriting() {
     let f = fx();
     std::fs::create_dir_all(f.notes()).unwrap();
-    std::fs::write(f.notes().join("plano.md"), "do dono").unwrap();
+    f.write("plano.md", "do dono");
     let mut g = f.graph(vec![note("n", "Plano", "nota velha")]);
     g.dir = String::new();
     f.owner_save(g.clone(), &[]);
     // N5: a pasta é escolhida; o `.md` que já existe não é tocado.
     g.dir = f.root.to_string_lossy().into_owned();
     f.owner_save(g, &[]);
-    assert_eq!(read(&f.notes().join("plano.md")), "do dono");
-    assert_eq!(read(&f.notes().join("plano-2.md")), "nota velha");
+    assert_eq!(f.read("plano.md"), "do dono");
+    assert_eq!(f.read("plano-2.md"), "nota velha");
 }
 
 #[test]
@@ -209,25 +286,37 @@ fn open_migrates_and_brings_disk_changes() {
         )
         .unwrap();
     // A lista só lê: não cria pasta.
-    let mut stored = f.store.get_orbit_graph("g").unwrap().unwrap();
-    assert!(!f.files.refresh(&mut stored).unwrap());
+    f.refresh();
     assert!(!f.notes().exists());
     // Abrir grava.
-    let mut stored = f.store.get_orbit_graph("g").unwrap().unwrap();
-    assert!(!f.files.open(&mut stored).unwrap());
-    assert_eq!(read(&f.notes().join("plano.md")), "antes do B5");
+    f.open();
+    assert_eq!(f.read("plano.md"), "antes do B5");
     // Mudou com o app fechado (e com CRLF de editor): abrir traz.
-    std::fs::write(f.notes().join("plano.md"), "novo\r\nfora\r\n").unwrap();
-    let mut stored = f.store.get_orbit_graph("g").unwrap().unwrap();
-    assert!(f.files.open(&mut stored).unwrap());
-    assert_eq!(note_text(&stored.value, "n").unwrap(), "novo\nfora\n");
+    f.write("plano.md", "novo\r\nfora\r\n");
+    let g = f.open();
+    assert_eq!(note_text(&g, "n").unwrap(), "novo\nfora\n");
+    assert_eq!(f.saved_text("n"), "novo\nfora\n");
+}
+
+/// A3: a lista entrega o texto novo e registra a base dele.
+#[test]
+fn refresh_registers_the_base_of_the_text_it_delivers() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.write("plano.md", "v2");
+    let delivered = f.refresh();
+    assert_eq!(note_text(&delivered, "n").unwrap(), "v2");
+    // O dono edita o v2 que recebeu, sem base explícita: grava, sem conflito.
+    f.owner_save(with_text(&delivered, "n", "v2 editado"), &[]);
+    assert_eq!(f.read("plano.md"), "v2 editado");
+    assert!(f.take_events().is_empty());
 }
 
 #[test]
 fn outside_change_reloads_and_emits_once() {
     let f = fx();
     f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
-    std::fs::write(f.notes().join("plano.md"), "v2 de fora").unwrap();
+    f.write("plano.md", "v2 de fora");
     f.rescan();
     assert_eq!(f.saved_text("n"), "v2 de fora");
     let ev = f.take_events();
@@ -249,17 +338,37 @@ fn outside_change_reloads_and_emits_once() {
     assert!(f.take_events().is_empty());
 }
 
+/// A4: segredo que entra pelo disco é redigido no banco; o arquivo do dono
+/// não muda, e o cache redigido não vira "mudou fora" a cada rescan.
+#[test]
+fn text_from_disk_is_redacted_in_the_db_only() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    let secret = "chave AKIAIOSFODNN7EXAMPLE".to_string();
+    f.write("plano.md", &secret);
+    f.rescan();
+    let cached = f.saved_text("n");
+    assert!(!cached.contains("AKIA"), "{cached}");
+    assert_eq!(f.read("plano.md"), secret);
+    f.take_events();
+    f.rescan();
+    assert!(f.take_events().is_empty());
+    // Salvar sem mexer não regrava o arquivo do dono.
+    f.owner_save(f.saved(), &[]);
+    assert_eq!(f.read("plano.md"), secret);
+}
+
 #[test]
 fn stale_unedited_front_adopts_the_disk() {
     let f = fx();
     let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
-    std::fs::write(f.notes().join("plano.md"), "v2").unwrap();
+    f.write("plano.md", "v2");
     f.rescan();
     f.take_events();
     // O front ainda tem v1 e só moveu um nó: nada de conflito nem de gravar.
     let saved = f.owner_save(g, &[]);
     assert_eq!(note_text(&saved, "n").unwrap(), "v2");
-    assert_eq!(read(&f.notes().join("plano.md")), "v2");
+    assert_eq!(f.read("plano.md"), "v2");
     assert!(f.take_events().is_empty());
 }
 
@@ -267,17 +376,15 @@ fn stale_unedited_front_adopts_the_disk() {
 fn editing_a_stale_version_is_a_conflict_and_nothing_is_written() {
     let f = fx();
     let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
-    std::fs::write(f.notes().join("plano.md"), "do disco").unwrap();
-    f.rescan();
-    f.take_events();
-    let mut mine = g.clone();
-    set_text(&mut mine, "n", "a minha");
+    f.write("plano.md", "do disco");
+    let mine = with_text(&g, "n", "a minha");
+    // O front editou sobre v1 sem ter visto a mudança.
     let saved = f.owner_save(mine.clone(), &[("n", &hash("v1"))]);
-    assert_eq!(read(&f.notes().join("plano.md")), "do disco");
+    assert_eq!(f.read("plano.md"), "do disco");
     assert_eq!(
         note_text(&saved, "n").unwrap(),
-        "do disco",
-        "o banco segue o disco"
+        "v1",
+        "nada entra no banco até o dono escolher"
     );
     assert_eq!(
         f.take_events(),
@@ -289,43 +396,69 @@ fn editing_a_stale_version_is_a_conflict_and_nothing_is_written() {
         }]
     );
     // Segue digitando com o aviso aberto: nada grava, a "minha" acompanha.
-    set_text(&mut mine, "n", "a minha, mais");
-    f.owner_save(mine, &[("n", &hash("v1"))]);
-    assert_eq!(read(&f.notes().join("plano.md")), "do disco");
+    f.owner_save(with_text(&g, "n", "a minha, mais"), &[("n", &hash("v1"))]);
+    assert_eq!(f.read("plano.md"), "do disco");
     assert!(matches!(f.state("n"), NoteStatus::Conflict { mine, .. } if mine == "a minha, mais"));
     // O disco muda de novo: o aviso fica, contra a mais nova.
-    std::fs::write(f.notes().join("plano.md"), "do disco 2").unwrap();
+    f.take_events();
+    f.write("plano.md", "do disco 2");
     f.rescan();
     assert!(matches!(
         &f.take_events()[..],
         [NoteEvent::Conflict { disk, .. }] if disk == "do disco 2"
     ));
+    assert_eq!(f.saved_text("n"), "v1");
     // Agente não escreve por cima enquanto o dono decide.
-    let before = f.store.get_orbit_graph("g").unwrap().unwrap().value;
-    let mut agent = before.clone();
-    set_text(&mut agent, "n", "do agente");
-    assert!(f.files.core_save(Some(&before), &mut agent, true).is_err());
+    let before = f.saved();
+    let mut agent = with_text(&before, "n", "do agente");
+    assert!(f.core_save(&before, &mut agent).is_err());
     // Manter a minha.
     assert_eq!(f.files.resolve("g", "n", true).unwrap(), "a minha, mais");
-    assert_eq!(read(&f.notes().join("plano.md")), "a minha, mais");
+    assert_eq!(f.read("plano.md"), "a minha, mais");
     assert_eq!(f.saved_text("n"), "a minha, mais");
     assert!(matches!(f.state("n"), NoteStatus::Disk { .. }));
     f.rescan();
     assert!(f.take_events().is_empty());
 }
 
+/// D1: o conflito pendente sobrevive ao fechar o app.
+#[test]
+fn pending_conflict_survives_a_restart_and_is_cleared_on_choice() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.write("plano.md", "fora");
+    f.owner_save(with_text(&g, "n", "minha"), &[("n", &hash("v1"))]);
+    // "Reabrir": outro NoteFiles sobre o mesmo banco.
+    let again = NoteFiles::new(
+        Arc::clone(&f.store),
+        || DEFAULT_ORBIT_NOTES_DIR.into(),
+        |_| {},
+        |_| {},
+    );
+    let stored = f.store.get_orbit_graph("g").unwrap().unwrap();
+    let st = again.states(&stored).unwrap();
+    assert!(
+        matches!(&st[0].status, NoteStatus::Conflict { disk, mine, .. } if disk == "fora" && mine == "minha")
+    );
+    let mut stored = f.store.get_orbit_graph("g").unwrap().unwrap();
+    again.open(&mut stored, &mut f.persist(true)).unwrap();
+    assert_eq!(note_text(&stored.value, "n").unwrap(), "v1");
+    assert_eq!(f.read("plano.md"), "fora");
+    assert_eq!(again.resolve("g", "n", false).unwrap(), "fora");
+    let link = &f.store.orbit_note_files("g").unwrap()[0];
+    assert!(link.conflict.is_none(), "a versão do dono sai do banco");
+}
+
 #[test]
 fn reload_drops_mine_and_keep_mine_checks_the_disk_again() {
     let f = fx();
     let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
-    std::fs::write(f.notes().join("plano.md"), "fora").unwrap();
-    let mut mine = g;
-    set_text(&mut mine, "n", "minha");
-    f.owner_save(mine, &[("n", &hash("v1"))]);
+    f.write("plano.md", "fora");
+    f.owner_save(with_text(&g, "n", "minha"), &[("n", &hash("v1"))]);
     // Mudou de novo entre o aviso e o clique: "manter" não grava às cegas.
-    std::fs::write(f.notes().join("plano.md"), "fora 2").unwrap();
+    f.write("plano.md", "fora 2");
     assert!(f.files.resolve("g", "n", true).is_err());
-    assert_eq!(read(&f.notes().join("plano.md")), "fora 2");
+    assert_eq!(f.read("plano.md"), "fora 2");
     // Recarregar: vale o disco, e a minha some (não é guardada).
     assert_eq!(f.files.resolve("g", "n", false).unwrap(), "fora 2");
     assert_eq!(f.saved_text("n"), "fora 2");
@@ -334,6 +467,89 @@ fn reload_drops_mine_and_keep_mine_checks_the_disk_again() {
         f.files.resolve("g", "n", false).is_err(),
         "sem conflito pendente"
     );
+}
+
+/// D2: nota com cadeado não aceita mudança de fora sozinha.
+#[test]
+fn locked_note_turns_outside_change_into_a_conflict() {
+    let f = fx();
+    f.owner_save(f.graph(vec![locked("n", "Regras", "do dono")]), &[]);
+    f.write("regras.md", "trocada por fora");
+    f.rescan();
+    assert_eq!(f.saved_text("n"), "do dono");
+    assert!(matches!(
+        &f.take_events()[..],
+        [NoteEvent::Conflict { disk, mine, .. }] if disk == "trocada por fora" && mine == "do dono"
+    ));
+    // Abrir e a lista também não deixam entrar.
+    assert_eq!(note_text(&f.open(), "n").unwrap(), "do dono");
+    assert_eq!(note_text(&f.refresh(), "n").unwrap(), "do dono");
+    assert_eq!(f.files.resolve("g", "n", true).unwrap(), "do dono");
+    assert_eq!(f.read("regras.md"), "do dono");
+}
+
+/// A1: escrita do core parte do texto que ela leu; nota que ela não mexeu
+/// adota o disco e nunca reverte, nem depois de uma falha parcial.
+#[test]
+fn core_write_never_reverts_an_untouched_note() {
+    let f = fx();
+    f.owner_save(
+        f.graph(vec![note("c", "C", "c0"), note("m", "M", "m0")]),
+        &[],
+    );
+    f.write("c.md", "c de fora");
+    f.write("m.md", "m de fora");
+    let before = f.saved();
+    let mut changed = with_text(&before, "m", "m do agente");
+    assert!(f.core_save(&before, &mut changed).is_err());
+    assert_eq!(
+        changed,
+        with_text(&before, "m", "m do agente"),
+        "falha devolve o grafo como veio"
+    );
+    assert_eq!(f.saved_text("c"), "c0", "nada foi gravado no banco");
+    assert_eq!(f.read("m.md"), "m de fora");
+    f.rescan();
+    assert_eq!(f.saved_text("c"), "c de fora");
+    let before = f.saved();
+    let mut same = before.clone();
+    f.core_save(&before, &mut same).unwrap();
+    assert_eq!(f.read("c.md"), "c de fora");
+    assert_eq!(f.saved_text("c"), "c de fora");
+    // Mesmo sem o rescan no meio: o core parte de um grafo velho (c0) e não
+    // mexe em C — adota o disco, não grava c0 de volta.
+    f.write("c.md", "c de fora 2");
+    let stale = f.graph(vec![
+        note("c", "C", "c de fora"),
+        note("m", "M", "m de fora"),
+    ]);
+    let mut stale_after = stale.clone();
+    f.core_save(&stale, &mut stale_after).unwrap();
+    assert_eq!(f.read("c.md"), "c de fora 2");
+    assert_eq!(f.saved_text("c"), "c de fora 2");
+}
+
+#[test]
+fn core_write_goes_to_disk_and_refuses_over_an_unseen_change() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    let before = f.saved();
+    let mut agent = with_text(&before, "n", "do agente");
+    f.core_save(&before, &mut agent).unwrap();
+    assert_eq!(f.read("plano.md"), "do agente");
+    f.rescan();
+    assert!(
+        f.take_events().is_empty(),
+        "escrita do agente não é 'mudou fora'"
+    );
+    // O disco mudou e o watcher ainda não viu: o agente não grava por cima.
+    f.write("plano.md", "fora");
+    let mut again = with_text(&agent, "n", "do agente 2");
+    assert!(f.core_save(&agent, &mut again).is_err());
+    assert_eq!(f.read("plano.md"), "fora");
+    assert_eq!(f.saved_text("n"), "do agente", "banco não gravou");
+    f.rescan();
+    assert_eq!(f.saved_text("n"), "fora");
 }
 
 #[test]
@@ -354,16 +570,18 @@ fn deleted_file_keeps_last_text_and_can_be_rewritten_or_removed() {
     );
     // O front não edita; se mandar outro texto, fica o último visto e nada
     // é recriado sozinho.
-    let mut edited = g.clone();
-    set_text(&mut edited, "n", "outro");
-    let saved = f.owner_save(edited, &[]);
+    let saved = f.owner_save(with_text(&g, "n", "outro"), &[]);
     assert_eq!(note_text(&saved, "n").unwrap(), "último");
     assert!(!f.notes().join("plano.md").exists());
     f.rescan();
     assert!(f.take_events().is_empty(), "um aviso só");
+    // Agente não escreve nela.
+    let before = f.saved();
+    let mut agent = with_text(&before, "n", "do agente");
+    assert!(f.core_save(&before, &mut agent).is_err());
     // Gravar de novo.
     assert_eq!(f.files.rewrite("g", "n").unwrap(), ".tyba/notas/plano.md");
-    assert_eq!(read(&f.notes().join("plano.md")), "último");
+    assert_eq!(f.read("plano.md"), "último");
     assert!(!f.files.is_missing("g", "n"));
     // Remover nó: sai do grafo; o arquivo é do dono e fica.
     let after = f.files.remove("g", "n").unwrap();
@@ -384,27 +602,78 @@ fn moved_file_with_same_text_is_followed() {
         "{ev:?}"
     );
     assert!(!f.files.is_missing("g", "n"));
-    assert_eq!(
-        f.store.get_orbit_graph("g").unwrap().unwrap().value.nodes[0].title,
-        "roteiro"
+    assert_eq!(f.saved().nodes[0].title, "roteiro");
+}
+
+/// A7: nota vazia ou texto que casa com mais de um arquivo não é seguida.
+#[test]
+fn ambiguous_or_empty_move_is_not_followed() {
+    let f = fx();
+    f.owner_save(
+        f.graph(vec![note("v", "Vazia", ""), note("n", "Plano", "igual")]),
+        &[],
     );
+    std::fs::remove_file(f.notes().join("vazia.md")).unwrap();
+    f.write("qualquer.md", "");
+    std::fs::remove_file(f.notes().join("plano.md")).unwrap();
+    f.write("a.md", "igual");
+    f.write("b.md", "igual");
+    f.rescan();
+    assert!(f.files.is_missing("g", "v"));
+    assert!(f.files.is_missing("g", "n"));
+    assert_eq!(f.saved().nodes[1].title, "Plano");
+}
+
+/// A8: o nó que volta (⌘Z) reaproveita o `.md` que ele deixou.
+#[test]
+fn node_restored_with_undo_reuses_its_own_file() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "texto")]), &[]);
+    let mut without = g.clone();
+    without.nodes.clear();
+    f.owner_save(without, &[]);
+    assert!(f.notes().join("plano.md").exists());
+    f.owner_save(g, &[]);
+    assert!(!f.notes().join("plano-2.md").exists());
+    assert_eq!(f.store.orbit_note_files("g").unwrap()[0].file, "plano.md");
+    // Conteúdo diferente não é dele: nome novo, sem tocar no arquivo.
+    let other = fx();
+    std::fs::create_dir_all(other.notes()).unwrap();
+    other.write("plano.md", "de outra coisa");
+    other.owner_save(other.graph(vec![note("n", "Plano", "texto")]), &[]);
+    assert_eq!(other.read("plano.md"), "de outra coisa");
+    assert_eq!(other.read("plano-2.md"), "texto");
 }
 
 #[test]
 fn renaming_the_node_renames_the_file_without_overwriting() {
     let f = fx();
     let mut g = f.owner_save(f.graph(vec![note("n", "Plano", "p")]), &[]);
-    std::fs::write(f.notes().join("roteiro.md"), "de outro").unwrap();
+    f.write("roteiro.md", "de outro");
     g.nodes[0].title = "Roteiro".into();
     f.owner_save(g.clone(), &[]);
     assert!(!f.notes().join("plano.md").exists(), "sem órfão");
-    assert_eq!(read(&f.notes().join("roteiro.md")), "de outro");
-    assert_eq!(read(&f.notes().join("roteiro-2.md")), "p");
-    // Salvar de novo com o mesmo título não renomeia outra vez.
+    assert_eq!(f.read("roteiro.md"), "de outro");
+    assert_eq!(f.read("roteiro-2.md"), "p");
     f.owner_save(g, &[]);
     assert!(f.notes().join("roteiro-2.md").exists());
     f.rescan();
     assert!(f.take_events().is_empty());
+}
+
+#[test]
+fn rename_without_hard_link_never_overwrites() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.md");
+    let b = tmp.path().join("b.md");
+    std::fs::write(&a, "a").unwrap();
+    std::fs::write(&b, "b").unwrap();
+    assert!(rename_no_clobber(&a, &b).is_err());
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "b");
+    let c = tmp.path().join("c.md");
+    rename_no_clobber(&a, &c).unwrap();
+    assert!(!a.exists());
+    assert_eq!(std::fs::read_to_string(&c).unwrap(), "a");
 }
 
 #[test]
@@ -414,8 +683,7 @@ fn removed_note_unlinks_but_keeps_the_file() {
     let mut without = g;
     without.nodes.retain(|n| n.id != "a");
     f.owner_save(without, &[]);
-    let links = f.store.orbit_note_files("g").unwrap();
-    assert_eq!(links.len(), 1);
+    assert_eq!(f.store.orbit_note_files("g").unwrap().len(), 1);
     assert!(f.notes().join("a.md").exists());
 }
 
@@ -424,28 +692,80 @@ fn notes_dir_comes_from_config_and_never_leaves_the_graph() {
     let f = fx();
     *f.rel.lock() = "docs/notas".into();
     f.owner_save(f.graph(vec![note("n", "Plano", "x")]), &[]);
-    assert_eq!(read(&f.root.join("docs/notas/plano.md")), "x");
-    // Valor inválido (absoluto, ..) cai no padrão; o vínculo velho não vale
-    // mais e a nota grava na pasta nova.
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("docs/notas/plano.md")).unwrap(),
+        "x"
+    );
     *f.rel.lock() = "../fora".into();
-    let g = f.store.get_orbit_graph("g").unwrap().unwrap().value;
-    f.owner_save(g, &[]);
-    assert_eq!(read(&f.notes().join("plano.md")), "x");
+    f.owner_save(f.saved(), &[]);
+    assert_eq!(f.read("plano.md"), "x");
     assert!(!f.root.parent().unwrap().join("fora").exists());
 }
 
+/// A2 e A6: pasta recusada vira estado `error` com evento e caminho
+/// relativo; o texto do dono não volta; o agente recebe falha.
 #[cfg(unix)]
 #[test]
-fn symlinked_notes_dir_is_refused_and_nothing_is_written_outside() {
+fn symlinked_notes_dir_is_refused_visibly_and_nothing_is_written_outside() {
     let f = fx();
     let outside = f.root.parent().unwrap().join("fora");
     std::fs::create_dir(&outside).unwrap();
     std::fs::create_dir(f.root.join(".tyba")).unwrap();
     std::os::unix::fs::symlink(&outside, f.notes()).unwrap();
-    f.owner_save(f.graph(vec![note("n", "Plano", "segredo")]), &[]);
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "segredo")]), &[]);
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    let NoteStatus::Error { message } = f.state("n") else {
+        panic!("{:?}", f.state("n"))
+    };
+    assert!(message.starts_with(".tyba/notas:"), "{message}");
+    assert!(!message.contains(&*f.root.to_string_lossy()), "{message}");
+    assert!(matches!(&f.take_events()[..], [NoteEvent::Error { .. }]));
+    let saved = f.owner_save(with_text(&g, "n", "editado"), &[]);
+    assert_eq!(note_text(&saved, "n").unwrap(), "editado");
+    assert!(f.take_events().is_empty(), "mesmo erro, um aviso só");
+    let before = f.saved();
+    let mut agent = with_text(&before, "n", "do agente");
+    assert!(f.core_save(&before, &mut agent).is_err());
+}
+
+/// A2: erro de leitura não reverte o texto do dono; quando o arquivo volta
+/// a ser legível, o que divergiu vira conflito, não adoção do disco.
+#[test]
+fn read_error_keeps_owner_text_and_becomes_a_conflict_on_return() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.write("plano.md", "binário \u{1}");
+    let saved = f.owner_save(with_text(&g, "n", "editado no erro"), &[]);
+    assert_eq!(note_text(&saved, "n").unwrap(), "editado no erro");
     assert!(matches!(f.state("n"), NoteStatus::Error { .. }));
-    assert_eq!(f.saved_text("n"), "segredo", "fica no banco");
+    let ev = f.take_events();
+    assert!(matches!(&ev[..], [NoteEvent::Error { message, .. }] if message.contains("plano.md")));
+    // Agente que tenta escrever recebe falha.
+    let before = f.saved();
+    let mut agent = with_text(&before, "n", "do agente");
+    assert!(f.core_save(&before, &mut agent).is_err());
+    // O arquivo volta legível com outro texto: conflito, nada se perde.
+    f.write("plano.md", "consertado fora");
+    f.rescan();
+    assert_eq!(f.saved_text("n"), "editado no erro");
+    assert!(matches!(
+        f.state("n"),
+        NoteStatus::Conflict { disk, mine, .. } if disk == "consertado fora" && mine == "editado no erro"
+    ));
+}
+
+#[test]
+fn huge_file_is_not_loaded() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "pequena")]), &[]);
+    let big = "x".repeat(MAX_NOTE_BYTES as usize + 1);
+    f.write("plano.md", &big);
+    f.rescan();
+    assert_eq!(f.saved_text("n"), "pequena");
+    let NoteStatus::Error { message } = f.state("n") else {
+        panic!()
+    };
+    assert!(!message.contains(&*f.root.to_string_lossy()), "{message}");
 }
 
 #[cfg(unix)]
@@ -459,53 +779,23 @@ fn symlinked_note_file_pointing_outside_is_not_followed() {
     std::os::unix::fs::symlink(&outside, f.notes().join("plano.md")).unwrap();
     f.rescan();
     assert_eq!(f.saved_text("n"), "v1", "não lê pelo link");
-    let mut g = f.store.get_orbit_graph("g").unwrap().unwrap().value;
-    set_text(&mut g, "n", "v2");
-    f.owner_save(g, &[("n", &hash("v1"))]);
-    assert_eq!(read(&outside), "de fora da pasta", "não grava pelo link");
-}
-
-#[test]
-fn huge_file_is_not_loaded() {
-    let f = fx();
-    f.owner_save(f.graph(vec![note("n", "Plano", "pequena")]), &[]);
-    let big = "x".repeat(MAX_NOTE_BYTES as usize + 1);
-    std::fs::write(f.notes().join("plano.md"), &big).unwrap();
-    f.rescan();
-    assert_eq!(f.saved_text("n"), "pequena");
-    assert!(matches!(f.state("n"), NoteStatus::Error { .. }));
-}
-
-#[test]
-fn core_write_goes_to_disk_and_refuses_over_an_unseen_change() {
-    let f = fx();
-    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
-    let before = f.store.get_orbit_graph("g").unwrap().unwrap().value;
-    let mut agent = before.clone();
-    set_text(&mut agent, "n", "do agente");
-    f.files.core_save(Some(&before), &mut agent, true).unwrap();
-    assert_eq!(read(&f.notes().join("plano.md")), "do agente");
-    f.store.save_orbit_graph(&agent, true, None).unwrap();
-    f.rescan();
-    assert!(
-        f.take_events().is_empty(),
-        "escrita do agente não é 'mudou fora'"
+    let NoteStatus::Error { message } = f.state("n") else {
+        panic!()
+    };
+    assert!(message.contains("fora da pasta das notas"), "{message}");
+    f.owner_save(with_text(&f.saved(), "n", "v2"), &[("n", &hash("v1"))]);
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "de fora da pasta",
+        "não grava pelo link"
     );
-    // O disco mudou e o watcher ainda não viu: o agente não grava por cima.
-    std::fs::write(f.notes().join("plano.md"), "fora").unwrap();
-    let mut again = agent.clone();
-    set_text(&mut again, "n", "do agente 2");
-    assert!(f.files.core_save(Some(&agent), &mut again, true).is_err());
-    assert_eq!(read(&f.notes().join("plano.md")), "fora");
-    f.rescan();
-    assert_eq!(f.saved_text("n"), "fora");
 }
 
 #[test]
 fn template_or_import_note_gets_its_own_file() {
     let f = fx();
     f.owner_save(f.graph(vec![note("n", "Plano", "a")]), &[]);
-    let before = f.store.get_orbit_graph("g").unwrap().unwrap().value;
+    let before = f.saved();
     let mut after = before.clone();
     after.nodes.push(note("m", "Plano", "do molde"));
     after.edges.push(Edge {
@@ -514,9 +804,9 @@ fn template_or_import_note_gets_its_own_file() {
         to: "m".into(),
         kind: EdgeKind::Context,
     });
-    f.files.core_save(Some(&before), &mut after, true).unwrap();
-    assert_eq!(read(&f.notes().join("plano.md")), "a");
-    assert_eq!(read(&f.notes().join("plano-2.md")), "do molde");
+    f.core_save(&before, &mut after).unwrap();
+    assert_eq!(f.read("plano.md"), "a");
+    assert_eq!(f.read("plano-2.md"), "do molde");
     assert_eq!(
         f.files.path("g", &after.dir, "m"),
         Some(f.notes().join("plano-2.md"))

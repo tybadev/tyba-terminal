@@ -330,6 +330,7 @@ export type NoteState = { nodeId: string; hash: string } & NoteStatus;
 export const NOTE_CHANGED_EVENT = "orbit://note-changed";
 export const NOTE_CONFLICT_EVENT = "orbit://note-conflict";
 export const NOTE_MISSING_EVENT = "orbit://note-missing";
+export const NOTE_ERROR_EVENT = "orbit://note-error";
 
 export type NoteEvent =
   | {
@@ -342,7 +343,8 @@ export type NoteEvent =
       hash: string;
     }
   | { type: "conflict"; graphId: string; nodeId: string; disk: string; mine: string }
-  | { type: "missing"; graphId: string; nodeId: string; path: string };
+  | { type: "missing"; graphId: string; nodeId: string; path: string }
+  | { type: "error"; graphId: string; nodeId: string; message: string };
 
 export const noteStates = (graphId: string) =>
   invoke<NoteState[]>("orbit_note_states", { graphId });

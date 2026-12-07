@@ -2674,12 +2674,23 @@ impl<H: RunHost> Runs<H> {
         let _ = self.note_files.set(files);
     }
 
-    /// Escrita do core numa nota do grafo salvo: antes do banco, o `.md`
-    /// ([`super::note_file::NoteFiles::core_save`]).
-    fn sync_notes(&self, before: &Graph, graph: &mut Graph, consented: bool) -> Result<(), String> {
+    /// Escrita do core no grafo salvo: o `.md` e o banco juntos, sob o lock
+    /// das notas ([`super::note_file::NoteFiles::core_save`]). `before` é o
+    /// grafo de onde a escrita partiu.
+    fn save_with_notes(
+        &self,
+        before: &Graph,
+        graph: &mut Graph,
+        consented: bool,
+    ) -> Result<(), String> {
+        let mut persist = |g: &Graph| {
+            self.store
+                .save_orbit_graph(g, consented, None)
+                .map_err(|e| e.to_string())
+        };
         match self.note_files.get() {
-            Some(files) => files.core_save(Some(before), graph, consented),
-            None => Ok(()),
+            Some(files) => files.core_save(Some(before), graph, consented, &mut persist),
+            None => persist(graph),
         }
     }
 
@@ -5587,10 +5598,7 @@ impl<H: RunHost> Runs<H> {
                     .list_orbit_integrations()
                     .map_err(|e| e.to_string())?;
                 super::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
-                self.sync_notes(&before, &mut graph, stored.consented)?;
-                self.store
-                    .save_orbit_graph(&graph, stored.consented, None)
-                    .map_err(|e| e.to_string())?;
+                self.save_with_notes(&before, &mut graph, stored.consented)?;
             }
             _ => {
                 if let Some(c) = a.sched.run.created.iter_mut().find(|c| c.node.id == node) {
@@ -5928,10 +5936,7 @@ impl<H: RunHost> Runs<H> {
                 .list_orbit_integrations()
                 .map_err(|e| e.to_string())?;
             super::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
-            self.sync_notes(&before, &mut graph, stored.consented)?;
-            self.store
-                .save_orbit_graph(&graph, stored.consented, None)
-                .map_err(|e| e.to_string())?;
+            self.save_with_notes(&before, &mut graph, stored.consented)?;
             // O grafo do run também a vê: os nós criados depois desviam dela.
             match a.graph.nodes.iter_mut().find(|n| n.id == note.id) {
                 Some(n) => n.kind = note.kind.clone(),
@@ -6023,10 +6028,7 @@ impl<H: RunHost> Runs<H> {
             let before = stored.value.clone();
             let mut saved = stored.value;
             blank(&mut saved.nodes);
-            self.sync_notes(&before, &mut saved, stored.consented)?;
-            self.store
-                .save_orbit_graph(&saved, stored.consented, None)
-                .map_err(|e| e.to_string())
+            self.save_with_notes(&before, &mut saved, stored.consented)
         };
         if let Err(e) = save() {
             eprintln!("[orbit] zerar a nota de plano no ▶: {e}");
@@ -10698,8 +10700,14 @@ mod tests {
             |_| {},
             |_| {},
         );
-        files.core_save(None, &mut g, true).unwrap();
-        runs.store.save_orbit_graph(&g, true, None).unwrap();
+        let store = Arc::clone(&runs.store);
+        files
+            .core_save(None, &mut g, true, &mut |g| {
+                store
+                    .save_orbit_graph(g, true, None)
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
         runs.set_note_files(files);
         let run = runs.start_now(g, vec![]).unwrap();
         let run = wait_finished(&runs, &run.id);

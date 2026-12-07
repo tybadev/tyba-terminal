@@ -11321,13 +11321,15 @@ fn orbit_list_graphs(
             .get_orbit_graph(&graph.id)
             .map_err(|e| e.to_string())?;
         let Some(mut stored) = stored else { continue };
-        match notes.refresh(&mut stored) {
-            Ok(true) => state
+        let consented = stored.consented;
+        let r = notes.refresh(&mut stored, &mut |g| {
+            state
                 .store
-                .save_orbit_graph(&stored.value, stored.consented, None)
-                .map_err(|e| e.to_string())?,
-            Ok(false) => {}
-            Err(e) => eprintln!("[orbit] notas do grafo {}: {e}", graph.id),
+                .save_orbit_graph(g, consented, None)
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = r {
+            eprintln!("[orbit] notas do grafo {}: {e}", graph.id);
         }
         out.push(stored.value);
     }
@@ -11350,11 +11352,16 @@ fn orbit_get_graph(
     else {
         return Ok(None);
     };
-    if notes.open(&mut stored)? {
+    let consented = stored.consented;
+    let mut wrote = false;
+    notes.open(&mut stored, &mut |g| {
+        wrote = true;
         state
             .store
-            .save_orbit_graph(&stored.value, stored.consented, None)
-            .map_err(|e| e.to_string())?;
+            .save_orbit_graph(g, consented, None)
+            .map_err(|e| e.to_string())
+    })?;
+    if wrote {
         let mut stripped = stored.value.clone();
         orbit::secret::strip(&mut stripped);
         runs.graph_saved(&stripped);
@@ -11441,18 +11448,14 @@ fn orbit_save_graph(
         .store
         .get_orbit_graph(&graph.id)
         .map_err(|e| e.to_string())?;
-    // B5: o texto das notas é acertado com o `.md` antes do banco (o disco
-    // vence; conflito não grava e vira evento).
-    let mut graph = graph;
-    notes.owner_save(
-        before.as_ref().map(|b| &b.value),
-        &mut graph,
-        &note_bases.unwrap_or_default(),
-    )?;
-    state
-        .store
-        .save_orbit_graph(&graph, true, None)
-        .map_err(|e| e.to_string())?;
+    // B5: o texto das notas é acertado com o `.md` e gravado no banco sob o
+    // mesmo lock (o disco vence; conflito não grava e vira evento).
+    let graph = notes.owner_save(graph, &note_bases.unwrap_or_default(), &mut |g| {
+        state
+            .store
+            .save_orbit_graph(g, true, None)
+            .map_err(|e| e.to_string())
+    })?;
     // O que o front manda nunca traz valor de secreta (o run segura o dele).
     let mut stripped = graph.clone();
     orbit::secret::strip(&mut stripped);
@@ -11827,11 +11830,13 @@ fn orbit_apply_template(
         Some(&before),
         &mut graph,
         stored.consented,
+        &mut |g| {
+            state
+                .store
+                .save_orbit_graph(g, stored.consented, None)
+                .map_err(|e| e.to_string())
+        },
     )?;
-    state
-        .store
-        .save_orbit_graph(&graph, stored.consented, None)
-        .map_err(|e| e.to_string())?;
     runs.graph_saved(&graph);
     Ok(graph)
 }
@@ -12109,11 +12114,12 @@ fn orbit_keep_created(
         .list_orbit_integrations()
         .map_err(|e| e.to_string())?;
     orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
-    notes.core_save(Some(&before), &mut graph, true)?;
-    state
-        .store
-        .save_orbit_graph(&graph, true, None)
-        .map_err(|e| e.to_string())?;
+    notes.core_save(Some(&before), &mut graph, true, &mut |g| {
+        state
+            .store
+            .save_orbit_graph(g, true, None)
+            .map_err(|e| e.to_string())
+    })?;
     let ids: Vec<String> = created.into_iter().map(|c| c.node.id).collect();
     runs.mark_kept(&run_id, &ids);
     Ok(graph)
@@ -12487,11 +12493,13 @@ fn orbit_import_confirm(
         .get_orbit_graph(&imported.graph.id)
         .map_err(|e| e.to_string())?
         .map(|s| s.value);
-    notes.core_save(before.as_ref(), &mut imported.graph, true)?;
-    state
-        .store
-        .save_orbit_graph(&imported.graph, true, Some(&imported.hash))
-        .map_err(|e| e.to_string())?;
+    let hash = imported.hash.clone();
+    notes.core_save(before.as_ref(), &mut imported.graph, true, &mut |g| {
+        state
+            .store
+            .save_orbit_graph(g, true, Some(&hash))
+            .map_err(|e| e.to_string())
+    })?;
     Ok(imported.graph.id)
 }
 
