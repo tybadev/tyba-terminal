@@ -371,6 +371,35 @@ export function roleUsage(
   return { nodes, graphs: inGraphs };
 }
 
+// ------------------------------------------------------------- moldes
+
+/**
+ * Molde (partitura): nós guardados para reaplicar em qualquer grafo desta
+ * máquina. A pasta de cada nó é relativa à do grafo de origem (`""` é a
+ * própria) e a posição é relativa ao canto da seleção.
+ */
+export interface Template {
+  id: string;
+  name: string;
+  nodes: OrbitNode[];
+  edges: OrbitEdge[];
+}
+
+export const listTemplates = () => invoke<Template[]>("orbit_list_templates");
+
+/** O core lê o grafo do banco: grave o que está no debounce antes. */
+export const saveTemplate = (graphId: string, nodeIds: string[], name: string) =>
+  invoke<Template>("orbit_save_template", { graphId, nodeIds, name });
+
+export const renameTemplate = (id: string, name: string) =>
+  invoke<void>("orbit_rename_template", { id, name });
+
+export const deleteTemplate = (id: string) => invoke<void>("orbit_delete_template", { id });
+
+/** Aplica com o canto da seleção em `at`; devolve o grafo já gravado. */
+export const applyTemplate = (graphId: string, templateId: string, at: { x: number; y: number }) =>
+  invoke<Graph>("orbit_apply_template", { graphId, templateId, at });
+
 /** A primeira linha com texto das instruções, para a lista do seletor. */
 export const roleSummary = (instructions: string): string =>
   instructions

@@ -260,6 +260,19 @@ fn secret_fields(graph: &Graph, integrations: &[Integration], roles: &[Role]) ->
     found
 }
 
+/// Cada nó executável fica com a própria pasta, mesmo o que herdava a
+/// padrão do grafo (o arquivo e o molde levam a pasta de cada nó).
+pub(crate) fn pin_dirs(graph: &mut Graph) {
+    let fallback = graph.dir.clone();
+    for node in graph.nodes.iter_mut() {
+        if let Some(dir) = node.kind.dir_mut() {
+            if dir.is_empty() {
+                dir.clone_from(&fallback);
+            }
+        }
+    }
+}
+
 /// Gera o TOML do grafo com as integrações que ele usa e os papéis dos
 /// agentes dele que existem na biblioteca (papel que é só rótulo não vai).
 /// Devolve também o que o front avisa: variáveis zeradas e campos com
@@ -270,15 +283,7 @@ pub fn export_toml(
     roles: &[Role],
 ) -> Result<(String, ExportReport), ExportError> {
     let mut graph = graph.clone();
-    // Cada nó sai com a própria pasta, mesmo o que herdava a padrão.
-    let fallback = graph.dir.clone();
-    for node in graph.nodes.iter_mut() {
-        if let Some(dir) = node.kind.dir_mut() {
-            if dir.is_empty() {
-                dir.clone_from(&fallback);
-            }
-        }
-    }
+    pin_dirs(&mut graph);
     // Secreta sai só com o nome (em `secrets`), sem valor.
     super::secret::strip(&mut graph);
     let mut cleared = Vec::new();

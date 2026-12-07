@@ -287,6 +287,12 @@ CREATE TABLE IF NOT EXISTS orbit_role (
     updated_at_ms INTEGER NOT NULL,
     imported_hash TEXT
 );
+CREATE TABLE IF NOT EXISTS orbit_template (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    body_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS orbit_run (
     id TEXT PRIMARY KEY,
     graph_id TEXT NOT NULL,
@@ -3609,6 +3615,66 @@ impl Store {
                 return Err(e.into());
             }
         }
+        Ok(())
+    }
+
+    /// Os moldes desta máquina, por nome (sem diferenciar caixa).
+    pub fn list_orbit_templates(
+        &self,
+    ) -> Result<Vec<crate::orbit::template::Template>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT body_json FROM orbit_template ORDER BY name COLLATE NOCASE")?;
+        let bodies = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(bodies
+            .iter()
+            .map(|b| serde_json::from_str(b))
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn get_orbit_template(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::orbit::template::Template>, StoreError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock();
+        let body = conn
+            .query_row(
+                "SELECT body_json FROM orbit_template WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+    }
+
+    /// Grava (ou substitui) o molde.
+    pub fn save_orbit_template(
+        &self,
+        template: &crate::orbit::template::Template,
+    ) -> Result<(), StoreError> {
+        let body = serde_json::to_string(template)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO orbit_template (id, name, body_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = ?2, body_json = ?3, updated_at_ms = ?4",
+            params![
+                template.id,
+                template.name,
+                body,
+                crate::approvals::now_ms() as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_orbit_template(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM orbit_template WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -8586,6 +8652,35 @@ mod tests {
         store.delete_orbit_role("qa").unwrap();
         assert_eq!(store.list_orbit_roles().unwrap().len(), 1);
         assert_eq!(store.get_orbit_role("qa").unwrap(), None);
+    }
+
+    /// Moldes (B4): a chave é o id, a lista sai por nome, regravar com outro
+    /// nome renomeia, apagar some.
+    #[test]
+    fn orbit_template_round_trip_rename_and_delete() {
+        use crate::orbit::template::Template;
+        let store = Store::open_in_memory().unwrap();
+        let t = |id: &str, name: &str| Template {
+            id: id.into(),
+            name: name.into(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        store.save_orbit_template(&t("t-1", "revisão")).unwrap();
+        store.save_orbit_template(&t("t-2", "Deploy")).unwrap();
+        assert_eq!(
+            store.list_orbit_templates().unwrap(),
+            vec![t("t-2", "Deploy"), t("t-1", "revisão")]
+        );
+        store.save_orbit_template(&t("t-1", "auditoria")).unwrap();
+        assert_eq!(
+            store.get_orbit_template("t-1").unwrap(),
+            Some(t("t-1", "auditoria"))
+        );
+        assert_eq!(store.list_orbit_templates().unwrap().len(), 2);
+        store.delete_orbit_template("t-1").unwrap();
+        assert_eq!(store.get_orbit_template("t-1").unwrap(), None);
+        assert_eq!(store.list_orbit_templates().unwrap().len(), 1);
     }
 
     #[test]
