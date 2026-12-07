@@ -36,6 +36,7 @@ import {
   memberState,
   moveMembers,
   nextWaitingTarget,
+  selectionFor,
   shownEdgeEnds,
   stackAt,
   ungroupLayout,
@@ -433,6 +434,15 @@ describe("criar e ligar (G1, G3)", () => {
       ["sintetizador", false],
       ["tarefa.md", true],
     ]);
+  });
+});
+
+describe("ir a um nó com grupos (gate B3)", () => {
+  test("membro: seleciona e enquadra o card, nunca o membro", () => {
+    const groups: OrbitGroup[] = [{ id: "grp", name: "G", members: ["a", "b"] }];
+    expect(selectionFor("b", groups)).toEqual({ node: null, group: "grp", frame: "grp" });
+    expect(selectionFor("s", groups)).toEqual({ node: "s", group: null, frame: "s" });
+    expect(selectionFor("a", [])).toEqual({ node: "a", group: null, frame: "a" });
   });
 });
 

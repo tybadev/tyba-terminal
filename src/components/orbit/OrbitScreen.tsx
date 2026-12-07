@@ -133,6 +133,7 @@ import {
   groupRect,
   groupsConsistent,
   memberIds,
+  selectionFor,
   stackAt,
   ungroupLayout,
 } from "@/lib/orbitGroups";
@@ -1117,6 +1118,7 @@ function OrbitInner({
   const editGroup = async (op: GroupOp, nodesNow?: OrbitFlowNode[]): Promise<Graph | null> => {
     if (!meta) return null;
     const graphId = meta.id;
+    let savedNow = false;
     try {
       // O core lê o grafo do banco: o que está na tela vai antes (o grafo novo
       // e vazio também). `nodesNow` são os nós que ainda não chegaram ao
@@ -1126,6 +1128,7 @@ function OrbitInner({
         const saved = JSON.stringify(fromFlow(meta, nodesNow, edgesRef.current));
         await noteFiles.save(JSON.parse(saved) as Graph);
         lastSaved.current = saved;
+        savedNow = true;
       } else {
         await flush(true);
       }
@@ -1186,7 +1189,11 @@ function OrbitInner({
       setError(null);
       return graph;
     } catch (e) {
-      if (graphIdRef.current === graphId) setError(t("orbitGroupError", { error: String(e) }));
+      if (graphIdRef.current === graphId) {
+        // O nó novo já está no banco: a tela adota o gravado (ele fica solto).
+        if (savedNow && nodesNow) setNodes(nodesNow);
+        setError(t("orbitGroupError", { error: String(e) }));
+      }
       return null;
     }
   };
@@ -1241,6 +1248,16 @@ function OrbitInner({
   useEffect(() => {
     if (drawer?.kind === "group" && !shownGroup) setDrawer(null);
   }, [drawer, shownGroup]);
+  /**
+   * Seleciona o nó a que se vai (`selectionFor`): o membro vira o card do
+   * grupo. Devolve o id que o canvas enquadra.
+   */
+  const selectOn = (nodeId: string): string => {
+    const pick = selectionFor(nodeId, groupsRef.current);
+    setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === pick.node })));
+    setSelectedGroups(new Set(pick.group ? [pick.group] : []));
+    return pick.frame;
+  };
   /** "Novo agente no grupo": o nó nasce no canto do card e entra no grupo. */
   const addNewToGroup = async (groupId: string) => {
     if (!meta) return;
@@ -1716,10 +1733,10 @@ function OrbitInner({
     setGoTo(null);
     dispatchRun({ type: "select", runId: goTo.runId });
     setFocusNode(goTo.nodeId);
-    setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === goTo.nodeId })));
+    const frame = selectOn(goTo.nodeId);
     // Um quadro depois: o canvas recém-montado mede os nós antes de enquadrar.
     requestAnimationFrame(() => {
-      void fitView({ nodes: [{ id: goTo.nodeId }], padding: 0.2, maxZoom: 1, duration: 200 });
+      void fitView({ nodes: [{ id: frame }], padding: 0.2, maxZoom: 1, duration: 200 });
     });
     // `switchTo` é refeito a cada render e fica fora; `want` diz o que já foi pedido.
   }, [goTo, meta, runView.runs, want.id, fitView]);
@@ -2215,10 +2232,7 @@ function OrbitInner({
                 runs={graphRuns}
                 drafts={drafts}
                 onDrafts={(ids) => setDrafts(new Set(ids))}
-                onSelect={(id) => {
-                  setSelectedGroups(new Set());
-                  setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === id })));
-                }}
+                onSelect={(id) => void selectOn(id)}
                 onEditing={setComposing}
                 selectedGroups={selectedGroups}
                 onSelectGroup={(groupId) => {
@@ -2392,8 +2406,8 @@ function OrbitInner({
               // "Abrir" na fila de atenção: o nó selecionado, enquadrado e
               // aberto (o mesmo do ir à sessão), para responder no prompt.
               setFocusNode(nodeId);
-              setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === nodeId })));
-              void fitView({ nodes: [{ id: nodeId }], padding: 0.2, maxZoom: 1, duration: 200 });
+              const frame = selectOn(nodeId);
+              void fitView({ nodes: [{ id: frame }], padding: 0.2, maxZoom: 1, duration: 200 });
             }}
           />
         )}

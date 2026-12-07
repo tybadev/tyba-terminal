@@ -522,3 +522,17 @@ export function groupArrival(
   }).length;
   return count > 0 ? { name: from.title, count } : null;
 }
+
+/**
+ * A seleção que "ir a um nó" deixa (fila de atenção, ir à sessão, Para): o
+ * nó solto, ou o card do grupo quando o nó é membro — membro escondido nunca
+ * fica selecionado (⌘D/⌘C copiariam o membro e o ⌘G seria recusado). `frame`
+ * é o que o canvas enquadra: o id do nó ou o do card.
+ */
+export function selectionFor(
+  nodeId: string,
+  groups: readonly OrbitGroup[],
+): { node: string | null; group: string | null; frame: string } {
+  const g = groups.find((x) => x.members.includes(nodeId));
+  return g ? { node: null, group: g.id, frame: g.id } : { node: nodeId, group: null, frame: nodeId };
+}
