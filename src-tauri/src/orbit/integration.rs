@@ -102,6 +102,7 @@ mod tests {
 
     fn graph() -> Graph {
         Graph {
+            groups: Vec::new(),
             id: "g".into(),
             name: "g".into(),
             dir: "/tmp".into(),

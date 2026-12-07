@@ -323,7 +323,7 @@ function OrbitInner({
 
   const [meta, setMeta] = useState<Pick<
     Graph,
-    "id" | "name" | "dir" | "variables" | "secrets"
+    "id" | "name" | "dir" | "variables" | "secrets" | "groups"
   > | null>(null);
   const [nodes, setNodes] = useState<OrbitFlowNode[]>([]);
   // O modelo de cada nó, sem a posição do xyflow: arrastar troca o objeto do
@@ -422,6 +422,8 @@ function OrbitInner({
           dir: graph.dir,
           variables: graph.variables,
           secrets: graph.secrets ?? [],
+          // Grupos (B3) passam adiante intactos até a tela deles existir.
+          groups: graph.groups,
         });
         setError(null);
         if (found) {
@@ -1020,6 +1022,7 @@ function OrbitInner({
         dir: graph.dir,
         variables: graph.variables,
         secrets: graph.secrets ?? [],
+        groups: graph.groups,
       };
       lastSaved.current = JSON.stringify(fromFlow(nextMeta, ns, flow.edges));
       // As notas novas já têm `.md` gravado pelo core: o texto não é edição do dono.

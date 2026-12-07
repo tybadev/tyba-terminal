@@ -284,7 +284,28 @@ export interface Graph {
   variables: Record<string, string>;
   /** Nomes de `variables` secretos: o valor vive no Keychain e chega vazio aqui. */
   secrets?: string[];
+  /**
+   * Grupos (B3): molduras sobre nós Agente. Uma ligação pode ter o id do
+   * grupo em `from`/`to`; o core a desdobra numa por membro. Ausente: nenhum.
+   */
+  groups?: OrbitGroup[];
 }
+
+export interface OrbitGroup {
+  id: string;
+  name: string;
+  /** Ids dos nós Agente, na ordem das linhas (até 8). */
+  members: string[];
+}
+
+/** O que o dono faz num grupo; o core aplica no grafo gravado. */
+export type GroupOp =
+  | { op: "create"; nodeIds: string[]; name?: string }
+  | { op: "rename"; groupId: string; name: string }
+  | { op: "addMember"; groupId: string; nodeId: string }
+  | { op: "removeMember"; groupId: string; nodeId: string }
+  | { op: "reorder"; groupId: string; members: string[] }
+  | { op: "ungroup"; groupId: string };
 
 export type Trigger = { type: "onInput"; kind: EdgeKind } | { type: "manual" };
 
@@ -494,6 +515,10 @@ export const deleteTemplate = (id: string) => invoke<void>("orbit_delete_templat
 /** Aplica com o canto da seleção em `at`; devolve o grafo já gravado. */
 export const applyTemplate = (graphId: string, templateId: string, at: { x: number; y: number }) =>
   invoke<Graph>("orbit_apply_template", { graphId, templateId, at });
+
+/** Grava o que está no debounce antes e adota o grafo devolvido, como no molde. */
+export const groupEdit = (graphId: string, op: GroupOp) =>
+  invoke<Graph>("orbit_group_edit", { graphId, op });
 
 /** A primeira linha com texto das instruções, para a lista do seletor. */
 export const roleSummary = (instructions: string): string =>
@@ -833,7 +858,7 @@ export interface FlowEdgeLike {
  * resto do nó sai do `data`.
  */
 export function fromFlow(
-  base: Pick<Graph, "id" | "name" | "dir" | "variables" | "secrets">,
+  base: Pick<Graph, "id" | "name" | "dir" | "variables" | "secrets" | "groups">,
   nodes: readonly Pick<FlowNode, "id" | "position" | "width" | "height" | "data">[],
   edges: readonly FlowEdgeLike[],
 ): Graph {
@@ -843,6 +868,11 @@ export function fromFlow(
     dir: base.dir,
     variables: { ...base.variables },
     ...(base.secrets ? { secrets: [...base.secrets] } : {}),
+    // Grupos (B3): a tela ainda não os edita, só os devolve ao core.
+    // Contrato: `meta.groups` não entra no retrato do ⌘Z; quem adotar o
+    // grafo de `groupEdit` (create/ungroup) ou de molde com grupo precisa
+    // levar os grupos ao retrato, senão o ⌘Z volta ligação de grupo sem grupo.
+    ...(base.groups ? { groups: base.groups.map((g) => ({ ...g, members: [...g.members] })) } : {}),
     nodes: nodes.map((n) => ({
       ...n.data.node,
       id: n.id,
@@ -1577,6 +1607,18 @@ export const runDiscardNode = (runId: string, nodeId: string) =>
  */
 export const runRestartNode = (runId: string, nodeId: string) =>
   invoke<void>("orbit_run_restart_node", { runId, nodeId });
+
+/** "↻ o que falhou" do grupo: quem rodou de novo e quem não subiu, com o motivo. */
+export const runRerunGroup = (runId: string, groupId: string) =>
+  invoke<{
+    rerun: string[];
+    refused: { nodeId: string; reason: string }[];
+    /** Parados com ■: seguem segurando o destino ("b está parado e segura o destino"). */
+    stopped: string[];
+  }>(
+    "orbit_run_rerun_group",
+    { runId, groupId },
+  );
 
 export const runGet = (runId: string) => invoke<Run | null>("orbit_run_get", { runId });
 

@@ -421,6 +421,7 @@ fn two_real_claudes_talk_through_the_orbit_queue() {
         Some(dir.path().join("runs")),
     );
     let graph = Graph {
+        groups: Vec::new(),
         id: "g-e2e".into(),
         name: "conversa".into(),
         dir: work.to_string_lossy().into_owned(),

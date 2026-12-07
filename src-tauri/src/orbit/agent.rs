@@ -92,7 +92,9 @@ pub struct PromptParts<'a> {
     pub role: Option<(&'a str, &'a str)>,
     pub task: &'a str,
     pub contexts: &'a [(String, String)],
-    pub inputs: &'a [(EdgeKind, PathBuf)],
+    /// Tipo, arquivo e, quando conta, quem mandou (o membro do grupo: a
+    /// saída do grupo chega como um arquivo por membro, B3).
+    pub inputs: &'a [(EdgeKind, PathBuf, Option<String>)],
     /// Uma linha por nó ligado ([`linked_lines`]).
     pub links: &'a [String],
 }
@@ -145,8 +147,15 @@ pub fn build_prompt(parts: &PromptParts) -> String {
         out.push_str("\n\n");
     }
     out.push_str("Entradas (arquivos em $TYBA_IN):");
-    for (kind, path) in parts.inputs {
-        out.push_str(&format!("\n- {} ({})", path.display(), kind_label(*kind)));
+    for (kind, path, from) in parts.inputs {
+        match from {
+            Some(from) => out.push_str(&format!(
+                "\n- {} ({} de {from})",
+                path.display(),
+                kind_label(*kind)
+            )),
+            None => out.push_str(&format!("\n- {} ({})", path.display(), kind_label(*kind))),
+        }
     }
     out
 }
@@ -717,11 +726,12 @@ mod tests {
     }
 
     fn prompt(task: &str, contexts: &[(String, String)], inputs: &[(EdgeKind, PathBuf)]) -> String {
+        let inputs: Vec<_> = inputs.iter().map(|(k, p)| (*k, p.clone(), None)).collect();
         build_prompt(&PromptParts {
             role: None,
             task,
             contexts,
-            inputs,
+            inputs: &inputs,
             links: &[],
         })
     }
@@ -774,7 +784,7 @@ mod tests {
             role: Some(("Revisor", "Você revisa o diff de outro agente.\n")),
             task: "Revise o diff contra main.\n",
             contexts: &[("Contexto".into(), "pronto".into())],
-            inputs: &[(EdgeKind::Context, PathBuf::from("/r/in/context.md"))],
+            inputs: &[(EdgeKind::Context, PathBuf::from("/r/in/context.md"), None)],
             links: &links,
         });
         assert_eq!(

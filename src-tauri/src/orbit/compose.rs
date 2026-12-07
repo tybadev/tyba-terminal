@@ -168,13 +168,14 @@ impl Drafts {
     }
 
     /// O grafo gravado: nó apagado (ou que deixou de ser Agente) perde o
-    /// rascunho.
+    /// rascunho; o do grupo (B3, G5) fica enquanto o grupo existe.
     pub fn retain(&self, graph: &Graph) {
         let agents: BTreeSet<&str> = graph
             .nodes
             .iter()
             .filter(|n| matches!(n.kind, NodeKind::Agent { .. }))
             .map(|n| n.id.as_str())
+            .chain(graph.groups.iter().map(|g| g.id.as_str()))
             .collect();
         self.inner
             .lock()
@@ -432,6 +433,117 @@ pub fn send_refusal(
     }
 }
 
+/// Um membro que ficou de fora do envio para o grupo, e por quê.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Left {
+    pub node_id: String,
+    pub title: String,
+    pub reason: String,
+    /// O texto do grupo ficou no rascunho dele. `false`: ele já tinha
+    /// rascunho próprio (que não é sobrescrito) ou o teto de rascunhos
+    /// barrou; o texto segue no rascunho do grupo.
+    pub kept: bool,
+}
+
+/// O que o envio para o grupo fez (G5): quem recebeu, quem ficou e a frase
+/// do resultado, "enviado para N de M".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSent {
+    pub sent: Vec<String>,
+    pub left: Vec<Left>,
+    pub total: usize,
+    pub message: String,
+    /// Os nós do grafo que seguem com rascunho (a pílula ✎).
+    pub drafts: Vec<String>,
+}
+
+/// Envia o mesmo rascunho a cada membro do grupo, um por vez, na ordem do
+/// grupo, pelas regras do B2 de cada um: `send` é o envio protegido de um
+/// nó (recusa quem espera o dono, tem texto pendente ou não tem sessão,
+/// conferindo no instante da escrita).
+///
+/// O envio ao grupo nunca destrói o rascunho próprio de um membro: quem
+/// recebe fica com o rascunho que tinha; quem fica de fora e não tinha
+/// rascunho guarda o texto do grupo, e quem já tinha fica com o dele. O
+/// rascunho igual ao texto enviado é a cópia de um envio anterior ao grupo,
+/// não rascunho próprio: sai de quem recebe (como no envio a um nó) e
+/// conta como guardado em quem fica de fora. O
+/// rascunho do grupo (`group`) só sai quando alguém recebeu e todo membro
+/// de fora guardou o texto — senão o texto se perderia.
+pub fn send_to_group(
+    drafts: &Drafts,
+    graph: &str,
+    group: &str,
+    members: &[super::Node],
+    draft: &Draft,
+    mut send: impl FnMut(&super::Node) -> Result<(), String>,
+) -> Result<GroupSent, String> {
+    check(draft)?;
+    if draft.text.trim().is_empty() {
+        return Err("escreva algo antes de enviar".into());
+    }
+    let mut sent = Vec::new();
+    let mut left = Vec::new();
+    for member in members {
+        // A cópia do texto do grupo que um envio anterior pôs no membro não
+        // é rascunho próprio: quem recebe a perde, quem fica a mantém.
+        let current = drafts.get(graph, &member.id).text;
+        let copy = current == draft.text;
+        match send(member) {
+            Ok(()) => {
+                if copy {
+                    drafts.clear(graph, &member.id);
+                }
+                sent.push(member.id.clone());
+            }
+            Err(reason) => {
+                let kept = copy
+                    || (current.trim().is_empty()
+                        && drafts.set(graph, &member.id, draft.clone()).is_ok());
+                left.push(Left {
+                    node_id: member.id.clone(),
+                    title: member.title.clone(),
+                    reason,
+                    kept,
+                });
+            }
+        }
+    }
+    if !sent.is_empty() && left.iter().all(|l| l.kept) {
+        drafts.clear(graph, group);
+    }
+    let total = members.len();
+    Ok(GroupSent {
+        message: format!("enviado para {} de {total}", sent.len()),
+        sent,
+        left,
+        total,
+        drafts: drafts.nodes(graph),
+    })
+}
+
+/// Rótulos únicos para nomes que podem se repetir ("Claude" da paleta): o
+/// repetido ganha " · 2", " · 3", na ordem dada — a mesma regra do `@` do
+/// compositor (`unique` em `orbitCompose.ts`).
+pub fn unique_labels<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    labels
+        .into_iter()
+        .map(|label| {
+            let mut out = label.to_string();
+            let mut i = 2;
+            while used.contains(&out) {
+                out = format!("{label} · {i}");
+                i += 1;
+            }
+            used.insert(out.clone());
+            out
+        })
+        .collect()
+}
+
 /// A recusa de agente esperando o dono (D1).
 pub const WAITING_YOU: &str =
     "o agente está esperando você no terminal: responda lá; o rascunho fica guardado";
@@ -582,6 +694,7 @@ mod tests {
         )
         .unwrap();
         let graph = Graph {
+            groups: Vec::new(),
             id: "g".into(),
             name: "g".into(),
             dir: String::new(),
@@ -593,6 +706,213 @@ mod tests {
         d.retain(&graph);
         assert_eq!(d.nodes("g"), vec!["a"]);
         assert_eq!(d.nodes("h"), vec!["b"]);
+    }
+
+    fn member(id: &str) -> crate::orbit::Node {
+        use crate::orbit::{Node, Position, Runner, Size};
+        Node {
+            id: id.into(),
+            title: format!("revisor-{id}"),
+            kind: NodeKind::Agent {
+                runner: Runner::Claude,
+                role: String::new(),
+                prompt: String::new(),
+                dir: String::new(),
+                no_create: false,
+            },
+            position: Position { x: 0.0, y: 0.0 },
+            size: Size { w: 1.0, h: 1.0 },
+        }
+    }
+
+    fn text(t: &str) -> Draft {
+        Draft {
+            text: t.into(),
+            ..Draft::default()
+        }
+    }
+
+    /// G5: o mesmo texto a cada membro, um por vez, pelo envio protegido de
+    /// cada um. Quem espera o dono ou não tem sessão fica de fora e guarda o
+    /// texto; "enviado para 2 de 4"; o rascunho do grupo sai.
+    #[test]
+    fn sending_to_a_group_goes_member_by_member_and_keeps_the_left_drafts() {
+        use crate::session::SessionStatus as S;
+        let members = [member("a"), member("b"), member("c"), member("d")];
+        // a trabalhando, b esperando você, c parado no fim do turno, d sem
+        // sessão.
+        let state = |id: &str| match id {
+            "a" => Some((S::Running, false)),
+            "b" => Some((
+                S::AwaitingInput {
+                    hint: None,
+                    reason: crate::session::AwaitingReason::NativePrompt,
+                },
+                false,
+            )),
+            "c" => Some((S::Idle { summary: None }, false)),
+            _ => None,
+        };
+        let d = Drafts::default();
+        d.set("g", "grp", text("revise o diff")).unwrap();
+        let mut order = Vec::new();
+        let out = send_to_group(&d, "g", "grp", &members, &text("revise o diff"), |m| {
+            order.push(m.id.clone());
+            let (status, pending) =
+                state(&m.id).ok_or("não está rodando: o rascunho fica guardado")?;
+            match send_refusal(&status, pending) {
+                Some(why) => Err(why.to_string()),
+                None => Ok(()),
+            }
+        })
+        .unwrap();
+        assert_eq!(order, ["a", "b", "c", "d"]);
+        assert_eq!(out.sent, ["a", "c"]);
+        assert_eq!(out.total, 4);
+        assert_eq!(out.message, "enviado para 2 de 4");
+        let left: Vec<(&str, &str, bool)> = out
+            .left
+            .iter()
+            .map(|l| (l.node_id.as_str(), l.title.as_str(), l.kept))
+            .collect();
+        assert_eq!(left, [("b", "revisor-b", true), ("d", "revisor-d", true)]);
+        assert_eq!(out.left[0].reason, WAITING_YOU);
+        assert_eq!(d.get("g", "b").text, "revise o diff");
+        assert_eq!(out.drafts, ["b", "d"]);
+
+        // Ninguém recebe: o rascunho do grupo fica.
+        let d = Drafts::default();
+        d.set("g", "grp", text("oi")).unwrap();
+        let out = send_to_group(&d, "g", "grp", &members[..1], &text("oi"), |_| {
+            Err("o agente não está mais rodando".into())
+        })
+        .unwrap();
+        assert_eq!(out.message, "enviado para 0 de 1");
+        assert_eq!(d.nodes("g"), ["a", "grp"]);
+        // Texto vazio não sai.
+        assert!(send_to_group(&d, "g", "grp", &members, &text("  "), |_| Ok(())).is_err());
+    }
+
+    /// O envio ao grupo nunca destrói o rascunho próprio de um membro: quem
+    /// recebe fica com o dele; quem fica de fora com rascunho próprio não o
+    /// perde, e então o rascunho do grupo fica para o texto não se perder.
+    #[test]
+    fn sending_to_a_group_never_destroys_a_member_own_draft() {
+        let members = [member("a"), member("b"), member("c")];
+        let d = Drafts::default();
+        d.set("g", "grp", text("texto do grupo")).unwrap();
+        d.set("g", "a", text("rascunho de a")).unwrap();
+        d.set("g", "b", text("rascunho de b")).unwrap();
+        // a recebe; b e c ficam de fora.
+        let out = send_to_group(&d, "g", "grp", &members, &text("texto do grupo"), |m| {
+            if m.id == "a" {
+                Ok(())
+            } else {
+                Err("o agente não está mais rodando".into())
+            }
+        })
+        .unwrap();
+        assert_eq!(out.sent, ["a"]);
+        assert_eq!(d.get("g", "a").text, "rascunho de a");
+        assert_eq!(d.get("g", "b").text, "rascunho de b");
+        assert_eq!(d.get("g", "c").text, "texto do grupo");
+        let kept: Vec<bool> = out.left.iter().map(|l| l.kept).collect();
+        assert_eq!(kept, [false, true]);
+        // b não guardou o texto: o rascunho do grupo fica.
+        assert_eq!(d.get("g", "grp").text, "texto do grupo");
+        assert_eq!(out.drafts, ["a", "b", "c", "grp"]);
+    }
+
+    /// A cópia do texto do grupo não é rascunho próprio: "0 de 2" deixa T
+    /// em a, b e no grupo; a nova tentativa "2 de 2" tira T de todos (T não
+    /// chega duas vezes). No envio parcial seguido de nova tentativa, quem
+    /// falha de novo com a cópia conta como guardado, e o rascunho próprio
+    /// diferente segue intocado.
+    #[test]
+    fn the_group_copy_is_not_an_own_draft_on_the_next_try() {
+        let ab = [member("a"), member("b")];
+        let d = Drafts::default();
+        let t = text("revise o diff");
+        d.set("g", "grp", t.clone()).unwrap();
+        let out = send_to_group(&d, "g", "grp", &ab, &t, |_| Err("sem sessão".into())).unwrap();
+        assert_eq!(out.message, "enviado para 0 de 2");
+        assert_eq!(d.nodes("g"), ["a", "b", "grp"]);
+        let out = send_to_group(&d, "g", "grp", &ab, &t, |_| Ok(())).unwrap();
+        assert_eq!(out.message, "enviado para 2 de 2");
+        assert!(d.nodes("g").is_empty(), "{:?}", d.nodes("g"));
+
+        // Parcial: a recebe, b fica de fora; b com a cópia e c com rascunho
+        // próprio falham de novo.
+        let abc = [member("a"), member("b"), member("c")];
+        let d = Drafts::default();
+        d.set("g", "grp", t.clone()).unwrap();
+        d.set("g", "c", text("rascunho de c")).unwrap();
+        let only_a = |m: &crate::orbit::Node| {
+            if m.id == "a" {
+                Ok(())
+            } else {
+                Err("sem sessão".to_string())
+            }
+        };
+        let out = send_to_group(&d, "g", "grp", &abc[..2], &t, only_a).unwrap();
+        assert_eq!(out.sent, ["a"]);
+        assert_eq!(d.nodes("g"), ["b", "c"], "a recebeu; o grupo saiu");
+        // Nova tentativa: b (com a cópia) falha de novo e conta como
+        // guardado; c guarda o dele; o rascunho do grupo...
+        d.set("g", "grp", t.clone()).unwrap();
+        let out = send_to_group(&d, "g", "grp", &abc, &t, only_a).unwrap();
+        let kept: Vec<(&str, bool)> = out
+            .left
+            .iter()
+            .map(|l| (l.node_id.as_str(), l.kept))
+            .collect();
+        assert_eq!(kept, [("b", true), ("c", false)]);
+        assert_eq!(d.get("g", "b").text, "revise o diff");
+        assert_eq!(d.get("g", "c").text, "rascunho de c");
+        // ... fica, porque c não guardou o texto.
+        assert_eq!(d.nodes("g"), ["b", "c", "grp"]);
+        // Sem c, só a cópia de b ficou: o do grupo sai.
+        let out = send_to_group(&d, "g", "grp", &abc[..2], &t, only_a).unwrap();
+        assert!(out.left.iter().all(|l| l.kept));
+        assert_eq!(d.nodes("g"), ["b", "c"]);
+    }
+
+    #[test]
+    fn repeated_names_get_numbered_labels() {
+        assert_eq!(
+            unique_labels(["Claude", "Codex", "Claude", "Claude"]),
+            ["Claude", "Codex", "Claude · 2", "Claude · 3"]
+        );
+    }
+
+    /// O rascunho do grupo fica enquanto o grupo existe no grafo gravado.
+    #[test]
+    fn the_group_draft_lives_while_the_group_does() {
+        let d = Drafts::default();
+        let t = Draft {
+            text: "t".into(),
+            ..Draft::default()
+        };
+        d.set("g", "grp", t).unwrap();
+        let mut graph = Graph {
+            groups: vec![crate::orbit::group::Group {
+                id: "grp".into(),
+                name: "Grupo".into(),
+                members: Vec::new(),
+            }],
+            id: "g".into(),
+            name: "g".into(),
+            dir: String::new(),
+            secrets: Default::default(),
+            nodes: vec![],
+            edges: vec![],
+            variables: Default::default(),
+        };
+        d.retain(&graph);
+        assert_eq!(d.nodes("g"), ["grp"]);
+        graph.groups.clear();
+        d.retain(&graph);
+        assert!(d.nodes("g").is_empty());
     }
 
     #[test]

@@ -18,6 +18,7 @@ use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
+use super::group::Group;
 use super::{
     file_outside_dir, title_problem, Edge, Graph, Integration, Node, NodeKind, Position, Role,
     ServiceSource,
@@ -57,6 +58,10 @@ pub struct Template {
     pub nodes: Vec<Node>,
     #[serde(default)]
     pub edges: Vec<Edge>,
+    /// Grupos (B3) com todos os membros na seleção; as ligações deles
+    /// entram como no grafo, na forma do grupo.
+    #[serde(default)]
+    pub groups: Vec<Group>,
     #[serde(default)]
     pub variables: BTreeMap<String, String>,
     /// Nomes de `variables` secretos: o valor fica vazio aqui sempre.
@@ -247,10 +252,23 @@ pub fn from_selection(
             *dir = relative_dir(&graph.dir, dir).ok_or(TemplateError::DirOutsideGraph(title))?;
         }
     }
+    // Grupo só entra com todos os membros na seleção; a ligação do grupo
+    // vale como a de um nó selecionado.
+    let groups: Vec<Group> = graph
+        .groups
+        .iter()
+        .filter(|g| g.members.iter().all(|m| selected.contains(m.as_str())))
+        .cloned()
+        .collect();
+    let ends: HashSet<&str> = selected
+        .iter()
+        .copied()
+        .chain(groups.iter().map(|g| g.id.as_str()))
+        .collect();
     let edges = graph
         .edges
         .iter()
-        .filter(|e| selected.contains(e.from.as_str()) && selected.contains(e.to.as_str()))
+        .filter(|e| ends.contains(e.from.as_str()) && ends.contains(e.to.as_str()))
         .cloned()
         .collect();
     let used = used_variables(&sub.nodes, integrations, roles);
@@ -271,6 +289,7 @@ pub fn from_selection(
         name: name.trim().to_string(),
         nodes: sub.nodes,
         edges,
+        groups,
         variables,
         secrets,
     };
@@ -318,6 +337,7 @@ pub fn apply(
         .iter()
         .map(|n| n.id.clone())
         .chain(graph.edges.iter().map(|e| e.id.clone()))
+        .chain(graph.groups.iter().map(|g| g.id.clone()))
         .collect();
     let mut fresh = || loop {
         let id = new_id();
@@ -357,6 +377,24 @@ pub fn apply(
         }
         nodes.push(node);
     }
+    let mut groups = Vec::with_capacity(template.groups.len());
+    for group in &template.groups {
+        let members: Vec<String> = group
+            .members
+            .iter()
+            .filter_map(|m| ids.get(m.as_str()).cloned())
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let id = fresh();
+        ids.insert(group.id.as_str(), id.clone());
+        groups.push(Group {
+            id,
+            name: group.name.clone(),
+            members,
+        });
+    }
     let mut edges = Vec::with_capacity(template.edges.len());
     for edge in &template.edges {
         let (Some(from), Some(to)) = (ids.get(edge.from.as_str()), ids.get(edge.to.as_str()))
@@ -389,6 +427,7 @@ pub fn apply(
     let node_ids = nodes.iter().map(|n| n.id.clone()).collect();
     graph.nodes.extend(nodes);
     graph.edges.extend(edges);
+    graph.groups.extend(groups);
     Ok(Applied {
         node_ids,
         variables,
@@ -444,6 +483,7 @@ mod tests {
     /// processo de fora da seleção ligado ao agente.
     fn sample() -> Graph {
         Graph {
+            groups: Vec::new(),
             id: "g-1".into(),
             name: "origem".into(),
             dir: "/tmp/origem".into(),
@@ -597,6 +637,7 @@ mod tests {
 
     fn target() -> Graph {
         Graph {
+            groups: Vec::new(),
             id: "g-2".into(),
             name: "destino".into(),
             dir: "/tmp/destino".into(),
@@ -657,6 +698,62 @@ mod tests {
             ]
         );
         validate_graph(&g, &[]).unwrap();
+    }
+
+    /// B3: o grupo entra no molde só com todos os membros na seleção, com a
+    /// ligação na forma do grupo; ao aplicar, grupo, membros e ligação ganham
+    /// ids novos e o grafo valida.
+    #[test]
+    fn a_group_goes_into_the_template_only_whole() {
+        let mut g = sample();
+        g.nodes.push(node("b", 100.0, 200.0, agent("")));
+        g.groups.push(Group {
+            id: "grp".into(),
+            name: "Revisão em banda".into(),
+            members: vec!["a".into(), "b".into()],
+        });
+        g.edges.push(edge("e4", "n", "grp", EdgeKind::Context));
+        validate_graph(&g, &[]).unwrap();
+
+        // Sem o b, o grupo e a ligação dele ficam de fora.
+        let t = from_selection(&g, &[], &[], &sel(&["a", "n"]), "t-1".into(), "x").unwrap();
+        assert!(t.groups.is_empty());
+        assert!(!t.edges.iter().any(|e| e.id == "e4"));
+
+        let t = from_selection(&g, &[], &[], &sel(&["a", "b", "n"]), "t-2".into(), "x").unwrap();
+        assert_eq!(t.groups.len(), 1);
+        assert!(t.edges.iter().any(|e| e.id == "e4" && e.to == "grp"));
+        // O molde gravado volta igual (o banco guarda em JSON).
+        let back: Template = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back, t);
+
+        let mut dest = target();
+        apply(&t, &mut dest, Position { x: 0.0, y: 0.0 }, counter()).unwrap();
+        assert_eq!(dest.groups.len(), 1);
+        let grp = &dest.groups[0];
+        assert_ne!(grp.id, "grp");
+        let title = |id: &str| {
+            dest.nodes
+                .iter()
+                .find(|n| n.id == id)
+                .unwrap()
+                .title
+                .clone()
+        };
+        assert_eq!(
+            grp.members.iter().map(|m| title(m)).collect::<Vec<_>>(),
+            ["nó a", "nó b"]
+        );
+        assert!(dest
+            .edges
+            .iter()
+            .any(|e| e.to == grp.id && title(&e.from) == "nó n"));
+        validate_graph(&dest, &[]).unwrap();
+
+        // Molde de antes dos grupos abre sem eles.
+        let old: Template =
+            serde_json::from_str(r#"{"id":"t","name":"velho","nodes":[],"edges":[]}"#).unwrap();
+        assert!(old.groups.is_empty());
     }
 
     #[test]

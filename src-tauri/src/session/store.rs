@@ -6046,6 +6046,7 @@ mod tests {
         };
         let path = dir.path().join("tyba.db");
         let graph = Graph {
+            groups: Vec::new(),
             id: "g-1".into(),
             name: "revisão".into(),
             dir: "/tmp/repo".into(),
@@ -8438,6 +8439,7 @@ mod tests {
         };
         let store = Store::open_in_memory().unwrap();
         let graph = Graph {
+            groups: Vec::new(),
             id: "g-1".into(),
             name: "revisão".into(),
             dir: "/tmp/repo".into(),
@@ -8762,6 +8764,7 @@ mod tests {
             name: name.into(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            groups: Vec::new(),
             variables: Default::default(),
             secrets: Default::default(),
         };

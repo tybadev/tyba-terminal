@@ -1900,6 +1900,7 @@ Binary files a/logo.png and b/logo.png differ
         );
         let all = vec![web.clone(), page.clone()];
         let mut graph = Graph {
+            groups: Vec::new(),
             id: "g".into(),
             name: "g".into(),
             dir: String::new(),
