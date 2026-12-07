@@ -74,6 +74,11 @@ app_icon = "blackout"
 # Escala da interface, em %: 100, 110 ou 125
 # ui_scale = 100
 
+[orbit]
+# Pasta das notas do Orbit, relativa à pasta de cada grafo (nunca absoluta
+# nem com ..): cada nota é um .md lá dentro.
+# notes_dir = ".tyba/notas"
+
 # Atalhos: ação = "modificadores+tecla", com meta, ctrl, alt e shift.
 # Ex.: paletteActions = "meta+p". O que não estiver aqui usa o padrão.
 [keybindings]
@@ -133,7 +138,10 @@ fn diff(old: &Values, new: &Values) -> (bool, bool, bool) {
     let mut app_icon = false;
     for key in schema::FILE_KEYS {
         if old.get(key) != new.get(key) {
-            if key.starts_with("pref.") {
+            if *key == schema::KEY_ORBIT_NOTES_DIR {
+                // Lida a cada uso pelas notas do Orbit: sem evento.
+                continue;
+            } else if key.starts_with("pref.") {
                 prefs = true;
             } else if *key == schema::KEY_APP_ICON {
                 app_icon = true;

@@ -304,9 +304,66 @@ export const listGraphs = () => invoke<Graph[]>("orbit_list_graphs");
 export const getGraph = (id: string) =>
   invoke<Graph | null>("orbit_get_graph", { id });
 
-/** Valida no core antes de gravar; o erro de validação volta como string. */
-export const saveGraph = (graph: Graph) =>
-  invoke<void>("orbit_save_graph", { graph });
+/**
+ * Valida no core antes de gravar; o erro de validação volta como string.
+ * `noteBases`: nó → `hash` do texto do disco sobre o qual o dono editou cada
+ * nota (o de `NoteState`/`NoteEvent`); com ele o core sabe se a edição é
+ * sobre a versão atual do `.md` ou se vira conflito (B5).
+ */
+export const saveGraph = (graph: Graph, noteBases?: Record<string, string>) =>
+  invoke<void>("orbit_save_graph", { graph, noteBases: noteBases ?? null });
+
+// ------------------------------------------------- nota como .md (B5)
+
+/** Onde a nota está, para a tela. `path` é sempre relativo à pasta do grafo. */
+export type NoteStatus =
+  | { status: "local" }
+  | { status: "disk"; path: string }
+  | { status: "missing"; path: string }
+  /** O arquivo tem dado sensível: só leitura no TYBA (editar no editor). */
+  | { status: "sensitive"; path: string }
+  | { status: "conflict"; path: string; disk: string; mine: string }
+  | { status: "error"; message: string };
+
+/** `hash`: a base que volta em `saveGraph(…, noteBases)`. */
+export type NoteState = { nodeId: string; hash: string } & NoteStatus;
+
+/** Eventos do core sobre as notas no disco (payload = o próprio evento). */
+export const NOTE_CHANGED_EVENT = "orbit://note-changed";
+export const NOTE_CONFLICT_EVENT = "orbit://note-conflict";
+export const NOTE_MISSING_EVENT = "orbit://note-missing";
+export const NOTE_ERROR_EVENT = "orbit://note-error";
+export const NOTE_SENSITIVE_EVENT = "orbit://note-sensitive";
+
+export type NoteEvent =
+  | {
+      type: "changed";
+      graphId: string;
+      nodeId: string;
+      title: string;
+      markdown: string;
+      path: string;
+      hash: string;
+    }
+  | { type: "conflict"; graphId: string; nodeId: string; disk: string; mine: string }
+  | { type: "missing"; graphId: string; nodeId: string; path: string }
+  | { type: "error"; graphId: string; nodeId: string; message: string }
+  | { type: "sensitive"; graphId: string; nodeId: string; path: string };
+
+export const noteStates = (graphId: string) =>
+  invoke<NoteState[]>("orbit_note_states", { graphId });
+
+/** Conflito: `keepMine` grava a do dono; senão recarrega do disco. Devolve o texto. */
+export const resolveNote = (graphId: string, nodeId: string, keepMine: boolean) =>
+  invoke<string>("orbit_note_resolve", { graphId, nodeId, keepMine });
+
+/** "Gravar de novo" da nota sem arquivo. Devolve o caminho relativo. */
+export const rewriteNote = (graphId: string, nodeId: string) =>
+  invoke<string>("orbit_note_rewrite", { graphId, nodeId });
+
+/** "Remover nó" da nota sem arquivo. Devolve o grafo gravado. */
+export const removeNote = (graphId: string, nodeId: string) =>
+  invoke<Graph>("orbit_note_remove", { graphId, nodeId });
 
 export const deleteGraph = (id: string) =>
   invoke<void>("orbit_delete_graph", { id });
@@ -483,7 +540,8 @@ export function accepts(kind: NodeKind, integrations: IntegrationsById): EdgeKin
     case "process":
       return [...DATA_KINDS];
     case "note":
-      return ["plan", "memory"];
+      // Contexto só de outra nota (cadeia nota→nota, ver `noteContextProblem`).
+      return ["plan", "memory", "context"];
     case "service":
       return [];
     case "terminal":
@@ -517,6 +575,14 @@ export function opencodeBlockers(nodeId: string, edges: readonly OrbitEdge[]): E
     if (blocks && !out.includes(e.kind)) out.push(e.kind);
   }
   return out;
+}
+
+/**
+ * Cadeia nota→nota (B5): a nota recebe contexto só de outra nota (espelha
+ * `validate_structure` do core).
+ */
+function noteContextProblem(source: NodeKind, target: NodeKind, kind: EdgeKind): boolean {
+  return kind === "context" && target.type === "note" && source.type !== "note";
 }
 
 /** `to` alcança `from` pelas ligações existentes? Então `from → to` fecha ciclo. */
@@ -561,6 +627,7 @@ export function connectionProblem(
   if (from === to) return "self";
   if (!produces(source.kind, integrations).includes(kind)) return "notProduced";
   if (!accepts(target.kind, integrations).includes(kind)) return "notAccepted";
+  if (noteContextProblem(source.kind, target.kind, kind)) return "notAccepted";
   if (edges.some((e) => e.from === from && e.to === to && e.kind === kind)) {
     return "duplicate";
   }
@@ -586,7 +653,9 @@ export function connectionKinds(
   integrations: IntegrationsById,
 ): EdgeKind[] {
   const accepted = accepts(target, integrations);
-  const both = produces(source, integrations).filter((k) => accepted.includes(k));
+  const both = produces(source, integrations).filter(
+    (k) => accepted.includes(k) && !noteContextProblem(source, target, k),
+  );
   const preferred = PAIR_DEFAULT[`${source.type}>${target.type}`];
   return preferred && both.includes(preferred)
     ? [preferred, ...both.filter((k) => k !== preferred)]
@@ -1275,7 +1344,8 @@ export function invalidEdges(
     if (!from || !to) return false;
     return (
       !produces(from.kind, integrations).includes(e.kind) ||
-      !accepts(to.kind, integrations).includes(e.kind)
+      !accepts(to.kind, integrations).includes(e.kind) ||
+      noteContextProblem(from.kind, to.kind, e.kind)
     );
   });
 }

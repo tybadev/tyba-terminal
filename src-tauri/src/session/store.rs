@@ -287,6 +287,17 @@ CREATE TABLE IF NOT EXISTS orbit_role (
     updated_at_ms INTEGER NOT NULL,
     imported_hash TEXT
 );
+CREATE TABLE IF NOT EXISTS orbit_note_file (
+    graph_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    dir TEXT NOT NULL,
+    file TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    cache_hash TEXT NOT NULL,
+    conflict_disk TEXT,
+    conflict_mine TEXT,
+    PRIMARY KEY (graph_id, node_id)
+);
 CREATE TABLE IF NOT EXISTS orbit_template (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -3470,6 +3481,78 @@ impl Store {
     pub fn delete_orbit_graph(&self, id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM orbit_graph WHERE id = ?1", params![id])?;
+        // O `.md` fica no disco (é do dono); só o vínculo sai.
+        conn.execute(
+            "DELETE FROM orbit_note_file WHERE graph_id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Os vínculos nota → `.md` do grafo (B5, [`crate::orbit::note_file`]).
+    pub fn orbit_note_files(
+        &self,
+        graph_id: &str,
+    ) -> Result<Vec<crate::orbit::note_file::Link>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT node_id, dir, file, hash, conflict_disk, conflict_mine, cache_hash
+             FROM orbit_note_file WHERE graph_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![graph_id], |row| {
+                let disk: Option<String> = row.get(4)?;
+                let mine: Option<String> = row.get(5)?;
+                Ok(crate::orbit::note_file::Link {
+                    node_id: row.get(0)?,
+                    dir: row.get(1)?,
+                    file: row.get(2)?,
+                    hash: row.get(3)?,
+                    cache_hash: row.get(6)?,
+                    // A versão do dono só fica no banco enquanto o conflito
+                    // está pendente (decisão do dono, B5).
+                    conflict: disk
+                        .zip(mine)
+                        .map(|(disk, mine)| crate::orbit::note_file::Pending { disk, mine }),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_orbit_note_file(
+        &self,
+        graph_id: &str,
+        link: &crate::orbit::note_file::Link,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO orbit_note_file
+                 (graph_id, node_id, dir, file, hash, conflict_disk, conflict_mine, cache_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(graph_id, node_id) DO UPDATE SET
+                 dir = ?3, file = ?4, hash = ?5, conflict_disk = ?6, conflict_mine = ?7,
+                 cache_hash = ?8",
+            params![
+                graph_id,
+                link.node_id,
+                link.dir,
+                link.file,
+                link.hash,
+                link.conflict.as_ref().map(|p| &p.disk),
+                link.conflict.as_ref().map(|p| &p.mine),
+                link.cache_hash,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_orbit_note_file(&self, graph_id: &str, node_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM orbit_note_file WHERE graph_id = ?1 AND node_id = ?2",
+            params![graph_id, node_id],
+        )?;
         Ok(())
     }
 

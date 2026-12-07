@@ -11305,18 +11305,125 @@ fn delete_snippet(state: State<'_, AppState>, id: String) -> Result<(), String> 
     state.store.delete_snippet(&id).map_err(|e| e.to_string())
 }
 
+/// A lista já traz o texto que mudou no `.md` com o app fechado (B5), sem
+/// criar arquivo: a nota ainda sem `.md` vai para o disco na primeira
+/// gravação do dono ou no `orbit_get_graph`.
 #[tauri::command]
-fn orbit_list_graphs(state: State<'_, AppState>) -> Result<Vec<orbit::Graph>, String> {
-    state.store.list_orbit_graphs().map_err(|e| e.to_string())
+fn orbit_list_graphs(
+    state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+) -> Result<Vec<orbit::Graph>, String> {
+    let graphs = state.store.list_orbit_graphs().map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(graphs.len());
+    for graph in graphs {
+        let stored = state
+            .store
+            .get_orbit_graph(&graph.id)
+            .map_err(|e| e.to_string())?;
+        let Some(mut stored) = stored else { continue };
+        let consented = stored.consented;
+        let r = notes.refresh(&mut stored, &mut |g| {
+            state
+                .store
+                .save_orbit_graph(g, consented, None)
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = r {
+            eprintln!("[orbit] notas do grafo {}: {e}", graph.id);
+        }
+        out.push(stored.value);
+    }
+    Ok(out)
 }
 
+/// Abrir o grafo traz para as notas o que mudou no `.md` com o app fechado,
+/// e manda para o disco a nota que ainda não tinha arquivo (B5).
 #[tauri::command]
-fn orbit_get_graph(state: State<'_, AppState>, id: String) -> Result<Option<orbit::Graph>, String> {
-    Ok(state
+fn orbit_get_graph(
+    state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    id: String,
+) -> Result<Option<orbit::Graph>, String> {
+    let Some(mut stored) = state
         .store
         .get_orbit_graph(&id)
         .map_err(|e| e.to_string())?
-        .map(|stored| stored.value))
+    else {
+        return Ok(None);
+    };
+    let consented = stored.consented;
+    let mut wrote = false;
+    notes.open(&mut stored, &mut |g| {
+        wrote = true;
+        state
+            .store
+            .save_orbit_graph(g, consented, None)
+            .map_err(|e| e.to_string())
+    })?;
+    if wrote {
+        let mut stripped = stored.value.clone();
+        orbit::secret::strip(&mut stripped);
+        runs.graph_saved(&stripped);
+    }
+    Ok(Some(stored.value))
+}
+
+/// Estado de cada nota do grafo para a tela (B5): no disco, só no TYBA, sem
+/// arquivo, em conflito (com as duas versões) ou recusada.
+#[tauri::command]
+fn orbit_note_states(
+    state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    graph_id: String,
+) -> Result<Vec<orbit::note_file::NoteState>, String> {
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    notes.states(&stored)
+}
+
+/// Conflito da nota: `keep_mine = false` recarrega do disco, `true` grava a
+/// versão do dono por cima. Devolve o texto que a nota fica tendo.
+#[tauri::command]
+async fn orbit_note_resolve(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+    keep_mine: bool,
+) -> Result<String, String> {
+    off_main(app, move |app, _| {
+        app.state::<orbit::note_file::SharedNoteFiles>()
+            .resolve(&graph_id, &node_id, keep_mine)
+    })
+    .await?
+}
+
+/// "Gravar de novo": recria o `.md` da nota sem arquivo. Devolve o caminho
+/// relativo à pasta do grafo.
+#[tauri::command]
+async fn orbit_note_rewrite(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+) -> Result<String, String> {
+    off_main(app, move |app, _| {
+        app.state::<orbit::note_file::SharedNoteFiles>()
+            .rewrite(&graph_id, &node_id)
+    })
+    .await?
+}
+
+/// "Remover nó" da nota sem arquivo: devolve o grafo gravado.
+#[tauri::command]
+fn orbit_note_remove(
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    graph_id: String,
+    node_id: String,
+) -> Result<orbit::Graph, String> {
+    notes.remove(&graph_id, &node_id)
 }
 
 /// Valida no core antes de gravar: o front oferece só ligação válida, mas não
@@ -11328,7 +11435,9 @@ fn orbit_save_graph(
     state: State<'_, AppState>,
     views: State<'_, orbit::browser::BrowserViews>,
     runs: State<'_, orbit::run::SharedRuns>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
     graph: orbit::Graph,
+    note_bases: Option<std::collections::HashMap<String, String>>,
 ) -> Result<(), String> {
     let integrations = state
         .store
@@ -11339,10 +11448,14 @@ fn orbit_save_graph(
         .store
         .get_orbit_graph(&graph.id)
         .map_err(|e| e.to_string())?;
-    state
-        .store
-        .save_orbit_graph(&graph, true, None)
-        .map_err(|e| e.to_string())?;
+    // B5: o texto das notas é acertado com o `.md` e gravado no banco sob o
+    // mesmo lock (o disco vence; conflito não grava e vira evento).
+    let graph = notes.owner_save(graph, &note_bases.unwrap_or_default(), &mut |g| {
+        state
+            .store
+            .save_orbit_graph(g, true, None)
+            .map_err(|e| e.to_string())
+    })?;
     // O que o front manda nunca traz valor de secreta (o run segura o dele).
     let mut stripped = graph.clone();
     orbit::secret::strip(&mut stripped);
@@ -11684,6 +11797,7 @@ fn orbit_delete_template(state: State<'_, AppState>, id: String) -> Result<(), S
 /// grafo novo. O front grava o que está no debounce antes.
 #[tauri::command]
 fn orbit_apply_template(
+    app: AppHandle,
     state: State<'_, AppState>,
     runs: State<'_, orbit::run::SharedRuns>,
     graph_id: String,
@@ -11700,6 +11814,7 @@ fn orbit_apply_template(
         .get_orbit_graph(&graph_id)
         .map_err(|e| e.to_string())?
         .ok_or("grafo não encontrado")?;
+    let before = stored.value.clone();
     let mut graph = stored.value;
     orbit::template::apply(&template, &mut graph, at, || {
         uuid::Uuid::new_v4().to_string()
@@ -11710,10 +11825,18 @@ fn orbit_apply_template(
         .list_orbit_integrations()
         .map_err(|e| e.to_string())?;
     orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
-    state
-        .store
-        .save_orbit_graph(&graph, stored.consented, None)
-        .map_err(|e| e.to_string())?;
+    // A nota nova do molde grava o próprio `.md` na pasta deste grafo.
+    app.state::<orbit::note_file::SharedNoteFiles>().core_save(
+        Some(&before),
+        &mut graph,
+        stored.consented,
+        &mut |g| {
+            state
+                .store
+                .save_orbit_graph(g, stored.consented, None)
+                .map_err(|e| e.to_string())
+        },
+    )?;
     runs.graph_saved(&graph);
     Ok(graph)
 }
@@ -11966,6 +12089,7 @@ async fn orbit_run_restart_node(
 fn orbit_keep_created(
     state: State<'_, AppState>,
     runs: State<'_, orbit::run::SharedRuns>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
     run_id: String,
     node_id: Option<String>,
     orchestrator: Option<String>,
@@ -11983,16 +12107,19 @@ fn orbit_keep_created(
         .map_err(|e| e.to_string())?
         .ok_or("grafo não encontrado")?
         .value;
+    let before = graph.clone();
     orbit::orchestrator::merge_kept(&mut graph, &created, &run.created);
     let integrations = state
         .store
         .list_orbit_integrations()
         .map_err(|e| e.to_string())?;
     orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
-    state
-        .store
-        .save_orbit_graph(&graph, true, None)
-        .map_err(|e| e.to_string())?;
+    notes.core_save(Some(&before), &mut graph, true, &mut |g| {
+        state
+            .store
+            .save_orbit_graph(g, true, None)
+            .map_err(|e| e.to_string())
+    })?;
     let ids: Vec<String> = created.into_iter().map(|c| c.node.id).collect();
     runs.mark_kept(&run_id, &ids);
     Ok(graph)
@@ -12330,6 +12457,7 @@ fn local_orbit_integration(
 #[tauri::command]
 fn orbit_import_confirm(
     state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
     path: String,
     hash: String,
     dir: String,
@@ -12359,10 +12487,19 @@ fn orbit_import_confirm(
             .save_orbit_role(role, Some(&imported.hash))
             .map_err(|e| e.to_string())?;
     }
-    state
+    // Confirmado: a nota importada grava o próprio `.md` no destino.
+    let before = state
         .store
-        .save_orbit_graph(&imported.graph, true, Some(&imported.hash))
-        .map_err(|e| e.to_string())?;
+        .get_orbit_graph(&imported.graph.id)
+        .map_err(|e| e.to_string())?
+        .map(|s| s.value);
+    let hash = imported.hash.clone();
+    notes.core_save(before.as_ref(), &mut imported.graph, true, &mut |g| {
+        state
+            .store
+            .save_orbit_graph(g, true, Some(&hash))
+            .map_err(|e| e.to_string())
+    })?;
     Ok(imported.graph.id)
 }
 
@@ -13628,6 +13765,32 @@ pub fn run() {
             } else {
                 orbit::run::Runs::new(orbit_host, Arc::clone(&store), orbit::run::default_root())
             };
+            // Notas como `.md` (B5): a pasta vem do `config.toml` a cada uso.
+            let note_files = {
+                let cfg = Arc::clone(&app.state::<AppState>().config);
+                let emitter = app.handle().clone();
+                let saved = app.handle().clone();
+                orbit::note_file::NoteFiles::new(
+                    Arc::clone(&store),
+                    move || {
+                        cfg.get(config::schema::KEY_ORBIT_NOTES_DIR)
+                            .unwrap_or_else(|| config::schema::DEFAULT_ORBIT_NOTES_DIR.into())
+                    },
+                    move |event| {
+                        let _ = emitter.emit(event.name(), &event);
+                    },
+                    move |graph| {
+                        let mut stripped = graph.clone();
+                        orbit::secret::strip(&mut stripped);
+                        saved
+                            .state::<orbit::run::SharedRuns>()
+                            .graph_saved(&stripped);
+                    },
+                )
+            };
+            note_files.start_watcher();
+            orbit_runs.set_note_files(Arc::clone(&note_files));
+            app.manage(note_files);
             app.manage(orbit_runs);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             app.manage(daemon::previous::Left::default());
@@ -14185,6 +14348,10 @@ pub fn run() {
             orbit_rename_template,
             orbit_delete_template,
             orbit_apply_template,
+            orbit_note_states,
+            orbit_note_resolve,
+            orbit_note_rewrite,
+            orbit_note_remove,
             orbit_run_start,
             orbit_run_node,
             orbit_integration_test,
