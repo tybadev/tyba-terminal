@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod browser;
+pub mod compose;
 pub mod env;
 pub mod export;
 pub mod failure;

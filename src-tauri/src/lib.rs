@@ -11460,6 +11460,8 @@ fn orbit_save_graph(
     let mut stripped = graph.clone();
     orbit::secret::strip(&mut stripped);
     runs.graph_saved(&stripped);
+    // Nó apagado leva o rascunho do compositor junto (B2).
+    app.state::<orbit::compose::Drafts>().retain(&graph);
     if let Some(before) = before {
         for node in orbit::browser::removed_browsers(&before.value, &graph) {
             views.forget(&app, &browser_key(graph.id.clone(), node));
@@ -11539,6 +11541,7 @@ fn orbit_delete_graph(
         .store
         .delete_orbit_graph(&id)
         .map_err(|e| e.to_string())?;
+    app.state::<orbit::compose::Drafts>().forget_graph(&id);
     for node in before
         .as_ref()
         .map(|g| orbit::browser::browsers(&g.value))
@@ -11996,6 +11999,186 @@ fn orbit_run_node(
     node_id: String,
 ) -> Result<(), String> {
     runs.run_node(&run_id, &node_id)
+}
+
+/// B2: o rascunho do compositor para o nó (vazio se não há). Só em memória.
+#[tauri::command]
+fn orbit_draft_get(
+    drafts: State<'_, orbit::compose::Drafts>,
+    graph_id: String,
+    node_id: String,
+) -> orbit::compose::Draft {
+    drafts.get(&graph_id, &node_id)
+}
+
+/// Guarda o rascunho do nó e devolve os nós do grafo com rascunho (a pílula
+/// "rascunho" no cabeçalho deles).
+#[tauri::command]
+fn orbit_draft_set(
+    drafts: State<'_, orbit::compose::Drafts>,
+    graph_id: String,
+    node_id: String,
+    draft: orbit::compose::Draft,
+) -> Result<Vec<String>, String> {
+    drafts.set(&graph_id, &node_id, draft)
+}
+
+#[tauri::command]
+fn orbit_drafts(drafts: State<'_, orbit::compose::Drafts>, graph_id: String) -> Vec<String> {
+    drafts.nodes(&graph_id)
+}
+
+/// O que o `@` do compositor lista fora dos nós: os `.md` sem nó no canvas e
+/// os arquivos da pasta do grafo (a busca do input rico, sem a pasta das
+/// notas). Grafo sem pasta ou fora de repositório: listas vazias.
+#[tauri::command]
+async fn orbit_compose_files(
+    app: AppHandle,
+    graph_id: String,
+    query: String,
+    limit: Option<usize>,
+) -> Result<orbit::compose::ComposeFiles, String> {
+    off_main(app, move |app, state| {
+        let Some(stored) = state
+            .store
+            .get_orbit_graph(&graph_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(orbit::compose::ComposeFiles::default());
+        };
+        let notes = app.state::<orbit::note_file::SharedNoteFiles>();
+        let orphans = notes.orphans(&stored);
+        let dir = &stored.value.dir;
+        let files = if dir.is_empty() || !stored.consented {
+            Vec::new()
+        } else {
+            let rel = notes.rel();
+            let limit = limit.unwrap_or(20).min(200);
+            state
+                .worktree_files
+                .files_for(std::path::Path::new(dir), &query, limit + 20)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| orbit::compose::listed_file(f, &rel))
+                .take(limit)
+                .collect()
+        };
+        Ok(orbit::compose::ComposeFiles { orphans, files })
+    })
+    .await?
+}
+
+/// ⌘↵ do compositor (B2): monta no core o texto com o que cada menção leva
+/// ([`orbit::compose::assemble`]) e o escreve no terminal do agente pelo
+/// caminho do input rico do dono (colagem e Enter), contando como tecla do
+/// dono (`owner_keys`): a conversa do Orbit não cola por cima. Agente no meio
+/// do turno recebe já (a fila é a do próprio CLI). Nunca no nó Terminal: o
+/// shell é do dono. Devolve os nós do grafo que seguem com rascunho.
+#[tauri::command]
+async fn orbit_compose_send(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+    draft: orbit::compose::Draft,
+) -> Result<Vec<String>, String> {
+    use orbit::compose::{BlockKind, Mention, Resolved};
+    off_main(app, move |app, state| {
+        let graph = state
+            .store
+            .get_orbit_graph(&graph_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("grafo não encontrado")?
+            .value;
+        let node = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .ok_or("o nó não existe mais no grafo")?;
+        if !matches!(node.kind, orbit::NodeKind::Agent { .. }) {
+            return Err("o compositor só escreve para nó Agente".into());
+        }
+        let runs = app.state::<orbit::run::SharedRuns>();
+        let session = runs
+            .live_session(&graph_id, &node_id)
+            .ok_or_else(|| format!("{} não está rodando: o rascunho fica guardado", node.title))?;
+        let sid: SessionId = session
+            .parse()
+            .map_err(|_| format!("sessão inválida: {session}"))?;
+        let multiline = rich_input_pastes(&state, sid)?;
+        let notes = app.state::<orbit::note_file::SharedNoteFiles>();
+        let graph_dir = std::path::Path::new(&graph.dir);
+        let agent_dir = std::path::Path::new(graph.node_dir(node));
+        // Relativo à pasta do agente, que é a do grafo no caso comum.
+        let at = |rel: &str| -> Result<Resolved, String> {
+            let rel = orbit::compose::safe_rel(rel)?;
+            Ok(Resolved::Path(rich_input::rel_path(
+                &graph_dir.join(rel),
+                agent_dir,
+            )))
+        };
+        let mentions = orbit::compose::live_mentions(&draft.text, &draft.mentions);
+        let mut resolved = Vec::with_capacity(mentions.len());
+        for m in mentions {
+            let r = match &m {
+                Mention::File { path, .. } => at(path)?,
+                Mention::Note {
+                    node_id: None,
+                    path: Some(path),
+                    ..
+                } => at(path)?,
+                Mention::Note {
+                    node_id: Some(id), ..
+                } => match notes.path(&graph.id, &graph.dir, id) {
+                    Some(abs) => Resolved::Path(rich_input::rel_path(&abs, agent_dir)),
+                    None => match graph.nodes.iter().find(|n| &n.id == id).map(|n| &n.kind) {
+                        Some(orbit::NodeKind::Note { markdown, .. })
+                            if !markdown.trim().is_empty() =>
+                        {
+                            Resolved::Block {
+                                what: BlockKind::Note,
+                                body: markdown.clone(),
+                            }
+                        }
+                        _ => Resolved::Name,
+                    },
+                },
+                Mention::Note { .. } => Resolved::Name,
+                Mention::Node { node_id: id, .. } => {
+                    match graph.nodes.iter().find(|n| &n.id == id).map(|n| &n.kind) {
+                        Some(orbit::NodeKind::Agent { .. }) => runs
+                            .last_turn(&graph.id, id)
+                            .map_or(Resolved::Name, |body| Resolved::Block {
+                                what: BlockKind::Turn,
+                                body,
+                            }),
+                        Some(orbit::NodeKind::Terminal { .. }) => runs
+                            .live_session(&graph.id, id)
+                            .and_then(|s| s.parse::<SessionId>().ok())
+                            .and_then(|s| {
+                                state.pty_pool.screen_lines(s, orbit::compose::SCREEN_LINES)
+                            })
+                            .map(|lines| lines.join("\n"))
+                            .filter(|t| !t.trim().is_empty())
+                            .map_or(Resolved::Name, |body| Resolved::Block {
+                                what: BlockKind::Screen,
+                                body,
+                            }),
+                        _ => Resolved::Name,
+                    }
+                }
+            };
+            resolved.push((m, r));
+        }
+        let text = orbit::compose::assemble(&draft.text, &resolved, multiline)?;
+        state
+            .owner_input
+            .record_rich(&session, true, approvals::now_ms());
+        inject_rich_input(&state, sid, &text, true)?;
+        Ok(app
+            .state::<orbit::compose::Drafts>()
+            .clear(&graph_id, &node_id))
+    })
+    .await?
 }
 
 /// "Testar com a última entrada": roda só o script da integração com o `in/`
@@ -13792,6 +13975,7 @@ pub fn run() {
             orbit_runs.set_note_files(Arc::clone(&note_files));
             app.manage(note_files);
             app.manage(orbit_runs);
+            app.manage(orbit::compose::Drafts::default());
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             app.manage(daemon::previous::Left::default());
             // Os links com o daemon de cada host SSH (R2, bloco 2). Sem
@@ -14354,6 +14538,11 @@ pub fn run() {
             orbit_note_remove,
             orbit_run_start,
             orbit_run_node,
+            orbit_draft_get,
+            orbit_draft_set,
+            orbit_drafts,
+            orbit_compose_files,
+            orbit_compose_send,
             orbit_integration_test,
             orbit_run_stop,
             orbit_run_stop_node,
