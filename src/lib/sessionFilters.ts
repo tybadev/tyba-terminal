@@ -1,0 +1,70 @@
+// Filtros em chip da busca de sessões (quadro SidebarFiltros): Agente,
+// Branch, Pasta e Estado. Estado de tela, não persiste. A regra mora aqui,
+// testada; o App só junta o que cada linha da lateral já mostra e filtra.
+
+import type { SessionDot } from "./sessionCard";
+
+export type SessionFilterKey = "agent" | "branch" | "folder" | "state";
+
+/** Ordem dos chips no quadro. */
+export const SESSION_FILTER_KEYS: readonly SessionFilterKey[] = [
+  "agent",
+  "branch",
+  "folder",
+  "state",
+];
+
+/** O ponto da lateral mais "encerrada": todas as sessões da linha saíram. */
+export type SessionFilterState = SessionDot | "ended";
+
+/** Itens do menu de Estado, na ordem do quadro. */
+export const SESSION_FILTER_STATES: readonly SessionFilterState[] = [
+  "attention",
+  "running",
+  "idle",
+  "ended",
+];
+
+/** O que uma linha da lateral mostra, no formato que o filtro compara. */
+export interface SessionFacets {
+  agent: string | null;
+  branch: string | null;
+  /** Caminho inteiro; o chip mostra só o nome da pasta. */
+  folder: string | null;
+  state: SessionFilterState;
+}
+
+/** Um valor por chip; chip sem valor não filtra. */
+export type SessionFilters = Partial<Record<SessionFilterKey, string>>;
+
+/** Encerrada vence o ponto: sem nenhuma sessão viva não há o que rodar. */
+export const sessionFilterState = (
+  dot: SessionDot,
+  allExited: boolean,
+): SessionFilterState => (allExited ? "ended" : dot);
+
+/** Todos os filtros ativos batem (E entre eles). */
+export const matchesSessionFilters = (
+  facets: SessionFacets,
+  filters: SessionFilters,
+): boolean =>
+  SESSION_FILTER_KEYS.every((key) => {
+    const want = filters[key];
+    return want === undefined || facets[key] === want;
+  });
+
+/** Os valores que aparecem nas linhas, sem repetição e em ordem alfabética. */
+export const sessionFilterValues = (
+  all: readonly SessionFacets[],
+  key: Exclude<SessionFilterKey, "state">,
+): string[] =>
+  [...new Set(all.map((f) => f[key]).filter((v): v is string => !!v))].sort(
+    (a, b) => a.localeCompare(b),
+  );
+
+export const activeSessionFilterCount = (filters: SessionFilters): number =>
+  SESSION_FILTER_KEYS.filter((key) => filters[key] !== undefined).length;
+
+/** Tecla que tira o filtro de um chip aceso (o X é só do mouse). */
+export const isRemoveFilterKey = (key: string): boolean =>
+  key === "Backspace" || key === "Delete";

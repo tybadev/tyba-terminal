@@ -15,14 +15,16 @@ import { cn } from "@/lib/utils"
 // o valor em negrito e, aceso, o X de 12px. Sem `label`, só os filhos.
 const FilterChip = React.forwardRef<
   HTMLButtonElement,
-  React.ComponentProps<"button"> & {
+  Omit<React.ComponentProps<"button">, "value"> & {
     active?: boolean
     icon?: React.ReactNode
     label?: React.ReactNode
     value?: React.ReactNode
+    /** Aceso, o X tira o filtro sem abrir o menu do chip. */
+    onRemove?: () => void
   }
 >(function FilterChip(
-  { className, active = false, type = "button", icon, label, value, children, ...props },
+  { className, active = false, type = "button", icon, label, value, onRemove, children, ...props },
   ref,
 ) {
   const { t } = useTranslation()
@@ -52,6 +54,15 @@ const FilterChip = React.forwardRef<
             <span
               aria-label={t("filterRemove")}
               className="-mr-1 grid place-items-center opacity-70"
+              // O menu do Radix abre no pointerdown: parar aqui deixa o X só tirar.
+              onPointerDown={onRemove && ((e) => e.stopPropagation())}
+              onClick={
+                onRemove &&
+                ((e) => {
+                  e.stopPropagation()
+                  onRemove()
+                })
+              }
             >
               <X size={12} />
             </span>
