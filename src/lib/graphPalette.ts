@@ -17,7 +17,8 @@ export type PaletteIcon =
   | "note"
   | "integration"
   | "snippet"
-  | "folder";
+  | "folder"
+  | "template";
 
 export type PaletteGroup = "type" | "integration" | "snippet" | "folder";
 
@@ -34,6 +35,18 @@ export interface PaletteEntry {
   /** O nó que nasce (sem id nem posição). */
   kind: NodeKind;
 }
+
+/** B4: um molde na paleta — aplica no ponto do clique, não cria um nó só. */
+export interface TemplateEntry {
+  id: string;
+  group: "template";
+  icon: "template";
+  label: string;
+  detail: string;
+  templateId: string;
+}
+
+export type PaletteItem = PaletteEntry | TemplateEntry;
 
 /** Os rótulos dos tipos, já traduzidos. */
 export interface PaletteLabels {
@@ -55,6 +68,9 @@ export interface PaletteInput {
   snippets: readonly Pick<Snippet, "id" | "name" | "command">[];
   /** Pastas recentes (a mais nova primeiro); cada uma abre um Claude nela. */
   dirs: readonly string[];
+  /** B4: os moldes desta máquina e o "molde · 4 nós" de cada um. */
+  templates?: readonly { id: string; name: string; nodes: readonly unknown[] }[];
+  templateDetail?: (nodes: number) => string;
 }
 
 const agent = (runner: Runner, dir: string): NodeKind => ({
@@ -76,7 +92,7 @@ const process = (command: string, dir: string): NodeKind => ({
 /**
  * Tudo que a paleta oferece, na ordem do quadro: os tipos (Agente Claude,
  * Agente Codex, Agente OpenCode, Processo, Terminal, Serviço, Navegador, Nota), as integrações salvas,
- * os snippets (viram Processo com o comando) e as pastas recentes.
+ * os moldes (B4), os snippets (viram Processo com o comando) e as pastas recentes.
  */
 export function paletteEntries({
   labels,
@@ -84,7 +100,9 @@ export function paletteEntries({
   integrations,
   snippets,
   dirs,
-}: PaletteInput): PaletteEntry[] {
+  templates = [],
+  templateDetail = (n) => String(n),
+}: PaletteInput): PaletteItem[] {
   const types: PaletteEntry[] = (
     [
       {
@@ -156,6 +174,14 @@ export function paletteEntries({
       title: i.name,
       kind: { type: "integration" as const, integrationId: i.id, dir },
     })),
+    ...templates.map((tpl) => ({
+      id: `template:${tpl.id}`,
+      group: "template" as const,
+      icon: "template" as const,
+      label: tpl.name,
+      detail: templateDetail(tpl.nodes.length),
+      templateId: tpl.id,
+    })),
     ...snippets.map((s) => ({
       id: `snippet:${s.id}`,
       group: "snippet" as const,
@@ -181,7 +207,7 @@ export function paletteEntries({
 const fold = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
 
 /** 0 = começa com a busca, 1 = uma palavra começa, 2 = contém; `null` = não acha. */
-function rank(entry: PaletteEntry, query: string): number | null {
+function rank(entry: PaletteItem, query: string): number | null {
   const label = fold(entry.label);
   if (label.startsWith(query)) return 0;
   if (label.split(/[\s/·._-]+/).some((w) => w.startsWith(query))) return 1;
@@ -203,18 +229,20 @@ export interface PaletteLink {
  * "nav" mostra Navegador e, abaixo, Claude, Codex e Processo).
  */
 export function filterPalette(
-  entries: readonly PaletteEntry[],
+  entries: readonly PaletteItem[],
   query: string,
   link: PaletteLink | null = null,
-): PaletteEntry[] {
-  const fits = (e: PaletteEntry) =>
-    !link || connectionKinds(link.source, e.kind, link.integrations).length > 0;
+): PaletteItem[] {
+  // Molde não nasce ligado: fora da paleta aberta por uma ligação solta.
+  const fits = (e: PaletteItem) =>
+    !link ||
+    (e.group !== "template" && connectionKinds(link.source, e.kind, link.integrations).length > 0);
   const pool = entries.filter(fits);
   const q = fold(query.trim());
   if (q === "") return pool.filter((e) => e.group === "type");
   const hits = pool
     .map((e, i) => ({ e, i, r: rank(e, q) }))
-    .filter((x): x is { e: PaletteEntry; i: number; r: number } => x.r !== null)
+    .filter((x): x is { e: PaletteItem; i: number; r: number } => x.r !== null)
     .sort((a, b) => a.r - b.r || a.i - b.i)
     .map((x) => x.e);
   if (!link) return hits;

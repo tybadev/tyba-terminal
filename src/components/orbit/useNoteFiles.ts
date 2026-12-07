@@ -381,5 +381,6 @@ export function useNoteFileState({
     [views, setText, refresh, fail],
   );
 
-  return { files, save, seen: files.seen };
+  // `refresh`: o core gravou notas sem passar por aqui (aplicar molde, B4).
+  return { files, save, seen: files.seen, refresh };
 }

@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 
-import { filterPalette, paletteEntries, recentDirs, type PaletteInput } from "./graphPalette";
+import {
+  filterPalette,
+  paletteEntries,
+  recentDirs,
+  type PaletteEntry,
+  type PaletteInput,
+} from "./graphPalette";
 import type { Integration, NodeKind } from "./orbit";
 
 // Fixtures sintéticas: nada aqui veio de sessão real.
@@ -32,7 +38,8 @@ const input: PaletteInput = {
   dirs: ["/srv/web", "/srv/web", ""],
 };
 
-const entries = paletteEntries(input);
+// Sem molde: só entradas de nó.
+const entries = paletteEntries(input) as PaletteEntry[];
 const labelsOf = (list: { label: string }[]) => list.map((e) => e.label);
 
 describe("paletteEntries", () => {
@@ -134,6 +141,41 @@ describe("filterPalette", () => {
     expect(labelsOf(filterPalette(entries, "abrir", link))[0]).toBe("Abrir PR");
     // O agente também liga no navegador (controla) e na nota (plano).
     expect(labelsOf(filterPalette(entries, "", link))).toContain("Navegador");
+  });
+});
+
+describe("moldes na paleta (B4)", () => {
+  const withTemplates = paletteEntries({
+    ...input,
+    templates: [{ id: "t1", name: "revisão-noturna", nodes: [{}, {}, {}, {}] }],
+    templateDetail: (n) => `molde · ${n} nós`,
+  });
+
+  test("o grupo Moldes vem depois das integrações", () => {
+    expect(withTemplates.map((e) => e.group).slice(8)).toEqual([
+      "integration",
+      "template",
+      "snippet",
+      "folder",
+    ]);
+    expect(withTemplates.find((e) => e.group === "template")).toEqual({
+      id: "template:t1",
+      group: "template",
+      icon: "template",
+      label: "revisão-noturna",
+      detail: "molde · 4 nós",
+      templateId: "t1",
+    });
+  });
+
+  test("aparece ao buscar, nunca na paleta vazia nem na aberta por ligação", () => {
+    expect(labelsOf(filterPalette(withTemplates, "noturna"))).toEqual(["revisão-noturna"]);
+    expect(labelsOf(filterPalette(withTemplates, ""))).not.toContain("revisão-noturna");
+    const source: NodeKind = { type: "agent", runner: "claude", role: "", prompt: "", dir: "" };
+    const link = { source, integrations: new Map([[integration.id, integration]]) };
+    expect(labelsOf(filterPalette(withTemplates, "noturna", link))).not.toContain(
+      "revisão-noturna",
+    );
   });
 });
 
