@@ -258,6 +258,23 @@ fn graph_without_dir_or_consent_stays_in_the_db() {
     assert!(!stored.consented);
     f.files.open(&mut stored, &mut f.persist(false)).unwrap();
     assert!(!f.notes().exists());
+    assert_eq!(
+        f.state("n"),
+        NoteStatus::Unconsented,
+        "não é o N5: o grafo tem pasta"
+    );
+}
+
+/// Grafo com pasta lido pela lista (Refresh) antes de ter `.md`: não é N5.
+#[test]
+fn graph_with_dir_not_yet_linked_is_unlinked_until_open() {
+    let f = fx();
+    let g = f.graph(vec![note("n", "Plano", "x")]);
+    f.store.save_orbit_graph(&g, true, None).unwrap();
+    f.refresh();
+    assert_eq!(f.state("n"), NoteStatus::Unlinked);
+    f.open();
+    assert!(matches!(f.state("n"), NoteStatus::Disk { .. }));
 }
 
 #[test]
@@ -653,7 +670,8 @@ fn deleted_file_keeps_last_text_and_can_be_rewritten_or_removed() {
     assert_eq!(
         f.state("n"),
         NoteStatus::Missing {
-            path: ".tyba/notas/plano.md".into()
+            path: ".tyba/notas/plano.md".into(),
+            mine: None,
         }
     );
     // O front não edita; se mandar outro texto, fica o último visto e nada
@@ -1210,4 +1228,82 @@ fn file_renamed_outside_keeps_its_name() {
     g.nodes[0].title = "Roteiro".into();
     f.owner_save(g, &[]);
     assert!(f.notes().join("roteiro.md").exists());
+}
+
+/// "Mostrar no Finder": só o `.md` de verdade dentro da pasta do grafo.
+#[cfg(unix)]
+#[test]
+fn reveal_path_only_inside_the_graph_dir() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    let dir = f.root.to_string_lossy().into_owned();
+    assert_eq!(
+        f.files.reveal_path("g", &dir, "n").unwrap(),
+        f.notes().join("plano.md")
+    );
+    assert!(f.files.reveal_path("g", &dir, "outro").is_err());
+    // Link para fora da pasta do grafo: recusado.
+    let outside = f.root.parent().unwrap().join("alvo.md");
+    std::fs::write(&outside, "de fora").unwrap();
+    std::fs::remove_file(f.notes().join("plano.md")).unwrap();
+    std::os::unix::fs::symlink(&outside, f.notes().join("plano.md")).unwrap();
+    assert!(f.files.reveal_path("g", &dir, "n").is_err());
+    // Sem arquivo: erro.
+    std::fs::remove_file(f.notes().join("plano.md")).unwrap();
+    assert!(f.files.reveal_path("g", &dir, "n").is_err());
+}
+
+/// Gate da tela, item 1: o texto que a tela recebeu do core (com a base
+/// dele) não encerra o conflito; só o dono digitando até o disco encerra.
+#[test]
+fn delivered_disk_text_does_not_close_a_pending_conflict() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.write("plano.md", "do disco");
+    f.owner_save(with_text(&g, "n", "a minha"), &[("n", &hash("v1"))]);
+    assert!(matches!(f.state("n"), NoteStatus::Conflict { .. }));
+    // Um salvar atrasado com o texto do disco e a base do disco: fica o conflito.
+    f.owner_save(with_text(&g, "n", "do disco"), &[("n", &hash("do disco"))]);
+    assert!(
+        matches!(f.state("n"), NoteStatus::Conflict { mine, .. } if mine == "a minha"),
+        "a versão do dono não se perde"
+    );
+    // O dono digitando até o texto do disco: acabou.
+    f.owner_save(with_text(&g, "n", "do disco"), &[("n", &hash("v1"))]);
+    assert!(matches!(f.state("n"), NoteStatus::Disk { .. }));
+}
+
+/// Gate da tela, item 3: arquivo apagado com conflito pendente. O estado é
+/// "sem arquivo" com a versão do dono, e "Gravar de novo" grava a dele.
+#[test]
+fn missing_file_with_pending_conflict_keeps_mine_and_rewrites_it() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.write("plano.md", "do disco");
+    f.owner_save(with_text(&g, "n", "a minha"), &[("n", &hash("v1"))]);
+    f.take_events();
+    std::fs::remove_file(f.notes().join("plano.md")).unwrap();
+    f.rescan();
+    assert!(matches!(
+        &f.take_events()[..],
+        [NoteEvent::Missing { mine: Some(m), .. }] if m == "a minha"
+    ));
+    assert_eq!(
+        f.state("n"),
+        NoteStatus::Missing {
+            path: ".tyba/notas/plano.md".into(),
+            mine: Some("a minha".into()),
+        }
+    );
+    assert_eq!(f.saved_text("n"), "v1", "o banco fica no combinado");
+    assert!(
+        f.files.resolve("g", "n", false).is_err(),
+        "sem disco para recarregar"
+    );
+    assert_eq!(f.files.rewrite("g", "n").unwrap(), ".tyba/notas/plano.md");
+    assert_eq!(f.read("plano.md"), "a minha");
+    assert_eq!(f.saved_text("n"), "a minha");
+    assert!(matches!(f.state("n"), NoteStatus::Disk { .. }));
+    f.rescan();
+    assert!(f.take_events().is_empty());
 }

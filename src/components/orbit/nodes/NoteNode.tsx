@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useContext, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { List, LockSimple, LockSimpleOpen, NotePencil } from "@phosphor-icons/react";
 import type { NodeProps } from "@xyflow/react";
@@ -6,7 +6,16 @@ import type { NodeProps } from "@xyflow/react";
 import type { NodeKind, StepState } from "@/lib/orbit";
 import { checklistCount, isPlanNote, noteEditable, parseChecklist, planShown } from "@/lib/orbitPlan";
 import { clockTime, freshWrite, lineAuthor, memoryAgents, noteMemoryLabel, writeOnBlur } from "@/lib/orbitTalk";
-import { NodeFrame, useCanvasActions, useOrbit, type OrbitFlowNode } from "./NodeFrame";
+import { notePath, noteReadOnly } from "@/lib/orbitNoteFile";
+import { useNoteFiles } from "../useNoteFiles";
+import {
+  NodeDeleteContext,
+  NodeFrame,
+  useCanvasActions,
+  useOrbit,
+  type OrbitFlowNode,
+} from "./NodeFrame";
+import { NoteFileDiff, NoteFileNotice, NoteFilePill, NoteFileSource } from "./NoteFile";
 
 /** Ícone e cor de cada estado do passo (quadro OrbitPlano). */
 const STEP_MARK: Record<StepState, { mark: string; tone: string }> = {
@@ -52,7 +61,15 @@ export function NoteNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
       })
     : null;
   const steps = parseChecklist(shown?.markdown ?? kind.markdown);
-  const editable = noteEditable(id, graph.edges);
+  // B5: o arquivo da nota (quadro NotaNoDisco). Sem arquivo ou com dado
+  // sensível, só leitura; em conflito, o dono segue digitando.
+  const files = useNoteFiles();
+  const view = files.views.get(id);
+  const del = useContext(NodeDeleteContext);
+  const [diff, setDiff] = useState(false);
+  const showDiff = diff && view?.status === "conflict";
+  const flash = view?.status === "disk" ? view.flash?.lines : undefined;
+  const editable = noteEditable(id, graph.edges) && !noteReadOnly(view);
   const count = steps ? checklistCount(steps) : null;
   // Nota viva (quadro MaestroConversa): agentes ligados por memória leem e
   // escrevem; o cadeado os deixa só lendo (o core recusa a escrita deles).
@@ -72,6 +89,8 @@ export function NoteNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
   useEffect(() => {
     if (!written || !freshWrite(id, written.at, appliedWrites, OPENED_AT)) return;
     appliedWrites.set(id, written.at);
+    // O core já tem o texto do agente: não é edição do dono (B5).
+    files.seen(id, written.markdown);
     if (atFocus.current !== null) {
       pending.current = written.markdown;
       return;
@@ -81,6 +100,13 @@ export function NoteNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
   }, [written?.at]);
   const setLocked = (on: boolean) =>
     updateNode(id, (n) => (n.kind.type === "note" ? { ...n, kind: { ...n.kind, locked: on } } : n));
+
+  const footer = shown
+    ? t(shown.previous ? "orbitPlanPrevious" : "orbitPlanFooter")
+    : written
+      ? t("orbitNoteWrittenBy", { name: written.by, time: clockTime(written.at) })
+      : undefined;
+  const source = view?.status === "local" || notePath(view) !== null;
 
   return (
     <NodeFrame
@@ -92,6 +118,7 @@ export function NoteNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
       paper
       extra={
         <>
+          <NoteFilePill view={view} />
           {shown?.number && (
             <span className="shrink-0 text-[11.5px] text-tyba-text-faint">
               · {t("orbitPlanRun", { number: shown.number })}
@@ -125,18 +152,26 @@ export function NoteNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
         </>
       }
       meta={
-        shown
-          ? t(shown.previous ? "orbitPlanPrevious" : "orbitPlanFooter")
-          : written
-            ? t("orbitNoteWrittenBy", { name: written.by, time: clockTime(written.at) })
-            : undefined
+        (footer || source) && (
+          <NoteFooter text={footer} source={source && <NoteFileSource id={id} view={view} />} />
+        )
       }
       details={[
         { label: t("orbitDetailKind"), value: t("orbitKindNote") },
         { label: t("orbitOutput"), value: `${t("orbitEdge_context")}, ${t("orbitEdge_file")}` },
+        ...(notePath(view) ? [{ label: t("orbitNoteFile"), value: notePath(view) }] : []),
       ]}
     >
-      {!editable || (steps && !editing) ? (
+      <NoteFileNotice
+        id={id}
+        title={node.title}
+        view={view}
+        diff={showDiff}
+        onDiff={() => setDiff((v) => !v)}
+        onRemove={() => del.request(id)}
+      />
+      {showDiff && view.status === "conflict" && <NoteFileDiff disk={view.disk} mine={view.mine} />}
+      {showDiff ? null : !editable || (steps && !editing) ? (
         <div
           {...(editable && {
             role: "button",
@@ -146,7 +181,7 @@ export function NoteNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
             onClick: () => setEditing(true),
             onKeyDown: (e: KeyboardEvent) => e.key === "Enter" && setEditing(true),
           })}
-          className={`nodrag nowheel min-h-0 flex-1 overflow-y-auto px-4 pt-1 pb-3 font-sans text-[13px] leading-[1.45] text-tyba-text${editable ? " cursor-text" : ""}${shown?.previous ? " opacity-50" : ""}`}
+          className={`nodrag nowheel min-h-0 flex-1 overflow-y-auto px-4 pt-1 pb-3 font-sans text-[13px] leading-[1.45] text-tyba-text${editable ? " cursor-text" : ""}${shown?.previous ? " opacity-50" : ""}${view?.status === "missing" ? " text-tyba-text-muted opacity-60" : ""}`}
         >
           {(shown?.waiting || shown?.none) && (
             <div className="py-1.5 text-tyba-text-faint">
@@ -154,7 +189,7 @@ export function NoteNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
             </div>
           )}
           {!steps && !shown?.waiting && !shown?.none && (
-            <NoteText markdown={shown?.markdown ?? kind.markdown} />
+            <NoteText markdown={shown?.markdown ?? kind.markdown} flash={flash} />
           )}
           {steps?.map((s, i) => (
             <div key={i}>
@@ -216,13 +251,26 @@ export function NoteNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
  * destaque com a autoria em cinza violeta; havendo alguma, as outras ficam
  * apagadas (quadro MaestroConversa).
  */
-function NoteText({ markdown }: { markdown: string }) {
+function NoteText({ markdown, flash }: { markdown: string; flash?: readonly number[] }) {
   const lines = markdown.split("\n").map((l) => ({ line: l, by: lineAuthor(l) }));
-  if (!lines.some((l) => l.by)) return <div className="whitespace-pre-wrap">{markdown}</div>;
+  // N2: as linhas que mudaram fora ganham o fundo violeta fraco por uns segundos.
+  const mark = (i: number) => (flash?.includes(i) ? CHANGED_LINE : undefined);
+  if (!lines.some((l) => l.by)) {
+    if (!flash?.length) return <div className="whitespace-pre-wrap">{markdown}</div>;
+    return (
+      <div className="whitespace-pre-wrap">
+        {lines.map(({ line }, i) => (
+          <div key={i} className={mark(i)}>
+            {line || "\u00a0"}
+          </div>
+        ))}
+      </div>
+    );
+  }
   return (
     <div className="whitespace-pre-wrap text-tyba-text-muted">
       {lines.map(({ line, by }, i) => (
-        <div key={i}>
+        <div key={i} className={mark(i)}>
           {by ? (
             <span className="text-tyba-text">
               {by.text}{" "}
@@ -236,5 +284,22 @@ function NoteText({ markdown }: { markdown: string }) {
         </div>
       ))}
     </div>
+  );
+}
+
+const CHANGED_LINE = "rounded-[3px] bg-[color-mix(in_srgb,var(--tyba-violet)_16%,transparent)]";
+
+/**
+ * O rodapé da nota: o de hoje (quem escreveu, o plano) e, depois dele, a
+ * origem do arquivo (quadro NotaNoDisco N1).
+ */
+function NoteFooter({ text, source }: { text?: string; source?: ReactNode }) {
+  if (!text && !source) return null;
+  return (
+    <span className="inline-flex max-w-full min-w-0 items-center gap-1.5">
+      {text && <span className="shrink-0">{text}</span>}
+      {text && source && <span>·</span>}
+      {source}
+    </span>
   );
 }

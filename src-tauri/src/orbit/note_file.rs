@@ -119,11 +119,14 @@ pub enum NoteEvent {
         disk: String,
         mine: String,
     },
-    /// O arquivo sumiu: o nó fica com o último texto, sem edição.
+    /// O arquivo sumiu: o nó fica com o último texto, sem edição. Com
+    /// conflito pendente, `mine` é a versão do dono (o que "Gravar de novo"
+    /// grava); sem, `None`.
     Missing {
         graph_id: String,
         node_id: String,
         path: String,
+        mine: Option<String>,
     },
     /// A pasta ou o arquivo foi recusado (link para fora, grande demais,
     /// sem permissão…). O texto do banco fica.
@@ -161,13 +164,21 @@ impl NoteEvent {
     rename_all_fields = "camelCase"
 )]
 pub enum NoteStatus {
-    /// Só no banco: grafo sem pasta ou ainda não consentido.
+    /// Só no banco: grafo sem pasta.
     Local,
+    /// Grafo importado ainda não consentido: a nota fica no banco até o
+    /// dono confirmar (ou gravar o grafo).
+    Unconsented,
+    /// Grafo com pasta, nota ainda sem arquivo nela (grafo de antes do B5,
+    /// pasta das notas trocada): o `.md` nasce no próximo abrir ou gravar.
+    Unlinked,
     Disk {
         path: String,
     },
+    /// Sem arquivo. `mine`: a versão do dono de um conflito pendente.
     Missing {
         path: String,
+        mine: Option<String>,
     },
     /// O arquivo tem dado que a redação pega: o banco guarda a versão
     /// redigida e a nota é só leitura no TYBA (edita-se no editor).
@@ -1183,6 +1194,7 @@ impl NoteFiles {
                     graph_id: graph.id.clone(),
                     node_id: id.into(),
                     path: self.shown(graph, dir, &link.file),
+                    mine: link.conflict.as_ref().map(|p| p.mine.clone()),
                 });
                 return Decision::Ok { missing: true };
             }
@@ -1205,8 +1217,9 @@ impl NoteFiles {
         let db_agreed = hash(db) == link.cache_hash;
 
         if let Some(p) = link.conflict.as_mut() {
-            if origin == Origin::Owner && !sensitive && text == disk {
-                // O dono chegou ao texto do disco: acabou o conflito.
+            // O dono chegou ao texto do disco digitando (não um texto que a
+            // tela recebeu do core, com a base dele): acabou o conflito.
+            if origin == Origin::Owner && edited && !sensitive && text == disk {
                 link.conflict = None;
                 link.hash = disk_hash.clone();
                 link.cache_hash = disk_hash.clone();
@@ -1386,21 +1399,28 @@ impl NoteFiles {
                     (Some(e), _, _) => NoteStatus::Error { message: e.clone() },
                     (None, Some(l), Some(d)) => {
                         let path = self.shown(g, d, &l.file);
-                        if let Some(p) = &l.conflict {
+                        // Sem arquivo vem antes do conflito: não há disco
+                        // para recarregar, e a versão do dono vai junto.
+                        if inner.missing.contains(&key) || !exists(&d.join(&l.file)) {
+                            NoteStatus::Missing {
+                                path,
+                                mine: l.conflict.as_ref().map(|p| p.mine.clone()),
+                            }
+                        } else if let Some(p) = &l.conflict {
                             NoteStatus::Conflict {
                                 path,
                                 disk: p.disk.clone(),
                                 mine: p.mine.clone(),
                             }
-                        } else if inner.missing.contains(&key) || !exists(&d.join(&l.file)) {
-                            NoteStatus::Missing { path }
                         } else if l.hash != l.cache_hash {
                             NoteStatus::Sensitive { path }
                         } else {
                             NoteStatus::Disk { path }
                         }
                     }
-                    _ => NoteStatus::Local,
+                    _ if g.dir.is_empty() => NoteStatus::Local,
+                    _ if !graph.consented => NoteStatus::Unconsented,
+                    _ => NoteStatus::Unlinked,
                 };
                 NoteState {
                     node_id: n.id.clone(),
@@ -1422,6 +1442,26 @@ impl NoteFiles {
             .filter(|l| l.dir == dir_s)?;
         let path = dir.join(&link.file);
         exists(&path).then_some(path)
+    }
+
+    /// O `.md` da nota para "Mostrar no Finder": só o arquivo de verdade
+    /// dentro da pasta do grafo (link que sai dela é recusado, como na
+    /// leitura). Sem arquivo agora, erro.
+    pub fn reveal_path(
+        &self,
+        graph_id: &str,
+        graph_dir: &str,
+        node: &str,
+    ) -> Result<PathBuf, String> {
+        let path = self
+            .path(graph_id, graph_dir, node)
+            .ok_or("a nota não tem arquivo no disco")?;
+        let real = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
+        let base = std::fs::canonicalize(graph_dir).map_err(|e| e.to_string())?;
+        if !real.starts_with(&base) || !real.is_file() {
+            return Err("o arquivo da nota está fora da pasta do grafo".into());
+        }
+        Ok(real)
     }
 
     /// A nota perdeu o arquivo (apagado ou movido fora): agente não lê nem
@@ -1525,16 +1565,27 @@ impl NoteFiles {
         if !stored.consented {
             return Err("confirme o grafo importado antes".into());
         }
-        let graph = stored.value;
-        let n = graph
+        let mut graph = stored.value;
+        let title = graph
             .nodes
             .iter()
             .find(|n| n.id == node && matches!(n.kind, NodeKind::Note { .. }))
-            .ok_or("nota não encontrada")?;
-        let text = note_text(&graph, node).unwrap_or_default();
+            .ok_or("nota não encontrada")?
+            .title
+            .clone();
         let base = std::fs::canonicalize(&graph.dir).unwrap_or_default();
         let dir = self.dir_of(&graph, true)?.expect("create = true");
         let links = self.links(graph_id)?;
+        // Conflito pendente com o arquivo sumido: vale a versão do dono (o
+        // "Manter a minha" sem disco para comparar); sem conflito, o último
+        // texto visto.
+        let mine = links
+            .get(node)
+            .and_then(|l| l.conflict.as_ref())
+            .map(|p| p.mine.clone());
+        let text = mine
+            .clone()
+            .unwrap_or_else(|| note_text(&graph, node).unwrap_or_default());
         if links.get(node).is_some_and(|l| l.hash != l.cache_hash) {
             return Err(
                 "a nota tinha dado sensível: o TYBA só tem a versão redigida e não a grava; \
@@ -1554,14 +1605,19 @@ impl NoteFiles {
             .filter(|l| l.dir == dir_s && l.node_id != node)
             .map(|l| name_key(&l.file))
             .collect();
-        let file = free_name(&dir, &n.title, &taken);
+        let file = free_name(&dir, &title, &taken);
         write_note(&dir, &file, &text, Expect::Absent, &base)?;
+        let cache = cache_of(&text);
+        if mine.is_some() {
+            set_text(&mut graph, node, &cache);
+            self.save_graph(&graph, stored.consented)?;
+        }
         let link = Link {
             node_id: node.into(),
             dir: dir_s,
             file: file.clone(),
             hash: hash(&text),
-            cache_hash: hash(&text),
+            cache_hash: hash(&cache),
             conflict: None,
         };
         self.save_link(graph_id, &link)?;
@@ -1571,6 +1627,9 @@ impl NoteFiles {
         inner.front_base.insert(key, link.cache_hash);
         drop(inner);
         self.watch(&dir);
+        if mine.is_some() {
+            (self.on_saved)(&graph);
+        }
         Ok(self.shown(&graph, &dir, &file))
     }
 
