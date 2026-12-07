@@ -41,6 +41,8 @@ pub enum TemplateError {
     DirOutsideGraph(String),
     #[error("posição inválida no canvas")]
     InvalidPosition,
+    #[error("já existe um molde chamado \"{0}\"")]
+    NameTaken(String),
 }
 
 /// O molde guardado: nós com pasta relativa e posição relativa ao canto de
@@ -147,6 +149,23 @@ pub fn validate_name(name: &str) -> Result<(), TemplateError> {
         Some(reason) => Err(TemplateError::InvalidName(reason)),
         None => Ok(()),
     }
+}
+
+/// Nome repetido é recusado: na paleta e na gaveta dois iguais não se
+/// distinguem. `except` é o próprio molde (renomear para o mesmo nome).
+pub fn check_name_free(
+    templates: &[Template],
+    name: &str,
+    except: Option<&str>,
+) -> Result<(), TemplateError> {
+    let name = name.trim();
+    if templates
+        .iter()
+        .any(|t| t.name == name && Some(t.id.as_str()) != except)
+    {
+        return Err(TemplateError::NameTaken(name.to_string()));
+    }
+    Ok(())
 }
 
 fn title_or_id(node: &Node) -> String {
@@ -257,17 +276,37 @@ pub fn from_selection(
     Ok(template)
 }
 
+/// O que o aplicar mudou nas variáveis do grafo (o aviso da tela e o ⌘Z).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedVariables {
+    /// Entraram com o valor do molde.
+    pub created: Vec<String>,
+    /// Secretas que entraram só com o nome: falta o dono pôr o valor.
+    pub secret_empty: Vec<String>,
+    /// O grafo já tinha: ficaram como estavam.
+    pub existing: Vec<String>,
+}
+
+/// Resultado do aplicar: os ids dos nós novos e as variáveis.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Applied {
+    pub node_ids: Vec<String>,
+    pub variables: AppliedVariables,
+}
+
 /// Aplica o molde no grafo: nós e ligações com ids novos (`new_id`), posição
 /// deslocada para `at` e pasta absoluta sob a pasta do grafo. Devolve os ids
-/// dos nós novos. Variável do molde que o grafo não tem entra (a secreta
-/// vazia e marcada secreta); a que ele já tem fica como está. Quem chama
-/// valida o grafo antes de gravar.
+/// dos nós novos e o que mudou nas variáveis. Variável do molde que o grafo
+/// não tem entra (a secreta vazia e marcada secreta); a que ele já tem fica
+/// como está. Quem chama valida o grafo antes de gravar.
 pub fn apply(
     template: &Template,
     graph: &mut Graph,
     at: Position,
     mut new_id: impl FnMut() -> String,
-) -> Result<Vec<String>, TemplateError> {
+) -> Result<Applied, TemplateError> {
     let finite = |p: &Position| p.x.is_finite() && p.y.is_finite();
     if !finite(&at) {
         return Err(TemplateError::InvalidPosition);
@@ -329,8 +368,10 @@ pub fn apply(
             kind: edge.kind,
         });
     }
+    let mut variables = AppliedVariables::default();
     for (name, value) in &template.variables {
         if graph.variables.contains_key(name) {
+            variables.existing.push(name.clone());
             continue;
         }
         let secret = template.secrets.contains(name);
@@ -338,12 +379,18 @@ pub fn apply(
         graph.variables.insert(name.clone(), value);
         if secret {
             graph.secrets.insert(name.clone());
+            variables.secret_empty.push(name.clone());
+        } else {
+            variables.created.push(name.clone());
         }
     }
-    let created = nodes.iter().map(|n| n.id.clone()).collect();
+    let node_ids = nodes.iter().map(|n| n.id.clone()).collect();
     graph.nodes.extend(nodes);
     graph.edges.extend(edges);
-    Ok(created)
+    Ok(Applied {
+        node_ids,
+        variables,
+    })
 }
 
 #[cfg(test)]
@@ -580,7 +627,7 @@ mod tests {
             counter(),
         )
         .unwrap();
-        assert_eq!(created, ["novo-1", "novo-2", "novo-3"]);
+        assert_eq!(created.node_ids, ["novo-1", "novo-2", "novo-3"]);
         let by_id = |id: &str| g.nodes.iter().find(|n| n.id == id).unwrap().clone();
         assert_eq!(dir_of(&by_id("novo-1")), "/tmp/destino");
         assert_eq!(
@@ -625,7 +672,10 @@ mod tests {
         let mut ids = counter();
         let first = apply(&t, &mut g, Position { x: 0.0, y: 0.0 }, &mut ids).unwrap();
         let second = apply(&t, &mut g, Position { x: 0.0, y: 400.0 }, &mut ids).unwrap();
-        assert!(first.iter().all(|id| !second.contains(id)));
+        assert!(first
+            .node_ids
+            .iter()
+            .all(|id| !second.node_ids.contains(id)));
         assert_eq!(g.nodes.len(), 7);
         assert_eq!(g.edges.len(), 4);
         validate_graph(&g, &[]).unwrap();
@@ -640,7 +690,7 @@ mod tests {
             ids.next().unwrap()
         })
         .unwrap();
-        assert_eq!(created, ["b"]);
+        assert_eq!(created.node_ids, ["b"]);
     }
 
     #[test]
@@ -734,7 +784,15 @@ mod tests {
         t.variables.insert("token".into(), "vazou".into());
         let mut dest = target();
         dest.variables.insert("alvo".into(), "dev".into());
-        apply(&t, &mut dest, Position { x: 0.0, y: 0.0 }, counter()).unwrap();
+        let applied = apply(&t, &mut dest, Position { x: 0.0, y: 0.0 }, counter()).unwrap();
+        assert_eq!(
+            applied.variables,
+            AppliedVariables {
+                created: vec![],
+                secret_empty: vec!["token".into()],
+                existing: vec!["alvo".into()],
+            }
+        );
         assert_eq!(dest.variables["alvo"], "dev");
         assert_eq!(dest.variables["token"], "");
         assert!(dest.secrets.contains("token"));
@@ -742,7 +800,10 @@ mod tests {
         // Variável que já existe fica como está, secreta ou não.
         let mut dest = target();
         dest.variables.insert("token".into(), "meu".into());
-        apply(&t, &mut dest, Position { x: 0.0, y: 0.0 }, counter()).unwrap();
+        let applied = apply(&t, &mut dest, Position { x: 0.0, y: 0.0 }, counter()).unwrap();
+        assert_eq!(applied.variables.created, ["alvo"]);
+        assert_eq!(applied.variables.existing, ["token"]);
+        assert!(applied.variables.secret_empty.is_empty());
         assert_eq!(dest.variables["token"], "meu");
         assert!(!dest.secrets.contains("token"));
     }
@@ -884,5 +945,21 @@ mod tests {
         g.dir.clear();
         let err = apply(&t, &mut g, Position { x: 0.0, y: 0.0 }, counter());
         assert_eq!(err, Err(TemplateError::NoGraphDir));
+    }
+
+    #[test]
+    fn repeated_name_is_refused_except_for_the_template_itself() {
+        let t = from_selection(&sample(), &[], &[], &sel(&["n"]), "t-1".into(), "revisão").unwrap();
+        let list = [t];
+        assert_eq!(
+            check_name_free(&list, " revisão ", None),
+            Err(TemplateError::NameTaken("revisão".into()))
+        );
+        assert_eq!(check_name_free(&list, "revisão", Some("t-1")), Ok(()));
+        assert_eq!(check_name_free(&list, "outro", None), Ok(()));
+        assert_eq!(
+            TemplateError::NameTaken("revisão".into()).to_string(),
+            "já existe um molde chamado \"revisão\""
+        );
     }
 }
