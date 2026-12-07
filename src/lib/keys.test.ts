@@ -386,6 +386,10 @@ describe("nos-2: com o Orbit aberto, o teclado é dele", () => {
   it("alternar Terminal / Orbit vale dentro do Orbit, senão não se volta", () => {
     expect(allowedUnderOrbit("toggleOrbit")).toBe(true);
   });
+
+  it("⌘⇧G vale: no Orbit abre o compositor (B2)", () => {
+    expect(allowedUnderOrbit("richInput")).toBe(true);
+  });
 });
 
 describe("atalhos de panes (quadro PanesZoomTroca, Z5)", () => {

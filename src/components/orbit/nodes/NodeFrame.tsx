@@ -16,6 +16,7 @@ import {
   Broom,
   DotsThree,
   FolderSimple,
+  PencilSimple,
   Stop,
   Trash,
 } from "@phosphor-icons/react";
@@ -151,6 +152,8 @@ export interface CanvasState {
   runNumber: number;
   /** Nota de plano → "#N" da execução mais nova que escreveu nela. */
   planWriters: ReadonlyMap<string, number>;
+  /** Nós Agente com rascunho do compositor (B2): a pílula "✎ rascunho". */
+  drafts: ReadonlySet<string>;
 }
 
 export type OrbitCtx = CanvasActions & CanvasState;
@@ -189,6 +192,7 @@ export const CanvasStateContext = createContext<CanvasState>({
   telemetry: new Map(),
   runNumber: 0,
   planWriters: new Map(),
+  drafts: new Set(),
 });
 
 /**
@@ -270,6 +274,17 @@ export const STATUS_TONE: Record<NodeStatus, { text: string; dot: string }> = {
   skipped: { text: "text-tyba-text-faint", dot: "border-[1.5px] border-tyba-text-faint" },
   stopped: { text: "text-tyba-text-faint", dot: "bg-tyba-text-faint" },
 };
+
+/** A pílula "✎ rascunho": contorno inteiro, sem cor de estado (C4). */
+export function DraftPill() {
+  const { t } = useTranslation();
+  return (
+    <span className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-[7px] text-[10.5px] whitespace-nowrap text-tyba-text-muted shadow-[inset_0_0_0_1px_var(--tyba-border-field)]">
+      <PencilSimple size={11} />
+      {t("orbitComposeDraft")}
+    </span>
+  );
+}
 
 /** Estado e tempo do nó na execução à vista (cabeçalho do modo foco). */
 export function NodeStatusBadge({ nodeId, nodeRun }: { nodeId: string; nodeRun: NodeRun }) {
@@ -1067,8 +1082,17 @@ export function NodeFrame({
   children: ReactNode;
 }) {
   const { t } = useTranslation();
-  const { integrations, keepCreated, restartNode, graph, run, createdIds, createdBy, approvals } =
-    useOrbit();
+  const {
+    integrations,
+    keepCreated,
+    restartNode,
+    graph,
+    run,
+    createdIds,
+    createdBy,
+    approvals,
+    drafts,
+  } = useOrbit();
   const nodeRun = run?.nodes[id];
   // Criado por outro agente no run à vista: contorno tracejado violeta e
   // "criado pelo X". Enquanto efêmero, sem editar nem ligar, e "Manter";
@@ -1237,13 +1261,16 @@ export function NodeFrame({
               : t("orbitBrowserClearDataAsk", { title: node.title })}
           </span>
         ) : (
-          <CapsuleTitle
-            id={id}
-            title={node.title}
-            locked={locked}
-            editing={editing}
-            setEditing={setEditing}
-          />
+          <>
+            <CapsuleTitle
+              id={id}
+              title={node.title}
+              locked={locked}
+              editing={editing}
+              setEditing={setEditing}
+            />
+            {drafts.has(id) && <DraftPill />}
+          </>
         )}
         {request ? (
           <ApprovalButtons request={request} />

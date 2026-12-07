@@ -8,7 +8,7 @@ import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
 import type { Session } from "../lib/ipc";
-import type { setup } from "./core";
+import { seedDraft, type setup } from "./core";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
 import { GIT_SESSION, REMOTE_DAEMONS, REMOTE_HOSTS, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
 
@@ -29,6 +29,17 @@ const byText = (selector: string, text: RegExp) =>
   );
 
 const menu = (action: string) => emit("tyba:menu", action);
+
+/** O Orbit aberto, o Revisor selecionado e o ⌘⇧G (compositor, B2). */
+async function openComposer() {
+  await menu("toggleOrbit");
+  const node = await waitFor(() =>
+    document.querySelector<HTMLElement>('.react-flow__node[data-id="n-rev"]'),
+  );
+  node.click();
+  await sleep(200);
+  await menu("richInput");
+}
 
 /** Configurações abertas numa página da lista da direita. */
 async function settingsPage(label: string) {
@@ -231,6 +242,43 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     await menu("toggleOrbit");
     const vars = await waitFor(() => byText("button", /^Variáveis$/));
     vars.click();
+  },
+  // Quadro CompositorOrbit C1: o Revisor selecionado e o compositor aberto (⌘⇧G).
+  "orbit-compose": () => openComposer(),
+  // C2: o @pla com o menu aberto.
+  "orbit-compose-c2": () => {
+    const text = "Escreva o teste do 503 seguindo @pla";
+    seedDraft("n-rev", { text, mentions: [], caret: text.length });
+    return openComposer();
+  },
+  // C3: menções viraram chips e a linha do que chega.
+  "orbit-compose-c3": () => {
+    const text =
+      "Escreva o teste do 503 seguindo @plano.md e compare com @api/routes/health.ts. Veja a tela do @Terminal · api.";
+    seedDraft("n-rev", {
+      text,
+      caret: text.length,
+      mentions: [
+        { kind: "note", label: "plano.md", nodeId: "n-plan" },
+        { kind: "file", label: "api/routes/health.ts", path: "api/routes/health.ts" },
+        { kind: "node", label: "Terminal · api", nodeId: "n-term" },
+      ],
+    });
+    return openComposer();
+  },
+  // C6: texto com segredo, o primeiro ⌘↵ só avisa.
+  "orbit-compose-c6": async () => {
+    const text = "Use o token sk-exemplo-0000 para chamar @api/routes/health.ts em produção.";
+    seedDraft("n-rev", {
+      text,
+      caret: text.length,
+      mentions: [{ kind: "file", label: "api/routes/health.ts", path: "api/routes/health.ts" }],
+    });
+    await openComposer();
+    await sleep(300);
+    document
+      .querySelector('[role="dialog"] textarea')
+      ?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, ctrlKey: true, bubbles: true }));
   },
   handoff: () => requestHandoff({ sessionId: ID.claudeApi, from: "claude", turn: TURN_HANDOFF }),
   inbox: async () => {

@@ -6304,6 +6304,34 @@ impl<H: RunHost> Runs<H> {
         }))
     }
 
+    /// A sessão viva do nó `node_id` do grafo, no run mais novo que a tem
+    /// (o agente que segue vivo depois do turno inclusive). É o destino do
+    /// compositor (B2) e a tela do @Terminal.
+    pub fn live_session(&self, graph_id: &str, node_id: &str) -> Option<String> {
+        self.list(graph_id).into_iter().find_map(|r| {
+            r.nodes
+                .get(node_id)
+                .and_then(|n| n.session_id.clone())
+                .filter(|s| self.host.alive(s))
+        })
+    }
+
+    /// O último turno fechado do agente `node_id` (o `context.md`, já
+    /// redigido), do run mais novo que o tem. Longo, fica o fim (a
+    /// conclusão) com a marca do corte ([`super::compose::turn_tail`]).
+    pub fn last_turn(&self, graph_id: &str, node_id: &str) -> Option<String> {
+        self.list(graph_id).into_iter().find_map(|r| {
+            let path = r
+                .nodes
+                .get(node_id)?
+                .outputs
+                .get(&EdgeKind::Context)?
+                .clone();
+            let text = std::fs::read_to_string(Path::new(&path)).ok()?;
+            Some(super::compose::turn_tail(&text)).filter(|t| !t.is_empty())
+        })
+    }
+
     /// O nó `id` do run: do grafo do run ativo (o do dono e os criados) ou,
     /// fechado, dos criados e do grafo salvo.
     fn node_of(&self, run_id: &str, run: &Run, id: &str) -> Option<Node> {
@@ -12209,6 +12237,28 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("já terminou"), "{err}");
+    }
+
+    /// B2: o compositor acha a sessão viva do agente e o último turno dele;
+    /// com a sessão fora, não há destino, mas o turno segue para o @nó.
+    #[cfg(unix)]
+    #[test]
+    fn compose_finds_the_live_session_and_the_last_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let run = runs
+            .start_now(graph(vec![agent("a", "x")], vec![]), vec![])
+            .unwrap();
+        wait_orchestrating(&runs, &run.id, "a");
+        let session = host.spawned.lock()[0].clone();
+        assert_eq!(runs.live_session(&run.graph_id, "a"), Some(session.clone()));
+        assert!(runs.live_session(&run.graph_id, "nenhum").is_none());
+        let turn = runs.last_turn(&run.graph_id, "a").expect("sem o turno");
+        assert!(!turn.is_empty());
+        host.exit_agent(&session);
+        wait_finished(&runs, &run.id);
+        assert!(runs.live_session(&run.graph_id, "a").is_none());
+        assert_eq!(runs.last_turn(&run.graph_id, "a"), Some(turn));
     }
 
     /// Todo agente do grafo do dono segura o run depois do turno (pode

@@ -573,7 +573,7 @@ impl NoteFiles {
         })
     }
 
-    fn rel(&self) -> String {
+    pub(crate) fn rel(&self) -> String {
         (self.notes_dir)()
     }
 
@@ -1429,6 +1429,40 @@ impl NoteFiles {
                 }
             })
             .collect())
+    }
+
+    /// Os `.md` da pasta das notas que nenhum nó Nota do grafo tem (criados
+    /// fora do TYBA, ou de nó apagado): caminhos relativos à pasta do grafo,
+    /// em ordem. O grupo Notas do compositor os mostra "sem nó no canvas".
+    /// Link simbólico não entra (a nota não segue link).
+    pub fn orphans(&self, graph: &Stored<Graph>) -> Vec<String> {
+        let g = &graph.value;
+        if g.dir.is_empty() || !graph.consented {
+            return Vec::new();
+        }
+        let Some(dir) = self.dir_of(g, false).ok().flatten() else {
+            return Vec::new();
+        };
+        let dir_s = dir.to_string_lossy();
+        let linked: HashSet<String> = self
+            .links(&g.id)
+            .unwrap_or_default()
+            .into_values()
+            .filter(|l| l.dir == dir_s && g.nodes.iter().any(|n| n.id == l.node_id))
+            .map(|l| l.file)
+            .collect();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".md") && !linked.contains(name))
+            .map(|name| self.shown(g, &dir, &name))
+            .collect();
+        out.sort();
+        out
     }
 
     /// Caminho absoluto do `.md` da nota, se ela está no disco agora.

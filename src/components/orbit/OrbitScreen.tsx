@@ -125,8 +125,10 @@ import {
 } from "@/lib/orbit";
 import { browserRetain } from "@/lib/orbitBrowser";
 import { roomAgents } from "@/lib/orbitTalk";
+import { listDrafts } from "@/lib/orbitCompose";
 import { ConfirmDelete } from "./ConfirmDelete";
 import { ImportDialog } from "./ImportDialog";
+import { OrbitComposer } from "./OrbitComposer";
 import { RolesPanel } from "./RolesPanel";
 import { IntegrationsPanel } from "./IntegrationsPanel";
 import { OrbitCanvas, type CreatedView, type OrbitFlowEdge } from "./OrbitCanvas";
@@ -1161,6 +1163,24 @@ function OrbitInner({
       ),
     [runView, meta?.id],
   );
+  // B2: nós com rascunho do compositor (o core guarda; a tela mostra a pílula).
+  const [drafts, setDrafts] = useState<ReadonlySet<string>>(new Set());
+  // O que a caixa aberta escreve não ganha a pílula (quadro C3/C4).
+  const [composing, setComposing] = useState<string | null>(null);
+  const shownDrafts = useMemo(
+    () => new Set([...drafts].filter((id) => id !== composing)),
+    [drafts, composing],
+  );
+  useEffect(() => {
+    if (!meta?.id) return;
+    let alive = true;
+    void listDrafts(meta.id)
+      .then((ids) => alive && setDrafts(new Set(ids)))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [meta?.id]);
   const ctx = useMemo(
     () => ({
       graph: viewGraph,
@@ -1176,8 +1196,10 @@ function OrbitInner({
       telemetry,
       runNumber: shownNumber,
       planWriters: writers,
+      drafts: shownDrafts,
     }),
     [
+      shownDrafts,
       viewGraph,
       run,
       graphRuns,
@@ -1741,6 +1763,21 @@ function OrbitInner({
                 <Plus size={16} />
               </button>
             </div>
+            {meta && (
+              <OrbitComposer
+                graphId={meta.id}
+                graphDir={meta.dir}
+                graph={graph}
+                nodes={nodes}
+                runs={graphRuns}
+                drafts={drafts}
+                onDrafts={(ids) => setDrafts(new Set(ids))}
+                onSelect={(id) =>
+                  setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === id })))
+                }
+                onEditing={setComposing}
+              />
+            )}
             {showVars && meta && (
               <VariablesPanel
                 graphId={meta.id}

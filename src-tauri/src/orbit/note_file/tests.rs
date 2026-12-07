@@ -1230,6 +1230,38 @@ fn file_renamed_outside_keeps_its_name() {
     assert!(f.notes().join("roteiro.md").exists());
 }
 
+/// B2: o grupo Notas do compositor mostra o `.md` sem nó no canvas.
+#[test]
+fn orphans_are_the_md_files_without_a_note_node() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("a", "A", "a"), note("b", "B", "b")]), &[]);
+    f.write("solta.md", "criada fora");
+    f.write("nao-e-nota.txt", "x");
+    std::fs::create_dir(f.notes().join("pasta.md")).unwrap();
+    let stored = || f.store.get_orbit_graph("g").unwrap().unwrap();
+    assert_eq!(f.files.orphans(&stored()), vec![".tyba/notas/solta.md"]);
+    // Apagar o nó deixa o `.md`, que passa a aparecer sem nó no canvas.
+    let mut without = g;
+    without.nodes.retain(|n| n.id != "a");
+    f.owner_save(without, &[]);
+    assert_eq!(
+        f.files.orphans(&stored()),
+        vec![".tyba/notas/a.md", ".tyba/notas/solta.md"]
+    );
+}
+
+#[test]
+fn orphans_need_a_consented_graph_with_a_folder() {
+    let f = fx();
+    f.store
+        .save_orbit_graph(&f.graph(vec![]), false, None)
+        .unwrap();
+    std::fs::create_dir_all(f.notes()).unwrap();
+    f.write("solta.md", "x");
+    let stored = f.store.get_orbit_graph("g").unwrap().unwrap();
+    assert!(f.files.orphans(&stored).is_empty());
+}
+
 /// "Mostrar no Finder": só o `.md` de verdade dentro da pasta do grafo.
 #[cfg(unix)]
 #[test]

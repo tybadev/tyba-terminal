@@ -1,0 +1,973 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import {
+  CaretDown,
+  Check,
+  FileText,
+  NotePencil,
+  PaperPlaneRight,
+  Paperclip,
+  PencilSimple,
+  Play,
+  Terminal,
+  Warning,
+  X,
+} from "@phosphor-icons/react";
+
+import { AgentIcon } from "@/components/icons/AgentIcon";
+import { ClaudeIcon } from "@/components/icons/ClaudeIcon";
+import { OpenAIIcon } from "@/components/icons/OpenAIIcon";
+import { PLATE, PLATE_ACRYLIC, PLATE_LINE } from "@/components/plate";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Kbd, Shortcut } from "@/components/ui/kbd";
+import {
+  getPref,
+  onSessionBracketedPaste,
+  promptMentionsSensitive,
+  sessionBracketedPaste,
+} from "@/lib/ipc";
+import {
+  BINDINGS_PREF_KEY,
+  DEFAULT_BINDINGS,
+  formatCombo,
+  parseBindings,
+  SEND_PROMPT_COMBO,
+} from "@/lib/keys";
+import {
+  nodeControls,
+  noteStates,
+  shownStatus,
+  type Graph,
+  type Label,
+  type NodeStatus,
+  type NoteState,
+  type OrbitNode,
+  type Run,
+} from "@/lib/orbit";
+import {
+  composeFiles,
+  composeGoes,
+  composeSend,
+  composeState,
+  composeTarget,
+  composeWaiting,
+  draftFits,
+  eraseChip,
+  getDraft,
+  goesEmpty,
+  insertMention,
+  liveMentions,
+  liveRunOf,
+  MAX_DRAFT_CHARS,
+  MAX_MENTIONS,
+  mentionItems,
+  mentionSpans,
+  mentionTone,
+  NO_GOES,
+  notePath,
+  ORBIT_COMPOSE_EVENT,
+  relToGraph,
+  segments,
+  sendBlocked,
+  setDraft,
+  type ComposeFiles,
+  type Goes,
+  type Mention,
+  type MentionItem,
+  type MentionTone,
+} from "@/lib/orbitCompose";
+import {
+  atQuery,
+  DEFAULT_RICH_INPUT,
+  enterAction,
+  parseRichInputPref,
+  RICH_INPUT_PREF_KEY,
+  type RichInputPref,
+} from "@/lib/richInput";
+import { DraftPill, STATUS_TONE, useOrbit, type OrbitFlowNode } from "./nodes/NodeFrame";
+
+const SAVE_DEBOUNCE_MS = 200;
+const QUERY_DEBOUNCE_MS = 80;
+const FILE_LIMIT = 20;
+const MAX_HEIGHT_PX = 168;
+// Embaixo no meio, por cima dos nós e acima da barra de ferramentas do canvas
+// (que o quadro não desenha): a mesma altura do aviso do canvas.
+const DOCK = "absolute inset-x-0 bottom-[84px] z-[8] flex justify-center font-sans";
+
+const TONE: Record<MentionTone, string> = {
+  agent: "text-tyba-amber",
+  terminal: "text-tyba-green",
+  note: "text-tyba-violet",
+  file: "text-tyba-blue",
+};
+
+/** O ícone de cada nó, o mesmo do canvas (o do runner no Agente). */
+function KindIcon({
+  tone,
+  node,
+  size = 12,
+}: {
+  tone: MentionTone;
+  node?: OrbitNode;
+  size?: number;
+}) {
+  if (tone === "file") return <FileText size={size} />;
+  if (tone === "note") return <NotePencil size={size} weight="bold" />;
+  if (tone === "terminal") return <Terminal size={size} weight="bold" />;
+  const runner = node?.kind.type === "agent" ? node.kind.runner : "claude";
+  if (runner === "codex") return <OpenAIIcon size={size} />;
+  if (runner === "opencode") return <AgentIcon size={size} />;
+  return <ClaudeIcon size={size} />;
+}
+
+/** O estado do nó em tinta: o tom do canvas, ou "salvo" apagado. */
+function Tint({ label, tone }: { label: Label; tone: NodeStatus | null }) {
+  const { t } = useTranslation();
+  const status = tone ? STATUS_TONE[tone] : null;
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center gap-[5px] rounded-full bg-[color-mix(in_srgb,currentColor_var(--tyba-tint-alpha),transparent)] px-2 py-0.5 text-[10.5px] whitespace-nowrap ${
+        status?.text ?? "text-tyba-text-muted"
+      }`}
+    >
+      {status && <i className={`size-[6px] shrink-0 rounded-full ${status.dot}`} />}
+      {t(label.key, {
+        ...label.params,
+        ...(label.params?.kind ? { kind: t(`orbitEdge_${label.params.kind}`) } : {}),
+      })}
+    </span>
+  );
+}
+
+function Highlight({ text, match }: { text: string; match: [number, number] | null }) {
+  if (!match) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, match[0])}
+      <span className="text-tyba-green">{text.slice(match[0], match[1])}</span>
+      {text.slice(match[1])}
+    </>
+  );
+}
+
+interface Props {
+  graphId: string;
+  graphDir: string;
+  graph: Pick<Graph, "nodes" | "edges">;
+  /** Os nós do canvas: o destino é o único selecionado, se for Agente. */
+  nodes: readonly OrbitFlowNode[];
+  /** As execuções do grafo: o agente vivo pode estar em qualquer uma. */
+  runs: readonly Run[];
+  /** Nós com rascunho no core (a pílula no cabeçalho e no menu Para). */
+  drafts: ReadonlySet<string>;
+  onDrafts: (nodes: string[]) => void;
+  /** Troca o destino: seleciona o nó no canvas (C4). */
+  onSelect: (nodeId: string) => void;
+  /** O nó que a caixa aberta escreve agora (a pílula dele some enquanto isso). */
+  onEditing: (nodeId: string | null) => void;
+}
+
+/**
+ * O compositor flutuante (quadro CompositorOrbit, C1–C6): escreve no nó
+ * Agente selecionado, com @menção de nó, nota e arquivo e um rascunho por nó
+ * guardado no core. A tela só desenha e pede: guardar, listar e enviar são
+ * do core (`orbit_draft_*`, `orbit_compose_*`).
+ */
+export function OrbitComposer({
+  graphId,
+  graphDir,
+  graph,
+  nodes,
+  runs,
+  drafts,
+  onDrafts,
+  onSelect,
+  onEditing,
+}: Props) {
+  const { t } = useTranslation();
+  const target = composeTarget(nodes);
+  const targetRun = target ? liveRunOf(runs, target) : null;
+  const alive = targetRun !== null;
+  const session = target && targetRun ? (targetRun.nodes[target.id]?.sessionId ?? null) : null;
+  // Esperando o dono no terminal (permissão, pergunta): o Enter responderia (D1).
+  const waiting = target !== null && composeWaiting(targetRun, target.id);
+  // C5 "Rodar nó": o ↻ do nó, só no run aberto e com o nó terminado, falho ou parado.
+  const { run: openRun, live, restartNode } = useOrbit();
+  const rerun =
+    target !== null && !alive && nodeControls(target.kind, openRun, target.id, live).rerun;
+  const stateOf = useCallback(
+    (node: OrbitNode) => {
+      const r = liveRunOf(runs, node);
+      const label = composeState(graph, r, node.id);
+      const n = r?.nodes[node.id];
+      // Esperando o dono: âmbar, como a cápsula do canvas.
+      const tone: NodeStatus | null =
+        !r || !n ? null : n.waitingYou ? "waiting" : shownStatus(r, n);
+      return { label, tone };
+    },
+    [runs, graph],
+  );
+
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState("");
+  const [caret, setCaret] = useState(0);
+  const [mentions, setMentions] = useState<Mention[]>([]);
+  const [pref, setPref] = useState<RichInputPref>(DEFAULT_RICH_INPUT);
+  // O atalho do Rich Input (⌘⇧G), que no Orbit abre o compositor.
+  const [combo, setCombo] = useState(DEFAULT_BINDINGS.richInput);
+  useEffect(() => {
+    void getPref(BINDINGS_PREF_KEY)
+      .then((raw) => setCombo(parseBindings(raw).richInput))
+      .catch(() => {});
+  }, []);
+  const [multiline, setMultiline] = useState(true);
+  const [warnArmed, setWarnArmed] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notes, setNotes] = useState<NoteState[]>([]);
+  const [found, setFound] = useState<ComposeFiles>({ orphans: [], files: [] });
+  const [selected, setSelected] = useState(0);
+  // O `@` cujo menu o esc fechou: o texto fica, o menu não volta para ele.
+  const [dismissedAt, setDismissedAt] = useState<number | null>(null);
+
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const mirrorRef = useRef<HTMLDivElement>(null);
+
+  // O rascunho em edição é de `owner`; o core o recebe com folga de digitação
+  // e na hora de trocar de destino, fechar ou sair.
+  const owner = useRef<string | null>(null);
+  const latest = useRef({ text, caret, mentions });
+  latest.current = { text, caret, mentions };
+  const timer = useRef<number | null>(null);
+  const dirty = useRef(false);
+  const sending = useRef(false);
+  const onDraftsRef = useRef(onDrafts);
+  onDraftsRef.current = onDrafts;
+  const flush = useCallback(() => {
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+    const node = owner.current;
+    if (!dirty.current || !node) return;
+    dirty.current = false;
+    const { text: tx, caret: c, mentions: ms } = latest.current;
+    void setDraft(graphId, node, { text: tx, caret: c, mentions: liveMentions(tx, ms) })
+      .then((ids) => onDraftsRef.current(ids))
+      .catch((e) => {
+        // Não guardou: o texto segue na caixa, e a próxima pausa tenta de novo.
+        if (owner.current !== node) return;
+        dirty.current = true;
+        setError(String(e));
+      });
+  }, [graphId]);
+  const schedule = useCallback(() => {
+    dirty.current = true;
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(flush, SAVE_DEBOUNCE_MS);
+  }, [flush]);
+  useEffect(() => flush, [flush]);
+
+  const resize = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, MAX_HEIGHT_PX)}px`;
+  }, []);
+
+  const focusAt = useCallback(
+    (at: number) =>
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(at, at);
+        resize();
+      }),
+    [resize],
+  );
+
+  // Abriu, ou trocou de destino: o rascunho de antes vai para o core e o do
+  // nó novo volta com o cursor onde estava (C4).
+  const targetId = open ? (target?.id ?? null) : null;
+  useEffect(() => {
+    if (owner.current === targetId) return;
+    flush();
+    owner.current = targetId;
+    setWarnArmed(false);
+    setError(null);
+    setDismissedAt(null);
+    if (!targetId) return;
+    let alive = true;
+    void getDraft(graphId, targetId)
+      .then((d) => {
+        if (!alive || owner.current !== targetId) return;
+        setText(d.text);
+        setMentions(d.mentions);
+        const at = Math.min(d.caret, d.text.length);
+        setCaret(at);
+        focusAt(at);
+      })
+      .catch(() => {});
+    void noteStates(graphId)
+      .then((s) => alive && setNotes(s))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [targetId, graphId, flush, focusAt]);
+
+  useEffect(() => onEditing(targetId), [onEditing, targetId]);
+
+  // O destino deixou de ser um Agente selecionado: fecha, guardando.
+  useEffect(() => {
+    if (open && !target) setOpen(false);
+  }, [open, target]);
+
+  useEffect(() => {
+    if (!open) return;
+    void getPref(RICH_INPUT_PREF_KEY)
+      .then((raw) => setPref(parseRichInputPref(raw)))
+      .catch(() => {});
+  }, [open]);
+
+  // Sem bracketed paste na sessão do agente: uma linha só (a régua do Rich Input).
+  useEffect(() => {
+    if (!open || !session) {
+      setMultiline(true);
+      return;
+    }
+    void sessionBracketedPaste(session)
+      .then(setMultiline)
+      .catch(() => setMultiline(false));
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void onSessionBracketedPaste(session, setMultiline).then((un) => {
+      if (disposed) un();
+      else unlisten = un;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [open, session]);
+
+  // ⌘⇧G no Orbit: abre (ou foca) o compositor do Agente selecionado.
+  const canOpen = target !== null;
+  useEffect(() => {
+    const onCompose = () => {
+      if (!canOpen) return;
+      setOpen(true);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    };
+    window.addEventListener(ORBIT_COMPOSE_EVENT, onCompose);
+    return () => window.removeEventListener(ORBIT_COMPOSE_EVENT, onCompose);
+  }, [canOpen]);
+
+  const rawQuery = useMemo(() => atQuery(text, caret), [text, caret]);
+  const query = rawQuery && rawQuery.start !== dismissedAt ? rawQuery : null;
+  // O `@` de um chip (o cursor logo depois dele) não é consulta nova.
+  const inChip = useMemo(
+    () =>
+      query !== null &&
+      mentionSpans(text, mentions).some((s) => query.start >= s.start && query.start < s.end),
+    [query, text, mentions],
+  );
+  const active = inChip ? null : query;
+
+  useEffect(() => {
+    if (!active) {
+      setFound({ orphans: [], files: [] });
+      return;
+    }
+    // Resposta de uma consulta velha que chega depois da nova não vale.
+    let current = true;
+    const timer = window.setTimeout(() => {
+      void composeFiles(graphId, active.query, FILE_LIMIT)
+        .then((f) => current && setFound(f))
+        .catch(() => current && setFound({ orphans: [], files: [] }));
+    }, QUERY_DEBOUNCE_MS);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [graphId, active?.query, active !== null]);
+
+  const items: MentionItem[] = useMemo(
+    () =>
+      active && target
+        ? mentionItems({
+            nodes: graph.nodes,
+            edges: graph.edges,
+            target: target.id,
+            notes,
+            orphans: found.orphans,
+            files: found.files,
+            query: active.query,
+            nodeState: (n) => {
+              const s = stateOf(n).label;
+              return t(s.key, s.params);
+            },
+          })
+        : [],
+    [active, target, graph, notes, found, stateOf, t],
+  );
+  const menuOpen = items.length > 0;
+  useEffect(() => setSelected(0), [active?.query, active !== null]);
+  // A lista muda por baixo (resposta nova): o item marcado nunca sai dela.
+  const current = Math.min(selected, Math.max(items.length - 1, 0));
+
+  // O que chega ao agente, perguntado ao core (a mesma resolução do envio).
+  const [goes, setGoes] = useState<Goes>(NO_GOES);
+  const goesKey = JSON.stringify(liveMentions(text, mentions));
+  useEffect(() => {
+    if (!open || !target || goesKey === "[]") {
+      setGoes(NO_GOES);
+      return;
+    }
+    let current = true;
+    const draft = { text, caret: 0, mentions: JSON.parse(goesKey) as Mention[] };
+    const timer = window.setTimeout(() => {
+      void composeGoes(graphId, target.id, draft)
+        .then((g) => current && setGoes(g))
+        .catch(() => current && setGoes(NO_GOES));
+    }, QUERY_DEBOUNCE_MS);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+    // O texto só importa pelas menções vivas (a chave); o resto não refaz.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, target?.id, graphId, goesKey, runs]);
+
+  const edit = (next: string, at: number, ms: Mention[] = mentions) => {
+    if (!draftFits(next)) {
+      setError(t("orbitComposeTooLong", { max: MAX_DRAFT_CHARS }));
+      return;
+    }
+    setText(next);
+    setCaret(at);
+    setMentions(liveMentions(next, ms));
+    setWarnArmed(false);
+    setError(null);
+    schedule();
+  };
+
+  const pick = (item: MentionItem | undefined) => {
+    if (!active || !item) return;
+    const d = insertMention(text, caret, active, item.mention, mentions);
+    if (d.mentions.length > MAX_MENTIONS) {
+      setError(t("orbitComposeTooManyMentions", { max: MAX_MENTIONS }));
+      return;
+    }
+    edit(d.text, d.caret, d.mentions);
+    focusAt(d.caret);
+  };
+
+  const close = () => {
+    flush();
+    setOpen(false);
+  };
+
+  const attach = async () => {
+    const picked = await openDialog({ multiple: false }).catch(() => null);
+    if (typeof picked !== "string") return;
+    const rel = relToGraph(graphDir, picked);
+    const at = { start: caret, query: "" };
+    const d = rel
+      ? insertMention(text, caret, at, { kind: "file", label: rel, path: rel }, mentions)
+      : {
+          text: `${text.slice(0, caret)}@${picked} ${text.slice(caret)}`,
+          caret: caret + picked.length + 2,
+          mentions,
+        };
+    edit(d.text, d.caret, d.mentions);
+    focusAt(d.caret);
+  };
+
+  const sendCombo = pref.submitWithCtrlEnter ? formatCombo(SEND_PROMPT_COMBO) : "↵";
+  const canSend = alive && !waiting && text.trim().length > 0;
+
+  const submit = async () => {
+    if (!target || !canSend || sending.current) return;
+    sending.current = true;
+    try {
+      await send(target.id);
+    } finally {
+      sending.current = false;
+    }
+  };
+
+  const send = async (nodeId: string) => {
+    setError(null);
+    if (pref.warnOnSensitivePrompt && !warnArmed) {
+      const sensitive = await promptMentionsSensitive(text).catch(() => false);
+      if (sensitive) {
+        setWarnArmed(true);
+        return;
+      }
+    }
+    setWarnArmed(false);
+    // O envio leva o rascunho de agora (o core o guarda antes de escrever, e
+    // ele fica se a escrita falhar); nada de guardar por cima depois.
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+    dirty.current = false;
+    try {
+      const left = await composeSend(graphId, nodeId, {
+        text,
+        caret,
+        mentions: liveMentions(text, mentions),
+      });
+      onDrafts(left);
+    } catch (e) {
+      setError(String(e));
+      return;
+    }
+    setText("");
+    setCaret(0);
+    setMentions([]);
+    if (pref.autoDismiss) setOpen(false);
+    else focusAt(0);
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (menuOpen) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        setSelected((current + delta + items.length) % items.length);
+        return;
+      }
+      if (e.key === "Tab" || e.key === "Enter") {
+        e.preventDefault();
+        pick(items[current]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (active) setDismissedAt(active.start);
+        return;
+      }
+    }
+    if (e.key === "Backspace") {
+      const el = e.currentTarget;
+      const erased = eraseChip(text, el.selectionStart, el.selectionEnd, mentions);
+      if (erased) {
+        e.preventDefault();
+        edit(erased.text, erased.caret);
+        focusAt(erased.caret);
+        return;
+      }
+    }
+    if (e.key === "Enter") {
+      const action = enterAction(
+        { shift: e.shiftKey, ctrlOrMeta: e.ctrlKey || e.metaKey },
+        pref.submitWithCtrlEnter,
+      );
+      if (action === "submit") {
+        e.preventDefault();
+        if (!sendBlocked({ repeat: e.repeat, sending: sending.current })) void submit();
+        return;
+      }
+      if (action === "none" || !multiline) {
+        e.preventDefault();
+        if (!multiline && action === "newline") setError(t("richInputSingleLine"));
+        return;
+      }
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        edit(`${text.slice(0, caret)}\n${text.slice(caret)}`, caret + 1);
+        focusAt(caret + 1);
+      }
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      close();
+    }
+  };
+
+  const syncCaret = () => {
+    const el = textareaRef.current;
+    if (el) setCaret(el.selectionStart ?? 0);
+  };
+
+  if (!target) return null;
+
+  const { label: targetLabel, tone: targetTone } = stateOf(target);
+  if (!open) {
+    if (!alive) return null;
+    return (
+      <div className={`pointer-events-none ${DOCK}`}>
+        <button
+          type="button"
+          onClick={() => {
+            setOpen(true);
+            requestAnimationFrame(() => textareaRef.current?.focus());
+          }}
+          className={`pointer-events-auto flex h-[38px] items-center gap-2.5 pr-2 pl-3.5 text-[12px] whitespace-nowrap text-tyba-text-muted ${PLATE} ${PLATE_LINE} ${PLATE_ACRYLIC}`}
+        >
+          <PencilSimple size={14} />
+          <span>
+            {t("orbitComposeWriteTo")} <b className="font-medium text-tyba-text">{target.title}</b>
+          </span>
+          <Shortcut combo={combo} joined />
+        </button>
+      </div>
+    );
+  }
+
+  const goesParts: ReactNode[] = [
+    ...goes.paths.map((p) => (
+      <span key={`p:${p}`} className="font-mono text-tyba-text-muted">
+        @{p}
+      </span>
+    )),
+  ];
+  const phrases = [
+    ...goes.turns.map((name) => t("orbitComposeGoesTurn", { name })),
+    ...goes.screens.map((name) => t("orbitComposeGoesScreen", { name })),
+    ...goes.texts.map((name) => t("orbitComposeGoesText", { name })),
+  ];
+  phrases.forEach((what, i) =>
+    goesParts.push(
+      <span key={`w:${i}`}>
+        {goesParts.length > 0 ? t("orbitComposeGoesAnd", { what }) : what}
+      </span>,
+    ),
+  );
+
+  const agents = graph.nodes.filter((n) => n.kind.type === "agent");
+  // A pasta das notas, como o core a mostra (quadro: ".tyba/notas").
+  const anyNote = notes.map(notePath).find((p) => p !== null) ?? found.orphans[0] ?? null;
+  const notesDir = anyNote ? anyNote.slice(0, anyNote.lastIndexOf("/")) : null;
+  const groups: { id: MentionItem["group"]; title: string; hint: string | null }[] = [
+    { id: "nodes", title: t("orbitComposeNodes"), hint: t("orbitComposeNodesHint") },
+    { id: "notes", title: t("orbitComposeNotes"), hint: notesDir },
+    { id: "files", title: t("orbitComposeFiles"), hint: t("orbitComposeFilesHint") },
+  ];
+
+  return (
+    <div className={`pointer-events-none ${DOCK}`}>
+      {/* O menu do @ fica fora da placa: dentro dela o desfoque não passa. */}
+      <div className="pointer-events-auto relative w-[700px] max-w-[calc(100%-24px)]">
+        {menuOpen && (
+          <div
+            role="listbox"
+            aria-label={t("orbitComposeNodes")}
+            className="absolute bottom-[calc(100%+8px)] left-[96px] z-20 flex max-h-[360px] w-[440px] max-w-[calc(100%-110px)] flex-col overflow-y-auto tyba-mk-glass is-float rounded-[14px] border border-[var(--tyba-mk-glass-edge,var(--tyba-border))] bg-tyba-overlay/[.97] p-1.5 backdrop-blur-xl [box-shadow:var(--tyba-edge),var(--tyba-shadow-lg)]"
+          >
+            {groups.map((g) => {
+              const list = items.filter((i) => i.group === g.id);
+              if (list.length === 0) return null;
+              return (
+                <div key={g.id} className="flex flex-col">
+                  <div className="flex items-center justify-between px-2 pt-2 pb-[3px] text-[10px] tracking-[.08em] text-tyba-text-faint uppercase first:pt-1">
+                    <span>{g.title}</span>
+                    {g.hint && <span className="normal-case tracking-normal">{g.hint}</span>}
+                  </div>
+                  {list.map((item) => {
+                    const index = items.indexOf(item);
+                    const node =
+                      item.mention.kind === "node"
+                        ? graph.nodes.find(
+                            (n) => n.id === (item.mention as { nodeId: string }).nodeId,
+                          )
+                        : undefined;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        role="option"
+                        aria-selected={index === current}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          pick(item);
+                        }}
+                        onMouseEnter={() => setSelected(index)}
+                        className={`flex min-w-0 items-center gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] whitespace-nowrap text-tyba-text ${
+                          index === current
+                            ?"bg-[var(--tyba-glass-active)] [box-shadow:var(--tyba-pill-on)]"
+                            : ""
+                        }`}
+                      >
+                        <span className={`flex shrink-0 ${TONE[item.tone]}`}>
+                          <KindIcon tone={item.tone} node={node} size={13} />
+                        </span>
+                        <span
+                          className={`min-w-0 truncate ${item.group === "files" ? "font-mono" : ""}`}
+                        >
+                          <Highlight text={item.label} match={item.match} />
+                        </span>
+                        {item.sub && (
+                          <span className="ml-auto min-w-0 truncate pl-3 text-[11px] text-tyba-text-faint">
+                            {t(item.sub.key, {
+                              ...item.sub.params,
+                              ...(item.sub.params?.kind
+                                ? { kind: t(`orbitEdge_${item.sub.params.kind}`) }
+                                : {}),
+                            })}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })}
+            <div className="mt-1 flex gap-3.5 px-2 pt-[7px] pb-[3px] text-[10.5px] whitespace-nowrap text-tyba-text-faint shadow-[inset_0_1px_0_var(--tyba-line)]">
+              <span className="inline-flex items-center gap-[5px]">
+                <Kbd>↑</Kbd>
+                <Kbd>↓</Kbd>
+                {t("orbitComposeNavigate")}
+              </span>
+              <span className="inline-flex items-center gap-[5px]">
+                <Kbd>↵</Kbd>
+                {t("orbitComposeOr")}
+                <Kbd>⇥</Kbd>
+                {t("orbitComposeInsert")}
+              </span>
+              <span className="inline-flex items-center gap-[5px]">
+                <Kbd>esc</Kbd>
+                {t("orbitComposeCloseMenu")}
+              </span>
+            </div>
+          </div>
+        )}
+
+        <div
+          role="dialog"
+          aria-label={t("orbitComposePlaceholder", { name: target.title })}
+          className={`relative flex w-full flex-col ${PLATE} ${PLATE_LINE} ${PLATE_ACRYLIC}`}
+        >
+          <div className="flex h-[42px] items-center gap-2 pr-2 pl-3.5 text-[12px] shadow-[inset_0_-1px_0_var(--tyba-line)]">
+            <span className="text-[11.5px] text-tyba-text-faint">{t("orbitComposeTo")}</span>
+            <DropdownMenu
+              onOpenChange={(o) => {
+                if (o) flush();
+              }}
+            >
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  className="relative inline-flex h-[26px] min-w-0 items-center gap-1.5 rounded-[6px] pr-1.5 pl-2 whitespace-nowrap text-tyba-text shadow-[inset_0_0_0_1px_var(--tyba-border-field)] data-[state=open]:bg-tyba-raised data-[state=open]:shadow-[inset_0_0_0_1px_var(--tyba-border-strong)]"
+                >
+                  <span className={`flex ${TONE.agent}`}>
+                    <KindIcon tone="agent" node={target} size={13} />
+                  </span>
+                  <span className="min-w-0 truncate">{target.title}</span>
+                  <Tint label={targetLabel} tone={targetTone} />
+                  <CaretDown size={12} className="text-tyba-text-faint" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                side="top"
+                align="start"
+                sideOffset={8}
+                className="min-w-[300px]"
+              >
+                <DropdownMenuLabel>{t("orbitComposeAgents")}</DropdownMenuLabel>
+                {agents.map((n) => {
+                  const s = stateOf(n);
+                  return (
+                    <DropdownMenuItem
+                      key={n.id}
+                      onSelect={() => onSelect(n.id)}
+                      className={`gap-2 text-[12px] ${s.tone ? "" : "text-tyba-text-faint"}`}
+                    >
+                      <span className={`flex ${TONE.agent}`}>
+                        <KindIcon tone="agent" node={n} size={13} />
+                      </span>
+                      <span className="min-w-0 truncate">{n.title}</span>
+                      <span className="ml-auto inline-flex items-center gap-1.5">
+                        {drafts.has(n.id) && n.id !== target.id && <DraftPill />}
+                        <Tint label={s.label} tone={s.tone} />
+                        {n.id === target.id && <Check size={13} className="text-tyba-text-faint" />}
+                      </span>
+                    </DropdownMenuItem>
+                  );
+                })}
+                <DropdownMenuSeparator />
+                <div className="px-3 pt-0.5 pb-1 text-[10.5px] text-tyba-text-faint">
+                  {t("orbitComposeTerminalOut")}
+                </div>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <span className="flex-1" />
+            <span className="text-[11.5px] text-tyba-text-faint">{t("orbitComposeEscKeeps")}</span>
+            <button
+              type="button"
+              aria-label={t("close")}
+              title={t("close")}
+              onClick={close}
+              className="flex rounded-[5px] p-1.5 text-tyba-text-faint hover:bg-tyba-text/[.06] hover:text-tyba-text"
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          {(!alive || waiting) && (
+            <div className="mx-3.5 mt-2.5 grid grid-cols-[auto_1fr_auto] items-center gap-2.5 rounded-[8px] border border-[var(--tyba-border-field)] bg-tyba-text/[.02] px-2.5 py-[9px] text-[11.5px] leading-[17px] text-tyba-text-muted">
+              <span className="flex size-[22px] items-center justify-center rounded-[6px] bg-[color-mix(in_srgb,currentColor_var(--tyba-tint-alpha),transparent)] text-tyba-amber">
+                <Warning size={13} />
+              </span>
+              <span>
+                <b className="font-medium text-tyba-text">
+                  {alive
+                    ? t("orbitComposeWaiting", { name: target.title })
+                    : t("orbitComposeNotRunning", { name: target.title })}
+                </b>{" "}
+                {alive ? t("orbitComposeWaitingBody") : t("orbitComposeNotRunningBody")}
+              </span>
+              {rerun ? (
+                <button
+                  type="button"
+                  onClick={() => restartNode(target.id)}
+                  className="inline-flex h-[26px] items-center gap-1.5 rounded-[6px] px-2.5 text-[11.5px] font-medium whitespace-nowrap text-tyba-text shadow-[inset_0_0_0_1px_var(--tyba-border-field)] hover:bg-tyba-text/[.06]"
+                >
+                  <Play size={11} weight="fill" />
+                  {t("orbitComposeRunNode")}
+                </button>
+              ) : (
+                <span />
+              )}
+            </div>
+          )}
+
+          <div className="px-3.5 pt-2.5">
+            <div className="relative rounded-[6px] border border-tyba-border-strong bg-tyba-sunken focus-within:border-tyba-green/50">
+              <div
+                ref={mirrorRef}
+                aria-hidden
+                className="pointer-events-none absolute inset-0 overflow-hidden px-2.5 py-1.5 font-mono text-[13px] leading-6 break-words whitespace-pre-wrap text-tyba-text"
+              >
+                {segments(text, mentions, active, caret).map((s, i) =>
+                  s.kind === "text" ? (
+                    <span key={i}>{s.text}</span>
+                  ) : s.kind === "query" ? (
+                    <span key={i} className="text-tyba-green">
+                      {s.text}
+                    </span>
+                  ) : (
+                    <Chip key={i} text={s.text} mention={s.mention} nodes={graph.nodes} />
+                  ),
+                )}
+                {text.endsWith("\n") && "​"}
+              </div>
+              <textarea
+                ref={textareaRef}
+                value={text}
+                rows={1}
+                // Campo técnico nasce sem correção (regra 29, como o Rich Input).
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+                placeholder={t("orbitComposePlaceholder", { name: target.title })}
+                onChange={(e) => {
+                  edit(e.target.value, e.target.selectionStart ?? 0);
+                  setDismissedAt((d) => (d !== null && e.target.value[d] === "@" ? d : null));
+                  resize();
+                }}
+                onKeyDown={onKeyDown}
+                onKeyUp={syncCaret}
+                onClick={syncCaret}
+                onScroll={(e) => {
+                  if (mirrorRef.current) mirrorRef.current.scrollTop = e.currentTarget.scrollTop;
+                }}
+                className="relative block max-h-[168px] min-h-[72px] w-full resize-none bg-transparent px-2.5 py-1.5 font-mono text-[13px] leading-6 break-words whitespace-pre-wrap text-transparent caret-tyba-text outline-none placeholder:text-tyba-text-faint"
+              />
+            </div>
+          </div>
+
+          {!goesEmpty(goes) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3.5 pt-[7px] text-[11px] text-tyba-text-faint">
+              <span>{t("orbitComposeGoes", { name: target.title })}</span>
+              {goesParts}
+            </div>
+          )}
+          {warnArmed && (
+            <div className="flex items-center gap-2 px-3.5 pt-[7px] text-[11.5px] text-tyba-amber">
+              <Warning size={13} />
+              {t("orbitComposeSensitive", { combo: sendCombo })}
+            </div>
+          )}
+          {(error || (!multiline && alive)) && (
+            <div className="flex items-center gap-2 px-3.5 pt-[7px] text-[11.5px]">
+              {!multiline && (
+                <span className="text-tyba-text-faint">{t("richInputSingleLine")}</span>
+              )}
+              {error && <span className="text-tyba-red">{error}</span>}
+            </div>
+          )}
+
+          <div className="flex items-center gap-2 pt-2 pr-2.5 pb-2.5 pl-2 text-[11px] text-tyba-text-faint">
+            <button
+              type="button"
+              onClick={() => void attach()}
+              title={t("orbitComposeAttach")}
+              className="flex rounded-[5px] p-1.5 text-tyba-text-muted hover:bg-tyba-text/[.06] hover:text-tyba-text"
+            >
+              <Paperclip size={15} />
+            </button>
+            <span className="truncate">
+              {t("orbitComposeHint", {
+                newline: pref.submitWithCtrlEnter ? "↵" : formatCombo(SEND_PROMPT_COMBO),
+              })}
+            </span>
+            <span className="flex-1" />
+            <button
+              type="button"
+              disabled={!canSend}
+              onClick={() => void submit()}
+              className={`inline-flex h-[30px] items-center gap-[7px] rounded-[6px] px-3 text-[12px] font-medium whitespace-nowrap [&_kbd]:border-black/20! [&_kbd]:bg-black/[.08]! [&_kbd]:text-inherit! [&_kbd]:shadow-none! ${
+                warnArmed
+                  ? "bg-[color-mix(in_srgb,var(--tyba-amber-fill)_20%,transparent)] text-tyba-amber"
+                  : canSend
+                    ? "bg-[var(--tyba-primary)] text-tyba-text-inverse"
+                    : "bg-tyba-text/[.12] text-tyba-text-faint"
+              }`}
+            >
+              {warnArmed ? <Warning size={13} /> : <PaperPlaneRight size={13} />}
+              {warnArmed ? t("orbitComposeSendAnyway") : t("orbitComposeSend")}
+              <Kbd>{sendCombo}</Kbd>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * O chip por trás da caixa (C3): cor do tipo, contorno inteiro, e o ícone no
+ * lugar do `@` — com a largura de um caractere, para o texto da caixa por
+ * cima não sair do lugar.
+ */
+function Chip({
+  text,
+  mention,
+  nodes,
+}: {
+  text: string;
+  mention: Mention;
+  nodes: readonly OrbitNode[];
+}) {
+  const tone = mentionTone(mention, nodes);
+  const node = mention.kind === "node" ? nodes.find((n) => n.id === mention.nodeId) : undefined;
+  return (
+    <span
+      className={`rounded-[3px] bg-[color-mix(in_srgb,currentColor_12%,transparent)] [box-decoration-break:clone] shadow-[0_0_0_2px_color-mix(in_srgb,currentColor_12%,transparent),0_0_0_3px_color-mix(in_srgb,currentColor_32%,transparent)] ${TONE[tone]}`}
+    >
+      <span className="inline-flex w-[1ch] justify-center align-[-1px]">
+        <KindIcon tone={tone} node={node} size={11} />
+      </span>
+      <span className="text-tyba-text">{text.slice(1)}</span>
+    </span>
+  );
+}

@@ -127,6 +127,13 @@ const LSP_READY = { state: "ready", server: "typescript", diagnostics: 0, trunca
 
 const REMOTE_DAEMON_STATES: Record<string, RemoteHostDaemon> = {};
 
+const DRAFTS = new Map<string, unknown>();
+
+/** Rascunho de partida de um nó (os cenários C2–C6 do compositor). */
+export function seedDraft(nodeId: string, draft: unknown): void {
+  DRAFTS.set(nodeId, draft);
+}
+
 const handlers: Record<string, Handler> = {
   boot_snapshot: () => ({
     ready: true,
@@ -338,6 +345,41 @@ const handlers: Record<string, Handler> = {
   orbit_list_integrations: () => [],
   orbit_service_logs_retain: () => null,
   orbit_browser_retain: () => null,
+  // Compositor (B2): rascunho em memória, como no core.
+  orbit_drafts: () => [...DRAFTS.keys()],
+  orbit_draft_get: ({ nodeId }) => DRAFTS.get(String(nodeId)) ?? { text: "", mentions: [], caret: 0 },
+  orbit_draft_set: ({ nodeId, draft }) => {
+    const d = draft as { text: string };
+    if (d.text.trim()) DRAFTS.set(String(nodeId), draft);
+    else DRAFTS.delete(String(nodeId));
+    return [...DRAFTS.keys()];
+  },
+  orbit_compose_send: ({ nodeId }) => {
+    DRAFTS.delete(String(nodeId));
+    return [...DRAFTS.keys()];
+  },
+  // A linha "chega ao…": arquivo e nota no disco como caminho, nó como turno.
+  orbit_compose_goes: ({ draft }) => {
+    const goes = { paths: [] as string[], turns: [] as string[], screens: [] as string[], texts: [] as string[] };
+    for (const m of (draft as { mentions: { kind: string; label: string; path?: string }[] }).mentions) {
+      if (m.kind === "file") goes.paths.push(String(m.path));
+      else if (m.kind === "note") goes.paths.push(m.path ?? `.tyba/notas/${m.label}`);
+      else goes.turns.push(m.label);
+    }
+    return goes;
+  },
+  orbit_compose_files: ({ query }) => {
+    const q = String(query).toLowerCase();
+    return {
+      orphans: [".tyba/notas/decisoes-plataforma.md"],
+      files: ["docs/plano-antigo.md", "api/src/planner.ts", "api/routes/health.ts"].filter((f) =>
+        f.toLowerCase().includes(q),
+      ),
+    };
+  },
+  orbit_note_states: () => [{ nodeId: "n-plan", hash: "h", status: "disk", path: ".tyba/notas/plano.md" }],
+  session_bracketed_paste: () => true,
+  prompt_mentions_sensitive: ({ text }) => /sk-[a-z0-9-]{8,}/i.test(String(text)),
   detected_agent: () => null,
   prompt_queue_list: ({ id }) => ({ session_id: String(id), prompts: [], paused: null }),
   set_app_menu: () => null,
