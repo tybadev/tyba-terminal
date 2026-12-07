@@ -63,7 +63,8 @@ export function NoteNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
   const steps = parseChecklist(shown?.markdown ?? kind.markdown);
   // B5: o arquivo da nota (quadro NotaNoDisco). Sem arquivo ou com dado
   // sensível, só leitura; em conflito, o dono segue digitando.
-  const view = useNoteFiles().views.get(id);
+  const files = useNoteFiles();
+  const view = files.views.get(id);
   const del = useContext(NodeDeleteContext);
   const [diff, setDiff] = useState(false);
   const showDiff = diff && view?.status === "conflict";
@@ -88,6 +89,8 @@ export function NoteNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
   useEffect(() => {
     if (!written || !freshWrite(id, written.at, appliedWrites, OPENED_AT)) return;
     appliedWrites.set(id, written.at);
+    // O core já tem o texto do agente: não é edição do dono (B5).
+    files.seen(id, written.markdown);
     if (atFocus.current !== null) {
       pending.current = written.markdown;
       return;
@@ -167,7 +170,7 @@ export function NoteNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
         onDiff={() => setDiff((v) => !v)}
         onRemove={() => del.request(id)}
       />
-      {showDiff && view.status === "conflict" && <NoteFileDiff disk={view.disk} mine={kind.markdown} />}
+      {showDiff && view.status === "conflict" && <NoteFileDiff disk={view.disk} mine={view.mine} />}
       {showDiff ? null : !editable || (steps && !editing) ? (
         <div
           {...(editable && {

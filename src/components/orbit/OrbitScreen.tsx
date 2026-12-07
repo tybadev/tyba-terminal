@@ -162,6 +162,7 @@ import { freeSpot, nodeRect, rightOf } from "@/lib/graphLayout";
 import { applyPlans, freshPlans, planWriters } from "@/lib/orbitPlan";
 import { deletedNotice } from "@/lib/orbitHandling";
 import { IS_MAC } from "@/lib/platform";
+import { saveTimer } from "@/lib/saveTimer";
 import {
   subagentKey,
   subagentNodeId,
@@ -470,9 +471,13 @@ function OrbitInner({
   );
 
   // Grava com debounce; o core valida e o erro aparece no canvas.
+  // O flush cancela o marcado (B5: nada grava depois de Recarregar/Manter).
+  const saveTimerRef = useRef(saveTimer());
   useEffect(() => {
     if (!snapshot || snapshot === lastSaved.current) return;
-    const timer = setTimeout(() => {
+    const timer = saveTimerRef.current;
+    timer.schedule(() => {
+      if (snapshot === lastSaved.current) return;
       const graph = JSON.parse(snapshot) as Graph;
       if (graph.id === deletedId.current) return;
       noteFiles.save(graph)
@@ -488,7 +493,7 @@ function OrbitInner({
           setError(saveError.current);
         });
     }, SAVE_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
+    return () => timer.cancel();
   }, [snapshot, t]);
 
   // Escuta cada run rodando ou com agente vivo (o run fecha antes do agente,
@@ -585,7 +590,11 @@ function OrbitInner({
   putPlansRef.current = putPlans;
   useEffect(() => {
     if (plans.length === 0) return;
-    for (const p of plans) appliedPlans.current.set(p.note.id, p.updatedAt);
+    for (const p of plans) {
+      appliedPlans.current.set(p.note.id, p.updatedAt);
+      // O core já tem o texto do plano: não é edição do dono (B5).
+      if (p.note.kind.type === "note") noteFiles.seen(p.note.id, p.note.kind.markdown);
+    }
     putPlansRef.current(plans);
   }, [plans]);
   // Onde o dono deixou cada nó criado pelo orquestrador (vale enquanto esse
@@ -673,6 +682,7 @@ function OrbitInner({
 
   /** O core lê o grafo do banco: o que ainda está no debounce vai antes. */
   const flush = async (always = false) => {
+    saveTimerRef.current.cancel();
     if (!snapshot) return;
     if (always || snapshot !== lastSaved.current) {
       await noteFiles.save(JSON.parse(snapshot) as Graph);

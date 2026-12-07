@@ -317,9 +317,15 @@ export const saveGraph = (graph: Graph, noteBases?: Record<string, string>) =>
 
 /** Onde a nota está, para a tela. `path` é sempre relativo à pasta do grafo. */
 export type NoteStatus =
+  /** Grafo sem pasta (N5). */
   | { status: "local" }
+  /** Grafo importado ainda não consentido: a nota fica no banco. */
+  | { status: "unconsented" }
+  /** Grafo com pasta, nota ainda sem `.md` (nasce no abrir ou no gravar). */
+  | { status: "unlinked" }
   | { status: "disk"; path: string }
-  | { status: "missing"; path: string }
+  /** `mine`: a versão do dono de um conflito pendente (o que Gravar de novo grava). */
+  | { status: "missing"; path: string; mine: string | null }
   /** O arquivo tem dado sensível: só leitura no TYBA (editar no editor). */
   | { status: "sensitive"; path: string }
   | { status: "conflict"; path: string; disk: string; mine: string }
@@ -346,7 +352,7 @@ export type NoteEvent =
       hash: string;
     }
   | { type: "conflict"; graphId: string; nodeId: string; disk: string; mine: string }
-  | { type: "missing"; graphId: string; nodeId: string; path: string }
+  | { type: "missing"; graphId: string; nodeId: string; path: string; mine: string | null }
   | { type: "error"; graphId: string; nodeId: string; message: string }
   | { type: "sensitive"; graphId: string; nodeId: string; path: string };
 
@@ -364,6 +370,13 @@ export const rewriteNote = (graphId: string, nodeId: string) =>
 /** "Remover nó" da nota sem arquivo. Devolve o grafo gravado. */
 export const removeNote = (graphId: string, nodeId: string) =>
   invoke<Graph>("orbit_note_remove", { graphId, nodeId });
+
+/** "Abrir no editor" do `.md` da nota, numa sessão local (nunca SSH). */
+export const openNoteInEditor = (graphId: string, nodeId: string) =>
+  invoke<{ session: string; rel: string; view: string }>("orbit_note_open_editor", {
+    graphId,
+    nodeId,
+  });
 
 /** "Mostrar no Finder" do `.md` da nota (o core recusa fora da pasta do grafo). */
 export const revealNote = (graphId: string, nodeId: string) =>

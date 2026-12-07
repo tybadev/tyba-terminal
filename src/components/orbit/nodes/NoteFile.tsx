@@ -21,7 +21,7 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { noteDiff, notePill, revealLabelKey, type NoteView } from "@/lib/orbitNoteFile";
+import { noteDiff, notePath, notePill, revealLabelKey, type NoteView } from "@/lib/orbitNoteFile";
 import { IS_MAC } from "@/lib/platform";
 import { useNoteFiles } from "../useNoteFiles";
 
@@ -151,7 +151,7 @@ export function NoteFileNotice({
           }
         >
           <b>{t("orbitNoteGoneTitle", { name: fileName(view.path) || title })}</b>{" "}
-          {t("orbitNoteGoneBody")}
+          {t(view.mine === null ? "orbitNoteGoneBody" : "orbitNoteGoneMineBody")}
         </Notice>
       );
     case "sensitive":
@@ -244,12 +244,13 @@ export function NoteFileSource({ id, view }: { id: string; view: NoteView | unde
       </span>
     );
   }
-  if (!view.path) return null;
+  const path = notePath(view);
+  if (!path) return null;
   if (view.status === "missing") {
     return (
       <span className="inline-flex min-w-0 items-center gap-[5px]">
         <FileText size={11} className="shrink-0" />
-        <span className="truncate line-through">{view.path}</span>
+        <span className="truncate line-through">{path}</span>
       </span>
     );
   }
@@ -262,7 +263,7 @@ export function NoteFileSource({ id, view }: { id: string; view: NoteView | unde
           className="nodrag -ml-1 inline-flex max-w-full min-w-0 items-center gap-[5px] rounded-[4px] px-1 py-px align-bottom hover:bg-tyba-text/[.06] hover:text-tyba-text-muted data-[state=open]:bg-tyba-text/[.06] data-[state=open]:text-tyba-text-muted"
         >
           <FileText size={11} className="shrink-0" />
-          <span className="truncate">{view.path}</span>
+          <span className="truncate">{path}</span>
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" side="bottom">

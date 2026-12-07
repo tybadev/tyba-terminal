@@ -11435,6 +11435,32 @@ fn orbit_note_reveal(
     tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string())
 }
 
+/// "Abrir no editor" do `.md` da nota: a aba de editor de uma sessão local
+/// cuja pasta contém o arquivo. Sessão SSH nunca: o caminho é desta máquina,
+/// e o prefixo dele pode casar com um caminho do remoto.
+#[tauri::command]
+async fn orbit_note_open_editor(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    graph_id: String,
+    node_id: String,
+) -> Result<EditorTabOpened, String> {
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    let path = notes.reveal_path(&graph_id, &stored.value.dir, &node_id)?;
+    let local: Vec<SessionId> = state
+        .layout
+        .active_sessions()
+        .into_iter()
+        .filter(|s| remote_target(&state, *s).is_none())
+        .collect();
+    open_in_files_screen(&app, &state, local, &path.to_string_lossy(), false).await
+}
+
 /// "Remover nó" da nota sem arquivo: devolve o grafo gravado.
 #[tauri::command]
 fn orbit_note_remove(
@@ -14371,6 +14397,7 @@ pub fn run() {
             orbit_note_resolve,
             orbit_note_rewrite,
             orbit_note_reveal,
+            orbit_note_open_editor,
             orbit_note_remove,
             orbit_run_start,
             orbit_run_node,

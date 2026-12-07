@@ -9,8 +9,10 @@ import type { NoteEvent, NoteState } from "./orbit";
 /** O que o nó Nota mostra do arquivo. `path` é sempre relativo à pasta do grafo. */
 export type NoteView =
   | { status: "local" }
+  | { status: "unconsented" }
+  | { status: "unlinked" }
   | { status: "disk"; path: string; flash?: NoteFlash }
-  | { status: "missing"; path: string }
+  | { status: "missing"; path: string; mine: string | null }
   | { status: "sensitive"; path: string }
   | { status: "conflict"; path: string | null; disk: string; mine: string }
   | { status: "error"; path: string | null; message: string };
@@ -28,7 +30,7 @@ export type NoteViews = ReadonlyMap<string, NoteView>;
 
 /** O caminho do arquivo, quando a nota tem (ou teve) um. */
 export function notePath(view: NoteView | undefined): string | null {
-  if (!view || view.status === "local") return null;
+  if (!view || !("path" in view)) return null;
   return view.path;
 }
 
@@ -36,14 +38,17 @@ export function notePath(view: NoteView | undefined): string | null {
 export function viewOfState(state: NoteState, prev?: NoteView): NoteView {
   switch (state.status) {
     case "local":
-      return { status: "local" };
+    case "unconsented":
+    case "unlinked":
+      return { status: state.status };
     case "disk":
       return prev?.status === "disk" && prev.path === state.path && prev.flash
         ? { status: "disk", path: state.path, flash: prev.flash }
         : { status: "disk", path: state.path };
     case "missing":
+      return { status: "missing", path: state.path, mine: state.mine };
     case "sensitive":
-      return { status: state.status, path: state.path };
+      return { status: "sensitive", path: state.path };
     case "conflict":
       return { status: "conflict", path: state.path, disk: state.disk, mine: state.mine };
     case "error":
@@ -55,16 +60,30 @@ export function viewsFromStates(states: readonly NoteState[], prev: NoteViews): 
   return new Map(states.map((s) => [s.nodeId, viewOfState(s, prev.get(s.nodeId))]));
 }
 
-/** Conflitos pendentes ao abrir o grafo: a versão do dono de cada nota. */
-export function pendingMine(states: readonly NoteState[]): [string, string][] {
-  return states.flatMap((s): [string, string][] =>
-    s.status === "conflict" ? [[s.nodeId, s.mine]] : [],
-  );
-}
-
-/** As bases de quando a tela leu o grafo (o `hash` de cada `NoteState`). */
-export function basesFromStates(states: readonly NoteState[]): Map<string, string> {
-  return new Map(states.map((s) => [s.nodeId, s.hash]));
+/**
+ * A tela relê do core uma nota (ao abrir o grafo, depois de um note-changed
+ * que chegou com salvar em voo, ou quando ela vira só leitura). `current`: o
+ * texto no editor; `known`: o último que o core viu dela; `stored`: o do
+ * banco agora; `hash` dele, a base. Devolve o que entra no editor e a base,
+ * ou `null` para deixar como está.
+ *
+ * - Conflito pendente, ou sem arquivo com conflito: no editor vai a versão
+ *   do dono que o core guarda (`mine`), nunca o banco.
+ * - Sem arquivo ou sensível (`force`): o editor volta ao banco, só leitura.
+ * - O resto: o banco entra se o dono não tem edição que o core não viu.
+ */
+export function reconcileNote(
+  state: NoteState,
+  current: string,
+  known: string | undefined,
+  stored: string,
+  force: boolean,
+): { markdown: string; base: string | null } | null {
+  const untouched = known === undefined || current === known;
+  if (state.status === "conflict") return untouched ? { markdown: state.mine, base: null } : null;
+  if (state.status === "missing" && state.mine !== null) return { markdown: state.mine, base: null };
+  if (force || untouched) return { markdown: stored, base: state.hash };
+  return null;
 }
 
 /**
@@ -99,7 +118,7 @@ export function applyNoteEvent(
       next.set(ev.nodeId, { status: "conflict", path: notePath(prev), disk: ev.disk, mine: ev.mine });
       break;
     case "missing":
-      next.set(ev.nodeId, { status: "missing", path: ev.path });
+      next.set(ev.nodeId, { status: "missing", path: ev.path, mine: ev.mine });
       break;
     case "sensitive":
       next.set(ev.nodeId, { status: "sensitive", path: ev.path });
@@ -146,6 +165,7 @@ export function noteReadOnly(view: NoteView | undefined): boolean {
 export type NotePill = "outside" | "gone" | "local";
 
 export function notePill(view: NoteView | undefined): NotePill | null {
+  // N5 só com o grafo sem pasta; importado ou ainda sem `.md`, nada.
   switch (view?.status) {
     case "conflict":
       return "outside";
@@ -162,18 +182,23 @@ export function notePill(view: NoteView | undefined): NotePill | null {
  * O arquivo mudou fora e o core recarregou (note-changed). O título vem
  * sempre (um `mv` fora muda o nome, e o salvar seguinte não pode desfazê-lo).
  * O texto só entra se o dono não tem edição que o core ainda não viu
- * (`known`: o último texto em que tela e core concordam); senão fica o dele,
- * sem trocar a base, e o core abre o conflito no salvar (N3).
+ * (`known`: o último texto que o core respondeu ter recebido) e se não há
+ * salvar em voo: a resposta dele pode ser um conflito, e o texto do evento
+ * apagaria a versão do dono. Em voo, `defer`: a tela relê ao fim do salvar.
+ * Com edição, fica o texto do dono, sem trocar a base, e o core abre o
+ * conflito no salvar (N3).
  */
 export function adoptChanged(
   current: string,
   known: string | undefined,
   ev: Extract<NoteEvent, { type: "changed" }>,
-): { title: string; markdown: string | null; base: string | null } {
+  saving: boolean,
+): { title: string; markdown: string | null; base: string | null; defer: boolean } {
+  if (saving) return { title: ev.title, markdown: null, base: null, defer: true };
   if (known !== undefined && current !== known) {
-    return { title: ev.title, markdown: null, base: null };
+    return { title: ev.title, markdown: null, base: null, defer: false };
   }
-  return { title: ev.title, markdown: ev.markdown, base: ev.hash };
+  return { title: ev.title, markdown: ev.markdown, base: ev.hash, defer: false };
 }
 
 /**
