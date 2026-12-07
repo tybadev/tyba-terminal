@@ -11477,6 +11477,26 @@ fn orbit_delete_integration(state: State<'_, AppState>, id: String) -> Result<()
                 .join(", ")
         ));
     }
+    // O molde também: aplicado, o grafo não validaria.
+    let templates = state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())?;
+    let users: Vec<&str> = templates
+        .iter()
+        .filter(|t| t.uses_integration(&id))
+        .map(|t| t.name.as_str())
+        .collect();
+    if !users.is_empty() {
+        return Err(format!(
+            "em uso no molde {}: apague o molde antes",
+            users
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     state
         .store
         .delete_orbit_integration(&id)
@@ -11565,6 +11585,19 @@ fn orbit_rename_role(
             .save_orbit_graph(&graph, consented, None)
             .map_err(|e| e.to_string())?;
     }
+    // E os moldes guardados: aplicados, os agentes seguem com o papel.
+    let templates = state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())?;
+    for mut template in templates {
+        if template.rename_role(&from, &to) > 0 {
+            state
+                .store
+                .save_orbit_template(&template)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     runs.role_renamed(&from, &to);
     Ok(())
 }
@@ -11602,9 +11635,11 @@ fn orbit_save_template(
         .store
         .list_orbit_integrations()
         .map_err(|e| e.to_string())?;
+    let roles = state.store.list_orbit_roles().map_err(|e| e.to_string())?;
     let template = orbit::template::from_selection(
         &stored.value,
         &integrations,
+        &roles,
         &node_ids,
         uuid::Uuid::new_v4().to_string(),
         &name,

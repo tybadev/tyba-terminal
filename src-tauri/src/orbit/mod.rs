@@ -531,8 +531,13 @@ pub fn role_usage(graphs: &[Graph], name: &str) -> (usize, usize) {
 
 /// Troca o nome do papel nos nós de agente do grafo. Devolve quantos mudaram.
 pub fn rename_role_in(graph: &mut Graph, from: &str, to: &str) -> usize {
+    rename_role_in_nodes(&mut graph.nodes, from, to)
+}
+
+/// [`rename_role_in`] numa lista de nós (o grafo ou um molde).
+pub fn rename_role_in_nodes(nodes: &mut [Node], from: &str, to: &str) -> usize {
     let mut n = 0;
-    for node in graph.nodes.iter_mut() {
+    for node in nodes.iter_mut() {
         if let NodeKind::Agent { role, .. } = &mut node.kind {
             if role == from {
                 *role = to.to_string();

@@ -19,7 +19,7 @@ use std::path::{Component, Path};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    file_outside_dir, title_problem, Edge, Graph, Integration, Node, NodeKind, Position,
+    file_outside_dir, title_problem, Edge, Graph, Integration, Node, NodeKind, Position, Role,
     ServiceSource,
 };
 
@@ -39,6 +39,8 @@ pub enum TemplateError {
     NoGraphDir,
     #[error("nó \"{0}\": a pasta fica fora da pasta do grafo e o molde não leva caminho absoluto")]
     DirOutsideGraph(String),
+    #[error("posição inválida no canvas")]
+    InvalidPosition,
 }
 
 /// O molde guardado: nós com pasta relativa e posição relativa ao canto de
@@ -61,6 +63,19 @@ pub struct Template {
 }
 
 impl Template {
+    /// Troca o nome do papel nos agentes do molde. Devolve quantos mudaram.
+    pub fn rename_role(&mut self, from: &str, to: &str) -> usize {
+        super::rename_role_in_nodes(&mut self.nodes, from, to)
+    }
+
+    /// O molde tem nó desta integração.
+    pub fn uses_integration(&self, integration: &str) -> bool {
+        self.nodes.iter().any(|n| {
+            matches!(&n.kind, NodeKind::Integration { integration_id, .. }
+                if integration_id == integration)
+        })
+    }
+
     /// Zera o valor das secretas: o que vai ao banco.
     pub fn strip_secrets(&mut self) {
         for name in &self.secrets {
@@ -91,19 +106,33 @@ fn clear_live_ids(kind: &mut NodeKind) {
     }
 }
 
-/// As variáveis do grafo que os nós usam por `{{nome}}` no texto que rodam.
-fn used_variables(nodes: &[Node], integrations: &[Integration]) -> BTreeSet<String> {
+/// As variáveis do grafo que os nós usam por `{{nome}}` no texto que rodam
+/// e nas instruções do papel do agente (o ▶ as renderiza com as mesmas
+/// variáveis).
+fn used_variables(
+    nodes: &[Node],
+    integrations: &[Integration],
+    roles: &[Role],
+) -> BTreeSet<String> {
     nodes
         .iter()
-        .filter_map(|node| {
+        .flat_map(|node| {
             let integration = match &node.kind {
                 NodeKind::Integration { integration_id, .. } => {
                     integrations.iter().find(|i| &i.id == integration_id)
                 }
                 _ => None,
             };
-            super::run::run_text(node, integration)
+            let instructions = match &node.kind {
+                NodeKind::Agent { role, .. } if !role.trim().is_empty() => roles
+                    .iter()
+                    .find(|r| r.name == role.trim())
+                    .map(|r| r.instructions.as_str()),
+                _ => None,
+            };
+            [super::run::run_text(node, integration), instructions]
         })
+        .flatten()
         .flat_map(crate::snippet::placeholders)
         .map(|p| p.name)
         .collect()
@@ -148,6 +177,7 @@ fn relative_dir(base: &str, dir: &str) -> Option<String> {
 pub fn from_selection(
     graph: &Graph,
     integrations: &[Integration],
+    roles: &[Role],
     ids: &[String],
     id: String,
     name: &str,
@@ -164,6 +194,14 @@ pub fn from_selection(
     }
     let mut sub = graph.clone();
     sub.nodes.retain(|n| selected.contains(n.id.as_str()));
+    // ±inf vira `null` no JSON e o molde não se lê mais.
+    if sub
+        .nodes
+        .iter()
+        .any(|n| !n.position.x.is_finite() || !n.position.y.is_finite())
+    {
+        return Err(TemplateError::InvalidPosition);
+    }
     super::export::pin_dirs(&mut sub);
 
     let min_x = sub
@@ -194,7 +232,7 @@ pub fn from_selection(
         .filter(|e| selected.contains(e.from.as_str()) && selected.contains(e.to.as_str()))
         .cloned()
         .collect();
-    let used = used_variables(&sub.nodes, integrations);
+    let used = used_variables(&sub.nodes, integrations, roles);
     let variables = graph
         .variables
         .iter()
@@ -230,6 +268,10 @@ pub fn apply(
     at: Position,
     mut new_id: impl FnMut() -> String,
 ) -> Result<Vec<String>, TemplateError> {
+    let finite = |p: &Position| p.x.is_finite() && p.y.is_finite();
+    if !finite(&at) {
+        return Err(TemplateError::InvalidPosition);
+    }
     let mut taken: HashSet<String> = graph
         .nodes
         .iter()
@@ -269,6 +311,9 @@ pub fn apply(
         node.id = id;
         node.position.x += at.x;
         node.position.y += at.y;
+        if !finite(&node.position) {
+            return Err(TemplateError::InvalidPosition);
+        }
         nodes.push(node);
     }
     let mut edges = Vec::with_capacity(template.edges.len());
@@ -398,6 +443,7 @@ mod tests {
         let t = from_selection(
             &sample(),
             &[],
+            &[],
             &sel(&["a", "p", "n"]),
             "t-1".into(),
             "revisão",
@@ -424,29 +470,37 @@ mod tests {
     fn dir_outside_the_graph_dir_is_refused() {
         let mut g = sample();
         g.nodes[1].kind = process("/tmp/outro-repo");
-        let err = from_selection(&g, &[], &sel(&["a", "p"]), "t-1".into(), "x").unwrap_err();
+        let err = from_selection(&g, &[], &[], &sel(&["a", "p"]), "t-1".into(), "x").unwrap_err();
         assert_eq!(err, TemplateError::DirOutsideGraph("nó p".into()));
         // Prefixo de texto não é pasta de dentro.
         g.nodes[1].kind = process("/tmp/origem-2");
-        assert!(from_selection(&g, &[], &sel(&["p"]), "t-1".into(), "x").is_err());
+        assert!(from_selection(&g, &[], &[], &sel(&["p"]), "t-1".into(), "x").is_err());
         // `..` que sai da pasta também não.
         g.nodes[1].kind = process("/tmp/origem/../etc");
-        assert!(from_selection(&g, &[], &sel(&["p"]), "t-1".into(), "x").is_err());
+        assert!(from_selection(&g, &[], &[], &sel(&["p"]), "t-1".into(), "x").is_err());
     }
 
     #[test]
     fn graph_without_dir_cannot_make_a_template_of_executable_nodes() {
         let mut g = sample();
         g.dir.clear();
-        let err = from_selection(&g, &[], &sel(&["p"]), "t-1".into(), "x").unwrap_err();
+        let err = from_selection(&g, &[], &[], &sel(&["p"]), "t-1".into(), "x").unwrap_err();
         assert_eq!(err, TemplateError::NoGraphDir);
         // Só nota: não tem pasta a guardar.
-        assert!(from_selection(&g, &[], &sel(&["n"]), "t-1".into(), "x").is_ok());
+        assert!(from_selection(&g, &[], &[], &sel(&["n"]), "t-1".into(), "x").is_ok());
     }
 
     #[test]
     fn edges_crossing_the_selection_border_are_dropped() {
-        let t = from_selection(&sample(), &[], &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(
+            &sample(),
+            &[],
+            &[],
+            &sel(&["a", "p", "n"]),
+            "t-1".into(),
+            "x",
+        )
+        .unwrap();
         let ids: Vec<&str> = t.edges.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["e1", "e2"]);
         assert!(t.nodes.iter().all(|n| n.id != "x"));
@@ -454,7 +508,15 @@ mod tests {
 
     #[test]
     fn positions_are_relative_to_the_selection_corner() {
-        let t = from_selection(&sample(), &[], &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(
+            &sample(),
+            &[],
+            &[],
+            &sel(&["a", "p", "n"]),
+            "t-1".into(),
+            "x",
+        )
+        .unwrap();
         let pos: Vec<(f64, f64)> = t
             .nodes
             .iter()
@@ -467,19 +529,19 @@ mod tests {
     fn selection_and_name_are_checked() {
         let g = sample();
         assert_eq!(
-            from_selection(&g, &[], &[], "t".into(), "x").unwrap_err(),
+            from_selection(&g, &[], &[], &[], "t".into(), "x").unwrap_err(),
             TemplateError::EmptySelection
         );
         assert_eq!(
-            from_selection(&g, &[], &sel(&["zz"]), "t".into(), "x").unwrap_err(),
+            from_selection(&g, &[], &[], &sel(&["zz"]), "t".into(), "x").unwrap_err(),
             TemplateError::UnknownNode("zz".into())
         );
         assert_eq!(
-            from_selection(&g, &[], &sel(&["a"]), "t".into(), "  ").unwrap_err(),
+            from_selection(&g, &[], &[], &sel(&["a"]), "t".into(), "  ").unwrap_err(),
             TemplateError::EmptyName
         );
         assert!(matches!(
-            from_selection(&g, &[], &sel(&["a"]), "t".into(), "a\nb"),
+            from_selection(&g, &[], &[], &sel(&["a"]), "t".into(), "a\nb"),
             Err(TemplateError::InvalidName(_))
         ));
     }
@@ -498,7 +560,15 @@ mod tests {
 
     #[test]
     fn apply_creates_new_ids_under_the_target_dir_at_the_point() {
-        let t = from_selection(&sample(), &[], &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(
+            &sample(),
+            &[],
+            &[],
+            &sel(&["a", "p", "n"]),
+            "t-1".into(),
+            "x",
+        )
+        .unwrap();
         let mut g = target();
         let created = apply(
             &t,
@@ -542,7 +612,15 @@ mod tests {
 
     #[test]
     fn applying_twice_does_not_collide() {
-        let t = from_selection(&sample(), &[], &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(
+            &sample(),
+            &[],
+            &[],
+            &sel(&["a", "p", "n"]),
+            "t-1".into(),
+            "x",
+        )
+        .unwrap();
         let mut g = target();
         let mut ids = counter();
         let first = apply(&t, &mut g, Position { x: 0.0, y: 0.0 }, &mut ids).unwrap();
@@ -555,7 +633,7 @@ mod tests {
 
     #[test]
     fn apply_skips_ids_already_in_the_graph() {
-        let t = from_selection(&sample(), &[], &sel(&["n"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(&sample(), &[], &[], &sel(&["n"]), "t-1".into(), "x").unwrap();
         let mut g = target();
         let mut ids = ["a".to_string(), "b".to_string()].into_iter();
         let created = apply(&t, &mut g, Position { x: 0.0, y: 0.0 }, || {
@@ -567,7 +645,7 @@ mod tests {
 
     #[test]
     fn apply_refuses_absolute_or_escaping_dirs_from_the_store() {
-        let mut t = from_selection(&sample(), &[], &sel(&["p"]), "t-1".into(), "x").unwrap();
+        let mut t = from_selection(&sample(), &[], &[], &sel(&["p"]), "t-1".into(), "x").unwrap();
         for bad in ["/etc", "../fora", "a/../../fora"] {
             *t.nodes[0].kind.dir_mut().unwrap() = bad.into();
             let err = apply(&t, &mut target(), Position { x: 0.0, y: 0.0 }, counter());
@@ -624,7 +702,15 @@ mod tests {
     #[test]
     fn used_variables_travel_and_a_secret_never_carries_its_value() {
         let (g, integrations) = with_variables();
-        let t = from_selection(&g, &integrations, &sel(&["a", "p", "i"]), "t".into(), "x").unwrap();
+        let t = from_selection(
+            &g,
+            &integrations,
+            &[],
+            &sel(&["a", "p", "i"]),
+            "t".into(),
+            "x",
+        )
+        .unwrap();
         let vars: Vec<(&str, &str)> = t
             .variables
             .iter()
@@ -635,14 +721,15 @@ mod tests {
         let body = serde_json::to_string(&t).unwrap();
         assert!(!body.contains("valor-secreto-sintetico"), "{body}");
         // Só a nota: nenhuma variável.
-        let t = from_selection(&g, &integrations, &sel(&["n"]), "t".into(), "x").unwrap();
+        let t = from_selection(&g, &integrations, &[], &sel(&["n"]), "t".into(), "x").unwrap();
         assert!(t.variables.is_empty() && t.secrets.is_empty());
     }
 
     #[test]
     fn apply_adds_missing_variables_without_overwriting_existing_ones() {
         let (g, integrations) = with_variables();
-        let mut t = from_selection(&g, &integrations, &sel(&["a", "p"]), "t".into(), "x").unwrap();
+        let mut t =
+            from_selection(&g, &integrations, &[], &sel(&["a", "p"]), "t".into(), "x").unwrap();
         // Molde adulterado no banco: a secreta ainda entra vazia.
         t.variables.insert("token".into(), "vazou".into());
         let mut dest = target();
@@ -689,7 +776,7 @@ mod tests {
                 NodeKind::Service { source },
             ));
         }
-        let t = from_selection(&g, &[], &sel(&["s0", "s1", "s2"]), "t".into(), "x").unwrap();
+        let t = from_selection(&g, &[], &[], &sel(&["s0", "s1", "s2"]), "t".into(), "x").unwrap();
         let got: Vec<&ServiceSource> = t
             .nodes
             .iter()
@@ -725,8 +812,74 @@ mod tests {
     }
 
     #[test]
+    fn variables_in_the_role_instructions_travel_too() {
+        let mut g = sample();
+        g.variables.insert("produto".into(), "loja".into());
+        g.variables.insert("sobra".into(), "1".into());
+        let roles = [Role {
+            name: "revisor".into(),
+            instructions: "Você revisa o {{produto}}.".into(),
+        }];
+        let t = from_selection(&g, &[], &roles, &sel(&["a"]), "t".into(), "x").unwrap();
+        let names: Vec<&str> = t.variables.keys().map(String::as_str).collect();
+        assert_eq!(names, ["produto"]);
+        // Papel fora da biblioteca é só rótulo: não leva nada.
+        let t = from_selection(&g, &[], &[], &sel(&["a"]), "t".into(), "x").unwrap();
+        assert!(t.variables.is_empty());
+    }
+
+    #[test]
+    fn rename_role_reaches_the_template_agents() {
+        let mut t =
+            from_selection(&sample(), &[], &[], &sel(&["a", "p"]), "t".into(), "x").unwrap();
+        assert_eq!(t.rename_role("revisor", "revisora"), 1);
+        assert!(matches!(&t.nodes[0].kind, NodeKind::Agent { role, .. } if role == "revisora"));
+        assert_eq!(t.rename_role("não existe", "y"), 0);
+    }
+
+    #[test]
+    fn template_knows_which_integrations_it_uses() {
+        let (g, integrations) = with_variables();
+        let t = from_selection(&g, &integrations, &[], &sel(&["i"]), "t".into(), "x").unwrap();
+        assert!(t.uses_integration("i-1"));
+        assert!(!t.uses_integration("i-2"));
+    }
+
+    #[test]
+    fn non_finite_positions_are_refused() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let mut g = sample();
+            g.nodes[0].position.x = bad;
+            assert_eq!(
+                from_selection(&g, &[], &[], &sel(&["a", "n"]), "t".into(), "x"),
+                Err(TemplateError::InvalidPosition)
+            );
+            let t = from_selection(&sample(), &[], &[], &sel(&["n"]), "t".into(), "x").unwrap();
+            let at = Position { x: 0.0, y: bad };
+            assert_eq!(
+                apply(&t, &mut target(), at, counter()),
+                Err(TemplateError::InvalidPosition)
+            );
+        }
+        // Soma que estoura também.
+        let mut t =
+            from_selection(&sample(), &[], &[], &sel(&["a", "p"]), "t".into(), "x").unwrap();
+        t.nodes[1].position.x = f64::MAX;
+        let at = Position {
+            x: f64::MAX,
+            y: 0.0,
+        };
+        let mut dest = target();
+        assert_eq!(
+            apply(&t, &mut dest, at, counter()),
+            Err(TemplateError::InvalidPosition)
+        );
+        assert_eq!(dest.nodes.len(), 1, "nada entra no grafo");
+    }
+
+    #[test]
     fn apply_needs_a_target_dir_for_executable_nodes() {
-        let t = from_selection(&sample(), &[], &sel(&["p"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(&sample(), &[], &[], &sel(&["p"]), "t-1".into(), "x").unwrap();
         let mut g = target();
         g.dir.clear();
         let err = apply(&t, &mut g, Position { x: 0.0, y: 0.0 }, counter());

@@ -180,6 +180,22 @@ export function openedChipLeft(opened: BrowserOpened | null | undefined, now: nu
   return Math.max(0, opened.at + OPENED_CHIP_MS - now);
 }
 
+/**
+ * Túnel sem id (veio de um molde) que aponta pelo host e pela porta local, e
+ * `other` é esse túnel — como o `find_tunnel` do core acha na execução.
+ */
+export function sameTunnelEndpoint(source: ServiceSource, other: ServiceSource): boolean {
+  return (
+    source.type === "tunnel" &&
+    other.type === "tunnel" &&
+    source.tunnelId === "" &&
+    !!source.hostId &&
+    (source.listenPort ?? 0) > 0 &&
+    source.hostId === other.hostId &&
+    source.listenPort === other.listenPort
+  );
+}
+
 /** O que a fonte aponta, curto: o nome do contêiner, a porta, o túnel. Vazio se nada escolhido. */
 export function sourceDetail(source: ServiceSource): string {
   switch (source.type) {

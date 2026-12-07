@@ -3624,14 +3624,24 @@ impl Store {
     ) -> Result<Vec<crate::orbit::template::Template>, StoreError> {
         let conn = self.conn.lock();
         let mut stmt =
-            conn.prepare("SELECT body_json FROM orbit_template ORDER BY name COLLATE NOCASE")?;
-        let bodies = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
+            conn.prepare("SELECT id, body_json FROM orbit_template ORDER BY name COLLATE NOCASE")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(bodies
+        // Um molde ilegível não derruba a lista inteira: sai do log só o id
+        // (o corpo pode ter prompt e comando).
+        Ok(rows
             .iter()
-            .map(|b| serde_json::from_str(b))
-            .collect::<Result<_, _>>()?)
+            .filter_map(|(id, body)| match serde_json::from_str(body) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    eprintln!("[tyba] molde {id} ilegível, fora da lista: {e}");
+                    None
+                }
+            })
+            .collect())
     }
 
     pub fn get_orbit_template(
@@ -8698,6 +8708,24 @@ mod tests {
         let got = store.get_orbit_template("t-3").unwrap().unwrap();
         assert_eq!(got.variables["token"], "");
         assert_eq!(got.variables["alvo"], "main");
+
+        // Um molde ilegível no banco não derruba a lista.
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO orbit_template (id, name, body_json, updated_at_ms)
+                 VALUES ('t-ruim', 'ruim', '{\"id\":', 1)",
+                [],
+            )
+            .unwrap();
+        let ids: Vec<String> = store
+            .list_orbit_templates()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, ["t-3", "t-2"]);
     }
 
     #[test]

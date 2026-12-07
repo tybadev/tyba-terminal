@@ -28,6 +28,7 @@ import {
   RUNNERS,
   opencodeBlockers,
   runnerName,
+  sameTunnelEndpoint,
   shortDir,
 } from "./orbit";
 
@@ -439,5 +440,21 @@ describe("conversa e memória", () => {
 describe("runners do nó Agente (b6)", () => {
   test("seletor oferece Claude, Codex e OpenCode, nessa ordem", () => {
     expect(RUNNERS.map(runnerName)).toEqual(["Claude", "Codex", "OpenCode"]);
+  });
+});
+
+describe("sameTunnelEndpoint", () => {
+  const tunnel = (tunnelId: string, hostId: string, listenPort: number) =>
+    ({ type: "tunnel", sessionId: "", tunnelId, hostId, listenPort }) as const;
+
+  test("túnel de molde (sem id) casa pelo host e pela porta local", () => {
+    expect(sameTunnelEndpoint(tunnel("", "h1", 15173), tunnel("t9", "h1", 15173))).toBe(true);
+    expect(sameTunnelEndpoint(tunnel("", "h1", 15173), tunnel("t9", "h2", 15173))).toBe(false);
+    expect(sameTunnelEndpoint(tunnel("", "h1", 15173), tunnel("t9", "h1", 8080))).toBe(false);
+  });
+
+  test("túnel com id ou sem host+porta não casa por aqui", () => {
+    expect(sameTunnelEndpoint(tunnel("t1", "h1", 15173), tunnel("t9", "h1", 15173))).toBe(false);
+    expect(sameTunnelEndpoint(tunnel("", "", 0), tunnel("t9", "", 0))).toBe(false);
   });
 });

@@ -18,6 +18,7 @@ import {
   serviceLogsStart,
   serviceProbe,
   serviceStart,
+  sameTunnelEndpoint,
   sourceDetail,
   urlPort,
   withLiveContainer,
@@ -242,7 +243,7 @@ export function ServiceNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
     .filter(Boolean)
     .join(" · ");
   const options = targets.map((x) => x.option);
-  const current = keyOf(source);
+  const current = keyOf(targets.find((x) => sameTunnelEndpoint(source, x.source))?.source ?? source);
   const known = targets.some((x) => x.option.value === current);
 
   return (

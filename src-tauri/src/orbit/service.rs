@@ -517,8 +517,8 @@ pub fn resolve(app: &tauri::AppHandle, source: &ServiceSource) -> Result<Service
                 log: None,
             })
         }
-        ServiceSource::Tunnel { tunnel_id, .. } => {
-            if tunnel_id.is_empty() {
+        ServiceSource::Tunnel { .. } => {
+            if !tunnel_chosen(source) {
                 return Err("escolha o túnel do serviço".into());
             }
             let tunnel = find_tunnel(&state, source)?
@@ -534,12 +534,55 @@ pub fn resolve(app: &tauri::AppHandle, source: &ServiceSource) -> Result<Service
     }
 }
 
+/// O nó aponta um túnel: pelo id ou, sem ele (o que veio de um molde),
+/// pelo host e pela porta local.
+fn tunnel_chosen(source: &ServiceSource) -> bool {
+    match source {
+        ServiceSource::Tunnel {
+            tunnel_id,
+            host_id,
+            listen_port,
+            ..
+        } => !tunnel_id.is_empty() || (!host_id.is_empty() && *listen_port != 0),
+        _ => false,
+    }
+}
+
 /// O túnel do nó: pelo id na sessão gravada; senão, num túnel `-L` de
 /// qualquer sessão viva do mesmo host com a mesma porta local (a sessão
-/// fechou ou o túnel foi reaberto). `None`: não há.
+/// fechou, o túnel foi reaberto ou o nó veio de um molde). `None`: não há.
 fn find_tunnel(
     state: &crate::AppState,
     source: &ServiceSource,
+) -> Result<Option<crate::ssh::tunnel::SessionTunnel>, String> {
+    let load = |id: crate::session::SessionId| {
+        let mut tunnels = state
+            .store
+            .load_session_tunnels(id)
+            .map_err(|e| format!("ler os túneis: {e}"))?;
+        state.tunnel_states.apply(&mut tunnels);
+        Ok::<_, String>(tunnels)
+    };
+    let ssh_sessions = || {
+        state
+            .sessions
+            .list()
+            .into_iter()
+            .filter_map(|session| match &session.kind {
+                crate::session::SessionKind::Ssh { host_id } => Some((session.id, host_id.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    pick_tunnel(source, load, ssh_sessions)
+}
+
+/// [`find_tunnel`] sem o estado do app: `load` lê os túneis de uma sessão e
+/// `ssh_sessions` lista as sessões SSH vivas com o host de cada uma.
+fn pick_tunnel(
+    source: &ServiceSource,
+    load: impl Fn(crate::session::SessionId) -> Result<Vec<crate::ssh::tunnel::SessionTunnel>, String>,
+    ssh_sessions: impl FnOnce() -> Vec<(crate::session::SessionId, String)>,
 ) -> Result<Option<crate::ssh::tunnel::SessionTunnel>, String> {
     let ServiceSource::Tunnel {
         session_id,
@@ -550,14 +593,6 @@ fn find_tunnel(
     else {
         return Ok(None);
     };
-    let load = |id: crate::session::SessionId| {
-        let mut tunnels = state
-            .store
-            .load_session_tunnels(id)
-            .map_err(|e| format!("ler os túneis: {e}"))?;
-        state.tunnel_states.apply(&mut tunnels);
-        Ok::<_, String>(tunnels)
-    };
     if let Ok(id) = session_id.parse::<crate::session::SessionId>() {
         if let Some(t) = load(id)?.into_iter().find(|t| &t.id == tunnel_id) {
             return Ok(Some(t));
@@ -566,14 +601,11 @@ fn find_tunnel(
     if host_id.is_empty() || *listen_port == 0 {
         return Ok(None);
     }
-    for session in state.sessions.list() {
-        let crate::session::SessionKind::Ssh { host_id: h } = &session.kind else {
-            continue;
-        };
-        if h != host_id {
+    for (id, h) in ssh_sessions() {
+        if &h != host_id {
             continue;
         }
-        if let Some(t) = load(session.id)?.into_iter().find(|t| {
+        if let Some(t) = load(id)?.into_iter().find(|t| {
             t.tunnel.kind == crate::ssh::tunnel::TunnelKind::Local
                 && t.tunnel.listen_port == *listen_port
         }) {
@@ -614,7 +646,7 @@ pub fn probe(app: &tauri::AppHandle, source: &ServiceSource) -> ServiceLive {
             Ok(_) => ServiceLive::new(LiveState::Up, None),
             Err(reason) => ServiceLive::new(LiveState::Stopped, Some(reason)),
         },
-        ServiceSource::Tunnel { tunnel_id, .. } if tunnel_id.is_empty() => {
+        ServiceSource::Tunnel { .. } if !tunnel_chosen(source) => {
             ServiceLive::new(LiveState::Stopped, None)
         }
         ServiceSource::Tunnel { .. } => match find_tunnel(&state, source) {
@@ -794,6 +826,49 @@ mod tests {
         );
         assert_eq!(container_url(&["10.0.0.5:9000 → 9000".into()]), None);
         assert_eq!(container_url(&[]), None);
+    }
+
+    /// Túnel de molde: sem sessão nem id, acha pelo host e pela porta local.
+    #[test]
+    fn tunnel_from_a_template_is_found_by_host_and_port() {
+        use crate::ssh::tunnel::{SessionTunnel, TunnelState};
+        let session = uuid::Uuid::from_u128(7);
+        let live = |kind, port| SessionTunnel {
+            id: format!("t-{port}"),
+            session_id: session,
+            tunnel: Tunnel {
+                kind,
+                listen_port: port,
+                listen_host: None,
+                target_host: Some("localhost".into()),
+                target_port: Some(5173),
+            },
+            state: TunnelState::Live,
+            created_at: chrono::Utc::now(),
+        };
+        let load = |id| {
+            assert_eq!(id, session);
+            Ok(vec![
+                live(TunnelKind::Remote, 15173),
+                live(TunnelKind::Local, 15173),
+            ])
+        };
+        let source = |host: &str, port| ServiceSource::Tunnel {
+            session_id: String::new(),
+            tunnel_id: String::new(),
+            host_id: host.into(),
+            listen_port: port,
+        };
+        let hosts = || vec![(session, "host-1".to_string())];
+        assert!(tunnel_chosen(&source("host-1", 15173)));
+        let found = pick_tunnel(&source("host-1", 15173), load, hosts).unwrap();
+        assert_eq!(found.map(|t| t.tunnel.kind), Some(TunnelKind::Local));
+        // Outro host ou outra porta: não há.
+        assert_eq!(pick_tunnel(&source("host-2", 15173), load, hosts), Ok(None));
+        assert_eq!(pick_tunnel(&source("host-1", 9999), load, hosts), Ok(None));
+        // Sem id e sem host+porta: nada escolhido.
+        assert!(!tunnel_chosen(&source("", 15173)));
+        assert!(!tunnel_chosen(&source("host-1", 0)));
     }
 
     #[test]
