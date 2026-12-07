@@ -380,10 +380,126 @@
     return { ...typed, chars: [...text].length };
   };
 
+  // ── Design Mode (B7) ───────────────────────────────────────────────────
+  // Só leitura: nada rola, foca, despacha evento nem toca atributo. A
+  // página não percebe (`elementFromPoint`, `getBoundingClientRect` e
+  // `querySelectorAll` não disparam nada que ela escute).
+  const MAX_SELECTOR = 160;
+  const MAX_PAGE_TEXT = 20000;
+  const box = (r) => ({
+    x: Math.round(r.left),
+    y: Math.round(r.top),
+    w: Math.round(r.width),
+    h: Math.round(r.height),
+  });
+  const CLASS_OK = /^[A-Za-z_][\w-]{0,23}$/;
+  const unique = (sel) => {
+    try {
+      return document.querySelectorAll(sel).length === 1;
+    } catch {
+      return false;
+    }
+  };
+  // Um passo do seletor: tag, até duas classes legíveis e, com irmão igual,
+  // a posição entre os do mesmo tipo.
+  const step = (el) => {
+    let s = el.tagName.toLowerCase();
+    const classes = [...el.classList].filter((c) => CLASS_OK.test(c)).slice(0, 2);
+    for (const c of classes) s += `.${CSS.escape(c)}`;
+    const parent = el.parentElement;
+    if (parent && [...parent.children].filter((c) => c.matches(s)).length > 1) {
+      const sameTag = [...parent.children].filter((c) => c.tagName === el.tagName);
+      s += `:nth-of-type(${sameTag.indexOf(el) + 1})`;
+    }
+    return s;
+  };
+  // Seletor curto: sobe até ser único na página (ou até um `id` único),
+  // no máximo 5 passos.
+  const selectorOf = (el) => {
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.documentElement && parts.length < 5) {
+      if (cur.id && CLASS_OK.test(cur.id) && unique(`#${CSS.escape(cur.id)}`)) {
+        parts.unshift(`#${CSS.escape(cur.id)}`);
+        break;
+      }
+      parts.unshift(step(cur));
+      if (unique(parts.join(" > "))) break;
+      cur = cur.parentElement;
+    }
+    return parts.join(" > ").slice(0, MAX_SELECTOR);
+  };
+  // O elemento que o dono quis dizer: o interativo mais próximo acima do
+  // ponto (o `span` dentro do botão vira o botão), senão o próprio.
+  const meant = (hit) => {
+    let cur = hit;
+    for (let i = 0; cur && cur.nodeType === 1 && i < 4; i++) {
+      if (INTERACTIVE.has(roleOf(cur))) return cur;
+      cur = cur.parentElement;
+    }
+    return hit;
+  };
+  // Elemento no ponto (x, y em px CSS da janela): papel, nome, retângulo e
+  // seletor. Iframe de outra origem conta como um elemento só.
+  const at = (a) => {
+    const x = Number(a.x);
+    const y = Number(a.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw fail("badPoint");
+    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) throw fail("offscreen");
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || hit === document.documentElement) throw fail("offscreen");
+    const el = meant(hit);
+    const role = roleOf(el) || el.tagName.toLowerCase();
+    const name = (nameOf(el, role) || (isPassword(el) ? "" : textOf(el))).slice(0, MAX_NAME);
+    return { role, name, rect: box(el.getBoundingClientRect()), selector: selectorOf(el) };
+  };
+  // O que o print não pode mostrar: senha, cartão (`cc-*`) e código de uso
+  // único vão sempre em `covers`; os outros campos à vista vão com o valor
+  // em `fields` (o core cobre os que a redação pega). `text` é o texto à
+  // vista da página, para o aviso de dado sensível. Só o que cruza a janela.
+  const sensitive = () => {
+    const covers = [];
+    const fields = [];
+    const inView = (r) =>
+      r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight;
+    const secretKind = (el) => {
+      if (isPassword(el)) return true;
+      const tokens = String(el.getAttribute("autocomplete") || "")
+        .toLowerCase()
+        .split(/\s+/);
+      return tokens.some((t) => t.startsWith("cc-") || t === "one-time-code");
+    };
+    for (const el of document.querySelectorAll("input, textarea, select, [contenteditable]")) {
+      if (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "hidden") continue;
+      const r = el.getBoundingClientRect();
+      if (!inView(r)) continue;
+      if (secretKind(el)) {
+        covers.push(box(r));
+        continue;
+      }
+      const value =
+        el.tagName === "SELECT"
+          ? [...el.selectedOptions].map((o) => o.text).join(", ")
+          : el.tagName === "INPUT" || el.tagName === "TEXTAREA"
+            ? String(el.value || "")
+            : String(el.textContent || "");
+      if (value.trim()) fields.push({ rect: box(r), value: value.slice(0, MAX_VALUE * 10) });
+    }
+    const body = document.body || document.documentElement;
+    return {
+      viewport: { w: innerWidth, h: innerHeight },
+      covers,
+      fields,
+      text: textOf(body).slice(0, MAX_PAGE_TEXT),
+    };
+  };
+
   const ACTIONS = {
     snapshot,
     click,
     type,
+    at,
+    sensitive,
     // Só a url e o título (o envelope do `run` traz): depois de assentar.
     where: () => ({}),
     console: () => ({ entries: consoleBuf.slice() }),

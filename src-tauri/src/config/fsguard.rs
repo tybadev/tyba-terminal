@@ -256,7 +256,13 @@ fn read_with(
 /// Grava `contents` em `path` de forma atômica, com `0600`. Se `path` é um
 /// symlink (dentro da raiz), grava no alvo — o link do usuário continua link.
 pub fn write_atomic(root: &Path, path: &Path, contents: &str) -> Result<(), String> {
-    write_with(root, path, contents, Links::InsideRoot, Expect::Any)
+    write_with(
+        root,
+        path,
+        contents.as_bytes(),
+        Links::InsideRoot,
+        Expect::Any,
+    )
 }
 
 /// Como [`write_atomic`], seguindo symlink para fora com alvo do usuário, e só
@@ -267,7 +273,7 @@ pub fn write_linked(
     contents: &str,
     expect: Expect,
 ) -> Result<(), String> {
-    write_with(root, path, contents, Links::OwnedTarget, expect)
+    write_with(root, path, contents.as_bytes(), Links::OwnedTarget, expect)
 }
 
 /// Como [`write_atomic`] (symlink só para dentro de `root`), mas só se no
@@ -279,13 +285,23 @@ pub fn write_inside(
     contents: &str,
     expect: Expect,
 ) -> Result<(), String> {
+    write_with(root, path, contents.as_bytes(), Links::InsideRoot, expect)
+}
+
+/// [`write_inside`] para bytes (o PNG do recorte do Design Mode, B7).
+pub fn write_inside_bytes(
+    root: &Path,
+    path: &Path,
+    contents: &[u8],
+    expect: Expect,
+) -> Result<(), String> {
     write_with(root, path, contents, Links::InsideRoot, expect)
 }
 
 fn write_with(
     root: &Path,
     path: &Path,
-    contents: &str,
+    contents: &[u8],
     links: Links,
     expect: Expect,
 ) -> Result<(), String> {
@@ -314,7 +330,7 @@ fn replace_in_dir(
     path: &Path,
     dir: &Path,
     name: &std::ffi::OsStr,
-    contents: &str,
+    contents: &[u8],
     expect: Expect,
 ) -> Result<(), String> {
     use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags};
@@ -357,7 +373,7 @@ fn replace_in_dir(
     .map_err(|e| err(path, &format!("não deu para gravar: {e}")))?;
     let write = || -> std::io::Result<()> {
         let mut file = File::from(fd);
-        file.write_all(contents.as_bytes())?;
+        file.write_all(contents)?;
         file.sync_all()?;
         rfs::renameat(&dirfd, tmp.as_str(), &dirfd, name)?;
         Ok(())
@@ -373,7 +389,7 @@ fn replace_in_dir(
     path: &Path,
     dir: &Path,
     name: &std::ffi::OsStr,
-    contents: &str,
+    contents: &[u8],
     expect: Expect,
 ) -> Result<(), String> {
     let target = dir.join(name);
@@ -390,7 +406,7 @@ fn replace_in_dir(
     let tmp = dir.join(format!(".tyba-{}.tmp", uuid::Uuid::new_v4()));
     let write = || -> std::io::Result<()> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(contents.as_bytes())?;
+        file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
         if expect == Expect::Absent {

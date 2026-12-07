@@ -29,6 +29,8 @@ export interface Draft {
   mentions: Mention[];
   /** Onde o cursor estava (índice de string do JS). */
   caret: number;
+  /** O recorte do Design Mode anexado (B7): id do recorte em memória no core. */
+  clip?: string | null;
 }
 
 export const EMPTY_DRAFT: Draft = { text: "", mentions: [], caret: 0 };
@@ -366,6 +368,8 @@ export interface Goes {
   screens: string[];
   /** Notas só no TYBA, cujo texto vai junto, redigido. */
   texts: string[];
+  /** O recorte (B7): `path` nulo = o agente não lê imagem, vai só o texto. */
+  clip?: { path: string | null; marks: number } | null;
 }
 
 export const NO_GOES: Goes = { paths: [], turns: [], screens: [], texts: [] };

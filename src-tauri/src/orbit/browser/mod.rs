@@ -472,6 +472,9 @@ pub const BUSY: &str =
     "o navegador está ocupado com outras ações; tente de novo em alguns segundos";
 /// Sem view nativa (o Orbit fechado, ou outro grafo à vista).
 pub const NOT_OPEN: &str = "o navegador não está aberto: o dono precisa abrir este grafo no Orbit";
+/// O Design Mode precisa do navegador nativo (o iframe não deixa ler a
+/// página sem ela ver).
+pub const DESIGN_NOT_HERE: &str = "marcar a página não existe neste sistema";
 
 struct Turn<'a> {
     lanes: &'a Lanes,
@@ -1315,6 +1318,91 @@ impl BrowserViews {
                 }))
             }
         }
+    }
+
+    // ── Design Mode (B7) ─────────────────────────────────────────────────
+
+    /// Uma leitura do dono no mundo isolado (Design Mode): na vez do nó,
+    /// só em página que a política deixa abrir.
+    fn owner_read(
+        &self,
+        app: &AppHandle,
+        key: &ViewKey,
+        action: &'static str,
+        args: Value,
+    ) -> Result<snapshot::PageReply, String> {
+        let reply = self.eval(app, key, action, args)?;
+        if policy::decide(&policy::from_windows(&reply.url)) != policy::Decision::Allow {
+            return Err("esta página não pode ser marcada".to_string());
+        }
+        if let Some(code) = &reply.error {
+            return Err(snapshot::error_message(code, reply.detail.as_deref()));
+        }
+        Ok(reply)
+    }
+
+    /// Elemento no ponto (x, y em px CSS da janela da página): papel, nome,
+    /// retângulo e seletor curto, redigidos. A página não percebe.
+    pub fn element_at(
+        &self,
+        app: &AppHandle,
+        key: &ViewKey,
+        x: f64,
+        y: f64,
+    ) -> Result<super::design::PageElement, String> {
+        if !NATIVE {
+            return Err(DESIGN_NOT_HERE.to_string());
+        }
+        if !(x.is_finite() && y.is_finite()) {
+            return Err("ponto fora da página".to_string());
+        }
+        self.wait_ready(key)?;
+        let _turn = self
+            .lanes
+            .turn(key, ACTION_TIMEOUT)
+            .map_err(str::to_string)?;
+        let reply = self.owner_read(app, key, "at", serde_json::json!({ "x": x, "y": y }))?;
+        super::design::PageElement::from_page(&reply.ok.unwrap_or(Value::Null))
+    }
+
+    /// Congela a página para marcar: o print ([`Op::Capture`]) e, antes e
+    /// depois dele, a leitura dos campos sensíveis (a cobertura é a união).
+    /// Página que navegou no meio é recusada. Devolve também a url (como o
+    /// dono a vê).
+    pub fn freeze(
+        &self,
+        app: &AppHandle,
+        key: &ViewKey,
+    ) -> Result<(super::design::Capture, String), String> {
+        if !NATIVE {
+            return Err(DESIGN_NOT_HERE.to_string());
+        }
+        self.wait_ready(key)?;
+        let _turn = self
+            .lanes
+            .turn(key, ACTION_TIMEOUT)
+            .map_err(str::to_string)?;
+        let nav = self.nav_seq(key);
+        let scan =
+            |reply: snapshot::PageReply| -> Result<(super::design::PageScan, String), String> {
+                let s = super::design::PageScan::from_page(&reply.ok.unwrap_or(Value::Null))?;
+                Ok((s, reply.url))
+            };
+        let (before, url) = scan(self.owner_read(app, key, "sensitive", Value::Null)?)?;
+        let shot = self.capture(app, key)?;
+        let (after, url_after) = scan(self.owner_read(app, key, "sensitive", Value::Null)?)?;
+        if url != url_after || self.nav_seq(key) != nav {
+            return Err("a página mudou durante o print: tente de novo".to_string());
+        }
+        let shown = policy::display_url(&policy::from_windows(&url), &self.roots(key));
+        Ok((
+            super::design::Capture {
+                png: shot.png,
+                before,
+                after,
+            },
+            shown,
+        ))
     }
 
     /// Quantas navegações a página já começou (o assentar compara).
