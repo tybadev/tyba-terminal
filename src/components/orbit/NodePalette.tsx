@@ -7,6 +7,7 @@ import {
   FolderSimple,
   NotePencil,
   PlugsConnected,
+  Stack,
   Terminal,
   TerminalWindow,
 } from "@phosphor-icons/react";
@@ -16,8 +17,9 @@ import { ClaudeIcon } from "@/components/icons/ClaudeIcon";
 import { OpenAIIcon } from "@/components/icons/OpenAIIcon";
 import {
   filterPalette,
-  type PaletteEntry,
+  paletteOffersTemplates,
   type PaletteIcon,
+  type PaletteItem,
   type PaletteLink,
 } from "@/lib/graphPalette";
 import { IS_MAC } from "@/lib/platform";
@@ -34,6 +36,7 @@ const ICON: Record<PaletteIcon, ReactNode> = {
   integration: <PlugsConnected size={13} />,
   snippet: <Code size={13} />,
   folder: <FolderSimple size={13} />,
+  template: <Stack size={13} className="text-tyba-cyan" />,
 };
 
 export const PALETTE_W = 320;
@@ -55,11 +58,11 @@ export function NodePalette({
 }: {
   /** Canto da paleta, em px dentro do canvas. */
   at: { x: number; y: number };
-  entries: readonly PaletteEntry[];
+  entries: readonly PaletteItem[];
   link: PaletteLink | null;
   /** "aceita url · de code-platform", quando veio de uma ligação. */
   linkLine: string | null;
-  onPick: (entry: PaletteEntry) => void;
+  onPick: (entry: PaletteItem) => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
@@ -68,6 +71,9 @@ export function NodePalette({
   const input = useRef<HTMLInputElement>(null);
   const list = useMemo(() => filterPalette(entries, query, link), [entries, query, link]);
   const current = Math.min(active, Math.max(0, list.length - 1));
+  // B4: com molde guardado, a linha da paleta vazia o anuncia; aberta de uma
+  // ligação, o filtro tira os moldes e a linha também.
+  const hasTemplates = paletteOffersTemplates(entries, link);
 
   useEffect(() => input.current?.focus(), []);
   useEffect(() => setActive(0), [query]);
@@ -138,7 +144,7 @@ export function NodePalette({
             <div className="px-2 py-[7px] text-tyba-text-faint">{t("graphPaletteEmpty")}</div>
           )}
           {query.trim() === "" && (
-            <div className="px-2 py-1 text-tyba-text-faint">{t("graphPaletteMore")}</div>
+            <div className="px-2 py-1 text-tyba-text-faint">{t(hasTemplates ? "graphPaletteMoreMolds" : "graphPaletteMore")}</div>
           )}
         </div>
         <div className="mt-auto border-t border-tyba-border px-3 py-2 text-tyba-text-faint">

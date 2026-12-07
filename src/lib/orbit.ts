@@ -1491,7 +1491,9 @@ export const terminalStaleVars = (runs: readonly Run[], nodeId: string): string[
 export type OrbitDrawer =
   | { kind: "vars" }
   | { kind: "ints" }
-  | { kind: "roles"; start: { newName?: string; assignTo?: string } };
+  | { kind: "roles"; start: { newName?: string; assignTo?: string } }
+  /** B4: `creating` abre já no formulário de molde novo (⌘⇧M, clique direito). */
+  | { kind: "molds"; creating: boolean };
 
 /** O botão da faixa: abre a gaveta trocando a de cima, ou fecha a dele. */
 export function toggleDrawer(
@@ -1499,7 +1501,9 @@ export function toggleDrawer(
   kind: OrbitDrawer["kind"],
 ): OrbitDrawer | null {
   if (current?.kind === kind) return null;
-  return kind === "roles" ? { kind, start: {} } : { kind };
+  if (kind === "roles") return { kind, start: {} };
+  if (kind === "molds") return { kind, creating: false };
+  return { kind };
 }
 
 /** O agente com as ferramentas do Orbit no shell do Terminal `nodeId` (ver `NodeRun.hostedAgent`). */

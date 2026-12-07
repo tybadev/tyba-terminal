@@ -5,6 +5,7 @@
 import { emit } from "@tauri-apps/api/event";
 
 import type { DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
+import type { Template } from "../lib/orbitTemplate";
 import {
   BLOCKS,
   HOME,
@@ -27,6 +28,7 @@ import {
   ORBIT_GRAPH,
   ORBIT_RUN,
   ORBIT_SESSIONS,
+  ORBIT_TEMPLATES,
   PANEL_USAGE,
   PR_DETAIL,
   PR_PAGE,
@@ -132,6 +134,65 @@ const DRAFTS = new Map<string, unknown>();
 /** Rascunho de partida de um nó (os cenários C2–C6 do compositor). */
 export function seedDraft(nodeId: string, draft: unknown): void {
   DRAFTS.set(nodeId, draft);
+}
+
+// Moldes (B4): a biblioteca em memória e, por cenário, a recusa do core.
+const TEMPLATES: Template[] = ORBIT_TEMPLATES.map((t) => structuredClone(t));
+const moldsPreview = {
+  saveError: null as string | null,
+  applyError: null as string | null,
+  // O grafo que o core tem no banco: um grafo novo só entra no primeiro salvar.
+  saved: true,
+};
+
+/**
+ * O cenário dos moldes: biblioteca vazia (V), a recusa do core (M4) ou o
+ * grafo novo, ainda fora do banco (o aplicar precisa salvar antes).
+ */
+export function seedMolds(opts: {
+  empty?: boolean;
+  saveError?: string;
+  applyError?: string;
+  unsaved?: boolean;
+}): void {
+  if (opts.empty) TEMPLATES.splice(0, TEMPLATES.length);
+  moldsPreview.saveError = opts.saveError ?? null;
+  moldsPreview.applyError = opts.applyError ?? null;
+  moldsPreview.saved = !opts.unsaved;
+}
+
+/** O aplicar do core, resumido: ids novos, posição em `at`, variáveis que faltam. */
+function applyMoldPreview(templateId: string, at: { x: number; y: number }) {
+  const tpl = TEMPLATES.find((t) => t.id === templateId);
+  if (!tpl) return Promise.reject("molde não encontrado");
+  if (moldsPreview.applyError) return Promise.reject(moldsPreview.applyError);
+  if (!moldsPreview.saved) return Promise.reject("grafo não encontrado");
+  const graph = structuredClone(ORBIT_GRAPH);
+  const ids = new Map(tpl.nodes.map((n, i) => [n.id, `${tpl.id}-${i}`]));
+  for (const n of tpl.nodes) {
+    graph.nodes.push({
+      ...structuredClone(n),
+      id: ids.get(n.id)!,
+      position: { x: n.position.x + at.x, y: n.position.y + at.y },
+    });
+  }
+  for (const e of tpl.edges) {
+    graph.edges.push({ ...e, id: `${tpl.id}-${e.id}`, from: ids.get(e.from)!, to: ids.get(e.to)! });
+  }
+  const variables = { created: [] as string[], secretEmpty: [] as string[], existing: [] as string[] };
+  for (const [name, value] of Object.entries(tpl.variables)) {
+    if (name in graph.variables) {
+      variables.existing.push(name);
+    } else if (tpl.secrets.includes(name)) {
+      graph.variables[name] = "";
+      graph.secrets = [...(graph.secrets ?? []), name];
+      variables.secretEmpty.push(name);
+    } else {
+      graph.variables[name] = value;
+      variables.created.push(name);
+    }
+  }
+  return { graph, nodeIds: [...ids.values()], variables };
 }
 
 const handlers: Record<string, Handler> = {
@@ -340,7 +401,10 @@ const handlers: Record<string, Handler> = {
   orbit_runs_list: () => [ORBIT_RUN],
   orbit_node_log: () => [],
   orbit_var_env_problems: () => [],
-  orbit_save_graph: () => null,
+  orbit_save_graph: () => {
+    moldsPreview.saved = true;
+    return null;
+  },
   orbit_list_roles: () => [{ name: "Revisor", instructions: "Revise o que mudou antes de abrir PR." }],
   orbit_list_integrations: () => [],
   orbit_service_logs_retain: () => null,
@@ -378,6 +442,40 @@ const handlers: Record<string, Handler> = {
     };
   },
   orbit_note_states: () => [{ nodeId: "n-plan", hash: "h", status: "disk", path: ".tyba/notas/plano.md" }],
+  orbit_list_templates: () => TEMPLATES,
+  orbit_save_template: ({ nodeIds, name }) => {
+    const trimmed = String(name).trim();
+    if (moldsPreview.saveError) return Promise.reject(moldsPreview.saveError);
+    if (TEMPLATES.some((t) => t.name.toLowerCase() === trimmed.toLowerCase())) {
+      return Promise.reject(`já existe um molde chamado "${trimmed}"`);
+    }
+    const ids = new Set(nodeIds as string[]);
+    const nodes = ORBIT_GRAPH.nodes.filter((n) => ids.has(n.id));
+    const x = Math.min(...nodes.map((n) => n.position.x));
+    const y = Math.min(...nodes.map((n) => n.position.y));
+    const tpl: Template = {
+      id: `tpl-${TEMPLATES.length + 1}`,
+      name: trimmed,
+      nodes: nodes.map((n) => ({ ...n, position: { x: n.position.x - x, y: n.position.y - y } })),
+      edges: ORBIT_GRAPH.edges.filter((e) => ids.has(e.from) && ids.has(e.to)),
+      variables: {},
+      secrets: [],
+    };
+    TEMPLATES.push(tpl);
+    return tpl;
+  },
+  orbit_rename_template: ({ id, name }) => {
+    const tpl = TEMPLATES.find((t) => t.id === id);
+    if (tpl) tpl.name = String(name).trim();
+    return null;
+  },
+  orbit_delete_template: ({ id }) => {
+    const i = TEMPLATES.findIndex((t) => t.id === id);
+    if (i >= 0) TEMPLATES.splice(i, 1);
+    return null;
+  },
+  orbit_apply_template: ({ templateId, at }) =>
+    applyMoldPreview(String(templateId), at as { x: number; y: number }),
   session_bracketed_paste: () => true,
   prompt_mentions_sensitive: ({ text }) => /sk-[a-z0-9-]{8,}/i.test(String(text)),
   detected_agent: () => null,

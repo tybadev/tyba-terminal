@@ -8,10 +8,11 @@ import {
   useRef,
   useState,
   type Dispatch,
+  type MouseEvent as ReactMouseEvent,
   type SetStateAction,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { CaretDown, Check, Trash, Warning } from "@phosphor-icons/react";
+import { CaretDown, Check, Copy, Stack, Trash, Warning } from "@phosphor-icons/react";
 import {
   Background,
   BackgroundVariant,
@@ -46,7 +47,8 @@ import {
   outsideView,
   rightOf,
 } from "@/lib/graphLayout";
-import { paletteEntries, recentDirs, type PaletteEntry } from "@/lib/graphPalette";
+import { paletteEntries, recentDirs, type PaletteEntry, type PaletteItem } from "@/lib/graphPalette";
+import type { Template } from "@/lib/orbitTemplate";
 import { listSnippets, type Snippet } from "@/lib/ipc";
 import { ringState, visibleCardApprovalIds, waitingYouOf } from "@/lib/orbitCard";
 import { SNAP_PX, deletePlan, snapToGuides, type Guide } from "@/lib/orbitHandling";
@@ -72,6 +74,7 @@ import {
   type BlockOffsets,
 } from "@/lib/orbitSubagents";
 
+import { Kbd, Shortcut } from "@/components/ui/kbd";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -426,6 +429,9 @@ export function OrbitCanvas({
   foreground,
   onCardApprovals,
   onAddTerminal,
+  templates,
+  onApplyTemplate,
+  onSaveTemplate,
 }: {
   nodes: OrbitFlowNode[];
   edges: OrbitFlowEdge[];
@@ -452,10 +458,16 @@ export function OrbitCanvas({
   onCardApprovals: (ids: ReadonlySet<number>) => void;
   /** Terminal da paleta: a tela pergunta a pasta e cria o nó ali, já aberto. */
   onAddTerminal: (position: { x: number; y: number }) => void;
+  /** B4: os moldes desta máquina (grupo Moldes da paleta). */
+  templates: readonly Template[];
+  /** Aplica o molde com o canto de cima à esquerda em `at` (no grafo). */
+  onApplyTemplate: (templateId: string, at: { x: number; y: number }) => void;
+  /** Salvar como molde (o clique direito): os nós selecionados. */
+  onSaveTemplate: () => void;
 }) {
   const paneHost = useTerminalPane();
   const { t } = useTranslation();
-  const { screenToFlowPosition, zoomTo, fitView, setCenter } = useReactFlow();
+  const { screenToFlowPosition, zoomTo, fitView, setCenter, deleteElements } = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
   const byId = useMemo(() => new Map(integrations.map((i) => [i.id, i])), [integrations]);
   const { subagents, focusNode, setFocusNode, run, runs, live, approvals, createdIds } = useOrbit();
@@ -915,8 +927,11 @@ export function OrbitCanvas({
           lastDir(),
           models.map((m) => m.kind),
         ),
+        templates,
+        templateDetail: (count) =>
+          t("orbitMoldPalette", { nodes: t("orbitMoldNodes", { count }) }),
       }),
-    [t, newDir, integrations, snippets, models],
+    [t, newDir, integrations, snippets, models, templates],
   );
 
   const paletteSource = palette?.from ? model.nodes.find((n) => n.id === palette.from) : undefined;
@@ -928,8 +943,15 @@ export function OrbitCanvas({
   /** Todo retângulo à vista: o nó novo não cai em cima de nenhum. */
   const occupied = useCallback(() => shownNodes.map(nodeRect), [shownNodes]);
 
-  const pick = (entry: PaletteEntry) => {
-    if (palette) place(entry, palette);
+  const pick = (entry: PaletteItem) => {
+    if (!palette) return;
+    if (entry.group === "template") {
+      // B4: o molde entra com o canto no ponto do clique.
+      setPalette(null);
+      onApplyTemplate(entry.templateId, palette.flow);
+      return;
+    }
+    place(entry, palette);
   };
 
   /** Cria o nó da entrada onde `at` diz (paleta ou ferramenta da barra). */
@@ -988,7 +1010,7 @@ export function OrbitCanvas({
     }
     const entry = entries.find((e) => e.id === NODE_TOOL_ENTRY[tool]);
     const rect = wrapper.current?.getBoundingClientRect();
-    if (!entry || !rect) return;
+    if (!entry || entry.group === "template" || !rect) return;
     // O nó nasce no centro da vista, num espaço livre.
     place(entry, {
       screen: { x: 0, y: 0 },
@@ -1061,6 +1083,7 @@ export function OrbitCanvas({
     const ids = new Set(nodes.filter((n) => n.selected).map((n) => n.id));
     return ids.size > 0 ? copyNodes(model.nodes, model.edges, ids) : null;
   };
+  const selectedIds = () => nodes.filter((n) => n.selected).map((n) => n.id);
 
   // B1: ⌘1–9, ⌃⇧A e ⌃⇧L levam a um nó — selecionado e enquadrado, como o
   // "ir à sessão". Os alvos são os nós do grafo e os criados, não as pílulas.
@@ -1179,6 +1202,36 @@ export function OrbitCanvas({
     return () => window.removeEventListener("keydown", handler);
   }, []);
 
+  // ---------------------------------------------------------- clique direito
+
+  // B4 (quadro M1): o clique direito na seleção abre o menu dela. Num nó fora
+  // da seleção, ele passa a ser a seleção. Fora de nó do grafo (vazio, criado
+  // pelo orquestrador, pílula), num campo ou num terminal, o menu não é daqui.
+  const [ctx, setCtx] = useState<{ x: number; y: number; count: number } | null>(null);
+  const onContextMenu = (e: ReactMouseEvent) => {
+    const el = e.target as Element;
+    // O menu de quem está dentro (terminal, campo) vem antes.
+    if (e.defaultPrevented || el.closest("input, textarea, [contenteditable=true], .nokey")) return;
+    const onRect = el.closest(".react-flow__nodesselection-rect");
+    const nodeId = el.closest(".react-flow__node")?.getAttribute("data-id") ?? null;
+    const hit = nodeId ? nodes.find((n) => n.id === nodeId) : undefined;
+    let count = nodes.filter((n) => n.selected).length;
+    if (hit && !hit.selected) {
+      setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === hit.id })));
+      count = 1;
+    }
+    const rect = wrapper.current?.getBoundingClientRect();
+    if ((!hit && !onRect) || count === 0 || !rect) return;
+    e.preventDefault();
+    setCtx({ x: e.clientX - rect.left, y: e.clientY - rect.top, count });
+  };
+  // O mesmo que o ⌫: nós e ligações selecionados.
+  const removeSelected = () =>
+    void deleteElements({
+      nodes: selectedIds().map((id) => ({ id })),
+      edges: edges.filter((e) => e.selected).map((e) => ({ id: e.id })),
+    }).catch(() => {});
+
   // ---------------------------------------------------------- minimapa
 
   // Liga sozinho quando algum nó sai da área visível (canvas-10).
@@ -1242,6 +1295,7 @@ export function OrbitCanvas({
   return (
     <div
       ref={wrapper}
+      onContextMenu={onContextMenu}
       // Fundo do canvas num preto mais claro que o do app, para o card (preto
       // puro) se destacar; segue o tema por mistura com o texto.
       className="relative min-h-0 flex-1 bg-[var(--orbit-canvas)] [--orbit-canvas:color-mix(in_srgb,var(--tyba-text)_5%,var(--tyba-bg))]"
@@ -1373,6 +1427,55 @@ export function OrbitCanvas({
           onClose={() => setPalette(null)}
         />
       )}
+      {/* B4: o menu da seleção, o dropdown do TYBA no ponto do clique direito. */}
+      <DropdownMenu open={ctx !== null} onOpenChange={(open) => !open && setCtx(null)}>
+        <DropdownMenuTrigger asChild>
+          <span
+            aria-hidden
+            className="pointer-events-none absolute size-px"
+            style={{ left: ctx?.x ?? 0, top: ctx?.y ?? 0 }}
+          />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="min-w-[248px]">
+          <DropdownMenuLabel className="text-[10px] font-normal tracking-[0.08em] text-tyba-text-faint uppercase">
+            {t("orbitCtxSelected", { count: ctx?.count ?? 0 })}
+          </DropdownMenuLabel>
+          <DropdownMenuItem className="gap-2 text-xs" onSelect={onSaveTemplate}>
+            <Stack size={13} />
+            {t("orbitCtxSaveMold")}
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            className="gap-2 text-xs"
+            onSelect={() => {
+              const clip = selection();
+              if (clip) paste(clip);
+            }}
+          >
+            <Copy size={13} />
+            {t("orbitCtxDuplicate")}
+            <Shortcut combo={IS_MAC ? "meta+d" : "ctrl+d"} className="ml-auto" />
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            className="gap-2 text-xs"
+            onSelect={() => {
+              clipboard.current = selection() ?? clipboard.current;
+            }}
+          >
+            <Copy size={13} />
+            {t("orbitCtxCopy")}
+            <Shortcut combo={IS_MAC ? "meta+c" : "ctrl+c"} className="ml-auto" />
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem
+            className="gap-2 text-xs text-tyba-red focus:text-tyba-red"
+            onSelect={removeSelected}
+          >
+            <Trash size={13} />
+            {t("orbitCtxDelete")}
+            <Kbd className="ml-auto">⌫</Kbd>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
       {focused && (
         <NodeDeleteContext.Provider value={nodeDelete}>
           <NodeFocus node={focused.node} sessionId={focused.session} />

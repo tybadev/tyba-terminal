@@ -21,6 +21,7 @@ import type {
   WorkflowRun,
 } from "../lib/ipc";
 import type { Graph, NodeRun, Run } from "../lib/orbit";
+import type { Template } from "../lib/orbitTemplate";
 import { ID, REPO } from "./fixtures";
 
 const NOW = Date.now();
@@ -733,3 +734,65 @@ export const REMOTE_DAEMONS: Record<string, RemoteHostDaemon> = {
     checked: { at_ms: NOW, daemon: { state: "unsafe", component: "tyba_dir", reason: "writable" } },
   },
 };
+
+const tplNode = (
+  id: string,
+  title: string,
+  kind: Template["nodes"][number]["kind"],
+  x: number,
+  y: number,
+  w = 520,
+  h = 270,
+): Template["nodes"][number] => ({ id, title, kind, position: { x, y }, size: { w, h } });
+
+// Quadro MoldesOrbit (B4): três moldes da biblioteca, sintéticos. O primeiro
+// leva as variáveis do quadro (a secreta só com o nome) e um Serviço.
+export const ORBIT_TEMPLATES: Template[] = [
+  {
+    id: "tpl-revisao",
+    name: "revisão-noturna",
+    nodes: [
+      tplNode("a", "revisor", { type: "agent", runner: "claude", role: "", prompt: "revise o diff com {{MODELO}}", dir: "" }, 0, 0),
+      tplNode("n", "plano.md", { type: "note", markdown: "## Plano\n- [ ] teste do 503" }, 620, 0, 300, 150),
+      tplNode("b", "testes", { type: "agent", runner: "claude", role: "", prompt: "bun test {{API_URL}} {{GITHUB_TOKEN}}", dir: "web" }, 0, 360),
+      tplNode(
+        "s",
+        "api",
+        { type: "service", source: { type: "container", containerId: "", name: "api-1", project: "loja", service: "api" } },
+        620,
+        380,
+        300,
+        220,
+      ),
+    ],
+    edges: [
+      { id: "e1", from: "a", to: "n", kind: "memory" },
+      { id: "e2", from: "a", to: "b", kind: "diff" },
+    ],
+    variables: { API_URL: "http://localhost:3000", GITHUB_TOKEN: "", MODELO: "sonnet" },
+    secrets: ["GITHUB_TOKEN"],
+  },
+  {
+    id: "tpl-triagem",
+    name: "triagem-de-issue",
+    nodes: [
+      tplNode("a", "triagem", { type: "agent", runner: "claude", role: "", prompt: "", dir: "" }, 0, 0),
+      tplNode("n", "issues.md", { type: "note", markdown: "" }, 620, 0, 300, 150),
+    ],
+    edges: [{ id: "e1", from: "a", to: "n", kind: "memory" }],
+    variables: {},
+    secrets: [],
+  },
+  {
+    id: "tpl-deploy",
+    name: "deploy-staging",
+    nodes: [
+      tplNode("p", "build", { type: "process", command: "bun run build", output: "log", file: null, dir: "" }, 0, 0),
+      tplNode("s", "staging", { type: "service", source: { type: "port", sessionId: null, port: 8080 } }, 620, 0, 300, 220),
+      tplNode("a", "conferir", { type: "agent", runner: "codex", role: "", prompt: "", dir: "" }, 0, 360),
+    ],
+    edges: [{ id: "e1", from: "p", to: "a", kind: "log" }],
+    variables: {},
+    secrets: [],
+  },
+];
