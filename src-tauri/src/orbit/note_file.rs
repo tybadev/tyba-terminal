@@ -204,6 +204,9 @@ struct Inner {
     front_base: HashMap<Key, String>,
     missing: HashSet<Key>,
     errors: HashMap<Key, String>,
+    /// Hash da última edição recusada por nota sensível: o aviso sai uma
+    /// vez por edição, não a cada save.
+    sensitive_tried: HashMap<Key, String>,
 }
 
 /// Quem grava.
@@ -348,11 +351,23 @@ fn names(title: &str) -> impl Iterator<Item = String> {
     })
 }
 
+/// Chave de comparação de nome de arquivo: sem caixa e sem acento (o NFC
+/// e o NFD de um nome latino dão a mesma chave). APFS e NTFS não distinguem
+/// caixa (e o APFS, normalização): dois nomes com a mesma chave podem ser o
+/// mesmo arquivo físico, e dois nós nunca ficam no mesmo arquivo.
+fn name_key(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .map(fold)
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .collect()
+}
+
 /// `<slug>.md`, `<slug>-2.md`… o primeiro que não existe no disco nem está
-/// tomado por outro vínculo. Nunca sobrescreve.
+/// tomado por outro vínculo (`taken` guarda [`name_key`]). Nunca sobrescreve.
 fn free_name(dir: &Path, title: &str, taken: &HashSet<String>) -> String {
     names(title)
-        .find(|name| !taken.contains(name) && !exists(&dir.join(name)))
+        .find(|name| !taken.contains(&name_key(name)) && !exists(&dir.join(name)))
         .expect("sempre há um nome livre")
 }
 
@@ -526,6 +541,7 @@ struct Plan {
     front_base: Vec<(Key, String)>,
     /// Bases que só entram se ainda não houver (o front tem o texto velho).
     front_base_old: Vec<(Key, String)>,
+    sensitive_tried: Vec<(Key, String)>,
 }
 
 impl NoteFiles {
@@ -759,7 +775,19 @@ impl NoteFiles {
                         if origin == Origin::Core && edited {
                             failure.get_or_insert(format!("a nota não foi gravada: {e}"));
                         }
-                        if !edited {
+                        // Conflito pendente: a edição do dono vai para a
+                        // versão dele; o banco fica no combinado.
+                        if let Some(mut link) =
+                            links.get(id).filter(|l| l.conflict.is_some()).cloned()
+                        {
+                            let p = link.conflict.as_mut().expect("filtrado");
+                            if origin == Origin::Owner && edited && p.mine != text {
+                                p.mine = text.clone();
+                                self.conflict_event(&mut plan, graph, id, &link);
+                                plan.links.push(link);
+                            }
+                            set_text(graph, id, &db);
+                        } else if !edited {
                             set_text(graph, id, &db);
                         }
                         errors.push((key, Some(e.clone())));
@@ -771,7 +799,7 @@ impl NoteFiles {
                     let mut taken: HashSet<String> = links
                         .values()
                         .filter(|l| l.dir == dir_s)
-                        .map(|l| l.file.clone())
+                        .map(|l| name_key(&l.file))
                         .collect();
                     for id in ids {
                         let r = self.decide(
@@ -818,6 +846,9 @@ impl NoteFiles {
         }
         for (key, h) in plan.front_base_old {
             inner.front_base.entry(key).or_insert(h);
+        }
+        for (key, h) in plan.sensitive_tried {
+            inner.sensitive_tried.insert(key, h);
         }
         for (key, m) in missing {
             if m {
@@ -876,7 +907,11 @@ impl NoteFiles {
         db: &str,
     ) -> bool {
         match origin {
-            Origin::Owner => hash(text) != self.owner_base(inner, bases, key, link, db),
+            // Texto igual ao do banco agora não é edição, qualquer que seja
+            // a base.
+            Origin::Owner => {
+                text != db && hash(text) != self.owner_base(inner, bases, key, link, db)
+            }
             Origin::Core => before.and_then(|b| note_text(b, &key.1)).as_deref() != Some(text),
             Origin::Open | Origin::Refresh | Origin::Watch => false,
         }
@@ -973,35 +1008,50 @@ impl NoteFiles {
             let claimed = self.claimed(dir_s);
             let reuse = names(&title)
                 .take_while(|n| exists(&dir.join(n)))
-                .filter(|n| !taken.contains(n) && !claimed.contains(n))
-                .find(|n| matches!(read_note(dir, n, base), Ok(Some((d, _))) if d == text));
-            let file = match reuse {
-                Some(file) => file,
+                .filter(|n| !taken.contains(&name_key(n)) && !claimed.contains(&name_key(n)))
+                .find_map(|n| match read_note(dir, &n, base) {
+                    // O próprio arquivo, inclusive o sensível (o banco tem a
+                    // versão redigida dele).
+                    Ok(Some((d, _))) if d == text || cache_of(&d) == text => Some((n, d)),
+                    _ => None,
+                });
+            let (file, raw) = match reuse {
+                Some(found) => found,
                 None => {
+                    if text.contains(crate::session::redact::REDACTION_MARK) {
+                        // Nunca um `.md` novo a partir de texto redigido.
+                        return fail_or(
+                            "a nota tem texto redigido: o TYBA não cria arquivo com ele; \
+                             recrie a nota no editor"
+                                .into(),
+                        );
+                    }
                     let file = free_name(dir, &title, taken);
                     if let Err(e) = write_note(dir, &file, &text, Expect::Absent, base) {
                         return fail_or(e);
                     }
-                    file
+                    (file, text.clone())
                 }
             };
-            taken.insert(file.clone());
-            let cache = cache_of(&text);
+            taken.insert(name_key(&file));
+            let cache = cache_of(&raw);
             set_text(graph, id, &cache);
             plan.front_base.push((key, hash(&cache)));
             plan.links.push(Link {
                 node_id: id.into(),
                 dir: dir_s.into(),
                 file,
-                hash: hash(&text),
+                hash: hash(&raw),
                 cache_hash: hash(&cache),
                 conflict: None,
             });
             return Decision::Ok { missing: false };
         };
+        let core_base = before.and_then(|b| note_text(b, id)).map(|t| hash(&t));
         let mut link = link.clone();
         let r = self.decide_linked(
             &mut link,
+            core_base,
             graph,
             origin,
             bases,
@@ -1028,6 +1078,7 @@ impl NoteFiles {
     fn decide_linked(
         &self,
         link: &mut Link,
+        core_base: Option<String>,
         graph: &mut Graph,
         origin: Origin,
         bases: &HashMap<String, String>,
@@ -1079,19 +1130,19 @@ impl NoteFiles {
             && matches!(read, Ok(Some(_)))
             && link.conflict.is_none()
         {
-            taken.remove(&link.file);
+            taken.remove(&name_key(&link.file));
             let new = free_name(dir, title, taken);
             match rename_no_clobber(&dir.join(&link.file), &dir.join(&new)) {
                 Ok(()) => link.file = new,
                 Err(e) => {
-                    taken.insert(link.file.clone());
+                    taken.insert(name_key(&link.file));
                     return fail_or(format!(
                         "não deu para renomear {} para {new}: {e}",
                         link.file
                     ));
                 }
             }
-            taken.insert(link.file.clone());
+            taken.insert(name_key(&link.file));
         }
         let (disk, file_id) = match read {
             Err(e) => {
@@ -1214,11 +1265,15 @@ impl NoteFiles {
         if sensitive {
             set_text(graph, id, db);
             if origin == Origin::Owner {
-                plan.events.push(NoteEvent::Sensitive {
-                    graph_id: graph.id.clone(),
-                    node_id: id.into(),
-                    path: self.shown(graph, dir, &link.file),
-                });
+                let tried = hash(text);
+                if inner.sensitive_tried.get(key) != Some(&tried) {
+                    plan.events.push(NoteEvent::Sensitive {
+                        graph_id: graph.id.clone(),
+                        node_id: id.into(),
+                        path: self.shown(graph, dir, &link.file),
+                    });
+                    plan.sensitive_tried.push((key.clone(), tried));
+                }
                 return Decision::Ok { missing: false };
             }
             return Decision::Fail(format!(
@@ -1226,15 +1281,16 @@ impl NoteFiles {
                  o dono edita no editor"
             ));
         }
-        // Grava se a base de quem editou é o que o arquivo tem agora.
-        let editor_base = match origin {
-            Origin::Owner => self.owner_base(inner, bases, key, Some(link), db),
-            _ => hash(db),
-        };
+        // Grava se a base de quem editou é o que o arquivo tem agora. Core:
+        // a base é o texto de onde ele partiu (o `before`), não o banco de
+        // agora — senão grava por cima do que o dono salvou ou do que o
+        // watcher adotou no meio.
         let base_is_disk = disk_same
             && match origin {
-                Origin::Owner => editor_base == link.cache_hash,
-                _ => db_agreed,
+                Origin::Owner => {
+                    self.owner_base(inner, bases, key, Some(link), db) == link.cache_hash
+                }
+                _ => db_agreed && core_base.as_deref() == Some(link.cache_hash.as_str()),
             };
         if base_is_disk {
             if let Err(e) = write_note(dir, &link.file, text, Expect::Same(file_id), base) {
@@ -1287,13 +1343,13 @@ impl NoteFiles {
         }
     }
 
-    /// Os arquivos com vínculo de qualquer grafo nesta pasta.
+    /// Os arquivos com vínculo de qualquer grafo nesta pasta ([`name_key`]).
     fn claimed(&self, dir_s: &str) -> HashSet<String> {
         let mut out = HashSet::new();
         for g in self.store.list_orbit_graphs().unwrap_or_default() {
             for l in self.store.orbit_note_files(&g.id).unwrap_or_default() {
                 if l.dir == dir_s {
-                    out.insert(l.file);
+                    out.insert(name_key(&l.file));
                 }
             }
         }
@@ -1478,11 +1534,17 @@ impl NoteFiles {
                     .into(),
             );
         }
+        if text.contains(crate::session::redact::REDACTION_MARK) {
+            return Err(
+                "a nota tem texto redigido: o TYBA não cria arquivo com ele; recrie no editor"
+                    .into(),
+            );
+        }
         let dir_s = dir.to_string_lossy().into_owned();
         let taken: HashSet<String> = links
             .values()
             .filter(|l| l.dir == dir_s && l.node_id != node)
-            .map(|l| l.file.clone())
+            .map(|l| name_key(&l.file))
             .collect();
         let file = free_name(&dir, &n.title, &taken);
         write_note(&dir, &file, &text, Expect::Absent, &base)?;
@@ -1606,7 +1668,7 @@ impl NoteFiles {
         let found: Vec<String> = std::fs::read_dir(dir)
             .ok()?
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .filter(|n| n.ends_with(".md") && !claimed.contains(n))
+            .filter(|n| n.ends_with(".md") && !claimed.contains(&name_key(n)))
             // Nome escolhido fora (com espaço, maiúscula…) vale; só não
             // oculto, sem separador e sem caractere de controle.
             .filter(|n| {

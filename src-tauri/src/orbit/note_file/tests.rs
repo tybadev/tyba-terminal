@@ -978,6 +978,134 @@ fn changing_notes_dir_with_pending_conflict_keeps_mine() {
     assert_eq!(f.read("plano.md"), "fora");
 }
 
+/// Rodada 3, item 1: o agente parte de v1; o dono salva v2 no meio. A
+/// escrita do agente (v1 + anexo) falha e o disco fica com v2.
+#[test]
+fn core_edit_from_an_older_read_fails_after_owner_saved() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    let before = f.saved();
+    f.owner_save(with_text(&g, "n", "v2 do dono"), &[]);
+    assert_eq!(f.read("plano.md"), "v2 do dono");
+    let mut agent = with_text(&before, "n", "v1\nanexo");
+    let err = f.core_save(&before, &mut agent).unwrap_err();
+    assert!(err.contains("mudou no disco"), "{err}");
+    assert_eq!(f.read("plano.md"), "v2 do dono");
+    assert_eq!(f.saved_text("n"), "v2 do dono");
+}
+
+/// Rodada 3, item 1: o agente parte de v1; o watcher adota "de fora" no
+/// meio. A escrita do agente falha e o disco fica intacto.
+#[test]
+fn core_edit_from_an_older_read_fails_after_rescan_adopted() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    let before = f.saved();
+    f.write("plano.md", "de fora");
+    f.rescan();
+    let mut agent = with_text(&before, "n", "v1\nanexo");
+    assert!(f.core_save(&before, &mut agent).is_err());
+    assert_eq!(f.read("plano.md"), "de fora");
+    assert_eq!(f.saved_text("n"), "de fora");
+}
+
+/// Rodada 3, item 2: ⌘Z de nota sensível reaproveita o próprio arquivo
+/// (vinculado como sensível) e nunca cria `.md` com texto redigido.
+#[test]
+fn undo_of_a_sensitive_note_reuses_its_file() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    let secret = "chave AKIAIOSFODNN7EXAMPLE";
+    f.write("plano.md", secret);
+    f.rescan();
+    let g = f.saved();
+    let mut without = g.clone();
+    without.nodes.clear();
+    f.owner_save(without, &[]);
+    f.owner_save(g, &[]);
+    assert!(!f.notes().join("plano-2.md").exists());
+    assert_eq!(f.read("plano.md"), secret);
+    assert!(matches!(f.state("n"), NoteStatus::Sensitive { .. }));
+    // Sem o arquivo dele: nada é criado a partir do texto redigido.
+    let h = fx();
+    let red = h.graph(vec![note(
+        "n",
+        "Plano",
+        &format!("x {}", crate::session::redact::REDACTION_MARK),
+    )]);
+    h.owner_save(red, &[]);
+    assert!(!h.notes().join("plano.md").exists());
+    assert!(matches!(h.state("n"), NoteStatus::Error { .. }));
+    let before = h.saved();
+    let mut agent = with_text(&before, "n", "y [REDACTED]");
+    assert!(h.core_save(&before, &mut agent).is_err());
+}
+
+/// Rodada 3, item 3: pasta recusada com conflito pendente — a edição do
+/// dono vai para a versão dele.
+#[cfg(unix)]
+#[test]
+fn edit_during_folder_error_with_pending_conflict_goes_to_mine() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.write("plano.md", "fora");
+    f.owner_save(with_text(&g, "n", "minha"), &[("n", &hash("v1"))]);
+    // A pasta vira link simbólico: erro de pasta.
+    let moved = f.root.join("notas-reais");
+    std::fs::rename(f.notes(), &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, f.notes()).unwrap();
+    f.owner_save(with_text(&g, "n", "minha, depois"), &[("n", &hash("v1"))]);
+    let link = &f.store.orbit_note_files("g").unwrap()[0];
+    assert_eq!(link.conflict.as_ref().unwrap().mine, "minha, depois");
+    assert_eq!(f.saved_text("n"), "v1");
+}
+
+/// Rodada 3, item 4: nome já vinculado com outra caixa ou outra forma
+/// Unicode não é seguido como `mv` de outro nó.
+#[test]
+fn names_are_compared_without_case_or_normalization() {
+    assert_eq!(name_key("Plano.md"), name_key("plano.MD"));
+    assert_eq!(name_key("Revis\u{e3}o.md"), name_key("Revisa\u{303}o.md"));
+    let f = fx();
+    f.owner_save(
+        f.graph(vec![
+            note("a", "Plano", "igual"),
+            note("b", "Outra", "igual"),
+        ]),
+        &[],
+    );
+    // `b` some; o único `.md` com o mesmo texto é o de `a` (outra caixa no
+    // vínculo seria o mesmo arquivo num disco sem caixa).
+    std::fs::remove_file(f.notes().join("outra.md")).unwrap();
+    let mut links = f.store.orbit_note_files("g").unwrap();
+    let a = links.iter_mut().find(|l| l.node_id == "a").unwrap();
+    a.file = "PLANO.md".into();
+    f.store.set_orbit_note_file("g", a).unwrap();
+    f.rescan();
+    assert!(f.files.is_missing("g", "b"));
+}
+
+/// Rodada 3, item 5: o aviso de nota sensível sai uma vez por edição, não
+/// a cada save sem edição.
+#[test]
+fn sensitive_warning_only_when_the_owner_edits() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.write("plano.md", "chave AKIAIOSFODNN7EXAMPLE");
+    f.rescan();
+    f.take_events();
+    // Salvar sem mexer na nota (front com o texto do banco, sem base).
+    f.owner_save(f.saved(), &[]);
+    f.owner_save(f.saved(), &[]);
+    assert!(f.take_events().is_empty());
+    let edited = with_text(&f.saved(), "n", "editado");
+    f.owner_save(edited.clone(), &[]);
+    assert_eq!(f.take_events().len(), 1);
+    // O front segue com a mesma edição recusada: sem novo aviso.
+    f.owner_save(edited, &[]);
+    assert!(f.take_events().is_empty());
+}
+
 /// Rodada 2, item 6: nome escolhido fora (um `mv`) não é "corrigido".
 #[test]
 fn file_renamed_outside_keeps_its_name() {
