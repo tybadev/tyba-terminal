@@ -121,6 +121,7 @@ import {
   type LaunchConfigDraftState,
 } from "./components/LaunchConfigScreen";
 import { OrbitScreen, type FocusSessionRequest } from "./components/orbit/OrbitScreen";
+import { ORBIT_COMPOSE_EVENT } from "./lib/orbitCompose";
 import { onFocusSession } from "./lib/orbit";
 import { formatElapsed } from "./lib/agentTree";
 import { useNow } from "./components/ui/loading";
@@ -5261,6 +5262,8 @@ export default function App() {
     [pastePrompt, injectLine],
   );
 
+  // O Orbit aberto (declarado mais abaixo): o ⌘⇧G vai para o compositor.
+  const orbitOpenRef = useRef(false);
   // Despacho único das ações: o teclado e o menu nativo do macOS entram por
   // aqui. Duas cópias desta lista divergiriam no primeiro atalho novo.
   const runAction = useCallback(
@@ -5359,6 +5362,9 @@ export default function App() {
         // Alterna na sessão VIVA: a preferência só entra por env no spawn, e
         // pedir sessão nova para experimentar é atrito demais.
         void togglePromptMode(activeId).catch(() => {});
+      } else if (action === "richInput" && orbitOpenRef.current) {
+        // No Orbit o ⌘⇧G é do compositor (B2); no Terminal, do Rich Input.
+        window.dispatchEvent(new Event(ORBIT_COMPOSE_EVENT));
       } else if (action === "richInput" && activeId) {
         if (richInputFocused.current) {
           richInputFocused.current = false;
@@ -5540,6 +5546,7 @@ export default function App() {
     servicesScreenSession !== null;
   // O Orbit cobre a área inteira: o teclado é dele enquanto estiver aberto.
   const [orbitOpen, setOrbitOpen] = useState(false);
+  orbitOpenRef.current = orbitOpen;
   // Serviços e portas / Túneis abertos pelo Orbit: a tela da máquina,
   // sem sessão, por cima do Orbit (lá não há sessão à vista).
   const [machineScreen, setMachineScreen] = useState<ServicesSection | null>(null);

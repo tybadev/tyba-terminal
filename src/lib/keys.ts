@@ -210,10 +210,12 @@ export function isTerminalAction(action: KeyAction): boolean {
  * Com o Orbit aberto, o teclado é dele: das ações do app (atalho ou menu
  * nativo) só valem as que não mexem na grade de terminais escondida embaixo.
  * ⌘W fecharia um pane que nem está à vista, ⌘L mandaria `clear` a outro
- * shell; o resto (copiar, colar, selecionar) fica com o xterm do nó.
+ * shell; o resto (copiar, colar, selecionar) fica com o xterm do nó. O
+ * ⌘⇧G do Rich Input vale: no Orbit ele abre o compositor (B2), não a caixa
+ * da grade escondida.
  */
 export function allowedUnderOrbit(action: KeyAction): boolean {
-  return action === "newWindow" || action === "toggleOrbit";
+  return action === "newWindow" || action === "toggleOrbit" || action === "richInput";
 }
 
 export function actionsByCategory(): [KeyCategory, KeyAction[]][] {
