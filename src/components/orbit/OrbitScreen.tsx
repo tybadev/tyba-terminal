@@ -415,7 +415,7 @@ function OrbitInner({
         // Outro grafo: o ⌘Z começa do zero (o retrato dele entra no próximo assentar).
         historyRef.current = EMPTY_HISTORY;
         settledRef.current = null;
-        applyMarkRef.current = null;
+        applyMarksRef.current = [];
         setMeta({
           id: graph.id,
           name: graph.name,
@@ -442,12 +442,21 @@ function OrbitInner({
   // por ele e o salvar com debounce leva ao core como qualquer edição.
   const historyRef = useRef(EMPTY_HISTORY);
   const settledRef = useRef<string | null>(null);
+  // B4: o ⌘Z do aviso de molde aplicado vale só até a próxima edição.
+  const appliedFreshRef = useRef(false);
   const settle = useCallback(() => {
     const ns = nodesRef.current;
     if (ns.some((n) => n.dragging || n.resizing)) return;
     const now = graphShot(ns, edgesRef.current);
     const prev = settledRef.current;
-    if (prev !== null && prev !== now) historyRef.current = record(historyRef.current, prev);
+    if (prev !== null && prev !== now) {
+      historyRef.current = record(historyRef.current, prev);
+      // Outra edição depois do aplicar: o ⌘Z dela não é mais o do molde.
+      if (appliedFreshRef.current) {
+        appliedFreshRef.current = false;
+        setNotice((n) => (n?.applied ? null : n));
+      }
+    }
     settledRef.current = now;
   }, []);
   useEffect(() => {
@@ -461,19 +470,22 @@ function OrbitInner({
     setNodes(flow.nodes as OrbitFlowNode[]);
     setEdges(flow.edges);
   };
-  // B4: o passo do aplicar molde leva junto as variáveis que ele criou.
-  const applyMarkRef = useRef<ApplyMark | null>(null);
+  // B4: cada aplicar de molde leva junto as variáveis que ele criou.
+  const applyMarksRef = useRef<ApplyMark[]>([]);
   // As variáveis mudaram por fora da gaveta (aplicar, ⌘Z): ela relê.
   const [varsVersion, setVarsVersion] = useState(0);
-  const stepVars = (from: string, to: string) => {
-    if (!meta) return;
-    const vars = varsOnStep(applyMarkRef.current, from, to, {
+  /** As variáveis no passo do ⌘Z/⇧⌘Z; devolve as secretas que ficaram. */
+  const stepVars = (from: string, to: string): string[] => {
+    if (!meta) return [];
+    const step = varsOnStep(applyMarksRef.current, from, to, {
       variables: meta.variables,
       secrets: meta.secrets ?? [],
     });
-    if (!vars) return;
-    setMeta((m) => (m ? { ...m, ...vars } : m));
+    if (!step) return [];
+    applyMarksRef.current = step.marks;
+    setMeta((m) => (m ? { ...m, ...step.vars } : m));
     setVarsVersion((v) => v + 1);
+    return step.keptSecrets;
   };
   const undo = () => {
     settle();
@@ -482,8 +494,18 @@ function OrbitInner({
     if (!back) return;
     historyRef.current = back.history;
     applyShot(back.shot);
-    stepVars(from, back.shot);
-    setNotice((n) => (n?.undo || n?.applied ? null : n));
+    appliedFreshRef.current = false;
+    const kept = stepVars(from, back.shot);
+    setNotice((n) =>
+      kept.length > 0
+        ? {
+            text: t("orbitMoldUndoKept", { count: kept.length, names: kept.join(", ") }),
+            warn: false,
+          }
+        : n?.undo || n?.applied
+          ? null
+          : n,
+    );
   };
   const redo = () => {
     settle();
@@ -492,6 +514,7 @@ function OrbitInner({
     if (!again) return;
     historyRef.current = again.history;
     applyShot(again.shot);
+    appliedFreshRef.current = false;
     stepVars(from, again.shot);
   };
   const onRemoved = useCallback(
@@ -978,7 +1001,8 @@ function OrbitInner({
     if (!meta) return;
     const tpl = templates.find((x) => x.id === templateId);
     try {
-      await flush();
+      // Grafo novo e vazio ainda não foi para o banco: o core lê de lá.
+      await flush(true);
       settle();
       const before = settledRef.current ?? graphShot(nodesRef.current, edgesRef.current);
       const res = await applyTemplate(meta.id, templateId, at);
@@ -1002,7 +1026,8 @@ function OrbitInner({
       const after = graphShot(ns, flow.edges);
       historyRef.current = record(historyRef.current, before);
       settledRef.current = after;
-      applyMarkRef.current = applyMark(before, after, res.variables, graph);
+      applyMarksRef.current = [...applyMarksRef.current, applyMark(res.nodeIds, res.variables, graph)];
+      appliedFreshRef.current = true;
       setMeta(nextMeta);
       setVarsVersion((v) => v + 1);
       setNodes(ns);
@@ -2061,7 +2086,12 @@ function OrbitInner({
               applied={notice.applied}
               mod={mod}
               onVariables={() => setDrawer({ kind: "vars" })}
-              onUndo={undo}
+              onUndo={() => {
+                // Edição ainda por assentar também conta: aí o botão não desfaz.
+                settle();
+                if (appliedFreshRef.current) undo();
+                else setNotice(null);
+              }}
               onClose={() => setNotice(null)}
             />
           ) : notice?.undo ? (

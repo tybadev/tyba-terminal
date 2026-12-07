@@ -341,6 +341,18 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     await openMolds();
     (await waitFor(() => byText("button", /^Aplicar no centro$/))).click();
   },
+  // ⌘Z do aviso: os nós saem, a comum intocada sai, a secreta fica (com aviso).
+  "orbit-molds-undo": async () => {
+    await openMolds();
+    (await waitFor(() => byText("button", /^Aplicar no centro$/))).click();
+    (await waitFor(() => byText("button", /desfazer$/))).click();
+  },
+  // Grafo novo, ainda fora do banco: o aplicar salva antes e dá certo.
+  "orbit-molds-unsaved": async () => {
+    seedMolds({ unsaved: true });
+    await openMolds();
+    (await waitFor(() => byText("button", /^Aplicar no centro$/))).click();
+  },
   // M4: aplicar num grafo sem pasta, no aviso vermelho do canvas.
   "orbit-molds-apply-error": async () => {
     seedMolds({ applyError: "o grafo não tem pasta padrão: escolha uma antes de usar molde" });

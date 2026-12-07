@@ -116,35 +116,103 @@ describe("o que o molde leva (M2)", () => {
 });
 
 describe("⌘Z do aplicar tira as variáveis criadas", () => {
+  // Retrato da pilha (o formato de `graphShot`): só os ids importam aqui.
+  const shot = (...ids: string[]) =>
+    JSON.stringify({ nodes: ids.map((id) => ({ id, title: id })), edges: [] });
+  const before = shot("x");
+  const after = shot("x", "a1", "a2");
   const mark = applyMark(
-    "antes",
-    "depois",
+    ["a1", "a2"],
     { created: ["MODELO"], secretEmpty: ["GITHUB_TOKEN"], existing: ["API_URL"] },
     { variables: { API_URL: "meu", MODELO: "sonnet", GITHUB_TOKEN: "" } },
   );
-  const after = {
+  const applied = {
     variables: { API_URL: "meu", MODELO: "sonnet", GITHUB_TOKEN: "" },
     secrets: ["GITHUB_TOKEN"],
   };
 
-  test("desfazer tira as criadas; a que já existia fica", () => {
-    expect(varsOnStep(mark, "depois", "antes", after)).toEqual({
-      variables: { API_URL: "meu" },
-      secrets: [],
-    });
-  });
-
-  test("refazer põe de volta, sem pisar na que o dono criou no meio", () => {
-    expect(
-      varsOnStep(mark, "antes", "depois", { variables: { API_URL: "meu", MODELO: "opus" }, secrets: [] }),
-    ).toEqual({
-      variables: { API_URL: "meu", MODELO: "opus", GITHUB_TOKEN: "" },
+  test("desfazer tira a comum intocada; a que já existia e a secreta ficam", () => {
+    const step = varsOnStep([mark], after, before, applied);
+    expect(step?.vars).toEqual({
+      variables: { API_URL: "meu", GITHUB_TOKEN: "" },
       secrets: ["GITHUB_TOKEN"],
     });
+    expect(step?.keptSecrets).toEqual(["GITHUB_TOKEN"]);
+    expect(step?.marks[0].live).toBe(false);
+  });
+
+  test("secreta preenchida no Keychain e ⌘Z: ela fica", () => {
+    // A tela não vê o Keychain: a secreta do molde nunca sai no desfazer.
+    const step = varsOnStep([mark], after, before, applied);
+    expect(step?.vars.variables).toHaveProperty("GITHUB_TOKEN");
+    expect(step?.vars.secrets).toContain("GITHUB_TOKEN");
+  });
+
+  test("variável comum editada e ⌘Z: fica com a edição", () => {
+    const edited = { ...applied, variables: { ...applied.variables, MODELO: "opus" } };
+    expect(varsOnStep([mark], after, before, edited)?.vars.variables.MODELO).toBe("opus");
+  });
+
+  test("comum virada secreta pelo dono não sai", () => {
+    const secret = { ...applied, secrets: ["GITHUB_TOKEN", "MODELO"] };
+    expect(varsOnStep([mark], after, before, secret)?.vars.variables).toHaveProperty("MODELO");
+  });
+
+  test("refazer põe de volta a que falta, sem pisar na que existe", () => {
+    const undone = varsOnStep([mark], after, before, applied)!;
+    const redo = varsOnStep(undone.marks, before, after, {
+      variables: { API_URL: "outro" },
+      secrets: [],
+    });
+    expect(redo?.vars).toEqual({ variables: { API_URL: "outro", MODELO: "sonnet" }, secrets: [] });
+    expect(redo?.marks[0].live).toBe(true);
+  });
+
+  test("⌘Z, o dono cria a variável, ⇧⌘Z e ⌘Z de novo: a do dono fica", () => {
+    const undone = varsOnStep([mark], after, before, applied)!;
+    // O dono cria MODELO (com outro valor) e a secreta com valor.
+    const mine = {
+      variables: { ...undone.vars.variables, MODELO: "opus", GITHUB_TOKEN: "" },
+      secrets: ["GITHUB_TOKEN"],
+    };
+    const redone = varsOnStep(undone.marks, before, after, mine)!;
+    expect(redone.vars).toEqual(mine);
+    const again = varsOnStep(redone.marks, after, before, redone.vars)!;
+    expect(again.vars.variables).toEqual({ API_URL: "meu", MODELO: "opus", GITHUB_TOKEN: "" });
+    expect(again.vars.secrets).toEqual(["GITHUB_TOKEN"]);
   });
 
   test("outro passo da pilha não mexe nas variáveis", () => {
-    expect(varsOnStep(mark, "depois", "outro", after)).toBeNull();
-    expect(varsOnStep(null, "depois", "antes", after)).toBeNull();
+    expect(varsOnStep([mark], after, shot("x", "a1", "a2", "y"), applied)).toBeNull();
+    expect(varsOnStep([], after, before, applied)).toBeNull();
+    // Refazer de um aplicar que vale não conta (o ⌫ de todos os nós desfeito).
+    expect(varsOnStep([mark], before, after, applied)).toBeNull();
+  });
+
+  test("o mesmo molde aplicado duas vezes: cada ⌘Z acha o seu aplicar", () => {
+    // O segundo aplicar achou as variáveis já criadas: não cria nenhuma.
+    const second = applyMark(
+      ["b1", "b2"],
+      { created: [], secretEmpty: [], existing: ["MODELO", "GITHUB_TOKEN"] },
+      { variables: applied.variables },
+    );
+    const twice = shot("x", "a1", "a2", "b1", "b2");
+    const first = varsOnStep([mark, second], twice, after, applied)!;
+    expect(first.vars).toEqual(applied);
+    expect(first.marks.map((m) => m.live)).toEqual([true, false]);
+    const both = varsOnStep(first.marks, after, before, first.vars)!;
+    expect(both.vars.variables).not.toHaveProperty("MODELO");
+    expect(both.marks.map((m) => m.live)).toEqual([false, false]);
+  });
+
+  test("retratos reescritos pelo run ao vivo ainda acham o aplicar", () => {
+    // `plansInHistory`/`keepInHistory` mudam o texto e somam nós a todo retrato.
+    const rewritten = (...ids: string[]) =>
+      JSON.stringify({
+        nodes: [...ids, "plano"].map((id) => ({ id, title: id, kind: { markdown: "- [x] feito" } })),
+        edges: [],
+      });
+    const step = varsOnStep([mark], rewritten("x", "a1", "a2"), rewritten("x"), applied);
+    expect(step?.vars.variables).not.toHaveProperty("MODELO");
   });
 });

@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   filterPalette,
   paletteEntries,
+  paletteOffersTemplates,
   recentDirs,
   type PaletteEntry,
   type PaletteInput,
@@ -176,6 +177,14 @@ describe("moldes na paleta (B4)", () => {
     expect(labelsOf(filterPalette(withTemplates, "noturna", link))).not.toContain(
       "revisão-noturna",
     );
+  });
+
+  test("a dica da paleta só fala de moldes quando o filtro os deixa", () => {
+    const source: NodeKind = { type: "agent", runner: "claude", role: "", prompt: "", dir: "" };
+    const link = { source, integrations: new Map([[integration.id, integration]]) };
+    expect(paletteOffersTemplates(withTemplates, null)).toBe(true);
+    expect(paletteOffersTemplates(withTemplates, link)).toBe(false);
+    expect(paletteOffersTemplates(paletteEntries(input), null)).toBe(false);
   });
 });
 

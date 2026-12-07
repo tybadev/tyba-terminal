@@ -138,13 +138,27 @@ export function seedDraft(nodeId: string, draft: unknown): void {
 
 // Moldes (B4): a biblioteca em memória e, por cenário, a recusa do core.
 const TEMPLATES: Template[] = ORBIT_TEMPLATES.map((t) => structuredClone(t));
-const moldsPreview = { saveError: null as string | null, applyError: null as string | null };
+const moldsPreview = {
+  saveError: null as string | null,
+  applyError: null as string | null,
+  // O grafo que o core tem no banco: um grafo novo só entra no primeiro salvar.
+  saved: true,
+};
 
-/** O cenário dos moldes: biblioteca vazia (V) ou a recusa do core (M4). */
-export function seedMolds(opts: { empty?: boolean; saveError?: string; applyError?: string }): void {
+/**
+ * O cenário dos moldes: biblioteca vazia (V), a recusa do core (M4) ou o
+ * grafo novo, ainda fora do banco (o aplicar precisa salvar antes).
+ */
+export function seedMolds(opts: {
+  empty?: boolean;
+  saveError?: string;
+  applyError?: string;
+  unsaved?: boolean;
+}): void {
   if (opts.empty) TEMPLATES.splice(0, TEMPLATES.length);
   moldsPreview.saveError = opts.saveError ?? null;
   moldsPreview.applyError = opts.applyError ?? null;
+  moldsPreview.saved = !opts.unsaved;
 }
 
 /** O aplicar do core, resumido: ids novos, posição em `at`, variáveis que faltam. */
@@ -152,6 +166,7 @@ function applyMoldPreview(templateId: string, at: { x: number; y: number }) {
   const tpl = TEMPLATES.find((t) => t.id === templateId);
   if (!tpl) return Promise.reject("molde não encontrado");
   if (moldsPreview.applyError) return Promise.reject(moldsPreview.applyError);
+  if (!moldsPreview.saved) return Promise.reject("grafo não encontrado");
   const graph = structuredClone(ORBIT_GRAPH);
   const ids = new Map(tpl.nodes.map((n, i) => [n.id, `${tpl.id}-${i}`]));
   for (const n of tpl.nodes) {
@@ -386,7 +401,10 @@ const handlers: Record<string, Handler> = {
   orbit_runs_list: () => [ORBIT_RUN],
   orbit_node_log: () => [],
   orbit_var_env_problems: () => [],
-  orbit_save_graph: () => null,
+  orbit_save_graph: () => {
+    moldsPreview.saved = true;
+    return null;
+  },
   orbit_list_roles: () => [{ name: "Revisor", instructions: "Revise o que mudou antes de abrir PR." }],
   orbit_list_integrations: () => [],
   orbit_service_logs_retain: () => null,
@@ -428,7 +446,7 @@ const handlers: Record<string, Handler> = {
   orbit_save_template: ({ nodeIds, name }) => {
     const trimmed = String(name).trim();
     if (moldsPreview.saveError) return Promise.reject(moldsPreview.saveError);
-    if (TEMPLATES.some((t) => t.name === trimmed)) {
+    if (TEMPLATES.some((t) => t.name.toLowerCase() === trimmed.toLowerCase())) {
       return Promise.reject(`já existe um molde chamado "${trimmed}"`);
     }
     const ids = new Set(nodeIds as string[]);

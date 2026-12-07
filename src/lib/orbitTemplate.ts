@@ -195,55 +195,98 @@ export function dirOutsideNode(message: string): string | null {
 // ------------------------------------------------------------ ⌘Z do aplicar
 
 /**
- * O passo do aplicar na pilha do ⌘Z: o retrato do canvas antes e depois e as
- * variáveis que ele criou (com o valor de então). O retrato é só de nós e
- * ligações (`graphShot`); as variáveis vão junto por esta marca.
+ * Um aplicar na pilha do ⌘Z. O retrato da pilha é só de nós e ligações
+ * (`graphShot`); as variáveis vão junto por esta marca. O passo se reconhece
+ * pelos nós que o aplicar criou, não pelo texto do retrato: o run ao vivo
+ * reescreve os retratos da pilha (`plansInHistory`, `keepInHistory`).
  */
 export interface ApplyMark {
-  before: string;
-  after: string;
+  /** Os nós que o aplicar criou. */
+  nodeIds: string[];
+  /** As variáveis comuns que ele criou, com o valor que deixou. */
   variables: Record<string, string>;
+  /**
+   * As secretas que ele criou. Nunca saem no ⌘Z: a tela não sabe se o dono
+   * já guardou valor no Keychain, e tirar a variável apagaria esse valor.
+   */
   secrets: string[];
+  /** Os nós estão no canvas (o aplicar vale) ou saíram num ⌘Z. */
+  live: boolean;
 }
 
 export function applyMark(
-  before: string,
-  after: string,
+  nodeIds: readonly string[],
   applied: AppliedVariables,
   graph: Pick<Graph, "variables">,
 ): ApplyMark {
-  const names = [...applied.created, ...applied.secretEmpty];
   return {
-    before,
-    after,
-    variables: Object.fromEntries(names.map((n) => [n, graph.variables[n] ?? ""])),
+    nodeIds: [...nodeIds],
+    variables: Object.fromEntries(applied.created.map((n) => [n, graph.variables[n] ?? ""])),
     secrets: [...applied.secretEmpty],
+    live: true,
   };
 }
 
 type Vars = { variables: Record<string, string>; secrets: string[] };
 
+export interface VarsStep {
+  vars: Vars;
+  marks: ApplyMark[];
+  /** Secretas do aplicar desfeito que ficaram nas variáveis (o aviso diz). */
+  keptSecrets: string[];
+}
+
+function shotNodeIds(shot: string): Set<string> {
+  const { nodes } = JSON.parse(shot) as { nodes: { id: string }[] };
+  return new Set(nodes.map((n) => n.id));
+}
+
 /**
- * As variáveis depois de um passo do ⌘Z/⇧⌘Z de `from` para `to`: desfazer o
- * aplicar tira as que ele criou; refazer as põe de volta (sem pisar em uma
- * que o dono criou no meio). `null` = o passo não é o do aplicar.
+ * As variáveis depois de um passo do ⌘Z/⇧⌘Z de `from` para `to`. Desfazer um
+ * aplicar (os nós dele saem todos) tira só a variável comum que está como o
+ * molde a deixou; editada, virada secreta ou secreta do molde, fica. Refazer
+ * (os nós voltam) põe de volta a comum que falta, sem pisar em nenhuma que
+ * existe. `null` = o passo não é de nenhum aplicar.
  */
-export function varsOnStep(mark: ApplyMark | null, from: string, to: string, vars: Vars): Vars | null {
-  if (!mark) return null;
-  const names = Object.keys(mark.variables);
-  if (from === mark.after && to === mark.before) {
-    const gone = new Set(names);
-    return {
-      variables: Object.fromEntries(Object.entries(vars.variables).filter(([k]) => !gone.has(k))),
-      secrets: vars.secrets.filter((s) => !gone.has(s)),
-    };
-  }
-  if (from === mark.before && to === mark.after) {
-    const add = names.filter((n) => !(n in vars.variables));
-    return {
-      variables: { ...vars.variables, ...Object.fromEntries(add.map((n) => [n, mark.variables[n]])) },
-      secrets: [...vars.secrets, ...add.filter((n) => mark.secrets.includes(n))],
-    };
-  }
-  return null;
+export function varsOnStep(
+  marks: readonly ApplyMark[],
+  from: string,
+  to: string,
+  vars: Vars,
+): VarsStep | null {
+  if (marks.length === 0) return null;
+  const fromIds = shotNodeIds(from);
+  const toIds = shotNodeIds(to);
+  let next = vars;
+  let changed = false;
+  const keptSecrets: string[] = [];
+  const out = marks.map((m) => {
+    if (m.nodeIds.length === 0) return m;
+    const allFrom = m.nodeIds.every((id) => fromIds.has(id));
+    const noneFrom = m.nodeIds.every((id) => !fromIds.has(id));
+    const allTo = m.nodeIds.every((id) => toIds.has(id));
+    const noneTo = m.nodeIds.every((id) => !toIds.has(id));
+    if (m.live && allFrom && noneTo) {
+      const untouched = (name: string, value: string) =>
+        name in m.variables && !next.secrets.includes(name) && m.variables[name] === value;
+      next = {
+        variables: Object.fromEntries(Object.entries(next.variables).filter(([k, v]) => !untouched(k, v))),
+        secrets: next.secrets,
+      };
+      keptSecrets.push(...m.secrets.filter((s) => s in next.variables));
+      changed = true;
+      return { ...m, live: false };
+    }
+    if (!m.live && noneFrom && allTo) {
+      const add = Object.keys(m.variables).filter((n) => !(n in next.variables));
+      next = {
+        variables: { ...next.variables, ...Object.fromEntries(add.map((n) => [n, m.variables[n]])) },
+        secrets: next.secrets,
+      };
+      changed = true;
+      return { ...m, live: true };
+    }
+    return m;
+  });
+  return changed ? { vars: next, marks: out, keptSecrets } : null;
 }

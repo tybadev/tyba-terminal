@@ -228,6 +228,11 @@ export interface PaletteLink {
  * tipos que aceitam continuam embaixo mesmo sem bater com a busca (quadro:
  * "nav" mostra Navegador e, abaixo, Claude, Codex e Processo).
  */
+/** A paleta oferece molde? Aberta de uma ligação, não (ver `filterPalette`). */
+export function paletteOffersTemplates(entries: readonly PaletteItem[], link: PaletteLink | null): boolean {
+  return !link && entries.some((e) => e.group === "template");
+}
+
 export function filterPalette(
   entries: readonly PaletteItem[],
   query: string,

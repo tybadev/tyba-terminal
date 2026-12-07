@@ -2347,6 +2347,10 @@ const resources = {
       orbitMoldAppliedExisting_other: "{{names}} já existiam neste grafo e ficaram como estavam.",
       orbitMoldAppliedVars: "Variáveis",
       orbitMoldUndo: "{{mod}}Z desfazer",
+      orbitMoldUndoKept_one:
+        "{{names}} ficou em Variáveis: secreta do molde não sai no desfazer, para não perder o valor guardado.",
+      orbitMoldUndoKept_other:
+        "{{names}} ficaram em Variáveis: secreta do molde não sai no desfazer, para não perder o valor guardado.",
       orbitCtxSelected_one: "{{count}} nó selecionado",
       orbitCtxSelected_other: "{{count}} nós selecionados",
       orbitCtxSaveMold: "Salvar como molde…",
@@ -5579,6 +5583,10 @@ const resources = {
       orbitMoldAppliedExisting_other: "{{names}} already existed in this graph and were left as is.",
       orbitMoldAppliedVars: "Variables",
       orbitMoldUndo: "{{mod}}Z undo",
+      orbitMoldUndoKept_one:
+        "{{names}} stayed in Variables: a template secret is not removed on undo, so its stored value is not lost.",
+      orbitMoldUndoKept_other:
+        "{{names}} stayed in Variables: template secrets are not removed on undo, so their stored values are not lost.",
       orbitCtxSelected_one: "{{count}} node selected",
       orbitCtxSelected_other: "{{count}} nodes selected",
       orbitCtxSaveMold: "Save as template…",

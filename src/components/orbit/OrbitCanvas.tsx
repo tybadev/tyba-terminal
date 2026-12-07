@@ -1225,8 +1225,12 @@ export function OrbitCanvas({
     e.preventDefault();
     setCtx({ x: e.clientX - rect.left, y: e.clientY - rect.top, count });
   };
+  // O mesmo que o ⌫: nós e ligações selecionados.
   const removeSelected = () =>
-    void deleteElements({ nodes: selectedIds().map((id) => ({ id })) }).catch(() => {});
+    void deleteElements({
+      nodes: selectedIds().map((id) => ({ id })),
+      edges: edges.filter((e) => e.selected).map((e) => ({ id: e.id })),
+    }).catch(() => {});
 
   // ---------------------------------------------------------- minimapa
 

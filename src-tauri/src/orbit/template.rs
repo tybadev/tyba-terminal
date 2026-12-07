@@ -158,10 +158,12 @@ pub fn check_name_free(
     name: &str,
     except: Option<&str>,
 ) -> Result<(), TemplateError> {
+    // Maiúscula e minúscula não contam: "Revisão" e "revisão" são o mesmo nome.
     let name = name.trim();
+    let key = name.to_lowercase();
     if templates
         .iter()
-        .any(|t| t.name == name && Some(t.id.as_str()) != except)
+        .any(|t| t.name.trim().to_lowercase() == key && Some(t.id.as_str()) != except)
     {
         return Err(TemplateError::NameTaken(name.to_string()));
     }
@@ -956,6 +958,12 @@ mod tests {
             Err(TemplateError::NameTaken("revisão".into()))
         );
         assert_eq!(check_name_free(&list, "revisão", Some("t-1")), Ok(()));
+        // Maiúscula e minúscula não contam, nem no acento.
+        assert_eq!(
+            check_name_free(&list, "REVISÃO", None),
+            Err(TemplateError::NameTaken("REVISÃO".into()))
+        );
+        assert_eq!(check_name_free(&list, "Revisão", Some("t-1")), Ok(()));
         assert_eq!(check_name_free(&list, "outro", None), Ok(()));
         assert_eq!(
             TemplateError::NameTaken("revisão".into()).to_string(),

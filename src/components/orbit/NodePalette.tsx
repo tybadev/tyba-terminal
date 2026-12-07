@@ -17,6 +17,7 @@ import { ClaudeIcon } from "@/components/icons/ClaudeIcon";
 import { OpenAIIcon } from "@/components/icons/OpenAIIcon";
 import {
   filterPalette,
+  paletteOffersTemplates,
   type PaletteIcon,
   type PaletteItem,
   type PaletteLink,
@@ -70,8 +71,9 @@ export function NodePalette({
   const input = useRef<HTMLInputElement>(null);
   const list = useMemo(() => filterPalette(entries, query, link), [entries, query, link]);
   const current = Math.min(active, Math.max(0, list.length - 1));
-  // B4: com molde guardado, a linha da paleta vazia o anuncia.
-  const hasTemplates = entries.some((e) => e.group === "template");
+  // B4: com molde guardado, a linha da paleta vazia o anuncia; aberta de uma
+  // ligação, o filtro tira os moldes e a linha também.
+  const hasTemplates = paletteOffersTemplates(entries, link);
 
   useEffect(() => input.current?.focus(), []);
   useEffect(() => setActive(0), [query]);
