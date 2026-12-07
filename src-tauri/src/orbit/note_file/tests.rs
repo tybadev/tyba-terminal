@@ -1211,3 +1211,26 @@ fn file_renamed_outside_keeps_its_name() {
     f.owner_save(g, &[]);
     assert!(f.notes().join("roteiro.md").exists());
 }
+
+/// "Mostrar no Finder": só o `.md` de verdade dentro da pasta do grafo.
+#[cfg(unix)]
+#[test]
+fn reveal_path_only_inside_the_graph_dir() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    let dir = f.root.to_string_lossy().into_owned();
+    assert_eq!(
+        f.files.reveal_path("g", &dir, "n").unwrap(),
+        f.notes().join("plano.md")
+    );
+    assert!(f.files.reveal_path("g", &dir, "outro").is_err());
+    // Link para fora da pasta do grafo: recusado.
+    let outside = f.root.parent().unwrap().join("alvo.md");
+    std::fs::write(&outside, "de fora").unwrap();
+    std::fs::remove_file(f.notes().join("plano.md")).unwrap();
+    std::os::unix::fs::symlink(&outside, f.notes().join("plano.md")).unwrap();
+    assert!(f.files.reveal_path("g", &dir, "n").is_err());
+    // Sem arquivo: erro.
+    std::fs::remove_file(f.notes().join("plano.md")).unwrap();
+    assert!(f.files.reveal_path("g", &dir, "n").is_err());
+}

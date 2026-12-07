@@ -98,7 +98,6 @@ import {
   runStop,
   runStopNode,
   runsList,
-  saveGraph,
   selectedRun,
   stoppableRuns,
   terminalClose,
@@ -136,6 +135,7 @@ import { TerminalFolderPrompt } from "./TerminalFolderPrompt";
 import { CanvasProvider, STATUS_TONE, type OrbitFlowNode } from "./nodes/NodeFrame";
 import { DRAWER, GLASS_PILL } from "./drawer";
 import { useStripLevel } from "./useStripLevel";
+import { NoteFilesContext, useNoteFileState } from "./useNoteFiles";
 import { SubagentMark, subagentTone, useSubagentTime } from "./nodes/SubagentNode";
 import { useNodeSubagents } from "./useNodeSubagents";
 import { SubagentTranscript } from "@/components/SubagentViewer";
@@ -334,6 +334,16 @@ function OrbitInner({
   const [overflow, setOverflow] = useState(false);
   const showMinimap = minimapPref ?? overflow;
   const lastSaved = useRef<string | null>(null);
+  // B5: o arquivo de cada nota (estado do core, base de cada salvar, ações do nó).
+  const noteFiles = useNoteFileState({
+    graphId: meta?.id ?? null,
+    graphDir: meta?.dir ?? "",
+    nodesRef,
+    setNodes,
+    setGraphDir: (dir) => setMeta((m) => (m ? { ...m, dir } : m)),
+    flush: () => flushRef.current(),
+    onError: setError,
+  });
   // Quando a tela leu o grafo do core, e o plano de cada nota já posto nela
   // (ver `freshPlans`).
   const loadedAt = useRef(0);
@@ -465,7 +475,7 @@ function OrbitInner({
     const timer = setTimeout(() => {
       const graph = JSON.parse(snapshot) as Graph;
       if (graph.id === deletedId.current) return;
-      saveGraph(graph)
+      noteFiles.save(graph)
         .then(() => {
           lastSaved.current = snapshot;
           // Só apaga o erro que ele mesmo pôs: a recusa de outra ação (o core
@@ -665,7 +675,7 @@ function OrbitInner({
   const flush = async (always = false) => {
     if (!snapshot) return;
     if (always || snapshot !== lastSaved.current) {
-      await saveGraph(JSON.parse(snapshot) as Graph);
+      await noteFiles.save(JSON.parse(snapshot) as Graph);
       lastSaved.current = snapshot;
     }
   };
@@ -734,7 +744,7 @@ function OrbitInner({
     setNodes(next);
     try {
       const graph = fromFlow(meta, next, edgesRef.current);
-      await saveGraph(graph);
+      await noteFiles.save(graph);
       lastSaved.current = JSON.stringify(graph);
       dispatchRun({ type: "update", run: await terminalOpen(meta.id, node.id) });
       setError(null);
@@ -745,7 +755,7 @@ function OrbitInner({
       setNodes(rest);
       setError(t("orbitTerminalError", { error: String(e) }));
       const graph = fromFlow(meta, rest, edgesRef.current);
-      await saveGraph(graph)
+      await noteFiles.save(graph)
         .then(() => {
           lastSaved.current = JSON.stringify(graph);
         })
@@ -1334,26 +1344,28 @@ function OrbitInner({
           >
             {/* Só monta com o grafo carregado: o `fitView` inicial enquadra os nós dele. */}
             {meta ? (
-              <OrbitCanvas
-                key={meta.id}
-                nodes={nodes}
-                edges={edges}
-                setNodes={setNodes}
-                setEdges={setEdges}
-                integrations={integrations}
-                minimap={minimapPref}
-                onOverflow={setOverflow}
-                createdView={createdView}
-                setCreatedView={setCreatedView}
-                onUndo={undo}
-                onRedo={redo}
-                onRemoved={onRemoved}
-                error={error}
-                newDir={newDir}
-                foreground={!covered && !showInts && importing === null && !askTerminal}
-                onCardApprovals={cardApprovals}
-                onAddTerminal={addTerminal}
-              />
+              <NoteFilesContext.Provider value={noteFiles.files}>
+                <OrbitCanvas
+                  key={meta.id}
+                  nodes={nodes}
+                  edges={edges}
+                  setNodes={setNodes}
+                  setEdges={setEdges}
+                  integrations={integrations}
+                  minimap={minimapPref}
+                  onOverflow={setOverflow}
+                  createdView={createdView}
+                  setCreatedView={setCreatedView}
+                  onUndo={undo}
+                  onRedo={redo}
+                  onRemoved={onRemoved}
+                  error={error}
+                  newDir={newDir}
+                  foreground={!covered && !showInts && importing === null && !askTerminal}
+                  onCardApprovals={cardApprovals}
+                  onAddTerminal={addTerminal}
+                />
+              </NoteFilesContext.Provider>
             ) : (
               <div className="flex flex-1 items-center justify-center text-[12.5px] text-tyba-text-faint">
                 {error}

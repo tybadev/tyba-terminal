@@ -365,6 +365,10 @@ export const rewriteNote = (graphId: string, nodeId: string) =>
 export const removeNote = (graphId: string, nodeId: string) =>
   invoke<Graph>("orbit_note_remove", { graphId, nodeId });
 
+/** "Mostrar no Finder" do `.md` da nota (o core recusa fora da pasta do grafo). */
+export const revealNote = (graphId: string, nodeId: string) =>
+  invoke<void>("orbit_note_reveal", { graphId, nodeId });
+
 export const deleteGraph = (id: string) =>
   invoke<void>("orbit_delete_graph", { id });
 

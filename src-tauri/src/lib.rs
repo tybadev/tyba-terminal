@@ -11416,6 +11416,25 @@ async fn orbit_note_rewrite(
     .await?
 }
 
+/// "Mostrar no Finder" (no Linux e no Windows, "Mostrar na pasta") do `.md`
+/// da nota: o core acha o arquivo pelo nó e recusa o que sair da pasta do
+/// grafo.
+#[tauri::command]
+fn orbit_note_reveal(
+    state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    graph_id: String,
+    node_id: String,
+) -> Result<(), String> {
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    let path = notes.reveal_path(&graph_id, &stored.value.dir, &node_id)?;
+    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string())
+}
+
 /// "Remover nó" da nota sem arquivo: devolve o grafo gravado.
 #[tauri::command]
 fn orbit_note_remove(
@@ -14351,6 +14370,7 @@ pub fn run() {
             orbit_note_states,
             orbit_note_resolve,
             orbit_note_rewrite,
+            orbit_note_reveal,
             orbit_note_remove,
             orbit_run_start,
             orbit_run_node,

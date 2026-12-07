@@ -1424,6 +1424,26 @@ impl NoteFiles {
         exists(&path).then_some(path)
     }
 
+    /// O `.md` da nota para "Mostrar no Finder": só o arquivo de verdade
+    /// dentro da pasta do grafo (link que sai dela é recusado, como na
+    /// leitura). Sem arquivo agora, erro.
+    pub fn reveal_path(
+        &self,
+        graph_id: &str,
+        graph_dir: &str,
+        node: &str,
+    ) -> Result<PathBuf, String> {
+        let path = self
+            .path(graph_id, graph_dir, node)
+            .ok_or("a nota não tem arquivo no disco")?;
+        let real = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
+        let base = std::fs::canonicalize(graph_dir).map_err(|e| e.to_string())?;
+        if !real.starts_with(&base) || !real.is_file() {
+            return Err("o arquivo da nota está fora da pasta do grafo".into());
+        }
+        Ok(real)
+    }
+
     /// A nota perdeu o arquivo (apagado ou movido fora): agente não lê nem
     /// escreve nela até "Gravar de novo".
     pub fn is_missing(&self, graph_id: &str, node: &str) -> bool {
