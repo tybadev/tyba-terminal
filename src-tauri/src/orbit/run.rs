@@ -109,12 +109,12 @@ pub struct Run {
     /// único gravado antes da lista.
     #[serde(default, alias = "terminal", deserialize_with = "one_or_many")]
     pub terminals: Vec<String>,
-    /// Sessão ao vivo do Terminal: as variáveis do grafo (só nomes) cujo
-    /// valor mudou depois que o shell abriu — ele segue com o de antes até
-    /// o dono parar e abrir de novo (quadro GavetasOrbit O2). Sai da lista
-    /// quando o valor volta ao de quando abriu. Vazio fora do Terminal.
-    #[serde(default)]
-    pub stale_vars: Vec<String>,
+    /// A lista única de variáveis mudadas de antes do A4c (a união dos
+    /// Terminais), só lida do run gravado: o boot a soma à de cada Terminal
+    /// ([`NodeRun::stale_vars`]) para a secreta mudada não passar por igual.
+    /// Nunca é gravada de novo.
+    #[serde(default, rename = "staleVars", skip_serializing)]
+    pub legacy_stale_vars: Vec<String>,
     /// A fila de atenção (quadro OrbitEsperando): os nós que esperam o dono
     /// agora ([`NodeRun::waiting_you`]), o mais antigo primeiro. Refeita a
     /// cada retrato ([`Sched::snapshot`]).
@@ -305,6 +305,13 @@ pub struct NodeRun {
     /// [`Scheduler`] só vive na memória.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub released: bool,
+    /// Terminal aberto na sessão ao vivo: as variáveis do grafo (só nomes)
+    /// cujo valor mudou depois que o shell DELE abriu — ele segue com o de
+    /// antes até o dono fechar e abrir de novo (quadros GavetasOrbit O2 e
+    /// TerminaisAoVivo V3). Sai da lista quando o valor volta ao de quando
+    /// abriu; zera ao reabrir. Vazio fora do Terminal aberto.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_vars: Vec<String>,
 }
 
 /// O agente esperando o dono: o motivo, desde quando (ms) e o resumo do
@@ -504,6 +511,7 @@ impl NodeRun {
             waiting_you: None,
             resume: None,
             released: false,
+            stale_vars: Vec::new(),
         }
     }
 
@@ -641,7 +649,7 @@ impl Scheduler {
             plans: Vec::new(),
             number: 0,
             terminals: Vec::new(),
-            stale_vars: Vec::new(),
+            legacy_stale_vars: Vec::new(),
             waiting_you: Vec::new(),
             resumed: false,
         };
@@ -2482,8 +2490,9 @@ enum Rebound {
     /// o processo publica a url com ele rodando.
     Process { config: ExitConfig, watch: bool },
     /// O shell de um nó Terminal da sessão ao vivo; `hosted`, com o agente
-    /// digitado nele; `stale_at_quit`, as variáveis mudadas da sessão no ⌘Q
-    /// (o religar de um Terminal não as refaz antes do outro).
+    /// digitado nele; `stale_at_quit`, as variáveis mudadas dele no ⌘Q
+    /// ([`NodeRun::stale_vars`]; o religar de um Terminal não as refaz antes
+    /// do outro).
     Shell {
         title: String,
         cwd: PathBuf,
@@ -8069,7 +8078,14 @@ impl<H: RunHost> Runs<H> {
                     cwd: PathBuf::from(active_graph.node_dir(node)),
                     hosted: n.hosted_agent.is_some(),
                     out_dir,
-                    stale_at_quit: sched.run.stale_vars.clone(),
+                    // A lista dele; a do run gravado antes do A4c (a
+                    // união) soma, para a secreta mudada seguir mudada.
+                    stale_at_quit: n
+                        .stale_vars
+                        .iter()
+                        .chain(&sched.run.legacy_stale_vars)
+                        .cloned()
+                        .collect(),
                 }),
                 _ => None,
             };
@@ -8245,14 +8261,29 @@ impl<H: RunHost> Runs<H> {
             } => {
                 // O "↻ variáveis" volta com a impressão de quando o shell
                 // abriu, refeita do `launch.json` ([`restored_opened_env`]).
-                if let Some(env) = read_launch_record(out_dir, cwd).terminal_env {
-                    if let Some(a) = self.active.lock().get_mut(run_id) {
-                        if let Some(def) = a.graph.nodes.iter().find(|n| n.id == node) {
-                            let vars = start_variables(a, def, is_created(a, node));
-                            let now = super::env::env_prints(&vars);
-                            let opened = restored_opened_env(&env, &now, stale_at_quit);
-                            a.opened_env.insert(node.to_string(), opened);
-                            refresh_stale_vars(a);
+                // Sem ela, nada a comparar: o aviso fica o do ⌘Q, até o
+                // shell reabrir — o shell segue com o valor de antes.
+                let record = read_launch_record(out_dir, cwd).terminal_env;
+                if let Some(a) = self.active.lock().get_mut(run_id) {
+                    match record {
+                        Some(env) => {
+                            if let Some(def) = a.graph.nodes.iter().find(|n| n.id == node) {
+                                let vars = start_variables(a, def, is_created(a, node));
+                                let now = super::env::env_prints(&vars);
+                                let opened = restored_opened_env(&env, &now, stale_at_quit);
+                                a.opened_env.insert(node.to_string(), opened);
+                                refresh_stale_vars(a);
+                            }
+                        }
+                        None => {
+                            if let Some(n) = a.sched.run.nodes.get_mut(node) {
+                                n.stale_vars = stale_at_quit
+                                    .iter()
+                                    .cloned()
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect();
+                            }
                         }
                     }
                 }
@@ -8913,12 +8944,14 @@ fn start_variables(a: &Active, node: &Node, created: bool) -> Vec<(String, Strin
         .collect()
 }
 
-/// Refaz a lista de variáveis mudadas dos Terminais abertos
-/// ([`Run::stale_vars`], a união deles) comparando a impressão de agora com
-/// a de quando cada shell abriu. Devolve `true` se a lista mudou.
+/// Refaz a lista de variáveis mudadas de cada Terminal aberto
+/// ([`NodeRun::stale_vars`]) comparando a impressão de agora com a de
+/// quando o shell DELE abriu: mudar uma variável depois de abrir um e antes
+/// de abrir outro acende só o primeiro (quadro TerminaisAoVivo V3). O
+/// Terminal que saiu da sessão perde a lista; o aberto sem impressão (boot
+/// sem `launch.json`) fica com a que tinha. Devolve `true` se algo mudou.
 fn refresh_stale_vars(a: &mut Active) -> bool {
-    let mut stale = BTreeSet::new();
-    let mut any = false;
+    let mut lists: HashMap<String, Vec<String>> = HashMap::new();
     for id in &a.sched.run.terminals {
         let (Some(opened), Some(node)) = (
             a.opened_env.get(id),
@@ -8926,19 +8959,22 @@ fn refresh_stale_vars(a: &mut Active) -> bool {
         ) else {
             continue;
         };
-        any = true;
         let now = super::env::env_prints(&start_variables(a, node, is_created(a, id)));
-        stale.extend(super::env::changed_names(opened, &now));
+        lists.insert(id.clone(), super::env::changed_names(opened, &now));
     }
-    if !any {
-        return false;
+    let mut changed = false;
+    for (id, n) in a.sched.run.nodes.iter_mut() {
+        let want = match lists.remove(id) {
+            Some(list) => list,
+            None if a.sched.run.terminals.contains(id) => continue,
+            None => Vec::new(),
+        };
+        if n.stale_vars != want {
+            n.stale_vars = want;
+            changed = true;
+        }
     }
-    let stale: Vec<String> = stale.into_iter().collect();
-    if stale == a.sched.run.stale_vars {
-        return false;
-    }
-    a.sched.run.stale_vars = stale;
-    true
+    changed
 }
 
 /// O env com que o shell do Terminal abriu, para o `launch.json`: a
@@ -10634,8 +10670,11 @@ mod tests {
         runs.stop(&run.id).unwrap();
     }
 
-    fn stale_vars_of(runs: &Runs<Arc<PtyHost>>, run_id: &str) -> Vec<String> {
-        runs.active.lock()[run_id].sched.run.stale_vars.clone()
+    /// O "↻ variáveis" do Terminal `node` no run `run_id`.
+    fn stale_vars_of(runs: &Runs<Arc<PtyHost>>, run_id: &str, node: &str) -> Vec<String> {
+        runs.active.lock()[run_id].sched.run.nodes[node]
+            .stale_vars
+            .clone()
     }
 
     /// Quadro GavetasOrbit O2: o Terminal aberto fica com as variáveis de
@@ -10652,7 +10691,7 @@ mod tests {
             .insert("API_URL".into(), "http://localhost:3000".into());
         g.variables.insert("porta-api".into(), "8080".into());
         let run = runs.open_terminal_now(g.clone(), "t").unwrap();
-        assert!(stale_vars_of(&runs, &run.id).is_empty());
+        assert!(stale_vars_of(&runs, &run.id, "t").is_empty());
 
         let mut edited = g.clone();
         edited
@@ -10660,15 +10699,21 @@ mod tests {
             .insert("API_URL".into(), "http://localhost:4000".into());
         edited.variables.insert("porta-api".into(), "9090".into());
         runs.graph_saved(&edited);
-        assert_eq!(stale_vars_of(&runs, &run.id), vec!["API_URL".to_string()]);
         assert_eq!(
-            runs.get(&run.id).unwrap().stale_vars,
+            stale_vars_of(&runs, &run.id, "t"),
+            vec!["API_URL".to_string()]
+        );
+        assert_eq!(
+            runs.get(&run.id).unwrap().nodes["t"].stale_vars,
             vec!["API_URL".to_string()],
             "o retrato publicado leva a lista"
         );
 
         runs.graph_saved(&g);
-        assert!(stale_vars_of(&runs, &run.id).is_empty(), "o valor voltou");
+        assert!(
+            stale_vars_of(&runs, &run.id, "t").is_empty(),
+            "o valor voltou"
+        );
         runs.stop(&run.id).unwrap();
     }
 
@@ -10684,10 +10729,13 @@ mod tests {
         let run = runs.open_terminal_now(g.clone(), "t").unwrap();
         g.variables.insert("MODELO".into(), "opus".into());
         runs.graph_saved(&g);
-        assert_eq!(stale_vars_of(&runs, &run.id), vec!["MODELO".to_string()]);
+        assert_eq!(
+            stale_vars_of(&runs, &run.id, "t"),
+            vec!["MODELO".to_string()]
+        );
         runs.stop(&run.id).unwrap();
         let again = runs.open_terminal_now(g, "t").unwrap();
-        assert!(stale_vars_of(&runs, &again.id).is_empty());
+        assert!(stale_vars_of(&runs, &again.id, "t").is_empty());
         runs.stop(&again.id).unwrap();
     }
 
@@ -10710,16 +10758,95 @@ mod tests {
         let mut saved = g.clone();
         crate::orbit::secret::strip(&mut saved);
         runs.graph_saved(&saved);
-        assert!(stale_vars_of(&runs, &run.id).is_empty());
+        assert!(stale_vars_of(&runs, &run.id, "t").is_empty());
 
         runs.secret_changed(&g.id, "TOKEN", other);
-        assert_eq!(stale_vars_of(&runs, &run.id), vec!["TOKEN".to_string()]);
+        assert_eq!(
+            stale_vars_of(&runs, &run.id, "t"),
+            vec!["TOKEN".to_string()]
+        );
         let shown = serde_json::to_string(&runs.get(&run.id).unwrap()).unwrap();
         assert!(!shown.contains(fake) && !shown.contains(other), "{shown}");
 
         runs.secret_changed(&g.id, "TOKEN", fake);
-        assert!(stale_vars_of(&runs, &run.id).is_empty());
+        assert!(stale_vars_of(&runs, &run.id, "t").is_empty());
         runs.stop(&run.id).unwrap();
+    }
+
+    /// Quadro TerminaisAoVivo V3: a variável mudada depois de abrir um
+    /// Terminal e antes de abrir o outro acende o "↻ variáveis" só no
+    /// primeiro. Reabrir o primeiro apaga o dele e não mexe no outro; fechar
+    /// um tira a lista dele.
+    #[test]
+    fn changed_variables_are_listed_per_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("api");
+        std::fs::create_dir(&work).unwrap();
+        let (runs, _host, _app) = pty_runs(dir.path().join("runs"));
+        let mut g = graph(vec![terminal("t", &work), terminal("t2", &work)], vec![]);
+        g.variables
+            .insert("API_URL".into(), "http://localhost:3000".into());
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        g.variables
+            .insert("API_URL".into(), "http://localhost:4000".into());
+        runs.graph_saved(&g);
+        let joined = runs.open_terminal_now(g.clone(), "t2").unwrap();
+        assert_eq!(joined.id, run.id);
+        assert_eq!(stale_vars_of(&runs, &run.id, "t"), ["API_URL"]);
+        assert!(stale_vars_of(&runs, &run.id, "t2").is_empty());
+        let shown = runs.get(&run.id).unwrap();
+        assert_eq!(shown.nodes["t"].stale_vars, ["API_URL"]);
+        assert!(shown.nodes["t2"].stale_vars.is_empty());
+
+        // Mudar de novo depois dos dois: acende os dois.
+        let mut later = g.clone();
+        later
+            .variables
+            .insert("API_URL".into(), "http://localhost:5000".into());
+        runs.graph_saved(&later);
+        assert_eq!(stale_vars_of(&runs, &run.id, "t"), ["API_URL"]);
+        assert_eq!(stale_vars_of(&runs, &run.id, "t2"), ["API_URL"]);
+        // Voltar ao valor de quando o t2 abriu: só o t2 apaga.
+        runs.graph_saved(&g);
+        assert_eq!(stale_vars_of(&runs, &run.id, "t"), ["API_URL"]);
+        assert!(stale_vars_of(&runs, &run.id, "t2").is_empty());
+
+        // Reabrir o t: abre com o valor de agora e não mexe no t2.
+        runs.close_terminal(&g.id, "t").unwrap();
+        assert!(stale_vars_of(&runs, &run.id, "t").is_empty(), "fechado");
+        runs.graph_saved(&later);
+        assert!(stale_vars_of(&runs, &run.id, "t").is_empty(), "fechado");
+        assert_eq!(stale_vars_of(&runs, &run.id, "t2"), ["API_URL"]);
+        let again = runs.open_terminal_now(later.clone(), "t").unwrap();
+        assert_eq!(again.id, run.id);
+        assert!(stale_vars_of(&runs, &run.id, "t").is_empty());
+        assert_eq!(stale_vars_of(&runs, &run.id, "t2"), ["API_URL"]);
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// O run gravado antes do A4c trazia uma lista só (`staleVars` no run):
+    /// ela ainda se lê, para o boot, e nunca volta a ser gravada; a de cada
+    /// Terminal vai no nó.
+    #[test]
+    fn the_run_wide_stale_list_is_read_but_never_written() {
+        let json = serde_json::json!({
+            "id": "r-1", "graphId": "g-1", "startedAt": 1, "finishedAt": null,
+            "status": "running", "terminals": ["t"], "staleVars": ["TOKEN"],
+            "nodes": {"t": {"status": "running", "sessionId": null, "startedAt": 1,
+                "finishedAt": null, "exitCode": null}},
+        });
+        let mut run: Run = serde_json::from_value(json).unwrap();
+        assert_eq!(run.legacy_stale_vars, ["TOKEN"]);
+        assert!(run.nodes["t"].stale_vars.is_empty());
+        let out = serde_json::to_value(&run).unwrap();
+        assert!(out.get("staleVars").is_none(), "{out}");
+        assert!(out["nodes"]["t"].get("staleVars").is_none(), "{out}");
+        run.nodes.get_mut("t").unwrap().stale_vars = vec!["API_URL".into()];
+        let out = serde_json::to_value(&run).unwrap();
+        assert_eq!(
+            out["nodes"]["t"]["staleVars"],
+            serde_json::json!(["API_URL"])
+        );
     }
 
     /// Sem `| tee`: o comando vê um terminal (cor, sem buffer de pipe) e o
@@ -18345,7 +18472,7 @@ mod tests {
             if secret_changed_before_quit {
                 want.push("TOKEN".into());
             }
-            assert_eq!(stale_vars_of(&runs, &run.id), want);
+            assert_eq!(stale_vars_of(&runs, &run.id, "t"), want);
 
             // Voltou ao valor de quando o shell abriu: o aviso some.
             let mut back = with_secret.clone();
@@ -18356,14 +18483,121 @@ mod tests {
             runs.secret_changed(&g.id, "TOKEN", fake);
             if secret_changed_before_quit {
                 // O valor de antes do ⌘Q não está em lugar nenhum: segue.
-                assert_eq!(stale_vars_of(&runs, &run.id), vec!["TOKEN".to_string()]);
+                assert_eq!(
+                    stale_vars_of(&runs, &run.id, "t"),
+                    vec!["TOKEN".to_string()]
+                );
             } else {
-                assert!(stale_vars_of(&runs, &run.id).is_empty());
+                assert!(stale_vars_of(&runs, &run.id, "t").is_empty());
                 runs.secret_changed(&g.id, "TOKEN", other);
-                assert_eq!(stale_vars_of(&runs, &run.id), vec!["TOKEN".to_string()]);
+                assert_eq!(
+                    stale_vars_of(&runs, &run.id, "t"),
+                    vec!["TOKEN".to_string()]
+                );
             }
             runs.stop(&run.id).unwrap();
         }
+    }
+
+    /// A4c: a secreta trocada entre abrir um Terminal e abrir o outro fica
+    /// "mudada" no boot só no primeiro — o que o segundo abriu com o valor
+    /// de agora segue comparando com ele, sem herdar a dúvida do vizinho.
+    #[cfg(unix)]
+    #[test]
+    fn the_rebound_terminals_keep_their_own_changed_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let work = dir.path().join("projeto");
+        std::fs::create_dir_all(&work).unwrap();
+        // Fixtures sintéticas.
+        let fake = "fixture-open-secret-Hp27";
+        let other = "fixture-new-secret-Qw55";
+        let mut g = graph(vec![terminal("t", &work), terminal("t2", &work)], vec![]);
+        g.variables.insert("TOKEN".into(), fake.into());
+        g.secrets.insert("TOKEN".into());
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let root = dir.path().join("runs");
+        let (runs, host, _app) = pty_runs_on(root.clone(), Arc::clone(&store));
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.secret_changed(&g.id, "TOKEN", other);
+        let mut now = g.clone();
+        now.variables.insert("TOKEN".into(), other.into());
+        runs.open_terminal_now(now.clone(), "t2").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let st2 = terminal_session(&runs, &run.id, "t2");
+        assert_eq!(stale_vars_of(&runs, &run.id, "t"), ["TOKEN"]);
+        assert!(stale_vars_of(&runs, &run.id, "t2").is_empty());
+        host.survive.lock().extend([st.clone(), st2.clone()]);
+        runs.close_for_quit();
+        drop(runs);
+
+        let (runs, _host, _app) = pty_runs_restoring(root, Arc::clone(&store));
+        let loaded = now.clone();
+        runs.restore(
+            &HashMap::from([(st.clone(), false), (st2.clone(), false)]),
+            &move |_| Ok(Some(loaded.clone())),
+        );
+        assert_eq!(stale_vars_of(&runs, &run.id, "t"), ["TOKEN"]);
+        assert!(stale_vars_of(&runs, &run.id, "t2").is_empty());
+        // O t2 compara com o valor com que abriu: muda e volta.
+        runs.secret_changed(&g.id, "TOKEN", fake);
+        assert_eq!(stale_vars_of(&runs, &run.id, "t2"), ["TOKEN"]);
+        runs.secret_changed(&g.id, "TOKEN", other);
+        assert!(stale_vars_of(&runs, &run.id, "t2").is_empty());
+        // O de antes do ⌘Q do t não está em lugar nenhum: segue.
+        assert_eq!(stale_vars_of(&runs, &run.id, "t"), ["TOKEN"]);
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Gate do A4c: run gravado antes do A4c (a lista única `staleVars` no
+    /// run) e Terminal sem a impressão no `launch.json`: o boot não tem com
+    /// o que comparar, e o "↻ variáveis" do ⌘Q fica até o shell reabrir —
+    /// o shell segue com o valor de antes.
+    #[cfg(unix)]
+    #[test]
+    fn the_rebound_terminal_without_its_env_record_keeps_the_quit_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let work = dir.path().join("projeto");
+        std::fs::create_dir_all(&work).unwrap();
+        // Fixtura sintética.
+        let fake = "fixture-open-secret-Hp27";
+        let mut g = graph(vec![terminal("t", &work)], vec![]);
+        g.variables.insert("TOKEN".into(), fake.into());
+        g.secrets.insert("TOKEN".into());
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let root = dir.path().join("runs");
+        let (runs, host, _app) = pty_runs_on(root.clone(), Arc::clone(&store));
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        host.survive.lock().push(st.clone());
+        runs.close_for_quit();
+        drop(runs);
+        // O formato de antes: a lista no run, nada no nó, `launch.json` sem
+        // `terminal_env`.
+        let mut body =
+            serde_json::to_value(store.get_orbit_run(&run.id).unwrap().unwrap()).unwrap();
+        body["staleVars"] = serde_json::json!(["TOKEN"]);
+        store
+            .put_orbit_run_body(&run.id, &body.to_string())
+            .unwrap();
+        let launch = root.join(&run.id).join("t").join(LAUNCH_RECORD);
+        let mut record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&launch).unwrap()).unwrap();
+        record.as_object_mut().unwrap().remove("terminal_env");
+        std::fs::write(&launch, record.to_string()).unwrap();
+
+        let (runs, _host, _app) = pty_runs_restoring(root, Arc::clone(&store));
+        let loaded = g.clone();
+        runs.restore(&HashMap::from([(st.clone(), false)]), &move |_| {
+            Ok(Some(loaded.clone()))
+        });
+        assert_eq!(stale_vars_of(&runs, &run.id, "t"), ["TOKEN"]);
+        assert_eq!(runs.get(&run.id).unwrap().nodes["t"].stale_vars, ["TOKEN"]);
+        // Mexer nas variáveis não apaga: não há impressão para comparar.
+        runs.graph_saved(&g);
+        assert_eq!(stale_vars_of(&runs, &run.id, "t"), ["TOKEN"]);
+        runs.stop(&run.id).unwrap();
     }
 
     /// Gate do #485: o shell do Terminal saiu com o app fechado e o processo

@@ -20,9 +20,8 @@ const terminal = (id: string, node: string, staleVars: string[], patch: Partial<
   startedAt: 0,
   finishedAt: null,
   status: "running",
-  nodes: { [node]: nodeRun() },
+  nodes: { [node]: nodeRun({ staleVars }) },
   terminals: [node],
-  staleVars,
   ...patch,
 });
 
@@ -52,6 +51,24 @@ describe("aviso de reaplicar (O2)", () => {
     const closed = terminal("r1", "dev", ["API_URL"], { status: "stopped" });
     expect(staleTerminals([closed])).toEqual({ nodes: [], vars: [] });
     expect(terminalStaleVars([closed], "dev")).toEqual([]);
+  });
+
+  test("V3: na mesma sessão, o chip só no Terminal que abriu antes da mudança", () => {
+    const live: Run = {
+      id: "r1",
+      graphId: "g",
+      startedAt: 0,
+      finishedAt: null,
+      status: "running",
+      nodes: { api: nodeRun({ staleVars: ["API_URL"] }), front: nodeRun({ sessionId: "shell-2" }) },
+      terminals: ["api", "front"],
+    };
+    expect(staleTerminals([live])).toEqual({ nodes: ["api"], vars: ["API_URL"] });
+    expect(terminalStaleVars([live], "api")).toEqual(["API_URL"]);
+    expect(terminalStaleVars([live], "front")).toEqual([]);
+    // Reaberto, o core zera a lista dele; a do outro fica.
+    const reopened = { ...live, nodes: { ...live.nodes, api: nodeRun({ sessionId: "shell-3" }) } };
+    expect(terminalStaleVars([reopened], "api")).toEqual([]);
   });
 
   test("run do ▶ não conta", () => {

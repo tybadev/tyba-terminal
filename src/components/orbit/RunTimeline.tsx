@@ -88,8 +88,9 @@ export function RunTimeline({
       className="flex h-[52px] shrink-0 items-center gap-4 border-t border-[var(--tyba-line)] bg-[var(--tyba-glass-piece)] px-5 font-sans text-[12.5px]"
     >
       {run && isLiveRun(run) ? (
-        // Quadro OrbitTerminal 4: a sessão ao vivo do Terminal, sem número
-        // nem passos do grafo — o Terminal e o que ele criou, cada um com o estado.
+        // Quadros OrbitTerminal 4 e TerminaisAoVivo: a sessão ao vivo, sem
+        // número nem passos do grafo — cada Terminal aberto e o que ele
+        // criou, depois os nós do ▶, cada um com o estado.
         <>
           {/* Quadro Orbit: "Ao vivo" e a dica numa linha só, antes dos nós. */}
           <span className="shrink-0 font-bold text-[var(--tyba-primary)]">{t("orbitLiveRun")}</span>

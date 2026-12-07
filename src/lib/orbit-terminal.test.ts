@@ -13,6 +13,7 @@ import {
   nodeSession,
   produces,
   shownSession,
+  terminalClosedInLive,
   terminalLive,
   terminalRun,
   terminalTitle,
@@ -98,6 +99,78 @@ describe("nó Terminal: sessão ao vivo", () => {
       ],
     };
     expect(liveRunNodes(graph, live)).toEqual(["t", "c"]);
+  });
+});
+
+describe("barra da sessão ao vivo (quadro TerminaisAoVivo)", () => {
+  const agentKind = { type: "agent", runner: "claude", role: "", prompt: "", dir: "" } as const;
+  const graph = {
+    nodes: [
+      newNode("api", "shell da API", termKind, { x: 0, y: 0 }),
+      newNode("rev", "revisor", agentKind, { x: 0, y: 0 }),
+      newNode("front", "shell do front", termKind, { x: 0, y: 0 }),
+      newNode("tests", "testes", agentKind, { x: 0, y: 0 }),
+    ],
+  };
+  const created = (id: string, by: string) => ({
+    node: graph.nodes.find((n) => n.id === id)!,
+    createdBy: by,
+    createdAt: 0,
+    edges: [],
+    kept: false,
+  });
+
+  test("V1: cada Terminal e o que ele criou; o salvo fora", () => {
+    const live = run(
+      {
+        api: nodeRun({ status: "running" }),
+        rev: nodeRun({ status: "running" }),
+        front: nodeRun({ status: "running" }),
+      },
+      { terminals: ["api", "front"], created: [created("rev", "api")] },
+    );
+    expect(liveRunNodes(graph, live)).toEqual(["api", "rev", "front"]);
+  });
+
+  test("V2: os nós do ▶ depois dos Terminais, na ordem do grafo", () => {
+    const live = run(
+      {
+        tests: nodeRun({ status: "running" }),
+        api: nodeRun({ status: "running" }),
+        rev: nodeRun({ status: "running" }),
+        front: nodeRun({ status: "running" }),
+      },
+      { terminals: ["api", "front"], created: [created("rev", "api")] },
+    );
+    expect(liveRunNodes(graph, live)).toEqual(["api", "rev", "front", "tests"]);
+  });
+
+  test("V4: o Terminal fechado sai da lista, com o que ele criou", () => {
+    const live = run(
+      {
+        api: nodeRun({ status: "done" }),
+        rev: nodeRun({ status: "stopped" }),
+        front: nodeRun({ status: "running" }),
+        tests: nodeRun({ status: "running" }),
+      },
+      { terminals: ["front"], created: [created("rev", "api")] },
+    );
+    expect(liveRunNodes(graph, live)).toEqual(["front", "tests"]);
+  });
+});
+
+describe("Terminal fechado na sessão ao vivo (V4)", () => {
+  test("fechado com a sessão seguindo: sim; aberto, salvo ou sessão fechada: não", () => {
+    const live = run(
+      { api: nodeRun({ status: "done" }), front: nodeRun({ status: "running" }) },
+      { terminals: ["front"] },
+    );
+    expect(terminalClosedInLive([live], "api")).toBe(true);
+    expect(terminalClosedInLive([live], "front")).toBe(false);
+    expect(terminalClosedInLive([live], "nunca-aberto")).toBe(false);
+    expect(terminalClosedInLive([], "api")).toBe(false);
+    const ended = run({ api: nodeRun({ status: "done" }) }, { terminals: ["api"], status: "done" });
+    expect(terminalClosedInLive([ended], "api")).toBe(false);
   });
 });
 
