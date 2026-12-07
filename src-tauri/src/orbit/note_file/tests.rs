@@ -258,7 +258,11 @@ fn graph_without_dir_or_consent_stays_in_the_db() {
     assert!(!stored.consented);
     f.files.open(&mut stored, &mut f.persist(false)).unwrap();
     assert!(!f.notes().exists());
-    assert_eq!(f.state("n"), NoteStatus::Unconsented, "não é o N5: o grafo tem pasta");
+    assert_eq!(
+        f.state("n"),
+        NoteStatus::Unconsented,
+        "não é o N5: o grafo tem pasta"
+    );
 }
 
 /// Grafo com pasta lido pela lista (Refresh) antes de ter `.md`: não é N5.
@@ -1292,7 +1296,10 @@ fn missing_file_with_pending_conflict_keeps_mine_and_rewrites_it() {
         }
     );
     assert_eq!(f.saved_text("n"), "v1", "o banco fica no combinado");
-    assert!(f.files.resolve("g", "n", false).is_err(), "sem disco para recarregar");
+    assert!(
+        f.files.resolve("g", "n", false).is_err(),
+        "sem disco para recarregar"
+    );
     assert_eq!(f.files.rewrite("g", "n").unwrap(), ".tyba/notas/plano.md");
     assert_eq!(f.read("plano.md"), "a minha");
     assert_eq!(f.saved_text("n"), "a minha");
