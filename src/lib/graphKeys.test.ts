@@ -54,6 +54,13 @@ describe("canvasKey (canvas-9)", () => {
     expect(canvasKey(key("Enter", { ctrlKey: true }), true)).toBeNull();
   });
 
+  test("B3: ⌘G agrupa; ⌘⇧G segue do compositor", () => {
+    expect(canvasKey(key("g", { metaKey: true }), true)).toBe("group");
+    expect(canvasKey(key("G", { metaKey: true }), true)).toBe("group");
+    expect(canvasKey(key("g", { ctrlKey: true }), false)).toBe("group");
+    expect(canvasKey(key("G", { metaKey: true, shiftKey: true }), true)).toBeNull();
+  });
+
   test("⌥ e ⇧ com outra letra não são do canvas", () => {
     expect(canvasKey(key("z", { metaKey: true, altKey: true }), true)).toBeNull();
     expect(canvasKey(key("d", { metaKey: true, shiftKey: true }), true)).toBeNull();

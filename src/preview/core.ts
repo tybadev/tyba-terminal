@@ -5,6 +5,7 @@
 import { emit } from "@tauri-apps/api/event";
 
 import type { DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
+import type { Graph, Run } from "../lib/orbit";
 import type { Template } from "../lib/orbitTemplate";
 import {
   BLOCKS,
@@ -27,6 +28,12 @@ import {
   HANDOFF_TARGETS,
   ORBIT_GRAPH,
   ORBIT_RUN,
+  ORBIT_GROUP_GRAPH,
+  ORBIT_GROUP_LOOSE,
+  ORBIT_GROUP_RUN,
+  ORBIT_GROUP_RUN_G3,
+  ORBIT_GROUP_RUN_G5,
+  ORBIT_GROUP_RUN_G6,
   ORBIT_SESSIONS,
   ORBIT_TEMPLATES,
   PANEL_USAGE,
@@ -193,6 +200,77 @@ function applyMoldPreview(templateId: string, at: { x: number; y: number }) {
     }
   }
   return { graph, nodeIds: [...ids.values()], variables };
+}
+
+// Grupos (B3): o grafo do quadro GruposOrbit, o run dele e as respostas do core.
+const groupsPreview = {
+  graph: null as Graph | null,
+  run: null as Run | null,
+};
+
+/** O cenário dos grupos: o grafo (soltos no G1, agrupado no resto) e o run. */
+export function seedGroups(opts: { loose?: boolean | "agents"; run?: "all" | "g3" | "g5" | "g6" | null }): void {
+  const graph = structuredClone(opts.loose ? ORBIT_GROUP_LOOSE : ORBIT_GROUP_GRAPH);
+  // Só os quatro revisores: o ⌘A seleciona eles e nada mais (G1).
+  if (opts.loose === "agents") {
+    graph.nodes = graph.nodes.filter((n) => /^g-[abcd]$/.test(n.id));
+    graph.edges = [];
+  }
+  groupsPreview.graph = graph;
+  const runs = {
+    all: ORBIT_GROUP_RUN,
+    g3: ORBIT_GROUP_RUN_G3,
+    g5: ORBIT_GROUP_RUN_G5,
+    g6: ORBIT_GROUP_RUN_G6,
+  };
+  groupsPreview.run = opts.run ? structuredClone(runs[opts.run]) : null;
+}
+
+type GroupOpPreview = {
+  op: string;
+  nodeIds?: string[];
+  groupId?: string;
+  nodeId?: string;
+  name?: string;
+  members?: string[];
+};
+
+/** O `group::apply` do core, resumido (sem validar: o cenário só faz o certo). */
+function groupEditPreview(op: GroupOpPreview): Graph {
+  const graph = structuredClone(groupsPreview.graph ?? ORBIT_GRAPH);
+  const groups = (graph.groups ??= []);
+  const g = groups.find((x) => x.id === op.groupId);
+  // Como o core: membro que não está no grafo salvo é recusado.
+  const missing = [...(op.nodeIds ?? []), ...(op.nodeId ? [op.nodeId] : [])].find(
+    (id) => !graph.nodes.some((n) => n.id === id),
+  );
+  if (missing) throw new Error(`nó ${missing} não existe no grafo`);
+  if (op.op === "create") {
+    groups.push({ id: `grp-${groups.length + 1}`, name: op.name || "Grupo", members: op.nodeIds ?? [] });
+  } else if (op.op === "rename" && g) {
+    g.name = String(op.name);
+  } else if (op.op === "addMember" && g && op.nodeId) {
+    g.members.push(op.nodeId);
+  } else if (op.op === "removeMember" && g) {
+    g.members = g.members.filter((m) => m !== op.nodeId);
+  } else if (op.op === "reorder" && g && op.members) {
+    g.members = op.members;
+  } else if (op.op === "ungroup" && g) {
+    graph.edges = graph.edges.flatMap((e) =>
+      e.from === g.id || e.to === g.id
+        ? g.members.map((m) => ({
+            ...e,
+            id: `${e.id}~${m}`,
+            from: e.from === g.id ? m : e.from,
+            to: e.to === g.id ? m : e.to,
+          }))
+        : [e],
+    );
+    graph.groups = groups.filter((x) => x.id !== g.id);
+  }
+  graph.groups = graph.groups.filter((x) => x.members.length > 0);
+  groupsPreview.graph = graph;
+  return graph;
 }
 
 const handlers: Record<string, Handler> = {
@@ -396,13 +474,39 @@ const handlers: Record<string, Handler> = {
   user_config_path: () => "~/.tyba/config.toml",
   list_editors: () => [],
   detach_session: () => null,
-  orbit_list_graphs: () => [ORBIT_GRAPH],
-  orbit_get_graph: () => ORBIT_GRAPH,
-  orbit_runs_list: () => [ORBIT_RUN],
+  orbit_list_graphs: () => [groupsPreview.graph ?? ORBIT_GRAPH],
+  orbit_get_graph: () => groupsPreview.graph ?? ORBIT_GRAPH,
+  orbit_runs_list: () =>
+    groupsPreview.graph ? (groupsPreview.run ? [groupsPreview.run] : []) : [ORBIT_RUN],
+  orbit_run_get: ({ runId }) =>
+    groupsPreview.run?.id === runId ? groupsPreview.run : runId === ORBIT_RUN.id ? ORBIT_RUN : null,
+  orbit_group_edit: ({ op }) => groupEditPreview(op as GroupOpPreview),
+  // G6: o d sobe de novo; o b segue esperando você (não falhou), nada recusado.
+  orbit_run_rerun_group: () => {
+    const d = groupsPreview.run?.nodes["g-d"];
+    if (d) Object.assign(d, { status: "running", exitCode: null, finishedAt: null });
+    return { rerun: ["g-d"], refused: [], stopped: [] };
+  },
+  // G5: o b espera você e o d não roda; os dois ficam com o texto no rascunho.
+  orbit_compose_send_group: ({ draft }) => {
+    DRAFTS.set("g-b", draft);
+    DRAFTS.set("g-d", draft);
+    return {
+      sent: ["g-a", "g-c"],
+      left: [
+        { nodeId: "g-b", title: "revisor-b", reason: "esperando você no terminal", kept: true },
+        { nodeId: "g-d", title: "revisor-d", reason: "não está rodando", kept: true },
+      ],
+      total: 4,
+      message: "enviado para 2 de 4",
+      drafts: [...DRAFTS.keys()],
+    };
+  },
   orbit_node_log: () => [],
   orbit_var_env_problems: () => [],
-  orbit_save_graph: () => {
+  orbit_save_graph: ({ graph }) => {
     moldsPreview.saved = true;
+    if (groupsPreview.graph) groupsPreview.graph = structuredClone(graph as Graph);
     return null;
   },
   orbit_list_roles: () => [{ name: "Revisor", instructions: "Revise o que mudou antes de abrir PR." }],

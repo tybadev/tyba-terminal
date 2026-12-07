@@ -1523,12 +1523,14 @@ export type OrbitDrawer =
   | { kind: "ints" }
   | { kind: "roles"; start: { newName?: string; assignTo?: string } }
   /** B4: `creating` abre já no formulário de molde novo (⌘⇧M, clique direito). */
-  | { kind: "molds"; creating: boolean };
+  | { kind: "molds"; creating: boolean }
+  /** B3 (G4): a gaveta do grupo, aberta pelo ⤢ ou duplo clique no card. */
+  | { kind: "group"; groupId: string };
 
 /** O botão da faixa: abre a gaveta trocando a de cima, ou fecha a dele. */
 export function toggleDrawer(
   current: OrbitDrawer | null,
-  kind: OrbitDrawer["kind"],
+  kind: Exclude<OrbitDrawer["kind"], "group">,
 ): OrbitDrawer | null {
   if (current?.kind === kind) return null;
   if (kind === "roles") return { kind, start: {} };
@@ -1850,7 +1852,7 @@ export function edgeHasValue(edge: Pick<OrbitEdge, "from" | "kind">, run: Run): 
 
 /** O que a linha da execução e o nó dizem do estado. */
 export function nodeStatusLabel(
-  graph: Pick<Graph, "nodes" | "edges">,
+  graph: Pick<Graph, "nodes" | "edges"> & { groups?: OrbitGroup[] },
   run: Run,
   nodeId: string,
 ): Label | null {
@@ -1858,9 +1860,34 @@ export function nodeStatusLabel(
   if (!n) return null;
   if (n.status === "running" && n.orchestrating)
     return { key: run.settled ? "orbitStatus_done" : "orbitStatus_orchestrating" };
+  // B3 (G6): pulado porque um membro do grupo de que ele depende falhou.
+  const groupIds = new Set((graph.groups ?? []).map((g) => g.id));
+  if (n.status === "skipped") {
+    for (const e of graph.edges) {
+      if (e.to !== nodeId || !groupIds.has(e.from)) continue;
+      const failed = graph.groups
+        ?.find((x) => x.id === e.from)
+        ?.members.find((m) => run.nodes[m]?.status === "failed");
+      if (failed) {
+        const title = graph.nodes.find((x) => x.id === failed)?.title ?? failed;
+        return { key: "orbitSkippedGroup", params: { name: title } };
+      }
+    }
+  }
   if (n.status !== "waiting") return { key: `orbitStatus_${n.status}` };
   if (run.status !== "running") return { key: "orbitStatus_waiting" };
-  const pending = graph.edges.find((e) => e.to === nodeId && !edgeHasValue(e, run));
+  // B3 (G2/G3): a saída do grupo espera todos os membros.
+  for (const e of graph.edges) {
+    const g = e.to === nodeId && groupIds.has(e.from) ? graph.groups?.find((x) => x.id === e.from) : null;
+    if (!g) continue;
+    const ready = g.members.filter((m) => edgeHasValue({ from: m, kind: e.kind }, run)).length;
+    if (ready < g.members.length) {
+      return { key: "orbitWaitingGroup", params: { total: g.members.length, count: ready } };
+    }
+  }
+  const pending = graph.edges.find(
+    (e) => e.to === nodeId && !groupIds.has(e.from) && !edgeHasValue(e, run),
+  );
   if (pending) {
     const from = graph.nodes.find((x) => x.id === pending.from);
     return {

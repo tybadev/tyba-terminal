@@ -8,7 +8,7 @@ import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
 import type { Session } from "../lib/ipc";
-import { seedDraft, seedMolds, type setup } from "./core";
+import { seedDraft, seedGroups, seedMolds, type setup } from "./core";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
 import { GIT_SESSION, REMOTE_DAEMONS, REMOTE_HOSTS, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
 
@@ -39,6 +39,34 @@ async function openComposer() {
   node.click();
   await sleep(200);
   await menu("richInput");
+}
+
+/** Quadro GruposOrbit: o Orbit aberto no grafo dos revisores. */
+async function openGroups(): Promise<HTMLElement> {
+  await menu("toggleOrbit");
+  const card = await waitFor(() =>
+    document.querySelector<HTMLElement>(
+      '.react-flow__node[data-id="grp-revisao"], .react-flow__node[data-id="g-a"]',
+    ),
+  );
+  await sleep(400);
+  return card;
+}
+
+/** ⌘A no canvas, como o dono seleciona tudo. */
+async function selectAll() {
+  // O foco fica no botão que abriu o Orbit, fora da tela do grafo: solta antes.
+  (document.activeElement as HTMLElement | null)?.blur();
+  document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "a", metaKey: true, bubbles: true }));
+  await sleep(200);
+}
+
+/** O card do grupo selecionado (clique na cápsula, como o dono). */
+async function selectGroup() {
+  const card = await openGroups();
+  card.click();
+  await sleep(200);
+  return card;
 }
 
 /** Quadro MoldesOrbit: o Orbit aberto e a gaveta Moldes (a quarta da faixa). */
@@ -318,6 +346,122 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     document
       .querySelector('[role="dialog"] textarea')
       ?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, ctrlKey: true, bubbles: true }));
+  },
+  // Quadro GruposOrbit. G1: os quatro revisores selecionados e a placa Agrupar ⌘G.
+  "orbit-groups-g1": async () => {
+    seedGroups({ loose: "agents" });
+    await openGroups();
+    await selectAll();
+  },
+  // G1 com a nota junto: o Agrupar apagado com a dica.
+  "orbit-groups-g1-mixed": async () => {
+    seedGroups({ loose: true });
+    await openGroups();
+    await selectAll();
+  },
+  // G1 arrastando: o revisor-b sobre o revisor-a, "Soltar para agrupar".
+  "orbit-groups-g1-drag": async () => {
+    seedGroups({ loose: true });
+    await openGroups();
+    const a = document.querySelector<HTMLElement>('.react-flow__node[data-id="g-a"]')!;
+    const b = document.querySelector<HTMLElement>('.react-flow__node[data-id="g-b"]')!;
+    const ra = a.getBoundingClientRect();
+    const rb = b.getBoundingClientRect();
+    const from = { clientX: rb.left + 60, clientY: rb.top + 20 };
+    b.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, view: window, ...from }));
+    for (let i = 1; i <= 8; i++) {
+      const at = {
+        clientX: from.clientX + ((ra.left + 100 - from.clientX) * i) / 8,
+        clientY: from.clientY + ((ra.top + 60 - from.clientY) * i) / 8,
+      };
+      window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, view: window, ...at }));
+      await sleep(30);
+    }
+  },
+  // G1 depois do ⌘G: o grupo nasce no lugar do primeiro, com o nome em edição.
+  "orbit-groups-g1-created": async () => {
+    seedGroups({ loose: "agents" });
+    await openGroups();
+    await selectAll();
+    (document.activeElement as HTMLElement | null)?.blur();
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true }));
+    await sleep(300);
+  },
+  // G2 + G3: o card com um rodando, um esperando, um pronto e um que falhou;
+  // a tarefa entra no card e "contexto · 4" sai para o sintetizador.
+  "orbit-groups-g2": () => {
+    seedGroups({ run: "all" });
+    return openGroups();
+  },
+  // G3 sem run: as ligações do grupo, ainda sem valor.
+  "orbit-groups-g3": () => {
+    seedGroups({ run: "g3" });
+    return openGroups();
+  },
+  // G4: ⤢ no cabeçalho abre a gaveta do grupo.
+  "orbit-groups-g4": async () => {
+    seedGroups({ run: "all" });
+    await selectGroup();
+    (await waitFor(() => document.querySelector<HTMLElement>('button[aria-label="Abrir o grupo"]'))).click();
+  },
+  // G4 + "Novo agente no grupo": o agente novo entra como quinto membro (o
+  // core do preview recusa membro que não está no grafo salvo).
+  "orbit-groups-g4-new": async () => {
+    seedGroups({});
+    await selectGroup();
+    (await waitFor(() => document.querySelector<HTMLElement>('button[aria-label="Abrir o grupo"]'))).click();
+    const add = await waitFor(() =>
+      [...document.querySelectorAll<HTMLElement>("button")].find((b) => b.textContent === "Adicionar agente"),
+    );
+    add.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
+    const item = await waitFor(() =>
+      [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((b) =>
+        b.textContent?.includes("Novo agente no grupo"),
+      ),
+    );
+    item.click();
+  },
+  // G5: o grupo selecionado e o compositor com "Enviar para 2 de 4".
+  "orbit-groups-g5": async () => {
+    seedGroups({ run: "g5" });
+    const text = "Revise o diff da branch seguindo @tarefa.md. Cada um olha só o seu tema e responde em até dez linhas.";
+    seedDraft("grp-revisao", {
+      text,
+      caret: text.length,
+      mentions: [{ kind: "note", label: "tarefa.md", nodeId: "g-task" }],
+    });
+    await selectGroup();
+    await menu("richInput");
+  },
+  // G5 com o menu Para aberto (a seção Grupos).
+  "orbit-groups-g5-to": async () => {
+    seedGroups({ run: "g5" });
+    await selectGroup();
+    await menu("richInput");
+    const to = await waitFor(() =>
+      document.querySelector<HTMLElement>('[role="dialog"] button[aria-haspopup="menu"]'),
+    );
+    to.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
+  },
+  // G5 enviado: quem ficou, o motivo e o rascunho de cada um.
+  "orbit-groups-g5-sent": async () => {
+    seedGroups({ run: "g5" });
+    const text = "Revise o diff da branch. Cada um no seu tema.";
+    seedDraft("grp-revisao", { text, caret: text.length, mentions: [] });
+    await selectGroup();
+    await menu("richInput");
+    (await waitFor(() => byText('[role="dialog"] button', /^Enviar para/))).click();
+  },
+  // G6: "↻ o que falhou (1)" roda só o d de novo; os prontos ficam.
+  "orbit-groups-g6": async () => {
+    seedGroups({ run: "g6" });
+    await openGroups();
+  },
+  // G6 depois do "↻ o que falhou (1)": quem subiu de novo.
+  "orbit-groups-g6-rerun": async () => {
+    seedGroups({ run: "all" });
+    await openGroups();
+    (await waitFor(() => byText("button", /o que falhou \(1\)/))).click();
   },
   // Quadro MoldesOrbit. M2: a biblioteca com o primeiro molde aberto.
   "orbit-molds": () => openMolds(),
