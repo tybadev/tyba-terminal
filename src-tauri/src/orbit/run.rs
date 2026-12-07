@@ -2184,6 +2184,19 @@ struct Start {
     attempt: u32,
     /// "Ligados a você" do prompt do agente ([`super::agent::linked_lines`]).
     links: Vec<String>,
+    /// Pasta padrão do grafo (onde mora `.tyba/notas`).
+    graph_dir: String,
+    /// Cadeia nota→nota (B5): as notas que mandam contexto para esta nota.
+    chained: Vec<Chained>,
+}
+
+/// Uma nota que manda contexto para outra (cadeia nota→nota): a de destino
+/// recebe o caminho do `.md` dela.
+struct Chained {
+    node: String,
+    title: String,
+    /// A cópia da nota no run (a saída `file`), para nota só no TYBA.
+    fallback: Option<PathBuf>,
 }
 
 enum Launched {
@@ -2228,6 +2241,8 @@ pub struct Runs<H: RunHost> {
     interrupted: Mutex<Vec<Interrupted>>,
     /// Um "Retomar" por vez: dois cliques não abrem dois runs do grafo.
     resuming: Mutex<()>,
+    /// As notas como `.md` (B5). Sem ela (testes), a nota fica só no banco.
+    note_files: std::sync::OnceLock<Arc<super::note_file::NoteFiles>>,
     me: Weak<Runs<H>>,
 }
 
@@ -2648,8 +2663,38 @@ impl<H: RunHost> Runs<H> {
             settle_ms: std::sync::atomic::AtomicU64::new(SETTLE_MS),
             interrupted: Mutex::new(interrupted),
             resuming: Mutex::new(()),
+            note_files: std::sync::OnceLock::new(),
             me: me.clone(),
         })
+    }
+
+    /// Liga as notas no disco (B5): escrita do core vai para o `.md`, e
+    /// nota sem arquivo fica fora do alcance do agente.
+    pub fn set_note_files(&self, files: Arc<super::note_file::NoteFiles>) {
+        let _ = self.note_files.set(files);
+    }
+
+    /// Escrita do core numa nota do grafo salvo: antes do banco, o `.md`
+    /// ([`super::note_file::NoteFiles::core_save`]).
+    fn sync_notes(&self, before: &Graph, graph: &mut Graph, consented: bool) -> Result<(), String> {
+        match self.note_files.get() {
+            Some(files) => files.core_save(Some(before), graph, consented),
+            None => Ok(()),
+        }
+    }
+
+    /// A nota perdeu o `.md` (apagado fora): agente não lê nem escreve.
+    fn note_missing(&self, graph_id: &str, node: &str) -> Result<(), String> {
+        if self
+            .note_files
+            .get()
+            .is_some_and(|f| f.is_missing(graph_id, node))
+        {
+            return Err(format!(
+                "a nota {node} não está mais no disco: espere o dono gravar de novo"
+            ));
+        }
+        Ok(())
     }
 
     /// Começa o run. O grafo já passou por consentimento e validação. Antes,
@@ -4180,9 +4225,20 @@ impl<H: RunHost> Runs<H> {
             NodeKind::Note { markdown, .. } => {
                 let path = start.out_dir.join(note_file_name(&start.node.title));
                 let context = start.out_dir.join("context.md");
-                let written = std::fs::write(&path, markdown).and_then(|()| {
-                    std::fs::write(&context, super::agent::context_markdown(markdown))
-                });
+                let chained: Vec<(String, PathBuf)> = start
+                    .chained
+                    .iter()
+                    .filter_map(|c| {
+                        let on_disk = self
+                            .note_files
+                            .get()
+                            .and_then(|f| f.path(&start.graph_id, &start.graph_dir, &c.node));
+                        Some((c.title.clone(), on_disk.or_else(|| c.fallback.clone())?))
+                    })
+                    .collect();
+                let body = super::agent::context_markdown(markdown) + &chain_section(&chained);
+                let written =
+                    std::fs::write(&path, markdown).and_then(|()| std::fs::write(&context, body));
                 match written {
                     Ok(()) => Launched::Finished(Outcome {
                         ok: true,
@@ -5457,6 +5513,7 @@ impl<H: RunHost> Runs<H> {
             .ok_or("esta execução já terminou: ▶ Executar de novo para ler a nota")?;
         let saved = self.saved_graph(&a.graph.id)?;
         let note = Self::memory_note(a, saved.as_ref(), agent, node)?;
+        self.note_missing(&a.graph.id, node)?;
         let NodeKind::Note { markdown, locked } = &note.kind else {
             unreachable!("memory_note só devolve nota");
         };
@@ -5493,6 +5550,7 @@ impl<H: RunHost> Runs<H> {
             .map_err(|e| e.to_string())?;
         let saved = stored.as_ref().map(|s| &s.value);
         let note = Self::memory_note(a, saved, agent, node)?;
+        self.note_missing(&a.graph.id, node)?;
         let NodeKind::Note { markdown, locked } = &note.kind else {
             unreachable!("memory_note só devolve nota");
         };
@@ -5519,6 +5577,7 @@ impl<H: RunHost> Runs<H> {
             .is_some_and(|s| s.value.nodes.iter().any(|n| n.id == node));
         match stored {
             Some(stored) if in_saved => {
+                let before = stored.value.clone();
                 let mut graph = stored.value;
                 if let Some(n) = graph.nodes.iter_mut().find(|n| n.id == node) {
                     n.kind = kind.clone();
@@ -5528,6 +5587,7 @@ impl<H: RunHost> Runs<H> {
                     .list_orbit_integrations()
                     .map_err(|e| e.to_string())?;
                 super::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+                self.sync_notes(&before, &mut graph, stored.consented)?;
                 self.store
                     .save_orbit_graph(&graph, stored.consented, None)
                     .map_err(|e| e.to_string())?;
@@ -5779,6 +5839,7 @@ impl<H: RunHost> Runs<H> {
                 .get_orbit_graph(&a.graph.id)
                 .map_err(|e| e.to_string())?
                 .ok_or("grafo não encontrado")?;
+            let before = stored.value.clone();
             let mut graph = stored.value;
             let own = a
                 .sched
@@ -5867,6 +5928,7 @@ impl<H: RunHost> Runs<H> {
                 .list_orbit_integrations()
                 .map_err(|e| e.to_string())?;
             super::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+            self.sync_notes(&before, &mut graph, stored.consented)?;
             self.store
                 .save_orbit_graph(&graph, stored.consented, None)
                 .map_err(|e| e.to_string())?;
@@ -5958,8 +6020,10 @@ impl<H: RunHost> Runs<H> {
                 .get_orbit_graph(&graph.id)
                 .map_err(|e| e.to_string())?
                 .ok_or("grafo não encontrado")?;
+            let before = stored.value.clone();
             let mut saved = stored.value;
             blank(&mut saved.nodes);
+            self.sync_notes(&before, &mut saved, stored.consented)?;
             self.store
                 .save_orbit_graph(&saved, stored.consented, None)
                 .map_err(|e| e.to_string())
@@ -8933,7 +8997,59 @@ fn prepare_start(a: &Active, id: &str) -> Option<Start> {
         created,
         attempt: a.sched.attempt(id).unwrap_or(0),
         links: super::agent::linked_lines(&a.graph.nodes, &a.graph.edges, &a.integrations, id),
+        graph_dir: a.graph.dir.clone(),
+        chained: chained_notes(a, id),
     })
+}
+
+/// As notas que mandam contexto para a nota `id` (cadeia nota→nota).
+fn chained_notes(a: &Active, id: &str) -> Vec<Chained> {
+    let is_note = |n: &str| {
+        a.graph
+            .nodes
+            .iter()
+            .find(|x| x.id == n)
+            .filter(|x| matches!(x.kind, NodeKind::Note { .. }))
+    };
+    if is_note(id).is_none() {
+        return Vec::new();
+    }
+    a.graph
+        .edges
+        .iter()
+        .filter(|e| e.to == id && e.kind == EdgeKind::Context)
+        .filter_map(|e| {
+            let from = is_note(&e.from)?;
+            Some(Chained {
+                node: from.id.clone(),
+                title: from.title.clone(),
+                fallback: a
+                    .sched
+                    .run()
+                    .nodes
+                    .get(&e.from)
+                    .and_then(|n| n.outputs.get(&EdgeKind::File))
+                    .map(PathBuf::from),
+            })
+        })
+        .collect()
+}
+
+/// O fim do `context.md` da nota que recebe outras pela cadeia: o caminho
+/// do `.md` de cada uma (ou da cópia no run, se ela é só do TYBA).
+fn chain_section(chained: &[(String, PathBuf)]) -> String {
+    if chained.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n\n---\nNotas ligadas (leia o arquivo de cada uma):\n");
+    for (title, path) in chained {
+        out.push_str(&format!(
+            "- {}: {}\n",
+            super::talk::clean_title(title).trim(),
+            path.display()
+        ));
+    }
+    out
 }
 
 /// As variáveis do grafo que o nó recebe (sem as secretas barradas a ele).
@@ -9825,6 +9941,8 @@ mod tests {
                     created: false,
                     attempt: 0,
                     links: Vec::new(),
+                    graph_dir: String::new(),
+                    chained: Vec::new(),
                 },
                 own,
             )
@@ -10546,6 +10664,54 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    /// Cadeia nota→nota (B5): a nota que recebe contexto de outra nota leva,
+    /// no `context.md`, o caminho do `.md` dela (no disco, ou a cópia do run
+    /// quando ela é só do TYBA).
+    #[cfg(unix)]
+    #[test]
+    fn chained_note_receives_the_path_of_the_other_md() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let (runs, _host, _app) = pty_runs(dir.path().join("runs"));
+        let mut a = note("a");
+        a.title = "Pesquisa".into();
+        let mut g = graph(
+            vec![a, note("b")],
+            vec![edge("e1", "a", "b", EdgeKind::Context)],
+        );
+        g.dir = repo.to_string_lossy().into_owned();
+        // Só no TYBA: vale a cópia da nota no run.
+        let run = runs.start_now(g.clone(), vec![]).unwrap();
+        let run = wait_finished(&runs, &run.id);
+        assert_eq!(run.status, RunStatus::Done, "{run:?}");
+        let ctx = std::fs::read_to_string(&run.nodes["b"].outputs[&EdgeKind::Context]).unwrap();
+        let copy = &run.nodes["a"].outputs[&EdgeKind::File];
+        assert!(ctx.starts_with("# plano"), "{ctx}");
+        assert!(ctx.contains(&format!("- Pesquisa: {copy}")), "{ctx}");
+        // No disco: o caminho do `.md` de verdade.
+        let files = super::super::note_file::NoteFiles::new(
+            Arc::clone(&runs.store),
+            || ".tyba/notas".into(),
+            |_| {},
+            |_| {},
+        );
+        files.core_save(None, &mut g, true).unwrap();
+        runs.store.save_orbit_graph(&g, true, None).unwrap();
+        runs.set_note_files(files);
+        let run = runs.start_now(g, vec![]).unwrap();
+        let run = wait_finished(&runs, &run.id);
+        let ctx = std::fs::read_to_string(&run.nodes["b"].outputs[&EdgeKind::Context]).unwrap();
+        let md = repo.join(".tyba/notas/pesquisa.md");
+        assert!(
+            ctx.contains(&format!("- Pesquisa: {}", md.display())),
+            "{ctx}"
+        );
+        // A nota de origem não recebe nada.
+        let a_ctx = std::fs::read_to_string(&run.nodes["a"].outputs[&EdgeKind::Context]).unwrap();
+        assert_eq!(a_ctx, "# plano");
     }
 
     /// A variável do grafo chega ao processo como `$NOME`, além do

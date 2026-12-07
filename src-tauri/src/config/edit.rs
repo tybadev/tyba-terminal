@@ -118,6 +118,9 @@ pub fn set(text: &str, key: &str, value: &str) -> Result<String, String> {
         Kind::ThemeId if !schema::is_theme_id(value) => {
             return Err(format!("{key}: id de tema inválido"));
         }
+        Kind::RelDir if !schema::is_rel_dir(value) => {
+            return Err(format!("{key}: pasta inválida"));
+        }
         _ => Value::from(value),
     };
     put(section(&mut doc, field.section)?, field.name, new);

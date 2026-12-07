@@ -37,6 +37,11 @@ pub const APP_ICONS: &[&str] = &[
     "papel",
 ];
 pub const DEFAULT_APP_ICON: &str = "blackout";
+/// Pasta das notas do Orbit, relativa à pasta do grafo (B5). Não tem par no
+/// SQLite nem na UI: lida por [`crate::orbit::note_file`].
+pub const KEY_ORBIT_NOTES_DIR: &str = "orbit.notes_dir";
+pub const DEFAULT_ORBIT_NOTES_DIR: &str = ".tyba/notas";
+const MAX_REL_DIR_CHARS: usize = 200;
 
 /// Chave de `settings` → valor, no formato que ela tinha no SQLite.
 pub type Values = BTreeMap<&'static str, String>;
@@ -46,6 +51,8 @@ pub enum Kind {
     Enum(&'static [&'static str]),
     ThemeId,
     Int(i64, i64),
+    /// Caminho relativo que fica dentro da pasta de base: sem raiz, sem `..`.
+    RelDir,
 }
 
 pub struct Field {
@@ -104,6 +111,12 @@ pub const FIELDS: &[Field] = &[
         key: KEY_UI_SCALE,
         kind: Kind::Int(100, 125),
     },
+    Field {
+        section: "orbit",
+        name: "notes_dir",
+        key: KEY_ORBIT_NOTES_DIR,
+        kind: Kind::RelDir,
+    },
 ];
 
 pub const SECTION_BINDINGS: &str = "keybindings";
@@ -122,6 +135,7 @@ pub const FILE_KEYS: &[&str] = &[
     KEY_BINDINGS,
     KEY_APP_ICON,
     KEY_UI_SCALE,
+    KEY_ORBIT_NOTES_DIR,
 ];
 
 /// Espelho de `KEY_ACTIONS` em `src/lib/keys.ts` — o teste
@@ -314,6 +328,15 @@ pub fn field_by_key(key: &str) -> Option<&'static Field> {
     FIELDS.iter().find(|f| f.key == key)
 }
 
+/// Pasta relativa que não sai da base: não vazia, sem raiz (`/`, `\\`,
+/// `C:`), sem `..`, sem caractere de controle e até [`MAX_REL_DIR_CHARS`].
+pub fn is_rel_dir(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.chars().count() <= MAX_REL_DIR_CHARS
+        && !s.chars().any(char::is_control)
+        && !crate::orbit::file_outside_dir(s)
+}
+
 pub fn is_theme_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_THEME_ID_LEN
@@ -379,6 +402,7 @@ fn check_scalar(field: &Field, value: &Value) -> Option<String> {
             .as_integer()
             .filter(|n| (min..=max).contains(n))
             .map(|n| n.to_string()),
+        Kind::RelDir => value.as_str().filter(|s| is_rel_dir(s)).map(str::to_owned),
     }
 }
 
@@ -387,6 +411,7 @@ fn expected(kind: Kind) -> String {
         Kind::Enum(options) => format!("use {}", options.join(", ")),
         Kind::ThemeId => "use o id do tema (letras minúsculas, números e '-')".into(),
         Kind::Int(min, max) => format!("use um número de {min} a {max}"),
+        Kind::RelDir => "use uma pasta relativa à do grafo, sem caminho absoluto nem ..".into(),
     }
 }
 
@@ -598,6 +623,28 @@ mod tests {
     fn empty_file_has_no_values_and_no_warnings() {
         assert_eq!(ok(""), Parsed::default());
         assert_eq!(ok("# só comentário\n"), Parsed::default());
+    }
+
+    #[test]
+    fn notes_dir_is_relative_and_stays_inside() {
+        let p = ok("[orbit]\nnotes_dir = \"docs/notas\"\n");
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        assert_eq!(p.values[KEY_ORBIT_NOTES_DIR], "docs/notas");
+        for bad in [
+            "/tmp/notas",
+            "../fora",
+            "a/../../b",
+            "",
+            "C:\\notas",
+            "\\\\srv\\x",
+        ] {
+            let text = format!("[orbit]\nnotes_dir = {}\n", toml_edit::Value::from(bad));
+            let p = ok(&text);
+            assert!(!p.values.contains_key(KEY_ORBIT_NOTES_DIR), "{bad}");
+            assert_eq!(p.warnings.len(), 1, "{bad}: {:?}", p.warnings);
+        }
+        assert!(crate::config::edit::set("", KEY_ORBIT_NOTES_DIR, "../x").is_err());
+        assert!(crate::config::edit::set("", KEY_ORBIT_NOTES_DIR, "notas").is_ok());
     }
 
     #[test]

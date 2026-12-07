@@ -16,6 +16,7 @@ pub mod failure;
 pub mod integration;
 pub mod log;
 pub mod mcp;
+pub mod note_file;
 pub mod orchestrator;
 pub mod resume;
 pub mod run;
@@ -625,7 +626,9 @@ pub(crate) fn accepts(
             kinds
         }
         NodeKind::Process { .. } => EdgeKind::data(),
-        NodeKind::Note { .. } => vec![EdgeKind::Plan, EdgeKind::Memory],
+        // Contexto só de outra nota (cadeia nota→nota, B5; ver
+        // `validate_structure`): a nota recebe o caminho do `.md` da outra.
+        NodeKind::Note { .. } => vec![EdgeKind::Plan, EdgeKind::Memory, EdgeKind::Context],
         NodeKind::Service { .. } => Vec::new(),
         // Só a conversa de um agente da sessão ao vivo (A3): o `claude`
         // digitado nele puxa a fila com `orbit_inbox`. Contexto nunca: a nota
@@ -781,7 +784,10 @@ pub fn validate_structure(graph: &Graph, integrations: &[Integration]) -> Result
                 kind: edge.kind,
             });
         }
-        if !accepts(&to.kind, &by_id).contains(&edge.kind) {
+        let note_from_other = edge.kind == EdgeKind::Context
+            && matches!(to.kind, NodeKind::Note { .. })
+            && !matches!(from.kind, NodeKind::Note { .. });
+        if note_from_other || !accepts(&to.kind, &by_id).contains(&edge.kind) {
             return Err(OrbitError::NotAccepted {
                 edge: edge.id.clone(),
                 node: title_or_id(to),
@@ -1018,6 +1024,34 @@ mod tests {
             vec![edge("e1", "a", "a", EdgeKind::Context)],
         );
         assert_eq!(validate_graph(&g, &[]), Err(OrbitError::Cycle("e1".into())));
+    }
+
+    #[test]
+    fn note_takes_context_only_from_another_note() {
+        let chain = graph(
+            vec![note("a"), note("b")],
+            vec![edge("e1", "a", "b", EdgeKind::Context)],
+        );
+        assert_eq!(validate_graph(&chain, &[]), Ok(()));
+        let from_agent = graph(
+            vec![agent("x"), note("b")],
+            vec![edge("e1", "x", "b", EdgeKind::Context)],
+        );
+        assert!(matches!(
+            validate_graph(&from_agent, &[]),
+            Err(OrbitError::NotAccepted { .. })
+        ));
+        let cycle = graph(
+            vec![note("a"), note("b")],
+            vec![
+                edge("e1", "a", "b", EdgeKind::Context),
+                edge("e2", "b", "a", EdgeKind::Context),
+            ],
+        );
+        assert!(matches!(
+            validate_graph(&cycle, &[]),
+            Err(OrbitError::Cycle(_))
+        ));
     }
 
     #[test]

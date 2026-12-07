@@ -100,7 +100,7 @@ describe("produces / accepts", () => {
     expect(produces(tests.kind, integrations)).toEqual(["json", "url"]);
     expect(produces(note.kind, integrations)).toEqual(["context", "file"]);
     expect(produces(lint.kind, integrations)).toEqual(["log"]);
-    expect(accepts(note.kind, integrations)).toEqual(["plan", "memory"]);
+    expect(accepts(note.kind, integrations)).toEqual(["plan", "memory", "context"]);
     expect(accepts(claude.kind, integrations)).toEqual([
       "context",
       "diff",
@@ -163,6 +163,8 @@ describe("connectionProblem", () => {
 
   test("nota não recebe nada", () => {
     expect(check("a", "n", "diff")).toBe("notAccepted");
+    // Contexto, só de outra nota (cadeia nota→nota).
+    expect(check("a", "n", "context")).toBe("notAccepted");
   });
 
   test("tipo que a origem não produz", () => {
@@ -290,9 +292,13 @@ describe("tipo da ligação calculado (canvas-3)", () => {
     expect(kinds(logProc, claude)[0]).toBe("log");
   });
 
+  test("cadeia nota→nota: a nota recebe contexto só de outra nota", () => {
+    expect(kinds(note, note)).toEqual(["context"]);
+    expect(kinds(claude, note)).not.toContain("context");
+  });
+
   test("par sem tipo em comum não liga", () => {
     expect(kinds(note, browser)).toEqual([]);
-    expect(kinds(note, note)).toEqual([]);
     // Integração por gatilho de diff: só o diff do agente.
     expect(kinds(claude, lint)).toEqual(["diff"]);
     expect(kinds(note, lint)).toEqual([]);

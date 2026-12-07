@@ -270,6 +270,18 @@ pub fn write_linked(
     write_with(root, path, contents, Links::OwnedTarget, expect)
 }
 
+/// Como [`write_atomic`] (symlink só para dentro de `root`), mas só se no
+/// lugar ainda estiver o que `expect` diz — a nota do Orbit (B5) não grava
+/// por cima de um arquivo que apareceu ou mudou depois da leitura.
+pub fn write_inside(
+    root: &Path,
+    path: &Path,
+    contents: &str,
+    expect: Expect,
+) -> Result<(), String> {
+    write_with(root, path, contents, Links::InsideRoot, expect)
+}
+
 fn write_with(
     root: &Path,
     path: &Path,
