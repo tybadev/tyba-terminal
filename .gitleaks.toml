@@ -14,6 +14,9 @@ regexes = [
   '''gh[pousr]_(abcdefghijklmnopqrstuvwxyz|ABCDEFGHIJKLMNOPQRSTUVWXYZ)0123456789''',
   '''glpat-abcdefghij1234567890''',
   '''AKIAIOSFODNN7EXAMPLE''',
+  # Chave AWS falsa dos testes do compositor do Orbit (src-tauri/src/orbit/compose.rs):
+  # só o alfabeto em sequência, não uma chave.
+  '''AKIAABCDEFGHIJKLMNOP''',
   '''sk-abcdef1234567890ABCDEFghijkl''',
   '''sk-abcdefghij0123456789ABCD''',
   '''abc123def456''',
