@@ -1036,7 +1036,11 @@ impl NoteFiles {
             taken.insert(name_key(&file));
             let cache = cache_of(&raw);
             set_text(graph, id, &cache);
-            plan.front_base.push((key, hash(&cache)));
+            if origin == Origin::Open {
+                plan.front_base_old.push((key, hash(&cache)));
+            } else {
+                plan.front_base.push((key, hash(&cache)));
+            }
             plan.links.push(Link {
                 node_id: id.into(),
                 dir: dir_s.into(),
@@ -1160,7 +1164,7 @@ impl NoteFiles {
             Ok(None) => {
                 set_text(graph, id, db);
                 if origin == Origin::Watch {
-                    if let Some(moved) = self.moved_to(dir, link, base) {
+                    if let Some(moved) = self.moved_to(dir, link, base, &plan.links) {
                         link.file = moved.clone();
                         if let Some(n) = graph.nodes.iter_mut().find(|n| n.id == id) {
                             n.title = title_from_file(&moved);
@@ -1224,8 +1228,12 @@ impl NoteFiles {
             set_text(graph, id, &disk);
             link.hash = disk_hash.clone();
             link.cache_hash = disk_hash.clone();
-            if matches!(origin, Origin::Owner | Origin::Open | Origin::Refresh) {
-                plan.front_base.push((key.clone(), disk_hash));
+            match origin {
+                Origin::Owner => plan.front_base.push((key.clone(), disk_hash)),
+                Origin::Open | Origin::Refresh => {
+                    plan.front_base_old.push((key.clone(), disk_hash))
+                }
+                _ => {}
             }
             return Decision::Ok { missing: false };
         }
@@ -1241,14 +1249,14 @@ impl NoteFiles {
             if !disk_same && db_agreed && !locked {
                 let cache = cache_of(&disk);
                 set_text(graph, id, &cache);
-                match origin {
-                    Origin::Open | Origin::Refresh => {
-                        plan.front_base.push((key.clone(), hash(&cache)))
-                    }
-                    _ => plan
-                        .front_base_old
-                        .push((key.clone(), link.cache_hash.clone())),
-                }
+                // A lista e o abrir nem sempre chegam ao editor (o menu de
+                // grafos chama a lista): a base só entra se não houver uma,
+                // como no watcher. Sem nenhuma, vale o texto entregue.
+                let delivered = match origin {
+                    Origin::Open | Origin::Refresh => hash(&cache),
+                    _ => link.cache_hash.clone(),
+                };
+                plan.front_base_old.push((key.clone(), delivered));
                 link.hash = disk_hash;
                 link.cache_hash = hash(&cache);
                 if origin == Origin::Watch {
@@ -1660,11 +1668,36 @@ impl NoteFiles {
     /// Um `mv` fora: o único `.md` da mesma pasta, sem vínculo de nenhum
     /// grafo, com o mesmo texto que o arquivo sumido tinha. Nota vazia (texto
     /// que qualquer arquivo novo tem) ou mais de um candidato: não segue.
-    fn moved_to(&self, dir: &Path, link: &Link, base: &Path) -> Option<String> {
+    fn moved_to(&self, dir: &Path, link: &Link, base: &Path, decided: &[Link]) -> Option<String> {
         if link.hash == hash("") {
             return None;
         }
-        let claimed = self.claimed(&link.dir);
+        // Outro nó com o mesmo texto também perdeu o arquivo: não dá para
+        // saber de quem é o `.md` novo.
+        let twin_lost = self
+            .store
+            .list_orbit_graphs()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|g| self.store.orbit_note_files(&g.id).unwrap_or_default())
+            .any(|l| {
+                l.dir == link.dir
+                    && l.node_id != link.node_id
+                    && l.hash == link.hash
+                    && !exists(&dir.join(&l.file))
+            });
+        if twin_lost {
+            return None;
+        }
+        // Inclui os vínculos decididos nesta mesma passada (ainda não estão
+        // no banco): dois nós nunca seguem o mesmo arquivo.
+        let mut claimed = self.claimed(&link.dir);
+        claimed.extend(
+            decided
+                .iter()
+                .filter(|l| l.dir == link.dir && l.node_id != link.node_id)
+                .map(|l| name_key(&l.file)),
+        );
         let found: Vec<String> = std::fs::read_dir(dir)
             .ok()?
             .filter_map(|e| e.ok()?.file_name().into_string().ok())

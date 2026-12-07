@@ -298,18 +298,106 @@ fn open_migrates_and_brings_disk_changes() {
     assert_eq!(f.saved_text("n"), "novo\nfora\n");
 }
 
-/// A3: a lista entrega o texto novo e registra a base dele.
+/// A3 (revisto na rodada 4): a lista registra a base do texto que entrega
+/// só se não houver uma — o menu de grafos chama a lista sem levar ao
+/// editor. Sem base nenhuma (app recém-aberto), vale o texto entregue.
 #[test]
 fn refresh_registers_the_base_of_the_text_it_delivers() {
     let f = fx();
-    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.store
+        .save_orbit_graph(&f.graph(vec![note("n", "Plano", "v1")]), true, None)
+        .unwrap();
+    f.open();
+    // "Reinício": nenhuma base registrada.
+    let again = NoteFiles::new(
+        Arc::clone(&f.store),
+        || DEFAULT_ORBIT_NOTES_DIR.into(),
+        |_| {},
+        |_| {},
+    );
     f.write("plano.md", "v2");
-    let delivered = f.refresh();
-    assert_eq!(note_text(&delivered, "n").unwrap(), "v2");
-    // O dono edita o v2 que recebeu, sem base explícita: grava, sem conflito.
-    f.owner_save(with_text(&delivered, "n", "v2 editado"), &[]);
+    let mut stored = f.store.get_orbit_graph("g").unwrap().unwrap();
+    again.refresh(&mut stored, &mut f.persist(true)).unwrap();
+    assert_eq!(note_text(&stored.value, "n").unwrap(), "v2");
+    // O dono edita o v2 que recebeu, sem base explícita: grava.
+    again
+        .owner_save(
+            with_text(&stored.value, "n", "v2 editado"),
+            &HashMap::new(),
+            &mut f.persist(true),
+        )
+        .unwrap();
     assert_eq!(f.read("plano.md"), "v2 editado");
-    assert!(f.take_events().is_empty());
+    // Com base explícita (o contrato do front), também.
+    f.write("plano.md", "v3");
+    let delivered = f.refresh();
+    f.owner_save(
+        with_text(&delivered, "n", "v3 editado"),
+        &[("n", &hash("v3"))],
+    );
+    assert_eq!(f.read("plano.md"), "v3 editado");
+}
+
+/// Rodada 4, item 1: o menu de grafos (refresh) não troca a base do
+/// editor, que segue com v1.
+#[test]
+fn refresh_does_not_move_the_editor_base() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.write("plano.md", "de fora");
+    f.rescan();
+    f.refresh();
+    f.take_events();
+    f.owner_save(with_text(&g, "n", "v1 editado"), &[]);
+    assert_eq!(f.read("plano.md"), "de fora");
+    assert!(matches!(
+        &f.take_events()[..],
+        [NoteEvent::Conflict { disk, mine, .. }] if disk == "de fora" && mine == "v1 editado"
+    ));
+}
+
+/// Rodada 4, item 2: dois nós com o mesmo texto, `a.md` some e `b.md` vira
+/// `w.md` no mesmo intervalo: nenhum dos dois segue (não dá para saber de
+/// quem é), e nunca os dois no mesmo arquivo.
+#[test]
+fn two_twins_never_follow_the_same_moved_file() {
+    let f = fx();
+    f.owner_save(
+        f.graph(vec![note("a", "A", "igual"), note("b", "B", "igual")]),
+        &[],
+    );
+    std::fs::remove_file(f.notes().join("a.md")).unwrap();
+    std::fs::rename(f.notes().join("b.md"), f.notes().join("w.md")).unwrap();
+    f.rescan();
+    let files: Vec<String> = f
+        .store
+        .orbit_note_files("g")
+        .unwrap()
+        .into_iter()
+        .map(|l| l.file)
+        .collect();
+    assert_eq!(files.iter().filter(|n| *n == "w.md").count(), 0);
+    assert!(f.files.is_missing("g", "a"));
+    assert!(f.files.is_missing("g", "b"));
+}
+
+/// Vínculo decidido na mesma passada conta como tomado.
+#[test]
+fn link_decided_in_the_same_pass_is_claimed() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("a", "A", "texto a")]), &[]);
+    let link = f.store.orbit_note_files("g").unwrap().remove(0);
+    let dir = std::fs::canonicalize(f.notes()).unwrap();
+    f.write("w.md", "texto a");
+    std::fs::remove_file(f.notes().join("a.md")).unwrap();
+    let mut other = link.clone();
+    other.node_id = "x".into();
+    other.file = "w.md".into();
+    assert_eq!(
+        f.files.moved_to(&dir, &link, &dir, &[]),
+        Some("w.md".into())
+    );
+    assert_eq!(f.files.moved_to(&dir, &link, &dir, &[other]), None);
 }
 
 #[test]
