@@ -32,6 +32,12 @@ describe("gavetas: uma por vez", () => {
     expect(toggleDrawer({ kind: "ints" }, "roles")).toEqual({ kind: "roles", start: {} });
     expect(toggleDrawer({ kind: "roles", start: {} }, "roles")).toBeNull();
     expect(toggleDrawer({ kind: "vars" }, "vars")).toBeNull();
+    // B4: Moldes é a quarta, e o botão abre na biblioteca (não no formulário).
+    expect(toggleDrawer({ kind: "roles", start: {} }, "molds")).toEqual({
+      kind: "molds",
+      creating: false,
+    });
+    expect(toggleDrawer({ kind: "molds", creating: true }, "molds")).toBeNull();
   });
 });
 

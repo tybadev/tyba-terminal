@@ -8,7 +8,7 @@ import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
 import type { Session } from "../lib/ipc";
-import { seedDraft, type setup } from "./core";
+import { seedDraft, seedMolds, type setup } from "./core";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
 import { GIT_SESSION, REMOTE_DAEMONS, REMOTE_HOSTS, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
 
@@ -39,6 +39,45 @@ async function openComposer() {
   node.click();
   await sleep(200);
   await menu("richInput");
+}
+
+/** Quadro MoldesOrbit: o Orbit aberto e a gaveta Moldes (a quarta da faixa). */
+async function openMolds() {
+  await menu("toggleOrbit");
+  await waitFor(() => document.querySelector('.react-flow__node[data-id="n-rev"]'));
+  await sleep(300);
+  (await waitFor(() => byText("button", /^Moldes$/))).click();
+  await sleep(200);
+}
+
+/** Revisor e Plano selecionados e o clique direito na seleção (M1). */
+async function moldContextMenu() {
+  await menu("toggleOrbit");
+  const rev = await waitFor(() =>
+    document.querySelector<HTMLElement>('.react-flow__node[data-id="n-rev"]'),
+  );
+  await sleep(300);
+  document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "a", metaKey: true, ctrlKey: false, bubbles: true }));
+  await sleep(200);
+  const rect = rev.getBoundingClientRect();
+  rev.dispatchEvent(
+    new MouseEvent("contextmenu", { bubbles: true, clientX: rect.left + 120, clientY: rect.top + 60, button: 2 }),
+  );
+  await sleep(200);
+}
+
+/** Do menu ao formulário da gaveta, com o nome escrito. */
+async function newMold(submit = false) {
+  await moldContextMenu();
+  (await waitFor(() => byText('[role="menuitem"]', /^Salvar como molde/))).click();
+  const input = await waitFor(() => document.querySelector<HTMLInputElement>("#orbit-mold-name"));
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  set.call(input, "revisão-da-api");
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  if (submit) {
+    await sleep(100);
+    input.form?.requestSubmit();
+  }
 }
 
 /** Configurações abertas numa página da lista da direita. */
@@ -279,6 +318,60 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     document
       .querySelector('[role="dialog"] textarea')
       ?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, ctrlKey: true, bubbles: true }));
+  },
+  // Quadro MoldesOrbit. M2: a biblioteca com o primeiro molde aberto.
+  "orbit-molds": () => openMolds(),
+  // V: a biblioteca vazia.
+  "orbit-molds-empty": () => {
+    seedMolds({ empty: true });
+    return openMolds();
+  },
+  // M1: o clique direito na seleção, e o formulário na gaveta.
+  "orbit-molds-ctx": () => moldContextMenu(),
+  "orbit-molds-new": () => newMold(),
+  // M4: o core recusa a pasta fora da pasta do grafo; o erro fica no formulário.
+  "orbit-molds-error": () => {
+    seedMolds({
+      saveError: 'nó "Revisor": a pasta fica fora da pasta do grafo e o molde não leva caminho absoluto',
+    });
+    return newMold(true);
+  },
+  // M3: Aplicar no centro, o aviso com as variáveis e os nós novos selecionados.
+  "orbit-molds-applied": async () => {
+    await openMolds();
+    (await waitFor(() => byText("button", /^Aplicar no centro$/))).click();
+  },
+  // ⌘Z do aviso: os nós saem, a comum intocada sai, a secreta fica (com aviso).
+  "orbit-molds-undo": async () => {
+    await openMolds();
+    (await waitFor(() => byText("button", /^Aplicar no centro$/))).click();
+    (await waitFor(() => byText("button", /desfazer$/))).click();
+  },
+  // Grafo novo, ainda fora do banco: o aplicar salva antes e dá certo.
+  "orbit-molds-unsaved": async () => {
+    seedMolds({ unsaved: true });
+    await openMolds();
+    (await waitFor(() => byText("button", /^Aplicar no centro$/))).click();
+  },
+  // M4: aplicar num grafo sem pasta, no aviso vermelho do canvas.
+  "orbit-molds-apply-error": async () => {
+    seedMolds({ applyError: "o grafo não tem pasta padrão: escolha uma antes de usar molde" });
+    await openMolds();
+    (await waitFor(() => byText("button", /^Aplicar no centro$/))).click();
+  },
+  // M3 (1): a paleta acha o molde.
+  "orbit-molds-palette": async () => {
+    await menu("toggleOrbit");
+    const pane = await waitFor(() => document.querySelector<HTMLElement>(".react-flow__pane"));
+    await sleep(300);
+    const r = pane.getBoundingClientRect();
+    pane.dispatchEvent(
+      new MouseEvent("dblclick", { bubbles: true, clientX: r.left + r.width - 420, clientY: r.top + 140 }),
+    );
+    const input = await waitFor(() => document.querySelector<HTMLInputElement>('input[aria-label="Adicionar nó"]'));
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    set.call(input, "noturna");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
   },
   handoff: () => requestHandoff({ sessionId: ID.claudeApi, from: "claude", turn: TURN_HANDOFF }),
   inbox: async () => {

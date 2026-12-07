@@ -33,6 +33,7 @@ import {
   LockSimple,
   Plug,
   Plus,
+  Stack,
   Stop,
   Trash,
   Users,
@@ -131,6 +132,7 @@ import { ImportDialog } from "./ImportDialog";
 import { OrbitComposer } from "./OrbitComposer";
 import { RolesPanel } from "./RolesPanel";
 import { IntegrationsPanel } from "./IntegrationsPanel";
+import { AppliedNotice, TemplateGhost, TemplatesPanel } from "./TemplatesPanel";
 import { OrbitCanvas, type CreatedView, type OrbitFlowEdge } from "./OrbitCanvas";
 import { RunTimeline } from "./RunTimeline";
 import { TerminalFolderPrompt } from "./TerminalFolderPrompt";
@@ -165,6 +167,21 @@ import { applyPlans, freshPlans, planWriters } from "@/lib/orbitPlan";
 import { deletedNotice } from "@/lib/orbitHandling";
 import { IS_MAC } from "@/lib/platform";
 import { saveTimer } from "@/lib/saveTimer";
+import {
+  TEMPLATE_DRAG_TYPE,
+  applyMark,
+  applyTemplate,
+  centeredAt,
+  deleteTemplate,
+  listTemplates,
+  renameTemplate,
+  saveTemplate,
+  selectionOf,
+  varsOnStep,
+  type AppliedVariables,
+  type ApplyMark,
+  type Template,
+} from "@/lib/orbitTemplate";
 import {
   subagentKey,
   subagentNodeId,
@@ -332,6 +349,7 @@ function OrbitInner({
   const showVars = drawer?.kind === "vars";
   const showInts = drawer?.kind === "ints";
   const showRoles = drawer?.kind === "roles" ? drawer.start : null;
+  const showMolds = drawer?.kind === "molds" ? drawer : null;
   // Minimapa: `null` = sozinho (liga quando o grafo passa da tela, canvas-10).
   const [minimapPref, setMinimapPref] = useState<boolean | null>(null);
   const [overflow, setOverflow] = useState(false);
@@ -353,9 +371,13 @@ function OrbitInner({
   const appliedPlans = useRef(new Map<string, number>());
   const [runView, dispatchRun] = useReducer(runReducer, EMPTY_RUN_VIEW);
   const [now, setNow] = useState(() => Date.now());
-  const [notice, setNotice] = useState<{ text: string; warn: boolean; undo?: boolean } | null>(
-    null,
-  );
+  const [notice, setNotice] = useState<{
+    text: string;
+    warn: boolean;
+    undo?: boolean;
+    /** B4: o aviso de molde aplicado (quadro M3), com Variáveis e ⌘Z. */
+    applied?: { name: string; nodes: number; variables: AppliedVariables };
+  } | null>(null);
   const [importing, setImporting] = useState<{
     path: string;
     preview: ImportPreview;
@@ -393,6 +415,7 @@ function OrbitInner({
         // Outro grafo: o ⌘Z começa do zero (o retrato dele entra no próximo assentar).
         historyRef.current = EMPTY_HISTORY;
         settledRef.current = null;
+        applyMarksRef.current = [];
         setMeta({
           id: graph.id,
           name: graph.name,
@@ -421,12 +444,21 @@ function OrbitInner({
   // por ele e o salvar com debounce leva ao core como qualquer edição.
   const historyRef = useRef(EMPTY_HISTORY);
   const settledRef = useRef<string | null>(null);
+  // B4: o ⌘Z do aviso de molde aplicado vale só até a próxima edição.
+  const appliedFreshRef = useRef(false);
   const settle = useCallback(() => {
     const ns = nodesRef.current;
     if (ns.some((n) => n.dragging || n.resizing)) return;
     const now = graphShot(ns, edgesRef.current);
     const prev = settledRef.current;
-    if (prev !== null && prev !== now) historyRef.current = record(historyRef.current, prev);
+    if (prev !== null && prev !== now) {
+      historyRef.current = record(historyRef.current, prev);
+      // Outra edição depois do aplicar: o ⌘Z dela não é mais o do molde.
+      if (appliedFreshRef.current) {
+        appliedFreshRef.current = false;
+        setNotice((n) => (n?.applied ? null : n));
+      }
+    }
     settledRef.current = now;
   }, []);
   useEffect(() => {
@@ -440,20 +472,51 @@ function OrbitInner({
     setNodes(flow.nodes as OrbitFlowNode[]);
     setEdges(flow.edges);
   };
+  // B4: cada aplicar de molde leva junto as variáveis que ele criou.
+  const applyMarksRef = useRef<ApplyMark[]>([]);
+  // As variáveis mudaram por fora da gaveta (aplicar, ⌘Z): ela relê.
+  const [varsVersion, setVarsVersion] = useState(0);
+  /** As variáveis no passo do ⌘Z/⇧⌘Z; devolve as secretas que ficaram. */
+  const stepVars = (name: string | null, direction: "undo" | "redo"): string[] => {
+    if (!meta) return [];
+    const step = varsOnStep(applyMarksRef.current, name, direction, {
+      variables: meta.variables,
+      secrets: meta.secrets ?? [],
+    });
+    if (!step) return [];
+    setMeta((m) => (m ? { ...m, ...step.vars } : m));
+    setVarsVersion((v) => v + 1);
+    return step.keptSecrets;
+  };
   const undo = () => {
     settle();
-    const back = settledRef.current && undoShot(historyRef.current, settledRef.current);
+    const from = settledRef.current;
+    const back = from && undoShot(historyRef.current, from);
     if (!back) return;
     historyRef.current = back.history;
     applyShot(back.shot);
-    setNotice((n) => (n?.undo ? null : n));
+    appliedFreshRef.current = false;
+    const kept = stepVars(back.step, "undo");
+    setNotice((n) =>
+      kept.length > 0
+        ? {
+            text: t("orbitMoldUndoKept", { count: kept.length, names: kept.join(", ") }),
+            warn: false,
+          }
+        : n?.undo || n?.applied
+          ? null
+          : n,
+    );
   };
   const redo = () => {
     settle();
-    const again = settledRef.current && redoShot(historyRef.current, settledRef.current);
+    const from = settledRef.current;
+    const again = from && redoShot(historyRef.current, from);
     if (!again) return;
     historyRef.current = again.history;
     applyShot(again.shot);
+    appliedFreshRef.current = false;
+    stepVars(again.step, "redo");
   };
   const onRemoved = useCallback(
     (removed: readonly Pick<OrbitNode, "title" | "kind">[]) => {
@@ -898,6 +961,108 @@ function OrbitInner({
       .catch(() => {});
   };
 
+  // ------------------------------------------------------------ moldes (B4)
+
+  // A biblioteca é da máquina: lê ao abrir a tela e de novo ao abrir a gaveta.
+  const [templates, setTemplates] = useState<Template[]>([]);
+  const moldsOpen = showMolds !== null;
+  useEffect(() => {
+    void listTemplates()
+      .then(setTemplates)
+      .catch(() => {});
+  }, [moldsOpen]);
+  const byName = (list: Template[]) =>
+    [...list].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+
+  /** Salvar como molde: o pendente vai antes (o core lê o grafo do banco). */
+  const saveMold = async (name: string): Promise<Template> => {
+    if (!meta) throw new Error(t("orbitGraphUntitled"));
+    await flush();
+    const ids = nodesRef.current.filter((n) => n.selected).map((n) => n.id);
+    const saved = await saveTemplate(meta.id, ids, name);
+    setTemplates((list) => byName([...list.filter((x) => x.id !== saved.id), saved]));
+    return saved;
+  };
+  const renameMold = async (id: string, name: string) => {
+    await renameTemplate(id, name);
+    setTemplates((list) => byName(list.map((x) => (x.id === id ? { ...x, name: name.trim() } : x))));
+  };
+  const deleteMold = async (id: string) => {
+    await deleteTemplate(id);
+    setTemplates((list) => list.filter((x) => x.id !== id));
+  };
+
+  /**
+   * Aplica o molde com o canto em `at` (no grafo). Contrato com o core: o
+   * pendente vai antes, o debounce que sobrar é cancelado e a tela adota o
+   * grafo devolvido, com os nós novos selecionados. O passo entra no ⌘Z
+   * junto com as variáveis que ele criou.
+   */
+  const applyMold = async (templateId: string, at: { x: number; y: number }) => {
+    if (!meta) return;
+    const graphId = meta.id;
+    const tpl = templates.find((x) => x.id === templateId);
+    try {
+      // Grafo novo e vazio ainda não foi para o banco: o core lê de lá.
+      await flush(true);
+      settle();
+      const before = settledRef.current ?? graphShot(nodesRef.current, edgesRef.current);
+      const res = await applyTemplate(graphId, templateId, at);
+      // Trocou de grafo no meio: o core já gravou o molde no grafo de antes
+      // (ele aparece lá ao voltar); nada do que está à vista muda.
+      if (graphIdRef.current !== graphId) return;
+      saveTimerRef.current.cancel();
+      const graph = res.graph;
+      const fresh = new Set(res.nodeIds);
+      const flow = toFlow(graph);
+      const ns = flow.nodes.map((n) => ({ ...n, selected: fresh.has(n.id) })) as OrbitFlowNode[];
+      const nextMeta = {
+        id: graph.id,
+        name: graph.name,
+        dir: graph.dir,
+        variables: graph.variables,
+        secrets: graph.secrets ?? [],
+        groups: graph.groups,
+      };
+      lastSaved.current = JSON.stringify(fromFlow(nextMeta, ns, flow.edges));
+      // As notas novas já têm `.md` gravado pelo core: o texto não é edição do dono.
+      for (const n of graph.nodes) {
+        if (fresh.has(n.id) && n.kind.type === "note") noteFiles.seen(n.id, n.kind.markdown);
+      }
+      const after = graphShot(ns, flow.edges);
+      // O passo leva nome: só o ⌘Z/⇧⌘Z dele mexe nas variáveis do molde.
+      const step = `apply-${crypto.randomUUID()}`;
+      historyRef.current = record(historyRef.current, before, step);
+      settledRef.current = after;
+      applyMarksRef.current = [...applyMarksRef.current, applyMark(step, res.variables, graph)];
+      appliedFreshRef.current = true;
+      setMeta(nextMeta);
+      setVarsVersion((v) => v + 1);
+      setNodes(ns);
+      setEdges(flow.edges);
+      noteFiles.refresh();
+      setError(null);
+      setNotice({
+        text: "",
+        warn: false,
+        applied: { name: tpl?.name ?? "", nodes: res.nodeIds.length, variables: res.variables },
+      });
+    } catch (e) {
+      // Quadro M4: a falha vai para o aviso vermelho do canvas; o grafo não muda.
+      if (graphIdRef.current === graphId) setError(String(e));
+    }
+  };
+  // Arrastando da gaveta: o molde e onde está o ponteiro (a pegada tracejada).
+  const canvasArea = useRef<HTMLDivElement>(null);
+  const [dragMold, setDragMold] = useState<Template | null>(null);
+  const [ghostAt, setGhostAt] = useState<{ x: number; y: number } | null>(null);
+  const applyMoldAtCenter = (tpl: Template) => {
+    const rect = canvasArea.current?.getBoundingClientRect();
+    if (!rect) return;
+    const mid = screenToFlowPosition({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
+    void applyMold(tpl.id, centeredAt(mid, tpl.nodes));
+  };
+
   const exportFile = async () => {
     if (!meta) return;
     try {
@@ -943,7 +1108,18 @@ function OrbitInner({
     setNotice({ text: t("orbitImported"), warn: false });
   };
 
+  const dropTemplate = (e: DragEvent) => {
+    const tpl = templates.find((x) => x.id === e.dataTransfer.getData(TEMPLATE_DRAG_TYPE));
+    setGhostAt(null);
+    setDragMold(null);
+    if (!tpl || (e.target as Element).closest("[data-orbit-sheet]")) return;
+    e.preventDefault();
+    const at = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+    void applyMold(tpl.id, centeredAt(at, tpl.nodes));
+  };
+
   const dropIntegration = (e: DragEvent) => {
+    if (e.dataTransfer.types.includes(TEMPLATE_DRAG_TYPE)) return dropTemplate(e);
     const integrationId = e.dataTransfer.getData(INTEGRATION_DRAG_TYPE);
     const integration = integrations.find((i) => i.id === integrationId);
     // Soltar em cima da própria gaveta não cria nó.
@@ -991,6 +1167,14 @@ function OrbitInner({
     }),
     [nodeModels, edges],
   );
+  // B4: a seleção do canvas, para a prévia do molde novo.
+  const moldSelection = useMemo(() => {
+    const ids = new Set(nodes.filter((n) => n.selected).map((n) => n.id));
+    return {
+      ...selectionOf(graph.nodes, graph.edges, ids),
+      titleOf: (id: string) => graph.nodes.find((n) => n.id === id)?.title || id,
+    };
+  }, [nodes, graph]);
   // O que o canvas mostra: o grafo e, no run rodando, os nós que o
   // orquestrador criou (efêmeros) com as ligações url deles.
   const createdNow = useMemo(() => ephemeralCreated(run), [run]);
@@ -1365,13 +1549,26 @@ function OrbitInner({
         <div
           className="relative flex min-h-0 flex-1"
           onDragOver={(e) => {
+            if (e.dataTransfer.types.includes(TEMPLATE_DRAG_TYPE)) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+              // Por cima da gaveta não aplica: a pegada some.
+              const overSheet = (e.target as Element).closest("[data-orbit-sheet]");
+              const rect = e.currentTarget.getBoundingClientRect();
+              setGhostAt(overSheet ? null : { x: e.clientX - rect.left, y: e.clientY - rect.top });
+              return;
+            }
             if (!e.dataTransfer.types.includes(INTEGRATION_DRAG_TYPE)) return;
             e.preventDefault();
             e.dataTransfer.dropEffect = "copy";
           }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setGhostAt(null);
+          }}
           onDrop={dropIntegration}
         >
           <div
+            ref={canvasArea}
             className="relative flex min-w-0 flex-1"
             // Gavetas 8 abaixo da faixa, que cresce quando a placa da direita desce.
             style={{ "--orbit-strip-bottom": `${14 + stripHeight + 12}px` } as CSSProperties}
@@ -1398,6 +1595,9 @@ function OrbitInner({
                   foreground={!covered && !showInts && importing === null && !askTerminal}
                   onCardApprovals={cardApprovals}
                   onAddTerminal={addTerminal}
+                  templates={templates}
+                  onApplyTemplate={(id, at) => void applyMold(id, at)}
+                  onSaveTemplate={() => setDrawer({ kind: "molds", creating: true })}
                 />
               </NoteFilesContext.Provider>
             ) : (
@@ -1615,6 +1815,15 @@ function OrbitInner({
                         {t("orbitRoles")}
                         {!!showRoles && <Check size={13} className="ml-auto" />}
                       </DropdownMenuItem>
+                      <DropdownMenuItem
+                        className="gap-2 text-xs"
+                        disabled={!meta}
+                        onSelect={() => setDrawer((d) => toggleDrawer(d, "molds"))}
+                      >
+                        <Stack size={13} />
+                        {t("orbitMolds")}
+                        {!!showMolds && <Check size={13} className="ml-auto" />}
+                      </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
                 ) : (
@@ -1682,6 +1891,21 @@ function OrbitInner({
                       >
                         <Users size={16} />
                         {strip < 1 && t("orbitRoles")}
+                      </button>
+                    </StripTip>
+                    <StripTip label={t("orbitMolds")} on={strip >= 1}>
+                      <button
+                        type="button"
+                        aria-label={strip >= 1 ? t("orbitMolds") : undefined}
+                        disabled={!meta}
+                        aria-pressed={!!showMolds}
+                        aria-expanded={!!showMolds}
+                        aria-controls="orbit-molds"
+                        onClick={() => setDrawer((d) => toggleDrawer(d, "molds"))}
+                        className={ico(strip >= 1)}
+                      >
+                        <Stack size={16} />
+                        {strip < 1 && t("orbitMolds")}
                       </button>
                     </StripTip>
                   </>
@@ -1782,6 +2006,7 @@ function OrbitInner({
             )}
             {showVars && meta && (
               <VariablesPanel
+                key={varsVersion}
                 graphId={meta.id}
                 variables={meta.variables}
                 secrets={meta.secrets ?? []}
@@ -1828,6 +2053,24 @@ function OrbitInner({
                 onClose={() => setDrawer(null)}
               />
             )}
+            {showMolds && meta && (
+              <TemplatesPanel
+                templates={templates}
+                graphDir={meta.dir}
+                selection={moldSelection}
+                creating={showMolds.creating}
+                onCreating={(creating) => setDrawer({ kind: "molds", creating })}
+                onSave={saveMold}
+                onRename={renameMold}
+                onDelete={deleteMold}
+                onApplyCenter={applyMoldAtCenter}
+                onDragTemplate={(tpl) => {
+                  setDragMold(tpl);
+                  if (!tpl) setGhostAt(null);
+                }}
+                onClose={() => setDrawer(null)}
+              />
+            )}
           </div>
           {opened && (
             <SubagentPanel
@@ -1844,7 +2087,22 @@ function OrbitInner({
               onClose={() => setAskDelete(false)}
             />
           )}
-          {notice?.undo ? (
+          {dragMold && ghostAt && <TemplateGhost template={dragMold} at={ghostAt} zoom={zoom} />}
+          {notice?.applied ? (
+            // Quadro M3: o que o molde mudou, com Variáveis e o ⌘Z.
+            <AppliedNotice
+              applied={notice.applied}
+              mod={mod}
+              onVariables={() => setDrawer({ kind: "vars" })}
+              onUndo={() => {
+                // Edição ainda por assentar também conta: aí o botão não desfaz.
+                settle();
+                if (appliedFreshRef.current) undo();
+                else setNotice(null);
+              }}
+              onClose={() => setNotice(null)}
+            />
+          ) : notice?.undo ? (
             // Quadro OrbitManuseio 4: a pílula embaixo, com o desfazer do ⌘Z.
             <div
               role="status"

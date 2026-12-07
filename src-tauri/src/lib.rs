@@ -11815,6 +11815,11 @@ fn orbit_save_template(
         .list_orbit_integrations()
         .map_err(|e| e.to_string())?;
     let roles = state.store.list_orbit_roles().map_err(|e| e.to_string())?;
+    let templates = state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())?;
+    orbit::template::check_name_free(&templates, &name, None).map_err(|e| e.to_string())?;
     let template = orbit::template::from_selection(
         &stored.value,
         &integrations,
@@ -11843,6 +11848,11 @@ fn orbit_rename_template(
         .get_orbit_template(&id)
         .map_err(|e| e.to_string())?
         .ok_or("molde não encontrado")?;
+    let templates = state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())?;
+    orbit::template::check_name_free(&templates, &name, Some(&id)).map_err(|e| e.to_string())?;
     template.name = name.trim().to_string();
     state
         .store
@@ -11858,9 +11868,21 @@ fn orbit_delete_template(state: State<'_, AppState>, id: String) -> Result<(), S
         .map_err(|e| e.to_string())
 }
 
+/// O que `orbit_apply_template` devolve: o grafo gravado (a tela o adota),
+/// os ids dos nós novos (ficam selecionados) e o que mudou nas variáveis
+/// (o aviso e o ⌘Z).
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OrbitTemplateApplied {
+    graph: orbit::Graph,
+    node_ids: Vec<String>,
+    variables: orbit::template::AppliedVariables,
+}
+
 /// Aplica o molde no grafo com o canto de cima à esquerda em `at`: nós e
 /// ligações com ids novos, pasta sob a do grafo. Valida e grava; devolve o
-/// grafo novo. O front grava o que está no debounce antes.
+/// grafo novo, os nós novos e as variáveis. O front grava o que está no
+/// debounce antes.
 #[tauri::command]
 fn orbit_apply_template(
     app: AppHandle,
@@ -11869,7 +11891,7 @@ fn orbit_apply_template(
     graph_id: String,
     template_id: String,
     at: orbit::Position,
-) -> Result<orbit::Graph, String> {
+) -> Result<OrbitTemplateApplied, String> {
     let template = state
         .store
         .get_orbit_template(&template_id)
@@ -11882,7 +11904,7 @@ fn orbit_apply_template(
         .ok_or("grafo não encontrado")?;
     let before = stored.value.clone();
     let mut graph = stored.value;
-    orbit::template::apply(&template, &mut graph, at, || {
+    let applied = orbit::template::apply(&template, &mut graph, at, || {
         uuid::Uuid::new_v4().to_string()
     })
     .map_err(|e| e.to_string())?;
@@ -11904,7 +11926,11 @@ fn orbit_apply_template(
         },
     )?;
     runs.graph_saved(&graph);
-    Ok(graph)
+    Ok(OrbitTemplateApplied {
+        graph,
+        node_ids: applied.node_ids,
+        variables: applied.variables,
+    })
 }
 
 /// O que o dono faz num grupo (B3): agrupar a seleção, renomear, pôr e
