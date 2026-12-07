@@ -858,7 +858,7 @@ export interface FlowEdgeLike {
  * resto do nó sai do `data`.
  */
 export function fromFlow(
-  base: Pick<Graph, "id" | "name" | "dir" | "variables" | "secrets">,
+  base: Pick<Graph, "id" | "name" | "dir" | "variables" | "secrets" | "groups">,
   nodes: readonly Pick<FlowNode, "id" | "position" | "width" | "height" | "data">[],
   edges: readonly FlowEdgeLike[],
 ): Graph {
@@ -868,6 +868,8 @@ export function fromFlow(
     dir: base.dir,
     variables: { ...base.variables },
     ...(base.secrets ? { secrets: [...base.secrets] } : {}),
+    // Grupos (B3): a tela ainda não os edita, só os devolve ao core.
+    ...(base.groups ? { groups: base.groups.map((g) => ({ ...g, members: [...g.members] })) } : {}),
     nodes: nodes.map((n) => ({
       ...n.data.node,
       id: n.id,
@@ -1599,9 +1601,12 @@ export const runDiscardNode = (runId: string, nodeId: string) =>
 export const runRestartNode = (runId: string, nodeId: string) =>
   invoke<void>("orbit_run_restart_node", { runId, nodeId });
 
-/** "↻ o que falhou" do grupo: volta os membros que rodaram de novo. */
+/** "↻ o que falhou" do grupo: quem rodou de novo e quem não subiu, com o motivo. */
 export const runRerunGroup = (runId: string, groupId: string) =>
-  invoke<string[]>("orbit_run_rerun_group", { runId, groupId });
+  invoke<{ rerun: string[]; refused: { nodeId: string; reason: string }[] }>(
+    "orbit_run_rerun_group",
+    { runId, groupId },
+  );
 
 export const runGet = (runId: string) => invoke<Run | null>("orbit_run_get", { runId });
 

@@ -12396,10 +12396,12 @@ async fn orbit_compose_send_group(
             .iter()
             .find(|g| g.id == group_id)
             .ok_or("o grupo não existe mais no grafo")?;
+        // Só nó Agente, como o `compose_target` do B2.
         let members: Vec<orbit::Node> = group
             .members
             .iter()
             .filter_map(|m| graph.nodes.iter().find(|n| &n.id == m).cloned())
+            .filter(|n| matches!(n.kind, orbit::NodeKind::Agent { .. }))
             .collect();
         orbit::compose::send_to_group(&drafts, &graph_id, &group_id, &members, &draft, |node| {
             compose_send_node(app, &state, &graph, node, &draft)
@@ -12445,15 +12447,15 @@ fn orbit_integration_test(
 }
 
 /// "↻ o que falhou" do grupo (B3, G6): roda de novo só os membros que
-/// falharam ou pararam no run aberto, cada um numa tentativa nova; o
-/// destino que esperava o grupo volta a aguardar. Devolve os membros que
-/// subiram. Fora da main thread, como o ↻ do nó.
+/// falharam no run aberto (o parado com ■ fica), cada um numa tentativa
+/// nova; o destino que esperava o grupo volta a aguardar. Devolve quem
+/// subiu e quem não, com o motivo. Fora da main thread, como o ↻ do nó.
 #[tauri::command]
 async fn orbit_run_rerun_group(
     app: AppHandle,
     run_id: String,
     group_id: String,
-) -> Result<Vec<String>, String> {
+) -> Result<orbit::run::GroupRerun, String> {
     off_main(app, move |app, _state| {
         app.state::<orbit::run::SharedRuns>()
             .rerun_failed_members(&run_id, &group_id)

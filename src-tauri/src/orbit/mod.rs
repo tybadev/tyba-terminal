@@ -442,6 +442,10 @@ pub enum OrbitError {
     GroupToOwnMember(String),
     #[error("ligação {0}: a saída do grupo não leva diff")]
     GroupDiff(String),
+    #[error("ligação {0}: o grupo não escreve plano (cada membro sobrescreveria o do outro)")]
+    GroupPlan(String),
+    #[error("grupo \"{group}\": o agente \"{node}\" aparece duas vezes")]
+    DuplicateMember { group: String, node: String },
 }
 
 /// O título do nó entra no bloco que outro agente recebe ("mensagem de

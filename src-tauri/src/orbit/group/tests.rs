@@ -243,6 +243,27 @@ fn validation_runs_on_the_unfolded_graph() {
 }
 
 #[test]
+fn plan_out_of_a_group_and_a_repeated_member_are_refused() {
+    let mut g = scene();
+    g.nodes.push(note("plano"));
+    g.edges.push(edge("p", "grp", "plano", EdgeKind::Plan));
+    assert_eq!(
+        validate_graph(&g, &[]),
+        Err(OrbitError::GroupPlan("p".into()))
+    );
+
+    let mut g = scene();
+    g.groups[0].members.push("a".into());
+    assert_eq!(
+        validate_graph(&g, &[]),
+        Err(OrbitError::DuplicateMember {
+            group: "Revisão em banda".into(),
+            node: "a".into()
+        })
+    );
+}
+
+#[test]
 fn ungroup_keeps_the_frame_edges_as_per_member_edges() {
     let mut g = scene();
     let before = expanded_edges(&g);

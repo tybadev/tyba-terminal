@@ -1696,6 +1696,22 @@ pub struct Input {
     pub from: Option<String>,
 }
 
+/// O "↻ o que falhou" do grupo ([`Runs::rerun_failed_members`]): quem
+/// subiu de novo e quem não subiu, com o motivo.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRerun {
+    pub rerun: Vec<String>,
+    pub refused: Vec<RerunRefused>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RerunRefused {
+    pub node_id: String,
+    pub reason: String,
+}
+
 /// Copia as entradas para `in/`. Origem sem valor vira arquivo vazio.
 pub fn materialize(in_dir: &Path, inputs: &[Input]) -> std::io::Result<Vec<PathBuf>> {
     let names = input_file_names(
@@ -7065,15 +7081,13 @@ impl<H: RunHost> Runs<H> {
 
     /// "↻ o que falhou" do grupo (B3, G6): roda de novo, cada um numa
     /// tentativa nova ([`Runs::restart_node`]), só os membros do grupo que
-    /// falharam ou pararam neste run. Os prontos e os que rodam ficam. Quem
-    /// esperava o grupo volta a aguardar (`unskip_dependents`) e roda quando
-    /// todos tiverem valor. O grupo é o do grafo salvo (o dono pode ter
-    /// mudado os membros com o run aberto). Devolve os membros que subiram.
-    pub fn rerun_failed_members(
-        &self,
-        run_id: &str,
-        group_id: &str,
-    ) -> Result<Vec<String>, String> {
+    /// falharam neste run (dono, 2026-12-07: o parado com ■ fica parado).
+    /// Os prontos e os que rodam ficam. Quem esperava o grupo volta a
+    /// aguardar (`unskip_dependents`) e roda quando todos tiverem valor. O
+    /// grupo é o do grafo salvo (o dono pode ter mudado os membros com o run
+    /// aberto). Um membro que não sobe não segura os outros: a resposta diz
+    /// quem subiu e quem não, com o motivo.
+    pub fn rerun_failed_members(&self, run_id: &str, group_id: &str) -> Result<GroupRerun, String> {
         let graph_id = self
             .active
             .lock()
@@ -7094,25 +7108,27 @@ impl<H: RunHost> Runs<H> {
             group
                 .members
                 .iter()
-                .filter(|m| {
-                    matches!(
-                        a.sched.status(m),
-                        Some(NodeStatus::Failed | NodeStatus::Stopped)
-                    )
-                })
+                .filter(|m| a.sched.status(m) == Some(NodeStatus::Failed))
                 .cloned()
                 .collect()
         };
         if failed.is_empty() {
             return Err(format!(
-                "nenhum agente do grupo \"{}\" falhou ou parou",
+                "nenhum agente do grupo \"{}\" falhou",
                 group.name.trim()
             ));
         }
-        for member in &failed {
-            self.restart_node(run_id, member)?;
+        let mut out = GroupRerun::default();
+        for member in failed {
+            match self.restart_node(run_id, &member) {
+                Ok(()) => out.rerun.push(member),
+                Err(reason) => out.refused.push(RerunRefused {
+                    node_id: member,
+                    reason,
+                }),
+            }
         }
-        Ok(failed)
+        Ok(out)
     }
 
     /// [`Runs::restart_node`] com quem reiniciou: `None` é o dono, `Some`
@@ -9064,19 +9080,41 @@ fn prepare_start(a: &Active, id: &str) -> Option<Start> {
         NodeKind::Integration { integration_id, .. } => a.integrations.get(integration_id).cloned(),
         _ => None,
     };
-    let inputs = a
+    let incoming: Vec<&Edge> = a
         .graph
         .edges
         .iter()
         .filter(|e| e.to == id && e.kind.carries_data())
+        .collect();
+    // O membro de grupo é nomeado no prompt, com rótulo único ("Claude",
+    // "Claude · 2"): membros da paleta costumam ter o mesmo título (B3).
+    let member_title = |from: &str| {
+        super::group::group_of(&a.graph, from)?;
+        a.graph
+            .nodes
+            .iter()
+            .find(|n| n.id == from)
+            .map(super::title_or_id)
+    };
+    let mut members: Vec<(&str, String)> = Vec::new();
+    for e in &incoming {
+        if members.iter().all(|(m, _)| *m != e.from) {
+            if let Some(title) = member_title(&e.from) {
+                members.push((e.from.as_str(), title));
+            }
+        }
+    }
+    let labels: HashMap<&str, String> = members
+        .iter()
+        .map(|(m, _)| *m)
+        .zip(super::compose::unique_labels(
+            members.iter().map(|(_, t)| t.as_str()),
+        ))
+        .collect();
+    let inputs = incoming
+        .iter()
         .map(|e| Input {
-            from: super::group::group_of(&a.graph, &e.from).and_then(|_| {
-                a.graph
-                    .nodes
-                    .iter()
-                    .find(|n| n.id == e.from)
-                    .map(super::title_or_id)
-            }),
+            from: labels.get(e.from.as_str()).cloned(),
             kind: e.kind,
             source: a
                 .sched
@@ -19929,7 +19967,8 @@ mod tests {
         assert_eq!(r.nodes["c"].status, NodeStatus::Skipped, "{r:?}");
 
         let rerun = runs.rerun_failed_members(&run.id, "grp").unwrap();
-        assert_eq!(rerun, ["a"]);
+        assert_eq!(rerun.rerun, ["a"]);
+        assert!(rerun.refused.is_empty());
         let r = wait_attempt(&runs, &run.id, "a", 1, NodeStatus::Running);
         assert_eq!(r.nodes["c"].status, NodeStatus::Waiting, "{r:?}");
         assert_eq!(r.nodes["b"].attempt, 0, "o pronto não roda de novo");
@@ -19937,8 +19976,11 @@ mod tests {
         turn(&sa2)(AgentTurn::Done {
             text: Some("a: token em log".into()),
         });
-        wait_status(&runs, &run.id, "c", NodeStatus::Running);
-
+        // `running` vem antes do spawn: espera a largada de c.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !host.agents.lock().iter().any(|l| l.title == "c") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let launches = host.agents.lock().clone();
         let lc = launches.iter().find(|l| l.title == "c").unwrap();
         assert!(
@@ -19963,6 +20005,57 @@ mod tests {
         );
         // Sem diff na saída do grupo: só o contexto chegou.
         assert!(!lc.prompt.contains("diff.patch"), "{}", lc.prompt);
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Membros com o mesmo título (o "Claude" da paleta) chegam com rótulo
+    /// único no prompt do destino; o membro parado com ■ não entra no "↻ o
+    /// que falhou" (dono, 2026-12-07).
+    #[cfg(unix)]
+    #[test]
+    fn same_titled_members_get_unique_labels_and_stopped_ones_stay_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let work = test_repo(dir.path());
+        let mut g = grouped(&work);
+        g.nodes.push(agent("d", "Revise os testes."));
+        g.groups[0].members.push("d".into());
+        for n in g.nodes.iter_mut().filter(|n| n.id != "c") {
+            n.title = "Claude".into();
+        }
+        store.save_orbit_graph(&g, true, None).unwrap();
+        let (runs, host, _app) = pty_runs_on(dir.path().join("runs"), Arc::clone(&store));
+        let run = runs.start_now(g.clone(), vec![]).unwrap();
+        // `running` vem antes do spawn: espera o turno de c fechar.
+        wait_orchestrating(&runs, &run.id, "c");
+        let launches = host.agents.lock().clone();
+        let lc = launches.iter().find(|l| l.title == "c").unwrap();
+        for (file, who) in [
+            ("context.md", "Claude"),
+            ("context-2.md", "Claude · 2"),
+            ("context-3.md", "Claude · 3"),
+        ] {
+            let line = format!("in/{file} (contexto de {who})");
+            assert!(lc.prompt.contains(&line), "{line}\n{}", lc.prompt);
+        }
+        assert!(
+            lc.prompt.contains("Contexto de Claude · 3:"),
+            "{}",
+            lc.prompt
+        );
+        runs.stop(&run.id).unwrap();
+
+        // ■ num membro: o destino é pulado, e o ↻ do grupo não o sobe.
+        *host.defer_turn.lock() = true;
+        let run = runs.start_now(g, vec![]).unwrap();
+        runs.stop_one(&run.id, "a").unwrap();
+        wait_status(&runs, &run.id, "c", NodeStatus::Skipped);
+        let err = runs.rerun_failed_members(&run.id, "grp").unwrap_err();
+        assert!(err.contains("nenhum agente"), "{err}");
+        assert_eq!(
+            runs.get(&run.id).unwrap().nodes["a"].status,
+            NodeStatus::Stopped
+        );
         runs.stop(&run.id).unwrap();
     }
 

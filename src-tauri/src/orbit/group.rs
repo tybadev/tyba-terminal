@@ -168,6 +168,12 @@ pub(crate) fn check(graph: &Graph) -> Result<(), OrbitError> {
                     node: title_or_id(node),
                 });
             }
+            if group.members.iter().filter(|m| *m == member).count() > 1 {
+                return Err(OrbitError::DuplicateMember {
+                    group: group_name(group),
+                    node: title_or_id(node),
+                });
+            }
             if !seen.insert(member.as_str()) {
                 return Err(OrbitError::MemberInTwoGroups(title_or_id(node)));
             }
@@ -187,6 +193,9 @@ pub(crate) fn check(graph: &Graph) -> Result<(), OrbitError> {
             }
             (Some(_), None) if edge.kind == EdgeKind::Diff => {
                 return Err(OrbitError::GroupDiff(edge.id.clone()))
+            }
+            (Some(_), None) if edge.kind == EdgeKind::Plan => {
+                return Err(OrbitError::GroupPlan(edge.id.clone()))
             }
             _ => {}
         }

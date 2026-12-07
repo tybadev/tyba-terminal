@@ -62,7 +62,8 @@ export const composeSend = (graphId: string, nodeId: string, draft: Draft) =>
 /** Envio para o grupo (G5): quem recebeu, quem ficou e por quê. */
 export interface GroupSent {
   sent: string[];
-  left: { nodeId: string; title: string; reason: string }[];
+  /** `kept`: o texto ficou no rascunho dele (falso se já tinha rascunho próprio). */
+  left: { nodeId: string; title: string; reason: string; kept: boolean }[];
   total: number;
   /** "enviado para N de M". */
   message: string;
