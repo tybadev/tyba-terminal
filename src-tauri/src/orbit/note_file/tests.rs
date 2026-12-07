@@ -64,6 +64,7 @@ fn locked(id: &str, title: &str, text: &str) -> Node {
 impl Fx {
     fn graph(&self, nodes: Vec<Node>) -> Graph {
         Graph {
+            groups: Vec::new(),
             id: "g".into(),
             name: "grafo".into(),
             dir: self.root.to_string_lossy().into_owned(),

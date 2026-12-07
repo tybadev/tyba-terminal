@@ -11497,13 +11497,15 @@ fn orbit_save_graph(
     views: State<'_, orbit::browser::BrowserViews>,
     runs: State<'_, orbit::run::SharedRuns>,
     notes: State<'_, orbit::note_file::SharedNoteFiles>,
-    graph: orbit::Graph,
+    mut graph: orbit::Graph,
     note_bases: Option<std::collections::HashMap<String, String>>,
 ) -> Result<(), String> {
     let integrations = state
         .store
         .list_orbit_integrations()
         .map_err(|e| e.to_string())?;
+    // Nó apagado sai do grupo; o grupo que fica vazio some com as ligações.
+    orbit::group::prune(&mut graph);
     orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
     let before = state
         .store
@@ -11905,6 +11907,51 @@ fn orbit_apply_template(
     Ok(graph)
 }
 
+/// O que o dono faz num grupo (B3): agrupar a seleção, renomear, pôr e
+/// tirar membro, reordenar e desagrupar ([`orbit::group::GroupOp`]). O core
+/// aplica no grafo gravado, valida e grava; devolve o grafo novo. O front
+/// grava o que está no debounce antes e adota o grafo devolvido, como no
+/// molde.
+#[tauri::command]
+fn orbit_group_edit(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    graph_id: String,
+    op: orbit::group::GroupOp,
+) -> Result<orbit::Graph, String> {
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    let before = stored.value.clone();
+    let mut graph = stored.value;
+    orbit::group::apply(&mut graph, op, || uuid::Uuid::new_v4().to_string())
+        .map_err(|e| e.to_string())?;
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+    app.state::<orbit::note_file::SharedNoteFiles>().core_save(
+        Some(&before),
+        &mut graph,
+        stored.consented,
+        &mut |g| {
+            state
+                .store
+                .save_orbit_graph(g, stored.consented, None)
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    let mut stripped = graph.clone();
+    orbit::secret::strip(&mut stripped);
+    runs.graph_saved(&stripped);
+    app.state::<orbit::compose::Drafts>().retain(&graph);
+    Ok(graph)
+}
+
 /// ▶ Executar. Recusa no core grafo importado e não confirmado, e revalida o
 /// grafo antes de rodar — o banco não é prova de que ele ainda é válido.
 /// Fora da main thread: parar o run anterior e gravar o novo não seguram a
@@ -12271,41 +12318,92 @@ async fn orbit_compose_send(
         // O que vai é o que fica guardado se o envio falhar (tetos inclusos).
         drafts.set(&graph_id, &node_id, draft.clone())?;
         let (graph, node) = compose_target(&state, &graph_id, &node_id)?;
-        let session = app
-            .state::<orbit::run::SharedRuns>()
-            .live_session(&graph_id, &node_id)
-            .ok_or_else(|| format!("{} não está rodando: o rascunho fica guardado", node.title))?;
-        let sid: SessionId = session
-            .parse()
-            .map_err(|_| format!("sessão inválida: {session}"))?;
-        let multiline = rich_input_pastes(&state, sid)?;
-        let mentions = orbit::compose::live_mentions(&draft.text, &draft.mentions);
-        let resolved = compose_resolve(app, &state, &graph, &node, mentions)?;
-        let text = orbit::compose::assemble(&draft.text, &resolved, multiline)?;
-        // A primeira conferência que passa libera a colagem.
-        let pasted = std::cell::Cell::new(false);
-        let refusal = || -> Result<(), String> {
-            let status = state
-                .sessions
-                .get(sid)
-                .map(|s| s.status)
-                .ok_or("o agente não está mais rodando: o rascunho fica guardado")?;
-            let pending = state.owner_input.get(&session).pending;
-            if let Some(why) = orbit::compose::send_refusal(&status, pending) {
-                return Err(why.to_string());
-            }
-            pasted.set(true);
-            Ok(())
-        };
-        let sent = inject_rich_input_guarded(&state, sid, &text, true, &refusal);
-        // Colou e não enviou: o texto no terminal conta como do dono, pendente.
-        if sent.is_ok() || pasted.get() {
-            state
-                .owner_input
-                .record_rich(&session, sent.is_ok(), approvals::now_ms());
-        }
-        sent?;
+        compose_send_node(app, &state, &graph, &node, &draft)?;
         Ok(drafts.clear(&graph_id, &node_id))
+    })
+    .await?
+}
+
+/// O envio protegido do compositor para um nó Agente (B2): monta o texto
+/// com o que cada menção leva e cola com Enter, conferindo o estado do
+/// agente antes da colagem e antes do Enter. Não mexe no rascunho.
+fn compose_send_node(
+    app: &AppHandle,
+    state: &AppState,
+    graph: &orbit::Graph,
+    node: &orbit::Node,
+    draft: &orbit::compose::Draft,
+) -> Result<(), String> {
+    let session = app
+        .state::<orbit::run::SharedRuns>()
+        .live_session(&graph.id, &node.id)
+        .ok_or_else(|| format!("{} não está rodando: o rascunho fica guardado", node.title))?;
+    let sid: SessionId = session
+        .parse()
+        .map_err(|_| format!("sessão inválida: {session}"))?;
+    let multiline = rich_input_pastes(state, sid)?;
+    let mentions = orbit::compose::live_mentions(&draft.text, &draft.mentions);
+    let resolved = compose_resolve(app, state, graph, node, mentions)?;
+    let text = orbit::compose::assemble(&draft.text, &resolved, multiline)?;
+    // A primeira conferência que passa libera a colagem.
+    let pasted = std::cell::Cell::new(false);
+    let refusal = || -> Result<(), String> {
+        let status = state
+            .sessions
+            .get(sid)
+            .map(|s| s.status)
+            .ok_or("o agente não está mais rodando: o rascunho fica guardado")?;
+        let pending = state.owner_input.get(&session).pending;
+        if let Some(why) = orbit::compose::send_refusal(&status, pending) {
+            return Err(why.to_string());
+        }
+        pasted.set(true);
+        Ok(())
+    };
+    let sent = inject_rich_input_guarded(state, sid, &text, true, &refusal);
+    // Colou e não enviou: o texto no terminal conta como do dono, pendente.
+    if sent.is_ok() || pasted.get() {
+        state
+            .owner_input
+            .record_rich(&session, sent.is_ok(), approvals::now_ms());
+    }
+    sent
+}
+
+/// Enviar para o grupo (B3, G5): o mesmo texto e as mesmas menções a cada
+/// membro, um por vez, pelo envio protegido do B2 (cada menção resolvida
+/// para a pasta daquele membro). Quem espera o dono, tem texto pendente ou
+/// não tem sessão fica de fora com o rascunho guardado; a resposta diz
+/// "enviado para N de M" e o motivo de cada um que ficou.
+#[tauri::command]
+async fn orbit_compose_send_group(
+    app: AppHandle,
+    graph_id: String,
+    group_id: String,
+    draft: orbit::compose::Draft,
+) -> Result<orbit::compose::GroupSent, String> {
+    off_main(app, move |app, state| {
+        let drafts = app.state::<orbit::compose::Drafts>();
+        drafts.set(&graph_id, &group_id, draft.clone())?;
+        let graph = state
+            .store
+            .get_orbit_graph(&graph_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("grafo não encontrado")?
+            .value;
+        let group = graph
+            .groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .ok_or("o grupo não existe mais no grafo")?;
+        let members: Vec<orbit::Node> = group
+            .members
+            .iter()
+            .filter_map(|m| graph.nodes.iter().find(|n| &n.id == m).cloned())
+            .collect();
+        orbit::compose::send_to_group(&drafts, &graph_id, &group_id, &members, &draft, |node| {
+            compose_send_node(app, &state, &graph, node, &draft)
+        })
     })
     .await?
 }
@@ -12344,6 +12442,23 @@ fn orbit_integration_test(
     orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
     orbit::validate_integration(&integration.value).map_err(|e| e.to_string())?;
     runs.test_integration(graph, integration.value, &node_id)
+}
+
+/// "↻ o que falhou" do grupo (B3, G6): roda de novo só os membros que
+/// falharam ou pararam no run aberto, cada um numa tentativa nova; o
+/// destino que esperava o grupo volta a aguardar. Devolve os membros que
+/// subiram. Fora da main thread, como o ↻ do nó.
+#[tauri::command]
+async fn orbit_run_rerun_group(
+    app: AppHandle,
+    run_id: String,
+    group_id: String,
+) -> Result<Vec<String>, String> {
+    off_main(app, move |app, _state| {
+        app.state::<orbit::run::SharedRuns>()
+            .rerun_failed_members(&run_id, &group_id)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -14661,6 +14776,7 @@ pub fn run() {
             orbit_rename_template,
             orbit_delete_template,
             orbit_apply_template,
+            orbit_group_edit,
             orbit_note_states,
             orbit_note_resolve,
             orbit_note_rewrite,
@@ -14674,12 +14790,14 @@ pub fn run() {
             orbit_drafts,
             orbit_compose_files,
             orbit_compose_send,
+            orbit_compose_send_group,
             orbit_compose_goes,
             orbit_integration_test,
             orbit_run_stop,
             orbit_run_stop_node,
             orbit_run_discard_node,
             orbit_run_restart_node,
+            orbit_run_rerun_group,
             orbit_run_get,
             orbit_node_log,
             orbit_node_log_whole,

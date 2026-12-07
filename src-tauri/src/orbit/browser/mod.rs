@@ -1607,6 +1607,7 @@ mod tests {
             dir: dir.into(),
         };
         let graph = Graph {
+            groups: Vec::new(),
             id: "g".into(),
             name: "g".into(),
             dir: "/ws".into(),
@@ -1933,6 +1934,7 @@ mod tests {
             )
         };
         let graph = |nodes: Vec<Node>| Graph {
+            groups: Vec::new(),
             id: "g".into(),
             name: "g".into(),
             dir: "/ws".into(),

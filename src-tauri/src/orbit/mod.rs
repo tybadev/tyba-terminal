@@ -14,6 +14,7 @@ pub mod compose;
 pub mod env;
 pub mod export;
 pub mod failure;
+pub mod group;
 pub mod integration;
 pub mod log;
 pub mod mcp;
@@ -59,6 +60,12 @@ pub struct Graph {
     pub nodes: Vec<Node>,
     #[serde(default)]
     pub edges: Vec<Edge>,
+    /// Grupos (B3): molduras sobre nós Agente. Uma ligação pode ter o grupo
+    /// numa ponta; o core a desdobra numa por membro antes de validar e de
+    /// rodar ([`group::expanded_edges`]). Grafo de antes dos grupos: vazio
+    /// (e sem grupo nada sai no arquivo nem no banco).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<group::Group>,
     /// Substituem `{{nome}}` em `prompt`, `command` e `script` antes de rodar
     /// e viram env nos terminais do grafo ([`env`]).
     #[serde(default)]
@@ -403,6 +410,38 @@ pub enum OrbitError {
          plano, memória, conversa e controla não valem para ele"
     )]
     OpencodeWithoutOrbitTools { edge: String, node: String },
+    #[error("grupo sem id")]
+    EmptyGroupId,
+    #[error("id de grupo repetido ou igual ao de um nó: {0}")]
+    DuplicateGroup(String),
+    #[error("nome do grupo \"{group}\": {reason}")]
+    InvalidGroupName { group: String, reason: String },
+    #[error("grupo não encontrado: {0}")]
+    UnknownGroup(String),
+    #[error("o grupo \"{0}\" está sem agentes")]
+    EmptyGroup(String),
+    #[error("o grupo \"{0}\" passa do teto de {max} agentes", max = group::MAX_GROUP_MEMBERS)]
+    GroupTooLarge(String),
+    #[error("selecione ao menos dois nós Agente para agrupar")]
+    GroupTooSmall,
+    #[error("grupo \"{group}\": o nó {node} não existe no grafo")]
+    UnknownGroupMember { group: String, node: String },
+    #[error("grupo \"{group}\": só nó Agente entra num grupo (\"{node}\" não é)")]
+    GroupMemberNotAgent { group: String, node: String },
+    #[error("o agente \"{0}\" já está num grupo: um agente fica em um grupo só")]
+    MemberInTwoGroups(String),
+    #[error("grupo \"{group}\": \"{node}\" não é membro dele")]
+    NotAMember { group: String, node: String },
+    #[error("grupo \"{0}\": a nova ordem tem que ter os mesmos agentes do grupo")]
+    GroupOrder(String),
+    #[error("ligação {0}: não liga um grupo a outro grupo")]
+    GroupToGroup(String),
+    #[error(
+        "ligação {0}: liga o grupo a um agente dele (os membros não conversam entre si pelo grupo)"
+    )]
+    GroupToOwnMember(String),
+    #[error("ligação {0}: a saída do grupo não leva diff")]
+    GroupDiff(String),
 }
 
 /// O título do nó entra no bloco que outro agente recebe ("mensagem de
@@ -677,7 +716,20 @@ pub fn validate_graph(graph: &Graph, integrations: &[Integration]) -> Result<(),
 /// DAG e texto (inclusive as pastas) sem caractere de controle. Não olha se a
 /// pasta existe nem se é absoluta: o arquivo importado traz a pasta de outra
 /// máquina, e a importação pede a pasta antes de gravar.
+///
+/// Grupos (B3): primeiro as regras da moldura ([`group::check`]); depois
+/// tudo isto vale para o grafo já desdobrado, com uma ligação por membro no
+/// lugar da do grupo — tetos, tipos aceitos, conversa repetida e ciclo.
 pub fn validate_structure(graph: &Graph, integrations: &[Integration]) -> Result<(), OrbitError> {
+    group::check(graph)?;
+    if graph.groups.is_empty() {
+        return validate_flat(graph, integrations);
+    }
+    validate_flat(&group::expand(graph), integrations)
+}
+
+/// [`validate_structure`] de um grafo sem ligação de grupo.
+fn validate_flat(graph: &Graph, integrations: &[Integration]) -> Result<(), OrbitError> {
     if graph.id.trim().is_empty() {
         return Err(OrbitError::EmptyGraphId);
     }
@@ -972,6 +1024,7 @@ mod tests {
 
     fn graph(nodes: Vec<Node>, edges: Vec<Edge>) -> Graph {
         Graph {
+            groups: Vec::new(),
             id: "g-1".into(),
             name: "teste".into(),
             dir: "/tmp/repo".into(),

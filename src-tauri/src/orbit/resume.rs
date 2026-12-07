@@ -181,6 +181,7 @@ mod tests {
 
     fn graph(nodes: Vec<Node>) -> Graph {
         Graph {
+            groups: Vec::new(),
             id: "g-1".into(),
             name: "grafo".into(),
             dir: "/tmp".into(),

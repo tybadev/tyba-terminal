@@ -647,6 +647,7 @@ mod tests {
         let mut variables = BTreeMap::new();
         variables.insert("alvo".into(), "main".into());
         let graph = Graph {
+            groups: Vec::new(),
             id: "g-1".into(),
             name: "revisão".into(),
             dir: "/tmp/repo".into(),
@@ -1081,6 +1082,43 @@ mod tests {
         let imported = parse_import(old.as_bytes()).unwrap();
         let n = imported.graph.nodes.iter().find(|n| n.id == "n").unwrap();
         assert!(matches!(n.kind, NodeKind::Note { locked: false, .. }));
+    }
+
+    /// B3: o grupo viaja no arquivo, com a ligação na forma do grupo; o
+    /// arquivo de antes dos grupos abre sem eles; e a regra do grupo vale
+    /// já na prévia.
+    #[test]
+    fn round_trip_keeps_groups_and_their_edges() {
+        let (mut graph, integrations) = sample();
+        let a = graph.nodes.iter().find(|n| n.id == "a").cloned().unwrap();
+        graph.nodes.push(node("a2", a.kind.clone()));
+        graph.groups.push(crate::orbit::group::Group {
+            id: "grp".into(),
+            name: "Revisão em banda".into(),
+            members: vec!["a".into(), "a2".into()],
+        });
+        graph.edges.push(Edge {
+            id: "gn".into(),
+            from: "n".into(),
+            to: "grp".into(),
+            kind: EdgeKind::Context,
+        });
+        let (text, _) = export_toml(&graph, &integrations, &[]).unwrap();
+        assert!(text.contains("[[graph.groups]]"), "{text}");
+        assert!(text.contains("to = \"grp\""), "{text}");
+        let imported = parse_import(text.as_bytes()).unwrap();
+        assert_eq!(imported.graph, graph);
+
+        let (old, _) = export_toml(&sample().0, &integrations, &[]).unwrap();
+        assert!(!old.contains("groups"), "{old}");
+        assert!(parse_import(old.as_bytes())
+            .unwrap()
+            .graph
+            .groups
+            .is_empty());
+
+        let bad = text.replace("from = \"n\"", "from = \"a\"");
+        assert!(parse_import(bad.as_bytes()).is_err());
     }
 
     #[test]

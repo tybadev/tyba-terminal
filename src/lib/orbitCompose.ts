@@ -59,6 +59,19 @@ export const composeFiles = (graphId: string, query: string, limit: number) =>
 export const composeSend = (graphId: string, nodeId: string, draft: Draft) =>
   invoke<string[]>("orbit_compose_send", { graphId, nodeId, draft });
 
+/** Envio para o grupo (G5): quem recebeu, quem ficou e por quê. */
+export interface GroupSent {
+  sent: string[];
+  left: { nodeId: string; title: string; reason: string }[];
+  total: number;
+  /** "enviado para N de M". */
+  message: string;
+  drafts: string[];
+}
+
+export const composeSendGroup = (graphId: string, groupId: string, draft: Draft) =>
+  invoke<GroupSent>("orbit_compose_send_group", { graphId, groupId, draft });
+
 /** A linha "chega ao…": o core resolve as menções como no envio. */
 export const composeGoes = (graphId: string, nodeId: string, draft: Draft) =>
   invoke<Goes>("orbit_compose_goes", { graphId, nodeId, draft });
