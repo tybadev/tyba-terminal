@@ -12,7 +12,9 @@ export type CanvasKey =
   | "zoomActual"
   | "fit"
   | "palette"
-  | "focusTerminal";
+  | "focusTerminal"
+  /** B3: ⌘G agrupa os Agentes selecionados (⌘⇧G é o compositor). */
+  | "group";
 
 type KeyLike = Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey"> & {
   code?: string;
@@ -53,6 +55,8 @@ export function canvasKey(e: KeyLike, isMac: boolean): CanvasKey | null {
       return "zoomActual";
     case "k":
       return "palette";
+    case "g":
+      return "group";
     default:
       return null;
   }

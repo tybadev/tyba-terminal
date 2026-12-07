@@ -3,7 +3,14 @@
 // o mesmo `fromFlow` que vai ao core — voltar a um retrato é trocar o canvas
 // por ele, e o salvar com debounce leva a volta ao banco como qualquer edição.
 
-import { fromFlow, toFlow, type FlowEdgeLike, type FlowNode, type Graph } from "./orbit";
+import {
+  fromFlow,
+  toFlow,
+  type FlowEdgeLike,
+  type FlowNode,
+  type Graph,
+  type OrbitGroup,
+} from "./orbit";
 
 /** Quantos passos o ⌘Z alcança. */
 export const HISTORY_LIMIT = 100;
@@ -84,19 +91,31 @@ export function redo(h: History, current: string): Step | null {
 
 const NO_META = { id: "", name: "", dir: "", variables: {} };
 
-/** O retrato do canvas: só nós e ligações (nome e variáveis têm o próprio campo). */
+/**
+ * O retrato do canvas: nós, ligações e os grupos (B3) — nome e variáveis têm
+ * o próprio campo. O grupo entra porque a ligação dele aponta para o id do
+ * grupo: um retrato com a ligação e sem o grupo faria o core recusar todo
+ * salvar (contrato do gate do core B3). Sem grupo, o retrato é o de antes.
+ */
 export function graphShot(
   nodes: readonly Pick<FlowNode, "id" | "position" | "width" | "height" | "data">[],
   edges: readonly FlowEdgeLike[],
+  groups?: readonly OrbitGroup[],
 ): string {
   const g = fromFlow(NO_META, nodes, edges);
-  return JSON.stringify({ nodes: g.nodes, edges: g.edges });
+  return JSON.stringify(
+    groups && groups.length > 0
+      ? { nodes: g.nodes, edges: g.edges, groups: groups.map((x) => ({ ...x, members: [...x.members] })) }
+      : { nodes: g.nodes, edges: g.edges },
+  );
 }
 
-/** O retrato de volta em nós e ligações do canvas. */
-export function restoreShot(shot: string): ReturnType<typeof toFlow> {
-  const { nodes, edges } = JSON.parse(shot) as Pick<Graph, "nodes" | "edges">;
-  return toFlow({ ...NO_META, nodes, edges });
+/** O retrato de volta em nós e ligações do canvas, e os grupos dele (vazio: nenhum). */
+export function restoreShot(
+  shot: string,
+): ReturnType<typeof toFlow> & { groups: OrbitGroup[] } {
+  const { nodes, edges, groups } = JSON.parse(shot) as Pick<Graph, "nodes" | "edges" | "groups">;
+  return { ...toFlow({ ...NO_META, nodes, edges }), groups: groups ?? [] };
 }
 
 /** Ids dos nós que saíram de `before` para `after` (o aviso "Nó apagado · Desfazer"). */
@@ -121,7 +140,7 @@ export function keepInHistory(h: History, shot: string, ids: ReadonlySet<string>
   const nodes = kept.nodes.filter((n) => ids.has(n.id));
   const edges = kept.edges.filter((e) => ids.has(e.from) || ids.has(e.to));
   const adopt = (s: string): string => {
-    const g = JSON.parse(s) as Pick<Graph, "nodes" | "edges">;
+    const g = JSON.parse(s) as Pick<Graph, "nodes" | "edges" | "groups">;
     const have = new Set(g.nodes.map((n) => n.id));
     const addNodes = nodes.filter((n) => !have.has(n.id));
     for (const n of addNodes) have.add(n.id);
@@ -130,7 +149,8 @@ export function keepInHistory(h: History, shot: string, ids: ReadonlySet<string>
       (e) => !haveEdges.has(e.id) && have.has(e.from) && have.has(e.to),
     );
     if (addNodes.length === 0 && addEdges.length === 0) return s;
-    return JSON.stringify({ nodes: [...g.nodes, ...addNodes], edges: [...g.edges, ...addEdges] });
+    // Os grupos do retrato ficam como estão (o retrato segue inteiro).
+    return JSON.stringify({ ...g, nodes: [...g.nodes, ...addNodes], edges: [...g.edges, ...addEdges] });
   };
   return { ...h, past: h.past.map(adopt), future: h.future.map(adopt) };
 }
@@ -156,7 +176,7 @@ export function plansInHistory(h: History, shot: string, ids: ReadonlySet<string
       changed = true;
       return { ...n, kind };
     });
-    return changed ? JSON.stringify({ nodes, edges: g.edges }) : s;
+    return changed ? JSON.stringify({ ...g, nodes }) : s;
   };
   const adopted = keepInHistory(h, shot, ids);
   return { ...adopted, past: adopted.past.map(withText), future: adopted.future.map(withText) };
