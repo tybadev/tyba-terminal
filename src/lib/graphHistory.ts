@@ -13,29 +13,73 @@ export interface History {
   past: readonly string[];
   /** Retratos desfeitos, o próximo do ⇧⌘Z no fim. */
   future: readonly string[];
+  /**
+   * A identidade de cada passo, paralela a `past` e `future` (`null` = passo
+   * sem nome). Só existe quando algum passo tem nome: hoje, o aplicar molde
+   * (B4), cujo ⌘Z leva junto as variáveis que ele criou.
+   */
+  steps?: { past: readonly (string | null)[]; future: readonly (string | null)[] };
 }
 
 export const EMPTY_HISTORY: History = { past: [], future: [] };
 
-/** Uma edição terminou: `previous` (o retrato de antes) entra na pilha e o refazer se perde. */
-export function record(h: History, previous: string): History {
-  if (h.past[h.past.length - 1] === previous) return { past: h.past, future: [] };
+type Steps = NonNullable<History["steps"]>;
+
+function stepsOf(h: History): Steps {
+  return h.steps ?? { past: h.past.map(() => null), future: h.future.map(() => null) };
+}
+
+function withSteps(past: readonly string[], future: readonly string[], steps: Steps): History {
+  const named = steps.past.some((s) => s !== null) || steps.future.some((s) => s !== null);
+  return named ? { past, future, steps } : { past, future };
+}
+
+/**
+ * Uma edição terminou: `previous` (o retrato de antes) entra na pilha e o
+ * refazer se perde. `step` dá nome ao passo (o ⌘Z e o ⇧⌘Z o devolvem).
+ */
+export function record(h: History, previous: string, step?: string): History {
+  const s = stepsOf(h);
+  if (step === undefined && h.past[h.past.length - 1] === previous) {
+    return withSteps(h.past, [], { past: s.past, future: [] });
+  }
   const past = [...h.past, previous];
-  return { past: past.slice(Math.max(0, past.length - HISTORY_LIMIT)), future: [] };
+  const names = [...s.past, step ?? null];
+  const cut = Math.max(0, past.length - HISTORY_LIMIT);
+  return withSteps(past.slice(cut), [], { past: names.slice(cut), future: [] });
+}
+
+/** O passo que o ⌘Z/⇧⌘Z desfez ou refez, com o nome dele (`null` = sem nome). */
+export interface Step {
+  history: History;
+  shot: string;
+  step: string | null;
 }
 
 /** ⌘Z: volta ao retrato anterior; `current` vai para o refazer. `null` = nada a desfazer. */
-export function undo(h: History, current: string): { history: History; shot: string } | null {
+export function undo(h: History, current: string): Step | null {
   const shot = h.past[h.past.length - 1];
   if (shot === undefined) return null;
-  return { history: { past: h.past.slice(0, -1), future: [...h.future, current] }, shot };
+  const s = stepsOf(h);
+  const step = s.past[s.past.length - 1] ?? null;
+  const history = withSteps(h.past.slice(0, -1), [...h.future, current], {
+    past: s.past.slice(0, -1),
+    future: [...s.future, step],
+  });
+  return { history, shot, step };
 }
 
 /** ⇧⌘Z: refaz o último desfeito. `null` = nada a refazer. */
-export function redo(h: History, current: string): { history: History; shot: string } | null {
+export function redo(h: History, current: string): Step | null {
   const shot = h.future[h.future.length - 1];
   if (shot === undefined) return null;
-  return { history: { past: [...h.past, current], future: h.future.slice(0, -1) }, shot };
+  const s = stepsOf(h);
+  const step = s.future[s.future.length - 1] ?? null;
+  const history = withSteps([...h.past, current], h.future.slice(0, -1), {
+    past: [...s.past, step],
+    future: s.future.slice(0, -1),
+  });
+  return { history, shot, step };
 }
 
 const NO_META = { id: "", name: "", dir: "", variables: {} };
@@ -88,7 +132,7 @@ export function keepInHistory(h: History, shot: string, ids: ReadonlySet<string>
     if (addNodes.length === 0 && addEdges.length === 0) return s;
     return JSON.stringify({ nodes: [...g.nodes, ...addNodes], edges: [...g.edges, ...addEdges] });
   };
-  return { past: h.past.map(adopt), future: h.future.map(adopt) };
+  return { ...h, past: h.past.map(adopt), future: h.future.map(adopt) };
 }
 
 /**
@@ -115,5 +159,5 @@ export function plansInHistory(h: History, shot: string, ids: ReadonlySet<string
     return changed ? JSON.stringify({ nodes, edges: g.edges }) : s;
   };
   const adopted = keepInHistory(h, shot, ids);
-  return { past: adopted.past.map(withText), future: adopted.future.map(withText) };
+  return { ...adopted, past: adopted.past.map(withText), future: adopted.future.map(withText) };
 }

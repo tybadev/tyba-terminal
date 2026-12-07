@@ -475,14 +475,13 @@ function OrbitInner({
   // As variáveis mudaram por fora da gaveta (aplicar, ⌘Z): ela relê.
   const [varsVersion, setVarsVersion] = useState(0);
   /** As variáveis no passo do ⌘Z/⇧⌘Z; devolve as secretas que ficaram. */
-  const stepVars = (from: string, to: string): string[] => {
+  const stepVars = (name: string | null, direction: "undo" | "redo"): string[] => {
     if (!meta) return [];
-    const step = varsOnStep(applyMarksRef.current, from, to, {
+    const step = varsOnStep(applyMarksRef.current, name, direction, {
       variables: meta.variables,
       secrets: meta.secrets ?? [],
     });
     if (!step) return [];
-    applyMarksRef.current = step.marks;
     setMeta((m) => (m ? { ...m, ...step.vars } : m));
     setVarsVersion((v) => v + 1);
     return step.keptSecrets;
@@ -495,7 +494,7 @@ function OrbitInner({
     historyRef.current = back.history;
     applyShot(back.shot);
     appliedFreshRef.current = false;
-    const kept = stepVars(from, back.shot);
+    const kept = stepVars(back.step, "undo");
     setNotice((n) =>
       kept.length > 0
         ? {
@@ -515,7 +514,7 @@ function OrbitInner({
     historyRef.current = again.history;
     applyShot(again.shot);
     appliedFreshRef.current = false;
-    stepVars(from, again.shot);
+    stepVars(again.step, "redo");
   };
   const onRemoved = useCallback(
     (removed: readonly Pick<OrbitNode, "title" | "kind">[]) => {
@@ -999,13 +998,17 @@ function OrbitInner({
    */
   const applyMold = async (templateId: string, at: { x: number; y: number }) => {
     if (!meta) return;
+    const graphId = meta.id;
     const tpl = templates.find((x) => x.id === templateId);
     try {
       // Grafo novo e vazio ainda não foi para o banco: o core lê de lá.
       await flush(true);
       settle();
       const before = settledRef.current ?? graphShot(nodesRef.current, edgesRef.current);
-      const res = await applyTemplate(meta.id, templateId, at);
+      const res = await applyTemplate(graphId, templateId, at);
+      // Trocou de grafo no meio: o core já gravou o molde no grafo de antes
+      // (ele aparece lá ao voltar); nada do que está à vista muda.
+      if (graphIdRef.current !== graphId) return;
       saveTimerRef.current.cancel();
       const graph = res.graph;
       const fresh = new Set(res.nodeIds);
@@ -1024,9 +1027,11 @@ function OrbitInner({
         if (fresh.has(n.id) && n.kind.type === "note") noteFiles.seen(n.id, n.kind.markdown);
       }
       const after = graphShot(ns, flow.edges);
-      historyRef.current = record(historyRef.current, before);
+      // O passo leva nome: só o ⌘Z/⇧⌘Z dele mexe nas variáveis do molde.
+      const step = `apply-${crypto.randomUUID()}`;
+      historyRef.current = record(historyRef.current, before, step);
       settledRef.current = after;
-      applyMarksRef.current = [...applyMarksRef.current, applyMark(res.nodeIds, res.variables, graph)];
+      applyMarksRef.current = [...applyMarksRef.current, applyMark(step, res.variables, graph)];
       appliedFreshRef.current = true;
       setMeta(nextMeta);
       setVarsVersion((v) => v + 1);
@@ -1041,7 +1046,7 @@ function OrbitInner({
       });
     } catch (e) {
       // Quadro M4: a falha vai para o aviso vermelho do canvas; o grafo não muda.
-      setError(String(e));
+      if (graphIdRef.current === graphId) setError(String(e));
     }
   };
   // Arrastando da gaveta: o molde e onde está o ponteiro (a pegada tracejada).

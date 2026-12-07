@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
 
+import {
+  EMPTY_HISTORY,
+  HISTORY_LIMIT,
+  plansInHistory,
+  record,
+  redo as redoShot,
+  undo as undoShot,
+} from "./graphHistory";
 import type { NodeKind, OrbitEdge, OrbitNode } from "./orbit";
 import {
   applyMark,
@@ -119,10 +127,10 @@ describe("⌘Z do aplicar tira as variáveis criadas", () => {
   // Retrato da pilha (o formato de `graphShot`): só os ids importam aqui.
   const shot = (...ids: string[]) =>
     JSON.stringify({ nodes: ids.map((id) => ({ id, title: id })), edges: [] });
-  const before = shot("x");
-  const after = shot("x", "a1", "a2");
+  const S0 = shot("x");
+  const S1 = shot("x", "a1", "a2");
   const mark = applyMark(
-    ["a1", "a2"],
+    "apply-1",
     { created: ["MODELO"], secretEmpty: ["GITHUB_TOKEN"], existing: ["API_URL"] },
     { variables: { API_URL: "meu", MODELO: "sonnet", GITHUB_TOKEN: "" } },
   );
@@ -130,89 +138,139 @@ describe("⌘Z do aplicar tira as variáveis criadas", () => {
     variables: { API_URL: "meu", MODELO: "sonnet", GITHUB_TOKEN: "" },
     secrets: ["GITHUB_TOKEN"],
   };
+  // O aplicar na pilha, como a tela grava: o retrato de antes com o nome do passo.
+  const afterApply = record(EMPTY_HISTORY, S0, "apply-1");
 
   test("desfazer tira a comum intocada; a que já existia e a secreta ficam", () => {
-    const step = varsOnStep([mark], after, before, applied);
+    const back = undoShot(afterApply, S1)!;
+    expect(back.step).toBe("apply-1");
+    const step = varsOnStep([mark], back.step, "undo", applied);
     expect(step?.vars).toEqual({
       variables: { API_URL: "meu", GITHUB_TOKEN: "" },
       secrets: ["GITHUB_TOKEN"],
     });
     expect(step?.keptSecrets).toEqual(["GITHUB_TOKEN"]);
-    expect(step?.marks[0].live).toBe(false);
   });
 
   test("secreta preenchida no Keychain e ⌘Z: ela fica", () => {
     // A tela não vê o Keychain: a secreta do molde nunca sai no desfazer.
-    const step = varsOnStep([mark], after, before, applied);
+    const step = varsOnStep([mark], "apply-1", "undo", applied);
     expect(step?.vars.variables).toHaveProperty("GITHUB_TOKEN");
     expect(step?.vars.secrets).toContain("GITHUB_TOKEN");
   });
 
   test("variável comum editada e ⌘Z: fica com a edição", () => {
     const edited = { ...applied, variables: { ...applied.variables, MODELO: "opus" } };
-    expect(varsOnStep([mark], after, before, edited)?.vars.variables.MODELO).toBe("opus");
+    expect(varsOnStep([mark], "apply-1", "undo", edited)?.vars.variables.MODELO).toBe("opus");
   });
 
   test("comum virada secreta pelo dono não sai", () => {
     const secret = { ...applied, secrets: ["GITHUB_TOKEN", "MODELO"] };
-    expect(varsOnStep([mark], after, before, secret)?.vars.variables).toHaveProperty("MODELO");
+    expect(varsOnStep([mark], "apply-1", "undo", secret)?.vars.variables).toHaveProperty("MODELO");
   });
 
   test("refazer põe de volta a que falta, sem pisar na que existe", () => {
-    const undone = varsOnStep([mark], after, before, applied)!;
-    const redo = varsOnStep(undone.marks, before, after, {
-      variables: { API_URL: "outro" },
-      secrets: [],
-    });
+    const redo = varsOnStep([mark], "apply-1", "redo", { variables: { API_URL: "outro" }, secrets: [] });
     expect(redo?.vars).toEqual({ variables: { API_URL: "outro", MODELO: "sonnet" }, secrets: [] });
-    expect(redo?.marks[0].live).toBe(true);
   });
 
   test("⌘Z, o dono cria a variável, ⇧⌘Z e ⌘Z de novo: a do dono fica", () => {
-    const undone = varsOnStep([mark], after, before, applied)!;
+    const undone = varsOnStep([mark], "apply-1", "undo", applied)!;
     // O dono cria MODELO (com outro valor) e a secreta com valor.
     const mine = {
       variables: { ...undone.vars.variables, MODELO: "opus", GITHUB_TOKEN: "" },
       secrets: ["GITHUB_TOKEN"],
     };
-    const redone = varsOnStep(undone.marks, before, after, mine)!;
+    const redone = varsOnStep([mark], "apply-1", "redo", mine)!;
     expect(redone.vars).toEqual(mine);
-    const again = varsOnStep(redone.marks, after, before, redone.vars)!;
+    const again = varsOnStep([mark], "apply-1", "undo", redone.vars)!;
     expect(again.vars.variables).toEqual({ API_URL: "meu", MODELO: "opus", GITHUB_TOKEN: "" });
     expect(again.vars.secrets).toEqual(["GITHUB_TOKEN"]);
   });
 
-  test("outro passo da pilha não mexe nas variáveis", () => {
-    expect(varsOnStep([mark], after, shot("x", "a1", "a2", "y"), applied)).toBeNull();
-    expect(varsOnStep([], after, before, applied)).toBeNull();
-    // Refazer de um aplicar que vale não conta (o ⌫ de todos os nós desfeito).
-    expect(varsOnStep([mark], before, after, applied)).toBeNull();
+  test("passo sem nome ou de outro aplicar não mexe nas variáveis", () => {
+    expect(varsOnStep([mark], null, "undo", applied)).toBeNull();
+    expect(varsOnStep([mark], "apply-2", "undo", applied)).toBeNull();
+    expect(varsOnStep([], "apply-1", "undo", applied)).toBeNull();
+  });
+
+  test("⌫ manual dos nós do molde, ⌘Z e ⇧⌘Z: as variáveis ficam", () => {
+    const S2 = shot("x"); // o dono apaga a1 e a2 à mão
+    const deleted = record(afterApply, S1);
+    const back = undoShot(deleted, S2)!; // ⌘Z do ⌫: S2 → S1
+    expect(back.step).toBeNull();
+    expect(varsOnStep([mark], back.step, "undo", applied)).toBeNull();
+    const again = redoShot(back.history, back.shot)!; // ⇧⌘Z do ⌫: S1 → S2
+    expect(again.shot).toBe(S2);
+    expect(again.step).toBeNull();
+    expect(varsOnStep([mark], again.step, "redo", applied)).toBeNull();
+  });
+
+  test("aplicar cortado pelo limite da pilha nunca mexe nas variáveis", () => {
+    let h = afterApply;
+    for (let i = 0; i < HISTORY_LIMIT; i++) h = record(h, shot("x", "a1", "a2", `m${i}`));
+    expect(h.past.length).toBe(HISTORY_LIMIT);
+    let current = shot("fim");
+    const steps: (string | null)[] = [];
+    for (let back = undoShot(h, current); back; back = undoShot(h, current)) {
+      steps.push(back.step);
+      h = back.history;
+      current = back.shot;
+    }
+    expect(steps).toHaveLength(HISTORY_LIMIT);
+    expect(steps.every((s) => varsOnStep([mark], s, "undo", applied) === null)).toBe(true);
+  });
+
+  test("A, B, desfazer os dois, refazer os dois: cada passo acha o seu aplicar", () => {
+    const S2 = shot("x", "a1", "a2", "b1");
+    const markB = applyMark("apply-2", { created: ["ALVO"], secretEmpty: [], existing: [] }, {
+      variables: { ALVO: "v" },
+    });
+    const h = record(afterApply, S1, "apply-2");
+    const undoB = undoShot(h, S2)!;
+    const undoA = undoShot(undoB.history, undoB.shot)!;
+    expect([undoB.step, undoA.step]).toEqual(["apply-2", "apply-1"]);
+    const redoA = redoShot(undoA.history, undoA.shot)!;
+    const redoB = redoShot(redoA.history, redoA.shot)!;
+    expect([redoA.step, redoB.step]).toEqual(["apply-1", "apply-2"]);
+    expect(varsOnStep([mark, markB], undoB.step, "undo", { variables: { ALVO: "v" }, secrets: [] })?.vars)
+      .toEqual({ variables: {}, secrets: [] });
+  });
+
+  test("aplicar, mover, ⌘Z, ⌘Z: só o segundo ⌘Z é o do aplicar", () => {
+    const moved = shot("x", "a1", "a2", "movido");
+    const h = record(afterApply, S1);
+    const first = undoShot(h, moved)!;
+    const second = undoShot(first.history, first.shot)!;
+    expect(first.step).toBeNull();
+    expect(second.step).toBe("apply-1");
   });
 
   test("o mesmo molde aplicado duas vezes: cada ⌘Z acha o seu aplicar", () => {
     // O segundo aplicar achou as variáveis já criadas: não cria nenhuma.
     const second = applyMark(
-      ["b1", "b2"],
+      "apply-2",
       { created: [], secretEmpty: [], existing: ["MODELO", "GITHUB_TOKEN"] },
       { variables: applied.variables },
     );
-    const twice = shot("x", "a1", "a2", "b1", "b2");
-    const first = varsOnStep([mark, second], twice, after, applied)!;
-    expect(first.vars).toEqual(applied);
-    expect(first.marks.map((m) => m.live)).toEqual([true, false]);
-    const both = varsOnStep(first.marks, after, before, first.vars)!;
-    expect(both.vars.variables).not.toHaveProperty("MODELO");
-    expect(both.marks.map((m) => m.live)).toEqual([false, false]);
+    const h = record(afterApply, S1, "apply-2");
+    const undo2 = undoShot(h, shot("x", "a1", "a2", "b1", "b2"))!;
+    expect(varsOnStep([mark, second], undo2.step, "undo", applied)?.vars).toEqual(applied);
+    const undo1 = undoShot(undo2.history, undo2.shot)!;
+    expect(varsOnStep([mark, second], undo1.step, "undo", applied)?.vars.variables).not.toHaveProperty(
+      "MODELO",
+    );
   });
 
-  test("retratos reescritos pelo run ao vivo ainda acham o aplicar", () => {
+  test("retratos reescritos pelo run ao vivo guardam o nome do passo", () => {
     // `plansInHistory`/`keepInHistory` mudam o texto e somam nós a todo retrato.
-    const rewritten = (...ids: string[]) =>
-      JSON.stringify({
-        nodes: [...ids, "plano"].map((id) => ({ id, title: id, kind: { markdown: "- [x] feito" } })),
-        edges: [],
-      });
-    const step = varsOnStep([mark], rewritten("x", "a1", "a2"), rewritten("x"), applied);
-    expect(step?.vars.variables).not.toHaveProperty("MODELO");
+    const plan = JSON.stringify({
+      nodes: [{ id: "plano", title: "plano", kind: { type: "note", markdown: "- [x] feito" } }],
+      edges: [],
+    });
+    const h = plansInHistory(afterApply, plan, new Set(["plano"]));
+    expect(h.past[0]).not.toBe(S0);
+    const back = undoShot(h, S1)!;
+    expect(back.step).toBe("apply-1");
   });
 });

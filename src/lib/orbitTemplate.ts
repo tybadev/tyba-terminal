@@ -196,13 +196,14 @@ export function dirOutsideNode(message: string): string | null {
 
 /**
  * Um aplicar na pilha do ⌘Z. O retrato da pilha é só de nós e ligações
- * (`graphShot`); as variáveis vão junto por esta marca. O passo se reconhece
- * pelos nós que o aplicar criou, não pelo texto do retrato: o run ao vivo
- * reescreve os retratos da pilha (`plansInHistory`, `keepInHistory`).
+ * (`graphShot`); as variáveis vão junto por esta marca, amarrada ao passo do
+ * histórico pelo nome que ele recebeu no `record` (`graphHistory`). Só o ⌘Z e
+ * o ⇧⌘Z desse passo mexem nas variáveis: o refazer de um ⌫ manual dos mesmos
+ * nós não, e um passo cortado pelo limite da pilha nunca mais volta.
  */
 export interface ApplyMark {
-  /** Os nós que o aplicar criou. */
-  nodeIds: string[];
+  /** O nome do passo do aplicar na pilha do ⌘Z. */
+  step: string;
   /** As variáveis comuns que ele criou, com o valor que deixou. */
   variables: Record<string, string>;
   /**
@@ -210,20 +211,17 @@ export interface ApplyMark {
    * já guardou valor no Keychain, e tirar a variável apagaria esse valor.
    */
   secrets: string[];
-  /** Os nós estão no canvas (o aplicar vale) ou saíram num ⌘Z. */
-  live: boolean;
 }
 
 export function applyMark(
-  nodeIds: readonly string[],
+  step: string,
   applied: AppliedVariables,
   graph: Pick<Graph, "variables">,
 ): ApplyMark {
   return {
-    nodeIds: [...nodeIds],
+    step,
     variables: Object.fromEntries(applied.created.map((n) => [n, graph.variables[n] ?? ""])),
     secrets: [...applied.secretEmpty],
-    live: true,
   };
 }
 
@@ -231,62 +229,40 @@ type Vars = { variables: Record<string, string>; secrets: string[] };
 
 export interface VarsStep {
   vars: Vars;
-  marks: ApplyMark[];
   /** Secretas do aplicar desfeito que ficaram nas variáveis (o aviso diz). */
   keptSecrets: string[];
 }
 
-function shotNodeIds(shot: string): Set<string> {
-  const { nodes } = JSON.parse(shot) as { nodes: { id: string }[] };
-  return new Set(nodes.map((n) => n.id));
-}
-
 /**
- * As variáveis depois de um passo do ⌘Z/⇧⌘Z de `from` para `to`. Desfazer um
- * aplicar (os nós dele saem todos) tira só a variável comum que está como o
- * molde a deixou; editada, virada secreta ou secreta do molde, fica. Refazer
- * (os nós voltam) põe de volta a comum que falta, sem pisar em nenhuma que
- * existe. `null` = o passo não é de nenhum aplicar.
+ * As variáveis depois do ⌘Z (`undo`) ou ⇧⌘Z (`redo`) do passo `step`.
+ * Desfazer um aplicar tira só a variável comum que está como o molde a
+ * deixou; editada, virada secreta ou secreta do molde, fica. Refazer põe de
+ * volta a comum que falta, sem pisar em nenhuma que existe. `null` = o passo
+ * não é de nenhum aplicar.
  */
 export function varsOnStep(
   marks: readonly ApplyMark[],
-  from: string,
-  to: string,
+  step: string | null,
+  direction: "undo" | "redo",
   vars: Vars,
 ): VarsStep | null {
-  if (marks.length === 0) return null;
-  const fromIds = shotNodeIds(from);
-  const toIds = shotNodeIds(to);
-  let next = vars;
-  let changed = false;
-  const keptSecrets: string[] = [];
-  const out = marks.map((m) => {
-    if (m.nodeIds.length === 0) return m;
-    const allFrom = m.nodeIds.every((id) => fromIds.has(id));
-    const noneFrom = m.nodeIds.every((id) => !fromIds.has(id));
-    const allTo = m.nodeIds.every((id) => toIds.has(id));
-    const noneTo = m.nodeIds.every((id) => !toIds.has(id));
-    if (m.live && allFrom && noneTo) {
-      const untouched = (name: string, value: string) =>
-        name in m.variables && !next.secrets.includes(name) && m.variables[name] === value;
-      next = {
-        variables: Object.fromEntries(Object.entries(next.variables).filter(([k, v]) => !untouched(k, v))),
-        secrets: next.secrets,
-      };
-      keptSecrets.push(...m.secrets.filter((s) => s in next.variables));
-      changed = true;
-      return { ...m, live: false };
-    }
-    if (!m.live && noneFrom && allTo) {
-      const add = Object.keys(m.variables).filter((n) => !(n in next.variables));
-      next = {
-        variables: { ...next.variables, ...Object.fromEntries(add.map((n) => [n, m.variables[n]])) },
-        secrets: next.secrets,
-      };
-      changed = true;
-      return { ...m, live: true };
-    }
-    return m;
-  });
-  return changed ? { vars: next, marks: out, keptSecrets } : null;
+  const m = step === null ? undefined : marks.find((x) => x.step === step);
+  if (!m) return null;
+  if (direction === "undo") {
+    const untouched = (name: string, value: string) =>
+      name in m.variables && !vars.secrets.includes(name) && m.variables[name] === value;
+    const variables = Object.fromEntries(Object.entries(vars.variables).filter(([k, v]) => !untouched(k, v)));
+    return {
+      vars: { variables, secrets: vars.secrets },
+      keptSecrets: m.secrets.filter((s) => s in variables),
+    };
+  }
+  const add = Object.keys(m.variables).filter((n) => !(n in vars.variables));
+  return {
+    vars: {
+      variables: { ...vars.variables, ...Object.fromEntries(add.map((n) => [n, m.variables[n]])) },
+      secrets: vars.secrets,
+    },
+    keptSecrets: [],
+  };
 }
