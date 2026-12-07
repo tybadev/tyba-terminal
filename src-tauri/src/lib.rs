@@ -11477,6 +11477,26 @@ fn orbit_delete_integration(state: State<'_, AppState>, id: String) -> Result<()
                 .join(", ")
         ));
     }
+    // O molde também: aplicado, o grafo não validaria.
+    let templates = state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())?;
+    let users: Vec<&str> = templates
+        .iter()
+        .filter(|t| t.uses_integration(&id))
+        .map(|t| t.name.as_str())
+        .collect();
+    if !users.is_empty() {
+        return Err(format!(
+            "em uso no molde {}: apague o molde antes",
+            users
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     state
         .store
         .delete_orbit_integration(&id)
@@ -11565,8 +11585,137 @@ fn orbit_rename_role(
             .save_orbit_graph(&graph, consented, None)
             .map_err(|e| e.to_string())?;
     }
+    // E os moldes guardados: aplicados, os agentes seguem com o papel.
+    let templates = state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())?;
+    for mut template in templates {
+        if template.rename_role(&from, &to) > 0 {
+            state
+                .store
+                .save_orbit_template(&template)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     runs.role_renamed(&from, &to);
     Ok(())
+}
+
+#[tauri::command]
+fn orbit_list_templates(
+    state: State<'_, AppState>,
+) -> Result<Vec<orbit::template::Template>, String> {
+    state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())
+}
+
+/// Guarda os nós `node_ids` do grafo como molde, com as ligações entre eles.
+/// O core lê o grafo do banco: o front grava o que está no debounce antes.
+/// Pasta vira relativa à do grafo; pasta fora dela recusa.
+#[tauri::command]
+fn orbit_save_template(
+    state: State<'_, AppState>,
+    graph_id: String,
+    node_ids: Vec<String>,
+    name: String,
+) -> Result<orbit::template::Template, String> {
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    // Conteúdo importado sem consentimento não vira molde: aplicado, rodaria.
+    if !stored.consented {
+        return Err(orbit::template::TemplateError::NotConsented.to_string());
+    }
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    let roles = state.store.list_orbit_roles().map_err(|e| e.to_string())?;
+    let template = orbit::template::from_selection(
+        &stored.value,
+        &integrations,
+        &roles,
+        &node_ids,
+        uuid::Uuid::new_v4().to_string(),
+        &name,
+    )
+    .map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_orbit_template(&template)
+        .map_err(|e| e.to_string())?;
+    Ok(template)
+}
+
+#[tauri::command]
+fn orbit_rename_template(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<(), String> {
+    orbit::template::validate_name(&name).map_err(|e| e.to_string())?;
+    let mut template = state
+        .store
+        .get_orbit_template(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or("molde não encontrado")?;
+    template.name = name.trim().to_string();
+    state
+        .store
+        .save_orbit_template(&template)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn orbit_delete_template(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state
+        .store
+        .delete_orbit_template(&id)
+        .map_err(|e| e.to_string())
+}
+
+/// Aplica o molde no grafo com o canto de cima à esquerda em `at`: nós e
+/// ligações com ids novos, pasta sob a do grafo. Valida e grava; devolve o
+/// grafo novo. O front grava o que está no debounce antes.
+#[tauri::command]
+fn orbit_apply_template(
+    state: State<'_, AppState>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    graph_id: String,
+    template_id: String,
+    at: orbit::Position,
+) -> Result<orbit::Graph, String> {
+    let template = state
+        .store
+        .get_orbit_template(&template_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("molde não encontrado")?;
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    let mut graph = stored.value;
+    orbit::template::apply(&template, &mut graph, at, || {
+        uuid::Uuid::new_v4().to_string()
+    })
+    .map_err(|e| e.to_string())?;
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_orbit_graph(&graph, stored.consented, None)
+        .map_err(|e| e.to_string())?;
+    runs.graph_saved(&graph);
+    Ok(graph)
 }
 
 /// ▶ Executar. Recusa no core grafo importado e não confirmado, e revalida o
@@ -14031,6 +14180,11 @@ pub fn run() {
             orbit_save_role,
             orbit_delete_role,
             orbit_rename_role,
+            orbit_list_templates,
+            orbit_save_template,
+            orbit_rename_template,
+            orbit_delete_template,
+            orbit_apply_template,
             orbit_run_start,
             orbit_run_node,
             orbit_integration_test,

@@ -180,6 +180,22 @@ export function openedChipLeft(opened: BrowserOpened | null | undefined, now: nu
   return Math.max(0, opened.at + OPENED_CHIP_MS - now);
 }
 
+/**
+ * Túnel sem id (veio de um molde) que aponta pelo host e pela porta local, e
+ * `other` é esse túnel — como o `find_tunnel` do core acha na execução.
+ */
+export function sameTunnelEndpoint(source: ServiceSource, other: ServiceSource): boolean {
+  return (
+    source.type === "tunnel" &&
+    other.type === "tunnel" &&
+    source.tunnelId === "" &&
+    !!source.hostId &&
+    (source.listenPort ?? 0) > 0 &&
+    source.hostId === other.hostId &&
+    source.listenPort === other.listenPort
+  );
+}
+
 /** O que a fonte aponta, curto: o nome do contêiner, a porta, o túnel. Vazio se nada escolhido. */
 export function sourceDetail(source: ServiceSource): string {
   switch (source.type) {
@@ -370,6 +386,40 @@ export function roleUsage(
   }
   return { nodes, graphs: inGraphs };
 }
+
+// ------------------------------------------------------------- moldes
+
+/**
+ * Molde (partitura): nós guardados para reaplicar em qualquer grafo desta
+ * máquina. A pasta de cada nó é relativa à do grafo de origem (`""` é a
+ * própria) e a posição é relativa ao canto da seleção. Nó de Serviço vem
+ * sem os ids de sessão, túnel e contêiner.
+ */
+export interface Template {
+  id: string;
+  name: string;
+  nodes: OrbitNode[];
+  edges: OrbitEdge[];
+  /** As variáveis que os nós usam; aplicar cria só as que o grafo não tem. */
+  variables: Record<string, string>;
+  /** Nomes secretos de `variables`: o valor vem sempre vazio. */
+  secrets: string[];
+}
+
+export const listTemplates = () => invoke<Template[]>("orbit_list_templates");
+
+/** O core lê o grafo do banco: grave o que está no debounce antes. */
+export const saveTemplate = (graphId: string, nodeIds: string[], name: string) =>
+  invoke<Template>("orbit_save_template", { graphId, nodeIds, name });
+
+export const renameTemplate = (id: string, name: string) =>
+  invoke<void>("orbit_rename_template", { id, name });
+
+export const deleteTemplate = (id: string) => invoke<void>("orbit_delete_template", { id });
+
+/** Aplica com o canto da seleção em `at`; devolve o grafo já gravado. */
+export const applyTemplate = (graphId: string, templateId: string, at: { x: number; y: number }) =>
+  invoke<Graph>("orbit_apply_template", { graphId, templateId, at });
 
 /** A primeira linha com texto das instruções, para a lista do seletor. */
 export const roleSummary = (instructions: string): string =>
