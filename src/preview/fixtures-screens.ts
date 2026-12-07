@@ -893,6 +893,54 @@ export const ORBIT_GROUP_RUN: Run = {
   },
 };
 
+/** G3: a tarefa chegou aos 4; três rodando, o c pronto (o quadro). */
+export const ORBIT_GROUP_RUN_G3: Run = {
+  ...ORBIT_GROUP_RUN,
+  waitingYou: [],
+  liveAgents: [memberSessions.c],
+  nodes: {
+    "g-task": ORBIT_GROUP_RUN.nodes["g-task"],
+    ...Object.fromEntries(
+      (["a", "b", "d"] as const).map((m) => [
+        `g-${m}`,
+        orbitNode({ status: "running", sessionId: memberSessions[m], startedAt: NOW - 90_000 }),
+      ]),
+    ),
+    "g-c": ORBIT_GROUP_RUN.nodes["g-c"],
+    "g-sint": orbitNode({ status: "waiting" }),
+  },
+};
+
+/** G6: três prontos, o c falhou e o sintetizador ficou pulado (o quadro). */
+export const ORBIT_GROUP_RUN_G6: Run = {
+  ...ORBIT_GROUP_RUN,
+  waitingYou: [],
+  liveAgents: [],
+  nodes: {
+    "g-task": ORBIT_GROUP_RUN.nodes["g-task"],
+    ...Object.fromEntries(
+      (["a", "b", "d"] as const).map((m) => [
+        `g-${m}`,
+        orbitNode({
+          status: "done",
+          sessionId: memberSessions[m],
+          startedAt: NOW - 90_000,
+          finishedAt: NOW - 30_000,
+          exitCode: 0,
+        }),
+      ]),
+    ),
+    "g-c": orbitNode({
+      status: "failed",
+      sessionId: memberSessions.c,
+      startedAt: NOW - 90_000,
+      finishedAt: NOW - 40_000,
+      exitCode: 1,
+    }),
+    "g-sint": orbitNode({ status: "skipped" }),
+  },
+};
+
 /** G5: o d ainda não rodou (sem sessão); o b segue esperando você. */
 export const ORBIT_GROUP_RUN_G5: Run = {
   ...ORBIT_GROUP_RUN,

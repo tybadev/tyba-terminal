@@ -31,7 +31,9 @@ import {
   ORBIT_GROUP_GRAPH,
   ORBIT_GROUP_LOOSE,
   ORBIT_GROUP_RUN,
+  ORBIT_GROUP_RUN_G3,
   ORBIT_GROUP_RUN_G5,
+  ORBIT_GROUP_RUN_G6,
   ORBIT_SESSIONS,
   ORBIT_TEMPLATES,
   PANEL_USAGE,
@@ -207,7 +209,7 @@ const groupsPreview = {
 };
 
 /** O cenário dos grupos: o grafo (soltos no G1, agrupado no resto) e o run. */
-export function seedGroups(opts: { loose?: boolean | "agents"; run?: "all" | "g5" | null }): void {
+export function seedGroups(opts: { loose?: boolean | "agents"; run?: "all" | "g3" | "g5" | "g6" | null }): void {
   const graph = structuredClone(opts.loose ? ORBIT_GROUP_LOOSE : ORBIT_GROUP_GRAPH);
   // Só os quatro revisores: o ⌘A seleciona eles e nada mais (G1).
   if (opts.loose === "agents") {
@@ -215,12 +217,13 @@ export function seedGroups(opts: { loose?: boolean | "agents"; run?: "all" | "g5
     graph.edges = [];
   }
   groupsPreview.graph = graph;
-  groupsPreview.run =
-    opts.run === "g5"
-      ? structuredClone(ORBIT_GROUP_RUN_G5)
-      : opts.run === "all"
-        ? structuredClone(ORBIT_GROUP_RUN)
-        : null;
+  const runs = {
+    all: ORBIT_GROUP_RUN,
+    g3: ORBIT_GROUP_RUN_G3,
+    g5: ORBIT_GROUP_RUN_G5,
+    g6: ORBIT_GROUP_RUN_G6,
+  };
+  groupsPreview.run = opts.run ? structuredClone(runs[opts.run]) : null;
 }
 
 type GroupOpPreview = {
@@ -237,6 +240,11 @@ function groupEditPreview(op: GroupOpPreview): Graph {
   const graph = structuredClone(groupsPreview.graph ?? ORBIT_GRAPH);
   const groups = (graph.groups ??= []);
   const g = groups.find((x) => x.id === op.groupId);
+  // Como o core: membro que não está no grafo salvo é recusado.
+  const missing = [...(op.nodeIds ?? []), ...(op.nodeId ? [op.nodeId] : [])].find(
+    (id) => !graph.nodes.some((n) => n.id === id),
+  );
+  if (missing) throw new Error(`nó ${missing} não existe no grafo`);
   if (op.op === "create") {
     groups.push({ id: `grp-${groups.length + 1}`, name: op.name || "Grupo", members: op.nodeIds ?? [] });
   } else if (op.op === "rename" && g) {

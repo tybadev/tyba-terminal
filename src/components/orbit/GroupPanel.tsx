@@ -178,6 +178,10 @@ export function GroupPanel({
                   setDragging(m.id);
                 }}
                 onDragEnd={() => setDragging(null)}
+                // Clique na linha abre a vista do membro, como o ⤢ (decisão do dono).
+                onClick={(e) => {
+                  if (session && !(e.target as Element).closest("button")) setFocusNode(m.id);
+                }}
                 onDragOver={(e) => dragging && e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
@@ -186,7 +190,7 @@ export function GroupPanel({
                 }}
                 className={`grid grid-cols-[12px_8px_minmax(0,1fr)_auto_auto_auto_auto] items-center gap-2.5 rounded-[7px] border border-tyba-border py-[7px] pr-2 pl-2.5 text-[12px] text-tyba-text ${
                   dragging === m.id ? "opacity-50" : ""
-                }`}
+                } ${session ? "cursor-pointer hover:bg-tyba-text/[.03]" : ""}`}
               >
                 <span title={t("orbitGroupReorder")} className="flex cursor-grab text-tyba-text-ghost">
                   <DotsSixVertical size={12} />

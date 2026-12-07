@@ -2146,6 +2146,7 @@ const resources = {
       orbitConnection_notAccepted: "Esse nó não recebe esse tipo de entrada.",
       orbitConnection_duplicate: "Essa ligação já existe.",
       orbitConnection_cycle: "Essa ligação fecharia um ciclo.",
+      orbitUndoInconsistent: "Esse passo deixaria um grupo sem membro ou ligação; não voltei.",
       // B3 · grupos (quadro GruposOrbit G1–G6)
       orbitConnection_groupToGroup: "Um grupo não liga em outro grupo.",
       orbitConnection_groupMember: "O grupo não liga num membro dele.",
@@ -2196,6 +2197,8 @@ const resources = {
       orbitGroupUngroupHint: "Os {{count}} voltam a ser nós soltos no canvas, cada um com as ligações do grupo. Nada para de rodar.",
       orbitWaitingGroup_one: "espera os {{total}} do grupo · {{count}} de {{total}} pronto",
       orbitWaitingGroup_other: "espera os {{total}} do grupo · {{count}} de {{total}} prontos",
+      orbitSkippedGroup: "pulado: {{name}}, do grupo, falhou",
+      orbitGroupFootArrived: "{{name}} chegou aos {{count}}",
       orbitComposeGroups: "Grupos",
       orbitComposeInGroup: "no grupo",
       orbitComposeMemberOnly: "Escolher um membro manda só para ele",
@@ -5452,6 +5455,7 @@ const resources = {
       orbitConnection_notAccepted: "That node doesn't accept this kind of input.",
       orbitConnection_duplicate: "That connection already exists.",
       orbitConnection_cycle: "That connection would close a cycle.",
+      orbitUndoInconsistent: "That step would leave a group without its members or edges; nothing changed.",
       // B3 · groups (GruposOrbit board G1–G6)
       orbitConnection_groupToGroup: "A group can't connect to another group.",
       orbitConnection_groupMember: "A group can't connect to one of its members.",
@@ -5502,6 +5506,8 @@ const resources = {
       orbitGroupUngroupHint: "The {{count}} go back to loose nodes on the canvas, each with the group's connections. Nothing stops running.",
       orbitWaitingGroup_one: "waits for all {{total}} in the group · {{count}} of {{total}} done",
       orbitWaitingGroup_other: "waits for all {{total}} in the group · {{count}} of {{total}} done",
+      orbitSkippedGroup: "skipped: {{name}}, in the group, failed",
+      orbitGroupFootArrived: "{{name}} reached {{count}}",
       orbitComposeGroups: "Groups",
       orbitComposeInGroup: "in group",
       orbitComposeMemberOnly: "Picking a member sends only to it",

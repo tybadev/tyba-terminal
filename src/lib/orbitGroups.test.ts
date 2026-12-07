@@ -26,6 +26,7 @@ import {
   dropTargetAt,
   failedMembers,
   groupAnchor,
+  groupArrival,
   groupConnection,
   groupEdgeChoices,
   groupLinks,
@@ -34,6 +35,7 @@ import {
   groupsConsistent,
   memberState,
   moveMembers,
+  nextWaitingTarget,
   shownEdgeEnds,
   stackAt,
   ungroupLayout,
@@ -280,6 +282,38 @@ describe("o card do grupo (G2)", () => {
     expect(failedMembers(null, grouped().groups![0])).toEqual([]);
   });
 
+  test("destino pulado por membro do grupo que falhou (G6)", () => {
+    const g = grouped();
+    g.nodes[0].title = "revisor-a";
+    const run = runOf({
+      a: nodeRun({ status: "failed" }),
+      b: nodeRun({ status: "done" }),
+      s: nodeRun({ status: "skipped" }),
+    });
+    expect(nodeStatusLabel(g, run, "s")).toEqual({
+      key: "orbitSkippedGroup",
+      params: { name: "revisor-a" },
+    });
+    // Pulado por outro motivo: o rótulo de sempre.
+    const other = runOf({ a: nodeRun({ status: "done" }), s: nodeRun({ status: "skipped" }) });
+    expect(nodeStatusLabel(g, other, "s")).toEqual({ key: "orbitStatus_skipped" });
+  });
+
+  test("rodapé calmo: a nota que entra chegou aos que começaram (G3)", () => {
+    const g = grouped();
+    const note = newNode("n", "tarefa.md", { type: "note", markdown: "" }, { x: -400, y: 0 });
+    const graph = {
+      nodes: [...g.nodes, note],
+      edges: [...g.edges, { id: "in", from: "n", to: "grp", kind: "context" as const }],
+    };
+    const group = g.groups![0];
+    const run = runOf({ a: nodeRun({ status: "running" }), b: nodeRun({ status: "done" }) });
+    expect(groupArrival(graph, run, group)).toEqual({ name: "tarefa.md", count: 2 });
+    expect(groupArrival(graph, null, group)).toBeNull();
+    expect(groupArrival(graph, runOf({ a: nodeRun({ status: "waiting" }) }), group)).toBeNull();
+    expect(groupArrival({ nodes: graph.nodes, edges: g.edges }, run, group)).toBeNull();
+  });
+
   test("o destino espera todos: 'espera os 2 do grupo · 1 de 2 pronto'", () => {
     const run = runOf({
       a: nodeRun({ status: "done" }),
@@ -336,6 +370,45 @@ describe("criar e ligar (G1, G3)", () => {
     expect(groupEdgeChoices([...nodes, proc], [{ id: "x", from: "grp", to: "p", kind: "log" }], groups, ints, "x")).not.toContain("diff");
   });
 
+  test("contra o grafo desdobrado: ciclo na ida e na volta pela ligação do membro", () => {
+    const g = grouped();
+    const ints = new Map();
+    const x = newNode("x", "x", agent, { x: 900, y: 0 });
+    const nodes = [...g.nodes, x];
+    const groups = g.groups!;
+    // a → x já existe: x → grupo fecharia x → a → x.
+    const own = [{ id: "e1", from: "a", to: "x", kind: "context" as const }];
+    expect(groupConnection(nodes, own, groups, ints, "x", "grp")).toEqual({ problem: "cycle" });
+    // x → a já existe: grupo → x fecharia a → x → a.
+    const back = [{ id: "e2", from: "x", to: "a", kind: "context" as const }];
+    expect(groupConnection(nodes, back, groups, ints, "grp", "x")).toEqual({ problem: "cycle" });
+    // Sem grupo nas pontas, o ciclo que passa pelo grupo também conta.
+    const viaGroup = [{ id: "e3", from: "grp", to: "x", kind: "context" as const }];
+    expect(groupConnection(nodes, viaGroup, groups, ints, "x", "a")).toEqual({ problem: "cycle" });
+    // Conversa repetida com a do membro: a etiqueta não oferece "conversa".
+    const talk = [
+      { id: "t1", from: "a", to: "x", kind: "talk" as const },
+      { id: "t2", from: "x", to: "grp", kind: "memory" as const },
+    ];
+    expect(groupEdgeChoices(nodes, talk, groups, ints, "t2")).not.toContain("talk");
+    expect(groupEdgeChoices(nodes, talk, groups, ints, "t2")).toContain("context");
+  });
+
+  test("cada membro com o próprio tipo: OpenCode que não é o primeiro tira o contexto", () => {
+    const g = grouped();
+    const ints = new Map();
+    const oc = newNode("o", "OpenCode", { ...agent, runner: "opencode" } as NodeKind, { x: 0, y: 400 });
+    const nodes = [...g.nodes, oc, newNode("n", "tarefa.md", note, { x: -400, y: 0 })];
+    const groups: OrbitGroup[] = [{ id: "grp", name: "G", members: ["a", "b", "o"] }];
+    // Entrando, o contexto vale para os três (o OpenCode aceita dado).
+    const into = groupConnection(nodes, [], groups, ints, "n", "grp");
+    expect("kind" in into ? into.kind : into.problem).toBe("context");
+    // Do grupo para o sintetizador: o OpenCode só produz diff, que não sai.
+    expect(groupConnection(nodes, [], groups, ints, "grp", "s")).toEqual({ problem: "notAccepted" });
+    const edge = [{ id: "z", from: "s", to: "grp", kind: "context" as const }];
+    expect(groupEdgeChoices(nodes, edge, groups, ints, "z")).not.toContain("talk");
+  });
+
   test("ligação própria do membro sai do card; a de dentro do grupo some", () => {
     const groups: OrbitGroup[] = [{ id: "grp", name: "G", members: ["a", "b"] }];
     const edges = [
@@ -360,6 +433,19 @@ describe("criar e ligar (G1, G3)", () => {
       ["sintetizador", false],
       ["tarefa.md", true],
     ]);
+  });
+});
+
+describe("⌃⇧A com grupo (gate B3, segurança)", () => {
+  test("vai ao card do grupo, nunca ao membro que espera", () => {
+    const groups: OrbitGroup[] = [{ id: "grp", name: "G", members: ["a", "b"] }];
+    const waits = (id: string) => id === "b";
+    // O membro não está na ordem do canvas (é linha do card): o alvo é o card.
+    expect(nextWaitingTarget(["n", "grp", "s"], groups, waits, null)).toBe("grp");
+    expect(nextWaitingTarget(["n", "grp", "s"], groups, waits, "grp")).toBe("grp");
+    // Nó solto que espera segue igual.
+    expect(nextWaitingTarget(["n", "grp", "s"], groups, (id) => id === "s", "grp")).toBe("s");
+    expect(nextWaitingTarget(["n", "grp"], groups, () => false, null)).toBeNull();
   });
 });
 

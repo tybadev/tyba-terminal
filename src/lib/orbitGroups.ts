@@ -12,8 +12,10 @@
 
 import { freeSpot, nodeRect, rightOf, type Rect } from "./graphLayout";
 import {
+  carriesData,
   connectionKinds,
   connectionProblem,
+  edgeHasValue,
   pickConnection,
   shownStatus,
   type ConnectionProblem,
@@ -26,6 +28,7 @@ import {
   type Run,
 } from "./orbit";
 import { composeWaiting, liveRunOf } from "./orbitCompose";
+import { nextWaiting } from "./orbitJump";
 
 /** Teto de membros por grupo (o mesmo `MAX_GROUP_MEMBERS` do core). */
 export const MAX_GROUP_MEMBERS = 8;
@@ -261,18 +264,26 @@ export function dropTargetAt(
 // ------------------------------------------------------- ligações (G3)
 
 /**
- * O grupo como um nó Agente para a conta da ligação: o tipo do primeiro
- * membro, o id e o nome do grupo. O core desdobra a ligação por membro.
+ * As ligações como o core as valida (`expanded_edges`): a de grupo vira uma
+ * por membro (id `<ligação>~<membro>`); as outras passam iguais.
  */
-export function withGroupProxies(
-  nodes: readonly OrbitNode[],
+export function expandGroupEdges(
+  edges: readonly OrbitEdge[],
   groups: readonly OrbitGroup[],
-): OrbitNode[] {
-  const proxies = groups.flatMap((g) => {
-    const first = nodes.find((n) => n.id === g.members[0]);
-    return first ? [{ ...first, id: g.id, title: g.name }] : [];
+): OrbitEdge[] {
+  if (groups.length === 0) return [...edges];
+  return edges.flatMap((e) => {
+    const gFrom = groups.find((g) => g.id === e.from);
+    const gTo = groups.find((g) => g.id === e.to);
+    const g = gFrom ?? gTo;
+    if (!g) return [e];
+    return g.members.map((m) => ({
+      ...e,
+      id: `${e.id}~${m}`,
+      from: gFrom ? m : e.from,
+      to: gTo ? m : e.to,
+    }));
   });
-  return proxies.length ? [...nodes, ...proxies] : [...nodes];
 }
 
 /** O que sai do grupo: nem diff nem plano (decisão 5 do B3; o core recusa). */
@@ -281,8 +292,56 @@ const outOfGroup = (k: EdgeKind) => k !== "diff" && k !== "plan";
 export type GroupConnectionProblem = ConnectionProblem | "groupToGroup" | "groupMember";
 
 /**
+ * Os tipos que valem para cada membro, cada um com o tipo de nó dele (um
+ * OpenCode no meio tira o contexto de todos), na ordem do primeiro par.
+ */
+function memberKinds(
+  nodes: readonly OrbitNode[],
+  pairs: readonly (readonly [string, string])[],
+  integrations: ReadonlyMap<string, Integration>,
+  fromGroup: boolean,
+): EdgeKind[] | null {
+  const lists: EdgeKind[][] = [];
+  for (const [f, t] of pairs) {
+    const source = nodes.find((n) => n.id === f);
+    const target = nodes.find((n) => n.id === t);
+    if (!source || !target) return null;
+    lists.push(connectionKinds(source.kind, target.kind, integrations));
+  }
+  const [first = []] = lists;
+  return first.filter((k) => lists.every((l) => l.includes(k)) && (!fromGroup || outOfGroup(k)));
+}
+
+/**
+ * O problema da ligação desdobrada, como o core a vê: cada par membro↔outro
+ * contra o grafo já desdobrado (ciclo, conversa repetida e repetida com a
+ * ligação própria do membro incluídos).
+ */
+function expandedProblem(
+  nodes: readonly OrbitNode[],
+  expanded: readonly OrbitEdge[],
+  integrations: ReadonlyMap<string, Integration>,
+  pairs: readonly (readonly [string, string])[],
+  kind: EdgeKind,
+): ConnectionProblem | null {
+  let all = [...expanded];
+  for (const [f, t] of pairs) {
+    const problem = connectionProblem(nodes, all, integrations, f, t, kind);
+    if (problem) return problem;
+    all = [...all, { id: `new~${f}~${t}`, from: f, to: t, kind }];
+  }
+  return null;
+}
+
+/** Os pares que a ligação com o grupo `g` vira, um por membro. */
+const pairsOf = (g: OrbitGroup, from: string, to: string, fromGroup: boolean) =>
+  g.members.map((m) => (fromGroup ? ([m, to] as const) : ([from, m] as const)));
+
+/**
  * A ligação que soltar `from` em `to` cria, com o grupo numa ponta: as
- * regras do core (`group::check`) antes das de sempre.
+ * regras do core (`group::check`) e, depois, as de sempre em cada ligação
+ * desdobrada. Sem grupo nenhuma ponta, a conta de sempre sobre o grafo
+ * desdobrado (o ciclo que passa por um grupo conta).
  */
 export function groupConnection(
   nodes: readonly OrbitNode[],
@@ -294,20 +353,19 @@ export function groupConnection(
 ): { kind: EdgeKind } | { problem: GroupConnectionProblem } {
   const gFrom = groups.find((g) => g.id === from);
   const gTo = groups.find((g) => g.id === to);
-  if (!gFrom && !gTo) return pickConnection(nodes, edges, integrations, from, to);
+  const expanded = expandGroupEdges(edges, groups);
+  if (!gFrom && !gTo) return pickConnection(nodes, expanded, integrations, from, to);
   if (gFrom && gTo) return from === to ? { problem: "self" } : { problem: "groupToGroup" };
   if (gFrom?.members.includes(to) || gTo?.members.includes(from)) {
     return { problem: "groupMember" };
   }
-  const all = withGroupProxies(nodes, groups);
-  if (!gFrom) return pickConnection(all, edges, integrations, from, to);
-  const source = all.find((n) => n.id === from);
-  const target = all.find((n) => n.id === to);
-  if (!source || !target) return { problem: "unknownNode" };
-  const kinds = connectionKinds(source.kind, target.kind, integrations).filter(outOfGroup);
+  const g = (gFrom ?? gTo)!;
+  const pairs = pairsOf(g, from, to, gFrom !== undefined);
+  const kinds = memberKinds(nodes, pairs, integrations, gFrom !== undefined);
+  if (kinds === null) return { problem: "unknownNode" };
   if (kinds.length === 0) return { problem: "notAccepted" };
   if (edges.some((e) => e.from === from && e.to === to)) return { problem: "duplicate" };
-  const problem = connectionProblem(all, edges, integrations, from, to, kinds[0]);
+  const problem = expandedProblem(nodes, expanded, integrations, pairs, kinds[0]);
   return problem ? { problem } : { kind: kinds[0] };
 }
 
@@ -321,18 +379,20 @@ export function groupEdgeChoices(
 ): EdgeKind[] {
   const edge = edges.find((e) => e.id === edgeId);
   if (!edge || edge.kind === "plan") return [];
-  const all = withGroupProxies(nodes, groups);
-  const source = all.find((n) => n.id === edge.from);
-  const target = all.find((n) => n.id === edge.to);
-  if (!source || !target) return [];
-  const fromGroup = groups.some((g) => g.id === edge.from);
+  const gFrom = groups.find((g) => g.id === edge.from);
+  const g = gFrom ?? groups.find((x) => x.id === edge.to);
+  if (!g) return [];
+  const pairs = pairsOf(g, edge.from, edge.to, gFrom !== undefined);
+  const kinds = memberKinds(nodes, pairs, integrations, gFrom !== undefined) ?? [];
+  const others = edges.filter((e) => e.id !== edgeId);
   const taken = new Set(
-    edges
-      .filter((e) => e.id !== edgeId && e.from === edge.from && e.to === edge.to)
-      .map((e) => e.kind),
+    others.filter((e) => e.from === edge.from && e.to === edge.to).map((e) => e.kind),
   );
-  return connectionKinds(source.kind, target.kind, integrations).filter(
-    (k) => !taken.has(k) && (!fromGroup || outOfGroup(k)),
+  const expanded = expandGroupEdges(others, groups);
+  return kinds.filter(
+    (k) =>
+      !taken.has(k) &&
+      (k === edge.kind || expandedProblem(nodes, expanded, integrations, pairs, k) === null),
   );
 }
 
@@ -418,4 +478,47 @@ export function groupsConsistent(
     (g) => g.members.length > 0 && g.members.every((m) => agents.has(m)),
   );
   return endsOk && membersOk;
+}
+
+/**
+ * O ⌃⇧A com grupos (G2): o próximo que espera você na ordem do canvas — o
+ * card do grupo quando é um membro que espera. Devolve só o que selecionar
+ * e enquadrar, nunca um membro para abrir: abrir a vista focaria o xterm, e
+ * o Enter seguinte aprovaria o pedido de permissão (gate do B3). Igual ao nó
+ * solto, a resposta vem do clique ou do Enter explícito do dono.
+ */
+export function nextWaitingTarget(
+  order: readonly string[],
+  groups: readonly OrbitGroup[],
+  waits: (id: string) => boolean,
+  current: string | null,
+): string | null {
+  return nextWaiting(
+    order,
+    (id) => waits(id) || (groups.find((g) => g.id === id)?.members.some(waits) ?? false),
+    current,
+  );
+}
+
+/**
+ * O rodapé calmo do card (G3, "tarefa.md chegou aos 4"): a primeira ligação
+ * de dado que entra no grupo, quando ela tem valor, e quantos membros já
+ * começaram com ele. Nada sem run ou sem membro que começou.
+ */
+export function groupArrival(
+  graph: Pick<Graph, "nodes" | "edges">,
+  run: Run | null,
+  group: OrbitGroup,
+): { name: string; count: number } | null {
+  if (!run) return null;
+  const edge = graph.edges.find((e) => e.to === group.id && carriesData(e.kind));
+  const from = edge && graph.nodes.find((n) => n.id === edge.from);
+  if (!edge || !from) return null;
+  // A nota vale na hora (não é passo do run).
+  if (from.kind.type !== "note" && !edgeHasValue(edge, run)) return null;
+  const count = group.members.filter((m) => {
+    const st = run.nodes[m]?.status;
+    return st !== undefined && st !== "waiting" && st !== "skipped";
+  }).length;
+  return count > 0 ? { name: from.title, count } : null;
 }

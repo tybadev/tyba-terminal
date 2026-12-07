@@ -207,10 +207,28 @@ export function OrbitComposer({
   // B3 (G5): o grupo selecionado sozinho é o destino. O rascunho dele mora no
   // core com o id do grupo; o envio vai a cada membro (`composeSendGroup`).
   const graphGroups = graph.groups ?? [];
-  const group =
+  const onlyGroup =
     selectedGroups.size === 1 && !nodes.some((n) => n.selected)
       ? (graphGroups.find((g) => selectedGroups.has(g.id)) ?? null)
       : null;
+  // Um membro escolhido no Para: o canvas seleciona o card do grupo (nó
+  // escondido nunca fica selecionado) e o destino é o membro, guardado aqui
+  // enquanto o card dele for a seleção.
+  const [memberPick, setMemberPick] = useState<string | null>(null);
+  const picked =
+    memberPick && onlyGroup?.members.includes(memberPick)
+      ? (graph.nodes.find((n) => n.id === memberPick) ?? null)
+      : null;
+  useEffect(() => {
+    if (memberPick && !picked) setMemberPick(null);
+  }, [memberPick, picked]);
+  const choose = (nodeId: string) => {
+    const g = graphGroups.find((x) => x.members.includes(nodeId));
+    setMemberPick(g ? nodeId : null);
+    if (g) onSelectGroup(g.id);
+    else onSelect(nodeId);
+  };
+  const group = picked ? null : onlyGroup;
   const members = group
     ? group.members.flatMap((id) => {
         const n = graph.nodes.find((x) => x.id === id);
@@ -220,9 +238,10 @@ export function OrbitComposer({
   const reach = group ? groupReach(members, runs) : null;
   // O destino do grupo é o primeiro membro com o id e o nome do grupo.
   const target: OrbitNode | null =
-    group && members.length > 0
+    picked ??
+    (group && members.length > 0
       ? { ...members[0], id: group.id, title: group.name }
-      : composeTarget(nodes);
+      : composeTarget(nodes));
   const targetRun = target && !group ? liveRunOf(runs, target) : null;
   const alive = reach ? reach.now.length + reach.waiting.length > 0 : targetRun !== null;
   const session = target && targetRun ? (targetRun.nodes[target.id]?.sessionId ?? null) : null;
@@ -854,7 +873,10 @@ export function OrbitComposer({
                     {graphGroups.map((g) => (
                       <DropdownMenuItem
                         key={g.id}
-                        onSelect={() => onSelectGroup(g.id)}
+                        onSelect={() => {
+                          setMemberPick(null);
+                          onSelectGroup(g.id);
+                        }}
                         className="gap-2 text-[12px]"
                       >
                         <span className="flex text-tyba-amber">
@@ -876,7 +898,7 @@ export function OrbitComposer({
                   return (
                     <DropdownMenuItem
                       key={n.id}
-                      onSelect={() => onSelect(n.id)}
+                      onSelect={() => choose(n.id)}
                       className={`gap-2 text-[12px] ${s.tone ? "" : "text-tyba-text-faint"}`}
                     >
                       <span className={`flex ${TONE.agent}`}>

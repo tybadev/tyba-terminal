@@ -1860,10 +1860,23 @@ export function nodeStatusLabel(
   if (!n) return null;
   if (n.status === "running" && n.orchestrating)
     return { key: run.settled ? "orbitStatus_done" : "orbitStatus_orchestrating" };
+  // B3 (G6): pulado porque um membro do grupo de que ele depende falhou.
+  const groupIds = new Set((graph.groups ?? []).map((g) => g.id));
+  if (n.status === "skipped") {
+    for (const e of graph.edges) {
+      if (e.to !== nodeId || !groupIds.has(e.from)) continue;
+      const failed = graph.groups
+        ?.find((x) => x.id === e.from)
+        ?.members.find((m) => run.nodes[m]?.status === "failed");
+      if (failed) {
+        const title = graph.nodes.find((x) => x.id === failed)?.title ?? failed;
+        return { key: "orbitSkippedGroup", params: { name: title } };
+      }
+    }
+  }
   if (n.status !== "waiting") return { key: `orbitStatus_${n.status}` };
   if (run.status !== "running") return { key: "orbitStatus_waiting" };
   // B3 (G2/G3): a saída do grupo espera todos os membros.
-  const groupIds = new Set((graph.groups ?? []).map((g) => g.id));
   for (const e of graph.edges) {
     const g = e.to === nodeId && groupIds.has(e.from) ? graph.groups?.find((x) => x.id === e.from) : null;
     if (!g) continue;

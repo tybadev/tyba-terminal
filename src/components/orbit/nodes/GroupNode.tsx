@@ -5,6 +5,7 @@ import { Handle, Position, useConnection, useStore, type Node, type NodeProps } 
 
 import {
   NEW_IN_HANDLE,
+  nodeControls,
   OUT_HANDLE,
   runnerName,
   shownSession,
@@ -15,6 +16,7 @@ import { waitingYouOf } from "@/lib/orbitCard";
 import {
   MEMBER_LABEL,
   failedMembers,
+  groupArrival,
   groupConnection,
   memberState,
   worstState,
@@ -152,6 +154,7 @@ export function GroupNode({ id, data, selected }: NodeProps<GroupFlowNode>) {
   const failIdx = states.indexOf("fail");
   const waitingRun = waitingIdx >= 0 ? waitingYouOf(run?.nodes[members[waitingIdx].id]) : null;
   const failRun = failIdx >= 0 ? run?.nodes[members[failIdx].id] : undefined;
+  const arrived = groupArrival(graph, run, group);
   const footer =
     waitingIdx >= 0 ? (
       <span className="min-w-0 flex-1 truncate text-tyba-amber">
@@ -171,6 +174,10 @@ export function GroupNode({ id, data, selected }: NodeProps<GroupFlowNode>) {
     ) : worst === "saved" ? (
       <span className="min-w-0 flex-1 truncate text-tyba-text-faint">
         {t("orbitGroupFootSaved")}
+      </span>
+    ) : arrived ? (
+      <span className="min-w-0 flex-1 truncate text-tyba-text-faint">
+        {t("orbitGroupFootArrived", arrived)}
       </span>
     ) : (
       <span className="flex-1" />
@@ -273,11 +280,19 @@ export function GroupNode({ id, data, selected }: NodeProps<GroupFlowNode>) {
           {members.map((m, i) => {
             const st = states[i];
             const session = shownSession(m.kind, run, runs, m.id, live);
-            const again = run !== null && (st === "fail" || st === "stop");
+            // ↻ só no run ao vivo, como o do nó solto (`nodeControls().rerun`).
+            const again =
+              (st === "fail" || st === "stop") && nodeControls(m.kind, run, m.id, live).rerun;
             return (
               <div
                 key={m.id}
-                className="flex h-9 items-center gap-2 px-3.5 text-[12px] shadow-[inset_0_-1px_0_var(--tyba-line)]"
+                // Clique na linha abre a vista do membro, como o ⤢ (decisão do dono).
+                onClick={(e) => {
+                  if (session && !(e.target as Element).closest("button")) setFocusNode(m.id);
+                }}
+                className={`flex h-9 items-center gap-2 px-3.5 text-[12px] shadow-[inset_0_-1px_0_var(--tyba-line)] ${
+                  session ? "cursor-pointer hover:bg-tyba-text/[.03]" : ""
+                }`}
               >
                 <i className={`size-[7px] shrink-0 rounded-full ${MEMBER_DOT[st]}`} />
                 <span className="min-w-0 truncate font-semibold text-tyba-text">{m.title}</span>
@@ -320,7 +335,7 @@ export function GroupNode({ id, data, selected }: NodeProps<GroupFlowNode>) {
         </div>
         <div className="flex min-h-[30px] shrink-0 items-center gap-2 px-3.5 py-1.5 text-[11px]">
           {footer}
-          {failed.length > 0 && run && (
+          {failed.length > 0 && run && live && (
             <button
               type="button"
               onClick={() => actions.rerun(group.id)}

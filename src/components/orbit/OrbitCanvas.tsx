@@ -53,7 +53,7 @@ import type { Template } from "@/lib/orbitTemplate";
 import { listSnippets, type Snippet } from "@/lib/ipc";
 import { ringState, visibleCardApprovalIds, waitingYouOf } from "@/lib/orbitCard";
 import { SNAP_PX, deletePlan, snapToGuides, type Guide } from "@/lib/orbitHandling";
-import { canvasOrder, followWire, jumpKey, nextWaiting, type JumpKey } from "@/lib/orbitJump";
+import { canvasOrder, followWire, jumpKey, type JumpKey } from "@/lib/orbitJump";
 import { IS_MAC } from "@/lib/platform";
 import { getTerm } from "@/lib/termRegistry";
 import {
@@ -121,6 +121,7 @@ import {
   groupSelection,
   memberIds,
   moveMembers,
+  nextWaitingTarget,
   shownEdgeEnds,
 } from "@/lib/orbitGroups";
 import { talkQueued } from "@/lib/orbitTalk";
@@ -731,12 +732,14 @@ export function OrbitCanvas({
   // A mesma ligação do par desenhada uma vez (`bundleEdges`); o state segue com todas.
   // B3: a ponta num membro sai do card do grupo.
   const bundled = useMemo(() => bundleEdges(shownEdgeEnds(edges, groups)), [edges, groups]);
+  // A que o orquestrador cria ao vivo também: ponta num membro sai do card.
+  const createdEdges = useMemo(() => shownEdgeEnds(created.edges, groups), [created.edges, groups]);
   const shownEdges = useMemo<Edge[]>(
     () =>
-      ephemeral.edges.length || created.edges.length
-        ? [...bundled.edges, ...created.edges, ...ephemeral.edges]
+      ephemeral.edges.length || createdEdges.length
+        ? [...bundled.edges, ...createdEdges, ...ephemeral.edges]
         : (bundled.edges as Edge[]),
-    [bundled.edges, ephemeral.edges, created.edges],
+    [bundled.edges, ephemeral.edges, createdEdges],
   );
 
   // O arrasto lê os nós por ref: o `onNodesChange` não muda a cada quadro.
@@ -1340,15 +1343,10 @@ export function OrbitCanvas({
     if (jump.kind === "node") {
       to = order[jump.index] ?? null;
     } else if (jump.kind === "nextWaiting") {
-      // B3 (G2): o ⌃⇧A vai ao grupo do membro que espera e abre o terminal dele.
+      // B3 (G2): o ⌃⇧A vai ao card do grupo do membro que espera, sem abrir o
+      // terminal dele (o Enter seguinte não pode aprovar nada).
       const waits = (id: string) => waitingYouOf(run?.nodes[id]) !== null;
-      to = nextWaiting(
-        order,
-        (id) => waits(id) || (groups.find((g) => g.id === id)?.members.some(waits) ?? false),
-        current,
-      );
-      const member = groups.find((g) => g.id === to)?.members.find(waits);
-      if (member) setFocusNode(member);
+      to = nextWaitingTarget(order, groups, waits, current);
     } else if (current) {
       const step = wireStep.current;
       to = followWire(shownEdges, order, current, step?.to === current ? step.from : null);

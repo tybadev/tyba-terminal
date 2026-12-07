@@ -395,7 +395,7 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   },
   // G3 sem run: as ligações do grupo, ainda sem valor.
   "orbit-groups-g3": () => {
-    seedGroups({ run: null });
+    seedGroups({ run: "g3" });
     return openGroups();
   },
   // G4: ⤢ no cabeçalho abre a gaveta do grupo.
@@ -403,6 +403,23 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     seedGroups({ run: "all" });
     await selectGroup();
     (await waitFor(() => document.querySelector<HTMLElement>('button[aria-label="Abrir o grupo"]'))).click();
+  },
+  // G4 + "Novo agente no grupo": o agente novo entra como quinto membro (o
+  // core do preview recusa membro que não está no grafo salvo).
+  "orbit-groups-g4-new": async () => {
+    seedGroups({});
+    await selectGroup();
+    (await waitFor(() => document.querySelector<HTMLElement>('button[aria-label="Abrir o grupo"]'))).click();
+    const add = await waitFor(() =>
+      [...document.querySelectorAll<HTMLElement>("button")].find((b) => b.textContent === "Adicionar agente"),
+    );
+    add.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
+    const item = await waitFor(() =>
+      [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((b) =>
+        b.textContent?.includes("Novo agente no grupo"),
+      ),
+    );
+    item.click();
   },
   // G5: o grupo selecionado e o compositor com "Enviar para 2 de 4".
   "orbit-groups-g5": async () => {
@@ -437,6 +454,11 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   },
   // G6: "↻ o que falhou (1)" roda só o d de novo; os prontos ficam.
   "orbit-groups-g6": async () => {
+    seedGroups({ run: "g6" });
+    await openGroups();
+  },
+  // G6 depois do "↻ o que falhou (1)": quem subiu de novo.
+  "orbit-groups-g6-rerun": async () => {
     seedGroups({ run: "all" });
     await openGroups();
     (await waitFor(() => byText("button", /o que falhou \(1\)/))).click();

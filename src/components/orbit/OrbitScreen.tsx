@@ -131,6 +131,7 @@ import {
   besideGroup,
   groupAnchor,
   groupRect,
+  groupsConsistent,
   memberIds,
   stackAt,
   ungroupLayout,
@@ -492,8 +493,18 @@ function OrbitInner({
     const timer = setTimeout(settle, HISTORY_SETTLE_MS);
     return () => clearTimeout(timer);
   }, [nodes, edges, meta, settle]);
-  const applyShot = (shot: string) => {
+  /**
+   * Põe o retrato de volta. Guarda do contrato do B3: um retrato com ligação
+   * de grupo sem o grupo (ou membro que sumiu) não entra — o core recusaria
+   * todo salvar seguinte. Devolve se entrou.
+   */
+  const applyShot = (shot: string): boolean => {
     const flow = restoreShot(shot);
+    const whole = meta && fromFlow({ ...meta, groups: flow.groups }, flow.nodes, flow.edges);
+    if (!whole || !groupsConsistent(whole)) {
+      setError(t("orbitUndoInconsistent"));
+      return false;
+    }
     settledRef.current = shot;
     setNodes(flow.nodes as OrbitFlowNode[]);
     setEdges(flow.edges);
@@ -503,6 +514,7 @@ function OrbitInner({
         ? { ...m, groups: flow.groups }
         : m,
     );
+    return true;
   };
   // B4: cada aplicar de molde leva junto as variáveis que ele criou.
   const applyMarksRef = useRef<ApplyMark[]>([]);
@@ -525,8 +537,8 @@ function OrbitInner({
     const from = settledRef.current;
     const back = from && undoShot(historyRef.current, from);
     if (!back) return;
+    if (!applyShot(back.shot)) return;
     historyRef.current = back.history;
-    applyShot(back.shot);
     appliedFreshRef.current = false;
     const kept = stepVars(back.step, "undo");
     setNotice((n) =>
@@ -545,8 +557,8 @@ function OrbitInner({
     const from = settledRef.current;
     const again = from && redoShot(historyRef.current, from);
     if (!again) return;
+    if (!applyShot(again.shot)) return;
     historyRef.current = again.history;
-    applyShot(again.shot);
     appliedFreshRef.current = false;
     stepVars(again.step, "redo");
   };
@@ -1048,7 +1060,13 @@ function OrbitInner({
       const graph = res.graph;
       const fresh = new Set(res.nodeIds);
       const flow = toFlow(graph);
-      const ns = flow.nodes.map((n) => ({ ...n, selected: fresh.has(n.id) })) as OrbitFlowNode[];
+      // Membro de grupo do molde não fica selecionado: o card do grupo fica.
+      const hidden = memberIds(graph.groups ?? []);
+      const ns = flow.nodes.map((n) => ({
+        ...n,
+        selected: fresh.has(n.id) && !hidden.has(n.id),
+      })) as OrbitFlowNode[];
+      const freshGroups = (graph.groups ?? []).filter((g) => g.members.some((m) => fresh.has(m)));
       const nextMeta = {
         id: graph.id,
         name: graph.name,
@@ -1072,6 +1090,7 @@ function OrbitInner({
       setMeta(nextMeta);
       setVarsVersion((v) => v + 1);
       setNodes(ns);
+      setSelectedGroups(new Set(freshGroups.map((g) => g.id)));
       setEdges(flow.edges);
       noteFiles.refresh();
       setError(null);
@@ -1095,15 +1114,24 @@ function OrbitInner({
    * do card ao sair) e o salvar leva só isso. Grupos entram no retrato do
    * ⌘Z: desfazer nunca deixa ligação de grupo sem o grupo.
    */
-  const editGroup = async (op: GroupOp): Promise<Graph | null> => {
+  const editGroup = async (op: GroupOp, nodesNow?: OrbitFlowNode[]): Promise<Graph | null> => {
     if (!meta) return null;
     const graphId = meta.id;
     try {
-      // Grafo novo e vazio ainda não foi para o banco: o core lê de lá.
-      await flush(true);
+      // O core lê o grafo do banco: o que está na tela vai antes (o grafo novo
+      // e vazio também). `nodesNow` são os nós que ainda não chegaram ao
+      // render (o agente novo do "Novo agente no grupo").
+      if (nodesNow) {
+        saveTimerRef.current.cancel();
+        const saved = JSON.stringify(fromFlow(meta, nodesNow, edgesRef.current));
+        await noteFiles.save(JSON.parse(saved) as Graph);
+        lastSaved.current = saved;
+      } else {
+        await flush(true);
+      }
       settle();
       const groupsBefore = groupsRef.current;
-      const nodesBefore = nodesRef.current;
+      const nodesBefore = nodesNow ?? nodesRef.current;
       const before = settledRef.current ?? graphShot(nodesBefore, edgesRef.current, groupsBefore);
       const graph = await groupEdit(graphId, op);
       // Trocou de grafo no meio: o core já gravou no grafo de antes.
@@ -1225,12 +1253,11 @@ function OrbitInner({
       { type: "agent", runner: "claude", role: "", prompt: "", dir: meta.dir },
       at,
     );
-    // O core lê o grafo do banco: o nó novo vai antes, depois entra no grupo.
+    // O nó novo vai ao banco junto com o grafo e entra no grupo num passo só
+    // (um ⌘Z tira os dois).
     const flow = toFlow({ ...meta, nodes: [node], edges: [] });
     const next = [...nodesRef.current, flow.nodes[0] as OrbitFlowNode];
-    await noteFiles.save(fromFlow(meta, next, edgesRef.current));
-    setNodes(next);
-    await editGroupRef.current({ op: "addMember", groupId, nodeId: node.id });
+    await editGroupRef.current({ op: "addMember", groupId, nodeId: node.id }, next);
   };
 
   // Arrastando da gaveta: o molde e onde está o ponteiro (a pegada tracejada).
