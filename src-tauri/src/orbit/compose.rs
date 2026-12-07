@@ -467,6 +467,9 @@ pub struct GroupSent {
 /// O envio ao grupo nunca destrói o rascunho próprio de um membro: quem
 /// recebe fica com o rascunho que tinha; quem fica de fora e não tinha
 /// rascunho guarda o texto do grupo, e quem já tinha fica com o dele. O
+/// rascunho igual ao texto enviado é a cópia de um envio anterior ao grupo,
+/// não rascunho próprio: sai de quem recebe (como no envio a um nó) e
+/// conta como guardado em quem fica de fora. O
 /// rascunho do grupo (`group`) só sai quando alguém recebeu e todo membro
 /// de fora guardou o texto — senão o texto se perderia.
 pub fn send_to_group(
@@ -484,11 +487,21 @@ pub fn send_to_group(
     let mut sent = Vec::new();
     let mut left = Vec::new();
     for member in members {
+        // A cópia do texto do grupo que um envio anterior pôs no membro não
+        // é rascunho próprio: quem recebe a perde, quem fica a mantém.
+        let current = drafts.get(graph, &member.id).text;
+        let copy = current == draft.text;
         match send(member) {
-            Ok(()) => sent.push(member.id.clone()),
+            Ok(()) => {
+                if copy {
+                    drafts.clear(graph, &member.id);
+                }
+                sent.push(member.id.clone());
+            }
             Err(reason) => {
-                let own = !drafts.get(graph, &member.id).text.trim().is_empty();
-                let kept = !own && drafts.set(graph, &member.id, draft.clone()).is_ok();
+                let kept = copy
+                    || (current.trim().is_empty()
+                        && drafts.set(graph, &member.id, draft.clone()).is_ok());
                 left.push(Left {
                     node_id: member.id.clone(),
                     title: member.title.clone(),
@@ -808,6 +821,60 @@ mod tests {
         // b não guardou o texto: o rascunho do grupo fica.
         assert_eq!(d.get("g", "grp").text, "texto do grupo");
         assert_eq!(out.drafts, ["a", "b", "c", "grp"]);
+    }
+
+    /// A cópia do texto do grupo não é rascunho próprio: "0 de 2" deixa T
+    /// em a, b e no grupo; a nova tentativa "2 de 2" tira T de todos (T não
+    /// chega duas vezes). No envio parcial seguido de nova tentativa, quem
+    /// falha de novo com a cópia conta como guardado, e o rascunho próprio
+    /// diferente segue intocado.
+    #[test]
+    fn the_group_copy_is_not_an_own_draft_on_the_next_try() {
+        let ab = [member("a"), member("b")];
+        let d = Drafts::default();
+        let t = text("revise o diff");
+        d.set("g", "grp", t.clone()).unwrap();
+        let out = send_to_group(&d, "g", "grp", &ab, &t, |_| Err("sem sessão".into())).unwrap();
+        assert_eq!(out.message, "enviado para 0 de 2");
+        assert_eq!(d.nodes("g"), ["a", "b", "grp"]);
+        let out = send_to_group(&d, "g", "grp", &ab, &t, |_| Ok(())).unwrap();
+        assert_eq!(out.message, "enviado para 2 de 2");
+        assert!(d.nodes("g").is_empty(), "{:?}", d.nodes("g"));
+
+        // Parcial: a recebe, b fica de fora; b com a cópia e c com rascunho
+        // próprio falham de novo.
+        let abc = [member("a"), member("b"), member("c")];
+        let d = Drafts::default();
+        d.set("g", "grp", t.clone()).unwrap();
+        d.set("g", "c", text("rascunho de c")).unwrap();
+        let only_a = |m: &crate::orbit::Node| {
+            if m.id == "a" {
+                Ok(())
+            } else {
+                Err("sem sessão".to_string())
+            }
+        };
+        let out = send_to_group(&d, "g", "grp", &abc[..2], &t, only_a).unwrap();
+        assert_eq!(out.sent, ["a"]);
+        assert_eq!(d.nodes("g"), ["b", "c"], "a recebeu; o grupo saiu");
+        // Nova tentativa: b (com a cópia) falha de novo e conta como
+        // guardado; c guarda o dele; o rascunho do grupo...
+        d.set("g", "grp", t.clone()).unwrap();
+        let out = send_to_group(&d, "g", "grp", &abc, &t, only_a).unwrap();
+        let kept: Vec<(&str, bool)> = out
+            .left
+            .iter()
+            .map(|l| (l.node_id.as_str(), l.kept))
+            .collect();
+        assert_eq!(kept, [("b", true), ("c", false)]);
+        assert_eq!(d.get("g", "b").text, "revise o diff");
+        assert_eq!(d.get("g", "c").text, "rascunho de c");
+        // ... fica, porque c não guardou o texto.
+        assert_eq!(d.nodes("g"), ["b", "c", "grp"]);
+        // Sem c, só a cópia de b ficou: o do grupo sai.
+        let out = send_to_group(&d, "g", "grp", &abc[..2], &t, only_a).unwrap();
+        assert!(out.left.iter().all(|l| l.kept));
+        assert_eq!(d.nodes("g"), ["b", "c"]);
     }
 
     #[test]

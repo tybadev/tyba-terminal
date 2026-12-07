@@ -1703,6 +1703,9 @@ pub struct Input {
 pub struct GroupRerun {
     pub rerun: Vec<String>,
     pub refused: Vec<RerunRefused>,
+    /// Membros parados com ■: não sobem pelo ↻ do grupo e seguem segurando
+    /// o destino (pulado) até o dono rodá-los.
+    pub stopped: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -7082,11 +7085,13 @@ impl<H: RunHost> Runs<H> {
     /// "↻ o que falhou" do grupo (B3, G6): roda de novo, cada um numa
     /// tentativa nova ([`Runs::restart_node`]), só os membros do grupo que
     /// falharam neste run (dono, 2026-12-07: o parado com ■ fica parado).
-    /// Os prontos e os que rodam ficam. Quem esperava o grupo volta a
-    /// aguardar (`unskip_dependents`) e roda quando todos tiverem valor. O
-    /// grupo é o do grafo salvo (o dono pode ter mudado os membros com o run
-    /// aberto). Um membro que não sobe não segura os outros: a resposta diz
-    /// quem subiu e quem não, com o motivo.
+    /// Os prontos e os que rodam ficam. Quem esperava o grupo deixa de ser
+    /// pulado por causa dos que sobem (`unskip_dependents`), mas segue pulado
+    /// enquanto um membro estiver parado com ■: a resposta lista esses em
+    /// `stopped`, para a tela avisar. O grupo é o do grafo salvo (o dono
+    /// pode ter mudado os membros com o run aberto). Um membro que não sobe
+    /// não segura os outros: a resposta diz quem subiu e quem não, com o
+    /// motivo.
     pub fn rerun_failed_members(&self, run_id: &str, group_id: &str) -> Result<GroupRerun, String> {
         let graph_id = self
             .active
@@ -7100,25 +7105,36 @@ impl<H: RunHost> Runs<H> {
             .iter()
             .find(|g| g.id == group_id)
             .ok_or("o grupo não está mais no grafo")?;
-        let failed: Vec<String> = {
+        let (failed, stopped) = {
             let active = self.active.lock();
             let a = active
                 .get(run_id)
                 .ok_or("a execução já fechou: ▶ Executar de novo")?;
-            group
-                .members
-                .iter()
-                .filter(|m| a.sched.status(m) == Some(NodeStatus::Failed))
-                .cloned()
-                .collect()
+            let with = |status: NodeStatus| -> Vec<String> {
+                group
+                    .members
+                    .iter()
+                    .filter(|m| a.sched.status(m) == Some(status))
+                    .cloned()
+                    .collect()
+            };
+            (with(NodeStatus::Failed), with(NodeStatus::Stopped))
         };
         if failed.is_empty() {
-            return Err(format!(
-                "nenhum agente do grupo \"{}\" falhou",
-                group.name.trim()
-            ));
+            let name = group.name.trim();
+            return Err(if stopped.is_empty() {
+                format!("nenhum agente do grupo \"{name}\" falhou")
+            } else {
+                format!(
+                    "nenhum agente do grupo \"{name}\" falhou: o que segura o destino \
+                     foi parado com ■ — rode ↻ nele"
+                )
+            });
         }
-        let mut out = GroupRerun::default();
+        let mut out = GroupRerun {
+            stopped,
+            ..GroupRerun::default()
+        };
         for member in failed {
             match self.restart_node(run_id, &member) {
                 Ok(()) => out.rerun.push(member),
@@ -20051,11 +20067,23 @@ mod tests {
         runs.stop_one(&run.id, "a").unwrap();
         wait_status(&runs, &run.id, "c", NodeStatus::Skipped);
         let err = runs.rerun_failed_members(&run.id, "grp").unwrap_err();
-        assert!(err.contains("nenhum agente"), "{err}");
+        assert!(err.contains("nenhum agente") && err.contains("■"), "{err}");
         assert_eq!(
             runs.get(&run.id).unwrap().nodes["a"].status,
             NodeStatus::Stopped
         );
+        // b falha: o ↻ sobe b e avisa que a, parado, segura o destino.
+        let sb = runs.get(&run.id).unwrap().nodes["b"]
+            .session_id
+            .clone()
+            .unwrap();
+        host.turns.lock().remove(&sb).unwrap()(AgentTurn::Failed("a API caiu".into()));
+        wait_status(&runs, &run.id, "b", NodeStatus::Failed);
+        let rerun = runs.rerun_failed_members(&run.id, "grp").unwrap();
+        assert_eq!(rerun.rerun, ["b"]);
+        assert_eq!(rerun.stopped, ["a"]);
+        let r = wait_attempt(&runs, &run.id, "b", 1, NodeStatus::Running);
+        assert_eq!(r.nodes["c"].status, NodeStatus::Skipped, "a segue parado");
         runs.stop(&run.id).unwrap();
     }
 

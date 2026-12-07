@@ -869,6 +869,9 @@ export function fromFlow(
     variables: { ...base.variables },
     ...(base.secrets ? { secrets: [...base.secrets] } : {}),
     // Grupos (B3): a tela ainda não os edita, só os devolve ao core.
+    // Contrato: `meta.groups` não entra no retrato do ⌘Z; quem adotar o
+    // grafo de `groupEdit` (create/ungroup) ou de molde com grupo precisa
+    // levar os grupos ao retrato, senão o ⌘Z volta ligação de grupo sem grupo.
     ...(base.groups ? { groups: base.groups.map((g) => ({ ...g, members: [...g.members] })) } : {}),
     nodes: nodes.map((n) => ({
       ...n.data.node,
@@ -1603,7 +1606,12 @@ export const runRestartNode = (runId: string, nodeId: string) =>
 
 /** "↻ o que falhou" do grupo: quem rodou de novo e quem não subiu, com o motivo. */
 export const runRerunGroup = (runId: string, groupId: string) =>
-  invoke<{ rerun: string[]; refused: { nodeId: string; reason: string }[] }>(
+  invoke<{
+    rerun: string[];
+    refused: { nodeId: string; reason: string }[];
+    /** Parados com ■: seguem segurando o destino ("b está parado e segura o destino"). */
+    stopped: string[];
+  }>(
     "orbit_run_rerun_group",
     { runId, groupId },
   );
