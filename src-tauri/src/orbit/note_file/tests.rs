@@ -812,3 +812,186 @@ fn template_or_import_note_gets_its_own_file() {
         Some(f.notes().join("plano-2.md"))
     );
 }
+
+/// Rodada 2, item 1: arquivo com dado sensível é só leitura no TYBA. O
+/// texto redigido nunca vai para o arquivo.
+#[test]
+fn sensitive_note_is_read_only_and_never_gets_redacted_text() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    let secret = "url postgres://app:hunter2senha@db/x\nchave AKIAIOSFODNN7EXAMPLE\n";
+    f.write("plano.md", secret);
+    f.rescan();
+    f.take_events();
+    let cached = f.saved_text("n");
+    assert!(!cached.contains("AKIA"), "{cached}");
+    assert!(!cached.contains("hunter2senha"), "{cached}");
+    assert!(matches!(f.state("n"), NoteStatus::Sensitive { .. }));
+    // O dono edita o texto redigido que recebeu: nada vai para o disco.
+    let saved = f.owner_save(
+        with_text(&f.saved(), "n", &format!("{cached}mais")),
+        &[("n", &hash(&cached))],
+    );
+    assert_eq!(f.read("plano.md"), secret);
+    assert_eq!(note_text(&saved, "n").unwrap(), cached);
+    assert!(matches!(
+        &f.take_events()[..],
+        [NoteEvent::Sensitive { path, .. }] if path == ".tyba/notas/plano.md"
+    ));
+    // O agente (anexa ao texto redigido) recebe falha clara.
+    let before = f.saved();
+    let mut agent = with_text(&before, "n", &format!("{cached}do agente"));
+    let err = f.core_save(&before, &mut agent).unwrap_err();
+    assert!(err.contains("sensível"), "{err}");
+    assert_eq!(f.read("plano.md"), secret);
+    // Gravar de novo não recria com o texto redigido.
+    std::fs::remove_file(f.notes().join("plano.md")).unwrap();
+    f.rescan();
+    assert!(f.files.rewrite("g", "n").is_err());
+    assert!(!f.notes().join("plano.md").exists());
+}
+
+#[test]
+fn sensitive_locked_conflict_cannot_keep_the_redacted_version() {
+    let f = fx();
+    f.owner_save(f.graph(vec![locked("n", "Regras", "v1")]), &[]);
+    // Cadeado: o texto sensível de fora não entra; vira conflito.
+    f.write("regras.md", "chave AKIAIOSFODNN7EXAMPLE");
+    f.rescan();
+    assert!(matches!(f.state("n"), NoteStatus::Conflict { .. }));
+    assert!(f.files.resolve("g", "n", true).is_err());
+    assert_eq!(f.read("regras.md"), "chave AKIAIOSFODNN7EXAMPLE");
+    let text = f.files.resolve("g", "n", false).unwrap();
+    assert!(!text.contains("AKIA"));
+    assert!(matches!(f.state("n"), NoteStatus::Sensitive { .. }));
+}
+
+/// O que torna a nota sensível é o que foi gravado, não os literais da
+/// redação deste processo: depois de "reiniciar" (literal esquecido), o
+/// arquivo igual não vira mudança nem conflito.
+#[test]
+fn sensitive_state_does_not_depend_on_process_literals() {
+    let f = fx();
+    let slot = "teste:note_file:literal";
+    let literal = "fixture-literal-da-nota-Qx81";
+    f.owner_save(f.graph(vec![locked("n", "Regras", "r1")]), &[]);
+    crate::session::redact::set_literal(slot, literal);
+    f.write("regras.md", &format!("valor {literal}"));
+    f.rescan();
+    f.files.resolve("g", "n", false).unwrap();
+    crate::session::redact::forget_literal(slot);
+    f.take_events();
+    let again = NoteFiles::new(
+        Arc::clone(&f.store),
+        || DEFAULT_ORBIT_NOTES_DIR.into(),
+        |e| panic!("sem evento: {e:?}"),
+        |_| {},
+    );
+    again.rescan(&std::fs::canonicalize(f.notes()).unwrap());
+    let mut stored = f.store.get_orbit_graph("g").unwrap().unwrap();
+    again.open(&mut stored, &mut f.persist(true)).unwrap();
+    assert!(!note_text(&stored.value, "n").unwrap().contains(literal));
+    assert!(matches!(f.state("n"), NoteStatus::Sensitive { .. }));
+}
+
+/// Rodada 2, item 2: o grafo de onde o agente partiu é mais velho que o
+/// vínculo (o watcher adotou a mudança no meio): C fica com o disco.
+#[test]
+fn core_write_from_an_older_read_keeps_what_the_watcher_adopted() {
+    let f = fx();
+    f.owner_save(
+        f.graph(vec![note("c", "C", "c0"), note("m", "M", "m0")]),
+        &[],
+    );
+    let before = f.saved();
+    f.write("c.md", "c de fora");
+    f.rescan();
+    f.take_events();
+    let mut after = with_text(&before, "m", "m do agente");
+    f.core_save(&before, &mut after).unwrap();
+    assert_eq!(f.saved_text("c"), "c de fora");
+    assert_eq!(f.read("c.md"), "c de fora");
+    assert_eq!(f.read("m.md"), "m do agente");
+    assert!(matches!(f.state("c"), NoteStatus::Disk { .. }));
+    assert!(f.take_events().is_empty());
+    // Open lido antes do lock também não volta C.
+    let mut stale = f.store.get_orbit_graph("g").unwrap().unwrap();
+    set_text(&mut stale.value, "c", "c0");
+    f.files.open(&mut stale, &mut f.persist(true)).unwrap();
+    assert_eq!(note_text(&stale.value, "c").unwrap(), "c de fora");
+}
+
+/// Rodada 2, item 3: depois de reabrir, salvar sem editar a nota (arrastar
+/// um nó) não troca a versão do dono pelo texto do banco.
+#[test]
+fn saving_without_editing_keeps_the_pending_mine() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.write("plano.md", "fora");
+    f.owner_save(with_text(&g, "n", "minha"), &[("n", &hash("v1"))]);
+    let again = NoteFiles::new(
+        Arc::clone(&f.store),
+        || DEFAULT_ORBIT_NOTES_DIR.into(),
+        |_| {},
+        |_| {},
+    );
+    let mut moved = f.saved();
+    moved.nodes[0].position.x = 99.0;
+    again
+        .owner_save(moved, &HashMap::new(), &mut f.persist(true))
+        .unwrap();
+    let link = &f.store.orbit_note_files("g").unwrap()[0];
+    assert_eq!(link.conflict.as_ref().unwrap().mine, "minha");
+    assert_eq!(f.saved_text("n"), "v1");
+}
+
+/// Rodada 2, item 4: arquivo ilegível com conflito pendente — o texto
+/// novo do dono vai para a versão dele.
+#[test]
+fn edit_during_read_error_with_pending_conflict_goes_to_mine() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.write("plano.md", "fora");
+    f.owner_save(with_text(&g, "n", "minha"), &[("n", &hash("v1"))]);
+    f.write("plano.md", "quebrado \u{1}");
+    f.owner_save(with_text(&g, "n", "minha, depois"), &[("n", &hash("v1"))]);
+    let link = &f.store.orbit_note_files("g").unwrap()[0];
+    assert_eq!(link.conflict.as_ref().unwrap().mine, "minha, depois");
+    assert_eq!(f.saved_text("n"), "v1");
+}
+
+/// Rodada 2, item 5: trocar a pasta das notas com conflito pendente leva o
+/// texto do dono para a pasta nova.
+#[test]
+fn changing_notes_dir_with_pending_conflict_keeps_mine() {
+    let f = fx();
+    let g = f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    f.write("plano.md", "fora");
+    f.owner_save(with_text(&g, "n", "minha"), &[("n", &hash("v1"))]);
+    *f.rel.lock() = "docs/notas".into();
+    f.owner_save(f.saved(), &[]);
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("docs/notas/plano.md")).unwrap(),
+        "minha"
+    );
+    assert_eq!(f.saved_text("n"), "minha");
+    assert_eq!(f.read("plano.md"), "fora");
+}
+
+/// Rodada 2, item 6: nome escolhido fora (um `mv`) não é "corrigido".
+#[test]
+fn file_renamed_outside_keeps_its_name() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "texto")]), &[]);
+    std::fs::rename(f.notes().join("plano.md"), f.notes().join("Plano Q3.md")).unwrap();
+    f.rescan();
+    assert_eq!(f.saved().nodes[0].title, "Plano Q3");
+    f.owner_save(f.saved(), &[]);
+    assert!(f.notes().join("Plano Q3.md").exists());
+    assert!(!f.notes().join("plano-q3.md").exists());
+    // Renomear pelo TYBA renomeia.
+    let mut g = f.saved();
+    g.nodes[0].title = "Roteiro".into();
+    f.owner_save(g, &[]);
+    assert!(f.notes().join("roteiro.md").exists());
+}

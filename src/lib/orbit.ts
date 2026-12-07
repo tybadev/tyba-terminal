@@ -320,6 +320,8 @@ export type NoteStatus =
   | { status: "local" }
   | { status: "disk"; path: string }
   | { status: "missing"; path: string }
+  /** O arquivo tem dado sensível: só leitura no TYBA (editar no editor). */
+  | { status: "sensitive"; path: string }
   | { status: "conflict"; path: string; disk: string; mine: string }
   | { status: "error"; message: string };
 
@@ -331,6 +333,7 @@ export const NOTE_CHANGED_EVENT = "orbit://note-changed";
 export const NOTE_CONFLICT_EVENT = "orbit://note-conflict";
 export const NOTE_MISSING_EVENT = "orbit://note-missing";
 export const NOTE_ERROR_EVENT = "orbit://note-error";
+export const NOTE_SENSITIVE_EVENT = "orbit://note-sensitive";
 
 export type NoteEvent =
   | {
@@ -344,7 +347,8 @@ export type NoteEvent =
     }
   | { type: "conflict"; graphId: string; nodeId: string; disk: string; mine: string }
   | { type: "missing"; graphId: string; nodeId: string; path: string }
-  | { type: "error"; graphId: string; nodeId: string; message: string };
+  | { type: "error"; graphId: string; nodeId: string; message: string }
+  | { type: "sensitive"; graphId: string; nodeId: string; path: string };
 
 export const noteStates = (graphId: string) =>
   invoke<NoteState[]>("orbit_note_states", { graphId });

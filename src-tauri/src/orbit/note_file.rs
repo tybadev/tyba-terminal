@@ -57,6 +57,8 @@ pub const EVENT_CONFLICT: &str = "orbit://note-conflict";
 pub const EVENT_MISSING: &str = "orbit://note-missing";
 /// Payload: [`NoteEvent::Error`].
 pub const EVENT_ERROR: &str = "orbit://note-error";
+/// Payload: [`NoteEvent::Sensitive`].
+pub const EVENT_SENSITIVE: &str = "orbit://note-sensitive";
 /// Tamanho máximo do nome derivado do título (sem `-N` e `.md`).
 const MAX_SLUG_CHARS: usize = 60;
 /// Nomes que o Windows reserva (com qualquer extensão).
@@ -81,8 +83,13 @@ pub struct Link {
     /// nota grava de novo na pasta nova (sem sobrescrever).
     pub dir: String,
     pub file: String,
-    /// sha256 do cache combinado com o arquivo ([`cache_of`] do conteúdo).
+    /// sha256 do conteúdo do arquivo (cru) combinado com o banco.
     pub hash: String,
+    /// sha256 do texto do banco combinado com o arquivo. Difere de `hash`
+    /// quando a redação pegou algo no arquivo: a nota é sensível e só
+    /// leitura no TYBA. Não depende dos literais da redação (que mudam a
+    /// cada processo): é o que foi gravado.
+    pub cache_hash: String,
     /// Conflito pendente: só enquanto o dono não escolhe.
     pub conflict: Option<Pending>,
 }
@@ -125,6 +132,13 @@ pub enum NoteEvent {
         node_id: String,
         message: String,
     },
+    /// O dono tentou editar uma nota cujo arquivo tem dado sensível: nada
+    /// foi gravado; a edição é no editor.
+    Sensitive {
+        graph_id: String,
+        node_id: String,
+        path: String,
+    },
 }
 
 impl NoteEvent {
@@ -134,6 +148,7 @@ impl NoteEvent {
             NoteEvent::Conflict { .. } => EVENT_CONFLICT,
             NoteEvent::Missing { .. } => EVENT_MISSING,
             NoteEvent::Error { .. } => EVENT_ERROR,
+            NoteEvent::Sensitive { .. } => EVENT_SENSITIVE,
         }
     }
 }
@@ -152,6 +167,11 @@ pub enum NoteStatus {
         path: String,
     },
     Missing {
+        path: String,
+    },
+    /// O arquivo tem dado que a redação pega: o banco guarda a versão
+    /// redigida e a nota é só leitura no TYBA (edita-se no editor).
+    Sensitive {
         path: String,
     },
     Conflict {
@@ -488,6 +508,15 @@ fn set_text(graph: &mut Graph, node: &str, text: &str) {
     }
 }
 
+/// O texto da nota no banco agora (sob o lock); sem ele, o de onde quem
+/// chama partiu; sem os dois (nota nova), o que chegou.
+fn db_text(current: Option<&Graph>, before: Option<&Graph>, id: &str, text: &str) -> String {
+    current
+        .and_then(|c| note_text(c, id))
+        .or_else(|| before.and_then(|b| note_text(b, id)))
+        .unwrap_or_else(|| text.to_string())
+}
+
 /// O que uma passada de [`NoteFiles::sync`] decidiu e só vale se o banco
 /// gravar: vínculos, estados e eventos.
 #[derive(Default)]
@@ -637,6 +666,14 @@ impl NoteFiles {
         persist: Persist,
     ) -> Result<(), String> {
         let mut inner = self.inner.lock();
+        // O que foi lido antes do lock pode estar velho.
+        if let Some(fresh) = self
+            .store
+            .get_orbit_graph(&stored.value.id)
+            .map_err(|e| e.to_string())?
+        {
+            *stored = fresh;
+        }
         let before = stored.value.clone();
         self.sync(
             &mut inner,
@@ -665,6 +702,13 @@ impl NoteFiles {
     ) -> Result<(), String> {
         let input = graph.clone();
         let links = self.links(&graph.id)?;
+        // O banco agora, sob o lock: é com ele que o vínculo foi combinado.
+        let current = self
+            .store
+            .get_orbit_graph(&graph.id)
+            .map_err(|e| e.to_string())?
+            .map(|s| s.value);
+        let current = current.as_ref();
         let mut plan = Plan::default();
         let mut gone: Vec<String> = Vec::new();
         let notes: HashSet<String> = graph
@@ -699,12 +743,26 @@ impl NoteFiles {
                 Ok(None) => {}
                 Err(e) => {
                     for id in &ids {
-                        let changed = before.and_then(|b| note_text(b, id)).as_deref()
-                            != note_text(graph, id).as_deref();
-                        if origin == Origin::Core && changed {
+                        let key = (graph.id.clone(), id.clone());
+                        let text = note_text(graph, id).unwrap_or_default();
+                        let db = db_text(current, before, id, &text);
+                        let edited = self.edited(
+                            inner,
+                            origin,
+                            bases,
+                            &key,
+                            &text,
+                            before,
+                            links.get(id),
+                            &db,
+                        );
+                        if origin == Origin::Core && edited {
                             failure.get_or_insert(format!("a nota não foi gravada: {e}"));
                         }
-                        errors.push(((graph.id.clone(), id.clone()), Some(e.clone())));
+                        if !edited {
+                            set_text(graph, id, &db);
+                        }
+                        errors.push((key, Some(e.clone())));
                     }
                 }
                 Ok(Some(dir)) => {
@@ -717,8 +775,8 @@ impl NoteFiles {
                         .collect();
                     for id in ids {
                         let r = self.decide(
-                            inner, before, graph, origin, bases, &links, &dir, &dir_s, &base,
-                            &mut taken, &id, &mut plan,
+                            inner, before, current, graph, origin, bases, &links, &dir, &dir_s,
+                            &base, &mut taken, &id, &mut plan,
                         );
                         let key = (graph.id.clone(), id.clone());
                         match r {
@@ -802,12 +860,51 @@ impl NoteFiles {
         Ok(())
     }
 
+    /// O dono ou o core mexeu no texto desta nota? Dono: o texto não é o da
+    /// base que ele tinha (a mandada, a última entregue, ou a do vínculo).
+    /// Core: o texto não é o de onde ele partiu. Leitura: nunca.
+    #[allow(clippy::too_many_arguments)]
+    fn edited(
+        &self,
+        inner: &Inner,
+        origin: Origin,
+        bases: &HashMap<String, String>,
+        key: &Key,
+        text: &str,
+        before: Option<&Graph>,
+        link: Option<&Link>,
+        db: &str,
+    ) -> bool {
+        match origin {
+            Origin::Owner => hash(text) != self.owner_base(inner, bases, key, link, db),
+            Origin::Core => before.and_then(|b| note_text(b, &key.1)).as_deref() != Some(text),
+            Origin::Open | Origin::Refresh | Origin::Watch => false,
+        }
+    }
+
+    fn owner_base(
+        &self,
+        inner: &Inner,
+        bases: &HashMap<String, String>,
+        key: &Key,
+        link: Option<&Link>,
+        db: &str,
+    ) -> String {
+        bases
+            .get(&key.1)
+            .or_else(|| inner.front_base.get(key))
+            .cloned()
+            .or_else(|| link.map(|l| l.cache_hash.clone()))
+            .unwrap_or_else(|| hash(db))
+    }
+
     /// Uma nota. Escreve no disco o que precisa; o resto vai para `plan`.
     #[allow(clippy::too_many_arguments)]
     fn decide(
         &self,
         inner: &Inner,
         before: Option<&Graph>,
+        current: Option<&Graph>,
         graph: &mut Graph,
         origin: Origin,
         bases: &HashMap<String, String>,
@@ -828,29 +925,56 @@ impl NoteFiles {
         let title = node.title.clone();
         let locked = matches!(node.kind, NodeKind::Note { locked: true, .. });
         let text = note_text(graph, id).unwrap_or_default();
-        let cached = before.and_then(|b| note_text(b, id));
-        let core_changed = origin == Origin::Core && cached.as_deref() != Some(text.as_str());
+        let db = db_text(current, before, id, &text);
+        let db_title = current
+            .and_then(|c| c.nodes.iter().find(|n| n.id == id))
+            .map(|n| n.title.clone());
+        let edited = self.edited(
+            inner,
+            origin,
+            bases,
+            &key,
+            &text,
+            before,
+            links.get(id),
+            &db,
+        );
+        let core_edit = origin == Origin::Core && edited;
         let fail_or = |e: String| {
-            if core_changed {
+            if core_edit {
                 Decision::Fail(e)
             } else {
                 Decision::Error(e)
             }
         };
-        let Some(mut link) = links.get(id).filter(|l| l.dir == dir_s).cloned() else {
+        let Some(link) = links.get(id).filter(|l| l.dir == dir_s) else {
             if origin.reads_only() {
                 return Decision::Ok { missing: false };
             }
             // Nota sem arquivo nesta pasta: nova, de antes do B5, a pasta
             // mudou, ou o nó voltou (⌘Z) e o `.md` que ele deixou está lá
             // com o mesmo texto: esse é reaproveitado.
+            let old = links.get(id);
+            if old.is_some_and(|o| o.hash != o.cache_hash) {
+                // O banco só tem a versão redigida: nunca vai para um arquivo.
+                return fail_or(
+                    "a nota tem dado sensível no arquivo antigo: o TYBA não grava a versão \
+                     redigida na pasta nova; copie o arquivo no editor"
+                        .into(),
+                );
+            }
+            // Conflito pendente na pasta antiga: o texto do dono não se perde,
+            // é o que vai para a pasta nova.
+            let text = match old.and_then(|o| o.conflict.as_ref()) {
+                Some(p) => p.mine.clone(),
+                None if edited => text,
+                None => db,
+            };
             let claimed = self.claimed(dir_s);
             let reuse = names(&title)
                 .take_while(|n| exists(&dir.join(n)))
                 .filter(|n| !taken.contains(n) && !claimed.contains(n))
-                .find(|n| {
-                    matches!(read_note(dir, n, base), Ok(Some((d, _))) if d == text || cache_of(&d) == text)
-                });
+                .find(|n| matches!(read_note(dir, n, base), Ok(Some((d, _))) if d == text));
             let file = match reuse {
                 Some(file) => file,
                 None => {
@@ -862,26 +986,101 @@ impl NoteFiles {
                 }
             };
             taken.insert(file.clone());
-            plan.front_base.push((key, hash(&text)));
+            let cache = cache_of(&text);
+            set_text(graph, id, &cache);
+            plan.front_base.push((key, hash(&cache)));
             plan.links.push(Link {
                 node_id: id.into(),
                 dir: dir_s.into(),
                 file,
                 hash: hash(&text),
+                cache_hash: hash(&cache),
                 conflict: None,
             });
             return Decision::Ok { missing: false };
         };
+        let mut link = link.clone();
+        let r = self.decide_linked(
+            &mut link,
+            graph,
+            origin,
+            bases,
+            inner,
+            &key,
+            dir,
+            base,
+            taken,
+            &title,
+            &text,
+            &db,
+            db_title.as_deref(),
+            locked,
+            edited,
+            plan,
+        );
+        if Some(&link) != links.get(id) {
+            plan.links.push(link);
+        }
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_linked(
+        &self,
+        link: &mut Link,
+        graph: &mut Graph,
+        origin: Origin,
+        bases: &HashMap<String, String>,
+        inner: &Inner,
+        key: &Key,
+        dir: &Path,
+        base: &Path,
+        taken: &mut HashSet<String>,
+        title: &str,
+        text: &str,
+        db: &str,
+        db_title: Option<&str>,
+        locked: bool,
+        edited: bool,
+        plan: &mut Plan,
+    ) -> Decision {
+        let id = key.1.as_str();
+        let core_edit = origin == Origin::Core && edited;
+        let fail_or = |e: String| {
+            if core_edit {
+                Decision::Fail(e)
+            } else {
+                Decision::Error(e)
+            }
+        };
+        // Conflito pendente: o banco fica no último texto combinado; o que o
+        // dono de fato editar vai para a versão dele (mesmo com o arquivo
+        // ilegível agora), e o agente espera.
+        let mut mine_changed = false;
+        if let Some(p) = link.conflict.as_mut() {
+            if core_edit {
+                return Decision::Fail(format!(
+                    "a nota \"{title}\" espera o dono escolher entre a versão do disco e a \
+                     dele; não escrevi"
+                ));
+            }
+            if origin == Origin::Owner && edited && p.mine != text {
+                p.mine = text.to_string();
+                mine_changed = true;
+            }
+            set_text(graph, id, db);
+        }
         let read = read_note(dir, &link.file, base);
-        // Renomear o nó renomeia o arquivo, na mesma pasta e sem
-        // sobrescrever. Só com o arquivo lido, são e sem conflito.
+        // Renomear o nó (no TYBA) renomeia o arquivo, na mesma pasta e sem
+        // sobrescrever. Nome escolhido fora (um `mv`) fica como está.
         if matches!(origin, Origin::Owner | Origin::Core)
-            && !fits(&link.file, &title)
+            && db_title.is_some_and(|t| t != title)
+            && !fits(&link.file, title)
             && matches!(read, Ok(Some(_)))
             && link.conflict.is_none()
         {
             taken.remove(&link.file);
-            let new = free_name(dir, &title, taken);
+            let new = free_name(dir, title, taken);
             match rename_no_clobber(&dir.join(&link.file), &dir.join(&new)) {
                 Ok(()) => link.file = new,
                 Err(e) => {
@@ -893,31 +1092,34 @@ impl NoteFiles {
                 }
             }
             taken.insert(link.file.clone());
-            plan.links.push(link.clone());
         }
         let (disk, file_id) = match read {
             Err(e) => {
-                // O texto do banco (o do dono, inclusive) fica; quando o
-                // arquivo voltar, o que divergir vira conflito.
+                // O texto do dono fica no banco (ou na versão dele, com
+                // conflito); quando o arquivo voltar, o que divergir vira
+                // conflito. Quem não editou fica com o banco.
+                if !edited {
+                    set_text(graph, id, db);
+                }
+                if mine_changed {
+                    self.conflict_event(plan, graph, id, link);
+                }
                 return fail_or(e);
             }
             Ok(None) => {
-                if let Some(cached) = &cached {
-                    set_text(graph, id, cached);
-                }
+                set_text(graph, id, db);
                 if origin == Origin::Watch {
-                    if let Some(moved) = self.moved_to(dir, &link, base) {
+                    if let Some(moved) = self.moved_to(dir, link, base) {
                         link.file = moved.clone();
                         if let Some(n) = graph.nodes.iter_mut().find(|n| n.id == id) {
                             n.title = title_from_file(&moved);
                         }
-                        plan.links.push(link.clone());
                         plan.events
                             .push(self.changed_event(graph, id, dir, &link.file));
                         return Decision::Ok { missing: false };
                     }
                 }
-                if core_changed {
+                if core_edit {
                     return Decision::Fail(format!(
                         "a nota \"{title}\" não está mais no disco: espere o dono gravar de novo"
                     ));
@@ -931,146 +1133,158 @@ impl NoteFiles {
             }
             Ok(Some(read)) => read,
         };
-        let disk_cache = cache_of(&disk);
-        let disk_hash = hash(&disk_cache);
-        let in_sync = |t: &str| t == disk || t == disk_cache;
-        let last_agreed = cached.clone().unwrap_or_else(|| text.clone());
+        let disk_hash = hash(&disk);
+        let disk_same = disk_hash == link.hash;
+        // Sensível: com o arquivo igual ao combinado, vale o que foi gravado
+        // (não depende dos literais da redação deste processo).
+        let sensitive = if disk_same {
+            link.hash != link.cache_hash
+        } else {
+            cache_of(&disk) != disk
+        };
+        let shown = if sensitive {
+            cache_of(&disk)
+        } else {
+            disk.clone()
+        };
+        let db_agreed = hash(db) == link.cache_hash;
 
-        // Conflito pendente: nada vai para o disco, nada do disco entra.
-        if let Some(mut p) = link.conflict.clone() {
-            match origin {
-                Origin::Owner if in_sync(&text) => {
-                    link.conflict = None;
-                    link.hash = disk_hash.clone();
-                    set_text(graph, id, &disk_cache);
-                    plan.front_base.push((key, disk_hash));
-                    plan.links.push(link);
-                    return Decision::Ok { missing: false };
-                }
-                Origin::Owner => p.mine = text.clone(),
-                Origin::Core if core_changed => {
-                    return Decision::Fail(format!(
-                        "a nota \"{title}\" espera o dono escolher entre a versão do disco \
-                         e a dele; não escrevi"
-                    ))
-                }
-                _ => {}
-            }
-            set_text(graph, id, &last_agreed);
-            if p.disk != disk_cache || link.conflict.as_ref() != Some(&p) {
-                p.disk = disk_cache;
-                if origin != Origin::Refresh {
-                    plan.events.push(NoteEvent::Conflict {
-                        graph_id: graph.id.clone(),
-                        node_id: id.into(),
-                        disk: p.disk.clone(),
-                        mine: p.mine.clone(),
-                    });
-                }
-                link.conflict = Some(p);
-                plan.links.push(link);
-            }
-            return Decision::Ok { missing: false };
-        }
-
-        if in_sync(&text) {
-            set_text(graph, id, &disk_cache);
-            if link.hash != disk_hash {
+        if let Some(p) = link.conflict.as_mut() {
+            if origin == Origin::Owner && !sensitive && text == disk {
+                // O dono chegou ao texto do disco: acabou o conflito.
+                link.conflict = None;
                 link.hash = disk_hash.clone();
-                plan.links.push(link);
+                link.cache_hash = disk_hash.clone();
+                set_text(graph, id, &disk);
+                plan.front_base.push((key.clone(), disk_hash));
+                return Decision::Ok { missing: false };
             }
-            if matches!(origin, Origin::Owner | Origin::Open | Origin::Refresh) {
-                plan.front_base.push((key, disk_hash));
+            let disk_changed = !disk_same && p.disk != shown;
+            if disk_changed {
+                p.disk = shown;
+            }
+            if (disk_changed || mine_changed) && origin != Origin::Refresh {
+                self.conflict_event(plan, graph, id, link);
             }
             return Decision::Ok { missing: false };
         }
 
-        // O texto que chegou e o do disco divergem. Quem não editou adota o
-        // disco — se o banco estava combinado com ele e a nota não tem
-        // cadeado; senão é conflito (banco × disco).
-        let unedited = match origin {
-            Origin::Owner => {
-                let front = bases
-                    .get(id)
-                    .or_else(|| inner.front_base.get(&key))
-                    .cloned()
-                    .unwrap_or_else(|| link.hash.clone());
-                hash(&text) == front
+        if !sensitive && text == disk {
+            set_text(graph, id, &disk);
+            link.hash = disk_hash.clone();
+            link.cache_hash = disk_hash.clone();
+            if matches!(origin, Origin::Owner | Origin::Open | Origin::Refresh) {
+                plan.front_base.push((key.clone(), disk_hash));
             }
-            Origin::Core => !core_changed,
-            Origin::Open | Origin::Refresh | Origin::Watch => true,
-        };
-        let conflict = |plan: &mut Plan, link: &mut Link, mine: String, graph: &mut Graph| {
-            set_text(graph, id, &last_agreed);
-            plan.events.push(NoteEvent::Conflict {
-                graph_id: graph.id.clone(),
-                node_id: id.into(),
-                disk: disk_cache.clone(),
-                mine: mine.clone(),
-            });
-            link.conflict = Some(Pending {
-                disk: disk_cache.clone(),
-                mine,
-            });
-            plan.links.push(link.clone());
-        };
-        if unedited {
-            let agreed = hash(&last_agreed) == link.hash;
-            if agreed && !locked {
-                set_text(graph, id, &disk_cache);
+            return Decision::Ok { missing: false };
+        }
+
+        if !edited {
+            if disk_same && db_agreed {
+                set_text(graph, id, db);
+                return Decision::Ok { missing: false };
+            }
+            // O disco mudou: entra, se o banco estava combinado com o
+            // arquivo e a nota não tem cadeado; senão é conflito (banco ×
+            // disco). Banco editado sem chegar ao disco (erro) também.
+            if !disk_same && db_agreed && !locked {
+                let cache = cache_of(&disk);
+                set_text(graph, id, &cache);
                 match origin {
                     Origin::Open | Origin::Refresh => {
-                        plan.front_base.push((key, disk_hash.clone()))
+                        plan.front_base.push((key.clone(), hash(&cache)))
                     }
-                    _ => plan.front_base_old.push((key, link.hash.clone())),
+                    _ => plan
+                        .front_base_old
+                        .push((key.clone(), link.cache_hash.clone())),
                 }
+                link.hash = disk_hash;
+                link.cache_hash = hash(&cache);
                 if origin == Origin::Watch {
-                    link.hash = disk_hash;
-                    plan.links.push(link.clone());
                     plan.events
                         .push(self.changed_event(graph, id, dir, &link.file));
-                } else {
-                    link.hash = disk_hash;
-                    plan.links.push(link);
                 }
-            } else {
-                conflict(plan, &mut link, last_agreed.clone(), graph);
+                return Decision::Ok { missing: false };
             }
+            self.open_conflict(plan, graph, id, link, shown, db.to_string(), db);
             return Decision::Ok { missing: false };
         }
-        // Editou: grava se a base dele é o disco de agora.
+
+        // Editou.
+        if sensitive {
+            set_text(graph, id, db);
+            if origin == Origin::Owner {
+                plan.events.push(NoteEvent::Sensitive {
+                    graph_id: graph.id.clone(),
+                    node_id: id.into(),
+                    path: self.shown(graph, dir, &link.file),
+                });
+                return Decision::Ok { missing: false };
+            }
+            return Decision::Fail(format!(
+                "a nota \"{title}\" tem dado sensível no arquivo: o TYBA não grava nela; \
+                 o dono edita no editor"
+            ));
+        }
+        // Grava se a base de quem editou é o que o arquivo tem agora.
         let editor_base = match origin {
-            Origin::Owner => bases
-                .get(id)
-                .or_else(|| inner.front_base.get(&key))
-                .cloned()
-                .unwrap_or_else(|| link.hash.clone()),
-            _ => hash(&last_agreed),
+            Origin::Owner => self.owner_base(inner, bases, key, Some(link), db),
+            _ => hash(db),
         };
-        if editor_base == disk_hash {
-            if let Err(e) = write_note(dir, &link.file, &text, Expect::Same(file_id), base) {
-                if origin == Origin::Owner {
-                    // Fica o texto do dono no banco; o arquivo volta → conflito.
-                    return Decision::Error(e);
-                }
+        let base_is_disk = disk_same
+            && match origin {
+                Origin::Owner => editor_base == link.cache_hash,
+                _ => db_agreed,
+            };
+        if base_is_disk {
+            if let Err(e) = write_note(dir, &link.file, text, Expect::Same(file_id), base) {
+                // Dono: o texto dele fica no banco; o arquivo volta → conflito.
                 return fail_or(e);
             }
-            let cache = cache_of(&text);
+            let cache = cache_of(text);
             set_text(graph, id, &cache);
-            link.hash = hash(&cache);
+            link.hash = hash(text);
+            link.cache_hash = hash(&cache);
             if origin == Origin::Owner {
-                plan.front_base.push((key, link.hash.clone()));
+                plan.front_base.push((key.clone(), link.cache_hash.clone()));
             }
-            plan.links.push(link);
             return Decision::Ok { missing: false };
         }
         if origin == Origin::Owner {
-            conflict(plan, &mut link, text, graph);
+            self.open_conflict(plan, graph, id, link, shown, text.to_string(), db);
             return Decision::Ok { missing: false };
         }
         Decision::Fail(format!(
             "a nota \"{title}\" mudou no disco: leia de novo antes de escrever"
         ))
+    }
+
+    /// Abre conflito: o banco fica em `db`, as duas versões no vínculo.
+    #[allow(clippy::too_many_arguments)]
+    fn open_conflict(
+        &self,
+        plan: &mut Plan,
+        graph: &mut Graph,
+        id: &str,
+        link: &mut Link,
+        disk: String,
+        mine: String,
+        db: &str,
+    ) {
+        set_text(graph, id, db);
+        link.conflict = Some(Pending { disk, mine });
+        self.conflict_event(plan, graph, id, link);
+    }
+
+    fn conflict_event(&self, plan: &mut Plan, graph: &Graph, id: &str, link: &Link) {
+        if let Some(p) = &link.conflict {
+            plan.events.push(NoteEvent::Conflict {
+                graph_id: graph.id.clone(),
+                node_id: id.into(),
+                disk: p.disk.clone(),
+                mine: p.mine.clone(),
+            });
+        }
     }
 
     /// Os arquivos com vínculo de qualquer grafo nesta pasta.
@@ -1116,6 +1330,8 @@ impl NoteFiles {
                             }
                         } else if inner.missing.contains(&key) || !exists(&d.join(&l.file)) {
                             NoteStatus::Missing { path }
+                        } else if l.hash != l.cache_hash {
+                            NoteStatus::Sensitive { path }
                         } else {
                             NoteStatus::Disk { path }
                         }
@@ -1186,7 +1402,7 @@ impl NoteFiles {
         let (disk, file_id) =
             read_note(&dir, &link.file, &base)?.ok_or("o arquivo da nota sumiu")?;
         let disk_cache = cache_of(&disk);
-        if disk_cache != pending.disk {
+        if pending.disk != disk && pending.disk != disk_cache {
             link.conflict = Some(Pending {
                 disk: disk_cache.clone(),
                 mine: pending.mine.clone(),
@@ -1200,6 +1416,19 @@ impl NoteFiles {
             });
             return Err("o arquivo mudou de novo: confira a diferença antes de escolher".into());
         }
+        // Nunca grava texto redigido: arquivo com dado sensível (agora ou
+        // quando o banco combinou com ele) só muda no editor.
+        if keep_mine && (disk_cache != disk || link.hash != link.cache_hash) {
+            return Err(
+                "a nota tem dado sensível no arquivo: o TYBA não grava por cima; edite no editor"
+                    .into(),
+            );
+        }
+        let raw = if keep_mine {
+            pending.mine.clone()
+        } else {
+            disk.clone()
+        };
         let text = if keep_mine {
             write_note(
                 &dir,
@@ -1214,7 +1443,8 @@ impl NoteFiles {
         };
         set_text(&mut graph, node, &text);
         self.save_graph(&graph, stored.consented)?;
-        link.hash = hash(&text);
+        link.hash = hash(&raw);
+        link.cache_hash = hash(&text);
         link.conflict = None;
         self.save_link(graph_id, &link)?;
         inner.front_base.insert(key, link.hash.clone());
@@ -1241,6 +1471,13 @@ impl NoteFiles {
         let base = std::fs::canonicalize(&graph.dir).unwrap_or_default();
         let dir = self.dir_of(&graph, true)?.expect("create = true");
         let links = self.links(graph_id)?;
+        if links.get(node).is_some_and(|l| l.hash != l.cache_hash) {
+            return Err(
+                "a nota tinha dado sensível: o TYBA só tem a versão redigida e não a grava; \
+                 recrie o arquivo no editor"
+                    .into(),
+            );
+        }
         let dir_s = dir.to_string_lossy().into_owned();
         let taken: HashSet<String> = links
             .values()
@@ -1254,13 +1491,14 @@ impl NoteFiles {
             dir: dir_s,
             file: file.clone(),
             hash: hash(&text),
+            cache_hash: hash(&text),
             conflict: None,
         };
         self.save_link(graph_id, &link)?;
         let key = (graph_id.to_string(), node.to_string());
         inner.missing.remove(&key);
         inner.errors.remove(&key);
-        inner.front_base.insert(key, link.hash);
+        inner.front_base.insert(key, link.cache_hash);
         drop(inner);
         self.watch(&dir);
         Ok(self.shown(&graph, &dir, &file))
@@ -1369,9 +1607,15 @@ impl NoteFiles {
             .ok()?
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .filter(|n| n.ends_with(".md") && !claimed.contains(n))
-            .filter(|n| super::run::safe_component(n))
+            // Nome escolhido fora (com espaço, maiúscula…) vale; só não
+            // oculto, sem separador e sem caractere de controle.
             .filter(|n| {
-                matches!(read_note(dir, n, base), Ok(Some((text, _))) if hash(&cache_of(&text)) == link.hash)
+                !n.starts_with('.')
+                    && !n.contains(['/', '\\'])
+                    && !n.chars().any(|c| c.is_control() || super::breaks_line(c))
+            })
+            .filter(|n| {
+                matches!(read_note(dir, n, base), Ok(Some((text, _))) if hash(&text) == link.hash)
             })
             .collect();
         match &found[..] {
