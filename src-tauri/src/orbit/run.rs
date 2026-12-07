@@ -1568,7 +1568,10 @@ fn barred_secrets<'a>(
 
 /// O texto que o nó roda e onde entram as variáveis: o comando, o prompt ou
 /// o script da integração (vazio sem ela). Os outros tipos não têm.
-fn run_text<'a>(node: &'a Node, integration: Option<&'a Integration>) -> Option<&'a str> {
+pub(super) fn run_text<'a>(
+    node: &'a Node,
+    integration: Option<&'a Integration>,
+) -> Option<&'a str> {
     match &node.kind {
         NodeKind::Process { command, .. } => Some(command),
         NodeKind::Agent { prompt, .. } => Some(prompt),

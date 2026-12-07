@@ -3655,6 +3655,10 @@ impl Store {
         &self,
         template: &crate::orbit::template::Template,
     ) -> Result<(), StoreError> {
+        // A barreira: valor de variável secreta nunca chega ao banco.
+        let mut template = template.clone();
+        template.strip_secrets();
+        let template = &template;
         let body = serde_json::to_string(template)?;
         let conn = self.conn.lock();
         conn.execute(
@@ -8665,6 +8669,8 @@ mod tests {
             name: name.into(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            variables: Default::default(),
+            secrets: Default::default(),
         };
         store.save_orbit_template(&t("t-1", "revisão")).unwrap();
         store.save_orbit_template(&t("t-2", "Deploy")).unwrap();
@@ -8681,6 +8687,17 @@ mod tests {
         store.delete_orbit_template("t-1").unwrap();
         assert_eq!(store.get_orbit_template("t-1").unwrap(), None);
         assert_eq!(store.list_orbit_templates().unwrap().len(), 1);
+        // Secreta com valor nunca chega ao banco.
+        let mut secret = t("t-3", "com secreta");
+        secret
+            .variables
+            .insert("token".into(), "valor-secreto-sintetico".into());
+        secret.variables.insert("alvo".into(), "main".into());
+        secret.secrets.insert("token".into());
+        store.save_orbit_template(&secret).unwrap();
+        let got = store.get_orbit_template("t-3").unwrap().unwrap();
+        assert_eq!(got.variables["token"], "");
+        assert_eq!(got.variables["alvo"], "main");
     }
 
     #[test]

@@ -376,13 +376,18 @@ export function roleUsage(
 /**
  * Molde (partitura): nós guardados para reaplicar em qualquer grafo desta
  * máquina. A pasta de cada nó é relativa à do grafo de origem (`""` é a
- * própria) e a posição é relativa ao canto da seleção.
+ * própria) e a posição é relativa ao canto da seleção. Nó de Serviço vem
+ * sem os ids de sessão, túnel e contêiner.
  */
 export interface Template {
   id: string;
   name: string;
   nodes: OrbitNode[];
   edges: OrbitEdge[];
+  /** As variáveis que os nós usam; aplicar cria só as que o grafo não tem. */
+  variables: Record<string, string>;
+  /** Nomes secretos de `variables`: o valor vem sempre vazio. */
+  secrets: string[];
 }
 
 export const listTemplates = () => invoke<Template[]>("orbit_list_templates");

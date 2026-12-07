@@ -11598,8 +11598,13 @@ fn orbit_save_template(
     if !stored.consented {
         return Err(orbit::template::TemplateError::NotConsented.to_string());
     }
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
     let template = orbit::template::from_selection(
         &stored.value,
+        &integrations,
         &node_ids,
         uuid::Uuid::new_v4().to_string(),
         &name,

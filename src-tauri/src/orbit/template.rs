@@ -7,13 +7,21 @@
 //! grafo de origem (`Graph::dir`) e, ao aplicar, volta a ser absoluta sob a
 //! pasta do grafo de destino. Nó com pasta fora da do grafo é recusado — o
 //! molde nunca leva um agente para um lugar que o dono não escolheu.
+//!
+//! Leva também as variáveis que os nós usam (`{{nome}}` no prompt, no
+//! comando ou no script); a secreta vai só com o nome, valor vazio. Nó de
+//! Serviço perde os ids passageiros (sessão, túnel, contêiner) e fica com o
+//! que identifica o serviço de forma estável.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
-use super::{file_outside_dir, title_problem, Edge, Graph, Node, Position};
+use super::{
+    file_outside_dir, title_problem, Edge, Graph, Integration, Node, NodeKind, Position,
+    ServiceSource,
+};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TemplateError {
@@ -34,7 +42,8 @@ pub enum TemplateError {
 }
 
 /// O molde guardado: nós com pasta relativa e posição relativa ao canto de
-/// cima à esquerda da seleção, e as ligações entre eles.
+/// cima à esquerda da seleção, as ligações entre eles e as variáveis que
+/// eles usam (secreta sem valor).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Template {
@@ -44,6 +53,60 @@ pub struct Template {
     pub nodes: Vec<Node>,
     #[serde(default)]
     pub edges: Vec<Edge>,
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
+    /// Nomes de `variables` secretos: o valor fica vazio aqui sempre.
+    #[serde(default)]
+    pub secrets: BTreeSet<String>,
+}
+
+impl Template {
+    /// Zera o valor das secretas: o que vai ao banco.
+    pub fn strip_secrets(&mut self) {
+        for name in &self.secrets {
+            if let Some(value) = self.variables.get_mut(name) {
+                value.clear();
+            }
+        }
+    }
+}
+
+/// Tira do nó de Serviço os ids que só valem para a sessão, o túnel ou o
+/// contêiner de agora; fica o nome e o serviço do compose, o host e a porta.
+fn clear_live_ids(kind: &mut NodeKind) {
+    let NodeKind::Service { source } = kind else {
+        return;
+    };
+    match source {
+        ServiceSource::Container { container_id, .. } => container_id.clear(),
+        ServiceSource::Port { session_id, .. } => *session_id = None,
+        ServiceSource::Tunnel {
+            session_id,
+            tunnel_id,
+            ..
+        } => {
+            session_id.clear();
+            tunnel_id.clear();
+        }
+    }
+}
+
+/// As variáveis do grafo que os nós usam por `{{nome}}` no texto que rodam.
+fn used_variables(nodes: &[Node], integrations: &[Integration]) -> BTreeSet<String> {
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let integration = match &node.kind {
+                NodeKind::Integration { integration_id, .. } => {
+                    integrations.iter().find(|i| &i.id == integration_id)
+                }
+                _ => None,
+            };
+            super::run::run_text(node, integration)
+        })
+        .flat_map(crate::snippet::placeholders)
+        .map(|p| p.name)
+        .collect()
 }
 
 /// Nome do molde: uma linha só, mesmo teto do título do nó.
@@ -84,6 +147,7 @@ fn relative_dir(base: &str, dir: &str) -> Option<String> {
 /// relativa); ligação com uma ponta fora da seleção cai.
 pub fn from_selection(
     graph: &Graph,
+    integrations: &[Integration],
     ids: &[String],
     id: String,
     name: &str,
@@ -115,6 +179,7 @@ pub fn from_selection(
     for node in sub.nodes.iter_mut() {
         node.position.x -= min_x;
         node.position.y -= min_y;
+        clear_live_ids(&mut node.kind);
         let title = title_or_id(node);
         if let Some(dir) = node.kind.dir_mut() {
             if graph.dir.trim().is_empty() {
@@ -129,17 +194,36 @@ pub fn from_selection(
         .filter(|e| selected.contains(e.from.as_str()) && selected.contains(e.to.as_str()))
         .cloned()
         .collect();
-    Ok(Template {
+    let used = used_variables(&sub.nodes, integrations);
+    let variables = graph
+        .variables
+        .iter()
+        .filter(|(k, _)| used.contains(*k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let secrets = graph
+        .secrets
+        .iter()
+        .filter(|k| used.contains(*k))
+        .cloned()
+        .collect();
+    let mut template = Template {
         id,
         name: name.trim().to_string(),
         nodes: sub.nodes,
         edges,
-    })
+        variables,
+        secrets,
+    };
+    template.strip_secrets();
+    Ok(template)
 }
 
 /// Aplica o molde no grafo: nós e ligações com ids novos (`new_id`), posição
 /// deslocada para `at` e pasta absoluta sob a pasta do grafo. Devolve os ids
-/// dos nós novos. Quem chama valida o grafo antes de gravar.
+/// dos nós novos. Variável do molde que o grafo não tem entra (a secreta
+/// vazia e marcada secreta); a que ele já tem fica como está. Quem chama
+/// valida o grafo antes de gravar.
 pub fn apply(
     template: &Template,
     graph: &mut Graph,
@@ -199,6 +283,17 @@ pub fn apply(
             to: to.clone(),
             kind: edge.kind,
         });
+    }
+    for (name, value) in &template.variables {
+        if graph.variables.contains_key(name) {
+            continue;
+        }
+        let secret = template.secrets.contains(name);
+        let value = if secret { String::new() } else { value.clone() };
+        graph.variables.insert(name.clone(), value);
+        if secret {
+            graph.secrets.insert(name.clone());
+        }
     }
     let created = nodes.iter().map(|n| n.id.clone()).collect();
     graph.nodes.extend(nodes);
@@ -300,7 +395,14 @@ mod tests {
 
     #[test]
     fn dirs_become_relative_to_the_graph_dir() {
-        let t = from_selection(&sample(), &sel(&["a", "p", "n"]), "t-1".into(), "revisão").unwrap();
+        let t = from_selection(
+            &sample(),
+            &[],
+            &sel(&["a", "p", "n"]),
+            "t-1".into(),
+            "revisão",
+        )
+        .unwrap();
         let by_id = |id: &str| t.nodes.iter().find(|n| n.id == id).unwrap();
         // Herdava a pasta do grafo: vira a própria base.
         assert_eq!(dir_of(by_id("a")), "");
@@ -322,29 +424,29 @@ mod tests {
     fn dir_outside_the_graph_dir_is_refused() {
         let mut g = sample();
         g.nodes[1].kind = process("/tmp/outro-repo");
-        let err = from_selection(&g, &sel(&["a", "p"]), "t-1".into(), "x").unwrap_err();
+        let err = from_selection(&g, &[], &sel(&["a", "p"]), "t-1".into(), "x").unwrap_err();
         assert_eq!(err, TemplateError::DirOutsideGraph("nó p".into()));
         // Prefixo de texto não é pasta de dentro.
         g.nodes[1].kind = process("/tmp/origem-2");
-        assert!(from_selection(&g, &sel(&["p"]), "t-1".into(), "x").is_err());
+        assert!(from_selection(&g, &[], &sel(&["p"]), "t-1".into(), "x").is_err());
         // `..` que sai da pasta também não.
         g.nodes[1].kind = process("/tmp/origem/../etc");
-        assert!(from_selection(&g, &sel(&["p"]), "t-1".into(), "x").is_err());
+        assert!(from_selection(&g, &[], &sel(&["p"]), "t-1".into(), "x").is_err());
     }
 
     #[test]
     fn graph_without_dir_cannot_make_a_template_of_executable_nodes() {
         let mut g = sample();
         g.dir.clear();
-        let err = from_selection(&g, &sel(&["p"]), "t-1".into(), "x").unwrap_err();
+        let err = from_selection(&g, &[], &sel(&["p"]), "t-1".into(), "x").unwrap_err();
         assert_eq!(err, TemplateError::NoGraphDir);
         // Só nota: não tem pasta a guardar.
-        assert!(from_selection(&g, &sel(&["n"]), "t-1".into(), "x").is_ok());
+        assert!(from_selection(&g, &[], &sel(&["n"]), "t-1".into(), "x").is_ok());
     }
 
     #[test]
     fn edges_crossing_the_selection_border_are_dropped() {
-        let t = from_selection(&sample(), &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(&sample(), &[], &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
         let ids: Vec<&str> = t.edges.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["e1", "e2"]);
         assert!(t.nodes.iter().all(|n| n.id != "x"));
@@ -352,7 +454,7 @@ mod tests {
 
     #[test]
     fn positions_are_relative_to_the_selection_corner() {
-        let t = from_selection(&sample(), &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(&sample(), &[], &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
         let pos: Vec<(f64, f64)> = t
             .nodes
             .iter()
@@ -365,19 +467,19 @@ mod tests {
     fn selection_and_name_are_checked() {
         let g = sample();
         assert_eq!(
-            from_selection(&g, &[], "t".into(), "x").unwrap_err(),
+            from_selection(&g, &[], &[], "t".into(), "x").unwrap_err(),
             TemplateError::EmptySelection
         );
         assert_eq!(
-            from_selection(&g, &sel(&["zz"]), "t".into(), "x").unwrap_err(),
+            from_selection(&g, &[], &sel(&["zz"]), "t".into(), "x").unwrap_err(),
             TemplateError::UnknownNode("zz".into())
         );
         assert_eq!(
-            from_selection(&g, &sel(&["a"]), "t".into(), "  ").unwrap_err(),
+            from_selection(&g, &[], &sel(&["a"]), "t".into(), "  ").unwrap_err(),
             TemplateError::EmptyName
         );
         assert!(matches!(
-            from_selection(&g, &sel(&["a"]), "t".into(), "a\nb"),
+            from_selection(&g, &[], &sel(&["a"]), "t".into(), "a\nb"),
             Err(TemplateError::InvalidName(_))
         ));
     }
@@ -396,7 +498,7 @@ mod tests {
 
     #[test]
     fn apply_creates_new_ids_under_the_target_dir_at_the_point() {
-        let t = from_selection(&sample(), &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(&sample(), &[], &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
         let mut g = target();
         let created = apply(
             &t,
@@ -440,7 +542,7 @@ mod tests {
 
     #[test]
     fn applying_twice_does_not_collide() {
-        let t = from_selection(&sample(), &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(&sample(), &[], &sel(&["a", "p", "n"]), "t-1".into(), "x").unwrap();
         let mut g = target();
         let mut ids = counter();
         let first = apply(&t, &mut g, Position { x: 0.0, y: 0.0 }, &mut ids).unwrap();
@@ -453,7 +555,7 @@ mod tests {
 
     #[test]
     fn apply_skips_ids_already_in_the_graph() {
-        let t = from_selection(&sample(), &sel(&["n"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(&sample(), &[], &sel(&["n"]), "t-1".into(), "x").unwrap();
         let mut g = target();
         let mut ids = ["a".to_string(), "b".to_string()].into_iter();
         let created = apply(&t, &mut g, Position { x: 0.0, y: 0.0 }, || {
@@ -465,7 +567,7 @@ mod tests {
 
     #[test]
     fn apply_refuses_absolute_or_escaping_dirs_from_the_store() {
-        let mut t = from_selection(&sample(), &sel(&["p"]), "t-1".into(), "x").unwrap();
+        let mut t = from_selection(&sample(), &[], &sel(&["p"]), "t-1".into(), "x").unwrap();
         for bad in ["/etc", "../fora", "a/../../fora"] {
             *t.nodes[0].kind.dir_mut().unwrap() = bad.into();
             let err = apply(&t, &mut target(), Position { x: 0.0, y: 0.0 }, counter());
@@ -477,9 +579,154 @@ mod tests {
         }
     }
 
+    /// Grafo com variável usada no prompt, secreta usada no comando, uma
+    /// usada só pelo script da integração e uma que ninguém da seleção usa.
+    fn with_variables() -> (Graph, Vec<Integration>) {
+        let mut g = sample();
+        if let NodeKind::Agent { prompt, .. } = &mut g.nodes[0].kind {
+            *prompt = "revise contra {{alvo}}".into();
+        }
+        g.nodes[1].kind = NodeKind::Process {
+            command: "deploy --token {{token}} {{alvo}}".into(),
+            output: OutputKind::Log,
+            file: None,
+            dir: "/tmp/origem".into(),
+        };
+        g.nodes.push(node(
+            "i",
+            0.0,
+            0.0,
+            NodeKind::Integration {
+                integration_id: "i-1".into(),
+                dir: String::new(),
+            },
+        ));
+        for (k, v) in [
+            ("alvo", "main"),
+            ("token", "valor-secreto-sintetico"),
+            ("escopo", "api"),
+            ("sobra", "1"),
+        ] {
+            g.variables.insert(k.into(), v.into());
+        }
+        g.secrets.insert("token".into());
+        let integration = Integration {
+            id: "i-1".into(),
+            name: "avisar".into(),
+            script: "echo {{escopo}}".into(),
+            trigger: crate::orbit::Trigger::Manual,
+            output: OutputKind::Log,
+            file: None,
+        };
+        (g, vec![integration])
+    }
+
+    #[test]
+    fn used_variables_travel_and_a_secret_never_carries_its_value() {
+        let (g, integrations) = with_variables();
+        let t = from_selection(&g, &integrations, &sel(&["a", "p", "i"]), "t".into(), "x").unwrap();
+        let vars: Vec<(&str, &str)> = t
+            .variables
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(vars, [("alvo", "main"), ("escopo", "api"), ("token", "")]);
+        assert_eq!(t.secrets, BTreeSet::from(["token".to_string()]));
+        let body = serde_json::to_string(&t).unwrap();
+        assert!(!body.contains("valor-secreto-sintetico"), "{body}");
+        // Só a nota: nenhuma variável.
+        let t = from_selection(&g, &integrations, &sel(&["n"]), "t".into(), "x").unwrap();
+        assert!(t.variables.is_empty() && t.secrets.is_empty());
+    }
+
+    #[test]
+    fn apply_adds_missing_variables_without_overwriting_existing_ones() {
+        let (g, integrations) = with_variables();
+        let mut t = from_selection(&g, &integrations, &sel(&["a", "p"]), "t".into(), "x").unwrap();
+        // Molde adulterado no banco: a secreta ainda entra vazia.
+        t.variables.insert("token".into(), "vazou".into());
+        let mut dest = target();
+        dest.variables.insert("alvo".into(), "dev".into());
+        apply(&t, &mut dest, Position { x: 0.0, y: 0.0 }, counter()).unwrap();
+        assert_eq!(dest.variables["alvo"], "dev");
+        assert_eq!(dest.variables["token"], "");
+        assert!(dest.secrets.contains("token"));
+        assert!(!dest.secrets.contains("alvo"));
+        // Variável que já existe fica como está, secreta ou não.
+        let mut dest = target();
+        dest.variables.insert("token".into(), "meu".into());
+        apply(&t, &mut dest, Position { x: 0.0, y: 0.0 }, counter()).unwrap();
+        assert_eq!(dest.variables["token"], "meu");
+        assert!(!dest.secrets.contains("token"));
+    }
+
+    #[test]
+    fn service_nodes_lose_live_ids_and_still_apply_and_validate() {
+        let mut g = sample();
+        let sources = [
+            ServiceSource::Container {
+                container_id: "0123456789ab".into(),
+                name: "api-1".into(),
+                project: "loja".into(),
+                service: "api".into(),
+            },
+            ServiceSource::Port {
+                session_id: Some("sessao-viva".into()),
+                port: 5173,
+            },
+            ServiceSource::Tunnel {
+                session_id: "sessao-viva".into(),
+                tunnel_id: "tunel-vivo".into(),
+                host_id: "host-1".into(),
+                listen_port: 8080,
+            },
+        ];
+        for (n, source) in sources.into_iter().enumerate() {
+            g.nodes.push(node(
+                &format!("s{n}"),
+                0.0,
+                0.0,
+                NodeKind::Service { source },
+            ));
+        }
+        let t = from_selection(&g, &[], &sel(&["s0", "s1", "s2"]), "t".into(), "x").unwrap();
+        let got: Vec<&ServiceSource> = t
+            .nodes
+            .iter()
+            .map(|n| match &n.kind {
+                NodeKind::Service { source } => source,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                &ServiceSource::Container {
+                    container_id: String::new(),
+                    name: "api-1".into(),
+                    project: "loja".into(),
+                    service: "api".into(),
+                },
+                &ServiceSource::Port {
+                    session_id: None,
+                    port: 5173,
+                },
+                &ServiceSource::Tunnel {
+                    session_id: String::new(),
+                    tunnel_id: String::new(),
+                    host_id: "host-1".into(),
+                    listen_port: 8080,
+                },
+            ]
+        );
+        let mut dest = target();
+        apply(&t, &mut dest, Position { x: 0.0, y: 0.0 }, counter()).unwrap();
+        validate_graph(&dest, &[]).unwrap();
+    }
+
     #[test]
     fn apply_needs_a_target_dir_for_executable_nodes() {
-        let t = from_selection(&sample(), &sel(&["p"]), "t-1".into(), "x").unwrap();
+        let t = from_selection(&sample(), &[], &sel(&["p"]), "t-1".into(), "x").unwrap();
         let mut g = target();
         g.dir.clear();
         let err = apply(&t, &mut g, Position { x: 0.0, y: 0.0 }, counter());
