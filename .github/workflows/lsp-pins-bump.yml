@@ -3,7 +3,7 @@ name: Bump LSP pins
 # Estilo Dependabot: uma vez por semana (e sob demanda) resolve as releases
 # upstream dos language servers gerenciados, baixa os artefatos, confere o
 # sha256 de cada byte (node também contra o SHASUMS256.txt oficial) e reescreve
-# os pins. Abre um PR — o gate lsp-pins do gates.yml sobe cada server na jaula
+# os pins. Abre um PR — o passo de LSP pins do job rust (gates.yml) sobe cada server na jaula
 # contra os artefatos novos. Humano só mergeia PR verde.
 on:
   schedule:
@@ -45,6 +45,6 @@ jobs:
           git push --force-with-lease origin "$branch"
           gh pr create \
             --title "chore(lsp): bump pins de language server gerenciado" \
-            --body "Bump automático dos pins de LSP gerenciado (url + sha256 + version + size). O gate lsp-pins baixa os artefatos novos, confere o sha256 e sobe cada server na jaula. Mergear só com o gate verde." \
+            --body "Bump automático dos pins de LSP gerenciado (url + sha256 + version + size). O passo de LSP pins do gate rust baixa os artefatos novos, confere o sha256 e sobe cada server na jaula. Mergear só com o gate verde." \
             --base main \
             --head "$branch"
