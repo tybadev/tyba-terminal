@@ -128,7 +128,7 @@ export interface CanvasActions {
 }
 
 export interface CanvasState {
-  graph: Pick<Graph, "nodes" | "edges">;
+  graph: Pick<Graph, "nodes" | "edges" | "groups">;
   run: Run | null;
   /** Os runs do grafo na tela: o Terminal acha neles a sessão ao vivo dele. */
   runs: readonly Run[];
@@ -315,7 +315,7 @@ export function NodeStatusBadge({ nodeId, nodeRun }: { nodeId: string; nodeRun: 
  * Na borda direita da janela, no meio (quadro Orbit, 2026-11-15), com o
  * aro da folha em volta.
  */
-const portStyle = (color: string) => ({
+export const portStyle = (color: string) => ({
   width: 12,
   height: 12,
   right: -6,
@@ -333,7 +333,7 @@ const portStyle = (color: string) => ({
  * A entrada não aparece: o nó inteiro é alvo, e ela só ancora a ligação —
  * na borda esquerda, no meio, de frente para a porta de quem liga.
  */
-const inStyle = {
+export const inStyle = {
   width: 12,
   height: 12,
   left: -6,
@@ -457,7 +457,7 @@ function CapsuleStatus({ nodeId, nodeRun }: { nodeId: string; nodeRun: NodeRun }
 }
 
 /** Chip da cápsula (quadro Orbit): pílula de 24 com o ponto que pulsa. */
-const chipClass =
+export const chipClass =
   "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2.5 font-sans text-[11.5px] font-semibold whitespace-nowrap";
 const chipDot = "size-[7px] shrink-0 rounded-full tyba-pulse";
 

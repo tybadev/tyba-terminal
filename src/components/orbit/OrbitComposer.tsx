@@ -11,6 +11,7 @@ import {
   PencilSimple,
   Play,
   Terminal,
+  UsersThree,
   Warning,
   X,
 } from "@phosphor-icons/react";
@@ -52,10 +53,12 @@ import {
   type OrbitNode,
   type Run,
 } from "@/lib/orbit";
+import { groupReach, memberIds, memberState } from "@/lib/orbitGroups";
 import {
   composeFiles,
   composeGoes,
   composeSend,
+  composeSendGroup,
   composeState,
   composeTarget,
   composeWaiting,
@@ -93,6 +96,7 @@ import {
   type RichInputPref,
 } from "@/lib/richInput";
 import { DraftPill, STATUS_TONE, useOrbit, type OrbitFlowNode } from "./nodes/NodeFrame";
+import { MemberDots } from "./nodes/GroupNode";
 
 const SAVE_DEBOUNCE_MS = 200;
 const QUERY_DEBOUNCE_MS = 80;
@@ -161,7 +165,7 @@ function Highlight({ text, match }: { text: string; match: [number, number] | nu
 interface Props {
   graphId: string;
   graphDir: string;
-  graph: Pick<Graph, "nodes" | "edges">;
+  graph: Pick<Graph, "nodes" | "edges" | "groups">;
   /** Os nós do canvas: o destino é o único selecionado, se for Agente. */
   nodes: readonly OrbitFlowNode[];
   /** As execuções do grafo: o agente vivo pode estar em qualquer uma. */
@@ -173,6 +177,10 @@ interface Props {
   onSelect: (nodeId: string) => void;
   /** O nó que a caixa aberta escreve agora (a pílula dele some enquanto isso). */
   onEditing: (nodeId: string | null) => void;
+  /** B3 (G5): o grupo selecionado sozinho é o destino. */
+  selectedGroups: ReadonlySet<string>;
+  /** Troca o destino para o grupo (a seção Grupos do Para). */
+  onSelectGroup: (groupId: string) => void;
 }
 
 /**
@@ -191,18 +199,48 @@ export function OrbitComposer({
   onDrafts,
   onSelect,
   onEditing,
+  selectedGroups,
+  onSelectGroup,
 }: Props) {
   const { t } = useTranslation();
-  const target = composeTarget(nodes);
-  const targetRun = target ? liveRunOf(runs, target) : null;
-  const alive = targetRun !== null;
+  const { run: openRun, live, restartNode, approvals, setFocusNode } = useOrbit();
+  // B3 (G5): o grupo selecionado sozinho é o destino. O rascunho dele mora no
+  // core com o id do grupo; o envio vai a cada membro (`composeSendGroup`).
+  const graphGroups = graph.groups ?? [];
+  const group =
+    selectedGroups.size === 1 && !nodes.some((n) => n.selected)
+      ? (graphGroups.find((g) => selectedGroups.has(g.id)) ?? null)
+      : null;
+  const members = group
+    ? group.members.flatMap((id) => {
+        const n = graph.nodes.find((x) => x.id === id);
+        return n ? [n] : [];
+      })
+    : [];
+  const reach = group ? groupReach(members, runs) : null;
+  // O destino do grupo é o primeiro membro com o id e o nome do grupo.
+  const target: OrbitNode | null =
+    group && members.length > 0
+      ? { ...members[0], id: group.id, title: group.name }
+      : composeTarget(nodes);
+  const targetRun = target && !group ? liveRunOf(runs, target) : null;
+  const alive = reach ? reach.now.length + reach.waiting.length > 0 : targetRun !== null;
   const session = target && targetRun ? (targetRun.nodes[target.id]?.sessionId ?? null) : null;
   // Esperando o dono no terminal (permissão, pergunta): o Enter responderia (D1).
-  const waiting = target !== null && composeWaiting(targetRun, target.id);
+  const waiting = !group && target !== null && composeWaiting(targetRun, target.id);
   // C5 "Rodar nó": o ↻ do nó, só no run aberto e com o nó terminado, falho ou parado.
-  const { run: openRun, live, restartNode } = useOrbit();
   const rerun =
-    target !== null && !alive && nodeControls(target.kind, openRun, target.id, live).rerun;
+    !group &&
+    target !== null &&
+    !alive &&
+    nodeControls(target.kind, openRun, target.id, live).rerun;
+  const inGroup = memberIds(graphGroups);
+  // O resultado do último envio ao grupo: quem ficou, por quê e se o texto ficou.
+  const [groupSent, setGroupSent] = useState<{
+    sent: number;
+    total: number;
+    left: { title: string; reason: string; kept: boolean }[];
+  } | null>(null);
   const stateOf = useCallback(
     (node: OrbitNode) => {
       const r = liveRunOf(runs, node);
@@ -301,6 +339,7 @@ export function OrbitComposer({
     owner.current = targetId;
     setWarnArmed(false);
     setError(null);
+    setGroupSent(null);
     setDismissedAt(null);
     if (!targetId) return;
     let alive = true;
@@ -433,7 +472,8 @@ export function OrbitComposer({
     let current = true;
     const draft = { text, caret: 0, mentions: JSON.parse(goesKey) as Mention[] };
     const timer = window.setTimeout(() => {
-      void composeGoes(graphId, target.id, draft)
+      // O grupo manda o mesmo texto a cada um: o primeiro membro mostra o que chega.
+      void composeGoes(graphId, group ? (group.members[0] ?? target.id) : target.id, draft)
         .then((g) => current && setGoes(g))
         .catch(() => current && setGoes(NO_GOES));
     }, QUERY_DEBOUNCE_MS);
@@ -491,7 +531,7 @@ export function OrbitComposer({
   };
 
   const sendCombo = pref.submitWithCtrlEnter ? formatCombo(SEND_PROMPT_COMBO) : "↵";
-  const canSend = alive && !waiting && text.trim().length > 0;
+  const canSend = (reach ? reach.now.length > 0 : alive && !waiting) && text.trim().length > 0;
 
   const submit = async () => {
     if (!target || !canSend || sending.current) return;
@@ -518,12 +558,30 @@ export function OrbitComposer({
     if (timer.current !== null) window.clearTimeout(timer.current);
     timer.current = null;
     dirty.current = false;
+    const draft = { text, caret, mentions: liveMentions(text, mentions) };
+    if (group) {
+      let everyone = false;
+      try {
+        const res = await composeSendGroup(graphId, group.id, draft);
+        everyone = res.left.length === 0;
+        onDrafts(res.drafts);
+        setGroupSent({ sent: res.sent.length, total: res.total, left: res.left });
+        // O core só limpa o rascunho do grupo quando todos os que ficaram
+        // guardaram o texto: senão ele segue na caixa.
+        if (res.sent.length === 0 || !res.left.every((l) => l.kept)) return;
+      } catch (e) {
+        setError(String(e));
+        return;
+      }
+      setText("");
+      setCaret(0);
+      setMentions([]);
+      if (pref.autoDismiss && everyone) setOpen(false);
+      else focusAt(0);
+      return;
+    }
     try {
-      const left = await composeSend(graphId, nodeId, {
-        text,
-        caret,
-        mentions: liveMentions(text, mentions),
-      });
+      const left = await composeSend(graphId, nodeId, draft);
       onDrafts(left);
     } catch (e) {
       setError(String(e));
@@ -614,6 +672,7 @@ export function OrbitComposer({
           className={`pointer-events-auto flex h-[38px] items-center gap-2.5 pr-2 pl-3.5 text-[12px] whitespace-nowrap text-tyba-text-muted ${PLATE} ${PLATE_LINE} ${PLATE_ACRYLIC}`}
         >
           <PencilSimple size={14} />
+          {group && <UsersThree size={13} className="text-tyba-amber" />}
           <span>
             {t("orbitComposeWriteTo")} <b className="font-medium text-tyba-text">{target.title}</b>
           </span>
@@ -758,11 +817,28 @@ export function OrbitComposer({
                   type="button"
                   className="relative inline-flex h-[26px] min-w-0 items-center gap-1.5 rounded-[6px] pr-1.5 pl-2 whitespace-nowrap text-tyba-text shadow-[inset_0_0_0_1px_var(--tyba-border-field)] data-[state=open]:bg-tyba-raised data-[state=open]:shadow-[inset_0_0_0_1px_var(--tyba-border-strong)]"
                 >
-                  <span className={`flex ${TONE.agent}`}>
-                    <KindIcon tone="agent" node={target} size={13} />
-                  </span>
-                  <span className="min-w-0 truncate">{target.title}</span>
-                  <Tint label={targetLabel} tone={targetTone} />
+                  {group ? (
+                    <>
+                      <span className="flex text-tyba-amber">
+                        <UsersThree size={13} />
+                      </span>
+                      <span className="min-w-0 truncate">{target.title}</span>
+                      <span className="inline-flex h-[18px] shrink-0 items-center rounded-[5px] px-1.5 text-[10.5px] text-tyba-text-muted shadow-[inset_0_0_0_1px_var(--tyba-border-field)]">
+                        {members.length}
+                      </span>
+                      <MemberDots
+                        states={members.map((m) => memberState(openRun, m.id, approvals.has(m.id)))}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <span className={`flex ${TONE.agent}`}>
+                        <KindIcon tone="agent" node={target} size={13} />
+                      </span>
+                      <span className="min-w-0 truncate">{target.title}</span>
+                      <Tint label={targetLabel} tone={targetTone} />
+                    </>
+                  )}
                   <CaretDown size={12} className="text-tyba-text-faint" />
                 </button>
               </DropdownMenuTrigger>
@@ -772,6 +848,28 @@ export function OrbitComposer({
                 sideOffset={8}
                 className="min-w-[300px]"
               >
+                {graphGroups.length > 0 && (
+                  <>
+                    <DropdownMenuLabel>{t("orbitComposeGroups")}</DropdownMenuLabel>
+                    {graphGroups.map((g) => (
+                      <DropdownMenuItem
+                        key={g.id}
+                        onSelect={() => onSelectGroup(g.id)}
+                        className="gap-2 text-[12px]"
+                      >
+                        <span className="flex text-tyba-amber">
+                          <UsersThree size={13} />
+                        </span>
+                        <span className="min-w-0 truncate">{g.name}</span>
+                        <span className="ml-auto inline-flex items-center gap-1.5">
+                          {drafts.has(g.id) && g.id !== target.id && <DraftPill />}
+                          <span className="text-[11px] text-tyba-text-faint">{g.members.length}</span>
+                          {g.id === target.id && <Check size={13} className="text-tyba-text-faint" />}
+                        </span>
+                      </DropdownMenuItem>
+                    ))}
+                  </>
+                )}
                 <DropdownMenuLabel>{t("orbitComposeAgents")}</DropdownMenuLabel>
                 {agents.map((n) => {
                   const s = stateOf(n);
@@ -785,6 +883,11 @@ export function OrbitComposer({
                         <KindIcon tone="agent" node={n} size={13} />
                       </span>
                       <span className="min-w-0 truncate">{n.title}</span>
+                      {inGroup.has(n.id) && (
+                        <span className="text-[11px] text-tyba-text-faint">
+                          {t("orbitComposeInGroup")}
+                        </span>
+                      )}
                       <span className="ml-auto inline-flex items-center gap-1.5">
                         {drafts.has(n.id) && n.id !== target.id && <DraftPill />}
                         <Tint label={s.label} tone={s.tone} />
@@ -795,7 +898,7 @@ export function OrbitComposer({
                 })}
                 <DropdownMenuSeparator />
                 <div className="px-3 pt-0.5 pb-1 text-[10.5px] text-tyba-text-faint">
-                  {t("orbitComposeTerminalOut")}
+                  {graphGroups.length > 0 ? t("orbitComposeMemberOnly") : t("orbitComposeTerminalOut")}
                 </div>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -812,7 +915,46 @@ export function OrbitComposer({
             </button>
           </div>
 
-          {(!alive || waiting) && (
+          {reach && (reach.waiting.length > 0 || reach.off.length > 0) && (
+            // G5: quem fica no rascunho e por quê; os outros recebem agora.
+            <div className="mx-3.5 mt-2.5 grid grid-cols-[auto_1fr_auto] items-center gap-2.5 rounded-[8px] border border-[var(--tyba-border-field)] bg-tyba-text/[.02] px-2.5 py-[9px] text-[11.5px] leading-[17px] text-tyba-text-muted">
+              <span className="flex size-[22px] items-center justify-center rounded-[6px] bg-[color-mix(in_srgb,currentColor_var(--tyba-tint-alpha),transparent)] text-tyba-amber">
+                <Warning size={13} />
+              </span>
+              <span>
+                <b className="font-medium text-tyba-text">
+                  {t("orbitComposeGroupLeft", {
+                    count: reach.waiting.length + reach.off.length,
+                  })}
+                </b>{" "}
+                {joinAnd(
+                  [
+                    ...reach.waiting.map((n) => t("orbitComposeGroupWaitingWho", { name: n.title })),
+                    ...reach.off.map((n) => t("orbitComposeGroupOffWho", { name: n.title })),
+                  ],
+                  (a, b) => t("orbitComposeGroupAnd", { a, b }),
+                )}
+                .{" "}
+                {reach.now.length === 0
+                  ? t("orbitComposeGroupNone")
+                  : t("orbitComposeGroupOthers", { count: reach.now.length })}
+              </span>
+              {reach.waiting.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setFocusNode(reach.waiting[0].id)}
+                  className="inline-flex h-[26px] items-center gap-1.5 rounded-[6px] px-2.5 text-[11.5px] font-medium whitespace-nowrap text-tyba-text shadow-[inset_0_0_0_1px_var(--tyba-border-field)] hover:bg-tyba-text/[.06]"
+                >
+                  <Terminal size={11} />
+                  {t("orbitComposeOpenMember", { name: reach.waiting[0].title })}
+                </button>
+              ) : (
+                <span />
+              )}
+            </div>
+          )}
+
+          {!group && (!alive || waiting) && (
             <div className="mx-3.5 mt-2.5 grid grid-cols-[auto_1fr_auto] items-center gap-2.5 rounded-[8px] border border-[var(--tyba-border-field)] bg-tyba-text/[.02] px-2.5 py-[9px] text-[11.5px] leading-[17px] text-tyba-text-muted">
               <span className="flex size-[22px] items-center justify-center rounded-[6px] bg-[color-mix(in_srgb,currentColor_var(--tyba-tint-alpha),transparent)] text-tyba-amber">
                 <Warning size={13} />
@@ -885,10 +1027,38 @@ export function OrbitComposer({
             </div>
           </div>
 
-          {!goesEmpty(goes) && (
+          {group && reach ? (
+            // G5: "chega a cada um: o mesmo texto e @path · agora: a, c".
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3.5 pt-[7px] text-[11px] text-tyba-text-faint">
-              <span>{t("orbitComposeGoes", { name: target.title })}</span>
+              <span>{t("orbitComposeGoesEach")}</span>
+              <span>{t("orbitComposeGoesSame")}</span>
               {goesParts}
+              {reach.now.length > 0 && (
+                <span>{t("orbitComposeGoesNow", { names: reach.now.map((n) => n.title).join(", ") })}</span>
+              )}
+            </div>
+          ) : (
+            !goesEmpty(goes) && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3.5 pt-[7px] text-[11px] text-tyba-text-faint">
+                <span>{t("orbitComposeGoes", { name: target.title })}</span>
+                {goesParts}
+              </div>
+            )
+          )}
+          {groupSent && (
+            // O resultado do envio ao grupo: quem ficou, o motivo do core e o rascunho.
+            <div className="flex flex-col gap-0.5 px-3.5 pt-[7px] text-[11.5px]">
+              <span className={groupSent.left.length ? "text-tyba-amber" : "text-tyba-green"}>
+                {t("orbitComposeGroupSent", { sent: groupSent.sent, total: groupSent.total })}
+              </span>
+              {groupSent.left.map((l, i) => (
+                <span key={i} className="text-tyba-text-muted">
+                  {t(l.kept ? "orbitComposeGroupKept" : "orbitComposeGroupOwn", {
+                    name: l.title,
+                    reason: l.reason,
+                  })}
+                </span>
+              ))}
             </div>
           )}
           {warnArmed && (
@@ -934,7 +1104,11 @@ export function OrbitComposer({
               }`}
             >
               {warnArmed ? <Warning size={13} /> : <PaperPlaneRight size={13} />}
-              {warnArmed ? t("orbitComposeSendAnyway") : t("orbitComposeSend")}
+              {warnArmed
+                ? t("orbitComposeSendAnyway")
+                : reach
+                  ? t("orbitComposeSendTo", { n: reach.now.length, total: members.length })
+                  : t("orbitComposeSend")}
               <Kbd>{sendCombo}</Kbd>
             </button>
           </div>
@@ -942,6 +1116,12 @@ export function OrbitComposer({
       </div>
     </div>
   );
+}
+
+/** "a, b, e c": a lista do aviso do grupo, com o "e" no fim. */
+function joinAnd(items: readonly string[], and: (a: string, b: string) => string): string {
+  if (items.length <= 1) return items[0] ?? "";
+  return and(items.slice(0, -1).join(", "), items[items.length - 1]);
 }
 
 /**

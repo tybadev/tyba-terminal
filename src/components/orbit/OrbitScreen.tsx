@@ -123,7 +123,20 @@ import {
   staleTerminals,
   toggleDrawer,
   type OrbitDrawer,
+  groupEdit,
+  runRerunGroup,
+  type GroupOp,
 } from "@/lib/orbit";
+import {
+  besideGroup,
+  groupAnchor,
+  groupRect,
+  memberIds,
+  stackAt,
+  ungroupLayout,
+} from "@/lib/orbitGroups";
+import { GroupPanel } from "./GroupPanel";
+import type { GroupActions } from "./nodes/GroupNode";
 import { browserRetain } from "@/lib/orbitBrowser";
 import { roomAgents } from "@/lib/orbitTalk";
 import { listDrafts } from "@/lib/orbitCompose";
@@ -339,6 +352,9 @@ function OrbitInner({
   const [edges, setEdges] = useState<OrbitFlowEdge[]>([]);
   const edgesRef = useRef(edges);
   edgesRef.current = edges;
+  // B3: os grupos entram em todo retrato do ⌘Z (contrato do gate do core).
+  const groupsRef = useRef(meta?.groups ?? []);
+  groupsRef.current = meta?.groups ?? [];
   const [integrations, setIntegrations] = useState<Integration[]>([]);
   const [roles, setRoles] = useState<Role[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -350,6 +366,17 @@ function OrbitInner({
   const showInts = drawer?.kind === "ints";
   const showRoles = drawer?.kind === "roles" ? drawer.start : null;
   const showMolds = drawer?.kind === "molds" ? drawer : null;
+  // B3: o card do grupo não é nó do modelo; a seleção dele é estado de tela.
+  const [selectedGroups, setSelectedGroups] = useState<ReadonlySet<string>>(new Set());
+  // O grupo recém-criado nasce com o nome em edição (G1).
+  const [renamingGroup, setRenamingGroup] = useState<string | null>(null);
+  /** Os selecionados, com os membros dos grupos selecionados (molde, prévia). */
+  const selectedIds = (ns: readonly OrbitFlowNode[]) => {
+    const fromGroups = new Set(
+      (meta?.groups ?? []).filter((g) => selectedGroups.has(g.id)).flatMap((g) => g.members),
+    );
+    return ns.filter((n) => n.selected || fromGroups.has(n.id)).map((n) => n.id);
+  };
   // Minimapa: `null` = sozinho (liga quando o grafo passa da tela, canvas-10).
   const [minimapPref, setMinimapPref] = useState<boolean | null>(null);
   const [overflow, setOverflow] = useState(false);
@@ -422,7 +449,6 @@ function OrbitInner({
           dir: graph.dir,
           variables: graph.variables,
           secrets: graph.secrets ?? [],
-          // Grupos (B3) passam adiante intactos até a tela deles existir.
           groups: graph.groups,
         });
         setError(null);
@@ -449,7 +475,7 @@ function OrbitInner({
   const settle = useCallback(() => {
     const ns = nodesRef.current;
     if (ns.some((n) => n.dragging || n.resizing)) return;
-    const now = graphShot(ns, edgesRef.current);
+    const now = graphShot(ns, edgesRef.current, groupsRef.current);
     const prev = settledRef.current;
     if (prev !== null && prev !== now) {
       historyRef.current = record(historyRef.current, prev);
@@ -471,6 +497,12 @@ function OrbitInner({
     settledRef.current = shot;
     setNodes(flow.nodes as OrbitFlowNode[]);
     setEdges(flow.edges);
+    // Os grupos voltam junto com as ligações deles (nunca uma sem a outra).
+    setMeta((m) =>
+      m && JSON.stringify(m.groups ?? []) !== JSON.stringify(flow.groups)
+        ? { ...m, groups: flow.groups }
+        : m,
+    );
   };
   // B4: cada aplicar de molde leva junto as variáveis que ele criou.
   const applyMarksRef = useRef<ApplyMark[]>([]);
@@ -643,7 +675,7 @@ function OrbitInner({
     if (list.length === 0) return;
     settle();
     const next = applyPlans(nodesRef.current, edgesRef.current, list);
-    const shot = graphShot(next.nodes, next.edges);
+    const shot = graphShot(next.nodes, next.edges, groupsRef.current);
     historyRef.current = plansInHistory(
       historyRef.current,
       shot,
@@ -978,7 +1010,7 @@ function OrbitInner({
   const saveMold = async (name: string): Promise<Template> => {
     if (!meta) throw new Error(t("orbitGraphUntitled"));
     await flush();
-    const ids = nodesRef.current.filter((n) => n.selected).map((n) => n.id);
+    const ids = selectedIds(nodesRef.current);
     const saved = await saveTemplate(meta.id, ids, name);
     setTemplates((list) => byName([...list.filter((x) => x.id !== saved.id), saved]));
     return saved;
@@ -1006,7 +1038,8 @@ function OrbitInner({
       // Grafo novo e vazio ainda não foi para o banco: o core lê de lá.
       await flush(true);
       settle();
-      const before = settledRef.current ?? graphShot(nodesRef.current, edgesRef.current);
+      const before =
+        settledRef.current ?? graphShot(nodesRef.current, edgesRef.current, groupsRef.current);
       const res = await applyTemplate(graphId, templateId, at);
       // Trocou de grafo no meio: o core já gravou o molde no grafo de antes
       // (ele aparece lá ao voltar); nada do que está à vista muda.
@@ -1029,7 +1062,7 @@ function OrbitInner({
       for (const n of graph.nodes) {
         if (fresh.has(n.id) && n.kind.type === "note") noteFiles.seen(n.id, n.kind.markdown);
       }
-      const after = graphShot(ns, flow.edges);
+      const after = graphShot(ns, flow.edges, graph.groups);
       // O passo leva nome: só o ⌘Z/⇧⌘Z dele mexe nas variáveis do molde.
       const step = `apply-${crypto.randomUUID()}`;
       historyRef.current = record(historyRef.current, before, step);
@@ -1052,6 +1085,154 @@ function OrbitInner({
       if (graphIdRef.current === graphId) setError(String(e));
     }
   };
+  // ------------------------------------------------------------ grupos (B3)
+
+  /**
+   * Muda um grupo no core (`groupEdit`), com o mesmo contrato do aplicar
+   * molde: o pendente vai antes, o debounce que sobrar é cancelado e a tela
+   * adota o grafo devolvido. O core não mexe em posição; a tela arruma os
+   * membros (empilhados no canto do card, em coluna ao desagrupar, ao lado
+   * do card ao sair) e o salvar leva só isso. Grupos entram no retrato do
+   * ⌘Z: desfazer nunca deixa ligação de grupo sem o grupo.
+   */
+  const editGroup = async (op: GroupOp): Promise<Graph | null> => {
+    if (!meta) return null;
+    const graphId = meta.id;
+    try {
+      // Grafo novo e vazio ainda não foi para o banco: o core lê de lá.
+      await flush(true);
+      settle();
+      const groupsBefore = groupsRef.current;
+      const nodesBefore = nodesRef.current;
+      const before = settledRef.current ?? graphShot(nodesBefore, edgesRef.current, groupsBefore);
+      const graph = await groupEdit(graphId, op);
+      // Trocou de grafo no meio: o core já gravou no grafo de antes.
+      if (graphIdRef.current !== graphId) return null;
+      saveTimerRef.current.cancel();
+      const flow = toFlow(graph);
+      const old = "groupId" in op ? groupsBefore.find((g) => g.id === op.groupId) : undefined;
+      const groups = graph.groups ?? [];
+      const nowIn = memberIds(groups);
+      // O que fica no lugar: nós soltos e os outros grupos.
+      const occupied = (skip: ReadonlySet<string>) => [
+        ...flow.nodes.filter((n) => !nowIn.has(n.id) && !skip.has(n.id)).map(nodeRect),
+        ...groups.flatMap((g) => {
+          const r = g.id === old?.id ? null : groupRect(g, nodesBefore);
+          return r ? [r] : [];
+        }),
+      ];
+      // No grafo devolvido, a seleção que estava na tela.
+      let ns = flow.nodes.map((n) => {
+        const was = nodesBefore.find((x) => x.id === n.id);
+        return was ? { ...n, selected: was.selected } : n;
+      }) as OrbitFlowNode[];
+      let created: string | null = null;
+      if (op.op === "create") {
+        const first = nodesBefore.find((n) => n.id === op.nodeIds[0]);
+        if (first) ns = stackAt(ns, op.nodeIds, first.position);
+        created = groups.find((g) => !groupsBefore.some((x) => x.id === g.id))?.id ?? null;
+        ns = ns.map((n) => (op.nodeIds.includes(n.id) ? { ...n, selected: false } : n));
+      } else if (op.op === "addMember" && old) {
+        const at = groupAnchor(old, nodesBefore);
+        if (at) ns = stackAt(ns, [op.nodeId], at);
+        ns = ns.map((n) => (n.id === op.nodeId ? { ...n, selected: false } : n));
+      } else if (op.op === "removeMember" && old) {
+        const card = groupRect(old, nodesBefore);
+        if (card) ns = besideGroup(ns, op.nodeId, card, occupied(new Set([op.nodeId])));
+      } else if (op.op === "ungroup" && old) {
+        const at = groupAnchor(old, nodesBefore);
+        if (at) ns = ungroupLayout(ns, old.members, at, occupied(new Set(old.members)));
+      }
+      const nextMeta = { ...meta, groups: graph.groups };
+      lastSaved.current = JSON.stringify(fromFlow(nextMeta, flow.nodes, flow.edges));
+      const after = graphShot(ns, flow.edges, graph.groups);
+      if (after !== before) historyRef.current = record(historyRef.current, before);
+      settledRef.current = after;
+      setMeta(nextMeta);
+      setNodes(ns);
+      setEdges(flow.edges);
+      if (created) {
+        setSelectedGroups(new Set([created]));
+        setRenamingGroup(created);
+      }
+      setError(null);
+      return graph;
+    } catch (e) {
+      if (graphIdRef.current === graphId) setError(t("orbitGroupError", { error: String(e) }));
+      return null;
+    }
+  };
+
+  /** "↻ o que falhou (N)" (G6): o core diz quem subiu, quem não e quem segura o destino. */
+  const rerunGroup = async (groupId: string) => {
+    const runId = runIdRef.current;
+    if (!runId) return;
+    const title = (id: string) => nodesRef.current.find((n) => n.id === id)?.data.node.title ?? id;
+    try {
+      const res = await runRerunGroup(runId, groupId);
+      const lines = [
+        ...(res.rerun.length
+          ? [t("orbitGroupRerunAgain", { names: res.rerun.map(title).join(", ") })]
+          : []),
+        ...res.refused.map((r) =>
+          t("orbitGroupRerunRefused", { name: title(r.nodeId), reason: r.reason }),
+        ),
+        ...res.stopped.map((id) => t("orbitGroupRerunStopped", { name: title(id) })),
+      ];
+      if (lines.length) {
+        setNotice({
+          text: lines.join(" · "),
+          warn: res.refused.length > 0 || res.stopped.length > 0,
+        });
+      }
+      const fresh = await runGet(runId);
+      if (fresh) dispatchRun({ type: "update", run: fresh });
+    } catch (e) {
+      setError(t("orbitGroupRerunError", { error: String(e) }));
+    }
+  };
+
+  const editGroupRef = useRef(editGroup);
+  editGroupRef.current = editGroup;
+  const rerunGroupRef = useRef(rerunGroup);
+  rerunGroupRef.current = rerunGroup;
+  const groupActions = useMemo<GroupActions>(
+    () => ({
+      groups: meta?.groups ?? [],
+      open: (groupId) => setDrawer({ kind: "group", groupId }),
+      rename: (groupId, name) => void editGroupRef.current({ op: "rename", groupId, name }),
+      rerun: (groupId) => void rerunGroupRef.current(groupId),
+      renaming: renamingGroup,
+      setRenaming: setRenamingGroup,
+    }),
+    [meta?.groups, renamingGroup],
+  );
+  const shownGroup =
+    drawer?.kind === "group" ? (meta?.groups ?? []).find((g) => g.id === drawer.groupId) : undefined;
+  // O grupo saiu (desagrupar, ⌘Z): a gaveta dele fecha.
+  useEffect(() => {
+    if (drawer?.kind === "group" && !shownGroup) setDrawer(null);
+  }, [drawer, shownGroup]);
+  /** "Novo agente no grupo": o nó nasce no canto do card e entra no grupo. */
+  const addNewToGroup = async (groupId: string) => {
+    if (!meta) return;
+    const group = (meta.groups ?? []).find((g) => g.id === groupId);
+    const at = group ? groupAnchor(group, nodesRef.current) : null;
+    if (!at) return;
+    const node = newNode(
+      crypto.randomUUID(),
+      "Claude",
+      { type: "agent", runner: "claude", role: "", prompt: "", dir: meta.dir },
+      at,
+    );
+    // O core lê o grafo do banco: o nó novo vai antes, depois entra no grupo.
+    const flow = toFlow({ ...meta, nodes: [node], edges: [] });
+    const next = [...nodesRef.current, flow.nodes[0] as OrbitFlowNode];
+    await noteFiles.save(fromFlow(meta, next, edgesRef.current));
+    setNodes(next);
+    await editGroupRef.current({ op: "addMember", groupId, nodeId: node.id });
+  };
+
   // Arrastando da gaveta: o molde e onde está o ponteiro (a pegada tracejada).
   const canvasArea = useRef<HTMLDivElement>(null);
   const [dragMold, setDragMold] = useState<Template | null>(null);
@@ -1164,12 +1345,13 @@ function OrbitInner({
       edges: edges.flatMap((e) =>
         e.data ? [{ id: e.id, from: e.source, to: e.target, kind: e.data.kind }] : [],
       ),
+      groups: meta?.groups ?? [],
     }),
-    [nodeModels, edges],
+    [nodeModels, edges, meta?.groups],
   );
   // B4: a seleção do canvas, para a prévia do molde novo.
   const moldSelection = useMemo(() => {
-    const ids = new Set(nodes.filter((n) => n.selected).map((n) => n.id));
+    const ids = new Set(selectedIds(nodes));
     return {
       ...selectionOf(graph.nodes, graph.edges, ids),
       titleOf: (id: string) => graph.nodes.find((n) => n.id === id)?.title || id,
@@ -1431,7 +1613,7 @@ function OrbitInner({
       // pendente assenta antes, e os mantidos entram em todo retrato da pilha.
       settle();
       const before = new Set(nodesRef.current.map((n) => n.id));
-      const shot = graphShot(keptNodes, flow.edges);
+      const shot = graphShot(keptNodes, flow.edges, kept.groups);
       historyRef.current = keepInHistory(
         historyRef.current,
         shot,
@@ -1598,6 +1780,14 @@ function OrbitInner({
                   templates={templates}
                   onApplyTemplate={(id, at) => void applyMold(id, at)}
                   onSaveTemplate={() => setDrawer({ kind: "molds", creating: true })}
+                  groups={meta.groups ?? []}
+                  selectedGroups={selectedGroups}
+                  setSelectedGroups={setSelectedGroups}
+                  groupActions={groupActions}
+                  onGroup={(nodeIds) => void editGroup({ op: "create", nodeIds })}
+                  onAddToGroup={(groupId, nodeId) =>
+                    void editGroup({ op: "addMember", groupId, nodeId })
+                  }
                 />
               </NoteFilesContext.Provider>
             ) : (
@@ -1998,10 +2188,16 @@ function OrbitInner({
                 runs={graphRuns}
                 drafts={drafts}
                 onDrafts={(ids) => setDrafts(new Set(ids))}
-                onSelect={(id) =>
-                  setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === id })))
-                }
+                onSelect={(id) => {
+                  setSelectedGroups(new Set());
+                  setNodes((ns) => ns.map((n) => ({ ...n, selected: n.id === id })));
+                }}
                 onEditing={setComposing}
+                selectedGroups={selectedGroups}
+                onSelectGroup={(groupId) => {
+                  setNodes((ns) => ns.map((n) => (n.selected ? { ...n, selected: false } : n)));
+                  setSelectedGroups(new Set([groupId]));
+                }}
               />
             )}
             {showVars && meta && (
@@ -2050,6 +2246,26 @@ function OrbitInner({
                 }}
                 onRenamed={roleRenamed}
                 onDeleted={(gone) => setRoles((list) => list.filter((r) => r.name !== gone))}
+                onClose={() => setDrawer(null)}
+              />
+            )}
+            {shownGroup && meta && (
+              <GroupPanel
+                key={shownGroup.id}
+                group={shownGroup}
+                graph={graph}
+                onRename={(name) => void editGroup({ op: "rename", groupId: shownGroup.id, name })}
+                onRemove={(nodeId) =>
+                  void editGroup({ op: "removeMember", groupId: shownGroup.id, nodeId })
+                }
+                onReorder={(members) =>
+                  void editGroup({ op: "reorder", groupId: shownGroup.id, members })
+                }
+                onAdd={(nodeId) =>
+                  void editGroup({ op: "addMember", groupId: shownGroup.id, nodeId })
+                }
+                onAddNew={() => void addNewToGroup(shownGroup.id)}
+                onUngroup={() => void editGroup({ op: "ungroup", groupId: shownGroup.id })}
                 onClose={() => setDrawer(null)}
               />
             )}

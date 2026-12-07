@@ -12,7 +12,7 @@ import {
   type SetStateAction,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { CaretDown, Check, Copy, Stack, Trash, Warning } from "@phosphor-icons/react";
+import { CaretDown, Check, Copy, Stack, Trash, UsersThree, Warning } from "@phosphor-icons/react";
 import {
   Background,
   BackgroundVariant,
@@ -37,6 +37,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/base.css";
 import { toastError } from "@/lib/toast";
+import { PLATE, PLATE_ACRYLIC, PLATE_LINE } from "@/components/plate";
 import { clipBounds, copyNodes, pasteClip, type Clip } from "@/lib/graphClipboard";
 import { bundleEdges, unbundleEdgeChanges, type BundledEdgeData } from "@/lib/edgeBundle";
 import { canvasKey, enterTerminal, keyOwnedElsewhere } from "@/lib/graphKeys";
@@ -105,11 +106,32 @@ import {
   type FlowEdgeData,
   type Integration,
   type OrbitEdge,
+  type OrbitGroup,
   type OrbitNode,
 } from "@/lib/orbit";
+import {
+  GROUP_W,
+  MAX_GROUP_MEMBERS,
+  dropTargetAt,
+  groupAnchor,
+  groupConnection,
+  groupEdgeChoices,
+  groupHeight,
+  groupRect,
+  groupSelection,
+  memberIds,
+  moveMembers,
+  shownEdgeEnds,
+} from "@/lib/orbitGroups";
 import { talkQueued } from "@/lib/orbitTalk";
 import { keepIfSame } from "@/lib/stableItems";
 import { AgentNode } from "./nodes/AgentNode";
+import {
+  GroupActionsContext,
+  GroupNode,
+  type GroupActions,
+  type GroupFlowNode,
+} from "./nodes/GroupNode";
 import { BrowserNode } from "./nodes/BrowserNode";
 import { IntegrationNode } from "./nodes/IntegrationNode";
 import {
@@ -137,8 +159,8 @@ import {
 
 export type OrbitFlowEdge = Edge<FlowEdgeData>;
 
-/** O que o canvas desenha: os nós do grafo e os filhos efêmeros dos subagentes. */
-type CanvasNode = OrbitFlowNode | SubagentFlowNode | SubagentRoundsFlowNode;
+/** O que o canvas desenha: os nós do grafo, os grupos e os filhos efêmeros dos subagentes. */
+type CanvasNode = OrbitFlowNode | GroupFlowNode | SubagentFlowNode | SubagentRoundsFlowNode;
 
 const nodeTypes = {
   agent: AgentNode,
@@ -150,7 +172,18 @@ const nodeTypes = {
   terminal: TerminalNode,
   subagent: SubagentNode,
   subagentRounds: SubagentRoundsNode,
+  orbitGroup: GroupNode,
 };
+
+/**
+ * B3: o que a ligação precisa saber dos grupos — os membros de cada um (o
+ * tracejado espera todos; a etiqueta diz "contexto · 4") e quais ligações
+ * são mesmo do grupo (a própria do membro também sai do card, sem o número).
+ */
+const GroupEdgesContext = createContext<{
+  members: ReadonlyMap<string, readonly string[]>;
+  groupEdges: ReadonlySet<string>;
+}>({ members: new Map(), groupEdges: new Set() });
 
 const SUB_EDGE_STYLE = {
   stroke: "var(--tyba-violet)",
@@ -239,14 +272,19 @@ function OrbitEdgeView({
     targetPosition,
   });
   const { run } = useOrbit();
+  const grouped = useContext(GroupEdgesContext);
   const members = data ? (data.bundle ?? [{ id, kind: data.kind }]) : [];
   // Juntas, a curva leva a cor neutra; cada tipo tem a sua na etiqueta.
   const kind = members.length === 1 ? members[0].kind : undefined;
   const sourceRun = run?.nodes[source];
+  // B3: a saída do grupo tem valor quando todos os membros têm.
+  const ofGroup = grouped.members.get(source);
   // Quadro: tracejado enquanto o valor não saiu nesta execução.
-  const pending =
-    sourceRun !== undefined &&
-    members.some((m) => !(run && edgeHasValue({ from: source, kind: m.kind }, run)));
+  const pending = ofGroup
+    ? ofGroup.some((m) => run?.nodes[m] !== undefined) &&
+      members.some((e) => ofGroup.some((m) => !(run && edgeHasValue({ from: m, kind: e.kind }, run))))
+    : sourceRun !== undefined &&
+      members.some((m) => !(run && edgeHasValue({ from: source, kind: m.kind }, run)));
   return (
     <>
       <BaseEdge
@@ -278,7 +316,12 @@ function OrbitEdgeView({
               {members.map((m, i) => (
                 <Fragment key={m.id}>
                   {i > 0 && <span className="text-[11px] text-tyba-text-faint">+</span>}
-                  <EdgeLabel id={m.id} kind={m.kind} color={EDGE_COLOR[m.kind]} />
+                  <EdgeLabel
+                    id={m.id}
+                    kind={m.kind}
+                    color={EDGE_COLOR[m.kind]}
+                    count={grouped.groupEdges.has(m.id) ? ofGroup?.length : undefined}
+                  />
                 </Fragment>
               ))}
             </span>
@@ -308,7 +351,18 @@ function OrbitEdgeView({
 }
 
 /** "contexto ▾": o tipo da ligação e o menu para trocar ou remover. */
-function EdgeLabel({ id, kind, color }: { id: string; kind: EdgeKind; color: string }) {
+function EdgeLabel({
+  id,
+  kind,
+  color,
+  count,
+}: {
+  id: string;
+  kind: EdgeKind;
+  color: string;
+  /** B3 (G3): a saída do grupo diz quantos o destino espera ("contexto · 4"). */
+  count?: number;
+}) {
   const { t } = useTranslation();
   const { choices, retype, remove } = useContext(EdgeActionsContext);
   const options = choices(id);
@@ -316,6 +370,7 @@ function EdgeLabel({ id, kind, color }: { id: string; kind: EdgeKind; color: str
     <>
       <i className="size-1.5 rounded-full" style={{ background: color }} />
       {t(`orbitEdge_${kind}`)}
+      {count !== undefined && <span className="text-tyba-text-faint">· {count}</span>}
       {kind === "context" && (
         <span className="rounded-[4px] border border-tyba-cyan/35 px-1 text-[10px] leading-[14px] text-tyba-cyan">
           {t("orbitRedacted")}
@@ -432,6 +487,12 @@ export function OrbitCanvas({
   templates,
   onApplyTemplate,
   onSaveTemplate,
+  groups,
+  selectedGroups,
+  setSelectedGroups,
+  groupActions,
+  onGroup,
+  onAddToGroup,
 }: {
   nodes: OrbitFlowNode[];
   edges: OrbitFlowEdge[];
@@ -464,6 +525,16 @@ export function OrbitCanvas({
   onApplyTemplate: (templateId: string, at: { x: number; y: number }) => void;
   /** Salvar como molde (o clique direito): os nós selecionados. */
   onSaveTemplate: () => void;
+  /** B3: os grupos do grafo (um card por grupo; os membros não aparecem soltos). */
+  groups: readonly OrbitGroup[];
+  /** Os grupos selecionados no canvas (estado de tela; o grupo não é nó do modelo). */
+  selectedGroups: ReadonlySet<string>;
+  setSelectedGroups: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  groupActions: GroupActions;
+  /** Agrupar (⌘G, a placa, soltar um Agente em outro): o primeiro dá o lugar. */
+  onGroup: (nodeIds: string[]) => void;
+  /** Soltar um Agente em cima de um grupo que já existe. */
+  onAddToGroup: (groupId: string, nodeId: string) => void;
 }) {
   const paneHost = useTerminalPane();
   const { t } = useTranslation();
@@ -471,6 +542,44 @@ export function OrbitCanvas({
   const wrapper = useRef<HTMLDivElement>(null);
   const byId = useMemo(() => new Map(integrations.map((i) => [i.id, i])), [integrations]);
   const { subagents, focusNode, setFocusNode, run, runs, live, approvals, createdIds } = useOrbit();
+
+  // B3: os membros saem do canvas e cada grupo vira um card no canto deles.
+  const members = useMemo(() => memberIds(groups), [groups]);
+  const visible = useMemo(
+    () => (members.size > 0 ? nodes.filter((n) => !members.has(n.id)) : nodes),
+    [nodes, members],
+  );
+  const groupNodes = useMemo<GroupFlowNode[]>(
+    () =>
+      groups.flatMap((g) => {
+        const at = groupAnchor(g, nodes);
+        if (!at) return [];
+        const flows = g.members.flatMap((m) => {
+          const n = nodes.find((x) => x.id === m);
+          return n ? [n] : [];
+        });
+        const h = groupHeight(flows.length);
+        return [
+          {
+            id: g.id,
+            type: "orbitGroup" as const,
+            position: at,
+            width: GROUP_W,
+            height: h,
+            measured: { width: GROUP_W, height: h },
+            selected: selectedGroups.has(g.id),
+            dragging: flows.some((n) => n.dragging),
+            deletable: false,
+            data: { group: g, members: flows.map((n) => n.data.node) },
+          },
+        ];
+      }),
+    [groups, nodes, selectedGroups],
+  );
+  const groupsRef = useRef(groups);
+  groupsRef.current = groups;
+  const membersRef = useRef(members);
+  membersRef.current = members;
 
   // Nó no modo foco: só enquanto tem sessão viva. Sem ela (o processo acabou,
   // o nó sumiu, trocou o grafo) o foco fecha, para não reabrir sozinho depois.
@@ -551,7 +660,7 @@ export function OrbitCanvas({
   const ephemeral = useMemo(() => {
     const ns: (SubagentFlowNode | SubagentRoundsFlowNode)[] = [];
     const es: Edge[] = [];
-    const parents = [...nodes, ...created.nodes].map((parent) => {
+    const parents = [...visible, ...created.nodes].map((parent) => {
       const rounds = groupRounds(subagents.get(parent.id) ?? []);
       return {
         id: parent.id,
@@ -610,17 +719,18 @@ export function OrbitCanvas({
       }
     }
     return { nodes: ns, edges: es };
-  }, [nodes, created.nodes, subagents, subView]);
+  }, [visible, created.nodes, subagents, subView]);
 
   const shownNodes = useMemo<CanvasNode[]>(
     () =>
-      ephemeral.nodes.length || created.nodes.length
-        ? [...nodes, ...created.nodes, ...ephemeral.nodes]
+      ephemeral.nodes.length || created.nodes.length || groupNodes.length
+        ? [...visible, ...groupNodes, ...created.nodes, ...ephemeral.nodes]
         : nodes,
-    [nodes, ephemeral.nodes, created.nodes],
+    [nodes, visible, groupNodes, ephemeral.nodes, created.nodes],
   );
   // A mesma ligação do par desenhada uma vez (`bundleEdges`); o state segue com todas.
-  const bundled = useMemo(() => bundleEdges(edges), [edges]);
+  // B3: a ponta num membro sai do card do grupo.
+  const bundled = useMemo(() => bundleEdges(shownEdgeEnds(edges, groups)), [edges, groups]);
   const shownEdges = useMemo<Edge[]>(
     () =>
       ephemeral.edges.length || created.edges.length
@@ -667,9 +777,78 @@ export function OrbitCanvas({
     [zoom],
   );
 
+  // B3 (G1): soltar um Agente em cima de outro (ou de um grupo) agrupa.
+  const [dropOn, setDropOn] = useState<string | null>(null);
+  const dropRef = useRef<string | null>(null);
+  const onGroupRef = useRef({ onGroup, onAddToGroup });
+  onGroupRef.current = { onGroup, onAddToGroup };
+  const trackDrop = useCallback((changes: NodeChange<CanvasNode>[]) => {
+    const clear = () => {
+      if (dropRef.current === null) return;
+      dropRef.current = null;
+      setDropOn(null);
+    };
+    const drags = changes.filter(
+      (c) => c.type === "position" && typeof c.dragging === "boolean" && c.position,
+    );
+    const c = drags.length === 1 ? drags[0] : null;
+    if (!c || c.type !== "position" || !c.position) return clear();
+    const all = nodesRef.current;
+    const me = all.find((n) => n.id === c.id);
+    if (!me || me.data.node.kind.type !== "agent" || membersRef.current.has(me.id)) return clear();
+    if (c.dragging) {
+      const free = (n: OrbitFlowNode) =>
+        n.id !== me.id && n.data.node.kind.type === "agent" && !membersRef.current.has(n.id);
+      const candidates = [
+        ...all.filter(free).map((n) => ({ id: n.id, rect: nodeRect(n) })),
+        ...groupsRef.current.flatMap((g) => {
+          const r = g.members.length < MAX_GROUP_MEMBERS ? groupRect(g, all) : null;
+          return r ? [{ id: g.id, rect: r }] : [];
+        }),
+      ];
+      const hit = dropTargetAt({ ...nodeRect(me), ...c.position }, candidates);
+      if (hit !== dropRef.current) {
+        dropRef.current = hit;
+        setDropOn(hit);
+      }
+      return;
+    }
+    const hit = dropRef.current;
+    clear();
+    if (!hit) return;
+    // Depois de o soltar assentar no state: o core lê o grafo gravado.
+    const isGroup = groupsRef.current.some((g) => g.id === hit);
+    setTimeout(() => {
+      if (isGroup) onGroupRef.current.onAddToGroup(hit, me.id);
+      else onGroupRef.current.onGroup([hit, me.id]);
+    }, 0);
+  }, []);
+
   const onNodesChange = useCallback(
     (raw: NodeChange<CanvasNode>[]) => {
-      const changes = snapDrag(raw);
+      const snapped = snapDrag(raw);
+      // B3: o card do grupo não é nó do modelo. Selecionar é estado de tela;
+      // arrastar move os membros juntos; apagar não vale (Desagrupar na gaveta).
+      const groupIds = new Set(groupsRef.current.map((g) => g.id));
+      const isGroup = (c: NodeChange<CanvasNode>) => "id" in c && groupIds.has(c.id);
+      const mine = groupIds.size ? snapped.filter(isGroup) : [];
+      const changes = mine.length ? snapped.filter((c) => !isGroup(c)) : snapped;
+      for (const c of mine) {
+        if (c.type === "select") {
+          setSelectedGroups((sel) => {
+            if (sel.has(c.id) === c.selected) return sel;
+            const next = new Set(sel);
+            if (c.selected) next.add(c.id);
+            else next.delete(c.id);
+            return next;
+          });
+        } else if (c.type === "position" && c.position) {
+          const group = groupsRef.current.find((g) => g.id === c.id);
+          const to = c.position;
+          if (group) setNodes((ns) => moveMembers(ns, group, to, c.dragging));
+        }
+      }
+      trackDrop(changes);
       const routed = routeNodeChanges(changes, created.nodeIds, isSubagentNodeId);
       const graph = routed.graph as NodeChange<OrbitFlowNode>[];
       if (graph.length) setNodes((ns) => applyNodeChanges(graph, ns));
@@ -709,7 +888,16 @@ export function OrbitCanvas({
         });
       }
     },
-    [snapDrag, setNodes, created.nodeIds, created.nodes, setCreatedView, onRemoved],
+    [
+      snapDrag,
+      setNodes,
+      created.nodeIds,
+      created.nodes,
+      setCreatedView,
+      onRemoved,
+      setSelectedGroups,
+      trackDrop,
+    ],
   );
   const onEdgesChange = useCallback(
     (changes: EdgeChange<Edge>[]) => {
@@ -845,12 +1033,17 @@ export function OrbitCanvas({
 
   // Uma porta de saída por nó e o nó inteiro como alvo (canvas-3): o tipo da
   // ligação sai do par (`pickConnection`), não de qual bolinha se agarrou.
+  // B3: com o grupo numa ponta valem as regras do core (`group::check`).
+  const connect = useCallback(
+    (from: string, to: string) => groupConnection(model.nodes, model.edges, groups, byId, from, to),
+    [model, groups, byId],
+  );
   const isValidConnection = useCallback(
     (c: Connection | Edge) => {
       if (c.sourceHandle !== OUT_HANDLE || c.targetHandle !== NEW_IN_HANDLE) return false;
-      return "kind" in pickConnection(model.nodes, model.edges, byId, c.source, c.target);
+      return "kind" in connect(c.source, c.target);
     },
-    [model, byId],
+    [connect],
   );
 
   const link = useCallback(
@@ -872,10 +1065,10 @@ export function OrbitCanvas({
 
   const onConnect = useCallback(
     (c: Connection) => {
-      const pick = pickConnection(model.nodes, model.edges, byId, c.source, c.target);
+      const pick = connect(c.source, c.target);
       if ("kind" in pick) link(c.source, c.target, pick.kind);
     },
-    [model, byId, link],
+    [connect, link],
   );
 
   // ---------------------------------------------------------- paleta
@@ -1040,25 +1233,75 @@ export function OrbitCanvas({
         return;
       }
       // Nó que não é do grafo (criado pelo orquestrador, subagente): não liga.
-      if (!model.nodes.some((n) => n.id === to)) return;
-      const pick = pickConnection(model.nodes, model.edges, byId, from, to);
+      if (!model.nodes.some((n) => n.id === to) && !groups.some((g) => g.id === to)) return;
+      const pick = connect(from, to);
       if ("problem" in pick) {
         if (pick.problem !== "self") toastError(t(`orbitConnection_${pick.problem}`));
         return;
       }
       link(from, to, pick.kind);
     },
-    [model, byId, link, t, openPalette],
+    [model, groups, connect, link, t, openPalette],
   );
 
   const edgeActions = useMemo<EdgeActions>(
     () => ({
-      choices: (edgeId) => edgeKindChoices(model.nodes, model.edges, byId, edgeId),
+      choices: (edgeId) => {
+        const e = model.edges.find((x) => x.id === edgeId);
+        const ofGroup = e && groups.some((g) => g.id === e.from || g.id === e.to);
+        return ofGroup
+          ? groupEdgeChoices(model.nodes, model.edges, groups, byId, edgeId)
+          : edgeKindChoices(model.nodes, model.edges, byId, edgeId);
+      },
       retype: (edgeId, kind) =>
         setEdges((es) => es.map((e) => (e.id === edgeId ? { ...e, data: { kind } } : e))),
       remove: (edgeId) => setEdges((es) => es.filter((e) => e.id !== edgeId)),
     }),
-    [model, byId, setEdges],
+    [model, groups, byId, setEdges],
+  );
+
+  // ---------------------------------------------------------- grupos (B3)
+
+  // G1: a placa da seleção com dois ou mais Agentes; ⌘G faz o mesmo.
+  const selectedFree = visible.filter((n) => n.selected);
+  const grouping = groupSelection(
+    selectedFree.map((n) => n.data.node),
+    groups,
+  );
+  const canGroup = grouping.agents >= 2 && grouping.block === null;
+  const groupSelected = () => {
+    if (!canGroup) return;
+    // A ordem do canvas: o de cima (e depois o da esquerda) dá o lugar do grupo.
+    const ids = [...selectedFree]
+      .sort((a, b) => a.position.y - b.position.y || a.position.x - b.position.x)
+      .map((n) => n.id);
+    onGroup(ids);
+  };
+  // Ao lado da seleção, no meio da altura (quadro G1); some durante o arrasto.
+  const plateAt = (() => {
+    if (grouping.agents < 2 || selectedFree.some((n) => n.dragging)) return null;
+    const rs = selectedFree.map(nodeRect);
+    const top = Math.min(...rs.map((r) => r.y));
+    const bottom = Math.max(...rs.map((r) => r.y + r.h));
+    return { x: Math.max(...rs.map((r) => r.x + r.w)) + 18, y: (top + bottom) / 2 };
+  })();
+  const dropRect = (() => {
+    if (!dropOn) return null;
+    const g = groups.find((x) => x.id === dropOn);
+    if (g) return groupRect(g, nodes);
+    const n = nodes.find((x) => x.id === dropOn);
+    return n ? nodeRect(n) : null;
+  })();
+  const groupEdgesValue = useMemo(
+    () => ({
+      members: new Map(groups.map((g) => [g.id, g.members] as const)),
+      groupEdges: new Set(
+        model.edges
+          .filter((e) => groups.some((g) => g.id === e.from || g.id === e.to))
+          .map((e) => e.id),
+      ),
+    }),
+    [groups, model.edges],
   );
 
   // ---------------------------------------------------------- atalhos
@@ -1097,7 +1340,15 @@ export function OrbitCanvas({
     if (jump.kind === "node") {
       to = order[jump.index] ?? null;
     } else if (jump.kind === "nextWaiting") {
-      to = nextWaiting(order, (id) => waitingYouOf(run?.nodes[id]) !== null, current);
+      // B3 (G2): o ⌃⇧A vai ao grupo do membro que espera e abre o terminal dele.
+      const waits = (id: string) => waitingYouOf(run?.nodes[id]) !== null;
+      to = nextWaiting(
+        order,
+        (id) => waits(id) || (groups.find((g) => g.id === id)?.members.some(waits) ?? false),
+        current,
+      );
+      const member = groups.find((g) => g.id === to)?.members.find(waits);
+      if (member) setFocusNode(member);
     } else if (current) {
       const step = wireStep.current;
       to = followWire(shownEdges, order, current, step?.to === current ? step.from : null);
@@ -1174,7 +1425,12 @@ export function OrbitCanvas({
         if (clipboard.current) paste(clipboard.current);
         return;
       case "selectAll":
-        setNodes((ns) => ns.map((n) => ({ ...n, selected: true })));
+        // Os membros ficam de fora: o card do grupo responde por eles.
+        setNodes((ns) => ns.map((n) => ({ ...n, selected: !members.has(n.id) })));
+        setSelectedGroups(new Set(groups.map((g) => g.id)));
+        return;
+      case "group":
+        groupSelected();
         return;
       case "zoomActual":
         void zoomTo(1, { duration: 150 });
@@ -1312,6 +1568,8 @@ export function OrbitCanvas({
       }}
     >
       <NodeDeleteContext.Provider value={nodeDelete}>
+        <GroupActionsContext.Provider value={groupActions}>
+        <GroupEdgesContext.Provider value={groupEdgesValue}>
         <EdgeActionsContext.Provider value={edgeActions}>
           <ReactFlow<CanvasNode, Edge>
             nodes={shownNodes}
@@ -1341,6 +1599,68 @@ export function OrbitCanvas({
             connectionLineStyle={{ stroke: "var(--tyba-violet)", strokeWidth: 1.6 }}
             aria-label={t("orbitCanvas")}
           >
+            {dropRect && (
+              // G1: o alvo ganha o contorno tracejado inteiro e a etiqueta.
+              <ViewportPortal>
+                <div
+                  aria-hidden
+                  className="pointer-events-none absolute rounded-[18px] outline-[1.5px] outline-offset-[5px] outline-dashed outline-[color-mix(in_srgb,var(--tyba-green)_70%,transparent)]"
+                  style={{ zIndex: 1000, left: dropRect.x, top: dropRect.y, width: dropRect.w, height: dropRect.h }}
+                />
+                <span
+                  className="pointer-events-none absolute inline-flex items-center gap-1 rounded-full bg-[var(--tyba-glass-float)] px-2 py-px font-mono text-[10.5px] whitespace-nowrap text-tyba-green shadow-[var(--tyba-lens)]"
+                  style={{
+                    zIndex: 1001,
+                    left: dropRect.x + dropRect.w / 2,
+                    top: dropRect.y - 24 / zoom,
+                    transform: `translate(-50%, -50%) scale(${1 / zoom})`,
+                  }}
+                >
+                  <UsersThree size={11} />
+                  {t("orbitGroupDrop")}
+                </span>
+              </ViewportPortal>
+            )}
+            {plateAt && (
+              // G1: a placa ao lado da seleção; ⌘G faz o mesmo sem ela.
+              <ViewportPortal>
+                <div
+                  className={`nodrag nopan absolute flex h-10 items-center gap-2 pr-1.5 pl-3 font-mono text-[12px] whitespace-nowrap text-tyba-text-muted ${PLATE} ${PLATE_LINE} ${PLATE_ACRYLIC}`}
+                  style={{
+                    zIndex: 1002,
+                    left: plateAt.x,
+                    top: plateAt.y,
+                    transform: `translateY(-50%) scale(${1 / zoom})`,
+                    transformOrigin: "left center",
+                  }}
+                >
+                  <span>
+                    <b className="font-medium text-tyba-text">
+                      {t("orbitGroupSelected", { count: grouping.agents })}
+                    </b>{" "}
+                    {t("orbitGroupSelectedWord")}
+                  </span>
+                  <span aria-hidden className="mx-0.5 h-4 w-px bg-tyba-text/10" />
+                  <button
+                    type="button"
+                    aria-disabled={canGroup ? undefined : true}
+                    title={
+                      grouping.block
+                        ? t(`orbitGroupBlock_${grouping.block}`, { max: MAX_GROUP_MEMBERS })
+                        : undefined
+                    }
+                    onClick={groupSelected}
+                    className={`inline-flex h-6 items-center gap-[5px] rounded-[6px] px-2 text-[11px] text-tyba-text shadow-[inset_0_0_0_1px_var(--tyba-border-strong)] ${
+                      canGroup ? "hover:bg-tyba-text/[.06]" : "cursor-not-allowed opacity-45"
+                    }`}
+                  >
+                    <UsersThree size={13} />
+                    {t("orbitGroupAction")}
+                    <Shortcut combo={IS_MAC ? "meta+g" : "ctrl+g"} />
+                  </button>
+                </div>
+              </ViewportPortal>
+            )}
             {guides.length > 0 && (
               <ViewportPortal>
                 {guides.map((g) => (
@@ -1400,6 +1720,8 @@ export function OrbitCanvas({
             )}
           </ReactFlow>
         </EdgeActionsContext.Provider>
+        </GroupEdgesContext.Provider>
+        </GroupActionsContext.Provider>
       </NodeDeleteContext.Provider>
       <OrbitToolbar
         pointer={pointerTool}
