@@ -7,6 +7,17 @@ import { emit } from "@tauri-apps/api/event";
 import type { DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
 import type { Graph, Run } from "../lib/orbit";
 import type { Template } from "../lib/orbitTemplate";
+import type { ClipInfo, Mark } from "../lib/orbitDesign";
+import {
+  DESIGN_GRAPH,
+  DESIGN_PAGE,
+  DESIGN_RUN,
+  DESIGN_RUN_WAITING,
+  DESIGN_URL,
+  elementAt as designElementAt,
+  frozenAt,
+  paintPage,
+} from "./fixtures-design";
 import {
   BLOCKS,
   HOME,
@@ -224,6 +235,49 @@ export function seedGroups(opts: { loose?: boolean | "agents"; run?: "all" | "g3
     g6: ORBIT_GROUP_RUN_G6,
   };
   groupsPreview.run = opts.run ? structuredClone(runs[opts.run]) : null;
+}
+
+// Design Mode (B7): o nó Navegador do quadro DesignModeOrbit e as respostas do core.
+const designPreview = {
+  native: true,
+  page: "ok" as "ok" | "empty",
+  target: "d-front" as string | null,
+  tooBig: false,
+};
+const CLIPS = new Map<string, ClipInfo>();
+
+/** O cenário do Design Mode: o grafo da loja e o que o core responde. */
+export function seedDesign(opts: {
+  native?: boolean;
+  page?: "ok" | "empty";
+  target?: string | null;
+  tooBig?: boolean;
+  waiting?: boolean;
+}): void {
+  groupsPreview.graph = structuredClone(DESIGN_GRAPH);
+  groupsPreview.run = structuredClone(opts.waiting ? DESIGN_RUN_WAITING : DESIGN_RUN);
+  designPreview.native = opts.native ?? true;
+  designPreview.page = opts.page ?? "ok";
+  designPreview.target = opts.target === undefined ? "d-front" : opts.target;
+  designPreview.tooBig = opts.tooBig ?? false;
+}
+
+/** O recorte pronto, como o core o devolve (notas redigidas, "n nota"). */
+function cutPreview(marks: Mark[]): ClipInfo {
+  const id = `clip-${CLIPS.size + 1}`;
+  const info: ClipInfo = {
+    id,
+    url: DESIGN_URL,
+    width: DESIGN_PAGE.w * 2,
+    height: DESIGN_PAGE.h * 2,
+    marks: marks.length,
+    cropped: false,
+    sensitive: false,
+    notes: marks.map((m) => `${m.n} ${m.note}`.trim()),
+    pngB64: paintPage(marks),
+  };
+  CLIPS.set(id, info);
+  return info;
 }
 
 type GroupOpPreview = {
@@ -513,12 +567,57 @@ const handlers: Record<string, Handler> = {
   orbit_list_integrations: () => [],
   orbit_service_logs_retain: () => null,
   orbit_browser_retain: () => null,
+  orbit_browser_native: () => designPreview.native,
+  orbit_browser_state: () =>
+    groupsPreview.graph?.id === DESIGN_GRAPH.id
+      ? {
+          url: designPreview.page === "empty" ? "" : DESIGN_URL,
+          title: designPreview.page === "empty" ? "" : "pomar · Pagamento",
+          loading: false,
+          focus: "none",
+          live: true,
+          previewAt: null,
+          refused: null,
+          ephemeral: false,
+          agent: null,
+          consoleErrors: null,
+        }
+      : null,
+  orbit_design_freeze: () => ({
+    id: "print-1",
+    url: DESIGN_URL,
+    pngB64: paintPage(),
+    width: DESIGN_PAGE.w * 2,
+    height: DESIGN_PAGE.h * 2,
+    cssWidth: DESIGN_PAGE.w,
+    cssHeight: DESIGN_PAGE.h,
+    sensitive: false,
+    at: frozenAt(),
+  }),
+  orbit_design_element_at: ({ x, y }) => designElementAt(Number(x), Number(y)),
+  orbit_design_discard: () => null,
+  orbit_design_cut: ({ marks, onlyMarks }) =>
+    designPreview.tooBig
+      ? { status: "tooBig", bytes: 9_400_000, onlyMarks: Boolean(onlyMarks) }
+      : { status: "ready", clip: cutPreview(marks as Mark[]) },
+  orbit_design_target: () => designPreview.target,
+  orbit_clip_info: ({ clipId }) => CLIPS.get(String(clipId)) ?? Promise.reject("o recorte não existe mais"),
+  orbit_clip_drop: ({ nodeId, clipId }) => {
+    const d = DRAFTS.get(String(nodeId)) as { text: string; clip?: string | null } | undefined;
+    if (d && d.clip === clipId) {
+      if (d.text.trim()) DRAFTS.set(String(nodeId), { ...d, clip: null });
+      else DRAFTS.delete(String(nodeId));
+    }
+    CLIPS.delete(String(clipId));
+    return [...DRAFTS.keys()];
+  },
+  orbit_compose_sensitive: () => false,
   // Compositor (B2): rascunho em memória, como no core.
   orbit_drafts: () => [...DRAFTS.keys()],
   orbit_draft_get: ({ nodeId }) => DRAFTS.get(String(nodeId)) ?? { text: "", mentions: [], caret: 0 },
   orbit_draft_set: ({ nodeId, draft }) => {
-    const d = draft as { text: string };
-    if (d.text.trim()) DRAFTS.set(String(nodeId), draft);
+    const d = draft as { text: string; clip?: string | null };
+    if (d.text.trim() || d.clip) DRAFTS.set(String(nodeId), draft);
     else DRAFTS.delete(String(nodeId));
     return [...DRAFTS.keys()];
   },
@@ -528,8 +627,18 @@ const handlers: Record<string, Handler> = {
   },
   // A linha "chega ao…": arquivo e nota no disco como caminho, nó como turno.
   orbit_compose_goes: ({ draft }) => {
-    const goes = { paths: [] as string[], turns: [] as string[], screens: [] as string[], texts: [] as string[] };
-    for (const m of (draft as { mentions: { kind: string; label: string; path?: string }[] }).mentions) {
+    const d = draft as { mentions: { kind: string; label: string; path?: string }[]; clip?: string | null };
+    const clip = d.clip ? CLIPS.get(d.clip) : undefined;
+    const goes = {
+      paths: [] as string[],
+      turns: [] as string[],
+      screens: [] as string[],
+      texts: [] as string[],
+      clip: clip
+        ? { path: `.tyba/recortes/${clip.id}.png`, marks: clip.marks, readsImage: true, blocked: null }
+        : null,
+    };
+    for (const m of d.mentions) {
       if (m.kind === "file") goes.paths.push(String(m.path));
       else if (m.kind === "note") goes.paths.push(m.path ?? `.tyba/notas/${m.label}`);
       else goes.turns.push(m.label);

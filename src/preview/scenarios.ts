@@ -8,7 +8,8 @@ import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
 import type { Session } from "../lib/ipc";
-import { seedDraft, seedGroups, seedMolds, type setup } from "./core";
+import { seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
+import { DESIGN_MARKS, DESIGN_PAGE } from "./fixtures-design";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
 import { GIT_SESSION, REMOTE_DAEMONS, REMOTE_HOSTS, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
 
@@ -236,6 +237,104 @@ const focusTurn = (paused: boolean) => {
     paused_ms: 0,
   });
 };
+
+/** O ponteiro sobre o Marcar: abre o tooltip (com o motivo, se apagado). */
+async function hoverMark() {
+  const mark = await waitFor(() => document.querySelector<HTMLElement>('button[aria-label="Marcar"]'));
+  await sleep(300);
+  (mark.parentElement as HTMLElement).dispatchEvent(
+    new PointerEvent("pointermove", { bubbles: true, pointerType: "mouse" }),
+  );
+}
+
+/** Quadro DesignModeOrbit: o Orbit aberto na loja, o Navegador selecionado. */
+async function openBrowserNode(): Promise<HTMLElement> {
+  await menu("toggleOrbit");
+  const node = await waitFor(() =>
+    document.querySelector<HTMLElement>('.react-flow__node[data-id="d-web"]'),
+  );
+  await sleep(300);
+  node.click();
+  await sleep(200);
+  return node;
+}
+
+/** ⌘⇧D com o Navegador selecionado: a camada do print parado. */
+async function enterDesign(): Promise<HTMLElement> {
+  await openBrowserNode();
+  await menu("splitDown");
+  return waitFor(() => document.querySelector<HTMLElement>('[data-id="d-web"] .cursor-crosshair'));
+}
+
+/** Um gesto na página, em px CSS dela, como o dono faria com o mouse. */
+async function gesture(layer: HTMLElement, from: { x: number; y: number }, to = from) {
+  const r = layer.getBoundingClientRect();
+  const at = (p: { x: number; y: number }) => ({
+    clientX: r.left + (p.x / DESIGN_PAGE.w) * r.width,
+    clientY: r.top + (p.y / DESIGN_PAGE.h) * r.height,
+  });
+  const fire = (type: string, p: { x: number; y: number }) =>
+    layer.dispatchEvent(
+      new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, isPrimary: true, ...at(p) }),
+    );
+  fire("pointerdown", from);
+  await sleep(30);
+  fire("pointermove", to);
+  await sleep(30);
+  fire("pointerup", to);
+  await sleep(120);
+}
+
+/** Uma tecla do modo (vai à janela, como o teclado). */
+const designKey = (key: string, mods: KeyboardEventInit = {}) =>
+  document.body.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...mods }));
+
+/** Escreve num campo controlado do React (o balão, o compositor). */
+function typeInto(el: HTMLTextAreaElement, text: string) {
+  const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+  set.call(el, text);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+/** As três marcas do quadro (D2): elemento, caixa e seta, cada uma com a nota. */
+async function markThree(layer: HTMLElement, closeLast = true) {
+  const tools = ["e", "c", "s"];
+  for (const [i, m] of DESIGN_MARKS.entries()) {
+    designKey(tools[i]);
+    await sleep(60);
+    const s = m.shape;
+    if (s.kind === "element") {
+      await gesture(layer, { x: s.element.rect.x + 40, y: s.element.rect.y + 20 });
+    } else if (s.kind === "box") {
+      await gesture(layer, { x: s.rect.x, y: s.rect.y }, { x: s.rect.x + s.rect.w, y: s.rect.y + s.rect.h });
+    } else if (s.kind === "arrow") {
+      await gesture(layer, s.from, s.to);
+    }
+    const note = await waitFor(() =>
+      document.activeElement instanceof HTMLTextAreaElement && document.activeElement.classList.contains("nokey")
+        ? document.activeElement
+        : null,
+    );
+    typeInto(note, m.note);
+    await sleep(60);
+    if (closeLast || i < DESIGN_MARKS.length - 1) {
+      note.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      await sleep(60);
+    }
+  }
+}
+
+/** D3: as três marcas, o ⌘↵ e o texto no compositor do front. */
+async function sendDesign() {
+  const layer = await enterDesign();
+  await markThree(layer);
+  designKey("Enter", { metaKey: true });
+  const box = await waitFor(() =>
+    document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea'),
+  );
+  await sleep(300);
+  typeInto(box, "Ajuste o checkout conforme as marcas.");
+}
 
 export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   "focus-hud": () => focusTurn(false),
@@ -516,6 +615,94 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
     set.call(input, "noturna");
     input.dispatchEvent(new Event("input", { bubbles: true }));
+  },
+  // Quadro DesignModeOrbit. D1 antes: o tooltip do Marcar na linha do endereço.
+  "orbit-design-d1-tip": async () => {
+    seedDesign({});
+    await openBrowserNode();
+    await hoverMark();
+  },
+  // D1 no modo: o print parado, a ferramenta Elemento passando o mouse.
+  "orbit-design-d1": async () => {
+    seedDesign({});
+    const layer = await enterDesign();
+    const r = layer.getBoundingClientRect();
+    layer.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        pointerId: 1,
+        clientX: r.left + (120 / DESIGN_PAGE.w) * r.width,
+        clientY: r.top + (190 / DESIGN_PAGE.h) * r.height,
+      }),
+    );
+  },
+  // D2: elemento, caixa e seta, o balão da 3 aberto e a lista ao lado.
+  "orbit-design-d2": async () => {
+    seedDesign({});
+    await markThree(await enterDesign(), false);
+  },
+  // D3: o recorte no rascunho do front, o anexo no compositor.
+  "orbit-design-d3": async () => {
+    seedDesign({});
+    await sendDesign();
+  },
+  // D1 (dono): trocar o destino no Para leva o recorte e o texto ao back
+  // (rascunho dele vazio); o front fica sem nada.
+  "orbit-design-d3-carry": async () => {
+    seedDesign({});
+    await sendDesign();
+    await sleep(400);
+    const to = await waitFor(() =>
+      [...document.querySelectorAll<HTMLElement>('[role="dialog"] button')].find((b) =>
+        b.querySelector("svg") && /front/.test(b.textContent ?? ""),
+      ),
+    );
+    to.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
+    (await waitFor(() => byText('[role="menuitem"]', /^back/))).click();
+  },
+  // D3 sem destino padrão: o compositor abre com o Para aberto.
+  "orbit-design-d3-pick": async () => {
+    seedDesign({ target: null });
+    const layer = await enterDesign();
+    await markThree(layer);
+    designKey("Enter", { metaKey: true });
+  },
+  // D4: nada para marcar (sem página) e o Marcar apagado com o motivo.
+  "orbit-design-d4-empty": async () => {
+    seedDesign({ page: "empty" });
+    await openBrowserNode();
+    await hoverMark();
+  },
+  // D4: o sistema sem o navegador nativo (iframe).
+  "orbit-design-d4-iframe": async () => {
+    seedDesign({ native: false });
+    await openBrowserNode();
+  },
+  // D4: o front esperando você; o recorte fica guardado no rascunho.
+  "orbit-design-d4-waiting": async () => {
+    seedDesign({ waiting: true });
+    await sendDesign();
+  },
+  // D4: o recorte passou de 8 MB; a oferta "Só a área das marcas".
+  "orbit-design-d4-toobig": async () => {
+    seedDesign({ tooBig: true });
+    const layer = await enterDesign();
+    await markThree(layer);
+    designKey("Enter", { metaKey: true });
+  },
+  // D2: fechar o Orbit com marcas pergunta antes, com a mesma barra.
+  "orbit-design-sair-orbit": async () => {
+    seedDesign({});
+    const layer = await enterDesign();
+    await markThree(layer);
+    await menu("toggleOrbit");
+  },
+  // Sair com marcas: a barra pergunta antes (Descartar / Continuar marcando).
+  "orbit-design-sair": async () => {
+    seedDesign({});
+    const layer = await enterDesign();
+    await markThree(layer);
+    designKey("Escape");
   },
   handoff: () => requestHandoff({ sessionId: ID.claudeApi, from: "claude", turn: TURN_HANDOFF }),
   inbox: async () => {
