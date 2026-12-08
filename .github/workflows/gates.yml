@@ -122,17 +122,7 @@ jobs:
       - run: cargo clippy -- -D warnings
         if: env.RUST == 'true'
         working-directory: src-tauri
-      # nextest roda cada teste no seu processo, em paralelo; no macOS de 3
-      # núcleos a suíte inteira era o passo mais lento do CI. Os doctests ficam
-      # com o cargo test, que é quem sabe rodá-los.
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
-        if: env.RUST == 'true' && matrix.os != 'windows-latest'
-        with:
-          tool: cargo-nextest
-      - run: cargo nextest run --no-fail-fast
-        if: env.RUST == 'true' && matrix.os != 'windows-latest'
-        working-directory: src-tauri
-      - run: cargo test --doc
+      - run: cargo test
         if: env.RUST == 'true' && matrix.os != 'windows-latest'
         working-directory: src-tauri
 
