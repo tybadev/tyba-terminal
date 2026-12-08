@@ -12341,13 +12341,7 @@ async fn orbit_compose_goes(
         let resolved = compose_resolve(app, &state, &graph, &node, mentions)?;
         let mut goes = orbit::compose::goes(&resolved);
         // O mesmo caminho que o envio vai usar; sem pasta, nenhum.
-        goes.clip = clip.map(|c| orbit::compose::ClipGoes {
-            path: clip_reads_image(&node)
-                .then(|| orbit::design::send_path(c.saved.as_deref(), &graph.dir))
-                .flatten()
-                .map(|at| rich_input::rel_path(&at, std::path::Path::new(graph.node_dir(&node)))),
-            marks: c.marks.len(),
-        });
+        goes.clip = clip.map(|c| clip_goes(&graph, &node, &c));
         Ok(goes)
     })
     .await?
@@ -12443,6 +12437,35 @@ fn compose_send_node(
     sent
 }
 
+/// O que o recorte leva ao nó (a linha "chega ao…"): o caminho que o envio
+/// usaria, ou por que vai só o texto (runner que não lê imagem, ou o motivo
+/// de [`orbit::design::send_path`]).
+fn clip_goes(
+    graph: &orbit::Graph,
+    node: &orbit::Node,
+    clip: &orbit::design::Clip,
+) -> orbit::compose::ClipGoes {
+    let reads_image = clip_reads_image(node);
+    let at = reads_image.then(|| orbit::design::send_path(clip.saved.as_deref(), &graph.dir));
+    let (path, blocked) = match at {
+        Some(Ok(at)) => (
+            Some(rich_input::rel_path(
+                &at,
+                std::path::Path::new(graph.node_dir(node)),
+            )),
+            None,
+        ),
+        Some(Err(why)) => (None, Some(why)),
+        None => (None, None),
+    };
+    orbit::compose::ClipGoes {
+        path,
+        marks: clip.marks.len(),
+        reads_image,
+        blocked,
+    }
+}
+
 /// O runner do nó lê imagem por `@caminho` (B7, [`orbit::design::reads_image`]).
 fn clip_reads_image(node: &orbit::Node) -> bool {
     matches!(&node.kind, orbit::NodeKind::Agent { runner, .. } if orbit::design::reads_image(*runner))
@@ -12468,9 +12491,7 @@ fn clip_part(
             Some(p) => p.clone(),
             None => {
                 if graph.dir.is_empty() {
-                    return Err(
-                        "o grafo não tem pasta: o recorte precisa de uma para ir ao agente".into(),
-                    );
+                    return Err(orbit::design::NO_GRAPH_DIR.into());
                 }
                 let p = orbit::design::save_clip(&graph.dir, &clip.png)?;
                 design.set_saved(&clip.id, p.clone());

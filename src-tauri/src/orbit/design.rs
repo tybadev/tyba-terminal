@@ -1077,20 +1077,40 @@ pub fn next_clip_rel(graph_dir: &str) -> Result<String, String> {
     Ok(format!("{CLIPS_DIR}/{}", next_clip_name(&dir)?))
 }
 
+/// Grafo sem pasta: o recorte não tem onde ser gravado (prévia e envio).
+pub const NO_GRAPH_DIR: &str = "o grafo não tem pasta: o recorte precisa de uma para ir ao agente";
+
+/// O `.gitignore` do dono sem a linha `*` (prévia; o envio recusa igual).
+pub const NO_IGNORE_STAR: &str =
+    "a pasta de recortes precisa de .gitignore com `*`: sem ele o recorte iria para o git";
+
+/// O `.gitignore` da pasta tem a linha `*` (lido sem seguir symlink).
+fn ignores_all(dir: &Path, ignore: &Path) -> bool {
+    crate::config::fsguard::read_capped(dir, ignore, 64 * 1024)
+        .ok()
+        .flatten()
+        .is_some_and(|t| t.lines().any(|l| l.trim() == "*"))
+}
+
 /// O caminho da imagem que o envio vai usar, para a linha "chega ao…": o
-/// recorte já gravado (se o arquivo ainda está lá) ou o próximo número;
-/// grafo sem pasta não tem caminho (o envio recusa). É a mesma régua do
-/// envio (`clip_part` no `lib.rs`).
-pub fn send_path(saved: Option<&Path>, graph_dir: &str) -> Option<PathBuf> {
+/// recorte já gravado (se o arquivo ainda está lá) ou o próximo número. O
+/// erro diz por que o envio vai recusar (grafo sem pasta, `.gitignore` do
+/// dono sem `*`), para a tela não culpar o runner. É a mesma régua do envio
+/// (`clip_part` no `lib.rs`).
+pub fn send_path(saved: Option<&Path>, graph_dir: &str) -> Result<PathBuf, String> {
     if let Some(p) = saved.filter(|p| p.exists()) {
-        return Some(p.to_path_buf());
+        return Ok(p.to_path_buf());
     }
     if graph_dir.is_empty() {
-        return None;
+        return Err(NO_GRAPH_DIR.into());
     }
-    next_clip_rel(graph_dir)
-        .ok()
-        .map(|rel| Path::new(graph_dir).join(rel))
+    let dir = Path::new(graph_dir).join(CLIPS_DIR);
+    let ignore = dir.join(".gitignore");
+    // Sem `.gitignore`, o envio o cria; o do dono sem `*` o envio recusa.
+    if std::fs::symlink_metadata(&ignore).is_ok() && !ignores_all(&dir, &ignore) {
+        return Err(NO_IGNORE_STAR.into());
+    }
+    next_clip_rel(graph_dir).map(|rel| Path::new(graph_dir).join(rel))
 }
 
 const CLIP_WORDS: super::note_file::DirWords = super::note_file::DirWords {
@@ -1130,11 +1150,7 @@ pub fn save_clip(graph_dir: &str, png: &[u8]) -> Result<PathBuf, String> {
     }
     // O `.gitignore` que já existe é do dono e não é reescrito; sem uma
     // linha `*`, o recorte iria para o git: não grava.
-    let ignores_all = crate::config::fsguard::read_capped(&dir, &ignore, 64 * 1024)
-        .ok()
-        .flatten()
-        .is_some_and(|t| t.lines().any(|l| l.trim() == "*"));
-    if !ignores_all {
+    if !ignores_all(&dir, &ignore) {
         return Err(
             "o .gitignore da pasta de recortes não tem a linha `*`: o recorte iria para o git e não foi gravado"
                 .into(),
@@ -1868,17 +1884,38 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_str().unwrap();
         // Sem pasta do grafo, nenhum caminho (o envio recusa).
-        assert_eq!(send_path(None, ""), None);
+        assert_eq!(send_path(None, ""), Err(NO_GRAPH_DIR.to_string()));
         // Gravado e apagado do disco: o envio grava de novo, no próximo.
         let gone = tmp.path().join(CLIPS_DIR).join("recorte-7.png");
         assert_eq!(
             send_path(Some(&gone), dir),
-            Some(tmp.path().join(".tyba/recortes/recorte-1.png"))
+            Ok(tmp.path().join(".tyba/recortes/recorte-1.png"))
         );
         // Gravado e ainda lá: o mesmo arquivo.
         let kept = tmp.path().join("kept.png");
         std::fs::write(&kept, b"x").unwrap();
-        assert_eq!(send_path(Some(&kept), dir), Some(kept));
+        assert_eq!(send_path(Some(&kept), dir), Ok(kept));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_preview_says_why_there_is_no_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let recortes = tmp.path().join(CLIPS_DIR);
+        std::fs::create_dir_all(&recortes).unwrap();
+        // `.gitignore` do dono sem `*`: o envio recusaria, a prévia diz o motivo.
+        std::fs::write(recortes.join(".gitignore"), "*.tmp\n").unwrap();
+        assert_eq!(send_path(None, dir), Err(NO_IGNORE_STAR.to_string()));
+        // Com `*`, o caminho volta.
+        std::fs::write(recortes.join(".gitignore"), "*\n").unwrap();
+        assert_eq!(
+            send_path(None, dir),
+            Ok(tmp.path().join(".tyba/recortes/recorte-1.png"))
+        );
+        // Sem `.gitignore` nenhum: o envio cria; há caminho.
+        std::fs::remove_file(recortes.join(".gitignore")).unwrap();
+        assert!(send_path(None, dir).is_ok());
     }
 
     #[test]
