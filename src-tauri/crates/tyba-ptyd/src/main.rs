@@ -8,6 +8,9 @@
 //! - `tyba-ptyd _remote bridge --socket <caminho>` — repassa stdin/stdout
 //!   para o socket do daemon (plano B do servidor sem StreamLocal); o
 //!   `--socket` é obrigatório.
+//! - `tyba-ptyd _hook --observe` — o hook do claude no servidor: lê o
+//!   payload no stdin e imprime o `deny` do guarda-corpo, ou nada; sai
+//!   sempre com 0 ([`tyba_ptyd::hook`]).
 //!
 //! Sem `--socket`, o endereço é o do remoto ([`tyba_ptyd::paths::remote_daemon_sockets`]).
 //! Com `--socket`, o caminho é absoluto e a pasta já é privada.
@@ -38,6 +41,9 @@ fn dispatch(args: &[std::ffi::OsString]) -> i32 {
     use std::path::PathBuf;
 
     let words: Vec<Option<&str>> = args.iter().map(|a| a.to_str()).collect();
+    if let [Some("_hook"), Some("--observe")] = words.as_slice() {
+        return tyba_ptyd::hook::run_observe(std::io::stdin().lock(), std::io::stdout().lock());
+    }
     let (mode, rest) = match words.as_slice() {
         [Some("_daemon"), ..] => ("daemon", &args[1..]),
         [Some("_remote"), Some("ensure"), ..] => ("ensure", &args[2..]),
@@ -114,7 +120,7 @@ fn explicit_socket(socket: &std::path::Path) -> Result<(), String> {
 fn usage() -> i32 {
     eprintln!(
         "uso: tyba-ptyd _daemon [--socket <caminho>] | _remote ensure [--socket <caminho>] \
-         | _remote bridge --socket <caminho>"
+         | _remote bridge --socket <caminho> | _hook --observe"
     );
     2
 }
