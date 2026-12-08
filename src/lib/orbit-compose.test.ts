@@ -6,7 +6,9 @@ import {
   composeTarget,
   composeWaiting,
   draftFits,
+  draftOf,
   eraseChip,
+  goesEmpty,
   insertMention,
   MAX_DRAFT_CHARS,
   liveMentions,
@@ -14,6 +16,7 @@ import {
   mentionItems,
   mentionSpans,
   mentionTone,
+  NO_GOES,
   relToGraph,
   segments,
   sendBlocked,
@@ -299,5 +302,26 @@ describe("destino", () => {
     expect(relToGraph("/srv/api/", "/srv/api/src/x.ts")).toBe("src/x.ts");
     expect(relToGraph("/srv/api", "/srv/api-2/x.ts")).toBeNull();
     expect(relToGraph("", "/x")).toBeNull();
+  });
+});
+
+describe("recorte do Design Mode no rascunho (B7)", () => {
+  test("o rascunho leva o recorte junto, sempre, e só as menções vivas", () => {
+    const ms: Mention[] = [
+      { kind: "node", label: "revisor", nodeId: "a" },
+      { kind: "file", label: "x.ts", path: "x.ts" },
+    ];
+    expect(draftOf("veja @revisor", 3, ms, "clip-1")).toEqual({
+      text: "veja @revisor",
+      caret: 3,
+      mentions: [ms[0]],
+      clip: "clip-1",
+    });
+    expect(draftOf("", 0, [], null).clip).toBeNull();
+  });
+
+  test("a linha do que chega existe só com o recorte", () => {
+    expect(goesEmpty(NO_GOES)).toBe(true);
+    expect(goesEmpty({ ...NO_GOES, clip: { path: null, marks: 2 } })).toBe(false);
   });
 });

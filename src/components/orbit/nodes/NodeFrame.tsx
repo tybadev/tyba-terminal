@@ -1051,6 +1051,7 @@ export function NodeFrame({
   stateRows = true,
   paper = false,
   inUse = false,
+  designing = false,
   clearData,
   ring: ringOverride,
   children,
@@ -1075,6 +1076,8 @@ export function NodeFrame({
   paper?: boolean;
   /** O dono está usando a página do navegador: cápsula e janela em ciano. */
   inUse?: boolean;
+  /** Design Mode (B7): o navegador marcando, contorno inteiro ciano. */
+  designing?: boolean;
   /** Navegador nativo: "Apagar dados do navegador" no ⋯, confirmado na cápsula. */
   clearData?: () => void;
   /** Toma o lugar do anel do estado (o Terminal aberto: verde cheio, sem girar). */
@@ -1179,7 +1182,7 @@ export function NodeFrame({
               ? "border-dashed border-tyba-violet/80"
               : failed
                 ? "border-tyba-red/60"
-                : inUse
+                : inUse || designing
                   ? "border-tyba-cyan/60"
                   : "border-[var(--tyba-line)] group-hover:border-[color-mix(in_srgb,var(--tyba-text)_18%,transparent)]"
       } bg-[var(--tyba-glass-section)] backdrop-blur-[28px] backdrop-saturate-150`;
@@ -1187,7 +1190,10 @@ export function NodeFrame({
     ? "border-tyba-violet shadow-[0_0_0_4px_color-mix(in_srgb,var(--tyba-violet)_22%,transparent)]"
     : asking
       ? "border-tyba-red/35"
-      : dragging
+      : designing
+        ? // Design Mode (B7): contorno inteiro ciano, por cima da seleção.
+          "border-tyba-cyan/75 shadow-[0_0_0_0.5px_color-mix(in_srgb,var(--tyba-cyan)_75%,transparent),var(--tyba-shadow-md)]"
+        : dragging
         ? "border-tyba-border shadow-[0_30px_70px_rgba(0,0,0,0.75)]"
         : selected || resizing
           ? "border-[var(--tyba-primary)] shadow-[0_0_0_0.5px_var(--tyba-primary),var(--tyba-shadow-md)]"

@@ -390,6 +390,11 @@ describe("nos-2: com o Orbit aberto, o teclado é dele", () => {
   it("⌘⇧G vale: no Orbit abre o compositor (B2)", () => {
     expect(allowedUnderOrbit("richInput")).toBe(true);
   });
+
+  it("⌘⇧D vale: no Orbit é o Design Mode do navegador (B7), não dividir o pane escondido", () => {
+    expect(allowedUnderOrbit("splitDown")).toBe(true);
+    expect(MAC_BINDINGS.splitDown).toBe("meta+shift+d");
+  });
 });
 
 describe("atalhos de panes (quadro PanesZoomTroca, Z5)", () => {

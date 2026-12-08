@@ -361,21 +361,6 @@ export function shapeBadge(shape: Shape): Point {
   }
 }
 
-/** A marca sob o ponto, a mais nova primeiro (para arrastar a que existe). */
-export function hitMark(marks: readonly Mark[], p: Point, slack = 8): Mark | null {
-  for (let i = marks.length - 1; i >= 0; i--) {
-    const b = shapeBounds(marks[i].shape);
-    if (
-      p.x >= b.x - slack &&
-      p.x <= b.x + b.w + slack &&
-      p.y >= b.y - slack &&
-      p.y <= b.y + b.h + slack
-    )
-      return marks[i];
-  }
-  return null;
-}
-
 // ------------------------------------------------------------ textos
 
 /** O rótulo do elemento sobre a marca: "button · Pagar agora". */

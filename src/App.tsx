@@ -119,6 +119,7 @@ import {
 } from "./components/LaunchConfigScreen";
 import { OrbitScreen, type FocusSessionRequest } from "./components/orbit/OrbitScreen";
 import { ORBIT_COMPOSE_EVENT } from "./lib/orbitCompose";
+import { ORBIT_DESIGN_EVENT } from "./lib/orbitDesign";
 import { onFocusSession } from "./lib/orbit";
 import { formatElapsed } from "./lib/agentTree";
 import { useNow } from "./components/ui/loading";
@@ -5349,6 +5350,9 @@ export default function App() {
         toggleSettings();
       } else if (action === "splitRight") {
         void splitActive("v");
+      } else if (action === "splitDown" && orbitOpenRef.current) {
+        // No Orbit o ⌘⇧D é o Design Mode do navegador (B7); no Terminal, dividir.
+        window.dispatchEvent(new Event(ORBIT_DESIGN_EVENT));
       } else if (action === "splitDown") {
         void splitActive("h");
       } else if (action === "nextPane") {

@@ -11,8 +11,26 @@ import {
 import type { NodeProps } from "@xyflow/react";
 
 import { openExternalUrl } from "@/lib/clipboard";
-import { frameInUse } from "@/lib/graphKeys";
+import { frameInUse, keyOwnedElsewhere } from "@/lib/graphKeys";
 import { browserRefusal, isLocalUrl, openedChipLeft, type NodeKind } from "@/lib/orbit";
+import {
+  addMark,
+  chooseMark,
+  designBlock,
+  designKey,
+  discardFrozen,
+  exitStep,
+  freezePage,
+  MAX_MARKS,
+  removeMark,
+  startSession,
+  undoMarks,
+  type DesignKey,
+  type DesignSession,
+  type FrozenView,
+  type Shape,
+} from "@/lib/orbitDesign";
+import { IS_MAC } from "@/lib/platform";
 import {
   agentActiveLeft,
   agentStepKey,
@@ -27,6 +45,15 @@ import {
   type BrowserState,
 } from "@/lib/orbitBrowser";
 import { browserControllers } from "@/lib/orbitTalk";
+import {
+  DesignBar,
+  FrozenPage,
+  MarkButton,
+  MarkingChip,
+  MarkList,
+  TooBigNotice,
+  useDesign,
+} from "./DesignMode";
 import { NodeFrame, useOrbit, type OrbitFlowNode } from "./NodeFrame";
 import { useBrowserPreview, useBrowserState, useNativeOcclusion } from "./useNativeOcclusion";
 
@@ -77,7 +104,7 @@ export function BrowserNode(props: NodeProps<OrbitFlowNode>) {
   return native ? <NativeBrowserNode {...props} /> : <IframeBrowserNode {...props} />;
 }
 
-/** A barra do nó: ←, ⟳, endereço e "Abrir fora". */
+/** A barra do nó: ←, ⟳, endereço, "Abrir fora" e "Marcar" (B7). */
 function Toolbar({
   draft,
   setDraft,
@@ -88,7 +115,9 @@ function Toolbar({
   onReload,
   outside,
   outsideHint,
+  mark,
 }: {
+  mark: ReactNode;
   draft: string;
   setDraft: (v: string) => void;
   submit: () => void;
@@ -146,6 +175,7 @@ function Toolbar({
         <ArrowSquareOut size={12} />
         {t("orbitBrowserOpenOutside")}
       </button>
+      {mark}
     </div>
   );
 }
@@ -240,6 +270,166 @@ function agentStepLine(
 }
 
 /**
+ * O Design Mode deste navegador (B7, D1–D4 e o sair). Entrar congela a
+ * página num print do core (`orbit_design_freeze`); com ele à vista, a view
+ * nativa sai de cima do card e as marcas são desenhadas sobre a imagem.
+ * As marcas vivem só aqui, enquanto o modo está aberto (decisão 4).
+ */
+function useDesignMode(graphId: string, id: string, blocked: ReturnType<typeof designBlock>) {
+  const { t } = useTranslation();
+  const design = useDesign();
+  const active = design.active === id;
+  const [frozen, setFrozen] = useState<FrozenView | null>(null);
+  const [session, setSession] = useState<DesignSession>(startSession);
+  const [error, setError] = useState<string | null>(null);
+  const [tooBig, setTooBig] = useState<"offer" | "still" | null>(null);
+  const [sending, setSending] = useState(false);
+  const bubble = useRef<HTMLTextAreaElement>(null);
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+
+  // Entrar: o print parado; sem ele (página que não deixa, print que falha)
+  // o modo não abre e o rodapé diz por quê. Sair (ou o card sumir): o print
+  // sai da memória do core.
+  useEffect(() => {
+    if (!active) return;
+    if (blocked) {
+      setError(t(blocked.key, blocked.params));
+      design.stop(id);
+      return;
+    }
+    let alive = true;
+    setError(null);
+    setTooBig(null);
+    setSession(startSession());
+    // O teclado sai do terminal ou do campo que o tinha: as letras são do modo.
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    void freezePage(graphId, id)
+      .then((f) => {
+        if (alive) setFrozen(f);
+      })
+      .catch((e) => {
+        if (!alive) return;
+        setError(String(e));
+        design.stop(id);
+      });
+    return () => {
+      alive = false;
+      setFrozen(null);
+      void discardFrozen(graphId, id).catch(() => {});
+    };
+    // Só na entrada e na saída do modo.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, graphId, id]);
+
+  const add = (shape: Shape) => {
+    const next = addMark(sessionRef.current, shape);
+    if (!next) {
+      setError(t("orbitDesignTooMany", { max: MAX_MARKS }));
+      return;
+    }
+    setError(null);
+    setTooBig(null);
+    setSession(next);
+  };
+
+  const send = async (onlyMarks: boolean) => {
+    const s = sessionRef.current;
+    if (!frozen || s.marks.length === 0 || sending) return;
+    setSending(true);
+    setError(null);
+    try {
+      const out = await design.send(id, frozen.id, s.marks, onlyMarks);
+      if (out.status === "tooBig") setTooBig(out.onlyMarks ? "still" : "offer");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const exit = () => {
+    const step = exitStep(sessionRef.current);
+    if (step === "leave") design.stop(id);
+    else setSession((s) => ({ ...s, asking: step === "ask", editing: null }));
+  };
+
+  const act = (k: DesignKey) => {
+    switch (k.kind) {
+      case "tool":
+        return setSession((s) => ({ ...s, tool: k.tool, asking: false }));
+      case "choose":
+        return setSession((s) => chooseMark(s, k.n));
+      case "send":
+        return void send(false);
+      case "exit":
+        return exit();
+      case "closeNote":
+        bubble.current?.blur();
+        return setSession((s) => ({ ...s, editing: null }));
+      case "undo":
+        return setSession(undoMarks);
+      case "remove":
+        return setSession((s) => removeMark(s));
+      case "swallow":
+        return;
+    }
+  };
+  const actRef = useRef(act);
+  actRef.current = act;
+
+  // As teclas do modo (decisão 8) antes do canvas e do terminal: E C S T,
+  // 1–9, Esc, ⌫, ⌘Z e ⌘↵. Com o foco noutro campo ou terminal, a tecla é dele.
+  const on = active && frozen !== null;
+  useEffect(() => {
+    if (!on) return;
+    const onKey = (e: KeyboardEvent) => {
+      const typing = bubble.current !== null && document.activeElement === bubble.current;
+      if (!typing && keyOwnedElsewhere(document.activeElement)) return;
+      const k = designKey(e, IS_MAC, typing);
+      if (!k) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat && k.kind !== "undo" && k.kind !== "swallow") return;
+      actRef.current(k);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [on]);
+
+  return {
+    active,
+    on,
+    frozen,
+    session,
+    setSession,
+    error,
+    setError,
+    tooBig,
+    sending,
+    bubble,
+    add,
+    send,
+    exit,
+    start: () => design.start(id),
+    stop: () => design.stop(id),
+    sentTo: design.sentTo(id),
+  };
+}
+
+/** O rodapé do navegador marcando: o erro, a pergunta ou quantas marcas. */
+function designMeta(
+  t: (k: string, o?: Record<string, unknown>) => string,
+  session: DesignSession,
+  error: string | null,
+): ReactNode {
+  if (error) return <span className="text-tyba-red">{error}</span>;
+  const count = session.marks.length;
+  if (session.asking) return t("orbitDesignMetaAsking", { count });
+  return count > 0 ? t("orbitDesignMetaMarks", { count }) : t("orbitDesignMetaEmpty");
+}
+
+/**
  * View nativa (WKWebView, WebView2): a página presa à janela por cima do card.
  * O card desenha só o marcador (onde a view fica) e, quando ela some — pan,
  * zoom fora da faixa, menu por cima —, o último print. Clicar na página passa
@@ -261,7 +451,15 @@ function NativeBrowserNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
   const owner = state?.focus === "owner";
   const current = state?.url ?? "";
   const marker = useRef<HTMLDivElement>(null);
-  useNativeOcclusion(graphId, id, marker, graphId !== "");
+  const blocked = designBlock(
+    state ? { url: current, loading: state.loading, refused: state.refused } : null,
+    true,
+  );
+  const dm = useDesignMode(graphId, id, blocked);
+  // Marcando, a view nativa sai de cima do card: o print parado fica à vista.
+  useNativeOcclusion(graphId, id, marker, graphId !== "" && !dm.on);
+  // Página nova: o erro do modo de antes não vale mais.
+  useEffect(() => dm.setError(null), [current]);
   const preview = useBrowserPreview(graphId, id, state?.previewAt);
   const body = browserBody({
     current,
@@ -314,8 +512,14 @@ function NativeBrowserNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
 
   const agentUsing = useAgentUsing(state);
   const step = agentStepLine(t, state);
-  const meta = state?.refused
+  const meta = dm.active
+    ? designMeta(t, dm.session, dm.error)
+    : state?.refused
     ? t("orbitBrowserNavRefused", { why: t(`orbitBrowserRefused_${state.refused}`) })
+    : dm.error
+      ? <span className="text-tyba-red">{dm.error}</span>
+    : dm.sentTo
+      ? t("orbitDesignSentTo", { name: dm.sentTo })
     : owner
       ? (
           <span title={t("orbitBrowserInUseNativeHint")}>
@@ -329,6 +533,7 @@ function NativeBrowserNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
           : t("orbitBrowserLocalOnly");
 
   return (
+    <>
     <NodeFrame
       id={id}
       node={node}
@@ -336,33 +541,69 @@ function NativeBrowserNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
       mark={<Browser size={13} weight="bold" />}
       markTone="text-tyba-cyan"
       meta={meta}
-      status={statusChip(t, owner, openedBy, controllers, agentUsing)}
+      status={
+        dm.active ? <MarkingChip /> : statusChip(t, owner, openedBy, controllers, agentUsing)
+      }
       inUse={owner}
+      designing={dm.active}
       clearData={() => graphId && void browserClearData(graphId, id).catch(() => {})}
       details={[
         { label: t("orbitDetailUrl"), value: current },
         ...(state?.title ? [{ label: t("orbitDetailTitle"), value: state.title }] : []),
       ]}
     >
-      <Toolbar
-        draft={draft}
-        setDraft={setDraft}
-        submit={submit}
-        canBack={current !== ""}
-        canReload={current !== ""}
-        onBack={() => graphId && void browserBack(graphId, id).catch(() => {})}
-        onReload={() => graphId && void browserReload(graphId, id).catch(() => {})}
-        outside={isLocalUrl(current) ? current : null}
-        outsideHint={t("orbitBrowserOpenOutsideNativeHint")}
-      />
+      {dm.active ? (
+        <DesignBar
+          session={dm.session}
+          sending={dm.sending}
+          onTool={(tool) => dm.setSession((s) => ({ ...s, tool }))}
+          onUndo={() => dm.setSession(undoMarks)}
+          onExit={dm.exit}
+          onSend={() => void dm.send(false)}
+          onDiscard={dm.stop}
+          onStay={() => dm.setSession((s) => ({ ...s, asking: false }))}
+        />
+      ) : (
+        <Toolbar
+          draft={draft}
+          setDraft={setDraft}
+          submit={submit}
+          canBack={current !== ""}
+          canReload={current !== ""}
+          onBack={() => graphId && void browserBack(graphId, id).catch(() => {})}
+          onReload={() => graphId && void browserReload(graphId, id).catch(() => {})}
+          outside={isLocalUrl(current) ? current : null}
+          outsideHint={t("orbitBrowserOpenOutsideNativeHint")}
+          mark={<MarkButton blocked={blocked} onClick={dm.start} />}
+        />
+      )}
       {/* O marcador: a view nativa fica exatamente aqui, por cima. Embaixo
           dela fica sempre o último print ou um aviso legível: quando ela some
-          (ou ainda não pintou), o card nunca fica só no fundo. */}
+          (ou ainda não pintou), o card nunca fica só no fundo. Marcando, o
+          print parado do modo toma o lugar dela. */}
       <div
         ref={marker}
-        className="nodrag relative mx-1.5 mb-0.5 min-h-0 flex-1 overflow-hidden rounded-[10px] border border-tyba-border bg-tyba-sunken"
+        className={`nodrag relative mx-1.5 mb-0.5 min-h-0 flex-1 overflow-hidden rounded-[10px] border bg-tyba-sunken ${
+          dm.active ? "border-tyba-cyan/60" : "border-tyba-border"
+        }`}
       >
-        {body.kind === "preview" && preview ? (
+        {dm.on && dm.frozen ? (
+          <>
+            <FrozenPage
+              graphId={graphId}
+              nodeId={id}
+              frozen={dm.frozen}
+              session={dm.session}
+              setSession={dm.setSession}
+              add={dm.add}
+              onError={dm.setError}
+              bubble={dm.bubble}
+            />
+            {dm.tooBig && (
+              <TooBigNotice still={dm.tooBig === "still"} onOnlyMarks={() => void dm.send(true)} />
+            )}
+          </>
+        ) : body.kind === "preview" && preview ? (
           // A prévia no tamanho da view (o print é da página inteira à
           // vista, sem o zoom do canvas).
           <img
@@ -388,13 +629,21 @@ function NativeBrowserNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
             )}
           </div>
         ) : null}
-        {!state?.live && state?.previewAt != null && preview && (
+        {!dm.on && !state?.live && state?.previewAt != null && preview && (
           <span className="absolute bottom-1.5 right-1.5 rounded-full bg-tyba-surface/90 px-2 py-[1px] text-[10.5px] text-tyba-text-muted">
             {t("orbitBrowserPreview", { time: previewTime(state.previewAt) })}
           </span>
         )}
       </div>
     </NodeFrame>
+    {dm.on && dm.session.marks.length > 0 && (
+      <MarkList
+        url={dm.frozen?.url ?? current}
+        session={dm.session}
+        onChoose={(n) => dm.setSession((s) => chooseMark(s, n))}
+      />
+    )}
+    </>
   );
 }
 
@@ -495,7 +744,8 @@ function IframeBrowserNode({
       selected={selected}
       mark={<Browser size={13} weight="bold" />}
       markTone="text-tyba-cyan"
-      meta={inUse ? t("orbitBrowserInUse") : t("orbitBrowserLocalOnly")}
+      // D4: sem o navegador nativo, o rodapé diz que o Design Mode precisa dele.
+      meta={inUse ? t("orbitBrowserInUse") : pending ? t("orbitBrowserLocalOnly") : t("orbitDesignNeedsNative")}
       status={statusChip(t, inUse, openedBy, controllers)}
       inUse={inUse}
       details={[{ label: t("orbitDetailUrl"), value: current }]}
@@ -510,6 +760,7 @@ function IframeBrowserNode({
         onReload={() => setReload((n) => n + 1)}
         outside={ok ? current : null}
         outsideHint={t("orbitBrowserOpenOutsideHint")}
+        mark={<MarkButton blocked={designBlock(null, false)} onClick={() => {}} />}
       />
       <div className="nodrag nowheel nopan relative mx-1.5 mb-0.5 min-h-0 flex-1 overflow-hidden rounded-[10px] border border-tyba-border bg-tyba-sunken">
         {ok ? (

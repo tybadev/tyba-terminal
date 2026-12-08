@@ -375,7 +375,15 @@ export interface Goes {
 export const NO_GOES: Goes = { paths: [], turns: [], screens: [], texts: [] };
 
 export const goesEmpty = (g: Goes) =>
-  g.paths.length + g.turns.length + g.screens.length + g.texts.length === 0;
+  g.paths.length + g.turns.length + g.screens.length + g.texts.length === 0 && !g.clip;
+
+/** O rascunho como vai ao core: menções vivas e o recorte junto, sempre (B7). */
+export const draftOf = (
+  text: string,
+  caret: number,
+  mentions: readonly Mention[],
+  clip: string | null,
+): Draft => ({ text, caret, mentions: liveMentions(text, mentions), clip });
 
 // ------------------------------------------------------- destino
 

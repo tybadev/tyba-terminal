@@ -10,7 +10,6 @@ import {
   dragRect,
   elementTag,
   exitStep,
-  hitMark,
   markWhat,
   MAX_MARKS,
   MAX_NOTE_CHARS,
@@ -18,6 +17,7 @@ import {
   removeMark,
   setNote,
   shapeBadge,
+  shapeBounds,
   splitNote,
   startSession,
   toPage,
@@ -204,11 +204,9 @@ describe("geometria", () => {
     expect(shapeBadge(text)).toEqual({ x: 40, y: 60 });
   });
 
-  test("o ponto acerta a marca mais nova por cima", () => {
-    const s = withMarks(box, element);
-    expect(hitMark(s.marks, { x: 420, y: 170 })?.n).toBe(1);
-    expect(hitMark(s.marks, { x: 30, y: 300 })?.n).toBe(2);
-    expect(hitMark(s.marks, { x: 300, y: 20 })).toBeNull();
+  test("a área da marca: a seta vira o retângulo entre as pontas", () => {
+    expect(shapeBounds(arrow)).toEqual({ x: 322, y: 302, w: 86, h: 54 });
+    expect(shapeBounds(text)).toEqual({ x: 40, y: 60, w: 0, h: 0 });
   });
 });
 

@@ -5,6 +5,7 @@ import {
   CaretDown,
   Check,
   FileText,
+  Image as ImageIcon,
   NotePencil,
   PaperPlaneRight,
   Paperclip,
@@ -29,12 +30,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Kbd, Shortcut } from "@/components/ui/kbd";
-import {
-  getPref,
-  onSessionBracketedPaste,
-  promptMentionsSensitive,
-  sessionBracketedPaste,
-} from "@/lib/ipc";
+import { getPref, onSessionBracketedPaste, sessionBracketedPaste } from "@/lib/ipc";
 import {
   BINDINGS_PREF_KEY,
   DEFAULT_BINDINGS,
@@ -63,6 +59,7 @@ import {
   composeTarget,
   composeWaiting,
   draftFits,
+  draftOf,
   eraseChip,
   getDraft,
   goesEmpty,
@@ -87,6 +84,13 @@ import {
   type MentionItem,
   type MentionTone,
 } from "@/lib/orbitCompose";
+import {
+  clipInfo,
+  composeSensitive,
+  dropClip,
+  splitNote,
+  type ClipInfo,
+} from "@/lib/orbitDesign";
 import {
   atQuery,
   DEFAULT_RICH_INPUT,
@@ -181,6 +185,13 @@ interface Props {
   selectedGroups: ReadonlySet<string>;
   /** Troca o destino para o grupo (a seção Grupos do Para). */
   onSelectGroup: (groupId: string) => void;
+  /**
+   * B7, "Mandar ao agente": o recorte que chega para o rascunho do destino.
+   * Sem destino selecionado, a caixa abre com o Para aberto para escolher.
+   */
+  incomingClip: string | null;
+  /** O recorte entrou no rascunho de `nodeId` (`null`: a caixa fechou sem destino). */
+  onIncomingDone: (nodeId: string | null) => void;
 }
 
 /**
@@ -201,6 +212,8 @@ export function OrbitComposer({
   onEditing,
   selectedGroups,
   onSelectGroup,
+  incomingClip,
+  onIncomingDone,
 }: Props) {
   const { t } = useTranslation();
   const { run: openRun, live, restartNode, approvals, setFocusNode } = useOrbit();
@@ -277,6 +290,16 @@ export function OrbitComposer({
   const [text, setText] = useState("");
   const [caret, setCaret] = useState(0);
   const [mentions, setMentions] = useState<Mention[]>([]);
+  // B7: o recorte anexado ao rascunho (id em memória no core). Vai em todo
+  // guardar, prévia e envio — senão qualquer edição soltaria o anexo.
+  const [clip, setClip] = useState<string | null>(null);
+  const [clipShown, setClipShown] = useState<ClipInfo | null>(null);
+  // O recorte que chegou e ainda espera o destino (o Para aberto).
+  const [pending, setPending] = useState<string | null>(null);
+  const pendingRef = useRef<string | null>(null);
+  pendingRef.current = pending;
+  const onIncomingDoneRef = useRef(onIncomingDone);
+  onIncomingDoneRef.current = onIncomingDone;
   const [pref, setPref] = useState<RichInputPref>(DEFAULT_RICH_INPUT);
   // O atalho do Rich Input (⌘⇧G), que no Orbit abre o compositor.
   const [combo, setCombo] = useState(DEFAULT_BINDINGS.richInput);
@@ -300,8 +323,8 @@ export function OrbitComposer({
   // O rascunho em edição é de `owner`; o core o recebe com folga de digitação
   // e na hora de trocar de destino, fechar ou sair.
   const owner = useRef<string | null>(null);
-  const latest = useRef({ text, caret, mentions });
-  latest.current = { text, caret, mentions };
+  const latest = useRef({ text, caret, mentions, clip });
+  latest.current = { text, caret, mentions, clip };
   const timer = useRef<number | null>(null);
   const dirty = useRef(false);
   const sending = useRef(false);
@@ -313,8 +336,8 @@ export function OrbitComposer({
     const node = owner.current;
     if (!dirty.current || !node) return;
     dirty.current = false;
-    const { text: tx, caret: c, mentions: ms } = latest.current;
-    void setDraft(graphId, node, { text: tx, caret: c, mentions: liveMentions(tx, ms) })
+    const { text: tx, caret: c, mentions: ms, clip: cl } = latest.current;
+    void setDraft(graphId, node, draftOf(tx, c, ms, cl))
       .then((ids) => onDraftsRef.current(ids))
       .catch((e) => {
         // Não guardou: o texto segue na caixa, e a próxima pausa tenta de novo.
@@ -352,24 +375,43 @@ export function OrbitComposer({
   // Abriu, ou trocou de destino: o rascunho de antes vai para o core e o do
   // nó novo volta com o cursor onde estava (C4).
   const targetId = open ? (target?.id ?? null) : null;
+  // O destino cujo rascunho já voltou do core.
+  const loaded = useRef<string | null>(null);
   useEffect(() => {
     if (owner.current === targetId) return;
     flush();
     owner.current = targetId;
+    loaded.current = null;
     setWarnArmed(false);
     setError(null);
     setGroupSent(null);
     setDismissedAt(null);
+    setClip(null);
     if (!targetId) return;
     let alive = true;
     void getDraft(graphId, targetId)
       .then((d) => {
         if (!alive || owner.current !== targetId) return;
+        loaded.current = targetId;
         setText(d.text);
         setMentions(d.mentions);
         const at = Math.min(d.caret, d.text.length);
         setCaret(at);
         focusAt(at);
+        // O recorte que chegou entra no rascunho do destino (no lugar de um
+        // anterior) e vai ao core já; senão fica o que o rascunho tinha.
+        const arrived = pendingRef.current;
+        if (arrived) {
+          pendingRef.current = null;
+          setPending(null);
+          setClip(arrived);
+          latest.current = { ...latest.current, text: d.text, caret: at, mentions: d.mentions, clip: arrived };
+          dirty.current = true;
+          flush();
+          onIncomingDoneRef.current(targetId);
+        } else {
+          setClip(d.clip ?? null);
+        }
       })
       .catch(() => {});
     void noteStates(graphId)
@@ -382,10 +424,49 @@ export function OrbitComposer({
 
   useEffect(() => onEditing(targetId), [onEditing, targetId]);
 
-  // O destino deixou de ser um Agente selecionado: fecha, guardando.
+  // B7: chegou um recorte. Com o rascunho do destino já à vista, entra
+  // agora; senão quando ele carregar. Sem destino, a caixa abre com o Para.
   useEffect(() => {
-    if (open && !target) setOpen(false);
-  }, [open, target]);
+    if (!incomingClip) return;
+    pendingRef.current = incomingClip;
+    setPending(incomingClip);
+    setOpen(true);
+    const node = owner.current;
+    if (!node || loaded.current !== node) return;
+    setPending(null);
+    pendingRef.current = null;
+    setClip(incomingClip);
+    latest.current = { ...latest.current, clip: incomingClip };
+    dirty.current = true;
+    flush();
+    onIncomingDoneRef.current(node);
+  }, [incomingClip, flush]);
+
+  // O destino deixou de ser um Agente selecionado: fecha, guardando (o
+  // recorte esperando destino segura a caixa aberta, com o Para).
+  useEffect(() => {
+    if (open && !target && !pending) setOpen(false);
+  }, [open, target, pending]);
+
+  // O anexo: a miniatura com as marcas, o tamanho, a url e as notas (do core).
+  useEffect(() => {
+    const id = clip ?? pending;
+    if (!id) {
+      setClipShown(null);
+      return;
+    }
+    let alive = true;
+    void clipInfo(id)
+      .then((info) => alive && setClipShown(info))
+      .catch((e) => {
+        if (!alive) return;
+        setClipShown(null);
+        setError(String(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [clip, pending]);
 
   useEffect(() => {
     if (!open) return;
@@ -482,14 +563,15 @@ export function OrbitComposer({
 
   // O que chega ao agente, perguntado ao core (a mesma resolução do envio).
   const [goes, setGoes] = useState<Goes>(NO_GOES);
-  const goesKey = JSON.stringify(liveMentions(text, mentions));
+  const liveNow = liveMentions(text, mentions);
+  const goesKey = JSON.stringify([liveNow, clip]);
   useEffect(() => {
-    if (!open || !target || goesKey === "[]") {
+    if (!open || !target || (liveNow.length === 0 && !clip)) {
       setGoes(NO_GOES);
       return;
     }
     let current = true;
-    const draft = { text, caret: 0, mentions: JSON.parse(goesKey) as Mention[] };
+    const draft = draftOf(text, 0, liveNow, clip);
     const timer = window.setTimeout(() => {
       // O grupo manda o mesmo texto a cada um: o primeiro membro mostra o que chega.
       void composeGoes(graphId, group ? (group.members[0] ?? target.id) : target.id, draft)
@@ -530,7 +612,24 @@ export function OrbitComposer({
 
   const close = () => {
     flush();
+    if (pendingRef.current) {
+      // Fechou sem escolher destino: o recorte não entra em rascunho nenhum.
+      pendingRef.current = null;
+      setPending(null);
+      onIncomingDone(null);
+    }
     setOpen(false);
+  };
+
+  /** O × do anexo: sai deste rascunho (o core guarda o resto dele). */
+  const removeClip = () => {
+    const id = clip;
+    if (!id || !target) return;
+    setClip(null);
+    latest.current = { ...latest.current, clip: null };
+    void dropClip(graphId, target.id, id)
+      .then((ids) => onDrafts(ids))
+      .catch((e) => setError(String(e)));
   };
 
   const attach = async () => {
@@ -550,7 +649,9 @@ export function OrbitComposer({
   };
 
   const sendCombo = pref.submitWithCtrlEnter ? formatCombo(SEND_PROMPT_COMBO) : "↵";
-  const canSend = (reach ? reach.now.length > 0 : alive && !waiting) && text.trim().length > 0;
+  // Só o recorte, sem texto, também vai (o core aceita).
+  const canSend =
+    (reach ? reach.now.length > 0 : alive && !waiting) && (text.trim().length > 0 || clip !== null);
 
   const submit = async () => {
     if (!target || !canSend || sending.current) return;
@@ -564,8 +665,10 @@ export function OrbitComposer({
 
   const send = async (nodeId: string) => {
     setError(null);
+    const draft = draftOf(text, caret, mentions, clip);
     if (pref.warnOnSensitivePrompt && !warnArmed) {
-      const sensitive = await promptMentionsSensitive(text).catch(() => false);
+      // C6 com o recorte: o texto do dono ou o recorte (página, notas) (B7).
+      const sensitive = await composeSensitive(graphId, draft).catch(() => false);
       if (sensitive) {
         setWarnArmed(true);
         return;
@@ -577,7 +680,6 @@ export function OrbitComposer({
     if (timer.current !== null) window.clearTimeout(timer.current);
     timer.current = null;
     dirty.current = false;
-    const draft = { text, caret, mentions: liveMentions(text, mentions) };
     if (group) {
       let everyone = false;
       try {
@@ -595,6 +697,7 @@ export function OrbitComposer({
       setText("");
       setCaret(0);
       setMentions([]);
+      setClip(null);
       if (pref.autoDismiss && everyone) setOpen(false);
       else focusAt(0);
       return;
@@ -609,6 +712,7 @@ export function OrbitComposer({
     setText("");
     setCaret(0);
     setMentions([]);
+    setClip(null);
     if (pref.autoDismiss) setOpen(false);
     else focusAt(0);
   };
@@ -675,7 +779,106 @@ export function OrbitComposer({
     if (el) setCaret(el.selectionStart ?? 0);
   };
 
-  if (!target) return null;
+  const agents = graph.nodes.filter((n) => n.kind.type === "agent");
+  /** O menu Para (C4): grupos e agentes do grafo; `current` ganha o ✓. */
+  const paraMenu = (current: string | null) => (
+    <DropdownMenuContent side="top" align="start" sideOffset={8} className="min-w-[300px]">
+      {graphGroups.length > 0 && (
+        <>
+          <DropdownMenuLabel>{t("orbitComposeGroups")}</DropdownMenuLabel>
+          {graphGroups.map((g) => (
+            <DropdownMenuItem
+              key={g.id}
+              onSelect={() => {
+                setMemberPick(null);
+                onSelectGroup(g.id);
+              }}
+              className="gap-2 text-[12px]"
+            >
+              <span className="flex text-tyba-amber">
+                <UsersThree size={13} />
+              </span>
+              <span className="min-w-0 truncate">{g.name}</span>
+              <span className="ml-auto inline-flex items-center gap-1.5">
+                {drafts.has(g.id) && g.id !== current && <DraftPill />}
+                <span className="text-[11px] text-tyba-text-faint">{g.members.length}</span>
+                {g.id === current && <Check size={13} className="text-tyba-text-faint" />}
+              </span>
+            </DropdownMenuItem>
+          ))}
+        </>
+      )}
+      <DropdownMenuLabel>{t("orbitComposeAgents")}</DropdownMenuLabel>
+      {agents.map((n) => {
+        const s = stateOf(n);
+        return (
+          <DropdownMenuItem
+            key={n.id}
+            onSelect={() => choose(n.id)}
+            className={`gap-2 text-[12px] ${s.tone ? "" : "text-tyba-text-faint"}`}
+          >
+            <span className={`flex ${TONE.agent}`}>
+              <KindIcon tone="agent" node={n} size={13} />
+            </span>
+            <span className="min-w-0 truncate">{n.title}</span>
+            {inGroup.has(n.id) && (
+              <span className="text-[11px] text-tyba-text-faint">{t("orbitComposeInGroup")}</span>
+            )}
+            <span className="ml-auto inline-flex items-center gap-1.5">
+              {drafts.has(n.id) && n.id !== current && <DraftPill />}
+              <Tint label={s.label} tone={s.tone} />
+              {n.id === current && <Check size={13} className="text-tyba-text-faint" />}
+            </span>
+          </DropdownMenuItem>
+        );
+      })}
+      <DropdownMenuSeparator />
+      <div className="px-3 pt-0.5 pb-1 text-[10.5px] text-tyba-text-faint">
+        {graphGroups.length > 0 ? t("orbitComposeMemberOnly") : t("orbitComposeTerminalOut")}
+      </div>
+    </DropdownMenuContent>
+  );
+
+  if (!target) {
+    // B7, decisão 7: o recorte sem destino padrão abre com o Para aberto.
+    if (!open || !pending) return null;
+    return (
+      <div className={`pointer-events-none ${DOCK}`}>
+        <div
+          role="dialog"
+          aria-label={t("orbitComposePickTarget")}
+          className={`pointer-events-auto relative flex w-[700px] max-w-[calc(100%-24px)] flex-col pb-2.5 ${PLATE} ${PLATE_LINE} ${PLATE_ACRYLIC}`}
+        >
+          <div className="flex h-[42px] items-center gap-2 pr-2 pl-3.5 text-[12px] shadow-[inset_0_-1px_0_var(--tyba-line)]">
+            <span className="text-[11.5px] text-tyba-text-faint">{t("orbitComposeTo")}</span>
+            <DropdownMenu defaultOpen>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  className="relative inline-flex h-[26px] min-w-0 items-center gap-1.5 rounded-[6px] pr-1.5 pl-2 whitespace-nowrap text-tyba-text-muted shadow-[inset_0_0_0_1px_var(--tyba-border-field)] data-[state=open]:bg-tyba-raised data-[state=open]:shadow-[inset_0_0_0_1px_var(--tyba-border-strong)]"
+                >
+                  {t("orbitComposePickTarget")}
+                  <CaretDown size={12} className="text-tyba-text-faint" />
+                </button>
+              </DropdownMenuTrigger>
+              {paraMenu(null)}
+            </DropdownMenu>
+            <span className="flex-1" />
+            <button
+              type="button"
+              aria-label={t("close")}
+              title={t("close")}
+              onClick={close}
+              className="flex rounded-[5px] p-1.5 text-tyba-text-faint hover:bg-tyba-text/[.06] hover:text-tyba-text"
+            >
+              <X size={14} />
+            </button>
+          </div>
+          {clipShown && <ClipPiece info={clipShown} noImage={null} onDrop={close} />}
+        </div>
+      </div>
+    );
+  }
 
   const { label: targetLabel, tone: targetTone } = stateOf(target);
   if (!open) {
@@ -701,7 +904,17 @@ export function OrbitComposer({
     );
   }
 
+  // O recorte (B7) vem primeiro, como o core monta: o `@caminho` da imagem
+  // (só para quem lê imagem) e as notas.
+  const clipGoes = group ? null : (goes.clip ?? null);
   const goesParts: ReactNode[] = [
+    ...(clipGoes?.path
+      ? [
+          <span key="clip" className="font-mono text-tyba-text-muted">
+            @{clipGoes.path}
+          </span>,
+        ]
+      : []),
     ...goes.paths.map((p) => (
       <span key={`p:${p}`} className="font-mono text-tyba-text-muted">
         @{p}
@@ -709,6 +922,7 @@ export function OrbitComposer({
     )),
   ];
   const phrases = [
+    ...(clipGoes ? [t("orbitComposeGoesClip", { count: clipGoes.marks })] : []),
     ...goes.turns.map((name) => t("orbitComposeGoesTurn", { name })),
     ...goes.screens.map((name) => t("orbitComposeGoesScreen", { name })),
     ...goes.texts.map((name) => t("orbitComposeGoesText", { name })),
@@ -721,7 +935,6 @@ export function OrbitComposer({
     ),
   );
 
-  const agents = graph.nodes.filter((n) => n.kind.type === "agent");
   // A pasta das notas, como o core a mostra (quadro: ".tyba/notas").
   const anyNote = notes.map(notePath).find((p) => p !== null) ?? found.orphans[0] ?? null;
   const notesDir = anyNote ? anyNote.slice(0, anyNote.lastIndexOf("/")) : null;
@@ -861,68 +1074,7 @@ export function OrbitComposer({
                   <CaretDown size={12} className="text-tyba-text-faint" />
                 </button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent
-                side="top"
-                align="start"
-                sideOffset={8}
-                className="min-w-[300px]"
-              >
-                {graphGroups.length > 0 && (
-                  <>
-                    <DropdownMenuLabel>{t("orbitComposeGroups")}</DropdownMenuLabel>
-                    {graphGroups.map((g) => (
-                      <DropdownMenuItem
-                        key={g.id}
-                        onSelect={() => {
-                          setMemberPick(null);
-                          onSelectGroup(g.id);
-                        }}
-                        className="gap-2 text-[12px]"
-                      >
-                        <span className="flex text-tyba-amber">
-                          <UsersThree size={13} />
-                        </span>
-                        <span className="min-w-0 truncate">{g.name}</span>
-                        <span className="ml-auto inline-flex items-center gap-1.5">
-                          {drafts.has(g.id) && g.id !== target.id && <DraftPill />}
-                          <span className="text-[11px] text-tyba-text-faint">{g.members.length}</span>
-                          {g.id === target.id && <Check size={13} className="text-tyba-text-faint" />}
-                        </span>
-                      </DropdownMenuItem>
-                    ))}
-                  </>
-                )}
-                <DropdownMenuLabel>{t("orbitComposeAgents")}</DropdownMenuLabel>
-                {agents.map((n) => {
-                  const s = stateOf(n);
-                  return (
-                    <DropdownMenuItem
-                      key={n.id}
-                      onSelect={() => choose(n.id)}
-                      className={`gap-2 text-[12px] ${s.tone ? "" : "text-tyba-text-faint"}`}
-                    >
-                      <span className={`flex ${TONE.agent}`}>
-                        <KindIcon tone="agent" node={n} size={13} />
-                      </span>
-                      <span className="min-w-0 truncate">{n.title}</span>
-                      {inGroup.has(n.id) && (
-                        <span className="text-[11px] text-tyba-text-faint">
-                          {t("orbitComposeInGroup")}
-                        </span>
-                      )}
-                      <span className="ml-auto inline-flex items-center gap-1.5">
-                        {drafts.has(n.id) && n.id !== target.id && <DraftPill />}
-                        <Tint label={s.label} tone={s.tone} />
-                        {n.id === target.id && <Check size={13} className="text-tyba-text-faint" />}
-                      </span>
-                    </DropdownMenuItem>
-                  );
-                })}
-                <DropdownMenuSeparator />
-                <div className="px-3 pt-0.5 pb-1 text-[10.5px] text-tyba-text-faint">
-                  {graphGroups.length > 0 ? t("orbitComposeMemberOnly") : t("orbitComposeTerminalOut")}
-                </div>
-              </DropdownMenuContent>
+              {paraMenu(target.id)}
             </DropdownMenu>
             <span className="flex-1" />
             <span className="text-[11.5px] text-tyba-text-faint">{t("orbitComposeEscKeeps")}</span>
@@ -987,7 +1139,9 @@ export function OrbitComposer({
                     ? t("orbitComposeWaiting", { name: target.title })
                     : t("orbitComposeNotRunning", { name: target.title })}
                 </b>{" "}
-                {alive ? t("orbitComposeWaitingBody") : t("orbitComposeNotRunningBody")}
+                {alive
+                  ? t(clip ? "orbitComposeWaitingBodyClip" : "orbitComposeWaitingBody")
+                  : t("orbitComposeNotRunningBody")}
               </span>
               {rerun ? (
                 <button
@@ -1002,6 +1156,14 @@ export function OrbitComposer({
                 <span />
               )}
             </div>
+          )}
+
+          {clip && clipShown && (
+            <ClipPiece
+              info={clipShown}
+              noImage={clipGoes && clipGoes.path === null ? target.title : null}
+              onDrop={removeClip}
+            />
           )}
 
           <div className="px-3.5 pt-2.5">
@@ -1044,7 +1206,7 @@ export function OrbitComposer({
                 onScroll={(e) => {
                   if (mirrorRef.current) mirrorRef.current.scrollTop = e.currentTarget.scrollTop;
                 }}
-                className="relative block max-h-[168px] min-h-[72px] w-full resize-none bg-transparent px-2.5 py-1.5 font-mono text-[13px] leading-6 break-words whitespace-pre-wrap text-transparent caret-tyba-text outline-none placeholder:text-tyba-text-faint"
+                className={`relative block max-h-[168px] ${clip ? "min-h-[52px]" : "min-h-[72px]"} w-full resize-none bg-transparent px-2.5 py-1.5 font-mono text-[13px] leading-6 break-words whitespace-pre-wrap text-transparent caret-tyba-text outline-none placeholder:text-tyba-text-faint`}
               />
             </div>
           </div>
@@ -1136,6 +1298,68 @@ export function OrbitComposer({
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+/**
+ * O anexo do recorte (B7, D3): contorno inteiro na cor do Navegador,
+ * miniatura com as marcas, tamanho, url e as notas numeradas; o × tira.
+ * `noImage`: o destino não lê imagem (decisão 9) e vão só as notas.
+ */
+function ClipPiece({
+  info,
+  noImage,
+  onDrop,
+}: {
+  info: ClipInfo;
+  noImage: string | null;
+  onDrop: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="mx-3.5 mt-2.5 flex items-center gap-3 rounded-[8px] border border-[color-mix(in_srgb,var(--tyba-cyan)_38%,transparent)] bg-[color-mix(in_srgb,var(--tyba-cyan)_5%,transparent)] p-2">
+      <span className="relative h-20 w-[132px] shrink-0 overflow-hidden rounded-[5px] shadow-[0_0_0_1px_var(--tyba-border-field)]">
+        <img
+          src={`data:image/png;base64,${info.pngB64}`}
+          alt=""
+          draggable={false}
+          className="absolute inset-0 h-full w-full object-cover object-left-top"
+        />
+      </span>
+      <div className="flex min-w-0 flex-1 flex-col gap-[3px] text-[11.5px] text-tyba-text-muted">
+        <b className="flex items-center gap-1.5 font-medium text-tyba-text">
+          <ImageIcon size={13} />
+          {t("orbitComposeClip", { count: info.marks })}
+          <span className="font-normal text-tyba-text-faint">
+            · {info.width} × {info.height} px
+          </span>
+        </b>
+        <span className="truncate font-mono text-[11px] text-tyba-text-faint">{info.url}</span>
+        <ol className="m-0 flex list-none flex-col gap-px p-0">
+          {info.notes.map((line) => {
+            const { n, note } = splitNote(line);
+            return (
+              <li key={n} className="truncate">
+                <i className="mr-1.5 text-tyba-cyan not-italic">{n}</i>
+                {note}
+              </li>
+            );
+          })}
+        </ol>
+        {noImage && (
+          <span className="text-tyba-amber">{t("orbitComposeClipNoImage", { name: noImage })}</span>
+        )}
+      </div>
+      <button
+        type="button"
+        aria-label={t("orbitComposeClipDrop")}
+        title={t("orbitComposeClipDrop")}
+        onClick={onDrop}
+        className="flex self-start rounded-[5px] p-1.5 text-tyba-text-faint hover:bg-tyba-text/[.06] hover:text-tyba-text"
+      >
+        <X size={14} />
+      </button>
     </div>
   );
 }

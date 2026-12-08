@@ -159,12 +159,16 @@ import { SubagentMark, subagentTone, useSubagentTime } from "./nodes/SubagentNod
 import { useNodeSubagents } from "./useNodeSubagents";
 import { SubagentTranscript } from "@/components/SubagentViewer";
 import {
+  getPref,
   resolveApproval,
   type ApprovalDecision,
   type ApprovalRequest,
   type Session,
   type SubagentRun,
 } from "@/lib/ipc";
+import { BINDINGS_PREF_KEY, DEFAULT_BINDINGS, parseBindings } from "@/lib/keys";
+import { cutClip, designTarget, ORBIT_DESIGN_EVENT } from "@/lib/orbitDesign";
+import { DesignContext, type DesignCtx } from "./nodes/DesignMode";
 import { nodeApproval, type AgentTelemetry } from "@/lib/orbitCard";
 import { keepIfSame } from "@/lib/stableItems";
 import {
@@ -1593,6 +1597,76 @@ function OrbitInner({
       alive = false;
     };
   }, [meta?.id]);
+
+  // B7, Design Mode: um navegador marca por vez. O recorte pronto vai ao
+  // rascunho do destino padrão (`orbit_design_target`); sem ele, o compositor
+  // abre com o Para. `clipTo`: navegador → nó cujo rascunho tem o recorte.
+  const [designing, setDesigning] = useState<string | null>(null);
+  const [incomingClip, setIncomingClip] = useState<{ clip: string; browser: string } | null>(
+    null,
+  );
+  const [clipTo, setClipTo] = useState<ReadonlyMap<string, string>>(new Map());
+  const [designCombo, setDesignCombo] = useState(DEFAULT_BINDINGS.splitDown);
+  useEffect(() => {
+    void getPref(BINDINGS_PREF_KEY)
+      .then((raw) => setDesignCombo(parseBindings(raw).splitDown))
+      .catch(() => {});
+  }, []);
+  // ⌘⇧D: entra no modo com o nó Navegador selecionado (sozinho).
+  useEffect(() => {
+    const onDesign = () => {
+      const selected = nodesRef.current.filter((n) => n.selected);
+      const node = selected.length === 1 ? selected[0].data.node : null;
+      if (node?.kind.type === "browser") setDesigning(node.id);
+    };
+    window.addEventListener(ORBIT_DESIGN_EVENT, onDesign);
+    return () => window.removeEventListener(ORBIT_DESIGN_EVENT, onDesign);
+  }, []);
+  // Outro grafo: nada fica marcando.
+  useEffect(() => {
+    setDesigning(null);
+    setIncomingClip(null);
+    setClipTo(new Map());
+  }, [meta?.id]);
+  const designGraph = meta?.id ?? "";
+  const designGroups = meta?.groups;
+  const design = useMemo<DesignCtx>(
+    () => ({
+      active: designing,
+      start: (nodeId) => setDesigning(nodeId),
+      stop: (nodeId) => setDesigning((d) => (d === nodeId ? null : d)),
+      send: async (nodeId, printId, marks, onlyMarks) => {
+        const out = await cutClip(designGraph, nodeId, printId, marks, onlyMarks);
+        if (out.status !== "ready") return out;
+        setDesigning(null);
+        const to = await designTarget(designGraph, nodeId).catch(() => null);
+        if (to && (designGroups ?? []).some((g) => g.id === to)) {
+          setNodes((ns) => ns.map((n) => (n.selected ? { ...n, selected: false } : n)));
+          setSelectedGroups(new Set([to]));
+        } else if (to) {
+          selectOn(to);
+        } else {
+          setNodes((ns) => ns.map((n) => (n.selected ? { ...n, selected: false } : n)));
+          setSelectedGroups(new Set());
+        }
+        setIncomingClip({ clip: out.clip.id, browser: nodeId });
+        return out;
+      },
+      combo: designCombo,
+      sentTo: (nodeId) => {
+        const to = clipTo.get(nodeId);
+        if (!to || !drafts.has(to)) return null;
+        return (
+          graph.nodes.find((n) => n.id === to)?.title ??
+          (designGroups ?? []).find((g) => g.id === to)?.name ??
+          null
+        );
+      },
+    }),
+    // `selectOn` lê o estado por refs: não muda o que o modo faz.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [designing, designGraph, designGroups, designCombo, clipTo, drafts, graph.nodes],
+  );
   const ctx = useMemo(
     () => ({
       graph: viewGraph,
@@ -1771,6 +1845,7 @@ function OrbitInner({
 
   return (
     <CanvasProvider actions={actions} state={ctx} now={now}>
+      <DesignContext.Provider value={design}>
       <div data-graph-screen className="flex min-w-0 flex-1 flex-col bg-tyba-bg font-mono">
         <div
           className="relative flex min-h-0 flex-1"
@@ -2239,6 +2314,12 @@ function OrbitInner({
                   setNodes((ns) => ns.map((n) => (n.selected ? { ...n, selected: false } : n)));
                   setSelectedGroups(new Set([groupId]));
                 }}
+                incomingClip={incomingClip?.clip ?? null}
+                onIncomingDone={(nodeId) => {
+                  const browser = incomingClip?.browser;
+                  setIncomingClip(null);
+                  if (nodeId && browser) setClipTo((m) => new Map(m).set(browser, nodeId));
+                }}
               />
             )}
             {showVars && meta && (
@@ -2427,6 +2508,7 @@ function OrbitInner({
           onImported={imported}
         />
       )}
+      </DesignContext.Provider>
     </CanvasProvider>
   );
 }
