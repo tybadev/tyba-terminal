@@ -7,7 +7,8 @@
 //! (bloco R1), que acrescenta o `_remote ensure` e a `_remote bridge` ([`remote`]).
 //! O guarda-corpo de texto ([`guard_rail`]) e a classificação do `claude`
 //! ([`claude_cli`]) também moram aqui, puros, para o servidor usar os mesmos
-//! do app (`agent::guard_rail`, `agent::claude_cli`).
+//! do app (`agent::guard_rail`, `agent::claude_cli`); o hook do claude no
+//! servidor (`tyba-ptyd _hook --observe`, [`hook`]) aplica esse guarda-corpo.
 //!
 //! Nenhuma dependência de Tauri, wry, WebKitGTK ou GTK — um teste confere.
 
@@ -18,6 +19,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod claude_cli;
 pub mod conversation_id;
 pub mod guard_rail;
+pub mod hook;
 pub mod paths;
 pub mod private_dir;
 pub mod process_group;
