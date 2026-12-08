@@ -34,8 +34,11 @@
 //! fechada em 0500 → `rename` para o nome final, que não existe (um destino
 //! que apareceu no meio recusa o `rename`) → conferência final `Ready`.
 //!
-//! Fica para o bloco 3: pôr o `core.hooksPath` no env do spawn remoto
-//! ([`with_remote_hooks`] já monta o env).
+//! A pasta do agente (SSH fase 2, bloco 5): `agent-<id>/`, ao lado da de
+//! hooks e pelo mesmo caminho ([`HookSet::agent`]), com os shims `claude` e
+//! `codex` que só passam ao `tyba-ptyd` (`_jail`/`_codex`, bloco 6). O
+//! `locate_hooks`/`install_hooks` cobrem as duas, e o link exige as duas
+//! prontas (decisão 11 da fase 2), como já exigia a de hooks.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -122,10 +125,18 @@ find \"$d\" -type d -exec chmod u+w {} + ; \
 rm -rf -- \"$d\"; \
 done";
 
-/// Um conjunto de scripts de hook: o deste build ([`HookSet::current`]) e,
-/// nos testes, o de outro build.
+/// O shim `claude` da pasta do agente: só passa ao `tyba-ptyd` (`_jail`,
+/// bloco 6), com o mesmo `--` do wrapper local. Nenhum caminho do app.
+const AGENT_CLAUDE: &str = "#!/bin/sh\nexec \"$TYBA_BIN\" _jail -- \"$@\"\n";
+/// O shim `codex`: só passa ao `tyba-ptyd` (`_codex`, bloco 6).
+const AGENT_CODEX: &str = "#!/bin/sh\nexec \"$TYBA_BIN\" _codex -- \"$@\"\n";
+
+/// Um conjunto de scripts numa pasta endereçada pelo conteúdo,
+/// `<kind>-<id>`: a de hooks deste build ([`HookSet::current`]), a do
+/// agente ([`HookSet::agent`]) e, nos testes, a de outro build.
 #[derive(Debug, Clone)]
 pub struct HookSet {
+    kind: &'static str,
     files: Vec<(&'static str, String)>,
 }
 
@@ -133,10 +144,23 @@ impl HookSet {
     /// Os scripts deste build, os mesmos do local.
     pub fn current() -> Self {
         Self {
+            kind: "hooks",
             files: git_hooks::HOOK_NAMES
                 .iter()
                 .map(|name| (*name, git_hooks::script(name)))
                 .collect(),
+        }
+    }
+
+    /// A pasta do agente (o `TYBA_WRAPPER_DIR` da sessão remota): os shims
+    /// `claude` e `codex`.
+    pub fn agent() -> Self {
+        Self {
+            kind: "agent",
+            files: vec![
+                ("claude", AGENT_CLAUDE.to_string()),
+                ("codex", AGENT_CODEX.to_string()),
+            ],
         }
     }
 
@@ -188,10 +212,21 @@ impl HookSet {
         hex(&manifest.finalize())[..ID_HEX].to_string()
     }
 
-    /// `.tyba/remote-server/hooks-<id>`, relativo ao `$HOME` remoto.
-    pub fn path(&self) -> String {
-        format!("{REMOTE_INSTALL_DIR}/hooks-{}", self.id())
+    /// `hooks-<id>` (ou `agent-<id>`).
+    pub fn dir_name(&self) -> String {
+        format!("{}-{}", self.kind, self.id())
     }
+
+    /// `.tyba/remote-server/hooks-<id>` (ou `agent-<id>`), relativo ao
+    /// `$HOME` remoto.
+    pub fn path(&self) -> String {
+        format!("{REMOTE_INSTALL_DIR}/{}", self.dir_name())
+    }
+}
+
+/// As pastas que a sessão remota exige prontas: hooks (`pre-push`) e agente.
+fn guard_sets() -> [HookSet; 2] {
+    [HookSet::current(), HookSet::agent()]
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -409,13 +444,34 @@ pub(super) fn locate_hooks_with(
     )
 }
 
-/// Confere a pasta de hooks deste build no host `alias`. Só leitura.
+/// Confere cada conjunto, na ordem: o primeiro que não está `Ready` é o
+/// resultado; todos prontos, o `Ready` do primeiro.
+pub(super) fn locate_all_with(
+    make: &dyn Fn() -> Command,
+    alias: &str,
+    sets: &[&HookSet],
+    deadline: Duration,
+) -> Result<HooksLocated, LocateError> {
+    let mut first = None;
+    for set in sets {
+        match locate_hooks_with(make, alias, set, deadline)? {
+            ready @ HooksLocated::Ready { .. } => {
+                first.get_or_insert(ready);
+            }
+            other => return Ok(other),
+        }
+    }
+    first.ok_or_else(|| malformed("nenhum conjunto a conferir"))
+}
+
+/// Confere as pastas de hooks e do agente deste build no host `alias`. Só
+/// leitura.
 pub fn locate_hooks(alias: &str) -> Result<HooksLocated, LocateError> {
     crate::ssh::command::require_session_if_password(alias).map_err(LocateError::Session)?;
-    locate_hooks_with(
+    locate_all_with(
         &crate::ssh::command::std_command,
         alias,
-        &HookSet::current(),
+        &guard_sets().each_ref(),
         DEADLINE,
     )
 }
@@ -434,9 +490,9 @@ pub enum HooksInstalled {
     Refused(HooksLocated),
 }
 
-/// `.hooks-<id>.<32 hex>.tmp`, a pasta em montagem.
-fn is_our_tmp(name: &str, id: &str) -> bool {
-    name.strip_prefix(&format!(".hooks-{id}."))
+/// `.<kind>-<id>.<32 hex>.tmp`, a pasta em montagem.
+fn is_our_tmp(name: &str, dir_name: &str) -> bool {
+    name.strip_prefix(&format!(".{dir_name}."))
         .and_then(|r| r.strip_suffix(".tmp"))
         .is_some_and(|u| u.len() == 32 && u.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
@@ -461,7 +517,7 @@ fn sweep_stale(
     fs: &dyn RemoteFs,
     alias: &str,
     dir: &str,
-    id: &str,
+    dir_name: &str,
     uid: u32,
     deadline: Duration,
 ) {
@@ -475,7 +531,7 @@ fn sweep_stale(
     let stale: Vec<String> = entries
         .into_iter()
         .filter(|e| {
-            is_our_tmp(&e.name, id)
+            is_our_tmp(&e.name, dir_name)
                 && e.stat.mode & S_IFMT == S_IFDIR
                 && e.stat.uid == Some(uid)
                 && e.stat
@@ -554,8 +610,8 @@ fn upload(
     deadline: Duration,
 ) -> Result<(), InstallError> {
     let tmp = format!(
-        "{dir}/.hooks-{}.{}.tmp",
-        set.id(),
+        "{dir}/.{}.{}.tmp",
+        set.dir_name(),
         uuid::Uuid::new_v4().simple()
     );
     let names = set.names();
@@ -612,7 +668,7 @@ pub(super) fn install_hooks_with(
         fs.as_ref(),
         alias,
         &install_dir,
-        &set.id(),
+        &set.dir_name(),
         uid,
         deadline,
     );
@@ -631,18 +687,55 @@ pub(super) fn install_hooks_with(
     }
 }
 
-/// Põe no host `alias` a pasta de hooks deste build. Chamar só depois do
-/// consentimento do dono (decisão 2), no mesmo passo do binário.
+/// Instala cada conjunto, na ordem; o primeiro recusado para (nada mais é
+/// tocado). `Installed` se algum foi posto agora; o `path` é o do primeiro.
+pub(super) fn install_all_with(
+    make: &dyn Fn() -> Command,
+    connect: &dyn Fn() -> Result<Box<dyn RemoteFs>, RemoteError>,
+    alias: &str,
+    sets: &[&HookSet],
+    deadline: Duration,
+) -> Result<HooksInstalled, InstallError> {
+    let mut first = None;
+    let mut installed = false;
+    for set in sets {
+        let path = match install_hooks_with(make, connect, alias, set, deadline)? {
+            HooksInstalled::AlreadyReady { path } => path,
+            HooksInstalled::Installed { path } => {
+                installed = true;
+                path
+            }
+            refused => return Ok(refused),
+        };
+        first.get_or_insert(path);
+    }
+    let path = first.ok_or_else(|| InstallError::Ssh(malformed("nenhum conjunto a instalar")))?;
+    Ok(if installed {
+        HooksInstalled::Installed { path }
+    } else {
+        HooksInstalled::AlreadyReady { path }
+    })
+}
+
+/// Põe no host `alias` as pastas de hooks e do agente deste build. Chamar só
+/// depois do consentimento do dono (decisão 2), no mesmo passo do binário.
 pub fn install_hooks(alias: &str) -> Result<HooksInstalled, InstallError> {
     crate::ssh::command::require_session_if_password(alias)
         .map_err(|e| InstallError::Ssh(LocateError::Session(e)))?;
-    install_hooks_with(
+    install_all_with(
         &crate::ssh::command::std_command,
         &|| SshRemote::connect(alias).map(|r| Box::new(r) as Box<dyn RemoteFs>),
         alias,
-        &HookSet::current(),
+        &guard_sets().each_ref(),
         DEADLINE,
     )
+}
+
+/// A pasta do agente deste build no `$HOME` remoto absoluto `home` (o
+/// `TYBA_WRAPPER_DIR` da sessão); `None` se `home` não for absoluto.
+pub fn remote_agent_dir(home: &str) -> Option<String> {
+    home.starts_with('/')
+        .then(|| format!("{}/{}", home.trim_end_matches('/'), HookSet::agent().path()))
 }
 
 /// O env completo do processo que o daemon remoto sobe, com o
@@ -742,7 +835,11 @@ mod tests {
             match std::fs::read_dir(self.install_dir()) {
                 Ok(rd) => rd
                     .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                    .filter(|n| !n.starts_with("hooks-") && !n.starts_with("tyba-ptyd-"))
+                    .filter(|n| {
+                        !n.starts_with("hooks-")
+                            && !n.starts_with("agent-")
+                            && !n.starts_with("tyba-ptyd-")
+                    })
                     .collect(),
                 Err(_) => Vec::new(),
             }
@@ -1013,6 +1110,163 @@ mod tests {
         ));
         assert_eq!(host.connects.load(Ordering::SeqCst), calls);
         assert_eq!(host.ssh_calls(), ssh + 1, "só a conferência");
+    }
+
+    /// Os dois conjuntos pelo caminho de produção (`install_all_with`).
+    fn install_guard(host: &Host) -> Result<HooksInstalled, InstallError> {
+        let script = host.script.clone();
+        let faults: Faults = host.faults.clone();
+        install_all_with(
+            &move || Command::new(&script),
+            &move || {
+                Ok(Box::new(LocalFs {
+                    faults: faults.clone(),
+                    dead: Default::default(),
+                }) as Box<dyn RemoteFs>)
+            },
+            "host-de-teste",
+            &guard_sets().each_ref(),
+            Duration::from_secs(10),
+        )
+    }
+
+    fn locate_guard(host: &Host) -> HooksLocated {
+        let script = host.script.clone();
+        locate_all_with(
+            &move || Command::new(&script),
+            "h",
+            &guard_sets().each_ref(),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+    }
+
+    /// Fase 2, bloco 5: os shims só passam ao `tyba-ptyd`, sem caminho do
+    /// app, e a pasta mora ao lado da de hooks, com nome próprio.
+    #[test]
+    fn shims_do_agente_so_passam_ao_tyba_ptyd() {
+        let agent = HookSet::agent();
+        let files: Vec<_> = agent
+            .files()
+            .iter()
+            .map(|(n, b)| (*n, b.as_str()))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("claude", "#!/bin/sh\nexec \"$TYBA_BIN\" _jail -- \"$@\"\n"),
+                ("codex", "#!/bin/sh\nexec \"$TYBA_BIN\" _codex -- \"$@\"\n"),
+            ]
+        );
+        let path = agent.path();
+        let id = path
+            .strip_prefix(".tyba/remote-server/agent-")
+            .expect("ao lado da de hooks");
+        assert_eq!(id.len(), ID_HEX);
+        assert_ne!(agent.id(), HookSet::current().id());
+        assert!(is_our_tmp(
+            &format!(".{}.{}.tmp", agent.dir_name(), "b".repeat(32)),
+            &agent.dir_name()
+        ));
+        // A temporária dos hooks não é a do agente (e vice-versa).
+        assert!(!is_our_tmp(
+            &format!(".{}.{}.tmp", HookSet::current().dir_name(), "b".repeat(32)),
+            &agent.dir_name()
+        ));
+    }
+
+    /// A pasta do agente instalada pelo mesmo pipeline: conteúdo, 0500,
+    /// e as duas conferidas juntas.
+    #[test]
+    fn instala_a_pasta_do_agente_com_os_hooks() {
+        let host = Host::new();
+        let _unseal = Unseal(host.home.path().to_path_buf());
+        assert_eq!(locate_guard(&host), HooksLocated::Missing);
+        assert_eq!(
+            install_guard(&host).unwrap(),
+            HooksInstalled::Installed {
+                path: HookSet::current().path()
+            }
+        );
+        let agent = HookSet::agent();
+        let dir = host.dir_of(&agent);
+        assert_eq!(mode(&dir), SEALED);
+        for (name, body) in agent.files() {
+            let p = dir.join(name);
+            assert_eq!(&std::fs::read_to_string(&p).unwrap(), body);
+            assert_eq!(mode(&p), SEALED, "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(matches!(host.locate_hooks(), HooksLocated::Ready { .. }));
+        assert!(matches!(locate_guard(&host), HooksLocated::Ready { .. }));
+        assert!(
+            host.hook_leftovers().is_empty(),
+            "{:?}",
+            host.hook_leftovers()
+        );
+        // De novo: nada a fazer.
+        assert!(matches!(
+            install_guard(&host).unwrap(),
+            HooksInstalled::AlreadyReady { .. }
+        ));
+
+        // Sem a do agente (hooks no lugar), a conferência não dá `Ready`, e
+        // instalar põe só ela.
+        chmod(&dir, 0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(locate_guard(&host), HooksLocated::Missing);
+        assert!(matches!(
+            install_guard(&host).unwrap(),
+            HooksInstalled::Installed { .. }
+        ));
+        assert!(matches!(locate_guard(&host), HooksLocated::Ready { .. }));
+    }
+
+    /// O sha256 que não bate lá: falha fechado (nada no lugar, temporária
+    /// apagada); a próxima instalação põe a pasta. Uma pasta no lugar que
+    /// não confere nunca é trocada: `Mismatch`, e o link a recusa.
+    #[test]
+    fn pasta_do_agente_com_sha_errado_falha_fechado_e_reinstala() {
+        let mut host = Host::new();
+        let _unseal = Unseal(host.home.path().to_path_buf());
+        let agent = HookSet::agent();
+        host.install_hooks().unwrap();
+        host.faults.corrupt = true;
+        let got = host.install_of(&agent);
+        assert!(
+            matches!(got, Err(InstallError::HooksRemoteMismatch)),
+            "{got:?}"
+        );
+        assert!(!host.dir_of(&agent).exists());
+        assert!(
+            host.hook_leftovers().is_empty(),
+            "{:?}",
+            host.hook_leftovers()
+        );
+        assert_eq!(locate_guard(&host), HooksLocated::Missing);
+
+        host.faults.corrupt = false;
+        assert!(matches!(
+            install_guard(&host).unwrap(),
+            HooksInstalled::Installed { .. }
+        ));
+        assert!(matches!(locate_guard(&host), HooksLocated::Ready { .. }));
+
+        // Mexida no lugar: `Mismatch`, e instalar não toca.
+        let dir = host.dir_of(&agent);
+        let shim = dir.join("claude");
+        chmod(&dir, 0o700);
+        chmod(&shim, 0o700);
+        std::fs::write(&shim, "#!/bin/sh\nexec claude \"$@\"\n").unwrap();
+        chmod(&shim, SEALED);
+        chmod(&dir, SEALED);
+        let before = snapshot(&dir);
+        assert!(matches!(locate_guard(&host), HooksLocated::Mismatch { .. }));
+        assert!(matches!(
+            install_guard(&host).unwrap(),
+            HooksInstalled::Refused(HooksLocated::Mismatch { .. })
+        ));
+        assert_eq!(snapshot(&dir), before);
     }
 
     /// Gate do #516 (1): a pasta no lugar pode estar em uso por uma sessão

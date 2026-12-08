@@ -166,9 +166,9 @@ pub(crate) enum InstallFail {
 pub(crate) trait Host {
     fn locate(&self) -> Result<Located, LocateError>;
     fn install(&self, target: Target) -> Result<Installed, InstallFail>;
-    /// A pasta de hooks do guarda-corpo (`pre-push`), só leitura.
+    /// As pastas de hooks do guarda-corpo (`pre-push`) e do agente, só leitura.
     fn locate_hooks(&self) -> Result<HooksLocated, LocateError>;
-    /// Põe a pasta de hooks desta versão, conferida como o binário.
+    /// Põe as pastas de hooks e do agente desta versão, conferidas como o binário.
     fn install_hooks(&self) -> Result<HooksInstalled, InstallFail>;
     fn hello_list(&self) -> Result<HelloList, HelloListError>;
     fn kill_all(&self, confirmed: &[Uuid]) -> Result<Reached<Killed>, HelloListError>;
@@ -307,7 +307,7 @@ fn from_hooks(located: &HooksLocated) -> Daemon {
         HooksLocated::Ready { .. } | HooksLocated::Missing => Daemon::Missing,
         // Pode estar em uso por uma sessão viva: nada a troca (gate do #516).
         HooksLocated::Mismatch { .. } => Daemon::Failed {
-            detail: "a pasta de hooks do TYBA no host foi mexida e não confere: nada foi tocado. Remova do servidor e instale de novo".into(),
+            detail: "a pasta de hooks ou do agente do TYBA no host foi mexida e não confere: nada foi tocado. Remova do servidor e instale de novo".into(),
             remove: None,
         },
         HooksLocated::NoHashTool => Daemon::NoHashTool,
@@ -320,7 +320,7 @@ fn from_hooks(located: &HooksLocated) -> Daemon {
         },
         HooksLocated::Unsafe { element, reason } => Daemon::Failed {
             detail: format!(
-                "a pasta de hooks do TYBA no host não se confere ({element:?}, {reason:?}): nada foi tocado"
+                "a pasta de hooks ou do agente do TYBA no host não se confere ({element:?}, {reason:?}): nada foi tocado"
             ),
             remove: None,
         },
@@ -480,9 +480,10 @@ pub fn install(
 }
 
 /// Apaga o que há em `~/.tyba/remote-server` (binários, a pasta de hooks
-/// deste build `$1`, temporários), menos as pastas `hooks-*` de outros ids:
-/// o daemon de outra versão pode seguir vivo com sessões que usam a dele
-/// (decisão do dono, re-gate do #516); a sobra é inofensiva, e a pasta que
+/// deste build `$1` e a do agente `$2`, temporários), menos as pastas
+/// `hooks-*` e `agent-*` de outros ids: o daemon de outra versão pode seguir
+/// vivo com sessões que usam as dele (decisão do dono, re-gate do #516); a
+/// sobra é inofensiva, e a pasta que
 /// fica não vazia por causa dela não é erro. Sem seguir symlink: `~/.tyba`
 /// ou a pasta como link recusa (o `locate` já recusou cadeia de outro dono),
 /// com o motivo no stderr; uma entrada link é apagada como link. A escrita
@@ -498,25 +499,31 @@ for e in \"$d\"/* \"$d\"/.*; do \
 n=${e##*/}; \
 case $n in .|..) continue;; esac; \
 if [ ! -e \"$e\" ] && [ ! -L \"$e\" ]; then continue; fi; \
-case $n in hooks-*) if [ \"$n\" != \"$1\" ]; then continue; fi;; esac; \
+case $n in hooks-*) if [ \"$n\" != \"$1\" ]; then continue; fi;; agent-*) if [ \"$n\" != \"$2\" ]; then continue; fi;; esac; \
 if [ ! -L \"$e\" ] && [ -d \"$e\" ]; then find \"$e\" -type d -exec chmod u+w {} + ; fi; \
 rm -rf -- \"$e\" || r=1; \
 done; \
 rmdir -- \"$d\" 2>/dev/null; \
 exit $r";
 
-/// `$1` é o nome da pasta de hooks deste build, a única `hooks-*` apagada.
+/// `$1` e `$2` são os nomes das pastas de hooks e do agente deste build, as
+/// únicas `hooks-*`/`agent-*` apagadas.
 fn remove_command() -> String {
     use crate::files::remote::sftpwire::sh_quote;
     format!(
-        "sh -c {} tyba-remove {}",
+        "sh -c {} tyba-remove {} {}",
         sh_quote(REMOVE_SCRIPT),
-        sh_quote(&own_hooks_dir())
+        sh_quote(&own_hooks_dir()),
+        sh_quote(&own_agent_dir())
     )
 }
 
 fn own_hooks_dir() -> String {
-    format!("hooks-{}", hooks::HookSet::current().id())
+    hooks::HookSet::current().dir_name()
+}
+
+fn own_agent_dir() -> String {
+    hooks::HookSet::agent().dir_name()
 }
 
 /// Esquece o consentimento e marca o host sem daemon (escolha 8).
@@ -823,6 +830,7 @@ mod tests {
             .arg(REMOVE_SCRIPT)
             .arg("tyba-remove")
             .arg(own_hooks_dir())
+            .arg(own_agent_dir())
             .env("HOME", home)
             .status()
             .unwrap()
@@ -833,8 +841,13 @@ mod tests {
         assert!(!REMOVE_SCRIPT.contains(['\'', '\\', '\n']));
         assert_eq!(
             remove_command(),
-            format!("sh -c '{REMOVE_SCRIPT}' tyba-remove '{}'", own_hooks_dir())
+            format!(
+                "sh -c '{REMOVE_SCRIPT}' tyba-remove '{}' '{}'",
+                own_hooks_dir(),
+                own_agent_dir()
+            )
         );
+        assert!(own_hooks_dir().starts_with("hooks-") && own_agent_dir().starts_with("agent-"));
         // A pasta que o script apaga é a da instalação.
         assert!(REMOVE_SCRIPT.contains("$HOME/.tyba\"; d=\"$t/remote-server\""));
         assert_eq!(locate::REMOTE_INSTALL_DIR, ".tyba/remote-server");
@@ -900,7 +913,10 @@ mod tests {
             p
         };
         let other = sealed("hooks-0123456789abcdef");
+        // A pasta do agente de outro id (fase 2, bloco 5) fica do mesmo jeito.
+        let other_agent = sealed("agent-0123456789abcdef");
         let ours = sealed(&own_hooks_dir());
+        let ours_agent = sealed(&own_agent_dir());
         let tmp = sealed(&format!(".{}.{}.tmp", own_hooks_dir(), "a".repeat(32)));
         std::fs::write(dir.join("tyba-ptyd-9.9.9"), b"x").unwrap();
         std::fs::write(dir.join("tyba-ptyd-1.0.0"), b"x").unwrap();
@@ -911,6 +927,7 @@ mod tests {
             .arg(REMOVE_SCRIPT)
             .arg("tyba-remove")
             .arg(own_hooks_dir())
+            .arg(own_agent_dir())
             .env("HOME", home.path())
             .output()
             .unwrap();
@@ -919,12 +936,20 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(!ours.exists() && !tmp.exists());
-        let left: Vec<_> = std::fs::read_dir(&dir)
+        assert!(!ours.exists() && !ours_agent.exists() && !tmp.exists());
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(left, vec!["hooks-0123456789abcdef".to_string()]);
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                "agent-0123456789abcdef".to_string(),
+                "hooks-0123456789abcdef".to_string()
+            ]
+        );
+        std::fs::set_permissions(&other_agent, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&other), 0o500);
         assert_eq!(mode(&other.join("pre-push")), 0o500);

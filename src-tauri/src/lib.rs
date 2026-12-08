@@ -2597,8 +2597,12 @@ async fn remote_session_create(
             .hooks_home()
             .ok_or_else(|| refused("o servidor não informou o $HOME do login"))?;
         let id = uuid::Uuid::new_v4();
+        let daemon = crate::remote::spawn::RemoteDaemon {
+            bin: link.bin(),
+            socket: link.ensured().0,
+        };
         let spawn = crate::remote::spawn::remote_spawn(
-            account, hooks_home, id,
+            account, hooks_home, daemon, id,
             // Sem o modo prompt até o front tratar a aba `remote` como
             // integrada (bloco 9): com ele, o rc troca o prompt pela linha do
             // TYBA, que nessa aba não aparece — e não sobra onde digitar.
