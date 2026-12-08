@@ -9,8 +9,9 @@
 //!   para o socket do daemon (plano B do servidor sem StreamLocal); o
 //!   `--socket` é obrigatório.
 //! - `tyba-ptyd _hook --observe` — o hook do claude no servidor: lê o
-//!   payload no stdin e imprime o `deny` do guarda-corpo, ou nada; sai
-//!   sempre com 0 ([`tyba_ptyd::hook`]).
+//!   payload no stdin e imprime o `deny` do guarda-corpo, ou nada; depois
+//!   manda o estado do agente ao daemon de `TYBA_PTYD_SOCKET`, se houver;
+//!   sai sempre com 0 ([`tyba_ptyd::hook`]).
 //!
 //! Sem `--socket`, o endereço é o do remoto ([`tyba_ptyd::paths::remote_daemon_sockets`]).
 //! Com `--socket`, o caminho é absoluto e a pasta já é privada.
@@ -42,7 +43,12 @@ fn dispatch(args: &[std::ffi::OsString]) -> i32 {
 
     let words: Vec<Option<&str>> = args.iter().map(|a| a.to_str()).collect();
     if let [Some("_hook"), Some("--observe")] = words.as_slice() {
-        return tyba_ptyd::hook::run_observe(std::io::stdin().lock(), std::io::stdout().lock());
+        let socket = std::env::var_os(tyba_ptyd::hook::SOCKET_ENV).map(PathBuf::from);
+        return tyba_ptyd::hook::run_observe(
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            socket.as_deref(),
+        );
     }
     let (mode, rest) = match words.as_slice() {
         [Some("_daemon"), ..] => ("daemon", &args[1..]),

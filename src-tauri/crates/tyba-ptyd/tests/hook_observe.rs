@@ -11,6 +11,7 @@ use tyba_ptyd::guard_rail::{HOOK_BYPASS_MESSAGE, PR_APPROVE_MESSAGE, PR_MERGE_ME
 fn run_hook(stdin: Vec<u8>) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_tyba-ptyd"))
         .args(["_hook", "--observe"])
+        .env_remove(tyba_ptyd::hook::SOCKET_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
