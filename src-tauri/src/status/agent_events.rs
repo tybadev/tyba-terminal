@@ -193,40 +193,14 @@ pub fn status_for(signal: &AgentSignal) -> Option<SessionStatus> {
 mod tests {
     use super::*;
 
-    /// Todo nome de evento de hook que o app conhece. Lista fixa porque não
-    /// há enum desses nomes no app: **tem de crescer junto** com o
-    /// [`signal_for`], o roteamento de `agent::session` e os eventos que o app
-    /// registra (`hooks_settings_json`, `claude_plugin`, `codex_hooks`,
-    /// `opencode_hooks`). Os de `hooks_settings_json` entram também direto da
-    /// função, então registrar um evento novo no claude já cai aqui.
-    const KNOWN_HOOK_EVENTS: &[&str] = &[
-        // Claude Code (code.claude.com/docs/en/hooks).
-        "PreToolUse",
-        "PostToolUse",
-        "PostToolUseFailure",
-        "PermissionRequest",
-        "Notification",
-        "UserPromptSubmit",
-        "Stop",
-        "StopFailure",
-        "SubagentStart",
-        "SubagentStop",
-        "PreCompact",
-        "PostCompact",
-        "SessionStart",
-        "SessionEnd",
-        "Setup",
-        "TeammateIdle",
-        "TaskCompleted",
-        "ConfigChange",
-        "WorktreeCreate",
-        "WorktreeRemove",
-        "InstructionsLoaded",
-        "Elicitation",
-        "ElicitationResult",
-        // Codex / opencode.
-        "Interrupt",
-        // Do próprio TYBA, que nunca são estado do agente.
+    /// Os eventos de agente vêm da lista única do crate
+    /// ([`tyba_ptyd::hook::KNOWN_HOOK_EVENTS`], que tem de crescer junto com
+    /// o [`signal_for`], o roteamento de `agent::session` e os eventos que o
+    /// app registra: `hooks_settings_json`, `claude_plugin`, `codex_hooks`,
+    /// `opencode_hooks`). Os de `hooks_settings_json` entram também direto
+    /// da função, então registrar um evento novo no claude já cai aqui.
+    /// Aqui, só os do próprio TYBA, que nunca são estado do agente.
+    const TYBA_HOOK_EVENTS: &[&str] = &[
         "TybaOpenUrl",
         crate::orbit::mcp::TOOL_EVENT,
         crate::agent::usage::STATUSLINE_HOOK_EVENT,
@@ -256,8 +230,9 @@ mod tests {
             .keys()
             .cloned()
             .collect();
-        for name in KNOWN_HOOK_EVENTS
+        for name in tyba_ptyd::hook::KNOWN_HOOK_EVENTS
             .iter()
+            .chain(TYBA_HOOK_EVENTS)
             .copied()
             .chain(registered.iter().map(String::as_str))
         {

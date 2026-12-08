@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 // A classificação pura (`route`, `ClaudeRoute`, `FORBIDDEN_FLAGS`) mora no
 // crate `tyba-ptyd`, para o servidor remoto usar a mesma; daqui, os caminhos
 // de sempre.
-pub use tyba_ptyd::claude_cli::{route, ClaudeRoute};
+pub use tyba_ptyd::claude_cli::{route, ClaudeRoute, HOOK_DISABLING_ENV};
 
 /// Os args de um `claude` aberto de DENTRO do claude hospedado (o Bash dele,
 /// um script, `claude -p`): sessão de agente ganha o `--settings` só com o

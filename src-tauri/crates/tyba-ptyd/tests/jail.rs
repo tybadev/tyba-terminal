@@ -192,6 +192,33 @@ fn codex_passes_through_past_agent_dirs() {
     assert_eq!(lines[1..], arg_lines(USER_ARGS)[..]);
 }
 
+/// Um `export CLAUDE_CODE_SIMPLE=1` (ou `CLAUDE_CODE_SAFE_MODE=1`) no rc
+/// do servidor poria o claude em modo bare, sem os hooks do `--settings`:
+/// o claude hospedado não as recebe.
+#[test]
+fn the_hosted_claude_never_gets_the_hook_disabling_env() {
+    let w = world(true);
+    let printenv = "#!/bin/sh\n\
+echo \"SIMPLE=${CLAUDE_CODE_SIMPLE-ausente}\"\n\
+echo \"SAFE=${CLAUDE_CODE_SAFE_MODE-ausente}\"\n\
+echo \"OUTRA=${TYBA_TESTE_OUTRA-ausente}\"\n";
+    exe(&w._dir.path().join("bin/claude"), printenv);
+    let out = Command::new(env!("CARGO_BIN_EXE_tyba-ptyd"))
+        .args(["_jail", "--", "-p", "x"])
+        .env("PATH", &w.path)
+        .env_remove(HOSTED_ENV)
+        .env("CLAUDE_CODE_SIMPLE", "1")
+        .env("CLAUDE_CODE_SAFE_MODE", "1")
+        .env("TYBA_TESTE_OUTRA", "fica")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "SIMPLE=ausente\nSAFE=ausente\nOUTRA=fica\n"
+    );
+}
+
 /// Decisão 11: sem o binário de verdade (só as pastas de agente), erro
 /// claro e 127; o shim nunca roda.
 #[test]

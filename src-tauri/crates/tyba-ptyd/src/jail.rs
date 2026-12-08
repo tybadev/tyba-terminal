@@ -189,6 +189,7 @@ pub fn plan(args: &[OsString], bin: Option<&Path>, nested: bool) -> JailPlan {
 }
 
 /// Os args depois do modo, sem o `--` da frente.
+#[cfg(any(unix, test))]
 fn user_args(args: &[OsString]) -> &[OsString] {
     match args.first() {
         Some(first) if first == "--" => &args[1..],
@@ -219,6 +220,11 @@ fn exec_real(name: &str, mode: &str, args: &[OsString], hosted: bool) -> i32 {
     let mut cmd = std::process::Command::new(real);
     cmd.args(args);
     if hosted {
+        // Um `export CLAUDE_CODE_SIMPLE=1` no rc do servidor poria o claude
+        // em modo bare, sem os hooks do `--settings`: saem, como no app.
+        for key in crate::claude_cli::HOOK_DISABLING_ENV {
+            cmd.env_remove(key);
+        }
         cmd.env(HOSTED_ENV, "1");
     }
     let err = cmd.exec();
@@ -270,30 +276,14 @@ mod tests {
             .collect()
     }
 
-    /// A lista do `--settings` é exatamente a dos eventos que o hook manda
-    /// ao daemon ([`crate::hook::changes_state`]), menos o `Interrupt`, que o
-    /// claude não conhece. Um evento novo no `changes_state` sem hook aqui
+    /// A lista do `--settings` é exatamente a dos eventos de
+    /// [`crate::hook::KNOWN_HOOK_EVENTS`] que o hook manda ao daemon
+    /// ([`crate::hook::changes_state`]), menos o `Interrupt`, que o claude não
+    /// conhece. Um evento novo na lista única que mude estado sem hook aqui
     /// (ou o contrário) quebra este teste.
     #[test]
     fn the_settings_events_are_the_ones_that_change_state() {
-        // Todo evento de hook que o claude ou o app conhecem.
-        let known = [
-            "PreToolUse",
-            "PermissionRequest",
-            "PostToolUse",
-            "PostToolUseFailure",
-            "UserPromptSubmit",
-            "SessionStart",
-            "Stop",
-            "StopFailure",
-            "SessionEnd",
-            "Notification",
-            "SubagentStart",
-            "SubagentStop",
-            "PreCompact",
-            "PostCompact",
-            "Interrupt",
-        ];
+        let known = crate::hook::KNOWN_HOOK_EVENTS;
         let settings = observer_settings(Path::new(BIN));
         let mut registered = events(&settings);
         registered.sort();

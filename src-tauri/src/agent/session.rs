@@ -2021,17 +2021,11 @@ fn runs_free(runner: &AgentRunnerKind) -> bool {
     )
 }
 
-/// O que sai do env do agente livre: o que desligaria os hooks do
-/// `--settings` (e com eles o guarda-corpo) e o marcador de versões antigas.
-/// `PWD`/`OLDPWD` também: a pasta é a do agente (o cwd do spawn), não a de
-/// onde o TYBA ou o login shell rodaram.
-const FREE_ENV_REMOVE: &[&str] = &[
-    "CLAUDE_CODE_SIMPLE",
-    "CLAUDE_CODE_SAFE_MODE",
-    "TYBA_SHIM",
-    "PWD",
-    "OLDPWD",
-];
+/// O que sai do env do agente livre, além do que desligaria os hooks do
+/// `--settings` (e com eles o guarda-corpo, [`claude_cli::HOOK_DISABLING_ENV`](crate::agent::claude_cli::HOOK_DISABLING_ENV)):
+/// o marcador de versões antigas e `PWD`/`OLDPWD` — a pasta é a do agente
+/// (o cwd do spawn), não a de onde o TYBA ou o login shell rodaram.
+const FREE_ENV_REMOVE: &[&str] = &["TYBA_SHIM", "PWD", "OLDPWD"];
 
 /// Links clicáveis no terminal (OSC 8) para todo agente (decisão do dono,
 /// 2026-10-19): o claude e o codex só os emitem com isto.
@@ -2075,7 +2069,10 @@ pub(crate) fn free_agent_env(
     env.insert("TERM".into(), "xterm-256color".into());
     env.insert("COLORTERM".into(), "truecolor".into());
     env.insert(FORCE_HYPERLINK.0.into(), FORCE_HYPERLINK.1.into());
-    for key in FREE_ENV_REMOVE {
+    for key in crate::agent::claude_cli::HOOK_DISABLING_ENV
+        .iter()
+        .chain(FREE_ENV_REMOVE)
+    {
         env.remove(*key);
     }
     // Push para main/master: o `pre-push` do TYBA, por `core.hooksPath` no env
@@ -2116,16 +2113,12 @@ fn git_hooks_for_session(app: &AppHandle, id: SessionId) -> Option<PathBuf> {
 const LAUNCH_PLAN_FILE: &str = "launch.json";
 
 /// O que o TYBA tira do env do shell do pane antes de subir o claude
-/// digitado — só o que desligaria os hooks dele (`CLAUDE_CODE_SIMPLE` é o
-/// modo `--bare` e `CLAUDE_CODE_SAFE_MODE` é o `--safe-mode`: os dois pulam
-/// os hooks do `--settings`, e com eles o guarda-corpo; por isso as flags já
-/// são recusadas) — e o `TYBA_SHIM` que versões antigas punham no env.
+/// digitado, além do que desligaria os hooks dele
+/// ([`claude_cli::HOOK_DISABLING_ENV`](crate::agent::claude_cli::HOOK_DISABLING_ENV),
+/// a mesma lista do `tyba-ptyd _jail`): o `TYBA_SHIM` que versões antigas
+/// punham no env.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-const HOSTED_ENV_REMOVE: &[&str] = &[
-    "CLAUDE_CODE_SIMPLE",
-    "CLAUDE_CODE_SAFE_MODE",
-    crate::hook_ipc::channel::SHIM_ENV,
-];
+const HOSTED_ENV_REMOVE: &[&str] = &[crate::hook_ipc::channel::SHIM_ENV];
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct HostedCommand {
@@ -2310,7 +2303,11 @@ fn hosted_plan_from(
             .iter_extra_env_as_str()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
-        env_remove: HOSTED_ENV_REMOVE.iter().map(|k| k.to_string()).collect(),
+        env_remove: crate::agent::claude_cli::HOOK_DISABLING_ENV
+            .iter()
+            .chain(HOSTED_ENV_REMOVE)
+            .map(|k| k.to_string())
+            .collect(),
         cwd: cwd.to_string_lossy().into_owned(),
     }
 }
@@ -4521,7 +4518,10 @@ mod free_session_tests {
         assert_eq!(env["AWS_PROFILE"], "dev");
         assert_eq!(env["HOME"], "/Users/x");
         assert_eq!(env["TERM"], "xterm-256color");
-        for gone in FREE_ENV_REMOVE {
+        for gone in crate::agent::claude_cli::HOOK_DISABLING_ENV
+            .iter()
+            .chain(FREE_ENV_REMOVE)
+        {
             assert!(!env.contains_key(*gone), "{gone}");
         }
         // Sem override de git (gpgsign etc.); o único `GIT_CONFIG_*` é o
