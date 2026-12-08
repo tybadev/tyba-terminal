@@ -1967,7 +1967,6 @@ export type SplitKind = "h" | "v";
 
 export type PaneNode =
   | { type: "leaf"; id: PaneId; session_id: SessionId }
-  | { type: "agentviewer"; id: PaneId; session_id: SessionId }
   | {
       type: "split";
       id: PaneId;
@@ -2582,9 +2581,6 @@ export const toggleAgentQueue = () => invoke<void>("toggle_agent_queue");
 export const openAgentsPanel = (id: SessionId) =>
   invoke<void>("open_agents_panel", { id });
 
-export const openSubagentViewer = (sessionId: SessionId) =>
-  invoke<void>("open_subagent_viewer", { sessionId });
-
 /** Aba da gaveta Fila/Agentes escolhida pelo dono (quadro 4C). */
 export type DrawerTab = "queue" | "agents" | "turn";
 
@@ -2669,14 +2665,12 @@ export const onRepoChanged = (
   listen<RepoSnapshot>("repo://changed", (e) => handler(e.payload));
 
 export function paneSession(node: PaneNode, pane: PaneId): SessionId | null {
-  if (node.type === "leaf" || node.type === "agentviewer")
-    return node.id === pane ? node.session_id : null;
+  if (node.type === "leaf") return node.id === pane ? node.session_id : null;
   return paneSession(node.first, pane) ?? paneSession(node.second, pane);
 }
 
 export function leafSessions(node: PaneNode): SessionId[] {
   if (node.type === "leaf") return [node.session_id];
-  if (node.type === "agentviewer") return [];
   return [...leafSessions(node.first), ...leafSessions(node.second)];
 }
 

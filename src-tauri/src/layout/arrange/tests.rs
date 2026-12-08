@@ -376,14 +376,6 @@ fn zoom_drops_when_a_swap_brings_a_pane_from_another_tab() {
 }
 
 #[test]
-fn zoom_drops_when_an_agent_viewer_joins_the_tab() {
-    let (mgr, [(a, _), (_, sb), _]) = three(mem());
-    mgr.toggle_zoom(a).unwrap();
-    assert!(mgr.ensure_agent_viewer(sb));
-    assert_eq!(tab(&mgr.state()).zoomed, None);
-}
-
-#[test]
 fn zoom_survives_a_change_that_keeps_the_same_panes() {
     let (mgr, [(a, _), ..]) = three(mem());
     mgr.toggle_zoom(a).unwrap();

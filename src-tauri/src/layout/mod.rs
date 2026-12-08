@@ -86,10 +86,6 @@ pub enum PaneNode {
         id: PaneId,
         session_id: SessionId,
     },
-    AgentViewer {
-        id: PaneId,
-        session_id: SessionId,
-    },
     Split {
         id: PaneId,
         split: SplitKind,
@@ -102,22 +98,20 @@ pub enum PaneNode {
 impl PaneNode {
     fn id(&self) -> PaneId {
         match self {
-            PaneNode::Leaf { id, .. }
-            | PaneNode::AgentViewer { id, .. }
-            | PaneNode::Split { id, .. } => *id,
+            PaneNode::Leaf { id, .. } | PaneNode::Split { id, .. } => *id,
         }
     }
 
     fn first_leaf(&self) -> PaneId {
         match self {
-            PaneNode::Leaf { id, .. } | PaneNode::AgentViewer { id, .. } => *id,
+            PaneNode::Leaf { id, .. } => *id,
             PaneNode::Split { first, .. } => first.first_leaf(),
         }
     }
 
     fn contains(&self, pane: PaneId) -> bool {
         match self {
-            PaneNode::Leaf { id, .. } | PaneNode::AgentViewer { id, .. } => *id == pane,
+            PaneNode::Leaf { id, .. } => *id == pane,
             PaneNode::Split {
                 id, first, second, ..
             } => *id == pane || first.contains(pane) || second.contains(pane),
@@ -127,7 +121,7 @@ impl PaneNode {
     fn find_leaf_by_session(&self, session: SessionId) -> Option<PaneId> {
         match self {
             PaneNode::Leaf { id, session_id } if *session_id == session => Some(*id),
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => None,
+            PaneNode::Leaf { .. } => None,
             PaneNode::Split { first, second, .. } => first
                 .find_leaf_by_session(session)
                 .or_else(|| second.find_leaf_by_session(session)),
@@ -136,57 +130,18 @@ impl PaneNode {
 
     fn find_pane_of_session(&self, session: SessionId) -> Option<PaneId> {
         match self {
-            PaneNode::Leaf { id, session_id } | PaneNode::AgentViewer { id, session_id }
-                if *session_id == session =>
-            {
-                Some(*id)
-            }
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => None,
+            PaneNode::Leaf { id, session_id } if *session_id == session => Some(*id),
+            PaneNode::Leaf { .. } => None,
             PaneNode::Split { first, second, .. } => first
                 .find_pane_of_session(session)
                 .or_else(|| second.find_pane_of_session(session)),
         }
     }
 
-    fn collect_agent_viewer_panes(&self, session: SessionId, out: &mut Vec<PaneId>) {
-        match self {
-            PaneNode::AgentViewer { id, session_id } if *session_id == session => out.push(*id),
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => {}
-            PaneNode::Split { first, second, .. } => {
-                first.collect_agent_viewer_panes(session, out);
-                second.collect_agent_viewer_panes(session, out);
-            }
-        }
-    }
-
-    fn contains_agent_viewer(&self, session: SessionId) -> bool {
-        match self {
-            PaneNode::AgentViewer { session_id, .. } => *session_id == session,
-            PaneNode::Leaf { .. } => false,
-            PaneNode::Split { first, second, .. } => {
-                first.contains_agent_viewer(session) || second.contains_agent_viewer(session)
-            }
-        }
-    }
-
-    fn agent_viewer_session(&self, pane: PaneId) -> Option<SessionId> {
-        match self {
-            PaneNode::AgentViewer { id, session_id } if *id == pane => Some(*session_id),
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => None,
-            PaneNode::Split { first, second, .. } => first
-                .agent_viewer_session(pane)
-                .or_else(|| second.agent_viewer_session(pane)),
-        }
-    }
-
     fn leaf_session(&self, pane: PaneId) -> Option<SessionId> {
         match self {
-            PaneNode::Leaf { id, session_id } | PaneNode::AgentViewer { id, session_id }
-                if *id == pane =>
-            {
-                Some(*session_id)
-            }
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => None,
+            PaneNode::Leaf { id, session_id } if *id == pane => Some(*session_id),
+            PaneNode::Leaf { .. } => None,
             PaneNode::Split { first, second, .. } => first
                 .leaf_session(pane)
                 .or_else(|| second.leaf_session(pane)),
@@ -222,7 +177,7 @@ impl PaneNode {
                 };
                 Some(new_id)
             }
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => None,
+            PaneNode::Leaf { .. } => None,
             PaneNode::Split { first, second, .. } => first
                 .split_leaf(target, kind, session)
                 .or_else(|| second.split_leaf(target, kind, session)),
@@ -231,8 +186,8 @@ impl PaneNode {
 
     fn remove_leaf(self, target: PaneId) -> Option<PaneNode> {
         match self {
-            PaneNode::Leaf { id, .. } | PaneNode::AgentViewer { id, .. } if id == target => None,
-            leaf @ (PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. }) => Some(leaf),
+            PaneNode::Leaf { id, .. } if id == target => None,
+            leaf @ PaneNode::Leaf { .. } => Some(leaf),
             PaneNode::Split {
                 id,
                 split,
@@ -275,7 +230,7 @@ impl PaneNode {
     /// por onde reequilibrar depois de fechar `target`.
     fn close_hint(&self, target: PaneId) -> Option<(SplitKind, PaneId)> {
         match self {
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => None,
+            PaneNode::Leaf { .. } => None,
             PaneNode::Split {
                 split,
                 first,
@@ -300,7 +255,7 @@ impl PaneNode {
     /// (dono, 2026-11-22). Os outros ramos ficam como o usuário deixou.
     fn equalize_toward(&mut self, target: PaneId, kind: SplitKind) -> bool {
         match self {
-            PaneNode::Leaf { id, .. } | PaneNode::AgentViewer { id, .. } => *id == target,
+            PaneNode::Leaf { id, .. } => *id == target,
             PaneNode::Split {
                 split,
                 ratio,
@@ -322,7 +277,7 @@ impl PaneNode {
 
     fn set_ratio(&mut self, target: PaneId, value: f64) -> bool {
         match self {
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => false,
+            PaneNode::Leaf { .. } => false,
             PaneNode::Split {
                 id,
                 ratio,
@@ -344,7 +299,7 @@ impl PaneNode {
     /// diretamente (o `tyba resize`). `false` quando ele não tem vizinho.
     fn set_share(&mut self, target: PaneId, share: f64) -> bool {
         match self {
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => false,
+            PaneNode::Leaf { .. } => false,
             PaneNode::Split {
                 ratio,
                 first,
@@ -372,7 +327,7 @@ impl PaneNode {
                 *session_id = new;
                 Some(*id)
             }
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => None,
+            PaneNode::Leaf { .. } => None,
             PaneNode::Split { first, second, .. } => first
                 .swap_leaf_session(old, new)
                 .or_else(|| second.swap_leaf_session(old, new)),
@@ -382,7 +337,6 @@ impl PaneNode {
     pub(crate) fn leaf_sessions(&self, out: &mut Vec<SessionId>) {
         match self {
             PaneNode::Leaf { session_id, .. } => out.push(*session_id),
-            PaneNode::AgentViewer { .. } => {}
             PaneNode::Split { first, second, .. } => {
                 first.leaf_sessions(out);
                 second.leaf_sessions(out);
@@ -392,12 +346,8 @@ impl PaneNode {
 
     fn retain_sessions(self, valid: &HashSet<SessionId>) -> Option<PaneNode> {
         match self {
-            PaneNode::Leaf { session_id, .. } | PaneNode::AgentViewer { session_id, .. }
-                if !valid.contains(&session_id) =>
-            {
-                None
-            }
-            leaf @ (PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. }) => Some(leaf),
+            PaneNode::Leaf { session_id, .. } if !valid.contains(&session_id) => None,
+            leaf @ PaneNode::Leaf { .. } => Some(leaf),
             PaneNode::Split {
                 id,
                 split,
@@ -487,8 +437,10 @@ pub const DOCKER_WORKSPACE_NAME: &str = "Docker";
 pub const FALLBACK_WORKSPACE_NAME: &str = "tyba";
 
 const DEFAULT_SIDE_RATIO: f64 = 0.5;
-const AGENT_VIEWER_RATIO: f64 = 0.62;
-const AGENT_VIEWER_ROW: &str = "agent";
+/// Linha do antigo pane de viewer de subagente (A5.3), trocado pela gaveta
+/// Fila/Agentes e pelo detalhe na lateral. Layout salvo antes ainda pode
+/// trazê-la: ao carregar ela some e o split dela vira o irmão.
+const RETIRED_AGENT_VIEWER_ROW: &str = "agent";
 
 pub fn diff_view(session: SessionId) -> String {
     format!("{VIEW_DIFF_PREFIX}{session}")
@@ -1795,90 +1747,6 @@ impl LayoutManager {
         Ok(ws_id)
     }
 
-    pub fn agent_viewer_session(&self, pane: PaneId) -> Option<SessionId> {
-        let inner = self.inner.read();
-        inner
-            .workspaces
-            .iter()
-            .flat_map(|w| w.tabs.iter())
-            .find_map(|t| t.root.as_ref().and_then(|r| r.agent_viewer_session(pane)))
-    }
-
-    /// Panes de viewer de subagente da sessão, em qualquer workspace/tab —
-    /// viewer e painel Agentes são UMA feature: quem fecha a rodada fecha os
-    /// dois.
-    pub fn agent_viewer_panes(&self, session: SessionId) -> Vec<PaneId> {
-        let inner = self.inner.read();
-        let mut out = Vec::new();
-        for ws in &inner.workspaces {
-            for tab in &ws.tabs {
-                if let Some(root) = &tab.root {
-                    root.collect_agent_viewer_panes(session, &mut out);
-                }
-            }
-        }
-        out
-    }
-
-    pub fn ensure_agent_viewer(&self, session: SessionId) -> bool {
-        let mut inner = self.inner.write();
-        if has_agent_viewer(&inner.workspaces, session) {
-            return false;
-        }
-        let Some(active_ws) = inner.active else {
-            return false;
-        };
-        let Some((wi, ti, leaf)) =
-            find_session_leaf_in_active_tab_of(&inner.workspaces, active_ws, session)
-        else {
-            return false;
-        };
-        let Some(root) = inner.workspaces[wi].tabs[ti].root.as_mut() else {
-            return false;
-        };
-        if split_leaf_with_viewer(root, leaf, session, AGENT_VIEWER_RATIO).is_none() {
-            return false;
-        }
-        drop(inner);
-        let _ = self.persist();
-        true
-    }
-
-    pub fn open_agent_viewer(&self, session: SessionId) -> Result<bool, LayoutError> {
-        let mut inner = self.inner.write();
-        let active_ws = inner.active.ok_or(LayoutError::NoActiveWorkspace)?;
-        let wi = ws_index(&inner.workspaces, active_ws)?;
-        let found = inner.workspaces[wi]
-            .tabs
-            .iter()
-            .enumerate()
-            .find_map(|(ti, tab)| {
-                tab.root
-                    .as_ref()
-                    .and_then(|r| r.find_leaf_by_session(session))
-                    .map(|pane| (ti, tab.id, pane))
-            });
-        let Some((ti, tab_id, leaf)) = found else {
-            return Err(LayoutError::SessionNotVisible(session));
-        };
-        if has_agent_viewer(&inner.workspaces, session) {
-            inner.workspaces[wi].active_tab = Some(tab_id);
-            drop(inner);
-            self.persist()?;
-            return Ok(false);
-        }
-        let Some(root) = inner.workspaces[wi].tabs[ti].root.as_mut() else {
-            return Err(LayoutError::SessionNotVisible(session));
-        };
-        split_leaf_with_viewer(root, leaf, session, AGENT_VIEWER_RATIO)
-            .ok_or(LayoutError::SessionNotVisible(session))?;
-        inner.workspaces[wi].active_tab = Some(tab_id);
-        inner.active = Some(active_ws);
-        drop(inner);
-        self.persist()?;
-        Ok(true)
-    }
-
     fn persist(&self) -> Result<(), LayoutError> {
         // Toda mutação passa aqui: zoom que perdeu o sentido (foco saiu do
         // pane, pane fechou, aba sem split) cai antes de gravar e de emitir.
@@ -1983,73 +1851,6 @@ fn find_session_any_pane(workspaces: &[Workspace], session: SessionId) -> Option
     })
 }
 
-fn has_agent_viewer(workspaces: &[Workspace], session: SessionId) -> bool {
-    workspaces.iter().any(|w| {
-        w.tabs.iter().any(|t| {
-            t.root
-                .as_ref()
-                .is_some_and(|r| r.contains_agent_viewer(session))
-        })
-    })
-}
-
-fn find_session_leaf_in_active_tab_of(
-    workspaces: &[Workspace],
-    workspace: WorkspaceId,
-    session: SessionId,
-) -> Option<(usize, usize, PaneId)> {
-    let wi = workspaces.iter().position(|w| w.id == workspace)?;
-    let ws = &workspaces[wi];
-    let active_tab = ws.active_tab?;
-    let (ti, tab) = ws
-        .tabs
-        .iter()
-        .enumerate()
-        .find(|(_, t)| t.id == active_tab)?;
-    let pane = tab
-        .root
-        .as_ref()
-        .and_then(|r| r.find_leaf_by_session(session))?;
-    Some((wi, ti, pane))
-}
-
-fn split_leaf_with_viewer(
-    node: &mut PaneNode,
-    target: PaneId,
-    session: SessionId,
-    ratio: f64,
-) -> Option<PaneId> {
-    match node {
-        PaneNode::Leaf { id, .. } if *id == target => {
-            let viewer = PaneNode::AgentViewer {
-                id: Uuid::new_v4(),
-                session_id: session,
-            };
-            let viewer_id = viewer.id();
-            let old = std::mem::replace(
-                node,
-                PaneNode::Leaf {
-                    id: Uuid::new_v4(),
-                    session_id: session,
-                },
-            );
-            *node = PaneNode::Split {
-                id: Uuid::new_v4(),
-                split: SplitKind::V,
-                ratio,
-                first: Box::new(old),
-                second: Box::new(viewer),
-            };
-            Some(viewer_id)
-        }
-        PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => None,
-        PaneNode::Split { first, second, .. } => {
-            split_leaf_with_viewer(first, target, session, ratio)
-                .or_else(|| split_leaf_with_viewer(second, target, session, ratio))
-        }
-    }
-}
-
 /// O workspace Docker: onde cai a aba de container sem workspace ativo. Nasce
 /// vazio — quem pede cria a aba em seguida — e some quando a última fecha.
 fn ensure_docker_workspace(inner: &mut Inner) -> WorkspaceId {
@@ -2096,15 +1897,6 @@ fn push_pane_rows(
             tab_id: tab_id.to_string(),
             parent_id: parent,
             split: None,
-            ratio: None,
-            position,
-            session_id: Some(session_id.to_string()),
-        }),
-        PaneNode::AgentViewer { id, session_id } => out.push(PaneRow {
-            id: id.to_string(),
-            tab_id: tab_id.to_string(),
-            parent_id: parent,
-            split: Some(AGENT_VIEWER_ROW.to_string()),
             ratio: None,
             position,
             session_id: Some(session_id.to_string()),
@@ -2188,13 +1980,6 @@ fn build_node(id: &str, panes: &[PaneRow]) -> Option<PaneNode> {
                 session_id: Uuid::parse_str(session).ok()?,
             })
         }
-        Some(AGENT_VIEWER_ROW) => {
-            let session = row.session_id.as_deref()?;
-            Some(PaneNode::AgentViewer {
-                id: pane_id,
-                session_id: Uuid::parse_str(session).ok()?,
-            })
-        }
         Some(kind) => {
             let kind = SplitKind::parse(kind)?;
             let mut children: Vec<&PaneRow> = panes
@@ -2204,6 +1989,12 @@ fn build_node(id: &str, panes: &[PaneRow]) -> Option<PaneNode> {
             children.sort_by_key(|p| p.position.unwrap_or(0));
             if children.len() != 2 {
                 return None;
+            }
+            let retired = |p: &PaneRow| p.split.as_deref() == Some(RETIRED_AGENT_VIEWER_ROW);
+            match (retired(children[0]), retired(children[1])) {
+                (false, true) => return build_node(&children[0].id, panes),
+                (true, false) => return build_node(&children[1].id, panes),
+                _ => {}
             }
             let first = build_node(&children[0].id, panes)?;
             let second = build_node(&children[1].id, panes)?;
@@ -3415,183 +3206,11 @@ mod tests {
         }
     }
 
-    fn active_root(mgr: &LayoutManager) -> PaneNode {
-        let state = mgr.state();
-        let ws = &state.workspaces[0];
-        let tab = ws
-            .tabs
-            .iter()
-            .find(|t| Some(t.id) == ws.active_tab)
-            .unwrap();
-        tab.root.clone().unwrap()
-    }
-
-    fn count_agent_viewers(node: &PaneNode) -> usize {
-        match node {
-            PaneNode::AgentViewer { .. } => 1,
-            PaneNode::Leaf { .. } => 0,
-            PaneNode::Split { first, second, .. } => {
-                count_agent_viewers(first) + count_agent_viewers(second)
-            }
-        }
-    }
-
     #[test]
-    fn ensure_agent_viewer_splits_active_pane_with_viewer_in_second() {
+    fn session_disposed_removes_agents_panel() {
         let mgr = manager();
         let s = sid();
         mgr.create_workspace("api", None, s).unwrap();
-
-        assert!(mgr.ensure_agent_viewer(s));
-
-        match active_root(&mgr) {
-            PaneNode::Split {
-                split,
-                ratio,
-                first,
-                second,
-                ..
-            } => {
-                assert_eq!(split, SplitKind::V);
-                assert!((ratio - 0.62).abs() < 1e-9);
-                assert!(matches!(*first, PaneNode::Leaf { session_id, .. } if session_id == s));
-                assert!(
-                    matches!(*second, PaneNode::AgentViewer { session_id, .. } if session_id == s)
-                );
-            }
-            other => panic!("esperava split, veio {other:?}"),
-        }
-    }
-
-    #[test]
-    fn ensure_agent_viewer_is_idempotent_per_session() {
-        let mgr = manager();
-        let s = sid();
-        mgr.create_workspace("api", None, s).unwrap();
-        assert!(mgr.ensure_agent_viewer(s));
-        assert!(!mgr.ensure_agent_viewer(s));
-        assert_eq!(count_agent_viewers(&active_root(&mgr)), 1);
-    }
-
-    #[test]
-    fn ensure_agent_viewer_skips_session_outside_active_tab() {
-        let mgr = manager();
-        let s = sid();
-        mgr.create_workspace("api", None, s).unwrap();
-        mgr.create_tab(sid(), None).unwrap();
-
-        assert!(!mgr.ensure_agent_viewer(s));
-        for tab in &mgr.state().workspaces[0].tabs {
-            if let Some(root) = &tab.root {
-                assert_eq!(count_agent_viewers(root), 0);
-            }
-        }
-    }
-
-    #[test]
-    fn coordination_skips_session_in_inactive_workspace() {
-        let mgr = manager();
-        let background = sid();
-        let foreground = sid();
-        mgr.create_workspace("bg", None, background).unwrap();
-        let bg_ws = mgr.state().active_workspace.unwrap();
-        mgr.create_workspace("fg", None, foreground).unwrap();
-        let fg_ws = mgr.state().active_workspace.unwrap();
-
-        assert!(!mgr.ensure_agent_viewer(background));
-
-        let state = mgr.state();
-        assert_eq!(state.active_workspace, Some(fg_ws));
-        assert!(!has_agent_viewer(&state.workspaces, background));
-        let bg = state.workspaces.iter().find(|w| w.id == bg_ws).unwrap();
-        assert!(bg.side_view.is_none());
-    }
-
-    #[test]
-    fn ensure_agent_viewer_does_not_change_active_workspace() {
-        let mgr = manager();
-        let s = sid();
-        mgr.create_workspace("api", None, s).unwrap();
-        let active_before = mgr.state().active_workspace;
-
-        assert!(mgr.ensure_agent_viewer(s));
-        assert_eq!(mgr.state().active_workspace, active_before);
-    }
-
-    #[test]
-    fn closing_the_agent_viewer_keeps_the_terminal_leaf() {
-        let mgr = manager();
-        let s = sid();
-        mgr.create_workspace("api", None, s).unwrap();
-        mgr.ensure_agent_viewer(s);
-        let viewer_pane = match active_root(&mgr) {
-            PaneNode::Split { second, .. } => second.id(),
-            other => panic!("esperava split, veio {other:?}"),
-        };
-
-        assert_eq!(mgr.close_pane(viewer_pane).unwrap(), vec![s]);
-        match active_root(&mgr) {
-            PaneNode::Leaf { session_id, .. } => assert_eq!(session_id, s),
-            other => panic!("esperava leaf colapsado, veio {other:?}"),
-        }
-    }
-
-    #[test]
-    fn agent_viewer_session_resolves_only_the_viewer_pane() {
-        let mgr = manager();
-        let s = sid();
-        mgr.create_workspace("api", None, s).unwrap();
-        mgr.ensure_agent_viewer(s);
-        let (leaf_pane, viewer_pane) = match active_root(&mgr) {
-            PaneNode::Split { first, second, .. } => (first.id(), second.id()),
-            other => panic!("esperava split, veio {other:?}"),
-        };
-        assert_eq!(mgr.agent_viewer_session(viewer_pane), Some(s));
-        assert_eq!(mgr.agent_viewer_session(leaf_pane), None);
-    }
-
-    #[test]
-    fn agent_viewer_round_trips_through_store() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
-        let alive = sid();
-        {
-            let mgr = LayoutManager::new(Arc::clone(&store));
-            mgr.create_workspace("api", None, alive).unwrap();
-            assert!(mgr.ensure_agent_viewer(alive));
-        }
-        let mgr = LayoutManager::new(store);
-        mgr.load(&HashSet::from([alive]));
-        match active_root(&mgr) {
-            PaneNode::Split { split, second, .. } => {
-                assert_eq!(split, SplitKind::V);
-                assert!(
-                    matches!(*second, PaneNode::AgentViewer { session_id, .. } if session_id == alive)
-                );
-            }
-            other => panic!("esperava split preservado, veio {other:?}"),
-        }
-    }
-
-    #[test]
-    fn agent_viewer_is_dropped_on_load_when_its_session_is_dead() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
-        let dead = sid();
-        {
-            let mgr = LayoutManager::new(Arc::clone(&store));
-            mgr.create_workspace("api", None, dead).unwrap();
-            assert!(mgr.ensure_agent_viewer(dead));
-        }
-        let mgr = LayoutManager::new(store);
-        mgr.load(&HashSet::new());
-        assert!(mgr.state().workspaces[0].tabs.is_empty());
-    }
-
-    #[test]
-    fn session_disposed_removes_agent_viewer_and_agents_panel() {
-        let mgr = manager();
-        let s = sid();
-        mgr.create_workspace("api", None, s).unwrap();
-        assert!(mgr.ensure_agent_viewer(s));
         mgr.open_workspace_side_view(s, &agents_view(s)).unwrap();
 
         mgr.session_disposed(s).unwrap();
@@ -3599,50 +3218,60 @@ mod tests {
         assert!(mgr.state().workspaces.is_empty());
     }
 
+    /// Layout salvo com o pane de viewer aposentado: a linha `agent` some no
+    /// load, o split vira o pane do terminal e a sessão continua no layout.
     #[test]
-    fn open_agent_viewer_errors_when_session_not_in_active_workspace() {
-        let mgr = manager();
+    fn retired_agent_viewer_row_collapses_into_the_terminal_on_load() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
         let s = sid();
-        mgr.create_workspace("api", None, s).unwrap();
-        mgr.create_workspace("other", None, sid()).unwrap();
-
-        let err = mgr.open_agent_viewer(s).unwrap_err();
-        assert!(matches!(err, LayoutError::SessionNotVisible(id) if id == s));
-    }
-
-    #[test]
-    fn open_agent_viewer_works_from_inactive_tab_of_active_workspace() {
-        let mgr = manager();
-        let s = sid();
-        mgr.create_workspace("api", None, s).unwrap();
-        mgr.create_tab(sid(), None).unwrap();
-
-        assert!(!mgr.ensure_agent_viewer(s));
-        assert!(mgr.open_agent_viewer(s).unwrap());
-
-        let root = active_root(&mgr);
-        assert_eq!(count_agent_viewers(&root), 1);
-    }
-
-    #[test]
-    fn leaf_sessions_ignores_agent_viewer() {
-        let term = sid();
-        let node = PaneNode::Split {
-            id: Uuid::new_v4(),
-            split: SplitKind::V,
-            ratio: 0.62,
-            first: Box::new(PaneNode::Leaf {
-                id: Uuid::new_v4(),
-                session_id: term,
-            }),
-            second: Box::new(PaneNode::AgentViewer {
-                id: Uuid::new_v4(),
-                session_id: term,
-            }),
+        let leaf = {
+            let mgr = LayoutManager::new(Arc::clone(&store));
+            mgr.create_workspace("api", None, s).unwrap();
+            mgr.pane_of_session(s).unwrap()
         };
-        let mut out = Vec::new();
-        node.leaf_sessions(&mut out);
-        assert_eq!(out, vec![term]);
+        let mut rows = store.load_layout().unwrap();
+        let tab_id = rows.tabs[0].id.clone();
+        let split = Uuid::new_v4().to_string();
+        let viewer = Uuid::new_v4().to_string();
+        let leaf_row = rows
+            .panes
+            .iter_mut()
+            .find(|p| p.id == leaf.to_string())
+            .unwrap();
+        leaf_row.parent_id = Some(split.clone());
+        leaf_row.position = Some(0);
+        rows.panes.push(PaneRow {
+            id: split.clone(),
+            tab_id: tab_id.clone(),
+            parent_id: None,
+            split: Some("v".into()),
+            ratio: Some(0.62),
+            position: None,
+            session_id: None,
+        });
+        rows.panes.push(PaneRow {
+            id: viewer.clone(),
+            tab_id,
+            parent_id: Some(split),
+            split: Some(RETIRED_AGENT_VIEWER_ROW.into()),
+            ratio: None,
+            position: Some(1),
+            session_id: Some(s.to_string()),
+        });
+        rows.tabs[0].active_pane = Some(viewer);
+        store.save_layout(&rows).unwrap();
+
+        let mgr = LayoutManager::new(store);
+        mgr.load(&HashSet::from([s]));
+        let tab = &active_ws(&mgr).tabs[0];
+        assert_eq!(
+            tab.root,
+            Some(PaneNode::Leaf {
+                id: leaf,
+                session_id: s
+            })
+        );
+        assert_eq!(tab.active_pane, Some(leaf));
     }
 
     fn active_ws(mgr: &LayoutManager) -> Workspace {

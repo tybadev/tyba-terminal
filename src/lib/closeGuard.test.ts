@@ -118,20 +118,6 @@ describe("paneRunningAgent", () => {
     const map = mapOf(agentRunning("a"), shellRunning("b"));
     expect(paneRunningAgent(split, "p2", map)).toBeNull();
   });
-
-  test("pane de viewer de subagente não segura o fechamento", () => {
-    const withViewer: PaneNode = {
-      type: "split",
-      id: "root",
-      split: "v",
-      ratio: 0.5,
-      first: { type: "leaf", id: "p1", session_id: "a" },
-      second: { type: "agentviewer", id: "v1", session_id: "a" },
-    };
-    const map = mapOf(agentRunning("a"));
-    expect(paneRunningAgent(withViewer, "v1", map)).toBeNull();
-    expect(paneRunningAgent(withViewer, "p1", map)?.id).toBe("a");
-  });
 });
 
 describe("tabRunningAgent", () => {

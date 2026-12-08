@@ -22,7 +22,6 @@ function terminalPaneSession(
   pane: PaneId,
 ): SessionId | null {
   if (node.type === "leaf") return node.id === pane ? node.session_id : null;
-  if (node.type === "agentviewer") return null;
   return (
     terminalPaneSession(node.first, pane) ??
     terminalPaneSession(node.second, pane)

@@ -236,7 +236,6 @@ pub enum RunEnd {
 }
 
 pub struct Coordination {
-    pub viewer_disarmed: bool,
     pub panel_disarmed: bool,
 }
 
@@ -268,7 +267,6 @@ pub(crate) struct SessionSubagents {
     runs: Vec<SubagentRun>,
     focused: Option<String>,
     coordinated: bool,
-    viewer_disarmed: bool,
     panel_disarmed: bool,
     orchestrator_idle: bool,
     orchestrator_idle_summary: Option<String>,
@@ -320,7 +318,6 @@ impl SessionSubagents {
         if round_settled {
             self.focused = None;
             self.coordinated = false;
-            self.viewer_disarmed = false;
             self.panel_disarmed = false;
             self.outcome_seen = false;
             self.orchestrator_idle = false;
@@ -1067,7 +1064,6 @@ impl SubagentTracker {
                 entry.confirm_description(&agent_id);
             }
             let coordination = (!entry.coordinated).then_some(Coordination {
-                viewer_disarmed: entry.viewer_disarmed,
                 panel_disarmed: entry.panel_disarmed,
             });
             (
@@ -1084,13 +1080,6 @@ impl SubagentTracker {
     pub fn mark_coordinated(&self, session: SessionId) {
         let mut sessions = self.sessions.lock().expect("subagents lock");
         sessions.entry(session).or_default().coordinated = true;
-    }
-
-    pub fn disarm_viewer(&self, session: SessionId) {
-        let mut sessions = self.sessions.lock().expect("subagents lock");
-        if let Some(entry) = sessions.get_mut(&session) {
-            entry.viewer_disarmed = true;
-        }
     }
 
     /// A rodada começou: a gaveta abre sozinha na sessão. Devolve `true` se
@@ -2706,7 +2695,6 @@ mod tests {
             .on_subagent_started(&handle, session, "b2".into(), "reviewer".into(), None, None)
             .expect("rodada 2 re-coordena");
         assert!(!second.panel_disarmed);
-        assert!(!second.viewer_disarmed);
         tracker.mark_coordinated(session);
 
         let same_round = tracker.on_subagent_started(
@@ -2759,22 +2747,6 @@ mod tests {
             )
             .expect("rodada nova re-coordena mesmo com placeholder preso");
         assert!(!next.panel_disarmed, "fechar não suprime a rodada seguinte");
-    }
-
-    #[test]
-    fn coordination_carries_disarm_flags() {
-        let app = tauri::test::mock_app();
-        let handle = app.handle().clone();
-        let tracker = SubagentTracker::new();
-        let session = SessionId::new_v4();
-
-        tracker.register_session(session);
-        tracker.disarm_viewer(session);
-        let coordination = tracker
-            .on_subagent_started(&handle, session, "a1".into(), "reviewer".into(), None, None)
-            .unwrap();
-        assert!(coordination.viewer_disarmed);
-        assert!(!coordination.panel_disarmed);
     }
 
     #[test]

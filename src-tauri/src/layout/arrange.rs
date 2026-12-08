@@ -70,10 +70,8 @@ impl PaneNode {
 
     fn leaf_node(&self, pane: PaneId) -> Option<&PaneNode> {
         match self {
-            PaneNode::Leaf { id, .. } | PaneNode::AgentViewer { id, .. } if *id == pane => {
-                Some(self)
-            }
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => None,
+            PaneNode::Leaf { id, .. } if *id == pane => Some(self),
+            PaneNode::Leaf { .. } => None,
             PaneNode::Split { first, second, .. } => {
                 first.leaf_node(pane).or_else(|| second.leaf_node(pane))
             }
@@ -83,11 +81,11 @@ impl PaneNode {
     /// Troca a folha `pane` por `node`, no mesmo lugar.
     fn replace_leaf(&mut self, pane: PaneId, node: PaneNode) -> Result<(), PaneNode> {
         match self {
-            PaneNode::Leaf { id, .. } | PaneNode::AgentViewer { id, .. } if *id == pane => {
+            PaneNode::Leaf { id, .. } if *id == pane => {
                 *self = node;
                 Ok(())
             }
-            PaneNode::Leaf { .. } | PaneNode::AgentViewer { .. } => Err(node),
+            PaneNode::Leaf { .. } => Err(node),
             PaneNode::Split { first, second, .. } => match first.replace_leaf(pane, node) {
                 Ok(()) => Ok(()),
                 Err(node) => second.replace_leaf(pane, node),
@@ -98,7 +96,7 @@ impl PaneNode {
     /// A geometria de cada folha, em frações da aba. `V` é lado a lado.
     pub(crate) fn rects(&self, area: Rect, out: &mut Vec<(PaneId, Rect)>) {
         match self {
-            PaneNode::Leaf { id, .. } | PaneNode::AgentViewer { id, .. } => out.push((*id, area)),
+            PaneNode::Leaf { id, .. } => out.push((*id, area)),
             PaneNode::Split {
                 split,
                 ratio,

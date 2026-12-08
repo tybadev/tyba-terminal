@@ -19,30 +19,6 @@ import { NowBox } from "./AgentsPanel";
 
 const MAX_ENTRIES = 1000;
 
-interface RectStyle {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-}
-
-interface Props {
-  sessionId: SessionId;
-  snapshot: SubagentSnapshot | null;
-  sessionEnded: boolean;
-  rect: RectStyle;
-  onClose: () => void;
-  onFocus: () => void;
-}
-
-function formatDuration(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000));
-  const minutes = Math.floor(total / 60);
-  const seconds = total % 60;
-  if (minutes === 0) return `${seconds}s`;
-  return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
-}
-
 function useLiveClock(active: boolean): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -51,18 +27,6 @@ function useLiveClock(active: boolean): number {
     return () => window.clearInterval(timer);
   }, [active]);
   return now;
-}
-
-function StatusDot({ status }: { status: SubagentRun["status"] }) {
-  if (status === "running")
-    return (
-      <span className="size-1.5 shrink-0 rounded-full bg-tyba-green-fill tyba-pulse [box-shadow:var(--tyba-glow-green)]" />
-    );
-  if (status === "starting")
-    return (
-      <span className="size-1.5 shrink-0 rounded-full bg-tyba-amber-fill tyba-pulse" />
-    );
-  return <span className="size-1.5 shrink-0 rounded-full bg-tyba-text-faint" />;
 }
 
 function EntryRow({ entry }: { entry: TranscriptEntry }) {
@@ -259,88 +223,6 @@ export function SubagentTranscript({
           </div>
         </>
       )}
-    </div>
-  );
-}
-
-export function SubagentViewer({
-  sessionId,
-  snapshot,
-  sessionEnded,
-  rect,
-  onClose,
-  onFocus,
-}: Props) {
-  const { t } = useTranslation();
-  const focusedId = snapshot?.focused ?? null;
-  const focused = useMemo(
-    () => snapshot?.subagents.find((s) => s.agent_id === focusedId) ?? null,
-    [snapshot, focusedId],
-  );
-
-  const running = focused?.status === "running" || focused?.status === "starting";
-  const now = useLiveClock(Boolean(running) && !sessionEnded);
-  const duration = focused
-    ? formatDuration((focused.ended_at_ms ?? now) - focused.started_at_ms)
-    : "";
-
-  const statusLabel = focused
-    ? sessionEnded && focused.status !== "done"
-      ? t("subagentsViewerEnded")
-      : t(runLabelKey(focused))
-    : "";
-
-  return (
-    <div
-      onMouseDown={onFocus}
-      className="absolute overflow-hidden rounded-[4px] border border-tyba-border bg-tyba-bg"
-      style={{
-        left: `${rect.left}%`,
-        top: `${rect.top}%`,
-        width: `${rect.width}%`,
-        height: `${rect.height}%`,
-      }}
-    >
-      <div className="flex h-full min-h-0 flex-col">
-        <header className="flex h-8 shrink-0 items-center gap-2 tyba-divide-b px-3">
-          <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-tyba-amber/[.1] text-tyba-amber">
-            <AgentIcon size={13} />
-          </span>
-          <span className="shrink-0 truncate text-[12px] font-medium text-tyba-text">
-            {focused?.agent_type || t("subagentsTitle")}
-          </span>
-          {focused?.description && (
-            <span className="min-w-0 flex-1 truncate text-[11px] text-tyba-text-faint">
-              {focused.description}
-            </span>
-          )}
-          <div className="flex-1" />
-          {focused && (
-            <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-tyba-text-muted">
-              <StatusDot status={focused.status} />
-              {statusLabel}
-              {duration && (
-                <span className="font-mono text-tyba-text-faint">
-                  {duration}
-                </span>
-              )}
-            </span>
-          )}
-          <button
-            onClick={onClose}
-            aria-label={t("subagentsViewerClose")}
-            className="shrink-0 text-tyba-text-faint hover:text-tyba-text"
-          >
-            <X size={13} />
-          </button>
-        </header>
-
-        <SubagentTranscript
-          sessionId={sessionId}
-          run={focused}
-          scrollClassName="min-h-0 flex-1 overflow-y-auto p-2"
-        />
-      </div>
     </div>
   );
 }

@@ -175,9 +175,6 @@ export const observedUrgency = (observed: ObservedAgent): number =>
 const placesIn = (node: PaneNode | null): Array<[SessionId, PaneId]> => {
   if (!node) return [];
   if (node.type === "leaf") return [[node.session_id, node.id]];
-  // O visualizador de subagente espelha uma sessão que já tem painel próprio;
-  // contá-lo duplicaria a linha no quadro.
-  if (node.type === "agentviewer") return [];
   return [...placesIn(node.first), ...placesIn(node.second)];
 };
 
