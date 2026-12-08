@@ -19,7 +19,9 @@ pub mod conversation;
 pub mod credentials;
 pub mod disk_observer;
 pub mod git_hooks;
-pub mod guard_rail;
+// O guarda-corpo de texto mora no crate `tyba-ptyd` (sem Tauri), para o
+// servidor remoto usar o mesmo; daqui, o caminho de sempre.
+pub use tyba_ptyd::guard_rail;
 pub mod handoff;
 pub mod hooks_settings;
 pub mod inherited_env;

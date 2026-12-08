@@ -26,26 +26,9 @@ use serde_json::Value;
 const SCAN_BYTES: u64 = 64 * 1024;
 const SCAN_LINES: usize = 32;
 
-/// Comprimento aceito. O piso corta lixo (`""`, `"1"`); o teto existe porque o
-/// valor vira argumento de linha de comando, e id de conversa de CLI nenhuma
-/// chega perto disso.
-const MIN_LEN: usize = 8;
-const MAX_LEN: usize = 64;
-
-/// O id serve de argumento para `claude --resume` / `codex resume`. Aceitar só
-/// esta forma é o que garante que nada com espaço, aspas ou `-` inicial —
-/// sequência que a CLI leria como opção — chegue ao argv.
-pub fn is_plausible(id: &str) -> bool {
-    let len = id.len();
-    if !(MIN_LEN..=MAX_LEN).contains(&len) {
-        return false;
-    }
-    if !id.starts_with(|c: char| c.is_ascii_alphanumeric()) {
-        return false;
-    }
-    id.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
+// O filtro do id mora no crate `tyba-ptyd` (o `route` do `claude` precisa
+// dele no servidor remoto); daqui, o caminho de sempre.
+pub use tyba_ptyd::conversation_id::is_plausible;
 
 /// Id da conversa a partir do payload de um hook.
 ///
@@ -296,6 +279,8 @@ mod tests {
 
     #[test]
     fn plausible_ids_are_argv_safe() {
+        use tyba_ptyd::conversation_id::MAX_LEN;
+
         assert!(is_plausible(CLAUDE_ID));
         assert!(is_plausible("019fd9eb1b9778119002"));
         assert!(!is_plausible(""));

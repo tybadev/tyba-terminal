@@ -1,6 +1,6 @@
 //! Guarda-corpo fixo do agente livre (princípios 4 e 5), na parte que é
 //! texto de comando. O push para main/master NÃO é decidido aqui: é o hook
-//! `pre-push` do TYBA ([`crate::agent::git_hooks`]), que vê o destino de
+//! `pre-push` do TYBA (`agent::git_hooks`, no app), que vê o destino de
 //! verdade, venha o push de onde vier. Aqui ficam:
 //!
 //! - tentativa de desligar aquele hook (`git push --no-verify`,
