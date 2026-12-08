@@ -40,6 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.diff.outputs.rust }}
+      lsp: ${{ steps.diff.outputs.lsp }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,7 +52,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT" != "pull_request" ]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"; exit 0
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "lsp=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           files=$(git diff --name-only "$BASE" HEAD)
           printf '%s\n' "$files"
@@ -59,6 +61,14 @@ jobs:
             echo "rust=false" >> "$GITHUB_OUTPUT"
           else
             echo "rust=true" >> "$GITHUB_OUTPUT"
+          fi
+          # Os pins do LSP só quebram quando mudam os pins, o código do LSP, a
+          # jaula onde ele sobe ou as dependências; o push da integração e o
+          # bump semanal rodam sempre.
+          if printf '%s\n' "$files" | grep -qE '^src-tauri/src/(lsp|sandbox)/|^src-tauri/Cargo\.(toml|lock)$|^\.github/workflows/|^scripts/bump-lsp-pins\.py$'; then
+            echo "lsp=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "lsp=false" >> "$GITHUB_OUTPUT"
           fi
 
   frontend:
@@ -78,6 +88,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       RUST: ${{ needs.changes.outputs.rust }}
+      LSP: ${{ needs.changes.outputs.lsp }}
     strategy:
       fail-fast: false
       matrix:
@@ -111,7 +122,17 @@ jobs:
       - run: cargo clippy -- -D warnings
         if: env.RUST == 'true'
         working-directory: src-tauri
-      - run: cargo test
+      # nextest roda cada teste no seu processo, em paralelo; no macOS de 3
+      # núcleos a suíte inteira era o passo mais lento do CI. Os doctests ficam
+      # com o cargo test, que é quem sabe rodá-los.
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        if: env.RUST == 'true' && matrix.os != 'windows-latest'
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --no-fail-fast
+        if: env.RUST == 'true' && matrix.os != 'windows-latest'
+        working-directory: src-tauri
+      - run: cargo test --doc
         if: env.RUST == 'true' && matrix.os != 'windows-latest'
         working-directory: src-tauri
 
@@ -131,7 +152,7 @@ jobs:
       # próprio (lsp-pins): virou passo daqui para reaproveitar a compilação e
       # pedir uma máquina macOS por PR em vez de duas.
       - name: LSP pins — baixar, verificar sha256 e subir na jaula
-        if: env.RUST == 'true' && matrix.os != 'windows-latest'
+        if: env.RUST == 'true' && env.LSP == 'true' && matrix.os != 'windows-latest'
         run: cargo test --lib live_managed_ -- --ignored --nocapture
         working-directory: src-tauri
         env:
