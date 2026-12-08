@@ -6,7 +6,9 @@
 //! Sai sempre com 0 e nunca decide por falha: stdin ilegível, vazio, JSON
 //! inválido ou payload acima de [`MAX_PAYLOAD_BYTES`] dão stdout vazio, que
 //! para o Claude é "sem decisão". O hook nunca trava nem derruba o claude:
-//! daemon fora do ar, lento ou que recusa não muda nem atrasa o `deny`.
+//! o `deny` é decidido e escrito antes de qualquer conexão, então daemon
+//! fora do ar, lento ou que recusa nunca o muda nem o atrasa; um daemon mudo
+//! só atrasa a saída do processo, em no máximo [`SEND_DEADLINE`].
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -123,30 +125,38 @@ pub fn event_from_payload(payload: &serde_json::Value) -> Option<crate::protocol
 }
 
 /// O resumo em até [`MAX_AGENT_SUMMARY_BYTES`](crate::protocol::MAX_AGENT_SUMMARY_BYTES):
-/// brancos colapsados e, quando passa do teto, cortado numa fronteira de
-/// char UTF-8 e recuado até o último espaço. Quem redige é o app, DEPOIS do
-/// corte; cortar no meio de uma palavra deixaria meio segredo que a redação
-/// já não reconhece — por isso uma palavra só maior que o teto dá `None`.
+/// o texto como veio, só sem os brancos das pontas, e, quando passa do teto,
+/// cortado numa fronteira de char UTF-8 e recuado até o último branco
+/// (espaço ou `\n`). Quem redige é o app, DEPOIS do corte, e a redação
+/// depende da forma do texto:
+/// - os `\n` ficam: o bloco de chave PEM só casa com quebra de linha de
+///   verdade entre as linhas, e juntar os brancos aqui deixaria o corpo da
+///   chave passar sem marca (quem junta é o app, depois de redigir);
+/// - nunca se corta no meio de uma palavra: sobraria meio segredo que a
+///   redação já não reconhece — por isso uma palavra só maior que o teto dá
+///   `None`.
+///
 /// Vazio também dá `None`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn clip_summary(text: &str) -> Option<String> {
     use crate::protocol::MAX_AGENT_SUMMARY_BYTES as MAX;
 
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.len() <= MAX {
-        return (!collapsed.is_empty()).then_some(collapsed);
+    let text = text.trim();
+    if text.len() <= MAX {
+        return (!text.is_empty()).then(|| text.to_string());
     }
     let mut cut = MAX;
-    while !collapsed.is_char_boundary(cut) {
+    while !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    let head = if collapsed[cut..].starts_with(' ') {
-        &collapsed[..cut]
+    let head = if text[cut..].starts_with(char::is_whitespace) {
+        &text[..cut]
     } else {
-        collapsed[..cut]
-            .rsplit_once(' ')
+        text[..cut]
+            .rsplit_once(char::is_whitespace)
             .map_or("", |(head, _)| head)
     };
+    let head = head.trim_end();
     (!head.is_empty()).then(|| head.to_string())
 }
 
@@ -235,7 +245,7 @@ mod tests {
             assert_eq!(event.notification_type.as_deref(), Some(kind));
             assert_eq!(
                 event.summary.as_deref(),
-                Some("Claude is waiting for your input")
+                Some("Claude is   waiting\nfor your input")
             );
             assert!(!event.subagent);
             assert_clean(&event);
@@ -388,16 +398,17 @@ mod tests {
     #[test]
     fn the_summary_is_cut_at_256_bytes_on_a_char_and_word_boundary() {
         use crate::protocol::MAX_AGENT_SUMMARY_BYTES as MAX;
-        // "ção " = 6 bytes: o corte em 256 cai no meio de um 'ç' ou 'ã'.
-        let text = "ção ".repeat(100);
+        // "çã " = 5 bytes: o byte 256 (51 × 5 + 1) cai no meio de um 'ç'.
+        let text = "çã ".repeat(100);
+        assert!(!text.is_char_boundary(MAX));
         let event = event_from_payload(&payload(json!({
             "hook_event_name": "Stop", "last_assistant_message": text,
         })))
         .unwrap();
         let summary = event.summary.clone().unwrap();
         assert!(summary.len() <= MAX, "{}", summary.len());
-        assert!(summary.len() > MAX - 8, "cortou demais: {}", summary.len());
-        assert!(summary.split(' ').all(|w| w == "ção"), "{summary:?}");
+        assert_eq!(summary.len(), 51 * 5 - 1, "{summary:?}");
+        assert!(summary.split(' ').all(|w| w == "çã"), "{summary:?}");
         assert_clean(&event);
         // Emoji de 4 bytes sem espaço: nenhum char partido, e a palavra
         // única maior que o teto não sai pela metade.
@@ -410,5 +421,35 @@ mod tests {
         // Corte bem na fronteira de uma palavra.
         let at_space = format!("{} {}", "a".repeat(MAX), "b".repeat(10));
         assert_eq!(clip_summary(&at_space), Some("a".repeat(MAX)));
+        // Brancos das pontas saem; os de dentro ficam como vieram.
+        assert_eq!(
+            clip_summary("\n  um\n\ndois  três \n").as_deref(),
+            Some("um\n\ndois  três")
+        );
+    }
+
+    /// Uma chave PEM sintética cortada no meio: as linhas seguem separadas
+    /// por `\n`, e o corte cai num fim de linha, nunca no meio do corpo —
+    /// é o que a redação do app precisa para reconhecer o bloco.
+    #[test]
+    fn a_cut_pem_block_keeps_its_line_breaks() {
+        let pem = synthetic_pem();
+        assert!(pem.len() > crate::protocol::MAX_AGENT_SUMMARY_BYTES);
+        let summary = clip_summary(&pem).unwrap();
+        assert!(pem.starts_with(&summary), "{summary:?}");
+        let lines: Vec<&str> = summary.split('\n').collect();
+        assert!(lines.len() > 2, "{summary:?}");
+        assert_eq!(lines[0], "-----BEGIN PRIVATE KEY-----");
+        for line in &lines[1..] {
+            assert_eq!(line.len(), 64, "linha partida: {line:?}");
+        }
+    }
+
+    /// Corpo sintético, nunca uma chave de verdade.
+    fn synthetic_pem() -> String {
+        let body = "SYNTHETICFAKE".repeat(5);
+        let line = &body[..64];
+        let lines = format!("{line}\n").repeat(6);
+        format!("-----BEGIN PRIVATE KEY-----\n{lines}-----END PRIVATE KEY-----\n")
     }
 }

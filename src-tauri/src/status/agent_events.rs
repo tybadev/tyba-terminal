@@ -193,40 +193,75 @@ pub fn status_for(signal: &AgentSignal) -> Option<SessionStatus> {
 mod tests {
     use super::*;
 
+    /// Todo nome de evento de hook que o app conhece. Lista fixa porque não
+    /// há enum desses nomes no app: **tem de crescer junto** com o
+    /// [`signal_for`], o roteamento de `agent::session` e os eventos que o app
+    /// registra (`hooks_settings_json`, `claude_plugin`, `codex_hooks`,
+    /// `opencode_hooks`). Os de `hooks_settings_json` entram também direto da
+    /// função, então registrar um evento novo no claude já cai aqui.
+    const KNOWN_HOOK_EVENTS: &[&str] = &[
+        // Claude Code (code.claude.com/docs/en/hooks).
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PermissionRequest",
+        "Notification",
+        "UserPromptSubmit",
+        "Stop",
+        "StopFailure",
+        "SubagentStart",
+        "SubagentStop",
+        "PreCompact",
+        "PostCompact",
+        "SessionStart",
+        "SessionEnd",
+        "Setup",
+        "TeammateIdle",
+        "TaskCompleted",
+        "ConfigChange",
+        "WorktreeCreate",
+        "WorktreeRemove",
+        "InstructionsLoaded",
+        "Elicitation",
+        "ElicitationResult",
+        // Codex / opencode.
+        "Interrupt",
+        // Do próprio TYBA, que nunca são estado do agente.
+        "TybaOpenUrl",
+        crate::orbit::mcp::TOOL_EVENT,
+        crate::agent::usage::STATUSLINE_HOOK_EVENT,
+        "",
+    ];
+
+    /// Os `notification_type` do `Notification` do Claude Code.
+    const KNOWN_NOTIFICATION_TYPES: &[Option<&str>] = &[
+        None,
+        Some("permission_prompt"),
+        Some("idle_prompt"),
+        Some("auth_success"),
+        Some("elicitation_dialog"),
+        Some("agent_needs_input"),
+    ];
+
     /// O hook do servidor (`tyba-ptyd _hook --observe`) manda ao daemon só os
     /// eventos que mudam estado aqui: os de [`signal_for`] e o
-    /// `PermissionRequest` (prompt nativo). As duas listas andam juntas.
+    /// `PermissionRequest` (prompt nativo). As duas listas andam juntas: um
+    /// evento novo com sinal tem de quebrar este teste.
     #[test]
     fn remote_hook_sends_the_same_events_the_app_handles() {
-        let names = [
-            "SessionStart",
-            "PreToolUse",
-            "PostToolUse",
-            "PostToolUseFailure",
-            "UserPromptSubmit",
-            "Stop",
-            "StopFailure",
-            "SessionEnd",
-            "SubagentStart",
-            "SubagentStop",
-            "PreCompact",
-            "Interrupt",
-            "PermissionRequest",
-            "Notification",
-            "Setup",
-            "TeammateIdle",
-            "TybaOpenUrl",
-            "",
-        ];
-        let kinds = [
-            None,
-            Some("idle_prompt"),
-            Some("agent_needs_input"),
-            Some("permission_prompt"),
-            Some("auth_success"),
-        ];
-        for name in names {
-            for kind in kinds {
+        let registered = crate::agent::hooks_settings::hooks_settings_json("x");
+        let registered: Vec<String> = registered["hooks"]
+            .as_object()
+            .expect("hooks")
+            .keys()
+            .cloned()
+            .collect();
+        for name in KNOWN_HOOK_EVENTS
+            .iter()
+            .copied()
+            .chain(registered.iter().map(String::as_str))
+        {
+            for kind in KNOWN_NOTIFICATION_TYPES.iter().copied() {
                 let app = signal_for(name, kind).is_some() || name == "PermissionRequest";
                 assert_eq!(
                     tyba_ptyd::hook::changes_state(name, kind),

@@ -165,13 +165,25 @@ fn a_hook_inside_a_hosted_pty_reaches_the_attached_app() {
     assert!(matches!(next(), Reply::Attached { .. }));
     send(Request::Write { seq: 3, id }, b"\n");
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // O hook termina bem antes disso (o prazo dele é 250 ms). O `Agent` sai
+    // antes do `Ok` ao hook, logo antes do `hook-done`; a folga depois do
+    // `hook-done` só cobre a ordem entre as threads do daemon.
+    let hook_deadline = Instant::now() + Duration::from_secs(5);
+    let mut agent_deadline = None;
     let mut text = String::new();
     let mut got = Vec::new();
     while !(text.contains("hook-done") && !got.is_empty()) {
+        if agent_deadline.is_none() && text.contains("hook-done") {
+            agent_deadline = Some(Instant::now() + Duration::from_millis(500));
+        }
+        let deadline = agent_deadline.unwrap_or(hook_deadline);
         let left = deadline.saturating_duration_since(Instant::now());
         let Ok(frame) = frames.recv_timeout(left) else {
-            panic!("sem o Agent: {text:?} {got:?}");
+            assert!(
+                agent_deadline.is_some(),
+                "o hook não terminou em 5 s dentro do PTY: {text:?}"
+            );
+            panic!("o daemon não recebeu o evento dentro do prazo do hook: {text:?}");
         };
         match frame.header {
             Reply::Output { .. } => text.push_str(&String::from_utf8_lossy(&frame.body)),

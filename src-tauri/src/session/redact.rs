@@ -242,6 +242,23 @@ impl LineRedactor {
 mod tests {
     use super::*;
 
+    /// O resumo que o hook do servidor corta (`tyba-ptyd`, decisão 8) chega
+    /// aqui antes de ser redigido: uma chave PEM cortada no meio ainda é
+    /// reconhecida, e nada do corpo sobra.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_pem_cut_by_the_remote_hook_is_still_redacted() {
+        let line = &"SYNTHETICFAKE".repeat(5)[..64];
+        let lines = format!("{line}\n").repeat(6);
+        let pem = format!("-----BEGIN PRIVATE KEY-----\n{lines}-----END PRIVATE KEY-----\n");
+        let text = format!("A chave:\n{pem}");
+        let summary = tyba_ptyd::hook::clip_summary(&text).unwrap();
+        assert!(summary.len() < text.len(), "não cortou");
+        let redacted = redact(&summary);
+        assert!(!redacted.contains("SYNTHETICFAKE"), "{redacted}");
+        assert!(redacted.contains("A chave:"), "{redacted}");
+    }
+
     #[test]
     fn redacts_registered_literals_until_forgotten() {
         // Fixtures sintéticas e únicas: o registro é global aos testes.
