@@ -1264,13 +1264,10 @@ mod tests {
         outbox
             .try_send(Frame::new(Reply::Ok { seq: 0 }))
             .expect("enche a fila");
-        let at = std::time::Instant::now();
+        // Se o envio esperasse vaga, estas chamadas travariam o teste: a
+        // fila só esvazia lá embaixo.
         publish_agent(id, &pty, agent(1));
         publish_agent(id, &pty, agent(2));
-        assert!(
-            at.elapsed() < std::time::Duration::from_millis(100),
-            "não esperou"
-        );
         std::thread::sleep(std::time::Duration::from_millis(200));
         // Esvazia: o que estava lá e, depois, o último estado.
         assert!(matches!(queue.recv().unwrap().header, Reply::Ok { .. }));

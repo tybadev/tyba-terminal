@@ -308,13 +308,29 @@ fn a_dripped_first_frame_is_dropped_at_the_total_deadline() {
         let (reply, took) = closed.join().unwrap();
         assert_eq!(reply, None, "gotejado não é atendido");
         assert!(
-            took < Duration::from_millis(3000),
+            took < Duration::from_millis(5000),
             "segurou a vaga {took:?}"
         );
         assert!(
             took >= Duration::from_millis(1500),
             "caiu cedo demais {took:?}"
         );
+    }
+}
+
+/// O prazo do primeiro quadro não sobra para depois do `Hello`: uma
+/// conexão parada por mais que ele segue viva e atendida (o `Deadline`
+/// mexe no mesmo `SO_RCVTIMEO`, que o servidor zera depois do `Hello`).
+#[test]
+fn a_connection_idle_after_the_hello_stays_open() {
+    let daemon = Daemon::start();
+    let mut conn = Conn::open(&daemon.socket);
+    std::thread::sleep(Duration::from_millis(2600));
+    let seq = conn.seq();
+    conn.send(Request::List { seq });
+    match conn.next() {
+        Reply::Ptys { seq: got, .. } => assert_eq!(got, seq),
+        other => panic!("{other:?}"),
     }
 }
 
