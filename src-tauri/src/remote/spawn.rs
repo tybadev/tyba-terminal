@@ -22,13 +22,10 @@ const PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// (o mesmo do local) liga o shim pelo env: com `TYBA_BIN`, a função
 /// `claude()`/`codex()` chama `"$TYBA_BIN" _jail`/`_codex`, e com
 /// `TYBA_WRAPPER_DIR/claude` executável põe a pasta do agente na frente do
-/// `PATH`. O `tyba-ptyd` ainda não tem `_jail` nem `_codex`.
-///
-/// TODO(ssh-fase2, bloco 6): ligar (`true`) junto com o `tyba-ptyd _jail` e
-/// `_codex`. Desligado, a sessão leva `TYBA_AGENT_SHIM=0` (a escotilha do
-/// rc): nem a função nem o prefixo do `PATH`, e o `claude` digitado no
-/// servidor segue o de hoje.
-const AGENT_SHIM: bool = false;
+/// `PATH` (bloco 6: `tyba-ptyd _jail` e `_codex`). Desligado, a sessão leva
+/// `TYBA_AGENT_SHIM=0` (a escotilha do rc): nem a função nem o prefixo do
+/// `PATH`, e o `claude` digitado no servidor roda cru.
+const AGENT_SHIM: bool = true;
 
 /// A conta de lá, como o `_remote ensure` a relata (3b-1). Dado do
 /// servidor: conferida de novo em [`remote_spawn`].
@@ -69,7 +66,9 @@ pub struct RemoteDaemon<'a> {
 /// Do mesmo `hooks_home` saem o `TYBA_BIN` (o `tyba-ptyd` conferido) e o
 /// `TYBA_WRAPPER_DIR` (a pasta `agent-<id>`, conferida no `connect` com a de
 /// hooks); o `TYBA_PTYD_SOCKET` é o socket do daemon do link (SSH fase 2,
-/// bloco 5). O `PATH` fica o de sempre até o bloco 6 ([`AGENT_SHIM`]).
+/// bloco 5). Com o shim ligado ([`AGENT_SHIM`]), o rc põe o
+/// `TYBA_WRAPPER_DIR` na frente do `PATH`; por isso um `hooks_home` com `:`
+/// é recusado: viraria uma entrada relativa no `PATH`.
 pub fn remote_spawn(
     passwd: &RemotePasswd,
     hooks_home: &str,
@@ -96,7 +95,7 @@ fn spawn_with(
     hooks: impl FnOnce(Vec<(String, String)>, &str) -> Option<Vec<(String, String)>>,
 ) -> Result<RemoteSpawn, SpawnRefused> {
     check(passwd)?;
-    if !absolute_clean(hooks_home) {
+    if !absolute_clean(hooks_home) || hooks_home.contains(':') {
         return Err(SpawnRefused::Hooks);
     }
     let agent = agent_env(hooks_home, daemon)?;
@@ -151,7 +150,7 @@ fn spawn_with(
 }
 
 /// `TYBA_BIN`, `TYBA_WRAPPER_DIR` e `TYBA_PTYD_SOCKET`, todos de lá; e,
-/// enquanto o bloco 6 não liga o shim, `TYBA_AGENT_SHIM=0`.
+/// com o shim desligado, `TYBA_AGENT_SHIM=0`.
 fn agent_env(
     hooks_home: &str,
     daemon: RemoteDaemon<'_>,
@@ -163,7 +162,9 @@ fn agent_env(
         return Err(SpawnRefused::Daemon);
     }
     let home = hooks_home.trim_end_matches('/');
-    let wrapper = crate::remote::hooks::remote_agent_dir(hooks_home).ok_or(SpawnRefused::Hooks)?;
+    let wrapper = crate::remote::hooks::remote_agent_dir(hooks_home)
+        .filter(|dir| !dir.contains(':'))
+        .ok_or(SpawnRefused::Hooks)?;
     let mut env = vec![
         ("TYBA_BIN".to_string(), format!("{home}/{}", daemon.bin)),
         ("TYBA_WRAPPER_DIR".to_string(), wrapper),
@@ -247,11 +248,11 @@ mod tests {
             "LANG",
             "TYBA",
             "TYBA_SESSION_ID",
-            // O agente de lá (fase 2, bloco 5) e o shim desligado até o 6.
+            // O agente de lá (fase 2, bloco 5); o shim ligado (bloco 6)
+            // não leva `TYBA_AGENT_SHIM`.
             "TYBA_BIN",
             "TYBA_WRAPPER_DIR",
             "TYBA_PTYD_SOCKET",
-            "TYBA_AGENT_SHIM",
             // O que o `with_remote_hooks` acrescenta.
             "GIT_CONFIG_COUNT",
             "GIT_CONFIG_KEY_0",
@@ -304,23 +305,24 @@ mod tests {
         assert_eq!(get(&env, "TYBA_WRAPPER_DIR"), Some(agent.as_str()));
     }
 
-    /// Até o bloco 6 (`tyba-ptyd _jail`), o `PATH` não ganha a pasta do
-    /// agente e o shim do rc fica desligado (`TYBA_AGENT_SHIM=0`).
+    /// Bloco 6: o shim ligado. A sessão não leva a escotilha
+    /// (`TYBA_AGENT_SHIM=0`); o `PATH` do env é o de sempre, e quem põe a
+    /// pasta do agente na frente é o rc, depois da config do dono.
     #[test]
-    fn path_sem_a_pasta_do_agente_ate_o_bloco_6() {
-        const { assert!(!AGENT_SHIM, "o bloco 6 liga, junto com o `_jail`") };
+    fn o_shim_vai_ligado_sem_a_escotilha() {
+        const { assert!(AGENT_SHIM, "o bloco 6 liga, junto com o `_jail`") };
         let env = remote_spawn(&passwd(), HOOKS_HOME, daemon(), id(), true)
             .unwrap()
             .env;
         assert_eq!(get(&env, "PATH"), Some(PATH));
-        assert_eq!(get(&env, "TYBA_AGENT_SHIM"), Some("0"));
+        assert_eq!(get(&env, "TYBA_AGENT_SHIM"), None);
     }
 
-    /// O rc integrado de verdade (bash), com o env da sessão: com o shim
-    /// desligado, nem a função `claude` nem a pasta do agente no `PATH`,
-    /// mesmo com `TYBA_BIN` executável e o `claude` da pasta no lugar.
+    /// O rc integrado de verdade (bash), com o env da sessão: a função
+    /// `claude` existe e o `PATH` começa pela pasta do agente. Com a
+    /// escotilha (`TYBA_AGENT_SHIM=0`) posta à mão, nenhuma das duas.
     #[test]
-    fn o_rc_nao_liga_o_shim_nem_muda_o_path() {
+    fn o_rc_liga_o_shim_e_poe_a_pasta_do_agente_no_path() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let home_s = home.path().to_str().unwrap().to_string();
@@ -348,15 +350,14 @@ mod tests {
             let mut cmd = std::process::Command::new("bash");
             cmd.args(["--norc", "--noprofile", "-i"])
                 .env_clear()
-                .envs(
-                    env.iter()
-                        .filter(|(k, _)| shim_off || k != "TYBA_AGENT_SHIM")
-                        .map(|(k, v)| (k.as_str(), v.as_str())),
-                )
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .env("HOME", home.path())
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null());
+            if shim_off {
+                cmd.env("TYBA_AGENT_SHIM", "0");
+            }
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -372,19 +373,31 @@ mod tests {
             let out = child.wait_with_output().unwrap();
             Some(String::from_utf8_lossy(&out.stdout).into_owned())
         };
-        let Some(text) = run(true) else {
+        let Some(text) = run(false) else {
             eprintln!("sem bash: teste pulado");
             return;
         };
-        assert!(text.contains(&format!("PATH={PATH}\n")), "{text}");
-        assert!(text.contains("TYPE=nenhum\n"), "{text}");
-
-        // O controle: sem a escotilha, o mesmo rc liga as duas coisas (é o
-        // que o bloco 6 vai querer).
-        let text = run(false).expect("bash");
         let wrapper = get(&env, "TYBA_WRAPPER_DIR").unwrap();
         assert!(text.contains(&format!("PATH={wrapper}:{PATH}\n")), "{text}");
         assert!(text.contains("TYPE=function\n"), "{text}");
+
+        // O controle: a escotilha desliga as duas coisas.
+        let text = run(true).expect("bash");
+        assert!(text.contains(&format!("PATH={PATH}\n")), "{text}");
+        assert!(text.contains("TYPE=nenhum\n"), "{text}");
+    }
+
+    /// Um `$HOME` com `:` viraria duas entradas no `PATH` (uma relativa)
+    /// quando o rc pusesse a pasta do agente na frente: recusado.
+    #[test]
+    fn hooks_home_com_dois_pontos_e_recusado() {
+        for bad in ["/srv/a:b", "/srv/dev:", "/:/x"] {
+            assert_eq!(
+                remote_spawn(&passwd(), bad, daemon(), id(), true).err(),
+                Some(SpawnRefused::Hooks),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

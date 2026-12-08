@@ -12,6 +12,10 @@
 //!   payload no stdin e imprime o `deny` do guarda-corpo, ou nada; depois
 //!   manda o estado do agente ao daemon de `TYBA_PTYD_SOCKET`, se houver;
 //!   sai sempre com 0 ([`tyba_ptyd::hook`]).
+//! - `tyba-ptyd _hook --guard-only` — o mesmo, sem mandar nada ao daemon:
+//!   o hook do claude aninhado.
+//! - `tyba-ptyd _jail -- <args>` / `_codex -- <args>` — o `claude`/`codex`
+//!   digitado numa sessão remota ([`tyba_ptyd::jail`]).
 //!
 //! Sem `--socket`, o endereço é o do remoto ([`tyba_ptyd::paths::remote_daemon_sockets`]).
 //! Com `--socket`, o caminho é absoluto e a pasta já é privada.
@@ -42,6 +46,18 @@ fn dispatch(args: &[std::ffi::OsString]) -> i32 {
     use std::path::PathBuf;
 
     let words: Vec<Option<&str>> = args.iter().map(|a| a.to_str()).collect();
+    match words.first() {
+        Some(Some("_jail")) => return tyba_ptyd::jail::run_jail(&args[1..]),
+        Some(Some("_codex")) => return tyba_ptyd::jail::run_codex(&args[1..]),
+        _ => {}
+    }
+    if let [Some("_hook"), Some("--guard-only")] = words.as_slice() {
+        return tyba_ptyd::hook::run_observe(
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            None,
+        );
+    }
     if let [Some("_hook"), Some("--observe")] = words.as_slice() {
         let socket = std::env::var_os(tyba_ptyd::hook::SOCKET_ENV).map(PathBuf::from);
         return tyba_ptyd::hook::run_observe(
@@ -126,7 +142,8 @@ fn explicit_socket(socket: &std::path::Path) -> Result<(), String> {
 fn usage() -> i32 {
     eprintln!(
         "uso: tyba-ptyd _daemon [--socket <caminho>] | _remote ensure [--socket <caminho>] \
-         | _remote bridge --socket <caminho> | _hook --observe"
+         | _remote bridge --socket <caminho> | _hook --observe | _hook --guard-only \
+         | _jail -- <args> | _codex -- <args>"
     );
     2
 }
