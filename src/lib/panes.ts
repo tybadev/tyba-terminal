@@ -22,21 +22,15 @@ export interface DividerRect {
 export interface PaneLayout {
   panes: PaneRect[];
   dividers: DividerRect[];
-  agentViewers: PaneRect[];
 }
 
 export function computeRects(root: PaneNode): PaneLayout {
   const panes: PaneRect[] = [];
   const dividers: DividerRect[] = [];
-  const agentViewers: PaneRect[] = [];
 
   const walk = (n: PaneNode, x: number, y: number, w: number, h: number) => {
     if (n.type === "leaf") {
       panes.push({ pane: n.id, session: n.session_id, x, y, w, h });
-      return;
-    }
-    if (n.type === "agentviewer") {
-      agentViewers.push({ pane: n.id, session: n.session_id, x, y, w, h });
       return;
     }
     if (n.split === "v") {
@@ -69,7 +63,7 @@ export function computeRects(root: PaneNode): PaneLayout {
   };
 
   walk(root, 0, 0, 100, 100);
-  return { panes, dividers, agentViewers };
+  return { panes, dividers };
 }
 
 export function findAncestorSplit(
@@ -80,7 +74,7 @@ export function findAncestorSplit(
   let found: { id: PaneId; ratio: number } | null = null;
 
   const contains = (n: PaneNode): boolean => {
-    if (n.type === "leaf" || n.type === "agentviewer") return n.id === pane;
+    if (n.type === "leaf") return n.id === pane;
     const inside = n.id === pane || contains(n.first) || contains(n.second);
     if (inside && n.split === kind && !found) {
       found = { id: n.id, ratio: n.ratio };
@@ -105,18 +99,13 @@ export function zoomedLayout(
   if (!zoomed) return layout;
   const full = { x: 0, y: 0, w: 100, h: 100 };
   const pane = layout.panes.find((p) => p.pane === zoomed);
-  const viewer = layout.agentViewers.find((p) => p.pane === zoomed);
-  if (!pane && !viewer) return layout;
-  return {
-    panes: pane ? [{ ...pane, ...full }] : [],
-    dividers: [],
-    agentViewers: viewer ? [{ ...viewer, ...full }] : [],
-  };
+  if (!pane) return layout;
+  return { panes: [{ ...pane, ...full }], dividers: [] };
 }
 
-/** Quantos panes a aba tem (terminais e visores de agente). */
+/** Quantos panes a aba tem. */
 export function paneCount(layout: PaneLayout): number {
-  return layout.panes.length + layout.agentViewers.length;
+  return layout.panes.length;
 }
 
 /** A cápsula "⤢ 1 de N" da aba maximizada; `null` sem zoom. */

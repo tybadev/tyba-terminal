@@ -205,7 +205,7 @@ import { GitScreen } from "./components/GitScreen";
 import { activeFile, allScreenEditors, closeTarget, screenOf, sideSlotView, sshTunnelTargets } from "./lib/screens";
 import { openGitScreen } from "./lib/gitScreen";
 import { PrDetailView } from "./components/PrDetailView";
-import { SubagentDetail, SubagentViewer } from "./components/SubagentViewer";
+import { SubagentDetail } from "./components/SubagentViewer";
 import { ForgePanel } from "./components/ForgePanel";
 import { PasteConfirmDialog } from "./components/PasteConfirmDialog";
 import { SnippetArgsDialog } from "./components/SnippetArgsDialog";
@@ -8661,27 +8661,6 @@ export default function App() {
                   {/* Onde o foco está: foco B (dono, 2026-11-18) — sem marca
                       no painel ativo; quem diz "é aqui" é o contraste dos
                       outros, apagados (`.tyba-pane[data-pane-dim]`). */}
-                  {paneLayout?.agentViewers.map((v) => {
-                    const owner = sessionById.get(v.session);
-                    return (
-                      <SubagentViewer
-                        key={v.pane}
-                        sessionId={v.session}
-                        snapshot={subagentsBySession.get(v.session) ?? null}
-                        sessionEnded={
-                          owner ? isFinishedStatus(owner.status) : true
-                        }
-                        rect={{
-                          left: v.x,
-                          top: v.y,
-                          width: v.w,
-                          height: v.h,
-                        }}
-                        onClose={() => void closePane(v.pane).catch(() => {})}
-                        onFocus={() => void focusPane(v.pane).catch(() => {})}
-                      />
-                    );
-                  })}
                   {paneDrag &&
                     (() => {
                       // Quadros Z3/Z4: o alvo acende (centro troca, borda

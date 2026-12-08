@@ -158,14 +158,10 @@ async fn wait_for_boot(boot: Arc<boot::BootGate>) -> bool {
 }
 
 /// As sessões que estão dentro de algum pane, em qualquer workspace ou tab.
-///
-/// `AgentViewer` conta junto com `Leaf`: os dois prendem uma sessão a um pane, e
-/// os dois podem estar em foco.
 fn pane_bound_sessions(layout: &layout::LayoutState) -> std::collections::HashSet<SessionId> {
     fn walk(node: &layout::PaneNode, out: &mut std::collections::HashSet<SessionId>) {
         match node {
-            layout::PaneNode::Leaf { session_id, .. }
-            | layout::PaneNode::AgentViewer { session_id, .. } => {
+            layout::PaneNode::Leaf { session_id, .. } => {
                 out.insert(*session_id);
             }
             layout::PaneNode::Split { first, second, .. } => {
@@ -815,22 +811,15 @@ pub(crate) fn coordinate_subagent_viewer(
 }
 
 /// Tick do recolhimento automático da gaveta (quadro 4D): o relógio mora no
-/// `SubagentTracker`; aqui só se emite o que venceu. Fecha junto os splits
-/// de viewer da sessão; o detalhe aberto na lateral (4E) fica.
+/// `SubagentTracker`; aqui só se emite o que venceu. O detalhe aberto na
+/// lateral (4E) fica.
 fn spawn_agents_panel_closer(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let state = app.state::<AppState>();
         let due = state.subagents.due_drawer_collapses(approvals::now_ms());
-        let mut changed = false;
         for drawer in due {
-            for pane in state.layout.agent_viewer_panes(drawer.session_id) {
-                changed |= state.layout.close_pane(pane).is_ok();
-            }
             let _ = app.emit(agent::subagents::EVENT_DRAWER_CHANGED, drawer);
-        }
-        if changed {
-            emit_layout(&app, &state);
         }
     });
 }
@@ -7728,18 +7717,12 @@ fn close_pane_now(
     state: &State<'_, AppState>,
     pane_id: layout::PaneId,
 ) -> Result<(), String> {
-    let viewer_session = state.layout.agent_viewer_session(pane_id);
-    if viewer_session.is_none() {
-        refuse_closing_elsewhere(state, |s| state.layout.pane_of_session(s) == Some(pane_id))?;
-    }
+    refuse_closing_elsewhere(state, |s| state.layout.pane_of_session(s) == Some(pane_id))?;
     let unbound = state
         .layout
         .close_pane(pane_id)
         .map_err(|e| e.to_string())?;
-    match viewer_session {
-        Some(session) => state.subagents.disarm_viewer(session),
-        None => dispose_shells(state, &unbound),
-    }
+    dispose_shells(state, &unbound);
     emit_layout(app, state);
     Ok(())
 }
@@ -9868,20 +9851,6 @@ fn agents_drawer_tab(
 #[tauri::command]
 fn agents_drawer_presence(state: State<'_, AppState>, session_id: SessionId, present: bool) {
     state.subagents.set_drawer_presence(session_id, present);
-}
-
-#[tauri::command]
-fn open_subagent_viewer(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    session_id: SessionId,
-) -> Result<(), String> {
-    state
-        .layout
-        .open_agent_viewer(session_id)
-        .map_err(|e| e.to_string())?;
-    emit_layout(&app, &state);
-    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -15053,7 +15022,6 @@ pub fn run() {
             other_instance_sessions,
             end_previous_session,
             reopen_shell_tab,
-            open_subagent_viewer,
             agents_drawer_list,
             agents_drawer_open,
             agents_drawer_collapse,
@@ -16811,36 +16779,26 @@ mod tests {
         }
     }
 
-    /// Split aninhado, tab que não é a ativa e pane de `AgentViewer` contam: o
-    /// que decide é estar preso a um pane, não estar visível agora.
+    /// Split aninhado e tab que não é a ativa contam: o que decide é estar
+    /// preso a um pane, não estar visível agora.
     #[test]
     fn as_sessoes_de_todos_os_panes_entram_no_corte() {
         let visible = uuid::Uuid::new_v4();
         let nested = uuid::Uuid::new_v4();
         let other_tab = uuid::Uuid::new_v4();
-        let viewer = uuid::Uuid::new_v4();
 
         let split = layout::PaneNode::Split {
             id: uuid::Uuid::new_v4(),
             split: layout::SplitKind::H,
             ratio: 0.5,
             first: Box::new(leaf(visible)),
-            second: Box::new(layout::PaneNode::Split {
-                id: uuid::Uuid::new_v4(),
-                split: layout::SplitKind::V,
-                ratio: 0.5,
-                first: Box::new(leaf(nested)),
-                second: Box::new(layout::PaneNode::AgentViewer {
-                    id: uuid::Uuid::new_v4(),
-                    session_id: viewer,
-                }),
-            }),
+            second: Box::new(leaf(nested)),
         };
         let layout = workspace_with(vec![split, leaf(other_tab)]);
 
         let bound = pane_bound_sessions(&layout);
-        assert_eq!(bound.len(), 4);
-        for id in [visible, nested, other_tab, viewer] {
+        assert_eq!(bound.len(), 3);
+        for id in [visible, nested, other_tab] {
             assert!(bound.contains(&id), "{id} ficou de fora");
         }
     }

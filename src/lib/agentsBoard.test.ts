@@ -179,25 +179,6 @@ describe("lugar no layout", () => {
     expect(places.get("s2")?.paneId).toBe("p2");
     expect(places.get("s1")?.tabId).toBe("t1");
   });
-
-  test("o visualizador de subagente não vira uma segunda linha da mesma sessão", () => {
-    const split: PaneNode = {
-      type: "split",
-      id: "p0",
-      split: "v",
-      ratio: 0.5,
-      first: leaf("p1", "s1"),
-      second: { type: "agentviewer", id: "p2", session_id: "s1" },
-    } as PaneNode;
-
-    const rows = buildRows(
-      [session("s1", running)],
-      layout([workspace("w1", "w", [tab("t1", split)])]),
-    ).managed;
-
-    expect(rows).toHaveLength(1);
-    expect(rows[0].place.paneId).toBe("p1");
-  });
 });
 
 describe("linhas do quadro", () => {
