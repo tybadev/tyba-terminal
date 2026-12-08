@@ -49,6 +49,8 @@
   window.addEventListener("unhandledrejection", (e) => push("rejection", describe(e.reason)));
 
   // ── papel e nome ───────────────────────────────────────────────────────
+  // A tag em maiúsculas também no XHTML (lá o `tagName` vem minúsculo).
+  const tagOf = (el) => String(el.localName || el.tagName || "").toUpperCase();
   const squash = (s) =>
     String(s || "")
       .replace(/\s+/g, " ")
@@ -131,7 +133,7 @@
   const roleOf = (el) => {
     const explicit = squash(el.getAttribute("role")).split(" ")[0];
     if (explicit) return explicit;
-    const tag = el.tagName;
+    const tag = tagOf(el);
     if (tag === "A" || tag === "AREA") return el.hasAttribute("href") ? "link" : "";
     if (tag === "INPUT") {
       const t = (el.getAttribute("type") || "text").toLowerCase();
@@ -163,7 +165,7 @@
       );
       if (t) return t;
     }
-    const tag = el.tagName;
+    const tag = tagOf(el);
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
       const type = (el.getAttribute("type") || "").toLowerCase();
       if (tag === "INPUT" && ["button", "submit", "reset"].includes(type))
@@ -183,7 +185,7 @@
   };
 
   const isPassword = (el) =>
-    el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "password";
+    tagOf(el) === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "password";
 
   const hrefOf = (el) => {
     const raw = el.getAttribute("href") || "";
@@ -211,7 +213,7 @@
     return el;
   };
   const target = (el) => {
-    const role = roleOf(el) || el.tagName.toLowerCase();
+    const role = roleOf(el) || tagOf(el).toLowerCase();
     return { role, name: nameOf(el, role).slice(0, MAX_NAME) };
   };
 
@@ -237,7 +239,7 @@
           if (t) add({ d: depth, role: "text", name: t.slice(0, MAX_TEXT) });
           continue;
         }
-        if (child.nodeType !== 1 || SKIP.has(child.tagName) || hidden(child)) continue;
+        if (child.nodeType !== 1 || SKIP.has(tagOf(child)) || hidden(child)) continue;
         const role = roleOf(child);
         if (!role) {
           walk(child, depth);
@@ -245,7 +247,7 @@
         }
         const n = { d: depth, role, name: nameOf(child, role).slice(0, MAX_NAME) };
         if (role === "heading") {
-          const lvl = Number(child.getAttribute("aria-level")) || Number(child.tagName.slice(1));
+          const lvl = Number(child.getAttribute("aria-level")) || Number(tagOf(child).slice(1));
           if (lvl) n.level = lvl;
         }
         if (role === "link") n.href = hrefOf(child);
@@ -257,10 +259,10 @@
         const expanded = child.getAttribute("aria-expanded");
         if (expanded) n.expanded = expanded === "true";
         if (isPassword(child)) n.secret = true;
-        else if (child.tagName === "INPUT" || child.tagName === "TEXTAREA") {
+        else if (tagOf(child) === "INPUT" || tagOf(child) === "TEXTAREA") {
           if (role === "textbox" || role === "searchbox" || role === "spinbutton")
             n.value = String(child.value || "").slice(0, MAX_VALUE);
-        } else if (child.tagName === "SELECT") {
+        } else if (tagOf(child) === "SELECT") {
           n.value = squash([...child.selectedOptions].map((o) => o.text).join(", ")).slice(
             0,
             MAX_VALUE,
@@ -330,7 +332,7 @@
     const el = element(a.ref);
     usable(el);
     const text = String(a.text || "");
-    const tag = el.tagName;
+    const tag = tagOf(el);
     const typed = target(el);
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     if (typeof el.focus === "function") el.focus({ preventScroll: true });
@@ -390,6 +392,8 @@
   const MAX_SCAN_ITEMS = MAX_NODES;
   const MAX_SCAN_WALK = 50000;
   const MAX_FRAME_DEPTH = 3;
+  // Teto de todo o texto das partes juntas (cada parte tem MAX_PAGE_TEXT).
+  const MAX_TEXT_TOTAL = 1000000;
   const box = (r) => ({
     x: Math.round(r.left),
     y: Math.round(r.top),
@@ -407,12 +411,12 @@
   // Um passo do seletor: tag, até duas classes legíveis e, com irmão igual,
   // a posição entre os do mesmo tipo.
   const step = (el) => {
-    let s = el.tagName.toLowerCase();
+    let s = tagOf(el).toLowerCase();
     const classes = [...el.classList].filter((c) => CLASS_OK.test(c)).slice(0, 2);
     for (const c of classes) s += `.${CSS.escape(c)}`;
     const parent = el.parentElement;
     if (parent && [...parent.children].filter((c) => c.matches(s)).length > 1) {
-      const sameTag = [...parent.children].filter((c) => c.tagName === el.tagName);
+      const sameTag = [...parent.children].filter((c) => tagOf(c) === tagOf(el));
       s += `:nth-of-type(${sameTag.indexOf(el) + 1})`;
     }
     return s;
@@ -453,7 +457,7 @@
     const hit = document.elementFromPoint(x, y);
     if (!hit || hit === document.documentElement) throw fail("offscreen");
     const el = meant(hit);
-    const role = roleOf(el) || el.tagName.toLowerCase();
+    const role = roleOf(el) || tagOf(el).toLowerCase();
     const name = (nameOf(el, role) || (isPassword(el) ? "" : textOf(el))).slice(0, MAX_NAME);
     return { role, name, rect: box(el.getBoundingClientRect()), selector: selectorOf(el) };
   };
@@ -467,7 +471,6 @@
   const sensitive = () => {
     const covers = [];
     const fields = [];
-    const texts = [];
     let walked = 0;
     let capped = false;
     const inView = (r) =>
@@ -500,15 +503,37 @@
       );
     };
     const FIELD = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+    // Conteúdo embutido que o mundo isolado não percorre: coberto inteiro.
+    const OPAQUE = new Set(["OBJECT", "EMBED"]);
+    // O texto de cada parte (página, iframe, shadow root) com teto próprio;
+    // passou do teto total, o core avisa (C6) sem ler o resto.
+    const texts = [];
+    let textTotal = 0;
+    let textCapped = false;
+    const addText = (t) => {
+      const part = String(t || "").slice(0, MAX_PAGE_TEXT);
+      if (!part) return;
+      if (textTotal + part.length > MAX_TEXT_TOTAL) {
+        textCapped = true;
+        return;
+      }
+      textTotal += part.length;
+      texts.push(part);
+    };
+    // Um elemento que a página escala, gira ou aproxima (transform ou zoom,
+    // nele ou num ancestral): o retângulo na tela não bate com o tamanho do
+    // layout.
+    const scaled = (el, r) =>
+      Math.abs(r.width - el.offsetWidth) > 1 || Math.abs(r.height - el.offsetHeight) > 1;
     const field = (el, off) => {
-      if (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "hidden") return;
+      if (tagOf(el) === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "hidden") return;
       const r = shift(el.getBoundingClientRect(), off);
       if (!inView(r)) return;
       if (secretKind(el)) return add(covers, box(r));
       const value =
-        el.tagName === "SELECT"
+        tagOf(el) === "SELECT"
           ? [...el.selectedOptions].map((o) => o.text).join(", ")
-          : el.tagName === "INPUT" || el.tagName === "TEXTAREA"
+          : tagOf(el) === "INPUT" || tagOf(el) === "TEXTAREA"
             ? String(el.value || "")
             : String(el.textContent || "");
       if (value.trim()) add(fields, { rect: box(r), value: value.slice(0, MAX_VALUE * 10) });
@@ -525,14 +550,21 @@
         doc = null;
       }
       if (!doc || !doc.documentElement || depth >= MAX_FRAME_DEPTH) return add(covers, box(r));
-      // O conteúdo começa dentro da borda e do padding do iframe.
+      // Iframe escalado (transform, zoom): as posições de dentro não batem
+      // com a tela. Falha fechado: cobre inteiro.
       const cs = getComputedStyle(el);
+      const padL = parseFloat(cs.paddingLeft) || 0;
+      const padR = parseFloat(cs.paddingRight) || 0;
+      const view = doc.defaultView;
+      const innerW = el.clientWidth - padL - padR;
+      if (scaled(el, r) || !view || Math.abs(view.innerWidth - innerW) > 1) return add(covers, box(r));
+      // O conteúdo começa dentro da borda e do padding do iframe.
       const inner = {
-        x: r.left + el.clientLeft + (parseFloat(cs.paddingLeft) || 0),
+        x: r.left + el.clientLeft + padL,
         y: r.top + el.clientTop + (parseFloat(cs.paddingTop) || 0),
       };
       walk(doc.documentElement, inner, depth + 1);
-      if (doc.body) texts.push(textOf(doc.body));
+      if (doc.body) addText(textOf(doc.body));
     };
     // Todo elemento do documento e dos shadow roots abertos, com teto.
     const walk = (root, off, depth) => {
@@ -544,25 +576,32 @@
           return;
         }
         if (node.nodeType === 1) {
-          if (FIELD.has(node.tagName) || node.hasAttribute("contenteditable")) field(node, off);
-          if (node.tagName === "IFRAME" || node.tagName === "FRAME") frame(node, off, depth);
+          if (FIELD.has(tagOf(node)) || node.hasAttribute("contenteditable")) field(node, off);
+          const tag = tagOf(node);
+          if (tag === "IFRAME" || tag === "FRAME") frame(node, off, depth);
+          if (OPAQUE.has(tag)) {
+            const r = shift(node.getBoundingClientRect(), off);
+            if (inView(r)) add(covers, box(r));
+          }
           if (node.shadowRoot) {
             stack.push(node.shadowRoot);
-            texts.push(squash(node.shadowRoot.textContent));
+            addText(squash(node.shadowRoot.textContent));
           }
         }
         for (let c = node.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
       }
     };
-    walk(document.documentElement, { x: 0, y: 0 }, 0);
     const body = document.body || document.documentElement;
+    addText(textOf(body));
+    walk(document.documentElement, { x: 0, y: 0 }, 0);
     return {
       viewport: { w: innerWidth, h: innerHeight },
       scroll: { x: scrollX, y: scrollY },
       covers,
       fields,
       capped,
-      text: [textOf(body), ...texts].join("\n").slice(0, MAX_PAGE_TEXT),
+      text: texts.join("\n"),
+      textCapped,
     };
   };
 

@@ -78,7 +78,7 @@ const HARD = `<!doctype html><html><head><style>
   #host { position: absolute; left: 10px; top: 10px; width: 300px; height: 40px; }
   #shown { position: absolute; left: 10px; top: 60px; width: 200px; height: 30px; }
   iframe { position: absolute; border: 0; padding: 0; width: 300px; height: 100px; }
-  #same { left: 10px; top: 120px; }
+  #same { left: 10px; top: 120px; border: 3px solid black; padding: 5px; }
   #other { left: 10px; top: 260px; }
 </style></head><body>
   <div id="host"></div>
@@ -114,11 +114,72 @@ const MANY = `<!doctype html><html><body>
 
 type Rect = { x: number; y: number; w: number; h: number };
 
-const run = async (html: string = PAGE) => {
+// Iframes que a página escala (no próprio iframe ou num ancestral) e
+// conteúdo embutido (object, embed): cobertos inteiros.
+const FRAMES = `<!doctype html><html><head><style>
+  body { margin: 0; }
+  .abs { position: absolute; }
+  iframe { border: 0; padding: 0; width: 300px; height: 100px; }
+</style></head><body>
+  <iframe id="scaled" class="abs" style="left:10px;top:10px;transform:scale(0.5);transform-origin:0 0"
+    srcdoc="<body style='margin:0'><input autocomplete='cc-number' value='4111111111111111'></body>"></iframe>
+  <div class="abs" style="left:10px;top:100px;transform:scale(0.5);transform-origin:0 0">
+    <iframe srcdoc="<body style='margin:0'><input autocomplete='cc-number' value='4111111111111111'></body>"></iframe>
+  </div>
+  <object class="abs" data="data:text/html,x" style="left:10px;top:200px;width:100px;height:50px"></object>
+  <embed class="abs" src="data:text/html,x" style="left:10px;top:300px;width:100px;height:50px">
+  <pre id="out"></pre>
+  <script>${ISOLATED}</script>
+  <script>
+    window.addEventListener("load", async () => {
+      const r = { sensitive: await __orbit.run("sensitive", {}) };
+      document.getElementById("out").textContent = JSON.stringify(r);
+    });
+  </script>
+</body></html>`;
+
+// Página longa: o token dentro do shadow root fica além dos primeiros
+// 20000 caracteres e ainda assim chega ao core (aviso do C6).
+const LONG = `<!doctype html><html><body>
+  <p>${"texto de enchimento ".repeat(2000)}</p>
+  <div id="host"></div>
+  <pre id="out"></pre>
+  <script>
+    document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
+      "<p>chave sk-ant-api03-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC</p>";
+  </script>
+  <script>${ISOLATED}</script>
+  <script>
+    (async () => {
+      const r = { sensitive: await __orbit.run("sensitive", {}) };
+      document.getElementById("out").textContent = JSON.stringify(r);
+    })();
+  </script>
+</body></html>`;
+
+// XHTML: o `tagName` vem em minúsculas; o script vem de arquivo (o XML não
+// aceita o script inline cru).
+const XHTML = `<?xml version="1.0"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head></head><body style="margin:0">
+<input autocomplete="cc-number" style="box-sizing:border-box;position:absolute;left:0;top:0;width:200px;height:30px" value="4111111111111111"/>
+<input type="password" style="box-sizing:border-box;position:absolute;left:0;top:40px;width:200px;height:30px" value="x"/>
+<iframe src="data:text/html,x" style="position:absolute;left:0;top:100px;width:200px;height:100px;border:0"></iframe>
+<pre id="out"></pre>
+<script src="iso.js"></script>
+<script><![CDATA[
+  window.addEventListener("load", async () => {
+    const r = { sensitive: await __orbit.run("sensitive", {}) };
+    document.getElementById("out").textContent = JSON.stringify(r);
+  });
+]]></script>
+</body></html>`;
+
+const run = async (html: string = PAGE, name = "page.html") => {
   const dir = mkdtempSync(join(tmpdir(), "tyba-isolated-"));
   try {
-    const page = join(dir, "page.html");
+    const page = join(dir, name);
     writeFileSync(page, html);
+    writeFileSync(join(dir, "iso.js"), ISOLATED);
     const proc = Bun.spawn(
       [
         chrome!,
@@ -194,11 +255,40 @@ describe.if(!!chrome)("isolated.js · Design Mode", () => {
       { x: 10, y: 260, w: 300, h: 100 },
     ]);
     // O iframe da mesma origem é percorrido: o campo dele vem na posição da
-    // janela de cima, com o valor (o core cobre pela redação).
+    // janela de cima (canto + borda 3 + padding 5 + posição), com o valor
+    // (o core cobre pela redação).
     const tok = s.fields.find((f: { value: string }) => f.value.startsWith("sk-ant-"));
-    expect(tok.rect).toEqual({ x: 15, y: 127, w: 200, h: 30 });
+    expect(tok.rect).toEqual({ x: 23, y: 135, w: 200, h: 30 });
     expect(JSON.stringify(s)).not.toContain("hunter2");
     expect(JSON.stringify(s)).not.toContain("segredo");
+  }, 30_000);
+
+  test("iframe escalado, num ancestral escalado, object e embed: cobertos inteiros", async () => {
+    const s = (await run(FRAMES)).sensitive.ok;
+    const covers = [...s.covers].sort((a: Rect, b: Rect) => a.y - b.y);
+    expect(covers).toEqual([
+      { x: 10, y: 10, w: 150, h: 50 },
+      { x: 10, y: 100, w: 150, h: 50 },
+      { x: 10, y: 200, w: 100, h: 50 },
+      { x: 10, y: 300, w: 100, h: 50 },
+    ]);
+    expect(JSON.stringify(s)).not.toContain("4111111111111111");
+  }, 30_000);
+
+  test("página longa: o token do shadow root chega ao core", async () => {
+    const s = (await run(LONG)).sensitive.ok;
+    expect(s.text).toContain("sk-ant-api03-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
+    expect(s.textCapped).toBe(false);
+  }, 30_000);
+
+  test("XHTML: acha campo e iframe com tag minúscula", async () => {
+    const s = (await run(XHTML, "page.xhtml")).sensitive.ok;
+    const covers = [...s.covers].sort((a: Rect, b: Rect) => a.y - b.y);
+    expect(covers).toEqual([
+      { x: 0, y: 0, w: 200, h: 30 },
+      { x: 0, y: 40, w: 200, h: 30 },
+      { x: 0, y: 100, w: 200, h: 100 },
+    ]);
   }, 30_000);
 
   test("campos demais: a leitura avisa que passou do teto", async () => {

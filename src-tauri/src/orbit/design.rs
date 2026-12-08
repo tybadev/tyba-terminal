@@ -232,9 +232,11 @@ impl Shape {
 }
 
 /// As marcas cabem: 1 a [`MAX_MARKS`], números únicos de 1 a 9, nota até
-/// [`MAX_NOTE_CHARS`], coordenadas finitas e dentro da página (`w` × `h`
-/// px CSS, com a folga [`MARK_SLACK`]): coordenada absurda travaria o
-/// desenho ou estouraria a memória.
+/// [`MAX_NOTE_CHARS`], coordenadas finitas e não absurdas: ponto desenhado
+/// pelo dono dentro da página (`w` × `h` px CSS, com a folga
+/// [`MARK_SLACK`]); retângulo de elemento ou caixa que cruza a janela (pode
+/// ser maior que ela: `body`, seção longa, página rolada) e com todo valor
+/// até [`MAX_COORD`].
 pub fn check_marks(marks: &[Mark], w: f64, h: f64) -> Result<(), String> {
     if marks.is_empty() {
         return Err("nenhuma marca: marque algo na página antes de mandar".into());
@@ -260,23 +262,75 @@ pub fn check_marks(marks: &[Mark], w: f64, h: f64) -> Result<(), String> {
     Ok(())
 }
 
-/// Quanto uma marca pode passar da borda da página (px CSS).
+/// Quanto um ponto da marca pode passar da borda da página (px CSS).
 pub const MARK_SLACK: f64 = 64.0;
+/// Teto de qualquer coordenada ou medida de retângulo (px CSS): acima disso
+/// é absurdo, não página.
+pub const MAX_COORD: f64 = 1e6;
+
+impl Rect {
+    fn sane(&self) -> bool {
+        [self.x, self.y, self.w, self.h]
+            .iter()
+            .all(|v| v.abs() <= MAX_COORD)
+    }
+
+    /// Cruza a janela `w` × `h` (com a folga).
+    fn crosses(&self, w: f64, h: f64) -> bool {
+        self.x < w + MARK_SLACK
+            && self.x + self.w > -MARK_SLACK
+            && self.y < h + MARK_SLACK
+            && self.y + self.h > -MARK_SLACK
+    }
+
+    /// A parte do retângulo dentro da janela (o que se desenha e recorta).
+    fn clamp_to(&self, w: f64, h: f64) -> Rect {
+        let x0 = self.x.clamp(0.0, w);
+        let y0 = self.y.clamp(0.0, h);
+        let x1 = (self.x + self.w).clamp(0.0, w);
+        let y1 = (self.y + self.h).clamp(0.0, h);
+        Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
+    }
+}
 
 impl Shape {
-    /// Todo ponto da marca fica na página, com a folga.
+    /// Nada absurdo na marca (ver [`check_marks`]).
     fn inside(&self, w: f64, h: f64) -> bool {
-        let x = |v: f64| (-MARK_SLACK..=w + MARK_SLACK).contains(&v);
-        let y = |v: f64| (-MARK_SLACK..=h + MARK_SLACK).contains(&v);
-        let rect = |r: &Rect| x(r.x) && y(r.y) && x(r.x + r.w) && y(r.y + r.h);
-        let point = |p: &Point| x(p.x) && y(p.y);
+        let point = |p: &Point| {
+            (-MARK_SLACK..=w + MARK_SLACK).contains(&p.x)
+                && (-MARK_SLACK..=h + MARK_SLACK).contains(&p.y)
+        };
+        let rect = |r: &Rect| r.sane() && r.crosses(w, h);
         match self {
             Shape::Element { element } => rect(&element.rect),
             Shape::Box { rect: r } => rect(r),
+            // O alvo da seta pode ser maior que a janela; a ponta está nela.
             Shape::Arrow { from, to, target } => {
-                point(from) && point(to) && target.as_ref().is_none_or(|t| rect(&t.rect))
+                point(from) && point(to) && target.as_ref().is_none_or(|t| t.rect.sane())
             }
             Shape::Text { at } => point(at),
+        }
+    }
+
+    /// A marca como se desenha: retângulo de elemento ou caixa cortado à
+    /// janela (o texto do recorte segue com o retângulo da página).
+    fn clamped(&self, w: f64, h: f64) -> Shape {
+        match self {
+            Shape::Element { element } => Shape::Element {
+                element: PageElement {
+                    rect: element.rect.clamp_to(w, h),
+                    ..element.clone()
+                },
+            },
+            Shape::Box { rect } => Shape::Box {
+                rect: rect.clamp_to(w, h),
+            },
+            other => other.clone(),
         }
     }
 }
@@ -314,6 +368,10 @@ pub struct PageScan {
     /// A leitura passou de um teto do `isolated.js`.
     #[serde(default)]
     pub capped: bool,
+    /// O texto passou do teto total: não foi lido inteiro, e o aviso do C6
+    /// acende (falha fechado).
+    #[serde(default, rename = "textCapped")]
+    pub text_capped: bool,
 }
 
 impl PageScan {
@@ -376,7 +434,8 @@ impl PageScan {
 
     /// Algo à vista que a redação pega (o aviso do C6).
     pub fn sensitive(&self) -> bool {
-        redact::contains_secret(&self.text)
+        self.text_capped
+            || redact::contains_secret(&self.text)
             || self
                 .fields
                 .iter()
@@ -808,8 +867,12 @@ pub fn cut(frozen: &Frozen, marks: &[Mark], only_marks: bool) -> Result<Clip, Cu
         y: p.y * s,
     };
     let t = (2.0 * s).max(2.0);
-    for m in &marks {
-        match &m.shape {
+    let drawn: Vec<(u8, Shape)> = marks
+        .iter()
+        .map(|m| (m.n, m.shape.clamped(frozen.css_width, frozen.css_height)))
+        .collect();
+    for (_, shape) in &drawn {
+        match shape {
             Shape::Element { element } => img.outline(scaled(element.rect, s), t, None, MARK),
             Shape::Box { rect } => img.outline(scaled(*rect, s), t, Some(6.0 * s), MARK),
             Shape::Arrow { from, to, .. } => {
@@ -828,8 +891,8 @@ pub fn cut(frozen: &Frozen, marks: &[Mark], only_marks: bool) -> Result<Clip, Cu
             Shape::Text { .. } => {}
         }
     }
-    for m in &marks {
-        img.badge(px(m.shape.badge()), m.n, s);
+    for (n, shape) in &drawn {
+        img.badge(px(shape.badge()), *n, s);
     }
     let full = Rect {
         x: 0.0,
@@ -840,8 +903,8 @@ pub fn cut(frozen: &Frozen, marks: &[Mark], only_marks: bool) -> Result<Clip, Cu
     let (img, area) = if only_marks {
         let badge = 9.0;
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for m in &marks {
-            let b = m.shape.bounds();
+        for (_, shape) in &drawn {
+            let b = shape.bounds();
             x0 = x0.min(b.x - badge);
             y0 = y0.min(b.y - badge);
             x1 = x1.max(b.x + b.w + badge);
@@ -1061,6 +1124,18 @@ pub fn save_clip(graph_dir: &str, png: &[u8]) -> Result<PathBuf, String> {
     if !std::fs::symlink_metadata(&ignore).is_ok_and(|m| m.is_file()) {
         return Err("a pasta de recortes ficou sem .gitignore, o recorte não foi gravado".into());
     }
+    // O `.gitignore` que já existe é do dono e não é reescrito; sem uma
+    // linha `*`, o recorte iria para o git: não grava.
+    let ignores_all = crate::config::fsguard::read_capped(&dir, &ignore, 64 * 1024)
+        .ok()
+        .flatten()
+        .is_some_and(|t| t.lines().any(|l| l.trim() == "*"));
+    if !ignores_all {
+        return Err(
+            "o .gitignore da pasta de recortes não tem a linha `*`: o recorte iria para o git e não foi gravado"
+                .into(),
+        );
+    }
     let mut last = String::new();
     for _ in 0..5 {
         let name = next_clip_name(&dir)?;
@@ -1232,6 +1307,7 @@ mod tests {
             fields,
             text: text.into(),
             capped: false,
+            text_capped: false,
         }
     }
 
@@ -2002,5 +2078,87 @@ mod tests {
             default_target(&g, "web", Some("back"), None).as_deref(),
             Some("front")
         );
+    }
+
+    // ── segunda rodada do gate ──────────────────────────────────────────
+
+    #[test]
+    fn marks_on_elements_bigger_than_the_window_are_kept_and_clamped() {
+        let f = frozen(white(200, 100), 200.0, 100.0);
+        // Elemento de 3000 px de altura começando acima da janela (página
+        // rolada): vale, e o contorno fica na borda da janela.
+        let tall = Mark {
+            n: 1,
+            shape: Shape::Element {
+                element: el("main", "", r(20.0, -1000.0, 100.0, 3000.0), "main"),
+            },
+            note: String::new(),
+        };
+        let clip = cut(&f, std::slice::from_ref(&tall), false).unwrap();
+        let img = Rgba::decode(&clip.png).unwrap();
+        assert_eq!(img.pixel(20, 50), MARK, "borda esquerda dentro da janela");
+        assert_eq!(img.pixel(119, 50), MARK, "borda direita dentro da janela");
+        assert_eq!(img.pixel(70, 50), [255; 4]);
+        // O texto segue com o retângulo da página.
+        assert!(clip_body(&clip, false).contains("main"));
+        // A seta que aponta para um elemento assim também vale.
+        let arrow = Mark {
+            n: 2,
+            shape: Shape::Arrow {
+                from: Point { x: 150.0, y: 10.0 },
+                to: Point { x: 60.0, y: 50.0 },
+                target: Some(el("section", "", r(0.0, -500.0, 200.0, 3000.0), "section")),
+            },
+            note: String::new(),
+        };
+        assert!(cut(&f, &[tall.clone(), arrow], false).is_ok());
+        // Só a área das marcas: o recorte fica dentro da janela.
+        let only = cut(&f, &[tall], true).unwrap();
+        assert!(only.area.y >= 0.0 && only.area.y + only.area.h <= 100.0);
+        // Absurdo continua recusado: retângulo fora da janela ou gigante.
+        let away = Mark {
+            n: 1,
+            shape: Shape::Box {
+                rect: r(0.0, 5000.0, 10.0, 10.0),
+            },
+            note: String::new(),
+        };
+        assert!(cut(&f, &[away], false).is_err());
+        let giant = Mark {
+            n: 1,
+            shape: Shape::Element {
+                element: el("div", "", r(0.0, 0.0, 10.0, 2e6), "div"),
+            },
+            note: String::new(),
+        };
+        assert!(cut(&f, &[giant], false).is_err());
+    }
+
+    #[test]
+    fn text_over_the_total_ceiling_turns_the_warning_on() {
+        let mut s = scan(10.0, 10.0, vec![], vec![], "nada aqui");
+        assert!(!s.sensitive());
+        s.text_capped = true;
+        assert!(s.sensitive());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_owner_gitignore_without_star_is_kept_and_nothing_is_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let recortes = tmp.path().join(CLIPS_DIR);
+        std::fs::create_dir_all(&recortes).unwrap();
+        std::fs::write(recortes.join(".gitignore"), "*.tmp\n").unwrap();
+        let err = save_clip(dir, b"png").unwrap_err();
+        assert!(err.contains("linha `*`"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(recortes.join(".gitignore")).unwrap(),
+            "*.tmp\n"
+        );
+        assert!(!recortes.join("recorte-1.png").exists());
+        // Com a linha `*` (mesmo com espaço em volta), grava.
+        std::fs::write(recortes.join(".gitignore"), "*.tmp\n  *  \n").unwrap();
+        assert!(save_clip(dir, b"png").is_ok());
     }
 }
