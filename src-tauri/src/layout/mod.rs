@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -125,16 +125,6 @@ impl PaneNode {
             PaneNode::Split { first, second, .. } => first
                 .find_leaf_by_session(session)
                 .or_else(|| second.find_leaf_by_session(session)),
-        }
-    }
-
-    fn find_pane_of_session(&self, session: SessionId) -> Option<PaneId> {
-        match self {
-            PaneNode::Leaf { id, session_id } if *session_id == session => Some(*id),
-            PaneNode::Leaf { .. } => None,
-            PaneNode::Split { first, second, .. } => first
-                .find_pane_of_session(session)
-                .or_else(|| second.find_pane_of_session(session)),
         }
     }
 
@@ -1846,7 +1836,7 @@ fn find_session_any_pane(workspaces: &[Workspace], session: SessionId) -> Option
         w.tabs.iter().find_map(|t| {
             t.root
                 .as_ref()
-                .and_then(|r| r.find_pane_of_session(session))
+                .and_then(|r| r.find_leaf_by_session(session))
         })
     })
 }
@@ -1969,17 +1959,25 @@ pub fn workspaces_to_rows(workspaces: &[Workspace]) -> LayoutRows {
     rows
 }
 
-fn build_node(id: &str, panes: &[PaneRow]) -> Option<PaneNode> {
+/// Uma subárvore lida do store: viva, ou vazia depois da poda das linhas
+/// aposentadas (com os ids podados, para o foco achar quem ficou no lugar).
+type Built = Result<PaneNode, Vec<PaneId>>;
+
+/// `None` é linha malformada. Viewer aposentado vira subárvore vazia; split
+/// com um filho vazio vira o outro, e com os dois vazios fica vazio e sobe.
+/// `moved` recebe, de cada pane podado, a folha que tomou o lugar dele.
+fn build_node(id: &str, panes: &[PaneRow], moved: &mut HashMap<PaneId, PaneId>) -> Option<Built> {
     let row = panes.iter().find(|p| p.id == id)?;
     let pane_id = Uuid::parse_str(&row.id).ok()?;
     match row.split.as_deref() {
         None => {
             let session = row.session_id.as_deref()?;
-            Some(PaneNode::Leaf {
+            Some(Ok(PaneNode::Leaf {
                 id: pane_id,
                 session_id: Uuid::parse_str(session).ok()?,
-            })
+            }))
         }
+        Some(RETIRED_AGENT_VIEWER_ROW) => Some(Err(vec![pane_id])),
         Some(kind) => {
             let kind = SplitKind::parse(kind)?;
             let mut children: Vec<&PaneRow> = panes
@@ -1990,20 +1988,26 @@ fn build_node(id: &str, panes: &[PaneRow]) -> Option<PaneNode> {
             if children.len() != 2 {
                 return None;
             }
-            let retired = |p: &PaneRow| p.split.as_deref() == Some(RETIRED_AGENT_VIEWER_ROW);
-            match (retired(children[0]), retired(children[1])) {
-                (false, true) => return build_node(&children[0].id, panes),
-                (true, false) => return build_node(&children[1].id, panes),
-                _ => {}
-            }
-            let first = build_node(&children[0].id, panes)?;
-            let second = build_node(&children[1].id, panes)?;
-            Some(PaneNode::Split {
-                id: pane_id,
-                split: kind,
-                ratio: row.ratio.unwrap_or(0.5).clamp(MIN_RATIO, MAX_RATIO),
-                first: Box::new(first),
-                second: Box::new(second),
+            let first = build_node(&children[0].id, panes, moved)?;
+            let second = build_node(&children[1].id, panes, moved)?;
+            Some(match (first, second) {
+                (Ok(first), Ok(second)) => Ok(PaneNode::Split {
+                    id: pane_id,
+                    split: kind,
+                    ratio: row.ratio.unwrap_or(0.5).clamp(MIN_RATIO, MAX_RATIO),
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (Ok(only), Err(pruned)) | (Err(pruned), Ok(only)) => {
+                    let heir = only.first_leaf();
+                    moved.extend(pruned.into_iter().map(|p| (p, heir)));
+                    Ok(only)
+                }
+                (Err(mut a), Err(b)) => {
+                    a.extend(b);
+                    a.push(pane_id);
+                    Err(a)
+                }
             })
         }
     }
@@ -2042,11 +2046,15 @@ fn build_tab(row: &TabRow, panes: &[PaneRow], valid: &HashSet<SessionId>) -> Opt
     let root_row = panes
         .iter()
         .find(|p| p.tab_id == row.id && p.parent_id.is_none())?;
-    let root = build_node(&root_row.id, panes)?.retain_sessions(valid)?;
+    let mut moved = HashMap::new();
+    let root = build_node(&root_row.id, panes, &mut moved)?
+        .ok()?
+        .retain_sessions(valid)?;
     let active_pane = row
         .active_pane
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok())
+        .map(|id| moved.get(&id).copied().unwrap_or(id))
         .filter(|id| root.contains(*id))
         .unwrap_or_else(|| root.first_leaf());
     Some(Tab {
@@ -3218,60 +3226,154 @@ mod tests {
         assert!(mgr.state().workspaces.is_empty());
     }
 
-    /// Layout salvo com o pane de viewer aposentado: a linha `agent` some no
-    /// load, o split vira o pane do terminal e a sessão continua no layout.
-    #[test]
-    fn retired_agent_viewer_row_collapses_into_the_terminal_on_load() {
+    /// Uma linha de pane sintética: `(id, pai, posição, split, ratio, sessão)`.
+    type LegacyRow = (
+        PaneId,
+        Option<PaneId>,
+        Option<i64>,
+        Option<&'static str>,
+        Option<f64>,
+        Option<SessionId>,
+    );
+
+    /// Grava no store a aba única de `sessions[0]` com os panes trocados por
+    /// `panes` e o foco em `active`, e devolve a aba como o load a monta.
+    fn load_legacy_tab(sessions: &[SessionId], panes: &[LegacyRow], active: PaneId) -> Tab {
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let s = sid();
-        let leaf = {
-            let mgr = LayoutManager::new(Arc::clone(&store));
-            mgr.create_workspace("api", None, s).unwrap();
-            mgr.pane_of_session(s).unwrap()
-        };
+        LayoutManager::new(Arc::clone(&store))
+            .create_workspace("api", None, sessions[0])
+            .unwrap();
         let mut rows = store.load_layout().unwrap();
         let tab_id = rows.tabs[0].id.clone();
-        let split = Uuid::new_v4().to_string();
-        let viewer = Uuid::new_v4().to_string();
-        let leaf_row = rows
-            .panes
-            .iter_mut()
-            .find(|p| p.id == leaf.to_string())
-            .unwrap();
-        leaf_row.parent_id = Some(split.clone());
-        leaf_row.position = Some(0);
-        rows.panes.push(PaneRow {
-            id: split.clone(),
-            tab_id: tab_id.clone(),
-            parent_id: None,
-            split: Some("v".into()),
-            ratio: Some(0.62),
-            position: None,
-            session_id: None,
-        });
-        rows.panes.push(PaneRow {
-            id: viewer.clone(),
-            tab_id,
-            parent_id: Some(split),
-            split: Some(RETIRED_AGENT_VIEWER_ROW.into()),
-            ratio: None,
-            position: Some(1),
-            session_id: Some(s.to_string()),
-        });
-        rows.tabs[0].active_pane = Some(viewer);
+        rows.panes = panes
+            .iter()
+            .map(|&(id, parent, position, split, ratio, session)| PaneRow {
+                id: id.to_string(),
+                tab_id: tab_id.clone(),
+                parent_id: parent.map(|p| p.to_string()),
+                split: split.map(str::to_string),
+                ratio,
+                position,
+                session_id: session.map(|s| s.to_string()),
+            })
+            .collect();
+        rows.tabs[0].active_pane = Some(active.to_string());
         store.save_layout(&rows).unwrap();
 
         let mgr = LayoutManager::new(store);
-        mgr.load(&HashSet::from([s]));
-        let tab = &active_ws(&mgr).tabs[0];
+        mgr.load(&sessions.iter().copied().collect());
+        let ws = active_ws(&mgr);
+        assert_eq!(ws.tabs.len(), 1, "a aba não pode sumir");
+        ws.tabs[0].clone()
+    }
+
+    fn leaf(id: PaneId, session_id: SessionId) -> PaneNode {
+        PaneNode::Leaf { id, session_id }
+    }
+
+    const VIEWER: Option<&str> = Some(RETIRED_AGENT_VIEWER_ROW);
+
+    /// Layout salvo com o pane de viewer aposentado: a linha `agent` some no
+    /// load, o split vira o pane do terminal e o foco que estava no viewer cai
+    /// nele.
+    #[test]
+    fn retired_agent_viewer_row_collapses_into_the_terminal_on_load() {
+        let s = sid();
+        let (split, a, v) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let tab = load_legacy_tab(
+            &[s],
+            &[
+                (split, None, None, Some("v"), Some(0.62), None),
+                (a, Some(split), Some(0), None, None, Some(s)),
+                (v, Some(split), Some(1), VIEWER, None, Some(s)),
+            ],
+            v,
+        );
+        assert_eq!(tab.root, Some(leaf(a, s)));
+        assert_eq!(tab.active_pane, Some(a));
+    }
+
+    #[test]
+    fn retired_agent_viewer_as_first_child_collapses_into_its_sibling() {
+        let s = sid();
+        let (split, a, v) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let tab = load_legacy_tab(
+            &[s],
+            &[
+                (split, None, None, Some("v"), Some(0.5), None),
+                (v, Some(split), Some(0), VIEWER, None, Some(s)),
+                (a, Some(split), Some(1), None, None, Some(s)),
+            ],
+            v,
+        );
+        assert_eq!(tab.root, Some(leaf(a, s)));
+        assert_eq!(tab.active_pane, Some(a));
+    }
+
+    /// `Split(H, A, Split(V, VA, VB))`: o split de dois viewers fica vazio e
+    /// sobe, e o pai vira o terminal A em vez de derrubar a aba.
+    #[test]
+    fn split_of_two_retired_viewers_collapses_into_the_terminal_above() {
+        let s = sid();
+        let (root, inner) = (Uuid::new_v4(), Uuid::new_v4());
+        let (a, va, vb) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let tab = load_legacy_tab(
+            &[s],
+            &[
+                (root, None, None, Some("h"), Some(0.5), None),
+                (a, Some(root), Some(0), None, None, Some(s)),
+                (inner, Some(root), Some(1), Some("v"), Some(0.5), None),
+                (va, Some(inner), Some(0), VIEWER, None, Some(s)),
+                (vb, Some(inner), Some(1), VIEWER, None, Some(s)),
+            ],
+            vb,
+        );
+        assert_eq!(tab.root, Some(leaf(a, s)));
+        assert_eq!(tab.active_pane, Some(a));
+    }
+
+    /// Viewer no fundo da árvore: só o split dele colapsa, e os ancestrais
+    /// mantêm tipo e ratio.
+    #[test]
+    fn deep_retired_viewer_keeps_the_ancestors_ratios() {
+        let (sa, sb, sc) = (sid(), sid(), sid());
+        let (root, mid, low) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (a, b, c, v) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let tab = load_legacy_tab(
+            &[sa, sb, sc],
+            &[
+                (root, None, None, Some("h"), Some(0.3), None),
+                (a, Some(root), Some(0), None, None, Some(sa)),
+                (mid, Some(root), Some(1), Some("v"), Some(0.7), None),
+                (b, Some(mid), Some(0), None, None, Some(sb)),
+                (low, Some(mid), Some(1), Some("v"), Some(0.5), None),
+                (c, Some(low), Some(0), None, None, Some(sc)),
+                (v, Some(low), Some(1), VIEWER, None, Some(sc)),
+            ],
+            v,
+        );
         assert_eq!(
             tab.root,
-            Some(PaneNode::Leaf {
-                id: leaf,
-                session_id: s
+            Some(PaneNode::Split {
+                id: root,
+                split: SplitKind::H,
+                ratio: 0.3,
+                first: Box::new(leaf(a, sa)),
+                second: Box::new(PaneNode::Split {
+                    id: mid,
+                    split: SplitKind::V,
+                    ratio: 0.7,
+                    first: Box::new(leaf(b, sb)),
+                    second: Box::new(leaf(c, sc)),
+                }),
             })
         );
-        assert_eq!(tab.active_pane, Some(leaf));
+        assert_eq!(tab.active_pane, Some(c));
     }
 
     fn active_ws(mgr: &LayoutManager) -> Workspace {

@@ -73,8 +73,8 @@ function EntryRow({ entry }: { entry: TranscriptEntry }) {
 
 /**
  * Transcript de UM subagente (prompt + tool calls + resultado), com carga
- * inicial e streaming. Usado inline no painel Agentes (A5.3) e no viewer de
- * split legado. `scrollClassName` decide a altura do rolador.
+ * inicial e streaming. Usado no detalhe da lateral (`SubagentDetail`) e no
+ * Orbit. `scrollClassName` decide a altura do rolador.
  */
 export function SubagentTranscript({
   sessionId,
