@@ -6,7 +6,13 @@ import {
   composeTarget,
   composeWaiting,
   draftFits,
+  carryClip,
+  EMPTY_DRAFT,
+  clipNotice,
+  type Goes,
+  draftOf,
   eraseChip,
+  goesEmpty,
   insertMention,
   MAX_DRAFT_CHARS,
   liveMentions,
@@ -14,6 +20,7 @@ import {
   mentionItems,
   mentionSpans,
   mentionTone,
+  NO_GOES,
   relToGraph,
   segments,
   sendBlocked,
@@ -299,5 +306,97 @@ describe("destino", () => {
     expect(relToGraph("/srv/api/", "/srv/api/src/x.ts")).toBe("src/x.ts");
     expect(relToGraph("/srv/api", "/srv/api-2/x.ts")).toBeNull();
     expect(relToGraph("", "/x")).toBeNull();
+  });
+});
+
+describe("recorte do Design Mode no rascunho (B7)", () => {
+  test("o rascunho leva o recorte junto, sempre, e só as menções vivas", () => {
+    const ms: Mention[] = [
+      { kind: "node", label: "revisor", nodeId: "a" },
+      { kind: "file", label: "x.ts", path: "x.ts" },
+    ];
+    expect(draftOf("veja @revisor", 3, ms, "clip-1")).toEqual({
+      text: "veja @revisor",
+      caret: 3,
+      mentions: [ms[0]],
+      clip: "clip-1",
+    });
+    expect(draftOf("", 0, [], null).clip).toBeNull();
+  });
+
+  test("a linha do que chega existe só com o recorte", () => {
+    expect(goesEmpty(NO_GOES)).toBe(true);
+    expect(goesEmpty({ ...NO_GOES, clip: { path: null, marks: 2, readsImage: false, blocked: null } })).toBe(false);
+  });
+});
+
+describe("o aviso do recorte só culpa o runner quando é ele (B7)", () => {
+  const clip = (o: Partial<NonNullable<Goes["clip"]>>) => ({
+    path: null,
+    marks: 2,
+    readsImage: true,
+    blocked: null,
+    ...o,
+  });
+
+  test("com caminho, nenhum aviso", () => {
+    expect(clipNotice([{ name: "front", clip: clip({ path: "@x.png" }) }])).toBeNull();
+  });
+
+  test("runner que não lê imagem: diz quem", () => {
+    expect(clipNotice([{ name: "codex", clip: clip({ readsImage: false }) }])).toEqual({
+      kind: "noImage",
+      names: ["codex"],
+    });
+  });
+
+  test("lê imagem mas o core não tem caminho: o motivo do core, não 'não vê imagem'", () => {
+    expect(
+      clipNotice([{ name: "front", clip: clip({ blocked: "o grafo não tem pasta: …" }) }]),
+    ).toEqual({ kind: "blocked", why: "o grafo não tem pasta: …" });
+  });
+
+  test("grupo: os membros que não leem imagem, pelo nome", () => {
+    expect(
+      clipNotice([
+        { name: "a", clip: clip({ path: "@x.png" }) },
+        { name: "b", clip: clip({ readsImage: false }) },
+        { name: "c", clip: clip({ readsImage: false }) },
+      ]),
+    ).toEqual({ kind: "noImage", names: ["b", "c"] });
+  });
+});
+
+describe("trocar o destino leva o recorte (B7, D1)", () => {
+  const m = { kind: "file", label: "a.ts", path: "a.ts", start: 0 } as unknown as Mention;
+  const x = { text: "ajuste @a.ts", caret: 12, mentions: [m], clip: "clip-1" };
+
+  test("Y vazio: texto e recorte vão; X fica vazio", () => {
+    expect(carryClip(x, EMPTY_DRAFT)).toEqual({
+      from: { text: "", caret: 0, mentions: [], clip: null },
+      to: { text: "ajuste @a.ts", caret: 12, mentions: [m], clip: "clip-1" },
+    });
+  });
+
+  test("Y com texto: o texto de X fica em X; só o recorte muda", () => {
+    const y = { text: "o de Y", caret: 3, mentions: [], clip: null };
+    expect(carryClip(x, y)).toEqual({
+      from: { ...x, clip: null },
+      to: { ...y, clip: "clip-1" },
+    });
+  });
+
+  test("X sem recorte: nada muda", () => {
+    expect(carryClip({ ...x, clip: null }, EMPTY_DRAFT)).toBeNull();
+  });
+
+  test("grupo: a mesma regra no rascunho do grupo (Y só de espaços conta como vazio)", () => {
+    const group = { text: "   ", caret: 0, mentions: [], clip: null };
+    expect(carryClip(x, group)?.to).toEqual({ ...x });
+    expect(carryClip(x, group)?.from.clip).toBeNull();
+    // Nunca o mesmo recorte nos dois lados.
+    const both = carryClip(x, { text: "texto do grupo", caret: 0, mentions: [] })!;
+    expect(both.from.clip).toBeNull();
+    expect(both.to.clip).toBe("clip-1");
   });
 });

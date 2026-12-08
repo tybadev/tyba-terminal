@@ -119,6 +119,7 @@ import {
 } from "./components/LaunchConfigScreen";
 import { OrbitScreen, type FocusSessionRequest } from "./components/orbit/OrbitScreen";
 import { ORBIT_COMPOSE_EVENT } from "./lib/orbitCompose";
+import { guardDesignExit, ORBIT_DESIGN_EVENT } from "./lib/orbitDesign";
 import { onFocusSession } from "./lib/orbit";
 import { formatElapsed } from "./lib/agentTree";
 import { useNow } from "./components/ui/loading";
@@ -5349,6 +5350,9 @@ export default function App() {
         toggleSettings();
       } else if (action === "splitRight") {
         void splitActive("v");
+      } else if (action === "splitDown" && orbitOpenRef.current) {
+        // No Orbit o ⌘⇧D é o Design Mode do navegador (B7); no Terminal, dividir.
+        window.dispatchEvent(new Event(ORBIT_DESIGN_EVENT));
       } else if (action === "splitDown") {
         void splitActive("h");
       } else if (action === "nextPane") {
@@ -5544,8 +5548,15 @@ export default function App() {
     dockerScreenSession !== null ||
     servicesScreenSession !== null;
   // O Orbit cobre a área inteira: o teclado é dele enquanto estiver aberto.
-  const [orbitOpen, setOrbitOpen] = useState(false);
+  const [orbitOpen, setOrbitOpenNow] = useState(false);
   orbitOpenRef.current = orbitOpen;
+  // B7 (D2): fechar o Orbit com marcas no Design Mode pergunta antes; o
+  // "Descartar" fecha.
+  const setOrbitOpen = useCallback((next: boolean | ((open: boolean) => boolean)) => {
+    const value = typeof next === "function" ? next(orbitOpenRef.current) : next;
+    if (!value && orbitOpenRef.current && guardDesignExit(() => setOrbitOpenNow(false))) return;
+    setOrbitOpenNow(value);
+  }, []);
   // Serviços e portas / Túneis abertos pelo Orbit: a tela da máquina,
   // sem sessão, por cima do Orbit (lá não há sessão à vista).
   const [machineScreen, setMachineScreen] = useState<ServicesSection | null>(null);

@@ -37,6 +37,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/base.css";
 import { toastError } from "@/lib/toast";
+import { guardDesignExit } from "@/lib/orbitDesign";
 import { PLATE, PLATE_ACRYLIC, PLATE_LINE } from "@/components/plate";
 import { clipBounds, copyNodes, pasteClip, type Clip } from "@/lib/graphClipboard";
 import { bundleEdges, unbundleEdgeChanges, type BundledEdgeData } from "@/lib/edgeBundle";
@@ -962,6 +963,8 @@ export function OrbitCanvas({
     () => ({
       asking,
       request: (id) => {
+        // B7 (D2): o navegador marcando com marcas pergunta antes.
+        if (guardDesignExit(() => nodeDeleteRef.current.request(id), id)) return;
         const plan = planOf(id);
         if (!plan) return;
         if (plan.ask) return setAsking(id);
@@ -1003,6 +1006,11 @@ export function OrbitCanvas({
     async ({ nodes: ns, edges: es }: { nodes: CanvasNode[]; edges: Edge[] }) => {
       const held = new Set<string>();
       for (const n of ns) {
+        // B7 (D2): o navegador marcando com marcas fica até a resposta.
+        if (guardDesignExit(() => void deleteElements({ nodes: [{ id: n.id }] }).catch(() => {}), n.id)) {
+          held.add(n.id);
+          continue;
+        }
         const plan = planOf(n.id);
         if (!plan) continue;
         if (plan.ask) {
@@ -1021,7 +1029,7 @@ export function OrbitCanvas({
         edges: es.filter((e) => !held.has(e.source) && !held.has(e.target)),
       };
     },
-    [planOf, stopNode, discardNode, created.nodeIds],
+    [planOf, stopNode, discardNode, created.nodeIds, deleteElements],
   );
 
   const model = useMemo(

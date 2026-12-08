@@ -35,6 +35,23 @@ export interface Draft {
 
 export const EMPTY_DRAFT: Draft = { text: "", mentions: [], caret: 0 };
 
+/**
+ * B7, D1: o Para troca o destino de X para Y com um recorte no rascunho de
+ * X. X perde o recorte, sempre. Y vazio: o texto de X vai junto e X fica
+ * vazio. Y com texto: o texto de X fica em X (o do dono nunca se perde) e
+ * só o recorte muda. Sem recorte em X, nada (`null`).
+ */
+export function carryClip(from: Draft, to: Draft): { from: Draft; to: Draft } | null {
+  if (!from.clip) return null;
+  if (to.text.trim() === "") {
+    return {
+      from: { text: "", caret: 0, mentions: [], clip: null },
+      to: { text: from.text, caret: from.caret, mentions: from.mentions, clip: from.clip },
+    };
+  }
+  return { from: { ...from, clip: null }, to: { ...to, clip: from.clip } };
+}
+
 export interface ComposeFiles {
   /** `.md` da pasta das notas sem nó no canvas (relativos à pasta do grafo). */
   orphans: string[];
@@ -368,14 +385,46 @@ export interface Goes {
   screens: string[];
   /** Notas só no TYBA, cujo texto vai junto, redigido. */
   texts: string[];
-  /** O recorte (B7): `path` nulo = o agente não lê imagem, vai só o texto. */
-  clip?: { path: string | null; marks: number } | null;
+  /** O recorte (B7). `path` nulo: vai só o texto; `readsImage` e `blocked` dizem por quê. */
+  clip?: ClipGoes | null;
+}
+
+/** Espelha `compose::ClipGoes`. */
+export interface ClipGoes {
+  path: string | null;
+  marks: number;
+  /** O runner do destino lê imagem (só `false` vira "não vê imagem"). */
+  readsImage: boolean;
+  /** Lê imagem mas não há caminho: o motivo do core (sem pasta, `.gitignore`). */
+  blocked: string | null;
+}
+
+/**
+ * O aviso do anexo: os destinos (um, ou cada membro do grupo) cujo runner
+ * não lê imagem, ou o motivo do core para não haver caminho. Só o runner
+ * vira "não vê imagem".
+ */
+export function clipNotice(
+  goes: { name: string; clip: ClipGoes | null | undefined }[],
+): { kind: "noImage"; names: string[] } | { kind: "blocked"; why: string } | null {
+  const names = goes.filter((g) => g.clip && !g.clip.readsImage).map((g) => g.name);
+  if (names.length > 0) return { kind: "noImage", names };
+  const why = goes.find((g) => g.clip?.blocked)?.clip?.blocked;
+  return why ? { kind: "blocked", why } : null;
 }
 
 export const NO_GOES: Goes = { paths: [], turns: [], screens: [], texts: [] };
 
 export const goesEmpty = (g: Goes) =>
-  g.paths.length + g.turns.length + g.screens.length + g.texts.length === 0;
+  g.paths.length + g.turns.length + g.screens.length + g.texts.length === 0 && !g.clip;
+
+/** O rascunho como vai ao core: menções vivas e o recorte junto, sempre (B7). */
+export const draftOf = (
+  text: string,
+  caret: number,
+  mentions: readonly Mention[],
+  clip: string | null,
+): Draft => ({ text, caret, mentions: liveMentions(text, mentions), clip });
 
 // ------------------------------------------------------- destino
 

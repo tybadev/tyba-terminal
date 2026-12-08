@@ -483,10 +483,16 @@ pub struct Goes {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipGoes {
-    /// O `@…` da imagem, como chega; `None`: o runner não lê imagem e vai
-    /// só o texto (o anexo avisa).
+    /// O `@…` da imagem, como chega; `None`: vai só o texto (o anexo avisa
+    /// e `reads_image`/`blocked` dizem por quê).
     pub path: Option<String>,
     pub marks: usize,
+    /// O runner do destino lê imagem; `false` é o único caso em que a tela
+    /// diz "não vê imagem".
+    pub reads_image: bool,
+    /// O runner lê imagem mas não há caminho: o motivo (grafo sem pasta,
+    /// `.gitignore` sem `*`), como o envio recusaria.
+    pub blocked: Option<String>,
 }
 
 pub fn goes(resolved: &[(Mention, Resolved)]) -> Goes {
