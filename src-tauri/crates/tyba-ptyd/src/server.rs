@@ -12,14 +12,21 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use super::host::{Host, Outbox, SpawnError, SpawnSpec};
-use super::protocol::{read_frame, write_frame, Frame, Reply, Request, PROTOCOL_VERSION};
+use super::protocol::{
+    read_frame, read_frame_within, write_frame, Frame, Reply, Request, MAX_AGENT_EVENT_BYTES,
+    PROTOCOL_VERSION,
+};
 
 /// Quadros na fila de uma conexão. Cheia, o PTY que manda saída para ela
 /// espera (ver `host::pump`): o teto da memória por aba.
 const OUTBOX_FRAMES: usize = 1024;
 /// O app abre uma conexão de controle e uma de dados por aba (D2).
 const MAX_CONNECTIONS: usize = 256;
-/// O `hello` tem de chegar logo; depois, a conexão pode ficar quieta.
+/// O `hello` tem de chegar logo; depois, a conexão pode ficar quieta. É
+/// também o prazo inteiro do `AgentEvent` (v8), que vem no lugar do `hello`
+/// e fecha com a resposta: uma rajada de hooks ocupa cada vaga das
+/// [`MAX_CONNECTIONS`] por milissegundos, e um hook travado, por no máximo
+/// isto.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// De quanto em quanto o laço do `accept` olha se é hora de parar (D6): a
@@ -190,7 +197,22 @@ impl Server {
         }
         let mut input = std::io::BufReader::new(stream);
         let _ = input.get_ref().set_read_timeout(Some(HELLO_TIMEOUT));
-        match read_frame::<Request>(&mut input) {
+        // O primeiro quadro é o `Hello` ou o `AgentEvent`: os dois pequenos,
+        // e o teto vale antes de ler (o `AgentEvent` grande é recusado).
+        match read_frame_within::<Request>(&mut input, MAX_AGENT_EVENT_BYTES, 0) {
+            Ok(Some(Frame {
+                header: Request::AgentEvent { v, event },
+                ..
+            })) if v == PROTOCOL_VERSION => {
+                // O pid é o do kernel no `connect`, nunca o do pedido.
+                let peer = crate::peercred::peer_cred(input.get_ref()).map(|cred| cred.pid);
+                let reply = match self.host.agent_event(peer, event) {
+                    Ok(()) => Reply::Ok { seq: 0 },
+                    Err(message) => Reply::Error { seq: 0, message },
+                };
+                let _ = outbox.send(Frame::new(reply));
+                return;
+            }
             Ok(Some(Frame {
                 header: Request::Hello { v },
                 ..
@@ -231,6 +253,10 @@ impl Server {
             Request::Hello { .. } => Frame::new(Reply::Error {
                 seq: 0,
                 message: "hello repetido".into(),
+            }),
+            Request::AgentEvent { .. } => Frame::new(Reply::Error {
+                seq: 0,
+                message: "agent_event só como primeiro quadro, numa conexão própria".into(),
             }),
             Request::Spawn {
                 seq,

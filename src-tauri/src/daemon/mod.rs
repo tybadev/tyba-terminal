@@ -56,4 +56,18 @@ mod version_tests {
     fn ptyd_crate_version_matches_the_app() {
         assert_eq!(tyba_ptyd::VERSION, env!("CARGO_PKG_VERSION"));
     }
+
+    /// SSH fase 2, bloco 3: a v8 traz o `AgentEvent` e o `Agent`. O nome do
+    /// socket muda com ela, e o daemon v7 da mesma versão do app segue sendo
+    /// de outra versão (o `previous` lista e encerra o dele).
+    #[test]
+    fn the_protocol_is_v8_and_a_v7_daemon_is_another_version() {
+        use tyba_ptyd::paths::socket_name;
+        use tyba_ptyd::protocol::PROTOCOL_VERSION;
+        assert_eq!(PROTOCOL_VERSION, 8);
+        let app = env!("CARGO_PKG_VERSION");
+        let current = socket_name(PROTOCOL_VERSION, app);
+        assert_eq!(current, format!("daemon-v8-{app}.sock"));
+        assert_ne!(socket_name(7, app), current);
+    }
 }

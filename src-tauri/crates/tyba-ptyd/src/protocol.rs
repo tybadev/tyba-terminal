@@ -25,6 +25,9 @@ use uuid::Uuid;
 /// v7 (R2, decisão 13): o `label` do `Spawn`/`PtyInfo` e o pedido `Label`,
 /// que o app manda quando o nome da aba muda — um daemon v6 não decodifica
 /// o pedido e derrubaria a conexão de controle com todas as abas dela.
+/// v8 (SSH fase 2, bloco 3): o pedido `AgentEvent` (o hook do `claude` no
+/// servidor) e o quadro `Agent` na conexão de dados — um app v7 não
+/// decodifica o `Agent` e derrubaria a conexão de dados da aba.
 /// A versão está no nome do socket, junto com a do app
 /// (`daemon-v6-2.0.0.sock`; D6, e a do app no D7 (c)): versões diferentes
 /// têm daemons diferentes, e o app fala com o de outra versão só
@@ -33,7 +36,7 @@ use uuid::Uuid;
 /// `HelloOk`, `Ptys`, `Ok` e `Error` (com a recusa "protocolo do daemon é a
 /// versão N") **nunca mudam de forma incompatível**: campo novo só com
 /// `#[serde(default)]`.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// O env inteiro de um shell de login cabe com folga; um cabeçalho maior que
 /// isto é lixo ou ataque.
@@ -42,6 +45,60 @@ pub const MAX_HEADER_BYTES: u32 = 1024 * 1024;
 pub const MAX_BODY_BYTES: u32 = 4 * 1024 * 1024;
 /// O nome da aba que o app grava no `spawn` (decisão 13 do R2).
 pub const MAX_LABEL_BYTES: usize = 256;
+/// Teto do quadro inteiro do `AgentEvent` (cabeçalho; o corpo tem de vir
+/// vazio). Os cinco campos da decisão 8 cabem com folga; acima disso é lixo.
+/// Como o `AgentEvent` só vem como primeiro quadro, o primeiro quadro de
+/// toda conexão é lido com este teto (o `Hello` tem uns 20 bytes).
+pub const MAX_AGENT_EVENT_BYTES: u32 = 8 * 1024;
+/// O resumo do evento (decisão 8). O app ainda redige (bloco 7).
+pub const MAX_AGENT_SUMMARY_BYTES: usize = 256;
+/// `hook_event_name`, `notification_type` e `tool_name`: nomes curtos do
+/// `claude` (`Notification`, `permission_prompt`, `mcp__srv__tool`).
+pub const MAX_AGENT_NAME_BYTES: usize = 256;
+
+/// O estado do agente que o hook do `claude` no servidor manda (SSH fase 2).
+/// Lista FECHADA da decisão 8: campo desconhecido (`transcript_path`, `cwd`,
+/// `tool_input`, o payload cru) recusa o quadro inteiro; nada além disto
+/// chega ao daemon nem sai dele. Nenhum campo diz de qual sessão é: quem
+/// decide é o daemon, pela árvore de processos de quem conectou.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentEvent {
+    pub hook_event_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Veio de um subagente (sim/não; nunca o id dele).
+    #[serde(default)]
+    pub subagent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl AgentEvent {
+    /// Os tetos de cada campo; `Err` diz qual passou.
+    pub fn check(&self) -> Result<(), String> {
+        let name = |what: &str, v: Option<&str>| match v {
+            Some(v) if v.len() > MAX_AGENT_NAME_BYTES => Err(format!("{what} grande demais")),
+            _ => Ok(()),
+        };
+        if self.hook_event_name.is_empty() {
+            return Err("hook_event_name vazio".into());
+        }
+        name("hook_event_name", Some(&self.hook_event_name))?;
+        name("notification_type", self.notification_type.as_deref())?;
+        name("tool_name", self.tool_name.as_deref())?;
+        if self
+            .summary
+            .as_ref()
+            .is_some_and(|s| s.len() > MAX_AGENT_SUMMARY_BYTES)
+        {
+            return Err("summary grande demais".into());
+        }
+        Ok(())
+    }
+}
 
 /// O `label` que dá para guardar e mostrar: não vazio, até
 /// [`MAX_LABEL_BYTES`], sem caractere de controle e sem os que mudam a ordem
@@ -149,6 +206,15 @@ pub enum Request {
     Query {
         seq: u64,
         id: Uuid,
+    },
+    /// O hook do `claude` (v8): só como PRIMEIRO quadro de uma conexão
+    /// própria, no lugar do `Hello` (por isso leva `v`), com o corpo vazio e
+    /// até [`MAX_AGENT_EVENT_BYTES`]. O daemon responde `Ok`/`Error` com
+    /// `seq` 0 e fecha. A sessão sai da árvore de processos de quem
+    /// conectou, nunca do pedido. Só no Linux.
+    AgentEvent {
+        v: u32,
+        event: AgentEvent,
     },
 }
 
@@ -273,6 +339,13 @@ pub enum Reply {
         id: Uuid,
         code: Option<i32>,
     },
+    /// Evento (v8), fora de banda na conexão de dados: o último estado do
+    /// agente deste PTY. Vai a quem está ligado e, no `attach`, logo depois
+    /// do `Attached` (decisão 7). Aviso, nunca ação.
+    Agent {
+        id: Uuid,
+        event: AgentEvent,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +394,16 @@ pub fn write_frame<T: Serialize>(out: &mut impl Write, frame: &Frame<T>) -> std:
 pub fn read_frame<T: for<'de> Deserialize<'de>>(
     input: &mut impl Read,
 ) -> std::io::Result<Option<Frame<T>>> {
+    read_frame_within(input, MAX_HEADER_BYTES, MAX_BODY_BYTES)
+}
+
+/// [`read_frame`] com tetos menores: o tamanho é conferido antes de ler (e
+/// de alocar) o cabeçalho e o corpo.
+pub fn read_frame_within<T: for<'de> Deserialize<'de>>(
+    input: &mut impl Read,
+    max_header: u32,
+    max_body: u32,
+) -> std::io::Result<Option<Frame<T>>> {
     let mut lens = [0u8; 8];
     match input.read_exact(&mut lens[..1]) {
         Ok(()) => {}
@@ -330,10 +413,10 @@ pub fn read_frame<T: for<'de> Deserialize<'de>>(
     input.read_exact(&mut lens[1..])?;
     let header_len = u32::from_be_bytes([lens[0], lens[1], lens[2], lens[3]]);
     let body_len = u32::from_be_bytes([lens[4], lens[5], lens[6], lens[7]]);
-    if header_len > MAX_HEADER_BYTES {
+    if header_len > max_header.min(MAX_HEADER_BYTES) {
         return Err(invalid("cabeçalho grande demais"));
     }
-    if body_len > MAX_BODY_BYTES {
+    if body_len > max_body.min(MAX_BODY_BYTES) {
         return Err(invalid("corpo grande demais"));
     }
     let mut header = vec![0u8; header_len as usize];
