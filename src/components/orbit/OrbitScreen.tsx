@@ -167,8 +167,16 @@ import {
   type SubagentRun,
 } from "@/lib/ipc";
 import { BINDINGS_PREF_KEY, DEFAULT_BINDINGS, parseBindings } from "@/lib/keys";
-import { cutClip, designTarget, ORBIT_DESIGN_EVENT } from "@/lib/orbitDesign";
+import {
+  cutClip,
+  designPass,
+  designTarget,
+  guardDesignExit,
+  ORBIT_DESIGN_EVENT,
+  setDesignGuard,
+} from "@/lib/orbitDesign";
 import { DesignContext, type DesignCtx } from "./nodes/DesignMode";
+import type { IncomingClip } from "./OrbitComposer";
 import { nodeApproval, type AgentTelemetry } from "@/lib/orbitCard";
 import { keepIfSame } from "@/lib/stableItems";
 import {
@@ -1602,19 +1610,29 @@ function OrbitInner({
   // rascunho do destino padrão (`orbit_design_target`); sem ele, o compositor
   // abre com o Para. `clipTo`: navegador → nó cujo rascunho tem o recorte.
   const [designing, setDesigning] = useState<string | null>(null);
-  const [incomingClip, setIncomingClip] = useState<{ clip: string; browser: string } | null>(
-    null,
-  );
+  const designingRef = useRef<string | null>(null);
+  designingRef.current = designing;
+  const [incomingClip, setIncomingClip] = useState<IncomingClip | null>(null);
   const [clipTo, setClipTo] = useState<ReadonlyMap<string, string>>(new Map());
-  const [designCombo, setDesignCombo] = useState(DEFAULT_BINDINGS.splitDown);
+  // O destino padrão que o core recusou: a mensagem dele no rodapé do navegador.
+  const [designFailed, setDesignFailed] = useState<ReadonlyMap<string, string>>(new Map());
+  const [designKeys, setDesignKeys] = useState(() => ({
+    combo: DEFAULT_BINDINGS.splitDown,
+    pass: designPass(DEFAULT_BINDINGS, IS_MAC),
+  }));
   useEffect(() => {
     void getPref(BINDINGS_PREF_KEY)
-      .then((raw) => setDesignCombo(parseBindings(raw).splitDown))
+      .then((raw) => {
+        const b = parseBindings(raw);
+        setDesignKeys({ combo: b.splitDown, pass: designPass(b, IS_MAC) });
+      })
       .catch(() => {});
   }, []);
-  // ⌘⇧D: entra no modo com o nó Navegador selecionado (sozinho).
+  // ⌘⇧D: entra no modo com o nó Navegador selecionado (sozinho). O nó sem a
+  // view nativa recusa e diz por quê (o iframe).
   useEffect(() => {
     const onDesign = () => {
+      if (designingRef.current) return;
       const selected = nodesRef.current.filter((n) => n.selected);
       const node = selected.length === 1 ? selected[0].data.node : null;
       if (node?.kind.type === "browser") setDesigning(node.id);
@@ -1627,32 +1645,74 @@ function OrbitInner({
     setDesigning(null);
     setIncomingClip(null);
     setClipTo(new Map());
+    setDesignFailed(new Map());
   }, [meta?.id]);
+  // O nó marcando saiu do canvas (apagado): o modo acaba; o ⌘Z que o traz de
+  // volta não reabre o modo.
+  useEffect(() => {
+    if (designing && !nodes.some((n) => n.id === designing)) setDesigning(null);
+  }, [designing, nodes]);
+
+  // D2: a saída que desmonta o modo com marcas pergunta antes. `leaving`: o
+  // que fazer depois do "Descartar"; as marcas, o navegador conta.
+  const designMarks = useRef(0);
+  const [leaving, setLeaving] = useState<(() => void) | null>(null);
+  useEffect(() => {
+    setDesignGuard((proceed, nodeId) => {
+      const now = designingRef.current;
+      if (!now || (nodeId !== undefined && nodeId !== now)) return false;
+      if (designMarks.current === 0) {
+        designingRef.current = null;
+        setDesigning(null);
+        return false;
+      }
+      setLeaving(() => proceed);
+      return true;
+    });
+    return () => setDesignGuard(null);
+  }, []);
+  useEffect(() => {
+    if (!designing) setLeaving(null);
+  }, [designing]);
+
   const designGraph = meta?.id ?? "";
   const designGroups = meta?.groups;
   const design = useMemo<DesignCtx>(
     () => ({
       active: designing,
-      start: (nodeId) => setDesigning(nodeId),
-      stop: (nodeId) => setDesigning((d) => (d === nodeId ? null : d)),
+      start: (nodeId) => {
+        setDesignFailed((m) => {
+          if (!m.has(nodeId)) return m;
+          const next = new Map(m);
+          next.delete(nodeId);
+          return next;
+        });
+        setDesigning(nodeId);
+      },
+      stop: (nodeId) => {
+        if (designingRef.current === nodeId) designMarks.current = 0;
+        setDesigning((d) => (d === nodeId ? null : d));
+      },
       send: async (nodeId, printId, marks, onlyMarks) => {
         const out = await cutClip(designGraph, nodeId, printId, marks, onlyMarks);
         if (out.status !== "ready") return out;
+        designMarks.current = 0;
         setDesigning(null);
-        const to = await designTarget(designGraph, nodeId).catch(() => null);
-        if (to && (designGroups ?? []).some((g) => g.id === to)) {
-          setNodes((ns) => ns.map((n) => (n.selected ? { ...n, selected: false } : n)));
-          setSelectedGroups(new Set([to]));
-        } else if (to) {
-          selectOn(to);
-        } else {
+        // Sem destino (ou o core recusou), o compositor abre com o Para; a
+        // recusa fica no rodapé do navegador.
+        const to = await designTarget(designGraph, nodeId).catch((e) => {
+          setDesignFailed((m) => new Map(m).set(nodeId, String(e)));
+          return null;
+        });
+        if (!to) {
           setNodes((ns) => ns.map((n) => (n.selected ? { ...n, selected: false } : n)));
           setSelectedGroups(new Set());
         }
-        setIncomingClip({ clip: out.clip.id, browser: nodeId });
+        setIncomingClip({ clip: out.clip.id, to, browser: nodeId });
         return out;
       },
-      combo: designCombo,
+      combo: designKeys.combo,
+      pass: designKeys.pass,
       sentTo: (nodeId) => {
         const to = clipTo.get(nodeId);
         if (!to || !drafts.has(to)) return null;
@@ -1662,10 +1722,22 @@ function OrbitInner({
           null
         );
       },
+      failed: (nodeId) => designFailed.get(nodeId) ?? null,
+      marks: (nodeId, n) => {
+        if (designingRef.current === nodeId) designMarks.current = n;
+      },
+      leaving: leaving !== null,
+      leave: (discard) => {
+        const then = leaving;
+        setLeaving(null);
+        if (!discard || !then) return;
+        designMarks.current = 0;
+        designingRef.current = null;
+        setDesigning(null);
+        then();
+      },
     }),
-    // `selectOn` lê o estado por refs: não muda o que o modo faz.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [designing, designGraph, designGroups, designCombo, clipTo, drafts, graph.nodes],
+    [designing, designGraph, designGroups, designKeys, clipTo, drafts, graph.nodes, designFailed, leaving],
   );
   const ctx = useMemo(
     () => ({
@@ -1755,6 +1827,8 @@ function OrbitInner({
 
   /** Troca de grafo: o que está no debounce vai antes para o banco. */
   const switchTo = (next: { id: string | null; fresh: boolean }) => {
+    // D2: com marcas no Design Mode, pergunta antes de trocar.
+    if (guardDesignExit(() => switchTo(next))) return;
     void flush()
       .catch(() => {})
       .finally(() => setWant(next));
@@ -2314,7 +2388,7 @@ function OrbitInner({
                   setNodes((ns) => ns.map((n) => (n.selected ? { ...n, selected: false } : n)));
                   setSelectedGroups(new Set([groupId]));
                 }}
-                incomingClip={incomingClip?.clip ?? null}
+                incomingClip={incomingClip}
                 onIncomingDone={(nodeId) => {
                   const browser = incomingClip?.browser;
                   setIncomingClip(null);

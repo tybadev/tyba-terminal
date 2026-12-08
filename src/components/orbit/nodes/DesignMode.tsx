@@ -71,8 +71,18 @@ export interface DesignCtx {
   ) => Promise<CutOutcome>;
   /** O atalho do modo, como o dono o configurou (⌘⇧D de fábrica). */
   combo: string;
+  /** Atalhos com modificador que passam pelo modo (`designPass`). */
+  pass: readonly string[];
   /** "recorte no rascunho de X": o agente cujo rascunho tem o recorte deste navegador. */
   sentTo: (nodeId: string) => string | null;
+  /** A recusa do core ao achar o destino padrão, para o rodapé. */
+  failed: (nodeId: string) => string | null;
+  /** Quantas marcas o navegador tem: a saída com marcas pergunta (D2). */
+  marks: (nodeId: string, n: number) => void;
+  /** Uma saída (fechar o Orbit, apagar o nó, trocar de grafo) espera a pergunta. */
+  leaving: boolean;
+  /** A resposta: Descartar segue a saída; Continuar marcando a cancela. */
+  leave: (discard: boolean) => void;
 }
 
 export const DesignContext = createContext<DesignCtx>({
@@ -81,7 +91,12 @@ export const DesignContext = createContext<DesignCtx>({
   stop: () => {},
   send: () => Promise.reject(new Error("sem tela do grafo")),
   combo: "",
+  pass: [],
   sentTo: () => null,
+  failed: () => null,
+  marks: () => {},
+  leaving: false,
+  leave: () => {},
 });
 
 export const useDesign = () => useContext(DesignContext);
@@ -383,17 +398,23 @@ export function FrozenPage({
 
   // Elemento: passar o mouse acende o elemento sob o ponteiro (uma pergunta
   // ao core por vez; a última posição espera a resposta da anterior).
+  // `seq`: só a resposta da última pergunta vale; `inside`: o ponteiro saiu
+  // da página, a resposta que chega depois não acende nada.
   const asking = useRef(false);
   const queued = useRef<Point | null>(null);
+  const seq = useRef(0);
+  const inside = useRef(false);
   const ask = (p: Point) => {
     if (asking.current) {
       queued.current = p;
       return;
     }
     asking.current = true;
+    const mine = ++seq.current;
+    const fresh = () => mine === seq.current && inside.current;
     void elementAt(graphId, nodeId, p.x, p.y)
-      .then((el) => setHover(el))
-      .catch(() => setHover(null))
+      .then((el) => fresh() && setHover(el))
+      .catch(() => fresh() && setHover(null))
       .finally(() => {
         asking.current = false;
         const next = queued.current;
@@ -430,6 +451,7 @@ export function FrozenPage({
     setGesture({ kind: "move", n, base: session.marks, from: at(e) });
   };
   const onMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    inside.current = true;
     const p = at(e);
     if (!gesture) {
       if (session.tool === "element") ask(p);
@@ -488,7 +510,12 @@ export function FrozenPage({
         onPointerDown={onDown}
         onPointerMove={onMove}
         onPointerUp={onUp}
-        onPointerLeave={() => !gesture && setHover(null)}
+        onPointerLeave={() => {
+          inside.current = false;
+          queued.current = null;
+          seq.current += 1;
+          if (!gesture) setHover(null);
+        }}
         style={{ aspectRatio: `${page.w} / ${page.h}` }}
         className="nodrag nopan nowheel absolute top-0 left-0 w-full cursor-crosshair select-none"
       >

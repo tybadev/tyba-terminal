@@ -59,6 +59,7 @@ import {
   composeTarget,
   composeWaiting,
   draftFits,
+  clipNotice,
   draftOf,
   eraseChip,
   getDraft,
@@ -79,6 +80,7 @@ import {
   sendBlocked,
   setDraft,
   type ComposeFiles,
+  type ClipGoes,
   type Goes,
   type Mention,
   type MentionItem,
@@ -186,12 +188,20 @@ interface Props {
   /** Troca o destino para o grupo (a seção Grupos do Para). */
   onSelectGroup: (groupId: string) => void;
   /**
-   * B7, "Mandar ao agente": o recorte que chega para o rascunho do destino.
-   * Sem destino selecionado, a caixa abre com o Para aberto para escolher.
+   * B7, "Mandar ao agente": o recorte que chega para o rascunho de `to` (o
+   * destino de `orbit_design_target`, membro de grupo inclusive). `to` nulo:
+   * a caixa abre com o Para aberto para escolher. `browser`: o navegador de
+   * onde veio.
    */
-  incomingClip: string | null;
+  incomingClip: IncomingClip | null;
   /** O recorte entrou no rascunho de `nodeId` (`null`: a caixa fechou sem destino). */
   onIncomingDone: (nodeId: string | null) => void;
+}
+
+export interface IncomingClip {
+  clip: string;
+  to: string | null;
+  browser: string;
 }
 
 /**
@@ -235,11 +245,27 @@ export function OrbitComposer({
   useEffect(() => {
     if (memberPick && !picked) setMemberPick(null);
   }, [memberPick, picked]);
-  const choose = (nodeId: string) => {
+  /** Seleciona o destino; membro de grupo fica no `memberPick` (o card é a seleção). */
+  const selectTarget = (nodeId: string) => {
+    if (graphGroups.some((x) => x.id === nodeId)) {
+      setMemberPick(null);
+      onSelectGroup(nodeId);
+      return;
+    }
     const g = graphGroups.find((x) => x.members.includes(nodeId));
     setMemberPick(g ? nodeId : null);
     if (g) onSelectGroup(g.id);
     else onSelect(nodeId);
+  };
+  // O Para trocou de destino: com recorte no rascunho, ele (e o texto) vão
+  // junto (decisão do dono, D1). `carryRef` é lido quando o rascunho do novo
+  // destino volta do core.
+  const carryRef = useRef<{ text: string; caret: number; mentions: Mention[]; clip: string } | null>(
+    null,
+  );
+  const choose = (nodeId: string) => {
+    carryClip(nodeId);
+    selectTarget(nodeId);
   };
   const group = picked ? null : onlyGroup;
   const members = group
@@ -295,8 +321,8 @@ export function OrbitComposer({
   const [clip, setClip] = useState<string | null>(null);
   const [clipShown, setClipShown] = useState<ClipInfo | null>(null);
   // O recorte que chegou e ainda espera o destino (o Para aberto).
-  const [pending, setPending] = useState<string | null>(null);
-  const pendingRef = useRef<string | null>(null);
+  const [pending, setPending] = useState<IncomingClip | null>(null);
+  const pendingRef = useRef<IncomingClip | null>(null);
   pendingRef.current = pending;
   const onIncomingDoneRef = useRef(onIncomingDone);
   onIncomingDoneRef.current = onIncomingDone;
@@ -353,6 +379,27 @@ export function OrbitComposer({
   }, [flush]);
   useEffect(() => flush, [flush]);
 
+  /**
+   * D1: o recorte (e o texto) saem do rascunho de agora e vão para `to`. O
+   * de agora fica sem o anexo e sem o texto (guardado já, pelo `flush` da
+   * troca); o novo recebe os dois quando o rascunho dele voltar do core.
+   */
+  /** O recorte que ninguém adotou: sai do core e a espera acaba. */
+  const dropPending = (p: IncomingClip) => {
+    pendingRef.current = null;
+    setPending(null);
+    onIncomingDoneRef.current(null);
+    void dropClip(graphId, p.browser, p.clip).catch(() => {});
+  };
+
+  const carryClip = (to: string) => {
+    const now = latest.current;
+    if (!now.clip || owner.current === null || owner.current === to) return;
+    carryRef.current = { text: now.text, caret: now.caret, mentions: now.mentions, clip: now.clip };
+    latest.current = { text: "", caret: 0, mentions: [], clip: null };
+    dirty.current = true;
+  };
+
   const resize = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -400,15 +447,34 @@ export function OrbitComposer({
         focusAt(at);
         // O recorte que chegou entra no rascunho do destino (no lugar de um
         // anterior) e vai ao core já; senão fica o que o rascunho tinha.
+        // Só o destino escolhido adota o recorte: o de `orbit_design_target`
+        // ou, sem ele, o que o dono escolheu no Para.
         const arrived = pendingRef.current;
-        if (arrived) {
+        const carried = carryRef.current;
+        carryRef.current = null;
+        if (arrived && (arrived.to === null || arrived.to === targetId)) {
           pendingRef.current = null;
           setPending(null);
-          setClip(arrived);
-          latest.current = { ...latest.current, text: d.text, caret: at, mentions: d.mentions, clip: arrived };
+          setClip(arrived.clip);
+          latest.current = { text: d.text, caret: at, mentions: d.mentions, clip: arrived.clip };
           dirty.current = true;
           flush();
           onIncomingDoneRef.current(targetId);
+        } else if (carried) {
+          // D1: o texto vem junto só se o rascunho daqui estava vazio (o do
+          // dono não é apagado); o recorte vem sempre, no lugar de outro.
+          const keep = d.text.trim().length > 0;
+          const next = keep
+            ? { text: d.text, caret: at, mentions: d.mentions, clip: carried.clip }
+            : carried;
+          setText(next.text);
+          setMentions(next.mentions);
+          setCaret(next.caret);
+          focusAt(next.caret);
+          setClip(carried.clip);
+          latest.current = next;
+          dirty.current = true;
+          flush();
         } else {
           setClip(d.clip ?? null);
         }
@@ -428,29 +494,40 @@ export function OrbitComposer({
   // agora; senão quando ele carregar. Sem destino, a caixa abre com o Para.
   useEffect(() => {
     if (!incomingClip) return;
+    // Um recorte anterior que ninguém escolheu sai do core (não fica pendurado).
+    const before = pendingRef.current;
+    if (before && before.clip !== incomingClip.clip) dropPending(before);
     pendingRef.current = incomingClip;
     setPending(incomingClip);
     setOpen(true);
     const node = owner.current;
+    if (incomingClip.to !== null && node !== incomingClip.to) {
+      // O destino padrão: seleciona (membro de grupo fica escolhido no card).
+      selectTarget(incomingClip.to);
+      return;
+    }
     if (!node || loaded.current !== node) return;
     setPending(null);
     pendingRef.current = null;
-    setClip(incomingClip);
-    latest.current = { ...latest.current, clip: incomingClip };
+    setClip(incomingClip.clip);
+    latest.current = { ...latest.current, clip: incomingClip.clip };
     dirty.current = true;
     flush();
     onIncomingDoneRef.current(node);
+    // Só quando chega um recorte novo.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incomingClip, flush]);
 
   // O destino deixou de ser um Agente selecionado: fecha, guardando (o
-  // recorte esperando destino segura a caixa aberta, com o Para).
+  // recorte esperando destino segura a caixa aberta, com o Para). O ref: o
+  // recorte pode ter chegado neste mesmo commit.
   useEffect(() => {
-    if (open && !target && !pending) setOpen(false);
+    if (open && !target && !pendingRef.current) setOpen(false);
   }, [open, target, pending]);
 
   // O anexo: a miniatura com as marcas, o tamanho, a url e as notas (do core).
   useEffect(() => {
-    const id = clip ?? pending;
+    const id = clip ?? pending?.clip ?? null;
     if (!id) {
       setClipShown(null);
       return;
@@ -563,11 +640,14 @@ export function OrbitComposer({
 
   // O que chega ao agente, perguntado ao core (a mesma resolução do envio).
   const [goes, setGoes] = useState<Goes>(NO_GOES);
+  // O recorte em cada membro do grupo (B7): quem não lê imagem é avisado pelo nome.
+  const [memberClips, setMemberClips] = useState<{ name: string; clip: ClipGoes | null }[]>([]);
   const liveNow = liveMentions(text, mentions);
   const goesKey = JSON.stringify([liveNow, clip]);
   useEffect(() => {
     if (!open || !target || (liveNow.length === 0 && !clip)) {
       setGoes(NO_GOES);
+      setMemberClips([]);
       return;
     }
     let current = true;
@@ -577,6 +657,18 @@ export function OrbitComposer({
       void composeGoes(graphId, group ? (group.members[0] ?? target.id) : target.id, draft)
         .then((g) => current && setGoes(g))
         .catch(() => current && setGoes(NO_GOES));
+      // O recorte vai a cada membro pelo runner dele: pergunta a cada um.
+      if (group && clip) {
+        void Promise.all(
+          members.map((m) =>
+            composeGoes(graphId, m.id, draft)
+              .then((g) => ({ name: m.title, clip: g.clip ?? null }))
+              .catch(() => ({ name: m.title, clip: null })),
+          ),
+        ).then((list) => current && setMemberClips(list));
+      } else {
+        setMemberClips([]);
+      }
     }, QUERY_DEBOUNCE_MS);
     return () => {
       current = false;
@@ -612,12 +704,8 @@ export function OrbitComposer({
 
   const close = () => {
     flush();
-    if (pendingRef.current) {
-      // Fechou sem escolher destino: o recorte não entra em rascunho nenhum.
-      pendingRef.current = null;
-      setPending(null);
-      onIncomingDone(null);
-    }
+    // Fechou sem o recorte entrar em rascunho: ele sai do core.
+    if (pendingRef.current) dropPending(pendingRef.current);
     setOpen(false);
   };
 
@@ -790,6 +878,7 @@ export function OrbitComposer({
             <DropdownMenuItem
               key={g.id}
               onSelect={() => {
+                carryClip(g.id);
                 setMemberPick(null);
                 onSelectGroup(g.id);
               }}
@@ -874,7 +963,7 @@ export function OrbitComposer({
               <X size={14} />
             </button>
           </div>
-          {clipShown && <ClipPiece info={clipShown} noImage={null} onDrop={close} />}
+          {clipShown && <ClipPiece info={clipShown} notice={null} onDrop={close} />}
         </div>
       </div>
     );
@@ -906,7 +995,8 @@ export function OrbitComposer({
 
   // O recorte (B7) vem primeiro, como o core monta: o `@caminho` da imagem
   // (só para quem lê imagem) e as notas.
-  const clipGoes = group ? null : (goes.clip ?? null);
+  const clipGoes = goes.clip ?? null;
+  const notice = clipNotice(group ? memberClips : [{ name: target.title, clip: clipGoes }]);
   const goesParts: ReactNode[] = [
     ...(clipGoes?.path
       ? [
@@ -1161,7 +1251,7 @@ export function OrbitComposer({
           {clip && clipShown && (
             <ClipPiece
               info={clipShown}
-              noImage={clipGoes && clipGoes.path === null ? target.title : null}
+              notice={notice}
               onDrop={removeClip}
             />
           )}
@@ -1305,15 +1395,16 @@ export function OrbitComposer({
 /**
  * O anexo do recorte (B7, D3): contorno inteiro na cor do Navegador,
  * miniatura com as marcas, tamanho, url e as notas numeradas; o × tira.
- * `noImage`: o destino não lê imagem (decisão 9) e vão só as notas.
+ * `notice`: o destino (ou membros do grupo) não lê imagem (decisão 9) e vão
+ * só as notas; ou o motivo do core para não haver caminho.
  */
 function ClipPiece({
   info,
-  noImage,
+  notice,
   onDrop,
 }: {
   info: ClipInfo;
-  noImage: string | null;
+  notice: ReturnType<typeof clipNotice>;
   onDrop: () => void;
 }) {
   const { t } = useTranslation();
@@ -1347,8 +1438,15 @@ function ClipPiece({
             );
           })}
         </ol>
-        {noImage && (
-          <span className="text-tyba-amber">{t("orbitComposeClipNoImage", { name: noImage })}</span>
+        {notice && (
+          <span className="text-tyba-amber">
+            {notice.kind === "noImage"
+              ? t("orbitComposeClipNoImage", {
+                  count: notice.names.length,
+                  name: notice.names.join(", "),
+                })
+              : notice.why}
+          </span>
         )}
       </div>
       <button

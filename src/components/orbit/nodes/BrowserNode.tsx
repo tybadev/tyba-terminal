@@ -291,6 +291,10 @@ function useDesignMode(graphId: string, id: string, blocked: ReturnType<typeof d
   // Entrar: o print parado; sem ele (página que não deixa, print que falha)
   // o modo não abre e o rodapé diz por quê. Sair (ou o card sumir): o print
   // sai da memória do core.
+  // `entry`: a entrada de agora. O print que volta depois da saída sai do
+  // core já (senão fica órfão); o de uma entrada velha, com outra já em
+  // curso, é só ignorado (o do core é um por nó: o novo o substitui).
+  const entry = useRef(0);
   useEffect(() => {
     if (!active) return;
     if (blocked) {
@@ -298,6 +302,7 @@ function useDesignMode(graphId: string, id: string, blocked: ReturnType<typeof d
       design.stop(id);
       return;
     }
+    const mine = ++entry.current;
     let alive = true;
     setError(null);
     setTooBig(null);
@@ -307,6 +312,7 @@ function useDesignMode(graphId: string, id: string, blocked: ReturnType<typeof d
     void freezePage(graphId, id)
       .then((f) => {
         if (alive) setFrozen(f);
+        else if (entry.current === mine) void discardFrozen(graphId, id).catch(() => {});
       })
       .catch((e) => {
         if (!alive) return;
@@ -321,6 +327,19 @@ function useDesignMode(graphId: string, id: string, blocked: ReturnType<typeof d
     // Só na entrada e na saída do modo.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, graphId, id]);
+
+  // D2: quantas marcas há, para a saída que desmonta o modo perguntar.
+  const count = session.marks.length;
+  useEffect(() => {
+    if (active) design.marks(id, count);
+    // `design` muda a cada render da tela; só a contagem importa.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, id, count]);
+  // Uma saída de fora (fechar o Orbit, apagar o nó, trocar de grafo) pede a
+  // pergunta: a mesma barra do Sair.
+  useEffect(() => {
+    if (active && design.leaving) setSession((s) => ({ ...s, asking: true, editing: null }));
+  }, [active, design.leaving]);
 
   const add = (shape: Shape) => {
     const next = addMark(sessionRef.current, shape);
@@ -351,7 +370,18 @@ function useDesignMode(graphId: string, id: string, blocked: ReturnType<typeof d
   const exit = () => {
     const step = exitStep(sessionRef.current);
     if (step === "leave") design.stop(id);
-    else setSession((s) => ({ ...s, asking: step === "ask", editing: null }));
+    else if (step === "stay") stay();
+    else setSession((s) => ({ ...s, asking: true, editing: null }));
+  };
+  /** Continuar marcando: a pergunta sai (e a saída de fora que a pediu também). */
+  const stay = () => {
+    setSession((s) => ({ ...s, asking: false }));
+    if (design.leaving) design.leave(false);
+  };
+  /** Descartar: a saída de fora segue; o Sair só sai. */
+  const discard = () => {
+    if (design.leaving) design.leave(true);
+    else design.stop(id);
   };
 
   const act = (k: DesignKey) => {
@@ -379,14 +409,16 @@ function useDesignMode(graphId: string, id: string, blocked: ReturnType<typeof d
   actRef.current = act;
 
   // As teclas do modo (decisão 8) antes do canvas e do terminal: E C S T,
-  // 1–9, Esc, ⌫, ⌘Z e ⌘↵. Com o foco noutro campo ou terminal, a tecla é dele.
+  // 1–9, Esc, ⌫, ⌘Z e ⌘↵. Já na entrada, antes do print voltar (Esc ali
+  // cancela). Com o foco noutro campo ou terminal, a tecla é dele.
   const on = active && frozen !== null;
+  const pass = design.pass;
   useEffect(() => {
-    if (!on) return;
+    if (!active) return;
     const onKey = (e: KeyboardEvent) => {
       const typing = bubble.current !== null && document.activeElement === bubble.current;
       if (!typing && keyOwnedElsewhere(document.activeElement)) return;
-      const k = designKey(e, IS_MAC, typing);
+      const k = designKey(e, IS_MAC, typing, pass);
       if (!k) return;
       e.preventDefault();
       e.stopPropagation();
@@ -395,7 +427,7 @@ function useDesignMode(graphId: string, id: string, blocked: ReturnType<typeof d
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [on]);
+  }, [active, pass]);
 
   return {
     active,
@@ -411,6 +443,9 @@ function useDesignMode(graphId: string, id: string, blocked: ReturnType<typeof d
     add,
     send,
     exit,
+    stay,
+    discard,
+    failed: design.failed(id),
     start: () => design.start(id),
     stop: () => design.stop(id),
     sentTo: design.sentTo(id),
@@ -518,6 +553,8 @@ function NativeBrowserNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
     ? t("orbitBrowserNavRefused", { why: t(`orbitBrowserRefused_${state.refused}`) })
     : dm.error
       ? <span className="text-tyba-red">{dm.error}</span>
+    : dm.failed
+      ? <span className="text-tyba-red">{dm.failed}</span>
     : dm.sentTo
       ? t("orbitDesignSentTo", { name: dm.sentTo })
     : owner
@@ -560,8 +597,8 @@ function NativeBrowserNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
           onUndo={() => dm.setSession(undoMarks)}
           onExit={dm.exit}
           onSend={() => void dm.send(false)}
-          onDiscard={dm.stop}
-          onStay={() => dm.setSession((s) => ({ ...s, asking: false }))}
+          onDiscard={dm.discard}
+          onStay={dm.stay}
         />
       ) : (
         <Toolbar
@@ -737,6 +774,17 @@ function IframeBrowserNode({
 
   const ok = !pending && current !== "" && frameable(current);
 
+  // ⌘⇧D aqui: sem a view nativa o modo não abre; o rodapé diz por quê (D4)
+  // até a página mudar.
+  const design = useDesign();
+  const [designRefused, setDesignRefused] = useState(false);
+  useEffect(() => {
+    if (design.active !== id) return;
+    design.stop(id);
+    setDesignRefused(true);
+  }, [design, id]);
+  useEffect(() => setDesignRefused(false), [current]);
+
   return (
     <NodeFrame
       id={id}
@@ -745,7 +793,17 @@ function IframeBrowserNode({
       mark={<Browser size={13} weight="bold" />}
       markTone="text-tyba-cyan"
       // D4: sem o navegador nativo, o rodapé diz que o Design Mode precisa dele.
-      meta={inUse ? t("orbitBrowserInUse") : pending ? t("orbitBrowserLocalOnly") : t("orbitDesignNeedsNative")}
+      meta={
+        designRefused ? (
+          <span className="text-tyba-red">{t("orbitDesignNeedsNative")}</span>
+        ) : inUse ? (
+          t("orbitBrowserInUse")
+        ) : pending ? (
+          t("orbitBrowserLocalOnly")
+        ) : (
+          t("orbitDesignNeedsNative")
+        )
+      }
       status={statusChip(t, inUse, openedBy, controllers)}
       inUse={inUse}
       details={[{ label: t("orbitDetailUrl"), value: current }]}

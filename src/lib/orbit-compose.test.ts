@@ -6,6 +6,8 @@ import {
   composeTarget,
   composeWaiting,
   draftFits,
+  clipNotice,
+  type Goes,
   draftOf,
   eraseChip,
   goesEmpty,
@@ -322,6 +324,43 @@ describe("recorte do Design Mode no rascunho (B7)", () => {
 
   test("a linha do que chega existe só com o recorte", () => {
     expect(goesEmpty(NO_GOES)).toBe(true);
-    expect(goesEmpty({ ...NO_GOES, clip: { path: null, marks: 2 } })).toBe(false);
+    expect(goesEmpty({ ...NO_GOES, clip: { path: null, marks: 2, readsImage: false, blocked: null } })).toBe(false);
+  });
+});
+
+describe("o aviso do recorte só culpa o runner quando é ele (B7)", () => {
+  const clip = (o: Partial<NonNullable<Goes["clip"]>>) => ({
+    path: null,
+    marks: 2,
+    readsImage: true,
+    blocked: null,
+    ...o,
+  });
+
+  test("com caminho, nenhum aviso", () => {
+    expect(clipNotice([{ name: "front", clip: clip({ path: "@x.png" }) }])).toBeNull();
+  });
+
+  test("runner que não lê imagem: diz quem", () => {
+    expect(clipNotice([{ name: "codex", clip: clip({ readsImage: false }) }])).toEqual({
+      kind: "noImage",
+      names: ["codex"],
+    });
+  });
+
+  test("lê imagem mas o core não tem caminho: o motivo do core, não 'não vê imagem'", () => {
+    expect(
+      clipNotice([{ name: "front", clip: clip({ blocked: "o grafo não tem pasta: …" }) }]),
+    ).toEqual({ kind: "blocked", why: "o grafo não tem pasta: …" });
+  });
+
+  test("grupo: os membros que não leem imagem, pelo nome", () => {
+    expect(
+      clipNotice([
+        { name: "a", clip: clip({ path: "@x.png" }) },
+        { name: "b", clip: clip({ readsImage: false }) },
+        { name: "c", clip: clip({ readsImage: false }) },
+      ]),
+    ).toEqual({ kind: "noImage", names: ["b", "c"] });
   });
 });

@@ -275,12 +275,44 @@ type KeyLike = Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | 
   code?: string;
 };
 
+/** O atalho como o `comboOf` de `keys.ts` o escreve ("meta+shift+g"). */
+function comboLike(e: KeyLike): string {
+  const parts: string[] = [];
+  if (e.metaKey) parts.push("meta");
+  if (e.ctrlKey) parts.push("ctrl");
+  if (e.altKey) parts.push("alt");
+  if (e.shiftKey) parts.push("shift");
+  parts.push(e.key.toLowerCase());
+  return parts.join("+");
+}
+
+/**
+ * O que passa pelo modo com modificador: as ações do app que valem com o
+ * Orbit aberto (`allowedUnderOrbit` — janela nova, fechar o Orbit, que
+ * pergunta pelas marcas, e o compositor), menos o próprio atalho do modo, e
+ * as do sistema (sair, esconder, minimizar). O resto (⌘D, ⌘V, ⌘A, ⌘K, ⌘⇧Z…)
+ * mexeria no canvas embaixo do modo: fica aqui.
+ */
+export function designPass(
+  bindings: { newWindow: string; toggleOrbit: string; richInput: string },
+  isMac: boolean,
+): string[] {
+  const app = [bindings.newWindow, bindings.toggleOrbit, bindings.richInput].filter(Boolean);
+  return [...app, ...(isMac ? ["meta+q", "meta+h", "meta+m"] : ["ctrl+q"])];
+}
+
 /**
  * A tecla dentro do modo. `typing`: o foco está no balão da nota (lá ↵ e
  * Esc fecham o balão e o resto é texto). ⌘↵ manda de qualquer lugar. Atalho
- * com modificador que não é do modo passa (o ⌘⇧G do compositor).
+ * com modificador que não é do modo só passa se estiver em `pass`
+ * ({@link designPass}); os outros ficam no modo.
  */
-export function designKey(e: KeyLike, isMac: boolean, typing: boolean): DesignKey | null {
+export function designKey(
+  e: KeyLike,
+  isMac: boolean,
+  typing: boolean,
+  pass: readonly string[] = [],
+): DesignKey | null {
   const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
   if (e.key === "Enter" && mod && !e.altKey && !e.shiftKey) return { kind: "send" };
   if (typing) {
@@ -290,7 +322,9 @@ export function designKey(e: KeyLike, isMac: boolean, typing: boolean): DesignKe
   }
   if (e.key === "Escape") return { kind: "exit" };
   if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "z") return { kind: "undo" };
-  if (e.metaKey || e.ctrlKey || e.altKey) return null;
+  if (e.metaKey || e.ctrlKey || e.altKey) {
+    return pass.includes(comboLike(e)) ? null : { kind: "swallow" };
+  }
   if (e.key === "Backspace" || e.key === "Delete") return { kind: "remove" };
   const tool = e.shiftKey ? undefined : TOOL_KEYS[e.key.toLowerCase()];
   if (tool) return { kind: "tool", tool };
@@ -425,3 +459,25 @@ export function designBlock(page: PageNow | null, native: boolean): Label | null
 
 /** ⌘⇧D com o Orbit aberto: o App avisa a tela do grafo (o mesmo caminho do ⌘⇧G). */
 export const ORBIT_DESIGN_EVENT = "tyba:orbit-design";
+
+// ------------------------------------------------------------ saída (D2)
+
+/**
+ * A saída que desmonta o modo (fechar o Orbit, apagar o nó, trocar de
+ * grafo) pergunta antes quando há marcas. A tela do grafo registra quem
+ * decide; `proceed` roda depois do "Descartar".
+ */
+type DesignGuard = (proceed: () => void, nodeId?: string) => boolean;
+let designGuard: DesignGuard | null = null;
+
+export function setDesignGuard(guard: DesignGuard | null): void {
+  designGuard = guard;
+}
+
+/**
+ * `true`: a saída ficou esperando a pergunta (não siga agora). `nodeId`: a
+ * saída só desmonta o modo se for o nó marcando (apagar nó).
+ */
+export function guardDesignExit(proceed: () => void, nodeId?: string): boolean {
+  return designGuard ? designGuard(proceed, nodeId) : false;
+}

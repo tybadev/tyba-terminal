@@ -368,8 +368,32 @@ export interface Goes {
   screens: string[];
   /** Notas só no TYBA, cujo texto vai junto, redigido. */
   texts: string[];
-  /** O recorte (B7): `path` nulo = o agente não lê imagem, vai só o texto. */
-  clip?: { path: string | null; marks: number } | null;
+  /** O recorte (B7). `path` nulo: vai só o texto; `readsImage` e `blocked` dizem por quê. */
+  clip?: ClipGoes | null;
+}
+
+/** Espelha `compose::ClipGoes`. */
+export interface ClipGoes {
+  path: string | null;
+  marks: number;
+  /** O runner do destino lê imagem (só `false` vira "não vê imagem"). */
+  readsImage: boolean;
+  /** Lê imagem mas não há caminho: o motivo do core (sem pasta, `.gitignore`). */
+  blocked: string | null;
+}
+
+/**
+ * O aviso do anexo: os destinos (um, ou cada membro do grupo) cujo runner
+ * não lê imagem, ou o motivo do core para não haver caminho. Só o runner
+ * vira "não vê imagem".
+ */
+export function clipNotice(
+  goes: { name: string; clip: ClipGoes | null | undefined }[],
+): { kind: "noImage"; names: string[] } | { kind: "blocked"; why: string } | null {
+  const names = goes.filter((g) => g.clip && !g.clip.readsImage).map((g) => g.name);
+  if (names.length > 0) return { kind: "noImage", names };
+  const why = goes.find((g) => g.clip?.blocked)?.clip?.blocked;
+  return why ? { kind: "blocked", why } : null;
 }
 
 export const NO_GOES: Goes = { paths: [], turns: [], screens: [], texts: [] };

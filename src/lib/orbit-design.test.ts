@@ -6,6 +6,9 @@ import {
   chooseMark,
   designBlock,
   designKey,
+  designPass,
+  guardDesignExit,
+  setDesignGuard,
   dragged,
   dragRect,
   elementTag,
@@ -165,9 +168,27 @@ describe("teclas do modo", () => {
     expect(designKey(key("Enter"), true, false)).toEqual({ kind: "swallow" });
   });
 
-  test("atalho com modificador que não é do modo passa (⌘⇧G do compositor)", () => {
-    expect(designKey(key("g", { metaKey: true, shiftKey: true }), true, false)).toBeNull();
-    expect(designKey(key("e", { metaKey: true }), true, false)).toBeNull();
+  test("atalho com modificador só passa se estiver na lista; o resto fica no modo", () => {
+    const pass = designPass({ newWindow: "meta+shift+n", toggleOrbit: "meta+o", richInput: "meta+shift+g" }, true);
+    expect(designKey(key("g", { metaKey: true, shiftKey: true }), true, false, pass)).toBeNull();
+    expect(designKey(key("q", { metaKey: true }), true, false, pass)).toBeNull();
+    expect(designKey(key("o", { metaKey: true }), true, false, pass)).toBeNull();
+    // O que mexeria no canvas não chega lá.
+    for (const k of ["d", "v", "g", "a", "k", "e", "w"]) {
+      expect(designKey(key(k, { metaKey: true }), true, false, pass)).toEqual({ kind: "swallow" });
+    }
+    expect(designKey(key("z", { metaKey: true, shiftKey: true }), true, false, pass)).toEqual({
+      kind: "swallow",
+    });
+    expect(designKey(key("1", { altKey: true }), true, false, pass)).toEqual({ kind: "swallow" });
+    // Sem lista, nada com modificador passa.
+    expect(designKey(key("g", { metaKey: true, shiftKey: true }), true, false)).toEqual({ kind: "swallow" });
+  });
+
+  test("a lista do que passa: o que vale com o Orbit aberto (menos o próprio modo) e o sistema", () => {
+    const b = { newWindow: "meta+shift+n", toggleOrbit: "meta+o", richInput: "meta+shift+g" };
+    expect(designPass(b, true)).toEqual(["meta+shift+n", "meta+o", "meta+shift+g", "meta+q", "meta+h", "meta+m"]);
+    expect(designPass({ ...b, toggleOrbit: "" }, false)).toEqual(["meta+shift+n", "meta+shift+g", "ctrl+q"]);
   });
 
   test("no balão: ↵ e Esc fecham, ⌘↵ manda, letras são texto", () => {
@@ -255,5 +276,26 @@ describe("quando o Marcar fica apagado (D4)", () => {
 
   test("página local carregada: dá para marcar", () => {
     expect(designBlock(page, true)).toBeNull();
+  });
+});
+
+describe("saída com marcas (D2)", () => {
+  test("sem tela do grafo, a saída segue", () => {
+    setDesignGuard(null);
+    expect(guardDesignExit(() => {})).toBe(false);
+  });
+
+  test("a tela segura a saída e guarda o que fazer depois", () => {
+    let held: (() => void) | null = null;
+    setDesignGuard((proceed) => {
+      held = proceed;
+      return true;
+    });
+    let left = false;
+    expect(guardDesignExit(() => (left = true))).toBe(true);
+    expect(left).toBe(false);
+    (held as unknown as () => void)();
+    expect(left).toBe(true);
+    setDesignGuard(null);
   });
 });
