@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use uuid::Uuid;
 
-use super::protocol::{Frame, Opaque, PtyInfo, Reply, Sweep};
+use super::protocol::{AgentEvent, Frame, Opaque, PtyInfo, Reply, Sweep};
 use crate::process_group::kill_process_group;
 use crate::session_kill::{self, Leader};
 
@@ -23,6 +23,25 @@ const REAP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// Escritas na fila de um PTY. A conexão é uma só para todas as abas: um
 /// PTY que não lê a entrada não pode travar a escrita (nem o kill) das outras.
 const INPUT_QUEUE: usize = 256;
+/// Teto de taxa do `AgentEvent` por PTY (SSH fase 2, bloco 3): até
+/// [`AGENT_BURST`] eventos entregues por janela fixa de [`AGENT_WINDOW`]; o
+/// resto da janela só troca o último estado, que sai uma vez no fim dela
+/// (coalescência: nada de fila, e o estado final chega a quem está ligado).
+/// O que o app faz com o evento é status, notificação e Inbox — só o último
+/// importa. 8 por segundo cobre a rajada de um turno normal (prompt,
+/// ferramentas em paralelo, `Notification`, `Stop`) sem atrasar nada. Um
+/// hook descontrolado custa cerca de 8 quadros por segundo contínuos a cada
+/// app ligado, com um pico de até uns 16 num intervalo de 1 s que pegue a
+/// virada da janela (8 no fim de uma, 8 no começo da seguinte).
+pub const AGENT_BURST: u32 = 8;
+pub const AGENT_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+/// De quanto em quanto se tenta de novo entregar o último estado a um
+/// assinante cuja fila estava cheia.
+const AGENT_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+/// Quantos ancestrais a busca da sessão do evento sobe no `/proc` antes de
+/// desistir: shell → claude → `sh -c` do hook → hook cabe com folga.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const AGENT_TREE_DEPTH: usize = 64;
 
 /// Quem recebe a saída: a fila de saída de uma conexão.
 pub type Outbox = SyncSender<Frame<Reply>>;
@@ -39,6 +58,25 @@ struct Output {
     /// Até onde (em `written`) a saída já foi entregue a quem desligou (D4):
     /// o app que volta reprocessa isso sem gravar nem avisar de novo.
     seen: u64,
+    /// O estado do agente (v8), sob o mesmo lock que os assinantes: o
+    /// `attach` lê o último e se liga sem perder nem repetir um evento.
+    agent: AgentState,
+}
+
+/// O último `AgentEvent` deste PTY e o teto de taxa dele. Sem fila: só o
+/// último (decisão 7).
+#[derive(Default)]
+struct AgentState {
+    last: Option<AgentEvent>,
+    /// Começo da janela de [`AGENT_WINDOW`] e quantos saíram nela.
+    window: Option<std::time::Instant>,
+    sent: u32,
+    /// O `last` foi coalescido: ainda não saiu para quem está ligado.
+    undelivered: bool,
+    /// Já há quem o entregue no fim da janela.
+    flushing: bool,
+    /// Já há quem tente de novo os assinantes com `agent_due`.
+    retrying: bool,
 }
 
 /// Quem está ligado: a fila e até onde (em `written`) ela já recebeu. O lock
@@ -47,6 +85,10 @@ struct Output {
 struct Subscriber {
     outbox: Outbox,
     delivered: Arc<Mutex<Delivery>>,
+    /// A fila estava cheia quando o último estado do agente saiu: ele é
+    /// devido a esta conexão (com o `replay` que teria). Sem bloquear o PTY,
+    /// [`retry_agent`] tenta de novo até a fila ter vaga.
+    agent_due: Option<bool>,
 }
 
 /// Até onde a fila recebeu e se ela ainda recebe. Fechada pelo
@@ -107,6 +149,12 @@ struct Pty {
     /// saída natural NÃO colhe: o líder segue zumbi até o kill, que ainda
     /// varre a sessão (como o app faz sem daemon).
     sid: Option<u32>,
+    /// Quando o líder nasceu (`/proc/<pid>/stat`, campo 22), lido no spawn:
+    /// a busca da sessão de um `AgentEvent` só aceita o líder com este mesmo
+    /// começo, nunca um pid reciclado. `None` fora do Linux ou sem leitura —
+    /// e aí nenhum evento é deste PTY.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    started: Option<u64>,
 }
 
 impl Pty {
@@ -244,11 +292,13 @@ impl Host {
                 exited: None,
                 written: 0,
                 seen: 0,
+                agent: AgentState::default(),
             }),
             meta,
             sweep,
             label: Mutex::new(label),
             sid,
+            started: pid.and_then(leader_started),
         });
         {
             let mut ptys = self.ptys.lock();
@@ -387,6 +437,23 @@ impl Host {
             .try_send(reply)
             .map_err(|_| "conexão lenta ou fechada".to_string())?;
         if output.exited.is_none() {
+            // O último estado do agente (decisão 7), logo depois do anel,
+            // como `replay`. Com um coalescido pendente, não: o fim da
+            // janela o entrega a todos, este incluído (senão chegaria duas
+            // vezes).
+            let mut agent_due = None;
+            if !output.agent.undelivered {
+                if let Some(event) = output.agent.last.clone() {
+                    let frame = Frame::new(Reply::Agent {
+                        id,
+                        event,
+                        replay: true,
+                    });
+                    if let Err(TrySendError::Full(_)) = outbox.try_send(frame) {
+                        agent_due = Some(true);
+                    }
+                }
+            }
             let delivered = Arc::new(Mutex::new(Delivery {
                 pos: output.written,
                 open: true,
@@ -396,8 +463,12 @@ impl Host {
                 Subscriber {
                     outbox: outbox.clone(),
                     delivered,
+                    agent_due,
                 },
             );
+            if agent_due.is_some() {
+                ensure_agent_retry(&mut output, id, &pty);
+            }
         }
         Ok(())
     }
@@ -444,6 +515,219 @@ impl Host {
     pub fn is_empty(&self) -> bool {
         self.ptys.lock().is_empty()
     }
+
+    /// Um `AgentEvent` do processo `peer` (o pid do kernel, `SO_PEERCRED`).
+    /// A sessão é a do PTY vivo cujo líder é ancestral de `peer` — nunca o
+    /// que o pedido diz. Sem um, recusa.
+    #[cfg(target_os = "linux")]
+    pub fn agent_event(&self, peer: Option<u32>, event: AgentEvent) -> Result<(), String> {
+        event.check()?;
+        let peer = peer.ok_or("sem o pid de quem conectou")?;
+        let leaders: HashMap<u32, (Uuid, u64)> = self
+            .ptys
+            .lock()
+            .iter()
+            .filter_map(|(id, pty)| Some((pty.pid?, (*id, pty.started?))))
+            .collect();
+        let owner = owner_of(peer, &leaders, proc_stat)
+            .ok_or("o processo não é de nenhum PTY deste daemon")?;
+        let pty = self.get(owner)?;
+        if pty.output.lock().exited.is_some() {
+            return Err(format!("pty {owner} já saiu"));
+        }
+        publish_agent(owner, &pty, event);
+        Ok(())
+    }
+
+    /// Fora do Linux não há `/proc` para achar a sessão pela árvore de
+    /// processos (decisão 5): o daemon local do macOS não recebe hook por
+    /// aqui.
+    #[cfg(not(target_os = "linux"))]
+    pub fn agent_event(&self, _peer: Option<u32>, _event: AgentEvent) -> Result<(), String> {
+        Err("agent_event só no Linux: a sessão sai da árvore de processos no /proc".into())
+    }
+}
+
+/// Guarda `event` como o último estado do PTY e o entrega a quem está
+/// ligado, dentro do teto de taxa: acima dele, só o último sai, uma vez, no
+/// fim da janela.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn publish_agent(id: Uuid, pty: &Arc<Pty>, event: AgentEvent) {
+    let now = std::time::Instant::now();
+    let mut output = pty.output.lock();
+    let agent = &mut output.agent;
+    agent.last = Some(event.clone());
+    let start = match agent.window {
+        Some(start) if now.duration_since(start) < AGENT_WINDOW => start,
+        _ => {
+            agent.window = Some(now);
+            agent.sent = 0;
+            now
+        }
+    };
+    if agent.sent < AGENT_BURST {
+        agent.sent += 1;
+        agent.undelivered = false;
+        fan_out_agent(&mut output, id, pty, event);
+        return;
+    }
+    agent.undelivered = true;
+    if agent.flushing {
+        return;
+    }
+    agent.flushing = true;
+    let wait = (start + AGENT_WINDOW).saturating_duration_since(now);
+    let held = Arc::clone(pty);
+    let spawned = std::thread::Builder::new()
+        .name(format!("daemon-agent-{id}"))
+        .spawn(move || {
+            std::thread::sleep(wait);
+            let mut output = held.output.lock();
+            let agent = &mut output.agent;
+            agent.flushing = false;
+            if !agent.undelivered {
+                return;
+            }
+            agent.undelivered = false;
+            agent.window = Some(std::time::Instant::now());
+            agent.sent = 1;
+            if let Some(event) = agent.last.clone() {
+                fan_out_agent(&mut output, id, &held, event);
+            }
+        });
+    if spawned.is_err() {
+        output.agent.flushing = false;
+    }
+}
+
+/// Sob o lock da saída, sem esperar (`try_send`): um app lento não segura o
+/// PTY. Fila cheia marca o assinante (`agent_due`), e o último estado chega
+/// a ele quando houver vaga ([`retry_agent`]).
+fn fan_out_agent(output: &mut Output, id: Uuid, pty: &Arc<Pty>, event: AgentEvent) {
+    let mut due = false;
+    for subscriber in output.subscribers.values_mut() {
+        let frame = Frame::new(Reply::Agent {
+            id,
+            event: event.clone(),
+            replay: false,
+        });
+        subscriber.agent_due = match subscriber.outbox.try_send(frame) {
+            Err(TrySendError::Full(_)) => {
+                due = true;
+                Some(false)
+            }
+            // Entregue, ou a conexão caiu (o `pump` a desliga).
+            _ => None,
+        };
+    }
+    if due {
+        ensure_agent_retry(output, id, pty);
+    }
+}
+
+/// Uma thread por PTY, no máximo, tentando de novo os assinantes devidos.
+fn ensure_agent_retry(output: &mut Output, id: Uuid, pty: &Arc<Pty>) {
+    if output.agent.retrying {
+        return;
+    }
+    output.agent.retrying = true;
+    let held = Arc::clone(pty);
+    let spawned = std::thread::Builder::new()
+        .name(format!("daemon-agent-retry-{id}"))
+        .spawn(move || retry_agent(id, &held));
+    if spawned.is_err() {
+        output.agent.retrying = false;
+    }
+}
+
+/// Entrega o último estado a cada assinante com `agent_due`, a cada
+/// [`AGENT_RETRY`], até não sobrar nenhum (ou ninguém mais ligado). Com um
+/// coalescido pendente, espera: o fim da janela o manda a todos.
+fn retry_agent(id: Uuid, pty: &Pty) {
+    loop {
+        std::thread::sleep(AGENT_RETRY);
+        let mut output = pty.output.lock();
+        if output.agent.undelivered {
+            continue;
+        }
+        let event = output.agent.last.clone();
+        let mut pending = false;
+        for subscriber in output.subscribers.values_mut() {
+            let (Some(replay), Some(event)) = (subscriber.agent_due, event.clone()) else {
+                subscriber.agent_due = None;
+                continue;
+            };
+            let frame = Frame::new(Reply::Agent { id, event, replay });
+            if let Err(TrySendError::Full(_)) = subscriber.outbox.try_send(frame) {
+                pending = true;
+            } else {
+                subscriber.agent_due = None;
+            }
+        }
+        if !pending {
+            output.agent.retrying = false;
+            return;
+        }
+    }
+}
+
+/// `ppid` e começo (campo 22, em ticks desde o boot) de `/proc/<pid>/stat`.
+/// O nome do processo (entre parênteses) pode ter espaço, `)` e bytes que
+/// não são UTF-8: lido em bytes, e os campos contam a partir do ÚLTIMO `)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_stat(stat: &[u8]) -> Option<(u32, u64)> {
+    let after = stat.iter().rposition(|b| *b == b')')? + 1;
+    let rest = std::str::from_utf8(&stat[after..]).ok()?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let ppid = fields.get(1)?.parse().ok()?;
+    let started = fields.get(19)?.parse().ok()?;
+    Some((ppid, started))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_stat(pid: u32) -> Option<(u32, u64)> {
+    parse_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn leader_started(pid: u32) -> Option<u64> {
+    proc_stat(pid).map(|(_, started)| started)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn leader_started(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Sobe de `peer` pelos pais até o líder de um PTY de `leaders` (pid →
+/// id e começo). Recusa (`None`) ao chegar no init, passar de
+/// [`AGENT_TREE_DEPTH`] ou ver um pid reciclado: o líder com outro começo
+/// que o do spawn, ou um "pai" que nasceu depois do filho (o pai de verdade
+/// morreu e o número voltou entre uma leitura e outra). `stat` é o
+/// `/proc/<pid>/stat` (o teste passa uma árvore de mentira).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn owner_of(
+    peer: u32,
+    leaders: &HashMap<u32, (Uuid, u64)>,
+    stat: impl Fn(u32) -> Option<(u32, u64)>,
+) -> Option<Uuid> {
+    let mut pid = peer;
+    let mut child_started: Option<u64> = None;
+    for _ in 0..AGENT_TREE_DEPTH {
+        if pid <= 1 {
+            return None;
+        }
+        let (ppid, started) = stat(pid)?;
+        if child_started.is_some_and(|child| started > child) {
+            return None;
+        }
+        if let Some(&(id, leader_started)) = leaders.get(&pid) {
+            return (leader_started == started).then_some(id);
+        }
+        child_started = Some(started);
+        pid = ppid;
+    }
+    None
 }
 
 /// Quantos bytes do começo de um anel de `len` bytes (o fim do que o PTY
@@ -800,6 +1084,7 @@ mod tests {
             exited: None,
             written: 0,
             seen: 0,
+            agent: AgentState::default(),
         };
         push_ring(&mut output, &vec![b'a'; RING_BYTES]);
         assert!(!output.trimmed);
@@ -816,6 +1101,210 @@ mod tests {
                 .collect::<Vec<_>>(),
             b"zyx"
         );
+    }
+
+    #[test]
+    fn the_stat_line_is_read_after_the_last_parenthesis() {
+        // pid (comm) state ppid ... starttime (campo 22). O nome pode ter
+        // espaço e `)`.
+        let tail = "S 41 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 2 3";
+        let stat = |comm: &[u8]| {
+            let mut line = b"43 (".to_vec();
+            line.extend_from_slice(comm);
+            line.extend_from_slice(b") ");
+            line.extend_from_slice(tail.as_bytes());
+            line
+        };
+        assert_eq!(parse_stat(&stat(b"sh")), Some((41, 987654)));
+        assert_eq!(parse_stat(&stat(b"a) b (c)")), Some((41, 987654)));
+        // Nome que não é UTF-8 (o `comm` é só bytes).
+        assert_eq!(parse_stat(&stat(b"x\xff\xfe)y")), Some((41, 987654)));
+        assert_eq!(parse_stat(b"43 (sh) S 41"), None);
+        assert_eq!(parse_stat(b"lixo"), None);
+    }
+
+    /// A árvore: 1 → 10 (daemon) → 20 (líder A, começo 100) → 30 (claude)
+    /// → 40 (hook); 10 → 50 (líder B) → 60; 1 → 70 (de fora).
+    fn tree(pid: u32) -> Option<(u32, u64)> {
+        match pid {
+            10 => Some((1, 50)),
+            20 => Some((10, 100)),
+            30 => Some((20, 110)),
+            40 => Some((30, 120)),
+            50 => Some((10, 200)),
+            60 => Some((50, 210)),
+            70 => Some((1, 300)),
+            // 80 nasceu antes do "pai" 30: o pai de verdade morreu e o 30
+            // é outro processo com o número de volta.
+            80 => Some((30, 105)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_event_belongs_to_the_pty_whose_leader_is_an_ancestor() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let leaders: HashMap<u32, (Uuid, u64)> = [(20, (a, 100)), (50, (b, 200))].into();
+        assert_eq!(owner_of(40, &leaders, tree), Some(a));
+        assert_eq!(owner_of(20, &leaders, tree), Some(a), "o próprio líder");
+        assert_eq!(owner_of(60, &leaders, tree), Some(b));
+        assert_eq!(owner_of(70, &leaders, tree), None, "de fora");
+        assert_eq!(owner_of(10, &leaders, tree), None, "o daemon não é sessão");
+        assert_eq!(owner_of(99, &leaders, tree), None, "sem /proc");
+        assert_eq!(owner_of(80, &leaders, tree), None, "pai reciclado");
+        // O líder com outro começo é outro processo no mesmo número.
+        let recycled: HashMap<u32, (Uuid, u64)> = [(20, (a, 99))].into();
+        assert_eq!(owner_of(40, &recycled, tree), None);
+        // Um ciclo (lixo no /proc) não prende a busca.
+        let cycle = |pid: u32| Some((pid, 5));
+        assert_eq!(owner_of(40, &leaders, cycle), None);
+    }
+
+    fn sleeping_pty() -> (Host, Uuid, Arc<Pty>) {
+        let host = Host::new();
+        let id = Uuid::new_v4();
+        host.spawn(SpawnSpec {
+            id,
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            env: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            meta: None,
+            sweep: Sweep::Never,
+            label: None,
+        })
+        .unwrap();
+        let pty = host.get(id).unwrap();
+        (host, id, pty)
+    }
+
+    fn agent(n: u32) -> AgentEvent {
+        AgentEvent {
+            hook_event_name: "PreToolUse".into(),
+            notification_type: None,
+            tool_name: Some("Bash".into()),
+            subagent: false,
+            summary: Some(format!("n{n}")),
+        }
+    }
+
+    type Queue = std::sync::mpsc::Receiver<Frame<Reply>>;
+
+    /// Liga uma fila de `cap` quadros e tira o `Attached` dela.
+    fn attached(host: &Host, id: Uuid, conn: u64, cap: usize) -> (Outbox, Queue) {
+        let (outbox, queue) = std::sync::mpsc::sync_channel(cap);
+        host.attach(id, conn, conn, &outbox).unwrap();
+        assert!(matches!(
+            queue.recv().unwrap().header,
+            Reply::Attached { .. }
+        ));
+        (outbox, queue)
+    }
+
+    /// Os `Agent` que chegam até a fila ficar quieta por `wait`: resumo e
+    /// `replay`.
+    fn agents_in(queue: &Queue, id: Uuid, wait: std::time::Duration) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        while let Ok(frame) = queue.recv_timeout(wait) {
+            match frame.header {
+                Reply::Agent {
+                    id: got,
+                    event,
+                    replay,
+                } => {
+                    assert_eq!(got, id);
+                    out.push((event.summary.unwrap(), replay));
+                }
+                Reply::Output { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        out
+    }
+
+    fn live(names: &[&str]) -> Vec<(String, bool)> {
+        names.iter().map(|n| (n.to_string(), false)).collect()
+    }
+
+    /// O teto de taxa: [`AGENT_BURST`] saem na hora, o resto só troca o
+    /// último, que sai uma vez no fim da janela; quem se liga depois recebe
+    /// o último no `attach`, como `replay`.
+    #[test]
+    fn a_burst_is_capped_and_the_last_state_comes_at_the_end_of_the_window() {
+        let (host, id, pty) = sleeping_pty();
+        let (_outbox, queue) = attached(&host, id, 7, 64);
+        let started = std::time::Instant::now();
+        for n in 0..20 {
+            publish_agent(id, &pty, agent(n));
+        }
+        let now = agents_in(&queue, id, std::time::Duration::from_millis(200));
+        let expected: Vec<(String, bool)> =
+            (0..AGENT_BURST).map(|n| (format!("n{n}"), false)).collect();
+        assert_eq!(now, expected, "só o teto sai na hora, ao vivo");
+        let later = agents_in(&queue, id, std::time::Duration::from_millis(1500));
+        assert_eq!(later, live(&["n19"]), "o último, uma vez");
+        assert!(started.elapsed() >= AGENT_WINDOW);
+
+        let (_late, late_queue) = attached(&host, id, 8, 8);
+        assert_eq!(
+            agents_in(&late_queue, id, std::time::Duration::from_millis(100)),
+            vec![("n19".to_string(), true)],
+            "o guardado, como replay"
+        );
+        host.kill(id).unwrap();
+    }
+
+    /// Fila cheia na hora do evento: o PTY não espera, e o último estado
+    /// chega quando a fila esvazia.
+    #[test]
+    fn a_full_queue_gets_the_last_state_once_it_drains() {
+        let (host, id, pty) = sleeping_pty();
+        let (outbox, queue) = attached(&host, id, 9, 1);
+        outbox
+            .try_send(Frame::new(Reply::Ok { seq: 0 }))
+            .expect("enche a fila");
+        // Se o envio esperasse vaga, estas chamadas travariam o teste: a
+        // fila só esvazia lá embaixo.
+        publish_agent(id, &pty, agent(1));
+        publish_agent(id, &pty, agent(2));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Esvazia: o que estava lá e, depois, o último estado.
+        assert!(matches!(queue.recv().unwrap().header, Reply::Ok { .. }));
+        assert_eq!(
+            agents_in(&queue, id, std::time::Duration::from_millis(500)),
+            live(&["n2"])
+        );
+        host.kill(id).unwrap();
+    }
+
+    /// Com um coalescido pendente, o `attach` não manda o guardado: o fim da
+    /// janela entrega uma vez só, a todos (ao vivo).
+    #[test]
+    fn an_attach_during_a_pending_flush_gets_it_once_from_the_flush() {
+        let (host, id, pty) = sleeping_pty();
+        for n in 0..=AGENT_BURST {
+            publish_agent(id, &pty, agent(n));
+        }
+        let (_outbox, queue) = attached(&host, id, 3, 8);
+        let got = agents_in(&queue, id, std::time::Duration::from_millis(1500));
+        assert_eq!(got, live(&[&format!("n{AGENT_BURST}")]));
+        host.kill(id).unwrap();
+    }
+
+    /// Sem pendente, o `attach` manda o guardado com `replay`, e o evento
+    /// seguinte chega ao vivo.
+    #[test]
+    fn an_attach_replays_the_stored_state_and_then_goes_live() {
+        let (host, id, pty) = sleeping_pty();
+        publish_agent(id, &pty, agent(1));
+        let (_outbox, queue) = attached(&host, id, 4, 8);
+        publish_agent(id, &pty, agent(2));
+        assert_eq!(
+            agents_in(&queue, id, std::time::Duration::from_millis(200)),
+            vec![("n1".to_string(), true), ("n2".to_string(), false)]
+        );
+        host.kill(id).unwrap();
     }
 
     #[test]

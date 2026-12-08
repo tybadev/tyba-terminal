@@ -318,7 +318,9 @@ fn seq_of(reply: &Reply) -> Option<u64> {
         | Reply::State { seq, .. }
         | Reply::Error { seq, .. }
         | Reply::SpawnAborted { seq, .. } => Some(*seq),
-        Reply::HelloOk { .. } | Reply::Output { .. } | Reply::Exit { .. } => None,
+        Reply::HelloOk { .. } | Reply::Output { .. } | Reply::Exit { .. } | Reply::Agent { .. } => {
+            None
+        }
     }
 }
 
@@ -632,6 +634,9 @@ fn attach(connector: &Connector, id: Uuid) -> Result<Attachment, String> {
                     // O `Detach` foi atendido: nada mais vem, e o processo
                     // continua vivo — a fila fecha sem `Exit`.
                     Reply::Ok { .. } => return,
+                    // O estado do agente remoto (v8) ainda não é tratado
+                    // (bloco 7 da SSH fase 2): ignorado, sem derrubar a aba.
+                    Reply::Agent { .. } => {}
                     _ => {}
                 }
             }
@@ -2232,6 +2237,93 @@ mod tests {
             "o ⌘Q esperou {:?}",
             started.elapsed()
         );
+    }
+
+    /// Um daemon v8 que manda o estado do agente (`Agent`) na conexão de
+    /// dados logo depois do `Attached`, e saída depois dele.
+    struct AgentDial;
+
+    impl Dial for AgentDial {
+        fn dial(&self) -> Result<(UnixStream, Keep), String> {
+            let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+            std::thread::spawn(move || {
+                let mut input = BufReader::new(theirs.try_clone().unwrap());
+                let mut out = theirs;
+                while let Ok(Some(frame)) = read_frame::<Request>(&mut input) {
+                    let frames = match frame.header {
+                        Request::Hello { .. } => vec![Frame::new(Reply::HelloOk {
+                            v: PROTOCOL_VERSION,
+                            pid: FAKE_PID,
+                        })],
+                        Request::Spawn { seq, .. } => {
+                            vec![Frame::new(Reply::Spawned { seq, pid: None })]
+                        }
+                        Request::Attach { seq, id } => vec![
+                            Frame::new(Reply::Attached {
+                                seq,
+                                id,
+                                exited: None,
+                                seen: 0,
+                                lost: 0,
+                                start: Some(0),
+                            }),
+                            Frame::new(Reply::Agent {
+                                id,
+                                event: tyba_ptyd::protocol::AgentEvent {
+                                    hook_event_name: "Notification".into(),
+                                    notification_type: Some("permission_prompt".into()),
+                                    tool_name: None,
+                                    subagent: false,
+                                    summary: Some("resumo sintético".into()),
+                                },
+                                replay: true,
+                            }),
+                            Frame::with_body(Reply::Output { id }, b"depois".to_vec()),
+                        ],
+                        Request::Kill { seq, .. } => vec![Frame::new(Reply::Ok { seq })],
+                        _ => continue,
+                    };
+                    for frame in frames {
+                        if write_frame(&mut out, &frame).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+            Ok((ours, Arc::new(())))
+        }
+    }
+
+    /// SSH fase 2, bloco 3: o app v8 entende o `Agent` o bastante para não
+    /// cair — ignora o quadro (o tratamento é o bloco 7), e a saída que vem
+    /// depois dele chega à aba.
+    #[test]
+    fn an_agent_frame_on_the_data_connection_is_ignored() {
+        let client =
+            DaemonClient::connect_via(Connector::Bridge(Arc::new(AgentDial)), SPAWN_TIMEOUT)
+                .unwrap();
+        let (master, child) = client
+            .spawn_remote(
+                Uuid::new_v4(),
+                RemoteSpawn {
+                    argv: vec!["/bin/sh".into()],
+                    ..Default::default()
+                },
+                PtySize::default(),
+                Sweep::Never,
+            )
+            .unwrap();
+        let mut reader = master.try_clone_reader().unwrap();
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 64];
+        while !seen.ends_with(b"depois") {
+            let n = reader.read(&mut buf).unwrap();
+            assert!(n > 0, "a aba caiu: {:?}", String::from_utf8_lossy(&seen));
+            seen.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(seen, b"depois");
+        let mut child = child;
+        assert!(matches!(child.try_wait(), Ok(None)), "a aba segue viva");
     }
 
     /// No local, `spawn_remote` não existe.
