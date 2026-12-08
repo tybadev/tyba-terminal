@@ -1,12 +1,15 @@
-//! `tyba-ptyd _hook --observe`: o hook do claude no servidor remoto. Por
-//! enquanto só o guarda-corpo fixo ([`guard_rail_output`], o mesmo do
-//! `tyba _hook --observe` do app); mandar o evento ao daemon vem depois.
+//! `tyba-ptyd _hook --observe`: o hook do claude no servidor remoto. Aplica
+//! o guarda-corpo fixo ([`guard_rail_output`], o mesmo do
+//! `tyba _hook --observe` do app) e, DEPOIS de escrever o `deny`, manda o
+//! estado do agente ao daemon ([`event_from_payload`], [`send_event`]).
 //!
 //! Sai sempre com 0 e nunca decide por falha: stdin ilegível, vazio, JSON
 //! inválido ou payload acima de [`MAX_PAYLOAD_BYTES`] dão stdout vazio, que
-//! para o Claude é "sem decisão". O hook nunca trava nem derruba o claude.
+//! para o Claude é "sem decisão". O hook nunca trava nem derruba o claude:
+//! daemon fora do ar, lento ou que recusa não muda nem atrasa o `deny`.
 
 use std::io::{Read, Write};
+use std::path::Path;
 
 use crate::guard_rail::guard_rail_output;
 
@@ -14,15 +17,22 @@ use crate::guard_rail::guard_rail_output;
 /// acima dele o hook não lê mais e sai sem decisão.
 pub const MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
 
+/// O env com o socket do daemon do servidor (o `remote_spawn` põe). Sem ele,
+/// o hook só aplica o guarda-corpo.
+pub const SOCKET_ENV: &str = "TYBA_PTYD_SOCKET";
+
+/// Prazo TOTAL do envio ao daemon: conectar, escrever e ler a resposta.
+pub const SEND_DEADLINE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// O payload cru do hook → o JSON de `deny` do guarda-corpo, ou `None`.
 pub fn observe(payload: &[u8]) -> Option<String> {
     let event: serde_json::Value = serde_json::from_slice(payload).ok()?;
     guard_rail_output(&event)
 }
 
-/// Lê o payload (com teto), aplica [`observe`] e escreve o `deny`, se houver.
-/// Devolve sempre 0.
-pub fn run_observe<R: Read, W: Write>(stdin: R, mut stdout: W) -> i32 {
+/// Lê o payload (com teto), escreve o `deny`, se houver, e só então manda o
+/// evento ao daemon em `socket`, se houver. Devolve sempre 0.
+pub fn run_observe<R: Read, W: Write>(stdin: R, mut stdout: W, socket: Option<&Path>) -> i32 {
     let mut buf = Vec::new();
     if stdin
         .take(MAX_PAYLOAD_BYTES + 1)
@@ -32,10 +42,373 @@ pub fn run_observe<R: Read, W: Write>(stdin: R, mut stdout: W) -> i32 {
     {
         return 0;
     }
-    if let Some(out) = observe(&buf) {
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+        return 0;
+    };
+    if let Some(out) = guard_rail_output(&payload) {
         let _ = stdout.write_all(out.as_bytes());
         let _ = stdout.write_all(b"\n");
         let _ = stdout.flush();
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let (Some(socket), Some(event)) = (socket, event_from_payload(&payload)) {
+        send_event(socket, event);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = socket;
     0
+}
+
+/// Os eventos que mudam o estado da sessão no app: os mesmos do observador
+/// local — os que têm sinal em `status::agent_events::signal_for` do app,
+/// mais o `PermissionRequest`, que o app trata à parte (abre o prompt
+/// nativo, `agent::session::hook_route`). Um teste do app confere a paridade.
+pub fn changes_state(hook_event_name: &str, notification_type: Option<&str>) -> bool {
+    match hook_event_name {
+        "SessionStart" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+        | "UserPromptSubmit" | "Stop" | "StopFailure" | "SessionEnd" | "SubagentStart"
+        | "SubagentStop" | "PreCompact" | "Interrupt" | "PermissionRequest" => true,
+        "Notification" => matches!(notification_type, Some("idle_prompt" | "agent_needs_input")),
+        _ => false,
+    }
+}
+
+/// O payload do hook → o [`AgentEvent`](crate::protocol::AgentEvent) que vai
+/// ao daemon, ou `None` quando o evento não muda estado no app. Só os campos
+/// da decisão 8; nada de `transcript_path`, `cwd`, `tool_input` nem do
+/// payload cru.
+///
+/// - `subagent`: o payload tem `agent_id` texto — a mesma regra do app
+///   (`hook_ipc::protocol::hook_event_from_value` + `event.agent_id.is_some()`).
+/// - `summary`: a mesma fonte de texto do app, por evento — a
+///   `last_assistant_message` do `Stop`/`SubagentStop` (o resumo do turno e
+///   do subagente), o `error` do `StopFailure` (só identificador, como
+///   `agent::usage::stop_failure_error`) e a `message` do `Notification`.
+///   Cortada por [`clip_summary`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn event_from_payload(payload: &serde_json::Value) -> Option<crate::protocol::AgentEvent> {
+    use crate::protocol::{AgentEvent, MAX_AGENT_NAME_BYTES};
+
+    let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
+    // Nome fora do teto faria o daemon recusar o evento inteiro.
+    let name = |key: &str| {
+        text(key)
+            .filter(|v| !v.is_empty() && v.len() <= MAX_AGENT_NAME_BYTES)
+            .map(str::to_string)
+    };
+    let hook_event_name = name("hook_event_name")?;
+    let notification_type = name("notification_type");
+    if !changes_state(&hook_event_name, notification_type.as_deref()) {
+        return None;
+    }
+    let summary = match hook_event_name.as_str() {
+        "Stop" | "SubagentStop" => text("last_assistant_message").and_then(clip_summary),
+        "StopFailure" => text("error")
+            .filter(|e| {
+                !e.is_empty()
+                    && e.len() <= 40
+                    && e.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+            })
+            .map(str::to_string),
+        "Notification" => text("message").and_then(clip_summary),
+        _ => None,
+    };
+    Some(AgentEvent {
+        hook_event_name,
+        notification_type,
+        tool_name: name("tool_name"),
+        subagent: text("agent_id").is_some(),
+        summary,
+    })
+}
+
+/// O resumo em até [`MAX_AGENT_SUMMARY_BYTES`](crate::protocol::MAX_AGENT_SUMMARY_BYTES):
+/// brancos colapsados e, quando passa do teto, cortado numa fronteira de
+/// char UTF-8 e recuado até o último espaço. Quem redige é o app, DEPOIS do
+/// corte; cortar no meio de uma palavra deixaria meio segredo que a redação
+/// já não reconhece — por isso uma palavra só maior que o teto dá `None`.
+/// Vazio também dá `None`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn clip_summary(text: &str) -> Option<String> {
+    use crate::protocol::MAX_AGENT_SUMMARY_BYTES as MAX;
+
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() <= MAX {
+        return (!collapsed.is_empty()).then_some(collapsed);
+    }
+    let mut cut = MAX;
+    while !collapsed.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let head = if collapsed[cut..].starts_with(' ') {
+        &collapsed[..cut]
+    } else {
+        collapsed[..cut]
+            .rsplit_once(' ')
+            .map_or("", |(head, _)| head)
+    };
+    (!head.is_empty()).then(|| head.to_string())
+}
+
+/// Manda `event` ao daemon e espera o `Ok`/`Error` (contrato do
+/// `Request::AgentEvent`: vivo enquanto o daemon sobe a árvore no `/proc`),
+/// tudo dentro de [`SEND_DEADLINE`]. Qualquer falha é ignorada em silêncio.
+///
+/// Numa thread, porque o `connect` de socket Unix não tem prazo próprio
+/// (backlog cheio bloqueia): passado o prazo, quem chamou segue e o processo
+/// sai, levando a thread junto.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn send_event(socket: &Path, event: crate::protocol::AgentEvent) {
+    use crate::protocol::{read_frame, write_frame, Frame, Reply, Request, PROTOCOL_VERSION};
+
+    let socket = socket.to_path_buf();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let attempt = || -> std::io::Result<()> {
+            let mut stream = std::os::unix::net::UnixStream::connect(&socket)?;
+            stream.set_write_timeout(Some(SEND_DEADLINE))?;
+            stream.set_read_timeout(Some(SEND_DEADLINE))?;
+            let request = Request::AgentEvent {
+                v: PROTOCOL_VERSION,
+                event,
+            };
+            write_frame(&mut stream, &Frame::new(request))?;
+            let _ = read_frame::<Reply>(&mut stream)?;
+            Ok(())
+        };
+        let _ = attempt();
+        let _ = done.send(());
+    });
+    let _ = wait.recv_timeout(SEND_DEADLINE);
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Os campos que nunca podem sair do servidor, num payload sintético.
+    fn forbidden() -> serde_json::Value {
+        json!({
+            "session_id": "00000000-0000-4000-8000-000000000000",
+            "transcript_path": "/home/exemplo/.claude/projects/x/s.jsonl",
+            "cwd": "/home/exemplo/repo",
+            "tool_input": { "command": "echo segredo-sintetico" },
+            "permission_mode": "default",
+        })
+    }
+
+    fn payload(fields: serde_json::Value) -> serde_json::Value {
+        let mut all = forbidden();
+        all.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        all
+    }
+
+    fn assert_clean(event: &crate::protocol::AgentEvent) {
+        let wire = serde_json::to_string(event).unwrap();
+        for leak in [
+            "transcript_path",
+            "cwd",
+            "tool_input",
+            "session_id",
+            "permission_mode",
+            "/home/exemplo",
+            "segredo-sintetico",
+        ] {
+            assert!(!wire.contains(leak), "{leak} vazou: {wire}");
+        }
+        event.check().unwrap();
+    }
+
+    #[test]
+    fn notifications_that_change_state_carry_their_message() {
+        for kind in ["idle_prompt", "agent_needs_input"] {
+            let event = event_from_payload(&payload(json!({
+                "hook_event_name": "Notification",
+                "notification_type": kind,
+                "message": "Claude is   waiting\nfor your input",
+            })))
+            .unwrap();
+            assert_eq!(event.hook_event_name, "Notification");
+            assert_eq!(event.notification_type.as_deref(), Some(kind));
+            assert_eq!(
+                event.summary.as_deref(),
+                Some("Claude is waiting for your input")
+            );
+            assert!(!event.subagent);
+            assert_clean(&event);
+        }
+    }
+
+    /// O app não trata o `permission_prompt` (o matcher do `Notification`
+    /// nem o pede; o prompt nativo vem pelo `PermissionRequest`).
+    #[test]
+    fn a_permission_prompt_notification_is_not_sent() {
+        let raw = payload(json!({
+            "hook_event_name": "Notification",
+            "notification_type": "permission_prompt",
+            "message": "Claude needs your permission to use Bash",
+        }));
+        assert_eq!(event_from_payload(&raw), None);
+        let raw = payload(json!({"hook_event_name": "Notification", "message": "x"}));
+        assert_eq!(event_from_payload(&raw), None);
+    }
+
+    #[test]
+    fn a_permission_request_carries_the_tool_but_no_summary() {
+        let event = event_from_payload(&payload(json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+        })))
+        .unwrap();
+        assert_eq!(event.tool_name.as_deref(), Some("Bash"));
+        assert_eq!(event.summary, None);
+        assert_clean(&event);
+    }
+
+    #[test]
+    fn pre_tool_use_carries_the_tool_and_never_the_input() {
+        let event = event_from_payload(&payload(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__srv__tool",
+        })))
+        .unwrap();
+        assert_eq!(
+            event,
+            crate::protocol::AgentEvent {
+                hook_event_name: "PreToolUse".into(),
+                notification_type: None,
+                tool_name: Some("mcp__srv__tool".into()),
+                subagent: false,
+                summary: None,
+            }
+        );
+        assert_clean(&event);
+    }
+
+    #[test]
+    fn stop_carries_the_last_assistant_message() {
+        let event = event_from_payload(&payload(json!({
+            "hook_event_name": "Stop",
+            "stop_hook_active": false,
+            "last_assistant_message": "Testes verdes.",
+        })))
+        .unwrap();
+        assert_eq!(event.summary.as_deref(), Some("Testes verdes."));
+        assert_clean(&event);
+        let bare = event_from_payload(&payload(json!({"hook_event_name": "Stop"}))).unwrap();
+        assert_eq!(bare.summary, None);
+        let blank = event_from_payload(&payload(json!({
+            "hook_event_name": "Stop", "last_assistant_message": "  \n ",
+        })))
+        .unwrap();
+        assert_eq!(blank.summary, None);
+    }
+
+    #[test]
+    fn a_subagent_is_marked_by_its_agent_id_and_never_carries_it() {
+        let event = event_from_payload(&payload(json!({
+            "hook_event_name": "SubagentStop",
+            "agent_id": "a0123456789abcdef",
+            "agent_type": "code-reviewer",
+            "last_assistant_message": "revisão feita",
+        })))
+        .unwrap();
+        assert!(event.subagent);
+        assert_eq!(event.summary.as_deref(), Some("revisão feita"));
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(!wire.contains("a0123456789abcdef") && !wire.contains("code-reviewer"));
+        assert_clean(&event);
+        // Ferramenta de subagente: o mesmo `agent_id`.
+        let tool = event_from_payload(&payload(json!({
+            "hook_event_name": "PreToolUse", "tool_name": "Read", "agent_id": "a1",
+        })))
+        .unwrap();
+        assert!(tool.subagent);
+        // `agent_id` que não é texto não conta (como no app).
+        let odd = event_from_payload(&payload(json!({
+            "hook_event_name": "PreToolUse", "agent_id": 42,
+        })))
+        .unwrap();
+        assert!(!odd.subagent);
+    }
+
+    #[test]
+    fn stop_failure_carries_only_an_identifier() {
+        let event = event_from_payload(&payload(json!({
+            "hook_event_name": "StopFailure",
+            "error": "rate_limit",
+            "error_details": "texto livre da API",
+        })))
+        .unwrap();
+        assert_eq!(event.summary.as_deref(), Some("rate_limit"));
+        let free = event_from_payload(&payload(json!({
+            "hook_event_name": "StopFailure", "error": "Texto Livre",
+        })))
+        .unwrap();
+        assert_eq!(free.summary, None);
+    }
+
+    #[test]
+    fn events_that_do_not_change_state_send_nothing() {
+        for name in ["Setup", "TeammateIdle", "ConfigChange", "", "TybaOpenUrl"] {
+            let raw = payload(json!({"hook_event_name": name}));
+            assert_eq!(event_from_payload(&raw), None, "{name}");
+        }
+        assert_eq!(event_from_payload(&json!({})), None);
+        assert_eq!(event_from_payload(&json!({"hook_event_name": 7})), None);
+        for name in [
+            "SessionStart",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "UserPromptSubmit",
+            "SessionEnd",
+            "SubagentStart",
+            "PreCompact",
+        ] {
+            let event = event_from_payload(&payload(json!({"hook_event_name": name}))).unwrap();
+            assert_eq!(event.summary, None, "{name}");
+            assert_clean(&event);
+        }
+    }
+
+    #[test]
+    fn a_name_above_the_cap_is_dropped_not_sent() {
+        let long = "x".repeat(crate::protocol::MAX_AGENT_NAME_BYTES + 1);
+        let event = event_from_payload(&payload(json!({
+            "hook_event_name": "PreToolUse", "tool_name": long,
+        })))
+        .unwrap();
+        assert_eq!(event.tool_name, None);
+        event.check().unwrap();
+    }
+
+    #[test]
+    fn the_summary_is_cut_at_256_bytes_on_a_char_and_word_boundary() {
+        use crate::protocol::MAX_AGENT_SUMMARY_BYTES as MAX;
+        // "ção " = 6 bytes: o corte em 256 cai no meio de um 'ç' ou 'ã'.
+        let text = "ção ".repeat(100);
+        let event = event_from_payload(&payload(json!({
+            "hook_event_name": "Stop", "last_assistant_message": text,
+        })))
+        .unwrap();
+        let summary = event.summary.clone().unwrap();
+        assert!(summary.len() <= MAX, "{}", summary.len());
+        assert!(summary.len() > MAX - 8, "cortou demais: {}", summary.len());
+        assert!(summary.split(' ').all(|w| w == "ção"), "{summary:?}");
+        assert_clean(&event);
+        // Emoji de 4 bytes sem espaço: nenhum char partido, e a palavra
+        // única maior que o teto não sai pela metade.
+        assert_eq!(clip_summary(&"😀".repeat(100)), None);
+        let mixed = format!("ok {}", "😀".repeat(100));
+        assert_eq!(clip_summary(&mixed).as_deref(), Some("ok"));
+        // Exatamente no teto: inteiro.
+        let exact = "é".repeat(MAX / 2);
+        assert_eq!(clip_summary(&exact).as_deref(), Some(exact.as_str()));
+        // Corte bem na fronteira de uma palavra.
+        let at_space = format!("{} {}", "a".repeat(MAX), "b".repeat(10));
+        assert_eq!(clip_summary(&at_space), Some("a".repeat(MAX)));
+    }
 }

@@ -8,7 +8,8 @@
 //! O guarda-corpo de texto ([`guard_rail`]) e a classificação do `claude`
 //! ([`claude_cli`]) também moram aqui, puros, para o servidor usar os mesmos
 //! do app (`agent::guard_rail`, `agent::claude_cli`); o hook do claude no
-//! servidor (`tyba-ptyd _hook --observe`, [`hook`]) aplica esse guarda-corpo.
+//! servidor (`tyba-ptyd _hook --observe`, [`hook`]) aplica esse guarda-corpo
+//! e manda o estado do agente ao daemon.
 //!
 //! Nenhuma dependência de Tauri, wry, WebKitGTK ou GTK — um teste confere.
 

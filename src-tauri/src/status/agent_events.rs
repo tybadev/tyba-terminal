@@ -193,6 +193,50 @@ pub fn status_for(signal: &AgentSignal) -> Option<SessionStatus> {
 mod tests {
     use super::*;
 
+    /// O hook do servidor (`tyba-ptyd _hook --observe`) manda ao daemon só os
+    /// eventos que mudam estado aqui: os de [`signal_for`] e o
+    /// `PermissionRequest` (prompt nativo). As duas listas andam juntas.
+    #[test]
+    fn remote_hook_sends_the_same_events_the_app_handles() {
+        let names = [
+            "SessionStart",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "UserPromptSubmit",
+            "Stop",
+            "StopFailure",
+            "SessionEnd",
+            "SubagentStart",
+            "SubagentStop",
+            "PreCompact",
+            "Interrupt",
+            "PermissionRequest",
+            "Notification",
+            "Setup",
+            "TeammateIdle",
+            "TybaOpenUrl",
+            "",
+        ];
+        let kinds = [
+            None,
+            Some("idle_prompt"),
+            Some("agent_needs_input"),
+            Some("permission_prompt"),
+            Some("auth_success"),
+        ];
+        for name in names {
+            for kind in kinds {
+                let app = signal_for(name, kind).is_some() || name == "PermissionRequest";
+                assert_eq!(
+                    tyba_ptyd::hook::changes_state(name, kind),
+                    app,
+                    "{name} {kind:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn signal_session_start_is_ready() {
         assert_eq!(signal_for("SessionStart", None), Some(AgentSignal::Ready));
