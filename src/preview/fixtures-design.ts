@@ -33,6 +33,13 @@ export const DESIGN_GRAPH: Graph = {
       position: { x: 800, y: 420 },
       size: { w: 300, h: 150 },
     },
+    {
+      id: "d-back",
+      title: "back",
+      kind: { type: "agent", runner: "claude", role: "", prompt: "", dir: REPO.site },
+      position: { x: 800, y: 640 },
+      size: { w: 300, h: 150 },
+    },
   ],
   edges: [{ id: "e-ctl", from: "d-front", to: "d-web", kind: "control" }],
   variables: {},

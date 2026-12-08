@@ -646,6 +646,20 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     seedDesign({});
     await sendDesign();
   },
+  // D1 (dono): trocar o destino no Para leva o recorte e o texto ao back
+  // (rascunho dele vazio); o front fica sem nada.
+  "orbit-design-d3-carry": async () => {
+    seedDesign({});
+    await sendDesign();
+    await sleep(400);
+    const to = await waitFor(() =>
+      [...document.querySelectorAll<HTMLElement>('[role="dialog"] button')].find((b) =>
+        b.querySelector("svg") && /front/.test(b.textContent ?? ""),
+      ),
+    );
+    to.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }));
+    (await waitFor(() => byText('[role="menuitem"]', /^back/))).click();
+  },
   // D3 sem destino padrão: o compositor abre com o Para aberto.
   "orbit-design-d3-pick": async () => {
     seedDesign({ target: null });
