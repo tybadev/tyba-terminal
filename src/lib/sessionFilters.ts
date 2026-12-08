@@ -62,6 +62,18 @@ export const sessionFilterValues = (
     (a, b) => a.localeCompare(b),
   );
 
+/** Escolher no menu do funil liga o valor; escolher o já marcado desliga. */
+export const toggleSessionFilter = (
+  filters: SessionFilters,
+  key: SessionFilterKey,
+  value: string,
+): SessionFilters => {
+  const next = { ...filters };
+  if (next[key] === value) delete next[key];
+  else next[key] = value;
+  return next;
+};
+
 export const activeSessionFilterCount = (filters: SessionFilters): number =>
   SESSION_FILTER_KEYS.filter((key) => filters[key] !== undefined).length;
 

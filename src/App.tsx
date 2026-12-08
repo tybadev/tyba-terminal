@@ -3,7 +3,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useTranslation } from "react-i18next";
 import {
   ArrowBendUpLeft,
-  Bell,
   CaretDown,
   CaretRight,
   Check,
@@ -21,13 +20,11 @@ import {
   HardDrives,
   MagnifyingGlass,
   Monitor,
-  Play,
   Plug,
   Plus,
   Rows,
   Sparkle,
   SquaresFour,
-  Stop,
   Tag,
   Terminal as TerminalGlyph,
   TextT,
@@ -429,12 +426,14 @@ import {
 } from "./lib/approvalPanel";
 import { basename } from "@/lib/utils";
 import {
+  SESSION_FILTER_KEYS,
   SESSION_FILTER_STATES,
   activeSessionFilterCount,
   isRemoveFilterKey,
   matchesSessionFilters,
   sessionFilterState,
   sessionFilterValues,
+  toggleSessionFilter,
   type SessionFacets,
   type SessionFilterKey,
   type SessionFilters,
@@ -6455,70 +6454,112 @@ export default function App() {
           .filter((g) => g.list.length > 0);
   const visibleRowCount = visibleGroups.reduce((n, g) => n + g.list.length, 0);
 
-  /** Um chip do quadro SidebarFiltros: apagado abre o menu de valores; aceso
-   *  mostra o valor em negrito e o X que tira o filtro. */
-  const renderFilterChip = (key: SessionFilterKey, icon: React.ReactNode) => {
+  // Funil da busca (quadro SidebarFiltrosV2, F1): nenhum chip parado; o
+  // funil abre o menu e só o filtro aceso vira chip, com o X que o tira.
+  const filterLabelOf = (key: SessionFilterKey, v: string) =>
+    key === "state" ? t(`sessionFilterState_${v}`) : key === "folder" ? basename(v) : v;
+  const filterValuesOf = (key: SessionFilterKey) =>
+    key === "state"
+      ? [...SESSION_FILTER_STATES]
+      : sessionFilterValues([...facetsById.values()], key);
+  const removeFilter = (key: SessionFilterKey) =>
+    setSessionFilters((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+
+  /** Os valores de uma chave no menu do funil, com ✓ no escolhido. */
+  const renderFilterOptions = (key: SessionFilterKey, icon?: React.ReactNode) =>
+    filterValuesOf(key).map((v) => {
+      const on = sessionFilters[key] === v;
+      return (
+        <DropdownMenuItem
+          key={v}
+          onSelect={() => setSessionFilters((prev) => toggleSessionFilter(prev, key, v))}
+          title={filterLabelOf(key, v)}
+          className={on ? "bg-[var(--tyba-glass-active)]" : undefined}
+        >
+          {icon}
+          <span className="min-w-0 truncate">{filterLabelOf(key, v)}</span>
+          {on && <Check className="ml-auto text-tyba-blue" />}
+        </DropdownMenuItem>
+      );
+    });
+
+  /** Branch e Pasta: um item com "…" que abre os valores ao lado. */
+  const renderFilterSub = (key: "branch" | "folder", icon: React.ReactNode) => (
+    <DropdownMenuSub>
+      <DropdownMenuSubTrigger disabled={filterValuesOf(key).length === 0}>
+        {icon}
+        <span>{t(`sessionFilter_${key}`)}…</span>
+      </DropdownMenuSubTrigger>
+      <DropdownMenuSubContent className="w-[180px]">
+        {renderFilterOptions(key)}
+      </DropdownMenuSubContent>
+    </DropdownMenuSub>
+  );
+
+  const renderFilterMenu = () => (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          aria-label={t("sessionFilterMenu")}
+          title={t("sessionFilterMenu")}
+          className={`relative grid size-[30px] shrink-0 place-items-center rounded-[8px] outline-none focus-visible:outline-2 focus-visible:outline-ring ${
+            activeFilters > 0
+              ? "bg-[var(--tyba-brand-soft,color-mix(in_oklab,var(--tyba-blue)_10%,transparent))] text-tyba-blue"
+              : "text-tyba-text-muted hover:text-tyba-text"
+          }`}
+        >
+          <Funnel size={16} />
+          {activeFilters > 0 && (
+            <span className="absolute top-0.5 right-0.5 h-3.5 min-w-3.5 rounded-full bg-tyba-blue px-[3px] text-center text-[10px] leading-[14px] text-white">
+              {activeFilters}
+            </span>
+          )}
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-[220px]">
+        {filterValuesOf("agent").length > 0 && (
+          <DropdownMenuLabel>{t("sessionFilter_agent")}</DropdownMenuLabel>
+        )}
+        {renderFilterOptions("agent", <Sparkle />)}
+        <DropdownMenuLabel>{t("sessionFilter_state")}</DropdownMenuLabel>
+        {renderFilterOptions("state")}
+        <DropdownMenuLabel>
+          {t("sessionFilter_branch")} · {t("sessionFilter_folder")}
+        </DropdownMenuLabel>
+        {renderFilterSub("branch", <Tag />)}
+        {renderFilterSub("folder", <FolderSimple />)}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+
+  /** O filtro aceso vira chip sob a busca: rótulo, valor em negrito e X. */
+  const renderActiveFilterChip = (key: SessionFilterKey) => {
     const value = sessionFilters[key];
+    if (value === undefined) return null;
     const label = t(`sessionFilter_${key}`);
-    const labelOf = (v: string) =>
-      key === "state" ? t(`sessionFilterState_${v}`) : key === "folder" ? basename(v) : v;
-    const items =
-      key === "state"
-        ? [...SESSION_FILTER_STATES]
-        : sessionFilterValues([...facetsById.values()], key);
-    const stateIcon = {
-      attention: <Bell size={16} />,
-      running: <Play size={16} />,
-      idle: <Check size={16} />,
-      ended: <Stop size={16} />,
-    } as Record<string, React.ReactNode>;
-    const pick = (v: string) => setSessionFilters((prev) => ({ ...prev, [key]: v }));
-    const remove = () =>
-      setSessionFilters((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
+    const valueLabel = filterLabelOf(key, value);
     return (
-      <DropdownMenu key={key}>
-        <DropdownMenuTrigger asChild>
-          <FilterChip
-            icon={icon}
-            label={label}
-            active={value !== undefined}
-            value={
-              value === undefined ? undefined : (
-                <span className="inline-block max-w-[96px] truncate align-bottom">
-                  {labelOf(value)}
-                </span>
-              )
-            }
-            title={value === undefined ? undefined : `${label} ${labelOf(value)}`}
-            aria-label={
-              value === undefined
-                ? undefined
-                : t("sessionFilterActiveLabel", { label, value: labelOf(value) })
-            }
-            // Pelo teclado, Backspace/Delete no chip aceso tira o filtro.
-            onKeyDown={(e) => {
-              if (value !== undefined && isRemoveFilterKey(e.key)) {
-                e.preventDefault();
-                remove();
-              }
-            }}
-            onRemove={remove}
-          />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="w-[180px]">
-          <DropdownMenuLabel>{label}</DropdownMenuLabel>
-          {items.map((v) => (
-            <DropdownMenuItem key={v} onSelect={() => pick(v)} title={labelOf(v)}>
-              {key === "state" && stateIcon[v]}
-              <span className="min-w-0 truncate">{labelOf(v)}</span>
-            </DropdownMenuItem>
-          ))}
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <FilterChip
+        key={key}
+        label={label}
+        active
+        value={<span className="inline-block max-w-[96px] truncate align-bottom">{valueLabel}</span>}
+        title={`${label} ${valueLabel}`}
+        aria-label={t("sessionFilterActiveLabel", { label, value: valueLabel })}
+        // Pelo teclado, Backspace/Delete no chip aceso tira o filtro.
+        onKeyDown={(e) => {
+          if (isRemoveFilterKey(e.key)) {
+            e.preventDefault();
+            removeFilter(key);
+          }
+        }}
+        onRemove={() => removeFilter(key)}
+      />
     );
   };
 
@@ -7987,16 +8028,15 @@ export default function App() {
                       onChange={(e) => setSessionQuery(e.target.value)}
                       placeholder={t("searchSessions")}
                       aria-label={t("searchSessions")}
-                      className="mx-3 mt-3 w-auto shrink-0"
+                      trail={renderFilterMenu()}
+                      className="mx-3 mt-3 w-auto shrink-0 pr-1.5"
                     />
                   )}
-                  {/* Chips de filtro sob a busca (quadro SidebarFiltros). */}
-                  {open && (
+                  {/* Só o filtro aceso vira chip sob a busca (quadro
+                      SidebarFiltrosV2, F1). */}
+                  {open && activeFilters > 0 && (
                     <div className="mx-3 flex shrink-0 flex-wrap gap-1.5 px-0.5 pt-2">
-                      {renderFilterChip("agent", <Sparkle />)}
-                      {renderFilterChip("branch", <Tag />)}
-                      {renderFilterChip("folder", <FolderSimple />)}
-                      {renderFilterChip("state", <Funnel />)}
+                      {SESSION_FILTER_KEYS.map(renderActiveFilterChip)}
                     </div>
                   )}
                   <div className={`flex shrink-0 flex-col gap-0.5 ${open ? "mt-1.5 px-3" : "mt-2 px-1"}`}>

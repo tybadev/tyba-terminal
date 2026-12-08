@@ -5,6 +5,7 @@ import {
   matchesSessionFilters,
   sessionFilterState,
   sessionFilterValues,
+  toggleSessionFilter,
   type SessionFacets,
 } from "./sessionFilters";
 
@@ -79,4 +80,20 @@ test("Backspace e Delete tiram o filtro; Enter não", () => {
   expect(isRemoveFilterKey("Backspace")).toBe(true);
   expect(isRemoveFilterKey("Delete")).toBe(true);
   expect(isRemoveFilterKey("Enter")).toBe(false);
+});
+
+describe("toggleSessionFilter", () => {
+  test("escolher liga o valor, um por chave", () => {
+    expect(toggleSessionFilter({}, "state", "running")).toEqual({ state: "running" });
+    expect(toggleSessionFilter({ state: "idle", agent: "codex" }, "state", "running")).toEqual({
+      state: "running",
+      agent: "codex",
+    });
+  });
+
+  test("escolher o já marcado desliga só aquela chave", () => {
+    expect(toggleSessionFilter({ state: "running", agent: "codex" }, "state", "running")).toEqual({
+      agent: "codex",
+    });
+  });
 });
