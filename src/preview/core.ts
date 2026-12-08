@@ -634,7 +634,9 @@ const handlers: Record<string, Handler> = {
       turns: [] as string[],
       screens: [] as string[],
       texts: [] as string[],
-      clip: clip ? { path: `.tyba/recortes/${clip.id}.png`, marks: clip.marks } : null,
+      clip: clip
+        ? { path: `.tyba/recortes/${clip.id}.png`, marks: clip.marks, readsImage: true, blocked: null }
+        : null,
     };
     for (const m of d.mentions) {
       if (m.kind === "file") goes.paths.push(String(m.path));

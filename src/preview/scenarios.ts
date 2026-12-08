@@ -676,6 +676,13 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     await markThree(layer);
     designKey("Enter", { metaKey: true });
   },
+  // D2: fechar o Orbit com marcas pergunta antes, com a mesma barra.
+  "orbit-design-sair-orbit": async () => {
+    seedDesign({});
+    const layer = await enterDesign();
+    await markThree(layer);
+    await menu("toggleOrbit");
+  },
   // Sair com marcas: a barra pergunta antes (Descartar / Continuar marcando).
   "orbit-design-sair": async () => {
     seedDesign({});
