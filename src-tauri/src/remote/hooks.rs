@@ -139,7 +139,8 @@ fn agent_shim(name: &str, mode: &str) -> String {
 
 const AGENT_SHIM_TEMPLATE: &str = r#"#!/bin/sh
 # `@NAME@` do TYBA no servidor: passa ao `tyba-ptyd @MODE@`. Sem ele, o
-# @NAME@ de verdade pelo PATH, pulando esta pasta.
+# @NAME@ de verdade pelo PATH, pulando esta pasta e qualquer outra pasta de
+# agente do TYBA (duas no PATH se chamariam sem fim).
 if [ -n "${TYBA_BIN:-}" ] && [ -x "$TYBA_BIN" ]; then
   exec "$TYBA_BIN" @MODE@ -- "$@"
 fi
@@ -149,6 +150,7 @@ old_ifs="$IFS"
 IFS=:
 for dir in $PATH; do
   case "$dir" in
+    */.tyba/remote-server/agent-*) continue ;;
     /*) ;;
     *) continue ;;
   esac
@@ -1282,6 +1284,65 @@ mod tests {
         assert_eq!(code, Some(127));
         assert!(out.is_empty(), "{out}");
         assert!(err.contains("claude nao encontrado no PATH"), "{err}");
+    }
+
+    /// Duas pastas de agente no `PATH` (dois builds), sem `TYBA_BIN`: um
+    /// shim não chama o outro sem fim; o agente de verdade, depois, roda.
+    #[test]
+    fn shim_pula_toda_pasta_de_agente_do_path() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join(".tyba/remote-server");
+        let (a, b) = (install.join("agent-aaaa"), install.join("agent-bbbb"));
+        let real = root.path().join("real");
+        for dir in [&a, &b, &real] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let exe = |p: &Path, body: &str| {
+            std::fs::write(p, body).unwrap();
+            chmod(p, 0o700);
+        };
+        for (name, body) in HookSet::agent().files() {
+            exe(&a.join(name), body);
+            exe(&b.join(name), body);
+            exe(
+                &real.join(name),
+                &format!("#!/bin/sh\necho \"REAL-{name} $*\"\n"),
+            );
+        }
+        // Com e sem a barra no fim; o de A vem antes, o de B depois.
+        let path = format!(
+            "{}:{}/:{}:/usr/bin:/bin",
+            a.display(),
+            b.display(),
+            real.display()
+        );
+        for (shim, name) in [(&a, "claude"), (&b, "claude"), (&a, "codex")] {
+            let mut child = Command::new("/bin/sh")
+                .arg(shim.join(name))
+                .arg("x")
+                .env_clear()
+                .env("PATH", &path)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let started = std::time::Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if started.elapsed() > Duration::from_secs(10) {
+                    let _ = child.kill();
+                    panic!("{name} em laço entre as pastas de agente");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let out = child.wait_with_output().unwrap();
+            assert!(status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("REAL-{name} x\n")
+            );
+        }
     }
 
     /// A pasta do agente instalada pelo mesmo pipeline: conteúdo, 0500,

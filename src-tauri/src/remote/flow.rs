@@ -855,6 +855,11 @@ pub(crate) fn connect_with<T>(
         .unwrap_or_default()
         .offer(tyba_ptyd::VERSION);
     if *located == HooksLocated::Missing && offer == Offer::Install {
+        // Antes de instalar, como no login: uma falha passageira no meio
+        // (que não grava nada) não deixa a tela em "pronto".
+        if record(store, notify, host_id, Daemon::Missing).is_err() {
+            return Err(err);
+        }
         // A falha já foi gravada e avisada (`Failed`) no caminho.
         let installed = install_and_check(store, notify, host_id, host);
         drop(busy);
@@ -1986,6 +1991,47 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Com consentimento, a instalação que falha no meio por um erro
+    /// passageiro (`locate` do ssh) não grava nada: o estado já é `Missing`
+    /// de antes, nunca o "pronto" de uma conferência anterior.
+    #[test]
+    fn connect_com_instalacao_que_falha_fica_missing() {
+        let store = Store::open_in_memory().unwrap();
+        with_consent(&store, "h-ag-tr", Consent::Always);
+        record(
+            &store,
+            &|_, _, _| {},
+            "h-ag-tr",
+            Daemon::from_located(&Located::Ready {
+                target: T,
+                path: "p".into(),
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            daemon_of(&store, "h-ag-tr"),
+            Some(Daemon::Installed { .. })
+        ));
+        let host = FakeHost {
+            located: Some(|| Err(LocateError::Timeout)),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        let calls = Cell::new(0);
+        let err = connect_with(
+            &store,
+            &seen.notify(),
+            "h-ag-tr",
+            &host,
+            &connect_once(|| LinkError::AgentNotReady(HooksLocated::Missing), &calls),
+        )
+        .unwrap_err();
+        assert!(matches!(err, LinkError::AgentNotReady(_)));
+        assert_eq!(calls.get(), 1, "sem nova tentativa");
+        assert_eq!(host.calls(), vec!["locate"]);
+        assert_eq!(daemon_of(&store, "h-ag-tr"), Some(Daemon::Missing));
     }
 
     /// Outros erros do link passam sem tocar no estado do host.
