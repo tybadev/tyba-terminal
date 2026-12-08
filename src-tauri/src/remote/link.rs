@@ -114,6 +114,9 @@ pub enum LinkError {
     /// A pasta de hooks deste build não está `Ready`: sem ela, a sessão
     /// remota não teria o `pre-push`.
     HooksNotReady(HooksLocated),
+    /// A pasta do agente deste build (`agent-<id>`, shims `claude`/`codex`)
+    /// não está `Ready`, com o `pre-push` pronto (decisão 11 da fase 2).
+    AgentNotReady(HooksLocated),
     /// `locate`, `ensure`, forward, ponte ou `hello` falharam.
     Path(HelloListError),
     /// A conexão passaria do [`BRIDGE_LIMIT`].
@@ -130,6 +133,10 @@ impl std::fmt::Display for LinkError {
             Self::HooksNotReady(hooks) => {
                 write!(f, "os hooks do TYBA não estão prontos no host: {hooks:?}")
             }
+            Self::AgentNotReady(agent) => write!(
+                f,
+                "a pasta do agente do TYBA (claude/codex) não está pronta no host: {agent:?}"
+            ),
             Self::Path(e) => write!(f, "{e}"),
             Self::BridgeLimit => f.write_str(BRIDGE_LIMIT_REASON),
             Self::Forgotten => f.write_str(FORGOTTEN_REASON),
@@ -150,6 +157,10 @@ impl LinkError {
                 crate::session::redact::redact(&self.to_string()).into_owned(),
             ),
             Self::HooksNotReady(_) => AppError::new("remote.hooks_not_ready").with(
+                "detail",
+                crate::session::redact::redact(&self.to_string()).into_owned(),
+            ),
+            Self::AgentNotReady(_) => AppError::new("remote.agent_not_ready").with(
                 "detail",
                 crate::session::redact::redact(&self.to_string()).into_owned(),
             ),
@@ -632,12 +643,20 @@ impl Inner {
                 },
             )));
         }
-        // O `pre-push` e a pasta do agente (decisão 11 da fase 2).
-        match hooks::locate_all_with(&*env.make, alias, &[&env.hooks, &env.agent], env.deadline)
-            .map_err(|e| LinkError::Path(HelloListError::Locate(e)))?
-        {
-            HooksLocated::Ready { .. } => {}
-            other => return Err(LinkError::HooksNotReady(other)),
+        // O `pre-push` e, depois, a pasta do agente (decisão 11 da fase 2),
+        // cada um com o seu erro: a tela diz o que falta de verdade.
+        type NotReady = fn(HooksLocated) -> LinkError;
+        let checks: [(&HookSet, NotReady); 2] = [
+            (&env.hooks, LinkError::HooksNotReady),
+            (&env.agent, LinkError::AgentNotReady),
+        ];
+        for (set, not_ready) in checks {
+            match hooks::locate_hooks_with(&*env.make, alias, set, env.deadline)
+                .map_err(|e| LinkError::Path(HelloListError::Locate(e)))?
+            {
+                HooksLocated::Ready { .. } => {}
+                other => return Err(not_ready(other)),
+            }
         }
 
         let mut ensured = self.ensure(host, alias, &path)?;
@@ -2036,9 +2055,12 @@ mod tests {
         let (only_hooks, _) = links(&host);
         let err = only_hooks.connect("h1", "host-de-teste").unwrap_err();
         assert!(
-            matches!(err, LinkError::HooksNotReady(HooksLocated::Missing)),
+            matches!(err, LinkError::AgentNotReady(HooksLocated::Missing)),
             "{err:?}"
         );
+        // A mensagem é a da pasta do agente, não a do `pre-push`.
+        assert_eq!(err.to_app_error().code, "remote.agent_not_ready");
+        assert!(err.to_string().contains("pasta do agente"), "{err}");
         assert_eq!(host.ensures(), 0, "só as conferências rodaram");
         drop(_hooks);
 
@@ -2054,7 +2076,7 @@ mod tests {
         let (tampered, _) = links(&host);
         let err = tampered.connect("h1", "host-de-teste").unwrap_err();
         assert!(
-            matches!(err, LinkError::HooksNotReady(HooksLocated::Mismatch { .. })),
+            matches!(err, LinkError::AgentNotReady(HooksLocated::Mismatch { .. })),
             "{err:?}"
         );
         assert_eq!(host.ensures(), 0);

@@ -806,6 +806,68 @@ pub(crate) fn offer_on_login(
     }
 }
 
+/// O `connect` do link de um host, com a migração da pasta do agente (SSH
+/// fase 2, bloco 5): um host que já tinha binário e hooks prontos de antes
+/// não tem a `agent-<id>`, e o link a exige (decisão 11).
+pub fn connect_link(
+    app: &AppHandle,
+    store: &Store,
+    links: &super::link::Links,
+    host_id: &str,
+    alias: &str,
+) -> Result<Arc<super::link::Link>, super::link::LinkError> {
+    connect_with(
+        store,
+        &webview(app),
+        host_id,
+        &RealHost::new(app, host_id, alias),
+        &|| links.connect(host_id, alias),
+    )
+}
+
+/// Só a pasta do agente faltando (binário e `pre-push` prontos, que o link
+/// confere antes): com o consentimento que já instala sozinho no login
+/// (`Always`, ou `Version` desta), o mesmo [`install_and_check`] do login e
+/// uma nova tentativa. Sem ele, ou com a pasta mexida, a tela do host passa
+/// a mostrar o que falta ("Instalar", ou a falha com "Remover"), sem
+/// esperar um "Conferir de novo".
+pub(crate) fn connect_with<T>(
+    store: &Store,
+    notify: Notify<'_>,
+    host_id: &str,
+    host: &dyn Host,
+    connect: &dyn Fn() -> Result<T, super::link::LinkError>,
+) -> Result<T, super::link::LinkError> {
+    let err = match connect() {
+        Ok(link) => return Ok(link),
+        Err(err) => err,
+    };
+    let super::link::LinkError::AgentNotReady(located) = &err else {
+        return Err(err);
+    };
+    // Outra ação no host (instalar, conferir, remover) já cuida do estado.
+    let Ok(busy) = Busy::take(host_id) else {
+        return Err(err);
+    };
+    let offer = state::load(store)
+        .get(host_id)
+        .map(|h| h.consent.clone())
+        .unwrap_or_default()
+        .offer(tyba_ptyd::VERSION);
+    if *located == HooksLocated::Missing && offer == Offer::Install {
+        // A falha já foi gravada e avisada (`Failed`) no caminho.
+        let installed = install_and_check(store, notify, host_id, host);
+        drop(busy);
+        return match installed {
+            Ok(_) => connect(),
+            Err(_) => Err(err),
+        };
+    }
+    let daemon = with_remove(from_hooks(located), || live_sessions(host));
+    let _ = record(store, notify, host_id, daemon);
+    Err(err)
+}
+
 /// Binário e hooks prontos: mantém o detalhe da última conferência; só
 /// registra quem não tinha o daemon como instalado.
 fn ready_on_login(store: &Store, notify: Notify<'_>, host_id: &str, located: &Located) {
@@ -1780,5 +1842,172 @@ mod tests {
         assert!(first_login(id));
         assert!(!first_login(id));
         assert!(first_login(SessionId::new_v4()));
+    }
+
+    // --- Migração da pasta do agente no connect (fase 2, bloco 5) ---
+
+    use super::super::link::LinkError;
+    use std::cell::Cell;
+
+    /// Um `connect` que falha com `first` na primeira vez e dá certo depois.
+    fn connect_once(
+        first: fn() -> LinkError,
+        calls: &Cell<usize>,
+    ) -> impl Fn() -> Result<&'static str, LinkError> + '_ {
+        move || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err(first())
+            } else {
+                Ok("link")
+            }
+        }
+    }
+
+    fn with_consent(store: &Store, host_id: &str, consent: Consent) {
+        save(store, &|_, _, _| {}, host_id, |h| h.consent = consent).unwrap();
+    }
+
+    fn ready_host() -> FakeHost {
+        FakeHost {
+            located: Some(|| {
+                Ok(Located::Ready {
+                    target: T,
+                    path: "p".into(),
+                })
+            }),
+            hooks_installed: Some(|| Ok(HooksInstalled::Installed { path: "h".into() })),
+            hooks_located: Some(|| Ok(HooksLocated::Ready { path: "h".into() })),
+            listed: Some(listed),
+            ..Default::default()
+        }
+    }
+
+    /// (b) Com "Sempre" ou "Instalar" desta versão, o connect instala a pasta
+    /// que falta pelo caminho do login e segue.
+    #[test]
+    fn connect_sem_a_pasta_do_agente_instala_com_consentimento_e_segue() {
+        let consents = [
+            Consent::Always,
+            Consent::Version {
+                version: tyba_ptyd::VERSION.to_string(),
+            },
+        ];
+        for (i, consent) in consents.into_iter().enumerate() {
+            let store = Store::open_in_memory().unwrap();
+            let host_id = format!("h-ag-{i}");
+            with_consent(&store, &host_id, consent);
+            let host = ready_host();
+            let seen = Seen::default();
+            let calls = Cell::new(0);
+            let got = connect_with(
+                &store,
+                &seen.notify(),
+                &host_id,
+                &host,
+                &connect_once(|| LinkError::AgentNotReady(HooksLocated::Missing), &calls),
+            );
+            assert_eq!(got.unwrap(), "link");
+            assert_eq!(calls.get(), 2, "tentou de novo depois de instalar");
+            assert_eq!(
+                host.calls(),
+                vec!["locate", "install_hooks", "hello_list", "locate_hooks"]
+            );
+            assert!(matches!(
+                daemon_of(&store, &host_id),
+                Some(Daemon::Installed { .. })
+            ));
+        }
+    }
+
+    /// (a)+(c) Sem consentimento: nada instalado, o erro é o da pasta do
+    /// agente, e a tela do host passa a mostrar "Instalar" (`Missing`).
+    #[test]
+    fn connect_sem_a_pasta_do_agente_e_sem_consentimento_marca_instalar() {
+        for consent in [
+            Consent::Ask,
+            Consent::Never,
+            Consent::Version {
+                version: "0.0.1".into(),
+            },
+        ] {
+            let store = Store::open_in_memory().unwrap();
+            let host_id = "h-ag-ask";
+            with_consent(&store, host_id, consent);
+            let host = FakeHost::default();
+            let seen = Seen::default();
+            let calls = Cell::new(0);
+            let err = connect_with(
+                &store,
+                &seen.notify(),
+                host_id,
+                &host,
+                &connect_once(|| LinkError::AgentNotReady(HooksLocated::Missing), &calls),
+            )
+            .unwrap_err();
+            assert_eq!(err.to_app_error().code, "remote.agent_not_ready");
+            assert_eq!(calls.get(), 1);
+            assert!(host.calls().is_empty(), "nada foi ao host");
+            assert_eq!(daemon_of(&store, host_id), Some(Daemon::Missing));
+            assert_eq!(seen.last().checked.unwrap().daemon, Daemon::Missing);
+        }
+    }
+
+    /// (c) Pasta mexida: nunca se instala por cima, mesmo com "Sempre"; a
+    /// tela mostra a falha com o "Remover" das sessões vivas.
+    #[test]
+    fn connect_com_a_pasta_do_agente_mexida_marca_falha() {
+        let store = Store::open_in_memory().unwrap();
+        with_consent(&store, "h-ag-mm", Consent::Always);
+        let host = FakeHost {
+            listed: Some(listed),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        let calls = Cell::new(0);
+        let err = connect_with(
+            &store,
+            &seen.notify(),
+            "h-ag-mm",
+            &host,
+            &connect_once(
+                || LinkError::AgentNotReady(HooksLocated::Mismatch { path: "a".into() }),
+                &calls,
+            ),
+        )
+        .unwrap_err();
+        assert!(matches!(err, LinkError::AgentNotReady(_)));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(host.calls(), vec!["hello_list"], "só as sessões do Remover");
+        match daemon_of(&store, "h-ag-mm") {
+            Some(Daemon::Failed { detail, remove }) => {
+                assert!(detail.contains("do agente"), "{detail}");
+                assert_eq!(remove, Some(vec![]));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Outros erros do link passam sem tocar no estado do host.
+    #[test]
+    fn connect_com_outro_erro_nao_mexe_no_host() {
+        let store = Store::open_in_memory().unwrap();
+        with_consent(&store, "h-ag-x", Consent::Always);
+        let host = FakeHost::default();
+        let seen = Seen::default();
+        let calls = Cell::new(0);
+        let err = connect_with(
+            &store,
+            &seen.notify(),
+            "h-ag-x",
+            &host,
+            &connect_once(|| LinkError::HooksNotReady(HooksLocated::Missing), &calls),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_app_error().code, "remote.hooks_not_ready");
+        assert_eq!(calls.get(), 1);
+        assert!(host.calls().is_empty());
+        assert_eq!(seen.count(), 0);
+        assert_eq!(daemon_of(&store, "h-ag-x"), None);
     }
 }

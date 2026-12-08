@@ -340,53 +340,51 @@ mod tests {
             .unwrap()
             .env;
         let script = format!(
-            "source {}\necho \"PATH=$PATH\"\ntype -t claude || echo SEM-FUNCAO\n",
+            "source {}\necho \"PATH=$PATH\"\necho \"TYPE=$(type -t claude || echo nenhum)\"\n",
             rc.display()
         );
-        let out = std::process::Command::new("bash")
-            .args(["--norc", "--noprofile", "-i"])
-            .env_clear()
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .env("HOME", home.path())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                child.stdin.as_mut().unwrap().write_all(script.as_bytes())?;
-                child.wait_with_output()
-            })
-            .expect("bash");
-        let text = String::from_utf8_lossy(&out.stdout);
+        // `None`: sem bash nesta máquina, o teste não tem o que provar.
+        let run = |shim_off: bool| -> Option<String> {
+            let mut cmd = std::process::Command::new("bash");
+            cmd.args(["--norc", "--noprofile", "-i"])
+                .env_clear()
+                .envs(
+                    env.iter()
+                        .filter(|(k, _)| shim_off || k != "TYBA_AGENT_SHIM")
+                        .map(|(k, v)| (k.as_str(), v.as_str())),
+                )
+                .env("HOME", home.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(e) => panic!("bash: {e}"),
+            };
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let Some(text) = run(true) else {
+            eprintln!("sem bash: teste pulado");
+            return;
+        };
         assert!(text.contains(&format!("PATH={PATH}\n")), "{text}");
-        assert!(text.contains("SEM-FUNCAO"), "{text}");
+        assert!(text.contains("TYPE=nenhum\n"), "{text}");
 
         // O controle: sem a escotilha, o mesmo rc liga as duas coisas (é o
         // que o bloco 6 vai querer).
-        let out = std::process::Command::new("bash")
-            .args(["--norc", "--noprofile", "-i"])
-            .env_clear()
-            .envs(
-                env.iter()
-                    .filter(|(k, _)| k != "TYBA_AGENT_SHIM")
-                    .map(|(k, v)| (k.as_str(), v.as_str())),
-            )
-            .env("HOME", home.path())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                child.stdin.as_mut().unwrap().write_all(script.as_bytes())?;
-                child.wait_with_output()
-            })
-            .expect("bash");
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = run(false).expect("bash");
         let wrapper = get(&env, "TYBA_WRAPPER_DIR").unwrap();
         assert!(text.contains(&format!("PATH={wrapper}:{PATH}\n")), "{text}");
-        assert!(text.contains("function"), "{text}");
+        assert!(text.contains("TYPE=function\n"), "{text}");
     }
 
     #[test]

@@ -577,6 +577,7 @@ const resources = {
       "error.remote.stream_local_refused": "O servidor recusa encaminhar socket Unix (AllowStreamLocalForwarding no): não deu para falar com o daemon, e nada foi apagado.",
       "error.remote.not_ready": "O daemon do TYBA desta versão não está instalado nem conferido neste host. Instale em Configurações › SSH.",
       "error.remote.hooks_not_ready": "O guarda-corpo do TYBA (pre-push) não está instalado nem conferido neste host: sem ele não se abre sessão no daemon. Confira em Configurações › SSH.",
+      "error.remote.agent_not_ready": "A pasta do agente do TYBA (claude e codex) não está instalada nem conferida neste host: sem ela não se abre sessão no daemon. Instale em Configurações › SSH.",
       "error.remote.bridge_limit": "Este host já tem {{limit}} sessões pela ponte, o teto do servidor. Feche uma, ou ligue AllowStreamLocalForwarding no sshd de lá.",
       "error.remote.link_forgotten": "O host mudou ou foi removido no meio da conexão. Tente de novo.",
       "error.remote.spawn_refused": "A sessão no daemon do host não abriu: {{detail}}.",
@@ -3887,6 +3888,7 @@ const resources = {
       "error.remote.stream_local_refused": "The server refuses to forward Unix sockets (AllowStreamLocalForwarding no): could not reach the daemon, and nothing was deleted.",
       "error.remote.not_ready": "TYBA's daemon for this version is not installed or verified on this host. Install it in Settings › SSH.",
       "error.remote.hooks_not_ready": "TYBA's guard rail (pre-push) is not installed or verified on this host: no daemon session opens without it. Check Settings › SSH.",
+      "error.remote.agent_not_ready": "TYBA's agent folder (claude and codex) is not installed or verified on this host: no daemon session opens without it. Install it in Settings › SSH.",
       "error.remote.bridge_limit": "This host already has {{limit}} sessions over the bridge, the server's limit. Close one, or enable AllowStreamLocalForwarding in its sshd.",
       "error.remote.link_forgotten": "The host changed or was removed mid-connection. Try again.",
       // O `detail` vem do core em pt-BR: no inglês, a frase fica sem ele.

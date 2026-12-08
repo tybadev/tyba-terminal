@@ -2583,8 +2583,7 @@ async fn remote_session_create(
         let links = app
             .try_state::<crate::remote::link::Links>()
             .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
-        let link = links
-            .connect(&host_id, &alias)
+        let link = crate::remote::flow::connect_link(&app, &state.store, &links, &host_id, &alias)
             .map_err(|e| e.to_app_error())?;
         link.room_for_session().map_err(|e| e.to_app_error())?;
         let refused = |why: &str| {
@@ -2657,8 +2656,7 @@ async fn remote_session_open(
         let links = app
             .try_state::<crate::remote::link::Links>()
             .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
-        let link = links
-            .connect(&host_id, &alias)
+        let link = crate::remote::flow::connect_link(&app, &state.store, &links, &host_id, &alias)
             .map_err(|e| e.to_app_error())?;
         link.room_for_session().map_err(|e| e.to_app_error())?;
         let list = link.client().list().map_err(|e| {
@@ -3126,7 +3124,8 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
     let Some(links) = app.try_state::<crate::remote::link::Links>() else {
         return Verdict::Unreachable;
     };
-    let Ok(link) = links.connect(host_id, &alias) else {
+    let Ok(link) = crate::remote::flow::connect_link(app, &state.store, &links, host_id, &alias)
+    else {
         return Verdict::Unreachable;
     };
     if daemon.is_some_and(|daemon| link.client().daemon_id() != daemon) {

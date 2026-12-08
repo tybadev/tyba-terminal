@@ -125,11 +125,44 @@ find \"$d\" -type d -exec chmod u+w {} + ; \
 rm -rf -- \"$d\"; \
 done";
 
-/// O shim `claude` da pasta do agente: só passa ao `tyba-ptyd` (`_jail`,
-/// bloco 6), com o mesmo `--` do wrapper local. Nenhum caminho do app.
-const AGENT_CLAUDE: &str = "#!/bin/sh\nexec \"$TYBA_BIN\" _jail -- \"$@\"\n";
-/// O shim `codex`: só passa ao `tyba-ptyd` (`_codex`, bloco 6).
-const AGENT_CODEX: &str = "#!/bin/sh\nexec \"$TYBA_BIN\" _codex -- \"$@\"\n";
+/// Um shim da pasta do agente, espelho dos wrappers locais
+/// (`session/tyba-claude-wrapper.sh`, `tyba-codex-wrapper.sh`): passa ao
+/// `tyba-ptyd` (`_jail`/`_codex`, bloco 6) com o mesmo `--`; sem o binário
+/// executável (removido por "Remover do servidor" de outro build), falha
+/// aberta: o `name` de verdade pelo `PATH`, pulando esta pasta (decisão 11).
+/// Nenhum caminho do app. O texto entra no id da pasta.
+fn agent_shim(name: &str, mode: &str) -> String {
+    AGENT_SHIM_TEMPLATE
+        .replace("@NAME@", name)
+        .replace("@MODE@", mode)
+}
+
+const AGENT_SHIM_TEMPLATE: &str = r#"#!/bin/sh
+# `@NAME@` do TYBA no servidor: passa ao `tyba-ptyd @MODE@`. Sem ele, o
+# @NAME@ de verdade pelo PATH, pulando esta pasta.
+if [ -n "${TYBA_BIN:-}" ] && [ -x "$TYBA_BIN" ]; then
+  exec "$TYBA_BIN" @MODE@ -- "$@"
+fi
+
+self_dir="${0%/*}"
+old_ifs="$IFS"
+IFS=:
+for dir in $PATH; do
+  case "$dir" in
+    /*) ;;
+    *) continue ;;
+  esac
+  [ "$dir" = "$self_dir" ] && continue
+  if [ -x "$dir/@NAME@" ]; then
+    IFS="$old_ifs"
+    exec "$dir/@NAME@" "$@"
+  fi
+done
+IFS="$old_ifs"
+
+echo "tyba: @NAME@ nao encontrado no PATH" >&2
+exit 127
+"#;
 
 /// Um conjunto de scripts numa pasta endereçada pelo conteúdo,
 /// `<kind>-<id>`: a de hooks deste build ([`HookSet::current`]), a do
@@ -158,8 +191,8 @@ impl HookSet {
         Self {
             kind: "agent",
             files: vec![
-                ("claude", AGENT_CLAUDE.to_string()),
-                ("codex", AGENT_CODEX.to_string()),
+                ("claude", agent_shim("claude", "_jail")),
+                ("codex", agent_shim("codex", "_codex")),
             ],
         }
     }
@@ -1146,18 +1179,18 @@ mod tests {
     #[test]
     fn shims_do_agente_so_passam_ao_tyba_ptyd() {
         let agent = HookSet::agent();
-        let files: Vec<_> = agent
-            .files()
-            .iter()
-            .map(|(n, b)| (*n, b.as_str()))
-            .collect();
-        assert_eq!(
-            files,
-            [
-                ("claude", "#!/bin/sh\nexec \"$TYBA_BIN\" _jail -- \"$@\"\n"),
-                ("codex", "#!/bin/sh\nexec \"$TYBA_BIN\" _codex -- \"$@\"\n"),
-            ]
-        );
+        let names: Vec<_> = agent.files().iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["claude", "codex"]);
+        for ((name, body), mode) in agent.files().iter().zip(["_jail", "_codex"]) {
+            assert!(body.starts_with("#!/bin/sh\n"), "{name}");
+            assert!(
+                body.contains(&format!("  exec \"$TYBA_BIN\" {mode} -- \"$@\"\n")),
+                "{body}"
+            );
+            for bad in ["/Users", "/home/", "Contents/MacOS", "TYBA_REAL_"] {
+                assert!(!body.contains(bad), "{name}: {bad}");
+            }
+        }
         let path = agent.path();
         let id = path
             .strip_prefix(".tyba/remote-server/agent-")
@@ -1173,6 +1206,82 @@ mod tests {
             &format!(".{}.{}.tmp", HookSet::current().dir_name(), "b".repeat(32)),
             &agent.dir_name()
         ));
+    }
+
+    /// Falha aberta, com `sh` de verdade: o binário presente recebe o modo e
+    /// os args; sem ele (vazio, inexistente ou não executável), o shim cai no
+    /// agente de outra pasta do `PATH` e pula a própria; sem nenhum, 127 com
+    /// erro claro.
+    #[test]
+    fn shim_sem_o_binario_cai_no_agente_do_path() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = HookSet::agent();
+        let own = root.path().join("agent");
+        let real = root.path().join("real");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        let exe = |p: &Path, body: &str| {
+            std::fs::write(p, body).unwrap();
+            chmod(p, 0o700);
+        };
+        for (name, body) in agent.files() {
+            exe(&own.join(name), body);
+            exe(
+                &real.join(name),
+                &format!("#!/bin/sh\necho \"REAL-{name} $*\"\n"),
+            );
+        }
+        let bin = root.path().join("tyba-ptyd");
+        exe(&bin, "#!/bin/sh\necho \"PTYD $*\"\n");
+        let not_exec = root.path().join("nao-executavel");
+        std::fs::write(&not_exec, "#!/bin/sh\necho NUNCA\n").unwrap();
+        chmod(&not_exec, 0o600);
+
+        let run = |name: &str, tyba_bin: Option<&Path>, path: String| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg(own.join(name))
+                .args(["a b", "c"])
+                .env_clear()
+                .env("PATH", path);
+            if let Some(b) = tyba_bin {
+                cmd.env("TYBA_BIN", b);
+            }
+            let out = cmd.output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        // A própria pasta vem antes no PATH, como o rc a põe.
+        let path = format!("{}:{}:/usr/bin:/bin", own.display(), real.display());
+
+        let (code, out, _) = run("claude", Some(&bin), path.clone());
+        assert_eq!((code, out.as_str()), (Some(0), "PTYD _jail -- a b c\n"));
+        let (_, out, _) = run("codex", Some(&bin), path.clone());
+        assert_eq!(out, "PTYD _codex -- a b c\n");
+
+        let missing = root.path().join("sumiu");
+        for tyba_bin in [None, Some(missing.as_path()), Some(not_exec.as_path())] {
+            for name in ["claude", "codex"] {
+                let (code, out, _) = run(name, tyba_bin, path.clone());
+                assert_eq!(
+                    (code, out),
+                    (Some(0), format!("REAL-{name} a b c\n")),
+                    "{tyba_bin:?}"
+                );
+            }
+        }
+        // Sem agente de verdade: a própria pasta é pulada (sem laço) e o
+        // erro é claro.
+        let (code, out, err) = run(
+            "claude",
+            Some(&missing),
+            format!("{}:/usr/bin:/bin", own.display()),
+        );
+        assert_eq!(code, Some(127));
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("claude nao encontrado no PATH"), "{err}");
     }
 
     /// A pasta do agente instalada pelo mesmo pipeline: conteúdo, 0500,
