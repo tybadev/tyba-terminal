@@ -340,6 +340,7 @@ impl RunHost for Arc<ClaudeHost> {
         _graph_id: &str,
         _node_id: &str,
         _by: &str,
+        _by_id: &str,
         _action: super::browser::AgentAction,
     ) -> Result<serde_json::Value, String> {
         Err("sem navegador neste teste".into())

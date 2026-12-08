@@ -11525,6 +11525,7 @@ fn orbit_save_graph(
     runs.graph_saved(&stripped);
     // Nó apagado leva o rascunho do compositor junto (B2).
     app.state::<orbit::compose::Drafts>().retain(&graph);
+    app.state::<orbit::design::Design>().retain(&graph);
     if let Some(before) = before {
         for node in orbit::browser::removed_browsers(&before.value, &graph) {
             views.forget(&app, &browser_key(graph.id.clone(), node));
@@ -11605,6 +11606,7 @@ fn orbit_delete_graph(
         .delete_orbit_graph(&id)
         .map_err(|e| e.to_string())?;
     app.state::<orbit::compose::Drafts>().forget_graph(&id);
+    app.state::<orbit::design::Design>().forget_graph(&id);
     for node in before
         .as_ref()
         .map(|g| orbit::browser::browsers(&g.value))
@@ -11975,6 +11977,7 @@ fn orbit_group_edit(
     orbit::secret::strip(&mut stripped);
     runs.graph_saved(&stripped);
     app.state::<orbit::compose::Drafts>().retain(&graph);
+    app.state::<orbit::design::Design>().retain(&graph);
     Ok(graph)
 }
 
@@ -12150,11 +12153,29 @@ fn orbit_draft_get(
 #[tauri::command]
 fn orbit_draft_set(
     drafts: State<'_, orbit::compose::Drafts>,
+    design: State<'_, orbit::design::Design>,
     graph_id: String,
     node_id: String,
     draft: orbit::compose::Draft,
 ) -> Result<Vec<String>, String> {
+    draft_clip(&design, &graph_id, &draft)?;
     drafts.set(&graph_id, &node_id, draft)
+}
+
+/// O recorte que o rascunho anexa (B7), conferido: existe em memória e é
+/// deste grafo.
+fn draft_clip(
+    design: &orbit::design::Design,
+    graph_id: &str,
+    draft: &orbit::compose::Draft,
+) -> Result<Option<orbit::design::Clip>, String> {
+    let Some(id) = &draft.clip else {
+        return Ok(None);
+    };
+    match design.clip(id) {
+        Some(c) if c.graph == graph_id => Ok(Some(c)),
+        _ => Err("o recorte não existe mais: tire o anexo e marque de novo".into()),
+    }
 }
 
 #[tauri::command]
@@ -12315,9 +12336,19 @@ async fn orbit_compose_goes(
     off_main(app, move |app, state| {
         orbit::compose::check(&draft)?;
         let (graph, node) = compose_target(&state, &graph_id, &node_id)?;
+        let clip = draft_clip(&app.state::<orbit::design::Design>(), &graph_id, &draft)?;
         let mentions = orbit::compose::live_mentions(&draft.text, &draft.mentions);
         let resolved = compose_resolve(app, &state, &graph, &node, mentions)?;
-        Ok(orbit::compose::goes(&resolved))
+        let mut goes = orbit::compose::goes(&resolved);
+        // O mesmo caminho que o envio vai usar; sem pasta, nenhum.
+        goes.clip = clip.map(|c| orbit::compose::ClipGoes {
+            path: clip_reads_image(&node)
+                .then(|| orbit::design::send_path(c.saved.as_deref(), &graph.dir))
+                .flatten()
+                .map(|at| rich_input::rel_path(&at, std::path::Path::new(graph.node_dir(&node)))),
+            marks: c.marks.len(),
+        });
+        Ok(goes)
     })
     .await?
 }
@@ -12342,10 +12373,15 @@ async fn orbit_compose_send(
     off_main(app, move |app, state| {
         let drafts = app.state::<orbit::compose::Drafts>();
         // O que vai é o que fica guardado se o envio falhar (tetos inclusos).
+        let design = app.state::<orbit::design::Design>();
+        draft_clip(&design, &graph_id, &draft)?;
         drafts.set(&graph_id, &node_id, draft.clone())?;
         let (graph, node) = compose_target(&state, &graph_id, &node_id)?;
         compose_send_node(app, &state, &graph, &node, &draft)?;
-        Ok(drafts.clear(&graph_id, &node_id))
+        drafts.wrote(&graph_id, &node_id);
+        let left = drafts.clear(&graph_id, &node_id);
+        design.sweep(&drafts.clip_ids());
+        Ok(left)
     })
     .await?
 }
@@ -12370,7 +12406,13 @@ fn compose_send_node(
     let multiline = rich_input_pastes(state, sid)?;
     let mentions = orbit::compose::live_mentions(&draft.text, &draft.mentions);
     let resolved = compose_resolve(app, state, graph, node, mentions)?;
-    let text = orbit::compose::assemble(&draft.text, &resolved, multiline)?;
+    let design = app.state::<orbit::design::Design>();
+    let clip = match draft_clip(&design, &graph.id, draft)? {
+        Some(c) => Some(clip_part(state, &design, graph, node, &c)?),
+        None => None,
+    };
+    let text =
+        orbit::compose::assemble_with_clip(&draft.text, &resolved, clip.as_ref(), multiline)?;
     // A primeira conferência que passa libera a colagem.
     let pasted = std::cell::Cell::new(false);
     let refusal = || -> Result<(), String> {
@@ -12393,7 +12435,242 @@ fn compose_send_node(
             .owner_input
             .record_rich(&session, sent.is_ok(), approvals::now_ms());
     }
+    if sent.is_ok() {
+        if let Some(id) = &draft.clip {
+            design.mark_sent(id);
+        }
+    }
     sent
+}
+
+/// O runner do nó lê imagem por `@caminho` (B7, [`orbit::design::reads_image`]).
+fn clip_reads_image(node: &orbit::Node) -> bool {
+    matches!(&node.kind, orbit::NodeKind::Agent { runner, .. } if orbit::design::reads_image(*runner))
+}
+
+/// O recorte como vai ao agente (B7): para o runner que lê imagem, o PNG é
+/// gravado agora (uma vez por recorte) em `.tyba/recortes` e vai como
+/// `@caminho` relativo à pasta do agente; para o outro, só o texto. Grafo
+/// importado sem consentimento não grava nem manda nada.
+fn clip_part(
+    state: &AppState,
+    design: &orbit::design::Design,
+    graph: &orbit::Graph,
+    node: &orbit::Node,
+    clip: &orbit::design::Clip,
+) -> Result<orbit::compose::ClipPart, String> {
+    graph_consented(state, &graph.id)?;
+    let image = clip_reads_image(node);
+    let at = if image {
+        // A régua do `send_path` (a prévia "chega ao…"): já gravado e ainda
+        // no disco, reaproveita; senão grava agora.
+        let path = match clip.saved.as_ref().filter(|p| p.exists()) {
+            Some(p) => p.clone(),
+            None => {
+                if graph.dir.is_empty() {
+                    return Err(
+                        "o grafo não tem pasta: o recorte precisa de uma para ir ao agente".into(),
+                    );
+                }
+                let p = orbit::design::save_clip(&graph.dir, &clip.png)?;
+                design.set_saved(&clip.id, p.clone());
+                p
+            }
+        };
+        Some(rich_input::rel_path(
+            &path,
+            std::path::Path::new(graph.node_dir(node)),
+        ))
+    } else {
+        None
+    };
+    Ok(orbit::compose::ClipPart {
+        at,
+        title: clip.browser_title.clone(),
+        body: orbit::design::clip_body(clip, image),
+    })
+}
+
+/// Grafo importado ainda sem consentimento do dono: o Design Mode não lê a
+/// página, não grava recorte e não manda nada.
+fn graph_consented(state: &AppState, graph_id: &str) -> Result<orbit::Graph, String> {
+    let stored = state
+        .store
+        .get_orbit_graph(graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    if !stored.consented {
+        return Err(
+            "grafo importado ainda não confirmado: confirme antes de marcar ou mandar".into(),
+        );
+    }
+    Ok(stored.value)
+}
+
+/// O aviso C6 do compositor: o texto do dono cita algo sensível, ou o
+/// recorte anexado tem algo que a redação pega (página ou notas).
+#[tauri::command]
+fn orbit_compose_sensitive(
+    design: State<'_, orbit::design::Design>,
+    graph_id: String,
+    draft: orbit::compose::Draft,
+) -> bool {
+    rich_input::mentions_sensitive(&draft.text)
+        || draft_clip(&design, &graph_id, &draft)
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.sensitive)
+}
+
+/// O nó Navegador do grafo (título), conferido.
+fn design_browser(graph: &orbit::Graph, node_id: &str) -> Result<String, String> {
+    graph
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id && matches!(n.kind, orbit::NodeKind::Browser { .. }))
+        .map(|n| n.title.clone())
+        .ok_or_else(|| "o nó não é um navegador deste grafo".to_string())
+}
+
+/// B7, Design Mode: o elemento no ponto (x, y em px CSS da página), lido
+/// pelo mundo isolado sem a página ver.
+#[tauri::command]
+async fn orbit_design_element_at(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+    x: f64,
+    y: f64,
+) -> Result<orbit::design::PageElement, String> {
+    off_main(app, move |app, state| {
+        let graph = graph_consented(&state, &graph_id)?;
+        design_browser(&graph, &node_id)?;
+        app.state::<orbit::browser::BrowserViews>().element_at(
+            app,
+            &browser_key(graph_id, node_id),
+            x,
+            y,
+        )
+    })
+    .await?
+}
+
+/// B7: congela a página para marcar. O PNG volta já com os campos
+/// sensíveis cobertos (o cru nunca sai do core).
+#[tauri::command]
+async fn orbit_design_freeze(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+) -> Result<orbit::design::FrozenView, String> {
+    off_main(app, move |app, state| {
+        let graph = graph_consented(&state, &graph_id)?;
+        let title = design_browser(&graph, &node_id)?;
+        let (raw, url) = app
+            .state::<orbit::browser::BrowserViews>()
+            .freeze(app, &browser_key(graph_id.clone(), node_id.clone()))?;
+        let frozen =
+            orbit::design::freeze(&graph_id, &node_id, &title, &url, raw, approvals::now_ms())?;
+        let view = orbit::design::FrozenView::from(&frozen);
+        app.state::<orbit::design::Design>().put_print(frozen);
+        Ok(view)
+    })
+    .await?
+}
+
+/// B7: sair do modo (as marcas não ficam; o print parado sai da memória).
+#[tauri::command]
+fn orbit_design_discard(
+    design: State<'_, orbit::design::Design>,
+    graph_id: String,
+    node_id: String,
+) {
+    design.discard_print(&graph_id, &node_id);
+}
+
+/// B7, "Mandar ao agente": desenha as marcas no print parado (coberto) e
+/// guarda o recorte em memória; a tela o anexa ao rascunho do destino
+/// (`clip` do `orbit_draft_set`). Acima de 8 MB volta `tooBig` (a tela
+/// oferece "Só a área das marcas", `onlyMarks`). Pronto, o print sai.
+#[tauri::command]
+async fn orbit_design_cut(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+    print_id: String,
+    marks: Vec<orbit::design::Mark>,
+    only_marks: bool,
+) -> Result<orbit::design::CutOutcome, String> {
+    off_main(app, move |app, state| {
+        graph_consented(&state, &graph_id)?;
+        let design = app.state::<orbit::design::Design>();
+        let frozen = design.print(&graph_id, &node_id, &print_id)?;
+        match orbit::design::cut(&frozen, &marks, only_marks) {
+            Ok(clip) => {
+                let info = orbit::design::ClipInfo::from(&clip);
+                let used = app.state::<orbit::compose::Drafts>().clip_ids();
+                design.put_clip(clip, &used)?;
+                design.discard_print(&graph_id, &node_id);
+                Ok(orbit::design::CutOutcome::Ready { clip: info })
+            }
+            Err(orbit::design::CutError::TooBig(bytes)) => {
+                Ok(orbit::design::CutOutcome::TooBig { bytes, only_marks })
+            }
+            Err(orbit::design::CutError::Invalid(e)) => Err(e),
+        }
+    })
+    .await?
+}
+
+/// B7, decisão 7: o destino padrão do recorte (quem controla o navegador,
+/// senão o último a quem o dono escreveu); `None`: a tela abre o Para.
+#[tauri::command]
+fn orbit_design_target(
+    state: State<'_, AppState>,
+    drafts: State<'_, orbit::compose::Drafts>,
+    views: State<'_, orbit::browser::BrowserViews>,
+    graph_id: String,
+    node_id: String,
+) -> Result<Option<String>, String> {
+    let used_by = views.used_by(&browser_key(graph_id.clone(), node_id.clone()));
+    let graph = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?
+        .value;
+    Ok(orbit::design::default_target(
+        &graph,
+        &node_id,
+        used_by.as_deref(),
+        drafts.last_to(&graph_id).as_deref(),
+    ))
+}
+
+/// O anexo do compositor: o recorte (coberto, com as marcas) e as notas.
+#[tauri::command]
+fn orbit_clip_info(
+    design: State<'_, orbit::design::Design>,
+    clip_id: String,
+) -> Result<orbit::design::ClipInfo, String> {
+    design
+        .clip(&clip_id)
+        .map(|c| orbit::design::ClipInfo::from(&c))
+        .ok_or_else(|| "o recorte não existe mais".to_string())
+}
+
+/// O × do anexo no rascunho de `nodeId`: o anexo sai desse rascunho; o
+/// recorte só sai da memória se nenhum outro rascunho o tem. Devolve os nós
+/// do grafo com rascunho.
+#[tauri::command]
+fn orbit_clip_drop(
+    design: State<'_, orbit::design::Design>,
+    drafts: State<'_, orbit::compose::Drafts>,
+    graph_id: String,
+    node_id: String,
+    clip_id: String,
+) -> Result<Vec<String>, String> {
+    design.drop_from_draft(&drafts, &graph_id, &node_id, &clip_id)
 }
 
 /// Enviar para o grupo (B3, G5): o mesmo texto e as mesmas menções a cada
@@ -12410,6 +12687,8 @@ async fn orbit_compose_send_group(
 ) -> Result<orbit::compose::GroupSent, String> {
     off_main(app, move |app, state| {
         let drafts = app.state::<orbit::compose::Drafts>();
+        let design = app.state::<orbit::design::Design>();
+        draft_clip(&design, &graph_id, &draft)?;
         drafts.set(&graph_id, &group_id, draft.clone())?;
         let graph = state
             .store
@@ -12429,9 +12708,19 @@ async fn orbit_compose_send_group(
             .filter_map(|m| graph.nodes.iter().find(|n| &n.id == m).cloned())
             .filter(|n| matches!(n.kind, orbit::NodeKind::Agent { .. }))
             .collect();
-        orbit::compose::send_to_group(&drafts, &graph_id, &group_id, &members, &draft, |node| {
-            compose_send_node(app, &state, &graph, node, &draft)
-        })
+        let sent = orbit::compose::send_to_group(
+            &drafts,
+            &graph_id,
+            &group_id,
+            &members,
+            &draft,
+            |node| compose_send_node(app, &state, &graph, node, &draft),
+        )?;
+        if !sent.sent.is_empty() {
+            drafts.wrote(&graph_id, &group_id);
+        }
+        design.sweep(&drafts.clip_ids());
+        Ok(sent)
     })
     .await?
 }
@@ -14248,6 +14537,7 @@ pub fn run() {
             app.manage(note_files);
             app.manage(orbit_runs);
             app.manage(orbit::compose::Drafts::default());
+            app.manage(orbit::design::Design::default());
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             app.manage(daemon::previous::Left::default());
             // Os links com o daemon de cada host SSH (R2, bloco 2). Sem
@@ -14819,6 +15109,14 @@ pub fn run() {
             orbit_compose_files,
             orbit_compose_send,
             orbit_compose_send_group,
+            orbit_compose_sensitive,
+            orbit_design_element_at,
+            orbit_design_freeze,
+            orbit_design_discard,
+            orbit_design_cut,
+            orbit_design_target,
+            orbit_clip_info,
+            orbit_clip_drop,
             orbit_compose_goes,
             orbit_integration_test,
             orbit_run_stop,
