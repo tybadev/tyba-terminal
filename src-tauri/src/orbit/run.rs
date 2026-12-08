@@ -2159,12 +2159,14 @@ pub trait RunHost: Send + Sync + 'static {
     fn emit_interrupted(&self, _list: &[Interrupted]) {}
     /// Uma ferramenta de agente na página do navegador `node_id` do grafo
     /// `graph_id` (a permissão já conferida); `by` é o título do agente,
-    /// para o card. Bloqueia até a página responder.
+    /// para o card, e `by_id` o id do nó dele (o destino padrão do recorte
+    /// do Design Mode). Bloqueia até a página responder.
     fn browser(
         &self,
         graph_id: &str,
         node_id: &str,
         by: &str,
+        by_id: &str,
         action: AgentAction,
     ) -> Result<serde_json::Value, String>;
 }
@@ -5805,7 +5807,7 @@ impl<H: RunHost> Runs<H> {
                 .map_or_else(|| agent.to_string(), |n| n.title.clone());
             (a.graph.id.clone(), target, by)
         };
-        let mut value = self.host.browser(&graph_id, &target, &by, action)?;
+        let mut value = self.host.browser(&graph_id, &target, &by, agent, action)?;
         if let serde_json::Value::Object(map) = &mut value {
             map.entry("node_id")
                 .or_insert_with(|| target.clone().into());
@@ -9907,6 +9909,7 @@ impl RunHost for TauriHost {
         graph_id: &str,
         node_id: &str,
         by: &str,
+        by_id: &str,
         action: AgentAction,
     ) -> Result<serde_json::Value, String> {
         use tauri::Manager;
@@ -9916,7 +9919,7 @@ impl RunHost for TauriHost {
         };
         self.app
             .state::<crate::orbit::browser::BrowserViews>()
-            .agent(&self.app, &key, by, action)
+            .agent(&self.app, &key, by, by_id, action)
     }
 }
 
@@ -10688,6 +10691,7 @@ mod tests {
             _graph_id: &str,
             node_id: &str,
             by: &str,
+            _by_id: &str,
             action: AgentAction,
         ) -> Result<serde_json::Value, String> {
             self.browser

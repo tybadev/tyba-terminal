@@ -386,15 +386,37 @@ fn free_name(dir: &Path, title: &str, taken: &HashSet<String>) -> String {
 /// mostra caminho absoluto), e a frase do `fsguard` pensada para `~/.tyba`
 /// diz a pasta certa.
 fn rel_err(e: String, base: &Path) -> String {
+    rel_err_in(e, base, NOTES_WORDS)
+}
+
+fn rel_err_in(e: String, base: &Path, words: DirWords) -> String {
     let b = base.to_string_lossy();
     e.replace(&format!("{b}/"), "")
         .replace(&format!("{b}\\"), "")
         .replace(b.as_ref(), ".")
         .replace(
             "aponta para fora de ~/.tyba/",
-            "aponta para fora da pasta das notas",
+            &format!("aponta para fora {}", words.of_folder),
         )
 }
+
+/// Como as recusas de uma pasta privada do grafo falam dela: a das notas
+/// (B5) ou a de recortes do Design Mode (B7).
+#[derive(Debug, Clone, Copy)]
+pub struct DirWords {
+    /// "a pasta das notas".
+    pub folder: &'static str,
+    /// "da pasta das notas".
+    pub of_folder: &'static str,
+    /// "a nota".
+    pub item: &'static str,
+}
+
+const NOTES_WORDS: DirWords = DirWords {
+    folder: "a pasta das notas",
+    of_folder: "da pasta das notas",
+    item: "a nota",
+};
 
 /// A pasta das notas dentro de `graph_dir`, conferida: cada componente é
 /// pasta de verdade (symlink é recusado, nunca seguido), e a final é do
@@ -403,14 +425,37 @@ fn rel_err(e: String, base: &Path) -> String {
 /// exista). `Ok(None)`: não existe e não era para criar. Erros com caminho
 /// relativo à pasta do grafo.
 pub fn notes_dir_in(graph_dir: &str, rel: &str, create: bool) -> Result<Option<PathBuf>, String> {
-    if graph_dir.is_empty() || !Path::new(graph_dir).is_absolute() {
-        return Err("o grafo não tem pasta".into());
-    }
     let rel = if is_rel_dir(rel) {
         rel
     } else {
         DEFAULT_ORBIT_NOTES_DIR
     };
+    let (dir, created) = match private_dir_in(graph_dir, rel, create, NOTES_WORDS)? {
+        Some(found) => found,
+        None => return Ok(None),
+    };
+    if created {
+        // As notas moram na árvore de trabalho: fora do git por padrão.
+        let _ = fsguard::write_inside(&dir, &dir.join(".gitignore"), "*\n", Expect::Absent);
+    }
+    Ok(Some(dir))
+}
+
+/// Uma pasta privada dentro de `graph_dir` (`rel`, relativa), conferida
+/// como a das notas: cada componente é pasta de verdade (symlink é recusado,
+/// nunca seguido), e a final é do usuário e sem escrita de outros. Com
+/// `create`, cria o que falta. Devolve a pasta e se a final foi criada
+/// agora; `Ok(None)`: não existe e não era para criar. As recusas falam da
+/// pasta com `words`, com caminho relativo à pasta do grafo.
+pub fn private_dir_in(
+    graph_dir: &str,
+    rel: &str,
+    create: bool,
+    words: DirWords,
+) -> Result<Option<(PathBuf, bool)>, String> {
+    if graph_dir.is_empty() || !Path::new(graph_dir).is_absolute() {
+        return Err("o grafo não tem pasta".into());
+    }
     let base = std::fs::canonicalize(graph_dir).map_err(|e| format!("pasta do grafo: {e}"))?;
     let shown = |p: &Path| {
         p.strip_prefix(&base)
@@ -423,13 +468,14 @@ pub fn notes_dir_in(graph_dir: &str, rel: &str, create: bool) -> Result<Option<P
         match comp {
             Component::CurDir => continue,
             Component::Normal(part) => cur.push(part),
-            _ => return Err("a pasta das notas tem que ficar dentro da do grafo".into()),
+            _ => return Err(format!("{} tem que ficar dentro da do grafo", words.folder)),
         }
         match std::fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() => {
                 return Err(format!(
-                    "{}: é um link simbólico; a nota não segue link",
-                    shown(&cur)
+                    "{}: é um link simbólico; {} não segue link",
+                    shown(&cur),
+                    words.item
                 ))
             }
             Ok(m) if !m.is_dir() => return Err(format!("{}: não é uma pasta", shown(&cur))),
@@ -445,15 +491,11 @@ pub fn notes_dir_in(graph_dir: &str, rel: &str, create: bool) -> Result<Option<P
             Err(e) => return Err(format!("{}: {e}", shown(&cur))),
         }
     }
-    let dir = fsguard::check_root(&cur).map_err(|e| rel_err(e, &base))?;
+    let dir = fsguard::check_root(&cur).map_err(|e| rel_err_in(e, &base, words))?;
     if !dir.starts_with(&base) {
-        return Err("a pasta das notas saiu da pasta do grafo".into());
+        return Err(format!("{} saiu da pasta do grafo", words.folder));
     }
-    if created {
-        // As notas moram na árvore de trabalho: fora do git por padrão.
-        let _ = fsguard::write_inside(&dir, &dir.join(".gitignore"), "*\n", Expect::Absent);
-    }
-    Ok(Some(dir))
+    Ok(Some((dir, created)))
 }
 
 /// Lê o `.md` (teto, symlink só para dentro). `\r\n` vira `\n`; outro

@@ -386,6 +386,10 @@
   // `querySelectorAll` não disparam nada que ela escute).
   const MAX_SELECTOR = 160;
   const MAX_PAGE_TEXT = 20000;
+  // Tetos da leitura do que cobrir: passou, o core não congela.
+  const MAX_SCAN_ITEMS = MAX_NODES;
+  const MAX_SCAN_WALK = 50000;
+  const MAX_FRAME_DEPTH = 3;
   const box = (r) => ({
     x: Math.round(r.left),
     y: Math.round(r.top),
@@ -453,44 +457,112 @@
     const name = (nameOf(el, role) || (isPassword(el) ? "" : textOf(el))).slice(0, MAX_NAME);
     return { role, name, rect: box(el.getBoundingClientRect()), selector: selectorOf(el) };
   };
-  // O que o print não pode mostrar: senha, cartão (`cc-*`) e código de uso
-  // único vão sempre em `covers`; os outros campos à vista vão com o valor
-  // em `fields` (o core cobre os que a redação pega). `text` é o texto à
-  // vista da página, para o aviso de dado sensível. Só o que cruza a janela.
+  // O que o print não pode mostrar: senha (também a revelada, pelo
+  // autocomplete), cartão (`cc-*`), código de uso único e iframe de outra
+  // origem vão sempre em `covers`; os outros campos à vista vão com o valor
+  // em `fields` (o core cobre os que a redação pega). Entra em shadow root
+  // aberto e em iframe da mesma origem. `text` é o texto à vista, para o
+  // aviso de dado sensível; `scroll` deixa o core ver se a página se mexeu
+  // entre as leituras. Passou de um teto: `capped` (o core não congela).
   const sensitive = () => {
     const covers = [];
     const fields = [];
+    const texts = [];
+    let walked = 0;
+    let capped = false;
     const inView = (r) =>
       r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight;
+    // Retângulo na janela de cima: `off` é o canto do documento do frame.
+    const shift = (r, off) => ({
+      left: r.left + off.x,
+      top: r.top + off.y,
+      right: r.right + off.x,
+      bottom: r.bottom + off.y,
+      width: r.width,
+      height: r.height,
+    });
+    const add = (list, item) => {
+      if (covers.length + fields.length >= MAX_SCAN_ITEMS) capped = true;
+      else list.push(item);
+    };
     const secretKind = (el) => {
       if (isPassword(el)) return true;
       const tokens = String(el.getAttribute("autocomplete") || "")
         .toLowerCase()
         .split(/\s+/);
-      return tokens.some((t) => t.startsWith("cc-") || t === "one-time-code");
+      // Senha revelada (`type=text` com autocomplete de senha) conta como senha.
+      return tokens.some(
+        (t) =>
+          t.startsWith("cc-") ||
+          t === "one-time-code" ||
+          t === "current-password" ||
+          t === "new-password",
+      );
     };
-    for (const el of document.querySelectorAll("input, textarea, select, [contenteditable]")) {
-      if (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "hidden") continue;
-      const r = el.getBoundingClientRect();
-      if (!inView(r)) continue;
-      if (secretKind(el)) {
-        covers.push(box(r));
-        continue;
-      }
+    const FIELD = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+    const field = (el, off) => {
+      if (el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "hidden") return;
+      const r = shift(el.getBoundingClientRect(), off);
+      if (!inView(r)) return;
+      if (secretKind(el)) return add(covers, box(r));
       const value =
         el.tagName === "SELECT"
           ? [...el.selectedOptions].map((o) => o.text).join(", ")
           : el.tagName === "INPUT" || el.tagName === "TEXTAREA"
             ? String(el.value || "")
             : String(el.textContent || "");
-      if (value.trim()) fields.push({ rect: box(r), value: value.slice(0, MAX_VALUE * 10) });
-    }
+      if (value.trim()) add(fields, { rect: box(r), value: value.slice(0, MAX_VALUE * 10) });
+    };
+    // Iframe da mesma origem é percorrido; de outra origem (ou que o mundo
+    // isolado não lê, ou fundo demais) sai coberto inteiro.
+    const frame = (el, off, depth) => {
+      const r = shift(el.getBoundingClientRect(), off);
+      if (!inView(r)) return;
+      let doc = null;
+      try {
+        doc = el.contentDocument;
+      } catch {
+        doc = null;
+      }
+      if (!doc || !doc.documentElement || depth >= MAX_FRAME_DEPTH) return add(covers, box(r));
+      // O conteúdo começa dentro da borda e do padding do iframe.
+      const cs = getComputedStyle(el);
+      const inner = {
+        x: r.left + el.clientLeft + (parseFloat(cs.paddingLeft) || 0),
+        y: r.top + el.clientTop + (parseFloat(cs.paddingTop) || 0),
+      };
+      walk(doc.documentElement, inner, depth + 1);
+      if (doc.body) texts.push(textOf(doc.body));
+    };
+    // Todo elemento do documento e dos shadow roots abertos, com teto.
+    const walk = (root, off, depth) => {
+      const stack = [root];
+      while (stack.length) {
+        const node = stack.pop();
+        if (++walked > MAX_SCAN_WALK) {
+          capped = true;
+          return;
+        }
+        if (node.nodeType === 1) {
+          if (FIELD.has(node.tagName) || node.hasAttribute("contenteditable")) field(node, off);
+          if (node.tagName === "IFRAME" || node.tagName === "FRAME") frame(node, off, depth);
+          if (node.shadowRoot) {
+            stack.push(node.shadowRoot);
+            texts.push(squash(node.shadowRoot.textContent));
+          }
+        }
+        for (let c = node.lastElementChild; c; c = c.previousElementSibling) stack.push(c);
+      }
+    };
+    walk(document.documentElement, { x: 0, y: 0 }, 0);
     const body = document.body || document.documentElement;
     return {
       viewport: { w: innerWidth, h: innerHeight },
+      scroll: { x: scrollX, y: scrollY },
       covers,
       fields,
-      text: textOf(body).slice(0, MAX_PAGE_TEXT),
+      capped,
+      text: [textOf(body), ...texts].join("\n").slice(0, MAX_PAGE_TEXT),
     };
   };
 

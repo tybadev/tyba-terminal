@@ -11525,6 +11525,7 @@ fn orbit_save_graph(
     runs.graph_saved(&stripped);
     // Nó apagado leva o rascunho do compositor junto (B2).
     app.state::<orbit::compose::Drafts>().retain(&graph);
+    app.state::<orbit::design::Design>().retain(&graph);
     if let Some(before) = before {
         for node in orbit::browser::removed_browsers(&before.value, &graph) {
             views.forget(&app, &browser_key(graph.id.clone(), node));
@@ -11976,6 +11977,7 @@ fn orbit_group_edit(
     orbit::secret::strip(&mut stripped);
     runs.graph_saved(&stripped);
     app.state::<orbit::compose::Drafts>().retain(&graph);
+    app.state::<orbit::design::Design>().retain(&graph);
     Ok(graph)
 }
 
@@ -12338,13 +12340,12 @@ async fn orbit_compose_goes(
         let mentions = orbit::compose::live_mentions(&draft.text, &draft.mentions);
         let resolved = compose_resolve(app, &state, &graph, &node, mentions)?;
         let mut goes = orbit::compose::goes(&resolved);
+        // O mesmo caminho que o envio vai usar; sem pasta, nenhum.
         goes.clip = clip.map(|c| orbit::compose::ClipGoes {
-            path: clip_reads_image(&node).then(|| {
-                let at = c.saved.clone().unwrap_or_else(|| {
-                    std::path::Path::new(&graph.dir).join(orbit::design::next_clip_rel(&graph.dir))
-                });
-                rich_input::rel_path(&at, std::path::Path::new(graph.node_dir(&node)))
-            }),
+            path: clip_reads_image(&node)
+                .then(|| orbit::design::send_path(c.saved.as_deref(), &graph.dir))
+                .flatten()
+                .map(|at| rich_input::rel_path(&at, std::path::Path::new(graph.node_dir(&node)))),
             marks: c.marks.len(),
         });
         Ok(goes)
@@ -12461,6 +12462,8 @@ fn clip_part(
     graph_consented(state, &graph.id)?;
     let image = clip_reads_image(node);
     let at = if image {
+        // A régua do `send_path` (a prévia "chega ao…"): já gravado e ainda
+        // no disco, reaproveita; senão grava agora.
         let path = match clip.saved.as_ref().filter(|p| p.exists()) {
             Some(p) => p.clone(),
             None => {
@@ -12569,7 +12572,7 @@ async fn orbit_design_freeze(
         let frozen =
             orbit::design::freeze(&graph_id, &node_id, &title, &url, raw, approvals::now_ms())?;
         let view = orbit::design::FrozenView::from(&frozen);
-        app.state::<orbit::design::Design>().put_print(frozen)?;
+        app.state::<orbit::design::Design>().put_print(frozen);
         Ok(view)
     })
     .await?
@@ -12625,9 +12628,11 @@ async fn orbit_design_cut(
 fn orbit_design_target(
     state: State<'_, AppState>,
     drafts: State<'_, orbit::compose::Drafts>,
+    views: State<'_, orbit::browser::BrowserViews>,
     graph_id: String,
     node_id: String,
 ) -> Result<Option<String>, String> {
+    let used_by = views.used_by(&browser_key(graph_id.clone(), node_id.clone()));
     let graph = state
         .store
         .get_orbit_graph(&graph_id)
@@ -12637,6 +12642,7 @@ fn orbit_design_target(
     Ok(orbit::design::default_target(
         &graph,
         &node_id,
+        used_by.as_deref(),
         drafts.last_to(&graph_id).as_deref(),
     ))
 }
@@ -12653,10 +12659,18 @@ fn orbit_clip_info(
         .ok_or_else(|| "o recorte não existe mais".to_string())
 }
 
-/// O × do anexo: o recorte sai da memória (a tela tira o `clip` do rascunho).
+/// O × do anexo no rascunho de `nodeId`: o anexo sai desse rascunho; o
+/// recorte só sai da memória se nenhum outro rascunho o tem. Devolve os nós
+/// do grafo com rascunho.
 #[tauri::command]
-fn orbit_clip_drop(design: State<'_, orbit::design::Design>, clip_id: String) {
-    design.drop_clip(&clip_id);
+fn orbit_clip_drop(
+    design: State<'_, orbit::design::Design>,
+    drafts: State<'_, orbit::compose::Drafts>,
+    graph_id: String,
+    node_id: String,
+    clip_id: String,
+) -> Result<Vec<String>, String> {
+    design.drop_from_draft(&drafts, &graph_id, &node_id, &clip_id)
 }
 
 /// Enviar para o grupo (B3, G5): o mesmo texto e as mesmas menções a cada

@@ -428,6 +428,9 @@ struct Entry {
     nav_seq: u64,
     /// Até quando o foco "agente" vale (ms).
     agent_until: u64,
+    /// O id do nó do último agente que usou a página (o destino padrão do
+    /// recorte do Design Mode, B7).
+    used_by: Option<String>,
 }
 
 impl Entry {
@@ -1214,6 +1217,7 @@ impl BrowserViews {
         app: &AppHandle,
         key: &ViewKey,
         by: &str,
+        by_id: &str,
         action: AgentAction,
     ) -> Result<Value, String> {
         if !NATIVE {
@@ -1226,6 +1230,9 @@ impl BrowserViews {
             .map_err(str::to_string)?;
         if action.acts() {
             agent_may_act(self.focus(key)).map_err(str::to_string)?;
+        }
+        if let Some(e) = self.entries.lock().get_mut(key) {
+            e.used_by = Some(by_id.to_string());
         }
         eprintln!(
             "[orbit] navegador {}: {} pelo agente",
@@ -1403,6 +1410,11 @@ impl BrowserViews {
             },
             shown,
         ))
+    }
+
+    /// O id do nó do último agente que usou a página.
+    pub fn used_by(&self, key: &ViewKey) -> Option<String> {
+        self.entries.lock().get(key).and_then(|e| e.used_by.clone())
     }
 
     /// Quantas navegações a página já começou (o assentar compara).

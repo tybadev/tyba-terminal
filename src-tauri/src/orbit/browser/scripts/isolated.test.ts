@@ -69,13 +69,56 @@ const PAGE = `<!doctype html><html><head><style>
   })();
 </script></body></html>`;
 
+// Os casos difíceis da cobertura: senha dentro de shadow root aberto, senha
+// revelada (`type=text` com autocomplete de senha), iframe da mesma origem
+// (percorrido) e de outra origem (coberto inteiro).
+const HARD = `<!doctype html><html><head><style>
+  body { margin: 0; font: 16px sans-serif; }
+  input { box-sizing: border-box; }
+  #host { position: absolute; left: 10px; top: 10px; width: 300px; height: 40px; }
+  #shown { position: absolute; left: 10px; top: 60px; width: 200px; height: 30px; }
+  iframe { position: absolute; border: 0; padding: 0; width: 300px; height: 100px; }
+  #same { left: 10px; top: 120px; }
+  #other { left: 10px; top: 260px; }
+</style></head><body>
+  <div id="host"></div>
+  <input id="shown" type="text" autocomplete="current-password" value="hunter2">
+  <iframe id="same" srcdoc="<body style='margin:0'><input style='box-sizing:border-box;position:absolute;left:5px;top:7px;width:200px;height:30px;border:0' value='sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'></body>"></iframe>
+  <iframe id="other" src="data:text/html,<input value=segredo>"></iframe>
+  <pre id="out"></pre>
+  <script>
+    const root = document.getElementById("host").attachShadow({ mode: "open" });
+    root.innerHTML = '<input type="password" style="box-sizing:border-box;position:absolute;left:0;top:0;width:100px;height:20px" value="x">';
+  </script>
+  <script>${ISOLATED}</script>
+  <script>
+    window.addEventListener("load", async () => {
+      const r = { sensitive: await __orbit.run("sensitive", {}) };
+      document.getElementById("out").textContent = JSON.stringify(r);
+    });
+  </script>
+</body></html>`;
+
+// Campos demais: a leitura avisa `capped` (o core não congela).
+const MANY = `<!doctype html><html><body>
+  ${'<input value="a" style="position:absolute;left:0;top:0;width:4px;height:4px">'.repeat(1600)}
+  <pre id="out"></pre>
+  <script>${ISOLATED}</script>
+  <script>
+    (async () => {
+      const r = { sensitive: await __orbit.run("sensitive", {}) };
+      document.getElementById("out").textContent = JSON.stringify(r);
+    })();
+  </script>
+</body></html>`;
+
 type Rect = { x: number; y: number; w: number; h: number };
 
-const run = async () => {
+const run = async (html: string = PAGE) => {
   const dir = mkdtempSync(join(tmpdir(), "tyba-isolated-"));
   try {
     const page = join(dir, "page.html");
-    writeFileSync(page, PAGE);
+    writeFileSync(page, html);
     const proc = Bun.spawn(
       [
         chrome!,
@@ -137,6 +180,31 @@ describe.if(!!chrome)("isolated.js · Design Mode", () => {
 
     // A página não percebeu a leitura.
     expect(r.seen).toEqual([]);
+    expect(s.scroll).toEqual({ x: 0, y: 0 });
+    expect(s.capped).toBe(false);
+  }, 30_000);
+
+  test("shadow root, senha revelada e iframes de mesma e de outra origem", async () => {
+    const s = (await run(HARD)).sensitive.ok;
+    const covers = [...s.covers].sort((a: Rect, b: Rect) => a.y - b.y);
+    // Senha no shadow root, senha revelada e o iframe de outra origem inteiro.
+    expect(covers).toEqual([
+      { x: 10, y: 10, w: 100, h: 20 },
+      { x: 10, y: 60, w: 200, h: 30 },
+      { x: 10, y: 260, w: 300, h: 100 },
+    ]);
+    // O iframe da mesma origem é percorrido: o campo dele vem na posição da
+    // janela de cima, com o valor (o core cobre pela redação).
+    const tok = s.fields.find((f: { value: string }) => f.value.startsWith("sk-ant-"));
+    expect(tok.rect).toEqual({ x: 15, y: 127, w: 200, h: 30 });
+    expect(JSON.stringify(s)).not.toContain("hunter2");
+    expect(JSON.stringify(s)).not.toContain("segredo");
+  }, 30_000);
+
+  test("campos demais: a leitura avisa que passou do teto", async () => {
+    const s = (await run(MANY)).sensitive.ok;
+    expect(s.capped).toBe(true);
+    expect(s.fields.length).toBe(1500);
   }, 30_000);
 });
 

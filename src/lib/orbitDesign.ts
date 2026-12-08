@@ -101,7 +101,9 @@ export const designTarget = (graphId: string, nodeId: string) =>
 
 export const clipInfo = (clipId: string) => invoke<ClipInfo>("orbit_clip_info", { clipId });
 
-export const dropClip = (clipId: string) => invoke<void>("orbit_clip_drop", { clipId });
+/** O × do anexo: sai do rascunho do nó; o recorte só some se nenhum outro o tem. */
+export const dropClip = (graphId: string, nodeId: string, clipId: string) =>
+  invoke<string[]>("orbit_clip_drop", { graphId, nodeId, clipId });
 
 /** Aviso C6 com o recorte: texto do dono ou recorte com algo sensível. */
 export const composeSensitive = (graphId: string, draft: Draft) =>
