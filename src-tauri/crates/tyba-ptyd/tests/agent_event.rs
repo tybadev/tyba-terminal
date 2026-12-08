@@ -187,7 +187,7 @@ fn agents(frames: &[Reply]) -> Vec<(Uuid, AgentEvent)> {
     frames
         .iter()
         .filter_map(|r| match r {
-            Reply::Agent { id, event } => Some((*id, event.clone())),
+            Reply::Agent { id, event, .. } => Some((*id, event.clone())),
             _ => None,
         })
         .collect()
@@ -272,6 +272,52 @@ fn an_agent_event_of_another_version_or_after_the_hello_is_refused() {
     }
 }
 
+/// O primeiro quadro tem prazo TOTAL: gotejando um byte a cada 0,5 s (cada
+/// leitura dentro de qualquer prazo por leitura), a conexão cai em cerca de
+/// 2 s, sem resposta.
+#[test]
+fn a_dripped_first_frame_is_dropped_at_the_total_deadline() {
+    let daemon = Daemon::start();
+    for request in [
+        Request::Hello {
+            v: PROTOCOL_VERSION,
+        },
+        agent_event(PROTOCOL_VERSION, event("gota")),
+    ] {
+        let header = serde_json::to_vec(&request).unwrap();
+        let mut raw = (header.len() as u32).to_be_bytes().to_vec();
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&header);
+        let mut stream = UnixStream::connect(&daemon.socket).unwrap();
+        let reader = stream.try_clone().unwrap();
+        let at = Instant::now();
+        let closed = std::thread::spawn(move || {
+            let mut input = BufReader::new(reader);
+            let reply = read_frame::<Reply>(&mut input).ok().flatten();
+            (reply.map(|f| f.header), at.elapsed())
+        });
+        for byte in raw {
+            if stream.write_all(&[byte]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            if closed.is_finished() {
+                break;
+            }
+        }
+        let (reply, took) = closed.join().unwrap();
+        assert_eq!(reply, None, "gotejado não é atendido");
+        assert!(
+            took < Duration::from_millis(3000),
+            "segurou a vaga {took:?}"
+        );
+        assert!(
+            took >= Duration::from_millis(1500),
+            "caiu cedo demais {took:?}"
+        );
+    }
+}
+
 #[test]
 fn a_v7_hello_is_another_version() {
     assert_eq!(PROTOCOL_VERSION, 8);
@@ -329,6 +375,29 @@ fn agent_hook_helper() {
         }
     }
     println!("helper-done ok={ok}");
+}
+
+/// O contrato do `AgentEvent` (doc em `protocol.rs`): quem manda espera a
+/// resposta antes de sair, vivo enquanto o daemon sobe pela árvore no
+/// `/proc` — e é aceito. O helper espera o `Ok` e conta quantos vieram.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sender_that_waits_for_the_answer_is_accepted() {
+    let daemon = Daemon::start();
+    let mut app = Conn::open(&daemon.socket);
+    let id = Uuid::new_v4();
+    app.spawn(id, &helper_script(true, ""), &helper_env(&daemon, "w", 3));
+    app.attach(id);
+    app.write(id, b"\n");
+    let mut text = String::new();
+    app.collect_until(Duration::from_secs(20), |frame| {
+        if let Reply::Output { .. } = frame.header {
+            text.push_str(&String::from_utf8_lossy(&frame.body));
+        }
+        text.contains("helper-done")
+    });
+    assert!(text.contains("helper-done ok=3"), "{text:?}");
+    app.kill(id);
 }
 
 /// O `sh` do PTY chama o helper como FILHO (o `; echo` impede o `exec`).
@@ -488,6 +557,13 @@ fn an_attach_after_the_event_gets_the_last_state() {
         assert!(Instant::now() < deadline, "o helper não acabou");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(agents(&app.attach(id)), vec![(id, event("c-1"))]);
+    let replies = app.attach(id);
+    assert_eq!(agents(&replies), vec![(id, event("c-1"))]);
+    assert!(
+        replies
+            .iter()
+            .all(|r| !matches!(r, Reply::Agent { replay: false, .. })),
+        "o guardado vem como replay: {replies:?}"
+    );
     app.kill(id);
 }

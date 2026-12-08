@@ -24,15 +24,20 @@ const REAP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// PTY que não lê a entrada não pode travar a escrita (nem o kill) das outras.
 const INPUT_QUEUE: usize = 256;
 /// Teto de taxa do `AgentEvent` por PTY (SSH fase 2, bloco 3): até
-/// [`AGENT_BURST`] eventos entregues por [`AGENT_WINDOW`]; o resto da janela
-/// só troca o último estado, que sai uma vez no fim dela (coalescência:
-/// nada de fila, e o estado final nunca se perde). O que o app faz com o
-/// evento é status, notificação e Inbox — só o último importa. 8 por
-/// segundo cobre a rajada de um turno normal (prompt, ferramentas em
-/// paralelo, `Notification`, `Stop`) sem atrasar nada, e um hook
-/// descontrolado custa no máximo 9 quadros por segundo a cada app ligado.
+/// [`AGENT_BURST`] eventos entregues por janela fixa de [`AGENT_WINDOW`]; o
+/// resto da janela só troca o último estado, que sai uma vez no fim dela
+/// (coalescência: nada de fila, e o estado final chega a quem está ligado).
+/// O que o app faz com o evento é status, notificação e Inbox — só o último
+/// importa. 8 por segundo cobre a rajada de um turno normal (prompt,
+/// ferramentas em paralelo, `Notification`, `Stop`) sem atrasar nada. Um
+/// hook descontrolado custa cerca de 8 quadros por segundo contínuos a cada
+/// app ligado, com um pico de até uns 16 num intervalo de 1 s que pegue a
+/// virada da janela (8 no fim de uma, 8 no começo da seguinte).
 pub const AGENT_BURST: u32 = 8;
 pub const AGENT_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+/// De quanto em quanto se tenta de novo entregar o último estado a um
+/// assinante cuja fila estava cheia.
+const AGENT_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 /// Quantos ancestrais a busca da sessão do evento sobe no `/proc` antes de
 /// desistir: shell → claude → `sh -c` do hook → hook cabe com folga.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -70,6 +75,8 @@ struct AgentState {
     undelivered: bool,
     /// Já há quem o entregue no fim da janela.
     flushing: bool,
+    /// Já há quem tente de novo os assinantes com `agent_due`.
+    retrying: bool,
 }
 
 /// Quem está ligado: a fila e até onde (em `written`) ela já recebeu. O lock
@@ -78,6 +85,10 @@ struct AgentState {
 struct Subscriber {
     outbox: Outbox,
     delivered: Arc<Mutex<Delivery>>,
+    /// A fila estava cheia quando o último estado do agente saiu: ele é
+    /// devido a esta conexão (com o `replay` que teria). Sem bloquear o PTY,
+    /// [`retry_agent`] tenta de novo até a fila ter vaga.
+    agent_due: Option<bool>,
 }
 
 /// Até onde a fila recebeu e se ela ainda recebe. Fechada pelo
@@ -426,9 +437,22 @@ impl Host {
             .try_send(reply)
             .map_err(|_| "conexão lenta ou fechada".to_string())?;
         if output.exited.is_none() {
-            // O último estado do agente (decisão 7), logo depois do anel.
-            if let Some(event) = output.agent.last.clone() {
-                let _ = outbox.try_send(Frame::new(Reply::Agent { id, event }));
+            // O último estado do agente (decisão 7), logo depois do anel,
+            // como `replay`. Com um coalescido pendente, não: o fim da
+            // janela o entrega a todos, este incluído (senão chegaria duas
+            // vezes).
+            let mut agent_due = None;
+            if !output.agent.undelivered {
+                if let Some(event) = output.agent.last.clone() {
+                    let frame = Frame::new(Reply::Agent {
+                        id,
+                        event,
+                        replay: true,
+                    });
+                    if let Err(TrySendError::Full(_)) = outbox.try_send(frame) {
+                        agent_due = Some(true);
+                    }
+                }
             }
             let delivered = Arc::new(Mutex::new(Delivery {
                 pos: output.written,
@@ -439,8 +463,12 @@ impl Host {
                 Subscriber {
                     outbox: outbox.clone(),
                     delivered,
+                    agent_due,
                 },
             );
+            if agent_due.is_some() {
+                ensure_agent_retry(&mut output, id, &pty);
+            }
         }
         Ok(())
     }
@@ -540,7 +568,7 @@ fn publish_agent(id: Uuid, pty: &Arc<Pty>, event: AgentEvent) {
     if agent.sent < AGENT_BURST {
         agent.sent += 1;
         agent.undelivered = false;
-        fan_out_agent(&output, id, event);
+        fan_out_agent(&mut output, id, pty, event);
         return;
     }
     agent.undelivered = true;
@@ -564,7 +592,7 @@ fn publish_agent(id: Uuid, pty: &Arc<Pty>, event: AgentEvent) {
             agent.window = Some(std::time::Instant::now());
             agent.sent = 1;
             if let Some(event) = agent.last.clone() {
-                fan_out_agent(&output, id, event);
+                fan_out_agent(&mut output, id, &held, event);
             }
         });
     if spawned.is_err() {
@@ -572,23 +600,84 @@ fn publish_agent(id: Uuid, pty: &Arc<Pty>, event: AgentEvent) {
     }
 }
 
-/// Sob o lock da saída, sem esperar (`try_send`): um app lento perde o
-/// quadro, não segura o PTY; o estado volta no próximo evento ou `attach`.
-fn fan_out_agent(output: &Output, id: Uuid, event: AgentEvent) {
-    for subscriber in output.subscribers.values() {
-        let _ = subscriber.outbox.try_send(Frame::new(Reply::Agent {
+/// Sob o lock da saída, sem esperar (`try_send`): um app lento não segura o
+/// PTY. Fila cheia marca o assinante (`agent_due`), e o último estado chega
+/// a ele quando houver vaga ([`retry_agent`]).
+fn fan_out_agent(output: &mut Output, id: Uuid, pty: &Arc<Pty>, event: AgentEvent) {
+    let mut due = false;
+    for subscriber in output.subscribers.values_mut() {
+        let frame = Frame::new(Reply::Agent {
             id,
             event: event.clone(),
-        }));
+            replay: false,
+        });
+        subscriber.agent_due = match subscriber.outbox.try_send(frame) {
+            Err(TrySendError::Full(_)) => {
+                due = true;
+                Some(false)
+            }
+            // Entregue, ou a conexão caiu (o `pump` a desliga).
+            _ => None,
+        };
+    }
+    if due {
+        ensure_agent_retry(output, id, pty);
+    }
+}
+
+/// Uma thread por PTY, no máximo, tentando de novo os assinantes devidos.
+fn ensure_agent_retry(output: &mut Output, id: Uuid, pty: &Arc<Pty>) {
+    if output.agent.retrying {
+        return;
+    }
+    output.agent.retrying = true;
+    let held = Arc::clone(pty);
+    let spawned = std::thread::Builder::new()
+        .name(format!("daemon-agent-retry-{id}"))
+        .spawn(move || retry_agent(id, &held));
+    if spawned.is_err() {
+        output.agent.retrying = false;
+    }
+}
+
+/// Entrega o último estado a cada assinante com `agent_due`, a cada
+/// [`AGENT_RETRY`], até não sobrar nenhum (ou ninguém mais ligado). Com um
+/// coalescido pendente, espera: o fim da janela o manda a todos.
+fn retry_agent(id: Uuid, pty: &Pty) {
+    loop {
+        std::thread::sleep(AGENT_RETRY);
+        let mut output = pty.output.lock();
+        if output.agent.undelivered {
+            continue;
+        }
+        let event = output.agent.last.clone();
+        let mut pending = false;
+        for subscriber in output.subscribers.values_mut() {
+            let (Some(replay), Some(event)) = (subscriber.agent_due, event.clone()) else {
+                subscriber.agent_due = None;
+                continue;
+            };
+            let frame = Frame::new(Reply::Agent { id, event, replay });
+            if let Err(TrySendError::Full(_)) = subscriber.outbox.try_send(frame) {
+                pending = true;
+            } else {
+                subscriber.agent_due = None;
+            }
+        }
+        if !pending {
+            output.agent.retrying = false;
+            return;
+        }
     }
 }
 
 /// `ppid` e começo (campo 22, em ticks desde o boot) de `/proc/<pid>/stat`.
-/// O nome do processo (entre parênteses) pode ter espaço e `)`: os campos
-/// contam a partir do ÚLTIMO `)`.
+/// O nome do processo (entre parênteses) pode ter espaço, `)` e bytes que
+/// não são UTF-8: lido em bytes, e os campos contam a partir do ÚLTIMO `)`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_stat(stat: &str) -> Option<(u32, u64)> {
-    let rest = &stat[stat.rfind(')')? + 1..];
+fn parse_stat(stat: &[u8]) -> Option<(u32, u64)> {
+    let after = stat.iter().rposition(|b| *b == b')')? + 1;
+    let rest = std::str::from_utf8(&stat[after..]).ok()?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
     let ppid = fields.get(1)?.parse().ok()?;
     let started = fields.get(19)?.parse().ok()?;
@@ -597,7 +686,7 @@ fn parse_stat(stat: &str) -> Option<(u32, u64)> {
 
 #[cfg(target_os = "linux")]
 fn proc_stat(pid: u32) -> Option<(u32, u64)> {
-    parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    parse_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
 }
 
 #[cfg(target_os = "linux")]
@@ -1019,13 +1108,19 @@ mod tests {
         // pid (comm) state ppid ... starttime (campo 22). O nome pode ter
         // espaço e `)`.
         let tail = "S 41 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 2 3";
-        assert_eq!(parse_stat(&format!("43 (sh) {tail}")), Some((41, 987654)));
-        assert_eq!(
-            parse_stat(&format!("43 (a) b (c)) {tail}")),
-            Some((41, 987654))
-        );
-        assert_eq!(parse_stat("43 (sh) S 41"), None);
-        assert_eq!(parse_stat("lixo"), None);
+        let stat = |comm: &[u8]| {
+            let mut line = b"43 (".to_vec();
+            line.extend_from_slice(comm);
+            line.extend_from_slice(b") ");
+            line.extend_from_slice(tail.as_bytes());
+            line
+        };
+        assert_eq!(parse_stat(&stat(b"sh")), Some((41, 987654)));
+        assert_eq!(parse_stat(&stat(b"a) b (c)")), Some((41, 987654)));
+        // Nome que não é UTF-8 (o `comm` é só bytes).
+        assert_eq!(parse_stat(&stat(b"x\xff\xfe)y")), Some((41, 987654)));
+        assert_eq!(parse_stat(b"43 (sh) S 41"), None);
+        assert_eq!(parse_stat(b"lixo"), None);
     }
 
     /// A árvore: 1 → 10 (daemon) → 20 (líder A, começo 100) → 30 (claude)
@@ -1065,11 +1160,7 @@ mod tests {
         assert_eq!(owner_of(40, &leaders, cycle), None);
     }
 
-    /// O teto de taxa: [`AGENT_BURST`] saem na hora, o resto só troca o
-    /// último, que sai uma vez no fim da janela; quem se liga depois recebe
-    /// o último no `attach`.
-    #[test]
-    fn a_burst_is_capped_and_the_last_state_comes_at_the_end_of_the_window() {
+    fn sleeping_pty() -> (Host, Uuid, Arc<Pty>) {
         let host = Host::new();
         let id = Uuid::new_v4();
         host.spawn(SpawnSpec {
@@ -1084,56 +1175,138 @@ mod tests {
             label: None,
         })
         .unwrap();
-        let (outbox, queue) = std::sync::mpsc::sync_channel(64);
-        host.attach(id, 1, 7, &outbox).unwrap();
-        assert!(matches!(
-            queue.recv().unwrap().header,
-            Reply::Attached { .. }
-        ));
         let pty = host.get(id).unwrap();
-        let event = |n: u32| AgentEvent {
+        (host, id, pty)
+    }
+
+    fn agent(n: u32) -> AgentEvent {
+        AgentEvent {
             hook_event_name: "PreToolUse".into(),
             notification_type: None,
             tool_name: Some("Bash".into()),
             subagent: false,
             summary: Some(format!("n{n}")),
-        };
-        let started = std::time::Instant::now();
-        for n in 0..20 {
-            publish_agent(id, &pty, event(n));
         }
-        let summaries = |queue: &std::sync::mpsc::Receiver<Frame<Reply>>, wait| {
-            let mut out = Vec::new();
-            while let Ok(frame) = queue.recv_timeout(wait) {
-                match frame.header {
-                    Reply::Agent { id: got, event } => {
-                        assert_eq!(got, id);
-                        out.push(event.summary.unwrap());
-                    }
-                    Reply::Output { .. } => {}
-                    other => panic!("{other:?}"),
-                }
-            }
-            out
-        };
-        let now = summaries(&queue, std::time::Duration::from_millis(200));
-        let expected: Vec<String> = (0..AGENT_BURST).map(|n| format!("n{n}")).collect();
-        assert_eq!(now, expected, "só o teto sai na hora");
-        let later = summaries(&queue, std::time::Duration::from_millis(1500));
-        assert_eq!(later, vec!["n19".to_string()], "o último, uma vez");
-        assert!(started.elapsed() >= AGENT_WINDOW);
+    }
 
-        // Quem se liga depois recebe o último logo depois do `Attached`.
-        let (late, late_queue) = std::sync::mpsc::sync_channel(8);
-        host.attach(id, 2, 8, &late).unwrap();
+    type Queue = std::sync::mpsc::Receiver<Frame<Reply>>;
+
+    /// Liga uma fila de `cap` quadros e tira o `Attached` dela.
+    fn attached(host: &Host, id: Uuid, conn: u64, cap: usize) -> (Outbox, Queue) {
+        let (outbox, queue) = std::sync::mpsc::sync_channel(cap);
+        host.attach(id, conn, conn, &outbox).unwrap();
         assert!(matches!(
-            late_queue.recv().unwrap().header,
+            queue.recv().unwrap().header,
             Reply::Attached { .. }
         ));
-        match late_queue.recv().unwrap().header {
-            Reply::Agent { event, .. } => assert_eq!(event.summary.as_deref(), Some("n19")),
-            other => panic!("{other:?}"),
+        (outbox, queue)
+    }
+
+    /// Os `Agent` que chegam até a fila ficar quieta por `wait`: resumo e
+    /// `replay`.
+    fn agents_in(queue: &Queue, id: Uuid, wait: std::time::Duration) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        while let Ok(frame) = queue.recv_timeout(wait) {
+            match frame.header {
+                Reply::Agent {
+                    id: got,
+                    event,
+                    replay,
+                } => {
+                    assert_eq!(got, id);
+                    out.push((event.summary.unwrap(), replay));
+                }
+                Reply::Output { .. } => {}
+                other => panic!("{other:?}"),
+            }
         }
+        out
+    }
+
+    fn live(names: &[&str]) -> Vec<(String, bool)> {
+        names.iter().map(|n| (n.to_string(), false)).collect()
+    }
+
+    /// O teto de taxa: [`AGENT_BURST`] saem na hora, o resto só troca o
+    /// último, que sai uma vez no fim da janela; quem se liga depois recebe
+    /// o último no `attach`, como `replay`.
+    #[test]
+    fn a_burst_is_capped_and_the_last_state_comes_at_the_end_of_the_window() {
+        let (host, id, pty) = sleeping_pty();
+        let (_outbox, queue) = attached(&host, id, 7, 64);
+        let started = std::time::Instant::now();
+        for n in 0..20 {
+            publish_agent(id, &pty, agent(n));
+        }
+        let now = agents_in(&queue, id, std::time::Duration::from_millis(200));
+        let expected: Vec<(String, bool)> =
+            (0..AGENT_BURST).map(|n| (format!("n{n}"), false)).collect();
+        assert_eq!(now, expected, "só o teto sai na hora, ao vivo");
+        let later = agents_in(&queue, id, std::time::Duration::from_millis(1500));
+        assert_eq!(later, live(&["n19"]), "o último, uma vez");
+        assert!(started.elapsed() >= AGENT_WINDOW);
+
+        let (_late, late_queue) = attached(&host, id, 8, 8);
+        assert_eq!(
+            agents_in(&late_queue, id, std::time::Duration::from_millis(100)),
+            vec![("n19".to_string(), true)],
+            "o guardado, como replay"
+        );
+        host.kill(id).unwrap();
+    }
+
+    /// Fila cheia na hora do evento: o PTY não espera, e o último estado
+    /// chega quando a fila esvazia.
+    #[test]
+    fn a_full_queue_gets_the_last_state_once_it_drains() {
+        let (host, id, pty) = sleeping_pty();
+        let (outbox, queue) = attached(&host, id, 9, 1);
+        outbox
+            .try_send(Frame::new(Reply::Ok { seq: 0 }))
+            .expect("enche a fila");
+        let at = std::time::Instant::now();
+        publish_agent(id, &pty, agent(1));
+        publish_agent(id, &pty, agent(2));
+        assert!(
+            at.elapsed() < std::time::Duration::from_millis(100),
+            "não esperou"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Esvazia: o que estava lá e, depois, o último estado.
+        assert!(matches!(queue.recv().unwrap().header, Reply::Ok { .. }));
+        assert_eq!(
+            agents_in(&queue, id, std::time::Duration::from_millis(500)),
+            live(&["n2"])
+        );
+        host.kill(id).unwrap();
+    }
+
+    /// Com um coalescido pendente, o `attach` não manda o guardado: o fim da
+    /// janela entrega uma vez só, a todos (ao vivo).
+    #[test]
+    fn an_attach_during_a_pending_flush_gets_it_once_from_the_flush() {
+        let (host, id, pty) = sleeping_pty();
+        for n in 0..=AGENT_BURST {
+            publish_agent(id, &pty, agent(n));
+        }
+        let (_outbox, queue) = attached(&host, id, 3, 8);
+        let got = agents_in(&queue, id, std::time::Duration::from_millis(1500));
+        assert_eq!(got, live(&[&format!("n{AGENT_BURST}")]));
+        host.kill(id).unwrap();
+    }
+
+    /// Sem pendente, o `attach` manda o guardado com `replay`, e o evento
+    /// seguinte chega ao vivo.
+    #[test]
+    fn an_attach_replays_the_stored_state_and_then_goes_live() {
+        let (host, id, pty) = sleeping_pty();
+        publish_agent(id, &pty, agent(1));
+        let (_outbox, queue) = attached(&host, id, 4, 8);
+        publish_agent(id, &pty, agent(2));
+        assert_eq!(
+            agents_in(&queue, id, std::time::Duration::from_millis(200)),
+            vec![("n1".to_string(), true), ("n2".to_string(), false)]
+        );
         host.kill(id).unwrap();
     }
 

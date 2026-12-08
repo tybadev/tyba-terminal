@@ -22,11 +22,12 @@ use super::protocol::{
 const OUTBOX_FRAMES: usize = 1024;
 /// O app abre uma conexão de controle e uma de dados por aba (D2).
 const MAX_CONNECTIONS: usize = 256;
-/// O `hello` tem de chegar logo; depois, a conexão pode ficar quieta. É
-/// também o prazo inteiro do `AgentEvent` (v8), que vem no lugar do `hello`
-/// e fecha com a resposta: uma rajada de hooks ocupa cada vaga das
-/// [`MAX_CONNECTIONS`] por milissegundos, e um hook travado, por no máximo
-/// isto.
+/// O primeiro quadro (`hello` ou `AgentEvent`) tem de chegar INTEIRO neste
+/// prazo, contado uma vez desde a conexão (não por leitura: quem goteja um
+/// byte de cada vez não segura a vaga); depois do `hello`, a conexão pode
+/// ficar quieta. O `AgentEvent` (v8) fecha com a resposta: uma rajada de
+/// hooks ocupa cada vaga das [`MAX_CONNECTIONS`] por milissegundos, e um
+/// hook travado, por no máximo isto.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// De quanto em quanto o laço do `accept` olha se é hora de parar (D6): a
@@ -195,11 +196,23 @@ impl Server {
         if writer.is_err() {
             return;
         }
+        let Ok(timer) = stream.try_clone() else {
+            return;
+        };
         let mut input = std::io::BufReader::new(stream);
-        let _ = input.get_ref().set_read_timeout(Some(HELLO_TIMEOUT));
         // O primeiro quadro é o `Hello` ou o `AgentEvent`: os dois pequenos,
         // e o teto vale antes de ler (o `AgentEvent` grande é recusado).
-        match read_frame_within::<Request>(&mut input, MAX_AGENT_EVENT_BYTES, 0) {
+        let first = read_frame_within::<Request>(
+            &mut Deadline {
+                inner: &mut input,
+                stream: &timer,
+                until: Instant::now() + HELLO_TIMEOUT,
+            },
+            MAX_AGENT_EVENT_BYTES,
+            0,
+        );
+        drop(timer);
+        match first {
             Ok(Some(Frame {
                 header: Request::AgentEvent { v, event },
                 ..
@@ -318,6 +331,26 @@ impl Server {
                 Err(message) => Reply::Error { seq, message },
             }),
         })
+    }
+}
+
+/// Leitura com prazo TOTAL: antes de cada `read`, o tempo de espera do
+/// socket vira o que resta até `until` (o `SO_RCVTIMEO` é do socket, e vale
+/// na cópia `stream` do fd que o `inner` lê).
+struct Deadline<'a, R> {
+    inner: &'a mut R,
+    stream: &'a UnixStream,
+    until: Instant,
+}
+
+impl<R: std::io::Read> std::io::Read for Deadline<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.inner.read(buf)
     }
 }
 

@@ -2276,6 +2276,7 @@ mod tests {
                                     subagent: false,
                                     summary: Some("resumo sintético".into()),
                                 },
+                                replay: true,
                             }),
                             Frame::with_body(Reply::Output { id }, b"depois".to_vec()),
                         ],

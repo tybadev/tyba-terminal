@@ -57,9 +57,11 @@ pub const MAX_AGENT_SUMMARY_BYTES: usize = 256;
 pub const MAX_AGENT_NAME_BYTES: usize = 256;
 
 /// O estado do agente que o hook do `claude` no servidor manda (SSH fase 2).
-/// Lista FECHADA da decisão 8: campo desconhecido (`transcript_path`, `cwd`,
-/// `tool_input`, o payload cru) recusa o quadro inteiro; nada além disto
-/// chega ao daemon nem sai dele. Nenhum campo diz de qual sessão é: quem
+/// Lista FECHADA da decisão 8: campo desconhecido DENTRO do `event`
+/// (`transcript_path`, `cwd`, `tool_input`, o payload cru) faz o quadro não
+/// decodificar, e o daemon fecha sem responder. Campo desconhecido FORA do
+/// `event` (ao lado de `op` e `v`) é aceito e descartado pelo serde. Nos
+/// dois casos, nada além destes campos chega ao daemon nem sai dele. Nenhum campo diz de qual sessão é: quem
 /// decide é o daemon, pela árvore de processos de quem conectou.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -210,8 +212,17 @@ pub enum Request {
     /// O hook do `claude` (v8): só como PRIMEIRO quadro de uma conexão
     /// própria, no lugar do `Hello` (por isso leva `v`), com o corpo vazio e
     /// até [`MAX_AGENT_EVENT_BYTES`]. O daemon responde `Ok`/`Error` com
-    /// `seq` 0 e fecha. A sessão sai da árvore de processos de quem
-    /// conectou, nunca do pedido. Só no Linux.
+    /// `seq` 0 e fecha; quadro malformado (grande demais, campo fora da
+    /// lista, JSON inválido) ou que não chega inteiro no prazo do primeiro
+    /// quadro fecha SEM resposta. A sessão sai da árvore de processos de
+    /// quem conectou, nunca do pedido. Só no Linux.
+    ///
+    /// **Contrato de quem manda:** esperar o `Ok`/`Error` (com prazo curto)
+    /// antes de sair. O daemon lê o `/proc` do processo depois de receber o
+    /// quadro: quem manda e sai some do `/proc` antes disso, e o evento é
+    /// recusado (sem ninguém para ver o erro). Vivo durante a subida pela
+    /// árvore, o processo também segura o próprio pid: ele não pode ser
+    /// reusado por outro no meio da busca.
     AgentEvent {
         v: u32,
         event: AgentEvent,
@@ -342,9 +353,14 @@ pub enum Reply {
     /// Evento (v8), fora de banda na conexão de dados: o último estado do
     /// agente deste PTY. Vai a quem está ligado e, no `attach`, logo depois
     /// do `Attached` (decisão 7). Aviso, nunca ação.
+    /// `replay`: `true` é o estado guardado, entregue no `attach` (já
+    /// aconteceu: atualiza a tela, não notifica); `false` é um evento ao
+    /// vivo.
     Agent {
         id: Uuid,
         event: AgentEvent,
+        #[serde(default)]
+        replay: bool,
     },
 }
 
