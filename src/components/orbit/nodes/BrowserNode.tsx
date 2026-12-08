@@ -446,6 +446,7 @@ function useDesignMode(graphId: string, id: string, blocked: ReturnType<typeof d
     stay,
     discard,
     failed: design.failed(id),
+    other: design.active !== null && design.active !== id,
     start: () => design.start(id),
     stop: () => design.stop(id),
     sentTo: design.sentTo(id),
@@ -611,7 +612,9 @@ function NativeBrowserNode({ id, data, selected }: NodeProps<OrbitFlowNode>) {
           onReload={() => graphId && void browserReload(graphId, id).catch(() => {})}
           outside={isLocalUrl(current) ? current : null}
           outsideHint={t("orbitBrowserOpenOutsideNativeHint")}
-          mark={<MarkButton blocked={blocked} onClick={dm.start} />}
+          // Outro navegador marcando: o Marcar daqui some (um modo por vez;
+          // entrar aqui apagaria as marcas de lá sem perguntar).
+          mark={dm.other ? null : <MarkButton blocked={blocked} onClick={dm.start} />}
         />
       )}
       {/* O marcador: a view nativa fica exatamente aqui, por cima. Embaixo

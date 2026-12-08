@@ -6,6 +6,8 @@ import {
   composeTarget,
   composeWaiting,
   draftFits,
+  carryClip,
+  EMPTY_DRAFT,
   clipNotice,
   type Goes,
   draftOf,
@@ -362,5 +364,39 @@ describe("o aviso do recorte só culpa o runner quando é ele (B7)", () => {
         { name: "c", clip: clip({ readsImage: false }) },
       ]),
     ).toEqual({ kind: "noImage", names: ["b", "c"] });
+  });
+});
+
+describe("trocar o destino leva o recorte (B7, D1)", () => {
+  const m = { kind: "file", label: "a.ts", path: "a.ts", start: 0 } as unknown as Mention;
+  const x = { text: "ajuste @a.ts", caret: 12, mentions: [m], clip: "clip-1" };
+
+  test("Y vazio: texto e recorte vão; X fica vazio", () => {
+    expect(carryClip(x, EMPTY_DRAFT)).toEqual({
+      from: { text: "", caret: 0, mentions: [], clip: null },
+      to: { text: "ajuste @a.ts", caret: 12, mentions: [m], clip: "clip-1" },
+    });
+  });
+
+  test("Y com texto: o texto de X fica em X; só o recorte muda", () => {
+    const y = { text: "o de Y", caret: 3, mentions: [], clip: null };
+    expect(carryClip(x, y)).toEqual({
+      from: { ...x, clip: null },
+      to: { ...y, clip: "clip-1" },
+    });
+  });
+
+  test("X sem recorte: nada muda", () => {
+    expect(carryClip({ ...x, clip: null }, EMPTY_DRAFT)).toBeNull();
+  });
+
+  test("grupo: a mesma regra no rascunho do grupo (Y só de espaços conta como vazio)", () => {
+    const group = { text: "   ", caret: 0, mentions: [], clip: null };
+    expect(carryClip(x, group)?.to).toEqual({ ...x });
+    expect(carryClip(x, group)?.from.clip).toBeNull();
+    // Nunca o mesmo recorte nos dois lados.
+    const both = carryClip(x, { text: "texto do grupo", caret: 0, mentions: [] })!;
+    expect(both.from.clip).toBeNull();
+    expect(both.to.clip).toBe("clip-1");
   });
 });

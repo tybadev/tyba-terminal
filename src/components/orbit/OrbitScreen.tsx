@@ -1826,13 +1826,20 @@ function OrbitInner({
   keepRef.current = keep;
 
   /** Troca de grafo: o que está no debounce vai antes para o banco. */
-  const switchTo = (next: { id: string | null; fresh: boolean }) => {
-    // D2: com marcas no Design Mode, pergunta antes de trocar.
-    if (guardDesignExit(() => switchTo(next))) return;
+  /**
+   * Troca de grafo: o que está no debounce vai antes para o banco. D2: com
+   * marcas no Design Mode, pergunta antes; o "Descartar" roda `retry` (de
+   * fábrica, a troca de novo pela versão de agora). `false`: ficou segurada.
+   */
+  const switchTo = (next: { id: string | null; fresh: boolean }, retry?: () => void): boolean => {
+    if (guardDesignExit(retry ?? (() => void switchToRef.current(next)))) return false;
     void flush()
       .catch(() => {})
       .finally(() => setWant(next));
+    return true;
   };
+  const switchToRef = useRef(switchTo);
+  switchToRef.current = switchTo;
 
   // "Ir para o terminal" de uma sessão de nó (Serviços e portas, no
   // Workspace): a sessão de nó não está em layout nenhum, então o caminho é
@@ -1867,7 +1874,12 @@ function OrbitInner({
   useEffect(() => {
     if (!goTo || !meta) return;
     if (meta.id !== goTo.graphId) {
-      if (want.id !== goTo.graphId) switchTo({ id: goTo.graphId, fresh: false });
+      if (want.id !== goTo.graphId) {
+        // Segurada pela pergunta do Design Mode: o pedido sai daqui; o
+        // "Descartar" o refaz uma vez, o "Continuar" o cancela de vez.
+        const asked = goTo;
+        if (!switchTo({ id: goTo.graphId, fresh: false }, () => setGoTo(asked))) setGoTo(null);
+      }
       return;
     }
     // O histórico do grafo recém-aberto ainda está chegando; o run que nasceu
@@ -2389,10 +2401,19 @@ function OrbitInner({
                   setSelectedGroups(new Set([groupId]));
                 }}
                 incomingClip={incomingClip}
-                onIncomingDone={(nodeId) => {
-                  const browser = incomingClip?.browser;
-                  setIncomingClip(null);
-                  if (nodeId && browser) setClipTo((m) => new Map(m).set(browser, nodeId));
+                onIncomingDone={(done, nodeId) => {
+                  // Só o recorte que acabou sai da espera (um recorte velho
+                  // descartado não leva o novo junto).
+                  setIncomingClip((c) => (c?.clip === done.clip ? null : c));
+                  if (!nodeId) return;
+                  setClipTo((m) => new Map(m).set(done.browser, nodeId));
+                  // Chegou a um destino: a recusa de antes sai do rodapé (R3).
+                  setDesignFailed((m) => {
+                    if (!m.has(done.browser)) return m;
+                    const next = new Map(m);
+                    next.delete(done.browser);
+                    return next;
+                  });
                 }}
               />
             )}

@@ -4,6 +4,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
+import { optionBaseKey } from "./keys";
 import type { Label } from "./orbit";
 import type { Draft } from "./orbitCompose";
 
@@ -275,14 +276,18 @@ type KeyLike = Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | 
   code?: string;
 };
 
-/** O atalho como o `comboOf` de `keys.ts` o escreve ("meta+shift+g"). */
-function comboLike(e: KeyLike): string {
+/**
+ * O atalho como o `comboOf` de `keys.ts` o escreve ("meta+shift+g"), com a
+ * mesma régua do ⌥ no mac (a tecla, não o caractere que o ⌥ produz).
+ */
+function comboLike(e: KeyLike, isMac: boolean): string {
+  const key = isMac && e.altKey ? optionBaseKey(e.key, e.code) : e.key;
   const parts: string[] = [];
   if (e.metaKey) parts.push("meta");
   if (e.ctrlKey) parts.push("ctrl");
   if (e.altKey) parts.push("alt");
   if (e.shiftKey) parts.push("shift");
-  parts.push(e.key.toLowerCase());
+  parts.push(key.toLowerCase());
   return parts.join("+");
 }
 
@@ -323,7 +328,7 @@ export function designKey(
   if (e.key === "Escape") return { kind: "exit" };
   if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "z") return { kind: "undo" };
   if (e.metaKey || e.ctrlKey || e.altKey) {
-    return pass.includes(comboLike(e)) ? null : { kind: "swallow" };
+    return pass.includes(comboLike(e, isMac)) ? null : { kind: "swallow" };
   }
   if (e.key === "Backspace" || e.key === "Delete") return { kind: "remove" };
   const tool = e.shiftKey ? undefined : TOOL_KEYS[e.key.toLowerCase()];

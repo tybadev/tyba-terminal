@@ -59,6 +59,7 @@ import {
   composeTarget,
   composeWaiting,
   draftFits,
+  carryClip,
   clipNotice,
   draftOf,
   eraseChip,
@@ -194,8 +195,8 @@ interface Props {
    * onde veio.
    */
   incomingClip: IncomingClip | null;
-  /** O recorte entrou no rascunho de `nodeId` (`null`: a caixa fechou sem destino). */
-  onIncomingDone: (nodeId: string | null) => void;
+  /** O recorte `clip` entrou no rascunho de `nodeId` (`null`: saiu sem destino). */
+  onIncomingDone: (clip: IncomingClip, nodeId: string | null) => void;
 }
 
 export interface IncomingClip {
@@ -257,16 +258,7 @@ export function OrbitComposer({
     if (g) onSelectGroup(g.id);
     else onSelect(nodeId);
   };
-  // O Para trocou de destino: com recorte no rascunho, ele (e o texto) vão
-  // junto (decisão do dono, D1). `carryRef` é lido quando o rascunho do novo
-  // destino volta do core.
-  const carryRef = useRef<{ text: string; caret: number; mentions: Mention[]; clip: string } | null>(
-    null,
-  );
-  const choose = (nodeId: string) => {
-    carryClip(nodeId);
-    selectTarget(nodeId);
-  };
+  const choose = (nodeId: string) => void carryTo(nodeId, () => selectTarget(nodeId));
   const group = picked ? null : onlyGroup;
   const members = group
     ? group.members.flatMap((id) => {
@@ -379,25 +371,46 @@ export function OrbitComposer({
   }, [flush]);
   useEffect(() => flush, [flush]);
 
-  /**
-   * D1: o recorte (e o texto) saem do rascunho de agora e vão para `to`. O
-   * de agora fica sem o anexo e sem o texto (guardado já, pelo `flush` da
-   * troca); o novo recebe os dois quando o rascunho dele voltar do core.
-   */
-  /** O recorte que ninguém adotou: sai do core e a espera acaba. */
+  /** O recorte que ninguém adotou: sai do core e a espera dele acaba. */
   const dropPending = (p: IncomingClip) => {
     pendingRef.current = null;
     setPending(null);
-    onIncomingDoneRef.current(null);
+    onIncomingDoneRef.current(p, null);
     void dropClip(graphId, p.browser, p.clip).catch(() => {});
   };
 
-  const carryClip = (to: string) => {
+  /**
+   * D1: o Para troca o destino com um recorte no rascunho. Os dois lados vão
+   * ao core antes da troca ([`carryClip`]): X sem o recorte (e sem o texto,
+   * se Y estava vazio), Y com ele. Nada fica para o `flush` da troca, que
+   * gravaria o estado velho de volta em X.
+   */
+  const carryTo = async (to: string, select: () => void) => {
+    const x = owner.current;
     const now = latest.current;
-    if (!now.clip || owner.current === null || owner.current === to) return;
-    carryRef.current = { text: now.text, caret: now.caret, mentions: now.mentions, clip: now.clip };
-    latest.current = { text: "", caret: 0, mentions: [], clip: null };
-    dirty.current = true;
+    if (!now.clip || x === null || x === to) {
+      select();
+      return;
+    }
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+    dirty.current = false;
+    try {
+      const moved = carryClip(draftOf(now.text, now.caret, now.mentions, now.clip), await getDraft(graphId, to));
+      if (!moved) return select();
+      await setDraft(graphId, x, moved.from);
+      onDrafts(await setDraft(graphId, to, moved.to));
+      // A caixa fica com X como ficou: o `flush` da troca não tem o que gravar.
+      setText(moved.from.text);
+      setCaret(moved.from.caret);
+      setMentions(moved.from.mentions);
+      setClip(null);
+      latest.current = { ...moved.from, clip: null };
+    } catch (e) {
+      setError(String(e));
+      return;
+    }
+    select();
   };
 
   const resize = useCallback(() => {
@@ -450,8 +463,6 @@ export function OrbitComposer({
         // Só o destino escolhido adota o recorte: o de `orbit_design_target`
         // ou, sem ele, o que o dono escolheu no Para.
         const arrived = pendingRef.current;
-        const carried = carryRef.current;
-        carryRef.current = null;
         if (arrived && (arrived.to === null || arrived.to === targetId)) {
           pendingRef.current = null;
           setPending(null);
@@ -459,22 +470,7 @@ export function OrbitComposer({
           latest.current = { text: d.text, caret: at, mentions: d.mentions, clip: arrived.clip };
           dirty.current = true;
           flush();
-          onIncomingDoneRef.current(targetId);
-        } else if (carried) {
-          // D1: o texto vem junto só se o rascunho daqui estava vazio (o do
-          // dono não é apagado); o recorte vem sempre, no lugar de outro.
-          const keep = d.text.trim().length > 0;
-          const next = keep
-            ? { text: d.text, caret: at, mentions: d.mentions, clip: carried.clip }
-            : carried;
-          setText(next.text);
-          setMentions(next.mentions);
-          setCaret(next.caret);
-          focusAt(next.caret);
-          setClip(carried.clip);
-          latest.current = next;
-          dirty.current = true;
-          flush();
+          onIncomingDoneRef.current(arrived, targetId);
         } else {
           setClip(d.clip ?? null);
         }
@@ -513,7 +509,7 @@ export function OrbitComposer({
     latest.current = { ...latest.current, clip: incomingClip.clip };
     dirty.current = true;
     flush();
-    onIncomingDoneRef.current(node);
+    onIncomingDoneRef.current(incomingClip, node);
     // Só quando chega um recorte novo.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incomingClip, flush]);
@@ -877,11 +873,12 @@ export function OrbitComposer({
           {graphGroups.map((g) => (
             <DropdownMenuItem
               key={g.id}
-              onSelect={() => {
-                carryClip(g.id);
-                setMemberPick(null);
-                onSelectGroup(g.id);
-              }}
+              onSelect={() =>
+                void carryTo(g.id, () => {
+                  setMemberPick(null);
+                  onSelectGroup(g.id);
+                })
+              }
               className="gap-2 text-[12px]"
             >
               <span className="flex text-tyba-amber">

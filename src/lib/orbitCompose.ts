@@ -35,6 +35,23 @@ export interface Draft {
 
 export const EMPTY_DRAFT: Draft = { text: "", mentions: [], caret: 0 };
 
+/**
+ * B7, D1: o Para troca o destino de X para Y com um recorte no rascunho de
+ * X. X perde o recorte, sempre. Y vazio: o texto de X vai junto e X fica
+ * vazio. Y com texto: o texto de X fica em X (o do dono nunca se perde) e
+ * só o recorte muda. Sem recorte em X, nada (`null`).
+ */
+export function carryClip(from: Draft, to: Draft): { from: Draft; to: Draft } | null {
+  if (!from.clip) return null;
+  if (to.text.trim() === "") {
+    return {
+      from: { text: "", caret: 0, mentions: [], clip: null },
+      to: { text: from.text, caret: from.caret, mentions: from.mentions, clip: from.clip },
+    };
+  }
+  return { from: { ...from, clip: null }, to: { ...to, clip: from.clip } };
+}
+
 export interface ComposeFiles {
   /** `.md` da pasta das notas sem nó no canvas (relativos à pasta do grafo). */
   orphans: string[];

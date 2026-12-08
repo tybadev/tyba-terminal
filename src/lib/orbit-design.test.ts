@@ -185,6 +185,11 @@ describe("teclas do modo", () => {
     expect(designKey(key("g", { metaKey: true, shiftKey: true }), true, false)).toEqual({ kind: "swallow" });
   });
 
+  test("atalho do dono com ⌥ no mac passa pela tecla, não pelo caractere (∂ = ⌥D)", () => {
+    const pass = designPass({ newWindow: "", toggleOrbit: "", richInput: "meta+alt+d" }, true);
+    expect(designKey(key("∂", { metaKey: true, altKey: true, code: "KeyD" }), true, false, pass)).toBeNull();
+  });
+
   test("a lista do que passa: o que vale com o Orbit aberto (menos o próprio modo) e o sistema", () => {
     const b = { newWindow: "meta+shift+n", toggleOrbit: "meta+o", richInput: "meta+shift+g" };
     expect(designPass(b, true)).toEqual(["meta+shift+n", "meta+o", "meta+shift+g", "meta+q", "meta+h", "meta+m"]);
