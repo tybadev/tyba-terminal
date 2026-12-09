@@ -12026,7 +12026,29 @@ mod tests {
             .unwrap();
         let run = wait_finished(&runs, &run.id);
         assert_eq!(run.status, RunStatus::Done, "{run:?}");
-        let versions: Vec<u64> = host.runs.lock().iter().map(|r| r.version).collect();
+        // O `publish` grava e só depois avisa: logo depois do fim, o banco
+        // pode estar uma versão à frente do último aviso (visto no CI: 5 no
+        // banco, 4 avisada). Atrás nunca. Espera o aviso alcançar o banco.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (versions, stored) = loop {
+            let versions: Vec<u64> = host.runs.lock().iter().map(|r| r.version).collect();
+            let stored = runs.store.get_orbit_run(&run.id).unwrap().unwrap();
+            let last = versions.iter().copied().max().unwrap_or(0);
+            assert!(
+                stored.version >= last,
+                "o banco ficou atrás do último aviso: {} < {last}",
+                stored.version
+            );
+            if stored.version == last {
+                break (versions, stored);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "o aviso não alcançou o banco: {versions:?} vs {}",
+                stored.version
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let mut sorted = versions.clone();
         sorted.sort_unstable();
         sorted.dedup();
@@ -12035,7 +12057,6 @@ mod tests {
             versions.len(),
             "versão repetida: {versions:?}"
         );
-        let stored = runs.store.get_orbit_run(&run.id).unwrap().unwrap();
         assert_eq!(stored.version, *sorted.last().unwrap());
         assert_eq!(stored.status, RunStatus::Done);
     }
