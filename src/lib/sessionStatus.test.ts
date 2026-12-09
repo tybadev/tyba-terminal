@@ -206,6 +206,30 @@ describe("selo de atenção da aba", () => {
       ]),
     ).toBeNull();
   });
+  test("aba de host: o selo vem da espera do hook, não do status do shell", () => {
+    const remote = {
+      id: "r",
+      kind: { type: "remote", host_id: "h1" },
+      title: "r",
+      repo_root: null,
+      worktree: null,
+      status: { state: "running" },
+      attention: false,
+      created_at: "",
+      remote_agent: {
+        status: { state: "awaiting_input", hint: null, reason: "reply" },
+        tool_name: null,
+        subagents_working: false,
+        note: null,
+        unseen: false,
+      },
+    } as Session;
+    expect(tabAttention([remote])?.labelKey).toBe("sessionAwaiting");
+    expect(
+      tabAttention([{ ...remote, remote_agent: { ...remote.remote_agent!, status: { state: "running" } } }]),
+    ).toBeNull();
+  });
+
 
   test("todo motivo de awaiting_input acende o selo, com o rótulo dele", () => {
     for (const reason of REASONS) {
@@ -274,6 +298,27 @@ describe("mergeSessionUpdate e a fase do Cano", () => {
     connection: "connecting",
     connection_failure: null,
     ...over,
+  });
+
+  // SSH fase 2, bloco 9: o estado do agente remoto não mexe no `status` da
+  // sessão; sem a comparação, o evento era descartado como "nada mudou".
+  test("o estado do agente remoto é novidade e chega à sessão", () => {
+    const agent = {
+      status: { state: "awaiting_input", hint: null, reason: "native_prompt" },
+      tool_name: "Bash",
+      subagents_working: false,
+      note: null,
+      unseen: false,
+    } as const;
+    const merged = mergeSessionUpdate(ssh(), ssh({ remote_agent: agent }));
+    expect(merged?.remote_agent).toEqual(agent);
+    expect(mergeSessionUpdate(merged!, ssh({ remote_agent: agent }))).toBeNull();
+    const seen = mergeSessionUpdate(
+      merged!,
+      ssh({ remote_agent: { ...agent, unseen: true } }),
+    );
+    expect(seen?.remote_agent?.unseen).toBe(true);
+    expect(mergeSessionUpdate(merged!, ssh({ remote_agent: null }))?.remote_agent).toBeNull();
   });
 
   test("mudança de connection é novidade e chega à sessão", () => {

@@ -236,7 +236,8 @@ pub fn guard_only_hook_command(exe: &Path) -> String {
 /// monitor nem a conversa do pane do pai. Sem `onFailure` (falha = sem
 /// decisão) e sem `statusMessage`.
 /// As ferramentas que o guarda-corpo olha: as de shell e as MCP.
-pub const GUARD_MATCHER: &str = "Bash|PowerShell|mcp__.*";
+/// O mesmo do `tyba-ptyd _jail` do servidor (mora no crate).
+pub use tyba_ptyd::jail::GUARD_MATCHER;
 
 pub fn guard_only_settings(hook_cmd: &str) -> Value {
     json!({

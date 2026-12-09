@@ -48,6 +48,13 @@ const BACKGROUND_FLAGS: &[&str] = &["--bg", "--background"];
 /// livre): o `PreToolUse` do guarda-corpo roda mesmo assim.
 const FORBIDDEN_FLAGS: &[&str] = &["--bare", "--safe-mode", "--settings", "--setting-sources"];
 
+/// As variáveis de ambiente que fazem o mesmo que as flags proibidas:
+/// `CLAUDE_CODE_SIMPLE` é o modo `--bare` e `CLAUDE_CODE_SAFE_MODE` é o
+/// `--safe-mode`; as duas pulam os hooks do `--settings`, e com eles o
+/// guarda-corpo. Saem do env de todo claude que o TYBA sobe com hooks: o do
+/// app (`agent::session`) e o `tyba-ptyd _jail` do servidor (a mesma lista).
+pub const HOOK_DISABLING_ENV: &[&str] = &["CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeRoute {
     /// Sessão de agente: o core hospeda (sem jaula, com os hooks que só

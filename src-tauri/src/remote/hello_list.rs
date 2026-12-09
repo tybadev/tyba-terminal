@@ -1068,6 +1068,19 @@ while True:
             self
         }
 
+        /// SSH fase 2, bloco 8: o binário instalado faz o `_remote` falso de
+        /// sempre e passa todo o resto (`_jail`, `_hook`, `_codex`) ao
+        /// `tyba-ptyd` de verdade em `real`. O sha conferido é o do novo.
+        pub(in crate::remote) fn passing_to(mut self, real: &Path) -> Self {
+            let path = self.candidate();
+            let body = std::fs::read_to_string(&path).unwrap();
+            let (shebang, rest) = body.split_once('\n').unwrap();
+            let real = real.display().to_string().replace('\'', "'\\''");
+            let body = format!("{shebang}\n[ \"$1\" = _remote ] || exec '{real}' \"$@\"\n{rest}");
+            self.binary_sha = Sha256::digest(body.as_bytes()).into();
+            self.with_binary(&body)
+        }
+
         pub(in crate::remote) fn without_binary(self) -> Self {
             std::fs::remove_file(self.candidate()).unwrap();
             self
@@ -1092,16 +1105,19 @@ while True:
             ));
         }
 
-        /// O `ensure` com a conta e o `$HOME` do login dados (R2, 3b-3).
-        pub(in crate::remote) fn ensure_says_account(
+        /// O `ensure` com a conta, o `$HOME` do login e o shell do passwd
+        /// dados (R2, 3b-3; bash ou zsh levam o rc integrado, com o shim do
+        /// agente).
+        pub(in crate::remote) fn ensure_says_login(
             &self,
             socket: &Path,
             app: &str,
             home: &Path,
             login_home: &Path,
+            shell: &str,
         ) {
             self.ensure_out(&format!(
-                "{{\"socket\":\"{}\",\"v\":{PROTOCOL_VERSION},\"app\":\"{app}\",\"pid\":4242,\"user\":\"u\",\"home\":\"{}\",\"shell\":\"/bin/sh\",\"login_home\":\"{}\"}}\n",
+                "{{\"socket\":\"{}\",\"v\":{PROTOCOL_VERSION},\"app\":\"{app}\",\"pid\":4242,\"user\":\"u\",\"home\":\"{}\",\"shell\":\"{shell}\",\"login_home\":\"{}\"}}\n",
                 socket.display(),
                 home.display(),
                 login_home.display()

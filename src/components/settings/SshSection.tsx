@@ -12,6 +12,7 @@ import {
   onRemoteDaemonChanged,
   remoteDaemonCheck,
   remoteDaemonConsent,
+  remoteDaemonEndPrevious,
   remoteDaemonInstall,
   remoteDaemonRemove,
   remoteDaemonStates,
@@ -30,7 +31,15 @@ import { toastError } from "../../lib/toast";
 import { errorCode, translateError } from "../../lib/errors";
 import { confirmedSessionIds } from "../../lib/remoteDaemon";
 import { IS_WINDOWS } from "../../lib/platform";
-import { DaemonCaret, DaemonDetail, DaemonReason, DaemonStatusRight, RemoveDaemonDialog } from "./RemoteDaemon";
+import {
+  DaemonCaret,
+  DaemonDetail,
+  DaemonReason,
+  DaemonStatusRight,
+  EndPreviousDialog,
+  PreviousDaemonNote,
+  RemoveDaemonDialog,
+} from "./RemoteDaemon";
 import { SETTING_FIELD, SettingButton, SettingGroup, SettingLine, SettingNote, SettingSegment } from "./rows";
 
 const NO_IDS: ReadonlySet<string> = new Set();
@@ -70,6 +79,7 @@ export function SshSection({
   const [openDetail, setOpenDetail] = useState<Set<string>>(new Set());
   const [busyHosts, setBusyHosts] = useState<Set<string>>(new Set());
   const [removing, setRemoving] = useState<Host | null>(null);
+  const [endingPrevious, setEndingPrevious] = useState<Host | null>(null);
 
   useEffect(() => {
     if (IS_WINDOWS) return;
@@ -153,8 +163,8 @@ export function SshSection({
         const open = openDetail.has(host.id);
         const busy = busyHosts.has(host.id);
         return (
+          <div key={host.id} className="contents">
           <SettingLine
-            key={host.id}
             label={host.alias}
             hint={
               <span className="font-mono">
@@ -215,8 +225,30 @@ export function SshSection({
               />
             )}
           </SettingLine>
+          {daemons && (
+            <PreviousDaemonNote
+              alias={host.alias}
+              daemon={daemon}
+              busy={busy}
+              onEnd={() => setEndingPrevious(host)}
+            />
+          )}
+          </div>
         );
       })}
+      {endingPrevious && (
+        <EndPreviousDialog
+          alias={endingPrevious.alias}
+          daemon={daemons?.[endingPrevious.id]}
+          busy={busyHosts.has(endingPrevious.id)}
+          onCancel={() => setEndingPrevious(null)}
+          onConfirm={() => {
+            const host = endingPrevious;
+            setEndingPrevious(null);
+            runDaemon(host.id, () => remoteDaemonEndPrevious(host.id));
+          }}
+        />
+      )}
       {removing && (
         <RemoveDaemonDialog
           alias={removing.alias}

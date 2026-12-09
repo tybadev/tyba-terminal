@@ -7,7 +7,7 @@ import { EditorView } from "@codemirror/view";
 import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
-import type { Session } from "../lib/ipc";
+import type { NotificationEntry, RemoteAgent, RemoteDaemon, Session } from "../lib/ipc";
 import { seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
 import { DESIGN_MARKS, DESIGN_PAGE } from "./fixtures-design";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
@@ -138,6 +138,87 @@ const daemonTab = (patch: Partial<Session> = {}): Parameters<typeof setup>[0] =>
   },
 });
 
+// SshAgenteRemoto: build-01 na cor cyan do quadro, e o claude de lá com o
+// estado que o hook do servidor mandou.
+const AGENT_SETUP: Parameters<typeof setup>[0] = {
+  ...REMOTE_SETUP,
+  hosts: {
+    hosts: REMOTE_HOSTS.map((h) => (h.id === "host-build" ? { ...h, color: "cyan" } : h)),
+    groups: [],
+  },
+};
+const remoteAgent = (patch: Partial<RemoteAgent> = {}): RemoteAgent => ({
+  status: { state: "running" },
+  tool_name: null,
+  subagents_working: false,
+  note: null,
+  unseen: false,
+  ...patch,
+});
+const ASKING: Partial<RemoteAgent> = {
+  status: { state: "awaiting_input", hint: null, reason: "native_prompt" },
+  tool_name: "Bash",
+};
+const agentTab = (patch: Partial<Session> = {}): Parameters<typeof setup>[0] => ({
+  ...daemonTab({ observed: { agent: "claude", state: "running" }, ...patch }),
+  hosts: AGENT_SETUP.hosts,
+});
+const remoteNote = (
+  over: Partial<NotificationEntry> & Pick<NotificationEntry, "id" | "category"> & {
+    remote: NonNullable<NotificationEntry["remote"]>;
+  },
+): NotificationEntry => ({
+  kind: "remote_agent",
+  at_ms: Date.now() - 60_000,
+  session_id: ID.prod,
+  session_title: "api",
+  agent: "claude",
+  approval_id: null,
+  pending: false,
+  decision: null,
+  risk: null,
+  command: null,
+  detail: null,
+  usage: null,
+  turn: null,
+  read: false,
+  ...over,
+});
+const REMOTE_NOTES: NotificationEntry[] = [
+  remoteNote({
+    id: 1040,
+    category: "request",
+    pending: true,
+    remote: { host_id: "host-build", event: "permission", tool_name: "Bash" },
+  }),
+  remoteNote({
+    id: 1030,
+    category: "request",
+    pending: true,
+    at_ms: Date.now() - 4 * 60_000,
+    session_id: "c51d0e88-0000-4000-8000-000000000004",
+    session_title: "deploy-log",
+    detail: "Uso a branch feat/retry ou abro uma nova para o backoff?",
+    remote: { host_id: "host-build", event: "question", tool_name: null },
+  }),
+  remoteNote({
+    id: 1020,
+    category: "request",
+    pending: true,
+    at_ms: Date.now() - 12 * 60_000,
+    session_id: "a20f7b3e-0000-4000-8000-000000000005",
+    session_title: "migração",
+    remote: { host_id: "host-build", event: "needs_input", tool_name: null },
+  }),
+  remoteNote({
+    id: 1010,
+    category: "done",
+    at_ms: Date.now() - 30 * 60_000,
+    detail: "Retry com espera crescente pronto; 2 testes novos, verdes.",
+    remote: { host_id: "host-build", event: "turn_ended", tool_name: null },
+  }),
+];
+
 /** Configurações › Integrações, rolada até Hosts SSH. */
 async function remoteSettings() {
   await settingsPage("Integrações");
@@ -199,6 +280,46 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
   "pane-daemon-ended": daemonTab({ status: { state: "exited", code: 0 } }),
   "pane-daemon-elsewhere": { ...daemonTab(), remoteElsewhere: [ID.prod] },
   "pane-daemon-guard": daemonTab({ observed: { agent: "claude", state: null } }),
+  // Quadro SshAgenteRemoto: S1 (faixas), S3 (estado) e S2 (Inbox).
+  "agent-remote-hooked": agentTab({ remote_agent: remoteAgent() }),
+  "agent-remote-codex": agentTab({ observed: { agent: "codex", state: null } }),
+  "agent-remote-asks": agentTab({ remote_agent: remoteAgent(ASKING) }),
+  "agent-remote-done": agentTab({
+    remote_agent: remoteAgent({ status: { state: "idle", summary: null }, unseen: true }),
+  }),
+  "agent-remote-reconnecting": agentTab({
+    connection: "reconnecting",
+    remote_agent: remoteAgent(ASKING),
+  }),
+  "agent-remote-inbox": {
+    ...agentTab({ remote_agent: remoteAgent(ASKING) }),
+    notifications: REMOTE_NOTES,
+  },
+  // S4 com o daemon anterior (v7) vivo ao lado, com 1 sessão.
+  "agent-remote-settings": {
+    ...AGENT_SETUP,
+    remoteDaemons: {
+      ...REMOTE_DAEMONS,
+      "host-build": {
+        ...REMOTE_DAEMONS["host-build"],
+        checked: {
+          ...REMOTE_DAEMONS["host-build"].checked!,
+          daemon: {
+            ...(REMOTE_DAEMONS["host-build"].checked!.daemon as Extract<
+              RemoteDaemon,
+              { state: "installed" }
+            >),
+            previous: {
+              socket: "/tmp/tyba-channel-1000/daemon-v7-2.0.0.sock",
+              alive: 1,
+              held: 0,
+              ids: ["00000000-0000-0000-0000-000000000001"],
+            },
+          },
+        },
+      },
+    },
+  },
   files: {
     workspace: "ws-tyba-terminal",
     files: {
@@ -382,6 +503,13 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   settings: () => menu("settings"),
   "settings-remote": remoteSettings,
   "settings-remote-detail": remoteDetail,
+  "agent-remote-settings": remoteDetail,
+  "agent-remote-inbox": async () => {
+    const button = await waitFor(() =>
+      document.querySelector<HTMLElement>('button[aria-label^="Notificações"], button[aria-label="Inbox"]'),
+    );
+    button.click();
+  },
   "settings-remote-remove": async () => {
     await remoteDetail();
     const remove = await waitFor(() => byText("button", /^Remover do servidor$/));

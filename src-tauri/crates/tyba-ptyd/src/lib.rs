@@ -21,6 +21,7 @@ pub mod claude_cli;
 pub mod conversation_id;
 pub mod guard_rail;
 pub mod hook;
+pub mod jail;
 pub mod paths;
 pub mod private_dir;
 pub mod process_group;
@@ -36,6 +37,8 @@ pub mod peercred;
 pub mod protocol;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod remote;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod remote_previous;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod run;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

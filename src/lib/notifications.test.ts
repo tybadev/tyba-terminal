@@ -14,6 +14,7 @@ import {
   groupBySession,
   historyEntries,
   isDoneGroup,
+  isRequestKind,
   resetParts,
   unreadCount,
 } from "./notifications";
@@ -262,6 +263,20 @@ describe("histórico de notificações", () => {
     expect(filterEntries(list, "errors").map((e) => e.id)).toEqual([2]);
     expect(filterEntries(list, "done").map((e) => e.id)).toEqual([1, 4, 5]);
     expect(filterEntries(list, "all")).toHaveLength(5);
+  });
+
+  test("espera do agente remoto é pedido; fim de turno remoto não", () => {
+    const remote = { host_id: "h1", event: "permission" as const, tool_name: "Bash" };
+    const list = [
+      entry({ id: 1, kind: "remote_agent", category: "request", remote }),
+      entry({ id: 2, kind: "remote_agent", category: "done", remote: { ...remote, event: "turn_ended" } }),
+      entry({ id: 3, kind: "remote_agent", category: "error", remote: { ...remote, event: "turn_failed" } }),
+    ];
+    expect(filterEntries(list, "requests").map((e) => e.id)).toEqual([1]);
+    expect(isRequestKind(list[0])).toBe(true);
+    expect(isRequestKind(list[1])).toBe(false);
+    // Nunca pendente: não entra em nada que espere decisão.
+    expect(historyEntries(list)).toHaveLength(3);
   });
 
   test("dayBucket", () => {

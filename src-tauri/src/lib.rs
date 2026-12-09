@@ -3282,6 +3282,30 @@ async fn remote_daemon_install(
     .await
 }
 
+/// "Encerrar daemon anterior" (SSH fase 2, decisão 7), depois da
+/// confirmação: as sessões do daemon v7 do host, pelo protocolo dele.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_end_previous(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || {
+        crate::remote::flow::end_previous(&app, &store, &host_id, &alias)
+    })
+    .await
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_end_previous(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(remote_daemon_unsupported())
+}
+
 /// "Remover do servidor": encerra as sessões do daemon, apaga a pasta e
 /// zera o consentimento.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3537,9 +3561,19 @@ fn guard_quiet_key(host_id: &str) -> String {
     format!("pref.remote_guard_quiet.{host_id}")
 }
 
+/// A faixa verde do guarda-corpo já vista naquele host (SSH fase 2, S1):
+/// aparece uma vez por host e não volta. Conjunto próprio, à parte do "Não
+/// avisar" âmbar; destino mudado ou host apagado a esquecem também.
+fn guard_hooked_seen_key(host_id: &str) -> String {
+    format!("pref.remote_guard_hooked_seen.{host_id}")
+}
+
 fn forget_guard_quiet(store: &Store, host_id: &str) -> Result<(), crate::error::AppError> {
     store
         .set_setting(&guard_quiet_key(host_id), "")
+        .map_err(store_err)?;
+    store
+        .set_setting(&guard_hooked_seen_key(host_id), "")
         .map_err(store_err)
 }
 
@@ -14844,6 +14878,7 @@ pub fn run() {
             remote_daemon_check,
             remote_daemon_install,
             remote_daemon_remove,
+            remote_daemon_end_previous,
             remote_daemon_consent,
             remote_daemon_quiet,
             ssh_typed_prefs,
@@ -15907,22 +15942,34 @@ mod tests {
         let host = save_new_host(&store, Some(home.path()), host_form("g"), None, &|| {}).unwrap();
         let forget = |_: &str| Ok(());
         let key = guard_quiet_key(&host.id);
+        let seen_key = guard_hooked_seen_key(&host.id);
         let quiet = || store.get_setting(&key).unwrap().is_some_and(|v| v == "1");
+        let seen = || {
+            store
+                .get_setting(&seen_key)
+                .unwrap()
+                .is_some_and(|v| v == "1")
+        };
         store.set_setting(&key, "1").unwrap();
+        store.set_setting(&seen_key, "1").unwrap();
 
         let mut notes = host.clone();
         notes.notes = Some("só nota".into());
         edit_host(&store, Some(home.path()), notes, None, &|| {}, &forget).unwrap();
         assert!(quiet(), "nota não muda o servidor");
+        assert!(seen());
 
         let mut moved = host.clone();
         moved.hostname = "outro.exemplo".into();
         edit_host(&store, Some(home.path()), moved, None, &|| {}, &forget).unwrap();
         assert!(!quiet(), "servidor novo, aviso de volta");
+        assert!(!seen(), "servidor novo, faixa verde de volta");
 
         store.set_setting(&key, "1").unwrap();
+        store.set_setting(&seen_key, "1").unwrap();
         remove_host_and_daemon(&store, &host.id, &forget).unwrap();
         assert!(!quiet(), "host apagado não deixa a chave");
+        assert!(!seen());
     }
 
     /// Re-gate do #518 (2): destino mudado esquece antes E depois de gravar
@@ -16574,6 +16621,7 @@ mod tests {
             connection_failure: None,
             agent_conversation_id: None,
             observed: None,
+            remote_agent: None,
             agent_model: None,
             status_note: None,
             subagents_working: false,

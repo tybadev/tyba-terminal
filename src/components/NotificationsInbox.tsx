@@ -6,6 +6,8 @@ import {
   Check,
   Clock,
   GithubLogo,
+  HardDrives,
+  Question,
   WarningCircle,
   X,
   type Icon,
@@ -124,6 +126,8 @@ export function NotificationsInbox({
   open,
   onOpenChange,
   onGoToSession,
+  onGoToRemote,
+  hosts,
   onBadgeChange,
   onResumedNode,
 }: {
@@ -132,6 +136,10 @@ export function NotificationsInbox({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onGoToSession: (sessionId: SessionId) => void;
+  /** "Ir" do card da aba de host: a aba se houver; senão anexa a sessão. */
+  onGoToRemote: (hostId: string, sessionId: SessionId) => void;
+  /** Nome e cor de cada Host, para a origem do card remoto. */
+  hosts: Record<string, { alias: string; color: string | null }>;
   /** Contagem do item Inbox da lateral (quadro PropostaClaro): a coluna não
    *  tem botão próprio, quem abre é a lateral. */
   onBadgeChange: (count: number) => void;
@@ -199,8 +207,17 @@ export function NotificationsInbox({
     () => history.filter((e) => e.kind === "native_approval" && e.pending),
     [history],
   );
+  // A espera do agente de uma aba de host, enquanto ele espera (o core a
+  // fecha quando ele segue): também "precisa de você", só com "Ir".
+  const remoteWaiting = useMemo(
+    () => history.filter((e) => e.kind === "remote_agent" && e.pending),
+    [history],
+  );
   const past = useMemo(
-    () => history.filter((e) => !(e.kind === "native_approval" && e.pending)),
+    () =>
+      history.filter(
+        (e) => !((e.kind === "native_approval" || e.kind === "remote_agent") && e.pending),
+      ),
     [history],
   );
   const shown = useMemo(() => filterEntries(past, filter), [past, filter]);
@@ -214,7 +231,8 @@ export function NotificationsInbox({
   useEffect(() => onBadgeChange(badge), [badge, onBadgeChange]);
   // Só o histórico: os pedidos pendentes do TYBA têm a seção "Precisa de você".
   const unread = unreadCount(history);
-  const liveCount = approvals.length + nativeWaiting.length + interruptedCards;
+  const liveCount =
+    approvals.length + nativeWaiting.length + remoteWaiting.length + interruptedCards;
   const now = useNow(open && liveCount > 0);
 
   const goToSession = (sessionId: SessionId) => {
@@ -369,6 +387,19 @@ export function NotificationsInbox({
         return t("notifFinished", { who, session: e.session_title });
       case "agent_failed":
         return t("notifFailed", { who });
+      case "remote_agent":
+        switch (e.remote?.event) {
+          case "permission":
+            return t("notifRemotePermission", { who });
+          case "question":
+            return t("notifRemoteQuestion", { who });
+          case "turn_ended":
+            return t("notifFinished", { who, session: e.session_title });
+          case "turn_failed":
+            return t("notifFailed", { who });
+          default:
+            return t("notifRemoteNeedsYou", { who });
+        }
       case "usage_limit":
         return e.usage && e.usage.pct >= 100
           ? t("notifLimitHit", { who, window: t(`notifWindow_${e.usage.window}`) })
@@ -395,6 +426,74 @@ export function NotificationsInbox({
     </div>
   );
 
+  /** Quadro SshAgenteRemoto, S2: o glifo do host na cor dele e o nome,
+   *  antes da sessão, na linha mono do card remoto. */
+  const remoteOrigin = (e: NotificationEntry) => {
+    if (!e.remote) return null;
+    const host = hosts[e.remote.host_id];
+    return (
+      <>
+        <span
+          className="flex shrink-0 items-center gap-1"
+          style={host?.color ? { color: `var(--tyba-${host.color})` } : undefined}
+        >
+          <HardDrives size={11} />
+          {host?.alias ?? e.remote.host_id}
+        </span>
+        <span>·</span>
+      </>
+    );
+  };
+
+  /** "Ir": a única ação do card remoto (decisão 9). */
+  const goRemoteBtn = (e: NotificationEntry) => (
+    <button
+      type="button"
+      className={BTN_GLASS}
+      onClick={(ev) => {
+        ev.stopPropagation();
+        markRead(e);
+        if (e.remote) onGoToRemote(e.remote.host_id, e.session_id);
+        onOpenChange(false);
+      }}
+    >
+      {t("notifGo")}
+      <ArrowRight size={13} />
+    </button>
+  );
+
+  /** O agente da aba de host esperando: responde-se no prompt de lá. */
+  const remoteCard = (e: NotificationEntry) => {
+    const event = e.remote?.event;
+    const permission = event === "permission";
+    // Pergunta (o core decidiu pelo resumo): o resumo entre aspas.
+    const desc = permission
+      ? [e.remote?.tool_name, t("notifAnswerInPrompt")].filter(Boolean).join(" · ")
+      : event === "question" && e.detail
+        ? `“${e.detail}”`
+        : t("notifRemoteWaitingReply");
+    return (
+      <div key={e.id} className={`motion-safe:animate-tyba-pop-in ${ITEM} ${ITEM_NEED}`}>
+        <Glyph
+          icon={permission ? WarningCircle : event === "question" ? Question : Clock}
+          tone="amber"
+          label={t("notifGlyphRequest")}
+        />
+        <div className="min-w-0 flex-1 pr-2.5">
+          <div className={`${TITLE} font-semibold text-tyba-text`}>{entryTitle(e)}</div>
+          <div className={`${DESC} line-clamp-2 break-words`}>{desc}</div>
+          <div className={`${META} whitespace-nowrap`}>
+            {remoteOrigin(e)}
+            <span className="min-w-0 truncate">{e.session_title}</span>
+            <span>·</span>
+            <span className="shrink-0">{ago(e.at_ms)}</span>
+          </div>
+          <div className={ACTS}>{goRemoteBtn(e)}</div>
+        </div>
+      </div>
+    );
+  };
+
   /** O quadradinho por tipo: pedido, falha, limite, turno terminado. Lida,
    *  a linha de turno fica neutra (quadro: "Ontem"). */
   const entryGlyph = (e: NotificationEntry) => {
@@ -420,7 +519,9 @@ export function NotificationsInbox({
     const said = e.detail ?? e.command;
     const desc = limit
       ? [productName(e.agent) ?? e.session_title, resets].filter(Boolean).join(" · ")
-      : e.kind === "agent_finished" && said
+      : (e.kind === "agent_finished" ||
+            (e.kind === "remote_agent" && e.remote?.event === "turn_ended")) &&
+          said
         ? `“${said}”`
         : said;
     return (
@@ -446,6 +547,7 @@ export function NotificationsInbox({
             </div>
           )}
           <div className={`${META} whitespace-nowrap tabular-nums`}>
+            {remoteOrigin(e)}
             {!limit && <span className="min-w-0 truncate">{e.session_title}</span>}
             {!limit && <span>·</span>}
             {e.turn && e.turn.files !== null && (
@@ -464,6 +566,11 @@ export function NotificationsInbox({
             )}
             <span className="shrink-0">{clock(e.at_ms)}</span>
           </div>
+          {/* Remoto (SshAgenteRemoto, S2): só "Ir", sem diff — o diff é git
+              local. */}
+          {e.kind === "remote_agent" && !e.read && (
+            <div className={ACTS}>{goRemoteBtn(e)}</div>
+          )}
           {/* Quadro: falha e limite são só aviso, sem botões. */}
           {e.kind === "agent_finished" && !e.read && (
             <div className={ACTS}>
@@ -561,6 +668,7 @@ export function NotificationsInbox({
                 )}
                 {approvals.map(approvalCard)}
                 {nativeWaiting.map(nativeCard)}
+                {remoteWaiting.map(remoteCard)}
               </section>
             )}
 

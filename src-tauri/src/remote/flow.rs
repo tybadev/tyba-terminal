@@ -173,6 +173,13 @@ pub(crate) trait Host {
     fn hello_list(&self) -> Result<HelloList, HelloListError>;
     fn kill_all(&self, confirmed: &[Uuid]) -> Result<Reached<Killed>, HelloListError>;
     fn remove_dir(&self) -> Result<(), AppError>;
+    /// O daemon anterior (v7) vivo no host, se há (decisão 7). Só leitura;
+    /// falha é "nenhum".
+    fn previous(&self) -> Option<super::previous::PreviousDaemon>;
+    /// Encerra as sessões `ids` do daemon anterior em `socket` pelo protocolo
+    /// dele. Com as vivas diferentes das `ids`, nada morre e volta
+    /// `remote.sessions_changed`.
+    fn end_previous(&self, socket: &str, ids: &[Uuid]) -> Result<u32, AppError>;
 }
 
 pub(crate) struct RealHost<'a> {
@@ -237,6 +244,25 @@ impl Host for RealHost<'_> {
         .map(|_| ())
         .map_err(|e| AppError::new("remote.remove_failed").with("detail", redacted(&e.to_string())))
     }
+
+    fn previous(&self) -> Option<super::previous::PreviousDaemon> {
+        let path = locate::candidate_path(tyba_ptyd::VERSION)?;
+        super::previous::find(self.alias, &path, locate::DEADLINE)
+    }
+
+    fn end_previous(&self, socket: &str, ids: &[Uuid]) -> Result<u32, AppError> {
+        // O binário que vai rodar é o que o `locate` acabou de conferir
+        // (sha256), como no `kill_all`.
+        let failed = |detail: String| {
+            AppError::new("remote.end_previous_failed").with("detail", redacted(&detail))
+        };
+        let path = match locate::locate(self.alias, &bundle::expected) {
+            Ok(Located::Ready { path, .. }) => path,
+            Ok(_) => return Err(failed("o binário desta versão no host não confere".into())),
+            Err(e) => return Err(failed(e.to_string())),
+        };
+        super::previous::end(self.alias, &path, socket, ids, locate::DEADLINE)
+    }
 }
 
 /// Erro de caminho, não do daemon: host de senha sem sessão, `ssh` que caiu
@@ -296,7 +322,56 @@ fn conference(
             }
         }
     }
-    record(store, notify, host_id, Daemon::from_hello(&result))
+    let mut daemon = Daemon::from_hello(&result);
+    // Instalado e conferido: o daemon anterior que segue vivo ao lado.
+    if let Daemon::Installed { previous, .. } = &mut daemon {
+        *previous = host.previous();
+    }
+    record(store, notify, host_id, daemon)
+}
+
+/// "Encerrar daemon anterior" (decisão 7), depois da confirmação: encerra
+/// as sessões do daemon v7 que a última conferência achou, pelo protocolo
+/// dele (o binário de lá só aceita um socket que ele mesmo acharia, e só
+/// mata se as vivas forem as que a conferência viu), e confere de novo,
+/// mesmo quando o encerramento falha. O daemon antigo sai sozinho quando fica sem sessão.
+pub fn end_previous(
+    app: &AppHandle,
+    store: &Store,
+    host_id: &str,
+    alias: &str,
+) -> Result<HostDaemon, AppError> {
+    end_previous_with(
+        store,
+        &webview(app),
+        host_id,
+        &RealHost::new(app, host_id, alias),
+    )
+}
+
+pub(crate) fn end_previous_with(
+    store: &Store,
+    notify: Notify<'_>,
+    host_id: &str,
+    host: &dyn Host,
+) -> Result<HostDaemon, AppError> {
+    let _busy = Busy::take(host_id)?;
+    let (socket, ids) = match state::load(store)
+        .get(host_id)
+        .and_then(|h| h.checked.as_ref())
+        .map(|c| &c.daemon)
+    {
+        Some(Daemon::Installed {
+            previous: Some(p), ..
+        }) => (p.socket.clone(), p.ids.clone()),
+        _ => return Err(AppError::new("remote.no_previous")),
+    };
+    // Falhou ou as sessões mudaram: a conferência roda assim mesmo, para o
+    // aviso não ficar velho, e o erro que volta é o do encerramento.
+    let ended = host.end_previous(&socket, &ids);
+    let conferred = conference(store, notify, host_id, host);
+    ended?;
+    conferred
 }
 
 /// A pasta de hooks que não está pronta, como a tela já sabe mostrar: elo da
@@ -816,13 +891,18 @@ pub fn connect_link(
     host_id: &str,
     alias: &str,
 ) -> Result<Arc<super::link::Link>, super::link::LinkError> {
-    connect_with(
+    let link = connect_with(
         store,
         &webview(app),
         host_id,
         &RealHost::new(app, host_id, alias),
         &|| links.connect(host_id, alias),
-    )
+    )?;
+    // O estado do agente dos PTYs deste host (SSH fase 2, bloco 7): antes de
+    // qualquer `attach` pelo link.
+    link.client()
+        .set_agent_sink(super::agent_events::sink(app.clone(), host_id.to_string()));
+    Ok(link)
 }
 
 /// Só a pasta do agente faltando (binário e `pre-push` prontos, que o link
@@ -1112,6 +1192,8 @@ mod tests {
         hooks_installed: Option<fn() -> Result<HooksInstalled, InstallFail>>,
         listed: Option<fn() -> Result<HelloList, HelloListError>>,
         killed: Option<KillFn>,
+        previous: Option<fn() -> Option<crate::remote::previous::PreviousDaemon>>,
+        ended: Option<fn() -> Result<u32, AppError>>,
         calls: RefCell<Vec<String>>,
         confirmed: RefCell<Vec<Uuid>>,
     }
@@ -1145,6 +1227,20 @@ mod tests {
         fn remove_dir(&self) -> Result<(), AppError> {
             self.calls.borrow_mut().push("rm".into());
             Ok(())
+        }
+        fn previous(&self) -> Option<crate::remote::previous::PreviousDaemon> {
+            self.previous.and_then(|f| f())
+        }
+        fn end_previous(&self, socket: &str, ids: &[Uuid]) -> Result<u32, AppError> {
+            let ids = ids
+                .iter()
+                .map(Uuid::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            self.calls
+                .borrow_mut()
+                .push(format!("end_previous {socket} {ids}"));
+            self.ended.map_or(Ok(1), |f| f())
         }
     }
 
@@ -1491,6 +1587,107 @@ mod tests {
         remove_with(&store, &seen.notify(), "h-rm", &host, &[ID_A, ID_B]).unwrap();
         assert_eq!(host.calls(), vec!["kill_all", "rm"]);
         assert_eq!(daemon_of(&store, "h-rm"), Some(Daemon::Missing));
+    }
+
+    /// Decisão 7: a conferência guarda o daemon anterior vivo; o "Encerrar
+    /// daemon anterior" manda encerrar o socket que ela guardou e confere
+    /// de novo. Sem daemon anterior guardado, nada vai ao host.
+    #[test]
+    fn encerrar_daemon_anterior_usa_o_socket_da_conferencia() {
+        use crate::remote::previous::PreviousDaemon;
+        let store = Store::open_in_memory().unwrap();
+        let seen = Seen::default();
+        let none = FakeHost {
+            listed: Some(listed),
+            hooks_located: Some(|| Ok(HooksLocated::Ready { path: "h".into() })),
+            ..Default::default()
+        };
+        check_with(&store, &seen.notify(), "h-v7", &none).unwrap();
+        let err = end_previous_with(&store, &seen.notify(), "h-v7", &none).unwrap_err();
+        assert_eq!(err.code, "remote.no_previous");
+        assert!(none.calls().iter().all(|c| !c.starts_with("end_previous")));
+
+        let v7 = FakeHost {
+            listed: Some(listed),
+            hooks_located: Some(|| Ok(HooksLocated::Ready { path: "h".into() })),
+            previous: Some(|| {
+                Some(PreviousDaemon {
+                    socket: "/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock".into(),
+                    alive: 1,
+                    held: 0,
+                    ids: vec![Uuid::from_u128(1)],
+                })
+            }),
+            ..Default::default()
+        };
+        check_with(&store, &seen.notify(), "h-v7", &v7).unwrap();
+        match daemon_of(&store, "h-v7") {
+            Some(Daemon::Installed {
+                previous: Some(p), ..
+            }) => assert_eq!(p.alive, 1),
+            other => panic!("{other:?}"),
+        }
+        end_previous_with(&store, &seen.notify(), "h-v7", &v7).unwrap();
+        assert_eq!(
+            v7.calls(),
+            vec![
+                "hello_list",
+                "locate_hooks",
+                "end_previous /tmp/tyba-channel-1000/daemon-v7-2.0.1.sock 00000000-0000-0000-0000-000000000001",
+                "hello_list",
+                "locate_hooks"
+            ]
+        );
+    }
+
+    /// O encerramento que falha (ou volta `changed`) ainda confere de novo,
+    /// para o aviso não ficar velho, e devolve o erro do encerramento.
+    #[test]
+    fn encerrar_que_falha_ainda_reconfere() {
+        use crate::remote::previous::PreviousDaemon;
+        let store = Store::open_in_memory().unwrap();
+        let seen = Seen::default();
+        let previous = || {
+            Some(PreviousDaemon {
+                socket: "/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock".into(),
+                alive: 1,
+                held: 0,
+                ids: vec![Uuid::from_u128(1)],
+            })
+        };
+        for (ended, code) in [
+            (
+                (|| Err(AppError::new("remote.sessions_changed"))) as fn() -> _,
+                "remote.sessions_changed",
+            ),
+            (
+                || Err(AppError::new("remote.end_previous_failed")),
+                "remote.end_previous_failed",
+            ),
+        ] {
+            let host = FakeHost {
+                listed: Some(listed),
+                hooks_located: Some(|| Ok(HooksLocated::Ready { path: "h".into() })),
+                previous: Some(previous),
+                ended: Some(ended),
+                ..Default::default()
+            };
+            check_with(&store, &seen.notify(), "h-v7f", &host).unwrap();
+            let before = seen.count();
+            let err = end_previous_with(&store, &seen.notify(), "h-v7f", &host).unwrap_err();
+            assert_eq!(err.code, code);
+            assert_eq!(
+                host.calls(),
+                vec![
+                    "hello_list",
+                    "locate_hooks",
+                    "end_previous /tmp/tyba-channel-1000/daemon-v7-2.0.1.sock 00000000-0000-0000-0000-000000000001",
+                    "hello_list",
+                    "locate_hooks"
+                ]
+            );
+            assert_eq!(seen.count(), before + 1, "a conferência foi gravada");
+        }
     }
 
     #[test]

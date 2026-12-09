@@ -80,6 +80,22 @@ export interface ObservedAgent {
 
 export type ObservedWait = "permission" | "question" | "auth";
 
+/**
+ * O agente de uma aba de host, pelo hook do servidor (SSH fase 2). Espelha
+ * `RemoteAgent` do core: fato de hook, à parte do palpite de tela
+ * (`observed`) e do status do processo (`status`). Só memória no core.
+ */
+export interface RemoteAgent {
+  /** Os mesmos estados e motivos do local. */
+  status: SessionStatus;
+  /** A ferramenta do pedido de permissão aberto; só o nome. */
+  tool_name: string | null;
+  subagents_working: boolean;
+  note: string | null;
+  /** O turno acabou e o dono ainda não viu a aba ("concluído"). */
+  unseen: boolean;
+}
+
 export interface Session {
   id: SessionId;
   kind: SessionKind;
@@ -97,6 +113,9 @@ export interface Session {
   agent_conversation_id?: string | null;
   /** Nunca vem do banco: é derivado da tela de agora. */
   observed?: ObservedAgent | null;
+  /** Só na aba de host com o claude aberto pelo TYBA: o estado que o hook
+   * do servidor mandou. Nunca vem do banco. */
+  remote_agent?: RemoteAgent | null;
   /** Modelo ativo que o agente declarou no último hook do fio principal.
    * Só em memória no core: ausente depois de reiniciar o app. */
   agent_model?: string | null;
@@ -1490,6 +1509,11 @@ export type RemoteDaemon =
       linger: boolean | null;
       link: "forwarded" | "bridged" | null;
       sessions: RemoteSession[] | null;
+      /** Um daemon anterior (protocolo v7) vivo no host (SSH fase 2,
+       * decisão 7): `alive` são as sessões que o "Encerrar" encerra; `held`,
+       * as ligadas a outro TYBA, que ficam; `ids`, as vivas que o "Encerrar"
+       * confirma. */
+      previous?: { socket: string; alive: number; held: number; ids: string[] };
     }
   | { state: "missing" }
   | {
@@ -1527,6 +1551,10 @@ export const remoteDaemonInstall = (hostId: string, choice: "once" | "always") =
  * novo chega por `remote-daemon://changed`). */
 export const remoteDaemonRemove = (hostId: string, sessionIds: string[]) =>
   invoke<RemoteHostDaemon>("remote_daemon_remove", { hostId, sessionIds });
+/** "Encerrar daemon anterior" (SSH fase 2, decisão 7), depois da confirmação:
+ * as sessões do daemon v7 do host, pelo protocolo dele; o estado novo volta. */
+export const remoteDaemonEndPrevious = (hostId: string) =>
+  invoke<RemoteHostDaemon>("remote_daemon_end_previous", { hostId });
 /** "Nunca neste host" (`never`) ou "Permitir" (`ask`). */
 export const remoteDaemonConsent = (hostId: string, consent: "ask" | "never") =>
   invoke<RemoteHostDaemon>("remote_daemon_consent", { hostId, consent });
@@ -1904,7 +1932,18 @@ export type NotificationKind =
    *  o core ignora o código de saída (-1 quando foi morto). */
   | "agent_failed"
   /** Limite de uso ≥ 85% (`pct` < 100) ou atingido (`pct` ≥ 100). */
-  | "usage_limit";
+  | "usage_limit"
+  /** O agente de uma aba de host (SSH), pelo hook do servidor. Só aviso: o
+   *  card tem só "Ir", nunca "Negar". `remote` diz o host e o evento. */
+  | "remote_agent";
+
+export interface NotificationRemote {
+  host_id: string;
+  /** `question`: espera com resumo; `needs_input`: sem (decidido no core). */
+  event: "permission" | "question" | "needs_input" | "turn_ended" | "turn_failed";
+  /** Só o nome da ferramenta; nunca comando nem caminho. */
+  tool_name: string | null;
+}
 
 export type NotificationCategory = "request" | "error" | "done" | "info";
 
@@ -1938,6 +1977,8 @@ export interface NotificationEntry {
   /** agent_finished/agent_failed: contagens do turno que a linha fechou.
    *  `null` em linha sem resumo de turno. */
   turn?: TurnCounts | null;
+  /** remote_agent: host, evento e ferramenta. */
+  remote?: NotificationRemote | null;
   /** Resolver um pedido grava `read=true` (quem decidiu já viu). */
   read: boolean;
 }

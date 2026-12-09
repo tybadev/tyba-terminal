@@ -33,6 +33,8 @@ interface Props {
   /** Sessão no daemon deste Host (R2, quadro 2): os textos dizem o Host, e
    * o "Reconectar" vale também enquanto a volta espera. */
   host?: string | null;
+  /** S3d: o agente da aba de host esperava quando a conexão caiu. */
+  agentWait?: "permission" | "reply" | null;
 }
 
 const paneBox = (rect: CanoRect) => ({
@@ -75,6 +77,7 @@ export function CanoStatus({
   onRetry,
   onEditHost,
   host = null,
+  agentWait = null,
 }: Props) {
   // Ajuste de estado durante o render: a fase anterior decide se um
   // `connecting` é tentativa dentro de uma queda.
@@ -136,7 +139,18 @@ export function CanoStatus({
           {label(display.labelKey)}
         </span>
         <span className="font-mono text-[10px] text-tyba-text-faint/70">
-          {host ? i18n.t("remoteSessionAliveOn", { host }) : i18n.t("sshSessionAlive")}
+          {host
+            ? [
+                agentWait === "permission"
+                  ? i18n.t("remoteAgentAskedOnDrop")
+                  : agentWait === "reply"
+                    ? i18n.t("remoteAgentWaitedOnDrop")
+                    : null,
+                i18n.t("remoteSessionAliveOn", { host }),
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : i18n.t("sshSessionAlive")}
         </span>
         {(display.retry || host) && onRetry && (
           <button

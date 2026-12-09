@@ -86,6 +86,10 @@ pub enum Daemon {
         linger: Option<bool>,
         link: Option<Link>,
         sessions: Option<Vec<RemoteSession>>,
+        /// Um daemon anterior (protocolo v7) vivo no host, com sessões (SSH
+        /// fase 2, decisão 7): o aviso com "Encerrar daemon anterior".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<super::previous::PreviousDaemon>,
     },
     /// Sem o binário desta versão (ou com um que não confere): "Sem daemon",
     /// com "Instalar". Daemon de outra versão também cai aqui (escolha 5).
@@ -159,6 +163,7 @@ fn installed(path: &str) -> Daemon {
         linger: None,
         link: None,
         sessions: None,
+        previous: None,
     }
 }
 
@@ -206,6 +211,7 @@ impl Daemon {
                     Via::Bridge => Link::Bridged,
                 }),
                 sessions: Some(sessions.clone()),
+                previous: None,
             },
             // Túnel e ponte recusados (`StreamLocalRefused`) = nenhuma
             // conversa com o daemon: falha, nunca "instalado".

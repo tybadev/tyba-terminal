@@ -2,6 +2,7 @@ import type {
   AwaitingReason,
   CanoFailure,
   ObservedAgent,
+  RemoteAgent,
   Session,
   SessionId,
   SessionStatus,
@@ -168,7 +169,9 @@ export const tabAttention = (
 ): StatusVisual | null => {
   let pick: (SessionStatus & { state: "awaiting_input" }) | null = null;
   for (const session of sessions) {
-    const status = session?.status;
+    // Na aba de host, o agente espera pelo hook do servidor; o `status` dela
+    // é o do shell (escolha 17 do SshAgenteRemoto).
+    const status = session?.remote_agent?.status ?? session?.status;
     if (status?.state !== "awaiting_input") continue;
     if (!pick || (awaitsDecision(status.reason) && !awaitsDecision(pick.reason))) {
       pick = status;
@@ -191,6 +194,22 @@ export const sameObserved = (
 ): boolean => {
   if (!a || !b) return !a && !b;
   return a.agent === b.agent && a.state === b.state;
+};
+
+/** O estado do agente remoto mudou? Mesmo motivo do [`sameObserved`]: ele
+ *  não mexe no `status` da sessão. */
+export const sameRemoteAgent = (
+  a: RemoteAgent | null | undefined,
+  b: RemoteAgent | null | undefined,
+): boolean => {
+  if (!a || !b) return !a && !b;
+  return (
+    sameSessionStatus(a.status, b.status) &&
+    a.tool_name === b.tool_name &&
+    a.subagents_working === b.subagents_working &&
+    a.note === b.note &&
+    a.unseen === b.unseen
+  );
 };
 
 export const sameCanoFailure = (
@@ -240,6 +259,7 @@ export const mergeSessionUpdate = (
     sameSessionStatus(current.status, incoming.status) &&
     current.attention === incoming.attention &&
     sameObserved(current.observed, incoming.observed) &&
+    sameRemoteAgent(current.remote_agent, incoming.remote_agent) &&
     current.connection === incoming.connection &&
     sameCanoFailure(current.connection_failure, incoming.connection_failure) &&
     sameAgentUsage(current.agent_usage, incoming.agent_usage) &&
@@ -259,6 +279,7 @@ export const mergeSessionUpdate = (
     status: incoming.status,
     attention: incoming.attention,
     observed: incoming.observed ?? null,
+    remote_agent: incoming.remote_agent ?? null,
     agent_usage: incoming.agent_usage ?? null,
     last_turn: incoming.last_turn ?? null,
     turn_open: incoming.turn_open ?? false,

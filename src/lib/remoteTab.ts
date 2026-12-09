@@ -21,18 +21,49 @@ export function remoteTabGlyph(
 }
 
 /**
- * A faixa do guarda-corpo parcial (decisão 10): o observador de tela viu um
- * agente na aba de host, e lá só o `pre-push` vale. Some com "Entendi" (nesta
- * sessão) ou "Não avisar em <host>".
+ * Qual faixa do guarda-corpo a aba de host mostra (quadro SshAgenteRemoto,
+ * S1):
+ * - `hooked`: o claude manda estado pelo hook do servidor (`remote_agent`),
+ *   então tem o guarda-corpo inteiro — verde, só "Entendi";
+ * - `codex`: o codex lá só tem o `pre-push` — âmbar, texto próprio;
+ * - `partial`: outro agente visto pela tela, sem hook (decisão 10) — âmbar.
+ * A verde aparece uma vez por host: o "Entendi" dela é gravado por host
+ * (`seenHosts`, dono, pergunta 5). As âmbar somem com o próprio "Entendi"
+ * (nesta sessão) ou com "Não avisar em <host>". A verde vista não cala a
+ * âmbar que volta quando a proteção cai (escolha 4).
  */
-export function showsRemoteGuard(input: {
+export type RemoteGuardBar = "hooked" | "codex" | "partial";
+
+export function remoteGuardBar(input: {
   session: Session;
-  agentSeen: boolean;
-  dismissed: boolean;
+  /** O agente que a tela viu na aba (`claude`, `codex`…), ou nenhum. */
+  agent: string | null;
+  dismissed: ReadonlySet<RemoteGuardBar>;
   quietHosts: ReadonlySet<string>;
-}): boolean {
+  /** Hosts em que a verde já foi vista ("Entendi"); não volta. */
+  seenHosts: ReadonlySet<string>;
+}): RemoteGuardBar | null {
   const hostId = hostDaemonId(input.session);
-  if (!hostId || !input.agentSeen || input.dismissed) return false;
-  if (isFinishedStatus(input.session.status)) return false;
-  return !input.quietHosts.has(hostId);
+  if (!hostId || isFinishedStatus(input.session.status)) return null;
+  if (input.session.remote_agent) {
+    return input.seenHosts.has(hostId) ? null : "hooked";
+  }
+  if (!input.agent) return null;
+  const bar: RemoteGuardBar = input.agent === "codex" ? "codex" : "partial";
+  if (input.dismissed.has(bar) || input.quietHosts.has(hostId)) return null;
+  return bar;
+}
+
+/**
+ * O que o agente da aba de host esperava quando a conexão caiu (S3d): o véu
+ * do "reconectando…" diz. `null` fora da espera ou com a conexão no ar.
+ */
+export function remoteAgentWaitOnDrop(
+  session: Session | undefined | null,
+): "permission" | "reply" | null {
+  if (!hostDaemonId(session) || !session) return null;
+  if (session.connection !== "reconnecting" && session.connection !== "dropped") return null;
+  const status = session.remote_agent?.status;
+  if (status?.state !== "awaiting_input") return null;
+  return status.reason === "reply" ? "reply" : "permission";
 }

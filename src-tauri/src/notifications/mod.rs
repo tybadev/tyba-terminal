@@ -68,6 +68,22 @@ pub enum NotificationKind {
     AgentFinished,
     AgentFailed,
     UsageLimit,
+    /// O agente de uma aba de host, pelo hook do servidor (SSH fase 2, bloco
+    /// 7): permissão, pergunta, fim de turno ou falha. Tipo próprio porque o
+    /// card dele só tem "Ir" — nunca o "Negar" do prompt nativo local — e
+    /// nunca leva comando: só o nome da ferramenta e o resumo redigido.
+    RemoteAgent,
+}
+
+/// O que a linha `RemoteAgent` diz além do resumo (`detail`): o host, para
+/// o glifo e a cor do card, o evento e a ferramenta. Nunca comando,
+/// `tool_input` nem caminho.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteInfo {
+    pub host_id: String,
+    /// `permission` | `needs_input` | `turn_ended` | `turn_failed`.
+    pub event: String,
+    pub tool_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -106,6 +122,8 @@ pub struct NotificationEntry {
     /// Contagens do turno que esta linha "terminou"/"falhou" fechou. Só
     /// números; `None` em linha sem resumo de turno.
     pub turn: Option<crate::agent::turn::TurnCounts>,
+    /// Só na linha `RemoteAgent`.
+    pub remote: Option<RemoteInfo>,
     pub read: bool,
 }
 
@@ -117,6 +135,7 @@ impl NotificationKind {
             NotificationKind::AgentFinished => "agent_finished",
             NotificationKind::AgentFailed => "agent_failed",
             NotificationKind::UsageLimit => "usage_limit",
+            NotificationKind::RemoteAgent => "remote_agent",
         }
     }
 
@@ -127,6 +146,7 @@ impl NotificationKind {
             "agent_finished" => NotificationKind::AgentFinished,
             "agent_failed" => NotificationKind::AgentFailed,
             "usage_limit" => NotificationKind::UsageLimit,
+            "remote_agent" => NotificationKind::RemoteAgent,
             _ => return None,
         })
     }
@@ -475,6 +495,7 @@ impl Notifications {
             detail: None,
             usage: None,
             turn: None,
+            remote: None,
             read: false,
         }
     }
@@ -589,6 +610,95 @@ impl Notifications {
             .deny_native_notifications_for_session(session_id)
             .map(|n| n > 0)
             .unwrap_or(false)
+    }
+
+    /// O que o tratador remoto manda ao Inbox ([`crate::remote::agent_events::Inbox`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn remote_inbox(
+        &self,
+        session_id: SessionId,
+        host_id: &str,
+        op: crate::remote::agent_events::Inbox<'_>,
+    ) -> bool {
+        match op {
+            crate::remote::agent_events::Inbox::Settle => self.remote_waits_settled(session_id),
+            crate::remote::agent_events::Inbox::Notice(notice) => {
+                self.remote_agent(session_id, host_id, notice)
+            }
+        }
+    }
+
+    /// A espera remota da sessão saiu (o agente seguiu, a aba saiu): a linha
+    /// pendente vira histórico, como o `native_prompt_settled`. Ninguém
+    /// decide daqui: só deixa de estar em "Precisa de você".
+    pub fn remote_waits_settled(&self, session_id: SessionId) -> bool {
+        self.store
+            .settle_remote_waits(session_id)
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    /// O aviso do agente de uma aba de host (SSH fase 2, bloco 7), nas
+    /// mesmas transições do local: espera (permissão, "precisa de você"), fim
+    /// de turno e falha. O resumo já chega limpo e redigido (o mesmo texto
+    /// do aviso do SO) e é redigido de novo ao gravar. A espera fica
+    /// `pending` (em "Precisa de você") até o agente sair dela
+    /// ([`Self::remote_waits_settled`]); uma espera nova fecha a anterior.
+    /// Só "Ir": ninguém decide daqui, e o card não tem ação de pedido. Toda
+    /// linha remota, pedido inclusive, passa pelo teto da sessão: um processo
+    /// no servidor pode mandar espera em laço, e a linha remota não carrega
+    /// decisão que o teto pudesse perder.
+    pub fn remote_agent(
+        &self,
+        session_id: SessionId,
+        host_id: &str,
+        notice: &crate::status::remote_agent::Notice,
+    ) -> bool {
+        use crate::status::remote_agent::Notice;
+        let mut e = self.entry(session_id, NotificationKind::RemoteAgent);
+        e.agent = Some("claude".into());
+        let (event, category, tool_name, detail) = match notice {
+            Notice::Permission { tool_name } => (
+                "permission",
+                NotificationCategory::Request,
+                tool_name.clone(),
+                None,
+            ),
+            Notice::NeedsYou { summary } => (
+                if notice.is_question() {
+                    "question"
+                } else {
+                    "needs_input"
+                },
+                NotificationCategory::Request,
+                None,
+                summary.clone(),
+            ),
+            Notice::TurnEnded { summary } => (
+                "turn_ended",
+                NotificationCategory::Done,
+                None,
+                summary.clone(),
+            ),
+            Notice::TurnFailed { reason } => (
+                "turn_failed",
+                NotificationCategory::Error,
+                None,
+                Some(reason.to_string()),
+            ),
+        };
+        e.category = category;
+        e.pending = category == NotificationCategory::Request;
+        e.detail = detail.map(|d| redacted(&d));
+        e.remote = Some(RemoteInfo {
+            host_id: host_id.to_string(),
+            event: event.to_string(),
+            tool_name: tool_name.map(|t| redacted(&t)),
+        });
+        if e.pending {
+            self.remote_waits_settled(session_id);
+        }
+        self.insert_capped(&e)
     }
 
     /// `agent://alert` `stop_failure`. `reason` é o motivo fixo em pt-BR do
@@ -858,6 +968,7 @@ mod tests {
             connection_failure: None,
             agent_conversation_id: None,
             observed: None,
+            remote_agent: None,
             agent_model: None,
             status_note: None,
             subagents_working: false,
@@ -1832,5 +1943,243 @@ mod tests {
         assert!(n.approval_requested(&request(1, session.id, "rm -rf build")));
         assert_eq!(n.take_attention(), Some(Critical));
         assert_eq!(n.take_attention(), None);
+    }
+
+    /// SSH fase 2, bloco 7: a aba de host do `host_id`, conhecida pelo
+    /// `SessionManager`, e o histórico.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn remote_center() -> (Notifications, Arc<Store>, Session) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut session = agent_session(SessionStatus::Running);
+        session.kind = SessionKind::Remote {
+            host_id: "h1".into(),
+        };
+        store.upsert_session(&session).unwrap();
+        let sessions: SharedSessionManager = Arc::new(SessionManager::new(Arc::clone(&store)));
+        sessions.restore().unwrap();
+        (
+            Notifications::new(Arc::clone(&store), sessions),
+            store,
+            session,
+        )
+    }
+
+    /// O caminho do tratador remoto, sem `AppHandle`: o estado em memória e,
+    /// havendo aviso, a linha do Inbox.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn remote_event(
+        n: &Notifications,
+        id: SessionId,
+        event: &crate::status::remote_agent::RemoteEvent,
+        replay: bool,
+    ) -> bool {
+        let mut wrote = false;
+        crate::remote::agent_events::settle(
+            &n.sessions,
+            &Default::default(),
+            std::time::Instant::now(),
+            |op| {
+                let notice = matches!(op, crate::remote::agent_events::Inbox::Notice(_));
+                let w = n.remote_inbox(id, "h1", op);
+                if notice {
+                    wrote = w;
+                }
+            },
+            id,
+            "h1",
+            event,
+            replay,
+        );
+        wrote
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn remote_rows(store: &Store) -> Vec<NotificationEntry> {
+        store
+            .list_notifications(now_ms())
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == NotificationKind::RemoteAgent)
+            .collect()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn evento_remoto_grava_a_linha_com_o_resumo_redigido_e_sem_negar() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let line = &"SYNTHETICFAKE".repeat(5)[..64];
+        let lines = format!("{line}\n").repeat(6);
+        let pem = format!("-----BEGIN PRIVATE KEY-----\n{lines}-----END PRIVATE KEY-----\n");
+        let summary = format!("A chave:\n{pem}e pronto");
+        let ask = RemoteEvent::clean(
+            "Notification",
+            Some("agent_needs_input"),
+            None,
+            false,
+            Some(&summary),
+        )
+        .unwrap();
+        assert!(remote_event(&n, session.id, &ask, false));
+
+        let rows = remote_rows(&store);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let detail = row.detail.as_deref().unwrap();
+        assert!(!detail.contains("SYNTHETICFAKE"), "{detail}");
+        assert!(detail.contains("e pronto"), "{detail}");
+        assert_eq!(row.category, NotificationCategory::Request);
+        // Só "Ir": a espera fica pendente ("Precisa de você"), mas sem
+        // pedido do TYBA, sem o tipo do prompt nativo (o do "Negar") e sem
+        // comando.
+        assert!(row.pending);
+        assert_eq!(row.approval_id, None);
+        assert_eq!(row.decision, None);
+        assert_eq!(row.risk, None);
+        assert_eq!(row.command, None);
+        assert_ne!(row.kind, NotificationKind::NativeApproval);
+        let remote = row.remote.as_ref().unwrap();
+        assert_eq!(remote.host_id, "h1");
+        // Com resumo é pergunta; o core decide, a UI só mostra.
+        assert_eq!(remote.event, "question");
+        assert_eq!(row.session_id, session.id);
+
+        let perm =
+            RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        assert!(remote_event(&n, session.id, &perm, false));
+        let rows = remote_rows(&store);
+        assert_eq!(rows.len(), 2);
+        let remote = rows[0].remote.as_ref().unwrap();
+        assert_eq!(remote.event, "permission");
+        assert_eq!(remote.tool_name.as_deref(), Some("Bash"));
+        assert_eq!(rows[0].command, None);
+        // A espera nova fecha a anterior: só uma pendente por aba.
+        assert!(rows[0].pending);
+        assert!(!rows[1].pending);
+        // O pedido remoto pendente não conta no selo do Dock nem pede
+        // atenção crítica: não é pedido do TYBA.
+        assert_eq!(attention_count(&rows), 0);
+        assert_eq!(attention_level(&rows[0]), None);
+
+        // O agente seguiu: a espera sai de "Precisa de você", sem decisão.
+        let ran = RemoteEvent::clean("PostToolUse", None, Some("Bash"), false, None).unwrap();
+        assert!(!remote_event(&n, session.id, &ran, false));
+        let rows = remote_rows(&store);
+        assert!(
+            rows.iter().all(|r| !r.pending && r.decision.is_none()),
+            "{rows:?}"
+        );
+    }
+
+    /// Pergunta 1 do bloco 9: sem resumo, a espera é "precisa de você".
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn espera_remota_sem_resumo_e_precisa_de_voce() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let ask = RemoteEvent::clean("Notification", Some("agent_needs_input"), None, false, None)
+            .unwrap();
+        assert!(remote_event(&n, session.id, &ask, false));
+        let rows = remote_rows(&store);
+        assert_eq!(rows[0].remote.as_ref().unwrap().event, "needs_input");
+        assert!(rows[0].pending);
+    }
+
+    /// O fim de turno que chega com a espera aberta fecha a espera e grava
+    /// a linha do turno, que nunca fica pendente.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn fim_de_turno_remoto_fecha_a_espera_e_nao_fica_pendente() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let perm =
+            RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        let stop = RemoteEvent::clean("Stop", None, None, false, Some("pronto")).unwrap();
+        assert!(remote_event(&n, session.id, &perm, false));
+        assert!(remote_event(&n, session.id, &stop, false));
+        let rows = remote_rows(&store);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| !r.pending), "{rows:?}");
+        assert_eq!(rows[0].remote.as_ref().unwrap().event, "turn_ended");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn replay_de_espera_ja_gravada_nao_duplica_a_linha() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let perm =
+            RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        assert!(remote_event(&n, session.id, &perm, false));
+        assert!(!remote_event(&n, session.id, &perm, true));
+        assert_eq!(remote_rows(&store).len(), 1);
+        // Fim de turno em replay também não grava: já passou.
+        let stop = RemoteEvent::clean("Stop", None, None, false, Some("Pronto.")).unwrap();
+        assert!(!remote_event(&n, session.id, &stop, true));
+        assert_eq!(remote_rows(&store).len(), 1);
+    }
+
+    /// O gate do bloco 7: um processo no servidor mandando pedido em laço
+    /// (8/s, o teto do daemon) não vira uma linha e um aviso por evento.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rajada_de_pedidos_remotos_tem_teto_de_linhas_e_de_avisos() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let gate = crate::remote::agent_events::OsNoticeGate::default();
+        // Relógio fixo: a rajada inteira cai no mesmo instante.
+        let now = std::time::Instant::now();
+        let ask = |tool: &str| {
+            RemoteEvent::clean("PermissionRequest", None, Some(tool), false, None).unwrap()
+        };
+        let mut os = 0;
+        let mut burst = |event: &RemoteEvent| {
+            let (_, notice) = crate::remote::agent_events::settle(
+                &n.sessions,
+                &gate,
+                now,
+                |notice| {
+                    n.remote_inbox(session.id, "h1", notice);
+                },
+                session.id,
+                "h1",
+                event,
+                false,
+            );
+            os += usize::from(notice.is_some());
+        };
+        // A mesma espera 50 vezes: o teto da sessão segura as linhas.
+        for _ in 0..50 {
+            burst(&ask("Bash"));
+        }
+        assert_eq!(remote_rows(&store).len(), SESSION_CAP as usize);
+        // E o aviso do SO saiu uma vez no intervalo.
+        assert_eq!(os, 1);
+        // Passado o intervalo, a próxima espera volta a avisar.
+        let later = now + crate::remote::agent_events::OS_NOTICE_INTERVAL;
+        assert!(gate.admit(session.id, later));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn id_desconhecido_ou_de_outro_host_nao_grava_nada() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let perm =
+            RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        assert!(!remote_event(&n, SessionId::new_v4(), &perm, false));
+        let mut wrote = false;
+        crate::remote::agent_events::settle(
+            &n.sessions,
+            &Default::default(),
+            std::time::Instant::now(),
+            |op| wrote = n.remote_inbox(session.id, "h2", op),
+            session.id,
+            "h2",
+            &perm,
+            false,
+        );
+        assert!(!wrote);
+        assert!(store.list_notifications(now_ms()).unwrap().is_empty());
     }
 }

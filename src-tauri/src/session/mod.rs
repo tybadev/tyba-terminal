@@ -220,6 +220,12 @@ pub struct Session {
     /// afirmaria um agente que pode ter morrido enquanto o app estava fechado.
     #[serde(default, skip_deserializing)]
     pub observed: Option<ObservedAgent>,
+    /// O agente de uma aba de host, pelo hook do `claude` no servidor (SSH
+    /// fase 2, bloco 7, [`crate::status::remote_agent`]). Fato de hook, à
+    /// parte do palpite de tela (`observed`). **Nunca persistido**: nem ao
+    /// SQLite nem a scrollback; morre com a sessão em memória.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub remote_agent: Option<crate::status::remote_agent::RemoteAgent>,
     /// Modelo ativo do agente, lido do campo `model` dos payloads de hook do
     /// fio principal. **Nunca persistido**: o modelo pode mudar no meio da
     /// sessão (`/model`) e vale o que o agente disse por último neste processo.
@@ -311,7 +317,8 @@ fn sync_waiting_since(s: &mut Session, now_ms: u64) {
     let waiting = matches!(s.status, SessionStatus::AwaitingInput { .. })
         || s.observed
             .as_ref()
-            .is_some_and(|o| o.state == Some(ObservedState::AwaitingInput));
+            .is_some_and(|o| o.state == Some(ObservedState::AwaitingInput))
+        || s.remote_agent.as_ref().is_some_and(|a| a.waiting());
     s.waiting_since_ms = match (waiting, s.waiting_since_ms) {
         (true, Some(since)) => Some(since),
         (true, None) => Some(now_ms),
@@ -457,6 +464,22 @@ pub struct SessionManager {
     /// outro app no mesmo daemon, ou `held` num daemon de outra versão. O
     /// banco é o mesmo; a linha é daquele app, e este nunca a apaga.
     elsewhere: parking_lot::Mutex<std::collections::HashSet<SessionId>>,
+    /// SSH fase 2, bloco 7: o `Agent` que chegou antes de a sessão existir
+    /// aqui. No "Abrir" o attach (e o replay do daemon) vem antes do
+    /// registro; [`Self::adopt_remote_agent`] o aplica logo depois. Curto e
+    /// com teto: só ids de PTY anexado chegam (o cliente confere), e o que
+    /// não for adotado em [`PENDING_REMOTE_AGENT_TTL`] cai.
+    pending_remote_agent: parking_lot::Mutex<HashMap<SessionId, PendingRemoteAgent>>,
+}
+
+/// Quanto o `Agent` de uma sessão ainda não registrada espera pelo registro.
+const PENDING_REMOTE_AGENT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Teto de sessões e de eventos por sessão à espera do registro.
+const PENDING_REMOTE_AGENT_MAX: usize = 32;
+
+struct PendingRemoteAgent {
+    at: std::time::Instant,
+    events: Vec<(String, crate::status::remote_agent::RemoteEvent, bool)>,
 }
 
 impl SessionManager {
@@ -539,6 +562,7 @@ impl SessionManager {
             pane_tokens: parking_lot::Mutex::new(HashMap::new()),
             turns: Default::default(),
             elsewhere: Default::default(),
+            pending_remote_agent: Default::default(),
         }
     }
 
@@ -945,6 +969,7 @@ impl SessionManager {
         let client = Arc::clone(link.client());
         crate::history::bind_session_host(&id.to_string(), &host_id);
         crate::completion::binary::set_remote_names(&id.to_string(), Vec::new());
+        let agent_host = host_id.clone();
         let kind = SessionKind::Remote { host_id };
         let exit = ExitAfterRegister::new(move || on_exit(id));
         if let Err(e) = pty_pool.attach_on_host(
@@ -957,10 +982,12 @@ impl SessionManager {
         ) {
             crate::history::forget_session_host(&id.to_string());
             crate::completion::binary::forget_reported(&id.to_string());
+            // O replay que o attach trouxe não tem a quem chegar.
+            self.pending_remote_agent.lock().remove(&id);
             return Err(e);
         }
         let title = info.label.clone().unwrap_or_else(|| alias.to_string());
-        self.as_registered(exit.registered(self.register_spawned(
+        let session = self.register_spawned(
             &app,
             id,
             kind,
@@ -971,7 +998,19 @@ impl SessionManager {
             SessionOwner::Grid,
             ConnectionState::Live,
             None,
-        )))
+        );
+        // O replay do daemon chegou no attach, antes do registro.
+        let (adopted, notices) = self.adopt_remote_agent(id, &agent_host);
+        let session = match adopted {
+            Some(s) => {
+                emit_status(&app, &s);
+                s
+            }
+            None => session,
+        };
+        let waiting = session.remote_agent.as_ref().is_some_and(|a| a.waiting());
+        crate::remote::agent_events::adopted(&app, id, &agent_host, notices, waiting);
+        self.as_registered(exit.registered(session))
     }
 
     /// Sobe um Cano. `lifecycle` é `Some` para quem começa um ciclo (primeira
@@ -1381,6 +1420,15 @@ impl SessionManager {
         let previous = self.sessions.read().get(&id).cloned();
         // O processo é outro: turno aberto e árvores do anterior não valem.
         self.turns.forget(id);
+        // A aba de host reaberta é o MESMO PTY no daemon: o estado do agente
+        // que o replay já trouxe vale (a saída do PTY o limpa).
+        let remote_agent = previous
+            .as_ref()
+            .filter(|s| match (&s.kind, &kind) {
+                (SessionKind::Remote { host_id: a }, SessionKind::Remote { host_id: b }) => a == b,
+                _ => false,
+            })
+            .and_then(|s| s.remote_agent.clone());
         let session = Session {
             id,
             kind,
@@ -1397,6 +1445,7 @@ impl SessionManager {
                 .as_ref()
                 .and_then(|s| s.agent_conversation_id.clone()),
             observed: None,
+            remote_agent,
             agent_model: None,
             status_note: None,
             subagents_working: false,
@@ -1497,6 +1546,97 @@ impl SessionManager {
         Some(s.clone())
     }
 
+    /// SSH fase 2, bloco 7: o evento do hook do agente de uma aba de host
+    /// (ver `remote::agent_events`). Só vale para a sessão `Remote` deste
+    /// `host_id`: id desconhecido, de sessão local ou de outro host é
+    /// ignorado. Só memória, nunca o banco.
+    ///
+    /// `None`: a sessão não é desta origem. Senão, a sessão quando algo
+    /// mudou e o aviso.
+    pub fn apply_remote_agent(
+        &self,
+        id: SessionId,
+        host_id: &str,
+        event: &crate::status::remote_agent::RemoteEvent,
+        replay: bool,
+    ) -> Option<(
+        Option<Session>,
+        Option<crate::status::remote_agent::Notice>,
+        bool,
+    )> {
+        let mut sessions = self.sessions.write();
+        let mut pending = self.pending_remote_agent.lock();
+        // Ainda não registrada, ou registrada e à espera da adoção: guarda,
+        // na ordem, para o registro.
+        if !sessions.contains_key(&id) || pending.contains_key(&id) {
+            let now = std::time::Instant::now();
+            pending.retain(|_, p| now.duration_since(p.at) < PENDING_REMOTE_AGENT_TTL);
+            if pending.len() < PENDING_REMOTE_AGENT_MAX || pending.contains_key(&id) {
+                let p = pending.entry(id).or_insert_with(|| PendingRemoteAgent {
+                    at: now,
+                    events: Vec::new(),
+                });
+                if p.events.len() == PENDING_REMOTE_AGENT_MAX {
+                    p.events.remove(0);
+                }
+                p.events.push((host_id.to_string(), event.clone(), replay));
+            }
+            return None;
+        }
+        drop(pending);
+        let s = sessions.get_mut(&id)?;
+        if !matches!(&s.kind, SessionKind::Remote { host_id: h } if h == host_id) {
+            return None;
+        }
+        let was_waiting = s.remote_agent.as_ref().is_some_and(|a| a.waiting());
+        let (next, notice) =
+            crate::status::remote_agent::step(s.remote_agent.as_ref(), event, replay);
+        let left_wait = was_waiting && !next.as_ref().is_some_and(|a| a.waiting());
+        if s.remote_agent == next {
+            return Some((None, notice, left_wait));
+        }
+        s.remote_agent = next;
+        sync_waiting_since(s, crate::approvals::now_ms());
+        Some((Some(s.clone()), notice, left_wait))
+    }
+
+    /// Aplica, na ordem, o `Agent` que chegou antes do registro da sessão
+    /// `Remote` deste host (ver `pending_remote_agent`). Devolve a sessão,
+    /// se mudou, e os avisos — o replay de uma espera ainda não avisada
+    /// avisa (escolha 13).
+    pub fn adopt_remote_agent(
+        &self,
+        id: SessionId,
+        host_id: &str,
+    ) -> (Option<Session>, Vec<crate::status::remote_agent::Notice>) {
+        let mut sessions = self.sessions.write();
+        let Some(p) = self
+            .pending_remote_agent
+            .lock()
+            .remove(&id)
+            .filter(|p| p.at.elapsed() < PENDING_REMOTE_AGENT_TTL)
+        else {
+            return (None, Vec::new());
+        };
+        let Some(s) = sessions.get_mut(&id) else {
+            return (None, Vec::new());
+        };
+        if !matches!(&s.kind, SessionKind::Remote { host_id: h } if h == host_id) {
+            return (None, Vec::new());
+        }
+        let before = s.remote_agent.clone();
+        let mut notices = Vec::new();
+        for (_, event, replay) in p.events.iter().filter(|(h, ..)| h == host_id) {
+            let (next, notice) =
+                crate::status::remote_agent::step(s.remote_agent.as_ref(), event, *replay);
+            s.remote_agent = next;
+            notices.extend(notice);
+        }
+        sync_waiting_since(s, crate::approvals::now_ms());
+        let changed = (s.remote_agent != before).then(|| s.clone());
+        (changed, notices)
+    }
+
     /// Claude cru (plugin): tira o "pedindo" quando ele volta a trabalhar.
     pub fn leave_native_prompt(&self, app: &AppHandle, id: SessionId) {
         if let Some(next) = self
@@ -1513,6 +1653,16 @@ impl SessionManager {
             crate::agent::asking::on_status(app, id, &session.status);
             crate::agent::prompt_queue::on_status(app, id, &prev, &session.status);
             crate::notifications::record(app, |n| n.status_changed(Some(&prev), &session));
+            // O PTY da aba de host saiu: a espera remota que estava aberta
+            // no Inbox deixa de estar.
+            if matches!(session.kind, SessionKind::Remote { .. })
+                && matches!(
+                    session.status,
+                    SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+                )
+            {
+                crate::notifications::record(app, |n| n.remote_waits_settled(id));
+            }
         }
     }
 
@@ -1544,6 +1694,14 @@ impl SessionManager {
         // Saiu de `Running`: o motivo "subagentes trabalhando" não vale mais.
         if !matches!(status, SessionStatus::Running) {
             s.subagents_working = false;
+        }
+        // O PTY da aba de host saiu: o agente de lá não está mais.
+        if matches!(
+            status,
+            SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+        ) {
+            s.remote_agent = None;
+            self.pending_remote_agent.lock().remove(&id);
         }
         let prev = std::mem::replace(&mut s.status, status);
         sync_waiting_since(s, crate::approvals::now_ms());
@@ -2052,14 +2210,25 @@ impl SessionManager {
     }
 
     pub fn mark_seen(&self, app: &AppHandle, id: SessionId) {
-        let mut sessions = self.sessions.write();
-        if let Some(s) = sessions.get_mut(&id) {
-            if !s.attention {
-                return;
-            }
-            s.attention = false;
-            emit_status(app, s);
+        if let Some(s) = self.apply_seen(id) {
+            emit_status(app, &s);
         }
+    }
+
+    /// A mutação do `mark_seen`, sem IPC: apaga a atenção da sessão e o
+    /// "concluído" do agente remoto. `None` quando nada mudou.
+    fn apply_seen(&self, id: SessionId) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        let remote_unseen = s.remote_agent.as_ref().is_some_and(|a| a.unseen);
+        if !s.attention && !remote_unseen {
+            return None;
+        }
+        s.attention = false;
+        if let Some(agent) = s.remote_agent.as_mut() {
+            agent.unseen = false;
+        }
+        Some(s.clone())
     }
 
     pub fn dispose(&self, pty_pool: &SharedPtyPool, id: SessionId) {
@@ -2317,7 +2486,7 @@ fn shell_resume_target_of(s: &Session) -> Result<(String, Option<PathBuf>), Stri
         .ok_or_else(|| "a sessão não tem conversa registrada".into())
 }
 
-fn emit_status(app: &AppHandle, session: &Session) {
+pub(crate) fn emit_status(app: &AppHandle, session: &Session) {
     // O `tyba events` vê a mesma cópia que a tela, na mesma ordem.
     crate::cli::events::hub().session_changed(session);
     let _ = app.emit(&format!("session://status/{}", session.id), session.clone());
@@ -3055,7 +3224,7 @@ mod hook_zsh_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Gate do 4b: a sessão remota que sai antes do registro (entre o
@@ -3186,7 +3355,7 @@ mod tests {
         assert!(name.starts_with("tyba-zsh-"), "{name}");
     }
 
-    fn make(kind: SessionKind, status: SessionStatus) -> Session {
+    pub(crate) fn make(kind: SessionKind, status: SessionStatus) -> Session {
         Session {
             id: SessionId::new_v4(),
             kind,
@@ -3201,6 +3370,7 @@ mod tests {
             connection_failure: None,
             agent_conversation_id: None,
             observed: None,
+            remote_agent: None,
             agent_model: None,
             status_note: None,
             subagents_working: false,
@@ -4644,6 +4814,196 @@ echo beta
             .collect();
         assert_eq!(left, vec![theirs.id]);
         assert!(manager.get(theirs.id).is_none(), "sai da memória deste app");
+    }
+
+    /// SSH fase 2, bloco 7: o estado do agente remoto só vale na sessão
+    /// `Remote` do mesmo host; id desconhecido, outro host ou sessão local é
+    /// ignorado. E nunca vai ao banco.
+    #[test]
+    fn a_remote_agent_event_reaches_only_its_host_session_and_stays_in_memory() {
+        use crate::status::remote_agent::{Notice, RemoteEvent};
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let remote = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        let local = make(SessionKind::Shell, SessionStatus::Running);
+        for s in [&remote, &local] {
+            manager.sessions.write().insert(s.id, s.clone());
+            store.upsert_session(s).unwrap();
+        }
+        let ask = RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+
+        assert!(manager
+            .apply_remote_agent(uuid::Uuid::new_v4(), "h1", &ask, false)
+            .is_none());
+        assert!(manager
+            .apply_remote_agent(remote.id, "h2", &ask, false)
+            .is_none());
+        assert!(manager
+            .apply_remote_agent(local.id, "h1", &ask, false)
+            .is_none());
+        assert!(manager.get(local.id).unwrap().remote_agent.is_none());
+
+        let (changed, notice, _) = manager
+            .apply_remote_agent(remote.id, "h1", &ask, false)
+            .unwrap();
+        assert!(changed.unwrap().remote_agent.unwrap().waiting());
+        assert!(matches!(notice, Some(Notice::Permission { .. })));
+        // O status da sessão (o processo) não muda, e o banco não vê nada.
+        assert_eq!(
+            manager.get(remote.id).unwrap().status,
+            SessionStatus::Running
+        );
+        let saved = store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == remote.id)
+            .unwrap();
+        assert!(saved.remote_agent.is_none());
+        assert_eq!(saved.status, SessionStatus::Running);
+    }
+
+    /// O gate do bloco 7, "Abrir": o attach (com o replay do daemon) vem
+    /// antes do registro. O replay espera o registro e chega à sessão, na
+    /// ordem, com o aviso da espera ainda não avisada; a saída do PTY limpa
+    /// o estado.
+    #[test]
+    fn the_replay_before_open_registers_reaches_the_session_and_exit_clears_it() {
+        use crate::status::remote_agent::{Notice, RemoteEvent};
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let remote = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        let ask = RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        let ran = RemoteEvent::clean("PostToolUse", None, Some("Bash"), false, None).unwrap();
+        let ask_edit =
+            RemoteEvent::clean("PermissionRequest", None, Some("Edit"), false, None).unwrap();
+
+        // O replay chega no attach: a sessão ainda não existe aqui.
+        assert!(manager
+            .apply_remote_agent(remote.id, "h1", &ask, true)
+            .is_none());
+        assert!(manager
+            .apply_remote_agent(remote.id, "h1", &ran, false)
+            .is_none());
+        // O registro (`register_spawned`) põe a sessão no mapa; o que chega
+        // antes da adoção ainda espera, para não passar à frente.
+        manager.sessions.write().insert(remote.id, remote.clone());
+        assert!(manager
+            .apply_remote_agent(remote.id, "h1", &ask_edit, false)
+            .is_none());
+        // Outro host não adota.
+        assert_eq!(manager.adopt_remote_agent(remote.id, "h2").1, vec![]);
+        assert!(manager.get(remote.id).unwrap().remote_agent.is_none());
+
+        let manager = SessionManager::new(Arc::clone(&store));
+        let _ = manager.apply_remote_agent(remote.id, "h1", &ask, true);
+        let _ = manager.apply_remote_agent(remote.id, "h1", &ran, false);
+        manager.sessions.write().insert(remote.id, remote.clone());
+        let _ = manager.apply_remote_agent(remote.id, "h1", &ask_edit, false);
+        let (changed, notices) = manager.adopt_remote_agent(remote.id, "h1");
+        let agent = changed.unwrap().remote_agent.unwrap();
+        assert!(agent.waiting());
+        assert_eq!(agent.tool_name.as_deref(), Some("Edit"));
+        assert_eq!(
+            notices,
+            vec![
+                Notice::Permission {
+                    tool_name: Some("Bash".into())
+                },
+                Notice::Permission {
+                    tool_name: Some("Edit".into())
+                },
+            ]
+        );
+        // Adotada, o evento seguinte vai direto à sessão.
+        assert!(manager
+            .apply_remote_agent(remote.id, "h1", &ran, false)
+            .is_some());
+
+        // O PTY saiu: o estado do agente de lá some.
+        manager
+            .apply_remote_agent(remote.id, "h1", &ask, false)
+            .unwrap();
+        assert!(manager.get(remote.id).unwrap().remote_agent.is_some());
+        manager.apply_status(remote.id, SessionStatus::Exited { code: 0 });
+        assert!(manager.get(remote.id).unwrap().remote_agent.is_none());
+    }
+
+    /// Bloco 9: a espera remota marca o `waiting_since_ms` (o relógio da
+    /// lateral) e o fim do turno fica "concluído" até o `mark_seen`.
+    #[test]
+    fn a_remote_wait_starts_the_clock_and_the_end_of_turn_waits_to_be_seen() {
+        use crate::status::remote_agent::RemoteEvent;
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let remote = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        manager.sessions.write().insert(remote.id, remote.clone());
+        let ask = RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        let stop = RemoteEvent::clean("Stop", None, None, false, None).unwrap();
+        let (_, _, left) = manager
+            .apply_remote_agent(remote.id, "h1", &ask, false)
+            .unwrap();
+        assert!(!left);
+        assert!(manager.get(remote.id).unwrap().waiting_since_ms.is_some());
+        let (changed, _, left) = manager
+            .apply_remote_agent(remote.id, "h1", &stop, false)
+            .unwrap();
+        assert!(left, "o fim do turno saiu da espera");
+        let s = changed.unwrap();
+        assert_eq!(s.waiting_since_ms, None);
+        assert!(s.remote_agent.as_ref().unwrap().unseen);
+        let seen = manager.apply_seen(remote.id).unwrap();
+        assert!(!seen.remote_agent.unwrap().unseen);
+        assert!(manager.apply_seen(remote.id).is_none());
+    }
+
+    /// O pendente que passou do TTL não é adotado: é de um "Abrir" que não
+    /// chegou ao registro.
+    #[test]
+    fn an_expired_pending_agent_is_not_adopted() {
+        use crate::status::remote_agent::RemoteEvent;
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let remote = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        let ask = RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        assert!(manager
+            .apply_remote_agent(remote.id, "h1", &ask, true)
+            .is_none());
+        let old = std::time::Instant::now()
+            .checked_sub(PENDING_REMOTE_AGENT_TTL + std::time::Duration::from_secs(1))
+            .unwrap();
+        manager
+            .pending_remote_agent
+            .lock()
+            .get_mut(&remote.id)
+            .unwrap()
+            .at = old;
+        manager.sessions.write().insert(remote.id, remote.clone());
+        let (changed, notices) = manager.adopt_remote_agent(remote.id, "h1");
+        assert!(changed.is_none());
+        assert!(notices.is_empty());
+        assert!(manager.get(remote.id).unwrap().remote_agent.is_none());
+        assert!(manager.pending_remote_agent.lock().is_empty());
     }
 
     /// R2 bloco 5: a aba de host que caiu já não tem PTY no pool; fechá-la

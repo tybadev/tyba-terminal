@@ -61,6 +61,42 @@ pub fn run_observe<R: Read, W: Write>(stdin: R, mut stdout: W, socket: Option<&P
     0
 }
 
+/// Todo nome de evento de hook de agente que o TYBA conhece: a lista única
+/// que os testes de paridade percorrem — o do app (`status::agent_events`,
+/// que soma os eventos internos do próprio TYBA) e o do `--settings` do
+/// `_jail` ([`crate::jail::OBSERVED_EVENTS`]). Lista fixa porque não há enum
+/// desses nomes: **tem de crescer junto** com [`changes_state`], o
+/// `signal_for` do app e os eventos que o app registra. Um evento que o
+/// `changes_state` aceite e que não esteja aqui não é visto por esses testes.
+pub const KNOWN_HOOK_EVENTS: &[&str] = &[
+    // Claude Code (code.claude.com/docs/en/hooks).
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PermissionRequest",
+    "Notification",
+    "UserPromptSubmit",
+    "Stop",
+    "StopFailure",
+    "SubagentStart",
+    "SubagentStop",
+    "PreCompact",
+    "PostCompact",
+    "SessionStart",
+    "SessionEnd",
+    "Setup",
+    "TeammateIdle",
+    "TaskCompleted",
+    "ConfigChange",
+    "WorktreeCreate",
+    "WorktreeRemove",
+    "InstructionsLoaded",
+    "Elicitation",
+    "ElicitationResult",
+    // Codex / opencode.
+    "Interrupt",
+];
+
 /// Os eventos que mudam o estado da sessão no app: os mesmos do observador
 /// local — os que têm sinal em `status::agent_events::signal_for` do app,
 /// mais o `PermissionRequest`, que o app trata à parte (abre o prompt

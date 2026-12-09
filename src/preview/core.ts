@@ -739,8 +739,11 @@ export function setup(opts: {
   /** O daemon remoto de cada Host (quadro RemotoR1). */
   remoteDaemons?: Record<string, RemoteHostDaemon>;
   remoteElsewhere?: string[];
+  /** Linhas do Inbox só deste cenário, antes das de sempre. */
+  notifications?: typeof NOTIFICATIONS;
 }): void {
   if (opts.remoteElsewhere) REMOTE_ELSEWHERE.push(...opts.remoteElsewhere);
+  if (opts.notifications) NOTIFICATIONS.unshift(...opts.notifications);
   if (opts.remoteDaemons) Object.assign(REMOTE_DAEMON_STATES, opts.remoteDaemons);
   if (opts.hosts) {
     HOSTS.splice(0, HOSTS.length, ...opts.hosts.hosts);
