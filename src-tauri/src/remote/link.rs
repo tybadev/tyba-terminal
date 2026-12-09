@@ -772,6 +772,11 @@ impl Links {
         }
     }
 
+    /// O link de pé do host, se há; nunca abre um.
+    pub fn live(&self, host_id: &str) -> Option<Arc<Link>> {
+        self.inner.reuse(host_id)
+    }
+
     /// O link de pé do host, ou um novo. Sem laço de reconexão: cada
     /// chamada é uma tentativa (o bloco 5 decide quando chamar).
     pub fn connect(&self, host_id: &str, alias: &str) -> Result<Arc<Link>, LinkError> {
@@ -1552,17 +1557,18 @@ print("[notification:%d]" % code)
                 let Some(event) = crate::remote::agent_events::clean(&event) else {
                     return;
                 };
-                let (_, notice) = crate::remote::agent_events::settle(
-                    &sessions,
+                let Some((_, settled)) =
+                    crate::remote::agent_events::settle(&sessions, from, "h1", &event, replay)
+                else {
+                    return;
+                };
+                let (_, notice) = crate::remote::agent_events::write_inbox(
+                    &notifications,
                     &gate,
                     Instant::now(),
-                    |notice| {
-                        notifications.remote_inbox(from, "h1", notice);
-                    },
                     from,
                     "h1",
-                    &event,
-                    replay,
+                    settled,
                 );
                 notices.lock().extend(notice);
             })

@@ -454,6 +454,25 @@ mod tests {
         assert_eq!(killed, vec![Uuid::from_u128(1), Uuid::from_u128(3)]);
     }
 
+    /// O v7 manda `"exited": null` no vivo, sem `exited_without_code` (o
+    /// `None` da tabela sintética sai assim no fio): conta como vivo, como
+    /// sempre contou.
+    #[test]
+    fn a_v7_null_exited_reads_as_alive() {
+        let dir = private_dir();
+        let socket = dir.path().join("daemon-v7-2.0.1.sock");
+        let _ = fake_v7(&socket, vec![pty(1, false, None)]);
+        assert_eq!(
+            find(&[dir.path()]),
+            vec![Found {
+                socket: socket.to_str().unwrap().into(),
+                alive: 1,
+                held: 0,
+                ids: vec![Uuid::from_u128(1)],
+            }]
+        );
+    }
+
     /// Só vale o socket que o `previous` acharia: outro nome, outra pasta ou
     /// pasta que não é privada são recusados sem conectar.
     #[test]

@@ -3165,10 +3165,11 @@ fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back
 }
 
 /// O dono fechou a aba de uma sessão de host caída: a sessão segue viva lá,
-/// e fechar a aba a encerra lá (decisão 5 do R2). Sai por um link novo,
-/// numa thread (é rede), e só se o daemon de agora é o mesmo da queda —
-/// outro daemon não tem a sessão (o id nem vai a ele). Sem link (host fora
-/// do ar, senha sem master), a sessão fica lá até "Remover do servidor".
+/// e fechar a aba a encerra lá (decisão 5 do R2). Sai pelo link de pé ou
+/// pela conversa curta do "Remover" (sem exigir a pasta do agente), numa
+/// thread (é rede), e só se o daemon de agora é o mesmo da queda — outro
+/// daemon não tem a sessão (o id nem vai a ele). Sem chegar ao daemon (host
+/// fora do ar, senha sem master), a sessão fica lá até "Remover do servidor".
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn kill_dropped_on_host(app: &AppHandle, session: &Session) {
     let SessionKind::Remote { host_id } = &session.kind else {
@@ -3195,11 +3196,21 @@ fn kill_dropped_on_host(app: &AppHandle, session: &Session) {
             ) else {
                 return;
             };
-            if let Ok(link) = links.connect(&host_id, &alias) {
+            // Matar não é abrir agente: sem link de pé, a conversa curta do
+            // "Remover", que não exige a pasta do agente como o `connect`.
+            if let Some(link) = links.live(&host_id) {
                 if daemon.is_none_or(|daemon| link.client().daemon_id() == daemon) {
                     let _ = link.client().kill(id);
+                    return;
                 }
             }
+            let _ = crate::remote::hello_list::kill_one(
+                &host_id,
+                &alias,
+                &crate::remote::bundle::expected,
+                id,
+                daemon,
+            );
         });
 }
 

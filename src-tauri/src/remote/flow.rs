@@ -652,28 +652,40 @@ pub(crate) fn remove_with(
     };
     // Falha dos hooks com o "Remover" na linha: continua falha, com as vivas
     // novas para a confirmação reabrir.
-    let hooks_failed = state::load(store)
+    let saved = state::load(store)
         .get(host_id)
         .and_then(|h| h.checked.clone())
-        .and_then(|c| match c.daemon {
-            Daemon::Failed {
-                detail,
-                remove: Some(_),
-            } => Some(detail),
-            _ => None,
-        });
-    let daemon = match hooks_failed {
-        Some(detail) => Daemon::Failed {
+        .map(|c| c.daemon);
+    let daemon = match saved {
+        Some(Daemon::Failed {
+            detail,
+            remove: Some(_),
+        }) => Daemon::Failed {
             detail,
             remove: Some(sessions),
         },
-        None => Daemon::from_hello(&Ok(HelloList::Listed {
-            v,
-            app,
-            socket,
-            via,
-            sessions,
-        })),
+        saved => {
+            let mut daemon = Daemon::from_hello(&Ok(HelloList::Listed {
+                v,
+                app,
+                socket,
+                via,
+                sessions,
+            }));
+            // O daemon anterior (v7) que a última conferência achou segue
+            // lá: o aviso dele não some até a próxima conferência.
+            if let (
+                Daemon::Installed { previous, .. },
+                Some(Daemon::Installed {
+                    previous: was @ Some(_),
+                    ..
+                }),
+            ) = (&mut daemon, saved)
+            {
+                *previous = was;
+            }
+            daemon
+        }
     };
     record(store, notify, host_id, daemon)?;
     Err(AppError::new("remote.sessions_changed"))
@@ -948,8 +960,31 @@ pub(crate) fn connect_with<T>(
             Err(_) => Err(err),
         };
     }
-    let daemon = with_remove(from_hooks(located), || live_sessions(host));
-    let _ = record(store, notify, host_id, daemon);
+    // Cada sonda de religação passa aqui: o estado só é gravado (e a tela
+    // avisada) quando muda, e uma falha já gravada com as sessões do
+    // "Remover" não refaz o `hello_list`.
+    let saved = state::load(store)
+        .get(host_id)
+        .and_then(|h| h.checked.clone())
+        .map(|c| c.daemon);
+    let daemon = from_hooks(located);
+    let known = match (&saved, &daemon) {
+        (
+            Some(Daemon::Failed {
+                detail: was,
+                remove: Some(_),
+            }),
+            Daemon::Failed { detail, .. },
+        ) => was == detail,
+        (_, Daemon::Failed { .. }) => false,
+        (saved, daemon) => saved.as_ref() == Some(daemon),
+    };
+    if !known {
+        let daemon = with_remove(daemon, || live_sessions(host));
+        if saved.as_ref() != Some(&daemon) {
+            let _ = record(store, notify, host_id, daemon);
+        }
+    }
     Err(err)
 }
 
@@ -1322,6 +1357,52 @@ mod tests {
         }
         assert_eq!(seen.count(), 1, "a tela fica sabendo");
         assert_eq!(state::load(&store)["h-chg"].consent, Consent::Always);
+    }
+
+    /// O aviso do daemon anterior (v7) não some quando o "Remover" volta com
+    /// as sessões mudadas: o `previous` salvo segue no estado novo.
+    #[test]
+    fn remover_com_sessoes_mudadas_mantem_o_aviso_do_daemon_anterior() {
+        use crate::remote::previous::PreviousDaemon;
+        let store = Store::open_in_memory().unwrap();
+        let p = PreviousDaemon {
+            socket: "/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock".into(),
+            alive: 1,
+            held: 0,
+            ids: vec![Uuid::from_u128(1)],
+        };
+        let mut saved = Daemon::from_hello(&listed());
+        if let Daemon::Installed { previous, .. } = &mut saved {
+            *previous = Some(p.clone());
+        }
+        record(&store, &|_, _, _| {}, "h-chg-v7", saved).unwrap();
+        let host = FakeHost {
+            killed: Some(|| {
+                Ok(Reached::Talked {
+                    v: 8,
+                    app: tyba_ptyd::VERSION.into(),
+                    socket: "/tmp/tyba-channel-1000/d.sock".into(),
+                    via: hello_list::Via::Forward,
+                    out: Killed::Changed(vec![session(ID_A)]),
+                })
+            }),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        let err = remove_with(&store, &seen.notify(), "h-chg-v7", &host, &[]).unwrap_err();
+
+        assert_eq!(err.code, "remote.sessions_changed");
+        match daemon_of(&store, "h-chg-v7") {
+            Some(Daemon::Installed {
+                sessions: Some(s),
+                previous,
+                ..
+            }) => {
+                assert_eq!(s.iter().map(|s| s.id).collect::<Vec<_>>(), vec![ID_A]);
+                assert_eq!(previous, Some(p));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Gate do #512 (6).
@@ -2187,6 +2268,54 @@ mod tests {
                 assert_eq!(remove, Some(vec![]));
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Sondas de religação repetidas com `Ask`: a pasta mexida só refaz o
+    /// `hello_list` e grava na primeira, e a pasta que falta só grava o
+    /// `Missing` uma vez. Nada é avisado de novo nem muda de `at_ms`.
+    #[test]
+    fn sondas_repetidas_com_ask_so_gravam_quando_o_estado_muda() {
+        type Case = (&'static str, fn() -> LinkError, usize);
+        let cases: [Case; 2] = [
+            (
+                "h-ag-rep-mm",
+                || LinkError::AgentNotReady(HooksLocated::Mismatch { path: "a".into() }),
+                1,
+            ),
+            (
+                "h-ag-rep-mi",
+                || LinkError::AgentNotReady(HooksLocated::Missing),
+                0,
+            ),
+        ];
+        for (host_id, fail, lists) in cases {
+            let store = Store::open_in_memory().unwrap();
+            with_consent(&store, host_id, Consent::Ask);
+            let host = FakeHost {
+                listed: Some(listed),
+                ..Default::default()
+            };
+            let seen = Seen::default();
+            let probe = || {
+                let calls = Cell::new(0);
+                let err = connect_with(
+                    &store,
+                    &seen.notify(),
+                    host_id,
+                    &host,
+                    &connect_once(fail, &calls),
+                )
+                .unwrap_err();
+                assert!(matches!(err, LinkError::AgentNotReady(_)));
+            };
+            probe();
+            let first = state::load(&store)[host_id].checked.clone().unwrap();
+            probe();
+            probe();
+            assert_eq!(host.calls().len(), lists, "{host_id}: {:?}", host.calls());
+            assert_eq!(seen.count(), 1, "{host_id}: um aviso só");
+            assert_eq!(state::load(&store)[host_id].checked, Some(first));
         }
     }
 

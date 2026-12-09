@@ -444,6 +444,9 @@ fn trust(stream: UnixStream) -> Result<UnixStream, Talk> {
 
 /// Um daemon com `hello` feito, dentro do prazo da conversa.
 struct Talking<'a> {
+    /// O pid que o daemon disse no `hello`: só para comparar com o
+    /// [`crate::daemon::client::DaemonId`] de uma queda; nunca sai daqui.
+    pid: u32,
     out: Deadlined<'a>,
     input: std::io::BufReader<Deadlined<'a>>,
 }
@@ -462,9 +465,9 @@ fn hello(stream: &UnixStream, v: u32, until: Instant) -> Result<Talking<'_>, Tal
     match read_frame::<Reply>(&mut input).map_err(eof_or)? {
         None => Err(Talk::Eof),
         Some(Frame {
-            header: Reply::HelloOk { v: got, .. },
+            header: Reply::HelloOk { v: got, pid },
             ..
-        }) if got == v => Ok(Talking { out, input }),
+        }) if got == v => Ok(Talking { pid, out, input }),
         Some(Frame {
             header: Reply::Error { message, .. },
             ..
@@ -745,6 +748,47 @@ pub(crate) fn kill_all_with(
     let confirmed: std::collections::BTreeSet<Uuid> = confirmed.iter().copied().collect();
     with_daemon(env, alias, expected, &|sockets, v, limit| {
         hello_and_kill_confirmed(sockets, v, limit, &confirmed)
+    })
+}
+
+/// Encerra a sessão `id` no daemon desta versão que a lista, pelo protocolo.
+/// Com `daemon`, só se ele é o mesmo (o da queda). Não exige a pasta de
+/// hooks nem a do agente: matar um PTY não usa nenhuma das duas, e o link
+/// ([`super::link::Links::connect`]) as exige para abrir agente. `true`:
+/// o `kill` foi.
+pub(crate) fn kill_one_with(
+    env: &Env<'_>,
+    alias: &str,
+    expected: &dyn Fn(Target) -> Option<[u8; 32]>,
+    id: Uuid,
+    daemon: Option<crate::daemon::client::DaemonId>,
+) -> Result<Reached<bool>, HelloListError> {
+    with_daemon(env, alias, expected, &|streams, v, limit| {
+        let until = Instant::now() + limit;
+        for stream in streams {
+            let mut talking = hello(stream, v, until)?;
+            let same =
+                daemon.is_none_or(|d| crate::daemon::client::DaemonId::of_hello(talking.pid) == d);
+            if same && talking.list(1)?.iter().any(|p| p.id == id) {
+                talking.kill(2, id)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
+/// [`kill_one_with`] no host de verdade: o fechar da aba de uma sessão de
+/// host caída.
+pub fn kill_one(
+    host: &str,
+    alias: &str,
+    expected: &dyn Fn(Target) -> Option<[u8; 32]>,
+    id: Uuid,
+    daemon: Option<crate::daemon::client::DaemonId>,
+) -> Result<Reached<bool>, HelloListError> {
+    with_real_env(host, alias, |env| {
+        kill_one_with(env, alias, expected, id, daemon)
     })
 }
 
@@ -1168,6 +1212,29 @@ while True:
             )
         }
 
+        fn run_kill_one(
+            &self,
+            id: Uuid,
+            daemon: Option<crate::daemon::client::DaemonId>,
+        ) -> Result<Reached<bool>, HelloListError> {
+            let ssh = self.ssh.clone();
+            let sha = self.binary_sha;
+            kill_one_with(
+                &Env {
+                    make: &move || Command::new(&ssh),
+                    host: "h1",
+                    forward_dir: self.forward_dir.path(),
+                    version: "9.9.9",
+                    deadline: Duration::from_secs(20),
+                    talk_deadline: self.talk_deadline,
+                },
+                "host-de-teste",
+                &move |_| Some(sha),
+                id,
+                daemon,
+            )
+        }
+
         pub(in crate::remote) fn lines(&self, name: &str) -> Vec<String> {
             std::fs::read_to_string(self.state.path().join(name))
                 .unwrap_or_default()
@@ -1289,6 +1356,51 @@ while True:
             HelloList::Listed { sessions, .. } => assert!(sessions.is_empty(), "{sessions:?}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Fechar a aba de uma sessão de host caída: o host falso não tem a
+    /// pasta de hooks nem a do agente, e o `kill` chega assim mesmo; só a
+    /// sessão pedida morre, e um daemon que não é o da queda não recebe nada.
+    #[test]
+    fn kill_one_sem_a_pasta_do_agente_encerra_so_a_sessao_do_daemon_da_queda() {
+        use crate::daemon::client::DaemonId;
+        let daemon = Daemon::start();
+        let a = daemon.spawn_with_token("token-sintetico-a");
+        let b = daemon.spawn_with_token("token-sintetico-b");
+        let host = FakeHost::new("relay");
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let dir = host.home.path().join(".tyba/remote-server");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.starts_with("agent-") || n.starts_with("hooks-")),
+            "{names:?}"
+        );
+
+        let other = DaemonId::of_hello(std::process::id().wrapping_add(1));
+        match host.run_kill_one(a, Some(other)).unwrap() {
+            Reached::Talked { out, .. } => assert!(!out, "outro daemon: nada"),
+            other => panic!("{other:?}"),
+        }
+        let same = DaemonId::of_hello(std::process::id());
+        match host.run_kill_one(a, Some(same)).unwrap() {
+            Reached::Talked { out, .. } => assert!(out),
+            other => panic!("{other:?}"),
+        }
+        host.assert_forward_undone();
+        match host.run().unwrap() {
+            HelloList::Listed { sessions, .. } => {
+                let alive: Vec<_> = sessions.iter().filter(|s| s.alive).map(|s| s.id).collect();
+                assert_eq!(alive, vec![b], "{sessions:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        daemon.kill(b);
     }
 
     /// Gate do #512 (1): a confirmação contou outras sessões que as vivas

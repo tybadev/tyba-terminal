@@ -209,7 +209,8 @@ pub enum Notice {
 }
 
 impl Notice {
-    fn is_wait(&self) -> bool {
+    /// Espera do dono: permissão ou "precisa de você".
+    pub fn is_wait(&self) -> bool {
         matches!(self, Notice::Permission { .. } | Notice::NeedsYou { .. })
     }
 
@@ -245,6 +246,21 @@ pub fn step(
     ) {
         st.subagents = 0;
     }
+    // O replay vem de um `attach` (queda, reinício, "Abrir"). Só o fim do
+    // turno do pai reentregue (`Stop`, `StopFailure`, `SessionEnd`) zera o
+    // contador: o turno acabou, e nenhum subagente dele segura mais a aba.
+    // Nos outros replays a contagem em memória fica; zerá-la faria o
+    // primeiro `SubagentStop` ao vivo, com 2 ou mais subagentes, virar um
+    // "terminou" falso.
+    if replay
+        && !ev.subagent
+        && matches!(
+            ev.hook_event_name.as_str(),
+            "Stop" | "StopFailure" | "SessionEnd"
+        )
+    {
+        st.subagents = 0;
+    }
     let mut notice = None;
     if ev.hook_event_name == "PermissionRequest" {
         st.status = SessionStatus::AwaitingInput {
@@ -275,6 +291,7 @@ pub fn step(
             st.status = SessionStatus::Idle {
                 summary: ev.summary.clone(),
             };
+            st.subagents_working = false;
             notice = Some(Notice::TurnEnded {
                 summary: ev.summary.clone(),
             });
@@ -309,9 +326,11 @@ pub fn step(
             }
         }
         Some(AgentSignal::SubagentEnded) => {
-            if !replay {
-                st.subagents = st.subagents.saturating_sub(1);
-            }
+            // Também no replay: um `SubagentStop` que o app perdeu na queda
+            // chega só assim, e sem descontá-lo a aba fica presa em
+            // "subagentes". Se o app já o tinha visto, o pior é soltar a aba
+            // cedo e sem aviso (o replay não avisa fim de turno).
+            st.subagents = st.subagents.saturating_sub(1);
             if st.subagents == 0
                 && st.subagents_working
                 && matches!(st.status, SessionStatus::Running)
@@ -699,6 +718,59 @@ mod tests {
         let (st, notice) = step(Some(&st), &stop, false);
         assert!(matches!(st.unwrap().status, SessionStatus::Idle { .. }));
         assert!(notice.is_some());
+    }
+
+    /// Depois de uma queda, o `SubagentStop` (ou o `Stop` do pai) que o app
+    /// perdeu chega só como replay: a aba sai de "subagentes", sem aviso.
+    #[test]
+    fn a_replay_after_a_drop_releases_a_held_stop() {
+        let sub_start = with("SubagentStart", |e| e.subagent = true);
+        let sub_stop = with("SubagentStop", |e| e.subagent = true);
+        let stop = with("Stop", |e| e.summary = Some("feito".into()));
+        let (held, _) = run(&[ev("UserPromptSubmit"), sub_start, stop.clone()]);
+        let held = held.unwrap();
+        assert!(held.subagents_working);
+        for last in [sub_stop, stop] {
+            let (st, notice) = step(Some(&held), &last, true);
+            let st = st.unwrap();
+            assert_eq!(
+                st.status,
+                SessionStatus::Idle {
+                    summary: Some("feito".into())
+                },
+                "{last:?}"
+            );
+            assert!(!st.subagents_working);
+            assert_eq!(notice, None, "o replay não avisa fim de turno");
+        }
+    }
+
+    /// Com 2 subagentes, o replay de uma ferramenta de subagente depois da
+    /// queda não zera o contador: o primeiro `SubagentStop` ao vivo não dá
+    /// "terminou", e o segundo solta a aba.
+    #[test]
+    fn a_replay_keeps_the_count_of_two_subagents() {
+        let sub_start = with("SubagentStart", |e| e.subagent = true);
+        let sub_stop = with("SubagentStop", |e| e.subagent = true);
+        let sub_tool = with("PreToolUse", |e| {
+            e.subagent = true;
+            e.tool_name = Some("Read".into());
+        });
+        let stop = with("Stop", |e| e.summary = Some("feito".into()));
+        let (st, _) = run(&[ev("UserPromptSubmit"), sub_start.clone(), sub_start, stop]);
+        let (st, _) = step(st.as_ref(), &sub_tool, true);
+        assert_eq!(st.as_ref().unwrap().subagents, 2);
+        let (st, notice) = step(st.as_ref(), &sub_stop, false);
+        assert_eq!(notice, None, "o primeiro SubagentStop não termina o turno");
+        assert_eq!(st.as_ref().unwrap().status, SessionStatus::Running);
+        let (st, notice) = step(st.as_ref(), &sub_stop, false);
+        assert!(matches!(notice, Some(Notice::TurnEnded { .. })));
+        assert_eq!(
+            st.unwrap().status,
+            SessionStatus::Idle {
+                summary: Some("feito".into())
+            }
+        );
     }
 
     /// Escolha 4 do bloco 9: o fim do turno fica "concluído" até o dono ver

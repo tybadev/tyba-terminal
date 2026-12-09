@@ -157,6 +157,44 @@ pub fn remote_daemon_sockets(tag: &str) -> RemoteSockets {
     );
 }
 
+/// As pastas onde um daemon anterior (v7) do remoto pode estar, puro sobre o
+/// env: a do remoto com linger e sem linger (o v7 pode ter subido antes de
+/// o linger mudar) e a do TYBA de mesa, sem repetição. Nunca um caminho de
+/// quem chama.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn remote_search_dirs(xdg_runtime_dir: Option<PathBuf>, tag: &str, uid: &str) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for lingers in [true, false] {
+        let sockets = remote_sockets(xdg_runtime_dir.clone(), lingers, tag, uid);
+        for socket in std::iter::once(sockets.socket).chain(sockets.desktop) {
+            if let Some(dir) = socket.parent() {
+                if !dirs.iter().any(|d| d == dir) {
+                    dirs.push(dir.to_path_buf());
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// [`remote_search_dirs`] neste servidor. No macOS, só a pasta do app local
+/// (o remoto não depende de linger lá).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn remote_daemon_dirs(tag: &str) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return local_daemon_socket(tag)
+        .parent()
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect();
+    #[cfg(not(target_os = "macos"))]
+    return remote_search_dirs(
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        tag,
+        &current_uid(),
+    );
+}
+
 /// O nome do usuário pelo uid (`getpwuid_r`), nunca pelo `$USER` do env.
 /// Sem nome (conta só no LDAP num binário estático, por exemplo), não há
 /// linger: cai na `/tmp`, que é o lado seguro.
@@ -261,5 +299,20 @@ mod tests {
                 desktop: None,
             }
         );
+    }
+
+    /// O v7 que subiu antes de o linger mudar é procurado nas duas pastas do
+    /// remoto (com e sem linger) e na do TYBA de mesa, seja qual for o linger
+    /// de agora; sem `XDG_RUNTIME_DIR`, só a `/tmp`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn previous_is_searched_with_and_without_linger() {
+        let run = PathBuf::from("/run/user/1000/tyba");
+        let tmp = std::env::temp_dir().join("tyba-channel-1000");
+        assert_eq!(
+            remote_search_dirs(Some(PathBuf::from("/run/user/1000")), "tyba", "1000"),
+            vec![run, tmp.clone()]
+        );
+        assert_eq!(remote_search_dirs(None, "tyba", "1000"), vec![tmp]);
     }
 }
