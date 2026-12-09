@@ -47,7 +47,7 @@ describe("aba de sessão no daemon de um host (R2)", () => {
   const none = new Set<never>();
 
   test("guarda-corpo parcial: agente visto, não dispensado, host sem 'não avisar'", () => {
-    const base = { session: session(), agent: "claude", dismissed: none, quietHosts: new Set<string>() };
+    const base = { session: session(), agent: "claude", dismissed: none, quietHosts: new Set<string>(), seenHosts: new Set<string>() };
     expect(remoteGuardBar(base)).toBe("partial");
     expect(remoteGuardBar({ ...base, agent: null })).toBeNull();
     expect(remoteGuardBar({ ...base, dismissed: new Set(["partial"] as const) })).toBeNull();
@@ -63,7 +63,7 @@ describe("aba de sessão no daemon de um host (R2)", () => {
   // Quadro SshAgenteRemoto, S1: verde com o hook, texto próprio do codex, e a
   // dispensa de uma faixa não cala a outra (escolha 4).
   test("verde com o hook do servidor, codex à parte, dispensa por faixa", () => {
-    const base = { session: session(), agent: "claude", dismissed: none, quietHosts: new Set<string>() };
+    const base = { session: session(), agent: "claude", dismissed: none, quietHosts: new Set<string>(), seenHosts: new Set<string>() };
     const hooked = session({ remote_agent: agent });
     expect(remoteGuardBar({ ...base, session: hooked })).toBe("hooked");
     expect(remoteGuardBar({ ...base, session: hooked, agent: null })).toBe("hooked");
@@ -71,11 +71,11 @@ describe("aba de sessão no daemon de um host (R2)", () => {
     expect(
       remoteGuardBar({ ...base, session: hooked, quietHosts: new Set(["host-build"]) }),
     ).toBe("hooked");
-    expect(
-      remoteGuardBar({ ...base, session: hooked, dismissed: new Set(["hooked"] as const) }),
-    ).toBeNull();
-    // A proteção caiu (sem hook): o âmbar volta mesmo com o verde dispensado.
-    expect(remoteGuardBar({ ...base, dismissed: new Set(["hooked"] as const) })).toBe("partial");
+    // Uma vez por host: vista ali, não volta (nem em outra sessão).
+    const seen = new Set(["host-build"]);
+    expect(remoteGuardBar({ ...base, session: hooked, seenHosts: seen })).toBeNull();
+    // A proteção caiu (sem hook): o âmbar volta mesmo com o verde visto.
+    expect(remoteGuardBar({ ...base, seenHosts: seen })).toBe("partial");
     expect(remoteGuardBar({ ...base, agent: "codex" })).toBe("codex");
     expect(
       remoteGuardBar({ ...base, agent: "codex", dismissed: new Set(["partial"] as const) }),

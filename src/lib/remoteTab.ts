@@ -27,9 +27,10 @@ export function remoteTabGlyph(
  *   então tem o guarda-corpo inteiro — verde, só "Entendi";
  * - `codex`: o codex lá só tem o `pre-push` — âmbar, texto próprio;
  * - `partial`: outro agente visto pela tela, sem hook (decisão 10) — âmbar.
- * Cada faixa some com o próprio "Entendi" (nesta sessão); as âmbar também
- * com "Não avisar em <host>". A dispensa é por faixa: o verde dispensado não
- * cala o âmbar que volta quando a proteção cai (escolha 4).
+ * A verde aparece uma vez por host: o "Entendi" dela é gravado por host
+ * (`seenHosts`, dono, pergunta 5). As âmbar somem com o próprio "Entendi"
+ * (nesta sessão) ou com "Não avisar em <host>". A verde vista não cala a
+ * âmbar que volta quando a proteção cai (escolha 4).
  */
 export type RemoteGuardBar = "hooked" | "codex" | "partial";
 
@@ -39,11 +40,13 @@ export function remoteGuardBar(input: {
   agent: string | null;
   dismissed: ReadonlySet<RemoteGuardBar>;
   quietHosts: ReadonlySet<string>;
+  /** Hosts em que a verde já foi vista ("Entendi"); não volta. */
+  seenHosts: ReadonlySet<string>;
 }): RemoteGuardBar | null {
   const hostId = hostDaemonId(input.session);
   if (!hostId || isFinishedStatus(input.session.status)) return null;
   if (input.session.remote_agent) {
-    return input.dismissed.has("hooked") ? null : "hooked";
+    return input.seenHosts.has(hostId) ? null : "hooked";
   }
   if (!input.agent) return null;
   const bar: RemoteGuardBar = input.agent === "codex" ? "codex" : "partial";

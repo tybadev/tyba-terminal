@@ -1024,6 +1024,10 @@ function revealPane(el: HTMLElement, from: string) {
  * R2). A mesma chave do `guard_quiet_key` do core, que a esquece quando o
  * destino do Host muda. */
 const remoteGuardQuietKey = (hostId: string) => `pref.remote_guard_quiet.${hostId}`;
+// A faixa verde já vista naquele host (S1): conjunto próprio, à parte do
+// "Não avisar" âmbar; o core a esquece junto quando o destino muda.
+const remoteGuardHookedSeenKey = (hostId: string) =>
+  `pref.remote_guard_hooked_seen.${hostId}`;
 
 export default function App() {
   const { t, i18n } = useTranslation();
@@ -4276,36 +4280,46 @@ export default function App() {
   useEffect(() => {
     if (bootReady) refreshRemoteElsewhere();
   }, [bootReady, refreshRemoteElsewhere]);
-  // Decisão 10: "Entendi" vale para a sessão e para a faixa que estava na
-  // tela (S1, escolha 4); "Não avisar em <host>" fica gravado por Host.
+  // Decisão 10: "Entendi" na âmbar vale para a sessão e para a faixa que
+  // estava na tela (S1, escolha 4); "Não avisar em <host>" e o "Entendi" da
+  // verde (uma vez por host) ficam gravados por Host.
   const [guardDismissed, setGuardDismissed] = useState<
     ReadonlyMap<SessionId, ReadonlySet<RemoteGuardBar>>
   >(new Map());
   // Uma chave por Host, que o core esquece quando o destino muda (S3).
   const [guardQuietHosts, setGuardQuietHosts] = useState<ReadonlySet<string>>(new Set());
+  const [guardSeenHosts, setGuardSeenHosts] = useState<ReadonlySet<string>>(new Set());
   // Ordem das leituras e escritas: um "Não avisar" clicado depois que a
   // leitura começou não some quando ela volta (gate do R2).
   const guardQuietSeq = useRef(0);
   const guardQuietWrites = useRef(new Map<string, number>());
+  const guardSeenWrites = useRef(new Map<string, number>());
   useEffect(() => {
     if (!bootReady) return;
     let alive = true;
     const started = ++guardQuietSeq.current;
-    void Promise.all(
-      sshHosts.map((h) =>
-        getPref(remoteGuardQuietKey(h.id))
-          .then((v) => (v === "1" ? h.id : null))
-          .catch(() => null),
-      ),
-    ).then((ids) => {
-      if (!alive) return;
-      setGuardQuietHosts((prev) => {
+    const read = (key: (id: string) => string) =>
+      Promise.all(
+        sshHosts.map((h) =>
+          getPref(key(h.id))
+            .then((v) => (v === "1" ? h.id : null))
+            .catch(() => null),
+        ),
+      );
+    const merge =
+      (writes: Map<string, number>, ids: (string | null)[]) =>
+      (prev: ReadonlySet<string>) => {
         const next = new Set(ids.filter((x): x is string => x !== null));
         for (const id of prev) {
-          if ((guardQuietWrites.current.get(id) ?? 0) > started) next.add(id);
+          if ((writes.get(id) ?? 0) > started) next.add(id);
         }
         return next;
-      });
+      };
+    void read(remoteGuardQuietKey).then((ids) => {
+      if (alive) setGuardQuietHosts(merge(guardQuietWrites.current, ids));
+    });
+    void read(remoteGuardHookedSeenKey).then((ids) => {
+      if (alive) setGuardSeenHosts(merge(guardSeenWrites.current, ids));
     });
     return () => {
       alive = false;
@@ -4315,6 +4329,11 @@ export default function App() {
     guardQuietWrites.current.set(hostId, ++guardQuietSeq.current);
     setGuardQuietHosts((prev) => new Set(prev).add(hostId));
     void setPref(remoteGuardQuietKey(hostId), "1").catch(() => {});
+  }, []);
+  const seenGuardOn = useCallback((hostId: string) => {
+    guardSeenWrites.current.set(hostId, ++guardQuietSeq.current);
+    setGuardSeenHosts((prev) => new Set(prev).add(hostId));
+    void setPref(remoteGuardHookedSeenKey(hostId), "1").catch(() => {});
   }, []);
 
   // R2: a sessão no daemon do TYBA de um Host vira uma aba (`id` nulo: uma
@@ -7247,12 +7266,15 @@ export default function App() {
                   : (s.observed?.agent ?? null),
                 dismissed: guardDismissed.get(s.id) ?? new Set(),
                 quietHosts: guardQuietHosts,
+                seenHosts: guardSeenHosts,
               });
               return bar && daemonHostId
                 ? {
                     bar,
                     onGotIt: () =>
-                      setGuardDismissed((prev) =>
+                      bar === "hooked"
+                        ? seenGuardOn(daemonHostId)
+                        : setGuardDismissed((prev) =>
                         new Map(prev).set(
                           s.id,
                           new Set(prev.get(s.id) ?? []).add(bar),
