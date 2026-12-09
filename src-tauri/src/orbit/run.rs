@@ -10791,9 +10791,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let run = runs.get(id).unwrap();
-            if run.status != RunStatus::Running || Instant::now() > deadline {
+            if run.status != RunStatus::Running {
                 return run;
             }
+            assert!(Instant::now() < deadline, "o run não terminou: {run:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -11394,20 +11395,21 @@ mod tests {
         assert!(runs.stop_one("nao-existe", "p").is_err());
     }
 
-    /// "Encerrar todas as sessões" (D6): o run aberto para (parado, não
-    /// "falhou") e o agente vivo do run já fechado morre; nada vai ao
-    /// "Retomar".
+    /// "Encerrar todas as sessões" (D6): o run do processo para (parado, não
+    /// "falhou") e o agente vivo depois do turno morre; nada vai ao
+    /// "Retomar". O agente do grafo segura o run depois do turno, então o
+    /// run dele também está aberto: espera o turno fechar, não o run.
     #[cfg(unix)]
     #[test]
     fn stop_all_stops_every_run_and_kills_the_live_agents_without_resume() {
         let dir = tempfile::tempdir().unwrap();
         let (runs, host, _app) = pty_runs(dir.path().join("runs"));
-        let closed = runs
+        let held = runs
             .start_now(graph(vec![agent("a", "x")], vec![]), vec![])
             .unwrap();
-        let closed = wait_finished(&runs, &closed.id);
+        let held = wait_orchestrating(&runs, &held.id, "a");
         let agent_session = host.spawned.lock()[0].clone();
-        assert_eq!(closed.live_agents, vec![agent_session.clone()]);
+        assert_eq!(held.live_agents, vec![agent_session.clone()]);
         let open = runs
             .start_now(graph(vec![process("p", "sleep 30")], vec![]), vec![])
             .unwrap();
@@ -11420,7 +11422,8 @@ mod tests {
         assert_eq!(open.nodes["p"].status, NodeStatus::Stopped);
         assert!(!host.pool.is_alive(process_session.parse().unwrap()));
         assert!(host.killed.lock().contains(&agent_session));
-        assert!(runs.get(&closed.id).unwrap().live_agents.is_empty());
+        assert_eq!(runs.get(&held.id).unwrap().status, RunStatus::Stopped);
+        assert!(runs.get(&held.id).unwrap().live_agents.is_empty());
         assert!(runs.interrupted().is_empty(), "{:?}", runs.interrupted());
         assert!(runs.active.lock().is_empty());
     }
@@ -11451,7 +11454,9 @@ mod tests {
         runs.stop_these(&[later.id]);
     }
 
-    /// Run fechado, agente vivo depois do turno: apagar o nó mata a sessão.
+    /// Agente vivo depois do turno: apagar o nó mata a sessão. O agente do
+    /// grafo segura o run depois do turno, então se espera o turno fechar,
+    /// não o run.
     #[cfg(unix)]
     #[test]
     fn stop_one_kills_the_live_agent_of_a_closed_run() {
@@ -11460,7 +11465,7 @@ mod tests {
         let run = runs
             .start_now(graph(vec![agent("a", "x")], vec![]), vec![])
             .unwrap();
-        let run = wait_finished(&runs, &run.id);
+        let run = wait_orchestrating(&runs, &run.id, "a");
         let session = host.spawned.lock()[0].clone();
         assert_eq!(run.live_agents, vec![session.clone()]);
         runs.stop_one(&run.id, "a").unwrap();
@@ -11765,9 +11770,13 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let r = runs.get(run).unwrap();
-            if r.nodes[node].status == want || Instant::now() > deadline {
+            if r.nodes[node].status == want {
                 return r;
             }
+            assert!(
+                Instant::now() < deadline,
+                "{node} não chegou a {want:?}: {r:?}"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -12306,9 +12315,13 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let r = runs.get(run).unwrap();
-            if r.nodes[node].orchestrating || Instant::now() > deadline {
+            if r.nodes[node].orchestrating {
                 return r;
             }
+            assert!(
+                Instant::now() < deadline,
+                "{node} não fechou o turno: {r:?}"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -12500,9 +12513,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let r = runs.get(run).unwrap();
-            if r.settled == want || Instant::now() > deadline {
+            if r.settled == want {
                 return r;
             }
+            assert!(Instant::now() < deadline, "settled não virou {want}: {r:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -16932,9 +16946,13 @@ mod tests {
         loop {
             let r = runs.get(run).unwrap();
             let n = &r.nodes[node];
-            if (n.attempt == attempt && n.status == want) || Instant::now() > deadline {
+            if n.attempt == attempt && n.status == want {
                 return r;
             }
+            assert!(
+                Instant::now() < deadline,
+                "{node} não chegou a {want:?} na tentativa {attempt}: {r:?}"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }
