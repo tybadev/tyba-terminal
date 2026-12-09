@@ -652,28 +652,40 @@ pub(crate) fn remove_with(
     };
     // Falha dos hooks com o "Remover" na linha: continua falha, com as vivas
     // novas para a confirmação reabrir.
-    let hooks_failed = state::load(store)
+    let saved = state::load(store)
         .get(host_id)
         .and_then(|h| h.checked.clone())
-        .and_then(|c| match c.daemon {
-            Daemon::Failed {
-                detail,
-                remove: Some(_),
-            } => Some(detail),
-            _ => None,
-        });
-    let daemon = match hooks_failed {
-        Some(detail) => Daemon::Failed {
+        .map(|c| c.daemon);
+    let daemon = match saved {
+        Some(Daemon::Failed {
+            detail,
+            remove: Some(_),
+        }) => Daemon::Failed {
             detail,
             remove: Some(sessions),
         },
-        None => Daemon::from_hello(&Ok(HelloList::Listed {
-            v,
-            app,
-            socket,
-            via,
-            sessions,
-        })),
+        saved => {
+            let mut daemon = Daemon::from_hello(&Ok(HelloList::Listed {
+                v,
+                app,
+                socket,
+                via,
+                sessions,
+            }));
+            // O daemon anterior (v7) que a última conferência achou segue
+            // lá: o aviso dele não some até a próxima conferência.
+            if let (
+                Daemon::Installed { previous, .. },
+                Some(Daemon::Installed {
+                    previous: was @ Some(_),
+                    ..
+                }),
+            ) = (&mut daemon, saved)
+            {
+                *previous = was;
+            }
+            daemon
+        }
     };
     record(store, notify, host_id, daemon)?;
     Err(AppError::new("remote.sessions_changed"))
@@ -1345,6 +1357,52 @@ mod tests {
         }
         assert_eq!(seen.count(), 1, "a tela fica sabendo");
         assert_eq!(state::load(&store)["h-chg"].consent, Consent::Always);
+    }
+
+    /// O aviso do daemon anterior (v7) não some quando o "Remover" volta com
+    /// as sessões mudadas: o `previous` salvo segue no estado novo.
+    #[test]
+    fn remover_com_sessoes_mudadas_mantem_o_aviso_do_daemon_anterior() {
+        use crate::remote::previous::PreviousDaemon;
+        let store = Store::open_in_memory().unwrap();
+        let p = PreviousDaemon {
+            socket: "/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock".into(),
+            alive: 1,
+            held: 0,
+            ids: vec![Uuid::from_u128(1)],
+        };
+        let mut saved = Daemon::from_hello(&listed());
+        if let Daemon::Installed { previous, .. } = &mut saved {
+            *previous = Some(p.clone());
+        }
+        record(&store, &|_, _, _| {}, "h-chg-v7", saved).unwrap();
+        let host = FakeHost {
+            killed: Some(|| {
+                Ok(Reached::Talked {
+                    v: 8,
+                    app: tyba_ptyd::VERSION.into(),
+                    socket: "/tmp/tyba-channel-1000/d.sock".into(),
+                    via: hello_list::Via::Forward,
+                    out: Killed::Changed(vec![session(ID_A)]),
+                })
+            }),
+            ..Default::default()
+        };
+        let seen = Seen::default();
+        let err = remove_with(&store, &seen.notify(), "h-chg-v7", &host, &[]).unwrap_err();
+
+        assert_eq!(err.code, "remote.sessions_changed");
+        match daemon_of(&store, "h-chg-v7") {
+            Some(Daemon::Installed {
+                sessions: Some(s),
+                previous,
+                ..
+            }) => {
+                assert_eq!(s.iter().map(|s| s.id).collect::<Vec<_>>(), vec![ID_A]);
+                assert_eq!(previous, Some(p));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Gate do #512 (6).
