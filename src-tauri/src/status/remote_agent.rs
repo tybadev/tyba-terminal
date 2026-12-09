@@ -162,6 +162,9 @@ pub struct RemoteAgent {
     pub subagents_working: bool,
     /// "compactando contexto" entre o `PreCompact` e o próximo evento.
     pub note: Option<String>,
+    /// O turno acabou e o dono ainda não viu a aba: "concluído" na lateral
+    /// até o `mark_seen`, como a `attention` da sessão local.
+    pub unseen: bool,
     #[serde(skip)]
     subagents: u32,
     /// O resumo do `Stop` segurado enquanto há subagente.
@@ -182,6 +185,7 @@ impl RemoteAgent {
             subagents: 0,
             held_summary: None,
             notified: false,
+            unseen: false,
         }
     }
 
@@ -322,6 +326,16 @@ pub fn step(
     }
     if !is_native_prompt(&st.status) {
         st.tool_name = None;
+    }
+    // O fim do turno (terminou ou falhou) fica "concluído" até o dono ver a
+    // aba; qualquer outro estado o apaga.
+    if matches!(
+        notice,
+        Some(Notice::TurnEnded { .. } | Notice::TurnFailed { .. })
+    ) {
+        st.unseen = true;
+    } else if !matches!(st.status, SessionStatus::Idle { .. }) {
+        st.unseen = false;
     }
     // Escolha 13: o que vem no religar só avisa se é uma espera que este
     // app ainda não avisou; o resto só muda o estado. A marca vale enquanto
@@ -678,6 +692,23 @@ mod tests {
         let (st, notice) = step(Some(&st), &stop, false);
         assert!(matches!(st.unwrap().status, SessionStatus::Idle { .. }));
         assert!(notice.is_some());
+    }
+
+    /// Escolha 4 do bloco 9: o fim do turno fica "concluído" até o dono ver
+    /// a aba (o `mark_seen` limpa) e some quando o agente volta a trabalhar.
+    #[test]
+    fn the_end_of_a_turn_stays_unseen_until_work_resumes() {
+        let stop = with("Stop", |e| e.summary = Some("feito".into()));
+        let (st, _) = run(&[ev("UserPromptSubmit"), stop.clone()]);
+        let st = st.unwrap();
+        assert!(st.unseen);
+        let (st, _) = step(Some(&st), &ev("Notification"), false);
+        assert!(st.unwrap().unseen, "evento que não muda o estado não apaga");
+        let (st, _) = run(&[stop, ev("UserPromptSubmit")]);
+        assert!(!st.unwrap().unseen);
+        let failed = with("StopFailure", |e| e.summary = Some("rate_limit".into()));
+        let (st, _) = run(&[ev("UserPromptSubmit"), failed]);
+        assert!(st.unwrap().unseen);
     }
 
     #[test]

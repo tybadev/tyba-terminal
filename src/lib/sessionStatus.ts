@@ -2,6 +2,7 @@ import type {
   AwaitingReason,
   CanoFailure,
   ObservedAgent,
+  RemoteAgent,
   Session,
   SessionId,
   SessionStatus,
@@ -193,6 +194,22 @@ export const sameObserved = (
   return a.agent === b.agent && a.state === b.state;
 };
 
+/** O estado do agente remoto mudou? Mesmo motivo do [`sameObserved`]: ele
+ *  não mexe no `status` da sessão. */
+export const sameRemoteAgent = (
+  a: RemoteAgent | null | undefined,
+  b: RemoteAgent | null | undefined,
+): boolean => {
+  if (!a || !b) return !a && !b;
+  return (
+    sameSessionStatus(a.status, b.status) &&
+    a.tool_name === b.tool_name &&
+    a.subagents_working === b.subagents_working &&
+    a.note === b.note &&
+    a.unseen === b.unseen
+  );
+};
+
 export const sameCanoFailure = (
   a: CanoFailure | null | undefined,
   b: CanoFailure | null | undefined,
@@ -240,6 +257,7 @@ export const mergeSessionUpdate = (
     sameSessionStatus(current.status, incoming.status) &&
     current.attention === incoming.attention &&
     sameObserved(current.observed, incoming.observed) &&
+    sameRemoteAgent(current.remote_agent, incoming.remote_agent) &&
     current.connection === incoming.connection &&
     sameCanoFailure(current.connection_failure, incoming.connection_failure) &&
     sameAgentUsage(current.agent_usage, incoming.agent_usage) &&
@@ -259,6 +277,7 @@ export const mergeSessionUpdate = (
     status: incoming.status,
     attention: incoming.attention,
     observed: incoming.observed ?? null,
+    remote_agent: incoming.remote_agent ?? null,
     agent_usage: incoming.agent_usage ?? null,
     last_turn: incoming.last_turn ?? null,
     turn_open: incoming.turn_open ?? false,

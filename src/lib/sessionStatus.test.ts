@@ -276,6 +276,27 @@ describe("mergeSessionUpdate e a fase do Cano", () => {
     ...over,
   });
 
+  // SSH fase 2, bloco 9: o estado do agente remoto não mexe no `status` da
+  // sessão; sem a comparação, o evento era descartado como "nada mudou".
+  test("o estado do agente remoto é novidade e chega à sessão", () => {
+    const agent = {
+      status: { state: "awaiting_input", hint: null, reason: "native_prompt" },
+      tool_name: "Bash",
+      subagents_working: false,
+      note: null,
+      unseen: false,
+    } as const;
+    const merged = mergeSessionUpdate(ssh(), ssh({ remote_agent: agent }));
+    expect(merged?.remote_agent).toEqual(agent);
+    expect(mergeSessionUpdate(merged!, ssh({ remote_agent: agent }))).toBeNull();
+    const seen = mergeSessionUpdate(
+      merged!,
+      ssh({ remote_agent: { ...agent, unseen: true } }),
+    );
+    expect(seen?.remote_agent?.unseen).toBe(true);
+    expect(mergeSessionUpdate(merged!, ssh({ remote_agent: null }))?.remote_agent).toBeNull();
+  });
+
   test("mudança de connection é novidade e chega à sessão", () => {
     const merged = mergeSessionUpdate(ssh(), ssh({ connection: "live" }));
     expect(merged?.connection).toBe("live");

@@ -1557,7 +1557,7 @@ print("[notification:%d]" % code)
                     &gate,
                     Instant::now(),
                     |notice| {
-                        notifications.remote_agent(from, "h1", notice);
+                        notifications.remote_inbox(from, "h1", notice);
                     },
                     from,
                     "h1",

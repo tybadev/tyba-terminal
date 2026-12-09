@@ -317,7 +317,8 @@ fn sync_waiting_since(s: &mut Session, now_ms: u64) {
     let waiting = matches!(s.status, SessionStatus::AwaitingInput { .. })
         || s.observed
             .as_ref()
-            .is_some_and(|o| o.state == Some(ObservedState::AwaitingInput));
+            .is_some_and(|o| o.state == Some(ObservedState::AwaitingInput))
+        || s.remote_agent.as_ref().is_some_and(|a| a.waiting());
     s.waiting_since_ms = match (waiting, s.waiting_since_ms) {
         (true, Some(since)) => Some(since),
         (true, None) => Some(now_ms),
@@ -1007,7 +1008,8 @@ impl SessionManager {
             }
             None => session,
         };
-        crate::remote::agent_events::adopted(&app, id, &agent_host, notices);
+        let waiting = session.remote_agent.as_ref().is_some_and(|a| a.waiting());
+        crate::remote::agent_events::adopted(&app, id, &agent_host, notices, waiting);
         self.as_registered(exit.registered(session))
     }
 
@@ -1557,7 +1559,11 @@ impl SessionManager {
         host_id: &str,
         event: &crate::status::remote_agent::RemoteEvent,
         replay: bool,
-    ) -> Option<(Option<Session>, Option<crate::status::remote_agent::Notice>)> {
+    ) -> Option<(
+        Option<Session>,
+        Option<crate::status::remote_agent::Notice>,
+        bool,
+    )> {
         let mut sessions = self.sessions.write();
         let mut pending = self.pending_remote_agent.lock();
         // Ainda não registrada, ou registrada e à espera da adoção: guarda,
@@ -1582,13 +1588,16 @@ impl SessionManager {
         if !matches!(&s.kind, SessionKind::Remote { host_id: h } if h == host_id) {
             return None;
         }
+        let was_waiting = s.remote_agent.as_ref().is_some_and(|a| a.waiting());
         let (next, notice) =
             crate::status::remote_agent::step(s.remote_agent.as_ref(), event, replay);
+        let left_wait = was_waiting && !next.as_ref().is_some_and(|a| a.waiting());
         if s.remote_agent == next {
-            return Some((None, notice));
+            return Some((None, notice, left_wait));
         }
         s.remote_agent = next;
-        Some((Some(s.clone()), notice))
+        sync_waiting_since(s, crate::approvals::now_ms());
+        Some((Some(s.clone()), notice, left_wait))
     }
 
     /// Aplica, na ordem, o `Agent` que chegou antes do registro da sessão
@@ -1623,6 +1632,7 @@ impl SessionManager {
             s.remote_agent = next;
             notices.extend(notice);
         }
+        sync_waiting_since(s, crate::approvals::now_ms());
         let changed = (s.remote_agent != before).then(|| s.clone());
         (changed, notices)
     }
@@ -1643,6 +1653,16 @@ impl SessionManager {
             crate::agent::asking::on_status(app, id, &session.status);
             crate::agent::prompt_queue::on_status(app, id, &prev, &session.status);
             crate::notifications::record(app, |n| n.status_changed(Some(&prev), &session));
+            // O PTY da aba de host saiu: a espera remota que estava aberta
+            // no Inbox deixa de estar.
+            if matches!(session.kind, SessionKind::Remote { .. })
+                && matches!(
+                    session.status,
+                    SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+                )
+            {
+                crate::notifications::record(app, |n| n.remote_waits_settled(id));
+            }
         }
     }
 
@@ -2190,14 +2210,25 @@ impl SessionManager {
     }
 
     pub fn mark_seen(&self, app: &AppHandle, id: SessionId) {
-        let mut sessions = self.sessions.write();
-        if let Some(s) = sessions.get_mut(&id) {
-            if !s.attention {
-                return;
-            }
-            s.attention = false;
-            emit_status(app, s);
+        if let Some(s) = self.apply_seen(id) {
+            emit_status(app, &s);
         }
+    }
+
+    /// A mutação do `mark_seen`, sem IPC: apaga a atenção da sessão e o
+    /// "concluído" do agente remoto. `None` quando nada mudou.
+    fn apply_seen(&self, id: SessionId) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        let remote_unseen = s.remote_agent.as_ref().is_some_and(|a| a.unseen);
+        if !s.attention && !remote_unseen {
+            return None;
+        }
+        s.attention = false;
+        if let Some(agent) = s.remote_agent.as_mut() {
+            agent.unseen = false;
+        }
+        Some(s.clone())
     }
 
     pub fn dispose(&self, pty_pool: &SharedPtyPool, id: SessionId) {
@@ -4817,7 +4848,7 @@ echo beta
             .is_none());
         assert!(manager.get(local.id).unwrap().remote_agent.is_none());
 
-        let (changed, notice) = manager
+        let (changed, notice, _) = manager
             .apply_remote_agent(remote.id, "h1", &ask, false)
             .unwrap();
         assert!(changed.unwrap().remote_agent.unwrap().waiting());
@@ -4906,6 +4937,39 @@ echo beta
         assert!(manager.get(remote.id).unwrap().remote_agent.is_some());
         manager.apply_status(remote.id, SessionStatus::Exited { code: 0 });
         assert!(manager.get(remote.id).unwrap().remote_agent.is_none());
+    }
+
+    /// Bloco 9: a espera remota marca o `waiting_since_ms` (o relógio da
+    /// lateral) e o fim do turno fica "concluído" até o `mark_seen`.
+    #[test]
+    fn a_remote_wait_starts_the_clock_and_the_end_of_turn_waits_to_be_seen() {
+        use crate::status::remote_agent::RemoteEvent;
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let remote = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        manager.sessions.write().insert(remote.id, remote.clone());
+        let ask = RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        let stop = RemoteEvent::clean("Stop", None, None, false, None).unwrap();
+        let (_, _, left) = manager
+            .apply_remote_agent(remote.id, "h1", &ask, false)
+            .unwrap();
+        assert!(!left);
+        assert!(manager.get(remote.id).unwrap().waiting_since_ms.is_some());
+        let (changed, _, left) = manager
+            .apply_remote_agent(remote.id, "h1", &stop, false)
+            .unwrap();
+        assert!(left, "o fim do turno saiu da espera");
+        let s = changed.unwrap();
+        assert_eq!(s.waiting_since_ms, None);
+        assert!(s.remote_agent.as_ref().unwrap().unseen);
+        let seen = manager.apply_seen(remote.id).unwrap();
+        assert!(!seen.remote_agent.unwrap().unseen);
+        assert!(manager.apply_seen(remote.id).is_none());
     }
 
     /// O pendente que passou do TTL não é adotado: é de um "Abrir" que não

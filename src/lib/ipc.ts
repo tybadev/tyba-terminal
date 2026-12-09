@@ -80,6 +80,22 @@ export interface ObservedAgent {
 
 export type ObservedWait = "permission" | "question" | "auth";
 
+/**
+ * O agente de uma aba de host, pelo hook do servidor (SSH fase 2). Espelha
+ * `RemoteAgent` do core: fato de hook, à parte do palpite de tela
+ * (`observed`) e do status do processo (`status`). Só memória no core.
+ */
+export interface RemoteAgent {
+  /** Os mesmos estados e motivos do local. */
+  status: SessionStatus;
+  /** A ferramenta do pedido de permissão aberto; só o nome. */
+  tool_name: string | null;
+  subagents_working: boolean;
+  note: string | null;
+  /** O turno acabou e o dono ainda não viu a aba ("concluído"). */
+  unseen: boolean;
+}
+
 export interface Session {
   id: SessionId;
   kind: SessionKind;
@@ -97,6 +113,9 @@ export interface Session {
   agent_conversation_id?: string | null;
   /** Nunca vem do banco: é derivado da tela de agora. */
   observed?: ObservedAgent | null;
+  /** Só na aba de host com o claude aberto pelo TYBA: o estado que o hook
+   * do servidor mandou. Nunca vem do banco. */
+  remote_agent?: RemoteAgent | null;
   /** Modelo ativo que o agente declarou no último hook do fio principal.
    * Só em memória no core: ausente depois de reiniciar o app. */
   agent_model?: string | null;

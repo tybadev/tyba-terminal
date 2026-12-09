@@ -71,8 +71,15 @@ impl OsNoticeGate {
 
 static OS_GATE: LazyLock<OsNoticeGate> = LazyLock::new(OsNoticeGate::default);
 
+/// O que o Inbox faz com o evento: a espera remota aberta saiu
+/// (`Settle`: a linha pendente deixa de estar) e o aviso novo (`Notice`).
+pub(crate) enum Inbox<'a> {
+    Settle,
+    Notice(&'a Notice),
+}
+
 /// O que o evento muda: o estado em memória da sessão `Remote` deste host
-/// e, quando há aviso, a linha do Inbox (`record`). Devolve a sessão a
+/// e o Inbox (`record`: primeiro a espera que saiu, depois o aviso). Devolve a sessão a
 /// emitir (se mudou) e o aviso do SO, se o `gate` deixa. Sessão que não é
 /// desta origem: nada. `now` é o instante do evento, para o `gate`.
 #[allow(clippy::too_many_arguments)]
@@ -80,17 +87,22 @@ pub(crate) fn settle(
     sessions: &SessionManager,
     gate: &OsNoticeGate,
     now: Instant,
-    record: impl FnOnce(&Notice),
+    mut record: impl FnMut(Inbox<'_>),
     id: SessionId,
     host_id: &str,
     event: &RemoteEvent,
     replay: bool,
 ) -> (Option<Session>, Option<Notice>) {
-    let Some((changed, notice)) = sessions.apply_remote_agent(id, host_id, event, replay) else {
+    let Some((changed, notice, left_wait)) =
+        sessions.apply_remote_agent(id, host_id, event, replay)
+    else {
         return (None, None);
     };
+    if left_wait {
+        record(Inbox::Settle);
+    }
     let notice = notice.filter(|notice| {
-        record(notice);
+        record(Inbox::Notice(notice));
         gate.admit(id, now)
     });
     (changed, notice)
@@ -98,7 +110,12 @@ pub(crate) fn settle(
 
 /// Os avisos que o replay guardado antes do registro deixou (o "Abrir":
 /// o replay chega antes de a sessão existir aqui), pelo mesmo caminho.
-pub fn adopted(app: &AppHandle, id: SessionId, host_id: &str, notices: Vec<Notice>) {
+/// `waiting`: a aba ainda espera depois do replay; senão uma espera que
+/// ficou pendente no Inbox (de antes do "Abrir") deixa de estar.
+pub fn adopted(app: &AppHandle, id: SessionId, host_id: &str, notices: Vec<Notice>, waiting: bool) {
+    if !waiting {
+        crate::notifications::record(app, |n| n.remote_waits_settled(id));
+    }
     for notice in notices {
         crate::notifications::record(app, |n| n.remote_agent(id, host_id, &notice));
         if OS_GATE.admit(id, Instant::now()) {
@@ -118,7 +135,7 @@ fn deliver(app: &AppHandle, host_id: &str, id: SessionId, event: &AgentEvent, re
         &state.sessions,
         &OS_GATE,
         Instant::now(),
-        |notice| crate::notifications::record(app, |n| n.remote_agent(id, host_id, notice)),
+        |op| crate::notifications::record(app, |n| n.remote_inbox(id, host_id, op)),
         id,
         host_id,
         &event,

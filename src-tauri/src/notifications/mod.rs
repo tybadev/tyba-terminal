@@ -612,13 +612,41 @@ impl Notifications {
             .unwrap_or(false)
     }
 
+    /// O que o tratador remoto manda ao Inbox ([`crate::remote::agent_events::Inbox`]).
+    pub(crate) fn remote_inbox(
+        &self,
+        session_id: SessionId,
+        host_id: &str,
+        op: crate::remote::agent_events::Inbox<'_>,
+    ) -> bool {
+        match op {
+            crate::remote::agent_events::Inbox::Settle => self.remote_waits_settled(session_id),
+            crate::remote::agent_events::Inbox::Notice(notice) => {
+                self.remote_agent(session_id, host_id, notice)
+            }
+        }
+    }
+
+    /// A espera remota da sessão saiu (o agente seguiu, a aba saiu): a linha
+    /// pendente vira histórico, como o `native_prompt_settled`. Ninguém
+    /// decide daqui: só deixa de estar em "Precisa de você".
+    pub fn remote_waits_settled(&self, session_id: SessionId) -> bool {
+        self.store
+            .settle_remote_waits(session_id)
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
     /// O aviso do agente de uma aba de host (SSH fase 2, bloco 7), nas
     /// mesmas transições do local: espera (permissão, "precisa de você"), fim
     /// de turno e falha. O resumo já chega limpo e redigido (o mesmo texto
-    /// do aviso do SO) e é redigido de novo ao gravar. Toda linha remota,
-    /// pedido inclusive, passa pelo teto da sessão: um processo no servidor
-    /// pode mandar espera em laço, e a linha nunca fica `pending` (ninguém
-    /// decide daqui), então o teto não perde decisão.
+    /// do aviso do SO) e é redigido de novo ao gravar. A espera fica
+    /// `pending` (em "Precisa de você") até o agente sair dela
+    /// ([`Self::remote_waits_settled`]); uma espera nova fecha a anterior.
+    /// Só "Ir": ninguém decide daqui, e o card não tem ação de pedido. Toda
+    /// linha remota, pedido inclusive, passa pelo teto da sessão: um processo
+    /// no servidor pode mandar espera em laço, e a linha remota não carrega
+    /// decisão que o teto pudesse perder.
     pub fn remote_agent(
         &self,
         session_id: SessionId,
@@ -655,12 +683,16 @@ impl Notifications {
             ),
         };
         e.category = category;
+        e.pending = category == NotificationCategory::Request;
         e.detail = detail.map(|d| redacted(&d));
         e.remote = Some(RemoteInfo {
             host_id: host_id.to_string(),
             event: event.to_string(),
             tool_name: tool_name.map(|t| redacted(&t)),
         });
+        if e.pending {
+            self.remote_waits_settled(session_id);
+        }
         self.insert_capped(&e)
     }
 
@@ -1939,7 +1971,13 @@ mod tests {
             &n.sessions,
             &Default::default(),
             std::time::Instant::now(),
-            |notice| wrote = n.remote_agent(id, "h1", notice),
+            |op| {
+                let notice = matches!(op, crate::remote::agent_events::Inbox::Notice(_));
+                let w = n.remote_inbox(id, "h1", op);
+                if notice {
+                    wrote = w;
+                }
+            },
             id,
             "h1",
             event,
@@ -1982,10 +2020,13 @@ mod tests {
         assert!(!detail.contains("SYNTHETICFAKE"), "{detail}");
         assert!(detail.contains("e pronto"), "{detail}");
         assert_eq!(row.category, NotificationCategory::Request);
-        // Só "Ir": nunca pendente, nunca o tipo do prompt nativo (o do "Negar"),
-        // nunca comando.
-        assert!(!row.pending);
+        // Só "Ir": a espera fica pendente ("Precisa de você"), mas sem
+        // pedido do TYBA, sem o tipo do prompt nativo (o do "Negar") e sem
+        // comando.
+        assert!(row.pending);
         assert_eq!(row.approval_id, None);
+        assert_eq!(row.decision, None);
+        assert_eq!(row.risk, None);
         assert_eq!(row.command, None);
         assert_ne!(row.kind, NotificationKind::NativeApproval);
         let remote = row.remote.as_ref().unwrap();
@@ -2002,6 +2043,39 @@ mod tests {
         assert_eq!(remote.event, "permission");
         assert_eq!(remote.tool_name.as_deref(), Some("Bash"));
         assert_eq!(rows[0].command, None);
+        // A espera nova fecha a anterior: só uma pendente por aba.
+        assert!(rows[0].pending);
+        assert!(!rows[1].pending);
+        // O pedido remoto pendente não conta no selo do Dock nem pede
+        // atenção crítica: não é pedido do TYBA.
+        assert_eq!(attention_count(&rows), 0);
+        assert_eq!(attention_level(&rows[0]), None);
+
+        // O agente seguiu: a espera sai de "Precisa de você", sem decisão.
+        let ran = RemoteEvent::clean("PostToolUse", None, Some("Bash"), false, None).unwrap();
+        assert!(!remote_event(&n, session.id, &ran, false));
+        let rows = remote_rows(&store);
+        assert!(
+            rows.iter().all(|r| !r.pending && r.decision.is_none()),
+            "{rows:?}"
+        );
+    }
+
+    /// O fim de turno que chega com a espera aberta fecha a espera e grava
+    /// a linha do turno, que nunca fica pendente.
+    #[test]
+    fn fim_de_turno_remoto_fecha_a_espera_e_nao_fica_pendente() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let perm =
+            RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        let stop = RemoteEvent::clean("Stop", None, None, false, Some("pronto")).unwrap();
+        assert!(remote_event(&n, session.id, &perm, false));
+        assert!(remote_event(&n, session.id, &stop, false));
+        let rows = remote_rows(&store);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| !r.pending), "{rows:?}");
+        assert_eq!(rows[0].remote.as_ref().unwrap().event, "turn_ended");
     }
 
     #[test]
@@ -2038,7 +2112,7 @@ mod tests {
                 &gate,
                 now,
                 |notice| {
-                    n.remote_agent(session.id, "h1", notice);
+                    n.remote_inbox(session.id, "h1", notice);
                 },
                 session.id,
                 "h1",
@@ -2071,7 +2145,7 @@ mod tests {
             &n.sessions,
             &Default::default(),
             std::time::Instant::now(),
-            |notice| wrote = n.remote_agent(session.id, "h2", notice),
+            |op| wrote = n.remote_inbox(session.id, "h2", op),
             session.id,
             "h2",
             &perm,

@@ -4619,6 +4619,17 @@ impl Store {
 
     /// Fecha a entrada `native_approval` sem veredito (`decision` nulo): o
     /// pedido do plugin, que não tem sinal de aprovação nem de negativa.
+    /// A espera remota da sessão saiu: as linhas `remote_agent` pendentes
+    /// dela deixam de estar, sem decisão.
+    pub fn settle_remote_waits(&self, session_id: SessionId) -> Result<usize, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "UPDATE notification SET pending = 0
+             WHERE session_id = ?1 AND kind = 'remote_agent' AND pending = 1",
+            params![session_id.to_string()],
+        )?)
+    }
+
     pub fn settle_native_notification(&self, inferred_id: i64) -> Result<usize, StoreError> {
         let conn = self.conn.lock();
         Ok(conn.execute(
