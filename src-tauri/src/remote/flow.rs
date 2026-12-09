@@ -27,7 +27,7 @@ use super::locate::{self, LocateError, Located, Target};
 use super::state::{self, Checked, Consent, Daemon, HostDaemon, Offer};
 use crate::error::AppError;
 use crate::session::store::Store;
-use crate::session::SessionId;
+use crate::session::{RemoteInstall, SessionId};
 
 /// Uma sessão integrada logou num host sem o daemon desta versão, e o dono
 /// ainda não respondeu: o cartão de consentimento no pane.
@@ -111,6 +111,10 @@ fn now_ms() -> i64 {
 /// Quem fica sabendo de cada gravação: `(host_id, estado, installed_in)`.
 /// Em produção, o [`EVENT_CHANGED`] para o webview.
 pub(crate) type Notify<'a> = &'a dyn Fn(&str, &HostDaemon, Option<SessionId>);
+
+/// A fase da instalação do agente no connect (quadro S5), para as abas do
+/// host. Em produção, [`crate::session::SessionManager::set_remote_install`].
+pub(crate) type Phase<'a> = &'a dyn Fn(Option<RemoteInstall>);
 
 fn webview<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -903,13 +907,18 @@ pub fn connect_link(
     host_id: &str,
     alias: &str,
 ) -> Result<Arc<super::link::Link>, super::link::LinkError> {
+    let sessions = &app.state::<crate::AppState>().sessions;
+    let phase = |install| sessions.set_remote_install(app, host_id, install);
     let link = connect_with(
         store,
         &webview(app),
+        &phase,
         host_id,
         &RealHost::new(app, host_id, alias),
         &|| links.connect(host_id, alias),
     )?;
+    // Ligou: uma falha de instalação de antes (S5b) não vale mais.
+    phase(None);
     // O estado do agente dos PTYs deste host (SSH fase 2, bloco 7): antes de
     // qualquer `attach` pelo link.
     link.client()
@@ -923,9 +932,13 @@ pub fn connect_link(
 /// uma nova tentativa. Sem ele, ou com a pasta mexida, a tela do host passa
 /// a mostrar o que falta ("Instalar", ou a falha com "Remover"), sem
 /// esperar um "Conferir de novo".
+///
+/// `phase` (quadro S5) só ouve quando o connect de fato instala: `Installing`
+/// antes, `Failed` com o motivo redigido, `None` quando a pasta ficou pronta.
 pub(crate) fn connect_with<T>(
     store: &Store,
     notify: Notify<'_>,
+    phase: Phase<'_>,
     host_id: &str,
     host: &dyn Host,
     connect: &dyn Fn() -> Result<T, super::link::LinkError>,
@@ -953,11 +966,20 @@ pub(crate) fn connect_with<T>(
             return Err(err);
         }
         // A falha já foi gravada e avisada (`Failed`) no caminho.
+        phase(Some(RemoteInstall::Installing));
         let installed = install_and_check(store, notify, host_id, host);
         drop(busy);
         return match installed {
-            Ok(_) => connect(),
-            Err(_) => Err(err),
+            Ok(_) => {
+                phase(None);
+                connect()
+            }
+            Err(e) => {
+                phase(Some(RemoteInstall::Failed {
+                    detail: e.params.get("detail").cloned().unwrap_or_default(),
+                }));
+                Err(err)
+            }
         };
     }
     // Cada sonda de religação passa aqui: o estado só é gravado (e a tela
@@ -2166,6 +2188,111 @@ mod tests {
         }
     }
 
+    /// Guarda cada fase da instalação que o connect avisa (quadro S5).
+    #[derive(Default)]
+    struct Phases(RefCell<Vec<Option<RemoteInstall>>>);
+
+    impl Phases {
+        fn phase(&self) -> impl Fn(Option<RemoteInstall>) + '_ {
+            |p| self.0.borrow_mut().push(p)
+        }
+        fn all(&self) -> Vec<Option<RemoteInstall>> {
+            self.0.borrow().clone()
+        }
+    }
+
+    /// S5a: o connect que instala avisa "instalando" antes e limpa depois.
+    #[test]
+    fn s5_connect_que_instala_avisa_instalando_e_limpa() {
+        let store = Store::open_in_memory().unwrap();
+        with_consent(&store, "h-s5-ok", Consent::Always);
+        let host = ready_host();
+        let phases = Phases::default();
+        let calls = Cell::new(0);
+        let got = connect_with(
+            &store,
+            &|_, _, _| {},
+            &phases.phase(),
+            "h-s5-ok",
+            &host,
+            &connect_once(|| LinkError::AgentNotReady(HooksLocated::Missing), &calls),
+        );
+        assert_eq!(got.unwrap(), "link");
+        assert_eq!(phases.all(), vec![Some(RemoteInstall::Installing), None]);
+    }
+
+    /// S5: agente já instalado e íntegro (o link liga de primeira), ou sem
+    /// consentimento para instalar: nenhuma fase é avisada.
+    #[test]
+    fn s5_connect_sem_instalar_nao_avisa_fase() {
+        let store = Store::open_in_memory().unwrap();
+        with_consent(&store, "h-s5-pronto", Consent::Always);
+        let host = FakeHost::default();
+        let phases = Phases::default();
+        let got = connect_with(
+            &store,
+            &|_, _, _| {},
+            &phases.phase(),
+            "h-s5-pronto",
+            &host,
+            &|| Ok::<_, LinkError>("link"),
+        );
+        assert_eq!(got.unwrap(), "link");
+        assert!(host.calls().is_empty());
+
+        with_consent(&store, "h-s5-ask", Consent::Ask);
+        let calls = Cell::new(0);
+        let err = connect_with(
+            &store,
+            &|_, _, _| {},
+            &phases.phase(),
+            "h-s5-ask",
+            &host,
+            &connect_once(|| LinkError::AgentNotReady(HooksLocated::Missing), &calls),
+        )
+        .unwrap_err();
+        assert!(matches!(err, LinkError::AgentNotReady(_)));
+        assert!(phases.all().is_empty(), "{:?}", phases.all());
+    }
+
+    /// S5b: a instalação que falha deixa a fase em falha, com o motivo
+    /// redigido do host, e não tenta ligar de novo.
+    #[test]
+    fn s5_connect_com_instalacao_que_falha_avisa_falha_com_motivo() {
+        let store = Store::open_in_memory().unwrap();
+        with_consent(&store, "h-s5-falha", Consent::Always);
+        let host = FakeHost {
+            hooks_installed: Some(|| {
+                Err(InstallFail::Failed(
+                    "sha256 não confere depois do envio".into(),
+                ))
+            }),
+            ..ready_host()
+        };
+        let phases = Phases::default();
+        let calls = Cell::new(0);
+        let err = connect_with(
+            &store,
+            &|_, _, _| {},
+            &phases.phase(),
+            "h-s5-falha",
+            &host,
+            &connect_once(|| LinkError::AgentNotReady(HooksLocated::Missing), &calls),
+        )
+        .unwrap_err();
+        assert!(matches!(err, LinkError::AgentNotReady(_)));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            phases.all(),
+            vec![
+                Some(RemoteInstall::Installing),
+                Some(RemoteInstall::Failed {
+                    detail: "sha256 não confere depois do envio".into()
+                }),
+            ]
+        );
+    }
+
     /// (b) Com "Sempre" ou "Instalar" desta versão, o connect instala a pasta
     /// que falta pelo caminho do login e segue.
     #[test]
@@ -2186,6 +2313,7 @@ mod tests {
             let got = connect_with(
                 &store,
                 &seen.notify(),
+                &|_| {},
                 &host_id,
                 &host,
                 &connect_once(|| LinkError::AgentNotReady(HooksLocated::Missing), &calls),
@@ -2223,6 +2351,7 @@ mod tests {
             let err = connect_with(
                 &store,
                 &seen.notify(),
+                &|_| {},
                 host_id,
                 &host,
                 &connect_once(|| LinkError::AgentNotReady(HooksLocated::Missing), &calls),
@@ -2251,6 +2380,7 @@ mod tests {
         let err = connect_with(
             &store,
             &seen.notify(),
+            &|_| {},
             "h-ag-mm",
             &host,
             &connect_once(
@@ -2302,6 +2432,7 @@ mod tests {
                 let err = connect_with(
                     &store,
                     &seen.notify(),
+                    &|_| {},
                     host_id,
                     &host,
                     &connect_once(fail, &calls),
@@ -2349,6 +2480,7 @@ mod tests {
         let err = connect_with(
             &store,
             &seen.notify(),
+            &|_| {},
             "h-ag-tr",
             &host,
             &connect_once(|| LinkError::AgentNotReady(HooksLocated::Missing), &calls),
@@ -2371,6 +2503,7 @@ mod tests {
         let err = connect_with(
             &store,
             &seen.notify(),
+            &|_| {},
             "h-ag-x",
             &host,
             &connect_once(|| LinkError::HooksNotReady(HooksLocated::Missing), &calls),
