@@ -245,6 +245,13 @@ pub fn step(
     ) {
         st.subagents = 0;
     }
+    // O replay vem de um `attach` (queda, reinício, "Abrir"): o que houve
+    // no meio se perdeu, e o contador de antes não vale. O replay não conta
+    // subagentes: zera, e um `Stop` ou `SubagentStop` reentregue solta a
+    // aba em vez de prendê-la em "subagentes" até o próximo prompt.
+    if replay {
+        st.subagents = 0;
+    }
     let mut notice = None;
     if ev.hook_event_name == "PermissionRequest" {
         st.status = SessionStatus::AwaitingInput {
@@ -275,6 +282,7 @@ pub fn step(
             st.status = SessionStatus::Idle {
                 summary: ev.summary.clone(),
             };
+            st.subagents_working = false;
             notice = Some(Notice::TurnEnded {
                 summary: ev.summary.clone(),
             });
@@ -699,6 +707,31 @@ mod tests {
         let (st, notice) = step(Some(&st), &stop, false);
         assert!(matches!(st.unwrap().status, SessionStatus::Idle { .. }));
         assert!(notice.is_some());
+    }
+
+    /// Depois de uma queda, o `SubagentStop` (ou o `Stop` do pai) que o app
+    /// perdeu chega só como replay: a aba sai de "subagentes", sem aviso.
+    #[test]
+    fn a_replay_after_a_drop_releases_a_held_stop() {
+        let sub_start = with("SubagentStart", |e| e.subagent = true);
+        let sub_stop = with("SubagentStop", |e| e.subagent = true);
+        let stop = with("Stop", |e| e.summary = Some("feito".into()));
+        let (held, _) = run(&[ev("UserPromptSubmit"), sub_start, stop.clone()]);
+        let held = held.unwrap();
+        assert!(held.subagents_working);
+        for last in [sub_stop, stop] {
+            let (st, notice) = step(Some(&held), &last, true);
+            let st = st.unwrap();
+            assert_eq!(
+                st.status,
+                SessionStatus::Idle {
+                    summary: Some("feito".into())
+                },
+                "{last:?}"
+            );
+            assert!(!st.subagents_working);
+            assert_eq!(notice, None, "o replay não avisa fim de turno");
+        }
     }
 
     /// Escolha 4 do bloco 9: o fim do turno fica "concluído" até o dono ver
