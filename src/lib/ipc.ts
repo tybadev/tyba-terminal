@@ -57,6 +57,15 @@ export interface CanoFailure {
   detail: string;
 }
 
+/**
+ * A instalação do agente do TYBA que o connect de uma aba de host faz quando
+ * ele falta (quadro S5). Espelha `RemoteInstall` do core; `detail` já
+ * redigido, vazio quando não há texto do host.
+ */
+export type RemoteInstall =
+  | { state: "installing" }
+  | { state: "failed"; detail: string };
+
 /** O que a tela sugere. Espelha `ObservedState` do core. */
 export type ObservedState = "running" | "awaiting_input" | "idle";
 
@@ -116,6 +125,9 @@ export interface Session {
   /** Só na aba de host com o claude aberto pelo TYBA: o estado que o hook
    * do servidor mandou. Nunca vem do banco. */
   remote_agent?: RemoteAgent | null;
+  /** S5: só na aba de host, enquanto o connect instala o agente ou depois
+   * de falhar. Nunca vem do banco. */
+  remote_install?: RemoteInstall | null;
   /** Modelo ativo que o agente declarou no último hook do fio principal.
    * Só em memória no core: ausente depois de reiniciar o app. */
   agent_model?: string | null;

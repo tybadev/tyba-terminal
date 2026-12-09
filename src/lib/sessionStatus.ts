@@ -1,6 +1,7 @@
 import type {
   AwaitingReason,
   CanoFailure,
+  RemoteInstall,
   ObservedAgent,
   RemoteAgent,
   Session,
@@ -212,6 +213,16 @@ export const sameRemoteAgent = (
   );
 };
 
+/** S5: a fase da instalação do agente na aba de host. */
+const sameRemoteInstall = (
+  a: RemoteInstall | null | undefined,
+  b: RemoteInstall | null | undefined,
+): boolean => {
+  if (!a || !b) return !a && !b;
+  if (a.state !== b.state) return false;
+  return a.state !== "failed" || b.state !== "failed" || a.detail === b.detail;
+};
+
 export const sameCanoFailure = (
   a: CanoFailure | null | undefined,
   b: CanoFailure | null | undefined,
@@ -260,6 +271,7 @@ export const mergeSessionUpdate = (
     current.attention === incoming.attention &&
     sameObserved(current.observed, incoming.observed) &&
     sameRemoteAgent(current.remote_agent, incoming.remote_agent) &&
+    sameRemoteInstall(current.remote_install, incoming.remote_install) &&
     current.connection === incoming.connection &&
     sameCanoFailure(current.connection_failure, incoming.connection_failure) &&
     sameAgentUsage(current.agent_usage, incoming.agent_usage) &&
@@ -280,6 +292,7 @@ export const mergeSessionUpdate = (
     attention: incoming.attention,
     observed: incoming.observed ?? null,
     remote_agent: incoming.remote_agent ?? null,
+    remote_install: incoming.remote_install ?? null,
     agent_usage: incoming.agent_usage ?? null,
     last_turn: incoming.last_turn ?? null,
     turn_open: incoming.turn_open ?? false,

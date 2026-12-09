@@ -133,6 +133,19 @@ impl SessionStatus {
     }
 }
 
+/// A instalação do agente do TYBA (a pasta `agent-<id>/`) que o connect de
+/// uma aba de host faz quando ela falta (SSH fase 2, quadro S5). Só existe
+/// enquanto instala ou depois de falhar; nunca persistido.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RemoteInstall {
+    Installing,
+    /// `detail` já redigido; vazio quando o erro não traz texto do host.
+    Failed {
+        detail: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionState {
@@ -226,6 +239,10 @@ pub struct Session {
     /// SQLite nem a scrollback; morre com a sessão em memória.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub remote_agent: Option<crate::status::remote_agent::RemoteAgent>,
+    /// S5: o connect desta aba de host instala (ou não conseguiu instalar)
+    /// o agente do TYBA. Só memória, como `remote_agent`.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub remote_install: Option<RemoteInstall>,
     /// Modelo ativo do agente, lido do campo `model` dos payloads de hook do
     /// fio principal. **Nunca persistido**: o modelo pode mudar no meio da
     /// sessão (`/model`) e vale o que o agente disse por último neste processo.
@@ -1446,6 +1463,7 @@ impl SessionManager {
                 .and_then(|s| s.agent_conversation_id.clone()),
             observed: None,
             remote_agent,
+            remote_install: None,
             agent_model: None,
             status_note: None,
             subagents_working: false,
@@ -2010,6 +2028,38 @@ impl SessionManager {
         }
         s.connection = connection;
         Some(s.clone())
+    }
+
+    /// S5: a fase da instalação do agente em todas as abas do host
+    /// `host_id` (a instalação é do host, não de uma aba).
+    pub fn set_remote_install(
+        &self,
+        app: &AppHandle,
+        host_id: &str,
+        install: Option<RemoteInstall>,
+    ) {
+        for session in self.apply_remote_install(host_id, install) {
+            emit_status(app, &session);
+        }
+    }
+
+    /// A mutação de [`Self::set_remote_install`], sem IPC: as sessões que
+    /// mudaram.
+    pub(crate) fn apply_remote_install(
+        &self,
+        host_id: &str,
+        install: Option<RemoteInstall>,
+    ) -> Vec<Session> {
+        let mut sessions = self.sessions.write();
+        sessions
+            .values_mut()
+            .filter(|s| matches!(&s.kind, SessionKind::Remote { host_id: h } if h == host_id))
+            .filter(|s| s.remote_install != install)
+            .map(|s| {
+                s.remote_install = install.clone();
+                s.clone()
+            })
+            .collect()
     }
 
     /// Põe ou tira a nota de atividade da sessão. Não vai ao SQLite.
@@ -3376,6 +3426,7 @@ pub(crate) mod tests {
             agent_conversation_id: None,
             observed: None,
             remote_agent: None,
+            remote_install: None,
             agent_model: None,
             status_note: None,
             subagents_working: false,
@@ -5050,6 +5101,44 @@ echo beta
         let seen = manager.apply_seen(remote.id).unwrap();
         assert!(!seen.remote_agent.unwrap().unseen);
         assert!(manager.apply_seen(remote.id).is_none());
+    }
+
+    /// S5: a fase da instalação vai a todas as abas do host, e só a elas;
+    /// repetir a mesma fase não muda nada (nenhum aviso).
+    #[test]
+    fn remote_install_goes_to_every_tab_of_the_host_only() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let tab = |host: &str| {
+            make(
+                SessionKind::Remote {
+                    host_id: host.into(),
+                },
+                SessionStatus::Running,
+            )
+        };
+        let (a, b, other) = (tab("h1"), tab("h1"), tab("h2"));
+        let local = make(SessionKind::Shell, SessionStatus::Running);
+        for s in [&a, &b, &other, &local] {
+            manager.sessions.write().insert(s.id, s.clone());
+        }
+        let installing = Some(RemoteInstall::Installing);
+        let changed = manager.apply_remote_install("h1", installing.clone());
+        let mut ids: Vec<_> = changed.iter().map(|s| s.id).collect();
+        ids.sort();
+        let mut want = vec![a.id, b.id];
+        want.sort();
+        assert_eq!(ids, want);
+        assert_eq!(manager.get(other.id).unwrap().remote_install, None);
+        assert_eq!(manager.get(local.id).unwrap().remote_install, None);
+        assert!(manager.apply_remote_install("h1", installing).is_empty());
+        let failed = Some(RemoteInstall::Failed {
+            detail: "sha256 não confere".into(),
+        });
+        assert_eq!(manager.apply_remote_install("h1", failed.clone()).len(), 2);
+        assert_eq!(manager.get(a.id).unwrap().remote_install, failed);
+        assert_eq!(manager.apply_remote_install("h1", None).len(), 2);
+        assert_eq!(manager.get(b.id).unwrap().remote_install, None);
     }
 
     /// O pendente que passou do TTL não é adotado: é de um "Abrir" que não

@@ -23,7 +23,7 @@ import "@xterm/xterm/css/xterm.css";
 import i18n from "../i18n";
 import { CanoStatus } from "./CanoStatus";
 import { ApprovalPanel } from "./ApprovalPanel";
-import type { ApprovalRequest } from "../lib/ipc";
+import type { ApprovalRequest, RemoteInstall } from "../lib/ipc";
 
 import {
   ContextMenu,
@@ -376,6 +376,10 @@ interface Props {
   } | null;
   /** S3d: o que o agente da aba de host esperava quando a conexão caiu. */
   remoteAgentWait?: "permission" | "reply" | null;
+  /** S5: a instalação do agente que o connect da aba de host faz. */
+  remoteInstall?: RemoteInstall | null;
+  /** S5b: "Configurações" do cartão de falha. */
+  onOpenSettings?: () => void;
   onEndPrevious?: () => void;
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
@@ -615,6 +619,8 @@ export function TerminalView({
   remoteEnded = null,
   remoteGuard = null,
   remoteAgentWait = null,
+  remoteInstall = null,
+  onOpenSettings,
   onEndPrevious,
   previousError = null,
   onReopenShell,
@@ -1710,6 +1716,8 @@ export function TerminalView({
         onEditHost={onEditHost}
         host={remoteHost}
         agentWait={remoteAgentWait}
+        install={remoteInstall}
+        onOpenSettings={onOpenSettings}
       />
     )}
     <ContextMenu

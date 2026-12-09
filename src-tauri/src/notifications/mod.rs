@@ -987,6 +987,7 @@ mod tests {
             agent_conversation_id: None,
             observed: None,
             remote_agent: None,
+            remote_install: None,
             agent_model: None,
             status_note: None,
             subagents_working: false,

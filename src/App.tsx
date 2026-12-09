@@ -7285,6 +7285,8 @@ export default function App() {
                 : null;
             })()}
             remoteAgentWait={remoteAgentWaitOnDrop(s)}
+            remoteInstall={daemonHostId ? s.remote_install : null}
+            onOpenSettings={daemonHostId ? openSshSettings : undefined}
             knownHostsCommand={
               sshHostId ? knownHostsCommandFor(sshHostId) : null
             }
