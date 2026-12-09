@@ -296,7 +296,15 @@ pub struct DaemonClient {
     reopening: Mutex<()>,
     /// Este cliente, para matar os órfãos fora de quem pediu a reabertura.
     me: std::sync::Weak<DaemonClient>,
+    /// Quem recebe o estado do agente (`Reply::Agent`) dos PTYs deste
+    /// daemon remoto (SSH fase 2, bloco 7). Lido em cada `attach`.
+    agent_sink: Mutex<Option<AgentSink>>,
 }
+
+/// Recebe o `Reply::Agent` de um PTY: o id dele, o evento e se é o estado
+/// guardado entregue no `attach` (`replay`). Roda na thread de leitura do
+/// PTY: quem recebe não pode demorar.
+pub type AgentSink = Arc<dyn Fn(Uuid, super::protocol::AgentEvent, bool) + Send + Sync>;
 
 impl std::fmt::Debug for DaemonClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -550,7 +558,11 @@ pub(crate) fn foreign_label(label: Option<String>) -> Option<String> {
 /// espera vaga na fila do leitor; o `Exit` (ou a queda da conexão) solta a
 /// fila, que é o EOF. O `Ok` do `Detach` também solta a fila, mas sem dar o
 /// processo por encerrado: ele segue vivo no daemon.
-fn attach(connector: &Connector, id: Uuid) -> Result<Attachment, String> {
+fn attach(
+    connector: &Connector,
+    id: Uuid,
+    agent_sink: Option<AgentSink>,
+) -> Result<Attachment, String> {
     let (mut out, mut input, _, keep) = open(connector, None)?;
     // A decodificação lê bytes do host: o erro dela também é redigido.
     let failed = |e: std::io::Error| connector.told(e.to_string());
@@ -634,9 +646,17 @@ fn attach(connector: &Connector, id: Uuid) -> Result<Attachment, String> {
                     // O `Detach` foi atendido: nada mais vem, e o processo
                     // continua vivo — a fila fecha sem `Exit`.
                     Reply::Ok { .. } => return,
-                    // O estado do agente remoto (v8) ainda não é tratado
-                    // (bloco 7 da SSH fase 2): ignorado, sem derrubar a aba.
-                    Reply::Agent { .. } => {}
+                    // O estado do agente remoto (v8, SSH fase 2 bloco 7):
+                    // só o deste PTY, a quem o ouve. Nunca entra na saída.
+                    Reply::Agent {
+                        id: from,
+                        event,
+                        replay,
+                    } => {
+                        if let (true, Some(sink)) = (from == id, agent_sink.as_ref()) {
+                            sink(id, event, replay);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -703,7 +723,17 @@ impl DaemonClient {
             daemon_pid,
             reopening: Mutex::new(()),
             me: me.clone(),
+            agent_sink: Mutex::new(None),
         }))
+    }
+
+    /// Liga quem recebe o estado do agente dos PTYs deste daemon. Só no
+    /// remoto (o daemon local não manda `Agent`); vale para os `attach`
+    /// daqui em diante.
+    pub fn set_agent_sink(&self, sink: AgentSink) {
+        if self.is_remote() {
+            *self.agent_sink.lock() = Some(sink);
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1113,7 +1143,8 @@ impl DaemonClient {
         };
 
         // Nasceu: daqui em diante, falhar é matar — e nunca subir de novo.
-        let attachment = attach(&self.connector, id).map_err(|e| {
+        let sink = self.agent_sink.lock().clone();
+        let attachment = attach(&self.connector, id, sink).map_err(|e| {
             let _ = self.kill(id);
             Failure::Uncertain(format!("attach: {e}"))
         })?;
@@ -1176,7 +1207,8 @@ impl DaemonClient {
         if self.state.lock().retired() {
             return Err(RETIRED.into());
         }
-        let attachment = attach(&self.connector, info.id)?;
+        let sink = self.agent_sink.lock().clone();
+        let attachment = attach(&self.connector, info.id, sink)?;
         let (ring, seen, lost) = (attachment.ring, attachment.seen, attachment.lost);
         let size = PtySize {
             rows: info.rows,
@@ -2267,6 +2299,18 @@ mod tests {
                                 lost: 0,
                                 start: Some(0),
                             }),
+                            // De outro PTY: nunca chega a este.
+                            Frame::new(Reply::Agent {
+                                id: Uuid::nil(),
+                                event: tyba_ptyd::protocol::AgentEvent {
+                                    hook_event_name: "Stop".into(),
+                                    notification_type: None,
+                                    tool_name: None,
+                                    subagent: false,
+                                    summary: None,
+                                },
+                                replay: false,
+                            }),
                             Frame::new(Reply::Agent {
                                 id,
                                 event: tyba_ptyd::protocol::AgentEvent {
@@ -2294,17 +2338,23 @@ mod tests {
         }
     }
 
-    /// SSH fase 2, bloco 3: o app v8 entende o `Agent` o bastante para não
-    /// cair — ignora o quadro (o tratamento é o bloco 7), e a saída que vem
-    /// depois dele chega à aba.
+    /// SSH fase 2, blocos 3 e 7: o `Agent` da conexão de dados vai a quem o
+    /// ouve — só o deste PTY, com o `replay` —, nunca entra na saída, e a
+    /// saída que vem depois dele chega à aba.
     #[test]
-    fn an_agent_frame_on_the_data_connection_is_ignored() {
+    fn an_agent_frame_goes_to_the_sink_and_never_to_the_output() {
         let client =
             DaemonClient::connect_via(Connector::Bridge(Arc::new(AgentDial)), SPAWN_TIMEOUT)
                 .unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let seen_by_sink = Arc::clone(&got);
+        client.set_agent_sink(Arc::new(move |id, event, replay| {
+            seen_by_sink.lock().push((id, event, replay));
+        }));
+        let id = Uuid::new_v4();
         let (master, child) = client
             .spawn_remote(
-                Uuid::new_v4(),
+                id,
                 RemoteSpawn {
                     argv: vec!["/bin/sh".into()],
                     ..Default::default()
@@ -2324,6 +2374,11 @@ mod tests {
         assert_eq!(seen, b"depois");
         let mut child = child;
         assert!(matches!(child.try_wait(), Ok(None)), "a aba segue viva");
+        let got = got.lock();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, id);
+        assert_eq!(got[0].1.hook_event_name, "Notification");
+        assert!(got[0].2, "replay");
     }
 
     /// No local, `spawn_remote` não existe.

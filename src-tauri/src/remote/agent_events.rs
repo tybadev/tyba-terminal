@@ -1,0 +1,183 @@
+//! O tratador do estado do agente de uma aba de host (SSH fase 2, bloco 7).
+//!
+//! O daemon de lá manda, pela conexão de dados do PTY, o `Reply::Agent` que
+//! o hook do `claude` no servidor produziu. Aqui ele vira:
+//! - o estado em memória da sessão ([`crate::status::remote_agent`]: mesmo
+//!   `signal_for` do local, campos limpos e resumo redigido), só da sessão
+//!   `Remote` deste host — id desconhecido ou de outro host é ignorado;
+//! - no máximo um aviso do SO pelo caminho do local, com o host no título e
+//!   uma ação só, ir à aba (o clique). Nunca "Negar" (decisão 9).
+//!
+//! Nada vai a disco, scrollback ou transcript; nada lê caminho local, escreve
+//! no PTY ou abre fila de prompts. Todo evento é aviso, nunca ação.
+
+use std::sync::Arc;
+
+use tauri::{AppHandle, Manager};
+use tyba_ptyd::protocol::AgentEvent;
+
+use crate::agent::notify::NotifyKind;
+use crate::session::SessionId;
+use crate::status::remote_agent::{Notice, RemoteEvent};
+
+/// Quem recebe o `Agent` dos PTYs do daemon do host `host_id`.
+pub fn sink(app: AppHandle, host_id: String) -> crate::daemon::client::AgentSink {
+    Arc::new(move |id, event, replay| deliver(&app, &host_id, id, &event, replay))
+}
+
+/// Os campos da decisão 8, limpos.
+pub fn clean(event: &AgentEvent) -> Option<RemoteEvent> {
+    RemoteEvent::clean(
+        &event.hook_event_name,
+        event.notification_type.as_deref(),
+        event.tool_name.as_deref(),
+        event.subagent,
+        event.summary.as_deref(),
+    )
+}
+
+fn deliver(app: &AppHandle, host_id: &str, id: SessionId, event: &AgentEvent, replay: bool) {
+    let Some(event) = clean(event) else {
+        return;
+    };
+    let state = app.state::<crate::AppState>();
+    let Some(notice) = state
+        .sessions
+        .remote_agent_event(app, id, host_id, &event, replay)
+    else {
+        return;
+    };
+    // O aviso do SO sai fora da thread de leitura do PTY.
+    let app = app.clone();
+    let host_id = host_id.to_string();
+    std::thread::spawn(move || notify(&app, &host_id, id, &notice));
+}
+
+fn notify(app: &AppHandle, host_id: &str, id: SessionId, notice: &Notice) {
+    let state = app.state::<crate::AppState>();
+    let host = state
+        .store
+        .load_hosts()
+        .ok()
+        .and_then(|hosts| hosts.into_iter().find(|h| h.id == host_id))
+        .map(|h| h.alias)
+        .unwrap_or_else(|| "host".into());
+    let session = state.sessions.get(id).map(|s| s.title).unwrap_or_default();
+    let (kind, title, body) = notice_text(notice, &host, &session);
+    crate::agent::session::notify_native_shown(
+        app,
+        &state.sessions,
+        &state.store,
+        kind,
+        id,
+        Some(&title),
+        &body,
+    );
+}
+
+/// O texto do aviso (escolha 12): título "claude pede permissão · host",
+/// corpo "sessão · ferramenta · …". Permissão e "precisa de você" são
+/// pedido (`Request`, o mesmo interruptor do prompt nativo, sem "Negar");
+/// fim de turno e falha são `Done`. Quem redige é o `notify_native_shown`.
+pub fn notice_text(notice: &Notice, host: &str, session: &str) -> (NotifyKind, String, String) {
+    let join = |parts: &[Option<&str>]| {
+        parts
+            .iter()
+            .flatten()
+            .filter(|p| !p.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let quoted = |s: &Option<String>| s.as_ref().map(|s| format!("“{s}”"));
+    match notice {
+        Notice::Permission { tool_name } => (
+            NotifyKind::Request,
+            format!("claude pede permissão · {host}"),
+            join(&[
+                Some(session),
+                tool_name.as_deref(),
+                Some("responda no prompt do agente"),
+            ]),
+        ),
+        Notice::NeedsYou { summary } => (
+            NotifyKind::Request,
+            format!("claude precisa de você · {host}"),
+            join(&[Some(session), quoted(summary).as_deref()]),
+        ),
+        Notice::TurnEnded { summary } => (
+            NotifyKind::Done,
+            format!("claude terminou o turno · {host}"),
+            join(&[Some(session), quoted(summary).as_deref()]),
+        ),
+        Notice::TurnFailed { reason } => (
+            NotifyKind::Done,
+            format!("claude parou · {host}"),
+            join(&[Some(session), Some(reason)]),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(name: &str) -> AgentEvent {
+        AgentEvent {
+            hook_event_name: name.into(),
+            notification_type: None,
+            tool_name: None,
+            subagent: false,
+            summary: None,
+        }
+    }
+
+    #[test]
+    fn the_permission_notice_names_the_host_and_the_tool_and_never_denies() {
+        let (kind, title, body) = notice_text(
+            &Notice::Permission {
+                tool_name: Some("Bash".into()),
+            },
+            "build-01",
+            "exemplo",
+        );
+        assert_eq!(kind, NotifyKind::Request);
+        assert_ne!(
+            kind,
+            NotifyKind::NativePrompt,
+            "o prompt nativo ganha \"Negar\""
+        );
+        assert_eq!(title, "claude pede permissão · build-01");
+        assert_eq!(body, "exemplo · Bash · responda no prompt do agente");
+    }
+
+    #[test]
+    fn turn_and_question_notices_quote_the_summary() {
+        let (kind, title, body) = notice_text(
+            &Notice::TurnEnded {
+                summary: Some("Pronto.".into()),
+            },
+            "build-01",
+            "exemplo",
+        );
+        assert_eq!(kind, NotifyKind::Done);
+        assert_eq!(title, "claude terminou o turno · build-01");
+        assert_eq!(body, "exemplo · “Pronto.”");
+        let (kind, _, body) =
+            notice_text(&Notice::NeedsYou { summary: None }, "build-01", "exemplo");
+        assert_eq!(kind, NotifyKind::Request);
+        assert_eq!(body, "exemplo");
+    }
+
+    #[test]
+    fn the_wire_event_is_cleaned_before_anything() {
+        let mut raw = event("Notifica\u{202E}tion");
+        raw.notification_type = Some("agent_needs_input\u{0007}".into());
+        raw.summary = Some("ok\u{2066}\nfim".into());
+        let ev = clean(&raw).unwrap();
+        assert_eq!(ev.hook_event_name, "Notification");
+        assert_eq!(ev.notification_type.as_deref(), Some("agent_needs_input"));
+        assert_eq!(ev.summary.as_deref(), Some("ok fim"));
+        assert_eq!(clean(&event("\u{200B}")), None);
+    }
+}

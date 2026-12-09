@@ -220,6 +220,12 @@ pub struct Session {
     /// afirmaria um agente que pode ter morrido enquanto o app estava fechado.
     #[serde(default, skip_deserializing)]
     pub observed: Option<ObservedAgent>,
+    /// O agente de uma aba de host, pelo hook do `claude` no servidor (SSH
+    /// fase 2, bloco 7, [`crate::status::remote_agent`]). Fato de hook, à
+    /// parte do palpite de tela (`observed`). **Nunca persistido**: nem ao
+    /// SQLite nem a scrollback; morre com a sessão em memória.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub remote_agent: Option<crate::status::remote_agent::RemoteAgent>,
     /// Modelo ativo do agente, lido do campo `model` dos payloads de hook do
     /// fio principal. **Nunca persistido**: o modelo pode mudar no meio da
     /// sessão (`/model`) e vale o que o agente disse por último neste processo.
@@ -1397,6 +1403,7 @@ impl SessionManager {
                 .as_ref()
                 .and_then(|s| s.agent_conversation_id.clone()),
             observed: None,
+            remote_agent: None,
             agent_model: None,
             status_note: None,
             subagents_working: false,
@@ -1495,6 +1502,48 @@ impl SessionManager {
         s.observed = observed;
         sync_waiting_since(s, crate::approvals::now_ms());
         Some(s.clone())
+    }
+
+    /// SSH fase 2, bloco 7: o evento do hook do agente de uma aba de host.
+    /// Só vale para a sessão `Remote` deste `host_id`: id desconhecido, de
+    /// sessão local ou de outro host é ignorado. Só memória, nunca o banco.
+    /// Devolve o aviso que o evento pede, se houver.
+    pub fn remote_agent_event(
+        &self,
+        app: &AppHandle,
+        id: SessionId,
+        host_id: &str,
+        event: &crate::status::remote_agent::RemoteEvent,
+        replay: bool,
+    ) -> Option<crate::status::remote_agent::Notice> {
+        let (changed, notice) = self.apply_remote_agent(id, host_id, event, replay)?;
+        if let Some(session) = changed {
+            emit_status(app, &session);
+        }
+        notice
+    }
+
+    /// A mutação, sem IPC. `None`: a sessão não é desta origem. Senão, a
+    /// sessão quando algo mudou e o aviso.
+    pub(crate) fn apply_remote_agent(
+        &self,
+        id: SessionId,
+        host_id: &str,
+        event: &crate::status::remote_agent::RemoteEvent,
+        replay: bool,
+    ) -> Option<(Option<Session>, Option<crate::status::remote_agent::Notice>)> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        if !matches!(&s.kind, SessionKind::Remote { host_id: h } if h == host_id) {
+            return None;
+        }
+        let (next, notice) =
+            crate::status::remote_agent::step(s.remote_agent.as_ref(), event, replay);
+        if s.remote_agent == next {
+            return Some((None, notice));
+        }
+        s.remote_agent = next;
+        Some((Some(s.clone()), notice))
     }
 
     /// Claude cru (plugin): tira o "pedindo" quando ele volta a trabalhar.
@@ -3201,6 +3250,7 @@ mod tests {
             connection_failure: None,
             agent_conversation_id: None,
             observed: None,
+            remote_agent: None,
             agent_model: None,
             status_note: None,
             subagents_working: false,
@@ -4644,6 +4694,58 @@ echo beta
             .collect();
         assert_eq!(left, vec![theirs.id]);
         assert!(manager.get(theirs.id).is_none(), "sai da memória deste app");
+    }
+
+    /// SSH fase 2, bloco 7: o estado do agente remoto só vale na sessão
+    /// `Remote` do mesmo host; id desconhecido, outro host ou sessão local é
+    /// ignorado. E nunca vai ao banco.
+    #[test]
+    fn a_remote_agent_event_reaches_only_its_host_session_and_stays_in_memory() {
+        use crate::status::remote_agent::{Notice, RemoteEvent};
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let remote = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        let local = make(SessionKind::Shell, SessionStatus::Running);
+        for s in [&remote, &local] {
+            manager.sessions.write().insert(s.id, s.clone());
+            store.upsert_session(s).unwrap();
+        }
+        let ask = RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+
+        assert!(manager
+            .apply_remote_agent(uuid::Uuid::new_v4(), "h1", &ask, false)
+            .is_none());
+        assert!(manager
+            .apply_remote_agent(remote.id, "h2", &ask, false)
+            .is_none());
+        assert!(manager
+            .apply_remote_agent(local.id, "h1", &ask, false)
+            .is_none());
+        assert!(manager.get(local.id).unwrap().remote_agent.is_none());
+
+        let (changed, notice) = manager
+            .apply_remote_agent(remote.id, "h1", &ask, false)
+            .unwrap();
+        assert!(changed.unwrap().remote_agent.unwrap().waiting());
+        assert!(matches!(notice, Some(Notice::Permission { .. })));
+        // O status da sessão (o processo) não muda, e o banco não vê nada.
+        assert_eq!(
+            manager.get(remote.id).unwrap().status,
+            SessionStatus::Running
+        );
+        let saved = store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == remote.id)
+            .unwrap();
+        assert!(saved.remote_agent.is_none());
+        assert_eq!(saved.status, SessionStatus::Running);
     }
 
     /// R2 bloco 5: a aba de host que caiu já não tem PTY no pool; fechá-la

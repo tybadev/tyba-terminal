@@ -394,7 +394,7 @@ pub(crate) fn notify_native(
 }
 
 /// [`notify_native`], dizendo se o aviso saiu de fato.
-fn notify_native_shown(
+pub(crate) fn notify_native_shown(
     app: &AppHandle,
     sessions: &SharedSessionManager,
     store: &Store,

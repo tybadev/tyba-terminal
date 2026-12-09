@@ -858,6 +858,7 @@ mod tests {
             connection_failure: None,
             agent_conversation_id: None,
             observed: None,
+            remote_agent: None,
             agent_model: None,
             status_note: None,
             subagents_working: false,

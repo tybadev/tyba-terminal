@@ -816,13 +816,18 @@ pub fn connect_link(
     host_id: &str,
     alias: &str,
 ) -> Result<Arc<super::link::Link>, super::link::LinkError> {
-    connect_with(
+    let link = connect_with(
         store,
         &webview(app),
         host_id,
         &RealHost::new(app, host_id, alias),
         &|| links.connect(host_id, alias),
-    )
+    )?;
+    // O estado do agente dos PTYs deste host (SSH fase 2, bloco 7): antes de
+    // qualquer `attach` pelo link.
+    link.client()
+        .set_agent_sink(super::agent_events::sink(app.clone(), host_id.to_string()));
+    Ok(link)
 }
 
 /// Só a pasta do agente faltando (binário e `pre-push` prontos, que o link
