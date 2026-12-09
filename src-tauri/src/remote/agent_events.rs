@@ -170,7 +170,11 @@ impl Queue {
                         }
                     }
                 };
-                job();
+                // Um trabalho que entra em pânico não derruba a fila: sem a
+                // thread, todo aviso remoto seguinte se perderia.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    eprintln!("[tyba] fila do Inbox remoto: um trabalho entrou em pânico");
+                }
             });
         Self { tx, flooded }
     }
@@ -498,6 +502,16 @@ mod tests {
         settled.recv_timeout(Duration::from_secs(10)).unwrap();
         settler.join().unwrap();
         assert_eq!(ran.load(Ordering::SeqCst), CAP, "só o teto passou");
+    }
+
+    /// Um trabalho que entra em pânico não para a fila: o seguinte roda.
+    #[test]
+    fn a_panicking_job_does_not_stop_the_queue() {
+        let queue = Queue::new(4);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        queue.push(Box::new(|| panic!("pânico sintético")));
+        queue.push(Box::new(move || tx.send(()).unwrap()));
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
     }
 
     /// Como o `StopFailure` local: a falha é pedido, não "terminou".
