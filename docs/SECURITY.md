@@ -31,6 +31,14 @@ O que o TYBA faz:
 
 As seções abaixo sobre classificação de risco, cards de aprovação, env por allowlist e jaula (Seatbelt/bwrap/Windows) descrevem o **modelo anterior**. Nenhum agente do caminho padrão (claude ou codex) passa mais por elas; o código fica para um modo autônomo, depois do 2.0. A jaula do git (seção do #42) continua valendo para o git que o próprio core roda.
 
+## Flag experimental: Codex sobre o app-server (`[experimental] codex_app_server`)
+
+Spike da proposta 13, **desligado por padrão** (`~/.tyba/config.toml`; ausente = `false`). Desligado, o Codex sobe exatamente como acima. Ligado, o codex que o TYBA abre roda como `codex --remote unix://<pasta da sessão>/codex-app.sock`, sobre um `codex app-server` que o TYBA sobe com o mesmo env, cwd e `--config` do agente, e o core assina a thread como cliente **só de leitura** (`agent::codex_app_server`): nunca manda `turn/start`, nunca responde aprovação, nunca mexe em `sandbox`/`approvalPolicy`. Se a thread vier com política mais frouxa que a do argv do TUI (ou sem política reconhecível), o TYBA derruba o app-server e a sessão termina.
+
+- **Risco aberto (por isso a flag)**: o socket do app-server não tem autenticação; o que o protege é a pasta `0700` da sessão. Com a flag ligada e `sandbox_workspace_write.network_access = true` no Codex, um comando que o próprio Codex roda na sandbox alcança esse socket e pode mandar `command/exec`, `turn/start` com política frouxa ou `config/value/write` — fuga da sandbox sem aprovação nenhuma.
+- **Condição para ligar por padrão**: socket autenticado (token por sessão, fora do env do agente) e verificado com o codex real.
+- **Limitação aceita**: o app-server morre com o TYBA (⌘Q e queda; o TYBA nunca conecta a um socket que já tinha listener, como o de um órfão: cai no fluxo normal). Com o daemon de PTY o TUI sobrevive ao ⌘Q, mas perde a conexão, e aquela sessão do Codex termina.
+
 ## Classificação de risco de comandos (modelo anterior)
 
 Implementada no core Rust (denylist/allowlist de padrões), exibida na UI de aprovação:
