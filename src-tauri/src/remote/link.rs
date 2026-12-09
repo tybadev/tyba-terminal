@@ -1552,17 +1552,18 @@ print("[notification:%d]" % code)
                 let Some(event) = crate::remote::agent_events::clean(&event) else {
                     return;
                 };
-                let (_, notice) = crate::remote::agent_events::settle(
-                    &sessions,
+                let Some((_, settled)) =
+                    crate::remote::agent_events::settle(&sessions, from, "h1", &event, replay)
+                else {
+                    return;
+                };
+                let (_, notice) = crate::remote::agent_events::write_inbox(
+                    &notifications,
                     &gate,
                     Instant::now(),
-                    |notice| {
-                        notifications.remote_inbox(from, "h1", notice);
-                    },
                     from,
                     "h1",
-                    &event,
-                    replay,
+                    settled,
                 );
                 notices.lock().extend(notice);
             })

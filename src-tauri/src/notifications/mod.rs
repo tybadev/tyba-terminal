@@ -612,22 +612,6 @@ impl Notifications {
             .unwrap_or(false)
     }
 
-    /// O que o tratador remoto manda ao Inbox ([`crate::remote::agent_events::Inbox`]).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn remote_inbox(
-        &self,
-        session_id: SessionId,
-        host_id: &str,
-        op: crate::remote::agent_events::Inbox<'_>,
-    ) -> bool {
-        match op {
-            crate::remote::agent_events::Inbox::Settle => self.remote_waits_settled(session_id),
-            crate::remote::agent_events::Inbox::Notice(notice) => {
-                self.remote_agent(session_id, host_id, notice)
-            }
-        }
-    }
-
     /// A espera remota da sessão saiu (o agente seguiu, a aba saiu): a linha
     /// pendente vira histórico, como o `native_prompt_settled`. Ninguém
     /// decide daqui: só deixa de estar em "Precisa de você".
@@ -1973,24 +1957,21 @@ mod tests {
         event: &crate::status::remote_agent::RemoteEvent,
         replay: bool,
     ) -> bool {
-        let mut wrote = false;
-        crate::remote::agent_events::settle(
-            &n.sessions,
+        let Some((_, settled)) =
+            crate::remote::agent_events::settle(&n.sessions, id, "h1", event, replay)
+        else {
+            return false;
+        };
+        let notice = settled.notice.is_some();
+        let (wrote, _) = crate::remote::agent_events::write_inbox(
+            n,
             &Default::default(),
             std::time::Instant::now(),
-            |op| {
-                let notice = matches!(op, crate::remote::agent_events::Inbox::Notice(_));
-                let w = n.remote_inbox(id, "h1", op);
-                if notice {
-                    wrote = w;
-                }
-            },
             id,
             "h1",
-            event,
-            replay,
+            settled,
         );
-        wrote
+        notice && wrote
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2134,18 +2115,11 @@ mod tests {
         };
         let mut os = 0;
         let mut burst = |event: &RemoteEvent| {
-            let (_, notice) = crate::remote::agent_events::settle(
-                &n.sessions,
-                &gate,
-                now,
-                |notice| {
-                    n.remote_inbox(session.id, "h1", notice);
-                },
-                session.id,
-                "h1",
-                event,
-                false,
-            );
+            let (_, settled) =
+                crate::remote::agent_events::settle(&n.sessions, session.id, "h1", event, false)
+                    .unwrap();
+            let (_, notice) =
+                crate::remote::agent_events::write_inbox(&n, &gate, now, session.id, "h1", settled);
             os += usize::from(notice.is_some());
         };
         // A mesma espera 50 vezes: o teto da sessão segura as linhas.
@@ -2168,18 +2142,10 @@ mod tests {
         let perm =
             RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
         assert!(!remote_event(&n, SessionId::new_v4(), &perm, false));
-        let mut wrote = false;
-        crate::remote::agent_events::settle(
-            &n.sessions,
-            &Default::default(),
-            std::time::Instant::now(),
-            |op| wrote = n.remote_inbox(session.id, "h2", op),
-            session.id,
-            "h2",
-            &perm,
-            false,
+        assert!(
+            crate::remote::agent_events::settle(&n.sessions, session.id, "h2", &perm, false)
+                .is_none()
         );
-        assert!(!wrote);
         assert!(store.list_notifications(now_ms()).unwrap().is_empty());
     }
 }

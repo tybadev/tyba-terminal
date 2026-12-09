@@ -1654,14 +1654,16 @@ impl SessionManager {
             crate::agent::prompt_queue::on_status(app, id, &prev, &session.status);
             crate::notifications::record(app, |n| n.status_changed(Some(&prev), &session));
             // O PTY da aba de host saiu: a espera remota que estava aberta
-            // no Inbox deixa de estar.
+            // no Inbox deixa de estar (pela fila do tratador remoto, depois
+            // dos avisos que ainda estão nela).
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if matches!(session.kind, SessionKind::Remote { .. })
                 && matches!(
                     session.status,
                     SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
                 )
             {
-                crate::notifications::record(app, |n| n.remote_waits_settled(id));
+                crate::remote::agent_events::waits_settled(app, id);
             }
         }
     }
