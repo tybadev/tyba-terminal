@@ -209,7 +209,8 @@ pub enum Notice {
 }
 
 impl Notice {
-    fn is_wait(&self) -> bool {
+    /// Espera do dono: permissão ou "precisa de você".
+    pub fn is_wait(&self) -> bool {
         matches!(self, Notice::Permission { .. } | Notice::NeedsYou { .. })
     }
 

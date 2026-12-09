@@ -1602,13 +1602,16 @@ impl SessionManager {
 
     /// Aplica, na ordem, o `Agent` que chegou antes do registro da sessão
     /// `Remote` deste host (ver `pending_remote_agent`). Devolve a sessão,
-    /// se mudou, e os avisos — o replay de uma espera ainda não avisada
-    /// avisa (escolha 13).
+    /// se mudou, e os avisos, cada um com o `replay` do evento — o replay de
+    /// uma espera ainda não avisada avisa (escolha 13).
     pub fn adopt_remote_agent(
         &self,
         id: SessionId,
         host_id: &str,
-    ) -> (Option<Session>, Vec<crate::status::remote_agent::Notice>) {
+    ) -> (
+        Option<Session>,
+        Vec<(crate::status::remote_agent::Notice, bool)>,
+    ) {
         let mut sessions = self.sessions.write();
         let Some(p) = self
             .pending_remote_agent
@@ -1630,7 +1633,7 @@ impl SessionManager {
             let (next, notice) =
                 crate::status::remote_agent::step(s.remote_agent.as_ref(), event, *replay);
             s.remote_agent = next;
-            notices.extend(notice);
+            notices.extend(notice.map(|n| (n, *replay)));
         }
         sync_waiting_since(s, crate::approvals::now_ms());
         let changed = (s.remote_agent != before).then(|| s.clone());
@@ -4919,12 +4922,18 @@ echo beta
         assert_eq!(
             notices,
             vec![
-                Notice::Permission {
-                    tool_name: Some("Bash".into())
-                },
-                Notice::Permission {
-                    tool_name: Some("Edit".into())
-                },
+                (
+                    Notice::Permission {
+                        tool_name: Some("Bash".into())
+                    },
+                    true
+                ),
+                (
+                    Notice::Permission {
+                        tool_name: Some("Edit".into())
+                    },
+                    false
+                ),
             ]
         );
         // Adotada, o evento seguinte vai direto à sessão.

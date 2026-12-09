@@ -78,6 +78,8 @@ pub(crate) struct Settled {
     pub left_wait: bool,
     /// O aviso novo.
     pub notice: Option<Notice>,
+    /// O evento é o estado guardado entregue no `attach`.
+    pub replay: bool,
 }
 
 /// O que o evento muda no estado em memória da sessão `Remote` deste host.
@@ -91,12 +93,23 @@ pub(crate) fn settle(
     replay: bool,
 ) -> Option<(Option<Session>, Settled)> {
     let (changed, notice, left_wait) = sessions.apply_remote_agent(id, host_id, event, replay)?;
-    Some((changed, Settled { left_wait, notice }))
+    Some((
+        changed,
+        Settled {
+            left_wait,
+            notice,
+            replay,
+        },
+    ))
 }
 
 /// O Inbox (primeiro a espera que saiu, depois o aviso) e o aviso do SO, se
 /// o `gate` deixa. Devolve se o Inbox mudou e o aviso do SO. Roda na fila.
 /// `now` é o instante do aviso, para o `gate`.
+///
+/// Escolha 13 depois de reiniciar o app: a memória do que já foi avisado
+/// morreu com o app, e o replay de uma espera que a última linha remota da
+/// sessão já avisou não avisa de novo — só a reabre em "Precisa de você".
 pub(crate) fn write_inbox(
     n: &crate::notifications::Notifications,
     gate: &OsNoticeGate,
@@ -112,6 +125,9 @@ pub(crate) fn write_inbox(
     let Some(notice) = settled.notice else {
         return (wrote, None);
     };
+    if settled.replay && notice.is_wait() && n.remote_wait_reopened(id, &notice) {
+        return (true, None);
+    }
     wrote |= n.remote_agent(id, host_id, &notice);
     (wrote, gate.admit(id, now).then_some(notice))
 }
@@ -149,17 +165,24 @@ pub fn waits_settled(app: &AppHandle, id: SessionId) {
 /// o replay chega antes de a sessão existir aqui), pelo mesmo caminho.
 /// `waiting`: a aba ainda espera depois do replay; senão uma espera que
 /// ficou pendente no Inbox (de antes do "Abrir") deixa de estar.
-pub fn adopted(app: &AppHandle, id: SessionId, host_id: &str, notices: Vec<Notice>, waiting: bool) {
+pub fn adopted(
+    app: &AppHandle,
+    id: SessionId,
+    host_id: &str,
+    notices: Vec<(Notice, bool)>,
+    waiting: bool,
+) {
     let app = app.clone();
     let host_id = host_id.to_string();
     enqueue(move || {
         if !waiting {
             crate::notifications::record(&app, |n| n.remote_waits_settled(id));
         }
-        for notice in notices {
+        for (notice, replay) in notices {
             let settled = Settled {
                 left_wait: false,
                 notice: Some(notice),
+                replay,
             };
             inbox(&app, &host_id, id, settled);
         }

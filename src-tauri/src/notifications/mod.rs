@@ -638,39 +638,9 @@ impl Notifications {
         host_id: &str,
         notice: &crate::status::remote_agent::Notice,
     ) -> bool {
-        use crate::status::remote_agent::Notice;
         let mut e = self.entry(session_id, NotificationKind::RemoteAgent);
         e.agent = Some("claude".into());
-        let (event, category, tool_name, detail) = match notice {
-            Notice::Permission { tool_name } => (
-                "permission",
-                NotificationCategory::Request,
-                tool_name.clone(),
-                None,
-            ),
-            Notice::NeedsYou { summary } => (
-                if notice.is_question() {
-                    "question"
-                } else {
-                    "needs_input"
-                },
-                NotificationCategory::Request,
-                None,
-                summary.clone(),
-            ),
-            Notice::TurnEnded { summary } => (
-                "turn_ended",
-                NotificationCategory::Done,
-                None,
-                summary.clone(),
-            ),
-            Notice::TurnFailed { reason } => (
-                "turn_failed",
-                NotificationCategory::Error,
-                None,
-                Some(reason.to_string()),
-            ),
-        };
+        let (event, category, tool_name, detail) = remote_fields(notice);
         e.category = category;
         e.pending = category == NotificationCategory::Request;
         e.detail = detail.map(|d| redacted(&d));
@@ -683,6 +653,28 @@ impl Notifications {
             self.remote_waits_settled(session_id);
         }
         self.insert_capped(&e)
+    }
+
+    /// Escolha 13 depois de reiniciar o app: a espera `notice` do replay já
+    /// foi avisada se a última linha remota da sessão é ela (mesmo evento e
+    /// ferramenta) e estava aberta quando o app fechou — pendente, ou largada
+    /// no arranque ([`Store::abandon_pending_notifications`]). A espera que o
+    /// agente deixou (`remote_waits_settled`) não conta: a de agora é outra.
+    /// Já avisada, a linha volta a "Precisa de você" e devolve `true`.
+    pub fn remote_wait_reopened(
+        &self,
+        session_id: SessionId,
+        notice: &crate::status::remote_agent::Notice,
+    ) -> bool {
+        let (event, _, tool_name, _) = remote_fields(notice);
+        self.store
+            .reopen_remote_wait(
+                session_id,
+                event,
+                tool_name.map(|t| redacted(&t)).as_deref(),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
     }
 
     /// `agent://alert` `stop_failure`. `reason` é o motivo fixo em pt-BR do
@@ -854,6 +846,48 @@ impl Notifications {
     /// A atenção acumulada desde a última tomada; zera.
     fn take_attention(&self) -> Option<UserAttentionType> {
         self.attention.lock().take()
+    }
+}
+
+/// A linha remota de `notice`: evento, categoria, ferramenta e resumo.
+fn remote_fields(
+    notice: &crate::status::remote_agent::Notice,
+) -> (
+    &'static str,
+    NotificationCategory,
+    Option<String>,
+    Option<String>,
+) {
+    use crate::status::remote_agent::Notice;
+    match notice {
+        Notice::Permission { tool_name } => (
+            "permission",
+            NotificationCategory::Request,
+            tool_name.clone(),
+            None,
+        ),
+        Notice::NeedsYou { summary } => (
+            if notice.is_question() {
+                "question"
+            } else {
+                "needs_input"
+            },
+            NotificationCategory::Request,
+            None,
+            summary.clone(),
+        ),
+        Notice::TurnEnded { summary } => (
+            "turn_ended",
+            NotificationCategory::Done,
+            None,
+            summary.clone(),
+        ),
+        Notice::TurnFailed { reason } => (
+            "turn_failed",
+            NotificationCategory::Error,
+            None,
+            Some(reason.to_string()),
+        ),
     }
 }
 
@@ -2098,6 +2132,65 @@ mod tests {
         let stop = RemoteEvent::clean("Stop", None, None, false, Some("Pronto.")).unwrap();
         assert!(!remote_event(&n, session.id, &stop, true));
         assert_eq!(remote_rows(&store).len(), 1);
+    }
+
+    /// O app reabriu sobre o mesmo banco: memória nova, Inbox de antes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn restarted(store: &Arc<Store>) -> Notifications {
+        let sessions: SharedSessionManager = Arc::new(SessionManager::new(Arc::clone(store)));
+        sessions.restore().unwrap();
+        Notifications::new(Arc::clone(store), sessions)
+    }
+
+    /// Escolha 13 depois de reiniciar: o replay de uma espera que a última
+    /// linha remota já avisou não grava outra linha nem avisa o SO; a linha
+    /// volta a "Precisa de você". Espera outra, ou a mesma depois de o
+    /// agente ter saído dela, avisa.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn replay_depois_de_reiniciar_nao_reavisa_a_espera_ja_avisada() {
+        use crate::status::remote_agent::RemoteEvent;
+        let replay = |n: &Notifications, id, event: &RemoteEvent| {
+            let (_, settled) =
+                crate::remote::agent_events::settle(&n.sessions, id, "h1", event, true).unwrap();
+            crate::remote::agent_events::write_inbox(
+                n,
+                &Default::default(),
+                std::time::Instant::now(),
+                id,
+                "h1",
+                settled,
+            )
+        };
+        let perm = |tool: &str| {
+            RemoteEvent::clean("PermissionRequest", None, Some(tool), false, None).unwrap()
+        };
+        let (n, store, session) = remote_center();
+        assert!(remote_event(&n, session.id, &perm("Bash"), false));
+
+        let n = restarted(&store);
+        assert!(!remote_rows(&store)[0].pending, "o arranque larga a espera");
+        let (wrote, os) = replay(&n, session.id, &perm("Bash"));
+        assert!(wrote);
+        assert_eq!(os, None, "o SO já foi avisado");
+        let rows = remote_rows(&store);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].pending, "a espera volta a \"Precisa de você\"");
+        assert_eq!(rows[0].category, NotificationCategory::Request);
+
+        // Outra espera (outra ferramenta) avisa.
+        let n = restarted(&store);
+        let (_, os) = replay(&n, session.id, &perm("Edit"));
+        assert!(os.is_some());
+        assert_eq!(remote_rows(&store).len(), 2);
+
+        // O agente saiu da espera com o app aberto: a de agora é outra.
+        let ran = RemoteEvent::clean("PostToolUse", None, Some("Edit"), false, None).unwrap();
+        remote_event(&n, session.id, &ran, false);
+        let n = restarted(&store);
+        let (_, os) = replay(&n, session.id, &perm("Edit"));
+        assert!(os.is_some());
+        assert_eq!(remote_rows(&store).len(), 3);
     }
 
     /// O gate do bloco 7: um processo no servidor mandando pedido em laço
