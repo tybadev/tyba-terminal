@@ -41,6 +41,11 @@ pub const DEFAULT_APP_ICON: &str = "blackout";
 /// SQLite nem na UI: lida por [`crate::orbit::note_file`].
 pub const KEY_ORBIT_NOTES_DIR: &str = "orbit.notes_dir";
 pub const DEFAULT_ORBIT_NOTES_DIR: &str = ".tyba/notas";
+/// Spike da proposta 13: o codex que o TYBA abre passa a rodar sobre o
+/// `codex app-server`, com o core como segundo cliente só de leitura. Sem par
+/// no SQLite nem na UI, desligado por padrão (ausente = `false`); lido a cada
+/// sessão por [`crate::agent::codex_app_server`].
+pub const KEY_EXPERIMENTAL_CODEX_APP_SERVER: &str = "experimental.codex_app_server";
 const MAX_REL_DIR_CHARS: usize = 200;
 
 /// Chave de `settings` → valor, no formato que ela tinha no SQLite.
@@ -53,6 +58,8 @@ pub enum Kind {
     Int(i64, i64),
     /// Caminho relativo que fica dentro da pasta de base: sem raiz, sem `..`.
     RelDir,
+    /// `true`/`false` do TOML; sai como `"true"`/`"false"`.
+    Bool,
 }
 
 pub struct Field {
@@ -117,6 +124,12 @@ pub const FIELDS: &[Field] = &[
         key: KEY_ORBIT_NOTES_DIR,
         kind: Kind::RelDir,
     },
+    Field {
+        section: "experimental",
+        name: "codex_app_server",
+        key: KEY_EXPERIMENTAL_CODEX_APP_SERVER,
+        kind: Kind::Bool,
+    },
 ];
 
 pub const SECTION_BINDINGS: &str = "keybindings";
@@ -136,6 +149,7 @@ pub const FILE_KEYS: &[&str] = &[
     KEY_APP_ICON,
     KEY_UI_SCALE,
     KEY_ORBIT_NOTES_DIR,
+    KEY_EXPERIMENTAL_CODEX_APP_SERVER,
 ];
 
 /// Espelho de `KEY_ACTIONS` em `src/lib/keys.ts` — o teste
@@ -403,6 +417,7 @@ fn check_scalar(field: &Field, value: &Value) -> Option<String> {
             .filter(|n| (min..=max).contains(n))
             .map(|n| n.to_string()),
         Kind::RelDir => value.as_str().filter(|s| is_rel_dir(s)).map(str::to_owned),
+        Kind::Bool => value.as_bool().map(|b| b.to_string()),
     }
 }
 
@@ -412,6 +427,7 @@ fn expected(kind: Kind) -> String {
         Kind::ThemeId => "use o id do tema (letras minúsculas, números e '-')".into(),
         Kind::Int(min, max) => format!("use um número de {min} a {max}"),
         Kind::RelDir => "use uma pasta relativa à do grafo, sem caminho absoluto nem ..".into(),
+        Kind::Bool => "use true ou false".into(),
     }
 }
 
@@ -645,6 +661,27 @@ mod tests {
         }
         assert!(crate::config::edit::set("", KEY_ORBIT_NOTES_DIR, "../x").is_err());
         assert!(crate::config::edit::set("", KEY_ORBIT_NOTES_DIR, "notas").is_ok());
+    }
+
+    #[test]
+    fn codex_app_server_flag_is_a_bool_and_absent_by_default() {
+        assert!(!ok("")
+            .values
+            .contains_key(KEY_EXPERIMENTAL_CODEX_APP_SERVER));
+        let p = ok("[experimental]\ncodex_app_server = true\n");
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        assert_eq!(p.values[KEY_EXPERIMENTAL_CODEX_APP_SERVER], "true");
+        for bad in ["\"true\"", "1", "\"on\""] {
+            let p = ok(&format!("[experimental]\ncodex_app_server = {bad}\n"));
+            assert!(
+                !p.values.contains_key(KEY_EXPERIMENTAL_CODEX_APP_SERVER),
+                "{bad}"
+            );
+            assert_eq!(p.warnings.len(), 1, "{bad}: {:?}", p.warnings);
+        }
+        let text = crate::config::edit::set("", KEY_EXPERIMENTAL_CODEX_APP_SERVER, "true").unwrap();
+        assert_eq!(ok(&text).values[KEY_EXPERIMENTAL_CODEX_APP_SERVER], "true");
+        assert!(crate::config::edit::set("", KEY_EXPERIMENTAL_CODEX_APP_SERVER, "sim").is_err());
     }
 
     #[test]

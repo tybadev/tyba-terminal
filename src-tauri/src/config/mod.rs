@@ -138,8 +138,10 @@ fn diff(old: &Values, new: &Values) -> (bool, bool, bool) {
     let mut app_icon = false;
     for key in schema::FILE_KEYS {
         if old.get(key) != new.get(key) {
-            if *key == schema::KEY_ORBIT_NOTES_DIR {
-                // Lida a cada uso pelas notas do Orbit: sem evento.
+            if *key == schema::KEY_ORBIT_NOTES_DIR
+                || *key == schema::KEY_EXPERIMENTAL_CODEX_APP_SERVER
+            {
+                // Lidas a cada uso (notas do Orbit, sessão do Codex): sem evento.
                 continue;
             } else if key.starts_with("pref.") {
                 prefs = true;

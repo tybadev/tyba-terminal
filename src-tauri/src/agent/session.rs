@@ -3385,6 +3385,10 @@ fn spawn_prepared(
     if let Ok(shim) = crate::agent::browser_bridge::write_browser_shim(&runtime, &exe) {
         crate::agent::browser_bridge::set_browser_env(&mut cmd, &shim);
     }
+    // Spike da proposta 13: qualquer retorno de erro daqui até o spawn do TUI
+    // derruba o app-server que o `attach` (abaixo) tenha subido.
+    #[cfg(unix)]
+    let observer_guard = crate::agent::codex_app_server::StopGuard::new(id);
     // Camada A do Windows (Opção B): a jaula se aplica no spawn (token + ConPTY),
     // não por `wrap`. `jailed_spawner` devolve `Some` só no Windows; mac/linux
     // seguem reescrevendo argv via `wrap` e `jail` fica `None`.
@@ -3407,6 +3411,24 @@ fn spawn_prepared(
         // Sem jaula, mas pela trait `Sandbox` (princípio 2): o passthrough.
         use crate::sandbox::Sandbox;
         let spec = passthrough_spec(&worktree.path, &runtime, &socket_path, &exe);
+        // Spike da proposta 13, atrás de flag desligada por padrão: o Codex
+        // sobre o `codex app-server`, com o core como cliente só de leitura.
+        // Desligada (ou não-Codex), `attach` devolve o `cmd` intacto.
+        #[cfg(unix)]
+        let cmd = {
+            let on = matches!(runner.kind(), AgentRunnerKind::Codex)
+                && codex_app_server_enabled(&ctx.app);
+            let mut cmd = cmd;
+            if on {
+                // O app-server copia o env do TUI e sobe antes dele: o env do
+                // spawn do pane entra já aqui (o `spawn_session` o reaplica
+                // com o mesmo token).
+                ctx.sessions.apply_spawn_env(&mut cmd, id);
+            }
+            crate::agent::codex_app_server::attach(on, id, cmd, &runtime, |c| {
+                crate::sandbox::passthrough::PassthroughSandbox.wrap(c, &spec)
+            })
+        };
         (
             crate::sandbox::passthrough::PassthroughSandbox.wrap(cmd, &spec)?,
             None,
@@ -3493,9 +3515,17 @@ fn spawn_prepared(
     ctx.servers.insert(id, server);
 
     let title = opts.title.clone().unwrap_or_else(|| task.clone());
+    // O observador do app-server (spike da proposta 13) morre com a sessão.
+    // Sem observador registrado, `stop` é no-op.
+    let on_exit = move |sid: SessionId| {
+        #[cfg(unix)]
+        crate::agent::codex_app_server::stop(sid);
+        on_exit(sid)
+    };
     // O id da conversa não é repassado aqui: `spawn_session` o herda da sessão
     // que ocupava este `SessionId` — que, no caso de retomar, é a mesma conversa.
-    ctx.sessions
+    let spawned = ctx
+        .sessions
         .spawn_session(
             ctx.app.clone(),
             &ctx.pty_pool,
@@ -3516,7 +3546,24 @@ fn spawn_prepared(
         .map_err(|e| {
             ctx.servers.shutdown(id);
             e.to_string()
-        })
+        });
+    #[cfg(unix)]
+    if spawned.is_ok() {
+        observer_guard.disarm();
+    }
+    spawned
+}
+
+/// A flag `[experimental] codex_app_server` do `config.toml`, lida a cada
+/// sessão. Ausente = desligada.
+#[cfg(unix)]
+fn codex_app_server_enabled(app: &AppHandle) -> bool {
+    crate::agent::codex_app_server::enabled(
+        app.state::<crate::AppState>()
+            .config
+            .get(crate::config::schema::KEY_EXPERIMENTAL_CODEX_APP_SERVER)
+            .as_deref(),
+    )
 }
 
 #[cfg(test)]
