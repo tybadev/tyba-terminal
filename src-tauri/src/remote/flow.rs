@@ -948,8 +948,31 @@ pub(crate) fn connect_with<T>(
             Err(_) => Err(err),
         };
     }
-    let daemon = with_remove(from_hooks(located), || live_sessions(host));
-    let _ = record(store, notify, host_id, daemon);
+    // Cada sonda de religação passa aqui: o estado só é gravado (e a tela
+    // avisada) quando muda, e uma falha já gravada com as sessões do
+    // "Remover" não refaz o `hello_list`.
+    let saved = state::load(store)
+        .get(host_id)
+        .and_then(|h| h.checked.clone())
+        .map(|c| c.daemon);
+    let daemon = from_hooks(located);
+    let known = match (&saved, &daemon) {
+        (
+            Some(Daemon::Failed {
+                detail: was,
+                remove: Some(_),
+            }),
+            Daemon::Failed { detail, .. },
+        ) => was == detail,
+        (_, Daemon::Failed { .. }) => false,
+        (saved, daemon) => saved.as_ref() == Some(daemon),
+    };
+    if !known {
+        let daemon = with_remove(daemon, || live_sessions(host));
+        if saved.as_ref() != Some(&daemon) {
+            let _ = record(store, notify, host_id, daemon);
+        }
+    }
     Err(err)
 }
 
@@ -2187,6 +2210,54 @@ mod tests {
                 assert_eq!(remove, Some(vec![]));
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Sondas de religação repetidas com `Ask`: a pasta mexida só refaz o
+    /// `hello_list` e grava na primeira, e a pasta que falta só grava o
+    /// `Missing` uma vez. Nada é avisado de novo nem muda de `at_ms`.
+    #[test]
+    fn sondas_repetidas_com_ask_so_gravam_quando_o_estado_muda() {
+        type Case = (&'static str, fn() -> LinkError, usize);
+        let cases: [Case; 2] = [
+            (
+                "h-ag-rep-mm",
+                || LinkError::AgentNotReady(HooksLocated::Mismatch { path: "a".into() }),
+                1,
+            ),
+            (
+                "h-ag-rep-mi",
+                || LinkError::AgentNotReady(HooksLocated::Missing),
+                0,
+            ),
+        ];
+        for (host_id, fail, lists) in cases {
+            let store = Store::open_in_memory().unwrap();
+            with_consent(&store, host_id, Consent::Ask);
+            let host = FakeHost {
+                listed: Some(listed),
+                ..Default::default()
+            };
+            let seen = Seen::default();
+            let probe = || {
+                let calls = Cell::new(0);
+                let err = connect_with(
+                    &store,
+                    &seen.notify(),
+                    host_id,
+                    &host,
+                    &connect_once(fail, &calls),
+                )
+                .unwrap_err();
+                assert!(matches!(err, LinkError::AgentNotReady(_)));
+            };
+            probe();
+            let first = state::load(&store)[host_id].checked.clone().unwrap();
+            probe();
+            probe();
+            assert_eq!(host.calls().len(), lists, "{host_id}: {:?}", host.calls());
+            assert_eq!(seen.count(), 1, "{host_id}: um aviso só");
+            assert_eq!(state::load(&store)[host_id].checked, Some(first));
         }
     }
 
