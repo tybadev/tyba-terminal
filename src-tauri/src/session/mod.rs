@@ -3662,6 +3662,75 @@ command claude beta
         );
     }
 
+    /// Um `alias claude=...` do dono, lido antes do rc do TYBA, não pode
+    /// derrubar o rc: com `claude() {` o shell expandia o alias na definição,
+    /// dava erro de sintaxe e abortava o resto (no remoto, o epílogo que
+    /// apaga a pasta e devolve o `ZDOTDIR`). O alias que termina em `claude`
+    /// ainda passa pelo shim.
+    #[test]
+    #[cfg(unix)]
+    fn o_alias_claude_do_dono_nao_derruba_o_rc() {
+        for (shell, rc_body) in [("bash", TYBA_BASH_RC), ("zsh", TYBA_ZSH_RC)] {
+            let dir = tempfile::tempdir().expect("dir");
+            let stub = dir.path().join("claude");
+            std::fs::write(&stub, "#!/bin/sh\necho STUB-RODOU \"$@\"\n").expect("stub");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+            let rc = dir.path().join("rc.sh");
+            std::fs::write(&rc, format!("{rc_body}\necho FIM-DO-RC\n")).expect("rc");
+            let log = dir.path().join("shim.log");
+            let script = format!(
+                "alias claude='claude --dono'\nsource {rc}\nclaude alfa\n",
+                rc = rc.display()
+            );
+            let home = tempfile::tempdir().expect("home");
+            let out = isolated_interactive_shell(shell, home.path())
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        dir.path().display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("TYBA_BIN", "/nao/importa/neste/passo")
+                .env("TYBA_SHIM_LOG", &log)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    child
+                        .stdin
+                        .as_mut()
+                        .expect("stdin")
+                        .write_all(script.as_bytes())?;
+                    child.wait_with_output()
+                });
+            let Ok(out) = out else { continue };
+            let texto = String::from_utf8_lossy(&out.stdout).to_string();
+            let erro = String::from_utf8_lossy(&out.stderr).to_string();
+            let rastro = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(
+                texto.contains("FIM-DO-RC"),
+                "{shell}: o alias derrubou o rc; stderr: {erro:?}"
+            );
+            assert!(
+                texto.contains("STUB-RODOU --dono alfa"),
+                "{shell}: o alias do dono não chegou ao binário: {texto:?}"
+            );
+            assert_eq!(
+                rastro.lines().count(),
+                1,
+                "{shell}: o alias tem de passar pelo shim. Rastro: {rastro:?}"
+            );
+        }
+    }
+
     /// Sem `TYBA_BIN` o shim não existe — a falha aberta, no caso mais banal.
     #[test]
     #[cfg(unix)]
