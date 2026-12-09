@@ -264,6 +264,15 @@ CREATE TABLE IF NOT EXISTS notification_turn (
     duration_ms INTEGER NOT NULL,
     cost_usd REAL
 );
+-- O host, o evento e a ferramenta de uma linha `remote_agent` (SSH fase 2,
+-- bloco 7). Tabela à parte, como `notification_turn`: nasce em toda
+-- abertura, sem degrau. Nunca comando, `tool_input` nem caminho.
+CREATE TABLE IF NOT EXISTS notification_remote (
+    notification_id INTEGER PRIMARY KEY,
+    host_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    tool_name TEXT
+);
 CREATE TABLE IF NOT EXISTS orbit_graph (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -4337,6 +4346,19 @@ impl Store {
             ],
         )?;
         let id = conn.last_insert_rowid() as u64;
+        if let Some(remote) = &e.remote {
+            conn.execute(
+                "INSERT OR REPLACE INTO notification_remote
+                     (notification_id, host_id, event, tool_name)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    id as i64,
+                    remote.host_id,
+                    remote.event,
+                    remote.tool_name.as_deref().map(|t| redact(t).into_owned()),
+                ],
+            )?;
+        }
         conn.execute(
             "DELETE FROM notification WHERE at_ms < ?1",
             params![now_ms - RETENTION_MS],
@@ -4349,6 +4371,11 @@ impl Store {
         // Linha podada (ou apagada com a sessão) leva as contagens junto.
         conn.execute(
             "DELETE FROM notification_turn
+             WHERE notification_id NOT IN (SELECT id FROM notification)",
+            [],
+        )?;
+        conn.execute(
+            "DELETE FROM notification_remote
              WHERE notification_id NOT IN (SELECT id FROM notification)",
             [],
         )?;
@@ -4473,6 +4500,19 @@ impl Store {
                 ))
             })?
             .collect::<Result<_, _>>()?;
+        let mut remotes: std::collections::HashMap<i64, crate::notifications::RemoteInfo> = conn
+            .prepare("SELECT notification_id, host_id, event, tool_name FROM notification_remote")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    crate::notifications::RemoteInfo {
+                        host_id: r.get(1)?,
+                        event: r.get(2)?,
+                        tool_name: r.get(3)?,
+                    },
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
         let out = rows
             .into_iter()
             .filter_map(|row| {
@@ -4519,6 +4559,7 @@ impl Store {
                     detail,
                     usage,
                     turn: turns.remove(&id),
+                    remote: remotes.remove(&id),
                     read,
                 })
             })

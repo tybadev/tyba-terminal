@@ -369,6 +369,17 @@ export function NotificationsInbox({
         return t("notifFinished", { who, session: e.session_title });
       case "agent_failed":
         return t("notifFailed", { who });
+      case "remote_agent":
+        switch (e.remote?.event) {
+          case "permission":
+            return t("notifRemotePermission", { who });
+          case "turn_ended":
+            return t("notifFinished", { who, session: e.session_title });
+          case "turn_failed":
+            return t("notifFailed", { who });
+          default:
+            return t("notifRemoteNeedsYou", { who });
+        }
       case "usage_limit":
         return e.usage && e.usage.pct >= 100
           ? t("notifLimitHit", { who, window: t(`notifWindow_${e.usage.window}`) })

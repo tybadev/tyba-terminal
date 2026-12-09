@@ -68,6 +68,22 @@ pub enum NotificationKind {
     AgentFinished,
     AgentFailed,
     UsageLimit,
+    /// O agente de uma aba de host, pelo hook do servidor (SSH fase 2, bloco
+    /// 7): permissão, pergunta, fim de turno ou falha. Tipo próprio porque o
+    /// card dele só tem "Ir" — nunca o "Negar" do prompt nativo local — e
+    /// nunca leva comando: só o nome da ferramenta e o resumo redigido.
+    RemoteAgent,
+}
+
+/// O que a linha `RemoteAgent` diz além do resumo (`detail`): o host, para
+/// o glifo e a cor do card, o evento e a ferramenta. Nunca comando,
+/// `tool_input` nem caminho.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteInfo {
+    pub host_id: String,
+    /// `permission` | `needs_input` | `turn_ended` | `turn_failed`.
+    pub event: String,
+    pub tool_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -106,6 +122,8 @@ pub struct NotificationEntry {
     /// Contagens do turno que esta linha "terminou"/"falhou" fechou. Só
     /// números; `None` em linha sem resumo de turno.
     pub turn: Option<crate::agent::turn::TurnCounts>,
+    /// Só na linha `RemoteAgent`.
+    pub remote: Option<RemoteInfo>,
     pub read: bool,
 }
 
@@ -117,6 +135,7 @@ impl NotificationKind {
             NotificationKind::AgentFinished => "agent_finished",
             NotificationKind::AgentFailed => "agent_failed",
             NotificationKind::UsageLimit => "usage_limit",
+            NotificationKind::RemoteAgent => "remote_agent",
         }
     }
 
@@ -127,6 +146,7 @@ impl NotificationKind {
             "agent_finished" => NotificationKind::AgentFinished,
             "agent_failed" => NotificationKind::AgentFailed,
             "usage_limit" => NotificationKind::UsageLimit,
+            "remote_agent" => NotificationKind::RemoteAgent,
             _ => return None,
         })
     }
@@ -475,6 +495,7 @@ impl Notifications {
             detail: None,
             usage: None,
             turn: None,
+            remote: None,
             read: false,
         }
     }
@@ -589,6 +610,60 @@ impl Notifications {
             .deny_native_notifications_for_session(session_id)
             .map(|n| n > 0)
             .unwrap_or(false)
+    }
+
+    /// O aviso do agente de uma aba de host (SSH fase 2, bloco 7), nas
+    /// mesmas transições do local: espera (permissão, "precisa de você"), fim
+    /// de turno e falha. O resumo já chega limpo e redigido (o mesmo texto
+    /// do aviso do SO) e é redigido de novo ao gravar. Espera não passa pelo
+    /// teto, como todo pedido; nunca fica `pending` (ninguém decide daqui).
+    pub fn remote_agent(
+        &self,
+        session_id: SessionId,
+        host_id: &str,
+        notice: &crate::status::remote_agent::Notice,
+    ) -> bool {
+        use crate::status::remote_agent::Notice;
+        let mut e = self.entry(session_id, NotificationKind::RemoteAgent);
+        e.agent = Some("claude".into());
+        let (event, category, tool_name, detail) = match notice {
+            Notice::Permission { tool_name } => (
+                "permission",
+                NotificationCategory::Request,
+                tool_name.clone(),
+                None,
+            ),
+            Notice::NeedsYou { summary } => (
+                "needs_input",
+                NotificationCategory::Request,
+                None,
+                summary.clone(),
+            ),
+            Notice::TurnEnded { summary } => (
+                "turn_ended",
+                NotificationCategory::Done,
+                None,
+                summary.clone(),
+            ),
+            Notice::TurnFailed { reason } => (
+                "turn_failed",
+                NotificationCategory::Error,
+                None,
+                Some(reason.to_string()),
+            ),
+        };
+        e.category = category;
+        e.detail = detail.map(|d| redacted(&d));
+        e.remote = Some(RemoteInfo {
+            host_id: host_id.to_string(),
+            event: event.to_string(),
+            tool_name: tool_name.map(|t| redacted(&t)),
+        });
+        if category == NotificationCategory::Request {
+            self.insert(&e)
+        } else {
+            self.insert_capped(&e)
+        }
     }
 
     /// `agent://alert` `stop_failure`. `reason` é o motivo fixo em pt-BR do
@@ -1833,5 +1908,134 @@ mod tests {
         assert!(n.approval_requested(&request(1, session.id, "rm -rf build")));
         assert_eq!(n.take_attention(), Some(Critical));
         assert_eq!(n.take_attention(), None);
+    }
+
+    /// SSH fase 2, bloco 7: a aba de host do `host_id`, conhecida pelo
+    /// `SessionManager`, e o histórico.
+    fn remote_center() -> (Notifications, Arc<Store>, Session) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut session = agent_session(SessionStatus::Running);
+        session.kind = SessionKind::Remote {
+            host_id: "h1".into(),
+        };
+        store.upsert_session(&session).unwrap();
+        let sessions: SharedSessionManager = Arc::new(SessionManager::new(Arc::clone(&store)));
+        sessions.restore().unwrap();
+        (
+            Notifications::new(Arc::clone(&store), sessions),
+            store,
+            session,
+        )
+    }
+
+    /// O caminho do tratador remoto, sem `AppHandle`: o estado em memória e,
+    /// havendo aviso, a linha do Inbox.
+    fn remote_event(
+        n: &Notifications,
+        id: SessionId,
+        event: &crate::status::remote_agent::RemoteEvent,
+        replay: bool,
+    ) -> bool {
+        let mut wrote = false;
+        crate::remote::agent_events::settle(
+            &n.sessions,
+            |notice| wrote = n.remote_agent(id, "h1", notice),
+            id,
+            "h1",
+            event,
+            replay,
+        );
+        wrote
+    }
+
+    fn remote_rows(store: &Store) -> Vec<NotificationEntry> {
+        store
+            .list_notifications(now_ms())
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == NotificationKind::RemoteAgent)
+            .collect()
+    }
+
+    #[test]
+    fn evento_remoto_grava_a_linha_com_o_resumo_redigido_e_sem_negar() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let line = &"SYNTHETICFAKE".repeat(5)[..64];
+        let lines = format!("{line}\n").repeat(6);
+        let pem = format!("-----BEGIN PRIVATE KEY-----\n{lines}-----END PRIVATE KEY-----\n");
+        let summary = format!("A chave:\n{pem}e pronto");
+        let ask = RemoteEvent::clean(
+            "Notification",
+            Some("agent_needs_input"),
+            None,
+            false,
+            Some(&summary),
+        )
+        .unwrap();
+        assert!(remote_event(&n, session.id, &ask, false));
+
+        let rows = remote_rows(&store);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let detail = row.detail.as_deref().unwrap();
+        assert!(!detail.contains("SYNTHETICFAKE"), "{detail}");
+        assert!(detail.contains("e pronto"), "{detail}");
+        assert_eq!(row.category, NotificationCategory::Request);
+        // Só "Ir": nunca pendente, nunca o tipo do prompt nativo (o do "Negar"),
+        // nunca comando.
+        assert!(!row.pending);
+        assert_eq!(row.approval_id, None);
+        assert_eq!(row.command, None);
+        assert_ne!(row.kind, NotificationKind::NativeApproval);
+        let remote = row.remote.as_ref().unwrap();
+        assert_eq!(remote.host_id, "h1");
+        assert_eq!(remote.event, "needs_input");
+        assert_eq!(row.session_id, session.id);
+
+        let perm =
+            RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        assert!(remote_event(&n, session.id, &perm, false));
+        let rows = remote_rows(&store);
+        assert_eq!(rows.len(), 2);
+        let remote = rows[0].remote.as_ref().unwrap();
+        assert_eq!(remote.event, "permission");
+        assert_eq!(remote.tool_name.as_deref(), Some("Bash"));
+        assert_eq!(rows[0].command, None);
+    }
+
+    #[test]
+    fn replay_de_espera_ja_gravada_nao_duplica_a_linha() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let perm =
+            RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        assert!(remote_event(&n, session.id, &perm, false));
+        assert!(!remote_event(&n, session.id, &perm, true));
+        assert_eq!(remote_rows(&store).len(), 1);
+        // Fim de turno em replay também não grava: já passou.
+        let stop = RemoteEvent::clean("Stop", None, None, false, Some("Pronto.")).unwrap();
+        assert!(!remote_event(&n, session.id, &stop, true));
+        assert_eq!(remote_rows(&store).len(), 1);
+    }
+
+    #[test]
+    fn id_desconhecido_ou_de_outro_host_nao_grava_nada() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let perm =
+            RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        assert!(!remote_event(&n, SessionId::new_v4(), &perm, false));
+        let mut wrote = false;
+        crate::remote::agent_events::settle(
+            &n.sessions,
+            |notice| wrote = n.remote_agent(session.id, "h2", notice),
+            session.id,
+            "h2",
+            &perm,
+            false,
+        );
+        assert!(!wrote);
+        assert!(store.list_notifications(now_ms()).unwrap().is_empty());
     }
 }

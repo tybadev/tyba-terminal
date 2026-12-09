@@ -1504,28 +1504,14 @@ impl SessionManager {
         Some(s.clone())
     }
 
-    /// SSH fase 2, bloco 7: o evento do hook do agente de uma aba de host.
-    /// Só vale para a sessão `Remote` deste `host_id`: id desconhecido, de
-    /// sessão local ou de outro host é ignorado. Só memória, nunca o banco.
-    /// Devolve o aviso que o evento pede, se houver.
-    pub fn remote_agent_event(
-        &self,
-        app: &AppHandle,
-        id: SessionId,
-        host_id: &str,
-        event: &crate::status::remote_agent::RemoteEvent,
-        replay: bool,
-    ) -> Option<crate::status::remote_agent::Notice> {
-        let (changed, notice) = self.apply_remote_agent(id, host_id, event, replay)?;
-        if let Some(session) = changed {
-            emit_status(app, &session);
-        }
-        notice
-    }
-
-    /// A mutação, sem IPC. `None`: a sessão não é desta origem. Senão, a
-    /// sessão quando algo mudou e o aviso.
-    pub(crate) fn apply_remote_agent(
+    /// SSH fase 2, bloco 7: o evento do hook do agente de uma aba de host
+    /// (ver `remote::agent_events`). Só vale para a sessão `Remote` deste
+    /// `host_id`: id desconhecido, de sessão local ou de outro host é
+    /// ignorado. Só memória, nunca o banco.
+    ///
+    /// `None`: a sessão não é desta origem. Senão, a sessão quando algo
+    /// mudou e o aviso.
+    pub fn apply_remote_agent(
         &self,
         id: SessionId,
         host_id: &str,
@@ -2366,7 +2352,7 @@ fn shell_resume_target_of(s: &Session) -> Result<(String, Option<PathBuf>), Stri
         .ok_or_else(|| "a sessão não tem conversa registrada".into())
 }
 
-fn emit_status(app: &AppHandle, session: &Session) {
+pub(crate) fn emit_status(app: &AppHandle, session: &Session) {
     // O `tyba events` vê a mesma cópia que a tela, na mesma ordem.
     crate::cli::events::hub().session_changed(session);
     let _ = app.emit(&format!("session://status/{}", session.id), session.clone());

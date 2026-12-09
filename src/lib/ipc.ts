@@ -1904,7 +1904,17 @@ export type NotificationKind =
    *  o core ignora o código de saída (-1 quando foi morto). */
   | "agent_failed"
   /** Limite de uso ≥ 85% (`pct` < 100) ou atingido (`pct` ≥ 100). */
-  | "usage_limit";
+  | "usage_limit"
+  /** O agente de uma aba de host (SSH), pelo hook do servidor. Só aviso: o
+   *  card tem só "Ir", nunca "Negar". `remote` diz o host e o evento. */
+  | "remote_agent";
+
+export interface NotificationRemote {
+  host_id: string;
+  event: "permission" | "needs_input" | "turn_ended" | "turn_failed";
+  /** Só o nome da ferramenta; nunca comando nem caminho. */
+  tool_name: string | null;
+}
 
 export type NotificationCategory = "request" | "error" | "done" | "info";
 
@@ -1938,6 +1948,8 @@ export interface NotificationEntry {
   /** agent_finished/agent_failed: contagens do turno que a linha fechou.
    *  `null` em linha sem resumo de turno. */
   turn?: TurnCounts | null;
+  /** remote_agent: host, evento e ferramenta. */
+  remote?: NotificationRemote | null;
   /** Resolver um pedido grava `read=true` (quem decidiu já viu). */
   read: boolean;
 }

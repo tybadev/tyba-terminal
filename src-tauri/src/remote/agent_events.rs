@@ -5,11 +5,15 @@
 //! - o estado em memória da sessão ([`crate::status::remote_agent`]: mesmo
 //!   `signal_for` do local, campos limpos e resumo redigido), só da sessão
 //!   `Remote` deste host — id desconhecido ou de outro host é ignorado;
-//! - no máximo um aviso do SO pelo caminho do local, com o host no título e
-//!   uma ação só, ir à aba (o clique). Nunca "Negar" (decisão 9).
+//! - nas transições do local (espera, permissão, fim de turno, falha), uma
+//!   linha no Inbox (`NotificationKind::RemoteAgent`, só "Ir") e um aviso do
+//!   SO pelo caminho do local, com o host no título. Nunca "Negar"
+//!   (decisão 9).
 //!
-//! Nada vai a disco, scrollback ou transcript; nada lê caminho local, escreve
-//! no PTY ou abre fila de prompts. Todo evento é aviso, nunca ação.
+//! O estado da sessão fica só em memória. Ao disco vai só a linha do Inbox,
+//! como as locais: resumo redigido, ferramenta e host, 7 dias. Nunca
+//! transcript, payload cru, comando ou caminho; nada lê caminho local,
+//! escreve no PTY ou abre fila de prompts. Todo evento é aviso, nunca ação.
 
 use std::sync::Arc;
 
@@ -17,7 +21,7 @@ use tauri::{AppHandle, Manager};
 use tyba_ptyd::protocol::AgentEvent;
 
 use crate::agent::notify::NotifyKind;
-use crate::session::SessionId;
+use crate::session::{Session, SessionId, SessionManager};
 use crate::status::remote_agent::{Notice, RemoteEvent};
 
 /// Quem recebe o `Agent` dos PTYs do daemon do host `host_id`.
@@ -36,15 +40,43 @@ pub fn clean(event: &AgentEvent) -> Option<RemoteEvent> {
     )
 }
 
+/// O que o evento muda: o estado em memória da sessão `Remote` deste host
+/// e, quando há aviso, a linha do Inbox (`record`). Devolve a sessão a
+/// emitir (se mudou) e o aviso. Sessão que não é desta origem: nada.
+pub(crate) fn settle(
+    sessions: &SessionManager,
+    record: impl FnOnce(&Notice),
+    id: SessionId,
+    host_id: &str,
+    event: &RemoteEvent,
+    replay: bool,
+) -> (Option<Session>, Option<Notice>) {
+    let Some((changed, notice)) = sessions.apply_remote_agent(id, host_id, event, replay) else {
+        return (None, None);
+    };
+    if let Some(notice) = &notice {
+        record(notice);
+    }
+    (changed, notice)
+}
+
 fn deliver(app: &AppHandle, host_id: &str, id: SessionId, event: &AgentEvent, replay: bool) {
     let Some(event) = clean(event) else {
         return;
     };
     let state = app.state::<crate::AppState>();
-    let Some(notice) = state
-        .sessions
-        .remote_agent_event(app, id, host_id, &event, replay)
-    else {
+    let (changed, notice) = settle(
+        &state.sessions,
+        |notice| crate::notifications::record(app, |n| n.remote_agent(id, host_id, notice)),
+        id,
+        host_id,
+        &event,
+        replay,
+    );
+    if let Some(session) = changed {
+        crate::session::emit_status(app, &session);
+    }
+    let Some(notice) = notice else {
         return;
     };
     // O aviso do SO sai fora da thread de leitura do PTY.
