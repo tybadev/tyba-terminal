@@ -16,6 +16,8 @@ enum StubMode {
     Ok,
     RefuseWebSocket,
     InitializeWithoutUserAgent,
+    /// `thread/resume` com política mais frouxa que a do argv do TUI.
+    LooseResume,
 }
 
 #[derive(Default)]
@@ -99,6 +101,17 @@ fn stub_server(socket: &Path, mode: StubMode) -> (Arc<Mutex<Seen>>, JoinHandle<(
                             "thread": { "id": "thr-1" },
                             "model": "gpt-stub",
                             "modelProvider": "openai",
+                            "sandbox": if mode == StubMode::LooseResume {
+                                json!({ "type": "dangerFullAccess" })
+                            } else {
+                                json!({ "type": "workspaceWrite", "writableRoots": [],
+                                        "networkAccess": false })
+                            },
+                            "approvalPolicy": if mode == StubMode::LooseResume {
+                                "never"
+                            } else {
+                                "on-request"
+                            },
                         }}),
                     );
                     // Os dois pedidos de aprovação: o cliente tem de ignorar.
@@ -397,7 +410,13 @@ fn outgoing_has_only_read_methods_and_no_overrides() {
 
 #[test]
 fn apply_reads_the_three_events_and_ignores_server_requests() {
-    let mut state = ObserverState::default();
+    let mut state = ObserverState {
+        expected: Policy {
+            sandbox: 1,
+            approval: 1,
+        },
+        ..ObserverState::default()
+    };
     let mut pending = HashMap::from([(3, Pending::LoadedList), (4, Pending::Resume("a".into()))]);
     let mut known = HashSet::new();
     let logs = std::cell::RefCell::new(Vec::<String>::new());
@@ -414,7 +433,7 @@ fn apply_reads_the_three_events_and_ignores_server_requests() {
         &mut state,
         &mut pending,
         &mut known,
-        r#"{"id":4,"result":{"model":"gpt-x"}}"#,
+        r#"{"id":4,"result":{"model":"gpt-x","sandbox":{"type":"readOnly"},"approvalPolicy":"untrusted"}}"#,
         &mut log,
     );
     assert_eq!(state.model.as_deref(), Some("gpt-x"));
@@ -641,4 +660,98 @@ fn spawn_failure_falls_back() {
     let after = attach(true, id, cmd, &f.runtime, passthrough);
     assert!(same(&before, &after));
     assert!(snapshot(id).is_none());
+}
+
+#[test]
+fn policy_from_argv_reads_the_tui_flags() {
+    let argv = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+    assert_eq!(
+        policy_from_argv(&argv(&[
+            "codex",
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "on-request"
+        ])),
+        Some(Policy {
+            sandbox: 1,
+            approval: 1
+        })
+    );
+    assert_eq!(
+        policy_from_argv(&argv(&["codex", "--sandbox", "read-only"])),
+        None
+    );
+    assert_eq!(
+        policy_from_argv(&argv(&[
+            "codex",
+            "--sandbox",
+            "x",
+            "--ask-for-approval",
+            "never"
+        ])),
+        None
+    );
+}
+
+/// Item 1 do gate: a política que a thread tem de fato (resposta do
+/// `thread/resume`) não pode ser mais frouxa que a do argv do TUI; ausente ou
+/// desconhecida também derruba.
+#[test]
+fn resume_with_looser_or_unknown_policy_aborts() {
+    let expected = Policy {
+        sandbox: 1,
+        approval: 1,
+    };
+    let ok = [
+        json!({"sandbox": {"type": "workspaceWrite"}, "approvalPolicy": "on-request"}),
+        json!({"sandbox": {"type": "readOnly"}, "approvalPolicy": "untrusted"}),
+    ];
+    for r in ok {
+        assert_eq!(looser_policy(&expected, &r), None, "{r}");
+    }
+    let bad = [
+        json!({"sandbox": {"type": "dangerFullAccess"}, "approvalPolicy": "on-request"}),
+        json!({"sandbox": {"type": "workspaceWrite"}, "approvalPolicy": "never"}),
+        json!({"sandbox": {"type": "externalSandbox"}, "approvalPolicy": "on-request"}),
+        json!({"sandbox": {"type": "workspaceWrite"}, "approvalPolicy": {"granular": {}}}),
+        json!({"sandbox": {"type": "workspaceWrite"}}),
+        json!({"approvalPolicy": "on-request"}),
+        json!({}),
+    ];
+    for r in bad {
+        assert!(looser_policy(&expected, &r).is_some(), "{r}");
+    }
+    let mut state = ObserverState {
+        expected,
+        ..ObserverState::default()
+    };
+    let mut pending = HashMap::from([(1, Pending::Resume("a".into()))]);
+    let f = apply(
+        &mut state,
+        &mut pending,
+        &mut HashSet::new(),
+        r#"{"id":1,"result":{"model":"m","sandbox":{"type":"dangerFullAccess"},"approvalPolicy":"never"}}"#,
+        &mut |_| {},
+    );
+    assert!(f.abort.is_some());
+    assert!(
+        state.threads.is_empty(),
+        "thread frouxa não conta como assinada"
+    );
+}
+
+/// Ponta a ponta: resposta frouxa derruba o app-server (o TUI remoto perde a
+/// conexão e a sessão termina — ver o comentário do módulo).
+#[test]
+fn looser_resume_kills_the_app_server() {
+    let f = fixture(0);
+    let id = SessionId::new_v4();
+    let socket = f.runtime.join(SOCKET_FILE);
+    let (_seen, server) = stub_server(&socket, StubMode::LooseResume);
+    let after = attach(true, id, tui(&f), &f.runtime, passthrough);
+    assert!(after.get_argv().iter().any(|a| a == "--remote"));
+    wait_for("o app-server morrer", || !pid_alive(&f.pid_file));
+    stop(id);
+    server.join().unwrap();
 }

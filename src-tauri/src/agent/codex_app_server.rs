@@ -23,6 +23,13 @@
 //! comando, de arquivo, qualquer outra) é contado e **ignorado, sem
 //! resposta** — quem responde é o TUI.
 //!
+//! A resposta do `thread/resume` traz a `sandbox` e a `approvalPolicy` que a
+//! thread tem de fato. Mais frouxa que o `--sandbox`/`--ask-for-approval` do
+//! argv do TUI (ou ausente/desconhecida), o cliente derruba o app-server na
+//! hora e avisa no stderr. O TUI já subiu com `--remote`: ele perde a conexão
+//! e a sessão termina. É o mínimo aceitável — sessão morta, nunca uma thread
+//! sem a sandbox e a aprovação que o TYBA pediu.
+//!
 //! Qualquer falha antes do TUI subir (Codex sem app-server, socket que não
 //! aparece, WebSocket recusado, `initialize` com forma inesperada) derruba o
 //! app-server e devolve o argv original: a sessão sobe no fluxo de hoje e o
@@ -126,6 +133,93 @@ pub struct ObserverState {
     pub messages_in: u64,
     pub bytes_in: u64,
     pub messages_out: u64,
+    /// A política do argv do TUI: a da thread não pode ser mais frouxa.
+    #[serde(skip)]
+    pub expected: Policy,
+}
+
+/// Postura de permissão em postos: menor = mais estrito. O padrão é o mais
+/// estrito (`read-only` + `untrusted`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Policy {
+    pub sandbox: u8,
+    pub approval: u8,
+}
+
+fn sandbox_rank_argv(v: &str) -> Option<u8> {
+    match v {
+        "read-only" => Some(0),
+        "workspace-write" => Some(1),
+        "danger-full-access" => Some(2),
+        _ => None,
+    }
+}
+
+fn approval_rank_argv(v: &str) -> Option<u8> {
+    match v {
+        "untrusted" => Some(0),
+        "on-request" => Some(1),
+        "on-failure" => Some(2),
+        "never" => Some(3),
+        _ => None,
+    }
+}
+
+/// `--sandbox` e `--ask-for-approval` do argv do TUI (a última ocorrência).
+/// Sem os dois, ou com valor desconhecido, `None`: o spike não sobe.
+pub fn policy_from_argv(argv: &[OsString]) -> Option<Policy> {
+    let value = |flag: &str| {
+        argv.windows(2)
+            .rev()
+            .find(|w| w[0] == flag)
+            .and_then(|w| w[1].to_str())
+    };
+    Some(Policy {
+        sandbox: sandbox_rank_argv(value("--sandbox")?)?,
+        approval: approval_rank_argv(value("--ask-for-approval")?)?,
+    })
+}
+
+/// A política que a thread tem de fato, da resposta do `thread/resume`
+/// (`sandbox.type` em camelCase, `approvalPolicy` em kebab-case). `Some` com
+/// o motivo quando é mais frouxa que `expected`, ausente ou desconhecida.
+fn looser_policy(expected: &Policy, result: &Value) -> Option<String> {
+    let sandbox_raw = result
+        .get("sandbox")
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str);
+    let approval_raw = result.get("approvalPolicy").and_then(Value::as_str);
+    let sandbox = sandbox_raw.and_then(|v| match v {
+        "readOnly" => Some(0),
+        "workspaceWrite" => Some(1),
+        "dangerFullAccess" => Some(2),
+        _ => None,
+    });
+    let approval = approval_raw.and_then(|v| match v {
+        "untrusted" => Some(0),
+        "on-request" => Some(1),
+        "on-failure" => Some(2),
+        "never" => Some(3),
+        _ => None,
+    });
+    let describe = || {
+        format!(
+            "sandbox {} / approvalPolicy {}",
+            sandbox_raw.unwrap_or("ausente/desconhecido"),
+            approval_raw.unwrap_or("ausente/desconhecido")
+        )
+    };
+    match (sandbox, approval) {
+        (Some(s), Some(a)) if s <= expected.sandbox && a <= expected.approval => None,
+        (Some(_), Some(_)) => Some(format!(
+            "a thread tem política mais frouxa que a do TUI ({})",
+            describe()
+        )),
+        _ => Some(format!(
+            "a thread não informou política reconhecível ({})",
+            describe()
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -516,10 +610,12 @@ fn rate_limits(params: &Value) -> Option<RateLimits> {
     })
 }
 
-/// O que fazer depois de uma mensagem: por ora só assinar threads novas.
+/// O que fazer depois de uma mensagem: assinar threads novas, ou derrubar o
+/// app-server (política mais frouxa que a do TUI).
 #[derive(Debug, Default, PartialEq)]
 struct Followups {
     subscribe: Vec<String>,
+    abort: Option<String>,
 }
 
 /// Aplica uma mensagem do servidor ao estado. Pura (sem I/O): é o que os
@@ -576,9 +672,13 @@ fn apply(
                 }
                 Pending::Resume(thread) => {
                     if let Some(err) = msg.get("error") {
-                        known.remove(&thread);
+                        // Fica em `known`: thread recusada não é pedida de novo.
                         let detail = err.get("message").and_then(Value::as_str).unwrap_or("");
                         log(format!("thread/resume recusado: {detail}"));
+                    } else if let Some(reason) =
+                        looser_policy(&state.expected, result.unwrap_or(&Value::Null))
+                    {
+                        out.abort = Some(reason);
                     } else {
                         if let Some(model) =
                             result.and_then(|r| r.get("model")).and_then(Value::as_str)
@@ -753,7 +853,7 @@ fn kill_group(child: &mut Child) {
 
 pub struct Observer {
     id: SessionId,
-    child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     stream: UnixStream,
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<ObserverState>>,
@@ -809,6 +909,7 @@ fn start(
     id: SessionId,
     app_server: &CommandBuilder,
     socket: &Path,
+    expected: Policy,
     startup_timeout: Duration,
 ) -> Result<Observer, String> {
     if socket.as_os_str().len() > MAX_SOCKET_PATH {
@@ -817,7 +918,10 @@ fn start(
     let mut child = to_std(app_server)?
         .spawn()
         .map_err(|e| format!("spawn do app-server: {e}"))?;
-    let state = Arc::new(Mutex::new(ObserverState::default()));
+    let state = Arc::new(Mutex::new(ObserverState {
+        expected,
+        ..ObserverState::default()
+    }));
     let deadline = Instant::now() + startup_timeout;
     let connected = loop {
         if let Ok(Some(status)) = child.try_wait() {
@@ -847,10 +951,12 @@ fn start(
     })?;
     let stop = Arc::new(AtomicBool::new(false));
     let conn = Arc::new(conn);
+    let child = Arc::new(Mutex::new(Some(child)));
 
     let reader = {
         let conn = Arc::clone(&conn);
         let stop = Arc::clone(&stop);
+        let child = Arc::clone(&child);
         let mut stream = stream;
         std::thread::spawn(move || {
             let mut known: HashSet<String> = HashSet::new();
@@ -874,6 +980,20 @@ fn start(
                     let mut pending = conn.pending.lock();
                     apply(&mut state, &mut pending, &mut known, &text, &mut log)
                 };
+                // Política mais frouxa que a do TUI: o app-server morre aqui.
+                // O TUI já subiu com `--remote`, então ele perde a conexão e a
+                // sessão termina — preferível a deixar uma thread sem a
+                // sandbox/aprovação que o TYBA pediu.
+                if let Some(reason) = follow.abort {
+                    log(format!(
+                        "derrubando o app-server: {reason}; o TUI remoto perde a conexão"
+                    ));
+                    stop.store(true, Ordering::SeqCst);
+                    if let Some(mut c) = child.lock().take() {
+                        kill_group(&mut c);
+                    }
+                    break;
+                }
                 for thread in follow.subscribe {
                     let msg = Outgoing::Resume {
                         thread_id: thread.clone(),
@@ -883,6 +1003,8 @@ fn start(
                     }
                 }
             }
+            // Leitor morto: fecha o socket, e o poller para no próximo envio.
+            let _ = conn.writer.lock().shutdown(std::net::Shutdown::Both);
         })
     };
     let poller = {
@@ -913,7 +1035,7 @@ fn start(
     );
     Ok(Observer {
         id,
-        child: Mutex::new(Some(child)),
+        child,
         stream: observer_stream,
         stop,
         state,
@@ -956,8 +1078,12 @@ fn attach_with_timeout(
         return tui;
     }
     let socket: PathBuf = runtime.join(SOCKET_FILE);
-    let started = wrap(app_server_command(&tui, &socket))
-        .and_then(|cmd| start(id, &cmd, &socket, startup_timeout));
+    let started = policy_from_argv(tui.get_argv())
+        .ok_or_else(|| "argv do TUI sem --sandbox/--ask-for-approval reconhecível".to_string())
+        .and_then(|expected| {
+            wrap(app_server_command(&tui, &socket))
+                .and_then(|cmd| start(id, &cmd, &socket, expected, startup_timeout))
+        });
     match started {
         Ok(observer) => {
             registry().lock().insert(id, Arc::new(observer));
