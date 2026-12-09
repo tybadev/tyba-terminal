@@ -1133,10 +1133,7 @@ mod tests {
     /// Abre uma sessão no daemon pela cadeia do 3b-3, com a conta em `home`
     /// e o `$HOME` do login em `login` (o `None` mantém o do host falso, onde
     /// os hooks estão). Devolve o pool, o id e o aviso de saída.
-    fn open_on_daemon(
-        home: &std::path::Path,
-        login: Option<&std::path::Path>,
-    ) -> (
+    type Opened = (
         crate::pty::PtyPool,
         Uuid,
         std::path::PathBuf,
@@ -1144,18 +1141,48 @@ mod tests {
         Daemon,
         FakeHost,
         Hooks,
-    ) {
+    );
+
+    fn open_on_daemon(home: &std::path::Path, login: Option<&std::path::Path>) -> Opened {
+        open_with(home, login, &Agent::default())
+    }
+
+    /// O que muda na sessão do SSH fase 2 (bloco 8): o shell do passwd de
+    /// lá, o `tyba-ptyd` de verdade por trás do binário instalado e quem
+    /// recebe o `Agent` dos PTYs (o `sink` do `connect_link`).
+    #[derive(Default)]
+    struct Agent {
+        shell: Option<&'static str>,
+        real_ptyd: Option<PathBuf>,
+        sink: Option<crate::daemon::client::AgentSink>,
+        id: Option<Uuid>,
+    }
+
+    fn open_with(home: &std::path::Path, login: Option<&std::path::Path>, agent: &Agent) -> Opened {
         let daemon = Daemon::start();
         let host = FakeHost::new("relay");
+        let host = match &agent.real_ptyd {
+            Some(real) => host.passing_to(real),
+            None => host,
+        };
         let hooks = Hooks::place(&host);
         // Caminho real: no macOS `/var` é link para `/private/var` e o `$PWD`
         // sai com o real.
         let installed = host.home.path().canonicalize().unwrap();
         let login = login.map_or(installed.clone(), |l| l.to_path_buf());
-        host.ensure_says_account(&daemon.socket(), "9.9.9", home, &login);
+        host.ensure_says_login(
+            &daemon.socket(),
+            "9.9.9",
+            home,
+            &login,
+            agent.shell.unwrap_or("/bin/sh"),
+        );
         let (links, _) = links(&host);
         let link = links.connect("h1", "host-de-teste").unwrap();
-        let id = Uuid::new_v4();
+        if let Some(sink) = &agent.sink {
+            link.client().set_agent_sink(Arc::clone(sink));
+        }
+        let id = agent.id.unwrap_or_else(Uuid::new_v4);
         let spawn = crate::remote::spawn::remote_spawn(
             link.account().expect("conta"),
             link.hooks_home().expect("$HOME do login"),
@@ -1359,6 +1386,245 @@ mod tests {
             git(&origin, &["for-each-ref", "--format=%(refname)"]).trim(),
             "refs/heads/feature"
         );
+        pool.kill(id).unwrap();
+    }
+
+    /// O `tyba-ptyd` de verdade deste checkout, compilado agora (nada a
+    /// fazer quando o `cargo test --workspace` já o compilou; o `cargo test
+    /// --lib` do app sozinho não o compila) e copiado para `dir`: a cópia
+    /// não muda no meio do teste se outro build relinkar o original.
+    fn real_ptyd(dir: &Path) -> PathBuf {
+        static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let built = BUILT.get_or_init(|| {
+            // `target/debug/deps/<teste>` ou, no layout novo do cargo,
+            // `target/debug/build/tyba/<hash>/out/<teste>`: o binário fica
+            // em `target/debug`.
+            let exe = std::env::current_exe().unwrap();
+            let profile = exe
+                .ancestors()
+                .find(|dir| dir.file_name().is_some_and(|n| n == "debug"))
+                .expect("teste fora de target/debug")
+                .to_path_buf();
+            let cargo = std::env::var_os("CARGO")
+                .or_else(|| option_env!("CARGO").map(Into::into))
+                .unwrap_or_else(|| "cargo".into());
+            let mut build = Command::new(cargo)
+                .args(["build", "-q", "-p", "tyba-ptyd", "--bin", "tyba-ptyd"])
+                .arg("--manifest-path")
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .expect("cargo build do tyba-ptyd");
+            let started = Instant::now();
+            let status = loop {
+                if let Some(status) = build.try_wait().unwrap() {
+                    break status;
+                }
+                if started.elapsed() > Duration::from_secs(600) {
+                    let _ = build.kill();
+                    panic!("o cargo build do tyba-ptyd passou de 10 min");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            assert!(status.success(), "cargo build -p tyba-ptyd: {status}");
+            let bin = profile.join("tyba-ptyd");
+            assert!(bin.is_file(), "sem {}", bin.display());
+            bin
+        });
+        let copy = dir.join("tyba-ptyd");
+        std::fs::copy(built, &copy).unwrap();
+        chmod(&copy, 0o755);
+        copy
+    }
+
+    /// O `claude` FALSO do servidor (script sintético; nunca o de verdade,
+    /// que chamaria a API): confere que veio pelo `_jail` (`--settings` e
+    /// `TYBA_HOSTED`) e, no lugar do modelo, roda os comandos de hook do
+    /// `--settings` como o claude: o `PreToolUse` de um `gh pr merge` (só
+    /// roda o `gh` se o hook não negar), o de um `git status` e um
+    /// `Notification` `agent_needs_input` com uma chave sintética no texto.
+    const SERVER_CLAUDE: &str = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+args = sys.argv[1:]
+print("[claude-falso]")
+if len(args) < 2 or args[0] != "--settings" or os.environ.get("TYBA_HOSTED") != "1":
+    print("[sem-jail]")
+    sys.exit(3)
+hooks = json.loads(args[1])["hooks"]
+
+def hook(event, payload):
+    command = hooks[event][0]["hooks"][0]["command"]
+    out = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload).encode(),
+                         capture_output=True, timeout=20)
+    return out.returncode, out.stdout.decode()
+
+def denied(out):
+    try:
+        return json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    except Exception:
+        return False
+
+def bash(command):
+    code, out = hook("PreToolUse", {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                    "tool_input": {"command": command}})
+    if code != 0:
+        return "erro"
+    if denied(out):
+        return "negado"
+    subprocess.run(["/bin/sh", "-c", command], capture_output=True)
+    return "liberado"
+
+print("[merge:%s]" % bash("gh pr merge 7 --merge"))
+print("[status:%s]" % bash("git status"))
+code, _ = hook("Notification", {"hook_event_name": "Notification",
+                                "notification_type": "agent_needs_input",
+                                "message": "Qual branch? AKIAIOSFODNN7EXAMPLE"})
+print("[notification:%d]" % code)
+"#;
+
+    /// SSH fase 2, bloco 8, ponta a ponta no host falso: numa sessão do
+    /// daemon de lá aberta pela cadeia de produção (`ensure` → link →
+    /// `remote_spawn` → bash com o rc integrado), o `claude` digitado passa
+    /// pelo shim do rc e pelo `tyba-ptyd _jail` de verdade, que sobe o
+    /// claude falso com o `--settings` dos hooks. O `_hook --observe` de
+    /// verdade nega o `gh pr merge` (o `gh` nunca roda) e deixa o `git
+    /// status`. No Linux, o `Notification` atravessa o daemon (sessão achada
+    /// pelo `/proc`), chega ao app pelo `Agent` da conexão de dados e muda o
+    /// ponto da aba para "esperando você", com a linha do Inbox redigida.
+    /// No macOS o daemon não acha a sessão (sem `/proc`, decisão 5): o hook
+    /// sai 0 do mesmo jeito e o app não recebe nada.
+    #[test]
+    fn o_agente_no_servidor_tem_o_merge_recusado_e_o_aviso_muda_a_aba() {
+        use crate::session::{AwaitingReason, SessionKind, SessionManager, SessionStatus};
+        use crate::status::remote_agent::Notice;
+
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        // O rc integrado mora em `~/.tyba` de lá; sem ela o bash abre cru.
+        std::fs::create_dir(home.join(".tyba")).unwrap();
+        chmod(&home.join(".tyba"), 0o700);
+        let tools = tempfile::tempdir().unwrap();
+        let real = real_ptyd(tools.path());
+        // Os falsos na frente do `PATH`: um `claude` ou `gh` de verdade da
+        // máquina nunca roda.
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let marker = home.join("gh-rodou");
+        for (name, body) in [
+            ("claude", SERVER_CLAUDE.to_string()),
+            (
+                "gh",
+                format!("#!/bin/sh\necho \"$*\" > '{}'\n", marker.display()),
+            ),
+        ] {
+            std::fs::write(bin.join(name), body).unwrap();
+            chmod(&bin.join(name), 0o755);
+        }
+
+        // O app: a aba de host conhecida pelo `SessionManager`, o Inbox e o
+        // caminho do tratador (`settle`) atrás do `sink` do link.
+        let store = Arc::new(crate::session::store::Store::open_in_memory().unwrap());
+        let id = Uuid::new_v4();
+        let mut tab = crate::session::tests::make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        tab.id = id;
+        store.upsert_session(&tab).unwrap();
+        let sessions = Arc::new(SessionManager::new(Arc::clone(&store)));
+        sessions.restore().unwrap();
+        let notifications = Arc::new(crate::notifications::Notifications::new(
+            Arc::clone(&store),
+            Arc::clone(&sessions),
+        ));
+        let notices: Arc<Mutex<Vec<Notice>>> = Arc::default();
+        let sink: crate::daemon::client::AgentSink = {
+            let (sessions, notifications, notices) = (
+                Arc::clone(&sessions),
+                Arc::clone(&notifications),
+                Arc::clone(&notices),
+            );
+            let gate = Arc::new(crate::remote::agent_events::OsNoticeGate::default());
+            Arc::new(move |from, event, replay| {
+                let Some(event) = crate::remote::agent_events::clean(&event) else {
+                    return;
+                };
+                let (_, notice) = crate::remote::agent_events::settle(
+                    &sessions,
+                    &gate,
+                    Instant::now(),
+                    |notice| {
+                        notifications.remote_agent(from, "h1", notice);
+                    },
+                    from,
+                    "h1",
+                    &event,
+                    replay,
+                );
+                notices.lock().extend(notice);
+            })
+        };
+
+        let (pool, opened, _, _, _daemon, _host, _hooks) = open_with(
+            &home,
+            None,
+            &Agent {
+                shell: Some("/bin/bash"),
+                real_ptyd: Some(real),
+                sink: Some(sink),
+                id: Some(id),
+            },
+        );
+        assert_eq!(opened, id);
+        let line = format!(
+            "export PATH='{}':\"$PATH\"; claude -p oi; echo \"[sa\"\"iu:$?]\"\n",
+            bin.display()
+        );
+        pool.write(id, line.as_bytes()).unwrap();
+        let screen = wait_screen(&pool, id, "[saiu:");
+        assert!(screen.contains("[claude-falso]"), "{screen}");
+        assert!(!screen.contains("[sem-jail]"), "{screen}");
+        assert!(screen.contains("[merge:negado]"), "{screen}");
+        assert!(screen.contains("[status:liberado]"), "{screen}");
+        assert!(screen.contains("[notification:0]"), "{screen}");
+        assert!(screen.contains("[saiu:0]"), "{screen}");
+        assert!(!marker.exists(), "o gh pr merge rodou");
+
+        if cfg!(target_os = "linux") {
+            wait_until("o ponto da aba mudar", || {
+                sessions
+                    .get(id)
+                    .and_then(|s| s.remote_agent)
+                    .is_some_and(|a| a.waiting())
+            });
+            let agent = sessions.get(id).unwrap().remote_agent.unwrap();
+            assert_eq!(
+                agent.status,
+                SessionStatus::AwaitingInput {
+                    hint: None,
+                    reason: AwaitingReason::Reply
+                }
+            );
+            let rows = store
+                .list_notifications(crate::approvals::now_ms() as i64)
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            let detail = rows[0].detail.as_deref().unwrap_or_default();
+            assert!(detail.contains("Qual branch?"), "{detail}");
+            assert!(!detail.contains("AKIAIOSFODNN7EXAMPLE"), "{detail}");
+            assert!(matches!(
+                notices.lock().as_slice(),
+                [Notice::NeedsYou { .. }]
+            ));
+        } else {
+            // Sem `/proc` o daemon recusa o evento: nada chega à aba.
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(sessions.get(id).unwrap().remote_agent.is_none());
+            assert!(notices.lock().is_empty());
+        }
         pool.kill(id).unwrap();
     }
 

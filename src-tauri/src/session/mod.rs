@@ -3193,7 +3193,7 @@ mod hook_zsh_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Gate do 4b: a sessão remota que sai antes do registro (entre o
@@ -3324,7 +3324,7 @@ mod tests {
         assert!(name.starts_with("tyba-zsh-"), "{name}");
     }
 
-    fn make(kind: SessionKind, status: SessionStatus) -> Session {
+    pub(crate) fn make(kind: SessionKind, status: SessionStatus) -> Session {
         Session {
             id: SessionId::new_v4(),
             kind,
