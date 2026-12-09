@@ -11283,6 +11283,24 @@ fn set_history_enabled(state: State<'_, AppState>, enabled: bool) -> Result<(), 
     Ok(())
 }
 
+/// Spike da proposta 13 (flag `[experimental] codex_app_server`): o que o
+/// observador do `codex app-server` sabe da sessão — tokens, rate limits,
+/// modelo, tamanho do diff e contadores. `None` sem observador (flag
+/// desligada, fluxo normal, outra plataforma). Sem UI por ora.
+#[tauri::command]
+fn codex_observer_snapshot(session_id: String) -> Result<Option<serde_json::Value>, String> {
+    let _id: session::SessionId = session_id.parse().map_err(|_| "id inválido".to_string())?;
+    #[cfg(unix)]
+    {
+        Ok(agent::codex_app_server::snapshot(_id)
+            .and_then(|state| serde_json::to_value(state).ok()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(None)
+    }
+}
+
 /// Locais sempre; do repositório **só depois do consentimento** por hash — o
 /// mesmo de `.tyba/config.toml`. Clonar um repo não coloca comando na paleta.
 #[tauri::command]
@@ -15111,6 +15129,7 @@ pub fn run() {
             clear_command_history,
             command_history_total,
             set_history_enabled,
+            codex_observer_snapshot,
             agent_stats,
             list_snippets,
             list_recent_folders,

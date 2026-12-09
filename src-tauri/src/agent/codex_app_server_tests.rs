@@ -1,0 +1,644 @@
+//! Testes do spike da proposta 13 com um app-server FALSO: um stub em processo
+//! que fala WebSocket + JSON-RPC num socket Unix, e um `codex` de mentira no
+//! PATH (script que só grava argv/env e dorme). Nunca o codex ou o claude
+//! reais: o `claude` do PATH isolado sai com 97.
+
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+
+const APPROVAL_CMD_ID: &str = "srv-approval-cmd";
+const APPROVAL_FILE_ID: &str = "srv-approval-file";
+
+/// O que o stub faz no handshake e no `initialize`.
+#[derive(Clone, Copy, PartialEq)]
+enum StubMode {
+    Ok,
+    RefuseWebSocket,
+    InitializeWithoutUserAgent,
+}
+
+#[derive(Default)]
+struct Seen {
+    messages: Vec<Value>,
+    pongs: usize,
+}
+
+/// Escuta em `socket` e atende UMA conexão.
+fn stub_server(socket: &Path, mode: StubMode) -> (Arc<Mutex<Seen>>, JoinHandle<()>) {
+    let listener = UnixListener::bind(socket).unwrap();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let out = Arc::clone(&seen);
+    let handle = std::thread::spawn(move || {
+        // Sem cliente em 10 s, desiste: teste que falha não trava no join.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => return,
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read_exact(&mut b).is_err() {
+                return;
+            }
+            head.push(b[0]);
+        }
+        if mode == StubMode::RefuseWebSocket {
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                  Sec-WebSocket-Accept: x\r\n\r\n",
+            )
+            .unwrap();
+        let send = |s: &mut UnixStream, v: Value| {
+            ws::write_frame(s, ws::OP_TEXT, v.to_string().as_bytes(), None)
+        };
+        loop {
+            let Ok(frame) = ws::read_frame(&mut stream) else {
+                return;
+            };
+            // Cliente tem de mascarar (RFC 6455): o stub confere.
+            if frame.opcode == ws::OP_PONG {
+                seen.lock().pongs += 1;
+                continue;
+            }
+            if frame.opcode == ws::OP_CLOSE {
+                return;
+            }
+            let msg: Value = serde_json::from_slice(&frame.payload).unwrap();
+            seen.lock().messages.push(msg.clone());
+            let id = msg.get("id").cloned();
+            let reply = match msg.get("method").and_then(Value::as_str) {
+                Some("initialize") => {
+                    let result = if mode == StubMode::InitializeWithoutUserAgent {
+                        json!({ "platformOs": "macos" })
+                    } else {
+                        json!({ "userAgent": "codex_stub/0.0.0", "platformOs": "macos" })
+                    };
+                    send(&mut stream, json!({ "id": id, "result": result }))
+                }
+                Some("thread/loaded/list") => send(
+                    &mut stream,
+                    json!({ "id": id, "result": { "data": ["thr-1"], "nextCursor": null } }),
+                ),
+                Some("thread/resume") => {
+                    let mut r = send(
+                        &mut stream,
+                        json!({ "id": id, "result": {
+                            "thread": { "id": "thr-1" },
+                            "model": "gpt-stub",
+                            "modelProvider": "openai",
+                        }}),
+                    );
+                    // Os dois pedidos de aprovação: o cliente tem de ignorar.
+                    for (rid, method) in [
+                        (APPROVAL_CMD_ID, "item/commandExecution/requestApproval"),
+                        (APPROVAL_FILE_ID, "item/fileChange/requestApproval"),
+                    ] {
+                        r = r.and_then(|_| {
+                            send(
+                                &mut stream,
+                                json!({ "id": rid, "method": method, "params": {
+                                    "threadId": "thr-1", "turnId": "t1", "itemId": "i1"
+                                }}),
+                            )
+                        });
+                    }
+                    r.and_then(|_| ws::write_frame(&mut stream, ws::OP_PING, b"hi", None))
+                        .and_then(|_| {
+                            send(
+                                &mut stream,
+                                json!({ "method": "thread/tokenUsage/updated", "params": {
+                                    "threadId": "thr-1", "turnId": "t1",
+                                    "tokenUsage": {
+                                        "total": { "totalTokens": 1500, "inputTokens": 1000,
+                                                   "cachedInputTokens": 200,
+                                                   "cacheWriteInputTokens": 0,
+                                                   "outputTokens": 500,
+                                                   "reasoningOutputTokens": 50 },
+                                        "last": { "totalTokens": 300, "inputTokens": 200,
+                                                  "cachedInputTokens": 0,
+                                                  "outputTokens": 100,
+                                                  "reasoningOutputTokens": 10 },
+                                        "modelContextWindow": 272000
+                                    }
+                                }}),
+                            )
+                        })
+                        .and_then(|_| {
+                            send(
+                                &mut stream,
+                                json!({ "method": "account/rateLimits/updated", "params": {
+                                    "rateLimits": {
+                                        "limitId": "codex",
+                                        "primary": { "usedPercent": 42,
+                                                     "windowDurationMins": 300,
+                                                     "resetsAt": 1_800_000_000 },
+                                        "secondary": null
+                                    }
+                                }}),
+                            )
+                        })
+                        .and_then(|_| {
+                            // Fragmentado em dois frames, para exercitar a
+                            // montagem.
+                            let body = json!({ "method": "turn/diff/updated", "params": {
+                                "threadId": "thr-1", "turnId": "t1",
+                                "diff": "diff --git a/x b/x\n+oi\n"
+                            }})
+                            .to_string();
+                            let (a, b) = body.as_bytes().split_at(10);
+                            let mut first = vec![ws::OP_TEXT];
+                            first.push(a.len() as u8);
+                            first.extend_from_slice(a);
+                            stream.write_all(&first)?;
+                            ws::write_frame(&mut stream, ws::OP_CONT, b, None)
+                        })
+                }
+                _ => Ok(()),
+            };
+            if reply.is_err() {
+                return;
+            }
+        }
+    });
+    (out, handle)
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    runtime: PathBuf,
+    bin: PathBuf,
+    argv_file: PathBuf,
+    env_file: PathBuf,
+    pid_file: PathBuf,
+}
+
+/// PATH isolado: `codex` de mentira (grava argv/env/pid; `exit_code` 0 =
+/// dorme até ser morto, senão sai com ele) e `claude` que sai com 97.
+fn fixture(exit_code: i32) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("rt");
+    std::fs::create_dir(&runtime).unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let argv_file = dir.path().join("argv");
+    let env_file = dir.path().join("env");
+    let pid_file = dir.path().join("pid");
+    let tail = if exit_code == 0 {
+        "exec /bin/sleep 30".to_string()
+    } else {
+        format!("exit {exit_code}")
+    };
+    let codex = format!(
+        "#!/bin/sh\necho $$ > '{}'\nfor a in \"$@\"; do echo \"$a\"; done > '{}'\n/usr/bin/env > '{}'\n{tail}\n",
+        pid_file.display(),
+        argv_file.display(),
+        env_file.display(),
+    );
+    for (name, body) in [
+        ("codex", codex.as_str()),
+        ("claude", "#!/bin/sh\nexit 97\n"),
+    ] {
+        let p = bin.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    Fixture {
+        _dir: dir,
+        runtime,
+        bin,
+        argv_file,
+        env_file,
+        pid_file,
+    }
+}
+
+/// O argv/env que o `CodexRunner` monta hoje (forma, não o runner inteiro).
+fn tui(f: &Fixture) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new("codex");
+    for a in [
+        "--sandbox",
+        "workspace-write",
+        "--ask-for-approval",
+        "on-request",
+        "--config",
+        "hooks.x=1",
+        "--config",
+        "shell_environment_policy.set.GIT_CONFIG_KEY_0=\"core.hooksPath\"",
+    ] {
+        cmd.arg(a);
+    }
+    cmd.cwd(&f.runtime);
+    cmd.env_clear();
+    cmd.env("PATH", &f.bin);
+    cmd.env("GIT_CONFIG_COUNT", "1");
+    cmd.env("GIT_CONFIG_KEY_0", "core.hooksPath");
+    cmd.env("GIT_CONFIG_VALUE_0", "/tmp/tyba-hooks");
+    cmd.env("TYBA_HOOK_SOCKET", "/tmp/hook.sock");
+    cmd
+}
+
+fn same(a: &CommandBuilder, b: &CommandBuilder) -> bool {
+    let env = |c: &CommandBuilder| {
+        c.iter_full_env_as_str()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<Vec<_>>()
+    };
+    a.get_argv() == b.get_argv() && a.get_cwd() == b.get_cwd() && env(a) == env(b)
+}
+
+fn passthrough(c: CommandBuilder) -> Result<CommandBuilder, String> {
+    use crate::sandbox::Sandbox;
+    let spec = crate::sandbox::SandboxSpec {
+        writable_root: PathBuf::from("/w"),
+        readable_root: PathBuf::from("/w"),
+        allow_network: true,
+        repo_git_dir: PathBuf::new(),
+        worktree_git_dir: PathBuf::new(),
+        runtime_dir: PathBuf::from("/r"),
+        hook_socket: PathBuf::from("/r/hook.sock"),
+        tyba_exe: PathBuf::from("/bin/tyba"),
+        tyba_data_dir: PathBuf::new(),
+        home: PathBuf::new(),
+        tmpdir: None,
+        exec_path_dirs: Vec::new(),
+        agent: Default::default(),
+        read_allow_extra: Vec::new(),
+        data_dir_reads: Vec::new(),
+    };
+    crate::sandbox::passthrough::PassthroughSandbox.wrap(c, &spec)
+}
+
+fn pid_alive(pid_file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(pid_file) else {
+        return false;
+    };
+    let pid: libc::pid_t = text.trim().parse().unwrap();
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ok() {
+        assert!(Instant::now() < deadline, "esperando {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn flag_reads_only_true() {
+    assert!(enabled(Some("true")));
+    for off in [None, Some("false"), Some(""), Some("TRUE"), Some("on")] {
+        assert!(!enabled(off), "{off:?}");
+    }
+}
+
+/// Condição do dono: flag desligada, NADA muda — mesmo argv, env e cwd,
+/// nenhum processo, nenhum arquivo, nenhum observador.
+#[test]
+fn flag_off_changes_nothing_and_starts_nothing() {
+    let f = fixture(0);
+    let id = SessionId::new_v4();
+    let before = tui(&f);
+    let after = attach(false, id, tui(&f), &f.runtime, |_| {
+        panic!("flag desligada não pode nem montar o comando do app-server")
+    });
+    assert!(same(&before, &after));
+    assert!(!after.get_argv().iter().any(|a| a == "--remote"));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!f.pid_file.exists(), "o codex de mentira rodou");
+    assert!(!f.runtime.join(SOCKET_FILE).exists());
+    assert_eq!(std::fs::read_dir(&f.runtime).unwrap().count(), 0);
+    assert!(snapshot(id).is_none());
+    // `stop` de sessão sem observador é no-op.
+    stop(id);
+}
+
+#[test]
+fn app_server_argv_keeps_config_and_env_and_drops_tui_flags() {
+    let f = fixture(0);
+    let socket = f.runtime.join(SOCKET_FILE);
+    let tui = tui(&f);
+    let server = app_server_command(&tui, &socket);
+    let listen = format!("unix://{}", socket.display());
+    let argv: Vec<String> = server
+        .get_argv()
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        argv,
+        [
+            "codex",
+            "--config",
+            "hooks.x=1",
+            "--config",
+            "shell_environment_policy.set.GIT_CONFIG_KEY_0=\"core.hooksPath\"",
+            "app-server",
+            "--listen",
+            listen.as_str(),
+        ]
+    );
+    assert_eq!(server.get_cwd(), tui.get_cwd());
+    assert_eq!(
+        server.get_env("GIT_CONFIG_KEY_0"),
+        Some(std::ffi::OsStr::new("core.hooksPath"))
+    );
+    let remote = tui_command(tui.clone(), &socket);
+    let mut want = tui.get_argv().clone();
+    want.push("--remote".into());
+    want.push(listen.into());
+    assert_eq!(remote.get_argv(), &want);
+}
+
+#[test]
+fn outgoing_has_only_read_methods_and_no_overrides() {
+    let all = [
+        Outgoing::Initialize,
+        Outgoing::Initialized,
+        Outgoing::LoadedList,
+        Outgoing::Resume {
+            thread_id: "t".into(),
+        },
+    ];
+    for (msg, want) in all.iter().zip(SENT_METHODS) {
+        assert_eq!(msg.method(), *want);
+        let text = msg.to_json(Some(1)).to_string();
+        for banned in [
+            "turn/start",
+            "approvalPolicy",
+            "sandbox",
+            "decision",
+            "requiredHumanApproval",
+        ] {
+            assert!(!text.contains(banned), "{text}");
+        }
+    }
+    let resume = Outgoing::Resume {
+        thread_id: "thr".into(),
+    }
+    .to_json(Some(7));
+    let keys: Vec<&String> = resume["params"].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["excludeTurns", "threadId"]);
+    assert!(Outgoing::Initialized.to_json(None).get("id").is_none());
+}
+
+#[test]
+fn apply_reads_the_three_events_and_ignores_server_requests() {
+    let mut state = ObserverState::default();
+    let mut pending = HashMap::from([(3, Pending::LoadedList), (4, Pending::Resume("a".into()))]);
+    let mut known = HashSet::new();
+    let logs = std::cell::RefCell::new(Vec::<String>::new());
+    let mut log = |m: String| logs.borrow_mut().push(m);
+    let f = apply(
+        &mut state,
+        &mut pending,
+        &mut known,
+        r#"{"id":3,"result":{"data":["a","a","bad id"]}}"#,
+        &mut log,
+    );
+    assert_eq!(f.subscribe, ["a"]);
+    apply(
+        &mut state,
+        &mut pending,
+        &mut known,
+        r#"{"id":4,"result":{"model":"gpt-x"}}"#,
+        &mut log,
+    );
+    assert_eq!(state.model.as_deref(), Some("gpt-x"));
+    assert_eq!(state.threads, ["a"]);
+    for req in [
+        r#"{"id":"r1","method":"item/commandExecution/requestApproval","params":{}}"#,
+        r#"{"id":9,"method":"item/fileChange/requestApproval","params":{}}"#,
+        r#"{"id":10,"method":"item/commandExecution/requestApproval","params":{}}"#,
+    ] {
+        let f = apply(&mut state, &mut pending, &mut known, req, &mut log);
+        assert_eq!(f, Followups::default());
+    }
+    assert_eq!(
+        state.ignored_server_requests["item/commandExecution/requestApproval"],
+        2
+    );
+    assert_eq!(
+        state.ignored_server_requests["item/fileChange/requestApproval"],
+        1
+    );
+    apply(
+        &mut state,
+        &mut pending,
+        &mut known,
+        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"a","turnId":"t",
+            "tokenUsage":{"total":{"totalTokens":10,"inputTokens":6,"cachedInputTokens":1,"outputTokens":4},
+            "last":{"totalTokens":2,"inputTokens":1,"cachedInputTokens":0,"outputTokens":1},
+            "modelContextWindow":null}}}"#,
+        &mut log,
+    );
+    let u = state.token_usage.clone().unwrap();
+    assert_eq!(
+        (u.total_tokens, u.last_total_tokens, u.model_context_window),
+        (10, 2, None)
+    );
+    // Schema diferente: conta, não derruba e não apaga o último bom.
+    apply(
+        &mut state,
+        &mut pending,
+        &mut known,
+        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"a","usage":1}}"#,
+        &mut log,
+    );
+    assert_eq!(state.schema_mismatches, 1);
+    assert_eq!(state.token_usage, Some(u));
+    apply(
+        &mut state,
+        &mut pending,
+        &mut known,
+        r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":7}}}}"#,
+        &mut log,
+    );
+    assert_eq!(
+        state
+            .rate_limits
+            .as_ref()
+            .unwrap()
+            .primary
+            .as_ref()
+            .unwrap()
+            .used_percent,
+        7
+    );
+    apply(
+        &mut state,
+        &mut pending,
+        &mut known,
+        r#"{"method":"turn/diff/updated","params":{"threadId":"a","turnId":"t","diff":"abc"}}"#,
+        &mut log,
+    );
+    assert_eq!((state.diff_bytes, state.diff_events), (3, 1));
+    // O diff nunca vai ao log.
+    assert!(!logs.borrow().iter().any(|l| l.contains("abc")));
+    // Thread nova anunciada vira assinatura.
+    let f = apply(
+        &mut state,
+        &mut pending,
+        &mut known,
+        r#"{"method":"thread/started","params":{"thread":{"id":"b"}}}"#,
+        &mut log,
+    );
+    assert_eq!(f.subscribe, ["b"]);
+}
+
+/// Flag ligada, app-server (falso) de pé: o TUI ganha `--remote`, o core lê
+/// os três eventos, ignora os pedidos de aprovação sem responder, nunca manda
+/// `turn/start`, e o app-server recebe o env e as `--config` do agente.
+#[test]
+fn flag_on_connects_reads_events_and_never_answers_or_starts_turns() {
+    let f = fixture(0);
+    let id = SessionId::new_v4();
+    let socket = f.runtime.join(SOCKET_FILE);
+    let (seen, server) = stub_server(&socket, StubMode::Ok);
+    let before = tui(&f);
+    let after = attach(true, id, tui(&f), &f.runtime, passthrough);
+
+    let mut want = before.get_argv().clone();
+    want.push("--remote".into());
+    want.push(format!("unix://{}", socket.display()).into());
+    assert_eq!(after.get_argv(), &want);
+
+    wait_for("os três eventos", || {
+        snapshot(id).is_some_and(|s| {
+            s.token_usage.is_some()
+                && s.rate_limits.is_some()
+                && s.diff.is_some()
+                && s.ignored_server_requests.len() == 2
+        })
+    });
+    wait_for("o pong", || seen.lock().pongs >= 1);
+    // Folga para uma resposta indevida, se houvesse, chegar ao stub.
+    std::thread::sleep(Duration::from_millis(300));
+    let s = snapshot(id).unwrap();
+    assert_eq!(s.user_agent.as_deref(), Some("codex_stub/0.0.0"));
+    assert_eq!(s.model.as_deref(), Some("gpt-stub"));
+    assert_eq!(s.threads, ["thr-1"]);
+    let u = s.token_usage.unwrap();
+    assert_eq!(
+        (
+            u.total_tokens,
+            u.cached_input_tokens,
+            u.model_context_window
+        ),
+        (1500, 200, Some(272000))
+    );
+    assert_eq!(s.rate_limits.unwrap().primary.unwrap().used_percent, 42);
+    assert_eq!(s.diff.as_deref(), Some("diff --git a/x b/x\n+oi\n"));
+    assert_eq!(s.schema_mismatches, 0);
+
+    // O app-server subiu com as `--config` e o env do agente.
+    let argv = std::fs::read_to_string(&f.argv_file).unwrap();
+    assert!(argv.starts_with("--config\nhooks.x=1\n--config\nshell_environment_policy"));
+    assert!(argv.contains("app-server\n--listen\nunix://"));
+    assert!(!argv.contains("--sandbox") && !argv.contains("--ask-for-approval"));
+    let env = std::fs::read_to_string(&f.env_file).unwrap();
+    assert!(env.contains("GIT_CONFIG_KEY_0=core.hooksPath"));
+    assert!(env.contains("GIT_CONFIG_VALUE_0=/tmp/tyba-hooks"));
+    assert!(pid_alive(&f.pid_file));
+
+    stop(id);
+    assert!(snapshot(id).is_none());
+    assert!(!pid_alive(&f.pid_file), "stop não matou o app-server");
+    server.join().unwrap();
+
+    let seen = seen.lock();
+    assert!(!seen.messages.is_empty());
+    for msg in &seen.messages {
+        let method = msg
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("o cliente respondeu algo: {msg}"));
+        assert!(SENT_METHODS.contains(&method), "{method}");
+        let text = msg.to_string();
+        assert!(!text.contains(APPROVAL_CMD_ID) && !text.contains(APPROVAL_FILE_ID));
+        assert!(!text.contains("approvalPolicy") && !text.contains("\"sandbox\""));
+    }
+    assert_eq!(
+        seen.messages
+            .iter()
+            .filter(|m| m["method"] == "thread/resume")
+            .count(),
+        1
+    );
+}
+
+fn assert_falls_back(f: &Fixture, id: SessionId, timeout: Duration) {
+    let before = tui(f);
+    let after = attach_with_timeout(true, id, tui(f), &f.runtime, passthrough, timeout);
+    assert!(same(&before, &after), "não caiu para o fluxo normal");
+    assert!(snapshot(id).is_none());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!pid_alive(&f.pid_file), "o app-server ficou de pé");
+}
+
+/// Codex sem `app-server --listen` (aqui: sai com 97 na hora).
+#[test]
+fn app_server_that_exits_falls_back() {
+    let f = fixture(97);
+    assert_falls_back(&f, SessionId::new_v4(), STARTUP_TIMEOUT);
+    assert!(std::fs::read_to_string(&f.argv_file)
+        .unwrap()
+        .contains("app-server"));
+}
+
+#[test]
+fn socket_that_never_appears_falls_back() {
+    let f = fixture(0);
+    assert_falls_back(&f, SessionId::new_v4(), Duration::from_millis(400));
+}
+
+#[test]
+fn refused_websocket_falls_back() {
+    let f = fixture(0);
+    let (_seen, server) = stub_server(&f.runtime.join(SOCKET_FILE), StubMode::RefuseWebSocket);
+    assert_falls_back(&f, SessionId::new_v4(), STARTUP_TIMEOUT);
+    server.join().unwrap();
+}
+
+#[test]
+fn unexpected_initialize_schema_falls_back() {
+    let f = fixture(0);
+    let (seen, server) = stub_server(
+        &f.runtime.join(SOCKET_FILE),
+        StubMode::InitializeWithoutUserAgent,
+    );
+    assert_falls_back(&f, SessionId::new_v4(), STARTUP_TIMEOUT);
+    server.join().unwrap();
+    let methods: Vec<Value> = seen
+        .lock()
+        .messages
+        .iter()
+        .map(|m| m["method"].clone())
+        .collect();
+    assert_eq!(methods, [json!("initialize")]);
+}
+
+#[test]
+fn spawn_failure_falls_back() {
+    let f = fixture(0);
+    let id = SessionId::new_v4();
+    let mut cmd = tui(&f);
+    cmd.get_argv_mut()[0] = f.bin.join("nao-existe").into_os_string();
+    let before = cmd.clone();
+    let after = attach(true, id, cmd, &f.runtime, passthrough);
+    assert!(same(&before, &after));
+    assert!(snapshot(id).is_none());
+}

@@ -3407,6 +3407,17 @@ fn spawn_prepared(
         // Sem jaula, mas pela trait `Sandbox` (princípio 2): o passthrough.
         use crate::sandbox::Sandbox;
         let spec = passthrough_spec(&worktree.path, &runtime, &socket_path, &exe);
+        // Spike da proposta 13, atrás de flag desligada por padrão: o Codex
+        // sobre o `codex app-server`, com o core como cliente só de leitura.
+        // Desligada (ou não-Codex), `attach` devolve o `cmd` intacto.
+        #[cfg(unix)]
+        let cmd = crate::agent::codex_app_server::attach(
+            matches!(runner.kind(), AgentRunnerKind::Codex) && codex_app_server_enabled(&ctx.app),
+            id,
+            cmd,
+            &runtime,
+            |c| crate::sandbox::passthrough::PassthroughSandbox.wrap(c, &spec),
+        );
         (
             crate::sandbox::passthrough::PassthroughSandbox.wrap(cmd, &spec)?,
             None,
@@ -3493,6 +3504,13 @@ fn spawn_prepared(
     ctx.servers.insert(id, server);
 
     let title = opts.title.clone().unwrap_or_else(|| task.clone());
+    // O observador do app-server (spike da proposta 13) morre com a sessão.
+    // Sem observador registrado, `stop` é no-op.
+    let on_exit = move |sid: SessionId| {
+        #[cfg(unix)]
+        crate::agent::codex_app_server::stop(sid);
+        on_exit(sid)
+    };
     // O id da conversa não é repassado aqui: `spawn_session` o herda da sessão
     // que ocupava este `SessionId` — que, no caso de retomar, é a mesma conversa.
     ctx.sessions
@@ -3515,8 +3533,22 @@ fn spawn_prepared(
         )
         .map_err(|e| {
             ctx.servers.shutdown(id);
+            #[cfg(unix)]
+            crate::agent::codex_app_server::stop(id);
             e.to_string()
         })
+}
+
+/// A flag `[experimental] codex_app_server` do `config.toml`, lida a cada
+/// sessão. Ausente = desligada.
+#[cfg(unix)]
+fn codex_app_server_enabled(app: &AppHandle) -> bool {
+    crate::agent::codex_app_server::enabled(
+        app.state::<crate::AppState>()
+            .config
+            .get(crate::config::schema::KEY_EXPERIMENTAL_CODEX_APP_SERVER)
+            .as_deref(),
+    )
 }
 
 #[cfg(test)]
