@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use super::endpoint::{probe, publish, Probe, PublishError};
+use super::endpoint::{probe, publish, Probe, PublishError, Published};
 use super::host::Host;
 use super::protocol::{
     read_frame, write_frame, Frame, Reply, Request, Sweep, MAX_HEADER_BYTES, PROTOCOL_VERSION,
@@ -120,22 +120,27 @@ fn a_live_daemon_keeps_its_name_even_when_its_socket_looks_dead() {
     assert!(!dir.socket().exists());
 }
 
+/// Publica quando a trava solta. Um filho que outro teste está subindo
+/// (entre o `fork` e o `exec`) pode carregar uma cópia do fd da trava por um
+/// instante: o `flock` é da descrição do arquivo, e só o `exec` fecha a cópia
+/// (`O_CLOEXEC`).
+fn publish_when_free(socket: &Path) -> Result<Published, PublishError> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match publish(socket) {
+            Err(PublishError::AlreadyServing) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            other => return other,
+        }
+    }
+}
+
 #[test]
 fn the_lock_of_a_dead_daemon_is_free_for_the_next() {
     let dir = Dir::new();
     drop(publish(&dir.socket()).unwrap());
-    // Um filho que outro teste está subindo (entre o `fork` e o `exec`) pode
-    // carregar uma cópia do fd da trava por um instante: o `flock` é da
-    // descrição do arquivo, e só o `exec` fecha a cópia (`O_CLOEXEC`).
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let _next = loop {
-        match publish(&dir.socket()) {
-            Err(PublishError::AlreadyServing) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            other => break other.unwrap(),
-        }
-    };
+    let _next = publish_when_free(&dir.socket()).unwrap();
     assert_eq!(probe(&dir.socket()), Probe::Serving);
 }
 
@@ -196,6 +201,9 @@ struct Client {
     out: UnixStream,
     input: BufReader<UnixStream>,
     seq: u64,
+    /// O último pedido mandado, só o nome: diz em qual passo o daemon não
+    /// respondeu quando um teste falha no CI.
+    last: String,
 }
 
 impl Client {
@@ -221,10 +229,20 @@ impl Client {
         let out = UnixStream::connect(socket).unwrap();
         out.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let input = BufReader::new(out.try_clone().unwrap());
-        Client { out, input, seq: 0 }
+        Client {
+            out,
+            input,
+            seq: 0,
+            last: String::new(),
+        }
     }
 
     fn send(&mut self, request: Request, body: Vec<u8>) {
+        self.last = format!("{request:?}")
+            .split([' ', '{', '('])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
         write_frame(&mut self.out, &Frame::with_body(request, body)).unwrap();
     }
 
@@ -238,7 +256,10 @@ impl Client {
     }
 
     fn next(&mut self) -> Reply {
-        self.frame().expect("o daemon respondeu").header
+        match self.frame() {
+            Some(frame) => frame.header,
+            None => panic!("o daemon não respondeu (último pedido: {})", self.last),
+        }
     }
 
     fn spawn(&mut self, id: Uuid, argv: &[&str], env: &[(&str, &str)]) -> Option<u32> {
@@ -1632,7 +1653,7 @@ fn the_daemon_leaves_even_when_its_socket_name_was_removed() {
         "preso no accept"
     );
     assert_eq!(handle.join().unwrap(), 0);
-    let _next = publish(&dir.socket()).expect("a trava ficou livre");
+    let _next = publish_when_free(&dir.socket()).expect("a trava ficou livre");
 }
 
 // ============================== versão anterior (D6) ==============================
