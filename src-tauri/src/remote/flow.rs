@@ -549,13 +549,36 @@ pub fn install(
     alias: &str,
     choice: Choice,
 ) -> Result<HostDaemon, AppError> {
-    install_with(
+    let sessions = &app.state::<crate::AppState>().sessions;
+    install_then_clear(
         store,
         &webview(app),
+        &|install| sessions.set_remote_install(app, host_id, install),
         host_id,
         &RealHost::new(app, host_id, alias),
         choice,
     )
+}
+
+/// O "Instalar" que deixa o daemon instalado tira das abas do host o
+/// cartão de falha de um connect anterior (S5b).
+pub(crate) fn install_then_clear(
+    store: &Store,
+    notify: Notify<'_>,
+    phase: Phase<'_>,
+    host_id: &str,
+    host: &dyn Host,
+    choice: Choice,
+) -> Result<HostDaemon, AppError> {
+    let out = install_with(store, notify, host_id, host, choice)?;
+    if out
+        .checked
+        .as_ref()
+        .is_some_and(|c| matches!(c.daemon, Daemon::Installed { .. }))
+    {
+        phase(None);
+    }
+    Ok(out)
 }
 
 /// Apaga o que há em `~/.tyba/remote-server` (binários, a pasta de hooks
@@ -970,14 +993,20 @@ pub(crate) fn connect_with<T>(
         let installed = install_and_check(store, notify, host_id, host);
         drop(busy);
         return match installed {
-            Ok(_) => {
-                phase(None);
-                connect()
-            }
+            // `Ok` também volta com a pasta recusada ou a conferência fora
+            // de pronto: quem diz se ficou pronta é o connect de novo.
+            Ok(_) => match connect() {
+                Ok(link) => {
+                    phase(None);
+                    Ok(link)
+                }
+                Err(again) => {
+                    phase(Some(install_failed_phase(&again.to_app_error())));
+                    Err(again)
+                }
+            },
             Err(e) => {
-                phase(Some(RemoteInstall::Failed {
-                    detail: e.params.get("detail").cloned().unwrap_or_default(),
-                }));
+                phase(Some(install_failed_phase(&e)));
                 Err(err)
             }
         };
@@ -1008,6 +1037,35 @@ pub(crate) fn connect_with<T>(
         }
     }
     Err(err)
+}
+
+/// Teto do motivo da falha no cartão do S5b, em caracteres.
+const INSTALL_DETAIL_MAX: usize = 512;
+
+/// A fase de falha com o motivo do erro (já redigido) limpo para a tela:
+/// sem caracteres de controle nem de direção/formato, que o host poderia
+/// usar para forjar o texto, e cortado em [`INSTALL_DETAIL_MAX`].
+fn install_failed_phase(e: &AppError) -> RemoteInstall {
+    RemoteInstall::Failed {
+        detail: clean_detail(e.params.get("detail").map_or("", String::as_str)),
+    }
+}
+
+fn clean_detail(text: &str) -> String {
+    let shown = |c: &char| {
+        !c.is_control()
+            && !matches!(
+                c,
+                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+            )
+    };
+    let clean: Vec<char> = text.chars().filter(shown).collect();
+    if clean.len() <= INSTALL_DETAIL_MAX {
+        return clean.into_iter().collect();
+    }
+    let mut cut: String = clean[..INSTALL_DETAIL_MAX - 1].iter().collect();
+    cut.push('…');
+    cut
 }
 
 /// Binário e hooks prontos: mantém o detalhe da última conferência; só
@@ -2291,6 +2349,113 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    /// S5b: a instalação que "termina" com a pasta recusada (`Ok` do
+    /// `install_and_check`) não limpa a fase: o connect de novo falha, e o
+    /// cartão sai com o motivo desse erro.
+    #[test]
+    fn s5_instalacao_recusada_avisa_falha_pelo_connect_de_novo() {
+        let store = Store::open_in_memory().unwrap();
+        with_consent(&store, "h-s5-rec", Consent::Always);
+        let host = FakeHost {
+            hooks_installed: Some(|| {
+                Ok(HooksInstalled::Refused(HooksLocated::Mismatch {
+                    path: "a".into(),
+                }))
+            }),
+            ..ready_host()
+        };
+        let phases = Phases::default();
+        let calls = Cell::new(0);
+        let err = connect_with(
+            &store,
+            &|_, _, _| {},
+            &phases.phase(),
+            "h-s5-rec",
+            &host,
+            &|| {
+                calls.set(calls.get() + 1);
+                Err::<&str, _>(LinkError::AgentNotReady(HooksLocated::Missing))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, LinkError::AgentNotReady(_)));
+        assert_eq!(calls.get(), 2, "tentou ligar de novo");
+        let all = phases.all();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!(all[0], Some(RemoteInstall::Installing));
+        match &all[1] {
+            Some(RemoteInstall::Failed { detail }) => {
+                assert!(detail.contains("do agente"), "{detail}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// O motivo vindo do host vai à tela sem controle (ESC, C0/C1) nem
+    /// caracteres de direção/formato, e cortado em 512 caracteres.
+    #[test]
+    fn s5_motivo_da_falha_sai_limpo_e_cortado() {
+        assert_eq!(
+            clean_detail("a\u{1b}[31mb\u{7}c\u{9b}d\n\te\u{202E}f\u{2066}g\u{200F}h\u{061C}i"),
+            "a[31mbcdefghi"
+        );
+        assert_eq!(clean_detail(""), "");
+        let curto = "é".repeat(512);
+        assert_eq!(clean_detail(&curto), curto);
+        let longo = clean_detail(&"é".repeat(600));
+        assert_eq!(longo.chars().count(), 512);
+        assert!(longo.ends_with('…'));
+        assert!(longo.starts_with("éé"));
+        let e = AppError::new("remote.install_failed").with("detail", "x\u{1b}y");
+        assert_eq!(
+            install_failed_phase(&e),
+            RemoteInstall::Failed {
+                detail: "xy".into()
+            }
+        );
+        assert_eq!(
+            install_failed_phase(&AppError::new("remote.busy")),
+            RemoteInstall::Failed {
+                detail: String::new()
+            }
+        );
+    }
+
+    /// "Instalar" de Configurações que deixa o daemon instalado limpa a fase
+    /// das abas do host; o que falha não mexe nela.
+    #[test]
+    fn s5_instalar_pelas_configuracoes_limpa_o_cartao() {
+        let store = Store::open_in_memory().unwrap();
+        let host = ready_host();
+        let phases = Phases::default();
+        install_then_clear(
+            &store,
+            &|_, _, _| {},
+            &phases.phase(),
+            "h-s5-cfg",
+            &host,
+            Choice::Once,
+        )
+        .unwrap();
+        assert_eq!(phases.all(), vec![None]);
+
+        let host = FakeHost {
+            hooks_installed: Some(|| Err(InstallFail::Failed("sftp caiu".into()))),
+            ..ready_host()
+        };
+        let phases = Phases::default();
+        install_then_clear(
+            &store,
+            &|_, _, _| {},
+            &phases.phase(),
+            "h-s5-cfg-f",
+            &host,
+            Choice::Once,
+        )
+        .unwrap_err();
+        assert!(phases.all().is_empty());
     }
 
     /// (b) Com "Sempre" ou "Instalar" desta versão, o connect instala a pasta

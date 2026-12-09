@@ -321,6 +321,32 @@ describe("mergeSessionUpdate e a fase do Cano", () => {
     expect(mergeSessionUpdate(merged!, ssh({ remote_agent: null }))?.remote_agent).toBeNull();
   });
 
+  // S5: a fase da instalação do agente também não mexe no `status`.
+  test("a fase da instalação do agente é novidade e chega à sessão", () => {
+    const installing = { state: "installing" } as const;
+    const failed = { state: "failed", detail: "sha256 não confere" } as const;
+    const merged = mergeSessionUpdate(ssh(), ssh({ remote_install: installing }));
+    expect(merged?.remote_install).toEqual(installing);
+    expect(mergeSessionUpdate(merged!, ssh({ remote_install: installing }))).toBeNull();
+    const both = mergeSessionUpdate(
+      merged!,
+      ssh({ remote_install: failed, connection: "reconnecting" }),
+    );
+    expect(both?.remote_install).toEqual(failed);
+    expect(both?.connection).toBe("reconnecting");
+    const otherDetail = mergeSessionUpdate(
+      both!,
+      ssh({ remote_install: { ...failed, detail: "sftp caiu" }, connection: "reconnecting" }),
+    );
+    expect(otherDetail?.remote_install).toEqual({ state: "failed", detail: "sftp caiu" });
+    const cleared = mergeSessionUpdate(
+      both!,
+      ssh({ remote_install: null, connection: "reconnecting" }),
+    );
+    expect(cleared).not.toBeNull();
+    expect(cleared?.remote_install).toBeNull();
+  });
+
   test("mudança de connection é novidade e chega à sessão", () => {
     const merged = mergeSessionUpdate(ssh(), ssh({ connection: "live" }));
     expect(merged?.connection).toBe("live");
