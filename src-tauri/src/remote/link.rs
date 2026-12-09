@@ -772,6 +772,11 @@ impl Links {
         }
     }
 
+    /// O link de pé do host, se há; nunca abre um.
+    pub fn live(&self, host_id: &str) -> Option<Arc<Link>> {
+        self.inner.reuse(host_id)
+    }
+
     /// O link de pé do host, ou um novo. Sem laço de reconexão: cada
     /// chamada é uma tentativa (o bloco 5 decide quando chamar).
     pub fn connect(&self, host_id: &str, alias: &str) -> Result<Arc<Link>, LinkError> {

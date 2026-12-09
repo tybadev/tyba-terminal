@@ -274,6 +274,16 @@ const RETIRED: &str = "este link com o daemon remoto foi encerrado";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DaemonId(u32);
 
+impl DaemonId {
+    /// O daemon de um `hello` feito fora do [`DaemonClient`] (a conversa
+    /// curta do [`crate::remote::hello_list`]), para comparar com o de um
+    /// cliente.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn of_hello(pid: u32) -> Self {
+        Self(pid)
+    }
+}
+
 impl std::fmt::Debug for DaemonId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DaemonId(..)")
