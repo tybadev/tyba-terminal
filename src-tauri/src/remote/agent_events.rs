@@ -16,6 +16,8 @@
 //! escreve no PTY ou abre fila de prompts. Todo evento é aviso, nunca ação.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{TryRecvError, TrySendError};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -134,31 +136,84 @@ pub(crate) fn write_inbox(
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// A fila do Inbox remoto: uma thread só, na ordem de chegada. O que o PTY
-/// leu de uma sessão chega ao SQLite na mesma ordem, e a thread de leitura
-/// só põe na fila. Sem teto: o daemon já limita os eventos por PTY.
-static QUEUE: LazyLock<std::sync::mpsc::Sender<Job>> = LazyLock::new(|| {
-    let (tx, rx) = std::sync::mpsc::channel::<Job>();
-    let _ = std::thread::Builder::new()
-        .name("remote-agent-inbox".into())
-        .spawn(move || {
-            for job in rx {
-                job();
-            }
-        });
-    tx
-});
+/// O teto da fila do Inbox remoto. O `AGENT_BURST` do daemon roda no
+/// servidor, que não é confiável: um host hostil que manda `Reply::Agent`
+/// sem parar não pode fazer a memória do app crescer.
+const QUEUE_CAP: usize = 1024;
 
-/// Põe `job` na fila do Inbox remoto, atrás do que já está lá.
+/// Uma thread só, na ordem de chegada, com teto. O que o PTY leu de uma
+/// sessão chega ao SQLite na mesma ordem, e a thread de leitura só põe na
+/// fila.
+struct Queue {
+    tx: std::sync::mpsc::SyncSender<Job>,
+    /// A fila encheu e o descarte já foi registrado; rearma quando a thread
+    /// acha a fila vazia (um registro por enchente).
+    flooded: Arc<AtomicBool>,
+}
+
+impl Queue {
+    fn new(cap: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(cap);
+        let flooded = Arc::new(AtomicBool::new(false));
+        let empty = flooded.clone();
+        let _ = std::thread::Builder::new()
+            .name("remote-agent-inbox".into())
+            .spawn(move || loop {
+                let job = match rx.try_recv() {
+                    Ok(job) => job,
+                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => {
+                        empty.store(false, Ordering::Relaxed);
+                        match rx.recv() {
+                            Ok(job) => job,
+                            Err(_) => break,
+                        }
+                    }
+                };
+                job();
+            });
+        Self { tx, flooded }
+    }
+
+    /// Aviso novo: com a fila cheia, é descartado. Perder um aviso de uma
+    /// enchente não deixa nada pendente no Inbox.
+    fn push(&self, job: Job) {
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(job) {
+            if !self.flooded.swap(true, Ordering::Relaxed) {
+                eprintln!("[tyba] fila do Inbox remoto cheia: avisos descartados");
+            }
+        }
+    }
+
+    /// O que fecha uma espera (`remote_waits_settled`) não pode ser
+    /// descartado, ou a linha fica pendente para sempre: espera vaga na
+    /// fila. É o mais simples que fica correto, e a memória segue com teto
+    /// (cada thread que espera segura um trabalho só). Quem espera é a
+    /// thread de leitura do PTY do próprio host que encheu a fila, ou a
+    /// saída do PTY e o "Abrir", que são raros.
+    fn push_settle(&self, job: Job) {
+        let _ = self.tx.send(job);
+    }
+}
+
+static QUEUE: LazyLock<Queue> = LazyLock::new(|| Queue::new(QUEUE_CAP));
+
+/// Põe `job` na fila do Inbox remoto, atrás do que já está lá. Com a fila
+/// cheia, é descartado.
 pub(crate) fn enqueue(job: impl FnOnce() + Send + 'static) {
-    let _ = QUEUE.send(Box::new(job));
+    QUEUE.push(Box::new(job));
+}
+
+/// Como [`enqueue`], para o que fecha uma espera: nunca é descartado.
+pub(crate) fn enqueue_settle(job: impl FnOnce() + Send + 'static) {
+    QUEUE.push_settle(Box::new(job));
 }
 
 /// O PTY da aba de host saiu: a espera remota aberta no Inbox deixa de
 /// estar, pela fila (depois dos avisos que ainda estão nela).
 pub fn waits_settled(app: &AppHandle, id: SessionId) {
     let app = app.clone();
-    enqueue(move || crate::notifications::record(&app, |n| n.remote_waits_settled(id)));
+    enqueue_settle(move || crate::notifications::record(&app, |n| n.remote_waits_settled(id)));
 }
 
 /// Os avisos que o replay guardado antes do registro deixou (o "Abrir":
@@ -174,7 +229,7 @@ pub fn adopted(
 ) {
     let app = app.clone();
     let host_id = host_id.to_string();
-    enqueue(move || {
+    enqueue_settle(move || {
         if !waiting {
             crate::notifications::record(&app, |n| n.remote_waits_settled(id));
         }
@@ -206,7 +261,13 @@ fn deliver(app: &AppHandle, host_id: &str, id: SessionId, event: &AgentEvent, re
     // O SQLite e o aviso do SO saem fora da thread de leitura do PTY.
     let app = app.clone();
     let host_id = host_id.to_string();
-    enqueue(move || inbox(&app, &host_id, id, settled));
+    let left_wait = settled.left_wait;
+    let job = move || inbox(&app, &host_id, id, settled);
+    if left_wait {
+        enqueue_settle(job);
+    } else {
+        enqueue(job);
+    }
 }
 
 /// Na fila: o Inbox e, se sai, o aviso do SO (numa thread à parte).
@@ -402,6 +463,41 @@ mod tests {
             .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
             .collect();
         assert_eq!(got, (0..100).collect::<Vec<_>>());
+    }
+
+    /// Uma enchente acima do teto não cresce a fila: o que passa é
+    /// descartado. O settle que vem depois espera vaga e é aplicado.
+    #[test]
+    fn a_flood_is_capped_and_a_settle_after_it_still_runs() {
+        use std::sync::atomic::AtomicUsize;
+        const CAP: usize = 4;
+        let queue = Arc::new(Queue::new(CAP));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let (busy_tx, busy) = std::sync::mpsc::channel::<()>();
+        queue.push(Box::new(move || {
+            busy_tx.send(()).unwrap();
+            let _ = hold.recv_timeout(Duration::from_secs(10));
+        }));
+        busy.recv_timeout(Duration::from_secs(10)).unwrap();
+        for _ in 0..CAP * 100 {
+            let ran = ran.clone();
+            queue.push(Box::new(move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        assert!(queue.flooded.load(Ordering::Relaxed));
+        let (settled_tx, settled) = std::sync::mpsc::channel::<()>();
+        let settler = {
+            let queue = queue.clone();
+            std::thread::spawn(move || {
+                queue.push_settle(Box::new(move || settled_tx.send(()).unwrap()))
+            })
+        };
+        release.send(()).unwrap();
+        settled.recv_timeout(Duration::from_secs(10)).unwrap();
+        settler.join().unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), CAP, "só o teto passou");
     }
 
     /// Como o `StopFailure` local: a falha é pedido, não "terminou".
