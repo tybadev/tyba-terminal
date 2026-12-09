@@ -8,6 +8,7 @@ import {
   CornersOut,
   Info,
   Plus,
+  ShieldCheck,
   ShieldSlash,
   Terminal as TerminalGlyph,
   WarningOctagon,
@@ -366,8 +367,15 @@ interface Props {
   remoteElsewhere?: boolean;
   /** Quadro 2f: a sessão de lá acabou; `code` nulo quando não se sabe. */
   remoteEnded?: { code: number | null; onReopen: () => void } | null;
-  /** Decisão 10: agente visto na aba de host, onde só o pre-push vale. */
-  remoteGuard?: { onGotIt: () => void; onQuiet: () => void } | null;
+  /** A faixa do guarda-corpo na aba de host (quadro SshAgenteRemoto, S1):
+   * verde com o hook do servidor; âmbar quando só o pre-push vale. */
+  remoteGuard?: {
+    bar: "hooked" | "codex" | "partial";
+    onGotIt: () => void;
+    onQuiet: () => void;
+  } | null;
+  /** S3d: o que o agente da aba de host esperava quando a conexão caiu. */
+  remoteAgentWait?: "permission" | "reply" | null;
   onEndPrevious?: () => void;
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
@@ -465,7 +473,7 @@ interface Props {
   agentTui?: boolean;
 }
 
-type NoticeTone = "amber" | "cyan" | "red";
+type NoticeTone = "amber" | "cyan" | "red" | "green";
 
 /** Cada classe é uma string LITERAL completa -- não um template dinâmico
  * (`` `text-tyba-${tone}` ``) -- porque o scanner do Tailwind v4 procura por
@@ -490,6 +498,11 @@ const NOTICE_TONE_CLASSES: Record<
     border: "border-tyba-red/30",
     icon: "text-tyba-red",
     action: "border-tyba-red/40 text-tyba-red hover:bg-tyba-red/10",
+  },
+  green: {
+    border: "border-tyba-green/30",
+    icon: "text-tyba-green",
+    action: "border-tyba-green/40 text-tyba-green hover:bg-tyba-green/10",
   },
 };
 
@@ -538,7 +551,11 @@ function SessionNoticeBar({
       }}
     >
       <span className={`shrink-0 ${classes.icon}`}>{icon}</span>
-      <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-tyba-text-muted">
+      {/* Cortada na largura do painel; o texto inteiro no hover. */}
+      <span
+        title={message}
+        className="min-w-0 flex-1 truncate font-mono text-[11px] text-tyba-text-muted"
+      >
         {message}
       </span>
       {onAction && actionLabel && (
@@ -597,6 +614,7 @@ export function TerminalView({
   remoteElsewhere = false,
   remoteEnded = null,
   remoteGuard = null,
+  remoteAgentWait = null,
   onEndPrevious,
   previousError = null,
   onReopenShell,
@@ -1531,13 +1549,30 @@ export function TerminalView({
     {remoteHost && remoteGuard && rect && visible && !exited && (
       <SessionNoticeBar
         rect={rect}
-        tone="amber"
-        icon={<ShieldSlash size={12} weight="fill" />}
-        message={i18n.t("remoteGuardNotice", { host: remoteHost })}
+        tone={remoteGuard.bar === "hooked" ? "green" : "amber"}
+        icon={
+          remoteGuard.bar === "hooked" ? (
+            <ShieldCheck size={12} weight="fill" />
+          ) : (
+            <ShieldSlash size={12} weight="fill" />
+          )
+        }
+        message={i18n.t(
+          remoteGuard.bar === "hooked"
+            ? "remoteGuardHooked"
+            : remoteGuard.bar === "codex"
+              ? "remoteGuardCodex"
+              : "remoteGuardNotice",
+          { host: remoteHost },
+        )}
         actionLabel={i18n.t("remoteGuardGotIt")}
         onAction={remoteGuard.onGotIt}
-        dismissLabel={i18n.t("remoteGuardQuiet", { host: remoteHost })}
-        onDismiss={remoteGuard.onQuiet}
+        dismissLabel={
+          remoteGuard.bar === "hooked"
+            ? undefined
+            : i18n.t("remoteGuardQuiet", { host: remoteHost })
+        }
+        onDismiss={remoteGuard.bar === "hooked" ? undefined : remoteGuard.onQuiet}
       />
     )}
     {remoteHost && remoteEnded && rect && visible && exited && (
@@ -1674,6 +1709,7 @@ export function TerminalView({
         onRetry={onReconnect}
         onEditHost={onEditHost}
         host={remoteHost}
+        agentWait={remoteAgentWait}
       />
     )}
     <ContextMenu

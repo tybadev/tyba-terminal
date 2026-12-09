@@ -161,7 +161,12 @@ import {
 } from "./lib/remoteDaemon";
 import { RemotePasswordNote } from "./components/RemotePasswordNote";
 import { RemoteCloseDialog, type RemoteCloseAnswer } from "./components/RemoteCloseDialog";
-import { hostDaemonId, showsRemoteGuard } from "./lib/remoteTab";
+import {
+  hostDaemonId,
+  remoteAgentWaitOnDrop,
+  remoteGuardBar,
+  type RemoteGuardBar,
+} from "./lib/remoteTab";
 import { RemoteDaemonNote } from "./components/RemoteDaemonNote";
 import { SshSwapToast } from "./components/SshSwap";
 import { DockerIcon } from "./components/icons/DockerIcon";
@@ -4271,9 +4276,11 @@ export default function App() {
   useEffect(() => {
     if (bootReady) refreshRemoteElsewhere();
   }, [bootReady, refreshRemoteElsewhere]);
-  // Decisão 10: "Entendi" vale para a sessão; "Não avisar em <host>" fica
-  // gravado por Host.
-  const [guardDismissed, setGuardDismissed] = useState<ReadonlySet<SessionId>>(new Set());
+  // Decisão 10: "Entendi" vale para a sessão e para a faixa que estava na
+  // tela (S1, escolha 4); "Não avisar em <host>" fica gravado por Host.
+  const [guardDismissed, setGuardDismissed] = useState<
+    ReadonlyMap<SessionId, ReadonlySet<RemoteGuardBar>>
+  >(new Map());
   // Uma chave por Host, que o core esquece quando o destino muda (S3).
   const [guardQuietHosts, setGuardQuietHosts] = useState<ReadonlySet<string>>(new Set());
   // Ordem das leituras e escritas: um "Não avisar" clicado depois que a
@@ -4346,6 +4353,19 @@ export default function App() {
       }
     },
     [activeId, activeWorkspace, t, refreshRemoteElsewhere],
+  );
+  // "Ir" do card do agente de uma aba de host (Inbox): a aba, se ela existe;
+  // senão anexa a sessão de lá numa aba nova (decisão 8 do bloco 9).
+  const goToRemote = useCallback(
+    (hostId: string, sessionId: SessionId) => {
+      if (findSessionLocation(layout.workspaces, sessionId)) goToSession(sessionId);
+      else void openRemoteSession(hostId, sessionId);
+    },
+    [layout.workspaces, goToSession, openRemoteSession],
+  );
+  const inboxHosts = useMemo(
+    () => Object.fromEntries(sshHosts.map((h) => [h.id, { alias: h.alias, color: h.color }])),
+    [sshHosts],
   );
 
   // "Desanexar" (decisão 5): a aba fecha e a sessão segue viva lá.
@@ -6598,7 +6618,8 @@ export default function App() {
     const agentDetail = (() => {
       if (!agentStatus) return null;
       // Quadro: "claude rodando" — o nome já vem do `hoverAgent`; aqui o estado.
-      if (agentStatus.observed) return agentLabel;
+      // O do hook do servidor (aba de host): o rótulo do local, sem o shell.
+      if (agentStatus.observed || agentStatus.remote) return agentLabel;
       const status = agentStatus.session.status;
       if (status.state === "awaiting_input" && status.hint) return status.hint;
       if (status.state === "failed") return status.reason;
@@ -6713,7 +6734,17 @@ export default function App() {
                         aria-hidden
                         className={`size-[7px] shrink-0 rounded-full ${agentStatus.visual.dotClass}`}
                       />
-                      <span className="min-w-0 truncate">{agentLine}</span>
+                      <span className="min-w-0 truncate">
+                        {agentLine}
+                        {/* S3d: o último estado fica com a conexão fora do ar. */}
+                        {agentStatus.remote &&
+                          (agentStatus.session.connection === "reconnecting" ||
+                            agentStatus.session.connection === "dropped") && (
+                            <span className="text-tyba-text-faint">
+                              {` · ${t("remoteNoConnection")}`}
+                            </span>
+                          )}
+                      </span>
                     </span>
                   ) : runningCmd ? (
                     <span className="min-w-0 truncate text-tyba-text-muted">
@@ -7208,20 +7239,30 @@ export default function App() {
                   }
                 : null
             }
-            remoteGuard={
-              showsRemoteGuard({
+            remoteGuard={(() => {
+              const bar = remoteGuardBar({
                 session: s,
-                agentSeen: detected !== null || Boolean(s.observed),
-                dismissed: guardDismissed.has(s.id),
+                agent: detected
+                  ? agentBinaryName(detected.kind)
+                  : (s.observed?.agent ?? null),
+                dismissed: guardDismissed.get(s.id) ?? new Set(),
                 quietHosts: guardQuietHosts,
-              }) && daemonHostId
+              });
+              return bar && daemonHostId
                 ? {
+                    bar,
                     onGotIt: () =>
-                      setGuardDismissed((prev) => new Set(prev).add(s.id)),
+                      setGuardDismissed((prev) =>
+                        new Map(prev).set(
+                          s.id,
+                          new Set(prev.get(s.id) ?? []).add(bar),
+                        ),
+                      ),
                     onQuiet: () => quietGuardOn(daemonHostId),
                   }
-                : null
-            }
+                : null;
+            })()}
+            remoteAgentWait={remoteAgentWaitOnDrop(s)}
             knownHostsCommand={
               sshHostId ? knownHostsCommandFor(sshHostId) : null
             }
@@ -9056,6 +9097,8 @@ export default function App() {
                   open={inboxOpen}
                   onOpenChange={setInboxOpen}
                   onGoToSession={goToSession}
+                  onGoToRemote={goToRemote}
+                  hosts={inboxHosts}
                   onBadgeChange={setInboxBadge}
                   onResumedNode={(node) => {
                     // Vai ao nó retomado no Orbit (o terminal de baixo larga o foco).

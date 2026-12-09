@@ -109,6 +109,28 @@ export const urgencyOf = (session: Session): number => {
   return visual.rank * 10 + tiebreak;
 };
 
+/**
+ * O agente da aba de host pelo hook do servidor (SSH fase 2): fato de hook,
+ * então vence o palpite de tela da mesma sessão (escolha 17) e entra no
+ * degrau das gerenciadas. Mesmos rótulos do local; "concluído" até o dono ver
+ * a aba (`unseen`). `null` sem agente remoto ou em repouso.
+ */
+export const remoteAgentVisual = (session: Session): StatusVisual | null => {
+  const agent = session.remote_agent;
+  if (!agent) return null;
+  const visual = statusVisual(agent.status, agent.unseen);
+  return visual ? withSubagentsReason(visual, agent.subagents_working) : null;
+};
+
+const remoteAgentUrgency = (session: Session): number =>
+  session.remote_agent
+    ? urgencyOf({
+        ...session,
+        status: session.remote_agent.status,
+        attention: session.remote_agent.unseen,
+      })
+    : 0;
+
 /** Sessão que o TYBA lançou: tem hook, gate de aprovação, inbox e jaula. */
 const isAgent = (session: Session): boolean => session.kind.type === "agent";
 
@@ -299,17 +321,18 @@ export const buildRows = (
     }
     const seen = observedOf(session, detected);
     if (!seen) continue;
+    const remote = session.remote_agent ? remoteAgentVisual(session) : null;
     observed.push({
       session,
       place,
       // Do palpite de tela, nunca do `session.status`: aquele é o estado do
       // shell — que está sempre "rodando" — e pintaria de azul um agente que
-      // pode estar parado esperando resposta.
-      visual: withSubagentsReason(
-        observedVisual(seen),
-        session.subagents_working === true,
-      ),
-      urgency: observedUrgency(seen),
+      // pode estar parado esperando resposta. Na aba de host com hook, o do
+      // hook (o palpite não divide campo com ele).
+      visual: session.remote_agent
+        ? (remote ?? RESTING)
+        : withSubagentsReason(observedVisual(seen), session.subagents_working === true),
+      urgency: session.remote_agent ? remoteAgentUrgency(session) : observedUrgency(seen),
       observed: seen,
     });
   }
@@ -352,6 +375,8 @@ export interface WorkspaceAgent {
   visual: StatusVisual;
   /** Veio da tela: sem gate, sem inbox, sem jaula. */
   observed: ObservedAgent | null;
+  /** Veio do hook do servidor de uma aba de host (`remote_agent`). */
+  remote?: boolean;
 }
 
 export const agentForWorkspace = (
@@ -380,6 +405,18 @@ export const agentForWorkspace = (
             urgency: urgencyOf(session) + 100,
           };
         }
+      } else if (session.remote_agent) {
+        // Fato de hook: o palpite de tela desta sessão não entra.
+        const visual = remoteAgentVisual(session);
+        if (visual) {
+          candidate = {
+            session,
+            visual,
+            observed: null,
+            remote: true,
+            urgency: remoteAgentUrgency(session) + 100,
+          };
+        }
       } else {
         const seen = observedOf(session, detected);
         if (seen) {
@@ -401,8 +438,8 @@ export const agentForWorkspace = (
     }
   }
   if (!best) return null;
-  const { session, visual, observed } = best;
-  return { session, visual, observed };
+  const { session, visual, observed, remote } = best;
+  return remote ? { session, visual, observed, remote } : { session, visual, observed };
 };
 
 export interface WorkspaceGroup {

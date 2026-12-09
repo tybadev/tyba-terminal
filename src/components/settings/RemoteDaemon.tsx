@@ -4,6 +4,7 @@ import {
   ArrowsLeftRight,
   CaretDown,
   CaretRight,
+  Info,
   Plus,
   Trash,
   UploadSimple,
@@ -176,6 +177,16 @@ export function DaemonDetail({
   // Instalado só fica com a pasta de hooks conferida (R2 bloco 7): sem ela o
   // estado é a falha, com "Remover do servidor".
   kv.push([t("remoteDaemonKvGuard"), t("remoteDaemonGuardChecked"), false]);
+  // SSH fase 2 (quadro SshAgenteRemoto, S4): instalado também só fica com a
+  // pasta do agente conferida, então a linha é sempre a verde.
+  kv.push([
+    t("remoteDaemonKvAgent"),
+    <>
+      <span className="font-semibold text-tyba-green">{t("remoteDaemonAgentChecked")}</span>
+      {` · ${t("remoteDaemonAgentSameSha")}`}
+    </>,
+    false,
+  ]);
   kv.push([t("remoteDaemonKvConsent"), consent, false]);
   const sessions = d.sessions;
   const rows = remoteSessionRows(sessions, here);
@@ -189,6 +200,10 @@ export function DaemonDetail({
           </div>
         ))}
       </dl>
+      <div className="flex items-start gap-2 text-[12.5px] leading-[18px] text-tyba-text-muted">
+        <Info size={14} className="mt-px shrink-0 text-tyba-blue" />
+        <span>{t("remoteDaemonAgentNote")}</span>
+      </div>
       {d.link === "bridged" && (
         <div className="flex items-start gap-2 text-[12.5px] leading-[18px] text-tyba-text-muted">
           <ArrowsLeftRight size={14} className="mt-px shrink-0 text-tyba-blue" />

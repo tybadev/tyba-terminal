@@ -206,6 +206,30 @@ describe("selo de atenção da aba", () => {
       ]),
     ).toBeNull();
   });
+  test("aba de host: o selo vem da espera do hook, não do status do shell", () => {
+    const remote = {
+      id: "r",
+      kind: { type: "remote", host_id: "h1" },
+      title: "r",
+      repo_root: null,
+      worktree: null,
+      status: { state: "running" },
+      attention: false,
+      created_at: "",
+      remote_agent: {
+        status: { state: "awaiting_input", hint: null, reason: "reply" },
+        tool_name: null,
+        subagents_working: false,
+        note: null,
+        unseen: false,
+      },
+    } as Session;
+    expect(tabAttention([remote])?.labelKey).toBe("sessionAwaiting");
+    expect(
+      tabAttention([{ ...remote, remote_agent: { ...remote.remote_agent!, status: { state: "running" } } }]),
+    ).toBeNull();
+  });
+
 
   test("todo motivo de awaiting_input acende o selo, com o rótulo dele", () => {
     for (const reason of REASONS) {

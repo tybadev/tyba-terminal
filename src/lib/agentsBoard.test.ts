@@ -250,6 +250,42 @@ describe("agente do workspace, para a barra lateral", () => {
     );
   });
 
+  // SSH fase 2, escolha 17: na aba de host o estado do hook do servidor vence
+  // o palpite de tela da mesma sessão; mesmos rótulos do local.
+  test("aba de host: o estado do hook vence o palpite de tela", () => {
+    const remoto = (remote_agent: Session["remote_agent"]) =>
+      session("remoto", running, {
+        kind: { type: "remote", host_id: "h1" } as SessionKind,
+        observed: { agent: "claude", state: "running" },
+        remote_agent,
+      });
+    const agent = {
+      status: { state: "awaiting_input", hint: null, reason: "native_prompt" },
+      tool_name: "Bash",
+      subagents_working: false,
+      note: null,
+      unseen: false,
+    } as const;
+    const w = workspace("w1", "w", [tab("t1", leaf("p1", "remoto"))]);
+    const asking = agentForWorkspace(w, mapa([remoto(agent)]));
+    expect(asking?.remote).toBe(true);
+    expect(asking?.observed).toBeNull();
+    expect(asking?.visual.labelKey).toBe("sessionNeedsPermission");
+
+    const done = agentForWorkspace(
+      w,
+      mapa([remoto({ ...agent, status: { state: "idle", summary: null }, unseen: true })]),
+    );
+    expect(done?.visual.labelKey).toBe("sessionFinished");
+    // Visto: repouso, e o palpite de tela não toma o lugar.
+    expect(
+      agentForWorkspace(
+        w,
+        mapa([remoto({ ...agent, status: { state: "idle", summary: null } })]),
+      ),
+    ).toBeNull();
+  });
+
   test("sem gerenciado, o observado representa o workspace", () => {
     const observado = session("observado", running, {
       kind: { type: "shell" } as SessionKind,

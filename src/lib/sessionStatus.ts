@@ -169,7 +169,9 @@ export const tabAttention = (
 ): StatusVisual | null => {
   let pick: (SessionStatus & { state: "awaiting_input" }) | null = null;
   for (const session of sessions) {
-    const status = session?.status;
+    // Na aba de host, o agente espera pelo hook do servidor; o `status` dela
+    // é o do shell (escolha 17 do SshAgenteRemoto).
+    const status = session?.remote_agent?.status ?? session?.status;
     if (status?.state !== "awaiting_input") continue;
     if (!pick || (awaitsDecision(status.reason) && !awaitsDecision(pick.reason))) {
       pick = status;
