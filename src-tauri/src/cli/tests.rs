@@ -222,7 +222,24 @@ fn capture_target_errors_follow_the_contract() {
         .code
     };
     assert_eq!(code("zsh"), Some(EXIT_TARGET), "ambíguo");
-    assert_eq!(code("99"), Some(EXIT_TARGET), "não achado");
+    assert_eq!(code("zz-nenhum"), Some(EXIT_TARGET), "não achado");
+    // Número que não é posição. O passo do sufixo de id também lê dígitos
+    // como hexa, e os ids são UUIDs aleatórios: um número fixo como "99"
+    // casava com o fim de um id cerca de 1 vez em 85. Escolhe um que não
+    // termine nenhum id desta rodada.
+    let missing = (sessions.len() + 1..)
+        .map(|n| n.to_string())
+        .find(|n| {
+            !sessions
+                .iter()
+                .any(|s| s.id.simple().to_string().ends_with(n.as_str()))
+        })
+        .unwrap();
+    assert_eq!(
+        code(&missing),
+        Some(EXIT_TARGET),
+        "número fora das posições"
+    );
     assert_eq!(code(""), Some(EXIT_USAGE), "vazio");
     assert_eq!(code("web"), None, "rótulo único resolve");
 }
