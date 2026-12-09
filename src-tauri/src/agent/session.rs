@@ -3415,13 +3415,20 @@ fn spawn_prepared(
         // sobre o `codex app-server`, com o core como cliente só de leitura.
         // Desligada (ou não-Codex), `attach` devolve o `cmd` intacto.
         #[cfg(unix)]
-        let cmd = crate::agent::codex_app_server::attach(
-            matches!(runner.kind(), AgentRunnerKind::Codex) && codex_app_server_enabled(&ctx.app),
-            id,
-            cmd,
-            &runtime,
-            |c| crate::sandbox::passthrough::PassthroughSandbox.wrap(c, &spec),
-        );
+        let cmd = {
+            let on = matches!(runner.kind(), AgentRunnerKind::Codex)
+                && codex_app_server_enabled(&ctx.app);
+            let mut cmd = cmd;
+            if on {
+                // O app-server copia o env do TUI e sobe antes dele: o env do
+                // spawn do pane entra já aqui (o `spawn_session` o reaplica
+                // com o mesmo token).
+                ctx.sessions.apply_spawn_env(&mut cmd, id);
+            }
+            crate::agent::codex_app_server::attach(on, id, cmd, &runtime, |c| {
+                crate::sandbox::passthrough::PassthroughSandbox.wrap(c, &spec)
+            })
+        };
         (
             crate::sandbox::passthrough::PassthroughSandbox.wrap(cmd, &spec)?,
             None,

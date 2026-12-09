@@ -885,3 +885,58 @@ fn dead_socket_is_replaced_by_the_new_one() {
     stop(id);
     server.join().unwrap();
 }
+
+/// Item 4 do gate: o app-server recebe o env FINAL do TUI, inclusive o que o
+/// `prepare_env` do `SessionManager` acrescenta no spawn do pane.
+#[test]
+fn app_server_gets_the_pane_spawn_env() {
+    let _serial = serial();
+    let f = fixture(0);
+    let id = SessionId::new_v4();
+    let manager = crate::session::SessionManager::new(Arc::new(
+        crate::session::store::Store::open_in_memory().unwrap(),
+    ));
+    let mut cmd = tui(&f);
+    manager.apply_spawn_env(&mut cmd, id);
+    let token = cmd.get_env("TYBA_PANE_TOKEN").unwrap().to_owned();
+    let (_seen, server) = stub_server(&f.runtime.join(SOCKET_FILE), &f.pid_file, StubMode::Ok);
+    let after = attach(true, id, cmd.clone(), &f.runtime, passthrough);
+    wait_for("o env do app-server", || {
+        std::fs::read_to_string(&f.env_file).is_ok_and(|e| e.contains("TYBA_PANE_TOKEN="))
+    });
+    let env = std::fs::read_to_string(&f.env_file).unwrap();
+    let has = |k: &str, v: &str| env.lines().any(|l| l == format!("{k}={v}"));
+    let id_s = id.to_string();
+    for (k, v) in [
+        ("TYBA", "1"),
+        ("TYBA_SESSION_ID", id_s.as_str()),
+        ("TYBA_SESSION", id_s.as_str()),
+        ("TYBA_PANE", id_s.as_str()),
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+    ] {
+        assert!(has(k, v), "{k} faltando no env do app-server");
+    }
+    // As condicionais (TYBA_BIN, TYBA_WRAPPER_DIR, TYBA_REAL_CODEX, EDITOR,
+    // VISUAL) e o token: se o TUI tem, o app-server tem igual.
+    for k in [
+        "TYBA_PANE_TOKEN",
+        "TYBA_BIN",
+        "TYBA_WRAPPER_DIR",
+        "TYBA_REAL_CODEX",
+        "EDITOR",
+        "VISUAL",
+    ] {
+        if let Some(v) = cmd.get_env(k) {
+            assert!(has(k, &v.to_string_lossy()), "{k} diferente no app-server");
+        }
+    }
+    assert!(cmd.get_env("TYBA_BIN").is_some());
+    // O spawn do pane aplica o `prepare_env` de novo no comando do TUI: o
+    // token tem de continuar o mesmo (é o que o app-server recebeu).
+    let mut again = after.clone();
+    manager.apply_spawn_env(&mut again, id);
+    assert_eq!(again.get_env("TYBA_PANE_TOKEN"), Some(token.as_os_str()));
+    stop(id);
+    server.join().unwrap();
+}

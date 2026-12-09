@@ -8,7 +8,9 @@
 //!
 //! Ligada, para um Codex livre aberto pelo TYBA:
 //! 1. sobe `codex [--config …] app-server --listen unix://<runtime>/codex-app.sock`
-//!    com o MESMO env, cwd e `--config` do agente (o `pre-push` do TYBA por
+//!    com o MESMO env final do TUI (inclusive o do spawn do pane, aplicado
+//!    antes por `SessionManager::apply_spawn_env`), cwd e `--config` do
+//!    agente (o `pre-push` do TYBA por
 //!    `core.hooksPath` e o `shell_environment_policy.set` chegam aos comandos
 //!    que o app-server roda), pela trait `Sandbox` (passthrough, princípio 2);
 //! 2. conecta como cliente (WebSocket sobre o socket Unix, como o app-server

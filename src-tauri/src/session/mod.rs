@@ -1329,6 +1329,14 @@ impl SessionManager {
         }
     }
 
+    /// O env que o spawn do pane vai pôr, aplicado antes: o `codex
+    /// app-server` do spike da proposta 13 copia o env do TUI e sobe antes
+    /// dele. O `spawn_session` reaplica sem trocar o token.
+    #[cfg(unix)]
+    pub(crate) fn apply_spawn_env(&self, cmd: &mut CommandBuilder, id: SessionId) {
+        self.prepare_env(cmd, id);
+    }
+
     /// Ambiente comum a todo spawn. Devolve o cwd que a sessão vai exibir.
     fn prepare_env(&self, cmd: &mut CommandBuilder, id: SessionId) -> Option<PathBuf> {
         cmd.env("TERM", "xterm-256color");
@@ -1352,12 +1360,22 @@ impl SessionManager {
             cmd.env("TYBA_BIN", exe);
         }
         // M6-B: token do pane, para o plugin do Claude Code se autenticar no
-        // canal. Aleatório (2 × UUID v4), só em memória, um por sessão.
-        let token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        // canal. Aleatório (2 × UUID v4), só em memória, um por sessão. O
+        // comando que já passou por aqui (o do Codex com o app-server do
+        // spike da proposta 13, ver `apply_spawn_env`) mantém o dele.
+        let prepared = self
+            .pane_tokens
+            .lock()
+            .get(&id)
+            .filter(|t| cmd.get_env("TYBA_PANE_TOKEN") == Some(std::ffi::OsStr::new(t.as_str())))
+            .cloned();
+        let token = prepared.unwrap_or_else(|| {
+            format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            )
+        });
         cmd.env("TYBA_PANE_TOKEN", &token);
         self.pane_tokens.lock().insert(id, token);
         // M6-A: o wrapper `claude` no PATH do pane (o rc o põe na frente) e o
@@ -4819,6 +4837,27 @@ echo beta
         manager.prepare_env(&mut cmd, SessionId::new_v4());
         let token = cmd.get_env("TYBA_PANE_TOKEN").expect("token do pane");
         assert_eq!(token.len(), 64);
+    }
+
+    /// Spike da proposta 13: o `prepare_env` reaplicado ao MESMO comando
+    /// mantém o token (o app-server já o recebeu); comando novo ganha outro.
+    #[test]
+    fn prepare_env_keeps_the_token_of_a_command_it_already_prepared() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let id = SessionId::new_v4();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        manager.prepare_env(&mut cmd, id);
+        let first = cmd.get_env("TYBA_PANE_TOKEN").unwrap().to_owned();
+        manager.prepare_env(&mut cmd, id);
+        assert_eq!(cmd.get_env("TYBA_PANE_TOKEN"), Some(first.as_os_str()));
+        assert_eq!(
+            manager.pane_tokens.lock().get(&id).map(String::as_str),
+            first.to_str()
+        );
+        let mut fresh = CommandBuilder::new("/bin/sh");
+        manager.prepare_env(&mut fresh, id);
+        assert_ne!(fresh.get_env("TYBA_PANE_TOKEN"), Some(first.as_os_str()));
     }
 
     /// R2 bloco 6: a aba de host que o ⌘Q desanexou volta do banco viva e
