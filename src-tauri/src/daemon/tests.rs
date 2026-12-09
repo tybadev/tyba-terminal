@@ -218,6 +218,9 @@ struct Client {
     /// O último pedido mandado, só o nome: diz em qual passo o daemon não
     /// respondeu quando um teste falha no CI.
     last: String,
+    /// O código que veio no `Attached`: o processo saiu antes do `attach`, e
+    /// aí o daemon não manda `Exit` (ver `Reply::Attached.exited`).
+    exited_at_attach: Option<Option<i32>>,
 }
 
 impl Client {
@@ -248,6 +251,7 @@ impl Client {
             input,
             seq: 0,
             last: String::new(),
+            exited_at_attach: None,
         }
     }
 
@@ -317,11 +321,10 @@ impl Client {
         let seq = self.seq();
         self.send(Request::Attach { seq, id }, vec![]);
         let frame = self.frame().expect("attach respondido");
-        assert!(
-            matches!(frame.header, Reply::Attached { .. }),
-            "{:?}",
-            frame.header
-        );
+        match frame.header {
+            Reply::Attached { exited, .. } => self.exited_at_attach = exited,
+            other => panic!("{other:?}"),
+        }
         frame.body
     }
 
@@ -347,6 +350,9 @@ impl Client {
     }
 
     fn exit_code(&mut self) -> Option<i32> {
+        if let Some(code) = self.exited_at_attach.take() {
+            return code;
+        }
         loop {
             match self.next() {
                 Reply::Exit { code, .. } => return code,
