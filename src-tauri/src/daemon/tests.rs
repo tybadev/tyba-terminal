@@ -78,7 +78,7 @@ fn a_dead_leftover_is_replaced_in_place() {
     crate::session::create_private_dir(&dir.0).unwrap();
     drop(UnixListener::bind(dir.socket()).unwrap());
     let dead = std::fs::metadata(dir.socket()).unwrap().ino();
-    assert_eq!(probe(&dir.socket()), Probe::Dead);
+    assert_eq!(probe_once_closed(&dir.socket()), Probe::Dead);
 
     let _listener = publish(&dir.socket()).unwrap();
     assert_ne!(std::fs::metadata(dir.socket()).unwrap().ino(), dead);
@@ -133,6 +133,20 @@ fn publish_when_free(socket: &Path) -> Result<Published, PublishError> {
             }
             other => return other,
         }
+    }
+}
+
+/// O `probe` de um socket cujo dono já fechou. Pela mesma cópia de fd num
+/// filho entre `fork` e `exec`, o listener pode seguir aceitando `connect`
+/// por um instante depois que o daemon saiu: espera virar `Dead`, com teto.
+fn probe_once_closed(socket: &Path) -> Probe {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let seen = probe(socket);
+        if seen == Probe::Dead || Instant::now() >= deadline {
+            return seen;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1576,8 +1590,8 @@ fn without_ptys_and_clients_the_daemon_exits_and_frees_the_lock() {
     assert!(exits_within(&handle, Duration::from_secs(5)), "não saiu");
     assert_eq!(handle.join().unwrap(), 0);
     // A trava e o socket ficaram livres: o próximo daemon publica no ato.
-    assert_eq!(probe(&dir.socket()), Probe::Dead);
-    let _next = publish(&dir.socket()).expect("o próximo daemon publica");
+    assert_eq!(probe_once_closed(&dir.socket()), Probe::Dead);
+    let _next = publish_when_free(&dir.socket()).expect("o próximo daemon publica");
 }
 
 #[test]
