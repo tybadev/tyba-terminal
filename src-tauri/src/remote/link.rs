@@ -114,6 +114,9 @@ pub enum LinkError {
     /// A pasta de hooks deste build não está `Ready`: sem ela, a sessão
     /// remota não teria o `pre-push`.
     HooksNotReady(HooksLocated),
+    /// A pasta do agente deste build (`agent-<id>`, shims `claude`/`codex`)
+    /// não está `Ready`, com o `pre-push` pronto (decisão 11 da fase 2).
+    AgentNotReady(HooksLocated),
     /// `locate`, `ensure`, forward, ponte ou `hello` falharam.
     Path(HelloListError),
     /// A conexão passaria do [`BRIDGE_LIMIT`].
@@ -130,6 +133,10 @@ impl std::fmt::Display for LinkError {
             Self::HooksNotReady(hooks) => {
                 write!(f, "os hooks do TYBA não estão prontos no host: {hooks:?}")
             }
+            Self::AgentNotReady(agent) => write!(
+                f,
+                "a pasta do agente do TYBA (claude/codex) não está pronta no host: {agent:?}"
+            ),
             Self::Path(e) => write!(f, "{e}"),
             Self::BridgeLimit => f.write_str(BRIDGE_LIMIT_REASON),
             Self::Forgotten => f.write_str(FORGOTTEN_REASON),
@@ -150,6 +157,10 @@ impl LinkError {
                 crate::session::redact::redact(&self.to_string()).into_owned(),
             ),
             Self::HooksNotReady(_) => AppError::new("remote.hooks_not_ready").with(
+                "detail",
+                crate::session::redact::redact(&self.to_string()).into_owned(),
+            ),
+            Self::AgentNotReady(_) => AppError::new("remote.agent_not_ready").with(
                 "detail",
                 crate::session::redact::redact(&self.to_string()).into_owned(),
             ),
@@ -175,6 +186,8 @@ pub struct LinkEnv {
     pub deadline: Duration,
     pub expected: Arc<dyn Fn(Target) -> Option<[u8; 32]> + Send + Sync>,
     pub hooks: HookSet,
+    /// A pasta do agente (`agent-<id>`), exigida como a de hooks.
+    pub agent: HookSet,
     /// Host de senha sem master: erro, nunca pedido de senha.
     pub session: SessionCheck,
     /// Teto do `spawn` no daemon remoto.
@@ -193,6 +206,7 @@ impl LinkEnv {
             deadline: locate::DEADLINE,
             expected: Arc::new(super::bundle::expected),
             hooks: HookSet::current(),
+            agent: HookSet::agent(),
             session: Arc::new(crate::ssh::command::require_session_if_password),
             spawn_timeout: Duration::from_secs(20),
         })
@@ -287,6 +301,8 @@ pub struct Link {
     host_id: String,
     generation: u64,
     via: Via,
+    /// O binário conferido pelo `locate` (`Ready`), relativo ao `$HOME`.
+    bin: String,
     socket: String,
     also: Option<String>,
     account: Option<RemoteAccount>,
@@ -336,6 +352,12 @@ impl Link {
     /// `core.hooksPath` da sessão sai daqui.
     pub fn hooks_home(&self) -> Option<&str> {
         self.login_home.as_deref()
+    }
+
+    /// O `tyba-ptyd` conferido (`locate` em `Ready` antes de o link subir),
+    /// relativo ao [`Self::hooks_home`]: o `TYBA_BIN` da sessão sai daqui.
+    pub fn bin(&self) -> &str {
+        &self.bin
     }
 
     /// O daemon deste link não é o do link anterior do host: as sessões de
@@ -621,11 +643,20 @@ impl Inner {
                 },
             )));
         }
-        match hooks::locate_hooks_with(&*env.make, alias, &env.hooks, env.deadline)
-            .map_err(|e| LinkError::Path(HelloListError::Locate(e)))?
-        {
-            HooksLocated::Ready { .. } => {}
-            other => return Err(LinkError::HooksNotReady(other)),
+        // O `pre-push` e, depois, a pasta do agente (decisão 11 da fase 2),
+        // cada um com o seu erro: a tela diz o que falta de verdade.
+        type NotReady = fn(HooksLocated) -> LinkError;
+        let checks: [(&HookSet, NotReady); 2] = [
+            (&env.hooks, LinkError::HooksNotReady),
+            (&env.agent, LinkError::AgentNotReady),
+        ];
+        for (set, not_ready) in checks {
+            match hooks::locate_hooks_with(&*env.make, alias, set, env.deadline)
+                .map_err(|e| LinkError::Path(HelloListError::Locate(e)))?
+            {
+                HooksLocated::Ready { .. } => {}
+                other => return Err(not_ready(other)),
+            }
         }
 
         let mut ensured = self.ensure(host, alias, &path)?;
@@ -820,6 +851,7 @@ impl Links {
                 host_id: host_id.to_string(),
                 generation: host.generation,
                 via: opened.via,
+                bin: opened.path,
                 socket: opened.socket,
                 also: opened.also,
                 account: opened.account,
@@ -897,28 +929,40 @@ mod tests {
     use tyba_ptyd::protocol::Sweep;
     use uuid::Uuid;
 
-    /// A pasta de hooks deste build, `Ready`, no `$HOME` do host falso. No
-    /// `Drop` a pasta volta a 0700 (senão o `TempDir` não apaga).
-    struct Hooks(PathBuf);
+    /// As pastas de hooks e do agente deste build, `Ready`, no `$HOME` do
+    /// host falso. No `Drop` as pastas voltam a 0700 (senão o `TempDir` não
+    /// apaga).
+    struct Hooks(Vec<PathBuf>);
 
     impl Hooks {
         fn place(host: &FakeHost) -> Self {
-            let set = HookSet::current();
-            let dir = host.home.path().join(set.path());
-            std::fs::create_dir(&dir).unwrap();
-            for (name, body) in set.files() {
-                let file = dir.join(name);
-                std::fs::write(&file, body).unwrap();
-                chmod(&file, 0o500);
-            }
-            chmod(&dir, 0o500);
-            Self(dir)
+            Self::place_only(host, &[HookSet::current(), HookSet::agent()])
+        }
+
+        fn place_only(host: &FakeHost, sets: &[HookSet]) -> Self {
+            let dirs = sets
+                .iter()
+                .map(|set| {
+                    let dir = host.home.path().join(set.path());
+                    std::fs::create_dir(&dir).unwrap();
+                    for (name, body) in set.files() {
+                        let file = dir.join(name);
+                        std::fs::write(&file, body).unwrap();
+                        chmod(&file, 0o500);
+                    }
+                    chmod(&dir, 0o500);
+                    dir
+                })
+                .collect();
+            Self(dirs)
         }
     }
 
     impl Drop for Hooks {
         fn drop(&mut self) {
-            chmod(&self.0, 0o700);
+            for dir in &self.0 {
+                chmod(dir, 0o700);
+            }
         }
     }
 
@@ -934,6 +978,7 @@ mod tests {
             deadline: Duration::from_secs(20),
             expected: Arc::new(move |_| Some(sha)),
             hooks: HookSet::current(),
+            agent: HookSet::agent(),
             session: Arc::new(|_| Ok(())),
             spawn_timeout: Duration::from_secs(10),
         }
@@ -1114,6 +1159,10 @@ mod tests {
         let spawn = crate::remote::spawn::remote_spawn(
             link.account().expect("conta"),
             link.hooks_home().expect("$HOME do login"),
+            crate::remote::spawn::RemoteDaemon {
+                bin: link.bin(),
+                socket: link.ensured().0,
+            },
             id,
             false,
         )
@@ -1181,6 +1230,31 @@ mod tests {
             ),
         );
         assert!(screen.contains("|sem]"), "token daqui foi junto: {screen}");
+        // Fase 2, bloco 5: o binário conferido, a pasta do agente e o socket
+        // do daemon do link chegam lá; o `PATH` não ganha a pasta do agente
+        // (o perfil de login do sistema pode mexer no resto).
+        pool.write(
+            id,
+            b"echo \"<$TYBA_BIN|$TYBA_WRAPPER_DIR|$TYBA_PTYD_SOCKET>\"; echo \"{$PATH}F\"\"IM\"\n",
+        )
+        .unwrap();
+        let agent = format!("{}/{}", login.display(), HookSet::agent().path());
+        wait_screen(
+            &pool,
+            id,
+            &format!(
+                "<{}/.tyba/remote-server/tyba-ptyd-9.9.9|{agent}|{}>",
+                login.display(),
+                _daemon.socket().display(),
+            ),
+        );
+        let screen = wait_screen(&pool, id, "}FIM");
+        let path = screen
+            .rsplit_once("}FIM")
+            .and_then(|(before, _)| before.rsplit_once('{'))
+            .map(|(_, path)| path)
+            .unwrap_or_default();
+        assert!(!path.is_empty() && !path.contains(&agent), "PATH: {path:?}");
         // v7: o nome da aba vai ao daemon de lá pela fila da aba.
         pool.relabel(id, Some("api".into()));
         let lister = DaemonClient::connect(&_daemon.socket()).unwrap();
@@ -1793,7 +1867,7 @@ mod tests {
         let new = links.connect("h1", "host-de-teste").unwrap();
         assert!(!Arc::ptr_eq(&old, &new));
         assert_eq!(runs(&host, "tyba-locate"), locates + 1);
-        assert_eq!(runs(&host, "tyba-hooks"), hooks + 1);
+        assert_eq!(runs(&host, "tyba-hooks"), hooks + 2, "hooks e agente");
         assert_eq!(host.forwards(), forwards + 1, "o forward não foi herdado");
         new.client().list().unwrap();
 
@@ -1968,6 +2042,44 @@ mod tests {
         assert_eq!(err.to_app_error().code, "remote.hooks_not_ready");
         assert_eq!(host.ensures(), 0, "só as conferências rodaram");
         assert_eq!(links.state("h1"), Some(LinkState::Down));
+    }
+
+    /// Decisão 11 da fase 2: o link exige a pasta do agente pronta, como o
+    /// `pre-push`. Só os hooks no lugar não bastam; mexida, também não.
+    #[test]
+    fn sem_a_pasta_do_agente_nao_liga() {
+        let daemon = Daemon::start();
+        let host = FakeHost::new("relay");
+        let _hooks = Hooks::place_only(&host, &[HookSet::current()]);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (only_hooks, _) = links(&host);
+        let err = only_hooks.connect("h1", "host-de-teste").unwrap_err();
+        assert!(
+            matches!(err, LinkError::AgentNotReady(HooksLocated::Missing)),
+            "{err:?}"
+        );
+        // A mensagem é a da pasta do agente, não a do `pre-push`.
+        assert_eq!(err.to_app_error().code, "remote.agent_not_ready");
+        assert!(err.to_string().contains("pasta do agente"), "{err}");
+        assert_eq!(host.ensures(), 0, "só as conferências rodaram");
+        drop(_hooks);
+
+        let host = FakeHost::new("relay");
+        let placed = Hooks::place(&host);
+        let shim = placed.0[1].join("claude");
+        chmod(&placed.0[1], 0o700);
+        chmod(&shim, 0o700);
+        std::fs::write(&shim, "#!/bin/sh\nexec claude \"$@\"\n").unwrap();
+        chmod(&shim, 0o500);
+        chmod(&placed.0[1], 0o500);
+        host.ensure_says(&daemon.socket(), "9.9.9");
+        let (tampered, _) = links(&host);
+        let err = tampered.connect("h1", "host-de-teste").unwrap_err();
+        assert!(
+            matches!(err, LinkError::AgentNotReady(HooksLocated::Mismatch { .. })),
+            "{err:?}"
+        );
+        assert_eq!(host.ensures(), 0);
     }
 
     #[test]
