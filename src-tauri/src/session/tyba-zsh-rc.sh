@@ -254,7 +254,11 @@ if [ -n "${TYBA_BIN:-}" ] && [ "${TYBA_AGENT_SHIM:-1}" = "1" ]; then
     return 0
   }
 
-  claude() {
+  # `function nome {` e nao `nome() {`: com um `alias claude=...` do dono o
+  # shell expandiria o nome na definicao, daria erro de sintaxe e abortaria o
+  # resto do rc. Depois de `function` o alias nao expande; e o alias do dono
+  # que termina em `claude` ainda cai nesta funcao.
+  function claude {
     __tyba_shim_record "claude"
     if [ -x "$TYBA_BIN" ]; then
       "$TYBA_BIN" _jail -- "$@"
@@ -269,7 +273,7 @@ if [ -n "${TYBA_BIN:-}" ] && [ "${TYBA_AGENT_SHIM:-1}" = "1" ]; then
   # no Terminal do Orbit (fatia 4) passa pelo core (`_jail-codex`), que da a
   # ele tambem as ferramentas do Orbit; recusado ou sem core, cai no mesmo
   # codex livre de `_codex`.
-  codex() {
+  function codex {
     __tyba_shim_record "codex"
     if [ -x "$TYBA_BIN" ]; then
       if [ "${TYBA_ORBIT_TERMINAL:-}" = "1" ]; then
