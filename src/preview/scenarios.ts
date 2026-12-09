@@ -186,13 +186,23 @@ const remoteNote = (
 });
 const REMOTE_NOTES: NotificationEntry[] = [
   remoteNote({
-    id: 103,
+    id: 1040,
     category: "request",
     pending: true,
     remote: { host_id: "host-build", event: "permission", tool_name: "Bash" },
   }),
   remoteNote({
-    id: 102,
+    id: 1030,
+    category: "request",
+    pending: true,
+    at_ms: Date.now() - 4 * 60_000,
+    session_id: "c51d0e88-0000-4000-8000-000000000004",
+    session_title: "deploy-log",
+    detail: "Uso a branch feat/retry ou abro uma nova para o backoff?",
+    remote: { host_id: "host-build", event: "question", tool_name: null },
+  }),
+  remoteNote({
+    id: 1020,
     category: "request",
     pending: true,
     at_ms: Date.now() - 12 * 60_000,
@@ -201,7 +211,7 @@ const REMOTE_NOTES: NotificationEntry[] = [
     remote: { host_id: "host-build", event: "needs_input", tool_name: null },
   }),
   remoteNote({
-    id: 101,
+    id: 1010,
     category: "done",
     at_ms: Date.now() - 30 * 60_000,
     detail: "Retry com espera crescente pronto; 2 testes novos, verdes.",

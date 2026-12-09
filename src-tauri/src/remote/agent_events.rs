@@ -203,7 +203,11 @@ pub fn notice_text(notice: &Notice, host: &str, session: &str) -> (NotifyKind, S
         ),
         Notice::NeedsYou { summary } => (
             NotifyKind::Request,
-            format!("claude precisa de você · {host}"),
+            if notice.is_question() {
+                format!("claude tem uma pergunta · {host}")
+            } else {
+                format!("claude precisa de você · {host}")
+            },
             join(&[Some(session), quoted(summary).as_deref()]),
         ),
         Notice::TurnEnded { summary } => (
@@ -264,10 +268,22 @@ mod tests {
         assert_eq!(kind, NotifyKind::Done);
         assert_eq!(title, "claude terminou o turno · build-01");
         assert_eq!(body, "exemplo · “Pronto.”");
-        let (kind, _, body) =
+        let (kind, title, body) =
             notice_text(&Notice::NeedsYou { summary: None }, "build-01", "exemplo");
         assert_eq!(kind, NotifyKind::Request);
+        assert_eq!(title, "claude precisa de você · build-01");
         assert_eq!(body, "exemplo");
+        // Com resumo é pergunta (dono, pergunta 1 do bloco 9).
+        let (kind, title, body) = notice_text(
+            &Notice::NeedsYou {
+                summary: Some("Uso a branch nova?".into()),
+            },
+            "build-01",
+            "exemplo",
+        );
+        assert_eq!(kind, NotifyKind::Request);
+        assert_eq!(title, "claude tem uma pergunta · build-01");
+        assert_eq!(body, "exemplo · “Uso a branch nova?”");
     }
 
     #[test]

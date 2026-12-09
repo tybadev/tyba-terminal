@@ -664,7 +664,11 @@ impl Notifications {
                 None,
             ),
             Notice::NeedsYou { summary } => (
-                "needs_input",
+                if notice.is_question() {
+                    "question"
+                } else {
+                    "needs_input"
+                },
                 NotificationCategory::Request,
                 None,
                 summary.clone(),
@@ -2031,7 +2035,8 @@ mod tests {
         assert_ne!(row.kind, NotificationKind::NativeApproval);
         let remote = row.remote.as_ref().unwrap();
         assert_eq!(remote.host_id, "h1");
-        assert_eq!(remote.event, "needs_input");
+        // Com resumo é pergunta; o core decide, a UI só mostra.
+        assert_eq!(remote.event, "question");
         assert_eq!(row.session_id, session.id);
 
         let perm =
@@ -2059,6 +2064,19 @@ mod tests {
             rows.iter().all(|r| !r.pending && r.decision.is_none()),
             "{rows:?}"
         );
+    }
+
+    /// Pergunta 1 do bloco 9: sem resumo, a espera é "precisa de você".
+    #[test]
+    fn espera_remota_sem_resumo_e_precisa_de_voce() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let ask = RemoteEvent::clean("Notification", Some("agent_needs_input"), None, false, None)
+            .unwrap();
+        assert!(remote_event(&n, session.id, &ask, false));
+        let rows = remote_rows(&store);
+        assert_eq!(rows[0].remote.as_ref().unwrap().event, "needs_input");
+        assert!(rows[0].pending);
     }
 
     /// O fim de turno que chega com a espera aberta fecha a espera e grava

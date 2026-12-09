@@ -212,6 +212,13 @@ impl Notice {
     fn is_wait(&self) -> bool {
         matches!(self, Notice::Permission { .. } | Notice::NeedsYou { .. })
     }
+
+    /// A espera com resumo é uma pergunta ("claude tem uma pergunta", o
+    /// resumo entre aspas); sem resumo, "precisa de você" (dono, pergunta 1
+    /// do bloco 9). Decidido aqui para a UI e o SO só mostrarem.
+    pub fn is_question(&self) -> bool {
+        matches!(self, Notice::NeedsYou { summary: Some(s) } if !s.trim().is_empty())
+    }
 }
 
 /// O próximo estado e o aviso, a partir do anterior. `None` no estado: o

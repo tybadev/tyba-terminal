@@ -1930,7 +1930,8 @@ export type NotificationKind =
 
 export interface NotificationRemote {
   host_id: string;
-  event: "permission" | "needs_input" | "turn_ended" | "turn_failed";
+  /** `question`: espera com resumo; `needs_input`: sem (decidido no core). */
+  event: "permission" | "question" | "needs_input" | "turn_ended" | "turn_failed";
   /** Só o nome da ferramenta; nunca comando nem caminho. */
   tool_name: string | null;
 }

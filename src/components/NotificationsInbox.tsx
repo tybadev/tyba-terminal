@@ -7,6 +7,7 @@ import {
   Clock,
   GithubLogo,
   HardDrives,
+  Question,
   WarningCircle,
   X,
   type Icon,
@@ -390,6 +391,8 @@ export function NotificationsInbox({
         switch (e.remote?.event) {
           case "permission":
             return t("notifRemotePermission", { who });
+          case "question":
+            return t("notifRemoteQuestion", { who });
           case "turn_ended":
             return t("notifFinished", { who, session: e.session_title });
           case "turn_failed":
@@ -461,14 +464,18 @@ export function NotificationsInbox({
 
   /** O agente da aba de host esperando: responde-se no prompt de lá. */
   const remoteCard = (e: NotificationEntry) => {
-    const permission = e.remote?.event === "permission";
+    const event = e.remote?.event;
+    const permission = event === "permission";
+    // Pergunta (o core decidiu pelo resumo): o resumo entre aspas.
     const desc = permission
       ? [e.remote?.tool_name, t("notifAnswerInPrompt")].filter(Boolean).join(" · ")
-      : t("notifRemoteWaitingReply");
+      : event === "question" && e.detail
+        ? `“${e.detail}”`
+        : t("notifRemoteWaitingReply");
     return (
       <div key={e.id} className={`motion-safe:animate-tyba-pop-in ${ITEM} ${ITEM_NEED}`}>
         <Glyph
-          icon={permission ? WarningCircle : Clock}
+          icon={permission ? WarningCircle : event === "question" ? Question : Clock}
           tone="amber"
           label={t("notifGlyphRequest")}
         />
