@@ -29,7 +29,7 @@ use tyba_lib::ssh::test_conn::{self, ConnectionTest, TEST_DEADLINE};
 use tyba_lib::ssh::tmux::{
     has_session_command, interpret_has_session, kill_command, wrap_command_with_nonce, Probe,
 };
-use tyba_lib::ssh::{agent_keys, AgentKey, AuthMethod, HostInput};
+use tyba_lib::ssh::{agent_keys, wrong_user, AgentKey, AuthMethod, HostInput};
 
 struct E2eEnv {
     alias: String,
@@ -58,22 +58,6 @@ fn e2e_env(case: &str) -> Option<E2eEnv> {
         );
     }
     found
-}
-
-/// Um usuário que não existe no host: Linux diferencia maiúscula de minúscula.
-fn wrong_user(user: &str) -> String {
-    let mut chars = user.chars();
-    let first = chars.next().unwrap_or('x');
-    let rest: String = chars.collect();
-    let upper: String = first.to_uppercase().chain(rest.chars()).collect();
-    if upper != user {
-        return upper;
-    }
-    let lower: String = first.to_lowercase().chain(rest.chars()).collect();
-    if lower != user {
-        return lower;
-    }
-    format!("X{user}")
 }
 
 fn nonce() -> String {
@@ -385,11 +369,4 @@ fn teste_de_conexao_no_host_real_distingue_ok_recusa_e_senha() {
         ),
         "{password:?}"
     );
-}
-
-#[test]
-fn usuario_errado_difere_do_real_so_na_caixa() {
-    assert_eq!(wrong_user("operador"), "Operador");
-    assert_eq!(wrong_user("Operador"), "operador");
-    assert_eq!(wrong_user("1op"), "X1op");
 }

@@ -223,15 +223,24 @@ mod tests {
     /// não faz sentido de exe no Windows) — sem o gate aqui, `cargo clippy
     /// --target x86_64-pc-windows-gnu` reprova com `dead_code` (mesmo achado
     /// documentado em `credentials.rs` para `unclassified_claude_children`).
+    ///
+    /// O arquivo é escrito por um `sh` filho, nunca por este processo. Com
+    /// `std::fs::write` aqui, outro teste que fizesse `fork` na mesma janela
+    /// herdava o fd de escrita do script até o `exec` dele; o Linux recusa
+    /// `execve` de arquivo com escritor aberto (`ETXTBSY`), o `spawn` de
+    /// `run_status_json` falhava e o `.ok()?` devolvia `None`, igual a um
+    /// timeout. Escrito por um filho que já saiu, o fd de escrita nunca
+    /// existiu no processo dos testes, e nenhum `fork` daqui pode herdá-lo.
     #[cfg(unix)]
     fn fake_binary(dir: &std::path::Path, name: &str, script: &str) -> std::path::PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let status = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(&path)
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(status.success(), "não deu para escrever {}", path.display());
         path
     }
 
@@ -258,8 +267,9 @@ mod tests {
         let mut env = HashMap::new();
         env.insert("CLAUDE_CONFIG_DIR".to_string(), "/tmp/xyz".to_string());
 
-        // Folga de teste: o runner do Ubuntu na CI passou dos 3 s de produção
-        // só para subir o `sh` (visto no #443). O que se mede aqui é o env.
+        // Folga de teste: o teto é o de um processo que sobe e sai na hora.
+        // O `None` visto no #443 e no #557 não era o `sh` lento; era o
+        // `ETXTBSY` que `fake_binary` explica. O que se mede aqui é o env.
         let (stdout, exit) =
             run_status_json(&bin, &env, dir.path(), Duration::from_secs(15)).unwrap();
         assert_eq!(exit, Some(0));
