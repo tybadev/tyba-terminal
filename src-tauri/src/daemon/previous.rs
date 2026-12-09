@@ -555,7 +555,10 @@ impl Conn {
         self.seq += 1;
         self.send(Request::List { seq: self.seq })?;
         match self.next()? {
-            Reply::Ptys { ptys, .. } => Ok(ptys),
+            // Antes da v8, `null` no `exited` é vivo (ver `PtyInfo::exited`).
+            Reply::Ptys { ptys, .. } => {
+                Ok(ptys.into_iter().map(|p| p.read_as(self.version)).collect())
+            }
             other => Err(format!("list: resposta inesperada {other:?}")),
         }
     }

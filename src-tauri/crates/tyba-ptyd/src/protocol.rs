@@ -237,6 +237,17 @@ pub struct PtyInfo {
     pub rows: u16,
     /// `None` enquanto vive; `Some(código)` depois que o processo saiu (o
     /// código é `None` quando o sistema não contou).
+    ///
+    /// No fio (desde a v8): vivo é o campo ausente, e o que saiu sem código
+    /// é `null`. Um daemon anterior à v8 manda `null` nos dois casos e o
+    /// leitor dá `Some(None)`; quem fala com ele passa a lista por
+    /// [`PtyInfo::read_as`], que volta o `null` a vivo, como sempre foi lá
+    /// (o morto sem código de um daemon antigo segue parecendo vivo).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "exited_present"
+    )]
     pub exited: Option<Option<i32>>,
     /// O que o app pediu para guardar no `spawn` (D5).
     #[serde(default)]
@@ -251,6 +262,27 @@ pub struct PtyInfo {
     /// O nome que o app que criou gravou no `spawn` (decisão 13 do R2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+}
+
+/// A versão do protocolo em que o `exited` do [`PtyInfo`] distingue vivo
+/// (ausente) de saído sem código (`null`).
+pub const EXITED_DISTINCT_SINCE: u32 = 8;
+
+/// O `exited` presente: `null` é saído sem código, número é o código. O
+/// ausente fica no `default` (vivo).
+fn exited_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i32>>, D::Error> {
+    Option::<i32>::deserialize(d).map(Some)
+}
+
+impl PtyInfo {
+    /// O `PtyInfo` lido de um daemon da versão `v` do protocolo: antes da
+    /// [`EXITED_DISTINCT_SINCE`], `null` é vivo (o daemon não distinguia).
+    pub fn read_as(mut self, v: u32) -> Self {
+        if v < EXITED_DISTINCT_SINCE && self.exited == Some(None) {
+            self.exited = None;
+        }
+        self
+    }
 }
 
 /// Quando o daemon varre a sessão POSIX inteira do líder, e não só o grupo
@@ -441,4 +473,54 @@ pub fn read_frame_within<T: for<'de> Deserialize<'de>>(
     input.read_exact(&mut body)?;
     let header = serde_json::from_slice(&header).map_err(|e| invalid(e.to_string()))?;
     Ok(Some(Frame { header, body }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(exited: Option<Option<i32>>) -> PtyInfo {
+        PtyInfo {
+            id: Uuid::from_u128(1),
+            pid: None,
+            cols: 80,
+            rows: 24,
+            exited,
+            meta: None,
+            sweep: Sweep::default(),
+            attached: false,
+            label: None,
+        }
+    }
+
+    /// Vivo, saído sem código e saído com código vão e voltam iguais: o vivo
+    /// sem o campo, o sem código com `null`.
+    #[test]
+    fn exited_round_trips_alive_no_code_and_code() {
+        for (exited, wire) in [
+            (None, None),
+            (Some(None), Some("\"exited\":null")),
+            (Some(Some(-9)), Some("\"exited\":-9")),
+        ] {
+            let json = serde_json::to_string(&info(exited)).unwrap();
+            match wire {
+                Some(field) => assert!(json.contains(field), "{json}"),
+                None => assert!(!json.contains("exited"), "{json}"),
+            }
+            let back: PtyInfo = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.exited, exited, "{json}");
+            assert_eq!(back.read_as(PROTOCOL_VERSION).exited, exited);
+        }
+    }
+
+    /// Um daemon anterior à v8 manda `null` no vivo: lido na versão dele,
+    /// volta a vivo; o código segue código.
+    #[test]
+    fn exited_null_from_a_daemon_before_v8_is_alive() {
+        let json = r#"{"id":"00000000-0000-0000-0000-000000000001","pid":1,"cols":80,"rows":24,"exited":null}"#;
+        let read: PtyInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(read.exited, Some(None));
+        assert_eq!(read.read_as(7).exited, None);
+        assert_eq!(info(Some(Some(0))).read_as(7).exited, Some(Some(0)));
+    }
 }

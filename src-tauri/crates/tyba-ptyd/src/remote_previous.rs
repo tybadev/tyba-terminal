@@ -292,7 +292,11 @@ impl Conn {
         self.seq += 1;
         self.send(Request::List { seq: self.seq })?;
         match self.next()? {
-            Reply::Ptys { ptys, .. } => Ok(ptys),
+            // O v7 manda `null` no `exited` do vivo (ver `PtyInfo::exited`).
+            Reply::Ptys { ptys, .. } => Ok(ptys
+                .into_iter()
+                .map(|p| p.read_as(PREVIOUS_PROTOCOL))
+                .collect()),
             _ => Err("list: resposta inesperada do daemon".into()),
         }
     }
@@ -452,6 +456,26 @@ mod tests {
         let mut killed = killed.lock().unwrap().clone();
         killed.sort();
         assert_eq!(killed, vec![Uuid::from_u128(1), Uuid::from_u128(3)]);
+    }
+
+    /// O v7 manda `"exited": null` no vivo (e no morto sem código, que ele
+    /// não distingue): o `Some(None)` da tabela sintética sai `null` no fio,
+    /// e o v7 lido assim conta como vivo, como sempre contou. Por isso o
+    /// morto das outras tabelas sintéticas tem código.
+    #[test]
+    fn a_v7_null_exited_reads_as_alive() {
+        let dir = private_dir();
+        let socket = dir.path().join("daemon-v7-2.0.1.sock");
+        let _ = fake_v7(&socket, vec![pty(1, false, Some(None))]);
+        assert_eq!(
+            find(&[dir.path()]),
+            vec![Found {
+                socket: socket.to_str().unwrap().into(),
+                alive: 1,
+                held: 0,
+                ids: vec![Uuid::from_u128(1)],
+            }]
+        );
     }
 
     /// Só vale o socket que o `previous` acharia: outro nome, outra pasta ou
