@@ -143,15 +143,12 @@ fn explicit_socket(socket: &std::path::Path) -> Result<(), String> {
 
 /// `_remote previous` e `_remote end-previous --socket <s> --ids <a,b,...>`
 /// (SSH fase 2, decisão 7): o daemon v7 que segue vivo nas pastas de sempre do remoto.
-/// Só as pastas padrão (a do remoto e a do TYBA de mesa): nunca um caminho
-/// de quem chama.
+/// Só as pastas padrão (a do remoto com e sem linger e a do TYBA de mesa):
+/// nunca um caminho de quem chama.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn previous(args: &[std::ffi::OsString]) -> i32 {
-    let sockets = tyba_ptyd::paths::remote_daemon_sockets(TAG);
-    let dirs: Vec<&std::path::Path> = std::iter::once(sockets.socket.as_path())
-        .chain(sockets.desktop.as_deref())
-        .filter_map(std::path::Path::parent)
-        .collect();
+    let owned = tyba_ptyd::paths::remote_daemon_dirs(TAG);
+    let dirs: Vec<&std::path::Path> = owned.iter().map(std::path::PathBuf::as_path).collect();
     let words: Vec<Option<&str>> = args.iter().map(|a| a.to_str()).collect();
     let line = match words.as_slice() {
         [Some("previous")] => serde_json::json!({
