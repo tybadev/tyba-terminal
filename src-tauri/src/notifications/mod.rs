@@ -613,6 +613,7 @@ impl Notifications {
     }
 
     /// O que o tratador remoto manda ao Inbox ([`crate::remote::agent_events::Inbox`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn remote_inbox(
         &self,
         session_id: SessionId,
@@ -1946,6 +1947,7 @@ mod tests {
 
     /// SSH fase 2, bloco 7: a aba de host do `host_id`, conhecida pelo
     /// `SessionManager`, e o histórico.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn remote_center() -> (Notifications, Arc<Store>, Session) {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let mut session = agent_session(SessionStatus::Running);
@@ -1964,6 +1966,7 @@ mod tests {
 
     /// O caminho do tratador remoto, sem `AppHandle`: o estado em memória e,
     /// havendo aviso, a linha do Inbox.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn remote_event(
         n: &Notifications,
         id: SessionId,
@@ -1990,6 +1993,7 @@ mod tests {
         wrote
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn remote_rows(store: &Store) -> Vec<NotificationEntry> {
         store
             .list_notifications(now_ms())
@@ -1999,6 +2003,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn evento_remoto_grava_a_linha_com_o_resumo_redigido_e_sem_negar() {
         use crate::status::remote_agent::RemoteEvent;
@@ -2067,6 +2072,7 @@ mod tests {
     }
 
     /// Pergunta 1 do bloco 9: sem resumo, a espera é "precisa de você".
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn espera_remota_sem_resumo_e_precisa_de_voce() {
         use crate::status::remote_agent::RemoteEvent;
@@ -2081,6 +2087,7 @@ mod tests {
 
     /// O fim de turno que chega com a espera aberta fecha a espera e grava
     /// a linha do turno, que nunca fica pendente.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn fim_de_turno_remoto_fecha_a_espera_e_nao_fica_pendente() {
         use crate::status::remote_agent::RemoteEvent;
@@ -2096,6 +2103,7 @@ mod tests {
         assert_eq!(rows[0].remote.as_ref().unwrap().event, "turn_ended");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn replay_de_espera_ja_gravada_nao_duplica_a_linha() {
         use crate::status::remote_agent::RemoteEvent;
@@ -2113,6 +2121,7 @@ mod tests {
 
     /// O gate do bloco 7: um processo no servidor mandando pedido em laço
     /// (8/s, o teto do daemon) não vira uma linha e um aviso por evento.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn rajada_de_pedidos_remotos_tem_teto_de_linhas_e_de_avisos() {
         use crate::status::remote_agent::RemoteEvent;
@@ -2151,6 +2160,7 @@ mod tests {
         assert!(gate.admit(session.id, later));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn id_desconhecido_ou_de_outro_host_nao_grava_nada() {
         use crate::status::remote_agent::RemoteEvent;
