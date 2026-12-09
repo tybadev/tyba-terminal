@@ -292,11 +292,7 @@ impl Conn {
         self.seq += 1;
         self.send(Request::List { seq: self.seq })?;
         match self.next()? {
-            // O v7 manda `null` no `exited` do vivo (ver `PtyInfo::exited`).
-            Reply::Ptys { ptys, .. } => Ok(ptys
-                .into_iter()
-                .map(|p| p.read_as(PREVIOUS_PROTOCOL))
-                .collect()),
+            Reply::Ptys { ptys, .. } => Ok(ptys),
             _ => Err("list: resposta inesperada do daemon".into()),
         }
     }
@@ -458,15 +454,14 @@ mod tests {
         assert_eq!(killed, vec![Uuid::from_u128(1), Uuid::from_u128(3)]);
     }
 
-    /// O v7 manda `"exited": null` no vivo (e no morto sem código, que ele
-    /// não distingue): o `Some(None)` da tabela sintética sai `null` no fio,
-    /// e o v7 lido assim conta como vivo, como sempre contou. Por isso o
-    /// morto das outras tabelas sintéticas tem código.
+    /// O v7 manda `"exited": null` no vivo, sem `exited_without_code` (o
+    /// `None` da tabela sintética sai assim no fio): conta como vivo, como
+    /// sempre contou.
     #[test]
     fn a_v7_null_exited_reads_as_alive() {
         let dir = private_dir();
         let socket = dir.path().join("daemon-v7-2.0.1.sock");
-        let _ = fake_v7(&socket, vec![pty(1, false, Some(None))]);
+        let _ = fake_v7(&socket, vec![pty(1, false, None)]);
         assert_eq!(
             find(&[dir.path()]),
             vec![Found {
