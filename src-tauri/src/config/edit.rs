@@ -121,6 +121,11 @@ pub fn set(text: &str, key: &str, value: &str) -> Result<String, String> {
         Kind::RelDir if !schema::is_rel_dir(value) => {
             return Err(format!("{key}: pasta inválida"));
         }
+        Kind::Bool => Value::from(
+            value
+                .parse::<bool>()
+                .map_err(|_| format!("{key}: use true ou false"))?,
+        ),
         _ => Value::from(value),
     };
     put(section(&mut doc, field.section)?, field.name, new);
