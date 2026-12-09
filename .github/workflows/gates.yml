@@ -121,22 +121,36 @@ jobs:
       - run: cargo fmt --check
         if: env.RUST == 'true'
         working-directory: src-tauri
-      - run: cargo clippy -- -D warnings
+      # `--all-targets`: é o que compila os e2e `#[ignore]` de `tests/`, que o
+      # `cargo test -p tyba --lib` abaixo não toca.
+      - run: cargo clippy --all-targets -- -D warnings
         if: env.RUST == 'true'
         working-directory: src-tauri
       # Cerca de 60% da suíte é espera (PTY, processo, sleep), não CPU: com o
       # padrão (uma thread por núcleo) o runner fica ocioso. Medido no Mac:
       # 4 threads 160 s, 16 threads 57 s.
-      - run: cargo test -- --test-threads=12
+      #
+      # Só a lib e o daemon: `tests/` do app só tem e2e `#[ignore]` (host SSH
+      # real, jaula do Windows), e compilá-los custava uma segunda compilação
+      # inteira da lib. Eles seguem compilando no clippy `--all-targets`.
+      - run: cargo test -p tyba --lib -- --test-threads=12
+        if: env.RUST == 'true' && matrix.os != 'windows-latest'
+        working-directory: src-tauri
+      - run: cargo test -p tyba-ptyd
         if: env.RUST == 'true' && matrix.os != 'windows-latest'
         working-directory: src-tauri
 
       # Windows compila e linka, mas o binário de teste não SOBE
       # (STATUS_ENTRYPOINT_NOT_FOUND — issue #163), então nenhum teste jamais
       # rodou lá. `--no-run` cobre o que dá para cobrir hoje e é deliberadamente
-      # menos que as outras plataformas. Quando a #163 fechar: voltar para
-      # `cargo test` e apagar estes dois `if`.
-      - run: cargo test --no-run
+      # menos que as outras plataformas. Quando a #163 fechar: tirar o
+      # `--no-run`, apagar estes `if` e rodar também
+      # `cargo test -p tyba --test jail_windows`, que só sobe como teste de
+      # integração (o manifesto comctl6 vai só para ele, ver o arquivo).
+      - run: cargo test -p tyba --lib --no-run
+        if: env.RUST == 'true' && matrix.os == 'windows-latest'
+        working-directory: src-tauri
+      - run: cargo test -p tyba-ptyd --no-run
         if: env.RUST == 'true' && matrix.os == 'windows-latest'
         working-directory: src-tauri
 

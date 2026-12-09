@@ -106,9 +106,19 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_JobObjects",
 ] }
 
+# O `cargo test` compilava a lib uma segunda vez, como lib normal, para o
+# harness do binário e para os doc-tests, e nenhum dos dois tem teste. O CI
+# roda `cargo test -p tyba --lib`; os e2e `#[ignore]` de `tests/` seguem
+# compilando no `cargo clippy --all-targets`.
 [lib]
 name = "tyba_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+doctest = false
+
+[[bin]]
+name = "tyba"
+path = "src/main.rs"
+test = false
 
 [profile.release]
 lto = true
