@@ -35,6 +35,13 @@
 //! app-server e devolve o argv original: a sessão sobe no fluxo de hoje e o
 //! motivo vai para o log.
 //!
+//! O app-server vive e morre com o TYBA: o ⌘Q ([`stop_all`]) e o fim da
+//! sessão o derrubam, e o `start` nunca conecta a um socket que já tinha
+//! listener (um órfão de queda) — cai no fluxo normal. **Limitação aceita da
+//! flag:** com o daemon de PTY, o TUI sobrevive ao ⌘Q, mas o app-server não;
+//! o TUI remoto perde a conexão e aquela sessão do Codex termina. Ver
+//! `docs/SECURITY.md`.
+//!
 //! Nomes de flags e métodos conferidos no código do `openai/codex`
 //! (`codex-rs/cli/src/main.rs`, `codex-rs/app-server-transport`,
 //! `codex-rs/app-server-protocol/src/protocol/common.rs`) em 2026-12-09.
@@ -915,6 +922,16 @@ fn start(
     if socket.as_os_str().len() > MAX_SOCKET_PATH {
         return Err("path do socket excede o limite do sistema".into());
     }
+    // O TYBA só conversa com o app-server que ele mesmo acabou de subir.
+    // Socket com listener vivo (um órfão de outra vida, outro processo
+    // qualquer): nem conecta além da sonda, nem sobe filho. Socket morto: sai
+    // antes do spawn, então o que aparecer depois é do filho.
+    if std::fs::symlink_metadata(socket).is_ok() {
+        if UnixStream::connect(socket).is_ok() {
+            return Err("socket em uso (há um listener vivo no caminho)".into());
+        }
+        std::fs::remove_file(socket).map_err(|e| format!("socket morto: {e}"))?;
+    }
     let mut child = to_std(app_server)?
         .spawn()
         .map_err(|e| format!("spawn do app-server: {e}"))?;
@@ -1093,6 +1110,14 @@ fn attach_with_timeout(
             diag(id, &format!("fluxo normal (sem app-server): {reason}"));
             tui
         }
+    }
+}
+
+/// O ⌘Q (`RunEvent::Exit`): derruba todo app-server que o TYBA subiu.
+pub fn stop_all() {
+    let all: Vec<Arc<Observer>> = registry().lock().drain().map(|(_, o)| o).collect();
+    for o in all {
+        o.stop();
     }
 }
 

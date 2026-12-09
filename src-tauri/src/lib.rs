@@ -15329,6 +15329,9 @@ pub fn run() {
                     state.pty_pool.kill_all();
                     state.docker_logs.stop_all();
                 }
+                // Spike da proposta 13: nenhum `codex app-server` fica órfão.
+                #[cfg(unix)]
+                agent::codex_app_server::stop_all();
                 if let Some(logs) = app_handle.try_state::<orbit::service::ServiceLogs>() {
                     logs.0.stop_all();
                 }

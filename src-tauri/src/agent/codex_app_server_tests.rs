@@ -26,15 +26,25 @@ struct Seen {
     pongs: usize,
 }
 
-/// Escuta em `socket` e atende UMA conexão.
-fn stub_server(socket: &Path, mode: StubMode) -> (Arc<Mutex<Seen>>, JoinHandle<()>) {
-    let listener = UnixListener::bind(socket).unwrap();
+/// Escuta em `socket` — só depois que `after` (o pid do codex de mentira)
+/// existir, como o app-server de verdade, que cria o socket depois do spawn —
+/// e atende UMA conexão.
+fn stub_server(socket: &Path, after: &Path, mode: StubMode) -> (Arc<Mutex<Seen>>, JoinHandle<()>) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let out = Arc::clone(&seen);
+    let socket = socket.to_path_buf();
+    let after = after.to_path_buf();
     let handle = std::thread::spawn(move || {
         // Sem cliente em 10 s, desiste: teste que falha não trava no join.
-        listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
+        while !after.exists() {
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let mut stream = loop {
             match listener.accept() {
                 Ok((s, _)) => break s,
@@ -294,6 +304,12 @@ fn passthrough(c: CommandBuilder) -> Result<CommandBuilder, String> {
     crate::sandbox::passthrough::PassthroughSandbox.wrap(c, &spec)
 }
 
+/// Todo teste que registra observador (ou chama `stop_all`) segura isto.
+fn serial() -> parking_lot::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = parking_lot::const_mutex(());
+    SERIAL.lock()
+}
+
 fn pid_alive(pid_file: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(pid_file) else {
         return false;
@@ -523,10 +539,11 @@ fn apply_reads_the_three_events_and_ignores_server_requests() {
 /// `turn/start`, e o app-server recebe o env e as `--config` do agente.
 #[test]
 fn flag_on_connects_reads_events_and_never_answers_or_starts_turns() {
+    let _serial = serial();
     let f = fixture(0);
     let id = SessionId::new_v4();
     let socket = f.runtime.join(SOCKET_FILE);
-    let (seen, server) = stub_server(&socket, StubMode::Ok);
+    let (seen, server) = stub_server(&socket, &f.pid_file, StubMode::Ok);
     let before = tui(&f);
     let after = attach(true, id, tui(&f), &f.runtime, passthrough);
 
@@ -627,7 +644,11 @@ fn socket_that_never_appears_falls_back() {
 #[test]
 fn refused_websocket_falls_back() {
     let f = fixture(0);
-    let (_seen, server) = stub_server(&f.runtime.join(SOCKET_FILE), StubMode::RefuseWebSocket);
+    let (_seen, server) = stub_server(
+        &f.runtime.join(SOCKET_FILE),
+        &f.pid_file,
+        StubMode::RefuseWebSocket,
+    );
     assert_falls_back(&f, SessionId::new_v4(), STARTUP_TIMEOUT);
     server.join().unwrap();
 }
@@ -637,6 +658,7 @@ fn unexpected_initialize_schema_falls_back() {
     let f = fixture(0);
     let (seen, server) = stub_server(
         &f.runtime.join(SOCKET_FILE),
+        &f.pid_file,
         StubMode::InitializeWithoutUserAgent,
     );
     assert_falls_back(&f, SessionId::new_v4(), STARTUP_TIMEOUT);
@@ -745,10 +767,11 @@ fn resume_with_looser_or_unknown_policy_aborts() {
 /// conexão e a sessão termina — ver o comentário do módulo).
 #[test]
 fn looser_resume_kills_the_app_server() {
+    let _serial = serial();
     let f = fixture(0);
     let id = SessionId::new_v4();
     let socket = f.runtime.join(SOCKET_FILE);
-    let (_seen, server) = stub_server(&socket, StubMode::LooseResume);
+    let (_seen, server) = stub_server(&socket, &f.pid_file, StubMode::LooseResume);
     let after = attach(true, id, tui(&f), &f.runtime, passthrough);
     assert!(after.get_argv().iter().any(|a| a == "--remote"));
     wait_for("o app-server morrer", || !pid_alive(&f.pid_file));
@@ -760,11 +783,12 @@ fn looser_resume_kills_the_app_server() {
 /// TUI) não deixa o app-server órfão — a guarda o derruba ao sair do escopo.
 #[test]
 fn stop_guard_kills_the_observer_unless_disarmed() {
+    let _serial = serial();
     for disarm in [false, true] {
         let f = fixture(0);
         let id = SessionId::new_v4();
         let socket = f.runtime.join(SOCKET_FILE);
-        let (_seen, server) = stub_server(&socket, StubMode::Ok);
+        let (_seen, server) = stub_server(&socket, &f.pid_file, StubMode::Ok);
         let guard = StopGuard::new(id);
         attach(true, id, tui(&f), &f.runtime, passthrough);
         assert!(snapshot(id).is_some());
@@ -781,4 +805,83 @@ fn stop_guard_kills_the_observer_unless_disarmed() {
         }
         server.join().unwrap();
     }
+}
+
+/// Item 3a do gate: o ⌘Q (`RunEvent::Exit`) derruba todo app-server.
+#[test]
+fn stop_all_kills_every_observer() {
+    let _serial = serial();
+    let fixtures = [fixture(0), fixture(0)];
+    let mut ids = Vec::new();
+    let mut servers = Vec::new();
+    for f in &fixtures {
+        let id = SessionId::new_v4();
+        let (_seen, server) = stub_server(&f.runtime.join(SOCKET_FILE), &f.pid_file, StubMode::Ok);
+        attach(true, id, tui(f), &f.runtime, passthrough);
+        wait_for("o pid do app-server", || pid_alive(&f.pid_file));
+        ids.push(id);
+        servers.push(server);
+    }
+    stop_all();
+    for (f, id) in fixtures.iter().zip(&ids) {
+        assert!(snapshot(*id).is_none());
+        assert!(
+            !pid_alive(&f.pid_file),
+            "app-server órfão depois do stop_all"
+        );
+    }
+    for s in servers {
+        s.join().unwrap();
+    }
+}
+
+/// Item 3b do gate: socket com listener vivo (um app-server órfão de outra
+/// vida, ou qualquer outro processo) nunca recebe a conexão do TYBA: cai no
+/// fluxo normal sem nem subir o filho, e o listener não recebe nenhum byte.
+#[test]
+fn live_socket_in_the_way_falls_back_without_talking_to_it() {
+    let f = fixture(0);
+    let socket = f.runtime.join(SOCKET_FILE);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let id = SessionId::new_v4();
+    let before = tui(&f);
+    let after = attach(true, id, tui(&f), &f.runtime, passthrough);
+    assert!(
+        same(&before, &after),
+        "conectou num socket que não era dele"
+    );
+    assert!(snapshot(id).is_none());
+    assert!(
+        !f.pid_file.exists(),
+        "subiu o app-server com o socket em uso"
+    );
+    listener.set_nonblocking(true).unwrap();
+    while let Ok((mut conn, _)) = listener.accept() {
+        // A sonda já fechou: no macOS o setsockopt num par fechado dá EINVAL.
+        let _ = conn.set_nonblocking(false);
+        let _ = conn.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut buf = [0u8; 16];
+        assert!(
+            !matches!(conn.read(&mut buf), Ok(n) if n > 0),
+            "o TYBA mandou bytes ao socket alheio"
+        );
+    }
+}
+
+/// Socket morto (arquivo sobrando de outra vida, sem listener): sai antes do
+/// spawn, e a conexão vai ao socket novo do filho.
+#[test]
+fn dead_socket_is_replaced_by_the_new_one() {
+    let _serial = serial();
+    let f = fixture(0);
+    let socket = f.runtime.join(SOCKET_FILE);
+    drop(UnixListener::bind(&socket).unwrap());
+    assert!(socket.exists());
+    let (_seen, server) = stub_server(&socket, &f.pid_file, StubMode::Ok);
+    let id = SessionId::new_v4();
+    let after = attach(true, id, tui(&f), &f.runtime, passthrough);
+    assert!(after.get_argv().iter().any(|a| a == "--remote"));
+    assert!(snapshot(id).is_some());
+    stop(id);
+    server.join().unwrap();
 }
