@@ -1792,7 +1792,9 @@ mod tests {
         let mut capture = Capture::default();
         let line = b"uma linha de saida qualquer\r\n";
         // Enche até o teto, depois empurra mais um megabyte por cima.
-        while capture.snapshot().len() + line.len() <= MAX_CAPTURE_BYTES {
+        // Mede pelo campo, não por `snapshot()`: cada snapshot clona até
+        // 8 MiB, e chamá-lo a cada volta deixava o teste quadrático.
+        while capture.bytes.len() + line.len() <= MAX_CAPTURE_BYTES {
             capture.push(line);
         }
         // O que sai é o COMEÇO, então a conta é sobre as linhas velhas que
