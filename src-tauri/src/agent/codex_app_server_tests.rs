@@ -755,3 +755,30 @@ fn looser_resume_kills_the_app_server() {
     stop(id);
     server.join().unwrap();
 }
+
+/// Item 2 do gate: erro depois do `attach` (o `HookServer::bind`, o spawn do
+/// TUI) não deixa o app-server órfão — a guarda o derruba ao sair do escopo.
+#[test]
+fn stop_guard_kills_the_observer_unless_disarmed() {
+    for disarm in [false, true] {
+        let f = fixture(0);
+        let id = SessionId::new_v4();
+        let socket = f.runtime.join(SOCKET_FILE);
+        let (_seen, server) = stub_server(&socket, StubMode::Ok);
+        let guard = StopGuard::new(id);
+        attach(true, id, tui(&f), &f.runtime, passthrough);
+        assert!(snapshot(id).is_some());
+        wait_for("o pid do app-server", || pid_alive(&f.pid_file));
+        if disarm {
+            guard.disarm();
+            assert!(snapshot(id).is_some(), "desarmada não pode derrubar");
+            assert!(pid_alive(&f.pid_file));
+            stop(id);
+        } else {
+            drop(guard);
+            assert!(snapshot(id).is_none());
+            assert!(!pid_alive(&f.pid_file), "app-server órfão");
+        }
+        server.join().unwrap();
+    }
+}

@@ -3385,6 +3385,10 @@ fn spawn_prepared(
     if let Ok(shim) = crate::agent::browser_bridge::write_browser_shim(&runtime, &exe) {
         crate::agent::browser_bridge::set_browser_env(&mut cmd, &shim);
     }
+    // Spike da proposta 13: qualquer retorno de erro daqui até o spawn do TUI
+    // derruba o app-server que o `attach` (abaixo) tenha subido.
+    #[cfg(unix)]
+    let observer_guard = crate::agent::codex_app_server::StopGuard::new(id);
     // Camada A do Windows (Opção B): a jaula se aplica no spawn (token + ConPTY),
     // não por `wrap`. `jailed_spawner` devolve `Some` só no Windows; mac/linux
     // seguem reescrevendo argv via `wrap` e `jail` fica `None`.
@@ -3513,7 +3517,8 @@ fn spawn_prepared(
     };
     // O id da conversa não é repassado aqui: `spawn_session` o herda da sessão
     // que ocupava este `SessionId` — que, no caso de retomar, é a mesma conversa.
-    ctx.sessions
+    let spawned = ctx
+        .sessions
         .spawn_session(
             ctx.app.clone(),
             &ctx.pty_pool,
@@ -3533,10 +3538,13 @@ fn spawn_prepared(
         )
         .map_err(|e| {
             ctx.servers.shutdown(id);
-            #[cfg(unix)]
-            crate::agent::codex_app_server::stop(id);
             e.to_string()
-        })
+        });
+    #[cfg(unix)]
+    if spawned.is_ok() {
+        observer_guard.disarm();
+    }
+    spawned
 }
 
 /// A flag `[experimental] codex_app_server` do `config.toml`, lida a cada

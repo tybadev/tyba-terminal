@@ -1104,6 +1104,33 @@ pub fn stop(id: SessionId) {
     }
 }
 
+/// Derruba o observador de `id` ao sair de escopo, a menos que `disarm` seja
+/// chamado: todo retorno de erro do `spawn_prepared` depois do `attach` (bind
+/// do socket de hooks, spawn do TUI) leva o app-server junto. Sem observador
+/// registrado, é no-op.
+pub struct StopGuard {
+    id: SessionId,
+    armed: bool,
+}
+
+impl StopGuard {
+    pub fn new(id: SessionId) -> Self {
+        Self { id, armed: true }
+    }
+
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            stop(self.id);
+        }
+    }
+}
+
 pub fn snapshot(id: SessionId) -> Option<ObserverState> {
     registry().lock().get(&id).map(|o| o.snapshot())
 }
