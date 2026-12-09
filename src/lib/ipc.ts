@@ -1511,8 +1511,9 @@ export type RemoteDaemon =
       sessions: RemoteSession[] | null;
       /** Um daemon anterior (protocolo v7) vivo no host (SSH fase 2,
        * decisão 7): `alive` são as sessões que o "Encerrar" encerra; `held`,
-       * as ligadas a outro TYBA, que ficam. */
-      previous?: { socket: string; alive: number; held: number };
+       * as ligadas a outro TYBA, que ficam; `ids`, as vivas que o "Encerrar"
+       * confirma. */
+      previous?: { socket: string; alive: number; held: number; ids: string[] };
     }
   | { state: "missing" }
   | {

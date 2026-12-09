@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::locate;
 use crate::error::AppError;
@@ -17,9 +18,10 @@ use crate::files::remote::sftpwire::sh_quote;
 const PREVIOUS_SCRIPT: &str =
     "case $HOME in /*) ;; *) exit 3;; esac; exec \"$HOME/$1\" _remote previous";
 const END_SCRIPT: &str =
-    "case $HOME in /*) ;; *) exit 3;; esac; exec \"$HOME/$1\" _remote end-previous --socket \"$2\"";
+    "case $HOME in /*) ;; *) exit 3;; esac; exec \"$HOME/$1\" _remote end-previous --socket \"$2\" --ids \"$3\"";
 
-/// O daemon anterior achado: o socket (só para o "Encerrar") e as vivas.
+/// O daemon anterior achado: o socket e os ids (só para o "Encerrar") e as
+/// vivas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviousDaemon {
     pub socket: String,
@@ -27,6 +29,10 @@ pub struct PreviousDaemon {
     pub alive: u32,
     /// Vivas ligadas a outro TYBA: ficam.
     pub held: u32,
+    /// Os ids das `alive`: o "Encerrar" só mata se as vivas forem estas.
+    /// Estado salvo antes deste campo lê vazio (o host responde `changed`).
+    #[serde(default)]
+    pub ids: Vec<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -35,12 +41,15 @@ struct Listed {
     previous: Vec<PreviousDaemon>,
 }
 
-#[derive(Deserialize)]
+/// O que o `_remote end-previous` fez.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Ended {
-    killed: u32,
+pub(super) struct Ended {
+    pub killed: u32,
     #[serde(rename = "held")]
     _held: u32,
+    /// As vivas não eram as confirmadas: nada morreu.
+    pub changed: bool,
 }
 
 fn one_line(raw: &[u8]) -> Option<&str> {
@@ -59,19 +68,23 @@ fn valid_socket(socket: &str) -> bool {
             .is_some_and(tyba_ptyd::remote_previous::is_previous_name)
 }
 
-/// O primeiro daemon anterior da saída do `_remote previous` com sessão viva.
+/// O daemon anterior da saída do `_remote previous`: o primeiro com vivas
+/// sem app ligado; sem nenhum, o primeiro só com ligadas. Os `ids` têm de
+/// ser tantos quanto as `alive`.
 pub(super) fn parse_found(raw: &[u8]) -> Option<PreviousDaemon> {
     let listed: Listed = serde_json::from_str(one_line(raw)?).ok()?;
-    listed
+    let valid: Vec<PreviousDaemon> = listed
         .previous
         .into_iter()
-        .find(|p| valid_socket(&p.socket) && p.alive + p.held > 0)
+        .filter(|p| valid_socket(&p.socket) && p.ids.len() == p.alive as usize)
+        .collect();
+    let first = |pick: fn(&PreviousDaemon) -> bool| valid.iter().find(|p| pick(p)).cloned();
+    first(|p| p.alive > 0).or_else(|| first(|p| p.held > 0))
 }
 
-/// Quantas vivas o `_remote end-previous` encerrou.
-pub(super) fn parse_ended(raw: &[u8]) -> Option<u32> {
-    let ended: Ended = serde_json::from_str(one_line(raw)?).ok()?;
-    Some(ended.killed)
+/// O que o `_remote end-previous` fez.
+pub(super) fn parse_ended(raw: &[u8]) -> Option<Ended> {
+    serde_json::from_str(one_line(raw)?).ok()
 }
 
 /// `_remote previous` pelo master, com prazo. Qualquer falha é "nenhum":
@@ -86,12 +99,15 @@ pub(super) fn find(alias: &str, path: &str, deadline: Duration) -> Option<Previo
     parse_found(&raw)
 }
 
-/// `_remote end-previous --socket <socket>`: lá, o socket tem de ser um que
-/// o `previous` acharia (mesma pasta conferida, mesmo nome).
+/// `_remote end-previous --socket <socket> --ids <ids>`: lá, o socket tem de
+/// ser um que o `previous` acharia (mesma pasta conferida, mesmo nome), e só
+/// morre algo se as vivas sem app ligado forem as `ids`. Senão nada morre e
+/// volta `remote.sessions_changed`, como no "Remover".
 pub(super) fn end(
     alias: &str,
     path: &str,
     socket: &str,
+    ids: &[Uuid],
     deadline: Duration,
 ) -> Result<u32, AppError> {
     let failed = |detail: String| {
@@ -103,15 +119,25 @@ pub(super) fn end(
     if !valid_socket(socket) {
         return Err(failed("socket fora do formato".into()));
     }
+    let ids = ids
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let command = format!(
-        "sh -c {} tyba-end-previous {} {}",
+        "sh -c {} tyba-end-previous {} {} {}",
         sh_quote(END_SCRIPT),
         sh_quote(path),
-        sh_quote(socket)
+        sh_quote(socket),
+        sh_quote(&ids)
     );
     let raw = locate::run_in(&crate::ssh::command::std_command, alias, &command, deadline)
         .map_err(|e| failed(e.to_string()))?;
-    parse_ended(&raw).ok_or_else(|| failed("resposta fora do formato".into()))
+    match parse_ended(&raw) {
+        Some(Ended { changed: true, .. }) => Err(AppError::new("remote.sessions_changed")),
+        Some(ended) => Ok(ended.killed),
+        None => Err(failed("resposta fora do formato".into())),
+    }
 }
 
 #[cfg(test)]
@@ -120,27 +146,56 @@ mod tests {
 
     #[test]
     fn the_previous_line_is_read_without_tolerance() {
-        let ok = b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock\",\"alive\":1,\"held\":0}]}\n";
+        let ok = b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock\",\"alive\":1,\"held\":0,\"ids\":[\"00000000-0000-0000-0000-000000000001\"]}]}\n";
         assert_eq!(
             parse_found(ok),
             Some(PreviousDaemon {
                 socket: "/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock".into(),
                 alive: 1,
                 held: 0,
+                ids: vec![Uuid::from_u128(1)],
             })
         );
         assert_eq!(parse_found(b"{\"previous\":[]}\n"), None);
-        // Nome que não é do v7, caminho relativo, campo a mais, duas linhas.
+        // Nome que não é do v7, caminho relativo, ids que não batem com as
+        // vivas, id que não é uuid, campo a mais, duas linhas.
         for bad in [
-            &b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v8-2.1.0.sock\",\"alive\":1,\"held\":0}]}\n"[..],
-            b"{\"previous\":[{\"socket\":\"daemon-v7-2.0.1.sock\",\"alive\":1,\"held\":0}]}\n",
+            &b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock\",\"alive\":1,\"held\":0}]}\n"[..],
+            b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock\",\"alive\":1,\"held\":0,\"ids\":[\"x\"]}]}\n",
+            b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v8-2.1.0.sock\",\"alive\":0,\"held\":1}]}\n",
+            b"{\"previous\":[{\"socket\":\"daemon-v7-2.0.1.sock\",\"alive\":0,\"held\":1}]}\n",
             b"{\"previous\":[],\"x\":1}\n",
             b"{\"previous\":[]}\n{\"previous\":[]}\n",
             b"{\"previous\":[]}",
         ] {
             assert_eq!(parse_found(bad), None, "{}", String::from_utf8_lossy(bad));
         }
-        assert_eq!(parse_ended(b"{\"killed\":2,\"held\":1}\n"), Some(2));
-        assert_eq!(parse_ended(b"{\"killed\":-1,\"held\":1}\n"), None);
+        let ended = |raw: &[u8]| parse_ended(raw).map(|e| (e.killed, e.changed));
+        assert_eq!(
+            ended(b"{\"killed\":2,\"held\":1,\"changed\":false}\n"),
+            Some((2, false))
+        );
+        assert_eq!(
+            ended(b"{\"killed\":0,\"held\":1,\"changed\":true}\n"),
+            Some((0, true))
+        );
+        assert_eq!(ended(b"{\"killed\":2,\"held\":1}\n"), None);
+        assert_eq!(
+            ended(b"{\"killed\":-1,\"held\":1,\"changed\":false}\n"),
+            None
+        );
+    }
+
+    /// Decisão 7: o primeiro com vivas sem app ligado vence o primeiro só
+    /// com ligadas.
+    #[test]
+    fn the_found_daemon_prefers_one_with_free_sessions() {
+        let raw = b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v7-2.0.0.sock\",\"alive\":0,\"held\":2,\"ids\":[]},{\"socket\":\"/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock\",\"alive\":3,\"held\":0,\"ids\":[\"00000000-0000-0000-0000-000000000001\",\"00000000-0000-0000-0000-000000000002\",\"00000000-0000-0000-0000-000000000003\"]}]}\n";
+        let found = parse_found(raw).unwrap();
+        assert_eq!(found.socket, "/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock");
+        assert_eq!(found.alive, 3);
+
+        let held_only = b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v7-2.0.0.sock\",\"alive\":0,\"held\":2,\"ids\":[]}]}\n";
+        assert_eq!(parse_found(held_only).unwrap().held, 2);
     }
 }

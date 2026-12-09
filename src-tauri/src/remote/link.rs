@@ -2262,7 +2262,7 @@ print("[notification:%d]" % code)
             fn previous(&self) -> Option<crate::remote::previous::PreviousDaemon> {
                 unreachable!()
             }
-            fn end_previous(&self, _: &str) -> Result<u32, AppError> {
+            fn end_previous(&self, _: &str, _: &[uuid::Uuid]) -> Result<u32, AppError> {
                 unreachable!()
             }
         }

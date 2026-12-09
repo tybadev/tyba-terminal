@@ -141,8 +141,8 @@ fn explicit_socket(socket: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("--socket precisa de uma pasta já privada (do usuário, 0700): {e}"))
 }
 
-/// `_remote previous` e `_remote end-previous --socket <s>` (SSH fase 2,
-/// decisão 7): o daemon v7 que segue vivo nas pastas de sempre do remoto.
+/// `_remote previous` e `_remote end-previous --socket <s> --ids <a,b,...>`
+/// (SSH fase 2, decisão 7): o daemon v7 que segue vivo nas pastas de sempre do remoto.
 /// Só as pastas padrão (a do remoto e a do TYBA de mesa): nunca um caminho
 /// de quem chama.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -157,8 +157,12 @@ fn previous(args: &[std::ffi::OsString]) -> i32 {
         [Some("previous")] => serde_json::json!({
             "previous": tyba_ptyd::remote_previous::find(&dirs)
         }),
-        [Some("end-previous"), Some("--socket"), Some(socket)] => {
-            match tyba_ptyd::remote_previous::end(&dirs, std::path::Path::new(socket)) {
+        [Some("end-previous"), Some("--socket"), Some(socket), Some("--ids"), Some(ids)] => {
+            let Some(ids) = tyba_ptyd::remote_previous::parse_ids(ids) else {
+                eprintln!("tyba-ptyd: --ids precisa de uuids separados por vírgula");
+                return 2;
+            };
+            match tyba_ptyd::remote_previous::end(&dirs, std::path::Path::new(socket), &ids) {
                 Ok(ended) => serde_json::json!(ended),
                 Err(e) => {
                     eprintln!("tyba-ptyd: {e}");
@@ -177,7 +181,7 @@ fn usage() -> i32 {
     eprintln!(
         "uso: tyba-ptyd _daemon [--socket <caminho>] | _remote ensure [--socket <caminho>] \
          | _remote bridge --socket <caminho> | _remote previous \
-         | _remote end-previous --socket <caminho> | _hook --observe | _hook --guard-only \
+         | _remote end-previous --socket <caminho> --ids <uuid,...> | _hook --observe | _hook --guard-only \
          | _jail -- <args> | _codex -- <args>"
     );
     2

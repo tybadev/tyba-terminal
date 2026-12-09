@@ -309,7 +309,12 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
               RemoteDaemon,
               { state: "installed" }
             >),
-            previous: { socket: "/tmp/tyba-channel-1000/daemon-v7-2.0.0.sock", alive: 1, held: 0 },
+            previous: {
+              socket: "/tmp/tyba-channel-1000/daemon-v7-2.0.0.sock",
+              alive: 1,
+              held: 0,
+              ids: ["00000000-0000-0000-0000-000000000001"],
+            },
           },
         },
       },
