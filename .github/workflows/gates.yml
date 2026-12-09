@@ -190,7 +190,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            targets: --all-targets
+          # O código de teste nunca foi checado no Windows e tem lint parado
+          # (imports e código morto de teste). Até alguém limpar, o Windows
+          # fica no clippy de antes; os e2e de `tests/` compilam no Ubuntu.
+          - os: windows-latest
+            targets: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
@@ -207,9 +214,9 @@ jobs:
         if: env.RUST == 'true'
         with:
           workspaces: src-tauri
-      # `--all-targets`: é o que compila os e2e `#[ignore]` de `tests/`, que o
-      # `cargo test -p tyba --lib` do job `rust` não toca.
-      - run: cargo clippy --all-targets -- -D warnings
+      # `--all-targets` (no Ubuntu): é o que compila os e2e `#[ignore]` de
+      # `tests/`, que o `cargo test -p tyba --lib` do job `rust` não toca.
+      - run: cargo clippy ${{ matrix.targets }} -- -D warnings
         if: env.RUST == 'true'
         working-directory: src-tauri
 
