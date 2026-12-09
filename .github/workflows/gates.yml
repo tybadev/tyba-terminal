@@ -124,7 +124,10 @@ jobs:
       - run: cargo clippy -- -D warnings
         if: env.RUST == 'true'
         working-directory: src-tauri
-      - run: cargo test
+      # Cerca de 60% da suíte é espera (PTY, processo, sleep), não CPU: com o
+      # padrão (uma thread por núcleo) o runner fica ocioso. Medido no Mac:
+      # 4 threads 160 s, 16 threads 57 s.
+      - run: cargo test -- --test-threads=12
         if: env.RUST == 'true' && matrix.os != 'windows-latest'
         working-directory: src-tauri
 
