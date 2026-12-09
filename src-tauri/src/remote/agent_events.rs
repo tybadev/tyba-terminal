@@ -74,10 +74,12 @@ static OS_GATE: LazyLock<OsNoticeGate> = LazyLock::new(OsNoticeGate::default);
 /// O que o evento muda: o estado em memória da sessão `Remote` deste host
 /// e, quando há aviso, a linha do Inbox (`record`). Devolve a sessão a
 /// emitir (se mudou) e o aviso do SO, se o `gate` deixa. Sessão que não é
-/// desta origem: nada.
+/// desta origem: nada. `now` é o instante do evento, para o `gate`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn settle(
     sessions: &SessionManager,
     gate: &OsNoticeGate,
+    now: Instant,
     record: impl FnOnce(&Notice),
     id: SessionId,
     host_id: &str,
@@ -89,7 +91,7 @@ pub(crate) fn settle(
     };
     let notice = notice.filter(|notice| {
         record(notice);
-        gate.admit(id, Instant::now())
+        gate.admit(id, now)
     });
     (changed, notice)
 }
@@ -115,6 +117,7 @@ fn deliver(app: &AppHandle, host_id: &str, id: SessionId, event: &AgentEvent, re
     let (changed, notice) = settle(
         &state.sessions,
         &OS_GATE,
+        Instant::now(),
         |notice| crate::notifications::record(app, |n| n.remote_agent(id, host_id, notice)),
         id,
         host_id,

@@ -1938,6 +1938,7 @@ mod tests {
         crate::remote::agent_events::settle(
             &n.sessions,
             &Default::default(),
+            std::time::Instant::now(),
             |notice| wrote = n.remote_agent(id, "h1", notice),
             id,
             "h1",
@@ -2025,6 +2026,8 @@ mod tests {
         use crate::status::remote_agent::RemoteEvent;
         let (n, store, session) = remote_center();
         let gate = crate::remote::agent_events::OsNoticeGate::default();
+        // Relógio fixo: a rajada inteira cai no mesmo instante.
+        let now = std::time::Instant::now();
         let ask = |tool: &str| {
             RemoteEvent::clean("PermissionRequest", None, Some(tool), false, None).unwrap()
         };
@@ -2033,6 +2036,7 @@ mod tests {
             let (_, notice) = crate::remote::agent_events::settle(
                 &n.sessions,
                 &gate,
+                now,
                 |notice| {
                     n.remote_agent(session.id, "h1", notice);
                 },
@@ -2043,18 +2047,16 @@ mod tests {
             );
             os += usize::from(notice.is_some());
         };
-        // A mesma espera 50 vezes: uma linha.
+        // A mesma espera 50 vezes: o teto da sessão segura as linhas.
         for _ in 0..50 {
             burst(&ask("Bash"));
-        }
-        assert_eq!(remote_rows(&store).len(), 1);
-        // Esperas que se alternam: o teto da sessão segura as linhas.
-        for i in 0..50 {
-            burst(&ask(if i % 2 == 0 { "Edit" } else { "Bash" }));
         }
         assert_eq!(remote_rows(&store).len(), SESSION_CAP as usize);
         // E o aviso do SO saiu uma vez no intervalo.
         assert_eq!(os, 1);
+        // Passado o intervalo, a próxima espera volta a avisar.
+        let later = now + crate::remote::agent_events::OS_NOTICE_INTERVAL;
+        assert!(gate.admit(session.id, later));
     }
 
     #[test]
@@ -2068,6 +2070,7 @@ mod tests {
         crate::remote::agent_events::settle(
             &n.sessions,
             &Default::default(),
+            std::time::Instant::now(),
             |notice| wrote = n.remote_agent(session.id, "h2", notice),
             session.id,
             "h2",

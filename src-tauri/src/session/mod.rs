@@ -981,6 +981,8 @@ impl SessionManager {
         ) {
             crate::history::forget_session_host(&id.to_string());
             crate::completion::binary::forget_reported(&id.to_string());
+            // O replay que o attach trouxe não tem a quem chegar.
+            self.pending_remote_agent.lock().remove(&id);
             return Err(e);
         }
         let title = info.label.clone().unwrap_or_else(|| alias.to_string());
@@ -1599,7 +1601,12 @@ impl SessionManager {
         host_id: &str,
     ) -> (Option<Session>, Vec<crate::status::remote_agent::Notice>) {
         let mut sessions = self.sessions.write();
-        let Some(p) = self.pending_remote_agent.lock().remove(&id) else {
+        let Some(p) = self
+            .pending_remote_agent
+            .lock()
+            .remove(&id)
+            .filter(|p| p.at.elapsed() < PENDING_REMOTE_AGENT_TTL)
+        else {
             return (None, Vec::new());
         };
         let Some(s) = sessions.get_mut(&id) else {
@@ -4899,6 +4906,40 @@ echo beta
         assert!(manager.get(remote.id).unwrap().remote_agent.is_some());
         manager.apply_status(remote.id, SessionStatus::Exited { code: 0 });
         assert!(manager.get(remote.id).unwrap().remote_agent.is_none());
+    }
+
+    /// O pendente que passou do TTL não é adotado: é de um "Abrir" que não
+    /// chegou ao registro.
+    #[test]
+    fn an_expired_pending_agent_is_not_adopted() {
+        use crate::status::remote_agent::RemoteEvent;
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let remote = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        let ask = RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        assert!(manager
+            .apply_remote_agent(remote.id, "h1", &ask, true)
+            .is_none());
+        let old = std::time::Instant::now()
+            .checked_sub(PENDING_REMOTE_AGENT_TTL + std::time::Duration::from_secs(1))
+            .unwrap();
+        manager
+            .pending_remote_agent
+            .lock()
+            .get_mut(&remote.id)
+            .unwrap()
+            .at = old;
+        manager.sessions.write().insert(remote.id, remote.clone());
+        let (changed, notices) = manager.adopt_remote_agent(remote.id, "h1");
+        assert!(changed.is_none());
+        assert!(notices.is_empty());
+        assert!(manager.get(remote.id).unwrap().remote_agent.is_none());
+        assert!(manager.pending_remote_agent.lock().is_empty());
     }
 
     /// R2 bloco 5: a aba de host que caiu já não tem PTY no pool; fechá-la

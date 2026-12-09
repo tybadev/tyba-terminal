@@ -104,14 +104,29 @@ fn clean_ident(raw: &str) -> Option<String> {
     ok.then_some(kept)
 }
 
+/// Branco Unicode que a tela desenha como espaço: vira espaço ASCII antes
+/// da primeira redação, senão esconde o cabeçalho PEM (`PRIVATE<NBSP>KEY`).
+fn unicode_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
 /// O resumo: sem os invisíveis e os `\r` (um deles no meio do cabeçalho
-/// PEM o esconderia da redação) mas com os `\n` e as tabulações, redigido;
+/// PEM o esconderia da redação), com os brancos Unicode virados espaço e os
+/// `\n` e as tabulações mantidos, redigido;
 /// depois sem controle, brancos juntos, redigido de novo (juntar linhas pode
 /// unir as duas metades de um segredo) e cortado em [`SUMMARY_MAX_CHARS`].
 pub fn clean_summary(raw: &str) -> Option<String> {
     let visible: String = raw
         .chars()
-        .filter(|c| matches!(c, '\n' | '\t') || !hidden(*c))
+        .filter_map(|c| match c {
+            '\n' | '\t' => Some(c),
+            c if unicode_space(c) => Some(' '),
+            c if hidden(c) => None,
+            c => Some(c),
+        })
         .collect();
     let first = redact(&visible);
     let plain: String = first
@@ -149,12 +164,6 @@ pub struct RemoteAgent {
     pub note: Option<String>,
     #[serde(skip)]
     subagents: u32,
-    /// Houve evento de subagente depois do último evento do fio principal.
-    /// O `Stop` do fio principal só fica segurado assim: o daemon coalesce e
-    /// pode perder um `SubagentStop`, e um subagente que já acabou não volta
-    /// a falar depois do pai.
-    #[serde(skip)]
-    subagent_active: bool,
     /// O resumo do `Stop` segurado enquanto há subagente.
     #[serde(skip)]
     held_summary: Option<String>,
@@ -171,7 +180,6 @@ impl RemoteAgent {
             subagents_working: false,
             note: None,
             subagents: 0,
-            subagent_active: false,
             held_summary: None,
             notified: false,
         }
@@ -217,19 +225,14 @@ pub fn step(
         st.note = note.map(str::to_string);
     }
     // Prompt novo ou sessão nova: nenhum subagente do turno anterior conta.
+    // É também a saída de um `SubagentStop` que o daemon perdeu ao
+    // coalescer: a aba fica "trabalhando" até o próximo prompt, o que custa
+    // menos que um "terminou" falso em todo subagente em background.
     if matches!(
         ev.hook_event_name.as_str(),
         "UserPromptSubmit" | "SessionStart"
     ) {
         st.subagents = 0;
-        st.subagent_active = false;
-    }
-    // O replay é estado guardado, não um começo ou fim novo: nunca mexe no
-    // contador.
-    if !replay {
-        st.subagent_active = ev.subagent
-            || matches!(signal, Some(AgentSignal::SubagentStarted))
-            || (st.subagent_active && !matches!(signal, Some(AgentSignal::Working)));
     }
     let mut notice = None;
     if ev.hook_event_name == "PermissionRequest" {
@@ -252,14 +255,12 @@ pub fn step(
                 st.subagents_working = false;
             }
         }
-        Some(AgentSignal::TurnEnded) if st.subagents > 0 && st.subagent_active => {
+        Some(AgentSignal::TurnEnded) if st.subagents > 0 => {
             st.status = SessionStatus::Running;
             st.subagents_working = true;
             st.held_summary = ev.summary.clone();
         }
         Some(AgentSignal::TurnEnded) => {
-            st.subagents = 0;
-            st.subagent_active = false;
             st.status = SessionStatus::Idle {
                 summary: ev.summary.clone(),
             };
@@ -324,14 +325,14 @@ pub fn step(
     }
     // Escolha 13: o que vem no religar só avisa se é uma espera que este
     // app ainda não avisou; o resto só muda o estado. A marca vale enquanto
-    // a mesma espera (status, tipo e ferramenta) continua — e vale também ao
-    // vivo: a mesma espera repetida, sem um evento que saia dela no meio,
-    // não avisa de novo (rajada forjada no servidor).
+    // a mesma espera (status, tipo e ferramenta) continua. Ao vivo toda
+    // espera avisa: o daemon coalesce e pode perder o evento que saiu da
+    // anterior; a rajada fica com o teto do Inbox e o intervalo do aviso.
     let already =
         prev.is_some_and(|p| p.notified && p.status == st.status && p.tool_name == st.tool_name);
     st.notified = already;
     let notice = match notice {
-        Some(n) if n.is_wait() => (!already).then_some(n),
+        Some(n) if n.is_wait() => (!replay || !already).then_some(n),
         Some(n) => (!replay).then_some(n),
         None => None,
     };
@@ -618,50 +619,45 @@ mod tests {
             let out = clean_summary(&raw).unwrap_or_default();
             assert!(!out.contains("SYNTHETICFAKE"), "{sneak:?}: {out}");
         }
+        // Branco Unicode no lugar do espaço do cabeçalho.
+        for space in ['\u{00A0}', '\u{2007}', '\u{202F}', '\u{205F}'] {
+            let raw = format!(
+                "-----BEGIN PRIVATE{space}KEY-----\n{lines}-----END PRIVATE{space}KEY-----\n"
+            );
+            let out = clean_summary(&raw).unwrap_or_default();
+            assert!(!out.contains("SYNTHETICFAKE"), "{space:?}: {out}");
+        }
     }
 
-    /// O gate do bloco 7: uma rajada da mesma espera vira um aviso só.
+    /// Subagente em background: o `PostToolUse(Task)` do pai chega logo
+    /// depois do `SubagentStart`, e o `Stop` do pai segue segurado até o
+    /// `SubagentStop`.
     #[test]
-    fn the_same_live_wait_repeated_notifies_once() {
-        let ask = with("PermissionRequest", |e| e.tool_name = Some("Bash".into()));
-        let needs = with("Notification", |e| {
-            e.notification_type = Some("agent_needs_input".into())
-        });
-        let (_, notices) = run(&vec![ask.clone(); 50]);
-        assert_eq!(notices.len(), 1);
-        let (_, notices) = run(&vec![needs; 50]);
-        assert_eq!(notices.len(), 1);
-        // Outra ferramenta é outra espera; sair dela no meio também reabre.
-        let other = with("PermissionRequest", |e| e.tool_name = Some("Edit".into()));
-        let (_, notices) = run(&[ask.clone(), other, ask.clone(), ev("PostToolUse"), ask]);
-        assert_eq!(notices.len(), 4);
-    }
-
-    /// O daemon coalesce e pode perder o `SubagentStop`: o `Stop` do fio
-    /// principal que chega depois de o pai voltar a falar não fica segurado.
-    #[test]
-    fn a_lost_subagent_stop_does_not_hold_the_turn_forever() {
+    fn a_background_subagent_holds_the_parents_stop_until_it_ends() {
+        let task = |name: &str| with(name, |e| e.tool_name = Some("Task".into()));
         let sub_start = with("SubagentStart", |e| e.subagent = true);
-        let sub_tool = with("PreToolUse", |e| e.subagent = true);
+        let sub_stop = with("SubagentStop", |e| e.subagent = true);
         let stop = with("Stop", |e| e.summary = Some("feito".into()));
         let (st, notices) = run(&[
             ev("UserPromptSubmit"),
-            ev("PreToolUse"),
-            sub_start,
-            sub_tool,
-            // o SubagentStop se perdeu; o pai segue
-            ev("PostToolUse"),
+            task("PreToolUse"),
+            sub_start.clone(),
+            task("PostToolUse"),
             stop.clone(),
         ]);
+        let st = st.unwrap();
+        assert_eq!(st.status, SessionStatus::Running);
+        assert!(st.subagents_working);
+        assert!(notices.is_empty());
+        let (st, notice) = step(Some(&st), &sub_stop, false);
         assert_eq!(
             st.unwrap().status,
             SessionStatus::Idle {
                 summary: Some("feito".into())
             }
         );
-        assert_eq!(notices.len(), 1);
-        // E o prompt seguinte zera o contador que ficou.
-        let sub_start = with("SubagentStart", |e| e.subagent = true);
+        assert!(matches!(notice, Some(Notice::TurnEnded { .. })));
+        // Um `SubagentStop` perdido: o próximo prompt zera o contador.
         let (st, _) = run(&[
             ev("UserPromptSubmit"),
             sub_start,
