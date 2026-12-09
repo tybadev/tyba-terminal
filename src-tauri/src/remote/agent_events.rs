@@ -71,59 +71,122 @@ impl OsNoticeGate {
 
 static OS_GATE: LazyLock<OsNoticeGate> = LazyLock::new(OsNoticeGate::default);
 
-/// O que o Inbox faz com o evento: a espera remota aberta saiu
-/// (`Settle`: a linha pendente deixa de estar) e o aviso novo (`Notice`).
-pub(crate) enum Inbox<'a> {
-    Settle,
-    Notice(&'a Notice),
+/// O que o evento deixou para o Inbox e o aviso do SO. Vai à fila
+/// ([`enqueue`]): a thread de leitura do PTY não grava no SQLite.
+pub(crate) struct Settled {
+    /// A espera remota aberta saiu: a linha pendente deixa de estar.
+    pub left_wait: bool,
+    /// O aviso novo.
+    pub notice: Option<Notice>,
+    /// O evento é o estado guardado entregue no `attach`.
+    pub replay: bool,
 }
 
-/// O que o evento muda: o estado em memória da sessão `Remote` deste host
-/// e o Inbox (`record`: primeiro a espera que saiu, depois o aviso). Devolve a sessão a
-/// emitir (se mudou) e o aviso do SO, se o `gate` deixa. Sessão que não é
-/// desta origem: nada. `now` é o instante do evento, para o `gate`.
-#[allow(clippy::too_many_arguments)]
+/// O que o evento muda no estado em memória da sessão `Remote` deste host.
+/// Devolve a sessão a emitir (se mudou) e o que fica para o Inbox. Sessão
+/// que não é desta origem: `None`.
 pub(crate) fn settle(
     sessions: &SessionManager,
-    gate: &OsNoticeGate,
-    now: Instant,
-    mut record: impl FnMut(Inbox<'_>),
     id: SessionId,
     host_id: &str,
     event: &RemoteEvent,
     replay: bool,
-) -> (Option<Session>, Option<Notice>) {
-    let Some((changed, notice, left_wait)) =
-        sessions.apply_remote_agent(id, host_id, event, replay)
-    else {
-        return (None, None);
-    };
-    if left_wait {
-        record(Inbox::Settle);
+) -> Option<(Option<Session>, Settled)> {
+    let (changed, notice, left_wait) = sessions.apply_remote_agent(id, host_id, event, replay)?;
+    Some((
+        changed,
+        Settled {
+            left_wait,
+            notice,
+            replay,
+        },
+    ))
+}
+
+/// O Inbox (primeiro a espera que saiu, depois o aviso) e o aviso do SO, se
+/// o `gate` deixa. Devolve se o Inbox mudou e o aviso do SO. Roda na fila.
+/// `now` é o instante do aviso, para o `gate`.
+///
+/// Escolha 13 depois de reiniciar o app: a memória do que já foi avisado
+/// morreu com o app, e o replay de uma espera que a última linha remota da
+/// sessão já avisou não avisa de novo — só a reabre em "Precisa de você".
+pub(crate) fn write_inbox(
+    n: &crate::notifications::Notifications,
+    gate: &OsNoticeGate,
+    now: Instant,
+    id: SessionId,
+    host_id: &str,
+    settled: Settled,
+) -> (bool, Option<Notice>) {
+    let mut wrote = false;
+    if settled.left_wait {
+        wrote |= n.remote_waits_settled(id);
     }
-    let notice = notice.filter(|notice| {
-        record(Inbox::Notice(notice));
-        gate.admit(id, now)
-    });
-    (changed, notice)
+    let Some(notice) = settled.notice else {
+        return (wrote, None);
+    };
+    if settled.replay && notice.is_wait() && n.remote_wait_reopened(id, &notice) {
+        return (true, None);
+    }
+    wrote |= n.remote_agent(id, host_id, &notice);
+    (wrote, gate.admit(id, now).then_some(notice))
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// A fila do Inbox remoto: uma thread só, na ordem de chegada. O que o PTY
+/// leu de uma sessão chega ao SQLite na mesma ordem, e a thread de leitura
+/// só põe na fila. Sem teto: o daemon já limita os eventos por PTY.
+static QUEUE: LazyLock<std::sync::mpsc::Sender<Job>> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let _ = std::thread::Builder::new()
+        .name("remote-agent-inbox".into())
+        .spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+    tx
+});
+
+/// Põe `job` na fila do Inbox remoto, atrás do que já está lá.
+pub(crate) fn enqueue(job: impl FnOnce() + Send + 'static) {
+    let _ = QUEUE.send(Box::new(job));
+}
+
+/// O PTY da aba de host saiu: a espera remota aberta no Inbox deixa de
+/// estar, pela fila (depois dos avisos que ainda estão nela).
+pub fn waits_settled(app: &AppHandle, id: SessionId) {
+    let app = app.clone();
+    enqueue(move || crate::notifications::record(&app, |n| n.remote_waits_settled(id)));
 }
 
 /// Os avisos que o replay guardado antes do registro deixou (o "Abrir":
 /// o replay chega antes de a sessão existir aqui), pelo mesmo caminho.
 /// `waiting`: a aba ainda espera depois do replay; senão uma espera que
 /// ficou pendente no Inbox (de antes do "Abrir") deixa de estar.
-pub fn adopted(app: &AppHandle, id: SessionId, host_id: &str, notices: Vec<Notice>, waiting: bool) {
-    if !waiting {
-        crate::notifications::record(app, |n| n.remote_waits_settled(id));
-    }
-    for notice in notices {
-        crate::notifications::record(app, |n| n.remote_agent(id, host_id, &notice));
-        if OS_GATE.admit(id, Instant::now()) {
-            let app = app.clone();
-            let host_id = host_id.to_string();
-            std::thread::spawn(move || notify(&app, &host_id, id, &notice));
+pub fn adopted(
+    app: &AppHandle,
+    id: SessionId,
+    host_id: &str,
+    notices: Vec<(Notice, bool)>,
+    waiting: bool,
+) {
+    let app = app.clone();
+    let host_id = host_id.to_string();
+    enqueue(move || {
+        if !waiting {
+            crate::notifications::record(&app, |n| n.remote_waits_settled(id));
         }
-    }
+        for (notice, replay) in notices {
+            let settled = Settled {
+                left_wait: false,
+                notice: Some(notice),
+                replay,
+            };
+            inbox(&app, &host_id, id, settled);
+        }
+    });
 }
 
 fn deliver(app: &AppHandle, host_id: &str, id: SessionId, event: &AgentEvent, replay: bool) {
@@ -131,23 +194,32 @@ fn deliver(app: &AppHandle, host_id: &str, id: SessionId, event: &AgentEvent, re
         return;
     };
     let state = app.state::<crate::AppState>();
-    let (changed, notice) = settle(
-        &state.sessions,
-        &OS_GATE,
-        Instant::now(),
-        |op| crate::notifications::record(app, |n| n.remote_inbox(id, host_id, op)),
-        id,
-        host_id,
-        &event,
-        replay,
-    );
+    let Some((changed, settled)) = settle(&state.sessions, id, host_id, &event, replay) else {
+        return;
+    };
     if let Some(session) = changed {
         crate::session::emit_status(app, &session);
     }
+    if !settled.left_wait && settled.notice.is_none() {
+        return;
+    }
+    // O SQLite e o aviso do SO saem fora da thread de leitura do PTY.
+    let app = app.clone();
+    let host_id = host_id.to_string();
+    enqueue(move || inbox(&app, &host_id, id, settled));
+}
+
+/// Na fila: o Inbox e, se sai, o aviso do SO (numa thread à parte).
+fn inbox(app: &AppHandle, host_id: &str, id: SessionId, settled: Settled) {
+    let mut notice = None;
+    crate::notifications::record(app, |n| {
+        let (wrote, out) = write_inbox(n, &OS_GATE, Instant::now(), id, host_id, settled);
+        notice = out;
+        wrote
+    });
     let Some(notice) = notice else {
         return;
     };
-    // O aviso do SO sai fora da thread de leitura do PTY.
     let app = app.clone();
     let host_id = host_id.to_string();
     std::thread::spawn(move || notify(&app, &host_id, id, &notice));
@@ -305,6 +377,31 @@ mod tests {
         assert_eq!(clean(&raw).unwrap().tool_name, None);
         raw.tool_name = Some("x".repeat(tyba_ptyd::protocol::MAX_AGENT_NAME_BYTES + 1));
         assert_eq!(clean(&raw), None);
+    }
+
+    /// A fila guarda a ordem de chegada, e quem põe nela não espera o
+    /// trabalho (a thread de leitura do PTY).
+    #[test]
+    fn the_inbox_queue_keeps_the_order_and_does_not_block() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        enqueue(move || {
+            let _ = hold.recv_timeout(Duration::from_secs(10));
+        });
+        let started = Instant::now();
+        for i in 0..100 {
+            let tx = tx.clone();
+            enqueue(move || tx.send(i).unwrap());
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "enqueue esperou o trabalho"
+        );
+        release.send(()).unwrap();
+        let got: Vec<i32> = (0..100)
+            .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        assert_eq!(got, (0..100).collect::<Vec<_>>());
     }
 
     /// Como o `StopFailure` local: a falha é pedido, não "terminou".
