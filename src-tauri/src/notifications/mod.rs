@@ -615,8 +615,10 @@ impl Notifications {
     /// O aviso do agente de uma aba de host (SSH fase 2, bloco 7), nas
     /// mesmas transições do local: espera (permissão, "precisa de você"), fim
     /// de turno e falha. O resumo já chega limpo e redigido (o mesmo texto
-    /// do aviso do SO) e é redigido de novo ao gravar. Espera não passa pelo
-    /// teto, como todo pedido; nunca fica `pending` (ninguém decide daqui).
+    /// do aviso do SO) e é redigido de novo ao gravar. Toda linha remota,
+    /// pedido inclusive, passa pelo teto da sessão: um processo no servidor
+    /// pode mandar espera em laço, e a linha nunca fica `pending` (ninguém
+    /// decide daqui), então o teto não perde decisão.
     pub fn remote_agent(
         &self,
         session_id: SessionId,
@@ -659,11 +661,7 @@ impl Notifications {
             event: event.to_string(),
             tool_name: tool_name.map(|t| redacted(&t)),
         });
-        if category == NotificationCategory::Request {
-            self.insert(&e)
-        } else {
-            self.insert_capped(&e)
-        }
+        self.insert_capped(&e)
     }
 
     /// `agent://alert` `stop_failure`. `reason` é o motivo fixo em pt-BR do
@@ -1939,6 +1937,7 @@ mod tests {
         let mut wrote = false;
         crate::remote::agent_events::settle(
             &n.sessions,
+            &Default::default(),
             |notice| wrote = n.remote_agent(id, "h1", notice),
             id,
             "h1",
@@ -2019,6 +2018,45 @@ mod tests {
         assert_eq!(remote_rows(&store).len(), 1);
     }
 
+    /// O gate do bloco 7: um processo no servidor mandando pedido em laço
+    /// (8/s, o teto do daemon) não vira uma linha e um aviso por evento.
+    #[test]
+    fn rajada_de_pedidos_remotos_tem_teto_de_linhas_e_de_avisos() {
+        use crate::status::remote_agent::RemoteEvent;
+        let (n, store, session) = remote_center();
+        let gate = crate::remote::agent_events::OsNoticeGate::default();
+        let ask = |tool: &str| {
+            RemoteEvent::clean("PermissionRequest", None, Some(tool), false, None).unwrap()
+        };
+        let mut os = 0;
+        let mut burst = |event: &RemoteEvent| {
+            let (_, notice) = crate::remote::agent_events::settle(
+                &n.sessions,
+                &gate,
+                |notice| {
+                    n.remote_agent(session.id, "h1", notice);
+                },
+                session.id,
+                "h1",
+                event,
+                false,
+            );
+            os += usize::from(notice.is_some());
+        };
+        // A mesma espera 50 vezes: uma linha.
+        for _ in 0..50 {
+            burst(&ask("Bash"));
+        }
+        assert_eq!(remote_rows(&store).len(), 1);
+        // Esperas que se alternam: o teto da sessão segura as linhas.
+        for i in 0..50 {
+            burst(&ask(if i % 2 == 0 { "Edit" } else { "Bash" }));
+        }
+        assert_eq!(remote_rows(&store).len(), SESSION_CAP as usize);
+        // E o aviso do SO saiu uma vez no intervalo.
+        assert_eq!(os, 1);
+    }
+
     #[test]
     fn id_desconhecido_ou_de_outro_host_nao_grava_nada() {
         use crate::status::remote_agent::RemoteEvent;
@@ -2029,6 +2067,7 @@ mod tests {
         let mut wrote = false;
         crate::remote::agent_events::settle(
             &n.sessions,
+            &Default::default(),
             |notice| wrote = n.remote_agent(session.id, "h2", notice),
             session.id,
             "h2",

@@ -15,7 +15,9 @@
 //! transcript, payload cru, comando ou caminho; nada lê caminho local,
 //! escreve no PTY ou abre fila de prompts. Todo evento é aviso, nunca ação.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 use tyba_ptyd::protocol::AgentEvent;
@@ -29,8 +31,10 @@ pub fn sink(app: AppHandle, host_id: String) -> crate::daemon::client::AgentSink
     Arc::new(move |id, event, replay| deliver(&app, &host_id, id, &event, replay))
 }
 
-/// Os campos da decisão 8, limpos.
+/// Os campos da decisão 8, limpos. Evento que passa dos tetos do protocolo
+/// ([`AgentEvent::check`]) não vale.
 pub fn clean(event: &AgentEvent) -> Option<RemoteEvent> {
+    event.check().ok()?;
     RemoteEvent::clean(
         &event.hook_event_name,
         event.notification_type.as_deref(),
@@ -40,11 +44,40 @@ pub fn clean(event: &AgentEvent) -> Option<RemoteEvent> {
     )
 }
 
+/// Intervalo mínimo entre dois avisos do SO da mesma aba de host. O que
+/// cai no intervalo fica só no Inbox (que tem o teto por sessão): um
+/// processo no servidor em laço não vira uma enxurrada de avisos.
+pub const OS_NOTICE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// O último aviso do SO de cada sessão remota.
+#[derive(Default)]
+pub struct OsNoticeGate {
+    last: parking_lot::Mutex<HashMap<SessionId, Instant>>,
+}
+
+impl OsNoticeGate {
+    /// O aviso desta sessão pode sair agora? Conta se puder. Só guarda as
+    /// sessões ainda dentro do intervalo.
+    pub fn admit(&self, id: SessionId, now: Instant) -> bool {
+        let mut last = self.last.lock();
+        last.retain(|_, at| now.duration_since(*at) < OS_NOTICE_INTERVAL);
+        if last.contains_key(&id) {
+            return false;
+        }
+        last.insert(id, now);
+        true
+    }
+}
+
+static OS_GATE: LazyLock<OsNoticeGate> = LazyLock::new(OsNoticeGate::default);
+
 /// O que o evento muda: o estado em memória da sessão `Remote` deste host
 /// e, quando há aviso, a linha do Inbox (`record`). Devolve a sessão a
-/// emitir (se mudou) e o aviso. Sessão que não é desta origem: nada.
+/// emitir (se mudou) e o aviso do SO, se o `gate` deixa. Sessão que não é
+/// desta origem: nada.
 pub(crate) fn settle(
     sessions: &SessionManager,
+    gate: &OsNoticeGate,
     record: impl FnOnce(&Notice),
     id: SessionId,
     host_id: &str,
@@ -54,10 +87,24 @@ pub(crate) fn settle(
     let Some((changed, notice)) = sessions.apply_remote_agent(id, host_id, event, replay) else {
         return (None, None);
     };
-    if let Some(notice) = &notice {
+    let notice = notice.filter(|notice| {
         record(notice);
-    }
+        gate.admit(id, Instant::now())
+    });
     (changed, notice)
+}
+
+/// Os avisos que o replay guardado antes do registro deixou (o "Abrir":
+/// o replay chega antes de a sessão existir aqui), pelo mesmo caminho.
+pub fn adopted(app: &AppHandle, id: SessionId, host_id: &str, notices: Vec<Notice>) {
+    for notice in notices {
+        crate::notifications::record(app, |n| n.remote_agent(id, host_id, &notice));
+        if OS_GATE.admit(id, Instant::now()) {
+            let app = app.clone();
+            let host_id = host_id.to_string();
+            std::thread::spawn(move || notify(&app, &host_id, id, &notice));
+        }
+    }
 }
 
 fn deliver(app: &AppHandle, host_id: &str, id: SessionId, event: &AgentEvent, replay: bool) {
@@ -67,6 +114,7 @@ fn deliver(app: &AppHandle, host_id: &str, id: SessionId, event: &AgentEvent, re
     let state = app.state::<crate::AppState>();
     let (changed, notice) = settle(
         &state.sessions,
+        &OS_GATE,
         |notice| crate::notifications::record(app, |n| n.remote_agent(id, host_id, notice)),
         id,
         host_id,
@@ -109,8 +157,9 @@ fn notify(app: &AppHandle, host_id: &str, id: SessionId, notice: &Notice) {
 
 /// O texto do aviso (escolha 12): título "claude pede permissão · host",
 /// corpo "sessão · ferramenta · …". Permissão e "precisa de você" são
-/// pedido (`Request`, o mesmo interruptor do prompt nativo, sem "Negar");
-/// fim de turno e falha são `Done`. Quem redige é o `notify_native_shown`.
+/// pedido (`Request`, o mesmo interruptor do prompt nativo, sem "Negar"),
+/// e a falha também, como o `StopFailure` local; fim de turno é `Done`.
+/// Quem redige é o `notify_native_shown`.
 pub fn notice_text(notice: &Notice, host: &str, session: &str) -> (NotifyKind, String, String) {
     let join = |parts: &[Option<&str>]| {
         parts
@@ -143,7 +192,7 @@ pub fn notice_text(notice: &Notice, host: &str, session: &str) -> (NotifyKind, S
             join(&[Some(session), quoted(summary).as_deref()]),
         ),
         Notice::TurnFailed { reason } => (
-            NotifyKind::Done,
+            NotifyKind::Request,
             format!("claude parou · {host}"),
             join(&[Some(session), Some(reason)]),
         ),
@@ -211,5 +260,28 @@ mod tests {
         assert_eq!(ev.notification_type.as_deref(), Some("agent_needs_input"));
         assert_eq!(ev.summary.as_deref(), Some("ok fim"));
         assert_eq!(clean(&event("\u{200B}")), None);
+    }
+
+    #[test]
+    fn a_tool_name_that_is_a_sentence_is_dropped_and_oversize_fails_check() {
+        let mut raw = event("PermissionRequest");
+        raw.tool_name = Some("Bash rode isto agora".into());
+        assert_eq!(clean(&raw).unwrap().tool_name, None);
+        raw.tool_name = Some("x".repeat(tyba_ptyd::protocol::MAX_AGENT_NAME_BYTES + 1));
+        assert_eq!(clean(&raw), None);
+    }
+
+    /// Como o `StopFailure` local: a falha é pedido, não "terminou".
+    #[test]
+    fn a_failed_turn_is_a_request_notice() {
+        let (kind, title, _) = notice_text(
+            &Notice::TurnFailed {
+                reason: "limite de uso atingido",
+            },
+            "build-01",
+            "exemplo",
+        );
+        assert_eq!(kind, NotifyKind::Request);
+        assert_eq!(title, "claude parou · build-01");
     }
 }

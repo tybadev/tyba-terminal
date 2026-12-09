@@ -148,9 +148,15 @@ export function hiddenApprovalIds(params: {
 
 export type NotificationFilter = "all" | "requests" | "errors" | "done";
 
-/** Pedido (do TYBA ou do prompt nativo do Claude). */
+/** Pedido (do TYBA ou do prompt nativo do Claude), e a espera do agente de
+ *  uma aba de host (permissão, "precisa de você"). A remota nunca fica
+ *  pendente nem tem "Negar": é pedido só no glifo e no filtro. */
 export function isRequestKind(e: NotificationEntry): boolean {
-  return e.kind === "approval" || e.kind === "native_approval";
+  return (
+    e.kind === "approval" ||
+    e.kind === "native_approval" ||
+    (e.kind === "remote_agent" && e.category === "request")
+  );
 }
 
 /** Pedido do TYBA pendente aparece ao vivo em "Precisa de você" (vem de
