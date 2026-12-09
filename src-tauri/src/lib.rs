@@ -3282,6 +3282,30 @@ async fn remote_daemon_install(
     .await
 }
 
+/// "Encerrar daemon anterior" (SSH fase 2, decisão 7), depois da
+/// confirmação: as sessões do daemon v7 do host, pelo protocolo dele.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_end_previous(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || {
+        crate::remote::flow::end_previous(&app, &store, &host_id, &alias)
+    })
+    .await
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_end_previous(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(remote_daemon_unsupported())
+}
+
 /// "Remover do servidor": encerra as sessões do daemon, apaga a pasta e
 /// zera o consentimento.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -14854,6 +14878,7 @@ pub fn run() {
             remote_daemon_check,
             remote_daemon_install,
             remote_daemon_remove,
+            remote_daemon_end_previous,
             remote_daemon_consent,
             remote_daemon_quiet,
             ssh_typed_prefs,

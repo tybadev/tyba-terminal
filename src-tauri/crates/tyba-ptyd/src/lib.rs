@@ -38,6 +38,8 @@ pub mod protocol;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod remote;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod remote_previous;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod run;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod server;

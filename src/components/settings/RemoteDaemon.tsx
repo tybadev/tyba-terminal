@@ -333,6 +333,93 @@ export function lingerCommand(user: string | null): string {
   return user ? `loginctl enable-linger ${user}` : "loginctl enable-linger";
 }
 
+/** O daemon anterior (v7) que segue vivo no host (quadro SshAgenteRemoto,
+ * S4, decisão 7): o aviso com a contagem e "Encerrar daemon anterior". */
+export function PreviousDaemonNote({
+  alias,
+  daemon,
+  busy,
+  onEnd,
+}: {
+  alias: string;
+  daemon: RemoteHostDaemon | undefined;
+  busy: boolean;
+  onEnd: () => void;
+}) {
+  const { t } = useTranslation();
+  const d = daemon?.checked?.daemon;
+  const previous = d?.state === "installed" ? d.previous : undefined;
+  if (!previous || previous.alive === 0) return null;
+  return (
+    <div className="flex items-center gap-2 text-[12.5px] leading-[18px] text-tyba-text-muted">
+      <Warning size={14} className="shrink-0 text-tyba-amber" />
+      <span className="flex-1">
+        {t("remoteDaemonPreviousNote", { host: alias, count: previous.alive })}
+      </span>
+      <Button type="button" variant="destructive" className={SM} onClick={onEnd} disabled={busy}>
+        {t("remoteDaemonPreviousEnd")}
+      </Button>
+    </div>
+  );
+}
+
+/** A confirmação do "Encerrar daemon anterior": nada morre sem ela. */
+export function EndPreviousDialog({
+  alias,
+  daemon,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  alias: string;
+  daemon: RemoteHostDaemon | undefined;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useTranslation();
+  const d = daemon?.checked?.daemon;
+  const previous = d?.state === "installed" ? d.previous : undefined;
+  const alive = previous?.alive ?? 0;
+  const held = previous?.held ?? 0;
+  return (
+    <Dialog open onOpenChange={(open) => !open && onCancel()}>
+      <DialogContent
+        role="alertdialog"
+        showCloseButton={false}
+        className={`grid w-[460px] max-w-[460px] gap-2.5 rounded-[14px] px-[22px] pt-[22px] pb-[18px] ${PLATE} ${PLATE_LINE} ${PLATE_ACRYLIC}`}
+      >
+        <DialogTitle className="m-0 text-[16px] leading-[22px] font-bold">
+          {t("remoteDaemonPreviousTitle", { host: alias })}
+        </DialogTitle>
+        <DialogDescription asChild>
+          <div className="grid gap-2.5 text-[13px] leading-5 text-tyba-text-muted">
+            <p className="m-0">
+              {t("remoteDaemonPreviousBody", { host: alias, count: alive })}
+              {held > 0 && ` ${t("remoteDaemonPreviousHeld", { count: held })}`}
+            </p>
+          </div>
+        </DialogDescription>
+        <div className="mt-2 flex justify-end gap-2">
+          <Button type="button" variant="outline" size="sm" autoFocus onClick={onCancel}>
+            {t("cancel")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive"
+            className="border-transparent bg-tyba-red text-white shadow-none hover:bg-tyba-red/90"
+            onClick={onConfirm}
+            disabled={busy || alive === 0}
+          >
+            {t("remoteDaemonPreviousEnd")}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 /** A confirmação do "Remover do servidor" (quadro 2b). */
 export function RemoveDaemonDialog({
   alias,

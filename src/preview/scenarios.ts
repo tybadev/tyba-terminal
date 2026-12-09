@@ -7,7 +7,7 @@ import { EditorView } from "@codemirror/view";
 import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
-import type { NotificationEntry, RemoteAgent, Session } from "../lib/ipc";
+import type { NotificationEntry, RemoteAgent, RemoteDaemon, Session } from "../lib/ipc";
 import { seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
 import { DESIGN_MARKS, DESIGN_PAGE } from "./fixtures-design";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
@@ -295,7 +295,26 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
     ...agentTab({ remote_agent: remoteAgent(ASKING) }),
     notifications: REMOTE_NOTES,
   },
-  "agent-remote-settings": AGENT_SETUP,
+  // S4 com o daemon anterior (v7) vivo ao lado, com 1 sessão.
+  "agent-remote-settings": {
+    ...AGENT_SETUP,
+    remoteDaemons: {
+      ...REMOTE_DAEMONS,
+      "host-build": {
+        ...REMOTE_DAEMONS["host-build"],
+        checked: {
+          ...REMOTE_DAEMONS["host-build"].checked!,
+          daemon: {
+            ...(REMOTE_DAEMONS["host-build"].checked!.daemon as Extract<
+              RemoteDaemon,
+              { state: "installed" }
+            >),
+            previous: { socket: "/tmp/tyba-channel-1000/daemon-v7-2.0.0.sock", alive: 1, held: 0 },
+          },
+        },
+      },
+    },
+  },
   files: {
     workspace: "ws-tyba-terminal",
     files: {

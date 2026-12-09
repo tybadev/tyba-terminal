@@ -1509,6 +1509,10 @@ export type RemoteDaemon =
       linger: boolean | null;
       link: "forwarded" | "bridged" | null;
       sessions: RemoteSession[] | null;
+      /** Um daemon anterior (protocolo v7) vivo no host (SSH fase 2,
+       * decisão 7): `alive` são as sessões que o "Encerrar" encerra; `held`,
+       * as ligadas a outro TYBA, que ficam. */
+      previous?: { socket: string; alive: number; held: number };
     }
   | { state: "missing" }
   | {
@@ -1546,6 +1550,10 @@ export const remoteDaemonInstall = (hostId: string, choice: "once" | "always") =
  * novo chega por `remote-daemon://changed`). */
 export const remoteDaemonRemove = (hostId: string, sessionIds: string[]) =>
   invoke<RemoteHostDaemon>("remote_daemon_remove", { hostId, sessionIds });
+/** "Encerrar daemon anterior" (SSH fase 2, decisão 7), depois da confirmação:
+ * as sessões do daemon v7 do host, pelo protocolo dele; o estado novo volta. */
+export const remoteDaemonEndPrevious = (hostId: string) =>
+  invoke<RemoteHostDaemon>("remote_daemon_end_previous", { hostId });
 /** "Nunca neste host" (`never`) ou "Permitir" (`ask`). */
 export const remoteDaemonConsent = (hostId: string, consent: "ask" | "never") =>
   invoke<RemoteHostDaemon>("remote_daemon_consent", { hostId, consent });
