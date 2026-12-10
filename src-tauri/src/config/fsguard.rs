@@ -322,10 +322,37 @@ fn stat_fields(st: &rustix::fs::Stat) -> (FileId, u32, u32) {
     (id, st.st_uid as u32, st.st_mode as u32)
 }
 
-/// Tudo pelo handle da pasta: o que se confere (`statat`) é a entrada que o
-/// `renameat` substitui, sem um caminho que um link trocado redirecione. A
-/// temp nasce ao lado do alvo (o rename precisa do mesmo disco).
-#[cfg(unix)]
+/// Uma gravação em duas fases ([`prepare_inside`]): o conteúdo já está numa
+/// temp ao lado do alvo, criada com as mesmas proteções da gravação comum.
+/// [`Prepared::commit`] confere o alvo de novo e troca; largar sem commit
+/// apaga só a temp (nunca o alvo).
+pub struct Prepared {
+    path: PathBuf,
+    name: std::ffi::OsString,
+    tmp: String,
+    expect: Expect,
+    #[cfg(unix)]
+    dirfd: rustix::fd::OwnedFd,
+    #[cfg(not(unix))]
+    dir: PathBuf,
+    done: bool,
+}
+
+/// Como [`write_inside`], em duas fases: grava a temp agora e só troca o
+/// alvo no [`Prepared::commit`].
+pub fn prepare_inside(
+    root: &Path,
+    path: &Path,
+    contents: &str,
+    expect: Expect,
+) -> Result<Prepared, String> {
+    let target = resolve(root, path, Links::InsideRoot)?.unwrap_or_else(|| path.to_path_buf());
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(err(path, "sem pasta-mãe"));
+    };
+    prepare_in_dir(path, dir, name, contents.as_bytes(), expect)
+}
+
 fn replace_in_dir(
     path: &Path,
     dir: &Path,
@@ -333,15 +360,70 @@ fn replace_in_dir(
     contents: &[u8],
     expect: Expect,
 ) -> Result<(), String> {
-    use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags};
-    let changed = || err(path, "o arquivo mudou durante a gravação; nada foi gravado");
+    prepare_in_dir(path, dir, name, contents, expect)?.commit()
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if !self.done {
+            self.remove_tmp();
+        }
+    }
+}
+
+/// Tudo pelo handle da pasta: o que se confere (`statat`) é a entrada que o
+/// `renameat` substitui, sem um caminho que um link trocado redirecione. A
+/// temp nasce ao lado do alvo (o rename precisa do mesmo disco).
+#[cfg(unix)]
+fn prepare_in_dir(
+    path: &Path,
+    dir: &Path,
+    name: &std::ffi::OsStr,
+    contents: &[u8],
+    expect: Expect,
+) -> Result<Prepared, String> {
+    use rustix::fs::{self as rfs, Mode, OFlags};
     let dirfd = rfs::open(
         dir,
         OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| err(dir, &e.to_string()))?;
-    match rfs::statat(&dirfd, name, AtFlags::SYMLINK_NOFOLLOW) {
+    check_entry(&dirfd, path, name, expect)?;
+    let tmp = format!(".tyba-{}.tmp", uuid::Uuid::new_v4());
+    let fd = rfs::openat(
+        &dirfd,
+        tmp.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| err(path, &format!("não deu para gravar: {e}")))?;
+    let prepared = Prepared {
+        path: path.to_path_buf(),
+        name: name.to_os_string(),
+        tmp,
+        expect,
+        dirfd,
+        done: false,
+    };
+    let mut file = File::from(fd);
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| err(path, &format!("não deu para gravar: {e}")))?;
+    Ok(prepared)
+}
+
+/// O alvo é o que `expect` diz e, existindo, é arquivo comum do usuário.
+#[cfg(unix)]
+fn check_entry(
+    dirfd: &rustix::fd::OwnedFd,
+    path: &Path,
+    name: &std::ffi::OsStr,
+    expect: Expect,
+) -> Result<(), String> {
+    use rustix::fs::{self as rfs, AtFlags, FileType};
+    let changed = || err(path, "o arquivo mudou durante a gravação; nada foi gravado");
+    match rfs::statat(dirfd, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => {
             let (id, uid, mode) = stat_fields(&st);
             match expect {
@@ -354,74 +436,95 @@ fn replace_in_dir(
             if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
                 return Err(err(path, "não é um arquivo comum; não gravei"));
             }
-            check_owner_ids(path, uid, mode)?;
+            check_owner_ids(path, uid, mode)
         }
-        Err(rustix::io::Errno::NOENT) => {
-            if let Expect::Same(_) = expect {
-                return Err(changed());
-            }
-        }
-        Err(e) => return Err(err(path, &e.to_string())),
+        Err(rustix::io::Errno::NOENT) => match expect {
+            Expect::Same(_) => Err(changed()),
+            _ => Ok(()),
+        },
+        Err(e) => Err(err(path, &e.to_string())),
     }
-    let tmp = format!(".tyba-{}.tmp", uuid::Uuid::new_v4());
-    let fd = rfs::openat(
-        &dirfd,
-        tmp.as_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|e| err(path, &format!("não deu para gravar: {e}")))?;
-    let write = || -> std::io::Result<()> {
-        let mut file = File::from(fd);
-        file.write_all(contents)?;
-        file.sync_all()?;
-        rfs::renameat(&dirfd, tmp.as_str(), &dirfd, name)?;
+}
+
+#[cfg(unix)]
+impl Prepared {
+    /// Confere o alvo de novo e troca a temp por ele. Falhou: só a temp sai.
+    pub fn commit(mut self) -> Result<(), String> {
+        check_entry(&self.dirfd, &self.path, &self.name, self.expect)?;
+        rustix::fs::renameat(&self.dirfd, self.tmp.as_str(), &self.dirfd, &self.name)
+            .map_err(|e| err(&self.path, &format!("não deu para gravar: {e}")))?;
+        self.done = true;
         Ok(())
-    };
-    write().map_err(|e| {
-        let _ = rfs::unlinkat(&dirfd, tmp.as_str(), AtFlags::empty());
-        err(path, &format!("não deu para gravar: {e}"))
-    })
+    }
+
+    fn remove_tmp(&self) {
+        let _ = rustix::fs::unlinkat(&self.dirfd, self.tmp.as_str(), rustix::fs::AtFlags::empty());
+    }
 }
 
 #[cfg(not(unix))]
-fn replace_in_dir(
+fn prepare_in_dir(
     path: &Path,
     dir: &Path,
     name: &std::ffi::OsStr,
     contents: &[u8],
     expect: Expect,
-) -> Result<(), String> {
-    let target = dir.join(name);
+) -> Result<Prepared, String> {
+    check_entry(&dir.join(name), path, expect)?;
+    let tmp = format!(".tyba-{}.tmp", uuid::Uuid::new_v4());
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(&tmp))
+        .map_err(|e| err(path, &format!("não deu para gravar: {e}")))?;
+    let prepared = Prepared {
+        path: path.to_path_buf(),
+        name: name.to_os_string(),
+        tmp,
+        expect,
+        dir: dir.to_path_buf(),
+        done: false,
+    };
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| err(path, &format!("não deu para gravar: {e}")))?;
+    Ok(prepared)
+}
+
+#[cfg(not(unix))]
+fn check_entry(target: &Path, path: &Path, expect: Expect) -> Result<(), String> {
     let changed = || err(path, "o arquivo mudou durante a gravação; nada foi gravado");
     // Sem inode fora do Unix: `Same` confere só que o arquivo ainda está lá.
-    match (fs::symlink_metadata(&target), expect) {
-        (Ok(meta), _) if !meta.is_file() => {
-            return Err(err(path, "não é um arquivo comum; não gravei"));
-        }
-        (Ok(_), Expect::Absent) => return Err(changed()),
-        (Err(_), Expect::Same(_)) => return Err(changed()),
-        _ => {}
+    match (fs::symlink_metadata(target), expect) {
+        (Ok(meta), _) if !meta.is_file() => Err(err(path, "não é um arquivo comum; não gravei")),
+        (Ok(_), Expect::Absent) => Err(changed()),
+        (Err(_), Expect::Same(_)) => Err(changed()),
+        _ => Ok(()),
     }
-    let tmp = dir.join(format!(".tyba-{}.tmp", uuid::Uuid::new_v4()));
-    let write = || -> std::io::Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        drop(file);
-        if expect == Expect::Absent {
+}
+
+#[cfg(not(unix))]
+impl Prepared {
+    /// Confere o alvo de novo e troca a temp por ele. Falhou: só a temp sai.
+    pub fn commit(mut self) -> Result<(), String> {
+        let target = self.dir.join(&self.name);
+        check_entry(&target, &self.path, self.expect)?;
+        let tmp = self.dir.join(&self.tmp);
+        let r = if self.expect == Expect::Absent {
             // `rename` do Windows substitui o destino; o link duro falha se
             // alguém criou o arquivo entre a conferência e aqui.
-            fs::hard_link(&tmp, &target)?;
-            fs::remove_file(&tmp)
+            fs::hard_link(&tmp, &target).and_then(|()| fs::remove_file(&tmp))
         } else {
             fs::rename(&tmp, &target)
-        }
-    };
-    write().map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        err(path, &format!("não deu para gravar: {e}"))
-    })
+        };
+        r.map_err(|e| err(&self.path, &format!("não deu para gravar: {e}")))?;
+        self.done = true;
+        Ok(())
+    }
+
+    fn remove_tmp(&self) {
+        let _ = fs::remove_file(self.dir.join(&self.tmp));
+    }
 }
 
 #[cfg(test)]
@@ -459,6 +562,34 @@ mod tests {
             read_capped(&root, &path, 1024).unwrap().as_deref(),
             Some("a = 1\n")
         );
+    }
+
+    /// Duas fases: a temp nasce já gravada e o alvo só muda no commit;
+    /// largar sem commit apaga só a temp. O commit confere o alvo de novo.
+    #[test]
+    fn prepared_write_changes_the_target_only_on_commit() {
+        let (_d, root) = root();
+        let root = ensure_root(&root).unwrap();
+        let path = root.join("nota.md");
+        let p = prepare_inside(&root, &path, "novo", Expect::Absent).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "só a temp");
+        drop(p);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "temp apagada");
+
+        let p = prepare_inside(&root, &path, "novo", Expect::Absent).unwrap();
+        fs::write(&path, "do dono").unwrap();
+        assert!(p.commit().is_err(), "apareceu no meio: não sobrescreve");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "do dono");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "sem temp");
+
+        fs::remove_file(&path).unwrap();
+        prepare_inside(&root, &path, "novo", Expect::Absent)
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "novo");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     }
 
     #[test]

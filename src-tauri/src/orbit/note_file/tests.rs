@@ -1340,3 +1340,48 @@ fn missing_file_with_pending_conflict_keeps_mine_and_rewrites_it() {
     f.rescan();
     assert!(f.take_events().is_empty());
 }
+
+fn temps(f: &Fx) -> Vec<String> {
+    std::fs::read_dir(f.notes())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect()
+}
+
+/// Duas fases: a escrita do core que falha numa nota não deixa no disco o
+/// que outra nota da mesma passada gravaria (texto, `.md` novo ou `mv`), e
+/// só as temps saem.
+#[test]
+fn a_failing_note_leaves_no_other_note_written_on_disk() {
+    let f = fx();
+    f.owner_save(
+        f.graph(vec![note("a", "Alfa", "a1"), note("b", "Beta", "b1")]),
+        &[],
+    );
+    let before = f.saved();
+    // O disco de Beta mudou e o watcher ainda não viu: Beta falha.
+    f.write("beta.md", "fora");
+    let mut agent = with_text(&with_text(&before, "a", "a2"), "b", "b2");
+    agent.nodes[0].title = "Alfa Nova".into();
+    agent.nodes.insert(1, note("c", "Gama", "c1"));
+    assert!(f.core_save(&before, &mut agent).is_err());
+    assert_eq!(f.read("alfa.md"), "a1", "texto de outra nota não gravado");
+    assert!(!f.notes().join("alfa-nova.md").exists(), "sem mv");
+    assert!(!f.notes().join("gama.md").exists(), "sem .md novo órfão");
+    assert_eq!(f.read("beta.md"), "fora", "o disco do dono vence");
+    assert!(temps(&f).is_empty(), "temps apagadas");
+    assert_eq!(f.saved_text("a"), "a1", "banco não gravou");
+
+    // Sem falha, tudo entra: gravação antes do mv, `.md` novo, banco.
+    let before = f.saved();
+    let mut agent = with_text(&before, "a", "a2");
+    agent.nodes[0].title = "Alfa Nova".into();
+    agent.nodes.push(note("c", "Gama", "c1"));
+    f.core_save(&before, &mut agent).unwrap();
+    assert!(!f.notes().join("alfa.md").exists());
+    assert_eq!(f.read("alfa-nova.md"), "a2");
+    assert_eq!(f.read("gama.md"), "c1");
+    assert!(temps(&f).is_empty());
+    assert_eq!(f.saved_text("a"), "a2");
+}

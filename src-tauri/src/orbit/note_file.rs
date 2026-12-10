@@ -537,6 +537,37 @@ fn write_note(
     fsguard::write_inside(dir, &dir.join(file), text, expect).map_err(|e| rel_err(e, base))
 }
 
+/// A fase 1 do [`write_note`] no [`NoteFiles::sync`]: as mesmas conferências
+/// e a temp já gravada ao lado do `.md`; o `.md` só muda no commit.
+fn prepare_note(
+    dir: &Path,
+    file: &str,
+    text: &str,
+    expect: Expect,
+    base: &Path,
+) -> Result<fsguard::Prepared, String> {
+    if text.len() as u64 > MAX_NOTE_BYTES {
+        return Err(format!(
+            "a nota passa de {} KiB; não gravei",
+            MAX_NOTE_BYTES / 1024
+        ));
+    }
+    fsguard::prepare_inside(dir, &dir.join(file), text, expect).map_err(|e| rel_err(e, base))
+}
+
+/// O que o [`NoteFiles::sync`] faz no disco na fase 2, depois que todas as
+/// notas decidiram sem falha: gravações preparadas (a temp já existe) e
+/// renomeações de nó. Largar sem fazer apaga só as temps.
+enum DiskOp {
+    /// A temp e a pasta do grafo (o erro sai com o caminho relativo).
+    Write(fsguard::Prepared, PathBuf),
+    Rename {
+        dir: PathBuf,
+        from: String,
+        to: String,
+    },
+}
+
 /// Renomeia sem sobrescrever: link duro + apagar o velho; sem link duro no
 /// sistema de arquivos, `rename` só se o destino estiver livre.
 fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -550,6 +581,22 @@ fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
             std::fs::rename(from, to)
         }
     }
+}
+
+/// A fase 2 do [`NoteFiles::sync`]: as gravações, depois as renomeações
+/// (a gravação de uma nota renomeada vai ao nome antigo).
+fn commit_disk(ops: Vec<DiskOp>) -> Result<(), String> {
+    let (writes, renames): (Vec<_>, Vec<_>) = ops
+        .into_iter()
+        .partition(|op| matches!(op, DiskOp::Write(..)));
+    for op in writes.into_iter().chain(renames) {
+        match op {
+            DiskOp::Write(w, base) => w.commit().map_err(|e| rel_err(e, &base))?,
+            DiskOp::Rename { dir, from, to } => rename_no_clobber(&dir.join(&from), &dir.join(&to))
+                .map_err(|e| format!("não deu para renomear {from} para {to}: {e}"))?,
+        }
+    }
+    Ok(())
 }
 
 fn note_text(graph: &Graph, node: &str) -> Option<String> {
@@ -595,6 +642,8 @@ struct Plan {
     /// Bases que só entram se ainda não houver (o front tem o texto velho).
     front_base_old: Vec<(Key, String)>,
     sensitive_tried: Vec<(Key, String)>,
+    /// A fase 2: o disco, só se nenhuma nota falhou.
+    disk: Vec<DiskOp>,
 }
 
 impl NoteFiles {
@@ -875,6 +924,14 @@ impl NoteFiles {
             }
         }
         if let Some(e) = failure {
+            // Fase 1 falhou: as temps saem com o `plan`; o disco fica igual.
+            *graph = input;
+            return Err(e);
+        }
+        // Fase 2: todas as notas prepararam. Grava as temps e depois os
+        // `mv`; uma falha aqui (o arquivo mudou no meio) para e apaga as
+        // temps que sobraram, sem gravar o banco.
+        if let Err(e) = commit_disk(std::mem::take(&mut plan.disk)) {
             *graph = input;
             return Err(e);
         }
@@ -1080,8 +1137,9 @@ impl NoteFiles {
                         );
                     }
                     let file = free_name(dir, &title, taken);
-                    if let Err(e) = write_note(dir, &file, &text, Expect::Absent, base) {
-                        return fail_or(e);
+                    match prepare_note(dir, &file, &text, Expect::Absent, base) {
+                        Ok(w) => plan.disk.push(DiskOp::Write(w, base.to_path_buf())),
+                        Err(e) => return fail_or(e),
                     }
                     (file, text.clone())
                 }
@@ -1180,7 +1238,10 @@ impl NoteFiles {
         }
         let read = read_note(dir, &link.file, base);
         // Renomear o nó (no TYBA) renomeia o arquivo, na mesma pasta e sem
-        // sobrescrever. Nome escolhido fora (um `mv`) fica como está.
+        // sobrescrever. Nome escolhido fora (um `mv`) fica como está. O
+        // `mv` é da fase 2 (depois da gravação, que vai ao nome de agora,
+        // `on_disk`): com outra nota falhando, nada muda no disco.
+        let on_disk = link.file.clone();
         if matches!(origin, Origin::Owner | Origin::Core)
             && db_title.is_some_and(|t| t != title)
             && !fits(&link.file, title)
@@ -1189,16 +1250,12 @@ impl NoteFiles {
         {
             taken.remove(&name_key(&link.file));
             let new = free_name(dir, title, taken);
-            match rename_no_clobber(&dir.join(&link.file), &dir.join(&new)) {
-                Ok(()) => link.file = new,
-                Err(e) => {
-                    taken.insert(name_key(&link.file));
-                    return fail_or(format!(
-                        "não deu para renomear {} para {new}: {e}",
-                        link.file
-                    ));
-                }
-            }
+            plan.disk.push(DiskOp::Rename {
+                dir: dir.to_path_buf(),
+                from: link.file.clone(),
+                to: new.clone(),
+            });
+            link.file = new;
             taken.insert(name_key(&link.file));
         }
         let (disk, file_id) = match read {
@@ -1356,9 +1413,10 @@ impl NoteFiles {
                 _ => db_agreed && core_base.as_deref() == Some(link.cache_hash.as_str()),
             };
         if base_is_disk {
-            if let Err(e) = write_note(dir, &link.file, text, Expect::Same(file_id), base) {
+            match prepare_note(dir, &on_disk, text, Expect::Same(file_id), base) {
+                Ok(w) => plan.disk.push(DiskOp::Write(w, base.to_path_buf())),
                 // Dono: o texto dele fica no banco; o arquivo volta → conflito.
-                return fail_or(e);
+                Err(e) => return fail_or(e),
             }
             let cache = cache_of(text);
             set_text(graph, id, &cache);
