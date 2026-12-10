@@ -788,7 +788,12 @@ pub fn apply_commit_action(
             return Err(AppError::new("history.merge_commit"));
         }
     }
-    let mut c = git_in_rw(repo);
+    // Cherry-pick e revert criam commit: seguem o detector, como o commit
+    // comum, porque o assinador do dono (`commit.gpgsign`) não roda na jaula.
+    let mut c = match action {
+        CommitAction::Checkout => git_in_rw(repo),
+        CommitAction::CherryPick | CommitAction::Revert => super::git_in_signing(repo),
+    };
     match action {
         CommitAction::Checkout => c.args(["checkout", "--detach", &sha]),
         CommitAction::CherryPick => c.args(["cherry-pick", &sha]),

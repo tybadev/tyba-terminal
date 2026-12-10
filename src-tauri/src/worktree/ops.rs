@@ -247,7 +247,7 @@ pub fn commit_amend(worktree: &Path, message: &str, base: Option<&str>) -> Resul
     if on_remote || is_ancestor(worktree, "HEAD", "@{upstream}").unwrap_or(false) {
         return Err(AppError::new("git.amend_published"));
     }
-    let mut c = git_in_rw(worktree);
+    let mut c = git_in_signing(worktree);
     c.args(["commit", "--amend", "-m", message]);
     run_git(c, "git commit --amend").map_err(|e| git_failed("git.amend_failed", e))?;
     Ok(())
