@@ -1407,13 +1407,17 @@ impl Scheduler {
     /// a matar (a do agente vivo depois do turno quem sabe é o [`Runs`]).
     pub fn close_terminal(&mut self, id: &str, now: u64) -> Vec<String> {
         self.run.terminals.retain(|t| t != id);
-        let created: Vec<String> = self
+        // Mantido é do dono: segue vivo. Os outros ficam da vida que fechou.
+        let mut created: Vec<String> = Vec::new();
+        for c in self
             .run
             .created
-            .iter()
-            .filter(|c| c.created_by == id)
-            .map(|c| c.node.id.clone())
-            .collect();
+            .iter_mut()
+            .filter(|c| c.created_by == id && !c.kept && !c.orphaned)
+        {
+            c.orphaned = true;
+            created.push(c.node.id.clone());
+        }
         let mut kill: Vec<String> = created
             .iter()
             .filter_map(|c| self.stop_node(c, now))
@@ -3147,15 +3151,16 @@ impl<H: RunHost> Runs<H> {
             let Some(a) = active.get_mut(run_id) else {
                 return;
             };
-            let kill = a.sched.close_terminal(node_id, now());
+            let mine = |c: &Created| c.created_by == node_id && !c.kept && !c.orphaned;
             let created: Vec<String> = a
                 .sched
                 .run
                 .created
                 .iter()
-                .filter(|c| c.created_by == node_id)
+                .filter(|c| mine(c))
                 .filter_map(|c| a.sched.run.nodes.get(&c.node.id)?.session_id.clone())
                 .collect();
+            let kill = a.sched.close_terminal(node_id, now());
             a.talk.take(node_id);
             if let Some(n) = a.sched.run.nodes.get_mut(node_id) {
                 n.inbox = 0;
@@ -6107,7 +6112,7 @@ impl<H: RunHost> Runs<H> {
             }
             return Ok(Some(id));
         }
-        if a.sched.run.created.len() >= MAX_CREATED {
+        if counted(&a.sched.run.created) >= MAX_CREATED {
             return Err(format!(
                 "teto de {MAX_CREATED} nós criados por execução atingido"
             ));
@@ -6143,6 +6148,7 @@ impl<H: RunHost> Runs<H> {
             edges: vec![edge],
             kept: false,
             discarded: false,
+            orphaned: false,
         });
         drop(active);
         self.advance(run_id);
@@ -6166,7 +6172,7 @@ impl<H: RunHost> Runs<H> {
             let a = active.get_mut(run_id).ok_or(
                 "esta execução já terminou: ▶ Executar de novo para o orquestrador criar nós",
             )?;
-            if a.sched.run.created.len() >= MAX_CREATED {
+            if counted(&a.sched.run.created) >= MAX_CREATED {
                 return Err(format!(
                     "teto de {MAX_CREATED} nós criados por execução atingido"
                 ));
@@ -6232,6 +6238,7 @@ impl<H: RunHost> Runs<H> {
                 edges,
                 kept: false,
                 discarded: false,
+                orphaned: false,
             });
         }
         self.publish_current(run_id);
@@ -6413,7 +6420,7 @@ impl<H: RunHost> Runs<H> {
                 let mine = run
                     .created
                     .iter()
-                    .any(|c| c.node.id == node.id && c.created_by == caller);
+                    .any(|c| c.node.id == node.id && c.created_by == caller && !c.orphaned);
                 let links: Vec<EdgeKind> = edges
                     .iter()
                     .filter(|e| {
@@ -6774,7 +6781,7 @@ impl<H: RunHost> Runs<H> {
         let made = run
             .created
             .iter()
-            .any(|c| c.node.id == node_id && c.created_by == caller);
+            .any(|c| c.node.id == node_id && c.created_by == caller && !c.orphaned);
         if made {
             return Ok(true);
         }
@@ -6889,7 +6896,7 @@ impl<H: RunHost> Runs<H> {
                 .run
                 .created
                 .iter()
-                .any(|c| c.node.id == node_id && c.created_by == orchestrator)
+                .any(|c| c.node.id == node_id && c.created_by == orchestrator && !c.orphaned)
             {
                 return Err(format!(
                     "só para nó criado por este orquestrador: {node_id} não é um deles"
@@ -8784,10 +8791,16 @@ fn service_failed_next(reason: Option<&str>) -> &'static str {
 const SERVICE_SETTLE: std::time::Duration = std::time::Duration::from_secs(7);
 /// Os nós que `caller` criou neste run e o dono ainda não manteve: depois
 /// do "Manter" o nó é do dono (o próximo salvar desfaria a mudança).
+/// Os criados que contam no teto [`MAX_CREATED`]: os de Terminal já
+/// fechado (`orphaned`) não.
+fn counted(created: &[Created]) -> usize {
+    created.iter().filter(|c| !c.orphaned).count()
+}
+
 fn own_nodes<'a>(created: &'a [Created], caller: &str) -> Vec<&'a str> {
     created
         .iter()
-        .filter(|c| c.created_by == caller && !c.kept && !c.discarded)
+        .filter(|c| c.created_by == caller && !c.kept && !c.discarded && !c.orphaned)
         .map(|c| c.node.id.as_str())
         .collect()
 }
@@ -16182,6 +16195,7 @@ mod tests {
                 edges: Vec::new(),
                 kept: true,
                 discarded: false,
+                orphaned: false,
             },
             Created {
                 node: process("q", "x"),
@@ -16190,6 +16204,7 @@ mod tests {
                 edges: Vec::new(),
                 kept: false,
                 discarded: false,
+                orphaned: false,
             },
             Created {
                 node: process("z", "x"),
@@ -16198,6 +16213,7 @@ mod tests {
                 edges: Vec::new(),
                 kept: false,
                 discarded: false,
+                orphaned: false,
             },
         ];
         assert_eq!(own_nodes(&created, "o"), vec!["q"]);
@@ -16219,6 +16235,7 @@ mod tests {
             edges: Vec::new(),
             kept: false,
             discarded: false,
+            orphaned: false,
         });
         s.log(
             "api",
@@ -16719,6 +16736,7 @@ mod tests {
             edges: Vec::new(),
             kept: false,
             discarded: false,
+            orphaned: false,
         });
         s.log("api", 1, NodeEventKind::Stopped { by: Actor::You });
         assert_eq!(s.offer_notices("o", "c1").len(), 1);
@@ -19172,6 +19190,116 @@ mod tests {
         assert_eq!(r.nodes["t2"].status, NodeStatus::Done);
         assert_eq!(r.nodes[&b].status, NodeStatus::Stopped);
         assert!(host.killed.lock().contains(&sb));
+    }
+
+    /// Os nós de um Terminal que fechou são da vida anterior dele: saem do
+    /// teto da sessão (o outro Terminal segue criando) e o mesmo Terminal
+    /// reaberto não os alcança nem os conta como dele.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_terminal_nodes_leave_the_cap_and_its_reopened_life() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, _host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), terminal("t2", dir.path())],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.open_terminal_now(g.clone(), "t2").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let st2 = terminal_session(&runs, &run.id, "t2");
+        let create = |shell: &str, i: usize| {
+            runs.terminal_tools(shell).unwrap().call(
+                "orbit_create_service",
+                &json!({"title": format!("s{i}"), "port": 1000 + i}),
+            )
+        };
+        let old = create(&st, 0).unwrap()["node_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for i in 1..MAX_CREATED {
+            create(&st, i).unwrap();
+        }
+        assert!(create(&st2, 99).unwrap_err().contains("teto"));
+
+        runs.close_terminal("g-1", "t").unwrap();
+        create(&st2, 99).expect("os do Terminal fechado não contam no teto");
+
+        runs.open_terminal_now(g, "t").unwrap();
+        let fresh = wait_until(&runs, &run.id, "o shell novo abre", |r| {
+            r.nodes["t"].status == NodeStatus::Running
+                && r.nodes["t"].session_id.as_deref().is_some_and(|s| s != st)
+        })
+        .nodes["t"]
+            .session_id
+            .clone()
+            .unwrap();
+        let tools = runs.terminal_tools(&fresh).unwrap();
+        let list = tools.call("orbit_list_nodes", &json!({})).unwrap();
+        let entry = list["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == old.as_str())
+            .unwrap_or_else(|| panic!("{list}"));
+        assert_eq!(entry["created_by_you"], false, "{entry}");
+        let err = tools
+            .call("orbit_stop_node", &json!({"node_id": old}))
+            .unwrap_err();
+        assert!(err.contains("só para nó criado"), "{err}");
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// Nó mantido ("Manter no grafo") é do dono: fechar o Terminal que o
+    /// criou não o para; o não mantido para.
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_terminal_leaves_the_node_the_owner_kept_running() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), terminal("t2", dir.path())],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.open_terminal_now(g.clone(), "t2").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let create = |title: &str| {
+            let id = runs
+                .terminal_tools(&st)
+                .unwrap()
+                .call(
+                    "orbit_create_process",
+                    &json!({"title": title, "command": "sleep 30", "dir": dir.path()}),
+                )
+                .unwrap()["node_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let session = wait_until(&runs, &run.id, "o processo sobe", |r| {
+                r.nodes[&id].session_id.is_some()
+            })
+            .nodes[&id]
+                .session_id
+                .clone()
+                .unwrap();
+            (id, session)
+        };
+        let (kept, sk) = create("mantido");
+        let (gone, sg) = create("efêmero");
+        runs.mark_kept(&run.id, std::slice::from_ref(&kept));
+
+        runs.close_terminal("g-1", "t").unwrap();
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.nodes[&kept].status, NodeStatus::Running, "{r:?}");
+        assert_eq!(r.nodes[&gone].status, NodeStatus::Stopped);
+        let killed = host.killed.lock().clone();
+        assert!(!killed.contains(&sk), "{killed:?}");
+        assert!(killed.contains(&sg), "{killed:?}");
+        runs.stop(&run.id).unwrap();
     }
 
     /// `exit` num dos Terminais: fecha só a parte dele. Reabrir o fechado
