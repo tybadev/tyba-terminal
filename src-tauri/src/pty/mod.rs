@@ -156,7 +156,7 @@ impl ShellBoot {
 }
 
 struct ScreenState {
-    parser: vt100::Parser,
+    parser: crate::status::screen::Parser,
     pending: Vec<u8>,
     attachers: HashMap<String, usize>,
     /// Última resposta do shell sobre o modo prompt (`633;P`). Guardada para
@@ -188,7 +188,7 @@ struct ScreenState {
 impl ScreenState {
     fn new(rows: u16, cols: u16) -> Self {
         Self {
-            parser: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
+            parser: crate::status::screen::new_parser(rows, cols, SCROLLBACK_LINES),
             pending: Vec::with_capacity(READ_BUF_SIZE),
             attachers: HashMap::new(),
             prompt_mode: false,
@@ -1207,25 +1207,27 @@ pub struct PtyPool {
 /// Teto: UMA tela de scrollback acima da tela. O `vt100` 0.15 entra em
 /// pânico (subtração em `Grid::visible_rows`) com deslocamento maior que a
 /// altura da tela, então o que está mais acima não é alcançável por aqui.
-fn scrollback_lines(parser: &mut vt100::Parser) -> Vec<String> {
+fn scrollback_lines<CB: vt100::Callbacks>(parser: &mut vt100::Parser<CB>) -> Vec<String> {
     let previous = parser.screen().scrollback();
-    let (height, cols) = parser.screen().size();
-    parser.set_scrollback(usize::MAX);
-    let depth = parser.screen().scrollback().min(usize::from(height));
+    let (_, cols) = parser.screen().size();
+    // O histórico inteiro, não só uma tela: o vt100 0.16 corrigiu o offset
+    // maior que a altura da tela (no 0.15 ele estourava).
+    parser.screen_mut().set_scrollback(usize::MAX);
+    let depth = parser.screen().scrollback();
     let mut rows: Vec<(String, bool)> = Vec::new();
     for offset in (1..=depth).rev() {
-        parser.set_scrollback(offset);
+        parser.screen_mut().set_scrollback(offset);
         let screen = parser.screen();
         if let Some(text) = screen.rows(0, cols).next() {
             rows.push((text, screen.row_wrapped(0)));
         }
     }
-    parser.set_scrollback(0);
+    parser.screen_mut().set_scrollback(0);
     let screen = parser.screen();
     for (i, text) in screen.rows(0, cols).enumerate() {
         rows.push((text, screen.row_wrapped(i as u16)));
     }
-    parser.set_scrollback(previous);
+    parser.screen_mut().set_scrollback(previous);
 
     let mut out = Vec::new();
     let mut current = String::new();
@@ -1251,7 +1253,7 @@ mod scrollback_tests {
     use super::scrollback_lines;
 
     #[test]
-    fn reads_one_screen_of_history_above_the_screen_in_order() {
+    fn reads_the_whole_history_above_the_screen_in_order() {
         let mut parser = vt100::Parser::new(4, 20, 100);
         for i in 0..3 {
             parser.process(format!("linha {i}\r\n").as_bytes());
@@ -1259,11 +1261,11 @@ mod scrollback_tests {
         let expected: Vec<String> = (0..3).map(|i| format!("linha {i}")).collect();
         assert_eq!(scrollback_lines(&mut parser), expected);
 
-        // Mais fundo que uma tela: vem a tela e a tela de cima, sem pânico.
+        // Mais fundo que uma tela: vem o histórico inteiro, sem pânico.
         for i in 3..20 {
             parser.process(format!("linha {i}\r\n").as_bytes());
         }
-        let expected: Vec<String> = (13..20).map(|i| format!("linha {i}")).collect();
+        let expected: Vec<String> = (0..20).map(|i| format!("linha {i}")).collect();
         assert_eq!(scrollback_lines(&mut parser), expected);
     }
 
@@ -1283,7 +1285,7 @@ mod scrollback_tests {
         for i in 0..10 {
             parser.process(format!("linha {i}\r\n").as_bytes());
         }
-        parser.set_scrollback(3);
+        parser.screen_mut().set_scrollback(3);
         let _ = scrollback_lines(&mut parser);
         assert_eq!(parser.screen().scrollback(), 3);
     }
@@ -3086,7 +3088,12 @@ impl PtyPool {
             // fila. Só o tamanho que lá não aceitou é pedido de novo.
             if handle.size != (cols, rows) {
                 handle.size = (cols, rows);
-                handle.screen.lock().parser.set_size(rows, cols);
+                handle
+                    .screen
+                    .lock()
+                    .parser
+                    .screen_mut()
+                    .set_size(rows, cols);
             }
             host.resize(cols, rows);
             return Ok(());
@@ -3119,7 +3126,12 @@ impl PtyPool {
             }
         }
         handle.size = (cols, rows);
-        handle.screen.lock().parser.set_size(rows, cols);
+        handle
+            .screen
+            .lock()
+            .parser
+            .screen_mut()
+            .set_size(rows, cols);
         Ok(())
     }
 
@@ -6800,7 +6812,7 @@ mod daemon_pool_tests {
         let paint = |rows: u16, cols: u16| {
             let mut xterm = vt100::Parser::new(rows, cols, 0);
             xterm.process(&photo);
-            xterm.set_size(ROWS, COLS);
+            xterm.screen_mut().set_size(ROWS, COLS);
             let mut lines: Vec<String> = xterm
                 .screen()
                 .rows(0, COLS)
