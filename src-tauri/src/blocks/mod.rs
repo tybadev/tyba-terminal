@@ -831,7 +831,7 @@ struct Finalizer {
 static FINALIZER: std::sync::OnceLock<Finalizer> = std::sync::OnceLock::new();
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn next_id() -> u64 {
+pub(crate) fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -1590,6 +1590,80 @@ mod tests {
         // entregue — é o que torna a chamada segura fora de ordem.
         seed_ids(1);
         assert!(next_id() > second);
+    }
+
+    /// O id que a tela recebe no evento é o id que a recarga do histórico lê
+    /// de volta. Se divergem, `mergeBlockHistory` (junção por id) não
+    /// reconhece a cópia do disco e o mesmo `ls` aparece duas vezes (print 12).
+    ///
+    /// O bloco da sessão efêmera (`Work::Show`) gasta id sem gravar linha, o
+    /// que desalinhava contador vivo e rowid. O dreno de checkpoint tem o teste
+    /// dele logo abaixo.
+    #[test]
+    fn the_id_on_screen_is_the_id_read_back_from_disk() {
+        let store = crate::session::store::Store::open_in_memory().unwrap();
+        seed_ids(store.max_block_id().unwrap());
+
+        // Bloco de nó Terminal do Orbit: vai à tela, nunca ao disco.
+        let _ephemeral = build(finished(b"efemero\r\n"));
+        let shown = build(finished(b"ls\r\n"));
+        store.insert_block(&shown).unwrap();
+        let next = build(finished(b"docker ps\r\n"));
+        store.insert_block(&next).unwrap();
+
+        let back: Vec<(u64, String)> = store
+            .list_blocks("s1", 200)
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.id, b.lines[0].text.clone()))
+            .collect();
+        assert!(
+            back.contains(&(shown.id, "ls".into())),
+            "{} fora de {back:?}",
+            shown.id
+        );
+        assert!(
+            back.contains(&(next.id, "docker ps".into())),
+            "{} fora de {back:?}",
+            next.id
+        );
+    }
+
+    /// O bloco vivo já tem id e ainda está na fila quando um checkpoint é
+    /// drenado: o dreno não pode tomar o id dele (PRIMARY KEY, bloco perdido).
+    #[test]
+    fn a_drain_between_build_and_insert_does_not_take_the_live_id() {
+        let store = crate::session::store::Store::open_in_memory().unwrap();
+        seed_ids(store.max_block_id().unwrap());
+        let first = build(finished(b"antes\r\n"));
+        store.insert_block(&first).unwrap();
+
+        let live = build(finished(b"ls\r\n"));
+        store
+            .save_checkpoint(
+                "s1",
+                "tail -f",
+                0,
+                80,
+                24,
+                &[LogicalLine {
+                    text: "drenado".into(),
+                    runs: Vec::new(),
+                }],
+                0,
+            )
+            .unwrap();
+        assert_eq!(store.drain_checkpoints_where(|_| true).unwrap(), 1);
+        store.insert_block(&live).unwrap();
+
+        let back: Vec<(u64, String)> = store
+            .list_blocks("s1", 200)
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.id, b.lines[0].text.clone()))
+            .collect();
+        assert_eq!(back.len(), 3, "{back:?}");
+        assert!(back.contains(&(live.id, "ls".into())), "{back:?}");
     }
 
     #[test]
