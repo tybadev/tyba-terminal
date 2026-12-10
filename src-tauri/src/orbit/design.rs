@@ -1254,8 +1254,11 @@ impl Design {
         } else {
             drafts.nodes(graph)
         };
+        // `clip_ids` lido sob o lock dos recortes: um [`Self::attach`] do
+        // mesmo recorte não passa na conferência e o vê sumir logo depois.
+        let mut clips = self.clips.lock();
         if !drafts.clip_ids().contains(clip) {
-            self.drop_clip(clip);
+            clips.retain(|c| c.id != clip);
         }
         Ok(left)
     }
@@ -1341,11 +1344,12 @@ impl Design {
         }
     }
 
-    /// Tira os recortes já enviados que nenhum rascunho tem.
-    pub fn sweep(&self, used: &BTreeSet<String>) {
-        self.clips
-            .lock()
-            .retain(|c| !c.sent || used.contains(&c.id));
+    /// Tira os recortes já enviados que nenhum rascunho tem (`used`, lido
+    /// sob o lock dos recortes, como no [`Self::put_clip`]).
+    pub fn sweep(&self, used: impl FnOnce() -> BTreeSet<String>) {
+        let mut clips = self.clips.lock();
+        let used = used();
+        clips.retain(|c| !c.sent || used.contains(&c.id));
     }
 
     pub fn forget_graph(&self, graph: &str) {
@@ -1819,7 +1823,12 @@ mod tests {
         d.mark_sent(&ids[0]);
         d.mark_sent(&ids[1]);
         let used: BTreeSet<String> = [ids[1].clone()].into();
-        d.sweep(&used);
+        d.sweep(|| {
+            // Os rascunhos são lidos sob o lock dos recortes: um `attach`
+            // não conferiria no meio da varredura.
+            assert!(d.clips.try_lock().is_none(), "varredura sem o lock");
+            used.clone()
+        });
         assert!(d.clip(&ids[0]).is_none());
         assert!(d.clip(&ids[1]).is_some());
         d.forget_graph("g");
