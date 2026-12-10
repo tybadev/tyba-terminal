@@ -438,10 +438,11 @@ import {
   SESSION_FILTER_KEYS,
   SESSION_FILTER_STATES,
   activeSessionFilterCount,
+  folderFilterLabels,
   isRemoveFilterKey,
-  matchesSessionFilters,
   sessionFilterState,
   sessionFilterValues,
+  showsInFilteredList,
   toggleSessionFilter,
   type SessionFacets,
   type SessionFilterKey,
@@ -6511,7 +6512,9 @@ export default function App() {
             ...g,
             list: g.list.filter((w) => {
               const facets = facetsById.get(w.id);
-              return facets ? matchesSessionFilters(facets, sessionFilters) : false;
+              return facets
+                ? showsInFilteredList(facets, sessionFilters, w.id === layout.active_workspace)
+                : false;
             }),
           }))
           .filter((g) => g.list.length > 0);
@@ -6519,8 +6522,15 @@ export default function App() {
 
   // Funil da busca (quadro SidebarFiltrosV2, F1): nenhum chip parado; o
   // funil abre o menu e só o filtro aceso vira chip, com o X que o tira.
+  const folderLabels = folderFilterLabels(
+    [...facetsById.values()].flatMap((f) => (f.folder ? [f.folder] : [])),
+  );
   const filterLabelOf = (key: SessionFilterKey, v: string) =>
-    key === "state" ? t(`sessionFilterState_${v}`) : key === "folder" ? basename(v) : v;
+    key === "state"
+      ? t(`sessionFilterState_${v}`)
+      : key === "folder"
+        ? (folderLabels.get(v) ?? basename(v))
+        : v;
   const filterValuesOf = (key: SessionFilterKey) =>
     key === "state"
       ? [...SESSION_FILTER_STATES]
@@ -8215,7 +8225,9 @@ export default function App() {
                         )}
                       </div>
                     )}
-                    {visibleGroups.map((g) => {
+                    {/* O trilho não mostra filtro nem chip: filtrado, esconderia
+                        sessões sem sinal nenhum. Ele lista todas. */}
+                    {(open ? visibleGroups : sidebarGroups).map((g) => {
                       // Fechada, a lateral é o trilho: só os ícones.
                       if (!open) return g.list.map(renderWorkspace);
                       const collapsed = !!collapsedGroups[g.key];

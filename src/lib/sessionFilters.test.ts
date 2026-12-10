@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   activeSessionFilterCount,
+  folderFilterLabels,
   isRemoveFilterKey,
   matchesSessionFilters,
   sessionFilterState,
   sessionFilterValues,
+  showsInFilteredList,
   toggleSessionFilter,
   type SessionFacets,
 } from "./sessionFilters";
@@ -95,5 +97,35 @@ describe("toggleSessionFilter", () => {
     expect(toggleSessionFilter({ state: "running", agent: "codex" }, "state", "running")).toEqual({
       agent: "codex",
     });
+  });
+});
+
+describe("showsInFilteredList", () => {
+  test("a sessão em foco aparece mesmo fora do filtro", () => {
+    expect(showsInFilteredList(site, { agent: "codex" }, false)).toBe(false);
+    expect(showsInFilteredList(site, { agent: "codex" }, true)).toBe(true);
+    expect(showsInFilteredList(api, { agent: "codex" }, false)).toBe(true);
+  });
+});
+
+describe("folderFilterLabels", () => {
+  test("nome único fica só o nome", () => {
+    const labels = folderFilterLabels(["/projetos/api", "/projetos/site"]);
+    expect(labels.get("/projetos/api")).toBe("api");
+    expect(labels.get("/projetos/site")).toBe("site");
+  });
+
+  test("nome repetido ganha o pai", () => {
+    const labels = folderFilterLabels(["/u/projetos/api", "/u/trabalho/api", "/u/site"]);
+    expect(labels.get("/u/projetos/api")).toBe("api — projetos/");
+    expect(labels.get("/u/trabalho/api")).toBe("api — trabalho/");
+    expect(labels.get("/u/site")).toBe("site");
+  });
+
+  test("pai também repetido sobe mais um nível", () => {
+    const labels = folderFilterLabels(["/a/x/api", "/b/x/api", "C:\\c\\x\\api"]);
+    expect(labels.get("/a/x/api")).toBe("api — a/x/");
+    expect(labels.get("/b/x/api")).toBe("api — b/x/");
+    expect(labels.get("C:\\c\\x\\api")).toBe("api — c/x/");
   });
 });
