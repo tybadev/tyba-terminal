@@ -519,9 +519,42 @@ fn read_note(
         text
     };
     if super::has_control_chars(&text) {
-        return Err(format!("{file}: tem caractere de controle; não carreguei"));
+        return Err(ui_err(
+            "control_char",
+            format!("{file}: tem caractere de controle; não carreguei"),
+            &[("file", file)],
+        ));
     }
     Ok(Some((text, id)))
+}
+
+/// Erro de nota que chega à tela: `AppError` em JSON (código
+/// `orbit_note.<code>`, traduzido no front por `translateError`), com a frase
+/// em pt-BR em `text` — [`plain`] a devolve a quem não é tela (o agente, o
+/// log).
+fn ui_err(code: &str, text: String, params: &[(&str, &str)]) -> String {
+    let mut e = crate::error::AppError::new(&format!("orbit_note.{code}")).with("text", text);
+    for (k, v) in params {
+        e = e.with(k, *v);
+    }
+    e.json()
+}
+
+/// A frase em pt-BR de um erro de nota ([`ui_err`]); texto solto passa igual.
+pub fn plain(e: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(e)
+        .ok()
+        .and_then(|v| v["params"]["text"].as_str().map(str::to_string))
+        .unwrap_or_else(|| e.to_string())
+}
+
+/// O erro para a tela: o de [`ui_err`] fica; texto solto (do sistema de
+/// arquivos, da pasta) vai como `orbit_note.detail`, sem tradução do detalhe.
+fn to_ui(e: String) -> String {
+    if serde_json::from_str::<serde_json::Value>(&e).is_ok_and(|v| v["code"].is_string()) {
+        return e;
+    }
+    ui_err("detail", e.clone(), &[("detail", &e)])
 }
 
 fn write_note(
@@ -532,12 +565,18 @@ fn write_note(
     base: &Path,
 ) -> Result<(), String> {
     if text.len() as u64 > MAX_NOTE_BYTES {
-        return Err(format!(
-            "a nota passa de {} KiB; não gravei",
-            MAX_NOTE_BYTES / 1024
-        ));
+        return Err(too_big());
     }
     fsguard::write_inside(dir, &dir.join(file), text, expect).map_err(|e| rel_err(e, base))
+}
+
+fn too_big() -> String {
+    let kib = (MAX_NOTE_BYTES / 1024).to_string();
+    ui_err(
+        "too_big",
+        format!("a nota passa de {kib} KiB; não gravei"),
+        &[("kib", &kib)],
+    )
 }
 
 /// A fase 1 do [`write_note`] no [`NoteFiles::sync`]: as mesmas conferências
@@ -550,10 +589,7 @@ fn prepare_note(
     base: &Path,
 ) -> Result<fsguard::Prepared, String> {
     if text.len() as u64 > MAX_NOTE_BYTES {
-        return Err(format!(
-            "a nota passa de {} KiB; não gravei",
-            MAX_NOTE_BYTES / 1024
-        ));
+        return Err(too_big());
     }
     fsguard::prepare_inside(dir, &dir.join(file), text, expect).map_err(|e| rel_err(e, base))
 }
@@ -649,7 +685,11 @@ fn commit_disk(ops: Vec<DiskOp>) -> Vec<DiskFail> {
                         .err()
                         .map(|e| DiskFail {
                             node: node.clone(),
-                            error: format!("não deu para renomear {from} para {to}: {e}"),
+                            error: ui_err(
+                                "rename_failed",
+                                format!("não deu para renomear {from} para {to}: {e}"),
+                                &[("from", &from), ("to", &to), ("detail", &e.to_string())],
+                            ),
                             keep: None,
                             from: Some(from),
                         })
@@ -994,8 +1034,9 @@ impl NoteFiles {
         }
         if let Some(e) = failure {
             // Fase 1 falhou: as temps saem com o `plan`; o disco fica igual.
+            // A recusa vai a quem escreveu (o agente): a frase, não o JSON.
             *graph = input;
-            return Err(e);
+            return Err(plain(&e));
         }
         // Fase 2: todas as notas prepararam. Nota a nota, troca a temp e
         // faz o `mv`. A que falha aqui (o arquivo mudou no meio) vira erro
@@ -1084,6 +1125,7 @@ impl NoteFiles {
         for (key, e) in errors {
             match e {
                 Some(e) => {
+                    let e = to_ui(e);
                     if inner.errors.get(&key) != Some(&e) {
                         (self.emit)(NoteEvent::Error {
                             graph_id: key.0.clone(),
@@ -1210,11 +1252,13 @@ impl NoteFiles {
             let old = links.get(id);
             if old.is_some_and(|o| o.hash != o.cache_hash) {
                 // O banco só tem a versão redigida: nunca vai para um arquivo.
-                return fail_or(
+                return fail_or(ui_err(
+                    "sensitive_old_file",
                     "a nota tem dado sensível no arquivo antigo: o TYBA não grava a versão \
                      redigida na pasta nova; copie o arquivo no editor"
                         .into(),
-                );
+                    &[],
+                ));
             }
             // Conflito pendente na pasta antiga: o texto do dono não se perde,
             // é o que vai para a pasta nova.
@@ -1238,11 +1282,13 @@ impl NoteFiles {
                 None => {
                     if text.contains(crate::session::redact::REDACTION_MARK) {
                         // Nunca um `.md` novo a partir de texto redigido.
-                        return fail_or(
+                        return fail_or(ui_err(
+                            "redacted_new_file",
                             "a nota tem texto redigido: o TYBA não cria arquivo com ele; \
                              recrie a nota no editor"
                                 .into(),
-                        );
+                            &[],
+                        ));
                     }
                     let file = free_name(dir, &title, taken);
                     match prepare_note(dir, &file, &text, Expect::Absent, base) {
@@ -1708,13 +1754,21 @@ impl NoteFiles {
         graph_dir: &str,
         node: &str,
     ) -> Result<PathBuf, String> {
-        let path = self
-            .path(graph_id, graph_dir, node)
-            .ok_or("a nota não tem arquivo no disco")?;
+        let path = self.path(graph_id, graph_dir, node).ok_or_else(|| {
+            ui_err(
+                "no_file_on_disk",
+                "a nota não tem arquivo no disco".into(),
+                &[],
+            )
+        })?;
         let real = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
         let base = std::fs::canonicalize(graph_dir).map_err(|e| e.to_string())?;
         if !real.starts_with(&base) || !real.is_file() {
-            return Err("o arquivo da nota está fora da pasta do grafo".into());
+            return Err(ui_err(
+                "outside_graph",
+                "o arquivo da nota está fora da pasta do grafo".into(),
+                &[],
+            ));
         }
         Ok(real)
     }
@@ -1734,7 +1788,7 @@ impl NoteFiles {
         self.store
             .get_orbit_graph(graph_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "grafo não encontrado".into())
+            .ok_or_else(|| ui_err("graph_not_found", "grafo não encontrado".into(), &[]))
     }
 
     /// "Recarregar" (`keep_mine = false`): vale o disco. "Manter a minha":
@@ -1749,17 +1803,20 @@ impl NoteFiles {
         let mut link = self
             .links(graph_id)?
             .remove(node)
-            .ok_or("a nota não tem arquivo")?;
-        let pending = link
-            .conflict
-            .clone()
-            .ok_or("esta nota não tem conflito pendente")?;
+            .ok_or_else(|| ui_err("no_file", "a nota não tem arquivo".into(), &[]))?;
+        let pending = link.conflict.clone().ok_or_else(|| {
+            ui_err(
+                "no_conflict",
+                "esta nota não tem conflito pendente".into(),
+                &[],
+            )
+        })?;
         let base = std::fs::canonicalize(&graph.dir).unwrap_or_default();
         let dir = self
             .dir_of(&graph, false)?
-            .ok_or("a pasta das notas sumiu")?;
-        let (disk, file_id) =
-            read_note(&dir, &link.file, &base)?.ok_or("o arquivo da nota sumiu")?;
+            .ok_or_else(|| ui_err("folder_gone", "a pasta das notas sumiu".into(), &[]))?;
+        let (disk, file_id) = read_note(&dir, &link.file, &base)?
+            .ok_or_else(|| ui_err("file_gone", "o arquivo da nota sumiu".into(), &[]))?;
         let disk_cache = cache_of(&disk);
         if pending.disk != disk && pending.disk != disk_cache {
             link.conflict = Some(Pending {
@@ -1773,15 +1830,21 @@ impl NoteFiles {
                 disk: disk_cache,
                 mine: pending.mine,
             });
-            return Err("o arquivo mudou de novo: confira a diferença antes de escolher".into());
+            return Err(ui_err(
+                "changed_again",
+                "o arquivo mudou de novo: confira a diferença antes de escolher".into(),
+                &[],
+            ));
         }
         // Nunca grava texto redigido: arquivo com dado sensível (agora ou
         // quando o banco combinou com ele) só muda no editor.
         if keep_mine && (disk_cache != disk || link.hash != link.cache_hash) {
-            return Err(
+            return Err(ui_err(
+                "sensitive_keep",
                 "a nota tem dado sensível no arquivo: o TYBA não grava por cima; edite no editor"
                     .into(),
-            );
+                &[],
+            ));
         }
         let raw = if keep_mine {
             pending.mine.clone()
@@ -1818,14 +1881,18 @@ impl NoteFiles {
         let mut inner = self.inner.lock();
         let stored = self.stored(graph_id)?;
         if !stored.consented {
-            return Err("confirme o grafo importado antes".into());
+            return Err(ui_err(
+                "confirm_import",
+                "confirme o grafo importado antes".into(),
+                &[],
+            ));
         }
         let mut graph = stored.value;
         let title = graph
             .nodes
             .iter()
             .find(|n| n.id == node && matches!(n.kind, NodeKind::Note { .. }))
-            .ok_or("nota não encontrada")?
+            .ok_or_else(|| ui_err("not_found", "nota não encontrada".into(), &[]))?
             .title
             .clone();
         let base = std::fs::canonicalize(&graph.dir).unwrap_or_default();
@@ -1842,17 +1909,21 @@ impl NoteFiles {
             .clone()
             .unwrap_or_else(|| note_text(&graph, node).unwrap_or_default());
         if links.get(node).is_some_and(|l| l.hash != l.cache_hash) {
-            return Err(
+            return Err(ui_err(
+                "sensitive_rewrite",
                 "a nota tinha dado sensível: o TYBA só tem a versão redigida e não a grava; \
                  recrie o arquivo no editor"
                     .into(),
-            );
+                &[],
+            ));
         }
         if text.contains(crate::session::redact::REDACTION_MARK) {
-            return Err(
+            return Err(ui_err(
+                "redacted_rewrite",
                 "a nota tem texto redigido: o TYBA não cria arquivo com ele; recrie no editor"
                     .into(),
-            );
+                &[],
+            ));
         }
         let dir_s = dir.to_string_lossy().into_owned();
         let taken: HashSet<String> = links
@@ -1899,7 +1970,7 @@ impl NoteFiles {
             .iter()
             .any(|n| n.id == node && matches!(n.kind, NodeKind::Note { .. }))
         {
-            return Err("nota não encontrada".into());
+            return Err(ui_err("not_found", "nota não encontrada".into(), &[]));
         }
         graph.nodes.retain(|n| n.id != node);
         graph.edges.retain(|e| e.from != node && e.to != node);
