@@ -1,56 +1,46 @@
 ---
 title: "TYBA"
 sidebarTitle: "Introduction"
-description: "Open-source terminal to let many AI agents work loose without losing control — each isolated in the OS, and nothing ships without your approval."
+description: "Open-source terminal built around AI agents: Claude Code and Codex run free, like in any terminal, and TYBA is the best observer they have."
 ---
 
-TYBA runs several coding agents at once — Claude Code, Codex — each in an isolated git worktree, inside an OS sandbox, behind an approvals inbox.
+TYBA is a terminal. You run Claude Code, Codex or anything else in it, the way you would in any terminal: the agent is **free**, with your env and its own permission prompt. What TYBA adds is what a regular terminal can't see: what the agent is doing, when it needs you, what it changed, and several of them at once.
 
-It exists because running agents in parallel has two problems nobody solves together: they trample each other, and you don't know what they are doing until it has already happened.
-
-## What it guarantees
+## What it does
 
 <CardGroup cols={2}>
-  <Card title="The system enforces the jail" icon="lock">
-    The jail is enforced by the kernel, not asked for in a prompt. A `bash -c` the agent spawns inherits the same jail.
+  <Card title="Observes, without blocking" icon="eye">
+    Status, conversation history, subagents and each session's diff. Observing never blocks the agent.
   </Card>
-  <Card title="Many at once, no trampling" icon="git-branch">
-    One worktree per session. Agent A can't see or clobber B's tree, and neither touches your working copy.
+  <Card title="Tells you when it needs you" icon="inbox">
+    A permission request, a question or a finished turn becomes a notification and an Inbox item. You answer in the agent's prompt.
   </Card>
-  <Card title="Review before anything leaves" icon="eye">
-    The diff is built from local `.git` alone. The button that approves a push lives inside it.
+  <Card title="Many in parallel" icon="orbit">
+    Tabs, panes and worktrees, or Orbit: a canvas of connected agents, terminals and notes that runs end to end.
   </Card>
-  <Card title="An inbox, not N terminals" icon="inbox">
-    You answer whoever is blocked, without babysitting whoever isn't.
+  <Card title="A guardrail for the irreversible" icon="shield">
+    An agent pushing to main/master, merging or approving PRs is refused. Always, without asking.
   </Card>
 </CardGroup>
 
-**Fail-closed all the way down**: a policy that doesn't apply takes the session down. An approval channel that breaks becomes a denial. There is no path where failure turns into permission.
+On macOS and Linux, quitting the app kills nothing: the build and the agent keep running and come back when you open TYBA.
 
 ## Where to start
 
 <CardGroup cols={2}>
   <Card title="Installation" icon="download" href="/en/installation">
-    macOS, Linux and Windows — plus the two things you install yourself: an agent and a git repo.
+    macOS, Linux and Windows, and the two things you install separately: an agent and a git repository.
   </Card>
   <Card title="First session" icon="play" href="/en/first-session">
-    What happens between describing the task and the code existing.
+    Open a terminal, run the agent and see what TYBA shows around it.
   </Card>
-  <Card title="Risk classification" icon="shield" href="/en/security/risk-classification">
-    Exactly what goes through on its own and what waits for you.
+  <Card title="The guardrail" icon="shield" href="/en/security/risk-classification">
+    Exactly what TYBA refuses, and what is left to the agent.
   </Card>
-  <Card title="Platforms" icon="monitor" href="/en/security/platforms">
-    What the sandbox guarantees on each system — and where it guarantees less.
+  <Card title="Orbit" icon="orbit" href="/en/orbit/overview">
+    Agents connected on a canvas, from the first step to the last.
   </Card>
 </CardGroup>
-
-## Before you install
-
-<Warning>
-**The guarantee is not the same on all three systems.** On macOS and Linux the agent's reads are deny-by-default: your `~/.ssh` isn't forbidden, it doesn't exist. On Windows reads are allow-by-default, with a deny list of known secrets — your other repositories and the `.env` files of other projects are readable.
-
-It's all in [Platforms](/en/security/platforms). Read it before, not after.
-</Warning>
 
 ## About this documentation
 

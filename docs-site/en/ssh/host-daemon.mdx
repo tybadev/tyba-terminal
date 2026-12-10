@@ -1,0 +1,85 @@
+---
+title: "Sessions in the host daemon"
+sidebarTitle: "Host daemon"
+description: "Install the TYBA daemon on a Linux server and open sessions that keep running there when the connection drops or the app quits, and come back in the same tab."
+---
+
+A regular SSH session lives in a [`tmux` on the host](/en/ssh/persistence). A session in the daemon is another path: TYBA brings to the server the same process that, on your machine, holds the terminals while the app is closed (see [Sessions that keep running](/en/terminal/sessions-keep-running)). The tab comes back with the same process and the same screen, and the agent running in it talks to TYBA.
+
+<Note>
+The server must be **Linux x86_64 or aarch64**. A macOS server doesn't get the daemon. On your side, TYBA on macOS or Linux; on Windows, host daemon sessions don't work yet.
+</Note>
+
+## Install
+
+When you open an integrated SSH session on a host, the pane shows the **"Install the TYBA daemon on …?"** card. It says what happens:
+
+- it sends `tyba-ptyd` (~1 MB) **over the SSH connection itself** to `~/.tyba/remote-server/`. Nothing is downloaded on the server;
+- it checks the sha256 before using it, and again on every connection. If it doesn't match, it doesn't run;
+- it runs as your user, without `sudo`. Only a Unix socket: **nothing listens on the network**.
+
+The buttons: **Install**, **Always on this host**, **Not now**, **Never on this host**. The shell stays usable while you don't answer.
+
+Along with the daemon go TYBA's `pre-push` hook and the agent folder (for `claude` and `codex`), checked the same way. After updating TYBA, the first connection installs the new version before opening the session (*"installing the TYBA agent on …"*).
+
+### Linger
+
+If the server doesn't have *linger* on for your user, the card warns: sessions **die if the server reboots** and may die when your last SSH session there ends, if the server kills user processes on logout. The card shows the command to turn it on (it may need `sudo`) with **Copy**. TYBA doesn't turn it on for you.
+
+## Open a session
+
+With the daemon ready, the host gets, in `⌘T` and in the palette:
+
+- **New session in …'s daemon** — *"keeps running there if the connection drops"*;
+- the live sessions there that aren't in a tab here, with their size.
+
+The tab has the server glyph in the host's color. A session open **in another TYBA** opens too, with input, and the notice *"Also open in another TYBA. The size follows the last window that changed."* A session that belongs to an Orbit run of the TYBA over there shows up dimmed (*"from Orbit · only in the TYBA over there"*): it only opens there.
+
+## When the connection drops
+
+A drop ends nothing. The tab shows *"reconnecting…"* and *"the session is still alive on …"*, input is locked, and TYBA retries by itself, with a growing wait, for up to 5 minutes. After that, **Reconnect** tries again. When it's back, the screen is rebuilt with what happened while you were away.
+
+If a `claude` was asking for permission or waiting for you when the connection dropped, the tab says so.
+
+### A host that asks for a password
+
+TYBA only talks to the daemon over an already authenticated connection, and never stores or types a password. On a password host, the tab shows *"… asks for a password"* with **Open SSH tab for …**: log in through it and open the session again. With a key or an SSH agent, the tab connects directly.
+
+## Quitting the app
+
+⌘Q detaches: the session keeps going on the server. On reopening, the tab comes back *disconnected* and reconnects by itself if the host authenticates without asking (key or SSH agent). A password host waits for **Reconnect**.
+
+**End all sessions…** doesn't touch the server's sessions.
+
+## Detach and end
+
+| Action | What happens |
+| --- | --- |
+| **Close the tab** | Ends the session on the server, like a local tab. If another TYBA is in it, it asks for confirmation. |
+| **Detach** (right click on the tab) | Closes the tab and leaves the session running. It goes back to the host's list. |
+
+## Settings
+
+In **Settings → Integrations → SSH hosts**, each host shows the daemon's state (**Daemon v…**, **No daemon**, **Never on this host**, **Not supported**, **Unsafe**…) and:
+
+- **Show detail**: binary, sha256 check, socket, connection, consent, guardrail and TYBA agent;
+- **Sessions in the daemon**: the list, with **Open** and **New session in the daemon**;
+- **Check again**;
+- **Remove from server**: deletes `~/.tyba/remote-server/` on the host and stops the daemon, along with its live sessions. The confirmation counts how many stop. Nothing else on the server is touched.
+
+## When the server refuses
+
+- **No `sha256sum` or `shasum`:** TYBA has no way to check the daemon and doesn't install it.
+- **A folder writable by others, a symlink, or owned by another user:** the state becomes **Unsafe**. TYBA neither uses nor overwrites what's there; fix the permissions and check again.
+- **`AllowStreamLocalForwarding no`:** TYBA talks to the daemon through a bridge over `ssh` itself, capped at 8 sessions per host. To go past that, turn the option on in that server's `sshd`.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Agent on the server" icon="bot" href="/en/ssh/agent-over-ssh">
+    What TYBA sees and refuses in the `claude` running on the host.
+  </Card>
+  <Card title="Session persistence" icon="server" href="/en/ssh/persistence">
+    The regular SSH session, in the host's tmux.
+  </Card>
+</CardGroup>

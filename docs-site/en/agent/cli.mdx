@@ -17,7 +17,7 @@ Every TYBA pane has the `tyba` command on its `PATH`. It talks to the **running*
 | `tyba swap <pane> <pane>` | Swaps the two panes' places; focus stays in the same tab |
 | `tyba move <pane> <side> <other> [N]` | Moves the pane to one side (`left`, `right`, `up`, `down`) of another, keeping its process |
 | `tyba focus --left` (`--right`, `--up`, `--down`, `--back`) | Focuses the neighbor in that direction, or goes back to the previous focus |
-| `tyba zoom <pane>` | Marks the pane as maximized in its tab (again to undo). For now only in the app state: the screen does not draw the zoom yet |
+| `tyba zoom <pane>` | Maximizes the pane in its tab, like `⌘⇧↩` (again to restore) |
 | `tyba send <pane> <text>` | Sends the text to the pane's agent while it is idle, waiting for you |
 
 Every command accepts `--json` with stable fields: new versions only add.

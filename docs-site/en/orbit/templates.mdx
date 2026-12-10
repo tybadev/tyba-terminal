@@ -1,0 +1,50 @@
+---
+title: "Templates"
+description: "Save a piece of a graph (nodes, connections, variables) and reapply it in any graph on the machine, with no absolute paths and no ids from the current run."
+---
+
+A template is a selection of nodes kept for reuse: the "implement → test → review" trio, the server + browser pair. It applies to **every graph on this machine**.
+
+## Save
+
+1. Select the nodes on the canvas.
+2. Right click → **Save as template…**
+3. Give it a name (one line) and check the preview.
+
+What goes in:
+
+| | |
+| --- | --- |
+| **Nodes and connections** | The selected nodes and the connections **between them**. A connection whose other end is outside the selection stays out, and the preview says which. |
+| **Folders** | Become relative to the graph folder. A node whose folder is outside it doesn't go in: move the folder or take the node out of the selection. |
+| **Variables** | Only the `{{name}}` these nodes use. A secret variable goes **with its name only**, never its value. |
+| **Service** | Keeps the compose service, host and port. Session, tunnel and container stay behind: they belong to the current run. |
+
+A repeated name is refused, regardless of case.
+
+## Apply
+
+Templates live in the **Templates** drawer, in the top strip (or in **⋯ Panels**). Three ways to apply one:
+
+- **drag** it from the drawer onto the canvas: the nodes land where you drop them;
+- **Apply at center**, in the drawer;
+- from the **canvas palette** (`⌘K` or `/`), in the Templates group: the nodes land at the click point.
+
+Nodes come in with new ids, already selected, with their folders under the graph folder. Missing variables are created; the ones the graph already has **stay as they were**. A secret created by the template arrives without a value: fill it in under **Variables**.
+
+`⌘Z` right after applying removes the nodes and variables the template created. The notes' `.md` files stay on disk.
+
+## Rename and delete
+
+Renaming or deleting a template doesn't change the graphs it was already applied to, nor the variables it created.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Orbit" icon="orbit" href="/en/orbit/overview">
+    Variables, roles and exporting the whole graph.
+  </Card>
+  <Card title="Notes" icon="file-text" href="/en/orbit/notes">
+    What happens to a note's `.md`.
+  </Card>
+</CardGroup>
