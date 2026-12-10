@@ -658,7 +658,7 @@ mod tests {
                 let mut env = HashMap::new();
                 with_hooks(&mut env, &self.hooks);
                 sh.envs(env);
-                sh.output().unwrap()
+                run_past_etxtbsy(&mut sh)
             }
 
             fn remote_main(&self) -> String {
@@ -668,6 +668,22 @@ mod tests {
                     .unwrap();
                 String::from_utf8_lossy(&out.stdout).trim().to_string()
             }
+        }
+
+        /// No Linux, um teste paralelo que faz fork enquanto outro grava um
+        /// hook herda o descritor de escrita até o exec, e o git recebe
+        /// ETXTBSY ao executar o hook recém-gravado. O git aborta antes de
+        /// commitar ou empurrar, então repetir é seguro.
+        fn run_past_etxtbsy(sh: &mut Command) -> Output {
+            let mut out = sh.output().unwrap();
+            for _ in 0..5 {
+                if !String::from_utf8_lossy(&out.stderr).contains("Text file busy") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                out = sh.output().unwrap();
+            }
+            out
         }
 
         impl Lab {
@@ -685,7 +701,7 @@ mod tests {
                 let mut env = HashMap::new();
                 with_hooks(&mut env, &self.hooks);
                 sh.envs(env);
-                sh.output().unwrap()
+                run_past_etxtbsy(&mut sh)
             }
         }
 
