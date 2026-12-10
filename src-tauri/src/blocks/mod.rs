@@ -240,7 +240,7 @@ fn read_row(screen: &vt100::Screen, row: u16, cols: u16) -> RawRow {
         let piece = if contents.is_empty() {
             " ".to_string()
         } else {
-            contents
+            contents.to_string()
         };
 
         match &open {

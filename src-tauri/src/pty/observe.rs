@@ -92,7 +92,7 @@ impl ScreenPipe {
 /// regras da sessão. A região de cada regra é aparada de novo na avaliação, e
 /// pedir aqui mais linhas do que alguém olha só custa hash.
 fn cut_screen(state: &ScreenState) -> ScreenSnapshot {
-    screen::snapshot(state.parser.screen(), MAX_REGION_LINES)
+    screen::snapshot(&state.parser, MAX_REGION_LINES)
 }
 
 #[cfg(test)]
