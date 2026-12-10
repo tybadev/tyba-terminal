@@ -25,6 +25,15 @@ O cadastro fica em **Conexões SSH**, na sidebar. É de lá que sai tudo.
 **Não existe atalho dedicado** para abrir Conexões, e **elas não estão na paleta de comandos**. Os caminhos são os três acima.
 </Note>
 
+## A tela de Conexões
+
+No topo, o resumo (*4 hosts · 1 conectado*), o campo **Filtrar hosts**, **Novo grupo** e **Nova conexão**. Embaixo, os hosts em cartões, por grupo.
+
+- **Filtrar hosts** procura no apelido, no endereço e no usuário, sem diferenciar maiúscula. Grupo sem nenhum host que bata some enquanto o filtro está escrito.
+- Cada cartão mostra apelido, `usuário@endereço` e uma linha de detalhe: porta, **tipo de autenticação** (*chave* com o nome do arquivo, *chave do agente*, *senha* ou *automático*), o ProxyJump e o número de túneis, quando há.
+- **Host conectado** acende e diz *Conectado · 2 sessões*. O botão vira **Abrir**, que leva à sessão que já está aberta em vez de conectar de novo — o duplo-clique e o `↵` também. Desconectado, o cartão diz quando foi a última conexão e o botão é **Conectar**.
+- **Editar conexão** e **Remover conexão** ficam no menu **…** do cartão. Remover pede um segundo clique para confirmar, com o menu ainda aberto.
+
 ## Cadastrar um host
 
 **Nova conexão**, na tela de Conexões. Só dois campos são obrigatórios.
@@ -50,6 +59,30 @@ Grupo é organização, e é o que habilita o [broadcast](/pt-br/ssh/broadcast):
 A cor não é decoração: ela vai para o workspace, para os chips do broadcast e para o workspace de um shell de container remoto. Em uma tela com quatro panes SSH, é como você sabe onde está digitando.
 
 Conectar por um grupo nomeia o workspace com o **nome e a cor do grupo**. Conectar um host sozinho usa o **apelido e a cor do host**.
+
+## O `ssh` digitado no terminal
+
+Rodar `ssh` à mão num shell local também funciona: é um terminal comum. Quando o login no servidor se confirma, o TYBA percebe e põe um aviso no topo do bloco do comando — *Sessão SSH sem integração* — oferecendo abrir aquilo como sessão TYBA, que ganha blocos, cwd, Docker e os arquivos do servidor.
+
+| Host | Botão principal | O que faz |
+| --- | --- | --- |
+| **Cadastrado** | *Abrir como sessão TYBA* | Abre a sessão integrada **no lugar deste terminal**; o `ssh` daqui é encerrado. |
+| **Não cadastrado** | *Cadastrar e abrir integrado* | Cadastra o host com o destino que o `ssh` usou e faz a mesma troca. Se o cadastro direto não fecha (um apelido já em uso, por exemplo), abre o formulário preenchido. |
+
+*Agora não* fecha o aviso. *Nunca para este host* põe o destino na lista de negados, e o aviso não aparece mais para ele. O aviso nunca escreve nada no terminal que está rodando: só oferece.
+
+As opções ficam em **Configurações → Integrações → Hosts SSH**:
+
+| Opção | Padrão | O que faz |
+| --- | --- | --- |
+| **Detectar ssh digitado** | **Ligada** | Desligada, o TYBA não olha o `ssh` digitado. |
+| **Quando detectar** | *Sempre perguntar* | *Sempre perguntar* mostra o aviso. *Sempre abrir integrado* troca direto quando o host é cadastrado — o não cadastrado ainda cai no aviso, porque cadastrar é decisão sua. *Nunca* não faz nada. |
+
+Logo abaixo vêm os hosts negados, um por linha (`usuário@host:porta`, com *Negado desde* e a data), cada um com **Remover**. O campo do fim, com o botão **Negar**, acrescenta um à mão.
+
+<Note>
+A detecção lê o comando pela [shell integration](/pt-br/terminal/shell-integration); sem ela, não há aviso. E ela só reconhece `ssh` interativo escrito como `ssh`: um alias ou função do seu shell (`s prod`), um `ssh` com comando remoto, um túnel com `-N` ou uma linha encadeada com `&&` ou pipe não geram aviso.
+</Note>
 
 ## O seu ~/.ssh/config
 

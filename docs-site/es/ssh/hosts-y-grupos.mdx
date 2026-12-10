@@ -25,6 +25,15 @@ El registro está en **SSH Connections**, en la sidebar. De ahí sale todo.
 **No existe atajo dedicado** para abrir Connections, y **no están en la paleta de comandos**. Los caminos son los tres de arriba.
 </Note>
 
+## La pantalla de Connections
+
+Arriba: el resumen (*4 hosts · 1 connected*), el campo **Filter hosts**, **New group** y **New connection**. Abajo, los hosts en tarjetas, por grupo.
+
+- **Filter hosts** busca en el alias, la dirección y el usuario, sin distinguir mayúsculas. Un grupo sin ningún host que coincida desaparece mientras el filtro tiene texto.
+- Cada tarjeta muestra el alias, `usuario@dirección` y una línea de detalle: puerto, **tipo de autenticación** (*key* con el nombre del archivo, *agent key*, *password* o *automatic*), el ProxyJump y el número de túneles, cuando los hay.
+- **Un host conectado** se enciende y dice *Connected · 2 sessions*. El botón pasa a ser **Open**, que lleva a la sesión ya abierta en vez de conectar otra vez — el doble clic y `↵` también. Desconectado, la tarjeta dice cuándo fue la última conexión y el botón es **Connect**.
+- **Edit connection** y **Remove connection** están en el menú **…** de la tarjeta. Quitar pide un segundo clic para confirmar, con el menú todavía abierto.
+
 ## Registrar un host
 
 **New connection**, en la pantalla de Connections. Solo dos campos son obligatorios.
@@ -50,6 +59,30 @@ El grupo es organización, y es lo que habilita el [broadcast](/es/ssh/broadcast
 El color no es decoración: va al workspace, a los chips del broadcast y al workspace de un shell de container remoto. En una pantalla con cuatro panes SSH, es como sabes dónde estás escribiendo.
 
 Conectar por un grupo nombra el workspace con el **nombre y el color del grupo**. Conectar un host solo usa el **alias y el color del host**.
+
+## El `ssh` escrito en la terminal
+
+Correr `ssh` a mano en un shell local también funciona: es una terminal común. Cuando el login en el servidor se confirma, TYBA lo nota y pone un aviso arriba del bloque del comando — *SSH session without integration* — que ofrece abrir eso como sesión TYBA, con bloques, cwd, Docker y los archivos del servidor.
+
+| Host | Botón principal | Qué hace |
+| --- | --- | --- |
+| **Registrado** | *Open as TYBA session* | Abre la sesión integrada **en lugar de esta terminal**; el `ssh` de aquí se cierra. |
+| **No registrado** | *Register and open integrated* | Registra el host con el destino que usó el `ssh` y hace el mismo cambio. Si el registro directo no se completa (un alias ya en uso, por ejemplo), abre el formulario prellenado. |
+
+*Not now* cierra el aviso. *Never for this host* pone el destino en la lista de denegados, y el aviso ya no aparece para él. El aviso nunca escribe nada en la terminal que está corriendo: solo ofrece.
+
+Las opciones están en **Settings → Integrations → SSH hosts**:
+
+| Opción | Por defecto | Qué hace |
+| --- | --- | --- |
+| **Detect typed ssh** | **Activada** | Desactivada, TYBA no mira el `ssh` escrito. |
+| **When detected** | *Always ask* | *Always ask* muestra el aviso. *Always open integrated* cambia directo cuando el host está registrado — el no registrado sigue cayendo en el aviso, porque registrar es decisión tuya. *Never* no hace nada. |
+
+Justo debajo vienen los hosts denegados, uno por línea (`user@host:port`, con *Denied since* y la fecha), cada uno con **Remove**. El campo del final, con el botón **Deny**, agrega uno a mano.
+
+<Note>
+La detección lee el comando por la [shell integration](/es/terminal/shell-integration); sin ella, no hay aviso. Y solo reconoce `ssh` interactivo escrito como `ssh`: un alias o función de tu shell (`s prod`), un `ssh` con comando remoto, un túnel con `-N` o una línea encadenada con `&&` o pipe no generan aviso.
+</Note>
 
 ## Tu ~/.ssh/config
 
