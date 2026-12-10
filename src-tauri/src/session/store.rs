@@ -4631,16 +4631,21 @@ impl Store {
     }
 
     /// Reabre a última linha `remote_agent` da sessão se ela é a espera
-    /// `event`/`tool_name` e estava aberta quando o app fechou: pendente, ou
-    /// largada no arranque (`category = 'done'`; a que o agente deixou fica
-    /// `request`). Devolve quantas reabriu (0 ou 1).
+    /// `event`/`tool_name`/`detail` e estava aberta quando o app fechou:
+    /// pendente, ou largada no arranque (`category = 'done'`; a que o agente
+    /// deixou fica `request`). O `detail` (o resumo) entra porque o fio não
+    /// traz id nem carimbo da espera: uma pergunta nova com o app fechado só
+    /// se separa da velha por ele. Compara a forma redigida, a que o banco
+    /// guarda. Devolve quantas reabriu (0 ou 1).
     pub fn reopen_remote_wait(
         &self,
         session_id: SessionId,
         event: &str,
         tool_name: Option<&str>,
+        detail: Option<&str>,
     ) -> Result<usize, StoreError> {
         let tool_name = tool_name.map(|t| redact(t).into_owned());
+        let detail = detail.map(|d| redact(d).into_owned());
         let conn = self.conn.lock();
         Ok(conn.execute(
             "UPDATE notification SET pending = 1, category = 'request'
@@ -4649,11 +4654,12 @@ impl Store {
                  WHERE session_id = ?1 AND kind = 'remote_agent'
                  ORDER BY at_ms DESC, id DESC LIMIT 1)
                AND (pending = 1 OR category = 'done')
+               AND detail IS ?4
                AND EXISTS (
                  SELECT 1 FROM notification_remote r
                  WHERE r.notification_id = notification.id
                    AND r.event = ?2 AND r.tool_name IS ?3)",
-            params![session_id.to_string(), event, tool_name],
+            params![session_id.to_string(), event, tool_name, detail],
         )?)
     }
 
