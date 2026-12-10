@@ -630,12 +630,21 @@ applies_to = ["shell"]
         // Nenhuma regra casa: é o pior caso, porque todas as 128 são avaliadas.
         assert_eq!(m.evaluate_shell(&tela), Verdict::NoMatch);
 
-        const RODADAS: u32 = 200;
-        let inicio = std::time::Instant::now();
-        for _ in 0..RODADAS {
-            std::hint::black_box(m.evaluate_shell(std::hint::black_box(&tela)));
-        }
-        let por_avaliacao = inicio.elapsed() / RODADAS;
+        // O melhor de 5 lotes, não a média de um só: na CI os outros testes
+        // disputam a CPU, e um lote preemptado passava do teto sem o motor ter
+        // mudado. Motor que engordou de verdade passa do teto em todo lote.
+        const LOTES: u32 = 5;
+        const RODADAS: u32 = 40;
+        let por_avaliacao = (0..LOTES)
+            .map(|_| {
+                let inicio = std::time::Instant::now();
+                for _ in 0..RODADAS {
+                    std::hint::black_box(m.evaluate_shell(std::hint::black_box(&tela)));
+                }
+                inicio.elapsed() / RODADAS
+            })
+            .min()
+            .unwrap();
 
         assert!(
             por_avaliacao < std::time::Duration::from_millis(1),
