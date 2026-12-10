@@ -182,18 +182,40 @@ impl Drafts {
     }
 
     /// O grafo gravado: nó apagado (ou que deixou de ser Agente) perde o
-    /// rascunho; o do grupo (B3, G5) fica enquanto o grupo existe.
-    pub fn retain(&self, graph: &Graph) {
+    /// rascunho; o do grupo (B3, G5) fica enquanto o grupo existe. Grupo
+    /// desfeito (estava em `before`, não está em `graph`) passa o rascunho
+    /// a um membro que segue Agente ([`move_group_draft`]): o texto do dono
+    /// nunca some ao desagrupar.
+    pub fn retain(&self, before: Option<&Graph>, graph: &Graph) {
         let agents: BTreeSet<&str> = graph
             .nodes
             .iter()
             .filter(|n| matches!(n.kind, NodeKind::Agent { .. }))
             .map(|n| n.id.as_str())
-            .chain(graph.groups.iter().map(|g| g.id.as_str()))
             .collect();
-        self.inner
-            .lock()
-            .retain(|(g, n), _| g != &graph.id || agents.contains(n.as_str()));
+        let last = self.last_to(&graph.id);
+        let mut inner = self.inner.lock();
+        for old in before
+            .filter(|b| b.id == graph.id)
+            .map(|b| b.groups.as_slice())
+            .unwrap_or_default()
+        {
+            if graph.groups.iter().any(|g| g.id == old.id) {
+                continue;
+            }
+            let members: Vec<&str> = old
+                .members
+                .iter()
+                .map(String::as_str)
+                .filter(|m| agents.contains(m))
+                .collect();
+            move_group_draft(&mut inner, &graph.id, &old.id, &members, last.as_deref());
+        }
+        inner.retain(|(g, n), _| {
+            g != &graph.id
+                || agents.contains(n.as_str())
+                || graph.groups.iter().any(|grp| &grp.id == n)
+        });
     }
 
     pub fn forget_graph(&self, graph: &str) {
@@ -218,6 +240,77 @@ impl Drafts {
             .values()
             .filter_map(|d| d.clip.clone())
             .collect()
+    }
+}
+
+/// Desagrupar (B3): o rascunho do grupo `group` vai para o membro a quem o
+/// dono escreveu por último (`last`), senão para o primeiro de `members`.
+///
+/// Membro sem rascunho recebe o do grupo como está. Membro com rascunho
+/// próprio junta: texto dele + linha em branco + texto do grupo; as menções
+/// do grupo entram depois das dele (a que repete o rótulo de outra, ou passa
+/// do teto, fica só como texto); o recorte dele fica, e o do grupo sai do
+/// rascunho como recorte substituído (segue na memória do Design até fechar
+/// o grafo). A junção que passa do teto de texto vai para o próximo membro
+/// em que cabe (o sem rascunho sempre cabe); se não cabe em nenhum, fica no
+/// preferido mesmo acima do teto — nada é cortado: guardar e enviar recusam
+/// com o aviso do teto até o dono encurtar.
+fn move_group_draft(
+    inner: &mut HashMap<(String, String), Draft>,
+    graph: &str,
+    group: &str,
+    members: &[&str],
+    last: Option<&str>,
+) {
+    let Some(draft) = inner.remove(&(graph.to_string(), group.to_string())) else {
+        return;
+    };
+    let mut order: Vec<&str> = Vec::with_capacity(members.len());
+    if let Some(l) = last.filter(|l| members.contains(l)) {
+        order.push(l);
+    }
+    order.extend(members.iter().copied().filter(|m| Some(*m) != last));
+    let Some(&first) = order.first() else {
+        return;
+    };
+    let joined = |m: &str| -> Draft {
+        match inner.get(&(graph.to_string(), m.to_string())) {
+            Some(own) if !own.is_blank() => join_drafts(own, &draft),
+            _ => draft.clone(),
+        }
+    };
+    let (to, merged) = order
+        .iter()
+        .map(|m| (*m, joined(m)))
+        .find(|(_, d)| check(d).is_ok())
+        .unwrap_or_else(|| (first, joined(first)));
+    inner.insert((graph.to_string(), to.to_string()), merged);
+}
+
+/// O rascunho próprio `own` com o do grupo `group` no fim
+/// ([`move_group_draft`]).
+fn join_drafts(own: &Draft, group: &Draft) -> Draft {
+    let text = if own.text.trim().is_empty() {
+        group.text.clone()
+    } else if group.text.trim().is_empty() {
+        own.text.clone()
+    } else {
+        format!("{}\n\n{}", own.text, group.text)
+    };
+    let mut mentions = own.mentions.clone();
+    for m in &group.mentions {
+        if mentions.len() >= MAX_MENTIONS {
+            break;
+        }
+        if !mentions.iter().any(|o| o.label() == m.label()) {
+            mentions.push(m.clone());
+        }
+    }
+    Draft {
+        mentions: live_mentions(&text, &mentions),
+        text,
+        caret: own.caret,
+        clip: own.clip.clone().or_else(|| group.clip.clone()),
     }
 }
 
@@ -813,7 +906,7 @@ mod tests {
             edges: vec![],
             variables: Default::default(),
         };
-        d.retain(&graph);
+        d.retain(None, &graph);
         assert_eq!(d.nodes("g"), vec!["a"]);
         assert_eq!(d.nodes("h"), vec!["b"]);
     }
@@ -1018,11 +1111,138 @@ mod tests {
             edges: vec![],
             variables: Default::default(),
         };
-        d.retain(&graph);
+        d.retain(None, &graph);
         assert_eq!(d.nodes("g"), ["grp"]);
+        let before = graph.clone();
         graph.groups.clear();
-        d.retain(&graph);
+        d.retain(Some(&before), &graph);
         assert!(d.nodes("g").is_empty());
+    }
+
+    fn grouped(members: &[&str]) -> Graph {
+        Graph {
+            groups: vec![crate::orbit::group::Group {
+                id: "grp".into(),
+                name: "Grupo".into(),
+                members: members.iter().map(|m| m.to_string()).collect(),
+            }],
+            id: "g".into(),
+            name: "g".into(),
+            dir: String::new(),
+            secrets: Default::default(),
+            nodes: members.iter().map(|m| member(m)).collect(),
+            edges: vec![],
+            variables: Default::default(),
+        }
+    }
+
+    fn ungroup(d: &Drafts, members: &[&str]) {
+        let before = grouped(members);
+        let mut after = before.clone();
+        after.groups.clear();
+        d.retain(Some(&before), &after);
+    }
+
+    /// Desagrupar não apaga o rascunho do grupo: vai ao membro a quem o dono
+    /// escreveu por último, senão ao primeiro, com texto e recorte.
+    #[test]
+    fn ungrouping_hands_the_group_draft_to_the_last_written_member_or_the_first() {
+        let d = Drafts::default();
+        let draft = Draft {
+            clip: Some("c1".into()),
+            ..text("para todos")
+        };
+        d.set("g", "grp", draft.clone()).unwrap();
+        ungroup(&d, &["a", "b"]);
+        assert_eq!(d.nodes("g"), ["a"]);
+        assert_eq!(d.get("g", "a"), draft);
+
+        let d = Drafts::default();
+        d.set("g", "grp", draft.clone()).unwrap();
+        d.wrote("g", "b");
+        ungroup(&d, &["a", "b"]);
+        assert_eq!(d.nodes("g"), ["b"]);
+        assert_eq!(d.get("g", "b"), draft);
+    }
+
+    /// Membro com rascunho próprio junta: o dele, linha em branco, o do
+    /// grupo; o recorte dele fica.
+    #[test]
+    fn ungrouping_joins_the_group_draft_after_the_member_own() {
+        let d = Drafts::default();
+        d.set(
+            "g",
+            "grp",
+            Draft {
+                clip: Some("do-grupo".into()),
+                mentions: vec![file("x.rs")],
+                ..text("grupo @x.rs")
+            },
+        )
+        .unwrap();
+        d.set(
+            "g",
+            "a",
+            Draft {
+                clip: Some("meu".into()),
+                caret: 3,
+                ..text("meu")
+            },
+        )
+        .unwrap();
+        ungroup(&d, &["a", "b"]);
+        let got = d.get("g", "a");
+        assert_eq!(got.text, "meu\n\ngrupo @x.rs");
+        assert_eq!(got.mentions, vec![file("x.rs")]);
+        assert_eq!(got.clip.as_deref(), Some("meu"));
+        assert_eq!(got.caret, 3);
+        assert_eq!(d.nodes("g"), ["a"]);
+
+        // Sem recorte próprio, o do grupo vem junto.
+        let d = Drafts::default();
+        d.set(
+            "g",
+            "grp",
+            Draft {
+                clip: Some("do-grupo".into()),
+                ..text("grupo")
+            },
+        )
+        .unwrap();
+        d.set("g", "a", text("meu")).unwrap();
+        ungroup(&d, &["a"]);
+        assert_eq!(d.get("g", "a").clip.as_deref(), Some("do-grupo"));
+    }
+
+    /// A junção que passaria do teto vai a outro membro em que cabe; não
+    /// cabendo em nenhum, fica inteira no preferido (nada é cortado).
+    #[test]
+    fn ungrouping_never_truncates_a_join_over_the_ceiling() {
+        let half = "x".repeat(MAX_DRAFT_CHARS / 2 + 1);
+        let d = Drafts::default();
+        d.set("g", "grp", text(&half)).unwrap();
+        d.set("g", "a", text(&half)).unwrap();
+        ungroup(&d, &["a", "b"]);
+        assert_eq!(d.get("g", "a").text, half);
+        assert_eq!(d.get("g", "b").text, half);
+
+        let d = Drafts::default();
+        d.set("g", "grp", text(&half)).unwrap();
+        d.set("g", "a", text("meu")).unwrap();
+        d.set("g", "b", text(&half)).unwrap();
+        d.wrote("g", "b");
+        ungroup(&d, &["a", "b"]);
+        assert_eq!(d.get("g", "a").text, format!("meu\n\n{half}"));
+        assert_eq!(d.get("g", "b").text, half);
+
+        let d = Drafts::default();
+        d.set("g", "grp", text(&half)).unwrap();
+        d.set("g", "a", text(&half)).unwrap();
+        ungroup(&d, &["a"]);
+        let got = d.get("g", "a").text;
+        assert_eq!(got, format!("{half}\n\n{half}"));
+        assert!(check(&d.get("g", "a")).is_err());
+        assert!(d.nodes("g") == ["a"]);
     }
 
     #[test]
