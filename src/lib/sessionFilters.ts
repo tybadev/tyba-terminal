@@ -3,6 +3,7 @@
 // testada; o App só junta o que cada linha da lateral já mostra e filtra.
 
 import type { SessionDot } from "./sessionCard";
+import { stripVerbatim } from "./utils";
 
 export type SessionFilterKey = "agent" | "branch" | "folder" | "state";
 
@@ -80,3 +81,44 @@ export const activeSessionFilterCount = (filters: SessionFilters): number =>
 /** Tecla que tira o filtro de um chip aceso (o X é só do mouse). */
 export const isRemoveFilterKey = (key: string): boolean =>
   key === "Backspace" || key === "Delete";
+
+/**
+ * A sessão em foco nunca some pelo filtro: a que o dono acabou de abrir nasce
+ * ativa e ficaria escondida, sem nada dizendo onde foi parar.
+ */
+export const showsInFilteredList = (
+  facets: SessionFacets,
+  filters: SessionFilters,
+  isActive: boolean,
+): boolean => isActive || matchesSessionFilters(facets, filters);
+
+/**
+ * Rótulo de cada pasta no menu Pasta… e no chip: o nome; nome repetido ganha
+ * o pai (`api — projetos/` e `api — trabalho/`), subindo até ficar distinto.
+ */
+export const folderFilterLabels = (paths: readonly string[]): Map<string, string> => {
+  const parts = new Map(
+    paths.map((p) => [p, stripVerbatim(p).split(/[/\\]+/).filter(Boolean)]),
+  );
+  const nameOf = (p: string) => parts.get(p)?.at(-1) ?? p;
+  const parentOf = (p: string, depth: number) => {
+    const segs = parts.get(p) ?? [];
+    return segs.slice(Math.max(0, segs.length - 1 - depth), -1).join("/");
+  };
+  const out = new Map<string, string>();
+  for (const p of parts.keys()) {
+    const twins = [...parts.keys()].filter((q) => nameOf(q) === nameOf(p));
+    if (twins.length === 1) {
+      out.set(p, nameOf(p));
+      continue;
+    }
+    const deepest = Math.max(...twins.map((q) => (parts.get(q)?.length ?? 1) - 1));
+    let depth = 1;
+    while (depth < deepest && new Set(twins.map((q) => parentOf(q, depth))).size < twins.length) {
+      depth++;
+    }
+    const parent = parentOf(p, depth);
+    out.set(p, parent ? `${nameOf(p)} — ${parent}/` : nameOf(p));
+  }
+  return out;
+};

@@ -229,11 +229,14 @@ import {
   FONT_SIZE_EVENT,
   getDefaultFontSize,
   setDefaultFontSize,
+  setDefaultLineHeight,
+  getDefaultLineHeight,
+  LINE_HEIGHT_EVENT,
   TERMINAL_CELL_WIDTH,
-  TERMINAL_LINE_HEIGHT,
   TerminalView,
   type PaneMenu,
 } from "./components/TerminalView";
+import { parseLineHeightPref } from "./lib/lineHeight";
 import { PromptQueue } from "./components/PromptQueue";
 import { usePromptQueue } from "./components/usePromptQueue";
 import {
@@ -435,10 +438,11 @@ import {
   SESSION_FILTER_KEYS,
   SESSION_FILTER_STATES,
   activeSessionFilterCount,
+  folderFilterLabels,
   isRemoveFilterKey,
-  matchesSessionFilters,
   sessionFilterState,
   sessionFilterValues,
+  showsInFilteredList,
   toggleSessionFilter,
   type SessionFacets,
   type SessionFilterKey,
@@ -719,6 +723,7 @@ const REVIEW_AGENT_KEY = "pref.review_agent";
 const DEFAULT_REVIEW_AGENT = "claude";
 const ACCOUNT_NAME_KEY = "pref.account_name";
 const FONT_SIZE_KEY = "pref.code.font_size";
+const LINE_HEIGHT_KEY = "pref.code.line_height";
 const SHOW_CONTAINERS_KEY = "pref.code.show_containers";
 const GIT_STATUS_KEY = "pref.git_status";
 const SHELL_INTEGRATION_KEY = "pref.shell_integration";
@@ -1725,6 +1730,7 @@ export default function App() {
     }
     const fontSize = Number(fontRaw);
     if (fontSize >= 10 && fontSize <= 20) setDefaultFontSize(fontSize);
+    setDefaultLineHeight(parseLineHeightPref(pref(LINE_HEIGHT_KEY)) ?? 1);
   }, []);
   applyPrefsRef.current = applyPrefs;
 
@@ -1776,6 +1782,7 @@ export default function App() {
       setBindings(parseBindings(prefs[BINDINGS_PREF_KEY] ?? null));
       const size = Number(prefs[FONT_SIZE_KEY] ?? 13);
       if (size >= 10 && size <= 20) setDefaultFontSize(size);
+      setDefaultLineHeight(parseLineHeightPref(prefs[LINE_HEIGHT_KEY]) ?? 1);
     });
     return () => {
       void offWarnings.then((off) => off());
@@ -5851,7 +5858,8 @@ export default function App() {
   );
   // Enquanto o terminal de uma sessão não mediu, a estimativa sai da fonte —
   // é o que evita o primeiro render posicionar os blocos com altura chutada.
-  const fallbackLineHeight = termFontSize * TERMINAL_LINE_HEIGHT;
+  const [termLineFactor, setTermLineFactor] = useState(getDefaultLineHeight);
+  const fallbackLineHeight = termFontSize * termLineFactor;
   const reportLineHeight = useCallback((id: SessionId, px: number) => {
     setTermLineHeight((prev) => withEntry(prev, id, px));
   }, []);
@@ -5870,6 +5878,12 @@ export default function App() {
     sync();
     window.addEventListener(FONT_SIZE_EVENT, sync);
     return () => window.removeEventListener(FONT_SIZE_EVENT, sync);
+  }, []);
+  useEffect(() => {
+    const sync = () => setTermLineFactor(getDefaultLineHeight());
+    sync();
+    window.addEventListener(LINE_HEIGHT_EVENT, sync);
+    return () => window.removeEventListener(LINE_HEIGHT_EVENT, sync);
   }, []);
 
   // O tty entrega linhas ou teclas? Decide se a seta vai ao PTY ou morre no
@@ -6498,7 +6512,9 @@ export default function App() {
             ...g,
             list: g.list.filter((w) => {
               const facets = facetsById.get(w.id);
-              return facets ? matchesSessionFilters(facets, sessionFilters) : false;
+              return facets
+                ? showsInFilteredList(facets, sessionFilters, w.id === layout.active_workspace)
+                : false;
             }),
           }))
           .filter((g) => g.list.length > 0);
@@ -6506,8 +6522,15 @@ export default function App() {
 
   // Funil da busca (quadro SidebarFiltrosV2, F1): nenhum chip parado; o
   // funil abre o menu e só o filtro aceso vira chip, com o X que o tira.
+  const folderLabels = folderFilterLabels(
+    [...facetsById.values()].flatMap((f) => (f.folder ? [f.folder] : [])),
+  );
   const filterLabelOf = (key: SessionFilterKey, v: string) =>
-    key === "state" ? t(`sessionFilterState_${v}`) : key === "folder" ? basename(v) : v;
+    key === "state"
+      ? t(`sessionFilterState_${v}`)
+      : key === "folder"
+        ? (folderLabels.get(v) ?? basename(v))
+        : v;
   const filterValuesOf = (key: SessionFilterKey) =>
     key === "state"
       ? [...SESSION_FILTER_STATES]
@@ -8202,7 +8225,9 @@ export default function App() {
                         )}
                       </div>
                     )}
-                    {visibleGroups.map((g) => {
+                    {/* O trilho não mostra filtro nem chip: filtrado, esconderia
+                        sessões sem sinal nenhum. Ele lista todas. */}
+                    {(open ? visibleGroups : sidebarGroups).map((g) => {
                       // Fechada, a lateral é o trilho: só os ícones.
                       if (!open) return g.list.map(renderWorkspace);
                       const collapsed = !!collapsedGroups[g.key];

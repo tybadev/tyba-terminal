@@ -18,6 +18,8 @@ pub const KEY_THEME_DARK: &str = "theme.slot.dark";
 pub const KEY_THEME_LIGHT: &str = "theme.slot.light";
 pub const KEY_UI_FONT: &str = "pref.ui_font";
 pub const KEY_FONT_SIZE: &str = "pref.code.font_size";
+/// Entrelinha do terminal (e dos blocos) em % da fonte: 100 = 1,0.
+pub const KEY_LINE_HEIGHT: &str = "pref.code.line_height";
 /// Fonte do terminal (e dos blocos): a JetBrains Mono embarcada ou a mono do sistema.
 pub const KEY_TERMINAL_FONT: &str = "pref.terminal_font";
 pub const KEY_BINDINGS: &str = "pref.keybindings";
@@ -102,6 +104,12 @@ pub const FIELDS: &[Field] = &[
     },
     Field {
         section: "font",
+        name: "terminal_line_height",
+        key: KEY_LINE_HEIGHT,
+        kind: Kind::Int(100, 160),
+    },
+    Field {
+        section: "font",
         name: "terminal",
         key: KEY_TERMINAL_FONT,
         kind: Kind::Enum(&["jetbrains", "system"]),
@@ -144,6 +152,7 @@ pub const FILE_KEYS: &[&str] = &[
     KEY_THEME_LIGHT,
     KEY_UI_FONT,
     KEY_FONT_SIZE,
+    KEY_LINE_HEIGHT,
     KEY_TERMINAL_FONT,
     KEY_BINDINGS,
     KEY_APP_ICON,
@@ -722,6 +731,20 @@ mod tests {
             );
         }
         assert!(p.warnings[0].starts_with("theme.mode:"));
+    }
+
+    #[test]
+    fn line_height_is_a_percent_from_100_to_160() {
+        assert_eq!(
+            ok("[font]\nterminal_line_height = 120").values[KEY_LINE_HEIGHT],
+            "120"
+        );
+        assert!(!ok("[font]\nterminal_line_height = 99")
+            .values
+            .contains_key(KEY_LINE_HEIGHT));
+        assert!(!ok("[font]\nterminal_line_height = 161")
+            .values
+            .contains_key(KEY_LINE_HEIGHT));
     }
 
     #[test]

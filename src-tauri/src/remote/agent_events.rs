@@ -44,6 +44,12 @@ pub fn clean(event: &AgentEvent) -> Option<RemoteEvent> {
         event.subagent,
         event.summary.as_deref(),
     )
+    .map(|clean| RemoteEvent {
+        has_background_tasks: event.has_background_tasks,
+        has_session_crons: event.has_session_crons,
+        stop_hook_active: event.stop_hook_active,
+        ..clean
+    })
 }
 
 /// Intervalo mínimo entre dois avisos do SO da mesma aba de host. O que
@@ -371,6 +377,9 @@ mod tests {
             tool_name: None,
             subagent: false,
             summary: None,
+            has_background_tasks: false,
+            has_session_crons: false,
+            stop_hook_active: false,
         }
     }
 
@@ -421,6 +430,20 @@ mod tests {
         assert_eq!(kind, NotifyKind::Request);
         assert_eq!(title, "claude tem uma pergunta · build-01");
         assert_eq!(body, "exemplo · “Uso a branch nova?”");
+    }
+
+    #[test]
+    fn the_stop_marks_cross_the_wire_and_old_frames_default_to_false() {
+        let mut stop = event("Stop");
+        stop.has_background_tasks = true;
+        stop.stop_hook_active = true;
+        let e = clean(&stop).unwrap();
+        assert!(e.has_background_tasks && e.stop_hook_active && !e.has_session_crons);
+        // Quadro de um daemon anterior: sem os campos.
+        let old: AgentEvent =
+            serde_json::from_str(r#"{"hook_event_name":"Stop","subagent":false}"#).unwrap();
+        let e = clean(&old).unwrap();
+        assert!(!e.has_background_tasks && !e.has_session_crons && !e.stop_hook_active);
     }
 
     #[test]

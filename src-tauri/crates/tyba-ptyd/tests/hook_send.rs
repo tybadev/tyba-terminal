@@ -206,6 +206,9 @@ fn a_hook_inside_a_hosted_pty_reaches_the_attached_app() {
                 tool_name: Some("Bash".into()),
                 subagent: false,
                 summary: None,
+                has_background_tasks: false,
+                has_session_crons: false,
+                stop_hook_active: false,
             },
             false
         )]

@@ -27,7 +27,7 @@ In this documentation, *workspace* is the layer and *session* is the process. Wh
 
 ## The sidebar
 
-`⌘B` on macOS, `Ctrl+Shift+B` on Windows and Linux. Also the icon to the left of the header.
+`⌘B` on macOS, `Ctrl+Shift+B` on Windows and Linux. Also from the command palette.
 
 It lists **workspaces**, not tabs. Top to bottom:
 
@@ -82,19 +82,24 @@ In **Settings → General → Sidebar and terminal**:
 
 ## The header
 
-A thin strip at the top. Left to right:
+A strip at the top, which also drags the window. Left to right:
 
 | Item | What it does |
 | --- | --- |
-| **Toggle panel** | Turns the sidebar on and off. |
-| **Command palette** | Opens the [actions palette](/en/interface/command-palette). |
-| **Terminal / Workspace** | In the center. **Workspace is disabled — *Soon*.** |
-| **Clock** | The time. |
-| **Containers** | Only with Docker. Green dot = a container is running; red = the daemon is down. |
-| **View changes** | Opens the diff. Turns amber when there's uncommitted work. |
-| **Open project folder** | `⌘O` / `Ctrl+Shift+O`. |
-| **Notifications** | The list of notices. |
-| **Account** | Menu with *Settings* and *About Tyba*. |
+| **TYBA** | The wordmark. On macOS, the three window buttons sit before it. |
+| **Terminal / Orbit** | The current mode. In Orbit, clicking goes back to Terminal; Orbit itself opens from the *Orbit* item in the sidebar. |
+| **Tabs** | After the `/`, the tabs of the focused workspace (or its name). |
+| **Branch** | The branch of the focused session. Only in a git repository. |
+| **History** | The command history. |
+| **Docker** | Only with Docker. Green dot = a container is running; red = the daemon is down. |
+| **Services and ports** | The services and open ports on the machine. |
+| **Git** | Opens the Git screen. Amber dot when there's uncommitted work. Only in a git repository. |
+| **GitLab** | Only in a GitLab repository: CI and merge requests in a popover. On GitHub, PRs and CI live in the Git screen. |
+| **Files** | Opens the session's Files screen; clicking again closes it. `⌘⇧E` / `Ctrl+Shift+E`. |
+| **Inbox** | The [notifications](#notifications), with a counter. |
+| **Account** | The avatar. Menu with *Settings*. |
+
+The History to Files icons depend on the focused session: without one, they don't show. In Orbit, only *Services and ports* works; the others are dimmed, saying they open in the terminal. On Windows and Linux, the minimize, maximize and close buttons sit at the end of the strip.
 
 ## Notifications
 
