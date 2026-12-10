@@ -44,11 +44,13 @@ Arriba: el resumen (*4 hosts · 1 connected*), el campo **Filter hosts**, **New 
 | **Host** | sí | La dirección de verdad: IP o DNS. Se convierte en `HostName`. |
 | Port | no | Vacío = 22. |
 | Username | no | Se convierte en `User`. Vacío deja que OpenSSH decida. |
-| **Private key (path)** | no | Se convierte en `IdentityFile`. Es **la ruta del archivo** — TYBA nunca guarda la clave en sí. |
+| **Authentication** | no | *Automatic* (por defecto), *Agent key*, *Key file* o *Password*. Ver **Autenticación**, más abajo. |
 | **ProxyJump** | no | El bastion por el que salta la conexión. Se convierte en `ProxyJump`. |
+| Tunnels | no | Se abren en cada conexión a este host y valen también fuera de TYBA. Ver [Túneles](/es/ssh/tuneles). |
 | Group | no | Agrupa en la pantalla y te da el **"Connect all N"**. |
 | Color | no | El puntito del host — en el card, en el workspace y en los chips del broadcast. |
 | Notes | no | Texto tuyo. No va a ninguna parte. |
+| TYBA integration | no | **Activada** por defecto. Enciende bloques por comando, la línea de TYBA, historial y autocompletado en el shell del servidor; nada queda en el servidor una vez que la sesión sube. Desactivada, la sesión abre como terminal común. |
 
 Un alias con espacio se rechaza al guardar, y un alias duplicado también. Los datos viven **en la base de datos local de TYBA**, no en un archivo que tú editas.
 
@@ -137,23 +139,25 @@ Consecuencia práctica: allá **cada conexión puede pedir autenticación de nue
 ## Autenticación: lo que vale
 
 <Note>
-**TYBA no implementa autenticación SSH.** Corre el binario `ssh` de tu sistema.
+**TYBA no implementa autenticación SSH.** Corre el binario `ssh` de tu sistema, con el bloque que generó para el host en `tyba.conf`.
 </Note>
 
-Eso es una elección, y define el resto: **vale exactamente lo que hace tu OpenSSH.**
+El campo **Authentication** del registro decide qué va en ese bloque:
 
-- **Clave** vía `IdentityFile` (el campo "Private key") o vía agent — funciona.
-- **Contraseña** funciona: el prompt aparece en la terminal, como siempre. La escribes ahí.
-- **1Password, `ssh-agent`, YubiKey** — lo que ya resuelve tu `ssh` en la línea de comandos lo resuelve aquí.
-
-Y lo que **no existe**:
-
-- **No hay campo de contraseña.** TYBA no guarda, no pregunta y no retransmite contraseñas. Es de OpenSSH, en la terminal.
-- **No hay `ForwardAgent` configurable.** Si lo necesitas, ponlo en tu `~/.ssh/config` — `ssh` lo lee normalmente, y el `Include` de TYBA convive con él.
+| Método | Qué graba TYBA | Cómo autentica |
+| --- | --- | --- |
+| **Automatic** (por defecto) | Ninguna regla de autenticación. | `ssh` decide solo, con tu configuración (`~/.ssh/config` y agente): 1Password, `ssh-agent`, YubiKey — lo que ya resuelve tu `ssh` lo resuelve aquí. |
+| **Agent key** | Eliges una clave de la lista del agente. TYBA guarda **solo la clave pública**, en un `.pub` dentro de `~/.ssh/config.d/tyba-keys/`, y usa `IdentitiesOnly yes`. | Solo la clave elegida se ofrece al servidor. Si desaparece del agente, el formulario avisa. |
+| **Key file** | **Solo la ruta** del archivo (`IdentityFile`), con `IdentitiesOnly yes` y `AddKeysToAgent yes`. Nunca la clave en sí. | Clave con passphrase: `ssh` la pide una vez en la terminal y queda en el agente. |
+| **Password** | `PubkeyAuthentication no` y `PreferredAuthentications keyboard-interactive,password`. | `ssh` pide la contraseña **en la terminal, en cada conexión**. La escribes ahí. |
 
 <Warning>
-Un host **solo-contraseña** conecta normal en un pane, pero **no sirve para el [Docker remoto](/es/docker/docker-remoto)** — allá la exigencia de clave es técnica, no una preferencia.
+**TYBA nunca guarda la contraseña.** El registro no tiene campo para ella: nada de ella va a la base local ni a `tyba.conf`. Quien pregunta es OpenSSH, en la terminal.
 </Warning>
+
+Como una conexión de fondo no tiene dónde pedir contraseña, un host con **Password** solo sirve para los archivos del servidor, el [Docker remoto](/es/docker/docker-remoto) y los túneles **encima de una sesión SSH abierta en él** (la conexión reutilizada del multiplexing de arriba). Sin sesión abierta — y siempre en Windows, que no tiene `ControlMaster` — TYBA lo rechaza en el acto: *"uses a password: open an SSH session on that host first"*.
+
+**No hay `ForwardAgent` configurable.** Si lo necesitas, ponlo en tu `~/.ssh/config` — `ssh` lo lee con normalidad, y el `Include` de TYBA convive con él.
 
 ## Ver también
 
