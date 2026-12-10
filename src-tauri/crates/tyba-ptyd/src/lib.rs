@@ -21,6 +21,7 @@ pub mod claude_cli;
 pub mod conversation_id;
 pub mod guard_rail;
 pub mod hook;
+pub mod hook_events;
 pub mod jail;
 pub mod paths;
 pub mod private_dir;
