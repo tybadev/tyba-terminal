@@ -656,8 +656,8 @@ impl Notifications {
     }
 
     /// Escolha 13 depois de reiniciar o app: a espera `notice` do replay já
-    /// foi avisada se a última linha remota da sessão é ela (mesmo evento e
-    /// ferramenta) e estava aberta quando o app fechou — pendente, ou largada
+    /// foi avisada se a última linha remota da sessão é ela (mesmo evento,
+    /// ferramenta e resumo) e estava aberta quando o app fechou — pendente, ou largada
     /// no arranque ([`Store::abandon_pending_notifications`]). A espera que o
     /// agente deixou (`remote_waits_settled`) não conta: a de agora é outra.
     /// Já avisada, a linha volta a "Precisa de você" e devolve `true`.
@@ -666,12 +666,13 @@ impl Notifications {
         session_id: SessionId,
         notice: &crate::status::remote_agent::Notice,
     ) -> bool {
-        let (event, _, tool_name, _) = remote_fields(notice);
+        let (event, _, tool_name, detail) = remote_fields(notice);
         self.store
             .reopen_remote_wait(
                 session_id,
                 event,
                 tool_name.map(|t| redacted(&t)).as_deref(),
+                detail.map(|d| redacted(&d)).as_deref(),
             )
             .map(|n| n > 0)
             .unwrap_or(false)
@@ -2192,6 +2193,112 @@ mod tests {
         let (_, os) = replay(&n, session.id, &perm("Edit"));
         assert!(os.is_some());
         assert_eq!(remote_rows(&store).len(), 3);
+    }
+
+    /// A reabertura compara também o resumo: o fio não traz id nem carimbo
+    /// da espera, e o resumo é o que separa uma pergunta da outra. A mesma
+    /// pergunta reentregue reabre a linha; outra pergunta (mesmo evento,
+    /// sem ferramenta, resumo novo) que aconteceu com o app fechado grava a
+    /// linha com o resumo novo e avisa.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn replay_depois_de_reiniciar_compara_o_resumo_da_espera() {
+        use crate::status::remote_agent::RemoteEvent;
+        let replay = |n: &Notifications, id, event: &RemoteEvent| {
+            let (_, settled) =
+                crate::remote::agent_events::settle(&n.sessions, id, "h1", event, true).unwrap();
+            crate::remote::agent_events::write_inbox(
+                n,
+                &Default::default(),
+                std::time::Instant::now(),
+                id,
+                "h1",
+                settled,
+            )
+        };
+        let ask = |summary: &str| {
+            RemoteEvent::clean(
+                "Notification",
+                Some("agent_needs_input"),
+                None,
+                false,
+                Some(summary),
+            )
+            .unwrap()
+        };
+        let (n, store, session) = remote_center();
+        assert!(remote_event(&n, session.id, &ask("Qual branch?"), false));
+
+        // (a) A mesma pergunta reentregue: reabre, não avisa, mantém o resumo.
+        let n = restarted(&store);
+        let (wrote, os) = replay(&n, session.id, &ask("Qual branch?"));
+        assert!(wrote);
+        assert_eq!(os, None, "o SO já foi avisado");
+        let rows = remote_rows(&store);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].pending);
+        assert_eq!(rows[0].detail.as_deref(), Some("Qual branch?"));
+
+        // (b) Outra pergunta com o app fechado: linha nova com o resumo
+        // novo, aviso do SO, e a velha fora de "Precisa de você".
+        let n = restarted(&store);
+        let (wrote, os) = replay(&n, session.id, &ask("Posso apagar o build?"));
+        assert!(wrote);
+        assert!(os.is_some(), "espera nova avisa");
+        let rows = remote_rows(&store);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].detail.as_deref(), Some("Posso apagar o build?"));
+        assert!(rows[0].pending);
+        assert!(!rows[1].pending);
+        assert_eq!(rows[1].detail.as_deref(), Some("Qual branch?"));
+
+        // (c) Sem resumo é outra espera ("precisa de você"), mesmo logo
+        // depois de uma pergunta.
+        let n = restarted(&store);
+        let bare = RemoteEvent::clean("Notification", Some("agent_needs_input"), None, false, None)
+            .unwrap();
+        let (_, os) = replay(&n, session.id, &bare);
+        assert!(os.is_some());
+        assert_eq!(remote_rows(&store).len(), 3);
+    }
+
+    /// O banco só guarda o resumo redigido: a comparação é sobre a forma
+    /// redigida, senão a mesma pergunta com um segredo nunca casaria e
+    /// reavisaria a cada reinício.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn replay_da_mesma_pergunta_com_segredo_nao_reavisa() {
+        use crate::status::remote_agent::RemoteEvent;
+        let token = format!("sk-{}", "SYNTHETICFAKE0123456789".repeat(2));
+        let summary = format!("Uso a chave {token}?");
+        let ask = RemoteEvent::clean(
+            "Notification",
+            Some("agent_needs_input"),
+            None,
+            false,
+            Some(&summary),
+        )
+        .unwrap();
+        let (n, store, session) = remote_center();
+        assert!(remote_event(&n, session.id, &ask, false));
+        let detail = remote_rows(&store)[0].detail.clone().unwrap();
+        assert!(!detail.contains("SYNTHETICFAKE"), "{detail}");
+
+        let n = restarted(&store);
+        let (_, settled) =
+            crate::remote::agent_events::settle(&n.sessions, session.id, "h1", &ask, true).unwrap();
+        let (_, os) = crate::remote::agent_events::write_inbox(
+            &n,
+            &Default::default(),
+            std::time::Instant::now(),
+            session.id,
+            "h1",
+            settled,
+        );
+        assert_eq!(os, None);
+        let rows = remote_rows(&store);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].pending);
     }
 
     /// O gate do bloco 7: um processo no servidor mandando pedido em laço
