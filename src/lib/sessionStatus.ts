@@ -365,6 +365,24 @@ export const statusGlyph = (labelKey: string): StatusGlyph => {
 };
 
 /**
+ * Sessões que entram na lista: a de mesmo id é trocada no lugar, a nova vai
+ * ao fim. Uma sessão nunca aparece duas vezes (o efeito de blocos assina por
+ * sessão, e uma repetida duplicaria cada bloco).
+ */
+export const upsertSession = (
+  list: readonly Session[],
+  ...incoming: readonly Session[]
+): Session[] => {
+  const next = [...list];
+  for (const s of incoming) {
+    const i = next.findIndex((c) => c.id === s.id);
+    if (i >= 0) next[i] = s;
+    else next.push(s);
+  }
+  return next;
+};
+
+/**
  * A sessão que um comando devolveu (o "Abrir" de uma de host) entrando na
  * lista. Passa pela mesma regra de época dos eventos: a época nova (a
  * reabertura) entra inteira; na mesma época, um encerrado que o evento já

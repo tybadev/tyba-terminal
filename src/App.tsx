@@ -458,6 +458,7 @@ import {
   mergeSessionUpdate,
   statusVisual,
   turnElapsedMs,
+  upsertSession,
 } from "./lib/sessionStatus";
 import {
   agentsPanelActionableIds,
@@ -2433,7 +2434,7 @@ export default function App() {
           rows: 30,
         });
         const fresh = session;
-        setSessions((prev) => [...prev, fresh]);
+        setSessions((prev) => upsertSession(prev, fresh));
         await createWorkspace(title, dir, fresh.id);
       } else {
         goToSession(session.id);
@@ -2610,7 +2611,7 @@ export default function App() {
         cols: 100,
         rows: 30,
       });
-      setSessions((prev) => [...prev, fresh]);
+      setSessions((prev) => upsertSession(prev, fresh));
       try {
         await createWorkspace(title, cwd, fresh.id);
       } catch {
@@ -3721,7 +3722,7 @@ export default function App() {
         group?.color ?? null,
         group?.name ?? null,
       );
-      setSessions((prev) => [...prev, ...opened]);
+      setSessions((prev) => upsertSession(prev, ...opened));
     },
     [],
   );
@@ -3813,7 +3814,7 @@ export default function App() {
         cols: 80,
         rows: 24,
       });
-      setSessions((prev) => [...prev, session]);
+      setSessions((prev) => upsertSession(prev, session));
       try {
         await splitPane(activeTab.active_pane as string, kind, session.id);
       } catch {
@@ -4180,7 +4181,7 @@ export default function App() {
         worktree_task: worktreeTask,
         shell,
       });
-      setSessions((prev) => [...prev, session]);
+      setSessions((prev) => upsertSession(prev, session));
       try {
         const workspaceId = await createWorkspace(
           name,
@@ -4630,7 +4631,7 @@ export default function App() {
         disposeEarly();
         throw e;
       }
-      setSessions((prev) => [...prev, session]);
+      setSessions((prev) => upsertSession(prev, session));
       try {
         const workspaceId = await createWorkspace(
           name,
@@ -4729,7 +4730,7 @@ export default function App() {
       cols: 100,
       rows: 30,
     });
-    setSessions((prev) => [...prev, session]);
+    setSessions((prev) => upsertSession(prev, session));
     try {
       await createTab(session.id, activeWorkspace.id);
     } catch {
@@ -4749,7 +4750,7 @@ export default function App() {
       if (known && findSessionLocation(layout.workspaces, opened.id)) {
         goToSession(opened.id);
       } else {
-        if (!known) setSessions((prev) => [...prev, opened]);
+        if (!known) setSessions((prev) => upsertSession(prev, opened));
         try {
           await createTab(opened.id, activeWorkspace.id);
         } catch (e) {
@@ -4768,7 +4769,7 @@ export default function App() {
   const adoptHandoffSession = useCallback(
     async (opened: Session, origin: SessionId) => {
       const location = findSessionLocation(layout.workspaces, origin);
-      setSessions((prev) => [...prev, opened]);
+      setSessions((prev) => upsertSession(prev, opened));
       let tab: TabId;
       try {
         tab = await createTab(opened.id, location?.workspaceId);
@@ -4795,7 +4796,7 @@ export default function App() {
         cols: 100,
         rows: 30,
       });
-      setSessions((prev) => [...prev, session]);
+      setSessions((prev) => upsertSession(prev, session));
       try {
         await createTab(session.id, activeWorkspace.id);
         window.setTimeout(() => {
@@ -5704,11 +5705,14 @@ export default function App() {
   useEffect(() => {
     // A SSH Session integrada grava bloco pelo mesmo caminho do shell local
     // (regra 14) — é o mesmo `133;A/B/C/D`, vindo do servidor.
-    const ids = sessions
-      .filter((s) =>
-        isIntegratedSession({ kind: s.kind, integration: integrations[s.id] }),
-      )
-      .map((s) => s.id);
+    // Sem id repetido: um listener a mais duplicaria cada bloco.
+    const ids = new Set(
+      sessions
+        .filter((s) =>
+          isIntegratedSession({ kind: s.kind, integration: integrations[s.id] }),
+        )
+        .map((s) => s.id),
+    );
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     for (const id of ids) {
