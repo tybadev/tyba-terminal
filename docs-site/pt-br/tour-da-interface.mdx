@@ -27,7 +27,7 @@ Nesta documentação, *workspace* é a camada e *sessão* é o processo. Quando 
 
 ## A sidebar
 
-`⌘B` no macOS, `Ctrl+Shift+B` no Windows e Linux. Também no ícone à esquerda do cabeçalho.
+`⌘B` no macOS, `Ctrl+Shift+B` no Windows e Linux. Também pela paleta de comandos.
 
 Ela lista **workspaces**, não abas. De cima para baixo:
 
@@ -82,19 +82,24 @@ Em **Configurações → Geral → Barra lateral e terminal**:
 
 ## O cabeçalho
 
-Uma faixa fina no topo. Da esquerda para a direita:
+Uma faixa no topo, que também arrasta a janela. Da esquerda para a direita:
 
 | Item | O que faz |
 | --- | --- |
-| **Alternar painel** | Liga e desliga a sidebar. |
-| **Paleta de comandos** | Abre a [paleta de ações](/pt-br/interface/paleta-de-comandos). |
-| **Terminal / Workspace** | No centro. **Workspace está desligado — *Em breve*.** |
-| **Relógio** | A hora. |
-| **Containers** | Só com Docker. Ponto verde = tem container rodando; vermelho = daemon fora do ar. |
-| **Ver alterações** | Abre o diff. Fica âmbar quando há coisa não commitada. |
-| **Abrir pasta do projeto** | `⌘O` / `Ctrl+Shift+O`. |
-| **Notificações** | A lista de avisos. |
-| **Conta** | Menu com *Configurações* e *Sobre o Tyba*. |
+| **TYBA** | A marca. No macOS, os três botões da janela ficam antes dela. |
+| **Terminal / Orbit** | O modo atual. No Orbit, clicar volta ao Terminal; quem abre o Orbit é o item *Orbit* da sidebar. |
+| **Abas** | Depois da `/`, as abas do workspace em foco (ou o nome dele). |
+| **Branch** | A branch da sessão em foco. Só em repositório git. |
+| **Histórico** | O histórico de comandos. |
+| **Docker** | Só com Docker. Ponto verde = tem container rodando; vermelho = daemon fora do ar. |
+| **Serviços e portas** | Os serviços e as portas abertas na máquina. |
+| **Git** | Abre a tela de Git. Ponto âmbar quando há coisa não commitada. Só em repositório git. |
+| **GitLab** | Só em repositório do GitLab: CI e merge requests numa janelinha. No GitHub, PRs e CI moram na tela de Git. |
+| **Arquivos** | Abre a tela de Arquivos da sessão; clicar de novo fecha. `⌘⇧E` / `Ctrl+Shift+E`. |
+| **Inbox** | As [notificações](#as-notificações), com contador. |
+| **Conta** | O avatar. Menu com *Configurações*. |
+
+Os ícones de Histórico a Arquivos dependem da sessão em foco: sem sessão, não aparecem. No Orbit, só *Serviços e portas* funciona; os outros ficam apagados, avisando que abrem no terminal. No Windows e no Linux, os botões de minimizar, maximizar e fechar ficam no fim da faixa.
 
 ## As notificações
 

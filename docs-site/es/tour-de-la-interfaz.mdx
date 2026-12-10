@@ -27,7 +27,7 @@ En esta documentación, *workspace* es la capa y *sesión* es el proceso. Cuando
 
 ## La sidebar
 
-`⌘B` en macOS, `Ctrl+Shift+B` en Windows y Linux. También en el icono a la izquierda del encabezado.
+`⌘B` en macOS, `Ctrl+Shift+B` en Windows y Linux. También desde la paleta de comandos.
 
 Lista **workspaces**, no pestañas. De arriba abajo:
 
@@ -82,19 +82,24 @@ En **Settings → General → Sidebar and terminal**:
 
 ## El encabezado
 
-Una franja fina arriba. De izquierda a derecha:
+Una franja arriba, que también arrastra la ventana. De izquierda a derecha:
 
 | Ítem | Qué hace |
 | --- | --- |
-| **Toggle panel** | Enciende y apaga la sidebar. |
-| **Command palette** | Abre la [paleta de acciones](/es/interfaz/paleta-de-comandos). |
-| **Terminal / Workspace** | En el centro. **Workspace está desactivado — *Soon*.** |
-| **Clock** | La hora. |
-| **Containers** | Solo con Docker. Punto verde = hay un contenedor corriendo; rojo = el daemon está caído. |
-| **View changes** | Abre el diff. Se pone ámbar cuando hay algo sin commitear. |
-| **Open project folder** | `⌘O` / `Ctrl+Shift+O`. |
-| **Notifications** | La lista de avisos. |
-| **Account** | Menú con *Settings* y *About Tyba*. |
+| **TYBA** | La marca. En macOS, los tres botones de la ventana van antes. |
+| **Terminal / Orbit** | El modo actual. En Orbit, hacer clic vuelve a Terminal; Orbit se abre desde el ítem *Orbit* de la sidebar. |
+| **Tabs** | Después de la `/`, las pestañas del workspace en foco (o su nombre). |
+| **Branch** | La branch de la sesión en foco. Solo en un repositorio git. |
+| **History** | El historial de comandos. |
+| **Docker** | Solo con Docker. Punto verde = hay un contenedor corriendo; rojo = el daemon está caído. |
+| **Services and ports** | Los servicios y los puertos abiertos en la máquina. |
+| **Git** | Abre la pantalla de Git. Punto ámbar cuando hay algo sin commitear. Solo en un repositorio git. |
+| **GitLab** | Solo en un repositorio de GitLab: CI y merge requests en un popover. En GitHub, los PRs y el CI viven en la pantalla de Git. |
+| **Files** | Abre la pantalla de Files de la sesión; otro clic la cierra. `⌘⇧E` / `Ctrl+Shift+E`. |
+| **Inbox** | Las [notificaciones](#notifications), con contador. |
+| **Account** | El avatar. Menú con *Settings*. |
+
+Los íconos de History a Files dependen de la sesión en foco: sin sesión, no aparecen. En Orbit, solo *Services and ports* funciona; los demás quedan atenuados, avisando que se abren en la terminal. En Windows y Linux, los botones de minimizar, maximizar y cerrar van al final de la franja.
 
 ## Notifications
 
