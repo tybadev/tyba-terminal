@@ -1162,6 +1162,8 @@ export interface Created {
   kept: boolean;
   /** O dono apagou o nó no canvas (`runDiscardNode`): some da vista. */
   discarded?: boolean;
+  /** O Terminal que o criou fechou: é da vida anterior dele. */
+  orphaned?: boolean;
 }
 
 /**
@@ -1562,7 +1564,8 @@ export function shownSession(
  * Os nós da sessão ao vivo na barra de baixo (quadro TerminaisAoVivo): cada
  * Terminal aberto, na ordem em que abriu, seguido dos nós que ele criou;
  * depois os que o ▶ rodou na sessão (e os criados por eles), na ordem do
- * grafo. O Terminal fechado sai, e com ele o que ele criou.
+ * grafo. O Terminal fechado sai, e com ele o que ele criou (também ao
+ * reabrir); o mantido é do dono e fica com os do ▶.
  */
 export function liveRunNodes(
   graph: Pick<Graph, "nodes">,
@@ -1571,13 +1574,17 @@ export function liveRunNodes(
   const ids = graph.nodes.map((n) => n.id).filter((id) => id in run.nodes);
   const open = (run.terminals ?? []).filter((t) => t in run.nodes);
   const terminal = (id: string) => graph.nodes.some((n) => n.id === id && n.kind.type === "terminal");
-  const creator = new Map((run.created ?? []).map((c) => [c.node.id, c.createdBy]));
+  // Mantido é do dono (sai do Terminal); o da vida anterior de um Terminal
+  // reaberto (`orphaned`) não volta à faixa.
+  const owned = (run.created ?? []).filter((c) => !c.kept);
+  const creator = new Map(owned.map((c) => [c.node.id, c.createdBy]));
+  const orphaned = new Set(owned.filter((c) => c.orphaned).map((c) => c.node.id));
   const fromTerminal = (id: string) => {
     const by = creator.get(id);
     return by !== undefined && terminal(by);
   };
   return [
-    ...open.flatMap((t) => [t, ...ids.filter((id) => creator.get(id) === t)]),
+    ...open.flatMap((t) => [t, ...ids.filter((id) => creator.get(id) === t && !orphaned.has(id))]),
     ...ids.filter((id) => !terminal(id) && !fromTerminal(id)),
   ];
 }

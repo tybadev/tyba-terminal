@@ -1174,19 +1174,42 @@ pub fn save_clip(graph_dir: &str, png: &[u8]) -> Result<PathBuf, String> {
 
 // ── estado (memória) ────────────────────────────────────────────────────
 
+/// O recorte anexado já saiu da memória.
+pub const CLIP_GONE: &str = "o recorte não existe mais: tire o anexo e marque de novo";
+
 /// Prints parados e recortes. Tudo em memória: some no ⌘Q.
 #[derive(Default)]
 pub struct Design {
     prints: Mutex<HashMap<(String, String), Frozen>>,
+    /// A geração do print de cada navegador ([`Self::freezing`]): congelar
+    /// de novo ou sair do modo invalida o congelar que ainda está a meio.
+    print_gen: Mutex<HashMap<(String, String), u64>>,
     clips: Mutex<Vec<Clip>>,
 }
 
 impl Design {
+    /// Começa a congelar o navegador: a geração que o [`Self::put_print`]
+    /// confere no fim.
+    pub fn freezing(&self, graph: &str, node: &str) -> u64 {
+        let mut gens = self.print_gen.lock();
+        let g = gens
+            .entry((graph.to_string(), node.to_string()))
+            .or_default();
+        *g += 1;
+        *g
+    }
+
     /// Guarda o print parado do navegador: troca o anterior dele; cheio,
-    /// sai o print mais antigo (o modo dele já não manda nada).
-    pub fn put_print(&self, f: Frozen) {
-        let mut prints = self.prints.lock();
+    /// sai o print mais antigo (o modo dele já não manda nada). Um congelar
+    /// mais novo ou o sair do modo depois do [`Self::freezing`] de `ticket`:
+    /// não guarda e devolve `false`.
+    pub fn put_print(&self, f: Frozen, ticket: u64) -> bool {
+        let gens = self.print_gen.lock();
         let key = (f.graph.clone(), f.node.clone());
+        if gens.get(&key) != Some(&ticket) {
+            return false;
+        }
+        let mut prints = self.prints.lock();
         if !prints.contains_key(&key) && prints.len() >= MAX_PRINTS {
             if let Some(old) = prints
                 .iter()
@@ -1197,6 +1220,7 @@ impl Design {
             }
         }
         prints.insert(key, f);
+        true
     }
 
     /// O grafo gravado: navegador apagado leva o print parado junto (como
@@ -1246,16 +1270,23 @@ impl Design {
     }
 
     pub fn discard_print(&self, graph: &str, node: &str) {
-        self.prints
-            .lock()
-            .remove(&(graph.to_string(), node.to_string()));
+        let key = (graph.to_string(), node.to_string());
+        let mut gens = self.print_gen.lock();
+        *gens.entry(key.clone()).or_default() += 1;
+        self.prints.lock().remove(&key);
     }
 
     /// Guarda o recorte novo. Cheio, sai o mais antigo que nenhum rascunho
-    /// tem (`used`); se todos estão em rascunho, recusa.
-    pub fn put_clip(&self, clip: Clip, used: &BTreeSet<String>) -> Result<(), String> {
+    /// tem (`used`, lido sob o lock dos recortes: um [`Self::attach`] não o
+    /// anexa no meio); se todos estão em rascunho, recusa.
+    pub fn put_clip(
+        &self,
+        clip: Clip,
+        used: impl FnOnce() -> BTreeSet<String>,
+    ) -> Result<(), String> {
         let mut clips = self.clips.lock();
         if clips.len() >= MAX_CLIPS {
+            let used = used();
             match clips.iter().position(|c| !used.contains(&c.id)) {
                 Some(i) => {
                     clips.remove(i);
@@ -1269,6 +1300,24 @@ impl Design {
         }
         clips.push(clip);
         Ok(())
+    }
+
+    /// Anexa o recorte `clip` (do grafo `graph`) a um rascunho: confere que
+    /// ele existe e roda `set` sob o lock dos recortes, para o
+    /// [`Self::put_clip`] não o tirar entre a conferência e o anexo.
+    pub fn attach<R>(
+        &self,
+        graph: &str,
+        clip: Option<&str>,
+        set: impl FnOnce() -> Result<R, String>,
+    ) -> Result<R, String> {
+        let clips = self.clips.lock();
+        if let Some(id) = clip {
+            if !clips.iter().any(|c| c.id == id && c.graph == graph) {
+                return Err(CLIP_GONE.into());
+            }
+        }
+        set()
     }
 
     pub fn clip(&self, id: &str) -> Option<Clip> {
@@ -1301,6 +1350,7 @@ impl Design {
 
     pub fn forget_graph(&self, graph: &str) {
         self.prints.lock().retain(|(g, _), _| g != graph);
+        self.print_gen.lock().retain(|(g, _), _| g != graph);
         self.clips.lock().retain(|c| c.graph != graph);
     }
 }
@@ -1752,15 +1802,18 @@ mod tests {
         for _ in 0..MAX_CLIPS {
             let c = cut(&f, &mark, false).unwrap();
             ids.push(c.id.clone());
-            d.put_clip(c, &BTreeSet::new()).unwrap();
+            d.put_clip(c, BTreeSet::new).unwrap();
         }
         // Cheio e todos em rascunho: recusa.
         let used: BTreeSet<String> = ids.iter().cloned().collect();
-        assert!(d.put_clip(cut(&f, &mark, false).unwrap(), &used).is_err());
+        assert!(d
+            .put_clip(cut(&f, &mark, false).unwrap(), || used.clone())
+            .is_err());
         // Cheio com um livre: sai o livre mais antigo.
         let mut used = used;
         used.remove(&ids[3]);
-        d.put_clip(cut(&f, &mark, false).unwrap(), &used).unwrap();
+        d.put_clip(cut(&f, &mark, false).unwrap(), || used.clone())
+            .unwrap();
         assert!(d.clip(&ids[3]).is_none());
         // Enviado e sem rascunho: some na varredura; em rascunho, fica.
         d.mark_sent(&ids[0]);
@@ -1771,6 +1824,43 @@ mod tests {
         assert!(d.clip(&ids[1]).is_some());
         d.forget_graph("g");
         assert!(d.clip(&ids[1]).is_none());
+    }
+
+    /// A corrida do `put_clip`: um recorte conferido para um rascunho não
+    /// sai pelo teto antes de o rascunho o guardar (o recorte novo que
+    /// chega no meio vê o rascunho já com ele e tira outro).
+    #[test]
+    fn a_clip_being_attached_is_never_evicted_by_a_new_one() {
+        let d = std::sync::Arc::new(Design::default());
+        let drafts = std::sync::Arc::new(super::super::compose::Drafts::default());
+        let f = frozen(white(10, 10), 10.0, 10.0);
+        let mark = vec![text_mark(1, 1.0, 1.0)];
+        let mut ids = Vec::new();
+        for _ in 0..MAX_CLIPS {
+            let c = cut(&f, &mark, false).unwrap();
+            ids.push(c.id.clone());
+            d.put_clip(c, BTreeSet::new).unwrap();
+        }
+        let oldest = ids[0].clone();
+        let newer = cut(&f, &mark, false).unwrap();
+        let racer = std::sync::Mutex::new(None);
+        d.attach("g", Some(&oldest), || {
+            let (d2, drafts2) = (d.clone(), drafts.clone());
+            *racer.lock().unwrap() = Some(std::thread::spawn(move || {
+                d2.put_clip(newer, || drafts2.clip_ids()).unwrap();
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let draft = super::super::compose::Draft {
+                text: "olha".into(),
+                clip: Some(oldest.clone()),
+                ..Default::default()
+            };
+            drafts.set("g", "a", draft)
+        })
+        .unwrap();
+        racer.into_inner().unwrap().unwrap().join().unwrap();
+        assert!(d.clip(&oldest).is_some(), "o recorte do rascunho saiu");
+        assert!(d.clip(&ids[1]).is_none(), "saiu o mais antigo livre");
     }
 
     // ── correções do gate ───────────────────────────────────────────────
@@ -1827,20 +1917,42 @@ mod tests {
         f
     }
 
+    /// O congelar que termina depois de sair do modo, ou depois de um
+    /// congelar mais novo, não deixa print: nem órfão, nem por cima do novo.
+    #[test]
+    fn a_late_freeze_never_lands_after_discard_or_a_newer_freeze() {
+        let d = Design::default();
+        let late = d.freezing("g", "a");
+        d.discard_print("g", "a");
+        assert!(!d.put_print(frozen_at("a", 1), late));
+        assert!(d.prints.lock().is_empty(), "print órfão depois do sair");
+
+        let old = d.freezing("g", "a");
+        let new = d.freezing("g", "a");
+        let newer = frozen_at("a", 3);
+        let newer_id = newer.id.clone();
+        assert!(d.put_print(newer, new));
+        assert!(!d.put_print(frozen_at("a", 2), old));
+        assert!(
+            d.print("g", "a", &newer_id).is_ok(),
+            "o velho cobriu o novo"
+        );
+    }
+
     #[test]
     fn prints_replace_their_own_evict_the_oldest_and_go_with_the_node() {
         let d = Design::default();
         for (i, n) in ["a", "b", "c", "d"].iter().enumerate() {
-            d.put_print(frozen_at(n, i as u64));
+            assert!(d.put_print(frozen_at(n, i as u64), d.freezing("g", n)));
         }
         // O mesmo nó troca o dele.
         let again = frozen_at("b", 10);
         let again_id = again.id.clone();
-        d.put_print(again);
+        assert!(d.put_print(again, d.freezing("g", "b")));
         assert!(d.print("g", "b", &again_id).is_ok());
         assert_eq!(d.prints.lock().len(), MAX_PRINTS);
         // Cheio: sai o mais antigo ("a").
-        d.put_print(frozen_at("e", 11));
+        assert!(d.put_print(frozen_at("e", 11), d.freezing("g", "e")));
         assert_eq!(d.prints.lock().len(), MAX_PRINTS);
         assert!(!d
             .prints
@@ -1926,7 +2038,7 @@ mod tests {
         let f = frozen(white(10, 10), 10.0, 10.0);
         let clip = cut(&f, &[text_mark(1, 1.0, 1.0)], false).unwrap();
         let id = clip.id.clone();
-        d.put_clip(clip, &BTreeSet::new()).unwrap();
+        d.put_clip(clip, BTreeSet::new).unwrap();
         let with = |text: &str| Draft {
             text: text.into(),
             clip: Some(id.clone()),

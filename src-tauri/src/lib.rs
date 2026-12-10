@@ -12205,8 +12205,10 @@ fn orbit_draft_set(
     node_id: String,
     draft: orbit::compose::Draft,
 ) -> Result<Vec<String>, String> {
-    draft_clip(&design, &graph_id, &draft)?;
-    drafts.set(&graph_id, &node_id, draft)
+    let clip = draft.clip.clone();
+    design.attach(&graph_id, clip.as_deref(), || {
+        drafts.set(&graph_id, &node_id, draft)
+    })
 }
 
 /// O recorte que o rascunho anexa (B7), conferido: existe em memória e é
@@ -12221,7 +12223,7 @@ fn draft_clip(
     };
     match design.clip(id) {
         Some(c) if c.graph == graph_id => Ok(Some(c)),
-        _ => Err("o recorte não existe mais: tire o anexo e marque de novo".into()),
+        _ => Err(orbit::design::CLIP_GONE.into()),
     }
 }
 
@@ -12415,8 +12417,9 @@ async fn orbit_compose_send(
         let drafts = app.state::<orbit::compose::Drafts>();
         // O que vai é o que fica guardado se o envio falhar (tetos inclusos).
         let design = app.state::<orbit::design::Design>();
-        draft_clip(&design, &graph_id, &draft)?;
-        drafts.set(&graph_id, &node_id, draft.clone())?;
+        design.attach(&graph_id, draft.clip.as_deref(), || {
+            drafts.set(&graph_id, &node_id, draft.clone())
+        })?;
         let (graph, node) = compose_target(&state, &graph_id, &node_id)?;
         compose_send_node(app, &state, &graph, &node, &draft)?;
         drafts.wrote(&graph_id, &node_id);
@@ -12634,13 +12637,21 @@ async fn orbit_design_freeze(
     off_main(app, move |app, state| {
         let graph = graph_consented(&state, &graph_id)?;
         let title = design_browser(&graph, &node_id)?;
+        let ticket = app
+            .state::<orbit::design::Design>()
+            .freezing(&graph_id, &node_id);
         let (raw, url) = app
             .state::<orbit::browser::BrowserViews>()
             .freeze(app, &browser_key(graph_id.clone(), node_id.clone()))?;
         let frozen =
             orbit::design::freeze(&graph_id, &node_id, &title, &url, raw, approvals::now_ms())?;
         let view = orbit::design::FrozenView::from(&frozen);
-        app.state::<orbit::design::Design>().put_print(frozen);
+        if !app
+            .state::<orbit::design::Design>()
+            .put_print(frozen, ticket)
+        {
+            return Err("o modo foi fechado ou congelado de novo: entre no modo de novo".into());
+        }
         Ok(view)
     })
     .await?
@@ -12676,8 +12687,8 @@ async fn orbit_design_cut(
         match orbit::design::cut(&frozen, &marks, only_marks) {
             Ok(clip) => {
                 let info = orbit::design::ClipInfo::from(&clip);
-                let used = app.state::<orbit::compose::Drafts>().clip_ids();
-                design.put_clip(clip, &used)?;
+                let drafts = app.state::<orbit::compose::Drafts>();
+                design.put_clip(clip, || drafts.clip_ids())?;
                 design.discard_print(&graph_id, &node_id);
                 Ok(orbit::design::CutOutcome::Ready { clip: info })
             }
@@ -12756,8 +12767,9 @@ async fn orbit_compose_send_group(
     off_main(app, move |app, state| {
         let drafts = app.state::<orbit::compose::Drafts>();
         let design = app.state::<orbit::design::Design>();
-        draft_clip(&design, &graph_id, &draft)?;
-        drafts.set(&graph_id, &group_id, draft.clone())?;
+        design.attach(&graph_id, draft.clip.as_deref(), || {
+            drafts.set(&graph_id, &group_id, draft.clone())
+        })?;
         let graph = state
             .store
             .get_orbit_graph(&graph_id)

@@ -132,6 +132,25 @@ describe("barra da sessão ao vivo (quadro TerminaisAoVivo)", () => {
     expect(liveRunNodes(graph, live)).toEqual(["api", "rev", "front"]);
   });
 
+  test("V1: Terminal reaberto não traz o que criou na vida anterior; mantido fica com o ▶", () => {
+    const live = run(
+      {
+        api: nodeRun({ status: "running" }),
+        rev: nodeRun({ status: "stopped" }),
+        tests: nodeRun({ status: "running" }),
+        front: nodeRun({ status: "running" }),
+      },
+      {
+        terminals: ["front", "api"],
+        created: [
+          { ...created("rev", "api"), orphaned: true },
+          { ...created("tests", "api"), kept: true },
+        ],
+      },
+    );
+    expect(liveRunNodes(graph, live)).toEqual(["front", "api", "tests"]);
+  });
+
   test("V2: os nós do ▶ depois dos Terminais, na ordem do grafo", () => {
     const live = run(
       {

@@ -115,6 +115,11 @@ pub struct Created {
     /// agente (nem lista, nem reinicia, nem liga, nem reatribui).
     #[serde(default)]
     pub discarded: bool,
+    /// O Terminal que o criou fechou com outro ainda aberto (A4): o nó parou
+    /// com ele, sai do teto [`MAX_CREATED`] e o Terminal reaberto não o
+    /// alcança (é da vida anterior dele).
+    #[serde(default)]
+    pub orphaned: bool,
 }
 
 /// Uma ferramenta pedida, já lida.
@@ -1889,6 +1894,7 @@ Binary files a/logo.png and b/logo.png differ
             edges,
             kept: false,
             discarded: false,
+            orphaned: false,
         };
         let web = made(note("web", 0.0, 0.0, 10.0, 10.0), vec![]);
         let page = made(
@@ -1954,6 +1960,7 @@ Binary files a/logo.png and b/logo.png differ
             edges: vec![],
             kept: false,
             discarded: false,
+            orphaned: false,
         };
         let all = vec![made("a1", "a"), made("b1", "b"), made("a2", "a")];
         let ids = |v: Vec<Created>| v.into_iter().map(|c| c.node.id).collect::<Vec<_>>();
