@@ -3020,9 +3020,6 @@ impl Store {
         // O bloco emitido à tela já tem id (o contador vivo), e a linha é
         // gravada COM ele: a recarga do histórico junta por id, e um rowid
         // diferente do id da tela desenhava o mesmo `ls` duas vezes (print 12).
-        // Id 0 (o checkpoint drenado, que nunca foi à tela) fica com o rowid
-        // automático — e o contador vivo pula para cima dele, senão o próximo
-        // bloco nasceria com um id que já está no disco.
         conn.execute(
             "INSERT INTO block
                  (id, session_id, version, command, exit_code, started_at_ms,
@@ -3043,9 +3040,6 @@ impl Store {
                 block.id as i64,
             ],
         )?;
-        if block.id == 0 {
-            crate::blocks::seed_ids(conn.last_insert_rowid().max(0) as u64);
-        }
 
         // Poda por contagem E por tamanho: um `cat` de log enorme estoura o
         // segundo teto muito antes do primeiro. Roda fora do caminho do que o
@@ -3249,6 +3243,10 @@ impl Store {
         };
         let rows: Vec<_> = rows.into_iter().filter(|row| take(&row.0)).collect();
         let count = rows.len();
+        // No boot o dreno roda antes do `blocks::install` semear o contador.
+        if count > 0 {
+            crate::blocks::seed_ids(self.max_block_id()?);
+        }
         for (session_id, command, started_at_ms, cols, rows_n, bytes) in rows {
             let (lines, truncated) = match serde_json::from_slice::<CheckpointBody>(&bytes) {
                 Ok(body) => (body.lines, body.truncated),
@@ -3259,8 +3257,10 @@ impl Store {
             // fora dele. As linhas novas já chegam redigidas; as do formato
             // antigo, não.
             let lines = crate::blocks::redact_lines(lines);
+            // Id do mesmo contador dos blocos vivos: rowid automático podia
+            // tomar o id de um bloco vivo ainda na fila de gravação.
             let block = crate::blocks::Block {
-                id: 0,
+                id: crate::blocks::next_id(),
                 session_id: session_id.clone(),
                 command: redact(&command).into_owned(),
                 exit_code: None,
