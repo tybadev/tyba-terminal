@@ -13,7 +13,7 @@ export type NoteView =
   | { status: "unlinked" }
   | { status: "disk"; path: string; flash?: NoteFlash }
   | { status: "missing"; path: string; mine: string | null }
-  | { status: "sensitive"; path: string }
+  | { status: "sensitive"; path: string; copied?: boolean }
   | { status: "conflict"; path: string | null; disk: string; mine: string }
   | { status: "error"; path: string | null; message: string };
 
@@ -48,7 +48,9 @@ export function viewOfState(state: NoteState, prev?: NoteView): NoteView {
     case "missing":
       return { status: "missing", path: state.path, mine: state.mine };
     case "sensitive":
-      return { status: "sensitive", path: state.path };
+      return prev?.status === "sensitive" && prev.path === state.path && prev.copied
+        ? { status: "sensitive", path: state.path, copied: true }
+        : { status: "sensitive", path: state.path };
     case "conflict":
       return { status: "conflict", path: state.path, disk: state.disk, mine: state.mine };
     case "error":
@@ -84,6 +86,30 @@ export function reconcileNote(
   if (state.status === "missing" && state.mine !== null) return { markdown: state.mine, base: null };
   if (force || untouched) return { markdown: stored, base: state.hash };
   return null;
+}
+
+/**
+ * A nota virou só leitura (dado sensível) e o editor vai trocar `current`
+ * por `next`: o texto do dono que o core não viu (`known`: o último que ele
+ * recebeu) sairia sem aviso. Devolve esse texto, para a área de
+ * transferência, ou `null`. Nunca vai para o arquivo.
+ */
+export function unsavedOnReadOnly(
+  current: string,
+  known: string | undefined,
+  next: string,
+): string | null {
+  if (known === undefined || current === known || current === next) return null;
+  return current;
+}
+
+/** O aviso de dado sensível diz que o digitado por último foi copiado. */
+export function markCopied(views: NoteViews, nodeId: string): NoteViews {
+  const v = views.get(nodeId);
+  if (v?.status !== "sensitive" || v.copied) return views;
+  const next = new Map(views);
+  next.set(nodeId, { ...v, copied: true });
+  return next;
 }
 
 /**

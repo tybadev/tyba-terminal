@@ -38,10 +38,12 @@ import {
   applyNoteEvent,
   changedLines,
   clearFlash,
+  markCopied,
   notePath,
   reconcileNote,
   restoreBases,
   takeBases,
+  unsavedOnReadOnly,
   viewsFromStates,
   type NoteView,
   type NoteViews,
@@ -200,6 +202,18 @@ export function useNoteFileState({
           opts.force?.has(s.nodeId) ?? false,
         );
         if (!r) continue;
+        // Virou só leitura com texto do dono ainda no debounce: ele vai para
+        // a área de transferência (nunca para o arquivo) e o aviso diz isso.
+        const lost =
+          s.status === "sensitive" && opts.force?.has(s.nodeId)
+            ? unsavedOnReadOnly(current, known.current.get(s.nodeId), r.markdown)
+            : null;
+        if (lost !== null) {
+          const nodeId = s.nodeId;
+          writeClipboardText(lost)
+            .then(() => setViews((v) => markCopied(v, nodeId)))
+            .catch(noop);
+        }
         if (r.base === null) bases.current.delete(s.nodeId);
         else bases.current.set(s.nodeId, r.base);
         setText(s.nodeId, r.markdown);

@@ -14,6 +14,7 @@ import {
   statusVisual,
   tabAttention,
   turnElapsedMs,
+  upsertSession,
   withSubagentsReason,
 } from "./sessionStatus";
 import type { AwaitingReason, Session, SessionStatus } from "./ipc";
@@ -545,5 +546,45 @@ describe("mergeSessionUpdate e a reabertura (época)", () => {
       code: -1,
     });
     expect(applySessionFromCommand([], copy)).toEqual([copy]);
+  });
+});
+
+describe("upsertSession", () => {
+  // Fixture sintética: sessão local mínima.
+  const local = (id: string, title = id): Session => ({
+    id,
+    kind: { type: "local" },
+    title,
+    repo_root: null,
+    worktree: null,
+    status: { state: "running" },
+    attention: false,
+    created_at: "",
+    observed: null,
+    connection: "live",
+    connection_failure: null,
+  } as unknown as Session);
+
+  test("nova vai ao fim", () => {
+    const out = upsertSession([local("a")], local("b"));
+    expect(out.map((s) => s.id)).toEqual(["a", "b"]);
+  });
+
+  test("mesmo id troca no lugar, sem duplicar", () => {
+    const out = upsertSession([local("a"), local("b")], local("a", "nova"));
+    expect(out.map((s) => s.id)).toEqual(["a", "b"]);
+    expect(out[0]?.title).toBe("nova");
+  });
+
+  test("várias de uma vez, repetidas entre si, entram uma vez", () => {
+    const out = upsertSession([local("a")], local("b"), local("a"), local("b", "ultima"));
+    expect(out.map((s) => s.id)).toEqual(["a", "b"]);
+    expect(out[1]?.title).toBe("ultima");
+  });
+
+  test("não muda a lista de entrada", () => {
+    const list = [local("a")];
+    upsertSession(list, local("b"));
+    expect(list.length).toBe(1);
   });
 });

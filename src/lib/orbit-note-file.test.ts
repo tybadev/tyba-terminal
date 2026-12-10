@@ -6,6 +6,7 @@ import {
   applyNoteEvent,
   changedLines,
   clearFlash,
+  markCopied,
   noteDiff,
   notePath,
   notePill,
@@ -14,6 +15,7 @@ import {
   restoreBases,
   revealLabelKey,
   takeBases,
+  unsavedOnReadOnly,
   viewsFromStates,
   type NoteView,
 } from "./orbitNoteFile";
@@ -185,5 +187,28 @@ describe("releitura do core", () => {
   test("ao abrir, o banco entra se o dono não mexeu", () => {
     const s: NoteState = { nodeId: "a", hash: "hn", status: "disk", path: PATH };
     expect(reconcileNote(s, "da lista", "da lista", "mudou fora", false)).toEqual({ markdown: "mudou fora", base: "hn" });
+  });
+});
+
+describe("só leitura com texto no debounce", () => {
+  test("o texto que o core não viu sai para copiar", () => {
+    expect(unsavedOnReadOnly("a\nb e mais", "a\nb", "a\nb")).toBe("a\nb e mais");
+  });
+
+  test("sem edição nova, nada a copiar", () => {
+    expect(unsavedOnReadOnly("a", "a", "[redigido]")).toBeNull();
+    expect(unsavedOnReadOnly("a", undefined, "b")).toBeNull();
+    expect(unsavedOnReadOnly("b", "a", "b")).toBeNull();
+  });
+
+  test("o aviso marca copiado e o estado relido do core não apaga", () => {
+    const start = new Map<string, NoteView>([["n", { status: "sensitive", path: PATH }]]);
+    const marked = markCopied(start, "n");
+    expect(marked.get("n")).toEqual({ status: "sensitive", path: PATH, copied: true });
+    expect(markCopied(marked, "n")).toBe(marked);
+    const disk = new Map<string, NoteView>([["n", { status: "disk", path: PATH }]]);
+    expect(markCopied(disk, "n")).toBe(disk);
+    const again = viewsFromStates([{ nodeId: "n", status: "sensitive", path: PATH } as NoteState], marked);
+    expect(again.get("n")).toEqual({ status: "sensitive", path: PATH, copied: true });
   });
 });
