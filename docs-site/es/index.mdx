@@ -1,56 +1,46 @@
 ---
 title: "TYBA"
 sidebarTitle: "Introducción"
-description: "Terminal open source para dejar que varios agentes de IA trabajen sueltos sin perder el control — cada uno aislado en el sistema, y nada sale sin tu aprobación."
+description: "Terminal open source pensada para agentes de IA: Claude Code y Codex corren libres, como en cualquier terminal, y TYBA es el mejor observador que tienen."
 ---
 
-TYBA ejecuta varios agentes de codificación a la vez — Claude Code, Codex — cada uno en un worktree de git aislado, dentro de un sandbox del sistema operativo, detrás de un inbox de aprobaciones.
+TYBA es una terminal. Corres Claude Code, Codex o cualquier otra cosa en ella, como lo harías en cualquier terminal: el agente es **libre**, con tu env y su propio prompt de permisos. Lo que TYBA agrega es lo que una terminal común no ve: qué está haciendo el agente, cuándo te necesita, qué cambió, y varios de ellos a la vez.
 
-Existe porque ejecutar agentes en paralelo tiene dos problemas que nadie resuelve juntos: se atropellan entre sí, y no sabes qué están haciendo hasta que ya ocurrió.
-
-## Lo que garantiza
+## Lo que hace
 
 <CardGroup cols={2}>
-  <Card title="La jaula la impone el sistema" icon="lock">
-    La jaula la impone el kernel, no se pide en un prompt. Un `bash -c` que el agente cree hereda la misma jaula.
+  <Card title="Observa, sin trabar" icon="eye">
+    Estado, historial de la conversación, subagentes y el diff de cada sesión. Observar nunca bloquea al agente.
   </Card>
-  <Card title="Varios a la vez sin atropellarse" icon="git-branch">
-    Un worktree por sesión. El agente A no ve ni pisa el árbol de B, y ninguno toca tu copia de trabajo.
+  <Card title="Avisa cuando te necesita" icon="inbox">
+    Un pedido de permiso, una pregunta o un fin de turno se vuelven aviso e ítem en el Inbox. Respondes en el prompt del agente.
   </Card>
-  <Card title="Revisión antes de que algo salga" icon="eye">
-    El diff se construye solo desde el `.git` local. El botón que aprueba el push vive dentro de él.
+  <Card title="Varios en paralelo" icon="orbit">
+    Pestañas, paneles y worktrees, u Orbit: un canvas de agentes, terminales y notas conectados que corre de punta a punta.
   </Card>
-  <Card title="Un inbox, no N terminales" icon="inbox">
-    Respondes a quien está bloqueado, sin vigilar a quien no lo está.
+  <Card title="Una baranda para lo irreversible" icon="shield">
+    Un agente que hace push a main/master, merge o aprueba un PR es rechazado. Siempre, sin preguntar.
   </Card>
 </CardGroup>
 
-**Fail-closed en todo**: una política que no se aplica tira abajo la sesión. Un canal de aprobación que se rompe se convierte en denegación. No hay camino en el que el fallo se convierta en permiso.
+En macOS y Linux, cerrar la app no mata nada: el build y el agente siguen corriendo y vuelven cuando abres TYBA.
 
 ## Por dónde empezar
 
 <CardGroup cols={2}>
   <Card title="Instalación" icon="download" href="/es/instalacion">
-    macOS, Linux y Windows — y las dos cosas que instalas por tu cuenta: un agente y un repositorio git.
+    macOS, Linux y Windows, y lo que instalas por tu cuenta: un agente y un repositorio git.
   </Card>
   <Card title="Primera sesión" icon="play" href="/es/primera-sesion">
-    Lo que pasa entre describir la tarea y que el código exista.
+    Abrir una terminal, correr el agente y ver lo que TYBA muestra alrededor.
   </Card>
-  <Card title="Clasificación de riesgo" icon="shield" href="/es/seguridad/clasificacion-de-riesgo">
-    Exactamente qué pasa solo y qué te espera a ti.
+  <Card title="La baranda" icon="shield" href="/es/seguridad/clasificacion-de-riesgo">
+    Exactamente lo que TYBA rechaza, y lo que queda en manos del agente.
   </Card>
-  <Card title="Plataformas" icon="monitor" href="/es/seguridad/plataformas">
-    Qué garantiza el sandbox en cada sistema — y dónde garantiza menos.
+  <Card title="Orbit" icon="orbit" href="/es/orbit/vision-general">
+    Agentes conectados en un canvas, del primer paso al último.
   </Card>
 </CardGroup>
-
-## Antes de instalar
-
-<Warning>
-**La garantía no es la misma en los tres sistemas.** En macOS y Linux la lectura del agente está cerrada por defecto: tu `~/.ssh` no está prohibido, no existe. En Windows la lectura está abierta por defecto, con una lista de secretos conocidos cerrada — tus otros repositorios y el `.env` de otros proyectos son legibles.
-
-Está todo en [Plataformas](/es/seguridad/plataformas). Léelo antes, no después.
-</Warning>
 
 ## Sobre esta documentación
 

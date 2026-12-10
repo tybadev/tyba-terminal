@@ -1,0 +1,85 @@
+---
+title: "Sesiones en el daemon del host"
+sidebarTitle: "Daemon en el host"
+description: "Instala el daemon de TYBA en un servidor Linux y abre sesiones que siguen corriendo ahí cuando cae la conexión o se cierra la app, y vuelven en la misma pestaña."
+---
+
+Una sesión SSH común vive en un [`tmux` en el host](/es/ssh/persistencia). Una sesión en el daemon es otro camino: TYBA lleva al servidor el mismo proceso que, en tu máquina, sostiene las terminales con la app cerrada (ver [Sesiones que siguen](/es/terminal/sesiones-que-siguen)). La pestaña vuelve con el mismo proceso y la misma pantalla, y el agente que corre en ella habla con TYBA.
+
+<Note>
+El servidor tiene que ser **Linux x86_64 o aarch64**. Un servidor macOS no recibe el daemon. De tu lado, TYBA en macOS o Linux; en Windows, las sesiones en el daemon del host todavía no funcionan.
+</Note>
+
+## Instalar
+
+Al abrir una sesión SSH integrada en un host, el panel muestra la tarjeta **"Install the TYBA daemon on …?"**. Dice lo que pasa:
+
+- envía `tyba-ptyd` (~1 MB) **por la misma conexión SSH** a `~/.tyba/remote-server/`. No se descarga nada en el servidor;
+- verifica el sha256 antes de usarlo, y otra vez en cada conexión. Si no coincide, no corre;
+- corre como tu usuario, sin `sudo`. Solo un socket Unix: **nada escucha en la red**.
+
+Los botones: **Install**, **Always on this host**, **Not now**, **Never on this host**. La shell sigue usable mientras no respondas.
+
+Junto con el daemon van el hook `pre-push` de TYBA y la carpeta del agente (para `claude` y `codex`), verificados de la misma forma. Después de actualizar TYBA, la primera conexión instala la versión nueva antes de abrir la sesión (*"installing the TYBA agent on …"*).
+
+### Linger
+
+Si el servidor no tiene *linger* activado para tu usuario, la tarjeta avisa: las sesiones **mueren si el servidor se reinicia** y pueden morir cuando termina tu última sesión SSH ahí, si el servidor mata los procesos del usuario al cerrar sesión. La tarjeta muestra el comando para activarlo (puede pedir `sudo`) con **Copy**. TYBA no lo activa por ti.
+
+## Abrir una sesión
+
+Con el daemon listo, el host recibe, en `⌘T` y en la paleta:
+
+- **New session in …'s daemon** — *"keeps running there if the connection drops"*;
+- las sesiones vivas de ahí que no están en una pestaña de acá, con su tamaño.
+
+La pestaña tiene el glifo de servidor con el color del host. Una sesión abierta **en otro TYBA** también abre, con entrada, y el aviso *"Also open in another TYBA. The size follows the last window that changed."* Una sesión de un run de Orbit del TYBA de allá aparece apagada (*"from Orbit · only in the TYBA over there"*): solo abre ahí.
+
+## Cuando cae la conexión
+
+La caída no termina nada. La pestaña muestra *"reconnecting…"* y *"the session is still alive on …"*, la entrada se traba, y TYBA reintenta solo, con espera creciente, por hasta 5 minutos. Después, **Reconnect** prueba otra vez. Al volver, la pantalla se rehace con lo que pasó mientras no estabas.
+
+Si un `claude` pedía permiso o te esperaba cuando cayó la conexión, la pestaña lo dice.
+
+### Un host que pide contraseña
+
+TYBA solo habla con el daemon por una conexión ya autenticada, y no guarda ni escribe contraseñas. En un host con contraseña, la pestaña muestra *"… asks for a password"* con **Open SSH tab for …**: entra por ella y abre la sesión de nuevo. Con clave o agente SSH, la pestaña conecta directo.
+
+## Cerrar la app
+
+⌘Q desconecta: la sesión sigue en el servidor. Al reabrir, la pestaña vuelve *disconnected* y se reconecta sola si el host autentica sin preguntar (clave o agente SSH). Un host con contraseña espera **Reconnect**.
+
+**End all sessions…** no toca las sesiones del servidor.
+
+## Desconectar y terminar
+
+| Acción | Qué pasa |
+| --- | --- |
+| **Cerrar la pestaña** | Termina la sesión en el servidor, como una pestaña local. Si otro TYBA está en ella, pide confirmación. |
+| **Detach** (clic derecho en la pestaña) | Cierra la pestaña y deja la sesión corriendo. Vuelve a la lista del host. |
+
+## Configuración
+
+En **Settings → Integrations → SSH hosts**, cada host muestra el estado del daemon (**Daemon v…**, **No daemon**, **Never on this host**, **Not supported**, **Unsafe**…) y:
+
+- **Show detail**: binario, verificación del sha256, socket, conexión, consentimiento, baranda y agente de TYBA;
+- **Sessions in the daemon**: la lista, con **Open** y **New session in the daemon**;
+- **Check again**;
+- **Remove from server**: borra `~/.tyba/remote-server/` en el host y detiene el daemon, con sus sesiones vivas. La confirmación cuenta cuántas paran. Nada más en el servidor se toca.
+
+## Cuando el servidor se niega
+
+- **Sin `sha256sum` ni `shasum`:** TYBA no tiene cómo verificar el daemon y no lo instala.
+- **Carpeta escribible por otros, enlace simbólico o de otro usuario:** el estado pasa a **Unsafe**. TYBA no usa ni sobrescribe lo que hay; corrige los permisos y verifica de nuevo.
+- **`AllowStreamLocalForwarding no`:** TYBA habla con el daemon por un puente sobre el propio `ssh`, con tope de 8 sesiones por host. Para pasar de ahí, activa la opción en el `sshd` de ese servidor.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="El agente en el servidor" icon="bot" href="/es/ssh/agente-por-ssh">
+    Qué ve y qué rechaza TYBA en el `claude` que corre en el host.
+  </Card>
+  <Card title="Persistencia de la sesión" icon="server" href="/es/ssh/persistencia">
+    La sesión SSH común, en el tmux del host.
+  </Card>
+</CardGroup>

@@ -1,0 +1,50 @@
+---
+title: "Plantillas"
+description: "Guarda un pedazo del grafo (nodos, conexiones, variables) y vuelve a aplicarlo en cualquier grafo de la máquina, sin rutas absolutas ni ids de la ejecución actual."
+---
+
+Una plantilla (**Templates** en la app) es una selección de nodos guardada para reusar: el trío "implementar → testear → revisar", el par servidor + navegador. Vale para **todos los grafos de esta máquina**.
+
+## Guardar
+
+1. Selecciona los nodos en el canvas.
+2. Clic derecho → **Save as template…**
+3. Dale un nombre (una línea) y revisa la vista previa.
+
+Qué entra:
+
+| | |
+| --- | --- |
+| **Nodos y conexiones** | Los nodos seleccionados y las conexiones **entre ellos**. La conexión cuyo otro extremo está fuera de la selección queda afuera, y la vista previa dice cuál. |
+| **Carpetas** | Pasan a ser relativas a la carpeta del grafo. Un nodo con carpeta fuera de ella no entra: mueve la carpeta o saca el nodo de la selección. |
+| **Variables** | Solo las `{{nombre}}` que usan esos nodos. Una variable secreta va **solo con el nombre**, nunca con el valor. |
+| **Service** | Guarda el servicio de compose, el host y el puerto. Sesión, túnel y container quedan: son de la ejecución actual. |
+
+Un nombre repetido se rechaza, sin distinguir mayúsculas de minúsculas.
+
+## Aplicar
+
+Las plantillas están en el cajón **Templates**, en la franja de arriba (o en **⋯ Panels**). Tres maneras de aplicar:
+
+- **arrastrar** desde el cajón al canvas: los nodos entran donde sueltes;
+- **Apply at center**, en el cajón;
+- desde la **paleta del canvas** (`⌘K` o `/`), en el grupo Templates: los nodos entran en el punto del clic.
+
+Los nodos entran con ids nuevos, ya seleccionados, y con su carpeta bajo la del grafo. Las variables que faltan se crean; las que el grafo ya tiene **quedan como estaban**. Una secreta creada por la plantilla llega sin valor: complétala en **Variables**.
+
+`⌘Z` justo después de aplicar quita los nodos y las variables que creó la plantilla. El `.md` de las notas queda en disco.
+
+## Renombrar y borrar
+
+Renombrar o borrar una plantilla no cambia los grafos donde ya se aplicó, ni las variables que creó.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Orbit" icon="orbit" href="/es/orbit/vision-general">
+    Variables, roles y exportar el grafo entero.
+  </Card>
+  <Card title="Notas" icon="file-text" href="/es/orbit/notas">
+    Qué pasa con el `.md` de una nota.
+  </Card>
+</CardGroup>

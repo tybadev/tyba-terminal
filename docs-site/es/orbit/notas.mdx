@@ -1,0 +1,67 @@
+---
+title: "Notas"
+description: "La nota de Orbit es un archivo .md en la carpeta del grafo. La editas en el canvas o en tu editor, y el disco siempre gana."
+---
+
+El nodo Note guarda Markdown: el pedido común a varios agentes, el plan que escribe un agente, la memoria que consulta. Cada nota es un **archivo `.md` de verdad**, que abres, versionas y editas donde quieras.
+
+## Dónde queda el archivo
+
+```
+<carpeta del grafo>/.tyba/notas/<nombre de la nota>.md
+```
+
+- Con la primera nota, TYBA crea la carpeta y escribe en ella un `.gitignore` con `*`: las notas quedan **fuera de git** por defecto. Para versionarlas, borra ese `.gitignore`.
+- **Renombrar el nodo renombra el `.md`**, sin sobrescribir otro archivo (el nombre recibe `-2`).
+- **Borrar el nodo deja el `.md` en disco.** Sigue apareciendo en el `@` del compositor, marcado "no node on the canvas".
+- Un grafo sin carpeta: la nota queda **solo en TYBA** hasta que elijas una (**Choose folder**).
+
+La carpeta de las notas se cambia en `~/.tyba/config.toml`, relativa a la carpeta del grafo:
+
+```toml title="~/.tyba/config.toml"
+[orbit]
+notes_dir = "docs/notas"
+```
+
+El menú **Note file** tiene **Open in editor**, **Show in Finder** (o **Show in folder**) y **Copy path**, que copia la ruta relativa.
+
+## El disco siempre gana
+
+El `.md` es la fuente de verdad. Si cambia fuera de TYBA (en tu editor, por un `git pull`), la nota se recarga sola y muestra *reloaded from disk*.
+
+Si el archivo cambió **mientras escribías** en la nota, nada se pierde en silencio. Aparece el aviso **Changed outside TYBA**:
+
+| Botón | Qué hace |
+| --- | --- |
+| **Reload** | Queda la versión del disco. |
+| **Keep mine** | Graba tu texto encima. |
+| **Show diff** | Muestra la diferencia entre *on disk* y *yours*. |
+
+Mientras no elijas, nada se graba, y el aviso sigue ahí aunque cierres la app. La versión que pierde no se guarda.
+
+¿El archivo se borró o se movió afuera? La nota muestra **el último texto que vio TYBA**, sin edición, con **Write it again** y **Remove node**. Un `mv` dentro de la misma carpeta se sigue.
+
+## Quién escribe en la nota
+
+| Conexión | Quién | Puede |
+| --- | --- | --- |
+| **memory** | Un Agent o Terminal conectado | Leer y escribir. El nodo muestra quién escribió y cuándo. |
+| **plan** | El agente que escribió el plan | Escribir y marcar los pasos. |
+| **context** (saliendo de la nota) | Quien la recibe | Leer el texto, redactado. |
+
+El candado (**Read-only for agents**) bloquea la nota: los agentes solo leen, tú sigues editando. En una nota bloqueada, un cambio de afuera se vuelve el aviso de conflicto en lugar de entrar solo.
+
+## Una nota con datos sensibles
+
+Si el `.md` tiene algo que la redacción detecta (una clave, un token), la nota queda **solo lectura en TYBA**, con el aviso *"Has sensitive data: edit it in the editor."* y el botón **Open in editor**. Ningún agente escribe en ella. TYBA nunca graba texto redactado en tu archivo.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Conexiones" icon="share-2" href="/es/orbit/conexiones">
+    Memory, plan y la cadena nota → nota.
+  </Card>
+  <Card title="Compositor" icon="message-square" href="/es/orbit/compositor">
+    Citar una nota con `@`.
+  </Card>
+</CardGroup>

@@ -1,0 +1,79 @@
+---
+title: "Conexiones"
+description: "Una conexión lleva el resultado de un nodo a otro: el último turno de un agente, un diff, un log, una url. Algunas no llevan valor: dejan que los agentes conversen o compartan una nota."
+---
+
+Una conexión dice dos cosas: **qué** pasa de un nodo a otro y **cuándo** puede arrancar el destino. En el ▶ Run, un nodo solo arranca cuando todas las conexiones que le llegan ya tienen valor.
+
+## Conectar
+
+- **Arrastrando:** pasa el mouse por el puerto de salida del nodo ("Output: …") y arrastra hasta el destino. Suelta donde aparece *"drop here to connect as …"*.
+- **Con la herramienta:** selecciona dos nodos y usa **Connect** (`L`).
+
+Haz clic en una conexión para **cambiar el tipo** o **quitarla**. La conexión se rechaza, con el motivo, cuando:
+
+- el origen no produce ese tipo, o el destino no lo acepta;
+- ya existe;
+- cerraría un ciclo. El grafo siempre va en un solo sentido.
+
+## Conexiones que llevan valor
+
+| Tipo | Qué lleva | Llega al destino como |
+| --- | --- | --- |
+| **context** | El último turno del agente, o el texto de la nota, ya redactado | `context.md` |
+| **diff** | Lo que cambió en la carpeta del agente durante el nodo | `diff.patch` |
+| **file** | Un archivo (el Markdown de la nota, o la salida declarada de un proceso) | el archivo mismo |
+| **log** | La salida de un proceso o servicio | `log.txt` |
+| **JSON** | La salida JSON de un proceso | `input.json` |
+| **url** | La dirección que abrió un proceso o servicio | la página, en el nodo Browser |
+
+Las entradas se vuelven archivos en una carpeta de la ejecución, y el nodo recibe su ruta en `TYBA_IN` (y dónde escribir en `TYBA_OUT`). Para un agente, el prompt recibe el texto del contexto y una lista "Entradas" con un archivo por línea.
+
+<Note>
+El **context** de un agente es su **último** turno, no el primero. Los secretos de patrón conocido (claves, tokens) salen enmascarados antes de llegar al destino.
+</Note>
+
+## Conexiones que no llevan valor
+
+No hacen esperar a nadie. Le dan a un agente un permiso o un canal.
+
+| Tipo | Entre | Qué hace |
+| --- | --- | --- |
+| **talks ⇄** | Agent → Agent, Agent → Terminal | Un agente le manda un mensaje al otro. Llega cuando termina el turno del destino. |
+| **memory** | Agent o Terminal → Note | El agente lee y escribe la nota. Con la nota bloqueada (**Read-only for agents**), solo lee. |
+| **plan** | Agent o Terminal → Note | La crea el agente cuando escribe su plan en una nota. |
+| **controls** | Agent o Terminal → Browser | Se crea cuando el agente abre un navegador: hace clic, escribe y lee la página. |
+
+En la conversación, el nodo muestra lo que está en la cola ("✉ 2 waiting") y lo que no se pudo entregar. La cola vive solo en la memoria de la app: lo que había al cerrar TYBA se pierde, y el nodo avisa.
+
+## Qué produce y acepta cada nodo
+
+| Nodo | Produce | Acepta |
+| --- | --- | --- |
+| **Agent** (Claude, Codex) | context, diff, plan, controls, talks, memory | context, diff, file, log, JSON, url, talks |
+| **Agent** (OpenCode) | solo diff | context, diff, file, log, JSON, url |
+| **Process** | el tipo de salida declarado, y url | context, diff, file, log, JSON, url |
+| **Note** | context, file | plan, memory, y context de otra nota |
+| **Browser** | — | url, controls |
+| **Service** | log, url | — |
+| **Terminal** | plan, controls, memory | talks |
+| **Integration** | el tipo declarado en ella | el tipo de su disparo (manual: cualquier valor) |
+
+**Note → Note** por context arma una cadena: la nota de destino recibe la ruta del `.md` de la otra.
+
+## Mientras corre
+
+La etiqueta de la conexión cuenta el estado: *waiting*, *now*, *ready* (o el nombre del archivo), *empty*, *the source failed*, *skipped*, *stopped*. Con la ejecución abierta, cambiar las conexiones que llegan a un nodo que ya arrancó lo marca **↻ to apply**.
+
+Una conexión hacia un [grupo](/es/orbit/grupos) vale para cada miembro; la que sale de él espera a todos.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Nodo Terminal" icon="terminal" href="/es/orbit/nodo-terminal">
+    Conversación y memoria en la shell del canvas.
+  </Card>
+  <Card title="Notas" icon="file-text" href="/es/orbit/notas">
+    La nota como `.md` en disco, y quién escribe en ella.
+  </Card>
+</CardGroup>

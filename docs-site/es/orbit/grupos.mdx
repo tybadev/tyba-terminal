@@ -1,0 +1,59 @@
+---
+title: "Grupos"
+description: "Varios agentes en un solo nodo: una conexión llega a todos, cada uno trabaja con su prompt y su terminal, y la salida espera a que termine el último."
+---
+
+Un grupo junta agentes que hacen la misma etapa: tres revisores del mismo diff, un Claude y un Codex en la misma tarea. En el canvas se vuelve **una tarjeta**, con un punto de estado por miembro y una conexión para todos.
+
+## Agrupar
+
+Selecciona los nodos **Agent** y presiona `⌘G` (`Ctrl+G` en Windows y Linux), o usa **Group** en la barra que aparece con la selección.
+
+| Regla | |
+| --- | --- |
+| Solo nodos Agent | Terminal, Process y Note no entran. |
+| Hasta 8 miembros | |
+| Un grupo por agente | Un agente no está en dos grupos. |
+| Sin grupo dentro de grupo | |
+| Claude y Codex juntos | Se puede. |
+
+## El cajón del grupo
+
+Haz clic en la tarjeta para abrir el cajón:
+
+- el **Name** del grupo;
+- **Members · N of 8**: el estado de cada uno, su **Terminal**, **Remove from group**, y arrastrar para cambiar el orden. Hacer clic en la fila abre el miembro para editar su tarea;
+- **Add agent** (uno que ya está en el grafo) o **New agent in the group**;
+- **Group connections**: lo que entra y lo que sale;
+- **Ungroup**: los miembros vuelven a ser nodos sueltos, cada uno con las conexiones del grupo. Nada deja de correr.
+
+## Cómo funcionan las conexiones
+
+| Sentido | Qué pasa |
+| --- | --- |
+| **Entrando al grupo** | La conexión vale para cada miembro: todos reciben el mismo valor. |
+| **Saliendo del grupo (context)** | Espera a **todos** los miembros. El destino recibe un archivo por miembro, con su nombre. |
+| **Saliendo del grupo (otros tipos)** | Un valor de cada miembro. |
+
+Cada miembro tiene **su propio prompt**. Para darles a todos el mismo pedido, conecta una Note al grupo: su texto le llega a cada uno. Los miembros no conversan entre sí por su cuenta.
+
+No valen: grupo → grupo, grupo → uno de sus miembros, y una conexión de **diff** o de **plan** saliendo de un grupo.
+
+## Cuando un miembro falla
+
+El destino del grupo queda **skipped** hasta que lo resuelvas. La tarjeta muestra **↻ what failed (N)**: corre de nuevo solo los miembros que fallaron, y los listos quedan como están. Un miembro parado con ■ sigue parado y retiene el destino.
+
+## Escribirle al grupo
+
+En el [compositor](/es/orbit/compositor), elige el grupo en **To**. El mismo texto va a cada miembro, y el botón dice **Send to N of M**: quien te espera en la terminal o no está corriendo se queda con el texto en su propio borrador.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Conexiones" icon="share-2" href="/es/orbit/conexiones">
+    Los tipos de conexión y qué acepta cada nodo.
+  </Card>
+  <Card title="Compositor" icon="message-square" href="/es/orbit/compositor">
+    Escribirle a un agente o a un grupo entero.
+  </Card>
+</CardGroup>
