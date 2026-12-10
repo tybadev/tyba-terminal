@@ -6417,10 +6417,9 @@ impl<H: RunHost> Runs<H> {
                 {
                     return None;
                 }
-                let mine = run
-                    .created
-                    .iter()
-                    .any(|c| c.node.id == node.id && c.created_by == caller && !c.orphaned);
+                let mine = run.created.iter().any(|c| {
+                    c.node.id == node.id && c.created_by == caller && !c.kept && !c.orphaned
+                });
                 let links: Vec<EdgeKind> = edges
                     .iter()
                     .filter(|e| {
@@ -6781,7 +6780,7 @@ impl<H: RunHost> Runs<H> {
         let made = run
             .created
             .iter()
-            .any(|c| c.node.id == node_id && c.created_by == caller && !c.orphaned);
+            .any(|c| c.node.id == node_id && c.created_by == caller && !c.kept && !c.orphaned);
         if made {
             return Ok(true);
         }
@@ -6891,13 +6890,9 @@ impl<H: RunHost> Runs<H> {
         let kill = {
             let mut active = self.active.lock();
             let a = active.get_mut(run_id).ok_or("execução não está rodando")?;
-            if !a
-                .sched
-                .run
-                .created
-                .iter()
-                .any(|c| c.node.id == node_id && c.created_by == orchestrator && !c.orphaned)
-            {
+            if !a.sched.run.created.iter().any(|c| {
+                c.node.id == node_id && c.created_by == orchestrator && !c.kept && !c.orphaned
+            }) {
                 return Err(format!(
                     "só para nó criado por este orquestrador: {node_id} não é um deles"
                 ));
@@ -8789,14 +8784,14 @@ fn service_failed_next(reason: Option<&str>) -> &'static str {
 /// Quanto o `orbit_create_service` espera o serviço ser achado: o primeiro
 /// lote do `docker logs` (até 5 s) com folga.
 const SERVICE_SETTLE: std::time::Duration = std::time::Duration::from_secs(7);
-/// Os nós que `caller` criou neste run e o dono ainda não manteve: depois
-/// do "Manter" o nó é do dono (o próximo salvar desfaria a mudança).
 /// Os criados que contam no teto [`MAX_CREATED`]: os de Terminal já
 /// fechado (`orphaned`) não.
 fn counted(created: &[Created]) -> usize {
     created.iter().filter(|c| !c.orphaned).count()
 }
 
+/// Os nós que `caller` criou neste run e o dono ainda não manteve: depois
+/// do "Manter" o nó é do dono (o próximo salvar desfaria a mudança).
 fn own_nodes<'a>(created: &'a [Created], caller: &str) -> Vec<&'a str> {
     created
         .iter()
@@ -9395,7 +9390,9 @@ fn no_create(a: &Active, id: &str) -> bool {
 /// desdobrada, uma por membro (B3).
 fn current_edges(saved: Option<&Graph>, created: &[Created]) -> Vec<Edge> {
     let mut edges: Vec<Edge> = saved.map(super::group::expanded_edges).unwrap_or_default();
-    for e in created.iter().flat_map(|c| c.edges.iter()) {
+    // As de criado apagado ou de Terminal já fechado não valem mais.
+    let alive = created.iter().filter(|c| !c.orphaned && !c.discarded);
+    for e in alive.flat_map(|c| c.edges.iter()) {
         if !edges.iter().any(|x| x.id == e.id) {
             edges.push(e.clone());
         }
@@ -19299,6 +19296,99 @@ mod tests {
         let killed = host.killed.lock().clone();
         assert!(!killed.contains(&sk), "{killed:?}");
         assert!(killed.contains(&sg), "{killed:?}");
+
+        // Reaberto, o Terminal não o tem como "criado por você": não o
+        // para, não o reinicia.
+        runs.open_terminal_now(g, "t").unwrap();
+        let tools = runs
+            .terminal_tools(&fresh_shell(&runs, &run.id, "t", &st))
+            .unwrap();
+        let list = tools.call("orbit_list_nodes", &json!({})).unwrap();
+        let entry = list["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == kept.as_str())
+            .unwrap_or_else(|| panic!("{list}"))
+            .clone();
+        assert_eq!(entry["created_by_you"], false, "{entry}");
+        let err = tools
+            .call("orbit_stop_node", &json!({"node_id": kept}))
+            .unwrap_err();
+        assert!(err.contains("só para nó criado"), "{err}");
+        assert!(tools
+            .call("orbit_restart_node", &json!({"node": kept}))
+            .is_err());
+        let r = runs.get(&run.id).unwrap();
+        assert_eq!(r.nodes[&kept].status, NodeStatus::Running, "{r:?}");
+        assert!(!host.killed.lock().contains(&sk));
+        runs.stop(&run.id).unwrap();
+    }
+
+    /// O shell novo do Terminal `t` reaberto (outro que `old`).
+    fn fresh_shell(runs: &Runs<Arc<PtyHost>>, run_id: &str, t: &str, old: &str) -> String {
+        wait_until(runs, run_id, "o shell novo abre", |r| {
+            r.nodes[t].status == NodeStatus::Running
+                && r.nodes[t].session_id.as_deref().is_some_and(|s| s != old)
+        })
+        .nodes[t]
+            .session_id
+            .clone()
+            .unwrap()
+    }
+
+    /// O navegador que o Terminal criou (com a ligação "controla") é da vida
+    /// que fechou: reaberto, o Terminal não o controla nem o alcança.
+    #[cfg(unix)]
+    #[test]
+    fn a_reopened_terminal_loses_the_control_link_of_its_old_browser() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, _host, _app) = pty_runs(dir.path().join("runs"));
+        let g = graph(
+            vec![terminal("t", dir.path()), terminal("t2", dir.path())],
+            vec![],
+        );
+        let run = runs.open_terminal_now(g.clone(), "t").unwrap();
+        runs.open_terminal_now(g.clone(), "t2").unwrap();
+        let st = terminal_session(&runs, &run.id, "t");
+        let b = runs
+            .terminal_tools(&st)
+            .unwrap()
+            .call(
+                "orbit_create_browser",
+                &json!({"title": "b", "url": "http://localhost:5180"}),
+            )
+            .unwrap()["node_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r = runs.get(&run.id).unwrap();
+        let edges = &r.created.iter().find(|c| c.node.id == b).unwrap().edges;
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Control && e.from == "t"),
+            "{edges:?}"
+        );
+
+        runs.close_terminal("g-1", "t").unwrap();
+        runs.open_terminal_now(g, "t").unwrap();
+        let tools = runs
+            .terminal_tools(&fresh_shell(&runs, &run.id, "t", &st))
+            .unwrap();
+        let list = tools.call("orbit_list_nodes", &json!({})).unwrap();
+        let entry = list["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == b.as_str())
+            .unwrap_or_else(|| panic!("{list}"))
+            .clone();
+        assert_eq!(entry["links"], json!([]), "{entry}");
+        assert!(tools
+            .call("orbit_restart_node", &json!({"node": b}))
+            .is_err());
         runs.stop(&run.id).unwrap();
     }
 
