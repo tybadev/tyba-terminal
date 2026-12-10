@@ -1,6 +1,6 @@
 ---
 title: "Docker remoto"
-description: "O painel apontando para um host SSH — inferido do workspace ativo. Exige chave, e o compose fica de fora."
+description: "O painel apontando para um host SSH — inferido do workspace ativo. Host de senha só com sessão aberta, e o compose fica de fora."
 ---
 
 O painel de containers tem um **seletor de alvo**: **Local** ou o **apelido** de qualquer host SSH cadastrado.
@@ -36,11 +36,9 @@ Isso é de propósito: ele **não sequestra o seu pane SSH**. Misturar os dois d
 ## As limitações
 
 <Warning>
-**Host só-senha não funciona. Docker remoto exige chave.**
+**Host de senha só funciona com uma sessão SSH aberta nele.**
 
-O helper do Docker chama o `ssh` com o stdin nulo — não há onde o prompt de senha aparecer, e não há quem o responda. O caso não dá erro claro: ele **cai no timeout**.
-
-Forçar `BatchMode` daria uma mensagem melhor, mas quebraria a sua sessão interativa. Então: cadastre uma **Chave privada (caminho)** no host, e o painel remoto funciona.
+O helper do Docker chama o `ssh` com o stdin nulo — não há onde o prompt de senha aparecer. Por isso, num host com autenticação **Senha**, o painel remoto só conecta pela conexão reaproveitada de uma sessão SSH já aberta nesse host. Sem ela (e sempre no Windows, que não tem `ControlMaster`), o TYBA recusa na hora com *"usa senha: abra uma sessão SSH nesse host antes"*. Com chave (agente ou arquivo), o painel funciona sem sessão aberta. Ver [Autenticação](/pt-br/ssh/hosts-e-grupos).
 </Warning>
 
 <Warning>

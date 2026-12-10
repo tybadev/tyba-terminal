@@ -25,6 +25,15 @@ O cadastro fica em **Conexões SSH**, na sidebar. É de lá que sai tudo.
 **Não existe atalho dedicado** para abrir Conexões, e **elas não estão na paleta de comandos**. Os caminhos são os três acima.
 </Note>
 
+## A tela de Conexões
+
+No topo, o resumo (*4 hosts · 1 conectado*), o campo **Filtrar hosts**, **Novo grupo** e **Nova conexão**. Embaixo, os hosts em cartões, por grupo.
+
+- **Filtrar hosts** procura no apelido, no endereço e no usuário, sem diferenciar maiúscula. Grupo sem nenhum host que bata some enquanto o filtro está escrito.
+- Cada cartão mostra apelido, `usuário@endereço` e uma linha de detalhe: porta, **tipo de autenticação** (*chave* com o nome do arquivo, *chave do agente*, *senha* ou *automático*), o ProxyJump e o número de túneis, quando há.
+- **Host conectado** acende e diz *Conectado · 2 sessões*. O botão vira **Abrir**, que leva à sessão que já está aberta em vez de conectar de novo — o duplo-clique e o `↵` também. Desconectado, o cartão diz quando foi a última conexão e o botão é **Conectar**.
+- **Editar conexão** e **Remover conexão** ficam no menu **…** do cartão. Remover pede um segundo clique para confirmar, com o menu ainda aberto.
+
 ## Cadastrar um host
 
 **Nova conexão**, na tela de Conexões. Só dois campos são obrigatórios.
@@ -35,11 +44,13 @@ O cadastro fica em **Conexões SSH**, na sidebar. É de lá que sai tudo.
 | **Host** | sim | O endereço de verdade: IP ou DNS. Vira `HostName`. |
 | Porta | não | Vazio = 22. |
 | Usuário | não | Vira `User`. Vazio deixa o OpenSSH decidir. |
-| **Chave privada (caminho)** | não | Vira `IdentityFile`. É **o caminho do arquivo** — o TYBA nunca guarda a chave em si. |
+| **Autenticação** | não | *Automático* (padrão), *Chave do agente*, *Arquivo de chave* ou *Senha*. Ver **Autenticação**, mais abaixo. |
 | **ProxyJump** | não | O bastion pelo qual a conexão salta. Vira `ProxyJump`. |
+| Túneis | não | Abrem em toda conexão a este host e valem fora do TYBA. Ver [Túneis](/pt-br/ssh/tuneis). |
 | Grupo | não | Agrupa na tela e dá o **"Conectar os N"**. |
 | Cor | não | A bolinha do host — no card, no workspace e nos chips do broadcast. |
 | Notas | não | Texto seu. Não vai para lugar nenhum. |
+| Integração do TYBA | não | **Ligada** por padrão. Liga blocos por comando, a linha do TYBA, histórico e completar no shell do servidor; nada fica no servidor depois que a sessão sobe. Desligada, a sessão abre como terminal comum. |
 
 Apelido com espaço é recusado no salvamento, e apelido duplicado também. Os dados ficam **no banco local do TYBA**, não num arquivo que você edita.
 
@@ -50,6 +61,30 @@ Grupo é organização, e é o que habilita o [broadcast](/pt-br/ssh/broadcast):
 A cor não é decoração: ela vai para o workspace, para os chips do broadcast e para o workspace de um shell de container remoto. Em uma tela com quatro panes SSH, é como você sabe onde está digitando.
 
 Conectar por um grupo nomeia o workspace com o **nome e a cor do grupo**. Conectar um host sozinho usa o **apelido e a cor do host**.
+
+## O `ssh` digitado no terminal
+
+Rodar `ssh` à mão num shell local também funciona: é um terminal comum. Quando o login no servidor se confirma, o TYBA percebe e põe um aviso no topo do bloco do comando — *Sessão SSH sem integração* — oferecendo abrir aquilo como sessão TYBA, que ganha blocos, cwd, Docker e os arquivos do servidor.
+
+| Host | Botão principal | O que faz |
+| --- | --- | --- |
+| **Cadastrado** | *Abrir como sessão TYBA* | Abre a sessão integrada **no lugar deste terminal**; o `ssh` daqui é encerrado. |
+| **Não cadastrado** | *Cadastrar e abrir integrado* | Cadastra o host com o destino que o `ssh` usou e faz a mesma troca. Se o cadastro direto não fecha (um apelido já em uso, por exemplo), abre o formulário preenchido. |
+
+*Agora não* fecha o aviso. *Nunca para este host* põe o destino na lista de negados, e o aviso não aparece mais para ele. O aviso nunca escreve nada no terminal que está rodando: só oferece.
+
+As opções ficam em **Configurações → Integrações → Hosts SSH**:
+
+| Opção | Padrão | O que faz |
+| --- | --- | --- |
+| **Detectar ssh digitado** | **Ligada** | Desligada, o TYBA não olha o `ssh` digitado. |
+| **Quando detectar** | *Sempre perguntar* | *Sempre perguntar* mostra o aviso. *Sempre abrir integrado* troca direto quando o host é cadastrado — o não cadastrado ainda cai no aviso, porque cadastrar é decisão sua. *Nunca* não faz nada. |
+
+Logo abaixo vêm os hosts negados, um por linha (`usuário@host:porta`, com *Negado desde* e a data), cada um com **Remover**. O campo do fim, com o botão **Negar**, acrescenta um à mão.
+
+<Note>
+A detecção lê o comando pela [shell integration](/pt-br/terminal/shell-integration); sem ela, não há aviso. E ela só reconhece `ssh` interativo escrito como `ssh`: um alias ou função do seu shell (`s prod`), um `ssh` com comando remoto, um túnel com `-N` ou uma linha encadeada com `&&` ou pipe não geram aviso.
+</Note>
 
 ## O seu ~/.ssh/config
 
@@ -104,23 +139,25 @@ Consequência prática: lá **cada conexão pode pedir autenticação de novo** 
 ## Autenticação: o que vale
 
 <Note>
-**O TYBA não implementa autenticação SSH.** Ele roda o binário `ssh` do seu sistema.
+**O TYBA não implementa autenticação SSH.** Ele roda o binário `ssh` do seu sistema, com o bloco que gerou para o host no `tyba.conf`.
 </Note>
 
-Isso é uma escolha, e ela define o resto: **vale exatamente o que o seu OpenSSH faz.**
+O campo **Autenticação** do cadastro decide o que vai nesse bloco:
 
-- **Chave** via `IdentityFile` (o campo "Chave privada") ou via agent — funciona.
-- **Senha** funciona: o prompt aparece no terminal, como sempre. Você digita ali.
-- **1Password, `ssh-agent`, YubiKey** — o que já resolve o seu `ssh` na linha de comando resolve aqui.
-
-E o que **não existe**:
-
-- **Não há campo de senha.** O TYBA não guarda, não pergunta e não repassa senha. Ela é do OpenSSH, no terminal.
-- **Não há `ForwardAgent` configurável.** Se você precisa disso, ponha no seu `~/.ssh/config` — ele é lido normalmente pelo `ssh`, e o `Include` do TYBA convive com ele.
+| Método | O que o TYBA grava | Como autentica |
+| --- | --- | --- |
+| **Automático** (padrão) | Nenhuma regra de autenticação. | O `ssh` decide sozinho, com a sua configuração (`~/.ssh/config` e agente): 1Password, `ssh-agent`, YubiKey — o que já resolve o seu `ssh` resolve aqui. |
+| **Chave do agente** | Você escolhe uma chave na lista do agente. O TYBA guarda **só a chave pública**, num `.pub` em `~/.ssh/config.d/tyba-keys/`, e usa `IdentitiesOnly yes`. | Só a chave escolhida é oferecida ao servidor. Se ela sumir do agente, o formulário avisa. |
+| **Arquivo de chave** | **Só o caminho** do arquivo (`IdentityFile`), com `IdentitiesOnly yes` e `AddKeysToAgent yes`. Nunca a chave em si. | Chave com passphrase: o `ssh` pede uma vez no terminal e ela fica no agente. |
+| **Senha** | `PubkeyAuthentication no` e `PreferredAuthentications keyboard-interactive,password`. | O `ssh` pede a senha **no terminal, a cada conexão**. Você digita ali. |
 
 <Warning>
-Host **só-senha** conecta normal num pane, mas **não serve para o [Docker remoto](/pt-br/docker/docker-remoto)** — lá a exigência de chave é técnica, não uma preferência.
+**A senha nunca é guardada pelo TYBA.** O cadastro não tem campo para ela: nada dela vai para o banco local nem para o `tyba.conf`. Quem pergunta é o OpenSSH, no terminal.
 </Warning>
+
+Como não há onde perguntar a senha numa conexão de fundo, um host de **Senha** só serve para os arquivos do servidor, o [Docker remoto](/pt-br/docker/docker-remoto) e os túneis **por cima de uma sessão SSH aberta nele** (a conexão reaproveitada do multiplexing acima). Sem sessão aberta — e sempre no Windows, que não tem `ControlMaster` — o TYBA recusa na hora: *"usa senha: abra uma sessão SSH nesse host antes"*.
+
+**Não há `ForwardAgent` configurável.** Se você precisa disso, ponha no seu `~/.ssh/config` — ele é lido normalmente pelo `ssh`, e o `Include` do TYBA convive com ele.
 
 ## Veja também
 

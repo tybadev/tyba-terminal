@@ -33,27 +33,35 @@ Lista **workspaces**, no pestañas. De arriba abajo:
 
 | | |
 | --- | --- |
-| **Búsqueda** | *Search sessions…* — filtra la lista. Solo aparece con la sidebar abierta. |
-| **System** | Un ítem: *Settings*. Es el engranaje. |
-| **Code** | *Worktrees* — desactivado, marcado **Soon**. |
-| **Tus grupos** | Cada grupo se pliega en el caret y tiene un `+` (*New session in this group*). |
-| **Ungrouped** | Workspaces sin grupo. |
-| **Pie** | *New session* y *SSH Connections*. |
+| **Búsqueda** | *Search sessions…* — filtra la lista. El embudo en el borde derecho del campo abre los filtros. Solo aparece con la sidebar abierta. |
+| **New session**, **Orbit** y **SSH Connections** | Los tres ítems fijos, justo debajo de la búsqueda. |
+| **Sessions** | Los workspaces, por grupo: *This computer*, un grupo por host SSH y después tus grupos. Cada grupo se pliega en su nombre y tiene un `+` (*New session in this group*; en el grupo de un host SSH, abre otra conexión con él). |
+| **Agents** | Una tarjeta por agente. La etiqueta *Agents* abre la cola de agentes y muestra cuántos te esperan. |
 
 <Note>
-El engranaje está **arriba**, en el grupo *System* — no en el pie.
+**Settings** no está en la sidebar: vive en el menú de la cuenta, el avatar a la derecha del encabezado.
 </Note>
 
-### Qué hace el toggle
+### Filtrar la lista
 
-`⌘B` alterna entre **abierta** y un segundo estado que eliges en **Settings → Collapse panel**:
+El **embudo** en el borde derecho de *Search sessions…* abre el menú de filtros (*Filter sessions*):
 
-| Opción | Qué hace |
+| Filtro | Valores |
 | --- | --- |
-| **Collapse fully** (por defecto) | La sidebar desaparece. |
-| **Icon rail** | Se convierte en una franja estrecha, solo con los iconos. |
+| **Agent** | Los agentes de las sesiones de la lista. El grupo solo aparece cuando hay alguno. |
+| **State** | *Needs you*, *Running*, *Ready* y *Ended* (todas las sesiones del workspace salieron). |
+| **Branch…** y **Folder…** | Abren un submenú con los valores de las sesiones de la lista. |
 
-No es un ciclo de tres — es un encender/apagar entre abierta y la opción elegida.
+Elegir un valor enciende el filtro, con ✓ en el menú; elegir el mismo otra vez lo apaga. Es un valor por filtro, y los filtros se suman entre sí y con el texto de la búsqueda — la sesión tiene que coincidir con todos.
+
+Con un filtro encendido:
+
+- El embudo se enciende, con el número de filtros activos.
+- **Solo el filtro encendido se vuelve chip** bajo la búsqueda, con el valor y una `×` que lo quita. Con el teclado, `Backspace` o `Delete` sobre el chip hace lo mismo.
+- El título *Sessions* pasa a ser el conteo (*2 of 7 sessions*). Con dos filtros o más, aparece *Clear filters* al lado.
+- Si nada coincide, la lista dice *No sessions match these filters*, con *Clear filters*.
+
+Los filtros son solo de pantalla: no se guardan.
 
 ### Preview al pasar el mouse
 
@@ -65,12 +73,12 @@ Ese preview es **de la sidebar**. Pasar el mouse por una **pestaña** no muestra
 
 ### Dos toggles que cambian la densidad
 
-En **Settings → Preferences**:
+En **Settings → General → Sidebar and terminal**:
 
 | Preferencia | Qué hace |
 | --- | --- |
 | **Session details in the sidebar** | Muestra más información en cada fila. Se puede sobrescribir por workspace en el menú contextual (*Show details* / *Hide details*). |
-| **Git status in the sidebar** | Pone una etiqueta con el número de cambios sin commitear cuando la carpeta tiene cambios. |
+| **Changed files per session** | Pone una etiqueta con el número de cambios sin commitear cuando la carpeta tiene cambios. |
 
 ## El encabezado
 

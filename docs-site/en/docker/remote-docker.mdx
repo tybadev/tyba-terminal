@@ -1,6 +1,6 @@
 ---
 title: "Remote Docker"
-description: "The panel pointed at an SSH host — inferred from the active workspace. Requires a key, and compose is left out."
+description: "The panel pointed at an SSH host — inferred from the active workspace. A password host needs an open session, and compose is left out."
 ---
 
 The containers panel has a **target selector**: **Local** or the **alias** of any registered SSH host.
@@ -36,11 +36,9 @@ That is on purpose: it **does not hijack your SSH pane**. Mixing the two would m
 ## The limitations
 
 <Warning>
-**A password-only host doesn't work. Remote Docker requires a key.**
+**A password host only works with an SSH session open on it.**
 
-Docker's helper calls `ssh` with a null stdin — there is nowhere for the password prompt to appear, and nobody to answer it. The case doesn't produce a clear error: it **hits the timeout**.
-
-Forcing `BatchMode` would give a better message, but it would break your interactive session. So: register a **Private key (path)** on the host, and the remote panel works.
+Docker's helper calls `ssh` with a null stdin — there is nowhere for the password prompt to appear. So on a host with **Password** authentication, the remote panel only connects through the reused connection of an SSH session already open on that host. Without one (and always on Windows, which has no `ControlMaster`), TYBA refuses right away with *"uses a password: open an SSH session on that host first"*. With a key (agent or file), the panel works with no open session. See [Authentication](/en/ssh/hosts-and-groups).
 </Warning>
 
 <Warning>

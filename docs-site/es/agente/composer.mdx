@@ -42,9 +42,9 @@ El clip de al lado abre el selector de archivos del sistema e inserta la ruta �
 
 Esta es la parte que confunde, así que aquí está entera.
 
-Quien manda es la preferencia **"Send with Ctrl+Enter"** (Settings → Preferences), **activada por defecto**:
+Quien manda es la opción **Send with** (Settings → Agents → Prompt box), que viene en **Ctrl Enter**:
 
-| Pulsas | Activada (por defecto) | Desactivada |
+| Pulsas | Ctrl Enter (por defecto) | Enter |
 | --- | --- | --- |
 | `↵` | Salto de línea | **Envía** |
 | `Ctrl+↵` / `⌘↵` | **Envía** | **No pasa nada** |
@@ -91,15 +91,15 @@ Editar el texto rearma el aviso. Si la comprobación falla, el prompt **se va** 
 
 ## Las preferencias
 
-Todas en **Settings → Preferences**:
+Todas en **Settings → Agents → Prompt box**:
 
 | Preferencia | Por defecto | Qué hace |
 | --- | --- | --- |
-| Send with Ctrl+Enter | **Activada** | La tabla de arriba |
-| Open by itself when the agent is idle | Desactivada | La caja aparece cuando el agente para |
+| Send with | **Ctrl Enter** | La tabla de arriba |
+| Open when the agent stops | Desactivada | La caja aparece cuando el agente para |
 | Open when an agent session starts | Desactivada | Nace ya abierta en la sesión de agente |
 | Close after sending | **Activada** | Desaparece tras el envío, el foco vuelve a la terminal |
-| Warn about sensitive prompts | **Activada** | El peaje de arriba |
+| Warn if the prompt has a key | **Activada** | El peaje de arriba |
 
 Con "Close after sending" desactivada, la caja se queda abierta y vacía — bueno para quien manda varios prompts seguidos.
 

@@ -33,27 +33,35 @@ It lists **workspaces**, not tabs. Top to bottom:
 
 | | |
 | --- | --- |
-| **Search** | *Search sessions…* — filters the list. Only shows with the sidebar open. |
-| **System** | One item: *Settings*. It's the gear. |
-| **Code** | *Worktrees* — disabled, marked **Soon**. |
-| **Your groups** | Each group folds at the caret and has a `+` (*New session in this group*). |
-| **Ungrouped** | Workspaces without a group. |
-| **Footer** | *New session* and *SSH Connections*. |
+| **Search** | *Search sessions…* — filters the list. The funnel at the right edge of the field opens the filters. Only shows with the sidebar open. |
+| **New session**, **Orbit** and **SSH Connections** | The three fixed items, right below the search. |
+| **Sessions** | The workspaces, by group: *This computer*, one group per SSH host and then your own groups. Each group folds at its name and has a `+` (*New session in this group*; in an SSH host's group, it opens another connection to it). |
+| **Agents** | One card per agent. The *Agents* label opens the agent queue and shows how many are waiting on you. |
 
 <Note>
-The gear is **at the top**, in the *System* group — not in the footer.
+**Settings** isn't in the sidebar: it lives in the account menu, the avatar at the right of the header.
 </Note>
 
-### What the toggle does
+### Filtering the list
 
-`⌘B` switches between **open** and a second state you choose in **Settings → Collapse panel**:
+The **funnel** at the right edge of *Search sessions…* opens the filter menu (*Filter sessions*):
 
-| Option | What it does |
+| Filter | Values |
 | --- | --- |
-| **Collapse fully** (default) | The sidebar disappears. |
-| **Icon rail** | It becomes a narrow strip with icons only. |
+| **Agent** | The agents of the sessions in the list. The group only shows when there is one. |
+| **State** | *Needs you*, *Running*, *Ready* and *Ended* (every session in the workspace exited). |
+| **Branch…** and **Folder…** | Open a submenu with the values from the sessions in the list. |
 
-It's not a three-way cycle — it's an on/off between open and the option you picked.
+Picking a value turns the filter on, with a ✓ in the menu; picking it again turns it off. One value per filter, and filters add up with each other and with the search text — a session has to match all of them.
+
+With a filter on:
+
+- The funnel lights up, with the number of active filters.
+- **Only the active filter becomes a chip** under the search, with its value and an `×` that removes it. From the keyboard, `Backspace` or `Delete` on the chip does the same.
+- The *Sessions* title turns into the count (*2 of 7 sessions*). With two filters or more, *Clear filters* shows next to it.
+- If nothing matches, the list says *No sessions match these filters*, with *Clear filters*.
+
+Filters live on screen only: they aren't saved.
 
 ### Hover preview
 
@@ -65,12 +73,12 @@ That preview is **the sidebar's**. Hovering a **tab** shows nothing — a tab on
 
 ### Two toggles that change the density
 
-In **Settings → Preferences**:
+In **Settings → General → Sidebar and terminal**:
 
 | Preference | What it does |
 | --- | --- |
 | **Session details in the sidebar** | Shows more information on each row. You can override it per workspace in the context menu (*Show details* / *Hide details*). |
-| **Git status in the sidebar** | Adds a badge with the number of uncommitted changes when the folder has changes. |
+| **Changed files per session** | Adds a badge with the number of uncommitted changes when the folder has changes. |
 
 ## The header
 

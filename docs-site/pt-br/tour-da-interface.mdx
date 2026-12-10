@@ -33,27 +33,35 @@ Ela lista **workspaces**, não abas. De cima para baixo:
 
 | | |
 | --- | --- |
-| **Busca** | *Buscar sessão…* — filtra a lista. Só aparece com a sidebar aberta. |
-| **Sistema** | Um item: *Configurações*. É a engrenagem. |
-| **Code** | *Worktrees* — desligado, marcado **Em breve**. |
-| **Seus grupos** | Cada grupo dobra no caret e tem um `+` (*Nova sessão neste grupo*). |
-| **Avulsos** | Workspaces sem grupo. |
-| **Rodapé** | *Nova sessão* e *Conexões SSH*. |
+| **Busca** | *Buscar sessão…* — filtra a lista. O funil no canto direito do campo abre os filtros. Só aparece com a sidebar aberta. |
+| **Nova sessão**, **Orbit** e **Conexões SSH** | Os três itens fixos, logo abaixo da busca. |
+| **Sessões** | Os workspaces, por grupo: *Este computador*, um grupo por host SSH e depois os seus grupos. Cada grupo dobra no nome e tem um `+` (*Nova sessão neste grupo*; no grupo de um host SSH, abre outra conexão com ele). |
+| **Agentes** | Um cartão por agente. O rótulo *Agentes* abre a fila de agentes e mostra quantos esperam por você. |
 
 <Note>
-A engrenagem fica **no topo**, no grupo *Sistema* — não no rodapé.
+As **Configurações** não ficam na sidebar: estão no menu da conta, o avatar no canto direito do cabeçalho.
 </Note>
 
-### O que o toggle faz
+### Filtrar a lista
 
-`⌘B` alterna entre **aberta** e um segundo estado que você escolhe em **Configurações → Recolher painel**:
+O **funil** no canto direito de *Buscar sessão…* abre o menu de filtros (*Filtrar sessões*):
 
-| Opção | O que faz |
+| Filtro | Valores |
 | --- | --- |
-| **Recolher tudo** (padrão) | A sidebar some. |
-| **Modo ícones** | Vira uma faixa estreita, só com os ícones. |
+| **Agente** | Os agentes das sessões da lista. O grupo só aparece quando há algum. |
+| **Estado** | *Precisa de você*, *Rodando*, *Pronto* e *Encerrada* (todas as sessões do workspace saíram). |
+| **Branch…** e **Pasta…** | Abrem um submenu com os valores das sessões da lista. |
 
-Não é um ciclo de três — é um liga-desliga entre aberta e a opção escolhida.
+Escolher um valor liga o filtro, com ✓ no menu; escolher o mesmo de novo desliga. É um valor por filtro, e os filtros somam entre si e com o texto da busca — a sessão precisa bater em todos.
+
+Com filtro ligado:
+
+- O funil fica aceso, com o número de filtros ativos.
+- **Só o filtro ligado vira chip** sob a busca, com o valor e um `×` que o tira. Pelo teclado, `Backspace` ou `Delete` no chip faz o mesmo.
+- O título *Sessões* vira a contagem (*2 de 7 sessões*). Com dois filtros ou mais, aparece *Limpar filtros* ao lado.
+- Se nada bate, a lista diz *Nenhuma sessão com esses filtros*, com *Limpar filtros*.
+
+Os filtros são só da tela: não ficam gravados.
 
 ### Preview ao passar o mouse
 
@@ -65,12 +73,12 @@ Esse preview é **da sidebar**. Passar o mouse numa **aba** não mostra nada —
 
 ### Dois toggles que mudam a densidade
 
-Em **Configurações → Preferências**:
+Em **Configurações → Geral → Barra lateral e terminal**:
 
 | Preferência | O que faz |
 | --- | --- |
 | **Detalhes da sessão na sidebar** | Mostra mais informação em cada linha. Dá para sobrescrever por workspace no menu de contexto (*Mostrar detalhes* / *Ocultar detalhes*). |
-| **Status do git na sidebar** | Põe um rótulo com o número de alterações não commitadas quando a pasta tem mudanças. |
+| **Arquivos mudados por sessão** | Põe um rótulo com o número de alterações não commitadas quando a pasta tem mudanças. |
 
 ## O cabeçalho
 

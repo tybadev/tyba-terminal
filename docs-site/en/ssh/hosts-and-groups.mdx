@@ -25,6 +25,15 @@ The registry lives in **SSH Connections**, in the sidebar. Everything starts the
 **There is no dedicated shortcut** for opening Connections, and **they are not in the command palette**. The paths are the three above.
 </Note>
 
+## The Connections screen
+
+At the top: the summary (*4 hosts · 1 connected*), the **Filter hosts** field, **New group** and **New connection**. Below, the hosts as cards, by group.
+
+- **Filter hosts** searches the alias, the address and the user, case-insensitive. A group with no matching host disappears while the filter has text.
+- Each card shows the alias, `user@address` and a detail line: port, **authentication type** (*key* with the file name, *agent key*, *password* or *automatic*), the ProxyJump and the number of tunnels, when there are any.
+- **A connected host** lights up and reads *Connected · 2 sessions*. The button becomes **Open**, which takes you to the session already open instead of connecting again — so do double-click and `↵`. Disconnected, the card says when it last connected and the button is **Connect**.
+- **Edit connection** and **Remove connection** live in the card's **…** menu. Removing takes a second click to confirm, with the menu still open.
+
 ## Registering a host
 
 **New connection**, on the Connections screen. Only two fields are required.
@@ -35,11 +44,13 @@ The registry lives in **SSH Connections**, in the sidebar. Everything starts the
 | **Host** | yes | The real address: IP or DNS. Becomes `HostName`. |
 | Port | no | Empty = 22. |
 | Username | no | Becomes `User`. Empty lets OpenSSH decide. |
-| **Private key (path)** | no | Becomes `IdentityFile`. It is **the path to the file** — TYBA never stores the key itself. |
+| **Authentication** | no | *Automatic* (default), *Agent key*, *Key file* or *Password*. See **Authentication**, further down. |
 | **ProxyJump** | no | The bastion the connection hops through. Becomes `ProxyJump`. |
+| Tunnels | no | Open on every connection to this host and work outside TYBA too. See [Tunnels](/en/ssh/tunnels). |
 | Group | no | Groups it on the screen and gives you **"Connect all N"**. |
 | Color | no | The host's dot — on the card, in the workspace and in the broadcast chips. |
 | Notes | no | Your text. It goes nowhere. |
+| TYBA integration | no | **On** by default. Turns on per-command blocks, the TYBA line, history and completion in the server shell; nothing stays on the server once the session is up. Off, the session opens as a plain terminal. |
 
 An alias with a space is refused on save, and so is a duplicate alias. The data lives **in TYBA's local database**, not in a file you edit.
 
@@ -50,6 +61,30 @@ A group is organization, and it is what enables [broadcast](/en/ssh/broadcast): 
 The color is not decoration: it carries to the workspace, to the broadcast chips and to the workspace of a remote container shell. On a screen with four SSH panes, it's how you know where you're typing.
 
 Connecting through a group names the workspace with the **group's name and color**. Connecting a single host uses the **host's alias and color**.
+
+## `ssh` typed in the terminal
+
+Running `ssh` by hand in a local shell works too: it's a regular terminal. Once the login on the server is confirmed, TYBA notices and puts a notice at the top of the command's block — *SSH session without integration* — offering to open it as a TYBA session, which gets blocks, cwd, Docker and the server's files.
+
+| Host | Main button | What it does |
+| --- | --- | --- |
+| **Registered** | *Open as TYBA session* | Opens the integrated session **in place of this terminal**; the `ssh` here is closed. |
+| **Not registered** | *Register and open integrated* | Registers the host with the destination `ssh` used and makes the same swap. If the direct registration doesn't go through (an alias already in use, for example), it opens the form pre-filled. |
+
+*Not now* closes the notice. *Never for this host* adds the destination to the denied list, and the notice no longer shows for it. The notice never writes anything to the running terminal: it only offers.
+
+The options live in **Settings → Integrations → SSH hosts**:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| **Detect typed ssh** | **On** | Off, TYBA doesn't look at typed `ssh`. |
+| **When detected** | *Always ask* | *Always ask* shows the notice. *Always open integrated* swaps right away when the host is registered — an unregistered one still gets the notice, because registering is your call. *Never* does nothing. |
+
+Right below come the denied hosts, one per line (`user@host:port`, with *Denied since* and the date), each with **Remove**. The field at the end, with the **Deny** button, adds one by hand.
+
+<Note>
+Detection reads the command through [shell integration](/en/terminal/shell-integration); without it, there's no notice. And it only recognizes interactive `ssh` written as `ssh`: an alias or function from your shell (`s prod`), an `ssh` with a remote command, a tunnel with `-N` or a line chained with `&&` or a pipe don't raise a notice.
+</Note>
 
 ## Your ~/.ssh/config
 
@@ -104,23 +139,25 @@ Practical consequence: there, **each connection may ask for authentication again
 ## Authentication: what applies
 
 <Note>
-**TYBA does not implement SSH authentication.** It runs your system's `ssh` binary.
+**TYBA doesn't implement SSH authentication.** It runs your system's `ssh` binary, with the block it generated for the host in `tyba.conf`.
 </Note>
 
-That is a choice, and it defines the rest: **exactly what your OpenSSH does is what applies.**
+The **Authentication** field of the form decides what goes into that block:
 
-- **Key** via `IdentityFile` (the "Private key" field) or via agent — works.
-- **Password** works: the prompt shows up in the terminal, as always. You type it there.
-- **1Password, `ssh-agent`, YubiKey** — whatever already handles your `ssh` on the command line handles it here.
-
-And what **does not exist**:
-
-- **There is no password field.** TYBA does not store, does not ask and does not relay a password. It belongs to OpenSSH, in the terminal.
-- **There is no configurable `ForwardAgent`.** If you need it, put it in your `~/.ssh/config` — it is read normally by `ssh`, and TYBA's `Include` coexists with it.
+| Method | What TYBA writes | How it authenticates |
+| --- | --- | --- |
+| **Automatic** (default) | No authentication rule. | `ssh` decides on its own, with your configuration (`~/.ssh/config` and agent): 1Password, `ssh-agent`, YubiKey — whatever already works for your `ssh` works here. |
+| **Agent key** | You pick a key from the agent's list. TYBA stores **only the public key**, in a `.pub` under `~/.ssh/config.d/tyba-keys/`, and uses `IdentitiesOnly yes`. | Only the chosen key is offered to the server. If it disappears from the agent, the form warns you. |
+| **Key file** | **Only the path** to the file (`IdentityFile`), with `IdentitiesOnly yes` and `AddKeysToAgent yes`. Never the key itself. | Key with a passphrase: `ssh` asks for it once in the terminal and it stays in the agent. |
+| **Password** | `PubkeyAuthentication no` and `PreferredAuthentications keyboard-interactive,password`. | `ssh` asks for the password **in the terminal, on every connection**. You type it there. |
 
 <Warning>
-A **password-only** host connects fine in a pane, but **is no good for [remote Docker](/en/docker/remote-docker)** — there the key requirement is technical, not a preference.
+**TYBA never stores the password.** The form has no field for it: none of it goes to the local database or to `tyba.conf`. OpenSSH is the one asking, in the terminal.
 </Warning>
+
+Since a background connection has nowhere to ask for a password, a **Password** host only works for the server's files, [remote Docker](/en/docker/remote-docker) and tunnels **on top of an SSH session open on it** (the reused connection from the multiplexing above). With no open session — and always on Windows, which has no `ControlMaster` — TYBA refuses right away: *"uses a password: open an SSH session on that host first"*.
+
+**There's no configurable `ForwardAgent`.** If you need it, put it in your `~/.ssh/config` — `ssh` reads it as usual, and TYBA's `Include` lives alongside it.
 
 ## See also
 
