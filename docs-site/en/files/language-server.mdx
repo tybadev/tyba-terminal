@@ -36,7 +36,7 @@ The download is **pinned**: the version and checksum are tied to each TYBA relea
 
 A language server isn't passive: it executes code from the project it indexes. `rust-analyzer` runs `build.rs` and proc macros; `tsserver` loads plugins declared in `package.json`. In an agent worktree, that "project code" is code the agent wrote — possibly under prompt injection.
 
-So the server boots **inside the same jail** the rest of TYBA uses for agents: no network, no writing outside the workspace. You notice this in two things — it asked for consent to download for safety (the download happens in the core, not in the jailed server), and it's why the server can't reach the internet. No editor on the market jails the language server it runs; here it runs contained.
+So the server boots **inside a system jail**: no network, no writing outside the workspace. You notice this in two things — it asked for consent to download for safety (the download happens in the core, not in the jailed server), and it's why the server can't reach the internet. No editor on the market jails the language server it runs; here it runs contained.
 
 <Note>
 **On Windows, the LSP doesn't boot in this version.** The rest of the panel — tree, viewer, editing, git, fuzzy finder — works normally; only the language intelligence is left out on Windows for now. On macOS and Linux it works.

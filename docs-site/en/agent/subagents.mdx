@@ -42,7 +42,7 @@ When the subagent finishes, what it did shows up highlighted right in the transc
 Closing the split — or closing the Agents panel — disarms that automatic behavior **for that session**: TYBA won't reopen anything on its own after that. Getting back is the same path as always: the **Agents** button in the toolbar, then a click on a subagent in the list.
 
 <Note>
-**Firing off a subagent doesn't ask for approval.** What it does afterward is what counts: every command the subagent runs goes through the same approvals inbox as the session, with the same [risk classification](/en/security/risk-classification) — green passes on its own, yellow and red wait for you.
+**The subagent follows the session's rules.** Claude Code itself asks for permission for what it runs, in the session's prompt, and the [guardrail](/en/security/risk-classification) applies to it too.
 </Note>
 
 <Note>
@@ -55,7 +55,7 @@ Closing the split — or closing the Agents panel — disarms that automatic beh
   <Card title="Claude Code and Codex" icon="robot" href="/en/agent/claude-code-and-codex">
     Where an agent session is born.
   </Card>
-  <Card title="Risk classification" icon="shield" href="/en/security/risk-classification">
-    What lands in each inbox color.
+  <Card title="The guardrail" icon="shield" href="/en/security/risk-classification">
+    What is refused without asking.
   </Card>
 </CardGroup>

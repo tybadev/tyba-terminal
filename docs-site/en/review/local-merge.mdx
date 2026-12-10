@@ -79,7 +79,7 @@ With the merge locked by a conflict, the dialog offers **Resolve with agent**. I
 ```mermaid
 flowchart LR
     A["<b>base</b><br/>main"] -->|"git merge --no-edit"| B["<b>session worktree</b><br/>stops at the conflict"]
-    B --> C["<b>agent resolves</b><br/>in its own jail"]
+    B --> C["<b>agent resolves</b><br/>in the session's worktree"]
     C --> D["<b>local merge</b><br/>now clean"]
 ```
 

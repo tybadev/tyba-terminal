@@ -53,7 +53,7 @@ The button on the right of the banner hands the problem to the agent.
 It builds a prompt with the operation, both sides, the list of files with their codes, and an explicit instruction to preserve the intent of both sides and remove the markers. Then:
 
 - **A live agent session in the folder?** The prompt goes to its composer.
-- **No?** TYBA starts an agent session **in that folder** — with the sandbox and with the approval gate — and the prompt goes to its composer.
+- **No?** TYBA opens an agent session **in that folder** and the prompt goes to its composer. The agent runs free, like the others: it asks for permission in its own prompt.
 
 <Note>
 **The prompt is typed, not sent.** It stops in the composer, written, waiting for your `↵`. That is on purpose, and the prompt is a single line for the same reason: a multiline paste becomes a `[Pasted text]` chip in the composer, and you wouldn't be able to read what you're about to send before sending it.
@@ -65,7 +65,7 @@ The end of the prompt changes with the operation:
 - **Rebase / cherry-pick** — the agent resolves and runs `--continue` until the operation is over, without creating commits beyond the ones the operation itself replays.
 
 <Warning>
-An agent session open in the conflicted folder sees that folder. If the conflict is in **your main repository** and not in a worktree, it is your working copy the agent is editing — with approval in the inbox, but inside it. The worktree exists precisely so that this doesn't happen without you choosing it.
+An agent session open in the conflicted folder sees that folder. If the conflict is in **your main repository** and not in a worktree, it is your working copy the agent is editing. The worktree exists precisely so that this doesn't happen without you choosing it.
 </Warning>
 
 ## The last step is yours
@@ -92,7 +92,7 @@ When the operation finishes, the marker disappears from the git-dir and the bann
   <Card title="Branches" icon="git-branch" href="/en/git/branches">
     Switching branches, fetch, and what the picker refuses.
   </Card>
-  <Card title="Risk classification" icon="shield" href="/en/security/risk-classification">
-    What the agent does on its own while resolving.
+  <Card title="The guardrail" icon="shield" href="/en/security/risk-classification">
+    What the agent doesn't do, not even resolving a conflict.
   </Card>
 </CardGroup>

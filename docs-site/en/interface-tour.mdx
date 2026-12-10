@@ -85,25 +85,19 @@ A thin strip at the top. Left to right:
 | **Containers** | Only with Docker. Green dot = a container is running; red = the daemon is down. |
 | **View changes** | Opens the diff. Turns amber when there's uncommitted work. |
 | **Open project folder** | `⌘O` / `Ctrl+Shift+O`. |
-| **Notifications** | The inbox. |
+| **Notifications** | The list of notices. |
 | **Account** | Menu with *Settings* and *About Tyba*. |
 
-## The inbox
+## Notifications
 
-The tray icon in the header, with a violet counter when something is pending. It's where **agent approvals** go through.
+The tray icon in the header, with a counter when something needs you. At the top, what **Needs you** (an agent asking for permission, with a question or stopped waiting); below, finished turns, failures, usage limit warnings and the request history.
 
-Each item shows the risk, the command, the session and the folder — and clicking the session row takes you there. The buttons are the same as on the toast and in the agents queue: *Approve*, *Always allow* when the risk permits it, *Deny*, and *No, and tell it what to do*, which opens a field for telling the agent what to do instead. The decision is the same wherever you make it.
+**Go** takes you to the session. You always answer in the agent's prompt: [nothing is approved from a notice](/en/agent/notifications).
 
-While the inbox is open, the toasts for the approvals it shows leave the screen: each request sits **in one place** for you to act on.
-
-<Warning>
-**A red action takes two clicks.** Approving a high-risk command turns the button into *Confirm* — only the second click resolves it. And red [never has "Always"](/en/security/risk-classification#what-always-really-means).
-</Warning>
-
-When empty, it says: *All caught up. Agent session notifications arrive here.* When the last approval is gone, it closes by itself.
+Empty, it says: *All caught up. Agent session notifications arrive here.*
 
 <Note>
-**The inbox has no shortcut.** Only clicking the icon opens it.
+**Notifications have no shortcut.** Only clicking the icon opens them. To jump straight to the last notice's session: `⌘⇧O` / `Ctrl+Alt+Shift+O`.
 </Note>
 
 ## The chip bar

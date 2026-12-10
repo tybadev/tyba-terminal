@@ -1,10 +1,10 @@
 ---
 title: "Claude Code and Codex"
 sidebarTitle: "Claude Code and Codex"
-description: "The two agents TYBA starts, why they don't come in the box, and what the session shows while they work."
+description: "The agents TYBA follows, why they don't ship in the box, and what the session shows while they work."
 ---
 
-TYBA starts **two** agents:
+TYBA follows **two** agents closely:
 
 | Agent | Binary |
 | --- | --- |
@@ -12,123 +12,87 @@ TYBA starts **two** agents:
 | Codex | `codex` |
 
 <Warning>
-**Neither one is bundled.** TYBA does not embed, download or install an agent. It looks for the binary on your `PATH` and uses whatever it finds.
+**Neither ships with it.** TYBA doesn't bundle, download or install an agent. It looks for the binary on your `PATH` and uses what it finds.
 </Warning>
 
-Installing and paying for each of them is on you. Without either, TYBA is still a full terminal — what you can't do is **create an agent session**.
+Installing each one and keeping its subscription is up to you. Without either, TYBA is still a whole terminal.
 
 <Note>
-The `PATH` it consults is your **login shell's**, not the process's. TYBA runs `$SHELL -lic` once to find out where things are, and caches the result.
-
-That is why an agent installed through `nvm`, `asdf` or Homebrew is found even when the app is opened from a GUI launcher (the Dock, on macOS), which inherits a minimal `PATH`.
+The `PATH` it checks is your **login shell's**, not the process's. TYBA runs `$SHELL -lic` once to find out where things are, and caches the result. That's why an agent installed through `nvm`, `asdf` or Homebrew is found even when the app opens from the Dock, which inherits a minimal `PATH`.
 </Note>
 
-## Creating an agent session
+## Two ways to run, the same agent
+
+- **Type** `claude` or `codex` in a pane, like in any terminal. See [Agent started in a shell](/en/agent/agent-in-a-shell).
+- **Ask TYBA**: the **Start a session** card (Shell, Claude or Codex), a launch config (**Settings → Agents → Launch shortcuts**), the review agent, resuming a conversation.
+
+Either way the agent runs **free**: with your env (the pane shell's, or your login shell's full env when TYBA opens it), with its own configuration, and **the agent itself asks for permission**, in its own prompt. TYBA observes and keeps the [guardrail](/en/security/risk-classification).
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
 | New session | `⌘N` | `Ctrl+Shift+N` |
-| New worktree session | `⌘⇧T` | `Ctrl+Alt+Shift+T` |
+| New session in a worktree | `⌘⇧T` | `Ctrl+Alt+Shift+T` |
 
-Both open the same dialog. It asks **where** the session works first: default folder, last folder, choose a folder, your home, or an SSH host.
-
-The agent choice comes after — and it **only appears when the session is isolated in a worktree**. That is where the two shortcuts differ:
-
-- `⌘⇧T` starts with **"Isolate in a git worktree"** already on.
-- `⌘N` respects the **"Isolate new sessions by default"** preference (Settings → Preferences, **off** by default).
-
-With the preference on, both shortcuts do the same thing.
-
-<Note>
-**An agent session is always a worktree session.** This is not accidental coupling: worktree, jail, env by allowlist and inbox are born together, in the same step. The whole path is in [First session](/en/first-session).
-
-Typing `claude` into a shell is a different thing: no worktree is created, and the agent runs in whatever folder the shell is in. On Linux, in bash or zsh, TYBA still starts that `claude` with a gate — and with a jail, if the folder is inside a git repository in your home. In the other cases the agent starts with no gate, and TYBA notices and offers to reopen it managed — see [Agent started in a shell](/en/agent/agent-in-a-shell).
-</Note>
-
-The **"Default folder for new sessions"** preference (Settings → General) puts a folder as the **first option** in the list, marked with the `default folder` label. Empty = no default.
-
-### When the binary isn't there
-
-<Warning>
-**Only Codex is checked up front.** The dialog tests whether `codex` exists and, if it doesn't, disables its button with the reason: *"`codex` binary not found in PATH — install the Codex CLI"*.
-
-The **Claude Code button is never disabled.** Without `claude` installed, you pick it, submit, and only then get the error from the core: `` `claude` binary not found in PATH ``. It shows up in the dialog itself — the session doesn't start, nothing breaks, but you find out late.
-</Warning>
+A worktree is **optional**: the session runs in the folder you chose, like a regular terminal, unless you turn on **Isolate in a git worktree**. See [Worktrees](/en/git/worktrees).
 
 ### The repository's default agent
 
-A repository can pre-select the agent with `agent.default` in `.tyba/config.toml` — and that **only applies after you approve that file**. The rules (and why consent is per hash) are in [Repository configuration](/en/reference/repo-config).
+A repository can preselect the agent with `agent.default` in `.tyba/config.toml`, and that **only applies after you approve that file**. See [Repo config](/en/reference/repo-config).
 
 ## What the session reports
 
-| Status | Shows as | What it is |
-| --- | --- | --- |
-| `Running` | **in progress** (blue) | working |
-| `AwaitingInput` · approval | **blocked** (amber) | stopped at a gate — [the inbox](/en/security/risk-classification) |
-| `AwaitingInput` · answer | **awaiting** (amber) | wants an answer from you |
-| `Idle` | **finished** (green) | the turn is over |
-| `Failed` | **failed** (red) | the session broke |
-| `Exited` | — | it's done |
-
-Two things worth knowing:
+| Shows as | What it means |
+| --- | --- |
+| **in progress** (blue) | working |
+| **waiting** (amber) | stopped at a permission request or a question: it needs you |
+| **done** (green) | finished its turn |
+| **failed** (red) | the session broke |
 
 <Note>
-**`Exited` draws nothing.** A session that ended normally gets no dot and no label — silence is the correct state for something that is over.
-
-**`Idle` only shows when it wants attention.** Once you've seen the result, the green disappears.
+**A session that ended draws nothing.** Silence is the right state for something that finished. And the green of **done** goes away once you've seen the result.
 </Note>
 
-The status shows on the **sidebar entry** and on the **hover card** — not on the tab. When a workspace has several sessions, the sidebar shows the most urgent one: failed > blocked/awaiting > finished > in progress.
+The status shows on the **sidebar entry** and in the **hover card**, not on the tab. When a workspace has several sessions, the sidebar shows the most urgent: failed > waiting > done > in progress.
+
+What decides that a process is an agent is the **Agent commands** list, in **Settings → Agents → Recognizing the agent**: when one of them runs, TYBA starts watching the session.
 
 ## Resuming the conversation on reopen
 
-When the app reopens, it restores workspaces, tabs, panes, folder and layout. A pane that was an agent session used to come back as a bare shell, and the conversation was lost — even with Claude Code or Codex still holding its history on disk.
-
-On macOS and Linux, an agent that stayed alive while the app was closed comes back in the same pane, still running — there's nothing to resume ([Sessions that keep running](/en/terminal/sessions-keep-running)). When the agent died (machine restarted, Windows, terminals' process down), the pane comes back as a shell and **offers to resume**.
+On macOS and Linux, an agent that stayed alive with the app closed comes back in the same pane, still running: there's nothing to resume ([Sessions that keep running](/en/terminal/sessions-keep-running)). When the agent died (a rebooted machine, Windows), the pane comes back as a shell and **offers to resume**: *"This agent's conversation is still on disk. Resuming starts claude with its history."*, with **Resume conversation** and **Not now**.
 
 <Note>
-**Never automatic.** Resuming starts a process with history and context that can act again. Agent action does not begin without your intent — not even at boot.
+**Never automatic.** Resuming starts a process that may act again. Agent action doesn't start without your intent, not even at boot.
 </Note>
 
-If the conversation is no longer on disk, or resuming would fail, **there is no offer**. An offer that leads to an error is worse than no offer at all.
-
-The conversation id is read from the agent's own transcript, not guessed from the file name.
+If the conversation no longer exists on disk, **there's no offer**.
 
 ## The review agent
 
-In **Settings → Code**, the **"Review agent"** field decides who receives the comments you write on a diff **when there is no live session in that worktree**. If there is a session, the prompt goes to it.
-
-With no session, TYBA opens one, starts the chosen agent and pastes the prompt.
+In **Settings → Agents → Diff review**, **Who gets your comments** decides who receives the comments you write on a diff **when there's no open session in that worktree**. With a session, the prompt goes to it. Without one, TYBA opens one with the chosen agent and pastes the prompt.
 
 | Option | What it does |
 | --- | --- |
 | Claude Code | default |
 | Codex | requires `codex` on the `PATH` |
-| Custom command… | opens the **"Agent command"** field |
+| Other | opens the **Agent command** field |
 
 <Warning>
-**"Custom command" does not run a command.** The field accepts a line (`claude --model opus`), but TYBA reads **only the binary name** and throws the arguments away: `codex` starts Codex, **anything else starts Claude Code**.
-
-So `claude --model opus` starts a plain Claude Code, without `--model opus`. And `aider` also starts Claude Code, silently.
-
-The field's placeholder suggests otherwise — it is wrong, and the behavior above is the real one.
+**"Other" doesn't run the whole line.** TYBA reads **only the binary name**: `codex` starts Codex, **anything else starts Claude Code**, without the arguments. `claude --model opus` starts a plain Claude Code.
 </Warning>
-
-The limitation is deliberate. An agent session has to go through the core's runner: it is what loads the hooks, the jail and the environment allowlist. An arbitrary command line would start a process **with no approval gate** — exactly what TYBA exists to prevent.
 
 ## See also
 
 <CardGroup cols={2}>
+  <Card title="Agent started in a shell" icon="terminal" href="/en/agent/agent-in-a-shell">
+    The typed `claude` and `codex`.
+  </Card>
   <Card title="How TYBA talks to the agent" icon="plug" href="/en/agent/hooks">
-    Where the approval gate comes from.
+    Where the status comes from.
   </Card>
-  <Card title="The composer" icon="keyboard" href="/en/agent/composer">
-    The long-prompt box.
+  <Card title="The guardrail" icon="shield" href="/en/security/risk-classification">
+    What is refused without asking.
   </Card>
-  <Card title="Repository configuration" icon="file-code" href="/en/reference/repo-config">
-    `agent.default` and the environment allowlist.
-  </Card>
-  <Card title="Agent over SSH" icon="triangle-alert" href="/en/ssh/agent-over-ssh">
-    What you lose on the other side of the pipe.
+  <Card title="Agent on the server" icon="server" href="/en/ssh/agent-over-ssh">
+    The agent on the other side of SSH.
   </Card>
 </CardGroup>
