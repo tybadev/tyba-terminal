@@ -369,6 +369,9 @@ sleep 30
                 tool_name: None,
                 subagent: false,
                 summary: Some("pronto".into()),
+                has_background_tasks: false,
+                has_session_crons: false,
+                stop_hook_active: false,
             },
             false
         )]

@@ -76,6 +76,17 @@ pub struct AgentEvent {
     pub subagent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Só no `Stop`: ficou Bash em background (`background_tasks` não
+    /// vazio). Sim/não; nunca a lista. Ausente (daemon ou hook anteriores)
+    /// é `false`, o comportamento de antes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_background_tasks: bool,
+    /// Só no `Stop`: há cron/wakeup agendado (`session_crons` não vazio).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_session_crons: bool,
+    /// Só no `Stop`: é a continuação forçada por um hook (`stop_hook_active`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_hook_active: bool,
 }
 
 impl AgentEvent {
