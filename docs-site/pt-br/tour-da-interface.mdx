@@ -33,7 +33,7 @@ Ela lista **workspaces**, não abas. De cima para baixo:
 
 | | |
 | --- | --- |
-| **Busca** | *Buscar sessão…* — filtra a lista. Só aparece com a sidebar aberta. |
+| **Busca** | *Buscar sessão…* — filtra a lista. O funil no canto direito do campo abre os filtros. Só aparece com a sidebar aberta. |
 | **Sistema** | Um item: *Configurações*. É a engrenagem. |
 | **Code** | *Worktrees* — desligado, marcado **Em breve**. |
 | **Seus grupos** | Cada grupo dobra no caret e tem um `+` (*Nova sessão neste grupo*). |
@@ -43,6 +43,27 @@ Ela lista **workspaces**, não abas. De cima para baixo:
 <Note>
 A engrenagem fica **no topo**, no grupo *Sistema* — não no rodapé.
 </Note>
+
+### Filtrar a lista
+
+O **funil** no canto direito de *Buscar sessão…* abre o menu de filtros (*Filtrar sessões*):
+
+| Filtro | Valores |
+| --- | --- |
+| **Agente** | Os agentes das sessões da lista. O grupo só aparece quando há algum. |
+| **Estado** | *Precisa de você*, *Rodando*, *Pronto* e *Encerrada* (todas as sessões do workspace saíram). |
+| **Branch…** e **Pasta…** | Abrem um submenu com os valores das sessões da lista. |
+
+Escolher um valor liga o filtro, com ✓ no menu; escolher o mesmo de novo desliga. É um valor por filtro, e os filtros somam entre si e com o texto da busca — a sessão precisa bater em todos.
+
+Com filtro ligado:
+
+- O funil fica aceso, com o número de filtros ativos.
+- **Só o filtro ligado vira chip** sob a busca, com o valor e um `×` que o tira. Pelo teclado, `Backspace` ou `Delete` no chip faz o mesmo.
+- O título *Sessões* vira a contagem (*2 de 7 sessões*). Com dois filtros ou mais, aparece *Limpar filtros* ao lado.
+- Se nada bate, a lista diz *Nenhuma sessão com esses filtros*, com *Limpar filtros*.
+
+Os filtros são só da tela: não ficam gravados.
 
 ### O que o toggle faz
 

@@ -33,7 +33,7 @@ Lista **workspaces**, no pestañas. De arriba abajo:
 
 | | |
 | --- | --- |
-| **Búsqueda** | *Search sessions…* — filtra la lista. Solo aparece con la sidebar abierta. |
+| **Búsqueda** | *Search sessions…* — filtra la lista. El embudo en el borde derecho del campo abre los filtros. Solo aparece con la sidebar abierta. |
 | **System** | Un ítem: *Settings*. Es el engranaje. |
 | **Code** | *Worktrees* — desactivado, marcado **Soon**. |
 | **Tus grupos** | Cada grupo se pliega en el caret y tiene un `+` (*New session in this group*). |
@@ -43,6 +43,27 @@ Lista **workspaces**, no pestañas. De arriba abajo:
 <Note>
 El engranaje está **arriba**, en el grupo *System* — no en el pie.
 </Note>
+
+### Filtrar la lista
+
+El **embudo** en el borde derecho de *Search sessions…* abre el menú de filtros (*Filter sessions*):
+
+| Filtro | Valores |
+| --- | --- |
+| **Agent** | Los agentes de las sesiones de la lista. El grupo solo aparece cuando hay alguno. |
+| **State** | *Needs you*, *Running*, *Ready* y *Ended* (todas las sesiones del workspace salieron). |
+| **Branch…** y **Folder…** | Abren un submenú con los valores de las sesiones de la lista. |
+
+Elegir un valor enciende el filtro, con ✓ en el menú; elegir el mismo otra vez lo apaga. Es un valor por filtro, y los filtros se suman entre sí y con el texto de la búsqueda — la sesión tiene que coincidir con todos.
+
+Con un filtro encendido:
+
+- El embudo se enciende, con el número de filtros activos.
+- **Solo el filtro encendido se vuelve chip** bajo la búsqueda, con el valor y una `×` que lo quita. Con el teclado, `Backspace` o `Delete` sobre el chip hace lo mismo.
+- El título *Sessions* pasa a ser el conteo (*2 of 7 sessions*). Con dos filtros o más, aparece *Clear filters* al lado.
+- Si nada coincide, la lista dice *No sessions match these filters*, con *Clear filters*.
+
+Los filtros son solo de pantalla: no se guardan.
 
 ### Qué hace el toggle
 

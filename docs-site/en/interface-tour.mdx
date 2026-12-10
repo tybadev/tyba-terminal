@@ -33,7 +33,7 @@ It lists **workspaces**, not tabs. Top to bottom:
 
 | | |
 | --- | --- |
-| **Search** | *Search sessions…* — filters the list. Only shows with the sidebar open. |
+| **Search** | *Search sessions…* — filters the list. The funnel at the right edge of the field opens the filters. Only shows with the sidebar open. |
 | **System** | One item: *Settings*. It's the gear. |
 | **Code** | *Worktrees* — disabled, marked **Soon**. |
 | **Your groups** | Each group folds at the caret and has a `+` (*New session in this group*). |
@@ -43,6 +43,27 @@ It lists **workspaces**, not tabs. Top to bottom:
 <Note>
 The gear is **at the top**, in the *System* group — not in the footer.
 </Note>
+
+### Filtering the list
+
+The **funnel** at the right edge of *Search sessions…* opens the filter menu (*Filter sessions*):
+
+| Filter | Values |
+| --- | --- |
+| **Agent** | The agents of the sessions in the list. The group only shows when there is one. |
+| **State** | *Needs you*, *Running*, *Ready* and *Ended* (every session in the workspace exited). |
+| **Branch…** and **Folder…** | Open a submenu with the values from the sessions in the list. |
+
+Picking a value turns the filter on, with a ✓ in the menu; picking it again turns it off. One value per filter, and filters add up with each other and with the search text — a session has to match all of them.
+
+With a filter on:
+
+- The funnel lights up, with the number of active filters.
+- **Only the active filter becomes a chip** under the search, with its value and an `×` that removes it. From the keyboard, `Backspace` or `Delete` on the chip does the same.
+- The *Sessions* title turns into the count (*2 of 7 sessions*). With two filters or more, *Clear filters* shows next to it.
+- If nothing matches, the list says *No sessions match these filters*, with *Clear filters*.
+
+Filters live on screen only: they aren't saved.
 
 ### What the toggle does
 
