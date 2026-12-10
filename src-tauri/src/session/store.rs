@@ -3017,11 +3017,17 @@ impl Store {
         let lines = serde_json::to_string(&block.lines)?;
         let bytes = lines.len() as i64;
         let conn = self.conn.lock();
+        // O bloco emitido à tela já tem id (o contador vivo), e a linha é
+        // gravada COM ele: a recarga do histórico junta por id, e um rowid
+        // diferente do id da tela desenhava o mesmo `ls` duas vezes (print 12).
+        // Id 0 (o checkpoint drenado, que nunca foi à tela) fica com o rowid
+        // automático — e o contador vivo pula para cima dele, senão o próximo
+        // bloco nasceria com um id que já está no disco.
         conn.execute(
             "INSERT INTO block
-                 (session_id, version, command, exit_code, started_at_ms,
+                 (id, session_id, version, command, exit_code, started_at_ms,
                   finished_at_ms, truncated, bytes, lines, alt_screen, cwd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES (NULLIF(?12, 0), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 block.session_id,
                 BLOCK_VERSION,
@@ -3034,8 +3040,12 @@ impl Store {
                 lines,
                 block.alt_screen,
                 block.cwd,
+                block.id as i64,
             ],
         )?;
+        if block.id == 0 {
+            crate::blocks::seed_ids(conn.last_insert_rowid().max(0) as u64);
+        }
 
         // Poda por contagem E por tamanho: um `cat` de log enorme estoura o
         // segundo teto muito antes do primeiro. Roda fora do caminho do que o

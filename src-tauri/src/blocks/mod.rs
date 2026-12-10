@@ -1592,6 +1592,50 @@ mod tests {
         assert!(next_id() > second);
     }
 
+    /// O id que a tela recebe no evento é o id que a recarga do histórico lê
+    /// de volta. Se divergem, `mergeBlockHistory` (junção por id) não
+    /// reconhece a cópia do disco e o mesmo `ls` aparece duas vezes (print 12).
+    ///
+    /// Duas coisas desalinhavam contador vivo e rowid depois do boot: o bloco
+    /// da sessão efêmera (`Work::Show`) gasta id sem gravar linha, e o dreno de
+    /// checkpoint no replay grava linha sem gastar id.
+    #[test]
+    fn the_id_on_screen_is_the_id_read_back_from_disk() {
+        let store = crate::session::store::Store::open_in_memory().unwrap();
+        seed_ids(store.max_block_id().unwrap());
+
+        // Bloco de nó Terminal do Orbit: vai à tela, nunca ao disco.
+        let _ephemeral = build(finished(b"efemero\r\n"));
+        // Checkpoint drenado: linha no disco, sem id vivo.
+        let mut drained = build(finished(b"drenado\r\n"));
+        drained.id = 0;
+        store.insert_block(&drained).unwrap();
+
+        let shown = build(finished(b"ls\r\n"));
+        store.insert_block(&shown).unwrap();
+        // De novo dreno e depois bloco: o dreno não pode tomar o próximo id vivo.
+        store.insert_block(&drained).unwrap();
+        let next = build(finished(b"docker ps\r\n"));
+        store.insert_block(&next).unwrap();
+
+        let back: Vec<(u64, String)> = store
+            .list_blocks("s1", 200)
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.id, b.lines[0].text.clone()))
+            .collect();
+        assert!(
+            back.contains(&(shown.id, "ls".into())),
+            "{} fora de {back:?}",
+            shown.id
+        );
+        assert!(
+            back.contains(&(next.id, "docker ps".into())),
+            "{} fora de {back:?}",
+            next.id
+        );
+    }
+
     #[test]
     fn capture_drops_the_beginning_instead_of_eating_the_machine() {
         let mut capture = Capture::default();
