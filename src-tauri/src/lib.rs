@@ -12424,7 +12424,7 @@ async fn orbit_compose_send(
         compose_send_node(app, &state, &graph, &node, &draft)?;
         drafts.wrote(&graph_id, &node_id);
         let left = drafts.clear(&graph_id, &node_id);
-        design.sweep(&drafts.clip_ids());
+        design.sweep(|| drafts.clip_ids());
         Ok(left)
     })
     .await?
@@ -12799,7 +12799,7 @@ async fn orbit_compose_send_group(
         if !sent.sent.is_empty() {
             drafts.wrote(&graph_id, &group_id);
         }
-        design.sweep(&drafts.clip_ids());
+        design.sweep(|| drafts.clip_ids());
         Ok(sent)
     })
     .await?
