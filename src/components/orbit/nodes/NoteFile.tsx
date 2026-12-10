@@ -167,6 +167,7 @@ export function NoteFileNotice({
           }
         >
           <b>{t("orbitNoteSensitive")}</b>
+          {view.copied && <> {t("orbitNoteSensitiveCopied")}</>}
         </Notice>
       );
     case "error":
