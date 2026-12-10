@@ -118,6 +118,7 @@
             "pages": [
               "pt-br/ssh/hosts-e-grupos",
               "pt-br/ssh/persistencia",
+              "pt-br/ssh/daemon-no-host",
               "pt-br/ssh/broadcast",
               "pt-br/ssh/tuneis",
               "pt-br/ssh/agente-via-ssh"
