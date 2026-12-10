@@ -80,6 +80,15 @@ pub fn plugin_json() -> Value {
 }
 
 pub fn hooks_json() -> Value {
+    hooks_json_for(false)
+}
+
+/// Como [`hooks_json`]; `legacy`: o claude instalado é anterior ao 2.1.78 e
+/// descartaria o `hooks.json` inteiro (guarda-corpo junto) por um evento que
+/// não conhece — vão só os que ele aceita. Ver [`tyba_ptyd::hook_events`].
+/// Vale o claude da hora da instalação: atualizar o claude depois deixa o
+/// plugin com o conjunto antigo (só menos sinal de monitor) até reinstalar.
+pub fn hooks_json_for(legacy: bool) -> Value {
     let command = "\"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"";
     let mut hooks = serde_json::Map::new();
     for event in OBSERVED_EVENTS.iter().chain(&["PreToolUse"]) {
@@ -92,7 +101,11 @@ pub fn hooks_json() -> Value {
         }
         hooks.insert((*event).to_string(), json!([entry]));
     }
-    json!({ "description": "TYBA: observa o claude num pane e recusa merge e aprovação de PR", "hooks": hooks })
+    let mut v = json!({ "description": "TYBA: observa o claude num pane e recusa merge e aprovação de PR", "hooks": hooks });
+    if legacy {
+        tyba_ptyd::hook_events::keep_legacy_events(&mut v);
+    }
+    v
 }
 
 pub fn hook_script() -> &'static str {
@@ -101,7 +114,7 @@ pub fn hook_script() -> &'static str {
 
 /// Escreve o marketplace local em `dir`: `.claude-plugin/marketplace.json` e
 /// o plugin em `plugin/`. Reescreve sempre — o conteúdo é do binário atual.
-pub fn write_marketplace(dir: &Path) -> std::io::Result<()> {
+pub fn write_marketplace(dir: &Path, legacy: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let plugin = dir.join("plugin");
@@ -118,7 +131,10 @@ pub fn write_marketplace(dir: &Path) -> std::io::Result<()> {
         plugin.join(".claude-plugin/plugin.json"),
         pretty(plugin_json()),
     )?;
-    std::fs::write(plugin.join("hooks/hooks.json"), pretty(hooks_json()))?;
+    std::fs::write(
+        plugin.join("hooks/hooks.json"),
+        pretty(hooks_json_for(legacy)),
+    )?;
     let script = plugin.join("scripts/hook.sh");
     std::fs::write(&script, HOOK_SCRIPT)?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
@@ -294,7 +310,15 @@ pub fn run_commands(commands: &[Vec<OsString>], config_dir: Option<&str>) -> Res
 pub fn install(marketplace_dir: &Path, config_dir: Option<&str>) -> Result<(), String> {
     let claude = crate::agent::resolved_binary(&crate::session::AgentRunnerKind::ClaudeCode)
         .ok_or("claude não encontrado no PATH")?;
-    write_marketplace(marketplace_dir).map_err(|e| format!("arquivos do plugin: {e}"))?;
+    let legacy = std::process::Command::new(&claude)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| {
+            tyba_ptyd::hook_events::needs_legacy_events(&String::from_utf8_lossy(&out.stdout))
+        });
+    write_marketplace(marketplace_dir, legacy).map_err(|e| format!("arquivos do plugin: {e}"))?;
     run_commands(&install_commands(&claude, marketplace_dir), config_dir)
 }
 
@@ -519,6 +543,18 @@ pub fn token_eq(a: &str, b: &str) -> bool {
 mod tests {
     use super::*;
     use crate::session::SessionId;
+
+    #[test]
+    fn an_old_claude_gets_a_plugin_that_keeps_the_guard() {
+        let v = hooks_json_for(true);
+        let hooks = v["hooks"].as_object().unwrap();
+        assert!(hooks.contains_key("PreToolUse"), "guarda-corpo fica");
+        assert!(hooks
+            .keys()
+            .all(|e| tyba_ptyd::hook_events::LEGACY_HOOK_EVENTS.contains(&e.as_str())));
+        assert!(!hooks.contains_key("PermissionRequest"));
+        assert_eq!(hooks_json_for(false), hooks_json());
+    }
 
     #[test]
     fn hooks_json_never_blocks_on_failure_and_covers_the_events() {
@@ -846,7 +882,7 @@ mod tests {
     fn write_marketplace_lays_out_the_documented_structure() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        write_marketplace(dir.path()).unwrap();
+        write_marketplace(dir.path(), false).unwrap();
         let mkt = read_json(&dir.path().join(".claude-plugin/marketplace.json")).unwrap();
         assert_eq!(mkt["plugins"][0]["source"], "./plugin");
         assert!(dir

@@ -3017,11 +3017,14 @@ impl Store {
         let lines = serde_json::to_string(&block.lines)?;
         let bytes = lines.len() as i64;
         let conn = self.conn.lock();
+        // O bloco emitido à tela já tem id (o contador vivo), e a linha é
+        // gravada COM ele: a recarga do histórico junta por id, e um rowid
+        // diferente do id da tela desenhava o mesmo `ls` duas vezes (print 12).
         conn.execute(
             "INSERT INTO block
-                 (session_id, version, command, exit_code, started_at_ms,
+                 (id, session_id, version, command, exit_code, started_at_ms,
                   finished_at_ms, truncated, bytes, lines, alt_screen, cwd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES (NULLIF(?12, 0), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 block.session_id,
                 BLOCK_VERSION,
@@ -3034,6 +3037,7 @@ impl Store {
                 lines,
                 block.alt_screen,
                 block.cwd,
+                block.id as i64,
             ],
         )?;
 
@@ -3239,6 +3243,10 @@ impl Store {
         };
         let rows: Vec<_> = rows.into_iter().filter(|row| take(&row.0)).collect();
         let count = rows.len();
+        // No boot o dreno roda antes do `blocks::install` semear o contador.
+        if count > 0 {
+            crate::blocks::seed_ids(self.max_block_id()?);
+        }
         for (session_id, command, started_at_ms, cols, rows_n, bytes) in rows {
             let (lines, truncated) = match serde_json::from_slice::<CheckpointBody>(&bytes) {
                 Ok(body) => (body.lines, body.truncated),
@@ -3249,8 +3257,10 @@ impl Store {
             // fora dele. As linhas novas já chegam redigidas; as do formato
             // antigo, não.
             let lines = crate::blocks::redact_lines(lines);
+            // Id do mesmo contador dos blocos vivos: rowid automático podia
+            // tomar o id de um bloco vivo ainda na fila de gravação.
             let block = crate::blocks::Block {
-                id: 0,
+                id: crate::blocks::next_id(),
                 session_id: session_id.clone(),
                 command: redact(&command).into_owned(),
                 exit_code: None,

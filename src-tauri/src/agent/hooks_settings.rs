@@ -172,19 +172,39 @@ pub fn block_pre_tool_use_on_failure(mut settings: Value) -> Value {
 /// `claude` instalado entende a chave. A versão é perguntada uma vez por
 /// processo (`claude --version`).
 pub fn claude_session_settings(hook_cmd: &str, status_line: Value) -> Value {
-    static BLOCKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let blocks = *BLOCKS.get_or_init(|| {
-        crate::agent::resolved_binary(&crate::session::AgentRunnerKind::ClaudeCode)
-            .and_then(|bin| {
-                std::process::Command::new(bin)
-                    .arg("--version")
-                    .output()
-                    .ok()
-            })
-            .filter(|out| out.status.success())
-            .is_some_and(|out| supports_on_failure_block(&String::from_utf8_lossy(&out.stdout)))
-    });
-    compose_session_settings(hook_cmd, blocks, status_line)
+    let version = installed_claude_version();
+    let blocks = version.is_some_and(supports_on_failure_block);
+    let mut settings = compose_session_settings(hook_cmd, blocks, status_line);
+    keep_legacy_events_for(version, &mut settings);
+    settings
+}
+
+/// A saída de `claude --version` do claude instalado, perguntada uma vez por
+/// processo. `None` quando não deu para saber.
+fn installed_claude_version() -> Option<&'static str> {
+    static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            crate::agent::resolved_binary(&crate::session::AgentRunnerKind::ClaudeCode)
+                .and_then(|bin| {
+                    std::process::Command::new(bin)
+                        .arg("--version")
+                        .output()
+                        .ok()
+                })
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        })
+        .as_deref()
+}
+
+/// Claude anterior ao 2.1.78 descarta o `--settings` inteiro (guarda-corpo
+/// junto) se vê um evento que não conhece: leva só os que ele aceita. Ver
+/// [`tyba_ptyd::hook_events`].
+fn keep_legacy_events_for(version: Option<&str>, settings: &mut Value) {
+    if version.is_some_and(tyba_ptyd::hook_events::needs_legacy_events) {
+        tyba_ptyd::hook_events::keep_legacy_events(settings);
+    }
 }
 
 /// Teto de todo hook do claude digitado (agente livre): o hook só aplica o
@@ -221,6 +241,7 @@ pub fn observer_session_settings(hook_cmd: &str, status_line: Value) -> Value {
         }
     }
     settings["statusLine"] = status_line;
+    keep_legacy_events_for(installed_claude_version(), &mut settings);
     settings
 }
 
@@ -267,6 +288,24 @@ pub fn compose_session_settings(hook_cmd: &str, blocks: bool, status_line: Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_claude_keeps_the_guard_and_loses_only_the_new_events() {
+        let mut v = compose_session_settings("x _hook", false, Value::Null);
+        keep_legacy_events_for(Some("2.1.77 (Claude Code)"), &mut v);
+        let hooks = v["hooks"].as_object().unwrap();
+        assert!(hooks.contains_key("PreToolUse"));
+        assert!(!hooks.contains_key("StopFailure"));
+        assert!(hooks
+            .keys()
+            .all(|e| tyba_ptyd::hook_events::LEGACY_HOOK_EVENTS.contains(&e.as_str())));
+
+        let mut v = compose_session_settings("x _hook", false, Value::Null);
+        let all = v["hooks"].as_object().unwrap().len();
+        keep_legacy_events_for(Some("2.1.78 (Claude Code)"), &mut v);
+        keep_legacy_events_for(None, &mut v);
+        assert_eq!(v["hooks"].as_object().unwrap().len(), all);
+    }
 
     #[test]
     fn on_failure_block_only_from_2_1_295() {

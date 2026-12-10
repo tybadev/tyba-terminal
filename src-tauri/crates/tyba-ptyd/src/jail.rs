@@ -141,6 +141,14 @@ pub enum JailPlan {
 /// `_jail` subiu. `bin`: o `tyba-ptyd` dos hooks; `None` (não deu para
 /// saber) sobe o claude cru com aviso, nunca trava.
 pub fn plan(args: &[OsString], bin: Option<&Path>, nested: bool) -> JailPlan {
+    plan_for(args, bin, nested, false)
+}
+
+/// Como [`plan`]; `legacy`: o claude do servidor é anterior a
+/// [`crate::hook_events::ALL_HOOK_EVENTS_SINCE`] e as settings da sessão
+/// levam só os eventos que ele aceita (senão ele descarta todas, guarda-corpo
+/// junto).
+pub fn plan_for(args: &[OsString], bin: Option<&Path>, nested: bool, legacy: bool) -> JailPlan {
     let words: Vec<String> = args
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -177,7 +185,13 @@ pub fn plan(args: &[OsString], bin: Option<&Path>, nested: bool) -> JailPlan {
         )),
         ClaudeRoute::Host => match bin {
             Some(bin) => JailPlan::Exec {
-                args: with(observer_settings(bin)),
+                args: with({
+                    let mut settings = observer_settings(bin);
+                    if legacy {
+                        crate::hook_events::keep_legacy_events(&mut settings);
+                    }
+                    settings
+                }),
                 hosted: true,
                 warn: None,
             },
@@ -232,12 +246,38 @@ fn exec_real(name: &str, mode: &str, args: &[OsString], hosted: bool) -> i32 {
     126
 }
 
+/// Pergunta `--version` ao claude de verdade do `PATH`. Qualquer falha é
+/// `false`: fica o conjunto inteiro de eventos, como antes.
+#[cfg(unix)]
+fn real_claude_needs_legacy() -> bool {
+    find_real(
+        "claude",
+        std::env::var_os("PATH").as_deref(),
+        is_executable_file,
+    )
+    .and_then(|real| {
+        std::process::Command::new(real)
+            .arg("--version")
+            .output()
+            .ok()
+    })
+    .filter(|out| out.status.success())
+    .is_some_and(|out| {
+        crate::hook_events::needs_legacy_events(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
 /// `tyba-ptyd _jail -- <args>`.
 #[cfg(unix)]
 pub fn run_jail(args: &[OsString]) -> i32 {
     let nested = std::env::var_os(HOSTED_ENV).is_some_and(|v| v == "1");
     let bin = std::env::current_exe().ok();
-    match plan(user_args(args), bin.as_deref(), nested) {
+    match plan_for(
+        user_args(args),
+        bin.as_deref(),
+        nested,
+        real_claude_needs_legacy(),
+    ) {
         JailPlan::Refuse(reason) => {
             eprintln!("tyba: {reason}. Dentro do TYBA o claude roda sempre com os hooks do TYBA.");
             2
@@ -350,6 +390,22 @@ mod tests {
             String::from_utf8(out.stdout).unwrap(),
             bin.to_str().unwrap()
         );
+    }
+
+    #[test]
+    fn an_old_claude_gets_only_the_events_it_accepts_with_the_guard_kept() {
+        let JailPlan::Exec { args: out, .. } =
+            plan_for(&os(&["-p", "x"]), Some(Path::new(BIN)), false, true)
+        else {
+            panic!("sessão sobe");
+        };
+        let settings: Value = serde_json::from_str(out[1].to_str().unwrap()).unwrap();
+        let hooks = settings["hooks"].as_object().unwrap();
+        assert!(hooks.contains_key("PreToolUse"), "guarda-corpo fica");
+        assert!(hooks
+            .keys()
+            .all(|e| crate::hook_events::LEGACY_HOOK_EVENTS.contains(&e.as_str())));
+        assert!(!hooks.contains_key("StopFailure"));
     }
 
     #[test]

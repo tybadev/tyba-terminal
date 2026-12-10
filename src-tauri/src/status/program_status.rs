@@ -499,6 +499,34 @@ mod tests {
         );
     }
 
+    /// O que o Claude Code 2.1.341 emite de fato num turno curto, nesta ordem
+    /// (sequência de protocolo capturada com o terminal respondendo à sondagem
+    /// `OSC 7501 ; ?`; sem texto do usuário). Fixa que o leitor aceita o
+    /// vocabulário real: `app=claude-code`, `done` no fim do turno e `clear`.
+    #[test]
+    fn reads_the_turn_claude_code_actually_emits() {
+        let mut s = Osc7501Scanner::new();
+        let claude = |state| ProgramStatus {
+            app: Some("claude-code".into()),
+            ..status(state)
+        };
+        let events = s.feed(
+            b"\x1b]7501;state=idle:app=claude-code\x1b\\\
+              \x1b]7501;state=working:app=claude-code\x07\
+              \x1b]7501;state=done:app=claude-code\x1b\\\
+              \x1b]7501;state=clear\x07",
+        );
+        assert_eq!(
+            events,
+            vec![
+                root(claude(ProgramState::Idle)),
+                root(claude(ProgramState::Working)),
+                root(claude(ProgramState::Done)),
+                ProgramEvent::Report(Report::Clear { id: None }),
+            ]
+        );
+    }
+
     #[test]
     fn bel_terminates_too() {
         let mut s = Osc7501Scanner::new();
