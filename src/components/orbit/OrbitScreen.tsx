@@ -171,9 +171,11 @@ import {
   cutClip,
   designPass,
   designTarget,
+  followClip,
   guardDesignExit,
   ORBIT_DESIGN_EVENT,
   setDesignGuard,
+  type ClipTo,
 } from "@/lib/orbitDesign";
 import { DesignContext, type DesignCtx } from "./nodes/DesignMode";
 import type { IncomingClip } from "./OrbitComposer";
@@ -1613,7 +1615,7 @@ function OrbitInner({
   const designingRef = useRef<string | null>(null);
   designingRef.current = designing;
   const [incomingClip, setIncomingClip] = useState<IncomingClip | null>(null);
-  const [clipTo, setClipTo] = useState<ReadonlyMap<string, string>>(new Map());
+  const [clipTo, setClipTo] = useState<ClipTo>(new Map());
   // O destino padrão que o core recusou: a mensagem dele no rodapé do navegador.
   const [designFailed, setDesignFailed] = useState<ReadonlyMap<string, string>>(new Map());
   const [designKeys, setDesignKeys] = useState(() => ({
@@ -1714,7 +1716,7 @@ function OrbitInner({
       combo: designKeys.combo,
       pass: designKeys.pass,
       sentTo: (nodeId) => {
-        const to = clipTo.get(nodeId);
+        const to = clipTo.get(nodeId)?.node;
         if (!to || !drafts.has(to)) return null;
         return (
           graph.nodes.find((n) => n.id === to)?.title ??
@@ -2401,12 +2403,13 @@ function OrbitInner({
                   setSelectedGroups(new Set([groupId]));
                 }}
                 incomingClip={incomingClip}
+                onClipMoved={(clip, to) => setClipTo((m) => followClip(m, clip, to))}
                 onIncomingDone={(done, nodeId) => {
                   // Só o recorte que acabou sai da espera (um recorte velho
                   // descartado não leva o novo junto).
                   setIncomingClip((c) => (c?.clip === done.clip ? null : c));
                   if (!nodeId) return;
-                  setClipTo((m) => new Map(m).set(done.browser, nodeId));
+                  setClipTo((m) => new Map(m).set(done.browser, { node: nodeId, clip: done.clip }));
                   // Chegou a um destino: a recusa de antes sai do rodapé (R3).
                   setDesignFailed((m) => {
                     if (!m.has(done.browser)) return m;

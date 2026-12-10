@@ -13,6 +13,7 @@ import {
   dragRect,
   elementTag,
   exitStep,
+  followClip,
   markWhat,
   MAX_MARKS,
   MAX_NOTE_CHARS,
@@ -302,5 +303,19 @@ describe("saída com marcas (D2)", () => {
     (held as unknown as () => void)();
     expect(left).toBe(true);
     setDesignGuard(null);
+  });
+});
+
+describe("followClip", () => {
+  test("o rodapé do navegador segue o recorte que o Para levou", () => {
+    const m = new Map([
+      ["web", { node: "a", clip: "c1" }],
+      ["web2", { node: "a", clip: "c2" }],
+    ]);
+    const next = followClip(m, "c1", "b");
+    expect(next.get("web")).toEqual({ node: "b", clip: "c1" });
+    expect(next.get("web2")).toEqual({ node: "a", clip: "c2" });
+    expect(followClip(next, "c1", "b")).toBe(next);
+    expect(followClip(m, "outro", "b")).toBe(m);
   });
 });

@@ -197,6 +197,8 @@ interface Props {
   incomingClip: IncomingClip | null;
   /** O recorte `clip` entrou no rascunho de `nodeId` (`null`: saiu sem destino). */
   onIncomingDone: (clip: IncomingClip, nodeId: string | null) => void;
+  /** O Para levou o recorte `clip` para o rascunho de `to` (D1). */
+  onClipMoved?: (clip: string, to: string) => void;
 }
 
 export interface IncomingClip {
@@ -225,6 +227,7 @@ export function OrbitComposer({
   onSelectGroup,
   incomingClip,
   onIncomingDone,
+  onClipMoved,
 }: Props) {
   const { t } = useTranslation();
   const { run: openRun, live, restartNode, approvals, setFocusNode } = useOrbit();
@@ -318,6 +321,8 @@ export function OrbitComposer({
   pendingRef.current = pending;
   const onIncomingDoneRef = useRef(onIncomingDone);
   onIncomingDoneRef.current = onIncomingDone;
+  const onClipMovedRef = useRef(onClipMoved);
+  onClipMovedRef.current = onClipMoved;
   const [pref, setPref] = useState<RichInputPref>(DEFAULT_RICH_INPUT);
   // O atalho do Rich Input (⌘⇧G), que no Orbit abre o compositor.
   const [combo, setCombo] = useState(DEFAULT_BINDINGS.richInput);
@@ -400,6 +405,7 @@ export function OrbitComposer({
       if (!moved) return select();
       await setDraft(graphId, x, moved.from);
       onDrafts(await setDraft(graphId, to, moved.to));
+      onClipMovedRef.current?.(now.clip, to);
       // A caixa fica com X como ficou: o `flush` da troca não tem o que gravar.
       setText(moved.from.text);
       setCaret(moved.from.caret);

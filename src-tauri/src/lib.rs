@@ -12208,10 +12208,7 @@ fn orbit_draft_set(
     node_id: String,
     draft: orbit::compose::Draft,
 ) -> Result<Vec<String>, String> {
-    let clip = draft.clip.clone();
-    design.attach(&graph_id, clip.as_deref(), || {
-        drafts.set(&graph_id, &node_id, draft)
-    })
+    design.set_draft(&drafts, &graph_id, &node_id, draft)
 }
 
 /// O recorte que o rascunho anexa (B7), conferido: existe em memória e é
