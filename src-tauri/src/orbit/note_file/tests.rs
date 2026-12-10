@@ -1461,3 +1461,22 @@ fn a_rename_failing_in_phase_two_keeps_the_done_one_linked() {
     assert_eq!(f.saved().nodes[1].title, "Beta Nova", "o grafo salvou");
     assert!(temps(&f).is_empty());
 }
+
+/// O `.md` que some e volta igual avisa a tela (changed), que sai do "sem
+/// arquivo" sem esperar reler.
+#[test]
+fn a_file_that_comes_back_unchanged_emits_changed() {
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "igual")]), &[]);
+    std::fs::remove_file(f.notes().join("plano.md")).unwrap();
+    f.rescan();
+    assert!(matches!(&f.take_events()[..], [NoteEvent::Missing { .. }]));
+    f.write("plano.md", "igual");
+    f.rescan();
+    assert!(
+        matches!(&f.take_events()[..], [NoteEvent::Changed { node_id, markdown, .. }] if node_id == "n" && markdown == "igual")
+    );
+    assert!(!f.files.is_missing("g", "n"));
+    f.rescan();
+    assert!(f.take_events().is_empty(), "um aviso só");
+}

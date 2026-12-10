@@ -1061,8 +1061,24 @@ impl NoteFiles {
                         (self.emit)(ev.clone());
                     }
                 }
-            } else {
-                inner.missing.remove(&key);
+            } else if inner.missing.remove(&key) {
+                // O `.md` voltou: sem outro evento (voltou igual), a tela
+                // sairia do "sem arquivo" só ao reler; o changed a tira já.
+                let told = plan.events.iter().any(|e| match e {
+                    NoteEvent::Changed { node_id, .. } | NoteEvent::Conflict { node_id, .. } => {
+                        *node_id == key.1
+                    }
+                    _ => false,
+                });
+                let file = plan
+                    .links
+                    .iter()
+                    .find(|l| l.node_id == key.1)
+                    .or_else(|| links.get(&key.1))
+                    .map(|l| l.file.clone());
+                if let (false, Some(dir), Some(file)) = (told, watch_dir.as_ref(), file) {
+                    (self.emit)(self.changed_event(graph, &key.1, dir, &file));
+                }
             }
         }
         for (key, e) in errors {
