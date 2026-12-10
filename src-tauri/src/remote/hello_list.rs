@@ -925,6 +925,27 @@ while True:
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    /// Grava um script executável sem abrir o arquivo para escrita NESTE
+    /// processo: quem escreve é um `sh` filho. Com `std::fs::write`, um
+    /// fork de outro teste em paralelo herdava o fd de escrita até o exec
+    /// dele, e o exec do script falhava com `ETXTBSY` ("Text file busy").
+    pub(in crate::remote) fn write_script(path: &Path, body: impl AsRef<str>) {
+        use std::io::Write;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_ref().as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success(), "script {}", path.display());
+    }
+
     /// Pasta privada curta: o `sun_path` não cabe no `TMPDIR` do macOS.
     pub(in crate::remote) fn short_dir(prefix: &str) -> tempfile::TempDir {
         let dir = tempfile::Builder::new()
@@ -1035,7 +1056,7 @@ while True:
             std::fs::write(s.join("relay.py"), RELAY).unwrap();
             std::fs::write(s.join("mode"), mode).unwrap();
             let ssh = s.join("fake-ssh");
-            std::fs::write(
+            write_script(
                 &ssh,
                 format!(
                     "#!/bin/sh\n\
@@ -1058,9 +1079,7 @@ while True:
                     s = s.display(),
                     home = home.path().display()
                 ),
-            )
-            .unwrap();
-            chmod(&ssh, 0o755);
+            );
 
             let install = home.path().join(locate::REMOTE_INSTALL_DIR);
             std::fs::create_dir_all(&install).unwrap();

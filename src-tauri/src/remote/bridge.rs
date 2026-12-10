@@ -207,19 +207,15 @@ mod tests {
     /// obrigatório; os outros entram se existirem.
     #[test]
     fn linha_da_ponte_chega_igual_em_cada_shell_de_login() {
-        use std::os::unix::fs::PermissionsExt;
-
         let home = tempfile::tempdir().unwrap();
         let out = home.path().join("argv");
         let rel = ".tyba/remote-server/tyba-ptyd-9.9.9";
         let bin = home.path().join(rel);
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        std::fs::write(
+        crate::remote::hello_list::tests::write_script(
             &bin,
             format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", out.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let socket = "/tmp/tyba-channel-1000/daemon-v6-2.0.0.sock";
         let line = bridge_command(rel, socket);
 

@@ -603,16 +603,14 @@ pub(super) mod tests {
             let script = bin.path().join("fake-ssh");
             let count = bin.path().join("count");
             let path = path.map(|p| format!("PATH='{p}' ")).unwrap_or_default();
-            std::fs::write(
+            crate::remote::hello_list::tests::write_script(
                 &script,
                 format!(
                     "#!/bin/sh\necho x >> '{}'\nfor a; do last=$a; done\nHOME='{}' {path}exec /bin/sh -c \"$last\"\n",
                     count.display(),
                     home.path().display()
                 ),
-            )
-            .unwrap();
-            chmod(&script, 0o755);
+            );
             let local = bin.path().join("tyba-ptyd-local");
             std::fs::write(&local, BODY).unwrap();
             Self {
@@ -977,15 +975,13 @@ pub(super) mod tests {
         let home = root.path().join("a\\0102c");
         std::fs::create_dir(&home).unwrap();
         let script = root.path().join("fake-ssh");
-        std::fs::write(
+        crate::remote::hello_list::tests::write_script(
             &script,
             format!(
                 "#!/bin/sh\nfor a; do last=$a; done\nHOME='{}' exec /bin/sh -c \"$last\"\n",
                 home.display()
             ),
-        )
-        .unwrap();
-        chmod(&script, 0o755);
+        );
         let raw = run_in(
             &move || Command::new(&script),
             "h",
