@@ -1,3 +1,4 @@
+pub mod accept_loop;
 pub mod agent;
 pub mod app_icon;
 pub mod approvals;

@@ -94,15 +94,9 @@ impl ControlServer {
         let accept_shutdown = shutdown.clone();
         let inflight = Arc::new(AtomicUsize::new(0));
         let accept_handle = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if accept_shutdown.load(Ordering::SeqCst) {
-                    break;
-                }
-                match stream {
-                    Ok(stream) => dispatch(stream, &handler, &events, &inflight, &accept_shutdown),
-                    Err(_) => break,
-                }
-            }
+            crate::accept_loop::serve(listener.incoming(), &accept_shutdown, |stream| {
+                dispatch(stream, &handler, &events, &inflight, &accept_shutdown)
+            });
         });
         Ok(ControlServer {
             socket_path: socket_path.to_path_buf(),
