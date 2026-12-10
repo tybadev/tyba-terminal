@@ -34,6 +34,7 @@ light = "…"            # theme id for light mode
 ui = "grotesk"         # mono or grotesk
 terminal = "jetbrains" # jetbrains (bundled) or system
 terminal_size = 13     # 10 to 20
+terminal_line_height = 100  # 100 to 160
 
 [appearance]
 app_icon = "blackout"
@@ -53,6 +54,7 @@ notes_dir = ".tyba/notas"
 | `font.ui` | The interface font. |
 | `font.terminal` | The font for the terminal and blocks: the JetBrains Mono bundled with the app, or the system mono. |
 | `font.terminal_size` | The terminal font size. |
+| `font.terminal_line_height` | Line height of the terminal and blocks, as a % of the font size (100 to 160). Default 100. Also in Settings → Appearance → Line height. |
 | `appearance.app_icon` | The app icon: `blackout`, `aurora`, `filamento`, `assinatura`, `fosforo`, `violeta`, `grafite` or `papel`. |
 | `appearance.ui_scale` | The interface scale, in %. |
 | `keybindings.<action>` | One shortcut per action, like `meta+shift+m` or `ctrl+alt+m`. The same thing [Settings → Shortcuts](/en/interface/shortcuts) writes. |

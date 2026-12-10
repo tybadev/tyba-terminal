@@ -132,7 +132,13 @@ import {
 } from "../lib/keys";
 import { Shortcut } from "@/components/ui/kbd";
 import { toastError } from "../lib/toast";
-import { FONT_SIZE_EVENT, getDefaultFontSize, setDefaultFontSize } from "./TerminalView";
+import {
+  FONT_SIZE_EVENT,
+  getDefaultFontSize,
+  getDefaultLineHeight,
+  setDefaultFontSize,
+  setDefaultLineHeight,
+} from "./TerminalView";
 import { ShellSettings } from "./ShellSettings";
 import { ToolbarChipsEditor } from "./ToolbarChipsEditor";
 import {
@@ -279,6 +285,7 @@ const searchKeys = (): Record<Section, string[]> => ({
     "cfgFont",
     "cfgUiFont",
     "cfgSize",
+    "cfgLineHeight",
     "cfgUiScale",
     "cfgCollapse",
     "cfgGitStatus",
@@ -488,6 +495,9 @@ const SOUND_WHEN: { value: SoundWhen; label: string }[] = [
 ];
 
 /** Os três tamanhos do quadro; outro valor (do config.toml) aparece como px. */
+/** Entrelinha do terminal em % da fonte; o config aceita de 100 a 160. */
+const LINE_HEIGHTS = [100, 110, 120, 130, 140];
+
 const TEXT_SIZES = [
   { value: 12, label: "cfgSizeSmall" },
   { value: 13, label: "cfgSizeMedium" },
@@ -973,6 +983,7 @@ export function SettingsView({
   const [themeState, setThemeState] = useState<ThemeState | null>(null);
   const [defaultDir, setDefaultDir] = useState("");
   const [fontSize, setFontSize] = useState(13);
+  const [lineHeight, setLineHeight] = useState(getDefaultLineHeight);
   const [uiFont, setUiFontState] = useState<UiFont>(getUiFont);
   const [terminalFont, setTerminalFontState] = useState<TerminalFont>(getTerminalFont);
   const [uiScale, setUiScaleState] = useState<UiScale>(getUiScale);
@@ -1025,6 +1036,12 @@ export function SettingsView({
     if (typeof dir === "string") commitDefaultDir(dir);
   };
 
+  const changeLineHeight = (percent: number) => {
+    setLineHeight(percent / 100);
+    setDefaultLineHeight(percent / 100);
+    void setPref("pref.code.line_height", String(percent)).catch(() => {});
+  };
+
   const changeFontSize = (size: number) => {
     setFontSize(size);
     // O anúncio vem de dentro do `setDefaultFontSize` — ele é a fonte única.
@@ -1049,6 +1066,14 @@ export function SettingsView({
 
   const current = SECTIONS.find((item) => item.id === section) ?? SECTIONS[0];
   const searching = query.trim().length > 0;
+  const lineHeightPercent = Math.round(lineHeight * 100);
+  const lineHeightOptions = [
+    ...LINE_HEIGHTS,
+    ...(LINE_HEIGHTS.includes(lineHeightPercent) ? [] : [lineHeightPercent]),
+  ].map((p) => ({
+    value: String(p),
+    label: (p / 100).toLocaleString(i18n.language, { minimumFractionDigits: 1 }),
+  }));
   const sizeOptions = [
     ...TEXT_SIZES.map((s) => ({ value: String(s.value), label: t(s.label) })),
     ...(TEXT_SIZES.some((s) => s.value === fontSize) ? [] : [{ value: String(fontSize), label: `${fontSize}px` }]),
@@ -1222,6 +1247,14 @@ export function SettingsView({
                     options={sizeOptions}
                     value={String(fontSize)}
                     onChange={(v) => changeFontSize(Number(v))}
+                  />
+                </SettingLine>
+                <SettingLine label={t("cfgLineHeight")} hint={t("cfgLineHeightHint")}>
+                  <SettingSegment
+                    label={t("cfgLineHeight")}
+                    options={lineHeightOptions}
+                    value={String(lineHeightPercent)}
+                    onChange={(v) => changeLineHeight(Number(v))}
                   />
                 </SettingLine>
                 <SettingLine label={t("cfgUiFont")} hint={t("cfgFontHint")}>

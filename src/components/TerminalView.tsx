@@ -160,7 +160,26 @@ let defaultFontSize = 13;
  * Métrica diferente faz o texto mudar de tamanho ao virar cartão, que é a
  * emenda voltando por outro caminho.
  */
-export const TERMINAL_LINE_HEIGHT = 1;
+let defaultLineHeight = 1;
+
+/** A entrelinha mudou nas Configurações (Aparência › Entrelinha). */
+export const LINE_HEIGHT_EVENT = "tyba:line-height";
+
+/**
+ * Muda a entrelinha do terminal (`1` a `1.6`) e ANUNCIA, como a fonte. Os
+ * blocos não leem daqui: usam a altura de linha que o terminal MEDE, então
+ * seguem a troca sozinhos e a emenda não volta.
+ */
+export function setDefaultLineHeight(value: number) {
+  if (!(value >= 1 && value <= 1.6) || value === defaultLineHeight) return;
+  defaultLineHeight = value;
+  window.dispatchEvent(new CustomEvent(LINE_HEIGHT_EVENT, { detail: value }));
+}
+
+export function getDefaultLineHeight(): number {
+  return defaultLineHeight;
+}
+
 
 /**
  * Largura de uma célula em fração do tamanho da fonte, só como ponto de partida.
@@ -753,7 +772,7 @@ export function TerminalView({
       // A escolha das Configurações (Fonte do terminal), a mesma dos blocos.
       fontFamily: terminalFontFamily(getTerminalFont()),
       fontSize: defaultFontSize,
-      lineHeight: TERMINAL_LINE_HEIGHT,
+      lineHeight: defaultLineHeight,
       cursorBlink: true,
       allowProposedApi: true,
       scrollback: 10_000,
@@ -1259,6 +1278,12 @@ export function TerminalView({
         schedule();
       }
     };
+    const onLineHeight = (e: Event) => {
+      const value = (e as CustomEvent<number>).detail;
+      if (typeof value !== "number" || value === term.options.lineHeight) return;
+      term.options.lineHeight = value;
+      schedule();
+    };
     const onTerminalFont = (e: Event) => {
       const family = (e as CustomEvent<string>).detail;
       if (typeof family !== "string" || family === term.options.fontFamily) return;
@@ -1351,6 +1376,7 @@ export function TerminalView({
     };
     window.addEventListener(RELAYOUT_EVENT, onRelayout);
     window.addEventListener(FONT_SIZE_EVENT, onFontSize);
+    window.addEventListener(LINE_HEIGHT_EVENT, onLineHeight);
     window.addEventListener(TERMINAL_FONT_EVENT, onTerminalFont);
     el.addEventListener("mousedown", onMouseDown);
     el.addEventListener("mouseup", onMouseUp);
@@ -1370,6 +1396,7 @@ export function TerminalView({
       ro.disconnect();
       window.removeEventListener(RELAYOUT_EVENT, onRelayout);
       window.removeEventListener(FONT_SIZE_EVENT, onFontSize);
+      window.removeEventListener(LINE_HEIGHT_EVENT, onLineHeight);
       window.removeEventListener(TERMINAL_FONT_EVENT, onTerminalFont);
       el.removeEventListener("mousedown", onMouseDown);
     el.removeEventListener("mouseup", onMouseUp);

@@ -228,27 +228,13 @@ export function StatsView() {
                   label={t("statsRequested")}
                   value={formatCount(totals.requested, locale)}
                 />
-                <StatCard
-                  label={t("statsAuto")}
-                  value={formatCount(totals.auto_approved, locale)}
-                  detail={formatPercent(totals.auto_approved_pct, locale)}
-                  hint={t("statsAutoHint")}
-                />
-                <StatCard
-                  label={t("statsHuman")}
-                  value={formatCount(totals.human_decided, locale)}
-                  detail={formatPercent(totals.human_decided_pct, locale)}
-                  hint={t("statsHumanHint")}
-                />
+                {/* Auto-aprovadas, decididas por humano e a mediana humana saíram
+                    com o gate do TYBA: no agente livre quem pergunta é o CLI, e
+                    essas contas ficavam sempre em zero. */}
                 <StatCard
                   label={t("statsDenied")}
                   value={formatCount(totals.denied, locale)}
                   detail={formatPercent(totals.denied_pct, locale)}
-                />
-                <StatCard
-                  label={t("statsMedian")}
-                  value={formatDuration(totals.median_human_ms, locale)}
-                  hint={t("statsMedianHint")}
                 />
               </div>
 

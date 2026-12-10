@@ -63,6 +63,8 @@ light = "tyba-light"
 ui = "mono"
 # Tamanho da fonte do terminal, de 10 a 20
 terminal_size = 13
+# Entrelinha do terminal e dos blocos, em % da fonte: de 100 a 160
+# terminal_line_height = 100
 # Fonte do terminal e dos blocos: "jetbrains" (JetBrains Mono, embarcada) ou
 # "system" (a mono do sistema: SF Mono no macOS)
 # terminal = "jetbrains"
