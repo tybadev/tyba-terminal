@@ -258,6 +258,9 @@ pub struct NoteFiles {
     inner: Mutex<Inner>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     watched: Mutex<HashSet<PathBuf>>,
+    /// Teste: roda entre a fase 1 e a fase 2 do [`Self::sync`].
+    #[cfg(test)]
+    pub(crate) before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub type SharedNoteFiles = Arc<NoteFiles>;
@@ -557,15 +560,45 @@ fn prepare_note(
 
 /// O que o [`NoteFiles::sync`] faz no disco na fase 2, depois que todas as
 /// notas decidiram sem falha: gravações preparadas (a temp já existe) e
-/// renomeações de nó. Largar sem fazer apaga só as temps.
+/// renomeações de nó, de uma nota (`node`). Largar sem fazer apaga só as
+/// temps.
 enum DiskOp {
-    /// A temp e a pasta do grafo (o erro sai com o caminho relativo).
-    Write(fsguard::Prepared, PathBuf),
+    Write {
+        node: String,
+        prepared: fsguard::Prepared,
+        /// A pasta do grafo (o erro sai com o caminho relativo).
+        base: PathBuf,
+        /// O texto que a nota fica no banco se a troca falhar: o do dono
+        /// (vira conflito quando o arquivo voltar), ou o do banco na escrita
+        /// do core (o arquivo não mudou).
+        keep: String,
+    },
     Rename {
+        node: String,
         dir: PathBuf,
         from: String,
         to: String,
     },
+}
+
+impl DiskOp {
+    fn node(&self) -> &str {
+        match self {
+            DiskOp::Write { node, .. } | DiskOp::Rename { node, .. } => node,
+        }
+    }
+}
+
+/// Uma nota cuja fase 2 falhou ([`commit_disk`]).
+struct DiskFail {
+    node: String,
+    error: String,
+    /// A gravação falhou: o disco dela ficou como estava, e o texto do banco
+    /// passa a `keep`. `None`: gravou (ou não tinha o que gravar) e só o
+    /// `mv` falhou: o arquivo segue no nome antigo.
+    keep: Option<String>,
+    /// O nome antigo, quando o `mv` falhou.
+    from: Option<String>,
 }
 
 /// Renomeia sem sobrescrever: link duro + apagar o velho; sem link duro no
@@ -583,20 +616,52 @@ fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// A fase 2 do [`NoteFiles::sync`]: as gravações, depois as renomeações
-/// (a gravação de uma nota renomeada vai ao nome antigo).
-fn commit_disk(ops: Vec<DiskOp>) -> Result<(), String> {
-    let (writes, renames): (Vec<_>, Vec<_>) = ops
-        .into_iter()
-        .partition(|op| matches!(op, DiskOp::Write(..)));
-    for op in writes.into_iter().chain(renames) {
-        match op {
-            DiskOp::Write(w, base) => w.commit().map_err(|e| rel_err(e, &base))?,
-            DiskOp::Rename { dir, from, to } => rename_no_clobber(&dir.join(&from), &dir.join(&to))
-                .map_err(|e| format!("não deu para renomear {from} para {to}: {e}"))?,
+/// A fase 2 do [`NoteFiles::sync`], nota a nota: a gravação, depois o
+/// `mv` (a gravação de uma nota renomeada vai ao nome antigo). A falha de
+/// uma nota para só ela (a temp que sobrou sai) e volta em [`DiskFail`]; as
+/// outras seguem.
+fn commit_disk(ops: Vec<DiskOp>) -> Vec<DiskFail> {
+    let mut by_node: Vec<(String, Vec<DiskOp>)> = Vec::new();
+    for op in ops {
+        match by_node.iter_mut().find(|(n, _)| n == op.node()) {
+            Some((_, list)) => list.push(op),
+            None => by_node.push((op.node().to_string(), vec![op])),
         }
     }
-    Ok(())
+    let mut failed = Vec::new();
+    for (node, mut list) in by_node {
+        list.sort_by_key(|op| matches!(op, DiskOp::Rename { .. }));
+        for op in list {
+            let fail = match op {
+                DiskOp::Write {
+                    prepared,
+                    base,
+                    keep,
+                    ..
+                } => prepared.commit().err().map(|e| DiskFail {
+                    node: node.clone(),
+                    error: rel_err(e, &base),
+                    keep: Some(keep),
+                    from: None,
+                }),
+                DiskOp::Rename { dir, from, to, .. } => {
+                    rename_no_clobber(&dir.join(&from), &dir.join(&to))
+                        .err()
+                        .map(|e| DiskFail {
+                            node: node.clone(),
+                            error: format!("não deu para renomear {from} para {to}: {e}"),
+                            keep: None,
+                            from: Some(from),
+                        })
+                }
+            };
+            if let Some(f) = fail {
+                failed.push(f);
+                break;
+            }
+        }
+    }
+    failed
 }
 
 fn note_text(graph: &Graph, node: &str) -> Option<String> {
@@ -661,6 +726,8 @@ impl NoteFiles {
             inner: Mutex::new(Inner::default()),
             watcher: Mutex::new(None),
             watched: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            before_commit: Mutex::new(None),
         })
     }
 
@@ -745,6 +812,8 @@ impl NoteFiles {
     /// "Manter"). `before` é o grafo de onde quem chama partiu: nota que ele
     /// não mexeu adota o disco; nota que ele mudou grava só se o disco ainda
     /// é aquele texto, senão erro e nada é gravado (nem banco, nem vínculo).
+    /// Exceção: o arquivo que muda entre preparar e trocar (fase 2) deixa só
+    /// aquela nota no texto do banco, com evento de erro; as outras gravam.
     pub fn core_save(
         &self,
         before: Option<&Graph>,
@@ -928,12 +997,35 @@ impl NoteFiles {
             *graph = input;
             return Err(e);
         }
-        // Fase 2: todas as notas prepararam. Grava as temps e depois os
-        // `mv`; uma falha aqui (o arquivo mudou no meio) para e apaga as
-        // temps que sobraram, sem gravar o banco.
-        if let Err(e) = commit_disk(std::mem::take(&mut plan.disk)) {
-            *graph = input;
-            return Err(e);
+        // Fase 2: todas as notas prepararam. Nota a nota, troca a temp e
+        // faz o `mv`. A que falha aqui (o arquivo mudou no meio) vira erro
+        // só dela, como na fase 1 do dono: o vínculo dela fica o do banco
+        // (ou, com só o `mv` falhando, no nome antigo) e o texto, o `keep`.
+        // As que trocaram gravam o vínculo normalmente.
+        #[cfg(test)]
+        if let Some(hook) = self.before_commit.lock().take() {
+            hook();
+        }
+        for f in commit_disk(std::mem::take(&mut plan.disk)) {
+            let key = (graph.id.clone(), f.node.clone());
+            match (f.keep, f.from) {
+                (Some(keep), _) => {
+                    plan.links.retain(|l| l.node_id != f.node);
+                    plan.front_base.retain(|(k, _)| k != &key);
+                    plan.front_base_old.retain(|(k, _)| k != &key);
+                    set_text(graph, &f.node, &keep);
+                }
+                (None, Some(from)) => {
+                    if let Some(l) = plan.links.iter_mut().find(|l| l.node_id == f.node) {
+                        l.file = from;
+                    }
+                }
+                (None, None) => {}
+            }
+            match errors.iter_mut().find(|(k, _)| k == &key) {
+                Some(e) => e.1 = Some(f.error),
+                None => errors.push((key, Some(f.error))),
+            }
         }
         let must_save = matches!(origin, Origin::Owner | Origin::Core) || *graph != input;
         if must_save {
@@ -1138,7 +1230,14 @@ impl NoteFiles {
                     }
                     let file = free_name(dir, &title, taken);
                     match prepare_note(dir, &file, &text, Expect::Absent, base) {
-                        Ok(w) => plan.disk.push(DiskOp::Write(w, base.to_path_buf())),
+                        Ok(w) => plan.disk.push(DiskOp::Write {
+                            node: id.into(),
+                            prepared: w,
+                            base: base.to_path_buf(),
+                            // Nota sem arquivo: o texto fica no banco e
+                            // a próxima gravação tenta o `.md` de novo.
+                            keep: text.clone(),
+                        }),
                         Err(e) => return fail_or(e),
                     }
                     (file, text.clone())
@@ -1251,6 +1350,7 @@ impl NoteFiles {
             taken.remove(&name_key(&link.file));
             let new = free_name(dir, title, taken);
             plan.disk.push(DiskOp::Rename {
+                node: id.into(),
                 dir: dir.to_path_buf(),
                 from: link.file.clone(),
                 to: new.clone(),
@@ -1414,7 +1514,12 @@ impl NoteFiles {
             };
         if base_is_disk {
             match prepare_note(dir, &on_disk, text, Expect::Same(file_id), base) {
-                Ok(w) => plan.disk.push(DiskOp::Write(w, base.to_path_buf())),
+                Ok(w) => plan.disk.push(DiskOp::Write {
+                    node: id.into(),
+                    prepared: w,
+                    base: base.to_path_buf(),
+                    keep: if origin == Origin::Core { db } else { text }.to_string(),
+                }),
                 // Dono: o texto dele fica no banco; o arquivo volta → conflito.
                 Err(e) => return fail_or(e),
             }

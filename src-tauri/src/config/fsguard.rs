@@ -451,8 +451,12 @@ impl Prepared {
     /// Confere o alvo de novo e troca a temp por ele. Falhou: só a temp sai.
     pub fn commit(mut self) -> Result<(), String> {
         check_entry(&self.dirfd, &self.path, &self.name, self.expect)?;
-        rustix::fs::renameat(&self.dirfd, self.tmp.as_str(), &self.dirfd, &self.name)
-            .map_err(|e| err(&self.path, &format!("não deu para gravar: {e}")))?;
+        let r = if self.expect == Expect::Absent {
+            rename_noreplace(&self.dirfd, &self.tmp, &self.name)
+        } else {
+            rustix::fs::renameat(&self.dirfd, self.tmp.as_str(), &self.dirfd, &self.name)
+        };
+        r.map_err(|e| err(&self.path, &format!("não deu para gravar: {e}")))?;
         self.done = true;
         Ok(())
     }
@@ -460,6 +464,41 @@ impl Prepared {
     fn remove_tmp(&self) {
         let _ = rustix::fs::unlinkat(&self.dirfd, self.tmp.as_str(), rustix::fs::AtFlags::empty());
     }
+}
+
+/// `Expect::Absent`: a troca nunca sobrescreve um arquivo criado entre a
+/// conferência e o rename (`renameat2(RENAME_NOREPLACE)` no Linux,
+/// `renameatx_np(RENAME_EXCL)` no macOS). Kernel ou sistema de arquivos sem
+/// suporte falha fechado: erro, nada sobrescrito.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn rename_noreplace(
+    dirfd: &rustix::fd::OwnedFd,
+    tmp: &str,
+    name: &std::ffi::OsStr,
+) -> rustix::io::Result<()> {
+    rustix::fs::renameat_with(dirfd, tmp, dirfd, name, rustix::fs::RenameFlags::NOREPLACE)
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+))]
+fn rename_noreplace(
+    _dirfd: &rustix::fd::OwnedFd,
+    _tmp: &str,
+    _name: &std::ffi::OsStr,
+) -> rustix::io::Result<()> {
+    Err(rustix::io::Errno::NOSYS)
 }
 
 #[cfg(not(unix))]
@@ -590,6 +629,23 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "novo");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    /// A troca de `Expect::Absent` não sobrescreve um arquivo que apareceu
+    /// depois da conferência: o rename sem sobrescrever recusa.
+    #[cfg(unix)]
+    #[test]
+    fn absent_swap_never_overwrites_a_file_created_after_the_check() {
+        use rustix::fs::{self as rfs, Mode, OFlags};
+        let (_d, root) = root();
+        let root = ensure_root(&root).unwrap();
+        fs::write(root.join(".t.tmp"), "novo").unwrap();
+        fs::write(root.join("nota.md"), "do dono").unwrap();
+        let dirfd = rfs::open(&root, OFlags::DIRECTORY | OFlags::RDONLY, Mode::empty()).unwrap();
+        assert!(rename_noreplace(&dirfd, ".t.tmp", std::ffi::OsStr::new("nota.md")).is_err());
+        assert_eq!(fs::read_to_string(root.join("nota.md")).unwrap(), "do dono");
+        rename_noreplace(&dirfd, ".t.tmp", std::ffi::OsStr::new("outra.md")).unwrap();
+        assert_eq!(fs::read_to_string(root.join("outra.md")).unwrap(), "novo");
     }
 
     #[test]
