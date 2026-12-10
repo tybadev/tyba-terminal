@@ -552,7 +552,40 @@ pub fn turn_tail(text: &str) -> String {
         return text.to_string();
     }
     let tail: String = text.chars().skip(n - MAX_TURN_CHARS).collect();
-    format!("[… começo do turno cortado …]\n{tail}")
+    format!("{TURN_CUT}{tail}")
+}
+
+const TURN_CUT: &str = "[… começo do turno cortado …]\n";
+
+/// [`turn_tail`] do arquivo `path` (o `context.md` do nó), lendo só o fim:
+/// no máximo [`MAX_TURN_CHARS`] caracteres de 4 bytes, nunca o arquivo
+/// inteiro. Começo cortado no meio de um caractere: os bytes soltos saem.
+pub fn read_turn_tail(path: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let max = (MAX_TURN_CHARS * 4) as u64;
+    let from = len.saturating_sub(max);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut bytes = Vec::with_capacity(max.min(len) as usize);
+    file.take(max).read_to_end(&mut bytes).ok()?;
+    let start = if from > 0 {
+        bytes
+            .iter()
+            .position(|b| (b & 0xC0) != 0x80)
+            .unwrap_or(bytes.len())
+    } else {
+        0
+    };
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let tail = turn_tail(&text);
+    if tail.is_empty() {
+        return None;
+    }
+    if from > 0 && !tail.starts_with(TURN_CUT) {
+        return Some(format!("{TURN_CUT}{tail}"));
+    }
+    Some(tail)
 }
 
 /// O que chega ao agente além do texto, para a linha "chega ao…" (C3): a
@@ -1424,6 +1457,28 @@ mod tests {
         assert!(d.set("g", "n0", draft()).is_ok());
         d.set("g", "n1", Draft::default()).unwrap();
         assert!(d.set("g", "mais um", draft()).is_ok());
+    }
+
+    /// O `context.md` enorme não é lido inteiro: só o fim, com a marca do
+    /// corte, sem caractere quebrado no começo.
+    #[test]
+    fn a_huge_context_file_is_read_only_at_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.md");
+        let big = format!("{}{}FIM", "x".repeat(10 * 1024 * 1024), "é".repeat(MAX_TURN_CHARS));
+        std::fs::write(&path, &big).unwrap();
+        let out = read_turn_tail(&path).unwrap();
+        assert!(out.starts_with(TURN_CUT), "{}", &out[..40]);
+        assert!(out.ends_with("éFIM"));
+        assert!(!out.contains('\u{FFFD}'));
+        assert!(out.chars().count() <= MAX_TURN_CHARS + TURN_CUT.chars().count());
+        std::fs::write(&path, "  curto ").unwrap();
+        assert_eq!(read_turn_tail(&path).unwrap(), "curto");
+        std::fs::write(&path, " ").unwrap();
+        assert!(read_turn_tail(&path).is_none());
+        // Cortado só pelos bytes (multibyte), a marca vem do mesmo jeito.
+        std::fs::write(&path, format!("a{}", "é".repeat(MAX_TURN_CHARS * 2))).unwrap();
+        assert!(read_turn_tail(&path).unwrap().starts_with(TURN_CUT));
     }
 
     #[test]
