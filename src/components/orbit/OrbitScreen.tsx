@@ -171,9 +171,11 @@ import {
   cutClip,
   designPass,
   designTarget,
+  followClip,
   guardDesignExit,
   ORBIT_DESIGN_EVENT,
   setDesignGuard,
+  type ClipTo,
 } from "@/lib/orbitDesign";
 import { DesignContext, type DesignCtx } from "./nodes/DesignMode";
 import type { IncomingClip } from "./OrbitComposer";
@@ -201,6 +203,8 @@ import {
   centeredAt,
   deleteTemplate,
   listTemplates,
+  mergeApplied,
+  onTemplatesChanged,
   renameTemplate,
   saveTemplate,
   selectionOf,
@@ -1020,7 +1024,8 @@ function OrbitInner({
 
   // ------------------------------------------------------------ moldes (B4)
 
-  // A biblioteca é da máquina: lê ao abrir a tela e de novo ao abrir a gaveta.
+  // A biblioteca é da máquina: lê ao abrir a tela, ao abrir a gaveta e
+  // quando ela muda em qualquer janela (o evento do core).
   const [templates, setTemplates] = useState<Template[]>([]);
   const moldsOpen = showMolds !== null;
   useEffect(() => {
@@ -1028,6 +1033,16 @@ function OrbitInner({
       .then(setTemplates)
       .catch(() => {});
   }, [moldsOpen]);
+  useEffect(() => {
+    const off = onTemplatesChanged(() => {
+      void listTemplates()
+        .then(setTemplates)
+        .catch(() => {});
+    });
+    return () => {
+      void off.then((f) => f()).catch(() => {});
+    };
+  }, []);
   const byName = (list: Template[]) =>
     [...list].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
 
@@ -1075,10 +1090,27 @@ function OrbitInner({
       const flow = toFlow(graph);
       // Membro de grupo do molde não fica selecionado: o card do grupo fica.
       const hidden = memberIds(graph.groups ?? []);
-      const ns = flow.nodes.map((n) => ({
+      const applied = flow.nodes.map((n) => ({
         ...n,
         selected: fresh.has(n.id) && !hidden.has(n.id),
       })) as OrbitFlowNode[];
+      // O dono mexeu no canvas com o aplicar em voo: o que ele fez fica e o
+      // molde entra por cima; o salvar seguinte leva tudo ao core.
+      const edited =
+        graphShot(nodesRef.current, edgesRef.current, groupsRef.current) !== before;
+      const merged = edited
+        ? mergeApplied(
+            {
+              nodes: nodesRef.current.map((n) => (n.selected ? { ...n, selected: false } : n)),
+              edges: edgesRef.current,
+              groups: groupsRef.current,
+            },
+            { nodes: applied, edges: flow.edges, groups: graph.groups ?? [] },
+            fresh,
+          )
+        : { nodes: applied, edges: flow.edges, groups: graph.groups ?? [] };
+      const ns = merged.nodes;
+      const es = merged.edges;
       const freshGroups = (graph.groups ?? []).filter((g) => g.members.some((m) => fresh.has(m)));
       const nextMeta = {
         id: graph.id,
@@ -1086,14 +1118,17 @@ function OrbitInner({
         dir: graph.dir,
         variables: graph.variables,
         secrets: graph.secrets ?? [],
-        groups: graph.groups,
+        groups: edited ? merged.groups : graph.groups,
       };
-      lastSaved.current = JSON.stringify(fromFlow(nextMeta, ns, flow.edges));
+      // O que o core gravou: com edição no voo, a diferença vai no salvar.
+      lastSaved.current = JSON.stringify(
+        fromFlow({ ...nextMeta, groups: graph.groups }, applied, flow.edges),
+      );
       // As notas novas já têm `.md` gravado pelo core: o texto não é edição do dono.
       for (const n of graph.nodes) {
         if (fresh.has(n.id) && n.kind.type === "note") noteFiles.seen(n.id, n.kind.markdown);
       }
-      const after = graphShot(ns, flow.edges, graph.groups);
+      const after = graphShot(ns, es, nextMeta.groups);
       // O passo leva nome: só o ⌘Z/⇧⌘Z dele mexe nas variáveis do molde.
       const step = `apply-${crypto.randomUUID()}`;
       historyRef.current = record(historyRef.current, before, step);
@@ -1104,7 +1139,7 @@ function OrbitInner({
       setVarsVersion((v) => v + 1);
       setNodes(ns);
       setSelectedGroups(new Set(freshGroups.map((g) => g.id)));
-      setEdges(flow.edges);
+      setEdges(es);
       noteFiles.refresh();
       setError(null);
       setNotice({
@@ -1613,7 +1648,7 @@ function OrbitInner({
   const designingRef = useRef<string | null>(null);
   designingRef.current = designing;
   const [incomingClip, setIncomingClip] = useState<IncomingClip | null>(null);
-  const [clipTo, setClipTo] = useState<ReadonlyMap<string, string>>(new Map());
+  const [clipTo, setClipTo] = useState<ClipTo>(new Map());
   // O destino padrão que o core recusou: a mensagem dele no rodapé do navegador.
   const [designFailed, setDesignFailed] = useState<ReadonlyMap<string, string>>(new Map());
   const [designKeys, setDesignKeys] = useState(() => ({
@@ -1714,7 +1749,7 @@ function OrbitInner({
       combo: designKeys.combo,
       pass: designKeys.pass,
       sentTo: (nodeId) => {
-        const to = clipTo.get(nodeId);
+        const to = clipTo.get(nodeId)?.node;
         if (!to || !drafts.has(to)) return null;
         return (
           graph.nodes.find((n) => n.id === to)?.title ??
@@ -2401,12 +2436,13 @@ function OrbitInner({
                   setSelectedGroups(new Set([groupId]));
                 }}
                 incomingClip={incomingClip}
+                onClipMoved={(clip, to) => setClipTo((m) => followClip(m, clip, to))}
                 onIncomingDone={(done, nodeId) => {
                   // Só o recorte que acabou sai da espera (um recorte velho
                   // descartado não leva o novo junto).
                   setIncomingClip((c) => (c?.clip === done.clip ? null : c));
                   if (!nodeId) return;
-                  setClipTo((m) => new Map(m).set(done.browser, nodeId));
+                  setClipTo((m) => new Map(m).set(done.browser, { node: nodeId, clip: done.clip }));
                   // Chegou a um destino: a recusa de antes sai do rodapé (R3).
                   setDesignFailed((m) => {
                     if (!m.has(done.browser)) return m;

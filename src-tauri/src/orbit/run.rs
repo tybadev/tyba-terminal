@@ -6369,8 +6369,7 @@ impl<H: RunHost> Runs<H> {
                 .outputs
                 .get(&EdgeKind::Context)?
                 .clone();
-            let text = std::fs::read_to_string(Path::new(&path)).ok()?;
-            Some(super::compose::turn_tail(&text)).filter(|t| !t.is_empty())
+            super::compose::read_turn_tail(Path::new(&path))
         })
     }
 

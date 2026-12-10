@@ -43,6 +43,18 @@ export interface Mark {
 }
 
 export const MAX_MARKS = 9;
+
+/** Navegador → o nó cujo rascunho tem o recorte que saiu dele (o rodapé). */
+export type ClipTo = ReadonlyMap<string, { node: string; clip: string }>;
+
+/**
+ * O recorte `clip` mudou de destino (o Para levou para `to`): o rodapé do
+ * navegador de onde ele veio segue o recorte.
+ */
+export function followClip(map: ClipTo, clip: string, to: string): ClipTo {
+  if (![...map.values()].some((v) => v.clip === clip && v.node !== to)) return map;
+  return new Map([...map].map(([b, v]) => [b, v.clip === clip ? { node: to, clip } : v]));
+}
 export const MAX_NOTE_CHARS = 300;
 
 /** O print parado do modo (PNG já coberto, em base64). */

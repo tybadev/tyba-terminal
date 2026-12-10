@@ -4,8 +4,9 @@
 // guarda e aplica o molde é o core (`orbit/template.rs`).
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
-import type { Graph, NodeKind, OrbitEdge, OrbitNode } from "./orbit";
+import type { Graph, NodeKind, OrbitEdge, OrbitGroup, OrbitNode } from "./orbit";
 
 /** O molde guardado (espelha `template::Template`): pasta relativa, posição relativa ao canto. */
 export interface Template {
@@ -36,7 +37,43 @@ export interface TemplateApplied {
 
 export type Point = { x: number; y: number };
 
+interface Canvas<N, E> {
+  nodes: readonly N[];
+  edges: readonly E[];
+  groups: readonly OrbitGroup[];
+}
+
+/**
+ * O dono mexeu no canvas enquanto o aplicar estava em voo: a tela fica com o
+ * que ele fez e só põe por cima o que o molde trouxe (`fresh`: os nós novos;
+ * as ligações e os grupos novos vêm junto). O salvar seguinte leva tudo.
+ */
+export function mergeApplied<N extends { id: string }, E extends { id: string; source: string; target: string }>(
+  local: Canvas<N, E>,
+  applied: Canvas<N, E>,
+  fresh: ReadonlySet<string>,
+): { nodes: N[]; edges: E[]; groups: OrbitGroup[] } {
+  const groupIds = new Set(local.groups.map((g) => g.id));
+  const groups = applied.groups.filter((g) => !groupIds.has(g.id) && g.members.some((m) => fresh.has(m)));
+  // Só o que é do molde: uma ligação que o dono apagou no voo não volta.
+  const ours = new Set([...fresh, ...groups.map((g) => g.id)]);
+  const edgeIds = new Set(local.edges.map((e) => e.id));
+  return {
+    nodes: [...local.nodes.filter((n) => !fresh.has(n.id)), ...applied.nodes.filter((n) => fresh.has(n.id))],
+    edges: [
+      ...local.edges,
+      ...applied.edges.filter((e) => !edgeIds.has(e.id) && ours.has(e.source) && ours.has(e.target)),
+    ],
+    groups: [...local.groups, ...groups],
+  };
+}
+
 export const listTemplates = () => invoke<Template[]>("orbit_list_templates");
+
+/** A biblioteca mudou em qualquer janela (`template::EVENT_TEMPLATES_CHANGED`). */
+export const ORBIT_TEMPLATES_CHANGED = "orbit://templates-changed";
+export const onTemplatesChanged = (handler: () => void) =>
+  listen(ORBIT_TEMPLATES_CHANGED, () => handler());
 
 /** O core lê o grafo do banco: quem chama grava o que está no debounce antes. */
 export const saveTemplate = (graphId: string, nodeIds: readonly string[], name: string) =>

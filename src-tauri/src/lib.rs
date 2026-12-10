@@ -11774,6 +11774,7 @@ fn orbit_delete_role(state: State<'_, AppState>, name: String) -> Result<(), Str
 /// abertos, sem marcar nada). Recusa nome que já existe.
 #[tauri::command]
 fn orbit_rename_role(
+    app: AppHandle,
     state: State<'_, AppState>,
     runs: State<'_, orbit::run::SharedRuns>,
     from: String,
@@ -11826,6 +11827,7 @@ fn orbit_rename_role(
                 .store
                 .save_orbit_template(&template)
                 .map_err(|e| e.to_string())?;
+            let _ = app.emit(orbit::template::EVENT_TEMPLATES_CHANGED, ());
         }
     }
     runs.role_renamed(&from, &to);
@@ -11847,6 +11849,7 @@ fn orbit_list_templates(
 /// Pasta vira relativa à do grafo; pasta fora dela recusa.
 #[tauri::command]
 fn orbit_save_template(
+    app: AppHandle,
     state: State<'_, AppState>,
     graph_id: String,
     node_ids: Vec<String>,
@@ -11884,11 +11887,13 @@ fn orbit_save_template(
         .store
         .save_orbit_template(&template)
         .map_err(|e| e.to_string())?;
+    let _ = app.emit(orbit::template::EVENT_TEMPLATES_CHANGED, ());
     Ok(template)
 }
 
 #[tauri::command]
 fn orbit_rename_template(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     name: String,
@@ -11908,15 +11913,23 @@ fn orbit_rename_template(
     state
         .store
         .save_orbit_template(&template)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit(orbit::template::EVENT_TEMPLATES_CHANGED, ());
+    Ok(())
 }
 
 #[tauri::command]
-fn orbit_delete_template(state: State<'_, AppState>, id: String) -> Result<(), String> {
+fn orbit_delete_template(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
     state
         .store
         .delete_orbit_template(&id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit(orbit::template::EVENT_TEMPLATES_CHANGED, ());
+    Ok(())
 }
 
 /// O que `orbit_apply_template` devolve: o grafo gravado (a tela o adota),
@@ -12208,10 +12221,7 @@ fn orbit_draft_set(
     node_id: String,
     draft: orbit::compose::Draft,
 ) -> Result<Vec<String>, String> {
-    let clip = draft.clip.clone();
-    design.attach(&graph_id, clip.as_deref(), || {
-        drafts.set(&graph_id, &node_id, draft)
-    })
+    design.set_draft(&drafts, &graph_id, &node_id, draft)
 }
 
 /// O recorte que o rascunho anexa (B7), conferido: existe em memória e é

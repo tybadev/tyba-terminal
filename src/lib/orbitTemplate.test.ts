@@ -14,6 +14,7 @@ import {
   baseName,
   centeredAt,
   dirOutsideNode,
+  mergeApplied,
   previewLayout,
   selectionOf,
   templateBounds,
@@ -272,5 +273,27 @@ describe("⌘Z do aplicar tira as variáveis criadas", () => {
     expect(h.past[0]).not.toBe(S0);
     const back = undoShot(h, S1)!;
     expect(back.step).toBe("apply-1");
+  });
+});
+
+describe("mergeApplied", () => {
+  test("edição durante o aplicar em voo fica; o molde entra por cima", () => {
+    const n = (id: string, title: string) => ({ id, title });
+    const e = (id: string) => ({ id, source: id[0], target: id.slice(1) });
+    const g = (id: string, members: string[]) => ({ id, name: id, members });
+    const local = {
+      nodes: [n("a", "editado no voo"), n("c", "novo do dono")],
+      edges: [e("ac")],
+      groups: [g("g1", ["a"])],
+    };
+    const applied = {
+      nodes: [n("a", "antes"), n("b", "antigo"), n("m1", "molde"), n("m2", "molde")],
+      edges: [e("ab"), { id: "m", source: "m1", target: "m2" }, { id: "x", source: "a", target: "m1" }],
+      groups: [g("gm", ["m1", "m2"])],
+    };
+    const out = mergeApplied(local, applied, new Set(["m1", "m2"]));
+    expect(out.nodes.map((x) => x.title)).toEqual(["editado no voo", "novo do dono", "molde", "molde"]);
+    expect(out.edges.map((x) => x.id)).toEqual(["ac", "m"]);
+    expect(out.groups.map((x) => x.id)).toEqual(["g1", "gm"]);
   });
 });

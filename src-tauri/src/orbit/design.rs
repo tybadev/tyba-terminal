@@ -1263,6 +1263,32 @@ impl Design {
         Ok(left)
     }
 
+    /// Guarda o rascunho de `node` com o recorte conferido ([`Self::attach`]).
+    /// O recorte que ele substitui (outro recorte no lugar) sai da memória
+    /// se nenhum rascunho o tem — não fica preso até fechar o grafo. Tirar o
+    /// anexo sem pôr outro (o Para levando o recorte) não apaga nada: o
+    /// recorte segue para o outro rascunho logo depois.
+    pub fn set_draft(
+        &self,
+        drafts: &super::compose::Drafts,
+        graph: &str,
+        node: &str,
+        draft: super::compose::Draft,
+    ) -> Result<Vec<String>, String> {
+        let old = drafts.get(graph, node).clip;
+        let new = draft.clip.clone();
+        let left = self.attach(graph, new.as_deref(), || drafts.set(graph, node, draft))?;
+        if let (Some(old), Some(new)) = (old, new) {
+            if old != new {
+                let mut clips = self.clips.lock();
+                if !drafts.clip_ids().contains(&old) {
+                    clips.retain(|c| c.id != old);
+                }
+            }
+        }
+        Ok(left)
+    }
+
     pub fn print(&self, graph: &str, node: &str, id: &str) -> Result<Frozen, String> {
         self.prints
             .lock()
@@ -2064,6 +2090,42 @@ mod tests {
         let left = d.drop_from_draft(&drafts, "g", "b", &id).unwrap();
         assert_eq!(left, vec!["a"]);
         assert!(d.clip(&id).is_none());
+    }
+
+    /// O recorte substituído por outro no mesmo rascunho sai da memória (se
+    /// nenhum outro rascunho o tem); tirar o anexo sem outro não apaga.
+    #[test]
+    fn a_replaced_clip_leaves_memory_when_no_draft_holds_it() {
+        use super::super::compose::{Draft, Drafts};
+        let d = Design::default();
+        let drafts = Drafts::default();
+        let f = frozen(white(10, 10), 10.0, 10.0);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let clip = cut(&f, &[text_mark(1, 1.0, 1.0)], false).unwrap();
+            ids.push(clip.id.clone());
+            d.put_clip(clip, BTreeSet::new).unwrap();
+        }
+        let with = |id: &str| Draft {
+            text: "oi".into(),
+            clip: Some(id.into()),
+            ..Draft::default()
+        };
+        d.set_draft(&drafts, "g", "a", with(&ids[0])).unwrap();
+        d.set_draft(&drafts, "g", "b", with(&ids[0])).unwrap();
+        // "a" troca: "b" ainda tem o 1º, ele fica.
+        d.set_draft(&drafts, "g", "a", with(&ids[1])).unwrap();
+        assert!(d.clip(&ids[0]).is_some());
+        // "b" troca: ninguém mais tem o 1º, ele sai.
+        d.set_draft(&drafts, "g", "b", with(&ids[2])).unwrap();
+        assert!(d.clip(&ids[0]).is_none());
+        // Tirar o anexo sem outro (o Para levando): o recorte fica.
+        let plain = Draft {
+            text: "oi".into(),
+            ..Draft::default()
+        };
+        d.set_draft(&drafts, "g", "a", plain).unwrap();
+        assert!(d.clip(&ids[1]).is_some());
     }
 
     fn capture(before: PageScan, after: PageScan) -> Result<Frozen, String> {
