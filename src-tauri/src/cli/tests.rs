@@ -1027,9 +1027,17 @@ fn hub_swap_and_move_raise_generation_and_revision_without_closing_panes() {
     hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
     let (frames, overflow) = drain(&sub);
     assert!(!overflow);
+    // Swap e move não abrem nem fecham pane: só movem.
+    assert!(!frames.is_empty(), "swap/move sem pane_moved");
     assert!(
-        frames.is_empty(),
+        frames.iter().all(|f| f.kind == "pane_moved"),
         "swap/move não abrem nem fecham pane: {frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.payload.contains(&format!("\"pane\":\"{}\"", id(0)))),
+        "o pane levado para o outro workspace tem de aparecer: {frames:?}"
     );
 
     // O layout de antes do swap chega atrasado: o hub não regride.
