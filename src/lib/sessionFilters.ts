@@ -122,3 +122,25 @@ export const folderFilterLabels = (paths: readonly string[]): Map<string, string
   }
   return out;
 };
+
+/**
+ * A busca por texto da lateral: nome ou repositório contém o texto (sem
+ * maiúscula). Grupo que fica sem linha some. Só a lista aberta usa: o trilho
+ * lista todas.
+ */
+export const searchSidebarGroups = <
+  W extends { name: string; repo_root?: string | null },
+  G extends { list: W[] },
+>(
+  groups: readonly G[],
+  query: string,
+): G[] => {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...groups];
+  return groups
+    .map((g) => ({
+      ...g,
+      list: g.list.filter((w) => `${w.name} ${w.repo_root ?? ""}`.toLowerCase().includes(q)),
+    }))
+    .filter((g) => g.list.length > 0);
+};

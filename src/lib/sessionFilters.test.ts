@@ -4,6 +4,7 @@ import {
   folderFilterLabels,
   isRemoveFilterKey,
   matchesSessionFilters,
+  searchSidebarGroups,
   sessionFilterState,
   sessionFilterValues,
   showsInFilteredList,
@@ -127,5 +128,23 @@ describe("folderFilterLabels", () => {
     expect(labels.get("/a/x/api")).toBe("api — a/x/");
     expect(labels.get("/b/x/api")).toBe("api — b/x/");
     expect(labels.get("C:\\c\\x\\api")).toBe("api — c/x/");
+  });
+});
+
+describe("searchSidebarGroups", () => {
+  const g = (key: string, names: string[]) => ({
+    key,
+    list: names.map((name) => ({ name, repo_root: `/r/${name}` })),
+  });
+  test("filtra por nome ou repositório e tira o grupo vazio", () => {
+    const groups = [g("a", ["api", "web"]), g("b", ["docs"])];
+    expect(searchSidebarGroups(groups, " API ").map((x) => x.list.map((w) => w.name))).toEqual([
+      ["api"],
+    ]);
+    expect(searchSidebarGroups(groups, "/r/docs")[0].key).toBe("b");
+  });
+  test("busca vazia devolve tudo (o trilho nunca filtra)", () => {
+    const groups = [g("a", ["api"])];
+    expect(searchSidebarGroups(groups, "  ")).toEqual(groups);
   });
 });
