@@ -7,7 +7,7 @@ Una terminal común no tiene idea de lo que pasa dentro de ella. Ve bytes. "¿Es
 
 La **shell integration** resuelve eso: TYBA inyecta un puñado de hooks en el shell de la sesión, y el shell pasa a *contar* dónde está — el prompt empezó, el comando empezó, el comando terminó con tal código de salida, el directorio cambió.
 
-**Settings → Code → Shell integration.** Viene **encendida**.
+**Settings → Terminal → What TYBA knows about the session → zsh integration.** Viene **encendida**.
 
 ## Lo que ganas
 
@@ -69,7 +69,7 @@ En macOS y Linux va más allá de detectar: define las funciones `claude` y `cod
 
 ## Apagar
 
-**Settings → Code → Shell integration**, toggle off. Vale para las sesiones **nuevas** — los hooks entran en el nacimiento del shell, así que las sesiones ya abiertas siguen como están hasta que abras otra.
+**Settings → Terminal → What TYBA knows about the session → zsh integration**, toggle off. Vale para las sesiones **nuevas** — los hooks entran en el nacimiento del shell, así que las sesiones ya abiertas siguen como están hasta que abras otra.
 
 Un motivo legítimo para apagarla: tu shell tiene una config exótica y algo empezó a comportarse raro — prompt duplicado, `PROMPT_COMMAND` peleando, un plugin al que no le gusta la compañía. Apagarla es el test de dos líneas para saber si TYBA es el culpable.
 

@@ -141,14 +141,14 @@ As sessões antigas continuam de pé no host, mas com o prefixo da instalação 
 | Situação | A sessão sobrevive? | Como você volta |
 | --- | --- | --- |
 | **Rede caiu, VPN trocou, laptop dormiu** | **Sim** | Reattach automático por ~5 min; depois, botão **Reconectar**. |
-| **Fechou o app / reiniciou a máquina local** | **Sim** — o `tmux` continua lá | Depende de **Configurações → Code → Ao abrir o app**. Ver abaixo. |
+| **Fechou o app / reiniciou a máquina local** | **Sim** — o `tmux` continua lá | Depende de **Configurações → Geral → Ao abrir o TYBA → O que volta**. Ver abaixo. |
 | **Fechou a aba, o pane ou o workspace** | **Não**, por design | Não volta. Foi encerrada no host. |
 | **O host remoto reiniciou** | **Não** | `tmux` é processo: reboot do host leva tudo. |
 | **Host sem `tmux`** | **Não** | Não há persistência ali. |
 
 ### Fechar o app
 
-O `tmux` sobrevive — mas o que o TYBA faz com ele no próximo boot depende da sua preferência em **Configurações → Code → Ao abrir o app**:
+O `tmux` sobrevive — mas o que o TYBA faz com ele no próximo boot depende da sua preferência em **Configurações → Geral → Ao abrir o TYBA → O que volta**:
 
 | Opção | O que acontece com o pane SSH |
 | --- | --- |

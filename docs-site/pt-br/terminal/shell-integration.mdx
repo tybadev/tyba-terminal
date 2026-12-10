@@ -7,7 +7,7 @@ Um terminal comum não faz ideia do que está acontecendo dentro dele. Ele vê b
 
 A **shell integration** resolve isso: o TYBA injeta um punhado de hooks no shell da sessão, e o shell passa a *contar* onde está — prompt começou, comando começou, comando terminou com o código tal, o diretório mudou.
 
-**Configurações → Code → Shell integration.** Vem **ligada**.
+**Configurações → Terminal → O que o TYBA sabe da sessão → Integração com o zsh.** Vem **ligada**.
 
 ## O que você ganha
 
@@ -69,7 +69,7 @@ No macOS e no Linux ela vai além de detectar: define no shell da sessão as fun
 
 ## Desligar
 
-**Configurações → Code → Shell integration**, toggle off. Vale para as sessões **novas** — os hooks entram no nascimento do shell, então as sessões já abertas continuam como estão até você abrir outra.
+**Configurações → Terminal → O que o TYBA sabe da sessão → Integração com o zsh**, toggle off. Vale para as sessões **novas** — os hooks entram no nascimento do shell, então as sessões já abertas continuam como estão até você abrir outra.
 
 Motivo legítimo para desligar: seu shell tem uma config exótica e alguma coisa começou a se comportar estranho — prompt duplicado, `PROMPT_COMMAND` brigando, um plugin que não gosta de companhia. Desligar é o teste de duas linhas para saber se o TYBA é o culpado.
 

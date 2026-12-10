@@ -141,14 +141,14 @@ The old sessions stay up on the host, but under the previous installation's pref
 | Situation | Does the session survive? | How you get back |
 | --- | --- | --- |
 | **Network dropped, VPN switched, laptop slept** | **Yes** | Automatic reattach for ~5 min; after that, the **Reconnect** button. |
-| **Closed the app / restarted the local machine** | **Yes** — the `tmux` is still there | Depends on **Settings → Code → On app start**. See below. |
+| **Closed the app / restarted the local machine** | **Yes** — the `tmux` is still there | Depends on **Settings → General → When TYBA opens → What comes back**. See below. |
 | **Closed the tab, the pane or the workspace** | **No**, by design | It doesn't come back. It was ended on the host. |
 | **The remote host rebooted** | **No** | `tmux` is a process: a host reboot takes everything. |
 | **Host without `tmux`** | **No** | There is no persistence there. |
 
 ### Closing the app
 
-The `tmux` survives — but what TYBA does with it on the next boot depends on your preference in **Settings → Code → On app start**:
+The `tmux` survives — but what TYBA does with it on the next boot depends on your preference in **Settings → General → When TYBA opens → What comes back**:
 
 | Option | What happens to the SSH pane |
 | --- | --- |
