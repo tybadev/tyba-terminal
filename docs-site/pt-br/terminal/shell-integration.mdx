@@ -16,7 +16,7 @@ A **shell integration** resolve isso: o TYBA injeta um punhado de hooks no shell
 | **A descrição da sessão na sidebar** | O comando em execução aparece embaixo do nome do workspace, com o ponto verde pulsando. É o que te deixa olhar a sidebar e saber o que cada sessão está fazendo, estilo Warp. |
 | **Executando / Ocioso** | O status na aba e no hover card sai daqui. |
 | **O diretório atual** | O shell avisa quando você faz `cd`. |
-| **Gate no `claude` digitado** | No Linux, `claude` sem argumentos sobe com inbox de aprovações e, num repositório git dentro da sua home, jaula — ver [Agente iniciado no shell](/pt-br/agente/agente-no-shell). |
+| **O `claude` e o `codex` digitados** | No macOS e no Linux, sobem com os hooks do TYBA (observação e guarda-corpo): ver [Agente iniciado no shell](/pt-br/agente/agente-no-shell). |
 
 Sem isso, uma sessão parada e uma sessão compilando há três minutos são visualmente idênticas.
 
@@ -61,11 +61,11 @@ São dois canais diferentes, e vale não confundir:
 | **Sessão de agente** | Hooks que o TYBA injeta no próprio agente, por um canal local |
 | **Sessão de shell** | Os marcadores OSC desta página |
 
-O agente avisa por conta própria: a ferramenta que vai rodar vira `Running`, o fim de turno vira `Idle`, um pedido de resposta vira `AwaitingInput`. É o mesmo canal do inbox de aprovações, e ele existe independente do seu shell — veja [como o TYBA fala com o agente](/pt-br/agente/hooks).
+O agente avisa por conta própria: a ferramenta que vai rodar vira `Running`, o fim de turno vira `Idle`, um pedido de resposta vira `AwaitingInput`. É o canal dos hooks, e ele existe independente do seu shell — veja [como o TYBA fala com o agente](/pt-br/agente/hooks).
 
 O que a shell integration dá para agentes é outra coisa: a **detecção de agente rodando dentro de um shell comum**. Você digitou `claude` num pane de shell — o TYBA descobre isso pela linha de comando que o shell reporta, e é a integração que reporta.
 
-No Linux ela vai além de detectar: define no shell da sessão uma função `claude`, e é essa função que faz o `claude` digitado subir **com gate** em vez de cru.
+No macOS e no Linux ela vai além de detectar: define no shell da sessão as funções `claude` e `codex`, e são elas que fazem o agente digitado subir com os hooks do TYBA e o guarda-corpo, em vez de cru.
 
 ## Desligar
 
@@ -80,7 +80,7 @@ O que você perde:
 | **A descrição na sidebar** | Some. A sessão vira só o nome. |
 | **Executando / Ocioso** | Some. |
 | **Status de agente** | Fica só com o que o runner reportar, sem o fallback. |
-| **Gate no `claude` digitado** | Some, no Linux. `claude` num shell volta a subir cru, e o TYBA só avisa. |
+| **O `claude` e o `codex` digitados** | Voltam a subir crus, sem os hooks do TYBA. O TYBA ainda percebe o processo e acompanha pelo disco. |
 | **O terminal** | Nada. Continua idêntico — colar, buscar, copiar, splits, tudo. |
 
 ## Veja também

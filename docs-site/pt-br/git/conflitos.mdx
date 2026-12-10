@@ -53,7 +53,7 @@ O botão à direita da faixa manda o problema pro agente.
 Ele monta um prompt com a operação, os dois lados, a lista de arquivos com seus códigos, e uma instrução explícita de preservar a intenção dos dois lados e remover os marcadores. Aí:
 
 - **Sessão de agente viva na pasta?** O prompt vai pro composer dela.
-- **Não?** O TYBA sobe uma sessão de agente **naquela pasta** — com sandbox e com o gate de aprovação — e o prompt vai pro composer dela.
+- **Não?** O TYBA abre uma sessão de agente **naquela pasta** e o prompt vai pro composer dela. O agente roda livre, como os outros: pede permissão no próprio prompt.
 
 <Note>
 **O prompt é digitado, não enviado.** Ele para no composer, escrito, esperando o seu `↵`. É de propósito, e o prompt é de uma linha só pelo mesmo motivo: colagem multilinha vira o chip `[Pasted text]` no composer, e você não conseguiria ler o que vai mandar antes de mandar.
@@ -65,7 +65,7 @@ O fim do prompt muda com a operação:
 - **Rebase / cherry-pick** — o agente resolve e roda `--continue` até a operação terminar, sem criar commits além dos que a própria operação replica.
 
 <Warning>
-Uma sessão de agente aberta na pasta conflitada vê aquela pasta. Se o conflito é no **seu repositório principal** e não num worktree, é a sua cópia de trabalho que o agente está editando — com aprovação no inbox, mas dentro dela. O worktree existe justamente pra isso não acontecer sem você escolher.
+Uma sessão de agente aberta na pasta conflitada vê aquela pasta. Se o conflito é no **seu repositório principal** e não num worktree, é a sua cópia de trabalho que o agente está editando. O worktree existe justamente pra isso não acontecer sem você escolher.
 </Warning>
 
 ## O último passo é seu
@@ -92,7 +92,7 @@ Quando a operação terminar, o marcador some do git-dir e a faixa some da tela.
   <Card title="Branches" icon="git-branch" href="/pt-br/git/branches">
     Trocar de branch, fetch, e o que o picker recusa.
   </Card>
-  <Card title="Classificação de risco" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
-    O que o agente faz sozinho enquanto resolve.
+  <Card title="O guarda-corpo" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
+    O que o agente não faz, nem resolvendo conflito.
   </Card>
 </CardGroup>

@@ -1,61 +1,50 @@
 ---
 title: "Notificações"
 sidebarTitle: "Notificações"
-description: "Quando o sistema te avisa, por que o texto vem censurado, e o atalho que abre a sessão do último aviso."
+description: "Quando o TYBA te avisa, o que o aviso leva, o Negar do macOS, o aviso de limite de uso e o atalho que abre a sessão do último aviso."
 ---
 
-Sessão de agente tem tempo morto. Você sai da janela, e a pergunta é como voltar na hora certa — sem ficar olhando.
+Sessão de agente tem tempo morto. Você sai da janela, e a pergunta é como voltar na hora certa, sem ficar olhando.
 
-## Só quando você não está olhando
+## O que avisa
 
-<Note>
-**Notificação nativa só dispara com a janela do TYBA fora de foco.**
-</Note>
+Em **Configurações → Notificações → Quando avisar**:
 
-É a primeira coisa que o TYBA checa. Com a janela em foco, ele não notifica: você está vendo a sidebar e o inbox, e um balão do sistema seria ruído em cima de informação que já está na tela.
-
-## Quando dispara
-
-| Situação | Quando |
+| Evento | O que é |
 | --- | --- |
-| O agente terminou o turno | depois de ~2s de acomodação |
-| O agente quer uma resposta | na hora |
-| Um comando espera aprovação | na hora |
+| **Um agente precisa de você** | Pediu permissão, fez uma pergunta ou parou esperando. O aviso leva até a sessão; a resposta é no prompt do agente. |
+| **Um agente terminou o turno** | Fica quieto se você já está olhando a sessão. |
+| **O limite de uso está perto** | Em 85% da janela de 5 horas do Claude. |
+
+O fim de turno espera uns 2 segundos antes de avisar: o agente costuma parar e voltar num piscar, e um turno novo nesse meio-tempo engole o aviso. Pedido de permissão e pergunta avisam na hora.
+
+**Som:** em **Quando tocar** (**Nunca**, **Nos pedidos**, **Sempre**) e **Qual som**.
+
+O aviso do sistema só sai com a janela do TYBA fora de foco. Se o sistema deixa o TYBA avisar é o macOS que decide: **Avisos do macOS** mostra o estado e abre os Ajustes do Sistema.
+
+## Dentro do app: Notificações
+
+O ícone de bandeja no cabeçalho abre a lista, com um contador quando algo precisa de você. Em cima, o que **Precisa de você**; embaixo, o resto: turnos concluídos, falhas, avisos de limite e o histórico de pedidos (*aprovado no terminal*, *negado no terminal*, *encerrado sem decisão*). **Ir** leva à sessão; **Marcar lidas** limpa o contador.
 
 <Note>
-**Os ~2 segundos são só do fim de turno.** O agente costuma parar e voltar num piscar — o intervalo evita te avisar de um "terminei" que já não é verdade. Se um turno novo começou nesse meio-tempo, o aviso é engolido.
-
-O TYBA também usa esses 2s para reler o fim da conversa e escrever um corpo melhor que "terminou". Aprovação e pedido de resposta não esperam nada — é você que está bloqueando o agente.
+**Nada se aprova pelo aviso.** O pedido aparece para você saber; a resposta é no prompt do agente, no terminal.
 </Note>
 
-## O que aparece
+### Negar pela notificação (macOS)
 
-**Título:** `Tyba — <nome da sessão>`. Sem nome, vira `Tyba — sessão de agente`.
+No macOS, o aviso de que o agente pediu permissão tem o botão **Negar**. Ele manda `Esc` para o prompt, **só se aquele pedido ainda está aberto**: se você já respondeu no terminal, ou se outro pedido abriu depois, o Negar velho não faz nada. Aprovar continua só no terminal.
 
-**Corpo:** o que aconteceu — `Aprovação pendente: <comando>`, `Agente aguardando sua resposta`, ou o resumo do que ele fez.
+## Limite de uso
 
-### O corpo é redigido
+Com o Claude Code, o TYBA lê o uso da janela de 5 horas e da de 7 dias. Em 85% da janela de 5 horas, avisa (*"85% do limite de 5 horas"*, com a hora em que renova). Quando o limite estoura, o aviso diz que o agente parou e quando volta.
+
+## O texto é redigido
 
 <Warning>
-**Segredo não vira notificação.** Antes de o texto virar balão do sistema, ele passa por um filtro que troca padrões conhecidos por `[REDACTED]`.
+**Segredo não vira notificação.** Antes de virar aviso, o texto passa por um filtro que troca padrões conhecidos (chaves da AWS, tokens `sk-…`, do GitHub, do GitLab, JWT) por `[REDACTED]`.
 </Warning>
 
-O que é apagado:
-
-```
-AKIA… / ASIA…      chaves da AWS
-sk-…               chaves no formato OpenAI
-ghp_ ghu_ gho_     tokens do GitHub
-ghs_ ghr_
-glpat-…            tokens do GitLab
-JWT                tokens de três partes
-```
-
-O motivo é o alcance: notificação do sistema aparece na tela de bloqueio, entra na central de notificações, e pode ir para o relógio ou o outro laptop pareado. É o texto do TYBA que mais escapa da sua máquina — então é o que menos pode carregar segredo.
-
-<Note>
-É um filtro por **padrão conhecido**, não um detector universal. Uma senha que não pareça nenhum desses formatos passa. A defesa de verdade é o agente [não receber seus segredos](/pt-br/configuracao/repositorio) — a redação é a última linha, não a primeira.
-</Note>
+Aviso do sistema aparece na tela de bloqueio e pode ir para outro aparelho pareado: é o texto do TYBA que mais escapa da sua máquina. É um filtro por **padrão conhecido**, não um detector universal.
 
 ## Voltar para a sessão do último aviso
 
@@ -63,27 +52,7 @@ O motivo é o alcance: notificação do sistema aparece na tela de bloqueio, ent
 | --- | --- | --- |
 | Abrir sessão do último aviso | `⌘⇧O` | `Ctrl+Alt+Shift+O` |
 
-Ele leva direto à última sessão que pediu atenção — sem procurar na sidebar qual das sete abas era.
-
-<Note>
-**Não é remapeável.** Ele não aparece em Configurações → Atalhos; é constante. Há inclusive um teste que impede qualquer atalho padrão de colidir com essa combinação.
-
-Sem aviso nenhum pendente, ele não faz nada.
-</Note>
-
-## O que não existe
-
-<Warning>
-**Não há liga/desliga de notificação.** Nenhuma preferência, em lugar nenhum. Se o TYBA tem o que dizer e a janela está fora de foco, ele diz.
-
-**Não há som.** Nenhum, nem configurável nem fixo. As notificações são visuais.
-</Warning>
-
-Para silenciar, a ferramenta é o **seu sistema**: o Não Perturbe do macOS, o Assistente de Foco do Windows, o que a sua área de trabalho do Linux oferecer. O TYBA usa a API nativa, então respeitar o silêncio do sistema é de graça.
-
-<Note>
-A única coisa chamada "Notificações" nas Configurações é o **título do painel de inbox**. Não é um grupo de opções.
-</Note>
+Sem aviso pendente, ele não faz nada.
 
 ## Veja também
 
@@ -91,7 +60,7 @@ A única coisa chamada "Notificações" nas Configurações é o **título do pa
   <Card title="Claude Code e Codex" icon="robot" href="/pt-br/agente/claude-code-e-codex">
     Os status que geram os avisos.
   </Card>
-  <Card title="Classificação de risco" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
-    O que faz um comando parar e te chamar.
+  <Card title="O guarda-corpo" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
+    O que é recusado sem perguntar.
   </Card>
 </CardGroup>

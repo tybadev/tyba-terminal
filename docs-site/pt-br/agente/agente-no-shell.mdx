@@ -1,120 +1,44 @@
 ---
 title: "Agente iniciado no shell"
-description: "Digitar `claude` num shell do TYBA sobe o agente com gate — onde isso vale, quando entra a jaula, e o que o app faz quando um agente sobe sem proteção."
+description: "Digitar claude ou codex num pane do TYBA sobe o agente livre, como em qualquer terminal, e o TYBA passa a acompanhar. O que ele recebe, e como rodar sem o TYBA."
 ---
 
-Há três jeitos de um agente subir dentro do TYBA, e eles não dão a mesma proteção:
+No TYBA, digitar `claude` ou `codex` num pane é o jeito normal de rodar um agente. Ele sobe **livre**, no mesmo pane, com o env do seu shell e a configuração dele. O que muda em relação a um terminal comum é que o TYBA passa a acompanhar.
 
-| Como sobe | O que você tem |
-| --- | --- |
-| **O TYBA executa** — sessão de agente, launch config, reabrir com gate | Inbox de aprovações, jaula, env filtrado, captura de subagentes, worktree próprio |
-| **Você digita `claude` num shell** — Linux, bash ou zsh | Inbox de aprovações, env filtrado e captura de subagentes, sempre. Jaula quando a pasta está num repositório git dentro da sua home |
-| **Qualquer outro caso** — `claude` com argumentos, `command claude`, `codex`, outros shells, Windows | Nada disso. É o shell que subiu o processo, não o TYBA |
+## O que acontece quando você digita `claude`
 
-## Digitar `claude` já liga o gate
+No macOS e no Linux, em bash ou zsh com a [shell integration](/pt-br/terminal/shell-integration) ligada (o padrão), a integração define uma função de shell chamada `claude` (`type claude` mostra). Ela sobe o `claude` de verdade **como filho do seu shell, no mesmo pane**, com:
 
-No Linux, num shell bash ou zsh com a [shell integration](/pt-br/terminal/shell-integration) ligada — o padrão —, digitar `claude` sem argumentos não sobe o agente cru. O TYBA intercepta o comando **antes de o processo nascer** e sobe o `claude` com os hooks de aprovação, env filtrado e, quando a pasta permite, jaula.
+- os **hooks do TYBA**, que só observam: status, aviso quando ele pede permissão, histórico e [subagentes](/pt-br/agente/subagentes);
+- o **guarda-corpo**: push para `main`/`master` recusado pelo hook `pre-push`, e merge e aprovação de PR e `--no-verify` recusados pelo texto do comando. Ver [O guarda-corpo](/pt-br/seguranca/classificacao-de-risco).
 
-Tudo acontece **no mesmo painel**: sem botão, sem encerrar nada, sem sessão nova. O agente roda como filho do seu shell — quando ele sai, você volta ao prompt de onde digitou.
+Quando ele sai, você volta ao prompt de onde digitou. Na primeira vez, um aviso explica:
 
-Na primeira vez, um toast avisa da mudança:
+> Agora o TYBA acompanha o claude que você roda aqui — monitor, histórico e notificação —, sem jaula e sem perguntar nada. O guarda-corpo recusa push na main e merge de PR.
 
-> Agora o TYBA dá jaula + gate quando você roda claude. Para rodar sem, use command claude.
+Argumentos passam direto: `claude --resume` e `claude -p "…"` sobem do mesmo jeito. Quatro flags são a exceção, porque desligariam os hooks da sessão e, com eles, a parte de texto do guarda-corpo: `--bare`, `--safe-mode`, `--settings` e `--setting-sources`. As variáveis `CLAUDE_CODE_SIMPLE` e `CLAUDE_CODE_SAFE_MODE` saem do env do pane pelo mesmo motivo.
 
-<Note>
-Interceptar antes é o que torna isso possível. Os hooks de aprovação e a jaula só se montam **no momento em que o processo nasce**; num `claude` que já subiu cru, não há como pendurá-los depois. Para chegar antes, a shell integration define uma função de shell chamada `claude` — `type claude` mostra o que ela faz.
-</Note>
+## E o `codex`
 
-### Quando entra a jaula
+O `codex` digitado também passa pela integração: sobe livre, com o sandbox e a aprovação que você configurou nele, e com o hook `pre-push` do TYBA. Merge e aprovação de PR e `--no-verify` são recusados pelo texto do comando, como no Claude.
 
-O **gate vale sempre**: comando de risco pede aprovação em qualquer pasta. A **jaula**, que limita o que o agente lê e escreve, só entra quando a pasta está dentro de um **repositório git cuja raiz é uma pasta visível da sua home**:
+## Rodar sem o TYBA
 
-| Onde você digitou `claude` | Gate | Jaula |
-| --- | --- | --- |
-| Num repositório em `~/projetos/app` | Sim | Sim |
-| Numa pasta sem git | Sim | Não |
-| Num repositório na própria home (`~`) | Sim | Não |
-| Num repositório sob uma pasta oculta (`~/.config/…`) | Sim | Não |
-| Num repositório fora da home (`/tmp`, `/opt`…) | Sim | Não |
+- **`command claude`** (ou `command codex`) pula a função e roda o binário direto.
+- **Um caminho absoluto** (`/usr/local/bin/claude`) também.
+- **`TYBA_AGENT_SHIM=0`** no seu rc desliga a função de vez.
 
-Nos outros casos não existe uma raiz segura para a jaula. Sem repositório, não há limite a traçar; e um repositório na home, sob pasta oculta ou fora dela deixaria ao alcance do agente justamente o que a jaula protege — chaves, tokens, a config de outros programas. O TYBA não finge proteção: sobe com gate, sem jaula, e diz isso numa **faixa âmbar no topo da sessão**:
+Se o TYBA não consegue preparar a sessão (o app não responde), o `claude` sobe cru em vez de não subir, avisando que roda sem os hooks do TYBA: um terminal que se recusa a rodar o que você digitou está quebrado.
 
-> claude está com gate, mas sem jaula — a pasta não está sob um repositório visível na home.
+## Um `claude` que escapa
 
-A mesma faixa aparece quando o sistema não deixa montar a jaula — sem user namespaces, por exemplo. O gate continua valendo.
+O `claude` que sobe sem passar pela função (caminho absoluto, `npx`, fish, PowerShell, shell integration desligada) roda sem os hooks do TYBA. Ainda assim o TYBA o percebe pelo processo e acompanha o que dá pelo disco: o transcript e os subagentes.
 
-<Warning>
-**Sem jaula, o agente tem o alcance do seu usuário.** O gate segue pedindo aprovação para comando de risco, mas o que passa sem precisar de aprovação não fica preso a uma pasta.
-</Warning>
-
-### Rodar sem o TYBA
-
-Dois jeitos, e os dois sobem o agente **sem gate**, como num terminal comum:
-
-- **`command claude`** pula a função e roda o binário direto.
-- **`claude` com qualquer argumento** — `claude --resume`, `claude -p "…"` — também sobe cru. Só o `claude` puro passa pelo gate: argumentos mudam como o agente sobe, e o TYBA não os repassa ao caminho protegido.
-
-Se o TYBA não consegue preparar a sessão — o app não responde, a pasta deixou de existir —, o `claude` sobe cru em vez de não subir: um terminal que se recusa a rodar o que você digitou está quebrado. Em todos esses casos o TYBA percebe o agente sem gate e avisa, como descrito abaixo.
-
-### Onde não vale
-
-- **Windows e macOS** — digitar `claude` no shell não passa pelo gate.
-- **fish, PowerShell e cmd** — a função só existe em bash e zsh.
-- **Shell integration desligada** — a função não é instalada, nem no zsh nem no bash.
-- **`codex`** — só o `claude` passa pelo gate quando digitado.
-
-## Agente sem gate: o TYBA percebe e avisa
-
-Quando um agente conhecido (`claude`, `codex`) começa a rodar **sem gate** dentro de uma sessão de shell, aparece uma **tarja âmbar no topo daquela sessão**:
-
-> ⚠ claude está rodando fora do TYBA. Reabrir aqui liga a inbox de aprovações e o sandbox.
-> **[Reabrir com gate]** **[Agora não]**
-
-A tarja é **por sessão**, não por janela: se você tem um split com dois shells, só o que está rodando o agente mostra o aviso.
-
-<Note>
-A detecção observa os processos do terminal — **não depende de shell integration**. Funciona com zsh, bash, fish, e com o `claude` instalado por qualquer caminho.
-</Note>
-
-## Reabrir com gate
-
-O botão faz o único caminho que existe para dar gate a um agente já rodando: **encerra o processo cru e sobe um novo, gerenciado, na mesma pasta**. Não há como injetar as proteções num processo que já nasceu — os hooks são lidos no boot do agente.
-
-Por isso ele pede confirmação antes. O que acontece:
-
-<Steps>
-<Step title="Confirmação">
-O TYBA avisa que vai encerrar o agente atual. Nada acontece sem o seu **ok**.
-</Step>
-<Step title="Encerramento cirúrgico">
-Só o agente morre — `SIGTERM`, um instante de espera, `SIGKILL` no que sobrar. **O seu shell sobrevive** e volta para o prompt.
-</Step>
-<Step title="Sessão gerenciada">
-Uma sessão nova sobe na **mesma pasta**, com inbox, sandbox e captura de subagentes.
-</Step>
-</Steps>
-
-<Warning>
-**A sessão nova começa sem histórico.** A conversa do agente cru não é transportada. O transcript continua no disco: dentro do agente novo, use `/resume` para retomar de onde parou.
-</Warning>
-
-### Quando não dá
-
-A pasta precisa ser um **repositório git**. Sessão gerenciada é repo-centrada — é o que dá o painel de git, o diff e o alcance da jaula. `claude` rodando numa pasta sem git mostra erro claro, e o aviso continua ali.
-
-## Agora não
-
-Esconde o aviso **para aquele processo**. Um agente novo no mesmo shell avisa de novo — e recarregar a janela traz o aviso de volta, de propósito: a sessão continua sem gate, e o TYBA não finge o contrário.
-
-O que **não** some é o selo **sem gate** no painel de sessões. Enquanto aquele agente estiver rodando sem proteção, o selo fica. Um `claude` que o TYBA subiu com gate não mostra o selo — com ou sem jaula.
-
-## O painel Agentes funciona nos dois casos
-
-Os subagentes de um `claude` digitado no shell aparecem no painel **Agentes** com ou sem gate. Com gate, eles chegam pelos hooks, como numa sessão de agente. Sem gate, o TYBA lê o transcript no disco — é a única proteção que sobrevive ao caminho cru, e ela é só de leitura: mostra o que está acontecendo, não intercepta nada.
+Para ter o aviso de pedido e o guarda-corpo também nele, o pane mostra o chip **Instalar plugin**: *"Este claude roda sem o plugin do TYBA. Instale para receber aviso quando ele pedir algo."* O plugin fica no seu Claude Code e só age dentro de um pane do TYBA. Ver [Como o TYBA fala com o agente](/pt-br/agente/hooks#o-plugin-para-o-claude-cru).
 
 ## Veja também
 
-- [Claude Code e Codex](/pt-br/agente/claude-code-e-codex) — como o TYBA sobe um agente gerenciado
-- [Shell integration](/pt-br/terminal/shell-integration) — o que ela injeta no shell, e como desligar
-- [Subagentes](/pt-br/agente/subagentes) — o painel Agentes e a árvore de execução
-- [Classificação de risco](/pt-br/seguranca/classificacao-de-risco) — o que o gate de aprovação segura
+- [Claude Code e Codex](/pt-br/agente/claude-code-e-codex): os agentes e o que a sessão mostra
+- [Shell integration](/pt-br/terminal/shell-integration): o que ela injeta no shell, e como desligar
+- [Subagentes](/pt-br/agente/subagentes): o painel Agentes
+- [O guarda-corpo](/pt-br/seguranca/classificacao-de-risco): o que é recusado sem perguntar
