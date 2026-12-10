@@ -1,106 +1,81 @@
 ---
 title: "Configuração do usuário"
 sidebarTitle: "~/.tyba/config.toml"
-description: "O arquivo que afrouxa a leitura do sandbox — um campo, e ele não faz o que parece em todo sistema."
+description: "Tema, fontes, ícone, escala, atalhos e a pasta das notas do Orbit num arquivo legível, que você edita na mão ou pela interface."
 ---
 
-O TYBA lê um arquivo de configuração da sua home:
+As preferências de aparência e de atalhos moram num arquivo da sua home:
 
 ```
 ~/.tyba/config.toml
 ```
 
-Ele **não é criado na instalação**. Se não existir, o TYBA usa os padrões e não reclama. Crie na mão quando precisar.
-
-O caminho é sempre `$HOME/.tyba/config.toml`, em qualquer sistema. Não há variação por plataforma — nem `%APPDATA%` no Windows.
+O caminho é sempre `$HOME/.tyba/config.toml`, em qualquer sistema.
 
 <Warning>
-No Windows, o TYBA exige que a variável `HOME` esteja definida e seja um caminho absoluto. Ela não cai para `%USERPROFILE%`. Sem `HOME`, sessões de agente falham antes de subir.
+No Windows, o TYBA exige que a variável `HOME` esteja definida e seja um caminho absoluto. Ela não cai para `%USERPROFILE%`.
 </Warning>
 
-## O arquivo inteiro
+## Interface e arquivo são a mesma coisa
 
-Hoje existe **um campo**:
+- O que você muda em **Configurações** é gravado nesse arquivo, preservando os seus comentários.
+- O que você edita na mão vale **na hora**, sem reiniciar: o TYBA observa o arquivo.
+- Ao atualizar de uma versão que guardava essas preferências no banco local, o TYBA gera o arquivo com o que você já tinha.
+
+## Os campos
 
 ```toml title="~/.tyba/config.toml"
-[sandbox]
-read_allow = [
-  "~/referencias",
-  "/opt/sdk-compartilhado",
-]
+[theme]
+mode = "system"        # dark, light ou system
+dark = "…"             # id do tema do modo escuro
+light = "…"            # id do tema do modo claro
+
+[font]
+ui = "grotesk"         # mono ou grotesk
+terminal = "jetbrains" # jetbrains (embarcada) ou system
+terminal_size = 13     # 10 a 20
+
+[appearance]
+app_icon = "blackout"
+ui_scale = 100         # 100, 110 ou 125
+
+[keybindings]
+toggleOrbit = "meta+shift+m"
+
+[orbit]
+notes_dir = ".tyba/notas"
 ```
 
-| Campo | Tipo | Padrão | O que faz |
-| --- | --- | --- | --- |
-| `sandbox.read_allow` | lista de strings | `[]` | Caminhos extras que o agente pode **ler** dentro do sandbox |
-
-Seções e chaves desconhecidas são ignoradas em silêncio — não há erro de campo extra.
-
-## Que caminho vale
-
-Cada entrada precisa ser **absoluta** ou começar com `~`:
-
-```toml
-read_allow = [
-  "~",                        # sua home inteira
-  "~/referencias",            # subpasta da home
-  "/opt/sdk-compartilhado",   # caminho absoluto
-]
-```
-
-Caminho relativo é recusado:
-
-```toml
-read_allow = ["./referencias"]   # ✗
-```
-
-```
-read_allow exige path absoluto ou ~/: ./referencias
-```
-
-## Quando a mudança pega
-
-O arquivo é lido **uma vez por sessão de agente**, no momento em que ela sobe. Não há watcher e não há hot reload.
-
-Na prática: você edita, salva, e a próxima sessão de agente que você criar já usa o valor novo. **Não precisa reiniciar o TYBA.** Sessões que já estão rodando seguem com o valor antigo até morrerem.
+| Campo | O que faz |
+| --- | --- |
+| `theme.mode` | Escuro, claro ou seguir o sistema. |
+| `theme.dark`, `theme.light` | O tema de cada modo. Ver [Temas](/pt-br/temas/os-temas). |
+| `font.ui` | A fonte da interface. |
+| `font.terminal` | A fonte do terminal e dos blocos: a JetBrains Mono que vem com o app, ou a mono do sistema. |
+| `font.terminal_size` | O tamanho da fonte do terminal. |
+| `appearance.app_icon` | O ícone do app: `blackout`, `aurora`, `filamento`, `assinatura`, `fosforo`, `violeta`, `grafite` ou `papel`. |
+| `appearance.ui_scale` | A escala da interface, em %. |
+| `keybindings.<ação>` | Um atalho por ação, como `meta+shift+m` ou `ctrl+alt+m`. O mesmo que [Configurações → Atalhos](/pt-br/interface/atalhos) grava. |
+| `orbit.notes_dir` | A pasta das [notas do Orbit](/pt-br/orbit/notas), relativa à pasta do grafo. Sem `..` e sem caminho absoluto. |
 
 ## Quando o arquivo está errado
 
-<Warning>
-TOML malformado ou caminho relativo **derruba a criação da sessão de agente**. O TYBA não cai para o padrão — ele falha, com a mensagem apontando o erro.
-</Warning>
+O arquivo nunca derruba o app.
 
-```
-~/.tyba/config.toml inválido: expected an equals, found a newline at line 2
-```
+- **Valor fora do tipo ou da faixa** (um tamanho 40, um modo `azul`): vira aviso, e aquele campo cai para o padrão.
+- **Seção ou chave desconhecida:** vira aviso e é ignorada.
+- **TOML quebrado:** vira aviso, e o TYBA segue com o último estado bom até você corrigir. Ele não reescreve o arquivo.
 
-Isso é deliberado: um arquivo de sandbox que não parseia é ambíguo demais para adivinhar. Arquivo **ausente** é diferente de arquivo **quebrado** — ausente é o caso normal e não dá erro.
+## `read_allow`: leitura a mais para os language servers
 
-## O que ele não consegue afrouxar
-
-`read_allow` **não abre seus segredos**. As negações são aplicadas depois de qualquer permissão e vencem sempre:
-
-```
-~/.ssh   ~/.aws   ~/.gnupg   ~/.kube
-~/.config/gcloud   ~/.config/gh   ~/.docker
+```toml
+[sandbox]
+read_allow = ["~/referencias", "/opt/sdk-compartilhado"]
 ```
 
-Mesmo `read_allow = ["~"]` — sua home inteira — deixa esses caminhos ilegíveis para o agente. Não há configuração que reverta isso.
-
-## Ele não faz nada no Windows
-
-<Warning>
-No Windows este campo é aceito, validado e **descartado**. Ele não tem efeito nenhum.
-</Warning>
-
-Isso não é um furo, é uma consequência de como cada sistema contém a leitura:
-
-- **macOS e Linux** — a leitura é **fechada por padrão**. `read_allow` é o que abre exceções. Sem ele, o agente não lê o caminho.
-- **Windows** — a leitura é **aberta por padrão**, e só uma lista de segredos conhecidos é fechada. Não existe o que abrir: o que `read_allow` concederia já está concedido.
-
-O campo é inerte ali porque não há tranca para afrouxar. Se você usa Windows, leia [Plataformas](/pt-br/seguranca/plataformas) — a diferença é maior que este campo e vale entender.
+Os agentes rodam livres e não leem esta seção. Quem lê são os [language servers](/pt-br/arquivos/language-server) do painel de arquivos, que rodam encaixotados: cada entrada é um caminho a mais que eles podem ler. Cada entrada precisa ser absoluta ou começar com `~`.
 
 ## Veja também
 
-- [Configuração do repositório](/pt-br/configuracao/repositorio) — o outro `.tyba/config.toml`, com regras bem diferentes
-- [Plataformas](/pt-br/seguranca/plataformas) — o que o sandbox garante em cada sistema
+- [Configuração do repositório](/pt-br/configuracao/repositorio): o `.tyba/config.toml` de cada projeto, com regras diferentes
+- [Atalhos](/pt-br/interface/atalhos): os nomes das ações
