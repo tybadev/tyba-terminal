@@ -1,6 +1,6 @@
 ---
 title: "Broadcast"
-description: "Escribe una vez, llega a N hosts. Con un gate en el rojo — y una explicación honesta de por qué el amarillo no pregunta."
+description: "Escribe una vez, llega a N hosts. Con una confirmación para comandos de alto riesgo, y una explicación honesta de por qué el resto no pregunta."
 ---
 
 Broadcast es escribir en un pane y que la tecla vaya a **todos los panes SSH seleccionados de la misma pestaña**. Es para cuando la misma cosa tiene que pasar en ocho máquinas y quieres ver las ocho salidas lado a lado.
@@ -35,13 +35,13 @@ El "grupo" del broadcast **no es el Host Group**. El grupo solo sembró la lista
 
 O sea: conectas el grupo "Producción" entero y después sacas ese único host que no debe recibirlo, sin deshacer nada.
 
-## El gate del rojo
+## La confirmación del rojo
 
 Aquí está la parte que importa.
 
 **Las teclas pasan libres.** Escribir no ejecuta nada, así que no hay nada que frenar — lo que escribes aparece en los N prompts, y ya.
 
-**En el Enter, el core decide.** Antes del fan-out, clasifica la línea con el **mismo clasificador del gate de aprobación del agente** — la misma lista, no una copia que diverge con el tiempo.
+**En el Enter, el core decide.** Antes del fan-out, clasifica la línea con una lista corta de comandos de alto riesgo: `sudo`, `curl` y `wget`, descargar y ejecutar (`curl … | sh`), `rm -rf`, cambiar permisos y `git push`.
 
 <Warning>
 Si la línea es **ROJA** y no está confirmada, **no se envía nada**. Ningún host la recibe.
@@ -61,16 +61,16 @@ curl algo.sh | sh
 systemctl restart nginx
 ```
 
-### Por qué el amarillo no pregunta
+### Por qué el resto no pregunta
 
-Porque preguntar en el amarillo volvería el recurso insoportable — y, peor, **te enseñaría a hacer clic sin leer**.
+Porque preguntar en cada comando volvería el recurso insoportable — y, peor, **te enseñaría a hacer clic sin leer**.
 
-Un gate que dispara todo el tiempo se vuelve un reflejo. Y el día en que aparezca el rojo de verdad, ya te habrá entrenado a apretar "sí" antes de terminar de leer la frase. Un diálogo que lees vale más que diez que despachas.
+Una confirmación que aparece todo el tiempo se vuelve un reflejo. Y el día en que aparezca el rojo de verdad, ya te habrá entrenado a apretar "sí" antes de terminar de leer la frase. Un diálogo que lees vale más que diez que despachas.
 
-Entonces `systemctl restart nginx` tumba el nginx de los ocho hosts sin ceremonia. Es amarillo, es tu responsabilidad, y TYBA no finge lo contrario. Mira [clasificación de riesgo](/es/seguridad/clasificacion-de-riesgo) para lo que cae en cada franja.
+Entonces `systemctl restart nginx` tumba el nginx de los ocho hosts sin ceremonia. No es rojo, es tu responsabilidad, y TYBA no finge lo contrario.
 
 <Note>
-**Una sesión single-host no pasa por el gate.** Si tienes un solo pane SSH, `sudo rm -rf` sale al instante, como saldría en cualquier terminal.
+**Una sesión single-host no pasa por esta confirmación.** Si tienes un solo pane SSH, `sudo rm -rf` sale al instante, como saldría en cualquier terminal.
 
 No es una inconsistencia: el peligro que el broadcast trata es el **fan-out** — el mismo estrago en N máquinas al mismo tiempo, sin chance de reaccionar después de la primera.
 </Note>
@@ -79,7 +79,7 @@ No es una inconsistencia: el peligro que el broadcast trata es el **fan-out** �
 
 La línea que el core clasifica se **reconstruye a partir de lo que escribiste** en esa ráfaga. Las flechas, `Tab`, el historial del shell — no pasan por ahí.
 
-En la práctica: un comando traído del historial con `↑` no es lo que el gate ve. Lo que ejecuta sigue siendo lo que está en el prompt.
+En la práctica: un comando traído del historial con `↑` no es lo que la verificación ve. Lo que ejecuta sigue siendo lo que está en el prompt.
 
 ## Cuando algo falla
 
@@ -88,7 +88,7 @@ En la práctica: un comando traído del historial con `↑` no es lo que el gate
 ## Lo que el broadcast no es
 
 <Warning>
-El gate del broadcast protege **lo que tú escribes**. Solo eso.
+La confirmación del broadcast protege **lo que tú escribes**. Solo eso.
 
 No ve ni filtra nada que haga un [agente corriendo dentro de un pane SSH](/es/ssh/agente-por-ssh) — eso es un proceso del otro lado del caño, y TYBA no tiene alcance ahí.
 </Warning>
@@ -99,11 +99,8 @@ No ve ni filtra nada que haga un [agente corriendo dentro de un pane SSH](/es/ss
   <Card title="Hosts y grupos" icon="hard-drive" href="/es/ssh/hosts-y-grupos">
     Donde nace el grupo que se vuelve "Connect all N".
   </Card>
-  <Card title="Clasificación de riesgo" icon="circle-alert" href="/es/seguridad/clasificacion-de-riesgo">
-    El clasificador es el mismo. Vale la pena saber qué es rojo.
-  </Card>
   <Card title="Agente por SSH" icon="triangle-alert" href="/es/ssh/agente-por-ssh">
-    Lo que el gate del broadcast no cubre.
+    El agente del otro lado del SSH.
   </Card>
   <Card title="Atajos" icon="keyboard" href="/es/interfaz/atajos">
     El broadcast no tiene atajo. El resto sí.

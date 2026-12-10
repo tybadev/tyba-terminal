@@ -53,7 +53,7 @@ El botón a la derecha de la franja le pasa el problema al agente.
 Monta un prompt con la operación, los dos lados, la lista de archivos con sus códigos, y una instrucción explícita de preservar la intención de los dos lados y quitar los marcadores. Entonces:
 
 - **¿Hay una sesión de agente viva en la carpeta?** El prompt va a su composer.
-- **¿No?** TYBA levanta una sesión de agente **en esa carpeta** — con sandbox y con el gate de aprobación — y el prompt va a su composer.
+- **¿No?** TYBA abre una sesión de agente **en esa carpeta** y el prompt va a su composer. El agente corre libre, como los otros: pide permiso en su propio prompt.
 
 <Note>
 **El prompt se escribe, no se envía.** Se queda en el composer, escrito, esperando tu `↵`. Es a propósito, y el prompt es de una sola línea por el mismo motivo: un pegado multilínea se convierte en el chip `[Pasted text]` del composer, y no podrías leer lo que vas a mandar antes de mandarlo.
@@ -65,7 +65,7 @@ El final del prompt cambia según la operación:
 - **Rebase / cherry-pick** — el agente resuelve y ejecuta `--continue` hasta que la operación termina, sin crear commits más allá de los que la propia operación replica.
 
 <Warning>
-Una sesión de agente abierta en la carpeta conflictuada ve esa carpeta. Si el conflicto está en **tu repositorio principal** y no en un worktree, es tu copia de trabajo lo que el agente está editando — con aprobación en el inbox, pero dentro de ella. El worktree existe justamente para que eso no pase sin que tú lo elijas.
+Una sesión de agente abierta en la carpeta conflictuada ve esa carpeta. Si el conflicto está en **tu repositorio principal** y no en un worktree, es tu copia de trabajo lo que el agente está editando. El worktree existe justamente para que eso no pase sin que tú lo elijas.
 </Warning>
 
 ## El último paso es tuyo
@@ -92,7 +92,7 @@ Cuando la operación termine, el marcador desaparece del git-dir y la franja des
   <Card title="Branches" icon="git-branch" href="/es/git/branches">
     Cambiar de branch, fetch, y lo que el picker rechaza.
   </Card>
-  <Card title="Clasificación de riesgo" icon="shield" href="/es/seguridad/clasificacion-de-riesgo">
-    Lo que el agente hace solo mientras resuelve.
+  <Card title="La baranda" icon="shield" href="/es/seguridad/clasificacion-de-riesgo">
+    Lo que el agente no hace, ni resolviendo un conflicto.
   </Card>
 </CardGroup>

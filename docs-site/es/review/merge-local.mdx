@@ -79,7 +79,7 @@ Con el merge trabado por conflicto, el diálogo ofrece **Resolve with agent**. H
 ```mermaid
 flowchart LR
     A["<b>base</b><br/>main"] -->|"git merge --no-edit"| B["<b>worktree de la sesión</b><br/>para en el conflicto"]
-    B --> C["<b>el agente resuelve</b><br/>en su propia jaula"]
+    B --> C["<b>el agente resuelve</b><br/>en el worktree de la sesión"]
     C --> D["<b>merge local</b><br/>ahora limpio"]
 ```
 

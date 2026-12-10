@@ -36,7 +36,7 @@ La descarga está **pineada**: la versión y el checksum vienen atados a cada re
 
 Un language server no es pasivo: ejecuta código del proyecto que indexa. El `rust-analyzer` corre `build.rs` y proc macros; el `tsserver` carga plugins declarados en el `package.json`. En un worktree de agente, ese "código del proyecto" es código que escribió el agente — posiblemente bajo prompt injection.
 
-Por eso el server levanta **dentro de la misma jaula** que el resto de TYBA usa para los agentes: sin red, sin escribir fuera del workspace. Lo notás en dos cosas — pidió consentimiento para descargar por seguridad (la descarga ocurre en el core, no en el server aislado), y es por eso que el server no alcanza internet. Ningún editor del mercado enjaula al language server que corre; acá corre contenido.
+Por eso el server levanta **dentro de una jaula del sistema**: sin red, sin escribir fuera del workspace. Lo notás en dos cosas — pidió consentimiento para descargar por seguridad (la descarga ocurre en el core, no en el server aislado), y es por eso que el server no alcanza internet. Ningún editor del mercado enjaula al language server que corre; acá corre contenido.
 
 <Note>
 **En Windows, el LSP no levanta en esta versión.** El resto del panel — árbol, viewer, edición, git, fuzzy finder — funciona normal; solo la inteligencia de lenguaje queda afuera en Windows por ahora. En macOS y Linux funciona.

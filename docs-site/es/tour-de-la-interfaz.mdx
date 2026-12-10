@@ -85,25 +85,19 @@ Una franja fina arriba. De izquierda a derecha:
 | **Containers** | Solo con Docker. Punto verde = hay un contenedor corriendo; rojo = el daemon está caído. |
 | **View changes** | Abre el diff. Se pone ámbar cuando hay algo sin commitear. |
 | **Open project folder** | `⌘O` / `Ctrl+Shift+O`. |
-| **Notifications** | El inbox. |
+| **Notifications** | La lista de avisos. |
 | **Account** | Menú con *Settings* y *About Tyba*. |
 
-## El inbox
+## Notifications
 
-El icono de bandeja en el encabezado, con un contador violeta cuando hay algo pendiente. Es por donde pasan las **aprobaciones de agente**.
+El ícono de bandeja en el encabezado, con un contador cuando algo te necesita. Arriba, lo que **Needs you** (un agente pidiendo permiso, con una pregunta o detenido esperando); abajo, turnos terminados, fallos, avisos de límite de uso y el historial de pedidos.
 
-Cada ítem muestra el riesgo, el comando, la sesión y la carpeta — y hacer clic en la fila de la sesión te lleva hasta ella. Los botones son los mismos del toast y de la cola de agentes: *Approve*, *Always allow* cuando el riesgo lo permite, *Deny*, y *No, and tell it what to do*, que abre un campo para decirle al agente qué hacer en su lugar. La decisión es la misma, la tomes donde la tomes.
+**Go** lleva a la sesión. Siempre respondes en el prompt del agente: [nada se aprueba desde el aviso](/es/agente/notificaciones).
 
-Con el inbox abierto, los toasts de las aprobaciones que muestra salen de la pantalla: cada pedido queda **en un solo lugar** para que actúes.
-
-<Warning>
-**Una acción roja pide dos clics.** Aprobar un comando de riesgo alto cambia el botón a *Confirm* — solo el segundo clic lo resuelve. Y el rojo [nunca tiene "Always"](/es/seguridad/clasificacion-de-riesgo#lo-que-siempre-significa-realmente).
-</Warning>
-
-Vacío, dice: *All caught up. Agent session notifications arrive here.* Cuando la última aprobación desaparece, se cierra solo.
+Vacío, dice: *All caught up. Agent session notifications arrive here.*
 
 <Note>
-**El inbox no tiene atajo.** Solo el clic en el icono lo abre.
+**Las notificaciones no tienen atajo.** Solo el clic en el ícono las abre. Para saltar directo a la sesión del último aviso: `⌘⇧O` / `Ctrl+Alt+Shift+O`.
 </Note>
 
 ## La barra de chips
