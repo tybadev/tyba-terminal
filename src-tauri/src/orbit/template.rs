@@ -24,6 +24,10 @@ use super::{
     ServiceSource,
 };
 
+/// A biblioteca de moldes mudou (guardar, renomear, apagar, papel renomeado):
+/// toda janela com a gaveta relê a lista.
+pub const EVENT_TEMPLATES_CHANGED: &str = "orbit://templates-changed";
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TemplateError {
     #[error("molde sem nome")]
@@ -439,6 +443,13 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    /// A tela escuta o mesmo nome de evento que o core emite.
+    #[test]
+    fn the_screen_listens_to_the_templates_changed_event() {
+        let src = include_str!("../../../src/lib/orbitTemplate.ts");
+        assert!(src.contains(&format!("\"{EVENT_TEMPLATES_CHANGED}\"")));
+    }
     use crate::orbit::{validate_graph, EdgeKind, NodeKind, OutputKind, Runner, Size};
 
     fn node(id: &str, x: f64, y: f64, kind: NodeKind) -> Node {

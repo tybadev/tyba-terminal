@@ -204,6 +204,7 @@ import {
   deleteTemplate,
   listTemplates,
   mergeApplied,
+  onTemplatesChanged,
   renameTemplate,
   saveTemplate,
   selectionOf,
@@ -1023,7 +1024,8 @@ function OrbitInner({
 
   // ------------------------------------------------------------ moldes (B4)
 
-  // A biblioteca é da máquina: lê ao abrir a tela e de novo ao abrir a gaveta.
+  // A biblioteca é da máquina: lê ao abrir a tela, ao abrir a gaveta e
+  // quando ela muda em qualquer janela (o evento do core).
   const [templates, setTemplates] = useState<Template[]>([]);
   const moldsOpen = showMolds !== null;
   useEffect(() => {
@@ -1031,6 +1033,16 @@ function OrbitInner({
       .then(setTemplates)
       .catch(() => {});
   }, [moldsOpen]);
+  useEffect(() => {
+    const off = onTemplatesChanged(() => {
+      void listTemplates()
+        .then(setTemplates)
+        .catch(() => {});
+    });
+    return () => {
+      void off.then((f) => f()).catch(() => {});
+    };
+  }, []);
   const byName = (list: Template[]) =>
     [...list].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
 

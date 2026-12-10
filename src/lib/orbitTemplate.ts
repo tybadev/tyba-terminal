@@ -4,6 +4,7 @@
 // guarda e aplica o molde é o core (`orbit/template.rs`).
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import type { Graph, NodeKind, OrbitEdge, OrbitGroup, OrbitNode } from "./orbit";
 
@@ -68,6 +69,11 @@ export function mergeApplied<N extends { id: string }, E extends { id: string; s
 }
 
 export const listTemplates = () => invoke<Template[]>("orbit_list_templates");
+
+/** A biblioteca mudou em qualquer janela (`template::EVENT_TEMPLATES_CHANGED`). */
+export const ORBIT_TEMPLATES_CHANGED = "orbit://templates-changed";
+export const onTemplatesChanged = (handler: () => void) =>
+  listen(ORBIT_TEMPLATES_CHANGED, () => handler());
 
 /** O core lê o grafo do banco: quem chama grava o que está no debounce antes. */
 export const saveTemplate = (graphId: string, nodeIds: readonly string[], name: string) =>
