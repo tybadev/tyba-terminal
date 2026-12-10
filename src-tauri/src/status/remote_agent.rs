@@ -33,9 +33,37 @@ pub struct RemoteEvent {
     pub tool_name: Option<String>,
     pub subagent: bool,
     pub summary: Option<String>,
+    /// As três marcas do `Stop` (sim/não). Daemon anterior não manda:
+    /// `false`, o fim de turno de antes.
+    pub has_background_tasks: bool,
+    pub has_session_crons: bool,
+    pub stop_hook_active: bool,
+}
+
+/// O que um `Stop` remoto do agente principal significa para o turno: a
+/// mesma regra do `stop_outcome` local (`agent::session`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopOutcome {
+    /// Fim de turno: `Idle` e aviso "terminou".
+    End,
+    /// Ficou Bash em background ou cron agendado; o claude acorda sozinho.
+    /// Segue `Running`, sem aviso; o próximo `Stop` sem pendência fecha.
+    Pause,
+    /// `stop_hook_active`: fecha o turno, só sem o aviso "terminou".
+    EndQuiet,
 }
 
 impl RemoteEvent {
+    fn stop_outcome(&self) -> StopOutcome {
+        if self.has_background_tasks || self.has_session_crons {
+            StopOutcome::Pause
+        } else if self.stop_hook_active {
+            StopOutcome::EndQuiet
+        } else {
+            StopOutcome::End
+        }
+    }
+
     /// Limpa os quatro campos de texto. `None` quando o nome do evento não
     /// sobra (vazio depois da limpeza).
     pub fn clean(
@@ -51,6 +79,9 @@ impl RemoteEvent {
             tool_name: tool_name.and_then(clean_ident),
             subagent,
             summary: summary.and_then(clean_summary),
+            has_background_tasks: false,
+            has_session_crons: false,
+            stop_hook_active: false,
         })
     }
 }
@@ -252,8 +283,15 @@ pub fn step(
     // Nos outros replays a contagem em memória fica; zerá-la faria o
     // primeiro `SubagentStop` ao vivo, com 2 ou mais subagentes, virar um
     // "terminou" falso.
+    let stop = if ev.hook_event_name == "Stop" && !ev.subagent {
+        ev.stop_outcome()
+    } else {
+        StopOutcome::End
+    };
+    // O `Stop` em pausa não fecha o turno: não zera.
     if replay
         && !ev.subagent
+        && stop != StopOutcome::Pause
         && matches!(
             ev.hook_event_name.as_str(),
             "Stop" | "StopFailure" | "SessionEnd"
@@ -282,6 +320,14 @@ pub fn step(
                 st.subagents_working = false;
             }
         }
+        // Pendência em background: como o local, nem `Idle` nem aviso, e
+        // sem resumo segurado (o turno ainda não acabou).
+        Some(AgentSignal::TurnEnded) if stop == StopOutcome::Pause => {
+            // Prompt aberto continua mandando (`status_on_held_stop` local).
+            if !st.waiting() {
+                st.status = SessionStatus::Running;
+            }
+        }
         Some(AgentSignal::TurnEnded) if st.subagents > 0 => {
             st.status = SessionStatus::Running;
             st.subagents_working = true;
@@ -292,9 +338,11 @@ pub fn step(
                 summary: ev.summary.clone(),
             };
             st.subagents_working = false;
-            notice = Some(Notice::TurnEnded {
-                summary: ev.summary.clone(),
-            });
+            if stop == StopOutcome::End {
+                notice = Some(Notice::TurnEnded {
+                    summary: ev.summary.clone(),
+                });
+            }
         }
         Some(AgentSignal::TurnFailed) => {
             let reason = crate::agent::usage::stop_failure_reason(ev.summary.as_deref());
@@ -405,6 +453,65 @@ mod tests {
             notices.extend(notice);
         }
         (st, notices)
+    }
+
+    #[test]
+    fn a_stop_with_background_work_pauses_without_notice() {
+        for mark in [
+            (|e: &mut RemoteEvent| e.has_background_tasks = true) as fn(&mut RemoteEvent),
+            |e: &mut RemoteEvent| e.has_session_crons = true,
+        ] {
+            let (st, notices) = run(&[ev("UserPromptSubmit"), with("Stop", mark)]);
+            let st = st.unwrap();
+            assert_eq!(st.status, SessionStatus::Running);
+            assert!(!st.unseen);
+            assert!(notices.is_empty(), "{notices:?}");
+            // O `Stop` seguinte, sem pendência, fecha o turno e avisa.
+            let (st, notice) = step(Some(&st), &ev("Stop"), false);
+            assert_eq!(st.unwrap().status, SessionStatus::Idle { summary: None });
+            assert_eq!(notice, Some(Notice::TurnEnded { summary: None }));
+        }
+    }
+
+    #[test]
+    fn a_paused_stop_keeps_an_open_prompt() {
+        let ask = with("PermissionRequest", |e| e.tool_name = Some("Bash".into()));
+        let paused = with("Stop", |e| e.has_background_tasks = true);
+        let (st, _) = run(&[ev("UserPromptSubmit"), ask, paused]);
+        assert!(st.unwrap().waiting());
+    }
+
+    #[test]
+    fn a_stop_hook_continuation_ends_the_turn_quietly() {
+        let quiet = with("Stop", |e| {
+            e.stop_hook_active = true;
+            e.summary = clean_summary("Pronto.");
+        });
+        let (st, notices) = run(&[ev("UserPromptSubmit"), quiet]);
+        assert_eq!(
+            st.unwrap().status,
+            SessionStatus::Idle {
+                summary: Some("Pronto.".into())
+            }
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        // Pendência vence o `stop_hook_active`, como no local.
+        let both = with("Stop", |e| {
+            e.stop_hook_active = true;
+            e.has_background_tasks = true;
+        });
+        let (st, _) = run(&[ev("UserPromptSubmit"), both]);
+        assert_eq!(st.unwrap().status, SessionStatus::Running);
+    }
+
+    #[test]
+    fn a_stop_without_the_marks_ends_as_before() {
+        // Daemon anterior: as marcas não vêm, `clean` as deixa `false`.
+        let stop = ev("Stop");
+        assert!(!stop.has_background_tasks && !stop.has_session_crons && !stop.stop_hook_active);
+        let (st, notices) = run(&[ev("UserPromptSubmit"), stop]);
+        assert_eq!(st.unwrap().status, SessionStatus::Idle { summary: None });
+        assert_eq!(notices, vec![Notice::TurnEnded { summary: None }]);
     }
 
     #[test]

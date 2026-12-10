@@ -151,7 +151,24 @@ pub fn event_from_payload(payload: &serde_json::Value) -> Option<crate::protocol
         "Notification" => text("message").and_then(clip_summary),
         _ => None,
     };
+    // As três marcas do `Stop` (dono, 2026-12-10): só sim/não, nunca a
+    // lista de tarefas ou crons. A mesma leitura do `stop_outcome` do app.
+    let is_stop = hook_event_name == "Stop";
+    let pending = |key: &str| {
+        is_stop
+            && payload
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+    };
     Some(AgentEvent {
+        has_background_tasks: pending("background_tasks"),
+        has_session_crons: pending("session_crons"),
+        stop_hook_active: is_stop
+            && payload
+                .get("stop_hook_active")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true),
         hook_event_name,
         notification_type,
         tool_name: name("tool_name"),
@@ -329,6 +346,9 @@ mod tests {
                 tool_name: Some("mcp__srv__tool".into()),
                 subagent: false,
                 summary: None,
+                has_background_tasks: false,
+                has_session_crons: false,
+                stop_hook_active: false,
             }
         );
         assert_clean(&event);
@@ -351,6 +371,52 @@ mod tests {
         })))
         .unwrap();
         assert_eq!(blank.summary, None);
+    }
+
+    #[test]
+    fn stop_carries_only_yes_or_no_for_its_three_marks() {
+        let event = event_from_payload(&payload(json!({
+            "hook_event_name": "Stop",
+            "stop_hook_active": true,
+            "background_tasks": [{"id": "bg-1", "command": "bun run dev"}],
+            "session_crons": [{"id": "cron-1", "prompt": "olhar o CI"}],
+        })))
+        .unwrap();
+        assert!(event.has_background_tasks && event.has_session_crons && event.stop_hook_active);
+        assert_clean(&event);
+        let wire = serde_json::to_string(&event).unwrap();
+        for leak in ["bg-1", "bun run dev", "cron-1", "olhar o CI"] {
+            assert!(!wire.contains(leak), "{wire}");
+        }
+        // Lista vazia, falso ou ausente: as marcas ficam `false` e não vão.
+        for raw in [
+            json!({"hook_event_name": "Stop", "background_tasks": [], "session_crons": [],
+                   "stop_hook_active": false}),
+            json!({"hook_event_name": "Stop"}),
+        ] {
+            let event = event_from_payload(&payload(raw)).unwrap();
+            assert!(!event.has_background_tasks && !event.has_session_crons);
+            assert!(!event.stop_hook_active);
+            let wire = serde_json::to_string(&event).unwrap();
+            assert!(
+                !wire.contains("has_") && !wire.contains("stop_hook"),
+                "{wire}"
+            );
+        }
+        // Só o `Stop` leva as marcas.
+        let sub = event_from_payload(&payload(json!({
+            "hook_event_name": "SubagentStop", "stop_hook_active": true,
+            "background_tasks": [{"id": "bg-1"}],
+        })))
+        .unwrap();
+        assert!(!sub.has_background_tasks && !sub.stop_hook_active);
+    }
+
+    #[test]
+    fn a_frame_without_the_marks_still_decodes() {
+        let old: crate::protocol::AgentEvent =
+            serde_json::from_str(r#"{"hook_event_name":"Stop","summary":"ok"}"#).unwrap();
+        assert!(!old.has_background_tasks && !old.has_session_crons && !old.stop_hook_active);
     }
 
     #[test]

@@ -1186,6 +1186,9 @@ mod tests {
             tool_name: Some("Bash".into()),
             subagent: false,
             summary: Some(format!("n{n}")),
+            has_background_tasks: false,
+            has_session_crons: false,
+            stop_hook_active: false,
         }
     }
 
