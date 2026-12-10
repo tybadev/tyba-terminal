@@ -633,7 +633,26 @@ mod imp {
     }
 }
 
+/// `[security] git_jail` do `config.toml`, aplicado a cada leitura do
+/// arquivo. Ligado até o config dizer o contrário.
+static ALWAYS_CAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_always_caged(on: bool) {
+    ALWAYS_CAGED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// O valor de `security.git_jail`: só `false` desliga. Ausente ou ilegível
+/// fica ligado — desligar a defesa tem de ser escolha explícita.
+pub fn always_caged_from(value: Option<&str>) -> bool {
+    value != Some("false")
+}
+
 pub fn wrap(git: Command, profile: GitProfile, repo: &Path, extra: &[PathBuf]) -> Command {
+    // O dono desligou (`[security] git_jail = false`): volta ao detector, que
+    // ainda enjaula o repositório com config perigosa que ele vê.
+    if !ALWAYS_CAGED.load(std::sync::atomic::Ordering::Relaxed) {
+        return wrap_detected(git, profile, repo, extra);
+    }
     // `push`/`fetch` não rodam filtro de conteúdo do worktree — não são o vetor
     // do #42 — e precisam de rede + credencial (SSH/creds), que uma jaula
     // arriscaria quebrar sem ganho no escopo desta defesa. O vetor próprio deles
@@ -673,6 +692,14 @@ pub fn wrap_detected(git: Command, profile: GitProfile, repo: &Path, extra: &[Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_jail_turns_off_only_on_an_explicit_false() {
+        assert!(always_caged_from(None));
+        assert!(always_caged_from(Some("true")));
+        assert!(always_caged_from(Some("sim")));
+        assert!(!always_caged_from(Some("false")));
+    }
 
     #[test]
     fn cheap_git_dir_reads_dir_and_pointer() {

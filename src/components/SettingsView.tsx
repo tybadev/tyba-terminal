@@ -204,6 +204,8 @@ function launchHint(config: LaunchConfig, t: ReturnType<typeof useTranslation>["
   });
 }
 
+const GIT_JAIL_KEY = "security.git_jail";
+
 /** As regras que o core impõe e que nenhuma configuração desliga. */
 const SECURITY_RULES = ["cfgRuleMain", "cfgRuleSecrets", "cfgRuleKill"];
 
@@ -216,9 +218,14 @@ function SecuritySection() {
   // Quem aprovou qual `.tyba/config.toml` (o core guarda o consentimento).
   const [approved, setApproved] = useState<ApprovedRepoConfig[] | null>(null);
   const [showApproved, setShowApproved] = useState(false);
+  // `[security] git_jail`: ausente é ligada; só `false` desliga.
+  const [gitJail, setGitJail] = useState(true);
   useEffect(() => {
     void listApprovedConfigs()
       .then(setApproved)
+      .catch(() => {});
+    void getPref(GIT_JAIL_KEY)
+      .then((v) => setGitJail(v !== "false"))
       .catch(() => {});
   }, []);
   return (
@@ -266,6 +273,17 @@ function SecuritySection() {
           <SettingButton onClick={() => setShowApproved((v) => !v)} aria-expanded={showApproved}>
             {showApproved ? t("cfgRepoApprovedHide") : t("cfgRepoApprovedShow")}
           </SettingButton>
+        </SettingLine>
+        <SettingLine label={t("cfgGitJail")} hint={t(gitJail ? "cfgGitJailHint" : "cfgGitJailOffHint")}>
+          <Switch
+            checked={gitJail}
+            aria-label={t("cfgGitJail")}
+            onCheckedChange={(c) => {
+              const prev = gitJail;
+              setGitJail(c);
+              void setPref(GIT_JAIL_KEY, c ? "true" : "false").catch(() => setGitJail(prev));
+            }}
+          />
         </SettingLine>
       </SettingGroup>
     </>
@@ -315,7 +333,7 @@ const searchKeys = (): Record<Section, string[]> => ({
   ],
   notifications: [...NOTIFY_KINDS.map((k) => NOTIFY_LABELS[k.id] ?? k.label), "cfgSoundWhen", "cfgSoundWhich", "cfgMacos"],
   integrations: ["cfgClaudeCode", "cfgDocker", "cfgGroupSsh", "sshTypedDetect", "sshTypedWhen", "cfgEditor", "cfgFileLinks"],
-  security: [...SECURITY_RULES, "cfgRuleFree", "cfgRepoConfig"],
+  security: [...SECURITY_RULES, "cfgRuleFree", "cfgRepoConfig", "cfgGitJail"],
   shortcuts: Object.values(ACTION_LABEL_KEYS),
   about: ["version", "aboutDiagnostics", "aboutDocs", "aboutWhatChanged"],
 });
