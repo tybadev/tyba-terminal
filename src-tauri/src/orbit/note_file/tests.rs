@@ -824,7 +824,10 @@ fn symlinked_notes_dir_is_refused_visibly_and_nothing_is_written_outside() {
     let NoteStatus::Error { message } = f.state("n") else {
         panic!("{:?}", f.state("n"))
     };
-    assert!(message.starts_with('{'), "a tela recebe o código: {message}");
+    assert!(
+        message.starts_with('{'),
+        "a tela recebe o código: {message}"
+    );
     assert!(plain(&message).starts_with(".tyba/notas:"), "{message}");
     assert!(!message.contains(&*f.root.to_string_lossy()), "{message}");
     assert!(matches!(&f.take_events()[..], [NoteEvent::Error { .. }]));
