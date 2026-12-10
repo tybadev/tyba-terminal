@@ -824,7 +824,11 @@ fn symlinked_notes_dir_is_refused_visibly_and_nothing_is_written_outside() {
     let NoteStatus::Error { message } = f.state("n") else {
         panic!("{:?}", f.state("n"))
     };
-    assert!(message.starts_with(".tyba/notas:"), "{message}");
+    assert!(
+        message.starts_with('{'),
+        "a tela recebe o código: {message}"
+    );
+    assert!(plain(&message).starts_with(".tyba/notas:"), "{message}");
     assert!(!message.contains(&*f.root.to_string_lossy()), "{message}");
     assert!(matches!(&f.take_events()[..], [NoteEvent::Error { .. }]));
     let saved = f.owner_save(with_text(&g, "n", "editado"), &[]);
@@ -1479,4 +1483,46 @@ fn a_file_that_comes_back_unchanged_emits_changed() {
     assert!(!f.files.is_missing("g", "n"));
     f.rescan();
     assert!(f.take_events().is_empty(), "um aviso só");
+}
+
+/// Erro de nota que chega à tela é `AppError` em JSON (o front traduz pelo
+/// código); quem não é tela (o agente) recebe a frase em pt-BR.
+#[test]
+fn note_errors_reach_the_screen_as_codes_and_the_agent_as_text() {
+    let e = ui_err("too_big", "a nota passa de 1 KiB".into(), &[("kib", "1")]);
+    let v: serde_json::Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(v["code"], "orbit_note.too_big");
+    assert_eq!(v["params"]["kib"], "1");
+    assert_eq!(plain(&e), "a nota passa de 1 KiB");
+    assert_eq!(plain("texto solto"), "texto solto");
+    let d: serde_json::Value = serde_json::from_str(&to_ui("de fora".into())).unwrap();
+    assert_eq!(d["code"], "orbit_note.detail");
+    assert_eq!(to_ui(e.clone()), e);
+
+    // A recusa ao agente é frase, não JSON.
+    let f = fx();
+    f.owner_save(f.graph(vec![note("n", "Plano", "v1")]), &[]);
+    let before = f.saved();
+    f.write("plano.md", "fora");
+    let mut agent = with_text(&before, "n", "do agente");
+    let err = f.core_save(&before, &mut agent).unwrap_err();
+    assert!(!err.starts_with('{'), "{err}");
+}
+
+/// Todo código de erro de nota tem tradução em pt-BR e em inglês.
+#[test]
+fn every_note_error_code_is_translated() {
+    let src = include_str!("../note_file.rs");
+    let i18n = include_str!("../../../../src/i18n/index.ts");
+    let codes: Vec<&str> = src
+        .split("ui_err(")
+        .skip(1)
+        .filter_map(|rest| rest.trim_start().strip_prefix('"'))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(codes.len() > 15, "{codes:?}");
+    for code in codes {
+        let key = format!("\"error.orbit_note.{code}\"");
+        assert_eq!(i18n.matches(&key).count(), 2, "{key} em pt-BR e en");
+    }
 }

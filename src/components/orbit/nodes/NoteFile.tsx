@@ -21,6 +21,7 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { translateError } from "@/lib/errors";
 import { noteDiff, notePath, notePill, revealLabelKey, type NoteView } from "@/lib/orbitNoteFile";
 import { IS_MAC } from "@/lib/platform";
 import { useNoteFiles } from "../useNoteFiles";
@@ -171,7 +172,7 @@ export function NoteFileNotice({
     case "error":
       return (
         <Notice icon={<Warning size={13} />}>
-          <b>{t("orbitNoteErrorTitle")}</b> {view.message}
+          <b>{t("orbitNoteErrorTitle")}</b> {translateError(view.message, t)}
         </Notice>
       );
     default:

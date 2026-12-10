@@ -440,6 +440,7 @@ import {
   activeSessionFilterCount,
   folderFilterLabels,
   isRemoveFilterKey,
+  searchSidebarGroups,
   sessionFilterState,
   sessionFilterValues,
   showsInFilteredList,
@@ -1619,14 +1620,6 @@ export default function App() {
     }
     return ids;
   }, [layout.workspaces]);
-
-  const workspaces = useMemo(() => {
-    const query = sessionQuery.trim().toLowerCase();
-    if (!query) return layout.workspaces;
-    return layout.workspaces.filter((w) =>
-      `${w.name} ${w.repo_root ?? ""}`.toLowerCase().includes(query),
-    );
-  }, [layout.workspaces, sessionQuery]);
 
   /** Recarrega a lista de sessões. Devolve se o core respondeu pronto. */
   const refreshSessions = useCallback(async () => {
@@ -3638,7 +3631,7 @@ export default function App() {
   const groupedWorkspaces = useMemo(() => {
     const groups = new Map<string, Workspace[]>();
     const loose: Workspace[] = [];
-    for (const w of workspaces) {
+    for (const w of layout.workspaces) {
       if (w.group) {
         groups.set(w.group, [...(groups.get(w.group) ?? []), w]);
       } else {
@@ -3649,7 +3642,7 @@ export default function App() {
       groups: [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)),
       loose,
     };
-  }, [workspaces]);
+  }, [layout.workspaces]);
 
   // Grupos da barra lateral no quadro Sidebar: por tipo (este computador,
   // cada host SSH) e depois os grupos manuais. As telas cheias (Configurações,
@@ -6501,13 +6494,17 @@ export default function App() {
 
   // Os chips filtram o que a busca por texto deixou (E entre todos); os
   // valores de cada menu saem dessas mesmas linhas.
-  const searchedRows = sidebarGroups.flatMap((g) => g.list);
+  // A busca por texto vale só para a lista aberta: o trilho (fechada) lista
+  // todas, como com os filtros do funil — filtrado, ele esconderia sessões
+  // sem sinal nenhum.
+  const searchedGroups = searchSidebarGroups(sidebarGroups, sessionQuery);
+  const searchedRows = searchedGroups.flatMap((g) => g.list);
   const facetsById = new Map(searchedRows.map((w) => [w.id, workspaceFacetsOf(w)]));
   const activeFilters = activeSessionFilterCount(sessionFilters);
   const visibleGroups =
     activeFilters === 0
-      ? sidebarGroups
-      : sidebarGroups
+      ? searchedGroups
+      : searchedGroups
           .map((g) => ({
             ...g,
             list: g.list.filter((w) => {
@@ -8225,8 +8222,8 @@ export default function App() {
                         )}
                       </div>
                     )}
-                    {/* O trilho não mostra filtro nem chip: filtrado, esconderia
-                        sessões sem sinal nenhum. Ele lista todas. */}
+                    {/* O trilho não mostra busca, filtro nem chip: filtrado,
+                        esconderia sessões sem sinal nenhum. Ele lista todas. */}
                     {(open ? visibleGroups : sidebarGroups).map((g) => {
                       // Fechada, a lateral é o trilho: só os ícones.
                       if (!open) return g.list.map(renderWorkspace);

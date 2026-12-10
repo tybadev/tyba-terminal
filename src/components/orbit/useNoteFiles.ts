@@ -10,9 +10,11 @@ import {
   type SetStateAction,
 } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { useTranslation } from "react-i18next";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 import { writeClipboardText } from "@/lib/clipboard";
+import { translateError } from "@/lib/errors";
 import {
   getGraph,
   NOTE_CHANGED_EVENT,
@@ -129,7 +131,9 @@ export function useNoteFileState({
   gid.current = graphId;
   const errorRef = useRef(onError);
   errorRef.current = onError;
-  const fail = useCallback((e: unknown) => errorRef.current(String(e)), []);
+  // Erro de nota do core vem com código (`orbit_note.*`): traduzido aqui.
+  const { t } = useTranslation();
+  const fail = useCallback((e: unknown) => errorRef.current(translateError(e, t)), [t]);
   const dirSetter = useRef(setGraphDir);
   dirSetter.current = setGraphDir;
   const flushRef = useRef(flush);

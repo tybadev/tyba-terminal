@@ -306,7 +306,9 @@ mod tests {
     /// custa 6,5–7,7x menos que `contents()`, e se ele regredir a razão cai
     /// para ~1. Medir as duas na mesma rodada cancela a lentidão do runner,
     /// porque ela afeta as duas igualmente. O piso de 3x fica longe dos 6,5
-    /// observados e longe do 1x da regressão.
+    /// observados e longe do 1x da regressão. Depois de um 2,1x na CI do
+    /// Ubuntu, o piso caiu para 2x e a medida virou lotes alternados (ver o
+    /// corpo).
     #[test]
     fn recortar_a_tela_cheia_cabe_no_orcamento() {
         let mut parser = new_parser(80, 400, 0);
@@ -315,35 +317,40 @@ mod tests {
             .collect();
         parser.process(texto.as_bytes());
 
-        const RODADAS: u32 = 200;
-        const TENTATIVAS: usize = 3;
+        const RODADAS: u32 = 100;
+        const LOTES: usize = 9;
 
-        // O melhor de N, e não a média: o que se quer saber é quão rápido este
-        // código CONSEGUE ser. Média mistura o custo do código com o do
-        // escalonador, e num runner compartilhado o segundo domina.
-        let melhor = |f: &dyn Fn()| {
-            (0..TENTATIVAS)
-                .map(|_| {
-                    let inicio = std::time::Instant::now();
-                    for _ in 0..RODADAS {
-                        f();
-                    }
-                    inicio.elapsed()
-                })
-                .min()
-                .unwrap()
+        let lote = |f: &dyn Fn()| {
+            let inicio = std::time::Instant::now();
+            for _ in 0..RODADAS {
+                f();
+            }
+            inicio.elapsed()
         };
 
-        let recorte = melhor(&|| {
-            std::hint::black_box(snapshot(std::hint::black_box(&parser), MAX_REGION_LINES));
-        });
-        let render = melhor(&|| {
-            std::hint::black_box(std::hint::black_box(parser.screen()).contents());
-        });
+        // Recorte e render alternados no MESMO lote, e a melhor razão dos
+        // lotes: a lentidão do runner que cai num lote pega as duas medidas
+        // juntas (ou estraga só aquele lote), em vez de o "melhor de N" de
+        // cada lado vir de momentos diferentes. Ruído só derruba a razão; a
+        // regressão (render inteiro) a deixa em ~1x em todo lote. Na CI do
+        // Ubuntu o "melhor de cada lado" já deu 2,1x; o piso de 2x segue
+        // longe do 1x da regressão e dos 6–7x locais.
+        let (razao, recorte, render) = (0..LOTES)
+            .map(|_| {
+                let recorte = lote(&|| {
+                    std::hint::black_box(snapshot(std::hint::black_box(&parser), MAX_REGION_LINES));
+                });
+                let render = lote(&|| {
+                    std::hint::black_box(std::hint::black_box(parser.screen()).contents());
+                });
+                let razao = render.as_nanos() as f64 / recorte.as_nanos().max(1) as f64;
+                (razao, recorte, render)
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
 
-        let razao = render.as_nanos() as f64 / recorte.as_nanos().max(1) as f64;
         assert!(
-            razao >= 3.0,
+            razao >= 2.0,
             "recorte {recorte:?} vs render {render:?} = {razao:.1}x — \
              a leitura por linha voltou a renderizar a tela inteira"
         );
