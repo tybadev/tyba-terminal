@@ -1,126 +1,88 @@
 ---
 title: "Como o TYBA fala com o agente"
 sidebarTitle: "Como o TYBA fala com o agente"
-description: "De onde vem o gate de aprovação. Página explicativa — não há nada para configurar aqui."
+description: "De onde o TYBA sabe o que o agente está fazendo, e de onde vem o guarda-corpo. Página explicativa: não há nada para configurar aqui."
 ---
 
 <Note>
-**Não há nada para você configurar nesta página.** Não existe tela de hooks, não existe arquivo de hooks seu, não existe preferência para ligar ou desligar.
-
-Isto aqui é doc de *como funciona*, para quem quer entender de onde sai o [inbox de aprovações](/pt-br/seguranca/classificacao-de-risco). Se você só quer usar o produto, pode pular.
+**Não há nada para você configurar nesta página.** Ela explica *como funciona*: de onde vem o status da sessão, o aviso quando o agente precisa de você e o [guarda-corpo](/pt-br/seguranca/classificacao-de-risco). Se você só quer usar o produto, pode pular.
 </Note>
 
 ## O problema
 
-Um agente que roda solto é um processo que decide sozinho. Ele lê o que quiser, escreve o que quiser, e você descobre depois — lendo o diff, ou não lendo.
-
-Para existir um gate, alguém precisa ser **avisado antes** de cada ferramenta rodar, e precisa poder **segurar a execução** até a resposta chegar. Não dá para fazer isso raspando a tela: quando o texto apareceu no terminal, o comando já rodou.
-
-Claude Code e Codex têm um mecanismo para isso — **hooks**. O TYBA usa esse mecanismo.
+Raspar a tela não basta para saber o que um agente está fazendo: quando o texto aparece no terminal, o comando já rodou, e "parou de desenhar" não quer dizer "terminou". Claude Code e Codex têm um mecanismo para avisar de fora o que está acontecendo: **hooks**. O TYBA usa esse mecanismo, e usa para **observar**, não para aprovar.
 
 ## O que o TYBA faz
 
-Toda vez que uma sessão de agente sobe, o TYBA injeta uma configuração de hooks no agente e abre um canal local para receber os eventos.
+Quando um `claude` ou `codex` sobe num pane do TYBA (digitado ou aberto pelo app), ele recebe uma configuração de hooks que aponta para um único comando: **o próprio binário do TYBA**, num modo especial (`_hook`).
 
 <Steps>
-<Step title="Ele monta a configuração">
-Um punhado de eventos apontando para um único comando: **o próprio binário do TYBA**, num modo especial (`_hook`).
-</Step>
-<Step title="Ele injeta no agente">
-**Claude Code** — um `hooks.json` num diretório privado da sessão, passado com `--settings`.
+<Step title="A configuração vai junto do agente">
+**Claude Code**: os hooks vão com `--settings`, na linha de comando daquela execução.
 
-**Codex** — sem arquivo: os hooks vão como `--config` na linha de comando, cada um com um hash que o Codex confere para aceitar sem te perguntar.
+**Codex**: os hooks vão como `--config`, cada um com um hash que o Codex confere para aceitar sem te perguntar.
 
-<Warning>
-Repare no que **não** acontece: o TYBA não encosta no seu `~/.claude/settings.json`. A configuração vive num diretório efêmero, daquela sessão, e morre com ela.
-</Warning>
-</Step>
-<Step title="Ele abre o canal">
-Um socket local — **AF_UNIX** no macOS e Linux, **named pipe** no Windows, porque socket unix não atravessa a jaula de lá. O caminho vai para o agente na variável `TYBA_HOOK_SOCKET`.
+O TYBA não encosta no seu `~/.claude/settings.json`.
 </Step>
 <Step title="O agente chama de volta">
-Antes de usar uma ferramenta, o agente executa o comando do hook. Ele re-executa o binário do TYBA, que lê o socket da variável e entrega o evento ao app.
+A cada evento, o agente executa o comando do hook, que entrega o evento ao app por um canal local (socket Unix no macOS e Linux, named pipe no Windows). Nada sai da sua máquina.
 </Step>
 </Steps>
-
-Nada disso sai da sua máquina. É processo local falando com processo local.
 
 ## Os eventos
 
 | Evento | Para que serve |
 | --- | --- |
-| `PreToolUse` | **O gate.** Toda ferramenta, antes de rodar |
-| `SessionStart` | A sessão está de pé |
+| `PreToolUse` | A ferramenta vai rodar: status **em andamento**, e a checagem do guarda-corpo |
+| `PermissionRequest` | O prompt de permissão do próprio agente abriu: vira aviso para você |
+| `PostToolUse` | A ferramenta rodou (ou falhou): fecha a linha no histórico de pedidos |
 | `Stop` | O turno acabou |
-| `SessionEnd` | A sessão morreu |
-| `Notification` (`idle_prompt`, `agent_needs_input`) | O agente está esperando você |
+| `Notification` | O agente está esperando você |
+| `SubagentStart`, `SubagentStop` | Os [subagentes](/pt-br/agente/subagentes) |
+| `SessionStart`, `SessionEnd` | A sessão subiu ou morreu |
 
-No Codex há também `PermissionRequest`, que é como ele pede permissão.
+Enquanto o hook do `PreToolUse` roda, o Claude Code mostra *"Conferindo no TYBA…"*.
 
-## Por que o `PreToolUse` é o produto inteiro
+## O hook não aprova nada
 
-Quando o agente vai usar uma ferramenta, o hook dispara **antes** e **fica pendurado esperando resposta**. É essa espera que dá tempo de existir uma decisão.
+O `PermissionRequest` é **só um sinal**: o TYBA responde sem decidir, e quem pergunta é o prompt nativo do agente. Aprovar por você seria exatamente o que o TYBA não faz.
 
-O TYBA classifica a ação em verde, amarelo ou vermelho. Verde volta permitido na hora, sem você ver. Amarelo e vermelho **bloqueiam o hook** e viram item no inbox — o agente fica literalmente parado no meio da chamada, porque o processo do hook não retornou ainda.
-
-Você responde, o hook retorna permitido ou negado, e o agente segue ou recebe a recusa.
-
-<Note>
-O timeout do `PreToolUse` é de **86.400 segundos — 24 horas**. Não é exagero: é o número que diz "espere pelo usuário o tempo que for". Os outros eventos, que só avisam, têm 60 segundos.
-
-Enquanto isso, o Claude Code mostra *"Aguardando aprovação no TYBA…"* na tela dele.
-</Note>
-
-O que cai em cada cor está em [Classificação de risco](/pt-br/seguranca/classificacao-de-risco).
+O que o `PreToolUse` pode fazer é **recusar**, e só o que está no [guarda-corpo](/pt-br/seguranca/classificacao-de-risco): push para `main`/`master`, merge e aprovação de PR/MR, e desligar o hook `pre-push`. Todo o resto passa sem o TYBA opinar.
 
 ## De onde vem o status da sessão
 
-Do mesmo canal. Os eventos de hook viram status direto:
+Do mesmo canal. Os eventos viram status direto: `PreToolUse` é **em andamento**, `Notification` e `PermissionRequest` são **aguardando**, `Stop` é **concluído**. É dado estruturado, não texto raspado da tela.
 
-| Evento | Status |
-| --- | --- |
-| `PreToolUse` | `Running` |
-| `Stop` | `Idle` |
-| `Notification` (`agent_needs_input`) | `AwaitingInput` |
+Quando não há hook (um `claude` aberto por outro caminho, sem o plugin), o TYBA ainda acompanha pelo disco: o transcript da conversa e o arquivo de sessão que o próprio Claude Code grava.
 
-Isso é **dado estruturado**, não texto raspado da tela. Nenhuma heurística olha o que o agente desenhou no terminal para adivinhar se ele terminou.
+## O plugin para o claude cru
 
-<Warning>
-**Correção de uma afirmação antiga.** Circulou por aí — inclusive na doc de arquitetura deste repositório — que o status vem do `stream-json` do Claude Code, com OSC 133 e uma heurística de silêncio como fallback.
+Um `claude` que escapa do shell do TYBA (caminho absoluto, `npx`) não recebe a configuração de hooks. Para ele, **Configurações → Integrações → Claude Code** instala um plugin do TYBA no seu Claude Code: num pane do TYBA, ele avisa o app quando o claude começa, para e pede permissão, e recusa push para main/master e merge de PR. Fora do TYBA o plugin não faz nada.
 
-**Nada disso existe no código.** O TYBA sobe o Claude Code como `claude --settings <arquivo>`, sem `--output-format stream-json`. Não há parser de JSON-lines, e não há heurística de silêncio.
-
-O status vem dos hooks. Ponto.
-</Warning>
-
-O **OSC 133** existe, mas serve a outra coisa: detectar que um agente está rodando **num shell comum**, para o composer aparecer. Isso é dica de exibição, [nunca autorização](/pt-br/terminal/shell-integration) — e um shell não tem gate.
+O plugin não funciona se o seu Claude Code estiver com `disableAllHooks`, ou com uma configuração gerenciada que só permite os hooks da empresa. A tela diz qual dos dois.
 
 ## Isto não é o consentimento do repositório
 
-Confusão fácil, e as duas coisas não têm relação:
-
 | | Hooks | `.tyba/config.toml` |
 | --- | --- | --- |
-| Quem escreve | O TYBA, sozinho | O repositório |
-| Você configura? | **Não** | Não — você **aprova** |
+| De quem é | Do TYBA | Do repositório |
+| Você configura? | **Não** | Não: você **aprova** |
 | Te pergunta? | Nunca | **Sempre**, por hash |
-| O que decide | Como o gate existe | Agente padrão e allowlist de ambiente |
-
-Os hooks são maquinaria interna: sem eles não há gate, então não há um botão para desligá-los — desligar seria remover a única coisa que segura o agente.
+| O que decide | O que o TYBA vê do agente | Agente padrão e snippets |
 
 O `.tyba/config.toml` é conteúdo de terceiro, veio junto com um `git clone`, e por isso **não vale nada até você aprovar**. As regras estão em [Configuração do repositório](/pt-br/configuracao/repositorio).
 
-## Quando o canal quebra
+## Observar nunca bloqueia
 
-Fail-closed. Sessão que morre com pedidos pendentes tem todos **negados**; canal quebrado **nega**. Não existe caminho em que falha de infraestrutura vire permissão — o mesmo princípio descrito em [Classificação de risco](/pt-br/seguranca/classificacao-de-risco#fail-closed).
+Os eventos que só observam nunca travam o agente: se o hook falha ou perde o canal, o evento se perde e o agente segue. A exceção é o `PreToolUse`, que carrega o guarda-corpo: nas versões do Claude Code que permitem, um hook dele que quebra **segura** a ferramenta, em vez de deixar passar sem checagem.
 
 ## Veja também
 
 <CardGroup cols={2}>
-  <Card title="Classificação de risco" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
-    O que o `PreToolUse` faz com cada comando.
+  <Card title="O guarda-corpo" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
+    O que o hook recusa.
   </Card>
-  <Card title="Agente via SSH" icon="triangle-alert" href="/pt-br/ssh/agente-via-ssh">
-    O que acontece quando o hook não existe.
+  <Card title="Agente iniciado no shell" icon="terminal" href="/pt-br/agente/agente-no-shell">
+    O `claude` digitado e o que ele recebe.
   </Card>
 </CardGroup>

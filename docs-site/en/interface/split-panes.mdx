@@ -139,11 +139,39 @@ SSH panes also bring work back, another way: the remote shell never stopped, and
 **An agent session that died never restarts on its own**, under any of the options. An agent coming back out of nowhere, unasked, would do work you didn't ask for. An agent that stayed alive isn't restarted: it just kept going.
 </Warning>
 
+## Maximize, swap and move
+
+Right click a pane:
+
+| Item | What it does |
+| --- | --- |
+| **Maximize pane** / **Restore pane** | The pane fills the whole tab; the others keep running, hidden. The tab gets the **1 of N** capsule: click it to restore. |
+| **Swap with neighbor** | Swaps the pane with its neighbor. The process goes with it. |
+| **Move to another tab** | Takes the pane, with its process, to another tab or to a **New tab**. |
+
+**By dragging:** with the tab split, hover the top of the pane and grab the **⠿ move** handle. Drop it in the **center** of another pane to swap the two, or on an **edge** to dock the pane on that side.
+
+<Tabs>
+<Tab title="macOS">
+| Action | Shortcut |
+| --- | --- |
+| Maximize / restore | `⌘⇧↩` |
+| Swap with the pane in a direction | `⌘⌥⇧` + arrows |
+| Back to the previous pane | `⌘⌥[` |
+</Tab>
+<Tab title="Windows and Linux">
+These actions **ship without a shortcut** on Windows and Linux: the obvious combinations already belong to other programs (`Ctrl+Shift+Enter` is the agent's line break, `Alt+Shift`+arrows belongs to editors, `Ctrl+Alt+[` is `AltGr+[` on European keyboards). Pick your own in **Settings → Shortcuts**.
+</Tab>
+</Tabs>
+
+Moving refuses to take the last pane out of a session. A permission request or agent notice in a pane hidden by the zoom undoes the zoom, so you see it.
+
+The same works from the [CLI](/en/agent/cli): `tyba zoom`, `tyba swap`, `tyba move` and `tyba focus --back`.
+
 ## What doesn't exist
 
 | | |
 | --- | --- |
-| **Zoom / maximize pane** | Doesn't exist. No shortcut, no menu. |
 | **A pane limit** | There's no limit in the code. |
 
 ## See also

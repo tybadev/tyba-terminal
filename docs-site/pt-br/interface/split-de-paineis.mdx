@@ -139,11 +139,39 @@ Painel SSH também traz trabalho de volta, por outro caminho: o shell remoto nun
 **Sessão de agente que morreu nunca religa sozinha**, em nenhuma das opções. Um agente que volta do nada, sem você pedir, faria trabalho que você não pediu. O agente que seguiu vivo não é religado: ele só continuou.
 </Warning>
 
+## Maximizar, trocar e mover
+
+Clique direito num painel:
+
+| Item | O que faz |
+| --- | --- |
+| **Maximizar pane** / **Restaurar pane** | O painel ocupa a aba inteira; os outros seguem rodando, escondidos. A aba ganha a cápsula **1 de N**: clique nela para restaurar. |
+| **Trocar com o vizinho** | Troca o painel de lugar com o vizinho. O processo vai junto. |
+| **Mover para outra aba** | Leva o painel, com o processo, para outra aba ou para uma **Nova aba**. |
+
+**Arrastando:** com a aba dividida, passe o mouse no topo do painel e pegue a alça **⠿ mover**. Solte no **centro** de outro painel para trocar os dois, ou numa **borda** para encaixar o painel daquele lado.
+
+<Tabs>
+<Tab title="macOS">
+| Ação | Atalho |
+| --- | --- |
+| Maximizar / restaurar | `⌘⇧↩` |
+| Trocar com o painel na direção | `⌘⌥⇧` + setas |
+| Voltar ao painel anterior | `⌘⌥[` |
+</Tab>
+<Tab title="Windows e Linux">
+Estas ações **nascem sem atalho** no Windows e no Linux: as combinações óbvias já são de outros programas (`Ctrl+Shift+Enter` é a quebra de linha do agente, `Alt+Shift`+setas é dos editores, `Ctrl+Alt+[` é o `AltGr+[` dos teclados europeus). Escolha as suas em **Configurações → Atalhos**.
+</Tab>
+</Tabs>
+
+Mover recusa tirar o último painel de uma sessão. Um pedido de aprovação ou aviso do agente num painel escondido pelo zoom desfaz o zoom, para você ver.
+
+O mesmo vale pela [CLI](/pt-br/agente/cli): `tyba zoom`, `tyba swap`, `tyba move` e `tyba focus --back`.
+
 ## O que não existe
 
 | | |
 | --- | --- |
-| **Zoom / maximizar painel** | Não existe. Nem atalho, nem menu. |
 | **Limite de painéis** | Não há limite no código. |
 
 ## Veja também

@@ -3,7 +3,7 @@ title: "Commit e push"
 description: "A barra de commit do painel de revisão, a sugestão de mensagem pelo agente, e as duas coisas que o push recusa."
 ---
 
-Commit e push moram no painel de revisão, depois do diff — na ordem em que você lê, não em que o git executa. E ambos rodam **pelo TYBA, fora da jaula**: a sessão do agente nunca teve credencial de rede.
+Commit e push moram no painel de revisão, depois do diff — na ordem em que você lê, não em que o git executa. E ambos rodam **pelo TYBA**, quando você clica.
 
 ## A barra de commit
 
@@ -78,7 +78,7 @@ Sem diálogo, sem escolher remote, sem escolher branch. O `origin` e a branch em
 <Warning>
 **`main` e `master` são recusadas pelo core, sempre.** Não importa quem clicou: a checagem é da branch atual, não de quem pediu.
 
-Do lado do agente a mesma regra é mais dura ainda — `git push origin main` [nem chega a virar pedido de aprovação](/pt-br/seguranca/classificacao-de-risco#o-que-nem-chega-a-ser-perguntado).
+Do lado do agente vale o mesmo: `git push origin main` feito por ele é [recusado sem perguntar](/pt-br/seguranca/classificacao-de-risco#o-que-nem-chega-a-ser-perguntado), pelo hook `pre-push`.
 </Warning>
 
 **HEAD destacado** também é recusado: sem branch, não há o que fazer com `-u`.
@@ -104,7 +104,7 @@ Do lado do agente a mesma regra é mais dura ainda — `git push origin main` [n
   <Card title="Merge local" icon="git-merge" href="/pt-br/review/merge-local">
     Quando o destino é a branch base, não o remote.
   </Card>
-  <Card title="Classificação de risco" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
-    Por que o agente não tem credencial de rede.
+  <Card title="O guarda-corpo" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
+    O push que o agente não faz.
   </Card>
 </CardGroup>

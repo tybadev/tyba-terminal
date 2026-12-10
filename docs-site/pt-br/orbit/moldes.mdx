@@ -1,0 +1,50 @@
+---
+title: "Moldes"
+description: "Salve um pedaço do grafo (nós, ligações, variáveis) e reaplique em qualquer grafo da máquina, sem caminho absoluto nem id da execução de agora."
+---
+
+Um molde é uma seleção de nós guardada para reusar: o trio "implementar → testar → revisar", o par servidor + navegador. Ele vale para **todos os grafos desta máquina**.
+
+## Salvar
+
+1. Selecione os nós no canvas.
+2. Clique direito → **Salvar como molde…**
+3. Dê um nome (uma linha) e confira a prévia.
+
+O que entra:
+
+| | |
+| --- | --- |
+| **Nós e ligações** | Os nós selecionados e as ligações **entre eles**. A ligação cuja outra ponta está fora da seleção fica de fora, e a prévia diz qual. |
+| **Pastas** | Viram relativas à pasta do grafo. Nó com pasta fora dela não entra: mude a pasta ou tire o nó da seleção. |
+| **Variáveis** | Só as `{{nome}}` que esses nós usam. Variável secreta vai **só com o nome**, nunca com o valor. |
+| **Serviço** | Guarda o serviço do compose, o host e a porta. Sessão, túnel e container ficam: são da execução de agora. |
+
+Nome repetido é recusado, sem diferença entre maiúscula e minúscula.
+
+## Aplicar
+
+Os moldes ficam na gaveta **Moldes**, na faixa do topo (ou em **⋯ Painéis**). Três jeitos de aplicar:
+
+- **arrastar** da gaveta para o canvas: os nós entram onde você soltar;
+- **Aplicar no centro**, na gaveta;
+- pela **paleta do canvas** (`⌘K` ou `/`), no grupo Moldes: os nós entram no ponto do clique.
+
+Os nós entram com ids novos, já selecionados, e com a pasta sob a pasta do grafo. As variáveis que faltam são criadas; as que já existem no grafo **ficam como estavam**. Secreta criada pelo molde chega sem valor: preencha em **Variáveis**.
+
+`⌘Z` logo depois de aplicar tira os nós e as variáveis que o molde criou. O `.md` das notas fica no disco.
+
+## Renomear e apagar
+
+Renomear ou apagar um molde não muda os grafos em que ele já foi aplicado, nem as variáveis que ele criou.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="O Orbit" icon="orbit" href="/pt-br/orbit/visao-geral">
+    Variáveis, papéis e exportar o grafo inteiro.
+  </Card>
+  <Card title="Notas" icon="file-text" href="/pt-br/orbit/notas">
+    O que acontece com o `.md` de uma nota.
+  </Card>
+</CardGroup>

@@ -1,0 +1,59 @@
+---
+title: "Grupos"
+description: "Vários agentes num nó só: uma ligação chega a todos, cada um trabalha com o próprio prompt e terminal, e a saída espera o último terminar."
+---
+
+Um grupo junta agentes que fazem a mesma etapa: três revisores do mesmo diff, um Claude e um Codex na mesma tarefa. No canvas ele vira **um card**, com um ponto de estado por membro e uma ligação para todos.
+
+## Agrupar
+
+Selecione os nós **Agente** e aperte `⌘G` (`Ctrl+G` no Windows e no Linux), ou use **Agrupar** na barra que aparece com a seleção.
+
+| Regra | |
+| --- | --- |
+| Só nós Agente | Terminal, Processo e Nota não entram. |
+| Até 8 membros | |
+| Um grupo por agente | Um agente não está em dois grupos. |
+| Sem grupo dentro de grupo | |
+| Claude e Codex juntos | Pode. |
+
+## A gaveta do grupo
+
+Clique no card para abrir a gaveta:
+
+- **Nome** do grupo.
+- **Membros · N de 8**: o estado de cada um, o **Terminal** dele, **Tirar do grupo**, e arrastar para mudar a ordem. Clicar na linha abre o membro para editar a tarefa.
+- **Adicionar agente** (um que já está no grafo) ou **Novo agente no grupo**.
+- **Ligações do grupo**: o que entra e o que sai.
+- **Desagrupar**: os membros voltam a ser nós soltos, cada um com as ligações do grupo. Nada para de rodar.
+
+## Como as ligações funcionam
+
+| Sentido | O que acontece |
+| --- | --- |
+| **Entrando no grupo** | A ligação vale para cada membro: todos recebem o mesmo valor. |
+| **Saindo do grupo (contexto)** | Espera **todos** os membros. O destino recebe um arquivo por membro, com o nome dele. |
+| **Saindo do grupo (outros tipos)** | Um valor de cada membro. |
+
+Cada membro tem o **próprio prompt**. Para dar a todos o mesmo pedido, ligue uma Nota ao grupo: o texto dela chega a cada um. Os membros não conversam entre si sozinhos.
+
+Não valem: grupo → grupo, grupo → membro dele, e ligação de **diff** ou de **plano** saindo de um grupo.
+
+## Quando um membro falha
+
+O destino do grupo fica **pulado** até você resolver. O card mostra **↻ o que falhou (N)**: roda de novo só os membros que falharam, e os prontos ficam como estão. Membro parado com ■ continua parado e segura o destino.
+
+## Escrever para o grupo
+
+No [compositor](/pt-br/orbit/compositor), escolha o grupo em **Para**. O mesmo texto vai a cada membro, e o botão diz **Enviar para N de M**: quem está esperando você no terminal ou não está rodando fica com o texto no rascunho próprio.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Ligações" icon="share-2" href="/pt-br/orbit/ligacoes">
+    Os tipos de ligação e o que cada nó aceita.
+  </Card>
+  <Card title="Compositor" icon="message-square" href="/pt-br/orbit/compositor">
+    Escrever a um agente ou a um grupo inteiro.
+  </Card>
+</CardGroup>

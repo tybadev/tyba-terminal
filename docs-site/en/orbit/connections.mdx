@@ -1,0 +1,79 @@
+---
+title: "Connections"
+description: "A connection carries one node's result to another: an agent's last turn, a diff, a log, a url. Some carry no value: they let agents talk or share a note."
+---
+
+A connection says two things: **what** goes from one node to another and **when** the target can start. On ▶ Run, a node only starts once every connection into it has a value.
+
+## Connect
+
+- **By dragging:** hover the node's output port ("Output: …") and drag to the target. Drop where it says *"drop here to connect as …"*.
+- **With the tool:** select two nodes and use **Connect** (`L`).
+
+Click a connection to **change its kind** or **remove** it. A connection is refused, with the reason, when:
+
+- the source doesn't produce that kind, or the target doesn't accept it;
+- it already exists;
+- it would close a cycle. The graph always flows one way.
+
+## Connections that carry a value
+
+| Kind | What it carries | Arrives at the target as |
+| --- | --- | --- |
+| **context** | The agent's last turn, or the note's text, already redacted | `context.md` |
+| **diff** | What changed in the agent's folder while the node ran | `diff.patch` |
+| **file** | A file (the note's Markdown, or a process's declared output) | the file itself |
+| **log** | A process's or service's output | `log.txt` |
+| **JSON** | A process's JSON output | `input.json` |
+| **url** | The address a process or service opened | the page, in a Browser node |
+
+Inputs become files in a folder of the run, and the node gets its path in `TYBA_IN` (and where to write in `TYBA_OUT`). For an agent, the prompt gets the text of the context it received and an "Entradas" list with one file per line.
+
+<Note>
+An agent's **context** is its **last** turn, not its first. Secrets with known patterns (keys, tokens) are masked before they reach the target.
+</Note>
+
+## Connections that carry no value
+
+These make no one wait. They give an agent a permission or a channel.
+
+| Kind | Between | What it does |
+| --- | --- | --- |
+| **talks ⇄** | Agent → Agent, Agent → Terminal | One agent sends the other a message. It arrives when the target's turn ends. |
+| **memory** | Agent or Terminal → Note | The agent reads and writes the note. With the note locked (**Read-only for agents**), it only reads. |
+| **plan** | Agent or Terminal → Note | Created by the agent when it writes its plan to a note. |
+| **controls** | Agent or Terminal → Browser | Created when the agent opens a browser: it clicks, types and reads the page. |
+
+For talks, the node shows what's queued ("✉ 2 waiting") and what couldn't be delivered. The queue lives only in the app's memory: whatever was in it when TYBA quit is lost, and the node says so.
+
+## What each node produces and accepts
+
+| Node | Produces | Accepts |
+| --- | --- | --- |
+| **Agent** (Claude, Codex) | context, diff, plan, controls, talks, memory | context, diff, file, log, JSON, url, talks |
+| **Agent** (OpenCode) | diff only | context, diff, file, log, JSON, url |
+| **Process** | its declared output kind, and url | context, diff, file, log, JSON, url |
+| **Note** | context, file | plan, memory, and context from another note |
+| **Browser** | — | url, controls |
+| **Service** | log, url | — |
+| **Terminal** | plan, controls, memory | talks |
+| **Integration** | the kind declared in it | its trigger's kind (manual: any value) |
+
+**Note → Note** by context builds a chain: the target note gets the path to the other one's `.md`.
+
+## While it runs
+
+The connection's label tells its state: *waiting*, *now*, *ready* (or the file name), *empty*, *the source failed*, *skipped*, *stopped*. With the run open, changing the connections into a node that already started marks it **↻ to apply**.
+
+A connection into a [group](/en/orbit/groups) applies to each member; one leaving it waits for all of them.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Terminal node" icon="terminal" href="/en/orbit/terminal-node">
+    Talks and memory in the canvas shell.
+  </Card>
+  <Card title="Notes" icon="file-text" href="/en/orbit/notes">
+    The note as a `.md` on disk, and who writes to it.
+  </Card>
+</CardGroup>

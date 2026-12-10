@@ -85,25 +85,19 @@ Uma faixa fina no topo. Da esquerda para a direita:
 | **Containers** | Só com Docker. Ponto verde = tem container rodando; vermelho = daemon fora do ar. |
 | **Ver alterações** | Abre o diff. Fica âmbar quando há coisa não commitada. |
 | **Abrir pasta do projeto** | `⌘O` / `Ctrl+Shift+O`. |
-| **Notificações** | O inbox. |
+| **Notificações** | A lista de avisos. |
 | **Conta** | Menu com *Configurações* e *Sobre o Tyba*. |
 
-## O inbox
+## As notificações
 
-O ícone de bandeja no cabeçalho, com um contador violeta quando há pendência. É por onde as **aprovações de agente** passam.
+O ícone de bandeja no cabeçalho, com um contador quando algo precisa de você. Em cima, o que **Precisa de você** (um agente pedindo permissão, com uma pergunta ou parado esperando); embaixo, turnos concluídos, falhas, avisos de limite de uso e o histórico dos pedidos.
 
-Cada item mostra o risco, o comando, a sessão e a pasta — e clicar na linha da sessão te leva até ela. Os botões são os mesmos do toast e da fila de agentes: *Aprovar*, *Sempre permitir* quando o risco deixa, *Recusar*, e *Não, e dizer o que fazer*, que abre um campo para você mandar ao agente o que ele deve fazer no lugar. A decisão é a mesma venha de onde vier.
+**Ir** leva à sessão. A resposta é sempre no prompt do agente: [nada se aprova pelo aviso](/pt-br/agente/notificacoes).
 
-Com o inbox aberto, os toasts das aprovações que ele mostra saem da tela: cada pedido fica **num lugar só** para você agir.
-
-<Warning>
-**Ação vermelha pede dois cliques.** Aprovar um comando de risco alto troca o botão para *Confirmar* — só o segundo clique resolve. E vermelho [nunca tem "Sempre"](/pt-br/seguranca/classificacao-de-risco#o-que-sempre-realmente-significa).
-</Warning>
-
-Vazio, ele diz: *Tudo em dia. Notificações de sessões de agente chegam aqui.* Quando a última aprovação some, ele fecha sozinho.
+Vazio, ele diz: *Tudo em dia. Notificações de sessões de agente chegam aqui.*
 
 <Note>
-**O inbox não tem atalho.** Só o clique no ícone abre.
+**As notificações não têm atalho.** Só o clique no ícone abre. Para pular direto à sessão do último aviso: `⌘⇧O` / `Ctrl+Alt+Shift+O`.
 </Note>
 
 ## A barra de chips

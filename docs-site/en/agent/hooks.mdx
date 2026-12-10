@@ -1,126 +1,88 @@
 ---
 title: "How TYBA talks to the agent"
 sidebarTitle: "How TYBA talks to the agent"
-description: "Where the approval gate comes from. An explainer — there is nothing to configure here."
+description: "How TYBA knows what the agent is doing, and where the guardrail comes from. An explainer page: there is nothing to configure here."
 ---
 
 <Note>
-**There is nothing for you to configure on this page.** There is no hooks screen, there is no hooks file of yours, there is no preference to turn this on or off.
-
-This is *how it works* documentation, for anyone who wants to understand where the [approvals inbox](/en/security/risk-classification) comes from. If you just want to use the product, skip it.
+**There is nothing for you to configure on this page.** It explains *how it works*: where the session status, the notice when the agent needs you and the [guardrail](/en/security/risk-classification) come from. If you just want to use the product, you can skip it.
 </Note>
 
 ## The problem
 
-An agent running loose is a process that decides on its own. It reads what it wants, writes what it wants, and you find out afterwards — by reading the diff, or by not reading it.
-
-For a gate to exist, someone has to be **told before** each tool runs, and has to be able to **hold execution** until the answer arrives. You cannot do that by scraping the screen: by the time the text shows up in the terminal, the command has already run.
-
-Claude Code and Codex have a mechanism for this — **hooks**. TYBA uses that mechanism.
+Scraping the screen isn't enough to know what an agent is doing: by the time the text shows up in the terminal, the command already ran, and "stopped drawing" doesn't mean "finished". Claude Code and Codex have a mechanism to tell the outside world what's happening: **hooks**. TYBA uses that mechanism, and uses it to **observe**, not to approve.
 
 ## What TYBA does
 
-Every time an agent session starts, TYBA injects a hooks configuration into the agent and opens a local channel to receive the events.
+When a `claude` or `codex` starts in a TYBA pane (typed or opened by the app), it gets a hooks configuration pointing to a single command: **TYBA's own binary**, in a special mode (`_hook`).
 
 <Steps>
-<Step title="It builds the configuration">
-A handful of events pointing at a single command: **TYBA's own binary**, in a special mode (`_hook`).
-</Step>
-<Step title="It injects it into the agent">
-**Claude Code** — a `hooks.json` in a private directory for the session, passed with `--settings`.
+<Step title="The configuration goes with the agent">
+**Claude Code**: the hooks go with `--settings`, on that run's command line.
 
-**Codex** — no file: the hooks go as `--config` on the command line, each with a hash that Codex checks so it can accept them without asking you.
+**Codex**: the hooks go as `--config`, each with a hash Codex checks to accept them without asking you.
 
-<Warning>
-Note what does **not** happen: TYBA does not touch your `~/.claude/settings.json`. The configuration lives in an ephemeral directory, belonging to that session, and dies with it.
-</Warning>
-</Step>
-<Step title="It opens the channel">
-A local socket — **AF_UNIX** on macOS and Linux, a **named pipe** on Windows, because a unix socket does not cross the jail there. The path reaches the agent in the `TYBA_HOOK_SOCKET` variable.
+TYBA doesn't touch your `~/.claude/settings.json`.
 </Step>
 <Step title="The agent calls back">
-Before using a tool, the agent runs the hook command. It re-executes TYBA's binary, which reads the socket from the variable and hands the event to the app.
+On each event, the agent runs the hook command, which hands the event to the app over a local channel (a Unix socket on macOS and Linux, a named pipe on Windows). Nothing leaves your machine.
 </Step>
 </Steps>
 
-None of this leaves your machine. It is a local process talking to a local process.
-
 ## The events
 
-| Event | What it is for |
+| Event | What it's for |
 | --- | --- |
-| `PreToolUse` | **The gate.** Every tool, before it runs |
-| `SessionStart` | The session is up |
-| `Stop` | The turn is over |
-| `SessionEnd` | The session died |
-| `Notification` (`idle_prompt`, `agent_needs_input`) | The agent is waiting on you |
+| `PreToolUse` | The tool is about to run: **in progress** status, and the guardrail check |
+| `PermissionRequest` | The agent's own permission prompt opened: becomes a notice for you |
+| `PostToolUse` | The tool ran (or failed): closes the line in the request history |
+| `Stop` | The turn ended |
+| `Notification` | The agent is waiting for you |
+| `SubagentStart`, `SubagentStop` | The [subagents](/en/agent/subagents) |
+| `SessionStart`, `SessionEnd` | The session started or died |
 
-On Codex there is also `PermissionRequest`, which is how it asks for permission.
+While the `PreToolUse` hook runs, Claude Code shows *"Conferindo no TYBA…"*.
 
-## Why `PreToolUse` is the whole product
+## The hook approves nothing
 
-When the agent is about to use a tool, the hook fires **first** and **hangs there waiting for an answer**. That wait is what makes room for a decision to exist.
+`PermissionRequest` is **just a signal**: TYBA answers without deciding, and the agent's native prompt is what asks. Approving for you is exactly what TYBA doesn't do.
 
-TYBA classifies the action as green, yellow or red. Green comes back allowed immediately, without you seeing it. Yellow and red **block the hook** and become an inbox item — the agent is literally stopped mid-call, because the hook process has not returned yet.
-
-You answer, the hook returns allowed or denied, and the agent moves on or takes the refusal.
-
-<Note>
-The `PreToolUse` timeout is **86,400 seconds — 24 hours**. It is not excessive: it is the number that says "wait for the user however long it takes". The other events, which only report, get 60 seconds.
-
-Meanwhile, Claude Code shows *"Waiting for approval in TYBA…"* on its own screen.
-</Note>
-
-What lands in each color is in [Risk classification](/en/security/risk-classification).
+What `PreToolUse` can do is **refuse**, and only what's in the [guardrail](/en/security/risk-classification): pushing to `main`/`master`, merging and approving PRs/MRs, and turning the `pre-push` hook off. Everything else goes through without TYBA weighing in.
 
 ## Where the session status comes from
 
-From the same channel. The hook events become status directly:
+From the same channel. Events become status directly: `PreToolUse` is **in progress**, `Notification` and `PermissionRequest` are **waiting**, `Stop` is **done**. It's structured data, not text scraped from the screen.
 
-| Event | Status |
-| --- | --- |
-| `PreToolUse` | `Running` |
-| `Stop` | `Idle` |
-| `Notification` (`agent_needs_input`) | `AwaitingInput` |
+When there's no hook (a `claude` started some other way, without the plugin), TYBA still follows along from disk: the conversation transcript and the session file Claude Code itself writes.
 
-This is **structured data**, not text scraped off the screen. No heuristic looks at what the agent drew in the terminal to guess whether it is done.
+## The plugin for a raw claude
 
-<Warning>
-**A correction to an old claim.** It has been said — including in this repository's architecture doc — that the status comes from Claude Code's `stream-json`, with OSC 133 and a silence heuristic as a fallback.
+A `claude` that escapes TYBA's shell (absolute path, `npx`) doesn't get the hooks configuration. For it, **Settings → Integrations → Claude Code** installs a TYBA plugin in your Claude Code: in a TYBA pane, it tells the app when claude starts, stops and asks for permission, and refuses pushes to main/master and PR merges. Outside TYBA the plugin does nothing.
 
-**None of that exists in the code.** TYBA starts Claude Code as `claude --settings <file>`, without `--output-format stream-json`. There is no JSON-lines parser, and there is no silence heuristic.
+The plugin doesn't work if your Claude Code has `disableAllHooks`, or a managed configuration that only allows company hooks. The screen says which.
 
-The status comes from the hooks. Full stop.
-</Warning>
-
-**OSC 133** does exist, but it serves something else: detecting that an agent is running **in a plain shell**, so the composer can appear. That is a display hint, [never authorization](/en/terminal/shell-integration) — and a shell has no gate.
-
-## This is not the repository consent
-
-An easy confusion, and the two have nothing to do with each other:
+## This is not the repository's consent
 
 | | Hooks | `.tyba/config.toml` |
 | --- | --- | --- |
-| Who writes it | TYBA, by itself | The repository |
-| Do you configure it? | **No** | No — you **approve** it |
-| Does it ask you? | Never | **Always**, per hash |
-| What it decides | How the gate exists | Default agent and environment allowlist |
+| Whose is it | TYBA's | The repository's |
+| Do you configure it? | **No** | No: you **approve** it |
+| Does it ask you? | Never | **Always**, by hash |
+| What it decides | What TYBA sees of the agent | Default agent and snippets |
 
-The hooks are internal machinery: without them there is no gate, so there is no button to turn them off — turning them off would remove the only thing holding the agent back.
+The `.tyba/config.toml` is third-party content that came with a `git clone`, so **it's worth nothing until you approve it**. The rules are in [Repo config](/en/reference/repo-config).
 
-The `.tyba/config.toml` is third-party content, it came along with a `git clone`, and that is why it **counts for nothing until you approve it**. The rules are in [Repository configuration](/en/reference/repo-config).
+## Observing never blocks
 
-## When the channel breaks
-
-Fail-closed. A session that dies with pending requests has all of them **denied**; a broken channel **denies**. There is no path where an infrastructure failure turns into permission — the same principle described in [Risk classification](/en/security/risk-classification#fail-closed).
+The events that only observe never hold the agent: if the hook fails or loses the channel, the event is lost and the agent goes on. The exception is `PreToolUse`, which carries the guardrail: on Claude Code versions that allow it, a broken hook there **holds** the tool instead of letting it through unchecked.
 
 ## See also
 
 <CardGroup cols={2}>
-  <Card title="Risk classification" icon="shield" href="/en/security/risk-classification">
-    What `PreToolUse` does with each command.
+  <Card title="The guardrail" icon="shield" href="/en/security/risk-classification">
+    What the hook refuses.
   </Card>
-  <Card title="Agent over SSH" icon="triangle-alert" href="/en/ssh/agent-over-ssh">
-    What happens when the hook does not exist.
+  <Card title="Agent started in a shell" icon="terminal" href="/en/agent/agent-in-a-shell">
+    The typed `claude` and what it gets.
   </Card>
 </CardGroup>

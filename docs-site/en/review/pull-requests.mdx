@@ -46,10 +46,10 @@ The CLI is only required to **see things inside TYBA**: PR state, checks, commen
 
 ### Where the CLI runs
 
-Outside the jail, in an environment built by allowlist — `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR`, `GLAB_TOKEN`, `XDG_CONFIG_HOME`, proxy variables and little else. The rest of your environment does not come along. Network timeout: 30 seconds.
+In an environment built by allowlist — `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR`, `GLAB_TOKEN`, `XDG_CONFIG_HOME`, proxy variables and little else. The rest of your environment does not come along. Network timeout: 30 seconds.
 
 <Warning>
-The agent's session **never** runs the forge CLI. Push and PR are executed by TYBA, after you click — which is why the button lives inside the review, after the diff.
+The push and PR from this dialog are executed by TYBA, after you click: that's why the button lives inside the review, after the diff. The agent can open a PR through the CLI itself, but **merging and approving PRs from it are refused** by the [guardrail](/en/security/risk-classification).
 </Warning>
 
 ## Opening the PR

@@ -1,0 +1,77 @@
+---
+title: "Nodo Terminal"
+description: "Una shell de verdad en el canvas, abierta al instante y sin ▶. El claude o el codex que escribes en ella recibe las herramientas de Orbit y arma el resto del grafo."
+---
+
+El nodo Terminal es la misma terminal de una pestaña, solo que en el canvas: bloques por comando, la línea de TYBA, tu shell y tu env. La diferencia es lo que pasa cuando escribes `claude` o `codex` en él.
+
+## Abrir
+
+**Terminal** (`T`) en la barra de Orbit, o desde la paleta. TYBA pregunta **"Where should this terminal run?"** y el nodo nace **ya abierto** en esa carpeta. Sin carpeta elegida, no se crea.
+
+Un Terminal guardado **nunca abre solo**: al reabrir el grafo aparece cerrado, con **Open**. Para cerrarlo: **⋯ → Close**, `exit` en la shell, borrar el nodo o **■ Stop**. Cerrar termina la shell y todo lo que dejó corriendo en segundo plano.
+
+El Terminal no entra en el ▶ Run: solo abre por tu mano.
+
+## El agente escrito orquesta
+
+En macOS y Linux, el `claude` o `codex` que escribes **dentro de la shell del nodo** recibe las herramientas de Orbit. Puede:
+
+- crear nodos (agentes, procesos, notas, navegadores) y conectarlos, hasta 30 por sesión;
+- escribir su plan en una nota, conectada al Terminal por **plan**;
+- abrir y controlar un navegador, solo en direcciones locales;
+- leer y escribir la nota conectada por **memory**;
+- leer los mensajes que otros agentes mandaron por **talks**.
+
+Lo que crea arranca al instante. El agente creado no crea otros. Salir de `claude` no cierra nada: la shell y los nodos siguen, y correr `claude` de nuevo vuelve con las herramientas.
+
+<Note>
+El agente escrito sigue libre, con su propio prompt de permisos, y el sandbox y la aprobación de Codex que configuraste. TYBA solo agrega las herramientas. En una pestaña de Terminal común nada de esto existe: el `claude` escrito ahí no recibe herramientas.
+</Note>
+
+<Warning>
+En Windows, el nodo abre la shell, pero el agente escrito en ella no recibe las herramientas de Orbit.
+</Warning>
+
+## La sesión en vivo
+
+Abrir un Terminal abre una **sesión en vivo** del grafo. La franja de abajo muestra **Live** y sus nodos en lugar de "Run #N", con la pista *"closes when the last Terminal closes"*.
+
+- **Varios Terminales:** un segundo Terminal entra en la misma sesión en vivo. Cerrar uno termina solo su shell y los nodos que creó.
+- **▶ con un Terminal abierto:** corre los nodos guardados del grafo dentro de la misma sesión, sin tocar las shells. Lo que ya terminó corre de nuevo; lo que está corriendo queda.
+- **El final:** cuando cierra el último Terminal (o con ■), los nodos creados en la sesión paran y salen del canvas.
+- **Keep:** en un nodo que creó el agente, **Keep** lo guarda en el grafo como nodo normal; **Keep all** guarda todos los que creó ese agente. Keep guarda el nodo, parado. No lo deja corriendo.
+
+Un agente guardado conectado a un Terminal **no arranca** cuando abres el Terminal: solo corre con el ▶.
+
+## Conexiones del Terminal
+
+| Conexión | Sentido | Qué hace |
+| --- | --- | --- |
+| **memory** | Terminal → Note | El agente escrito lee y escribe la nota. Siempre el texto guardado de ahora. |
+| **talks ⇄** | Agent → Terminal | Un agente de la sesión en vivo le manda un mensaje al Terminal. |
+| **plan**, **controls** | Terminal → Note, Browser | Las crea el agente escrito. |
+
+El Terminal **no acepta context**: la nota le llega solo por memory.
+
+La conversación nunca se escribe en la shell. Espera en una cola, y el nodo muestra cuántos mensajes hay:
+
+- con `claude` corriendo: *"2 from Reviewer · claude reads them with orbit_inbox"*;
+- sin agente: *"2 from Reviewer · type claude to read"*.
+
+El [compositor](/es/orbit/compositor) no escribe en el Terminal: escribe en la propia shell.
+
+## Cerrar la app con el Terminal abierto
+
+En macOS y Linux, un Terminal abierto en el ⌘Q **vuelve en vivo** al reabrir TYBA, en la misma sesión en vivo, con el agente escrito y sus herramientas. Si las variables del grafo cambiaron desde que abrió, el nodo avisa (**variables**). Ver [Sesiones que siguen](/es/terminal/sesiones-que-siguen).
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Orbit" icon="orbit" href="/es/orbit/vision-general">
+    Nodos, ▶ Run y los atajos del canvas.
+  </Card>
+  <Card title="Conexiones" icon="share-2" href="/es/orbit/conexiones">
+    Conversación, memoria y lo demás que conecta los nodos.
+  </Card>
+</CardGroup>

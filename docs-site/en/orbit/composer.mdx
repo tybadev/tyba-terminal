@@ -1,0 +1,53 @@
+---
+title: "Composer"
+description: "A floating box to write to a canvas agent without opening its terminal. @ cites another node, a note or a file, and each node keeps its own draft."
+---
+
+The composer is Orbit's prompt box. It writes to the agent of the selected node and assembles, along with your text, whatever you cite with `@`.
+
+## Open it
+
+Select an **Agent** node and press `⌘⇧G` (`Ctrl+Shift+G` on Windows and Linux). With the composer closed and a live agent selected, a pill at the bottom of the canvas opens it too.
+
+The **To** field picks the target: the graph's agents and its [groups](/en/orbit/groups). The Terminal node is left out: write in its shell.
+
+`Esc` closes and **keeps the draft**. Each agent has its own, and switching the selection to another node keeps what was written. Drafts live in the app's memory: they're gone when TYBA quits.
+
+## Cite with @
+
+Type `@` to open the menu:
+
+| Group | What reaches the agent |
+| --- | --- |
+| **Nodes** | The cited agent's last turn (redacted). For a Terminal, the last lines on its screen (redacted). |
+| **Notes** | The note's text (redacted). `.md` files in the notes folder without a node on the canvas show up too. |
+| **Files** | A file in the graph folder. |
+
+Before you send, the composer shows **… gets:** with everything that goes along. **Attach file** opens the picker and cites the chosen file. Outside the graph folder, only the path goes in, as text.
+
+## Send
+
+**Send** uses the same key as the terminal's prompt box: `↵` or `⌘↵`, depending on your preference.
+
+| The agent is | What happens |
+| --- | --- |
+| Working | The text goes right away. |
+| Waiting for you in the terminal (a permission or question open) | **Send** is disabled: *"… is waiting for you in the terminal. Answer there; the draft waits."* Enter would approve its prompt. |
+| Not running | The draft is kept. If the node is in the open run and already finished, **Run node** runs it again. |
+
+If the text looks like it has something sensitive (a key, a token), the composer warns and asks for the send key **again** to confirm.
+
+## To a group
+
+With a group in **To**, the same text goes to every member. The button reads **Send to N of M**: whoever is waiting for you or stopped doesn't get it now, and the text stays in their own draft. Picking one member in the list sends only to them.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Groups" icon="users" href="/en/orbit/groups">
+    Several agents in one node.
+  </Card>
+  <Card title="Design Mode" icon="pen-tool" href="/en/orbit/design-mode">
+    Mark the browser page and send the clip through the composer.
+  </Card>
+</CardGroup>

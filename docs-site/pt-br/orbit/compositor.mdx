@@ -1,0 +1,53 @@
+---
+title: "Compositor"
+description: "Uma caixa flutuante para escrever a um agente do canvas sem abrir o terminal dele. @ cita outro nó, uma nota ou um arquivo, e o rascunho fica guardado por nó."
+---
+
+O compositor é a caixa de prompt do Orbit. Ele escreve no agente do nó selecionado e monta, junto do seu texto, o que você citar com `@`.
+
+## Abrir
+
+Selecione um nó **Agente** e aperte `⌘⇧G` (`Ctrl+Shift+G` no Windows e no Linux). Com o compositor fechado e um agente vivo selecionado, uma pílula embaixo do canvas também abre.
+
+O campo **Para** escolhe o destino: os agentes do grafo e os [grupos](/pt-br/orbit/grupos). O nó Terminal fica de fora: nele, escreva no próprio shell.
+
+`Esc` fecha e **guarda o rascunho**. Cada agente tem o dele, e trocar a seleção para outro nó guarda o que estava escrito. O rascunho vive na memória do app: some quando o TYBA fecha.
+
+## Citar com @
+
+Digite `@` para abrir o menu:
+
+| Grupo | O que chega ao agente |
+| --- | --- |
+| **Nós** | O último turno do agente citado (redigido). Num Terminal, as últimas linhas da tela (redigidas). |
+| **Notas** | O texto da nota (redigido). Também aparecem os `.md` da pasta de notas que não têm nó no canvas. |
+| **Arquivos** | Um arquivo da pasta do grafo. |
+
+Antes de enviar, o compositor mostra **chega ao …** com tudo que vai junto. **Anexar arquivo** abre o seletor e cita o arquivo escolhido. Fora da pasta do grafo, entra só o caminho como texto.
+
+## Enviar
+
+**Enviar** usa a mesma tecla da caixa de prompt do terminal: `↵` ou `⌘↵`, conforme a sua preferência.
+
+| Situação do agente | O que acontece |
+| --- | --- |
+| Trabalhando | O texto vai na hora. |
+| Esperando você no terminal (permissão ou pergunta aberta) | **Enviar** fica apagado: *"… está esperando você no terminal. Responda lá; o rascunho espera."* O Enter aprovaria o prompt dele. |
+| Não está rodando | O rascunho fica guardado. Se o nó está na execução aberta e já terminou, **Rodar nó** roda ele de novo. |
+
+Se o texto parece ter algo sensível (uma chave, um token), o compositor avisa e pede a tecla de enviar **de novo** para confirmar.
+
+## Para um grupo
+
+Com um grupo em **Para**, o mesmo texto vai a cada membro. O botão diz **Enviar para N de M**: quem está esperando você ou parado não recebe agora, e o texto fica no rascunho dele. Escolher um membro na lista manda só para ele.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Grupos" icon="users" href="/pt-br/orbit/grupos">
+    Vários agentes num nó só.
+  </Card>
+  <Card title="Design Mode" icon="pen-tool" href="/pt-br/orbit/design-mode">
+    Marcar a página do navegador e mandar o recorte pelo compositor.
+  </Card>
+</CardGroup>

@@ -46,10 +46,10 @@ A CLI só é obrigatória para **ver as coisas dentro do TYBA**: estado do PR, c
 
 ### Onde a CLI roda
 
-Fora da jaula, num ambiente montado por allowlist — `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR`, `GLAB_TOKEN`, `XDG_CONFIG_HOME`, variáveis de proxy e pouco mais. O resto do seu ambiente não vai junto. Timeout de rede: 30 segundos.
+Num ambiente montado por allowlist — `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR`, `GLAB_TOKEN`, `XDG_CONFIG_HOME`, variáveis de proxy e pouco mais. O resto do seu ambiente não vai junto. Timeout de rede: 30 segundos.
 
 <Warning>
-A sessão do agente **nunca** roda a CLI da forja. Push e PR são executados pelo TYBA, depois de você clicar — que é o motivo de o botão morar dentro da revisão, depois do diff.
+O push e o PR deste diálogo são executados pelo TYBA, depois de você clicar: é o motivo de o botão morar dentro da revisão, depois do diff. O agente pode abrir PR pela própria CLI, mas **merge e aprovação de PR feitos por ele são recusados** pelo [guarda-corpo](/pt-br/seguranca/classificacao-de-risco).
 </Warning>
 
 ## Abrir o PR

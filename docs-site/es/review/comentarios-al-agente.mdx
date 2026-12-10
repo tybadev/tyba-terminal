@@ -59,7 +59,7 @@ Aplique as mudanças pedidas, mantendo o resto como está.
 
 El aviso está en la interfaz, y es literal. Un comentario de PR es texto que escribió cualquier persona con acceso al repositorio, y estás a punto de pegarlo en un agente que edita código. El preview existe para que lo leas antes, no para que lo decores.
 
-Lo que te protege del otro lado es la [clasificación de riesgo](/es/seguridad/clasificacion-de-riesgo): el prompt no cambia lo que el agente puede hacer solo.
+Del otro lado, el agente pide permiso en su propio prompt, como siempre, y la [baranda](/es/seguridad/clasificacion-de-riesgo) sigue valiendo: el prompt no cambia lo que el agente puede hacer.
 </Warning>
 
 ## Reenviar
@@ -87,26 +87,24 @@ flowchart LR
 
 El que levanta es el **Review agent** de Settings.
 
-<Warning>
-Es siempre una **sesión de agente**, nunca un shell con el binario escrito dentro. Escribir `claude` en un shell levantaría el agente **sin sandbox, con todo tu entorno y — lo que importa — sin los hooks**: sin `PreToolUse` no hay gate, y un agente fuera del inbox hace lo que quiere.
-</Warning>
+<Note>
+El agente que arranca es el mismo que escribirías: libre, con el env completo de tu shell de login, observado por TYBA y con la baranda.
+</Note>
 
 ## Review agent
 
-**Settings → Preferences → Review agent.**
-
-> Who receives the diff comments when no session is open in the worktree: Tyba opens a session, starts this agent and pastes the prompt into its composer.
+**Settings → Agents → Diff review → Who gets your comments.** Sin sesión abierta en el worktree, TYBA abre una con este agente y pega el prompt en su composer.
 
 | Opción | Lo que levanta |
 | --- | --- |
 | **Claude Code** | `claude` |
 | **Codex** | `codex` |
-| **Custom command…** | lo que escribas — ej.: `claude --model opus` |
+| **Other** | el campo **Agent command**. Solo cuenta el nombre del binario: `codex` arranca Codex, el resto arranca Claude Code |
 
-El comando custom **corre dentro del worktree antes de que el prompt se pegue**. Tiene que ser un agente interactivo de verdad: TYBA espera a que el TUI encienda el bracketed paste (`DECSET 2004`) para saber que el composer está listo — son hasta 30 intentos de medio segundo, porque el cold start de un agente revienta cualquier `sleep` fijo. Un comando que nunca enciende bracketed paste no recibe el prompt.
+El agente **corre dentro del worktree antes de que el prompt se pegue**. Tiene que ser un agente interactivo de verdad: TYBA espera a que el TUI encienda el bracketed paste (`DECSET 2004`) para saber que el composer está listo — son hasta 30 intentos de medio segundo, porque el cold start de un agente revienta cualquier `sleep` fijo. Un comando que nunca enciende bracketed paste no recibe el prompt.
 
 <Note>
-El mismo ajuste decide quién sugiere el mensaje de commit — con una salvedad: [la sugerencia solo acepta `claude` o `codex`](/es/review/commit-y-push#que-agente-responde). Un comando custom cae en `claude`.
+El mismo ajuste decide quién sugiere el mensaje de commit — con una salvedad: [la sugerencia solo acepta `claude` o `codex`](/es/review/commit-y-push#que-agente-responde). "Other" cae en `claude`.
 </Note>
 
 ## Los otros dos caminos
@@ -116,7 +114,7 @@ La misma cañería sirve para dos cosas más, y vale saber que son el mismo engr
 | Origen | Prompt |
 | --- | --- |
 | **Comentarios que dejaste en el diff** ([Leer el diff](/es/review/leer-el-diff#comentar-una-linea)) | `Revisei o diff deste worktree (base <sha>..HEAD) e deixei N comentário(s)…` — con el fragmento de la línea citado |
-| **Conflicto de merge** ([Merge local](/es/review/merge-local#materialize-cuando-hay-conflicto)) | los archivos en conflicto, para que el agente resuelva en la jaula |
+| **Conflicto de merge** ([Merge local](/es/review/merge-local#materialize-cuando-hay-conflicto)) | los archivos en conflicto, para que el agente los resuelva en el worktree de la sesión |
 
 En los tres casos: prompt pegado, foco en la sesión, tú aprietas enter.
 

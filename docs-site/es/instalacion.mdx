@@ -16,19 +16,19 @@ Firmado y notarizado: abre sin aviso de Gatekeeper.
 Descarga el `.deb`, el `.rpm` o el `.AppImage`:
 
 ```bash
-sudo apt install ./Tyba_0.6.0_amd64.deb     # Debian / Ubuntu
-sudo dnf install ./Tyba-0.6.0-1.x86_64.rpm  # Fedora
+sudo apt install ./Tyba_2.0.0_amd64.deb     # Debian / Ubuntu
+sudo dnf install ./Tyba-2.0.0-1.x86_64.rpm  # Fedora
 ```
 
 En Arch y derivadas, usa el `.AppImage`: no hay paquete en el AUR.
 
 <Warning>
-**`bubblewrap` es obligatorio, no sugerido.** Sin él, el core se niega a crear sesiones de agente y TYBA queda como una terminal cualquiera.
+**`bubblewrap` es obligatorio.** TYBA corre dentro de él el `git` que usa él mismo (status, diff, revisión) y los language servers del panel de archivos. Sin él, esas funciones no andan. Los agentes no dependen de él: corren libres, como en tu terminal.
 
 El `.deb` y el `.rpm` ya lo instalan. Con el AppImage, instálalo tú: `apt install bubblewrap` (o `pacman -S bubblewrap` en Arch).
 </Warning>
 
-Si tu distribución deshabilita los namespaces de usuario no privilegiados — algunos kernels endurecidos, o Debian con `kernel.unprivileged_userns_clone=0` — las sesiones de agente se rechazan con un mensaje que explica el motivo. El sandbox nunca se degrada en silencio.
+Si tu distribución deshabilita los namespaces de usuario no privilegiados — algunos kernels endurecidos, o Debian con `kernel.unprivileged_userns_clone=0` — esas mismas funciones fallan con un mensaje que explica el motivo. La jaula nunca se degrada en silencio.
 </Tab>
 
 <Tab title="Windows">
@@ -41,14 +41,6 @@ Descarga el `.exe` o el `.msi`:
 
 <Warning>
 **El instalador todavía no está firmado.** SmartScreen va a mostrar *"Windows protegió tu PC"*. Haz clic en **Más información → Ejecutar de todas formas**. La firma llega cuando el certificado esté en su lugar.
-</Warning>
-
-La jaula de agente llegó a Windows en la 0.1.2. Como en las demás plataformas, es fail-closed: si no puede aplicarse, la sesión se rechaza en vez de correr sin jaula.
-
-<Warning>
-**La garantía de lectura en Windows es menor que en macOS y Linux.** La escritura se contiene igual, pero la lectura está abierta por defecto, con una lista de secretos conocidos cerrada. En la práctica: el `.env` de otros proyectos tuyos y otros repositorios de tu máquina **son legibles por el agente**.
-
-Lee [Plataformas](/es/seguridad/plataformas) antes de decidir si esto te sirve.
 </Warning>
 </Tab>
 </Tabs>
@@ -64,20 +56,20 @@ Instala al menos uno:
 - [Claude Code](https://claude.com/claude-code)
 - [Codex](https://developers.openai.com/codex/cli)
 
-TYBA encuentra a los dos por tu `PATH`. Si no hay ninguno instalado, puedes usar la terminal, pero no crear una sesión de agente.
+TYBA encuentra a los dos por tu `PATH`. Si no hay ninguno instalado, la terminal funciona entera: solo no hay agente para correr.
 
 ## Necesitas un repositorio git
 
-Las sesiones de agente corren en worktrees, y un worktree es un concepto de git. Una carpeta que no es un repositorio no sirve.
+Los agentes corren en cualquier carpeta. Lo que necesita git es lo demás: aislar una sesión en un worktree, revisar el diff, commits y pull requests.
 
 ## Compruébalo
 
-Abre TYBA y crea una sesión de agente. Si levanta, los tres prerrequisitos están en pie: el agente está en el `PATH`, el sandbox se aplica, y el directorio es un repositorio.
+Abre TYBA, abre una sesión en la carpeta de un repositorio y escribe `claude` (o `codex`). Si levanta, el agente está en el `PATH`.
 
 Si algo falta, el mensaje dice cuál — TYBA falla explicando, no en silencio.
 
 ## Siguiente
 
 <Card title="Primera sesión" icon="arrow-right" href="/es/primera-sesion">
-Lo que pasa entre que describes la tarea y el código existe.
+Abrir una terminal, correr el agente y ver lo que TYBA muestra alrededor.
 </Card>

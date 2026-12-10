@@ -54,7 +54,7 @@ What executes are the **consented bytes**, handed to `sh` on stdin — not the f
 </Note>
 
 <Warning>
-**The script runs outside the sandbox.** Unlike the agent session, which is born inside the jail, `.tyba/setup.sh` executes as an ordinary process on your machine — no jail, with the disk and network access your user has. There is a TODO in the core to route it through the sandbox; until then, this is code from a repository that may not be yours, running loose.
+**The script runs as an ordinary process on your machine**, no jail, with the disk and network access your user has. It's code from a repository that may not be yours, running loose.
 
 **Read the script before flipping the toggle.** It is the only barrier there is.
 </Warning>
@@ -72,7 +72,7 @@ The script is the repo's code, not yours. It does not inherit your shell. The en
 And nothing else. Your `AWS_SECRET_ACCESS_KEY`, your tokens, your `DATABASE_URL` are not there.
 
 <Note>
-The `agent.env.allow` from [`.tyba/config.toml`](/en/reference/repo-config) **does not apply here**. That allowlist belongs to the agent; the setup gets only the baseline above. If the script needs a secret, it has to go fetch it (from a file, from a keychain) — it will not arrive in a variable.
+If the script needs a secret, it has to go fetch it (from a file, a keychain): it won't arrive through a variable.
 </Note>
 
 The `PATH` coming from the login shell matters in practice: on macOS the app may be born from launchd, with a minimal `PATH` that has no `bun`, no `mise` and no `/opt/homebrew/bin`. TYBA resolves your login `PATH` and that is the one the script sees.

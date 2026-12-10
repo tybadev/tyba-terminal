@@ -1,0 +1,129 @@
+---
+title: "Orbit"
+sidebarTitle: "Overview"
+description: "A canvas of connected nodes: agents, terminals, processes, notes and browsers. You lay out the flow, press ▶ and TYBA runs it end to end."
+---
+
+Orbit is TYBA's second screen, next to the Terminal. Instead of tabs it shows a **canvas**: each node is an agent, a terminal, a process, a note or a browser, and **connections** carry one node's result to the next. **▶ Run** executes the whole graph: what is independent runs in parallel, and each node waits for what flows into it.
+
+The Terminal doesn't change. Orbit is an extra mode, for work that has stages.
+
+## Open it
+
+<Tabs>
+<Tab title="macOS">
+`⌘⇧M` toggles between Terminal and Orbit. The **Orbit** item in the sidebar does the same.
+</Tab>
+<Tab title="Windows and Linux">
+`Ctrl+Alt+M` toggles between Terminal and Orbit. The **Orbit** item in the sidebar does the same.
+</Tab>
+</Tabs>
+
+While Orbit is open, the keyboard belongs to it: shortcuts that would touch the terminal grid hidden underneath (close pane, clear screen) don't apply there.
+
+Each canvas is a **graph**. The **Graphs** menu at the top creates (**New graph**), renames and switches graphs. Graphs are saved in TYBA, on your machine.
+
+## Nodes
+
+To add a node: the toolbar tools, a double click on the canvas, or `⌘K` / `/` for the palette.
+
+| Node | Key | What it is |
+| --- | --- | --- |
+| **Agent** | `A` | A Claude Code, Codex or OpenCode with a task. Runs in the node's folder, as you. |
+| **Terminal** | `T` | A real shell on the canvas, open right away, no ▶. See [Terminal node](/en/orbit/terminal-node). |
+| **Process** | `P` | A command (tests, server, script). The output becomes a log, JSON, a file or a diff. |
+| **Note** | `N` | Markdown, saved as a `.md` on disk. See [Notes](/en/orbit/notes). |
+| **Browser** | `B` | A local page (`localhost`, `127.0.0.1`, a tunnel). External addresses are refused. |
+| **Service** | — | A container, a port open in a session, or a tunnel. Delivers a log and a url. |
+| **Integration** | — | A script of yours, from the **Integrations** drawer, turned into a node. |
+
+Each node has **its own folder** (in the header, "Runs in …"). There are no worktrees: nodes run in the folder you chose, like a regular terminal.
+
+<Note>
+Orbit agents are **free**, like the `claude` you type: the CLI itself asks for permission. TYBA approves nothing for you and stacks no jail on top. The fixed guardrail still applies: pushing to main/master, merging and approving PRs are refused.
+</Note>
+
+## Connect nodes
+
+Drag from a node's output port to another node. A connection is accepted only if the source produces that kind and the target accepts it, and it never closes a cycle. What each kind carries is in [Connections](/en/orbit/connections).
+
+## Run
+
+| Button | What it does |
+| --- | --- |
+| **▶ Run** | Starts a new run (#1, #2…). Nodes without inputs start right away; the others wait for **all** connections into them. |
+| **■ Stop** | Stops everything running: kills each node's process group. |
+
+Each node shows its state in its capsule: *waiting*, *running*, *done*, *failed*, *skipped*, *stopped*. A node that fails marks everything that depends on it as **skipped**; the rest of the graph goes on.
+
+With the run open, each node's **⋯** offers **Restart** (running), **Run again** (done, failed or stopped) and **Stop**. If you change the task, the command, the connections or a variable of a node that already started, it gets **↻ to apply**: nothing restarts by itself, you decide when.
+
+The **Runs** drawer keeps the graph's runs, with each node's log.
+
+## When an agent needs you
+
+An agent asking for permission, asking a question or ending its turn is **waiting for you**, with the reason in its capsule. TYBA doesn't approve for you: open the node and answer in the agent's prompt.
+
+<Tabs>
+<Tab title="macOS">
+`⌃⇧A` jumps to the next node waiting for you.
+</Tab>
+<Tab title="Windows and Linux">
+`Ctrl+Shift+A` jumps to the next node waiting for you.
+</Tab>
+</Tabs>
+
+## Variables
+
+Write `{{name}}` in an agent's task, a process's command or an integration's script, and set the value in the **Variables** drawer. A variable without a value refuses ▶ before anything runs. `{{name=default}}` gives a default.
+
+A variable can be **secret**: its value lives in the Keychain and is left out of the exported file. macOS only, for now.
+
+## Roles and integrations
+
+- **Roles**: reusable instructions ("reviewer", "tester") placed before the task of every agent with that role. They apply to every graph on the machine.
+- **Integrations**: your own bash scripts turned into nodes, triggered manually or when they receive an input kind.
+
+Both drawers live in the strip at the top, next to **Runs**, **Variables** and [Templates](/en/orbit/templates). In a narrow window they move to **⋯ Panels**.
+
+## Share a graph
+
+In the canvas menu, **Export file…** writes a `.tyba-orbit.toml`. **Import file…** shows everything the file brings (nodes, commands, folders, variables, integrations, roles), and nothing runs or is saved before **Confirm**. Secret variables are left empty in the file.
+
+## Quitting the app
+
+On macOS and Linux, quitting TYBA doesn't kill what Orbit is running: the run stays open, and on reopening the nodes come back live. See [Sessions that keep running](/en/terminal/sessions-keep-running).
+
+If the agent died while the app was closed (a rebooted machine, for example), the Inbox shows the **Interrupted agents** card, with **Resume** per agent and **Resume all**. Nothing resumes by itself.
+
+## Canvas shortcuts
+
+They work with the keyboard on the canvas, never inside a node's terminal.
+
+| Action | macOS | Windows / Linux |
+| --- | --- | --- |
+| Toggle Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
+| Go to the 1st–9th node (reading order) | `⌘1`…`⌘9` | `Ctrl+1`…`Ctrl+9` |
+| Next node waiting for you | `⌃⇧A` | `Ctrl+Shift+A` |
+| Follow the connection wire | `⌃⇧L` | `Ctrl+Shift+L` |
+| Node palette | `⌘K` or `/` | `Ctrl+K` or `/` |
+| Focus the selected node's terminal | `↵` | `↵` |
+| Group agents | `⌘G` | `Ctrl+G` |
+| Composer | `⌘⇧G` | `Ctrl+Shift+G` |
+| Design Mode (browser selected) | `⌘⇧D` | `Ctrl+Shift+D` |
+| Fit to screen | `⌘⇧1` | `Ctrl+Shift+1` |
+| Zoom 100% | `⌘0` | `Ctrl+0` |
+| Undo / redo | `⌘Z` / `⌘⇧Z` | `Ctrl+Z` / `Ctrl+Shift+Z` |
+| Duplicate · copy · paste | `⌘D` · `⌘C` · `⌘V` | `Ctrl+D` · `Ctrl+C` · `Ctrl+V` |
+| Select all | `⌘A` | `Ctrl+A` |
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Connections" icon="share-2" href="/en/orbit/connections">
+    What each connection kind carries from one node to another.
+  </Card>
+  <Card title="Terminal node" icon="terminal" href="/en/orbit/terminal-node">
+    A shell on the canvas, and the `claude` typed in it building the rest.
+  </Card>
+</CardGroup>
