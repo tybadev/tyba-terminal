@@ -82,6 +82,19 @@
             ]
           },
           {
+            "group": "Orbit",
+            "pages": [
+              "pt-br/orbit/visao-geral",
+              "pt-br/orbit/ligacoes",
+              "pt-br/orbit/no-terminal",
+              "pt-br/orbit/compositor",
+              "pt-br/orbit/grupos",
+              "pt-br/orbit/moldes",
+              "pt-br/orbit/notas",
+              "pt-br/orbit/design-mode"
+            ]
+          },
+          {
             "group": "Worktrees e Git",
             "pages": [
               "pt-br/git/worktrees",

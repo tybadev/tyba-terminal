@@ -1,0 +1,129 @@
+---
+title: "O Orbit"
+sidebarTitle: "Visão geral"
+description: "Um canvas de nós ligados: agentes, terminais, processos, notas e navegadores. Você monta o fluxo, aperta ▶ e o TYBA roda de ponta a ponta."
+---
+
+O Orbit é a segunda tela do TYBA, ao lado do Terminal. Em vez de abas, ele mostra um **canvas**: cada nó é um agente, um terminal, um processo, uma nota ou um navegador, e as **ligações** levam o resultado de um nó para o próximo. **▶ Executar** roda o grafo inteiro: o que é independente roda em paralelo, e cada nó espera o que chega nele.
+
+O Terminal não muda. O Orbit é um modo a mais, para quando o trabalho tem etapas.
+
+## Abrir
+
+<Tabs>
+<Tab title="macOS">
+`⌘⇧M` alterna entre Terminal e Orbit. O item **Orbit** na sidebar faz o mesmo.
+</Tab>
+<Tab title="Windows e Linux">
+`Ctrl+Alt+M` alterna entre Terminal e Orbit. O item **Orbit** na sidebar faz o mesmo.
+</Tab>
+</Tabs>
+
+Com o Orbit aberto, o teclado é dele: os atalhos que mexeriam na grade de terminais escondida embaixo (fechar pane, limpar tela) não valem ali.
+
+Cada canvas é um **grafo**. O menu **Grafos**, no topo, cria (**Novo grafo**), renomeia e troca de grafo. Os grafos ficam salvos no TYBA, na sua máquina.
+
+## Os nós
+
+Para adicionar um nó: as ferramentas da barra, um duplo clique no canvas, ou `⌘K` / `/` para abrir a paleta.
+
+| Nó | Tecla | O que é |
+| --- | --- | --- |
+| **Agente** | `A` | Um Claude Code, Codex ou OpenCode com uma tarefa. Roda na pasta do nó, como você. |
+| **Terminal** | `T` | Um shell de verdade no canvas, aberto na hora, sem ▶. Ver [Nó Terminal](/pt-br/orbit/no-terminal). |
+| **Processo** | `P` | Um comando (testes, servidor, script). A saída vira log, JSON, arquivo ou diff. |
+| **Nota** | `N` | Markdown, gravado como `.md` no disco. Ver [Notas](/pt-br/orbit/notas). |
+| **Navegador** | `B` | Uma página local (`localhost`, `127.0.0.1`, túnel). Endereço externo é recusado. |
+| **Serviço** | — | Um container, uma porta aberta numa sessão ou um túnel. Entrega log e url. |
+| **Integração** | — | Um script seu, da gaveta **Integrações**, que vira nó. |
+
+Cada nó tem a **própria pasta** (no cabeçalho, "Roda em …"). Não há worktree: os nós rodam na pasta que você escolheu, como um terminal comum.
+
+<Note>
+Os agentes do Orbit são **livres**, como o `claude` que você digita: quem pede permissão é o próprio CLI. O TYBA não aprova nada por você e não empilha jaula. O guarda-corpo fixo vale igual: push para main/master, merge e aprovação de PR são recusados.
+</Note>
+
+## Ligar os nós
+
+Arraste da porta de saída de um nó até outro. A ligação só é aceita se a origem produz aquele tipo e o destino aceita, e nunca fecha um ciclo. O que cada tipo leva está em [Ligações](/pt-br/orbit/ligacoes).
+
+## Executar
+
+| Botão | O que faz |
+| --- | --- |
+| **▶ Executar** | Cria uma execução nova (#1, #2…). Nós sem entrada começam na hora; os outros esperam **todas** as ligações que chegam neles. |
+| **■ Parar** | Para tudo que roda: mata o grupo de processos de cada nó. |
+
+Cada nó mostra o estado na cápsula: *aguardando*, *rodando*, *pronto*, *falhou*, *pulado*, *parado*. Um nó que falha deixa **pulado** tudo que depende dele; o resto do grafo segue.
+
+Com a execução aberta, o **⋯** de cada nó oferece **Reiniciar** (rodando), **Rodar de novo** (pronto, falhou ou parado) e **Parar**. Se você muda a tarefa, o comando, as ligações ou uma variável de um nó que já começou, ele ganha **↻ para aplicar**: nada reinicia sozinho, você decide quando.
+
+A gaveta **Execuções** guarda as execuções do grafo, com o log de cada nó.
+
+## Quando um agente precisa de você
+
+Um agente que pede permissão, faz uma pergunta ou fecha o turno fica **esperando você**, com o motivo na cápsula. O TYBA não aprova por você: abra o nó e responda no prompt do agente.
+
+<Tabs>
+<Tab title="macOS">
+`⌃⇧A` pula para o próximo nó esperando você.
+</Tab>
+<Tab title="Windows e Linux">
+`Ctrl+Shift+A` pula para o próximo nó esperando você.
+</Tab>
+</Tabs>
+
+## Variáveis
+
+Escreva `{{nome}}` na tarefa de um agente, no comando de um processo ou no script de uma integração, e defina o valor na gaveta **Variáveis**. Variável sem valor recusa o ▶ antes de rodar qualquer coisa. `{{nome=padrão}}` dá um valor padrão.
+
+Uma variável pode ser **secreta**: o valor fica no Keychain e não sai no arquivo exportado. Por enquanto, só no macOS.
+
+## Papéis e integrações
+
+- **Papéis**: instruções reutilizáveis ("revisor", "testador") que entram antes da tarefa de cada agente com aquele papel. Valem para todos os grafos da máquina.
+- **Integrações**: scripts bash seus que viram nós, com gatilho manual ou ao receber um tipo de entrada.
+
+As duas gavetas ficam na faixa do topo, junto de **Execuções**, **Variáveis** e [Moldes](/pt-br/orbit/moldes). Em janela estreita, elas vão para **⋯ Painéis**.
+
+## Compartilhar um grafo
+
+No menu do canvas, **Exportar arquivo…** grava um `.tyba-orbit.toml`. **Importar arquivo…** mostra tudo que o arquivo traz (nós, comandos, pastas, variáveis, integrações, papéis) e nada roda nem é gravado antes de **Confirmar**. Variável secreta sai vazia no arquivo.
+
+## Fechar o app
+
+No macOS e no Linux, fechar o TYBA não mata o que o Orbit está rodando: o run fica aberto, e ao reabrir os nós voltam ao vivo. Ver [Sessões que continuam](/pt-br/terminal/sessoes-que-continuam).
+
+Se o agente morreu com o app fechado (máquina reiniciada, por exemplo), o Inbox mostra o cartão **Agentes interrompidos**, com **Retomar** por agente e **Retomar todos**. Nada retoma sozinho.
+
+## Atalhos do canvas
+
+Valem com o teclado no canvas, nunca dentro do terminal de um nó.
+
+| Ação | macOS | Windows / Linux |
+| --- | --- | --- |
+| Alternar Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
+| Ir para o 1º–9º nó (ordem de leitura) | `⌘1`…`⌘9` | `Ctrl+1`…`Ctrl+9` |
+| Próximo nó esperando você | `⌃⇧A` | `Ctrl+Shift+A` |
+| Seguir o fio da ligação | `⌃⇧L` | `Ctrl+Shift+L` |
+| Paleta de nós | `⌘K` ou `/` | `Ctrl+K` ou `/` |
+| Focar o terminal do nó selecionado | `↵` | `↵` |
+| Agrupar agentes | `⌘G` | `Ctrl+G` |
+| Compositor | `⌘⇧G` | `Ctrl+Shift+G` |
+| Design Mode (navegador selecionado) | `⌘⇧D` | `Ctrl+Shift+D` |
+| Ajustar à tela | `⌘⇧1` | `Ctrl+Shift+1` |
+| Zoom 100% | `⌘0` | `Ctrl+0` |
+| Desfazer / refazer | `⌘Z` / `⌘⇧Z` | `Ctrl+Z` / `Ctrl+Shift+Z` |
+| Duplicar · copiar · colar | `⌘D` · `⌘C` · `⌘V` | `Ctrl+D` · `Ctrl+C` · `Ctrl+V` |
+| Selecionar tudo | `⌘A` | `Ctrl+A` |
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Ligações" icon="share-2" href="/pt-br/orbit/ligacoes">
+    O que cada tipo de ligação leva de um nó a outro.
+  </Card>
+  <Card title="Nó Terminal" icon="terminal" href="/pt-br/orbit/no-terminal">
+    Um shell no canvas, e o `claude` digitado nele montando o resto.
+  </Card>
+</CardGroup>
