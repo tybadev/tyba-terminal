@@ -1340,3 +1340,124 @@ fn missing_file_with_pending_conflict_keeps_mine_and_rewrites_it() {
     f.rescan();
     assert!(f.take_events().is_empty());
 }
+
+fn temps(f: &Fx) -> Vec<String> {
+    std::fs::read_dir(f.notes())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect()
+}
+
+/// Duas fases: a escrita do core que falha numa nota não deixa no disco o
+/// que outra nota da mesma passada gravaria (texto, `.md` novo ou `mv`), e
+/// só as temps saem.
+#[test]
+fn a_failing_note_leaves_no_other_note_written_on_disk() {
+    let f = fx();
+    f.owner_save(
+        f.graph(vec![note("a", "Alfa", "a1"), note("b", "Beta", "b1")]),
+        &[],
+    );
+    let before = f.saved();
+    // O disco de Beta mudou e o watcher ainda não viu: Beta falha.
+    f.write("beta.md", "fora");
+    let mut agent = with_text(&with_text(&before, "a", "a2"), "b", "b2");
+    agent.nodes[0].title = "Alfa Nova".into();
+    agent.nodes.insert(1, note("c", "Gama", "c1"));
+    assert!(f.core_save(&before, &mut agent).is_err());
+    assert_eq!(f.read("alfa.md"), "a1", "texto de outra nota não gravado");
+    assert!(!f.notes().join("alfa-nova.md").exists(), "sem mv");
+    assert!(!f.notes().join("gama.md").exists(), "sem .md novo órfão");
+    assert_eq!(f.read("beta.md"), "fora", "o disco do dono vence");
+    assert!(temps(&f).is_empty(), "temps apagadas");
+    assert_eq!(f.saved_text("a"), "a1", "banco não gravou");
+
+    // Sem falha, tudo entra: gravação antes do mv, `.md` novo, banco.
+    let before = f.saved();
+    let mut agent = with_text(&before, "a", "a2");
+    agent.nodes[0].title = "Alfa Nova".into();
+    agent.nodes.push(note("c", "Gama", "c1"));
+    f.core_save(&before, &mut agent).unwrap();
+    assert!(!f.notes().join("alfa.md").exists());
+    assert_eq!(f.read("alfa-nova.md"), "a2");
+    assert_eq!(f.read("gama.md"), "c1");
+    assert!(temps(&f).is_empty());
+    assert_eq!(f.saved_text("a"), "a2");
+}
+
+fn link_of(f: &Fx, node: &str) -> Link {
+    f.store
+        .orbit_note_files("g")
+        .unwrap()
+        .into_iter()
+        .find(|l| l.node_id == node)
+        .unwrap()
+}
+
+/// Troca o arquivo por outro (inode novo), como um editor que grava por
+/// temp + rename.
+fn replace_outside(f: &Fx, file: &str, text: &str) {
+    let tmp = f.notes().join(".fora");
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(&tmp, f.notes().join(file)).unwrap();
+}
+
+/// Fase 2 nota a nota: a troca de uma nota que falha (o arquivo mudou entre
+/// preparar e trocar) vira erro só dela; a que trocou fica gravada e
+/// vinculada, e o grafo do dono é salvo.
+#[test]
+fn a_swap_failing_in_phase_two_only_fails_its_own_note() {
+    let f = Arc::new(fx());
+    let g = f.owner_save(
+        f.graph(vec![note("a", "Alfa", "a1"), note("b", "Beta", "b1")]),
+        &[],
+    );
+    let f2 = Arc::clone(&f);
+    *f.files.before_commit.lock() = Some(Box::new(move || replace_outside(&f2, "beta.md", "fora")));
+    let saved = f.owner_save(with_text(&with_text(&g, "a", "a2"), "b", "b2"), &[]);
+    assert_eq!(f.read("alfa.md"), "a2");
+    assert_eq!(link_of(&f, "a").hash, hash("a2"), "a 1ª ficou vinculada");
+    assert_eq!(note_text(&saved, "a").unwrap(), "a2");
+    assert_eq!(f.read("beta.md"), "fora", "o disco do dono vence");
+    assert_eq!(
+        link_of(&f, "b").hash,
+        hash("b1"),
+        "vínculo da 2ª é o de antes"
+    );
+    assert_eq!(f.saved_text("b"), "b2", "o texto do dono fica no banco");
+    assert!(matches!(f.state("b"), NoteStatus::Error { .. }));
+    assert!(temps(&f).is_empty());
+    f.take_events();
+    f.rescan();
+    assert!(
+        matches!(f.state("b"), NoteStatus::Conflict { .. }),
+        "o arquivo voltou: conflito"
+    );
+    assert_eq!(f.read("alfa.md"), "a2");
+}
+
+/// Idem para o `mv`: o 2º falha (o nome novo apareceu no meio) depois do 1º
+/// feito; o 1º fica vinculado no nome novo, o 2º no antigo.
+#[test]
+fn a_rename_failing_in_phase_two_keeps_the_done_one_linked() {
+    let f = Arc::new(fx());
+    let mut g = f.owner_save(
+        f.graph(vec![note("a", "Alfa", "a1"), note("b", "Beta", "b1")]),
+        &[],
+    );
+    g.nodes[0].title = "Alfa Nova".into();
+    g.nodes[1].title = "Beta Nova".into();
+    let f2 = Arc::clone(&f);
+    *f.files.before_commit.lock() = Some(Box::new(move || f2.write("beta-nova.md", "de outro")));
+    f.owner_save(g, &[]);
+    assert_eq!(f.read("alfa-nova.md"), "a1");
+    assert!(!f.notes().join("alfa.md").exists());
+    assert_eq!(link_of(&f, "a").file, "alfa-nova.md");
+    assert_eq!(f.read("beta.md"), "b1");
+    assert_eq!(f.read("beta-nova.md"), "de outro", "não sobrescreveu");
+    assert_eq!(link_of(&f, "b").file, "beta.md");
+    assert!(matches!(f.state("b"), NoteStatus::Error { .. }));
+    assert_eq!(f.saved().nodes[1].title, "Beta Nova", "o grafo salvou");
+    assert!(temps(&f).is_empty());
+}

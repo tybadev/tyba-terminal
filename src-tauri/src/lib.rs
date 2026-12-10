@@ -11570,8 +11570,10 @@ fn orbit_save_graph(
     let mut stripped = graph.clone();
     orbit::secret::strip(&mut stripped);
     runs.graph_saved(&stripped);
-    // Nó apagado leva o rascunho do compositor junto (B2).
-    app.state::<orbit::compose::Drafts>().retain(&graph);
+    // Nó apagado leva o rascunho do compositor junto (B2); grupo desfeito
+    // passa o dele a um membro (B3).
+    app.state::<orbit::compose::Drafts>()
+        .retain(before.as_ref().map(|b| &b.value), &graph);
     app.state::<orbit::design::Design>().retain(&graph);
     if let Some(before) = before {
         for node in orbit::browser::removed_browsers(&before.value, &graph) {
@@ -12023,7 +12025,8 @@ fn orbit_group_edit(
     let mut stripped = graph.clone();
     orbit::secret::strip(&mut stripped);
     runs.graph_saved(&stripped);
-    app.state::<orbit::compose::Drafts>().retain(&graph);
+    app.state::<orbit::compose::Drafts>()
+        .retain(Some(&before), &graph);
     app.state::<orbit::design::Design>().retain(&graph);
     Ok(graph)
 }
