@@ -139,6 +139,11 @@ pub struct Drafts {
     /// O último destino a quem o dono escreveu, por grafo (nó ou grupo): o
     /// destino padrão do recorte (B7, decisão 7).
     last: Mutex<HashMap<String, String>>,
+    /// Rascunhos de nó apagado, para o ⌘Z que traz o nó de volta trazer o
+    /// rascunho junto ([`Self::retain`]). Só texto e menções (o recorte não
+    /// fica preso na memória por um nó apagado); até [`MAX_DRAFTS`], sai o
+    /// mais antigo; some no ⌘Q, como os rascunhos.
+    trash: Mutex<Vec<((String, String), Draft)>>,
 }
 
 impl Drafts {
@@ -211,15 +216,45 @@ impl Drafts {
                 .collect();
             move_group_draft(&mut inner, &graph.id, &old.id, &members, last.as_deref());
         }
-        inner.retain(|(g, n), _| {
-            g != &graph.id
-                || agents.contains(n.as_str())
-                || graph.groups.iter().any(|grp| &grp.id == n)
-        });
+        let keep = |n: &str| agents.contains(n) || graph.groups.iter().any(|grp| grp.id == n);
+        let mut trash = self.trash.lock();
+        let gone: Vec<(String, String)> = inner
+            .keys()
+            .filter(|(g, n)| g == &graph.id && !keep(n))
+            .cloned()
+            .collect();
+        for key in gone {
+            let Some(mut draft) = inner.remove(&key) else {
+                continue;
+            };
+            draft.clip = None;
+            if draft.is_blank() {
+                continue;
+            }
+            trash.retain(|(k, _)| k != &key);
+            if trash.len() >= MAX_DRAFTS {
+                trash.remove(0);
+            }
+            trash.push((key, draft));
+        }
+        // O nó voltou (⌘Z): o rascunho dele volta, se ele não tem outro.
+        let mut i = 0;
+        while i < trash.len() {
+            let key = &trash[i].0;
+            if key.0 == graph.id && agents.contains(key.1.as_str()) {
+                let (key, draft) = trash.remove(i);
+                if !inner.contains_key(&key) && inner.len() < MAX_DRAFTS {
+                    inner.insert(key, draft);
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
 
     pub fn forget_graph(&self, graph: &str) {
         self.inner.lock().retain(|(g, _), _| g != graph);
+        self.trash.lock().retain(|((g, _), _)| g != graph);
         self.last.lock().remove(graph);
     }
 
@@ -1461,11 +1496,54 @@ mod tests {
 
     /// O `context.md` enorme não é lido inteiro: só o fim, com a marca do
     /// corte, sem caractere quebrado no começo.
+    /// Nó apagado perde o rascunho, e o ⌘Z que traz o nó traz o rascunho
+    /// (sem o recorte); rascunho novo do nó nunca é sobrescrito.
+    #[test]
+    fn undoing_a_node_deletion_brings_its_draft_back() {
+        let d = Drafts::default();
+        let with = grouped(&["a", "b"]);
+        let mut without = with.clone();
+        without.nodes.retain(|n| n.id != "a");
+        without.groups.clear();
+        let mut plain = with.clone();
+        plain.groups.clear();
+        d.set(
+            "g",
+            "a",
+            Draft {
+                clip: Some("c".into()),
+                ..text("meu")
+            },
+        )
+        .unwrap();
+        d.retain(Some(&plain), &without);
+        assert!(d.nodes("g").is_empty());
+        assert!(d.clip_ids().is_empty(), "recorte não fica preso");
+        d.retain(Some(&without), &plain);
+        assert_eq!(d.get("g", "a"), text("meu"));
+
+        // Voltou com rascunho novo: o novo fica.
+        d.retain(Some(&plain), &without);
+        d.retain(Some(&without), &plain);
+        d.set("g", "a", text("novo")).unwrap();
+        d.retain(Some(&plain), &without);
+        d.set("g", "b", text("b")).unwrap();
+        d.retain(Some(&without), &plain);
+        assert_eq!(d.get("g", "a"), text("novo"));
+        d.forget_graph("g");
+        d.retain(None, &plain);
+        assert!(d.nodes("g").is_empty());
+    }
+
     #[test]
     fn a_huge_context_file_is_read_only_at_its_end() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.md");
-        let big = format!("{}{}FIM", "x".repeat(10 * 1024 * 1024), "é".repeat(MAX_TURN_CHARS));
+        let big = format!(
+            "{}{}FIM",
+            "x".repeat(10 * 1024 * 1024),
+            "é".repeat(MAX_TURN_CHARS)
+        );
         std::fs::write(&path, &big).unwrap();
         let out = read_turn_tail(&path).unwrap();
         assert!(out.starts_with(TURN_CUT), "{}", &out[..40]);
