@@ -3199,7 +3199,7 @@ fn kill_dropped_on_host(app: &AppHandle, session: &Session) {
             // Matar não é abrir agente: sem link de pé, a conversa curta do
             // "Remover", que não exige a pasta do agente como o `connect`.
             if let Some(link) = links.live(&host_id) {
-                if daemon.is_none_or(|daemon| link.client().daemon_id() == daemon) {
+                if kills_through_link(Some(link.client().daemon_id()), daemon) {
                     let _ = link.client().kill(id);
                     return;
                 }
@@ -3212,6 +3212,17 @@ fn kill_dropped_on_host(app: &AppHandle, session: &Session) {
                 daemon,
             );
         });
+}
+
+/// O kill do [`kill_dropped_on_host`] vai pelo link de pé (`live`: o daemon
+/// dele) só quando o daemon é o da queda (ou a queda não o soube); sem link,
+/// ou com outro daemon atrás dele, vai pela conversa curta do `kill_one`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kills_through_link(
+    live: Option<daemon::client::DaemonId>,
+    dropped: Option<daemon::client::DaemonId>,
+) -> bool {
+    live.is_some_and(|live| dropped.is_none_or(|dropped| live == dropped))
 }
 
 /// Roda uma ação do [`crate::remote::flow`] fora da thread do IPC.
@@ -15780,6 +15791,23 @@ mod tests {
         assert!(boot_leaves_it(true, true));
         assert!(!boot_leaves_it(true, false));
         assert!(!boot_leaves_it(false, true), "o Reconectar anexa");
+    }
+
+    /// Fechar a aba de uma sessão de host caída: pelo link de pé só se o
+    /// daemon dele é o da queda (ou a queda não o soube); senão, `kill_one`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn closing_a_dropped_host_tab_kills_through_the_live_link_only_on_the_same_daemon() {
+        use daemon::client::DaemonId;
+        let (a, b) = (DaemonId::of_hello(1), DaemonId::of_hello(2));
+        assert!(kills_through_link(Some(a), Some(a)));
+        assert!(kills_through_link(Some(a), None), "queda sem daemon");
+        assert!(
+            !kills_through_link(Some(a), Some(b)),
+            "outro daemon: kill_one"
+        );
+        assert!(!kills_through_link(None, Some(a)), "sem link: kill_one");
+        assert!(!kills_through_link(None, None), "sem link: kill_one");
     }
 
     /// Nó Terminal (sessão efêmera): o histórico dele responde, o mais
