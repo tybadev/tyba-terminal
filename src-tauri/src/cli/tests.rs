@@ -1751,3 +1751,123 @@ fn zoom_help_says_the_screen_does_not_draw_it_yet() {
     assert!(SKILL.contains("tela ainda não desenha o zoom"));
     assert!(!USAGE.contains("maximiza o pane na aba"));
 }
+
+// ------------------------------ pane_moved ------------------------------
+
+/// Um `ls` sintético: cada workspace com os ids dos panes na ordem da tela.
+fn listing_of(workspaces: &[(&str, &[&str])]) -> Listing {
+    let mut position = 0;
+    Listing {
+        workspaces: workspaces
+            .iter()
+            .map(|(ws, panes)| WorkspaceEntry {
+                id: (*ws).into(),
+                name: (*ws).into(),
+                active: false,
+                panes: panes
+                    .iter()
+                    .map(|id| {
+                        position += 1;
+                        PaneEntry {
+                            id: (*id).into(),
+                            position,
+                            label: (*id).into(),
+                            kind: "shell".into(),
+                            agent: None,
+                        }
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// A ordem de cada workspace depois de aplicar os eventos sobre `before`.
+fn order_after_apply(before: &Listing, after: &Listing) -> Vec<(String, Vec<String>)> {
+    let mut listing = before.clone();
+    for event in events::diff(before, after) {
+        events::apply(&mut listing, &event);
+    }
+    listing
+        .workspaces
+        .iter()
+        .filter(|w| !w.panes.is_empty())
+        .map(|w| (w.id.clone(), w.panes.iter().map(|p| p.id.clone()).collect()))
+        .collect()
+}
+
+fn order(listing: &Listing) -> Vec<(String, Vec<String>)> {
+    listing
+        .workspaces
+        .iter()
+        .filter(|w| !w.panes.is_empty())
+        .map(|w| (w.id.clone(), w.panes.iter().map(|p| p.id.clone()).collect()))
+        .collect()
+}
+
+fn moved_ids(before: &Listing, after: &Listing) -> Vec<String> {
+    events::diff(before, after)
+        .into_iter()
+        .filter_map(|e| match e {
+            events::Event::PaneMoved { pane, .. } => Some(pane),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn pane_moved_one_event_when_a_pane_jumps_to_the_front() {
+    let before = listing_of(&[("w", &["a", "b", "c", "d"])]);
+    let after = listing_of(&[("w", &["d", "a", "b", "c"])]);
+    assert_eq!(moved_ids(&before, &after), vec!["d".to_string()]);
+    assert_eq!(
+        events::diff(&before, &after),
+        vec![events::Event::PaneMoved {
+            pane: "d".into(),
+            workspace: "w".into(),
+            after: None,
+            position: 1,
+        }]
+    );
+    assert_eq!(order_after_apply(&before, &after), order(&after));
+}
+
+#[test]
+fn pane_moved_swap_rebuilds_the_order() {
+    let before = listing_of(&[("w", &["a", "b", "c"])]);
+    let after = listing_of(&[("w", &["c", "b", "a"])]);
+    assert!(!moved_ids(&before, &after).is_empty());
+    assert_eq!(order_after_apply(&before, &after), order(&after));
+}
+
+#[test]
+fn pane_moved_across_workspaces_and_with_closes_and_opens() {
+    let before = listing_of(&[("w1", &["a", "b", "c"]), ("w2", &["d"])]);
+    let after = listing_of(&[("w1", &["c", "a"]), ("w2", &["d", "b", "e"])]);
+    let moved = moved_ids(&before, &after);
+    assert!(moved.contains(&"b".to_string()), "trocou de workspace");
+    assert!(!moved.contains(&"d".to_string()), "d não saiu do lugar");
+    assert_eq!(order_after_apply(&before, &after), order(&after));
+}
+
+#[test]
+fn pane_moved_not_emitted_when_others_close() {
+    // Fechar um pane muda a `position` dos de depois, mas não move ninguém.
+    let before = listing_of(&[("w", &["a", "b", "c"])]);
+    let after = listing_of(&[("w", &["b", "c"])]);
+    assert!(moved_ids(&before, &after).is_empty());
+}
+
+#[test]
+fn pane_moved_renders_and_serializes_with_its_type() {
+    let event = events::Event::PaneMoved {
+        pane: "0000000000000000000000000000abcd".into(),
+        workspace: "w".into(),
+        after: Some("x".into()),
+        position: 3,
+    };
+    assert!(events::render(&event).starts_with("moveu"));
+    let json = serde_json::to_value(&event).unwrap();
+    assert_eq!(json["event"], "pane_moved");
+    assert_eq!(json["after"], "x");
+}

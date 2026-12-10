@@ -9,7 +9,7 @@
 //! Protocolo, uma linha JSON por quadro, depois do pedido `{"op":"events"}`:
 //! - o primeiro é `{"type":"snapshot","seq":0,"revision":R,"payload":
 //!   {"through_seq":0,"listing":{…}}}` — o estado inteiro até o `seq` 0;
-//! - cada mudança é `{"type":"pane_opened"|"pane_closed"|"agent","seq":N,
+//! - cada mudança é `{"type":"pane_opened"|"pane_closed"|"pane_moved"|"agent","seq":N,
 //!   "revision":R,"payload":<o evento>}`, com `seq` sem buraco por conexão e
 //!   `revision` monotônica no app (sobe uma vez por lote de mudanças);
 //! - o último pode ser `{"type":"closed","seq":N,"payload":{"reason":…}}`:
@@ -55,6 +55,17 @@ pub enum Event {
     PaneClosed {
         pane: String,
     },
+    /// O pane trocou de workspace ou de lugar na ordem da tela (zoom não
+    /// conta: não muda a ordem). `after` é o pane logo antes dele no
+    /// workspace (`null` = o primeiro); `position` é a do `ls` depois da
+    /// mudança. Sai o mínimo que explica a ordem nova: numa troca de dois
+    /// panes vizinhos, um evento só basta.
+    PaneMoved {
+        pane: String,
+        workspace: String,
+        after: Option<String>,
+        position: usize,
+    },
     /// O agente do pane mudou: apareceu, trocou de estado ou saiu (`null`).
     Agent {
         pane: String,
@@ -78,23 +89,82 @@ pub fn diff(before: &Listing, after: &Listing) -> Vec<Event> {
         .filter(|(_, p)| !new.iter().any(|(_, n)| n.id == p.id))
         .map(|(_, p)| Event::PaneClosed { pane: p.id.clone() })
         .collect();
-    for (workspace, pane) in &new {
-        match old.iter().find(|(_, o)| o.id == pane.id) {
-            None => events.push(Event::PaneOpened {
+    let moved = moved(&old, &new);
+    for (i, (workspace, pane)) in new.iter().enumerate() {
+        let Some((_, o)) = old.iter().find(|(_, o)| o.id == pane.id) else {
+            events.push(Event::PaneOpened {
                 pane: pane.id.clone(),
                 workspace: workspace.clone(),
                 label: pane.label.clone(),
                 kind: pane.kind.clone(),
                 agent: pane.agent.clone(),
-            }),
-            Some((_, o)) if o.agent != pane.agent => events.push(Event::Agent {
+            });
+            continue;
+        };
+        if moved.contains(&pane.id) {
+            let after = i
+                .checked_sub(1)
+                .map(|j| &new[j])
+                .filter(|(w, _)| w == workspace)
+                .map(|(_, p)| p.id.clone());
+            events.push(Event::PaneMoved {
+                pane: pane.id.clone(),
+                workspace: workspace.clone(),
+                after,
+                position: pane.position,
+            });
+        }
+        if o.agent != pane.agent {
+            events.push(Event::Agent {
                 pane: pane.id.clone(),
                 agent: pane.agent.clone(),
-            }),
-            Some(_) => {}
+            });
         }
     }
     events
+}
+
+/// Os panes que estão nos dois lados e mudaram de lugar: os que trocaram de
+/// workspace e, dos outros, os que ficam fora da maior sequência que manteve
+/// a ordem antiga — o mínimo de movimentos que leva de uma ordem à outra.
+fn moved(old: &[(String, PaneEntry)], new: &[(String, PaneEntry)]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    // Índice antigo de cada pane que sobreviveu sem trocar de workspace, na
+    // ordem nova.
+    let mut kept: Vec<(usize, &str)> = Vec::new();
+    for (workspace, pane) in new {
+        match old.iter().position(|(_, o)| o.id == pane.id) {
+            Some(i) if &old[i].0 == workspace => kept.push((i, &pane.id)),
+            Some(_) => {
+                out.insert(pane.id.clone());
+            }
+            None => {}
+        }
+    }
+    // Maior subsequência crescente dos índices antigos (O(n log n)).
+    let mut tails: Vec<usize> = Vec::new(); // posição em `kept` do fim de cada tamanho
+    let mut prev: Vec<Option<usize>> = vec![None; kept.len()];
+    for k in 0..kept.len() {
+        let at = tails.partition_point(|&t| kept[t].0 < kept[k].0);
+        prev[k] = at.checked_sub(1).map(|a| tails[a]);
+        if at == tails.len() {
+            tails.push(k);
+        } else {
+            tails[at] = k;
+        }
+    }
+    let mut stay = vec![false; kept.len()];
+    let mut cur = tails.last().copied();
+    while let Some(k) = cur {
+        stay[k] = true;
+        cur = prev[k];
+    }
+    for (k, (_, id)) in kept.iter().enumerate() {
+        if !stay[k] {
+            out.insert((*id).to_string());
+        }
+    }
+    out
 }
 
 pub fn render(event: &Event) -> String {
@@ -111,6 +181,9 @@ pub fn render(event: &Event) -> String {
             pane, label, kind, ..
         } => format!("abriu    {}  {label}  [{kind}]", short(pane)),
         Event::PaneClosed { pane } => format!("fechou   {}", short(pane)),
+        Event::PaneMoved { pane, position, .. } => {
+            format!("moveu    {}  → posição {position}", short(pane))
+        }
         Event::Agent { pane, agent: a } => format!("agente   {}  {}", short(pane), agent(a)),
     }
 }
@@ -151,6 +224,39 @@ pub fn apply(listing: &mut Listing, event: &Event) {
                 agent: agent.clone(),
             });
         }
+        Event::PaneMoved {
+            pane,
+            workspace,
+            after,
+            position,
+        } => {
+            let mut entry = None;
+            for ws in &mut listing.workspaces {
+                if let Some(i) = ws.panes.iter().position(|p| &p.id == pane) {
+                    entry = Some(ws.panes.remove(i));
+                }
+            }
+            let Some(mut entry) = entry else { return };
+            entry.position = *position;
+            let index = match listing.workspaces.iter().position(|w| &w.id == workspace) {
+                Some(i) => i,
+                None => {
+                    listing.workspaces.push(WorkspaceEntry {
+                        id: workspace.clone(),
+                        name: String::new(),
+                        active: false,
+                        panes: Vec::new(),
+                    });
+                    listing.workspaces.len() - 1
+                }
+            };
+            let panes = &mut listing.workspaces[index].panes;
+            let at = after
+                .as_ref()
+                .and_then(|a| panes.iter().position(|p| &p.id == a))
+                .map_or(0, |i| i + 1);
+            panes.insert(at, entry);
+        }
         Event::Agent { pane, agent } => {
             for p in listing.workspaces.iter_mut().flat_map(|w| &mut w.panes) {
                 if &p.id == pane {
@@ -165,6 +271,7 @@ fn event_type(event: &Event) -> &'static str {
     match event {
         Event::PaneOpened { .. } => "pane_opened",
         Event::PaneClosed { .. } => "pane_closed",
+        Event::PaneMoved { .. } => "pane_moved",
         Event::Agent { .. } => "agent",
     }
 }

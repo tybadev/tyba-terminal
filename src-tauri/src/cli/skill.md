@@ -36,7 +36,7 @@ tyba capture <pane> --lines 80 # as últimas linhas do pane, já sem segredos
 tyba events --json
 ```
 
-Uma linha JSON por mudança (`pane_opened`, `pane_closed`, `agent`), na hora
+Uma linha JSON por mudança (`pane_opened`, `pane_closed`, `pane_moved`, `agent`), na hora
 em que acontece, até o app fechar; cada uma com `seq` e `revision`. Nunca
 termina sozinho: leia com um limite (`| head -n 1`) ou num processo em segundo
 plano.
