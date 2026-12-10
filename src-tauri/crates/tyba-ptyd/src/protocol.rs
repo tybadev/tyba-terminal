@@ -230,7 +230,6 @@ pub enum Request {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "PtyInfoWire", into = "PtyInfoWire")]
 pub struct PtyInfo {
     pub id: Uuid,
     pub pid: Option<u32>,
@@ -241,79 +240,56 @@ pub struct PtyInfo {
     ///
     /// No fio o `exited` segue o formato de sempre (`null` no vivo e no
     /// saído sem código); quem distingue os dois é o `exited_without_code`
-    /// de [`PtyInfoWire`]. O deserialize já devolve o valor reconstruído:
+    /// de [`exited_wire`]. O deserialize já devolve o valor reconstruído:
     /// nenhum leitor precisa saber da regra.
+    #[serde(flatten, with = "exited_wire")]
     pub exited: Option<Option<i32>>,
     /// O que o app pediu para guardar no `spawn` (D5).
+    #[serde(default)]
     pub meta: Option<Opaque>,
     /// Como o PTY nasceu (v5): o app religado sabe que a sessão é do Orbit.
+    #[serde(default)]
     pub sweep: Sweep,
     /// Algum app está ligado à saída dele agora (v6): é de outra instância
     /// viva, e o boot não o religa nem o mata.
+    #[serde(default)]
     pub attached: bool,
     /// O nome que o app que criou gravou no `spawn` (decisão 13 do R2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
-/// O [`PtyInfo`] como vai no fio. O `exited` sai `null` no vivo e no saído
-/// sem código, como sempre saiu; o `exited_without_code` (só presente quando
-/// `true`) marca o segundo caso. Um daemon v8 anterior a ele omite o campo e
-/// é lido como antes (`null` é vivo); um app anterior a ele ignora o campo,
-/// porque o `PtyInfo` nunca teve `deny_unknown_fields`.
-#[derive(Serialize, Deserialize)]
-struct PtyInfoWire {
-    id: Uuid,
-    pid: Option<u32>,
-    cols: u16,
-    rows: u16,
-    exited: Option<i32>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    exited_without_code: bool,
-    #[serde(default)]
-    meta: Option<Opaque>,
-    #[serde(default)]
-    sweep: Sweep,
-    #[serde(default)]
-    attached: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    label: Option<String>,
-}
+/// O `exited` do [`PtyInfo`] e do [`Reply::Attached`] no fio: sai `null` no
+/// vivo e no saído sem código, como sempre saiu; o `exited_without_code` (só
+/// presente quando `true`) marca o segundo caso. Um daemon v8 anterior a ele
+/// (ou um v7) omite o campo e é lido como antes (`null` é vivo); um app
+/// anterior a ele ignora o campo, porque nem o `PtyInfo` nem o `Reply` têm
+/// `deny_unknown_fields`.
+mod exited_wire {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-impl From<PtyInfoWire> for PtyInfo {
-    fn from(w: PtyInfoWire) -> Self {
-        let exited = match (w.exited, w.exited_without_code) {
+    #[derive(Serialize, Deserialize)]
+    struct Wire {
+        exited: Option<i32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exited_without_code: bool,
+    }
+
+    pub fn serialize<S: Serializer>(exited: &Option<Option<i32>>, s: S) -> Result<S::Ok, S::Error> {
+        Wire {
+            exited: exited.flatten(),
+            exited_without_code: *exited == Some(None),
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<i32>>, D::Error> {
+        let w = Wire::deserialize(d)?;
+        Ok(match (w.exited, w.exited_without_code) {
             (Some(code), _) => Some(Some(code)),
             (None, true) => Some(None),
             (None, false) => None,
-        };
-        PtyInfo {
-            id: w.id,
-            pid: w.pid,
-            cols: w.cols,
-            rows: w.rows,
-            exited,
-            meta: w.meta,
-            sweep: w.sweep,
-            attached: w.attached,
-            label: w.label,
-        }
-    }
-}
-
-impl From<PtyInfo> for PtyInfoWire {
-    fn from(p: PtyInfo) -> Self {
-        PtyInfoWire {
-            id: p.id,
-            pid: p.pid,
-            cols: p.cols,
-            rows: p.rows,
-            exited: p.exited.flatten(),
-            exited_without_code: p.exited == Some(None),
-            meta: p.meta,
-            sweep: p.sweep,
-            attached: p.attached,
-            label: p.label,
-        }
+        })
     }
 }
 
@@ -378,9 +354,11 @@ pub enum Reply {
     /// `start`: a posição absoluta (bytes que o PTY escreveu desde que
     /// nasceu) do primeiro byte do anel — a base do `processed` do `Detach`.
     /// `None` é o daemon de antes.
+    /// O `exited` vai no fio como o do [`PtyInfo`] (ver [`exited_wire`]).
     Attached {
         seq: u64,
         id: Uuid,
+        #[serde(flatten, with = "exited_wire")]
         exited: Option<Option<i32>>,
         #[serde(default)]
         seen: u64,
@@ -577,6 +555,87 @@ mod tests {
             let json = serde_json::to_string(&info(exited)).unwrap();
             let read: OldPtyInfo = serde_json::from_str(&json).unwrap();
             assert_eq!(read.exited, old, "{json}");
+        }
+    }
+
+    fn attached(exited: Option<Option<i32>>) -> Reply {
+        Reply::Attached {
+            seq: 1,
+            id: Uuid::from_u128(1),
+            exited,
+            seen: 0,
+            lost: 0,
+            start: Some(0),
+        }
+    }
+
+    /// O `Attached` segue a regra do `PtyInfo`: vivo, saído sem código e
+    /// saído com código vão e voltam iguais, e só o sem código leva o campo.
+    #[test]
+    fn attached_exited_round_trips_alive_no_code_and_code() {
+        for (exited, field, flag) in [
+            (None, "\"exited\":null", false),
+            (Some(None), "\"exited\":null", true),
+            (Some(Some(-9)), "\"exited\":-9", false),
+        ] {
+            let json = serde_json::to_string(&attached(exited)).unwrap();
+            assert!(json.contains(field), "{json}");
+            assert_eq!(
+                json.contains("\"exited_without_code\":true"),
+                flag,
+                "{json}"
+            );
+            let back: Reply = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, attached(exited), "{json}");
+        }
+    }
+
+    /// Um daemon de antes do campo manda o `Attached` sem ele (e um bem
+    /// antigo, sem `seen`/`lost`/`start`): lê-se como antes — `null` é vivo.
+    #[test]
+    fn attached_without_the_flag_reads_as_before() {
+        for (json, exited) in [
+            (
+                r#"{"msg":"attached","seq":1,"id":"00000000-0000-0000-0000-000000000001","exited":null,"seen":0,"lost":0,"start":0}"#,
+                None,
+            ),
+            (
+                r#"{"msg":"attached","seq":1,"id":"00000000-0000-0000-0000-000000000001","exited":7}"#,
+                Some(Some(7)),
+            ),
+            (
+                r#"{"msg":"attached","seq":1,"id":"00000000-0000-0000-0000-000000000001","exited":null}"#,
+                None,
+            ),
+        ] {
+            match serde_json::from_str::<Reply>(json).unwrap() {
+                Reply::Attached { exited: read, .. } => assert_eq!(read, exited, "{json}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Um app de antes do campo lê o `Attached` com o `exited` antigo: o
+    /// JSON novo decodifica, e o sem código aparece como o `null` de sempre.
+    #[test]
+    fn an_app_without_the_flag_still_decodes_the_new_attached() {
+        #[derive(Deserialize)]
+        #[serde(tag = "msg", rename_all = "snake_case")]
+        enum OldReply {
+            Attached {
+                #[allow(dead_code)]
+                seq: u64,
+                exited: Option<Option<i32>>,
+            },
+        }
+        for (exited, old) in [
+            (None, None),
+            (Some(None), None),
+            (Some(Some(3)), Some(Some(3))),
+        ] {
+            let json = serde_json::to_string(&attached(exited)).unwrap();
+            let OldReply::Attached { exited: read, .. } = serde_json::from_str(&json).unwrap();
+            assert_eq!(read, old, "{json}");
         }
     }
 }
