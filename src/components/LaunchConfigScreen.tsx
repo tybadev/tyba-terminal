@@ -243,7 +243,9 @@ export function LaunchConfigScreen({
           className="flex min-w-0 items-center gap-1.5 text-tyba-text-muted hover:text-tyba-text"
         >
           <FolderOpen size={14} className="shrink-0" />
-          <span className="truncate font-mono">{repoRoot || t("launchConfigNoFolder")}</span>
+          <span className="truncate font-mono">
+            {repoRoot ? repoRoot.replace(/^\/(Users|home)\/[^/]+/, "~") : t("launchConfigNoFolder")}
+          </span>
           <span className="shrink-0 text-tyba-blue">{repoRoot ? t("launchConfigChangeFolder") : t("launchConfigPickFolder")}</span>
         </button>
         <span className="flex-1" />
