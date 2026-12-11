@@ -6,12 +6,12 @@ description: "A porta de entrada da versão 2.0: o agente livre, o Orbit, o resu
 
 O 2.0 é a maior mudança do TYBA desde o começo. Cada parágrafo abaixo resume uma novidade e leva para a página que explica do começo ao fim. Se você quer pôr a mão na massa, os [Guias](/pt-br/guias/tres-agentes-em-paralelo) mostram as novidades trabalhando juntas, com exemplo concreto.
 
-{/* PRINT: novidades-visao-geral — janela inteira do TYBA 2.0 no tema claro: barra lateral com Sessões em cima e dois cartões de Agentes embaixo (um "em andamento", um "aguardando"), um pane com o claude rodando em ~/projetos/loja e a pílula "Turno" no rodapé. Dados fictícios.
+{/* PRINT: novidades-visao-geral — janela inteira do TYBA 2.0 no tema claro: barra lateral com Sessões em cima e dois cartões de Agentes embaixo (um "rodando", um "espera você"), um pane com o claude rodando em ~/projetos/loja e a pílula "Turno" no rodapé. Dados fictícios.
 <Frame>![O TYBA 2.0 com a barra lateral de Sessões e Agentes](/images/v2/novidades-visao-geral.png)</Frame> */}
 
 ## O agente roda livre, e o TYBA observa
 
-O Claude Code e o Codex rodam como num terminal comum: digitados num pane ou abertos pelo TYBA, com o seu env, a sua configuração e o prompt de permissão deles. Quem pede permissão é o próprio agente, uma vez só. O TYBA não pergunta de novo, não abre cartão de aprovação e não põe jaula em volta. Ele observa: estado, conversa, subagentes, diff e o aviso quando o agente precisa de você. Ver [Claude Code e Codex](/pt-br/agente/claude-code-e-codex) e [Agente iniciado no shell](/pt-br/agente/agente-no-shell).
+O Claude Code e o Codex rodam como num terminal comum: digitados num pane ou abertos pelo TYBA, com o seu env, a sua configuração e o prompt de permissão deles. Quem pede permissão é o próprio agente, uma vez só. O TYBA não pergunta de novo nem abre cartão de aprovação. Ele observa: estado, conversa, subagentes, diff e o aviso quando o agente precisa de você. Ver [Claude Code e Codex](/pt-br/agente/claude-code-e-codex) e [Agente iniciado no shell](/pt-br/agente/agente-no-shell).
 
 ## Um guarda-corpo fixo para o que não tem volta
 
@@ -48,7 +48,7 @@ Quando um turno do agente acaba, a pílula **Turno** na barra de status diz quan
 
 O ícone **Git** no cabeçalho abre uma tela inteira de Git, com **Fetch**, **Pull** e **Push** no topo e as seções **Alterações**, **Revisar**, **Histórico**, **Pull requests**, **CI** e **Turno**. O **Histórico** mostra o grafo de commits com filtro por autor e branch; **Pull requests** e **CI** trazem a lista, o detalhe e o log do job sem sair do app. O diff da sessão continua contra a base fixa do worktree. Ver [Ler o diff](/pt-br/review/ler-o-diff), [Pull requests](/pt-br/review/pull-requests) e [Commit e push](/pt-br/review/commit-e-push).
 
-{/* PRINT: novidades-git-historico — tela de Git na seção Histórico: coluna "Grafo" com duas branches (main e tyba/carrinho-a3f19c02), colunas Commit, Mensagem, Autor e Data, autores fictícios.
+{/* PRINT: novidades-git-historico — tela de Git na seção Histórico: coluna "Grafo" com duas branches (main e tyba/carrinho-a3f19c02), colunas Descrição, Commit, Autor e Data, autores fictícios.
 <Frame>![A tela de Git no Histórico, com o grafo de commits](/images/v2/novidades-git-historico.png)</Frame> */}
 
 ## Uso, contexto e o limite chegando

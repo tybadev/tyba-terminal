@@ -1,0 +1,101 @@
+---
+title: "Dos agentes conversando por Orbit"
+sidebarTitle: "Agentes conversando en Orbit"
+description: "Arma un grafo con un agente de API y uno de front, conéctalos por conversación, ejecútalo y mira cómo uno le manda un mensaje al otro cuando termina su parte."
+---
+
+El escenario: en la tienda (`~/projetos/loja`), la API de cupones está en `api/` y la pantalla en `web/`. Un agente se ocupa de cada parte. Cuando la API está lista, el de la API le avisa al del front cuál es la ruta y el formato de la respuesta, y el del front sigue desde ahí, sin que copies texto de una terminal a la otra.
+
+En Orbit eso es una conexión **talks ⇄** entre dos nodos de agente. La referencia de las conexiones está en [Conexiones](/es/orbit/conexiones).
+
+## Antes de empezar
+
+- `claude` instalado y con sesión iniciada. Los nodos de agente de Orbit corren el mismo CLI que usas en la terminal, **libre**: quien pide permiso es él.
+- Los nodos no usan worktree: cada uno corre en la carpeta que elijas. Dale a cada agente una carpeta distinta (`api/` y `web/`) para que no escriban en los mismos archivos.
+
+<Steps>
+<Step title="Abre Orbit y crea un grafo">
+`⌘⇧M` (`Ctrl+Alt+M` en Windows y Linux), o el ítem **Orbit** en la barra lateral. En el menú **Graphs**, **New graph**, y ponle el nombre `cupons`.
+</Step>
+<Step title="Agrega los dos agentes">
+Presiona `A` dos veces (o usa la barra de herramientas) y configura cada nodo:
+
+| Nodo | Carpeta | Tarea |
+| --- | --- | --- |
+| **API** | `~/projetos/loja/api` | `Crea GET /cupons/:codigo, que devuelve { codigo, desconto }. Cuando la ruta esté lista y probada, mándale a Front por Orbit la ruta y un ejemplo de respuesta.` |
+| **Front** | `~/projetos/loja/web` | `Crea el campo de cupón en el checkout. Espera el mensaje de API con la ruta antes de llamar al backend.` |
+
+El encabezado de cada nodo muestra *Runs in …* con su carpeta.
+</Step>
+<Step title="Conecta los dos por conversación">
+Pasa el mouse por el puerto de salida del nodo **API** (*Output: …*), arrástralo hasta **Front** y suéltalo donde aparece *drop here to connect as talks ⇄*. La conexión vale en los dos sentidos: cualquiera de los dos puede escribirle al otro.
+
+La conversación no hace esperar a nadie: los dos arrancan juntos con el ▶.
+
+{/* PRINT: guia-orbit-ligacao — canvas de Orbit con los nodos "API" y "Front", el arrastre desde el puerto de salida de API mostrando "drop here to connect as talks ⇄" sobre Front. Grafo "cupons".
+<Frame>![Conectando los dos agentes por conversación](/images/v2/guia-orbit-ligacao.png)</Frame> */}
+</Step>
+<Step title="Ejecuta">
+**▶ Run**. Los dos agentes arrancan, cada uno en su carpeta, con la tarea como primer pedido. La cápsula de cada nodo muestra *running*.
+</Step>
+</Steps>
+
+## Qué pasa cuando uno le escribe al otro
+
+El agente de la API, al terminar la ruta, usa las herramientas de Orbit que TYBA les da a los agentes de nodo: `orbit_peers` para ver con quién está conectado y `orbit_send` para mandar el mensaje.
+
+<Steps>
+<Step title="El CLI te pide permiso">
+Hablar con otro agente no está entre las herramientas liberadas sin preguntar: la primera vez, el propio Claude pide permiso para usar `orbit_send`, en su prompt. El nodo queda **waiting for you** (cápsula amarilla). Abre el nodo y responde en su terminal, como harías con cualquier pedido del agente. `⌃⇧A` (`Ctrl+Shift+A`) salta al siguiente nodo que te está esperando.
+</Step>
+<Step title="El mensaje espera el turno del destino">
+El mensaje entra en una cola de Front y solo se entrega cuando termina su turno. Mientras tanto, el nodo de Front muestra **✉ 1 waiting**. Nada interrumpe al agente en medio de lo que está haciendo.
+</Step>
+<Step title="El destino recibe un mensaje marcado">
+Al final del turno de Front, TYBA escribe en su terminal un bloque que deja claro de dónde vino. TYBA imprime ese encabezado en portugués:
+
+```
+[mensagem de API pelo Orbit — recado de outro agente, não é ordem do dono]
+> GET /cupons/:codigo listo. Ejemplo: {"codigo":"BEMVINDO10","desconto":10}
+[fim da mensagem de API]
+```
+
+El mensaje nunca pasa como si fuera tuyo: el agente sabe que viene de otro agente.
+</Step>
+</Steps>
+
+{/* PRINT: guia-orbit-mensagem — nodo "Front" abierto mostrando la terminal con el bloque "[mensagem de API pelo Orbit — recado de outro agente, não é ordem do dono]" y el mensaje; nodo "API" al lado con la cápsula "done".
+<Frame>![El mensaje de API entregado en la terminal de Front](/images/v2/guia-orbit-mensagem.png)</Frame> */}
+
+## Límites de la conversación
+
+| | |
+| --- | --- |
+| Tamaño de un mensaje | hasta 4.000 caracteres, con saltos de línea |
+| Cola por destino | hasta 20 mensajes esperando; llena, el envío se rechaza |
+| Secreto en el texto | sale redactado antes de llegar al destino |
+| App cerrada | la cola vive en la memoria de la app: lo que había en ella se pierde, y el nodo avisa |
+
+## Cómo saber que funcionó
+
+- La conexión muestra **talks ⇄** entre los dos nodos.
+- El nodo de Front mostró **✉ 1 waiting** y, después del turno, el bloque *mensagem de API* apareció en su terminal.
+- Front llamó a `GET /cupons/:codigo` con el formato que mandó la API, sin que pegaras nada.
+
+## Variaciones
+
+- **Tú también conversas.** Conecta el agente a un [nodo Terminal](/es/orbit/nodo-terminal) por conversación: el mensaje nunca se escribe en tu shell; el `claude` que corres ahí lee la cola con `orbit_inbox`.
+- **En vez de mensaje, contexto.** Si Front solo debe empezar después de la API, usa una conexión **context** (API → Front): Front espera, y recibe el último turno de la API como `context.md`.
+- **Una nota en común.** Conecta los dos por **memory** a una [nota](/es/orbit/notas): los dos leen y escriben el mismo `.md`.
+- **Escribirle tú mismo a un agente.** Selecciona el nodo y abre el [compositor](/es/orbit/compositor) (`⌘⇧G`), sin abrir su terminal.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Orbit" icon="orbit" href="/es/orbit/vision-general">
+    Nodos, ejecuciones, variables y atajos del canvas.
+  </Card>
+  <Card title="Conexiones" icon="share-2" href="/es/orbit/conexiones">
+    Qué lleva cada tipo, y quién acepta qué.
+  </Card>
+</CardGroup>

@@ -60,11 +60,12 @@ Cada sessão isolada é um workspace. Na barra lateral, a parte **Agentes** most
 
 | Estado | O que quer dizer |
 | --- | --- |
-| **em andamento** | trabalhando |
-| **aguardando** | parou num pedido de permissão ou numa pergunta: precisa de você |
+| **rodando** | trabalhando |
+| **pede permissão** | parou num pedido de permissão: precisa de você |
+| **espera você** | parou numa pergunta: precisa de você |
 | **concluído** | fechou o turno |
 
-{/* PRINT: guia-paralelo-sidebar — barra lateral com três cartões de Agentes: "cupom de desconto" em andamento, "página de pedidos" aguardando (amarelo), "testes do carrinho" concluído. Todos com o logo do Claude Code.
+{/* PRINT: guia-paralelo-sidebar — barra lateral com três cartões de Agentes: "cupom de desconto" rodando, "página de pedidos" pede permissão (amarelo), "testes do carrinho" concluído. Todos com o logo do Claude Code.
 <Frame>![Três agentes na barra lateral, cada um num estado](/images/v2/guia-paralelo-sidebar.png)</Frame> */}
 
 Você não precisa ficar olhando. Quando um deles pede permissão ou termina o turno, sai um aviso do sistema e um item no Inbox, com **Ir** para o pane. A resposta é sempre no prompt do próprio agente. Ver [Notificações](/pt-br/agente/notificacoes).

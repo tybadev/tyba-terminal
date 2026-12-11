@@ -23,9 +23,22 @@
             "group": "Começando",
             "pages": [
               "pt-br/index",
+              "pt-br/novidades-2-0",
               "pt-br/instalacao",
               "pt-br/primeira-sessao",
               "pt-br/tour-da-interface"
+            ]
+          },
+          {
+            "group": "Guias",
+            "pages": [
+              "pt-br/guias/tres-agentes-em-paralelo",
+              "pt-br/guias/mac-e-servidor-linux",
+              "pt-br/guias/orquestrar-pelo-cli",
+              "pt-br/guias/agentes-conversando-no-orbit",
+              "pt-br/guias/guarda-corpo-na-pratica",
+              "pt-br/guias/curl-para-snippet",
+              "pt-br/guias/repositorio-para-o-time"
             ]
           },
           {
@@ -167,9 +180,22 @@
             "group": "Getting started",
             "pages": [
               "en/index",
+              "en/whats-new-2-0",
               "en/installation",
               "en/first-session",
               "en/interface-tour"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "en/guides/three-agents-in-parallel",
+              "en/guides/mac-and-linux-server",
+              "en/guides/orchestrate-from-the-cli",
+              "en/guides/agents-talking-in-orbit",
+              "en/guides/guardrail-in-practice",
+              "en/guides/curl-to-snippet",
+              "en/guides/repo-for-the-team"
             ]
           },
           {
@@ -311,9 +337,22 @@
             "group": "Empezando",
             "pages": [
               "es/index",
+              "es/novedades-2-0",
               "es/instalacion",
               "es/primera-sesion",
               "es/tour-de-la-interfaz"
+            ]
+          },
+          {
+            "group": "Guías",
+            "pages": [
+              "es/guias/tres-agentes-en-paralelo",
+              "es/guias/mac-y-servidor-linux",
+              "es/guias/orquestar-desde-la-cli",
+              "es/guias/agentes-conversando-en-orbit",
+              "es/guias/baranda-en-la-practica",
+              "es/guias/curl-a-snippet",
+              "es/guias/repositorio-para-el-equipo"
             ]
           },
           {
