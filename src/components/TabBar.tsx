@@ -146,7 +146,7 @@ export function tabIcon(
   if (tab.root && !tab.view) {
     const glyphs = paneGlyphs(tab.root, agentOf);
     if (glyphs.length === 1) return glyphs[0];
-    return <span className="flex items-center gap-[3px]">{glyphs}</span>;
+    return <span className="flex items-center">{glyphs}</span>;
   }
   return null;
 }
@@ -459,7 +459,7 @@ export function TabBar({
               <span aria-hidden className="size-1.5 rounded-full bg-tyba-amber" />
             )}
             {/* Os glifos das escondidas, empilhados (dono, 2026-12-11). */}
-            <span aria-hidden className="flex items-center gap-[3px] text-tyba-text-muted">
+            <span aria-hidden className="flex items-center text-tyba-text-muted">
               {hidden.slice(0, MAX_GLYPHS).map((tab) => {
                 const icon = tab.root && !tab.view
                   ? paneGlyphs(tab.root, agentOf)[0]
