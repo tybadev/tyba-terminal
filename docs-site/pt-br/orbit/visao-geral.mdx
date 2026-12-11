@@ -8,6 +8,9 @@ O Orbit é a segunda tela do TYBA, ao lado do Terminal. Em vez de abas, ele most
 
 O Terminal não muda. O Orbit é um modo a mais, para quando o trabalho tem etapas.
 
+{/* PRINT: orbit-canvas — o canvas do Orbit com um grafo pequeno: Nota "Pedido" → Agente Claude "Implementar" → Processo "bun test" → Agente "Revisor", a execução #2 aberta (um nó pronto, um rodando, um aguardando), a faixa do topo com ▶ Executar, Execuções, Variáveis, Integrações, Papéis e Moldes, e a barra de ferramentas embaixo; pastas em /projetos/api
+<Frame>![O canvas do Orbit com quatro nós ligados e uma execução aberta](/images/v2/orbit-canvas.png)</Frame> */}
+
 ## Abrir
 
 <Tabs>
@@ -33,11 +36,15 @@ Para adicionar um nó: as ferramentas da barra, um duplo clique no canvas, ou `�
 | **Terminal** | `T` | Um shell de verdade no canvas, aberto na hora, sem ▶. Ver [Nó Terminal](/pt-br/orbit/no-terminal). |
 | **Processo** | `P` | Um comando (testes, servidor, script). A saída vira log, JSON, arquivo ou diff. |
 | **Nota** | `N` | Markdown, gravado como `.md` no disco. Ver [Notas](/pt-br/orbit/notas). |
-| **Navegador** | `B` | Uma página local (`localhost`, `127.0.0.1`, túnel). Endereço externo é recusado. |
+| **Navegador** | `B` | Uma página local (`localhost`, `127.0.0.1`, túnel) ou um arquivo `.html` da pasta do workspace ou do nó. Endereço externo é recusado. |
 | **Serviço** | — | Um container, uma porta aberta numa sessão ou um túnel. Entrega log e url. |
 | **Integração** | — | Um script seu, da gaveta **Integrações**, que vira nó. |
 
 Cada nó tem a **própria pasta** (no cabeçalho, "Roda em …"). Não há worktree: os nós rodam na pasta que você escolheu, como um terminal comum.
+
+Na barra, `V` volta ao cursor de seleção e `H` move o canvas. O último botão, **Falar com o Orquestrador**, abre o agente ou Terminal vivo do grafo, de preferência o que espera você.
+
+Um agente Claude ou Codex rodando no ▶ ganha as **ferramentas do Orbit**, as mesmas do [agente digitado no Terminal](/pt-br/orbit/no-terminal): cria nós, escreve o plano numa nota, controla um navegador. Para ele não criar nós, ligue **Não criar nós** no nó; as outras ferramentas ficam. O OpenCode não tem as ferramentas do Orbit.
 
 <Note>
 Os agentes do Orbit são **livres**, como o `claude` que você digita: quem pede permissão é o próprio CLI. O TYBA não aprova nada por você e não empilha jaula. O guarda-corpo fixo vale igual: push para main/master, merge e aprovação de PR são recusados.
@@ -73,9 +80,17 @@ Um agente que pede permissão, faz uma pergunta ou fecha o turno fica **esperand
 </Tab>
 </Tabs>
 
+Com algum nó esperando, a faixa de baixo mostra **N esperando você**: a lista de todos, o mais antigo primeiro, com **Abrir** em cada um.
+
+## Subagentes
+
+Quando o Claude de um nó dispara subagentes, cada um aparece numa pílula embaixo do nó, com o estado (rodando, pronto, parou) e o tempo. Só a rodada mais nova fica aberta; as anteriores ficam recolhidas. As pílulas não entram no grafo salvo.
+
 ## Variáveis
 
 Escreva `{{nome}}` na tarefa de um agente, no comando de um processo ou no script de uma integração, e defina o valor na gaveta **Variáveis**. Variável sem valor recusa o ▶ antes de rodar qualquer coisa. `{{nome=padrão}}` dá um valor padrão.
+
+As variáveis também viram variáveis de ambiente (`$nome`) nos terminais do grafo: o shell do nó Terminal, os processos e as integrações. Nome que não serve para variável de ambiente, ou que é do sistema ou do TYBA (`PATH`, `HOME`…), fica só no `{{nome}}`. O agente não recebe: para ele, a variável chega só pelo `{{nome}}` da tarefa. Terminal aberto usa os valores de quando abriu: pare (■) e abra de novo para aplicar.
 
 Uma variável pode ser **secreta**: o valor fica no Keychain e não sai no arquivo exportado. Por enquanto, só no macOS.
 
@@ -88,7 +103,7 @@ As duas gavetas ficam na faixa do topo, junto de **Execuções**, **Variáveis**
 
 ## Compartilhar um grafo
 
-No menu do canvas, **Exportar arquivo…** grava um `.tyba-orbit.toml`. **Importar arquivo…** mostra tudo que o arquivo traz (nós, comandos, pastas, variáveis, integrações, papéis) e nada roda nem é gravado antes de **Confirmar**. Variável secreta sai vazia no arquivo.
+Na engrenagem da faixa do topo (**Configurações do workspace**), **Exportar arquivo…** grava um `.tyba-orbit.toml`. **Importar arquivo…** mostra tudo que o arquivo traz (nós, comandos, pastas, variáveis, integrações, papéis) e nada roda nem é gravado antes de **Confirmar**. Variável secreta sai vazia no arquivo.
 
 ## Fechar o app
 
@@ -103,6 +118,7 @@ Valem com o teclado no canvas, nunca dentro do terminal de um nó.
 | Ação | macOS | Windows / Linux |
 | --- | --- | --- |
 | Alternar Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
+| Ferramentas da barra: selecionar, mover, Agente, Terminal, Processo, Nota, Navegador, Ligar | `V` `H` `A` `T` `P` `N` `B` `L` | `V` `H` `A` `T` `P` `N` `B` `L` |
 | Ir para o 1º–9º nó (ordem de leitura) | `⌘1`…`⌘9` | `Ctrl+1`…`Ctrl+9` |
 | Próximo nó esperando você | `⌃⇧A` | `Ctrl+Shift+A` |
 | Seguir o fio da ligação | `⌃⇧L` | `Ctrl+Shift+L` |
