@@ -120,9 +120,24 @@ fn split(command: &str) -> Vec<Word> {
     words
 }
 
+/// `NOME=valor` no começo da linha (`PGPASSWORD=… psql`): o tamanho do nome.
+fn assignment(word: &Word) -> Option<usize> {
+    let (name, _) = word.value.split_once('=')?;
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    ((first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    .then_some(name.len())
+}
+
+/// Onde começa o comando, depois das atribuições de ambiente.
+fn command_at(words: &[Word]) -> usize {
+    words.iter().take_while(|w| assignment(w).is_some()).count()
+}
+
 fn is_curl(words: &[Word]) -> bool {
     words
-        .first()
+        .get(command_at(words))
         .is_some_and(|w| w.value.rsplit('/').next() == Some("curl"))
 }
 
@@ -196,6 +211,8 @@ const WITH_VALUE: &[&str] = &[
     "--noproxy",
     "--proxy-header",
     "--aws-sigv4",
+    "--pass",
+    "--proxy-pass",
 ];
 
 const DATA: &[&str] = &[
@@ -236,7 +253,7 @@ fn parse_curl(words: &[Word]) -> Option<Curl> {
     let mut data = false;
     let mut head = false;
     let mut get = false;
-    let mut i = 1;
+    let mut i = command_at(words) + 1;
     while i < words.len() {
         let v = words[i].value.as_str();
         let mut take = |name: &str, word: usize, at: usize| {
@@ -406,6 +423,26 @@ fn is_id(segment: &str) -> bool {
     (!segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit())) || is_uuid(segment)
 }
 
+/// Segmento de caminho com cara de token (webhook do Slack, do Discord): longo
+/// e com classes de caractere misturadas. UUID e hash hexadecimal não contam.
+fn is_opaque(segment: &str) -> bool {
+    let n = segment.len();
+    if n < 20
+        || is_uuid(segment)
+        || !segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return false;
+    }
+    let lower = segment.chars().any(|c| c.is_ascii_lowercase());
+    let upper = segment.chars().any(|c| c.is_ascii_uppercase());
+    let digit = segment.chars().any(|c| c.is_ascii_digit());
+    let letter = lower || upper;
+    let hex = segment.chars().all(|c| c.is_ascii_hexdigit());
+    (lower && upper && digit) || (n >= 32 && letter && digit && !hex)
+}
+
 /// "O mesmo curl": método, host e caminho, com os ids do caminho iguais entre
 /// si. `GET api.exemplo.dev/v1/pedidos/:id`. Query, cabeçalhos e corpo ficam
 /// de fora — o segredo mora neles, e o endpoint é o mesmo.
@@ -422,7 +459,14 @@ pub fn signature(command: &str) -> Option<String> {
     for (a, b) in &parts.segments {
         let seg = &url[*a..*b];
         path.push('/');
-        path.push_str(if is_id(seg) { ":id" } else { seg });
+        path.push_str(if is_id(seg) {
+            ":id"
+        } else if is_opaque(seg) {
+            // Token de webhook no caminho: nem o disco da recusa o vê.
+            ":secret"
+        } else {
+            seg
+        });
     }
     if path.is_empty() {
         path.push('/');
@@ -518,30 +562,59 @@ pub enum SuggestError {
     SecretLeft,
 }
 
-/// Cabeçalhos cujo valor inteiro é segredo, além do `Authorization`.
-fn secret_header(name: &str) -> bool {
+/// Nome de cabeçalho, parâmetro, campo de corpo ou variável cujo valor é
+/// segredo: `X-Api-Key`, `Ocp-Apim-Subscription-Key`, `private_token`,
+/// `client_secret`, `PGPASSWORD`, `Cookie`. Errar para este lado só deixa um
+/// campo a mais pedido na hora; errar para o outro grava o segredo.
+fn secret_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    [
-        "token", "api-key", "apikey", "api_key", "secret", "x-auth", "password",
-    ]
-    .iter()
-    .any(|k| n.contains(k))
+    let whole = [
+        "token",
+        "secret",
+        "passw",
+        "pwd",
+        "session",
+        "signature",
+        "apikey",
+        "cookie",
+        "credential",
+    ];
+    if whole.iter().any(|k| n.contains(k)) {
+        return true;
+    }
+    n.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
+        matches!(part, "pass" | "auth" | "sig" | "key")
+            || part.ends_with("key")
+            || part.starts_with("authoriz")
+            || part.starts_with("authent")
+    })
 }
 
-/// Parâmetros de query que carregam segredo.
-fn secret_query(name: &str) -> bool {
-    matches!(
-        name,
-        "api_key"
-            | "apikey"
-            | "api-key"
-            | "token"
-            | "access_token"
-            | "auth_token"
-            | "key"
-            | "secret"
-            | "password"
-    )
+/// Os pares `nome=valor` de um corpo de formulário (`a=1&senha=x`) e os
+/// `"nome": "valor"` de um JSON, como (nome, início e fim do valor).
+fn body_pairs(body: &str) -> Vec<(String, usize, usize)> {
+    static JSON_PAIR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#""((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)""#).unwrap()
+    });
+    if body.trim_start().starts_with(['{', '[']) {
+        return JSON_PAIR
+            .captures_iter(body)
+            .map(|c| {
+                let v = c.get(2).unwrap();
+                (c[1].to_string(), v.start(), v.end())
+            })
+            .collect();
+    }
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for pair in body.split('&') {
+        if let Some((name, value)) = pair.split_once('=') {
+            let a = offset + name.len() + 1;
+            out.push((name.trim().to_string(), a, a + value.len()));
+        }
+        offset += pair.len() + 1;
+    }
+    out
 }
 
 /// Mostra o começo de um segredo longo e mascara o resto; curto ou já redigido
@@ -658,6 +731,16 @@ pub fn suggest(command: &str) -> Result<Suggestion, SuggestError> {
     let curl = parse_curl(&words);
     // (palavra, início e fim no valor, detalhe)
     let mut secrets: Vec<(usize, usize, usize, String)> = Vec::new();
+    // A variável sugerida quando o segredo já vinha de uma (`PGPASSWORD=…`).
+    let mut env_names: Vec<((usize, usize), String)> = Vec::new();
+    for (w, word) in words.iter().enumerate().take(command_at(&words)) {
+        let name_len = assignment(word).unwrap_or(0);
+        let name = &word.value[..name_len];
+        if secret_name(name) && word.value.len() > name_len + 1 {
+            secrets.push((w, name_len + 1, word.value.len(), format!("{name}=")));
+            env_names.push(((w, name_len + 1), name.to_string()));
+        }
+    }
     let mut host: Option<(usize, usize, usize)> = None;
     let mut ids: Vec<(usize, usize, usize, String)> = Vec::new();
     let mut host_text: Option<String> = None;
@@ -701,7 +784,7 @@ pub fn suggest(command: &str) -> Result<Suggestion, SuggestError> {
                                 name.trim().to_string(),
                             )),
                         }
-                    } else if secret_header(&lname) {
+                    } else if secret_name(&lname) {
                         secrets.push((
                             opt.word,
                             body_at,
@@ -723,8 +806,43 @@ pub fn suggest(command: &str) -> Result<Suggestion, SuggestError> {
                         }
                     }
                 }
-                "--oauth2-bearer" if !v.is_empty() => {
+                "--oauth2-bearer" | "--pass" | "--proxy-pass" if !v.is_empty() => {
                     secrets.push((opt.word, opt.at, value.len(), opt.name.clone()));
+                }
+                // `-b 'sessao=…'`; sem `=` é o arquivo de cookies.
+                "-b" | "--cookie" if v.contains('=') => {
+                    secrets.push((opt.word, opt.at, value.len(), opt.name.clone()));
+                }
+                // `-E cert.pem:senha` (o `C:` de um caminho do Windows não é).
+                "-E" | "--cert" => {
+                    let drive = v.len() > 2
+                        && v.as_bytes()[1] == b':'
+                        && v.as_bytes()[0].is_ascii_alphabetic();
+                    let from = if drive { 2 } else { 0 };
+                    if let Some(colon) = v[from..].find(':') {
+                        let a = opt.at + from + colon + 1;
+                        if a < value.len() {
+                            secrets.push((opt.word, a, value.len(), format!("{} …:", opt.name)));
+                        }
+                    }
+                }
+                name if DATA.contains(&name) && !v.starts_with('@') => {
+                    // `-F nome=valor;type=…`: o `;` fecha o valor no `-F`.
+                    let body = if matches!(name, "-F" | "--form") {
+                        &v[..v.find(';').unwrap_or(v.len())]
+                    } else {
+                        v
+                    };
+                    for (field, a, b) in body_pairs(body) {
+                        if secret_name(&field) && b > a && !body[a..b].starts_with('@') {
+                            secrets.push((
+                                opt.word,
+                                opt.at + a,
+                                opt.at + b,
+                                format!("{name} {field}"),
+                            ));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -736,7 +854,7 @@ pub fn suggest(command: &str) -> Result<Suggestion, SuggestError> {
                     secrets.push((w, at + a, at + b, "user:…@".into()));
                 }
                 for (name, (a, b)) in &parts.query {
-                    if secret_query(name) && b > a {
+                    if secret_name(name) && b > a {
                         secrets.push((w, at + a, at + b, format!("{name}=")));
                     }
                 }
@@ -748,6 +866,8 @@ pub fn suggest(command: &str) -> Result<Suggestion, SuggestError> {
                     path.push(seg.to_string());
                     if is_id(seg) {
                         ids.push((w, at + a, at + b, format!("/{prev}/…")));
+                    } else if is_opaque(seg) {
+                        secrets.push((w, at + a, at + b, format!("/{prev}/…")));
                     }
                     prev = seg;
                 }
@@ -755,7 +875,7 @@ pub fn suggest(command: &str) -> Result<Suggestion, SuggestError> {
         }
     }
     // O que o redator reconhece, em qualquer palavra de qualquer comando.
-    for (w, word) in words.iter().enumerate().skip(1) {
+    for (w, word) in words.iter().enumerate() {
         for (a, b) in pattern_secrets(&word.value) {
             let overlaps = secrets
                 .iter()
@@ -783,11 +903,19 @@ pub fn suggest(command: &str) -> Result<Suggestion, SuggestError> {
             name: format!("token{suffix}"),
             detail: detail.clone(),
             value: mask(&words[*w].value[*a..*b]),
-            env: Some(if n == 0 {
-                format!("{env}_TOKEN")
-            } else {
-                format!("{env}_TOKEN_{}", n + 1)
-            }),
+            env: Some(
+                env_names
+                    .iter()
+                    .find(|(at, _)| *at == (*w, *a))
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_else(|| {
+                        if n == 0 {
+                            format!("{env}_TOKEN")
+                        } else {
+                            format!("{env}_TOKEN_{}", n + 1)
+                        }
+                    }),
+            ),
             raw,
         });
     }
@@ -862,6 +990,11 @@ pub fn apply(
         let text = match (field.kind, choice) {
             (FieldKind::Secret, Choice::Fixed) => return Err(SuggestError::FixedSecret),
             (_, Choice::Fixed) => continue,
+            // Segredo fora de aspas ganha aspas simples: nada do valor
+            // colado ali (`!`, `~`, glob) chega a ser lido pelo shell.
+            (FieldKind::Secret, Choice::Field) if quote == Quote::None => {
+                format!("'{{{{{}}}}}'", field.name)
+            }
             (_, Choice::Field) => format!("{{{{{}}}}}", field.name),
             (FieldKind::Secret, Choice::Env) => {
                 let var = field.env.clone().unwrap_or_else(|| "API_TOKEN".into());
@@ -869,7 +1002,7 @@ pub fn apply(
                     // Aspas simples não expandem: fecha, lê a variável entre
                     // aspas duplas e reabre.
                     Quote::Single => format!("'\"${var}\"'"),
-                    _ => {
+                    Quote::Double => {
                         let glued = command[end..]
                             .chars()
                             .next()
@@ -880,6 +1013,8 @@ pub fn apply(
                             format!("${var}")
                         }
                     }
+                    // Fora de aspas, entre aspas duplas: sem quebra em palavras.
+                    Quote::None => format!("\"${var}\""),
                 }
             }
             (_, Choice::Env) => return Err(SuggestError::EnvNotSecret),
@@ -1177,7 +1312,7 @@ mod tests {
             out,
             concat!(
                 "curl -u ana",
-                ":{{token}} https://bob:{{token2}}@api.exemplo.dev/v1/itens?api_key=$API_TOKEN_3&page=2"
+                ":'{{token}}' https://bob:'{{token2}}'@api.exemplo.dev/v1/itens?api_key=\"$API_TOKEN_3\"&page=2"
             )
         );
         assert_eq!(s.alias, "iten");
@@ -1203,7 +1338,7 @@ mod tests {
         assert_eq!(kinds(&s), vec![(FieldKind::Secret, "token", "")]);
         assert_eq!(
             apply(cmd, &s, &[Choice::Field]).unwrap(),
-            "deploy --chave {{token}} --env prod"
+            "deploy --chave '{{token}}' --env prod"
         );
         let plain = suggest("kubectl -n teste logs deploy/api").unwrap();
         assert!(plain.fields.is_empty());
@@ -1268,6 +1403,155 @@ mod tests {
             })
             .unwrap();
         assert_eq!(invite_for(&store, again, 40, 10), None, "já é snippet");
+    }
+
+    /// Os campos de segredo de `cmd`, como (detalhe, valor cru).
+    fn secrets_of(cmd: &str) -> Vec<(String, String)> {
+        let s = suggest(cmd).unwrap();
+        s.fields
+            .iter()
+            .filter(|f| f.kind == FieldKind::Secret)
+            .map(|f| (f.detail.clone(), cmd[f.raw.0..f.raw.1].to_string()))
+            .collect()
+    }
+
+    /// Cada forma vira campo de segredo obrigatório (nunca fixo), e o que
+    /// sobra no comando salvo não tem o token.
+    #[test]
+    fn every_secret_form_becomes_a_mandatory_field() {
+        let cases: Vec<(String, &str)> = vec![
+            (format!("curl -H 'Cookie: sessao={TOKEN}' https://api.exemplo.dev/x"), "Cookie"),
+            (format!("curl -b 'sessao={TOKEN}' https://api.exemplo.dev/x"), "-b"),
+            (format!("curl --cookie sessao={TOKEN} https://api.exemplo.dev/x"), "--cookie"),
+            (format!("curl -d 'user=ana&password={TOKEN}' https://api.exemplo.dev/x"), "-d password"),
+            (format!("curl --data-urlencode client_secret={TOKEN} https://api.exemplo.dev/x"), "--data-urlencode client_secret"),
+            (format!("curl -F 'api_key={TOKEN};type=text/plain' https://api.exemplo.dev/x"), "-F api_key"),
+            (format!("curl --json '{{\"user\":\"ana\",\"token\":\"{TOKEN}\"}}' https://api.exemplo.dev/x"), "--json token"),
+            (format!("curl -d '{{\"secret\": \"{TOKEN}\"}}' https://api.exemplo.dev/x"), "-d secret"),
+            (format!("curl 'https://api.exemplo.dev/x?private_token={TOKEN}'"), "private_token="),
+            (format!("curl 'https://api.exemplo.dev/x?client_secret={TOKEN}&a=1'"), "client_secret="),
+            (format!("curl 'https://api.exemplo.dev/x?refresh_token={TOKEN}'"), "refresh_token="),
+            (format!("curl 'https://api.exemplo.dev/x?sig={TOKEN}'"), "sig="),
+            (format!("curl -H 'Ocp-Apim-Subscription-Key: {TOKEN}' https://api.exemplo.dev/x"), "Ocp-Apim-Subscription-Key"),
+            (format!("curl -H 'X-Session-Id: {TOKEN}' https://api.exemplo.dev/x"), "X-Session-Id"),
+            (format!("curl -E cert.pem:{TOKEN} https://api.exemplo.dev/x"), "-E …:"),
+            (format!("curl --cert 'C:/certs/c.pem:{TOKEN}' https://api.exemplo.dev/x"), "--cert …:"),
+            (format!("curl --pass {TOKEN} --key k.pem https://api.exemplo.dev/x"), "--pass"),
+            (format!("curl --proxy-user ana:{TOKEN} https://api.exemplo.dev/x"), "--proxy-user ana"),
+            (format!("PGPASSWORD={TOKEN} psql -h db.exemplo.dev"), "PGPASSWORD="),
+            (format!("API_TOKEN='{TOKEN}' curl https://api.exemplo.dev/x"), "API_TOKEN="),
+            (format!("DEPLOY_KEY={TOKEN} ./deploy.sh"), "DEPLOY_KEY="),
+        ];
+        for (cmd, detail) in &cases {
+            let found = secrets_of(cmd);
+            // Cookie vai inteiro: o nome dele também identifica a sessão.
+            let raw = if detail.contains("ookie") || *detail == "-b" {
+                format!("sessao={TOKEN}")
+            } else {
+                TOKEN.to_string()
+            };
+            assert_eq!(found, vec![(detail.to_string(), raw)], "{cmd}");
+            let s = suggest(cmd).unwrap();
+            let fixed: Vec<Choice> = s
+                .fields
+                .iter()
+                .map(|f| match f.kind {
+                    FieldKind::Secret => Choice::Fixed,
+                    _ => Choice::Fixed,
+                })
+                .collect();
+            assert_eq!(
+                apply(cmd, &s, &fixed),
+                Err(SuggestError::FixedSecret),
+                "{cmd}"
+            );
+            let asked: Vec<Choice> = s
+                .fields
+                .iter()
+                .map(|f| match f.kind {
+                    FieldKind::Secret => Choice::Field,
+                    _ => Choice::Fixed,
+                })
+                .collect();
+            let saved = apply(cmd, &s, &asked).unwrap();
+            assert!(!saved.contains(TOKEN), "{saved}");
+            assert!(saved.contains("{{token}}"), "{saved}");
+        }
+    }
+
+    #[test]
+    fn the_env_var_of_an_assignment_is_its_own_name() {
+        let cmd = format!("PGPASSWORD={TOKEN} psql -h db.exemplo.dev");
+        let s = suggest(&cmd).unwrap();
+        assert_eq!(s.fields[0].env.as_deref(), Some("PGPASSWORD"));
+        assert_eq!(
+            apply(&cmd, &s, &[Choice::Env]).unwrap(),
+            "PGPASSWORD=\"$PGPASSWORD\" psql -h db.exemplo.dev"
+        );
+        assert_eq!(
+            apply(&cmd, &s, &[Choice::Field]).unwrap(),
+            "PGPASSWORD='{{token}}' psql -h db.exemplo.dev"
+        );
+        // O curl depois das atribuições continua sendo curl.
+        let curl = format!("LANG=C API_TOKEN={TOKEN} curl https://api.exemplo.dev/v1/pedidos/7");
+        assert_eq!(
+            signature(&curl).as_deref(),
+            Some("GET api.exemplo.dev/v1/pedidos/:id")
+        );
+    }
+
+    #[test]
+    fn plain_names_and_file_references_are_not_secrets() {
+        for cmd in [
+            "curl -H 'Accept: application/json' -H 'X-Author: ana' https://api.exemplo.dev/x?author=ana&page=2",
+            "curl -b cookies.txt https://api.exemplo.dev/x",
+            "curl -d @corpo.json https://api.exemplo.dev/x",
+            "curl -F 'token=@arquivo.txt' https://api.exemplo.dev/x",
+            "curl -E cert.pem https://api.exemplo.dev/x",
+            "LANG=C ls",
+            "curl https://api.exemplo.dev/commits/0123456789abcdef0123456789abcdef01234567",
+            "curl https://api.exemplo.dev/v1/pedidos/0f8fad5b-d9cb-469f-a165-70867728950e",
+        ] {
+            assert_eq!(secrets_of(cmd), vec![], "{cmd}");
+        }
+    }
+
+    /// Token de webhook no caminho: longo, letras dos dois tamanhos e
+    /// dígitos. Sintético, montado por partes.
+    const HOOK: &str = concat!("TfalsoHook", "0000aaaa1111ZZ");
+
+    #[test]
+    fn an_opaque_path_segment_is_a_secret_and_leaves_the_signature() {
+        let cmd = format!("curl -X POST https://hooks.exemplo.dev/services/T000/B000/{HOOK}");
+        assert_eq!(
+            secrets_of(&cmd),
+            vec![("/B000/…".to_string(), HOOK.to_string())]
+        );
+        let sig = signature(&cmd).unwrap();
+        assert_eq!(sig, "POST hooks.exemplo.dev/services/T000/B000/:secret");
+        assert!(!sig.contains(HOOK));
+        let invite_secret = suggest(&cmd)
+            .unwrap()
+            .fields
+            .iter()
+            .any(|f| f.kind == FieldKind::Secret);
+        assert!(invite_secret, "o convite diz \"sem o token\"");
+    }
+
+    #[test]
+    fn an_unquoted_secret_field_is_saved_between_single_quotes() {
+        let cmd = format!("curl -H Authorization:{TOKEN} https://api.exemplo.dev/x?a=1");
+        let s = suggest(&cmd).unwrap();
+        let saved = apply(&cmd, &s, &[Choice::Field, Choice::Fixed]).unwrap();
+        assert_eq!(
+            saved,
+            "curl -H Authorization:'{{token}}' https://api.exemplo.dev/x?a=1"
+        );
+        let env = apply(&cmd, &s, &[Choice::Env, Choice::Fixed]).unwrap();
+        assert_eq!(
+            env,
+            "curl -H Authorization:\"$API_TOKEN\" https://api.exemplo.dev/x?a=1"
+        );
     }
 
     #[test]

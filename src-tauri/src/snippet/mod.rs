@@ -49,19 +49,31 @@ pub struct Placeholder {
 }
 
 /// O placeholder guarda um segredo? `{{token}}` (e `token2`, `token3`…, que o
-/// "Salvar como snippet" cria) e os nomes que não deixam dúvida.
+/// "Salvar como snippet" cria), `secret*`, `*_token` e os nomes que não deixam
+/// dúvida.
 pub fn is_secret_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
+    let n = name.to_ascii_lowercase().replace('-', "_");
     let numbered = |base: &str| {
         n.strip_prefix(base)
             .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
     };
-    numbered("token")
-        || numbered("password")
-        || numbered("senha")
-        || numbered("secret")
-        || numbered("api_key")
-        || numbered("apikey")
+    [
+        "token",
+        "password",
+        "senha",
+        "api_key",
+        "apikey",
+        "access_token",
+        "auth_token",
+        "pass",
+        "passwd",
+        "pwd",
+    ]
+    .iter()
+    .any(|base| numbered(base))
+        || n.starts_with("secret")
+        || n.trim_end_matches(|c: char| c.is_ascii_digit())
+            .ends_with("_token")
 }
 
 const OPEN: &str = "{{";
@@ -365,30 +377,43 @@ fn ask_secrets(
 pub enum SecretError {
     #[error("falta o segredo {{{{{0}}}}}")]
     Missing(String),
-    #[error("o segredo {{{{{0}}}}} tem aspas, espaço, $, crase ou barra: cole só o token")]
+    #[error(
+        "o segredo {{{{{0}}}}} só pode ter letras, dígitos e . _ ~ + / = : @ % - (sem começar \
+         por - @ : ~ =); para outro valor, use uma variável de ambiente ($VARIAVEL) no snippet"
+    )]
     Unsafe(String),
-    #[error("o segredo {{{{{0}}}}} é curto demais para ser escondido do bloco")]
-    Short(String),
+    #[error(
+        "o segredo {{{{{0}}}}} precisa de pelo menos {1} caracteres para sair redigido do \
+         bloco; para um valor curto, use uma variável de ambiente ($VARIAVEL) no snippet"
+    )]
+    Short(String, usize),
 }
 
-/// O valor de um segredo entra no comando sem aspas próprias — dentro das que
-/// o comando já tem. Aspas, `$`, crase, barra ou espaço ali mudariam o comando
-/// que roda; token de verdade não tem nada disso, então é recusado em vez de
-/// escapado.
+/// O que um segredo pode ter: o alfabeto de token, base64 e URL-encoding.
+fn secret_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '.' | '_' | '~' | '+' | '/' | '=' | ':' | '@' | '%' | '-')
+}
+
+/// O valor de um segredo entra no comando sem escape — o snippet salvo o põe
+/// entre aspas simples, mas um snippet de repositório pode não pôr. Por isso
+/// a lista é do que PODE (nada que o shell leia: `!`, `;`, `&`, `|`, `$(`,
+/// crase, espaço, `#`, aspas), e o começo é mais estreito: `-` vira opção,
+/// `@` faz o curl ler um arquivo, `~` e `=` o shell expande, `:` emenda num
+/// `user:`. O que fica de fora vai por `$VARIAVEL`, que o próprio shell lê.
 pub fn check_secret(name: &str, value: &str) -> Result<(), SecretError> {
     if value.is_empty() {
         return Err(SecretError::Missing(name.to_string()));
     }
-    if value
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '$' | '`' | '\\'))
-    {
+    let bad_start = value.starts_with(['-', '@', ':', '~', '=']);
+    if bad_start || !value.chars().all(secret_char) {
         return Err(SecretError::Unsafe(name.to_string()));
     }
-    // Abaixo disto o redator não redige o literal ("1" viraria marca em toda
-    // saída), e o segredo apareceria no bloco.
-    if value.chars().count() < crate::session::redact::MIN_LITERAL_CHARS {
-        return Err(SecretError::Short(name.to_string()));
+    // O redator guarda só a impressão do valor ([`crate::session::prints`]):
+    // curto, ela seria quebrada por força bruta.
+    let min = crate::session::prints::MIN_CHARS;
+    if value.chars().count() < min {
+        return Err(SecretError::Short(name.to_string(), min));
     }
     Ok(())
 }
@@ -467,11 +492,25 @@ mod tests {
     #[test]
     fn secret_names() {
         for name in [
-            "token", "token2", "TOKEN", "password", "senha", "api_key", "secret",
+            "token",
+            "token2",
+            "TOKEN",
+            "password",
+            "senha",
+            "api_key",
+            "api-key",
+            "secret",
+            "secret_key",
+            "access_token",
+            "auth_token",
+            "gitlab_token",
+            "pass",
+            "passwd",
+            "pwd",
         ] {
             assert!(is_secret_name(name), "{name}");
         }
-        for name in ["id", "host", "tokens-list", "tokenx", "env"] {
+        for name in ["id", "host", "tokens-list", "tokenx", "env", "passo"] {
             assert!(!is_secret_name(name), "{name}");
         }
     }
@@ -479,22 +518,40 @@ mod tests {
     #[test]
     fn secret_value_cannot_change_the_command() {
         assert_eq!(check_secret("token", "tok_falso.0000-aaaa+/="), Ok(()));
+        assert_eq!(check_secret("token", "ana%40falsa:senha@x~1"), Ok(()));
         assert_eq!(
             check_secret("token", ""),
             Err(SecretError::Missing("token".into()))
         );
         assert_eq!(
-            check_secret("token", "abc"),
-            Err(SecretError::Short("token".into()))
+            check_secret("token", "abc0000aaaa"),
+            Err(SecretError::Short(
+                "token".into(),
+                crate::session::prints::MIN_CHARS
+            ))
         );
+        // Tudo que o shell leria, no meio de um valor longo o bastante.
         for bad in [
-            "a\" ; rm -rf ~ #",
-            "a'b",
-            "$(id)",
-            "a`id`",
-            "a b",
-            "a\\b",
-            "a\rb",
+            "tok_falso!0000aaaa",
+            "tok_falso;0000aaaa",
+            "tok_falso&0000aaaa",
+            "tok_falso|0000aaaa",
+            "tok_falso$(id)0000",
+            "tok_falso`id`0000",
+            "tok_falso 0000aaaa",
+            "tok_falso#0000aaaa",
+            "tok_falso\"0000aaaa",
+            "tok_falso'0000aaaa",
+            "tok_falso\\0000aaaa",
+            "tok_falso*0000aaaa",
+            "tok_falso\r0000aaaa",
+            "tok_falso\u{e9}0000aaaa",
+            // O começo estreito: opção, arquivo do curl, expansões.
+            "-tok_falso0000aaaa",
+            "@tok_falso0000aaaa",
+            ":tok_falso0000aaaa",
+            "~tok_falso0000aaaa",
+            "=tok_falso0000aaaa",
         ] {
             assert_eq!(
                 check_secret("token", bad),
@@ -502,6 +559,8 @@ mod tests {
                 "{bad:?}"
             );
         }
+        let msg = SecretError::Unsafe("token".into()).to_string();
+        assert!(msg.contains("$VARIAVEL"), "{msg}");
     }
 
     #[test]
