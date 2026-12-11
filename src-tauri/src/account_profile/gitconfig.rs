@@ -116,9 +116,13 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// O `gh` absoluto, pelo PATH de login.
 pub fn gh_binary() -> Option<PathBuf> {
-    std::env::split_paths(&crate::shell_path::agent_path())
-        .map(|dir| dir.join(crate::forge::github::CLI))
-        .find(|p| p.is_file())
+    let pathext = cfg!(windows)
+        .then(|| std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()));
+    super::accounts::find_in_path(
+        crate::forge::github::CLI,
+        &crate::shell_path::agent_path(),
+        pathext.as_deref(),
+    )
 }
 
 /// Cria a pasta do perfil (0700) e regrava os arquivos gerados.

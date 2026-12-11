@@ -24,6 +24,9 @@ pub enum AccountState {
     In,
     Out,
     Missing,
+    /// Não deu para conferir (timeout, sem rede, saída que não se lê). Nunca
+    /// vira "não entrou": o dono acabaria logando de novo à toa.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -73,13 +76,21 @@ impl Account {
         match self {
             Self::Claude => "claude auth login".into(),
             Self::Codex => "codex login".into(),
-            Self::Gh => format!(
-                "gh auth login --hostname github.com --git-protocol {}",
-                match access {
-                    GitAccess::HttpsGh => "https",
-                    GitAccess::Ssh => "ssh",
+            // `--insecure-storage`: o token fica no `hosts.yml` da pasta do
+            // perfil (0600 numa pasta 0700). No Keychain, o `gh` grava o
+            // token ativo num item comum a todo `GH_CONFIG_DIR`, e logar no
+            // perfil trocaria a conta de fora dele.
+            // `--skip-ssh-key`: a chave do perfil a tela mostra; o `gh` não
+            // oferece nem sobe uma de `~/.ssh`.
+            Self::Gh => match access {
+                GitAccess::HttpsGh => {
+                    "gh auth login --hostname github.com --git-protocol https --insecure-storage"
+                        .into()
                 }
-            ),
+                GitAccess::Ssh => "gh auth login --hostname github.com --git-protocol ssh \
+                     --skip-ssh-key --insecure-storage"
+                    .into(),
+            },
         }
     }
 
@@ -100,13 +111,16 @@ impl Account {
     }
 }
 
-/// `claude auth status --json`: `loggedIn` e o e-mail, se vier.
+/// `claude auth status --json`: `loggedIn` e o e-mail, se vier. Saída que
+/// não é o JSON esperado é "não deu para conferir".
 pub fn parse_claude(stdout: &str) -> AccountLine {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
-        return AccountLine::new(AccountState::Out, None);
+        return AccountLine::new(AccountState::Unknown, None);
     };
-    if value.get("loggedIn").and_then(|v| v.as_bool()) != Some(true) {
-        return AccountLine::new(AccountState::Out, None);
+    match value.get("loggedIn").and_then(|v| v.as_bool()) {
+        Some(true) => {}
+        Some(false) => return AccountLine::new(AccountState::Out, None),
+        None => return AccountLine::new(AccountState::Unknown, None),
     }
     let email = ["email", "emailAddress"]
         .iter()
@@ -122,25 +136,55 @@ pub fn parse_claude(stdout: &str) -> AccountLine {
     AccountLine::new(AccountState::In, email)
 }
 
-/// `codex login status`: sai 0 e diz "Logged in" quando entrou.
+/// `codex login status`: sai 0 e diz "Logged in" quando entrou; "Not logged
+/// in" quando não. Outra coisa é "não deu para conferir".
 pub fn parse_codex(text: &str, exit: Option<i32>) -> AccountLine {
     let lower = text.to_ascii_lowercase();
-    let logged = exit == Some(0) && lower.contains("logged in") && !lower.contains("not logged in");
-    AccountLine::new(
-        if logged {
-            AccountState::In
-        } else {
-            AccountState::Out
-        },
-        None,
-    )
+    let state = if lower.contains("not logged in") {
+        AccountState::Out
+    } else if exit == Some(0) && lower.contains("logged in") {
+        AccountState::In
+    } else {
+        AccountState::Unknown
+    };
+    AccountLine::new(state, None)
+}
+
+/// O `gh auth status` saiu com erro por rede (timeout, DNS, conexão): o
+/// token pode estar bom.
+fn gh_network_failure(lower: &str) -> bool {
+    [
+        "timeout",
+        "timed out",
+        "error connecting",
+        "dial tcp",
+        "no such host",
+        "could not resolve",
+        "connection refused",
+        "network is unreachable",
+    ]
+    .iter()
+    .any(|sign| lower.contains(sign))
 }
 
 /// `gh auth status`: sai 0 com a conta ativa. O usuário vem de
 /// "Logged in to github.com account NOME" (ou "… as NOME", versões antigas).
 pub fn parse_gh(text: &str, exit: Option<i32>) -> AccountLine {
     if exit != Some(0) {
-        return AccountLine::new(AccountState::Out, None);
+        let lower = text.to_ascii_lowercase();
+        // Sem conta, ou token recusado pelo GitHub: não entrou. Rede ou
+        // saída que não se lê: não deu para conferir.
+        let out = !gh_network_failure(&lower)
+            && (lower.contains("not logged into")
+                || lower.contains("not logged in")
+                || lower.contains("is invalid")
+                || lower.contains("has expired"));
+        let state = if out {
+            AccountState::Out
+        } else {
+            AccountState::Unknown
+        };
+        return AccountLine::new(state, None);
     }
     let who = text.lines().find_map(|line| {
         let rest = line.split("Logged in to github.com").nth(1)?;
@@ -253,17 +297,53 @@ fn kill_group(child: &mut std::process::Child) {
 /// O binário pelo PATH do `env`.
 pub fn find_binary(name: &str, env: &HashMap<String, String>) -> Option<PathBuf> {
     let path = env.get("PATH")?;
-    std::env::split_paths(path)
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
+    // No Windows o `gh` é `gh.exe` (e o `claude` do npm, `claude.cmd`).
+    let pathext = cfg!(windows).then(|| {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into())
+    });
+    find_in_path(name, path, pathext.as_deref())
+}
+
+/// `name` no `path`; com `pathext` (Windows), também `name` + cada extensão.
+pub fn find_in_path(name: &str, path: &str, pathext: Option<&str>) -> Option<PathBuf> {
+    let exts: Vec<String> = pathext
+        .map(|list| {
+            list.split(';')
+                .filter(|e| !e.is_empty())
+                .flat_map(|e| [e.to_ascii_lowercase(), e.to_ascii_uppercase()])
+                .collect()
+        })
+        .unwrap_or_default();
+    std::env::split_paths(path).find_map(|dir| {
+        let bare = dir.join(name);
+        if bare.is_file() {
+            return Some(bare);
+        }
+        exts.iter()
+            .map(|ext| dir.join(format!("{name}{ext}")))
+            .find(|p| p.is_file())
+    })
 }
 
 fn probe(account: Account, env: &HashMap<String, String>, cwd: &Path) -> AccountLine {
+    probe_with(account, env, cwd, STATUS_TIMEOUT)
+}
+
+fn probe_with(
+    account: Account,
+    env: &HashMap<String, String>,
+    cwd: &Path,
+    timeout: Duration,
+) -> AccountLine {
     let Some(binary) = find_binary(account.binary(), env) else {
         return AccountLine::new(AccountState::Missing, None);
     };
-    let Some(out) = run(&binary, account.status_args(), env, cwd, STATUS_TIMEOUT) else {
-        return AccountLine::new(AccountState::Out, None);
+    let Some(out) = run(&binary, account.status_args(), env, cwd, timeout) else {
+        // Timeout ou não subiu: não dá para afirmar que não entrou.
+        return AccountLine::new(AccountState::Unknown, None);
     };
     // O codex e o gh antigo escrevem o estado no stderr.
     let text = format!("{}\n{}", out.stdout, out.stderr);
@@ -286,7 +366,7 @@ pub fn status(
         let gh = scope.spawn(|| probe(Account::Gh, env, cwd));
         let out = |h: std::thread::ScopedJoinHandle<'_, AccountLine>| {
             h.join()
-                .unwrap_or_else(|_| AccountLine::new(AccountState::Out, None))
+                .unwrap_or_else(|_| AccountLine::new(AccountState::Unknown, None))
         };
         AccountStatus {
             claude: out(claude),
@@ -332,7 +412,9 @@ mod tests {
             parse_claude(r#"{"loggedIn":false}"#).state,
             AccountState::Out
         );
-        assert_eq!(parse_claude("lixo").state, AccountState::Out);
+        // C4 do gate: o que não se lê não é "não entrou".
+        assert_eq!(parse_claude("lixo").state, AccountState::Unknown);
+        assert_eq!(parse_claude("{}").state, AccountState::Unknown);
     }
 
     #[test]
@@ -349,6 +431,10 @@ mod tests {
             parse_codex("Not logged in\n", Some(0)).state,
             AccountState::Out
         );
+        assert_eq!(
+            parse_codex("error: request timed out\n", Some(1)).state,
+            AccountState::Unknown
+        );
     }
 
     #[test]
@@ -363,6 +449,17 @@ mod tests {
         assert_eq!(
             parse_gh("You are not logged into any GitHub hosts.", Some(1)).state,
             AccountState::Out
+        );
+        let invalid = "github.com\n  X Failed to log in to github.com account fixture-user (keyring)\n  - The token in keyring is invalid.\n";
+        assert_eq!(parse_gh(invalid, Some(1)).state, AccountState::Out);
+        // C4 do gate: offline não é "não entrou".
+        let offline = "github.com\n  X Timeout trying to log in to github.com account fixture-user (default)\n";
+        assert_eq!(parse_gh(offline, Some(1)).state, AccountState::Unknown);
+        let dns = "error connecting to api.github.com\ncheck your internet connection";
+        assert_eq!(parse_gh(dns, Some(1)).state, AccountState::Unknown);
+        assert_eq!(
+            serde_json::to_value(AccountState::Unknown).unwrap(),
+            serde_json::json!("unknown")
         );
     }
 
@@ -395,11 +492,11 @@ mod tests {
         assert_eq!(Account::Codex.login_line(GitAccess::Ssh), "codex login");
         assert_eq!(
             Account::Gh.login_line(GitAccess::HttpsGh),
-            "gh auth login --hostname github.com --git-protocol https"
+            "gh auth login --hostname github.com --git-protocol https --insecure-storage"
         );
         assert_eq!(
             Account::Gh.login_line(GitAccess::Ssh),
-            "gh auth login --hostname github.com --git-protocol ssh"
+            "gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --insecure-storage"
         );
     }
 
@@ -436,6 +533,38 @@ mod tests {
             probe(Account::Gh, &env, tmp.path()).state,
             AccountState::Missing
         );
+    }
+
+    /// C3 do gate: no Windows o binário tem extensão (`gh.exe`,
+    /// `claude.cmd`); com `PATHEXT` ele é achado.
+    #[test]
+    fn find_in_path_tries_pathext() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("claude.cmd"), "").unwrap();
+        let path = tmp.path().to_string_lossy().into_owned();
+        assert_eq!(find_in_path("claude", &path, None), None);
+        assert_eq!(
+            find_in_path("claude", &path, Some(".COM;.EXE;.BAT;.CMD")),
+            Some(tmp.path().join("claude.cmd"))
+        );
+    }
+
+    /// C4 do gate: consulta que não termina vira "não deu para conferir".
+    #[cfg(unix)]
+    #[test]
+    fn probe_that_never_answers_is_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("gh");
+        std::fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env: HashMap<String, String> = [(
+            "PATH".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        )]
+        .into();
+        let line = probe_with(Account::Gh, &env, tmp.path(), Duration::from_millis(100));
+        assert_eq!(line, AccountLine::new(AccountState::Unknown, None));
     }
 
     #[cfg(unix)]

@@ -2593,8 +2593,9 @@ async fn save_account_profile(
     Ok(account_profile::AccountProfileView::of(&profile))
 }
 
-/// Antes de apagar, sai da conta do Claude no env do perfil: é o que tira o
-/// item do Keychain daquela `CLAUDE_CONFIG_DIR` (o nome dele é um hash).
+/// Antes de apagar, sai das contas do Claude e do `gh` no env do perfil: o do
+/// Claude é o que tira o item do Keychain daquela `CLAUDE_CONFIG_DIR` (o nome
+/// dele é um hash).
 #[tauri::command]
 async fn delete_account_profile(
     app: AppHandle,
@@ -2613,8 +2614,18 @@ async fn delete_account_profile(
     } else {
         home.clone()
     };
+    // E do `gh`: o token dele vive no `hosts.yml` da pasta, mas o logout
+    // também revoga do lado do GitHub o que ele puder.
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        account_profile::accounts::logout(account_profile::accounts::Account::Claude, &env, &cwd)
+        use account_profile::accounts::{logout, Account};
+        for account in [Account::Claude, Account::Gh] {
+            if let Err(e) = logout(account, &env, &cwd) {
+                eprintln!(
+                    "tyba: perfil removido sem o logout de {}: {e}",
+                    account.as_str()
+                );
+            }
+        }
     })
     .await;
     state.store.remove_account_profile(&id).map_err(store_err)?;
