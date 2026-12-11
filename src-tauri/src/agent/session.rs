@@ -2044,11 +2044,15 @@ pub(crate) const FORCE_HYPERLINK: (&str, &str) = ("FORCE_HYPERLINK", "1");
 /// PATH com `TYBA_HOSTED=1`, como no pane: um claude aberto de dentro do
 /// agente (Bash, script, `claude -p`) passa pelo `_jail` e ganha o
 /// guarda-corpo.
+///
+/// `profile`: o env do perfil de conta da pasta ([`crate::account_profile`]),
+/// por cima do env de login e antes do guarda-corpo, que ele não toca.
 pub(crate) fn free_agent_env(
     base: HashMap<String, String>,
     login_path: String,
     nested_wrapper: Option<&Path>,
     git_hooks: Option<&Path>,
+    profile: Option<&crate::account_profile::env::ProfileEnv>,
 ) -> HashMap<String, String> {
     let mut env: HashMap<String, String> = base
         .into_iter()
@@ -2074,6 +2078,9 @@ pub(crate) fn free_agent_env(
         .chain(FREE_ENV_REMOVE)
     {
         env.remove(*key);
+    }
+    if let Some(profile) = profile {
+        crate::account_profile::env::apply_to_map(&mut env, profile);
     }
     // Push para main/master: o `pre-push` do TYBA, por `core.hooksPath` no env
     // (somado ao `GIT_CONFIG_*` do dono).
@@ -2882,12 +2889,20 @@ pub fn spawn_free_agent(
     let runner = build_runner(&spec.runner)?;
     let exe = std::env::current_exe().map_err(|e| format!("exe do Tyba: {e}"))?;
     let hook_cmd = observer_hook_command(&exe);
+    let base = crate::shell_path::login_shell_vars().unwrap_or_else(|| std::env::vars().collect());
+    let profile = ctx
+        .sessions
+        .account_profile_for(None, &main_repo_root(&spec.cwd));
+    let profile_env = profile
+        .as_ref()
+        .map(|p| crate::account_profile::env::profile_env(p, &|k| base.get(k).cloned()));
     let mut env = node_agent_env(
         free_agent_env(
-            crate::shell_path::login_shell_vars().unwrap_or_else(|| std::env::vars().collect()),
+            base,
             crate::shell_path::agent_path(),
             crate::session::nested_guard_wrapper(),
             git_hooks_for_session(&ctx.app, id).as_deref(),
+            profile_env.as_ref(),
         ),
         &spec.extra_env,
     );
@@ -3006,6 +3021,13 @@ pub fn spawn_free_agent(
         on_exit(id);
     };
     let repo_root = crate::repo::toplevel(&spec.cwd).map(|r| crate::repo::canonicalize_or(&r));
+    ctx.sessions.mark_profile(
+        id,
+        crate::session::ProfileMark {
+            profile: profile.as_ref().map(|p| p.to_ref()),
+            login_for: None,
+        },
+    );
     let session = ctx
         .sessions
         .spawn_session(
@@ -3075,6 +3097,7 @@ pub fn resume_agent_session(
         agent_model: None,
         agent_command: None,
         prepared_worktree: None,
+        account_profile: None,
     };
     spawn_prepared(
         ctx,
@@ -3341,16 +3364,37 @@ fn spawn_prepared(
     };
 
     let user_env: HashMap<String, String> = std::env::vars().collect();
+    // Perfil de conta: o que a sessão já tinha (retomar é a mesma sessão e não
+    // troca de perfil), senão o da pasta do repo (nunca a do worktree).
+    let pick = ctx.sessions.get(id).map(|s| crate::session::ProfilePick {
+        id: s.profile.map(|p| p.id),
+        login_for: None,
+    });
+    let profile = ctx
+        .sessions
+        .account_profile_for(pick.as_ref(), &main_repo_root(&root));
+    let base = if free {
+        crate::shell_path::login_shell_vars().unwrap_or_else(|| user_env.clone())
+    } else {
+        user_env.clone()
+    };
+    let profile_env = profile
+        .as_ref()
+        .map(|p| crate::account_profile::env::profile_env(p, &|k| base.get(k).cloned()));
     let mut env = if free {
         free_agent_env(
-            crate::shell_path::login_shell_vars().unwrap_or_else(|| user_env.clone()),
+            base,
             crate::shell_path::agent_path(),
             crate::session::nested_guard_wrapper(),
             git_hooks_for_session(&ctx.app, id).as_deref(),
+            profile_env.as_ref(),
         )
     } else {
         let config = consented_config(&ctx.store, &root);
         let mut env = crate::repo_config::agent_env(config.as_ref(), &user_env);
+        if let Some(profile) = &profile_env {
+            crate::account_profile::env::apply_to_map(&mut env, profile);
+        }
         apply_git_overrides(&mut env);
         env
     };
@@ -3531,6 +3575,13 @@ fn spawn_prepared(
         crate::agent::codex_app_server::stop(sid);
         on_exit(sid)
     };
+    ctx.sessions.mark_profile(
+        id,
+        crate::session::ProfileMark {
+            profile: profile.as_ref().map(|p| p.to_ref()),
+            login_for: None,
+        },
+    );
     // O id da conversa não é repassado aqui: `spawn_session` o herda da sessão
     // que ocupava este `SessionId` — que, no caso de retomar, é a mesma conversa.
     let spawned = ctx
@@ -4099,6 +4150,7 @@ mod build_hosted_command_tests {
             "/usr/bin".into(),
             None,
             Some(Path::new("/dados/git-hooks")),
+            None,
         );
         let env = node_agent_env(free, &[("TYBA_IN".into(), "/r/in".into())]);
         assert!(!env.contains_key("CLAUDE_CODE_SIMPLE"));
@@ -4568,7 +4620,7 @@ mod free_session_tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let env = free_agent_env(base, "/opt/homebrew/bin:/usr/bin".into(), None, None);
+        let env = free_agent_env(base, "/opt/homebrew/bin:/usr/bin".into(), None, None, None);
         assert_eq!(env["PATH"], "/opt/homebrew/bin:/usr/bin");
         // O env do dono passa inteiro, sem allowlist.
         assert_eq!(env["AWS_PROFILE"], "dev");
@@ -4605,7 +4657,13 @@ mod free_session_tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let env = free_agent_env(base, "/usr/bin".into(), Some(Path::new("/w/bin")), None);
+        let env = free_agent_env(
+            base,
+            "/usr/bin".into(),
+            Some(Path::new("/w/bin")),
+            None,
+            None,
+        );
         let dirs: Vec<PathBuf> = std::env::split_paths(&env["PATH"]).collect();
         assert_eq!(dirs, [PathBuf::from("/w/bin"), PathBuf::from("/usr/bin")]);
         assert_eq!(env["TYBA_HOSTED"], "1");

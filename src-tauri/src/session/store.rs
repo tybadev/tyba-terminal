@@ -26,7 +26,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     agent_conversation_id TEXT,
     agent_conversation_cwd TEXT,
     ssh_logged_in INTEGER NOT NULL DEFAULT 0,
-    ssh_integration TEXT
+    ssh_integration TEXT,
+    profile TEXT,
+    login_for TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -332,6 +334,17 @@ CREATE INDEX IF NOT EXISTS orbit_run_by_graph ON orbit_run (graph_id, started_at
 CREATE TABLE IF NOT EXISTS recent_folder (
     path TEXT PRIMARY KEY,
     last_opened_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS account_profile (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    color TEXT NOT NULL,
+    folders TEXT NOT NULL,
+    git_access TEXT NOT NULL,
+    git_name TEXT,
+    git_email TEXT,
+    vars TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
 );
 ";
 
@@ -649,6 +662,10 @@ pub enum StoreError {
 /// 15 — `maestro_graph`, `maestro_integration` e `maestro_run` passam a
 ///     `orbit_*` (o recurso se chamava Maestro), com os dados. Conferido em
 ///     2026-10-16: nenhuma branch local nem remota usava 15.
+/// 16 — `sessions.profile` e `sessions.login_for` entram (Perfis, v2.1): o
+///     perfil de conta em que a sessão nasceu e a conta da aba de login.
+///     Nascem vazias: sessão de antes não tem perfil. Conferido em
+///     2026-12-11: nenhuma branch remota usava 16.
 ///
 /// Degrau próprio para cada um, e nunca linha nova na [`BASELINE_COLUMNS`]: a
 /// base só roda em banco na versão 0, então quem já subiu de versão nunca mais
@@ -660,7 +677,7 @@ pub enum StoreError {
 /// `from >= SCHEMA_VERSION` antes de olhar degrau nenhum. O teste discriminante
 /// de cada um passa isolado, porque simula o banco na versão anterior, que é
 /// justamente o caso em que ambos rodam.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 /// Colunas da versão 1, na ordem em que nasceram. Guardadas por `table_info` em
 /// vez de tentadas às cegas porque os três estados possíveis convergem aqui: o
@@ -859,6 +876,29 @@ fn migrate_ssh_integration(conn: &Connection) -> Result<(), StoreError> {
              ON command_history (host_id, started_at_ms DESC)",
             [],
         )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("COMMIT")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Degrau 16, numa transação só: as duas colunas andam juntas (a aba de
+/// login sem o perfil dela não teria sentido).
+fn migrate_profile_columns(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("BEGIN")?;
+    let result = (|| -> Result<(), StoreError> {
+        if !has_column(conn, "sessions", "profile")? {
+            conn.execute("ALTER TABLE sessions ADD COLUMN profile TEXT", [])?;
+        }
+        if !has_column(conn, "sessions", "login_for")? {
+            conn.execute("ALTER TABLE sessions ADD COLUMN login_for TEXT", [])?;
+        }
         Ok(())
     })();
     match result {
@@ -1303,6 +1343,18 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
         true
     };
 
+    let profile_columns_applied = if from < 16 {
+        match migrate_profile_columns(conn) {
+            Ok(()) => true,
+            Err(e) => {
+                skipped.push(format!("sessions.profile/login_for (degrau 16): {e}"));
+                false
+            }
+        }
+    } else {
+        true
+    };
+
     let reached = match (
         baseline_applied,
         scrollback_applied,
@@ -1318,24 +1370,72 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
         spec_reseed_13_applied,
         launch_slot_options_applied,
         orbit_tables_applied,
+        profile_columns_applied,
     ) {
-        (true, true, true, true, true, true, true, true, true, true, true, true, true, true) => {
-            SCHEMA_VERSION
-        }
-        (true, true, true, true, true, true, true, true, true, true, true, true, true, false) => 14,
-        (true, true, true, true, true, true, true, true, true, true, true, true, false, _) => 13,
-        (true, true, true, true, true, true, true, true, true, true, true, false, _, _) => 12,
-        (true, true, true, true, true, true, true, true, true, true, false, _, _, _) => 11,
-        (true, true, true, true, true, true, true, true, true, false, _, _, _, _) => 10,
-        (true, true, true, true, true, true, true, true, false, _, _, _, _, _) => 9,
-        (true, true, true, true, true, true, true, false, _, _, _, _, _, _) => 8,
-        (true, true, true, true, true, true, false, _, _, _, _, _, _, _) => 7,
-        (true, true, true, true, true, false, _, _, _, _, _, _, _, _) => 5,
-        (true, true, true, true, false, _, _, _, _, _, _, _, _, _) => 4,
-        (true, true, true, false, _, _, _, _, _, _, _, _, _, _) => 3,
-        (true, true, false, _, _, _, _, _, _, _, _, _, _, _) => 2,
-        (true, false, _, _, _, _, _, _, _, _, _, _, _, _) => 1,
-        (false, _, _, _, _, _, _, _, _, _, _, _, _, _) => from,
+        (
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+        ) => SCHEMA_VERSION,
+        (
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+        ) => 15,
+        (
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            _,
+        ) => 14,
+        (true, true, true, true, true, true, true, true, true, true, true, true, false, _, _) => 13,
+        (true, true, true, true, true, true, true, true, true, true, true, false, _, _, _) => 12,
+        (true, true, true, true, true, true, true, true, true, true, false, _, _, _, _) => 11,
+        (true, true, true, true, true, true, true, true, true, false, _, _, _, _, _) => 10,
+        (true, true, true, true, true, true, true, true, false, _, _, _, _, _, _) => 9,
+        (true, true, true, true, true, true, true, false, _, _, _, _, _, _, _) => 8,
+        (true, true, true, true, true, true, false, _, _, _, _, _, _, _, _) => 7,
+        (true, true, true, true, true, false, _, _, _, _, _, _, _, _, _) => 5,
+        (true, true, true, true, false, _, _, _, _, _, _, _, _, _, _) => 4,
+        (true, true, true, false, _, _, _, _, _, _, _, _, _, _, _) => 3,
+        (true, true, false, _, _, _, _, _, _, _, _, _, _, _, _) => 2,
+        (true, false, _, _, _, _, _, _, _, _, _, _, _, _, _) => 1,
+        (false, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => from,
     };
     if reached > from {
         conn.pragma_update(None, "user_version", reached)?;
@@ -1735,14 +1835,20 @@ impl Store {
             .agent_conversation_cwd
             .as_ref()
             .and_then(|p| p.to_str().map(str::to_string));
+        let profile = match &s.profile {
+            Some(p) => Some(serde_json::to_string(p)?),
+            None => None,
+        };
 
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO sessions (id, kind, title, repo_root, worktree, status, created_at, cwd,
-                                   agent_conversation_id, agent_conversation_cwd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                                   agent_conversation_id, agent_conversation_cwd, profile,
+                                   login_for)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                 kind = ?2, title = ?3, repo_root = ?4, worktree = ?5, status = ?6, cwd = ?8,
+                profile = ?11, login_for = ?12,
                 -- Nunca apaga um id já gravado: o upsert corre a cada troca de
                 -- status, e a `Session` em memória pode ainda não ter lido o
                 -- transcript. Quem esquece a conversa é o descarte da sessão.
@@ -1764,6 +1870,8 @@ impl Store {
                 cwd,
                 s.agent_conversation_id,
                 conversation_cwd,
+                profile,
+                s.login_for,
             ],
         )?;
         Ok(())
@@ -1795,6 +1903,98 @@ impl Store {
             params![key],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Os perfis de conta, na ordem em que foram criados: é ela que desempata
+    /// dois padrões do mesmo tamanho ([`crate::account_profile::resolve`]).
+    /// Linha que não lê (cor ou acesso desconhecidos) fica de fora.
+    pub fn load_account_profiles(
+        &self,
+    ) -> Result<Vec<crate::account_profile::AccountProfile>, StoreError> {
+        use crate::account_profile::{AccountProfile, GitAccess, ProfileColor};
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        );
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, color, folders, git_access, git_name, git_email, vars
+             FROM account_profile ORDER BY created_at_ms, rowid",
+        )?;
+        let rows: Vec<Row> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(
+                |(id, name, color, folders, access, git_name, git_email, vars)| {
+                    Some(AccountProfile {
+                        id,
+                        name,
+                        color: ProfileColor::parse(&color)?,
+                        folders: serde_json::from_str(&folders).ok()?,
+                        git_access: GitAccess::parse(&access)?,
+                        git_name,
+                        git_email,
+                        vars: serde_json::from_str(&vars).ok()?,
+                    })
+                },
+            )
+            .collect())
+    }
+
+    /// Grava o perfil. Atualizar não mexe em `created_at_ms`.
+    pub fn upsert_account_profile(
+        &self,
+        p: &crate::account_profile::AccountProfile,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let folders = serde_json::to_string(&p.folders)?;
+        let vars = serde_json::to_string(&p.vars)?;
+        self.conn.lock().execute(
+            "INSERT INTO account_profile
+                 (id, name, color, folders, git_access, git_name, git_email, vars, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = ?2, color = ?3, folders = ?4, git_access = ?5, git_name = ?6,
+                git_email = ?7, vars = ?8",
+            params![
+                p.id,
+                p.name,
+                p.color.as_str(),
+                folders,
+                p.git_access.as_str(),
+                p.git_name,
+                p.git_email,
+                vars,
+                now_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_account_profile(&self, id: &str) -> Result<(), StoreError> {
+        self.conn
+            .lock()
+            .execute("DELETE FROM account_profile WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -4356,7 +4556,7 @@ impl Store {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, kind, title, repo_root, worktree, status, created_at, cwd,
-                    agent_conversation_id, agent_conversation_cwd
+                    agent_conversation_id, agent_conversation_cwd, profile, login_for
              FROM sessions ORDER BY created_at",
         )?;
         let raw = stmt
@@ -4372,6 +4572,8 @@ impl Store {
                     cwd: row.get(7)?,
                     agent_conversation_id: row.get(8)?,
                     agent_conversation_cwd: row.get(9)?,
+                    profile: row.get(10)?,
+                    login_for: row.get(11)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -4861,6 +5063,8 @@ struct RawSession {
     cwd: Option<String>,
     agent_conversation_id: Option<String>,
     agent_conversation_cwd: Option<String>,
+    profile: Option<String>,
+    login_for: Option<String>,
 }
 
 impl RawSession {
@@ -4916,6 +5120,10 @@ impl RawSession {
             shell_resume_offer: false,
             epoch: 0,
             agent_conversation_cwd: conversation_cwd,
+            // Marca que não lê (banco editado, formato futuro) some, não
+            // derruba a sessão.
+            profile: self.profile.and_then(|p| serde_json::from_str(&p).ok()),
+            login_for: self.login_for,
             owner: Default::default(),
         })
     }
@@ -5062,6 +5270,8 @@ mod tests {
             shell_resume_offer: false,
             epoch: 0,
             agent_conversation_cwd: None,
+            profile: None,
+            login_for: None,
             owner: Default::default(),
         }
     }
@@ -5078,6 +5288,77 @@ mod tests {
         assert_eq!(loaded[0].title, "zsh");
         assert!(matches!(loaded[0].status, SessionStatus::Running));
         assert_eq!(loaded[0].repo_root, Some(PathBuf::from("/repo")));
+    }
+
+    /// Perfis: a marca do perfil e a da aba de login voltam com a sessão.
+    #[test]
+    fn session_profile_and_login_for_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let mut s = sample("zsh");
+        s.profile = Some(crate::account_profile::ProfileRef {
+            id: "acme".into(),
+            name: "Acme".into(),
+            color: crate::account_profile::ProfileColor::Violet,
+        });
+        s.login_for = Some("gh".into());
+        store.upsert_session(&s).unwrap();
+        let loaded = store.load_sessions().unwrap();
+        assert_eq!(loaded[0].profile, s.profile);
+        assert_eq!(loaded[0].login_for.as_deref(), Some("gh"));
+    }
+
+    /// Banco na 15 ganha as colunas do degrau 16 e chega à versão nova.
+    #[test]
+    fn step_16_adds_the_profile_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE sessions DROP COLUMN profile;
+                 ALTER TABLE sessions DROP COLUMN login_for;",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 15).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        assert!(store.degraded().is_none());
+        let mut s = sample("zsh");
+        s.login_for = Some("claude".into());
+        store.upsert_session(&s).unwrap();
+        assert_eq!(
+            store.load_sessions().unwrap()[0].login_for.as_deref(),
+            Some("claude")
+        );
+    }
+
+    /// Perfis voltam na ordem de criação (desempate da resolução), e
+    /// atualizar não muda essa ordem.
+    #[test]
+    fn account_profiles_keep_creation_order() {
+        use crate::account_profile::{AccountProfile, GitAccess, ProfileColor};
+        let store = Store::open_in_memory().unwrap();
+        let p = |id: &str| AccountProfile {
+            id: id.into(),
+            name: id.into(),
+            color: ProfileColor::Cyan,
+            folders: vec![format!("~/{id}/*")],
+            git_access: GitAccess::Ssh,
+            git_name: Some("Dev".into()),
+            git_email: None,
+            vars: vec![("GH_TOKEN".into(), "fixture-value".into())],
+        };
+        store.upsert_account_profile(&p("b"), 1).unwrap();
+        store.upsert_account_profile(&p("a"), 2).unwrap();
+        let mut edited = p("b");
+        edited.name = "B".into();
+        store.upsert_account_profile(&edited, 3).unwrap();
+        let loaded = store.load_account_profiles().unwrap();
+        assert_eq!(loaded, vec![edited, p("a")]);
+        store.remove_account_profile("b").unwrap();
+        assert_eq!(store.load_account_profiles().unwrap(), vec![p("a")]);
     }
 
     /// R2 bloco 6 (decisão 14): a sessão de host vai ao banco só com o tipo,
@@ -5581,6 +5862,7 @@ mod tests {
         (10, "approval_history", "origin"),
         (12, "sessions", "agent_conversation_cwd"),
         (14, "launch_config_slot", "model"),
+        (16, "sessions", "profile"),
     ];
 
     /// Colunas que nascem num degrau que já tem linha em [`STEP_COLUMNS`]. Lista
@@ -5593,6 +5875,7 @@ mod tests {
         (10, "approval_history", "call_key"),
         (10, "approval_history", "status"),
         (14, "launch_config_slot", "run_on_open"),
+        (16, "sessions", "login_for"),
     ];
 
     /// Degraus que nascem uma TABELA em vez de uma coluna, e em qual número.

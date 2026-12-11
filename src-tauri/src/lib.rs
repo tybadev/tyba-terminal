@@ -1,4 +1,5 @@
 pub mod accept_loop;
+pub mod account_profile;
 pub mod agent;
 pub mod app_icon;
 pub mod approvals;
@@ -1291,6 +1292,7 @@ fn cli_run(
             agent_model: None,
             agent_command: None,
             prepared_worktree: None,
+            account_profile: None,
         },
         session::SessionOwner::Grid,
         &env,
@@ -2117,6 +2119,12 @@ fn resume_startup(
             agent_model: None,
             agent_command: None,
             prepared_worktree: None,
+            // A sessão restaurada mantém o perfil em que nasceu (a pasta de
+            // agora pode ser outra).
+            account_profile: Some(session::ProfilePick {
+                id: old.profile.as_ref().map(|p| p.id.clone()),
+                login_for: None,
+            }),
         };
         match sessions.create_shell_session(app.clone(), pty_pool, opts, move |id| {
             session_exited(&handle, id)
@@ -2525,6 +2533,230 @@ async fn list_recent_folders(
     state: State<'_, AppState>,
 ) -> Result<Vec<session::store::RecentFolder>, String> {
     state.store.list_recent_folders().map_err(|e| e.to_string())
+}
+
+// --- Perfis de conta ([`account_profile`]) -----------------------------------
+
+fn profile_home() -> Result<std::path::PathBuf, crate::error::AppError> {
+    session::cwd::home().ok_or_else(|| crate::error::AppError::new("account_profile.no_home"))
+}
+
+fn load_profile(
+    state: &State<'_, AppState>,
+    id: &str,
+) -> Result<account_profile::AccountProfile, crate::error::AppError> {
+    state
+        .store
+        .load_account_profiles()
+        .map_err(store_err)?
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| crate::error::AppError::new("account_profile.not_found").with("id", id))
+}
+
+fn notify_account_profiles_changed(app: &AppHandle) {
+    let _ = app.emit(account_profile::EVENT_CHANGED, ());
+}
+
+#[tauri::command]
+async fn list_account_profiles(
+    state: State<'_, AppState>,
+) -> Result<Vec<account_profile::AccountProfileView>, crate::error::AppError> {
+    Ok(state
+        .store
+        .load_account_profiles()
+        .map_err(store_err)?
+        .iter()
+        .map(account_profile::AccountProfileView::of)
+        .collect())
+}
+
+/// Sem `id` cria; com `id` atualiza. Grava e regrava a pasta do perfil
+/// (`gitconfig`, `ssh_config`). Sessão aberta não muda.
+#[tauri::command]
+async fn save_account_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: account_profile::AccountProfileInput,
+) -> Result<account_profile::AccountProfileView, crate::error::AppError> {
+    let home = profile_home()?;
+    let existing = state.store.load_account_profiles().map_err(store_err)?;
+    let profile = account_profile::build(input, &existing, &home)?;
+    state
+        .store
+        .upsert_account_profile(&profile, approvals::now_ms() as i64)
+        .map_err(store_err)?;
+    notify_account_profiles_changed(&app);
+    account_profile::gitconfig::write_files(&profile, &home).map_err(|e| {
+        crate::error::AppError::new("account_profile.files_failed").with("detail", e.to_string())
+    })?;
+    Ok(account_profile::AccountProfileView::of(&profile))
+}
+
+/// Antes de apagar, sai da conta do Claude no env do perfil: é o que tira o
+/// item do Keychain daquela `CLAUDE_CONFIG_DIR` (o nome dele é um hash).
+#[tauri::command]
+async fn delete_account_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), crate::error::AppError> {
+    let home = profile_home()?;
+    let profile = load_profile(&state, &id)?;
+    let dir = profile.dir(&home);
+    let env = account_profile::command_env(&profile);
+    let cwd = if dir.is_dir() {
+        dir.clone()
+    } else {
+        home.clone()
+    };
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        account_profile::accounts::logout(account_profile::accounts::Account::Claude, &env, &cwd)
+    })
+    .await;
+    state.store.remove_account_profile(&id).map_err(store_err)?;
+    notify_account_profiles_changed(&app);
+    if dir.starts_with(account_profile::profiles_root(&home)) && dir.is_dir() {
+        std::fs::remove_dir_all(&dir).map_err(|e| {
+            crate::error::AppError::new("account_profile.files_failed")
+                .with("detail", e.to_string())
+        })?;
+    }
+    Ok(())
+}
+
+/// O estado das contas. A saída dos CLIs nunca vai para log.
+#[tauri::command]
+async fn account_profile_status(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<account_profile::accounts::AccountStatus, crate::error::AppError> {
+    let home = profile_home()?;
+    let profile = load_profile(&state, &id)?;
+    let cwd = account_profile::gitconfig::write_files(&profile, &home).unwrap_or(home);
+    tauri::async_runtime::spawn_blocking(move || {
+        let env = account_profile::command_env(&profile);
+        account_profile::accounts::status(&profile, &env, &cwd)
+    })
+    .await
+    .map_err(|e| {
+        crate::error::AppError::new("account_profile.status_failed").with("detail", e.to_string())
+    })
+}
+
+/// Abre a aba de login: uma sessão Shell nova na pasta do perfil, no env
+/// dele, com o login do próprio CLI digitado e enviado.
+#[tauri::command]
+async fn account_profile_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    account: account_profile::accounts::Account,
+) -> Result<Session, crate::error::AppError> {
+    let _ = wait_for_boot(Arc::clone(&state.boot)).await;
+    let home = profile_home()?;
+    let profile = load_profile(&state, &id)?;
+    account_profile::gitconfig::write_files(&profile, &home).map_err(|e| {
+        crate::error::AppError::new("account_profile.files_failed").with("detail", e.to_string())
+    })?;
+    let opts = CreateSessionOpts {
+        kind: SessionKind::Shell,
+        title: Some(format!("{} · {}", profile.name, account.as_str())),
+        cwd: Some(profile.login_dir(&home)),
+        cols: 100,
+        rows: 30,
+        worktree_task: None,
+        attach_existing: false,
+        shell: None,
+        inherit_cwd_from: None,
+        initial_prompt: None,
+        agent_model: None,
+        agent_command: None,
+        prepared_worktree: None,
+        account_profile: Some(session::ProfilePick {
+            id: Some(profile.id.clone()),
+            login_for: Some(account.as_str().into()),
+        }),
+    };
+    let handle = app.clone();
+    let session = state
+        .sessions
+        .create_shell_session(app.clone(), &state.pty_pool, opts, move |id| {
+            session_exited(&handle, id)
+        })
+        .map_err(|e| {
+            crate::error::AppError::new("account_profile.login_failed")
+                .with("detail", e.to_string())
+        })?;
+    // O mesmo "rodar ao abrir" da launch config: o front espera o editor de
+    // linha do shell e envia.
+    let _ = app.emit(
+        launch_config::EVENT_PREFILL,
+        PrefillPayload {
+            session_id: session.id,
+            prompt: account.login_line(profile.git_access),
+            submit: true,
+        },
+    );
+    Ok(session)
+}
+
+#[tauri::command]
+async fn account_profile_logout(
+    state: State<'_, AppState>,
+    id: String,
+    account: account_profile::accounts::Account,
+) -> Result<(), crate::error::AppError> {
+    let home = profile_home()?;
+    let profile = load_profile(&state, &id)?;
+    let cwd = account_profile::gitconfig::write_files(&profile, &home).unwrap_or(home);
+    tauri::async_runtime::spawn_blocking(move || {
+        let env = account_profile::command_env(&profile);
+        account_profile::accounts::logout(account, &env, &cwd)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r)
+    .map_err(|detail| {
+        crate::error::AppError::new("account_profile.logout_failed").with("detail", detail)
+    })
+}
+
+/// A chave pública do perfil; gera com `git_access = ssh` se não houver.
+#[tauri::command]
+async fn account_profile_public_key(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<String>, crate::error::AppError> {
+    let home = profile_home()?;
+    let profile = load_profile(&state, &id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        account_profile::gitconfig::public_key(&profile, &home)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r)
+    .map_err(|detail| {
+        crate::error::AppError::new("account_profile.key_failed").with("detail", detail)
+    })
+}
+
+/// O perfil de cada pasta (para o ⌘T). Aceita `~`.
+#[tauri::command]
+async fn resolve_account_profiles(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<Vec<Option<account_profile::ProfileRef>>, crate::error::AppError> {
+    let home = profile_home()?;
+    let profiles = state.store.load_account_profiles().map_err(store_err)?;
+    Ok(paths
+        .iter()
+        .map(|raw| {
+            let path = session::expand_home(std::path::Path::new(raw));
+            let folder = account_profile::resolve::folder_for(&path, None);
+            account_profile::resolve::resolve(&profiles, &folder, &home).map(|p| p.to_ref())
+        })
+        .collect())
 }
 
 fn store_err(e: session::store::StoreError) -> crate::error::AppError {
@@ -5727,6 +5959,7 @@ async fn forge_pr_open_session(
                 agent_model: None,
                 agent_command: None,
                 prepared_worktree: Some(prepared),
+                account_profile: None,
             },
             move |sid| session_exited(&handle, sid),
         )
@@ -7056,6 +7289,7 @@ async fn spawn_slot(
                 agent_model: slot.agent_model().map(str::to_string),
                 agent_command: None,
                 prepared_worktree: None,
+                account_profile: None,
             },
         )
         .await;
@@ -7106,6 +7340,7 @@ async fn spawn_slot(
             agent_model: slot.agent_model().map(str::to_string),
             agent_command: None,
             prepared_worktree: None,
+            account_profile: None,
         },
     )
     .await
@@ -9510,6 +9745,7 @@ fn docker_open_project(
                 agent_model: None,
                 agent_command: None,
                 prepared_worktree: None,
+                account_profile: None,
             },
             move |id| session_exited(&handle, id),
         )
@@ -10168,6 +10404,7 @@ async fn session_handoff_open(
             agent_model: None,
             agent_command: None,
             prepared_worktree: None,
+            account_profile: None,
         },
     )
     .await?;
@@ -14506,6 +14743,7 @@ fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
         agent_model: None,
         agent_command: None,
         prepared_worktree: None,
+        account_profile: None,
     };
     match state
         .sessions
@@ -15367,6 +15605,14 @@ pub fn run() {
             create_host_group,
             update_host_group,
             delete_host_group,
+            list_account_profiles,
+            save_account_profile,
+            delete_account_profile,
+            account_profile_status,
+            account_profile_login,
+            account_profile_logout,
+            account_profile_public_key,
+            resolve_account_profiles,
             write_to_session,
             submit_rich_input,
             set_agent_match_pattern,
@@ -17190,6 +17436,8 @@ mod tests {
             shell_resume_offer: false,
             epoch: 0,
             agent_conversation_cwd: None,
+            profile: None,
+            login_for: None,
             owner: Default::default(),
         }
     }

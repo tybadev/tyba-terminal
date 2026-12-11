@@ -326,6 +326,15 @@ pub struct Session {
     /// Fixo na criação. Só memória: o que está no banco é sempre da grade.
     #[serde(skip)]
     pub owner: SessionOwner,
+    /// Perfil de conta em que a sessão nasceu ([`crate::account_profile`]).
+    /// Não troca: `cd` não muda, editar o perfil não mexe em sessão aberta.
+    /// Gravado, para a sessão restaurada manter a marca.
+    #[serde(default)]
+    pub profile: Option<crate::account_profile::ProfileRef>,
+    /// A conta que esta aba de login entra (`claude`, `codex`, `gh`), para a
+    /// faixa da aba. Gravado com `profile`.
+    #[serde(default)]
+    pub login_for: Option<String>,
 }
 
 /// Liga `waiting_since_ms` quando a sessão passa a esperar o dono (pelo
@@ -389,6 +398,26 @@ pub struct CreateSessionOpts {
     /// diff sem nenhuma validação.
     #[serde(skip)]
     pub prepared_worktree: Option<(crate::worktree::Worktree, PathBuf)>,
+    /// Perfil escolhido pelo core (aba de login, shell restaurado). `None`:
+    /// resolve pela pasta, ou herda da sessão de origem no split. Nunca vem
+    /// do webview.
+    #[serde(skip)]
+    pub account_profile: Option<ProfilePick>,
+}
+
+/// O perfil fixo de uma sessão nova: `id: None` é "sem perfil".
+#[derive(Debug, Clone, Default)]
+pub struct ProfilePick {
+    pub id: Option<String>,
+    pub login_for: Option<String>,
+}
+
+/// O perfil que o spawn aplicou, esperando o `register_spawned` gravar na
+/// sessão.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProfileMark {
+    pub profile: Option<crate::account_profile::ProfileRef>,
+    pub login_for: Option<String>,
 }
 
 /// O `on_exit` de uma sessão remota que pode chegar antes do registro dela
@@ -493,6 +522,8 @@ pub struct SessionManager {
     /// com teto: só ids de PTY anexado chegam (o cliente confere), e o que
     /// não for adotado em [`PENDING_REMOTE_AGENT_TTL`] cai.
     pending_remote_agent: parking_lot::Mutex<HashMap<SessionId, PendingRemoteAgent>>,
+    /// Ver [`ProfileMark`].
+    profile_marks: parking_lot::Mutex<HashMap<SessionId, ProfileMark>>,
 }
 
 /// Quanto o `Agent` de uma sessão ainda não registrada espera pelo registro.
@@ -586,6 +617,7 @@ impl SessionManager {
             turns: Default::default(),
             elsewhere: Default::default(),
             pending_remote_agent: Default::default(),
+            profile_marks: Default::default(),
         }
     }
 
@@ -654,6 +686,31 @@ impl SessionManager {
             .unwrap_or(true)
     }
 
+    /// O perfil que vale para um spawn local: o escolhido (`pick`), senão o
+    /// da pasta `folder`. Banco que não lê = sem perfil.
+    pub(crate) fn account_profile_for(
+        &self,
+        pick: Option<&ProfilePick>,
+        folder: &Path,
+    ) -> Option<crate::account_profile::AccountProfile> {
+        let profiles = self.store.load_account_profiles().ok()?;
+        match pick {
+            Some(pick) => {
+                let id = pick.id.as_deref()?;
+                profiles.into_iter().find(|p| p.id == id)
+            }
+            None => {
+                let home = cwd::home()?;
+                crate::account_profile::resolve::resolve(&profiles, folder, &home).cloned()
+            }
+        }
+    }
+
+    /// Guarda o perfil aplicado no spawn de `id` para o registro da sessão.
+    pub(crate) fn mark_profile(&self, id: SessionId, mark: ProfileMark) {
+        self.profile_marks.lock().insert(id, mark);
+    }
+
     pub fn create_shell_session(
         &self,
         app: AppHandle,
@@ -718,6 +775,29 @@ impl SessionManager {
             cmd.env(k, v);
         }
 
+        // Perfil de conta: o escolhido pelo core, o da sessão de origem no
+        // split, ou o da pasta (a do repo, no worktree). Também antes do env
+        // do TYBA: nenhum nome dele é aceito no perfil.
+        let pick = match (opts.account_profile.take(), opts.inherit_cwd_from) {
+            (Some(pick), _) => Some(pick),
+            (None, Some(origin)) => Some(ProfilePick {
+                id: self.get(origin).and_then(|s| s.profile).map(|p| p.id),
+                login_for: None,
+            }),
+            (None, None) => None,
+        };
+        let folder = crate::account_profile::resolve::folder_for(
+            &resolve_cwd(opts.cwd.as_deref()),
+            repo_root.as_deref(),
+        );
+        let profile = self.account_profile_for(pick.as_ref(), &folder);
+        let profile_env = profile
+            .as_ref()
+            .map(|p| crate::account_profile::env::profile_env(p, &|k| std::env::var(k).ok()));
+        if let Some(env) = &profile_env {
+            crate::account_profile::env::apply_to_cmd(&mut cmd, env);
+        }
+
         let bash_rc = if cfg!(unix) && label == "bash" && integration {
             bash_integration_file()
         } else {
@@ -761,6 +841,15 @@ impl SessionManager {
             }
         }
 
+        // O rc do usuário roda depois do env do spawn e pode reexportar um
+        // token: o rc do TYBA, que roda por último, reaplica o perfil com
+        // estas cópias (e as apaga). Sem integração não há quem as limpe.
+        if let (Some(env), true) = (&profile_env, hook_expected) {
+            for (k, v) in crate::account_profile::env::rc_env(env) {
+                cmd.env(k, v);
+            }
+        }
+
         // O modo prompt do TYBA depende inteiramente do hook: sem integração o
         // `PS1` não sai da tela e a linha do app não pode assumir nada.
         if wants_prompt_mode(integration, self.prompt_mode_enabled()) {
@@ -784,6 +873,13 @@ impl SessionManager {
             .title
             .or_else(|| opts.worktree_task.clone())
             .unwrap_or_else(|| label.clone());
+        self.mark_profile(
+            id,
+            ProfileMark {
+                profile: profile.as_ref().map(|p| p.to_ref()),
+                login_for: pick.and_then(|p| p.login_for),
+            },
+        );
         let result = self.spawn_session(
             app,
             pty_pool,
@@ -1232,6 +1328,7 @@ impl SessionManager {
             Box::new(move || on_exit(id)),
         );
         if let Err(e) = spawned {
+            self.profile_marks.lock().remove(&id);
             // Sem sessão não há `dispose`: a memória aberta no `set_ephemeral`
             // fecha aqui.
             crate::blocks::LIVE.close(&id.to_string());
@@ -1459,6 +1556,16 @@ impl SessionManager {
         // agora aqui faria a sessão pular para o fim da lista até o próximo boot
         // devolvê-la ao lugar.
         let previous = self.sessions.read().get(&id).cloned();
+        // O perfil vem do spawn; sem marca (religar no daemon, host), fica o
+        // que a sessão já tinha: ela não troca de perfil.
+        let mark = self
+            .profile_marks
+            .lock()
+            .remove(&id)
+            .unwrap_or_else(|| ProfileMark {
+                profile: previous.as_ref().and_then(|s| s.profile.clone()),
+                login_for: previous.as_ref().and_then(|s| s.login_for.clone()),
+            });
         // O processo é outro: turno aberto e árvores do anterior não valem.
         self.turns.forget(id);
         // A aba de host reaberta é o MESMO PTY no daemon: o estado do agente
@@ -1504,6 +1611,8 @@ impl SessionManager {
             epoch: reopened_epoch(previous.as_ref()),
             agent_conversation_cwd: previous.and_then(|s| s.agent_conversation_cwd),
             owner,
+            profile: mark.profile,
+            login_for: mark.login_for,
         };
         self.sessions.write().insert(id, session.clone());
         self.persist(&session);
@@ -2817,7 +2926,13 @@ pub(crate) const TYBA_ZSH_RC: &str = include_str!("tyba-zsh-rc.sh");
 
 fn write_zsh_integration() -> std::io::Result<PathBuf> {
     let dir = integration_dir("zsh")?;
+    write_zsh_integration_in(&dir)?;
+    Ok(dir)
+}
 
+/// Os arquivos do ZDOTDIR do TYBA em `dir` (o teste do rc usa uma pasta sua).
+pub(crate) fn write_zsh_integration_in(dir: &Path) -> std::io::Result<()> {
+    let dir = dir.to_path_buf();
     write_private(&dir, ".zshenv", &zsh_chain(".zshenv"))?;
     write_private(&dir, ".zprofile", &zsh_chain(".zprofile"))?;
     write_private(&dir, ".zlogin", &zsh_chain(".zlogin"))?;
@@ -2825,7 +2940,7 @@ fn write_zsh_integration() -> std::io::Result<PathBuf> {
     let hooks = format!("\n{TYBA_ZSH_RC}\nZDOTDIR=\"$TYBA_USER_ZDOTDIR\"\n");
     write_private(&dir, ".zshrc", &format!("{}{}", zsh_chain(".zshrc"), hooks))?;
 
-    Ok(dir)
+    Ok(())
 }
 
 /// Arquivo rc de shell integration do bash. Lançado via `bash --rcfile <arquivo>`
@@ -3471,6 +3586,8 @@ pub(crate) mod tests {
             shell_resume_offer: false,
             epoch: 0,
             agent_conversation_cwd: None,
+            profile: None,
+            login_for: None,
             owner: Default::default(),
         }
     }
