@@ -53,7 +53,7 @@ Mientras corre el hook del `PreToolUse`, Claude Code muestra *"Conferindo no TYB
 
 El `PermissionRequest` es **solo una señal**: TYBA responde sin decidir, y quien pregunta es el prompt nativo del agente. Aprobar por ti sería justo lo que TYBA no hace.
 
-Lo que el `PreToolUse` puede hacer es **rechazar**, y solo lo que está en la [baranda](/es/seguridad/clasificacion-de-riesgo): push a `main`/`master`, merge y aprobación de PR/MR, y apagar el hook `pre-push`. Todo lo demás pasa sin que TYBA opine.
+Lo que el `PreToolUse` puede hacer es **rechazar**, y solo lo que está en la [baranda](/es/seguridad/clasificacion-de-riesgo): push a `main`/`master`, merge y aprobación de PR/MR, escritura en la branch por defecto por la API o por una herramienta MCP, y apagar el hook `pre-push`. Todo lo demás pasa sin que TYBA opine.
 
 ## De dónde viene el estado de la sesión
 

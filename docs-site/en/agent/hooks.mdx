@@ -53,7 +53,7 @@ While the `PreToolUse` hook runs, Claude Code shows *"Conferindo no TYBA…"*.
 
 `PermissionRequest` is **just a signal**: TYBA answers without deciding, and the agent's native prompt is what asks. Approving for you is exactly what TYBA doesn't do.
 
-What `PreToolUse` can do is **refuse**, and only what's in the [guardrail](/en/security/risk-classification): pushing to `main`/`master`, merging and approving PRs/MRs, and turning the `pre-push` hook off. Everything else goes through without TYBA weighing in.
+What `PreToolUse` can do is **refuse**, and only what's in the [guardrail](/en/security/risk-classification): pushing to `main`/`master`, merging and approving PRs/MRs, writing to the default branch through the API or an MCP tool, and turning the `pre-push` hook off. Everything else goes through without TYBA weighing in.
 
 ## Where the session status comes from
 

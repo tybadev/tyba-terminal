@@ -4,16 +4,19 @@ sidebarTitle: "Agents board"
 description: "Every agent across every workspace in one place, ordered by who needs you first."
 ---
 
-An agent's state has always existed **per session** — the colour in the sidebar, the inbox, the notification. What was missing was answering "who is blocked right now, in any worktree" without switching workspace by hand to find out.
+An agent's state has always existed **per session** — the colour in the sidebar, the badge on the tab, the notification. What was missing was answering "who is blocked right now, in any worktree" without switching workspace by hand to find out.
 
 ## Two surfaces, and they are different
 
 | | What it is | How to open |
 | --- | --- | --- |
-| **Agents board** | A tab, covering **every** workspace | Command palette → *Agents* |
-| **Agents queue** | A sidebar panel, covering this window | `⌘⇧A` (`Ctrl+Alt+Shift+A` off macOS), or the *Agents* button in the bar |
+| **Agents board** | A screen of its own, covering **every** workspace | Actions palette → *Agents* |
+| **Agents queue** | The workspace's [side panel](/en/interface/tabs-and-workspaces#the-side-panel), with this window's agents | `⌘⇧A` (`Ctrl+Alt+Shift+A` off macOS), or by clicking the **Agents** title below the workspace list in the sidebar |
 
-The queue is for the corner of your eye while you work. The board is for when you want to see everything.
+The queue is for the corner of your eye while you work: each row has **Go to**, and with nobody waiting it says *Nobody waiting on you.* The board is for when you want to see everything. The same shortcut closes the queue.
+
+{/* PRINT: quadro-de-agentes — agents board in the light theme with two fictitious workspaces (api, site): a claude on "needs permission", a codex on "waiting for you", one "in progress", and the "Detected on screen" section with a typed agent
+<Frame>![Agents board](/images/v2/quadro-de-agentes.png)</Frame> */}
 
 ## The order is not arrival order
 
@@ -21,16 +24,23 @@ What sorts it is who needs you first:
 
 | First | |
 | --- | --- |
-| **Waiting on approval** | A risk decision is parked in your hands |
-| **Waiting on an answer** | The agent asked and cannot move |
-| **Finished, nobody looked** | It is done, and the result has not been reviewed |
-| **Running** | Does not need you right now |
+| **failed** | The agent crashed and the work stopped |
+| **needs permission** | The CLI is stopped on a yes-or-no request |
+| **waiting for you** | The agent asked and cannot move |
+| **finished** | It is done, and nobody has looked yet |
+| **in progress** / **subagents working** | Does not need you right now |
+
+Ties are broken by name. The labels are the same as in the [sidebar](/en/agent/claude-code-and-codex).
 
 <Note>
-Approval outranks a question on purpose. Both stall the agent, but only one is waiting on **you deciding about a risk** — and that is the one that must not sit at the bottom.
+Permission outranks a question on purpose. Both stall the agent, but only one is waiting on **you deciding** — and that is the one that must not sit at the bottom.
 </Note>
 
 A workspace inherits its worst child, not the average: one blocked agent among ten makes the workspace blocked, because that is where you have to look first.
+
+### Detected on screen
+
+An agent TYBA recognizes but doesn't follow through hooks — a typed `codex`, for example, or an agent guessed from the terminal title — goes in a separate section, **Detected on screen**, with its own badge. It stays apart because TYBA knows less about it: the state may be missing or late.
 
 ## Go to next
 

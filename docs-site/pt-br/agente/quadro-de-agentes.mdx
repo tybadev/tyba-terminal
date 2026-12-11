@@ -4,16 +4,19 @@ sidebarTitle: "Quadro de agentes"
 description: "Todos os agentes de todos os workspaces num lugar só, ordenados por quem precisa de você primeiro."
 ---
 
-O estado de um agente sempre existiu **por sessão** — a cor na barra lateral, o inbox, a notificação. O que faltava era responder "quem está bloqueado agora, em qualquer worktree" sem trocar de workspace na mão para descobrir.
+O estado de um agente sempre existiu **por sessão** — a cor na barra lateral, o selo na aba, a notificação. O que faltava era responder "quem está bloqueado agora, em qualquer worktree" sem trocar de workspace na mão para descobrir.
 
 ## Duas superfícies, e elas são diferentes
 
 | | O que é | Como abre |
 | --- | --- | --- |
-| **Quadro de agentes** | Uma aba, com **todos** os workspaces | Paleta de comandos → *Agentes* |
-| **Fila de agentes** | Um painel na barra lateral, com os desta janela | `⌘⇧A` (`Ctrl+Alt+Shift+A` fora do macOS), ou o botão *Agentes* na barra |
+| **Quadro de agentes** | Uma tela própria, com **todos** os workspaces | Paleta de ações → *Agentes* |
+| **Fila de agentes** | O [painel lateral](/pt-br/interface/abas-e-workspaces#o-painel-lateral) do workspace, com os agentes desta janela | `⌘⇧A` (`Ctrl+Alt+Shift+A` fora do macOS), ou clicando no título **Agentes**, embaixo da lista de workspaces na barra lateral |
 
-A fila é para o canto do olho enquanto você trabalha. O quadro é para quando você quer ver tudo.
+A fila é para o canto do olho enquanto você trabalha: cada linha tem **Ir para**, e sem ninguém esperando ela diz *Ninguém esperando por você.* O quadro é para quando você quer ver tudo. O mesmo atalho fecha a fila.
+
+{/* PRINT: quadro-de-agentes — quadro de agentes no tema claro com dois workspaces fictícios (api, site): um claude em "pede permissão", um codex em "espera você", um em "em andamento", e a seção "Detectados na tela" com um agente digitado
+<Frame>![Quadro de agentes](/images/v2/quadro-de-agentes.png)</Frame> */}
 
 ## A ordem não é a de chegada
 
@@ -21,16 +24,23 @@ O que ordena é quem precisa de você primeiro:
 
 | Primeiro | |
 | --- | --- |
-| **Espera aprovação** | Você tem uma decisão de risco parada na sua mão |
-| **Espera resposta** | O agente perguntou e não pode andar |
-| **Terminou e ninguém olhou** | Acabou, e o resultado ainda não foi revisado |
-| **Rodando** | Não precisa de você agora |
+| **falhou** | O agente caiu e o trabalho parou |
+| **pede permissão** | O CLI está parado num pedido de sim ou não |
+| **espera você** | O agente perguntou e não pode andar |
+| **concluído** | Acabou, e ninguém olhou ainda |
+| **em andamento** / **subagentes trabalhando** | Não precisa de você agora |
+
+No empate, a ordem é pelo nome. Os nomes são os mesmos da [barra lateral](/pt-br/agente/claude-code-e-codex).
 
 <Note>
-Aprovação vem antes de pergunta de propósito. As duas travam o agente, mas só uma delas está esperando que **você decida sobre um risco** — e essa é a que não deve ficar embaixo.
+Permissão vem antes de pergunta de propósito. As duas travam o agente, mas só uma está esperando que **você decida** — e essa é a que não deve ficar embaixo.
 </Note>
 
 O workspace inteiro herda o pior filho, não a média: um agente bloqueado entre dez torna o workspace bloqueado, porque é para lá que você tem de olhar primeiro.
+
+### Detectados na tela
+
+Um agente que o TYBA reconhece mas não acompanha pelos hooks — o `codex` digitado, por exemplo, ou um agente adivinhado pelo título do terminal — entra numa seção à parte, **Detectados na tela**, com selo próprio. Fica separado porque o TYBA sabe menos dele: o estado pode faltar ou chegar atrasado.
 
 ## Ir para o próximo
 
