@@ -22,7 +22,7 @@ Ela só existe quando há algo staged ou modificado. Sumiu, é porque o worktree
 Só entra no commit o que está staged — é `git commit -m` puro. Mensagem vazia é recusada antes de encostar no git.
 
 <Note>
-**Não existe** amend, commit assinado por opção, `--no-verify`, nem mensagem de múltiplas linhas: o campo é de uma linha só.
+**Não existe** amend, commit assinado por opção, `--no-verify`, nem mensagem de múltiplas linhas: o campo é de uma linha só. (A seção **Alterações** da tela Git tem a própria barra de commit, com amend.)
 </Note>
 
 ## Sugerir a mensagem
@@ -43,7 +43,7 @@ O botão `✦` ao lado do campo manda o **diff staged** para um agente headless 
   </Tab>
 </Tabs>
 
-O prompt pede uma linha só, em **conventional commits** (`tipo(escopo): resumo`), em português. Da resposta, o TYBA pega a primeira linha não-vazia e tira aspas e crases em volta — se o agente resolver explicar, a explicação é jogada fora.
+O prompt pede uma linha só, em **conventional commits** (`tipo(escopo): resumo`), no idioma da interface: português com a UI em português, inglês com qualquer outro. Da resposta, o TYBA pega a primeira linha não-vazia e tira aspas e crases em volta — se o agente resolver explicar, a explicação é jogada fora.
 
 | Detalhe | Valor |
 | --- | --- |
@@ -89,7 +89,7 @@ Do lado do agente vale o mesmo: `git push origin main` feito por ele é [recusad
 | --- | --- |
 | **Force push** | Não existe. Nem opção, nem caixinha. |
 | **Escolher remote** | Não existe. É `origin`. |
-| **Pull / rebase no painel** | Não existe. Há `fetch` no seletor de branch, e é só. |
+| **Pull / rebase no painel** | Não existe. Há `fetch` no seletor de branch, e é só. Fetch, pull (só fast-forward) e push com confirmação ficam no cabeçalho da tela Git. |
 | **Push sem ter commitado** | O botão nem aparece. |
 
 ## Veja também

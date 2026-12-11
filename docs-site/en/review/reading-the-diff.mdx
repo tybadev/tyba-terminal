@@ -10,8 +10,8 @@ That is what makes the review work before a PR exists — which is exactly when 
 ## How to open it
 
 <CardGroup cols={3}>
-  <Card title="Git icon" icon="git-branch">
-    In the header, when the active session is in a repository.
+  <Card title="Git screen → Review" icon="git-branch">
+    The git icon in the header opens the Git screen; its **Review** section is this review. Only there in a session with a worktree.
   </Card>
   <Card title="Chip bar" icon="square-dashed">
     *Uncommitted changes* or *Review worktree diff*.
@@ -21,10 +21,13 @@ That is what makes the review work before a PR exists — which is exactly when 
   </Card>
 </CardGroup>
 
-It opens as a **workspace side view**: a panel next to the tab column, with a draggable divider and an expand button. The mechanics are in [The side view](/en/interface/tabs-and-workspaces#the-side-view).
+All three paths lead to the same place: the **Git screen**, which slides in from the right over the tabs (see [The side panel](/en/interface/tabs-and-workspaces#the-side-panel)), open on the **Review** section. A session without a worktree has no such section: there the chip opens the Git screen on **Changes**.
+
+{/* PRINT: revisao-diff — Git screen on the Review section in a session with a fictitious worktree: "base a3f19c0 ‥ HEAD" chip, timeline with 3 fictitious commits, Committed/Staged/Changes sections, one file open in Unified and the commit bar at the bottom
+<Frame>![Review panel with the commit timeline, the per-file summary and an open hunk](/images/v2/revisao-diff.png)</Frame> */}
 
 <Note>
-**There is no diff tab.** There used to be, and when an old layout loads, diff tabs simply disappear. Today the diff is a side view — one per workspace.
+**There is no diff tab.** There used to be, and when an old layout loads, diff tabs simply disappear. Today the review is the Git screen's Review section — one per workspace.
 </Note>
 
 ## What you see
@@ -92,8 +95,8 @@ Unstaging a renamed file unstages the whole pair (the old path along with it); o
 
 | | |
 | --- | --- |
-| **Stage by hunk or by line** | Does not exist. The core receives `paths` — the unit is the **file**, or the whole section. |
-| **Diff in its own tab** | Not anymore. Side view only. |
+| **Stage by hunk or by line** | Does not exist in this panel. The core receives `paths` — the unit is the **file**, or the whole section. By hunk, only in the Git screen's **Changes** section. |
+| **Diff in its own tab** | Not anymore. It's the Git screen. |
 | **Diff coming from GitHub** | Does not exist. Local git only. |
 | **Ignore whitespace / change context** | Does not exist. `git diff` runs with no presentation options. |
 

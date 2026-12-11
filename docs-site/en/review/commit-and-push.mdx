@@ -22,7 +22,7 @@ It only exists when something is staged or modified. If it's gone, the worktree 
 Only what is staged goes into the commit — it is plain `git commit -m`. An empty message is refused before it touches git.
 
 <Note>
-**There is no** amend, no sign-off option, no `--no-verify`, and no multi-line message: the field is a single line.
+**There is no** amend, no sign-off option, no `--no-verify`, and no multi-line message: the field is a single line. (The Git screen's **Changes** section has its own commit bar, with amend.)
 </Note>
 
 ## Suggest the message
@@ -43,7 +43,7 @@ The `✦` button next to the field sends the **staged diff** to a headless agent
   </Tab>
 </Tabs>
 
-The prompt asks for a single line, in **conventional commits** (`type(scope): summary`), in Portuguese. From the answer, TYBA takes the first non-empty line and strips surrounding quotes and backticks — if the agent decides to explain itself, the explanation is thrown away.
+The prompt asks for a single line, in **conventional commits** (`type(scope): summary`), in the interface language: Portuguese with the UI in Portuguese, English with any other. From the answer, TYBA takes the first non-empty line and strips surrounding quotes and backticks — if the agent decides to explain itself, the explanation is thrown away.
 
 | Detail | Value |
 | --- | --- |
@@ -89,7 +89,7 @@ On the agent's side the same applies: a `git push origin main` it makes is [refu
 | --- | --- |
 | **Force push** | Does not exist. No option, no checkbox. |
 | **Picking a remote** | Does not exist. It is `origin`. |
-| **Pull / rebase in the panel** | Does not exist. There is `fetch` in the branch selector, and that's it. |
+| **Pull / rebase in the panel** | Does not exist. There is `fetch` in the branch selector, and that's it. Fetch, pull (fast-forward only) and push with a confirmation live in the Git screen's header. |
 | **Push without having committed** | The button doesn't even appear. |
 
 ## See also

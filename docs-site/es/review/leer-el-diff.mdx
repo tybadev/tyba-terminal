@@ -10,8 +10,8 @@ Eso es lo que hace que la revisión funcione antes de que exista un PR — que e
 ## Cómo abrirlo
 
 <CardGroup cols={3}>
-  <Card title="Icono de git" icon="git-branch">
-    En el encabezado, cuando la sesión activa está en un repositorio.
+  <Card title="Pantalla Git → Review" icon="git-branch">
+    El icono de git del encabezado abre la pantalla Git; su sección **Review** es esta revisión. Solo existe en una sesión con worktree.
   </Card>
   <Card title="Barra de chips" icon="square-dashed">
     *Uncommitted changes* o *Review worktree diff*.
@@ -21,10 +21,13 @@ Eso es lo que hace que la revisión funcione antes de que exista un PR — que e
   </Card>
 </CardGroup>
 
-Se abre como **side view del workspace**: un panel al lado de la columna de pestañas, con divisor arrastrable y botón de expandir. La mecánica está en [El side view](/es/interfaz/pestanas-y-workspaces#el-side-view).
+Los tres caminos llevan al mismo lugar: la **pantalla Git**, que se desliza desde la derecha por encima de las pestañas (ver [El panel lateral](/es/interfaz/pestanas-y-workspaces#el-panel-lateral)), abierta en la sección **Review**. Una sesión sin worktree no tiene esa sección: ahí el chip abre la pantalla Git en **Changes**.
+
+{/* PRINT: revisao-diff — pantalla Git en la sección Review en una sesión con un worktree ficticio: chip "base a3f19c0 ‥ HEAD", timeline con 3 commits ficticios, secciones Committed/Staged/Changes, un archivo abierto en Unified y la barra de commit abajo
+<Frame>![Panel de revisión con la timeline de commits, el resumen por archivo y un hunk abierto](/images/v2/revisao-diff.png)</Frame> */}
 
 <Note>
-**No existe pestaña de diff.** Existió, y al cargar un layout antiguo las pestañas de diff simplemente desaparecen. Hoy el diff es side view — uno por workspace.
+**No existe pestaña de diff.** Existió, y al cargar un layout antiguo las pestañas de diff simplemente desaparecen. Hoy la revisión es la sección Review de la pantalla Git — una por workspace.
 </Note>
 
 ## Lo que ves
@@ -92,8 +95,8 @@ Sacar del stage un archivo renombrado saca el par entero (el path antiguo junto)
 
 | | |
 | --- | --- |
-| **Stage por hunk o por línea** | No existe. El core recibe `paths` — la unidad es el **archivo**, o la sección entera. |
-| **Diff en pestaña propia** | Ya no existe. Solo side view. |
+| **Stage por hunk o por línea** | No existe en este panel. El core recibe `paths` — la unidad es el **archivo**, o la sección entera. Por trozo, solo en la sección **Changes** de la pantalla Git. |
+| **Diff en pestaña propia** | Ya no existe. Es la pantalla Git. |
 | **Diff que venga de GitHub** | No existe. Solo git local. |
 | **Ignorar whitespace / cambiar contexto** | No existe. `git diff` corre sin opciones de presentación. |
 
