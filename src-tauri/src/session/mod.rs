@@ -378,6 +378,11 @@ pub struct CreateSessionOpts {
     /// de [`crate::agent::claude_model_alias`]. Só vale para agente Claude.
     #[serde(default)]
     pub agent_model: Option<String>,
+    /// "Comando do agente" das Configurações (review, conflitos), como o
+    /// usuário escreveu. O core divide em argv sem shell e valida os
+    /// argumentos ([`crate::agent::command_words::agent_args`]).
+    #[serde(default)]
+    pub agent_command: Option<String>,
     /// Worktree já criado pelo core (PR aberto no TYBA) e o repo dele. Nunca
     /// vem do webview (`skip`): um caminho vindo de lá viraria cwd e base do
     /// diff sem nenhuma validação.

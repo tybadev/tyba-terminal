@@ -1422,7 +1422,7 @@ export function SettingsView({
                   <SettingLine label={t("reviewAgentCustomCommand")} hint={t("reviewAgentCustomHint")}>
                     <TextField
                       value={reviewAgent}
-                      placeholder="claude"
+                      placeholder="claude --model opus"
                       onCommit={onReviewAgentChange}
                       ariaLabel={t("reviewAgentCustomCommand")}
                       className="font-mono text-[12.5px]"

@@ -99,7 +99,7 @@ O agente que sobe é o mesmo que você digitaria: livre, com o env completo do s
 | --- | --- |
 | **Claude Code** | `claude` |
 | **Codex** | `codex` |
-| **Outro** | o campo **Comando do agente**. Só o nome do binário conta: `codex` sobe o Codex, o resto sobe o Claude Code |
+| **Outro** | o campo **Comando do agente**. O nome do programa escolhe o agente (`codex` sobe o Codex, o resto sobe o Claude Code) e os argumentos vão para ele |
 
 O agente **roda dentro do worktree antes de o prompt ser colado**. Ele precisa ser um agente interativo de verdade: o TYBA espera o TUI ligar o bracketed paste (`DECSET 2004`) para saber que o composer está pronto — são até 30 tentativas de meio segundo, porque cold start de agente estoura qualquer `sleep` fixo. Um comando que nunca liga bracketed paste não recebe o prompt.
 

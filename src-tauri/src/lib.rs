@@ -1289,6 +1289,7 @@ fn cli_run(
             inherit_cwd_from: None,
             initial_prompt: None,
             agent_model: None,
+            agent_command: None,
             prepared_worktree: None,
         },
         session::SessionOwner::Grid,
@@ -2114,6 +2115,7 @@ fn resume_startup(
             inherit_cwd_from: None,
             initial_prompt: None,
             agent_model: None,
+            agent_command: None,
             prepared_worktree: None,
         };
         match sessions.create_shell_session(app.clone(), pty_pool, opts, move |id| {
@@ -5723,6 +5725,7 @@ async fn forge_pr_open_session(
                 inherit_cwd_from: None,
                 initial_prompt: None,
                 agent_model: None,
+                agent_command: None,
                 prepared_worktree: Some(prepared),
             },
             move |sid| session_exited(&handle, sid),
@@ -7051,6 +7054,7 @@ async fn spawn_slot(
                 inherit_cwd_from: None,
                 initial_prompt: slot.initial_prompt.clone(),
                 agent_model: slot.agent_model().map(str::to_string),
+                agent_command: None,
                 prepared_worktree: None,
             },
         )
@@ -7100,6 +7104,7 @@ async fn spawn_slot(
             inherit_cwd_from: None,
             initial_prompt: slot.initial_prompt.clone(),
             agent_model: slot.agent_model().map(str::to_string),
+            agent_command: None,
             prepared_worktree: None,
         },
     )
@@ -9503,6 +9508,7 @@ fn docker_open_project(
                 inherit_cwd_from: None,
                 initial_prompt: None,
                 agent_model: None,
+                agent_command: None,
                 prepared_worktree: None,
             },
             move |id| session_exited(&handle, id),
@@ -10163,6 +10169,7 @@ async fn session_handoff_open(
             inherit_cwd_from: None,
             initial_prompt: None,
             agent_model: None,
+            agent_command: None,
             prepared_worktree: None,
         },
     )
@@ -14219,6 +14226,7 @@ fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
         inherit_cwd_from: None,
         initial_prompt: None,
         agent_model: None,
+        agent_command: None,
         prepared_worktree: None,
     };
     match state

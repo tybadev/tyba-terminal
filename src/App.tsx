@@ -2621,6 +2621,7 @@ export default function App() {
     ) => {
       const fresh = await createSession({
         kind: { type: "agent", runner: runner ?? runnerFromCommand(reviewAgent) },
+        agent_command: runner ? undefined : reviewAgent,
         cwd,
         title,
         attach_existing: true,

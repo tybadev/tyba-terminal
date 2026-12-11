@@ -77,7 +77,9 @@ In **Settings → Agents → Diff review**, **Who gets your comments** decides w
 | Other | opens the **Agent command** field |
 
 <Warning>
-**"Other" doesn't run the whole line.** TYBA reads **only the binary name**: `codex` starts Codex, **anything else starts Claude Code**, without the arguments. `claude --model opus` starts a plain Claude Code.
+**"Other" doesn't go through a shell.** The program name only picks the agent: `codex` starts Codex, **anything else starts Claude Code**. The arguments go to it as a list: `claude --model opus` starts Claude Code with `--model opus`. Spaces separate arguments; single or double quotes group them (`--append-system-prompt "be brief"`); `$VAR`, `~`, `*`, `;` and `|` arrive as text, with no expansion.
+
+Flags that would turn off TYBA's hooks (`--bare`, `--safe-mode`, `--settings`, `--setting-sources`) and the ones that resume another conversation (`--resume`, `--continue`) are left out: the session doesn't open and the error names the refused argument.
 </Warning>
 
 ## See also

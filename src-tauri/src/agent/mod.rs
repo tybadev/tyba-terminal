@@ -17,6 +17,7 @@ pub mod codex_app_server;
 pub mod codex_cli;
 pub mod codex_hooks;
 pub mod codex_shim;
+pub mod command_words;
 pub mod conversation;
 pub mod credentials;
 pub mod disk_observer;

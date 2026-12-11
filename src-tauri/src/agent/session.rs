@@ -3073,6 +3073,7 @@ pub fn resume_agent_session(
         inherit_cwd_from: None,
         initial_prompt: None,
         agent_model: None,
+        agent_command: None,
         prepared_worktree: None,
     };
     spawn_prepared(
@@ -3357,6 +3358,12 @@ fn spawn_prepared(
         crate::agent::opencode_hooks::prepare(&mut env, &exe)?;
     }
 
+    let command_args = match opts.agent_command.as_deref() {
+        Some(line) => {
+            crate::agent::command_words::agent_args(&runner.kind(), line).map_err(|e| e.json())?
+        }
+        None => Vec::new(),
+    };
     let mut cmd = runner.build_command(
         &worktree.path,
         &env,
@@ -3364,6 +3371,8 @@ fn spawn_prepared(
         resume.as_deref(),
         opts.agent_model.as_deref(),
     );
+    // Argumentos do "Comando do agente": argv, nunca por shell.
+    cmd.args(&command_args);
     // M5 do claude-monitor: a jaula só libera o `file-history/<sessão>` da
     // conversa desta sessão, então o id precisa ser conhecido no spawn. Retomar
     // já o traz; conversa nova do Claude ganha um UUID nosso via

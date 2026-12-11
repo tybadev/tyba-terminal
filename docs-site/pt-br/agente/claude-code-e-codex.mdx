@@ -77,7 +77,9 @@ Em **Configurações → Agentes → Review do diff**, **Quem recebe seus coment
 | Outro | abre o campo **Comando do agente** |
 
 <Warning>
-**"Outro" não executa a linha inteira.** O TYBA lê **só o nome do binário**: `codex` sobe o Codex, **qualquer outra coisa sobe o Claude Code**, sem os argumentos. `claude --model opus` sobe um Claude Code comum.
+**"Outro" não passa por shell.** O nome do programa só escolhe o agente: `codex` sobe o Codex, **qualquer outra coisa sobe o Claude Code**. Os argumentos vão para ele como uma lista: `claude --model opus` sobe o Claude Code com `--model opus`. Espaço separa argumentos; aspas simples ou duplas agrupam (`--append-system-prompt "seja breve"`); `$VAR`, `~`, `*`, `;` e `|` chegam como texto, sem expansão.
+
+Ficam de fora as flags que desligariam os hooks do TYBA (`--bare`, `--safe-mode`, `--settings`, `--setting-sources`) e as que retomam outra conversa (`--resume`, `--continue`): a sessão não abre e o erro diz qual argumento foi recusado.
 </Warning>
 
 ## Veja também

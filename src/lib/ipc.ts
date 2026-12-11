@@ -201,6 +201,9 @@ export interface CreateSessionOpts {
   shell?: string;
   /** Split de shell: o core abre no cwd vivo desta sessão (lido do kernel). */
   inherit_cwd_from?: SessionId;
+  /** "Comando do agente" das Configurações, cru: o core divide em argv (sem
+   * shell) e valida os argumentos. */
+  agent_command?: string;
 }
 
 /** Um shell disponível para abrir uma sessão (ver `listShells`). */
