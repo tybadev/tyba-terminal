@@ -15,24 +15,29 @@ With **blocks**, each command you run becomes a card: the command, its output, t
 
 | | |
 | --- | --- |
-| **Green or red `❯`** | How it ended. Red tints the whole card. |
-| **The command** | Exactly as you sent it. |
-| **The folder** | Shortened; the full path is in the tooltip. |
-| **The exit code** | Only when it failed — success needs no number. |
-| **The duration** | Only from 1 second up. Below that the number tells you nothing. |
+| **`❯`** | In the theme's accent color when it worked; red when it failed. A failed card gets a faint red veil. |
+| **The command** | Exactly as you sent it. A multi-line command shows its line breaks. |
+| **The right corner** | `✓ 0.4s` when it worked; `✗ exited with 1 · 4.2s` when it failed; `^C interrupted` when you stopped it with `Ctrl+C` — interrupting doesn't count as failing. |
+| **The folder** | A faint line above the card, only when the directory changed since the previous command. Shortened; the full path is in the tooltip. |
 
 Scrolling a tall block keeps its header pinned at the top, so you never lose track of which command you are reading.
 
+{/* PRINT: blocos-de-comando — shell pane with four blocks in ~/projects/api: `bun test` with ✓, `cargo build` with ✗ exited with 101 and the red veil, a `curl https://api.example.dev/orders/4821` with the "Ran 2 times. Save as a snippet?" invite row at its foot, and the mouse over a block showing the five actions
+<Frame>![Command blocks](/images/v2/blocos-de-comando.png)</Frame> */}
+
 ## What you can do with one
 
-Hover the header:
+Hover anywhere on the block:
 
 | Action | |
 | --- | --- |
 | **Copy command** | Just the line you typed. |
 | **Copy full output** | Including what is beyond what the screen shows. |
 | **Copy as markdown** | Command and output in a code block, ready to paste into an issue or a chat. |
-| **Send back to the line** | The command returns to the input box **without running** — you edit it and press Enter. |
+| **Send back to the line — you press Enter** | The command returns to the input box **without running** — you edit it and press Enter. |
+| **Save as snippet** | Opens the [save as snippet](/en/interface/command-palette) dialog, for any command. |
+
+When the **same `curl`** runs a second time, TYBA also offers to save it in a row at the foot of the block: *Ran 2 times. Save as a snippet?*, with **Save…**, **Not now** and **Don't ask again for this command**. Secrets never go into the snippet — the rest is in the [command palette](/en/interface/command-palette).
 
 <Note>
 Actions read the **model**, never what is drawn. Copying the output of a long block brings all of it, not just the rendered part.
@@ -47,7 +52,7 @@ Copying five commands at once is **block selection**, not text selection.
 | **Click** the card | Marks it, and makes it the anchor. Clicking the only marked one again unmarks it. |
 | **Shift + click** | Extends from the anchor to the one you clicked. |
 | **⌘ / Ctrl + click** | Marks and unmarks one at a time, leaving the rest alone. |
-| **⌘C / Ctrl+C** | Copies every marked block as markdown, in list order. |
+| **`⌘C` / `Ctrl+Shift+C`** | Copies every marked block as markdown, in list order. The footer shows how many are marked. |
 | **`Esc`** or a click on the background | Clears the marking. |
 
 Dragging **inside** a block is still ordinary text selection — and a drag that ended with text selected does not mark the block.

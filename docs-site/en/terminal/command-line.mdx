@@ -8,19 +8,30 @@ Typing help — grey suggestions, a list while you write — **is not a terminal
 The way out is to stop letting the shell draw the line. That is what the **TYBA command line** does: `PS1` leaves the screen and the box you type in belongs to the app.
 
 <Note>
-**It ships on.** A fresh install already opens with it. To turn it off, use **Settings → Terminal → Typing → TYBA command line**, on the *Use the TYBA line* switch. The choice applies to **new** sessions — the mode is set when the shell is born, so a session already open stays as it is.
+**It ships on.** A fresh install already opens with it. The switch lives in **Settings → Terminal → Typing → TYBA command line**, and applies to **new** sessions. To turn it on or off **in the open session**, without opening another, use `⌘⇧L` (`Ctrl+Shift+L` on Windows and Linux) — in the shortcuts list it shows up as *Use the TYBA line*.
 </Note>
+
+{/* PRINT: linha-de-comando — shell pane with the TYBA line focused, `git sw` typed, grey suggestion completing `itch` and the list open with the Subcommands group and the "Tab completes · ↑↓ chooses · Esc closes" footer; fictitious blocks in ~/projects/api above
+<Frame>![The TYBA command line with the suggestion list](/images/v2/linha-de-comando.png)</Frame> */}
 
 ## What you get
 
 | | |
 | --- | --- |
-| **Grey suggestion** | The rest of a command you have already run appears ahead of the cursor. `Tab` or `→` accepts it. |
+| **Grey suggestion** | The rest of a command you have already run appears ahead of the cursor. `Tab`, or `→` at the end of the line, accepts it. |
 | **Command completion** | From the first letter, not just what you repeat — see below. |
-| **History and snippets in the line itself** | `↑` and `↓` walk the list without opening anything. Snippets are marked as such. |
+| **History and snippets in the line itself** | `↑` with the list closed opens history, already filtered by what you typed and with the most recent one picked. `↓` opens the suggestion list. Snippets are marked as such. |
 | **Paths from the current directory** | Files and folders where you are complete too. |
-| **Real editing** | A long command is edited like text, not like a terminal line. |
+| **Real editing** | A long command is edited like text. `Shift+Enter` breaks the line; in a multi-line draft, `↑` and `↓` move between lines. |
+| **Incomplete command warning** | Open quotes or a `\` at the end of the line: the line warns that the shell is still waiting for the rest, and you keep typing right there (`Ctrl+C` cancels). |
 | **Command blocks** | Every command becomes a card — see [command blocks](/en/terminal/command-blocks). |
+
+In the list, `Tab` applies the picked item, `↑`/`↓` choose and `Esc` closes. Two settings live in **Settings → Terminal → Typing**:
+
+| Row | What it does |
+| --- | --- |
+| **Open suggestions on their own** | The list opens after the space in a known command. Off, only with `Tab` or `↓`. |
+| **Show how often you used it** | The use count shows next to each item that came from your history. |
 
 ## Command completion
 
@@ -39,13 +50,19 @@ The order is not alphabetical. What you use more, and used more recently, rises.
 The first word comes from two sources because neither is enough on its own. The app reads `$PATH` from disk, which costs the shell nothing. But `nvm`, `asdf` and `direnv` rewrite `$PATH` **after** the session is born, and aliases and functions do not exist on disk — those the shell itself reports, per session. The result is the list you would see typing in your own terminal, not the one the app would guess.
 </Note>
 
-`⌘L` (`Ctrl+Alt+L` off macOS) clears the screen without closing the session.
+`⌘L` (`Ctrl+Alt+L` off macOS) clears the screen without closing the session. With the line focused, `Ctrl+L` does the same. Either way the block list goes too, as with [`clear`](/en/terminal/command-blocks).
 
-## The history you already have
+## History
 
-On first run, TYBA **imports your shell history** — zsh, bash and fish — so suggestions start out knowing what you run, instead of waiting for you to type it all again.
+What you run on the line goes into TYBA's history, which feeds the suggestions and the [command palette](/en/interface/command-palette). It lives in **Settings → Terminal → History**:
 
-It is read-only: your shell's history files are not modified. To search inside it with scope and filters, see the [command palette](/en/interface/command-palette).
+| Row | What it does |
+| --- | --- |
+| **Keep the commands** | On by default. Keys and tokens are redacted before saving, and a command starting with a space is left out. |
+| **Bring in the shell history** | The **Import** button reads the history you already have — zsh, bash and fish — so suggestions start out knowing what you run. The row shows how many commands it found in each file. Importing again doesn't duplicate. |
+| **Clear the history** | From every repository. It can't be undone. |
+
+The import is read-only: your shell's history files are not modified.
 
 ## Who gets the keystroke
 
@@ -53,8 +70,8 @@ The TYBA line is **not** always the keyboard's owner, and that is correctness ra
 
 | Situation | Who receives it |
 | --- | --- |
-| Full-screen app (`vim`, `htop`, `less`) | The terminal, raw |
-| A command is running | The terminal, raw |
+| Full-screen app (`vim`, `htop`, `less`) | The terminal, raw. The line shows *"nvim is in control — the keyboard is its"*. |
+| A command is running | The terminal, raw. The line shows *"Command running — the keyboard is the terminal's"*. |
 | Shell sitting at the prompt | **The TYBA line** |
 
 `Ctrl+C`, `Ctrl+D` and `Ctrl+Z` reach the process even with the line focused — they are signals, not text. `Ctrl+C` also clears the box, which is what you expect from it.
@@ -69,7 +86,7 @@ While a command runs, the up and down arrows do **not** reach the program if the
 **`Alt+~` inside the terminal hands the shell prompt back right away**, without closing the session or losing what is running.
 </Warning>
 
-It is the escape valve, and it exists because the heuristic can fail on a shell with an exotic configuration. To go back for good, turn the switch off in Settings — sessions already open stay as they are until you open another.
+It is the escape valve, and it exists because the heuristic can fail on a shell with an exotic configuration. `⌘⇧L` does the same through the TYBA line. To go back for good, turn the switch off in Settings — sessions already open stay as they are until you open another.
 
 ## Where it works
 
@@ -77,7 +94,7 @@ It is the escape valve, and it exists because the heuristic can fail on a shell 
 | --- | --- |
 | **zsh and bash** | Yes, with [shell integration](/en/terminal/shell-integration) on — it is what tells the app where the prompt begins and ends. |
 | **fish, nu, PowerShell, cmd** | No. The session works normally, with the shell's own prompt. |
-| **SSH sessions** | No. The shell is on the other side, and TYBA does not write on the remote machine. |
+| **SSH sessions** | Yes, with the host's [TYBA integration](/en/ssh/hosts-and-groups) on and zsh or bash on the server. Nothing from TYBA stays on the server once the session is up. |
 | **Agent sessions** | Not applicable — there the text box is the [composer](/en/agent/composer). |
 
 Without the shell integration markers there is no way to know the shell is at the prompt. In that case TYBA **falls back to the classic terminal** instead of guessing.
@@ -95,6 +112,6 @@ Without the shell integration markers there is no way to know the shell is at th
     History and snippets live there too, with no dependency on this page.
   </Card>
   <Card title="User settings" icon="sliders" href="/en/reference/user-config">
-    Where the switch lives, and the rest of the Code section.
+    Where the switch lives, and the rest of the Terminal section.
   </Card>
 </CardGroup>

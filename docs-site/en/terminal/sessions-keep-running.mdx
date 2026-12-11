@@ -36,7 +36,7 @@ All of this holds while the process that holds the terminals is up. If it doesn'
 
 | Situation | What happens |
 | --- | --- |
-| **The machine restarted** (or shut down) | The processes end with it. Tabs come back according to **On app start**, as before. |
+| **The machine restarted** (or shut down) | The processes end with it. Tabs come back according to **When TYBA opens → What comes back**, as before. |
 | **SSH sessions** | The local `ssh` closes with the app. What holds the session is the `tmux` on the host: see [Session persistence](/en/ssh/persistence). |
 | **Windows** | Terminals still run inside the app: quitting TYBA ends whatever was running, as before. |
 | **Messages between Orbit agents** | Whatever was queued in the conversation between two agents is lost when the app closes. The node says so. |
