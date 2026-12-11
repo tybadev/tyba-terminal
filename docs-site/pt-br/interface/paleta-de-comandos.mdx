@@ -30,9 +30,9 @@ description: "É um diálogo com vários modos — e o que você quer depende de
 **Se você vem do VS Code, o `⇧` está trocado.** Lá `⌘⇧P` é a paleta de comandos. Aqui `⌘⇧P` é a de **sessões** — a de ações é `⌘P` limpo.
 </Warning>
 
-É o mesmo diálogo. No topo há um botão por modo, cada um com o próprio atalho ao lado; dá para trocar com o clique, sem fechar.
+É o mesmo diálogo. `Tab` passa de um modo ao outro sem fechar; no tema escuro há também um botão por modo no topo. Com a paleta de ações aberta, o campo pergunta *O que você quer fazer?*
 
-O ícone de lupa no cabeçalho abre a paleta de **ações**.
+A dica **Comandos**, no rodapé do terminal, abre a paleta de **ações**.
 
 ## Navegar
 
@@ -46,21 +46,32 @@ Digitar filtra. Sem resultado, ela diz *Nada encontrado*.
 
 ## A paleta de ações
 
-`⌘P` / `Ctrl+Shift+P`. Quatro grupos.
+`⌘P` / `Ctrl+Shift+P`. Os grupos, de cima para baixo: **Ações**, **Abrir launch config** (quando há alguma salva), **Conexões SSH** (os hosts com o [daemon do TYBA](/pt-br/ssh/daemon-no-host): abre uma sessão que segue viva lá), **Tema**, **Fonte da interface** e **Idioma**.
+
+{/* PRINT: paleta-acoes — paleta de ações aberta no tema claro, campo "O que você quer fazer?" vazio, grupo Ações à vista com Nova sessão, Nova launch config, Arquivos, Serviços e portas, Git: histórico do repositório
+<Frame>![A paleta de ações](/images/v2/paleta-acoes.png)</Frame> */}
 
 ### Ações
 
 | Item | Atalho |
 | --- | --- |
-| **Nova sessão** | — |
+| **Nova sessão** | `⌘N` / `Ctrl+Shift+N` |
+| **Nova launch config** | — |
+| **Salvar workspace como launch config** | — |
 | **Nova sessão isolada em worktree** | `⌘⇧T` / `Ctrl+Alt+Shift+T` |
-| **Nova aba** | `⌘T` / `Ctrl+Shift+T` |
-| **Fechar painel** | `⌘W` / `Ctrl+Shift+W` |
+| **Nova tab** | `⌘T` / `Ctrl+Shift+T` |
+| **Fechar pane** | `⌘W` / `Ctrl+Shift+W` |
 | **Alternar painel** | `⌘B` / `Ctrl+Shift+B` |
-| **Configurações** | — |
+| **Arquivos** | `⌘⇧E` / `Ctrl+Shift+E` |
+| **Serviços e portas** | — |
+| **Git: histórico do repositório** | — |
+| **Agentes** (o [quadro de agentes](/pt-br/agente/quadro-de-agentes)) | — |
+| **Estatísticas de agentes** | — |
+| **Configurações** | `⌘,` / `Ctrl+,` |
+| **Passar para outro agente** | — |
 
 <Note>
-*Fechar painel* só aparece quando há um workspace ativo. Sem nada aberto, não há painel para fechar.
+Os itens que agem numa sessão — *Salvar workspace…*, *Fechar pane*, *Arquivos*, *Serviços e portas*, o histórico do Git e *Passar para outro agente* — só aparecem quando há uma sessão que os comporte. *Passar para outro agente* fica apagado enquanto o turno não termina.
 </Note>
 
 ### Tema
@@ -110,7 +121,7 @@ O ranking não é só cronológico: pesa quantas vezes você rodou e há quanto 
 <Note>
 O histórico é gravado pela [shell integration](/pt-br/terminal/shell-integration), e **não** depende da [linha de comando do TYBA](/pt-br/terminal/linha-de-comando): funciona com o prompt do seu shell do jeito que sempre foi.
 
-Comando iniciado por **espaço** não entra — é a mesma convenção do `HISTCONTROL=ignorespace` do shell. Desligar de vez e apagar o que já foi gravado: **Configurações → Terminal → Histórico**.
+Comando iniciado por **espaço** não entra — é a mesma convenção do `HISTCONTROL=ignorespace` do shell. Desligar de vez e apagar o que já foi gravado: **Configurações → Terminal → O que o TYBA sabe da sessão**, em *Guardar os comandos* e *Apagar o histórico*.
 </Note>
 
 ## Snippets
@@ -149,9 +160,9 @@ O que o shell guarda no próprio arquivo de histórico (`~/.zsh_history`, `~/.ba
 | | |
 | --- | --- |
 | **Split** | Não existe. Dividir é só por atalho ou botão direito no terminal — veja [split de painéis](/pt-br/interface/split-de-paineis). |
-| **SSH / conexões** | Não existe. Conectar num host é pela vista *Conexões SSH*, no rodapé da sidebar. |
 | **Renomear, colorir, agrupar ou encerrar workspace** | Não existe. Tudo isso é [menu de contexto](/pt-br/interface/abas-e-workspaces#o-menu-de-contexto). |
 | **Trocar de aba** | Não existe. A paleta de sessões vai a workspaces, nunca a uma aba específica. |
+| **Conectar num host novo** | Não existe. A paleta só reabre sessões do daemon de um host; conectar é pela vista *Conexões SSH*, no topo da sidebar. |
 | **Chips, atalhos, containers** | Não existem. Só via *Configurações* e o cabeçalho. |
 
 <Warning>
