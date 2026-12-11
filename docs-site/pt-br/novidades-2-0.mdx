@@ -17,7 +17,9 @@ O Claude Code e o Codex rodam como num terminal comum: digitados num pane ou abe
 
 Em troca da liberdade, quatro coisas são recusadas sem perguntar, em todo sistema e sem configuração que as libere: push de agente para `main` ou `master`, merge de PR/MR, aprovação de PR/MR e desligar a proteção (`--no-verify`, `core.hooksPath`, `GIT_CONFIG_*`). Vale no agente digitado, no aberto pelo TYBA, nos nós do Orbit, na CLI e no servidor SSH com o daemon. Ver [O guarda-corpo](/pt-br/seguranca/classificacao-de-risco) e o guia [Guarda-corpo na prática](/pt-br/guias/guarda-corpo-na-pratica).
 
-{/* TODO jaula do git: entra no dia do corte */}
+## O git que o TYBA roda fica isolado
+
+Para mostrar a barra lateral, o diff e o histórico, o próprio TYBA roda `git` na pasta da sessão. Um repositório recebido pode trazer configuração que faz esse `git` executar um programa. No macOS e no Linux, esse `git` agora roda isolado: sem rede, sem escrever fora do repositório e, quando só lê, sem escrever em lugar nenhum. Vem ligado; dá para desligar em **Configurações → Segurança**, por sua conta e risco. No Linux sem user namespace, o TYBA se recusa a rodar o `git` num repositório com configuração perigosa. No Windows essa proteção ainda não existe. Ver [Configuração do usuário](/pt-br/configuracao/usuario).
 
 ## Orbit: agentes ligados num canvas
 
