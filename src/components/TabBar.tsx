@@ -77,8 +77,8 @@ interface Props {
   onRestoreZoom?: (pane: PaneId) => void;
   /** O atalho de maximizar, para o tooltip da cápsula. */
   zoomCombo?: string;
-  /** O agente que roda na aba (`claude`, `codex`…), para o glifo dela. */
-  agentOf?: (tab: Tab) => string | null;
+  /** O agente que roda numa sessão (`claude`, `codex`…), para o glifo do pane. */
+  agentOf?: (session: SessionId) => string | null;
 }
 
 /** A sessão no daemon de um host (R2) que a aba mostra, se for o caso. */
@@ -108,7 +108,7 @@ export function tabIcon(
   tab: Tab,
   sessions: Map<SessionId, Session>,
   hostColors: Record<string, string | null>,
-  agentOf?: (tab: Tab) => string | null,
+  agentOf?: (session: SessionId) => string | null,
 ): React.ReactNode {
   // Sessão no daemon de um host (escolhas 1 e 2 do RemotoR2): o glifo de
   // servidor na cor do Host ao vivo, apagado fora do ar.
@@ -140,13 +140,34 @@ export function tabIcon(
   if (content?.kind === "pr-list" || content?.kind === "pr") {
     return <GitPullRequest size={12} className="text-tyba-blue" />;
   }
-  // Aba de terminal (dono, 2026-12-11): o glifo da barra lateral, o do agente
-  // que roda nela ou o de shell. O ponto de atenção pousa no canto dele.
+  // Aba de terminal (dono, 2026-12-11): um glifo por pane, o da barra
+  // lateral — o do agente que roda nele ou o de shell —, agrupados quando a
+  // aba está dividida. O ponto de atenção pousa no canto do grupo.
   if (tab.root && !tab.view) {
-    const agent = agentOf?.(tab) ?? null;
-    return agent ? agentGlyph(agent, 13) : <ShellGlyph size={13} />;
+    const glyphs = paneGlyphs(tab.root, agentOf);
+    if (glyphs.length === 1) return glyphs[0];
+    return <span className="flex items-center gap-[3px]">{glyphs}</span>;
   }
   return null;
+}
+
+/** Até três panes: dividir mais que isso não cabe numa aba de 160px. */
+const MAX_GLYPHS = 3;
+
+function paneGlyphs(
+  root: NonNullable<Tab["root"]>,
+  agentOf?: (session: SessionId) => string | null,
+): React.ReactNode[] {
+  return leafSessions(root)
+    .slice(0, MAX_GLYPHS)
+    .map((sid) => {
+      const agent = agentOf?.(sid) ?? null;
+      return (
+        <span key={sid} className="flex">
+          {agent ? agentGlyph(agent, 13) : <ShellGlyph size={13} />}
+        </span>
+      );
+    });
 }
 
 /** O cwd da primeira sessão da aba que já tem um — o rótulo usa a pasta, o
@@ -239,8 +260,19 @@ export function TabBar({
   // O filete acende ao rolar e apaga sozinho. O mesmo filamento significa
   // "vivo" no topo da aba; deixá-lo aceso embaixo o tempo todo daria duas
   // leituras para a mesma luz.
+  // Fechar aba (⌘W) rola a faixa sem ninguém rolar: o conteúdo encolhe e o
+  // navegador puxa o scroll, e a faixa traz a nova ativa para a vista. O
+  // filete aceso ali é uma barra que aparece do nada; nesse intervalo, só mede.
+  const quietoAteRef = useRef(0);
+  const contagemRef = useRef(tabs.length);
+  useLayoutEffect(() => {
+    if (tabs.length < contagemRef.current) quietoAteRef.current = performance.now() + 600;
+    contagemRef.current = tabs.length;
+  }, [tabs.length]);
+
   const aoRolar = useCallback(() => {
     medir();
+    if (performance.now() < quietoAteRef.current) return;
     setRolando(true);
     window.clearTimeout(apagarRef.current);
     apagarRef.current = window.setTimeout(() => setRolando(false), 700);
@@ -334,8 +366,8 @@ export function TabBar({
           >
             {icon ? (
               <span
-                className={`relative shrink-0 ${
-                  isActive ? "text-tyba-text-muted" : "text-tyba-text-faint"
+                className={`relative flex shrink-0 ${
+                  isActive ? "text-tyba-text" : "text-tyba-text-muted"
                 }`}
               >
                 {icon}
@@ -427,14 +459,13 @@ export function TabBar({
               <span aria-hidden className="size-1.5 rounded-full bg-tyba-amber" />
             )}
             {/* Os glifos das escondidas, empilhados (dono, 2026-12-11). */}
-            <span aria-hidden className="flex items-center -space-x-1">
-              {hidden.slice(0, 3).map((tab) => {
-                const icon = tabIcon(tab, byId, hostColors, agentOf);
+            <span aria-hidden className="flex items-center gap-[3px] text-tyba-text-muted">
+              {hidden.slice(0, MAX_GLYPHS).map((tab) => {
+                const icon = tab.root && !tab.view
+                  ? paneGlyphs(tab.root, agentOf)[0]
+                  : tabIcon(tab, byId, hostColors, agentOf);
                 return icon ? (
-                  <span
-                    key={tab.id}
-                    className="grid size-[18px] place-items-center rounded-full bg-[var(--tyba-paper-solid)] text-tyba-text-faint [box-shadow:0_0_0_1.5px_var(--tyba-paper-solid)]"
-                  >
+                  <span key={tab.id} className="flex">
                     {icon}
                   </span>
                 ) : null;
@@ -458,7 +489,7 @@ export function TabBar({
                   className="gap-2.5 text-[13px]"
                 >
                   {icon ? (
-                    <span aria-hidden className="relative shrink-0 text-tyba-text-faint">
+                    <span aria-hidden className="relative flex shrink-0 text-tyba-text-muted">
                       {icon}
                       {attention && (
                         <span

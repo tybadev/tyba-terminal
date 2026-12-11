@@ -30,7 +30,7 @@ const tab = (n: number): Tab => ({
 });
 
 const sessions = new Map([["s1", session("s1")]]);
-const html = (t: Tab, agentOf?: (t: Tab) => string | null) =>
+const html = (t: Tab, agentOf?: (session: string) => string | null) =>
   renderToStaticMarkup(<>{tabIcon(t, sessions, {}, agentOf)}</>);
 
 // O círculo do `ShellGlyph` e a cor do glifo do Claude.
@@ -46,6 +46,23 @@ describe("ícone nas abas de terminal", () => {
     const h = html(tab(1), () => "claude");
     expect(isClaude(h)).toBe(true);
     expect(isShell(h)).toBe(false);
+  });
+
+  test("aba dividida mostra um glifo por pane, cada um com o seu", () => {
+    const split: Tab = {
+      ...tab(1),
+      root: {
+        type: "split",
+        id: "p0",
+        split: "v",
+        ratio: 0.5,
+        first: { type: "leaf", id: "p1", session_id: "s1" },
+        second: { type: "leaf", id: "p2", session_id: "s2" },
+      },
+    };
+    const h = html(split, (sid) => (sid === "s2" ? "claude" : null));
+    expect(isShell(h)).toBe(true);
+    expect(isClaude(h)).toBe(true);
   });
 
   test("vista sem sessão segue só texto", () => {

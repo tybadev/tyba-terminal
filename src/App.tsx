@@ -8099,22 +8099,19 @@ export default function App() {
                   onNew={() => void newTab()}
                   onRestoreZoom={toggleZoomOf}
                   zoomCombo={formatCombo(bindings.paneZoom)}
-                  agentOf={(tab) => {
+                  agentOf={(sid) => {
                     // A mesma regra do cabeçalho do pane (`paneAgent`).
-                    for (const sid of tab.root ? leafSessions(tab.root) : []) {
-                      const s = sessionById.get(sid);
-                      if (!s) continue;
-                      const detected = detectedBySession.get(sid) ?? null;
-                      const command = sessionCommands[sid]?.running
-                        ? (sessionCommands[sid]?.command ?? null)
-                        : null;
-                      const agent =
-                        runnerLabel(s.kind) ??
-                        (detected ? agentBinaryName(detected.kind) : null) ??
-                        agentFromCommand(command);
-                      if (agent) return agent;
-                    }
-                    return null;
+                    const s = sessionById.get(sid);
+                    if (!s) return null;
+                    const detected = detectedBySession.get(sid) ?? null;
+                    const command = sessionCommands[sid]?.running
+                      ? (sessionCommands[sid]?.command ?? null)
+                      : null;
+                    return (
+                      runnerLabel(s.kind) ??
+                      (detected ? agentBinaryName(detected.kind) : null) ??
+                      agentFromCommand(command)
+                    );
                   }}
                 />
               </>
