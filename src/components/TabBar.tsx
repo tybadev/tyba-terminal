@@ -27,6 +27,7 @@ import i18n from "../i18n";
 import { formatCombo, tabDigitCombo } from "@/lib/keys";
 import {
   leafSessions,
+  paneSession,
   type Session,
   type SessionCwd,
   type SessionId,
@@ -141,12 +142,25 @@ export function tabIcon(
     return <GitPullRequest size={12} className="text-tyba-blue" />;
   }
   // Aba de terminal (dono, 2026-12-11): um glifo por pane, o da barra
-  // lateral — o do agente que roda nele ou o de shell —, agrupados quando a
-  // aba está dividida. O ponto de atenção pousa no canto do grupo.
+  // lateral — o do agente que roda nele ou o de shell. Aba dividida empilha
+  // os glifos um à frente do outro, o do pane em foco na frente; trocar o
+  // foco reordena. O ponto de atenção pousa no canto do grupo.
   if (tab.root && !tab.view) {
-    const glyphs = paneGlyphs(tab.root, agentOf);
+    const glyphs = paneGlyphs(tab.root, agentOf, tab.active_pane);
     if (glyphs.length === 1) return glyphs[0];
-    return <span className="flex items-center">{glyphs}</span>;
+    return (
+      <span className="flex items-center -space-x-1.5">
+        {glyphs.map((glyph, i) => (
+          <span
+            key={i}
+            className="relative grid size-[15px] place-items-center rounded-full bg-[var(--tyba-paper-solid)]"
+            style={{ zIndex: glyphs.length - i }}
+          >
+            {glyph}
+          </span>
+        ))}
+      </span>
+    );
   }
   return null;
 }
@@ -154,11 +168,16 @@ export function tabIcon(
 /** Até três panes: dividir mais que isso não cabe numa aba de 160px. */
 const MAX_GLYPHS = 3;
 
+/** Os glifos dos panes, o do pane em foco primeiro. */
 function paneGlyphs(
   root: NonNullable<Tab["root"]>,
   agentOf?: (session: SessionId) => string | null,
+  activePane?: Tab["active_pane"],
 ): React.ReactNode[] {
-  return leafSessions(root)
+  const sessions = leafSessions(root);
+  const focused = activePane ? paneSession(root, activePane) : null;
+  const ordered = focused ? [focused, ...sessions.filter((sid) => sid !== focused)] : sessions;
+  return ordered
     .slice(0, MAX_GLYPHS)
     .map((sid) => {
       const agent = agentOf?.(sid) ?? null;
@@ -253,9 +272,24 @@ export function TabBar({
   const medir = useCallback(() => {
     const el = faixaRef.current;
     if (!el) return;
-    setBorda({ antes: temAntes(el), depois: temDepois(el) });
-    setMarca(filete(el));
+    // A largura do conteúdo vem da última aba, não do `scrollWidth`: o knob
+    // é absoluto e a mola dele passa da borda na animação — o navegador conta
+    // isso como transbordo, e o fade da direita acendia com tudo cabendo.
+    const ultima = el.lastElementChild as HTMLElement | null;
+    const fim = ultima ? ultima.offsetLeft + ultima.offsetWidth + 3 : el.clientWidth;
+    const faixa = { scrollLeft: el.scrollLeft, clientWidth: el.clientWidth, scrollWidth: fim };
+    const antes = temAntes(faixa);
+    const depois = temDepois(faixa);
+    setBorda((prev) => (prev.antes === antes && prev.depois === depois ? prev : { antes, depois }));
+    const next = filete(faixa);
+    setMarca((prev) =>
+      prev.esquerda === next.esquerda && prev.largura === next.largura ? prev : next,
+    );
   }, []);
+  // O conteúdo muda sem a faixa mudar de tamanho nem rolar — o rótulo chega
+  // depois, um pane fecha e a aba perde um glifo. Medir a cada render é barato
+  // (três leituras de layout) e o estado só muda quando a borda muda.
+  useLayoutEffect(medir);
 
   // O filete acende ao rolar e apaga sozinho. O mesmo filamento significa
   // "vivo" no topo da aba; deixá-lo aceso embaixo o tempo todo daria duas
@@ -462,7 +496,7 @@ export function TabBar({
             <span aria-hidden className="flex items-center text-tyba-text-muted">
               {hidden.slice(0, MAX_GLYPHS).map((tab) => {
                 const icon = tab.root && !tab.view
-                  ? paneGlyphs(tab.root, agentOf)[0]
+                  ? paneGlyphs(tab.root, agentOf, tab.active_pane)[0]
                   : tabIcon(tab, byId, hostColors, agentOf);
                 return icon ? (
                   <span key={tab.id} className="flex">
