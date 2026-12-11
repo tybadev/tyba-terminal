@@ -79,7 +79,7 @@ No es una inconsistencia: el peligro que el broadcast trata es el **fan-out** �
 
 La línea que el core clasifica se **reconstruye a partir de lo que escribiste** en esa ráfaga. Las flechas, `Tab`, el historial del shell — no pasan por ahí.
 
-En la práctica: un comando traído del historial con `↑` no es lo que la verificación ve. Lo que ejecuta sigue siendo lo que está en el prompt.
+Por eso, si en la ráfaga entró alguna tecla que la reconstrucción no sigue — flechas, `Tab`, `Ctrl-R` —, la línea cuenta como **desconocida** y se trata como roja: el Enter pide confirmación y manda revisar en el terminal lo que va a correr. Un comando traído del historial con `↑` nunca sale sin que lo confirmes.
 
 ## Cuando algo falla
 

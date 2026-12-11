@@ -6294,8 +6294,9 @@ fn broadcast_submit(
     ids: Vec<SessionId>,
     command: String,
     confirmed: bool,
+    line_known: bool,
 ) -> Result<ssh::broadcast::BroadcastVerdict, String> {
-    let verdict = ssh::broadcast::decide(&command, ids.len(), confirmed);
+    let verdict = ssh::broadcast::decide(&command, ids.len(), confirmed, line_known);
     if let ssh::broadcast::BroadcastVerdict::Sent { .. } = verdict {
         for id in ids {
             let _ = state.pty_pool.write(id, b"\r");

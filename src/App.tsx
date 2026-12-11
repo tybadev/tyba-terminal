@@ -3735,6 +3735,9 @@ export default function App() {
   // seta/tab/histórico não passam por aqui, então serve ao gate, não à verdade
   // do terminal — o que executa continua sendo o que está no prompt.
   const broadcastLine = useRef("");
+  // Tecla que a reconstrução não acompanha (`↑`, Tab, Ctrl-R…) deixa a linha
+  // desconhecida: o core trata como vermelha e pede confirmação.
+  const broadcastLineKnown = useRef(true);
 
   // Só os panes do workspace ativo: rajada em sessão que você não está vendo é
   // comando disparado no escuro — metade do valor do broadcast é conferir as
@@ -3770,15 +3773,23 @@ export default function App() {
   const submitBroadcast = useCallback(
     async (confirmed: boolean) => {
       const line = broadcastLine.current;
-      const verdict = await broadcastSubmit(broadcastSet, line, confirmed);
+      const verdict = await broadcastSubmit(
+        broadcastSet,
+        line,
+        confirmed,
+        broadcastLineKnown.current,
+      );
       if (verdict.outcome === "needs_confirmation") {
-        setBroadcastAsk(verdict.command);
+        setBroadcastAsk(
+          verdict.line_known ? verdict.command : t("broadcastLineUnknown"),
+        );
         return;
       }
       broadcastLine.current = "";
+      broadcastLineKnown.current = true;
       setBroadcastAsk(null);
     },
-    [broadcastSet],
+    [broadcastSet, t],
   );
 
   const handleBroadcastInput = useCallback(
@@ -3792,7 +3803,10 @@ export default function App() {
         broadcastLine.current = broadcastLine.current.slice(0, -1);
       } else if (data === "") {
         broadcastLine.current = "";
-      } else if (!data.startsWith("")) {
+        broadcastLineKnown.current = true;
+      } else if (/[\x00-\x1f]/.test(data)) {
+        broadcastLineKnown.current = false;
+      } else {
         broadcastLine.current += data;
       }
       void broadcastWrite(broadcastSet, data).catch((e) => {

@@ -1781,6 +1781,7 @@ export type BroadcastVerdict =
       risk: "green" | "yellow" | "red";
       command: string;
       targets: number;
+      line_known: boolean;
     };
 
 /** Tecla crua espelhada: nada executa sem Enter. */
@@ -1793,7 +1794,14 @@ export const broadcastSubmit = (
   ids: SessionId[],
   command: string,
   confirmed: boolean,
-) => invoke<BroadcastVerdict>("broadcast_submit", { ids, command, confirmed });
+  lineKnown: boolean,
+) =>
+  invoke<BroadcastVerdict>("broadcast_submit", {
+    ids,
+    command,
+    confirmed,
+    lineKnown,
+  });
 
 /** Abre o grupo inteiro como panes de um workspace só — é o que dá sentido
  * visual ao broadcast (digitar uma vez, conferir as N saídas lado a lado). */

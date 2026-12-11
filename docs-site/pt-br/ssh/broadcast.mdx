@@ -79,7 +79,7 @@ Não é inconsistência: o perigo que o broadcast trata é o **fan-out** — o m
 
 A linha que o core classifica é **reconstruída pelo que você digitou** naquela rajada. Seta, `Tab`, histórico do shell — não passam por ali.
 
-Na prática: comando trazido do histórico com `↑` não é o que a checagem vê. O que executa continua sendo o que está no prompt.
+Por isso, se na rajada entrou alguma tecla que a reconstrução não acompanha — seta, `Tab`, `Ctrl-R` —, a linha conta como **desconhecida** e é tratada como vermelha: o Enter pede confirmação e manda conferir no terminal o que vai rodar. Comando trazido do histórico com `↑` nunca sai sem você confirmar.
 
 ## Quando algo falha
 

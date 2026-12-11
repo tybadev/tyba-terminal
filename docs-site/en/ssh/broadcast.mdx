@@ -79,7 +79,7 @@ That is not an inconsistency: the danger broadcast addresses is the **fan-out** 
 
 The line the core classifies is **reconstructed from what you typed** in that burst. Arrow keys, `Tab`, shell history — those don't pass through it.
 
-In practice: a command pulled from history with `↑` is not what the check sees. What executes is still what's at the prompt.
+So if the burst included any key the reconstruction can't follow — arrows, `Tab`, `Ctrl-R` — the line counts as **unknown** and is treated as red: Enter asks for confirmation and tells you to check in the terminal what will run. A command pulled from history with `↑` never goes out without your confirmation.
 
 ## When something fails
 

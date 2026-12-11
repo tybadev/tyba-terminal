@@ -3104,6 +3104,8 @@ const resources = {
       broadcastConfirmCount_one: "{{count}} host",
       broadcastConfirmCount_other: "{{count}} hosts",
       broadcastConfirmAction: "Rodar em todos",
+      broadcastLineUnknown:
+        "Linha mexida por tecla que o TYBA não lê (↑ do histórico, Tab, Ctrl-R…): confira no terminal o que vai rodar.",
       commandLineBroadcasting: "Broadcast: digite no terminal — vai para todos os hosts",
       agentOpenUrlKnownLoginTitle: "Concluir o login do Claude — {{host}}",
       agentOpenUrlUnknownTitle: "O agente pediu para abrir {{host}}",
@@ -6507,6 +6509,8 @@ const resources = {
       broadcastConfirmCount_one: "{{count}} host",
       broadcastConfirmCount_other: "{{count}} hosts",
       broadcastConfirmAction: "Run on all",
+      broadcastLineUnknown:
+        "Line changed by a key TYBA can't read (↑ from history, Tab, Ctrl-R…): check in the terminal what will run.",
       commandLineBroadcasting: "Broadcast: type in the terminal — it goes to every host",
       agentOpenUrlKnownLoginTitle: "Finish signing in to Claude — {{host}}",
       agentOpenUrlUnknownTitle: "The agent asked to open {{host}}",
