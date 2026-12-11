@@ -272,9 +272,24 @@ export function TabBar({
   const medir = useCallback(() => {
     const el = faixaRef.current;
     if (!el) return;
-    setBorda({ antes: temAntes(el), depois: temDepois(el) });
-    setMarca(filete(el));
+    // A largura do conteúdo vem da última aba, não do `scrollWidth`: o knob
+    // é absoluto e a mola dele passa da borda na animação — o navegador conta
+    // isso como transbordo, e o fade da direita acendia com tudo cabendo.
+    const ultima = el.lastElementChild as HTMLElement | null;
+    const fim = ultima ? ultima.offsetLeft + ultima.offsetWidth + 3 : el.clientWidth;
+    const faixa = { scrollLeft: el.scrollLeft, clientWidth: el.clientWidth, scrollWidth: fim };
+    const antes = temAntes(faixa);
+    const depois = temDepois(faixa);
+    setBorda((prev) => (prev.antes === antes && prev.depois === depois ? prev : { antes, depois }));
+    const next = filete(faixa);
+    setMarca((prev) =>
+      prev.esquerda === next.esquerda && prev.largura === next.largura ? prev : next,
+    );
   }, []);
+  // O conteúdo muda sem a faixa mudar de tamanho nem rolar — o rótulo chega
+  // depois, um pane fecha e a aba perde um glifo. Medir a cada render é barato
+  // (três leituras de layout) e o estado só muda quando a borda muda.
+  useLayoutEffect(medir);
 
   // O filete acende ao rolar e apaga sozinho. O mesmo filamento significa
   // "vivo" no topo da aba; deixá-lo aceso embaixo o tempo todo daria duas
