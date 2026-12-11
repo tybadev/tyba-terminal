@@ -39,21 +39,25 @@ O guia [Dois agentes conversando pelo Orbit](/pt-br/guias/agentes-conversando-no
 
 ## Resumo do turno e passar para outro agente
 
-Quando um turno do agente acaba, a pílula **Turno** na barra de status diz quanto mudou. Ela abre a gaveta **Fila e turno**: o pedido, quantos arquivos mudaram neste turno (com `+`/`−`), os commits e **Ver diff do turno**, que compara com o `HEAD` do começo do turno, não com a `main`. Na mesma gaveta, **Passar para…** abre outro agente na mesma pasta com o último turno como primeiro prompt (redigido) e uma nota sua. A **Fila** guarda prompts que vão para o agente quando o turno terminar.
+Quando um turno do agente acaba, a pílula da gaveta no rodapé diz quanto mudou. Ela abre a gaveta **Fila e turno**: o pedido, quantos arquivos mudaram neste turno (com `+`/`−`), os commits e **Ver diff do turno**, que compara com a pasta como estava na hora do prompt, não com a `main`. Na mesma gaveta, **Passar para…** abre outro agente na mesma pasta com o último turno como primeiro prompt (redigido) e uma nota sua. A **Fila** guarda prompts que vão para o agente quando o turno terminar. Ver [Turno, fila e Passar para…](/pt-br/agente/turno-fila-e-handoff).
 
 {/* PRINT: novidades-resumo-do-turno — gaveta "Fila e turno" aberta na aba Turno: "3 arquivos mudaram neste turno", lista com src/carrinho.ts +24 −3 etc., botões "Ver diff do turno" e "Passar para…". Sessão de claude em ~/projetos/loja.
 <Frame>![A gaveta Fila e turno com o resumo do turno](/images/v2/novidades-resumo-do-turno.png)</Frame> */}
 
 ## Git completo numa tela
 
-O ícone **Git** no cabeçalho abre uma tela inteira de Git, com **Fetch**, **Pull** e **Push** no topo e as seções **Alterações**, **Revisar**, **Histórico**, **Pull requests**, **CI** e **Turno**. O **Histórico** mostra o grafo de commits com filtro por autor e branch; **Pull requests** e **CI** trazem a lista, o detalhe e o log do job sem sair do app. O diff da sessão continua contra a base fixa do worktree. Ver [Ler o diff](/pt-br/review/ler-o-diff), [Pull requests](/pt-br/review/pull-requests) e [Commit e push](/pt-br/review/commit-e-push).
+O ícone **Git** no cabeçalho abre uma tela inteira de Git, com **Fetch**, **Pull** e **Push** no topo e as seções **Alterações**, **Revisar**, **Histórico**, **Pull requests**, **CI** e **Turno**. O **Histórico** mostra o grafo de commits com filtro por autor e branch; **Pull requests** e **CI** trazem a lista, o detalhe e o log do job sem sair do app. O diff da sessão continua contra a base fixa do worktree. Ver [A tela de Git](/pt-br/git/tela-de-git).
 
 {/* PRINT: novidades-git-historico — tela de Git na seção Histórico: coluna "Grafo" com duas branches (main e tyba/carrinho-a3f19c02), colunas Descrição, Commit, Autor e Data, autores fictícios.
 <Frame>![A tela de Git no Histórico, com o grafo de commits](/images/v2/novidades-git-historico.png)</Frame> */}
 
 ## Uso, contexto e o limite chegando
 
-Nas sessões de Claude que o TYBA abre, ele lê o uso pela statusline do Claude, sem apagar a statusline que você já tinha: ela continua aparecendo, e o TYBA só lê os números. A linha de uso do agente, na gaveta de Agentes, mostra **contexto N%** e os tokens; em 85% da janela de 5 horas sai o aviso **O limite de uso está perto**, e quando o agente para por erro da API o aviso diz **O agente parou:** e o motivo. Ver [Notificações](/pt-br/agente/notificacoes).
+Nas sessões de Claude que o TYBA abre, ele lê o uso pela statusline do Claude, sem apagar a statusline que você já tinha: ela continua aparecendo, e o TYBA só lê os números. A linha de uso do agente, na gaveta de Agentes, mostra **contexto N%** e os tokens; em 85% da janela de 5 horas sai o aviso **Limite de 5h em 85%**, com a hora em que reseta, e quando o agente para por erro da API o aviso diz **O agente parou:** e o motivo. Ver [Uso e contexto](/pt-br/agente/uso-e-contexto).
+
+## Launch config em tela cheia
+
+A launch config virou uma tela inteira: você desenha as abas e os panes e escolhe, em cada um, o que roda (shell com comando, Claude com modelo, Codex ou SSH), a pasta, o prompt inicial e se o pane fica num worktree próprio. **Salvar workspace como launch config** transforma o arranjo aberto numa config. Ver [Launch config](/pt-br/agente/launch-config).
 
 ## A CLI `tyba`
 

@@ -84,12 +84,15 @@
             "group": "Sessões de agente",
             "pages": [
               "pt-br/agente/claude-code-e-codex",
+              "pt-br/agente/launch-config",
               "pt-br/agente/composer",
+              "pt-br/agente/turno-fila-e-handoff",
               "pt-br/agente/subagentes",
               "pt-br/agente/agente-no-shell",
               "pt-br/agente/cli",
               "pt-br/agente/hooks",
               "pt-br/agente/notificacoes",
+              "pt-br/agente/uso-e-contexto",
               "pt-br/agente/quadro-de-agentes",
               "pt-br/agente/estatisticas"
             ]
@@ -113,7 +116,8 @@
               "pt-br/git/worktrees",
               "pt-br/git/setup-script",
               "pt-br/git/branches",
-              "pt-br/git/conflitos"
+              "pt-br/git/conflitos",
+              "pt-br/git/tela-de-git"
             ]
           },
           {
@@ -241,12 +245,15 @@
             "group": "Agent sessions",
             "pages": [
               "en/agent/claude-code-and-codex",
+              "en/agent/launch-config",
               "en/agent/composer",
+              "en/agent/turn-queue-and-handoff",
               "en/agent/subagents",
               "en/agent/agent-in-a-shell",
               "en/agent/cli",
               "en/agent/hooks",
               "en/agent/notifications",
+              "en/agent/usage-and-context",
               "en/agent/agents-board",
               "en/agent/statistics"
             ]
@@ -270,7 +277,8 @@
               "en/git/worktrees",
               "en/git/setup-script",
               "en/git/branches",
-              "en/git/conflicts"
+              "en/git/conflicts",
+              "en/git/git-screen"
             ]
           },
           {
@@ -398,12 +406,15 @@
             "group": "Sesiones de agente",
             "pages": [
               "es/agente/claude-code-y-codex",
+              "es/agente/launch-config",
               "es/agente/composer",
+              "es/agente/turno-cola-y-handoff",
               "es/agente/subagentes",
               "es/agente/agente-en-el-shell",
               "es/agente/cli",
               "es/agente/hooks",
               "es/agente/notificaciones",
+              "es/agente/uso-y-contexto",
               "es/agente/tablero-de-agentes",
               "es/agente/estadisticas"
             ]
@@ -427,7 +438,8 @@
               "es/git/worktrees",
               "es/git/setup-script",
               "es/git/branches",
-              "es/git/conflictos"
+              "es/git/conflictos",
+              "es/git/pantalla-de-git"
             ]
           },
           {
