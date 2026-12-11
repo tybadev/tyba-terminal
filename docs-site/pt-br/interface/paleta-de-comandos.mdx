@@ -136,7 +136,9 @@ O diálogo sugere um **alias** a partir do caminho (`/pedidos/4821` → `pedido`
 
 ### Snippet com segredo
 
-Digite o alias na linha com os campos comuns na ordem — `pedido 4821` preenche o `{{id}}`. O segredo **nunca** vem pela posição: o TYBA abre um diálogo com o campo mascarado e, ao **Rodar**, executa o comando direto, sem devolvê-lo para a linha com o token à vista. O bloco e o histórico gravam o token redigido. Escolher o snippet pela paleta segue o mesmo caminho.
+Digite o alias na linha com os campos comuns na ordem — `pedido 4821` preenche o `{{id}}`. O segredo **nunca** vem pela posição: o TYBA abre um diálogo com o campo mascarado e, ao **Rodar**, executa o comando direto, sem devolvê-lo para a linha com o token à vista. O bloco e o histórico gravam o token redigido — também quando o app fecha com o comando ainda rodando: no disco fica só uma impressão do valor (HMAC com uma chave da instalação), nunca o valor. Escolher o snippet pela paleta segue o mesmo caminho.
+
+O valor precisa ter pelo menos 12 caracteres, só letras, dígitos e `. _ ~ + / = : @ % -`, e não pode começar por `-`, `@`, `:`, `~` ou `=`. Fora disso, salve o snippet com a variável de ambiente. Snippet que veio do `.tyba/config.toml` de um repositório mostra de qual repositório é antes de pedir o segredo.
 
 <Note>
 O que o shell guarda no próprio arquivo de histórico (`~/.zsh_history`, `~/.bash_history`) é com ele. Para o token não passar nem por ali, salve o snippet com a variável de ambiente.

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { BookmarkSimple, Eye, EyeSlash, Lock, X } from "@phosphor-icons/react";
+import { BookmarkSimple, Eye, EyeSlash, Lock, Warning, X } from "@phosphor-icons/react";
 
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Kbd } from "@/components/ui/kbd";
@@ -105,6 +105,14 @@ export function SnippetSecretDialog({
             run();
           }}
         >
+          {ask.source === "repo" && (
+            <p className="flex items-start gap-2 text-[11.5px] leading-4 text-tyba-amber">
+              <Warning size={13} className="mt-px shrink-0" />
+              {ask.repo
+                ? t("snippetAskFromRepo", { repo: ask.repo })
+                : t("snippetAskFromRepoUnnamed")}
+            </p>
+          )}
           {ask.fields.map((field) => (
             <label key={field.name} className="flex flex-col gap-[5px]">
               <span className="flex items-baseline gap-2 text-[11.5px] text-tyba-text-muted">

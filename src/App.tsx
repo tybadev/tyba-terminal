@@ -6064,6 +6064,7 @@ export default function App() {
     if (activeId) injectInto(activeId, text);
   });
 
+  const activeRepoRoot = activeSession?.repo_root ?? null;
   const pickSnippet = useCallback(
     (snippet: Snippet) => {
       // O alvo é o painel ativo NA ESCOLHA. Os placeholders e o render são
@@ -6081,6 +6082,12 @@ export default function App() {
                 name: snippet.name,
                 description: snippet.description,
                 command: snippet.command,
+                source: snippet.source,
+                repo:
+                  snippet.source === "repo"
+                    ? (activeRepoRoot?.split(/[\\/]/).filter(Boolean).pop() ??
+                      null)
+                    : null,
                 fields: found.map((p) => ({
                   name: p.name,
                   secret: p.secret,
@@ -6101,7 +6108,7 @@ export default function App() {
         })
         .catch((error) => toastError(t("snippetsError"), error));
     },
-    [activeId, injectInto, t],
+    [activeId, activeRepoRoot, injectInto, t],
   );
 
   // Estáveis: entram em `SessionBlocks` e `CommandLine`, que são `memo`.

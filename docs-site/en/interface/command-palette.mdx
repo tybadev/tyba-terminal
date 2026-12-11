@@ -136,7 +136,9 @@ The dialog suggests an **alias** from the path (`/orders/4821` → `order`), war
 
 ### Snippet with a secret
 
-Type the alias on the line with the regular fields in order — `order 4821` fills `{{id}}`. The secret **never** comes by position: TYBA opens a dialog with the field masked and, on **Run**, executes the command right away, without handing it back to the line with the token in sight. The block and the history record the token redacted. Picking the snippet from the palette takes the same path.
+Type the alias on the line with the regular fields in order — `order 4821` fills `{{id}}`. The secret **never** comes by position: TYBA opens a dialog with the field masked and, on **Run**, executes the command right away, without handing it back to the line with the token in sight. The block and the history record the token redacted — also when the app closes with the command still running: only a fingerprint of the value (an HMAC with a per-install key) stays on disk, never the value. Picking the snippet from the palette takes the same path.
+
+The value needs at least 12 characters, only letters, digits and `. _ ~ + / = : @ % -`, and cannot start with `-`, `@`, `:`, `~` or `=`. Otherwise, save the snippet with the environment variable. A snippet that came from a repository's `.tyba/config.toml` shows which repository it is from before asking for the secret.
 
 <Note>
 What the shell keeps in its own history file (`~/.zsh_history`, `~/.bash_history`) is up to the shell. To keep the token out of there too, save the snippet with the environment variable.

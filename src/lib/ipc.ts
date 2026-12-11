@@ -3002,6 +3002,10 @@ export interface SnippetAsk {
   description: string | null;
   command: string;
   fields: SnippetAskField[];
+  /** De repositório: escrito por outra pessoa, e o diálogo avisa. */
+  source: SnippetSource;
+  /** A pasta do repositório, quando veio de lá. */
+  repo: string | null;
 }
 
 /** Roda o snippet com os valores do diálogo. Quem escreve no PTY é o core. */

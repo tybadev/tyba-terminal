@@ -201,7 +201,10 @@ const resources = {
       snippetSaveSubmit: "Salvar snippet",
       snippetSaveFailed: "Não deu para salvar o snippet",
       snippetSecretTag: "segredo",
-      snippetSecretOnlyNow: "Só para esta execução: não fica no snippet, no histórico nem no bloco.",
+      snippetSecretOnlyNow:
+        "O TYBA grava este valor redigido no bloco e no histórico dele, mas o shell pode guardar a linha no histórico próprio. Para não deixar rastro, prefira $VARIAVEL no snippet.",
+      snippetAskFromRepo: "Snippet do repositório {{repo}}: confira o comando antes de colar o segredo.",
+      snippetAskFromRepoUnnamed: "Snippet de repositório: confira o comando antes de colar o segredo.",
       snippetFromLine: "Veio da linha:",
       snippetWillRun: "Vai rodar",
       snippetBlockMasked: "O bloco mostra o token mascarado.",
@@ -3608,7 +3611,10 @@ const resources = {
       snippetSaveSubmit: "Save snippet",
       snippetSaveFailed: "Could not save the snippet",
       snippetSecretTag: "secret",
-      snippetSecretOnlyNow: "Only for this run: it stays out of the snippet, the history and the block.",
+      snippetSecretOnlyNow:
+        "TYBA stores this value redacted in its block and history, but the shell may keep the line in its own history. To leave no trace, prefer a $VARIABLE in the snippet.",
+      snippetAskFromRepo: "Snippet from the {{repo}} repository: check the command before pasting the secret.",
+      snippetAskFromRepoUnnamed: "Snippet from a repository: check the command before pasting the secret.",
       snippetFromLine: "From the line:",
       snippetWillRun: "Will run",
       snippetBlockMasked: "The block shows the token masked.",
