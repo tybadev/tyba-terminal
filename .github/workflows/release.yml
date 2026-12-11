@@ -174,7 +174,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: src-tauri
           key: ${{ matrix.target }}
@@ -254,7 +254,7 @@ jobs:
       # Sem `cache-workspace-crates` (padrão false): o cache guarda só as
       # dependências, e o crate do app compila do zero a cada run — então ele
       # nunca sai de cache com hash do daemon velho ou ausente (TYBA_PTYD_SHA256_*).
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: src-tauri
           key: ${{ matrix.target }}
