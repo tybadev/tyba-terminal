@@ -1,5 +1,6 @@
 pub mod cano;
 pub mod cwd;
+pub mod prints;
 pub mod redact;
 pub mod store;
 

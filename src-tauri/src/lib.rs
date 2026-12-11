@@ -10250,6 +10250,17 @@ struct SnippetAsk {
     description: Option<String>,
     command: String,
     fields: Vec<snippet::AskField>,
+    /// De onde o snippet veio: o de repositório foi escrito por outra pessoa,
+    /// e o diálogo diz isso antes de o segredo ser colado.
+    source: snippet::Source,
+    /// A pasta do repositório, quando o snippet veio de lá.
+    repo: Option<String>,
+}
+
+/// O nome da pasta do repositório de `cwd` (`.tyba/config.toml` mora nela).
+fn repo_name_of(cwd: Option<&std::path::Path>) -> Option<String> {
+    let top = repo::toplevel(&repo::canonicalize_or(cwd?))?;
+    Some(top.file_name()?.to_string_lossy().into_owned())
 }
 
 /// A linha, se ela chama um snippet pelo nome, já trocada pelo comando dele.
@@ -10285,6 +10296,10 @@ fn expand_snippet_alias(
                 description: hit.description.clone(),
                 command: hit.command.clone(),
                 fields,
+                source: hit.source,
+                repo: (hit.source == snippet::Source::Repo)
+                    .then(|| repo_name_of(cwd.as_deref()))
+                    .flatten(),
             })))
         }
         Ok(None) => Ok(None),
@@ -10305,25 +10320,15 @@ enum ShellSubmit {
     Ask(SnippetAsk),
 }
 
-/// Chave do literal de redação de um segredo de snippet. Pelo hash, não pelo
-/// nome do campo: o mesmo `{{token}}` com valor novo não pode deixar de
-/// redigir o valor antigo, que ainda pode estar num bloco por gravar.
-fn snippet_secret_key(value: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    value.hash(&mut h);
-    format!("snippet-secret:{:x}", h.finish())
-}
-
 /// Roda um snippet com segredo (quadro D2) pela MESMA escrita do Enter da
 /// linha: portão do editor de linha, `shell_line_bytes` e o lock de
 /// submissão. A quebra que executa é montada aqui, no core, depois das
 /// checagens — o webview só manda o id do snippet e os valores.
 ///
-/// O segredo vira literal de redação ANTES de chegar ao PTY: bloco,
-/// checkpoint, histórico e o header do comando em execução só o veem
-/// redigido. O literal fica em memória enquanto o app estiver aberto, nunca no
-/// disco.
+/// O segredo entra na redação ANTES de chegar ao PTY: bloco, checkpoint,
+/// histórico e o header do comando em execução só o veem redigido — também
+/// depois de reiniciar, pelo replay do daemon. No disco fica só a impressão
+/// ([`session::prints`]), nunca o valor.
 #[tauri::command]
 async fn run_snippet(
     state: State<'_, AppState>,
@@ -10355,6 +10360,11 @@ async fn run_snippet(
     if command.contains('\n') {
         return Err(snippet::AliasError::Multiline(found.name).to_string());
     }
+    // O Enter da linha seguraria isto como continuação; aqui não há caixa
+    // para quebrar a linha, então a aspa aberta é recusada.
+    if rich_input::is_incomplete(&command) {
+        return Err("o comando do snippet ficou com aspas ou barra abertas".into());
+    }
     let gate = state
         .pty_pool
         .line_editor_gate(id)
@@ -10369,7 +10379,7 @@ async fn run_snippet(
         .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
     let bytes = shell_line_bytes(&command, bracketed)?;
     for value in &secrets {
-        session::redact::set_literal(&snippet_secret_key(value), value);
+        session::prints::remember(value);
     }
     let _submitting = state.rich_input_submit.lock();
     state
@@ -13729,6 +13739,9 @@ fn open_store(app: &AppHandle) -> (session::store::Store, Option<String>) {
         .or_else(|| app.path().app_data_dir().ok())
         .map(|dir| {
             let _ = std::fs::create_dir_all(&dir);
+            // Antes de qualquer replay gravar: o segredo de snippet de um
+            // comando que acabou com o app fechado sai redigido.
+            session::prints::load(&dir);
             dir.join("tyba.db")
         });
 
@@ -16514,16 +16527,17 @@ mod tests {
         }
     }
 
-    /// O segredo de um snippet vira literal de redação antes do PTY: o que o
-    /// bloco e o histórico gravam (ambos passam pelo `redact`) sai sem ele,
-    /// mesmo sendo um token que nenhum padrão reconhece. Duas execuções com
-    /// valores diferentes redigem os dois.
+    /// O segredo de um snippet entra na redação antes do PTY: o que o bloco
+    /// e o histórico gravam (ambos passam pelo `redact`) sai sem ele, mesmo
+    /// sendo um token que nenhum padrão reconhece. Duas execuções com valores
+    /// diferentes redigem os dois.
     #[test]
     fn segredo_do_snippet_sai_redigido_do_bloco_e_do_historico() {
+        let _global = crate::session::prints::TEST_LOCK.lock();
         let first = "tok-falso-snippet-aaaa1111";
         let second = "tok-falso-snippet-bbbb2222";
         for value in [first, second] {
-            crate::session::redact::set_literal(&super::snippet_secret_key(value), value);
+            crate::session::prints::remember(value);
         }
         for value in [first, second] {
             let line =
@@ -16531,13 +16545,6 @@ mod tests {
             let stored = crate::session::redact::redact(&line);
             assert!(!stored.contains(value), "{stored}");
             assert!(stored.contains(crate::session::redact::REDACTION_MARK));
-        }
-        assert_ne!(
-            super::snippet_secret_key(first),
-            super::snippet_secret_key(second)
-        );
-        for value in [first, second] {
-            crate::session::redact::forget_literal(&super::snippet_secret_key(value));
         }
     }
 
@@ -16555,9 +16562,13 @@ mod tests {
                 secret: true,
                 value: String::new(),
             }],
+            source: crate::snippet::Source::Repo,
+            repo: Some("loja".into()),
         });
         let json = serde_json::to_value(&ask).unwrap();
         assert_eq!(json["ask"]["snippetId"], "s");
+        assert_eq!(json["ask"]["source"], "repo");
+        assert_eq!(json["ask"]["repo"], "loja");
         assert_eq!(json["ask"]["fields"][0]["secret"], true);
         assert_eq!(
             serde_json::to_value(super::ShellSubmit::Sent).unwrap(),
