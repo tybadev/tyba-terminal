@@ -130,9 +130,13 @@ fn assignment(word: &Word) -> Option<usize> {
     .then_some(name.len())
 }
 
-/// Onde começa o comando, depois das atribuições de ambiente.
+/// Onde começa o comando, depois das atribuições de ambiente (e do `env` ou
+/// `export` que as carrega: `env API_TOKEN=… curl`, `export API_TOKEN=…`).
 fn command_at(words: &[Word]) -> usize {
-    words.iter().take_while(|w| assignment(w).is_some()).count()
+    words
+        .iter()
+        .take_while(|w| assignment(w).is_some() || matches!(w.value.as_str(), "env" | "export"))
+        .count()
 }
 
 fn is_curl(words: &[Word]) -> bool {
@@ -443,6 +447,32 @@ fn is_opaque(segment: &str) -> bool {
     (lower && upper && digit) || (n >= 32 && letter && digit && !hex)
 }
 
+/// Onde começa o segredo num segmento de caminho: o segmento inteiro quando
+/// ele é opaco, ou depois do `bot` no token de bot do Telegram
+/// (`bot<dígitos>:<token>`, que o `:` tiraria do [`is_opaque`]).
+fn opaque_from(segment: &str) -> Option<usize> {
+    if is_opaque(segment) {
+        return Some(0);
+    }
+    let rest = segment.strip_prefix("bot")?;
+    let (id, token) = rest.split_once(':')?;
+    let telegram = !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_digit())
+        && token.len() >= 20
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    telegram.then_some(3)
+}
+
+/// Clientes do MySQL, onde `-p<senha>` vem colado.
+fn is_mysql(command: &str) -> bool {
+    matches!(
+        command.rsplit('/').next(),
+        Some("mysql" | "mysqldump" | "mysqladmin" | "mariadb" | "mariadb-dump")
+    )
+}
+
 /// "O mesmo curl": método, host e caminho, com os ids do caminho iguais entre
 /// si. `GET api.exemplo.dev/v1/pedidos/:id`. Query, cabeçalhos e corpo ficam
 /// de fora — o segredo mora neles, e o endpoint é o mesmo.
@@ -461,7 +491,7 @@ pub fn signature(command: &str) -> Option<String> {
         path.push('/');
         path.push_str(if is_id(seg) {
             ":id"
-        } else if is_opaque(seg) {
+        } else if opaque_from(seg).is_some() {
             // Token de webhook no caminho: nem o disco da recusa o vê.
             ":secret"
         } else {
@@ -583,7 +613,7 @@ fn secret_name(name: &str) -> bool {
         return true;
     }
     n.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
-        matches!(part, "pass" | "auth" | "sig" | "key")
+        matches!(part, "pass" | "auth" | "sig" | "key" | "pin" | "otp")
             || part.ends_with("key")
             || part.starts_with("authoriz")
             || part.starts_with("authent")
@@ -866,11 +896,35 @@ pub fn suggest(command: &str) -> Result<Suggestion, SuggestError> {
                     path.push(seg.to_string());
                     if is_id(seg) {
                         ids.push((w, at + a, at + b, format!("/{prev}/…")));
-                    } else if is_opaque(seg) {
-                        secrets.push((w, at + a, at + b, format!("/{prev}/…")));
+                    } else if let Some(off) = opaque_from(seg) {
+                        secrets.push((w, at + a + off, at + b, format!("/{prev}/…")));
                     }
                     prev = seg;
                 }
+            }
+        }
+    }
+    // Em qualquer comando: `--password=…` (opção longa com nome de segredo e
+    // valor colado) e o `-p<senha>` dos clientes do MySQL.
+    let start = command_at(&words);
+    let mysql = words.get(start).is_some_and(|w| is_mysql(&w.value));
+    for (w, word) in words.iter().enumerate().skip(start + 1) {
+        let v = word.value.as_str();
+        let found = if let Some((name, value)) =
+            v.strip_prefix("--").and_then(|l| l.split_once('='))
+        {
+            (secret_name(name) && !value.is_empty()).then(|| (name.len() + 3, format!("--{name}=")))
+        } else if mysql && v.len() > 2 && v.starts_with("-p") && !v.starts_with("--") {
+            Some((2, "-p".to_string()))
+        } else {
+            None
+        };
+        if let Some((a, detail)) = found {
+            let overlaps = secrets
+                .iter()
+                .any(|(sw, sa, sb, _)| *sw == w && a < *sb && *sa < v.len());
+            if !overlaps {
+                secrets.push((w, a, v.len(), detail));
             }
         }
     }
@@ -1441,6 +1495,12 @@ mod tests {
             (format!("PGPASSWORD={TOKEN} psql -h db.exemplo.dev"), "PGPASSWORD="),
             (format!("API_TOKEN='{TOKEN}' curl https://api.exemplo.dev/x"), "API_TOKEN="),
             (format!("DEPLOY_KEY={TOKEN} ./deploy.sh"), "DEPLOY_KEY="),
+            (format!("export API_TOKEN={TOKEN}"), "API_TOKEN="),
+            (format!("env API_TOKEN={TOKEN} curl https://api.exemplo.dev/x"), "API_TOKEN="),
+            (format!("mysql -u ana -p{TOKEN} loja"), "-p"),
+            (format!("deploy --password={TOKEN} --env prod"), "--password="),
+            (format!("curl -d 'pin={TOKEN}' https://api.exemplo.dev/x"), "-d pin"),
+            (format!("curl -d otp={TOKEN} https://api.exemplo.dev/x"), "-d otp"),
         ];
         for (cmd, detail) in &cases {
             let found = secrets_of(cmd);
@@ -1536,6 +1596,26 @@ mod tests {
             .iter()
             .any(|f| f.kind == FieldKind::Secret);
         assert!(invite_secret, "o convite diz \"sem o token\"");
+    }
+
+    /// Token de bot do Telegram: `bot<id>:<token>`, sintético por partes.
+    const BOT: &str = concat!("123456", ":", "AAfalso_Telegram", "0000aaaa");
+
+    #[test]
+    fn a_telegram_bot_token_in_the_path_is_a_secret() {
+        let cmd = format!("curl https://api.telegram.exemplo/bot{BOT}/sendMessage");
+        assert_eq!(secrets_of(&cmd), vec![("//…".to_string(), BOT.to_string())]);
+        let sig = signature(&cmd).unwrap();
+        assert_eq!(sig, "GET api.telegram.exemplo/:secret/sendMessage");
+        let s = suggest(&cmd).unwrap();
+        let saved = apply(&cmd, &s, &[Choice::Field, Choice::Fixed]).unwrap();
+        assert_eq!(
+            saved,
+            "curl https://api.telegram.exemplo/bot'{{token}}'/sendMessage"
+        );
+        // `mysql -p` sozinho pede a senha no terminal: nada a salvar.
+        assert_eq!(secrets_of("mysql -u ana -p loja"), vec![]);
+        assert_eq!(secrets_of("grep -p padrao arquivo"), vec![]);
     }
 
     #[test]
