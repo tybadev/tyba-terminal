@@ -303,7 +303,7 @@ mod tests {
     /// Roda o shell com o env do perfil por cima de um env limpo (nada da
     /// máquina: HOME e ZDOTDIR sintéticos) e devolve o que ele imprimiu.
     #[cfg(unix)]
-    fn shell_after_rc(shell: &str) -> Option<String> {
+    fn shell_after_rc(shell: &str, login: bool) -> Option<String> {
         if std::process::Command::new(shell)
             .arg("--version")
             .output()
@@ -318,6 +318,12 @@ mod tests {
         let user_rc = "export GH_TOKEN=fake\nexport CLAUDE_CONFIG_DIR=/errado\n";
         std::fs::write(home.join(".zshrc"), user_rc).unwrap();
         std::fs::write(home.join(".bashrc"), user_rc).unwrap();
+        // O `.zlogin` roda depois do `.zshrc` no shell de login.
+        std::fs::write(
+            home.join(".zlogin"),
+            "export GH_TOKEN=fake-login\nexport CLAUDE_CONFIG_DIR=/errado-login\n",
+        )
+        .unwrap();
 
         let fixture_home = |k: &str| (k == "HOME").then(|| home.to_string_lossy().into_owned());
         let penv = profile_env(&acme(&[]), &fixture_home);
@@ -330,6 +336,9 @@ mod tests {
             let zdot = tmp.path().join("zdot");
             crate::session::create_private_dir(&zdot).unwrap();
             crate::session::write_zsh_integration_in(&zdot).unwrap();
+            if login {
+                cmd.arg("-l");
+            }
             cmd.arg("-i")
                 .env("ZDOTDIR", &zdot)
                 .env("TYBA_USER_ZDOTDIR", &home);
@@ -369,7 +378,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tyba_rc_reapplies_the_profile_after_the_user_rc() {
-        for shell in ["zsh", "bash"] {
+        for (shell, login) in [("zsh", false), ("zsh", true), ("bash", false)] {
             // Shell ausente na máquina pula; presente, a saída tem de vir.
             if std::process::Command::new(shell)
                 .arg("--version")
@@ -378,7 +387,8 @@ mod tests {
             {
                 continue;
             }
-            let line = shell_after_rc(shell).unwrap_or_else(|| panic!("{shell}: sem saída"));
+            let line = shell_after_rc(shell, login)
+                .unwrap_or_else(|| panic!("{shell} (login: {login}): sem saída"));
             assert!(line.contains("GH=[]"), "{shell}: {line}");
             assert!(
                 line.contains("CC=[") && line.contains("/.tyba/profiles/acme/claude]"),

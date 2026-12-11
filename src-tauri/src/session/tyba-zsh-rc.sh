@@ -298,18 +298,47 @@ fi
 # O rc do usuario rodou depois do env do spawn e pode ter reexportado um token
 # (`export GH_TOKEN=...` no .zshrc) ou outra CLAUDE_CONFIG_DIR. O core deixou a
 # lista do perfil e uma copia de cada valor em TYBA_PROFILE__<NOME>, que o rc
-# do usuario nao conhece: aqui o perfil volta a valer, e as copias somem (so
-# TYBA_PROFILE fica).
-if [ -n "${TYBA_PROFILE_SET+x}${TYBA_PROFILE_UNSET+x}" ]; then
+# do usuario nao conhece: aqui o perfil volta a valer.
+#
+# No shell de login o .zlogin do usuario roda DEPOIS deste rc (e direto do
+# ZDOTDIR dele, que o .zshrc do TYBA ja devolveu). Por isso, com hook, a
+# reaplicacao roda de novo no primeiro precmd — depois de todo rc de inicio —
+# e so entao as copias somem (so TYBA_PROFILE fica). Sem hook, limpa aqui.
+__tyba_profile_reapply() {
+  local __tyba_n __tyba_ref
   for __tyba_n in ${=TYBA_PROFILE_SET:-}; do
     case "$__tyba_n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
     __tyba_ref="TYBA_PROFILE__$__tyba_n"
-    export "$__tyba_n=${(P)__tyba_ref}"
-    unset "$__tyba_ref"
+    typeset -gx "$__tyba_n=${(P)__tyba_ref}"
   done
   for __tyba_n in ${=TYBA_PROFILE_UNSET:-}; do
     case "$__tyba_n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
     unset "$__tyba_n"
   done
-  unset TYBA_PROFILE_SET TYBA_PROFILE_UNSET __tyba_n __tyba_ref
+}
+
+__tyba_profile_done() {
+  local __tyba_n
+  __tyba_profile_reapply
+  for __tyba_n in ${=TYBA_PROFILE_SET:-}; do
+    case "$__tyba_n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    unset "TYBA_PROFILE__$__tyba_n"
+  done
+  unset TYBA_PROFILE_SET TYBA_PROFILE_UNSET
+  if (( ${+functions[add-zsh-hook]} )); then
+    add-zsh-hook -d precmd __tyba_profile_done
+  fi
+  unfunction __tyba_profile_reapply __tyba_profile_done 2>/dev/null
+  return 0
+}
+
+if [ -n "${TYBA_PROFILE_SET+x}${TYBA_PROFILE_UNSET+x}" ]; then
+  __tyba_profile_reapply
+  if [[ -o interactive ]] && autoload -Uz add-zsh-hook 2>/dev/null; then
+    add-zsh-hook precmd __tyba_profile_done
+  else
+    __tyba_profile_done
+  fi
+else
+  unfunction __tyba_profile_reapply __tyba_profile_done 2>/dev/null
 fi
