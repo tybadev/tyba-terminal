@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
 import {
+  adoptQueriedCommand,
   enterAplicaSugestao,
   commandPrefix,
   boxAcceptsTyping,
@@ -986,5 +987,42 @@ describe("moveDiscovery", () => {
     expect(moveDiscovery(2, "ArrowDown", 3)).toBe(2);
     expect(moveDiscovery(1, "ArrowUp", 3)).toBe(0);
     expect(moveDiscovery(0, "ArrowUp", 3)).toBe(-1);
+  });
+});
+
+describe("adoptQueriedCommand", () => {
+  const claude = {
+    command: "claude",
+    running: true,
+    agent_match: true,
+    continuation: false,
+    started_at_ms: 1_000,
+  };
+
+  it("o comando religado no boot, sem evento ouvido, entra pela consulta", () => {
+    // O pane do `claude` deixado aberto no ⌘Q: o replay do anel anunciou o
+    // comando antes de o front assinar, e o mapa está vazio.
+    const next = adoptQueriedCommand({}, "s1", claude);
+    expect(next.s1?.running).toBe(true);
+    expect(
+      lineState({
+        promptMode: true,
+        kind: { type: "shell" },
+        altScreen: false,
+        command: next.s1,
+        integrated: true,
+        reported: true,
+      }),
+    ).toBe("running");
+  });
+
+  it("evento que já chegou vence a consulta", () => {
+    const prev = { s1: { ...claude, command: null, running: false, started_at_ms: null } };
+    expect(adoptQueriedCommand(prev, "s1", claude)).toBe(prev);
+  });
+
+  it("sessão que o core não conhece não muda nada", () => {
+    const prev = {};
+    expect(adoptQueriedCommand(prev, "s1", null)).toBe(prev);
   });
 });
