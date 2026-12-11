@@ -68,7 +68,9 @@ export function TerminalFolderPrompt({
           {last && (
             <CommandItem onSelect={() => choose(last)}>
               <ClockCounterClockwise size={15} />
-              <span className="min-w-0 flex-1 truncate">{last}</span>
+              <span className="min-w-0 flex-1 truncate" title={last}>
+                {last.replace(/^\/(Users|home)\/[^/]+/, "~")}
+              </span>
               <span className="ml-auto font-mono text-[10px] text-tyba-text-faint">
                 {t("lastFolder")}
               </span>
