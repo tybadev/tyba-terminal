@@ -3,66 +3,88 @@ title: "Atalhos de teclado"
 description: "A lista completa, o que dá para remapear, e a armadilha do conflito silencioso."
 ---
 
-Todos os atalhos abaixo funcionam com a janela do TYBA em foco. Não há menu nativo do sistema nem atalho global — nada dispara com o app em segundo plano.
+Todos os atalhos abaixo funcionam com a janela do TYBA em foco. Não há atalho global — nada dispara com o app em segundo plano.
 
-Para ver e mudar: **Configurações → Atalhos** (`⌘,` no macOS, `Ctrl+,` no Windows e Linux).
+Para ver e mudar: **Configurações → Atalhos** (`⌘,` no macOS, `Ctrl+,` no Windows e Linux). No macOS, **Tyba → Atalhos** na barra de menu abre a mesma lista numa coluna ao lado do terminal, só para consulta.
+
+{/* PRINT: configuracoes-atalhos — Configurações › Atalhos no tema claro, grupos Geral e Sessões à vista, link "restaurar padrões" no topo, uma linha em "gravando…"
+<Frame>![Configurações › Atalhos](/images/v2/configuracoes-atalhos.png)</Frame> */}
 
 <Note>
-No Windows e no Linux o padrão é `Ctrl+Shift+…`. Isso é deliberado: `Ctrl+C` e `Ctrl+V` **continuam sendo do shell** — interromper um processo é mais importante que copiar.
+No Windows e no Linux o padrão é `Ctrl+Shift+…` ou `Ctrl+Alt+…`. Isso é deliberado: `Ctrl+C` e `Ctrl+V` **continuam sendo do shell** — interromper um processo é mais importante que copiar.
 </Note>
+
+As tabelas seguem os grupos da tela de Atalhos, com o nome de cada ação como aparece lá.
 
 ## Geral
 
 | Ação | macOS | Windows / Linux |
 | --- | --- | --- |
-| Paleta de comandos | `⌘P` | `Ctrl+Shift+P` |
+| Paleta de ações | `⌘P` | `Ctrl+Shift+P` |
 | Paleta de sessões | `⌘⇧P` | `Ctrl+Alt+Shift+P` |
 | Histórico de comandos | `⌘R` | `Ctrl+Shift+R` |
 | Snippets | `⌘⇧R` | `Ctrl+Alt+Shift+R` |
-| Alternar sidebar | `⌘B` | `Ctrl+Shift+B` |
+| Alternar painel (barra lateral) | `⌘B` | `Ctrl+Shift+B` |
+| Arquivos (painel da sessão) | `⌘⇧E` | `Ctrl+Shift+E` |
+| Ir para arquivo | `⌘E` | `Ctrl+Alt+E` |
+| Limpar a tela | `⌘L` | `Ctrl+Alt+L` |
 | Configurações | `⌘,` | `Ctrl+,` |
+| Rich Input | `⌘⇧G` | `Ctrl+Shift+G` |
+| Usar a linha do TYBA | `⌘⇧L` | `Ctrl+Shift+L` |
+| Alternar Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
+
+<Note>
+**Limpar a tela** manda `clear` ao shell, e por isso leva os blocos junto. Com um comando rodando ele não faz nada: o `clear` viraria texto na entrada do programa. **Usar a linha do TYBA** liga e desliga a [linha de comando](/pt-br/terminal/linha-de-comando) na sessão aberta, sem precisar de sessão nova.
+</Note>
 
 ## Sessões
 
 | Ação | macOS | Windows / Linux |
 | --- | --- | --- |
 | Nova sessão | `⌘N` | `Ctrl+Shift+N` |
-| Nova sessão em worktree | `⌘⇧T` | `Ctrl+Alt+Shift+T` |
+| Nova sessão isolada em worktree | `⌘⇧T` | `Ctrl+Alt+Shift+T` |
 | Nova janela | `⌘⇧N` | `Ctrl+Alt+Shift+N` |
 | Abrir pasta do projeto | `⌘O` | `Ctrl+Shift+O` |
 
-## Abas e workspaces
+## Tabs
 
 | Ação | macOS | Windows / Linux |
 | --- | --- | --- |
-| Nova aba | `⌘T` | `Ctrl+Shift+T` |
-| Aba anterior | `⌘⇧←` | `Ctrl+PgUp` |
-| Próxima aba | `⌘⇧→` | `Ctrl+PgDn` |
-| Ir para a aba N | `⌘1`…`⌘9` | `Alt+1`…`Alt+9` |
-| Workspace anterior | `⌘⇧↑` | `Ctrl+Shift+↑` |
-| Próximo workspace | `⌘⇧↓` | `Ctrl+Shift+↓` |
+| Nova tab | `⌘T` | `Ctrl+Shift+T` |
+| Fechar pane | `⌘W` | `Ctrl+Shift+W` |
 
-## Painéis
+## Panes
 
 | Ação | macOS | Windows / Linux |
 | --- | --- | --- |
-| Dividir à direita | `⌘D` | `Ctrl+Shift+E` |
+| Dividir à direita | `⌘D` | `Ctrl+Alt+D` |
 | Dividir abaixo | `⌘⇧D` | `Ctrl+Shift+D` |
-| Fechar painel | `⌘W` | `Ctrl+Shift+W` |
-| Próximo painel | `⌘]` | `Ctrl+Tab` |
-| Painel na direção | `⌘⌥` + setas | `Ctrl+Alt` + setas |
-| Redimensionar | `⌘⌃` + setas | `Ctrl+Alt+Shift` + setas |
-| Maximizar / restaurar painel | `⌘⇧↩` | sem atalho |
-| Trocar com o painel na direção | `⌘⌥⇧` + setas | sem atalho |
-| Voltar ao painel anterior | `⌘⌥[` | sem atalho |
+| Maximizar / restaurar pane | `⌘⇧↩` | sem atalho |
+| Trocar com o pane à esquerda / direita / acima / abaixo | `⌘⌥⇧` + setas | sem atalho |
+| Voltar ao pane anterior | `⌘⌥[` | sem atalho |
 
-## Orbit
+<Note>
+No Windows e no Linux, maximizar, trocar e voltar ao pane anterior **nascem sem atalho**: `Ctrl+Alt+[` é o `AltGr+[` de teclados europeus, `Alt+Shift` + setas é do editor e de muitas TUIs, e `Ctrl+Shift+Enter` é a quebra de linha do agente. Escolha os seus em **Configurações → Atalhos**; até lá, maximizar e trocar estão no menu de contexto do pane.
+</Note>
+
+## Navegação
 
 | Ação | macOS | Windows / Linux |
 | --- | --- | --- |
-| Alternar Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
+| Sessão anterior | `⌘⇧↑` | `Ctrl+Shift+↑` |
+| Próxima sessão | `⌘⇧↓` | `Ctrl+Shift+↓` |
+| Próximo agente esperando | `⌘⇧A` | `Ctrl+Alt+Shift+A` |
+| Tab anterior | `⌘⇧←` | `Ctrl+PgUp` |
+| Próxima tab | `⌘⇧→` | `Ctrl+PgDn` |
+| Voltar para a aba anterior | `⌘[` | `Alt+[` |
+| Próximo pane | `⌘]` | `Ctrl+Tab` |
+| Pane à esquerda / direita / acima / abaixo | `⌘⌥` + setas | `Ctrl+Alt` + setas |
 
-Os atalhos de dentro do canvas estão em [O Orbit](/pt-br/orbit/visao-geral#atalhos-do-canvas).
+**Próximo agente esperando** abre e fecha a fila **Agentes**, a mesma do rótulo com o badge na barra lateral.
+
+<Note>
+**Dentro do editor de código, `⌘[` desindenta** (no Windows e no Linux, `Alt+[` segue o editor também). Ali, para voltar de aba, use `⌘⌥←` (`Ctrl+Alt+←`). A tela de Atalhos mostra os dois, com a marca **no editor**.
+</Note>
 
 ## Terminal
 
@@ -70,13 +92,25 @@ Os atalhos de dentro do canvas estão em [O Orbit](/pt-br/orbit/visao-geral#atal
 | --- | --- | --- |
 | Copiar seleção | `⌘C` | `Ctrl+Shift+C` |
 | Colar | `⌘V` | `Ctrl+Shift+V` |
+| Buscar no terminal | `⌘F` | `Ctrl+Shift+F` |
 | Selecionar tudo | `⌘A` | `Ctrl+Shift+A` |
-| Buscar | `⌘F` | `Ctrl+Shift+F` |
-| Composer (rich input) | `⌘⇧G` | `Ctrl+Shift+G` |
 
 <Note>
 `⌘C` só copia **quando há seleção**. Sem seleção, ele passa direto para o shell e continua interrompendo o processo, como você espera.
 </Note>
+
+## Com o Orbit aberto
+
+O teclado é do canvas. Dos atalhos do app só valem os que não mexem na grade de terminais escondida embaixo:
+
+| Ação | No Orbit |
+| --- | --- |
+| Alternar Terminal / Orbit | volta ao Terminal |
+| Rich Input (`⌘⇧G`) | abre o [compositor](/pt-br/orbit/compositor) |
+| Dividir abaixo (`⌘⇧D`) | liga o [Design Mode](/pt-br/orbit/design-mode) do nó Navegador selecionado |
+| Nova janela | abre outra janela |
+
+Os atalhos de dentro do canvas estão em [O Orbit](/pt-br/orbit/visao-geral#atalhos-do-canvas).
 
 ## Nos diálogos
 
@@ -87,17 +121,17 @@ Os atalhos de dentro do canvas estão em [O Orbit](/pt-br/orbit/visao-geral#atal
 
 ## A barra de menu, no macOS
 
-O TYBA desenha a própria barra de menu — **Tyba, Arquivo, Editar, Visualizar, Sessão, Janela e Ajuda** — e os atalhos que aparecem ali são os mesmos desta página: a barra lê a sua configuração, não uma segunda tabela. Remapear um atalho muda o que o menu mostra.
+No macOS o TYBA monta a barra de menu nativa — **Tyba, Arquivo, Editar, Visualizar, Sessão, Janela e Ajuda** — e os atalhos que aparecem ali são os mesmos desta página: a barra lê a sua configuração, não uma segunda tabela. Remapear um atalho muda o que o menu mostra.
 
 <Note>
 **No Windows e no Linux não há barra de menu.** As duas plataformas rodam com a barra de título própria do TYBA, e não existe onde desenhá-la. Nada se perde: tudo que está no menu tem atalho ou vive na paleta.
 </Note>
 
-Atalhos de terminal — copiar, colar, buscar, selecionar tudo — **não** entram no menu de propósito. No macOS, um acelerador de menu é consumido pelo sistema antes de chegar ao terminal: pôr `⌘C` ali desligaria a tecla dentro da sessão.
+Atalhos de terminal — copiar, colar, buscar, selecionar tudo — e o voltar de aba (`⌘[`) **não** carregam acelerador no menu de propósito. No macOS, um acelerador de menu é consumido pelo sistema antes de chegar ao terminal: pôr `⌘C` ali desligaria a tecla dentro da sessão.
 
 ## Remapear
 
-**Configurações → Atalhos.** Clique no atalho, pressione a combinação nova, pronto. `Esc` cancela a captura.
+**Configurações → Atalhos.** Clique no atalho, pressione a combinação nova, pronto. `Esc` cancela a captura. **restaurar padrões**, no topo da lista, volta todos os atalhos ao de fábrica de uma vez.
 
 Enquanto você grava, os atalhos do app ficam desligados — senão a combinação que você está digitando dispararia a ação em vez de ser gravada.
 
@@ -107,20 +141,25 @@ Enquanto você grava, os atalhos do app ficam desligados — senão a combinaç�
 Se um atalho "sumiu" depois de você mexer, procure por duplicata.
 </Warning>
 
-Combinação inválida volta ao padrão. Se a configuração inteira corromper, tudo volta ao padrão — você não fica travado sem atalho.
+O que você muda vai para a seção `[keybindings]` do `~/.tyba/config.toml`, só com os atalhos que fogem do padrão — o mesmo arquivo serve no Mac e no PC. Ver [Configuração do usuário](/pt-br/configuracao/usuario).
 
-<Note>
-**Não há botão "restaurar padrão"** por atalho nem geral.
-</Note>
+```toml
+[keybindings]
+paletteActions = "meta+shift+k"
+paneZoom = "ctrl+alt+z"
+```
+
+Combinação inválida volta ao padrão, com um aviso por entrada. Se a configuração inteira corromper, tudo volta ao padrão — você não fica travado sem atalho.
 
 ## Os que não dá para remapear
 
 | Ação | macOS | Windows / Linux |
 | --- | --- | --- |
 | Ir para a aba N | `⌘1`…`⌘9` | `Alt+1`…`Alt+9` |
-| Redimensionar painel | `⌘⌃` + setas | `Ctrl+Alt+Shift` + setas |
+| Redimensionar pane | `⌘⌃` + setas | `Ctrl+Alt+Shift` + setas |
+| Voltar de aba dentro do editor de código | `⌘⌥←` | `Ctrl+Alt+←` |
 | Abrir sessão do último aviso | `⌘⇧O` | `Ctrl+Alt+Shift+O` |
-| Enviar prompt no composer | `⌘↵` | `Ctrl+↵` |
+| Enviar prompt no Rich Input · abrir sessão na tela inicial | `⌘↵` | `Ctrl+↵` |
 
 <Note>
 `⌘1` até `⌘9` são **sempre consumidos**, mesmo quando a aba não existe. `⌘7` com quatro abas abertas não faz nada — e o importante é que ele também não digita `7` no seu shell.

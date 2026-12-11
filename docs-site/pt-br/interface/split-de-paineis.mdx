@@ -15,7 +15,7 @@ description: "Dividir, navegar, redimensionar — e a diferença que confunde qu
 <Tab title="Windows e Linux">
 | Ação | Atalho |
 | --- | --- |
-| Dividir à direita | `Ctrl+Shift+E` |
+| Dividir à direita | `Ctrl+Alt+D` |
 | Dividir abaixo | `Ctrl+Shift+D` |
 </Tab>
 </Tabs>
@@ -127,9 +127,9 @@ O que volta *dentro* dos painéis cuja sessão morreu (máquina reiniciada, Wind
 
 | Opção | O que faz |
 | --- | --- |
-| **Reabrir as sessões** (padrão) | Recria as sessões de shell e **reata as sessões SSH** ao tmux que continuou vivo no host |
+| **As sessões** (padrão) | Recria as sessões de shell e **reata as sessões SSH** ao tmux que continuou vivo no host |
 | **Só o layout** | Mantém o desenho, sem religar nada |
-| **Janela nova** | Começa limpo |
+| **Nada** | Começa limpo |
 
 <Note>
 Painel SSH também traz trabalho de volta, por outro caminho: o shell remoto nunca parou, e o reattach devolve o que estava rodando. Veja [persistência da sessão](/pt-br/ssh/persistencia).
@@ -140,6 +140,9 @@ Painel SSH também traz trabalho de volta, por outro caminho: o shell remoto nun
 </Warning>
 
 ## Maximizar, trocar e mover
+
+{/* PRINT: pane-zoom-e-mover — aba com três panes, menu de contexto aberto em um deles mostrando Maximizar pane / Trocar com o vizinho / Mover para outra aba; projeto fictício "loja-api"
+<Frame>![Menu de contexto do pane](/images/v2/pane-zoom-e-mover.png)</Frame> */}
 
 Clique direito num painel:
 
