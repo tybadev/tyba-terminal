@@ -7,8 +7,10 @@ O Git do TYBA mora numa tela cheia, por cima do terminal. Ela abre pelo ícone *
 
 O ícone só aparece quando a pasta da sessão é um repositório git. Em sessão que roda no daemon de um servidor ele também some: a tela mostraria o git da sua máquina como se fosse o de lá.
 
-{/* PRINT: git-tela-visao-geral — tela de Git aberta sobre uma sessão de claude em ~/projetos/loja, trilho à esquerda com Alterações (contador 3), Turno, Revisar, Histórico, Pull requests e CI; no topo a branch tyba/carrinho e os botões Fetch, Pull e "Push ↑2".
-<Frame>![A tela de Git com o trilho de seções e os botões Fetch, Pull e Push](/images/v2/git-tela-visao-geral.png)</Frame> */}
+<Frame>
+  <img className="block dark:hidden" src="/images/v2/git-tela-visao-geral-claro.png" alt="A tela de Git com o trilho de seções e os botões Fetch, Pull e Push" />
+  <img className="hidden dark:block" src="/images/v2/git-tela-visao-geral-escuro.png" alt="A tela de Git com o trilho de seções e os botões Fetch, Pull e Push" />
+</Frame>
 
 ## As seções
 
@@ -45,8 +47,10 @@ A seção **Turno** lista o que mudou no último turno (*"Mudaram neste turno ·
 
 ## Histórico
 
-{/* PRINT: git-historico-grafo — seção Histórico com o grafo de duas branches (main e tyba/carrinho), colunas Grafo, Descrição, Commit, Autor e Data, um commit selecionado com o detalhe à direita (Autor, Data, Hash, Pais, "3 arquivos alterados") e os botões Checkout, Cherry-pick, Reverter e Copiar hash. Autores fictícios (Ana Lima, Bruno Costa).
-<Frame>![O Histórico com o grafo e o detalhe de um commit](/images/v2/git-historico-grafo.png)</Frame> */}
+<Frame>
+  <img className="block dark:hidden" src="/images/v2/git-historico-grafo-claro.png" alt="O Histórico com o grafo e o detalhe de um commit" />
+  <img className="hidden dark:block" src="/images/v2/git-historico-grafo-escuro.png" alt="O Histórico com o grafo e o detalhe de um commit" />
+</Frame>
 
 O Histórico mostra os commits em colunas: **Grafo**, **Descrição**, **Commit**, **Autor** e **Data**. Os commits chegam em lotes de 200 conforme você rola (*"lotes sob demanda ao rolar"*), até *"fim do histórico"*.
 

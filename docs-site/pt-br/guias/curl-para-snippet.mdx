@@ -24,8 +24,10 @@ Na segunda vez, o pé do bloco mostra:
 
 *· sem o token* aparece porque o TYBA achou um segredo no comando. Só `curl` recebe esse convite; qualquer outro comando vira snippet pelo ícone de marcador do bloco ou com `⌘S` (`Ctrl+S`) no histórico (`⌘R`).
 
-{/* PRINT: guia-snippet-convite — bloco do curl em api.exemplo.dev/v1/pedidos/77 com o token aparecendo como [REDACTED], e no pé do bloco a linha "Rodou 2 vezes. Salvar como snippet? · sem o token" com Salvar…, Agora não e Não perguntar mais para este comando.
-<Frame>![O convite para salvar o curl repetido](/images/v2/guia-snippet-convite.png)</Frame> */}
+<Frame>
+  <img className="block dark:hidden" src="/images/v2/guia-snippet-convite-claro.png" alt="O convite para salvar o curl repetido" />
+  <img className="hidden dark:block" src="/images/v2/guia-snippet-convite-escuro.png" alt="O convite para salvar o curl repetido" />
+</Frame>
 </Step>
 <Step title="Abra o diálogo e confira o alias">
 **Salvar…** abre **Salvar como snippet**. O **Alias** vem sugerido pelo caminho: `/pedidos/4821` vira `pedido`. Ao lado, o TYBA diz se o nome está *livre*, se é *comando do shell* (na linha do TYBA, o snippet ganha dele; comece a linha com espaço para o comando real) ou se *já é snippet*. A **Descrição** é opcional.
@@ -41,8 +43,10 @@ Em **Campos sugeridos**, cada trecho que pode variar ganha uma escolha:
 
 O valor do segredo aparece mascarado (`tok_••••••••`): nem a tela recebe o token inteiro. **Comando que fica salvo** mostra o resultado de cada escolha.
 
-{/* PRINT: guia-snippet-dialogo — diálogo "Salvar como snippet": Alias "pedido" com a etiqueta "livre", Campos sugeridos com Segredo (tok_••••••••, escolhas "{{token}} na hora" marcada, "$API_TOKEN" e "Fixo" riscado), Host api.exemplo.dev em Fixo, Id no caminho em "{{id}} na hora", e o comando salvo embaixo.
-<Frame>![O diálogo de salvar com os campos sugeridos](/images/v2/guia-snippet-dialogo.png)</Frame> */}
+<Frame>
+  <img className="block dark:hidden" src="/images/v2/guia-snippet-dialogo-claro.png" alt="O diálogo de salvar com os campos sugeridos" />
+  <img className="hidden dark:block" src="/images/v2/guia-snippet-dialogo-escuro.png" alt="O diálogo de salvar com os campos sugeridos" />
+</Frame>
 </Step>
 <Step title="Salve">
 **Salvar snippet**. Ele fica em **Configurações → Terminal → Snippets** e na paleta de snippets (`⌘⇧R`).
