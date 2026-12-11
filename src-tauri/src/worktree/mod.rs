@@ -495,10 +495,10 @@ fn remove_managed_by(
     managed: bool,
 ) -> Result<(), String> {
     if !managed {
-        return Err("worktree fora do diretório gerenciado do TYBA".into());
+        return Err(crate::error::AppError::new("worktree.not_managed").json());
     }
     if !force && is_dirty(worktree)? {
-        return Err("worktree tem mudanças não commitadas (use force para descartar)".into());
+        return Err(crate::error::AppError::new("worktree.dirty").json());
     }
     let branch = git_text(
         {
@@ -517,9 +517,9 @@ fn remove_managed_by(
         };
         let unmerged = ahead_count(worktree, &base)?;
         if unmerged > 0 {
-            return Err(format!(
-                "worktree tem {unmerged} commit(s) não mergeado(s) (use force para descartar)"
-            ));
+            return Err(crate::error::AppError::new("worktree.unmerged")
+                .with("count", unmerged.to_string())
+                .json());
         }
     }
 
@@ -1176,7 +1176,7 @@ mod lifecycle_tests {
         std::fs::write(wt.path.join("novo.txt"), "x").unwrap();
 
         let err = remove_managed_by(&wt.path, false, false, true).unwrap_err();
-        assert!(err.contains("não commitadas"), "{err}");
+        assert!(err.contains("worktree.dirty"), "{err}");
         assert!(wt.path.exists());
 
         remove_managed_by(&wt.path, true, true, true).expect("force remove");
@@ -1189,7 +1189,7 @@ mod lifecycle_tests {
         let base = temp_base("unmanaged");
         let repo = temp_repo(&base);
         let err = remove_managed_by(&repo, false, false, false).unwrap_err();
-        assert!(err.contains("fora do diretório gerenciado"), "{err}");
+        assert!(err.contains("worktree.not_managed"), "{err}");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -1373,7 +1373,7 @@ mod lifecycle_tests {
         assert_eq!(report.kept[0].unmerged_commits, 2);
         // Sem base gravada é `-d`: a branch com commits não sai sem `force`.
         let err = remove_managed_by(&review.path, true, false, true).unwrap_err();
-        assert!(err.contains("não mergeado"), "{err}");
+        assert!(err.contains("worktree.unmerged"), "{err}");
         assert!(branch_exists(&repo, "tyba/pr/review"));
 
         std::fs::remove_dir_all(&base).ok();
@@ -1593,7 +1593,7 @@ mod lifecycle_tests {
         git(&wt.path, &["commit", "-qm", "trabalho"]);
 
         let err = remove_managed_by(&wt.path, true, false, true).unwrap_err();
-        assert!(err.contains("não mergeado"), "{err}");
+        assert!(err.contains("worktree.unmerged"), "{err}");
         assert!(wt.path.exists());
 
         remove_managed_by(&wt.path, true, true, true).expect("force");

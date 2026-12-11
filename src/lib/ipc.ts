@@ -451,9 +451,9 @@ export const worktreeCommit = (id: SessionId, message: string) =>
 export const worktreeCommitAmend = (id: SessionId, message: string) =>
   invoke<void>("worktree_commit_amend", { id, message });
 
-/** `git pull --ff-only`; devolve um resumo curto ("3 commits", "já em dia"). */
+/** `git pull --ff-only`; devolve quantos commits entraram (0 = já em dia). */
 export const worktreePull = (id: SessionId) =>
-  invoke<string>("worktree_pull", { id });
+  invoke<number>("worktree_pull", { id });
 
 export type HunkAction = "stage" | "unstage" | "discard";
 

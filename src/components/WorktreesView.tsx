@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { translateError } from "@/lib/errors";
 import {
   ArrowClockwise,
   ArrowUp,
@@ -61,7 +62,7 @@ function WorktreeRow({
       await worktreeRemove(wt.path, true, risky);
       onRemoved();
     } catch (e) {
-      setError(String(e));
+      setError(translateError(e, t));
       setBusy(false);
       setConfirming(false);
     }

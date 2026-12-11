@@ -161,8 +161,11 @@ export function GitScreen({
         await sessionFetch(session.id);
         setNote({ text: t("gitScreenFetched"), error: false });
       } else if (kind === "pull") {
-        const summary = await worktreePull(session.id);
-        setNote({ text: t("gitScreenPulled", { summary }), error: false });
+        const count = await worktreePull(session.id);
+        setNote({
+          text: count === 0 ? t("gitScreenPulledNone") : t("gitScreenPulled", { count }),
+          error: false,
+        });
       } else {
         await worktreePush(session.id);
         setNote({ text: t("diffPushed"), error: false });

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { translateError } from "@/lib/errors";
 import { ArrowSquareOut, GitDiff, Warning, Wrench } from "@phosphor-icons/react";
 
 import { Button } from "@/components/ui/button";
@@ -188,7 +189,7 @@ export function EditorTab({
         }
       })
       .catch((e) => {
-        if (alive) setLoaded({ kind: "error", message: String(e) });
+        if (alive) setLoaded({ kind: "error", message: translateError(e, t) });
       });
     void filesGutter(session.id, rel)
       .then((m) => {

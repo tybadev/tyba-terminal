@@ -82,7 +82,7 @@ export function ContainerFilesPanel({ containerId, host = null, onClose }: Props
           setEntries((prev) => ({ ...prev, [dir]: items }));
           setError(null);
         })
-        .catch((e) => setError(String(e)));
+        .catch((e) => setError(translateError(e, t)));
     },
     [containerId, host],
   );
