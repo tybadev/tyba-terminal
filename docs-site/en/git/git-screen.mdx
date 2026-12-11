@@ -1,0 +1,112 @@
+---
+title: "The Git screen"
+description: "Changes, Turn, Review, History, Pull requests and CI in one screen, with Fetch, Pull and Push at the top."
+---
+
+TYBA's Git lives in a full screen, on top of the terminal. It opens from the **Git** icon in the pane header (the amber dot means there are uncommitted changes), from the palette under **Git: repository history**, from **See turn diff** in the agent drawer and from the notices that point to a diff. **Esc** goes back to the shell.
+
+The icon only shows up when the session's folder is a git repository. In a session running on a server's daemon it also disappears: the screen would show your machine's git as if it were the server's.
+
+{/* PRINT: git-tela-visao-geral — Git screen open over a claude session in ~/projetos/loja, rail on the left with Changes (counter 3), Turn, Review, History, Pull requests and CI; at the top the tyba/carrinho branch and the Fetch, Pull and "Push ↑2" buttons.
+<Frame>![The Git screen with the section rail and the Fetch, Pull and Push buttons](/images/v2/git-tela-visao-geral.png)</Frame> */}
+
+## The sections
+
+| Section | What it shows |
+| --- | --- |
+| **Changes** | What is changed in the folder right now, split into **STAGED** and **CHANGED**, with the commit box. |
+| **Turn** | The diff of the agent's last turn: only what changed between the prompt and the end of the turn. Shows up when there is a turn. |
+| **Review** | The session diff against the fixed base, the same as in [Reading the diff](/en/review/reading-the-diff). |
+| **History** | The repository log with the branch graph. |
+| **Pull requests** | The repository's PR list and the detail of each one. See [Pull requests](/en/review/pull-requests). |
+| **CI** | The GitHub Actions runs, the jobs, the steps and the log. |
+
+## Fetch, Pull and Push
+
+The three buttons at the top act on the session's branch. **Pull** tells you how many commits came in (*"Pulled: 2 commits"*, or *"Pulled: already up to date"*). **Push** shows how many commits are ahead (`Push ↑2`) and always confirms first:
+
+> **Push tyba/carrinho?**
+> The commits go to the remote and become visible to anyone with access. Pushing to main/master from an agent session is refused.
+
+The refusal is the [guardrail](/en/guides/guardrail-in-practice)'s: a push from an agent session to `main` or `master` doesn't go out, not even from here.
+
+## Changes
+
+Each file has its own row; the diff opens below it, with **stage hunk**, **unstage hunk** and **discard hunk** on each block. At the top of the lists are **stage all** and **unstage all**. The hint at the bottom sums up the rules: *"New files only go in when checked · ⌘↩ commits · amend refuses a published commit"*.
+
+- **Discard** always asks for confirmation (*"Discard changes to src/carrinho.ts?"*): what wasn't committed is lost and can't be undone.
+- A file with a secret-looking name (`.env`, `.pem`, `.key`, `id_rsa`, `credentials`, `.npmrc`…) gets the **looks like a secret** badge, and including it in the commit asks for confirmation.
+- The button next to the commit box, **Suggest a message with the agent**, writes a message from what is staged. It only turns on with something in **STAGED**.
+- **Amend last commit** and **Amend: message only** redo the last commit; TYBA refuses to amend a commit that already went to the remote.
+
+## Turn
+
+The **Turn** section lists what changed in the last turn (*"Changed in this turn · 3"*) and shows each file's diff. The comparison is with the folder as it was at the time of your prompt, not with a branch: what was already dirty before is left out. The turn summary, in the agent drawer, is in [Turn, queue and Hand off to…](/en/agent/turn-queue-and-handoff).
+
+## History
+
+{/* PRINT: git-historico-grafo — History section with the graph of two branches (main and tyba/carrinho), Graph, Description, Commit, Author and Date columns, one commit selected with the detail on the right (Author, Date, Hash, Parents, "3 files changed") and the Checkout, Cherry-pick, Revert and Copy hash buttons. Fictional authors (Ana Lima, Bruno Costa).
+<Frame>![History with the graph and a commit's detail](/images/v2/git-historico-grafo.png)</Frame> */}
+
+History shows the commits in columns: **Graph**, **Description**, **Commit**, **Author** and **Date**. Commits arrive in batches of 200 as you scroll (*"more load as you scroll"*), until *"end of history"*.
+
+### Search and filter
+
+- **Search message or hash** looks in the commit text and the hash.
+- **Author** filters by name or e-mail.
+- **Path** shows only the commits that touched a file or folder (`src/file.ts`).
+- **History branch** switches the branch; **All branches** shows all of them at once.
+
+With a filter on, the graph disappears (*"filter on · graph hidden"*): a filtered list doesn't have the lines that connect the commits. Each filter has its own **×** to clear it.
+
+In a large repository, the footer offers **speed up history (git commit-graph write)**. It asks first, because it writes an index to `.git/objects/info`; it doesn't change any commit or branch.
+
+### Actions on a commit
+
+Click a commit and the detail opens: author, date, hash, parents, the branches it is on and the file list, with **View diff** on each one. The actions:
+
+| Action | What it does |
+| --- | --- |
+| **Checkout** | Puts `HEAD` on that commit, detached (*"HEAD is now at a3f19c0 (detached)."*). |
+| **Cherry-pick** | Applies the commit to the current branch. |
+| **Revert** | Creates a commit that undoes that one (`git revert --no-edit`). |
+| **Create branch here** | Asks for the name and creates the branch at that commit. |
+| **Copy hash** | Copies the hash. |
+
+With a clean tree, the actions run right away. With uncommitted changes, they confirm first:
+
+> **There are uncommitted changes**
+> Cherry-pick of a3f19c0 runs on a dirty tree. Git refuses if it would overwrite any change — nothing goes to stash.
+
+A merge commit can't be cherry-picked or reverted from here (*"Merge commit: pick the parent (-m) in the terminal."*), and a conflict stops in the diff panel. Nothing leaves History by push.
+
+## CI
+
+{/* PRINT: git-ci-log — CI section with the list of runs for the tyba/carrinho branch (one "passed", one "failed"), the failed run open with JOBS and STEPS, the "test" step marked "failed" and the log below with the Go to error, Copy log, "Failure → agent" and Re-run buttons.
+<Frame>![The CI section with the log of the step that failed](/images/v2/git-ci-log.png)</Frame> */}
+
+The **CI** section lists the GitHub Actions runs, with **This branch** or **All**, and refreshes on its own while a run is in progress. Open a run to see the **JOBS** and the **STEPS**; the step that failed comes marked and the log opens on it. In the log:
+
+- **Go to error** jumps to the first error line. A long log shows only the end.
+- **Copy log** copies the excerpt.
+- **Failure → agent** sends the session's agent the workflow name, the job, the step, the branch and the last 80 lines of the log, marked as data and not as an instruction. Only shows up in an agent session.
+- **Re-run** confirms first (*"Re-run CI on tyba/carrinho?"*): it triggers the workflow on GitHub and uses CI minutes.
+
+CI needs `gh` installed and authenticated. In a GitLab repository the section says *"I cannot read CI on this forge yet."*
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Reading the diff" icon="file-diff" href="/en/review/reading-the-diff">
+    The session diff against the fixed base.
+  </Card>
+  <Card title="Pull requests" icon="git-pull-request" href="/en/review/pull-requests">
+    PR list, detail, review and merge.
+  </Card>
+  <Card title="Commit and push" icon="git-commit-horizontal" href="/en/review/commit-and-push">
+    Committing and publishing the session's work.
+  </Card>
+  <Card title="Turn, queue and Hand off to…" icon="list-ordered" href="/en/agent/turn-queue-and-handoff">
+    The summary of the agent's last turn.
+  </Card>
+</CardGroup>

@@ -1,0 +1,138 @@
+---
+title: "Preparar un repositorio para el equipo"
+sidebarTitle: "Repositorio para el equipo"
+description: "Versiona .tyba/config.toml y .tyba/setup.sh en la tienda: agente por defecto, snippets del proyecto y un setup que prepara cada worktree. Y entiende por qué cada persona del equipo aprueba una vez, por hash."
+---
+
+El escenario: todo el equipo usa TYBA en la tienda (`~/projetos/loja`). Quieres que, al abrir el proyecto, cada persona ya tenga el agente correcto preseleccionado, los comandos del día a día en la paleta y cada worktree nuevo listo para correr, sin `bun install` a mano ni `.env` faltante.
+
+Son dos archivos versionados en el repositorio:
+
+| Archivo | Qué hace |
+| --- | --- |
+| `.tyba/config.toml` | Agente por defecto y snippets del proyecto |
+| `.tyba/setup.sh` | Script que corre una vez en cada worktree nuevo |
+
+Ninguno de los dos vale por sí solo: cada persona aprueba el contenido exacto, una vez, en su máquina.
+
+<Steps>
+<Step title="Escribe el .tyba/config.toml">
+```toml title="~/projetos/loja/.tyba/config.toml"
+[agent]
+default = "codex"
+
+[[snippet]]
+name = "testes"
+command = "bun test"
+description = "Corre la suite entera"
+tags = ["dev"]
+
+[[snippet]]
+name = "migrar"
+command = "bun run migrate --env {{ambiente=dev}}"
+description = "Aplica las migraciones en el entorno elegido"
+tags = ["banco"]
+
+[[snippet]]
+name = "pedido-staging"
+command = "curl -s -H \"Authorization: Bearer $LOJA_TOKEN\" https://staging.exemplo.dev/v1/pedidos/{{id}}"
+description = "Consulta un pedido en staging"
+tags = ["api"]
+```
+
+| Clave | Qué hace |
+| --- | --- |
+| `agent.default` | `"codex"` preselecciona Codex, si el binario está instalado. `"claude"` o `"claude_code"`, Claude Code. Cualquier otro valor se ignora. |
+| `[[snippet]]` | `name` y `command` obligatorios; `description` y `tags` opcionales. |
+| `{{nombre}}` / `{{nombre=valor}}` | Campo que se llena en el momento, con valor por defecto opcional. |
+
+<Warning>
+**Nunca pongas un token en el archivo.** Está versionado y le llega a todo el que clona el repositorio. Para un secreto, usa `$VARIABLE` (cada persona define la suya) o un campo como `{{token}}`, que TYBA pide enmascarado en el momento.
+</Warning>
+</Step>
+<Step title="Escribe el .tyba/setup.sh">
+```sh title="~/projetos/loja/.tyba/setup.sh"
+#!/bin/sh
+set -e
+
+# El .env no está versionado: el worktree nace sin él.
+if [ -f "$HOME/projetos/loja/.env" ]; then
+  ln -sf "$HOME/projetos/loja/.env" "$TYBA_WORKTREE/.env"
+fi
+
+# Dependencias: el worktree tiene el lockfile, no el node_modules.
+bun install --frozen-lockfile
+```
+
+Corre **una vez, al crear cada worktree**, con la carpeta del worktree como `cwd` y un env mínimo: `HOME`, `USER`, `LANG`, `TMPDIR`, `SHELL`, el `PATH` de tu shell de login y `TYBA_WORKTREE`. Ningún token tuyo le llega. Detalles en [`.tyba/setup.sh`](/es/git/setup-script).
+</Step>
+<Step title="Commitea los dos">
+```bash
+git switch -c config-de-tyba
+git add .tyba/config.toml .tyba/setup.sh
+git commit -m "chore: config de TYBA para el equipo"
+git push origin config-de-tyba
+```
+
+Abre el PR y haz el merge como con cualquier cambio. El diálogo de worktree muestra y corre el `setup.sh` **commiteado en el `HEAD`**: un cambio sin commitear no aparece ni corre.
+</Step>
+</Steps>
+
+## Lo que ve cada persona del equipo
+
+<Steps>
+<Step title="En la primera sesión en el repositorio">
+TYBA encuentra el `.tyba/config.toml` y pregunta antes de aplicar nada: **This repo has a .tyba/config.toml** — *"It picks the default agent and adds snippets — commands — to your palette. They only apply after you allow them."* — con lo que pide el archivo (*default agent: codex* y los snippets) y los botones **Allow** y **Not now**.
+
+Sin **Allow**, es como si el archivo no existiera, y la sesión arranca normalmente.
+
+{/* PRINT: guia-time-consentimento — diálogo "This repo has a .tyba/config.toml" con el texto de explicación, la línea "default agent: codex", la lista de los tres snippets (testes, migrar, pedido-staging) y los botones Allow y Not now. Repositorio ~/projetos/loja.
+<Frame>![El pedido de consentimiento del .tyba/config.toml](/images/v2/guia-time-consentimento.png)</Frame> */}
+</Step>
+<Step title="Al crear el primer worktree">
+El diálogo de sesión aislada muestra **This repo has a .tyba/setup.sh** con el script **entero** y el toggle **Allow and run in the worktree**. Al activarlo, el script corre; en los worktrees siguientes, el diálogo ya viene con *setup.sh already allowed for this repo.* El resultado sale en un aviso: *setup.sh ran in …*, o, si falla, el código de salida, el final de la salida (con los secretos enmascarados) y **Copy output**.
+
+{/* PRINT: guia-time-setup — diálogo "New isolated worktree session" con la sección "This repo has a .tyba/setup.sh", el script entero visible y el toggle "Allow and run in the worktree" activado.
+<Frame>![El setup.sh mostrado en el diálogo de worktree](/images/v2/guia-time-setup.png)</Frame> */}
+</Step>
+<Step title="En el día a día">
+Los snippets aparecen en la paleta de snippets (`⌘⇧R` / `Ctrl+Alt+Shift+R`) marcados como del repositorio. Elegir `migrar` pide el `ambiente`, con `dev` ya completado. En la línea de TYBA, `testes` se vuelve `bun test`, pero solo porque ningún comando del shell se llama `testes`: un snippet de repositorio **nunca** toma el lugar de un comando que ya existe, como `ls` o `git`.
+</Step>
+</Steps>
+
+## Por qué el consentimiento es por hash
+
+Un repositorio clonado puede ser de cualquiera. Si el `.tyba/config.toml` y el `.tyba/setup.sh` valieran solos, abrir un proyecto bastaría para cambiar tu agente, poner comandos en tu paleta o correr código en tu máquina.
+
+Por eso TYBA guarda el **SHA-256 del contenido exacto** que aprobaste, localmente:
+
+| Situación | Qué pasa |
+| --- | --- |
+| Archivo igual al aprobado | Vale, sin preguntar de nuevo |
+| Un byte distinto (lo editaste, vino en un `git pull`, cambiaste de branch) | El consentimiento cae y TYBA pregunta de nuevo, mostrando el contenido nuevo |
+| Máquina nueva, clon nuevo | Pregunta de nuevo: el consentimiento es tuyo, por máquina, y no viaja con el repositorio |
+| `.tyba/config.toml` con TOML inválido | Se ignora; la sesión arranca normalmente |
+
+En la práctica, cuando alguien del equipo cambia el `setup.sh` en un PR, todos ven el script nuevo antes de que corra en la máquina de cada uno.
+
+<Note>
+El `setup.sh` aprobado corre como un proceso común, sin jaula, con el acceso al disco y a la red que tiene tu usuario. La aprobación es la única barrera: léelo antes de activar el toggle, sobre todo después de un `git pull` que lo tocó.
+</Note>
+
+## Cómo saber que salió bien
+
+- En una sesión nueva en la tienda, el agente preseleccionado es Codex.
+- La paleta de snippets muestra `testes`, `migrar` y `pedido-staging` con la marca del repositorio.
+- Un worktree nuevo ya tiene `node_modules` y el enlace al `.env` cuando se abre la sesión.
+- Edita una línea del `setup.sh`, commitéala y crea otro worktree: el diálogo pide la aprobación de nuevo.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title=".tyba/config.toml" icon="sliders" href="/es/referencia/config-de-repo">
+    Todas las claves y el consentimiento.
+  </Card>
+  <Card title=".tyba/setup.sh" icon="terminal" href="/es/git/setup-script">
+    Cuándo corre, el env que recibe y un script más completo.
+  </Card>
+</CardGroup>

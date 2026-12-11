@@ -1,0 +1,69 @@
+---
+title: "Uso e contexto"
+description: "Como o TYBA lê o uso do Claude pela statusline sem apagar a sua, onde aparecem contexto, tokens e custo, e os avisos de limite e de falha."
+---
+
+Nas sessões de Claude, o TYBA sabe quanto do contexto já foi usado, quantos tokens e quanto custou o turno, e quanto da sua janela de uso da conta já se foi. Tudo isso vem da **statusline** do Claude Code, sem trocar a que você já tem.
+
+## Como o TYBA lê o uso
+
+O Claude Code roda um comando de statusline depois de cada mensagem do assistente, com um JSON no stdin, e mostra o que o comando imprime no rodapé dele. Nas sessões de Claude que o TYBA abre, e no `claude` digitado num pane com a integração do shell, esse comando é o `tyba _statusline`. Ele faz duas coisas:
+
+1. **Manda os números ao core** pelo socket da sessão: o modelo, o contexto em %, os tokens, o custo, a duração, as linhas somadas e tiradas e as janelas de limite. Só números e o nome do modelo: nunca o prompt, a pasta, o caminho do transcript ou o id da sessão.
+2. **Imprime a linha do rodapé.** Se você já tinha uma statusline (no `~/.claude/settings.json` ou nas configurações do projeto), ela roda com o mesmo stdin e é ela que aparece, com o seu `padding` e o seu `refreshInterval`. Sem statusline sua, sai a linha mínima do TYBA:
+
+```text
+Opus 5.5 · ctx 13%
+```
+
+Sua statusline não muda de lugar nem de arquivo: o TYBA não reescreve as suas configurações, só passa a dele na linha de comando da sessão. Ele também nunca trava o Claude: a sua statusline tem 5 segundos, o envio ao core tem 800 ms, e uma falha vira uma linha vazia.
+
+<Note>
+O uso vem só do Claude Code. O Codex não tem statusline, então as sessões de Codex não mostram contexto nem avisam de limite.
+</Note>
+
+Os números vivem na memória da sessão e somem com ela; nada disso vai para o banco do TYBA.
+
+## Onde aparecem
+
+{/* PRINT: uso-linha-do-agente — gaveta da sessão na aba Agentes, o card da sessão de claude em ~/projetos/loja com a linha de uso "Opus 5.5 — contexto 13%, 48 mil tokens, US$ 0,42, 4m12s".
+<Frame>![A linha de uso de uma sessão de Claude na gaveta de Agentes](/images/v2/uso-linha-do-agente.png)</Frame> */}
+
+- **Na gaveta do agente**, aba **Agentes**: o card da sessão ganha a linha de uso, por exemplo *"Opus 5.5 — contexto 13%, 48 mil tokens, US$ 0,42, 4m12s"*. Só entra o que o Claude mandou.
+- **No resumo do turno**: a duração, os tokens e o custo daquele turno. Ver [Turno, fila e Passar para…](/pt-br/agente/turno-fila-e-handoff).
+- **No Orbit**: o **⋯** do nó de agente mostra o modelo, o contexto e as linhas somadas e tiradas.
+
+## O aviso de limite
+
+O Claude informa quanto da janela de **5 horas** e da de **7 dias** da sua conta já foi usado. Quando uma delas chega a **85%**, o TYBA avisa uma vez:
+
+> **Limite de 5h em 87%, reseta às 18:00**
+
+Na janela de 7 dias o aviso traz a data (*"Limite de 7 dias em 90%, reseta em 14/10 18:00"*). O aviso é da conta, não da sessão: com quatro sessões abertas, ele sai uma vez só. Ele não se repete a cada mensagem; volta a valer quando o uso cai abaixo de 85% ou quando a janela reseta.
+
+O aviso também entra nas [notificações](/pt-br/agente/notificacoes) do app, e se desliga em **Configurações → Notificações → Quando avisar**, na linha **O limite de uso está perto** (*"Em 85% da janela de 5 horas."*).
+
+## Quando o agente para com erro
+
+Se o turno acaba por erro da API (limite atingido, sobrecarga, falha de rede do Claude), o TYBA mostra um aviso que fica até você fechar:
+
+> **O agente parou: limite de uso atingido**
+
+O motivo vem do core, em português: *limite de uso atingido*, *API sobrecarregada*, *falha de autenticação*, *erro no servidor da API* e outros; o que ele não reconhece vira *erro da API*. O detalhe diz de qual sessão veio. A [fila de prompts](/pt-br/agente/turno-fila-e-handoff#a-fila-de-prompts) daquela sessão pausa junto (*"Pausada: falha"*) e só anda quando você retomar.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Notificações" icon="bell" href="/pt-br/agente/notificacoes">
+    Os avisos do agente e como desligar cada um.
+  </Card>
+  <Card title="Turno, fila e Passar para…" icon="list-ordered" href="/pt-br/agente/turno-fila-e-handoff">
+    O resumo do último turno.
+  </Card>
+  <Card title="Hooks" icon="webhook" href="/pt-br/agente/hooks">
+    O outro canal pelo qual o TYBA observa o agente.
+  </Card>
+  <Card title="Estatísticas" icon="chart-bar" href="/pt-br/agente/estatisticas">
+    O histórico de uso das sessões.
+  </Card>
+</CardGroup>

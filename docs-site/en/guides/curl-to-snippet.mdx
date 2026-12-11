@@ -1,0 +1,114 @@
+---
+title: "From a repeated curl to a snippet with an alias and a safe token"
+sidebarTitle: "From curl to snippet"
+description: "You run the same curl a second time and TYBA offers to save it. Choose between {{token}} asked at run time and $VARIABLE, and call it by alias without the token going through the line."
+---
+
+The scenario: you test the store's API all day with the same `curl`, changing only the order id and pasting the token every time:
+
+```bash
+curl -s -H "Authorization: Bearer tok_falso_000000000000" https://api.exemplo.dev/v1/pedidos/4821
+```
+
+By the end of this guide, the same call is `pedido 4821`, and the token isn't saved anywhere in TYBA.
+
+The full reference is in [Snippets](/en/interface/command-palette#snippets).
+
+<Steps>
+<Step title="Run the curl twice">
+Run the call, then run it again with another id (`/pedidos/77`). TYBA counts as **the same curl** anything with the same method, host and path; numeric ids and UUIDs in the path count as equal, and the query, headers and body don't count.
+
+The second time, the foot of the block shows:
+
+> Ran 2 times. Save as a snippet? · without the token &nbsp; **Save…** · **Not now** · **Don't ask again for this command**
+
+*· without the token* shows up because TYBA found a secret in the command. Only `curl` gets this invite; any other command becomes a snippet through the block's bookmark icon or with `⌘S` (`Ctrl+S`) in history (`⌘R`).
+
+{/* PRINT: guia-snippet-convite — curl block on api.exemplo.dev/v1/pedidos/77 with the token showing as [REDACTED], and at the foot of the block the line "Ran 2 times. Save as a snippet? · without the token" with Save…, Not now and Don't ask again for this command.
+<Frame>![The invite to save the repeated curl](/images/v2/guia-snippet-convite.png)</Frame> */}
+</Step>
+<Step title="Open the dialog and check the alias">
+**Save…** opens **Save as snippet**. The **Alias** is suggested from the path: `/pedidos/4821` becomes `pedido`. Next to it, TYBA says whether the name is *free*, a *shell command* (on the TYBA line, the snippet wins over it; start the line with a space for the real command) or *already a snippet*. The **Description** is optional.
+</Step>
+<Step title="Decide each field">
+Under **Suggested fields**, each part that can vary gets a choice:
+
+| Field | Came from | Choices |
+| --- | --- | --- |
+| **Secret** | `Authorization: Bearer` | **`{{token}} at run time`** (default) or **`$API_TOKEN`**. **Fixed** shows up struck through: a secret never stays in the snippet. |
+| **Host** | `api.exemplo.dev` | **`{{host}} at run time`** or **Fixed** |
+| **Path id** | `/pedidos/…` | **`{{id}} at run time`** or **Fixed** |
+
+The secret's value shows up masked (`tok_••••••••`): not even the screen gets the whole token. **Command that gets saved** shows the result of each choice.
+
+{/* PRINT: guia-snippet-dialogo — "Save as snippet" dialog: Alias "pedido" with the "free" tag, Suggested fields with Secret (tok_••••••••, choices "{{token}} at run time" selected, "$API_TOKEN" and "Fixed" struck through), Host api.exemplo.dev on Fixed, Path id on "{{id}} at run time", and the saved command below.
+<Frame>![The save dialog with the suggested fields](/images/v2/guia-snippet-dialogo.png)</Frame> */}
+</Step>
+<Step title="Save">
+**Save snippet**. It goes into **Settings → Terminal → Snippets** and into the snippets palette (`⌘⇧R`).
+</Step>
+</Steps>
+
+## `{{token}}` or `$VARIABLE`: which to choose
+
+Both keep the token out of the snippet. The difference is where it passes through at run time.
+
+<Tabs>
+<Tab title="{{token}} at run time">
+The saved snippet:
+
+```bash
+curl -s -H "Authorization: Bearer {{token}}" https://api.exemplo.dev/v1/pedidos/{{id}}
+```
+
+On the TYBA line, type `pedido 4821` and Enter. The `4821` fills `{{id}}`; the secret **never** comes by position. A dialog opens with the token field masked (with the eye to check it), *From the line:* with what you typed and *Will run* with the command, token as `••••`. **Run** executes it right away: the command with the token doesn't come back to the line in sight.
+
+TYBA records the token **redacted** in its block and its history. It only accepts a token that:
+
+- has **at least 12 characters**: below that, the fingerprint TYBA keeps to redact later could be brute-forced;
+- uses only letters, digits and `. _ ~ + / = : @ % -`, without starting with `-`, `@`, `:`, `~` or `=`: the value goes into the command unescaped, and nothing in it can be read by the shell.
+
+Otherwise, the dialog refuses and suggests the variable.
+</Tab>
+<Tab title="$API_TOKEN">
+The saved snippet:
+
+```bash
+curl -s -H "Authorization: Bearer $API_TOKEN" https://api.exemplo.dev/v1/pedidos/{{id}}
+```
+
+The name comes from the host (`api.exemplo.dev` → `API_TOKEN`). The **shell** reads the value, at run time: the token never passes through TYBA or through the line you type. Set the variable however you like, in a `direnv` `.envrc` or reading it from your password manager:
+
+```bash
+export API_TOKEN="$(op read 'op://Exemplo/api-loja/token')"
+```
+
+`pedido 4821` runs right away, with no dialog.
+</Tab>
+</Tabs>
+
+<Warning>
+**The limit TYBA doesn't control: the shell's own history.** With `{{token}}`, the command the shell receives has the token, and zsh may record it in `~/.zsh_history` (bash, in `~/.bash_history`), as it would record a `curl` typed by hand. TYBA redacts **its own** block and history, not the shell's file. To keep the token from passing through there too, use `$VARIABLE`.
+</Warning>
+
+## How to know it worked
+
+- `pedido 4821` on the TYBA line opens the token dialog (or runs right away, with the variable) and the block shows the response for order 4821.
+- The block shows the command with `[REDACTED]` in place of the token, also in output like `curl -v`'s, which echoes the header.
+- In **Settings → Terminal → Snippets**, the saved command has `{{token}}` or `$API_TOKEN`, never the value.
+- Running the full `curl` again doesn't bring back the invite: the snippet already covers that call.
+
+## Undoing "don't ask again"
+
+**Don't ask again for this command** records only the call's signature (method, host and path), never the command. The list lives in **Settings → Terminal → Snippets**, under **Never ask again**, with **Ask again**.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Snippets" icon="bookmark" href="/en/interface/command-palette#snippets">
+    Fields, alias, secret and where to edit.
+  </Card>
+  <Card title="The TYBA command line" icon="terminal" href="/en/terminal/command-line">
+    The TYBA line, where the alias becomes the command.
+  </Card>
+</CardGroup>

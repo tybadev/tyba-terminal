@@ -1,0 +1,119 @@
+---
+title: "Mac e servidor Linux: sessões no servidor pelo SSH"
+sidebarTitle: "Mac e servidor Linux"
+description: "Cadastre o servidor, instale o daemon do TYBA nele e abra abas que continuam rodando lá quando a conexão cai ou o Mac fecha. Com Tailscale por baixo, se quiser."
+---
+
+O cenário: o TYBA roda no seu Mac, e o trabalho pesado (o build, o banco, um `claude` que leva a tarde) roda num servidor Linux, `deploy@servidor`. Você quer abrir abas que vivem **no servidor**: fechar a tampa do Mac, perder o Wi-Fi ou dar ⌘Q não encerra nada, e a aba volta com a mesma tela.
+
+Quem segura isso é o **daemon do TYBA no host**: o mesmo processo que, na sua máquina, mantém os terminais vivos com o app fechado, levado ao servidor pela própria conexão SSH. A referência completa está em [Sessões no daemon do host](/pt-br/ssh/daemon-no-host).
+
+## Antes de começar
+
+- O servidor é **Linux x86_64 ou aarch64**, com `sha256sum` ou `shasum`. Servidor macOS não recebe o daemon.
+- Você entra nele por SSH com **chave** ou agente SSH. Com senha também funciona, mas a reconexão automática não (veja o fim da página).
+- Do lado de cá, o TYBA no macOS ou no Linux. No Windows, as sessões no daemon do host ainda não funcionam.
+
+<Steps>
+<Step title="Cadastre o servidor">
+Na barra lateral, abra **Conexões SSH** e clique em **Nova conexão**:
+
+| Campo | Valor |
+| --- | --- |
+| **Apelido** | `servidor` |
+| **Host** | `203.0.113.10` (ou o nome DNS do servidor) |
+| Usuário | `deploy` |
+| **Autenticação** | *Automático* (usa a chave do seu agente SSH) |
+| Integração do TYBA | ligada |
+
+Salve. O TYBA grava o host num arquivo próprio, incluído no seu `~/.ssh/config`: a partir daqui, `ssh servidor` funciona também num terminal qualquer. Ver [Hosts e grupos](/pt-br/ssh/hosts-e-grupos).
+</Step>
+<Step title="Conecte e instale o daemon">
+No cartão do host, **Conectar**. A sessão abre num workspace com o nome e a cor do host, e o pane mostra o cartão **Instalar o daemon do TYBA em servidor?**, que diz o que vai acontecer:
+
+- envia o `tyba-ptyd` (~1 MB) pela própria conexão SSH para `~/.tyba/remote-server/`. Nada é baixado no servidor;
+- confere o sha256 antes de usar, e de novo a cada conexão;
+- roda como `deploy`, sem `sudo`. Só um socket Unix: nada escuta na rede.
+
+Clique em **Instalar** (ou **Sempre neste host**, para não ser perguntado de novo). O shell segue usável enquanto você decide.
+
+{/* PRINT: guia-servidor-instalar — pane SSH em deploy@servidor com o cartão "Instalar o daemon do TYBA em servidor?", as três linhas do que acontece e os botões Instalar, Sempre neste host, Agora não, Nunca neste host.
+<Frame>![O cartão de instalação do daemon no servidor](/images/v2/guia-servidor-instalar.png)</Frame> */}
+</Step>
+<Step title="Ligue o linger, se o cartão pedir">
+Sem *linger* para o seu usuário, as sessões morrem se o servidor reiniciar, e podem morrer quando a sua última sessão SSH lá termina. O cartão avisa e mostra o comando, com **Copiar**:
+
+```bash
+loginctl enable-linger deploy
+```
+
+Rode no servidor (pode pedir `sudo`). O TYBA não liga por você.
+</Step>
+<Step title="Abra uma aba no daemon">
+Com o daemon pronto, o `⌘T` e a paleta ganham **Nova sessão no daemon de servidor** — *continua lá se a conexão cair*. Abra uma. A aba tem o glifo de servidor na cor do host.
+
+Rode algo demorado para testar:
+
+```bash
+cd ~/projetos/loja && bun run build --watch
+```
+</Step>
+</Steps>
+
+{/* PRINT: guia-servidor-nova-sessao — menu do ⌘T num workspace SSH com a opção "Nova sessão no daemon de servidor" e a dica "continua lá se a conexão cair", e embaixo uma sessão viva listada com o tamanho.
+<Frame>![A opção de nova sessão no daemon do servidor](/images/v2/guia-servidor-nova-sessao.png)</Frame> */}
+
+## Como saber que funcionou
+
+<Steps>
+<Step title="Derrube a conexão">
+Desligue o Wi-Fi por um minuto. A aba mostra **reconectando…** e *a sessão continua viva em servidor*, com a entrada travada. Ligue de novo: o TYBA reconecta sozinho (tenta por até 5 minutos, com espera crescente) e refaz a tela com o que aconteceu enquanto você estava fora.
+</Step>
+<Step title="Feche o app">
+⌘Q. Ao reabrir, a aba volta *desconectada* e religa sozinha, porque o host autentica por chave. O build continua no ponto em que estaria.
+</Step>
+<Step title="Confira do servidor">
+Em **Configurações → Integrações → Hosts SSH**, o host mostra **Daemon v…** e, em **Sessões no daemon**, a sua aba, com **Abrir**.
+</Step>
+</Steps>
+
+Para fechar a aba **sem** encerrar a sessão, clique com o botão direito nela e escolha **Desanexar**: ela volta à lista do host. Fechar a aba pelo × encerra a sessão no servidor, como uma aba local.
+
+## Um agente no servidor
+
+Na aba do daemon, rode o `claude` como em qualquer terminal. Ele roda no servidor, e o TYBA mostra o estado dele e avisa quando ele precisa de você, como faria com um agente local. O guarda-corpo vai junto: o hook `pre-push` do TYBA e a pasta do agente são instalados com o daemon. Detalhes em [Agente no servidor](/pt-br/ssh/agente-via-ssh).
+
+## Com Tailscale por baixo
+
+O TYBA não embute Tailscale nem nenhuma VPN: ele usa o `ssh` do sistema. Se o seu Mac e o servidor estão na mesma tailnet, use o nome **MagicDNS** do servidor no campo **Host** e nada mais muda:
+
+| Campo | Valor |
+| --- | --- |
+| **Apelido** | `servidor` |
+| **Host** | `servidor.tail-exemplo.ts.net` (ou só `servidor`, se o MagicDNS resolve o nome curto) |
+| Usuário | `deploy` |
+
+O que vale conferir:
+
+- **O nome resolve no Mac.** Rode `ssh deploy@servidor.tail-exemplo.ts.net` num terminal comum. Se entra, o TYBA também entra: é o mesmo `ssh`, com a mesma configuração.
+- **A autenticação.** Com chave, o TYBA reconecta sozinho. Se o servidor usa o SSH do próprio Tailscale e não pede nada ao entrar, a autenticação é *Automático* e o comportamento é o de uma chave.
+- **O encaminhamento de socket.** O TYBA fala com o daemon por um socket Unix encaminhado pelo SSH. Se o servidor recusa esse encaminhamento (`AllowStreamLocalForwarding no`), o TYBA passa por uma ponte pelo próprio `ssh`, com teto de 8 sessões por host.
+
+<Note>
+A tailnet não muda o que o daemon expõe: ele continua só com o socket Unix, sem porta na rede, na tailnet ou fora dela.
+</Note>
+
+## Se o host pede senha
+
+O TYBA não guarda nem digita senha. Num host de senha, a aba do daemon mostra *… pede senha* com **Abrir aba SSH de …**: entre por ela e abra a sessão de novo. Depois do ⌘Q, a aba espera **Reconectar**. Para a reconexão sozinha, use chave.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Sessões no daemon do host" icon="server" href="/pt-br/ssh/daemon-no-host">
+    Instalação, estados, remoção e o que o servidor pode recusar.
+  </Card>
+  <Card title="Hosts e grupos" icon="hard-drive" href="/pt-br/ssh/hosts-e-grupos">
+    O cadastro, a autenticação e o ssh digitado.
+  </Card>
+</CardGroup>

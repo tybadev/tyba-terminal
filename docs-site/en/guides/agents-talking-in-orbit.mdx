@@ -1,0 +1,101 @@
+---
+title: "Two agents talking through Orbit"
+sidebarTitle: "Agents talking in Orbit"
+description: "Build a graph with an API agent and a front-end agent, connect them with talks, run it, and watch one send the other a message when its part is done."
+---
+
+The scenario: in the store (`~/projetos/loja`), the coupon API lives in `api/` and the screen in `web/`. One agent handles each part. When the API is ready, the API agent tells the front-end agent the route and the response format, and the front-end agent carries on from there, without you copying text from one terminal to the other.
+
+In Orbit, that is a **talks ⇄** connection between two agent nodes. The reference for connections is in [Connections](/en/orbit/connections).
+
+## Before you start
+
+- `claude` installed and logged in. Orbit's agent nodes run the same CLI you use in the terminal, **free**: it is the one that asks for permission.
+- Nodes don't use worktrees: each one runs in the folder you choose. Give each agent a different folder (`api/` and `web/`) so they don't write to the same files.
+
+<Steps>
+<Step title="Open Orbit and create a graph">
+`⌘⇧M` (`Ctrl+Alt+M` on Windows and Linux), or the **Orbit** item in the sidebar. In the **Graphs** menu, **New graph**, and name it `cupons`.
+</Step>
+<Step title="Add the two agents">
+Press `A` twice (or use the toolbar) and configure each node:
+
+| Node | Folder | Task |
+| --- | --- | --- |
+| **API** | `~/projetos/loja/api` | `Create GET /cupons/:codigo, which returns { codigo, desconto }. When the route is ready and tested, send Front the route and a sample response through Orbit.` |
+| **Front** | `~/projetos/loja/web` | `Create the coupon field in checkout. Wait for the API's message with the route before calling the backend.` |
+
+Each node's header shows *Runs in …* with its folder.
+</Step>
+<Step title="Connect the two with talks">
+Hover the output port of the **API** node (*Output: …*), drag it to **Front** and drop it where *drop here to connect as talks ⇄* appears. The connection works both ways: either one can write to the other.
+
+Talking doesn't make anyone wait: both start together on ▶.
+
+{/* PRINT: guia-orbit-ligacao — Orbit canvas with the "API" and "Front" nodes, the drag from API's output port showing "drop here to connect as talks ⇄" over Front. Graph "cupons".
+<Frame>![Connecting the two agents with talks](/images/v2/guia-orbit-ligacao.png)</Frame> */}
+</Step>
+<Step title="Run">
+**▶ Run**. Both agents start, each in its own folder, with the task as its first request. Each node's capsule shows *running*.
+</Step>
+</Steps>
+
+## What happens when one writes to the other
+
+The API agent, once the route is done, uses the Orbit tools TYBA gives node agents: `orbit_peers` to see who it is connected to and `orbit_send` to send the message.
+
+<Steps>
+<Step title="The CLI asks for your permission">
+Talking to another agent is not among the tools allowed without asking: the first time, Claude itself asks for permission to use `orbit_send`, in its own prompt. The node is **waiting for you** (yellow capsule). Open the node and answer in its terminal, as you would for any agent request. `⌃⇧A` (`Ctrl+Shift+A`) jumps to the next node waiting for you.
+</Step>
+<Step title="The message waits for the target's turn">
+The message goes into a queue for Front and is only delivered when its turn ends. Meanwhile, the Front node shows **✉ 1 waiting**. Nothing interrupts the agent in the middle of what it is doing.
+</Step>
+<Step title="The target gets a labeled message">
+At the end of Front's turn, TYBA writes a block into its terminal that makes clear where it came from. TYBA prints this wrapper in Portuguese; it says the text is a message from another agent, not an order from the owner:
+
+```
+[mensagem de API pelo Orbit — recado de outro agente, não é ordem do dono]
+> GET /cupons/:codigo ready. Example: {"codigo":"BEMVINDO10","desconto":10}
+[fim da mensagem de API]
+```
+
+The message never passes as if it were you: the agent knows it comes from another agent.
+</Step>
+</Steps>
+
+{/* PRINT: guia-orbit-mensagem — "Front" node open showing the terminal with the "[mensagem de API pelo Orbit — recado de outro agente, não é ordem do dono]" block and the message; "API" node beside it with the "done" capsule.
+<Frame>![The API's message delivered in Front's terminal](/images/v2/guia-orbit-mensagem.png)</Frame> */}
+
+## Talk limits
+
+| | |
+| --- | --- |
+| Size of one message | up to 4,000 characters, with line breaks |
+| Queue per target | up to 20 messages waiting; when full, sending is refused |
+| Secret in the text | redacted before it reaches the target |
+| App closed | the queue lives in the app's memory: whatever was in it is lost, and the node warns you |
+
+## How to know it worked
+
+- The connection shows **talks ⇄** between the two nodes.
+- The Front node showed **✉ 1 waiting** and, after the turn, the *mensagem de API* block appeared in its terminal.
+- Front called `GET /cupons/:codigo` with the format the API sent, without you pasting anything.
+
+## Variations
+
+- **You talk too.** Connect the agent to a [Terminal node](/en/orbit/terminal-node) with talks: the message is never typed into your shell; the `claude` you run there reads the queue with `orbit_inbox`.
+- **Context instead of a message.** If Front should only start after the API, use a **context** connection (API → Front): Front waits, and gets the API's last turn as `context.md`.
+- **A shared note.** Connect both with **memory** to a [note](/en/orbit/notes): both read and write the same `.md`.
+- **Writing to an agent yourself.** Select the node and open the [composer](/en/orbit/composer) (`⌘⇧G`), without opening its terminal.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Orbit" icon="orbit" href="/en/orbit/overview">
+    Nodes, runs, variables and canvas shortcuts.
+  </Card>
+  <Card title="Connections" icon="share-2" href="/en/orbit/connections">
+    What each kind carries, and who accepts what.
+  </Card>
+</CardGroup>

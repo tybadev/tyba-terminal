@@ -1,0 +1,65 @@
+---
+title: "Launch config"
+description: "Guardar una disposición de pestañas y paneles, con lo que corre en cada uno, y abrir todo de una vez en un repositorio."
+---
+
+Una **launch config** es una disposición guardada: las pestañas, los paneles de cada pestaña y lo que corre en cada panel (un shell con un comando, un Claude, un Codex o una sesión SSH). Abrir la config levanta todo de una vez, en la carpeta del repositorio. Sirve para la disposición que armas todos los días: el servidor de dev en un panel, Claude en el core, Codex en los tests.
+
+Una launch config necesita un repositorio git: guarda la raíz del repo y las carpetas de los paneles a partir de ella.
+
+## Crear
+
+Hay dos caminos, los dos desde la paleta de acciones (`⌘P`; `Ctrl+Shift+P` en Windows y Linux):
+
+- **New launch config** abre el editor vacío.
+- **Save workspace as launch config** abre el editor ya con las pestañas y paneles del workspace actual.
+
+{/* PRINT: launch-editor — pantalla completa "Launch config" con el nombre "loja: feature", la carpeta ~/projetos/loja, dos pestañas ("tab 1", "tab 2"); en la pestaña 1 tres paneles (claude, codex, shell) con el de claude seleccionado y el panel de la derecha con Runs = claude, Model = Sonnet, "Folder, from the repo root" = api, "Isolate in a git worktree" apagado y el "Initial prompt" "Você cuida da API de pagamentos. Leia docs/…"; al pie "2 tabs · 4 panes · 0 with their own worktree" y los botones Save y "Save and open".
+<Frame>![El editor de launch config con tres paneles y el panel del panel seleccionado](/images/v2/launch-editor.png)</Frame> */}
+
+El editor es una pantalla completa. A la izquierda está el dibujo de las pestañas: **split right** y **split down** crean paneles, **Duplicate pane** copia el seleccionado, el divisor entre paneles cambia el tamaño y **tab** crea otra pestaña. Haz clic en un panel para elegir lo que corre en él; el panel de la derecha muestra los campos:
+
+| Campo | Qué hace |
+| --- | --- |
+| **Runs** | `shell`, `claude`, `codex` o `ssh`. El `ssh` solo se activa con un host registrado en SSH Connections. |
+| **Model** | Solo en `claude`: **Default**, Opus, Sonnet o Haiku. |
+| **Folder, from the repo root** | La subcarpeta en la que se abre el panel, por ejemplo `api`. |
+| **Isolate in a git worktree** | El panel se abre en un worktree propio. *"Reuses this pane's worktree if it already exists; creates it if missing."* |
+| **Command** | Solo en `shell`: lo que se escribe al abrir, por ejemplo `bun run dev`. |
+| **Run on open** | Solo en `shell`. *"Off, the command arrives typed and waits for your Enter."* |
+| **Initial prompt** | En `claude` y en `codex`. *"Arrives typed in the input, waiting for your enter."* |
+| **Host** | Solo en `ssh`. *"The config stores only a reference to the saved host, never the credential."* |
+
+El pie resume la disposición (*"2 tabs · 4 panes · 0 with their own worktree"*). **Save** guarda; **Save and open** guarda y ya abre.
+
+<Note>
+**El agente arranca libre, como el escrito.** El `claude` y el `codex` de una launch config piden permiso por su propio prompt (en Codex, también por su sandbox), una sola vez. TYBA observa y rechaza el push a `main`/`master` y el merge de PR, como en cualquier sesión de agente.
+</Note>
+
+<Warning>
+**El prompt inicial se guarda tal como lo escribiste.** Si parece contener una credencial, TYBA avisa antes de guardar (*"The prompt for api looks like it holds a credential. It will be stored exactly as you wrote it."*) y pide **Save anyway**. Pon el secreto en una variable de entorno, no en el prompt.
+</Warning>
+
+## Abrir
+
+- Desde la paleta: las configs guardadas aparecen en el grupo **Open launch config**.
+- En **Settings → Agents → Launch shortcuts**: **Open**, **Edit** y **Delete** en cada una.
+
+Abrir crea un workspace con las pestañas y los paneles de la config. Si ya está abierta, TYBA va al workspace de ella en lugar de crear otro. Cuando un panel no arranca, el resto se abre igual y el aviso dice cuántos quedaron afuera (*"loja: feature opened, but 1 pane failed to start"*).
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Claude Code y Codex" icon="bot" href="/es/agente/claude-code-y-codex">
+    Las otras formas de abrir un agente.
+  </Card>
+  <Card title="Worktrees" icon="git-branch" href="/es/git/worktrees">
+    Lo que cambia cuando el panel está aislado.
+  </Card>
+  <Card title="Tres agentes en paralelo" icon="columns-3" href="/es/guias/tres-agentes-en-paralelo">
+    Una guía con varios agentes al mismo tiempo.
+  </Card>
+  <Card title="Paleta de comandos" icon="command" href="/es/interfaz/paleta-de-comandos">
+    Dónde están las acciones de launch config.
+  </Card>
+</CardGroup>

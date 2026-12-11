@@ -1,0 +1,69 @@
+---
+title: "Uso y contexto"
+description: "Cómo TYBA lee el uso de Claude por la statusline sin borrar la tuya, dónde aparecen el contexto, los tokens y el costo, y los avisos de límite y de falla."
+---
+
+En las sesiones de Claude, TYBA sabe cuánto del contexto ya se usó, cuántos tokens y cuánto costó el turno, y cuánto de tu ventana de uso de la cuenta ya se fue. Todo eso viene de la **statusline** de Claude Code, sin cambiar la que ya tienes.
+
+## Cómo TYBA lee el uso
+
+Claude Code ejecuta un comando de statusline después de cada mensaje del asistente, con un JSON en el stdin, y muestra lo que el comando imprime en su pie. En las sesiones de Claude que abre TYBA, y en el `claude` escrito en un panel con la integración del shell, ese comando es `tyba _statusline`. Hace dos cosas:
+
+1. **Le manda los números al core** por el socket de la sesión: el modelo, el contexto en %, los tokens, el costo, la duración, las líneas agregadas y quitadas y las ventanas de límite. Solo números y el nombre del modelo: nunca el prompt, la carpeta, la ruta del transcript ni el id de la sesión.
+2. **Imprime la línea del pie.** Si ya tenías una statusline (en `~/.claude/settings.json` o en la configuración del proyecto), corre con el mismo stdin y es ella la que aparece, con tu `padding` y tu `refreshInterval`. Sin statusline tuya, sale la línea mínima de TYBA:
+
+```text
+Opus 5.5 · ctx 13%
+```
+
+Tu statusline no cambia de lugar ni de archivo: TYBA no reescribe tu configuración, solo pasa la suya en la línea de comando de la sesión. Tampoco traba nunca a Claude: tu statusline tiene 5 segundos, el envío al core tiene 800 ms, y una falla se vuelve una línea vacía.
+
+<Note>
+El uso viene solo de Claude Code. Codex no tiene statusline, así que las sesiones de Codex no muestran contexto ni avisan del límite.
+</Note>
+
+Los números viven en la memoria de la sesión y desaparecen con ella; nada de eso va a la base de datos de TYBA.
+
+## Dónde aparecen
+
+{/* PRINT: uso-linha-do-agente — cajón de la sesión en la pestaña Agents, la tarjeta de la sesión de claude en ~/projetos/loja con la línea de uso "Opus 5.5 — context 13%, 48K tokens, $0.42, 4m12s".
+<Frame>![La línea de uso de una sesión de Claude en el cajón de Agents](/images/v2/uso-linha-do-agente.png)</Frame> */}
+
+- **En el cajón del agente**, pestaña **Agents**: la tarjeta de la sesión recibe la línea de uso, por ejemplo *"Opus 5.5 — context 13%, 48K tokens, $0.42, 4m12s"*. Solo entra lo que Claude mandó.
+- **En el resumen del turno**: la duración, los tokens y el costo de ese turno. Ver [Turno, cola y Hand off to…](/es/agente/turno-cola-y-handoff).
+- **En Orbit**: el **⋯** del nodo de agente muestra el modelo, el contexto y las líneas agregadas y quitadas.
+
+## El aviso de límite
+
+Claude informa cuánto de la ventana de **5 horas** y de la de **7 días** de tu cuenta ya se usó. Cuando una de ellas llega al **85%**, TYBA avisa una vez:
+
+> **5h limit at 87%, resets at 18:00**
+
+En la ventana de 7 días el aviso trae la fecha (*"7-day limit at 90%, resets 10/14 18:00"*). El aviso es de la cuenta, no de la sesión: con cuatro sesiones abiertas, sale una sola vez. No se repite con cada mensaje; vuelve a valer cuando el uso baja del 85% o cuando la ventana se reinicia.
+
+El aviso también entra en las [notificaciones](/es/agente/notificaciones) de la app, y se apaga en **Settings → Notifications → When to notify**, en la línea **Usage limit is close** (*"At 85% of the 5-hour window."*).
+
+## Cuando el agente se detiene con un error
+
+Si el turno termina por un error de la API (límite alcanzado, sobrecarga, falla de red de Claude), TYBA muestra un aviso que se queda hasta que lo cierras:
+
+> **The agent stopped: limite de uso atingido**
+
+El título es de la app, pero el motivo viene del core y siempre en portugués: *limite de uso atingido* (límite de uso alcanzado), *API sobrecarregada* (API sobrecargada), *falha de autenticação* (falla de autenticación), *erro no servidor da API* (error en el servidor de la API) y otros; lo que no reconoce se vuelve *erro da API* (error de la API). El detalle dice de qué sesión vino. La [cola de prompts](/es/agente/turno-cola-y-handoff#la-cola-de-prompts) de esa sesión se pausa junto (*"Paused: failure"*) y solo avanza cuando la reanudas.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Notificaciones" icon="bell" href="/es/agente/notificaciones">
+    Los avisos del agente y cómo apagar cada uno.
+  </Card>
+  <Card title="Turno, cola y Hand off to…" icon="list-ordered" href="/es/agente/turno-cola-y-handoff">
+    El resumen del último turno.
+  </Card>
+  <Card title="Hooks" icon="webhook" href="/es/agente/hooks">
+    El otro canal por el que TYBA observa al agente.
+  </Card>
+  <Card title="Estadísticas" icon="chart-bar" href="/es/agente/estadisticas">
+    El historial de uso de las sesiones.
+  </Card>
+</CardGroup>
