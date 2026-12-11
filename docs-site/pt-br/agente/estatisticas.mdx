@@ -1,14 +1,15 @@
 ---
 title: "Estatísticas de agentes"
 sidebarTitle: "Estatísticas"
-description: "Quantas aprovações os agentes pediram, quantas você teve de decidir, e quanto tempo levou até você decidir."
+description: "O que os agentes pediram permissão para fazer, quanto disso foi negado, e em quais sessões."
 ---
 
-O TYBA já gravava dois acervos que ninguém olhava: cada pedido de aprovação — com comando, risco, decisão e os horários do pedido e da resolução — e cada comando executado, com código de saída e duração.
+O TYBA grava cada pedido de permissão que vê o agente fazer — com comando, risco e o que aconteceu — e cada comando executado, com código de saída e duração. A tela junta os dois para responder **o que os agentes andaram pedindo e quanto disso foi barrado**.
 
-A pergunta que eles respondem não é "qual comando eu mais uso". É **quanto os agentes custam da sua atenção**.
+Abre pela paleta de ações, em *Estatísticas de agentes*.
 
-Abre pela paleta de comandos, em *Estatísticas de agentes*.
+{/* PRINT: estatisticas — Estatísticas de agentes no tema claro, período 30 dias, cartões Aprovações pedidas e Negadas com números fictícios, tabela de comandos com bun test, git push e cargo build
+<Frame>![Estatísticas de agentes](/images/v2/estatisticas.png)</Frame> */}
 
 <Note>
 **Só leitura.** Nada nesta tela executa, re-roda ou apaga. É um retrato do que já aconteceu.
@@ -18,23 +19,22 @@ Abre pela paleta de comandos, em *Estatísticas de agentes*.
 
 | | |
 | --- | --- |
-| **Aprovações pedidas** | Tudo que passou pelo gate no período |
-| **Auto-aprovadas** | Risco verde, ou algo já liberado antes naquela sessão |
-| **Decididas por humano** | Alguém teve de parar e olhar |
-| **Negadas** | Você disse não |
-| **Tempo mediano até decidir** | Quanto o agente ficou parado esperando você |
+| **Aprovações pedidas** | Os pedidos de permissão do agente no período — os do próprio CLI que o TYBA percebe pelos hooks e as recusas do [guarda-corpo](/pt-br/seguranca/classificacao-de-risco) |
+| **Negadas** | Quantos desses não passaram, com a porcentagem do total |
 
-O tempo mediano é o número que muda decisão: se ele cresce, o agente está bloqueado mais tempo do que você imagina, e vale rever o que está caindo no gate.
+<Note>
+Quem pergunta é o próprio CLI (veja [Claude Code e Codex](/pt-br/agente/claude-code-e-codex)), então o TYBA não tem como saber o que foi aprovado automaticamente nem quanto você demorou para decidir. Esses cartões existiam no tempo em que o TYBA mostrava o próprio card de aprovação e saíram no 2.0.
+</Note>
 
 ## As tabelas
 
-**Comandos mais pedidos pelo agente** — com o risco de cada um e a taxa com que ele é aprovado. Um comando pedido toda hora e sempre aprovado é candidato a regra; um pedido toda hora e às vezes negado é o que merece atenção.
+**Comandos mais pedidos pelo agente** — com quantos pedidos, o risco de cada um e a taxa de aprovação. Um comando que volta toda hora e às vezes é negado é o que merece atenção.
 
 **Sessões de agente** — quantos comandos rodaram, quantas aprovações passaram por ali e quanto tempo a sessão durou.
 
 ## Filtros
 
-Período de **7 dias**, **30 dias** ou **tudo**, e por **repositório** — porque o agente que trabalha num repo com muita escrita se comporta diferente do que só lê.
+Período de **7 dias**, **30 dias** ou **Tudo**, e por **repositório** (*Todos os repos* por padrão). **Atualizar** relê os números sem fechar a tela.
 
 ## Veja também
 

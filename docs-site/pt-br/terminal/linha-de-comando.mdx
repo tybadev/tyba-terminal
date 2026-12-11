@@ -8,19 +8,30 @@ Ajuda de digitação — sugestão em cinza, lista enquanto você escreve — **
 A saída é não deixar o shell desenhar a linha. É isso que a **linha de comando do TYBA** faz: o `PS1` sai da tela e a caixa onde você digita passa a ser do app.
 
 <Note>
-**Vem ligada.** Instalação nova já abre com ela. Para desligar, use **Configurações → Terminal → Digitar → Linha de comando do TYBA**, na chave *Usar a linha do TYBA*. A escolha vale para sessões **novas** — o modo entra no nascimento do shell, então a sessão já aberta segue como está.
+**Vem ligada.** Instalação nova já abre com ela. A chave fica em **Configurações → Terminal → Digitar → Linha de comando do TYBA**, e vale para as sessões **novas**. Para ligar ou desligar **na sessão aberta**, sem abrir outra, use `⌘⇧L` (`Ctrl+Shift+L` no Windows e no Linux) — na lista de atalhos ele aparece como *Usar a linha do TYBA*.
 </Note>
+
+{/* PRINT: linha-de-comando — pane de shell com a linha do TYBA em foco, `git sw` digitado, sugestão em cinza completando `itch` e a lista aberta com o grupo Subcomandos e o rodapé "Tab completa · ↑↓ escolhe · Esc fecha"; blocos fictícios em ~/projetos/api acima
+<Frame>![A linha de comando do TYBA com a lista de sugestões](/images/v2/linha-de-comando.png)</Frame> */}
 
 ## O que você ganha
 
 | | |
 | --- | --- |
-| **Sugestão em cinza** | O resto de um comando que você já rodou aparece à frente do cursor. `Tab` ou `→` aceita. |
+| **Sugestão em cinza** | O resto de um comando que você já rodou aparece à frente do cursor. `Tab` ou `→` no fim da linha aceita. |
 | **Completar comandos** | Desde a primeira letra, não só o que você repete — veja abaixo. |
-| **Histórico e snippets na própria linha** | `↑` e `↓` percorrem a lista sem abrir nada. Snippets aparecem marcados. |
+| **Histórico e snippets na própria linha** | `↑` com a lista fechada abre o histórico, já filtrado pelo que você digitou e com o mais recente escolhido. `↓` abre a lista de sugestões. Snippets aparecem marcados. |
 | **Caminhos do diretório atual** | Arquivos e pastas de onde você está também completam. |
-| **Edição de verdade** | Um comando longo se edita como texto, não como linha de terminal. |
+| **Edição de verdade** | Um comando longo se edita como texto. `Shift+Enter` quebra a linha; num rascunho de várias linhas, `↑` e `↓` andam entre elas. |
+| **Aviso de comando incompleto** | Aspas abertas ou uma `\` no fim da linha: a linha avisa que o shell ainda espera o resto, e você continua ali mesmo (`Ctrl+C` cancela). |
 | **Blocos de comando** | Cada comando vira um cartão — veja [blocos de comando](/pt-br/terminal/blocos-de-comando). |
+
+Na lista, `Tab` aplica o item escolhido, `↑`/`↓` escolhem e `Esc` fecha. Dois ajustes ficam em **Configurações → Terminal → Digitar**:
+
+| Linha | O que faz |
+| --- | --- |
+| **Abrir sugestões sozinho** | A lista abre depois do espaço num comando conhecido. Desligado, só com `Tab` ou `↓`. |
+| **Mostrar quantas vezes você usou** | O número de usos aparece ao lado de cada item que veio do seu histórico. |
 
 ## Completar comandos
 
@@ -39,13 +50,19 @@ A ordem não é alfabética. O que você usa mais, e usou há menos tempo, sobe.
 A primeira palavra vem de duas fontes porque nenhuma das duas sozinha basta. O app lê o `$PATH` do disco, que não custa nada ao shell. Mas `nvm`, `asdf` e `direnv` reescrevem o `$PATH` **depois** que a sessão nasce, e alias e função não existem em disco — esses o próprio shell informa, por sessão. O resultado é a lista que você veria digitando no seu terminal, não a que o app imaginaria.
 </Note>
 
-`⌘L` (`Ctrl+Alt+L` fora do macOS) limpa a tela sem fechar a sessão.
+`⌘L` (`Ctrl+Alt+L` fora do macOS) limpa a tela sem fechar a sessão. Com a linha em foco, `Ctrl+L` faz o mesmo. Nos dois casos a lista de blocos vai junto, como no [`clear`](/pt-br/terminal/blocos-de-comando).
 
-## O histórico que você já tem
+## O histórico
 
-Na primeira vez, o TYBA **importa o histórico do seu shell** — zsh, bash e fish — para a sugestão nascer sabendo o que você roda, em vez de esperar você digitar tudo de novo.
+O que você roda na linha entra no histórico do TYBA, que alimenta a sugestão e a [paleta de comandos](/pt-br/interface/paleta-de-comandos). Ele mora em **Configurações → Terminal → Histórico**:
 
-É só leitura: os arquivos de histórico do seu shell não são alterados. Para procurar dentro dele com escopo e filtro, veja a [paleta de comandos](/pt-br/interface/paleta-de-comandos).
+| Linha | O que faz |
+| --- | --- |
+| **Guardar os comandos** | Ligado por padrão. Chaves e tokens são redigidos antes de gravar, e comando que começa com espaço não entra. |
+| **Trazer o histórico do shell** | O botão **Importar** lê o histórico que você já tem — zsh, bash e fish — para a sugestão nascer sabendo o que você roda. A linha mostra quantos comandos achou em cada arquivo. Reimportar não duplica. |
+| **Apagar o histórico** | De todos os repositórios. Não dá para desfazer. |
+
+O import é só leitura: os arquivos de histórico do seu shell não são alterados.
 
 ## Quem recebe a tecla
 
@@ -53,8 +70,8 @@ A linha do TYBA **não** é sempre a dona do teclado, e isso é correção, não
 
 | Situação | Quem recebe |
 | --- | --- |
-| App de tela cheia (`vim`, `htop`, `less`) | O terminal, cru |
-| Comando em execução | O terminal, cru |
+| App de tela cheia (`vim`, `htop`, `less`) | O terminal, cru. A linha mostra *"nvim está no controle — o teclado é dele"*. |
+| Comando em execução | O terminal, cru. A linha mostra *"Comando rodando — o teclado é do terminal"*. |
 | Shell parado no prompt | **A linha do TYBA** |
 
 `Ctrl+C`, `Ctrl+D` e `Ctrl+Z` vão para o processo mesmo com a linha em foco — são sinais, não texto. `Ctrl+C` também limpa a caixa, que é o que você espera dele.
@@ -69,7 +86,7 @@ Enquanto um comando roda, a seta para cima e para baixo **não** vai para o prog
 **`Alt+~` dentro do terminal devolve o prompt do shell na hora**, sem fechar a sessão nem perder o que está rodando.
 </Warning>
 
-É a válvula de escape, e ela existe porque a heurística pode falhar num shell com configuração exótica. Para voltar de vez, desligue a chave nas Configurações — as sessões já abertas seguem como estão até você abrir outra.
+É a válvula de escape, e ela existe porque a heurística pode falhar num shell com configuração exótica. `⌘⇧L` faz o mesmo pela linha do TYBA. Para voltar de vez, desligue a chave nas Configurações — as sessões já abertas seguem como estão até você abrir outra.
 
 ## Onde funciona
 
@@ -77,7 +94,7 @@ Enquanto um comando roda, a seta para cima e para baixo **não** vai para o prog
 | --- | --- |
 | **zsh e bash** | Sim, com [shell integration](/pt-br/terminal/shell-integration) ligada — é ela que avisa ao app onde o prompt começa e termina. |
 | **fish, nu, PowerShell, cmd** | Não. A sessão funciona normalmente, com o prompt do shell. |
-| **Sessões SSH** | Não. O shell é do outro lado, e o TYBA não escreve na máquina remota. |
+| **Sessões SSH** | Sim, com a [Integração do TYBA](/pt-br/ssh/hosts-e-grupos) do host ligada e zsh ou bash no servidor. Nada do TYBA fica no servidor depois que a sessão sobe. |
 | **Sessões de agente** | Não se aplica — ali a caixa de texto é o [composer](/pt-br/agente/composer). |
 
 Sem os marcadores da shell integration não há como saber que o shell está no prompt. Nesse caso o TYBA **degrada para o terminal clássico** em vez de adivinhar.
@@ -95,6 +112,6 @@ Sem os marcadores da shell integration não há como saber que o shell está no 
     Histórico e snippets também vivem lá, sem depender desta página.
   </Card>
   <Card title="Configurações do usuário" icon="sliders" href="/pt-br/configuracao/usuario">
-    Onde mora a chave, e o resto da seção Code.
+    Onde mora a chave, e o resto da seção Terminal.
   </Card>
 </CardGroup>

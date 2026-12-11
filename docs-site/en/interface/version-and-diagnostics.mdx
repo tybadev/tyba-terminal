@@ -24,26 +24,32 @@ The action palette (`⌘P` / `Ctrl+Shift+P`) and the account menu, on the avatar
 
 ## What the screen shows
 
-| Field | What it is |
-| --- | --- |
-| **Version** | The TYBA version you are running. Below it, whether a newer one exists |
-| **Commit** | The exact commit this binary was built from. Click it and it opens on GitHub |
-| **Commit date** | When that commit was made — not when you installed |
-| **Platform** | System and architecture (`macOS · aarch64`, `Linux · x86_64`) |
-| **Webview** | Version of the engine that draws the interface |
+{/* PRINT: configuracoes-sobre — Settings › About in the light theme, Version card with "TYBA 2.0.0" and "It's the latest.", Diagnostics line with a fictitious commit (a3f19c0) and the Copy button, Project group below
+<Frame>![Settings › About](/images/v2/configuracoes-sobre.png)</Frame> */}
 
-The commit is the field that settles most bug reports. **The version number does not move between releases**: every build made during the `0.3.0` cycle calls itself `0.3.0`. The commit is what tells them apart — and if you built from source, it is the only thing that identifies what you have on your machine.
+There are two groups.
+
+**Version**
+
+| Line | What it is |
+| --- | --- |
+| **TYBA {version}** | The version you're running. Below it, *It's the latest.* or *Version X is out*. Next to it, **Check for updates** (asks again right away) and **See what changed** (opens the changelog). |
+| **Diagnostics** | *Build {commit} on {platform}* — the exact commit this binary was built from, and the system with its architecture (`macOS · aarch64`, `Linux · x86_64`). Clicking the commit opens it on GitHub. Next to it, **Copy**. |
+
+**Project**: open source and its license, the **Documentation** and **What changed**, each with **Open**.
+
+The commit is what settles most bug reports. **The version number does not move between releases**: every build made during the `2.0.0` cycle calls itself `2.0.0`. The commit is what tells them apart — and if you built from source, it is the only thing that identifies what you have on your machine.
 
 <Note>
-If TYBA was built from a source tarball with no git history, **Commit** and **Commit date** show `—`. That is not an error: that build has no such information to give.
+If TYBA was built from a source tarball with no git history, the line shows the version in place of the commit (`2.0.0 (release)`) and the copied block leaves out the `commit` line. That is not an error: that build has no such information to give.
 </Note>
 
 ## Copy diagnostics
 
-The **Copy diagnostics** button puts a ready-to-paste block on your clipboard:
+The **Copy** button, on the Diagnostics line, puts a ready-to-paste block on your clipboard:
 
 ```
-TYBA 0.3.0
+TYBA 2.0.0
 commit 710d7f1 (07/24/2026)
 macOS · aarch64
 webview 21624.2.5.11.4
@@ -56,7 +62,7 @@ locale en
 
 ## When a new version is out
 
-The version card swaps its bottom line for *Version X is out* and a **See what changed** button appears, opening the changelog in your browser.
+The card's bottom line changes to *Version X is out* and the **See what changed** button is highlighted; it opens the changelog in your browser. A notice also shows up in the corner of the window.
 
 <Warning>
 TYBA **never downloads or installs an update on its own**. It tells you and opens the changelog; downloading the new version is your call, on the [download page](https://www.tyba.dev/en/download).

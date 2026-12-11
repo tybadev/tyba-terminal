@@ -27,7 +27,10 @@ From then on the tunnel opens on **every** connection to that host — through T
 
 ## The panel
 
-In an SSH session, the tunnels icon opens the panel beside the terminal. Each tunnel shows its kind, its path and a state dot:
+The session's tunnels live on the **Services and ports** screen, **Tunnels** section (the plug icon in the header). In an SSH session it shows that host's tunnels; in a local session, it tells you tunnels belong to SSH sessions. Each tunnel shows its kind, its path and a state dot:
+
+{/* PRINT: tuneis-servicos — Services and ports screen on the Tunnels section, in an SSH session on the fictitious host "prod-api": a green -L 127.0.0.1:5432 → localhost:5432 tunnel and a red -R one with the reason and "Try again"
+<Frame>![Tunnels section of the Services and ports screen, with one tunnel up and one that failed](/images/v2/tuneis-servicos.png)</Frame> */}
 
 | Dot | Means |
 |---|---|

@@ -3,80 +3,114 @@ title: "Atajos de teclado"
 description: "La lista completa, lo que se puede remapear, y la trampa del conflicto silencioso."
 ---
 
-Todos los atajos de abajo funcionan con la ventana de TYBA en foco. No hay menú nativo del sistema ni atajo global — nada se dispara con la app en segundo plano.
+Todos los atajos de abajo funcionan con la ventana de TYBA en foco. No hay atajo global — nada se dispara con la app en segundo plano.
 
-Para verlos y cambiarlos: **Settings → Shortcuts** (`⌘,` en macOS, `Ctrl+,` en Windows y Linux).
+Para verlos y cambiarlos: **Settings → Shortcuts** (`⌘,` en macOS, `Ctrl+,` en Windows y Linux). En macOS, **Tyba → Shortcuts** en la barra de menú abre la misma lista en una columna junto a la terminal, solo para consulta.
+
+{/* PRINT: configuracoes-atalhos — Settings › Shortcuts en el tema claro, grupos General y Sessions a la vista, enlace "restore defaults" arriba, una fila en "recording…"
+<Frame>![Settings › Shortcuts](/images/v2/configuracoes-atalhos.png)</Frame> */}
 
 <Note>
-En Windows y Linux el default es `Ctrl+Shift+…`. Eso es deliberado: `Ctrl+C` y `Ctrl+V` **siguen siendo del shell** — interrumpir un proceso importa más que copiar.
+En Windows y Linux el default es `Ctrl+Shift+…` o `Ctrl+Alt+…`. Eso es deliberado: `Ctrl+C` y `Ctrl+V` **siguen siendo del shell** — interrumpir un proceso importa más que copiar.
 </Note>
+
+Las tablas siguen los grupos de la pantalla de Shortcuts. La app no tiene interfaz en español: con el sistema en español aparece en inglés, así que cada acción va con el nombre que verás en pantalla.
 
 ## General
 
 | Acción | macOS | Windows / Linux |
 | --- | --- | --- |
-| Paleta de comandos | `⌘P` | `Ctrl+Shift+P` |
-| Paleta de sesiones | `⌘⇧P` | `Ctrl+Alt+Shift+P` |
-| Historial de comandos | `⌘R` | `Ctrl+Shift+R` |
+| Actions palette | `⌘P` | `Ctrl+Shift+P` |
+| Sessions palette | `⌘⇧P` | `Ctrl+Alt+Shift+P` |
+| Command history | `⌘R` | `Ctrl+Shift+R` |
 | Snippets | `⌘⇧R` | `Ctrl+Alt+Shift+R` |
-| Alternar la sidebar | `⌘B` | `Ctrl+Shift+B` |
+| Toggle panel (la sidebar) | `⌘B` | `Ctrl+Shift+B` |
+| Files (el panel de la sesión) | `⌘⇧E` | `Ctrl+Shift+E` |
+| Go to file | `⌘E` | `Ctrl+Alt+E` |
+| Clear screen | `⌘L` | `Ctrl+Alt+L` |
 | Settings | `⌘,` | `Ctrl+,` |
+| Rich Input | `⌘⇧G` | `Ctrl+Shift+G` |
+| Use the TYBA line | `⌘⇧L` | `Ctrl+Shift+L` |
+| Toggle Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
 
-## Sesiones
+<Note>
+**Clear screen** manda `clear` al shell, y por eso se lleva los bloques. Con un comando corriendo no hace nada: el `clear` se volvería texto en la entrada del programa. **Use the TYBA line** enciende y apaga la [línea de comandos](/es/terminal/linea-de-comandos) en la sesión abierta, sin sesión nueva.
+</Note>
 
-| Acción | macOS | Windows / Linux |
-| --- | --- | --- |
-| Nueva sesión | `⌘N` | `Ctrl+Shift+N` |
-| Nueva sesión en worktree | `⌘⇧T` | `Ctrl+Alt+Shift+T` |
-| Nueva ventana | `⌘⇧N` | `Ctrl+Alt+Shift+N` |
-| Abrir la carpeta del proyecto | `⌘O` | `Ctrl+Shift+O` |
-
-## Pestañas y workspaces
+## Sessions
 
 | Acción | macOS | Windows / Linux |
 | --- | --- | --- |
-| Nueva pestaña | `⌘T` | `Ctrl+Shift+T` |
-| Pestaña anterior | `⌘⇧←` | `Ctrl+PgUp` |
-| Pestaña siguiente | `⌘⇧→` | `Ctrl+PgDn` |
-| Ir a la pestaña N | `⌘1`…`⌘9` | `Alt+1`…`Alt+9` |
-| Workspace anterior | `⌘⇧↑` | `Ctrl+Shift+↑` |
-| Workspace siguiente | `⌘⇧↓` | `Ctrl+Shift+↓` |
+| New session | `⌘N` | `Ctrl+Shift+N` |
+| New isolated worktree session | `⌘⇧T` | `Ctrl+Alt+Shift+T` |
+| New window | `⌘⇧N` | `Ctrl+Alt+Shift+N` |
+| Open project folder | `⌘O` | `Ctrl+Shift+O` |
 
-## Paneles
+## Tabs
 
 | Acción | macOS | Windows / Linux |
 | --- | --- | --- |
-| Split a la derecha | `⌘D` | `Ctrl+Shift+E` |
-| Split abajo | `⌘⇧D` | `Ctrl+Shift+D` |
-| Cerrar el panel | `⌘W` | `Ctrl+Shift+W` |
-| Panel siguiente | `⌘]` | `Ctrl+Tab` |
-| Panel por dirección | `⌘⌥` + flechas | `Ctrl+Alt` + flechas |
-| Redimensionar | `⌘⌃` + flechas | `Ctrl+Alt+Shift` + flechas |
-| Maximizar / restaurar panel | `⌘⇧↩` | sin atajo |
-| Intercambiar con el panel en una dirección | `⌘⌥⇧` + flechas | sin atajo |
-| Volver al panel anterior | `⌘⌥[` | sin atajo |
+| New tab | `⌘T` | `Ctrl+Shift+T` |
+| Close pane | `⌘W` | `Ctrl+Shift+W` |
 
-## Orbit
+## Panes
 
 | Acción | macOS | Windows / Linux |
 | --- | --- | --- |
-| Alternar Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
+| Split right | `⌘D` | `Ctrl+Alt+D` |
+| Split down | `⌘⇧D` | `Ctrl+Shift+D` |
+| Maximize / restore pane | `⌘⇧↩` | sin atajo |
+| Swap with the pane on the left / right / above / below | `⌘⌥⇧` + flechas | sin atajo |
+| Back to the previous pane | `⌘⌥[` | sin atajo |
 
-Los atajos dentro del canvas están en [Orbit](/es/orbit/vision-general#atajos-del-canvas).
+<Note>
+En Windows y Linux, maximizar, intercambiar y volver al panel anterior **vienen sin atajo**: `Ctrl+Alt+[` es el `AltGr+[` de los teclados europeos, `Alt+Shift` + flechas es del editor y de muchas TUIs, y `Ctrl+Shift+Enter` es el salto de línea del agente. Elige los tuyos en **Settings → Shortcuts**; mientras tanto, maximizar e intercambiar están en el menú contextual del panel.
+</Note>
+
+## Navigation
+
+| Acción | macOS | Windows / Linux |
+| --- | --- | --- |
+| Previous session | `⌘⇧↑` | `Ctrl+Shift+↑` |
+| Next session | `⌘⇧↓` | `Ctrl+Shift+↓` |
+| Next agent waiting | `⌘⇧A` | `Ctrl+Alt+Shift+A` |
+| Previous tab | `⌘⇧←` | `Ctrl+PgUp` |
+| Next tab | `⌘⇧→` | `Ctrl+PgDn` |
+| Back to previous tab | `⌘[` | `Alt+[` |
+| Next pane | `⌘]` | `Ctrl+Tab` |
+| Pane left / right / up / down | `⌘⌥` + flechas | `Ctrl+Alt` + flechas |
+
+**Next agent waiting** abre y cierra la cola **Agents**, la misma de la etiqueta con el badge en la sidebar.
+
+<Note>
+**Dentro del editor de código, `⌘[` quita sangría** (en Windows y Linux, `Alt+[` también va al editor). Ahí, para volver de pestaña, usa `⌘⌥←` (`Ctrl+Alt+←`). La pantalla de Shortcuts muestra los dos, el segundo marcado **in editor**.
+</Note>
 
 ## Terminal
 
 | Acción | macOS | Windows / Linux |
 | --- | --- | --- |
-| Copiar la selección | `⌘C` | `Ctrl+Shift+C` |
-| Pegar | `⌘V` | `Ctrl+Shift+V` |
-| Seleccionar todo | `⌘A` | `Ctrl+Shift+A` |
-| Buscar | `⌘F` | `Ctrl+Shift+F` |
-| Composer (rich input) | `⌘⇧G` | `Ctrl+Shift+G` |
+| Copy selection | `⌘C` | `Ctrl+Shift+C` |
+| Paste | `⌘V` | `Ctrl+Shift+V` |
+| Search in terminal | `⌘F` | `Ctrl+Shift+F` |
+| Select all | `⌘A` | `Ctrl+Shift+A` |
 
 <Note>
 `⌘C` solo copia **cuando hay selección**. Sin selección, pasa directo al shell y sigue interrumpiendo el proceso, como esperas.
 </Note>
+
+## Con Orbit abierto
+
+El teclado es del canvas. De los atajos de la app solo valen los que no tocan la rejilla de terminales escondida debajo:
+
+| Acción | En Orbit |
+| --- | --- |
+| Toggle Terminal / Orbit | vuelve a la Terminal |
+| Rich Input (`⌘⇧G`) | abre el [compositor](/es/orbit/compositor) |
+| Split down (`⌘⇧D`) | enciende el [Design Mode](/es/orbit/design-mode) del nodo Navegador seleccionado |
+| New window | abre otra ventana |
+
+Los atajos dentro del canvas están en [Orbit](/es/orbit/vision-general#atajos-del-canvas).
 
 ## En los diálogos
 
@@ -87,17 +121,17 @@ Los atajos dentro del canvas están en [Orbit](/es/orbit/vision-general#atajos-d
 
 ## La barra de menú, en macOS
 
-TYBA dibuja su propia barra de menú — **Tyba, Archivo, Editar, Ver, Sesión, Ventana y Ayuda** — y los atajos que aparecen ahí son los mismos de esta página: la barra lee tu configuración, no una segunda tabla. Remapear un atajo cambia lo que muestra el menú.
+En macOS TYBA arma la barra de menú nativa — **Tyba, File, Edit, View, Session, Window y Help** — y los atajos que aparecen ahí son los mismos de esta página: la barra lee tu configuración, no una segunda tabla. Remapear un atajo cambia lo que muestra el menú.
 
 <Note>
 **En Windows y Linux no hay barra de menú.** Ambas plataformas corren con la barra de título propia de TYBA, y no hay dónde dibujarla. No se pierde nada: todo lo que está en el menú tiene atajo o vive en la paleta.
 </Note>
 
-Los atajos de terminal — copiar, pegar, buscar, seleccionar todo — **no** entran en el menú a propósito. En macOS, un acelerador de menú lo consume el sistema antes de llegar a la terminal: poner `⌘C` ahí apagaría la tecla dentro de la sesión.
+Los atajos de terminal — copiar, pegar, buscar, seleccionar todo — y el volver de pestaña (`⌘[`) **no** llevan acelerador en el menú a propósito. En macOS, un acelerador de menú lo consume el sistema antes de llegar a la terminal: poner `⌘C` ahí apagaría la tecla dentro de la sesión.
 
 ## Remapear
 
-**Settings → Shortcuts.** Haz clic en el atajo, pulsa la combinación nueva, listo. `Esc` cancela la captura.
+**Settings → Shortcuts.** Haz clic en el atajo, pulsa la combinación nueva, listo. `Esc` cancela la captura. **restore defaults**, arriba de la lista, vuelve todos los atajos al de fábrica de una vez.
 
 Mientras grabas, los atajos de la app quedan apagados — si no, la combinación que estás escribiendo dispararía la acción en vez de grabarse.
 
@@ -107,11 +141,15 @@ Mientras grabas, los atajos de la app quedan apagados — si no, la combinación
 Si un atajo "desapareció" después de que tocaste algo, busca un duplicado.
 </Warning>
 
-Una combinación inválida vuelve al default. Si la configuración entera se corrompe, todo vuelve a los defaults — no te quedas trabado sin atajos.
+Lo que cambias va a la sección `[keybindings]` de `~/.tyba/config.toml`, solo con los atajos que se salen del default — el mismo archivo sirve en Mac y en PC. Ver [Configuración de usuario](/es/referencia/config-de-usuario).
 
-<Note>
-**No hay botón de "restaurar defaults"** ni por atajo ni general.
-</Note>
+```toml
+[keybindings]
+paletteActions = "meta+shift+k"
+paneZoom = "ctrl+alt+z"
+```
+
+Una combinación inválida vuelve al default, con un aviso por entrada. Si la configuración entera se corrompe, todo vuelve a los defaults — no te quedas trabado sin atajos.
 
 ## Los que no se pueden remapear
 
@@ -119,8 +157,9 @@ Una combinación inválida vuelve al default. Si la configuración entera se cor
 | --- | --- | --- |
 | Ir a la pestaña N | `⌘1`…`⌘9` | `Alt+1`…`Alt+9` |
 | Redimensionar el panel | `⌘⌃` + flechas | `Ctrl+Alt+Shift` + flechas |
+| Volver de pestaña dentro del editor de código | `⌘⌥←` | `Ctrl+Alt+←` |
 | Abrir la sesión del último aviso | `⌘⇧O` | `Ctrl+Alt+Shift+O` |
-| Enviar el prompt en el composer | `⌘↵` | `Ctrl+↵` |
+| Enviar el prompt en el Rich Input · abrir la sesión en la pantalla inicial | `⌘↵` | `Ctrl+↵` |
 
 <Note>
 `⌘1` hasta `⌘9` **siempre se consumen**, incluso cuando la pestaña no existe. `⌘7` con cuatro pestañas abiertas no hace nada — y lo importante es que tampoco escribe `7` en tu shell.

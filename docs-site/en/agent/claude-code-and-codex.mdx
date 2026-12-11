@@ -43,16 +43,18 @@ A repository can preselect the agent with `agent.default` in `.tyba/config.toml`
 
 | Shows as | What it means |
 | --- | --- |
-| **in progress** (blue) | working |
-| **waiting** (amber) | stopped at a permission request or a question: it needs you |
-| **done** (green) | finished its turn |
+| **running** (blue) | working. On the board, the queue and the hover card the same state is called **in progress** |
+| **subagents working** (blue) | its turn ended, but subagents it opened are still running |
+| **needs permission** (amber) | stopped at the agent's permission prompt: it needs you |
+| **waiting for you** (amber) | stopped at a question, waiting for your answer |
+| **finished** (green) | finished its turn |
 | **failed** (red) | the session broke |
 
 <Note>
-**A session that ended draws nothing.** Silence is the right state for something that finished. And the green of **done** goes away once you've seen the result.
+**A session that ended draws nothing.** Silence is the right state for something that finished. And the green of **finished** goes away once you've seen the result.
 </Note>
 
-The status shows on the **sidebar entry** and in the **hover card**, not on the tab. When a workspace has several sessions, the sidebar shows the most urgent: failed > waiting > done > in progress.
+The status shows on the **sidebar entry** and in the **hover card**, not on the tab. When a workspace has several sessions, the sidebar shows the most urgent: failed > amber (needs permission, waiting for you) > finished > in progress.
 
 What decides that a process is an agent is the **Agent commands** list, in **Settings → Agents → Recognizing the agent**: when one of them runs, TYBA starts watching the session.
 

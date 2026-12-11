@@ -30,7 +30,7 @@ tags = ["dev"]
 | Campo | O que faz |
 | --- | --- |
 | `agent.default` | Agente pré-selecionado ao abrir sessão neste repositório |
-| `[[snippet]]` | Snippets do projeto, que aparecem na [paleta de snippets](/pt-br/interface/paleta-de-comandos#snippets) marcados `este repo` |
+| `[[snippet]]` | Snippets do projeto, que aparecem na [paleta de snippets](/pt-br/interface/paleta-de-comandos#snippets) marcados `do repositório` |
 
 ## `agent.default`
 
@@ -43,7 +43,7 @@ Qualquer outro valor é **ignorado em silêncio**. Como o Claude Code já é o p
 
 ## `[[snippet]]`
 
-Cada snippet tem `name` e `command`, e pode ter `description` e `tags`. Escolher um na paleta devolve o comando para a linha; nada roda sozinho.
+Cada snippet tem `name` e `command`, e pode ter `description` e `tags`. Valem até 100 por repositório; o resto é ignorado. Escolher um na paleta devolve o comando para a linha; nada roda sozinho.
 
 <Note>
 **`agent.env.allow` não faz mais nada.** No modelo anterior, o agente recebia só uma base fixa de variáveis e esta lista somava outras. Hoje o agente roda com o seu env (o do shell do pane, ou o do seu shell de login quando o TYBA o abre), então a lista é lida e ignorada.
@@ -78,7 +78,7 @@ Isso significa que um `.tyba/config.toml` correto **não funciona sozinho em má
 
 ## Arquivo quebrado é ignorado, não derruba
 
-Ao contrário do [config do usuário](/pt-br/configuracao/usuario), um `.tyba/config.toml` de repositório com TOML inválido **não impede a sessão de subir**. Ele é simplesmente ignorado.
+Um `.tyba/config.toml` de repositório com TOML inválido **não impede a sessão de subir**. Ele é simplesmente ignorado, sem aviso. O [config do usuário](/pt-br/configuracao/usuario) quebrado também não trava nada, mas avisa.
 
 A assimetria é intencional. O config do usuário é seu — se está quebrado, é um erro seu e você quer saber agora. O config do repositório pode ter vindo de qualquer pessoa, e um arquivo malformado num repositório clonado não deveria conseguir travar a sua ferramenta.
 

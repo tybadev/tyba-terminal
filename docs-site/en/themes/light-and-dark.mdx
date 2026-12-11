@@ -1,6 +1,6 @@
 ---
 title: "Light and dark mode"
-description: "Two slots, one mode — and why clicking a light theme drops you into light."
+description: "Two slots, one mode — and why picking a light theme from the palette drops you into light."
 ---
 
 TYBA has no "active theme". It has **two slots** — one theme for dark, one theme for light — and a **mode** that decides which of the two is on screen right now.
@@ -20,37 +20,46 @@ A theme only goes into the slot for its own base. A theme with base `dark` never
 
 ## The mode
 
-**Settings → Appearance → Color mode** (`⌘,` on macOS, `Ctrl+,` on Windows and Linux). Three options:
+**Settings → Appearance** (`⌘,` on macOS, `Ctrl+,` on Windows and Linux), in the **Color mode** picker next to the title. Three options:
 
 | Mode | What it does |
 | --- | --- |
-| **Dark** (default) | Always the dark slot. |
 | **Light** | Always the light slot. |
-| **System** | Follows the operating system's `prefers-color-scheme`. |
+| **Dark** (default) | Always the dark slot. |
+| **System** | Follows the operating system's light and dark. |
 
-On **System**, the switch is live: the operating system flips to light at dusk and TYBA flips with it — no restart, no reopening the window.
+On **System**, the switch is live: the operating system flips to light at dawn and TYBA flips with it — no restart, no reopening the window.
 
 You can also do it from the [command palette](/en/interface/command-palette) (`⌘P` / `Ctrl+Shift+P`), under **Theme**: *Switch theme to Dark / Light / System*. The palette only offers the two modes you are **not** using.
 
-## Clicking a theme from another base changes the mode too
+## Picking each slot's theme
+
+Below the picker, Appearance shows a real terminal painted with the theme, and under it that base's themes as pills. Hovering a pill **previews** the whole app; clicking writes the theme into the slot.
+
+- **On Light or Dark**, there's a single terminal — the mode in use — and only that base's themes. Picking there swaps the slot and leaves the mode alone.
+- **On System**, both terminals show side by side, **Light** and **Dark**. Click one to choose which slot the pills will change.
+
+{/* PRINT: aparencia-temas — Settings → Appearance with Color mode on System, both terminals side by side (Light with GitHub, Dark with Dracula, the latter selected), the dark theme pills and the "Import from VS Code" pill; fictitious prompt in ~/projects/api
+<Frame>![Appearance: mode and themes](/images/v2/aparencia-temas.png)</Frame> */}
 
 <Warning>
-**Picking a theme does two things.** It goes into the slot for its base — and, if that base is not the one on screen, the **mode changes to follow it**.
+**From the command palette, picking a theme changes the mode too.** *Use X theme* puts the theme in the slot for its base — and, if that base is not the one on screen, the **mode changes to follow it**.
 </Warning>
 
-You are in dark, you click **GitHub Light**. TYBA writes GitHub Light into the light slot **and switches the mode to Light**. There is no way to "save a light theme for later" by clicking — clicking is using.
-
-This includes leaving **System**: if you are on System (with the OS in dark) and click a light theme, the mode stops being System and becomes a fixed Light. To follow the system again, pick **System** in Color mode.
-
-The other direction is painless: in dark, clicking a dark theme only swaps the slot. The mode does not move.
+You are in dark and pick *Use GitHub Light theme* in the palette. TYBA writes GitHub Light into the light slot **and switches the mode to Light**. This includes leaving **System**: the mode stops being System and becomes a fixed Light. To follow the system again, pick **System** in Color mode.
 
 ## What gets saved
 
-The mode and both slots live in TYBA's database (`tyba.db`), not in a text file. Close and reopen, and everything comes back as it was.
+The mode and both slots live in `~/.tyba/config.toml`, in the `[theme]` section:
 
-<Note>
-There is a cache in the embedded webview, but it exists only so the app doesn't flash white for a frame at startup. The database is the authority.
-</Note>
+```toml
+[theme]
+mode = "system"   # "dark", "light" or "system"
+dark = "dracula"
+light = "github-light"
+```
+
+Close and reopen, and everything comes back as it was. Editing the file by hand works too, and the app follows the change without a restart.
 
 ## What does not exist
 

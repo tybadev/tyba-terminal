@@ -6,24 +6,38 @@ description: "One .json, two required keys, and a validator that won't let half 
 
 None of the [18 built-ins](/en/themes/the-themes) work for you? Bring your own. It is a `.json` file, and TYBA validates all of it before accepting it.
 
-## The two buttons
+## Where to import
 
-**Settings → Appearance**, on the **Themes** section header:
+**Settings → Appearance**, at the end of the row of themes:
 
-| Button | What it does |
+| Where | What it does |
 | --- | --- |
-| **Copy example** | Puts a complete, valid theme on your clipboard. |
-| **Import theme…** | Opens the file picker, filtered to `.json`. |
+| **Import from VS Code** | Opens the file picker. It takes a TYBA theme **or** a VS Code color theme (`.json` or `.jsonc`) — TYBA tells which one it is. |
+| **How to make a theme** | The link, right below the pills, opens this page. |
 
 *Import theme…* is also in the [command palette](/en/interface/command-palette) (`⌘P` / `Ctrl+Shift+P`), under **Theme**.
 
 <Note>
-**Importing from Settings does not apply.** The theme lands in the grid; to use it, click it. And clicking may change the mode — see [Light and dark mode](/en/themes/light-and-dark). From the command palette it's different: there, importing applies the theme right away.
+**Importing from Settings does not apply.** The theme joins the pills for its base; to use it, click it. A light theme imported while the app is in dark only shows up once **Color mode** is on Light or System — see [Light and dark mode](/en/themes/light-and-dark). From the command palette it's different: there, importing applies the theme right away, and the mode follows its base.
 </Note>
+
+## VS Code theme
+
+A VS Code color theme becomes a TYBA theme on import — **only the terminal palette**. Editor colors and `tokenColors` have no TYBA counterpart and are left out.
+
+| In TYBA | Comes from |
+| --- | --- |
+| `base` | The theme's `type`: `light` and `hc-light` become light; anything else, dark. Without `type`, the background's luminance decides. |
+| `name` | The theme's `name`; without one, the file name. |
+| Background and text | `terminal.background` and `terminal.foreground` (or the editor's). |
+| Cursor and selection | `terminalCursor.foreground` and `terminal.selectionBackground` (or the editor's). |
+| `ansi` | The 16 `terminal.ansi*` keys. |
+
+A missing color comes from TYBA Dark or TYBA Light, depending on the base. Comments and trailing commas — the way VS Code saves themes — are accepted.
 
 ## The example
 
-This is exactly what the **Copy example** button puts on your clipboard. Edit the colors and import it.
+A complete, valid theme in TYBA's format. Edit the colors and import it.
 
 ```json
 {
@@ -125,17 +139,15 @@ Hex only, always with `#`:
 
 `red`, `rgb(0,0,0)`, `hsl(...)` and `#ffff` are all rejected. The error message tells you which key broke it.
 
-## Name, id and reserved names
+## Name and id
 
-The theme's **id** is the slug of the `name`: lowercase, and anything that is not a letter or a number becomes a hyphen. `Dracula Pro!` becomes `dracula-pro`. `Café com Leite` becomes `caf-com-leite` — accents do not survive the slug, but the `name` shown in the grid keeps them.
+The theme's **id** is the slug of the `name`: lowercase, and anything that is not a letter or a number becomes a hyphen. `Dracula Pro!` becomes `dracula-pro`. `Café com Leite` becomes `caf-com-leite` — accents do not survive the slug, but the `name` shown on the pills keeps them.
 
-<Warning>
-**A name that collides with a built-in theme is refused** — the error is *reserved name*. You cannot import something called "Dracula" or "TYBA Dark" and overwrite the original. Pick another name.
-</Warning>
+<Note>
+**Importing never overwrites.** If the id already exists — a built-in like `dracula`, or one you imported before — the new one gets a suffix: `dracula-2`, `dracula-3`. Both stay in the list, and the built-in is untouched.
+</Note>
 
 If a name is nothing but symbols (`___`), the slug comes out empty and the import fails with an invalid name.
-
-Two imports with the same slug: **the second overwrites the first**, without asking. The grid still has a single entry.
 
 ## Size
 
@@ -143,22 +155,14 @@ The file has to be a regular file and at most **256 KB**. Beyond that, it is ref
 
 ## When it goes wrong
 
-An import error becomes a **system alert** with the validation message — wrong key, invalid color, ansi of the wrong size, reserved name. Nothing is written.
+An import error becomes a **notice in the corner of the app** with the validation message — wrong key, invalid color, ansi of the wrong size, invalid name. Nothing is written.
 
 ## Where the theme lives
 
-The import copies the file, already normalized, into the app's configuration folder:
-
-| System | Folder |
-| --- | --- |
-| macOS | `~/Library/Application Support/dev.tyba.app/themes/` |
-| Linux | `~/.config/dev.tyba.app/themes/` |
-| Windows | `%APPDATA%\dev.tyba.app\themes\` |
-
-The file name is the id: `dracula-pro.json`. The original file you imported from is not used afterwards — touching it changes nothing.
+The import writes the theme, already normalized, to `~/.tyba/themes/` — the same folder on every system, next to `config.toml`. The file name is the id: `dracula-pro.json`. The original file you imported from is not used afterwards — touching it changes nothing.
 
 <Note>
-You can drop `.json` files straight into that folder instead of using the button. TYBA reads the whole folder when listing themes. But then there is no alert: **an invalid file is simply ignored** and the theme does not show up. A file whose name matches a built-in id is ignored too — the built-in always wins.
+You can drop `.json` files straight into that folder instead of using the button — TYBA format only; a VS Code theme has to go through the import. TYBA reads the whole folder when listing themes, and a file whose name isn't a valid id (`My Theme.json`) or matches a built-in (`dracula.json`) is renamed to a free id. But then there is no notice: **an invalid file is simply ignored** and the theme does not show up.
 </Note>
 
 ## What does not exist

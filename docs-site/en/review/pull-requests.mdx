@@ -77,6 +77,9 @@ Before any of that, the same lock as push: **branch `main` or `master` is refuse
 | There is uncommitted work and no PR | Dimmed, but it works — what wasn't committed doesn't go. |
 | A PR already exists for the branch | Becomes *View PR* and opens in the browser. |
 
+{/* PRINT: abrir-pr-dialogo — "Open Pull Request" dialog with a fictitious title and description filled in, the Deliver section with Open PR and Local merge behind it
+<Frame>![Open PR dialog with title and description](/images/v2/abrir-pr-dialogo.png)</Frame> */}
+
 ## Following along
 
 With a PR open for the session's branch, the Deliver section gains a line: state (`open`, `merged`, `closed`, `draft`), `#number`, an aggregate dot for the checks — green, red, or spinning amber — and a link to the forge.
@@ -92,7 +95,7 @@ The GitHub (or GitLab) icon in the header opens a popover with two tabs.
     While a run is going, the panel refreshes every 15 seconds. Everything idle, it stops — each tick is a `gh` process competing with your agents.
   </Tab>
   <Tab title="Pull requests">
-    The repository's PRs, newest to oldest. Expanding a PR lists **which check** is in what state — not just the aggregate dot.
+    The repository's **open** PRs (up to 30), newest to oldest. Expanding a PR lists **which check** is in what state — not just the aggregate dot.
   </Tab>
 </Tabs>
 

@@ -9,6 +9,9 @@ La **shell integration** resuelve eso: TYBA inyecta un puñado de hooks en el sh
 
 **Settings → Terminal → What TYBA knows about the session → zsh and bash integration.** Viene **encendida**.
 
+{/* PRINT: configuracoes-terminal — Settings en la sección Terminal, con los grupos Typing, What TYBA knows about the session (zsh and bash integration encendida), History y Snippets; un snippet ficticio `deploy-staging`
+<Frame>![Settings → Terminal](/images/v2/configuracoes-terminal.png)</Frame> */}
+
 ## Lo que ganas
 
 | | |
@@ -40,7 +43,7 @@ Es el mismo patrón que usan VS Code e iTerm2. Desinstalar TYBA no deja residuo 
 | **bash** | Sí — vía `--rcfile`, reproduciendo la cadena de init de login y el `~/.bashrc` antes de los hooks. Verificado en el bash 3.2 de macOS y en el 5.2 de Linux. |
 | **fish, nu, otros** | No. La sesión funciona normalmente, solo que no reporta estado. |
 | **PowerShell, cmd** | No. |
-| **Sesiones SSH** | No — el shell está del otro lado, y TYBA no escribe en la máquina remota. |
+| **Sesiones SSH** | Sí, con la [TYBA integration](/es/ssh/hosts-y-grupos) del host encendida y zsh o bash en el servidor. El script viaja dentro del propio comando de `ssh` y se borra después de que sube el shell: nada de TYBA queda en el servidor. |
 
 <Note>
 El toggle se llama **"zsh and bash integration"** y gobierna los dos: si lo apagas, ni zsh ni bash reciben hooks.
@@ -90,6 +93,6 @@ Lo que pierdes:
     Qué cambia y qué no cambia en la terminal.
   </Card>
   <Card title="Configuración del usuario" icon="sliders" href="/es/referencia/config-de-usuario">
-    Dónde vive el toggle, y el resto de la sección Code.
+    Dónde vive el toggle, y el resto de la sección Terminal.
   </Card>
 </CardGroup>

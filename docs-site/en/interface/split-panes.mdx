@@ -15,7 +15,7 @@ description: "Split, navigate, resize — and the difference that trips up anyon
 <Tab title="Windows and Linux">
 | Action | Shortcut |
 | --- | --- |
-| Split right | `Ctrl+Shift+E` |
+| Split right | `Ctrl+Alt+D` |
 | Split down | `Ctrl+Shift+D` |
 </Tab>
 </Tabs>
@@ -127,9 +127,9 @@ What comes back *inside* panes whose session died (machine restarted, Windows, t
 
 | Option | What it does |
 | --- | --- |
-| **Reopen the sessions** (default) | Recreates the shell sessions and **reattaches SSH sessions** to the tmux still alive on the host |
+| **The sessions** (default) | Recreates the shell sessions and **reattaches SSH sessions** to the tmux still alive on the host |
 | **Layout only** | Keeps the layout, without restarting anything |
-| **New window** | Starts clean |
+| **Nothing** | Starts clean |
 
 <Note>
 SSH panes also bring work back, another way: the remote shell never stopped, and the reattach hands you back whatever was running. See [session persistence](/en/ssh/persistence).
@@ -140,6 +140,9 @@ SSH panes also bring work back, another way: the remote shell never stopped, and
 </Warning>
 
 ## Maximize, swap and move
+
+{/* PRINT: pane-zoom-e-mover — tab with three panes, context menu open on one showing Maximize pane / Swap with neighbor / Move to another tab; fictitious project "shop-api"
+<Frame>![Pane context menu](/images/v2/pane-zoom-e-mover.png)</Frame> */}
 
 Right click a pane:
 

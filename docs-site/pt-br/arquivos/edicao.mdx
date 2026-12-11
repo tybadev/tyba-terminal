@@ -3,63 +3,72 @@ title: "Editar arquivos"
 description: "Editar e salvar direto no painel, sem sobrescrever o que o agente mexeu."
 ---
 
-Ler o arquivo é metade do loop; a outra metade é o ajuste cirúrgico — trocar uma linha, corrigir um nome, tirar um `console.log` que o agente deixou. Isso você faz direto no painel, sem abrir editor nenhum.
+Ler o arquivo é metade do loop; a outra metade é o ajuste cirúrgico — trocar uma linha, corrigir um nome, tirar um `console.log` que o agente deixou. Isso você faz direto na tela de Arquivos, sem abrir editor nenhum.
 
 ## Editar e salvar
 
-O viewer abre pra leitura. Pra mexer, você entra em modo de edição de propósito.
-
 <Steps>
-  <Step title="Clique em Editar">
-    O botão fica no header do viewer. O arquivo vira um editor de código de verdade — com highlight, seleção múltipla, o que você espera.
+  <Step title="Abra o arquivo">
+    Código abre direto num editor de verdade — com highlight, seleção múltipla, o que você espera. Markdown abre renderizado; para mexer, clique em **Editar** no topo (**Visualizar** volta).
   </Step>
   <Step title="Faça a mudança">
-    Markdown continua abrindo renderizado por padrão; entrar em edição é uma escolha sua, não acontece sozinho quando você clica no arquivo.
+    Uma bolinha na aba marca que há alteração não salva. Editar uma aba em pré-visualização fixa a aba.
   </Step>
   <Step title="Salve com ⌘S">
-    O conteúdo vai pro disco na hora.
+    `⌘S` no macOS, `Ctrl+S` no Windows e no Linux — ou o botão **Salvar** no topo do editor. O conteúdo vai pro disco na hora.
   </Step>
 </Steps>
+
+O rodapé do editor mostra a contagem de erros e avisos do [language server](/pt-br/arquivos/language-server), a posição do cursor (`Ln 12, Col 8`), a codificação, o fim de linha e a linguagem.
 
 ## O save não sobrescreve o agente
 
 Aqui está a parte que importa, porque você está editando arquivos que um agente também pode estar mexendo ao mesmo tempo.
 
-Quando você salva, o TYBA confere se o arquivo no disco ainda é o mesmo que você começou a editar. Se o agente mexeu nele nesse meio-tempo, o save **para e te avisa**, em vez de passar por cima do que o agente escreveu. Você decide o que fazer com as duas versões — nada é perdido em silêncio.
+O TYBA confere se o arquivo no disco ainda é o mesmo que você começou a editar. Se o agente mexeu nele nesse meio-tempo, uma faixa âmbar aparece no topo do editor — *O arquivo mudou no disco desde que você abriu.* — e o save **não passa por cima** do que o agente escreveu. Você decide:
+
+| Botão | O que faz |
+| --- | --- |
+| **Ver diff** | Mostra lado a lado o que está **em disco** e o que está **em edição**. |
+| **Recarregar** | Descarta a sua edição e carrega a versão do disco. |
+| **Sobrescrever** | Grava a sua versão por cima, de propósito. |
 
 <Note>
 Sem essa guarda, dois de vocês (você e o agente) escrevendo no mesmo arquivo terminaria com um apagando o outro sem ninguém perceber. O aviso é chato de propósito: é ele que impede a perda.
 </Note>
 
+{/* PRINT: conflito-ao-salvar — editor da tela de Arquivos com `src/pedidos.ts` alterado, a faixa âmbar "O arquivo mudou no disco desde que você abriu." com Ver diff, Recarregar e Sobrescrever, e o rodapé com "0 erros · 1 aviso · Ln 12, Col 8"
+<Frame>![Conflito ao salvar](/images/v2/conflito-ao-salvar.png)</Frame> */}
+
 ## Criar, renomear, deletar
 
-As operações de arquivo estão no menu de contexto da árvore (clique direito) e nos atalhos:
-
-- **Criar** arquivo ou pasta.
-- **Renomear.**
-- **Deletar** — no seu computador, o arquivo vai pra Lixeira do sistema, não some pra sempre. Dá pra recuperar se você errou.
+- **Criar**: **Novo arquivo** e **Nova pasta** ficam na barra de topo da tela. O nome se digita direto na árvore.
+- **Renomear**: passe o mouse no arquivo e use **Renomear**.
+- **Deletar**: **Mover para a Lixeira**, na mesma linha. No seu computador o arquivo vai pra Lixeira do sistema, não some pra sempre — dá pra recuperar se você errou. Pasta com conteúdo pede confirmação antes.
 
 ## Achar arquivo pelo nome
 
-Em projeto grande, navegar a árvore clicando é lento. O fuzzy finder resolve: você digita um pedaço do nome e ele acha.
+Em projeto grande, navegar a árvore clicando é lento. Há dois jeitos de achar pelo nome:
 
 <Steps>
-  <Step title="Abra com ⌘P (ou ⌘E)">
-    Um campo de busca abre por cima do painel.
+  <Step title="Abra com ⌘E">
+    `⌘E` no macOS, `Ctrl+Alt+E` no Windows e no Linux. A [paleta de comandos](/pt-br/interface/paleta-de-comandos) abre no modo **Arquivos**, com o campo *Buscar arquivo por nome…*.
   </Step>
   <Step title="Digite parte do nome">
     Não precisa ser o começo nem estar certo: `usrctrl` acha `UserController.ts`. Os resultados filtram enquanto você digita.
   </Step>
-  <Step title="Enter abre no viewer">
-    O arquivo escolhido abre à direita, como se você tivesse clicado nele na árvore.
+  <Step title="Enter abre na tela de Arquivos">
+    O arquivo escolhido abre numa aba do editor, como se você tivesse clicado nele na árvore.
   </Step>
 </Steps>
 
-A busca é **por nome de arquivo**, não por conteúdo. Procurar dentro dos arquivos é trabalho do `grep` no terminal — o terminal é o produto, e o painel não duplica isso.
+O outro é o campo **Filtrar arquivos**, no topo da árvore, que filtra pelo nome sem sair da tela.
+
+Para procurar **dentro** dos arquivos, use a seção **Buscar no projeto**, no trilho da tela: ela acha texto nos arquivos rastreados pelo git e abre o resultado já na linha.
 
 ## O gutter de diff
 
-Enquanto você edita um arquivo versionado, uma faixa fina na margem esquerda marca, linha a linha, o que mudou em relação ao git: adicionado, alterado, removido. É o mesmo diff que o `±` abre em tela cheia, só que inline, do lado da linha que você está mexendo — pra você ver o tamanho do seu ajuste sem sair do editor.
+Enquanto você edita um arquivo versionado, uma faixa fina na margem esquerda marca, linha a linha, o que mudou em relação ao git: adicionado, alterado, removido. É o mesmo diff que o **Diff com HEAD** abre em tela cheia, só que inline, do lado da linha que você está mexendo — pra você ver o tamanho do seu ajuste sem sair do editor.
 
 ## Próximo
 

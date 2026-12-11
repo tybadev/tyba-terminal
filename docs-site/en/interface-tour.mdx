@@ -19,8 +19,11 @@ flowchart TD
 | **Pane** | The tree of splits inside the tab. Every pane can be split again. |
 | **Session** | The shell, the agent or the SSH connection running there. It's the process. |
 
+{/* PRINT: tela-principal — whole window in the light theme: sidebar with two local sessions and one fictitious SSH one ("api", "web", "deploy@staging"), an agent card "running", header with tabs and icons, terminal split into two panes with the chip footer
+<Frame>![The TYBA window](/images/v2/tela-principal.png)</Frame> */}
+
 <Warning>
-**The interface calls a workspace a "session".** The sidebar, the context menu (*Rename session*, *Session options*) and the palette (*Search sessions…*) use the word "session" to talk about the **workspace** — not the shell.
+**The interface calls a workspace a "session".** The sidebar, the context menu (*Session options*, *Kill session*) and the palette (*Search sessions…*) use the word "session" to talk about the **workspace** — not the shell.
 
 In this documentation, *workspace* is the layer and *session* is the process. When you see "session" on screen, most of the time it's the workspace.
 </Warning>
@@ -44,6 +47,9 @@ It lists **workspaces**, not tabs. Top to bottom:
 
 ### Filtering the list
 
+{/* PRINT: sidebar-filtros — "Filter sessions" menu opened from the search funnel, State › Needs you turned on and shown as a chip under the search, title "2 of 7 sessions"
+<Frame>![Session search filters](/images/v2/sidebar-filtros.png)</Frame> */}
+
 The **funnel** at the right edge of *Search sessions…* opens the filter menu (*Filter sessions*):
 
 | Filter | Values |
@@ -65,7 +71,7 @@ Filters live on screen only: they aren't saved.
 
 ### Hover preview
 
-Hovering **a workspace in the sidebar** opens a card with status (*Running* / *Idle*, or the agent's state), the runner, the folder, the branch, the diff and the tab count.
+Hovering **a workspace in the sidebar** opens a card with status (*Running* / *Ready*, or the agent's state), the runner, the folder, the branch, the diff and the tab count.
 
 <Note>
 That preview is **the sidebar's**. Hovering a **tab** shows nothing — a tab only has the tooltip for its numeric shortcut.
@@ -73,7 +79,7 @@ That preview is **the sidebar's**. Hovering a **tab** shows nothing — a tab on
 
 ### Two toggles that change the density
 
-In **Settings → General → Sidebar and terminal**:
+In **Settings → Appearance → Sidebar and terminal**:
 
 | Preference | What it does |
 | --- | --- |
@@ -115,7 +121,7 @@ Empty, it says: *All caught up. Agent session notifications arrive here.*
 
 ## The chip bar
 
-A 24px strip at the **terminal's footer**, on by default. It's what the **Chip bar** preference controls.
+A 24px strip at the **terminal's footer**, on by default. It's what the **Terminal footer** preference (in **Settings → Appearance → Sidebar and terminal**) controls.
 
 Six chips exist — and "diff" is really two:
 
@@ -128,11 +134,11 @@ Six chips exist — and "diff" is really two:
 | **Commits ahead and behind upstream** | Disappears when both are zero. |
 | **Clock** | Updates every 30s. |
 
-Default: *Uncommitted changes* and *Review worktree diff* on the left; *ahead/behind*, *branch*, *folder* and *clock* on the right.
+Default: *Uncommitted changes* and *Review worktree diff* on the left; *folder*, *branch*, *ahead/behind* and *clock* on the right.
 
 ### Rearranging
 
-With the bar on, the **Bar chips** editor appears: drag between **Left**, **Right** and **Hidden**. *Restore defaults* brings back the original arrangement — but it does **not** turn the bar on or off.
+With the bar on, the **Footer chips** editor appears: drag between **Left**, **Right** and **Hidden**. *Restore defaults* brings back the original arrangement — but it does **not** turn the bar on or off.
 
 It works from the keyboard: space picks the chip up, the arrows move it, space drops it, `Esc` cancels.
 

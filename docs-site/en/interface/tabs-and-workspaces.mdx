@@ -15,7 +15,7 @@ description: "Two layers that look like one — and what each one lets you do."
 The workspace is the project: a folder, a color, a group, a spot in the sidebar. The tab is a view **inside** it.
 
 <Warning>
-**The interface calls a workspace a "session".** *Rename session*, *Session options*, *Search sessions…* — all of that acts on the workspace. See the [interface tour](/en/interface-tour).
+**The interface calls a workspace a "session".** *Session options*, *Kill session*, *Search sessions…* — all of that acts on the workspace. See the [interface tour](/en/interface-tour).
 </Warning>
 
 ## Tabs
@@ -104,26 +104,29 @@ With many workspaces open, the [sessions palette](/en/interface/command-palette)
 
 ### The context menu
 
-Right-click a workspace in the sidebar — or the `⋯` that appears on hover (*Session options*):
+Right-click a workspace in the sidebar — or the `⋯` that shows up on hover (*Session options*):
+
+{/* PRINT: menu-da-sessao — the ⋯ menu of a sidebar session open, Color and group submenu visible with the color grid and two fictitious groups ("client-a", "personal")
+<Frame>![Session menu in the sidebar](/images/v2/menu-da-sessao.png)</Frame> */}
 
 | Item | What it does |
 | --- | --- |
-| **Rename session** | Opens a dialog. Renaming **locks** the name: it stops following the folder. |
-| **Review diff** | Only when the session has a worktree. Opens the [side view](#the-side-view). |
-| **Group in…** | Submenu with the existing groups, plus *New group…*. Picking the current group ungroups it. |
-| **Remove from group** | Only when it's already in a group. |
+| **Rename** | Opens a dialog. Renaming **locks** the name: it stops following the folder. |
+| **Color and group** | Submenu: **Color** (a grid of colors plus *No color*) and **Move to group** (the existing groups, plus *New group…*). Picking the current group takes it out. |
+| **Leave group** | Only when it's already in a group. |
+| **Split right** | Only on the workspace on screen: splits the active pane. |
 | **Copy branch** | Only when the branch is known. |
-| **Copy working directory** | Only when the workspace has a folder. |
-| **Colors** | A row of 7 colors plus *No color*. |
+| **Copy folder** | Only when the workspace has a folder. |
 | **Show / Hide details** | Overrides the global preference, for this workspace only. |
+| **Review diff** | Only when the session has a worktree. Opens the Git screen on the Review section. |
 | **Kill session** | In red. Closes the workspace. |
 
 <Warning>
-**Kill session doesn't ask anything.** There's no confirmation dialog and no undo.
+**Kill session only asks when an agent is running** (the same confirmation as closing the tab). A plain shell closes right away, with no undo.
 </Warning>
 
 <Note>
-The **Settings** workspace has no context menu and no preview.
+The workspaces of the special views (Settings, SSH Connections, Statistics, the Agents board) have no context menu and no preview.
 </Note>
 
 ### Color and group
@@ -132,39 +135,38 @@ Color and group belong to the workspace only — the tab neither inherits nor ha
 
 Creating a group means typing a name that doesn't exist yet in *New group…*. **An empty name removes it from the group.**
 
-## The side view
+## The side panel
 
-A pane that lives **beside the tab column** — not inside a tab. Today it serves one purpose: **a session's diff**.
+One panel per workspace that opens **over the tabs**, sliding in from the right — not inside a tab. What takes that spot:
 
-It opens from:
-
-- The **View changes** button in the header.
-- **Review diff** in the workspace context menu.
-- The **Uncommitted changes** and **Review worktree diff** chips.
-
-Drag the divider to change the proportion — clamped between 10% and 90%, same as panes. The expand button (*Expand diff*) hides the terminal column; *Back to split* brings it back.
-
-While it's open, the workspace gets a child row in the sidebar with the session title and an `X` (*Close diff*). The diff's own `X` is *Close review*.
+| Panel | How it opens |
+| --- | --- |
+| **Git** (Changes, Turn, Review, History, Pull requests and CI) | Git icon in the header, *Review diff* in the session menu, the **Uncommitted changes** chip |
+| **Files** | Header icon, or `⌘⇧E` / `Ctrl+Shift+E` |
+| Command **History** | Header icon |
+| **Docker** | Header icon (only with Docker) |
+| **Services and ports** | Header icon |
+| **Agents** (the queue of who's waiting) | The *Agents* label in the sidebar, or `⌘⇧A` / `Ctrl+Alt+Shift+A` |
+| A **subagent**'s detail | Clicking a subagent in the session drawer |
 
 <Note>
-It's **one per workspace**. Opening another session's diff replaces what's there.
+It's **one per workspace**. Opening another replaces what's there; the ones that belong to a session close when it ends.
 </Note>
 
 ## Special views
 
-Some tabs have no panes and no terminal — they take up the whole tab:
+Some screens have no panes and no terminal — they take a workspace of their own, which shows in the sidebar:
 
 | View | How it opens |
 | --- | --- |
-| **Settings** | Gear in the sidebar, account menu, palette, or `⌘,` / `Ctrl+,` |
-| **SSH Connections** | Button in the sidebar footer |
-| **Containers** | Docker icon in the header |
+| **Settings** | Account menu (the avatar in the header), palette, or `⌘,` / `Ctrl+,` |
+| **SSH Connections** | Fixed item at the top of the sidebar |
+| **Agent stats** | Palette |
+| **Agents** (the [agents board](/en/agent/agents-board)) | Palette |
 
-In the Settings view and the Connections view, the **tab bar disappears**.
+In these views, the **tab bar disappears**.
 
-<Note>
-Containers lives in a workspace of its own, of type `docker` — it doesn't mix with yours.
-</Note>
+These also open as a tab, inside the session's workspace: a file in the [editor](/en/files/editing), and a container's logs or shell (`name · logs`, `name · shell`).
 
 ## SSH workspaces
 
@@ -183,8 +185,6 @@ See [hosts and groups](/en/ssh/hosts-and-groups).
 | **Renaming a tab** | Doesn't exist. The model has a title field, but **no part of the interface writes to it**. The label comes from the folder. |
 | **Reordering a tab** | Doesn't exist. There's no drag and no command. |
 | **A tab context menu** | Doesn't exist. Right-clicking a tab does nothing. |
-| **The Workspace / Worktrees view** | Disabled, marked **Soon** — in the header and in the sidebar. |
-| **A side view that isn't a diff** | Doesn't exist. Diff only. |
 
 <Note>
 Want a name of your own? **Rename the workspace.** It's the only layer that takes your name.

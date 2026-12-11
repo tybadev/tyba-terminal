@@ -33,25 +33,31 @@ En cada evento, el agente ejecuta el comando del hook, que entrega el evento a l
 
 | Evento | Para qué sirve |
 | --- | --- |
-| `PreToolUse` | La herramienta va a correr: estado **en curso**, y la verificación de la baranda |
+| `PreToolUse` | La herramienta va a correr: estado **in progress**, y la verificación de la baranda |
 | `PermissionRequest` | Se abrió el prompt de permisos del propio agente: se vuelve un aviso para ti |
-| `PostToolUse` | La herramienta corrió (o falló): cierra la línea en el historial de pedidos |
+| `PostToolUse`, `PostToolUseFailure` | La herramienta corrió (o falló): cierra la línea en el historial de pedidos |
+| `UserPromptSubmit` | Mandaste un prompt: empieza el turno, que el [resumen del turno](/es/agente/subagentes) mide |
 | `Stop` | Terminó el turno |
+| `StopFailure` | El turno cayó por un error (límite de uso, falla de la API): la sesión muestra el motivo |
 | `Notification` | El agente te está esperando |
 | `SubagentStart`, `SubagentStop` | Los [subagentes](/es/agente/subagentes) |
 | `SessionStart`, `SessionEnd` | La sesión arrancó o murió |
 
 Mientras corre el hook del `PreToolUse`, Claude Code muestra *"Conferindo no TYBA…"*.
 
+<Note>
+**Claude Code anterior a la 2.1.78** descarta la configuración entera cuando recibe un evento que no conoce. Para no perder la baranda con ella, TYBA les manda solo los eventos antiguos: el estado y la baranda funcionan, pero sin inicio de turno ni `StopFailure`. Actualiza Claude Code para tener todo.
+</Note>
+
 ## El hook no aprueba nada
 
 El `PermissionRequest` es **solo una señal**: TYBA responde sin decidir, y quien pregunta es el prompt nativo del agente. Aprobar por ti sería justo lo que TYBA no hace.
 
-Lo que el `PreToolUse` puede hacer es **rechazar**, y solo lo que está en la [baranda](/es/seguridad/clasificacion-de-riesgo): push a `main`/`master`, merge y aprobación de PR/MR, y apagar el hook `pre-push`. Todo lo demás pasa sin que TYBA opine.
+Lo que el `PreToolUse` puede hacer es **rechazar**, y solo lo que está en la [baranda](/es/seguridad/clasificacion-de-riesgo): push a `main`/`master`, merge y aprobación de PR/MR, escritura en la branch por defecto por la API o por una herramienta MCP, y apagar el hook `pre-push`. Todo lo demás pasa sin que TYBA opine.
 
 ## De dónde viene el estado de la sesión
 
-Del mismo canal. Los eventos se vuelven estado directo: `PreToolUse` es **en curso**, `Notification` y `PermissionRequest` son **esperando**, `Stop` es **listo**. Es dato estructurado, no texto raspado de la pantalla.
+Del mismo canal. Los eventos se vuelven estado directo: `PreToolUse` es **in progress**, `PermissionRequest` es **needs permission**, la `Notification` de una pregunta es **waiting for you**, `Stop` es **finished** y `StopFailure` es **failed**. Es dato estructurado, no texto raspado de la pantalla.
 
 Cuando no hay hook (un `claude` abierto por otro camino, sin el plugin), TYBA sigue acompañando desde el disco: el transcript de la conversación y el archivo de sesión que graba el propio Claude Code.
 

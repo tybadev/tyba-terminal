@@ -1,19 +1,22 @@
 ---
 title: "Los temas"
-description: "18 integrados, la cuadrícula de preview, y el detalle de que el tema pinta toda la app — no solo la terminal."
+description: "18 integrados, la vista previa en vivo, y el detalle de que el tema pinta toda la app — no solo la terminal."
 ---
 
 ## Dónde cambiarlo
 
-**Settings → Appearance** (`⌘,` en macOS, `Ctrl+,` en Windows y Linux). La sección **Themes** es una cuadrícula de cards con preview: el fondo de la terminal y seis colores de la paleta ANSI, tal como van a verse. El que está en uso aparece con el borde verde y un check.
+**Settings → Appearance** (`⌘,` en macOS, `Ctrl+,` en Windows y Linux). Arriba, una terminal de verdad pintada con el tema; debajo, los temas de la base en uso como píldoras, con el fondo y el color de acento de cada uno. Pasar el ratón por una píldora previsualiza la app entera; hacer clic lo elige. El que está en uso queda resaltado. Los integrados aparecen sin el lado en el nombre — *Solarized*, no *Solarized Light* —, porque la pantalla ya está en claro o en oscuro.
 
 También desde la [paleta de comandos](/es/interfaz/paleta-de-comandos) (`⌘P` / `Ctrl+Shift+P`), en el grupo **Theme**: *Use X theme*.
 
 <Note>
-La paleta lista los temas **menos** TYBA Dark y TYBA Light. Los dos por defecto solo aparecen en la cuadrícula de Settings.
+La paleta lista los temas **menos** TYBA Dark y TYBA Light. Los dos por defecto solo aparecen en las píldoras de Settings.
 </Note>
 
 Hacer clic en un tema lo coloca en el slot de su base — y puede cambiar el modo junto con él. Eso está en [Modo claro y oscuro](/es/temas/claro-y-oscuro).
+
+{/* PRINT: temas-embutidos — Settings → Appearance en modo Dark, con la terminal de vista previa pintada con Gruvbox (ratón sobre la píldora Gruvbox) y las píldoras de los 12 temas oscuros, TYBA resaltada; prompt ficticio en ~/proyectos/api
+<Frame>![Temas integrados en Appearance](/images/v2/temas-embutidos.png)</Frame> */}
 
 ## El tema pinta toda la app
 
@@ -57,36 +60,30 @@ Lo que el tema **no** cambia es la identidad de TYBA: tipografía, espaciado, ra
 </Tabs>
 
 <Note>
-**No hay Catppuccin, Nord ni Tokyo Night.** Si quieres uno de ellos, puedes traer el tuyo — ve [Importar un tema](/es/temas/importar-un-tema).
+**No hay Catppuccin, Nord ni Tokyo Night.** Si quieres uno de ellos, puedes traer el tuyo — incluso directo de un tema de VS Code. Ve [Importar un tema](/es/temas/importar-un-tema).
 </Note>
 
 Algunos esquemas clásicos no tienen la paleta completa; en esos casos TYBA deriva lo que falta en vez de inventarlo. En la familia Monokai, por ejemplo, el "rojo" oficial es rosado y se convierte en el **magenta** — el rojo de error se deriva más grave, para que un error siga pareciendo un error.
 
 ## Fuente
 
-Misma pantalla — **Settings → Appearance → Font**. Son dos selectores, y hacen cosas diferentes:
+Misma pantalla — **Settings → Appearance → Text**. Los controles son independientes:
 
-| Selector | Qué controla |
+| Fila | Qué controla |
 | --- | --- |
-| **Family** | La fuente de la **interfaz**: JetBrains Mono (por defecto) o Space Grotesk. |
-| **Size** | El tamaño de la **terminal**, de 11px a 16px. Por defecto: 13px. |
+| **Font** | La fuente de la **terminal** y de los bloques: JetBrains Mono (por defecto) o System mono. |
+| **Size** | El tamaño de la terminal: Small (12px), Medium (13px, por defecto) o Large (15px). |
+| **Line height** | El espacio entre las líneas de la terminal y de los bloques, de 1.0 a 1.4. |
+| **Interface font** | La fuente del **resto de la app**: JetBrains Mono (por defecto) o Space Grotesk. |
+| **Interface scale** | Agranda la ventana entera, terminal incluida: 100%, 110% o 125%. |
 
-<Warning>
-La **familia de la interfaz** no afecta a la terminal, y el **tamaño** no afecta a la interfaz. La sección tiene un solo nombre, pero los dos controles no se hablan.
-</Warning>
-
-<Note>
-**La familia de la terminal es fija** y no es configurable. La terminal corre en JetBrains Mono, con Symbols Nerd Font Mono y Fira Code detrás para los glifos que falten, y la monoespaciada del sistema al final de la fila. No hay campo para cambiarla.
-</Note>
-
-El tamaño vale para las terminales que abras y para las que ya están abiertas — el cambio es inmediato en todos los paneles.
+El cambio es inmediato en todos los paneles. Detalles en [Usando la terminal](/es/terminal/usando-la-terminal).
 
 ## Qué no existe
 
 | | |
 | --- | --- |
 | **Editor visual de temas** | No existe. Los temas propios son un [archivo JSON](/es/temas/importar-un-tema). |
-| **Elegir la fuente de la terminal** | Fija. |
 | **Opacidad de la ventana / blur de fondo** | No existe. |
 | **Tema por pestaña, panel o workspace** | El tema es de toda la app. |
 

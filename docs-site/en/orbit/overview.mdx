@@ -8,6 +8,9 @@ Orbit is TYBA's second screen, next to the Terminal. Instead of tabs it shows a 
 
 The Terminal doesn't change. Orbit is an extra mode, for work that has stages.
 
+{/* PRINT: orbit-canvas — the Orbit canvas with a small graph: Note "Request" → Claude Agent "Implement" → Process "bun test" → Agent "Reviewer", run #2 open (one node done, one running, one waiting), the top strip with ▶ Run, Runs, Variables, Integrations, Roles and Templates, and the toolbar at the bottom; folders under /projetos/api
+<Frame>![The Orbit canvas with four connected nodes and an open run](/images/v2/orbit-canvas.png)</Frame> */}
+
 ## Open it
 
 <Tabs>
@@ -33,11 +36,15 @@ To add a node: the toolbar tools, a double click on the canvas, or `⌘K` / `/` 
 | **Terminal** | `T` | A real shell on the canvas, open right away, no ▶. See [Terminal node](/en/orbit/terminal-node). |
 | **Process** | `P` | A command (tests, server, script). The output becomes a log, JSON, a file or a diff. |
 | **Note** | `N` | Markdown, saved as a `.md` on disk. See [Notes](/en/orbit/notes). |
-| **Browser** | `B` | A local page (`localhost`, `127.0.0.1`, a tunnel). External addresses are refused. |
+| **Browser** | `B` | A local page (`localhost`, `127.0.0.1`, a tunnel) or an `.html` file from the workspace or node folder. External addresses are refused. |
 | **Service** | — | A container, a port open in a session, or a tunnel. Delivers a log and a url. |
 | **Integration** | — | A script of yours, from the **Integrations** drawer, turned into a node. |
 
 Each node has **its own folder** (in the header, "Runs in …"). There are no worktrees: nodes run in the folder you chose, like a regular terminal.
+
+In the toolbar, `V` goes back to the selection cursor and `H` pans the canvas. The last button, **Talk to the Orchestrator**, opens the graph's live agent or Terminal, preferring the one waiting for you.
+
+A Claude or Codex agent running on ▶ gets the **Orbit tools**, the same as the [agent typed in a Terminal](/en/orbit/terminal-node): it creates nodes, writes the plan in a note, controls a browser. To keep it from creating nodes, turn on **Don't create nodes** on the node; the other tools stay. OpenCode doesn't have the Orbit tools.
 
 <Note>
 Orbit agents are **free**, like the `claude` you type: the CLI itself asks for permission. TYBA approves nothing for you and stacks no jail on top. The fixed guardrail still applies: pushing to main/master, merging and approving PRs are refused.
@@ -73,9 +80,17 @@ An agent asking for permission, asking a question or ending its turn is **waitin
 </Tab>
 </Tabs>
 
+With any node waiting, the bottom strip shows **N waiting for you**: the list of all of them, oldest first, with **Open** on each.
+
+## Subagents
+
+When a node's Claude launches subagents, each one shows up in a pill below the node, with its state (running, done, stopped) and time. Only the newest round stays open; earlier ones are collapsed. The pills are never saved in the graph.
+
 ## Variables
 
 Write `{{name}}` in an agent's task, a process's command or an integration's script, and set the value in the **Variables** drawer. A variable without a value refuses ▶ before anything runs. `{{name=default}}` gives a default.
+
+Variables also become environment variables (`$name`) in the graph's terminals: the Terminal node's shell, processes and integrations. A name that isn't valid for an environment variable, or that belongs to the system or to TYBA (`PATH`, `HOME`…), stays in `{{name}}` only. Agents don't get them: for an agent, the variable arrives only through the `{{name}}` in its task. An open Terminal uses the values it opened with: stop it (■) and open it again to apply.
 
 A variable can be **secret**: its value lives in the Keychain and is left out of the exported file. macOS only, for now.
 
@@ -88,7 +103,7 @@ Both drawers live in the strip at the top, next to **Runs**, **Variables** and [
 
 ## Share a graph
 
-In the canvas menu, **Export file…** writes a `.tyba-orbit.toml`. **Import file…** shows everything the file brings (nodes, commands, folders, variables, integrations, roles), and nothing runs or is saved before **Confirm**. Secret variables are left empty in the file.
+In the gear on the top strip (**Workspace settings**), **Export file…** writes a `.tyba-orbit.toml`. **Import file…** shows everything the file brings (nodes, commands, folders, variables, integrations, roles), and nothing runs or is saved before **Confirm**. Secret variables are left empty in the file.
 
 ## Quitting the app
 
@@ -103,6 +118,7 @@ They work with the keyboard on the canvas, never inside a node's terminal.
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
 | Toggle Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
+| Toolbar tools: select, pan, Agent, Terminal, Process, Note, Browser, Connect | `V` `H` `A` `T` `P` `N` `B` `L` | `V` `H` `A` `T` `P` `N` `B` `L` |
 | Go to the 1st–9th node (reading order) | `⌘1`…`⌘9` | `Ctrl+1`…`Ctrl+9` |
 | Next node waiting for you | `⌃⇧A` | `Ctrl+Shift+A` |
 | Follow the connection wire | `⌃⇧L` | `Ctrl+Shift+L` |

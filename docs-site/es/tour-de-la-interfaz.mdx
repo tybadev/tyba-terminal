@@ -19,8 +19,11 @@ flowchart TD
 | **Panel** | El árbol de splits dentro de la pestaña. Todo panel puede dividirse de nuevo. |
 | **Sesión** | El shell, el agente o la conexión SSH que corre ahí. Es el proceso. |
 
+{/* PRINT: tela-principal — ventana entera en el tema claro: sidebar con dos sesiones locales y una SSH ficticia ("api", "web", "deploy@staging"), una tarjeta de agente "running", encabezado con pestañas e iconos, terminal dividida en dos paneles con el pie de chips
+<Frame>![La ventana de TYBA](/images/v2/tela-principal.png)</Frame> */}
+
 <Warning>
-**La interfaz llama "session" al workspace.** La sidebar, el menú contextual (*Rename session*, *Session options*) y la paleta (*Search sessions…*) usan la palabra "session" para hablar del **workspace** — no del shell.
+**La interfaz llama "session" al workspace.** La sidebar, el menú contextual (*Session options*, *Kill session*) y la paleta (*Search sessions…*) usan la palabra "session" para hablar del **workspace** — no del shell.
 
 En esta documentación, *workspace* es la capa y *sesión* es el proceso. Cuando veas "session" en la pantalla, la mayoría de las veces es el workspace.
 </Warning>
@@ -44,6 +47,9 @@ Lista **workspaces**, no pestañas. De arriba abajo:
 
 ### Filtrar la lista
 
+{/* PRINT: sidebar-filtros — menú "Filter sessions" abierto desde el embudo de la búsqueda, State › Needs you encendido y como chip bajo la búsqueda, título "2 of 7 sessions"
+<Frame>![Filtros de la búsqueda de sesiones](/images/v2/sidebar-filtros.png)</Frame> */}
+
 El **embudo** en el borde derecho de *Search sessions…* abre el menú de filtros (*Filter sessions*):
 
 | Filtro | Valores |
@@ -65,7 +71,7 @@ Los filtros son solo de pantalla: no se guardan.
 
 ### Preview al pasar el mouse
 
-Pasar el mouse **por un workspace de la sidebar** abre una tarjeta con el estado (*Running* / *Idle*, o el estado del agente), el runner, la carpeta, el branch, el diff y la cantidad de pestañas.
+Pasar el mouse **por un workspace de la sidebar** abre una tarjeta con el estado (*Running* / *Ready*, o el estado del agente), el runner, la carpeta, el branch, el diff y la cantidad de pestañas.
 
 <Note>
 Ese preview es **de la sidebar**. Pasar el mouse por una **pestaña** no muestra nada — la pestaña solo tiene el tooltip de su atajo numérico.
@@ -73,7 +79,7 @@ Ese preview es **de la sidebar**. Pasar el mouse por una **pestaña** no muestra
 
 ### Dos toggles que cambian la densidad
 
-En **Settings → General → Sidebar and terminal**:
+En **Settings → Appearance → Sidebar and terminal**:
 
 | Preferencia | Qué hace |
 | --- | --- |
@@ -115,7 +121,7 @@ Vacío, dice: *All caught up. Agent session notifications arrive here.*
 
 ## La barra de chips
 
-Una franja de 24px en el **pie de la terminal**, encendida por defecto. Es lo que controla la preferencia **Chip bar**.
+Una franja de 24px en el **pie de la terminal**, encendida por defecto. Es lo que controla la preferencia **Terminal footer** (en **Settings → Appearance → Sidebar and terminal**).
 
 Existen seis chips — y "diff" en realidad son dos:
 
@@ -128,11 +134,11 @@ Existen seis chips — y "diff" en realidad son dos:
 | **Commits ahead and behind upstream** | Desaparece cuando los dos son cero. |
 | **Clock** | Se actualiza cada 30s. |
 
-Por defecto: *Uncommitted changes* y *Review worktree diff* a la izquierda; *ahead/behind*, *branch*, *carpeta* y *reloj* a la derecha.
+Por defecto: *Uncommitted changes* y *Review worktree diff* a la izquierda; *carpeta*, *branch*, *ahead/behind* y *reloj* a la derecha.
 
 ### Reorganizar
 
-Con la barra encendida, aparece el editor **Bar chips**: arrastra entre **Left**, **Right** y **Hidden**. *Restore defaults* devuelve el arreglo original — pero **no** enciende ni apaga la barra.
+Con la barra encendida, aparece el editor **Footer chips**: arrastra entre **Left**, **Right** y **Hidden**. *Restore defaults* devuelve el arreglo original — pero **no** enciende ni apaga la barra.
 
 Funciona con el teclado: espacio levanta el chip, las flechas lo mueven, espacio lo suelta, `Esc` cancela.
 
