@@ -7,8 +7,9 @@
 //! O nome do programa (primeira palavra) só escolhe o runner, no front
 //! (`runnerFromCommand`); o binário é sempre o do runner. Os argumentos
 //! passam pela mesma classificação do agente digitado no pane
-//! ([`super::claude_cli::route`], [`super::codex_cli::hosts`]): flag que
-//! tiraria os hooks do TYBA é recusada.
+//! ([`super::claude_cli::route`], [`super::codex_cli::hosts`] e
+//! [`super::codex_cli::breaks_guard`]): flag que tiraria os hooks do TYBA é
+//! recusada.
 
 use crate::error::AppError;
 use crate::session::AgentRunnerKind;
@@ -96,6 +97,16 @@ pub fn agent_args(runner: &AgentRunnerKind, line: &str) -> Result<Vec<String>, A
             }
         }
         AgentRunnerKind::Codex => {
+            if let Some(a) = super::codex_cli::breaks_guard(&args) {
+                return Err(refused(&a));
+            }
+            // Retomar é recusado como no Claude: o review abre conversa nova.
+            if let Some(a) = args
+                .iter()
+                .find(|a| matches!(a.as_str(), "resume" | "fork"))
+            {
+                return Err(refused(a));
+            }
             if !super::codex_cli::hosts(&args) {
                 return Err(refused(&args.join(" ")));
             }
@@ -195,6 +206,29 @@ mod tests {
             );
         }
         assert!(agent_args(&AgentRunnerKind::Codex, "codex --version").is_err());
+        for line in [
+            "codex --disable hooks",
+            "codex --disable=hooks",
+            "codex -c 'shell_environment_policy.set.GIT_CONFIG_COUNT=\"0\"'",
+            "codex --config=hooks.state={}",
+            "codex -c features.hooks=false",
+            "codex resume --last",
+            "codex fork --last",
+        ] {
+            assert_eq!(
+                agent_args(&AgentRunnerKind::Codex, line).unwrap_err().code,
+                "agent_command.forbidden_arg",
+                "{line}"
+            );
+        }
+        assert_eq!(
+            agent_args(
+                &AgentRunnerKind::Codex,
+                "codex -c model=\"o3\" --sandbox workspace-write"
+            )
+            .unwrap(),
+            ["-c", "model=o3", "--sandbox", "workspace-write"]
+        );
         assert!(agent_args(&AgentRunnerKind::Opencode, "opencode --x").is_err());
     }
 }

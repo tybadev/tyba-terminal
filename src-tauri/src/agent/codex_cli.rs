@@ -4,9 +4,11 @@
 //! hospeda com as ferramentas do Orbit. O cliente e o core fazem a mesma
 //! conta, cada um do seu lado; o core nunca confia na do cliente.
 //!
-//! Diferente do `claude`, nada aqui é recusado: o `codex` não tem hooks do
-//! TYBA para desligar. O que não é sessão (versão, ajuda, conta, config) roda
-//! o `codex` de verdade, intacto.
+//! O que não é sessão (versão, ajuda, conta, config) roda o `codex` de
+//! verdade, intacto. O guarda-corpo do TYBA no codex vai por `--config`
+//! (`hooks.*` e `shell_environment_policy.set.GIT_CONFIG_*`, ver
+//! `CodexRunner` e `codex_shim::codex_argv`), e argumento do usuário pode
+//! desfazê-lo: [`breaks_guard`] diz qual, para quem chama recusar.
 
 /// Subcomandos que não abrem sessão de agente: conta, config, manutenção.
 /// Conferido contra `codex --help` do codex-cli 0.144.1. Subcomando novo que
@@ -52,9 +54,118 @@ pub fn hosts(args: &[String]) -> bool {
         .is_some_and(|f| PASSTHROUGH_SUBCOMMANDS.contains(&f.as_str()))
 }
 
+/// O primeiro argumento que desligaria o guarda-corpo do TYBA no codex, ou
+/// `None`. O `--disable hooks` vence o `--enable` em qualquer ordem, e o
+/// último `-c` de uma chave vence (conferido no codex 0.163): por isso
+/// recusar, não reordenar. Recusa, em todas as formas que o clap aceita
+/// (`--x v`, `--x=v`, `-cv`, `-c=v`), inclusive depois de `--`:
+///
+/// - `--disable`/`--enable` de qualquer feature com `hooks` no nome;
+/// - `-c`/`--config` cuja chave comece com `hooks`, `features.hooks` ou
+///   `shell_environment_policy`, ou que troque a tabela `features` inteira
+///   com `hooks` no valor.
+pub fn breaks_guard(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (arg, None),
+        };
+        let (kind, value) = match flag {
+            "--disable" | "--enable" => ("feature", inline.or_else(|| args.get(i + 1).cloned())),
+            "--config" | "-c" => ("config", inline.or_else(|| args.get(i + 1).cloned())),
+            _ if arg.starts_with("-c") && !arg.starts_with("--") => {
+                let v = &arg[2..];
+                ("config", Some(v.strip_prefix('=').unwrap_or(v).to_string()))
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let value = value.unwrap_or_default();
+        let bad = match kind {
+            "feature" => normalized(&value).contains("hooks"),
+            _ => config_touches_guard(&value),
+        };
+        if bad {
+            return Some(if arg.contains(&value) || value.is_empty() {
+                arg.to_string()
+            } else {
+                format!("{arg} {value}")
+            });
+        }
+        i += 1;
+    }
+    None
+}
+
+fn normalized(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn config_touches_guard(kv: &str) -> bool {
+    let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+    let key = normalized(key);
+    key.starts_with("hooks")
+        || key.starts_with("features.hooks")
+        || key.starts_with("shell_environment_policy")
+        || (key == "features" && normalized(value).contains("hooks"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breaks_guard_refuses_every_form_that_touches_the_hooks() {
+        for form in [
+            &["--disable", "hooks"][..],
+            &["--disable=hooks"],
+            &["--enable", "hooks"],
+            &["--enable=Hooks"],
+            &["--disable", "plugin_hooks"],
+            &["-c", "hooks.PreToolUse=[]"],
+            &["-chooks.state={}"],
+            &["-c=hooks.state={}"],
+            &["--config", "hooks={}"],
+            &["--config=hooks.PreToolUse=[]"],
+            &["-c", "features.hooks=false"],
+            &["-c", "\"features\".hooks=false"],
+            &["-c", " features . hooks =false"],
+            &["-c", "features={hooks=false}"],
+            &["-c", "shell_environment_policy.set.GIT_CONFIG_COUNT=\"0\""],
+            &["-c", "shell_environment_policy.inherit=\"none\""],
+            &["--config=shell_environment_policy={}"],
+            &["exec", "faz x", "-c", "hooks={}"],
+            &["--", "--disable", "hooks"],
+            &["-m", "o3", "--disable", "hooks"],
+        ] {
+            assert!(breaks_guard(&args(form)).is_some(), "{form:?}");
+        }
+    }
+
+    #[test]
+    fn breaks_guard_lets_the_rest_through() {
+        for form in [
+            &[][..],
+            &["-c", "model=\"o3\""],
+            &["-cmodel=o3"],
+            &["--config=model_reasoning_effort=high"],
+            &["-c", "features.web_search=true"],
+            &["--enable", "web_search_request"],
+            &["--disable", "unified_exec"],
+            &["--sandbox", "workspace-write"],
+            &["-m", "gpt-5.5-codex", "conserte os hooks do teste"],
+            &["exec", "rode os testes"],
+        ] {
+            assert_eq!(breaks_guard(&args(form)), None, "{form:?}");
+        }
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()

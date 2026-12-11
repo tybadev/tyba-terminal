@@ -17,8 +17,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// O argv do codex de verdade: os `--config` do TYBA na frente (opções
-/// globais do codex) e os args do usuário intactos depois.
+/// O argv do codex de verdade: os args do usuário intactos e os `--config`
+/// do TYBA depois deles, para o último `-c` de cada chave ser o do TYBA
+/// (defesa em profundidade: o que desligaria o guarda-corpo já é recusado
+/// antes, por [`crate::agent::codex_cli::breaks_guard`]). Com `--` nos args
+/// do usuário, o que vem depois é posicional: aí os do TYBA vão na frente.
 ///
 /// O `-c hooks.*` não troca os hooks do dono: o codex põe os `-c` numa
 /// camada própria (`SessionFlags`), descobre os hooks camada por camada e
@@ -31,6 +34,10 @@ pub fn codex_argv(
     env_get: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
     let mut argv = Vec::new();
+    let tyba_last = !user_args.iter().any(|a| a == "--");
+    if tyba_last {
+        argv.extend(user_args.iter().cloned());
+    }
     for over in guard_hook_cmd
         .map(crate::agent::codex_hooks::codex_config_overrides)
         .unwrap_or_default()
@@ -45,7 +52,9 @@ pub fn codex_argv(
             crate::agent::codex_hooks::toml_string(&value)
         ));
     }
-    argv.extend(user_args.iter().cloned());
+    if !tyba_last {
+        argv.extend(user_args.iter().cloned());
+    }
     argv
 }
 
@@ -97,6 +106,13 @@ pub fn maybe_run_codex_mode() -> Option<i32> {
 pub fn exec_free_codex(user_args: &[String]) -> i32 {
     use std::os::unix::process::CommandExt;
 
+    if let Some(arg) = crate::agent::codex_cli::breaks_guard(user_args) {
+        eprintln!(
+            "tyba: o codex não sobe com `{arg}` aqui: desligaria o guarda-corpo do TYBA \
+             (hooks e o pre-push por shell_environment_policy). Rode sem esse argumento."
+        );
+        return 2;
+    }
     let wrapper_dir = std::env::var_os("TYBA_WRAPPER_DIR").map(PathBuf::from);
     let Some(real) = real_codex(
         std::env::var("TYBA_REAL_CODEX").ok().as_deref(),
@@ -141,7 +157,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_argv_puts_tyba_options_first_and_keeps_user_args() {
+    fn codex_argv_puts_tyba_options_last_and_keeps_user_args() {
         let mut env = std::collections::HashMap::new();
         crate::agent::git_hooks::with_hooks(&mut env, Path::new("/dados/git-hooks"));
         let argv = codex_argv(
@@ -149,7 +165,17 @@ mod tests {
             Some("'/usr/bin/tyba' _hook --guard-only"),
             |k| env.get(k).cloned(),
         );
-        assert_eq!(&argv[argv.len() - 2..], ["exec", "faz x"]);
+        // Os do usuário na frente; os `--config` do TYBA por último vencem.
+        assert_eq!(&argv[..2], ["exec", "faz x"]);
+        assert_eq!(argv[argv.len() - 2], "--config");
+        // Com `--`, o resto é posicional: os do TYBA vão na frente.
+        let dashed = codex_argv(
+            &["--".to_string(), "-c".to_string()],
+            Some("'/usr/bin/tyba' _hook --guard-only"),
+            |k| env.get(k).cloned(),
+        );
+        assert_eq!(&dashed[dashed.len() - 2..], ["--", "-c"]);
+        assert_eq!(dashed[0], "--config");
         // O guarda-corpo de texto (merge, aprovação, desligar o hook) vai por
         // `-c hooks.*`, que soma aos hooks do dono.
         assert!(argv.iter().any(|a| a.starts_with("hooks.PreToolUse=")));

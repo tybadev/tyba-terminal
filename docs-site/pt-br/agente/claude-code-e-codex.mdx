@@ -77,9 +77,12 @@ Em **Configurações → Agentes → Review do diff**, **Quem recebe seus coment
 | Outro | abre o campo **Comando do agente** |
 
 <Warning>
-**"Outro" não passa por shell.** O nome do programa só escolhe o agente: `codex` sobe o Codex, **qualquer outra coisa sobe o Claude Code**. Os argumentos vão para ele como uma lista: `claude --model opus` sobe o Claude Code com `--model opus`. Espaço separa argumentos; aspas simples ou duplas agrupam (`--append-system-prompt "seja breve"`); `$VAR`, `~`, `*`, `;` e `|` chegam como texto, sem expansão.
+**"Outro" não passa por shell.** O nome do programa só escolhe o agente: `codex` sobe o Codex, **qualquer outra coisa sobe o Claude Code**. Os argumentos vão para ele como uma lista: `claude --model opus` sobe o Claude Code com `--model opus`. Espaço separa argumentos; aspas simples ou duplas agrupam (`--append-system-prompt "seja breve"`); `$VAR`, `~`, `*`, `;` e `|` chegam como texto, sem expansão. No Windows, quando o `claude` ou o `codex` instalado é um `.cmd`, o Windows passa os argumentos pelo `cmd.exe`, e `&`, `|` e `%VAR%` voltam a ser interpretados: lá, evite esses caracteres no campo.
 
-Ficam de fora as flags que desligariam os hooks do TYBA (`--bare`, `--safe-mode`, `--settings`, `--setting-sources`) e as que retomam outra conversa (`--resume`, `--continue`): a sessão não abre e o erro diz qual argumento foi recusado.
+Ficam de fora os argumentos que desligariam o guarda-corpo do TYBA e os que retomam outra conversa: a sessão não abre e o erro diz qual argumento foi recusado.
+
+- **Claude Code:** `--bare`, `--safe-mode`, `--settings`, `--setting-sources`; para retomar, `--resume` e `--continue`.
+- **Codex:** `--disable`/`--enable` de feature com `hooks` no nome, e `-c`/`--config` com chave começando em `hooks`, `features.hooks` ou `shell_environment_policy` (é por elas que o TYBA põe o guarda-corpo e o hook `pre-push`); para retomar, `resume` e `fork`.
 </Warning>
 
 ## Veja também

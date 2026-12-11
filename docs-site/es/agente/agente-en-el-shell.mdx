@@ -20,7 +20,7 @@ Los argumentos pasan directo: `claude --resume` y `claude -p "…"` arrancan igu
 
 ## Y el `codex`
 
-El `codex` escrito también pasa por la integración: arranca libre, con el sandbox y la aprobación que configuraste en él, y con el hook `pre-push` de TYBA. Merge y aprobación de PR y `--no-verify` se rechazan por el texto del comando, como en Claude.
+El `codex` escrito también pasa por la integración: arranca libre, con el sandbox y la aprobación que configuraste en él, y con el hook `pre-push` de TYBA. Merge y aprobación de PR y `--no-verify` se rechazan por el texto del comando, como en Claude. Un argumento que apagaría esa baranda no arranca codex: `--disable`/`--enable` de una feature con `hooks` en el nombre y `-c`/`--config` con clave que empieza por `hooks`, `features.hooks` o `shell_environment_policy`.
 
 ## Correr sin TYBA
 
