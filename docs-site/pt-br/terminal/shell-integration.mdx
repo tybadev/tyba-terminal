@@ -7,7 +7,7 @@ Um terminal comum não faz ideia do que está acontecendo dentro dele. Ele vê b
 
 A **shell integration** resolve isso: o TYBA injeta um punhado de hooks no shell da sessão, e o shell passa a *contar* onde está — prompt começou, comando começou, comando terminou com o código tal, o diretório mudou.
 
-**Configurações → Terminal → O que o TYBA sabe da sessão → Integração com o zsh.** Vem **ligada**.
+**Configurações → Terminal → O que o TYBA sabe da sessão → Integração com o zsh e o bash.** Vem **ligada**.
 
 ## O que você ganha
 
@@ -43,7 +43,7 @@ Consequência: sua configuração roda inteira, na ordem de sempre, e o TYBA ent
 | **Sessões SSH** | Não — o shell é do outro lado, e o TYBA não escreve na máquina remota. |
 
 <Note>
-O toggle se chama **"Shell integration (zsh)"** porque o zsh é o caminho principal e o padrão do macOS. Ele governa os dois: desligou, nem zsh nem bash recebem hooks.
+O toggle se chama **"Integração com o zsh e o bash"** e governa os dois: desligou, nem zsh nem bash recebem hooks.
 </Note>
 
 O TYBA usa o `$SHELL` do sistema — [não há shell padrão configurável](/pt-br/terminal/usando-o-terminal). Se você quer os hooks, o caminho é ter zsh ou bash como seu shell.
@@ -69,7 +69,7 @@ No macOS e no Linux ela vai além de detectar: define no shell da sessão as fun
 
 ## Desligar
 
-**Configurações → Terminal → O que o TYBA sabe da sessão → Integração com o zsh**, toggle off. Vale para as sessões **novas** — os hooks entram no nascimento do shell, então as sessões já abertas continuam como estão até você abrir outra.
+**Configurações → Terminal → O que o TYBA sabe da sessão → Integração com o zsh e o bash**, toggle off. Vale para as sessões **novas** — os hooks entram no nascimento do shell, então as sessões já abertas continuam como estão até você abrir outra.
 
 Motivo legítimo para desligar: seu shell tem uma config exótica e alguma coisa começou a se comportar estranho — prompt duplicado, `PROMPT_COMMAND` brigando, um plugin que não gosta de companhia. Desligar é o teste de duas linhas para saber se o TYBA é o culpado.
 
