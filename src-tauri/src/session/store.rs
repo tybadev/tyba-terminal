@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TEXT NOT NULL,
     cwd TEXT,
     agent_conversation_id TEXT,
+    agent_conversation_cwd TEXT,
     ssh_logged_in INTEGER NOT NULL DEFAULT 0,
     ssh_integration TEXT
 );
@@ -54,7 +55,10 @@ CREATE TABLE IF NOT EXISTS approval_history (
     risk TEXT NOT NULL,
     decision TEXT NOT NULL,
     requested_at_ms INTEGER NOT NULL,
-    resolved_at_ms INTEGER NOT NULL
+    resolved_at_ms INTEGER NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'tyba',
+    call_key TEXT,
+    status TEXT NOT NULL DEFAULT 'resolved'
 );
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
@@ -107,6 +111,8 @@ CREATE TABLE IF NOT EXISTS launch_config_slot (
     cwd_rel TEXT,
     isolate INTEGER NOT NULL DEFAULT 0,
     initial_prompt TEXT,
+    model TEXT,
+    run_on_open INTEGER NOT NULL DEFAULT 0,
     position INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS launch_config_tab (
@@ -226,7 +232,124 @@ CREATE TABLE IF NOT EXISTS snippet (
     uses INTEGER NOT NULL DEFAULT 0,
     last_used_at_ms INTEGER
 );
+-- Não perguntar mais para este comando, do convite de snippet: a
+-- assinatura do curl (método, host e caminho, já redigida), nunca o comando.
+-- Nasce aqui, em toda abertura, sem degrau de migração.
+CREATE TABLE IF NOT EXISTS snippet_invite_refusal (
+    signature TEXT PRIMARY KEY,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notification (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    session_title TEXT NOT NULL,
+    agent TEXT,
+    kind TEXT NOT NULL,
+    category TEXT NOT NULL,
+    approval_id INTEGER,
+    pending INTEGER NOT NULL DEFAULT 0,
+    decision TEXT,
+    risk TEXT,
+    command TEXT,
+    detail TEXT,
+    usage_window TEXT,
+    usage_pct REAL,
+    usage_resets_at INTEGER,
+    read INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS notification_by_time ON notification (at_ms);
+-- Contagens do turno de uma linha terminou ou falhou. Tabela à parte, e não
+-- coluna em `notification`: nasce aqui, em toda abertura, sem degrau de
+-- migração. Só números: caminho e prompt do turno nunca vêm para o disco.
+CREATE TABLE IF NOT EXISTS notification_turn (
+    notification_id INTEGER PRIMARY KEY,
+    seq INTEGER NOT NULL,
+    files INTEGER,
+    insertions INTEGER NOT NULL,
+    deletions INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    cost_usd REAL
+);
+-- O host, o evento e a ferramenta de uma linha `remote_agent` (SSH fase 2,
+-- bloco 7). Tabela à parte, como `notification_turn`: nasce em toda
+-- abertura, sem degrau. Nunca comando, `tool_input` nem caminho.
+CREATE TABLE IF NOT EXISTS notification_remote (
+    notification_id INTEGER PRIMARY KEY,
+    host_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    tool_name TEXT
+);
+CREATE TABLE IF NOT EXISTS orbit_graph (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    dir TEXT NOT NULL,
+    body_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    imported_hash TEXT,
+    consented INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS orbit_integration (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    body_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    imported_hash TEXT,
+    consented INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS orbit_role (
+    name TEXT PRIMARY KEY,
+    body_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    imported_hash TEXT
+);
+CREATE TABLE IF NOT EXISTS orbit_note_file (
+    graph_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    dir TEXT NOT NULL,
+    file TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    cache_hash TEXT NOT NULL,
+    conflict_disk TEXT,
+    conflict_mine TEXT,
+    PRIMARY KEY (graph_id, node_id)
+);
+CREATE TABLE IF NOT EXISTS orbit_template (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    body_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS orbit_run (
+    id TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER,
+    status TEXT NOT NULL,
+    body_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS orbit_run_by_graph ON orbit_run (graph_id, started_at_ms);
+CREATE TABLE IF NOT EXISTS recent_folder (
+    path TEXT PRIMARY KEY,
+    last_opened_at_ms INTEGER NOT NULL
+);
 ";
+
+/// Quantas pastas recentes o banco guarda. Mais do que a tela mostra
+/// ([`RECENT_FOLDERS_SHOWN`]) para que pasta apagada do disco, filtrada na
+/// leitura, não deixe a lista curta.
+const RECENT_FOLDERS_KEPT: i64 = 20;
+
+/// Quantas pastas recentes a tela inicial recebe.
+const RECENT_FOLDERS_SHOWN: usize = 8;
+
+/// Pasta local aberta pelo usuário, para a tela inicial. Ver
+/// [`Store::touch_recent_folder`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RecentFolder {
+    pub path: String,
+    pub last_opened_at_ms: i64,
+}
 
 /// Teto do histórico. Sem ele a tabela cresce com o uso e nunca encolhe: é a
 /// única do banco alimentada por cada Enter que o usuário dá. Dimensionado para
@@ -258,7 +381,12 @@ const HISTORY_CANDIDATES: i64 = 2_000;
 /// descartada continuam no banco sem dono, contam em "todos os repos" e somem
 /// de qualquer escopo — o contrário seria atribuí-las a um repo que ninguém
 /// tem como conferir.
-const APPROVAL_SCOPE: &str = "requested_at_ms >= ?1 AND (?2 IS NULL OR repo_root = ?2)";
+///
+/// `status = 'resolved'` porque a linha pendente (prompt nativo do Claude ainda
+/// aberto) não é pedido decidido de nenhum jeito: contá-la no total inflaria o
+/// denominador de todo percentual com algo que ainda pode virar qualquer coisa.
+const APPROVAL_SCOPE: &str =
+    "requested_at_ms >= ?1 AND (?2 IS NULL OR repo_root = ?2) AND status = 'resolved'";
 
 /// Sessão de agente, a partir do `kind` serializado (`{\"type\":\"agent\",…}`).
 ///
@@ -493,6 +621,34 @@ pub enum StoreError {
 ///     com backfill `1` para toda sessão SSH que já existe: elas estavam vivas
 ///     antes da coluna, e sem o backfill o boot as esqueceria. Conferido em
 ///     2026-09-16: nenhuma branch remota usava versão acima de 7.
+/// 9 — `host.integration_enabled`, `sessions.ssh_integration` e
+///     `command_history.host_id` (com o índice por Host) entram juntos.
+/// 10 — `approval_history.origin`, `.call_key` e `.status` entram, com o
+///     índice `(session_id, status)`: o histórico passa a registrar também o
+///     amarelo que o prompt nativo do Claude decidiu, marcado como deduzido
+///     (`claude_native_inferred`) e nascendo `pending` até o `PostToolUse` ou
+///     o fechamento. Linha antiga fica `tyba`/`resolved` pelos defaults — é o
+///     que ela era. Conferido em 2026-09-23: nenhuma outra branch usava 10.
+/// 11 — `command_spec` é resemeada de novo: a base ganhou `ls`, `cat`,
+///     `grep`, `find`, a árvore do `docker compose` e o nome longo de cada
+///     flag (`--all` além de `-a`). Mesmo motivo do 7. Conferido em
+///     2026-10-12: nenhuma branch local usava 11.
+/// 12 — `sessions.agent_conversation_cwd` entra: a pasta em que a conversa do
+///     agente rodava, em par com `agent_conversation_id`. É o que deixa o
+///     shell restaurado retomar a conversa mesmo depois de um `cd`. Conferido
+///     em 2026-10-14: nenhuma branch local nem remota usava 12.
+/// 13 — `command_spec` é resemeada mais uma vez: a base ganhou os comandos de
+///     sistema (`tar`, `rsync`, `chmod`, `kill`, `sed`…) e de linguagem (`node`,
+///     `python`, `go`, `uv`…). Mesmo motivo do 7. Conferido em 2026-10-14:
+///     nenhuma branch local nem remota usava 13.
+/// 14 — `launch_config_slot.model` e `.run_on_open` entram: o modelo do
+///     agente Claude do slot e o "rodar ao abrir" do slot de shell. Os dois
+///     nascem vazios/desligados — a configuração que já existia continua
+///     abrindo do jeito de antes. Conferido em 2026-10-15: nenhuma branch
+///     local nem remota usava 14.
+/// 15 — `maestro_graph`, `maestro_integration` e `maestro_run` passam a
+///     `orbit_*` (o recurso se chamava Maestro), com os dados. Conferido em
+///     2026-10-16: nenhuma branch local nem remota usava 15.
 ///
 /// Degrau próprio para cada um, e nunca linha nova na [`BASELINE_COLUMNS`]: a
 /// base só roda em banco na versão 0, então quem já subiu de versão nunca mais
@@ -504,7 +660,7 @@ pub enum StoreError {
 /// `from >= SCHEMA_VERSION` antes de olhar degrau nenhum. O teste discriminante
 /// de cada um passa isolado, porque simula o banco na versão anterior, que é
 /// justamente o caso em que ambos rodam.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 15;
 
 /// Colunas da versão 1, na ordem em que nasceram. Guardadas por `table_info` em
 /// vez de tentadas às cegas porque os três estados possíveis convergem aqui: o
@@ -575,6 +731,9 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, Stor
 /// ficar para trás é reexecutar um punhado de `PRAGMA table_info` por abertura,
 /// até a próxima que der certo.
 /// A base de subcomando e flag, extraída dos specs do Fig em tempo de build.
+///
+/// Derivada de `withfig/autocomplete`, MIT, Copyright (c) 2021 Hercules Labs
+/// Inc. (Fig) — o aviso completo está em `THIRD_PARTY_NOTICES.md`.
 ///
 /// Formato: uma linha por entrada, campos separados por TAB — `command`,
 /// `path`, `kind`, `description`. TAB porque nenhum nome de comando, caminho ou
@@ -698,6 +857,145 @@ fn migrate_ssh_integration(conn: &Connection) -> Result<(), StoreError> {
         conn.execute(
             "CREATE INDEX IF NOT EXISTS command_history_by_host
              ON command_history (host_id, started_at_ms DESC)",
+            [],
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("COMMIT")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Degrau 10, numa transação só: as três colunas e o índice nascem juntos. O
+/// fechamento das pendentes por sessão consulta `status` pelo índice, e linha
+/// com `origin` sem `status` não teria como dizer se já foi decidida.
+///
+/// O índice nasce AQUI e nunca no `SCHEMA`, pelo mesmo motivo do degrau 9: o
+/// `SCHEMA` roda antes da migração, e num banco na 9 a coluna `status` ainda
+/// não existe — o `CREATE INDEX` derrubaria o `Store::open` inteiro.
+fn migrate_approval_origin(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("BEGIN")?;
+    let result = (|| -> Result<(), StoreError> {
+        if !has_column(conn, "approval_history", "origin")? {
+            // Toda linha que já existe foi decidida pelo gate do TYBA: o
+            // default é a verdade dela, não um palpite.
+            conn.execute(
+                "ALTER TABLE approval_history ADD COLUMN origin TEXT NOT NULL DEFAULT 'tyba'",
+                [],
+            )?;
+        }
+        if !has_column(conn, "approval_history", "call_key")? {
+            conn.execute("ALTER TABLE approval_history ADD COLUMN call_key TEXT", [])?;
+        }
+        if !has_column(conn, "approval_history", "status")? {
+            conn.execute(
+                "ALTER TABLE approval_history ADD COLUMN status TEXT NOT NULL DEFAULT 'resolved'",
+                [],
+            )?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS approval_history_by_session_status
+             ON approval_history (session_id, status)",
+            [],
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("COMMIT")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Degrau 14, numa transação só pelo mesmo motivo do 8: as duas colunas são as
+/// opções do mesmo slot, e o `SELECT` do load lê as duas — com uma só, toda
+/// launch config deixaria de carregar.
+fn migrate_launch_slot_options(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("BEGIN")?;
+    let result = (|| -> Result<(), StoreError> {
+        if !has_column(conn, "launch_config_slot", "model")? {
+            conn.execute("ALTER TABLE launch_config_slot ADD COLUMN model TEXT", [])?;
+        }
+        if !has_column(conn, "launch_config_slot", "run_on_open")? {
+            conn.execute(
+                "ALTER TABLE launch_config_slot
+                 ADD COLUMN run_on_open INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("COMMIT")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Tabelas do grafo de antes do nome Orbit (o recurso se chamava Maestro) e a
+/// nova de cada uma, com as colunas — as mesmas nos dois lados.
+const ORBIT_LEGACY_TABLES: &[(&str, &str, &str)] = &[
+    (
+        "maestro_graph",
+        "orbit_graph",
+        "id, name, dir, body_json, updated_at_ms, imported_hash, consented",
+    ),
+    (
+        "maestro_integration",
+        "orbit_integration",
+        "id, name, body_json, updated_at_ms, imported_hash, consented",
+    ),
+    (
+        "maestro_run",
+        "orbit_run",
+        "id, graph_id, started_at_ms, finished_at_ms, status, body_json",
+    ),
+];
+
+/// Degrau 15: `maestro_*` → `orbit_*`. As tabelas novas já nasceram vazias
+/// pelo [`SCHEMA`], então é cópia e não `RENAME`: as linhas vão para a nova e
+/// a antiga sai (o índice dela vai junto). Numa transação só — copiar sem
+/// apagar deixaria a próxima tentativa copiar de novo por cima do que o dono
+/// editou depois; apagar sem copiar perderia os grafos.
+fn migrate_orbit_tables(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("BEGIN")?;
+    let result = (|| -> Result<(), StoreError> {
+        for (old, new, columns) in ORBIT_LEGACY_TABLES {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                params![old],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                continue;
+            }
+            // Nomes vêm da constante acima, nunca de entrada externa.
+            conn.execute(
+                &format!("INSERT OR IGNORE INTO {new} ({columns}) SELECT {columns} FROM {old}"),
+                [],
+            )?;
+            conn.execute(&format!("DROP TABLE {old}"), [])?;
+        }
+        // As saídas de cada nó guardam o caminho absoluto do arquivo, dentro
+        // de `<perfil>/maestro/runs/`; a pasta muda para `orbit/runs/` no boot
+        // (`orbit::run::default_root`). No JSON, a barra invertida do Windows
+        // vem dobrada.
+        conn.execute(
+            "UPDATE orbit_run SET body_json =
+                replace(replace(body_json, '/maestro/runs/', '/orbit/runs/'),
+                        '\\\\maestro\\\\runs\\\\', '\\\\orbit\\\\runs\\\\')
+             WHERE body_json LIKE '%maestro%'",
             [],
         )?;
         Ok(())
@@ -917,6 +1215,94 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
         true
     };
 
+    let approval_origin_applied = if from < 10 {
+        match migrate_approval_origin(conn) {
+            Ok(()) => true,
+            Err(e) => {
+                skipped.push(format!("approval_history origem (degrau 10): {e}"));
+                false
+            }
+        }
+    } else {
+        true
+    };
+
+    // Degrau 11: a mesma semeadura, pelo mesmo motivo do 7 — o artefato
+    // cresceu, e quem já está carimbado só recebe o que cresceu por aqui.
+    // Abaixo de 7 a semeadura acima JÁ usou o artefato de hoje; rodá-la de novo
+    // seria pagar a conferência de milhares de linhas para nada.
+    let spec_reseed_applied = if (7..11).contains(&from) {
+        match seed_command_spec(conn) {
+            Ok(()) => true,
+            Err(e) => {
+                skipped.push(format!("command_spec (degrau 11): {e}"));
+                false
+            }
+        }
+    } else {
+        true
+    };
+
+    let conversation_cwd_applied = if from < 12 {
+        match has_column(conn, "sessions", "agent_conversation_cwd") {
+            Ok(true) => true,
+            Ok(false) => match conn.execute(
+                "ALTER TABLE sessions ADD COLUMN agent_conversation_cwd TEXT",
+                [],
+            ) {
+                Ok(_) => true,
+                Err(e) => {
+                    skipped.push(format!("sessions.agent_conversation_cwd: {e}"));
+                    false
+                }
+            },
+            Err(e) => {
+                skipped.push(format!("sessions.agent_conversation_cwd: {e}"));
+                false
+            }
+        }
+    } else {
+        true
+    };
+
+    // Degrau 13: a mesma semeadura do 11, de novo porque o artefato cresceu.
+    // Abaixo de 11 a semeadura do degrau 6 ou do 11 já usou o artefato de hoje.
+    let spec_reseed_13_applied = if (11..13).contains(&from) {
+        match seed_command_spec(conn) {
+            Ok(()) => true,
+            Err(e) => {
+                skipped.push(format!("command_spec (degrau 13): {e}"));
+                false
+            }
+        }
+    } else {
+        true
+    };
+
+    let launch_slot_options_applied = if from < 14 {
+        match migrate_launch_slot_options(conn) {
+            Ok(()) => true,
+            Err(e) => {
+                skipped.push(format!("launch_config_slot opções (degrau 14): {e}"));
+                false
+            }
+        }
+    } else {
+        true
+    };
+
+    let orbit_tables_applied = if from < 15 {
+        match migrate_orbit_tables(conn) {
+            Ok(()) => true,
+            Err(e) => {
+                skipped.push(format!("tabelas do Orbit (degrau 15): {e}"));
+                false
+            }
+        }
+    } else {
+        true
+    };
+
     let reached = match (
         baseline_applied,
         scrollback_applied,
@@ -926,16 +1312,30 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
         spec_seed_applied,
         ssh_auth_applied,
         ssh_integration_applied,
+        approval_origin_applied,
+        spec_reseed_applied,
+        conversation_cwd_applied,
+        spec_reseed_13_applied,
+        launch_slot_options_applied,
+        orbit_tables_applied,
     ) {
-        (true, true, true, true, true, true, true, true) => SCHEMA_VERSION,
-        (true, true, true, true, true, true, true, false) => 8,
-        (true, true, true, true, true, true, false, _) => 7,
-        (true, true, true, true, true, false, _, _) => 5,
-        (true, true, true, true, false, _, _, _) => 4,
-        (true, true, true, false, _, _, _, _) => 3,
-        (true, true, false, _, _, _, _, _) => 2,
-        (true, false, _, _, _, _, _, _) => 1,
-        (false, _, _, _, _, _, _, _) => from,
+        (true, true, true, true, true, true, true, true, true, true, true, true, true, true) => {
+            SCHEMA_VERSION
+        }
+        (true, true, true, true, true, true, true, true, true, true, true, true, true, false) => 14,
+        (true, true, true, true, true, true, true, true, true, true, true, true, false, _) => 13,
+        (true, true, true, true, true, true, true, true, true, true, true, false, _, _) => 12,
+        (true, true, true, true, true, true, true, true, true, true, false, _, _, _) => 11,
+        (true, true, true, true, true, true, true, true, true, false, _, _, _, _) => 10,
+        (true, true, true, true, true, true, true, true, false, _, _, _, _, _) => 9,
+        (true, true, true, true, true, true, true, false, _, _, _, _, _, _) => 8,
+        (true, true, true, true, true, true, false, _, _, _, _, _, _, _) => 7,
+        (true, true, true, true, true, false, _, _, _, _, _, _, _, _) => 5,
+        (true, true, true, true, false, _, _, _, _, _, _, _, _, _) => 4,
+        (true, true, true, false, _, _, _, _, _, _, _, _, _, _) => 3,
+        (true, true, false, _, _, _, _, _, _, _, _, _, _, _) => 2,
+        (true, false, _, _, _, _, _, _, _, _, _, _, _, _) => 1,
+        (false, _, _, _, _, _, _, _, _, _, _, _, _, _) => from,
     };
     if reached > from {
         conn.pragma_update(None, "user_version", reached)?;
@@ -944,10 +1344,235 @@ fn migrate(conn: &Connection) -> Result<Vec<String>, StoreError> {
     Ok(skipped)
 }
 
+/// O que a coluna `block_checkpoint.bytes` guarda. Ver [`Store::save_checkpoint`].
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CheckpointBody {
+    lines: Vec<crate::blocks::LogicalLine>,
+    /// Cortadas no momento da gravação — o dreno não tem mais os bytes para
+    /// recontá-las.
+    truncated: usize,
+}
+
+/// Marca em `settings` de que a redação de [`Store::redact_legacy_once`] já
+/// rodou neste banco. Gravada na MESMA transação da redação: ou as duas
+/// entram, ou nenhuma. Fora do prefixo `pref.`, então não vai para o front.
+const LEGACY_REDACTION_KEY: &str = "meta.legacy_redaction_v2";
+
+/// Marca própria do `VACUUM` que segue a redação. Separada para que um
+/// `VACUUM` que falha seja a única coisa retentada no boot seguinte.
+const LEGACY_VACUUM_KEY: &str = "meta.legacy_vacuum_v2";
+
+/// Colunas de texto que vieram do terminal ou do agente. As linhas de bloco e
+/// de checkpoint são JSON, e `command_history.command` carrega a chave de
+/// import junto — as três têm passada própria.
+const LEGACY_TEXT_COLUMNS: &[(&str, &str)] = &[
+    ("sessions", "title"),
+    ("block", "command"),
+    ("block", "cwd"),
+    ("block_checkpoint", "command"),
+    ("command_history", "cwd"),
+    ("approval_history", "command"),
+    ("approval_history", "cwd"),
+    ("notification", "session_title"),
+    ("notification", "command"),
+    ("notification", "detail"),
+];
+
+fn has_setting(conn: &Connection, key: &str) -> Result<bool, StoreError> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM settings WHERE key = ?1",
+            params![key],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn set_marker(conn: &Connection, key: &str) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = '1'",
+        params![key],
+    )?;
+    Ok(())
+}
+
+/// `redact` numa coluna inteira; reescreve só a linha que muda. Coluna que
+/// não existe (banco degradado) é pulada, não derruba a passada.
+fn redact_text_column(conn: &Connection, table: &str, column: &str) -> Result<usize, StoreError> {
+    if !has_column(conn, table, column)? {
+        return Ok(0);
+    }
+    // `table` e `column` vêm de constante do próprio código.
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL"
+        ))?;
+        let mapped = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        mapped
+    };
+    let mut changes = 0;
+    for (rowid, text) in rows {
+        let redacted = redact(&text);
+        if redacted != text {
+            conn.execute(
+                &format!("UPDATE {table} SET {column} = ?2 WHERE rowid = ?1"),
+                params![rowid, redacted.as_ref()],
+            )?;
+            changes += 1;
+        }
+    }
+    Ok(changes)
+}
+
+/// `command_history.command`, com a `import_key` recalculada sobre o comando
+/// redigido: a antiga é hash do texto com a senha, e um dicionário offline a
+/// recupera. Se a chave nova já existe, a linha é a mesma entrada importada
+/// duas vezes e sai.
+fn redact_command_history(conn: &Connection) -> Result<usize, StoreError> {
+    if !has_column(conn, "command_history", "command")? {
+        return Ok(0);
+    }
+    let keyed = has_column(conn, "command_history", "import_key")?;
+    let rows: Vec<(i64, String, i64, Option<String>)> = {
+        let key = if keyed { "import_key" } else { "NULL" };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rowid, command, started_at_ms, {key} FROM command_history"
+        ))?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        mapped
+    };
+    let mut changes = 0;
+    for (rowid, command, started_at_ms, old_key) in rows {
+        let redacted = redact(&command);
+        if redacted == command {
+            continue;
+        }
+        changes += 1;
+        if !keyed {
+            conn.execute(
+                "UPDATE command_history SET command = ?2 WHERE rowid = ?1",
+                params![rowid, redacted.as_ref()],
+            )?;
+            continue;
+        }
+        // Prefixo desconhecido: sem como recalcular, a chave sai (NULL não
+        // colide no índice único).
+        let new_key = old_key
+            .as_deref()
+            .and_then(|k| crate::history::import::rekey(k, &redacted, started_at_ms));
+        if let Some(key) = &new_key {
+            let taken: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM command_history
+                               WHERE import_key = ?1 AND rowid <> ?2)",
+                params![key, rowid],
+                |row| row.get(0),
+            )?;
+            if taken {
+                conn.execute(
+                    "DELETE FROM command_history WHERE rowid = ?1",
+                    params![rowid],
+                )?;
+                continue;
+            }
+        }
+        conn.execute(
+            "UPDATE command_history SET command = ?2, import_key = ?3 WHERE rowid = ?1",
+            params![rowid, redacted.as_ref(), new_key],
+        )?;
+    }
+    Ok(changes)
+}
+
+/// `blocks::redact_lines` em cada bloco, um redator por bloco. Linha que não
+/// desserializa fica como está: `list_blocks` já não a mostra, e reescrevê-la
+/// exigiria adivinhar o formato.
+fn redact_block_lines(conn: &Connection) -> Result<usize, StoreError> {
+    if !has_column(conn, "block", "lines")? {
+        return Ok(0);
+    }
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare("SELECT id, lines FROM block")?;
+        let mapped = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        mapped
+    };
+    let mut changes = 0;
+    for (id, json) in rows {
+        let Ok(lines) = serde_json::from_str::<Vec<crate::blocks::LogicalLine>>(&json) else {
+            continue;
+        };
+        let redacted = crate::blocks::redact_lines(lines.clone());
+        if redacted != lines {
+            // Mesma serialização e mesma conta de `bytes` do `insert_block`.
+            let json = serde_json::to_string(&redacted)?;
+            conn.execute(
+                "UPDATE block SET lines = ?2, bytes = ?3 WHERE id = ?1",
+                params![id, json, json.len() as i64],
+            )?;
+            changes += 1;
+        }
+    }
+    Ok(changes)
+}
+
+/// O mesmo nas linhas de checkpoint. O byte cru do formato antigo é do dreno,
+/// que roda antes no boot e redige ao montar o bloco.
+fn redact_checkpoint_lines(conn: &Connection) -> Result<usize, StoreError> {
+    if !has_column(conn, "block_checkpoint", "bytes")? {
+        return Ok(0);
+    }
+    let rows: Vec<(String, Vec<u8>)> = {
+        let mut stmt = conn.prepare("SELECT session_id, bytes FROM block_checkpoint")?;
+        let mapped = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        mapped
+    };
+    let mut changes = 0;
+    for (session_id, bytes) in rows {
+        let Ok(body) = serde_json::from_slice::<CheckpointBody>(&bytes) else {
+            continue;
+        };
+        let redacted = crate::blocks::redact_lines(body.lines.clone());
+        if redacted != body.lines {
+            let bytes = serde_json::to_vec(&CheckpointBody {
+                lines: redacted,
+                truncated: body.truncated,
+            })?;
+            conn.execute(
+                "UPDATE block_checkpoint SET bytes = ?2 WHERE session_id = ?1",
+                params![session_id, bytes],
+            )?;
+            changes += 1;
+        }
+    }
+    Ok(changes)
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// Ver [`Store::degraded`].
     degraded: Option<String>,
+    /// O arquivo do banco, quando ele é do disco (`None` no de memória).
+    path: Option<PathBuf>,
+}
+
+/// Um `.tyba/config.toml` aprovado pelo dono (ver [`Store::approved_configs`]).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ApprovedConfig {
+    pub repo_root: String,
+    pub config_hash: String,
+    pub decided_at: String,
 }
 
 impl Store {
@@ -975,7 +1600,10 @@ impl Store {
         conn.pragma_update(None, "wal_autocheckpoint", 512)?;
 
         let span = crate::boot::Span::start("store.init");
-        let store = Self::init(conn);
+        let store = Self::init(conn).map(|store| Self {
+            path: Some(path.to_path_buf()),
+            ..store
+        });
         span.end();
         store
     }
@@ -986,10 +1614,15 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // `DELETE` zera o conteúdo em vez de só marcar a página como livre:
+        // checkpoint, bloco podado e histórico apagado não ficam legíveis no
+        // arquivo depois de sair da tabela (princípio #10).
+        conn.pragma_update(None, "secure_delete", "ON")?;
         conn.execute_batch(SCHEMA)?;
         let skipped = migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            path: None,
             degraded: (!skipped.is_empty()).then(|| {
                 format!(
                     "a migração do banco de sessões não aplicou {} passo(s): {}",
@@ -1010,6 +1643,69 @@ impl Store {
     /// mensagem em falha de boot (`app://boot-failed` + `bootFailure`).
     pub fn degraded(&self) -> Option<&str> {
         self.degraded.as_deref()
+    }
+
+    /// O banco é o arquivo do disco, não o de memória que o `open_store`
+    /// usa quando o do disco não abre.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub fn is_on_disk(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// Onde ficam as sessões cuja gravação falhou ([`Store::note_unsaved`]):
+    /// um arquivo ao lado do banco, porque o banco é justamente o que falhou.
+    fn unsaved_marker(&self) -> Option<PathBuf> {
+        Some(self.path.as_ref()?.with_file_name("daemon-unsaved"))
+    }
+
+    /// A sessão `id` não foi gravada (D6): o boot não a dá por órfã no
+    /// daemon só porque o banco não a conhece. Só o id, nada da sessão.
+    pub fn note_unsaved(&self, id: SessionId) {
+        use std::io::Write;
+        let Some(marker) = self.unsaved_marker() else {
+            return;
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&marker);
+        if let Ok(mut file) = file {
+            let _ = writeln!(file, "{id}");
+        }
+    }
+
+    /// As sessões que alguma execução não conseguiu gravar. `None`: há
+    /// marca e ela não dá para ler — nada é confiável.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub fn unsaved(&self) -> Option<std::collections::HashSet<SessionId>> {
+        let Some(marker) = self.unsaved_marker() else {
+            return Some(Default::default());
+        };
+        match std::fs::read_to_string(&marker) {
+            Ok(text) => Some(text.lines().filter_map(|l| l.trim().parse().ok()).collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Default::default()),
+            Err(_) => None,
+        }
+    }
+
+    /// Esquece da marca as sessões que não estão mais em `keep` (o daemon
+    /// não as tem): a lista não cresce para sempre.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub fn keep_unsaved(&self, keep: &std::collections::HashSet<SessionId>) {
+        let (Some(marker), Some(now)) = (self.unsaved_marker(), self.unsaved()) else {
+            return;
+        };
+        let left: Vec<String> = now
+            .iter()
+            .filter(|id| keep.contains(id))
+            .map(SessionId::to_string)
+            .collect();
+        if left.is_empty() {
+            let _ = std::fs::remove_file(&marker);
+        } else if left.len() != now.len() {
+            let _ = std::fs::write(&marker, left.join("\n") + "\n");
+        }
     }
 
     /// Devolve o WAL ao tamanho do que ele realmente precisa.
@@ -1035,28 +1731,39 @@ impl Store {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
         let cwd = s.cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let conversation_cwd = s
+            .agent_conversation_cwd
+            .as_ref()
+            .and_then(|p| p.to_str().map(str::to_string));
 
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO sessions (id, kind, title, repo_root, worktree, status, created_at, cwd,
-                                   agent_conversation_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                                   agent_conversation_id, agent_conversation_cwd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 kind = ?2, title = ?3, repo_root = ?4, worktree = ?5, status = ?6, cwd = ?8,
                 -- Nunca apaga um id já gravado: o upsert corre a cada troca de
                 -- status, e a `Session` em memória pode ainda não ter lido o
                 -- transcript. Quem esquece a conversa é o descarte da sessão.
-                agent_conversation_id = COALESCE(?9, agent_conversation_id)",
+                agent_conversation_id = COALESCE(?9, agent_conversation_id),
+                -- A pasta anda em PAR com o id: só muda quando vem id, e então
+                -- vale a que veio junto (mesmo NULL). Senão um id novo herdaria
+                -- a pasta da conversa anterior.
+                agent_conversation_cwd = CASE WHEN ?9 IS NULL
+                    THEN agent_conversation_cwd ELSE ?10 END",
             params![
                 s.id.to_string(),
                 kind,
-                s.title,
+                // O título pode vir do terminal (OSC 0/2) — princípio #10.
+                redact(&s.title),
                 repo_root,
                 worktree,
                 status,
                 s.created_at.to_rfc3339(),
                 cwd,
                 s.agent_conversation_id,
+                conversation_cwd,
             ],
         )?;
         Ok(())
@@ -1069,7 +1776,7 @@ impl Store {
     /// que a saída dela suma — deixá-la no disco esperando a retenção contraria
     /// justamente o gesto (princípio #10).
     ///
-    /// Numa transação porque as três apagam a mesma coisa: meio descarte é
+    /// Numa transação porque todas apagam a mesma coisa: meio descarte é
     /// output órfão que ninguém mais tem como listar nem apagar.
     pub fn remove_session(&self, id: SessionId) -> Result<(), StoreError> {
         let mut conn = self.conn.lock();
@@ -1079,6 +1786,12 @@ impl Store {
         tx.execute("DELETE FROM block WHERE session_id = ?1", params![key])?;
         tx.execute(
             "DELETE FROM block_checkpoint WHERE session_id = ?1",
+            params![key],
+        )?;
+        // O histórico de notificações também é saída da sessão. A auditoria
+        // de aprovações (`approval_history`) fica.
+        tx.execute(
+            "DELETE FROM notification WHERE session_id = ?1",
             params![key],
         )?;
         tx.commit()?;
@@ -1476,6 +2189,28 @@ impl Store {
         Ok(())
     }
 
+    /// Repos cujo `.tyba/config.toml` está aprovado: a decisão mais nova de
+    /// cada repo, quando ela é "aprovar" (Configurações → Segurança, "Ver
+    /// aprovados"). Mais recentes primeiro.
+    pub fn approved_configs(&self) -> Result<Vec<ApprovedConfig>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT repo_root, config_hash, decided_at FROM config_consents c
+             WHERE c.allowed = 1 AND c.rowid = (
+               SELECT d.rowid FROM config_consents d WHERE d.repo_root = c.repo_root
+               ORDER BY d.decided_at DESC, d.rowid DESC LIMIT 1)
+             ORDER BY c.decided_at DESC, c.repo_root",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ApprovedConfig {
+                repo_root: row.get(0)?,
+                config_hash: row.get(1)?,
+                decided_at: row.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<_, _>>().map_err(StoreError::from)
+    }
+
     pub fn lsp_managed_consent(&self, server_id: &str) -> Result<bool, StoreError> {
         use rusqlite::OptionalExtension;
         let conn = self.conn.lock();
@@ -1530,6 +2265,118 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// O prompt nativo do Claude abriu para esta chamada: linha **pendente**,
+    /// com origem `claude_native_inferred`.
+    ///
+    /// Nasce `pending` porque o Claude não tem evento de "o usuário negou" — o
+    /// desfecho é deduzido depois (R8): `PostToolUse` da mesma `call_key` ⇒
+    /// aprovada; o turno seguir sem ele ⇒ negada. `resolved_at_ms` é NOT NULL
+    /// no schema, então nasce igual ao pedido e ganha o valor real ao fechar.
+    ///
+    /// Mesma redação de [`Store::insert_approval_history`] (princípio nº 10): o
+    /// comando é o texto que o agente pediu para rodar, e é onde secret aparece.
+    pub fn insert_pending_inferred(
+        &self,
+        session_id: &str,
+        command: &str,
+        cwd: Option<&str>,
+        risk: &str,
+        call_key: &str,
+        now_ms: u64,
+    ) -> Result<i64, StoreError> {
+        let command = redact(command);
+        let cwd = cwd.map(|c| redact(c).into_owned());
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO approval_history
+                 (session_id, repo_root, command, cwd, risk, decision,
+                  requested_at_ms, resolved_at_ms, origin, call_key, status)
+             VALUES (?1, (SELECT repo_root FROM sessions WHERE id = ?1),
+                     ?2, ?3, ?4, 'pending', ?5, ?5,
+                     'claude_native_inferred', ?6, 'pending')",
+            params![session_id, command.as_ref(), cwd, risk, now_ms, call_key],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// O `PostToolUse` da chamada chegou: ela rodou, logo o prompt nativo foi
+    /// aprovado. Devolve o `id` da linha fechada, se alguma foi (é por ele que
+    /// a entrada do histórico de notificações acompanha a linha).
+    ///
+    /// Pega a linha deduzida **mais recente** com a chave que ainda está
+    /// pendente — ou que já foi fechada como `denied` por dedução. O segundo
+    /// caso é o conserto de uma dedução errada: um `PreToolUse` de outra
+    /// chamada (subagente, ferramenta em paralelo) pode chegar com este prompt
+    /// ainda aberto e fechá-lo como negado; o `PostToolUse` é prova de que a
+    /// chamada rodou, e vale mais que a dedução. Não há como uma negação de
+    /// verdade ser desfeita assim: a chave carrega o `prompt_id`, e negar no
+    /// prompt nativo encerra o turno (medido no B0) — a mesma chave não volta.
+    pub fn resolve_inferred_by_call_key(
+        &self,
+        session_id: &str,
+        call_key: &str,
+        decision: &str,
+        now_ms: u64,
+    ) -> Result<Option<i64>, StoreError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock();
+        let id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM approval_history
+                 WHERE session_id = ?1 AND call_key = ?2
+                   AND origin = 'claude_native_inferred'
+                   AND (status = 'pending' OR decision = 'denied')
+                 ORDER BY id DESC LIMIT 1",
+                params![session_id, call_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = id {
+            conn.execute(
+                "UPDATE approval_history
+                 SET decision = ?2, status = 'resolved', resolved_at_ms = ?3
+                 WHERE id = ?1",
+                params![id, decision, now_ms],
+            )?;
+        }
+        Ok(id)
+    }
+
+    /// Fecha como `denied` toda linha deduzida ainda pendente da sessão.
+    ///
+    /// Chamado quando o turno seguiu sem o `PostToolUse` (próximo `PreToolUse`,
+    /// `UserPromptSubmit`, `SessionEnd`) ou quando a sessão acaba. Devolve
+    /// quantas fechou.
+    pub fn deny_pending_inferred_for_session(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn.lock();
+        let changed = conn.execute(
+            "UPDATE approval_history
+             SET decision = 'denied', status = 'resolved', resolved_at_ms = ?2
+             WHERE session_id = ?1 AND status = 'pending'
+               AND origin = 'claude_native_inferred'",
+            params![session_id, now_ms],
+        )?;
+        Ok(changed)
+    }
+
+    /// Quantos vermelhos a sessão pediu (CA-16) — o insumo da decisão futura de
+    /// afrouxar a classificação (R7). Pendente fica de fora, como em toda
+    /// contagem.
+    pub fn red_count_by_session(&self, session_id: &str) -> Result<u32, StoreError> {
+        let conn = self.conn.lock();
+        let count: u32 = conn.query_row(
+            "SELECT COUNT(*) FROM approval_history
+             WHERE session_id = ?1 AND risk = 'red' AND status = 'resolved'",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        Ok(count)
     }
 
     pub fn list_approval_history(
@@ -1611,14 +2458,14 @@ impl Store {
         since: i64,
         repo: Option<&str>,
     ) -> Result<crate::stats::ApprovalTotals, StoreError> {
-        use crate::stats::{percent, AUTO_DECISIONS, HUMAN_DECISIONS};
+        use crate::stats::{percent, AUTO_DECISIONS, HUMAN_DECISIONS, HUMAN_ORIGIN};
 
         let (requested, auto_approved, human_decided, denied): (u64, u64, u64, u64) = conn
             .query_row(
                 &format!(
                     "SELECT COUNT(*),
                             COALESCE(SUM(decision IN ({AUTO_DECISIONS})), 0),
-                            COALESCE(SUM(decision IN ({HUMAN_DECISIONS})), 0),
+                            COALESCE(SUM({HUMAN_ORIGIN} AND decision IN ({HUMAN_DECISIONS})), 0),
                             COALESCE(SUM(decision = 'denied'), 0)
                      FROM approval_history
                      WHERE {APPROVAL_SCOPE}"
@@ -1644,7 +2491,8 @@ impl Store {
                             ) AS pos,
                             COUNT(*) OVER () AS total
                      FROM approval_history
-                     WHERE {APPROVAL_SCOPE} AND decision IN ({HUMAN_DECISIONS})
+                     WHERE {APPROVAL_SCOPE} AND {HUMAN_ORIGIN}
+                       AND decision IN ({HUMAN_DECISIONS})
                  )
                  WHERE pos IN ((total + 1) / 2, (total + 2) / 2)"
             ),
@@ -1777,7 +2625,8 @@ impl Store {
                AND s.repo_root <> ''
                AND (EXISTS (
                        SELECT 1 FROM approval_history a
-                       WHERE a.session_id = s.id AND a.requested_at_ms >= ?1)
+                       WHERE a.session_id = s.id AND a.requested_at_ms >= ?1
+                         AND a.status = 'resolved')
                     OR ({AGENT_SESSION} AND EXISTS (
                        SELECT 1 FROM block b
                        WHERE b.session_id = s.id AND b.started_at_ms >= ?1)))
@@ -1946,8 +2795,84 @@ impl Store {
         )
     }
 
+    /// Execuções uma a uma (não agrupadas), mais recentes primeiro — o painel
+    /// Histórico mostra cada rodada com cwd, hora, exit code e duração.
+    ///
+    /// Escopo: a sessão (`session_id`) ou o repo (`repo_root`, cwd dentro dele);
+    /// os dois `None` é tudo. Regra 19 vale igual: comando de outro Host nunca
+    /// aparece numa sessão local.
+    pub fn history_runs(
+        &self,
+        query: Option<&str>,
+        session_id: Option<&str>,
+        repo_root: Option<&str>,
+        host_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<crate::history::HistoryRun>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT command, cwd, exit_code, started_at_ms, duration_ms
+               FROM command_history
+              WHERE (host_id IS NULL OR host_id = ?1)
+                AND (?2 IS NULL OR command LIKE ?2 ESCAPE '\\')
+                AND (?3 IS NULL OR session_id = ?3)
+                AND (?4 IS NULL OR cwd = ?5 OR cwd LIKE ?4 ESCAPE '\\')
+              ORDER BY started_at_ms DESC, id DESC
+              LIMIT ?6",
+        )?;
+        let matching = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| format!("%{}%", escape_like(q)));
+        let repo_like =
+            repo_root.map(|root| format!("{}/%", escape_like(root.trim_end_matches('/'))));
+        let rows = stmt
+            .query_map(
+                params![host_id, matching, session_id, repo_like, repo_root, limit],
+                |row| {
+                    Ok(crate::history::HistoryRun {
+                        command: row.get(0)?,
+                        cwd: row.get(1)?,
+                        exit_code: row.get(2)?,
+                        started_at_ms: row.get(3)?,
+                        duration_ms: row.get(4)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Comandos distintos que começam com o prefixo, mais recentes primeiro.
     /// Alimenta a completação de subcomando e flag.
+    /// Quantas vezes cada comando que começa com `prefix` rodou — é o "42×" da
+    /// lista. Mais recentes primeiro, como `history_with_prefix`.
+    pub fn history_counts_with_prefix(
+        &self,
+        prefix: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, u32)>, StoreError> {
+        if prefix.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT command, COUNT(*) AS uses, MAX(started_at_ms) AS last_ms
+             FROM command_history
+             WHERE command LIKE ?1 ESCAPE '\\'
+               AND host_id IS NULL
+             GROUP BY command
+             ORDER BY last_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![format!("{}%", escape_like(prefix)), limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn history_with_prefix(&self, prefix: &str, limit: i64) -> Result<Vec<String>, StoreError> {
         self.history_with_prefix_of_host(prefix, limit, None)
     }
@@ -2001,6 +2926,22 @@ impl Store {
         token: &str,
         limit: i64,
     ) -> Result<Vec<(String, Option<String>)>, StoreError> {
+        Ok(self
+            .spec_completions_with_kind(command, escopo, token, limit)?
+            .into_iter()
+            .map(|(nome, descricao, _)| (nome, descricao))
+            .collect())
+    }
+
+    /// O mesmo, com o tipo (`subcommand` ou `option`): é ele que separa a
+    /// lista em grupos na tela.
+    pub fn spec_completions_with_kind(
+        &self,
+        command: &str,
+        escopo: &str,
+        token: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, Option<String>, String)>, StoreError> {
         if command.is_empty() {
             return Ok(Vec::new());
         }
@@ -2016,7 +2957,7 @@ impl Store {
         let padrao = format!("{}%", escape_like(&prefixo));
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT path, description FROM command_spec
+            "SELECT path, description, kind FROM command_spec
              WHERE command = ?1 AND path LIKE ?2 ESCAPE '\\'
              ORDER BY kind DESC, path
              LIMIT ?3",
@@ -2028,12 +2969,16 @@ impl Store {
         };
         let linhas = stmt
             .query_map(params![command, padrao, limit * 4], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut achados = Vec::new();
-        for (path, descricao) in linhas {
+        for (path, descricao, kind) in linhas {
             let Some(resto) = path.get(cortar..) else {
                 continue;
             };
@@ -2043,12 +2988,18 @@ impl Store {
             if resto.is_empty() || resto.contains(' ') {
                 continue;
             }
-            achados.push((resto.to_string(), descricao));
+            achados.push((resto.to_string(), descricao, kind));
             if achados.len() as i64 >= limit {
                 break;
             }
         }
         Ok(achados)
+    }
+
+    /// Quantos comandos o histórico guarda — a nota do grupo nas Configurações.
+    pub fn command_history_total(&self) -> Result<i64, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row("SELECT COUNT(*) FROM command_history", [], |row| row.get(0))?)
     }
 
     pub fn clear_command_history(&self, repo_root: Option<&str>) -> Result<(), StoreError> {
@@ -2073,11 +3024,14 @@ impl Store {
         let lines = serde_json::to_string(&block.lines)?;
         let bytes = lines.len() as i64;
         let conn = self.conn.lock();
+        // O bloco emitido à tela já tem id (o contador vivo), e a linha é
+        // gravada COM ele: a recarga do histórico junta por id, e um rowid
+        // diferente do id da tela desenhava o mesmo `ls` duas vezes (print 12).
         conn.execute(
             "INSERT INTO block
-                 (session_id, version, command, exit_code, started_at_ms,
+                 (id, session_id, version, command, exit_code, started_at_ms,
                   finished_at_ms, truncated, bytes, lines, alt_screen, cwd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES (NULLIF(?12, 0), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 block.session_id,
                 BLOCK_VERSION,
@@ -2090,6 +3044,7 @@ impl Store {
                 lines,
                 block.alt_screen,
                 block.cwd,
+                block.id as i64,
             ],
         )?;
 
@@ -2117,7 +3072,17 @@ impl Store {
     /// lido de volta do disco convivem na mesma lista.
     pub fn max_block_id(&self) -> Result<u64, StoreError> {
         let conn = self.conn.lock();
-        let max: Option<i64> = conn.query_row("SELECT MAX(id) FROM block", [], |row| row.get(0))?;
+        // `AUTOINCREMENT` nunca reusa um id, nem o de linha apagada (sessão
+        // fechada, poda): o próximo rowid sai do `sqlite_sequence`, não do
+        // `MAX(id)`. Semear pelo `MAX` deixava o id vivo do bloco abaixo do
+        // rowid gravado, e a recarga do histórico desenhava o mesmo `ls` duas
+        // vezes — com ids diferentes, o merge não reconhecia a cópia.
+        let max: Option<i64> = conn.query_row(
+            "SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'block'), 0),
+                        COALESCE((SELECT MAX(id) FROM block), 0))",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(max.unwrap_or(0).max(0) as u64)
     }
 
@@ -2193,6 +3158,12 @@ impl Store {
     /// Sem isto, um crash no meio de um `cargo build` de cinco minutos perde a
     /// saída inteira — o bloco só nasce no `133;D`. Uma linha por sessão, sempre
     /// substituída.
+    ///
+    /// Recebe as linhas já extraídas e redigidas, nunca o byte cru do PTY (ver
+    /// `blocks::for_disk`). Elas vão na coluna `bytes` como JSON: a coluna
+    /// nova que o nome pediria custaria um degrau de schema, e o conteúdo é de
+    /// passagem — uma linha por sessão, consumida no boot seguinte.
+    #[allow(clippy::too_many_arguments)]
     pub fn save_checkpoint(
         &self,
         session_id: &str,
@@ -2200,8 +3171,13 @@ impl Store {
         started_at_ms: i64,
         cols: u16,
         rows: u16,
-        bytes: &[u8],
+        lines: &[crate::blocks::LogicalLine],
+        truncated: usize,
     ) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(&CheckpointBody {
+            lines: lines.to_vec(),
+            truncated,
+        })?;
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO block_checkpoint
@@ -2223,11 +3199,35 @@ impl Store {
         Ok(())
     }
 
+    /// Quando começou o comando que o checkpoint de `session_id` guarda (D4:
+    /// a sessão que segue viva no daemon refaz o bloco com esta hora).
+    pub fn checkpoint_started_at(&self, session_id: &str) -> Result<Option<i64>, StoreError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT started_at_ms FROM block_checkpoint WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Checkpoints órfãos viram blocos interrompidos e são consumidos.
     ///
     /// Rodado no boot: se existe checkpoint, o app morreu com um comando
     /// rodando — `exit_code` nulo é justamente o "não terminou".
     pub fn drain_checkpoints(&self) -> Result<usize, StoreError> {
+        self.drain_checkpoints_where(|_| true)
+    }
+
+    /// [`Self::drain_checkpoints`] só das sessões em que `take` diz sim. O
+    /// boot deixa de fora as que seguem vivas no daemon (D4), e drena a de
+    /// uma delas que não religou.
+    pub fn drain_checkpoints_where(
+        &self,
+        take: impl Fn(&str) -> bool,
+    ) -> Result<usize, StoreError> {
         let rows: Vec<(String, String, i64, u16, u16, Vec<u8>)> = {
             let conn = self.conn.lock();
             let mut stmt = conn.prepare(
@@ -2248,13 +3248,28 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()?;
             mapped
         };
+        let rows: Vec<_> = rows.into_iter().filter(|row| take(&row.0)).collect();
         let count = rows.len();
+        // No boot o dreno roda antes do `blocks::install` semear o contador.
+        if count > 0 {
+            crate::blocks::seed_ids(self.max_block_id()?);
+        }
         for (session_id, command, started_at_ms, cols, rows_n, bytes) in rows {
-            let (lines, truncated) = crate::blocks::extract_lines(&bytes, cols, rows_n);
+            let (lines, truncated) = match serde_json::from_slice::<CheckpointBody>(&bytes) {
+                Ok(body) => (body.lines, body.truncated),
+                // Gravado por uma versão anterior: o byte cru do PTY.
+                Err(_) => crate::blocks::extract_lines(&bytes, cols, rows_n),
+            };
+            // A mesma redação do `blocks::build`: o dreno monta o bloco por
+            // fora dele. As linhas novas já chegam redigidas; as do formato
+            // antigo, não.
+            let lines = crate::blocks::redact_lines(lines);
+            // Id do mesmo contador dos blocos vivos: rowid automático podia
+            // tomar o id de um bloco vivo ainda na fila de gravação.
             let block = crate::blocks::Block {
-                id: 0,
+                id: crate::blocks::next_id(),
                 session_id: session_id.clone(),
-                command,
+                command: redact(&command).into_owned(),
                 exit_code: None,
                 // Checkpoint só existe fora de tela alternada, e não carrega
                 // cwd: quem o gravou é a thread emitter, no meio do comando.
@@ -2269,6 +3284,54 @@ impl Store {
             self.clear_checkpoint(&session_id)?;
         }
         Ok(count)
+    }
+
+    /// Repassa a redação de hoje no que versões antigas já gravaram, uma vez.
+    ///
+    /// O dreno antigo montava bloco sem redação, e o `redact` ganhou padrões
+    /// depois: o que está no banco não passa pelo caminho de gravação de novo.
+    /// Esta passada reescreve só as linhas que mudam, e depois roda `VACUUM`:
+    /// antes do `secure_delete`, todo checkpoint apagado deixava o byte cru do
+    /// PTY em página livre — o que torna o `VACUUM` necessário mesmo quando
+    /// nenhuma linha muda.
+    ///
+    /// Uma vez por banco, marcada em `settings`, e não por degrau de `migrate`:
+    /// degrau é número disputado entre branches, e a passada não muda schema.
+    /// Duas marcas: [`LEGACY_REDACTION_KEY`] entra na transação da redação, e
+    /// [`LEGACY_VACUUM_KEY`] depois do `VACUUM` — se ele falhar, só ele é
+    /// retentado no boot seguinte.
+    ///
+    /// Roda na thread de boot ANTES do `ready`: a tela não pode ler um bloco
+    /// antigo antes da passada, e com o lock do store preso um comando
+    /// síncrono travaria a main thread.
+    ///
+    /// Devolve `None` se não havia nada a fazer, ou quantas alterações fez
+    /// (célula reescrita ou linha duplicada removida — não linhas distintas).
+    pub fn redact_legacy_once(&self) -> Result<Option<usize>, StoreError> {
+        let mut conn = self.conn.lock();
+        let redacted = has_setting(&conn, LEGACY_REDACTION_KEY)?;
+        let vacuumed = has_setting(&conn, LEGACY_VACUUM_KEY)?;
+        if redacted && vacuumed {
+            return Ok(None);
+        }
+
+        let mut changes = 0;
+        if !redacted {
+            let tx = conn.transaction()?;
+            for (table, column) in LEGACY_TEXT_COLUMNS {
+                changes += redact_text_column(&tx, table, column)?;
+            }
+            changes += redact_command_history(&tx)?;
+            changes += redact_block_lines(&tx)?;
+            changes += redact_checkpoint_lines(&tx)?;
+            set_marker(&tx, LEGACY_REDACTION_KEY)?;
+            tx.commit()?;
+        }
+        if !vacuumed {
+            conn.execute_batch("VACUUM")?;
+            set_marker(&conn, LEGACY_VACUUM_KEY)?;
+        }
+        Ok(Some(changes))
     }
 
     pub fn list_snippets(&self) -> Result<Vec<crate::snippet::Snippet>, StoreError> {
@@ -2326,6 +3389,68 @@ impl Store {
         Ok(())
     }
 
+    /// "Não perguntar mais": a assinatura entra redigida, como tudo que vai
+    /// ao disco (princípio #10).
+    pub fn refuse_snippet_invite(&self, signature: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO snippet_invite_refusal (signature, created_at_ms)
+             VALUES (?1, ?2)",
+            params![
+                redact(signature).as_ref(),
+                crate::approvals::now_ms() as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn snippet_invite_refused(&self, signature: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM snippet_invite_refusal WHERE signature = ?1)",
+            params![redact(signature).as_ref()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn list_snippet_invite_refusals(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT signature FROM snippet_invite_refusal ORDER BY created_at_ms DESC")?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_snippet_invite_refusal(&self, signature: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM snippet_invite_refusal WHERE signature = ?1",
+            params![signature],
+        )?;
+        Ok(())
+    }
+
+    /// Os `curl` do histórico que começaram antes de `before_ms`, os mais
+    /// novos primeiro — o convite conta repetições que atravessam reinícios.
+    pub fn curl_history_before(
+        &self,
+        before_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT command FROM command_history
+             WHERE command LIKE 'curl %' AND started_at_ms < ?1
+             ORDER BY started_at_ms DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![before_ms, limit], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn touch_snippet(&self, id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock();
         conn.execute(
@@ -2333,6 +3458,577 @@ impl Store {
             params![id, crate::approvals::now_ms() as i64],
         )?;
         Ok(())
+    }
+
+    /// Põe `path` no topo das pastas recentes (upsert pelo caminho) e poda o
+    /// que passou de [`RECENT_FOLDERS_KEPT`], os mais antigos primeiro.
+    pub fn touch_recent_folder(&self, path: &str, at_ms: i64) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO recent_folder (path, last_opened_at_ms) VALUES (?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET last_opened_at_ms = excluded.last_opened_at_ms",
+            params![path, at_ms],
+        )?;
+        conn.execute(
+            "DELETE FROM recent_folder WHERE path NOT IN (
+                 SELECT path FROM recent_folder
+                 ORDER BY last_opened_at_ms DESC, path ASC LIMIT ?1)",
+            params![RECENT_FOLDERS_KEPT],
+        )?;
+        Ok(())
+    }
+
+    /// As pastas recentes, mais recente primeiro, no máximo
+    /// [`RECENT_FOLDERS_SHOWN`]. Pasta que sumiu do disco sai da lista mas
+    /// fica no banco: um volume desmontado volta a aparecer quando remontar.
+    ///
+    /// Volume que pode não estar montado ([`super::cwd::may_hang_shared_thread`])
+    /// entra sem `stat` — num mount morto o `stat` pendura sem timeout.
+    pub fn list_recent_folders(&self) -> Result<Vec<RecentFolder>, StoreError> {
+        let rows = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT path, last_opened_at_ms FROM recent_folder
+                 ORDER BY last_opened_at_ms DESC, path ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(RecentFolder {
+                        path: row.get(0)?,
+                        last_opened_at_ms: row.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        Ok(rows
+            .into_iter()
+            .filter(|f| {
+                let path = Path::new(&f.path);
+                super::cwd::may_hang_shared_thread(path) || path.is_dir()
+            })
+            .take(RECENT_FOLDERS_SHOWN)
+            .collect())
+    }
+
+    pub fn list_orbit_graphs(&self) -> Result<Vec<crate::orbit::Graph>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT body_json FROM orbit_graph ORDER BY updated_at_ms DESC")?;
+        let bodies = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(bodies
+            .iter()
+            .map(|b| serde_json::from_str(b))
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn get_orbit_graph(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::orbit::Stored<crate::orbit::Graph>>, StoreError> {
+        self.get_orbit_row("orbit_graph", id)
+    }
+
+    /// Grava (ou substitui) o grafo. `imported_hash = None` mantém o que já
+    /// estava: edição do dono depois de importar não apaga a origem.
+    pub fn save_orbit_graph(
+        &self,
+        graph: &crate::orbit::Graph,
+        consented: bool,
+        imported_hash: Option<&str>,
+    ) -> Result<(), StoreError> {
+        // A barreira: valor de variável secreta nunca chega ao banco, venha
+        // o grafo de onde vier (front, run, import).
+        let mut graph = graph.clone();
+        crate::orbit::secret::strip(&mut graph);
+        let graph = &graph;
+        let body = serde_json::to_string(graph)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO orbit_graph
+                 (id, name, dir, body_json, updated_at_ms, imported_hash, consented)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = ?2, dir = ?3, body_json = ?4, updated_at_ms = ?5,
+                 imported_hash = COALESCE(?6, imported_hash), consented = ?7",
+            params![
+                graph.id,
+                graph.name,
+                graph.dir,
+                body,
+                crate::approvals::now_ms() as i64,
+                imported_hash,
+                consented,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_orbit_graph(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM orbit_graph WHERE id = ?1", params![id])?;
+        // O `.md` fica no disco (é do dono); só o vínculo sai.
+        conn.execute(
+            "DELETE FROM orbit_note_file WHERE graph_id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Os vínculos nota → `.md` do grafo (B5, [`crate::orbit::note_file`]).
+    pub fn orbit_note_files(
+        &self,
+        graph_id: &str,
+    ) -> Result<Vec<crate::orbit::note_file::Link>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT node_id, dir, file, hash, conflict_disk, conflict_mine, cache_hash
+             FROM orbit_note_file WHERE graph_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![graph_id], |row| {
+                let disk: Option<String> = row.get(4)?;
+                let mine: Option<String> = row.get(5)?;
+                Ok(crate::orbit::note_file::Link {
+                    node_id: row.get(0)?,
+                    dir: row.get(1)?,
+                    file: row.get(2)?,
+                    hash: row.get(3)?,
+                    cache_hash: row.get(6)?,
+                    // A versão do dono só fica no banco enquanto o conflito
+                    // está pendente (decisão do dono, B5).
+                    conflict: disk
+                        .zip(mine)
+                        .map(|(disk, mine)| crate::orbit::note_file::Pending { disk, mine }),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_orbit_note_file(
+        &self,
+        graph_id: &str,
+        link: &crate::orbit::note_file::Link,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO orbit_note_file
+                 (graph_id, node_id, dir, file, hash, conflict_disk, conflict_mine, cache_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(graph_id, node_id) DO UPDATE SET
+                 dir = ?3, file = ?4, hash = ?5, conflict_disk = ?6, conflict_mine = ?7,
+                 cache_hash = ?8",
+            params![
+                graph_id,
+                link.node_id,
+                link.dir,
+                link.file,
+                link.hash,
+                link.conflict.as_ref().map(|p| &p.disk),
+                link.conflict.as_ref().map(|p| &p.mine),
+                link.cache_hash,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_orbit_note_file(&self, graph_id: &str, node_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM orbit_note_file WHERE graph_id = ?1 AND node_id = ?2",
+            params![graph_id, node_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_orbit_integrations(&self) -> Result<Vec<crate::orbit::Integration>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT body_json FROM orbit_integration ORDER BY name")?;
+        let bodies = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(bodies
+            .iter()
+            .map(|b| serde_json::from_str(b))
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn get_orbit_integration(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::orbit::Stored<crate::orbit::Integration>>, StoreError> {
+        self.get_orbit_row("orbit_integration", id)
+    }
+
+    /// Mesma regra de `save_orbit_graph` para `imported_hash`.
+    pub fn save_orbit_integration(
+        &self,
+        integration: &crate::orbit::Integration,
+        consented: bool,
+        imported_hash: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let body = serde_json::to_string(integration)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO orbit_integration
+                 (id, name, body_json, updated_at_ms, imported_hash, consented)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = ?2, body_json = ?3, updated_at_ms = ?4,
+                 imported_hash = COALESCE(?5, imported_hash), consented = ?6",
+            params![
+                integration.id,
+                integration.name,
+                body,
+                crate::approvals::now_ms() as i64,
+                imported_hash,
+                consented,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_orbit_integration(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM orbit_integration WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// A biblioteca de papéis desta máquina, por nome (sem diferenciar caixa).
+    pub fn list_orbit_roles(&self) -> Result<Vec<crate::orbit::Role>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT body_json FROM orbit_role ORDER BY name COLLATE NOCASE")?;
+        let bodies = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(bodies
+            .iter()
+            .map(|b| serde_json::from_str(b))
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn get_orbit_role(&self, name: &str) -> Result<Option<crate::orbit::Role>, StoreError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock();
+        let body = conn
+            .query_row(
+                "SELECT body_json FROM orbit_role WHERE name = ?1",
+                params![name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+    }
+
+    /// Grava (ou substitui) o papel. `imported_hash = None` mantém o que já
+    /// estava, como no grafo.
+    pub fn save_orbit_role(
+        &self,
+        role: &crate::orbit::Role,
+        imported_hash: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let body = serde_json::to_string(role)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO orbit_role (name, body_json, updated_at_ms, imported_hash)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                 body_json = ?2, updated_at_ms = ?3,
+                 imported_hash = COALESCE(?4, imported_hash)",
+            params![
+                role.name,
+                body,
+                crate::approvals::now_ms() as i64,
+                imported_hash,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_orbit_role(&self, name: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM orbit_role WHERE name = ?1", params![name])?;
+        Ok(())
+    }
+
+    /// Troca a chave do papel numa transação: a linha nova nasce com o corpo
+    /// renomeado e a antiga sai. Quem chama já conferiu que `to` não existe.
+    pub fn rename_orbit_role(&self, from: &str, to: &str) -> Result<(), StoreError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock();
+        let body = conn
+            .query_row(
+                "SELECT body_json FROM orbit_role WHERE name = ?1",
+                params![from],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(body) = body else { return Ok(()) };
+        let mut role: crate::orbit::Role = serde_json::from_str(&body)?;
+        role.name = to.to_string();
+        let body = serde_json::to_string(&role)?;
+        conn.execute_batch("BEGIN")?;
+        let done = conn
+            .execute(
+                "INSERT INTO orbit_role (name, body_json, updated_at_ms, imported_hash)
+                 SELECT ?2, ?3, ?4, imported_hash FROM orbit_role WHERE name = ?1",
+                params![from, to, body, crate::approvals::now_ms() as i64],
+            )
+            .and_then(|_| conn.execute("DELETE FROM orbit_role WHERE name = ?1", params![from]));
+        match done {
+            Ok(_) => conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Os moldes desta máquina, por nome (sem diferenciar caixa).
+    pub fn list_orbit_templates(
+        &self,
+    ) -> Result<Vec<crate::orbit::template::Template>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT id, body_json FROM orbit_template ORDER BY name COLLATE NOCASE")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        // Um molde ilegível não derruba a lista inteira: sai do log só o id
+        // (o corpo pode ter prompt e comando).
+        Ok(rows
+            .iter()
+            .filter_map(|(id, body)| match serde_json::from_str(body) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    eprintln!("[tyba] molde {id} ilegível, fora da lista: {e}");
+                    None
+                }
+            })
+            .collect())
+    }
+
+    pub fn get_orbit_template(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::orbit::template::Template>, StoreError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock();
+        let body = conn
+            .query_row(
+                "SELECT body_json FROM orbit_template WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+    }
+
+    /// Grava (ou substitui) o molde.
+    pub fn save_orbit_template(
+        &self,
+        template: &crate::orbit::template::Template,
+    ) -> Result<(), StoreError> {
+        // A barreira: valor de variável secreta nunca chega ao banco.
+        let mut template = template.clone();
+        template.strip_secrets();
+        let template = &template;
+        let body = serde_json::to_string(template)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO orbit_template (id, name, body_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = ?2, body_json = ?3, updated_at_ms = ?4",
+            params![
+                template.id,
+                template.name,
+                body,
+                crate::approvals::now_ms() as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_orbit_template(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM orbit_template WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Grava (ou substitui) o estado de uma execução do Orbit. Retrato com
+    /// versão menor que a gravada é velho (chegou fora de ordem) e é ignorado.
+    pub fn save_orbit_run(&self, run: &crate::orbit::run::Run) -> Result<(), StoreError> {
+        let body = serde_json::to_string(run)?;
+        let status = serde_json::to_value(run.status)?
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO orbit_run
+                 (id, graph_id, started_at_ms, finished_at_ms, status, body_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 finished_at_ms = ?4, status = ?5, body_json = ?6
+             WHERE ?7 >= COALESCE(json_extract(orbit_run.body_json, '$.version'), 0)",
+            params![
+                run.id,
+                run.graph_id,
+                run.started_at as i64,
+                run.finished_at.map(|t| t as i64),
+                status,
+                body,
+                run.version as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Testes: grava o corpo de um run como veio, para simular o formato de
+    /// uma versão anterior (campo que a de agora não grava mais).
+    #[cfg(test)]
+    pub(crate) fn put_orbit_run_body(&self, id: &str, body: &str) -> Result<(), StoreError> {
+        self.conn.lock().execute(
+            "UPDATE orbit_run SET body_json = ?2 WHERE id = ?1",
+            params![id, body],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_orbit_run(&self, id: &str) -> Result<Option<crate::orbit::run::Run>, StoreError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock();
+        let body = conn
+            .query_row(
+                "SELECT body_json FROM orbit_run WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+    }
+
+    /// Execuções gravadas como `running`, de qualquer grafo. No boot nenhuma
+    /// está viva: são as que o app deixou abertas ao fechar.
+    pub fn list_running_orbit_runs(&self) -> Result<Vec<crate::orbit::run::Run>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT body_json FROM orbit_run WHERE status = 'running'")?;
+        let bodies = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(bodies
+            .iter()
+            .map(|b| serde_json::from_str(b))
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// As `limit` execuções mais recentes do grafo, da mais nova para a mais velha.
+    pub fn list_orbit_runs(
+        &self,
+        graph_id: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::orbit::run::Run>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT body_json FROM orbit_run WHERE graph_id = ?1
+             ORDER BY started_at_ms DESC, rowid DESC LIMIT ?2",
+        )?;
+        let bodies = stmt
+            .query_map(params![graph_id, limit as i64], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(bodies
+            .iter()
+            .map(|b| serde_json::from_str(b))
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Apaga as execuções além das `keep` mais recentes do grafo e devolve os
+    /// ids apagados — a pasta de cada uma sai junto, por quem chamou. Runs de
+    /// teste ("Testar com a última entrada") têm janela própria e não tiram
+    /// vaga dos runs de verdade; ids em `protect` (rodando, agente vivo) ficam.
+    pub fn prune_orbit_runs(
+        &self,
+        graph_id: &str,
+        keep: usize,
+        protect: &std::collections::HashSet<String>,
+    ) -> Result<Vec<String>, StoreError> {
+        #[derive(serde::Deserialize)]
+        struct Flags {
+            #[serde(default)]
+            test: bool,
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let ids = {
+            let mut stmt = tx.prepare(
+                "SELECT id, body_json FROM orbit_run WHERE graph_id = ?1
+                 ORDER BY started_at_ms DESC, rowid DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![graph_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            // [runs de verdade, runs de teste]
+            let mut kept = [0usize; 2];
+            let mut ids = Vec::new();
+            for (id, body) in rows {
+                let flags: Flags = serde_json::from_str(&body)?;
+                let slot = &mut kept[usize::from(flags.test)];
+                if *slot < keep {
+                    *slot += 1;
+                } else if !protect.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+        for id in &ids {
+            tx.execute("DELETE FROM orbit_run WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// `table` é sempre uma das duas tabelas do Orbit, nunca entrada externa.
+    fn get_orbit_row<T: serde::de::DeserializeOwned>(
+        &self,
+        table: &'static str,
+        id: &str,
+    ) -> Result<Option<crate::orbit::Stored<T>>, StoreError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock();
+        let row = conn
+            .query_row(
+                &format!("SELECT body_json, consented, imported_hash FROM {table} WHERE id = ?1"),
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((body, consented, imported_hash)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(crate::orbit::Stored {
+            value: serde_json::from_str(&body)?,
+            consented,
+            imported_hash,
+        }))
     }
 
     pub fn save_layout(&self, rows: &LayoutRows) -> Result<(), StoreError> {
@@ -2506,8 +4202,9 @@ impl Store {
         for s in &rows.slots {
             tx.execute(
                 "INSERT INTO launch_config_slot
-                     (id, config_id, name, kind, cwd_rel, isolate, initial_prompt, position)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     (id, config_id, name, kind, cwd_rel, isolate, initial_prompt,
+                      model, run_on_open, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     s.id,
                     s.config_id,
@@ -2516,6 +4213,8 @@ impl Store {
                     s.cwd_rel,
                     s.isolate,
                     s.initial_prompt,
+                    s.model,
+                    s.run_on_open,
                     s.position
                 ],
             )?;
@@ -2569,7 +4268,8 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, config_id, name, kind, cwd_rel, isolate, initial_prompt, position
+            "SELECT id, config_id, name, kind, cwd_rel, isolate, initial_prompt,
+                    model, run_on_open, position
              FROM launch_config_slot ORDER BY position",
         )?;
         let slots = stmt
@@ -2582,7 +4282,9 @@ impl Store {
                     cwd_rel: row.get(4)?,
                     isolate: row.get(5)?,
                     initial_prompt: row.get(6)?,
-                    position: row.get(7)?,
+                    model: row.get(7)?,
+                    run_on_open: row.get(8)?,
+                    position: row.get(9)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2654,7 +4356,7 @@ impl Store {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, kind, title, repo_root, worktree, status, created_at, cwd,
-                    agent_conversation_id
+                    agent_conversation_id, agent_conversation_cwd
              FROM sessions ORDER BY created_at",
         )?;
         let raw = stmt
@@ -2669,12 +4371,473 @@ impl Store {
                     created_at: row.get(6)?,
                     cwd: row.get(7)?,
                     agent_conversation_id: row.get(8)?,
+                    agent_conversation_cwd: row.get(9)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         raw.into_iter().map(RawSession::into_session).collect()
     }
+
+    /// Grava uma entrada do histórico de notificações e poda: some o que tem
+    /// mais de 7 dias e o que passa das 500 mais novas. Devolve o `id`.
+    ///
+    /// `session_title`, `command` e `detail` passam pela redação aqui de novo
+    /// (princípio #10): quem chama já mascarou e cortou, mas a garantia fica no
+    /// ponto de escrita.
+    /// O `id` é `AUTOINCREMENT` de propósito: depois da poda um id antigo nunca
+    /// volta, e um "marcar lido" atrasado não acerta linha nova.
+    pub fn insert_notification(
+        &self,
+        e: &crate::notifications::NotificationEntry,
+        now_ms: i64,
+    ) -> Result<u64, StoreError> {
+        use crate::notifications::{window_str, MAX_ENTRIES, RETENTION_MS};
+        let session_title = redact(&e.session_title).into_owned();
+        let command = e.command.as_deref().map(|c| redact(c).into_owned());
+        let detail = e.detail.as_deref().map(|d| redact(d).into_owned());
+        let decision = e.decision.map(enum_text).transpose()?;
+        let risk = e.risk.map(enum_text).transpose()?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO notification
+                 (at_ms, session_id, session_title, agent, kind, category, approval_id,
+                  pending, decision, risk, command, detail, usage_window, usage_pct,
+                  usage_resets_at, read)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                e.at_ms,
+                e.session_id.to_string(),
+                session_title,
+                e.agent,
+                e.kind.as_str(),
+                e.category.as_str(),
+                e.approval_id.map(|id| id as i64),
+                e.pending,
+                decision,
+                risk,
+                command,
+                detail,
+                e.usage.map(|u| window_str(u.window)),
+                e.usage.map(|u| u.pct),
+                e.usage.and_then(|u| u.resets_at).map(|r| r as i64),
+                e.read,
+            ],
+        )?;
+        let id = conn.last_insert_rowid() as u64;
+        if let Some(remote) = &e.remote {
+            conn.execute(
+                "INSERT OR REPLACE INTO notification_remote
+                     (notification_id, host_id, event, tool_name)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    id as i64,
+                    remote.host_id,
+                    remote.event,
+                    remote.tool_name.as_deref().map(|t| redact(t).into_owned()),
+                ],
+            )?;
+        }
+        conn.execute(
+            "DELETE FROM notification WHERE at_ms < ?1",
+            params![now_ms - RETENTION_MS],
+        )?;
+        conn.execute(
+            "DELETE FROM notification WHERE id NOT IN (
+                 SELECT id FROM notification ORDER BY at_ms DESC, id DESC LIMIT ?1)",
+            params![MAX_ENTRIES],
+        )?;
+        // Linha podada (ou apagada com a sessão) leva as contagens junto.
+        conn.execute(
+            "DELETE FROM notification_turn
+             WHERE notification_id NOT IN (SELECT id FROM notification)",
+            [],
+        )?;
+        conn.execute(
+            "DELETE FROM notification_remote
+             WHERE notification_id NOT IN (SELECT id FROM notification)",
+            [],
+        )?;
+        Ok(id)
+    }
+
+    /// Grava as contagens do turno na linha "terminou"/"falhou" que ele
+    /// gravou: a mais nova da sessão nascida entre `since_ms` (o começo do
+    /// turno) e `until_ms` (o fim dele, com folga). Linha mais nova que isso é
+    /// do turno seguinte e não é tocada; linha que já tem as contagens de um
+    /// turno de `seq` maior também não. Chamar de novo troca os números (o
+    /// custo chega depois).
+    pub fn set_last_turn_counts(
+        &self,
+        session_id: SessionId,
+        counts: &crate::agent::turn::TurnCounts,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "INSERT OR REPLACE INTO notification_turn
+                 (notification_id, seq, files, insertions, deletions, duration_ms, cost_usd)
+             SELECT id, ?3, ?4, ?5, ?6, ?7, ?8 FROM (
+                 SELECT id FROM notification
+                 WHERE session_id = ?1 AND kind IN ('agent_finished', 'agent_failed')
+                   AND at_ms >= ?2 AND at_ms <= ?9
+                 ORDER BY at_ms DESC, id DESC LIMIT 1)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM notification_turn
+                 WHERE notification_id = id AND seq > ?3)",
+            params![
+                session_id.to_string(),
+                since_ms,
+                counts.seq as i64,
+                counts.files,
+                counts.insertions,
+                counts.deletions,
+                counts.duration_ms as i64,
+                counts.cost_usd,
+                until_ms,
+            ],
+        )?)
+    }
+
+    /// Mais nova primeiro; até 500, dos últimos 7 dias. Linha que não se lê
+    /// (valor de enum desconhecido) fica de fora em vez de derrubar a lista.
+    pub fn list_notifications(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<crate::notifications::NotificationEntry>, StoreError> {
+        use crate::notifications::{
+            parse_window, NotificationCategory, NotificationEntry, NotificationKind, UsageInfo,
+            MAX_ENTRIES, RETENTION_MS,
+        };
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, at_ms, session_id, session_title, agent, kind, category, approval_id,
+                    pending, decision, risk, command, detail, usage_window, usage_pct,
+                    usage_resets_at, read
+             FROM notification WHERE at_ms >= ?1
+             ORDER BY at_ms DESC, id DESC LIMIT ?2",
+        )?;
+        type Row = (
+            i64,
+            i64,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<i64>,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<f64>,
+            Option<i64>,
+            bool,
+        );
+        let rows = stmt
+            .query_map(params![now_ms - RETENTION_MS, MAX_ENTRIES], |r| {
+                Ok::<Row, rusqlite::Error>((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                    r.get(14)?,
+                    r.get(15)?,
+                    r.get(16)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut turns: std::collections::HashMap<i64, crate::agent::turn::TurnCounts> = conn
+            .prepare(
+                "SELECT notification_id, seq, files, insertions, deletions, duration_ms, cost_usd
+                 FROM notification_turn",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    crate::agent::turn::TurnCounts {
+                        seq: r.get::<_, i64>(1)? as u64,
+                        files: r.get(2)?,
+                        insertions: r.get(3)?,
+                        deletions: r.get(4)?,
+                        duration_ms: r.get::<_, i64>(5)? as u64,
+                        cost_usd: r.get(6)?,
+                    },
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut remotes: std::collections::HashMap<i64, crate::notifications::RemoteInfo> = conn
+            .prepare("SELECT notification_id, host_id, event, tool_name FROM notification_remote")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    crate::notifications::RemoteInfo {
+                        host_id: r.get(1)?,
+                        event: r.get(2)?,
+                        tool_name: r.get(3)?,
+                    },
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        let out = rows
+            .into_iter()
+            .filter_map(|row| {
+                let (
+                    id,
+                    at_ms,
+                    session_id,
+                    session_title,
+                    agent,
+                    kind,
+                    category,
+                    approval_id,
+                    pending,
+                    decision,
+                    risk,
+                    command,
+                    detail,
+                    usage_window,
+                    usage_pct,
+                    usage_resets_at,
+                    read,
+                ) = row;
+                let usage = match (usage_window.as_deref().and_then(parse_window), usage_pct) {
+                    (Some(window), Some(pct)) => Some(UsageInfo {
+                        window,
+                        pct,
+                        resets_at: usage_resets_at.map(|r| r as u64),
+                    }),
+                    _ => None,
+                };
+                Some(NotificationEntry {
+                    id: id as u64,
+                    at_ms,
+                    session_id: SessionId::parse_str(&session_id).ok()?,
+                    session_title,
+                    agent,
+                    kind: NotificationKind::parse(&kind)?,
+                    category: NotificationCategory::parse(&category)?,
+                    approval_id: approval_id.map(|a| a as u64),
+                    pending,
+                    decision: decision.as_deref().and_then(enum_parse),
+                    risk: risk.as_deref().and_then(enum_parse),
+                    command,
+                    detail,
+                    usage,
+                    turn: turns.remove(&id),
+                    remote: remotes.remove(&id),
+                    read,
+                })
+            })
+            .collect();
+        Ok(out)
+    }
+
+    /// `ids` = essas; `None` = todas. Devolve quantas mudaram.
+    pub fn mark_notifications_read(&self, ids: Option<&[u64]>) -> Result<usize, StoreError> {
+        let conn = self.conn.lock();
+        match ids {
+            None => Ok(conn.execute("UPDATE notification SET read = 1 WHERE read = 0", [])?),
+            Some(ids) => {
+                let mut stmt =
+                    conn.prepare("UPDATE notification SET read = 1 WHERE id = ?1 AND read = 0")?;
+                let mut changed = 0;
+                for id in ids {
+                    changed += stmt.execute(params![*id as i64])?;
+                }
+                Ok(changed)
+            }
+        }
+    }
+
+    /// O pedido `approval_id` foi decidido: a MESMA entrada sai de pendente.
+    /// Só a pendente — o contador de pedidos recomeça a cada processo, então o
+    /// mesmo `approval_id` existe em entradas antigas já resolvidas.
+    pub fn resolve_notification_approval(
+        &self,
+        approval_id: u64,
+        decision: crate::approvals::Decision,
+    ) -> Result<usize, StoreError> {
+        let decision = enum_text(decision)?;
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "UPDATE notification
+             SET pending = 0, decision = ?2, category = 'done', read = 1
+             WHERE kind = 'approval' AND pending = 1 AND approval_id = ?1",
+            params![approval_id as i64, decision],
+        )?)
+    }
+
+    /// O prompt nativo do Claude da linha deduzida `inferred_id` (id em
+    /// `approval_history`) foi aprovado: a entrada `native_approval` dela sai
+    /// de pendente. Pega também a já fechada como negada — é o conserto da
+    /// dedução, o mesmo de [`Store::resolve_inferred_by_call_key`].
+    pub fn approve_native_notification(&self, inferred_id: i64) -> Result<usize, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "UPDATE notification
+             SET pending = 0, decision = 'approved', category = 'done', read = 1
+             WHERE kind = 'native_approval' AND approval_id = ?1
+               AND (pending = 1 OR decision = 'denied')",
+            params![inferred_id],
+        )?)
+    }
+
+    /// Fecha a entrada `native_approval` sem veredito (`decision` nulo): o
+    /// pedido do plugin, que não tem sinal de aprovação nem de negativa.
+    /// A espera remota da sessão saiu: as linhas `remote_agent` pendentes
+    /// dela deixam de estar, sem decisão.
+    pub fn settle_remote_waits(&self, session_id: SessionId) -> Result<usize, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "UPDATE notification SET pending = 0
+             WHERE session_id = ?1 AND kind = 'remote_agent' AND pending = 1",
+            params![session_id.to_string()],
+        )?)
+    }
+
+    /// Reabre a última linha `remote_agent` da sessão se ela é a espera
+    /// `event`/`tool_name`/`detail` e estava aberta quando o app fechou:
+    /// pendente, ou largada no arranque (`category = 'done'`; a que o agente
+    /// deixou fica `request`). O `detail` (o resumo) entra porque o fio não
+    /// traz id nem carimbo da espera: uma pergunta nova com o app fechado só
+    /// se separa da velha por ele. Compara a forma redigida, a que o banco
+    /// guarda. Devolve quantas reabriu (0 ou 1).
+    pub fn reopen_remote_wait(
+        &self,
+        session_id: SessionId,
+        event: &str,
+        tool_name: Option<&str>,
+        detail: Option<&str>,
+    ) -> Result<usize, StoreError> {
+        let tool_name = tool_name.map(|t| redact(t).into_owned());
+        let detail = detail.map(|d| redact(d).into_owned());
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "UPDATE notification SET pending = 1, category = 'request'
+             WHERE id = (
+                 SELECT id FROM notification
+                 WHERE session_id = ?1 AND kind = 'remote_agent'
+                 ORDER BY at_ms DESC, id DESC LIMIT 1)
+               AND (pending = 1 OR category = 'done')
+               AND detail IS ?4
+               AND EXISTS (
+                 SELECT 1 FROM notification_remote r
+                 WHERE r.notification_id = notification.id
+                   AND r.event = ?2 AND r.tool_name IS ?3)",
+            params![session_id.to_string(), event, tool_name, detail],
+        )?)
+    }
+
+    pub fn settle_native_notification(&self, inferred_id: i64) -> Result<usize, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "UPDATE notification
+             SET pending = 0, category = 'done', read = 1
+             WHERE kind = 'native_approval' AND approval_id = ?1 AND pending = 1",
+            params![inferred_id],
+        )?)
+    }
+
+    /// O turno seguiu sem rodar a chamada (ou a sessão acabou): toda entrada
+    /// `native_approval` pendente da sessão vira negada, como as linhas
+    /// deduzidas de [`Store::deny_pending_inferred_for_session`].
+    pub fn deny_native_notifications_for_session(
+        &self,
+        session_id: SessionId,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "UPDATE notification
+             SET pending = 0, decision = 'denied', category = 'done', read = 1
+             WHERE kind = 'native_approval' AND pending = 1 AND session_id = ?1",
+            params![session_id.to_string()],
+        )?)
+    }
+
+    /// O settle corrigiu o resumo do turno: troca o `detail` da ÚLTIMA entrada
+    /// `agent_finished` da sessão, se ela não for mais velha que `since_ms`.
+    /// Devolve quantas mudaram (0 ou 1). Mascara aqui, como na inserção.
+    pub fn update_last_finished_detail(
+        &self,
+        session_id: SessionId,
+        detail: &str,
+        since_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let detail = redact(detail).into_owned();
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "UPDATE notification SET detail = ?2
+             WHERE at_ms >= ?3 AND id = (
+                 SELECT id FROM notification
+                 WHERE session_id = ?1 AND kind = 'agent_finished'
+                 ORDER BY at_ms DESC, id DESC LIMIT 1)",
+            params![session_id.to_string(), detail, since_ms],
+        )?)
+    }
+
+    /// Ao subir: pedido que o banco tem como pendente é de um processo que
+    /// morreu — os pedidos vivem só em memória. Sem decisão, e sem `request`,
+    /// que é a categoria de quem ainda espera.
+    pub fn abandon_pending_notifications(&self) -> Result<usize, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "UPDATE notification SET pending = 0, decision = NULL, category = 'done'
+             WHERE pending = 1",
+            [],
+        )?)
+    }
+
+    /// Grava um grafo ilegível, para o teste do banco que falha na leitura.
+    #[cfg(test)]
+    pub(crate) fn corrupt_orbit_graph_for_test(&self, id: &str) {
+        self.conn
+            .lock()
+            .execute(
+                "INSERT INTO orbit_graph
+                     (id, name, dir, body_json, updated_at_ms, imported_hash, consented)
+                 VALUES (?1, 'x', '/', '{', 0, NULL, 1)",
+                params![id],
+            )
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_notification_turns(&self) -> Result<i64, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row("SELECT COUNT(*) FROM notification_turn", [], |r| r.get(0))?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_notifications(&self) -> Result<i64, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row("SELECT COUNT(*) FROM notification", [], |r| r.get(0))?)
+    }
+}
+
+/// Valor de enum serde de string (`"approved_always"`, `"red"`) como texto.
+fn enum_text<T: serde::Serialize>(value: T) -> Result<String, StoreError> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => Ok(other.to_string()),
+    }
+}
+
+fn enum_parse<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(raw.to_string())).ok()
 }
 
 pub struct ApprovalHistoryEntry {
@@ -2697,6 +4860,7 @@ struct RawSession {
     created_at: String,
     cwd: Option<String>,
     agent_conversation_id: Option<String>,
+    agent_conversation_cwd: Option<String>,
 }
 
 impl RawSession {
@@ -2709,6 +4873,14 @@ impl RawSession {
         };
         let created_at: DateTime<Utc> =
             DateTime::parse_from_rfc3339(&self.created_at)?.with_timezone(&Utc);
+        let agent_conversation_id = self
+            .agent_conversation_id
+            .filter(|id| crate::agent::conversation::is_plausible(id));
+        // Sem id, a pasta não tem de quem ser.
+        let conversation_cwd = agent_conversation_id
+            .as_ref()
+            .and(self.agent_conversation_cwd)
+            .map(PathBuf::from);
 
         Ok(Session {
             id: SessionId::parse_str(&self.id)?,
@@ -2718,19 +4890,33 @@ impl RawSession {
             worktree,
             status,
             observed: None,
+            remote_agent: None,
+            remote_install: None,
+            agent_model: None,
+            status_note: None,
+            subagents_working: false,
             attention: false,
             created_at,
             cwd: self.cwd.map(PathBuf::from),
             connection: crate::session::ConnectionState::default(),
             connection_failure: None,
-            agent_conversation_id: self
-                .agent_conversation_id
-                .filter(|id| crate::agent::conversation::is_plausible(id)),
+            agent_conversation_id,
             // In-memory como `attention`: o restore não sabe se a sessão
             // morta veio do gate nem se chegou a trabalhar — afirmar
             // qualquer um dos dois aqui seria palpite, não fato.
-            opened_by_gate: false,
-            did_work: false,
+            agent_usage: None,
+            last_turn: None,
+            turn_open: false,
+            turn_started_at_ms: None,
+            turn_prompt: None,
+            paused_at_ms: None,
+            paused_ms: 0,
+            waiting_since_ms: None,
+            last_words: None,
+            shell_resume_offer: false,
+            epoch: 0,
+            agent_conversation_cwd: conversation_cwd,
+            owner: Default::default(),
         })
     }
 }
@@ -2817,6 +5003,33 @@ impl RawHostGroup {
 mod tests {
     use super::*;
 
+    /// D6 (gate da fatia 2): o banco de memória não conta como lido, e a
+    /// sessão que não foi gravada fica marcada fora do banco até o daemon
+    /// não a ter mais.
+    #[test]
+    fn the_unsaved_marker_lives_beside_the_disk_database() {
+        assert!(!Store::open_in_memory().unwrap().is_on_disk());
+        let memory = Store::open_in_memory().unwrap();
+        memory.note_unsaved(uuid::Uuid::new_v4());
+        assert_eq!(memory.unsaved(), Some(Default::default()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("tyba.db")).unwrap();
+        assert!(store.is_on_disk());
+        assert_eq!(store.unsaved(), Some(Default::default()));
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        store.note_unsaved(a);
+        store.note_unsaved(b);
+        assert_eq!(
+            store.unsaved(),
+            Some(std::collections::HashSet::from([a, b]))
+        );
+        store.keep_unsaved(&std::collections::HashSet::from([b]));
+        assert_eq!(store.unsaved(), Some(std::collections::HashSet::from([b])));
+        store.keep_unsaved(&Default::default());
+        assert!(!dir.path().join("daemon-unsaved").exists());
+    }
+
     fn sample(title: &str) -> Session {
         Session {
             id: SessionId::new_v4(),
@@ -2832,8 +5045,24 @@ mod tests {
             connection_failure: None,
             agent_conversation_id: None,
             observed: None,
-            opened_by_gate: false,
-            did_work: false,
+            remote_agent: None,
+            remote_install: None,
+            agent_model: None,
+            status_note: None,
+            subagents_working: false,
+            agent_usage: None,
+            last_turn: None,
+            turn_open: false,
+            turn_started_at_ms: None,
+            turn_prompt: None,
+            paused_at_ms: None,
+            paused_ms: 0,
+            waiting_since_ms: None,
+            last_words: None,
+            shell_resume_offer: false,
+            epoch: 0,
+            agent_conversation_cwd: None,
+            owner: Default::default(),
         }
     }
 
@@ -2851,6 +5080,61 @@ mod tests {
         assert_eq!(loaded[0].repo_root, Some(PathBuf::from("/repo")));
     }
 
+    /// R2 bloco 6 (decisão 14): a sessão de host vai ao banco só com o tipo,
+    /// o host e o id (o do daemon de lá) — sem socket, pid nem `meta` — e
+    /// volta igual. O título (nome de outra máquina) vai redigido.
+    #[test]
+    fn a_host_session_row_holds_only_kind_host_and_id() {
+        let store = Store::open_in_memory().unwrap();
+        let sk = format!("sk-{}", "FAKE0".repeat(5));
+        let mut s = sample(&format!("build {sk}"));
+        s.kind = SessionKind::Remote {
+            host_id: "h1".into(),
+        };
+        s.repo_root = None;
+        s.cwd = None;
+        store.upsert_session(&s).unwrap();
+
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let (kind, title, repo_root, worktree, cwd): Row = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT kind, title, repo_root, worktree, cwd FROM sessions WHERE id = ?1",
+                params![s.id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, r#"{"type":"remote","host_id":"h1"}"#);
+        assert_eq!(title, "build [REDACTED]");
+        assert_eq!((repo_root, worktree, cwd), (None, None, None));
+
+        let loaded = store.load_sessions().unwrap();
+        assert!(matches!(
+            &loaded[0].kind,
+            SessionKind::Remote { host_id } if host_id == "h1"
+        ));
+        assert_eq!(loaded[0].id, s.id);
+    }
+
+    /// O título vem do terminal (OSC 0/2) e vai para o disco redigido.
+    #[test]
+    fn session_title_is_redacted_on_write() {
+        let store = Store::open_in_memory().unwrap();
+        let sk = format!("sk-{}", "FAKE0".repeat(5));
+        store
+            .upsert_session(&sample(&format!("OPENAI={sk} ./run")))
+            .unwrap();
+        let title = &store.load_sessions().unwrap()[0].title;
+        assert_eq!(title, "OPENAI=[REDACTED] ./run");
+    }
+
     #[test]
     fn conversation_id_survives_the_round_trip() {
         let store = Store::open_in_memory().unwrap();
@@ -2862,6 +5146,32 @@ mod tests {
             store.load_sessions().unwrap()[0].agent_conversation_id,
             s.agent_conversation_id
         );
+    }
+
+    /// A pasta da conversa anda em par com o id: sobrevive ao reload, um upsert
+    /// sem id não a apaga, e um id novo sem pasta não herda a da anterior.
+    #[test]
+    fn conversation_cwd_travels_with_its_conversation_id() {
+        let store = Store::open_in_memory().unwrap();
+        let mut s = sample("shell");
+        s.agent_conversation_id = Some("aaaaaaaa-0000-4000-8000-000000000001".into());
+        s.agent_conversation_cwd = Some(PathBuf::from("/home/u/repo"));
+        store.upsert_session(&s).unwrap();
+        let cwd = |store: &Store| {
+            store.load_sessions().unwrap()[0]
+                .agent_conversation_cwd
+                .clone()
+        };
+        assert_eq!(cwd(&store), Some(PathBuf::from("/home/u/repo")));
+
+        s.agent_conversation_id = None;
+        s.agent_conversation_cwd = None;
+        store.upsert_session(&s).unwrap();
+        assert_eq!(cwd(&store), Some(PathBuf::from("/home/u/repo")));
+
+        s.agent_conversation_id = Some("bbbbbbbb-0000-4000-8000-000000000002".into());
+        store.upsert_session(&s).unwrap();
+        assert_eq!(cwd(&store), None);
     }
 
     /// O upsert corre a cada troca de status. Um `Session` sem o id em memória
@@ -3268,6 +5578,9 @@ mod tests {
         (5, "approval_history", "repo_root"),
         (8, "sessions", "ssh_logged_in"),
         (9, "command_history", "host_id"),
+        (10, "approval_history", "origin"),
+        (12, "sessions", "agent_conversation_cwd"),
+        (14, "launch_config_slot", "model"),
     ];
 
     /// Colunas que nascem num degrau que já tem linha em [`STEP_COLUMNS`]. Lista
@@ -3277,6 +5590,9 @@ mod tests {
         (8, "host", "agent_key"),
         (9, "host", "integration_enabled"),
         (9, "sessions", "ssh_integration"),
+        (10, "approval_history", "call_key"),
+        (10, "approval_history", "status"),
+        (14, "launch_config_slot", "run_on_open"),
     ];
 
     /// Degraus que nascem uma TABELA em vez de uma coluna, e em qual número.
@@ -3285,7 +5601,7 @@ mod tests {
     /// uma tabela inteira. Sem esta segunda lista, a guarda de colisão exigiria
     /// que o último degrau fosse uma coluna, e o jeito de satisfazê-la seria
     /// inventar uma coluna que ninguém quer.
-    const STEP_TABLES: &[(i64, &str)] = &[(6, "command_spec")];
+    const STEP_TABLES: &[(i64, &str)] = &[(6, "command_spec"), (15, "orbit_graph")];
 
     /// Degraus que RESEMEIAM uma tabela que já existe, e em qual número.
     ///
@@ -3294,7 +5610,11 @@ mod tests {
     /// já está carimbado. A guarda de colisão precisa conhecer o número dele do
     /// mesmo jeito — um degrau fora de todas as listas passa despercebido pela
     /// guarda e é exatamente assim que dois degraus acabam com o mesmo número.
-    const STEP_RESEEDS: &[(i64, &str)] = &[(7, "command_spec")];
+    const STEP_RESEEDS: &[(i64, &str)] = &[
+        (7, "command_spec"),
+        (11, "command_spec"),
+        (13, "command_spec"),
+    ];
 
     /// Dois degraus não podem dividir o mesmo número.
     ///
@@ -3613,6 +5933,85 @@ mod tests {
         );
     }
 
+    /// Banco carimbado na 12 recebe os comandos de sistema do degrau 13.
+    #[test]
+    fn banco_na_12_ganha_comandos_de_sistema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        let antes = {
+            let store = Store::open(&path).unwrap();
+            let total = conta_spec(&store);
+            let conn = store.conn.lock();
+            conn.execute(
+                "DELETE FROM command_spec WHERE command IN ('tar', 'rsync')",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 12).unwrap();
+            total
+        };
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        assert!(!store
+            .spec_completions("tar", "", "-x", 5)
+            .unwrap()
+            .is_empty());
+        assert!(!store
+            .spec_completions("rsync", "", "--del", 5)
+            .unwrap()
+            .is_empty());
+        assert_eq!(conta_spec(&store), antes, "a resemeadura duplicou a base");
+    }
+
+    /// Banco carimbado na 10 recebe o que a semente ganhou no degrau 11.
+    ///
+    /// Mesma armadilha do 7, uma volta depois: sem o degrau, `docker compose
+    /// up`, `ls -la` e `--all` só existiriam para quem instalasse do zero.
+    #[test]
+    fn banco_carimbado_na_10_ganha_compose_e_ls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        let antes = {
+            let store = Store::open(&path).unwrap();
+            let total = conta_spec(&store);
+            let conn = store.conn.lock();
+            conn.execute(
+                "DELETE FROM command_spec WHERE command = 'ls' OR path LIKE 'compose %'",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 10).unwrap();
+            total
+        };
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        let nomes = |cmd: &str, escopo: &str, token: &str| -> Vec<String> {
+            store
+                .spec_completions(cmd, escopo, token, 20)
+                .unwrap()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect()
+        };
+        assert!(nomes("docker", "compose", "u").contains(&"up".to_string()));
+        assert!(nomes("ls", "", "-l").contains(&"-l".to_string()));
+        assert_eq!(conta_spec(&store), antes, "a resemeadura duplicou a base");
+    }
+
+    /// O nome longo da flag está na base, não só o curto.
+    #[test]
+    fn a_flag_tem_o_nome_longo_alem_do_curto() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("tyba.db")).unwrap();
+        let achados = store.spec_completions("git", "commit", "--a", 20).unwrap();
+        assert!(
+            achados.iter().any(|(n, _)| n == "--all"),
+            "faltou --all em `git commit --a`: {achados:?}"
+        );
+    }
+
     /// Reabrir não duplica a base.
     #[test]
     fn reabrir_nao_duplica_a_semente() {
@@ -3738,6 +6137,204 @@ mod tests {
             "sessão SSH de antes da entrega estava viva: sem o backfill o boot a esqueceria"
         );
         assert!(!store.ssh_logged_in(shell.id).unwrap());
+    }
+
+    /// Degrau 14 a partir de um banco na 13: o slot que já existia ganha as
+    /// duas colunas sem perder nada, e nasce sem modelo e sem rodar ao abrir —
+    /// a configuração antiga abre igual a antes.
+    #[test]
+    fn banco_na_13_ganha_modelo_e_rodar_ao_abrir_nos_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        {
+            let store = Store::open(&path).unwrap();
+            let conn = store.conn.lock();
+            conn.execute_batch(
+                r#"INSERT INTO launch_config_slot
+                     (id, config_id, name, kind, cwd_rel, isolate, initial_prompt, position)
+                 VALUES ('s1', 'c1', 'core', '{"type":"shell"}', NULL, 0, 'ls', 0);
+                 ALTER TABLE launch_config_slot DROP COLUMN model;
+                 ALTER TABLE launch_config_slot DROP COLUMN run_on_open;"#,
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 13).unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        assert_eq!(store.degraded(), None);
+        assert!(column_exists(&store, "launch_config_slot", "model"));
+        assert!(column_exists(&store, "launch_config_slot", "run_on_open"));
+        let slots = store.load_launch_configs().unwrap().slots;
+        assert_eq!(
+            slots.len(),
+            1,
+            "o degrau não pode perder o slot que já existia"
+        );
+        assert_eq!(slots[0].initial_prompt.as_deref(), Some("ls"));
+        assert_eq!(slots[0].model, None);
+        assert_eq!(slots[0].run_on_open, 0);
+    }
+
+    /// Degrau 15 a partir de um banco na 14: os grafos, integrações e runs
+    /// gravados quando o recurso se chamava Maestro passam para as tabelas
+    /// `orbit_*` sem perder nada, e as antigas saem.
+    #[test]
+    fn banco_na_14_leva_as_tabelas_do_maestro_para_o_orbit() {
+        use crate::orbit::run::{NodeRun, NodeStatus, Run, RunStatus};
+        use crate::orbit::{EdgeKind, Graph, Integration, OutputKind, Trigger};
+        let dir = tempfile::tempdir().unwrap();
+        let node = |out: &str| NodeRun {
+            status: NodeStatus::Done,
+            session_id: None,
+            started_at: Some(7),
+            finished_at: Some(8),
+            exit_code: Some(0),
+            outputs: [(EdgeKind::Log, out.to_string())].into(),
+            reason: None,
+            url: None,
+            orchestrating: false,
+            opened: None,
+            inbox: 0,
+            sent: None,
+            written: None,
+            wrote_note: None,
+            undelivered: None,
+            inbox_from: Default::default(),
+            attempt: 0,
+            stale: false,
+            stale_reason: None,
+            hosted_agent: None,
+            events: Vec::new(),
+            waiting_you: None,
+            resume: None,
+            released: false,
+            stale_vars: Vec::new(),
+        };
+        let path = dir.path().join("tyba.db");
+        let graph = Graph {
+            groups: Vec::new(),
+            id: "g-1".into(),
+            name: "revisão".into(),
+            dir: "/tmp/repo".into(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            variables: Default::default(),
+            secrets: Default::default(),
+        };
+        let integration = Integration {
+            id: "i-1".into(),
+            name: "resumir log".into(),
+            script: "tail -n 20 log.txt".into(),
+            trigger: Trigger::OnInput {
+                kind: EdgeKind::Log,
+            },
+            output: OutputKind::Log,
+            file: None,
+        };
+        let run = Run {
+            id: "r-1".into(),
+            graph_id: "g-1".into(),
+            started_at: 7,
+            finished_at: Some(9),
+            status: RunStatus::Done,
+            nodes: [
+                (
+                    "p".to_string(),
+                    node("/home/u/.tyba/maestro/runs/r-1/p/log.txt"),
+                ),
+                (
+                    "w".to_string(),
+                    node(r"C:\Users\u\.tyba\maestro\runs\r-1\w\log.txt"),
+                ),
+            ]
+            .into(),
+            version: 3,
+            test: false,
+            live_agents: Vec::new(),
+            settled: false,
+            paused_ms: 0,
+            created: Vec::new(),
+            plans: Vec::new(),
+            number: 0,
+            terminals: Vec::new(),
+            legacy_stale_vars: Vec::new(),
+            waiting_you: Vec::new(),
+            resumed: false,
+        };
+        {
+            // Grava pelo caminho normal e devolve as tabelas ao nome antigo:
+            // é o banco de quem usou o Maestro, com as colunas de então.
+            let store = Store::open(&path).unwrap();
+            store
+                .save_orbit_graph(&graph, false, Some("hash-importado"))
+                .unwrap();
+            store
+                .save_orbit_integration(&integration, true, None)
+                .unwrap();
+            store.save_orbit_run(&run).unwrap();
+            let conn = store.conn.lock();
+            conn.execute_batch(
+                "DROP INDEX orbit_run_by_graph;
+                 ALTER TABLE orbit_graph RENAME TO maestro_graph;
+                 ALTER TABLE orbit_integration RENAME TO maestro_integration;
+                 ALTER TABLE orbit_run RENAME TO maestro_run;
+                 CREATE INDEX maestro_run_by_graph ON maestro_run (graph_id, started_at_ms);",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 14).unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        assert_eq!(store.degraded(), None);
+        let got = store.get_orbit_graph("g-1").unwrap().unwrap();
+        assert_eq!(got.value, graph);
+        assert!(!got.consented);
+        assert_eq!(got.imported_hash.as_deref(), Some("hash-importado"));
+        let got = store.get_orbit_integration("i-1").unwrap().unwrap();
+        assert_eq!(got.value, integration);
+        assert!(got.consented);
+        let got = store.get_orbit_run("r-1").unwrap().unwrap();
+        assert_eq!(
+            got.nodes["p"].outputs[&EdgeKind::Log],
+            "/home/u/.tyba/orbit/runs/r-1/p/log.txt",
+            "a saída aponta para a pasta que mudou para orbit/runs"
+        );
+        assert_eq!(
+            got.nodes["w"].outputs[&EdgeKind::Log],
+            r"C:\Users\u\.tyba\orbit\runs\r-1\w\log.txt"
+        );
+        let mut expected = run.clone();
+        for n in expected.nodes.values_mut() {
+            let out = n.outputs.get_mut(&EdgeKind::Log).unwrap();
+            *out = out.replace("maestro", "orbit");
+        }
+        assert_eq!(got, expected);
+        assert_eq!(store.list_orbit_runs("g-1", 20).unwrap().len(), 1);
+        let legacy: i64 = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'maestro%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy, 0, "as tabelas e o índice antigos saem");
+        let has_index: bool = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                 WHERE type = 'index' AND name = 'orbit_run_by_graph')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_index);
     }
 
     /// Degrau 9 a partir de um banco na 8: a chave de integração nasce ligada e
@@ -4038,6 +6635,34 @@ mod tests {
     }
 
     #[test]
+    fn approved_configs_lists_the_latest_allowed_decision_per_repo() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.approved_configs().unwrap().is_empty());
+        store.set_config_consent("/a", "h1", true).unwrap();
+        store.set_config_consent("/b", "h1", true).unwrap();
+        // /b aprovou um config e recusou o seguinte: não está aprovado.
+        store.set_config_consent("/b", "h2", false).unwrap();
+        // /c recusou e depois aprovou o config novo: está.
+        store.set_config_consent("/c", "h1", false).unwrap();
+        store.set_config_consent("/c", "h2", true).unwrap();
+
+        let mut got: Vec<_> = store
+            .approved_configs()
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.repo_root, c.config_hash))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("/a".to_string(), "h1".to_string()),
+                ("/c".to_string(), "h2".to_string())
+            ]
+        );
+    }
+
+    #[test]
     fn config_consent_is_scoped_to_repo_and_hash() {
         let store = Store::open_in_memory().unwrap();
         assert_eq!(store.config_consent("/repo", "abc").unwrap(), None);
@@ -4167,6 +6792,284 @@ mod tests {
         assert!(cwd.as_deref().unwrap().contains("[REDACTED]"));
     }
 
+    /// Uma linha de `approval_history` como a tabela a guarda, com as colunas
+    /// do degrau 10.
+    fn approval_row(store: &Store, id_desc: usize) -> (String, String, Option<String>, String) {
+        let conn = store.conn.lock();
+        conn.query_row(
+            "SELECT decision, origin, call_key, status FROM approval_history
+             ORDER BY id DESC LIMIT 1 OFFSET ?1",
+            params![id_desc as i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    /// Degrau 10 a partir de um banco na 9 com aprovações: nenhuma linha se
+    /// perde, e todas ficam `tyba`/`resolved` — é o que elas eram (CA-14).
+    #[test]
+    fn banco_na_9_ganha_origem_e_status_sem_perder_as_aprovacoes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .insert_approval_history(&approval("s1", "git push", 100))
+                .unwrap();
+            let mut negada = approval("s1", "rm -rf build", 200);
+            negada.decision = "denied".into();
+            store.insert_approval_history(&negada).unwrap();
+            let conn = store.conn.lock();
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS approval_history_by_session_status;
+                 ALTER TABLE approval_history DROP COLUMN origin;
+                 ALTER TABLE approval_history DROP COLUMN call_key;
+                 ALTER TABLE approval_history DROP COLUMN status;",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 9).unwrap();
+        }
+        // Pré-condição: o disco está de fato na forma da 9.
+        {
+            let before = Connection::open(&path).unwrap();
+            for column in ["origin", "call_key", "status"] {
+                assert!(!has_column(&before, "approval_history", column).unwrap());
+            }
+        }
+
+        let store = Store::open(&path).unwrap();
+
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        assert_eq!(store.degraded(), None);
+        assert!(index_exists(&store, "approval_history_by_session_status"));
+        let list = store.list_approval_history(None, 10).unwrap();
+        assert_eq!(list.len(), 2, "o degrau não pode perder aprovação");
+        assert_eq!(list[0].command, "rm -rf build");
+        assert_eq!(list[0].decision, "denied");
+        for offset in 0..2 {
+            let (_, origin, call_key, status) = approval_row(&store, offset);
+            assert_eq!(origin, "tyba");
+            assert_eq!(call_key, None);
+            assert_eq!(status, "resolved");
+        }
+        // E continuam contando: `status = 'resolved'` no escopo das estatísticas
+        // não pode esconder o histórico de antes do degrau.
+        assert_eq!(store.agent_stats(0, None).unwrap().totals.requested, 2);
+    }
+
+    #[test]
+    fn banco_novo_nasce_com_origem_status_e_indice() {
+        let store = Store::open_in_memory().unwrap();
+
+        for column in ["origin", "call_key", "status"] {
+            assert!(
+                column_exists(&store, "approval_history", column),
+                "{column}"
+            );
+        }
+        assert!(index_exists(&store, "approval_history_by_session_status"));
+        // A linha do gate do TYBA nasce `tyba`/`resolved` pelo default.
+        store
+            .insert_approval_history(&approval("s1", "git push", 100))
+            .unwrap();
+        let (decision, origin, call_key, status) = approval_row(&store, 0);
+        assert_eq!(
+            (decision.as_str(), origin.as_str(), status.as_str()),
+            ("approved", "tyba", "resolved")
+        );
+        assert_eq!(call_key, None);
+    }
+
+    /// As colunas do degrau 10 não podem estar na linha de base: ela só roda
+    /// em banco na versão 0, e quem está na 9 nunca as ganharia.
+    #[test]
+    fn as_colunas_do_degrau_10_nao_sao_linha_de_base() {
+        for column in ["origin", "call_key", "status"] {
+            assert!(
+                !BASELINE_COLUMNS
+                    .iter()
+                    .any(|(t, c, _)| *t == "approval_history" && *c == column),
+                "{column}"
+            );
+        }
+    }
+
+    #[test]
+    fn pendente_deduzida_vira_aprovada_pela_call_key() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .insert_pending_inferred("s1", "cargo test", Some("/wt"), "yellow", "k1", 1_000)
+            .unwrap();
+        let (decision, origin, call_key, status) = approval_row(&store, 0);
+        assert_eq!(decision, "pending");
+        assert_eq!(origin, "claude_native_inferred");
+        assert_eq!(call_key.as_deref(), Some("k1"));
+        assert_eq!(status, "pending");
+
+        // Chave de outra chamada, ou da mesma chave em outra sessão: nada.
+        assert!(store
+            .resolve_inferred_by_call_key("s1", "outra", "approved", 2_000)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .resolve_inferred_by_call_key("s2", "k1", "approved", 2_000)
+            .unwrap()
+            .is_none());
+
+        assert!(store
+            .resolve_inferred_by_call_key("s1", "k1", "approved", 2_500)
+            .unwrap()
+            .is_some());
+        let (decision, _, _, status) = approval_row(&store, 0);
+        assert_eq!(
+            (decision.as_str(), status.as_str()),
+            ("approved", "resolved")
+        );
+        let resolved_at: i64 = store
+            .conn
+            .lock()
+            .query_row("SELECT resolved_at_ms FROM approval_history", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(resolved_at, 2_500);
+    }
+
+    #[test]
+    fn fechamento_nega_so_as_pendentes_deduzidas_da_sessao() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .insert_approval_history(&approval("s1", "git push", 100))
+            .unwrap();
+        store
+            .insert_pending_inferred("s1", "cargo test", None, "yellow", "k1", 1_000)
+            .unwrap();
+        store
+            .insert_pending_inferred("s1", "npm i", None, "yellow", "k2", 1_100)
+            .unwrap();
+        store
+            .insert_pending_inferred("s2", "make", None, "yellow", "k3", 1_200)
+            .unwrap();
+
+        assert_eq!(
+            store
+                .deny_pending_inferred_for_session("s1", 5_000)
+                .unwrap(),
+            2
+        );
+
+        let conn = store.conn.lock();
+        let rows: Vec<(String, String, String)> = conn
+            .prepare("SELECT session_id, decision, status FROM approval_history ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("s1".into(), "approved".into(), "resolved".into()),
+                ("s1".into(), "denied".into(), "resolved".into()),
+                ("s1".into(), "denied".into(), "resolved".into()),
+                ("s2".into(), "pending".into(), "pending".into()),
+            ]
+        );
+    }
+
+    /// O `PostToolUse` é prova de que a chamada rodou: se um `PreToolUse` de
+    /// outra chamada fechou a pendente como negada antes dele, a dedução estava
+    /// errada e é consertada.
+    #[test]
+    fn post_tool_use_conserta_a_negacao_deduzida_da_mesma_chamada() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .insert_pending_inferred("s1", "cargo test", None, "yellow", "k1", 1_000)
+            .unwrap();
+        store
+            .deny_pending_inferred_for_session("s1", 1_100)
+            .unwrap();
+
+        assert!(store
+            .resolve_inferred_by_call_key("s1", "k1", "approved", 1_200)
+            .unwrap()
+            .is_some());
+        assert_eq!(approval_row(&store, 0).0, "approved");
+    }
+
+    /// A linha do gate do TYBA nunca é alcançada pelo fechamento deduzido,
+    /// mesmo com decisão `denied`.
+    #[test]
+    fn resolucao_deduzida_nunca_mexe_em_linha_do_tyba() {
+        let store = Store::open_in_memory().unwrap();
+        let mut negada = approval("s1", "rm -rf /", 100);
+        negada.decision = "denied".into();
+        store.insert_approval_history(&negada).unwrap();
+
+        assert!(store
+            .resolve_inferred_by_call_key("s1", "k1", "approved", 200)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.deny_pending_inferred_for_session("s1", 300).unwrap(),
+            0
+        );
+        assert_eq!(approval_row(&store, 0).0, "denied");
+    }
+
+    /// CA-16: vermelhos por sessão, sem os de outra e sem os que não são
+    /// vermelhos.
+    #[test]
+    fn red_count_by_session_conta_so_os_vermelhos_da_sessao() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.red_count_by_session("s1").unwrap(), 0);
+        store
+            .insert_approval_history(&approval("s1", "git push", 100))
+            .unwrap();
+        let mut negada = approval("s1", "rm -rf /", 200);
+        negada.decision = "denied".into();
+        store.insert_approval_history(&negada).unwrap();
+        let mut amarelo = approval("s1", "cargo test", 300);
+        amarelo.risk = "yellow".into();
+        store.insert_approval_history(&amarelo).unwrap();
+        store
+            .insert_approval_history(&approval("s2", "sudo ls", 400))
+            .unwrap();
+        store
+            .insert_pending_inferred("s1", "npm i", None, "yellow", "k1", 500)
+            .unwrap();
+
+        assert_eq!(store.red_count_by_session("s1").unwrap(), 2);
+        assert_eq!(store.red_count_by_session("s2").unwrap(), 1);
+        assert_eq!(store.red_count_by_session("s3").unwrap(), 0);
+    }
+
+    /// A linha deduzida passa pela mesma redação da do gate (princípio nº 10).
+    #[test]
+    fn pendente_deduzida_redige_secrets_antes_de_gravar() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .insert_pending_inferred(
+                "s1",
+                "deploy --key sk-abcdef1234567890ABCDEFghijkl now",
+                Some("/repo AKIAIOSFODNN7EXAMPLE dir"),
+                "yellow",
+                "k1",
+                100,
+            )
+            .unwrap();
+
+        let conn = store.conn.lock();
+        let (command, cwd): (String, Option<String>) = conn
+            .query_row("SELECT command, cwd FROM approval_history", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert!(!command.contains("sk-abcdef1234567890ABCDEFghijkl"));
+        assert!(command.contains("[REDACTED]"));
+        assert!(!cwd.as_deref().unwrap().contains("AKIAIOSFODNN7EXAMPLE"));
+    }
+
     fn command(cmd: &str, cwd: Option<&str>, at: i64) -> crate::history::CommandRecord {
         crate::history::CommandRecord {
             session_id: "s1".into(),
@@ -4177,6 +7080,54 @@ mod tests {
             duration_ms: Some(10),
             host_id: None,
         }
+    }
+
+    #[test]
+    fn history_runs_lists_each_run_newest_first_within_scope() {
+        let store = Store::open_in_memory().unwrap();
+        let mut failed = command("cargo test", Some("/repo/a_b"), 30);
+        failed.exit_code = Some(101);
+        failed.duration_ms = Some(4200);
+        store
+            .insert_command(&command("ls", Some("/repo/a_b"), 10))
+            .unwrap();
+        store.insert_command(&failed).unwrap();
+        store
+            .insert_command(&command("ls", Some("/repo/a_b/src"), 20))
+            .unwrap();
+        let mut other = command("make", Some("/repo/axb"), 40);
+        other.session_id = "s2".into();
+        store.insert_command(&other).unwrap();
+        let mut remote = command("htop", Some("/repo/a_b"), 50);
+        remote.host_id = Some("h1".into());
+        store.insert_command(&remote).unwrap();
+
+        let repo = store
+            .history_runs(None, None, Some("/repo/a_b"), None, 50)
+            .unwrap();
+        assert_eq!(
+            repo.iter().map(|r| r.command.as_str()).collect::<Vec<_>>(),
+            ["cargo test", "ls", "ls"],
+            "uma linha por execução; `_` do caminho não é curinga; remoto fica fora"
+        );
+        assert_eq!(repo[0].exit_code, Some(101));
+        assert_eq!(repo[0].duration_ms, Some(4200));
+
+        let session = store
+            .history_runs(None, Some("s2"), None, None, 50)
+            .unwrap();
+        assert_eq!(session.len(), 1);
+        assert_eq!(session[0].command, "make");
+
+        let search = store
+            .history_runs(Some("cargo"), None, None, None, 50)
+            .unwrap();
+        assert_eq!(search.len(), 1);
+
+        let host = store
+            .history_runs(Some("htop"), None, None, Some("h1"), 50)
+            .unwrap();
+        assert_eq!(host.len(), 1, "na sessão do Host, o comando dele aparece");
     }
 
     /// Regra 12: a sessão que já estava viva quando esta versão chegou não tem
@@ -5029,6 +7980,27 @@ mod tests {
     }
 
     #[test]
+    fn block_id_seed_skips_ids_of_dropped_blocks() {
+        // Sessão fechada apaga os blocos dela, mas o AUTOINCREMENT não reusa
+        // os ids: o próximo rowid é 4, não 2. Semear o id vivo pelo MAX(id)
+        // dava 2, e a recarga desenhava o bloco duas vezes.
+        let store = Store::open_in_memory().unwrap();
+        store.insert_block(&block("s1", "fica", 1)).unwrap();
+        store.insert_block(&block("s2", "some", 1)).unwrap();
+        store.insert_block(&block("s2", "some", 1)).unwrap();
+        store.drop_blocks("s2").unwrap();
+        assert_eq!(store.max_block_id().unwrap(), 3);
+        store.insert_block(&block("s1", "novo", 1)).unwrap();
+        let ids: Vec<u64> = store
+            .list_blocks("s1", 10)
+            .unwrap()
+            .iter()
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(ids, vec![1, 4]);
+    }
+
+    #[test]
     fn block_round_trip_keeps_reading_order() {
         let store = Store::open_in_memory().unwrap();
         store.insert_block(&block("s1", "primeiro", 1)).unwrap();
@@ -5113,10 +8085,26 @@ mod tests {
             .insert_block(&block(&other.to_string(), "b", 1))
             .unwrap();
         store
-            .save_checkpoint(&doomed.to_string(), "cargo build", 10, 80, 24, b"x")
+            .save_checkpoint(
+                &doomed.to_string(),
+                "cargo build",
+                10,
+                80,
+                24,
+                &text(&["x"]),
+                0,
+            )
             .unwrap();
         store
-            .save_checkpoint(&other.to_string(), "cargo test", 10, 80, 24, b"y")
+            .save_checkpoint(
+                &other.to_string(),
+                "cargo test",
+                10,
+                80,
+                24,
+                &text(&["y"]),
+                0,
+            )
             .unwrap();
 
         store.remove_session(doomed).unwrap();
@@ -5140,7 +8128,15 @@ mod tests {
         // O app morreu no meio de um comando longo: a saída não pode sumir.
         let store = Store::open_in_memory().unwrap();
         store
-            .save_checkpoint("s1", "cargo build", 10, 80, 24, b"Compiling tyba\r\n")
+            .save_checkpoint(
+                "s1",
+                "cargo build",
+                10,
+                80,
+                24,
+                &text(&["Compiling tyba"]),
+                0,
+            )
             .unwrap();
 
         assert_eq!(store.drain_checkpoints().unwrap(), 1);
@@ -5155,14 +8151,410 @@ mod tests {
         assert_eq!(store.list_blocks("s1", 10).unwrap().len(), 1);
     }
 
+    /// D4: o checkpoint de uma sessão que ainda vive no daemon fica fora do
+    /// dreno do boot — a hora dele é a do bloco que o replay refaz.
+    #[test]
+    fn the_boot_drain_can_leave_a_session_checkpoint_for_later() {
+        let store = Store::open_in_memory().unwrap();
+        for (id, started) in [("morta", 10), ("viva", 20)] {
+            store
+                .save_checkpoint(id, "sleep 60", started, 80, 24, &text(&["x"]), 0)
+                .unwrap();
+        }
+
+        assert_eq!(store.drain_checkpoints_where(|id| id != "viva").unwrap(), 1);
+        assert_eq!(store.list_blocks("morta", 10).unwrap().len(), 1);
+        assert!(store.list_blocks("viva", 10).unwrap().is_empty());
+        assert_eq!(store.checkpoint_started_at("morta").unwrap(), None);
+        assert_eq!(store.checkpoint_started_at("viva").unwrap(), Some(20));
+
+        // O religar falhou: o dreno dela é o de sempre, bloco "sem fim".
+        assert_eq!(store.drain_checkpoints_where(|id| id == "viva").unwrap(), 1);
+        assert_eq!(store.list_blocks("viva", 10).unwrap()[0].exit_code, None);
+    }
+
+    fn text(lines: &[&str]) -> Vec<crate::blocks::LogicalLine> {
+        lines
+            .iter()
+            .map(|t| crate::blocks::LogicalLine {
+                text: t.to_string(),
+                runs: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// `cat id_rsa` sintético: o corpo da chave chega em linhas próprias, e
+    /// nenhum dos dois formatos do dreno pode devolvê-lo ao bloco.
+    #[test]
+    fn drained_checkpoint_never_keeps_a_pem_body() {
+        let body = "Zm9vYmFy".repeat(8);
+        let begin = format!("-----BEGIN {}-----", "RSA PRIVATE KEY");
+        let raw = format!("{begin}\r\n{body}\r\n{body}\r\n");
+        let store = Store::open_in_memory().unwrap();
+        // Legado: byte cru do PTY.
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO block_checkpoint
+                     (session_id, command, started_at_ms, cols, rows, bytes)
+                 VALUES ('s1', 'cat id_rsa', 10, 80, 24, ?1)",
+                params![raw.as_bytes()],
+            )
+            .unwrap();
+        // JSON novo com linhas que (por hipótese) chegaram sem redação.
+        store
+            .save_checkpoint(
+                "s2",
+                "cat id_rsa",
+                10,
+                80,
+                24,
+                &text(&[&begin, &body, &body]),
+                0,
+            )
+            .unwrap();
+
+        assert_eq!(store.drain_checkpoints().unwrap(), 2);
+        for session in ["s1", "s2"] {
+            let found = store.list_blocks(session, 10).unwrap();
+            assert_eq!(found.len(), 1, "{session}");
+            for line in &found[0].lines {
+                assert!(!line.text.contains(&body), "{session}: {}", line.text);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_raw_checkpoint_is_redacted_on_drain() {
+        // Checkpoint gravado antes da correção: o byte cru do PTY, com o
+        // segredo dentro. O dreno monta o bloco sem passar pelo `build`, e era
+        // por aí que o segredo chegava em claro à tabela `block`. Sintético: só
+        // tem a forma de uma chave.
+        let secret = format!("sk-{}", "FAKE0".repeat(5));
+        let command = format!("OPENAI_KEY={secret} ./deploy.sh");
+        let bytes = format!("token: \x1b[31m{secret}\x1b[0m\r\nok\r\n");
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO block_checkpoint
+                     (session_id, command, started_at_ms, cols, rows, bytes)
+                 VALUES ('s1', ?1, 10, 80, 24, ?2)",
+                params![command, bytes.as_bytes()],
+            )
+            .unwrap();
+
+        assert_eq!(store.drain_checkpoints().unwrap(), 1);
+        let found = store.list_blocks("s1", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].command.contains(&secret), "{}", found[0].command);
+        for line in &found[0].lines {
+            assert!(!line.text.contains(&secret), "{}", line.text);
+        }
+        assert_eq!(found[0].lines[1].text, "ok", "o resto da saída fica");
+    }
+
+    #[test]
+    fn checkpoint_keeps_color_and_cut_count_through_the_drain() {
+        // "N linhas cortadas" é contrato do bloco (ficaram + cortadas ==
+        // entraram), e o dreno já não tem os bytes para recontar.
+        let colored = vec![crate::blocks::LogicalLine {
+            text: "Compiling".into(),
+            runs: vec![crate::blocks::StyleRun {
+                start_utf16: 0,
+                end_utf16: 9,
+                fg: crate::blocks::Color::Idx(2),
+                bg: crate::blocks::Color::Default,
+                bold: true,
+                italic: false,
+                underline: false,
+            }],
+        }];
+        let store = Store::open_in_memory().unwrap();
+        store
+            .save_checkpoint("s1", "cargo build", 10, 80, 24, &colored, 42)
+            .unwrap();
+        store.drain_checkpoints().unwrap();
+        let found = store.list_blocks("s1", 10).unwrap();
+        assert_eq!(found[0].lines, colored);
+        assert_eq!(found[0].truncated, 42);
+    }
+
+    #[test]
+    fn deleted_rows_are_zeroed_on_disk() {
+        // Sem `secure_delete`, o `DELETE` do checkpoint só marca a página como
+        // livre e os bytes seguem legíveis no arquivo.
+        let store = Store::open_in_memory().unwrap();
+        let on: i64 = store
+            .conn
+            .lock()
+            .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(on, 1);
+    }
+
+    /// Algum arquivo do diretório (banco, WAL, SHM) contém `needle`?
+    fn dir_contains(dir: &Path, needle: &str) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|entry| {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap_or_default();
+            bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        })
+    }
+
+    /// Banco gravado por uma versão antiga: bloco com segredo em claro no
+    /// comando e nas linhas (chave PEM linha a linha), histórico idem, e o byte
+    /// cru de um checkpoint apagado antes do `secure_delete`. Tudo sintético,
+    /// montado em runtime.
+    #[test]
+    fn legacy_redaction_scrubs_rows_and_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        let sk = format!("sk-{}", "FAKE0".repeat(5));
+        let akia = format!("AKIA{}", "FAKE".repeat(4));
+        let ghp = format!("ghp_{}", "FAKE0".repeat(5));
+        let body = "TYBAfakeKEYbody0".repeat(4);
+        let begin = format!("-----BEGIN {}-----", "RSA PRIVATE KEY");
+        let end = format!("-----END {}-----", "RSA PRIVATE KEY");
+        let colored = crate::blocks::LogicalLine {
+            text: "Compiling".into(),
+            runs: vec![crate::blocks::StyleRun {
+                start_utf16: 0,
+                end_utf16: 9,
+                fg: crate::blocks::Color::Idx(2),
+                bg: crate::blocks::Color::Default,
+                bold: true,
+                italic: false,
+                underline: false,
+            }],
+        };
+        let mut lines = vec![colored.clone()];
+        lines.extend(text(&[
+            &format!("token: {akia}"),
+            &begin,
+            &body,
+            &body,
+            &end,
+            "ok",
+        ]));
+
+        {
+            let store = Store::open(&path).unwrap();
+            {
+                let conn = store.conn.lock();
+                // O que versões antigas faziam: DELETE sem zerar.
+                conn.pragma_update(None, "secure_delete", "OFF").unwrap();
+                conn.execute(
+                    "INSERT INTO block_checkpoint
+                         (session_id, command, started_at_ms, cols, rows, bytes)
+                     VALUES ('s0', 'env', 10, 80, 24, ?1)",
+                    params![format!("GH={ghp}\r\n").as_bytes()],
+                )
+                .unwrap();
+                conn.execute("DELETE FROM block_checkpoint", []).unwrap();
+                conn.pragma_update(None, "secure_delete", "ON").unwrap();
+                conn.execute(
+                    "INSERT INTO command_history (command, started_at_ms)
+                     VALUES (?1, 1)",
+                    params![format!("export OPENAI={sk}")],
+                )
+                .unwrap();
+            }
+            // `insert_block` não redige (quem redige é o `build`): é o
+            // formato exato que o dreno antigo gravava.
+            store
+                .insert_block(&crate::blocks::Block {
+                    id: 0,
+                    session_id: "s1".into(),
+                    command: format!("OPENAI={sk} ./deploy.sh"),
+                    exit_code: None,
+                    cwd: None,
+                    started_at_ms: 10,
+                    finished_at_ms: 10,
+                    lines: lines.clone(),
+                    truncated: 0,
+                    alt_screen: false,
+                })
+                .unwrap();
+            store.checkpoint_truncate();
+            for secret in [&sk, &akia, &ghp, &body] {
+                assert!(dir_contains(dir.path(), secret), "pré-condição: {secret}");
+            }
+
+            assert_eq!(store.redact_legacy_once().unwrap(), Some(3));
+            store.checkpoint_truncate();
+
+            let found = store.list_blocks("s1", 10).unwrap();
+            assert_eq!(found.len(), 1, "o bloco continua legível");
+            assert!(!found[0].command.contains(&sk), "{}", found[0].command);
+            assert_eq!(found[0].lines.len(), lines.len());
+            assert_eq!(found[0].lines[0], colored, "linha limpa mantém a cor");
+            assert_eq!(found[0].lines[6].text, "ok");
+            for line in &found[0].lines {
+                assert!(!line.text.contains(&akia), "{}", line.text);
+                assert!(!line.text.contains(&body), "{}", line.text);
+            }
+            for secret in [&sk, &akia, &ghp, &body] {
+                assert!(!dir_contains(dir.path(), secret), "ficou no arquivo");
+            }
+            assert!(dir_contains(dir.path(), "Compiling"));
+
+            assert_eq!(store.redact_legacy_once().unwrap(), None);
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.redact_legacy_once().unwrap(),
+            None,
+            "uma vez por banco"
+        );
+    }
+
+    fn legacy_history_row(store: &Store, command: &str, at: i64, key: Option<&str>) {
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO command_history (command, started_at_ms, import_key)
+                 VALUES (?1, ?2, ?3)",
+                params![command, at, key],
+            )
+            .unwrap();
+    }
+
+    fn history_rows(store: &Store) -> Vec<(String, i64, Option<String>)> {
+        let conn = store.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT command, started_at_ms, import_key FROM command_history ORDER BY id")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    /// A chave de import era hash do comando COM a senha: recalculada sobre o
+    /// comando redigido, e a linha que passa a colidir é a mesma entrada
+    /// importada duas vezes — sai.
+    #[test]
+    fn legacy_redaction_rekeys_imported_history() {
+        use crate::history::import::{import_key, source::ImportSource};
+        let store = Store::open_in_memory().unwrap();
+        let raw = format!("export K=sk-{}", "FAKE0".repeat(5));
+        let clean = "export K=[REDACTED]";
+        let raw_key_1 = import_key(ImportSource::Zsh, &raw, 1);
+        let raw_key_2 = import_key(ImportSource::Zsh, &raw, 2);
+        // Importada antes do padrão existir, e reimportada depois.
+        legacy_history_row(&store, &raw, 1, Some(&raw_key_1));
+        legacy_history_row(
+            &store,
+            clean,
+            1,
+            Some(&import_key(ImportSource::Zsh, clean, 1)),
+        );
+        legacy_history_row(&store, &raw, 2, Some(&raw_key_2));
+
+        assert_eq!(store.redact_legacy_once().unwrap(), Some(2));
+        assert_eq!(
+            history_rows(&store),
+            vec![
+                (
+                    clean.to_string(),
+                    1,
+                    Some(import_key(ImportSource::Zsh, clean, 1))
+                ),
+                (
+                    clean.to_string(),
+                    2,
+                    Some(import_key(ImportSource::Zsh, clean, 2))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_redaction_covers_the_session_title() {
+        let store = Store::open_in_memory().unwrap();
+        let s = sample("zsh");
+        store.upsert_session(&s).unwrap();
+        let sk = format!("sk-{}", "FAKE0".repeat(5));
+        store
+            .conn
+            .lock()
+            .execute("UPDATE sessions SET title = ?1", params![format!("K={sk}")])
+            .unwrap();
+        assert_eq!(store.redact_legacy_once().unwrap(), Some(1));
+        assert_eq!(store.load_sessions().unwrap()[0].title, "K=[REDACTED]");
+    }
+
+    /// `VACUUM` que falhou não refaz a varredura: só ele é retentado.
+    #[test]
+    fn a_pending_vacuum_is_retried_alone() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_setting(LEGACY_REDACTION_KEY, "1").unwrap();
+        // Linha que a varredura mudaria: se ela rodasse de novo, mudaria.
+        let raw = format!("K=sk-{}", "FAKE0".repeat(5));
+        legacy_history_row(&store, &raw, 1, None);
+
+        assert_eq!(store.redact_legacy_once().unwrap(), Some(0));
+        assert_eq!(history_rows(&store)[0].0, raw);
+        assert_eq!(
+            store.get_setting(LEGACY_VACUUM_KEY).unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(store.redact_legacy_once().unwrap(), None);
+    }
+
+    /// Banco degradado sem uma das colunas: a coluna é pulada, o resto roda.
+    #[test]
+    fn legacy_redaction_skips_a_missing_column() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .lock()
+            .execute_batch(
+                // O índice único prende `import_key`; sai antes.
+                "ALTER TABLE notification DROP COLUMN detail;
+                 DROP INDEX command_history_import_key;
+                 ALTER TABLE command_history DROP COLUMN import_key;",
+            )
+            .unwrap();
+        let raw = format!("K=sk-{}", "FAKE0".repeat(5));
+        legacy_history_row_without_key(&store, &raw);
+
+        assert_eq!(store.redact_legacy_once().unwrap(), Some(1));
+        assert_eq!(command_of_first_history_row(&store), "K=[REDACTED]");
+    }
+
+    fn legacy_history_row_without_key(store: &Store, command: &str) {
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO command_history (command, started_at_ms) VALUES (?1, 1)",
+                params![command],
+            )
+            .unwrap();
+    }
+
+    fn command_of_first_history_row(store: &Store) -> String {
+        store
+            .conn
+            .lock()
+            .query_row("SELECT command FROM command_history", [], |r| r.get(0))
+            .unwrap()
+    }
+
     #[test]
     fn checkpoint_is_one_row_per_session_always_replaced() {
         let store = Store::open_in_memory().unwrap();
         store
-            .save_checkpoint("s1", "cmd", 1, 80, 24, b"antes")
+            .save_checkpoint("s1", "cmd", 1, 80, 24, &text(&["antes"]), 0)
             .unwrap();
         store
-            .save_checkpoint("s1", "cmd", 1, 80, 24, b"depois")
+            .save_checkpoint("s1", "cmd", 1, 80, 24, &text(&["depois"]), 0)
             .unwrap();
         store.drain_checkpoints().unwrap();
         let found = store.list_blocks("s1", 10).unwrap();
@@ -5174,7 +8566,7 @@ mod tests {
     fn finished_command_leaves_no_checkpoint_behind() {
         let store = Store::open_in_memory().unwrap();
         store
-            .save_checkpoint("s1", "cmd", 1, 80, 24, b"parcial")
+            .save_checkpoint("s1", "cmd", 1, 80, 24, &text(&["parcial"]), 0)
             .unwrap();
         store.clear_checkpoint("s1").unwrap();
         assert_eq!(store.drain_checkpoints().unwrap(), 0);
@@ -5206,5 +8598,496 @@ mod tests {
 
         store.delete_snippet("s-1").unwrap();
         assert!(store.list_snippets().unwrap().is_empty());
+    }
+
+    #[test]
+    fn snippet_invite_refusal_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let sig = "GET api.exemplo.dev/v1/pedidos/:id";
+        assert!(!store.snippet_invite_refused(sig).unwrap());
+        store.refuse_snippet_invite(sig).unwrap();
+        store.refuse_snippet_invite(sig).unwrap();
+        assert!(store.snippet_invite_refused(sig).unwrap());
+        assert_eq!(store.list_snippet_invite_refusals().unwrap(), vec![sig]);
+        store.delete_snippet_invite_refusal(sig).unwrap();
+        assert!(!store.snippet_invite_refused(sig).unwrap());
+    }
+
+    #[test]
+    fn curl_history_before_skips_later_and_other_commands() {
+        let store = Store::open_in_memory().unwrap();
+        for (cmd, at) in [
+            ("curl https://api.exemplo.dev/a", 10),
+            ("ls", 20),
+            ("curl https://api.exemplo.dev/b", 30),
+        ] {
+            store.insert_command(&command(cmd, None, at)).unwrap();
+        }
+        assert_eq!(
+            store.curl_history_before(30, 10).unwrap(),
+            vec!["curl https://api.exemplo.dev/a"]
+        );
+    }
+
+    #[test]
+    fn orbit_graph_round_trip_keeps_consent_and_hash() {
+        use crate::orbit::{
+            Edge, EdgeKind, Graph, Node, NodeKind, OutputKind, Position, Runner, Size,
+        };
+        let store = Store::open_in_memory().unwrap();
+        let graph = Graph {
+            groups: Vec::new(),
+            id: "g-1".into(),
+            name: "revisão".into(),
+            dir: "/tmp/repo".into(),
+            nodes: vec![
+                Node {
+                    id: "a".into(),
+                    title: "Claude".into(),
+                    kind: NodeKind::Agent {
+                        runner: Runner::Claude,
+                        role: "autor".into(),
+                        prompt: "corrija {{alvo}}".into(),
+                        dir: String::new(),
+                        no_create: false,
+                    },
+                    position: Position { x: 10.0, y: 20.5 },
+                    size: Size { w: 480.0, h: 320.0 },
+                },
+                Node {
+                    id: "p".into(),
+                    title: "Testes".into(),
+                    kind: NodeKind::Process {
+                        command: "cargo test".into(),
+                        output: OutputKind::Log,
+                        file: None,
+                        dir: String::new(),
+                    },
+                    position: Position { x: 600.0, y: 20.0 },
+                    size: Size { w: 480.0, h: 320.0 },
+                },
+            ],
+            edges: vec![Edge {
+                id: "e1".into(),
+                from: "a".into(),
+                to: "p".into(),
+                kind: EdgeKind::Diff,
+            }],
+            variables: [("alvo".to_string(), "parser".to_string())].into(),
+            secrets: Default::default(),
+        };
+        assert!(store.get_orbit_graph("g-1").unwrap().is_none());
+
+        store
+            .save_orbit_graph(&graph, false, Some("hash-importado"))
+            .unwrap();
+        let got = store.get_orbit_graph("g-1").unwrap().unwrap();
+        assert_eq!(got.value, graph);
+        assert!(!got.consented);
+        assert_eq!(got.imported_hash.as_deref(), Some("hash-importado"));
+
+        // O dono edita e salva: consente, mas a origem importada fica.
+        let edited = Graph {
+            name: "revisão 2".into(),
+            ..graph.clone()
+        };
+        store.save_orbit_graph(&edited, true, None).unwrap();
+        let got = store.get_orbit_graph("g-1").unwrap().unwrap();
+        assert_eq!(got.value, edited);
+        assert!(got.consented);
+        assert_eq!(got.imported_hash.as_deref(), Some("hash-importado"));
+        assert_eq!(store.list_orbit_graphs().unwrap(), vec![edited]);
+
+        store.delete_orbit_graph("g-1").unwrap();
+        assert!(store.list_orbit_graphs().unwrap().is_empty());
+    }
+
+    /// Valor de variável secreta nunca chega ao banco, nem por um grafo que
+    /// o traga preenchido: só o nome em `secrets`.
+    #[test]
+    fn orbit_graph_secret_value_never_reaches_sqlite() {
+        let store = Store::open_in_memory().unwrap();
+        // Fixture sintética.
+        let fake = "fixture-db-secret-Rr51Pq";
+        let mut graph: crate::orbit::Graph = serde_json::from_value(serde_json::json!({
+            "id": "g-s", "name": "s", "dir": "/tmp",
+            "variables": {"TOKEN": fake, "PORT": "3000"},
+            "secrets": ["TOKEN"]
+        }))
+        .unwrap();
+        store.save_orbit_graph(&graph, true, None).unwrap();
+        let body: String = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT body_json FROM orbit_graph WHERE id = 'g-s'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!body.contains(fake), "{body}");
+        let saved = store.get_orbit_graph("g-s").unwrap().unwrap().value;
+        assert_eq!(saved.variables["TOKEN"], "");
+        assert_eq!(saved.variables["PORT"], "3000");
+        assert!(saved.secrets.contains("TOKEN"));
+        // Quem chamou fica com o grafo dele intacto (a cópia é que é limpa).
+        graph.variables.remove("PORT");
+        assert_eq!(graph.variables["TOKEN"], fake);
+    }
+
+    #[test]
+    fn orbit_runs_keep_the_newest_and_prune_the_rest() {
+        use crate::orbit::run::{Run, RunStatus};
+        let store = Store::open_in_memory().unwrap();
+        let run = |id: &str, graph: &str, at: u64| Run {
+            id: id.into(),
+            graph_id: graph.into(),
+            started_at: at,
+            finished_at: None,
+            status: RunStatus::Running,
+            nodes: Default::default(),
+            version: 1,
+            test: false,
+            live_agents: Vec::new(),
+            settled: false,
+            paused_ms: 0,
+            created: Vec::new(),
+            plans: Vec::new(),
+            number: 0,
+            terminals: Vec::new(),
+            legacy_stale_vars: Vec::new(),
+            waiting_you: Vec::new(),
+            resumed: false,
+        };
+        for i in 0..5u64 {
+            store
+                .save_orbit_run(&run(&format!("r{i}"), "g-1", i))
+                .unwrap();
+        }
+        store.save_orbit_run(&run("outro", "g-2", 0)).unwrap();
+
+        let mut done = run("r4", "g-1", 4);
+        done.status = RunStatus::Done;
+        done.finished_at = Some(9);
+        done.version = 2;
+        store.save_orbit_run(&done).unwrap();
+        assert_eq!(store.get_orbit_run("r4").unwrap(), Some(done));
+
+        let mut pruned = store
+            .prune_orbit_runs("g-1", 3, &Default::default())
+            .unwrap();
+        pruned.sort();
+        assert_eq!(pruned, vec!["r0".to_string(), "r1".to_string()]);
+        let left: Vec<String> = store
+            .list_orbit_runs("g-1", 20)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(left, vec!["r4", "r3", "r2"]);
+        assert!(store.get_orbit_run("outro").unwrap().is_some());
+    }
+
+    #[test]
+    fn orbit_run_older_snapshot_does_not_overwrite_newer() {
+        use crate::orbit::run::{Run, RunStatus};
+        let store = Store::open_in_memory().unwrap();
+        let snap = |version: u64, status: RunStatus| Run {
+            id: "r".into(),
+            graph_id: "g".into(),
+            started_at: 1,
+            finished_at: (status != RunStatus::Running).then_some(2),
+            status,
+            nodes: Default::default(),
+            version,
+            test: false,
+            live_agents: Vec::new(),
+            settled: false,
+            paused_ms: 0,
+            created: Vec::new(),
+            plans: Vec::new(),
+            number: 0,
+            terminals: Vec::new(),
+            legacy_stale_vars: Vec::new(),
+            waiting_you: Vec::new(),
+            resumed: false,
+        };
+        store.save_orbit_run(&snap(1, RunStatus::Running)).unwrap();
+        store.save_orbit_run(&snap(3, RunStatus::Done)).unwrap();
+        // O retrato 2 foi publicado depois do 3 (fora do lock): fica o 3.
+        store.save_orbit_run(&snap(2, RunStatus::Running)).unwrap();
+        let got = store.get_orbit_run("r").unwrap().unwrap();
+        assert_eq!(got.status, RunStatus::Done);
+        assert_eq!(got.version, 3);
+    }
+
+    #[test]
+    fn orbit_prune_keeps_protected_runs_and_ignores_test_runs() {
+        use crate::orbit::run::{Run, RunStatus};
+        let store = Store::open_in_memory().unwrap();
+        let run = |id: &str, at: u64, test: bool| Run {
+            id: id.into(),
+            graph_id: "g".into(),
+            started_at: at,
+            finished_at: Some(at),
+            status: RunStatus::Done,
+            nodes: Default::default(),
+            version: 1,
+            test,
+            live_agents: Vec::new(),
+            settled: false,
+            paused_ms: 0,
+            created: Vec::new(),
+            plans: Vec::new(),
+            number: 0,
+            terminals: Vec::new(),
+            legacy_stale_vars: Vec::new(),
+            waiting_you: Vec::new(),
+            resumed: false,
+        };
+        // r0 é o mais velho e está ativo; depois dele, 3 testes e 2 runs.
+        store.save_orbit_run(&run("r0", 0, false)).unwrap();
+        for i in 1..=3u64 {
+            store
+                .save_orbit_run(&run(&format!("t{i}"), i, true))
+                .unwrap();
+        }
+        store.save_orbit_run(&run("r1", 4, false)).unwrap();
+        store.save_orbit_run(&run("r2", 5, false)).unwrap();
+
+        let protect = std::collections::HashSet::from(["r0".to_string()]);
+        let mut pruned = store.prune_orbit_runs("g", 2, &protect).unwrap();
+        pruned.sort();
+        // Testes não tiram vaga dos runs (r1, r2 ficam na janela de 2); o r0
+        // passou da janela mas está protegido; dos testes, sai o mais velho.
+        assert_eq!(pruned, vec!["t1".to_string()]);
+        assert!(store.get_orbit_run("r0").unwrap().is_some());
+
+        let pruned = store.prune_orbit_runs("g", 2, &Default::default()).unwrap();
+        assert_eq!(pruned, vec!["r0".to_string()]);
+    }
+
+    #[test]
+    fn orbit_integration_round_trip_and_delete() {
+        use crate::orbit::{EdgeKind, Integration, OutputKind, Trigger};
+        let store = Store::open_in_memory().unwrap();
+        let integration = Integration {
+            id: "i-1".into(),
+            name: "resumir log".into(),
+            script: "tail -n 20 \"$TYBA_IN/log.txt\" > \"$TYBA_OUT/log.txt\"".into(),
+            trigger: Trigger::OnInput {
+                kind: EdgeKind::Log,
+            },
+            output: OutputKind::Log,
+            file: None,
+        };
+        store
+            .save_orbit_integration(&integration, true, None)
+            .unwrap();
+        let got = store.get_orbit_integration("i-1").unwrap().unwrap();
+        assert_eq!(got.value, integration);
+        assert!(got.consented);
+        assert_eq!(got.imported_hash, None);
+        assert_eq!(store.list_orbit_integrations().unwrap(), vec![integration]);
+
+        store.delete_orbit_integration("i-1").unwrap();
+        assert!(store.list_orbit_integrations().unwrap().is_empty());
+        assert!(store.get_orbit_integration("i-1").unwrap().is_none());
+    }
+
+    /// Biblioteca de papéis (quadro OrbitPapeis B): o nome é a chave, a
+    /// lista sai por nome sem diferenciar caixa, renomear troca a chave e o
+    /// corpo numa transação, apagar some.
+    #[test]
+    fn orbit_role_round_trip_rename_and_delete() {
+        use crate::orbit::Role;
+        let store = Store::open_in_memory().unwrap();
+        let revisor = Role {
+            name: "Revisor".into(),
+            instructions: "lê o diff".into(),
+        };
+        let qa = Role {
+            name: "qa".into(),
+            instructions: "reproduz o bug".into(),
+        };
+        store.save_orbit_role(&revisor, None).unwrap();
+        store.save_orbit_role(&qa, Some("h1")).unwrap();
+        assert_eq!(
+            store.list_orbit_roles().unwrap(),
+            vec![qa.clone(), revisor.clone()]
+        );
+        assert_eq!(
+            store.get_orbit_role("Revisor").unwrap(),
+            Some(revisor.clone())
+        );
+        assert_eq!(store.get_orbit_role("revisor").unwrap(), None);
+
+        let revisor2 = Role {
+            instructions: "lê o diff e aponta risco".into(),
+            ..revisor.clone()
+        };
+        store.save_orbit_role(&revisor2, None).unwrap();
+        assert_eq!(
+            store.get_orbit_role("Revisor").unwrap(),
+            Some(revisor2.clone())
+        );
+
+        store.rename_orbit_role("Revisor", "Revisora").unwrap();
+        assert_eq!(store.get_orbit_role("Revisor").unwrap(), None);
+        assert_eq!(
+            store.get_orbit_role("Revisora").unwrap(),
+            Some(Role {
+                name: "Revisora".into(),
+                instructions: revisor2.instructions.clone(),
+            })
+        );
+        // Renomear o que não existe não faz nada.
+        store.rename_orbit_role("não existe", "x").unwrap();
+        assert_eq!(store.list_orbit_roles().unwrap().len(), 2);
+
+        store.delete_orbit_role("qa").unwrap();
+        assert_eq!(store.list_orbit_roles().unwrap().len(), 1);
+        assert_eq!(store.get_orbit_role("qa").unwrap(), None);
+    }
+
+    /// Moldes (B4): a chave é o id, a lista sai por nome, regravar com outro
+    /// nome renomeia, apagar some.
+    #[test]
+    fn orbit_template_round_trip_rename_and_delete() {
+        use crate::orbit::template::Template;
+        let store = Store::open_in_memory().unwrap();
+        let t = |id: &str, name: &str| Template {
+            id: id.into(),
+            name: name.into(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            groups: Vec::new(),
+            variables: Default::default(),
+            secrets: Default::default(),
+        };
+        store.save_orbit_template(&t("t-1", "revisão")).unwrap();
+        store.save_orbit_template(&t("t-2", "Deploy")).unwrap();
+        assert_eq!(
+            store.list_orbit_templates().unwrap(),
+            vec![t("t-2", "Deploy"), t("t-1", "revisão")]
+        );
+        store.save_orbit_template(&t("t-1", "auditoria")).unwrap();
+        assert_eq!(
+            store.get_orbit_template("t-1").unwrap(),
+            Some(t("t-1", "auditoria"))
+        );
+        assert_eq!(store.list_orbit_templates().unwrap().len(), 2);
+        store.delete_orbit_template("t-1").unwrap();
+        assert_eq!(store.get_orbit_template("t-1").unwrap(), None);
+        assert_eq!(store.list_orbit_templates().unwrap().len(), 1);
+        // Secreta com valor nunca chega ao banco.
+        let mut secret = t("t-3", "com secreta");
+        secret
+            .variables
+            .insert("token".into(), "valor-secreto-sintetico".into());
+        secret.variables.insert("alvo".into(), "main".into());
+        secret.secrets.insert("token".into());
+        store.save_orbit_template(&secret).unwrap();
+        let got = store.get_orbit_template("t-3").unwrap().unwrap();
+        assert_eq!(got.variables["token"], "");
+        assert_eq!(got.variables["alvo"], "main");
+
+        // Um molde ilegível no banco não derruba a lista.
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO orbit_template (id, name, body_json, updated_at_ms)
+                 VALUES ('t-ruim', 'ruim', '{\"id\":', 1)",
+                [],
+            )
+            .unwrap();
+        let ids: Vec<String> = store
+            .list_orbit_templates()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, ["t-3", "t-2"]);
+    }
+
+    #[test]
+    fn recent_folder_upsert_moves_to_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+        let store = Store::open_in_memory().unwrap();
+
+        store.touch_recent_folder(&a, 1).unwrap();
+        store.touch_recent_folder(&b, 2).unwrap();
+        store.touch_recent_folder(&a, 3).unwrap();
+
+        let list = store.list_recent_folders().unwrap();
+        assert_eq!(
+            list,
+            vec![
+                RecentFolder {
+                    path: a.to_string(),
+                    last_opened_at_ms: 3
+                },
+                RecentFolder {
+                    path: b.to_string(),
+                    last_opened_at_ms: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn recent_folders_read_caps_at_shown_and_prunes_at_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        for i in 0..25 {
+            let p = dir.path().join(format!("p{i:02}"));
+            std::fs::create_dir(&p).unwrap();
+            store.touch_recent_folder(&p.to_string_lossy(), i).unwrap();
+        }
+
+        let list = store.list_recent_folders().unwrap();
+        assert_eq!(list.len(), RECENT_FOLDERS_SHOWN);
+        assert_eq!(list[0].last_opened_at_ms, 24);
+        assert_eq!(list[7].last_opened_at_ms, 17);
+
+        let conn = store.conn.lock();
+        let (count, oldest): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), MIN(last_opened_at_ms) FROM recent_folder",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, RECENT_FOLDERS_KEPT);
+        assert_eq!(oldest, 5);
+    }
+
+    #[test]
+    fn recent_folder_missing_on_disk_is_filtered_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let alive = dir.path().join("viva");
+        std::fs::create_dir(&alive).unwrap();
+        let gone = dir.path().join("sumiu");
+        let store = Store::open_in_memory().unwrap();
+        store
+            .touch_recent_folder(&alive.to_string_lossy(), 1)
+            .unwrap();
+        store
+            .touch_recent_folder(&gone.to_string_lossy(), 2)
+            .unwrap();
+
+        let list = store.list_recent_folders().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, alive.to_string_lossy());
+
+        // Voltou ao disco: volta à lista, porque a linha ficou.
+        std::fs::create_dir(&gone).unwrap();
+        assert_eq!(store.list_recent_folders().unwrap().len(), 2);
     }
 }

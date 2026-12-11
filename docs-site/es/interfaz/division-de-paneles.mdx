@@ -15,7 +15,7 @@ description: "Dividir, navegar, redimensionar — y la diferencia que confunde a
 <Tab title="Windows y Linux">
 | Acción | Atajo |
 | --- | --- |
-| Split a la derecha | `Ctrl+Shift+E` |
+| Split a la derecha | `Ctrl+Alt+D` |
 | Split abajo | `Ctrl+Shift+D` |
 </Tab>
 </Tabs>
@@ -121,27 +121,60 @@ Al cerrar el último panel, la pestaña se cierra con él. Los paneles vecinos s
 
 El árbol de paneles, las proporciones y el panel activo se graban en cada cambio. Cerraste y abriste TYBA, el diseño vuelve.
 
-Lo que vuelve *dentro* de los paneles depende de **Settings → Code → On app start**:
+En macOS y Linux, la sesión que siguió viva con la app cerrada vuelve en el mismo panel, con el mismo proceso, sea cual sea la opción de abajo. Ver [Sesiones que siguen](/es/terminal/sesiones-que-siguen).
+
+Lo que vuelve *dentro* de los paneles cuya sesión murió (máquina reiniciada, Windows, proceso de las terminales caído) depende de **Settings → General → When TYBA opens → What comes back**:
 
 | Opción | Qué hace |
 | --- | --- |
-| **Reopen the sessions** (por defecto) | Recrea las sesiones de shell y **reengancha las sesiones SSH** al tmux que siguió vivo en el host |
+| **The sessions** (por defecto) | Recrea las sesiones de shell y **reengancha las sesiones SSH** al tmux que siguió vivo en el host |
 | **Layout only** | Mantiene el diseño, sin volver a levantar nada |
-| **New window** | Empieza limpio |
+| **Nothing** | Empieza limpio |
 
 <Note>
-El panel SSH es el único que devuelve trabajo: la shell remota nunca se detuvo, y el reattach te entrega lo que estaba corriendo. Ver [persistencia de la sesión](/es/ssh/persistencia).
+El panel SSH también devuelve trabajo, por otro camino: la shell remota nunca se detuvo, y el reattach te entrega lo que estaba corriendo. Ver [persistencia de la sesión](/es/ssh/persistencia).
 </Note>
 
 <Warning>
-**Las sesiones de agente nunca se vuelven a levantar solas**, en ninguna de las opciones. Un agente que vuelve de la nada, sin que se lo pidas, haría trabajo que no pediste.
+**Una sesión de agente que murió nunca se vuelve a levantar sola**, en ninguna de las opciones. Un agente que vuelve de la nada, sin que se lo pidas, haría trabajo que no pediste. El agente que siguió vivo no se vuelve a levantar: solo siguió.
 </Warning>
+
+## Maximizar, intercambiar y mover
+
+{/* PRINT: pane-zoom-e-mover — pestaña con tres paneles, menú contextual abierto en uno mostrando Maximize pane / Swap with neighbor / Move to another tab; proyecto ficticio "tienda-api"
+<Frame>![Menú contextual del panel](/images/v2/pane-zoom-e-mover.png)</Frame> */}
+
+Clic derecho en un panel:
+
+| Ítem | Qué hace |
+| --- | --- |
+| **Maximize pane** / **Restore pane** | El panel ocupa toda la pestaña; los otros siguen corriendo, escondidos. La pestaña recibe la cápsula **1 of N**: haz clic en ella para restaurar. |
+| **Swap with neighbor** | Intercambia el panel con su vecino. El proceso va con él. |
+| **Move to another tab** | Lleva el panel, con su proceso, a otra pestaña o a una **New tab**. |
+
+**Arrastrando:** con la pestaña dividida, pasa el mouse por arriba del panel y toma la manija **⠿ move**. Suéltalo en el **centro** de otro panel para intercambiarlos, o en un **borde** para encajarlo de ese lado.
+
+<Tabs>
+<Tab title="macOS">
+| Acción | Atajo |
+| --- | --- |
+| Maximizar / restaurar | `⌘⇧↩` |
+| Intercambiar con el panel en una dirección | `⌘⌥⇧` + flechas |
+| Volver al panel anterior | `⌘⌥[` |
+</Tab>
+<Tab title="Windows y Linux">
+Estas acciones **vienen sin atajo** en Windows y Linux: las combinaciones obvias ya son de otros programas (`Ctrl+Shift+Enter` es el salto de línea del agente, `Alt+Shift`+flechas es de los editores, `Ctrl+Alt+[` es el `AltGr+[` de los teclados europeos). Elige las tuyas en **Settings → Shortcuts**.
+</Tab>
+</Tabs>
+
+Mover se niega a sacar el último panel de una sesión. Un pedido de permiso o un aviso del agente en un panel escondido por el zoom deshace el zoom, para que lo veas.
+
+Lo mismo vale desde la [CLI](/es/agente/cli): `tyba zoom`, `tyba swap`, `tyba move` y `tyba focus --back`.
 
 ## Lo que no existe
 
 | | |
 | --- | --- |
-| **Zoom / maximizar panel** | No existe. Ni atajo, ni menú. |
 | **Límite de paneles** | No hay límite en el código. |
 
 ## Ver también

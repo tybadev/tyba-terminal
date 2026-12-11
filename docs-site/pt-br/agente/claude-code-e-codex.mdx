@@ -1,10 +1,10 @@
 ---
 title: "Claude Code e Codex"
 sidebarTitle: "Claude Code e Codex"
-description: "Os dois agentes que o TYBA sobe, por que eles não vêm na caixa, e o que a sessão mostra enquanto trabalha."
+description: "Os agentes que o TYBA acompanha, por que eles não vêm na caixa, e o que a sessão mostra enquanto trabalham."
 ---
 
-O TYBA sobe **dois** agentes:
+O TYBA acompanha **dois** agentes de perto:
 
 | Agente | Binário |
 | --- | --- |
@@ -15,120 +15,91 @@ O TYBA sobe **dois** agentes:
 **Nenhum dos dois vem junto.** O TYBA não embute, não baixa e não instala agente. Ele procura o binário no seu `PATH` e usa o que achar.
 </Warning>
 
-Instalar e manter a assinatura de cada um é com você. Sem nenhum dos dois, o TYBA continua sendo um terminal inteiro — o que você não consegue é **criar sessão de agente**.
+Instalar e manter a assinatura de cada um é com você. Sem nenhum dos dois, o TYBA continua sendo um terminal inteiro.
 
 <Note>
-O `PATH` consultado é o do seu **shell de login**, não o do processo. O TYBA roda `$SHELL -lic` uma vez para descobrir onde as coisas estão, e guarda o resultado.
-
-É por isso que um agente instalado via `nvm`, `asdf` ou Homebrew é encontrado mesmo quando o app abre por um lançador gráfico (o Dock, no macOS), que herda um `PATH` mínimo.
+O `PATH` consultado é o do seu **shell de login**, não o do processo. O TYBA roda `$SHELL -lic` uma vez para descobrir onde as coisas estão, e guarda o resultado. É por isso que um agente instalado via `nvm`, `asdf` ou Homebrew é encontrado mesmo quando o app abre pelo Dock, que herda um `PATH` mínimo.
 </Note>
 
-## Criar uma sessão de agente
+## Dois jeitos de rodar, o mesmo agente
+
+- **Digitar** `claude` ou `codex` num pane, como em qualquer terminal. Ver [Agente iniciado no shell](/pt-br/agente/agente-no-shell).
+- **Pedir ao TYBA**: o cartão **Começar uma sessão** (Shell, Claude ou Codex), uma launch config (**Configurações → Agentes → Atalhos de abertura**), o agente de review, retomar uma conversa.
+
+Nos dois casos o agente roda **livre**: com o seu env (o do shell do pane, ou o env completo do shell de login quando o TYBA abre), com a configuração dele, e **quem pede permissão é ele**, no próprio prompt. O TYBA observa e mantém o [guarda-corpo](/pt-br/seguranca/classificacao-de-risco).
 
 | Ação | macOS | Windows / Linux |
 | --- | --- | --- |
 | Nova sessão | `⌘N` | `Ctrl+Shift+N` |
 | Nova sessão em worktree | `⌘⇧T` | `Ctrl+Alt+Shift+T` |
 
-Os dois abrem o mesmo diálogo. Ele pergunta primeiro **onde** a sessão trabalha: pasta padrão, última pasta, escolher pasta, sua home, ou um host SSH.
-
-A escolha do agente vem depois — e **só aparece quando a sessão é isolada em worktree**. É aí que está a diferença entre os dois atalhos:
-
-- `⌘⇧T` já entra com **"Isolar em git worktree"** ligado.
-- `⌘N` respeita a preferência **"Novas sessões isoladas por padrão"** (Configurações → Preferências, **desligada** por padrão).
-
-Com a preferência ligada, os dois atalhos fazem a mesma coisa.
-
-<Note>
-**Sessão de agente é sempre sessão em worktree.** Não é uma amarração acidental: worktree, jaula, env por allowlist e inbox nascem juntos, no mesmo passo. O caminho inteiro está em [Primeira sessão](/pt-br/primeira-sessao).
-
-Digitar `claude` num shell é outra coisa: não cria worktree, e o agente roda na pasta onde o shell está. No Linux, em bash ou zsh, o TYBA ainda assim sobe esse `claude` com gate — e com jaula, se a pasta está num repositório git dentro da sua home. Nos outros casos o agente sobe sem gate, e o TYBA percebe e oferece reabrir com gate — ver [Agente iniciado no shell](/pt-br/agente/agente-no-shell).
-</Note>
-
-A preferência **"Pasta padrão para novas sessões"** (Configurações → Geral) coloca uma pasta como **primeira opção** da lista, marcada com a etiqueta `pasta padrão`. Vazia = sem padrão.
-
-### Quando o binário não está lá
-
-<Warning>
-**Só o Codex é checado antes.** O diálogo testa se o `codex` existe e, se não existir, desabilita o botão dele com o motivo: *"Binário `codex` não encontrado no PATH — instale o Codex CLI"*.
-
-O **botão do Claude Code nunca é desabilitado.** Sem o `claude` instalado, você escolhe, envia, e só então recebe o erro do core: `` binário `claude` não encontrado no PATH ``. Ele aparece no próprio diálogo — a sessão não sobe, nada quebra, mas a descoberta é tardia.
-</Warning>
+Worktree é **opcional**: a sessão roda na pasta escolhida, como um terminal comum, a não ser que você ligue **Isolar em git worktree**. Ver [Worktrees](/pt-br/git/worktrees).
 
 ### Agente padrão do repositório
 
-Um repositório pode pré-selecionar o agente com `agent.default` no `.tyba/config.toml` — e isso **só vale depois de você aprovar aquele arquivo**. As regras (e por que o consentimento é por hash) estão em [Configuração do repositório](/pt-br/configuracao/repositorio).
+Um repositório pode pré-selecionar o agente com `agent.default` no `.tyba/config.toml`, e isso **só vale depois de você aprovar aquele arquivo**. Ver [Configuração do repositório](/pt-br/configuracao/repositorio).
 
 ## O que a sessão informa
 
-| Status | Aparece como | O que é |
-| --- | --- | --- |
-| `Running` | **em andamento** (azul) | trabalhando |
-| `AwaitingInput` · aprovação | **bloqueado** (âmbar) | parou num gate — [o inbox](/pt-br/seguranca/classificacao-de-risco) |
-| `AwaitingInput` · resposta | **aguardando** (âmbar) | quer uma resposta sua |
-| `Idle` | **concluído** (verde) | terminou o turno |
-| `Failed` | **falhou** (vermelho) | a sessão quebrou |
-| `Exited` | — | acabou |
-
-Duas coisas que valem saber:
+| Aparece como | O que é |
+| --- | --- |
+| **rodando** (azul) | trabalhando. No quadro, na fila e no hover card o mesmo estado se chama **em andamento** |
+| **subagentes trabalhando** (azul) | o turno dele acabou, mas subagentes que ele abriu seguem rodando |
+| **pede permissão** (âmbar) | parou no prompt de permissão do agente: precisa de você |
+| **espera você** (âmbar) | parou numa pergunta, esperando a sua resposta |
+| **concluído** (verde) | terminou o turno |
+| **falhou** (vermelho) | a sessão quebrou |
 
 <Note>
-**`Exited` não desenha nada.** Sessão que terminou normalmente não vira bolinha nem etiqueta — silêncio é o estado correto de quem acabou.
-
-**`Idle` só aparece quando pede atenção.** Se você já viu o resultado, o verde some.
+**Sessão que acabou não desenha nada.** Silêncio é o estado certo de quem terminou. E o verde de **concluído** some quando você já viu o resultado.
 </Note>
 
-O status aparece na **entrada da sidebar** e no **hover card** — não na aba. Quando um workspace tem várias sessões, a sidebar mostra a mais urgente: falhou > bloqueado/aguardando > concluído > em andamento.
+O status aparece na **entrada da barra lateral** e no **hover card**, não na aba. Quando um workspace tem várias sessões, a barra lateral mostra a mais urgente: falhou > âmbar (pede permissão, espera você) > concluído > em andamento.
+
+Quem decide que o processo é um agente é a lista **Comandos de agente**, em **Configurações → Agentes → Reconhecer o agente**: quando um deles roda, o TYBA passa a observar a sessão.
 
 ## Retomar a conversa ao reabrir
 
-Quando o app reabre, ele restaura workspaces, abas, painéis, pasta e layout. O painel que era sessão de agente voltava como um shell nu, e a conversa se perdia — mesmo com o Claude Code ou o Codex ainda tendo o histórico dela em disco.
-
-Agora o painel volta como shell, igual antes, e **oferece retomar**.
+No macOS e no Linux, o agente que seguiu vivo com o app fechado volta no mesmo pane, ainda rodando: não há o que retomar ([Sessões que continuam](/pt-br/terminal/sessoes-que-continuam)). Quando o agente morreu (máquina reiniciada, Windows), o pane volta como shell e **oferece retomar**: *"A conversa deste agente continua no disco. Retomar sobe o claude com o histórico dela."*, com **Retomar conversa** e **Agora não**.
 
 <Note>
-**Nunca automático.** Retomar sobe um processo com histórico e contexto que pode voltar a agir. Ação de agente não começa sem intenção sua — nem no boot.
+**Nunca automático.** Retomar sobe um processo que pode voltar a agir. Ação de agente não começa sem intenção sua, nem no boot.
 </Note>
 
-Se a conversa não existe mais em disco, ou se retomar falharia, **não há convite**. Um convite que leva a erro é pior que convite nenhum.
-
-O id da conversa é lido do próprio transcript do agente, não inventado a partir do nome do arquivo.
+Se a conversa não existe mais em disco, **não há convite**.
 
 ## O agente de review
 
-Em **Configurações → Code**, o campo **"Agente de review"** decide quem recebe os comentários que você escreve num diff **quando não há sessão viva naquele worktree**. Havendo sessão, o prompt vai para ela.
-
-Sem sessão, o TYBA abre uma, sobe o agente escolhido e cola o prompt.
+Em **Configurações → Agentes → Review do diff**, **Quem recebe seus comentários** decide quem recebe os comentários que você escreve num diff **quando não há sessão aberta naquele worktree**. Havendo sessão, o prompt vai para ela. Sem sessão, o TYBA abre uma com o agente escolhido e cola o prompt.
 
 | Opção | O que faz |
 | --- | --- |
 | Claude Code | padrão |
 | Codex | exige o `codex` no `PATH` |
-| Comando custom… | abre o campo **"Comando do agente"** |
+| Outro | abre o campo **Comando do agente** |
 
 <Warning>
-**"Comando custom" não executa comando.** O campo aceita uma linha (`claude --model opus`), mas o TYBA lê **só o nome do binário** e joga os argumentos fora: `codex` sobe o Codex, **qualquer outra coisa sobe o Claude Code**.
+**"Outro" não passa por shell.** O nome do programa só escolhe o agente: `codex` sobe o Codex, **qualquer outra coisa sobe o Claude Code**. Os argumentos vão para ele como uma lista: `claude --model opus` sobe o Claude Code com `--model opus`. Espaço separa argumentos; aspas simples ou duplas agrupam (`--append-system-prompt "seja breve"`); `$VAR`, `~`, `*`, `;` e `|` chegam como texto, sem expansão. No Windows, quando o `claude` ou o `codex` instalado é um `.cmd`, o Windows passa os argumentos pelo `cmd.exe`, e `&`, `|` e `%VAR%` voltam a ser interpretados: lá, evite esses caracteres no campo.
 
-Então `claude --model opus` sobe um Claude Code comum, sem `--model opus`. E `aider` também sobe Claude Code, em silêncio.
+Ficam de fora os argumentos que desligariam o guarda-corpo do TYBA e os que retomam outra conversa: a sessão não abre e o erro diz qual argumento foi recusado.
 
-O placeholder do campo sugere o contrário — ele está errado, e o comportamento acima é o real.
+- **Claude Code:** `--bare`, `--safe-mode`, `--settings`, `--setting-sources`; para retomar, `--resume` e `--continue`.
+- **Codex:** `--disable`/`--enable` de feature com `hooks` no nome, e `-c`/`--config` com chave começando em `hooks`, `features.hooks` ou `shell_environment_policy` ou trocando a tabela `features` inteira (é por elas que o TYBA põe o guarda-corpo e o hook `pre-push`); para retomar, `resume` e `fork`.
 </Warning>
-
-A limitação é deliberada. Uma sessão de agente precisa passar pelo runner do core: é ele que carrega os hooks, a jaula e a allowlist de ambiente. Uma linha de comando arbitrária subiria um processo **sem gate de aprovação** — exatamente o que o TYBA existe para impedir.
 
 ## Veja também
 
 <CardGroup cols={2}>
+  <Card title="Agente iniciado no shell" icon="terminal" href="/pt-br/agente/agente-no-shell">
+    O `claude` e o `codex` digitados.
+  </Card>
   <Card title="Como o TYBA fala com o agente" icon="plug" href="/pt-br/agente/hooks">
-    De onde vem o gate de aprovação.
+    De onde vem o status.
   </Card>
-  <Card title="O composer" icon="keyboard" href="/pt-br/agente/composer">
-    A caixa de prompt longo.
+  <Card title="O guarda-corpo" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
+    O que é recusado sem perguntar.
   </Card>
-  <Card title="Configuração do repositório" icon="file-code" href="/pt-br/configuracao/repositorio">
-    `agent.default` e a allowlist de ambiente.
-  </Card>
-  <Card title="Agente via SSH" icon="triangle-alert" href="/pt-br/ssh/agente-via-ssh">
-    O que você perde do outro lado do cano.
+  <Card title="Agente no servidor" icon="server" href="/pt-br/ssh/agente-via-ssh">
+    O agente do outro lado do SSH.
   </Card>
 </CardGroup>

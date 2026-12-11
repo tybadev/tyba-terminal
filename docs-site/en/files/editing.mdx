@@ -3,63 +3,72 @@ title: "Editing files"
 description: "Edit and save right in the panel, without clobbering what the agent touched."
 ---
 
-Reading the file is half the loop; the other half is the surgical fix — swap a line, correct a name, drop a `console.log` the agent left behind. You do that right in the panel, without opening any editor.
+Reading the file is half the loop; the other half is the surgical tweak — swap a line, fix a name, pull out a `console.log` the agent left behind. You do that right on the Files screen, without opening any editor.
 
 ## Edit and save
 
-The viewer opens for reading. To change something, you enter edit mode on purpose.
-
 <Steps>
-  <Step title="Click Edit">
-    The button is in the viewer header. The file turns into a real code editor — highlighting, multiple selection, what you'd expect.
+  <Step title="Open the file">
+    Code opens straight into a real code editor — with highlighting, multi-cursor, everything you'd expect. Markdown opens rendered; to change it, click **Edit** at the top (**Preview** goes back).
   </Step>
   <Step title="Make the change">
-    Markdown still opens rendered by default; entering edit mode is your choice, it doesn't happen on its own when you click the file.
+    A dot on the tab marks unsaved changes. Editing a preview tab pins it.
   </Step>
   <Step title="Save with ⌘S">
-    The content hits disk right away.
+    `⌘S` on macOS, `Ctrl+S` on Windows and Linux — or the **Save** button at the top of the editor. The content goes to disk right away.
   </Step>
 </Steps>
+
+The editor's footer shows the [language server](/en/files/language-server)'s error and warning counts, the cursor position (`Ln 12, Col 8`), the encoding, the line ending and the language.
 
 ## Saving doesn't clobber the agent
 
-Here's the part that matters, because you're editing files an agent might be touching at the same time.
+Here's the part that matters, because you're editing files an agent may be touching at the same time.
 
-When you save, TYBA checks whether the file on disk is still the same one you started editing. If the agent changed it in the meantime, the save **stops and warns you**, instead of running over what the agent wrote. You decide what to do with the two versions — nothing is lost silently.
+TYBA checks whether the file on disk is still the one you started editing. If the agent changed it in the meantime, an amber strip shows up at the top of the editor — *The file changed on disk since you opened it.* — and saving **doesn't run over** what the agent wrote. You decide:
+
+| Button | What it does |
+| --- | --- |
+| **View diff** | Shows what's **on disk** and what you're **editing**, side by side. |
+| **Reload** | Drops your edit and loads the version on disk. |
+| **Overwrite** | Writes your version over it, on purpose. |
 
 <Note>
-Without this guard, the two of you (you and the agent) writing to the same file would end with one erasing the other and no one noticing. The warning is annoying on purpose: it's what prevents the loss.
+Without that guard, the two of you (you and the agent) writing to the same file would end with one erasing the other without anyone noticing. The warning is annoying on purpose: it's what prevents the loss.
 </Note>
+
+{/* PRINT: conflito-ao-salvar — Files screen editor with `src/orders.ts` changed, the amber strip "The file changed on disk since you opened it." with View diff, Reload and Overwrite, and the footer with "0 errors · 1 warning · Ln 12, Col 8"
+<Frame>![Conflict on save](/images/v2/conflito-ao-salvar.png)</Frame> */}
 
 ## Create, rename, delete
 
-File operations live in the tree's context menu (right-click) and in the shortcuts:
+- **Create**: **New file** and **New folder** sit in the screen's top bar. You type the name right in the tree.
+- **Rename**: hover the file and use **Rename**.
+- **Delete**: **Move to Trash**, on the same row. On your computer the file goes to the system Trash, not gone forever — you can recover it if you slipped. A folder with content asks for confirmation first.
 
-- **Create** a file or folder.
-- **Rename.**
-- **Delete** — on your computer, the file goes to the system Trash, it doesn't vanish for good. You can get it back if you slipped.
+## Find a file by name
 
-## Finding files by name
-
-In a large project, navigating the tree by clicking is slow. The fuzzy finder fixes that: you type part of the name and it finds it.
+In a big project, clicking through the tree is slow. There are two ways to find by name:
 
 <Steps>
-  <Step title="Open with ⌘P (or ⌘E)">
-    A search field opens over the panel.
+  <Step title="Open with ⌘E">
+    `⌘E` on macOS, `Ctrl+Alt+E` on Windows and Linux. The [command palette](/en/interface/command-palette) opens in **Files** mode, with the *Search file by name…* field.
   </Step>
   <Step title="Type part of the name">
-    It doesn't have to be the start or spelled right: `usrctrl` finds `UserController.ts`. Results filter as you type.
+    It doesn't have to be the start or even correct: `usrctrl` finds `UserController.ts`. Results filter as you type.
   </Step>
-  <Step title="Enter opens it in the viewer">
-    The chosen file opens on the right, as if you'd clicked it in the tree.
+  <Step title="Enter opens it on the Files screen">
+    The chosen file opens in an editor tab, as if you'd clicked it in the tree.
   </Step>
 </Steps>
 
-The search is **by file name**, not by content. Searching inside files is the terminal's `grep` job — the terminal is the product, and the panel doesn't duplicate it.
+The other is the **Filter files** field at the top of the tree, which filters by name without leaving the screen.
+
+To search **inside** files, use the **Search project** section on the screen's rail: it finds text in the files git tracks and opens the hit at its line.
 
 ## The diff gutter
 
-While you edit a versioned file, a thin strip on the left margin marks, line by line, what changed against git: added, changed, removed. It's the same diff the `±` opens full-screen, just inline, next to the line you're touching — so you can see the size of your change without leaving the editor.
+While you edit a versioned file, a thin strip in the left margin marks, line by line, what changed relative to git: added, modified, removed. It's the same diff **Diff with HEAD** opens full-screen, just inline, right next to the line you're working on — so you can see the size of your tweak without leaving the editor.
 
 ## Next
 

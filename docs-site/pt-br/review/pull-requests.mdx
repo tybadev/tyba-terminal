@@ -46,10 +46,10 @@ A CLI só é obrigatória para **ver as coisas dentro do TYBA**: estado do PR, c
 
 ### Onde a CLI roda
 
-Fora da jaula, num ambiente montado por allowlist — `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR`, `GLAB_TOKEN`, `XDG_CONFIG_HOME`, variáveis de proxy e pouco mais. O resto do seu ambiente não vai junto. Timeout de rede: 30 segundos.
+Num ambiente montado por allowlist — `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR`, `GLAB_TOKEN`, `XDG_CONFIG_HOME`, variáveis de proxy e pouco mais. O resto do seu ambiente não vai junto. Timeout de rede: 30 segundos.
 
 <Warning>
-A sessão do agente **nunca** roda a CLI da forja. Push e PR são executados pelo TYBA, depois de você clicar — que é o motivo de o botão morar dentro da revisão, depois do diff.
+O push e o PR deste diálogo são executados pelo TYBA, depois de você clicar: é o motivo de o botão morar dentro da revisão, depois do diff. O agente pode abrir PR pela própria CLI, mas **merge e aprovação de PR feitos por ele são recusados** pelo [guarda-corpo](/pt-br/seguranca/classificacao-de-risco).
 </Warning>
 
 ## Abrir o PR
@@ -77,6 +77,9 @@ Antes de tudo isso, a mesma trava do push: **branch `main` ou `master` é recusa
 | Há trabalho não commitado e nenhum PR | Fica esmaecido, mas funciona — o que não foi commitado não vai. |
 | PR já existe para a branch | Vira *Ver PR* e abre no navegador. |
 
+{/* PRINT: abrir-pr-dialogo — diálogo "Abrir Pull Request" com título e descrição fictícios preenchidos, acima a seção Entregar com Abrir PR e Merge local
+<Frame>![Diálogo de abrir PR com título e descrição](/images/v2/abrir-pr-dialogo.png)</Frame> */}
+
 ## Acompanhar
 
 Com PR aberto para a branch da sessão, a seção Entregar ganha uma linha: estado (`aberto`, `mergeado`, `fechado`, `rascunho`), `#número`, um ponto agregado dos checks — verde, vermelho, ou âmbar girando — e um link para a forja.
@@ -92,7 +95,7 @@ O ícone do GitHub (ou do GitLab) no cabeçalho abre um popover com duas abas.
     Enquanto houver run rodando, o painel se atualiza a cada 15 segundos. Tudo parado, ele para — cada tick é um processo `gh` competindo com os seus agentes.
   </Tab>
   <Tab title="Pull requests">
-    Os PRs do repositório, do mais novo para o mais antigo. Expandir um PR lista **qual check** está de que jeito — não só o pontinho agregado.
+    Os PRs **abertos** do repositório (até 30), do mais novo para o mais antigo. Expandir um PR lista **qual check** está de que jeito — não só o pontinho agregado.
   </Tab>
 </Tabs>
 

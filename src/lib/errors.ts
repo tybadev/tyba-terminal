@@ -33,6 +33,12 @@ function coerce(err: unknown): AppError | string {
   return String(err);
 }
 
+/** O código de um erro do core, ou `null` para texto solto. */
+export function errorCode(err: unknown): string | null {
+  const parsed = coerce(err);
+  return typeof parsed === "string" ? null : parsed.code;
+}
+
 export function translateError(err: unknown, t: Translate): string {
   const value = coerce(err);
   if (typeof value === "string") return value;

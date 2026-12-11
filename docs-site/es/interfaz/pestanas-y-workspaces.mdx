@@ -15,7 +15,7 @@ description: "Dos capas que parecen una sola — y lo que cada una te deja hacer
 El workspace es el proyecto: una carpeta, un color, un grupo, un lugar en la sidebar. La pestaña es una vista **dentro** de él.
 
 <Warning>
-**La interfaz llama "session" al workspace.** *Rename session*, *Session options*, *Search sessions…* — todo eso actúa sobre el workspace. Ver el [tour de la interfaz](/es/tour-de-la-interfaz).
+**La interfaz llama "session" al workspace.** *Session options*, *Kill session*, *Search sessions…* — todo eso actúa sobre el workspace. Ver el [tour de la interfaz](/es/tour-de-la-interfaz).
 </Warning>
 
 ## Pestañas
@@ -106,24 +106,27 @@ Con muchos workspaces abiertos, la [paleta de sesiones](/es/interfaz/paleta-de-c
 
 Botón derecho en un workspace de la sidebar — o el `⋯` que aparece en el hover (*Session options*):
 
+{/* PRINT: menu-da-sessao — menú ⋯ de una sesión de la sidebar abierto, submenú Color and group a la vista con la rejilla de colores y dos grupos ficticios ("cliente-a", "personal")
+<Frame>![Menú de la sesión en la sidebar](/images/v2/menu-da-sessao.png)</Frame> */}
+
 | Ítem | Qué hace |
 | --- | --- |
-| **Rename session** | Abre un diálogo. Renombrar **fija** el nombre: deja de seguir a la carpeta. |
-| **Review diff** | Solo cuando la sesión tiene worktree. Abre el [side view](#el-side-view). |
-| **Group in…** | Submenú con los grupos que existen, más *New group…*. Elegir el grupo actual lo desagrupa. |
-| **Remove from group** | Solo cuando ya está en un grupo. |
+| **Rename** | Abre un diálogo. Renombrar **fija** el nombre: deja de seguir a la carpeta. |
+| **Color and group** | Submenú: **Color** (una rejilla de colores más *No color*) y **Move to group** (los grupos que existen, más *New group…*). Elegir el grupo actual lo saca de él. |
+| **Leave group** | Solo cuando ya está en un grupo. |
+| **Split right** | Solo en el workspace que está en pantalla: divide el panel activo. |
 | **Copy branch** | Solo cuando el branch es conocido. |
-| **Copy working directory** | Solo cuando el workspace tiene carpeta. |
-| **Colors** | Una fila de 7 colores más *No color*. |
+| **Copy folder** | Solo cuando el workspace tiene carpeta. |
 | **Show / Hide details** | Sobrescribe la preferencia global, solo para este workspace. |
+| **Review diff** | Solo cuando la sesión tiene worktree. Abre la pantalla de Git en la sección Review. |
 | **Kill session** | En rojo. Cierra el workspace. |
 
 <Warning>
-**Kill session no pregunta nada.** No hay diálogo de confirmación y no hay deshacer.
+**Kill session solo pregunta cuando hay un agente corriendo** (la misma confirmación que cerrar la pestaña). Un shell común se cierra directo, sin deshacer.
 </Warning>
 
 <Note>
-El workspace de **Settings** no tiene menú contextual ni preview.
+Los workspaces de las vistas especiales (Settings, SSH Connections, las estadísticas, el tablero de Agents) no tienen menú contextual ni preview.
 </Note>
 
 ### Color y grupo
@@ -132,39 +135,38 @@ El color y el grupo son solo del workspace — la pestaña ni los hereda ni tien
 
 Crear un grupo es escribir un nombre que todavía no existe en *New group…*. **Un nombre vacío lo saca del grupo.**
 
-## El side view
+## El panel lateral
 
-Un panel que vive **al lado de la columna de pestañas** — no dentro de una pestaña. Hoy sirve para una sola cosa: **el diff de una sesión**.
+Un panel por workspace que se abre **por encima de las pestañas**, deslizándose desde la derecha — no dentro de una pestaña. Quién ocupa ese lugar:
 
-Se abre por:
-
-- El botón **View changes** del encabezado.
-- **Review diff** en el menú contextual del workspace.
-- Los chips **Uncommitted changes** y **Review worktree diff**.
-
-Arrastra el divisor para cambiar la proporción — limitada entre 10% y 90%, igual que los paneles. El botón de expandir (*Expand diff*) esconde la columna de la terminal; *Back to split* la trae de vuelta.
-
-Mientras está abierto, el workspace gana una fila hija en la sidebar con el título de la sesión y una `X` (*Close diff*). La `X` del propio diff es *Close review*.
+| Panel | Cómo se abre |
+| --- | --- |
+| **Git** (Changes, Turn, Review, History, Pull requests y CI) | Icono de Git en el encabezado, *Review diff* en el menú de la sesión, el chip **Uncommitted changes** |
+| **Files** | Icono del encabezado, o `⌘⇧E` / `Ctrl+Shift+E` |
+| **History** de comandos | Icono del encabezado |
+| **Docker** | Icono del encabezado (solo con Docker) |
+| **Services and ports** | Icono del encabezado |
+| **Agents** (la cola de quien espera) | La etiqueta *Agents* en la sidebar, o `⌘⇧A` / `Ctrl+Alt+Shift+A` |
+| El detalle de un **subagente** | Clic en un subagente en el cajón de la sesión |
 
 <Note>
-Es **uno por workspace**. Abrir el diff de otra sesión reemplaza lo que hay ahí.
+Es **uno por workspace**. Abrir otro reemplaza lo que hay ahí; los que pertenecen a una sesión se cierran cuando ella termina.
 </Note>
 
 ## Vistas especiales
 
-Algunas pestañas no tienen paneles ni terminal — ocupan la pestaña entera:
+Algunas pantallas no tienen paneles ni terminal — ocupan un workspace propio, que aparece en la sidebar:
 
 | Vista | Cómo se abre |
 | --- | --- |
-| **Settings** | Engranaje en la sidebar, menú de la cuenta, paleta, o `⌘,` / `Ctrl+,` |
-| **SSH Connections** | Botón en el pie de la sidebar |
-| **Containers** | Icono de Docker en el encabezado |
+| **Settings** | Menú de la cuenta (el avatar en el encabezado), paleta, o `⌘,` / `Ctrl+,` |
+| **SSH Connections** | Ítem fijo arriba de la sidebar |
+| **Agent stats** | Paleta |
+| **Agents** (el [tablero de agentes](/es/agente/tablero-de-agentes)) | Paleta |
 
-En la vista de Settings y en la de Connections, la **barra de pestañas desaparece**.
+En estas vistas, la **barra de pestañas desaparece**.
 
-<Note>
-Containers vive en un workspace propio, de tipo `docker` — no se mezcla con los tuyos.
-</Note>
+También se abren como pestaña, dentro del workspace de la sesión: un archivo en el [editor](/es/archivos/edicion), y los logs o el shell de un contenedor (`nombre · logs`, `nombre · shell`).
 
 ## Workspaces de SSH
 
@@ -183,8 +185,6 @@ Ver [hosts y grupos](/es/ssh/hosts-y-grupos).
 | **Renombrar una pestaña** | No existe. El modelo tiene un campo de título, pero **ninguna parte de la interfaz escribe en él**. La etiqueta viene de la carpeta. |
 | **Reordenar una pestaña** | No existe. No hay arrastre ni comando. |
 | **Menú contextual en la pestaña** | No existe. El botón derecho en una pestaña no hace nada. |
-| **La vista Workspace / Worktrees** | Desactivada, marcada **Soon** — en el encabezado y en la sidebar. |
-| **Un side view que no sea diff** | No existe. Solo diff. |
 
 <Note>
 ¿Quieres un nombre propio? **Renombra el workspace.** Es la única capa que acepta un nombre tuyo.

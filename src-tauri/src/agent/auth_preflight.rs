@@ -223,15 +223,24 @@ mod tests {
     /// não faz sentido de exe no Windows) — sem o gate aqui, `cargo clippy
     /// --target x86_64-pc-windows-gnu` reprova com `dead_code` (mesmo achado
     /// documentado em `credentials.rs` para `unclassified_claude_children`).
+    ///
+    /// O arquivo é escrito por um `sh` filho, nunca por este processo. Com
+    /// `std::fs::write` aqui, outro teste que fizesse `fork` na mesma janela
+    /// herdava o fd de escrita do script até o `exec` dele; o Linux recusa
+    /// `execve` de arquivo com escritor aberto (`ETXTBSY`), o `spawn` de
+    /// `run_status_json` falhava e o `.ok()?` devolvia `None`, igual a um
+    /// timeout. Escrito por um filho que já saiu, o fd de escrita nunca
+    /// existiu no processo dos testes, e nenhum `fork` daqui pode herdá-lo.
     #[cfg(unix)]
     fn fake_binary(dir: &std::path::Path, name: &str, script: &str) -> std::path::PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let status = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(&path)
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(status.success(), "não deu para escrever {}", path.display());
         path
     }
 
@@ -258,8 +267,11 @@ mod tests {
         let mut env = HashMap::new();
         env.insert("CLAUDE_CONFIG_DIR".to_string(), "/tmp/xyz".to_string());
 
+        // Folga de teste: o teto é o de um processo que sobe e sai na hora.
+        // O `None` visto no #443 e no #557 não era o `sh` lento; era o
+        // `ETXTBSY` que `fake_binary` explica. O que se mede aqui é o env.
         let (stdout, exit) =
-            run_status_json(&bin, &env, dir.path(), Duration::from_secs(3)).unwrap();
+            run_status_json(&bin, &env, dir.path(), Duration::from_secs(15)).unwrap();
         assert_eq!(exit, Some(0));
         assert!(stdout.contains(r#""cfg": "/tmp/xyz""#), "{stdout}");
         assert!(stdout.contains(r#""home_leaked": "no""#), "{stdout}");
@@ -302,34 +314,42 @@ mod tests {
     /// batimento mede a coisa que importa de verdade -- o processo ainda
     /// está FAZENDO algo? -- e não depende de reaping nem é Linux-only
     /// (`/proc` não existe no macOS, que também roda esta suíte no CI).
+    ///
+    /// O teto é interno a `run_status_json`, então o teste não escolhe o
+    /// instante do kill — só fica sabendo, pelo sinal do script, se o neto já
+    /// estava de pé quando ele veio. O neto grava `grandchild-up` DEPOIS do
+    /// primeiro batimento; sem esse arquivo, o kill chegou antes de o `sh`
+    /// subir o neto (máquina carregada) e a rodada não prova nada: repete com
+    /// o teto dobrado, num dir novo. A rodada que conta é sempre uma em que o
+    /// neto estava vivo e batendo na hora do `killpg`.
     #[test]
     #[cfg(unix)]
     fn run_status_json_timeout_kills_the_whole_group_not_just_the_direct_child() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = fake_binary(
-            dir.path(),
-            "claude",
-            "#!/bin/sh\n\
-             (i=0; while [ $i -lt 200 ]; do echo tick >> heartbeat; i=$((i+1)); sleep 0.05; done) &\n\
-             echo $! > grandchild-pid\n\
-             sleep 10\n",
-        );
-        let pid_file = dir.path().join("grandchild-pid");
-        let heartbeat = dir.path().join("heartbeat");
-
-        let result = run_status_json(
-            &bin,
-            &HashMap::new(),
-            dir.path(),
-            Duration::from_millis(500),
-        );
-        assert!(result.is_none());
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !pid_file.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(pid_file.exists(), "o neto nunca chegou a subir");
+        let mut timeout = Duration::from_millis(500);
+        let (_dir, heartbeat) = loop {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = fake_binary(
+                dir.path(),
+                "claude",
+                "#!/bin/sh\n\
+                 (echo tick >> heartbeat; : > grandchild-up; \
+                  i=0; while [ $i -lt 1000 ]; do echo tick >> heartbeat; i=$((i+1)); sleep 0.05; done) &\n\
+                 sleep 30\n",
+            );
+            let result = run_status_json(&bin, &HashMap::new(), dir.path(), timeout);
+            assert!(result.is_none());
+            // O grupo já morreu quando `run_status_json` devolve: ou o sinal
+            // está lá agora, ou não vai estar nunca.
+            if dir.path().join("grandchild-up").exists() {
+                let heartbeat = dir.path().join("heartbeat");
+                break (dir, heartbeat);
+            }
+            assert!(
+                timeout < Duration::from_secs(16),
+                "o neto nunca chegou a subir, nem com teto de {timeout:?}"
+            );
+            timeout *= 2;
+        };
 
         let ticks_at = || {
             std::fs::read_to_string(&heartbeat)

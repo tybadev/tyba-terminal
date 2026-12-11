@@ -17,6 +17,7 @@
 //!   agente voltasse a escrever, e ele não vai.
 
 use crate::status::observer::ScreenObserver;
+use crate::status::program_status::ProgramStatus;
 use crate::status::screen::{self, ScreenSnapshot, MAX_REGION_LINES};
 
 use super::ScreenState;
@@ -72,6 +73,12 @@ impl ScreenPipe {
         self.observer.observe(snapshot);
     }
 
+    /// O registro raiz do OSC 7501 mudou — ver [`crate::status::program_status`].
+    /// Fora do lock, como o `feed`.
+    pub(super) fn program(&mut self, status: Option<&ProgramStatus>) {
+        self.observer.program_status(status);
+    }
+
     /// O PTY morreu: o que estava na tela virou passado, e um palpite
     /// sobrevivente afirmaria um agente que não existe mais.
     pub(super) fn finish(&mut self) {
@@ -85,7 +92,7 @@ impl ScreenPipe {
 /// regras da sessão. A região de cada regra é aparada de novo na avaliação, e
 /// pedir aqui mais linhas do que alguém olha só custa hash.
 fn cut_screen(state: &ScreenState) -> ScreenSnapshot {
-    screen::snapshot(state.parser.screen(), MAX_REGION_LINES)
+    screen::snapshot(&state.parser, MAX_REGION_LINES)
 }
 
 #[cfg(test)]

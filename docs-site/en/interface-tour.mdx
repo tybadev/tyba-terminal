@@ -19,45 +19,59 @@ flowchart TD
 | **Pane** | The tree of splits inside the tab. Every pane can be split again. |
 | **Session** | The shell, the agent or the SSH connection running there. It's the process. |
 
+{/* PRINT: tela-principal — whole window in the light theme: sidebar with two local sessions and one fictitious SSH one ("api", "web", "deploy@staging"), an agent card "running", header with tabs and icons, terminal split into two panes with the chip footer
+<Frame>![The TYBA window](/images/v2/tela-principal.png)</Frame> */}
+
 <Warning>
-**The interface calls a workspace a "session".** The sidebar, the context menu (*Rename session*, *Session options*) and the palette (*Search sessions…*) use the word "session" to talk about the **workspace** — not the shell.
+**The interface calls a workspace a "session".** The sidebar, the context menu (*Session options*, *Kill session*) and the palette (*Search sessions…*) use the word "session" to talk about the **workspace** — not the shell.
 
 In this documentation, *workspace* is the layer and *session* is the process. When you see "session" on screen, most of the time it's the workspace.
 </Warning>
 
 ## The sidebar
 
-`⌘B` on macOS, `Ctrl+Shift+B` on Windows and Linux. Also the icon to the left of the header.
+`⌘B` on macOS, `Ctrl+Shift+B` on Windows and Linux. Also from the command palette.
 
 It lists **workspaces**, not tabs. Top to bottom:
 
 | | |
 | --- | --- |
-| **Search** | *Search sessions…* — filters the list. Only shows with the sidebar open. |
-| **System** | One item: *Settings*. It's the gear. |
-| **Code** | *Worktrees* — disabled, marked **Soon**. |
-| **Your groups** | Each group folds at the caret and has a `+` (*New session in this group*). |
-| **Ungrouped** | Workspaces without a group. |
-| **Footer** | *New session* and *SSH Connections*. |
+| **Search** | *Search sessions…* — filters the list. The funnel at the right edge of the field opens the filters. Only shows with the sidebar open. |
+| **New session**, **Orbit** and **SSH Connections** | The three fixed items, right below the search. |
+| **Sessions** | The workspaces, by group: *This computer*, one group per SSH host and then your own groups. Each group folds at its name and has a `+` (*New session in this group*; in an SSH host's group, it opens another connection to it). |
+| **Agents** | One card per agent. The *Agents* label opens the agent queue and shows how many are waiting on you. |
 
 <Note>
-The gear is **at the top**, in the *System* group — not in the footer.
+**Settings** isn't in the sidebar: it lives in the account menu, the avatar at the right of the header.
 </Note>
 
-### What the toggle does
+### Filtering the list
 
-`⌘B` switches between **open** and a second state you choose in **Settings → Collapse panel**:
+{/* PRINT: sidebar-filtros — "Filter sessions" menu opened from the search funnel, State › Needs you turned on and shown as a chip under the search, title "2 of 7 sessions"
+<Frame>![Session search filters](/images/v2/sidebar-filtros.png)</Frame> */}
 
-| Option | What it does |
+The **funnel** at the right edge of *Search sessions…* opens the filter menu (*Filter sessions*):
+
+| Filter | Values |
 | --- | --- |
-| **Collapse fully** (default) | The sidebar disappears. |
-| **Icon rail** | It becomes a narrow strip with icons only. |
+| **Agent** | The agents of the sessions in the list. The group only shows when there is one. |
+| **State** | *Needs you*, *Running*, *Ready* and *Ended* (every session in the workspace exited). |
+| **Branch…** and **Folder…** | Open a submenu with the values from the sessions in the list. |
 
-It's not a three-way cycle — it's an on/off between open and the option you picked.
+Picking a value turns the filter on, with a ✓ in the menu; picking it again turns it off. One value per filter, and filters add up with each other and with the search text — a session has to match all of them.
+
+With a filter on:
+
+- The funnel lights up, with the number of active filters.
+- **Only the active filter becomes a chip** under the search, with its value and an `×` that removes it. From the keyboard, `Backspace` or `Delete` on the chip does the same.
+- The *Sessions* title turns into the count (*2 of 7 sessions*). With two filters or more, *Clear filters* shows next to it.
+- If nothing matches, the list says *No sessions match these filters*, with *Clear filters*.
+
+Filters live on screen only: they aren't saved.
 
 ### Hover preview
 
-Hovering **a workspace in the sidebar** opens a card with status (*Running* / *Idle*, or the agent's state), the runner, the folder, the branch, the diff and the tab count.
+Hovering **a workspace in the sidebar** opens a card with status (*Running* / *Ready*, or the agent's state), the runner, the folder, the branch, the diff and the tab count.
 
 <Note>
 That preview is **the sidebar's**. Hovering a **tab** shows nothing — a tab only has the tooltip for its numeric shortcut.
@@ -65,50 +79,49 @@ That preview is **the sidebar's**. Hovering a **tab** shows nothing — a tab on
 
 ### Two toggles that change the density
 
-In **Settings → Preferences**:
+In **Settings → Appearance → Sidebar and terminal**:
 
 | Preference | What it does |
 | --- | --- |
 | **Session details in the sidebar** | Shows more information on each row. You can override it per workspace in the context menu (*Show details* / *Hide details*). |
-| **Git status in the sidebar** | Adds a badge with the number of uncommitted changes when the folder has changes. |
+| **Changed files per session** | Adds a badge with the number of uncommitted changes when the folder has changes. |
 
 ## The header
 
-A thin strip at the top. Left to right:
+A strip at the top, which also drags the window. Left to right:
 
 | Item | What it does |
 | --- | --- |
-| **Toggle panel** | Turns the sidebar on and off. |
-| **Command palette** | Opens the [actions palette](/en/interface/command-palette). |
-| **Terminal / Workspace** | In the center. **Workspace is disabled — *Soon*.** |
-| **Clock** | The time. |
-| **Containers** | Only with Docker. Green dot = a container is running; red = the daemon is down. |
-| **View changes** | Opens the diff. Turns amber when there's uncommitted work. |
-| **Open project folder** | `⌘O` / `Ctrl+Shift+O`. |
-| **Notifications** | The inbox. |
-| **Account** | Menu with *Settings* and *About Tyba*. |
+| **TYBA** | The wordmark. On macOS, the three window buttons sit before it. |
+| **Terminal / Orbit** | The current mode. In Orbit, clicking goes back to Terminal; Orbit itself opens from the *Orbit* item in the sidebar. |
+| **Tabs** | After the `/`, the tabs of the focused workspace (or its name). |
+| **Branch** | The branch of the focused session. Only in a git repository. |
+| **History** | The command history. |
+| **Docker** | Only with Docker. Green dot = a container is running; red = the daemon is down. |
+| **Services and ports** | The services and open ports on the machine. |
+| **Git** | Opens the Git screen. Amber dot when there's uncommitted work. Only in a git repository. |
+| **GitLab** | Only in a GitLab repository: CI and merge requests in a popover. On GitHub, PRs and CI live in the Git screen. |
+| **Files** | Opens the session's Files screen; clicking again closes it. `⌘⇧E` / `Ctrl+Shift+E`. |
+| **Inbox** | The [notifications](#notifications), with a counter. |
+| **Account** | The avatar. Menu with *Settings*. |
 
-## The inbox
+The History to Files icons depend on the focused session: without one, they don't show. In Orbit, only *Services and ports* works; the others are dimmed, saying they open in the terminal. On Windows and Linux, the minimize, maximize and close buttons sit at the end of the strip.
 
-The tray icon in the header, with a violet counter when something is pending. It's where **agent approvals** go through.
+## Notifications
 
-Each item shows the risk, the command, the session and the folder — and clicking the session row takes you there. The buttons are the same as on the toast and in the agents queue: *Approve*, *Always allow* when the risk permits it, *Deny*, and *No, and tell it what to do*, which opens a field for telling the agent what to do instead. The decision is the same wherever you make it.
+The tray icon in the header, with a counter when something needs you. At the top, what **Needs you** (an agent asking for permission, with a question or stopped waiting); below, finished turns, failures, usage limit warnings and the request history.
 
-While the inbox is open, the toasts for the approvals it shows leave the screen: each request sits **in one place** for you to act on.
+**Go** takes you to the session. You always answer in the agent's prompt: [nothing is approved from a notice](/en/agent/notifications).
 
-<Warning>
-**A red action takes two clicks.** Approving a high-risk command turns the button into *Confirm* — only the second click resolves it. And red [never has "Always"](/en/security/risk-classification#what-always-really-means).
-</Warning>
-
-When empty, it says: *All caught up. Agent session notifications arrive here.* When the last approval is gone, it closes by itself.
+Empty, it says: *All caught up. Agent session notifications arrive here.*
 
 <Note>
-**The inbox has no shortcut.** Only clicking the icon opens it.
+**Notifications have no shortcut.** Only clicking the icon opens them. To jump straight to the last notice's session: `⌘⇧O` / `Ctrl+Alt+Shift+O`.
 </Note>
 
 ## The chip bar
 
-A 24px strip at the **terminal's footer**, on by default. It's what the **Chip bar** preference controls.
+A 24px strip at the **terminal's footer**, on by default. It's what the **Terminal footer** preference (in **Settings → Appearance → Sidebar and terminal**) controls.
 
 Six chips exist — and "diff" is really two:
 
@@ -121,11 +134,11 @@ Six chips exist — and "diff" is really two:
 | **Commits ahead and behind upstream** | Disappears when both are zero. |
 | **Clock** | Updates every 30s. |
 
-Default: *Uncommitted changes* and *Review worktree diff* on the left; *ahead/behind*, *branch*, *folder* and *clock* on the right.
+Default: *Uncommitted changes* and *Review worktree diff* on the left; *folder*, *branch*, *ahead/behind* and *clock* on the right.
 
 ### Rearranging
 
-With the bar on, the **Bar chips** editor appears: drag between **Left**, **Right** and **Hidden**. *Restore defaults* brings back the original arrangement — but it does **not** turn the bar on or off.
+With the bar on, the **Footer chips** editor appears: drag between **Left**, **Right** and **Hidden**. *Restore defaults* brings back the original arrangement — but it does **not** turn the bar on or off.
 
 It works from the keyboard: space picks the chip up, the arrows move it, space drops it, `Esc` cancels.
 

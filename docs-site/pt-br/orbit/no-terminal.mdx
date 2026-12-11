@@ -1,0 +1,80 @@
+---
+title: "Nó Terminal"
+description: "Um shell de verdade no canvas, aberto na hora e sem ▶. O claude ou o codex que você digita nele ganha as ferramentas do Orbit e monta o resto do grafo."
+---
+
+O nó Terminal é o mesmo terminal da aba, só que no canvas: blocos por comando, a linha do TYBA, o seu shell e o seu env. A diferença é o que acontece quando você digita `claude` ou `codex` nele.
+
+{/* PRINT: orbit-terminal-node — um nó Terminal aberto em /projetos/api com o `claude` rodando, dois nós criados por ele ligados por linhas tracejadas (um Agente e uma Nota "Plano" ligada por plano), a faixa de baixo em **Ao vivo** com *fecha quando o último Terminal fecha*
+<Frame>![Um nó Terminal com o claude digitado e os nós que ele criou](/images/v2/orbit-terminal-node.png)</Frame> */}
+
+## Abrir
+
+**Terminal** (`T`) na barra do Orbit, ou pela paleta. O TYBA pergunta **"Onde esse terminal vai rodar?"** e o nó nasce **já aberto** naquela pasta. Sem pasta escolhida, ele não é criado.
+
+Um Terminal salvo **nunca abre sozinho**: ao reabrir o grafo, ele aparece fechado, com **Abrir**. Para fechar: **⋯ → Fechar**, `exit` no shell, apagar o nó ou **■ Parar**. Fechar encerra o shell e tudo que ele deixou rodando em segundo plano.
+
+O Terminal não entra no ▶ Executar: ele só abre pela sua mão.
+
+## O agente digitado orquestra
+
+No macOS e no Linux, o `claude` ou o `codex` que você digita **dentro do shell do nó** ganha as ferramentas do Orbit. Ele pode:
+
+- criar nós (agentes, processos, notas, navegadores) e ligá-los, até 30 por sessão;
+- escrever o plano numa nota, que fica ligada ao Terminal por **plano**;
+- abrir e controlar um navegador, só em endereço local;
+- ler e escrever a nota ligada por **memória**;
+- ler as mensagens que outros agentes mandaram por **conversa**.
+
+O que ele cria sobe na hora. O agente criado não cria outros. Sair do `claude` não fecha nada: o shell e os nós seguem, e rodar `claude` de novo volta com as ferramentas.
+
+<Note>
+O agente digitado continua livre, com o prompt de permissão dele, a aprovação e o sandbox do Codex que você configurou. O TYBA só acrescenta as ferramentas. Na aba Terminal comum, nada disso existe: o `claude` digitado lá não ganha ferramenta nenhuma.
+</Note>
+
+<Warning>
+No Windows, o nó abre o shell, mas o agente digitado nele não ganha as ferramentas do Orbit.
+</Warning>
+
+## A sessão ao vivo
+
+Abrir um Terminal abre uma **sessão ao vivo** do grafo. A faixa de baixo mostra **Ao vivo** e os nós dela, no lugar de "Execução #N", e a dica *"fecha quando o último Terminal fecha"*.
+
+- **Vários Terminais:** um segundo Terminal entra na mesma sessão ao vivo. Fechar um encerra só o shell dele e os nós que ele criou.
+- **▶ com Terminal aberto:** roda os nós salvos do grafo dentro da mesma sessão, sem tocar nos shells. O que já acabou roda de novo; o que está rodando fica.
+- **Fim:** quando o último Terminal fecha (ou no ■), os nós criados na sessão param e somem do canvas.
+- **Manter:** no nó criado pelo agente, **Manter** grava ele no grafo como nó normal; **Manter tudo** grava todos os que aquele agente criou. Manter guarda o nó, parado. Não o deixa rodando.
+
+Agente salvo ligado a um Terminal **não sobe** quando você abre o Terminal: ele só roda no ▶.
+
+## Ligações do Terminal
+
+| Ligação | Sentido | O que faz |
+| --- | --- | --- |
+| **memória** | Terminal → Nota | O agente digitado lê e escreve a nota. Sempre o texto salvo de agora. |
+| **conversa ⇄** | Agente → Terminal | Um agente da sessão ao vivo manda mensagem ao Terminal. |
+| **plano**, **controla** | Terminal → Nota, Navegador | Criadas pelo agente digitado. |
+
+O Terminal **não aceita contexto**: a nota chega a ele só pela memória.
+
+A conversa nunca é digitada no shell. Ela espera numa fila, e o nó mostra quantas há:
+
+- com o `claude` rodando: *"2 de Revisor · o claude lê com orbit_inbox"*;
+- sem agente: *"2 de Revisor · digite claude para ler"*.
+
+O [compositor](/pt-br/orbit/compositor) não escreve no Terminal: escreva no próprio shell.
+
+## Fechar o app com o Terminal aberto
+
+No macOS e no Linux, o Terminal aberto no ⌘Q **volta vivo** ao reabrir o TYBA, na mesma sessão ao vivo, com o agente digitado e as ferramentas. Se as variáveis do grafo mudaram desde que ele abriu, o nó avisa (**variáveis**). Ver [Sessões que continuam](/pt-br/terminal/sessoes-que-continuam).
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="O Orbit" icon="orbit" href="/pt-br/orbit/visao-geral">
+    Nós, ▶ Executar e os atalhos do canvas.
+  </Card>
+  <Card title="Ligações" icon="share-2" href="/pt-br/orbit/ligacoes">
+    Conversa, memória e o que mais liga os nós.
+  </Card>
+</CardGroup>

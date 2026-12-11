@@ -22,7 +22,7 @@ Two doors, the same dialog:
 | New worktree session | `⌘⇧T` | `Ctrl+Alt+Shift+T` |
 | New session + **Isolate in a git worktree** | `⌘N` | `Ctrl+Shift+N` |
 
-The worktree shortcut is the same New Session dialog with the toggle already on. If you want it on every time, **Settings → Isolate new sessions by default**.
+The worktree shortcut is the same New Session dialog with the toggle already on. If you want it on every time, **Settings → Agents → Recognizing the agent → Isolate new sessions by default**.
 
 <Note>
 The folder has to be a git repository. If it isn't, creation fails with *"the folder is not a git repository"* — there is no worktree outside a repo.
@@ -30,8 +30,11 @@ The folder has to be a git repository. If it isn't, creation fails with *"the fo
 
 In the dialog you give a **task title** (`watcher fix`) and, if you want, turn on **Start an agent in this worktree** — [Claude Code, or Codex when the binary is on the `PATH`](/en/agent/claude-code-and-codex).
 
+{/* PRINT: worktree-dialogo — "New isolated worktree session" dialog with the task title "watcher fix", the "Start an agent in this worktree" toggle on (Claude Code) and the "This repo has a .tyba/setup.sh" block with a short fictitious script
+<Frame>![New isolated worktree session dialog, with an agent and setup.sh](/images/v2/worktree-dialogo.png)</Frame> */}
+
 <Note>
-An agent session **requires** a worktree: there is no way to start an agent without isolating. If the agent spawn fails, the freshly created worktree is removed along with it — you don't get left with an orphan folder because a binary wouldn't open.
+A worktree is **not a requirement** for an agent: this dialog is just the path that starts the agent inside a fresh worktree. The `claude` or `codex` you type in a pane, and the agent of a launch config without **Isolate in a git worktree**, run free in the workspace folder — see [Claude Code and Codex](/en/agent/claude-code-and-codex). If the agent spawn fails, the freshly created worktree is removed along with it — you don't get left with an orphan folder because a binary wouldn't open.
 </Note>
 
 ## The branch
@@ -70,10 +73,10 @@ In a **non-isolated** session there is no `base_sha` — TYBA uses `HEAD`, and t
 
 ## Listing and opening
 
-Each isolated session is a workspace in the sidebar. That is how you get back to it, and it is the session's `Review` that opens the [diff panel](/en/review/reading-the-diff) with `base_sha..HEAD`.
+Each isolated session is a workspace in the sidebar. That is how you get back to it, and it is the session's *Review diff* that opens the [review](/en/review/reading-the-diff) — the Git screen's **Review** section — with `base_sha..HEAD`.
 
 <Note>
-**There is no "Worktrees" panel.** The Workspace view at the top appears disabled, marked *Soon* — the button stays visible on purpose, because hiding it would hide the intent. In the meantime, you find a worktree through its session.
+**There is no "Worktrees" panel.** The old Workspace item in the sidebar became [Orbit](/en/orbit/overview), which is not a list of worktrees. You find a worktree through its session.
 </Note>
 
 ## Removing
@@ -91,8 +94,8 @@ There is no undo. The worktree is gone, the branch is gone, and what was never c
 
 Two things the core always refuses:
 
-- **A worktree with a running session** — *"close the session before removing"*.
-- **A worktree outside `~/.tyba/worktrees`** — *"worktree outside TYBA's managed directory"*. TYBA does not delete a folder it did not create.
+- **A worktree with a running session** — *"The worktree has an active session: end it before removing."*
+- **A worktree outside `~/.tyba/worktrees`** — *"This worktree wasn't created by TYBA; remove it with git."* TYBA does not delete a folder it did not create.
 
 ## Orphan gc
 
@@ -125,8 +128,8 @@ Pass all five and the worktree and its branch are removed, and a line goes to th
 - **A gc button.** There is no way to ask for the cleanup; it happens when the app opens.
 - **A gc report in the interface.** What was removed goes to the process log, not to a screen.
 - **Removing a worktree outside the delivery flow.** The post-delivery dialog is the door.
-- **Creating a worktree from another base.** The base is always the repo's `HEAD` at that instant.
-- **Reusing a worktree.** Each isolated session creates its own.
+- **Choosing another base at creation.** The base is always the repo's `HEAD` at that instant. The exception is a PR opened in TYBA from the Git screen (**Open in TYBA**): the worktree is born at the PR's head, on a `tyba/pr/<number>-<suffix>` branch.
+- **Reusing another session's worktree.** Each isolated session creates its own; only a launch config pane with **Isolate in a git worktree** reuses its worktree when it already exists.
 
 ## See also
 

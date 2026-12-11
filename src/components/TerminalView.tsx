@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { TERMINAL_FONT_EVENT, getTerminalFont, terminalFontFamily } from "@/lib/terminalFont";
 import {
   ArrowCounterClockwise,
+  ArrowsLeftRight,
+  CaretDoubleRight,
+  CornersIn,
+  CornersOut,
   Info,
-  LockOpen,
+  Plus,
+  ShieldCheck,
   ShieldSlash,
+  Terminal as TerminalGlyph,
   WarningOctagon,
 } from "@phosphor-icons/react";
 import { Terminal } from "@xterm/xterm";
@@ -15,12 +22,18 @@ import "@xterm/xterm/css/xterm.css";
 
 import i18n from "../i18n";
 import { CanoStatus } from "./CanoStatus";
+import { ApprovalPanel } from "./ApprovalPanel";
+import type { ApprovalRequest, RemoteInstall } from "../lib/ipc";
 
 import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuShortcut,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import {
@@ -45,6 +58,7 @@ import {
   authAlertMessageKey,
   exitedSessionNotice,
 } from "../lib/authAlert";
+import { exitedBar } from "../lib/previousVersion";
 import {
   COLOR_QUERY_OSC,
   QUERY_SEQUENCES,
@@ -58,9 +72,16 @@ import {
   unregisterTerm,
 } from "../lib/termRegistry";
 import {
+  cellAtPoint,
   createTerminalLinkProvider,
   hasOpenModifier,
+  linksAtBufferLine,
+  opensLinkOnMouseDown,
+  parsePathUri,
+  rangeContains,
 } from "../lib/terminalLinks";
+import { fileLinksEnabled } from "../lib/fileLinks";
+import { openEditorTab } from "../lib/contentTabs";
 import { IS_MAC } from "../lib/platform";
 import {
   hiddenFraction,
@@ -75,6 +96,8 @@ import {
   type Bindings,
 } from "../lib/keys";
 import { getTerminalTheme, onTerminalThemeChange } from "../theme";
+import { MIN_CONTRAST, transparentOf } from "../lib/contrast";
+import { nodeFontSize, nodeGrid, nodeLiveClip, nodeZoomStyle, type Cell } from "../lib/nodeTerminal";
 
 export const RELAYOUT_EVENT = "tyba:relayout";
 
@@ -137,7 +160,26 @@ let defaultFontSize = 13;
  * Métrica diferente faz o texto mudar de tamanho ao virar cartão, que é a
  * emenda voltando por outro caminho.
  */
-export const TERMINAL_LINE_HEIGHT = 1.35;
+let defaultLineHeight = 1;
+
+/** A entrelinha mudou nas Configurações (Aparência › Entrelinha). */
+export const LINE_HEIGHT_EVENT = "tyba:line-height";
+
+/**
+ * Muda a entrelinha do terminal (`1` a `1.6`) e ANUNCIA, como a fonte. Os
+ * blocos não leem daqui: usam a altura de linha que o terminal MEDE, então
+ * seguem a troca sozinhos e a emenda não volta.
+ */
+export function setDefaultLineHeight(value: number) {
+  if (!(value >= 1 && value <= 1.6) || value === defaultLineHeight) return;
+  defaultLineHeight = value;
+  window.dispatchEvent(new CustomEvent(LINE_HEIGHT_EVENT, { detail: value }));
+}
+
+export function getDefaultLineHeight(): number {
+  return defaultLineHeight;
+}
+
 
 /**
  * Largura de uma célula em fração do tamanho da fonte, só como ponto de partida.
@@ -186,6 +228,24 @@ function loadWebgl(term: Terminal, onLost: () => void): WebglAddon | null {
   }
 }
 
+/** O miolo do xterm que o FitAddon também lê: a célula desenhada e a barra. */
+interface XtermCore {
+  _renderService: { dimensions: { css: { cell: { width: number; height: number } } } };
+  viewport?: { scrollBarWidth: number };
+}
+
+/** A célula (px CSS) que o renderer desenha agora — a mesma conta do FitAddon. */
+function renderedCell(term: Terminal): Cell | null {
+  const cell = (term as unknown as { _core: XtermCore })._core._renderService.dimensions.css.cell;
+  return cell.width > 0 && cell.height > 0 ? { w: cell.width, h: cell.height } : null;
+}
+
+/** A barra de rolagem que o FitAddon desconta da largura. */
+function scrollbarWidth(term: Terminal): number {
+  if (term.options.scrollback === 0) return 0;
+  return (term as unknown as { _core: XtermCore })._core.viewport?.scrollBarWidth ?? 0;
+}
+
 function disposeWebgl(webgl: WebglAddon | null) {
   try {
     webgl?.dispose();
@@ -201,11 +261,45 @@ export interface PaneRectStyle {
   height: number;
 }
 
+/**
+ * O bloco do menu que arruma o pane (quadro PanesZoomTroca Z1): o que
+ * habilita e para onde ir vem do App, que lê o estado do core.
+ */
+export interface PaneMenu {
+  zoomed: boolean;
+  /** Pane sozinho na aba não tem o que maximizar nem com quem trocar. */
+  canZoom: boolean;
+  canSwap: boolean;
+  /** O último pane da sessão não sai dela (o core recusa). */
+  canMove: boolean;
+  /** Sozinho na aba, levar para uma aba nova não muda nada. */
+  canNewTab: boolean;
+  zoomCombo: string;
+  swapHint: string;
+  /** As outras abas de terminal da sessão. */
+  tabs: { id: string; label: string }[];
+  onZoom: () => void;
+  onSwap: () => void;
+  onMoveToTab: (tab: string | null) => void;
+}
+
 interface Props {
   sessionId: SessionId;
   visible: boolean;
   focused: boolean;
   rect: PaneRectStyle | null;
+  /**
+   * Zoom do canvas, para o terminal de um nó do grafo. O xterm sai de baixo da
+   * escala do canvas (o invólucro faz `scale(1/zoom)`) e desenha com a fonte
+   * `base × zoom`: escala total 1, WebGL nítido e mouse na célula certa. As
+   * colunas e linhas são as do fit em 100% (a caixa do pai, que o transform
+   * não muda), e o PTY não é redimensionado por zoom. Ver `nodeTerminal`.
+   */
+  zoom?: number;
+  /** Programa de tela cheia (nvim, hx, htop): o terminal vai de borda a borda,
+   * sem a margem do bloco ao vivo — a margem virava moldura em volta do
+   * editor. */
+  fullBleed?: boolean;
   exited?: boolean;
   /**
    * O PTY morrer não encerra esta sessão — o core reata. Quem vive no host
@@ -248,18 +342,7 @@ interface Props {
   /** Clique sem seleção devolve o foco para a linha. */
   onReclaimFocus?: () => void;
   onSplit?: (kind: "v" | "h") => void;
-  /** Agente cru detectado no shell (F2 do detectar-agente-no-shell). */
-  agentNotice?: { binary: string } | null;
-  onReopenManaged?: () => void;
-  onDismissNotice?: () => void;
-  /**
-   * Shim v2, Track C (tech-spec §7/§9): agente HOSPEDADO (o gate já ligou
-   * pelo canal shim↔core) mas fora da jaula — allowlist não bateu ou sem
-   * userns. Sinal próprio, nunca o `agentNotice` de "sem gate" — os dois
-   * nunca aparecem juntos (`hosting` em polaridades opostas). Sem ação nem
-   * dispensa: é informativo, igual ao badge "sem gate" do painel.
-   */
-  unjailedNotice?: { binary: string } | null;
+  paneMenu?: PaneMenu | null;
   /**
    * A faixa da SSH Session: por que a sessão abriu como terminal comum (regras
    * 8, 12 e 13) ou que há um agente rodando no servidor sem jaula (regra 26).
@@ -269,16 +352,70 @@ interface Props {
    */
   remoteNotice?: PaneNotice | null;
   /**
+   * O cartão do daemon remoto (RemotoR1, quadros 1 e 3) quando o painel não
+   * está em blocos: sem lista onde entrar entre o login e o prompt, ele fica
+   * no pé do painel, por cima do terminal, sem bloquear o resto do pane.
+   */
+  paneCard?: React.ReactNode;
+  /**
    * Convite de retomar a conversa nativa do agente numa sessão que morreu com o
    * app anterior. Só o core decide se ele aparece — ver `canResumeAgentSession`.
    *
-   * O par do `agentNotice`, no outro lado da vida da sessão: aquele avisa de
-   * agente vivo fora do gate, este oferece religar um agente morto. Por isso
-   * este só existe com `exited`, e os dois nunca dividem a tela.
+   * Só existe com `exited`: oferece religar um agente morto.
    */
   resumeNotice?: { binary: string } | null;
   onResumeAgent?: () => void;
   onDismissResume?: () => void;
+  /**
+   * D6: a sessão desta aba morta segue rodando num daemon de versão anterior
+   * do TYBA. A faixa diz isso e o "Encerrar" mata a sessão lá; o core reabre
+   * um shell novo no pane. Vence a faixa de sempre (ver `exitedBar`).
+   */
+  previousVersion?: boolean;
+  /**
+   * D7 (c): a sessão desta aba segue aberta em outro TYBA. A faixa diz isso,
+   * sem ação: nada de reabrir nem retomar aqui. Vence as outras.
+   */
+  elsewhere?: boolean;
+  /**
+   * Sessão no daemon de um Host (R2): o alias dele. Os estados de conexão
+   * dizem o Host (quadro 2 do RemotoR2).
+   */
+  remoteHost?: string | null;
+  /** Decisão 3: também aberta em outro TYBA (faixa âmbar, sem ação). */
+  remoteElsewhere?: boolean;
+  /** Quadro 2f: a sessão de lá acabou; `code` nulo quando não se sabe. */
+  remoteEnded?: { code: number | null; onReopen: () => void } | null;
+  /** A faixa do guarda-corpo na aba de host (quadro SshAgenteRemoto, S1):
+   * verde com o hook do servidor; âmbar quando só o pre-push vale. */
+  remoteGuard?: {
+    bar: "hooked" | "codex" | "partial";
+    onGotIt: () => void;
+    onQuiet: () => void;
+  } | null;
+  /** S3d: o que o agente da aba de host esperava quando a conexão caiu. */
+  remoteAgentWait?: "permission" | "reply" | null;
+  /** S5: a instalação do agente que o connect da aba de host faz. */
+  remoteInstall?: RemoteInstall | null;
+  /** S5b: "Configurações" do cartão de falha. */
+  onOpenSettings?: () => void;
+  onEndPrevious?: () => void;
+  /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
+  previousError?: string | null;
+  /**
+   * Aba de shell que acabou sem fechar (o "Encerrar todas as sessões" a deixa
+   * mostrando o fim): a faixa oferece abrir um shell novo nela.
+   */
+  onReopenShell?: () => void;
+  /**
+   * O irmão do `resumeNotice` para shell: o restart trouxe de volta um shell em
+   * que rodava uma conversa do Claude, e ela ainda pode ser retomada. Quem
+   * decide se aparece é o core (`shell_resume_offer`); o clique só emite a
+   * intenção, e é o core que digita o `claude --resume` no shell.
+   */
+  shellResumeNotice?: boolean;
+  onResumeShell?: () => void;
+  onDismissShellResume?: () => void;
   /**
    * Entrega C -- faixa de auth de RUNTIME (F2/F8 do contrato de cobertura).
    * `null` some da tela: o dono dispensou (`onDismissAuthAlert`) ou a
@@ -291,6 +428,12 @@ interface Props {
   authAlert?: { kind: AuthAlertKind } | null;
   onDismissAuthAlert?: () => void;
   /**
+   * Pedido vermelho que o painel desta sessão mostra (o mais antigo — ver
+   * `panelRequestsBySession`). Sobreposto, embaixo; `null` some. Só o App
+   * decide quando some: em `approvals://resolved`, nunca por tecla.
+   */
+  approvalRequest?: ApprovalRequest | null;
+  /**
    * Quanto da tela a saída do comando em curso ocupa, de 0 a 1.
    *
    * Recorta a faixa ao vivo na altura da saída real, para o cartão do bloco
@@ -301,6 +444,13 @@ interface Props {
    * PTY. Trocar isto por altura é reintroduzir o `vim` reabrindo torto.
    */
   liveUsed?: number;
+  /**
+   * A lista de blocos está por cima (modo prompt, nada rodando). Com a lista
+   * transparente da opção G, o xterm ocioso aparecia através dela — o cursor
+   * vazado no topo do painel. Some por `opacity`, não por `visibility` nem
+   * `display`: o textarea continua focável e o tamanho medido não muda.
+   */
+  covered?: boolean;
   /** Mede a saída em curso para {@link Props.liveUsed} — ver `usedFraction`. */
   onLiveRows?: (usedRows: number, totalRows: number, scrolled: boolean) => void;
   /**
@@ -346,7 +496,7 @@ interface Props {
   agentTui?: boolean;
 }
 
-type NoticeTone = "amber" | "cyan" | "red";
+type NoticeTone = "amber" | "cyan" | "red" | "green";
 
 /** Cada classe é uma string LITERAL completa -- não um template dinâmico
  * (`` `text-tyba-${tone}` ``) -- porque o scanner do Tailwind v4 procura por
@@ -371,6 +521,11 @@ const NOTICE_TONE_CLASSES: Record<
     border: "border-tyba-red/30",
     icon: "text-tyba-red",
     action: "border-tyba-red/40 text-tyba-red hover:bg-tyba-red/10",
+  },
+  green: {
+    border: "border-tyba-green/30",
+    icon: "text-tyba-green",
+    action: "border-tyba-green/40 text-tyba-green hover:bg-tyba-green/10",
   },
 };
 
@@ -410,7 +565,7 @@ function SessionNoticeBar({
   const classes = NOTICE_TONE_CLASSES[tone];
   return (
     <div
-      className={`z-10 flex items-center gap-2 border-b ${classes.border} bg-tyba-sunken px-2 py-1`}
+      className={`z-10 flex items-center gap-2 border-b ${classes.border} bg-tyba-paper-solid px-2 py-1`}
       style={{
         position: "absolute",
         left: `${rect.left}%`,
@@ -419,7 +574,11 @@ function SessionNoticeBar({
       }}
     >
       <span className={`shrink-0 ${classes.icon}`}>{icon}</span>
-      <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-tyba-text-muted">
+      {/* Cortada na largura do painel; o texto inteiro no hover. */}
+      <span
+        title={message}
+        className="min-w-0 flex-1 truncate font-mono text-[11px] text-tyba-text-muted"
+      >
         {message}
       </span>
       {onAction && actionLabel && (
@@ -449,6 +608,8 @@ export function TerminalView({
   visible,
   focused,
   rect,
+  zoom,
+  fullBleed = false,
   exited,
   reattaches,
   transport,
@@ -466,17 +627,32 @@ export function TerminalView({
   readOnly,
   onReclaimFocus,
   onSplit,
-  agentNotice,
-  onReopenManaged,
-  onDismissNotice,
-  unjailedNotice,
+  paneMenu,
   remoteNotice,
+  paneCard,
   resumeNotice,
+  previousVersion = false,
+  elsewhere = false,
+  remoteHost = null,
+  remoteElsewhere = false,
+  remoteEnded = null,
+  remoteGuard = null,
+  remoteAgentWait = null,
+  remoteInstall = null,
+  onOpenSettings,
+  onEndPrevious,
+  previousError = null,
+  onReopenShell,
   onResumeAgent,
   onDismissResume,
+  shellResumeNotice,
+  onResumeShell,
+  onDismissShellResume,
   authAlert,
   onDismissAuthAlert,
+  approvalRequest,
   liveUsed,
+  covered = false,
   onLiveRows,
   onLineHeight,
   onCellWidth,
@@ -496,6 +672,7 @@ export function TerminalView({
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
+  const hasApprovalPanel = Boolean(approvalRequest) && !exited;
   const onFocusRef = useRef(onFocus);
   onFocusRef.current = onFocus;
   const onPasteRef = useRef(onPaste);
@@ -511,6 +688,9 @@ export function TerminalView({
   reattachesRef.current = Boolean(reattaches);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  const zoomRef = useRef(zoom ?? null);
+  zoomRef.current = zoom ?? null;
+  const applyZoomFontRef = useRef<((zoom: number) => void) | null>(null);
   const syncWebglRef = useRef<(() => void) | null>(null);
   const onLiveRowsRef = useRef(onLiveRows);
   onLiveRowsRef.current = onLiveRows;
@@ -542,6 +722,14 @@ export function TerminalView({
   const agentTuiRef = useRef(false);
   agentTuiRef.current = Boolean(agentTui);
   const hoveredLinkRef = useRef<string | null>(null);
+  // Dica "⌘+clique para abrir" sobre o link sob o mouse. Própria, e não o
+  // `title` do container: com o mouse tracking do Claude o xterm refaz o link a
+  // cada redesenho, e o `title` sumia e voltava antes de o balão aparecer.
+  const [linkTip, setLinkTip] = useState<{
+    uri: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [menuHasSelection, setMenuHasSelection] = useState(false);
   const [menuMouseMode, setMenuMouseMode] = useState(false);
   const [menuLink, setMenuLink] = useState<string | null>(null);
@@ -552,24 +740,39 @@ export function TerminalView({
 
     const revealLink = (uri: string) => {
       hoveredLinkRef.current = uri;
-      el.title = uri;
     };
     const clearLink = () => {
       hoveredLinkRef.current = null;
-      if (el.title) el.removeAttribute("title");
+    };
+    const openLink = (uri: string) => {
+      // Caminho de arquivo abre no editor do TYBA, nunca no navegador.
+      const file = parsePathUri(uri);
+      if (file) {
+        void openEditorTab(file.path, file.line, { session: sessionId }).catch(() => {});
+        return;
+      }
+      void openExternalUrl(uri);
     };
     const activateLink = (event: MouseEvent, uri: string) => {
       if (!hasOpenModifier(event, IS_MAC)) return;
-      void openExternalUrl(uri);
+      openLink(uri);
     };
 
-    const theme = getTerminalTheme();
+    // A folha do terminal é acrílico (opção G): quem pinta o papel é a peça
+    // em volta, e o xterm desenha por cima com fundo transparente — que ainda
+    // carrega o RGB do papel, para o contraste mínimo medir contra ele.
+    const initial = getTerminalTheme();
+    const theme = { ...initial, background: transparentOf(initial.background) };
     const term = new Terminal({
       theme,
-      fontFamily:
-        '"JetBrains Mono", "Symbols Nerd Font Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
+      allowTransparency: true,
+      // Cor RGB/256 forçada pelo programa (o Monokai do `bat`) sem contraste
+      // contra o papel é escurecida ou clareada até 4.5 — padrão do VS Code.
+      minimumContrastRatio: MIN_CONTRAST,
+      // A escolha das Configurações (Fonte do terminal), a mesma dos blocos.
+      fontFamily: terminalFontFamily(getTerminalFont()),
       fontSize: defaultFontSize,
-      lineHeight: 1.35,
+      lineHeight: defaultLineHeight,
       cursorBlink: true,
       allowProposedApi: true,
       scrollback: 10_000,
@@ -595,11 +798,15 @@ export function TerminalView({
     term.loadAddon(search);
 
     const linkProvider = term.registerLinkProvider(
-      createTerminalLinkProvider(term, {
-        activate: activateLink,
-        hover: (_event, uri) => revealLink(uri),
-        leave: () => clearLink(),
-      }),
+      createTerminalLinkProvider(
+        term,
+        {
+          activate: activateLink,
+          hover: (_event, uri) => revealLink(uri),
+          leave: () => clearLink(),
+        },
+        { files: fileLinksEnabled },
+      ),
     );
 
     // Consulta de terminal (DA, DSR, DECRQM, DECRQSS, XTWINOPS de relatório,
@@ -638,6 +845,9 @@ export function TerminalView({
 
     let disposed = false;
     let opened = false;
+    // O primeiro fit de verdade já rodou. Antes dele o xterm está nos 80×24
+    // de fábrica — numa aba escondida (`display:none`), até ela aparecer.
+    let fitted = false;
     // O StrictMode (dev) monta → desmonta → remonta o efeito no mesmo tick. Se
     // `term.open()` rodar na montagem DESCARTÁVEL, o xterm agenda um `setTimeout`
     // interno de layout que dispara DEPOIS do dispose — e lê `dimensions` de um
@@ -667,8 +877,9 @@ export function TerminalView({
 
     el.style.backgroundColor = theme.background ?? "";
     const offTheme = onTerminalThemeChange((next) => {
-      term.options.theme = next;
-      el.style.backgroundColor = next.background ?? "";
+      const themed = { ...next, background: transparentOf(next.background) };
+      term.options.theme = themed;
+      el.style.backgroundColor = themed.background;
     });
 
     termRef.current = term;
@@ -793,15 +1004,32 @@ export function TerminalView({
     });
 
     const attached = (async () => {
+      // A foto do `attach` foi tirada na grade do core, que o `attach`
+      // devolve. Até ele responder, a saída espera: sem o fit (aba escondida
+      // no boot, o religar do daemon), o xterm adota essa grade antes de
+      // pintar — nos 80×24 de fábrica a foto sai torta (o CUP para na borda)
+      // e o fit depois não conserta. Ver o teste
+      // `a_foto_do_religar_so_fica_certa_na_grade_que_o_attach_devolve`.
+      let held: Uint8Array[] | null = [];
       addUnlistener(
         await onPtyOutput(sessionId, (bytes) => {
           if (disposed) return;
-          term.write(bytes);
+          if (held) held.push(bytes);
+          else term.write(bytes);
         }),
       );
       if (disposed) return;
-      await attachSession(sessionId);
-      holdsAttachment = true;
+      try {
+        const grid = await attachSession(sessionId);
+        holdsAttachment = true;
+        if (!fitted && (term.cols !== grid.cols || term.rows !== grid.rows)) {
+          term.resize(grid.cols, grid.rows);
+        }
+      } finally {
+        const queued = held;
+        held = null;
+        if (!disposed) for (const bytes of queued) term.write(bytes);
+      }
       if (disposed) releaseAttachment();
     })().catch(() => {});
 
@@ -893,7 +1121,10 @@ export function TerminalView({
       const screen = term.element?.querySelector(".xterm-screen");
       if (!screen || term.rows <= 0) return;
       const box = screen.getBoundingClientRect();
-      const h = box.height / term.rows;
+      // No nó do grafo a caixa vem na escala da tela (fonte `base × zoom`); os
+      // blocos ao lado dela medem em px de layout, sob a escala do canvas.
+      const z = zoomRef.current ?? 1;
+      const h = box.height / term.rows / z;
       if (h > 0 && Math.abs(h - lastLineH) >= 0.05) {
         lastLineH = h;
         onLineHeightRef.current?.(h);
@@ -902,7 +1133,7 @@ export function TerminalView({
       // bloco depende de quantos caracteres cabem na linha, e o corpo do cartão
       // usa esta fonte.
       if (term.cols <= 0) return;
-      const w = box.width / term.cols;
+      const w = box.width / term.cols / z;
       if (w <= 0 || Math.abs(w - lastCellW) < 0.05) return;
       lastCellW = w;
       onCellWidthRef.current?.(w);
@@ -917,6 +1148,44 @@ export function TerminalView({
     let lastCols = -1;
     let lastRows = -1;
     let timer: number | null = null;
+    // Fonte de preferência do dono. No nó do grafo a grade sai dela (o fit em
+    // 100%) e o desenho vai na fonte do zoom.
+    let baseFont = defaultFontSize;
+    // Fonte do zoom: a grade fixa tem de caber na caixa da tela.
+    const applyZoomFont = (z: number) => {
+      if (!opened) return;
+      const sb = scrollbarWidth(term);
+      nodeFontSize(
+        baseFont,
+        z,
+        { cols: term.cols, rows: term.rows },
+        { w: el.clientWidth - sb, h: el.clientHeight },
+        (size) => {
+          term.options.fontSize = size;
+          return renderedCell(term) ?? { w: 0, h: 0 };
+        },
+      );
+    };
+    applyZoomFontRef.current = applyZoomFont;
+    // O fit do nó: a célula na fonte base sobre a caixa do pai (px de layout,
+    // iguais em qualquer zoom) — as mesmas cols/rows que o fit dá em 100%.
+    const fitNode = (z: number): boolean => {
+      const host = el.parentElement;
+      if (!host) return false;
+      term.options.fontSize = baseFont;
+      const cell = renderedCell(term);
+      if (!cell) return false;
+      const grid = nodeGrid(
+        { w: host.clientWidth, h: host.clientHeight },
+        cell,
+        scrollbarWidth(term),
+      );
+      if (grid.cols !== term.cols || grid.rows !== term.rows) {
+        term.resize(grid.cols, grid.rows);
+      }
+      applyZoomFont(z);
+      return true;
+    };
     const refit = () => {
       // `refit()` agora é chamado de 4 pontos, não só do próprio
       // `setTimeout` de 80ms do ResizeObserver — sem cancelar o timer
@@ -933,10 +1202,12 @@ export function TerminalView({
       const buffer = term.buffer.active;
       const wasAtBottom = buffer.viewportY === buffer.baseY;
       try {
-        fit.fit();
+        if (zoomRef.current === null) fit.fit();
+        else if (!fitNode(zoomRef.current)) return;
       } catch {
         return; // dimensões ainda não prontas — o ResizeObserver refaz
       }
+      fitted = true;
       if (term.cols !== lastCols || term.rows !== lastRows) {
         const rowsChanged = term.rows !== lastRows;
         const cols = term.cols;
@@ -1002,9 +1273,23 @@ export function TerminalView({
     const onFontSize = (e: Event) => {
       const size = (e as CustomEvent<number>).detail;
       if (typeof size === "number" && size >= 10 && size <= 20) {
-        term.options.fontSize = size;
+        baseFont = size;
+        if (zoomRef.current === null) term.options.fontSize = size;
         schedule();
       }
+    };
+    const onLineHeight = (e: Event) => {
+      const value = (e as CustomEvent<number>).detail;
+      if (typeof value !== "number" || value === term.options.lineHeight) return;
+      term.options.lineHeight = value;
+      schedule();
+    };
+    const onTerminalFont = (e: Event) => {
+      const family = (e as CustomEvent<string>).detail;
+      if (typeof family !== "string" || family === term.options.fontFamily) return;
+      term.options.fontFamily = family;
+      term.clearTextureAtlas();
+      schedule();
     };
     const onMouseDown = () => onFocusRef.current?.();
     // Clique para selecionar continua funcionando; clique "para posicionar o
@@ -1013,6 +1298,74 @@ export function TerminalView({
       if (!readOnlyRef.current) return;
       if (term.hasSelection()) return;
       onReclaimFocusRef.current?.();
+    };
+    // O link sob o mouse, lido do buffer — não do Linkifier do xterm, que
+    // perde o link quando o programa redesenha a linha. O link de OSC 8 só o
+    // xterm conhece: fica no `hoveredLinkRef` pelo `linkHandler`.
+    const cellOf = (e: MouseEvent): { x: number; y: number } | null => {
+      const screen = term.element?.querySelector(".xterm-screen");
+      if (!screen) return null;
+      const cell = cellAtPoint(e, screen.getBoundingClientRect(), term.cols, term.rows);
+      if (!cell) return null;
+      return { x: cell.col + 1, y: term.buffer.active.viewportY + cell.row + 1 };
+    };
+    const linkAt = (e: MouseEvent): string | null => {
+      const at = cellOf(e);
+      if (!at) return null;
+      const hit = linksAtBufferLine(term, at.y, fileLinksEnabled()).find((l) =>
+        rangeContains(l.range, at.x, at.y),
+      );
+      return hit?.uri ?? hoveredLinkRef.current;
+    };
+    let tipUri: string | null = null;
+    let tipCell = "";
+    const setArmed = (armed: boolean) => {
+      el.classList.toggle("tyba-link-armed", armed && tipUri !== null);
+    };
+    const onLinkMove = (e: MouseEvent) => {
+      // Só relê o buffer quando o mouse muda de célula: o `mousemove` dispara
+      // a cada pixel, e cada leitura percorre as linhas vizinhas.
+      const at = e.buttons === 0 ? cellOf(e) : null;
+      const key = at ? `${at.x}:${at.y}` : "";
+      if (key !== tipCell) {
+        tipCell = key;
+        const uri = at ? linkAt(e) : null;
+        if (uri !== tipUri) {
+          tipUri = uri;
+          setLinkTip(uri ? { uri, x: e.clientX, y: e.clientY } : null);
+        }
+      }
+      setArmed(hasOpenModifier(e, IS_MAC));
+    };
+    const onLinkLeave = () => {
+      tipUri = null;
+      tipCell = "";
+      setLinkTip(null);
+      setArmed(false);
+    };
+    const onModifierKey = (e: KeyboardEvent) => {
+      if (tipUri !== null) setArmed(hasOpenModifier(e, IS_MAC));
+    };
+    // ⌘+clique (Ctrl+clique fora do mac) abre ANTES de o xterm ver o clique:
+    // em captura no container, que é ancestral do xterm. Com o mouse tracking
+    // ligado o xterm mandaria o clique ao programa; sem ele o Linkifier abriria
+    // de novo no mouseup — por isso o mouseup desse clique também morre aqui.
+    let swallowUp = false;
+    const onLinkDown = (e: MouseEvent) => {
+      swallowUp = false;
+      const uri = hasOpenModifier(e, IS_MAC) ? linkAt(e) : null;
+      if (!opensLinkOnMouseDown(e, IS_MAC, uri !== null) || uri === null) return;
+      e.preventDefault();
+      e.stopPropagation();
+      swallowUp = true;
+      onFocusRef.current?.();
+      openLink(uri);
+    };
+    const onLinkUp = (e: MouseEvent) => {
+      if (!swallowUp) return;
+      swallowUp = false;
+      e.preventDefault();
+      e.stopPropagation();
     };
     const onNativePaste = (e: ClipboardEvent) => {
       e.preventDefault();
@@ -1023,9 +1376,17 @@ export function TerminalView({
     };
     window.addEventListener(RELAYOUT_EVENT, onRelayout);
     window.addEventListener(FONT_SIZE_EVENT, onFontSize);
+    window.addEventListener(LINE_HEIGHT_EVENT, onLineHeight);
+    window.addEventListener(TERMINAL_FONT_EVENT, onTerminalFont);
     el.addEventListener("mousedown", onMouseDown);
     el.addEventListener("mouseup", onMouseUp);
     el.addEventListener("paste", onNativePaste, true);
+    el.addEventListener("mousedown", onLinkDown, true);
+    el.addEventListener("mouseup", onLinkUp, true);
+    el.addEventListener("mousemove", onLinkMove, true);
+    el.addEventListener("mouseleave", onLinkLeave);
+    window.addEventListener("keydown", onModifierKey, true);
+    window.addEventListener("keyup", onModifierKey, true);
 
     return () => {
       disposed = true;
@@ -1035,9 +1396,17 @@ export function TerminalView({
       ro.disconnect();
       window.removeEventListener(RELAYOUT_EVENT, onRelayout);
       window.removeEventListener(FONT_SIZE_EVENT, onFontSize);
+      window.removeEventListener(LINE_HEIGHT_EVENT, onLineHeight);
+      window.removeEventListener(TERMINAL_FONT_EVENT, onTerminalFont);
       el.removeEventListener("mousedown", onMouseDown);
     el.removeEventListener("mouseup", onMouseUp);
       el.removeEventListener("paste", onNativePaste, true);
+      el.removeEventListener("mousedown", onLinkDown, true);
+      el.removeEventListener("mouseup", onLinkUp, true);
+      el.removeEventListener("mousemove", onLinkMove, true);
+      el.removeEventListener("mouseleave", onLinkLeave);
+      window.removeEventListener("keydown", onModifierKey, true);
+      window.removeEventListener("keyup", onModifierKey, true);
       offTheme();
       linkProvider.dispose();
       queryHandlers.forEach((h) => h.dispose());
@@ -1048,6 +1417,7 @@ export function TerminalView({
       showExitBannerRef.current = null;
       syncWebglRef.current = null;
       refitRef.current = null;
+      applyZoomFontRef.current = null;
       disposeWebgl(webglRef.current);
       webglRef.current = null;
       term.dispose();
@@ -1074,9 +1444,17 @@ export function TerminalView({
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
-    if (focused && visible && !readOnly) term.focus();
+    // Com painel vermelho aberto o teclado é dele (foco no Negar); quando o
+    // pedido se resolve, `hasApprovalPanel` volta a false e o xterm recupera.
+    if (focused && visible && !readOnly && !hasApprovalPanel) term.focus();
     syncWebglRef.current?.();
-  }, [focused, visible, readOnly]);
+  }, [focused, visible, readOnly, hasApprovalPanel]);
+
+  // Zoom do canvas mudou: só a fonte acompanha (a grade fica). O
+  // ResizeObserver ainda refaz o fit do nó, que dá a mesma grade.
+  useEffect(() => {
+    if (zoom !== undefined) applyZoomFontRef.current?.(zoom);
+  }, [zoom]);
 
   // Ao ficar visível (troca de aba), o container sai de `display:none` e ganha
   // tamanho, mas o canvas do xterm ainda está nas dimensões antigas — a CSS o
@@ -1169,35 +1547,16 @@ export function TerminalView({
   // mostrar a razão junto do convite de retomar, não só "retomar conversa"
   // sem dizer por quê -- ver `exitedSessionNotice`. A razão tem prioridade
   // (tone red) quando existe; sem ela, cai no convite puro de sempre.
-  const exitedNotice = exitedSessionNotice(
-    authAlert?.kind ?? null,
-    resumeNotice ?? null,
+  const bar = exitedBar(
+    previousVersion,
+    exitedSessionNotice(authAlert?.kind ?? null, resumeNotice ?? null),
+    Boolean(onReopenShell),
+    elsewhere,
   );
+  const exitedNotice = bar?.kind === "exited" ? bar.notice : null;
 
   return (
     <>
-    {agentNotice && rect && visible && !exited && (
-      <SessionNoticeBar
-        rect={rect}
-        tone="amber"
-        icon={<ShieldSlash size={12} weight="fill" />}
-        message={i18n.t("shellAgentNotice", { binary: agentNotice.binary })}
-        actionLabel={onReopenManaged ? i18n.t("shellAgentReopen") : undefined}
-        onAction={onReopenManaged}
-        dismissLabel={onDismissNotice ? i18n.t("shellAgentIgnore") : undefined}
-        onDismiss={onDismissNotice}
-      />
-    )}
-    {unjailedNotice && rect && visible && !exited && (
-      <SessionNoticeBar
-        rect={rect}
-        tone="amber"
-        icon={<LockOpen size={12} weight="fill" />}
-        message={i18n.t("shellUnjailedNotice", {
-          binary: unjailedNotice.binary,
-        })}
-      />
-    )}
     {remoteNotice && rect && visible && !exited && (
       <SessionNoticeBar
         rect={rect}
@@ -1210,6 +1569,115 @@ export function TerminalView({
           )
         }
         message={i18n.t(remoteNotice.messageKey, remoteNotice.params)}
+      />
+    )}
+    {remoteHost && remoteElsewhere && rect && visible && !exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="amber"
+        icon={<Info size={12} weight="fill" />}
+        message={i18n.t("remoteElsewhereNotice")}
+      />
+    )}
+    {remoteHost && remoteGuard && rect && visible && !exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone={remoteGuard.bar === "hooked" ? "green" : "amber"}
+        icon={
+          remoteGuard.bar === "hooked" ? (
+            <ShieldCheck size={12} weight="fill" />
+          ) : (
+            <ShieldSlash size={12} weight="fill" />
+          )
+        }
+        message={i18n.t(
+          remoteGuard.bar === "hooked"
+            ? "remoteGuardHooked"
+            : remoteGuard.bar === "codex"
+              ? "remoteGuardCodex"
+              : "remoteGuardNotice",
+          { host: remoteHost },
+        )}
+        actionLabel={i18n.t("remoteGuardGotIt")}
+        onAction={remoteGuard.onGotIt}
+        dismissLabel={
+          remoteGuard.bar === "hooked"
+            ? undefined
+            : i18n.t("remoteGuardQuiet", { host: remoteHost })
+        }
+        onDismiss={remoteGuard.bar === "hooked" ? undefined : remoteGuard.onQuiet}
+      />
+    )}
+    {remoteHost && remoteEnded && rect && visible && exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="cyan"
+        icon={<ArrowCounterClockwise size={12} weight="bold" />}
+        message={
+          remoteEnded.code === null
+            ? i18n.t("remoteEndedNotice", { host: remoteHost })
+            : i18n.t("remoteEndedNoticeCode", { host: remoteHost, code: remoteEnded.code })
+        }
+        actionLabel={i18n.t("remoteEndedReopen")}
+        onAction={remoteEnded.onReopen}
+      />
+    )}
+    {paneCard && rect && visible && !exited && (
+      <div
+        className="pointer-events-none z-10 flex flex-col justify-end [&>*]:pointer-events-auto"
+        style={{
+          position: "absolute",
+          left: `${rect.left}%`,
+          top: `${rect.top}%`,
+          width: `${rect.width}%`,
+          height: `${rect.height}%`,
+        }}
+      >
+        {paneCard}
+      </div>
+    )}
+    {shellResumeNotice && rect && visible && !exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="cyan"
+        icon={<ArrowCounterClockwise size={12} weight="bold" />}
+        message={i18n.t("shellResumeNotice")}
+        actionLabel={onResumeShell ? i18n.t("agentResume") : undefined}
+        onAction={onResumeShell}
+        dismissLabel={onDismissShellResume ? i18n.t("agentResumeIgnore") : undefined}
+        onDismiss={onDismissShellResume}
+      />
+    )}
+    {bar?.kind === "elsewhere" && rect && visible && exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="amber"
+        icon={<Info size={12} weight="fill" />}
+        message={i18n.t("otherInstanceTab")}
+      />
+    )}
+    {bar?.kind === "previous" && rect && visible && exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="amber"
+        icon={<Info size={12} weight="fill" />}
+        message={
+          previousError
+            ? i18n.t("previousVersionEndFailed", { error: previousError })
+            : i18n.t("previousVersionTab")
+        }
+        actionLabel={onEndPrevious ? i18n.t("previousVersionEnd") : undefined}
+        onAction={onEndPrevious}
+      />
+    )}
+    {bar?.kind === "reopen" && rect && visible && exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="cyan"
+        icon={<ArrowCounterClockwise size={12} weight="bold" />}
+        message={i18n.t("shellEndedNotice")}
+        actionLabel={i18n.t("shellReopen")}
+        onAction={onReopenShell}
       />
     )}
     {exitedNotice && rect && visible && exited && (
@@ -1256,6 +1724,14 @@ export function TerminalView({
         onDismiss={onDismissAuthAlert}
       />
     )}
+    {approvalRequest && rect && visible && !exited && (
+      <ApprovalPanel
+        key={approvalRequest.id}
+        request={approvalRequest}
+        rect={rect}
+        focused={focused}
+      />
+    )}
     {connection && (
       <CanoStatus
         rect={rect}
@@ -1265,6 +1741,10 @@ export function TerminalView({
         knownHostsCommand={knownHostsCommand ?? null}
         onRetry={onReconnect}
         onEditHost={onEditHost}
+        host={remoteHost}
+        agentWait={remoteAgentWait}
+        install={remoteInstall}
+        onOpenSettings={onOpenSettings}
       />
     )}
     <ContextMenu
@@ -1284,16 +1764,27 @@ export function TerminalView({
           // Sem contorno próprio: quem emoldura é o PAINEL (ver `App`). A borda
           // aqui só cercava a caixa do terminal, que em modo prompt é meia
           // altura — o painel focado aparecia com moldura na metade de baixo.
-          className="overflow-hidden rounded-[4px] bg-tyba-sunken px-2"
+          className={`overflow-hidden bg-transparent ${fullBleed ? "" : "rounded-[4px] px-2.5"}`}
           style={
-            visible && rect
+            visible && zoom !== undefined
               ? {
-                  paddingTop: LIVE_PAD_TOP_PX,
-                  paddingBottom: LIVE_PAD_BOTTOM_PX,
+                  ...nodeZoomStyle(zoom),
+                  ...nodeLiveClip(hidden),
+                  // O nó Terminal do Orbit também tem a lista por cima.
+                  ...(covered ? { opacity: 0 } : {}),
+                }
+              : visible && rect
+              ? {
+                  paddingTop: fullBleed ? 0 : LIVE_PAD_TOP_PX,
+                  paddingBottom: fullBleed ? 0 : LIVE_PAD_BOTTOM_PX,
                   position: "absolute",
-                  left: `calc(${rect.left}% + ${LIVE_INSET_X_PX}px)`,
+                  left: fullBleed
+                    ? `${rect.left}%`
+                    : `calc(${rect.left}% + ${LIVE_INSET_X_PX}px)`,
                   top: `${rect.top}%`,
-                  width: `calc(${rect.width}% - ${LIVE_INSET_X_PX * 2}px)`,
+                  width: fullBleed
+                    ? `${rect.width}%`
+                    : `calc(${rect.width}% - ${LIVE_INSET_X_PX * 2}px)`,
                   height: `${rect.height}%`,
                   // Recorte da faixa ao vivo. `height` acima é o tamanho que o
                   // `fit` mede e que vira `resizeSession` — ele NÃO entra nesta
@@ -1303,6 +1794,7 @@ export function TerminalView({
                   // dois muda o TAMANHO, que é o que o `ResizeObserver` observa
                   // — por isso o PTY não sabe que algo mudou.
                   ...liveClip,
+                  ...(covered ? { opacity: 0 } : {}),
                 }
               : { display: "none" }
           }
@@ -1349,6 +1841,52 @@ export function TerminalView({
           {i18n.t("searchTerminal")}
         </ContextMenuItem>
         <ContextMenuSeparator />
+        {paneMenu && (
+          <>
+            <ContextMenuItem
+              disabled={!paneMenu.canZoom}
+              onSelect={paneMenu.onZoom}
+            >
+              {paneMenu.zoomed ? <CornersIn size={15} /> : <CornersOut size={15} />}
+              {i18n.t(paneMenu.zoomed ? "paneRestore" : "paneMaximize")}
+              <ContextMenuShortcut>{paneMenu.zoomCombo}</ContextMenuShortcut>
+            </ContextMenuItem>
+            <ContextMenuItem
+              disabled={!paneMenu.canSwap}
+              onSelect={paneMenu.onSwap}
+            >
+              <ArrowsLeftRight size={15} />
+              {i18n.t("paneSwapNeighbor")}
+              <ContextMenuShortcut>{paneMenu.swapHint}</ContextMenuShortcut>
+            </ContextMenuItem>
+            <ContextMenuSub>
+              <ContextMenuSubTrigger disabled={!paneMenu.canMove}>
+                <CaretDoubleRight size={15} />
+                {i18n.t("paneMoveToTab")}
+              </ContextMenuSubTrigger>
+              <ContextMenuSubContent>
+                {paneMenu.tabs.map((tab) => (
+                  <ContextMenuItem
+                    key={tab.id}
+                    onSelect={() => paneMenu.onMoveToTab(tab.id)}
+                  >
+                    <TerminalGlyph size={15} />
+                    {tab.label}
+                  </ContextMenuItem>
+                ))}
+                {paneMenu.tabs.length > 0 && <ContextMenuSeparator />}
+                <ContextMenuItem
+                  disabled={!paneMenu.canNewTab}
+                  onSelect={() => paneMenu.onMoveToTab(null)}
+                >
+                  <Plus size={15} />
+                  {i18n.t("paneMoveNewTab")}
+                </ContextMenuItem>
+              </ContextMenuSubContent>
+            </ContextMenuSub>
+            <ContextMenuSeparator />
+          </>
+        )}
         <ContextMenuItem onSelect={() => onSplit?.("v")}>
           {i18n.t("splitRight")}
         </ContextMenuItem>
@@ -1357,6 +1895,18 @@ export function TerminalView({
         </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>
+    {linkTip && visible && (
+      <div
+        role="tooltip"
+        className="pointer-events-none fixed z-50 max-w-[420px] rounded-[4px] border border-tyba-border-strong bg-tyba-overlay px-2.5 py-1 text-xs text-tyba-text shadow-lg"
+        style={{ left: linkTip.x + 12, top: linkTip.y + 18 }}
+      >
+        <div>{i18n.t(IS_MAC ? "openLinkHintMac" : "openLinkHintOther")}</div>
+        <div className="truncate font-mono text-[11px] text-tyba-text-muted">
+          {parsePathUri(linkTip.uri)?.path ?? linkTip.uri}
+        </div>
+      </div>
+    )}
     </>
   );
 }

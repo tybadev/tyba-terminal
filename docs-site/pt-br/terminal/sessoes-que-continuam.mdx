@@ -1,0 +1,84 @@
+---
+title: "Fechar o app sem matar o terminal"
+sidebarTitle: "Sessões que continuam"
+description: "No macOS e no Linux, fechar o TYBA não encerra o que está rodando. O build, o servidor e o agente no meio do turno seguem vivos e voltam quando você abre o app de novo."
+---
+
+Você fechou o TYBA com um `cargo build` pela metade e um `claude` trabalhando. No macOS e no Linux, **nada disso morre**: os terminais ficam com um processo do TYBA que roda separado da janela, e o app só se desliga deles. Ao abrir o TYBA de novo, cada aba volta como estava — o mesmo processo, a mesma tela, o agente ainda trabalhando ou já com o turno fechado.
+
+O que aconteceu enquanto o app estava fechado entra no histórico de [blocos](/pt-br/terminal/blocos-de-comando) na volta, sem notificação atrasada do que já passou.
+
+## O que continua rodando
+
+| O quê | Ao abrir o TYBA de novo |
+| --- | --- |
+| **Abas da grade** (shell e agente) | Voltam no mesmo lugar, com o processo vivo e a tela como estava. |
+| **Comando no meio** (build, teste, servidor) | Continuou rodando. Se terminou com o app fechado, o bloco aparece fechado. |
+| **Agente no meio do turno** | Continuou trabalhando. O turno fecha normalmente e o Inbox avisa quando ele precisar de você. |
+| **Nós do Orbit** (Agente, Terminal e Processo) | O run fica aberto: o nó volta ao vivo, o turno ou o processo termina, as saídas são gravadas e os nós dependentes rodam. |
+
+Isso vale qualquer que seja a opção em **Configurações → Geral → Ao abrir o TYBA → O que volta**: a opção decide o que fazer com as sessões que morreram, não com as que seguem vivas.
+
+<Tabs>
+<Tab title="macOS">
+Ao dar ⌘Q com algo rodando, o TYBA pergunta antes de sair e conta o que fica: *"2 agentes/comandos continuam rodando e voltam quando você abrir."*
+</Tab>
+<Tab title="Linux">
+Fechar o TYBA não pede confirmação: o app fecha, e o que estava rodando segue vivo do mesmo jeito.
+</Tab>
+</Tabs>
+
+<Note>
+Tudo isso vale quando o processo que segura os terminais está de pé. Se ele não subir, as abas rodam dentro do app e fecham com ele, como antes.
+</Note>
+
+## O que não continua
+
+| Situação | O que acontece |
+| --- | --- |
+| **A máquina reiniciou** (ou desligou) | Os processos acabam junto. As abas voltam conforme **Ao abrir o TYBA → O que volta**, como antes. |
+| **Sessões SSH** | O `ssh` local fecha com o app. Quem segura a sessão é o `tmux` no host: ver [Persistência da sessão](/pt-br/ssh/persistencia). |
+| **Windows** | Os terminais ainda rodam dentro do app: fechar o TYBA encerra o que estava rodando, como antes. |
+| **Mensagens entre agentes do Orbit** | O que estava na fila de conversa entre dois agentes se perde ao fechar o app. O nó avisa. |
+| **Histórico rolado lá para cima** | A tela volta como estava, mas o scrollback antigo não volta inteiro: a saída recente que o processo dos terminais guarda fica só em memória. Os [blocos de comando](/pt-br/terminal/blocos-de-comando) vão para o banco local, com os segredos de padrão conhecido redigidos. |
+
+## Como encerrar tudo
+
+Com o processo dos terminais de pé, fechar o app não mata nada. Para encerrar de verdade:
+
+- **Uma sessão:** feche a aba (ou o pane). É o que sempre encerrou o processo.
+- **Todas de uma vez, no macOS:** menu **Tyba → Encerrar todas as sessões…**, logo acima de "Encerrar o Tyba". O TYBA confirma quantas sessões vai encerrar; o botão padrão é **Cancelar**, e só o clique em **Encerrar** encerra.
+
+O que o "Encerrar todas as sessões" faz:
+
+- Os runs do Orbit param (como o ■ de cada um), e nenhum agente vai para o "Retomar".
+- As abas da grade **ficam no lugar**, mostrando como terminaram. A aba de shell oferece **Abrir shell** para começar um novo.
+- **Sessões SSH ficam de fora**: o `tmux` segue no host. Para encerrar uma delas, feche a aba.
+
+<Note>
+No Linux ainda não há barra de menu, então esse item não existe lá. Para encerrar, feche as abas.
+</Note>
+
+## Sessões numa versão anterior
+
+Quando o TYBA é atualizado para uma versão nova com sessões rodando, elas seguem vivas na versão anterior, mas não voltam na nova. Ao abrir, o TYBA avisa com o diálogo **"Sessões numa versão anterior"** e pergunta se você quer encerrá-las:
+
+- **Deixar rodando** (o padrão): elas seguem como estão. A aba de cada uma fica com a faixa *"Esta sessão segue rodando numa versão anterior do TYBA e não volta nesta."* e um botão **Encerrar** só para ela.
+- **Encerrar**: o TYBA encerra todas elas.
+
+O "Encerrar todas as sessões…" do menu também conta e encerra as da versão anterior.
+
+<Warning>
+Um agente que ficou na versão anterior **não vai para o "Retomar"** enquanto estiver vivo lá: retomar a conversa abriria um segundo agente na mesma conversa. Encerre a sessão antiga primeiro.
+</Warning>
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Usando o terminal" icon="terminal" href="/pt-br/terminal/usando-o-terminal">
+    Abas, panes e o que o terminal faz por você.
+  </Card>
+  <Card title="Persistência da sessão SSH" icon="server" href="/pt-br/ssh/persistencia">
+    O tmux no host e o que sobrevive a quê.
+  </Card>
+</CardGroup>

@@ -1,0 +1,79 @@
+/* Tela cheia de Git: entra deslizando da direita; o conteúdo de cada seção
+   entra na direção do trilho. Com "reduzir movimento", só fade. */
+
+@keyframes tyba-git-screen-in {
+  from { transform: translateX(100%); }
+  to { transform: none; }
+}
+@keyframes tyba-git-screen-out {
+  from { transform: none; }
+  to { transform: translateX(100%); }
+}
+@keyframes tyba-git-in-up {
+  from { opacity: 0; transform: translateY(18px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes tyba-git-in-down {
+  from { opacity: 0; transform: translateY(-18px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes tyba-git-in-left {
+  from { opacity: 0; transform: translateX(28px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes tyba-git-in-right {
+  from { opacity: 0; transform: translateX(-28px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes tyba-git-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.tyba-git-screen { animation: tyba-git-screen-in 340ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.tyba-git-screen[data-exiting="true"] { animation: tyba-git-screen-out 260ms cubic-bezier(0.4, 0, 1, 1) both; }
+.tyba-git-in-up { animation: tyba-git-in-up 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.tyba-git-in-down { animation: tyba-git-in-down 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.tyba-git-in-left { animation: tyba-git-in-left 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.tyba-git-in-right { animation: tyba-git-in-right 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .tyba-git-screen,
+  .tyba-git-screen[data-exiting="true"],
+  .tyba-git-in-up,
+  .tyba-git-in-down,
+  .tyba-git-in-left,
+  .tyba-git-in-right { animation: tyba-git-fade 120ms both; }
+  .tyba-git-screen[data-exiting="true"] { animation-direction: reverse; }
+}
+
+/* Markdown de PR e comentário (conteúdo de terceiro, sem HTML cru): compacto,
+   no texto do cartão do quadro GitPrDetail (`.q-card`: 13px/20px, fonte da UI). */
+.files-markdown.tyba-md-compact { padding: 0; font-family: inherit; font-size: 13px; line-height: 20px; }
+.files-markdown.tyba-md-compact h1,
+.files-markdown.tyba-md-compact h2 { font-size: 14px; border-bottom: 0; padding-bottom: 0; margin: 12px 0 4px; }
+.files-markdown.tyba-md-compact h3,
+.files-markdown.tyba-md-compact h4,
+.files-markdown.tyba-md-compact h5,
+.files-markdown.tyba-md-compact h6 { font-size: 12.5px; margin: 10px 0 4px; }
+.files-markdown.tyba-md-compact p,
+.files-markdown.tyba-md-compact ul,
+.files-markdown.tyba-md-compact ol { margin: 4px 0; }
+.files-markdown.tyba-md-compact > :first-child { margin-top: 0; }
+.files-markdown.tyba-md-compact > :last-child { margin-bottom: 0; }
+
+/* Carregamento (feature carregamento): o filamento corre só enquanto há
+   trabalho real. Com "reduzir movimento", parado. */
+@keyframes tyba-load-flow {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+.tyba-load-filament {
+  height: 2px;
+  background: var(--tyba-filament);
+  background-size: 200% 100%;
+  animation: tyba-load-flow 1.6s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tyba-load-filament { animation: none; }
+}

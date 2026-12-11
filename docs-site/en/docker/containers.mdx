@@ -1,19 +1,22 @@
 ---
 title: "Containers"
-description: "The containers panel: turning it on, listing, logs, shell, remove and compose. Requires Docker on the machine."
+description: "The Docker screen: turning it on, listing, logs, shell, files, stop, remove and compose. Requires Docker on the machine."
 ---
 
-The containers panel lists what is running, opens a container's **logs** and **shell** in tabs, and gives you **compose up/down/restart** per project. It is not a stub — it is the whole panel.
+The Docker screen lists the containers, opens each one's **logs**, **shell**, **files** and **details** right there, and gives you **compose up/down/restart** per project. It covers the tabs and the shell, like the Git screen; `Esc` goes back.
+
+{/* PRINT: docker-tela-containers — Docker screen on the Containers section: list on the left with 3 fictitious containers (api, postgres, redis; 2 running, 1 stopped), "api" selected with the Logs/Shell/Files/Details segmented control on Logs and a few fictitious log lines; Containers/Compose/Images/Volumes rail on the right
+<Frame>![Docker screen on the Containers section, with a container selected on its logs](/images/v2/docker-tela-containers.png)</Frame> */}
 
 ## Turning the integration on
 
 <Warning>
-**The integration ships OFF by default.** It lives in **Settings → Code → Docker integration**.
+**The integration ships OFF by default.** It lives in **Settings → Integrations → Connected to TYBA → Docker**.
 </Warning>
 
-With the toggle on, a **Docker icon appears in the header** with a status dot: green when a container is running, red when Docker isn't responding. Clicking it opens the panel.
+With the toggle on, a **Docker icon appears in the header** with a status dot: green when a container is running, red when Docker isn't responding. Clicking it opens the Docker screen.
 
-Off, there is no icon and no panel.
+Off, there is no icon and no screen.
 
 ## Requirements
 
@@ -28,52 +31,67 @@ TYBA looks for the `docker` binary in this order:
 | `~/.docker/bin/docker` |
 
 <Note>
-With no binary, or with the daemon stopped, the panel doesn't make anything up: it says **"Docker is not responding"**. On macOS it also offers an **"Open Docker Desktop"** shortcut — on other platforms, bringing Docker up is on you.
+With no binary, or with the daemon stopped, the screen doesn't make anything up: it says **"Docker unavailable"**. On macOS it also offers an **"Open Docker"** button — on other platforms, bringing Docker up is on you.
 </Note>
+
+## The sections
+
+The rail on the right has four sections:
+
+| Section | What it shows |
+| --- | --- |
+| **Containers** | The list, with a filter, and the chosen container in Logs, Shell, Files and Details. |
+| **Compose** | The compose projects, with each one's actions. |
+| **Images** | Repository, tag, size and date. Read-only. |
+| **Volumes** | Name, driver and mount point. Read-only. |
 
 ## The list
 
-Containers come **grouped by compose project**, and whatever belongs to no project falls under **"loose"**.
+The containers of the compose project **in the session's folder** come first; then the rest. **Filter containers** searches by name. Stopped ones show up too, with why they exited (*exited with 1*, *out of memory*) and how long ago; running ones show CPU and memory use.
 
-- **Running first**, then by name.
-- **Stopped ones appear too** — but they stay collapsed behind an "N stopped — show".
-- Each group shows the count of what's up.
+When the session's folder is a compose project, the header gains **Start all** and **Stop all** for its containers. **Stop all** asks for confirmation; nothing is removed.
 
-## Logs and shell
+The list refreshes every 3 seconds (15 on [remote](/en/docker/remote-docker)).
 
-Each becomes **a tab**.
+## Logs, shell, files and details
 
-**Logs** follows the output (`-f`) starting from the last 200 lines.
+Pick a container and switch between the four views in the segmented control above it.
 
-**Shell** tries the good shell and falls back to whatever exists:
+**Logs** follows the output (`-f`) starting from the last 1000 lines.
 
-```bash
-command -v bash >/dev/null && exec bash || exec sh
-```
+**Shell** opens a `docker exec` inside the screen itself, with a blue strip on top: *"You are inside the container … — commands run there, not on your machine."* It tries the good shell and falls back to whatever exists: **`bash` if the container has it, `sh` if it doesn't.** An Alpine container isn't left without a shell. If the shell exits, **Open another shell** opens it again.
 
-In other words: **`bash` if the container has it, `sh` if it doesn't.** An Alpine container isn't left without a shell.
+**Files** browses the container's file system, **read-only**.
 
-## Remove
+**Details** shows id, image, state, start time, ports, directory and mounts. Environment variables are left out: that's where secrets live.
 
-**Removal is a red action: it asks for confirmation in two clicks.** The first click arms the button, the second executes. There is no dialog, but there is also no way to remove something by accident with a single click.
+Shell and Files only work while the container is running.
 
-## Compose
-
-When the group is a compose project and its folder **exists on this machine**, the header gains the project's actions:
+## Stop, restart and remove
 
 | Action | Behavior |
 | --- | --- |
-| **Up** | `compose up -d`. Straight through. |
-| **Restart** | `compose restart`. Straight through. |
-| **Down** | Destructive: **asks for confirmation in two clicks**, like remove. |
-| **Open the project folder** | Opens in your file manager. |
-| **Open the compose file** | Only appears when the file is genuinely reachable. |
+| **Restart** | Straight through. |
+| **Stop** | Asks for confirmation in a dialog. |
+| **Remove** | Only shows on a **stopped** container. Red action: asks for confirmation in a dialog — `docker rm`, named volumes stay. |
+
+## Compose
+
+The **Compose** section lists the projects. **Hide stopped** hides the ones with nothing running. Pick a project and you see its services and the actions:
+
+| Action | Behavior |
+| --- | --- |
+| **compose up** | `compose up -d`. Straight through. |
+| **compose restart** | `compose restart`. Straight through. |
+| **compose down** | Destructive: **asks for confirmation in a dialog** before stopping and removing the project's containers. |
+| **Open project** | Opens a TYBA session in the project folder — or goes to the one already open there. |
+| **View `compose.yml`** | Opens the compose file in a read-only tab. Only enabled when the file is genuinely reachable. |
+
+The command's output shows below while it runs.
 
 ### When the path isn't from this machine
 
-A container reports the path **of the environment it came up in**, which isn't always yours. When TYBA looks at the path and it isn't here — or it is, but with no read permission — it **says so and shows the path**, instead of offering a button that would open nothing.
-
-That is why the compose actions only appear for a project whose folder TYBA can actually see.
+A container reports the path **of the environment it came up in**, which isn't always yours. When TYBA looks at the path and it isn't here — or it is, but with no read permission — it **says so and shows the path**, and the actions stay off, instead of a button that would open nothing.
 
 <Note>
 On a **remote** target this check is skipped on purpose: the remote host's path doesn't exist on this machine, and flagging it would just be a broken link. That's why the compose actions **don't work remotely** — see [Remote Docker](/en/docker/remote-docker).
@@ -83,7 +101,7 @@ On a **remote** target this check is skipped on purpose: the remote host's path 
 
 <CardGroup cols={2}>
   <Card title="Remote Docker" icon="cloud" href="/en/docker/remote-docker">
-    The same panel pointed at an SSH host.
+    The same screen in an SSH session.
   </Card>
   <Card title="Hosts and groups" icon="hard-drive" href="/en/ssh/hosts-and-groups">
     The registry that makes the remote target exist.

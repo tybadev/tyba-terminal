@@ -18,6 +18,9 @@ Também pelo **botão direito no terminal** → *Buscar no terminal*.
 
 A caixa aparece no canto superior direito do painel. A busca é **do painel** — cada terminal tem o histórico dele, e a busca só enxerga aquele.
 
+{/* PRINT: busca-no-terminal — caixa de busca aberta no canto de um pane de shell, com o termo `ERR_TIMEOUT` e o contador 3/17, os resultados marcados nas cores do tema; log fictício de ~/projetos/api
+<Frame>![Busca no terminal](/images/v2/busca-no-terminal.png)</Frame> */}
+
 ## Navegar
 
 | Tecla | O que faz |
@@ -70,7 +73,7 @@ Se o que você precisa achar é de meia hora e mil comandos atrás, o lugar de p
 | --- | --- |
 | **Outros painéis** | Cada painel tem o seu buffer. A busca é só do painel ativo. |
 | **Sessões fechadas** | Fechou o painel, foi. |
-| **O histórico de antes de reabrir o app** | O processo local não sobrevive ao fechamento do TYBA: a sessão volta, o buffer não. **Painel SSH é a exceção** — o shell remoto continua vivo e o reattach traz o buffer junto ([persistência](/pt-br/ssh/persistencia)). |
+| **O histórico de antes de reabrir o app** | No macOS e no Linux o processo [continua vivo](/pt-br/terminal/sessoes-que-continuam) e a tela volta como estava, mas o scrollback antigo não volta inteiro. No Windows a sessão volta e o buffer não. **Painel SSH é a exceção** — o shell remoto continua vivo e o reattach traz o buffer junto ([persistência](/pt-br/ssh/persistencia)). |
 | **Regex** | Não há toggle de regex, "só palavra inteira" ou "diferenciar maiúsculas" na caixa. É busca de texto. |
 
 ## Veja também

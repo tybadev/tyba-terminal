@@ -1,0 +1,143 @@
+---
+title: "TYBA CLI"
+description: "The `tyba` command lets an agent (or you) list panes, read what showed up in them, run a command in a new tab, follow what changes, and message another agent."
+---
+
+Every TYBA pane has the `tyba` command on its `PATH`. It talks to the **running** app: with TYBA closed, the CLI exits with code 4. On macOS and Linux the terminals [keep running](/en/terminal/sessions-keep-running) while the app is closed, but the CLI only reaches them again once you open TYBA.
+
+| Command | What it does |
+| --- | --- |
+| `tyba ls` | Lists workspaces and panes, with each agent's state |
+| `tyba whoami` | Tells which pane you are in: session, workspace, folder, and whether it still exists |
+| `tyba capture <pane> [--trim] [--unwrap]` | Shows what appeared in the pane, with secrets already redacted |
+| `tyba run [--wait] [--split] [--cwd <dir>] -- <command>` | Opens a tab with a shell and runs the command in it |
+| `tyba wait <pane> [--for <duration>]` | Waits for the command running in the pane to finish and exits with its code |
+| `tyba events` | Prints one line per change: pane opened, closed, agent changed state |
+| `tyba focus <pane>` | Moves focus to the pane |
+| `tyba close <pane>` | Closes the pane, like the app's × |
+| `tyba resize <pane> <N>` | The pane takes N% (10 to 90) of the split around it |
+| `tyba swap <pane> <pane>` | Swaps the two panes' places; focus stays in the same tab |
+| `tyba move <pane> <side> <other> [N]` | Moves the pane to one side (`left`, `right`, `up`, `down`) of another, keeping its process |
+| `tyba focus --left` (`--right`, `--up`, `--down`, `--back`) | Focuses the neighbor in that direction, or goes back to the previous focus |
+| `tyba zoom <pane>` | Maximizes the pane in its tab, like `⌘⇧↩` (again to restore) |
+| `tyba send <pane> <text>` | Sends the text to the pane's agent while it is idle, waiting for you |
+
+Every command accepts `--json` with stable fields: new versions only add.
+
+## Picking the pane
+
+`<pane>` accepts, in this order: the full id, the label, the position in `tyba ls` (1, 2, 3…), or the end of the id. If more than one pane matches, the CLI exits with code 3 and does nothing.
+
+Inside a pane, `TYBA_PANE` and `TYBA_SESSION` tell which one it is, and `tyba whoami` shows where it is:
+
+```bash
+tyba whoami
+pane       e5f6a7b8-…
+sessão     e5f6a7b8-…
+workspace  api
+rótulo     zsh
+pasta      /projects/api
+```
+
+If the `TYBA_PANE` pane no longer exists in the running TYBA, `whoami` says so and exits with code 3. Outside a pane, it exits with 2.
+
+## `tyba capture`
+
+```bash
+tyba capture 2 --lines 40 --trim --unwrap
+```
+
+Prints the pane's scrollback line by line, as it appears on screen, with secrets already redacted. `--lines N` keeps the last N lines. `--trim` drops the blank lines at the end (the part of the screen below the cursor). `--unwrap` joins the lines the terminal broke only because they ran out of width; a real line break stays separate. A line where redaction hid a secret always comes out whole.
+
+## `tyba run`
+
+```bash
+tyba run --wait -- 'cargo test 2>&1 | tail -20'
+```
+
+Opens a new tab, waits for the shell to be ready and types the command. With `--wait`, it waits for the command to finish, prints its output and exits with its code, just like `ssh` and `docker run`. Use `--cwd <dir>` to pick the tab's folder: **without it, the command does not inherit the folder you called it from** — to run where you are, pass `--cwd "$PWD"` (a relative path works, from the current folder). With `--split`, instead of a tab it splits your pane side by side, and focus stays on your pane.
+
+You see the command running in the tab, and the caller gets the result.
+
+## `tyba wait`
+
+```bash
+tyba wait 2 --for 10m
+```
+
+Waits for the command running in the pane to finish and exits with its code, like `run --wait`, but in a pane that already exists. If the shell is already at the prompt, it exits right away with the last command's code, or with 0 if nothing has run yet. `--for` caps the wait (`30s`, `5m`, `1h`, `500ms`; a bare number is seconds): when time runs out it exits with code 124 and the command keeps running. It works in bash or zsh panes, where TYBA knows when a command ends.
+
+## `tyba events`
+
+```bash
+tyba events
+abriu    a1b2c3d4  zsh  [shell]
+agente   e5f6a7b8  claude · esperando você
+fechou   a1b2c3d4
+```
+
+Keeps running until you press Ctrl-C or the app closes. It only writes when something changes, so sitting still is normal. The initial state comes from `tyba ls`, and the app reports each change the moment it happens: one that comes and goes shows up twice. With `--json`, each line carries `seq` (counts without gaps within the connection) and `revision` (goes up with every change in the app). If the CLI can't keep up, it rereads the state and carries on; lines from that reread have no `seq`.
+
+## `tyba send`
+
+```bash
+tyba send 2 'run the tests and tell me if they pass'
+entregue a e5f6a7b8-…
+```
+
+Delivers the text to the pane's Claude Code or Codex and waits up to 10 seconds for the agent to start its turn. If it doesn't, it exits with code 1.
+
+`run` and `send` accept `--idempotency-key <key>`: repeating the same request with the same key within 10 minutes returns the first answer instead of typing again. Useful for an agent that retries after a timeout.
+
+## `tyba focus`, `close` and `resize`
+
+```bash
+tyba resize 2 30
+```
+
+They do what a click, the × and dragging the divider do in the app. `close` refuses a pane whose agent is running or waiting for you, which the app would ask about before closing: close that one in the app. `resize` exits with 1 if the pane is alone in its tab.
+
+`move` takes the pane, with its process, next to another one, even in another tab; where it left closes like the × (a tab left empty closes), but it refuses to take the last pane out of a workspace. The optional `N` is how much it takes there. `focus --left` (and the other directions) goes to the nearest neighbor on that side, without wrapping around; `--back` returns to the pane that had focus before.
+
+## Security
+
+The CLI goes through the same guard rail as agents:
+
+- **`run` and `send` refuse** what the guard rail refuses: merging and approving PRs, and disabling the `pre-push` hook (`--no-verify`, `core.hooksPath`, `GIT_CONFIG_*`).
+- **The `run` shell starts with TYBA's `pre-push` hook**, like an agent session. Pushing to main or master is refused.
+- **`run` and `send` take a single line**, with no TAB and no control characters.
+- **`send` only writes to an idle agent waiting for you.** It refuses:
+  - a plain shell, which has no hook. To run a command, use `tyba run`;
+  - an agent that is working or showing a permission prompt. The CLI never approves anything;
+  - an agent that is suspended (Ctrl-Z), in the background, or behind another program;
+  - text that starts with `!` (it becomes a shell command in the agent) or `/` (slash commands), or that is just `exit` or `quit`.
+- **`capture`, `run --wait` and `events` only return redacted text.** Keys and tokens come out masked.
+- **The socket only accepts connections from your user**, checked by the operating system.
+
+<Warning>
+Any program running as your user can call the CLI, including an agent in another pane. It can read the panes, already redacted, and open tabs. The guard rail above is what keeps those calls from turning into a merge or a push to main.
+</Warning>
+
+## Teaching the agent to use it
+
+```bash
+tyba skill install
+```
+
+Claude Code and Codex running in a TYBA pane already start the session knowing this: TYBA tells them which pane they are in and that `tyba whoami` and the skill exist.
+
+`tyba skill install` installs the skill into whichever of Claude Code and Codex are on the machine (`~/.claude/skills/tyba` and `~/.codex/skills/tyba`, or `CLAUDE_CONFIG_DIR` and `CODEX_HOME`). Run it again after updating TYBA, so the skill matches the version. A `SKILL.md` you wrote yourself there is never overwritten. `tyba skill` only prints the skill.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | ok |
+| 1 | failure (or refused by the guard rail) |
+| 2 | invalid usage |
+| 3 | pane not found or ambiguous |
+| 4 | TYBA is not running |
+| 124 | the `wait --for` time ran out |
+| 130 | interrupted |
+
+With `run --wait` and `wait`, the code is the command's.

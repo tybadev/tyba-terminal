@@ -3,63 +3,72 @@ title: "Editar archivos"
 description: "Editar y guardar en el panel, sin pisar lo que el agente tocó."
 ---
 
-Leer el archivo es la mitad del loop; la otra mitad es el ajuste quirúrgico — cambiar una línea, corregir un nombre, sacar un `console.log` que dejó el agente. Eso lo hacés directo en el panel, sin abrir ningún editor.
+Leer el archivo es la mitad del ciclo; la otra mitad es el ajuste quirúrgico — cambiar una línea, corregir un nombre, sacar un `console.log` que dejó el agente. Eso lo haces directo en la pantalla de Archivos, sin abrir ningún editor.
 
 ## Editar y guardar
 
-El viewer abre para leer. Para tocar algo, entrás en modo edición a propósito.
-
 <Steps>
-  <Step title="Hacé clic en Editar">
-    El botón está en el header del viewer. El archivo se convierte en un editor de código de verdad — highlighting, selección múltiple, lo que esperás.
+  <Step title="Abre el archivo">
+    El código abre directo en un editor de verdad — con highlight, selección múltiple, lo que esperas. El Markdown abre renderizado; para tocarlo, haz clic en **Edit** arriba (**Preview** vuelve).
   </Step>
-  <Step title="Hacé el cambio">
-    El markdown sigue abriendo renderizado por defecto; entrar en modo edición es una elección tuya, no pasa solo cuando hacés clic en el archivo.
+  <Step title="Haz el cambio">
+    Un punto en la pestaña marca que hay cambios sin guardar. Editar una pestaña en vista previa la fija.
   </Step>
-  <Step title="Guardá con ⌘S">
-    El contenido va al disco al toque.
+  <Step title="Guarda con ⌘S">
+    `⌘S` en macOS, `Ctrl+S` en Windows y Linux — o el botón **Save** arriba del editor. El contenido va al disco en el acto.
   </Step>
 </Steps>
+
+El pie del editor muestra el conteo de errores y avisos del [language server](/es/archivos/language-server), la posición del cursor (`Ln 12, Col 8`), la codificación, el fin de línea y el lenguaje.
 
 ## Guardar no pisa al agente
 
-Acá está la parte que importa, porque estás editando archivos que un agente también puede estar tocando al mismo tiempo.
+Esta es la parte que importa, porque estás editando archivos que un agente también puede estar tocando al mismo tiempo.
 
-Cuando guardás, TYBA chequea si el archivo en disco sigue siendo el mismo que empezaste a editar. Si el agente lo cambió en el medio, el guardado **se frena y te avisa**, en vez de pasar por encima de lo que escribió el agente. Vos decidís qué hacer con las dos versiones — nada se pierde en silencio.
+TYBA comprueba si el archivo en disco sigue siendo el mismo que empezaste a editar. Si el agente lo cambió en el medio, aparece una franja ámbar arriba del editor — *The file changed on disk since you opened it.* — y guardar **no pasa por encima** de lo que escribió el agente. Tú decides:
+
+| Botón | Qué hace |
+| --- | --- |
+| **View diff** | Muestra lado a lado lo que está **en disco** y lo que estás **editando**. |
+| **Reload** | Descarta tu edición y carga la versión del disco. |
+| **Overwrite** | Graba tu versión encima, a propósito. |
 
 <Note>
-Sin esta guarda, los dos (vos y el agente) escribiendo en el mismo archivo terminaría con uno borrando al otro sin que nadie se dé cuenta. El aviso es molesto a propósito: es lo que evita la pérdida.
+Sin esa protección, ustedes dos (tú y el agente) escribiendo en el mismo archivo terminarían con uno borrando al otro sin que nadie se diera cuenta. El aviso es molesto a propósito: es lo que impide la pérdida.
 </Note>
+
+{/* PRINT: conflito-ao-salvar — editor de la pantalla de Archivos con `src/pedidos.ts` cambiado, la franja ámbar "The file changed on disk since you opened it." con View diff, Reload y Overwrite, y el pie con "0 errors · 1 warning · Ln 12, Col 8"
+<Frame>![Conflicto al guardar](/images/v2/conflito-ao-salvar.png)</Frame> */}
 
 ## Crear, renombrar, borrar
 
-Las operaciones de archivo están en el menú contextual del árbol (clic derecho) y en los atajos:
+- **Crear**: **New file** y **New folder** están en la barra superior de la pantalla. El nombre se escribe directo en el árbol.
+- **Renombrar**: pasa el ratón por el archivo y usa **Rename**.
+- **Borrar**: **Move to Trash**, en la misma fila. En tu computadora el archivo va a la Papelera del sistema, no desaparece para siempre — se puede recuperar si te equivocaste. Una carpeta con contenido pide confirmación antes.
 
-- **Crear** archivo o carpeta.
-- **Renombrar.**
-- **Borrar** — en tu computadora, el archivo va a la Papelera del sistema, no desaparece para siempre. Se puede recuperar si te equivocaste.
+## Encontrar un archivo por nombre
 
-## Encontrar archivos por nombre
-
-En un proyecto grande, navegar el árbol a clics es lento. El fuzzy finder lo resuelve: escribís un pedazo del nombre y lo encuentra.
+En un proyecto grande, navegar el árbol a clics es lento. Hay dos formas de encontrar por nombre:
 
 <Steps>
-  <Step title="Abrí con ⌘P (o ⌘E)">
-    Se abre un campo de búsqueda por encima del panel.
+  <Step title="Ábrelo con ⌘E">
+    `⌘E` en macOS, `Ctrl+Alt+E` en Windows y Linux. La [paleta de comandos](/es/interfaz/paleta-de-comandos) se abre en el modo **Files**, con el campo *Search file by name…*.
   </Step>
-  <Step title="Escribí parte del nombre">
-    No hace falta que sea el principio ni que esté bien escrito: `usrctrl` encuentra `UserController.ts`. Los resultados filtran a medida que escribís.
+  <Step title="Escribe parte del nombre">
+    No tiene que ser el principio ni estar bien: `usrctrl` encuentra `UserController.ts`. Los resultados se filtran mientras escribes.
   </Step>
-  <Step title="Enter lo abre en el viewer">
-    El archivo elegido abre a la derecha, como si le hubieras hecho clic en el árbol.
+  <Step title="Enter lo abre en la pantalla de Archivos">
+    El archivo elegido abre en una pestaña del editor, como si hubieras hecho clic en él en el árbol.
   </Step>
 </Steps>
 
-La búsqueda es **por nombre de archivo**, no por contenido. Buscar dentro de los archivos es laburo del `grep` en la terminal — la terminal es el producto, y el panel no lo duplica.
+La otra es el campo **Filter files**, arriba del árbol, que filtra por nombre sin salir de la pantalla.
+
+Para buscar **dentro** de los archivos, usa la sección **Search project**, en el riel de la pantalla: encuentra texto en los archivos que git rastrea y abre el resultado ya en la línea.
 
 ## El gutter de diff
 
-Mientras editás un archivo versionado, una franja fina en el margen izquierdo marca, línea por línea, lo que cambió respecto de git: agregado, cambiado, borrado. Es el mismo diff que abre el `±` a pantalla completa, solo que inline, al lado de la línea que estás tocando — para que veas el tamaño de tu cambio sin salir del editor.
+Mientras editas un archivo versionado, una franja fina en el margen izquierdo marca, línea por línea, lo que cambió respecto a git: añadido, modificado, eliminado. Es el mismo diff que **Diff with HEAD** abre a pantalla completa, solo que inline, al lado de la línea que estás tocando — para que veas el tamaño de tu ajuste sin salir del editor.
 
 ## Siguiente
 

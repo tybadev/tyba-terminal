@@ -2,11 +2,15 @@ import { describe, expect, test } from "bun:test";
 
 import type { SessionCommand } from "./ipc";
 import {
+  agentCommandsFromRegex,
+  agentRegexFromCommands,
   DEFAULT_RICH_INPUT,
   atQuery,
   enterAction,
   insertToken,
   parseRichInputPref,
+  richInputToAutoOpen,
+  richInputToUndismiss,
   richInputVisibility,
   shouldShowRichInput,
 } from "./richInput";
@@ -228,5 +232,65 @@ describe("shouldShowRichInput — camadas de confiança e conveniência", () => 
     expect(
       shouldShowRichInput({ type: "shell" }, false, DEFAULT_RICH_INPUT),
     ).toBe(false);
+  });
+});
+
+describe("richInputToUndismiss (por sessão: a ativa e as do nó)", () => {
+  const commands: Record<string, string | null> = { grid: "claude", node: "codex" };
+  const commandOf = (id: string) => commands[id] ?? null;
+
+  test("volta só a sessão cujo comando mudou desde o fechar", () => {
+    const dismissed = new Set(["grid", "node"]);
+    // O nó fechou com o claude e agora roda o codex; a grade segue no mesmo.
+    const at = { grid: "claude", node: "claude" };
+    expect(richInputToUndismiss(["grid", "node"], dismissed, at, commandOf)).toEqual(["node"]);
+  });
+
+  test("sessão fora da lista ou não fechada não volta", () => {
+    expect(richInputToUndismiss(["grid"], new Set(["node"]), { node: "x" }, commandOf)).toEqual([]);
+    expect(richInputToUndismiss(["node"], new Set(), {}, commandOf)).toEqual([]);
+  });
+});
+
+describe("richInputToAutoOpen", () => {
+  const eligible = (id: string) => id !== "plain";
+
+  test("desligado na preferência: nenhuma", () => {
+    expect(richInputToAutoOpen(["node"], { autoOpenOnStart: false }, eligible, new Set())).toEqual([]);
+  });
+
+  test("uma vez por sessão, só as elegíveis", () => {
+    const pref = { autoOpenOnStart: true };
+    expect(richInputToAutoOpen(["grid", "node", "plain"], pref, eligible, new Set(["grid"]))).toEqual([
+      "node",
+    ]);
+  });
+});
+
+describe("Comandos de agente como lista", () => {
+  test("vazio é o padrão do core, mostrado como lista", () => {
+    expect(agentCommandsFromRegex("")).toBe("claude, codex, gemini");
+  });
+
+  test("lista simples sai da regex e volta para ela", () => {
+    expect(agentCommandsFromRegex("^(claude|aider)\\b")).toBe("claude, aider");
+    expect(agentRegexFromCommands("claude, aider")).toBe("^(claude|aider)\\b");
+    expect(agentCommandsFromRegex(agentRegexFromCommands("claude, my.agent"))).toBe(
+      "claude, my.agent",
+    );
+  });
+
+  test("a lista de fábrica volta a ser vazio, e vazio também", () => {
+    expect(agentRegexFromCommands("claude, codex, gemini")).toBe("");
+    expect(agentRegexFromCommands("  ")).toBe("");
+  });
+
+  test("ponto do nome é escapado: não casa qualquer letra", () => {
+    expect(agentRegexFromCommands("my.agent")).toBe("^(my\\.agent)\\b");
+  });
+
+  test("regex que não é lista fica crua dos dois lados", () => {
+    expect(agentCommandsFromRegex("^(claude|codex).*--yolo")).toBeNull();
+    expect(agentRegexFromCommands("^(claude|codex).*--yolo")).toBe("^(claude|codex).*--yolo");
   });
 });

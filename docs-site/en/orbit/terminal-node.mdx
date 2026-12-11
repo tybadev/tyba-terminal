@@ -1,0 +1,80 @@
+---
+title: "Terminal node"
+description: "A real shell on the canvas, open right away, with no ▶. The claude or codex you type in it gets the Orbit tools and builds the rest of the graph."
+---
+
+The Terminal node is the same terminal as a tab, only on the canvas: per-command blocks, the TYBA line, your shell and your env. The difference is what happens when you type `claude` or `codex` in it.
+
+{/* PRINT: orbit-terminal-node — a Terminal node open in /projetos/api with `claude` running, two nodes it created linked by dashed lines (an Agent and a Note "Plan" linked by plan), the bottom strip on **Live** with *closes when the last Terminal closes*
+<Frame>![A Terminal node with the typed claude and the nodes it created](/images/v2/orbit-terminal-node.png)</Frame> */}
+
+## Open it
+
+**Terminal** (`T`) in the Orbit toolbar, or from the palette. TYBA asks **"Where should this terminal run?"** and the node is born **already open** in that folder. Without a folder, no node is created.
+
+A saved Terminal **never opens by itself**: when you reopen the graph it shows up closed, with **Open**. To close it: **⋯ → Close**, `exit` in the shell, delete the node, or **■ Stop**. Closing ends the shell and everything it left running in the background.
+
+The Terminal doesn't take part in ▶ Run: it only opens by your hand.
+
+## The typed agent orchestrates
+
+On macOS and Linux, the `claude` or `codex` you type **inside the node's shell** gets the Orbit tools. It can:
+
+- create nodes (agents, processes, notes, browsers) and connect them, up to 30 per session;
+- write its plan to a note, connected to the Terminal by **plan**;
+- open and control a browser, on local addresses only;
+- read and write the note connected by **memory**;
+- read the messages other agents sent by **talks**.
+
+What it creates starts right away. An agent it creates doesn't create others. Quitting `claude` closes nothing: the shell and the nodes stay, and running `claude` again comes back with the tools.
+
+<Note>
+The typed agent stays free, with its own permission prompt, and the Codex sandbox and approval you configured. TYBA only adds the tools. In a regular Terminal tab none of this exists: a `claude` typed there gets no tools.
+</Note>
+
+<Warning>
+On Windows, the node opens the shell, but the agent typed in it doesn't get the Orbit tools.
+</Warning>
+
+## The live session
+
+Opening a Terminal opens a **live session** of the graph. The bottom strip shows **Live** and its nodes instead of "Run #N", with the hint *"closes when the last Terminal closes"*.
+
+- **Several Terminals:** a second Terminal joins the same live session. Closing one ends only its shell and the nodes it created.
+- **▶ with a Terminal open:** runs the graph's saved nodes inside the same session, without touching the shells. What already finished runs again; what is running stays.
+- **The end:** when the last Terminal closes (or on ■), the nodes created in the session stop and leave the canvas.
+- **Keep:** on a node the agent created, **Keep** saves it into the graph as a regular node; **Keep all** saves every node that agent created. Keep saves the node, stopped. It doesn't keep it running.
+
+A saved agent connected to a Terminal **doesn't start** when you open the Terminal: it only runs on ▶.
+
+## Terminal connections
+
+| Connection | Direction | What it does |
+| --- | --- | --- |
+| **memory** | Terminal → Note | The typed agent reads and writes the note. Always the current saved text. |
+| **talks ⇄** | Agent → Terminal | An agent of the live session sends the Terminal a message. |
+| **plan**, **controls** | Terminal → Note, Browser | Created by the typed agent. |
+
+The Terminal **doesn't accept context**: a note reaches it only through memory.
+
+Talks are never typed into the shell. They wait in a queue, and the node shows how many:
+
+- with `claude` running: *"2 from Reviewer · claude reads them with orbit_inbox"*;
+- without an agent: *"2 from Reviewer · type claude to read"*.
+
+The [composer](/en/orbit/composer) doesn't write to the Terminal: write in the shell itself.
+
+## Quitting with a Terminal open
+
+On macOS and Linux, a Terminal open on ⌘Q **comes back live** when you reopen TYBA, in the same live session, with the typed agent and its tools. If the graph's variables changed since it opened, the node says so (**variables**). See [Sessions that keep running](/en/terminal/sessions-keep-running).
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Orbit" icon="orbit" href="/en/orbit/overview">
+    Nodes, ▶ Run and the canvas shortcuts.
+  </Card>
+  <Card title="Connections" icon="share-2" href="/en/orbit/connections">
+    Talks, memory and the rest of what connects nodes.
+  </Card>
+</CardGroup>

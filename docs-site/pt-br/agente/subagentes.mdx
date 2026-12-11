@@ -1,53 +1,59 @@
 ---
 title: "Subagentes"
 sidebarTitle: "Subagentes"
-description: "Ver a árvore de subagentes de uma sessão do Claude Code em tempo real."
+description: "A gaveta da sessão de agente: os subagentes ao vivo, a fila de prompts e o resumo do turno."
 ---
 
-Quando o Claude Code delega trabalho a um subagente, o TUI dele mostra só um spinner girando — algo está rodando, mas não dá para saber o quê. No TYBA a sessão mostra o que está por trás: o painel **Agentes** lista cada subagente assim que ele nasce, e um split abre com o transcript de quem está trabalhando, ao vivo.
+Quando o Claude Code ou o Codex delega trabalho a um subagente, o TUI dele mostra só um spinner girando — algo está rodando, mas não dá para saber o quê. No TYBA a sessão mostra o que está por trás, numa **gaveta** presa ao pane do agente.
 
-## O painel Agentes
+## A pílula e a gaveta
 
-Ele abre sozinho quando o **primeiro subagente da sessão** começa a trabalhar — desde que a sessão esteja no workspace ativo. Se você perdeu esse momento ou fechou o painel, o botão **Agentes** na toolbar de uma sessão de agente abre na mão.
+No canto inferior direito de uma sessão de agente fica uma pílula com o resumo do que está acontecendo: **Fila · N**, **Agentes** com quantos subagentes da rodada já terminaram (`2/3`), e **Turno** com os arquivos que o último turno mudou. Quando algo pede você, a pílula ganha o contorno âmbar.
 
-Na raiz da árvore está o **orquestrador** — a própria sessão. Abaixo dele, cada subagente aparece com:
+Clicar na pílula abre a gaveta, com três abas:
+
+| Aba | O que mostra |
+| --- | --- |
+| **Fila** | Os prompts que você deixou para depois. Ver [A fila](#a-fila). |
+| **Agentes** | O orquestrador e os subagentes da sessão. Só aparece quando há subagente. |
+| **Turno** | O que o último turno mudou. Só aparece depois do primeiro turno. |
+
+{/* PRINT: gaveta-agentes — sessão de agente com a gaveta aberta na aba Agentes: orquestrador "em andamento" e três subagentes fictícios (dois concluídos, um rodando com a caixa AGORA · Bash · npm test), pílula "Fila · 0 | Agentes 2/3" no canto
+<Frame>![A gaveta da sessão na aba Agentes](/images/v2/gaveta-agentes.png)</Frame> */}
+
+A gaveta **abre sozinha** quando uma rodada de subagentes começa, e recolhe sozinha uns segundos depois que a rodada termina — só se foi ela que abriu e você não mexeu. Abriu ou recolheu na mão, ela passa a ser sua e fica como você deixou. **Recolher** fecha.
+
+## A aba Agentes
+
+Na raiz está o **orquestrador** — a própria sessão —, com o tempo de sessão e o uso de contexto. Abaixo, os subagentes da rodada, cada um com:
 
 | Campo | O que mostra |
 | --- | --- |
-| Tipo | Que subagente é |
-| Tarefa | O que foi pedido a ele |
-| Status | **Rodando** (com um pulso) ou **concluído** |
-| Duração | Quanto tempo está levando — ou levou |
-| Resumo | Só ao concluir: o que ele fez |
+| Tipo e tarefa | Que subagente é e o que foi pedido a ele |
+| Estado | **iniciando**, **rodando**, **concluído**, **parado** ou **interrompido** |
+| Tempo | Quanto está levando — ou levou |
+| **AGORA** | Enquanto roda: a ferramenta e o comando do momento |
 
-Clicar num subagente foca o transcript dele no split — e reabre o split, se você o tiver fechado.
+Rodadas anteriores ficam agrupadas embaixo (*Rodada N*).
 
-## O split com o transcript
-
-<Steps>
-<Step title="Abre no primeiro subagente">
-O pane da sessão se divide: de um lado o terminal de sempre, do outro o viewer do transcript.
-</Step>
-<Step title="Mostra o trabalho ao vivo">
-O texto que o subagente escreve, cada tool que ele chama — uma linha compacta, com o nome da tool e o alvo — e o resultado de cada chamada.
-</Step>
-<Step title="O scroll acompanha o fim">
-Como um `tail -f`: novidade empurra a tela para baixo. Role para cima para ler algo que passou, e ele para de seguir — até você voltar ao fim, aí o auto-scroll reata sozinho.
-</Step>
-<Step title="O resumo fica destacado ao concluir">
-Quando o subagente termina, o que ele fez aparece em destaque no próprio transcript.
-</Step>
-</Steps>
-
-Fechar o split — ou fechar o painel Agentes — desarma esse automatismo **naquela sessão**: o TYBA não reabre nada sozinho depois disso. O caminho de volta é o de sempre: o botão **Agentes** na toolbar, e o clique num subagente da lista.
+Clicar num subagente abre o **detalhe** dele no painel lateral: o transcript ao vivo (o texto que ele escreve, cada ferramenta que chama e o resultado), com o scroll acompanhando o fim como um `tail -f` — role para cima para ler algo que passou, e ele para de seguir até você voltar ao fim. Ao concluir, o **Resumo** do que ele fez fica em destaque.
 
 <Note>
-**Disparar um subagente não pede aprovação.** É o que ele faz depois que pede: cada comando que o subagente executa passa pelo mesmo inbox de aprovações da sessão, com a mesma [classificação de risco](/pt-br/seguranca/classificacao-de-risco) — verde passa sozinho, amarelo e vermelho esperam você.
+**O subagente tem as mesmas regras da sessão.** Quem pede permissão para o que ele roda é o próprio agente, no prompt da sessão, e o [guarda-corpo](/pt-br/seguranca/classificacao-de-risco) vale para ele também.
 </Note>
 
-<Note>
-**Subagentes existem em sessões Claude Code.** Sessões Codex não disparam subagentes — o painel Agentes fica vazio nelas.
-</Note>
+## A fila
+
+Escreva o próximo prompt enquanto o agente ainda trabalha: **Adicionar à fila** guarda o texto, e a fila **envia quando o turno terminar**, um por vez. Dá para reordenar arrastando, remover um item, **Pausar** / **Retomar** e **Limpar**.
+
+A fila só entrega a um agente parado esperando o próximo prompt. Ela pausa sozinha — e diz por quê — quando o agente pede permissão, quando o turno falha, quando você interrompe ou quando o agente sai.
+
+## A aba Turno
+
+Depois de cada turno, a aba diz o que mudou **desde o começo dele**: os arquivos com `+` e `−`, a duração, os tokens e os commits do turno (o Codex não informa uso: fica só a duração). Turno que respondeu sem mexer em arquivo diz *Nenhum arquivo mudou neste turno*.
+
+- **Ver diff do turno** abre a tela de Git na seção Turno, com o diff só daquele turno.
+- **Passar para…** abre *Passar para outro agente* (também na paleta): o resumo do último turno vira o primeiro prompt de uma sessão nova com outro agente, na mesma pasta, numa aba ao lado. Você vê o texto antes, pode juntar uma nota, e segredos saem redigidos. Só com o turno terminado.
 
 ## Veja também
 
@@ -55,7 +61,7 @@ Fechar o split — ou fechar o painel Agentes — desarma esse automatismo **naq
   <Card title="Claude Code e Codex" icon="robot" href="/pt-br/agente/claude-code-e-codex">
     Onde a sessão de agente nasce.
   </Card>
-  <Card title="Classificação de risco" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
-    O que cai em cada cor do inbox.
+  <Card title="O guarda-corpo" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
+    O que é recusado sem perguntar.
   </Card>
 </CardGroup>

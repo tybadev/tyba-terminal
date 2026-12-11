@@ -1,26 +1,48 @@
+pub mod asking;
 pub mod auth_alert;
 pub mod auth_preflight;
 pub mod auth_watch;
 pub mod browser_bridge;
-// O handler do canal shim↔core (shim v2) é escopo Linux nesta entrega (§15 do
-// tech-spec): o socket (`hook_ipc::channel::ChannelServer`) só liga sob
-// `target_os = "linux"`, e este módulo só existe para atendê-lo — gate
-// consistente, não `cfg(unix)` (macOS é unix e não deve compilar isto).
-#[cfg(target_os = "linux")]
+pub mod claude_cli;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod claude_plugin;
+// O handler do canal shim↔core (shim v2): existe onde o socket
+// (`hook_ipc::channel::ChannelServer`) liga — Linux e macOS (M3 do
+// claude-monitor). Windows não tem shim.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod channel_host;
+pub mod claude_settings;
+#[cfg(unix)]
+pub mod codex_app_server;
+pub mod codex_cli;
 pub mod codex_hooks;
+pub mod codex_shim;
+pub mod command_words;
 pub mod conversation;
 pub mod credentials;
 pub mod disk_observer;
+pub mod git_hooks;
+// O guarda-corpo de texto mora no crate `tyba-ptyd` (sem Tauri), para o
+// servidor remoto usar o mesmo; daqui, o caminho de sempre.
+pub use tyba_ptyd::guard_rail;
+pub mod handoff;
 pub mod hooks_settings;
+pub mod inherited_env;
 pub mod notify;
+pub mod opencode_hooks;
 pub mod process_probe;
+pub mod prompt_queue;
 pub mod session;
+pub mod statusline;
 pub mod subagents;
 pub mod suggest;
+pub mod turn;
+pub mod usage;
 
 #[cfg(test)]
 mod codex_e2e_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod opencode_e2e_tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -55,15 +77,35 @@ impl Default for SubmitStrategy {
 
 pub fn submit_strategy_for(kind: &SessionKind) -> SubmitStrategy {
     match kind {
-        SessionKind::Shell | SessionKind::Ssh { .. } | SessionKind::Container { .. } => {
-            SubmitStrategy::default()
-        }
+        SessionKind::Shell
+        | SessionKind::Ssh { .. }
+        | SessionKind::Container { .. }
+        | SessionKind::Remote { .. } => SubmitStrategy::default(),
         SessionKind::Agent { runner } => match runner {
             AgentRunnerKind::ClaudeCode => ClaudeCodeRunner.submit_strategy(),
             AgentRunnerKind::Codex => CodexRunner.submit_strategy(),
+            AgentRunnerKind::Opencode => OpencodeRunner.submit_strategy(),
             AgentRunnerKind::Custom(_) => SubmitStrategy::default(),
         },
     }
+}
+
+/// Os aliases de modelo do Claude Code que a launch config aceita.
+///
+/// Allowlist fechada, e não "qualquer string que pareça modelo": o valor vira
+/// argv do agente, e `--model` aceitando texto livre é a porta para um slot
+/// salvo (ou um SQLite editado à mão) injetar outra flag — um
+/// `--dangerously-skip-permissions` disfarçado de nome de modelo. Alias e não
+/// id completo porque o alias acompanha a versão nova sem ninguém regravar a
+/// configuração.
+pub const CLAUDE_MODEL_ALIASES: &[&str] = &["opus", "sonnet", "haiku"];
+
+/// `Some(alias)` só para um valor exatamente igual a um de
+/// [`CLAUDE_MODEL_ALIASES`] — sem trim, sem caixa: o que não bate fica de fora.
+/// Devolve o `&'static str` da lista, nunca o texto recebido, para que o que
+/// chega ao argv seja sempre uma constante do próprio código.
+pub fn claude_model_alias(value: &str) -> Option<&'static str> {
+    CLAUDE_MODEL_ALIASES.iter().copied().find(|a| *a == value)
 }
 
 pub trait AgentRunner: Send + Sync {
@@ -74,12 +116,17 @@ pub trait AgentRunner: Send + Sync {
     /// chama, porque a posição do resume é diferente em cada CLI: no Claude Code
     /// é a opção `--resume <id>`, no Codex é o subcomando `resume <id>`, que tem
     /// de vir antes de qualquer flag.
+    ///
+    /// `model` é o modelo escolhido no slot da launch config. Dado que veio do
+    /// webview e do SQLite: cada runner decide se o entende e revalida antes
+    /// de virar argv — ver [`claude_model_alias`].
     fn build_command(
         &self,
         worktree_path: &Path,
         env: &HashMap<String, String>,
         hooks: &HookSetup,
         resume: Option<&str>,
+        model: Option<&str>,
     ) -> CommandBuilder;
 
     /// Se a CLI deste runner sabe retomar uma conversa por id. `false` não é
@@ -107,6 +154,14 @@ pub trait AgentRunner: Send + Sync {
     fn sandbox_access(&self, _home: &Path, _worktree: &Path) -> AgentAccess {
         AgentAccess::default()
     }
+
+    /// Acesso extra que só a conversa `conversation` precisa, somado ao
+    /// [`Self::sandbox_access`] quando o id dela é conhecido no spawn. Quem
+    /// chama já validou o id ([`conversation::is_plausible`]): ele vira
+    /// componente de path, então nada com `/` ou `..` chega aqui.
+    fn conversation_access(&self, _home: &Path, _conversation: &str) -> AgentAccess {
+        AgentAccess::default()
+    }
 }
 
 pub fn claude_project_dir_name(worktree: &Path) -> String {
@@ -118,10 +173,105 @@ pub fn claude_project_dir_name(worktree: &Path) -> String {
         .collect()
 }
 
+/// Se a conversa `id` do Claude está onde um `claude --resume <id>` rodado em
+/// `cwd` a procura: `<projects>/<slug(cwd)>/<id>.jsonl`. É o que separa um
+/// convite de retomar que funciona de um que abre em "conversa não
+/// encontrada" — e o id passa por [`conversation::is_plausible`] antes de
+/// virar nome de arquivo.
+pub fn claude_conversation_on_disk(projects: &Path, cwd: &Path, id: &str) -> bool {
+    conversation::is_plausible(id)
+        && projects
+            .join(claude_project_dir_name(cwd))
+            .join(format!("{id}.jsonl"))
+            .is_file()
+}
+
+/// De onde o `claude --resume <id>` de um shell restaurado deve rodar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeDir {
+    /// A pasta atual do shell já acha a conversa: nada de `cd`.
+    Here,
+    /// A conversa rodava em outra pasta: `cd` nela antes do `--resume`.
+    Cd(PathBuf),
+}
+
+/// Decide de onde retomar a conversa `id` num shell que está em `here`.
+///
+/// Primeiro a pasta gravada com a conversa (`recorded`), que é onde ela de
+/// fato rodava — é o que cobre o `cd` feito antes de rodar o claude. Ela é
+/// dado não confiável (payload de hook, cwd de processo) e só vale se:
+/// - existe e é pasta;
+/// - é descendente estrito e visível da home, depois de resolver symlink — a
+///   mesma régua da jaula (M7). Nunca `/etc`, nunca outro usuário, e nunca a
+///   própria home nem um dot-dir: lá o `claude` sobe sem jaula, e a pasta
+///   gravada pode ter vindo de um payload de hook forjado por quem estava
+///   jaulado;
+/// - o transcript da conversa está no slug dela;
+/// - o caminho não tem caractere de controle (vira texto digitado no shell).
+///
+/// Sem pasta gravada que passe, vale a atual, se o transcript estiver no slug
+/// dela. Senão `None`: convite que abre em "conversa não encontrada" é pior
+/// que convite nenhum.
+pub fn claude_resume_dir(
+    home: &Path,
+    projects: &Path,
+    recorded: Option<&Path>,
+    here: Option<&Path>,
+    id: &str,
+) -> Option<ResumeDir> {
+    let here_canonical = here.and_then(|h| std::fs::canonicalize(h).ok());
+    let recorded = recorded
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+        .filter(|dir| dir.is_dir())
+        .filter(|dir| {
+            std::fs::canonicalize(home)
+                .map(|home| jail_eligible(dir, &home))
+                .unwrap_or(false)
+        })
+        .filter(|dir| {
+            dir.to_str()
+                .is_some_and(|s| !s.chars().any(char::is_control))
+        })
+        .filter(|dir| claude_conversation_on_disk(projects, dir, id));
+    if let Some(dir) = recorded {
+        return Some(if here_canonical.as_deref() == Some(dir.as_path()) {
+            ResumeDir::Here
+        } else {
+            ResumeDir::Cd(dir)
+        });
+    }
+    here.filter(|h| claude_conversation_on_disk(projects, h, id))
+        .map(|_| ResumeDir::Here)
+}
+
+/// A régua da jaula (M7): descendente estrito e visível da home. Sem shim no
+/// Windows, sem pasta gravada que sirva de `cd`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn jail_eligible(dir: &Path, home: &Path) -> bool {
+    channel_host::visible_strict_descendant(dir, home)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn jail_eligible(_dir: &Path, _home: &Path) -> bool {
+    false
+}
+
+/// `path` entre aspas simples para sh/bash/zsh: nada dentro é interpretado, e
+/// a aspa simples vira `'\''`. `None` para caminho que não é UTF-8 ou que tem
+/// caractere de controle — uma quebra de linha ali submeteria a linha no meio.
+pub fn shell_single_quote(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!("'{}'", raw.replace('\'', "'\\''")))
+}
+
 pub fn runner_binary(kind: &AgentRunnerKind) -> Option<&'static str> {
     match kind {
         AgentRunnerKind::ClaudeCode => Some("claude"),
         AgentRunnerKind::Codex => Some("codex"),
+        AgentRunnerKind::Opencode => Some("opencode"),
         AgentRunnerKind::Custom(_) => None,
     }
 }
@@ -397,6 +547,7 @@ impl AgentRunner for ClaudeCodeRunner {
         env: &HashMap<String, String>,
         hooks: &HookSetup,
         resume: Option<&str>,
+        model: Option<&str>,
     ) -> CommandBuilder {
         let mut cmd = CommandBuilder::new("claude");
         cmd.arg("--settings");
@@ -407,6 +558,14 @@ impl AgentRunner for ClaudeCodeRunner {
         if let Some(id) = resume {
             cmd.arg("--resume");
             cmd.arg(id);
+        }
+        // Revalida aqui mesmo com o `validate` do save já tendo recusado: o
+        // valor passou pelo SQLite no meio, e é esta a última porta antes do
+        // argv. Inválido some calado — o agente sobe no modelo padrão em vez de
+        // não subir.
+        if let Some(alias) = model.and_then(claude_model_alias) {
+            cmd.arg("--model");
+            cmd.arg(alias);
         }
         cmd.cwd(worktree_path);
         cmd.env_clear();
@@ -460,6 +619,19 @@ impl AgentRunner for ClaudeCodeRunner {
             ],
         }
     }
+
+    /// M5 do claude-monitor (decisão do dono, opção a): o `/rewind` lê e grava
+    /// `~/.claude/file-history/<sessão>`. Só a pasta DESTA conversa volta para
+    /// dentro da jaula — o resto de `file-history/` e o `history.jsonl`
+    /// continuam escondidos pelo except de leitura do `sandbox_access`, pela
+    /// mesma privacidade entre repos de `projects/`.
+    fn conversation_access(&self, home: &Path, conversation: &str) -> AgentAccess {
+        let own = home.join(".claude").join("file-history").join(conversation);
+        AgentAccess {
+            read: vec![RuleSet::allow(vec![Rule::Node(own.clone())])],
+            write: vec![RuleSet::allow(vec![Rule::Node(own)])],
+        }
+    }
 }
 
 pub struct CodexRunner;
@@ -482,6 +654,9 @@ impl AgentRunner for CodexRunner {
         env: &HashMap<String, String>,
         hooks: &HookSetup,
         resume: Option<&str>,
+        // Os aliases da launch config são do Claude; o Codex sobe no modelo
+        // do config dele.
+        _model: Option<&str>,
     ) -> CommandBuilder {
         let mut cmd = CommandBuilder::new("codex");
         // `codex resume <SESSION_ID>` é SUBCOMANDO, não opção: precisa vir antes
@@ -500,6 +675,17 @@ impl AgentRunner for CodexRunner {
         for over in codex_hooks::codex_config_overrides(&hooks.hook_command) {
             cmd.arg("--config");
             cmd.arg(over);
+        }
+        // O hook pre-push do TYBA (`core.hooksPath` por `GIT_CONFIG_*`) também
+        // pelo `shell_environment_policy.set`, que o Codex aplica por último:
+        // com uma política restrita, o env sozinho não chega aos comandos dele
+        // (ou chega pela metade — `missing config key`).
+        for (key, value) in crate::agent::git_hooks::hook_vars(|k| env.get(k).cloned()) {
+            cmd.arg("--config");
+            cmd.arg(format!(
+                "shell_environment_policy.set.{key}={}",
+                codex_hooks::toml_string(&value)
+            ));
         }
         cmd.cwd(worktree_path);
         cmd.env_clear();
@@ -541,6 +727,49 @@ impl AgentRunner for CodexRunner {
     }
 }
 
+/// OpenCode (`opencode`, TUI). Os hooks são o plugin do TYBA
+/// ([`opencode_hooks`]): quem sobe a sessão o grava e o põe no env
+/// (`OPENCODE_CONFIG_CONTENT`, [`opencode_hooks::prepare`]) antes de chamar
+/// o runner — fim de turno e guarda-corpo por texto de comando. Sem MCP do
+/// Orbit e sem Retomar. O guarda-corpo de push vale pelo env
+/// (`core.hooksPath`), que os comandos dele herdam.
+pub struct OpencodeRunner;
+
+impl AgentRunner for OpencodeRunner {
+    fn kind(&self) -> AgentRunnerKind {
+        AgentRunnerKind::Opencode
+    }
+
+    fn build_command(
+        &self,
+        worktree_path: &Path,
+        env: &HashMap<String, String>,
+        _hooks: &HookSetup,
+        // Retomar fica fora do v1 (dono, 2026-12-02): `resumes_conversations`
+        // é falso e nenhum id chega aqui.
+        _resume: Option<&str>,
+        // Modelo/provider é da config do usuário, sem seletor no nó.
+        _model: Option<&str>,
+    ) -> CommandBuilder {
+        // Sem o posicional `[project]`: o TUI abre no cwd.
+        let mut cmd = CommandBuilder::new("opencode");
+        cmd.cwd(worktree_path);
+        cmd.env_clear();
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    fn supports_hooks(&self) -> bool {
+        true
+    }
+
+    fn needs_network(&self) -> bool {
+        true
+    }
+}
+
 pub fn resolved_binary(kind: &AgentRunnerKind) -> Option<PathBuf> {
     let name = runner_binary(kind)?;
     std::env::split_paths(&crate::shell_path::agent_path())
@@ -572,7 +801,30 @@ mod tests {
     fn runner_binary_maps_kinds() {
         assert_eq!(runner_binary(&AgentRunnerKind::ClaudeCode), Some("claude"));
         assert_eq!(runner_binary(&AgentRunnerKind::Codex), Some("codex"));
+        assert_eq!(runner_binary(&AgentRunnerKind::Opencode), Some("opencode"));
         assert_eq!(runner_binary(&AgentRunnerKind::Custom("x".into())), None);
+    }
+
+    /// OpenCode: só o binário e o env de quem chama (o plugin já vem nele,
+    /// [`opencode_hooks::prepare`]), sem MCP nem resume (b6).
+    #[test]
+    fn opencode_command_is_bare_and_ignores_resume_and_model() {
+        let env = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
+        let cmd = OpencodeRunner.build_command(
+            Path::new("/wt"),
+            &env,
+            &hooks(),
+            Some("abc-123"),
+            Some("opus"),
+        );
+        assert_eq!(argv_strings(&cmd), vec!["opencode"]);
+        assert_eq!(
+            cmd.get_cwd().map(|c| c.as_os_str()),
+            Some(OsStr::new("/wt"))
+        );
+        assert_eq!(cmd.get_env("PATH"), Some(OsStr::new("/usr/bin")));
+        assert!(!OpencodeRunner.resumes_conversations());
+        assert!(OpencodeRunner.supports_hooks());
     }
 
     #[test]
@@ -643,7 +895,7 @@ mod tests {
     #[test]
     fn build_command_uses_settings_flag_with_hook_path() {
         let env = HashMap::new();
-        let cmd = ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None);
+        let cmd = ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None, None);
         let argv = argv_strings(&cmd);
         assert_eq!(argv, vec!["claude", "--settings", "/tmp/hooks.json"]);
     }
@@ -653,7 +905,8 @@ mod tests {
     #[test]
     fn claude_resume_passes_the_conversation_id_as_an_option() {
         let env = HashMap::new();
-        let cmd = ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), Some("abc-123"));
+        let cmd =
+            ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), Some("abc-123"), None);
         let argv = argv_strings(&cmd);
         assert_eq!(
             argv,
@@ -672,14 +925,58 @@ mod tests {
     #[test]
     fn codex_resume_is_the_first_argument_and_keeps_sandbox_and_approval() {
         let env = HashMap::new();
-        let cmd = CodexRunner.build_command(Path::new("/wt"), &env, &hooks(), Some("abc-123"));
+        let cmd =
+            CodexRunner.build_command(Path::new("/wt"), &env, &hooks(), Some("abc-123"), None);
         let argv = argv_strings(&cmd);
         assert_eq!(&argv[..3], ["codex", "resume", "abc-123"]);
         let sandbox = argv.iter().position(|a| a == "--sandbox").unwrap();
         assert_eq!(argv[sandbox + 1], "workspace-write");
         let approval = argv.iter().position(|a| a == "--ask-for-approval").unwrap();
         assert_eq!(argv[approval + 1], "on-request");
-        assert!(argv.iter().filter(|a| *a == "--config").count() == 5);
+        assert!(argv.iter().filter(|a| *a == "--config").count() == 14);
+    }
+
+    #[test]
+    fn claude_model_alias_becomes_the_model_flag() {
+        let env = HashMap::new();
+        let cmd =
+            ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None, Some("opus"));
+        let argv = argv_strings(&cmd);
+        assert_eq!(
+            argv,
+            vec!["claude", "--settings", "/tmp/hooks.json", "--model", "opus"]
+        );
+    }
+
+    /// O valor veio do webview e passou pelo SQLite: fora da allowlist não
+    /// entra nada no argv — nem a flag, nem o texto.
+    #[test]
+    fn claude_model_outside_the_allowlist_adds_nothing() {
+        let env = HashMap::new();
+        for bad in [
+            "opus; rm -rf /",
+            "--dangerously-skip-permissions",
+            "Opus",
+            " opus",
+            "claude-opus-4",
+            "",
+        ] {
+            let cmd =
+                ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None, Some(bad));
+            assert_eq!(
+                argv_strings(&cmd),
+                vec!["claude", "--settings", "/tmp/hooks.json"],
+                "{bad:?} não podia virar argv"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_ignores_the_model() {
+        let env = HashMap::new();
+        let with = CodexRunner.build_command(Path::new("/wt"), &env, &hooks(), None, Some("opus"));
+        let without = CodexRunner.build_command(Path::new("/wt"), &env, &hooks(), None, None);
+        assert_eq!(argv_strings(&with), argv_strings(&without));
     }
 
     #[test]
@@ -691,7 +988,7 @@ mod tests {
     #[test]
     fn build_command_sets_cwd_to_worktree() {
         let env = HashMap::new();
-        let cmd = ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None);
+        let cmd = ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None, None);
         assert_eq!(cmd.get_cwd().map(OsStr::new), Some(OsStr::new("/wt")));
     }
 
@@ -699,7 +996,7 @@ mod tests {
     fn build_command_applies_env_allowlist() {
         let mut env = HashMap::new();
         env.insert("PATH".to_string(), "/usr/bin".to_string());
-        let cmd = ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None);
+        let cmd = ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None, None);
         assert_eq!(cmd.get_env("PATH"), Some(OsStr::new("/usr/bin")));
     }
 
@@ -707,7 +1004,7 @@ mod tests {
     fn build_command_never_bypasses_permissions() {
         let mut env = HashMap::new();
         env.insert("PATH".to_string(), "/usr/bin".to_string());
-        let cmd = ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None);
+        let cmd = ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None, None);
         let argv = argv_strings(&cmd);
         for arg in &argv {
             assert_ne!(arg, "--dangerously-skip-permissions");
@@ -724,9 +1021,41 @@ mod tests {
     }
 
     #[test]
+    fn codex_command_carries_the_git_hook_through_its_env_policy() {
+        let mut env = HashMap::new();
+        crate::agent::git_hooks::with_hooks(&mut env, Path::new("/dados/git-hooks"));
+        let cmd = CodexRunner.build_command(Path::new("/wt"), &env, &hooks(), None, None);
+        let argv = argv_strings(&cmd);
+        let sets: Vec<&String> = argv
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| {
+                *i > 0
+                    && argv[i - 1] == "--config"
+                    && a.starts_with("shell_environment_policy.set.")
+            })
+            .map(|(_, a)| a)
+            .collect();
+        for expected in [
+            "shell_environment_policy.set.GIT_CONFIG_COUNT=\"1\"",
+            "shell_environment_policy.set.GIT_CONFIG_KEY_0=\"core.hooksPath\"",
+            "shell_environment_policy.set.GIT_CONFIG_VALUE_0=\"/dados/git-hooks\"",
+            "shell_environment_policy.set.TYBA_GIT_CONFIG_BASE=\"0\"",
+        ] {
+            assert!(sets.iter().any(|s| *s == expected), "{expected}: {sets:?}");
+        }
+        // Sem o hook no env, nada disso.
+        let plain =
+            CodexRunner.build_command(Path::new("/wt"), &HashMap::new(), &hooks(), None, None);
+        assert!(!argv_strings(&plain)
+            .iter()
+            .any(|a| a.starts_with("shell_environment_policy")));
+    }
+
+    #[test]
     fn codex_command_keeps_sandbox_on_and_tui_silent() {
         let env = HashMap::new();
-        let cmd = CodexRunner.build_command(Path::new("/wt"), &env, &hooks(), None);
+        let cmd = CodexRunner.build_command(Path::new("/wt"), &env, &hooks(), None, None);
         let argv = argv_strings(&cmd);
         assert_eq!(argv[0], "codex");
         let sandbox = argv.iter().position(|a| a == "--sandbox").unwrap();
@@ -739,7 +1068,7 @@ mod tests {
     #[test]
     fn codex_command_injects_hooks_and_trust_via_config_overrides() {
         let env = HashMap::new();
-        let cmd = CodexRunner.build_command(Path::new("/wt"), &env, &hooks(), None);
+        let cmd = CodexRunner.build_command(Path::new("/wt"), &env, &hooks(), None, None);
         let argv = argv_strings(&cmd);
         let overrides: Vec<&String> = argv
             .iter()
@@ -747,12 +1076,21 @@ mod tests {
             .filter(|(i, _)| *i > 0 && argv[i - 1] == "--config")
             .map(|(_, a)| a)
             .collect();
-        assert_eq!(overrides.len(), 5);
+        assert_eq!(overrides.len(), 14);
         for key in [
+            "features.hooks=true",
             "hooks.PreToolUse=",
             "hooks.PermissionRequest=",
             "hooks.SessionStart=",
             "hooks.Stop=",
+            "hooks.PostToolUse=",
+            "hooks.UserPromptSubmit=",
+            "hooks.SubagentStart=",
+            "hooks.SubagentStop=",
+            "hooks.PreCompact=",
+            "hooks.PostCompact=",
+            "hooks.SessionEnd=",
+            "hooks.Interrupt=",
             "hooks.state=",
         ] {
             assert!(
@@ -763,6 +1101,144 @@ mod tests {
         assert!(overrides
             .iter()
             .all(|o| !o.starts_with("hooks.state=") || o.contains("trusted_hash")));
+    }
+
+    #[test]
+    fn claude_conversation_on_disk_looks_in_the_slug_of_the_cwd() {
+        // Fixture sintética: id inventado, transcript vazio escrito à mão.
+        let home = tempfile::TempDir::new().unwrap();
+        let cwd = home.path().join("projeto");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let projects = home.path().join("projects");
+        let id = "5f2a1c40-0000-4000-8000-00000000abcd";
+        assert!(!claude_conversation_on_disk(&projects, &cwd, id));
+
+        let slug = projects.join(claude_project_dir_name(&cwd));
+        std::fs::create_dir_all(&slug).unwrap();
+        std::fs::write(slug.join(format!("{id}.jsonl")), "").unwrap();
+        assert!(claude_conversation_on_disk(&projects, &cwd, id));
+
+        // Outra pasta, outro slug: o `--resume` de lá não acharia.
+        let other = home.path().join("outro");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!claude_conversation_on_disk(&projects, &other, id));
+        // Id que não é id nunca vira caminho.
+        assert!(!claude_conversation_on_disk(
+            &projects,
+            &cwd,
+            "../../etc/passwd"
+        ));
+    }
+
+    /// Home sintética com uma conversa inventada gravada no slug de `dir`.
+    fn home_with_conversation(dir: &str, id: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let home = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(home.path()).unwrap();
+        let cwd = root.join(dir);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let projects = root.join(".claude").join("projects");
+        let slug = projects.join(claude_project_dir_name(&cwd));
+        std::fs::create_dir_all(&slug).unwrap();
+        std::fs::write(slug.join(format!("{id}.jsonl")), "").unwrap();
+        (home, root, projects)
+    }
+
+    const CONV: &str = "5f2a1c40-0000-4000-8000-00000000abcd";
+
+    #[test]
+    fn resume_dir_cds_into_the_recorded_dir_when_the_shell_moved() {
+        let (_home, root, projects) = home_with_conversation("repo/sub", CONV);
+        let elsewhere = root.join("outro");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let recorded = root.join("repo/sub");
+        assert_eq!(
+            claude_resume_dir(&root, &projects, Some(&recorded), Some(&elsewhere), CONV),
+            Some(ResumeDir::Cd(recorded.clone()))
+        );
+        // Já está lá: sem `cd`.
+        assert_eq!(
+            claude_resume_dir(&root, &projects, Some(&recorded), Some(&recorded), CONV),
+            Some(ResumeDir::Here)
+        );
+    }
+
+    #[test]
+    fn resume_dir_falls_back_to_here_and_then_to_nothing() {
+        let (_home, root, projects) = home_with_conversation("repo", CONV);
+        let repo = root.join("repo");
+        // Sem pasta gravada (sessão de antes desta versão): a atual serve.
+        assert_eq!(
+            claude_resume_dir(&root, &projects, None, Some(&repo), CONV),
+            Some(ResumeDir::Here)
+        );
+        // Pasta gravada que sumiu: cai na atual.
+        let gone = root.join("apagada");
+        assert_eq!(
+            claude_resume_dir(&root, &projects, Some(&gone), Some(&repo), CONV),
+            Some(ResumeDir::Here)
+        );
+        // Nem uma nem outra tem a conversa: silêncio.
+        let other = root.join("outro");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(
+            claude_resume_dir(&root, &projects, Some(&other), Some(&other), CONV),
+            None
+        );
+    }
+
+    #[test]
+    fn resume_dir_never_cds_into_the_home_itself_or_a_dot_dir() {
+        // Lá o claude subiria sem jaula: a pasta gravada não serve de `cd`.
+        let (_home, root, projects) = home_with_conversation(".config/x", CONV);
+        let hidden = root.join(".config/x");
+        assert_eq!(
+            claude_resume_dir(&root, &projects, Some(&hidden), None, CONV),
+            None
+        );
+        let slug = projects.join(claude_project_dir_name(&root));
+        std::fs::create_dir_all(&slug).unwrap();
+        std::fs::write(slug.join(format!("{CONV}.jsonl")), "").unwrap();
+        assert_eq!(
+            claude_resume_dir(&root, &projects, Some(&root), None, CONV),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_dir_never_leaves_the_home() {
+        let (_home, root, projects) = home_with_conversation("repo", CONV);
+        // A conversa "existe" para uma pasta fora da home (slug forjado): não
+        // vira `cd`.
+        let outside = tempfile::TempDir::new().unwrap();
+        let outside = std::fs::canonicalize(outside.path()).unwrap();
+        let slug = projects.join(claude_project_dir_name(&outside));
+        std::fs::create_dir_all(&slug).unwrap();
+        std::fs::write(slug.join(format!("{CONV}.jsonl")), "").unwrap();
+        assert_eq!(
+            claude_resume_dir(&root, &projects, Some(&outside), None, CONV),
+            None
+        );
+        // Symlink dentro da home apontando para fora também não.
+        let link = root.join("atalho");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert_eq!(
+            claude_resume_dir(&root, &projects, Some(&link), None, CONV),
+            None
+        );
+    }
+
+    #[test]
+    fn shell_single_quote_neutralizes_everything_the_shell_would_read() {
+        assert_eq!(
+            shell_single_quote(Path::new("/home/u/meu projeto")).as_deref(),
+            Some("'/home/u/meu projeto'")
+        );
+        assert_eq!(
+            shell_single_quote(Path::new("/home/u/it's; $(rm -rf ~)")).as_deref(),
+            Some("'/home/u/it'\\''s; $(rm -rf ~)'")
+        );
+        assert_eq!(shell_single_quote(Path::new("/home/u/a\nb")), None);
     }
 
     #[test]
@@ -784,6 +1260,43 @@ mod tests {
         assert!(access.read[1].allow.contains(&Rule::Node(PathBuf::from(
             "/Users/x/.claude/projects/-private-wt-a"
         ))));
+    }
+
+    #[test]
+    fn claude_conversation_access_grants_only_its_own_file_history() {
+        let access = ClaudeCodeRunner.conversation_access(Path::new("/Users/x"), "abc12345-conv");
+        let own = Rule::Node(PathBuf::from("/Users/x/.claude/file-history/abc12345-conv"));
+        assert_eq!(access.read.len(), 1);
+        assert_eq!(access.read[0].allow, vec![own.clone()]);
+        assert_eq!(access.write.len(), 1);
+        assert_eq!(access.write[0].allow, vec![own]);
+
+        // O que a jaula base esconde continua escondido: a concessão é só da
+        // pasta da conversa, nunca de `file-history/` nem do `history.jsonl`.
+        let base =
+            ClaudeCodeRunner.sandbox_access(Path::new("/Users/x"), Path::new("/private/wt/a"));
+        assert!(base.read[0].except.contains(&Rule::Subpath(PathBuf::from(
+            "/Users/x/.claude/file-history"
+        ))));
+        assert!(base.read[0].except.contains(&Rule::Literal(PathBuf::from(
+            "/Users/x/.claude/history.jsonl"
+        ))));
+        let other = Path::new("/Users/x/.claude/file-history/outra-sessao");
+        assert!(!access
+            .read
+            .iter()
+            .any(|set| set.allow.iter().any(|r| rule_matches(r, other))));
+        let history = Path::new("/Users/x/.claude/history.jsonl");
+        assert!(!access
+            .read
+            .iter()
+            .any(|set| set.allow.iter().any(|r| rule_matches(r, history))));
+    }
+
+    #[test]
+    fn codex_has_no_conversation_access() {
+        let access = CodexRunner.conversation_access(Path::new("/Users/x"), "abc12345-conv");
+        assert!(access.read.is_empty() && access.write.is_empty());
     }
 
     fn rule_matches(rule: &Rule, candidate: &Path) -> bool {
@@ -1082,7 +1595,7 @@ mod tests {
     #[test]
     fn build_command_never_enables_attach_or_background_mode() {
         let env = HashMap::new();
-        let cmd = ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None);
+        let cmd = ClaudeCodeRunner.build_command(Path::new("/wt"), &env, &hooks(), None, None);
         let argv = argv_strings(&cmd);
         for flag in ["--attach", "--background", "-a", "--daemon"] {
             assert!(
@@ -1127,7 +1640,7 @@ mod tests {
     #[test]
     fn codex_command_never_bypasses_sandbox_or_hook_trust() {
         let env = HashMap::new();
-        let cmd = CodexRunner.build_command(Path::new("/wt"), &env, &hooks(), None);
+        let cmd = CodexRunner.build_command(Path::new("/wt"), &env, &hooks(), None, None);
         for arg in argv_strings(&cmd) {
             assert_ne!(arg, "--dangerously-bypass-approvals-and-sandbox");
             assert_ne!(arg, "--dangerously-bypass-hook-trust");

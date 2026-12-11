@@ -18,6 +18,9 @@ Also via **right-click in the terminal** → *Search in terminal*.
 
 The box appears in the pane's top-right corner. The search belongs to **the pane** — each terminal has its own history, and search only sees that one.
 
+{/* PRINT: busca-no-terminal — search box open in the corner of a shell pane, with the term `ERR_TIMEOUT` and the 3/17 counter, matches highlighted in the theme's colors; fictitious log from ~/projects/api
+<Frame>![Terminal search](/images/v2/busca-no-terminal.png)</Frame> */}
+
 ## Navigating
 
 | Key | What it does |
@@ -70,7 +73,7 @@ If what you need to find is half an hour and a thousand commands back, the place
 | --- | --- |
 | **Other panes** | Each pane has its own buffer. Search covers the active pane only. |
 | **Closed sessions** | Close the pane and it's gone. |
-| **History from before you reopened the app** | The local process doesn't survive closing TYBA: the session comes back, the buffer doesn't. **SSH panes are the exception** — the remote shell stays alive and the reattach brings the buffer with it ([persistence](/en/ssh/persistence)). |
+| **History from before you reopened the app** | On macOS and Linux the process [stays alive](/en/terminal/sessions-keep-running) and the screen comes back as it was, but old scrollback doesn't come back in full. On Windows the session comes back and the buffer doesn't. **SSH panes are the exception** — the remote shell stays alive and the reattach brings the buffer with it ([persistence](/en/ssh/persistence)). |
 | **Regex** | There's no regex, "whole word only" or "match case" toggle in the box. It's a text search. |
 
 ## See also

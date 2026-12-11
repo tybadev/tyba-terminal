@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { BracketsCurly, Plus, Trash } from "@phosphor-icons/react";
+import { PenNib, Plus, Trash, UploadSimple } from "@phosphor-icons/react";
 
-import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import {
   clearCommandHistory,
@@ -10,18 +9,27 @@ import {
   getPref,
   importShellHistory,
   listSnippets,
+  commandHistoryTotal,
   onShellHistoryImportProgress,
   scanShellHistorySources,
   setPref,
   saveSnippet,
   setHistoryEnabled,
+  snippetInviteRefusals,
+  snippetInviteUnrefuse,
   type ImportProgress,
   type ImportReport,
   type ShellHistorySource,
   type Snippet,
 } from "../lib/ipc";
 import { PROMPT_MODE_PREF_KEY, promptModeEnabled } from "../lib/commandLine";
-import { PromptModePicker } from "./PromptModePicker";
+import { SettingButton, SettingGroup, SettingLine, SettingNote } from "./settings/rows";
+import {
+  autocompleteAutoOpen,
+  autocompleteShowUses,
+  setAutocompleteAutoOpen,
+  setAutocompleteShowUses,
+} from "../lib/autocompletePrefs";
 import { pushToast, toastError } from "../lib/toast";
 
 const HISTORY_PREF_KEY = "pref.commandHistory";
@@ -38,10 +46,23 @@ function blankSnippet(): Snippet {
   };
 }
 
-export function ShellSettings() {
+/**
+ * O miolo da seção Terminal, na ordem do quadro "Configurações (aprovada)":
+ * Digitar, O que o TYBA sabe da sessão (`lineRows`, que moram no
+ * `SettingsView`), Histórico e Snippets.
+ */
+export function ShellSettings({ lineRows }: { lineRows?: React.ReactNode }) {
   const { t } = useTranslation();
   const [historyOn, setHistoryOn] = useState(true);
   const [promptOn, setPromptOn] = useState(false);
+  const [autoOpen, setAutoOpen] = useState(autocompleteAutoOpen);
+  const [showUses, setShowUses] = useState(autocompleteShowUses);
+  const [historyTotal, setHistoryTotal] = useState<number | null>(null);
+  useEffect(() => {
+    void commandHistoryTotal()
+      .then(setHistoryTotal)
+      .catch(() => {});
+  }, []);
   const [snippets, setSnippets] = useState<Snippet[]>([]);
   const [draft, setDraft] = useState<Snippet | null>(null);
   const [importSources, setImportSources] = useState<ShellHistorySource[]>([]);
@@ -51,10 +72,17 @@ export function ShellSettings() {
   );
   const [importReport, setImportReport] = useState<ImportReport | null>(null);
 
+  // "Não perguntar mais" do convite de snippet: as assinaturas do curl
+  // (método, host e caminho), nunca o comando.
+  const [refusals, setRefusals] = useState<string[]>([]);
+
   const refresh = useCallback(() => {
     void listSnippets(null)
       .then((found) => setSnippets(found.filter((s) => s.source === "local")))
       .catch(() => setSnippets([]));
+    void snippetInviteRefusals()
+      .then(setRefusals)
+      .catch(() => setRefusals([]));
   }, []);
 
   useEffect(() => {
@@ -140,186 +168,170 @@ export function ShellSettings() {
   };
 
   return (
-    <section className="mx-auto w-full max-w-lg">
-      <span className="tyba-label">{t("promptModeTitle")}</span>
-      <p className="pt-1 text-[11px] leading-relaxed text-tyba-text-faint">
-        {t("promptModeHint")}
-      </p>
-      <PromptModePicker value={promptOn} onChange={togglePrompt} />
-      <p className="pt-2 text-[11px] leading-relaxed text-tyba-amber">
-        {t("promptModeEscape")}
-      </p>
+    <>
+      <SettingGroup title={t("cfgGroupTyping")}>
+        <SettingLine label={t("promptModeTitle")} hint={t("cfgPromptModeHint")}>
+          <Switch checked={promptOn} onCheckedChange={togglePrompt} aria-label={t("promptModeTitle")} />
+        </SettingLine>
+        <SettingLine label={t("cfgAutoOpen")} hint={t("cfgAutoOpenHint")}>
+          <Switch
+            checked={autoOpen}
+            aria-label={t("cfgAutoOpen")}
+            onCheckedChange={(c) => {
+              setAutoOpen(c);
+              setAutocompleteAutoOpen(c);
+            }}
+          />
+        </SettingLine>
+        <SettingLine label={t("autocompleteShowUses")}>
+          <Switch
+            checked={showUses}
+            aria-label={t("autocompleteShowUses")}
+            onCheckedChange={(c) => {
+              setShowUses(c);
+              setAutocompleteShowUses(c);
+            }}
+          />
+        </SettingLine>
+      </SettingGroup>
 
-      <span className="tyba-label mt-6 block">{t("settingsHistory")}</span>
-      <p className="pt-1 text-[11px] leading-relaxed text-tyba-text-faint">
-        {t("historyHint")}
-      </p>
-      <div className="mt-2 flex items-center gap-3 py-3">
-        <span className="min-w-0 flex-1 text-[13px] text-tyba-text">
-          {t("historyEnabled")}
-        </span>
-        <Button variant="ghost" size="sm" onClick={clear}>
-          {t("historyClear")}
-        </Button>
-        <Switch
-          checked={historyOn}
-          onCheckedChange={toggleHistory}
-          aria-label={t("historyEnabled")}
-        />
-      </div>
+      {lineRows && <SettingGroup title={t("cfgGroupSessionKnows")}>{lineRows}</SettingGroup>}
 
-      <span className="tyba-label mt-6 block">{t("historyImportTitle")}</span>
-      <p className="pt-1 text-[11px] leading-relaxed text-tyba-text-faint">
-        {t("historyImportHint")}
-      </p>
-      <div className="mt-2 py-3">
-        {importSources.length === 0 ? (
-          <p className="text-[12px] text-tyba-text-faint">
-            {t("historyImportNoSources")}
-          </p>
-        ) : (
-          <ul className="space-y-1">
-            {importSources.map((source) => (
-              <li
-                key={source.path}
-                className="flex items-baseline gap-2 text-[12px]"
-              >
-                <span className="text-tyba-text">{source.source}</span>
-                <span className="min-w-0 flex-1 truncate text-tyba-text-faint">
-                  {t("historyImportFound", {
-                    entries: source.entries,
-                    path: source.path,
-                  })}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-
-        {importReport?.sources.map((outcome) => (
-          <p
-            key={outcome.path}
-            className={`pt-2 text-[11px] ${
-              outcome.skipped ? "text-tyba-amber" : "text-tyba-text-faint"
-            }`}
-          >
-            {outcome.source}:{" "}
-            {outcome.skipped
-              ? t("historyImportSkipped", { reason: outcome.skipped })
-              : t("historyImportDone", {
-                  imported: outcome.imported,
-                  discarded: outcome.discarded,
-                })}
-          </p>
-        ))}
-
-        <div className="mt-3 flex items-center gap-3">
-          <Button
-            variant="ghost"
-            size="sm"
+      <SettingGroup
+        title={t("cfgGroupHistory")}
+        note={historyTotal !== null ? t("historyTotal", { count: historyTotal }) : undefined}
+      >
+        <SettingLine label={t("cfgHistoryOn")} hint={t("cfgHistoryOnHint")}>
+          <Switch checked={historyOn} onCheckedChange={toggleHistory} aria-label={t("cfgHistoryOn")} />
+        </SettingLine>
+        <SettingLine
+          label={t("cfgHistoryImport")}
+          hint={
+            importSources.length === 0
+              ? t("historyImportNoSources")
+              : importSources
+                  .map((source) => t("historyImportFound", { entries: source.entries, path: source.path }))
+                  .join(" · ")
+          }
+        >
+          {importProgress && (
+            <span className="text-[12px] tabular-nums text-tyba-text-faint">
+              {importProgress.source} {importProgress.imported}/{importProgress.total}
+            </span>
+          )}
+          <SettingButton
+            icon={<UploadSimple size={16} />}
             onClick={runImport}
             disabled={importing || importSources.length === 0}
           >
             {importing ? t("historyImportRunning") : t("historyImportAction")}
-          </Button>
-          {importProgress && (
-            <span className="text-[11px] tabular-nums text-tyba-text-faint">
-              {importProgress.source} {importProgress.imported}/
-              {importProgress.total}
-            </span>
-          )}
-        </div>
-      </div>
-
-      <span className="tyba-label mt-6 block">{t("settingsSnippets")}</span>
-      <p className="pt-1 text-[11px] leading-relaxed text-tyba-text-faint">
-        {t("snippetsHint")}
-      </p>
-
-      <div className="mt-2 divide-y divide-tyba-border">
-        {snippets.length === 0 && !draft && (
-          <p className="py-3 text-[12px] text-tyba-text-faint">
-            {t("snippetsEmpty")}
-          </p>
-        )}
-        {snippets.map((snippet) => (
-          <div key={snippet.id} className="flex items-center gap-3 py-2">
-            <BracketsCurly size={15} className="shrink-0 text-tyba-text-muted" />
-            <button
-              onClick={() => setDraft(snippet)}
-              className="min-w-0 flex-1 text-left"
-            >
-              <span className="block truncate text-[13px] text-tyba-text">
-                {snippet.name}
-              </span>
-              <span className="block truncate font-mono text-[11px] text-tyba-text-faint">
-                {snippet.command}
-              </span>
-            </button>
-            <button
-              aria-label={t("snippetDelete")}
-              onClick={() => remove(snippet.id)}
-              className="shrink-0 rounded-[4px] p-1 text-tyba-text-faint hover:bg-tyba-text/[.05] hover:text-tyba-red"
-            >
-              <Trash size={14} />
-            </button>
-          </div>
+          </SettingButton>
+        </SettingLine>
+        {importReport?.sources.map((outcome) => (
+          <SettingNote key={outcome.path} tone={outcome.skipped ? "amber" : "faint"}>
+            {outcome.source}:{" "}
+            {outcome.skipped
+              ? t("historyImportSkipped", { reason: outcome.skipped })
+              : t("historyImportDone", { imported: outcome.imported, discarded: outcome.discarded })}
+          </SettingNote>
         ))}
-      </div>
+        <SettingLine label={t("cfgHistoryClear")} hint={t("cfgHistoryClearHint")}>
+          <SettingButton tone="danger" icon={<Trash size={16} />} onClick={clear}>
+            {t("cfgClear")}
+          </SettingButton>
+        </SettingLine>
+      </SettingGroup>
 
-      {draft ? (
-        <div className="mt-2 flex flex-col gap-2 rounded-[6px] border border-tyba-border p-4">
-          <input
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            autoFocus
-            value={draft.name}
-            placeholder={t("snippetName")}
-            onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-            className="rounded-[4px] border border-tyba-border bg-transparent px-2 py-1 text-[13px] text-tyba-text outline-none focus:border-tyba-green/50"
-          />
-          <textarea
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            value={draft.command}
-            rows={2}
-            placeholder={t("snippetCommand")}
-            onChange={(e) => setDraft({ ...draft, command: e.target.value })}
-            className="resize-none rounded-[4px] border border-tyba-border bg-transparent px-2 py-1 font-mono text-[12px] text-tyba-text outline-none focus:border-tyba-green/50"
-          />
-          <input
-            autoCapitalize="sentences"
-            autoCorrect="on"
-            spellCheck
-            value={draft.description ?? ""}
-            placeholder={t("snippetDescription")}
-            onChange={(e) =>
-              setDraft({ ...draft, description: e.target.value })
-            }
-            className="rounded-[4px] border border-tyba-border bg-transparent px-2 py-1 text-[12px] text-tyba-text outline-none focus:border-tyba-green/50"
-          />
-          <div className="flex items-center justify-end gap-2">
-            <Button variant="ghost" size="sm" onClick={() => setDraft(null)}>
-              {t("cancel")}
-            </Button>
-            <Button size="sm" onClick={persist}>
-              {t("snippetSave")}
-            </Button>
+      <SettingGroup title={t("settingsSnippets")}>
+        {snippets.length === 0 && !draft && <SettingNote>{t("snippetsEmpty")}</SettingNote>}
+        {snippets.map((snippet) => (
+          <SettingLine
+            key={snippet.id}
+            label={snippet.name}
+            hint={<span className="font-mono text-[12.5px] text-tyba-text">{snippet.command}</span>}
+          >
+            <SettingButton tone="ghost" icon={<PenNib size={16} />} onClick={() => setDraft(snippet)}>
+              {t("launchEdit")}
+            </SettingButton>
+            <SettingButton
+              tone="ghost"
+              aria-label={t("snippetDelete")}
+              className="px-2.5 hover:text-tyba-red"
+              onClick={() => remove(snippet.id)}
+              icon={<Trash size={16} />}
+            />
+          </SettingLine>
+        ))}
+        {draft ? (
+          <div className="my-2 flex flex-col gap-2 rounded-[10px] p-4 shadow-[inset_0_0_0_1px_var(--tyba-line)]">
+            <input
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              autoFocus
+              value={draft.name}
+              placeholder={t("snippetName")}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              className="rounded-[6px] border border-tyba-border bg-transparent px-2 py-1 text-[13px] text-tyba-text outline-none focus:border-tyba-border-strong"
+            />
+            <textarea
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              value={draft.command}
+              rows={2}
+              placeholder={t("snippetCommand")}
+              onChange={(e) => setDraft({ ...draft, command: e.target.value })}
+              className="resize-none rounded-[6px] border border-tyba-border bg-transparent px-2 py-1 font-mono text-[12px] text-tyba-text outline-none focus:border-tyba-border-strong"
+            />
+            <input
+              autoCapitalize="sentences"
+              autoCorrect="on"
+              spellCheck
+              value={draft.description ?? ""}
+              placeholder={t("snippetDescription")}
+              onChange={(e) =>
+                setDraft({ ...draft, description: e.target.value })
+              }
+              className="rounded-[6px] border border-tyba-border bg-transparent px-2 py-1 text-[12px] text-tyba-text outline-none focus:border-tyba-border-strong"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <SettingButton tone="ghost" onClick={() => setDraft(null)}>
+                {t("cancel")}
+              </SettingButton>
+              <SettingButton onClick={persist}>{t("snippetSave")}</SettingButton>
+            </div>
           </div>
-        </div>
-      ) : (
-        <Button
-          variant="ghost"
-          size="sm"
-          className="mt-2"
-          onClick={() => setDraft(blankSnippet())}
-        >
-          <Plus size={14} />
-          {t("snippetNew")}
-        </Button>
-      )}
-    </section>
+        ) : (
+          <SettingLine>
+            <SettingButton icon={<Plus size={16} />} onClick={() => setDraft(blankSnippet())}>
+              {t("snippetNew")}
+            </SettingButton>
+          </SettingLine>
+        )}
+        {refusals.length > 0 && (
+          <SettingNote>
+            {t("snippetRefusals")} — {t("snippetRefusalsHint")}
+          </SettingNote>
+        )}
+        {refusals.map((signature) => (
+          <SettingLine
+            key={signature}
+            hint={<span className="font-mono text-[12.5px] text-tyba-text">{signature}</span>}
+          >
+            <SettingButton
+              tone="ghost"
+              onClick={() =>
+                void snippetInviteUnrefuse(signature)
+                  .then(refresh)
+                  .catch((error) => toastError(t("snippetSaveFailed"), error))
+              }
+            >
+              {t("snippetRefusalUndo")}
+            </SettingButton>
+          </SettingLine>
+        ))}
+      </SettingGroup>
+    </>
   );
 }

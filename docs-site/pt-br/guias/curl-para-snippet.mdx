@@ -1,0 +1,114 @@
+---
+title: "Do curl repetido ao snippet com alias e token seguro"
+sidebarTitle: "Do curl ao snippet"
+description: "Você roda o mesmo curl pela segunda vez, o TYBA oferece salvar. Escolha entre {{token}} pedido na hora e $VARIAVEL, e chame pelo alias sem o token passar pela linha."
+---
+
+O cenário: você testa a API da loja o dia inteiro com o mesmo `curl`, trocando só o id do pedido e colando o token toda vez:
+
+```bash
+curl -s -H "Authorization: Bearer tok_falso_000000000000" https://api.exemplo.dev/v1/pedidos/4821
+```
+
+Ao fim deste guia, a mesma chamada é `pedido 4821`, e o token não fica salvo em lugar nenhum do TYBA.
+
+A referência completa está em [Snippets](/pt-br/interface/paleta-de-comandos#snippets).
+
+<Steps>
+<Step title="Rode o curl duas vezes">
+Rode a chamada, depois rode de novo com outro id (`/pedidos/77`). O TYBA conta como **o mesmo curl** o que tem o mesmo método, host e caminho; ids numéricos e UUIDs do caminho contam como iguais, e a query, os cabeçalhos e o corpo não entram na conta.
+
+Na segunda vez, o pé do bloco mostra:
+
+> Rodou 2 vezes. Salvar como snippet? · sem o token &nbsp; **Salvar…** · **Agora não** · **Não perguntar mais para este comando**
+
+*· sem o token* aparece porque o TYBA achou um segredo no comando. Só `curl` recebe esse convite; qualquer outro comando vira snippet pelo ícone de marcador do bloco ou com `⌘S` (`Ctrl+S`) no histórico (`⌘R`).
+
+{/* PRINT: guia-snippet-convite — bloco do curl em api.exemplo.dev/v1/pedidos/77 com o token aparecendo como [REDACTED], e no pé do bloco a linha "Rodou 2 vezes. Salvar como snippet? · sem o token" com Salvar…, Agora não e Não perguntar mais para este comando.
+<Frame>![O convite para salvar o curl repetido](/images/v2/guia-snippet-convite.png)</Frame> */}
+</Step>
+<Step title="Abra o diálogo e confira o alias">
+**Salvar…** abre **Salvar como snippet**. O **Alias** vem sugerido pelo caminho: `/pedidos/4821` vira `pedido`. Ao lado, o TYBA diz se o nome está *livre*, se é *comando do shell* (na linha do TYBA, o snippet ganha dele; comece a linha com espaço para o comando real) ou se *já é snippet*. A **Descrição** é opcional.
+</Step>
+<Step title="Decida cada campo">
+Em **Campos sugeridos**, cada trecho que pode variar ganha uma escolha:
+
+| Campo | Veio de | Escolhas |
+| --- | --- | --- |
+| **Segredo** | `Authorization: Bearer` | **`{{token}} na hora`** (padrão) ou **`$API_TOKEN`**. **Fixo** aparece riscado: segredo nunca fica no snippet. |
+| **Host** | `api.exemplo.dev` | **`{{host}} na hora`** ou **Fixo** |
+| **Id no caminho** | `/pedidos/…` | **`{{id}} na hora`** ou **Fixo** |
+
+O valor do segredo aparece mascarado (`tok_••••••••`): nem a tela recebe o token inteiro. **Comando que fica salvo** mostra o resultado de cada escolha.
+
+{/* PRINT: guia-snippet-dialogo — diálogo "Salvar como snippet": Alias "pedido" com a etiqueta "livre", Campos sugeridos com Segredo (tok_••••••••, escolhas "{{token}} na hora" marcada, "$API_TOKEN" e "Fixo" riscado), Host api.exemplo.dev em Fixo, Id no caminho em "{{id}} na hora", e o comando salvo embaixo.
+<Frame>![O diálogo de salvar com os campos sugeridos](/images/v2/guia-snippet-dialogo.png)</Frame> */}
+</Step>
+<Step title="Salve">
+**Salvar snippet**. Ele fica em **Configurações → Terminal → Snippets** e na paleta de snippets (`⌘⇧R`).
+</Step>
+</Steps>
+
+## `{{token}}` ou `$VARIAVEL`: qual escolher
+
+As duas mantêm o token fora do snippet. A diferença é por onde ele passa na hora de rodar.
+
+<Tabs>
+<Tab title="{{token}} na hora">
+O snippet salvo:
+
+```bash
+curl -s -H "Authorization: Bearer {{token}}" https://api.exemplo.dev/v1/pedidos/{{id}}
+```
+
+Na linha do TYBA, digite `pedido 4821` e Enter. O `4821` preenche o `{{id}}`; o segredo **nunca** vem pela posição. Abre um diálogo com o campo do token mascarado (com o olho para conferir), *Veio da linha:* com o que você digitou e *Vai rodar* com o comando, token em `••••`. **Rodar** executa direto: o comando com o token não volta para a linha à vista.
+
+O TYBA grava o token **redigido** no bloco e no histórico dele. Ele só aceita um token que:
+
+- tenha **pelo menos 12 caracteres**: abaixo disso, a impressão que o TYBA guarda para redigir depois poderia ser quebrada por força bruta;
+- use só letras, dígitos e `. _ ~ + / = : @ % -`, sem começar por `-`, `@`, `:`, `~` ou `=`: o valor entra no comando sem escape, e nada nele pode ser lido pelo shell.
+
+Fora disso, o diálogo recusa e sugere a variável.
+</Tab>
+<Tab title="$API_TOKEN">
+O snippet salvo:
+
+```bash
+curl -s -H "Authorization: Bearer $API_TOKEN" https://api.exemplo.dev/v1/pedidos/{{id}}
+```
+
+O nome vem do host (`api.exemplo.dev` → `API_TOKEN`). Quem lê o valor é o **shell**, na hora de rodar: o token nunca passa pelo TYBA nem pela linha que você digita. Defina a variável como preferir, num `.envrc` do `direnv` ou lendo do seu gerenciador de senhas:
+
+```bash
+export API_TOKEN="$(op read 'op://Exemplo/api-loja/token')"
+```
+
+`pedido 4821` roda direto, sem diálogo.
+</Tab>
+</Tabs>
+
+<Warning>
+**O limite que o TYBA não controla: o histórico do próprio shell.** Com `{{token}}`, o comando que o shell recebe tem o token, e o zsh pode gravá-lo no `~/.zsh_history` (o bash, no `~/.bash_history`), como gravaria o `curl` digitado à mão. O TYBA redige o bloco e o histórico **dele**, não o arquivo do shell. Para o token não passar nem por ali, use `$VARIAVEL`.
+</Warning>
+
+## Como saber que funcionou
+
+- `pedido 4821` na linha do TYBA abre o diálogo do token (ou roda direto, com a variável) e o bloco mostra a resposta do pedido 4821.
+- O bloco mostra o comando com `[REDACTED]` no lugar do token, também numa saída como a do `curl -v`, que ecoa o cabeçalho.
+- Em **Configurações → Terminal → Snippets**, o comando salvo tem `{{token}}` ou `$API_TOKEN`, nunca o valor.
+- Rodar o `curl` inteiro de novo não traz o convite: o snippet já cobre aquela chamada.
+
+## Desfazer o "não perguntar mais"
+
+**Não perguntar mais para este comando** grava só a assinatura da chamada (método, host e caminho), nunca o comando. A lista fica em **Configurações → Terminal → Snippets**, em **Não perguntar mais**, com **Perguntar de novo**.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Snippets" icon="bookmark" href="/pt-br/interface/paleta-de-comandos#snippets">
+    Campos, alias, segredo e onde editar.
+  </Card>
+  <Card title="Linha de comando" icon="terminal" href="/pt-br/terminal/linha-de-comando">
+    A linha do TYBA, onde o alias vira o comando.
+  </Card>
+</CardGroup>

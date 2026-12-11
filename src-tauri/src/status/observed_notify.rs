@@ -6,7 +6,7 @@
 //! de quem estava fazendo outra coisa. Por isso o caminho até o barulho tem três
 //! guardas, e as três precisam passar:
 //!
-//! 1. **Só `AwaitingInput`.** Nunca `Idle`, nunca `Running`. Um agente sem gate
+//! 1. **Só `AwaitingInput`.** Nunca `Idle`, nunca `Running`. Um agente sem hook
 //!    que terminou não interrompe ninguém: não há nada a responder, e o trabalho
 //!    já aconteceu. O que justifica o aviso é o agente estar **parado à espera
 //!    de alguém** — quem lê a tela não pode oferecer menos do que isso.
@@ -101,6 +101,15 @@ pub fn sleeping_scheduler() -> Scheduler {
 /// trabalhando precisa saber por que foi chamado à toa.
 pub fn body(agent: &str) -> String {
     format!("Parece estar esperando você — palpite da tela ({agent})")
+}
+
+/// O texto do aviso quando quem disse foi o próprio programa (OSC 7501).
+///
+/// Não é palpite, mas também não é hook: qualquer processo no terminal pode
+/// emitir a sequência. Por isso o aviso só chama para a sessão — nenhum texto
+/// do programa entra aqui além do nome já filtrado.
+pub fn program_body(agent: &str) -> String {
+    format!("Parece estar esperando você — informado pelo programa ({agent})")
 }
 
 /// A máquina da terceira guarda: candidato, assentado e cancelamento.
@@ -246,6 +255,7 @@ mod tests {
             let observed = ObservedAgent {
                 agent: agent.into(),
                 state,
+                kind: None,
             };
             self.notifier.observed(Some(&observed), notifies);
         }
@@ -284,7 +294,7 @@ mod tests {
         assert_eq!(b.avisos(), ["codex"]);
     }
 
-    /// Guarda 1. Conclusão de agente sem gate não interrompe ninguém, e agente
+    /// Guarda 1. Conclusão de agente sem hook não interrompe ninguém, e agente
     /// trabalhando muito menos.
     #[test]
     fn idle_e_running_nunca_notificam() {

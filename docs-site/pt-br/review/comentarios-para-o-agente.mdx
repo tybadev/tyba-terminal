@@ -59,8 +59,11 @@ Aplique as mudanças pedidas, mantendo o resto como está.
 
 O aviso está na interface, e é literal. Um comentário de PR é texto que qualquer pessoa com acesso ao repositório escreveu, e você está prestes a colar isso num agente que edita código. O preview existe para você ler antes, não para decorar.
 
-O que protege do outro lado é a [classificação de risco](/pt-br/seguranca/classificacao-de-risco): o prompt não muda o que o agente pode fazer sozinho.
+Do outro lado, o agente pede permissão no próprio prompt, como sempre, e o [guarda-corpo](/pt-br/seguranca/classificacao-de-risco) continua valendo: o prompt não muda o que o agente pode fazer.
 </Warning>
+
+{/* PRINT: comentarios-pr — Comentários da review com 3 comentários fictícios (@maria em src/auth.ts:88, @joao geral), 2 marcados, preview "Isto vai pro agente" aberto e o botão "Encaminhar 2 comentários pro agente"
+<Frame>![Comentários da review marcados, com o preview do prompt](/images/v2/comentarios-pr.png)</Frame> */}
 
 ## Encaminhar
 
@@ -74,7 +77,7 @@ Deu certo, a seleção limpa e aparece *Encaminhado pro agente ✓*.
 
 ## Quando não há sessão viva
 
-Esse é o caso comum: o PR ficou aberto três dias, você fechou o TYBA, o agente morreu. O worktree continua lá.
+Esse é o caso comum: o PR ficou aberto três dias, você encerrou o agente (ou a máquina reiniciou). O worktree continua lá.
 
 Aí o TYBA **abre uma sessão nova** no worktree e sobe o agente:
 
@@ -87,26 +90,24 @@ flowchart LR
 
 Quem sobe é o **Agente de review** das Configurações.
 
-<Warning>
-É sempre uma **sessão de agente**, nunca um shell com o binário digitado dentro. Digitar `claude` num shell subiria o agente **sem sandbox, com o seu ambiente inteiro e — o que importa — sem os hooks**: sem `PreToolUse` não há gate, e um agente fora do inbox faz o que quiser.
-</Warning>
+<Note>
+O agente que sobe é o mesmo que você digitaria: livre, com o env completo do seu shell de login, observado pelo TYBA e com o guarda-corpo.
+</Note>
 
 ## Agente de review
 
-**Configurações → Preferências → Agente de review.**
-
-> Quem recebe os comentários do diff quando não há sessão aberta no worktree: o Tyba abre uma sessão, sobe esse agente e cola o prompt no composer.
+**Configurações → Agentes → Review do diff → Quem recebe seus comentários.** Sem sessão aberta no worktree, o TYBA abre uma com esse agente e cola o prompt no composer.
 
 | Opção | O que sobe |
 | --- | --- |
 | **Claude Code** | `claude` |
 | **Codex** | `codex` |
-| **Comando custom…** | o que você escrever — ex.: `claude --model opus` |
+| **Outro** | o campo **Comando do agente**. O nome do programa escolhe o agente (`codex` sobe o Codex, o resto sobe o Claude Code) e os argumentos vão para ele |
 
-O comando custom **roda dentro do worktree antes de o prompt ser colado**. Ele precisa ser um agente interativo de verdade: o TYBA espera o TUI ligar o bracketed paste (`DECSET 2004`) para saber que o composer está pronto — são até 30 tentativas de meio segundo, porque cold start de agente estoura qualquer `sleep` fixo. Um comando que nunca liga bracketed paste não recebe o prompt.
+O agente **roda dentro do worktree antes de o prompt ser colado**. Ele precisa ser um agente interativo de verdade: o TYBA espera o TUI ligar o bracketed paste (`DECSET 2004`) para saber que o composer está pronto — são até 30 tentativas de meio segundo, porque cold start de agente estoura qualquer `sleep` fixo. Um comando que nunca liga bracketed paste não recebe o prompt.
 
 <Note>
-O mesmo ajuste decide quem sugere mensagem de commit — com uma ressalva: [a sugestão só aceita `claude` ou `codex`](/pt-br/review/commit-e-push#qual-agente-responde). Comando custom cai em `claude`.
+O mesmo ajuste decide quem sugere mensagem de commit — com uma ressalva: [a sugestão só aceita `claude` ou `codex`](/pt-br/review/commit-e-push#qual-agente-responde). "Outro" cai em `claude`.
 </Note>
 
 ## Os outros dois caminhos
@@ -116,7 +117,7 @@ O mesmo encanamento serve mais duas coisas, e vale saber que são a mesma engren
 | Origem | Prompt |
 | --- | --- |
 | **Comentários que você deixou no diff** ([Ler o diff](/pt-br/review/ler-o-diff#comentar-uma-linha)) | `Revisei o diff deste worktree (base <sha>..HEAD) e deixei N comentário(s)…` — com o trecho da linha citado |
-| **Conflito de merge** ([Merge local](/pt-br/review/merge-local#materialize-quando-da-conflito)) | os arquivos conflitados, para o agente resolver na jaula |
+| **Conflito de merge** ([Merge local](/pt-br/review/merge-local#materialize-quando-da-conflito)) | os arquivos conflitados, para o agente resolver no worktree da sessão |
 
 Nos três casos: prompt colado, foco na sessão, você aperta enter.
 

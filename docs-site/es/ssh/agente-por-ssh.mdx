@@ -1,84 +1,56 @@
 ---
-title: "Agente por SSH: lo que pierdes"
+title: "El agente en el servidor"
 sidebarTitle: "Agente por SSH"
-description: "Nada te impide correr un agente dentro de un pane SSH. Pero del otro lado del caño, las dos garantías de TYBA no existen."
+description: "El claude que corre en un host SSH puede tener la baranda de TYBA y avisarte cuando te necesita, o no tener nada de eso. Depende de cómo se abrió la sesión."
 ---
 
-<Warning>
-**Un agente corriendo dentro de un pane SSH no tiene jaula y no pasa por el inbox de aprobaciones.**
+Correr `claude` o `codex` en un servidor funciona en cualquier pestaña SSH. Lo que cambia es cuánto ve y rechaza TYBA ahí. La regla corta: **en una [sesión en el daemon del host](/es/ssh/daemon-en-el-host), `claude` tiene la baranda y te avisa cuando te necesita; en una pestaña SSH común, no tiene nada de eso.**
 
-Es un agente crudo, en la máquina remota, sin nada de lo que TYBA existe para dar.
-</Warning>
+## Qué vale en cada caso
 
-## Lo que no existe
+| Dónde corre el agente | Baranda en el servidor | TYBA ve el estado |
+| --- | --- | --- |
+| **`claude` en una sesión en el daemon** (abierto desde `⌘T` o escrito en la pestaña) | Rechaza push a main/master, merge y aprobación de PR, y `--no-verify` | Sí: permiso, pregunta, fin de turno |
+| **`codex` en una sesión en el daemon** | Solo el `pre-push`: merge y aprobación de PR y `--no-verify` no se bloquean | Por la pantalla |
+| **`claude` abierto por otro camino, en una sesión en el daemon** | Solo el `pre-push`, y `--no-verify` o cambiar `core.hooksPath` lo saltea | Por la pantalla |
+| **Un agente en una pestaña SSH común** (tmux) | Ninguna | No |
 
-TYBA **no tiene sesión de agente remota**. Las sesiones de agente son siempre locales — el concepto ni siquiera admite un host.
+El panel dice en qué caso estás, con un aviso arriba cuando aparece el agente:
 
-Lo que existe es una sesión SSH, que es una terminal remota. Y nada te impide escribir `claude` o `codex` dentro de ella.
+- *"On … this claude has TYBA's guardrail: it refuses pushes to main/master, merging and approving PRs, and --no-verify."*
+- *"On … codex only has the pre-push: merging and approving PRs and --no-verify are not blocked there."*
+- *"On … TYBA only refuses pushes to main/master through pre-push, and --no-verify or changing core.hooksPath skips it. Merging and approving PRs are not blocked there."*
+- En una pestaña SSH común: *"claude is running on the server — without the TYBA guard rail (push to main, PR merge) and unobserved: no request notice, history or monitor."*
 
-Eso funciona. Solo que no es lo mismo, ni de lejos.
+{/* PRINT: agente-servidor-faixa — pestaña de sesión en el daemon del host ficticio "prod-api" con claude corriendo y la franja del guardarraíl de TYBA arriba
+<Frame>![Franja del agente en el servidor con el guardarraíl de TYBA](/images/v2/agente-servidor-faixa.png)</Frame> */}
 
-## Lo que pierdes
+## Cuando el agente del servidor te necesita
 
-<CardGroup cols={2}>
-  <Card title="La jaula" icon="lock-open">
-    No se aplica.
-  </Card>
-  <Card title="El inbox de aprobaciones" icon="circle-slash">
-    No existe.
-  </Card>
-</CardGroup>
+En una sesión en el daemon, `claude` avisa como uno local: el punto de la pestaña cambia, el Inbox recibe una tarjeta y el sistema muestra una notificación (*"… asks for permission"*, *"… has a question"*, *"… needs you"*).
 
-### Por qué la jaula no vale
+La tarjeta remota solo tiene **Go**, que lleva a la pestaña. No hay **Deny** desde la notificación ni cola de prompts para el agente del servidor: responde en la propia terminal.
 
-La jaula — Seatbelt, bubblewrap o el token restringido de Windows — se aplica **en el momento en que TYBA crea el proceso del agente**, en tu máquina.
+## Qué manda el servidor a TYBA
 
-Una sesión SSH es un proceso `ssh` local. Lo que corre del otro lado lo crea el servidor SSH del host remoto, y TYBA no tiene ningún alcance ahí. No hay dónde aplicar una política.
-
-Consecuencia: en el host remoto, el agente lee y escribe **todo lo que tu usuario lee y escribe**. Las claves de allá, los otros proyectos de allá, el `/etc` de allá. Nada de eso se filtra.
-
-### Por qué el inbox no vale
-
-El gate de aprobación funciona porque TYBA inyecta hooks en el agente y escucha los eventos en un servidor **local**. Cada herramienta que el agente va a usar se vuelve un evento, se clasifica en verde/amarillo/rojo, y te espera.
-
-Un agente del otro lado del caño no habla con ese servidor. Nunca llega al inbox.
-
-Concretamente, en un pane SSH:
-
-- No hay clasificación de riesgo.
-- `rm -rf`, `sudo`, `curl | sh` **no paran a preguntar**.
-- **`git push` a `main` no se rechaza.** El rechazo del core vale para las sesiones de agente de TYBA — no para un proceso cualquiera en una máquina remota.
-- TYBA ni siquiera sabe que eso es un agente. Para él, es texto pasando por una terminal.
-
-## Cómo saber si estás en esta situación
-
-Estás **protegido** cuando creaste la sesión por TYBA — New session, eligiendo Claude Code o Codex. Nace con worktree, jaula, env por allowlist e inbox.
-
-Estás **desprotegido** cuando abriste un pane SSH y escribiste el nombre del agente. Es un shell remoto, y la responsabilidad es tuya.
+Poco, a propósito. Del agente remoto cruzan solo el tipo de evento, el nombre de la herramienta, si es un subagente y un resumen corto, redactado en la app. La ruta del transcript, la carpeta y la entrada de la herramienta nunca salen del servidor. Todo evento es un aviso: nada que llega del servidor abre una pestaña, mata un proceso o escribe en la terminal.
 
 <Warning>
-**Nada en la interfaz avisa de la diferencia hoy.** Los dos panes son negros con texto blanco. La diferencia está solo en cómo nació la sesión.
+La baranda protege contra errores, no contra quien tiene tu cuenta en el servidor. En una cuenta compartida, cualquiera de ella habla con tu daemon y puede falsificar avisos.
 </Warning>
 
-## Qué hacer
+## Qué no toca TYBA en el servidor
 
-**Corre el agente localmente, contra código local.** Para eso fue construido TYBA: worktree aislado, jaula del kernel, revisión del diff antes de que algo salga.
-
-Si el código solo existe en el host remoto, ten claro que correr un agente allá es correr un agente sin red de protección — exactamente como sería correrlo sin TYBA. En ese caso, las contenciones son las del propio agente y las del host, no las de TYBA.
-
-## El broadcast es un caso distinto
-
-El [broadcast](/es/ssh/broadcast) **sí** tiene gate: cuando aprietas Enter, el comando pasa por el mismo clasificador de riesgo, y el rojo pide confirmación antes de disparar en N hosts.
-
-Pero fíjate en lo que protege: **lo que tú escribes**. No ve ni filtra nada que un agente haga dentro de un pane.
+- El `~/.claude/settings.json` de allá queda como está: los hooks van en la línea de comando de cada `claude` que abre TYBA.
+- La baranda y la carpeta del agente viven en `~/.tyba/remote-server/`, verificadas por sha256 en cada conexión. Sin ellas verificadas, la sesión en el daemon no abre.
 
 ## Ver también
 
 <CardGroup cols={2}>
-  <Card title="Plataformas" icon="shield" href="/es/seguridad/plataformas">
-    Lo que la jaula garantiza — donde existe.
+  <Card title="Sesiones en el daemon del host" icon="server" href="/es/ssh/daemon-en-el-host">
+    Instalar, abrir, reconectar y quitar.
   </Card>
-  <Card title="Clasificación de riesgo" icon="circle-alert" href="/es/seguridad/clasificacion-de-riesgo">
-    El gate que las sesiones locales tienen y el pane SSH no.
+  <Card title="Persistencia de la sesión" icon="history" href="/es/ssh/persistencia">
+    La pestaña SSH común, en el tmux del host.
   </Card>
 </CardGroup>

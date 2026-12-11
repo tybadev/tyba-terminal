@@ -15,7 +15,7 @@ description: "Split, navigate, resize — and the difference that trips up anyon
 <Tab title="Windows and Linux">
 | Action | Shortcut |
 | --- | --- |
-| Split right | `Ctrl+Shift+E` |
+| Split right | `Ctrl+Alt+D` |
 | Split down | `Ctrl+Shift+D` |
 </Tab>
 </Tabs>
@@ -121,27 +121,60 @@ Closing the last pane closes the tab along with it. The neighboring panes rearra
 
 The pane tree, the proportions and the active pane are saved on every change. Close and reopen TYBA and the layout comes back.
 
-What comes back *inside* the panes depends on **Settings → Code → On app start**:
+On macOS and Linux, a session that stayed alive while the app was closed comes back in the same pane, with the same process, whatever the option below. See [Sessions that keep running](/en/terminal/sessions-keep-running).
+
+What comes back *inside* panes whose session died (machine restarted, Windows, terminals' process down) depends on **Settings → General → When TYBA opens → What comes back**:
 
 | Option | What it does |
 | --- | --- |
-| **Reopen the sessions** (default) | Recreates the shell sessions and **reattaches SSH sessions** to the tmux still alive on the host |
+| **The sessions** (default) | Recreates the shell sessions and **reattaches SSH sessions** to the tmux still alive on the host |
 | **Layout only** | Keeps the layout, without restarting anything |
-| **New window** | Starts clean |
+| **Nothing** | Starts clean |
 
 <Note>
-SSH panes are the only ones that bring work back: the remote shell never stopped, and the reattach hands you back whatever was running. See [session persistence](/en/ssh/persistence).
+SSH panes also bring work back, another way: the remote shell never stopped, and the reattach hands you back whatever was running. See [session persistence](/en/ssh/persistence).
 </Note>
 
 <Warning>
-**Agent sessions never restart on their own**, under any of the options. An agent coming back out of nowhere, unasked, would do work you didn't ask for.
+**An agent session that died never restarts on its own**, under any of the options. An agent coming back out of nowhere, unasked, would do work you didn't ask for. An agent that stayed alive isn't restarted: it just kept going.
 </Warning>
+
+## Maximize, swap and move
+
+{/* PRINT: pane-zoom-e-mover — tab with three panes, context menu open on one showing Maximize pane / Swap with neighbor / Move to another tab; fictitious project "shop-api"
+<Frame>![Pane context menu](/images/v2/pane-zoom-e-mover.png)</Frame> */}
+
+Right click a pane:
+
+| Item | What it does |
+| --- | --- |
+| **Maximize pane** / **Restore pane** | The pane fills the whole tab; the others keep running, hidden. The tab gets the **1 of N** capsule: click it to restore. |
+| **Swap with neighbor** | Swaps the pane with its neighbor. The process goes with it. |
+| **Move to another tab** | Takes the pane, with its process, to another tab or to a **New tab**. |
+
+**By dragging:** with the tab split, hover the top of the pane and grab the **⠿ move** handle. Drop it in the **center** of another pane to swap the two, or on an **edge** to dock the pane on that side.
+
+<Tabs>
+<Tab title="macOS">
+| Action | Shortcut |
+| --- | --- |
+| Maximize / restore | `⌘⇧↩` |
+| Swap with the pane in a direction | `⌘⌥⇧` + arrows |
+| Back to the previous pane | `⌘⌥[` |
+</Tab>
+<Tab title="Windows and Linux">
+These actions **ship without a shortcut** on Windows and Linux: the obvious combinations already belong to other programs (`Ctrl+Shift+Enter` is the agent's line break, `Alt+Shift`+arrows belongs to editors, `Ctrl+Alt+[` is `AltGr+[` on European keyboards). Pick your own in **Settings → Shortcuts**.
+</Tab>
+</Tabs>
+
+Moving refuses to take the last pane out of a session. A permission request or agent notice in a pane hidden by the zoom undoes the zoom, so you see it.
+
+The same works from the [CLI](/en/agent/cli): `tyba zoom`, `tyba swap`, `tyba move` and `tyba focus --back`.
 
 ## What doesn't exist
 
 | | |
 | --- | --- |
-| **Zoom / maximize pane** | Doesn't exist. No shortcut, no menu. |
 | **A pane limit** | There's no limit in the code. |
 
 ## See also

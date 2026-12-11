@@ -2,6 +2,10 @@
 # Sourceado no fim do .zshrc gerado em ZDOTDIR, DEPOIS da config do usuario.
 
 if [[ -o interactive ]] && autoload -Uz add-zsh-hook 2>/dev/null; then
+  # Tecla de controle apertada com comando rodando (^C, ^V...) nao volta como
+  # texto: o tty ecoaria `^C` na saida, e o bloco ja diz "^C interrompido".
+  stty -echoctl 2>/dev/null
+
   __tyba_esc() { printf '\033]%s\007' "$1"; }
 
   __tyba_urlencode() {
@@ -176,48 +180,72 @@ if [[ -o interactive ]] && autoload -Uz add-zsh-hook 2>/dev/null; then
   # nao copiar essa escolha. Se estas sequencias conflitarem com algum plugin,
   # sao o ponto unico a mudar.
   bindkey '\e~' __tyba_prompt_toggle
-  bindkey '\e=' kill-buffer
+  # Alt+= vale em TODO keymap, inclusive no modo de comando do vi: la o texto
+  # que o app envia viraria comando vi (`c`, `d`...). O widget limpa a linha e
+  # volta ao keymap principal, para o resto chegar como digitacao.
+  __tyba_kill_line() { zle kill-buffer; zle -K main; }
+  # O keymap do editor vai para o core a cada linha e a cada troca: no modo de
+  # comando do vi o core nao digita nada no shell (retomar conversa recusa).
+  __tyba_keymap() { __tyba_esc "633;P;tyba-keymap=$KEYMAP"; }
+  if autoload -Uz add-zle-hook-widget 2>/dev/null; then
+    add-zle-hook-widget line-init __tyba_keymap
+    add-zle-hook-widget keymap-select __tyba_keymap
+  fi
+  zle -N __tyba_kill_line
+  bindkey -M emacs '\e=' __tyba_kill_line
+  bindkey -M viins '\e=' __tyba_kill_line
+  bindkey -M vicmd '\e=' __tyba_kill_line
 
   __tyba_osc7
 fi
 
 # --- Shim de agente v2 (passo 2: canal shim<->core) -------------------------
 #
-# POR QUE FUNCAO DE SHELL, e nao OSC. O gate do TYBA e montado no spawn do
-# agente: jaula, env por allowlist e a config de hook que faz ele pedir licenca
-# antes de agir. Nada disso da para pendurar num processo ja nascido, entao
-# `claude` digitado no shell fica para sempre sem gate — e a unica oferta
-# possivel depois e matar e subir de novo, que o dono nao aceita.
+# POR QUE FUNCAO DE SHELL, e nao OSC. O TYBA observa o claude pelos hooks
+# que entram por `--settings` no spawn: monitor, conversa, subagentes, aviso
+# de pedido e o guarda-corpo fixo (push para main/master e merge de PR). Nada
+# disso da para pendurar num processo ja nascido, entao o `claude` digitado
+# precisa passar pelo TYBA antes do exec.
 #
 # Interceptar exige um ponto de BLOQUEIO antes do exec. OSC 133/633 dispara no
 # preexec, sim, mas OSC e saida, mao unica: quando o core le o byte o exec ja
 # aconteceu. Funcao de shell bloqueia, e e o idioma que direnv, nvm e pyenv
 # usam ha anos — inspecionavel com `type claude`, com escotilha conhecida.
 #
-# SO `claude` PURO, SEM ARGUMENTO NENHUM, GATEIA (Q1, ADR 2026-09-02):
-# `claude <args>` cai cru pra `command claude "$@"`. Encaminhar "$@" pro canal
-# reabriria a superfície que o teste anti-bypass fecha — o pedido ao core e
-# sempre "hospede claude", nunca "execute isto com estes argumentos".
+# TODA FORMA DE CHAMAR `claude` PASSA PELO `_jail` (M6-A do claude-monitor):
+# `claude`, `claude -c`, `claude --resume <id>`, `claude -p "..."`. Os args vao
+# como "$@" depois de `--` (argv, um por argumento — nunca string de shell), e
+# quem decide o caminho e o `_jail` e, de novo, o core: sessao de agente sobe
+# hospedada (sem jaula, com o env deste shell; a permissao e do prompt do
+# proprio Claude); versao, ajuda e subcomandos de configuracao passam crus;
+# flag que desligaria os hooks e o guarda-corpo e recusada.
+#
+# WRAPPER NO PATH. A funcao so pega o que a shell interativa digita. `command
+# claude`, scripts e Makefiles procuram `claude` no PATH — por isso o
+# diretorio do wrapper do TYBA (`$TYBA_WRAPPER_DIR`, 0700, do usuario) entra
+# na FRENTE do PATH aqui, depois de toda a config do usuario ter rodado. O
+# wrapper faz o mesmo `_jail -- "$@"`, e o `_jail` sempre executa o claude de
+# verdade pelo caminho resolvido (`$TYBA_REAL_CLAUDE`), nunca o wrapper.
 #
 # SEM exec: `"$TYBA_BIN" _jail` roda como FILHO desta funcao, no MESMO pane. O
-# `exec` substituiria o PROPRIO shell — sair do agente mataria a aba. A cadeia
-# tyba -> _seccomp-exec -> bwrap -> claude e mutacao-exec de UM UNICO filho da
-# shell; a shell em si nunca e tocada.
+# `exec` substituiria o PROPRIO shell — sair do agente mataria a aba. O
+# `_jail` troca a si mesmo pelo claude (exec no filho); a shell em si nunca e
+# tocada.
 #
 # FALHA ABERTA e a regra permanente: sem TYBA_BIN, o shim inteiro nem se
 # instala (bloco abaixo). Com TYBA_BIN setado mas inalcancavel (arquivo sumiu,
 # sem permissao de execucao), o `else` cai pro binario de verdade e sai do
-# caminho. Sem o core respondendo, ou sem jaula, quem cai pro binario de
-# verdade e o PROPRIO `tyba _jail` (ele faz `exec claude` por dentro). Um
+# caminho. Sem o core respondendo, quem cai pro binario de verdade e o
+# PROPRIO `tyba _jail`, avisando que o claude roda sem os hooks do TYBA. Um
 # terminal que se recusa a rodar o que foi digitado esta quebrado, e ligado
 # por padrao o raio disso e todo mundo.
 #
 # NUNCA `"$TYBA_BIN" _jail || command claude`: o `_jail` da `exec` na cadeia
 # hospedada, entao o status que volta pra shell e o do claude HOSPEDADO. Um
 # agente que saiu com codigo diferente de zero (erro, Ctrl-C, crash) faria o
-# `||` relancar um claude CRU, sem gate e sem jaula, sem ninguem ter digitado
-# nada — e a sessao seguinte nasceria fora do gate. A decisao de cair pro
-# binario de verdade e tomada ANTES de lancar, nunca pelo status de saida.
+# `||` relancar um claude CRU, sem os hooks do TYBA, sem ninguem ter digitado
+# nada. A decisao de cair pro binario de verdade e tomada ANTES de lancar,
+# nunca pelo status de saida.
 if [ -n "${TYBA_BIN:-}" ] && [ "${TYBA_AGENT_SHIM:-1}" = "1" ]; then
   __tyba_shim_record() {
     # Rastro so quando alguem pede (o teste pede). Em uso normal a variavel nao
@@ -226,16 +254,42 @@ if [ -n "${TYBA_BIN:-}" ] && [ "${TYBA_AGENT_SHIM:-1}" = "1" ]; then
     return 0
   }
 
-  claude() {
+  # `function nome {` e nao `nome() {`: com um `alias claude=...` do dono o
+  # shell expandiria o nome na definicao, daria erro de sintaxe e abortaria o
+  # resto do rc. Depois de `function` o alias nao expande; e o alias do dono
+  # que termina em `claude` ainda cai nesta funcao.
+  function claude {
     __tyba_shim_record "claude"
-    if [ "$#" -eq 0 ]; then
-      if [ -x "$TYBA_BIN" ]; then
-        "$TYBA_BIN" _jail
-      else
-        command claude
-      fi
+    if [ -x "$TYBA_BIN" ]; then
+      "$TYBA_BIN" _jail -- "$@"
     else
       command claude "$@"
     fi
   }
+
+  # `codex` digitado: sobe o codex de verdade com o hook pre-push do TYBA
+  # (push para main/master), sem gate e sem jaula. Mesmas escotilhas do
+  # claude: caminho absoluto pula, TYBA_AGENT_SHIM=0 desliga. No shell de um
+  # no Terminal do Orbit (fatia 4) passa pelo core (`_jail-codex`), que da a
+  # ele tambem as ferramentas do Orbit; recusado ou sem core, cai no mesmo
+  # codex livre de `_codex`.
+  function codex {
+    __tyba_shim_record "codex"
+    if [ -x "$TYBA_BIN" ]; then
+      if [ "${TYBA_ORBIT_TERMINAL:-}" = "1" ]; then
+        "$TYBA_BIN" _jail-codex -- "$@"
+      else
+        "$TYBA_BIN" _codex -- "$@"
+      fi
+    else
+      command codex "$@"
+    fi
+  }
+
+  if [ -n "${TYBA_WRAPPER_DIR:-}" ] && [ -x "$TYBA_WRAPPER_DIR/claude" ]; then
+    case ":$PATH:" in
+      *":$TYBA_WRAPPER_DIR:"*) ;;
+      *) PATH="$TYBA_WRAPPER_DIR:$PATH"; export PATH ;;
+    esac
+  fi
 fi

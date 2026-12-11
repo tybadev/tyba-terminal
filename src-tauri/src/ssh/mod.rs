@@ -6,11 +6,17 @@ pub mod broadcast;
 pub mod classify;
 pub mod command;
 pub mod config;
+pub mod connect_gate;
 pub mod query;
 pub mod remote_rc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod stream_forward;
 pub mod test_conn;
 pub mod tmux;
 pub mod tunnel;
+pub mod typed;
+pub mod typed_prefs;
+pub mod typed_swap;
 
 /// Como o Host autentica. `Auto` é o de antes desta entrega: nenhuma opção de
 /// autenticação no bloco além do `IdentityFile` legado.
@@ -315,6 +321,25 @@ pub fn home_dir() -> Option<std::path::PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
 }
 
+/// Um usuário que não existe no host: Linux diferencia maiúscula de minúscula.
+/// Só os e2e de `tests/ssh_real_host.rs` usam; mora aqui para o teste dele
+/// rodar no `cargo test --lib`, que é o que o CI roda.
+#[doc(hidden)]
+pub fn wrong_user(user: &str) -> String {
+    let mut chars = user.chars();
+    let first = chars.next().unwrap_or('x');
+    let rest: String = chars.collect();
+    let upper: String = first.to_uppercase().chain(rest.chars()).collect();
+    if upper != user {
+        return upper;
+    }
+    let lower: String = first.to_lowercase().chain(rest.chars()).collect();
+    if lower != user {
+        return lower;
+    }
+    format!("X{user}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::remote_rc::RemoteShell;
@@ -460,5 +485,12 @@ mod tests {
             Persistence::Unknown,
             "o core não sabia: o pane não pode afirmar persistência que ninguém apurou"
         );
+    }
+
+    #[test]
+    fn usuario_errado_difere_do_real_so_na_caixa() {
+        assert_eq!(wrong_user("operador"), "Operador");
+        assert_eq!(wrong_user("Operador"), "operador");
+        assert_eq!(wrong_user("1op"), "X1op");
     }
 }

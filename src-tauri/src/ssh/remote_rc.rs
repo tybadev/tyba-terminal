@@ -117,6 +117,14 @@ pub fn rc_files(shell: &RemoteShell) -> Vec<(&'static str, String)> {
 /// `$d` já está expandido pelo `sh` de fora quando tmux recebe a string; as
 /// aspas escapadas são as que o lexer do tmux vai consumir.
 fn pane_command(shell: &RemoteShell, prompt_mode: bool) -> String {
+    launch(shell, prompt_mode, None)
+}
+
+/// O comando que sobe o shell com o rc; `exe` troca o nome (`bash`/`zsh`,
+/// achado pelo PATH) por outra palavra de shell — no daemon, `\"$SHELL\"`,
+/// o caminho absoluto do passwd (o PATH mínimo da decisão 9 não acha shell
+/// fora de `/usr/local/bin:/usr/bin:/bin`, e o `exec` falho não volta).
+fn launch(shell: &RemoteShell, prompt_mode: bool, exe: Option<&str>) -> String {
     let prompt = if prompt_mode {
         " TYBA_PROMPT_MODE=1 SPACESHIP_PROMPT_ASYNC=false"
     } else {
@@ -125,11 +133,13 @@ fn pane_command(shell: &RemoteShell, prompt_mode: bool) -> String {
     match shell {
         RemoteShell::Bash => format!(
             "exec env -u TMUX TYBA_RC_DIR=\\\"$d\\\" TYBA_LOGIN_SHELL=1{prompt} \
-             bash --rcfile \\\"$d/{BASH_RC_NAME}\\\" -i"
+             {exe} --rcfile \\\"$d/{BASH_RC_NAME}\\\" -i",
+            exe = exe.unwrap_or("bash"),
         ),
         RemoteShell::Zsh => format!(
             "exec env -u TMUX TYBA_RC_DIR=\\\"$d\\\" ZDOTDIR=\\\"$d\\\" \
-             TYBA_USER_ZDOTDIR=\\\"${{ZDOTDIR:-$HOME}}\\\"{prompt} zsh -l -i"
+             TYBA_USER_ZDOTDIR=\\\"${{ZDOTDIR:-$HOME}}\\\"{prompt} {exe} -l -i",
+            exe = exe.unwrap_or("zsh"),
         ),
         RemoteShell::Unsupported(_) => String::new(),
     }
@@ -184,11 +194,6 @@ pub fn remote_command_with(
     if !integrate || !shell.integrable() {
         return tmux::wrap_command_with_nonce(tmux_name, nonce);
     }
-    let files = rc_files(&shell)
-        .into_iter()
-        .map(|(name, body)| format!("{name}:{}", b64(&body)))
-        .collect::<Vec<_>>()
-        .join(" ");
     let pane = pane_command(&shell, prompt_mode);
     let direct = direct_command(&shell, prompt_mode);
     let script = format!(
@@ -213,26 +218,70 @@ pub fn remote_command_with(
         // usuário — quem falha aqui degrada para sessão comum, nunca tenta outro
         // nome.
         "{login} \
-         b=; printf %s Zm9v | base64 -d >/dev/null 2>&1 && b=\"base64 -d\"; \
-         [ -z \"$b\" ] && printf %s Zm9v | base64 -D >/dev/null 2>&1 && b=\"base64 -D\"; \
+         {B64_PROBE} \
          {attach_branch} \
-         d=; [ -n \"$b\" ] && d=\"${{XDG_RUNTIME_DIR:-/tmp}}/tyba-{token}\"; \
+         {materialize} \
+         {tmux_branch} \
+         [ -n \"$d\" ] && {direct}; \
+         exec \"${{SHELL:-/bin/sh}}\" -l",
+        login = tmux::login_marker_printf(nonce),
+        attach_branch = attach_branch(tmux_name, nonce),
+        materialize = materialize(&shell, "${XDG_RUNTIME_DIR:-/tmp}"),
+        tmux_branch = tmux_branch(tmux_name, nonce, &pane),
+    );
+    tmux::sh_c(&script)
+}
+
+/// Descobre o `base64` do servidor (`-d` no GNU/BusyBox, `-D` no macOS
+/// antigo). `$b` vazio quer dizer "não dá para materializar o rc".
+const B64_PROBE: &str = "\
+b=; printf %s Zm9v | base64 -d >/dev/null 2>&1 && b=\"base64 -d\"; \
+[ -z \"$b\" ] && printf %s Zm9v | base64 -D >/dev/null 2>&1 && b=\"base64 -D\";";
+
+/// Materializa o rc numa pasta privada nova (`$d`), na ordem da regra 9 —
+/// ver o comentário em [`remote_command_with`]. Qualquer falha deixa `$d`
+/// vazio e o chamador degrada para o login comum.
+fn materialize(shell: &RemoteShell, base: &str) -> String {
+    let files = rc_files(shell)
+        .into_iter()
+        .map(|(name, body)| format!("{name}:{}", b64(&body)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "d=; [ -n \"$b\" ] && d=\"{base}/tyba-{token}\"; \
          tyba_wipe() {{ [ -n \"$d\" ] && rm -rf \"$d\" 2>/dev/null; }}; \
          trap tyba_wipe HUP TERM INT; \
          [ -n \"$d\" ] && {{ (umask 077; mkdir \"$d\") 2>/dev/null || d=; }}; \
          for f in {files}; do \
            [ -n \"$d\" ] || break; \
            printf %s \"${{f#*:}}\" | $b > \"$d/${{f%%:*}}\" 2>/dev/null || {{ rm -rf \"$d\"; d=; }}; \
-         done; \
-         {tmux_branch} \
-         [ -n \"$d\" ] && {direct}; \
-         exec \"${{SHELL:-/bin/sh}}\" -l",
-        login = tmux::login_marker_printf(nonce),
-        attach_branch = attach_branch(tmux_name, nonce),
-        tmux_branch = tmux_branch(tmux_name, nonce, &pane),
+         done;",
         token = dir_token(),
-    );
-    tmux::sh_c(&script)
+    )
+}
+
+/// O script de uma sessão nova no daemon do TYBA de um host SSH (R2), para
+/// rodar como `/bin/sh -c <script>` pelo próprio daemon.
+///
+/// É o rc integrado de [`remote_command_with`] sem o que só existe por causa
+/// do `ssh`: sem tmux (o PTY é do daemon, que já dá a persistência) e sem o
+/// marco de login (não há Cano esperando login aqui) — e, por isso, sem
+/// nonce. A pasta privada nasce e some do mesmo jeito (regra 9); se não der
+/// para materializar, ou o shell não for integrável, a sessão abre como login
+/// comum no `$SHELL` que o env da sessão traz.
+pub fn daemon_command(shell: &RemoteShell, prompt_mode: bool) -> String {
+    const LOGIN: &str = "exec \"${SHELL:-/bin/sh}\" -l";
+    if !shell.integrable() {
+        return LOGIN.to_string();
+    }
+    // A pasta mora em `~/.tyba` (cadeia do dono, conferida pelo `locate`):
+    // na `/tmp` outro usuário leria o token no argv e plantaria a pasta antes
+    // (a sessão degradaria calada). Sem `~/.tyba`, o `mkdir` falha e degrada.
+    let direct = launch(shell, prompt_mode, Some("\\\"$SHELL\\\"")).replace("\\\"", "\"");
+    format!(
+        "{B64_PROBE} {materialize} [ -n \"$d\" ] && {direct}; {LOGIN}",
+        materialize = materialize(shell, "$HOME/.tyba"),
+    )
 }
 
 /// O ramo de REATAR, antes de qualquer arquivo tocar o servidor.
@@ -644,6 +693,118 @@ mod tests {
         #[test]
         fn o_rc_do_zsh_tambem_chega_e_tambem_some() {
             roda(RemoteShell::Zsh);
+        }
+
+        /// O `daemon_command` como o daemon do host o roda (`/bin/sh -c`),
+        /// com o shell lendo o roteiro do stdin. Devolve o stdout e o que
+        /// sobrou na pasta de runtime.
+        fn roda_no_daemon(
+            shell: &RemoteShell,
+            bin: &std::path::Path,
+            login: &std::path::Path,
+            stdin: &str,
+        ) -> (String, Vec<String>) {
+            // O env da decisão 9 não tem `XDG_RUNTIME_DIR`: a pasta do rc
+            // mora em `~/.tyba`, que o `install` deixa 0700.
+            let home = tempfile::tempdir().unwrap();
+            let run = home.path().join(".tyba");
+            std::fs::create_dir(&run).unwrap();
+            let out = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(daemon_command(shell, false))
+                .env_clear()
+                .env("PATH", bin)
+                .env("HOME", home.path())
+                .env("SHELL", login)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    child.stdin.as_mut().unwrap().write_all(stdin.as_bytes())?;
+                    child.wait_with_output()
+                })
+                .unwrap();
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                listagem(&run),
+            )
+        }
+
+        /// Gate do 3b-2: o shell do passwd fora do PATH mínimo (linuxbrew,
+        /// nix) sobe pelo `$SHELL` absoluto — pelo nome, o `exec` dava 127,
+        /// a aba morria e a pasta ficava.
+        #[test]
+        fn no_daemon_o_shell_fora_do_path_sobe_pelo_caminho() {
+            for shell in [RemoteShell::Bash, RemoteShell::Zsh] {
+                let (tools, longe) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+                let program = shell.label();
+                let (Some(bin), Some(fora)) = (
+                    fake_path(tools.path(), &["sh", "base64", "mkdir", "env", "rm"]),
+                    fake_path(longe.path(), &[program]),
+                ) else {
+                    continue;
+                };
+                let (stdout, sobra) =
+                    roda_no_daemon(&shell, &bin, &fora.join(program), probe_line(&shell));
+                assert!(
+                    stdout.contains("TYBA_MARK=1:\n"),
+                    "{program}: o rc tem de chegar ao shell de fora do PATH; got: {stdout:?}"
+                );
+                assert!(sobra.is_empty(), "{program}: sobrou {sobra:?}");
+            }
+        }
+
+        #[test]
+        fn no_daemon_o_rc_chega_ao_shell_e_a_pasta_some() {
+            for shell in [RemoteShell::Bash, RemoteShell::Zsh] {
+                let tools = tempfile::tempdir().unwrap();
+                let program = shell.label();
+                let Some(bin) = fake_path(
+                    tools.path(),
+                    &["sh", program, "base64", "mkdir", "env", "rm"],
+                ) else {
+                    continue; // máquina sem um dos utilitários
+                };
+                let (stdout, sobra) =
+                    roda_no_daemon(&shell, &bin, &bin.join(program), probe_line(&shell));
+                assert!(
+                    stdout.contains("TYBA_MARK=1:\n"),
+                    "{program}: o shell da sessão do daemon tem de ler o rc do TYBA; \
+                     got: {stdout:?}"
+                );
+                assert!(
+                    !stdout.contains("tyba-ssh-login=") && !stdout.contains("tyba-ctl="),
+                    "{program}: sem Cano nem tmux, nenhum marco de login ou controle"
+                );
+                assert!(sobra.is_empty(), "{program}: sobrou {sobra:?}");
+            }
+        }
+
+        /// Shell não integrável (e servidor sem `base64`) caem no login comum
+        /// do `$SHELL`, sem pasta nenhuma no servidor.
+        #[test]
+        fn no_daemon_sem_integracao_cai_no_login_comum() {
+            let tools = tempfile::tempdir().unwrap();
+            let Some(bin) = fake_path(tools.path(), &["sh", "bash", "mkdir", "env", "rm"]) else {
+                return;
+            };
+            let login = tools.path().join("login-shell");
+            std::fs::write(&login, "#!/bin/sh\nprintf 'LOGIN=%s\\n' \"$*\"\n").unwrap();
+            std::fs::set_permissions(&login, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+
+            let fish = RemoteShell::Unsupported("fish".into());
+            assert_eq!(daemon_command(&fish, true), "exec \"${SHELL:-/bin/sh}\" -l");
+            let (stdout, sobra) = roda_no_daemon(&fish, &bin, &login, "");
+            assert_eq!(stdout, "LOGIN=-l\n");
+            assert!(sobra.is_empty(), "sobrou {sobra:?}");
+
+            // bash integrável, mas o PATH não tem `base64`: degrada igual.
+            let (stdout, sobra) = roda_no_daemon(&RemoteShell::Bash, &bin, &login, "");
+            assert_eq!(stdout, "LOGIN=-l\n");
+            assert!(sobra.is_empty(), "sobrou {sobra:?}");
         }
 
         /// Um `mkdir` falso que trava por 30 s DENTRO da chamada, criando a

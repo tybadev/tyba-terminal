@@ -7,12 +7,15 @@ Editar sin inteligencia de lenguaje es editar a ciegas. El panel conecta un lang
 
 ## Lo que ganás
 
-Para unos 15 lenguajes (Rust, TypeScript, Python, Go, y demás), mientras editás:
+Para 15 servers (Rust, TypeScript, Python, Go, Bash, YAML, TOML, Dockerfile, Markdown, JSON, Terraform, Clojure, Elixir, PHP y Java), mientras editás:
 
 - **Completion** — sugerencias mientras escribís, o forzadas con `⌃Space`.
-- **Diagnostics** — los errores y warnings aparecen como un subrayado ondulado en la línea, con un contador en el header del panel. No hay un panel de "Problems" aparte; el error queda donde ocurre.
+- **Diagnostics** — los errores y warnings aparecen como un subrayado ondulado en la línea, y el pie del editor los cuenta (`2 errors · 1 warning`). No hay un panel de "Problems" aparte; el error queda donde ocurre.
+- **Correcciones** — con el cursor en una línea con error, una tarjeta muestra el mensaje y, cuando el server lo ofrece, botones **Fix: …** que aplican la corrección.
 - **Hover** — poné el cursor sobre un símbolo y ves su tipo y su doc.
-- **Goto-def** — saltá a la definición de una función o un tipo. Si está dentro de la raíz del panel, el panel navega hasta ahí; si está afuera, TYBA te dice dónde.
+- **Goto-def** — saltá a la definición de una función o un tipo. Si está dentro de la raíz de la pantalla, el editor navega hasta ahí; si está afuera, TYBA te avisa (*Definition outside the panel root*) y ofrece **open in external editor**.
+
+El estado del server queda en el pie del editor: *starting…*, *ready* o *LSP unavailable* — hacé clic para reintentar. Java (Eclipse JDT) es **experimental** y viene apagado en esta versión.
 
 ## Cuando el server no está instalado
 
@@ -23,20 +26,25 @@ Acá está la parte que ves pasar. Cada lenguaje necesita su language server (el
     Nada que hacer. Lo que está en tu `PATH` siempre gana.
   </Step>
   <Step title="Si no lo tenés, TYBA se ofrece a descargarlo">
-    Aparece una tarjeta con el nombre del server, la versión, el tamaño y la fuente (el dominio oficial), con un sello que dice que la descarga está verificada por checksum. No tenés que instalar nada a mano.
+    Para rust-analyzer, typescript-language-server, Pyright, Taplo, Marksman, terraform-ls y clojure-lsp, en macOS y Linux, aparece una tarjeta *available as a verified download*, con el tamaño, la fuente (el dominio oficial) y el sello **verified**. Los botones son **accept & download**, **use mine** y **decline**.
   </Step>
   <Step title="Aceptás, lo descarga y lo levanta">
-    Una barra muestra el progreso; cuando termina, el indicador del header pasa de *ausente* a *instalando* y después a *vivo*, y la completion empieza a funcionar. Si preferís usar el tuyo, la tarjeta también te da el comando de instalación para correrlo vos.
+    Una barra muestra el progreso, la verificación del checksum y la instalación; cuando termina, el server sube solo y la completion empieza a funcionar.
   </Step>
 </Steps>
 
+Para los otros servers — o si preferís instalar el tuyo — el pie muestra *not installed* con el comando de instalación, y los botones **install in terminal** y **copy command**.
+
 La descarga está **pineada**: la versión y el checksum vienen atados a cada release de TYBA y se verifican byte a byte antes de correr. Si lo que se descargó no coincide con lo esperado, TYBA lo rechaza y te muestra el error — nunca ejecuta un binario que no da.
+
+{/* PRINT: lsp-download-verificado — editor de la pantalla de Archivos con `src/main.rs` de un proyecto ficticio en ~/proyectos/cli, y la tarjeta "rust-analyzer available as a verified download" con tamaño, fuente, sello verified y los botones accept & download, use mine y decline
+<Frame>![Oferta de descarga verificada del language server](/images/v2/lsp-download-verificado.png)</Frame> */}
 
 ## Por qué corre aislado
 
 Un language server no es pasivo: ejecuta código del proyecto que indexa. El `rust-analyzer` corre `build.rs` y proc macros; el `tsserver` carga plugins declarados en el `package.json`. En un worktree de agente, ese "código del proyecto" es código que escribió el agente — posiblemente bajo prompt injection.
 
-Por eso el server levanta **dentro de la misma jaula** que el resto de TYBA usa para los agentes: sin red, sin escribir fuera del workspace. Lo notás en dos cosas — pidió consentimiento para descargar por seguridad (la descarga ocurre en el core, no en el server aislado), y es por eso que el server no alcanza internet. Ningún editor del mercado enjaula al language server que corre; acá corre contenido.
+Por eso el server levanta **dentro de una jaula del sistema**: sin red, sin escribir fuera del workspace. Lo notás en dos cosas — pidió consentimiento para descargar por seguridad (la descarga ocurre en el core, no en el server aislado), y es por eso que el server no alcanza internet. Ningún editor del mercado enjaula al language server que corre; acá corre contenido.
 
 <Note>
 **En Windows, el LSP no levanta en esta versión.** El resto del panel — árbol, viewer, edición, git, fuzzy finder — funciona normal; solo la inteligencia de lenguaje queda afuera en Windows por ahora. En macOS y Linux funciona.

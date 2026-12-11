@@ -42,11 +42,11 @@ const FALLBACK_DARK: TerminalPalette = {
 };
 
 const FALLBACK_LIGHT: TerminalPalette = {
-  background: "#fbfbfd",
+  background: "#ffffff",
   foreground: "#17171c",
-  cursor: "#4e9622",
-  cursorAccent: "#fbfbfd",
-  selectionBackground: "#4e96224d",
+  cursor: "#1152d2",
+  cursorAccent: "#ffffff",
+  selectionBackground: "#1152d24d",
   ansi: [
     "#2a2a31", "#d6402e", "#4e9622", "#c47c14",
     "#3b66d6", "#d33d84", "#0f9d8c", "#e9e9ee",
@@ -77,7 +77,14 @@ function effectiveBase(): "dark" | "light" {
     : "dark";
 }
 
+/**
+ * Tema em pré-visualização (o mouse em cima de um cartão nas Configurações):
+ * pinta o app inteiro sem gravar nada. `null` volta ao que está escolhido.
+ */
+let preview: Theme | null = null;
+
 function activeTheme(): Theme | null {
+  if (preview) return preview;
   if (!state) return null;
   return effectiveBase() === "light" ? state.light : state.dark;
 }
@@ -209,6 +216,9 @@ function apply() {
   appliedVars = [];
 
   const theme = activeTheme();
+  // Importado usa o atributo de polaridade do TYBA; esta marca o tira dos
+  // blocos de literais que só o TYBA leva (styles.css).
+  root.toggleAttribute("data-imported", !!theme && !theme.builtin);
   if (theme && !theme.builtin) {
     const vars = computeVars(theme);
     for (const [name, value] of Object.entries(vars)) {
@@ -250,6 +260,18 @@ export function setThemeMode(next: ThemeMode) {
   apply();
   for (const cb of modeListeners) cb(next);
   void setThemeModeCmd(next).catch(() => {});
+}
+
+export function previewTheme(theme: Theme | null) {
+  if (preview?.id === theme?.id) return;
+  preview = theme;
+  apply();
+}
+
+/** Escolhe o tema de um dos lados (escuro ou claro) sem mexer no modo. */
+export async function setSlotTheme(theme: Theme): Promise<void> {
+  preview = null;
+  await setThemeSlot(theme.base, theme.id);
 }
 
 export async function applyTheme(theme: Theme): Promise<void> {

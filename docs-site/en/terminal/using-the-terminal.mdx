@@ -60,17 +60,24 @@ Right-click in the terminal:
 
 | Item | What it does |
 | --- | --- |
+| **Copy link** | Only shows up when you right-click a link. Copies the URL without opening it. |
 | **Copy selection** | Plain text. |
 | **Copy as Markdown** | The same, between ```` ``` ````. |
 | **Paste** | Goes through the [paste check](/en/terminal/safe-paste). |
 | **Search in terminal** | Opens [search](/en/terminal/search). |
+| **Maximize pane** / **Swap with neighbor** / **Move to another tab** | Only in a split tab. The same gestures as [split](/en/interface/split-panes). |
 | **Split right** / **Split down** | Same as the [split](/en/interface/split-panes) shortcuts. |
 
 Both copy items are disabled without a selection.
 
+{/* PRINT: terminal-menu-de-contexto — context menu open over a link in a pane of a split tab, with Copy link at the top and the pane items visible; fictitious `bun run dev` output in ~/projects/api with http://localhost:3000
+<Frame>![Terminal context menu](/images/v2/terminal-menu-de-contexto.png)</Frame> */}
+
 ## Clickable links
 
-URLs in the output become links. Clicking opens them **in your default browser**, not inside TYBA.
+URLs in the output become links. **`⌘`+click** (`Ctrl`+click on Windows and Linux) opens them **in your default browser**, not inside TYBA. A plain click opens nothing: it's still selection. Hovering shows the hint.
+
+File paths become links too — `src/app.tsx`, `./lib/db.rs:12`. The same `⌘`+click opens the file in the [Files screen](/en/files/panel), at that line. To turn it off, use **Settings → Integrations → Editor → ⌘-click opens inside TYBA** (`Ctrl-click` outside macOS).
 
 <Warning>
 Only `http://` and `https://` open. Any other scheme — `file:`, `javascript:`, a custom protocol someone planted in the output — is **silently ignored**. A URL with embedded credentials (`https://user:password@host`) doesn't open either.
@@ -90,18 +97,21 @@ The terminal uses the **Unicode 11** width table: emoji and Chinese/Japanese/Kor
 
 ## Font
 
-**Settings → Appearance → Font.** Only the terminal's **size** is configurable: `11`, `12`, `13`, `14`, `15` or `16` px. The default is `13`.
+**Settings → Appearance → Text.** Three rows apply to the terminal (and to [blocks](/en/terminal/command-blocks), which use the same metrics):
+
+| Row | Options |
+| --- | --- |
+| **Font** | **JetBrains Mono** (default) or **System mono**. |
+| **Size** | **Small** (12px), **Medium** (13px, default) or **Large** (15px). |
+| **Line height** | From `1.0` (default) to `1.4`. |
+
+The change is immediate in every open pane. In the `~/.tyba/config.toml` file, the `[font]` section takes `terminal` (`"jetbrains"` or `"system"`), `terminal_size` (10 to 20) and `terminal_line_height` (100 to 160, as a % of the font).
 
 <Note>
-The other picker on that same row (**JetBrains Mono** / **Space Grotesk**) is the **interface** font — sidebar, menus, dialogs. It doesn't touch the terminal.
+In the same section, **Interface font** (**JetBrains Mono** / **Space Grotesk**) and **Interface scale** (100%, 110%, 125%) are for the whole window — sidebar, menus, dialogs. The interface font doesn't touch the terminal; the scale enlarges everything, terminal included.
 </Note>
 
-The terminal family is fixed, in this order:
-
-```
-"JetBrains Mono", "Symbols Nerd Font Mono", "Fira Code",
-ui-monospace, SFMono-Regular, Menlo, monospace
-```
+Behind the chosen font there's always **Symbols Nerd Font Mono**, for prompt glyphs, and the system monospace at the end of the chain.
 
 ## What doesn't exist
 
@@ -111,15 +121,15 @@ ui-monospace, SFMono-Regular, Menlo, monospace
 | **Cursor style** | Always a blinking block. You can't change the shape or **turn off the blinking**. |
 | **Window opacity / transparency** | Doesn't exist. |
 | **Ligature toggle** | Doesn't exist. Whatever the font does, stays. |
-| **Audible bell** | No toggle. The native notifications, just below, are a different thing. |
+| **Terminal bell** | No toggle. The notification sound, just below, is a different thing. |
 | **Configurable default shell** | No field. TYBA uses the system's `$SHELL`. |
 
 ## Notifications
 
-Don't confuse this with the bell: TYBA fires a **native system notification** when an agent session ends its turn or is waiting on your answer.
+Don't confuse this with the bell: TYBA fires a **native system notification** when an agent session ends its turn or is waiting on your answer. When to notify and which sound to play live in **Settings → Notifications**.
 
 <Note>
-They only fire with the **TYBA window out of focus**. If you're looking at the app, it doesn't tell you what's already in front of you. And the notification body goes through redaction — secrets that showed up in the output don't leak into the system's notification center.
+It stays quiet when the **TYBA window is in focus and you're looking at that session** — it doesn't tell you what's already in front of you. With focus on another session or another app, the notification goes out. And the notification body goes through redaction — secrets that showed up in the output don't leak into the system's notification center.
 </Note>
 
 ## See also

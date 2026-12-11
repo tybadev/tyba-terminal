@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -8,6 +8,7 @@ import {
   GitBranch,
   HardDrives,
   House,
+  Stack,
   TerminalWindow,
 } from "@phosphor-icons/react";
 
@@ -27,8 +28,13 @@ import {
   type ShellOption,
 } from "../lib/ipc";
 import { basename, cn } from "@/lib/utils";
+import { Kbd } from "@/components/ui/kbd";
+import { PLATE, PLATE_FLOAT, PLATE_LINE } from "@/components/plate";
+import { useRemoteDaemons } from "../lib/useRemoteDaemons";
+import { hostColor, RemoteDaemonItems } from "./RemoteDaemonItems";
 
 const LAST_DIR_KEY = "pref.last_session_dir";
+const EMPTY: ReadonlySet<string> = new Set();
 const DEFAULT_DIR_KEY = "pref.default_session_dir";
 
 interface Props {
@@ -44,6 +50,13 @@ interface Props {
   onIsolateChange: (value: boolean) => void;
   /** "Onde a sessão vai trabalhar" inclui os servidores, não só pastas daqui. */
   onConnectHost?: (host: Host) => void;
+  /** Em vez de uma sessão de terminal, abre o Orbit. */
+  onOpenOrbit?: () => void;
+  /** R2: sessão no daemon do Host (`id` nulo: nova). Com ela, o Host com
+   * daemon pronto ganha os subitens do quadro 3 do RemotoR2. */
+  onOpenRemote?: (hostId: string, id: string | null) => void;
+  /** Ids das sessões deste app: a que já está numa aba não aparece. */
+  hereIds?: ReadonlySet<string>;
 }
 
 export function NewSessionPrompt({
@@ -53,8 +66,12 @@ export function NewSessionPrompt({
   isolate,
   onIsolateChange,
   onConnectHost,
+  onOpenOrbit,
+  onOpenRemote,
+  hereIds,
 }: Props) {
   const { t } = useTranslation();
+  const daemons = useRemoteDaemons(open && Boolean(onOpenRemote));
   const [hosts, setHosts] = useState<Host[]>([]);
   const [lastDir, setLastDir] = useState<string | null>(null);
   const [defaultDir, setDefaultDir] = useState<string | null>(null);
@@ -98,7 +115,12 @@ export function NewSessionPrompt({
       title={t("newSession")}
       description={t("newSessionWhere")}
       showCloseButton={false}
-      className="top-28 max-w-[480px] translate-y-0 rounded-[6px] border-tyba-border-strong bg-tyba-surface shadow-2xl"
+      className={cn(
+        "top-28 max-w-[480px] translate-y-0",
+        PLATE,
+        PLATE_LINE,
+        PLATE_FLOAT,
+      )}
     >
       <CommandInput placeholder={t("newSessionWhere")} />
       {shells.length > 1 && (
@@ -133,7 +155,9 @@ export function NewSessionPrompt({
               }}
             >
               <FolderOpen size={15} className="text-tyba-green" />
-              <span className="min-w-0 flex-1 truncate">{defaultDir}</span>
+              <span className="min-w-0 flex-1 truncate" title={defaultDir}>
+                {defaultDir.replace(/^\/(Users|home)\/[^/]+/, "~")}
+              </span>
               <span className="ml-auto font-mono text-[10px] text-tyba-text-faint">
                 {t("defaultFolder")}
               </span>
@@ -147,7 +171,9 @@ export function NewSessionPrompt({
               }}
             >
               <ClockCounterClockwise size={15} />
-              <span className="min-w-0 flex-1 truncate">{lastDir}</span>
+              <span className="min-w-0 flex-1 truncate" title={lastDir}>
+                {lastDir.replace(/^\/(Users|home)\/[^/]+/, "~")}
+              </span>
               <span className="ml-auto font-mono text-[10px] text-tyba-text-faint">
                 {t("lastFolder")}
               </span>
@@ -174,41 +200,69 @@ export function NewSessionPrompt({
             <House size={15} />
             {t("homeFolder")}
           </CommandItem>
+          {onOpenOrbit && (
+            <CommandItem
+              onSelect={() => {
+                onOpenOrbit();
+                onOpenChange(false);
+              }}
+            >
+              <Stack size={15} />
+              {t("openOrbit")}
+            </CommandItem>
+          )}
         </CommandGroup>
         {hosts.length > 0 && onConnectHost && (
           <CommandGroup heading={t("connectionsTitle")}>
             {hosts.map((host) => (
-              <CommandItem
-                key={host.id}
-                value={`ssh ${host.alias} ${host.hostname}`}
-                onSelect={() => {
-                  onOpenChange(false);
-                  onConnectHost(host);
-                }}
-              >
-                <span
-                  className="size-1.5 shrink-0 rounded-full"
-                  style={{
-                    background: host.color
-                      ? `var(--tyba-${host.color})`
-                      : "var(--tyba-text-faint)",
+              <Fragment key={host.id}>
+                <CommandItem
+                  value={`ssh ${host.alias} ${host.hostname}`}
+                  onSelect={() => {
+                    onOpenChange(false);
+                    onConnectHost(host);
                   }}
-                />
-                <HardDrives size={15} className="shrink-0 opacity-60" />
-                <span className="min-w-0 flex-1 truncate">{host.alias}</span>
-                <span className="ml-auto shrink-0 truncate font-mono text-[10px] text-tyba-text-faint">
-                  {host.username ? `${host.username}@` : ""}
-                  {host.hostname}
-                </span>
-              </CommandItem>
+                >
+                  <span
+                    className="size-1.5 shrink-0 rounded-full"
+                    style={{ background: hostColor(host) }}
+                  />
+                  <HardDrives size={15} className="shrink-0 opacity-60" />
+                  <span className="min-w-0 flex-1 truncate">{host.alias}</span>
+                  <span className="ml-auto shrink-0 truncate font-mono text-[10px] text-tyba-text-faint">
+                    {host.username ? `${host.username}@` : ""}
+                    {host.hostname}
+                  </span>
+                </CommandItem>
+                {onOpenRemote && daemons[host.id] && (
+                  <RemoteDaemonItems
+                    host={host}
+                    daemon={daemons[host.id]}
+                    here={hereIds ?? EMPTY}
+                    onOpen={(hostId, id) => {
+                      onOpenChange(false);
+                      onOpenRemote(hostId, id);
+                    }}
+                  />
+                )}
+              </Fragment>
             ))}
           </CommandGroup>
         )}
       </CommandList>
-      <div className="flex items-center gap-4 tyba-divide-t px-3 py-1.5 font-mono text-[10px] text-tyba-text-faint">
-        <span>↑↓ {t("hintNavigate")}</span>
-        <span>↵ {t("hintRun")}</span>
-        <span className="ml-auto">esc {t("hintClose")}</span>
+      <div className="flex items-center gap-4 px-3 py-1.5 text-[11px] text-tyba-text-faint shadow-[inset_0_1px_0_var(--tyba-line)]">
+        <span className="inline-flex items-center gap-1.5">
+          <Kbd>↑↓</Kbd>
+          {t("hintNavigate")}
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <Kbd>↵</Kbd>
+          {t("hintRun")}
+        </span>
+        <span className="ml-auto inline-flex items-center gap-1.5">
+          <Kbd>esc</Kbd>
+          {t("hintClose")}
+        </span>
       </div>
     </CommandDialog>
   );

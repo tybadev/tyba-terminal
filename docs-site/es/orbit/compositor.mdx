@@ -1,0 +1,56 @@
+---
+title: "Compositor"
+description: "Una caja flotante para escribirle a un agente del canvas sin abrir su terminal. @ cita otro nodo, una nota o un archivo, y cada nodo guarda su borrador."
+---
+
+El compositor es la caja de prompt de Orbit. Escribe al agente del nodo seleccionado y arma, junto con tu texto, lo que cites con `@`.
+
+{/* PRINT: orbit-composer — el compositor abierto sobre el canvas, **To** un Agent "Revisor", con el menú de `@` mostrando los grupos Nodes, Notes y Files, y la línea **Revisor gets:** con el último turno de "Implementar" (redactado); carpetas en /projetos/api
+<Frame>![El compositor abierto, con el menú de menciones](/images/v2/orbit-composer.png)</Frame> */}
+
+## Abrir
+
+Selecciona un nodo **Agent** y presiona `⌘⇧G` (`Ctrl+Shift+G` en Windows y Linux). Con el compositor cerrado y un agente vivo seleccionado, la píldora **Write to …** abajo del canvas también lo abre.
+
+El campo **To** elige el destino: los agentes del grafo y sus [grupos](/es/orbit/grupos). El nodo Terminal queda fuera: en él, escribe en la propia shell.
+
+`Esc` cierra y **guarda el borrador**. Cada agente tiene el suyo, y cambiar la selección a otro nodo guarda lo escrito. El borrador vive en la memoria de la app: desaparece cuando TYBA se cierra.
+
+## Citar con @
+
+Escribe `@` para abrir el menú:
+
+| Grupo | Qué le llega al agente |
+| --- | --- |
+| **Nodes** | El último turno del agente citado (redactado). En un Terminal, las últimas líneas de su pantalla (redactadas). |
+| **Notes** | El texto de la nota (redactado). También aparecen los `.md` de la carpeta de notas sin nodo en el canvas. |
+| **Files** | Un archivo de la carpeta del grafo. |
+
+Antes de enviar, el compositor muestra **… gets:** con todo lo que va junto. **Attach file** abre el selector y cita el archivo elegido. Fuera de la carpeta del grafo, va solo la ruta, como texto.
+
+## Enviar
+
+**Send** usa la misma tecla que la caja de prompt de la terminal: `↵` o `⌘↵`, según tu preferencia.
+
+| El agente está | Qué pasa |
+| --- | --- |
+| Trabajando | El texto va al instante. |
+| Esperándote en la terminal (un permiso o pregunta abierta) | **Send** queda apagado: *"… is waiting for you in the terminal. Answer there; the draft waits."* El Enter aprobaría su prompt. |
+| Sin correr | El borrador queda guardado. Si el nodo está en la ejecución abierta y ya terminó, **Run node** lo corre de nuevo. |
+
+Si el texto parece tener algo sensible (una clave, un token), el compositor avisa y pide la tecla de enviar **otra vez** para confirmar.
+
+## A un grupo
+
+Con un grupo en **To**, el mismo texto va a cada miembro. El botón dice **Send to N of M**: quien te está esperando o está parado no lo recibe ahora, y el texto queda en su propio borrador. Elegir un miembro en la lista envía solo a él.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Grupos" icon="users" href="/es/orbit/grupos">
+    Varios agentes en un solo nodo.
+  </Card>
+  <Card title="Design Mode" icon="pen-tool" href="/es/orbit/design-mode">
+    Marcar la página del navegador y mandar el recorte por el compositor.
+  </Card>
+</CardGroup>

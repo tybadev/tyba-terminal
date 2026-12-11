@@ -20,11 +20,14 @@ Uma vez, na criação do worktree, logo depois do `git worktree add` e antes de 
 
 - **`cwd` é o worktree**, não o repo principal.
 - Roda numa thread de fundo. **Nunca bloqueia a criação da sessão.**
-- Se falhar, o worktree continua de pé. A falha vira log — o TYBA guarda a saída do script (com o rabo do log, os últimos 400 caracteres, quando dá erro) e a sessão segue.
+- O resultado aparece num aviso: sucesso (*"setup.sh rodou em …"*) some sozinho; falha fica na tela com o código de saída, os últimos 400 caracteres da saída (com segredos mascarados) e o botão **Copiar saída**. O worktree continua de pé e a sessão segue.
 
 <Note>
 Sem `.tyba/setup.sh` no worktree, nada acontece — nenhum aviso, nenhum erro. Não ter script é o normal.
 </Note>
+
+{/* PRINT: setup-toast — toast de falha "setup.sh falhou em tyba/fix-do-watcher-a3f19c02 (saída 1)" com o fim da saída fictícia e o botão "Copiar saída"
+<Frame>![Aviso de falha do setup.sh com a saída e o botão de copiar](/images/v2/setup-toast.png)</Frame> */}
 
 ## Um script novo não vale nada até você aprovar
 
@@ -54,7 +57,7 @@ O que executa são os **bytes consentidos**, entregues no stdin do `sh` — não
 </Note>
 
 <Warning>
-**O script roda fora do sandbox.** Diferente da sessão de agente, que nasce dentro da jaula, o `.tyba/setup.sh` executa como um processo comum na sua máquina — sem jaula, com acesso ao disco e à rede que o seu usuário tem. Há um TODO no core pra rotear ele pelo sandbox; até lá, isso é código de um repositório que pode não ser seu, rodando solto.
+**O script roda como um processo comum na sua máquina**, sem jaula, com acesso ao disco e à rede que o seu usuário tem. É código de um repositório que pode não ser seu, rodando solto.
 
 **Leia o script antes de ligar o toggle.** É a única barreira que existe.
 </Warning>
@@ -65,14 +68,14 @@ O script é código do repo, não seu. Ele não herda o seu shell. O ambiente é
 
 | Variável | De onde vem |
 | --- | --- |
-| `HOME` `USER` `LANG` `TMPDIR` `SHELL` | do seu ambiente, quando existem |
+| `HOME` `USER` `LANG` `TMPDIR` `SHELL` `TERM` `COLORTERM` | do seu ambiente, quando existem |
 | `PATH` | do seu **shell de login** — não do processo do app |
 | `TYBA_WORKTREE` | caminho absoluto do worktree recém-criado |
 
 E nada mais. Seu `AWS_SECRET_ACCESS_KEY`, seus tokens, seu `DATABASE_URL` não estão lá.
 
 <Note>
-O `agent.env.allow` do [`.tyba/config.toml`](/pt-br/configuracao/repositorio) **não vale aqui**. Aquela allowlist é do agente; o setup recebe só a base acima. Se o script precisa de um segredo, ele tem que ir buscar (num arquivo, num keychain) — não vai chegar por variável.
+Se o script precisa de um segredo, ele tem que ir buscar (num arquivo, num keychain): não vai chegar por variável.
 </Note>
 
 O `PATH` vir do shell de login importa na prática: no macOS o app pode nascer pelo launchd, com um `PATH` mínimo que não tem `bun`, `mise` nem `/opt/homebrew/bin`. O TYBA resolve o `PATH` do seu login e é esse que o script vê.
@@ -108,16 +111,16 @@ Nada limpa o que o script criou. O banco do exemplo continua lá depois que o wo
 
 ## Editou o script? Commite
 
-O diálogo lê o `.tyba/setup.sh` da **sua cópia de trabalho**, e é o hash dela que o seu "sim" carimba. O que roda é o `.tyba/setup.sh` **do worktree** — que nasceu no `base_sha`, ou seja, na versão **commitada**.
+O diálogo mostra e carimba o `.tyba/setup.sh` **commitado no HEAD** — o mesmo blob de que o worktree nasce, então o que você aprova é byte a byte o que roda. Mudança não commitada não aparece no diálogo e não roda: commite antes de criar o worktree.
 
-Se você editou o script e não commitou, os dois hashes são diferentes, e o resultado é silencioso: o setup simplesmente não roda. Commite a mudança e crie o worktree de novo.
+Um `.tyba/setup.sh` versionado como **link simbólico** conta como ausente: não aparece no diálogo e não roda. O diálogo mostraria o alvo do link, não um script.
 
 ## O que não existe
 
 - **Rodar o setup de novo numa sessão existente.** É criação de worktree, ou nada.
 - **`.tyba/setup.ps1` ou equivalente.** O contrato é `sh` com o conteúdo no stdin.
 - **Timeout.** Um script que trava fica travado; a sessão sobe do mesmo jeito.
-- **Painel de logs do setup.** O resultado sai como evento da sessão, não como uma aba.
+- **Painel de logs do setup.** O resultado sai num aviso, não numa aba, e a saída não fica guardada.
 - **Consentimento que viaja.** Ele é seu, local, por máquina. Máquina nova pergunta de novo — é o comportamento pretendido.
 
 ## Veja também

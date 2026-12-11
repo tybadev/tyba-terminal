@@ -48,7 +48,7 @@ const SFTP_VERSION: u32 = 3;
 /// ControlMaster já autenticou), `ConnectTimeout` (host morto não trava minutos
 /// — mesmo valor do tmux.rs) e keepalive (detecta o canal morto em ~45s em vez
 /// de pendurar para sempre).
-const SSH_LIVENESS_OPTS: &[&str] = &[
+pub(crate) const SSH_LIVENESS_OPTS: &[&str] = &[
     "-o",
     "BatchMode=yes",
     "-o",
@@ -121,17 +121,19 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Consome um bloco de atributos SFTP v3, devolvendo (size, mode). Campos
-/// ausentes viram 0.
+/// Consome um bloco de atributos SFTP v3. `size`/`mode` ausentes viram 0;
+/// `uid`/`mtime` ausentes, `None`.
 fn parse_attrs(cur: &mut Cursor<'_>) -> RemoteResult<RemoteStat> {
     let flags = cur.u32()?;
     let mut size = 0u64;
     let mut mode = 0u32;
+    let mut uid = None;
+    let mut mtime = None;
     if flags & ATTR_SIZE != 0 {
         size = cur.u64()?;
     }
     if flags & 0x0000_0002 != 0 {
-        let _uid = cur.u32()?;
+        uid = Some(cur.u32()?);
         let _gid = cur.u32()?;
     }
     if flags & ATTR_PERMISSIONS != 0 {
@@ -139,7 +141,7 @@ fn parse_attrs(cur: &mut Cursor<'_>) -> RemoteResult<RemoteStat> {
     }
     if flags & 0x0000_0008 != 0 {
         let _atime = cur.u32()?;
-        let _mtime = cur.u32()?;
+        mtime = Some(cur.u32()?);
     }
     if flags & 0x8000_0000 != 0 {
         let count = cur.u32()?;
@@ -148,7 +150,12 @@ fn parse_attrs(cur: &mut Cursor<'_>) -> RemoteResult<RemoteStat> {
             let _ = cur.string()?;
         }
     }
-    Ok(RemoteStat { size, mode })
+    Ok(RemoteStat {
+        size,
+        mode,
+        uid,
+        mtime,
+    })
 }
 
 fn status_to_err(code: u32, message: String) -> RemoteError {
@@ -628,6 +635,59 @@ impl RemoteFs for SshRemote {
             stderr: out.stderr,
         })
     }
+
+    fn exec_bounded(
+        &self,
+        argv: &[&str],
+        max_bytes: usize,
+        timeout: std::time::Duration,
+    ) -> RemoteResult<ExecOutput> {
+        let cmd_string = argv
+            .iter()
+            .map(|a| sh_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut child = crate::ssh::command::std_command()
+            .args(SSH_LIVENESS_OPTS)
+            .arg(&self.alias)
+            .arg(&cmd_string)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| RemoteError::Exec(e.to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RemoteError::Exec("sem stdout".into()))?;
+        // O teto vale do lado de cá: servidor hostil não enche a memória.
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
+            buf
+        });
+        let start = std::time::Instant::now();
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code().unwrap_or(-1),
+                Ok(None) if start.elapsed() >= timeout => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(RemoteError::Exec("o servidor não respondeu a tempo".into()));
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(e) => return Err(RemoteError::Exec(e.to_string())),
+            }
+        };
+        let stdout = reader
+            .join()
+            .map_err(|_| RemoteError::Exec("leitor".into()))?;
+        Ok(ExecOutput {
+            code,
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
 }
 
 impl Drop for SshRemote {
@@ -668,7 +728,7 @@ fn stat_op(remote: &SshRemote, ty: u8, path: &str) -> RemoteResult<RemoteStat> {
 
 /// Escapa um argumento para o shell remoto (single-quote POSIX). O git remoto
 /// recebe o path da raiz e, no gutter, o rel — nomes hostis não escapam do quote.
-fn sh_quote(arg: &str) -> String {
+pub(crate) fn sh_quote(arg: &str) -> String {
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('\'');
     for ch in arg.chars() {
@@ -707,6 +767,25 @@ mod tests {
         assert_eq!(stat.perm(), 0o644);
         assert!(stat.is_file());
         assert!(!stat.is_dir());
+    }
+
+    #[test]
+    fn parse_attrs_reads_uid_and_mtime() {
+        let mut b = Vec::new();
+        put_u32(&mut b, 0x2 | ATTR_PERMISSIONS | 0x8);
+        put_u32(&mut b, 1000);
+        put_u32(&mut b, 1001);
+        put_u32(&mut b, 0o100600);
+        put_u32(&mut b, 7);
+        put_u32(&mut b, 1_700_000_000);
+        let stat = parse_attrs(&mut Cursor::new(&b)).unwrap();
+        assert_eq!(stat.uid, Some(1000));
+        assert_eq!(stat.mtime, Some(1_700_000_000));
+        assert_eq!(stat.perm(), 0o600);
+
+        let bytes = attrs_bytes(ATTR_SIZE, Some(1), None);
+        let stat = parse_attrs(&mut Cursor::new(&bytes)).unwrap();
+        assert_eq!((stat.uid, stat.mtime), (None, None));
     }
 
     #[test]

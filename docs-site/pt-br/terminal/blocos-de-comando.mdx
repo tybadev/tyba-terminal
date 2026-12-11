@@ -15,24 +15,29 @@ Com **blocos**, cada comando executado vira um cartão: o comando, a saída, o c
 
 | | |
 | --- | --- |
-| **`❯` verde ou vermelho** | Como terminou. Vermelho tinge o cartão inteiro. |
-| **O comando** | Do jeito que você mandou. |
-| **A pasta** | Encurtada; o caminho inteiro fica no *tooltip*. |
-| **O código de saída** | Só quando falhou — sucesso não precisa de número. |
-| **A duração** | Só a partir de 1 segundo. Abaixo disso o número não informa nada. |
+| **`❯`** | Na cor de destaque do tema quando deu certo; vermelho quando falhou. O cartão que falhou ganha um véu vermelho fraco. |
+| **O comando** | Do jeito que você mandou. Comando de várias linhas aparece com as quebras. |
+| **O canto direito** | `✓ 0,4s` quando deu certo; `✗ saiu com 1 · 4,2s` quando falhou; `^C interrompido` quando você parou com `Ctrl+C` — interromper não conta como falha. |
+| **A pasta** | Uma linha discreta acima do cartão, só quando o diretório mudou desde o comando anterior. Encurtada; o caminho inteiro fica no *tooltip*. |
 
 Rolar um bloco alto mantém o cabeçalho dele preso no topo, para você não perder de vista qual comando está lendo.
 
+{/* PRINT: blocos-de-comando — pane de shell com quatro blocos em ~/projetos/api: `bun test` com ✓, `cargo build` com ✗ saiu com 101 e véu vermelho, um `curl https://api.exemplo.dev/pedidos/4821` com a linha de convite "Rodou 2 vezes. Salvar como snippet?" no pé, e o mouse sobre um bloco mostrando as cinco ações
+<Frame>![Blocos de comando](/images/v2/blocos-de-comando.png)</Frame> */}
+
 ## O que dá para fazer com um
 
-Passe o mouse no cabeçalho:
+Passe o mouse em qualquer lugar do bloco:
 
 | Ação | |
 | --- | --- |
 | **Copiar comando** | Só a linha que você digitou. |
 | **Copiar saída inteira** | Inclusive o que está além do que a tela mostra. |
 | **Copiar como markdown** | Comando e saída em bloco de código, pronto para colar num issue ou num chat. |
-| **Devolver para a linha** | O comando volta para a caixa de digitação **sem executar** — você edita e aperta Enter. |
+| **Devolver para a linha — você aperta Enter** | O comando volta para a caixa de digitação **sem executar** — você edita e aperta Enter. |
+| **Salvar como snippet** | Abre o diálogo de [salvar como snippet](/pt-br/interface/paleta-de-comandos), com qualquer comando. |
+
+Quando o **mesmo `curl`** roda pela segunda vez, o TYBA também oferece salvar numa linha no pé do bloco: *Rodou 2 vezes. Salvar como snippet?*, com **Salvar…**, **Agora não** e **Não perguntar mais para este comando**. Segredo nunca vai para o snippet — o resto está na [paleta de comandos](/pt-br/interface/paleta-de-comandos).
 
 <Note>
 As ações leem o **modelo**, nunca o que está desenhado. Copiar a saída de um bloco longo traz tudo, não só o pedaço renderizado.
@@ -47,7 +52,7 @@ Copiar cinco comandos de uma vez é **seleção de bloco**, não seleção de te
 | **Clique** no cartão | Marca, e vira a âncora. Clicar de novo no único marcado desmarca. |
 | **Shift + clique** | Estende da âncora até o clicado. |
 | **⌘ / Ctrl + clique** | Marca e desmarca um por vez, sem mexer no resto. |
-| **⌘C / Ctrl+C** | Copia todos os marcados em markdown, na ordem da lista. |
+| **`⌘C` / `Ctrl+Shift+C`** | Copia todos os marcados em markdown, na ordem da lista. O rodapé mostra quantos estão marcados. |
 | **`Esc`** ou clique no fundo | Limpa a marcação. |
 
 Arrastar **dentro** de um bloco continua sendo seleção de texto normal — e um arrasto que terminou com texto selecionado não marca o bloco.

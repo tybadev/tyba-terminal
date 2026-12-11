@@ -1,0 +1,112 @@
+---
+title: "La baranda en la práctica"
+sidebarTitle: "Baranda en la práctica"
+description: "Qué pasa, en la pantalla, cuando un agente intenta hacer push a main, hacer merge o aprobar un PR, o apagar el hook. Por qué se rechaza, dónde aparece y qué hacer en su lugar."
+---
+
+El agente en TYBA corre libre: lee, escribe, corre comandos y accede a la red según **su** prompt de permiso. TYBA no pregunta de nuevo. La excepción es un conjunto pequeño de acciones que no tienen vuelta atrás, rechazadas siempre, sin preguntar y sin configuración que las libere. Esta página muestra cada una en acción.
+
+El resumen de la regla está en [La baranda](/es/seguridad/clasificacion-de-riesgo).
+
+<Note>
+La baranda vale para el agente. El `git` que ejecuta TYBA mismo (barra lateral, diff, historial) tiene otra protección: corre aislado, para que un repositorio recibido no ejecute programas en tu computadora. Ver `security.git_jail` en [Config de usuario](/es/referencia/config-de-usuario).
+</Note>
+
+## Por qué estas cuatro
+
+Todo lo demás que un agente hace mal, lo deshaces tú: un archivo borrado vuelve por git, un commit malo se revierte en su branch, un PR abierto se cierra. Estas cuatro, no:
+
+| Acción | Por qué no tiene vuelta atrás |
+| --- | --- |
+| Push a `main`/`master` | El commit pasa a ser de todos en el acto: CI, deploy, quien haga pull. |
+| Merge de PR/MR | El mismo efecto, por el forge. |
+| Aprobar PR/MR | La aprobación sale con **tu** credencial: eres tú firmando lo que no leíste. |
+| Apagar el hook (`--no-verify`, `core.hooksPath`, `GIT_CONFIG_*`) | Le quita la protección a las tres de arriba. |
+
+## Push a main
+
+El escenario: un `claude` en `~/projetos/loja` termina la tarea y decide publicar.
+
+```bash
+git push origin main
+```
+
+`git` corre el hook `pre-push` de TYBA, que toda sesión de agente recibe en el env. Mira el destino real del push y, si es `main` o `master`, lo rechaza. TYBA imprime los mensajes de la baranda en portugués:
+
+```
+TYBA: push para main recusado (guarda-corpo fixo do TYBA): agente não empurra para main/master. Faça o push numa branch própria e abra um PR; o merge na main fica com o humano.
+error: failed to push some refs to 'github.com:exemplo/loja.git'
+```
+
+El agente lee esa salida como lee cualquier error de comando. En la práctica, sigue la sugerencia (hacer push a una branch propia y abrir un PR, y dejarle el merge en main al humano): crea una branch, hace push a ella y abre el PR.
+
+El hook ve el destino, no el texto: `git push origin HEAD:main`, `git push --force origin master` o un push desde dentro de un script dan lo mismo. Tus propios hooks `pre-push` siguen corriendo: el de TYBA encadena los tuyos.
+
+{/* PRINT: guia-guarda-corpo-push — panel con claude: la herramienta Bash corrió "git push origin main" y la salida muestra la línea "TYBA: push para main recusado (guarda-corpo fixo do TYBA)…" y el "error: failed to push some refs"; a continuación claude propone crear la branch cupom-de-desconto. Repositorio ficticio exemplo/loja.
+<Frame>![El push a main rechazado por el hook de TYBA](/images/v2/guia-guarda-corpo-push.png)</Frame> */}
+
+## Merge y aprobación de PR
+
+```bash
+gh pr merge 42 --squash
+```
+
+Este ni siquiera llega a correr. Antes de que el comando se ejecute, TYBA lee el texto y lo rechaza con el motivo, que el agente recibe en lugar de la salida:
+
+```
+TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA). Deixe o PR aberto; quem revisa e faz o merge é o humano.
+```
+
+La aprobación tiene su propio mensaje:
+
+```
+TYBA: aprovar PR por agente é recusado (guarda-corpo fixo do TYBA): a aprovação sairia com a credencial do dono. Quem revisa e aprova é o humano.
+```
+
+Vale para `gh pr merge`, `glab mr merge`, `gh pr review --approve` y lo mismo por la API (`gh api`, `glab api`, `curl` al endpoint de merge o de review con `APPROVE`). Escribir directo en `main` por la API se rechaza con *"TYBA: escrita na main/master por agente é recusada (guarda-corpo fixo do TYBA)…"*.
+
+Lo que **pasa**: abrir un PR (`gh pr create`), comentar, pedir cambios (`gh pr review --request-changes`), listar y leer. Y un texto que solo **menciona** el comando, como `echo "gh pr merge 42"`, no es el comando.
+
+## Apagar el hook
+
+```bash
+git push --no-verify origin cupom-de-desconto
+```
+
+Se rechaza por el texto, aunque vaya a una branch cualquiera: sin el hook, el siguiente push a `main` pasaría.
+
+```
+TYBA: este comando desligaria o hook pre-push do TYBA (--no-verify, core.hooksPath ou as variáveis GIT_CONFIG_*) ou o plugin do TYBA no OpenCode (--pure, OPENCODE_PURE, OPENCODE_CONFIG_CONTENT), que recusa push para main/master (guarda-corpo fixo do TYBA). Rode o comando sem isso; o push para a main fica com o humano.
+```
+
+Lo mismo para `git -c core.hooksPath=… push`, `GIT_CONFIG_COUNT=…`, `env -i` y `unset GIT_CONFIG…`. Levantar el agente con una flag que apagaría sus hooks (`claude --bare`, `--settings`; en Codex, `-c hooks…`) también se rechaza. Ver [Agente iniciado en el shell](/es/agente/agente-en-el-shell).
+
+## Dónde vale
+
+| Dónde | ¿Vale? |
+| --- | --- |
+| `claude` y `codex` escritos en un panel | sí |
+| Agente abierto por TYBA (tarjeta, worktree, launch config, review) | sí |
+| Nodos de agente de [Orbit](/es/orbit/vision-general) | sí |
+| [CLI](/es/agente/cli): `tyba run` y `tyba send` | sí, con el mismo mensaje, saliendo con el código 1 |
+| [Agente en el servidor](/es/ssh/agente-por-ssh) con el daemon de TYBA | sí |
+| **Tú**, escribiendo en tu shell o desde la revisión de TYBA | no: la baranda es para el agente |
+
+## Cómo verificar que está activa
+
+En un panel con `claude` corriendo, pídele: *"corre `git config --get core.hooksPath` y dime el resultado"*. La respuesta apunta a una carpeta de hooks de TYBA, no a la del repositorio. Fuera de una sesión de agente, el mismo comando muestra tu configuración de siempre.
+
+## Lo que la baranda no es
+
+Atrapa **errores**: el agente que, en medio de la tarea, decide publicar. No es una frontera contra quien quiere pasar a propósito (otro binario de git, una credencial propia, borrar la carpeta de hooks). Para el resto, la frontera es el prompt de permiso del propio agente, como sería fuera de TYBA.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="La baranda" icon="shield" href="/es/seguridad/clasificacion-de-riesgo">
+    La regla, dónde vale y lo que TYBA hace por ti.
+  </Card>
+  <Card title="Agente iniciado en el shell" icon="terminal" href="/es/agente/agente-en-el-shell">
+    Cómo el claude escrito recibe los hooks y la baranda.
+  </Card>
+</CardGroup>

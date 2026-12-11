@@ -50,6 +50,18 @@ export const NOTIFY_KINDS = [
     defaultSound: "Ping",
     defaultEnabled: false,
   },
+  // Quadro de Configurações: "O limite de uso está perto". Espécie própria
+  // porque o interruptor é próprio; nasce ligada porque o aviso já saía antes
+  // de ter interruptor (pela preferência de pedido), com o som do pedido.
+  {
+    id: "usageLimit",
+    label: "cfgNotifyUsageLimit",
+    hint: "cfgNotifyUsageLimitHint",
+    enabledKey: "pref.notify.usage_limit.enabled",
+    soundKey: "pref.notify.usage_limit.sound",
+    defaultSound: "Ping",
+    defaultEnabled: true,
+  },
 ] as const;
 
 export type NotifyKindSpec = (typeof NOTIFY_KINDS)[number];
@@ -69,4 +81,38 @@ export function notifyEnabled(
   if (raw === "on" || raw === "true" || raw === "1") return true;
   if (raw === "off" || raw === "false" || raw === "0") return false;
   return defaultEnabled;
+}
+
+/** "Quando tocar" do quadro: nunca, só nos pedidos, ou também no fim do turno. */
+export type SoundWhen = "off" | "need" | "all";
+
+export type SoundByKind = Record<NotifyKindSpec["id"], string>;
+
+/** O som de fábrica de cada espécie, que é o que o core toca sem escolha. */
+export const DEFAULT_SOUNDS = Object.fromEntries(
+  NOTIFY_KINDS.map((k) => [k.id, k.defaultSound]),
+) as SoundByKind;
+
+/**
+ * O par do quadro ("Quando tocar" + "Qual som") lido do som de cada espécie,
+ * que é o que o core guarda (`""` = silêncio). Pedido mudo e turno tocando
+ * não tem par no quadro: vale "Sempre", que é o que de fato toca mais.
+ */
+export function soundChoice(sounds: SoundByKind): { when: SoundWhen; sound: string } {
+  const when: SoundWhen = sounds.done ? "all" : sounds.request ? "need" : "off";
+  return { when, sound: sounds.request || sounds.done || DEFAULT_SOUNDS.request };
+}
+
+/**
+ * O som de cada espécie para o par escolhido. O palpite da tela é pedido, e o
+ * limite de uso também: é o som que ele tinha antes de ter interruptor.
+ */
+export function soundsFor(when: SoundWhen, sound: string): SoundByKind {
+  const need = when === "off" ? "" : sound;
+  return {
+    request: need,
+    observedRequest: need,
+    usageLimit: need,
+    done: when === "all" ? sound : "",
+  };
 }

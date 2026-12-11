@@ -74,6 +74,9 @@ Passados os ~5 minutos, o estado vira **conexão perdida** e o overlay troca o s
 
 O botão roda exatamente a mesma máquina — sonda, reata, e o backoff recomeça do zero. **Desistir é só parar de insistir sozinho. Não é encerrar nada no host.**
 
+{/* PRINT: ssh-reconectando — pane SSH do host fictício "prod-api" com o overlay "reconectando… a sessão continua viva no host"
+<Frame>![Pane SSH reconectando, com a sessão viva no host](/images/v2/ssh-reconectando.png)</Frame> */}
+
 ## Reatar ou encerrar: como o TYBA decide
 
 Quando o processo `ssh` termina, o TYBA não adivinha o motivo — ele pergunta ao host, com `tmux has-session`, e decide pelo código de saída:
@@ -141,20 +144,20 @@ As sessões antigas continuam de pé no host, mas com o prefixo da instalação 
 | Situação | A sessão sobrevive? | Como você volta |
 | --- | --- | --- |
 | **Rede caiu, VPN trocou, laptop dormiu** | **Sim** | Reattach automático por ~5 min; depois, botão **Reconectar**. |
-| **Fechou o app / reiniciou a máquina local** | **Sim** — o `tmux` continua lá | Depende de **Configurações → Code → Ao abrir o app**. Ver abaixo. |
+| **Fechou o app / reiniciou a máquina local** | **Sim** — o `tmux` continua lá | Depende de **Configurações → Geral → Ao abrir o TYBA → O que volta**. Ver abaixo. |
 | **Fechou a aba, o pane ou o workspace** | **Não**, por design | Não volta. Foi encerrada no host. |
 | **O host remoto reiniciou** | **Não** | `tmux` é processo: reboot do host leva tudo. |
 | **Host sem `tmux`** | **Não** | Não há persistência ali. |
 
 ### Fechar o app
 
-O `tmux` sobrevive — mas o que o TYBA faz com ele no próximo boot depende da sua preferência em **Configurações → Code → Ao abrir o app**:
+O `tmux` sobrevive — mas o que o TYBA faz com ele no próximo boot depende da sua preferência em **Configurações → Geral → Ao abrir o TYBA → O que volta**:
 
 | Opção | O que acontece com o pane SSH |
 | --- | --- |
-| **Reabrir as sessões** (padrão) | O TYBA reconecta e **reata o mesmo tmux** — mesmo nome, mesma sessão, seu trabalho de volta. |
+| **As sessões** (padrão) | O TYBA reconecta e **reata o mesmo tmux** — mesmo nome, mesma sessão, seu trabalho de volta. |
 | **Só o layout** | O pane volta morto. O `tmux` continua vivo no host e **não é recolhido** — mas nada reata sozinho. |
-| **Janela nova** | Idem: a sessão SSH não é esquecida do banco (e por isso não vira órfã), mas nada reata sozinho. |
+| **Nada** | Idem: a sessão SSH não é esquecida do banco (e por isso não vira órfã), mas nada reata sozinho. |
 
 <Note>
 Sessões SSH **nunca são esquecidas** do banco local, em nenhuma das três opções. Isso é proposital: esquecer o `uuid` faria a sessão viva no host virar órfã do próprio prefixo, e o GC a mataria na próxima conexão. Você perderia o build de sexta por abrir o app na segunda.

@@ -7,7 +7,10 @@ An ordinary terminal has no idea what's going on inside it. It sees bytes. "Is s
 
 **Shell integration** fixes that: TYBA injects a handful of hooks into the session's shell, and the shell starts *reporting* where it is — prompt started, command started, command finished with this exit code, the directory changed.
 
-**Settings → Code → Shell integration.** It ships **on**.
+**Settings → Terminal → What TYBA knows about the session → zsh and bash integration.** It ships **on**.
+
+{/* PRINT: configuracoes-terminal — Settings on the Terminal section, with the Typing, What TYBA knows about the session (zsh and bash integration on), History and Snippets groups; a fictitious `deploy-staging` snippet
+<Frame>![Settings → Terminal](/images/v2/configuracoes-terminal.png)</Frame> */}
 
 ## What you get
 
@@ -16,7 +19,7 @@ An ordinary terminal has no idea what's going on inside it. It sees bytes. "Is s
 | **The session description in the sidebar** | The running command appears under the workspace name, with the green dot pulsing. It's what lets you glance at the sidebar and know what each session is doing, Warp-style. |
 | **Running / Idle** | The status on the tab and in the hover card comes from here. |
 | **The current directory** | The shell reports when you `cd`. |
-| **A gate on a typed `claude`** | On Linux, `claude` with no arguments starts with the approval inbox and, inside a git repository in your home, a jail — see [Agent started in a shell](/en/agent/agent-in-a-shell). |
+| **The typed `claude` and `codex`** | On macOS and Linux, they start with TYBA's hooks (observation and guardrail): see [Agent started in a shell](/en/agent/agent-in-a-shell). |
 
 Without it, an idle session and a session that's been compiling for three minutes look identical.
 
@@ -40,10 +43,10 @@ It's the same pattern VS Code and iTerm2 use. Uninstalling TYBA leaves no residu
 | **bash** | Yes — via `--rcfile`, reproducing the login init chain and `~/.bashrc` before the hooks. Verified on macOS's bash 3.2 and Linux's 5.2. |
 | **fish, nu, others** | No. The session works normally, it just doesn't report status. |
 | **PowerShell, cmd** | No. |
-| **SSH sessions** | No — the shell is on the other side, and TYBA doesn't write to the remote machine. |
+| **SSH sessions** | Yes, with the host's [TYBA integration](/en/ssh/hosts-and-groups) on and zsh or bash on the server. The script travels inside the `ssh` command itself and deletes itself once the shell is up: nothing from TYBA stays on the server. |
 
 <Note>
-The toggle is called **"Shell integration (zsh)"** because zsh is the main path and macOS's default. It governs both: turn it off and neither zsh nor bash gets hooks.
+The toggle is called **"zsh and bash integration"** and governs both: turn it off and neither zsh nor bash gets hooks.
 </Note>
 
 TYBA uses the system's `$SHELL` — [there's no configurable default shell](/en/terminal/using-the-terminal). If you want the hooks, the way there is having zsh or bash as your shell.
@@ -61,15 +64,15 @@ They're two different channels, and it's worth not mixing them up:
 | **Agent session** | Hooks TYBA injects into the agent itself, over a local channel |
 | **Shell session** | The OSC markers on this page |
 
-The agent reports on its own: the tool about to run becomes `Running`, the end of a turn becomes `Idle`, a request for an answer becomes `AwaitingInput`. It's the same channel as the approvals inbox, and it exists independently of your shell — see [how TYBA talks to the agent](/en/agent/hooks).
+The agent reports on its own: the tool about to run becomes `Running`, the end of a turn becomes `Idle`, a request for an answer becomes `AwaitingInput`. It's the hooks' channel, and it exists independently of your shell — see [how TYBA talks to the agent](/en/agent/hooks).
 
 What shell integration does give agents is something else: **detecting an agent running inside an ordinary shell**. You typed `claude` in a shell pane — TYBA finds that out from the command line the shell reports, and it's the integration doing the reporting.
 
-On Linux it goes beyond detecting: it defines a `claude` function in the session's shell, and that function is what makes a typed `claude` start **with a gate** instead of raw.
+On macOS and Linux it goes beyond detecting: it defines `claude` and `codex` functions in the session's shell, and they are what make a typed agent start with TYBA's hooks and the guardrail, instead of raw.
 
 ## Turning it off
 
-**Settings → Code → Shell integration**, toggle off. It applies to **new** sessions — the hooks go in when the shell is born, so sessions already open stay as they are until you open another.
+**Settings → Terminal → What TYBA knows about the session → zsh and bash integration**, toggle off. It applies to **new** sessions — the hooks go in when the shell is born, so sessions already open stay as they are until you open another.
 
 A legitimate reason to turn it off: your shell has an exotic config and something started behaving strangely — a duplicated prompt, `PROMPT_COMMAND` fighting back, a plugin that doesn't like company. Turning it off is the two-line test for whether TYBA is to blame.
 
@@ -80,7 +83,7 @@ What you lose:
 | **The sidebar description** | Gone. The session becomes just the name. |
 | **Running / Idle** | Gone. |
 | **Agent status** | Left with only what the runner reports, without the fallback. |
-| **A gate on a typed `claude`** | Gone, on Linux. `claude` in a shell starts raw again, and TYBA only warns you. |
+| **The typed `claude` and `codex`** | Start raw again, without TYBA's hooks. TYBA still notices the process and follows along from disk. |
 | **The terminal** | Nothing. Identical — pasting, searching, copying, splits, everything. |
 
 ## See also
@@ -90,6 +93,6 @@ What you lose:
     What changes and what doesn't in the terminal.
   </Card>
   <Card title="User settings" icon="sliders" href="/en/reference/user-config">
-    Where the toggle lives, and the rest of the Code section.
+    Where the toggle lives, and the rest of the Terminal section.
   </Card>
 </CardGroup>

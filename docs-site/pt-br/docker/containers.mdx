@@ -1,19 +1,22 @@
 ---
 title: "Containers"
-description: "O painel de containers: ligar, listar, logs, shell, remover e compose. Requer Docker na máquina."
+description: "A tela de Docker: ligar, listar, logs, shell, arquivos, parar, remover e compose. Requer Docker na máquina."
 ---
 
-O painel de containers lista o que está rodando, abre **logs** e **shell** de um container em abas, e dá **compose up/down/restart** por projeto. Não é um stub — é o painel inteiro.
+A tela de Docker lista os containers, abre **logs**, **shell**, **arquivos** e **detalhes** de cada um ali mesmo, e dá **compose up/down/restart** por projeto. Ela cobre as abas e o shell, como a tela de Git; `Esc` volta.
+
+{/* PRINT: docker-tela-containers — tela de Docker na seção Containers: lista à esquerda com 3 containers fictícios (api, postgres, redis; 2 rodando, 1 parado), "api" selecionado com o segmentado Logs/Shell/Arquivos/Detalhes em Logs e algumas linhas de log fictícias; trilho Containers/Compose/Imagens/Volumes à direita
+<Frame>![Tela de Docker na seção Containers, com um container selecionado nos logs](/images/v2/docker-tela-containers.png)</Frame> */}
 
 ## Ligar a integração
 
 <Warning>
-**A integração vem DESLIGADA por padrão.** Ela está em **Configurações → Code → Integração com Docker**.
+**A integração vem DESLIGADA por padrão.** Ela está em **Configurações → Integrações → Conectado ao TYBA → Docker**.
 </Warning>
 
-Com o toggle ligado, aparece um **ícone do Docker no header** com um pontinho de status: verde quando há container rodando, vermelho quando o Docker não responde. Clicar nele abre o painel.
+Com o toggle ligado, aparece um **ícone do Docker no header** com um pontinho de status: verde quando há container rodando, vermelho quando o Docker não responde. Clicar nele abre a tela de Docker.
 
-Desligado, não há ícone e não há painel.
+Desligado, não há ícone e não há tela.
 
 ## Requisitos
 
@@ -28,52 +31,67 @@ O TYBA procura o binário do `docker` nesta ordem:
 | `~/.docker/bin/docker` |
 
 <Note>
-Sem binário, ou com o daemon parado, o painel não inventa nada: ele diz **"Docker não está respondendo"**. No macOS, oferece junto o atalho **"Abrir Docker Desktop"** — nas outras plataformas, subir o Docker fica com você.
+Sem binário, ou com o daemon parado, a tela não inventa nada: ela diz **"Docker indisponível"**. No macOS, oferece junto o botão **"Abrir o Docker"** — nas outras plataformas, subir o Docker fica com você.
 </Note>
+
+## As seções
+
+O trilho à direita tem quatro seções:
+
+| Seção | O que mostra |
+| --- | --- |
+| **Containers** | A lista, com filtro, e o container escolhido em Logs, Shell, Arquivos e Detalhes. |
+| **Compose** | Os projetos compose, com as ações de cada um. |
+| **Imagens** | Repositório, tag, tamanho e data. Só leitura. |
+| **Volumes** | Nome, driver e ponto de montagem. Só leitura. |
 
 ## A lista
 
-Os containers vêm **agrupados por projeto compose**, e o que não pertence a projeto nenhum cai em **"avulsos"**.
+Os containers do projeto compose **da pasta da sessão** vêm primeiro; depois, o resto. **Filtrar containers** procura pelo nome. Parados também aparecem, com o motivo da saída (*saiu com 1*, *memória esgotada*) e há quanto tempo pararam; rodando, o card mostra uso de CPU e memória.
 
-- **Rodando primeiro**, depois em ordem de nome.
-- **Parados também aparecem** — mas ficam recolhidos atrás de um "N parados — mostrar".
-- Cada grupo mostra a contagem do que está de pé.
+Quando a pasta da sessão é um projeto compose, o cabeçalho ganha **Subir tudo** e **Parar tudo** para os containers dele. **Parar tudo** pede confirmação; nada é removido.
 
-## Logs e shell
+A lista se atualiza a cada 3 segundos (15 no [remoto](/pt-br/docker/docker-remoto)).
 
-Cada um vira **uma aba**.
+## Logs, shell, arquivos e detalhes
 
-**Logs** acompanha a saída (`-f`) começando pelas últimas 200 linhas.
+Escolha um container e troque entre as quatro vistas no segmentado acima dele.
 
-**Shell** tenta o shell bom e cai no que existir:
+**Logs** acompanha a saída (`-f`) começando pelas últimas 1000 linhas.
 
-```bash
-command -v bash >/dev/null && exec bash || exec sh
-```
+**Shell** abre um `docker exec` dentro da própria tela, com uma faixa azul no topo: *"Você está dentro do container … — comandos rodam lá, não na sua máquina."* Ele tenta o shell bom e cai no que existir: **`bash` se o container tiver, `sh` se não tiver.** Container Alpine não fica sem shell. Se o shell sair, **Abrir outro shell** abre de novo.
 
-Ou seja: **`bash` se o container tiver, `sh` se não tiver.** Container Alpine não fica sem shell.
+**Arquivos** navega o sistema de arquivos do container, **só leitura**.
 
-## Remover
+**Detalhes** mostra id, imagem, estado, início, portas, diretório e montagens. As variáveis de ambiente ficam de fora: é onde mora segredo.
 
-**Remoção é ação vermelha: pede confirmação em dois cliques.** O primeiro clique arma o botão, o segundo executa. Não há diálogo, mas também não há como remover por engano num clique só.
+Shell e Arquivos só funcionam com o container rodando.
 
-## Compose
-
-Quando o grupo é um projeto compose e a pasta dele **existe nesta máquina**, o cabeçalho ganha as ações do projeto:
+## Parar, reiniciar e remover
 
 | Ação | Comportamento |
 | --- | --- |
-| **Up** | `compose up -d`. Direto. |
-| **Restart** | `compose restart`. Direto. |
-| **Down** | Destrutivo: **pede confirmação em dois cliques**, como o remover. |
-| **Abrir a pasta do projeto** | Abre no seu gerenciador de arquivos. |
-| **Abrir o arquivo compose** | Só aparece quando o arquivo é alcançável de verdade. |
+| **Reiniciar** | Direto. |
+| **Parar** | Pede confirmação num diálogo. |
+| **Remover** | Só aparece em container **parado**. Ação vermelha: pede confirmação num diálogo — `docker rm`, volumes nomeados ficam. |
+
+## Compose
+
+A seção **Compose** lista os projetos. **Ocultar parados** esconde os que não têm nada rodando. Escolhido um projeto, você vê os serviços dele e as ações:
+
+| Ação | Comportamento |
+| --- | --- |
+| **compose up** | `compose up -d`. Direto. |
+| **compose restart** | `compose restart`. Direto. |
+| **compose down** | Destrutivo: **pede confirmação num diálogo** antes de parar e remover os containers do projeto. |
+| **Abrir projeto** | Abre uma sessão do TYBA na pasta do projeto — ou vai para a que já está aberta nela. |
+| **Ver `compose.yml`** | Abre o arquivo compose numa aba só leitura. Só fica ativo quando o arquivo é alcançável de verdade. |
+
+A saída do comando aparece embaixo, enquanto ele roda.
 
 ### Quando o caminho não é desta máquina
 
-Um container reporta o caminho **do ambiente onde ele subiu**, que nem sempre é o seu. Quando o TYBA olha o caminho e ele não está aqui — ou está mas sem permissão de leitura — ele **diz isso e mostra o caminho**, em vez de oferecer um botão que abriria o nada.
-
-É por isso que as ações de compose só aparecem para projeto cuja pasta o TYBA consegue enxergar.
+Um container reporta o caminho **do ambiente onde ele subiu**, que nem sempre é o seu. Quando o TYBA olha o caminho e ele não está aqui — ou está mas sem permissão de leitura — ele **diz isso e mostra o caminho**, e as ações ficam desligadas, em vez de um botão que abriria o nada.
 
 <Note>
 No alvo **remoto** essa checagem é pulada de propósito: o caminho do host remoto não existe nesta máquina, e anotar viraria link quebrado. Por isso as ações de compose **não funcionam remotamente** — veja [Docker remoto](/pt-br/docker/docker-remoto).
@@ -83,7 +101,7 @@ No alvo **remoto** essa checagem é pulada de propósito: o caminho do host remo
 
 <CardGroup cols={2}>
   <Card title="Docker remoto" icon="cloud" href="/pt-br/docker/docker-remoto">
-    O mesmo painel apontando para um host SSH.
+    A mesma tela numa sessão SSH.
   </Card>
   <Card title="Hosts e grupos" icon="hard-drive" href="/pt-br/ssh/hosts-e-grupos">
     O cadastro que faz o alvo remoto existir.

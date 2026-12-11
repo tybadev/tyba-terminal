@@ -1,0 +1,82 @@
+---
+title: "Ligações"
+description: "Uma ligação leva o resultado de um nó para outro: o último turno de um agente, um diff, um log, uma url. Algumas não levam valor: deixam agentes conversarem ou lerem a mesma nota."
+---
+
+Uma ligação diz duas coisas: **o que** passa de um nó para outro e **quando** o destino pode começar. No ▶ Executar, um nó só começa quando todas as ligações que chegam nele já têm valor.
+
+{/* PRINT: orbit-connection-menu — o menu da etiqueta de uma ligação aberto entre um Agente "Implementar" e um Processo "bun test", com os tipos diff (marcado), contexto e log e **Remover ligação**; a etiqueta mostra *pronto*; pastas em /projetos/api
+<Frame>![O menu de uma ligação, com o tipo dela e a opção de remover](/images/v2/orbit-connection-menu.png)</Frame> */}
+
+## Ligar
+
+- **Arrastando:** passe o mouse na porta de saída do nó ("Saída: …") e arraste até o destino. Solte onde aparece *"solte aqui para ligar como …"*.
+- **Pela ferramenta:** selecione dois nós e use **Ligar** (`L`).
+
+Clique numa ligação para **trocar o tipo** ou **remover**. A ligação é recusada, com o motivo, quando:
+
+- a origem não produz aquele tipo, ou o destino não aceita;
+- ela já existe;
+- ela fecharia um ciclo. O grafo é sempre de mão única.
+
+## Ligações que levam valor
+
+| Tipo | O que leva | Chega ao destino como |
+| --- | --- | --- |
+| **contexto** | O último turno do agente, ou o texto da nota, já redigido | `context.md` |
+| **diff** | O que mudou na pasta do agente durante o nó | `diff.patch` |
+| **arquivo** | Um arquivo (a nota em Markdown, ou a saída declarada de um processo) | o próprio arquivo |
+| **log** | A saída de um processo ou serviço | `log.txt` |
+| **JSON** | A saída JSON de um processo | `input.json` |
+| **url** | O endereço que um processo ou serviço abriu | a página, no nó Navegador |
+
+As entradas viram arquivos numa pasta da execução, e o nó recebe o caminho dela em `TYBA_IN` (e onde escrever em `TYBA_OUT`). Para um agente, o prompt ganha o texto do contexto recebido e a lista "Entradas" com um arquivo por linha.
+
+<Note>
+O **contexto** de um agente é o **último** turno dele, não o primeiro. Segredos de padrão conhecido (chaves, tokens) saem mascarados antes de chegar ao destino.
+</Note>
+
+## Ligações que não levam valor
+
+Estas não fazem ninguém esperar. Elas dão a um agente uma permissão ou um canal.
+
+| Tipo | Entre | O que faz |
+| --- | --- | --- |
+| **conversa ⇄** | Agente → Agente, Agente → Terminal | Um agente manda mensagem ao outro. A mensagem entra quando o turno do destino acaba. |
+| **memória** | Agente ou Terminal → Nota | O agente lê e escreve na nota. Com a nota trancada (**Só leitura para os agentes**), ele só lê. |
+| **plano** | Agente ou Terminal → Nota | Criada pelo agente quando ele escreve o plano numa nota. |
+| **controla** | Agente ou Terminal → Navegador | Criada quando o agente abre um navegador: ele clica, digita e lê a página. |
+
+Na conversa, o nó mostra o que está na fila ("✉ 2 esperando") e o que não pôde ser entregue. A fila vive só na memória do app: o que estava nela quando o TYBA fechou se perde, e o nó avisa.
+
+## O que cada nó produz e aceita
+
+| Nó | Produz | Aceita |
+| --- | --- | --- |
+| **Agente** (Claude, Codex) | contexto, diff, plano, controla, conversa, memória | contexto, diff, arquivo, log, JSON, url, conversa |
+| **Agente** (OpenCode) | só diff | contexto, diff, arquivo, log, JSON, url |
+| **Processo** | o tipo de saída declarado, e url | contexto, diff, arquivo, log, JSON, url |
+| **Nota** | contexto, arquivo | plano, memória, e contexto de outra nota |
+| **Navegador** | — | url, controla |
+| **Serviço** | log, url | — |
+| **Terminal** | plano, controla, memória | conversa |
+| **Integração** | o tipo declarado nela | o tipo do gatilho (manual: qualquer valor) |
+
+**Nota → Nota** por contexto monta uma cadeia: a nota de destino recebe o caminho do `.md` da outra.
+
+## Enquanto roda
+
+A etiqueta da ligação conta o estado: *aguardando*, *agora*, *pronto* (ou o nome do arquivo), *vazio*, *a origem falhou*, *pulado*, *parado*. Com a execução aberta, mudar as ligações que chegam num nó que já começou marca **↻ para aplicar** nele.
+
+Ligação para um [grupo](/pt-br/orbit/grupos) vale para cada membro; a que sai dele espera todos.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Nó Terminal" icon="terminal" href="/pt-br/orbit/no-terminal">
+    Conversa e memória no shell do canvas.
+  </Card>
+  <Card title="Notas" icon="file-text" href="/pt-br/orbit/notas">
+    A nota como `.md` no disco, e quem escreve nela.
+  </Card>
+</CardGroup>

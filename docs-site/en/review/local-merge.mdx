@@ -28,6 +28,9 @@ And underneath, what the preview actually went to fetch:
 
 `merge-tree` is the point: TYBA knows whether there will be a conflict **without** doing the merge, without a checkout, without a stash, without touching your working directory.
 
+{/* PRINT: merge-local-dialogo — Local merge dialog: "tyba/fix-login-a3f19c02 → main", 3 commits · 12 files, Squash strategy selected, "Merge into base" button
+<Frame>![Local merge dialog with the preview and the strategy](/images/v2/merge-local-dialogo.png)</Frame> */}
+
 ## The three locks
 
 The *Merge into base* button stays off, with the reason spelled out, in three cases:
@@ -49,7 +52,7 @@ The *Merge into base* button stays off, with the reason spelled out, in three ca
 | | |
 | --- | --- |
 | **Squash** (default) | A single commit on the base. Automatic message: `squash: <branch>` |
-| **Merge commit** | Keeps the session's history. Automatic message: `merge: <branch> em <base>` |
+| **Merge commit** | Keeps the session's history. Automatic message: `merge: <branch> into <base>` |
 
 <Note>
 The core accepts a custom message, **but the dialog has no field for it**. Today the message is always the automatic one.
@@ -79,7 +82,7 @@ With the merge locked by a conflict, the dialog offers **Resolve with agent**. I
 ```mermaid
 flowchart LR
     A["<b>base</b><br/>main"] -->|"git merge --no-edit"| B["<b>session worktree</b><br/>stops at the conflict"]
-    B --> C["<b>agent resolves</b><br/>in its own jail"]
+    B --> C["<b>agent resolves</b><br/>in the session's worktree"]
     C --> D["<b>local merge</b><br/>now clean"]
 ```
 

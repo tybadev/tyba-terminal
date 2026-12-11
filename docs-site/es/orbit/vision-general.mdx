@@ -1,0 +1,145 @@
+---
+title: "Orbit"
+sidebarTitle: "Visión general"
+description: "Un canvas de nodos conectados: agentes, terminales, procesos, notas y navegadores. Armas el flujo, presionas ▶ y TYBA lo corre de punta a punta."
+---
+
+Orbit es la segunda pantalla de TYBA, junto a la Terminal. En lugar de pestañas muestra un **canvas**: cada nodo es un agente, una terminal, un proceso, una nota o un navegador, y las **conexiones** llevan el resultado de un nodo al siguiente. **▶ Run** corre el grafo entero: lo independiente corre en paralelo, y cada nodo espera lo que le llega.
+
+La Terminal no cambia. Orbit es un modo más, para cuando el trabajo tiene etapas.
+
+{/* PRINT: orbit-canvas — el canvas de Orbit con un grafo pequeño: Note "Pedido" → Agent Claude "Implementar" → Process "bun test" → Agent "Revisor", la ejecución #2 abierta (un nodo listo, uno corriendo, uno esperando), la franja de arriba con ▶ Run, Runs, Variables, Integrations, Roles y Templates, y la barra de herramientas abajo; carpetas en /projetos/api
+<Frame>![El canvas de Orbit con cuatro nodos conectados y una ejecución abierta](/images/v2/orbit-canvas.png)</Frame> */}
+
+## Abrir
+
+<Tabs>
+<Tab title="macOS">
+`⌘⇧M` alterna entre Terminal y Orbit. El ítem **Orbit** de la barra lateral hace lo mismo.
+</Tab>
+<Tab title="Windows y Linux">
+`Ctrl+Alt+M` alterna entre Terminal y Orbit. El ítem **Orbit** de la barra lateral hace lo mismo.
+</Tab>
+</Tabs>
+
+Con Orbit abierto, el teclado es suyo: los atajos que tocarían la grilla de terminales escondida debajo (cerrar panel, limpiar pantalla) no aplican ahí.
+
+Cada canvas es un **grafo**. El menú **Graphs**, arriba, crea (**New graph**), renombra y cambia de grafo. Los grafos quedan guardados en TYBA, en tu máquina.
+
+## Los nodos
+
+Para agregar un nodo: las herramientas de la barra, un doble clic en el canvas, o `⌘K` / `/` para abrir la paleta.
+
+| Nodo | Tecla | Qué es |
+| --- | --- | --- |
+| **Agent** | `A` | Un Claude Code, Codex u OpenCode con una tarea. Corre en la carpeta del nodo, como tú. |
+| **Terminal** | `T` | Una shell de verdad en el canvas, abierta al instante, sin ▶. Ver [Nodo Terminal](/es/orbit/nodo-terminal). |
+| **Process** | `P` | Un comando (tests, servidor, script). La salida es un log, JSON, un archivo o un diff. |
+| **Note** | `N` | Markdown, guardado como `.md` en disco. Ver [Notas](/es/orbit/notas). |
+| **Browser** | `B` | Una página local (`localhost`, `127.0.0.1`, un túnel) o un archivo `.html` de la carpeta del workspace o del nodo. Las direcciones externas se rechazan. |
+| **Service** | — | Un container, un puerto abierto en una sesión o un túnel. Entrega log y url. |
+| **Integration** | — | Un script tuyo, del cajón **Integrations**, convertido en nodo. |
+
+Cada nodo tiene **su propia carpeta** (en el encabezado, "Runs in …"). No hay worktree: los nodos corren en la carpeta que elegiste, como una terminal común.
+
+En la barra, `V` vuelve al cursor de selección y `H` mueve el canvas. El último botón, **Talk to the Orchestrator**, abre el agente o Terminal vivo del grafo, de preferencia el que te espera.
+
+Un agente Claude o Codex corriendo con ▶ recibe las **herramientas de Orbit**, las mismas del [agente escrito en un Terminal](/es/orbit/nodo-terminal): crea nodos, escribe el plan en una nota, controla un navegador. Para que no cree nodos, activa **Don't create nodes** en el nodo; las otras herramientas quedan. OpenCode no tiene las herramientas de Orbit.
+
+<Note>
+Los agentes de Orbit son **libres**, como el `claude` que escribes: quien pide permiso es el propio CLI. TYBA no aprueba nada por ti ni apila una jaula encima. La baranda fija vale igual: push a main/master, merge y aprobación de PR se rechazan.
+</Note>
+
+## Conectar nodos
+
+Arrastra desde el puerto de salida de un nodo hasta otro. La conexión solo se acepta si el origen produce ese tipo y el destino lo acepta, y nunca cierra un ciclo. Qué lleva cada tipo está en [Conexiones](/es/orbit/conexiones).
+
+## Correr
+
+| Botón | Qué hace |
+| --- | --- |
+| **▶ Run** | Crea una ejecución nueva (#1, #2…). Los nodos sin entrada arrancan al instante; los otros esperan **todas** las conexiones que les llegan. |
+| **■ Stop** | Para todo lo que corre: mata el grupo de procesos de cada nodo. |
+
+Cada nodo muestra su estado en la cápsula: *waiting*, *running*, *done*, *failed*, *skipped*, *stopped*. Un nodo que falla deja **skipped** todo lo que depende de él; el resto del grafo sigue.
+
+Con la ejecución abierta, el **⋯** de cada nodo ofrece **Restart** (corriendo), **Run again** (listo, falló o parado) y **Stop**. Si cambias la tarea, el comando, las conexiones o una variable de un nodo que ya arrancó, aparece **↻ to apply**: nada se reinicia solo, tú decides cuándo.
+
+El cajón **Runs** guarda las ejecuciones del grafo, con el log de cada nodo.
+
+## Cuando un agente te necesita
+
+Un agente que pide permiso, hace una pregunta o cierra el turno queda **esperándote**, con el motivo en la cápsula. TYBA no aprueba por ti: abre el nodo y responde en el prompt del agente.
+
+<Tabs>
+<Tab title="macOS">
+`⌃⇧A` salta al siguiente nodo que te espera.
+</Tab>
+<Tab title="Windows y Linux">
+`Ctrl+Shift+A` salta al siguiente nodo que te espera.
+</Tab>
+</Tabs>
+
+Con algún nodo esperando, la franja de abajo muestra **N waiting for you**: la lista de todos, el más antiguo primero, con **Open** en cada uno.
+
+## Subagentes
+
+Cuando el Claude de un nodo lanza subagentes, cada uno aparece en una píldora debajo del nodo, con su estado (corriendo, listo, paró) y el tiempo. Solo la ronda más nueva queda abierta; las anteriores quedan plegadas. Las píldoras no entran en el grafo guardado.
+
+## Variables
+
+Escribe `{{nombre}}` en la tarea de un agente, el comando de un proceso o el script de una integración, y define el valor en el cajón **Variables**. Una variable sin valor rechaza el ▶ antes de correr nada. `{{nombre=default}}` da un valor por defecto.
+
+Las variables también se vuelven variables de entorno (`$nombre`) en las terminales del grafo: la shell del nodo Terminal, los procesos y las integraciones. Un nombre que no sirve para variable de entorno, o que es del sistema o de TYBA (`PATH`, `HOME`…), queda solo en `{{nombre}}`. El agente no las recibe: para él, la variable llega solo por el `{{nombre}}` de la tarea. Un Terminal abierto usa los valores de cuando abrió: páralo (■) y ábrelo de nuevo para aplicar.
+
+Una variable puede ser **secreta**: el valor queda en el Keychain y no sale en el archivo exportado. Por ahora, solo en macOS.
+
+## Roles e integraciones
+
+- **Roles**: instrucciones reutilizables ("revisor", "tester") que van antes de la tarea de cada agente con ese rol. Valen para todos los grafos de la máquina.
+- **Integrations**: scripts bash tuyos convertidos en nodos, con disparo manual o al recibir un tipo de entrada.
+
+Los dos cajones están en la franja de arriba, junto a **Runs**, **Variables** y [Templates](/es/orbit/plantillas). En una ventana angosta pasan a **⋯ Panels**.
+
+## Compartir un grafo
+
+En el engranaje de la franja de arriba (**Workspace settings**), **Export file…** graba un `.tyba-orbit.toml`. **Import file…** muestra todo lo que trae el archivo (nodos, comandos, carpetas, variables, integraciones, roles), y nada corre ni se graba antes de **Confirm**. Las variables secretas salen vacías en el archivo.
+
+## Cerrar la app
+
+En macOS y Linux, cerrar TYBA no mata lo que Orbit está corriendo: el run queda abierto, y al reabrir los nodos vuelven en vivo. Ver [Sesiones que siguen](/es/terminal/sesiones-que-siguen).
+
+Si el agente murió con la app cerrada (una máquina reiniciada, por ejemplo), el Inbox muestra la tarjeta **Interrupted agents**, con **Resume** por agente y **Resume all**. Nada se retoma solo.
+
+## Atajos del canvas
+
+Valen con el teclado en el canvas, nunca dentro de la terminal de un nodo.
+
+| Acción | macOS | Windows / Linux |
+| --- | --- | --- |
+| Alternar Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
+| Herramientas de la barra: seleccionar, mover, Agent, Terminal, Process, Note, Browser, Connect | `V` `H` `A` `T` `P` `N` `B` `L` | `V` `H` `A` `T` `P` `N` `B` `L` |
+| Ir al 1.º–9.º nodo (orden de lectura) | `⌘1`…`⌘9` | `Ctrl+1`…`Ctrl+9` |
+| Siguiente nodo que te espera | `⌃⇧A` | `Ctrl+Shift+A` |
+| Seguir el cable de la conexión | `⌃⇧L` | `Ctrl+Shift+L` |
+| Paleta de nodos | `⌘K` o `/` | `Ctrl+K` o `/` |
+| Enfocar la terminal del nodo seleccionado | `↵` | `↵` |
+| Agrupar agentes | `⌘G` | `Ctrl+G` |
+| Compositor | `⌘⇧G` | `Ctrl+Shift+G` |
+| Design Mode (navegador seleccionado) | `⌘⇧D` | `Ctrl+Shift+D` |
+| Ajustar a la pantalla | `⌘⇧1` | `Ctrl+Shift+1` |
+| Zoom 100% | `⌘0` | `Ctrl+0` |
+| Deshacer / rehacer | `⌘Z` / `⌘⇧Z` | `Ctrl+Z` / `Ctrl+Shift+Z` |
+| Duplicar · copiar · pegar | `⌘D` · `⌘C` · `⌘V` | `Ctrl+D` · `Ctrl+C` · `Ctrl+V` |
+| Seleccionar todo | `⌘A` | `Ctrl+A` |
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Conexiones" icon="share-2" href="/es/orbit/conexiones">
+    Qué lleva cada tipo de conexión de un nodo a otro.
+  </Card>
+  <Card title="Nodo Terminal" icon="terminal" href="/es/orbit/nodo-terminal">
+    Una shell en el canvas, y el `claude` escrito en ella armando el resto.
+  </Card>
+</CardGroup>

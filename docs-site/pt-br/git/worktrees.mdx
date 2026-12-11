@@ -22,7 +22,7 @@ Duas portas, o mesmo diálogo:
 | Nova sessão em worktree | `⌘⇧T` | `Ctrl+Alt+Shift+T` |
 | Nova sessão + **Isolar em git worktree** | `⌘N` | `Ctrl+Shift+N` |
 
-O atalho de worktree é o mesmo diálogo de Nova Sessão com o toggle já ligado. Se você quiser que ele venha ligado sempre, **Configurações → Novas sessões isoladas por padrão**.
+O atalho de worktree é o mesmo diálogo de Nova Sessão com o toggle já ligado. Se você quiser que ele venha ligado sempre, **Configurações → Agentes → Reconhecer o agente → Novas sessões isoladas por padrão**.
 
 <Note>
 A pasta precisa ser um repositório git. Se não for, a criação falha com *"a pasta da sessão não é um repositório git"* — não existe worktree fora de repo.
@@ -30,8 +30,11 @@ A pasta precisa ser um repositório git. Se não for, a criação falha com *"a 
 
 No diálogo você dá um **título da task** (`fix do watcher`) e, se quiser, liga **Subir um agente neste worktree** — [Claude Code, ou Codex quando o binário está no `PATH`](/pt-br/agente/claude-code-e-codex).
 
+{/* PRINT: worktree-dialogo — diálogo "Nova sessão isolada em worktree" com o título da task "fix do watcher", o toggle "Subir um agente neste worktree" ligado (Claude Code) e o bloco "Este repo tem um .tyba/setup.sh" com um script curto fictício
+<Frame>![Diálogo de nova sessão isolada em worktree, com agente e setup.sh](/images/v2/worktree-dialogo.png)</Frame> */}
+
 <Note>
-Sessão de agente **exige** worktree: não há como subir agente sem isolar. Se o spawn do agente falhar, o worktree recém-criado é removido junto — você não fica com uma pasta órfã por causa de um binário que não abriu.
+Worktree **não é requisito** de agente: este diálogo é só o caminho que já sobe o agente dentro de um worktree novo. O `claude` ou o `codex` que você digita num pane, e o agente de uma launch config sem **Isolar em git worktree**, rodam livres na pasta do workspace — ver [Claude Code e Codex](/pt-br/agente/claude-code-e-codex). Se o spawn do agente falhar, o worktree recém-criado é removido junto — você não fica com uma pasta órfã por causa de um binário que não abriu.
 </Note>
 
 ## A branch
@@ -70,10 +73,10 @@ Numa sessão **não isolada**, não há `base_sha` — o TYBA usa `HEAD`, e o pa
 
 ## Listar e abrir
 
-Cada sessão isolada é um workspace na sidebar. É por ali que você volta pra ela, e é o `Revisar` da sessão que abre o [painel de diff](/pt-br/review/ler-o-diff) com o `base_sha..HEAD`.
+Cada sessão isolada é um workspace na sidebar. É por ali que você volta pra ela, e é o *Revisar diff* da sessão que abre a [revisão](/pt-br/review/ler-o-diff) — a seção **Revisar** da tela Git — com o `base_sha..HEAD`.
 
 <Note>
-**Não existe um painel "Worktrees".** A view de Workspace no topo aparece desabilitada, marcada como *Em breve* — o botão continua visível de propósito, porque sumir com ele esconderia a intenção. Enquanto isso, worktree se acha pela sessão dele.
+**Não existe um painel "Worktrees".** O antigo item Workspace da lateral virou o [Orbit](/pt-br/orbit/visao-geral), que não é uma lista de worktrees. Worktree se acha pela sessão dele.
 </Note>
 
 ## Remover
@@ -91,8 +94,8 @@ Não há desfazer. O worktree some, a branch some, e o que não foi commitado nu
 
 Duas coisas o core recusa, sempre:
 
-- **Worktree com sessão rodando** — *"encerre a sessão antes de remover"*.
-- **Worktree fora de `~/.tyba/worktrees`** — *"fora do diretório gerenciado do TYBA"*. O TYBA não apaga pasta que ele não criou.
+- **Worktree com sessão rodando** — *"O worktree tem sessão ativa: encerre a sessão antes de remover."*
+- **Worktree fora de `~/.tyba/worktrees`** — *"Este worktree não foi criado pelo TYBA; remova-o pelo git."* O TYBA não apaga pasta que ele não criou.
 
 ## O gc de órfãos
 
@@ -125,8 +128,8 @@ Passou nos cinco, o worktree e a branch dele são removidos, e sai uma linha no 
 - **Botão de gc.** Não há como pedir a limpeza; ela acontece na abertura do app.
 - **Relatório de gc na interface.** O que foi removido sai no log do processo, não numa tela.
 - **Remover worktree fora do fluxo de entrega.** O diálogo pós-entrega é a porta.
-- **Criar worktree a partir de outra base.** A base é sempre o `HEAD` do repo naquele instante.
-- **Reaproveitar worktree.** Cada sessão isolada cria a sua.
+- **Escolher outra base na criação.** A base é sempre o `HEAD` do repo naquele instante. A exceção é o PR aberto no TYBA pela tela Git (**Abrir no TYBA**): o worktree nasce no head do PR, numa branch `tyba/pr/<número>-<sufixo>`.
+- **Reaproveitar worktree de outra sessão.** Cada sessão isolada cria a sua; só um pane de launch config com **Isolar em git worktree** reusa o worktree dele quando já existe.
 
 ## Veja também
 

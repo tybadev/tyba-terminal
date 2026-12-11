@@ -1,0 +1,112 @@
+---
+title: "A tela de Git"
+description: "Alterações, Turno, Revisar, Histórico, Pull requests e CI numa tela só, com Fetch, Pull e Push no topo."
+---
+
+O Git do TYBA mora numa tela cheia, por cima do terminal. Ela abre pelo ícone **Git** no cabeçalho do pane (o ponto âmbar diz que há alterações não commitadas), pela paleta em **Git: histórico do repositório**, por **Ver diff do turno** na gaveta do agente e pelos avisos que apontam para um diff. **Esc** volta ao shell.
+
+O ícone só aparece quando a pasta da sessão é um repositório git. Em sessão que roda no daemon de um servidor ele também some: a tela mostraria o git da sua máquina como se fosse o de lá.
+
+{/* PRINT: git-tela-visao-geral — tela de Git aberta sobre uma sessão de claude em ~/projetos/loja, trilho à esquerda com Alterações (contador 3), Turno, Revisar, Histórico, Pull requests e CI; no topo a branch tyba/carrinho e os botões Fetch, Pull e "Push ↑2".
+<Frame>![A tela de Git com o trilho de seções e os botões Fetch, Pull e Push](/images/v2/git-tela-visao-geral.png)</Frame> */}
+
+## As seções
+
+| Seção | O que mostra |
+| --- | --- |
+| **Alterações** | O que está mudado na pasta agora, separado em **PREPARADO** e **ALTERADO**, com a caixa de commit. |
+| **Turno** | O diff do último turno do agente: só o que mudou entre o prompt e o fim do turno. Aparece quando há turno. |
+| **Revisar** | O diff da sessão contra a base fixa, o mesmo de [Ler o diff](/pt-br/review/ler-o-diff). |
+| **Histórico** | O log do repositório com o grafo de branches. |
+| **Pull requests** | A lista de PRs do repositório e o detalhe de cada um. Ver [Pull requests](/pt-br/review/pull-requests). |
+| **CI** | Os runs do GitHub Actions, os jobs, os passos e o log. |
+
+## Fetch, Pull e Push
+
+Os três botões do topo agem na branch da sessão. **Pull** diz quantos commits chegaram (*"Pull feito: 2 commits"*, ou *"Pull feito: já em dia"*). **Push** mostra quantos commits estão na frente (`Push ↑2`) e sempre confirma antes:
+
+> **Fazer push de tyba/carrinho?**
+> Os commits vão para o remoto e ficam visíveis para quem tem acesso. Push para main/master de sessão de agente é recusado.
+
+A recusa é a do [guarda-corpo](/pt-br/guias/guarda-corpo-na-pratica): o push de uma sessão de agente para `main` ou `master` não sai, nem por aqui.
+
+## Alterações
+
+Cada arquivo tem a sua linha; o diff abre embaixo, com **preparar trecho**, **tirar trecho** e **descartar trecho** em cada bloco. No topo das listas ficam **preparar tudo** e **tirar tudo**. A dica no pé resume as regras: *"Arquivo novo só entra marcado · ⌘↩ commita · amend recusa commit já publicado"*.
+
+- **Descartar** sempre pede confirmação (*"Descartar as alterações de src/carrinho.ts?"*): o que não foi commitado se perde e não dá para desfazer.
+- Um arquivo com nome de segredo (`.env`, `.pem`, `.key`, `id_rsa`, `credentials`, `.npmrc`…) ganha o selo **parece segredo**, e incluí-lo no commit pede confirmação.
+- O botão ao lado da caixa de commit, **Sugerir mensagem com o agente**, escreve uma mensagem a partir do que está preparado. Ele só liga com algo em **PREPARADO**.
+- **Amend do último commit** e **Amend: só a mensagem** refazem o último commit; o TYBA recusa o amend de commit que já foi para o remoto.
+
+## Turno
+
+A seção **Turno** lista o que mudou no último turno (*"Mudaram neste turno · 3"*) e mostra o diff de cada arquivo. A comparação é com a pasta como estava na hora do seu prompt, não com uma branch: o que já estava sujo antes fica de fora. O resumo do turno, na gaveta do agente, está em [Turno, fila e Passar para…](/pt-br/agente/turno-fila-e-handoff).
+
+## Histórico
+
+{/* PRINT: git-historico-grafo — seção Histórico com o grafo de duas branches (main e tyba/carrinho), colunas Grafo, Descrição, Commit, Autor e Data, um commit selecionado com o detalhe à direita (Autor, Data, Hash, Pais, "3 arquivos alterados") e os botões Checkout, Cherry-pick, Reverter e Copiar hash. Autores fictícios (Ana Lima, Bruno Costa).
+<Frame>![O Histórico com o grafo e o detalhe de um commit](/images/v2/git-historico-grafo.png)</Frame> */}
+
+O Histórico mostra os commits em colunas: **Grafo**, **Descrição**, **Commit**, **Autor** e **Data**. Os commits chegam em lotes de 200 conforme você rola (*"lotes sob demanda ao rolar"*), até *"fim do histórico"*.
+
+### Buscar e filtrar
+
+- **Buscar mensagem ou hash** procura no texto do commit e no hash.
+- **Autor** filtra por nome ou e-mail.
+- **Caminho** mostra só os commits que mexeram num arquivo ou pasta (`src/arquivo.ts`).
+- **Branch do histórico** troca a branch; **Todas as branches** mostra todas de uma vez.
+
+Com filtro ligado o grafo some (*"filtro ativo · grafo oculto"*): uma lista filtrada não tem as linhas que ligam os commits. Cada filtro tem o seu **×** para limpar.
+
+Em repositório grande, o rodapé oferece **acelerar histórico (git commit-graph write)**. Ele pergunta antes, porque escreve um índice em `.git/objects/info`; não muda commit nem branch.
+
+### Ações num commit
+
+Clique num commit e o detalhe abre: autor, data, hash, pais, as branches em que ele está e a lista de arquivos, com **Ver diff** em cada um. As ações:
+
+| Ação | O que faz |
+| --- | --- |
+| **Checkout** | Põe o `HEAD` naquele commit, destacado (*"HEAD agora em a3f19c0 (destacado)."*). |
+| **Cherry-pick** | Aplica o commit na branch atual. |
+| **Reverter** | Cria um commit que desfaz aquele (`git revert --no-edit`). |
+| **Criar branch aqui** | Pede o nome e cria a branch naquele commit. |
+| **Copiar hash** | Copia o hash. |
+
+Com a árvore limpa, as ações rodam direto. Com alteração não commitada, elas confirmam antes:
+
+> **Há alterações não commitadas**
+> Cherry-pick de a3f19c0 roda com a árvore suja. O git recusa se for sobrescrever alguma alteração — nada vai para stash.
+
+Commit de merge não faz cherry-pick nem revert por aqui (*"Commit de merge: escolha o pai (-m) no terminal."*), e um conflito para no painel de diff. Nada sai do Histórico por push.
+
+## CI
+
+{/* PRINT: git-ci-log — seção CI com a lista de runs da branch tyba/carrinho (um "passou", um "falhou"), o run que falhou aberto com JOBS e PASSOS, o passo "test" marcado "falhou" e o log embaixo com os botões Ir para o erro, Copiar log, "Falha → agente" e Rodar de novo.
+<Frame>![A seção CI com o log do passo que falhou](/images/v2/git-ci-log.png)</Frame> */}
+
+A seção **CI** lista os runs do GitHub Actions, com **Esta branch** ou **Todas**, e atualiza sozinha enquanto há run rodando. Abra um run para ver os **JOBS** e os **PASSOS**; o passo que falhou vem marcado e o log abre nele. No log:
+
+- **Ir para o erro** pula para a primeira linha de erro. Log longo mostra só o fim.
+- **Copiar log** copia o trecho.
+- **Falha → agente** manda ao agente da sessão o nome do workflow, o job, o passo, a branch e as últimas 80 linhas do log, marcadas como dado e não como instrução. Só aparece em sessão de agente.
+- **Rodar de novo** confirma antes (*"Rodar de novo CI em tyba/carrinho?"*): dispara o workflow no GitHub e gasta minutos de CI.
+
+O CI precisa do `gh` instalado e autenticado. Em repositório do GitLab a seção diz *"Ainda não sei ler o CI desta forja."*
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Ler o diff" icon="file-diff" href="/pt-br/review/ler-o-diff">
+    O diff da sessão contra a base fixa.
+  </Card>
+  <Card title="Pull requests" icon="git-pull-request" href="/pt-br/review/pull-requests">
+    Lista, detalhe, revisão e merge de PR.
+  </Card>
+  <Card title="Commit e push" icon="git-commit-horizontal" href="/pt-br/review/commit-e-push">
+    Commitar e publicar o trabalho da sessão.
+  </Card>
+  <Card title="Turno, fila e Passar para…" icon="list-ordered" href="/pt-br/agente/turno-fila-e-handoff">
+    O resumo do último turno do agente.
+  </Card>
+</CardGroup>

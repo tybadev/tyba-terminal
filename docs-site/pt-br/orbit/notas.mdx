@@ -1,0 +1,70 @@
+---
+title: "Notas"
+description: "A nota do Orbit é um arquivo .md na pasta do grafo. Você edita no canvas ou no seu editor, e o disco sempre vence."
+---
+
+O nó Nota guarda Markdown: o pedido comum a vários agentes, o plano que um agente escreve, a memória que ele consulta. Cada nota é um **arquivo `.md` de verdade**, que você abre, versiona e edita onde quiser.
+
+{/* PRINT: orbit-note — um nó Nota "Pedido" com Markdown curto, o cadeado **Só leitura para os agentes**, a linha *Revisor escreveu · 14:32* e o menu **Arquivo da nota** aberto (Abrir no editor, Mostrar no Finder, Copiar caminho), com o caminho .tyba/notas/Pedido.md
+<Frame>![Um nó Nota com o menu do arquivo aberto](/images/v2/orbit-note.png)</Frame> */}
+
+## Onde fica o arquivo
+
+```
+<pasta do grafo>/.tyba/notas/<nome da nota>.md
+```
+
+- Na primeira nota, o TYBA cria a pasta e grava nela um `.gitignore` com `*`: as notas ficam **fora do git** por padrão. Para versionar, apague esse `.gitignore`.
+- **Renomear o nó renomeia o `.md`**, sem sobrescrever outro arquivo (o nome ganha `-2`).
+- **Apagar o nó deixa o `.md` no disco.** Ele continua aparecendo no `@` do compositor, marcado "sem nó no canvas".
+- Grafo sem pasta: a nota fica **só no TYBA** até você escolher uma (**Escolher pasta**).
+
+A pasta das notas muda no `~/.tyba/config.toml`, relativa à pasta do grafo:
+
+```toml title="~/.tyba/config.toml"
+[orbit]
+notes_dir = "docs/notas"
+```
+
+O menu **Arquivo da nota** tem **Abrir no editor**, **Mostrar no Finder** (ou **Mostrar na pasta**) e **Copiar caminho**, que copia o caminho relativo.
+
+## O disco sempre vence
+
+O `.md` é a fonte da verdade. Mudou fora do TYBA (no seu editor, por um `git pull`), a nota recarrega sozinha e mostra *atualizada do disco*.
+
+Se o arquivo mudou **enquanto você digitava** na nota, nada se perde em silêncio. Aparece o aviso **Mudou fora do TYBA**:
+
+| Botão | O que faz |
+| --- | --- |
+| **Recarregar** | Fica a versão do disco. |
+| **Manter a minha** | Grava o seu texto por cima. |
+| **Ver diferença** | Mostra a diferença entre *no disco* e *a sua*. |
+
+Enquanto você não escolhe, nada é gravado, e o aviso continua lá mesmo se você fechar o app. A versão que perde não é guardada.
+
+O arquivo foi apagado ou movido para fora? A nota mostra **o último texto que o TYBA viu**, sem edição, com **Gravar de novo** e **Remover nó**. Um `mv` dentro da mesma pasta é seguido.
+
+## Quem escreve na nota
+
+| Ligação | Quem | Pode |
+| --- | --- | --- |
+| **memória** | Agente ou Terminal ligado | Ler e escrever. O nó mostra quem escreveu e quando. |
+| **plano** | O agente que escreveu o plano | Escrever e marcar os passos. |
+| **contexto** (saindo da nota) | Quem recebe | Ler o texto, redigido. |
+
+O cadeado (**Só leitura para os agentes**) tranca a nota: os agentes só leem, você segue editando. Numa nota trancada, mudança vinda de fora vira o aviso de conflito, em vez de entrar sozinha.
+
+## Nota com dado sensível
+
+Se o `.md` tem algo que a redação pega (uma chave, um token), a nota fica **só leitura no TYBA**, com o aviso *"Tem dado sensível: edite no editor."* e o botão **Abrir no editor**. Nenhum agente escreve nela. O TYBA nunca grava texto redigido no seu arquivo.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Ligações" icon="share-2" href="/pt-br/orbit/ligacoes">
+    Memória, plano e a cadeia nota → nota.
+  </Card>
+  <Card title="Compositor" icon="message-square" href="/pt-br/orbit/compositor">
+    Citar uma nota com `@`.
+  </Card>
+</CardGroup>

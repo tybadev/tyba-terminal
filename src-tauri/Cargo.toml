@@ -1,16 +1,22 @@
 [package]
 name = "tyba"
-version = "0.8.1"
+version = "2.0.0"
 description = "TYBA — seu ambiente, tudo conectado. Terminal orientado a agentes."
 authors = ["TYBA contributors"]
 license = "Apache-2.0"
 edition = "2021"
 
+# O daemon de PTY sem Tauri (`crates/tyba-ptyd`) mora no mesmo workspace e
+# entra no `cargo test`/`clippy` daqui por `default-members`.
+[workspace]
+members = ["crates/tyba-ptyd"]
+default-members = [".", "crates/tyba-ptyd"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-window-state = "2"
 tauri-plugin-clipboard-manager = "2"
@@ -18,6 +24,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 portable-pty = "0.9"
@@ -28,26 +35,65 @@ thiserror = "2"
 regex = "1"
 fuzzy-matcher = "0.3"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
-vt100 = "0.15"
+vt100 = "0.16"
 percent-encoding = "2"
 notify = "8.2.0"
 notify-debouncer-full = "0.7.0"
 sha2 = "0.10"
 trash = "5"
 toml = "0.8"
+toml_edit = "0.20"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "blocking"] }
 flate2 = "1"
+png = "0.18"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+tyba-ptyd = { path = "crates/tyba-ptyd" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
+# Ícone do Dock em tempo de execução (`app_icon`). Já vêm do tao; aqui só as
+# features que o `NSApplication.applicationIconImage` e o selo do `NSDockTile`
+# pedem.
+#
+# Navegador nativo do Orbit (`orbit::browser`, Fase 5): o `wry` direto, na
+# MESMA versão do `tauri-runtime-wry` (um teste confere que o Cargo.lock tem
+# um só), e as partes do WebKit/AppKit que ele não expõe (delegate de UI,
+# monitor de eventos, print).
+[target.'cfg(target_os = "macos")'.dependencies]
+# Variável secreta do Orbit no Keychain (`orbit::secret`); já vinha no
+# lockfile pelo `rustls-platform-verifier`.
+security-framework = "3"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSArray", "NSURL", "NSURLRequest", "NSError", "NSGeometry", "NSProcessInfo", "NSValue", "NSDictionary", "NSBundle", "NSSet"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSImage", "NSDockTile", "NSView", "NSWindow", "NSEvent", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "block2"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebView", "WKUIDelegate", "WKFrameInfo", "WKSecurityOrigin", "WKOpenPanelParameters", "WKNavigationAction", "WKNavigation", "WKWindowFeatures", "WKWebViewConfiguration", "WKSnapshotConfiguration", "WKContentWorld", "WKUserScript", "WKUserContentController"] }
+block2 = "0.6"
+# "Avisos do macOS: Permitidos" (`notifications::permission`) e o aviso com
+# "Negar" (`notifications::deny_macos`); já vinha no
+# lockfile pelo `objc2-app-kit`.
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationSettings", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger"] }
+wry = { version = "=0.55.1", default-features = false, features = ["protocol", "os-webview"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 seccompiler = "0.5"
+# Navegador nativo do Orbit no Linux (`orbit::browser::linux`): o mesmo `wry`
+# do Tauri e o WebKitGTK por baixo dele (mundo isolado, permissões, teclado,
+# print). Versões iguais às do wry; `v2_40` o Tauri já liga (`linux-body`).
+wry = { version = "=0.55.1", default-features = false, features = ["protocol", "os-webview"] }
+webkit2gtk = { version = "=2.0.2", features = ["v2_40"] }
+javascriptcore-rs = "=1.1.2"
+gtk = "0.18"
 
+# Navegador nativo do Orbit no Windows (`orbit::browser::windows`): o mesmo
+# `wry` do Tauri e o WebView2 por baixo dele (permissões, frames internos,
+# teclado e o DevTools pela API para o mundo isolado). Versões já no lock.
 [target.'cfg(windows)'.dependencies]
+wry = { version = "=0.55.1", default-features = false, features = ["protocol", "os-webview"] }
+webview2-com = "0.38"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
@@ -60,9 +106,19 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_JobObjects",
 ] }
 
+# O `cargo test` compilava a lib uma segunda vez, como lib normal, para o
+# harness do binário e para os doc-tests, e nenhum dos dois tem teste. O CI
+# roda `cargo test -p tyba --lib`; os e2e `#[ignore]` de `tests/` seguem
+# compilando no `cargo clippy --all-targets`.
 [lib]
 name = "tyba_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+doctest = false
+
+[[bin]]
+name = "tyba"
+path = "src/main.rs"
+test = false
 
 [profile.release]
 lto = true

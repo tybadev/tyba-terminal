@@ -240,7 +240,7 @@ fn read_row(screen: &vt100::Screen, row: u16, cols: u16) -> RawRow {
         let piece = if contents.is_empty() {
             " ".to_string()
         } else {
-            contents
+            contents.to_string()
         };
 
         match &open {
@@ -796,14 +796,22 @@ pub struct Checkpoint {
     pub command: String,
     pub started_at_ms: i64,
     pub bytes: Vec<u8>,
+    /// Linhas que o teto de captura comeu, como em [`Finished::dropped`].
+    pub dropped: usize,
     pub cols: u16,
     pub rows: u16,
 }
 
 pub enum Work {
     Finish(Finished),
+    /// O bloco de uma sessão efêmera (nó do Orbit): sai como evento para a
+    /// tela viva e nunca vai ao banco.
+    Show(Finished),
     Save(Checkpoint),
     Clear(String),
+    /// O checkpoint da sessão vira o bloco "sem fim", como no dreno do boot
+    /// (D4: o replay não tinha como refazer o bloco).
+    Drain(String),
     /// `clear`/`reset`: a lista de blocos some, e some do disco também.
     Wipe(String),
 }
@@ -823,7 +831,7 @@ struct Finalizer {
 static FINALIZER: std::sync::OnceLock<Finalizer> = std::sync::OnceLock::new();
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn next_id() -> u64 {
+pub(crate) fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -873,25 +881,46 @@ pub fn install(app: tauri::AppHandle, store: std::sync::Arc<crate::session::stor
                         // reabrir, quem manda é o rowid que a leitura devolve.
                         let event = format!("block://finalized/{session}");
                         let _ = app.emit(&event, block.clone());
+                        // Depois do bloco: o convite mora no pé dele.
+                        if let Some(invite) = crate::snippet::suggest::invite_for(
+                            &store,
+                            &block.command,
+                            block.started_at_ms,
+                            block.id,
+                        ) {
+                            let _ = app.emit(&format!("snippet://invite/{session}"), invite);
+                        }
                         if let Err(err) = store.insert_block(&block) {
                             eprintln!("tyba: bloco não persistido: {err}");
                         }
                         let _ = store.clear_checkpoint(&session);
                     }
+                    Work::Show(finished) => {
+                        let event = format!("block://finalized/{}", finished.session_id);
+                        let block = build(finished);
+                        let _ = app.emit(&event, block.clone());
+                        LIVE.remember(block);
+                    }
                     Work::Save(cp) => {
+                        let (command, lines, truncated) = for_disk(&cp);
                         let _ = store.save_checkpoint(
                             &cp.session_id,
-                            &cp.command,
+                            &command,
                             cp.started_at_ms,
                             cp.cols,
                             cp.rows,
-                            &cp.bytes,
+                            &lines,
+                            truncated,
                         );
                     }
                     Work::Clear(session) => {
                         let _ = store.clear_checkpoint(&session);
                     }
+                    Work::Drain(session) => {
+                        let _ = store.drain_checkpoints_where(|id| id == session);
+                    }
                     Work::Wipe(session) => {
+                        LIVE.forget(&session);
                         let _ = store.drop_blocks(&session);
                         let _ = store.clear_checkpoint(&session);
                         let event = format!("block://cleared/{session}");
@@ -922,8 +951,14 @@ pub fn install(app: tauri::AppHandle, store: std::sync::Arc<crate::session::stor
 ///
 /// `Cow::Borrowed` é a prova de que a regex não achou nada. É o caminho comum e
 /// não paga nada: nem cópia do texto, nem perda de cor.
-fn redact_line(line: LogicalLine) -> LogicalLine {
-    let redacted = match crate::session::redact::redact(&line.text) {
+///
+/// O `redactor` atravessa as linhas do bloco: o corpo de uma chave PEM vem em
+/// linhas próprias, sem nada que o denuncie fora do BEGIN que veio antes.
+fn redact_line(
+    redactor: &mut crate::session::redact::LineRedactor,
+    line: LogicalLine,
+) -> LogicalLine {
+    let redacted = match redactor.line(&line.text) {
         std::borrow::Cow::Borrowed(_) => None,
         std::borrow::Cow::Owned(text) => Some(text),
     };
@@ -936,6 +971,52 @@ fn redact_line(line: LogicalLine) -> LogicalLine {
     }
 }
 
+/// As linhas de UM bloco (ou checkpoint), redigidas com um só
+/// [`LineRedactor`](crate::session::redact::LineRedactor) atravessando todas.
+///
+/// Um fim de chave sem começo quer dizer que o teto cortou a cabeça do bloco
+/// junto com o BEGIN: as linhas contíguas com cara de corpo logo antes dele
+/// são a chave, e são redigidas para trás.
+pub(crate) fn redact_lines(lines: Vec<LogicalLine>) -> Vec<LogicalLine> {
+    use crate::session::redact::{looks_like_key_body, LineRedactor, REDACTION_MARK};
+    let mut redactor = LineRedactor::default();
+    let mut out: Vec<LogicalLine> = Vec::with_capacity(lines.len());
+    for line in lines {
+        if redactor.closes_unseen(&line.text) {
+            for prev in out.iter_mut().rev() {
+                if !looks_like_key_body(&prev.text) {
+                    break;
+                }
+                *prev = LogicalLine {
+                    text: REDACTION_MARK.to_string(),
+                    runs: Vec::new(),
+                };
+            }
+        }
+        out.push(redact_line(&mut redactor, line));
+    }
+    out
+}
+
+/// O checkpoint como vai para o disco: comando, linhas e cortadas.
+///
+/// O byte cru do PTY NUNCA vai para o disco (princípio #10). Ele carrega o que
+/// a tela já não mostra — a linha que um `\r` sobrescreveu, o que um `\x1b[2J`
+/// apagou, o começo que o teto cortou, o título de um OSC, o URL de um OSC 8 —
+/// e a redação, que é por linha lógica, não alcança nada disso. Redigir o byte
+/// cru também não serve: uma cor no meio da chave a parte em pedaços que a
+/// regex não vê. O que se grava é o mesmo que um bloco guardaria: as linhas do
+/// `extract_lines`, já redigidas, com os runs de cor — o dreno não reparseia.
+///
+/// As cortadas somam as duas perdas, como no [`build`]: o bloco recuperado
+/// precisa dizer quanto faltou.
+fn for_disk(cp: &Checkpoint) -> (String, Vec<LogicalLine>, usize) {
+    let (lines, truncated) = extract_lines(&cp.bytes, cp.cols, cp.rows);
+    let lines = redact_lines(lines);
+    let command = crate::session::redact::redact(&cp.command).into_owned();
+    (command, lines, truncated + cp.dropped)
+}
+
 fn build(finished: Finished) -> Block {
     // Tela alternada não tem corpo para extrair: o que ficou nos bytes é o
     // desenho de um programa, e recortá-lo produziria lixo com cara de saída.
@@ -944,13 +1025,17 @@ fn build(finished: Finished) -> Block {
     } else {
         extract_lines(&finished.bytes, finished.cols, finished.rows)
     };
-    let lines = lines.into_iter().map(redact_line).collect();
+    let lines = redact_lines(lines);
     Block {
         id: next_id(),
         session_id: finished.session_id,
         command: crate::session::redact::redact(&finished.command).into_owned(),
         exit_code: finished.exit_code,
-        cwd: finished.cwd,
+        // Redigido como o `cwd` do histórico e da aprovação: sem isto o mesmo
+        // diretório sairia diferente em cada tabela.
+        cwd: finished
+            .cwd
+            .map(|c| crate::session::redact::redact(&c).into_owned()),
         started_at_ms: finished.started_at_ms,
         finished_at_ms: finished.finished_at_ms,
         lines,
@@ -960,6 +1045,80 @@ fn build(finished: Finished) -> Block {
         alt_screen: finished.alt_screen,
     }
 }
+
+/// Quantos blocos a sessão efêmera guarda em memória: o mesmo teto da
+/// leitura do banco (`session_blocks`).
+pub const LIVE_LIMIT: usize = 200;
+
+/// Os blocos de sessão efêmera (nó Terminal do Orbit), só em memória.
+///
+/// Nunca vão ao disco (portão de 2026-10-17): mas o painel que remonta (o
+/// webview recarregado, a tela aberta depois de o bloco sair) pergunta pelo
+/// `session_blocks`, e o evento ao vivo já passou. Daqui a resposta sai igual
+/// à do banco — já redigida pelo `build` — e some com a sessão.
+///
+/// Só guarda bloco de sessão ABERTA ([`LiveBlocks::open`], no
+/// `PtyPool::set_ephemeral`), e o `dispose` a fecha ([`LiveBlocks::close`]).
+/// Não é enfeite: o kill do `dispose` faz o EOF do PTY finalizar o bloco em
+/// voo, e esse bloco chega aqui pelo finalizador DEPOIS do `dispose` — sem a
+/// porta fechada, a sessão morta ficava com uma entrada (até `MAX_LINES` de
+/// saída) pela vida do app, uma a cada Abrir/Fechar com comando rodando.
+#[derive(Default)]
+pub struct LiveBlocks {
+    /// Presença da chave = sessão aberta (a lista pode estar vazia).
+    by_session:
+        parking_lot::Mutex<std::collections::HashMap<String, std::collections::VecDeque<Block>>>,
+}
+
+impl LiveBlocks {
+    /// A sessão efêmera passa a guardar blocos.
+    pub fn open(&self, session: &str) {
+        self.by_session
+            .lock()
+            .entry(session.to_string())
+            .or_default();
+    }
+
+    /// Bloco de sessão não aberta (ou já fechada) é descartado.
+    pub fn remember(&self, block: Block) {
+        let mut map = self.by_session.lock();
+        let Some(list) = map.get_mut(&block.session_id) else {
+            return;
+        };
+        list.push_back(block);
+        while list.len() > LIVE_LIMIT {
+            list.pop_front();
+        }
+    }
+
+    /// Os blocos guardados, do mais antigo ao mais novo. `None` quando a
+    /// sessão não é efêmera aberta (então a resposta é a do banco).
+    pub fn list(&self, session: &str) -> Option<Vec<Block>> {
+        self.by_session
+            .lock()
+            .get(session)
+            .map(|list| list.iter().cloned().collect())
+    }
+
+    /// O `clear`: os blocos saem, a sessão segue aberta.
+    pub fn forget(&self, session: &str) {
+        if let Some(list) = self.by_session.lock().get_mut(session) {
+            list.clear();
+        }
+    }
+
+    /// O `dispose`: a sessão sai, e o que chegar dela depois é descartado.
+    pub fn close(&self, session: &str) {
+        self.by_session.lock().remove(session);
+    }
+
+    #[cfg(test)]
+    fn sessions(&self) -> usize {
+        self.by_session.lock().len()
+    }
+}
+
+pub static LIVE: std::sync::LazyLock<LiveBlocks> = std::sync::LazyLock::new(LiveBlocks::default);
 
 /// Nunca bloqueia: fila cheia descarta o trabalho em vez de segurar o terminal.
 pub fn submit(work: Work) {
@@ -972,9 +1131,71 @@ pub fn finalize(finished: Finished) {
     submit(Work::Finish(finished));
 }
 
+/// [`finalize`] sem gravar: o bloco só vai à tela viva.
+pub fn show(finished: Finished) {
+    submit(Work::Show(finished));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn live_block(session: &str, id: u64) -> Block {
+        Block {
+            id,
+            session_id: session.into(),
+            command: format!("echo {id}"),
+            exit_code: Some(0),
+            cwd: None,
+            started_at_ms: 0,
+            finished_at_ms: 1,
+            lines: Vec::new(),
+            truncated: 0,
+            alt_screen: false,
+        }
+    }
+
+    /// Sessão efêmera: os blocos ficam em memória, em ordem, com teto, por
+    /// sessão; o `forget` (`clear`) esvazia e a sessão segue aberta. Nada toca
+    /// o banco: o tipo nem tem um `Store`.
+    #[test]
+    fn live_blocks_are_bounded_per_session_and_forgotten() {
+        let live = LiveBlocks::default();
+        assert!(live.list("a").is_none());
+        live.open("a");
+        live.open("b");
+        assert_eq!(live.list("a").map(|l| l.len()), Some(0));
+        for id in 1..=(LIVE_LIMIT as u64 + 5) {
+            live.remember(live_block("a", id));
+        }
+        live.remember(live_block("b", 1));
+        let a = live.list("a").expect("a tem blocos");
+        assert_eq!(a.len(), LIVE_LIMIT);
+        assert_eq!(a.first().map(|b| b.id), Some(6));
+        assert_eq!(a.last().map(|b| b.id), Some(LIVE_LIMIT as u64 + 5));
+        assert_eq!(live.list("b").map(|l| l.len()), Some(1));
+        live.forget("a");
+        assert_eq!(live.list("a").map(|l| l.len()), Some(0));
+        live.remember(live_block("a", 9_000));
+        assert_eq!(live.list("a").map(|l| l.len()), Some(1));
+        assert_eq!(live.list("b").map(|l| l.len()), Some(1));
+    }
+
+    /// O vazamento do portão: o `dispose` fecha a sessão, o kill faz o EOF
+    /// finalizar o bloco em voo, e ele chega ao `remember` DEPOIS. Nada fica.
+    /// Sessão que nunca abriu (a da grade) também não guarda nada.
+    #[test]
+    fn a_block_finalized_after_dispose_leaves_nothing() {
+        let live = LiveBlocks::default();
+        live.open("efemera");
+        live.remember(live_block("efemera", 1));
+        live.close("efemera");
+        live.remember(live_block("efemera", 2));
+        assert!(live.list("efemera").is_none());
+        live.remember(live_block("da-grade", 1));
+        assert!(live.list("da-grade").is_none());
+        assert_eq!(live.sessions(), 0);
+    }
 
     /// Fatia como o `String.prototype.slice` do JS: por unidade UTF-16.
     ///
@@ -1069,6 +1290,14 @@ mod tests {
         }
     }
 
+    /// O `cwd` do bloco sai redigido como o do histórico e o da aprovação.
+    #[test]
+    fn build_redacts_the_cwd() {
+        let mut f = finished(b"ok\r\n");
+        f.cwd = Some(format!("/tmp/{FAKE_AWS_KEY}"));
+        assert_eq!(build(f).cwd.as_deref(), Some("/tmp/[REDACTED]"));
+    }
+
     /// Remonta a linha como o componente `Line` do front remonta, devolvendo
     /// `(pedaço, colorido?)` na ordem em que os spans entram no DOM.
     ///
@@ -1100,6 +1329,98 @@ mod tests {
             parts.push((cut(cursor, units.len()), false));
         }
         parts
+    }
+
+    fn checkpoint(bytes: &[u8], command: &str) -> Checkpoint {
+        Checkpoint {
+            session_id: "s1".into(),
+            command: command.into(),
+            started_at_ms: 1,
+            bytes: bytes.to_vec(),
+            dropped: 0,
+            cols: 20,
+            rows: 5,
+        }
+    }
+
+    /// Tudo o que o checkpoint leva para o disco, como texto.
+    ///
+    /// Largura de terminal de verdade: em 20 colunas a linha da chave quebra,
+    /// o `\r` volta só para a segunda metade, e a primeira continua NA TELA —
+    /// um pedaço que nenhum padrão reconhece, mas que é o que o terminal mostra.
+    fn saved(bytes: &str) -> String {
+        let mut cp = checkpoint(bytes.as_bytes(), "cmd");
+        cp.cols = 80;
+        let (command, lines, _) = for_disk(&cp);
+        format!("{command}\n{}", serde_json::to_string(&lines).unwrap())
+    }
+
+    #[test]
+    fn a_checkpoint_never_reaches_the_disk_with_a_secret() {
+        // Cada um destes deixa a chave no byte cru, e só no byte cru: a tela
+        // não a mostra mais (ou nunca mostrou), então a redação por linha
+        // lógica não a veria se o byte fosse para o disco.
+        let tail = "fim\r\n";
+        let cases = [
+            // A cor parte a chave ao meio NOS BYTES.
+            (
+                "cor no meio",
+                "key=AKIAIOSF\x1b[1mODNN7EXAMPLE\x1b[0m\r\n".to_string(),
+            ),
+            ("\\r + EL", format!("token {FAKE_AWS_KEY}\r\x1b[2Kdone\r\n")),
+            (
+                "sobe e apaga",
+                format!("token {FAKE_AWS_KEY}\r\n\x1b[1A\x1b[2K"),
+            ),
+            ("ED 2", format!("token {FAKE_AWS_KEY}\r\n\x1b[2J\x1b[H")),
+            (
+                "espaços por cima",
+                format!("{FAKE_AWS_KEY}\r{}\r\n", " ".repeat(20)),
+            ),
+            ("OSC título", format!("\x1b]0;{FAKE_AWS_KEY}\x07ok\r\n")),
+            (
+                "OSC 8",
+                format!("\x1b]8;;https://h/?k={FAKE_AWS_KEY}\x1b\\link\x1b]8;;\x1b\\\r\n"),
+            ),
+        ];
+        for (name, head) in cases {
+            let on_disk = saved(&format!("{head}{tail}"));
+            assert!(!on_disk.contains(FAKE_AWS_KEY), "{name}: {on_disk}");
+            assert!(!on_disk.contains("AKIAIOSF"), "{name}: {on_disk}");
+            assert!(on_disk.contains("fim"), "{name}: o resto da saída fica");
+        }
+        let (command, _, _) = for_disk(&checkpoint(b"ok\r\n", &format!("echo {FAKE_AWS_KEY}")));
+        assert!(!command.contains(FAKE_AWS_KEY), "{command}");
+    }
+
+    #[test]
+    fn a_secret_in_the_cut_head_never_reaches_the_disk() {
+        // A chave saiu no começo e o teto de linhas a cortou: não é linha do
+        // bloco, então nenhuma redação passaria por ela.
+        let mut bytes = format!("token {FAKE_AWS_KEY}\r\n");
+        for i in 0..MAX_LINES + 50 {
+            bytes.push_str(&format!("{i}\r\n"));
+        }
+        let mut cp = checkpoint(bytes.as_bytes(), "cmd");
+        cp.cols = 80;
+        cp.dropped = 7;
+        let (_, lines, truncated) = for_disk(&cp);
+        assert!(!serde_json::to_string(&lines)
+            .unwrap()
+            .contains(FAKE_AWS_KEY));
+        assert!(truncated > 7, "o corte do teto conta");
+        // Ficaram + cortadas == entraram, contando o que a captura já comeu.
+        assert_eq!(lines.len() + truncated, MAX_LINES + 51 + 7);
+    }
+
+    #[test]
+    fn a_checkpoint_without_secrets_keeps_text_and_color() {
+        let bytes = b"\x1b[32mCompiling\x1b[0m tyba\r\nlinha longa que quebra na largura\r\n";
+        let cp = checkpoint(bytes, "cargo build");
+        let (command, lines, truncated) = for_disk(&cp);
+        assert_eq!(command, "cargo build");
+        assert_eq!(truncated, 0);
+        assert_eq!((lines, 0), extract_lines(bytes, cp.cols, cp.rows));
     }
 
     /// `export AWS_KEY=<segredo em vermelho> ok`.
@@ -1159,6 +1480,58 @@ mod tests {
             js_slice(&block.lines[0].text, &block.lines[0].runs[0]),
             "ok"
         );
+    }
+
+    /// `cat id_rsa`: o BEGIN, o corpo e o END chegam como linhas separadas, e
+    /// o corpo — que é a chave — não pode sobrar em nenhuma delas.
+    #[test]
+    fn the_pem_body_never_survives_the_line_by_line_redaction() {
+        let body = "Zm9vYmFy".repeat(8);
+        let bytes = format!(
+            "ok\r\n-----BEGIN {k}-----\r\n{body}\r\n{body}\r\n-----END {k}-----\r\nfim\r\n",
+            k = "RSA PRIVATE KEY"
+        );
+        let block = build(finished(bytes.as_bytes()));
+        let texts: Vec<&str> = block.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts.first(), Some(&"ok"));
+        assert_eq!(texts.last(), Some(&"fim"));
+        assert!(texts.iter().all(|t| !t.contains(&body)), "{texts:?}");
+    }
+
+    /// O teto de linhas cortou a cabeça do bloco junto com o BEGIN: o bloco
+    /// começa no meio do corpo. O END sem começo redige para trás.
+    #[test]
+    fn a_pem_body_whose_begin_was_cut_is_redacted_backwards() {
+        let body = "Zm9vYmFy".repeat(8);
+        let bytes = format!(
+            "{body}\r\n{body}\r\n-----END {k}-----\r\nfim\r\n",
+            k = "RSA PRIVATE KEY"
+        );
+        let block = build(finished(bytes.as_bytes()));
+        let texts: Vec<&str> = block.lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(texts.iter().all(|t| !t.contains(&body)), "{texts:?}");
+        assert_eq!(texts.last(), Some(&"fim"));
+
+        let mut cp = checkpoint(bytes.as_bytes(), "cat id_rsa");
+        cp.cols = 80;
+        let (_, lines, _) = for_disk(&cp);
+        assert!(!serde_json::to_string(&lines).unwrap().contains(&body));
+    }
+
+    /// O mesmo `cat id_rsa`, mas pego no meio pelo checkpoint: o disco não
+    /// leva o corpo da chave.
+    #[test]
+    fn the_pem_body_never_reaches_the_disk_through_the_checkpoint() {
+        let body = "Zm9vYmFy".repeat(8);
+        let bytes = format!(
+            "-----BEGIN {k}-----\r\n{body}\r\n{body}\r\n",
+            k = "RSA PRIVATE KEY"
+        );
+        let mut cp = checkpoint(bytes.as_bytes(), "cat id_rsa");
+        cp.cols = 80;
+        let (_, lines, _) = for_disk(&cp);
+        let on_disk = serde_json::to_string(&lines).unwrap();
+        assert!(!on_disk.contains(&body), "{on_disk}");
     }
 
     /// Bloco gravado antes desta mudança guarda offset de BYTE sob as chaves
@@ -1226,6 +1599,80 @@ mod tests {
         // entregue — é o que torna a chamada segura fora de ordem.
         seed_ids(1);
         assert!(next_id() > second);
+    }
+
+    /// O id que a tela recebe no evento é o id que a recarga do histórico lê
+    /// de volta. Se divergem, `mergeBlockHistory` (junção por id) não
+    /// reconhece a cópia do disco e o mesmo `ls` aparece duas vezes (print 12).
+    ///
+    /// O bloco da sessão efêmera (`Work::Show`) gasta id sem gravar linha, o
+    /// que desalinhava contador vivo e rowid. O dreno de checkpoint tem o teste
+    /// dele logo abaixo.
+    #[test]
+    fn the_id_on_screen_is_the_id_read_back_from_disk() {
+        let store = crate::session::store::Store::open_in_memory().unwrap();
+        seed_ids(store.max_block_id().unwrap());
+
+        // Bloco de nó Terminal do Orbit: vai à tela, nunca ao disco.
+        let _ephemeral = build(finished(b"efemero\r\n"));
+        let shown = build(finished(b"ls\r\n"));
+        store.insert_block(&shown).unwrap();
+        let next = build(finished(b"docker ps\r\n"));
+        store.insert_block(&next).unwrap();
+
+        let back: Vec<(u64, String)> = store
+            .list_blocks("s1", 200)
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.id, b.lines[0].text.clone()))
+            .collect();
+        assert!(
+            back.contains(&(shown.id, "ls".into())),
+            "{} fora de {back:?}",
+            shown.id
+        );
+        assert!(
+            back.contains(&(next.id, "docker ps".into())),
+            "{} fora de {back:?}",
+            next.id
+        );
+    }
+
+    /// O bloco vivo já tem id e ainda está na fila quando um checkpoint é
+    /// drenado: o dreno não pode tomar o id dele (PRIMARY KEY, bloco perdido).
+    #[test]
+    fn a_drain_between_build_and_insert_does_not_take_the_live_id() {
+        let store = crate::session::store::Store::open_in_memory().unwrap();
+        seed_ids(store.max_block_id().unwrap());
+        let first = build(finished(b"antes\r\n"));
+        store.insert_block(&first).unwrap();
+
+        let live = build(finished(b"ls\r\n"));
+        store
+            .save_checkpoint(
+                "s1",
+                "tail -f",
+                0,
+                80,
+                24,
+                &[LogicalLine {
+                    text: "drenado".into(),
+                    runs: Vec::new(),
+                }],
+                0,
+            )
+            .unwrap();
+        assert_eq!(store.drain_checkpoints_where(|_| true).unwrap(), 1);
+        store.insert_block(&live).unwrap();
+
+        let back: Vec<(u64, String)> = store
+            .list_blocks("s1", 200)
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.id, b.lines[0].text.clone()))
+            .collect();
+        assert_eq!(back.len(), 3, "{back:?}");
+        assert!(back.contains(&(live.id, "ls".into())), "{back:?}");
     }
 
     #[test]
@@ -1428,7 +1875,9 @@ mod tests {
         let mut capture = Capture::default();
         let line = b"uma linha de saida qualquer\r\n";
         // Enche até o teto, depois empurra mais um megabyte por cima.
-        while capture.snapshot().len() + line.len() <= MAX_CAPTURE_BYTES {
+        // Mede pelo campo, não por `snapshot()`: cada snapshot clona até
+        // 8 MiB, e chamá-lo a cada volta deixava o teste quadrático.
+        while capture.bytes.len() + line.len() <= MAX_CAPTURE_BYTES {
             capture.push(line);
         }
         // O que sai é o COMEÇO, então a conta é sobre as linhas velhas que

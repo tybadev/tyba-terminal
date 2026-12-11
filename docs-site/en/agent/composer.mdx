@@ -42,9 +42,9 @@ The paperclip next to it opens the system file picker and inserts the path — r
 
 This is the confusing part, so here it is in full.
 
-What rules is the **"Send with Ctrl+Enter"** preference (Settings → Preferences), **on by default**:
+What rules is the **Send with** setting (Settings → Agents → Prompt box), which ships on **Ctrl Enter**:
 
-| You press | On (default) | Off |
+| You press | Ctrl Enter (default) | Enter |
 | --- | --- | --- |
 | `↵` | Newline | **Sends** |
 | `Ctrl+↵` / `⌘↵` | **Sends** | **Nothing happens** |
@@ -70,7 +70,7 @@ The send shortcut (`⌘↵` / `Ctrl+↵`) [cannot be remapped](/en/interface/sho
 
 ## The sensitive-prompt warning
 
-With **"Warn about sensitive prompts"** on (default), the core looks at the text before sending. If it thinks there is sensitive data in it, the send **does not happen**: the button turns amber and *"May contain sensitive data — click again to send."* appears.
+With **"Warn if the prompt has a key"** on (default), the core looks at the text before sending. If it thinks there is sensitive data in it, the send **does not happen**: the button turns amber and *"May contain sensitive data — click again to send."* appears.
 
 Pressing again sends. It is a one-click toll, not a block.
 
@@ -91,15 +91,15 @@ Editing the text re-arms the warning. If the check fails, the prompt **goes** �
 
 ## The preferences
 
-All in **Settings → Preferences**:
+All in **Settings → Agents → Prompt box**:
 
 | Preference | Default | What it does |
 | --- | --- | --- |
-| Send with Ctrl+Enter | **On** | The table above |
-| Open by itself when the agent is idle | Off | The box appears when the agent stops |
+| Send with | **Ctrl Enter** | The table above |
+| Open when the agent stops | Off | The box appears when the agent stops |
 | Open when an agent session starts | Off | Born open in an agent session |
 | Close after sending | **On** | Disappears after the send, focus returns to the terminal |
-| Warn about sensitive prompts | **On** | The toll above |
+| Warn if the prompt has a key | **On** | The toll above |
 
 With "Close after sending" off, the box stays open and empty — good for firing off several prompts in a row.
 

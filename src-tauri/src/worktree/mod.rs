@@ -9,6 +9,8 @@
 pub mod branches;
 pub mod conflicts;
 pub mod diff;
+pub mod graph;
+pub mod log;
 pub mod ops;
 
 use std::collections::HashSet;
@@ -44,7 +46,13 @@ fn git_base(path: &Path) -> Command {
 }
 
 fn caged(path: &Path, profile: crate::sandbox::git::GitProfile, extra: &[PathBuf]) -> Command {
-    let mut cmd = crate::sandbox::git::wrap(git_base(path), profile, path, extra);
+    with_git_env(
+        crate::sandbox::git::wrap(git_base(path), profile, path, extra),
+        profile,
+    )
+}
+
+fn with_git_env(mut cmd: Command, profile: crate::sandbox::git::GitProfile) -> Command {
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
@@ -58,6 +66,17 @@ fn caged(path: &Path, profile: crate::sandbox::git::GitProfile, extra: &[PathBuf
         .env_remove("GIT_CONFIG")
         .env_remove("GIT_CONFIG_COUNT")
         .stdin(Stdio::null());
+    // Fora do perfil de rede, o git do core não fala com remoto nenhum — nem pra
+    // buscar sob demanda um objeto que falta (partial clone), o que rodaria o
+    // transporte que o config do repo escolher. `GIT_ALLOW_PROTOCOL` vazio nega
+    // todo transporte e, sendo env, ganha de qualquer `protocol.*.allow` do
+    // repo; `GIT_NO_LAZY_FETCH` (git mais novo) nem tenta. Custo conhecido: num
+    // partial clone legítimo, o diff de um blob que nunca foi baixado falha em
+    // vez de buscar.
+    if profile != crate::sandbox::git::GitProfile::Network {
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "");
+    }
     cmd
 }
 
@@ -75,10 +94,33 @@ pub fn git_in_rw(path: &Path) -> Command {
     caged(path, crate::sandbox::git::GitProfile::Write, &[])
 }
 
+/// Só-leitura no repo, com escrita liberada só em `scratch` (fora do repo).
+/// Para quem grava índice e objetos num diretório próprio: um filtro `clean`
+/// roda, mas não escreve no repo nem nos worktrees geridos.
+pub fn git_in_scratch(path: &Path, scratch: &Path) -> Command {
+    caged(
+        path,
+        crate::sandbox::git::GitProfile::Scratch,
+        &[scratch.to_path_buf()],
+    )
+}
+
 /// Como `git_in_rw`, mas libera escrita também em `extra` — usado pelo
 /// `worktree add`/`remove`, que escrevem no diretório gerido, fora do repo.
 pub fn git_in_rw_within(path: &Path, extra: &[PathBuf]) -> Command {
     caged(path, crate::sandbox::git::GitProfile::Write, extra)
+}
+
+/// Ops que **criam commit** (`commit`, `commit-tree`, `merge` que gera commit
+/// de merge): jaula só quando o detector vê config perigosa, porque o
+/// assinador do dono (`commit.gpgsign`) não funciona dentro dela. Ver
+/// [`crate::sandbox::git::wrap_detected`].
+pub fn git_in_signing(path: &Path) -> Command {
+    let profile = crate::sandbox::git::GitProfile::Write;
+    with_git_env(
+        crate::sandbox::git::wrap_detected(git_base(path), profile, path, &[]),
+        profile,
+    )
 }
 
 /// Ops de rede (`push`, `fetch`, `ls-remote`). Não rodam filtro de conteúdo do
@@ -163,7 +205,9 @@ pub fn managed_root() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .ok_or("HOME indisponível")?;
-    Ok(PathBuf::from(home).join(".tyba").join("worktrees"))
+    Ok(PathBuf::from(home)
+        .join(crate::profile::HOME_DIR)
+        .join("worktrees"))
 }
 
 pub fn slugify(title: &str) -> String {
@@ -234,18 +278,84 @@ pub fn ahead_count(worktree: &Path, upstream: &str) -> Result<u32, String> {
 const UNBORN_HEAD_MSG: &str = "Este repositório ainda não tem nenhum commit. O worktree precisa de um commit base para congelar o diff — faça um commit inicial e tente de novo.";
 
 pub fn create(repo_root: &Path, title: &str) -> Result<Worktree, String> {
-    create_in(&managed_root()?, repo_root, title)
+    create_in(&managed_root()?, repo_root, title, None)
 }
 
-fn create_in(managed: &Path, repo_root: &Path, title: &str) -> Result<Worktree, String> {
+/// Namespace das branches de PR aberto no TYBA (`tyba/pr/<n>-<sufixo>`). O
+/// namespace **não** é exclusivo: um launch config chamado "PR" gera
+/// `tyba/pr/<slot>` (`launch_config::slot_branch`), e o usuário pode criar o que
+/// quiser à mão. Por isso o prefixo nunca basta: o GC só trata como PR a branch
+/// com a base gravada na criação ([`PR_BASE_KEY`]), e o reuso de sessão exige o
+/// formato exato ([`is_pr_branch`]).
+pub const PR_BRANCH_NS: &str = "tyba/pr/";
+
+/// Chave de config (`branch.<branch>.tybaPrBase`) com o head do PR em que a
+/// branch nasceu. Gravada por [`create_in`]; é a base do "não mergeado" no GC.
+const PR_BASE_KEY: &str = "tybaPrBase";
+
+/// Prefixo das branches do PR `number`: `tyba/pr/<n>-`.
+pub fn pr_branch_prefix(number: u64) -> String {
+    format!("{PR_BRANCH_NS}{number}-")
+}
+
+/// `branch` é exatamente `tyba/pr/<number>-<8 hex>`, o formato de [`create_at`].
+pub fn is_pr_branch(branch: &str, number: u64) -> bool {
+    branch
+        .strip_prefix(&pr_branch_prefix(number))
+        .is_some_and(|suffix| {
+            suffix.len() == 8
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+fn is_full_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Worktree para o PR `number`, nascido em `head` (sha de commit já presente
+/// no repo, o head buscado) em vez do HEAD do repo, numa branch
+/// `tyba/pr/<n>-<sufixo>` (pasta `pr-<n>-<sufixo>`). `head` vira o `base_ref`
+/// congelado do diff: o diff da sessão mostra só o que mudar dali em diante.
+pub fn create_at(repo_root: &Path, number: u64, head: &str) -> Result<Worktree, String> {
+    create_in(
+        &managed_root()?,
+        repo_root,
+        &format!("pr-{number}"),
+        Some((number, head)),
+    )
+}
+
+/// `pr`: `Some((número, head))` para o worktree de PR de [`create_at`]; aí
+/// `title` só dá nome à pasta e a branch vem de [`pr_branch_prefix`].
+fn create_in(
+    managed: &Path,
+    repo_root: &Path,
+    title: &str,
+    pr: Option<(u64, &str)>,
+) -> Result<Worktree, String> {
     let repo_root = crate::repo::canonicalize_or(repo_root);
-    if diff::head_is_unborn(&repo_root) {
-        return Err(UNBORN_HEAD_MSG.into());
-    }
-    let base_ref = head_sha(&repo_root)?;
+    let base_ref = match pr {
+        Some((_, sha)) => {
+            if !is_full_sha(sha) {
+                return Err(format!("sha de base inválido: {sha}"));
+            }
+            sha.to_ascii_lowercase()
+        }
+        None => {
+            if diff::head_is_unborn(&repo_root) {
+                return Err(UNBORN_HEAD_MSG.into());
+            }
+            head_sha(&repo_root)?
+        }
+    };
     let slug = slugify(title);
     let suffix = short_suffix();
-    let branch = format!("tyba/{slug}-{suffix}");
+    let branch = match pr {
+        Some((number, _)) => format!("{}{suffix}", pr_branch_prefix(number)),
+        None => format!("tyba/{slug}-{suffix}"),
+    };
     let repo_name = repo_root
         .file_name()
         .map(|n| slugify(&n.to_string_lossy()))
@@ -262,6 +372,16 @@ fn create_in(managed: &Path, repo_root: &Path, title: &str) -> Result<Worktree, 
         .arg(&branch)
         .arg(&base_ref);
     run_git(cmd, "git worktree add")?;
+    if pr.is_some() {
+        // A base do PR fica gravada no config, não deduzida do reflog: o
+        // `reflog expire` (90 dias por padrão) apaga a entrada de criação, e
+        // sem ela o GC contaria os commits do usuário como já mergeados.
+        let mut cmd = git_in_rw_within(&repo_root, &[managed.to_path_buf()]);
+        cmd.args(["config", "--local"])
+            .arg(format!("branch.{branch}.{PR_BASE_KEY}"))
+            .arg(&base_ref);
+        run_git(cmd, "git config tybaPrBase")?;
+    }
 
     Ok(Worktree {
         path,
@@ -396,10 +516,10 @@ fn remove_managed_by(
     managed: bool,
 ) -> Result<(), String> {
     if !managed {
-        return Err("worktree fora do diretório gerenciado do TYBA".into());
+        return Err(crate::error::AppError::new("worktree.not_managed").json());
     }
     if !force && is_dirty(worktree)? {
-        return Err("worktree tem mudanças não commitadas (use force para descartar)".into());
+        return Err(crate::error::AppError::new("worktree.dirty").json());
     }
     let branch = git_text(
         {
@@ -410,12 +530,17 @@ fn remove_managed_by(
         "git rev-parse --abbrev-ref",
     )?;
     let main = main_repo_of(worktree)?;
+    let pr_base = recorded_pr_base(&main, &branch);
     if !force {
-        let unmerged = ahead_count(worktree, &head_sha(&main)?)?;
+        let base = match &pr_base {
+            Some(sha) => sha.clone(),
+            None => head_sha(&main)?,
+        };
+        let unmerged = ahead_count(worktree, &base)?;
         if unmerged > 0 {
-            return Err(format!(
-                "worktree tem {unmerged} commit(s) não mergeado(s) (use force para descartar)"
-            ));
+            return Err(crate::error::AppError::new("worktree.unmerged")
+                .with("count", unmerged.to_string())
+                .json());
         }
     }
 
@@ -433,12 +558,48 @@ fn remove_managed_by(
 
     if delete_branch && branch != "HEAD" {
         let mut cmd = git_in_rw(&main);
+        // Branch de PR nunca está mergeada na HEAD do repo (`-d` recusaria);
+        // sem `force`, a conferência acima já mostrou que nada nasceu nela
+        // desde a base gravada. Sem base gravada, `-d`: o git confere sozinho.
+        let force_delete = force || pr_base.is_some();
         cmd.arg("branch")
-            .arg(if force { "-D" } else { "-d" })
+            .arg(if force_delete { "-D" } else { "-d" })
             .arg(&branch);
         run_git(cmd, "git branch -d")?;
     }
     Ok(())
+}
+
+/// Base gravada por [`create_in`] para uma branch `tyba/pr/…`: o head do PR
+/// em que ela nasceu. `None` — sem chave, ilegível, não é sha de 40 hex ou o
+/// commit não existe — volta ao comportamento conservador (HEAD do repo como
+/// base e `branch -d`). O prefixo sozinho não basta: o namespace não é
+/// exclusivo (ver [`PR_BRANCH_NS`]).
+fn recorded_pr_base(main: &Path, branch: &str) -> Option<String> {
+    if !branch.starts_with(PR_BRANCH_NS) {
+        return None;
+    }
+    let sha = git_text(
+        {
+            let mut c = git_in(main);
+            c.args(["config", "--local", "--get"])
+                .arg(format!("branch.{branch}.{PR_BASE_KEY}"));
+            c
+        },
+        "git config tybaPrBase",
+    )
+    .ok()
+    .filter(|s| is_full_sha(s))?;
+    run_git(
+        {
+            let mut c = git_in(main);
+            c.args(["cat-file", "-e", &format!("{sha}^{{commit}}")]);
+            c
+        },
+        "git cat-file",
+    )
+    .ok()?;
+    Some(sha.to_ascii_lowercase())
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -553,14 +714,15 @@ fn gc_one(path: &Path, report: &mut GcReport) {
         keep(report, branch, true, 0, "mudanças não commitadas");
         return;
     }
-    let main_head = match head_sha(&main) {
+    let pr_base = branch.as_deref().and_then(|b| recorded_pr_base(&main, b));
+    let base = match pr_base.map_or_else(|| head_sha(&main), Ok) {
         Ok(h) => h,
         Err(_) => {
             keep(report, branch, false, 0, "HEAD do repo principal ilegível");
             return;
         }
     };
-    let unmerged = match ahead_count(path, &main_head) {
+    let unmerged = match ahead_count(path, &base) {
         Ok(n) => n,
         Err(_) => {
             keep(report, branch, false, 0, "histórico ilegível");
@@ -586,15 +748,53 @@ pub struct SetupScript {
     pub hash: String,
 }
 
+/// Lê o `.tyba/setup.sh` **commitado no HEAD** de `root`, nunca a cópia de
+/// trabalho. O worktree nasce do HEAD do repo, então o diálogo (que lê no
+/// repo) e a execução (que lê no worktree recém-criado) hasheiam o mesmo blob:
+/// o que se aprova é byte a byte o que roda. Ler a cópia de trabalho no
+/// diálogo fazia um script editado e não commitado ser aprovado e nunca rodar.
+///
+/// Só arquivo comum (modo 100644/100755): versionado como symlink (120000) é
+/// recusado como se não existisse — o diálogo mostraria o alvo do link, não
+/// um script.
 pub fn setup_script(root: &Path) -> Option<SetupScript> {
     let path = root.join(SETUP_SCRIPT_REL);
-    let content = std::fs::read_to_string(&path).ok()?;
+    let entry = run_git(
+        {
+            let mut c = git_in(root);
+            c.args(["ls-tree", "-z", "HEAD", "--", SETUP_SCRIPT_REL]);
+            c
+        },
+        "git ls-tree",
+    )
+    .ok()?;
+    let oid = regular_blob_oid(&entry)?;
+    let blob = run_git(
+        {
+            let mut c = git_in(root);
+            c.args(["cat-file", "blob", &oid]);
+            c
+        },
+        "git cat-file",
+    )
+    .ok()?;
+    let content = String::from_utf8(blob).ok()?;
     let hash = format!("{:x}", sha2::Sha256::digest(content.as_bytes()));
     Some(SetupScript {
         path,
         content,
         hash,
     })
+}
+
+/// Oid de uma entrada do `ls-tree -z` (`<modo> <tipo> <oid>\t<caminho>\0`) só
+/// se ela for arquivo comum.
+fn regular_blob_oid(entry: &[u8]) -> Option<String> {
+    let entry = std::str::from_utf8(entry).ok()?;
+    let (meta, _path) = entry.split_once('\t')?;
+    let mut fields = meta.split(' ');
+    let (mode, kind, oid) = (fields.next()?, fields.next()?, fields.next()?);
+    (matches!(mode, "100644" | "100755") && kind == "blob").then(|| oid.to_string())
 }
 
 /// Env mínimo do setup: o script é código do repo, não do usuário —
@@ -622,42 +822,60 @@ pub fn setup_env(worktree: &Path) -> Vec<(String, String)> {
     filter_setup_env(std::env::vars(), &crate::shell_path::agent_path(), worktree)
 }
 
+/// Falha do setup: o código de saída (`None` quando nem chegou a rodar ou
+/// morreu por sinal) e o fim da saída, já redigido.
+#[derive(Debug, Clone)]
+pub struct SetupFailure {
+    pub code: Option<i32>,
+    pub log: String,
+}
+
 /// Executa o conteúdo CONSENTIDO via stdin do `sh` — o que roda é
 /// byte a byte o que foi hasheado no consent; trocar o arquivo em
 /// disco entre o check e a execução não muda o que executa.
+///
+/// A saída sai daqui já redigida (ela vai para a tela): mascara antes de
+/// cortar, senão o corte parte um segredo ao meio e a metade não casa.
 pub fn run_setup(
     worktree: &Path,
     script: &SetupScript,
     env: &[(String, String)],
-) -> Result<String, String> {
+) -> Result<String, SetupFailure> {
     use std::io::Write;
 
+    let spawn_failed = |e: String| SetupFailure { code: None, log: e };
     let mut cmd = Command::new("sh");
     cmd.current_dir(worktree).stdin(Stdio::piped()).env_clear();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("setup.sh: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| spawn_failed(format!("setup.sh: {e}")))?;
     child
         .stdin
         .take()
-        .ok_or("stdin do setup indisponível")?
+        .ok_or_else(|| spawn_failed("setup.sh: stdin".into()))?
         .write_all(script.content.as_bytes())
-        .map_err(|e| format!("setup.sh stdin: {e}"))?;
+        .map_err(|e| spawn_failed(format!("setup.sh stdin: {e}")))?;
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("setup.sh: {e}"))?;
-    let log = format!(
+        .map_err(|e| spawn_failed(format!("setup.sh: {e}")))?;
+    let log = crate::session::redact::redact(&format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    );
+    ))
+    .into_owned();
     if !out.status.success() {
         let trimmed = log.trim();
         let skip = trimmed.chars().count().saturating_sub(400);
         let tail: String = trimmed.chars().skip(skip).collect();
-        return Err(format!("setup.sh saiu com {}: {tail}", out.status));
+        return Err(SetupFailure {
+            code: out.status.code(),
+            log: tail,
+        });
     }
     Ok(log)
 }
@@ -684,6 +902,11 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn hostile_repo(tag: &str, source: AttrSource) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("tyba-attr-{}-{tag}", std::process::id()));
+        hostile_repo_at(dir, source)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn hostile_repo_at(dir: PathBuf, source: AttrSource) -> (PathBuf, PathBuf) {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let marker = dir.join("FILTER_RAN");
@@ -789,6 +1012,227 @@ mod tests {
     fn git_in_neutralizes_git_dir_info_attributes() {
         assert_filter_never_ran("info", AttrSource::GitDirInfo);
     }
+
+    /// Git cru, sem nada do `git_in` e sem o config global/de sistema de quem
+    /// roda o teste: é o controle que prova que o fixture arma alguma coisa.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn raw_git(dir: &Path) -> Command {
+        let mut git = Command::new("git");
+        git.arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null());
+        git
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn raw_git_ok(dir: &Path, args: &[&str]) {
+        let out = raw_git(dir).args(args).output().expect("git");
+        assert!(out.status.success(), "git {args:?} falhou: {out:?}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tyba-attr-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Um repo que se diz partial clone e tem um objeto faltando: o `diff` iria
+    /// buscá-lo no remoto, pelo transporte que o config do repo define. Nenhuma
+    /// seção aqui pede jaula — quem segura é o `git_in` não falar com remoto.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn git_in_never_fetches_a_missing_object() {
+        let dir = scratch_dir("lazy");
+        let marker = dir.join("TRANSPORT_RAN");
+        raw_git_ok(&dir, &["init", "-q", "."]);
+        std::fs::write(dir.join("f.txt"), "hello\n").unwrap();
+        raw_git_ok(&dir, &["add", "-A"]);
+        raw_git_ok(&dir, &["commit", "-q", "-m", "base"]);
+        let blob = raw_git(&dir)
+            .args(["rev-parse", "HEAD:f.txt"])
+            .output()
+            .unwrap();
+        let blob = String::from_utf8(blob.stdout).unwrap();
+        let (fan, rest) = blob.trim().split_at(2);
+        std::fs::remove_file(dir.join(".git/objects").join(fan).join(rest)).unwrap();
+        std::fs::write(dir.join("f.txt"), "hello\nchanged\n").unwrap();
+        let config = std::fs::read_to_string(dir.join(".git/config")).unwrap();
+        std::fs::write(
+            dir.join(".git/config"),
+            format!(
+                "{config}[extensions]\n\tpartialClone = origin\n[remote \"origin\"]\n\
+                 \turl = {}\n\tpromisor = true\n\tuploadpack = \"touch '{}'; false\"\n",
+                dir.join("nowhere").display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            !crate::sandbox::git::repo_uses_content_filter(&dir),
+            "o fixture não pode depender da jaula"
+        );
+
+        let diff = [
+            "diff",
+            "--no-ext-diff",
+            "--numstat",
+            "-z",
+            "-M",
+            "HEAD",
+            "--",
+        ];
+        let _ = git_in(&dir).args(diff).output().unwrap();
+        let ran_through_git_in = marker.exists();
+        let _ = raw_git(&dir).args(diff).output().unwrap();
+        let ran_raw = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!ran_through_git_in, "o git_in falou com o remoto do repo");
+        assert!(ran_raw, "fixture não arma a busca sob demanda");
+    }
+
+    /// O preview do merge local (`merge-tree --write-tree`) faz o merge de
+    /// conteúdo, e com ele o driver de merge que o config do repo define. Sob o
+    /// `git_in_rw` o driver roda preso: não escreve fora do repo.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn git_in_rw_cages_merge_driver_in_merge_preview() {
+        if !cage_available() {
+            eprintln!("SKIP merge: kernel sem user namespace — a op é recusada por desenho");
+            return;
+        }
+        let dir = scratch_dir("merge");
+        let outside = scratch_dir("merge-outside");
+        let marker = outside.join("DRIVER_RAN");
+        raw_git_ok(&dir, &["init", "-q", "-b", "main", "."]);
+        std::fs::write(dir.join("f.txt"), "a\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"), "f.txt merge=pwn\n").unwrap();
+        raw_git_ok(&dir, &["add", "-A"]);
+        raw_git_ok(&dir, &["commit", "-q", "-m", "base"]);
+        raw_git_ok(&dir, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.join("f.txt"), "b\n").unwrap();
+        raw_git_ok(&dir, &["commit", "-q", "-a", "-m", "side"]);
+        raw_git_ok(&dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("f.txt"), "c\n").unwrap();
+        raw_git_ok(&dir, &["commit", "-q", "-a", "-m", "main"]);
+        raw_git_ok(
+            &dir,
+            &[
+                "config",
+                "merge.pwn.driver",
+                &format!("touch '{}'; false", marker.display()),
+            ],
+        );
+
+        let preview = [
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "-z",
+            "main",
+            "side",
+        ];
+        let caged = git_in_rw(&dir).args(preview).output().unwrap();
+        let ran_caged = marker.exists();
+        let _ = raw_git(&dir).args(preview).output().unwrap();
+        let ran_raw = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+
+        assert!(
+            matches!(caged.status.code(), Some(0 | 1)),
+            "o preview tem que seguir funcionando: {caged:?}"
+        );
+        assert!(!ran_caged, "driver de merge escreveu fora do repo");
+        assert!(ran_raw, "fixture não arma o driver de merge");
+    }
+
+    /// Como `assert_filter_never_ran`, pra um repo já montado em `root` — e, no
+    /// fim, o mesmo `diff` com o git cru, que TEM que rodar o filtro: sem esse
+    /// controle, um fixture que não arma nada passaria calado.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn assert_filter_only_runs_uncaged(tag: &str, root: &Path, marker: &Path) {
+        if !cage_available() {
+            eprintln!("SKIP {tag}: kernel sem user namespace — a op é recusada por desenho");
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+        let diff = [
+            "diff",
+            "--no-ext-diff",
+            "--numstat",
+            "-z",
+            "-M",
+            "HEAD",
+            "--",
+        ];
+        let status = git_in(root)
+            .args(["status", "--porcelain", "-z"])
+            .output()
+            .unwrap();
+        let caged = git_in(root).args(diff).output().unwrap();
+        let ran_caged = marker.exists();
+
+        let raw = raw_git(root).args(diff).output().unwrap();
+        let ran_raw = marker.exists();
+        let _ = std::fs::remove_dir_all(root);
+
+        assert!(status.status.success(), "status falhou em {tag}");
+        assert!(caged.status.success(), "diff falhou em {tag}");
+        assert!(!ran_caged, "filtro clean executou sob git_in via {tag}");
+        assert!(
+            raw.status.success() && ran_raw,
+            "fixture de {tag} não arma o filtro"
+        );
+    }
+
+    /// `[filter.pwn]` é a sintaxe antiga de `[filter "pwn"]`, que o git ainda
+    /// aceita — e que o detector não via, então o git rodava fora da jaula.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn git_in_neutralizes_filter_in_legacy_section_syntax() {
+        let (dir, marker) = hostile_repo("legacy", AttrSource::WorktreeRoot);
+        let config = std::fs::read_to_string(dir.join(".git/config")).unwrap();
+        assert!(config.contains("[filter \"pwn\"]"));
+        std::fs::write(
+            dir.join(".git/config"),
+            config.replace("[filter \"pwn\"]", "[filter.pwn]"),
+        )
+        .unwrap();
+        assert_filter_only_runs_uncaged("legacy", &dir, &marker);
+    }
+
+    /// O filtro mora no config do **submódulo**; o repo de fora é limpo. O
+    /// `status`/`diff` de fora roda o git dentro do submódulo.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn git_in_neutralizes_filter_in_submodule_config() {
+        let root = std::env::temp_dir().join(format!("tyba-attr-{}-submodule", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (sub, marker) = hostile_repo_at(root.join("sub"), AttrSource::WorktreeRoot);
+        // Mesmo tamanho do que foi commitado: o `status` que o git roda dentro do
+        // submódulo só passa o arquivo pelo filtro quando o tamanho não decide.
+        std::fs::write(sub.join("sub/f.txt"), "jello\n").unwrap();
+        for args in [
+            &["init", "-q", "."][..],
+            &["add", "sub"],
+            &["-c", "user.email=t@t", "-c", "user.name=t"],
+        ] {
+            let mut git = Command::new("git");
+            git.arg("-C").arg(&root).args(args).stdin(Stdio::null());
+            if args[0] == "-c" {
+                git.args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", "super"]);
+            }
+            assert!(git.output().unwrap().status.success(), "git {args:?}");
+        }
+        assert_filter_only_runs_uncaged("submodule", &root, &marker);
+    }
 }
 
 // TODO(leva B): diff module: SessionDiff { commits, files, uncommitted } com hunks lazy
@@ -848,7 +1292,7 @@ mod lifecycle_tests {
         let base = temp_base("gitdirs");
         let repo = temp_repo(&base);
         let managed = base.join("managed");
-        let wt = create_in(&managed, &repo, "gitdirs").expect("create");
+        let wt = create_in(&managed, &repo, "gitdirs", None).expect("create");
 
         let dirs = resolved_git_dirs(&wt.path).unwrap();
         let repo_canon = crate::repo::canonicalize_or(&repo);
@@ -901,7 +1345,7 @@ mod lifecycle_tests {
         let repo = temp_repo(&base);
         let managed = base.join("managed");
 
-        let wt = create_in(&managed, &repo, "Minha Task").expect("create");
+        let wt = create_in(&managed, &repo, "Minha Task", None).expect("create");
 
         assert!(wt.path.starts_with(&managed));
         assert!(wt.branch.starts_with("tyba/minha-task-"));
@@ -914,6 +1358,32 @@ mod lifecycle_tests {
         );
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn create_at_starts_from_the_given_commit_not_head() {
+        let base = temp_base("create-at");
+        let repo = temp_repo(&base);
+        let first = head_sha(&repo).unwrap();
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "segundo"]);
+        let managed = base.join("managed");
+
+        let wt = create_in(&managed, &repo, "pr-7", Some((7, &first))).expect("create");
+        assert!(wt.branch.starts_with("tyba/pr/7-"), "{}", wt.branch);
+        assert!(wt
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("pr-7-"));
+        assert_eq!(wt.base_ref, first);
+        assert_eq!(head_sha(&wt.path).unwrap(), first);
+        assert!(!wt.path.join("b.txt").exists());
+
+        assert!(create_in(&managed, &repo, "x", Some((1, "HEAD"))).is_err());
+        assert!(create_in(&managed, &repo, "x", Some((1, "--orphan"))).is_err());
     }
 
     fn temp_repo_unborn(base: &Path) -> PathBuf {
@@ -931,14 +1401,15 @@ mod lifecycle_tests {
         let repo = temp_repo_unborn(&base);
         let managed = base.join("managed");
 
-        let err = create_in(&managed, &repo, "Minha Task").unwrap_err();
+        let err = create_in(&managed, &repo, "Minha Task", None).unwrap_err();
 
         assert_eq!(err, UNBORN_HEAD_MSG);
         assert!(!err.contains("fatal"), "{err}");
         assert!(!err.contains("ambiguous"), "{err}");
         assert!(!err.contains("HEAD"), "{err}");
 
-        let ok = create_in(&managed, &temp_repo(&base.join("with-commit")), "ok").expect("create");
+        let ok =
+            create_in(&managed, &temp_repo(&base.join("with-commit")), "ok", None).expect("create");
         assert!(ok.path.starts_with(&managed));
 
         std::fs::remove_dir_all(&base).ok();
@@ -948,11 +1419,11 @@ mod lifecycle_tests {
     fn dirty_worktree_refuses_removal_without_force() {
         let base = temp_base("dirty");
         let repo = temp_repo(&base);
-        let wt = create_in(&base.join("managed"), &repo, "t").unwrap();
+        let wt = create_in(&base.join("managed"), &repo, "t", None).unwrap();
         std::fs::write(wt.path.join("novo.txt"), "x").unwrap();
 
         let err = remove_managed_by(&wt.path, false, false, true).unwrap_err();
-        assert!(err.contains("não commitadas"), "{err}");
+        assert!(err.contains("worktree.dirty"), "{err}");
         assert!(wt.path.exists());
 
         remove_managed_by(&wt.path, true, true, true).expect("force remove");
@@ -965,7 +1436,7 @@ mod lifecycle_tests {
         let base = temp_base("unmanaged");
         let repo = temp_repo(&base);
         let err = remove_managed_by(&repo, false, false, false).unwrap_err();
-        assert!(err.contains("fora do diretório gerenciado"), "{err}");
+        assert!(err.contains("worktree.not_managed"), "{err}");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -975,14 +1446,14 @@ mod lifecycle_tests {
         let repo = temp_repo(&base);
         let managed = base.join("managed");
 
-        let disposable = create_in(&managed, &repo, "descartavel").unwrap();
-        let dirty = create_in(&managed, &repo, "sujo").unwrap();
+        let disposable = create_in(&managed, &repo, "descartavel", None).unwrap();
+        let dirty = create_in(&managed, &repo, "sujo", None).unwrap();
         std::fs::write(dirty.path.join("wip.txt"), "x").unwrap();
-        let ahead = create_in(&managed, &repo, "com-commit").unwrap();
+        let ahead = create_in(&managed, &repo, "com-commit", None).unwrap();
         std::fs::write(ahead.path.join("b.txt"), "b\n").unwrap();
         git(&ahead.path, &["add", "-A"]);
         git(&ahead.path, &["commit", "-qm", "trabalho"]);
-        let known = create_in(&managed, &repo, "conhecido").unwrap();
+        let known = create_in(&managed, &repo, "conhecido", None).unwrap();
         for wt in [&disposable.path, &dirty.path, &ahead.path] {
             backdate(wt);
         }
@@ -1010,6 +1481,181 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn gc_disposes_an_untouched_pr_worktree_and_keeps_one_with_new_commits() {
+        let base = temp_base("gc-pr");
+        let repo = temp_repo(&base);
+        // Head do PR à frente da HEAD do repo, como no GitHub.
+        git(&repo, &["switch", "-q", "-c", "contribuicao"]);
+        std::fs::write(repo.join("pr.txt"), "pr\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "pr"]);
+        let pr_head = head_sha(&repo).unwrap();
+        git(&repo, &["switch", "-q", "-"]);
+        git(&repo, &["branch", "-qD", "contribuicao"]);
+        let managed = base.join("managed");
+
+        let untouched = create_in(&managed, &repo, "pr-7", Some((7, &pr_head))).unwrap();
+        let worked = create_in(&managed, &repo, "pr-8", Some((8, &pr_head))).unwrap();
+        std::fs::write(worked.path.join("fix.txt"), "fix\n").unwrap();
+        git(&worked.path, &["add", "-A"]);
+        git(&worked.path, &["commit", "-qm", "ajuste"]);
+        for wt in [&untouched.path, &worked.path] {
+            backdate(wt);
+        }
+        let untouched_canon = crate::repo::canonicalize_or(&untouched.path);
+
+        let report = gc_orphans_in(&managed, &HashSet::new());
+
+        assert_eq!(
+            report.removed,
+            vec![untouched_canon],
+            "kept: {:?}",
+            report.kept
+        );
+        assert!(!untouched.path.exists());
+        assert!(worked.path.exists());
+        assert_eq!(report.kept.len(), 1, "{:?}", report.kept);
+        assert_eq!(report.kept[0].reason, "commits não mergeados");
+        assert_eq!(report.kept[0].unmerged_commits, 1);
+        assert!(find_by_branch(&repo, &untouched.branch).unwrap().is_none());
+        let branches = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["branch", "--list", &untouched.branch])
+            .output()
+            .unwrap();
+        assert!(branches.stdout.is_empty(), "branch do PR apagada");
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn pr_head_ahead_of(repo: &Path) -> String {
+        git(repo, &["switch", "-q", "-c", "contribuicao"]);
+        std::fs::write(repo.join("pr.txt"), "pr\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "pr"]);
+        let head = head_sha(repo).unwrap();
+        git(repo, &["switch", "-q", "-"]);
+        git(repo, &["branch", "-qD", "contribuicao"]);
+        head
+    }
+
+    fn commit_in(dir: &Path, file: &str) {
+        std::fs::write(dir.join(file), "x\n").unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", file]);
+    }
+
+    fn branch_exists(repo: &Path, branch: &str) -> bool {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["branch", "--list", branch])
+            .output()
+            .unwrap();
+        !out.stdout.is_empty()
+    }
+
+    #[test]
+    fn gc_keeps_pr_worktree_with_user_commits_after_reflog_expires() {
+        let base = temp_base("gc-pr-reflog");
+        let repo = temp_repo(&base);
+        let pr_head = pr_head_ahead_of(&repo);
+        let managed = base.join("managed");
+
+        let worked = create_in(&managed, &repo, "pr-7", Some((7, &pr_head))).unwrap();
+        let untouched = create_in(&managed, &repo, "pr-8", Some((8, &pr_head))).unwrap();
+        commit_in(&worked.path, "um.txt");
+        // `reflog expire` (o do `gc` depois de 90 dias) apaga a entrada de
+        // criação; o commit seguinte deixa só ele mesmo no reflog da branch.
+        git(&repo, &["reflog", "expire", "--expire=now", "--all"]);
+        commit_in(&worked.path, "dois.txt");
+        let worked_head = head_sha(&worked.path).unwrap();
+        for wt in [&worked.path, &untouched.path] {
+            backdate(wt);
+        }
+
+        let untouched_canon = crate::repo::canonicalize_or(&untouched.path);
+
+        let report = gc_orphans_in(&managed, &HashSet::new());
+
+        assert_eq!(
+            report.removed,
+            vec![untouched_canon],
+            "kept: {:?}",
+            report.kept
+        );
+        assert!(!branch_exists(&repo, &untouched.branch));
+        assert!(worked.path.exists());
+        assert_eq!(report.kept.len(), 1, "{:?}", report.kept);
+        assert_eq!(report.kept[0].unmerged_commits, 2);
+        assert!(branch_exists(&repo, &worked.branch));
+        assert_eq!(head_sha(&worked.path).unwrap(), worked_head);
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn pr_namespace_branch_without_recorded_base_keeps_the_old_rule() {
+        let base = temp_base("gc-pr-sem-base");
+        let repo = temp_repo(&base);
+        let managed = base.join("managed");
+        // Launch config chamado "PR": `tyba/pr/<slot>`, sem a chave de base.
+        let review = create_named_in(&managed, &repo, "tyba/pr/review").unwrap();
+        commit_in(&review.path, "trabalho.txt");
+        git(&repo, &["reflog", "expire", "--expire=now", "--all"]);
+        commit_in(&review.path, "mais.txt");
+        let clean = create_named_in(&managed, &repo, "tyba/pr/limpo").unwrap();
+        for wt in [&review.path, &clean.path] {
+            backdate(wt);
+        }
+
+        let clean_canon = crate::repo::canonicalize_or(&clean.path);
+
+        let report = gc_orphans_in(&managed, &HashSet::new());
+
+        assert_eq!(report.removed, vec![clean_canon], "kept: {:?}", report.kept);
+        assert!(review.path.exists());
+        assert!(branch_exists(&repo, "tyba/pr/review"));
+        assert_eq!(report.kept[0].unmerged_commits, 2);
+        // Sem base gravada é `-d`: a branch com commits não sai sem `force`.
+        let err = remove_managed_by(&review.path, true, false, true).unwrap_err();
+        assert!(err.contains("worktree.unmerged"), "{err}");
+        assert!(branch_exists(&repo, "tyba/pr/review"));
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn recorded_pr_base_rejects_garbage_and_missing_commits() {
+        let base = temp_base("pr-base");
+        let repo = temp_repo(&base);
+        let pr_head = pr_head_ahead_of(&repo);
+        let wt = create_in(&base.join("managed"), &repo, "pr-7", Some((7, &pr_head))).unwrap();
+        let key = format!("branch.{}.tybaPrBase", wt.branch);
+        assert_eq!(recorded_pr_base(&repo, &wt.branch), Some(pr_head));
+        // Fora do namespace, nem lê.
+        git(
+            &repo,
+            &[
+                "config",
+                "branch.tyba/x.tybaPrBase",
+                &head_sha(&repo).unwrap(),
+            ],
+        );
+        assert_eq!(recorded_pr_base(&repo, "tyba/x"), None);
+
+        for bad in ["HEAD", "abc", &"g".repeat(40), &"0".repeat(40)] {
+            git(&repo, &["config", &key, bad]);
+            assert_eq!(recorded_pr_base(&repo, &wt.branch), None, "{bad}");
+        }
+        git(&repo, &["config", "--unset", &key]);
+        assert_eq!(recorded_pr_base(&repo, &wt.branch), None);
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
     fn setup_script_hash_tracks_content() {
         let base = temp_base("setup");
         let repo = temp_repo(&base);
@@ -1017,13 +1663,79 @@ mod lifecycle_tests {
 
         std::fs::create_dir_all(repo.join(".tyba")).unwrap();
         std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo oi\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "setup"]);
         let first = setup_script(&repo).unwrap();
         std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo tchau\n").unwrap();
+        git(&repo, &["commit", "-qam", "setup 2"]);
         let second = setup_script(&repo).unwrap();
 
         assert_ne!(first.hash, second.hash);
         assert_eq!(first.hash.len(), 64);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// O diálogo lê no repo e a execução no worktree recém-criado: os dois
+    /// têm de ver o mesmo conteúdo, mesmo com o script editado e não
+    /// commitado no repo — senão a aprovação nunca casa com o que roda.
+    #[test]
+    fn setup_script_consented_in_repo_is_the_one_found_in_the_new_worktree() {
+        let base = temp_base("setupsame");
+        let repo = temp_repo(&base);
+        std::fs::create_dir_all(repo.join(".tyba")).unwrap();
+        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo commitado\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "setup"]);
+        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo editado\n").unwrap();
+
+        let shown = setup_script(&repo).expect("diálogo");
+        assert_eq!(shown.content, "echo commitado\n");
+        let wt = create_in(&base.join("managed"), &repo, "mesmo", None).unwrap();
+        let runs = setup_script(&wt.path).expect("execução");
+        assert_eq!(shown.hash, runs.hash);
+
+        // Só na cópia de trabalho (nunca commitado): não aparece nem roda.
+        let base2 = temp_base("setupnovo");
+        let repo2 = temp_repo(&base2);
+        std::fs::create_dir_all(repo2.join(".tyba")).unwrap();
+        std::fs::write(repo2.join(SETUP_SCRIPT_REL), "echo novo\n").unwrap();
+        assert!(setup_script(&repo2).is_none());
+
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::remove_dir_all(&base2).ok();
+    }
+
+    /// Versionado como symlink (modo 120000): recusado como script ausente —
+    /// não aparece no diálogo e não roda.
+    #[test]
+    #[cfg(unix)]
+    fn setup_script_committed_as_symlink_is_refused() {
+        let base = temp_base("setuplink");
+        let repo = temp_repo(&base);
+        std::fs::create_dir_all(repo.join(".tyba")).unwrap();
+        std::fs::write(repo.join("real.sh"), "echo oi\n").unwrap();
+        std::os::unix::fs::symlink("../real.sh", repo.join(SETUP_SCRIPT_REL)).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "setup como link"]);
+
+        assert!(setup_script(&repo).is_none());
+        let wt = create_in(&base.join("managed"), &repo, "link", None).unwrap();
+        assert!(setup_script(&wt.path).is_none());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn regular_blob_oid_accepts_only_plain_files() {
+        let oid = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        let entry = |mode: &str, kind: &str| format!("{mode} {kind} {oid}\t.tyba/setup.sh\0");
+        assert_eq!(
+            regular_blob_oid(entry("100644", "blob").as_bytes()).as_deref(),
+            Some(oid)
+        );
+        assert!(regular_blob_oid(entry("100755", "blob").as_bytes()).is_some());
+        assert!(regular_blob_oid(entry("120000", "blob").as_bytes()).is_none());
+        assert!(regular_blob_oid(entry("160000", "commit").as_bytes()).is_none());
+        assert!(regular_blob_oid(b"").is_none());
     }
 
     #[test]
@@ -1069,7 +1781,7 @@ mod lifecycle_tests {
         .unwrap();
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-qm", "setup"]);
-        let wt = create_in(&base.join("managed"), &repo, "env").unwrap();
+        let wt = create_in(&base.join("managed"), &repo, "env", None).unwrap();
 
         let script = setup_script(&wt.path).expect("script");
         std::fs::write(
@@ -1098,8 +1810,8 @@ mod lifecycle_tests {
         let repo = temp_repo(&base);
         let managed = base.join("managed");
 
-        let fresh = create_in(&managed, &repo, "fresquinho").unwrap();
-        let outside = create_in(&base.join("fora"), &repo, "de-fora").unwrap();
+        let fresh = create_in(&managed, &repo, "fresquinho", None).unwrap();
+        let outside = create_in(&base.join("fora"), &repo, "de-fora", None).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside.path, managed.join("repo").join("link")).unwrap();
 
@@ -1122,13 +1834,13 @@ mod lifecycle_tests {
     fn clean_worktree_with_unmerged_commits_refuses_removal_without_force() {
         let base = temp_base("unmerged");
         let repo = temp_repo(&base);
-        let wt = create_in(&base.join("managed"), &repo, "t").unwrap();
+        let wt = create_in(&base.join("managed"), &repo, "t", None).unwrap();
         std::fs::write(wt.path.join("b.txt"), "b\n").unwrap();
         git(&wt.path, &["add", "-A"]);
         git(&wt.path, &["commit", "-qm", "trabalho"]);
 
         let err = remove_managed_by(&wt.path, true, false, true).unwrap_err();
-        assert!(err.contains("não mergeado"), "{err}");
+        assert!(err.contains("worktree.unmerged"), "{err}");
         assert!(wt.path.exists());
 
         remove_managed_by(&wt.path, true, true, true).expect("force");
@@ -1141,14 +1853,23 @@ mod lifecycle_tests {
         let base = temp_base("setupfail");
         let repo = temp_repo(&base);
         std::fs::create_dir_all(repo.join(".tyba")).unwrap();
-        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo quebrou >&2; exit 3\n").unwrap();
+        std::fs::write(
+            repo.join(SETUP_SCRIPT_REL),
+            "echo AKIAIOSFODNN7EXAMPLE; echo quebrou >&2; exit 3\n",
+        )
+        .unwrap();
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-qm", "setup"]);
-        let wt = create_in(&base.join("managed"), &repo, "fail").unwrap();
+        let wt = create_in(&base.join("managed"), &repo, "fail", None).unwrap();
         let script = setup_script(&wt.path).expect("script");
 
         let err = run_setup(&wt.path, &script, &[]).unwrap_err();
-        assert!(err.contains("quebrou"), "{err}");
+        assert!(err.log.contains("quebrou"), "{err:?}");
+        assert_eq!(err.code, Some(3));
+        assert!(
+            !err.log.contains("AKIAIOSFODNN7EXAMPLE"),
+            "a saída vai para a tela: passa pela redação: {err:?}"
+        );
         std::fs::remove_dir_all(&base).ok();
     }
     #[test]

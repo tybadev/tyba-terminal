@@ -1,4 +1,13 @@
-import type { Block, PaneId, SessionCwd, SessionId } from "./ipc";
+import type {
+  Block,
+  PaneId,
+  ReplacedShell,
+  SessionCwd,
+  SessionId,
+  SnippetInvite,
+  TypedSshDetected,
+} from "./ipc";
+import type { PaneDaemonNote } from "./remoteDaemon";
 
 /**
  * A lista vazia, com identidade fixa.
@@ -37,8 +46,25 @@ export interface SessionBlocksData {
   openedAtMs: number | null;
   active: boolean;
   command: string;
+  /** Quando o comando em execução começou, pelo relógio do core. */
+  commandStartedAtMs: number | null;
+  /** O que segue o "rodando 1m12s" no header (no nó Terminal: "ferramentas do Orbit"). */
+  runningNote: string | null;
   marked: ReadonlySet<number> | undefined;
   copyCombo: string;
+  /** O aviso do `ssh` digitado neste bloco vivo — a referência do estado do `App`. */
+  sshNote: TypedSshDetected | null;
+  /** O nome do Host cadastrado do aviso, quando há. */
+  sshNoteAlias: string | null;
+  /** A troca no mesmo pane, quando esta sessão substituiu um shell — a referência do estado do `App`. */
+  swapMark: ReplacedShell | null;
+  /** O cartão do daemon remoto neste pane — a referência do estado do `App`. */
+  daemonNote: PaneDaemonNote | null;
+  /** Alias e usuário do Host do cartão (texto do cadastro). */
+  daemonNoteAlias: string | null;
+  daemonNoteUser: string | null;
+  /** O convite de salvar o curl repetido — a referência do estado do `App`. */
+  snippetInvite: SnippetInvite | null;
 }
 
 /**
@@ -62,8 +88,17 @@ export function sessionBlocksData(input: {
   cwd: SessionCwd | undefined;
   active: boolean;
   command: string | null | undefined;
+  commandStartedAtMs?: number | null;
+  runningNote?: string | null;
   marked: ReadonlySet<number> | null;
   copyCombo: string;
+  sshNote?: TypedSshDetected | null;
+  sshNoteAlias?: string | null;
+  swapMark?: ReplacedShell | null;
+  daemonNote?: PaneDaemonNote | null;
+  daemonNoteAlias?: string | null;
+  daemonNoteUser?: string | null;
+  snippetInvite?: SnippetInvite | null;
 }): SessionBlocksData {
   return {
     sessionId: input.session.id,
@@ -83,7 +118,16 @@ export function sessionBlocksData(input: {
     openedAtMs: Date.parse(input.session.created_at) || null,
     active: input.active,
     command: input.command ?? "",
+    commandStartedAtMs: input.commandStartedAtMs ?? null,
+    runningNote: input.runningNote ?? null,
     marked: input.marked ?? undefined,
     copyCombo: input.copyCombo,
+    sshNote: input.sshNote ?? null,
+    sshNoteAlias: input.sshNoteAlias ?? null,
+    swapMark: input.swapMark ?? null,
+    daemonNote: input.daemonNote ?? null,
+    daemonNoteAlias: input.daemonNoteAlias ?? null,
+    daemonNoteUser: input.daemonNoteUser ?? null,
+    snippetInvite: input.snippetInvite ?? null,
   };
 }

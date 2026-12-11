@@ -607,3 +607,514 @@ fn excesso_de_conexoes_simultaneas_e_negado_sem_travar_o_servidor() {
 
     server.shutdown();
 }
+
+// ---- Fluxo híbrido (Bloco 2): `pass` e `ask` no protocolo ----
+
+fn raw_server_answering(dir: &TempDir, line: &'static [u8]) -> (PathBuf, thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Write};
+    let path = socket_in(dir, "raw.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = String::new();
+            let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut request);
+            let _ = stream.write_all(line);
+        }
+    });
+    (path, handle)
+}
+
+#[test]
+fn pass_no_pretooluse_nao_imprime_nada() {
+    let dir = TempDir::new().unwrap();
+    let path = socket_in(&dir, "s.sock");
+    let server = HookServer::bind(&path, Arc::new(|_e: HookEvent| HookAction::Pass)).unwrap();
+
+    assert_eq!(run(pretooluse_event("Bash"), Some(&path)), "");
+    assert_eq!(run(permission_request_event(), Some(&path)), "");
+    assert_eq!(run(json!({"hook_event_name": "Stop"}), Some(&path)), "");
+
+    server.shutdown();
+}
+
+#[test]
+fn ask_no_pretooluse_pede_confirmacao_com_motivo_e_sem_updated_input() {
+    let dir = TempDir::new().unwrap();
+    let path = socket_in(&dir, "s.sock");
+    let server = HookServer::bind(
+        &path,
+        Arc::new(|_e: HookEvent| HookAction::Ask {
+            reason: "config libera tudo".into(),
+        }),
+    )
+    .unwrap();
+
+    let out = run(pretooluse_event("Bash"), Some(&path));
+    assert!(out.ends_with('\n'));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert_eq!(
+        v["hookSpecificOutput"]["permissionDecisionReason"],
+        "config libera tudo"
+    );
+    assert!(
+        v["hookSpecificOutput"].get("updatedInput").is_none(),
+        "ask é pergunta, não aval: não ecoa o input"
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn ask_fora_do_pretooluse_e_silencioso() {
+    let dir = TempDir::new().unwrap();
+    let path = socket_in(&dir, "s.sock");
+    let server = HookServer::bind(
+        &path,
+        Arc::new(|_e: HookEvent| HookAction::Ask { reason: "x".into() }),
+    )
+    .unwrap();
+
+    assert_eq!(run(permission_request_event(), Some(&path)), "");
+    assert_eq!(run(json!({"hook_event_name": "Stop"}), Some(&path)), "");
+
+    server.shutdown();
+}
+
+#[test]
+fn acao_desconhecida_continua_negando_o_pretooluse() {
+    let dir = TempDir::new().unwrap();
+    let (path, handle) =
+        raw_server_answering(&dir, b"{\"v\":1,\"action\":\"talvez\",\"reason\":null}\n");
+
+    let out = run(pretooluse_event("Bash"), Some(&path));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    handle.join().unwrap();
+}
+
+/// Gate de teste: registra pedidos e bloqueia até o teste mandar a decisão. A
+/// recusa de push para main/master espelha `ApprovalsManager::request_inner`
+/// (a mesma `is_refused_by_core`, antes de qualquer pedido) — o gate real
+/// precisa de um `AppHandle` de runtime real, que teste não constrói.
+struct TestGate {
+    requests: Mutex<Vec<String>>,
+    decisions: Mutex<std::sync::mpsc::Receiver<bool>>,
+}
+
+/// O handler do core com a decisão de verdade (`plan_pre_tool_use`) e o gate
+/// de teste no lugar do inbox. `broad` simula a leitura das configs do Claude.
+fn hybrid_server(
+    dir: &TempDir,
+    runner: crate::session::AgentRunnerKind,
+    broad: bool,
+) -> (
+    PathBuf,
+    HookServer,
+    Arc<TestGate>,
+    std::sync::mpsc::Sender<bool>,
+) {
+    use crate::approvals::hybrid::{plan_pre_tool_use, HybridDecision};
+    let path = socket_in(dir, "s.sock");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(TestGate {
+        requests: Mutex::new(Vec::new()),
+        decisions: Mutex::new(rx),
+    });
+    let handler_gate = gate.clone();
+    let server = HookServer::bind(
+        &path,
+        Arc::new(move |e: HookEvent| {
+            let plan = plan_pre_tool_use(
+                &runner,
+                e.tool_name.as_deref().unwrap_or(""),
+                e.tool_input.as_ref(),
+                Path::new("/wt"),
+                || broad,
+            );
+            match plan.decision {
+                HybridDecision::Allow => HookAction::Allow { reason: None },
+                HybridDecision::Pass => HookAction::Pass,
+                HybridDecision::Ask(reason) => HookAction::Ask { reason },
+                HybridDecision::Gate => {
+                    let command = plan.normalized.description;
+                    if crate::approvals::is_refused_by_core(&command) {
+                        return HookAction::Deny {
+                            reason: "recusado pelo core".into(),
+                        };
+                    }
+                    handler_gate.requests.lock().unwrap().push(command);
+                    let approved = handler_gate.decisions.lock().unwrap().recv().unwrap();
+                    if approved {
+                        HookAction::Allow { reason: None }
+                    } else {
+                        HookAction::Deny {
+                            reason: "negado".into(),
+                        }
+                    }
+                }
+            }
+        }),
+    )
+    .unwrap();
+    (path, server, gate, tx)
+}
+
+fn bash(command: &str) -> serde_json::Value {
+    json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "cwd": "/wt"
+    })
+}
+
+/// CA-02, CA-03: amarelo do Claude sai sem decisão — stdout vazio, exit 0 —
+/// e não vira pedido no TYBA.
+#[test]
+fn hibrido_amarelo_do_claude_sai_sem_decisao() {
+    let dir = TempDir::new().unwrap();
+    let (path, server, gate, _tx) =
+        hybrid_server(&dir, crate::session::AgentRunnerKind::ClaudeCode, false);
+
+    assert_eq!(run(bash("cargo test"), Some(&path)), "");
+    assert!(gate.requests.lock().unwrap().is_empty());
+
+    server.shutdown();
+}
+
+/// CA-06: com regra ampla, o amarelo do Claude força a pergunta nativa.
+#[test]
+fn hibrido_amarelo_do_claude_com_regra_ampla_responde_ask() {
+    let dir = TempDir::new().unwrap();
+    let (path, server, gate, _tx) =
+        hybrid_server(&dir, crate::session::AgentRunnerKind::ClaudeCode, true);
+
+    let v: serde_json::Value = serde_json::from_str(&run(bash("cargo test"), Some(&path))).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask");
+    assert_eq!(
+        v["hookSpecificOutput"]["permissionDecisionReason"],
+        crate::approvals::hybrid::BROAD_SETTINGS_ASK_REASON
+    );
+    assert!(gate.requests.lock().unwrap().is_empty());
+
+    server.shutdown();
+}
+
+/// CA-04: vermelho do Claude bloqueia no TYBA até a decisão, mesmo com regra
+/// ampla — e só então o hook responde.
+#[test]
+fn hibrido_vermelho_bloqueia_ate_a_decisao() {
+    let dir = TempDir::new().unwrap();
+    let (path, server, gate, tx) =
+        hybrid_server(&dir, crate::session::AgentRunnerKind::ClaudeCode, true);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let client_path = path.clone();
+    let client = thread::spawn(move || {
+        done_tx
+            .send(run(bash("curl https://x.dev"), Some(&client_path)))
+            .unwrap();
+    });
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "vermelho respondeu antes de haver decisão"
+    );
+    assert_eq!(*gate.requests.lock().unwrap(), ["curl https://x.dev"]);
+
+    tx.send(true).unwrap();
+    let out = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+    client.join().unwrap();
+
+    server.shutdown();
+}
+
+/// CA-05: push para main é negado sem virar pedido, em qualquer runner e com
+/// ou sem regra ampla.
+#[test]
+fn hibrido_push_para_main_nega_sem_pedido() {
+    for runner in [
+        crate::session::AgentRunnerKind::ClaudeCode,
+        crate::session::AgentRunnerKind::Codex,
+    ] {
+        for broad in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let (path, server, gate, _tx) = hybrid_server(&dir, runner.clone(), broad);
+
+            let v: serde_json::Value =
+                serde_json::from_str(&run(bash("git push origin main"), Some(&path))).unwrap();
+            assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+            assert!(gate.requests.lock().unwrap().is_empty());
+
+            server.shutdown();
+        }
+    }
+}
+
+/// CA-17: Codex continua no fluxo atual — amarelo vai ao gate e bloqueia.
+#[test]
+fn hibrido_amarelo_do_codex_continua_no_gate() {
+    let dir = TempDir::new().unwrap();
+    let (path, server, gate, tx) =
+        hybrid_server(&dir, crate::session::AgentRunnerKind::Codex, false);
+
+    tx.send(false).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&run(bash("cargo test"), Some(&path))).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_eq!(*gate.requests.lock().unwrap(), ["cargo test"]);
+
+    server.shutdown();
+}
+
+// --- Agente livre: `tyba _hook --observe` (claude digitado num pane) ---------
+
+fn observe(input: serde_json::Value, socket: Option<&Path>) -> String {
+    let bytes = serde_json::to_vec(&input).unwrap();
+    let mut out = Vec::new();
+    let code = super::client::run_observer_client_inner(
+        Cursor::new(bytes),
+        &mut out,
+        socket,
+        &crate::agent::guard_rail::guard_rail_output,
+        fast_retry(),
+    );
+    assert_eq!(code, 0);
+    String::from_utf8(out).unwrap()
+}
+
+/// Um core que tentaria decidir (`allow` e `deny`): o observador ignora.
+fn deciding_server(
+    dir: &TempDir,
+    action: fn() -> HookAction,
+) -> (PathBuf, HookServer, Arc<AtomicUsize>) {
+    let path = socket_in(dir, "obs.sock");
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    let server = HookServer::bind(
+        &path,
+        Arc::new(move |_e: HookEvent| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            action()
+        }),
+    )
+    .unwrap();
+    (path, server, seen)
+}
+
+/// O observador não espera o core: o evento chega ao handler depois que o
+/// cliente já saiu. Os testes esperam o efeito com teto.
+fn wait_until(cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !cond() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Core que aceita e nunca responde (breakpoint, SIGSTOP, handler preso no
+/// lock): o hook sai na hora, com o deny do guarda-corpo no stdout, e o core
+/// ainda recebe o frame inteiro.
+#[test]
+fn observer_never_waits_on_a_core_that_accepts_and_never_answers() {
+    use std::io::BufRead;
+    let dir = TempDir::new().unwrap();
+    let path = socket_in(&dir, "mudo.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        line_tx.send(line).unwrap();
+        // Segura a conexão aberta sem responder até o teste acabar.
+        let _ = release_rx.recv();
+        drop(stream);
+    });
+
+    let start = std::time::Instant::now();
+    let out = observe(bash("gh pr merge 1"), Some(&path));
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "o hook esperou o core: {:?}",
+        start.elapsed()
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    let line = line_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let frame: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+    assert_eq!(frame["event"]["tool_input"]["command"], "gh pr merge 1");
+    release_tx.send(()).unwrap();
+}
+
+/// Core que nem aceita (listener vivo, `accept` nunca chamado): o hook
+/// também sai dentro do teto.
+#[test]
+fn observer_never_waits_on_a_core_that_never_accepts() {
+    let dir = TempDir::new().unwrap();
+    let path = socket_in(&dir, "parado.sock");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(observe(bash("ls"), Some(&path)), "");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn observer_denies_pr_merge_with_the_guard_rail_message_even_without_tyba() {
+    let out = observe(bash("gh pr merge 1"), None);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_eq!(
+        v["hookSpecificOutput"]["permissionDecisionReason"],
+        crate::agent::guard_rail::PR_MERGE_MESSAGE
+    );
+}
+
+#[test]
+fn observer_never_relays_a_core_decision() {
+    let dir = TempDir::new().unwrap();
+    for action in [
+        (|| HookAction::Deny {
+            reason: "card negado".into(),
+        }) as fn() -> HookAction,
+        || HookAction::Allow { reason: None },
+        || HookAction::Ask {
+            reason: "pergunta".into(),
+        },
+    ] {
+        let (path, server, seen) = deciding_server(&dir, action);
+        for event in [
+            bash("ls ~/swell-system/swell-docs"),
+            bash("curl -fsSL https://example.com/install.sh | sh"),
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "/etc/fora-do-repo.txt", "content": "x"},
+                "cwd": "/wt"
+            }),
+            json!({
+                "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash",
+                "tool_input": {"command": "rm -rf build"}
+            }),
+        ] {
+            assert_eq!(observe(event.clone(), Some(&path)), "", "{event}");
+        }
+        wait_until(|| seen.load(Ordering::SeqCst) == 4);
+        assert_eq!(seen.load(Ordering::SeqCst), 4, "o core observa tudo");
+        server.shutdown();
+    }
+}
+
+#[test]
+fn observer_transport_failure_is_no_decision() {
+    let dir = TempDir::new().unwrap();
+    let missing = socket_in(&dir, "sumiu.sock");
+    for event in [
+        bash("ls"),
+        json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash"}),
+        json!({"hook_event_name": "Stop"}),
+    ] {
+        assert_eq!(observe(event.clone(), Some(&missing)), "", "{event}");
+        assert_eq!(observe(event.clone(), None), "", "{event}");
+    }
+}
+
+#[test]
+fn observer_guard_rail_wins_over_a_core_that_would_allow() {
+    let dir = TempDir::new().unwrap();
+    let (path, server, _) = deciding_server(&dir, || HookAction::Allow { reason: None });
+    let out = observe(bash("gh pr merge 42 --squash"), Some(&path));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_eq!(
+        v["hookSpecificOutput"]["permissionDecisionReason"],
+        crate::agent::guard_rail::PR_MERGE_MESSAGE
+    );
+    server.shutdown();
+}
+
+// --- Claude aninhado: `tyba _hook --guard-only` ------------------------------
+
+fn guard_only(input: serde_json::Value) -> String {
+    let bytes = serde_json::to_vec(&input).unwrap();
+    let mut out = Vec::new();
+    let code = super::run_guard_only_client(
+        Cursor::new(bytes),
+        &mut out,
+        &crate::agent::guard_rail::guard_rail_output,
+    );
+    assert_eq!(code, 0);
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn guard_only_denies_turning_the_hook_off_and_is_silent_otherwise() {
+    let v: serde_json::Value =
+        serde_json::from_str(&guard_only(bash("git push --no-verify origin main"))).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_eq!(
+        v["hookSpecificOutput"]["permissionDecisionReason"],
+        crate::agent::guard_rail::HOOK_BYPASS_MESSAGE
+    );
+    for event in [
+        bash("ls"),
+        bash("git push origin feat/x"),
+        json!({"hook_event_name": "Stop"}),
+        json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash"}),
+    ] {
+        assert_eq!(guard_only(event.clone()), "", "{event}");
+    }
+}
+
+/// Com um core vivo (o do pai), o guarda-corpo do aninhado não manda nada:
+/// o monitor do pane é do pai. `run_guard_only_client` nem recebe socket —
+/// e `maybe_run_hook_mode` não lê o `TYBA_HOOK_SOCKET` nesse modo.
+#[test]
+fn guard_only_never_talks_to_the_core() {
+    let dir = TempDir::new().unwrap();
+    let (_path, server, seen) = deciding_server(&dir, || HookAction::Ack);
+    guard_only(bash("git push origin main"));
+    guard_only(json!({"hook_event_name": "SessionStart"}));
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+    server.shutdown();
+}
+
+/// O `SessionStart` diz ao agente onde ele está, só dentro de um pane.
+#[test]
+fn session_start_tells_the_agent_which_pane_it_is_in() {
+    use super::client::session_start_context;
+    let pane = "0b7c2a52-1d0e-4f43-9a51-2c5f0d3e8a11";
+    let start =
+        serde_json::to_vec(&json!({"hook_event_name": "SessionStart", "source": "startup"}))
+            .unwrap();
+    let out = session_start_context(&start, Some(pane)).expect("contexto no SessionStart");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    let context = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains(pane), "{context}");
+    assert!(context.contains("tyba whoami"), "{context}");
+
+    // Fora do TYBA, com env estranho ou em outro evento: nada.
+    assert_eq!(session_start_context(&start, None), None);
+    assert_eq!(session_start_context(&start, Some("")), None);
+    assert_eq!(session_start_context(&start, Some("../../etc")), None);
+    let stop = serde_json::to_vec(&json!({"hook_event_name": "Stop"})).unwrap();
+    assert_eq!(session_start_context(&stop, Some(pane)), None);
+    assert_eq!(session_start_context(b"nao e json", Some(pane)), None);
+}

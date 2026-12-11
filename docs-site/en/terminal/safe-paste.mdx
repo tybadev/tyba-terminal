@@ -84,12 +84,15 @@ You read what you're about to paste. That's the point.
 
 Once you choose, focus goes back to the terminal.
 
+{/* PRINT: colar-varias-linhas — "Paste multiple lines?" dialog over a shell pane, with three fictitious lines (`cd ~/projects/api`, `bun install`, `bun run build`) and the Cancel, Paste as a single line and Paste buttons
+<Frame>![Paste multiple lines? dialog](/images/v2/colar-varias-linhas.png)</Frame> */}
+
 ## What this isn't
 
 <Warning>
 The paste check looks at the **shape** of the text: can it run on its own? It **does not judge what the command does**. `rm -rf /` pasted on a single line, with no control characters, pastes straight through and in silence — to the check, it's a command waiting for your Enter, and you're the one pressing it.
 
-What judges what a command does is [risk classification](/en/security/risk-classification), and that applies to what **agents** ask to run. Pasting is you. The responsibility stays yours.
+Pasting is you, and the responsibility stays yours.
 </Warning>
 
 ## What doesn't exist
@@ -103,8 +106,8 @@ What judges what a command does is [risk classification](/en/security/risk-class
 ## See also
 
 <CardGroup cols={2}>
-  <Card title="Risk classification" icon="shield" href="/en/security/risk-classification">
-    Green, yellow, red — what agents are allowed to run.
+  <Card title="The guardrail" icon="shield" href="/en/security/risk-classification">
+    What agents never do.
   </Card>
   <Card title="Using the terminal" icon="terminal" href="/en/terminal/using-the-terminal">
     The other side: selecting and copying.

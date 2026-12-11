@@ -1,0 +1,62 @@
+---
+title: "Groups"
+description: "Several agents in one node: one connection reaches them all, each works with its own prompt and terminal, and the output waits for the last one to finish."
+---
+
+A group gathers agents doing the same stage: three reviewers of the same diff, a Claude and a Codex on the same task. On the canvas it becomes **one card**, with a status dot per member and one connection for all of them.
+
+{/* PRINT: orbit-group — the card of a "Reviewers" group with three members (Claude, Claude, Codex), one state dot per member (two done, one running), the context connection going out to a Note, and the group drawer open beside it with **Members · 3 of 8**
+<Frame>![A group card and its drawer](/images/v2/orbit-group.png)</Frame> */}
+
+## Group agents
+
+Select the **Agent** nodes and press `⌘G` (`Ctrl+G` on Windows and Linux), or use **Group** in the bar that appears with the selection.
+
+| Rule | |
+| --- | --- |
+| Agent nodes only | Terminal, Process and Note don't join. |
+| Up to 8 members | |
+| One group per agent | An agent isn't in two groups. |
+| No group inside a group | |
+| Claude and Codex together | Allowed. |
+
+## The group drawer
+
+Click the card to open the drawer:
+
+- the group's **Name**;
+- **Members · N of 8**: each one's state, its **Terminal**, **Remove from group**, and drag to reorder. Clicking a row opens the member to edit its task;
+- **Add agent** (one already in the graph) or **New agent in the group**;
+- **Group connections**: what comes in and what goes out;
+- **Ungroup**: the members go back to loose nodes, each with the group's connections. Nothing stops running.
+
+## How connections work
+
+| Direction | What happens |
+| --- | --- |
+| **Into the group** | The connection applies to each member: they all get the same value. |
+| **Out of the group (context)** | Waits for **all** members. The target gets one file per member, with its name. |
+| **Out of the group (other kinds)** | One value from each member. |
+
+Each member has **its own prompt**. To give them all the same request, connect a Note to the group: its text reaches each one. Members don't talk to each other on their own.
+
+Not allowed: group → group, group → one of its members, and a **diff** or **plan** connection out of a group.
+
+## When a member fails
+
+The group's target is **skipped** until you sort it out. The card shows **↻ what failed (N)**: it runs again only the members that failed, and the finished ones stay as they are. A member stopped with ■ stays stopped and holds the target.
+
+## Write to the group
+
+In the [composer](/en/orbit/composer), pick the group in **To**. The same text goes to each member, and the button reads **Send to N of M**: whoever is waiting for you in the terminal or isn't running keeps the text in their own draft.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Connections" icon="share-2" href="/en/orbit/connections">
+    Connection kinds and what each node accepts.
+  </Card>
+  <Card title="Composer" icon="message-square" href="/en/orbit/composer">
+    Write to an agent or a whole group.
+  </Card>
+</CardGroup>

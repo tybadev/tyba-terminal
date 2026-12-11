@@ -7,7 +7,10 @@ Um terminal comum não faz ideia do que está acontecendo dentro dele. Ele vê b
 
 A **shell integration** resolve isso: o TYBA injeta um punhado de hooks no shell da sessão, e o shell passa a *contar* onde está — prompt começou, comando começou, comando terminou com o código tal, o diretório mudou.
 
-**Configurações → Code → Shell integration.** Vem **ligada**.
+**Configurações → Terminal → O que o TYBA sabe da sessão → Integração com o zsh e o bash.** Vem **ligada**.
+
+{/* PRINT: configuracoes-terminal — Configurações na seção Terminal, com os grupos Digitar, O que o TYBA sabe da sessão (Integração com o zsh e o bash ligada), Histórico e Snippets; um snippet fictício `deploy-staging`
+<Frame>![Configurações → Terminal](/images/v2/configuracoes-terminal.png)</Frame> */}
 
 ## O que você ganha
 
@@ -16,7 +19,7 @@ A **shell integration** resolve isso: o TYBA injeta um punhado de hooks no shell
 | **A descrição da sessão na sidebar** | O comando em execução aparece embaixo do nome do workspace, com o ponto verde pulsando. É o que te deixa olhar a sidebar e saber o que cada sessão está fazendo, estilo Warp. |
 | **Executando / Ocioso** | O status na aba e no hover card sai daqui. |
 | **O diretório atual** | O shell avisa quando você faz `cd`. |
-| **Gate no `claude` digitado** | No Linux, `claude` sem argumentos sobe com inbox de aprovações e, num repositório git dentro da sua home, jaula — ver [Agente iniciado no shell](/pt-br/agente/agente-no-shell). |
+| **O `claude` e o `codex` digitados** | No macOS e no Linux, sobem com os hooks do TYBA (observação e guarda-corpo): ver [Agente iniciado no shell](/pt-br/agente/agente-no-shell). |
 
 Sem isso, uma sessão parada e uma sessão compilando há três minutos são visualmente idênticas.
 
@@ -40,10 +43,10 @@ Consequência: sua configuração roda inteira, na ordem de sempre, e o TYBA ent
 | **bash** | Sim — via `--rcfile`, reproduzindo a cadeia de init de login e o `~/.bashrc` antes dos hooks. Verificado no bash 3.2 do macOS e no 5.2 do Linux. |
 | **fish, nu, outros** | Não. A sessão funciona normalmente, só não reporta status. |
 | **PowerShell, cmd** | Não. |
-| **Sessões SSH** | Não — o shell é do outro lado, e o TYBA não escreve na máquina remota. |
+| **Sessões SSH** | Sim, com a [Integração do TYBA](/pt-br/ssh/hosts-e-grupos) do host ligada e zsh ou bash no servidor. O script viaja dentro do próprio comando do `ssh` e se apaga depois que o shell sobe: nada do TYBA fica no servidor. |
 
 <Note>
-O toggle se chama **"Shell integration (zsh)"** porque o zsh é o caminho principal e o padrão do macOS. Ele governa os dois: desligou, nem zsh nem bash recebem hooks.
+O toggle se chama **"Integração com o zsh e o bash"** e governa os dois: desligou, nem zsh nem bash recebem hooks.
 </Note>
 
 O TYBA usa o `$SHELL` do sistema — [não há shell padrão configurável](/pt-br/terminal/usando-o-terminal). Se você quer os hooks, o caminho é ter zsh ou bash como seu shell.
@@ -61,15 +64,15 @@ São dois canais diferentes, e vale não confundir:
 | **Sessão de agente** | Hooks que o TYBA injeta no próprio agente, por um canal local |
 | **Sessão de shell** | Os marcadores OSC desta página |
 
-O agente avisa por conta própria: a ferramenta que vai rodar vira `Running`, o fim de turno vira `Idle`, um pedido de resposta vira `AwaitingInput`. É o mesmo canal do inbox de aprovações, e ele existe independente do seu shell — veja [como o TYBA fala com o agente](/pt-br/agente/hooks).
+O agente avisa por conta própria: a ferramenta que vai rodar vira `Running`, o fim de turno vira `Idle`, um pedido de resposta vira `AwaitingInput`. É o canal dos hooks, e ele existe independente do seu shell — veja [como o TYBA fala com o agente](/pt-br/agente/hooks).
 
 O que a shell integration dá para agentes é outra coisa: a **detecção de agente rodando dentro de um shell comum**. Você digitou `claude` num pane de shell — o TYBA descobre isso pela linha de comando que o shell reporta, e é a integração que reporta.
 
-No Linux ela vai além de detectar: define no shell da sessão uma função `claude`, e é essa função que faz o `claude` digitado subir **com gate** em vez de cru.
+No macOS e no Linux ela vai além de detectar: define no shell da sessão as funções `claude` e `codex`, e são elas que fazem o agente digitado subir com os hooks do TYBA e o guarda-corpo, em vez de cru.
 
 ## Desligar
 
-**Configurações → Code → Shell integration**, toggle off. Vale para as sessões **novas** — os hooks entram no nascimento do shell, então as sessões já abertas continuam como estão até você abrir outra.
+**Configurações → Terminal → O que o TYBA sabe da sessão → Integração com o zsh e o bash**, toggle off. Vale para as sessões **novas** — os hooks entram no nascimento do shell, então as sessões já abertas continuam como estão até você abrir outra.
 
 Motivo legítimo para desligar: seu shell tem uma config exótica e alguma coisa começou a se comportar estranho — prompt duplicado, `PROMPT_COMMAND` brigando, um plugin que não gosta de companhia. Desligar é o teste de duas linhas para saber se o TYBA é o culpado.
 
@@ -80,7 +83,7 @@ O que você perde:
 | **A descrição na sidebar** | Some. A sessão vira só o nome. |
 | **Executando / Ocioso** | Some. |
 | **Status de agente** | Fica só com o que o runner reportar, sem o fallback. |
-| **Gate no `claude` digitado** | Some, no Linux. `claude` num shell volta a subir cru, e o TYBA só avisa. |
+| **O `claude` e o `codex` digitados** | Voltam a subir crus, sem os hooks do TYBA. O TYBA ainda percebe o processo e acompanha pelo disco. |
 | **O terminal** | Nada. Continua idêntico — colar, buscar, copiar, splits, tudo. |
 
 ## Veja também
@@ -90,6 +93,6 @@ O que você perde:
     O que muda e o que não muda no terminal.
   </Card>
   <Card title="Configurações do usuário" icon="sliders" href="/pt-br/configuracao/usuario">
-    Onde mora o toggle, e o resto da seção Code.
+    Onde mora o toggle, e o resto da seção Terminal.
   </Card>
 </CardGroup>

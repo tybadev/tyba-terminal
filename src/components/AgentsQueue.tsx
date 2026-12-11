@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { GitDiff, ShieldSlash, X } from "@phosphor-icons/react";
+import { GitDiff, X } from "@phosphor-icons/react";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -8,9 +8,9 @@ import {
   buildRows,
   boardOrder,
   oldestApprovalBySession,
-  rowShowsNoGate,
   wantsAttention,
   type AgentRow,
+  type DetectedAgents,
   type SessionPlace,
 } from "../lib/agentsBoard";
 import {
@@ -28,12 +28,8 @@ interface Props {
   sessions: Session[];
   layout: LayoutState;
   approvals: ApprovalRequest[];
-  /**
-   * `hosting` do shim v2 (tech-spec §7), por sessão — ver
-   * `AgentsBoard`/`agentsBoard.rowShowsNoGate` para o porquê de não vir de
-   * `Session.observed`.
-   */
-  hostingBySession: Map<SessionId, boolean>;
+  /** O agente que a sonda de processo achou: as mesmas linhas da barra lateral. */
+  detected?: DetectedAgents;
   onJump: (sessionId: SessionId, place: SessionPlace) => void;
   onReviewDiff: (sessionId: SessionId) => void;
   onClose: () => void;
@@ -98,17 +94,9 @@ function Row({
   return (
     <li
       className={`relative tyba-divide-b px-3 py-2.5 [&:last-child]:shadow-none ${
-        espera ? "bg-tyba-amber/[.04]" : ""
+        espera ? "bg-tyba-amber/[.08]" : ""
       }`}
     >
-      {/* Barra de atenção: quem espera ganha a lateral âmbar, que é a cor que o
-          sistema já reserva para agente de IA pedindo alguém. */}
-      {espera && (
-        <span
-          className="absolute inset-y-0 left-0 w-0.5 bg-tyba-amber"
-          aria-hidden
-        />
-      )}
 
       <div className="flex items-center gap-2">
         <span
@@ -122,13 +110,6 @@ function Row({
         <span className={`shrink-0 text-[11px] ${row.visual.textClass}`}>
           {t(row.visual.labelKey)}
         </span>
-        {rowShowsNoGate(row) && (
-          <ShieldSlash
-            size={12}
-            className="shrink-0 text-tyba-amber"
-            aria-label={t("agentsBoardNoGate")}
-          />
-        )}
       </div>
 
       {/* O que ele quer rodar, quando quer. Mono e recuado: é texto de máquina,
@@ -268,15 +249,15 @@ export function AgentsQueue({
   sessions,
   layout,
   approvals,
-  hostingBySession,
+  detected,
   onJump,
   onReviewDiff,
   onClose,
 }: Props) {
   const { t } = useTranslation();
   const rows = useMemo(
-    () => boardOrder(buildRows(sessions, layout, hostingBySession)),
-    [sessions, layout, hostingBySession],
+    () => boardOrder(buildRows(sessions, layout, detected)),
+    [sessions, layout, detected],
   );
   const esperando = useMemo(() => rows.filter(wantsAttention).length, [rows]);
   // Mesma função que o toaster usa (via agentQueueVisibleApprovalIds em

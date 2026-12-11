@@ -1,4 +1,12 @@
-import { useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowDown,
@@ -6,13 +14,25 @@ import {
   FolderSimple,
   GitBranch,
   GitDiff,
+  PuzzlePiece,
   TextAlignLeft,
 } from "@phosphor-icons/react";
 
 import { Shortcut } from "@/components/ui/kbd";
-import type { RepoSnapshot } from "../lib/ipc";
+import { installClaudePlugin, type RepoSnapshot } from "../lib/ipc";
+import { translateError } from "../lib/errors";
+import { toastError } from "../lib/toast";
 import type { BranchChip, ChipId, ToolbarPref } from "../lib/repoSnapshots";
+import type { PillAgents, PillTurn } from "../lib/agentsDrawer";
+import {
+  FOOTER_STEP,
+  FOOTER_TOP_STEP,
+  HINT_LABEL_STEP,
+  footerKeeps,
+} from "../lib/appFooter";
+import { pickStripLevel } from "../lib/orbitStrip";
 import { BranchPicker } from "./BranchPicker";
+import { DrawerPill } from "./PromptQueue";
 
 interface Props {
   pref: ToolbarPref;
@@ -45,6 +65,115 @@ interface Props {
   showRichInput: boolean;
   richInputCombo: string;
   onOpenRichInput: () => void;
+  /** Agente livre, fatia 4: o core achou um claude neste pane sem o plugin
+   * do TYBA. O chip instala; quando o core confirma, o payload volta sem a
+   * sugestão e o chip some. */
+  suggestPlugin: boolean;
+  /** O pane do chip: o core instala no config do Claude daquele claude. */
+  sessionId: string | null;
+  /**
+   * Dicas de acesso no canto esquerdo (como as do Warp): tecla + o que faz.
+   * Clicáveis — a mesma ação do atalho. `combo` vem dos bindings do usuário,
+   * nunca fixo, para a dica não ensinar uma tecla que ele trocou.
+   */
+  hints?: {
+    key: string;
+    label: string;
+    combo?: string;
+    /** Dica sem tecla (atalhos): o ícone fica quando o rótulo sai. */
+    icon?: ReactNode;
+    onClick: () => void;
+  }[];
+  /**
+   * A pílula da gaveta Fila/Agentes da sessão do pane ativo (quadro
+   * GavetaPaneEstreito), à direita, antes do nome da sessão e da hora. `null`
+   * quando o pane ativo não tem gaveta.
+   */
+  pill: {
+    queueCount: number;
+    agents: PillAgents | null;
+    turn: PillTurn | null;
+    /** Começo do turno que roda (ms, do core); `null` fora de rodando. */
+    runningSince: number | null;
+    /** Pausado pelo dono: o tempo para aqui. */
+    pausedAt: number | null;
+    open: boolean;
+    onToggle: () => void;
+  } | null;
+  /** O elemento do rodapé: a gaveta aberta sobe dele. */
+  rootRef: RefObject<HTMLDivElement>;
+}
+
+/** gap-4 entre os grupos e px-2.5 dos dois lados. */
+const FOOTER_CHROME = 16 + 20;
+
+/**
+ * Degrau da escada do rodapé (quadro GavetaPaneEstreito, Rodapé): mede a
+ * largura natural dos dois grupos no degrau em que está, guarda por degrau e
+ * escolhe o menor que cabe, com folga para voltar (o mesmo de
+ * `useStripLevel` da faixa do Orbit). Sem breakpoint fixo.
+ */
+function useFooterStep(
+  row: RefObject<HTMLElement | null>,
+  left: RefObject<HTMLElement | null>,
+  right: RefObject<HTMLElement | null>,
+) {
+  const [step, setStep] = useState(0);
+  const current = useRef(0);
+  const needs = useRef<(number | undefined)[]>([]);
+
+  const measure = useCallback(() => {
+    const r = row.current;
+    const l = left.current;
+    const rt = right.current;
+    if (!r || !l || !rt) return;
+    const at = current.current;
+    const need = l.offsetWidth + rt.offsetWidth + FOOTER_CHROME;
+    if (needs.current[at] !== need) {
+      if (needs.current[at] !== undefined) needs.current = [];
+      needs.current[at] = need;
+    }
+    setStep(pickStripLevel(needs.current, r.clientWidth, at, FOOTER_TOP_STEP));
+  }, [row, left, right]);
+
+  // A cada render: o conteúdo muda (estado da pílula, branch) sem o rodapé
+  // mudar de tamanho.
+  useLayoutEffect(() => {
+    current.current = step;
+    measure();
+  });
+
+  useEffect(() => {
+    const ro = new ResizeObserver(() => measure());
+    for (const el of [row.current, left.current, right.current]) if (el) ro.observe(el);
+    return () => ro.disconnect();
+  }, [measure, row, left, right]);
+
+  return step;
+}
+
+/** O chip de instalar o plugin: só emite a intenção. Quem decide se ainda
+ * falta é o core, que reemite a detecção depois de instalar. */
+function PluginChip({ sessionId }: { sessionId: string | null }) {
+  const { t } = useTranslation();
+  const [busy, setBusy] = useState(false);
+  return (
+    <button
+      onClick={() => {
+        setBusy(true);
+        installClaudePlugin(sessionId ?? undefined)
+          .catch((e) => toastError(t("claudePluginFailed"), translateError(e, t)))
+          .finally(() => setBusy(false));
+      }}
+      disabled={busy}
+      title={t("pluginChipHint")}
+      aria-label={t("pluginChipHint")}
+      className="flex shrink-0 items-center gap-1 rounded-[4px] px-1 py-0.5 text-tyba-text-muted transition-colors hover:bg-tyba-text/[.06] hover:text-tyba-text disabled:opacity-60"
+    >
+      <PuzzlePiece size={12} />
+      <span>{busy ? t("pluginChipBusy") : t("pluginChip")}</span>
+    </button>
+  );
 }
 
 function ClockChip() {
@@ -58,7 +187,12 @@ function ClockChip() {
     hour: "2-digit",
     minute: "2-digit",
   }).format(now);
-  return <span className="font-mono tabular-nums">{time}</span>;
+  // Hora do quadro Shell: mono, apagada, com o fio fino à esquerda.
+  return (
+    <span className="ml-1 border-l border-[var(--tyba-line)] pl-2 pr-1.5 font-mono text-[11.5px] tabular-nums text-tyba-text-faint">
+      {time}
+    </span>
+  );
 }
 
 function basename(path: string): string {
@@ -78,9 +212,20 @@ export function Toolbar({
   showRichInput,
   richInputCombo,
   onOpenRichInput,
+  suggestPlugin,
+  hints = [],
+  sessionId,
+  pill,
+  rootRef,
 }: Props) {
   const { t } = useTranslation();
-  if (!pref.enabled) return null;
+  const leftRef = useRef<HTMLDivElement>(null);
+  const rightRef = useRef<HTMLDivElement>(null);
+  const step = useFooterStep(rootRef, leftRef, rightRef);
+  const keeps = (at: number) => footerKeeps(step, at);
+  // Barra desligada nas preferências: fica só a pílula, que é a única entrada
+  // da gaveta.
+  if (!pref.enabled && !pill) return null;
 
   const chip = (id: ChipId) => {
     if (pref.hidden.includes(id)) return null;
@@ -90,11 +235,13 @@ export function Toolbar({
           <span
             key={id}
             title={cwd}
-            className="flex min-w-0 shrink items-center gap-1"
+            className="flex h-6 min-w-0 shrink items-center gap-1.5 whitespace-nowrap rounded-full bg-tyba-text/[.05] px-2.5 text-[11.5px] font-semibold text-tyba-text-muted"
             aria-label={t("toolbarCwd")}
           >
-            <FolderSimple size={12} className="shrink-0" />
-            <span className="truncate">{basename(cwd)}</span>
+            <FolderSimple size={13} className="shrink-0" />
+            {keeps(FOOTER_STEP.cwdLabel) && (
+              <span className="truncate">{basename(cwd)}</span>
+            )}
           </span>
         ) : null;
       case "branch":
@@ -107,7 +254,7 @@ export function Toolbar({
             <span
               key={id}
               title={t("toolbarBranchUnknownHint")}
-              className="flex min-w-0 shrink items-center gap-1 text-tyba-text-muted"
+              className="flex h-6 min-w-0 shrink items-center gap-1.5 whitespace-nowrap rounded-full bg-tyba-text/[.05] px-2.5 text-[11.5px] font-semibold text-tyba-text-muted"
               aria-label={t("toolbarBranchUnknown")}
             >
               <GitBranch size={12} className="shrink-0" />
@@ -121,24 +268,27 @@ export function Toolbar({
         // ela, continua sendo o texto que sempre foi. O seletor faz o checkout
         // em dois passos — armar e confirmar —, que é a rede para uma ação que
         // mexe no working tree.
+        // Azul, a cor do git (mockup Proposta): o chip colorido da barra.
         return branch.sessionId ? (
-          <BranchPicker
-            key={id}
-            sessionId={branch.sessionId}
-            browsing={null}
-            label={branch.label}
-            onBrowse={() => {}}
-            variant="chip"
-            browsable={false}
-          />
+          <span key={id} className="flex h-6 min-w-0 shrink items-center gap-1.5 whitespace-nowrap rounded-full bg-tyba-text/[.05] px-2.5 text-[11.5px] font-semibold text-tyba-blue">
+            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-current" />
+            <BranchPicker
+              sessionId={branch.sessionId}
+              browsing={null}
+              label={branch.label}
+              onBrowse={() => {}}
+              variant="chip"
+              browsable={false}
+            />
+          </span>
         ) : (
           <span
             key={id}
             title={branch.label}
-            className="flex min-w-0 shrink items-center gap-1"
+            className="flex h-6 min-w-0 shrink items-center gap-1.5 whitespace-nowrap rounded-full bg-tyba-text/[.05] px-2.5 text-[11.5px] font-semibold text-tyba-blue"
             aria-label={t("toolbarBranch")}
           >
-            <GitBranch size={12} className="shrink-0" />
+            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-current" />
             <span className="truncate">{branch.label}</span>
           </span>
         );
@@ -166,9 +316,9 @@ export function Toolbar({
             onClick={onOpenDiff}
             title={t("gitStatusIconLabel")}
             aria-label={t("toolbarDiff")}
-            className="rounded-[4px] px-1 py-0.5 font-mono transition-colors hover:bg-tyba-text/[.06] hover:text-tyba-text"
+            className="shrink-0 whitespace-nowrap rounded-[4px] px-1 py-0.5 font-mono transition-colors hover:bg-tyba-text/[.06] hover:text-tyba-text"
           >
-            {status.changed} •{" "}
+            {t("toolbarChanges", { count: status.changed })}{" "}
             <span className="text-tyba-green">+{status.insertions}</span>{" "}
             <span className="text-tyba-red">−{status.deletions}</span>
           </button>
@@ -215,31 +365,86 @@ export function Toolbar({
         );
       }
       case "clock":
-        return <ClockChip key={id} />;
+        return keeps(FOOTER_STEP.clock) ? <ClockChip key={id} /> : null;
     }
   };
 
-  const left = pref.left.map(chip).filter(Boolean);
-  const right = pref.right.map(chip).filter(Boolean);
-  if (!showRichInput && left.length === 0 && right.length === 0) return null;
+  const left = pref.enabled ? pref.left.map(chip).filter(Boolean) : [];
+  const right = pref.enabled ? pref.right.map(chip).filter(Boolean) : [];
+  const shownHints = pref.enabled ? hints : [];
+  const richInput = pref.enabled && showRichInput;
+  const plugin = pref.enabled && suggestPlugin;
+  if (
+    !richInput &&
+    !plugin &&
+    !pill &&
+    left.length === 0 &&
+    right.length === 0
+  ) {
+    return null;
+  }
 
   return (
-    <div className="tyba-lift-t flex h-6 min-w-0 shrink-0 items-center justify-between gap-3 px-3 text-[11px] text-tyba-text-muted">
-      <div className="flex min-w-0 items-center gap-3 overflow-hidden">
-        {showRichInput && (
-          <button
-            onClick={onOpenRichInput}
-            title={t("richInputHint")}
-            className="flex shrink-0 items-center gap-1.5 rounded-[4px] px-1.5 py-0.5 text-tyba-text-muted transition-colors hover:bg-tyba-text/[.06] hover:text-tyba-text"
-          >
-            <TextAlignLeft size={12} />
-            <span>{t("richInputToggle")}</span>
-            <Shortcut combo={richInputCombo} />
-          </button>
-        )}
-        {left}
+    // Opção G: o rodapé é cromo — o mesmo acrílico da barra e da lateral, com
+    // o fio em cima. Transparente, ele mostrava a aurora crua por trás.
+    // A escada mede a largura natural do grupo da esquerda (o `w-max` de
+    // dentro); o de fora só recorta se nem o último degrau couber.
+    <div
+      ref={rootRef}
+      // Barra de status do quadro Shell (36px): atalhos à esquerda; pasta e
+      // branch em pílulas neutras e a hora com o fio. A ordem dos chips segue
+      // a preferência do dono (ToolbarChipsEditor).
+      className="flex h-9 min-w-0 shrink-0 items-center justify-between gap-4 bg-[var(--tyba-statusbar-bg)] px-2.5 text-[12px] text-tyba-text-muted shadow-[inset_0_1px_0_var(--tyba-line)] backdrop-blur-[12px]"
+    >
+      <div className="flex min-w-0 overflow-hidden">
+        <div ref={leftRef} className="flex w-max items-center gap-1">
+          {richInput && (
+            <button
+              onClick={onOpenRichInput}
+              title={t("richInputHint")}
+              aria-label={t("richInputToggle")}
+              className="flex h-[26px] shrink-0 items-center gap-1.5 rounded-[8px] px-2 font-medium text-tyba-text-muted transition-colors hover:bg-tyba-text/[.05] hover:text-tyba-text"
+            >
+              <TextAlignLeft size={13} />
+              {keeps(FOOTER_STEP.richInputLabel) && <span>{t("richInputToggle")}</span>}
+              <Shortcut combo={richInputCombo} joined />
+            </button>
+          )}
+          {plugin && <PluginChip sessionId={sessionId} />}
+          {shownHints.map((hint) => {
+            const at = HINT_LABEL_STEP[hint.key];
+            const labeled = at === undefined || keeps(at);
+            return (
+              <button
+                key={hint.key}
+                onClick={hint.onClick}
+                aria-label={hint.label}
+                title={labeled ? undefined : hint.label}
+                className="flex h-[26px] shrink-0 items-center gap-1.5 rounded-[8px] px-2 font-medium text-tyba-text-muted transition-colors hover:bg-tyba-text/[.05] hover:text-tyba-text"
+              >
+                {hint.combo ? <Shortcut combo={hint.combo} joined /> : hint.icon}
+                {labeled && <span>{hint.label}</span>}
+              </button>
+            );
+          })}
+          {left}
+        </div>
       </div>
-      <div className="flex shrink-0 items-center gap-3">{right}</div>
+      <div ref={rightRef} className="flex shrink-0 items-center gap-1">
+        {pill && (
+          <DrawerPill
+            queueCount={pill.queueCount}
+            agents={pill.agents}
+            turn={pill.turn}
+            runningSince={pill.runningSince}
+            pausedAt={pill.pausedAt}
+            open={pill.open}
+            compact={!keeps(FOOTER_STEP.pillCompact)}
+            onToggle={pill.onToggle}
+          />
+        )}
+        {right}
+      </div>
     </div>
   );
 }

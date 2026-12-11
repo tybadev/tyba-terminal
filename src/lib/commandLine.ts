@@ -210,6 +210,113 @@ export function keyboardOwner({
   return "tybaLine";
 }
 
+/**
+ * A resposta da consulta `session_command` entra só onde nenhum evento chegou.
+ *
+ * O evento só chega a quem já ouvia: o religar do daemon refaz o comando em
+ * curso (o `claude` deixado aberto no ⌘Q) no boot, antes de o front assinar, e
+ * sem a consulta o pane voltava como shell ocioso — linha do TYBA ativa por
+ * cima do agente. Evento que chegou é sempre mais novo que a consulta, então
+ * ele vence.
+ */
+export function adoptQueriedCommand(
+  prev: Record<string, SessionCommand>,
+  id: string,
+  queried: SessionCommand | null | undefined,
+): Record<string, SessionCommand> {
+  if (!queried || id in prev) return prev;
+  return { ...prev, [id]: queried };
+}
+
+/** A linha de UM painel: se está na tela, em que estado, e se é dona do teclado. */
+export interface PaneLine {
+  visible: boolean;
+  state: LineState;
+  owns: boolean;
+}
+
+/**
+ * A linha do TYBA de uma sessão, calculada só com o estado DELA.
+ *
+ * Existe porque cada painel tem a própria linha (decidido em 02/08, "Uma linha
+ * por painel"). Antes tudo isto era calculado uma vez, para a sessão ativa, e
+ * o resultado era aplicado a qualquer painel — o vizinho herdava o "comando
+ * rodando" ou o "vim aberto" de quem tinha o foco. Quem chama passa o estado
+ * da sessão do painel; nenhuma entrada aqui sabe qual sessão está ativa, e é
+ * isso que impede a decisão de vazar de um painel para o outro.
+ */
+export function paneLine(input: {
+  kind: SessionKind | undefined;
+  sessionIntegration?: Integration | null | undefined;
+  /** O que o shell relatou por `633;P`. Ausente = ainda não relatou. */
+  reported: boolean | undefined;
+  promptModePref: boolean;
+  hookExpected: boolean | undefined;
+  broadcasting: boolean;
+  altScreen: boolean;
+  command: SessionCommand | undefined;
+  /** Um claude/codex detectado rodando neste painel. */
+  agentRunning?: boolean;
+}): PaneLine {
+  const promptMode = input.reported ?? false;
+  const owner: OwnerInput = {
+    promptMode,
+    kind: input.kind,
+    sessionIntegration: input.sessionIntegration,
+    altScreen: input.altScreen,
+    command: input.command,
+    integrated: promptMode,
+    broadcasting: input.broadcasting,
+  };
+  const state = lineState({ ...owner, reported: input.reported });
+  // Com um agente no controle o painel é todo dele, como no Warp: a faixa
+  // "está no controle" só tomava a altura de uma linha do claude. O prompt
+  // longo vai pela caixa flutuante (⌘⇧G). Só enquanto o shell não é dono da
+  // linha: um `claude &` em segundo plano não esconde o prompt.
+  // Programa de tela cheia (nvim, hx, htop) também ganha o painel todo: a
+  // faixa custava uma linha do editor. Sem resize extra — entrar em
+  // alt-screen já redimensiona o painel no mesmo commit.
+  const agentOwnsPane =
+    state === "app" || ((input.agentRunning ?? false) && state !== "own");
+  return {
+    visible:
+      !agentOwnsPane &&
+      lineVisible({
+        kind: input.kind,
+        sessionIntegration: input.sessionIntegration,
+        promptMode,
+        promptModePref: input.promptModePref,
+        hookExpected: input.hookExpected,
+      }),
+    state,
+    owns: keyboardOwner(owner) === "tybaLine",
+  };
+}
+
+/**
+ * Em que linha do rascunho o caret está — primeira, última, as duas (rascunho
+ * de uma linha só) ou nenhuma (no meio).
+ *
+ * Decide o que ↑ e ↓ fazem na caixa. Num rascunho multilinha elas movem o
+ * caret entre as linhas, como em qualquer editor; só na borda viram o gesto do
+ * shell: ↑ na primeira linha abre o histórico, ↓ na última abre a lista. Sem
+ * isto não havia como voltar à linha 1 de um comando escrito com Shift+Enter.
+ *
+ * Linha é linha LÓGICA (`\n`), não a visual de uma linha longa que quebrou: a
+ * quebra visual depende da largura do painel, e a borda mudaria de lugar a
+ * cada redimensionamento.
+ */
+export function caretLine(
+  text: string,
+  caret: number,
+): { first: boolean; last: boolean } {
+  const at = Math.max(0, Math.min(caret, text.length));
+  return {
+    first: !text.slice(0, at).includes("\n"),
+    last: !text.slice(at).includes("\n"),
+  };
+}
+
 /** As quatro setas, pelo `key` do evento de teclado. */
 const ARROW_KEYS = new Set([
   "ArrowUp",
@@ -631,4 +738,196 @@ export function ghostDoToken(
         { texto: caminho, fonte: "caminho" },
       ];
   return ordem.find((g) => g.texto !== "") ?? { texto: "", fonte: null };
+}
+
+/**
+ * Um item da lista de sugestões, venha de onde vier.
+ *
+ * Antes eram quatro listas desenhadas uma embaixo da outra e só a de histórico
+ * andava com as setas: subcomando, comando do `$PATH` e caminho só se
+ * escolhiam com o mouse. Uma lista só é o que deixa ↑/↓ alcançarem tudo.
+ */
+export type MenuItem =
+  | {
+      kind: "history" | "snippet";
+      key: string;
+      command: string;
+      label: string | null;
+    }
+  | {
+      kind: "argument";
+      key: string;
+      value: string;
+      description: string | null;
+      uses?: number;
+      alias?: string | null;
+      group?: ArgGroup;
+    }
+  | { kind: "binary"; key: string; name: string; binKind: string }
+  | { kind: "path"; key: string; value: string };
+
+export interface MenuSources {
+  /** Em ordem de execução, o mais recente primeiro — como o core manda. */
+  commands: {
+    command: string;
+    failed: boolean;
+    kind: "history" | "snippet";
+    label: string | null;
+  }[];
+  args: { value: string; description: string | null; uses?: number; alias?: string | null }[];
+  bins: { name: string; kind: string }[];
+  paths: string[];
+}
+
+/**
+ * Os itens em ORDEM DE PROXIMIDADE: o índice 0 é o que fica colado na caixa.
+ *
+ * A lista abre ACIMA da linha, então "primeiro" quer dizer "mais perto de onde
+ * se digita" — e é ali que o último comando executado tem de estar, já
+ * escolhido. Ela abria de cima para baixo, com o mais recente no topo e longe
+ * do cursor, e o ↑ que todo shell usa para "o anterior" descia em direção ao
+ * mais novo: a ordem inteira estava de cabeça para baixo.
+ *
+ * Depois do histórico vem o que o comando oferece (subcomando, flag, branch),
+ * depois os comandos que existem na máquina, depois caminho. Repetição de
+ * comando fica com a PRIMEIRA ocorrência, que é a mais recente.
+ *
+ * Comando que só falhou não vira item: devolver `lljh` numa lista é sugerir o
+ * próprio erro de digitação.
+ */
+export function menuItems(sources: MenuSources): MenuItem[] {
+  const items: MenuItem[] = [];
+  const seen = new Set<string>();
+  for (const hit of sources.commands) {
+    if (hit.failed || seen.has(hit.command)) continue;
+    seen.add(hit.command);
+    items.push({
+      kind: hit.kind,
+      key: `${hit.kind}:${hit.command}`,
+      command: hit.command,
+      label: hit.label,
+    });
+  }
+  for (const arg of sources.args) {
+    items.push({
+      kind: "argument",
+      key: `arg:${arg.value}`,
+      value: arg.value,
+      description: arg.description,
+    });
+  }
+  for (const bin of sources.bins) {
+    items.push({
+      kind: "binary",
+      key: `bin:${bin.name}`,
+      name: bin.name,
+      binKind: bin.kind,
+    });
+  }
+  for (const path of sources.paths) {
+    items.push({ kind: "path", key: `path:${path}`, value: path });
+  }
+  return items;
+}
+
+/** De onde vem cada linha da lista de descoberta — vira o título do grupo. */
+export type ArgGroup = "used" | "subcommand" | "option" | "value" | "path";
+
+export const ARG_GROUP_ORDER: ArgGroup[] = ["used", "subcommand", "option", "value", "path"];
+
+interface ArgSource {
+  value: string;
+  description: string | null;
+  uses: number;
+  kind: string | null;
+  alias: string | null;
+}
+
+/**
+ * A lista de descoberta (o que vem depois de `git `), na ordem de LEITURA:
+ * de cima para baixo, o que você usa primeiro (mais usado no topo), depois o
+ * que a base oferece — subcomandos, flags, valores (branch, script…) — e por
+ * fim os arquivos.
+ *
+ * É outra lista que a do ↑: aquela é histórico e cresce a partir da caixa;
+ * esta é para descobrir, e se lê como um menu.
+ */
+export function discoveryItems(args: ArgSource[], paths: string[]): MenuItem[] {
+  const group = (a: ArgSource): ArgGroup =>
+    a.uses > 0
+      ? "used"
+      : a.kind === "subcommand"
+        ? "subcommand"
+        : a.kind === "option"
+          ? "option"
+          : "value";
+  const items: MenuItem[] = [];
+  const used = args.filter((a) => a.uses > 0).sort((a, b) => b.uses - a.uses);
+  const rest = args.filter((a) => a.uses <= 0);
+  for (const g of ARG_GROUP_ORDER) {
+    if (g === "path") continue;
+    for (const a of g === "used" ? used : rest.filter((r) => group(r) === g)) {
+      items.push({
+        kind: "argument",
+        key: `arg:${a.value}`,
+        value: a.value,
+        description: a.description,
+        uses: a.uses,
+        alias: a.alias,
+        group: g,
+      });
+    }
+  }
+  for (const path of paths) {
+    items.push({ kind: "path", key: `path:${path}`, value: path });
+  }
+  return items;
+}
+
+/**
+ * O valor que um argumento escolhido escreve: quem já digitou `--` quer a
+ * forma longa da flag, não a curta da mesma linha.
+ */
+export function argValue(item: { value: string; alias?: string | null }, typed: string): string {
+  return item.alias && typed.startsWith("--") ? item.alias : item.value;
+}
+
+/**
+ * Seta na lista de descoberta: ↓ desce (da caixa entra no primeiro), ↑ sobe, e
+ * do primeiro devolve para a caixa (`-1`, nada escolhido).
+ */
+export function moveDiscovery(index: number, key: "ArrowUp" | "ArrowDown", length: number): number {
+  if (length <= 0) return -1;
+  if (key === "ArrowDown") return Math.min(index + 1, length - 1);
+  return index <= 0 ? -1 : index - 1;
+}
+
+/**
+ * A ordem em que a lista é DESENHADA, de cima para baixo.
+ *
+ * É a de {@link menuItems} invertida: o item 0 vai para a última linha, a que
+ * encosta na caixa. Separado da ordem lógica para que a seleção continue sendo
+ * "a distância até a caixa" e não dependa de quantos itens couberam.
+ */
+export function menuRows<T>(items: T[]): { item: T; index: number }[] {
+  return items.map((item, index) => ({ item, index })).reverse();
+}
+
+/**
+ * Para onde a seleção vai com uma seta, ou `-1` para voltar à caixa.
+ *
+ * ↑ SOBE na tela, e subir é ir para o mais antigo — o mesmo gesto do shell.
+ * ↓ desce em direção à caixa; do item colado nela, mais um ↓ devolve o cursor
+ * para a linha (`-1`, nada escolhido), e com nada escolhido o Enter roda o que
+ * está escrito. Não dá a volta: do mais antigo, outro ↑ fica onde está — pular
+ * de lá para o mais novo seria o ↑ trazer o comando de agora há pouco.
+ */
+export function moveSelection(
+  index: number,
+  key: "ArrowUp" | "ArrowDown",
+  length: number,
+): number {
+  if (length <= 0) return -1;
+  if (key === "ArrowUp") return Math.min(Math.max(index, -1) + 1, length - 1);
+  return index <= 0 ? -1 : Math.min(index - 1, length - 1);
 }

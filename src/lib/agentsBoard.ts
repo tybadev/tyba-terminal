@@ -12,7 +12,12 @@ import type {
   Workspace,
   WorkspaceId,
 } from "./ipc";
-import { statusVisual, type StatusVisual } from "./sessionStatus";
+import {
+  awaitsDecision,
+  statusVisual,
+  withSubagentsReason,
+  type StatusVisual,
+} from "./sessionStatus";
 
 /**
  * Onde a sessão mora no layout — o caminho inteiro que o salto percorre.
@@ -51,54 +56,17 @@ export interface AgentRow {
   /**
    * O agente deduzido da tela, e `null` na seção dos gerenciados.
    *
-   * Sai daqui, e não de `session.observed`, porque é este campo (junto de
-   * `hosting`, ver [`rowShowsNoGate`]) que decide o selo "sem gate" na
-   * pintura: uma sessão gerenciada que por acidente carregue `observed`
-   * continua sendo gerenciada, e ler o campo da sessão colaria nela um selo
-   * que mente sobre as garantias que ela tem.
+   * Sai daqui, e não de `session.observed`: uma sessão gerenciada que por
+   * acidente carregue `observed` continua sendo gerenciada.
    */
   observed: ObservedAgent | null;
-  /**
-   * O shim v2 já gateou este agente pelo canal shim↔core (tech-spec §7),
-   * mesmo que `observed` continue vindo do palpite de tela — hospedar não
-   * muda o `kind` da sessão, que segue `shell`.
-   *
-   * Não é campo do core: `Session.observed` não carrega isto (só
-   * `agent`/`state`), então vem de fora, de um mapa que quem chama
-   * `buildRows` monta a partir do `AgentDetectedPayload` (`hostingBySession`).
-   * `false` é o default seguro quando não há dado ainda — mesmo
-   * comportamento de antes desta linha existir. Usar sempre via
-   * [`rowShowsNoGate`], nunca reler `observed` sozinho para decidir o selo.
-   */
-  hosting: boolean;
 }
-
-/**
- * Mostra o selo "sem gate" nesta linha?
- *
- * Tech-spec §7: `!hosting && detected` é o único caso de "sem gate" —
- * hospedado (o gate ligou) nunca mostra este selo, jaulado ou não. Única
- * fonte da regra: `AgentsBoard`, `AgentsQueue` e o token `no_gate` da barra
- * lateral chamam esta função, nunca reescrevem a condição.
- */
-export const rowShowsNoGate = (row: AgentRow): boolean =>
-  row.observed != null && !row.hosting;
-
-/**
- * A seção dos observados tem algum agente de fato sem gate?
- *
- * Governa qualquer aviso que fale pela seção inteira — nota de texto E o
- * ícone do cabeçalho —, nunca só o selo por linha. Duas sessões observadas,
- * as duas hospedadas pelo shim v2, é seção sem nenhum "sem gate": o ícone
- * âmbar de aviso no cabeçalho não pode sobrar sozinho quando `rowShowsNoGate`
- * já reprovou todo mundo por dentro.
- */
-export const sectionShowsNoGate = (sections: BoardSections): boolean =>
-  sections.observed.some(rowShowsNoGate);
 
 /** Estado sem cor própria no `statusVisual`: idle já visto e saída limpa. */
 const RESTING: StatusVisual = {
-  dotClass: "bg-tyba-bg ring-1 ring-inset ring-tyba-text-faint",
+  // `tyba-dot-rest`: no claro, o ponto cheio em ink-subtle do quadro Sidebar
+  // ("Pronto · há 12 min").
+  dotClass: "tyba-dot-rest bg-tyba-bg ring-1 ring-inset ring-tyba-text-faint",
   textClass: "text-tyba-text-muted",
   labelKey: "sessionIdle",
   rank: 0,
@@ -124,8 +92,9 @@ export const NO_SIGNAL: StatusVisual = {
  *
  * O `statusVisual` empata bloqueado-por-aprovação com bloqueado-por-resposta no
  * rank 3, e no sidebar isso não importa porque a linha mostra o motivo. Aqui o
- * quadro ordena, e aprovação vem primeiro: é a única das duas em que o agente
- * está parado esperando uma decisão de risco, não uma pergunta.
+ * quadro ordena, e decisão vem primeiro: aprovação do TYBA e prompt nativo do
+ * Claude (`awaitsDecision`) param o agente esperando um sim/não, não uma
+ * pergunta — e têm o mesmo peso entre si (R5).
  *
  * Multiplica por 10 para o desempate caber sem invadir o degrau seguinte.
  */
@@ -134,11 +103,33 @@ export const urgencyOf = (session: Session): number => {
   if (!visual) return 0;
   const tiebreak =
     session.status.state === "awaiting_input" &&
-    session.status.reason === "approval"
+    awaitsDecision(session.status.reason)
       ? 1
       : 0;
   return visual.rank * 10 + tiebreak;
 };
+
+/**
+ * O agente da aba de host pelo hook do servidor (SSH fase 2): fato de hook,
+ * então vence o palpite de tela da mesma sessão (escolha 17) e entra no
+ * degrau das gerenciadas. Mesmos rótulos do local; "concluído" até o dono ver
+ * a aba (`unseen`). `null` sem agente remoto ou em repouso.
+ */
+export const remoteAgentVisual = (session: Session): StatusVisual | null => {
+  const agent = session.remote_agent;
+  if (!agent) return null;
+  const visual = statusVisual(agent.status, agent.unseen);
+  return visual ? withSubagentsReason(visual, agent.subagents_working) : null;
+};
+
+const remoteAgentUrgency = (session: Session): number =>
+  session.remote_agent
+    ? urgencyOf({
+        ...session,
+        status: session.remote_agent.status,
+        attention: session.remote_agent.unseen,
+      })
+    : 0;
 
 /** Sessão que o TYBA lançou: tem hook, gate de aprovação, inbox e jaula. */
 const isAgent = (session: Session): boolean => session.kind.type === "agent";
@@ -149,7 +140,9 @@ const isAgent = (session: Session): boolean => session.kind.type === "agent";
  *
  * `awaiting_input` vira `reason: "reply"` porque sem gate não existe aprovação
  * pendente: o que a tela pode sugerir é um agente parado esperando alguém, e é
- * isso que o rótulo "aguardando" diz.
+ * isso que o rótulo "aguardando" diz. Nem `native_prompt`: esse sinal vem do
+ * hook `PermissionRequest`, e sessão observada não tem hook — a tela não
+ * distingue prompt nativo de pergunta.
  *
  * `null` para o que este front não sabe ler — incluindo o `state` ausente e o
  * estado que o core acrescente depois. A união do TypeScript vale na compilação
@@ -204,9 +197,6 @@ export const observedUrgency = (observed: ObservedAgent): number =>
 const placesIn = (node: PaneNode | null): Array<[SessionId, PaneId]> => {
   if (!node) return [];
   if (node.type === "leaf") return [[node.session_id, node.id]];
-  // O visualizador de subagente espelha uma sessão que já tem painel próprio;
-  // contá-lo duplicaria a linha no quadro.
-  if (node.type === "agentviewer") return [];
   return [...placesIn(node.first), ...placesIn(node.second)];
 };
 
@@ -274,16 +264,41 @@ const byUrgencyThenName = (a: AgentRow, b: AgentRow): number =>
  * A sessão gerenciada é decidida primeiro e sai da varredura: se um dia uma
  * delas carregar `observed` — palpite de tela sobre sessão que tem hook —, ela
  * conta uma vez só, entre as gerenciadas, que é onde estão as garantias.
- *
- * `hostingBySession` é o `hosting` do shim v2 (tech-spec §7) por sessão — vem
- * de fora, do `AgentDetectedPayload`, porque `Session.observed` não o carrega.
- * Default vazio: sem dado, toda linha observada é tratada como sem hosting —
- * o mesmo "sem gate" de sempre, nunca o contrário.
  */
+/**
+ * O agente que a sonda de processo do core achou em cada sessão (o `claude` ou
+ * o `codex` digitado no pane), pelo nome curto: "claude", "codex".
+ */
+export type DetectedAgents = ReadonlyMap<SessionId, string>;
+
+/**
+ * O nome curto do agente, como a barra lateral escreve ("claude rodando"). O
+ * palpite de tela chega com o id do manifesto, que no Claude é `claude-code`.
+ */
+export const agentLabelOf = (agent: string): string =>
+  agent === "claude-code" ? "claude" : agent;
+
+/**
+ * O agente de uma sessão que o TYBA não lançou: o palpite de tela e, sem ele,
+ * a presença que a sonda de processo achou — sem estado ("sem sinal").
+ *
+ * Sem o segundo caminho o `codex` digitado nunca virava cartão: ele não tem
+ * manifesto de tela de propósito (o título dele não o identifica, decisão de
+ * 2026-08-24), então `observed` nunca chega, mas o processo está lá.
+ */
+const observedOf = (
+  session: Session,
+  detected: DetectedAgents | undefined,
+): ObservedAgent | null => {
+  if (session.observed) return session.observed;
+  const agent = detected?.get(session.id);
+  return agent ? { agent, state: null } : null;
+};
+
 export const buildRows = (
   sessions: Session[],
   layout: LayoutState,
-  hostingBySession: Map<SessionId, boolean> = new Map(),
+  detected?: DetectedAgents,
 ): BoardSections => {
   const places = placesBySession(layout);
   const managed: AgentRow[] = [];
@@ -295,24 +310,29 @@ export const buildRows = (
       managed.push({
         session,
         place,
-        visual: statusVisual(session.status, session.attention) ?? RESTING,
+        visual: withSubagentsReason(
+          statusVisual(session.status, session.attention) ?? RESTING,
+          session.subagents_working === true,
+        ),
         urgency: urgencyOf(session),
         observed: null,
-        hosting: false,
       });
       continue;
     }
-    const seen = session.observed;
+    const seen = observedOf(session, detected);
     if (!seen) continue;
+    const remote = session.remote_agent ? remoteAgentVisual(session) : null;
     observed.push({
       session,
       place,
       // Do palpite de tela, nunca do `session.status`: aquele é o estado do
       // shell — que está sempre "rodando" — e pintaria de azul um agente que
-      // pode estar parado esperando resposta.
-      visual: observedVisual(seen),
-      hosting: hostingBySession.get(session.id) ?? false,
-      urgency: observedUrgency(seen),
+      // pode estar parado esperando resposta. Na aba de host com hook, o do
+      // hook (o palpite não divide campo com ele).
+      visual: session.remote_agent
+        ? (remote ?? RESTING)
+        : withSubagentsReason(observedVisual(seen), session.subagents_working === true),
+      urgency: session.remote_agent ? remoteAgentUrgency(session) : observedUrgency(seen),
       observed: seen,
     });
   }
@@ -355,11 +375,14 @@ export interface WorkspaceAgent {
   visual: StatusVisual;
   /** Veio da tela: sem gate, sem inbox, sem jaula. */
   observed: ObservedAgent | null;
+  /** Veio do hook do servidor de uma aba de host (`remote_agent`). */
+  remote?: boolean;
 }
 
 export const agentForWorkspace = (
   workspace: Workspace,
   sessionById: Map<SessionId, Session>,
+  detected?: DetectedAgents,
 ): WorkspaceAgent | null => {
   let best: (WorkspaceAgent & { urgency: number }) | null = null;
   for (const tab of workspace.tabs) {
@@ -377,18 +400,36 @@ export const agentForWorkspace = (
           // precedência, por mais urgente que o palpite pareça.
           candidate = {
             session,
-            visual,
+            visual: withSubagentsReason(visual, session.subagents_working === true),
             observed: null,
             urgency: urgencyOf(session) + 100,
           };
         }
-      } else if (session.observed) {
-        candidate = {
-          session,
-          visual: observedVisual(session.observed),
-          observed: session.observed,
-          urgency: observedUrgency(session.observed),
-        };
+      } else if (session.remote_agent) {
+        // Fato de hook: o palpite de tela desta sessão não entra.
+        const visual = remoteAgentVisual(session);
+        if (visual) {
+          candidate = {
+            session,
+            visual,
+            observed: null,
+            remote: true,
+            urgency: remoteAgentUrgency(session) + 100,
+          };
+        }
+      } else {
+        const seen = observedOf(session, detected);
+        if (seen) {
+          candidate = {
+            session,
+            visual: withSubagentsReason(
+              observedVisual(seen),
+              session.subagents_working === true,
+            ),
+            observed: seen,
+            urgency: observedUrgency(seen),
+          };
+        }
       }
 
       if (candidate && (!best || candidate.urgency > best.urgency)) {
@@ -397,8 +438,8 @@ export const agentForWorkspace = (
     }
   }
   if (!best) return null;
-  const { session, visual, observed } = best;
-  return { session, visual, observed };
+  const { session, visual, observed, remote } = best;
+  return remote ? { session, visual, observed, remote } : { session, visual, observed };
 };
 
 export interface WorkspaceGroup {

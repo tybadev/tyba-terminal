@@ -59,8 +59,11 @@ Aplique as mudanças pedidas, mantendo o resto como está.
 
 The warning is in the interface, and it is literal. A PR comment is text written by anyone with access to the repository, and you are about to paste it into an agent that edits code. The preview exists so you read it first, not so you can memorize it.
 
-What protects you on the other side is the [risk classification](/en/security/risk-classification): the prompt does not change what the agent can do on its own.
+On the other side, the agent asks for permission in its own prompt, as always, and the [guardrail](/en/security/risk-classification) still applies: the prompt doesn't change what the agent can do.
 </Warning>
+
+{/* PRINT: comentarios-pr — Review comments with 3 fictitious comments (@maria on src/auth.ts:88, @joao general), 2 ticked, the "This is what gets sent to the agent" preview open and the "Forward 2 comments to the agent" button
+<Frame>![Ticked review comments, with the prompt preview](/images/v2/comentarios-pr.png)</Frame> */}
 
 ## Forward
 
@@ -74,7 +77,7 @@ On success, the selection clears and *Forwarded to the agent ✓* appears.
 
 ## When there is no live session
 
-This is the common case: the PR sat open for three days, you closed TYBA, the agent died. The worktree is still there.
+This is the common case: the PR sat open for three days, you ended the agent (or the machine restarted). The worktree is still there.
 
 So TYBA **opens a new session** in the worktree and starts the agent:
 
@@ -87,26 +90,24 @@ flowchart LR
 
 What starts is the **Review agent** from Settings.
 
-<Warning>
-It is always an **agent session**, never a shell with the binary typed into it. Typing `claude` into a shell would start the agent **without a sandbox, with your entire environment and — what matters — without the hooks**: with no `PreToolUse` there is no gate, and an agent outside the inbox does whatever it wants.
-</Warning>
+<Note>
+The agent that starts is the same one you would type: free, with your login shell's full env, observed by TYBA and with the guardrail.
+</Note>
 
 ## Review agent
 
-**Settings → Preferences → Review agent.**
-
-> Who receives the diff comments when no session is open in the worktree: Tyba opens a session, starts this agent and pastes the prompt into its composer.
+**Settings → Agents → Diff review → Who gets your comments.** With no session open in the worktree, TYBA opens one with this agent and pastes the prompt into its composer.
 
 | Option | What it starts |
 | --- | --- |
 | **Claude Code** | `claude` |
 | **Codex** | `codex` |
-| **Custom command…** | whatever you write — e.g. `claude --model opus` |
+| **Other** | the **Agent command** field. The program name picks the agent (`codex` starts Codex, anything else starts Claude Code) and the arguments go to it |
 
-The custom command **runs inside the worktree before the prompt is pasted**. It has to be a genuinely interactive agent: TYBA waits for the TUI to turn on bracketed paste (`DECSET 2004`) to know the composer is ready — up to 30 attempts of half a second each, because an agent's cold start blows past any fixed `sleep`. A command that never turns on bracketed paste never receives the prompt.
+The agent **runs inside the worktree before the prompt is pasted**. It has to be a genuinely interactive agent: TYBA waits for the TUI to turn on bracketed paste (`DECSET 2004`) to know the composer is ready — up to 30 attempts of half a second each, because an agent's cold start blows past any fixed `sleep`. A command that never turns on bracketed paste never receives the prompt.
 
 <Note>
-The same setting decides who suggests the commit message — with one caveat: [the suggestion only accepts `claude` or `codex`](/en/review/commit-and-push#which-agent-answers). A custom command falls back to `claude`.
+The same setting decides who suggests the commit message — with one caveat: [the suggestion only accepts `claude` or `codex`](/en/review/commit-and-push#which-agent-answers). "Other" falls back to `claude`.
 </Note>
 
 ## The other two paths
@@ -116,7 +117,7 @@ The same plumbing serves two more things, and it's worth knowing they are the sa
 | Origin | Prompt |
 | --- | --- |
 | **Comments you left on the diff** ([Reading the diff](/en/review/reading-the-diff#comment-on-a-line)) | `Revisei o diff deste worktree (base <sha>..HEAD) e deixei N comentário(s)…` — with the line's snippet quoted |
-| **Merge conflict** ([Local merge](/en/review/local-merge#materialize-when-there-is-a-conflict)) | the conflicted files, for the agent to resolve inside the jail |
+| **Merge conflict** ([Local merge](/en/review/local-merge#materialize-when-there-is-a-conflict)) | the conflicted files, for the agent to resolve in the session's worktree |
 
 In all three cases: prompt pasted, focus on the session, you hit enter.
 

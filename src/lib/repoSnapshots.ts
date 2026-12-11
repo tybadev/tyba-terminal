@@ -127,8 +127,11 @@ export interface ToolbarPref {
 export const DEFAULT_TOOLBAR: ToolbarPref = {
   version: 1,
   enabled: true,
+  // Quadro Shell (`.st`): à esquerda só as dicas; à direita a pílula, a
+  // pasta, a branch e a hora. As alterações e o "diff", que o quadro não
+  // tem, ficam depois das dicas.
   left: ["diffCount", "reviewDiff"],
-  right: ["aheadBehind", "branch", "cwd", "clock"],
+  right: ["cwd", "branch", "aheadBehind", "clock"],
   hidden: [],
 };
 

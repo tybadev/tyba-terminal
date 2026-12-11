@@ -29,7 +29,7 @@ BRIDGE = """
   --secondary-foreground: var(--tyba-text);
   --muted: var(--tyba-raised);
   --muted-foreground: var(--tyba-text-muted);
-  --accent: var(--tyba-raised);
+  --accent: var(--tyba-hover);
   --accent-foreground: var(--tyba-text);
   --destructive: var(--tyba-red);
   --destructive-foreground: #ffffff;
@@ -72,7 +72,7 @@ header = '''@import "tailwindcss";
 
 '''
 
-tail = '''
+tail = r'''
 
 /* dark: do Tailwind segue o esquema do tema — todo tema claro
    termina em "light" (light, solarized-light, monokai-light...) */
@@ -87,11 +87,15 @@ tail = '''
   --color-tyba-sunken: var(--tyba-sunken);
   --color-tyba-border: var(--tyba-border);
   --color-tyba-border-strong: var(--tyba-border-strong);
+  --color-tyba-border-field: var(--tyba-border-field);
+  --color-tyba-border-soft: var(--tyba-border-soft);
+  --color-tyba-hover: var(--tyba-hover);
   --color-tyba-block-border: var(--tyba-block-border);
 
   --color-tyba-text: var(--tyba-text);
   --color-tyba-text-muted: var(--tyba-text-muted);
   --color-tyba-text-faint: var(--tyba-text-faint);
+  --color-tyba-text-ghost: var(--tyba-text-ghost);
   --color-tyba-text-inverse: var(--tyba-text-inverse);
 
   --color-tyba-green: var(--tyba-green);
@@ -102,6 +106,13 @@ tail = '''
   --color-tyba-blue: var(--tyba-blue);
   --color-tyba-cyan: var(--tyba-cyan);
   --color-tyba-red: var(--tyba-red);
+  --color-tyba-green-fill: var(--tyba-green-fill);
+  --color-tyba-amber-fill: var(--tyba-amber-fill);
+  --color-tyba-red-fill: var(--tyba-red-fill);
+  --color-tyba-diff-add-bg: var(--tyba-diff-add-bg);
+  --color-tyba-diff-del-bg: var(--tyba-diff-del-bg);
+  --color-tyba-diff-add-text: var(--tyba-diff-add-text);
+  --color-tyba-diff-del-text: var(--tyba-diff-del-text);
 
   --color-tyba-green-tint: var(--tyba-green-tint);
   --color-tyba-amber-tint: var(--tyba-amber-tint);
@@ -437,6 +448,12 @@ samp {
   line-height: 1.5;
 }
 
+/* O corpo do editor (mockup Editor: 13px). Pelo mesmo motivo da entrelinha:
+   numa folha real, já aplicada antes de o CodeMirror medir. */
+.cm-editor {
+  font-size: 13px;
+}
+
 /* Vidro sobre o void (sidebar, painéis flutuantes) */
 .tyba-glass {
   background: var(--tyba-glass-bg);
@@ -453,7 +470,7 @@ samp {
 }
 .tyba-flow-line--live {
   background-size: 200% 100%;
-  animation: tyba-flow 3s linear infinite;
+  animation: tyba-flow 2.4s linear infinite; /* mockup: .flow-live */
 }
 /* Modificador de espessura, e não uma utilitária do Tailwind: `.tyba-flow-line`
    fixa `height` fora de camada, e utilitária de mesma especificidade em @layer
@@ -464,10 +481,68 @@ samp {
 }
 @keyframes tyba-flow {
   from { background-position: 0% 0; }
-  to { background-position: -200% 0; }
+  to { background-position: 200% 0; }
+}
+/* O ponto vivo do mockup (.pulse): 1 → .45 em 1,6s. */
+@keyframes tyba-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+.tyba-pulse {
+  animation: tyba-pulse 1.6s ease-in-out infinite;
+}
+/* "Em andamento" no cartão da sessão: o meio círculo pinta um lado, depois o
+   outro, alternando — o movimento é o sinal de que está rodando. */
+@keyframes tyba-half-flip {
+  0%, 49.9% { transform: scaleX(1); }
+  50%, 100% { transform: scaleX(-1); }
+}
+.tyba-half-flip {
+  animation: tyba-half-flip 1.2s steps(1, end) infinite;
 }
 @media (prefers-reduced-motion: reduce) {
-  .tyba-flow-line--live { animation: none; }
+  .tyba-flow-line--live,
+  .tyba-pulse,
+  .tyba-half-flip { animation: none; }
+}
+
+/* Esqueleto de carregamento (feature carregamento): a forma final do que vai
+   chegar, num véu do texto do tema — derivado, vale nos 18 temas, claro e
+   escuro. O brilho corre devagar; parado em reduzir movimento. */
+.tyba-skeleton {
+  display: inline-block;
+  flex: none;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--tyba-text) 6%, transparent) 0%,
+    color-mix(in srgb, var(--tyba-text) 11%, transparent) 50%,
+    color-mix(in srgb, var(--tyba-text) 6%, transparent) 100%
+  );
+  background-size: 200% 100%;
+  animation: tyba-skeleton 1.6s ease-in-out infinite;
+}
+@keyframes tyba-skeleton {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
+}
+/* Progresso numérico (só quando o core sabe o total): trilho no véu, o
+   filamento enchendo. Contorno nenhum, barra inteira — nunca um lado só. */
+.tyba-load-bar {
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--tyba-text) 6%, transparent);
+}
+.tyba-load-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--tyba-filament);
+  transition: width 200ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tyba-skeleton { animation: none; }
+  .tyba-load-bar > span { transition: none; }
 }
 
 @keyframes tyba-pop-in {
@@ -670,6 +745,120 @@ samp {
 }
 .files-markdown tbody tr:nth-child(even) {
   background: color-mix(in srgb, var(--tyba-text) 3%, transparent);
+}
+
+/* Busca das Configurações: a linha encontrada acende por um instante. */
+.tyba-setting-flash {
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--tyba-green) 12%, transparent);
+  transition: background 0.6s ease;
+}
+
+/* Configurações: o título de cada grupo corre num filete até a borda, como
+   nas outras telas cheias — é ele que separa os grupos, não uma caixa. */
+.tyba-settings .tyba-label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.tyba-settings .tyba-label::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--tyba-border-soft);
+}
+
+/* ⌘ (Ctrl fora do mac) apertado sobre um link do terminal: mão, como no Warp.
+   Por cima do cursor do xterm, que com o mouse tracking do programa é o padrão. */
+.tyba-link-armed,
+.tyba-link-armed .xterm,
+.tyba-link-armed .xterm * {
+  cursor: pointer !important;
+}
+
+/* ---------- Vidro v2 · janela (quadro PropostaClaro, validado 26/10) ----------
+   Estrutura dos dois temas; o material sai dos tokens --tyba-glass-*, que
+   são vidro só no claro do TYBA e caem nas superfícies de sempre no resto.
+   campo (.tyba-aurora) → janela (.tyba-window) → seção (.tyba-section:
+   barra, lateral, Inbox) → peça (.tyba-piece: terminal, composer, busca).
+   Flutuante (padrão): a janela solta do campo, 14px em volta e raio 14.
+   Encostado (`data-window="docked"` no root): colada nas bordas, sem raio. */
+.tyba-window {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 14px;
+  padding: 8px;
+  min-height: 0;
+  flex: 1;
+  border-radius: 14px;
+  background: var(--tyba-glass-window);
+  box-shadow: var(--tyba-lens), var(--tyba-lens-shadow);
+}
+.tyba-window::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  backdrop-filter: blur(30px) saturate(150%);
+  -webkit-backdrop-filter: blur(30px) saturate(150%);
+}
+[data-window='docked'] .tyba-window {
+  margin: 0;
+  border-radius: 0;
+}
+.tyba-section {
+  border-radius: 10px;
+  background: var(--tyba-glass-section);
+  box-shadow: var(--tyba-lens);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+}
+.tyba-bar {
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+}
+.tyba-piece {
+  border-radius: 10px;
+  background: var(--tyba-glass-piece);
+  box-shadow: var(--tyba-lens), var(--tyba-piece-shadow);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+}
+/* Grupo de botões (ícones do painel, trilho): seção com fio claro por dentro;
+   o aceso é a pastilha quase opaca. */
+.tyba-segment {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--tyba-glass-section);
+  box-shadow: inset 0 0 0 1px var(--tyba-glass-rim);
+}
+.tyba-pill-on {
+  background: var(--tyba-glass-active);
+  box-shadow: var(--tyba-pill-on);
+}
+/* `html` e não `:root`: o bloco `:root` é um só (themeFrame.test). */
+html {
+  --tyba-piece-shadow: 0 0 transparent;
+  --tyba-glass-rim: var(--tyba-border);
+  --tyba-pill-on: var(--tyba-edge);
+}
+[data-theme='light']:not([data-imported]) {
+  --tyba-glass-rim: rgba(255, 255, 255, 0.6);
+  --tyba-pill-on: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 1px 2px rgba(20, 20, 58, 0.04), 0 8px 24px -12px rgba(20, 20, 58, 0.14);
+}
+/* No claro a sans do quadro no cromo; o mono segue em tudo que é de máquina. */
+[data-theme='light']:not([data-imported]) {
+  --tyba-piece-shadow: 0 1px 2px rgba(20, 20, 58, 0.04), 0 8px 24px -12px rgba(20, 20, 58, 0.14);
+  --tyba-font-ui: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+[data-theme='light']:not([data-imported]) .tyba-aurora {
+  background: var(--tyba-field);
 }
 '''
 

@@ -2,11 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowRight, CheckCircle, Warning, XCircle } from "@phosphor-icons/react";
 
+import { askingText, visibleAsk } from "@/lib/asking";
+
+import { Banner } from "@/components/ui/banner";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { PLATE, PLATE_FLOAT, PLATE_LINE } from "@/components/plate";
 import {
   Toast,
   ToastAction,
+  ToastClose,
   ToastDescription,
   ToastProvider,
   ToastTitle,
@@ -14,17 +19,23 @@ import {
 } from "@/components/ui/toast";
 import {
   OPEN_LATEST_SESSION_COMBO,
-  comboKeys,
   comboOf,
 } from "@/lib/keys";
 import { RISK_DOT, RISK_LABEL, approvalActions, decideApproval } from "@/lib/notifications";
+import { toastIsPointerOnly } from "@/lib/approvalPanel";
 import {
+  agentAsks,
+  agentsDrawerTab,
+  dismissAsk,
+  focusSession,
+  onAgentAsks,
   onApprovalRequested,
   onApprovalResolved,
   onSessionTunnels,
   openTunnelsPanel,
   resolveApproval,
   sessionMarkSeen,
+  type AgentAsk,
   type ApprovalDecision,
   type ApprovalRequest,
   type Session,
@@ -38,6 +49,8 @@ import {
 } from "@/lib/toastQueue";
 
 const AUTO_DISMISS_MS = 8000;
+// Toast é placa da opção G, quase opaca (passa por cima do terminal).
+const TOAST_PLATE = `${PLATE} ${PLATE_LINE} ${PLATE_FLOAT}`;
 const TURN_END_SETTLE_MS = 2500;
 
 interface OutcomeToast {
@@ -86,6 +99,14 @@ interface Props {
   // conjunto via hiddenApprovalIds (lib/notifications); ver também
   // visibleApprovalToasts em lib/toastQueue.
   hiddenApprovalIds: ReadonlySet<number>;
+  /** Distância da borda direita para a pilha de cards. Com a superfície de
+   * agentes aberta, a pilha anda para a esquerda dela em vez de cobri-la. */
+  viewportRightPx?: number;
+  /** Sessões de shell com um claude/codex digitado rodando: o fim de turno
+   * delas avisa igual ao do agente gerenciado. */
+  typedAgentSessions: ReadonlySet<SessionId>;
+  /** Nome da sessão como a barra lateral mostra; `null` cai no título. */
+  sessionLabel: (sessionId: SessionId) => string | null;
 }
 
 export function NotificationToaster({
@@ -95,6 +116,9 @@ export function NotificationToaster({
   onDismissAgentReady,
   onGoToSession,
   hiddenApprovalIds,
+  viewportRightPx,
+  typedAgentSessions,
+  sessionLabel,
 }: Props) {
   const { t } = useTranslation();
   const [toasts, setToasts] = useState<ApprovalToastItem[]>([]);
@@ -115,6 +139,9 @@ export function NotificationToaster({
     });
 
   const [outcomes, setOutcomes] = useState<OutcomeToast[]>([]);
+  // Fatia 5: os pedidos de permissão em aberto, como o core os guarda. O card
+  // mostra o mais antigo fora da tela; só o clique no "Ir" troca de pane.
+  const [asks, setAsks] = useState<AgentAsk[]>([]);
   const outcomeTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const settleTimers = useRef(new Map<SessionId, ReturnType<typeof setTimeout>>());
   const prevStates = useRef(
@@ -123,6 +150,8 @@ export function NotificationToaster({
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const activeSessionRef = useRef(activeSessionId);
+  const typedAgentsRef = useRef(typedAgentSessions);
+  typedAgentsRef.current = typedAgentSessions;
   activeSessionRef.current = activeSessionId;
 
   const dismissOutcome = (key: string) => {
@@ -147,7 +176,8 @@ export function NotificationToaster({
 
   useEffect(() => {
     for (const session of sessions) {
-      if (session.kind.type !== "agent") continue;
+      const managed = session.kind.type === "agent";
+      if (!managed && !typedAgentsRef.current.has(session.id)) continue;
       const status = session.status;
       const prev = prevStates.current.get(session.id);
       const next = status.state;
@@ -181,7 +211,10 @@ export function NotificationToaster({
         setTimeout(() => {
           settleTimers.current.delete(session.id);
           const latest = sessionsRef.current.find((s) => s.id === session.id);
-          if (latest?.status.state !== "idle" || !latest.attention) return;
+          // `attention` só existe na sessão gerenciada; no claude digitado o
+          // turno fechado já é o sinal.
+          if (latest?.status.state !== "idle") return;
+          if (managed && !latest.attention) return;
           if (!document.hasFocus() || activeSessionRef.current === session.id) {
             return;
           }
@@ -207,6 +240,12 @@ export function NotificationToaster({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessions]);
+
+  const ask = visibleAsk(
+    asks,
+    activeSessionId,
+    new Set(sessions.map((s) => s.id)),
+  );
 
   useEffect(() => {
     const pending = settleTimers.current;
@@ -305,6 +344,12 @@ export function NotificationToaster({
         });
       }),
     );
+    track(onAgentAsks(setAsks));
+    void agentAsks()
+      .then((list) => {
+        if (!disposed) setAsks(list);
+      })
+      .catch(() => {});
     track(
       onApprovalRequested((request) => {
         setToasts((prev) => addApprovalToast(prev, request));
@@ -346,7 +391,9 @@ export function NotificationToaster({
   const visibleToasts = visibleApprovalToasts(toasts, hiddenApprovalIds);
 
   const sessionTitle = (id: SessionId) =>
-    sessions.find((s) => s.id === id)?.title ?? id.slice(0, 8);
+    sessionLabel(id) ??
+    sessions.find((s) => s.id === id)?.title ??
+    id.slice(0, 8);
 
   const decide = (
     request: ApprovalRequest,
@@ -371,13 +418,62 @@ export function NotificationToaster({
 
   return (
     <ToastProvider swipeDirection="right" duration={Infinity}>
-      {visibleToasts.map(({ id, approval }) => (
+      {visibleToasts.map(({ id, approval }) =>
+        toastIsPointerOnly(approval) ? (
+        // Vermelho não se decide daqui (R4, CA-10): o toast só aponta para a
+        // sessão, onde o painel mostra o texto inteiro. Some sozinho quando o
+        // painel da sessão entra na tela (hiddenApprovalIds).
+        <Toast
+          className={TOAST_PLATE}
+          key={id}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) dismiss(id);
+          }}
+        >
+          <div className="flex items-start gap-2">
+            <span
+              role="img"
+              aria-label={t(RISK_LABEL[approval.risk])}
+              className={`mt-1 size-1.5 shrink-0 rounded-full ${RISK_DOT[approval.risk]}`}
+            />
+            <div className="min-w-0 flex-1">
+              <ToastTitle>
+                {t("approvalToastPointer", {
+                  session: sessionTitle(approval.session_id),
+                })}
+              </ToastTitle>
+              <ToastDescription>
+                <code className="block truncate font-mono text-xs">
+                  {approval.command}
+                </code>
+              </ToastDescription>
+              <span className="mt-1 inline-flex items-center gap-1 rounded-full bg-tyba-red-tint px-2 py-0.5 text-[10px] font-medium text-tyba-red">
+                <Warning size={10} weight="bold" />
+                {t("redAction")}
+              </span>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <ToastAction altText={t("notificationGoToSession")} asChild>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onGoToSession(approval.session_id)}
+                    className="h-6 rounded-[6px] px-2.5 text-[11px]"
+                  >
+                    {t("notificationGoToSession")}
+                    <ArrowRight aria-hidden="true" size={12} weight="bold" />
+                  </Button>
+                </ToastAction>
+              </div>
+            </div>
+          </div>
+        </Toast>
+        ) : (
         // `open` fixo: o toast de aprovação só sai quando o pedido é decidido
         // (aqui, no Inbox ou na fila). O Radix fecha toast em Esc no documento
         // INTEIRO e em swipe — e Esc é a tecla de interromper o agente no
         // terminal. Fechado assim, o pedido ficava pendente sem toast, visível
         // só no Inbox.
-        <Toast key={id} open>
+        <Toast className={TOAST_PLATE} key={id} open>
           <div className="flex items-start gap-2">
             <span
               role="img"
@@ -434,7 +530,7 @@ export function NotificationToaster({
                       size="sm"
                       variant={action.id === "approve" ? "default" : "outline"}
                       onClick={onClick}
-                      className={`h-6 rounded-[4px] px-2.5 text-[11px] ${
+                      className={`h-6 rounded-[6px] px-2.5 text-[11px] ${
                         action.id === "approve"
                           ? isConfirmApprove
                             ? "bg-tyba-red text-white hover:bg-tyba-red/90"
@@ -472,7 +568,7 @@ export function NotificationToaster({
                     <Button
                       size="sm"
                       onClick={() => decide(approval, "denied", feedback)}
-                      className="h-6 rounded-[4px] px-2.5 text-[11px]"
+                      className="h-6 rounded-[6px] px-2.5 text-[11px]"
                     >
                       {t("denyAndTell")}
                     </Button>
@@ -483,7 +579,7 @@ export function NotificationToaster({
                         setFeedbackFor(null);
                         setFeedback("");
                       }}
-                      className="h-6 rounded-[4px] px-2.5 text-[11px] text-tyba-text-muted"
+                      className="h-6 rounded-[6px] px-2.5 text-[11px] text-tyba-text-muted"
                     >
                       {t("cancel")}
                     </Button>
@@ -493,9 +589,11 @@ export function NotificationToaster({
             </div>
           </div>
         </Toast>
-      ))}
+        ),
+      )}
       {Object.entries(failedTunnels).map(([id, f]) => (
         <Toast
+          className={TOAST_PLATE}
           key={`tunnel:${id}`}
           onOpenChange={(nextOpen) => {
             if (!nextOpen) dismissTunnel(id);
@@ -518,7 +616,7 @@ export function NotificationToaster({
                     void openTunnelsPanel(f.sessionId).catch(() => {});
                     dismissTunnel(id);
                   }}
-                  className="h-6 rounded-[4px] px-2.5 text-[11px]"
+                  className="h-6 rounded-[6px] px-2.5 text-[11px]"
                 >
                   {t("tunnelFailedAction")}
                 </Button>
@@ -528,7 +626,7 @@ export function NotificationToaster({
                   size="sm"
                   variant="outline"
                   onClick={() => dismissTunnel(id)}
-                  className="h-6 rounded-[4px] px-2.5 text-[11px] text-tyba-text-muted"
+                  className="h-6 rounded-[6px] px-2.5 text-[11px] text-tyba-text-muted"
                 >
                   {t("dismiss")}
                 </Button>
@@ -540,6 +638,7 @@ export function NotificationToaster({
 
       {agentReadySessionIds.map((sessionId) => (
         <Toast
+          className={TOAST_PLATE}
           key={`agent-ready:${sessionId}`}
           onOpenChange={(nextOpen) => {
             if (!nextOpen) dismissAgentReady(sessionId);
@@ -558,7 +657,7 @@ export function NotificationToaster({
                   size="sm"
                   variant="outline"
                   onClick={() => dismissAgentReady(sessionId)}
-                  className="h-6 rounded-[4px] px-2.5 text-[11px] text-tyba-text-muted"
+                  className="h-6 rounded-[6px] px-2.5 text-[11px] text-tyba-text-muted"
                 >
                   {t("dismiss")}
                 </Button>
@@ -567,31 +666,76 @@ export function NotificationToaster({
           </div>
         </Toast>
       ))}
+      {ask && (
+        <Toast
+          className={`${TOAST_PLATE} overflow-hidden rounded-[10px] p-0`}
+          key={`asking:${ask.session_id}`}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) void dismissAsk(ask.session_id).catch(() => {});
+          }}
+        >
+          {/* A faixa de aviso do quadro Main (`Banner` warning): "codex
+              precisa de você", o que ele quer rodar e "Abrir". Sem atalho e
+              sem clique no card inteiro: um Enter ou um colar perdidos não
+              podem cair no prompt do agente. */}
+          <Banner
+            tone="warning"
+            title={t("askingTitle", { agent: ask.agent.toLowerCase() })}
+            className="pr-2"
+            action={
+              // Botão comum, não `ToastAction`: aquele fecha o toast, e
+              // fechar dispensa o pedido no core. "Abrir" só troca de pane;
+              // quem dispensa é o X.
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  void focusSession(ask.session_id).catch(() => {});
+                }}
+              >
+                <ArrowRight aria-hidden="true" />
+                {t("askingGo")}
+              </Button>
+            }
+            close={<ToastClose className="static shrink-0" />}
+          >
+            {(() => {
+              const status = sessions.find((x) => x.id === ask.session_id)?.status;
+              const hint = status?.state === "awaiting_input" ? status.hint : null;
+              return hint
+                ? t("askingWantsToRun", { command: hint })
+                : [askingText(ask, t), t("askingHelp", { agent: ask.agent })].join(". ");
+            })()}
+          </Banner>
+        </Toast>
+      )}
       {outcomes.map((outcome) => {
         const session = sessions.find((s) => s.id === outcome.sessionId);
         const branch = session?.worktree?.branch ?? null;
+        const turn = session?.last_turn ?? null;
         return (
           <Toast
+            className={TOAST_PLATE}
             key={outcome.key}
             onOpenChange={(nextOpen) => {
               if (!nextOpen) dismissOutcome(outcome.key);
             }}
           >
-            <div className="flex items-start gap-2">
+            {/* Quadro Main (`mk-toast`): ícone, título e o resumo do turno,
+                "Ver diff" e o X na mesma linha. O card inteiro leva à sessão. */}
+            <div
+              className="flex cursor-pointer items-center gap-3"
+              onClick={(event) => {
+                if ((event.target as HTMLElement).closest("button")) return;
+                dismissOutcome(outcome.key);
+                void sessionMarkSeen(outcome.sessionId).catch(() => {});
+                onGoToSession(outcome.sessionId);
+              }}
+            >
               {outcome.kind === "failed" ? (
-                <XCircle
-                  aria-hidden="true"
-                  size={16}
-                  weight="fill"
-                  className="mt-0.5 shrink-0 text-tyba-red"
-                />
+                <XCircle aria-hidden="true" size={20} className="shrink-0 text-tyba-red" />
               ) : (
-                <CheckCircle
-                  aria-hidden="true"
-                  size={16}
-                  weight="fill"
-                  className="mt-0.5 shrink-0 text-tyba-green"
-                />
+                <CheckCircle aria-hidden="true" size={20} className="shrink-0 text-tyba-green" />
               )}
               <div className="min-w-0 flex-1">
                 <ToastTitle>
@@ -599,55 +743,42 @@ export function NotificationToaster({
                     ? t("sessionFailedTitle")
                     : t("sessionTurnEndedTitle")}
                 </ToastTitle>
-                <ToastDescription>
+                <ToastDescription className="truncate">
                   {outcome.kind === "failed" && outcome.reason ? (
-                    <code className="block truncate font-mono text-xs">
-                      {outcome.reason}
-                    </code>
+                    <code className="font-mono text-xs">{outcome.reason}</code>
+                  ) : turn && turn.files_total > 0 ? (
+                    `${t("diffFilesSummary", { count: turn.files_total })} · +${turn.insertions} −${turn.deletions}`
                   ) : (
-                    <span className="flex min-w-0 flex-col gap-0.5">
-                      {outcome.summary && (
-                        <span className="line-clamp-2 text-xs text-tyba-text-muted">
-                          {outcome.summary}
-                        </span>
-                      )}
-                      {branch && (
-                        <span className="truncate font-mono text-[11px] text-tyba-text-faint">
-                          {branch}
-                        </span>
-                      )}
-                    </span>
+                    (outcome.summary ?? branch ?? sessionTitle(outcome.sessionId))
                   )}
                 </ToastDescription>
-                <div className="flex items-center gap-2">
-                  <SessionDeepLink
-                    label={sessionTitle(outcome.sessionId)}
+              </div>
+              {outcome.kind !== "failed" && turn && turn.files_total > 0 && (
+                <ToastAction altText={t("toastSeeDiff")} asChild>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="shrink-0 text-tyba-blue hover:text-tyba-blue"
                     onClick={() => {
                       dismissOutcome(outcome.key);
-                      void sessionMarkSeen(outcome.sessionId).catch(() => {});
                       onGoToSession(outcome.sessionId);
+                      void agentsDrawerTab(outcome.sessionId, "turn").catch(() => {});
                     }}
-                  />
-                  <span
-                    aria-label={t("openSessionShortcut")}
-                    className="ml-auto flex shrink-0 items-center gap-0.5"
                   >
-                    {comboKeys(OPEN_LATEST_SESSION_COMBO).map((key) => (
-                      <kbd
-                        key={key}
-                        className="rounded-[3px] border border-tyba-border bg-tyba-sunken px-1 py-0.5 font-mono text-[10px] leading-none text-tyba-text-faint"
-                      >
-                        {key}
-                      </kbd>
-                    ))}
-                  </span>
-                </div>
-              </div>
+                    {t("toastSeeDiff")}
+                  </Button>
+                </ToastAction>
+              )}
+              <ToastClose className="static shrink-0" />
             </div>
           </Toast>
         );
       })}
-      <ToastViewport />
+      <ToastViewport
+        style={
+          viewportRightPx != null ? { right: viewportRightPx } : undefined
+        }
+      />
     </ToastProvider>
   );
 }

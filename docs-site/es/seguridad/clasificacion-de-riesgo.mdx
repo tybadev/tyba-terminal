@@ -1,140 +1,75 @@
 ---
-title: "Clasificación de riesgo"
-description: "Todo comando del agente recibe un color antes de correr. Esta página lista exactamente qué cae en cada uno."
+title: "La baranda"
+sidebarTitle: "Baranda"
+description: "El agente corre libre, como en tu terminal. TYBA solo rechaza lo que no tiene vuelta atrás: push a main/master, merge y aprobación de PR, y apagar la protección."
 ---
 
-Antes de que cualquier herramienta del agente se ejecute, TYBA clasifica la acción en tres niveles. El color decide qué pasa: pasar de largo, esperarte, o ni siquiera ofrecerse.
+En TYBA, Claude Code y Codex corren **libres**: escritos en un panel o abiertos por TYBA, tienen el mismo poder que cualquier comando que corres en la shell. Quien pide permiso es **el propio agente**, en su prompt (el prompt nativo de Claude Code; el sandbox y la aprobación de Codex), una vez. TYBA no pregunta de nuevo, no clasifica comandos por color ni apila una jaula encima.
 
-<CardGroup cols={3}>
-  <Card title="Verde" icon="circle-check">
-    Pasa solo. Ni lo ves.
-  </Card>
-  <Card title="Amarillo" icon="circle-pause">
-    Te espera. Puede convertirse en "siempre" en esta sesión.
-  </Card>
-  <Card title="Rojo" icon="circle-alert">
-    Te espera. Nunca se convierte en "siempre".
-  </Card>
-</CardGroup>
+Lo que TYBA hace es **observar** (estado, historial de la conversación, subagentes, diff, el aviso cuando el agente te necesita) y mantener una **baranda fija** para lo que no tiene vuelta atrás.
 
-La regla de fondo es **en la duda, amarillo**. El verde es una lista cerrada, no una heurística — un comando que nadie previó no pasa solo.
+## Lo que ni siquiera se pregunta
 
-## Verde
+Estas acciones se **rechazan**, sin preguntar, en todo sistema. No hay configuración que las libere.
 
-La lista entera. No hay nada más:
-
-```
-ls   pwd   cat   grep   rg   head   tail   which   file   wc
-git status   git log   git diff   git show
-```
-
-<Warning>
-**Un build no es verde.** `cargo build`, `bun install`, `make` — todos amarillos, todos te esperan. Un build ejecuta scripts arbitrarios de las dependencias; la lista verde es solo lectura.
-</Warning>
-
-El verde se auto-aprueba **siempre**, sin opción de desactivarlo. No existe una configuración que fuerce a `cat` a pedir permiso.
-
-## Rojo
-
-| Qué | Regla exacta |
+| Acción | Cómo se rechaza |
 | --- | --- |
-| `sudo` | primer token |
-| `curl`, `wget` | primer token |
-| Pipe hacia un shell | `\| sh`, `\| bash`, `\|sh`, `\|bash` — en cualquier posición de la línea |
-| `rm` recursivo y forzado | flags que contengan `r`/`R` **y** `f`, en cualquier orden |
-| `chmod`, `chown` | primer token |
-| `git push` | `git` seguido de `push`, en cualquier posición |
-| `gh pr create` | los tres primeros tokens |
+| **Push a `main` o `master`** hecho por un agente | Por un hook `pre-push` de TYBA que toda sesión de agente recibe en su env (`core.hooksPath`). El hook ve el destino real del push, venga de donde venga. |
+| **Merge de PR/MR** (`gh pr merge`, `glab mr merge`, lo mismo por la API) | Por el texto del comando. |
+| **Aprobar PR/MR** (`gh pr review --approve`, lo mismo por la API) | Por el texto del comando. |
+| **Escribir en el branch por defecto por la API** (`gh api`, `curl`) | Por el texto del comando. |
+| **Merge, aprobación y escritura en el branch por defecto con una herramienta MCP** de GitHub o GitLab | Por el nombre de la herramienta, antes de que corra. |
+| **Apagar el hook** (`git push --no-verify`, `-c core.hooksPath=…`, tocar `GIT_CONFIG_*`, `env -i`) | Por el texto del comando. |
 
-Fíjate en el detalle del `rm`: `rm -rf`, `rm -fr` y `rm -r -f` son todos rojos. En cambio `rm archivo.txt` es **amarillo** — borrar un archivo dentro del worktree es trabajo normal de un agente.
+Tus propios hooks `pre-push` siguen valiendo: el de TYBA corre y encadena los tuyos.
 
-Y el pipe hacia un shell es lo que atrapa `curl ... | bash` incluso escrito de una forma en la que `curl` no es el primer token.
+Las mismas reglas aparecen, solo lectura, en **Settings → Security → Always on**, con la marca **Fixed**: no hay interruptor que buscar.
 
-## Salir del worktree lo pinta de rojo
+{/* PRINT: configuracoes-seguranca — Settings › Security en el tema claro: grupo "Always on" con las tres reglas marcadas "Fixed" y el grupo "How the agent runs" con "Free, like in your terminal"
+<Frame>![Settings › Security](/images/v2/configuracoes-seguranca.png)</Frame> */}
 
-Independientemente del comando, cualquier token que empiece con `/` o `~/` y resuelva **fuera del worktree de la sesión** escala a rojo:
+### Lo que apagaría la baranda también se rechaza
 
-```bash
-cat ~/.ssh/id_rsa        # cat es verde — esto es rojo
-```
+La parte de texto de la baranda llega por los hooks de la sesión del agente. Por eso, lo que apagaría esos hooks no levanta el agente:
 
-Las excepciones son las rutas de sistema que todo comando toca:
+- **Claude Code:** las flags `--bare`, `--safe-mode`, `--settings` y `--setting-sources`. Las variables `CLAUDE_CODE_SIMPLE` y `CLAUDE_CODE_SAFE_MODE` salen del env del panel.
+- **Codex:** `--disable`/`--enable` de una feature con `hooks` en el nombre, y `-c`/`--config` con una clave que empiece por `hooks`, `features.hooks` o `shell_environment_policy`, o que reemplace la tabla `features` entera.
+- **OpenCode** (en Orbit): `opencode --pure` y tocar `OPENCODE_PURE` u `OPENCODE_CONFIG_CONTENT`.
 
-```
-/bin   /sbin   /usr/bin   /usr/sbin   /dev/null
-```
+Ver [Agente iniciado en el shell](/es/agente/agente-en-el-shell).
 
-Por eso `cargo build 2> /dev/null` sigue siendo amarillo en vez de escalar.
+<Note>
+La baranda vale para el agente, no para ti. El push que **tú** escribes en tu shell, o haces desde la revisión de TYBA, sigue el camino normal.
+</Note>
 
-Lo mismo vale para la escritura: grabar dentro del worktree es verde; escaparse de él — por ruta absoluta, por `../`, o a través de un symlink que apunta hacia fuera — es rojo.
+## Dónde vale
 
-## Por herramienta
+- En todo `claude` y `codex` que corre en un panel de TYBA, escrito o abierto por él, y en lo que ellos abran.
+- En los agentes de [Orbit](/es/orbit/vision-general) (Claude Code, Codex y OpenCode), y en sus procesos e integraciones.
+- En la [CLI](/es/agente/cli): `tyba run` y `tyba send` rechazan lo mismo.
+- En un host SSH, depende de cómo se abrió la sesión: ver [El agente en el servidor](/es/ssh/agente-por-ssh).
 
-| Herramienta | Nivel |
+## Lo que la baranda no es
+
+Protege contra **errores**: el agente que, en medio de una tarea, decide publicar en main o hacer merge de su propio PR. **No** es una frontera contra un agente decidido a pasar: otro binario de git, borrar la carpeta de hooks, una credencial propia. Rechazar por texto de comando atrapa el comando escrito, no toda forma de llegar al mismo lugar.
+
+El resto (leer tus archivos, correr `rm`, acceder a la red) se decide en el prompt del propio agente, como sería fuera de TYBA.
+
+## Lo que TYBA todavía hace por ti
+
+| | |
 | --- | --- |
-| `Read`, `Glob`, `Grep`, `LS`, `NotebookRead`, `TodoRead`, `TodoWrite` | Verde |
-| `Bash` | Clasificado por el comando (tablas de arriba) |
-| `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | Verde en el worktree, rojo fuera |
-| `WebFetch`, `WebSearch` | **Rojo, siempre** |
-| Herramienta MCP (`mcp__*`) | Amarillo |
-| Desconocida | Amarillo |
-
-La red siempre es roja porque es el camino de salida: es por ahí por donde el contenido de tu disco se convertiría en una petición hacia fuera.
-
-En Codex, `apply_patch` se clasifica por la **peor ruta** que toca — un patch con diez archivos dentro del worktree y uno fuera es rojo.
-
-## Qué respondes
-
-Cuando algo te está esperando, TYBA notifica y la sesión queda bloqueada hasta la respuesta.
-
-<Tabs>
-<Tab title="Verde y amarillo">
-```
-[1] Yes   [2] Always   [3] No
-```
-</Tab>
-<Tab title="Rojo">
-```
-[1] Yes   [2] No
-```
-</Tab>
-</Tabs>
-
-**El rojo no tiene "Always".** No es la interfaz escondiendo el botón — el core se niega a memorizar cualquier rojo, así que no hay camino para que esa combinación exista.
-
-Al denegar, puedes escribir el motivo. El texto va al agente como razón del rechazo, y él suele intentar otro camino en vez de insistir.
-
-## Qué significa realmente "Always"
-
-<Warning>
-"Always" es **de esta sesión** y **de este comando exacto**. Nada de eso va al disco.
-</Warning>
-
-- Vale mientras la sesión viva. Cerraste, murió.
-- Casa con la cadena exacta: liberar `cargo test` **no** libera `cargo test --release`.
-- Nunca acepta un rojo.
-
-Hoy no existe un "permitir siempre" persistente entre sesiones.
-
-## Qué ni siquiera llega a preguntarse
-
-```bash
-git push origin main
-```
-
-Un push del agente a `main` o `master` es **rechazado por el core**. No se convierte en un pedido de aprobación, no aparece en el inbox, no tiene botón. El agente recibe el error directo:
-
-```
-recusado pelo core: push para main/master nunca é permitido
-```
-
-El rechazo entiende las variantes — `HEAD:main`, `+main` y similares caen en la misma regla.
-
-## Fail-closed
-
-Si la sesión muere con pedidos pendientes, todos se vuelven **denegados**. Si el canal de aprobación se rompe, el valor por defecto es **denegar**. No hay camino en el que el fallo de la infraestructura se convierta en permiso.
+| **Avisa** | Pedidos de permiso, preguntas y fines de turno se vuelven avisos del sistema e ítems en el Inbox, con **Go** al panel. Respondes en el prompt del agente. En macOS, la notificación de un pedido de permiso tiene **Deny**, que manda `Esc` al prompt si todavía está abierto. Aprobar, solo en la terminal. |
+| **Redacta** | Claves, tokens y JWT salen enmascarados antes de que cualquier historial o notificación vaya a la base local. |
+| **Termina de verdad** | Cerrar una sesión mata su grupo de procesos entero, no solo el primero. |
 
 ## Ver también
 
-- [Plataformas](/es/seguridad/plataformas) — lo que el sandbox garantiza en cada sistema
-- [Configuración del repositorio](/es/referencia/config-de-repo) — el entorno que el agente recibe
+<CardGroup cols={2}>
+  <Card title="Plataformas" icon="monitor" href="/es/seguridad/plataformas">
+    Qué cambia entre macOS, Linux y Windows.
+  </Card>
+  <Card title="El agente en el servidor" icon="server" href="/es/ssh/agente-por-ssh">
+    La baranda en un host SSH.
+  </Card>
+</CardGroup>

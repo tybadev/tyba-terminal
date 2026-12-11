@@ -1,0 +1,68 @@
+---
+title: "Design Mode"
+description: "Marca la página del nodo Browser (un elemento, una caja, una flecha, un texto) y manda el recorte con tus notas al agente."
+---
+
+"Ese botón está desalineado" es fácil de ver y tedioso de describir. En el Design Mode señalas en la propia página, escribes una nota en cada marca y mandas todo al agente de una vez: una imagen con las marcas dibujadas y el texto de cada una.
+
+{/* PRINT: orbit-design-mode — un nodo Browser en Design Mode sobre http://localhost:3000/checkout, *page paused at 14:32*, tres marcas (un elemento botón "Pagar", una caja y una flecha) con sus notas en la lista al lado y el botón **Send to agent**
+<Frame>![Un nodo Browser en Design Mode con tres marcas](/images/v2/orbit-design-mode.png)</Frame> */}
+
+## Entrar
+
+Selecciona un nodo **Browser** con la página abierta y presiona `⌘⇧D` (`Ctrl+Shift+D` en Windows y Linux), o haz clic en **Mark** en el nodo.
+
+La página **se detiene**: TYBA toma una captura y marcas encima de ella. El nodo muestra *"page paused at 14:32"* hasta que salgas. Por eso el Design Mode necesita el navegador nativo del sistema, y no abre sin una página cargada o con una dirección rechazada.
+
+## Marcar
+
+| Herramienta | Tecla | Marca |
+| --- | --- | --- |
+| **Element** | `E` | El elemento clicado, con tipo, nombre y selector. |
+| **Box** | `C` | Un área arrastrada. |
+| **Arrow** | `S` | Una flecha hasta un elemento o un punto. |
+| **Text** | `T` | Una nota suelta en un punto de la página. |
+
+Cada marca recibe una nota (hasta 300 caracteres). Hasta **9 marcas** por recorte.
+
+| Tecla | Qué hace |
+| --- | --- |
+| `1`…`9` | Elige la marca. |
+| `⌫` | Borra la marca elegida. |
+| `⌘Z` / `Ctrl+Z` | Deshacer. |
+| `⌘↵` / `Ctrl+↵` | **Send to agent**. |
+| `Esc` | Sale. Con marcas, pregunta antes: **Discard** o **Keep marking**. |
+
+Las marcas no se guardan: viven solo mientras estás en el modo.
+
+## Mandar
+
+**Send to agent** pone el recorte en el [compositor](/es/orbit/compositor) del destino (*"clip in …'s draft"*). Todavía escribes el pedido y lo envías desde ahí.
+
+El destino por defecto es el agente que controla el navegador (el último que usó la página). Sin él, el primero conectado por **controls**; sin ninguno, el último agente al que le escribiste; si no, eliges en **To**. Cambiar el destino en **To** se lleva el recorte.
+
+El recorte tiene dos partes:
+
+- **la imagen** de la página visible, con las marcas dibujadas. Por encima de 8 MB, TYBA ofrece mandar **solo el área de las marcas**;
+- **el texto**: la url, y el tipo, el nombre y el selector de cada elemento, con tus notas.
+
+La imagen se graba en `<carpeta del grafo>/.tyba/recortes/` solo al enviar, con un `.gitignore` que la deja fuera de git.
+
+<Note>
+Solo Claude Code recibe la imagen. A Codex y OpenCode les llegan solo las notas, y el compositor avisa: *"… can't see images: only the notes go"*.
+</Note>
+
+## Lo que nunca sale en la imagen
+
+Campos de contraseña, datos de tarjeta, códigos de un solo uso y cualquier valor que detecte la redacción salen **cubiertos** en la imagen, y redactados en el texto. Un frame de otro origen sale cubierto entero. Si el texto visible de la página tiene algo sensible, el compositor avisa antes de enviar.
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="Compositor" icon="message-square" href="/es/orbit/compositor">
+    Dónde llega el recorte y desde dónde sale.
+  </Card>
+  <Card title="Orbit" icon="orbit" href="/es/orbit/vision-general">
+    El nodo Browser y los demás nodos.
+  </Card>
+</CardGroup>

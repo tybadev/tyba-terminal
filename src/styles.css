@@ -17,10 +17,13 @@
   --tyba-bg: #050505;             /* fundo do app */
   --tyba-surface: #0a0a0b;        /* painéis, sidebar */
   --tyba-raised: #0f0f10;         /* cards, inputs */
-  --tyba-overlay: #161617;        /* dropdowns, dialogs, tooltips */
+  --tyba-overlay: #0f0f10;        /* dropdowns, dialogs, tooltips (mockup Comparar) */
   --tyba-border: rgba(255, 255, 255, 0.07);        /* borda = luz, não cinza */
   --tyba-border-strong: rgba(255, 255, 255, 0.16); /* foco/hover */
-  --tyba-sunken: #000000;         /* área do terminal: preto absoluto */
+  /* Área do terminal: preto absoluto sobre o #050505 do bg (BLACKOUT).
+     O cromo não projeta sombra (`lift-cast` 0); quem separa o terminal
+     do cromo é a aresta de luz (`lift-edge` / `divider-line`). */
+  --tyba-sunken: #000000;
   /* Contorno do cartão de bloco.
      Própria, e não `--tyba-border`: o cartão vive sobre o sunken, que em vários
      temas é preto absoluto, e ali a borda comum rende 1,12:1 — some, e o que
@@ -31,8 +34,15 @@
   /* ---------- Texto ---------- */
   --tyba-text: #f5f5f6;
   --tyba-text-muted: #9fa0a6;
-  --tyba-text-faint: #5f6066;
+  /* #5f6066 nos mockups reprova AA (≈3,2:1); #7a7b81 é o mais perto que passa
+     4,5:1 sobre #000/#050505/#0a0a0b/#0f0f10 (2026-10-13). */
+  --tyba-text-faint: #7a7b81;
   --tyba-text-inverse: #050505;
+  /* Fantasma: o resto sugerido do comando, placeholder fora de foco e o ponto
+     de sessão parada (mockups: #3a3a3f no escuro, #c4c4cc no claro).
+     Derivado do faint rumo ao fundo, para todo tema ganhar o seu. */
+  --tyba-ghost-mix: 58%;
+  --tyba-text-ghost: color-mix(in srgb, var(--tyba-text-faint) var(--tyba-ghost-mix), var(--tyba-bg));
 
   /* ---------- Acentos da marca ---------- */
   --tyba-green: #7cc544;          /* terminal, sucesso, "ativo" */
@@ -43,15 +53,26 @@
   --tyba-blue: #4c7df0;           /* git, links, informação */
   --tyba-cyan: #2dd4bf;           /* workspaces, conexões */
   --tyba-red: #f0503c;            /* erro, destrutivo — uso restrito */
+  /* Preenchimento (ponto de status, filete): no escuro é o próprio acento;
+     o claro separa o tom vivo do tom de texto (mockup PropostaClaro). */
+  --tyba-green-fill: var(--tyba-green);
+  --tyba-amber-fill: var(--tyba-amber);
+  --tyba-red-fill: var(--tyba-red);
+  /* Diff: fundo a 9% e texto tingido. Fórmula para qualquer tema; o TYBA
+     (escuro e claro) usa os literais dos mockups Diff/GitPR, abaixo. */
+  --tyba-diff-add-bg: color-mix(in srgb, var(--tyba-green) 9%, transparent);
+  --tyba-diff-del-bg: color-mix(in srgb, var(--tyba-red) 9%, transparent);
+  --tyba-diff-add-text: color-mix(in srgb, var(--tyba-green) 45%, var(--tyba-text));
+  --tyba-diff-del-text: color-mix(in srgb, var(--tyba-red) 45%, var(--tyba-text));
 
   /* ---------- Knobs de intensidade (por tema) ----------
      Temas light contêm a luz: tints/glows mais discretos. */
-  --tyba-tint-alpha: 14%;         /* fundos de badge/status */
-  --tyba-glow-size: 12px;
-  --tyba-glow-alpha: 55%;         /* o preto puro pede luz mais forte */
+  --tyba-tint-alpha: 12%;         /* fundos de badge/status (mockups: 0,12) */
+  --tyba-glow-size: 8px;          /* mockups: 0 0 8px a 60% */
+  --tyba-glow-alpha: 60%;         /* o preto puro pede luz mais forte */
   --tyba-halo-alpha: 12%;
   --tyba-selection-alpha: 30%;
-  --tyba-glass-alpha: 55%;
+  --tyba-glass-alpha: 72%;        /* sidebar do mockup: rgba(10,10,11,.72) */
 
   /* ---------- Papéis semânticos ---------- */
   --tyba-primary: var(--tyba-green);
@@ -61,14 +82,15 @@
   --tyba-danger: var(--tyba-red);
   --tyba-info: var(--tyba-blue);
 
-  /* Tints translúcidos (fundos de badge/status) — derivados */
-  --tyba-green-tint: color-mix(in srgb, var(--tyba-green) var(--tyba-tint-alpha), transparent);
-  --tyba-amber-tint: color-mix(in srgb, var(--tyba-amber) var(--tyba-tint-alpha), transparent);
+  /* Tints translúcidos (fundos de badge/status) — derivados; do tom vivo
+     quando há (`*-fill`), como no mockup PropostaClaro */
+  --tyba-green-tint: color-mix(in srgb, var(--tyba-green-fill) var(--tyba-tint-alpha), transparent);
+  --tyba-amber-tint: color-mix(in srgb, var(--tyba-amber-fill) var(--tyba-tint-alpha), transparent);
   --tyba-magenta-tint: color-mix(in srgb, var(--tyba-magenta) var(--tyba-tint-alpha), transparent);
   --tyba-violet-tint: color-mix(in srgb, var(--tyba-violet) var(--tyba-tint-alpha), transparent);
   --tyba-blue-tint: color-mix(in srgb, var(--tyba-blue) var(--tyba-tint-alpha), transparent);
   --tyba-cyan-tint: color-mix(in srgb, var(--tyba-cyan) var(--tyba-tint-alpha), transparent);
-  --tyba-red-tint: color-mix(in srgb, var(--tyba-red) var(--tyba-tint-alpha), transparent);
+  --tyba-red-tint: color-mix(in srgb, var(--tyba-red-fill) var(--tyba-tint-alpha), transparent);
   --tyba-neutral-tint: color-mix(in srgb, var(--tyba-text-faint) var(--tyba-tint-alpha), transparent);
 
   /* Seleção de texto — derivada da primária */
@@ -92,6 +114,54 @@
      Aresta iluminada no topo de cada superfície + verniz vertical:
      é isso que separa as camadas, não cinzas mais claros. */
   --tyba-edge: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+
+  /* ---------- Vidro v2 (material do claro; neutro nos outros) ----------
+     Regra: lente no que flutua, papel no que se lê. Fora do claro do TYBA
+     estes tokens caem nas superfícies de sempre, então usá-los não muda
+     nada no escuro nem nos temas importados. */
+  --tyba-field: var(--tyba-bg);                   /* o que fica atrás do vidro */
+  --tyba-glass-window: var(--tyba-glass-bg);      /* a janela inteira */
+  --tyba-glass-section: var(--tyba-glass-bg);     /* lateral, peça da tela */
+  --tyba-statusbar-bg: var(--tyba-glass-section); /* rodapé da coluna do terminal */
+  --tyba-glass-piece: var(--tyba-raised);         /* faixa, cápsula, campo */
+  --tyba-glass-float: var(--tyba-overlay);        /* pílula, gaveta, popover */
+  --tyba-glass-active: var(--tyba-raised);        /* item ativo */
+  --tyba-lens: var(--tyba-edge);                  /* aresta do que flutua */
+  --tyba-lens-shadow: var(--tyba-shadow-md);
+  /* Opção G: o fio que separa as peças coladas, e o papel do terminal —
+     acrílico no TYBA, o sunken de sempre nos temas importados. `paper-solid`
+     é a mesma cor opaca, para faixa fixa por cima de texto que rola. */
+  --tyba-line: var(--tyba-border);
+  --tyba-paper: var(--tyba-sunken);
+  --tyba-paper-solid: var(--tyba-sunken);
+  /* Aba acesa (ícone do header, mockup PainelGit): tinta e brilho na cor
+     da área — `currentColor`, então quem pinta é a classe de texto da área.
+     A luz é estado: só o aceso usa. */
+  --tyba-lit-bg: color-mix(in srgb, currentColor 12%, transparent);
+  --tyba-lit-glow: 0 0 10px color-mix(in srgb, currentColor 25%, transparent);
+  /* Linha selecionada/elevada numa lista (painéis laterais). */
+  --tyba-row-raised: var(--tyba-edge);
+  /* Fundo do painel lateral de 380px: a superfície chapada no escuro. */
+  --tyba-panel-bg: var(--tyba-surface);
+  /* Contorno do que SOBE sobre o cromo (busca da sidebar, sessão ativa):
+     no escuro, a aresta de luz; no claro, a linha fina por dentro. */
+  --tyba-raised-ring: var(--tyba-edge);
+  /* Fundo do seletor segmentado do header (Terminal/Workspace). */
+  --tyba-segment-bg: var(--tyba-surface);
+  /* Filamento: o fio verde→ciano→violeta da aba e da sessão ativas.
+     Cheio de ponta a ponta (o `--tyba-flow-gradient` some nas pontas e
+     é o fio de quem EXECUTA). Dos acentos do tema: theme-aware. */
+  --tyba-filament: linear-gradient(90deg, var(--tyba-green), var(--tyba-cyan), var(--tyba-violet));
+  --tyba-filament-v: linear-gradient(180deg, var(--tyba-green), var(--tyba-cyan), var(--tyba-violet));
+  /* Divisória interna dos painéis: a linha fina, um tom mais quieta
+     (0,05 sobre 0,07 no mockup) — derivada, vale em todo tema. */
+  --tyba-border-soft: color-mix(in srgb, var(--tyba-border) 72%, transparent);
+  /* Contorno de campo (busca, mensagem de commit): 0,12 nos mockups —
+     entre a linha fina e a forte. Derivado: vale em todo tema. */
+  --tyba-border-field: color-mix(in srgb, var(--tyba-border-strong) 75%, transparent);
+  /* Hover/foco de item (lista, menu): véu do texto, aparece sobre qualquer
+     fundo — `raised` some sobre o overlay no escuro e sobre o branco no claro. */
+  --tyba-hover: color-mix(in srgb, var(--tyba-text) 6%, transparent);
   --tyba-sheen: linear-gradient(
     180deg,
     color-mix(in srgb, var(--tyba-raised) 97%, white),
@@ -102,8 +172,7 @@
      acentos, então cada tema ganha a sua sozinho */
   --tyba-aurora:
     radial-gradient(1100px 460px at 70% -12%, color-mix(in srgb, var(--tyba-violet) 8%, transparent), transparent 62%),
-    radial-gradient(800px 400px at 20% -10%, color-mix(in srgb, var(--tyba-cyan) 6%, transparent), transparent 60%),
-    radial-gradient(600px 340px at 45% -8%, color-mix(in srgb, var(--tyba-green) 4%, transparent), transparent 58%);
+    radial-gradient(800px 400px at 20% -10%, color-mix(in srgb, var(--tyba-cyan) 6%, transparent), transparent 60%);
 
   /* ---------- Gradiente-assinatura (constante da marca) ----------
      Não muda com o tema: é a assinatura do TYBA em qualquer pele. */
@@ -203,27 +272,16 @@
   --tyba-divider-r: inset -1px 0 0 0 var(--tyba-divider-line);
   --tyba-divider-l: inset 1px 0 0 0 var(--tyba-divider-line);
 
-  /* Separação por LUZ — o cromo da janela em vez de uma linha.
-     A doutrina do BLACKOUT ("quem separa é a luz, não o cinza") só vivia
-     nos overlays flutuantes; isto a traz para o shell.
-     Dois ingredientes, e a polaridade decide o peso de cada um:
-     - `edge`: a aresta que o plano da frente ilumina. É o que funciona no
-       escuro, e é quase nada sobre branco.
-     - `cast`: a sombra que ele projeta no plano de trás. É o que funciona
-       no claro, e é invisível sobre preto absoluto.
-     Por isso os dois convivem: cada tema usa o que a sua polaridade
-     permite, sem uma regra por tema.
-
-     O `cast` escuro é 0.30 e não 0.85, e a diferença não é gosto. "Invisível
-     sobre preto absoluto" só vale para o BLACKOUT, onde o `bg` é #050505 —
-     e ele foi o único esquema em que o valor foi conferido. Os outros doze
-     escuros têm fundo levantado (o `monokai-machine` chega a #2f2f2f), e ali
-     0.85 não sumia: a sombra de 16px caía sobre o conteúdo como uma FAIXA de
-     ~10px, não como separação. Na sidebar isso virou uma camada visível entre
-     ela e o terminal. Ver `themeFrame.test.ts`, que mede o salto na costura
-     em todos os esquemas — no escuro quem separa continua sendo o `edge`. */
-  --tyba-lift-edge: rgba(255, 255, 255, 0.06);
-  --tyba-lift-cast: rgba(0, 0, 0, 0.30);
+  /* Aresta do cromo (header, sidebar, rodapé). Era separação por LUZ:
+     `edge`, a aresta que o plano da frente ilumina, e `cast`, a sombra
+     que ele projeta no de trás. A interface virou CHAPADA em toda pele:
+     uma camada só, sem sombra caindo do cromo no conteúdo — com ela,
+     header e sidebar pareciam flutuar sobre um terminal afundado. Sobra
+     a aresta, na mesma linha fina do `--tyba-divider-line`; o `cast`
+     fica zerado e os blocos de esquema não o redeclaram. Ver
+     `themeFrame.test.ts`, que prende o zero em todo esquema. */
+  --tyba-lift-edge: rgba(255, 255, 255, 0.07);
+  --tyba-lift-cast: rgba(0, 0, 0, 0);
   --tyba-focus-ring: 0 0 0 2px var(--tyba-bg), 0 0 0 4px var(--tyba-green);
 
   /* ---------- Movimento ---------- */
@@ -246,7 +304,7 @@
   --secondary-foreground: var(--tyba-text);
   --muted: var(--tyba-raised);
   --muted-foreground: var(--tyba-text-muted);
-  --accent: var(--tyba-raised);
+  --accent: var(--tyba-hover);
   --accent-foreground: var(--tyba-text);
   --destructive: var(--tyba-red);
   --destructive-foreground: #ffffff;
@@ -275,50 +333,220 @@
 [data-theme$='light'] {
   color-scheme: light;
 
-  --tyba-bg: #f5f5f7;
-  --tyba-surface: #fbfbfd;
+  /* Claro A · Aurora (2026-10-12): base branca fria, a aurora tripla da
+     marca no topo do canvas, cromo de vidro branco e conteúdo branco. */
+  --tyba-bg: #fafbff;
+  --tyba-surface: #ffffff;         /* vidro a 62% (glass-alpha): a aurora passa */
   --tyba-raised: #ffffff;
   --tyba-overlay: #ffffff;
   --tyba-border: rgba(0, 0, 0, 0.07);        /* espelha o :root, invertido */
   --tyba-border-strong: rgba(0, 0, 0, 0.16);
-  --tyba-sunken: #ececf0;
+  /* Branco, e não um cinza abaixo do cromo: o terminal mais escuro que
+     sidebar e header, somado à sombra que os dois projetavam nele, lia
+     como um poço afundado. Conteúdo é a superfície mais clara; quem
+     separa é a linha. O xterm segue (`terminalTheme` lê este token). */
+  --tyba-sunken: #ffffff;
 
-  --tyba-text: #17171c;
+  --tyba-text: #121218;            /* mockups *Claro */
   --tyba-text-muted: #55555f;
-  --tyba-text-faint: #8b8b96;
+  /* #8b8b96 nos mockups reprova AA (≈3,1:1); #6c6c77 passa 4,5:1 sobre
+     branco, #fafbff e o tint violeta (2026-10-13). */
+  --tyba-text-faint: #6c6c77;
   --tyba-text-inverse: #ffffff;
+  --tyba-ghost-mix: 49%;
 
-  --tyba-green: #4e9622;
+  /* Acentos: dois tons por cor, como o mockup PropostaClaro. O token base é
+     o tom de TEXTO (passa AA); `*-fill` é o tom vivo de ponto e filete. */
+  --tyba-green: #3f7a1b;
   --tyba-lime: #6fae2e;
-  --tyba-amber: #c47c14;
-  --tyba-magenta: #d33d84;
+  --tyba-amber: #9a5f0c;
+  --tyba-magenta: #c23879;
   --tyba-violet: #7a4ce8;
   --tyba-blue: #3b66d6;
-  --tyba-cyan: #0f9d8c;
-  --tyba-red: #d6402e;
+  --tyba-cyan: #0c7c6f;
+  --tyba-red: #b5321f;
 
   --tyba-tint-alpha: 12%;
-  --tyba-glow-size: 10px;
+  --tyba-glow-size: 0px;          /* mockups *Claro: nenhum brilho */
   --tyba-glow-alpha: 28%;
+  /* Exceção: o ícone aceso brilha também no claro (quadro G, 10px a 28%). */
+  --tyba-icon-glow: 0 0 10px color-mix(in srgb, currentColor 28%, transparent);
   --tyba-halo-alpha: 10%;
   --tyba-selection-alpha: 25%;
-  --tyba-glass-alpha: 60%;
+  --tyba-glass-alpha: 62%;         /* mockup PropostaClaro */
 
-  /* No claro a aresta de luz não existe (branco sobre branco) e a
-     aurora volta a ser dupla e lavada */
+  /* No claro a aresta de luz não existe (branco sobre branco). A aurora
+     é a tripla da marca, mais presente que no escuro: sobre branco frio
+     ela é o único respiro de cor, e o cromo de vidro a deixa passar. */
   --tyba-edge: inset 0 1px 0 rgba(255, 255, 255, 0);
+  /* Claro: aba acesa sem brilho (só a tinta); linha elevada por sombra. */
+  --tyba-lit-glow: none;
+  --tyba-row-raised: 0 1px 2px rgba(0, 0, 0, 0.06);
+  /* No claro o painel é vidro: a aurora do canvas passa (mockup *Claro). */
+  --tyba-panel-bg: var(--tyba-glass-bg);
+  /* Claro: o que sobe é branco com a linha fina por dentro; o seletor
+     segmentado ganha o véu violeta (mockup PropostaClaro). */
+  --tyba-raised-ring: inset 0 0 0 1px var(--tyba-border);
+  --tyba-segment-bg: color-mix(in srgb, var(--tyba-violet) 9%, transparent);
+  /* Aurora tripla, derivada dos acentos do esquema. O claro do TYBA usa os
+     literais do mockup (bloco próprio, abaixo). */
   --tyba-aurora:
-    radial-gradient(900px 420px at 75% -10%, color-mix(in srgb, var(--tyba-cyan) 6%, transparent), transparent 60%),
-    radial-gradient(700px 380px at 15% -10%, color-mix(in srgb, var(--tyba-green) 5%, transparent), transparent 60%);
+    radial-gradient(1100px 460px at 70% -12%, color-mix(in srgb, var(--tyba-violet) 13%, transparent), transparent 62%),
+    radial-gradient(800px 400px at 20% -10%, color-mix(in srgb, var(--tyba-cyan) 11%, transparent), transparent 60%),
+    radial-gradient(600px 340px at 45% -8%, color-mix(in srgb, var(--tyba-green) 9%, transparent), transparent 58%);
 
   --tyba-shadow-sm: 0 1px 2px rgba(23, 23, 28, 0.08);
   --tyba-shadow-md: 0 4px 16px rgba(23, 23, 28, 0.1);
   --tyba-shadow-lg: 0 12px 40px rgba(23, 23, 28, 0.14);
   --tyba-divider-line: rgba(0, 0, 0, 0.07);
-  /* No claro a aresta iluminada é branco sobre branco: some. Sobra
-     metade da linha e a sombra fazendo o resto do trabalho. */
-  --tyba-lift-edge: rgba(0, 0, 0, 0.045);
-  --tyba-lift-cast: rgba(0, 0, 0, 0.16);
+  /* No claro o cromo é chapado: a aresta vira a mesma linha fina do
+     conteúdo e a sombra projetada sai. Com ela, header e sidebar
+     pareciam flutuar sobre um terminal afundado. */
+  --tyba-lift-edge: rgba(0, 0, 0, 0.07);
+  --tyba-lift-cast: rgba(0, 0, 0, 0);
+}
+
+/* Só o escuro do TYBA (sem data-theme). `data-imported` marca tema importado,
+   que usa o mesmo atributo de polaridade mas não leva os literais do TYBA. */
+:root:not([data-theme]):not([data-imported]) {
+  --tyba-ghost-mix: 46%;          /* fantasma ≈ #3a3a3f (mockups) */
+  --tyba-diff-add-text: #c9ecaa;
+  --tyba-diff-del-text: #f3b2a8;
+  /* Opção G no BLACKOUT: o cromo é acrílico encorpado sobre a aurora do
+     escuro, e o terminal é preto translúcido. */
+  --tyba-glass-section: color-mix(in srgb, var(--tyba-surface) 80%, transparent);
+  --tyba-paper: rgba(0, 0, 0, 0.72);
+  --tyba-paper-solid: #030304;
+  --tyba-panel-bg: transparent;
+  /* Vidro "médio" do quadro escuro (TYBA 2.0 · Conceito, aprovado em
+     2026-11-22): o fio de luz no alto das peças a .10 e o fosco das telas
+     cheias a .58 com saturação 170. */
+  --tyba-edge: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  --tyba-frost-bg: rgba(10, 10, 11, 0.58);
+  /* Sem aurora no escuro do TYBA (dono, 2026-11-22): o fundo é o #050505
+     chapado, como no quadro. */
+  --tyba-aurora: none;
+  /* Acrílico do editor de Arquivos no escuro: o editor vira vidro escuro
+     (branco a .03) sobre o fosco, com o blur do `.tyba-acrylic`; sem brilho
+     colorido, que no escuro lê como degradê. */
+  --tyba-editor-bg: rgba(255, 255, 255, 0.03);
+  --tyba-editor-code-bg: rgba(255, 255, 255, 0.03);
+  /* Dono, 2026-11-22: sem faixa entre a calha e o código, e o número mais
+     perto da borda esquerda. A faixa de abas fica sem fundo próprio. */
+  --tyba-editor-gutter-bg: transparent;
+  --tyba-editor-gutter-fx: blur(16px);
+  --tyba-editor-ln-min: 20px;
+  --tyba-editor-strip: transparent;
+}
+/* Abas de Arquivos no escuro: pílulas com a cara do selecionado da árvore
+   (fundo ativo + aresta de luz e contorno), sem o fio entre abas. */
+:root:not([data-theme]):not([data-imported]) .tyba-file-tab {
+  border-right: 0;
+  margin: 4px 0 4px 4px;
+  border-radius: 8px;
+  padding-inline: 12px;
+}
+:root:not([data-theme]):not([data-imported]) .tyba-file-tab[aria-selected='true'] {
+  background: var(--tyba-glass-active);
+  box-shadow: var(--tyba-pill-on);
+}
+:root:not([data-theme]):not([data-imported]) .tyba-file-tab[aria-selected='false']:hover {
+  background: var(--tyba-hover);
+}
+
+/* Só o claro do TYBA (os outros claros herdam o bloco de cima e têm acentos
+   próprios): tons vivos de ponto e filete do mockup PropostaClaro, literais. */
+[data-theme='light']:not([data-imported]) {
+  --tyba-ghost-mix: 38%;          /* fantasma ≈ #c4c4cc */
+  /* Muriki no claro do TYBA (quadro "TYBA 2.0 · Conceito", aprovado em
+     2026-11-18): tinta marinho, azul de marca e amarelo de "precisa de
+     você". Só o claro do TYBA; os outros 17 temas não mudam. */
+  --tyba-text: #0a1830;
+  --tyba-text-muted: #45526b;
+  --tyba-text-faint: #5c6880;     /* 5,4:1 sobre #f4f6fb */
+  --tyba-blue: #1152d2;
+  --tyba-primary: var(--tyba-blue);
+  --tyba-green: #0a7044;
+  --tyba-amber: #8a5a00;
+  --tyba-red: #c21f3a;
+  /* Aurora do mockup aprovado (PropostaClaro, 2026-10-12), valores literais:
+     não deriva dos acentos, que no claro foram escurecidos para texto. */
+  /* Muriki (2026-11-19): a aurora é o ambiente do quadro, azul da marca e
+     um sopro de amarelo; sai o violeta/verde-água/verde da paleta antiga. */
+  --tyba-aurora:
+    radial-gradient(1100px 460px at 70% -12%, rgba(17, 82, 210, 0.1), transparent 62%),
+    radial-gradient(700px 360px at 18% -10%, rgba(253, 206, 4, 0.1), transparent 60%);
+  /* Só azul, amarelo, marinho, verde de sucesso e vermelho (paleta do
+     Muriki): o ciano das áreas vira o azul da marca. O violeta é o #7a4ce8
+     dos quadros (PR mesclado, cor de grupo, robô). */
+  --tyba-violet: #7a4ce8;
+  --tyba-cyan: #1152d2;
+  --tyba-lime: #0a7044;
+  --tyba-magenta: #c21f3a;
+  --tyba-green-fill: #0a7044;
+  --tyba-diff-add-bg: rgba(10, 112, 68, 0.08);
+  --tyba-diff-del-bg: rgba(194, 31, 58, 0.08);
+  --tyba-diff-add-text: #075233;
+  --tyba-diff-del-text: #8f1428;
+  --tyba-amber-fill: #fdce04;
+  --tyba-red-fill: #c21f3a;
+  /* Tons suaves do Muriki: o chip âmbar é o spark-soft com o texto warning,
+     o erro é o danger-soft com o texto danger; o badge amarelo leva o texto
+     on-spark. Só aqui: quem lê `--tyba-spark`/`--tyba-on-spark`/
+     `--tyba-danger-soft`/`--tyba-mk-danger` põe o valor de antes no
+     fallback. */
+  --tyba-spark: #fdce04;
+  --tyba-spark-soft: #fff4c2;
+  --tyba-on-spark: #0a1830;
+  --tyba-danger-soft: #fde8ec;
+  --tyba-mk-danger: #c21f3a;
+  --tyba-amber-tint: var(--tyba-spark-soft);
+  --tyba-red-tint: var(--tyba-danger-soft);
+  /* Robô dos quadros Sidebar e Agents, lilás. */
+  --tyba-robot-accent: #a08af5;
+  --tyba-robot-body: #e6e1f7;
+  --tyba-robot-eye: #2a2275;
+  --tyba-robot-mouth: #574898;
+  --tyba-filament: linear-gradient(90deg, #1152d2, #fdce04);
+  --tyba-filament-v: linear-gradient(180deg, #1152d2, #fdce04);
+  --tyba-flow-gradient: linear-gradient(90deg, transparent, #1152d2 25%, #fdce04 75%, transparent);
+
+  /* Vidro v2 (página Vidro do canvas, validado 2026-10-26): o campo do
+     bem-medical em força total atrás, camadas de branco translúcido por cima
+     e a aresta de lente — realce branco em cima e à esquerda, fio escuro
+     embaixo e à direita. Mancha pequena com borda atrás do vidro vira
+     borrão: o campo é sempre degradê grande e liso. */
+  /* Opção G (quadro "TYBA Vidro Revisão", 2026-11-02): a aurora cobre a
+     tela inteira e forte, porque o acrílico por cima é encorpado (74% no
+     cromo, 80% no terminal) — fraca, ela some e o claro fica cinza. O teal
+     fica embaixo à direita, atrás do terminal, para a lateral sair da mesma
+     cor da barra (o L contínuo). Fios e sombras puxam para o violeta. */
+  /* Muriki (2026-11-18): o fundo é o ambiente da barra lateral, um azul
+     quase nada no canto. "Blur mais forte não é borrão de cor mais forte"
+     (dono): quem dá profundidade é o vidro, não a cor do campo. */
+  /* O "Calm ambient" do Muriki, como no quadro: luz azul no alto à
+     esquerda, um sopro de amarelo embaixo à direita, sobre o #eef2f9. */
+  --tyba-field:
+    radial-gradient(42% 60% at 18% 22%, rgba(17, 82, 210, 0.072), transparent 72%),
+    radial-gradient(30% 48% at 88% 82%, rgba(253, 206, 4, 0.077), transparent 70%),
+    #eef2f9;
+  --tyba-glass-window: transparent;
+  /* A barra lateral deixa o ambiente aparecer (quadro Sidebar): os
+     cartões brancos é que se destacam sobre ela. */
+  --tyba-glass-section: rgba(255, 255, 255, 0.32);
+  /* Quadro Shell (.st): o rodapé é do terminal, branco .72, não da lateral. */
+  --tyba-statusbar-bg: rgba(255, 255, 255, 0.72);
+  --tyba-glass-piece: rgba(255, 255, 255, 0.8);
+  --tyba-glass-float: rgba(255, 255, 255, 0.97);
+  --tyba-glass-active: rgba(255, 255, 255, 0.96);
+  --tyba-lens: 0 0 0 1px rgba(10, 24, 48, 0.08);
+  --tyba-lens-shadow: 0 0 transparent;
+  --tyba-line: rgba(10, 24, 48, 0.08);
+  /* Quadro Shell (`.sh`): a folha do terminal é branca opaca. */
+  --tyba-paper: #ffffff;
+  --tyba-paper-solid: #ffffff;
+  /* As faixas das telas cheias são a própria folha: separa o fio. */
+  --tyba-panel-bg: transparent;
 }
 
 /* ============================================================
@@ -381,7 +609,7 @@
   --tyba-surface: #faf4e4;
   --tyba-raised: #fefaef;
   --tyba-overlay: #fffcf4;
-  --tyba-sunken: #eee8d5;         /* base2 */
+  --tyba-sunken: #fefaef;         /* = raised: chapado */
 
   --tyba-text: #073642;           /* base02 */
   --tyba-text-muted: #586e75;     /* base01 */
@@ -444,7 +672,7 @@
   --tyba-surface: #fcf8e8;
   --tyba-raised: #fffbeb;        /* bg oficial do Alucard */
   --tyba-overlay: #fffdf3;
-  --tyba-sunken: #efead5;
+  --tyba-sunken: #fffbeb;         /* = raised: chapado */
 
   --tyba-text: #1f1f1f;
   --tyba-text-muted: #6c664b;    /* comment */
@@ -507,7 +735,7 @@
   --tyba-surface: #f9f0ca;
   --tyba-raised: #f9f5d7;         /* bg0_h */
   --tyba-overlay: #fbf7e2;
-  --tyba-sunken: #ebdbb2;         /* bg1 */
+  --tyba-sunken: #f9f5d7;         /* = raised: chapado */
 
   --tyba-text: #3c3836;           /* fg1 */
   --tyba-text-muted: #665c54;     /* fg3 */
@@ -570,7 +798,7 @@
   --tyba-surface: #ffffff;
   --tyba-raised: #ffffff;
   --tyba-overlay: #ffffff;
-  --tyba-sunken: #eaeef2;
+  --tyba-sunken: #ffffff;         /* = raised: chapado */
 
   --tyba-text: #1f2328;
   --tyba-text-muted: #59636e;
@@ -758,7 +986,7 @@
   --tyba-surface: #fdf9f7;
   --tyba-raised: #fffcfb;
   --tyba-overlay: #fffdfc;
-  --tyba-sunken: #ede7e5;         /* dark1 */
+  --tyba-sunken: #fffcfb;         /* = raised: chapado */
 
   --tyba-text: #29242a;
   --tyba-text-muted: #706b6e;     /* dimmed1 */
@@ -827,13 +1055,18 @@
   --color-tyba-raised: var(--tyba-raised);
   --color-tyba-overlay: var(--tyba-overlay);
   --color-tyba-sunken: var(--tyba-sunken);
+  --color-tyba-paper-solid: var(--tyba-paper-solid);
   --color-tyba-border: var(--tyba-border);
   --color-tyba-border-strong: var(--tyba-border-strong);
+  --color-tyba-border-field: var(--tyba-border-field);
+  --color-tyba-border-soft: var(--tyba-border-soft);
+  --color-tyba-hover: var(--tyba-hover);
   --color-tyba-block-border: var(--tyba-block-border);
 
   --color-tyba-text: var(--tyba-text);
   --color-tyba-text-muted: var(--tyba-text-muted);
   --color-tyba-text-faint: var(--tyba-text-faint);
+  --color-tyba-text-ghost: var(--tyba-text-ghost);
   --color-tyba-text-inverse: var(--tyba-text-inverse);
 
   --color-tyba-green: var(--tyba-green);
@@ -844,6 +1077,13 @@
   --color-tyba-blue: var(--tyba-blue);
   --color-tyba-cyan: var(--tyba-cyan);
   --color-tyba-red: var(--tyba-red);
+  --color-tyba-green-fill: var(--tyba-green-fill);
+  --color-tyba-amber-fill: var(--tyba-amber-fill);
+  --color-tyba-red-fill: var(--tyba-red-fill);
+  --color-tyba-diff-add-bg: var(--tyba-diff-add-bg);
+  --color-tyba-diff-del-bg: var(--tyba-diff-del-bg);
+  --color-tyba-diff-add-text: var(--tyba-diff-add-text);
+  --color-tyba-diff-del-text: var(--tyba-diff-del-text);
 
   --color-tyba-green-tint: var(--tyba-green-tint);
   --color-tyba-amber-tint: var(--tyba-amber-tint);
@@ -940,15 +1180,17 @@ samp {
 
 /* Scrollbar discreta, estilo app desktop (vale também pro xterm) */
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+/* Barra fina e quase sem tinta (dono, 2026-11-19: a de antes "não combina
+   com o app"); escurece um pouco ao passar o mouse. */
 ::-webkit-scrollbar-thumb {
-  background: var(--tyba-border-strong);
-  border-radius: 5px;
+  background: color-mix(in srgb, var(--tyba-text) 14%, transparent);
+  border-radius: 9999px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
@@ -986,13 +1228,19 @@ samp {
   box-shadow: var(--tyba-edge), var(--tyba-shadow-md);
 }
 
-/* Label de seção em caixa alta (estilo do brand board) */
+/* Label de seção em caixa alta (estilo do brand board). No claro do TYBA, o
+   do Muriki: 11px, 600, .04em. */
 .tyba-label {
-  font-size: var(--tyba-text-xs);
-  font-weight: 500;
-  letter-spacing: var(--tyba-tracking-wide);
+  font-size: var(--tyba-mk-label-size, var(--tyba-text-xs));
+  font-weight: var(--tyba-mk-label-weight, 500);
+  letter-spacing: var(--tyba-mk-label-tracking, var(--tyba-tracking-wide));
   text-transform: uppercase;
   color: var(--tyba-text-faint);
+}
+
+/* Legenda das folhas (Handoff): no claro do TYBA, .06em. */
+.tyba-label.is-cap {
+  letter-spacing: var(--tyba-mk-cap-tracking, var(--tyba-mk-label-tracking, var(--tyba-tracking-wide)));
 }
 
 /* Anel de foco padrão para elementos interativos */
@@ -1179,6 +1427,21 @@ samp {
   line-height: 1.5;
 }
 
+/* O corpo do editor (mockup Editor: 13px). Pelo mesmo motivo da entrelinha:
+   numa folha real, já aplicada antes de o CodeMirror medir. */
+.cm-editor {
+  font-size: 13px;
+}
+/* No claro do Muriki o corpo é o `.q-code` do quadro Files: 12.5px com
+   entrelinha de 21px. Também aqui, numa folha real. */
+[data-theme='light']:not([data-imported]) .cm-editor {
+  font-size: 12.5px;
+}
+[data-theme='light']:not([data-imported]) .cm-content,
+[data-theme='light']:not([data-imported]) .cm-gutters {
+  line-height: 21px;
+}
+
 /* Vidro sobre o void (sidebar, painéis flutuantes) */
 .tyba-glass {
   background: var(--tyba-glass-bg);
@@ -1195,7 +1458,7 @@ samp {
 }
 .tyba-flow-line--live {
   background-size: 200% 100%;
-  animation: tyba-flow 3s linear infinite;
+  animation: tyba-flow 2.4s linear infinite; /* mockup: .flow-live */
 }
 /* Modificador de espessura, e não uma utilitária do Tailwind: `.tyba-flow-line`
    fixa `height` fora de camada, e utilitária de mesma especificidade em @layer
@@ -1206,10 +1469,125 @@ samp {
 }
 @keyframes tyba-flow {
   from { background-position: 0% 0; }
-  to { background-position: -200% 0; }
+  to { background-position: 200% 0; }
+}
+/* O ponto vivo do quadro (Sidebar/Agents, `pl`): um anel da cor do ponto
+   que cresce 5px para fora e some. Os pontos se pintam pelo fundo
+   (`bg-*`), não pela cor do texto, então o anel é um `::after` que herda o
+   fundo — e não briga com o brilho que alguns pontos já têm no
+   box-shadow. Parado em reduzir movimento (bloco abaixo). */
+/* Escala 2,4 num ponto de 6–7px ≈ os 5px de anel do quadro. */
+@keyframes tyba-pulse {
+  0% { transform: scale(1); opacity: 0.6; }
+  70%, 100% { transform: scale(2.4); opacity: 0; }
+}
+/* Em camada, para um ponto `absolute` (selo no canto do ícone) continuar
+   absoluto: fora de camada o `relative` venceria a utilitária. */
+@layer components {
+  .tyba-pulse {
+    position: relative;
+  }
+}
+.tyba-pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: inherit;
+  box-shadow: none;
+  pointer-events: none;
+  animation: tyba-pulse 1.6s ease-out infinite;
+}
+/* "Em andamento" no cartão da sessão: o meio círculo pinta um lado, depois o
+   outro, alternando — o movimento é o sinal de que está rodando. */
+@keyframes tyba-half-flip {
+  0%, 49.9% { transform: scaleX(1); }
+  50%, 100% { transform: scaleX(-1); }
+}
+.tyba-half-flip {
+  animation: tyba-half-flip 1.2s steps(1, end) infinite;
+}
+/* No claro, o pulso do Muriki (`.pulse` do quadro Sidebar): o anel sai da
+   cor do ponto, cresce 5px e some em 1.8s. O mesmo halo, em escala. */
+@keyframes tyba-mk-pulse {
+  0% { transform: scale(1); opacity: 1; }
+  70%, 100% { transform: scale(2.43); opacity: 0; }
+}
+[data-theme='light']:not([data-imported]) .tyba-pulse::after {
+  animation: tyba-mk-pulse 1.8s ease infinite;
+}
+/* O ponto no canto do ícone da sessão (`.sdot`) fica parado, com o anel
+   branco de 2px que o brilho não apaga. */
+[data-theme='light']:not([data-imported]) .tyba-sdot {
+  box-shadow: 0 0 0 2px var(--tyba-paper-solid);
+}
+[data-theme='light']:not([data-imported]) .tyba-sdot.tyba-pulse::after {
+  display: none;
+}
+/* Agente parado: o ponto cheio em ink-subtle do quadro Sidebar. */
+[data-theme='light']:not([data-imported]) .tyba-dot-rest {
+  background: var(--tyba-text-faint);
+  box-shadow: none;
+}
+/* Meta do item da paleta (quadro Main, `.mk-cmd-item .mk-meta`): no claro,
+   sans 12px muted logo depois do rótulo, não mono colado à direita. */
+[data-theme='light']:not([data-imported]) .tyba-cmd-meta {
+  margin-left: 0;
+  font-family: var(--tyba-font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--tyba-text-muted);
+}
+/* Lateral vazia (quadro SidebarVazia, `.vz`): a caixa tracejada. */
+.tyba-vz {
+  border: 1px dashed color-mix(in srgb, var(--tyba-text) 12%, transparent);
+}
+[data-theme='light']:not([data-imported]) .tyba-vz {
+  border-color: rgba(10, 24, 48, 0.16);
 }
 @media (prefers-reduced-motion: reduce) {
-  .tyba-flow-line--live { animation: none; }
+  .tyba-flow-line--live,
+  .tyba-half-flip { animation: none; }
+  .tyba-pulse::after { animation: none; display: none; }
+}
+
+/* Esqueleto de carregamento (feature carregamento): a forma final do que vai
+   chegar, num véu do texto do tema — derivado, vale nos 18 temas, claro e
+   escuro. O brilho corre devagar; parado em reduzir movimento. */
+.tyba-skeleton {
+  display: inline-block;
+  flex: none;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--tyba-text) 6%, transparent) 0%,
+    color-mix(in srgb, var(--tyba-text) 11%, transparent) 50%,
+    color-mix(in srgb, var(--tyba-text) 6%, transparent) 100%
+  );
+  background-size: 200% 100%;
+  animation: tyba-skeleton 1.6s ease-in-out infinite;
+}
+@keyframes tyba-skeleton {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
+}
+/* Progresso numérico (só quando o core sabe o total): trilho no véu, o
+   filamento enchendo. Contorno nenhum, barra inteira — nunca um lado só. */
+.tyba-load-bar {
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--tyba-text) 6%, transparent);
+}
+.tyba-load-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--tyba-filament);
+  transition: width 200ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tyba-skeleton { animation: none; }
+  .tyba-load-bar > span { transition: none; }
 }
 
 @keyframes tyba-pop-in {
@@ -1412,4 +1790,595 @@ samp {
 }
 .files-markdown tbody tr:nth-child(even) {
   background: color-mix(in srgb, var(--tyba-text) 3%, transparent);
+}
+
+/* Busca das Configurações: a linha encontrada acende por um instante. */
+.tyba-setting-flash {
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--tyba-green) 12%, transparent);
+  transition: background 0.6s ease;
+}
+
+/* Configurações: o título de cada grupo corre num filete até a borda, como
+   nas outras telas cheias — é ele que separa os grupos, não uma caixa. */
+.tyba-settings .tyba-label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.tyba-settings .tyba-label::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--tyba-border-soft);
+}
+
+/* ⌘ (Ctrl fora do mac) apertado sobre um link do terminal: mão, como no Warp.
+   Por cima do cursor do xterm, que com o mouse tracking do programa é o padrão. */
+.tyba-link-armed,
+.tyba-link-armed .xterm,
+.tyba-link-armed .xterm * {
+  cursor: pointer !important;
+}
+
+/* ---------- Opção G · janela (quadro "TYBA Vidro Revisão", 2026-11-02) ----------
+   Os componentes e a paleta da main, com o acrílico do muriki-ds no cromo e
+   no terminal, e TUDO COLADO: sem margem, sem vão e sem raio entre as peças —
+   o que separa é fio (`--tyba-line`). A barra e a lateral são o mesmo
+   acrílico (um L contínuo); o terminal é a folha, também acrílica.
+   Cada peça tem o próprio `backdrop-filter` direto sobre o campo: acrílico
+   dentro de acrílico só amostraria a cor do pai.
+   campo (.tyba-aurora) → janela (.tyba-window) → seção (.tyba-section:
+   barra, lateral, Inbox) → folha ([data-terminal-piece]) → placa
+   (.tyba-pill-on: o que está aceso). */
+.tyba-window {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+  flex: 1;
+  background: var(--tyba-glass-window);
+}
+.tyba-section {
+  background: var(--tyba-glass-section);
+  backdrop-filter: blur(28px) saturate(150%);
+  -webkit-backdrop-filter: blur(28px) saturate(150%);
+}
+.tyba-window .tyba-bar {
+  box-shadow: inset 0 -1px 0 var(--tyba-line);
+}
+.tyba-window [data-inbox-section] {
+  box-shadow: inset 1px 0 0 var(--tyba-line);
+}
+/* A folha do terminal: encosta na barra (as abas moram nela) e na lateral,
+   e o fio da esquerda é a única fronteira com o L. O fio é um `::after`
+   POR CIMA do conteúdo: como sombra inset ele ficava embaixo dos filhos, e
+   o cabeçalho fixo do bloco (opaco) o apagava — o `❯ ls -la` parecia sair
+   da lateral. */
+.tyba-window [data-terminal-piece] {
+  background: var(--tyba-paper);
+  backdrop-filter: blur(28px) saturate(150%);
+  -webkit-backdrop-filter: blur(28px) saturate(150%);
+}
+.tyba-window [data-terminal-piece]::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 20;
+  width: 1px;
+  background: var(--tyba-line);
+  pointer-events: none;
+}
+/* Cabeçalho fixo do bloco (a saída rola por baixo dele): com a folha colada
+   na barra, opaco e só com o fio ele lia como parte da barra. Vira placa —
+   acrílico sobre a própria saída, fio e uma sombra curta embaixo. */
+.tyba-pinned {
+  background: color-mix(in srgb, var(--tyba-paper-solid) 94%, transparent);
+  box-shadow: 0 1px 0 var(--tyba-line), 0 6px 14px -10px rgba(10, 24, 48, 0.28);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+}
+:root:not([data-theme]):not([data-imported]) .tyba-pinned {
+  box-shadow: 0 1px 0 var(--tyba-line), 0 6px 14px -10px rgba(0, 0, 0, 0.8);
+}
+/* O painel lateral (diff ao lado do terminal) é outra folha, com o fio. */
+.tyba-window .tyba-side-sheet {
+  background: var(--tyba-paper);
+  box-shadow: inset 1px 0 0 var(--tyba-line);
+  backdrop-filter: blur(28px) saturate(150%);
+  -webkit-backdrop-filter: blur(28px) saturate(150%);
+}
+.tyba-piece {
+  border-radius: 6px;
+  background: var(--tyba-glass-piece);
+  box-shadow: var(--tyba-lens), var(--tyba-piece-shadow);
+}
+/* Grupo de botões (as abas na barra): o segmentado do Muriki — trilho em
+   pílula, um degrau de tinta, sem fio; a opção acesa é a placa
+   (.tyba-pill-on, a sombra do knob no claro), também em pílula. */
+.tyba-segment {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--tyba-text) 6%, transparent);
+}
+.tyba-segment > * {
+  border-radius: 9999px;
+}
+/* Item da paleta de comandos (Muriki, `.mk-cmd-icon`): o primeiro ícone
+   vira um quadrado de 30px com o fio fino; no item selecionado acende no
+   azul da marca com o ícone branco. */
+.tyba-cmd-item > svg:first-child {
+  box-sizing: border-box;
+  width: 30px;
+  height: 30px;
+  padding: 7px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--tyba-glass-active) 70%, transparent);
+  box-shadow: inset 0 0 0 1px var(--tyba-line);
+  transition: background-color 120ms, color 120ms;
+}
+.tyba-cmd-item[data-selected='true'] > svg:first-child {
+  background: var(--tyba-blue);
+  color: var(--primary-foreground) !important;
+  box-shadow: none;
+}
+/* A placa: o que está aceso (pílula Terminal, aba ativa, sessão, busca). */
+.tyba-pill-on {
+  background-color: var(--tyba-glass-active);
+  background-image: var(--tyba-pill-sheen);
+  box-shadow: var(--tyba-pill-on);
+}
+/* O aceso de navegação (dono, 2026-11-03): tinta da cor da área, sem
+   placa. Quem usa põe a cor no próprio botão (`text-tyba-*`); o rótulo
+   volta ao neutro. Abas e linhas de lista continuam na placa. */
+.tyba-nav-on {
+  background-color: color-mix(in srgb, currentColor var(--tyba-tint-alpha), transparent);
+}
+/* Botão só de ícone aceso (quadro G, `iconBtnOn`): a tinta mais o brilho
+   da cor, nos dois temas. Linha com texto fica só na tinta. */
+.tyba-icon-on {
+  background-color: color-mix(in srgb, currentColor var(--tyba-tint-alpha), transparent);
+  box-shadow: var(
+    --tyba-icon-glow,
+    0 0 var(--tyba-glow-size) color-mix(in srgb, currentColor var(--tyba-glow-alpha), transparent)
+  );
+}
+/* `html` e não `:root`: o bloco `:root` é um só (themeFrame.test). */
+html {
+  --tyba-piece-shadow: 0 0 transparent;
+  --tyba-pill-on: var(--tyba-edge), inset 0 0 0 1px var(--tyba-border);
+  --tyba-pill-sheen: var(--tyba-sheen);
+  /* Controles do Muriki (src/components/ui: botão, campo, select, switch).
+     Derivados, para todo tema ganhar o seu; o claro do TYBA leva os
+     literais do quadro de componentes, no bloco abaixo. */
+  --tyba-control-bg: var(--tyba-raised);
+  --tyba-control-line: var(--tyba-border-field);
+  --tyba-control-shadow: var(--tyba-edge);
+  --tyba-primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 2px rgba(0, 0, 0, 0.12),
+    0 2px 8px color-mix(in srgb, var(--tyba-primary) 22%, transparent);
+  --tyba-field-focus: 0 0 0 2px var(--ring), 0 0 0 5px color-mix(in srgb, var(--ring) 16%, transparent);
+  --tyba-switch-track: color-mix(in srgb, var(--tyba-text) 14%, transparent);
+  --tyba-knob-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), 0 2px 6px rgba(0, 0, 0, 0.14);
+}
+[data-theme='light']:not([data-imported]) {
+  /* Selecionado = item ativo da barra lateral do Muriki (dono, 2026-11-18):
+     cartão branco quase opaco com a sombra do knob. */
+  --tyba-pill-on: inset 0 1px 0 #ffffff, 0 1px 2px rgba(10, 24, 48, 0.1), 0 4px 12px rgba(10, 24, 48, 0.1);
+  --tyba-pill-sheen: none;
+  --tyba-piece-shadow: 0 1px 2px rgba(10, 24, 48, 0.05);
+  /* Vidro do Muriki (`mk-glass` do bundle.css, paleta pal-muriki), literais.
+     Só existem aqui: quem lê um `--tyba-mk-*` fora das classes `.tyba-mk-*`
+     põe o valor de antes no fallback, então o escuro e os outros temas não
+     mudam. */
+  --tyba-mk-glass: rgba(255, 255, 255, 0.58);
+  --tyba-mk-glass-strong: rgba(255, 255, 255, 0.8);
+  --tyba-mk-glass-hover: rgba(255, 255, 255, 0.74);
+  --tyba-mk-glass-button: rgba(255, 255, 255, 0.46);
+  --tyba-mk-glass-edge: rgba(255, 255, 255, 0.9);
+  --tyba-brand-soft: #e3ebfb;
+  --tyba-mk-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.35) 0%, rgba(255, 255, 255, 0) 40%);
+  --tyba-mk-shadow-glass: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 1px 2px rgba(10, 24, 48, 0.04), 0 4px 16px rgba(17, 82, 210, 0.06);
+  --tyba-mk-shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 2px 4px rgba(10, 24, 48, 0.05), 0 12px 32px rgba(17, 82, 210, 0.12);
+  --tyba-mk-filter-sm: blur(12px);
+  --tyba-mk-filter-sm-sat: blur(12px) saturate(180%);
+  --tyba-mk-filter-md: blur(24px) saturate(180%);
+  --tyba-mk-filter-lg: blur(40px) saturate(180%);
+  /* Controles do Muriki (src/components/ui), também só aqui. */
+  --tyba-mk-brand-glass: rgba(17, 82, 210, 0.84);
+  --tyba-mk-brand-glass-hover: rgba(13, 69, 181, 0.9);
+  --tyba-mk-brand-edge: rgba(255, 255, 255, 0.28);
+  --tyba-mk-shadow-button: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 2px rgba(10, 24, 48, 0.1);
+  --tyba-mk-shadow-button-glass: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 1px 2px rgba(10, 24, 48, 0.04);
+  --tyba-mk-shadow-chip: inset 0 0 0 1px rgba(255, 255, 255, 0.9), var(--tyba-mk-shadow-button-glass);
+  --tyba-mk-spring: 320ms;
+  --tyba-mk-btn-px: 20px;
+  --tyba-mk-btn-px-sm: 16px;
+  --tyba-mk-btn-min: 88px;
+  --tyba-mk-btn-min-sm: 72px;
+  --tyba-mk-btn-gap-sm: 8px;
+  --tyba-mk-edge-w: 1px;
+  --tyba-mk-field-h: 40px;
+  --tyba-mk-field-pl: 16px;
+  --tyba-mk-field-size: 14px;
+  --tyba-mk-knob-press: 28px;
+  --tyba-mk-knob-press-x: 15px;
+  /* Header (`.hd`): gap de 10, wordmark 700, fio de 1×20 em glass-line. */
+  --tyba-mk-glass-line: rgba(10, 24, 48, 0.08);
+  --tyba-mk-hd-gap: 10px;
+  --tyba-mk-hd-sep: 20px;
+  --tyba-mk-wordmark-weight: 700;
+  /* Ícones da direita a 4px; botão só de ícone (Nova aba) 34×34, raio 10. */
+  --tyba-mk-hd-icons-gap: 4px;
+  --tyba-mk-ib: 34px;
+  --tyba-mk-ib-r: 10px;
+  /* Terminal (quadro Shell): bloco com o fio em cima e 12 embaixo, corpo em
+     tinta, ✓ de sucesso verde, o que roda em texto apagado; ❯ sempre da
+     marca, placeholder muted, branch e caminho a 13px e o fio que não muda
+     com o foco. */
+  --tyba-mk-blk-line: inset 0 1px 0 0 var(--tyba-line);
+  --tyba-mk-blk-pb: 12px;
+  --tyba-mk-blk-ink: var(--tyba-text);
+  --tyba-mk-ok: var(--tyba-green);
+  --tyba-mk-run-ink: var(--tyba-text-faint);
+  --tyba-mk-prompt-idle: var(--tyba-primary);
+  --tyba-mk-placeholder: var(--tyba-text-muted);
+  --tyba-mk-cmd-where-pt: 4px;
+  --tyba-mk-cmd-where-size: 13px;
+  --tyba-mk-cmd-where-lh: 20px;
+  --tyba-mk-cmd-where-ink: var(--tyba-text-muted);
+  --tyba-mk-cmd-focus-line: var(--tyba-line);
+  /* Barra lateral (quadro Sidebar): nome da sessão na entrelinha do corpo e
+     o cartão de agente a .62. */
+  --tyba-mk-ses-lh: 18px;
+  --tyba-mk-ag-bg: rgba(255, 255, 255, 0.62);
+  /* Amostras de cor do menu da sessão (quadro SessionMenu, `.sw i`). */
+  --tyba-mk-swatch-line: rgba(10, 24, 48, 0.1);
+  /* Toast (`.mk-toast`): 12 8 12 16, de 340 a 440, descrição sans 13/18. */
+  --tyba-mk-toast-vw: auto;
+  --tyba-mk-toast-min: 340px;
+  --tyba-mk-toast-max: 440px;
+  --tyba-mk-toast-pr: 8px;
+  --tyba-mk-toast-pl: 16px;
+  --tyba-mk-toast-font: var(--tyba-font-ui);
+  --tyba-mk-toast-desc: 13px;
+  --tyba-mk-toast-lh: 18px;
+  /* Rodapé da paleta (`.mk-cmd-foot`): 12px muted, 12 20, gap 20. */
+  --tyba-mk-cmd-foot-gap: 20px;
+  --tyba-mk-cmd-foot-px: 20px;
+  --tyba-mk-cmd-foot-py: 12px;
+  --tyba-mk-cmd-foot-size: 12px;
+  --tyba-mk-cmd-foot-ink: var(--tyba-text-muted);
+  --tyba-mk-cmd-foot-kgap: 6px;
+  --tyba-mk-cmd-close-ml: 0px;
+  /* Rótulo em caixa alta do Muriki (`.mk-sb-label`, `.q-lbl`): 11/600/.04em. */
+  --tyba-mk-label-size: 11px;
+  --tyba-mk-label-weight: 600;
+  --tyba-mk-label-tracking: 0.04em;
+  /* Legenda das folhas (`.ho-cap` do Handoff): a mesma, com .06em. */
+  --tyba-mk-cap-tracking: 0.06em;
+  /* Vidro fraco das opções e caixas paradas (`.ho-o`, `.box`): branco .55. */
+  --tyba-mk-glass-soft: rgba(255, 255, 255, 0.55);
+  /* Véu atrás das folhas (`.ho-bg`): marinho .18, sem desfoque. */
+  --tyba-mk-scrim: rgba(10, 24, 48, 0.18);
+  --tyba-mk-scrim-blur: 0px;
+  /* Tela inicial (DirAB): peça parada .5, botão compacto .6, e o hover que
+     acende para o branco .96 com a sombra do knob. */
+  --tyba-mk-glass-tile: rgba(255, 255, 255, 0.5);
+  --tyba-mk-glass-mini: rgba(255, 255, 255, 0.6);
+  --tyba-mk-raised: rgba(255, 255, 255, 0.96);
+  --tyba-mk-hover-shadow: var(--tyba-knob-shadow);
+  --tyba-mk-mini-shadow: inset 0 0 0 1px var(--tyba-line);
+  /* Quadradinho neutro do Inbox (`.nx-gl`): marinho .05. */
+  --tyba-mk-neutral-soft: rgba(10, 24, 48, 0.05);
+  /* Foco do campo (`.mk-input:focus-within`): anel de 2px da marca e o halo
+     de 5px no azul suave. */
+  --tyba-field-focus: 0 0 0 2px var(--tyba-blue), 0 0 0 5px var(--tyba-brand-soft);
+  /* Placa (diálogo, gaveta, toast) = vidro `is-float` do Muriki. */
+  --tyba-plate-shadow: var(--tyba-mk-shadow-float);
+  /* Controles do quadro de componentes do Muriki (Main), literais: campo e
+     botão de vidro brancos com o fio fino, primário azul com a sombra
+     líquida, knob branco, foco no azul da marca. */
+  --tyba-control-bg: #ffffff;
+  --tyba-control-line: rgba(10, 24, 48, 0.08);
+  --tyba-control-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 1px 2px rgba(10, 24, 48, 0.04);
+  --tyba-primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 1px 2px rgba(5, 17, 31, 0.12), 0 2px 8px rgba(17, 82, 210, 0.2);
+  --tyba-switch-track: rgba(10, 24, 48, 0.14);
+  --tyba-knob-shadow: inset 0 1px 0 #ffffff, 0 1px 2px rgba(10, 24, 48, 0.1), 0 4px 12px rgba(10, 24, 48, 0.1);
+  --ring: var(--tyba-blue);
+  --tyba-focus-ring: 0 0 0 2px var(--tyba-bg), 0 0 0 4px var(--tyba-blue);
+  /* Vidro das telas cheias (Docker, Git, Arquivos, PRs): o quadro põe o
+     fosco sobre o ambiente azul-acinzentado (`.q-ghost`), não sobre o terminal
+     branco: por isso a base do fosco é o ambiente. Sem ela o véu de .42 lê
+     quase branco e as peças de vidro branco somem. Só no claro: o escuro
+     segue com o véu da superfície. */
+  --tyba-frost-bg: radial-gradient(60% 40% at 20% 10%, rgba(17, 82, 210, 0.06), transparent 70%), #f4f6fb;
+  /* Anel que recorta o ponto sobre o ícone (`.q-dotr`): o fundo do quadro. */
+  --tyba-ring-bg: #f4f6fb;
+  /* Arquivos (quadro Files): editor #fbfcfe com a faixa de abas sem fundo,
+     aba ativa, trilha e código no branco; árvore com o véu branco .08. */
+  /* Acrílico do editor de Arquivos (ideia do dono): mantém o branco, mas
+     translúcido com blur sobre o ambiente, no vazio e com arquivo aberto. */
+  --tyba-editor-bg: rgba(255, 255, 255, 0.24);
+  --tyba-editor-strip: transparent;
+  --tyba-editor-code-bg: rgba(255, 255, 255, 0.24);
+  /* Calha sem faixa também no claro: transparente com blur, como no escuro. */
+  --tyba-editor-gutter-bg: transparent;
+  --tyba-editor-gutter-fx: blur(16px);
+  --tyba-editor-dirty: var(--tyba-text-muted);
+  --tyba-editor-pad: 6px 0;
+  --tyba-editor-active-line: rgba(17, 82, 210, 0.05);
+  --tyba-editor-diff-add: #15803d;
+  --tyba-editor-diff-mod: #d4a017;
+  --tyba-tree-bg: rgba(255, 255, 255, 0.08);
+  /* Configurações: o `.mk-ambient.is-calm` que o quadro sobrescreve (só a
+     luz azul no alto à esquerda, sem amarelo, sobre #f4f6fb); o terminal de
+     amostra leva o fio fixo do quadro. */
+  --tyba-settings-bg: radial-gradient(60% 40% at 20% 10%, rgba(17, 82, 210, 0.06), transparent 70%), #f4f6fb;
+  --tyba-spec-edge: rgba(10, 24, 48, 0.1);
+}
+/* No claro a sans do cromo é a do Muriki (Plus Jakarta Sans), mas só quando
+   a preferência pede sans: "Fonte da interface: mono" vale também no claro
+   (dono, 2026-11-02). */
+[data-theme='light'][data-font='grotesk']:not([data-imported]) {
+  --tyba-font-ui: 'Plus Jakarta Sans', ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+[data-theme='light']:not([data-imported]) .tyba-aurora {
+  background: var(--tyba-field);
+}
+
+/* O marcador (dono, 2026-11-19): o selecionado de ícone e de navegação é o
+   mesmo da lista de seções das Configurações nos ícones do lado direito
+   (trilhos do Git, Docker, Arquivos e Serviços, ícones do header). A barra
+   lateral da esquerda fica como estava:
+   mancha azul atrás, ícone azul e um brilho azul suave. Azul sempre, também
+   onde a área tinha cor própria, para todo marcado ser o mesmo. Nos dois
+   temas do TYBA; os esquemas importados seguem como eram. */
+[data-theme='light']:not([data-imported]) .tyba-icon-on,
+:root:not([data-theme]):not([data-imported]) .tyba-icon-on {
+  background-color: var(--tyba-blue-tint);
+  color: var(--tyba-blue) !important;
+  box-shadow: 0 0 14px 2px color-mix(in srgb, var(--tyba-blue) 18%, transparent);
+}
+/* Vidro forte das telas que abrem sobre o terminal (Git, Arquivos, Docker):
+   véu fino e blur alto. O efeito vem do desfoque, não de cor no fundo. */
+.tyba-frost {
+  /* Fora dos dois temas do TYBA a tela continua sólida, como sempre foi. */
+  background: var(--tyba-paper-solid);
+}
+[data-theme='light']:not([data-imported]) .tyba-frost,
+:root:not([data-theme]):not([data-imported]) .tyba-frost {
+  background: var(--tyba-frost-bg, color-mix(in srgb, var(--tyba-surface) 42%, transparent));
+  backdrop-filter: blur(40px) saturate(140%);
+  -webkit-backdrop-filter: blur(40px) saturate(140%);
+}
+/* Escuro do TYBA: o fosco "médio" do quadro satura mais a cor que vaza. */
+:root:not([data-theme]):not([data-imported]) .tyba-frost {
+  backdrop-filter: blur(40px) saturate(170%);
+  -webkit-backdrop-filter: blur(40px) saturate(170%);
+}
+/* Acrílico do editor de Arquivos (ideia do dono): o fundo translúcido do
+   editor ganha o blur, então o vazio e o código viram vidro acrílico sobre o
+   ambiente, em vez da folha branca chapada. Vale no claro e no escuro do
+   TYBA; nos temas importados o fundo é opaco e o blur não muda nada. */
+.tyba-acrylic {
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+}
+/* Acrílico do editor de Arquivos (claro): o próprio editor é o vidro luminoso —
+   um brilho azul da marca em cima da folha translúcida, com o blur por cima do
+   fosco. Aparece sempre, inclusive no "nenhum arquivo aberto", sem depender do
+   que está atrás. Só no claro do TYBA. */
+[data-theme='light']:not([data-imported]) .tyba-acrylic {
+  background-image:
+    radial-gradient(140% 90% at 0% 0%, rgba(17, 82, 210, 0.07), transparent 75%),
+    radial-gradient(110% 80% at 100% 100%, rgba(253, 206, 4, 0.05), transparent 75%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.35) 0%, rgba(255, 255, 255, 0) 30%);
+  background-repeat: no-repeat;
+}
+/* Shell dividido, foco B (dono, 2026-11-18): o painel sem foco fica num
+   papel um tom abaixo, puxado para o azul, e com o conteúdo apagado. O com
+   foco fica como está, sem borda. Tokens, para valer em todo tema. */
+/* Movimento dos painéis (dono, 2026-11-22): o deslize ao dividir e fechar é
+   FLIP em JS (App.tsx, `lastPaneRects`); aqui só a entrada do painel novo,
+   com fade e uma escala leve, e o fade do divisor. */
+.tyba-pane {
+  animation: tyba-pane-in 280ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.tyba-pane-divider {
+  animation: tyba-pane-divider-in 280ms ease-out;
+}
+/* Barra lateral voltando no ⌘B: desliza da esquerda com fade; a área
+   principal acompanha por FLIP (App.tsx, `mainLeft`). */
+.tyba-sidebar-in {
+  animation: tyba-sidebar-in 280ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes tyba-sidebar-in {
+  from {
+    opacity: 0;
+    transform: translateX(-24px);
+  }
+}
+@keyframes tyba-pane-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+}
+@keyframes tyba-pane-divider-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tyba-pane,
+  .tyba-pane-divider,
+  .tyba-sidebar-in {
+    animation: none;
+  }
+}
+.tyba-pane[data-pane-dim] {
+  background: color-mix(in srgb, var(--tyba-text) 4%, color-mix(in srgb, var(--tyba-blue) 3%, var(--tyba-paper-solid)));
+}
+/* No claro, os literais do quadro ShellSplit (foco B): o painel sem foco em
+   #f3f5f9 e o cabeçalho dele em #eef1f6; o divisor é o glass-line, sem
+   hover. */
+[data-theme='light']:not([data-imported]) .tyba-pane[data-pane-dim] {
+  background: #f3f5f9;
+}
+[data-theme='light']:not([data-imported]) .tyba-pane-head-dim {
+  background: #eef1f6;
+}
+[data-theme='light']:not([data-imported]) .tyba-mk-divider,
+[data-theme='light']:not([data-imported]) .tyba-mk-divider:hover {
+  background: var(--tyba-line);
+}
+.tyba-pane[data-pane-dim] > .tyba-pane-body,
+.tyba-pane[data-pane-dim] > .tyba-pane-line {
+  opacity: 0.55;
+}
+
+/* Vidro do Muriki (`mk-glass` e variantes, bundle.css): fundo branco .58,
+   blur 24 com saturação 180, sombra azulada e o brilho dos 40% de cima. Só
+   no claro do TYBA: nos outros temas as classes não fazem nada e cada peça
+   fica com o material dela. Fora de camada, para vencer o fundo e a sombra
+   que a peça traz em utilitária. O brilho é uma camada de fundo por cima da
+   cor (o `::before` do quadro pede `position`, que quebraria peça
+   `absolute`/`fixed`). A aresta branca não sai daqui: é a cor do fio de cada
+   peça, por `--tyba-mk-glass-edge` com fallback, para o fio de risco
+   (vermelho) continuar vencendo. */
+[data-theme='light']:not([data-imported]) .tyba-mk-glass {
+  background-color: var(--tyba-mk-glass);
+  background-image: var(--tyba-mk-sheen);
+  -webkit-backdrop-filter: var(--tyba-mk-filter-md);
+  backdrop-filter: var(--tyba-mk-filter-md);
+  box-shadow: var(--tyba-mk-shadow-glass);
+}
+[data-theme='light']:not([data-imported]) .tyba-mk-glass.is-float {
+  box-shadow: var(--tyba-mk-shadow-float);
+}
+[data-theme='light']:not([data-imported]) .tyba-mk-glass.is-strong {
+  background-color: var(--tyba-mk-glass-strong);
+}
+[data-theme='light']:not([data-imported]) .tyba-mk-glass.is-deep {
+  -webkit-backdrop-filter: var(--tyba-mk-filter-lg);
+  backdrop-filter: var(--tyba-mk-filter-lg);
+}
+/* O desfoque dos controles do Muriki (primário, botão de vidro, campo,
+   chip). Em camada, para utilitária da peça vencer; fora do claro do TYBA o
+   token não existe e fica sem desfoque, como sempre foi. */
+@layer components {
+  .tyba-mk-filter-sm {
+    -webkit-backdrop-filter: var(--tyba-mk-filter-sm, none);
+    backdrop-filter: var(--tyba-mk-filter-sm, none);
+  }
+  .tyba-mk-filter-sm-sat {
+    -webkit-backdrop-filter: var(--tyba-mk-filter-sm-sat, none);
+    backdrop-filter: var(--tyba-mk-filter-sm-sat, none);
+  }
+  .tyba-mk-filter-md {
+    -webkit-backdrop-filter: var(--tyba-mk-filter-md, none);
+    backdrop-filter: var(--tyba-mk-filter-md, none);
+  }
+}
+/* Header (quadro Header, `.hd`): o vidro com o fio de baixo. */
+[data-theme='light']:not([data-imported]) .tyba-window .tyba-bar.tyba-mk-glass {
+  box-shadow: inset 0 -1px 0 var(--tyba-line), var(--tyba-mk-shadow-glass);
+}
+/* Barra lateral (`.mk-sidebar.is-docked`): degradê de branco .55 até o azul
+   suave a 78%, blur 40 com saturação 200 e o fio branco por dentro, sem o
+   brilho. */
+[data-theme='light']:not([data-imported]) .tyba-mk-sidebar {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.55) 0%, color-mix(in srgb, var(--tyba-brand-soft) 78%, transparent) 100%);
+  -webkit-backdrop-filter: blur(40px) saturate(200%);
+  backdrop-filter: blur(40px) saturate(200%);
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.7);
+}
+/* Coluna do Inbox (quadro Inbox, `.nx-ib`): branco .62, blur 24 e 180. */
+[data-theme='light']:not([data-imported]) .tyba-mk-column {
+  background: rgba(255, 255, 255, 0.62);
+  -webkit-backdrop-filter: var(--tyba-mk-filter-md);
+  backdrop-filter: var(--tyba-mk-filter-md);
+}
+/* Quadro Inbox (`.nx-bg`): com a coluna aberta, o terminal ao lado recua
+   para .55. Ela é irmã do <main> (App.tsx). */
+[data-theme='light']:not([data-imported]) main:has(~ [data-inbox-section]) {
+  opacity: 0.55;
+}
+/* Peça que só existe no claro do TYBA, e a que só existe fora dele: onde o
+   Muriki troca o que não é cor (o ícone regular do toast no lugar do cheio,
+   a tecla esc no campo da paleta). `revert-layer` devolve o `display` que a
+   peça tem nas utilitárias. */
+.tyba-mk-only {
+  display: none;
+}
+[data-theme='light']:not([data-imported]) .tyba-mk-only {
+  display: revert-layer;
+}
+[data-theme='light']:not([data-imported]) .tyba-mk-hide {
+  display: none;
+}
+/* Fechar do toast = Button ghost sm só de ícone do Muriki: 34px, raio 10, o
+   X em ink-muted e o véu de .05 no hover. */
+[data-theme='light']:not([data-imported]) .tyba-mk-toast-x {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 10px;
+  color: var(--tyba-text-muted);
+}
+[data-theme='light']:not([data-imported]) .tyba-mk-toast-x:hover {
+  background: rgba(10, 24, 48, 0.05);
+  color: var(--tyba-text);
+}
+/* Rede de contraste do Muriki: quem pede menos transparência ganha o vidro
+   opaco. */
+@media (prefers-reduced-transparency: reduce) {
+  [data-theme='light']:not([data-imported]) :is(.tyba-mk-glass, .tyba-mk-sidebar, .tyba-mk-column) {
+    background: #ffffff;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+/* A gota do Loader do Muriki (`mk-slide`): atravessa o trilho e some do
+   outro lado. Parada no meio em movimento reduzido. */
+.tyba-loader-drop {
+  left: 2px;
+  animation: tyba-loader-slide 1.6s cubic-bezier(.65, 0, .35, 1) infinite;
+}
+@keyframes tyba-loader-slide {
+  0% { left: -56px; }
+  50% { left: calc(100% - 56px); width: 72px; }
+  100% { left: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tyba-loader-drop { animation: none; left: calc(50% - 28px); }
+}
+
+/* O pulso do ponto do FocusHUD (`.mk-hud-dot::after`, `mk-pulse`): halo da
+   cor do ponto, 5px para fora, de .6 a 1.6 em 2s. Parado em movimento
+   reduzido. */
+.tyba-hud-dot.is-running::after {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border-radius: inherit;
+  background: inherit;
+  opacity: 0.45;
+  animation: tyba-hud-pulse 2s ease-out infinite;
+}
+@keyframes tyba-hud-pulse {
+  0% { transform: scale(0.6); opacity: 0.55; }
+  100% { transform: scale(1.6); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tyba-hud-dot.is-running::after { animation: none; }
 }

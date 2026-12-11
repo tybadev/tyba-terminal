@@ -1,0 +1,65 @@
+---
+title: "Launch config"
+description: "Salvar um arranjo de abas e panes, com o que roda em cada um, e abrir tudo de uma vez num repositório."
+---
+
+Uma **launch config** é um arranjo salvo: as abas, os panes de cada aba e o que roda em cada pane (um shell com um comando, um Claude, um Codex ou uma sessão SSH). Abrir a config sobe tudo de uma vez, na pasta do repositório. Serve para o arranjo que você monta todo dia: o servidor de dev num pane, o Claude no core, o Codex nos testes.
+
+Launch config precisa de um repositório git: ela guarda a raiz do repo e as pastas dos panes a partir dela.
+
+## Criar
+
+Há dois caminhos, os dois pela paleta de ações (`⌘P`; `Ctrl+Shift+P` no Windows e no Linux):
+
+- **Nova launch config** abre o editor vazio.
+- **Salvar workspace como launch config** abre o editor já com as abas e panes do workspace atual.
+
+{/* PRINT: launch-editor — tela cheia "Launch config" com o nome "loja: feature", a pasta ~/projetos/loja, duas abas ("aba 1", "aba 2"); na aba 1 três panes (claude, codex, shell) com o do claude selecionado e o painel à direita com Roda = claude, Modelo = Sonnet, "Pasta, a partir da raiz do repo" = api, "Isolar em git worktree" desligado e o "Prompt inicial" "Você cuida da API de pagamentos. Leia docs/…"; no pé "2 abas · 4 panes · 0 com worktree próprio" e os botões Salvar e "Salvar e abrir".
+<Frame>![O editor de launch config com três panes e o painel do pane selecionado](/images/v2/launch-editor.png)</Frame> */}
+
+O editor é uma tela cheia. À esquerda fica o desenho das abas: **dividir ao lado** e **dividir abaixo** criam panes, **Duplicar pane** copia o selecionado, a divisória entre panes muda o tamanho e **aba** cria outra aba. Clique num pane para escolher o que roda nele; o painel à direita mostra os campos:
+
+| Campo | O que faz |
+| --- | --- |
+| **Roda** | `shell`, `claude`, `codex` ou `ssh`. O `ssh` só liga com host cadastrado em Conexões SSH. |
+| **Modelo** | Só no `claude`: **Padrão**, Opus, Sonnet ou Haiku. |
+| **Pasta, a partir da raiz do repo** | A subpasta em que o pane abre, por exemplo `api`. |
+| **Isolar em git worktree** | O pane abre num worktree próprio. *"Reusa o worktree deste pane se ele já existir; cria se faltar."* |
+| **Comando** | Só no `shell`: o que digitar ao abrir, por exemplo `bun run dev`. |
+| **Rodar ao abrir** | Só no `shell`. *"Desligado, o comando chega escrito e espera o seu Enter."* |
+| **Prompt inicial** | No `claude` e no `codex`. *"Chega escrito no input, esperando você dar enter."* |
+| **Host** | Só no `ssh`. *"A config guarda só a referência ao host cadastrado, nunca a credencial."* |
+
+O pé resume o arranjo (*"2 abas · 4 panes · 0 com worktree próprio"*). **Salvar** grava; **Salvar e abrir** grava e já abre.
+
+<Note>
+**O agente sobe livre, como o digitado.** O `claude` e o `codex` de uma launch config pedem permissão pelo prompt deles (no Codex, também pelo sandbox dele), uma vez só. O TYBA observa e recusa push para `main`/`master` e merge de PR, como em qualquer sessão de agente.
+</Note>
+
+<Warning>
+**O prompt inicial é gravado como você escreveu.** Se ele parece conter uma credencial, o TYBA avisa antes de salvar (*"O prompt de api parece conter uma credencial. Ela vai ser gravada como você escreveu."*) e pede **Salvar mesmo assim**. Ponha o segredo numa variável de ambiente, não no prompt.
+</Warning>
+
+## Abrir
+
+- Pela paleta: as configs salvas aparecem no grupo **Abrir launch config**.
+- Em **Configurações → Agentes → Atalhos de abertura**: **Abrir**, **Editar** e **Apagar** em cada uma.
+
+Abrir cria um workspace com as abas e os panes da config. Se ela já está aberta, o TYBA vai para o workspace dela em vez de criar outro. Quando um pane não sobe, o resto abre assim mesmo e o aviso diz quantos ficaram de fora (*"loja: feature aberta, mas 1 pane não subiu"*).
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Claude Code e Codex" icon="bot" href="/pt-br/agente/claude-code-e-codex">
+    Os outros jeitos de abrir um agente.
+  </Card>
+  <Card title="Worktrees" icon="git-branch" href="/pt-br/git/worktrees">
+    O que muda quando o pane é isolado.
+  </Card>
+  <Card title="Três agentes em paralelo" icon="columns-3" href="/pt-br/guias/tres-agentes-em-paralelo">
+    Um guia com vários agentes ao mesmo tempo.
+  </Card>
+  <Card title="Paleta de comandos" icon="command" href="/pt-br/interface/paleta-de-comandos">
+    Onde ficam as ações de launch config.
+  </Card>
+</CardGroup>

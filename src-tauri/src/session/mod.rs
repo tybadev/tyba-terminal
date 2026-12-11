@@ -1,5 +1,6 @@
 pub mod cano;
 pub mod cwd;
+pub mod prints;
 pub mod redact;
 pub mod store;
 
@@ -41,6 +42,26 @@ pub enum SessionKind {
         host_id: Option<String>,
         container_id: String,
     },
+    /// Sessão no daemon do TYBA num host SSH (R2): o PTY mora lá, o id é o
+    /// dele. O banco guarda só o tipo, o host e o id (decisão 14) — nunca
+    /// socket, pid nem `meta`. Nenhum pid dela é desta máquina.
+    Remote {
+        host_id: String,
+    },
+}
+
+/// Marca o shell de um nó Terminal do Orbit para o rc instalar a função
+/// `codex` (fatia 4). Ver `create_shell_session_as`.
+pub const ORBIT_TERMINAL_ENV: &str = "TYBA_ORBIT_TERMINAL";
+
+/// De quem é a sessão. A da grade vai ao banco e volta no boot; a de um nó
+/// do Orbit é do run: nunca vai ao banco, então nunca volta como shell ou
+/// agente morto na grade depois de o app fechar com ela viva.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionOwner {
+    #[default]
+    Grid,
+    Orbit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +69,8 @@ pub enum SessionKind {
 pub enum AgentRunnerKind {
     ClaudeCode,
     Codex,
+    #[serde(rename = "opencode")]
+    Opencode,
     Custom(String),
 }
 
@@ -57,6 +80,10 @@ pub enum AwaitingReason {
     Approval,
     #[default]
     Reply,
+    /// O prompt de permissão do próprio agente (Claude) está aberto no
+    /// terminal da sessão. Não é o gate do TYBA: quem decide é o usuário, no
+    /// prompt nativo; o TYBA só sabe que o agente está parado esperando.
+    NativePrompt,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,6 +134,19 @@ impl SessionStatus {
     }
 }
 
+/// A instalação do agente do TYBA (a pasta `agent-<id>/`) que o connect de
+/// uma aba de host faz quando ela falta (SSH fase 2, quadro S5). Só existe
+/// enquanto instala ou depois de falhar; nunca persistido.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RemoteInstall {
+    Installing,
+    /// `detail` já redigido; vazio quando o erro não traz texto do host.
+    Failed {
+        detail: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionState {
@@ -131,6 +171,17 @@ pub enum ObservedState {
     Idle,
 }
 
+/// Do que um agente parado está esperando, quando ele mesmo diz — hoje só pelo
+/// OSC 7501 (`kind=`). A tela não sabe distinguir, então o palpite de manifesto
+/// nunca preenche isto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservedWait {
+    Permission,
+    Question,
+    Auth,
+}
+
 /// Agente **deduzido** da tela, numa sessão que o TYBA não lançou.
 ///
 /// Mora em campo próprio, e não em [`SessionStatus`], por decisão de
@@ -147,6 +198,9 @@ pub struct ObservedAgent {
     /// título identifica mas não carrega estado. A UI mostra "sem sinal" — nunca
     /// um ponto colorido fingindo saber.
     pub state: Option<ObservedState>,
+    /// Só com `state == AwaitingInput` e só quando o programa disse (OSC 7501).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ObservedWait>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -180,25 +234,120 @@ pub struct Session {
     /// afirmaria um agente que pode ter morrido enquanto o app estava fechado.
     #[serde(default, skip_deserializing)]
     pub observed: Option<ObservedAgent>,
-    /// A sessão nasceu do gate (`reopenShellAgentManaged`) em vez de review,
-    /// resolução de conflito ou clique manual do usuário. Puramente do core —
-    /// nunca vai para o front. **In-memory, como `attention`**: não é coluna do
-    /// SQLite, nasce `false` no restore, porque afirmar a origem de uma sessão
-    /// que sobreviveu ao fechamento do app seria um palpite, não um fato.
-    ///
-    /// Herda de `previous` em [`SessionManager::spawn_session`] — é o que faz
-    /// retomar a conversa (mesmo `SessionId`) carregar a origem do gate.
+    /// O agente de uma aba de host, pelo hook do `claude` no servidor (SSH
+    /// fase 2, bloco 7, [`crate::status::remote_agent`]). Fato de hook, à
+    /// parte do palpite de tela (`observed`). **Nunca persistido**: nem ao
+    /// SQLite nem a scrollback; morre com a sessão em memória.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub remote_agent: Option<crate::status::remote_agent::RemoteAgent>,
+    /// S5: o connect desta aba de host instala (ou não conseguiu instalar)
+    /// o agente do TYBA. Só memória, como `remote_agent`.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub remote_install: Option<RemoteInstall>,
+    /// Modelo ativo do agente, lido do campo `model` dos payloads de hook do
+    /// fio principal. **Nunca persistido**: o modelo pode mudar no meio da
+    /// sessão (`/model`) e vale o que o agente disse por último neste processo.
+    #[serde(default, skip_deserializing)]
+    pub agent_model: Option<String>,
+    /// Nota curta sobre o que o agente faz agora, além do status (ex.:
+    /// "compactando contexto" entre `PreCompact` e o próximo evento). Mesmo
+    /// tratamento in-memory de `agent_model`.
+    #[serde(default, skip_deserializing)]
+    pub status_note: Option<String>,
+    /// A sessão está `Running` só porque há subagente trabalhando: o turno do
+    /// orquestrador acabou (decisão 4 revista da captura de subagentes). A UI
+    /// mostra "subagentes trabalhando" no lugar de "em andamento". Vale com
+    /// `status` em `Running` (com hook) ou com `observed` em `Running` (shell,
+    /// palpite segurado pelo `ObservedHold`). Só memória.
+    #[serde(default, skip_deserializing)]
+    pub subagents_working: bool,
+    /// Modelo, contexto, tokens, custo e limites que o `statusLine` do Claude
+    /// reportou (ver [`crate::agent::usage`]). **Nunca persistido**: vai ao
+    /// front com a sessão e morre com o processo, como `observed`.
+    #[serde(default, skip_deserializing)]
+    pub agent_usage: Option<crate::agent::usage::AgentUsage>,
+    /// Resumo do último turno que terminou (ver [`crate::agent::turn`]).
+    /// Continua aqui enquanto o turno seguinte roda e é trocado quando ele
+    /// acaba. **Nunca persistido**, como `agent_usage`.
+    #[serde(default, skip_deserializing)]
+    pub last_turn: Option<crate::agent::turn::TurnDigest>,
+    /// Há um turno aberto (o prompt chegou e o resumo dele ainda não): a UI
+    /// esconde o resumo do turno anterior sem adivinhar pelo `status`. Só
+    /// memória.
+    #[serde(default, skip_deserializing)]
+    pub turn_open: bool,
+    /// Quando o turno aberto começou (ms desde a época), para a UI contar o
+    /// tempo dele. Anda junto com `turn_open`. Só memória.
+    #[serde(default, skip_deserializing)]
+    pub turn_started_at_ms: Option<u64>,
+    /// O prompt do turno aberto, redigido e cortado (o mesmo que vai ao
+    /// resumo). Anda junto com `turn_started_at_ms`. Só memória.
+    #[serde(default, skip_deserializing)]
+    pub turn_prompt: Option<String>,
+    /// O dono pausou o agente (SIGSTOP no grupo, ver
+    /// [`SessionManager::apply_paused`]): desde quando. Só memória.
+    #[serde(default, skip_deserializing)]
+    pub paused_at_ms: Option<u64>,
+    /// Quanto do turno aberto já ficou pausado, sem contar a pausa de agora:
+    /// a UI tira isto do tempo do turno. Zera quando o turno troca. Só memória.
+    #[serde(default, skip_deserializing)]
+    pub paused_ms: u64,
+    /// Desde quando a sessão espera o dono (status ou palpite em
+    /// `AwaitingInput`); `None` fora disso. Só memória.
+    #[serde(default, skip_deserializing)]
+    pub waiting_since_ms: Option<u64>,
+    /// De onde sai a fala final do último turno, para o handoff entre agentes
+    /// ([`crate::agent::handoff`]). **Nunca serializado**: nem ao webview nem
+    /// ao SQLite. Só memória, como `last_turn`.
     #[serde(skip)]
-    pub opened_by_gate: bool,
-    /// Latch: vira `true` no primeiro `Idle` que um agente atinge, e nunca
-    /// volta a `false` na vida da sessão — nem quando ela roda de novo depois.
-    /// Ver a trava em [`SessionManager::apply_status`].
+    pub last_words: Option<crate::agent::handoff::LastWords>,
+    /// O restart trouxe de volta um shell em que rodava uma conversa do Claude
+    /// que continua no disco, e o pane oferece retomá-la. **In-memory**: nasce
+    /// só no `resume_startup` e some quando o dono aceita, dispensa ou roda um
+    /// agente nesse shell. Retomar nunca é automático: o core só digita o
+    /// `claude --resume` no clique ([`SessionManager::shell_resume_target`]).
+    #[serde(default, skip_deserializing)]
+    pub shell_resume_offer: bool,
+    /// Quantas vezes esta sessão foi reaberta neste app (R2: o "Abrir" de
+    /// uma sessão de host desanexada religa o MESMO id). Só a época nova
+    /// autoriza o front a trocar o "encerrada" pelo vivo; evento atrasado da
+    /// mesma época nunca ressuscita a aba. Só memória.
+    #[serde(default, skip_deserializing)]
+    pub epoch: u32,
+    /// A pasta em que a conversa `agent_conversation_id` rodava — é ela que dá
+    /// o slug onde o `claude --resume` procura o transcript. Anda sempre em par
+    /// com o id (gravar um id novo troca a pasta junto) e vai ao SQLite com
+    /// ele. Fica no core: o front não precisa dela.
     ///
-    /// Mesmo tratamento in-memory de `opened_by_gate`: reaparece `false` em
-    /// todo processo novo (spawn ou resume), porque "já trabalhou" é sobre a
-    /// vida atual do processo, não sobre o histórico da conversa.
+    /// Dado não confiável (vem do payload do hook ou do cwd do processo): só
+    /// vira `cd` depois de [`crate::agent::claude_resume_dir`].
     #[serde(skip)]
-    pub did_work: bool,
+    pub agent_conversation_cwd: Option<PathBuf>,
+    /// Fixo na criação. Só memória: o que está no banco é sempre da grade.
+    #[serde(skip)]
+    pub owner: SessionOwner,
+}
+
+/// Liga `waiting_since_ms` quando a sessão passa a esperar o dono (pelo
+/// status ou pelo palpite de tela) e desliga quando ela sai disso. Continuar
+/// esperando não reinicia a conta.
+fn sync_waiting_since(s: &mut Session, now_ms: u64) {
+    let waiting = matches!(s.status, SessionStatus::AwaitingInput { .. })
+        || s.observed
+            .as_ref()
+            .is_some_and(|o| o.state == Some(ObservedState::AwaitingInput))
+        || s.remote_agent.as_ref().is_some_and(|a| a.waiting());
+    s.waiting_since_ms = match (waiting, s.waiting_since_ms) {
+        (true, Some(since)) => Some(since),
+        (true, None) => Some(now_ms),
+        (false, _) => None,
+    };
+}
+
+/// Turno novo (ou nenhum): a pausa do turno anterior não conta mais. A pausa
+/// de agora fica: o processo continua parado até o dono retomar.
+fn reset_pause(s: &mut Session) {
+    s.paused_ms = 0;
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,8 +360,8 @@ pub struct CreateSessionOpts {
     #[serde(default)]
     pub worktree_task: Option<String>,
     /// Sessão de agente na pasta de `cwd`, que já existe (review, conflitos), em
-    /// vez de num worktree novo. O agente continua passando pelo sandbox e pelo
-    /// gate de aprovação — é só a origem da pasta que muda.
+    /// vez de num worktree novo — só a origem da pasta muda. O claude sobe como
+    /// o digitado: o TYBA observa e a permissão é do prompt dele.
     #[serde(default)]
     pub attach_existing: bool,
     /// Id do shell escolhido no picker (ver [`available_shells`]). `None` cai no
@@ -225,32 +374,93 @@ pub struct CreateSessionOpts {
     pub inherit_cwd_from: Option<SessionId>,
     #[serde(default)]
     pub initial_prompt: Option<String>,
-    /// A sessão de agente nasce pelo gate (`reopenShellAgentManaged`), não por
-    /// review, resolução de conflito ou clique manual. Só o front que sabe
-    /// disso no instante do spawn — ver [`Session::opened_by_gate`].
+    /// Alias de modelo do slot da launch config (`opus`/`sonnet`/`haiku`). Dado
+    /// que volta do webview: quem o transforma em argv é o runner, e só depois
+    /// de [`crate::agent::claude_model_alias`]. Só vale para agente Claude.
     #[serde(default)]
-    pub opened_by_gate: bool,
+    pub agent_model: Option<String>,
+    /// "Comando do agente" das Configurações (review, conflitos), como o
+    /// usuário escreveu. O core divide em argv sem shell e valida os
+    /// argumentos ([`crate::agent::command_words::agent_args`]).
+    #[serde(default)]
+    pub agent_command: Option<String>,
+    /// Worktree já criado pelo core (PR aberto no TYBA) e o repo dele. Nunca
+    /// vem do webview (`skip`): um caminho vindo de lá viraria cwd e base do
+    /// diff sem nenhuma validação.
+    #[serde(skip)]
+    pub prepared_worktree: Option<(crate::worktree::Worktree, PathBuf)>,
 }
 
-/// O que a sessão nova herda de `previous` (a que ocupava o mesmo `SessionId`
-/// antes deste spawn — é o caso de retomar a conversa de um agente) em
-/// [`SessionManager::spawn_session`].
-///
-/// Separada da mecânica de spawn (PTY, `AppHandle`) para poder testar a
-/// decisão sozinha — `SessionManager::spawn_session` não é genérica sobre
-/// `Runtime`, então `tauri::test::mock_app()` não serve para chamá-la
-/// diretamente num teste.
-///
-/// `opened_by_gate` herda: é o que faz o resume carregar a origem do gate
-/// mesmo quando a própria chamada de resume não pede o gate de novo — sem
-/// isso um agente de gate que morreu antes de trabalhar, retomado, nunca mais
-/// fecharia a própria aba. `did_work` NUNCA herda — reseta a `false` sempre:
-/// "já trabalhou" é sobre o processo que está subindo agora, não sobre a
-/// conversa nativa que ele retoma.
-fn inherit_session_origin(opened_by_gate: bool, previous: Option<&Session>) -> (bool, bool) {
-    let opened_by_gate = opened_by_gate || previous.map(|s| s.opened_by_gate).unwrap_or(false);
-    (opened_by_gate, false)
+/// O `on_exit` de uma sessão remota que pode chegar antes do registro dela
+/// (gate do 4b: a sessão sai lá entre o `list` e o `attach`, ou logo depois
+/// do `spawn`): sem o registro, o `on_exit` não acha a sessão, e ela ficaria
+/// `Running` para sempre. Antes do registro ele só marca; o registro roda o
+/// que ficou marcado.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ExitAfterRegister {
+    state: Arc<parking_lot::Mutex<ExitLatch>>,
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ExitLatch {
+    registered: bool,
+    exited: bool,
+    /// `None`: já rodou.
+    run: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ExitLatch {
+    /// O `on_exit`, se é a hora dele: saída vista e sessão registrada.
+    fn due(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        (self.registered && self.exited)
+            .then(|| self.run.take())
+            .flatten()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ExitAfterRegister {
+    fn new(on_exit: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            state: Arc::new(parking_lot::Mutex::new(ExitLatch {
+                registered: false,
+                exited: false,
+                run: Some(Box::new(on_exit)),
+            })),
+        }
+    }
+
+    /// O que vai ao pool.
+    fn on_exit(&self) -> Box<dyn FnOnce() + Send> {
+        let state = Arc::clone(&self.state);
+        Box::new(move || {
+            let run = {
+                let mut latch = state.lock();
+                latch.exited = true;
+                latch.due()
+            };
+            if let Some(run) = run {
+                run();
+            }
+        })
+    }
+
+    /// A sessão está registrada: se a saída já veio, roda agora.
+    fn registered<T>(self, session: T) -> T {
+        let run = {
+            let mut latch = self.state.lock();
+            latch.registered = true;
+            latch.due()
+        };
+        if let Some(run) = run {
+            run();
+        }
+        session
+    }
+}
+
+type Orphaned = Box<dyn Fn(&Session) + Send + Sync>;
 
 pub struct SessionManager {
     sessions: RwLock<HashMap<SessionId, Session>>,
@@ -264,6 +474,35 @@ pub struct SessionManager {
     /// `SessionManager` nasce antes do `AppState` — e porque o construtor é o
     /// mesmo que os testes de outros módulos usam.
     host_queries: OnceLock<crate::ssh::query::SharedHostQueries>,
+    /// Quem encerra a sessão que fecha sem PTY no pool ([`Self::on_orphaned`]).
+    orphaned: OnceLock<Orphaned>,
+    /// M6-B: o token de cada pane (`TYBA_PANE_TOKEN`). O plugin do Claude
+    /// Code o manda em todo evento; sem um token válido o core ignora.
+    pane_tokens: parking_lot::Mutex<HashMap<SessionId, String>>,
+    /// O turno aberto e as árvores do último turno de cada sessão (ver
+    /// [`crate::agent::turn`]). Aqui porque um turno fecha em mais de um
+    /// lugar, e todos eles têm o `SessionManager` na mão.
+    pub(crate) turns: crate::agent::turn::Turns,
+    /// Sessões do banco que seguem vivas com outro TYBA (D7 (c)): ligadas a
+    /// outro app no mesmo daemon, ou `held` num daemon de outra versão. O
+    /// banco é o mesmo; a linha é daquele app, e este nunca a apaga.
+    elsewhere: parking_lot::Mutex<std::collections::HashSet<SessionId>>,
+    /// SSH fase 2, bloco 7: o `Agent` que chegou antes de a sessão existir
+    /// aqui. No "Abrir" o attach (e o replay do daemon) vem antes do
+    /// registro; [`Self::adopt_remote_agent`] o aplica logo depois. Curto e
+    /// com teto: só ids de PTY anexado chegam (o cliente confere), e o que
+    /// não for adotado em [`PENDING_REMOTE_AGENT_TTL`] cai.
+    pending_remote_agent: parking_lot::Mutex<HashMap<SessionId, PendingRemoteAgent>>,
+}
+
+/// Quanto o `Agent` de uma sessão ainda não registrada espera pelo registro.
+const PENDING_REMOTE_AGENT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Teto de sessões e de eventos por sessão à espera do registro.
+const PENDING_REMOTE_AGENT_MAX: usize = 32;
+
+struct PendingRemoteAgent {
+    at: std::time::Instant,
+    events: Vec<(String, crate::status::remote_agent::RemoteEvent, bool)>,
 }
 
 impl SessionManager {
@@ -342,11 +581,40 @@ impl SessionManager {
             store,
             canos: parking_lot::Mutex::new(HashMap::new()),
             host_queries: OnceLock::new(),
+            orphaned: OnceLock::new(),
+            pane_tokens: parking_lot::Mutex::new(HashMap::new()),
+            turns: Default::default(),
+            elsewhere: Default::default(),
+            pending_remote_agent: Default::default(),
         }
+    }
+
+    /// As sessões que o boot achou abertas em outro TYBA (ver `elsewhere`).
+    pub fn set_elsewhere(&self, ids: std::collections::HashSet<SessionId>) {
+        *self.elsewhere.lock() = ids;
+    }
+
+    /// Se a sessão segue aberta em outro TYBA: a aba dela não reabre, não
+    /// retoma e não fecha aqui.
+    pub fn is_elsewhere(&self, id: SessionId) -> bool {
+        self.elsewhere.lock().contains(&id)
+    }
+
+    pub fn elsewhere(&self) -> Vec<SessionId> {
+        let mut ids: Vec<SessionId> = self.elsewhere.lock().iter().copied().collect();
+        ids.sort();
+        ids
     }
 
     /// Liga os canais próprios por Host, no boot. Sem eles o `dispose` não tem
     /// a quem avisar — e é só isso que muda: nada aqui abre conexão.
+    /// `hook` recebe a sessão que o dono fechou quando o pool já não tinha o
+    /// PTY dela: a de host que caiu (R2 bloco 5) segue viva lá, e fechar a aba
+    /// a encerra lá (decisão 5) — por um link novo, que o app monta.
+    pub fn on_orphaned(&self, hook: impl Fn(&Session) + Send + Sync + 'static) {
+        let _ = self.orphaned.set(Box::new(hook));
+    }
+
     pub fn attach_host_queries(&self, queries: crate::ssh::query::SharedHostQueries) {
         let _ = self.host_queries.set(queries);
     }
@@ -393,9 +661,31 @@ impl SessionManager {
         opts: CreateSessionOpts,
         on_exit: impl FnOnce(SessionId) + Send + 'static,
     ) -> Result<Session, PtyError> {
+        self.create_shell_session_as(app, pty_pool, opts, SessionOwner::Grid, &[], on_exit)
+    }
+
+    /// [`Self::create_shell_session`] com o dono da sessão: o nó Terminal do
+    /// Orbit abre o mesmo shell com `SessionOwner::Orbit` (fora da grade e do
+    /// banco) e `extra_env` (as variáveis do grafo, já filtradas por
+    /// [`crate::orbit::env::graph_env`]); a aba Terminal passa vazio.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_shell_session_as(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        mut opts: CreateSessionOpts,
+        owner: SessionOwner,
+        extra_env: &[(String, String)],
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
         let id = Uuid::new_v4();
 
+        let prepared = opts.prepared_worktree.take();
         let (worktree, repo_root) = match opts.worktree_task.as_deref() {
+            _ if prepared.is_some() => {
+                let (wt, root) = prepared.expect("checado acima");
+                (Some(wt), Some(root))
+            }
             Some(task) => {
                 let base = resolve_cwd(opts.cwd.as_deref());
                 let root = crate::repo::toplevel(&base).ok_or_else(|| {
@@ -422,6 +712,11 @@ impl SessionManager {
         for arg in &pre_args {
             cmd.arg(arg);
         }
+        // Antes do env do TYBA abaixo: nome reservado já ficou de fora, e o
+        // que o TYBA põe depois sempre vale.
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
 
         let bash_rc = if cfg!(unix) && label == "bash" && integration {
             bash_integration_file()
@@ -434,6 +729,7 @@ impl SessionManager {
         // chega jamais, e quem precisa saber disso é a interface — senão ela
         // mostra para sempre uma linha dizendo que o shell está carregando.
         let mut hook_expected = bash_rc.is_some();
+        let mut zdotdir_for_rc: Option<String> = None;
 
         if cfg!(unix) {
             if let Some(rc) = bash_rc {
@@ -460,17 +756,28 @@ impl SessionManager {
                     .or_else(|| std::env::var("HOME").ok())
                     .unwrap_or_default();
                 cmd.env("ZDOTDIR", dir);
-                cmd.env("TYBA_USER_ZDOTDIR", user_zdotdir);
+                cmd.env("TYBA_USER_ZDOTDIR", &user_zdotdir);
+                zdotdir_for_rc = Some(user_zdotdir);
             }
         }
 
         // O modo prompt do TYBA depende inteiramente do hook: sem integração o
         // `PS1` não sai da tela e a linha do app não pode assumir nada.
-        if integration && self.prompt_mode_enabled() {
+        if wants_prompt_mode(integration, self.prompt_mode_enabled()) {
             cmd.env("TYBA_PROMPT_MODE", "1");
             for (key, value) in PROMPT_FRAMEWORK_SYNC {
                 cmd.env(key, value);
             }
+        }
+
+        // Fatia 4 do Orbit: o shell do nó Terminal ganha a função `codex` do
+        // rc (só ele: na aba Terminal o `codex` segue intocado). É só a dica
+        // para instalar a função — quem decide se esse `codex` ganha as
+        // ferramentas é o core, pela árvore de processos.
+        if owner == SessionOwner::Orbit {
+            cmd.env(ORBIT_TERMINAL_ENV, "1");
+            // E só ele varre a sessão no `exit` do shell, não só no kill.
+            pty_pool.set_sweep_on_exit(id);
         }
 
         let title = opts
@@ -489,11 +796,28 @@ impl SessionManager {
             None,
             opts.cols,
             opts.rows,
-            opts.opened_by_gate,
+            owner,
             on_exit,
         );
         if result.is_ok() {
             pty_pool.set_hook_expected(id, hook_expected);
+            let rc = if hook_expected {
+                crate::pty::ShellBoot::rc_label(
+                    &label,
+                    zdotdir_for_rc.as_deref(),
+                    std::env::var("HOME").ok().as_deref(),
+                )
+            } else {
+                None
+            };
+            pty_pool.set_shell_boot(
+                id,
+                crate::pty::ShellBoot {
+                    shell: label.clone(),
+                    rc,
+                    started_at_ms: crate::approvals::now_ms(),
+                },
+            );
         }
         if result.is_err() {
             if let Some(wt) = &worktree {
@@ -504,23 +828,28 @@ impl SessionManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn create_command_session(
         &self,
         app: AppHandle,
         pty_pool: &SharedPtyPool,
         program: &std::path::Path,
         args: &[String],
+        env: &[(String, String)],
         title: String,
         cwd: Option<&std::path::Path>,
         cols: u16,
         rows: u16,
         kind: SessionKind,
+        owner: SessionOwner,
+        tap: Option<crate::pty::OutputTap>,
         on_exit: impl FnOnce(SessionId) + Send + 'static,
     ) -> Result<Session, PtyError> {
         let id = Uuid::new_v4();
         let mut cmd = CommandBuilder::new(program);
         cmd.args(args);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         if let Some(cwd) = cwd {
             cmd.cwd(cwd);
         }
@@ -535,9 +864,16 @@ impl SessionManager {
         ) {
             crate::ssh::command::apply_pty_env(&mut cmd);
         }
-        self.spawn_session(
-            app, pty_pool, id, cmd, kind, title, None, None, None, cols, rows, false, on_exit,
-        )
+        if let Some(tap) = tap {
+            pty_pool.set_tap(id, tap);
+        }
+        let spawned = self.spawn_session(
+            app, pty_pool, id, cmd, kind, title, None, None, None, cols, rows, owner, on_exit,
+        );
+        if spawned.is_err() {
+            pty_pool.clear_tap(id);
+        }
+        spawned
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -573,6 +909,131 @@ impl SessionManager {
             self.canos.lock().remove(&id);
         }
         result
+    }
+
+    /// R2 bloco 3: uma sessão nova no daemon do TYBA de um host SSH. O PTY
+    /// nasce lá pelo `link` (que a aba segura até fechar) com o `spawn`
+    /// montado para o servidor ([`crate::remote::spawn::remote_spawn`]): nada
+    /// do env, da pasta nem do token deste app vai junto. `id` é o mesmo do
+    /// `TYBA_SESSION_ID` do `spawn`. Qualquer falha é a falha da aba (nunca um
+    /// shell local).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_remote_session(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        id: SessionId,
+        host_id: String,
+        alias: &str,
+        link: Arc<crate::remote::link::Link>,
+        mut spawn: crate::daemon::client::RemoteSpawn,
+        cols: u16,
+        rows: u16,
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
+        let client = Arc::clone(link.client());
+        // Decisão 13: a lista de outro TYBA mostra a sessão pelo nome da aba.
+        spawn.label = Some(redact::redact(alias).into_owned());
+        // Regra 18: o histórico do que for digitado ali é do Host.
+        crate::history::bind_session_host(&id.to_string(), &host_id);
+        // Regra 25: o `$PATH` que o shell de lá reportar é do servidor; sem
+        // os nomes de lá a completação fica vazia, nunca a do disco local.
+        crate::completion::binary::set_remote_names(&id.to_string(), Vec::new());
+        let kind = SessionKind::Remote { host_id };
+        let exit = ExitAfterRegister::new(move || on_exit(id));
+        if let Err(e) = pty_pool.spawn_on_host(
+            app.clone(),
+            id,
+            &client,
+            spawn,
+            Box::new(link),
+            cols,
+            rows,
+            &kind,
+            exit.on_exit(),
+        ) {
+            // Não nasceu: nada do que foi ligado a este id fica.
+            crate::history::forget_session_host(&id.to_string());
+            crate::completion::binary::forget_reported(&id.to_string());
+            return Err(e);
+        }
+        self.as_registered(exit.registered(self.register_spawned(
+            &app,
+            id,
+            kind,
+            alias.to_string(),
+            None,
+            None,
+            None,
+            SessionOwner::Grid,
+            ConnectionState::Live,
+            None,
+        )))
+    }
+
+    /// R2 bloco 4: abre aqui a sessão `info` que já vive no daemon do host
+    /// (o [`crate::remote::open::pick`] já a conferiu). O título é o nome que
+    /// o TYBA que a criou gravou, já limpo e redigido pelo cliente; sem ele,
+    /// o alias do host.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_remote_session(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        info: &crate::daemon::protocol::PtyInfo,
+        host_id: String,
+        alias: &str,
+        link: Arc<crate::remote::link::Link>,
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
+        let id = info.id;
+        let client = Arc::clone(link.client());
+        crate::history::bind_session_host(&id.to_string(), &host_id);
+        crate::completion::binary::set_remote_names(&id.to_string(), Vec::new());
+        let agent_host = host_id.clone();
+        let kind = SessionKind::Remote { host_id };
+        let exit = ExitAfterRegister::new(move || on_exit(id));
+        if let Err(e) = pty_pool.attach_on_host(
+            app.clone(),
+            info,
+            &client,
+            Box::new(link),
+            &kind,
+            exit.on_exit(),
+        ) {
+            crate::history::forget_session_host(&id.to_string());
+            crate::completion::binary::forget_reported(&id.to_string());
+            // O replay que o attach trouxe não tem a quem chegar.
+            self.pending_remote_agent.lock().remove(&id);
+            return Err(e);
+        }
+        let title = info.label.clone().unwrap_or_else(|| alias.to_string());
+        let session = self.register_spawned(
+            &app,
+            id,
+            kind,
+            title,
+            None,
+            None,
+            None,
+            SessionOwner::Grid,
+            ConnectionState::Live,
+            None,
+        );
+        // O replay do daemon chegou no attach, antes do registro.
+        let (adopted, notices) = self.adopt_remote_agent(id, &agent_host);
+        let session = match adopted {
+            Some(s) => {
+                emit_status(&app, &s);
+                s
+            }
+            None => session,
+        };
+        let waiting = session.remote_agent.as_ref().is_some_and(|a| a.waiting());
+        crate::remote::agent_events::adopted(&app, id, &agent_host, notices, waiting);
+        self.as_registered(exit.registered(session))
     }
 
     /// Sobe um Cano. `lifecycle` é `Some` para quem começa um ciclo (primeira
@@ -703,7 +1164,7 @@ impl SessionManager {
             None,
             None,
             cwd,
-            false,
+            SessionOwner::Grid,
             connection,
             connection_failure,
         );
@@ -739,15 +1200,27 @@ impl SessionManager {
         jail: Option<Box<dyn crate::pty::JailedSpawner>>,
         cols: u16,
         rows: u16,
-        opened_by_gate: bool,
+        owner: SessionOwner,
         on_exit: impl FnOnce(SessionId) + Send + 'static,
     ) -> Result<Session, PtyError> {
         let cwd = self.prepare_env(&mut cmd, id);
 
+        // A sessão do Orbit não toca o banco nem pela captura do PTY (histórico,
+        // blocos, checkpoint com byte cru), e o kill leva todo job do shell
+        // interativo junto. Ver `PtyPool::set_ephemeral`.
+        if owner == SessionOwner::Orbit {
+            pty_pool.set_ephemeral(id);
+        }
+        // Decisão 13 do R2: no daemon, a sessão leva o nome da aba, para a
+        // lista de um TYBA de outro computador.
+        // Redigido como o título que vai ao banco (princípio 10): o daemon o
+        // mostra a quem lista, inclusive um TYBA de outro computador.
+        pty_pool.set_label(id, redact::redact(&title).into_owned());
+
         // O tipo vai junto porque o palpite de tela depende dele: sessão de
         // agente do TYBA não recebe nenhum, e a sessão só entra no mapa DEPOIS
         // do spawn — quem resolve isso lá dentro não teria onde perguntar.
-        pty_pool.spawn(
+        let spawned = pty_pool.spawn(
             app.clone(),
             id,
             cmd,
@@ -757,7 +1230,14 @@ impl SessionManager {
             rows,
             &kind,
             Box::new(move || on_exit(id)),
-        )?;
+        );
+        if let Err(e) = spawned {
+            // Sem sessão não há `dispose`: a memória aberta no `set_ephemeral`
+            // fecha aqui.
+            crate::blocks::LIVE.close(&id.to_string());
+            crate::history::LIVE.close(&id.to_string());
+            return Err(e);
+        }
 
         Ok(self.register_spawned(
             &app,
@@ -767,22 +1247,186 @@ impl SessionManager {
             repo_root,
             worktree,
             cwd,
-            opened_by_gate,
+            owner,
             ConnectionState::Live,
             None,
         ))
     }
 
+    /// D4: a sessão `info.id`, que o boot trouxe morta do banco, volta ligada
+    /// ao PTY que seguiu vivo no daemon — mesmo id, mesmo título, mesma pasta,
+    /// sem spawn. O token do pane volta do daemon (D5): o processo segue com
+    /// o antigo, e sem ele o plugin do Claude daquele pane falaria sozinho.
+    ///
+    /// O checkpoint dela (o comando que rodava no ⌘Q) dá a hora do bloco que o
+    /// replay refaz. Quem decide o destino dele é a thread emissora, no fim
+    /// do que já tinha sido visto (ver `PtyPool::reattach`); se o religar
+    /// falhar, ele fica para o dreno de sempre.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn reattach_session(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        info: &crate::daemon::protocol::PtyInfo,
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
+        let id = info.id;
+        let old = self.get(id).ok_or(PtyError::NotFound(id))?;
+        let started_at_ms = self
+            .store
+            .checkpoint_started_at(&id.to_string())
+            .ok()
+            .flatten();
+        pty_pool.reattach(
+            app.clone(),
+            info,
+            &old.kind,
+            started_at_ms,
+            Box::new(move || on_exit(id)),
+        )?;
+        // O shell subiu com a integração se a preferência estava ligada (bash
+        // e zsh, o caso comum): sem isto a linha do TYBA nunca espera o `633;P`.
+        if matches!(old.kind, SessionKind::Shell) {
+            pty_pool.set_hook_expected(id, self.shell_integration_enabled());
+        }
+        if let Some(token) = &info.meta {
+            self.restore_pane_token(id, &token.0);
+        }
+        Ok(self.register_spawned(
+            &app,
+            id,
+            old.kind,
+            old.title,
+            old.repo_root,
+            old.worktree,
+            old.cwd,
+            SessionOwner::Grid,
+            ConnectionState::Live,
+            None,
+        ))
+    }
+
+    /// D5 fatia 3: o agente de um nó do Orbit que seguiu vivo no daemon volta
+    /// no mesmo id. Não está no banco (sessão do Orbit nunca vai): tipo,
+    /// título e pasta vêm do run. O PTY volta efêmero
+    /// ([`crate::pty::PtyPool::reattach_ephemeral`]): o replay do anel não
+    /// grava histórico, bloco nem checkpoint (princípio 10).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reattach_orbit_session(
+        &self,
+        app: AppHandle,
+        pty_pool: &SharedPtyPool,
+        info: &crate::daemon::protocol::PtyInfo,
+        kind: SessionKind,
+        title: String,
+        cwd: PathBuf,
+        on_exit: impl FnOnce(SessionId) + Send + 'static,
+    ) -> Result<Session, PtyError> {
+        let id = info.id;
+        pty_pool.reattach_ephemeral(app.clone(), info, &kind, Box::new(move || on_exit(id)))?;
+        if let Some(token) = &info.meta {
+            self.restore_pane_token(id, &token.0);
+        }
+        let repo_root = crate::repo::toplevel(&cwd).map(|r| crate::repo::canonicalize_or(&r));
+        Ok(self.register_spawned(
+            &app,
+            id,
+            kind,
+            title,
+            repo_root,
+            None,
+            Some(cwd),
+            SessionOwner::Orbit,
+            ConnectionState::Live,
+            None,
+        ))
+    }
+
+    /// D5 fatia 3: o status em que a sessão religada estava quando o app
+    /// fechou (o agente do Orbit parado esperando o dono), sem avisar de
+    /// novo — o aviso já saiu antes do ⌘Q. O próximo hook o corrige.
+    pub fn restore_status(&self, app: &AppHandle, id: SessionId, status: SessionStatus) {
+        if let Some((_, session)) = self.apply_status(id, status) {
+            emit_status(app, &session);
+        }
+    }
+
+    /// O env que o spawn do pane vai pôr, aplicado antes: o `codex
+    /// app-server` do spike da proposta 13 copia o env do TUI e sobe antes
+    /// dele. O `spawn_session` reaplica sem trocar o token.
+    #[cfg(unix)]
+    pub(crate) fn apply_spawn_env(&self, cmd: &mut CommandBuilder, id: SessionId) {
+        self.prepare_env(cmd, id);
+    }
+
     /// Ambiente comum a todo spawn. Devolve o cwd que a sessão vai exibir.
     fn prepare_env(&self, cmd: &mut CommandBuilder, id: SessionId) -> Option<PathBuf> {
         cmd.env("TERM", "xterm-256color");
+        // O xterm.js desenha cor de 24 bits, mas só o `TERM` não diz isso: sem
+        // `COLORTERM` o nvim e o hx caem na paleta de 256 e o fundo do tema
+        // vira o cinza 235. O app aberto pelo Finder não herda a variável de
+        // terminal nenhum, então ela nasce aqui.
+        cmd.env("COLORTERM", "truecolor");
         cmd.env("TYBA", "1");
         cmd.env("TYBA_SESSION_ID", id.to_string());
+        // Contrato da CLI (`tyba capture $TYBA_PANE`): o pane é a sessão do
+        // core — um PTY por pane. O workspace NÃO vai no env: o pane entra no
+        // layout depois do spawn e a aba pode mudar de lugar; `tyba ls` diz
+        // onde ele está agora.
+        cmd.env("TYBA_SESSION", id.to_string());
+        cmd.env("TYBA_PANE", id.to_string());
         // O shim de agente no rc precisa saber QUEM chamar. Sem isto ele não
         // tem binário para invocar e se desliga sozinho — que é a falha aberta
         // funcionando, mas também a feature inteira desligada em silêncio.
         if let Ok(exe) = std::env::current_exe() {
             cmd.env("TYBA_BIN", exe);
+        }
+        // M6-B: token do pane, para o plugin do Claude Code se autenticar no
+        // canal. Aleatório (2 × UUID v4), só em memória, um por sessão. O
+        // comando que já passou por aqui (o do Codex com o app-server do
+        // spike da proposta 13, ver `apply_spawn_env`) mantém o dele.
+        let prepared = self
+            .pane_tokens
+            .lock()
+            .get(&id)
+            .filter(|t| cmd.get_env("TYBA_PANE_TOKEN") == Some(std::ffi::OsStr::new(t.as_str())))
+            .cloned();
+        let token = prepared.unwrap_or_else(|| {
+            format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            )
+        });
+        cmd.env("TYBA_PANE_TOKEN", &token);
+        self.pane_tokens.lock().insert(id, token);
+        // M6-A: o wrapper `claude` no PATH do pane (o rc o põe na frente) e o
+        // claude de verdade, resolvido aqui — o `_jail` e o wrapper executam
+        // este caminho, nunca o wrapper, e por isso não entram em loop. Só com
+        // o PATH de login já resolvido: o spawn do pane nunca espera o
+        // `$SHELL -lic`. Sem ele, os dois procuram no PATH pulando o wrapper.
+        #[cfg(unix)]
+        {
+            let wrapper = agent_wrapper_dir();
+            if let Some(dir) = wrapper {
+                cmd.env("TYBA_WRAPPER_DIR", dir);
+            }
+            if let Some(real) = crate::shell_path::agent_path_if_resolved().and_then(|path| {
+                crate::agent::claude_cli::real_claude(
+                    None,
+                    Some(&path),
+                    wrapper,
+                    is_executable_file,
+                )
+            }) {
+                cmd.env("TYBA_REAL_CLAUDE", real);
+            }
+            if let Some(real) = crate::shell_path::agent_path_if_resolved().and_then(|path| {
+                crate::agent::codex_shim::real_codex(None, Some(&path), wrapper, is_executable_file)
+            }) {
+                cmd.env("TYBA_REAL_CODEX", real);
+            }
         }
 
         if let Some(command) = self.preferred_editor_command() {
@@ -806,7 +1450,7 @@ impl SessionManager {
         repo_root: Option<PathBuf>,
         worktree: Option<crate::worktree::Worktree>,
         cwd: Option<PathBuf>,
-        opened_by_gate: bool,
+        owner: SessionOwner,
         connection: ConnectionState,
         connection_failure: Option<CanoFailure>,
     ) -> Session {
@@ -815,7 +1459,17 @@ impl SessionManager {
         // agora aqui faria a sessão pular para o fim da lista até o próximo boot
         // devolvê-la ao lugar.
         let previous = self.sessions.read().get(&id).cloned();
-        let (opened_by_gate, did_work) = inherit_session_origin(opened_by_gate, previous.as_ref());
+        // O processo é outro: turno aberto e árvores do anterior não valem.
+        self.turns.forget(id);
+        // A aba de host reaberta é o MESMO PTY no daemon: o estado do agente
+        // que o replay já trouxe vale (a saída do PTY o limpa).
+        let remote_agent = previous
+            .as_ref()
+            .filter(|s| match (&s.kind, &kind) {
+                (SessionKind::Remote { host_id: a }, SessionKind::Remote { host_id: b }) => a == b,
+                _ => false,
+            })
+            .and_then(|s| s.remote_agent.clone());
         let session = Session {
             id,
             kind,
@@ -828,21 +1482,61 @@ impl SessionManager {
             cwd,
             connection,
             connection_failure,
-            agent_conversation_id: previous.and_then(|s| s.agent_conversation_id),
+            agent_conversation_id: previous
+                .as_ref()
+                .and_then(|s| s.agent_conversation_id.clone()),
             observed: None,
-            opened_by_gate,
-            did_work,
+            remote_agent,
+            remote_install: None,
+            agent_model: None,
+            status_note: None,
+            subagents_working: false,
+            agent_usage: None,
+            last_turn: None,
+            turn_open: false,
+            turn_started_at_ms: None,
+            turn_prompt: None,
+            paused_at_ms: None,
+            paused_ms: 0,
+            waiting_since_ms: None,
+            last_words: None,
+            shell_resume_offer: false,
+            epoch: reopened_epoch(previous.as_ref()),
+            agent_conversation_cwd: previous.and_then(|s| s.agent_conversation_cwd),
+            owner,
         };
         self.sessions.write().insert(id, session.clone());
-        let _ = self.store.upsert_session(&session);
+        self.persist(&session);
         emit_status(app, &session);
         session
+    }
+
+    /// Grava a sessão no banco, salvo a do Orbit ([`SessionOwner`]).
+    fn persist(&self, s: &Session) {
+        if s.owner == SessionOwner::Orbit {
+            return;
+        }
+        // Sessão que não foi gravada não pode ser dada por órfã no daemon
+        // pelo próximo boot (D6): a marca fica fora do banco que falhou.
+        if self.store.upsert_session(s).is_err() {
+            self.store.note_unsaved(s.id);
+        }
     }
 
     pub fn list(&self) -> Vec<Session> {
         let mut v: Vec<_> = self.sessions.read().values().cloned().collect();
         v.sort_by_key(|s| s.created_at);
         v
+    }
+
+    /// A sessão remota recém-registrada como está AGORA: se ela saiu antes
+    /// do registro, o `on_exit` já rodou ([`ExitAfterRegister`]) e o
+    /// `Running` do registro estaria velho na resposta do comando (gate do
+    /// 5a). Retirada nesse meio, a abertura falha.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn as_registered(&self, registered: Session) -> Result<Session, PtyError> {
+        self.get(registered.id)
+            .ok_or_else(|| PtyError::Spawn("a sessão saiu no host antes de abrir".into()))
     }
 
     pub fn get(&self, id: SessionId) -> Option<Session> {
@@ -890,12 +1584,132 @@ impl SessionManager {
             return None;
         }
         s.observed = observed;
+        sync_waiting_since(s, crate::approvals::now_ms());
         Some(s.clone())
     }
 
+    /// SSH fase 2, bloco 7: o evento do hook do agente de uma aba de host
+    /// (ver `remote::agent_events`). Só vale para a sessão `Remote` deste
+    /// `host_id`: id desconhecido, de sessão local ou de outro host é
+    /// ignorado. Só memória, nunca o banco.
+    ///
+    /// `None`: a sessão não é desta origem. Senão, a sessão quando algo
+    /// mudou e o aviso.
+    pub fn apply_remote_agent(
+        &self,
+        id: SessionId,
+        host_id: &str,
+        event: &crate::status::remote_agent::RemoteEvent,
+        replay: bool,
+    ) -> Option<(
+        Option<Session>,
+        Option<crate::status::remote_agent::Notice>,
+        bool,
+    )> {
+        let mut sessions = self.sessions.write();
+        let mut pending = self.pending_remote_agent.lock();
+        // Ainda não registrada, ou registrada e à espera da adoção: guarda,
+        // na ordem, para o registro.
+        if !sessions.contains_key(&id) || pending.contains_key(&id) {
+            let now = std::time::Instant::now();
+            pending.retain(|_, p| now.duration_since(p.at) < PENDING_REMOTE_AGENT_TTL);
+            if pending.len() < PENDING_REMOTE_AGENT_MAX || pending.contains_key(&id) {
+                let p = pending.entry(id).or_insert_with(|| PendingRemoteAgent {
+                    at: now,
+                    events: Vec::new(),
+                });
+                if p.events.len() == PENDING_REMOTE_AGENT_MAX {
+                    p.events.remove(0);
+                }
+                p.events.push((host_id.to_string(), event.clone(), replay));
+            }
+            return None;
+        }
+        drop(pending);
+        let s = sessions.get_mut(&id)?;
+        if !matches!(&s.kind, SessionKind::Remote { host_id: h } if h == host_id) {
+            return None;
+        }
+        let was_waiting = s.remote_agent.as_ref().is_some_and(|a| a.waiting());
+        let (next, notice) =
+            crate::status::remote_agent::step(s.remote_agent.as_ref(), event, replay);
+        let left_wait = was_waiting && !next.as_ref().is_some_and(|a| a.waiting());
+        if s.remote_agent == next {
+            return Some((None, notice, left_wait));
+        }
+        s.remote_agent = next;
+        sync_waiting_since(s, crate::approvals::now_ms());
+        Some((Some(s.clone()), notice, left_wait))
+    }
+
+    /// Aplica, na ordem, o `Agent` que chegou antes do registro da sessão
+    /// `Remote` deste host (ver `pending_remote_agent`). Devolve a sessão,
+    /// se mudou, e os avisos, cada um com o `replay` do evento — o replay de
+    /// uma espera ainda não avisada avisa (escolha 13).
+    pub fn adopt_remote_agent(
+        &self,
+        id: SessionId,
+        host_id: &str,
+    ) -> (
+        Option<Session>,
+        Vec<(crate::status::remote_agent::Notice, bool)>,
+    ) {
+        let mut sessions = self.sessions.write();
+        let Some(p) = self
+            .pending_remote_agent
+            .lock()
+            .remove(&id)
+            .filter(|p| p.at.elapsed() < PENDING_REMOTE_AGENT_TTL)
+        else {
+            return (None, Vec::new());
+        };
+        let Some(s) = sessions.get_mut(&id) else {
+            return (None, Vec::new());
+        };
+        if !matches!(&s.kind, SessionKind::Remote { host_id: h } if h == host_id) {
+            return (None, Vec::new());
+        }
+        let before = s.remote_agent.clone();
+        let mut notices = Vec::new();
+        for (_, event, replay) in p.events.iter().filter(|(h, ..)| h == host_id) {
+            let (next, notice) =
+                crate::status::remote_agent::step(s.remote_agent.as_ref(), event, *replay);
+            s.remote_agent = next;
+            notices.extend(notice.map(|n| (n, *replay)));
+        }
+        sync_waiting_since(s, crate::approvals::now_ms());
+        let changed = (s.remote_agent != before).then(|| s.clone());
+        (changed, notices)
+    }
+
+    /// Claude cru (plugin): tira o "pedindo" quando ele volta a trabalhar.
+    pub fn leave_native_prompt(&self, app: &AppHandle, id: SessionId) {
+        if let Some(next) = self
+            .get(id)
+            .and_then(|s| crate::status::agent_events::status_leaving_plugin_prompt(&s.status))
+        {
+            self.set_status(app, id, next);
+        }
+    }
+
     pub fn set_status(&self, app: &AppHandle, id: SessionId, status: SessionStatus) {
-        if let Some(session) = self.apply_status(id, status) {
+        if let Some((prev, session)) = self.apply_status(id, status) {
             emit_status(app, &session);
+            crate::agent::asking::on_status(app, id, &session.status);
+            crate::agent::prompt_queue::on_status(app, id, &prev, &session.status);
+            crate::notifications::record(app, |n| n.status_changed(Some(&prev), &session));
+            // O PTY da aba de host saiu: a espera remota que estava aberta
+            // no Inbox deixa de estar (pela fila do tratador remoto, depois
+            // dos avisos que ainda estão nela).
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if matches!(session.kind, SessionKind::Remote { .. })
+                && matches!(
+                    session.status,
+                    SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+                )
+            {
+                crate::remote::agent_events::waits_settled(app, id);
+            }
         }
     }
 
@@ -907,31 +1721,193 @@ impl SessionManager {
     /// passar por `set_status`, que exige um `AppHandle` concreto (Wry) —
     /// `tauri::test::mock_app()` devolve `AppHandle<MockRuntime>`, um tipo
     /// diferente. Continua sem IPC, mesmo comportamento de antes.
-    pub(crate) fn apply_status(&self, id: SessionId, status: SessionStatus) -> Option<Session> {
+    ///
+    /// Devolve também o status ANTERIOR, lido no mesmo lock de escrita: lido
+    /// num lock à parte, um `set_status` concorrente no meio gera uma
+    /// transição que nunca aconteceu.
+    pub(crate) fn apply_status(
+        &self,
+        id: SessionId,
+        status: SessionStatus,
+    ) -> Option<(SessionStatus, Session)> {
         let status = status.redacted();
         let mut sessions = self.sessions.write();
         let s = sessions.get_mut(&id)?;
-        // Latch: o primeiro `Idle` que um agente atinge marca "já trabalhou"
-        // pelo resto da vida deste processo, e nunca reseta — nem quando ele
-        // volta a `Running` num turno novo. É o segundo fato (o primeiro é
-        // `opened_by_gate`) que `session_exited` consulta para fechar a aba
-        // sozinha. Só em `Idle`, nunca em `AwaitingInput`: são variantes
-        // distintos (`SessionStatus`) e "esperando" não é "terminou". Nunca
-        // consulta `observed` — aquele é palpite de tela; isto fica do lado
-        // do fato de hook.
-        if matches!(s.kind, SessionKind::Agent { .. })
-            && matches!(status, SessionStatus::Idle { .. })
-        {
-            s.did_work = true;
-        }
         let attention = status.wants_attention() && matches!(s.kind, SessionKind::Agent { .. });
         if s.status == status && s.attention == attention {
             return None;
         }
         s.attention = attention;
-        s.status = status;
-        let _ = self.store.upsert_session(s);
+        // Saiu de `Running`: o motivo "subagentes trabalhando" não vale mais.
+        if !matches!(status, SessionStatus::Running) {
+            s.subagents_working = false;
+        }
+        // O PTY da aba de host saiu: o agente de lá não está mais.
+        if matches!(
+            status,
+            SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+        ) {
+            s.remote_agent = None;
+            self.pending_remote_agent.lock().remove(&id);
+        }
+        let prev = std::mem::replace(&mut s.status, status);
+        sync_waiting_since(s, crate::approvals::now_ms());
+        self.persist(s);
+        Some((prev, s.clone()))
+    }
+
+    /// Grava o uso que o `statusLine` reportou e avisa o front. Só memória:
+    /// sem `upsert_session`, porque nada daqui vai para o SQLite.
+    pub fn set_agent_usage(
+        &self,
+        app: &AppHandle,
+        id: SessionId,
+        usage: Option<crate::agent::usage::AgentUsage>,
+    ) {
+        if let Some(session) = self.apply_agent_usage(id, usage) {
+            emit_status(app, &session);
+        }
+    }
+
+    /// A mutação, sem IPC (mesmo corte de [`Self::apply_observed`]). `None`
+    /// quando nada mudou.
+    pub(crate) fn apply_agent_usage(
+        &self,
+        id: SessionId,
+        usage: Option<crate::agent::usage::AgentUsage>,
+    ) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        if s.agent_usage == usage {
+            return None;
+        }
+        s.agent_usage = usage;
         Some(s.clone())
+    }
+
+    /// Grava o resumo do turno que acabou e avisa o front. Só memória.
+    pub fn set_last_turn(
+        &self,
+        app: &AppHandle,
+        id: SessionId,
+        digest: crate::agent::turn::TurnDigest,
+    ) {
+        if let Some(session) = self.apply_last_turn(id, digest) {
+            emit_status(app, &session);
+        }
+    }
+
+    /// A mutação, sem IPC (mesmo corte de [`Self::apply_agent_usage`]). O
+    /// resumo de um turno mais antigo, que terminou de calcular depois, não
+    /// troca o de um mais novo. `turn_open` sai daqui junto com o resumo, e
+    /// continua ligado se o turno seguinte já começou.
+    pub(crate) fn apply_last_turn(
+        &self,
+        id: SessionId,
+        digest: crate::agent::turn::TurnDigest,
+    ) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        if s.last_turn
+            .as_ref()
+            .is_some_and(|last| last.seq > digest.seq)
+        {
+            return None;
+        }
+        s.last_turn = Some(digest);
+        let started = self.turns.open_started_at(id);
+        if s.turn_started_at_ms != started {
+            reset_pause(s);
+        }
+        s.turn_started_at_ms = started;
+        s.turn_prompt = self.turns.open_prompt(id);
+        s.turn_open = s.turn_started_at_ms.is_some();
+        Some(s.clone())
+    }
+
+    /// Um turno abriu: avisa o front.
+    pub fn set_turn_open(&self, app: &AppHandle, id: SessionId) {
+        if let Some(session) = self.apply_turn_open(id) {
+            emit_status(app, &session);
+        }
+    }
+
+    pub(crate) fn apply_turn_open(&self, id: SessionId) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        // O resumo do turno anterior pode chegar depois do prompt novo: aí
+        // `turn_open` já está ligado, mas o começo é outro.
+        let started = self.turns.open_started_at(id);
+        if s.turn_open && s.turn_started_at_ms == started {
+            return None;
+        }
+        s.turn_open = true;
+        s.turn_started_at_ms = started;
+        s.turn_prompt = self.turns.open_prompt(id);
+        reset_pause(s);
+        Some(s.clone())
+    }
+
+    /// Pausa ou retoma o agente: só o estado, sem sinal — quem chama manda
+    /// o SIGSTOP/SIGCONT antes ([`crate::pty::PtyPool::signal_group`]).
+    /// Pausa só sessão de agente aberta pelo TYBA (o agente é o líder do
+    /// PTY; num shell, o job parado faria o shell tomar o terminal) e com
+    /// turno aberto. Retomar vale sempre que está pausada. `Err` quando não
+    /// pode; `Ok(None)` quando já estava assim.
+    pub(crate) fn apply_paused(
+        &self,
+        id: SessionId,
+        paused: bool,
+        now_ms: u64,
+    ) -> Result<Option<Session>, String> {
+        let mut sessions = self.sessions.write();
+        let s = sessions
+            .get_mut(&id)
+            .ok_or_else(|| crate::error::AppError::new("session.not_found").json())?;
+        match (paused, s.paused_at_ms) {
+            (true, Some(_)) | (false, None) => Ok(None),
+            (true, None) => {
+                if !matches!(s.kind, SessionKind::Agent { .. }) {
+                    return Err(crate::error::AppError::new("session.pause_not_agent").json());
+                }
+                if s.turn_started_at_ms.is_none() {
+                    return Err(crate::error::AppError::new("session.pause_no_turn").json());
+                }
+                s.paused_at_ms = Some(now_ms);
+                Ok(Some(s.clone()))
+            }
+            (false, Some(since)) => {
+                s.paused_ms += now_ms.saturating_sub(since);
+                s.paused_at_ms = None;
+                Ok(Some(s.clone()))
+            }
+        }
+    }
+
+    /// Ver [`Self::apply_paused`].
+    pub fn set_paused(
+        &self,
+        app: &AppHandle,
+        id: SessionId,
+        paused: bool,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if let Some(session) = self.apply_paused(id, paused, now_ms)? {
+            emit_status(app, &session);
+        }
+        Ok(())
+    }
+
+    /// Mexe na fala final guardada para o handoff. Sem IPC e sem `persist`:
+    /// o campo não sai do core.
+    pub(crate) fn update_last_words(
+        &self,
+        id: SessionId,
+        f: impl FnOnce(&mut Option<crate::agent::handoff::LastWords>),
+    ) {
+        if let Some(s) = self.sessions.write().get_mut(&id) {
+            f(&mut s.last_words);
+        }
     }
 
     /// Grava o id da conversa nativa do agente. Chamado de dentro do handler de
@@ -941,7 +1917,17 @@ impl SessionManager {
     /// Id implausível é descartado em silêncio — ele viraria argumento de
     /// `claude --resume` / `codex resume`, e o que não passa por
     /// [`crate::agent::conversation::is_plausible`] não chega ao argv.
-    pub fn set_agent_conversation_id(&self, app: &AppHandle, id: SessionId, conversation: &str) {
+    ///
+    /// `cwd` é a pasta em que a conversa roda, e anda em par com o id: um id
+    /// novo troca a pasta junto (mesmo para `None`); o mesmo id só a atualiza
+    /// quando vem uma (`None` ali é "não sei", não "esqueça").
+    pub fn set_agent_conversation_id(
+        &self,
+        app: &AppHandle,
+        id: SessionId,
+        conversation: &str,
+        cwd: Option<&Path>,
+    ) {
         if !crate::agent::conversation::is_plausible(conversation) {
             return;
         }
@@ -949,12 +1935,197 @@ impl SessionManager {
         let Some(s) = sessions.get_mut(&id) else {
             return;
         };
-        if s.agent_conversation_id.as_deref() == Some(conversation) {
+        if !pair_conversation(s, conversation, cwd) {
             return;
         }
-        s.agent_conversation_id = Some(conversation.to_string());
-        let _ = self.store.upsert_session(s);
+        self.persist(s);
         emit_status(app, s);
+    }
+
+    /// Liga o convite de retomar a conversa do Claude num shell restaurado.
+    /// Só para shell com id de conversa plausível — o resto não tem o que
+    /// retomar por este caminho.
+    pub fn offer_shell_resume(&self, app: &AppHandle, id: SessionId) {
+        let mut sessions = self.sessions.write();
+        let Some(s) = sessions.get_mut(&id) else {
+            return;
+        };
+        let plausible = s
+            .agent_conversation_id
+            .as_deref()
+            .is_some_and(crate::agent::conversation::is_plausible);
+        if !matches!(s.kind, SessionKind::Shell) || !plausible || s.shell_resume_offer {
+            return;
+        }
+        s.shell_resume_offer = true;
+        emit_status(app, s);
+    }
+
+    /// Desliga o convite (dono dispensou, aceitou, ou um agente subiu no
+    /// shell). Idempotente: sem convite, não emite nada.
+    pub fn clear_shell_resume_offer(&self, app: &AppHandle, id: SessionId) {
+        let mut sessions = self.sessions.write();
+        let Some(s) = sessions.get_mut(&id) else {
+            return;
+        };
+        if !s.shell_resume_offer {
+            return;
+        }
+        s.shell_resume_offer = false;
+        emit_status(app, s);
+    }
+
+    /// Desliga o convite de todo shell que oferecia retomar `conversation` —
+    /// ela acabou de ser retomada em um deles.
+    pub fn clear_shell_resume_offers_for(&self, app: &AppHandle, conversation: &str) {
+        let mut sessions = self.sessions.write();
+        for s in sessions.values_mut() {
+            if s.shell_resume_offer && s.agent_conversation_id.as_deref() == Some(conversation) {
+                s.shell_resume_offer = false;
+                emit_status(app, s);
+            }
+        }
+    }
+
+    /// A conversa que o clique em "Retomar" deve retomar (com a pasta gravada
+    /// junto, ainda não validada), ou o motivo de não dar. Só shell vivo, com o
+    /// convite ainda de pé e id plausível — o id veio do disco e vira texto
+    /// digitado no shell.
+    pub fn shell_resume_target(&self, id: SessionId) -> Result<(String, Option<PathBuf>), String> {
+        let sessions = self.sessions.read();
+        let s = sessions
+            .get(&id)
+            .ok_or_else(|| crate::error::AppError::new("session.not_found").json())?;
+        shell_resume_target_of(s)
+    }
+
+    /// Guarda o modelo que o agente declarou no payload do hook. Chamado a cada
+    /// evento: sai cedo quando nada mudou. Não vai ao SQLite.
+    pub fn set_agent_model(&self, app: &AppHandle, id: SessionId, model: &str) {
+        if let Some(session) = self.apply_agent_model(id, model) {
+            emit_status(app, &session);
+        }
+    }
+
+    fn apply_agent_model(&self, id: SessionId, model: &str) -> Option<Session> {
+        let model = plausible_model(model)?;
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        if s.agent_model.as_deref() == Some(model) {
+            return None;
+        }
+        s.agent_model = Some(model.to_string());
+        Some(s.clone())
+    }
+
+    /// Marca (ou desmarca) que a sessão roda só por subagente. Não vai ao
+    /// SQLite.
+    pub fn set_subagents_working(&self, app: &AppHandle, id: SessionId, working: bool) {
+        if let Some(session) = self.apply_subagents_working(id, working) {
+            emit_status(app, &session);
+        }
+    }
+
+    fn apply_subagents_working(&self, id: SessionId, working: bool) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        if s.subagents_working == working {
+            return None;
+        }
+        s.subagents_working = working;
+        Some(s.clone())
+    }
+
+    /// O estado de conexão de uma sessão sem Cano (a de host, R2 bloco 5).
+    pub fn set_connection(&self, app: &AppHandle, id: SessionId, connection: ConnectionState) {
+        if let Some(session) = self.apply_connection(id, connection) {
+            emit_status(app, &session);
+        }
+    }
+
+    /// A mutação de [`Self::set_connection`], sem IPC.
+    pub(crate) fn apply_connection(
+        &self,
+        id: SessionId,
+        connection: ConnectionState,
+    ) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        if s.connection == connection {
+            return None;
+        }
+        s.connection = connection;
+        Some(s.clone())
+    }
+
+    /// S5: a fase da instalação do agente em todas as abas do host
+    /// `host_id` (a instalação é do host, não de uma aba).
+    pub fn set_remote_install(
+        &self,
+        app: &AppHandle,
+        host_id: &str,
+        install: Option<RemoteInstall>,
+    ) {
+        for session in self.apply_remote_install(host_id, install) {
+            emit_status(app, &session);
+        }
+    }
+
+    /// A mutação de [`Self::set_remote_install`], sem IPC: as sessões que
+    /// mudaram.
+    pub(crate) fn apply_remote_install(
+        &self,
+        host_id: &str,
+        install: Option<RemoteInstall>,
+    ) -> Vec<Session> {
+        let mut sessions = self.sessions.write();
+        sessions
+            .values_mut()
+            .filter(|s| matches!(&s.kind, SessionKind::Remote { host_id: h } if h == host_id))
+            .filter(|s| s.remote_install != install)
+            .map(|s| {
+                s.remote_install = install.clone();
+                s.clone()
+            })
+            .collect()
+    }
+
+    /// Põe ou tira a nota de atividade da sessão. Não vai ao SQLite.
+    pub fn set_status_note(&self, app: &AppHandle, id: SessionId, note: Option<&str>) {
+        if let Some(session) = self.apply_status_note(id, note) {
+            emit_status(app, &session);
+        }
+    }
+
+    fn apply_status_note(&self, id: SessionId, note: Option<&str>) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        if s.status_note.as_deref() == note {
+            return None;
+        }
+        s.status_note = note.map(str::to_string);
+        Some(s.clone())
+    }
+
+    /// D5: o token que o processo de um PTY religado recebeu no spawn, de
+    /// volta do daemon. Só em memória, como o de um spawn novo.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn restore_pane_token(&self, id: SessionId, token: &str) {
+        self.pane_tokens.lock().insert(id, token.to_string());
+    }
+
+    /// A sessão dona de um token de pane (M6-B), comparando em tempo
+    /// constante. `None` para token desconhecido ou de sessão que já saiu.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn session_for_pane_token(&self, token: &str) -> Option<SessionId> {
+        let tokens = self.pane_tokens.lock();
+        let mut found = None;
+        for (id, known) in tokens.iter() {
+            if crate::agent::claude_plugin::token_eq(known, token) {
+                found = Some(*id);
+            }
+        }
+        found.filter(|id| self.sessions.read().contains_key(id))
     }
 
     /// Começa (ou recomeça) o ciclo do Cano de uma sessão, e leva a fase dele
@@ -1037,6 +2208,12 @@ impl SessionManager {
         if let (_, Some(session)) = self.apply_cano_login(id, now) {
             emit_status(app, &session);
         }
+        // Remoto R1: o daemon do TYBA no host (consentimento no pane). Em
+        // segundo plano; com "Nunca neste host", nada.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(SessionKind::Ssh { host_id }) = self.get(id).map(|s| s.kind) {
+            crate::remote::flow::on_login(app, &self.store, id, &host_id);
+        }
     }
 
     /// Tentativa pedida pelo dono. Sessão sem ciclo em memória (layout mantido
@@ -1091,20 +2268,59 @@ impl SessionManager {
         reattach
     }
 
-    pub fn mark_seen(&self, app: &AppHandle, id: SessionId) {
-        let mut sessions = self.sessions.write();
-        if let Some(s) = sessions.get_mut(&id) {
-            if !s.attention {
-                return;
-            }
-            s.attention = false;
-            emit_status(app, s);
+    /// Grava a pasta em que o usuário abriu uma sessão local nas pastas
+    /// recentes da tela inicial. Só a pasta com que a sessão nasce: o `cd` do
+    /// shell (OSC 7) não passa por aqui. Ver [`recent_folder_candidate`].
+    pub fn remember_recent_folder(&self, kind: &SessionKind, requested: Option<&Path>) {
+        let home = std::env::var("HOME").ok().map(PathBuf::from);
+        let Some(folder) = recent_folder_candidate(kind, requested, home.as_deref()) else {
+            return;
+        };
+        // Worktree que o próprio TYBA criou (review, conflito) não é pasta
+        // escolhida: agente aberto pela tela inicial numa pasta do usuário é.
+        if crate::worktree::managed_root()
+            .is_ok_and(|root| folder.starts_with(crate::repo::canonicalize_or(&root)))
+        {
+            return;
+        }
+        let at_ms = crate::approvals::now_ms() as i64;
+        if let Err(e) = self
+            .store
+            .touch_recent_folder(&folder.to_string_lossy(), at_ms)
+        {
+            eprintln!("tyba: pasta recente não gravada: {e}");
         }
     }
 
+    pub fn mark_seen(&self, app: &AppHandle, id: SessionId) {
+        if let Some(s) = self.apply_seen(id) {
+            emit_status(app, &s);
+        }
+    }
+
+    /// A mutação do `mark_seen`, sem IPC: apaga a atenção da sessão e o
+    /// "concluído" do agente remoto. `None` quando nada mudou.
+    fn apply_seen(&self, id: SessionId) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        let s = sessions.get_mut(&id)?;
+        let remote_unseen = s.remote_agent.as_ref().is_some_and(|a| a.unseen);
+        if !s.attention && !remote_unseen {
+            return None;
+        }
+        s.attention = false;
+        if let Some(agent) = s.remote_agent.as_mut() {
+            agent.unseen = false;
+        }
+        Some(s.clone())
+    }
+
     pub fn dispose(&self, pty_pool: &SharedPtyPool, id: SessionId) {
-        self.sessions.write().remove(&id);
+        let removed = self.sessions.write().remove(&id);
+        crate::agent::asking::book().clear(id);
+        crate::agent::prompt_queue::book().forget(id);
         self.canos.lock().remove(&id);
+        self.pane_tokens.lock().remove(&id);
+        self.turns.forget(id);
         crate::history::forget_session_host(&id.to_string());
         // O canal por Host sobrevive à sessão (ele é do Host), então o que é
         // por sessão sai daqui — senão cada SSH Session que já existiu deixa um
@@ -1112,8 +2328,64 @@ impl SessionManager {
         if let Some(queries) = self.host_queries.get() {
             queries.forget_session(id);
         }
-        let _ = pty_pool.kill(id);
-        let _ = self.store.remove_session(id);
+        if pty_pool.kill(id).is_err() {
+            if let (Some(session), Some(hook)) = (&removed, self.orphaned.get()) {
+                hook(session);
+            }
+        }
+        // Depois do kill: o EOF que ele provoca finaliza o bloco em voo. O
+        // `close` também barra o que o finalizador entregar mais tarde.
+        crate::blocks::LIVE.close(&id.to_string());
+        crate::history::LIVE.close(&id.to_string());
+        // A linha da sessão aberta em outro TYBA é daquele app (D7 (c)).
+        if !self.is_elsewhere(id) {
+            let _ = self.store.remove_session(id);
+        }
+    }
+
+    /// "Desanexar" a sessão de host `id` (R2, decisão do dono 2026-12-05):
+    /// a aba sai, a sessão segue viva lá e o histórico daqui fica, como o
+    /// de uma sessão encerrada aqui — linha no banco, blocos, scrollback.
+    /// Ela vira morta (`Exited`) e sem aba: o boot não a religa; quem a
+    /// reabre é o dono, pelo "Abrir".
+    ///
+    /// Primeiro passo, ANTES do `Detach` na rede (gate do R2): grava a morte
+    /// já, para um ⌘Q no meio não deixar a linha `Running` que o boot
+    /// religaria, e avisa a tela e o `tyba events`.
+    pub fn mark_detached(&self, app: &AppHandle, id: SessionId) {
+        if let Some(ended) = self.mark_detached_quiet(id) {
+            emit_status(app, &ended);
+        }
+    }
+
+    fn mark_detached_quiet(&self, id: SessionId) -> Option<Session> {
+        let ended = {
+            let mut sessions = self.sessions.write();
+            let s = sessions.get_mut(&id)?;
+            s.status = SessionStatus::Exited { code: -1 };
+            s.connection = ConnectionState::Live;
+            s.observed = None;
+            s.clone()
+        };
+        self.persist(&ended);
+        Some(ended)
+    }
+
+    /// Segundo passo do Desanexar, depois do `Detach`: o que a sessão
+    /// segurava em memória sai, e o bloco em voo fecha (a saída que a
+    /// emissora processou até o corte já entrou nele).
+    pub fn detach_here(&self, id: SessionId) {
+        crate::agent::asking::book().clear(id);
+        crate::agent::prompt_queue::book().forget(id);
+        self.canos.lock().remove(&id);
+        self.pane_tokens.lock().remove(&id);
+        self.turns.forget(id);
+        crate::history::forget_session_host(&id.to_string());
+        if let Some(queries) = self.host_queries.get() {
+            queries.forget_session(id);
+        }
+        crate::blocks::LIVE.close(&id.to_string());
+        crate::history::LIVE.close(&id.to_string());
     }
 
     /// Traz de volta as sessões persistidas, todas mortas: o PTY não sobrevive ao
@@ -1124,16 +2396,46 @@ impl SessionManager {
         let persisted = self.store.load_sessions()?;
         let mut sessions = self.sessions.write();
         for mut s in persisted {
-            if !matches!(
+            let ended = matches!(
                 s.status,
                 SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
-            ) {
+            );
+            // A sessão de host (R2 bloco 6): o ⌘Q a desanexou e o processo
+            // segue no daemon de lá. Volta desligada, à espera da volta
+            // (`boot_remote` no `lib.rs`), nunca como encerrada.
+            if !ended && matches!(s.kind, SessionKind::Remote { .. }) {
+                s.connection = ConnectionState::Dropped;
+            } else if !ended {
                 s.status = SessionStatus::Exited { code: -1 };
                 let _ = self.store.upsert_session(&s);
             }
             sessions.entry(s.id).or_insert(s);
         }
         Ok(())
+    }
+
+    /// As abas de host que o boot religa (R2 bloco 6): as que o banco
+    /// trouxe vivas, com o host de cada uma.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub fn detached_on_host(&self) -> Vec<(SessionId, String)> {
+        let mut out: Vec<(SessionId, String, DateTime<Utc>)> = self
+            .sessions
+            .read()
+            .values()
+            .filter_map(|s| match &s.kind {
+                SessionKind::Remote { host_id }
+                    if !matches!(
+                        s.status,
+                        SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+                    ) =>
+                {
+                    Some((s.id, host_id.clone(), s.created_at))
+                }
+                _ => None,
+            })
+            .collect();
+        out.sort_by_key(|(_, _, at)| *at);
+        out.into_iter().map(|(id, host, _)| (id, host)).collect()
     }
 
     /// Sessões mortas herdadas do processo anterior, na ordem de criação.
@@ -1156,7 +2458,27 @@ impl SessionManager {
     pub fn forget(&self, id: SessionId) {
         self.sessions.write().remove(&id);
         self.canos.lock().remove(&id);
+        self.pane_tokens.lock().remove(&id);
+        self.turns.forget(id);
         let _ = self.store.remove_session(id);
+    }
+}
+
+/// A época de quem sobe no id de `previous`: a mesma, salvo se ela tinha
+/// encerrado — subir de novo uma sessão encerrada (o "Abrir" de uma de host
+/// desanexada, retomar um agente) é uma reabertura, e só ela muda a época.
+fn reopened_epoch(previous: Option<&Session>) -> u32 {
+    match previous {
+        Some(s)
+            if matches!(
+                s.status,
+                SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+            ) =>
+        {
+            s.epoch + 1
+        }
+        Some(s) => s.epoch,
+        None => 0,
     }
 }
 
@@ -1176,7 +2498,14 @@ pub const STARTUP_PREF_KEY: &str = "pref.startup";
 
 impl SessionKind {
     pub fn forgettable_on_fresh(&self) -> bool {
-        !matches!(self, SessionKind::Ssh { .. })
+        !self.stays_on_host()
+    }
+
+    /// O processo segue no host quando a aba sai deste TYBA: a SSH (o tmux
+    /// de lá) e a do daemon de um host (R2). O "Encerrar todas as sessões"
+    /// não as toca (decisão 7) e o boot não as esquece.
+    pub fn stays_on_host(&self) -> bool {
+        matches!(self, SessionKind::Ssh { .. } | SessionKind::Remote { .. })
     }
 }
 
@@ -1190,8 +2519,70 @@ impl StartupMode {
     }
 }
 
-fn emit_status(app: &AppHandle, session: &Session) {
+const MODEL_MAX_CHARS: usize = 128;
+
+/// O `model` do payload vira texto na tela: aparado, sem controle e curto. Um
+/// slug real (`gpt-5.5-codex`, `claude-opus-4-1`) passa; lixo some.
+fn plausible_model(model: &str) -> Option<&str> {
+    let model = model.trim();
+    (!model.is_empty()
+        && model.chars().count() <= MODEL_MAX_CHARS
+        && !model.chars().any(char::is_control))
+    .then_some(model)
+}
+
+/// Grava o par (conversa, pasta) em `s`. Devolve se algo mudou — ver
+/// [`SessionManager::set_agent_conversation_id`].
+fn pair_conversation(s: &mut Session, conversation: &str, cwd: Option<&Path>) -> bool {
+    if s.agent_conversation_id.as_deref() != Some(conversation) {
+        s.agent_conversation_id = Some(conversation.to_string());
+        s.agent_conversation_cwd = cwd.map(Path::to_path_buf);
+        return true;
+    }
+    match cwd {
+        Some(dir) if s.agent_conversation_cwd.as_deref() != Some(dir) => {
+            s.agent_conversation_cwd = Some(dir.to_path_buf());
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A regra de [`SessionManager::shell_resume_target`], separada para teste.
+fn shell_resume_target_of(s: &Session) -> Result<(String, Option<PathBuf>), String> {
+    let refused = |code: &str| crate::error::AppError::new(code).json();
+    if !matches!(s.kind, SessionKind::Shell) {
+        return Err(refused("session.resume_shell_only"));
+    }
+    if !s.shell_resume_offer {
+        return Err(refused("session.resume_none"));
+    }
+    if matches!(
+        s.status,
+        SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+    ) {
+        return Err(refused("session.resume_ended"));
+    }
+    s.agent_conversation_id
+        .clone()
+        .filter(|c| crate::agent::conversation::is_plausible(c))
+        .map(|c| (c, s.agent_conversation_cwd.clone()))
+        .ok_or_else(|| refused("session.resume_none"))
+}
+
+pub(crate) fn emit_status(app: &AppHandle, session: &Session) {
+    // O `tyba events` vê a mesma cópia que a tela, na mesma ordem.
+    crate::cli::events::hub().session_changed(session);
     let _ = app.emit(&format!("session://status/{}", session.id), session.clone());
+}
+
+/// O shell esconde o `PS1` (modo prompt) onde a linha de digitar do TYBA o
+/// substitui: na grade e no nó Terminal do Orbit, que mostra o mesmo painel
+/// (único `SessionOwner::Orbit` que passa por `create_shell_session_as`; o
+/// nó Processo é `bash -lc` sem o rc do TYBA e nunca entra em modo prompt).
+/// Os dois seguem a preferência do dono.
+fn wants_prompt_mode(integration: bool, pref: bool) -> bool {
+    integration && pref
 }
 
 /// Quem sabe se o shell que subiu fala o protocolo do TYBA é quem montou o
@@ -1262,6 +2653,33 @@ pub fn expand_home(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// A pasta que entra nas recentes quando uma sessão `kind` abre em
+/// `requested`, ou `None` quando não entra: sessão remota (SSH, container),
+/// sem pasta pedida, pasta que não existe (o spawn cairia no home), o próprio
+/// home e a raiz.
+pub fn recent_folder_candidate(
+    kind: &SessionKind,
+    requested: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if !matches!(kind, SessionKind::Shell | SessionKind::Agent { .. }) {
+        return None;
+    }
+    let expanded = expand_home(requested?);
+    if !expanded.is_dir() {
+        return None;
+    }
+    let folder = strip_verbatim_prefix(&crate::repo::canonicalize_or(&expanded));
+    // A raiz não tem pai.
+    folder.parent()?;
+    if let Some(home) = home {
+        if folder == strip_verbatim_prefix(&crate::repo::canonicalize_or(home)) {
+            return None;
+        }
+    }
+    Some(folder)
+}
+
 /// O `is_dir()` daqui é o que faz uma pasta que sumiu virar `$HOME` em vez de
 /// erro de spawn — inclusive no reopen do arranque, onde é o único stat que
 /// sobra para a política [`cwd::ReopenPolicy::Unchecked`]. É também onde o
@@ -1319,66 +2737,20 @@ fn cached_integration_path(
     }
 }
 
-fn integration_dir(name: &str) -> std::io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("tyba-{name}-{}", current_uid()));
+/// `tyba-…` no app instalado, `tyba-dev-…` no build de dev: os dois rodam ao
+/// mesmo tempo e cada um grava a sua versão dos scripts.
+fn integration_dir_name(name: &str) -> String {
+    format!("{}-{name}-{}", crate::profile::CHANNEL_TAG, current_uid())
+}
+
+pub(crate) fn integration_dir(name: &str) -> std::io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(integration_dir_name(name));
     create_private_dir(&dir)?;
     verify_private_dir(&dir)?;
     Ok(dir)
 }
 
-fn integration_denied(reason: &str) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        format!("diretório de shell integration {reason}"),
-    )
-}
-
-pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let result = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new().mode(0o700).create(dir)
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::create_dir(dir)
-        }
-    };
-    match result {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn verify_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let meta = std::fs::symlink_metadata(dir)?;
-    if !meta.is_dir() {
-        return Err(integration_denied("não é um diretório"));
-    }
-    if meta.uid() != unsafe { libc::getuid() } {
-        return Err(integration_denied("pertence a outro usuário"));
-    }
-    if meta.mode() & 0o077 != 0 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        if std::fs::symlink_metadata(dir)?.permissions().mode() & 0o077 != 0 {
-            return Err(integration_denied("acessível a outros usuários"));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn verify_private_dir(dir: &Path) -> std::io::Result<()> {
-    if !std::fs::symlink_metadata(dir)?.is_dir() {
-        return Err(integration_denied("não é um diretório"));
-    }
-    Ok(())
-}
+pub(crate) use tyba_ptyd::private_dir::{create_private_dir, verify_private_dir};
 
 pub(crate) fn write_private(dir: &Path, name: &str, contents: &str) -> std::io::Result<()> {
     write_private_bytes(dir, name, contents.as_bytes())
@@ -1386,9 +2758,12 @@ pub(crate) fn write_private(dir: &Path, name: &str, contents: &str) -> std::io::
 
 pub(crate) fn write_private_bytes(dir: &Path, name: &str, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
+    // Um tmp por escrita (pid + contador): dois spawns no mesmo processo
+    // escrevendo o mesmo arquivo não apagam nem renomeiam o tmp um do outro.
+    // Sobra de um processo morto com o mesmo pid só pula para o próximo nome.
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -1398,7 +2773,15 @@ pub(crate) fn write_private_bytes(dir: &Path, name: &str, contents: &[u8]) -> st
         opts.mode(0o600);
     }
 
-    let mut file = opts.open(&tmp)?;
+    let (tmp, mut file) = loop {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        match opts.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
     let written = file.write_all(contents).and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = written {
@@ -1461,6 +2844,92 @@ fn write_bash_integration() -> std::io::Result<PathBuf> {
     let dir = integration_dir("bash")?;
     write_private(&dir, TYBA_BASH_RC_NAME, TYBA_BASH_RC)?;
     Ok(dir.join(TYBA_BASH_RC_NAME))
+}
+
+// Só Unix: o wrapper é um script sh e só `write_agent_wrapper` (cfg(unix)) o usa.
+#[cfg(unix)]
+pub(crate) const TYBA_CLAUDE_WRAPPER: &str = include_str!("tyba-claude-wrapper.sh");
+/// O wrapper `codex` do pane: vai para `tyba _codex` (ver `agent::codex_shim`).
+#[cfg(unix)]
+pub(crate) const TYBA_CODEX_WRAPPER: &str = include_str!("tyba-codex-wrapper.sh");
+/// O `tyba` do pane: repassa para `tyba _cli` (ver [`crate::cli`]).
+#[cfg(unix)]
+pub(crate) const TYBA_CLI_WRAPPER: &str = include_str!("tyba-cli-wrapper.sh");
+
+/// Diretório com o wrapper `claude` do TYBA (M6-A do claude-monitor), que o
+/// rc põe na frente do PATH do pane. Privado (0700, do usuário, verificado
+/// por `integration_dir`): ninguém mais pode trocar o que o pane executa
+/// quando alguém roda `claude`.
+#[cfg(unix)]
+fn agent_wrapper_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    cached_integration_path(&DIR, write_agent_wrapper, "wrapper do claude")
+}
+
+/// A pasta de hooks git do TYBA (`core.hooksPath` de toda sessão de agente):
+/// o `pre-push` que recusa main/master e os de passagem para os do usuário.
+/// Ver [`crate::agent::git_hooks`].
+///
+/// Mora na pasta de dados do app (a do `tyba.db`, separada entre dev e
+/// produção pelo identificador do perfil), não no temporário. Conferida a
+/// CADA sessão de agente e regravada se sumiu, foi mexida ou é de outra
+/// versão (só leitura depois de gravada). Sem conseguir, devolve o motivo: a
+/// sessão sobe sem o hook, e quem chama avisa o dono.
+pub(crate) fn ensure_git_hooks() -> Result<PathBuf, String> {
+    // No Windows o app aberto pela GUI pode não ter `HOME`.
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let dir = git_hooks_dir_in(std::env::var_os("TYBA_DATA_DIR"), home.as_deref())
+        .ok_or("sem pasta de dados do TYBA (HOME)")?;
+    crate::agent::git_hooks::ensure_hooks(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// `<dados do TYBA>/git-hooks`: `TYBA_DATA_DIR`, ou a pasta de dados do app
+/// por perfil.
+fn git_hooks_dir_in(
+    data_dir_env: Option<std::ffi::OsString>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let root = data_dir_env
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.map(crate::lsp::data_dir))?;
+    Some(root.join("git-hooks"))
+}
+
+/// A pasta do wrapper `claude` que o agente aberto pelo TYBA põe na frente do
+/// PATH (guarda-corpo do claude aninhado). Fora do unix não há wrapper.
+pub(crate) fn nested_guard_wrapper() -> Option<&'static Path> {
+    #[cfg(unix)]
+    {
+        agent_wrapper_dir()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn write_agent_wrapper() -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = integration_dir("bin")?;
+    write_private(&dir, "claude", TYBA_CLAUDE_WRAPPER)?;
+    std::fs::set_permissions(dir.join("claude"), std::fs::Permissions::from_mode(0o700))?;
+    write_private(&dir, "codex", TYBA_CODEX_WRAPPER)?;
+    std::fs::set_permissions(dir.join("codex"), std::fs::Permissions::from_mode(0o700))?;
+    write_private(&dir, "tyba", TYBA_CLI_WRAPPER)?;
+    std::fs::set_permissions(dir.join("tyba"), std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 fn current_uid() -> String {
@@ -1710,6 +3179,21 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 pub type SharedSessionManager = Arc<SessionManager>;
 
 #[cfg(test)]
+mod prompt_mode_tests {
+    use super::wants_prompt_mode;
+
+    /// Grade e nó Terminal do Orbit seguem a mesma regra: a preferência, e só
+    /// com a integração (sem o hook o `PS1` não sai da tela).
+    #[test]
+    fn prompt_mode_follows_the_pref_with_integration() {
+        assert!(wants_prompt_mode(true, true));
+        assert!(!wants_prompt_mode(false, true));
+        assert!(!wants_prompt_mode(true, false));
+        assert!(!wants_prompt_mode(false, false));
+    }
+}
+
+#[cfg(test)]
 mod hook_zsh_tests {
     use super::TYBA_ZSH_RC;
 
@@ -1824,10 +3308,138 @@ mod hook_zsh_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn make(kind: SessionKind, status: SessionStatus) -> Session {
+    /// Gate do 4b: a sessão remota que sai antes do registro (entre o
+    /// `list` e o `attach`) não fica `Running`: o `on_exit` roda quando o
+    /// registro acaba, uma vez só.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_exit_before_the_register_runs_after_it() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&runs);
+        let exit = ExitAfterRegister::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        exit.on_exit()();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(exit.registered("sessão"), "sessão");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_exit_after_the_register_runs_at_once() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&runs);
+        let exit = ExitAfterRegister::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let on_exit = exit.on_exit();
+        exit.registered(());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        on_exit();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn opencode_runner_kind_round_trips_as_opencode() {
+        let json = serde_json::to_string(&AgentRunnerKind::Opencode).unwrap();
+        assert_eq!(json, "\"opencode\"");
+        assert_eq!(
+            serde_json::from_str::<AgentRunnerKind>(&json).unwrap(),
+            AgentRunnerKind::Opencode
+        );
+    }
+
+    #[test]
+    fn recent_folder_only_for_local_sessions_in_a_chosen_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("projeto");
+        std::fs::create_dir(&project).unwrap();
+        let project_canon = strip_verbatim_prefix(&crate::repo::canonicalize_or(&project));
+        let h = Some(home.path());
+        let agent = SessionKind::Agent {
+            runner: AgentRunnerKind::ClaudeCode,
+        };
+
+        assert_eq!(
+            recent_folder_candidate(&SessionKind::Shell, Some(&project), h),
+            Some(project_canon.clone())
+        );
+        assert_eq!(
+            recent_folder_candidate(&agent, Some(&project), h),
+            Some(project_canon)
+        );
+        let ssh = SessionKind::Ssh {
+            host_id: "host-sintetico".into(),
+        };
+        assert_eq!(recent_folder_candidate(&ssh, Some(&project), h), None);
+        let container = SessionKind::Container {
+            host_id: None,
+            container_id: "c0ffee".into(),
+        };
+        assert_eq!(recent_folder_candidate(&container, Some(&project), h), None);
+        assert_eq!(recent_folder_candidate(&SessionKind::Shell, None, h), None);
+        assert_eq!(
+            recent_folder_candidate(&SessionKind::Shell, Some(home.path()), h),
+            None
+        );
+        assert_eq!(
+            recent_folder_candidate(&SessionKind::Shell, Some(Path::new("/")), h),
+            None
+        );
+        assert_eq!(
+            recent_folder_candidate(&SessionKind::Shell, Some(&project.join("sumiu")), h),
+            None
+        );
+    }
+
+    #[test]
+    fn remote_session_does_not_record_recent_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let ssh = SessionKind::Ssh {
+            host_id: "host-sintetico".into(),
+        };
+        manager.remember_recent_folder(&ssh, Some(dir.path()));
+        assert!(store.list_recent_folders().unwrap().is_empty());
+
+        manager.remember_recent_folder(&SessionKind::Shell, Some(dir.path()));
+        assert_eq!(store.list_recent_folders().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn git_hooks_live_in_the_app_data_dir() {
+        let home = Path::new("/Users/x");
+        assert_eq!(
+            git_hooks_dir_in(None, Some(home)),
+            Some(crate::lsp::data_dir(home).join("git-hooks"))
+        );
+        assert!(!git_hooks_dir_in(None, Some(home))
+            .unwrap()
+            .starts_with(std::env::temp_dir()));
+        assert_eq!(
+            git_hooks_dir_in(Some("/dados/tyba".into()), Some(home)),
+            Some(PathBuf::from("/dados/tyba/git-hooks"))
+        );
+        assert_eq!(git_hooks_dir_in(None, None), None);
+    }
+
+    #[test]
+    fn integration_dir_is_per_profile() {
+        let name = integration_dir_name("zsh");
+        assert_eq!(
+            name,
+            format!("{}-zsh-{}", crate::profile::CHANNEL_TAG, current_uid())
+        );
+        // perfil de release nos testes: o nome de sempre
+        assert!(name.starts_with("tyba-zsh-"), "{name}");
+    }
+
+    pub(crate) fn make(kind: SessionKind, status: SessionStatus) -> Session {
         Session {
             id: SessionId::new_v4(),
             kind,
@@ -1842,9 +3454,105 @@ mod tests {
             connection_failure: None,
             agent_conversation_id: None,
             observed: None,
-            opened_by_gate: false,
-            did_work: false,
+            remote_agent: None,
+            remote_install: None,
+            agent_model: None,
+            status_note: None,
+            subagents_working: false,
+            agent_usage: None,
+            last_turn: None,
+            turn_open: false,
+            turn_started_at_ms: None,
+            turn_prompt: None,
+            paused_at_ms: None,
+            paused_ms: 0,
+            waiting_since_ms: None,
+            last_words: None,
+            shell_resume_offer: false,
+            epoch: 0,
+            agent_conversation_cwd: None,
+            owner: Default::default(),
         }
+    }
+
+    // --- item 3 do claude-monitor: retomar a conversa no shell restaurado ---
+
+    fn offered_shell(conversation: Option<&str>) -> Session {
+        let mut s = make(SessionKind::Shell, SessionStatus::Running);
+        s.agent_conversation_id = conversation.map(str::to_string);
+        s.shell_resume_offer = true;
+        s
+    }
+
+    #[test]
+    fn shell_resume_target_is_the_conversation_of_an_offered_live_shell() {
+        let mut s = offered_shell(Some("5f2a1c40-0000-4000-8000-00000000abcd"));
+        s.agent_conversation_cwd = Some(PathBuf::from("/home/u/repo"));
+        assert_eq!(
+            shell_resume_target_of(&s),
+            Ok((
+                "5f2a1c40-0000-4000-8000-00000000abcd".to_string(),
+                Some(PathBuf::from("/home/u/repo"))
+            ))
+        );
+    }
+
+    #[test]
+    fn a_new_conversation_takes_its_own_dir_and_never_inherits_the_old_one() {
+        let mut s = make(SessionKind::Shell, SessionStatus::Running);
+        assert!(pair_conversation(
+            &mut s,
+            "aaaaaaaa-1",
+            Some(Path::new("/home/u/a"))
+        ));
+        // Mesmo id sem pasta: "não sei", mantém a que tinha.
+        assert!(!pair_conversation(&mut s, "aaaaaaaa-1", None));
+        assert_eq!(
+            s.agent_conversation_cwd.as_deref(),
+            Some(Path::new("/home/u/a"))
+        );
+        // Id novo sem pasta: a da conversa anterior NÃO vem junto.
+        assert!(pair_conversation(&mut s, "bbbbbbbb-2", None));
+        assert_eq!(s.agent_conversation_cwd, None);
+        // Mesmo id, pasta chegando depois: grava.
+        assert!(pair_conversation(
+            &mut s,
+            "bbbbbbbb-2",
+            Some(Path::new("/home/u/b"))
+        ));
+        assert_eq!(
+            s.agent_conversation_cwd.as_deref(),
+            Some(Path::new("/home/u/b"))
+        );
+    }
+
+    #[test]
+    fn shell_resume_target_refuses_without_offer_dead_shell_or_agent_session() {
+        let mut s = offered_shell(Some("5f2a1c40-0000-4000-8000-00000000abcd"));
+        s.shell_resume_offer = false;
+        assert!(shell_resume_target_of(&s).is_err());
+
+        let mut s = offered_shell(Some("5f2a1c40-0000-4000-8000-00000000abcd"));
+        s.status = SessionStatus::Exited { code: 0 };
+        assert!(shell_resume_target_of(&s).is_err());
+
+        let mut s = offered_shell(Some("5f2a1c40-0000-4000-8000-00000000abcd"));
+        s.kind = SessionKind::Agent {
+            runner: AgentRunnerKind::ClaudeCode,
+        };
+        assert!(shell_resume_target_of(&s).is_err());
+    }
+
+    #[test]
+    fn shell_resume_target_never_hands_out_an_implausible_id() {
+        // Vira texto digitado no shell: nada com espaço, `;` ou `-` inicial.
+        for bad in ["--dangerously-skip-permissions", "abc; rm -rf ~", "", "x"] {
+            assert!(
+                shell_resume_target_of(&offered_shell(Some(bad))).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(shell_resume_target_of(&offered_shell(None)).is_err());
     }
 
     fn scratch_dir(tag: &str) -> PathBuf {
@@ -2039,6 +3747,75 @@ command claude beta
         );
     }
 
+    /// Um `alias claude=...` do dono, lido antes do rc do TYBA, não pode
+    /// derrubar o rc: com `claude() {` o shell expandia o alias na definição,
+    /// dava erro de sintaxe e abortava o resto (no remoto, o epílogo que
+    /// apaga a pasta e devolve o `ZDOTDIR`). O alias que termina em `claude`
+    /// ainda passa pelo shim.
+    #[test]
+    #[cfg(unix)]
+    fn o_alias_claude_do_dono_nao_derruba_o_rc() {
+        for (shell, rc_body) in [("bash", TYBA_BASH_RC), ("zsh", TYBA_ZSH_RC)] {
+            let dir = tempfile::tempdir().expect("dir");
+            let stub = dir.path().join("claude");
+            std::fs::write(&stub, "#!/bin/sh\necho STUB-RODOU \"$@\"\n").expect("stub");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+            let rc = dir.path().join("rc.sh");
+            std::fs::write(&rc, format!("{rc_body}\necho FIM-DO-RC\n")).expect("rc");
+            let log = dir.path().join("shim.log");
+            let script = format!(
+                "alias claude='claude --dono'\nsource {rc}\nclaude alfa\n",
+                rc = rc.display()
+            );
+            let home = tempfile::tempdir().expect("home");
+            let out = isolated_interactive_shell(shell, home.path())
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        dir.path().display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("TYBA_BIN", "/nao/importa/neste/passo")
+                .env("TYBA_SHIM_LOG", &log)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    child
+                        .stdin
+                        .as_mut()
+                        .expect("stdin")
+                        .write_all(script.as_bytes())?;
+                    child.wait_with_output()
+                });
+            let Ok(out) = out else { continue };
+            let texto = String::from_utf8_lossy(&out.stdout).to_string();
+            let erro = String::from_utf8_lossy(&out.stderr).to_string();
+            let rastro = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(
+                texto.contains("FIM-DO-RC"),
+                "{shell}: o alias derrubou o rc; stderr: {erro:?}"
+            );
+            assert!(
+                texto.contains("STUB-RODOU --dono alfa"),
+                "{shell}: o alias do dono não chegou ao binário: {texto:?}"
+            );
+            assert_eq!(
+                rastro.lines().count(),
+                1,
+                "{shell}: o alias tem de passar pelo shim. Rastro: {rastro:?}"
+            );
+        }
+    }
+
     /// Sem `TYBA_BIN` o shim não existe — a falha aberta, no caso mais banal.
     #[test]
     #[cfg(unix)]
@@ -2114,17 +3891,20 @@ command claude beta
     ) -> Option<String> {
         let home = tempfile::tempdir().ok()?;
         let mut cmd = isolated_interactive_shell(shell, home.path());
-        cmd.env(
-            "PATH",
-            format!(
-                "{}:{}",
-                extra_path.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        cmd.env_remove("TYBA_WRAPPER_DIR")
+            .env_remove("TYBA_REAL_CLAUDE")
+            .env_remove("TYBA_REAL_CODEX")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    extra_path.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -2145,11 +3925,11 @@ command claude beta
 
     /// Um par de stubs (`claude`, `tyba`) num diretório privado de teste. O
     /// stub `tyba` só entende `_jail`: registra a chamada em `$TYBA_BIN_LOG`
-    /// e faz o MESMO que o binário de verdade faria no caminho feliz —
-    /// `exec` do claude sem argumento nenhum (Q1: só `claude` puro chega até
-    /// aqui), pelo caminho absoluto do stub irmão, nunca pelo PATH (onde um
-    /// `claude` de verdade pode estar na frente) — para que o teste prove a
-    /// cadeia inteira, não só o primeiro salto.
+    /// e faz o MESMO que o binário de verdade faria no caminho feliz — `exec`
+    /// do claude de verdade (o stub irmão, por caminho absoluto, nunca pelo
+    /// PATH, onde o wrapper do TYBA pode estar na frente) com os args que
+    /// vieram depois de `--` — para que o teste prove a cadeia inteira, não só
+    /// o primeiro salto.
     #[cfg(unix)]
     fn write_shim_v2_stubs() -> (tempfile::TempDir, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -2165,7 +3945,9 @@ command claude beta
             "#!/bin/sh\n\
              [ \"$1\" = \"_jail\" ] || exit 1\n\
              echo \"TYBA-BIN-CALLED $*\" >> \"$TYBA_BIN_LOG\"\n\
-             exec \"${0%/*}/claude\"\n",
+             shift\n\
+             [ \"$1\" = \"--\" ] && shift\n\
+             exec \"${0%/*}/claude\" \"$@\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&tyba, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2187,6 +3969,120 @@ command claude beta
         )
         .unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Stubs do shim do codex: `codex` de verdade e um `tyba` que só aceita
+    /// `_codex`, registra a chamada e passa para o stub.
+    #[cfg(unix)]
+    fn write_codex_shim_stubs() -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir de stubs");
+        let codex = dir.path().join("codex");
+        std::fs::write(&codex, "#!/bin/sh\necho STUB-CODEX \"$@\"\n").unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tyba = dir.path().join("tyba");
+        std::fs::write(
+            &tyba,
+            "#!/bin/sh\n\
+             [ \"$1\" = \"_codex\" ] || exit 1\n\
+             echo \"TYBA-BIN-CALLED $*\" >> \"$TYBA_BIN_LOG\"\n\
+             shift\n\
+             [ \"$1\" = \"--\" ] && shift\n\
+             exec \"${0%/*}/codex\" \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tyba, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = dir.path().to_path_buf();
+        (dir, bin)
+    }
+
+    /// `codex` digitado passa por `tyba _codex -- <args>` em bash e zsh;
+    /// caminho absoluto e `command codex` (sem o wrapper no PATH) pulam.
+    #[test]
+    #[cfg(unix)]
+    fn typed_codex_goes_through_tyba_codex_in_bash_and_zsh() {
+        for (shell, rc_body) in [("bash", TYBA_BASH_RC), ("zsh", TYBA_ZSH_RC)] {
+            if std::process::Command::new(shell)
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                continue;
+            }
+            let (dir, bin) = write_codex_shim_stubs();
+            let rc = dir.path().join("rc.sh");
+            std::fs::write(&rc, rc_body).unwrap();
+            let tyba = bin.join("tyba");
+            let log = dir.path().join("tyba-bin.log");
+            let codex = bin.join("codex");
+            let script = format!(
+                "source {}\ncodex exec 'faz x'\n{} --version\ncommand codex --help\n",
+                rc.display(),
+                codex.display()
+            );
+            let out = run_interactive_shell(
+                shell,
+                &bin,
+                &script,
+                &[
+                    ("TYBA_BIN", tyba.to_str().unwrap()),
+                    ("TYBA_BIN_LOG", log.to_str().unwrap()),
+                ],
+            );
+            let Some(texto) = out else { continue };
+            let calls = std::fs::read_to_string(&log).unwrap_or_default();
+            assert_eq!(
+                calls.lines().collect::<Vec<_>>(),
+                ["TYBA-BIN-CALLED _codex -- exec faz x"],
+                "{shell}: só o codex digitado passa pelo TYBA: {calls:?}"
+            );
+            assert!(
+                texto.contains("STUB-CODEX exec faz x"),
+                "{shell}: {texto:?}"
+            );
+            assert!(texto.contains("STUB-CODEX --version"), "{shell}: {texto:?}");
+            assert!(texto.contains("STUB-CODEX --help"), "{shell}: {texto:?}");
+        }
+    }
+
+    /// O wrapper `codex` no PATH (scripts, `command codex`): com o TYBA, vai a
+    /// `tyba _codex`; sem ele, acha o codex de verdade pulando a si mesmo.
+    #[test]
+    #[cfg(unix)]
+    fn codex_wrapper_routes_to_tyba_or_the_real_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, bin) = write_codex_shim_stubs();
+        let wrapper_dir = dir.path().join("wrapper");
+        std::fs::create_dir_all(&wrapper_dir).unwrap();
+        let wrapper = wrapper_dir.join("codex");
+        std::fs::write(&wrapper, TYBA_CODEX_WRAPPER).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = dir.path().join("tyba-bin.log");
+        let path = format!("{}:{}:/usr/bin:/bin", wrapper_dir.display(), bin.display());
+        let run = |with_tyba: bool| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg("codex a b")
+                .env("PATH", &path)
+                .env("TYBA_BIN_LOG", &log)
+                .env_remove("TYBA_REAL_CODEX");
+            if with_tyba {
+                cmd.env("TYBA_BIN", bin.join("tyba"));
+            } else {
+                cmd.env_remove("TYBA_BIN");
+            }
+            String::from_utf8_lossy(&cmd.output().unwrap().stdout).into_owned()
+        };
+        assert!(run(true).contains("STUB-CODEX a b"));
+        assert!(std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("TYBA-BIN-CALLED _codex -- a b"));
+        std::fs::remove_file(&log).unwrap();
+        assert!(
+            run(false).contains("STUB-CODEX a b"),
+            "sem o TYBA, o codex de verdade"
+        );
+        assert!(!log.exists(), "sem o TYBA, nada passa por ele");
     }
 
     /// Item 26: `claude` puro, sem argumento nenhum, gateia — chama
@@ -2223,12 +4119,12 @@ command claude beta
         );
     }
 
-    /// Item 27: `claude <args>` cai cru — nunca toca o canal, mesmo com
-    /// `TYBA_BIN` presente. Encaminhar `"$@"` reabriria o canal
-    /// anti-bypass que este teste fecha (ADR 2026-09-02, Q1).
+    /// M6-A (substitui o item 27): `claude <args>` também passa pelo
+    /// `$TYBA_BIN _jail`, com os args depois de `--`, um por argumento —
+    /// quem decide o caminho é o `_jail`, não a shell.
     #[test]
     #[cfg(unix)]
-    fn claude_with_args_never_touches_the_channel() {
+    fn claude_with_args_goes_through_tyba_jail_with_args_after_double_dash() {
         let (dir, bin_path) = write_shim_v2_stubs();
         let rc = dir.path().join("rc.sh");
         std::fs::write(&rc, TYBA_BASH_RC).unwrap();
@@ -2247,13 +4143,14 @@ command claude beta
         );
         let Some(texto) = out else { return };
 
+        let bin_log_body = std::fs::read_to_string(&bin_log).unwrap_or_default();
         assert!(
-            texto.contains("STUB-RODOU --resume alfa"),
-            "`claude --resume alfa` deveria ter chegado cru ao binário real: {texto:?}"
+            bin_log_body.contains("TYBA-BIN-CALLED _jail -- --resume alfa"),
+            "`claude --resume alfa` deveria ter passado por `$TYBA_BIN _jail --`: {bin_log_body:?}"
         );
         assert!(
-            !bin_log.exists(),
-            "`claude` COM args nunca deveria chamar `$TYBA_BIN _jail` — reabriria o canal anti-bypass"
+            texto.contains("STUB-RODOU --resume alfa"),
+            "os args chegam intactos ao fim da cadeia: {texto:?}"
         );
     }
 
@@ -2340,7 +4237,7 @@ command claude beta
     /// cadeia hospedada, então o status que volta pra shell é o do claude
     /// hospedado — o shim antigo (`"$TYBA_BIN" _jail || command claude`)
     /// lia esse status como "o lançador falhou" e subia um segundo claude
-    /// sem gate e sem jaula, sem ninguém ter digitado nada. A prova: o stub
+    /// cru, sem os hooks do TYBA, sem ninguém ter digitado nada. A prova: o stub
     /// roda UMA vez, e o status de saída chega intacto à shell.
     #[test]
     #[cfg(unix)]
@@ -2373,7 +4270,7 @@ command claude beta
         assert_eq!(
             texto.matches("STUB-RODOU").count(),
             1,
-            "o claude hospedado saiu com erro e o shim relançou um claude CRU (sem gate): {texto:?}"
+            "o claude hospedado saiu com erro e o shim relançou um claude CRU (sem hooks): {texto:?}"
         );
         assert!(
             texto.contains("RC:3"),
@@ -2416,10 +4313,9 @@ command claude beta
         assert!(texto.contains("RC:3"), "{texto:?}");
     }
 
-    /// Item 30: o mesmo par de decisões (bare gateia, com args cai cru) vale
-    /// em zsh — shell diferente, mesmo idioma de função. Pula em silêncio
-    /// quando zsh não está instalado na máquina (reserva de aceitação —
-    /// ver o report da entrega).
+    /// Item 30 (M6-A): em zsh, `claude` com ou sem args passa pelo `_jail`;
+    /// `command claude` sem o wrapper no PATH pula a função. Pula em silêncio
+    /// quando zsh não está instalado na máquina.
     #[test]
     #[cfg(unix)]
     fn zsh_mirrors_the_same_bare_vs_args_routing() {
@@ -2454,12 +4350,325 @@ command claude beta
 
         assert_eq!(
             bin_log_body.lines().count(),
-            1,
-            "só o `claude` bare deveria ter passado por `$TYBA_BIN _jail`: {bin_log_body:?}"
+            2,
+            "`claude` e `claude com args` passam por `$TYBA_BIN _jail`: {bin_log_body:?}"
         );
+        assert!(bin_log_body.contains("TYBA-BIN-CALLED _jail -- com args"));
         assert!(texto.contains("STUB-RODOU"));
         assert!(texto.contains("STUB-RODOU direto"));
         assert!(texto.contains("STUB-RODOU com args"));
+    }
+
+    /// M6-A: toda forma de chamar `claude` chega ao `_jail` com os args um
+    /// por um, nos dois shells — inclusive argumento com espaço e
+    /// metacaractere, que não pode ser reinterpretado pela shell.
+    #[test]
+    #[cfg(unix)]
+    fn every_claude_form_reaches_tyba_jail_with_args_verbatim() {
+        for (shell, rc_body) in [("bash", TYBA_BASH_RC), ("zsh", TYBA_ZSH_RC)] {
+            if std::process::Command::new(shell)
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                continue;
+            }
+            let (dir, bin_path) = write_shim_v2_stubs();
+            let rc = dir.path().join("rc.sh");
+            std::fs::write(&rc, rc_body).unwrap();
+            let tyba_bin = bin_path.join("tyba");
+            let bin_log = dir.path().join("tyba-bin.log");
+            let script = format!(
+                "source {}
+claude
+claude -c
+claude --resume 11111111-2222-3333-4444-555555555555
+claude -p 'a; echo PWNED $(id)'
+claude --version
+claude mcp list
+",
+                rc.display()
+            );
+            let Some(texto) = run_interactive_shell(
+                shell,
+                &bin_path,
+                &script,
+                &[
+                    ("TYBA_BIN", tyba_bin.to_str().unwrap()),
+                    ("TYBA_BIN_LOG", bin_log.to_str().unwrap()),
+                ],
+            ) else {
+                continue;
+            };
+            let log = std::fs::read_to_string(&bin_log).unwrap_or_default();
+            for expected in [
+                "TYBA-BIN-CALLED _jail --\n",
+                "TYBA-BIN-CALLED _jail -- -c\n",
+                "TYBA-BIN-CALLED _jail -- --resume 11111111-2222-3333-4444-555555555555\n",
+                "TYBA-BIN-CALLED _jail -- -p a; echo PWNED $(id)\n",
+                "TYBA-BIN-CALLED _jail -- --version\n",
+                "TYBA-BIN-CALLED _jail -- mcp list\n",
+            ] {
+                assert!(
+                    log.contains(expected),
+                    "{shell}: faltou {expected:?} em {log:?}"
+                );
+            }
+            assert!(
+                !texto.contains("PWNED uid"),
+                "{shell}: o prompt foi interpretado pela shell: {texto:?}"
+            );
+            assert!(
+                texto.contains("STUB-RODOU -p a; echo PWNED $(id)"),
+                "{shell}: {texto:?}"
+            );
+        }
+    }
+
+    /// Fatia 4 do Orbit + agente livre: a função `codex` leva os args um por
+    /// um ao `$TYBA_BIN`. No shell de um nó Terminal (`TYBA_ORBIT_TERMINAL=1`)
+    /// por `_jail-codex --` (o core dá as ferramentas do Orbit); em todo outro
+    /// shell por `_codex --` (o hook pre-push). Nos dois shells.
+    #[test]
+    #[cfg(unix)]
+    fn codex_goes_through_the_core_only_in_an_orbit_terminal() {
+        use std::os::unix::fs::PermissionsExt;
+        for (shell, rc_body) in [("bash", TYBA_BASH_RC), ("zsh", TYBA_ZSH_RC)] {
+            if std::process::Command::new(shell)
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let codex = dir.path().join("codex");
+            std::fs::write(&codex, "#!/bin/sh\necho CODEX-RODOU \"$@\"\n").unwrap();
+            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let tyba = dir.path().join("tyba");
+            std::fs::write(
+                &tyba,
+                "#!/bin/sh\n\
+                 case \"$1\" in _jail-codex|_codex) ;; *) exit 1 ;; esac\n\
+                 echo \"TYBA-BIN-CALLED $*\" >> \"$TYBA_BIN_LOG\"\n\
+                 shift\n\
+                 [ \"$1\" = \"--\" ] && shift\n\
+                 exec \"${0%/*}/codex\" \"$@\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&tyba, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let rc = dir.path().join("rc.sh");
+            std::fs::write(&rc, rc_body).unwrap();
+            let bin_log = dir.path().join("tyba-bin.log");
+            let script = format!(
+                "source {}\ntype codex | head -1\ncodex\ncodex resume --last\ncodex -m x 'a; echo PWNED $(id)'\n",
+                rc.display()
+            );
+
+            for terminal in [true, false] {
+                let _ = std::fs::remove_file(&bin_log);
+                let mut envs = vec![
+                    ("TYBA_BIN", tyba.to_str().unwrap()),
+                    ("TYBA_BIN_LOG", bin_log.to_str().unwrap()),
+                    ("LC_ALL", "C"),
+                ];
+                if terminal {
+                    envs.push(("TYBA_ORBIT_TERMINAL", "1"));
+                }
+                let Some(texto) = run_interactive_shell(shell, dir.path(), &script, &envs) else {
+                    continue;
+                };
+                let log = std::fs::read_to_string(&bin_log).unwrap_or_default();
+                assert!(
+                    texto.contains("CODEX-RODOU resume --last")
+                        && texto.contains("CODEX-RODOU -m x a; echo PWNED $(id)")
+                        && !texto.contains("PWNED uid"),
+                    "{shell} terminal={terminal}: {texto:?}"
+                );
+                // bash: "codex is a function"; zsh: "codex is a shell function".
+                assert!(
+                    texto.contains("codex is a function")
+                        || texto.contains("codex is a shell function"),
+                    "{shell}: {texto:?}"
+                );
+                let mode = if terminal { "_jail-codex" } else { "_codex" };
+                for expected in [
+                    format!("TYBA-BIN-CALLED {mode} --\n"),
+                    format!("TYBA-BIN-CALLED {mode} -- resume --last\n"),
+                    format!("TYBA-BIN-CALLED {mode} -- -m x a; echo PWNED $(id)\n"),
+                ] {
+                    assert!(
+                        log.contains(&expected),
+                        "{shell} terminal={terminal}: faltou {expected:?} em {log:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// M6-A: com o wrapper do TYBA no PATH, `command claude` (o que scripts e
+    /// Makefiles fazem) também passa pelo `_jail`.
+    #[test]
+    #[cfg(unix)]
+    fn the_rc_puts_the_wrapper_first_so_command_claude_is_caught() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, bin_path) = write_shim_v2_stubs();
+        let wrapper_dir = dir.path().join("wrapper");
+        std::fs::create_dir(&wrapper_dir).unwrap();
+        let wrapper = wrapper_dir.join("claude");
+        std::fs::write(&wrapper, TYBA_CLAUDE_WRAPPER).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let rc = dir.path().join("rc.sh");
+        std::fs::write(&rc, TYBA_BASH_RC).unwrap();
+        let tyba_bin = bin_path.join("tyba");
+        let bin_log = dir.path().join("tyba-bin.log");
+        let script = format!(
+            "source {}
+command claude via-command
+sh -c 'claude via-script'
+",
+            rc.display()
+        );
+        let Some(texto) = run_interactive_shell(
+            "bash",
+            &bin_path,
+            &script,
+            &[
+                ("TYBA_BIN", tyba_bin.to_str().unwrap()),
+                ("TYBA_BIN_LOG", bin_log.to_str().unwrap()),
+                ("TYBA_WRAPPER_DIR", wrapper_dir.to_str().unwrap()),
+            ],
+        ) else {
+            return;
+        };
+        let log = std::fs::read_to_string(&bin_log).unwrap_or_default();
+        assert!(log.contains("_jail -- via-command"), "{log:?} / {texto:?}");
+        assert!(log.contains("_jail -- via-script"), "{log:?} / {texto:?}");
+    }
+
+    /// Roda o wrapper direto, com `PATH`/env controlados.
+    #[cfg(unix)]
+    fn run_wrapper(
+        wrapper: &Path,
+        path: &str,
+        envs: &[(&str, &str)],
+        args: &[&str],
+    ) -> (i32, String) {
+        let mut cmd = std::process::Command::new(wrapper);
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("wrapper roda");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+
+    /// M6-A: o wrapper nunca chama a si mesmo. Sem `tyba`, executa o claude
+    /// de verdade — pelo caminho resolvido ou pelo PATH pulando o próprio
+    /// diretório — com os args intactos; sem nenhum, sai com 127 em vez de
+    /// entrar em loop.
+    #[test]
+    #[cfg(unix)]
+    fn the_wrapper_never_recurses_into_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, bin_path) = write_shim_v2_stubs();
+        let wrapper_dir = dir.path().join("wrapper");
+        std::fs::create_dir(&wrapper_dir).unwrap();
+        let wrapper = wrapper_dir.join("claude");
+        std::fs::write(&wrapper, TYBA_CLAUDE_WRAPPER).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let wrapper_s = wrapper.to_str().unwrap();
+        let wrapper_dir_s = wrapper_dir.to_str().unwrap();
+        let real = bin_path.join("claude");
+
+        // TYBA_REAL_CLAUDE apontando para o PRÓPRIO wrapper, e o wrapper
+        // primeiro no PATH: pula os dois e acha o claude de verdade depois.
+        let path = format!("{wrapper_dir_s}:{}:/usr/bin:/bin", bin_path.display());
+        let (code, out) = run_wrapper(
+            &wrapper,
+            &path,
+            &[("TYBA_REAL_CLAUDE", wrapper_s)],
+            &["-p", "a b; $(x)"],
+        );
+        assert_eq!(code, 0, "{out:?}");
+        assert!(out.contains("STUB-RODOU -p a b; $(x)"), "{out:?}");
+
+        // Caminho resolvido válido vence o PATH.
+        let (code, out) = run_wrapper(
+            &wrapper,
+            &format!("{wrapper_dir_s}:/usr/bin:/bin"),
+            &[("TYBA_REAL_CLAUDE", real.to_str().unwrap())],
+            &["-c"],
+        );
+        assert_eq!(code, 0);
+        assert!(out.contains("STUB-RODOU -c"), "{out:?}");
+
+        // Só o wrapper existe: 127, nunca loop.
+        let (code, _) = run_wrapper(
+            &wrapper,
+            &format!("{wrapper_dir_s}:/usr/bin:/bin"),
+            &[],
+            &[],
+        );
+        assert_eq!(code, 127);
+    }
+
+    /// M6-A: com o `tyba` disponível, o wrapper só repassa para `_jail --`.
+    #[test]
+    #[cfg(unix)]
+    fn the_wrapper_hands_every_call_to_tyba_jail() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, bin_path) = write_shim_v2_stubs();
+        let wrapper_dir = dir.path().join("wrapper");
+        std::fs::create_dir(&wrapper_dir).unwrap();
+        let wrapper = wrapper_dir.join("claude");
+        std::fs::write(&wrapper, TYBA_CLAUDE_WRAPPER).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bin_log = dir.path().join("tyba-bin.log");
+        let path = format!("{}:/usr/bin:/bin", bin_path.display());
+        let (code, out) = run_wrapper(
+            &wrapper,
+            &path,
+            &[
+                ("TYBA_BIN", bin_path.join("tyba").to_str().unwrap()),
+                ("TYBA_BIN_LOG", bin_log.to_str().unwrap()),
+            ],
+            &["--resume", "x y"],
+        );
+        assert_eq!(code, 0);
+        let log = std::fs::read_to_string(&bin_log).unwrap_or_default();
+        assert!(
+            log.contains("TYBA-BIN-CALLED _jail -- --resume x y"),
+            "{log:?}"
+        );
+        assert!(out.contains("STUB-RODOU --resume x y"), "{out:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_wrapper_dir_is_private_and_the_wrapper_executable() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = write_agent_wrapper().expect("wrapper");
+        let meta = std::fs::metadata(&dir).unwrap();
+        assert_eq!(meta.uid(), unsafe { libc::getuid() });
+        assert_eq!(
+            meta.mode() & 0o077,
+            0,
+            "dir do wrapper fechado para os outros"
+        );
+        let wrapper = std::fs::metadata(dir.join("claude")).unwrap();
+        assert_eq!(wrapper.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("claude")).unwrap(),
+            TYBA_CLAUDE_WRAPPER
+        );
     }
 
     /// O hook do bash roda de verdade, num bash interativo.
@@ -2602,6 +4811,19 @@ echo beta
     }
 
     #[test]
+    fn prompt_nativo_serializa_como_native_prompt() {
+        let status = SessionStatus::AwaitingInput {
+            hint: Some("cargo test".into()),
+            reason: AwaitingReason::NativePrompt,
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(json.contains(r#""reason":"native_prompt""#), "{json}");
+        let back: SessionStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, status);
+        assert!(status.wants_attention());
+    }
+
+    #[test]
     fn redacted_scrubs_hint_and_failure_reason() {
         let hint = SessionStatus::AwaitingInput {
             hint: Some("export KEY=sk-abcdef1234567890ABCDEFghijkl".into()),
@@ -2666,6 +4888,798 @@ echo beta
         assert_eq!(manager.dead_sessions().len(), 1);
     }
 
+    /// Gate do bloco 6: todo spawn da grade passa pelo `prepare_env`, que
+    /// põe o token do pane — o `meta` que o boot usa para separar o PTY
+    /// desta máquina do aberto por um TYBA de outra.
+    #[test]
+    fn every_grid_spawn_env_carries_the_pane_token() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        manager.prepare_env(&mut cmd, SessionId::new_v4());
+        let token = cmd.get_env("TYBA_PANE_TOKEN").expect("token do pane");
+        assert_eq!(token.len(), 64);
+    }
+
+    /// Spike da proposta 13: o `prepare_env` reaplicado ao MESMO comando
+    /// mantém o token (o app-server já o recebeu); comando novo ganha outro.
+    #[test]
+    fn prepare_env_keeps_the_token_of_a_command_it_already_prepared() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let id = SessionId::new_v4();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        manager.prepare_env(&mut cmd, id);
+        let first = cmd.get_env("TYBA_PANE_TOKEN").unwrap().to_owned();
+        manager.prepare_env(&mut cmd, id);
+        assert_eq!(cmd.get_env("TYBA_PANE_TOKEN"), Some(first.as_os_str()));
+        assert_eq!(
+            manager.pane_tokens.lock().get(&id).map(String::as_str),
+            first.to_str()
+        );
+        let mut fresh = CommandBuilder::new("/bin/sh");
+        manager.prepare_env(&mut fresh, id);
+        assert_ne!(fresh.get_env("TYBA_PANE_TOKEN"), Some(first.as_os_str()));
+    }
+
+    /// R2 bloco 6: a aba de host que o ⌘Q desanexou volta do banco viva e
+    /// desligada (o processo segue lá), nunca como encerrada — e o banco não
+    /// a regrava morta. A que já tinha saído segue encerrada e fica fora da
+    /// volta.
+    #[test]
+    fn restore_brings_the_host_session_back_detached_not_dead() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let remote = |status| {
+            make(
+                SessionKind::Remote {
+                    host_id: "h1".into(),
+                },
+                status,
+            )
+        };
+        let alive = remote(SessionStatus::Running);
+        let ended = remote(SessionStatus::Exited { code: 0 });
+        store.upsert_session(&alive).unwrap();
+        store.upsert_session(&ended).unwrap();
+
+        let manager = SessionManager::new(Arc::clone(&store));
+        manager.restore().unwrap();
+
+        let back = manager.get(alive.id).unwrap();
+        assert_eq!(back.status, SessionStatus::Running);
+        assert_eq!(back.connection, ConnectionState::Dropped);
+        assert!(manager.dead_sessions().iter().all(|s| s.id != alive.id));
+        assert_eq!(
+            manager.detached_on_host(),
+            vec![(alive.id, "h1".to_string())]
+        );
+        let row = store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == alive.id)
+            .unwrap();
+        assert_eq!(row.status, SessionStatus::Running, "o banco não a mata");
+    }
+
+    /// Gate do #499: a sessão aberta em outro TYBA (mesmo banco) nunca sai
+    /// do banco por este app — o dono dela a religaria sem a linha e a
+    /// mataria como órfã.
+    #[test]
+    fn disposing_a_session_open_in_another_tyba_keeps_its_row() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (theirs, ours) = (
+            make(SessionKind::Shell, SessionStatus::Running),
+            make(SessionKind::Shell, SessionStatus::Running),
+        );
+        store.upsert_session(&theirs).unwrap();
+        store.upsert_session(&ours).unwrap();
+        let manager = SessionManager::new(Arc::clone(&store));
+        manager.restore().unwrap();
+        manager.set_elsewhere([theirs.id].into());
+        let pool: SharedPtyPool = Arc::new(crate::pty::PtyPool::new());
+
+        manager.dispose(&pool, theirs.id);
+        manager.dispose(&pool, ours.id);
+        let left: Vec<SessionId> = store
+            .load_sessions()
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(left, vec![theirs.id]);
+        assert!(manager.get(theirs.id).is_none(), "sai da memória deste app");
+    }
+
+    /// SSH fase 2, bloco 7: o estado do agente remoto só vale na sessão
+    /// `Remote` do mesmo host; id desconhecido, outro host ou sessão local é
+    /// ignorado. E nunca vai ao banco.
+    #[test]
+    fn a_remote_agent_event_reaches_only_its_host_session_and_stays_in_memory() {
+        use crate::status::remote_agent::{Notice, RemoteEvent};
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let remote = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        let local = make(SessionKind::Shell, SessionStatus::Running);
+        for s in [&remote, &local] {
+            manager.sessions.write().insert(s.id, s.clone());
+            store.upsert_session(s).unwrap();
+        }
+        let ask = RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+
+        assert!(manager
+            .apply_remote_agent(uuid::Uuid::new_v4(), "h1", &ask, false)
+            .is_none());
+        assert!(manager
+            .apply_remote_agent(remote.id, "h2", &ask, false)
+            .is_none());
+        assert!(manager
+            .apply_remote_agent(local.id, "h1", &ask, false)
+            .is_none());
+        assert!(manager.get(local.id).unwrap().remote_agent.is_none());
+
+        let (changed, notice, _) = manager
+            .apply_remote_agent(remote.id, "h1", &ask, false)
+            .unwrap();
+        assert!(changed.unwrap().remote_agent.unwrap().waiting());
+        assert!(matches!(notice, Some(Notice::Permission { .. })));
+        // O status da sessão (o processo) não muda, e o banco não vê nada.
+        assert_eq!(
+            manager.get(remote.id).unwrap().status,
+            SessionStatus::Running
+        );
+        let saved = store
+            .load_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == remote.id)
+            .unwrap();
+        assert!(saved.remote_agent.is_none());
+        assert_eq!(saved.status, SessionStatus::Running);
+    }
+
+    /// O gate do bloco 7, "Abrir": o attach (com o replay do daemon) vem
+    /// antes do registro. O replay espera o registro e chega à sessão, na
+    /// ordem, com o aviso da espera ainda não avisada; a saída do PTY limpa
+    /// o estado.
+    #[test]
+    fn the_replay_before_open_registers_reaches_the_session_and_exit_clears_it() {
+        use crate::status::remote_agent::{Notice, RemoteEvent};
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let remote = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        let ask = RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        let ran = RemoteEvent::clean("PostToolUse", None, Some("Bash"), false, None).unwrap();
+        let ask_edit =
+            RemoteEvent::clean("PermissionRequest", None, Some("Edit"), false, None).unwrap();
+
+        // O replay chega no attach: a sessão ainda não existe aqui.
+        assert!(manager
+            .apply_remote_agent(remote.id, "h1", &ask, true)
+            .is_none());
+        assert!(manager
+            .apply_remote_agent(remote.id, "h1", &ran, false)
+            .is_none());
+        // O registro (`register_spawned`) põe a sessão no mapa; o que chega
+        // antes da adoção ainda espera, para não passar à frente.
+        manager.sessions.write().insert(remote.id, remote.clone());
+        assert!(manager
+            .apply_remote_agent(remote.id, "h1", &ask_edit, false)
+            .is_none());
+        // Outro host não adota.
+        assert_eq!(manager.adopt_remote_agent(remote.id, "h2").1, vec![]);
+        assert!(manager.get(remote.id).unwrap().remote_agent.is_none());
+
+        let manager = SessionManager::new(Arc::clone(&store));
+        let _ = manager.apply_remote_agent(remote.id, "h1", &ask, true);
+        let _ = manager.apply_remote_agent(remote.id, "h1", &ran, false);
+        manager.sessions.write().insert(remote.id, remote.clone());
+        let _ = manager.apply_remote_agent(remote.id, "h1", &ask_edit, false);
+        let (changed, notices) = manager.adopt_remote_agent(remote.id, "h1");
+        let agent = changed.unwrap().remote_agent.unwrap();
+        assert!(agent.waiting());
+        assert_eq!(agent.tool_name.as_deref(), Some("Edit"));
+        assert_eq!(
+            notices,
+            vec![
+                (
+                    Notice::Permission {
+                        tool_name: Some("Bash".into())
+                    },
+                    true
+                ),
+                (
+                    Notice::Permission {
+                        tool_name: Some("Edit".into())
+                    },
+                    false
+                ),
+            ]
+        );
+        // Adotada, o evento seguinte vai direto à sessão.
+        assert!(manager
+            .apply_remote_agent(remote.id, "h1", &ran, false)
+            .is_some());
+
+        // O PTY saiu: o estado do agente de lá some.
+        manager
+            .apply_remote_agent(remote.id, "h1", &ask, false)
+            .unwrap();
+        assert!(manager.get(remote.id).unwrap().remote_agent.is_some());
+        manager.apply_status(remote.id, SessionStatus::Exited { code: 0 });
+        assert!(manager.get(remote.id).unwrap().remote_agent.is_none());
+    }
+
+    /// Bloco 9: a espera remota marca o `waiting_since_ms` (o relógio da
+    /// lateral) e o fim do turno fica "concluído" até o `mark_seen`.
+    #[test]
+    fn a_remote_wait_starts_the_clock_and_the_end_of_turn_waits_to_be_seen() {
+        use crate::status::remote_agent::RemoteEvent;
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let remote = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        manager.sessions.write().insert(remote.id, remote.clone());
+        let ask = RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        let stop = RemoteEvent::clean("Stop", None, None, false, None).unwrap();
+        let (_, _, left) = manager
+            .apply_remote_agent(remote.id, "h1", &ask, false)
+            .unwrap();
+        assert!(!left);
+        assert!(manager.get(remote.id).unwrap().waiting_since_ms.is_some());
+        let (changed, _, left) = manager
+            .apply_remote_agent(remote.id, "h1", &stop, false)
+            .unwrap();
+        assert!(left, "o fim do turno saiu da espera");
+        let s = changed.unwrap();
+        assert_eq!(s.waiting_since_ms, None);
+        assert!(s.remote_agent.as_ref().unwrap().unseen);
+        let seen = manager.apply_seen(remote.id).unwrap();
+        assert!(!seen.remote_agent.unwrap().unseen);
+        assert!(manager.apply_seen(remote.id).is_none());
+    }
+
+    /// S5: a fase da instalação vai a todas as abas do host, e só a elas;
+    /// repetir a mesma fase não muda nada (nenhum aviso).
+    #[test]
+    fn remote_install_goes_to_every_tab_of_the_host_only() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let tab = |host: &str| {
+            make(
+                SessionKind::Remote {
+                    host_id: host.into(),
+                },
+                SessionStatus::Running,
+            )
+        };
+        let (a, b, other) = (tab("h1"), tab("h1"), tab("h2"));
+        let local = make(SessionKind::Shell, SessionStatus::Running);
+        for s in [&a, &b, &other, &local] {
+            manager.sessions.write().insert(s.id, s.clone());
+        }
+        let installing = Some(RemoteInstall::Installing);
+        let changed = manager.apply_remote_install("h1", installing.clone());
+        let mut ids: Vec<_> = changed.iter().map(|s| s.id).collect();
+        ids.sort();
+        let mut want = vec![a.id, b.id];
+        want.sort();
+        assert_eq!(ids, want);
+        assert_eq!(manager.get(other.id).unwrap().remote_install, None);
+        assert_eq!(manager.get(local.id).unwrap().remote_install, None);
+        assert!(manager.apply_remote_install("h1", installing).is_empty());
+        let failed = Some(RemoteInstall::Failed {
+            detail: "sha256 não confere".into(),
+        });
+        assert_eq!(manager.apply_remote_install("h1", failed.clone()).len(), 2);
+        assert_eq!(manager.get(a.id).unwrap().remote_install, failed);
+        assert_eq!(manager.apply_remote_install("h1", None).len(), 2);
+        assert_eq!(manager.get(b.id).unwrap().remote_install, None);
+    }
+
+    /// O pendente que passou do TTL não é adotado: é de um "Abrir" que não
+    /// chegou ao registro.
+    #[test]
+    fn an_expired_pending_agent_is_not_adopted() {
+        use crate::status::remote_agent::RemoteEvent;
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let remote = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        let ask = RemoteEvent::clean("PermissionRequest", None, Some("Bash"), false, None).unwrap();
+        assert!(manager
+            .apply_remote_agent(remote.id, "h1", &ask, true)
+            .is_none());
+        let old = std::time::Instant::now()
+            .checked_sub(PENDING_REMOTE_AGENT_TTL + std::time::Duration::from_secs(1))
+            .unwrap();
+        manager
+            .pending_remote_agent
+            .lock()
+            .get_mut(&remote.id)
+            .unwrap()
+            .at = old;
+        manager.sessions.write().insert(remote.id, remote.clone());
+        let (changed, notices) = manager.adopt_remote_agent(remote.id, "h1");
+        assert!(changed.is_none());
+        assert!(notices.is_empty());
+        assert!(manager.get(remote.id).unwrap().remote_agent.is_none());
+        assert!(manager.pending_remote_agent.lock().is_empty());
+    }
+
+    /// R2 bloco 5: a aba de host que caiu já não tem PTY no pool; fechá-la
+    /// passa a sessão a quem a encerra lá (decisão 5). Com o PTY no pool, o
+    /// kill de sempre basta e o gancho não roda.
+    #[test]
+    fn closing_a_session_without_pty_hands_it_to_the_orphan_hook() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let dropped = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        store.upsert_session(&dropped).unwrap();
+        let manager = SessionManager::new(Arc::clone(&store));
+        manager.restore().unwrap();
+        let handed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&handed);
+        manager.on_orphaned(move |s| {
+            let host = match &s.kind {
+                SessionKind::Remote { host_id } => Some(host_id.clone()),
+                _ => None,
+            };
+            seen.lock().push((s.id, host));
+        });
+        let pool: SharedPtyPool = Arc::new(crate::pty::PtyPool::new());
+
+        manager.dispose(&pool, dropped.id);
+        assert_eq!(*handed.lock(), vec![(dropped.id, Some("h1".to_string()))]);
+    }
+
+    /// R2, decisão do dono (2026-12-05): "Desanexar" guarda o histórico
+    /// daqui — a linha e os blocos ficam, a sessão vira morta — e o boot
+    /// seguinte não a religa (nem a SSH do Cano, nem o "esquecer" do Fresh).
+    #[test]
+    fn detaching_keeps_the_history_and_the_boot_does_not_reattach_it() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let session = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        let id = session.id;
+        manager.sessions.write().insert(id, session.clone());
+        store.upsert_session(&session).unwrap();
+        store
+            .insert_block(&crate::blocks::Block {
+                id: 0,
+                session_id: id.to_string(),
+                command: "make deploy".into(),
+                exit_code: Some(0),
+                cwd: None,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                lines: Vec::new(),
+                truncated: 0,
+                alt_screen: false,
+            })
+            .unwrap();
+
+        // Gravada morta antes do `Detach` na rede: um ⌘Q no meio já a acha
+        // assim no banco.
+        manager.mark_detached_quiet(id).expect("a sessão existe");
+        assert!(matches!(
+            store.load_sessions().unwrap()[0].status,
+            SessionStatus::Exited { .. }
+        ));
+        manager.detach_here(id);
+        let row = store.load_sessions().unwrap();
+        assert_eq!(row.len(), 1, "a linha fica");
+        assert!(matches!(row[0].status, SessionStatus::Exited { .. }));
+        assert_eq!(store.list_blocks(&id.to_string(), 10).unwrap().len(), 1);
+        assert!(matches!(
+            manager.get(id).unwrap().status,
+            SessionStatus::Exited { .. }
+        ));
+
+        // Uma irmã que o ⌘Q desanexou (gravada viva): o bloco 6 a religa.
+        let quit = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        store.upsert_session(&quit).unwrap();
+
+        // Boot seguinte, pelo `restore` de verdade: a desanexada volta morta,
+        // sem véu de queda, e fica fora do que o `boot_remote` sonda.
+        let booted = SessionManager::new(Arc::clone(&store));
+        booted.restore().unwrap();
+        let back = booted.get(id).unwrap();
+        assert!(matches!(back.status, SessionStatus::Exited { .. }));
+        assert_eq!(back.connection, ConnectionState::Live, "não espera volta");
+        assert_eq!(
+            booted.detached_on_host(),
+            vec![(quit.id, "h1".to_string())],
+            "só a do ⌘Q entra no boot_remote"
+        );
+        assert_eq!(
+            booted.get(quit.id).unwrap().connection,
+            ConnectionState::Dropped
+        );
+        assert!(booted.boot_ssh(StartupMode::Resume, Utc::now()).is_empty());
+        assert!(booted.dead_sessions().iter().any(|s| s.id == id));
+        assert!(!back.kind.forgettable_on_fresh());
+    }
+
+    /// Gate do R2: só subir de novo uma sessão encerrada muda a época — é
+    /// o sinal que deixa o front trocar o "encerrada" pelo vivo.
+    #[test]
+    fn reopening_a_finished_session_bumps_the_epoch() {
+        let mut s = make(
+            SessionKind::Remote {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Running,
+        );
+        assert_eq!(reopened_epoch(None), 0);
+        assert_eq!(reopened_epoch(Some(&s)), 0, "religar viva não é reabrir");
+        s.status = SessionStatus::Exited { code: -1 };
+        assert_eq!(reopened_epoch(Some(&s)), 1);
+        s.epoch = 1;
+        assert_eq!(reopened_epoch(Some(&s)), 2);
+    }
+
+    /// D5: o token que volta do daemon autentica o plugin do pane religado,
+    /// e nunca vai ao banco — o restore seguinte não o conhece.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_pane_token_back_from_the_daemon_authenticates_and_is_never_persisted() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_session(&make(SessionKind::Shell, SessionStatus::Running))
+            .unwrap();
+        let manager = SessionManager::new(Arc::clone(&store));
+        manager.restore().unwrap();
+        let id = manager.list()[0].id;
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        assert_eq!(manager.session_for_pane_token(&token), None);
+
+        manager.restore_pane_token(id, &token);
+        assert_eq!(manager.session_for_pane_token(&token), Some(id));
+
+        let fresh = SessionManager::new(store);
+        fresh.restore().unwrap();
+        assert_eq!(fresh.session_for_pane_token(&token), None);
+    }
+
+    fn restored_agent() -> (Arc<Store>, SessionManager, SessionId) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let agent = make(
+            SessionKind::Agent {
+                runner: AgentRunnerKind::Codex,
+            },
+            SessionStatus::Running,
+        );
+        store.upsert_session(&agent).unwrap();
+        let manager = SessionManager::new(Arc::clone(&store));
+        manager.restore().unwrap();
+        let id = manager.list()[0].id;
+        (store, manager, id)
+    }
+
+    #[test]
+    fn modelo_do_hook_fica_na_sessao_e_so_emite_quando_muda() {
+        let (store, manager, id) = restored_agent();
+        assert!(manager.apply_agent_model(id, " gpt-5.5-codex ").is_some());
+        assert_eq!(
+            manager.get(id).unwrap().agent_model.as_deref(),
+            Some("gpt-5.5-codex")
+        );
+        assert!(manager.apply_agent_model(id, "gpt-5.5-codex").is_none());
+        assert!(manager.apply_agent_model(id, "o4-mini").is_some());
+        // Nunca persistido: o restore seguinte nasce sem modelo.
+        let fresh = SessionManager::new(store);
+        fresh.restore().unwrap();
+        assert_eq!(fresh.get(id).unwrap().agent_model, None);
+    }
+
+    #[test]
+    fn modelo_implausivel_e_descartado() {
+        let (_store, manager, id) = restored_agent();
+        for junk in ["", "   ", "linha\nquebrada", &"m".repeat(129)] {
+            assert!(manager.apply_agent_model(id, junk).is_none(), "{junk:?}");
+        }
+        assert_eq!(manager.get(id).unwrap().agent_model, None);
+    }
+
+    #[test]
+    fn subagentes_trabalhando_so_vale_enquanto_running() {
+        let (_store, manager, id) = restored_agent();
+        manager.apply_status(id, SessionStatus::Running);
+        assert!(manager.apply_subagents_working(id, true).is_some());
+        assert!(manager.apply_subagents_working(id, true).is_none());
+        // Running de novo (subagente chamando ferramenta) não apaga o motivo.
+        manager.apply_status(id, SessionStatus::Running);
+        assert!(manager.get(id).unwrap().subagents_working);
+        // Sair de Running apaga: Idle no fim do último subagente, ou um prompt.
+        manager.apply_status(id, SessionStatus::Idle { summary: None });
+        assert!(!manager.get(id).unwrap().subagents_working);
+        manager.apply_status(id, SessionStatus::Running);
+        manager.apply_subagents_working(id, true);
+        manager.apply_status(
+            id,
+            SessionStatus::AwaitingInput {
+                hint: None,
+                reason: AwaitingReason::NativePrompt,
+            },
+        );
+        assert!(!manager.get(id).unwrap().subagents_working);
+    }
+
+    #[test]
+    fn nota_de_status_liga_e_desliga_sem_mexer_no_status() {
+        let (_store, manager, id) = restored_agent();
+        let antes = manager.get(id).unwrap().status;
+        assert!(manager
+            .apply_status_note(id, Some("compactando contexto"))
+            .is_some());
+        assert!(manager
+            .apply_status_note(id, Some("compactando contexto"))
+            .is_none());
+        let s = manager.get(id).unwrap();
+        assert_eq!(s.status_note.as_deref(), Some("compactando contexto"));
+        assert_eq!(s.status, antes);
+        assert!(manager.apply_status_note(id, None).is_some());
+        assert!(manager.apply_status_note(id, None).is_none());
+    }
+
+    /// O uso do `statusLine` vive só em memória: grava, avisa, e nunca chega
+    /// ao SQLite.
+    #[test]
+    fn uso_do_agente_fica_em_memoria() {
+        let (store, manager, id) = restored_agent();
+        let usage = crate::agent::usage::AgentUsage {
+            model: Some("Opus 5.5".into()),
+            cost_usd: Some(0.42),
+            ..Default::default()
+        };
+        assert!(manager.apply_agent_usage(id, Some(usage.clone())).is_some());
+        assert!(manager.apply_agent_usage(id, Some(usage.clone())).is_none());
+        assert_eq!(manager.get(id).unwrap().agent_usage, Some(usage));
+
+        let renascido = SessionManager::new(Arc::clone(&store));
+        renascido.restore().unwrap();
+        assert_eq!(renascido.get(id).unwrap().agent_usage, None);
+    }
+
+    fn turn_digest(seq: u64, prompt: &str) -> crate::agent::turn::TurnDigest {
+        use crate::agent::turn::{digest, Snapshot, TurnEnding, TurnOutcome, TurnStart};
+        let start = TurnStart {
+            seq,
+            started_at_ms: 1_000,
+            prompt: Some(prompt.into()),
+            usage: None,
+            repo: Snapshot::NoRepo,
+            scratch: PathBuf::new(),
+        };
+        let ending = TurnEnding {
+            outcome: TurnOutcome::Completed,
+            failure: None,
+            ended_at_ms: 3_000,
+        };
+        let bound = std::time::Duration::from_secs(120);
+        digest(&start, &Snapshot::NoRepo, &ending, None, bound)
+    }
+
+    /// O resumo do turno segue a mesma regra: memória, nunca SQLite.
+    #[test]
+    fn resumo_do_turno_fica_em_memoria() {
+        let (store, manager, id) = restored_agent();
+        let digest = turn_digest(1, "rode os testes");
+        assert!(manager.apply_last_turn(id, digest.clone()).is_some());
+        assert_eq!(manager.get(id).unwrap().last_turn, Some(digest));
+
+        let renascido = SessionManager::new(Arc::clone(&store));
+        renascido.restore().unwrap();
+        let s = renascido.get(id).unwrap();
+        assert_eq!((s.last_turn, s.turn_open), (None, false));
+    }
+
+    /// Resumo atrasado de um turno antigo não troca o do turno mais novo; o
+    /// mesmo turno pode se atualizar (custo que chega depois do `Stop`).
+    #[test]
+    fn resumo_de_turno_antigo_nao_troca_o_mais_novo() {
+        let (_store, manager, id) = restored_agent();
+        let (velho, novo) = (turn_digest(1, "primeiro"), turn_digest(2, "segundo"));
+        assert!(manager.apply_last_turn(id, novo.clone()).is_some());
+        assert!(manager.apply_last_turn(id, velho).is_none());
+        assert_eq!(manager.get(id).unwrap().last_turn, Some(novo));
+        let acertado = turn_digest(2, "segundo, com custo");
+        assert!(manager.apply_last_turn(id, acertado.clone()).is_some());
+        assert_eq!(manager.get(id).unwrap().last_turn, Some(acertado));
+    }
+
+    /// `turn_open` liga no prompt e só desliga com o resumo do turno — e
+    /// fica ligado se o resumo que chegou é do turno anterior ao que já
+    /// está rodando.
+    #[test]
+    fn turno_aberto_acompanha_o_registro_de_turnos() {
+        let (_store, mut manager, id) = restored_agent();
+        let dir = tempfile::tempdir().unwrap();
+        manager.turns = crate::agent::turn::Turns::at(dir.path().join("privado"));
+        let dir = dir.path().join("pasta");
+        std::fs::create_dir(&dir).unwrap();
+        let begin = |at| {
+            let bound = std::time::Duration::from_secs(120);
+            manager.turns.begin(id, dir.clone(), bound, at, None, None)
+        };
+        assert!(begin(10).is_none());
+        assert!(manager.apply_turn_open(id).is_some());
+        assert!(manager.apply_turn_open(id).is_none());
+        assert!(manager.get(id).unwrap().turn_open);
+
+        // Prompt novo com o turno ainda aberto: o anterior fecha, o novo roda.
+        let anterior = begin(20).expect("turno anterior");
+        assert_eq!(anterior.seq, 1);
+        manager.apply_last_turn(id, turn_digest(1, "primeiro"));
+        assert!(manager.get(id).unwrap().turn_open);
+
+        assert_eq!(manager.turns.end(id).expect("turno novo").seq, 2);
+        manager.apply_last_turn(id, turn_digest(2, "segundo"));
+        assert!(!manager.get(id).unwrap().turn_open);
+    }
+
+    /// O começo do turno vai ao front enquanto ele roda e some quando o
+    /// resumo dele chega. Prompt novo com o anterior aberto troca o começo,
+    /// mesmo com o resumo do anterior chegando depois.
+    #[test]
+    fn comeco_do_turno_acompanha_o_turno_aberto() {
+        let (_store, mut manager, id) = restored_agent();
+        let dir = tempfile::tempdir().unwrap();
+        manager.turns = crate::agent::turn::Turns::at(dir.path().join("privado"));
+        let dir = dir.path().join("pasta");
+        std::fs::create_dir(&dir).unwrap();
+        let begin = |at| {
+            let bound = std::time::Duration::from_secs(120);
+            manager.turns.begin(id, dir.clone(), bound, at, None, None)
+        };
+        assert_eq!(manager.get(id).unwrap().turn_started_at_ms, None);
+
+        assert!(begin(1_000).is_none());
+        manager.apply_turn_open(id).unwrap();
+        assert_eq!(manager.get(id).unwrap().turn_started_at_ms, Some(1_000));
+
+        // Prompt novo antes do resumo do anterior: o começo é o do novo.
+        assert!(begin(5_000).is_some());
+        let s = manager.apply_turn_open(id).expect("começo trocou");
+        assert_eq!(s.turn_started_at_ms, Some(5_000));
+        manager.apply_last_turn(id, turn_digest(1, "primeiro"));
+        assert_eq!(manager.get(id).unwrap().turn_started_at_ms, Some(5_000));
+
+        manager.turns.end(id).expect("turno aberto");
+        manager.apply_last_turn(id, turn_digest(2, "segundo"));
+        let s = manager.get(id).unwrap();
+        assert_eq!((s.turn_open, s.turn_started_at_ms), (false, None));
+    }
+
+    /// Pausa só com turno aberto; retomar soma o tempo parado, que zera
+    /// quando o turno troca. O prompt do turno vai junto com o começo.
+    #[test]
+    fn pausa_do_agente_conta_o_tempo_parado_do_turno() {
+        let (_store, mut manager, id) = restored_agent();
+        let dir = tempfile::tempdir().unwrap();
+        manager.turns = crate::agent::turn::Turns::at(dir.path().join("privado"));
+        let dir = dir.path().join("pasta");
+        std::fs::create_dir(&dir).unwrap();
+        let begin = |at, prompt: &str| {
+            let bound = std::time::Duration::from_secs(120);
+            manager
+                .turns
+                .begin(id, dir.clone(), bound, at, Some(prompt.into()), None)
+        };
+        assert!(manager.apply_paused(id, true, 0).is_err(), "sem turno");
+
+        begin(1_000, "arruma o header");
+        let s = manager.apply_turn_open(id).unwrap();
+        assert_eq!(s.turn_prompt.as_deref(), Some("arruma o header"));
+
+        let s = manager.apply_paused(id, true, 2_000).unwrap().unwrap();
+        assert_eq!((s.paused_at_ms, s.paused_ms), (Some(2_000), 0));
+        assert!(manager.apply_paused(id, true, 2_500).unwrap().is_none());
+        let s = manager.apply_paused(id, false, 5_000).unwrap().unwrap();
+        assert_eq!((s.paused_at_ms, s.paused_ms), (None, 3_000));
+        assert!(manager.apply_paused(id, false, 6_000).unwrap().is_none());
+
+        // Turno novo: a pausa do anterior não conta.
+        begin(9_000, "outro");
+        let s = manager.apply_turn_open(id).unwrap();
+        assert_eq!((s.paused_ms, s.turn_prompt.as_deref()), (0, Some("outro")));
+    }
+
+    #[test]
+    fn shell_nao_pausa() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_session(&make(SessionKind::Shell, SessionStatus::Running))
+            .unwrap();
+        let manager = SessionManager::new(Arc::clone(&store));
+        manager.restore().unwrap();
+        let id = manager.list()[0].id;
+        manager
+            .sessions
+            .write()
+            .get_mut(&id)
+            .unwrap()
+            .turn_started_at_ms = Some(1);
+        assert!(manager.apply_paused(id, true, 2).is_err());
+    }
+
+    /// `waiting_since_ms` liga quando passa a esperar o dono, não reinicia
+    /// enquanto continua esperando e desliga quando sai.
+    #[test]
+    fn espera_do_dono_marca_desde_quando() {
+        let (_store, manager, id) = restored_agent();
+        assert_eq!(manager.get(id).unwrap().waiting_since_ms, None);
+        let ask = |hint: &str| SessionStatus::AwaitingInput {
+            hint: Some(hint.into()),
+            reason: AwaitingReason::default(),
+        };
+        let (_, s) = manager.apply_status(id, ask("bun test")).unwrap();
+        let since = s.waiting_since_ms.expect("esperando");
+        let (_, s) = manager.apply_status(id, ask("cargo test")).unwrap();
+        assert_eq!(s.waiting_since_ms, Some(since));
+        let (_, s) = manager.apply_status(id, SessionStatus::Running).unwrap();
+        assert_eq!(s.waiting_since_ms, None);
+    }
+
+    #[test]
+    fn palpite_de_tela_esperando_tambem_marca() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_session(&make(SessionKind::Shell, SessionStatus::Running))
+            .unwrap();
+        let manager = SessionManager::new(Arc::clone(&store));
+        manager.restore().unwrap();
+        let id = manager.list()[0].id;
+        let observed = |state| {
+            Some(ObservedAgent {
+                agent: "codex".into(),
+                state: Some(state),
+                kind: None,
+            })
+        };
+        let s = manager
+            .apply_observed(id, observed(ObservedState::AwaitingInput))
+            .unwrap();
+        assert!(s.waiting_since_ms.is_some());
+        let s = manager
+            .apply_observed(id, observed(ObservedState::Running))
+            .unwrap();
+        assert_eq!(s.waiting_since_ms, None);
+    }
+
     /// A prova que dá sentido ao campo separado: o palpite não alcança o fato.
     #[test]
     fn o_palpite_de_tela_nao_toca_status_nem_attention() {
@@ -2682,6 +5696,7 @@ echo beta
             Some(ObservedAgent {
                 agent: "codex".into(),
                 state: Some(ObservedState::AwaitingInput),
+                kind: None,
             }),
         );
 
@@ -2695,6 +5710,40 @@ echo beta
             depois.observed.unwrap().state,
             Some(ObservedState::AwaitingInput)
         );
+    }
+
+    /// Sessão de nó do Orbit muda de estado (Running → Idle → esperando)
+    /// com o app aberto e nunca chega ao banco: fechar o app com ela viva não
+    /// a traz de volta no boot como agente morto da grade. A da grade vai.
+    #[test]
+    fn sessao_do_orbit_nunca_vai_ao_banco() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(Arc::clone(&store));
+        let mut node = make(
+            SessionKind::Agent {
+                runner: AgentRunnerKind::ClaudeCode,
+            },
+            SessionStatus::Running,
+        );
+        node.owner = SessionOwner::Orbit;
+        let grid = make(SessionKind::Shell, SessionStatus::Running);
+        let (node_id, grid_id) = (node.id, grid.id);
+        manager.sessions.write().insert(node_id, node);
+        manager.sessions.write().insert(grid_id, grid);
+
+        manager.apply_status(node_id, SessionStatus::Idle { summary: None });
+        manager.apply_status(grid_id, SessionStatus::Idle { summary: None });
+
+        let ids: Vec<SessionId> = store
+            .load_sessions()
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec![grid_id]);
+        let reborn = SessionManager::new(Arc::clone(&store));
+        reborn.restore().unwrap();
+        assert!(reborn.get(node_id).is_none());
     }
 
     /// E o inverso: mexer no fato não apaga o palpite por efeito colateral.
@@ -2712,6 +5761,7 @@ echo beta
             Some(ObservedAgent {
                 agent: "gemini".into(),
                 state: None,
+                kind: None,
             }),
         );
 
@@ -2748,6 +5798,7 @@ echo beta
             Some(ObservedAgent {
                 agent: "claude".into(),
                 state: Some(ObservedState::Running),
+                kind: None,
             }),
         );
 
@@ -2773,6 +5824,7 @@ echo beta
             Some(ObservedAgent {
                 agent: "codex".into(),
                 state: Some(ObservedState::Running),
+                kind: None,
             }),
         );
 
@@ -3347,11 +6399,10 @@ echo beta
         }
     }
 
-    /// O latch de `did_work`: o primeiro `Idle` marca "já trabalhou", e um
-    /// `Running` seguinte (turno novo) não desliga a marca de volta. Entrega
-    /// F, item 7 do contrato de cobertura.
+    /// A transição do histórico sai do status anterior lido no MESMO lock em
+    /// que o novo é gravado; repetir o mesmo status não devolve nada.
     #[test]
-    fn did_work_latches_on_first_idle_and_survives_a_new_running_turn() {
+    fn apply_status_returns_previous_status_from_the_same_write() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         store
             .upsert_session(&make(
@@ -3364,123 +6415,17 @@ echo beta
         let manager = SessionManager::new(Arc::clone(&store));
         manager.restore().unwrap();
         let id = manager.list()[0].id;
-        assert!(
-            !manager.get(id).unwrap().did_work,
-            "nasce sem ter trabalhado"
-        );
+        // O `restore` rebaixa o `Running` gravado; o teste parte de um vivo.
+        manager.apply_status(id, SessionStatus::Running).unwrap();
 
-        manager.apply_status(id, SessionStatus::Idle { summary: None });
-        assert!(
-            manager.get(id).unwrap().did_work,
-            "o primeiro Idle tem de latchar"
-        );
-
-        manager.apply_status(id, SessionStatus::Running);
-        assert!(
-            manager.get(id).unwrap().did_work,
-            "um turno novo não desliga o latch"
-        );
-    }
-
-    /// Item 8: `did_work` nunca latcha fora de sessão de agente — mesmo que o
-    /// status chegue a `Idle` (o que hoje só um hook de agente produz, mas a
-    /// trava não deve depender disso).
-    #[test]
-    fn did_work_never_latches_for_non_agent_kind() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
-        store
-            .upsert_session(&make(SessionKind::Shell, SessionStatus::Running))
-            .unwrap();
-        let manager = SessionManager::new(Arc::clone(&store));
-        manager.restore().unwrap();
-        let id = manager.list()[0].id;
-
-        manager.apply_status(id, SessionStatus::Idle { summary: None });
-
-        assert!(
-            !manager.get(id).unwrap().did_work,
-            "shell não é agente: nunca 'trabalhou' neste sentido"
-        );
-    }
-
-    /// A distinção que separa "esperando" de "terminou": `AwaitingInput` não
-    /// latcha, só `Idle` latcha.
-    #[test]
-    fn did_work_does_not_latch_on_awaiting_input() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
-        store
-            .upsert_session(&make(
-                SessionKind::Agent {
-                    runner: AgentRunnerKind::ClaudeCode,
-                },
-                SessionStatus::Running,
-            ))
-            .unwrap();
-        let manager = SessionManager::new(Arc::clone(&store));
-        manager.restore().unwrap();
-        let id = manager.list()[0].id;
-
-        manager.apply_status(
-            id,
-            SessionStatus::AwaitingInput {
-                hint: None,
-                reason: AwaitingReason::Reply,
-            },
-        );
-
-        assert!(
-            !manager.get(id).unwrap().did_work,
-            "esperando não é ter terminado"
-        );
-    }
-
-    /// Item 9: o resume (mesmo `SessionId`) herda `opened_by_gate` de
-    /// `previous`, mesmo quando a chamada desta subida não pede o gate.
-    #[test]
-    fn opened_by_gate_is_inherited_from_previous_on_a_same_id_respawn() {
-        let previous = make(
-            SessionKind::Agent {
-                runner: AgentRunnerKind::ClaudeCode,
-            },
-            SessionStatus::Exited { code: -1 },
-        );
-        let mut previous = previous;
-        previous.opened_by_gate = true;
-
-        let (opened_by_gate, _) = inherit_session_origin(false, Some(&previous));
-
-        assert!(
-            opened_by_gate,
-            "o resume tem de herdar a origem do gate da sessão anterior"
-        );
-    }
-
-    /// O espelho: um spawn de verdade pelo gate (sem `previous`) também
-    /// marca `opened_by_gate`, claro — não é só herança que liga a flag.
-    #[test]
-    fn opened_by_gate_is_set_on_a_fresh_gate_spawn_with_no_previous() {
-        let (opened_by_gate, _) = inherit_session_origin(true, None);
-        assert!(opened_by_gate);
-    }
-
-    /// Item 10: `did_work` NUNCA herda, mesmo que `previous` já tivesse
-    /// latchado antes de morrer — cada spawn é um processo novo, e "já
-    /// trabalhou" é sobre a vida deste processo, não sobre a conversa.
-    #[test]
-    fn did_work_never_inherits_even_when_previous_had_already_latched() {
-        let mut previous = make(
-            SessionKind::Agent {
-                runner: AgentRunnerKind::ClaudeCode,
-            },
-            SessionStatus::Exited { code: -1 },
-        );
-        previous.did_work = true;
-
-        let (_, did_work) = inherit_session_origin(false, Some(&previous));
-
-        assert!(
-            !did_work,
-            "did_work é do processo, não da conversa — não pode sobreviver ao respawn"
-        );
+        let idle = SessionStatus::Idle {
+            summary: Some("pronto".into()),
+        };
+        let (prev, session) = manager.apply_status(id, idle.clone()).unwrap();
+        assert_eq!(prev, SessionStatus::Running);
+        assert_eq!(session.status, idle);
+        assert!(manager.apply_status(id, idle.clone()).is_none());
+        let (prev, _) = manager.apply_status(id, SessionStatus::Running).unwrap();
+        assert_eq!(prev, idle);
     }
 }

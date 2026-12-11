@@ -18,6 +18,11 @@ use crate::status::{OscParser, ShellEvent};
 
 use super::{SessionCommandPayload, SessionCwdPayload};
 
+/// O fim do PS1 (`133;B`), sem o terminador: é a partir dele que uma quebra
+/// de linha desarma o "pronto no prompt" — ver
+/// [`CaptureMachine::ready_at_prompt`].
+const PROMPT_MARK: &[u8] = b"\x1b]133;B";
+
 fn marker_at(chunk: &[u8], mark: &[u8]) -> Option<usize> {
     chunk.windows(mark.len()).position(|w| w == mark)
 }
@@ -57,6 +62,9 @@ pub(super) struct Snapshot {
     pub command: String,
     pub started_at_ms: i64,
     pub bytes: Vec<u8>,
+    /// Linhas que o teto de captura já comeu: sem isto o bloco recuperado
+    /// diria que a saída está inteira.
+    pub dropped: usize,
 }
 
 /// O que o emitter faz depois de entregar o chunk. A ordem é significativa.
@@ -202,6 +210,13 @@ pub(super) struct CaptureMachine {
     agent_match: bool,
     cwd: Option<PathBuf>,
     canonical_cwd: Option<PathBuf>,
+    /// O shell pintou o prompt primário (`133;B`) e nada foi submetido desde
+    /// então (`633;E`/`133;C`). Ver [`CaptureMachine::ready_at_prompt`].
+    prompt_drawn: bool,
+    /// O último keymap que o shell reportou é de digitação (`tyba-keymap`).
+    /// Volta a `false` a cada linha submetida: o shell reporta de novo no
+    /// prompt seguinte, e um rc antigo que nunca reporta falha fechado.
+    insert_keymap: bool,
 }
 
 impl CaptureMachine {
@@ -219,7 +234,27 @@ impl CaptureMachine {
             agent_match: false,
             cwd: None,
             canonical_cwd: None,
+            prompt_drawn: false,
+            insert_keymap: false,
         }
+    }
+
+    /// O shell está no prompt primário, pronto para comando novo: pintou o
+    /// `133;B` e desde então nenhuma linha foi submetida, nenhum comando está
+    /// rodando, não há `PS2` pendente, nenhuma quebra de linha saiu depois do
+    /// prompt e o editor de linha está num keymap de digitação (nunca no modo
+    /// de comando do vi, onde o texto viraria comando). É o que autoriza o core
+    /// a digitar no shell em nome do dono.
+    ///
+    /// Shell sem integração (nenhum `133;B` jamais) fica `false` para sempre:
+    /// falha fechado. E um `exec ssh`/`exec nvim` derruba isto no `133;C` do
+    /// preexec e nada o religa, porque o shell que pintaria o próximo prompt
+    /// deixou de existir.
+    pub(super) fn ready_at_prompt(&self) -> bool {
+        self.prompt_drawn
+            && self.insert_keymap
+            && !self.command.running
+            && self.submission == Submission::Idle
     }
 
     pub(super) fn on_chunk(&mut self, chunk: &[u8], now_ms: i64, alt_screen: bool) -> Vec<Action> {
@@ -311,6 +346,8 @@ impl CaptureMachine {
                     // limpa.
                     self.agent_match = crate::rich_input::agent_matcher().matches(cmd.trim_start());
                     self.tracker.on_command_line(cmd);
+                    self.prompt_drawn = false;
+                    self.insert_keymap = false;
                     // O `633;E` sai do preexec: se ele veio, o shell ACEITOU a
                     // linha e não está em continuação. Zerar aqui, e não só no
                     // `133;C`, evita anunciar continuação no intervalo entre os
@@ -318,6 +355,8 @@ impl CaptureMachine {
                     self.submission = Submission::Idle;
                 }
                 ShellEvent::CommandStart => {
+                    self.prompt_drawn = false;
+                    self.insert_keymap = false;
                     self.tracker.on_start(now_ms);
                     // Bloco só existe com o modo prompt: sem ele o prompt é
                     // desenhado (e repintado) dentro da região, e o recorte
@@ -371,12 +410,21 @@ impl CaptureMachine {
                         // eco, e limpava uma tela onde ele ainda não estava.
                         actions.push(Action::LiveRestart(from..chunk.len()));
                     }
-                    actions.push(self.announce(SessionCommandPayload {
-                        command: self.tracker.command().map(str::to_string),
-                        running: true,
-                        agent_match: self.agent_match,
-                        continuation: false,
-                    }));
+                    actions.push(
+                        self.announce(SessionCommandPayload {
+                            // Redigido como o bloco: o header do comando em
+                            // execução não mostra o token que um snippet acabou
+                            // de mandar (nem o `sk-…` digitado).
+                            command: self
+                                .tracker
+                                .command()
+                                .map(|c| crate::session::redact::redact(c).into_owned()),
+                            running: true,
+                            agent_match: self.agent_match,
+                            continuation: false,
+                            started_at_ms: Some(now_ms),
+                        }),
+                    );
                 }
                 // `133;D` traz exit code; prompt novo sem ele é comando que não
                 // terminou (Ctrl+C no meio, shell reiniciado) — grava sem
@@ -392,7 +440,9 @@ impl CaptureMachine {
                     // `133;B` é o PS1, ou seja prompt PRIMÁRIO: o shell está
                     // pronto para comando novo, não continuando um.
                     self.submission = Submission::Idle;
+                    self.prompt_drawn = true;
                 }
+                ShellEvent::LineKeymap(insert) => self.insert_keymap = insert,
                 ShellEvent::PromptMode(on) => {
                     self.prompt_mode = Some(on);
                     actions.push(Action::PromptMode(on));
@@ -418,6 +468,22 @@ impl CaptureMachine {
                         actions.push(Action::Cwd(payload));
                     }
                 }
+            }
+        }
+
+        // Prompt pintado e, depois dele, uma quebra de linha na saída: o dono
+        // deu Enter e o shell não marcou nada — é o `PS2` de uma aspa aberta
+        // FORA do modo prompt (lá a régua de baixo não roda, porque o eco não é
+        // engolido), ou saída de algo que tomou a linha. Digitar ali juntaria o
+        // texto ao comando pendente. Só o próximo `133;B` religa. Partir
+        // demais aqui custa uma recusa; partir de menos, um comando errado.
+        if self.prompt_drawn {
+            let from = chunk
+                .windows(PROMPT_MARK.len())
+                .rposition(|w| w == PROMPT_MARK)
+                .map_or(0, |at| at + PROMPT_MARK.len());
+            if chunk[from..].contains(&b'\n') {
+                self.prompt_drawn = false;
             }
         }
 
@@ -490,6 +556,12 @@ impl CaptureMachine {
         self.finish(None, now_ms)
     }
 
+    /// Desde quando o bloco em voo está sendo capturado (D4: o replay
+    /// confere se retomou o comando do checkpoint). `None` sem bloco em voo.
+    pub(super) fn capturing_since(&self) -> Option<i64> {
+        self.capturing.then(|| self.tracker.started_at()).flatten()
+    }
+
     /// Fotografia do que já saiu, quando há bloco em voo. Não consome: o
     /// comando segue.
     pub(super) fn checkpoint(&self, now_ms: i64) -> Option<Snapshot> {
@@ -500,6 +572,7 @@ impl CaptureMachine {
             command: self.tracker.command().unwrap_or_default().to_string(),
             started_at_ms: self.tracker.started_at().unwrap_or(now_ms),
             bytes: self.capture.snapshot(),
+            dropped: self.capture.dropped(),
         })
     }
 
@@ -530,16 +603,18 @@ impl CaptureMachine {
             let alt_screen = self.capture.is_alt_screen();
             let dropped = self.capture.dropped();
             let bytes = self.capture.take();
-            if crate::blocks::wipes_the_screen(&command) {
+            let wipes = crate::blocks::wipes_the_screen(&command);
+            if wipes {
                 // Em modo bloco a tela É a lista de blocos: limpar sem levá-los
                 // junto é o `clear` não fazer nada, que foi o que aconteceu.
                 //
-                // O bloco do próprio `clear` continua — some o que veio antes, e
-                // fica quem mandou sumir. Sem ele a lista fica vazia e o painel
-                // vira um preto sem explicação.
+                // E o bloco do próprio `clear` some junto, como no Warp. Ele
+                // ficava porque a lista começava no topo e vazia virava um
+                // preto sem explicação; com a lista colada na linha de comando
+                // (de baixo para cima), vazia é só o prompt.
                 actions.push(Action::Wipe);
             }
-            if !command.is_empty() {
+            if !command.is_empty() && !wipes {
                 actions.push(Action::Finalize(FinishedBlock {
                     command,
                     exit_code,
@@ -612,6 +687,57 @@ mod tests {
             b64(command)
         )
         .into_bytes()
+    }
+
+    const MAIN: &[u8] = b"\x1b]633;P;tyba-keymap=main\x07";
+
+    #[test]
+    fn ready_at_prompt_follows_the_prompt_and_the_command_cycle() {
+        let mut machine = CaptureMachine::new("s1".into());
+        // Sem integração nenhuma: nunca pronto (falha fechado).
+        machine.on_chunk(b"$ ", 500, false);
+        assert!(!machine.ready_at_prompt());
+
+        machine.on_chunk(b"\x1b]133;A\x07~ \x1b]133;B\x07", 1_000, false);
+        assert!(
+            !machine.ready_at_prompt(),
+            "sem keymap reportado, falha fechado"
+        );
+        machine.on_chunk(MAIN, 1_010, false);
+        assert!(machine.ready_at_prompt());
+        // ESC no zsh em modo vi: modo de comando. O texto viraria comando vi.
+        machine.on_chunk(b"\x1b]633;P;tyba-keymap=vicmd\x07", 1_020, false);
+        assert!(!machine.ready_at_prompt());
+        machine.on_chunk(b"\x1b]633;P;tyba-keymap=viins\x07", 1_030, false);
+        assert!(machine.ready_at_prompt());
+
+        // `exec nvim`: o preexec marca a linha e o início, e o prompt nunca
+        // mais volta.
+        let exec = format!("\x1b]633;E;{}\x07\x1b]133;C\x07", b64("exec nvim"));
+        machine.on_chunk(exec.as_bytes(), 2_000, false);
+        assert!(!machine.ready_at_prompt());
+
+        // Um comando comum termina e o prompt é pintado de novo: pronto.
+        machine.on_chunk(b"\x1b]133;D;0\x07", 3_000, false);
+        assert!(!machine.ready_at_prompt(), "fim de comando sem prompt novo");
+        machine.on_chunk(b"\x1b]133;A\x07~ \x1b]133;B\x07", 3_100, false);
+        assert!(
+            !machine.ready_at_prompt(),
+            "o keymap é reportado de novo a cada linha"
+        );
+        machine.on_chunk(MAIN, 3_110, false);
+        assert!(machine.ready_at_prompt());
+
+        // Fora do modo prompt, Enter com aspa aberta: o shell ecoa a quebra e
+        // pinta o `PS2` sem marcador nenhum. Não está mais no prompt.
+        machine.on_chunk(b"echo 'abc\r\nquote> ", 4_000, false);
+        assert!(!machine.ready_at_prompt());
+        // Ctrl+C: prompt novo, pronto de novo — mesmo com a quebra ANTES dele.
+        machine.on_chunk(b"\r\n\x1b]133;A\x07~ \x1b]133;B\x07", 5_000, false);
+        assert!(machine.ready_at_prompt());
+        // Digitar na linha (eco sem quebra) não desarma.
+        machine.on_chunk(b"git sta", 5_100, false);
+        assert!(machine.ready_at_prompt());
     }
 
     #[test]
@@ -1052,6 +1178,22 @@ mod tests {
     }
 
     #[test]
+    fn the_running_command_carries_when_it_started_and_idle_clears_it() {
+        // O "rodando Ns" do bloco ao vivo conta a partir daqui. Medido no
+        // core: no front a contagem recomeçava a cada remontagem da faixa.
+        let mut machine = at_the_prompt();
+        machine.on_chunk(b"ls -la\r\n", 2_000, false);
+        let actions = machine.on_chunk(
+            format!("\x1b]633;E;{}\x07\x1b]133;C\x07", b64("ls -la")).as_bytes(),
+            2_010,
+            false,
+        );
+        assert_eq!(front_state(&actions).started_at_ms, Some(2_010));
+        let done = machine.on_chunk(b"\x1b]133;D;0\x07", 2_500, false);
+        assert_eq!(front_state(&done).started_at_ms, None, "{done:?}");
+    }
+
+    #[test]
     fn a_line_that_was_just_submitted_is_not_a_continuation_yet() {
         // O intervalo entre o Enter e o `133;C` do shell. Anunciar continuação
         // aqui fazia a linha do TYBA dizer "o shell espera o resto do comando"
@@ -1201,11 +1343,14 @@ mod tests {
     }
 
     #[test]
-    fn clear_asks_for_the_list_to_be_wiped_and_still_leaves_its_own_block() {
+    fn clear_wipes_the_list_and_leaves_no_block_of_its_own() {
         let mut machine = in_prompt_mode();
         let actions = machine.on_chunk(&one_shot_chunk("clear", ""), 2_000, false);
         assert!(actions.contains(&Action::Wipe));
-        assert!(finalized(actions).is_some(), "quem mandou sumir fica");
+        assert!(
+            finalized(actions).is_none(),
+            "o clear some junto, como no Warp"
+        );
     }
 
     #[test]

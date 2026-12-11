@@ -1,61 +1,53 @@
 ---
 title: "Notificaciones"
 sidebarTitle: "Notificaciones"
-description: "Cuándo el sistema te avisa, por qué el texto viene censurado, y el atajo que abre la sesión del último aviso."
+description: "Cuándo te avisa TYBA, qué lleva el aviso, el Deny de macOS, el aviso de límite de uso y el atajo que abre la sesión del último aviso."
 ---
 
-Una sesión de agente tiene tiempo muerto. Te vas de la ventana, y la pregunta es cómo volver en el momento justo — sin quedarte mirando.
+Una sesión de agente tiene tiempo muerto. Sales de la ventana, y la pregunta es cómo volver en el momento justo, sin quedarte mirando.
 
-## Solo cuando no estás mirando
+## Qué avisa
 
-<Note>
-**Una notificación nativa solo dispara con la ventana de TYBA fuera de foco.**
-</Note>
+En **Settings → Notifications → When to notify**:
 
-Es lo primero que TYBA comprueba. Con la ventana en foco, no notifica: estás viendo la sidebar y el inbox, y un banner del sistema sería ruido encima de información que ya está en pantalla.
-
-## Cuándo dispara
-
-| Situación | Cuándo |
+| Evento | Qué es |
 | --- | --- |
-| El agente terminó el turno | después de ~2s de acomodación |
-| El agente quiere una respuesta | al instante |
-| Un comando espera aprobación | al instante |
+| **An agent needs you** | Pidió permiso, hizo una pregunta o se detuvo esperando. El aviso lleva a la sesión; respondes en el prompt del agente. |
+| **An agent finished its turn** | Se queda callado si ya estás mirando la sesión. |
+| **Usage limit is close** | Al 85% de la ventana de 5 horas de Claude. |
+
+El fin de turno espera unos 2 segundos antes de avisar: el agente suele parar y volver en un parpadeo, y un turno nuevo en ese intervalo se traga el aviso. Los pedidos de permiso y las preguntas avisan al instante.
+
+**Sonido** (solo en macOS): en **When to play** (**Never**, **On requests**, **Always**) y **Which sound**, con **Listen** para probarlo antes.
+
+El aviso del sistema solo sale con la ventana de TYBA fuera de foco. Si el sistema deja avisar a TYBA lo decide macOS: en **Outside the window → macOS notifications** ves el estado, mandas un **Test notification** y abres los Ajustes del Sistema con **Open Settings**.
+
+{/* PRINT: configuracoes-notificacoes — Settings › Notifications en el tema claro, macOS: los tres eventos de When to notify encendidos, Sound en "On requests" con el sonido Glass, y la línea macOS notifications con Test notification y Open Settings
+<Frame>![Settings › Notifications](/images/v2/configuracoes-notificacoes.png)</Frame> */}
+
+## Dentro de la app: Notifications
+
+El ícono de bandeja en el encabezado abre la lista, con un contador cuando algo te necesita. Arriba, lo que **Needs you**; abajo, lo demás: turnos terminados, fallos, avisos de límite y el historial de pedidos (*approved in the terminal*, *denied in the terminal*, *closed without a decision*). **Go** lleva a la sesión; **Mark all as read** limpia el contador.
 
 <Note>
-**Los ~2 segundos son solo del fin de turno.** El agente suele parar y volver en un parpadeo — el intervalo evita avisarte de un "terminé" que ya no es verdad. Si un turno nuevo empezó en ese intervalo, el aviso se lo traga.
-
-TYBA también usa esos 2s para releer el final de la conversación y escribir un cuerpo mejor que "terminó". Las aprobaciones y las peticiones de respuesta no esperan nada — eres tú quien está bloqueando al agente.
+**Nada se aprueba desde el aviso.** El pedido aparece para que lo sepas; respondes en el prompt del agente, en la terminal.
 </Note>
 
-## Qué aparece
+### Denegar desde la notificación (macOS)
 
-**Título:** `Tyba — <nombre de la sesión>`. Sin nombre, queda `Tyba — agent session`.
+En macOS, el aviso de que el agente pidió permiso tiene el botón **Deny**. Manda `Esc` al prompt, **solo si ese pedido sigue abierto**: si ya respondiste en la terminal, o se abrió otro pedido después, el Deny viejo no hace nada. Aprobar sigue siendo solo en la terminal.
 
-**Cuerpo:** lo que pasó — `Approval pending: <comando>`, `Agent waiting for your answer`, o el resumen de lo que hizo.
+## Límite de uso
 
-### El cuerpo va redactado
+Con Claude Code, TYBA lee el uso de la ventana de 5 horas y la de 7 días. Al 85% de la ventana de 5 horas, avisa: el toast dice *5h limit at 85%, resets at 03:40 PM* y la entrada en Notifications queda *85% of the 5-hour limit*. Cuando el límite se agota, el aviso dice que el agente se detuvo y cuándo vuelve.
+
+## El texto se redacta
 
 <Warning>
-**Un secreto no se convierte en notificación.** Antes de que el texto se convierta en un banner del sistema, pasa por un filtro que cambia los patrones conocidos por `[REDACTED]`.
+**Un secreto no se vuelve notificación.** Antes de volverse aviso, el texto pasa por un filtro que cambia patrones conocidos (claves de AWS, tokens `sk-…`, de GitHub, de GitLab, JWT) por `[REDACTED]`.
 </Warning>
 
-Lo que se borra:
-
-```
-AKIA… / ASIA…      claves de AWS
-sk-…               claves en formato OpenAI
-ghp_ ghu_ gho_     tokens de GitHub
-ghs_ ghr_
-glpat-…            tokens de GitLab
-JWT                tokens de tres partes
-```
-
-El motivo es el alcance: una notificación del sistema aparece en la pantalla de bloqueo, entra en el centro de notificaciones, y puede irse al reloj o al otro portátil emparejado. Es el texto de TYBA que más se escapa de tu máquina — así que es el que menos puede cargar un secreto.
-
-<Note>
-Es un filtro por **patrón conocido**, no un detector universal. Una contraseña que no se parezca a ninguno de esos formatos pasa. La defensa de verdad es que el agente [no reciba tus secretos](/es/referencia/config-de-repo) — la redacción es la última línea, no la primera.
-</Note>
+El aviso del sistema aparece en la pantalla de bloqueo y puede ir a otro dispositivo vinculado: es el texto de TYBA que más fácil sale de tu máquina. Es un filtro por **patrón conocido**, no un detector universal.
 
 ## Volver a la sesión del último aviso
 
@@ -63,35 +55,15 @@ Es un filtro por **patrón conocido**, no un detector universal. Una contraseña
 | --- | --- | --- |
 | Abrir la sesión del último aviso | `⌘⇧O` | `Ctrl+Alt+Shift+O` |
 
-Te lleva directo a la última sesión que pidió atención — sin buscar en la sidebar cuál de las siete pestañas era.
-
-<Note>
-**No se puede remapear.** No aparece en Settings → Shortcuts; es constante. Hay incluso un test que impide que cualquier atajo por defecto choque con esa combinación.
-
-Sin ningún aviso pendiente, no hace nada.
-</Note>
-
-## Qué no existe
-
-<Warning>
-**No hay interruptor de notificaciones.** Ninguna preferencia, en ningún sitio. Si TYBA tiene algo que decir y la ventana está fuera de foco, lo dice.
-
-**No hay sonido.** Ninguno, ni configurable ni fijo. Las notificaciones son visuales.
-</Warning>
-
-Para silenciarlas, la herramienta es **tu sistema**: el No molestar de macOS, el Asistente de concentración de Windows, lo que ofrezca tu escritorio de Linux. TYBA usa la API nativa, así que respetar el silencio del sistema sale gratis.
-
-<Note>
-La única cosa llamada "Notifications" en los Settings es el **título del panel del inbox**. No es un grupo de opciones.
-</Note>
+Sin aviso pendiente, no hace nada.
 
 ## Ver también
 
 <CardGroup cols={2}>
   <Card title="Claude Code y Codex" icon="robot" href="/es/agente/claude-code-y-codex">
-    Los status que generan los avisos.
+    Los estados que generan los avisos.
   </Card>
-  <Card title="Clasificación de riesgo" icon="shield" href="/es/seguridad/clasificacion-de-riesgo">
-    Lo que hace que un comando pare y te llame.
+  <Card title="La baranda" icon="shield" href="/es/seguridad/clasificacion-de-riesgo">
+    Lo que se rechaza sin preguntar.
   </Card>
 </CardGroup>

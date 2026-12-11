@@ -1,0 +1,2094 @@
+//! Fixtures sintéticas: títulos, nomes e ids escritos à mão.
+
+use std::fs;
+use std::sync::Arc;
+
+use super::server::{ControlHandler, ControlServer};
+use super::*;
+use crate::layout::{LayoutManager, SplitKind};
+use crate::session::store::Store;
+use crate::session::{ObservedAgent, SessionId};
+
+fn session(kind: SessionKind, title: &str) -> Session {
+    Session {
+        id: SessionId::new_v4(),
+        kind,
+        title: title.into(),
+        repo_root: None,
+        worktree: None,
+        status: SessionStatus::Running,
+        attention: false,
+        created_at: chrono::Utc::now(),
+        cwd: None,
+        connection: Default::default(),
+        connection_failure: None,
+        agent_conversation_id: None,
+        observed: None,
+        remote_agent: None,
+        remote_install: None,
+        agent_model: None,
+        status_note: None,
+        subagents_working: false,
+        agent_usage: None,
+        last_turn: None,
+        turn_open: false,
+        last_words: None,
+        turn_started_at_ms: None,
+        turn_prompt: None,
+        paused_at_ms: None,
+        paused_ms: 0,
+        waiting_since_ms: None,
+        shell_resume_offer: false,
+        epoch: 0,
+        agent_conversation_cwd: None,
+        owner: Default::default(),
+    }
+}
+
+/// Dois workspaces: "api" com um shell e um claude lado a lado; "web" com um
+/// shell onde a tela sugere um codex esperando.
+fn fixture() -> (LayoutState, Vec<Session>) {
+    let shell = session(SessionKind::Shell, "zsh");
+    let mut agent = session(
+        SessionKind::Agent {
+            runner: AgentRunnerKind::ClaudeCode,
+        },
+        "corrige o parser",
+    );
+    agent.status = SessionStatus::AwaitingInput {
+        hint: None,
+        reason: Default::default(),
+    };
+    let mut observed = session(SessionKind::Shell, "web");
+    observed.observed = Some(ObservedAgent {
+        agent: "codex".into(),
+        state: Some(ObservedState::AwaitingInput),
+        kind: None,
+    });
+
+    let mgr = LayoutManager::new(Arc::new(Store::open_in_memory().unwrap()));
+    mgr.create_workspace("api", None, shell.id).unwrap();
+    let pane = mgr.state().workspaces[0].tabs[0].active_pane.unwrap();
+    mgr.split_pane(pane, SplitKind::V, agent.id).unwrap();
+    mgr.create_workspace("web", None, observed.id).unwrap();
+    (mgr.state(), vec![shell, agent, observed])
+}
+
+#[test]
+fn listing_follows_the_layout_with_global_positions_and_agent_state() {
+    let (layout, sessions) = fixture();
+    let listing = build_listing(&layout, &sessions);
+
+    assert_eq!(listing.workspaces.len(), 2);
+    let api = &listing.workspaces[0];
+    assert_eq!(api.name, "api");
+    let positions: Vec<usize> = listing
+        .workspaces
+        .iter()
+        .flat_map(|w| w.panes.iter().map(|p| p.position))
+        .collect();
+    assert_eq!(positions, [1, 2, 3]);
+
+    assert_eq!(api.panes[0].id, sessions[0].id.to_string());
+    assert_eq!(api.panes[0].kind, "shell");
+    assert_eq!(api.panes[0].agent, None);
+
+    let claude = api.panes[1].agent.as_ref().unwrap();
+    assert_eq!(claude.name, "claude");
+    assert_eq!(claude.state.as_deref(), Some("awaiting_input"));
+    assert!(!claude.observed);
+
+    let codex = listing.workspaces[1].panes[0].agent.as_ref().unwrap();
+    assert_eq!(codex.name, "codex");
+    assert_eq!(codex.state.as_deref(), Some("awaiting_input"));
+    assert!(codex.observed);
+}
+
+#[test]
+fn listing_redacts_titles() {
+    let (layout, mut sessions) = fixture();
+    sessions[0].title = "export TOKEN=sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKEFAKE".into();
+    let listing = build_listing(&layout, &sessions);
+    let label = &listing.workspaces[0].panes[0].label;
+    assert!(!label.contains("FAKEFAKE"), "{label}");
+}
+
+#[test]
+fn pane_of_unknown_session_is_left_out() {
+    let (layout, sessions) = fixture();
+    let listing = build_listing(&layout, &sessions[1..]);
+    assert_eq!(listing.workspaces[0].panes.len(), 1);
+    assert_eq!(listing.workspaces[0].panes[0].position, 1);
+}
+
+#[test]
+fn unknown_op_is_usage_error() {
+    let (layout, sessions) = fixture();
+    let request = ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "rm".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        handle(&request, &layout, &sessions, fake_scrollback).code,
+        Some(EXIT_USAGE)
+    );
+}
+
+/// Scrollback sintético com um segredo de cada tipo que a redação conhece.
+/// Os valores são de mentira, montados para casar com os padrões.
+const FAKE_AWS: &str = "AKIAFAKEFAKEFAKEFAKE";
+const FAKE_SK: &str = "sk-FAKEfakeFAKEfakeFAKEfake00";
+const FAKE_KEY_BODY: &str = "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRQ==";
+
+fn fake_scrollback(_: SessionId) -> Option<Vec<ScreenRow>> {
+    Some(
+        [
+            "$ echo oi",
+            "oi",
+            &format!("export AWS_ACCESS_KEY_ID={FAKE_AWS}"),
+            &format!("token: {FAKE_SK}"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            FAKE_KEY_BODY,
+            FAKE_KEY_BODY,
+            "-----END OPENSSH PRIVATE KEY-----",
+            "fim",
+        ]
+        .iter()
+        .map(|s| ScreenRow {
+            text: s.to_string(),
+            wrapped: false,
+        })
+        .collect(),
+    )
+}
+
+fn capture_request(target: &str, lines: Option<usize>) -> ControlRequest {
+    ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "capture".into(),
+        target: Some(target.into()),
+        lines,
+        ..Default::default()
+    }
+}
+
+fn assert_clean(lines: &[String]) {
+    let all = lines.join("\n");
+    for secret in [FAKE_AWS, FAKE_SK, FAKE_KEY_BODY] {
+        assert!(!all.contains(secret), "vazou {secret}:\n{all}");
+    }
+}
+
+#[test]
+fn capture_is_redacted_before_leaving_the_app() {
+    let (layout, sessions) = fixture();
+    let response = handle(
+        &capture_request("1", None),
+        &layout,
+        &sessions,
+        fake_scrollback,
+    );
+    let result: CaptureResult = serde_json::from_value(response.result.unwrap()).unwrap();
+    assert_eq!(result.pane, sessions[0].id.to_string());
+    assert_clean(&result.lines);
+    assert_eq!(result.lines.first().map(String::as_str), Some("$ echo oi"));
+    assert_eq!(result.lines.last().map(String::as_str), Some("fim"));
+}
+
+#[test]
+fn lines_cuts_after_redacting_so_a_cut_key_body_still_hides() {
+    let (layout, sessions) = fixture();
+    // As 3 últimas: corpo, END, fim. Sem o BEGIN na janela, o corpo só some
+    // porque a redação rodou no scrollback inteiro.
+    let response = handle(
+        &capture_request("1", Some(3)),
+        &layout,
+        &sessions,
+        fake_scrollback,
+    );
+    let result: CaptureResult = serde_json::from_value(response.result.unwrap()).unwrap();
+    assert_eq!(result.lines.len(), 3);
+    assert_clean(&result.lines);
+    assert_eq!(result.lines[2], "fim");
+}
+
+#[test]
+fn capture_target_errors_follow_the_contract() {
+    let (layout, mut sessions) = fixture();
+    sessions[1].title = "zsh".into(); // dois panes chamados "zsh"
+    let code = |target: &str| {
+        handle(
+            &capture_request(target, None),
+            &layout,
+            &sessions,
+            fake_scrollback,
+        )
+        .code
+    };
+    assert_eq!(code("zsh"), Some(EXIT_TARGET), "ambíguo");
+    assert_eq!(code("zz-nenhum"), Some(EXIT_TARGET), "não achado");
+    // Número que não é posição. O passo do sufixo de id também lê dígitos
+    // como hexa, e os ids são UUIDs aleatórios: um número fixo como "99"
+    // casava com o fim de um id cerca de 1 vez em 85. Escolhe um que não
+    // termine nenhum id desta rodada.
+    let missing = (sessions.len() + 1..)
+        .map(|n| n.to_string())
+        .find(|n| {
+            !sessions
+                .iter()
+                .any(|s| s.id.simple().to_string().ends_with(n.as_str()))
+        })
+        .unwrap();
+    assert_eq!(
+        code(&missing),
+        Some(EXIT_TARGET),
+        "número fora das posições"
+    );
+    assert_eq!(code(""), Some(EXIT_USAGE), "vazio");
+    assert_eq!(code("web"), None, "rótulo único resolve");
+}
+
+#[test]
+fn capture_of_a_pane_without_terminal_is_a_failure() {
+    let (layout, sessions) = fixture();
+    let response = handle(&capture_request("1", None), &layout, &sessions, |_| None);
+    assert_eq!(response.code, Some(EXIT_FAILURE));
+}
+
+#[test]
+fn capture_args_are_validated_locally() {
+    let parsed = parse_args(&args(&["capture", "api", "--lines", "5", "--json"])).unwrap();
+    assert_eq!(parsed.request, capture_request("api", Some(5)));
+    assert!(parsed.json);
+    let parsed = parse_args(&args(&["capture", "--lines=2", "api"])).unwrap();
+    assert_eq!(parsed.request.lines, Some(2));
+    for bad in [
+        &["capture"][..],
+        &["capture", "a", "b"],
+        &["capture", "a", "--lines"],
+        &["capture", "a", "--lines", "0"],
+        &["capture", "a", "--lines", "dez"],
+        &["ls", "api"],
+        &["ls", "--lines", "3"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// As linhas físicas que um `vt100` de verdade guarda depois de `bytes`
+/// (`PtyPool::scrollback_rows` lê as mesmas, com a flag de soft-wrap).
+fn rows_after(bytes: &[u8], rows: u16, cols: u16) -> Vec<ScreenRow> {
+    let mut parser = vt100::Parser::new(rows, cols, 100);
+    parser.process(bytes);
+    let screen = parser.screen();
+    screen
+        .rows(0, cols)
+        .enumerate()
+        .map(|(i, text)| ScreenRow {
+            text,
+            wrapped: screen.row_wrapped(i as u16),
+        })
+        .collect()
+}
+
+fn shaped(rows: Vec<ScreenRow>, trim: bool, unwrap: bool) -> Vec<String> {
+    let request = ControlRequest {
+        trim,
+        unwrap,
+        ..capture_request("1", None)
+    };
+    capture_lines(rows, &request)
+}
+
+#[test]
+fn capture_keeps_screen_rows_and_unwrap_joins_soft_wraps() {
+    // Tela de 10 colunas: a primeira linha quebra por largura; a segunda é
+    // uma quebra de verdade (`\r\n`) e não junta nunca.
+    let rows = rows_after(b"abcdefghijKLMNO\r\ncurta\r\nfim", 6, 10);
+    assert!(rows[0].wrapped, "o vt100 marca o soft-wrap");
+
+    assert_eq!(
+        shaped(rows.clone(), false, false),
+        ["abcdefghij", "KLMNO", "curta", "fim", "", ""],
+        "sem flag: como na tela, com as linhas em branco do fim"
+    );
+    assert_eq!(
+        shaped(rows.clone(), true, false),
+        ["abcdefghij", "KLMNO", "curta", "fim"]
+    );
+    assert_eq!(
+        shaped(rows.clone(), false, true),
+        ["abcdefghijKLMNO", "curta", "fim", "", ""]
+    );
+    assert_eq!(
+        shaped(rows, true, true),
+        ["abcdefghijKLMNO", "curta", "fim"]
+    );
+}
+
+#[test]
+fn trim_only_drops_blank_lines_at_the_end() {
+    let rows = rows_after(b"um\r\n\r\ndois\r\n", 6, 20);
+    assert_eq!(shaped(rows, true, false), ["um", "", "dois"]);
+}
+
+#[test]
+fn a_secret_split_by_the_width_is_redacted_even_without_unwrap() {
+    // A chave cai partida em duas linhas da tela: sozinha, nenhuma metade
+    // casa com o padrão. A redação roda na linha lógica inteira.
+    let line = format!("token: {FAKE_SK}");
+    let rows = rows_after(line.as_bytes(), 6, 16);
+    assert!(rows[0].wrapped);
+    for (trim, unwrap) in [(false, false), (true, false), (true, true)] {
+        let out = shaped(rows.clone(), trim, unwrap);
+        assert_clean(&out);
+        assert!(
+            !out.iter().any(|l| l.contains("FAKEfake")),
+            "nem metade da chave sai: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn capture_flags_are_parsed() {
+    let parsed = parse_args(&args(&["capture", "api", "--trim", "--unwrap"])).unwrap();
+    assert!(parsed.request.trim && parsed.request.unwrap);
+    let parsed = parse_args(&args(&["capture", "api"])).unwrap();
+    assert!(!parsed.request.trim && !parsed.request.unwrap);
+    assert!(parse_args(&args(&["ls", "--trim"])).is_err());
+    assert!(parse_args(&args(&["run", "--unwrap", "--", "ls"])).is_err());
+}
+
+// ================================ `tyba whoami` ================================
+
+fn whoami_request(pane: &str) -> ControlRequest {
+    ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "whoami".into(),
+        target: Some(pane.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn whoami_says_where_the_pane_is() {
+    let (layout, mut sessions) = fixture();
+    sessions[1].cwd = Some(PathBuf::from("/projetos/api"));
+    let pane = sessions[1].id.to_string();
+    let response = handle(&whoami_request(&pane), &layout, &sessions, fake_scrollback);
+    let w: WhoamiResult = serde_json::from_value(response.result.unwrap()).unwrap();
+    assert!(w.exists);
+    assert_eq!(w.pane, pane);
+    assert_eq!(w.session, pane);
+    assert_eq!(w.workspace.as_deref(), Some("api"));
+    assert_eq!(w.label.as_deref(), Some("corrige o parser"));
+    assert_eq!(w.cwd.as_deref(), Some("/projetos/api"));
+}
+
+#[test]
+fn whoami_of_a_pane_that_is_gone_exits_with_3() {
+    let (layout, sessions) = fixture();
+    let gone = SessionId::new_v4().to_string();
+    let response = handle(&whoami_request(&gone), &layout, &sessions, fake_scrollback);
+    let result = response.result.unwrap();
+    let w: WhoamiResult = serde_json::from_value(result.clone()).unwrap();
+    assert!(!w.exists);
+    assert_eq!(w.workspace, None);
+    let invocation = parse_args(&args(&["whoami"])).unwrap();
+    assert_eq!(command_exit_code(&invocation, &result), EXIT_TARGET);
+    assert!(render_whoami(&w).contains("não existe mais"));
+
+    let empty = handle(&whoami_request(""), &layout, &sessions, fake_scrollback);
+    assert_eq!(empty.code, Some(EXIT_USAGE));
+}
+
+#[test]
+fn whoami_takes_no_pane() {
+    let parsed = parse_args(&args(&["whoami", "--json"])).unwrap();
+    assert_eq!(parsed.request.op, "whoami");
+    assert_eq!(parsed.request.target, None);
+    assert!(parsed.json);
+    assert!(parse_args(&args(&["whoami", "1"])).is_err());
+}
+
+// ================================ `tyba wait` ================================
+
+#[test]
+fn wait_args_and_durations() {
+    let parsed = parse_args(&args(&["wait", "api"])).unwrap();
+    assert_eq!(parsed.request.op, "wait");
+    assert_eq!(parsed.request.target.as_deref(), Some("api"));
+    assert_eq!(parsed.request.timeout_ms, None);
+    for (text, ms) in [
+        ("30s", 30_000),
+        ("5m", 300_000),
+        ("1h", 3_600_000),
+        ("500ms", 500),
+        ("7", 7_000),
+    ] {
+        let parsed = parse_args(&args(&["wait", "api", "--for", text])).unwrap();
+        assert_eq!(parsed.request.timeout_ms, Some(ms), "{text}");
+    }
+    for bad in [
+        &["wait"][..],
+        &["wait", "a", "b"],
+        &["wait", "a", "--for"],
+        &["wait", "a", "--for", "0"],
+        &["wait", "a", "--for", "dez"],
+        &["wait", "a", "--for", "-3s"],
+        &["ls", "--for", "3s"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn wait_exits_with_the_command_code() {
+    let invocation = parse_args(&args(&["wait", "api"])).unwrap();
+    let code = |result: serde_json::Value| command_exit_code(&invocation, &result);
+    assert_eq!(
+        code(serde_json::json!({"pane": "p", "exit_code": 3, "waited": true})),
+        3
+    );
+    // Já no prompt: o código do último comando.
+    assert_eq!(
+        code(serde_json::json!({"pane": "p", "exit_code": 2, "waited": false})),
+        2
+    );
+    // Nenhum comando ainda: nada a esperar.
+    assert_eq!(
+        code(serde_json::json!({"pane": "p", "exit_code": null, "waited": false})),
+        EXIT_OK
+    );
+    // Terminou sem o shell dizer o código.
+    assert_eq!(
+        code(serde_json::json!({"pane": "p", "exit_code": null, "waited": true})),
+        EXIT_FAILURE
+    );
+}
+
+#[test]
+fn wait_for_a_pane_that_does_not_exist_is_target_error_over_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let (layout, sessions) = fixture();
+    // O app de verdade resolve o alvo com o mesmo `resolve_target`.
+    let handler: ControlHandler = Arc::new(move |req, _| {
+        match resolve_target(&layout, &sessions, req.target.as_deref().unwrap_or("")) {
+            Ok(_) => ControlResponse::error(EXIT_FAILURE, "não devia chegar aqui"),
+            Err(response) => response,
+        }
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+    let (code, _, err) = run_capture(&["wait", "zz-nenhum"], &socket);
+    assert_eq!(code, EXIT_TARGET);
+    assert!(err.contains("nenhum pane"), "{err}");
+}
+
+// ======================= socket de verdade num tempdir =======================
+
+fn args(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+fn serve_fixture(dir: &Path) -> (ControlServer, PathBuf) {
+    let socket = dir.join("ctl").join("control.sock");
+    let (layout, sessions) = fixture();
+    let handler: ControlHandler =
+        Arc::new(move |req, _| handle(&req, &layout, &sessions, fake_scrollback));
+    (ControlServer::bind(&socket, handler).unwrap(), socket)
+}
+
+fn run_capture(list: &[&str], socket: &Path) -> (i32, String, String) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run(&args(list), socket, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+#[test]
+fn ls_over_the_socket_prints_the_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket) = serve_fixture(dir.path());
+
+    let (code, out, err) = run_capture(&["ls"], &socket);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(
+        out.contains("api (ativa)") || out.contains("api\n"),
+        "{out}"
+    );
+    assert!(out.contains("claude · esperando você"), "{out}");
+    assert!(out.contains("codex · esperando você"), "{out}");
+}
+
+#[test]
+fn ls_json_is_the_listing_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket) = serve_fixture(dir.path());
+
+    let (code, out, _) = run_capture(&["ls", "--json"], &socket);
+    assert_eq!(code, EXIT_OK);
+    let listing: Listing = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(listing.workspaces.len(), 2);
+    let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let pane = &value["workspaces"][0]["panes"][1];
+    for key in ["id", "position", "label", "kind", "agent"] {
+        assert!(pane.get(key).is_some(), "campo {key} sumiu do --json");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_and_its_dir_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket) = serve_fixture(dir.path());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(socket.parent().unwrap()), 0o700);
+    assert_eq!(mode(&socket), 0o600);
+}
+
+#[test]
+fn no_app_means_exit_4() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let (code, _, err) = run_capture(&["ls"], &socket);
+    assert_eq!(code, EXIT_NOT_RUNNING);
+    assert!(err.contains("não está aberto"), "{err}");
+}
+
+#[test]
+fn bad_usage_is_exit_2_and_never_connects() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("nada.sock");
+    assert_eq!(run_capture(&["ls", "--xpto"], &socket).0, EXIT_USAGE);
+    assert_eq!(run_capture(&["voa"], &socket).0, EXIT_USAGE);
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_in_a_dir_open_to_others_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket) = serve_fixture(dir.path());
+    std::fs::set_permissions(
+        socket.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let (code, _, err) = run_capture(&["ls"], &socket);
+    assert_eq!(code, EXIT_FAILURE);
+    assert!(err.contains("recusado"), "{err}");
+}
+
+#[test]
+fn error_code_from_the_app_becomes_the_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let handler: ControlHandler =
+        Arc::new(|_, _| ControlResponse::error(EXIT_TARGET, "alvo ambíguo: a, b"));
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+    let (code, _, err) = run_capture(&["ls"], &socket);
+    assert_eq!(code, EXIT_TARGET);
+    assert!(err.contains("ambíguo"), "{err}");
+}
+
+#[test]
+fn garbage_line_gets_a_usage_answer_not_a_crash() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket) = serve_fixture(dir.path());
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    stream.write_all(b"isto nao e json\n").unwrap();
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).unwrap();
+    let response: ControlResponse = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(response.code, Some(EXIT_USAGE));
+}
+
+#[test]
+fn capture_over_the_socket_prints_redacted_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket) = serve_fixture(dir.path());
+
+    let (code, out, err) = run_capture(&["capture", "1", "--lines", "4"], &socket);
+    assert_eq!(code, EXIT_OK, "{err}");
+    let lines: Vec<String> = out.lines().map(str::to_string).collect();
+    assert_eq!(lines.len(), 4);
+    assert_clean(&lines);
+
+    let (code, out, _) = run_capture(&["capture", "1", "--json"], &socket);
+    assert_eq!(code, EXIT_OK);
+    let result: CaptureResult = serde_json::from_str(out.trim()).unwrap();
+    assert_clean(&result.lines);
+
+    assert_eq!(run_capture(&["capture", "nada"], &socket).0, EXIT_TARGET);
+}
+
+// ================================ `tyba run` ================================
+
+fn run_request(command: &str) -> ControlRequest {
+    ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "run".into(),
+        command: Some(command.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn run_args_take_the_command_after_the_double_dash() {
+    let parsed = parse_args(&args(&[
+        "run", "--wait", "--cwd", "/tmp", "--", "cargo", "test",
+    ]))
+    .unwrap();
+    assert_eq!(parsed.request.op, "run");
+    assert_eq!(parsed.request.command.as_deref(), Some("cargo test"));
+    assert_eq!(parsed.request.cwd.as_deref(), Some("/tmp"));
+    assert!(parsed.request.wait);
+    // Depois do `--`, flag é do comando, não da CLI.
+    let parsed = parse_args(&args(&["run", "--", "ls", "--json"])).unwrap();
+    assert_eq!(parsed.request.command.as_deref(), Some("ls --json"));
+    assert!(!parsed.json && !parsed.request.wait);
+    for bad in [
+        &["run"][..],
+        &["run", "--"],
+        &["run", "--", " "],
+        &["run", "ls"],
+        &["run", "--cwd"],
+        &["run", "--lines", "3", "--", "ls"],
+        &["ls", "--wait"],
+        &["capture", "1", "--", "ls"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn run_refuses_what_the_guard_rail_refuses() {
+    for command in [
+        "gh pr merge 12",
+        "git push --no-verify origin feat",
+        "git -c core.hooksPath=/dev/null push",
+        "sh -c 'gh pr review 3 --approve'",
+    ] {
+        let response = checked_run_command(&run_request(command)).unwrap_err();
+        assert_eq!(response.code, Some(EXIT_FAILURE), "{command}");
+        assert!(response.error.unwrap().starts_with("TYBA:"), "{command}");
+    }
+    assert_eq!(
+        checked_run_command(&run_request("  cargo test --lib  ")).unwrap(),
+        "cargo test --lib"
+    );
+}
+
+#[test]
+fn run_refuses_more_than_one_line_or_control_characters() {
+    // Um `\n` digitado viraria um segundo comando, fora do guarda-corpo.
+    // E um TAB completaria `unset GIT_CONFI` para `GIT_CONFIG_COUNT` no zsh.
+    for command in [
+        "ls\ngh pr merge 1",
+        "ls\rx",
+        "ls\u{1b}[A",
+        "ls\u{3}",
+        "unset GIT_CONFI\t\t",
+        "",
+    ] {
+        let response = checked_run_command(&run_request(command)).unwrap_err();
+        assert_eq!(response.code, Some(EXIT_USAGE), "{command:?}");
+    }
+    assert!(checked_run_command(&run_request("printf 'a\\tb'")).is_ok());
+}
+
+#[test]
+fn run_output_is_redacted_before_leaving_the_app() {
+    let bytes = format!("ok\r\nexport AWS_ACCESS_KEY_ID={FAKE_AWS}\r\ntoken: {FAKE_SK}\r\nfim\r\n");
+    let result = run_result(
+        "pane-1".into(),
+        waiters::Done {
+            exit_code: Some(2),
+            bytes: bytes.into_bytes(),
+            cols: 120,
+            rows: 32,
+        },
+    );
+    assert_eq!(result.exit_code, Some(2));
+    let lines = result.lines.unwrap();
+    assert!(lines.iter().any(|l| l == "ok"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "fim"), "{lines:?}");
+    assert_clean(&lines);
+}
+
+#[test]
+fn run_wait_exits_with_the_command_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let handler: ControlHandler = Arc::new(|req, _| {
+        let code = if req.wait { Some(7) } else { None };
+        ControlResponse::ok(
+            serde_json::to_value(RunResult {
+                pane: "pane-1".into(),
+                exit_code: code,
+                lines: req.wait.then(|| vec!["saida".to_string()]),
+            })
+            .unwrap(),
+        )
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+
+    let (code, out, err) = run_capture(&["run", "--wait", "--", "false"], &socket);
+    assert_eq!(code, 7, "{err}");
+    assert_eq!(out, "saida\n");
+
+    let (code, out, _) = run_capture(&["run", "--", "sleep", "9"], &socket);
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(out, "pane-1\n");
+
+    let (code, out, _) = run_capture(&["run", "--wait", "--json", "--", "false"], &socket);
+    assert_eq!(code, 7);
+    let result: RunResult = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(result.exit_code, Some(7));
+}
+
+#[test]
+fn idempotency_key_travels_only_with_run_and_send_and_is_checked_locally() {
+    let run = parse_args(&args(&["run", "--idempotency-key", "k-1", "--", "make"])).unwrap();
+    assert_eq!(run.request.idempotency_key.as_deref(), Some("k-1"));
+    let send = parse_args(&args(&[
+        "send",
+        "2",
+        "--idempotency-key",
+        "k-2",
+        "--",
+        "oi",
+    ]))
+    .unwrap();
+    assert_eq!(send.request.idempotency_key.as_deref(), Some("k-2"));
+    assert!(parse_args(&args(&["run", "--", "make"]))
+        .unwrap()
+        .request
+        .idempotency_key
+        .is_none());
+    assert!(parse_args(&args(&["capture", "1", "--idempotency-key", "k"])).is_err());
+    assert!(parse_args(&args(&[
+        "run",
+        "--idempotency-key",
+        "com espaço",
+        "--",
+        "x"
+    ]))
+    .is_err());
+    assert!(parse_args(&args(&["run", "--idempotency-key"])).is_err());
+}
+
+#[test]
+fn a_repeated_run_with_the_same_key_gets_the_first_answer_over_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let cache = Arc::new(idempotency::Cache::default());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, keys) = (calls.clone(), cache.clone());
+    let handler: ControlHandler = Arc::new(move |req, _| {
+        keys.run(&req, || {
+            let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ControlResponse::ok(
+                serde_json::to_value(RunResult {
+                    pane: format!("pane-{n}"),
+                    exit_code: None,
+                    lines: None,
+                })
+                .unwrap(),
+            )
+        })
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+
+    let line = ["run", "--idempotency-key", "build-1", "--", "make"];
+    assert_eq!(run_capture(&line, &socket).1, "pane-0\n");
+    assert_eq!(
+        run_capture(&line, &socket).1,
+        "pane-0\n",
+        "não rodou de novo"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let other = run_capture(
+        &["run", "--idempotency-key", "build-1", "--", "rm"],
+        &socket,
+    );
+    assert_eq!(other.0, EXIT_USAGE, "{}", other.2);
+    assert_eq!(run_capture(&["run", "--", "make"], &socket).1, "pane-1\n");
+}
+
+#[test]
+fn the_typed_line_keeps_the_command_inside_single_quotes() {
+    // `!` fora de aspas simples seria expandido pelo histórico do shell
+    // interativo DEPOIS do guarda-corpo ter olhado.
+    assert_eq!(
+        typed_run_line("echo mer ge; gh pr !#:1!#:2 12"),
+        "eval 'echo mer ge; gh pr !#:1!#:2 12'"
+    );
+    assert_eq!(typed_run_line("echo 'a b'"), r"eval 'echo '\''a b'\'''");
+}
+
+#[test]
+fn relative_cwd_is_resolved_where_the_cli_runs() {
+    let parsed = parse_args(&args(&["run", "--cwd", "sub", "--", "ls"])).unwrap();
+    let here = std::env::current_dir().unwrap().join("sub");
+    assert_eq!(parsed.request.cwd.as_deref(), here.to_str());
+    let parsed = parse_args(&args(&["run", "--cwd", "/abs", "--", "ls"])).unwrap();
+    assert_eq!(parsed.request.cwd.as_deref(), Some("/abs"));
+}
+
+#[test]
+fn the_handler_sees_when_the_client_goes_away() {
+    use std::io::Write;
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let (tx, rx) = mpsc::channel();
+    let handler: ControlHandler = Arc::new(move |_, connected| {
+        let alive_at_start = connected();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while connected() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = tx.send((alive_at_start, connected()));
+        ControlResponse::error(EXIT_FAILURE, "fim")
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    stream.write_all(b"{\"v\":1,\"op\":\"run\"}\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    drop(stream);
+    let (alive_at_start, alive_at_end) =
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert!(alive_at_start);
+    assert!(!alive_at_end);
+}
+
+// ============================== `tyba events` ==============================
+
+/// O fixture e, depois, o mesmo com o shell fechado e o claude de volta a
+/// rodar.
+fn before_and_after() -> (Listing, Listing, Vec<Session>) {
+    let (layout, sessions) = fixture();
+    let before = build_listing(&layout, &sessions);
+    let mut later: Vec<Session> = sessions[1..].to_vec();
+    later[0].status = SessionStatus::Running;
+    let after = build_listing(&layout, &later);
+    (before, after, sessions)
+}
+
+#[test]
+fn events_diff_names_what_closed_and_which_agent_changed() {
+    let (before, after, sessions) = before_and_after();
+    let events = events::diff(&before, &after);
+    assert_eq!(
+        events,
+        vec![
+            events::Event::PaneClosed {
+                pane: sessions[0].id.to_string()
+            },
+            events::Event::Agent {
+                pane: sessions[1].id.to_string(),
+                agent: Some(AgentEntry {
+                    name: "claude".into(),
+                    state: Some("running".into()),
+                    observed: false,
+                }),
+            },
+        ]
+    );
+    assert!(events::diff(&after, &after).is_empty(), "sem mudança, nada");
+}
+
+#[test]
+fn events_diff_reports_a_new_pane_with_its_redacted_label() {
+    let (layout, mut sessions) = fixture();
+    let after = build_listing(&layout, &sessions[1..]);
+    sessions[0].title = "export TOKEN=sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789".into();
+    let opened = build_listing(&layout, &sessions);
+    let events = events::diff(&after, &opened);
+    let Some(events::Event::PaneOpened {
+        pane, label, kind, ..
+    }) = events.first()
+    else {
+        panic!("esperava pane_opened: {events:?}");
+    };
+    assert_eq!(pane, &sessions[0].id.to_string());
+    assert_eq!(kind, "shell");
+    assert!(
+        !label.contains("abcdefghijklmnop"),
+        "rótulo sem redação: {label}"
+    );
+}
+
+#[test]
+fn events_json_lines_carry_the_event_name() {
+    let line = serde_json::to_value(events::Event::PaneClosed { pane: "p1".into() }).unwrap();
+    assert_eq!(
+        line,
+        serde_json::json!({"event": "pane_closed", "pane": "p1"})
+    );
+}
+
+/// Aceita `limit` linhas e depois falha, como um `| head -n limit`.
+struct Head {
+    text: Arc<std::sync::Mutex<String>>,
+    limit: usize,
+}
+
+impl Write for Head {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut text = self.text.lock().unwrap();
+        if text.matches('\n').count() >= self.limit {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        text.push_str(&String::from_utf8_lossy(buf));
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn gen(mgr: &LayoutManager) -> u64 {
+    mgr.versioned_state().0
+}
+
+#[test]
+fn every_layout_write_raises_the_generation_read_with_the_state() {
+    let (mgr, sessions) = live_fixture();
+    let (before, state) = mgr.versioned_state();
+    assert_eq!(state.workspaces.len(), 2);
+    mgr.focus_session(sessions[0].id).unwrap();
+    assert!(gen(&mgr) > before);
+}
+
+#[test]
+fn subscribe_with_a_layout_read_before_a_newer_emit_does_not_regress() {
+    let (mgr, mut sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (a, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    // B lê o layout (L0)…
+    let (old_gen, old_layout) = mgr.versioned_state();
+    // …um pane abre e o emit_layout (L1) chega antes do lock de B.
+    let fresh = session(SessionKind::Shell, "novo");
+    sessions.push(fresh.clone());
+    mgr.open_session(fresh.id).unwrap();
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    let (frames, _) = drain(&a);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, "pane_opened");
+
+    let (_b, _, snapshot) = hub
+        .subscribe(old_gen, &old_layout, sessions.clone())
+        .unwrap();
+    let (frames, _) = drain(&a);
+    assert!(frames.is_empty(), "pane_closed falso: {frames:?}");
+    let id = fresh.id.to_string();
+    assert!(
+        snapshot
+            .listing
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.panes)
+            .any(|p| p.id == id),
+        "o snapshot perdeu o pane"
+    );
+    // E o hub segue ouvindo o pane novo.
+    let mut observed = fresh.clone();
+    observed.observed = Some(ObservedAgent {
+        agent: "codex".into(),
+        state: Some(ObservedState::Idle),
+        kind: None,
+    });
+    hub.session_changed(&observed);
+    let (frames, _) = drain(&a);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].kind, "agent");
+}
+
+#[test]
+fn a_status_emitted_between_the_list_and_the_lock_is_not_lost() {
+    let (mgr, mut sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    let mut agent = session(
+        SessionKind::Agent {
+            runner: AgentRunnerKind::ClaudeCode,
+        },
+        "a",
+    );
+    sessions.push(agent.clone()); // a lista diz "rodando"
+    mgr.open_session(agent.id).unwrap();
+    agent.status = idle();
+    hub.layout_changed(gen(&mgr), &mgr.state(), || {
+        // O emit_status de "parado" chega com a lista já lida.
+        let list = sessions.clone();
+        hub.session_changed(&agent);
+        list
+    });
+    let (frames, _) = drain(&sub);
+    let last: serde_json::Value = serde_json::from_str(&frames.last().unwrap().payload).unwrap();
+    // Seja no pane_opened, seja num quadro depois: o último diz "parado".
+    assert_eq!(last["agent"]["state"], "idle", "{frames:?}");
+}
+
+#[test]
+fn a_label_only_change_still_raises_the_revision() {
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (_sub, before, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    let mut renamed = sessions[0].clone();
+    renamed.title = "outro nome".into();
+    hub.session_changed(&renamed);
+    let (_other, after, snapshot) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    assert!(after > before, "o ls mudou e a revision ficou");
+    assert_eq!(snapshot.listing.workspaces[0].panes[0].label, "outro nome");
+}
+
+#[test]
+fn an_abandoned_run_is_replayed_with_its_pane_and_never_runs_again() {
+    let cache = idempotency::Cache::default();
+    let request = ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "run".into(),
+        command: Some("make".into()),
+        wait: true,
+        idempotency_key: Some("k".into()),
+        ..Default::default()
+    };
+    let runs = std::cell::Cell::new(0);
+    let first = cache.run(&request, || {
+        runs.set(runs.get() + 1);
+        abandoned_run("pane-7")
+    });
+    let again = cache.run(&request, || {
+        runs.set(runs.get() + 1);
+        ControlResponse::ok(serde_json::json!({}))
+    });
+    assert_eq!(runs.get(), 1, "não roda de novo");
+    assert_eq!(again, first);
+    assert!(again.error.as_deref().unwrap().contains("pane-7"));
+    assert_eq!(again.result.unwrap()["pane"], "pane-7");
+}
+
+#[test]
+fn send_confirmation_waits_for_the_agent_not_for_the_client() {
+    let start = std::time::Instant::now();
+    let step = std::time::Duration::from_millis(5);
+    // O agente começa depois de alguns giros: entregue, mesmo que o cliente
+    // já tenha ido embora (a função nem sabe do cliente).
+    let delivered = confirm_delivery(
+        || start.elapsed() >= std::time::Duration::from_millis(30),
+        start + std::time::Duration::from_secs(5),
+        step,
+    );
+    assert!(delivered);
+    let never = confirm_delivery(|| false, std::time::Instant::now(), step);
+    assert!(!never, "no prazo, sem turno, não entregue");
+}
+
+/// O layout vivo do fixture (dá para abrir pane depois) e as sessões.
+fn live_fixture() -> (LayoutManager, Vec<Session>) {
+    let (_, sessions) = fixture();
+    let mgr = LayoutManager::new(Arc::new(Store::open_in_memory().unwrap()));
+    mgr.create_workspace("api", None, sessions[0].id).unwrap();
+    let pane = mgr.state().workspaces[0].tabs[0].active_pane.unwrap();
+    mgr.split_pane(pane, SplitKind::V, sessions[1].id).unwrap();
+    mgr.create_workspace("web", None, sessions[2].id).unwrap();
+    (mgr, sessions)
+}
+
+fn with_status(session: &Session, status: SessionStatus) -> Session {
+    let mut s = session.clone();
+    s.status = status;
+    s
+}
+
+fn idle() -> SessionStatus {
+    SessionStatus::Idle { summary: None }
+}
+
+fn drain(sub: &events::Subscriber) -> (Vec<events::Pending>, bool) {
+    sub.next_batch(std::time::Duration::from_millis(1))
+}
+
+#[test]
+fn hub_snapshot_is_the_ls_and_a_change_that_comes_and_goes_shows_twice() {
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (sub, revision, snapshot) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    assert_eq!(snapshot.through_seq, 0);
+    assert_eq!(snapshot.listing, build_listing(&mgr.state(), &sessions));
+    assert_eq!(revision, 1, "o primeiro estado já é uma revisão");
+
+    // Esperando → parado → esperando, sem ninguém ler no meio: o polling
+    // antigo não via nada; aqui são dois eventos, cada um na sua revisão.
+    let claude = &sessions[1];
+    hub.session_changed(&with_status(claude, idle()));
+    hub.session_changed(claude);
+    let (frames, overflow) = drain(&sub);
+    assert!(!overflow);
+    let states: Vec<(&str, u64, serde_json::Value)> = frames
+        .iter()
+        .map(|f| {
+            let payload: serde_json::Value = serde_json::from_str(&f.payload).unwrap();
+            (f.kind, f.revision, payload["agent"]["state"].clone())
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            ("agent", 2, serde_json::json!("idle")),
+            ("agent", 3, serde_json::json!("awaiting_input")),
+        ]
+    );
+    hub.unsubscribe(&sub);
+    assert_eq!(hub.subscriber_count(), 0);
+}
+
+#[test]
+fn hub_layout_change_opens_and_closes_panes_with_redacted_label() {
+    let (mgr, mut sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+
+    let secret = session(
+        SessionKind::Shell,
+        "export TOKEN=sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKEFAKE",
+    );
+    // Nasce (emit_status) antes de ter pane: o hub ignora e pega pelo layout.
+    hub.session_changed(&secret);
+    sessions.push(secret.clone());
+    mgr.open_session(secret.id).unwrap();
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    let (frames, _) = drain(&sub);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].kind, "pane_opened");
+    assert!(frames[0].payload.contains(&secret.id.to_string()));
+    assert!(
+        !frames[0].payload.contains("FAKEFAKE"),
+        "rótulo sem redação: {}",
+        frames[0].payload
+    );
+
+    let pane = mgr.pane_of_session(secret.id).unwrap();
+    mgr.close_pane(pane).unwrap();
+    hub.layout_changed(gen(&mgr), &mgr.state(), Vec::new);
+    let (frames, _) = drain(&sub);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].kind, "pane_closed");
+}
+
+/// `swap` e `move` passam pelo `write()` do layout: a geração sobe, a
+/// revisão do hub também, e o pane segue o mesmo (nem fecha nem abre). Um
+/// layout lido antes deles, que chega atrasado, não desfaz a mudança.
+#[test]
+fn hub_swap_and_move_raise_generation_and_revision_without_closing_panes() {
+    use crate::layout::arrange::Direction;
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (sub, first, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    let pane_of = |i: usize| mgr.pane_of_session(sessions[i].id).unwrap();
+    let ids = |listing: &Listing| -> Vec<Vec<String>> {
+        listing
+            .workspaces
+            .iter()
+            .map(|w| w.panes.iter().map(|p| p.id.clone()).collect())
+            .collect()
+    };
+    let (stale_gen, stale) = mgr.versioned_state();
+
+    mgr.swap_panes(pane_of(0), pane_of(1)).unwrap();
+    assert!(gen(&mgr) > stale_gen, "swap sem subir a geração");
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    let (_s, after_swap, snapshot) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    assert!(after_swap > first, "swap sem subir a revisão");
+    let id = |i: usize| sessions[i].id.to_string();
+    assert_eq!(
+        ids(&snapshot.listing),
+        vec![vec![id(1), id(0)], vec![id(2)]]
+    );
+
+    let before_move = gen(&mgr);
+    mgr.move_pane(pane_of(0), pane_of(2), Direction::Right, None)
+        .unwrap();
+    assert!(gen(&mgr) > before_move, "move sem subir a geração");
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    let (frames, overflow) = drain(&sub);
+    assert!(!overflow);
+    // Swap e move não abrem nem fecham pane: só movem.
+    assert!(!frames.is_empty(), "swap/move sem pane_moved");
+    assert!(
+        frames.iter().all(|f| f.kind == "pane_moved"),
+        "swap/move não abrem nem fecham pane: {frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.payload.contains(&format!("\"pane\":\"{}\"", id(0)))),
+        "o pane levado para o outro workspace tem de aparecer: {frames:?}"
+    );
+
+    // O layout de antes do swap chega atrasado: o hub não regride.
+    hub.layout_changed(stale_gen, &stale, || sessions.clone());
+    let (_m, after_move, snapshot) = hub.subscribe(stale_gen, &stale, sessions.clone()).unwrap();
+    assert!(after_move > after_swap, "move sem subir a revisão");
+    assert_eq!(
+        ids(&snapshot.listing),
+        vec![vec![id(1)], vec![id(2), id(0)]]
+    );
+    assert!(drain(&sub).0.is_empty());
+}
+
+#[test]
+fn hub_layout_never_overwrites_a_newer_session_with_the_list_read_before() {
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    hub.session_changed(&with_status(&sessions[1], idle()));
+    let _ = drain(&sub);
+    // A lista velha (claude esperando) chega depois do emit mais novo.
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    let (frames, _) = drain(&sub);
+    assert!(frames.is_empty(), "voltou ao estado velho: {frames:?}");
+}
+
+#[test]
+fn hub_backlog_overflow_drops_the_queue_and_flags_it() {
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::with_backlog(200);
+    let (sub, _, _) = hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .unwrap();
+    for i in 0..10 {
+        let status = if i % 2 == 0 {
+            idle()
+        } else {
+            SessionStatus::Running
+        };
+        hub.session_changed(&with_status(&sessions[1], status));
+    }
+    let (frames, overflow) = drain(&sub);
+    assert!(overflow, "a fila tinha de estourar");
+    assert!(frames.is_empty(), "nada da fila estourada sai");
+    // Estourada, fica estourada até a conexão fechar.
+    hub.session_changed(&sessions[1]);
+    assert!(drain(&sub).1);
+}
+
+#[test]
+fn hub_caps_how_many_streams_are_open() {
+    let (mgr, sessions) = live_fixture();
+    let hub = events::Hub::default();
+    let subs: Vec<_> = (0..events::MAX_SUBSCRIBERS)
+        .map(|_| {
+            hub.subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+                .unwrap()
+                .0
+        })
+        .collect();
+    assert!(hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .is_err());
+    hub.unsubscribe(&subs[0]);
+    assert!(hub
+        .subscribe(gen(&mgr), &mgr.state(), sessions.clone())
+        .is_ok());
+}
+
+#[test]
+fn json_line_keeps_the_old_fields_and_adds_seq_and_revision() {
+    let event = events::Event::PaneClosed { pane: "p1".into() };
+    let line: serde_json::Value =
+        serde_json::from_str(&events::line_of(&event, true, Some(4), 9)).unwrap();
+    assert_eq!(
+        line,
+        serde_json::json!({"event": "pane_closed", "pane": "p1", "seq": 4, "revision": 9})
+    );
+    assert_eq!(
+        events::line_of(&event, false, Some(4), 9),
+        events::render(&event)
+    );
+}
+
+type Shared = Arc<std::sync::Mutex<(LayoutState, Vec<Session>)>>;
+
+fn serve_events(dir: &Path, hub: Arc<events::Hub>, shared: Shared) -> (ControlServer, PathBuf) {
+    let socket = dir.join("ctl").join("control.sock");
+    let handler: ControlHandler =
+        Arc::new(|_, _| ControlResponse::error(EXIT_FAILURE, "só events"));
+    let feed = super::server::EventsFeed {
+        hub,
+        state: Arc::new(move || {
+            let (layout, sessions) = shared.lock().unwrap().clone();
+            (0, layout, sessions)
+        }),
+    };
+    (
+        ControlServer::bind_with_events(&socket, handler, Some(feed)).unwrap(),
+        socket,
+    )
+}
+
+fn wait_for(cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "esperou demais");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn events_stream_has_gapless_seq_and_a_snapshot_that_says_where_it_stops() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mgr, mut sessions) = live_fixture();
+    let hub = Arc::new(events::Hub::default());
+    let shared: Shared = Arc::new(std::sync::Mutex::new((mgr.state(), sessions.clone())));
+    let (_server, socket) = serve_events(dir.path(), hub.clone(), shared);
+
+    let stream = UnixStream::connect(&socket).unwrap();
+    (&stream)
+        .write_all(b"{\"v\":1,\"op\":\"events\"}\n")
+        .unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut lines = BufReader::new(&stream).lines();
+    let mut next =
+        || -> serde_json::Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    let snapshot = next();
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(snapshot["seq"], 0);
+    assert_eq!(snapshot["payload"]["through_seq"], 0);
+    let base = snapshot["revision"].as_u64().unwrap();
+    let api_panes = snapshot["payload"]["listing"]["workspaces"][0]["panes"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(api_panes, 2);
+
+    hub.session_changed(&with_status(&sessions[1], idle()));
+    let secret = session(
+        SessionKind::Shell,
+        "curl -H 'Authorization: Bearer sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKE'",
+    );
+    sessions.push(secret.clone());
+    mgr.open_session(secret.id).unwrap();
+    hub.layout_changed(gen(&mgr), &mgr.state(), || sessions.clone());
+    hub.session_changed(&sessions[1]);
+
+    let frames = [next(), next(), next()];
+    let seqs: Vec<u64> = frames.iter().map(|f| f["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, [1, 2, 3], "seq sem buraco");
+    let revisions: Vec<u64> = frames
+        .iter()
+        .map(|f| f["revision"].as_u64().unwrap())
+        .collect();
+    assert_eq!(revisions, [base + 1, base + 2, base + 3]);
+    assert_eq!(frames[0]["type"], "agent");
+    assert_eq!(frames[0]["payload"]["agent"]["state"], "idle");
+    assert_eq!(frames[1]["type"], "pane_opened");
+    assert!(
+        !frames[1].to_string().contains("FAKEFAKE"),
+        "rótulo sem redação: {}",
+        frames[1]
+    );
+    assert_eq!(frames[2]["payload"]["agent"]["state"], "awaiting_input");
+}
+
+#[test]
+fn events_stream_with_another_protocol_version_is_refused_without_subscribing() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mgr, sessions) = live_fixture();
+    let shared: Shared = Arc::new(std::sync::Mutex::new((mgr.state(), sessions)));
+    let hub = Arc::new(events::Hub::default());
+    let (_server, socket) = serve_events(dir.path(), hub.clone(), shared);
+    let stream = UnixStream::connect(&socket).unwrap();
+    (&stream)
+        .write_all(b"{\"v\":99,\"op\":\"events\"}\n")
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).unwrap();
+    assert!(line.contains("\"ok\":false"), "{line}");
+    assert_eq!(hub.subscriber_count(), 0);
+}
+
+#[test]
+fn events_client_prints_pushed_changes_and_stops_when_the_output_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mgr, sessions) = live_fixture();
+    let hub = Arc::new(events::Hub::default());
+    let shared: Shared = Arc::new(std::sync::Mutex::new((mgr.state(), sessions.clone())));
+    let (_server, socket) = serve_events(dir.path(), hub.clone(), shared);
+
+    let text = Arc::new(std::sync::Mutex::new(String::new()));
+    let printed = text.clone();
+    let client = std::thread::spawn(move || {
+        let mut out = Head {
+            text: printed,
+            limit: 2,
+        };
+        let mut err = Vec::new();
+        let code = run(&args(&["events"]), &socket, &mut out, &mut err);
+        (code, String::from_utf8(err).unwrap())
+    });
+    wait_for(|| hub.subscriber_count() == 1);
+    // Vai e volta até a saída fechar (o `Head` aceita duas linhas).
+    let mut i = 0;
+    while !client.is_finished() {
+        let status = if i % 2 == 0 {
+            SessionStatus::Running
+        } else {
+            sessions[1].status.clone()
+        };
+        hub.session_changed(&with_status(&sessions[1], status));
+        i += 1;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(i < 250, "o cliente não saiu");
+    }
+    let (code, err) = client.join().unwrap();
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(err.starts_with("observando o TYBA"), "{err}");
+    let text = text.lock().unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].contains("claude · rodando"), "{text}");
+    assert!(lines[1].contains("claude · esperando você"), "{text}");
+}
+
+#[test]
+fn events_client_rereads_when_its_queue_overflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mgr, sessions) = live_fixture();
+    // Qualquer evento estoura a fila: toda mudança vira "feche e releia".
+    let hub = Arc::new(events::Hub::with_backlog(1));
+    let shared: Shared = Arc::new(std::sync::Mutex::new((mgr.state(), sessions.clone())));
+    let (_server, socket) = serve_events(dir.path(), hub.clone(), shared.clone());
+
+    let text = Arc::new(std::sync::Mutex::new(String::new()));
+    let printed = text.clone();
+    let client = std::thread::spawn(move || {
+        let mut out = Head {
+            text: printed,
+            limit: 1,
+        };
+        let mut err = Vec::new();
+        let code = run(&args(&["events", "--json"]), &socket, &mut out, &mut err);
+        (code, String::from_utf8(err).unwrap())
+    });
+    wait_for(|| hub.subscriber_count() == 1);
+    let mut i = 0;
+    while !client.is_finished() {
+        let status = if i % 2 == 0 {
+            SessionStatus::Running
+        } else {
+            sessions[1].status.clone()
+        };
+        let changed = with_status(&sessions[1], status);
+        shared.lock().unwrap().1[1] = changed.clone();
+        hub.session_changed(&changed);
+        i += 1;
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(i < 200, "o cliente não saiu");
+    }
+    let (code, err) = client.join().unwrap();
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(err.contains("relendo o estado"), "{err}");
+    let text = text.lock().unwrap();
+    let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(first["event"], "agent");
+    assert!(first.get("seq").is_none(), "linha de releitura não tem seq");
+    assert!(first["revision"].as_u64().is_some());
+}
+
+#[test]
+fn events_without_the_app_is_exit_4_and_extra_args_are_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    assert_eq!(run_capture(&["events"], &socket).0, EXIT_NOT_RUNNING);
+    assert_eq!(run_capture(&["events", "p1"], &socket).0, EXIT_USAGE);
+    assert_eq!(
+        run_capture(&["events", "--lines", "3"], &socket).0,
+        EXIT_USAGE
+    );
+}
+
+// =============================== `tyba send` ===============================
+
+fn send_request(text: &str) -> ControlRequest {
+    ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "send".into(),
+        target: Some("2".into()),
+        text: Some(text.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn send_args_take_the_pane_then_the_text_with_or_without_double_dash() {
+    for list in [
+        &["send", "2", "rode", "os", "testes"][..],
+        &["send", "2", "--", "rode", "os", "testes"][..],
+        &["send", "--json", "2", "rode os testes"][..],
+    ] {
+        let invocation = parse_args(&args(list)).unwrap();
+        assert_eq!(invocation.request.op, "send");
+        assert_eq!(invocation.request.target.as_deref(), Some("2"));
+        assert_eq!(invocation.request.text.as_deref(), Some("rode os testes"));
+    }
+    for bad in [
+        &["send"][..],
+        &["send", "2"][..],
+        &["send", "2", "--wait", "oi"][..],
+        &["send", "2", "--lines", "3", "oi"][..],
+        &["send", "2", "a", "--", "b"][..],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn send_refuses_what_the_guard_rail_refuses() {
+    for text in [
+        "gh pr merge 12",
+        "git push --no-verify origin main",
+        "git -c core.hooksPath=/dev/null push",
+    ] {
+        let response = checked_send_text(&send_request(text)).unwrap_err();
+        assert_eq!(response.code, Some(EXIT_FAILURE), "{text}");
+    }
+}
+
+#[test]
+fn send_refuses_slash_commands_exit_and_control_characters() {
+    for text in [
+        "/exit",
+        " /quit",
+        "/meu-comando x",
+        "exit",
+        "QUIT",
+        "!gh pr merge 42 --admin",
+        " !git push --no-verify origin main",
+    ] {
+        let response = checked_send_text(&send_request(text)).unwrap_err();
+        assert_eq!(response.code, Some(EXIT_FAILURE), "{text}");
+    }
+    for text in ["", "   ", "oi\nrm -rf x", "oi\r", "a\tb", "\x1b[A"] {
+        let response = checked_send_text(&send_request(text)).unwrap_err();
+        assert_eq!(response.code, Some(EXIT_USAGE), "{text:?}");
+    }
+    assert_eq!(
+        checked_send_text(&send_request("  rode os testes e me diga  ")).unwrap(),
+        "rode os testes e me diga"
+    );
+    assert!(checked_send_text(&send_request("exit code do teste?")).is_ok());
+}
+
+#[test]
+fn send_only_reaches_an_idle_agent_and_never_a_shell_prompt() {
+    use crate::session::SessionStatus;
+    let idle = SessionStatus::Idle { summary: None };
+    let running = SessionStatus::Running;
+    let asking = crate::status::agent_events::native_prompt_status(None);
+    let text = SendInput::Text;
+    // agente no pane, parado, shell de trás fora do prompt: entrega.
+    assert_eq!(send_refusal(text, true, &idle, Some(false)), None);
+    assert_eq!(send_refusal(text, true, &idle, None), None);
+    // sem agente: o texto viraria comando de shell.
+    assert!(send_refusal(text, false, &idle, Some(false)).is_some());
+    // o agente saiu e o shell voltou ao prompt, mesmo com status velho.
+    assert!(send_refusal(text, true, &idle, Some(true)).is_some());
+    // trabalhando ou pedindo permissão (não `Idle`).
+    assert!(send_refusal(text, true, &running, Some(false)).is_some());
+    assert!(send_refusal(text, true, &asking, Some(false)).is_some());
+}
+
+#[test]
+fn notification_deny_only_reaches_an_open_native_prompt() {
+    use crate::session::{AwaitingReason, SessionStatus};
+    let deny = SendInput::NotificationDeny;
+    let asking = crate::status::agent_events::native_prompt_status(Some("rm -rf x".into()));
+    // o prompt nativo ainda aberto, agente na frente: o Esc vai.
+    assert_eq!(send_refusal(deny, true, &asking, Some(false)), None);
+    assert_eq!(send_refusal(deny, true, &asking, None), None);
+    // o Esc é a única coisa que passa: os bytes são fixos.
+    assert_eq!(
+        SendInput::NotificationDeny.fixed_bytes(),
+        Some(&b"\x1b"[..])
+    );
+    assert_eq!(SendInput::Text.fixed_bytes(), None);
+    // já respondido, trabalhando, parado ou outro tipo de espera: nada.
+    for status in [
+        SessionStatus::Running,
+        SessionStatus::Idle { summary: None },
+        SessionStatus::AwaitingInput {
+            hint: None,
+            reason: AwaitingReason::Reply,
+        },
+        SessionStatus::AwaitingInput {
+            hint: None,
+            reason: AwaitingReason::Approval,
+        },
+        SessionStatus::Exited { code: 0 },
+        SessionStatus::Failed { reason: "x".into() },
+    ] {
+        assert!(
+            send_refusal(deny, true, &status, Some(false)).is_some(),
+            "{status:?}"
+        );
+    }
+    // sem agente na frente, ou o shell voltou ao prompt: o Esc iria ao shell.
+    assert!(send_refusal(deny, false, &asking, Some(false)).is_some());
+    assert!(send_refusal(deny, true, &asking, Some(true)).is_some());
+}
+
+#[test]
+fn send_exits_by_the_delivery_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    for (delivered, code, text) in [
+        (true, EXIT_OK, "entregue a p1"),
+        (false, EXIT_FAILURE, "não começou"),
+    ] {
+        let socket = dir
+            .path()
+            .join(format!("ctl-{delivered}"))
+            .join("control.sock");
+        let handler: ControlHandler = Arc::new(move |req, _| {
+            assert_eq!(req.op, "send");
+            assert_eq!(req.text.as_deref(), Some("oi"));
+            ControlResponse::ok(
+                serde_json::to_value(SendResult {
+                    pane: "p1".into(),
+                    delivered,
+                })
+                .unwrap(),
+            )
+        });
+        let _server = ControlServer::bind(&socket, handler).unwrap();
+        let (exit, out, _) = run_capture(&["send", "2", "oi"], &socket);
+        assert_eq!(exit, code);
+        assert!(out.contains(text), "{out}");
+    }
+}
+
+// ============================== `tyba skill` ===============================
+
+#[test]
+fn skill_prints_a_claude_skill_without_touching_the_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("nada.sock");
+    let (code, out, _) = run_capture(&["skill"], &socket);
+    assert_eq!(code, EXIT_OK);
+    assert!(out.starts_with("---\nname: tyba\n"), "{out}");
+    for command in [
+        "tyba run",
+        "tyba ls",
+        "tyba capture",
+        "tyba events",
+        "tyba send",
+    ] {
+        assert!(out.contains(command), "a skill não fala de {command}");
+    }
+    assert_eq!(run_capture(&["skill", "x"], &socket).0, EXIT_USAGE);
+}
+
+#[test]
+fn run_split_is_a_flag_of_run_only() {
+    let parsed = parse_args(&args(&["run", "--split", "--wait", "--", "cargo", "test"])).unwrap();
+    assert!(parsed.split && parsed.request.wait);
+    assert_eq!(parsed.request.command.as_deref(), Some("cargo test"));
+    // O pane de origem não vem do parse: o `run` lê o env depois.
+    assert_eq!(parsed.request.split_of, None);
+    assert!(!parse_args(&args(&["run", "--", "ls"])).unwrap().split);
+    // Depois do `--`, `--split` é do comando.
+    let parsed = parse_args(&args(&["run", "--", "ls", "--split"])).unwrap();
+    assert!(!parsed.split);
+    assert_eq!(parsed.request.command.as_deref(), Some("ls --split"));
+    for bad in [
+        &["ls", "--split"][..],
+        &["capture", "1", "--split"],
+        &["send", "1", "--split"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn split_outside_a_tyba_pane_is_a_usage_error() {
+    assert!(split_origin(None).is_err());
+    assert!(split_origin(Some("  ".into())).is_err());
+    let id = SessionId::new_v4().to_string();
+    assert_eq!(split_origin(Some(id.clone())), Ok(id));
+}
+
+#[test]
+fn split_origin_travels_in_the_request_and_is_omitted_without_it() {
+    let plain = serde_json::to_value(run_request("ls")).unwrap();
+    assert!(plain.get("split_of").is_none());
+    let split = ControlRequest {
+        split_of: Some("abc".into()),
+        ..run_request("ls")
+    };
+    let back: ControlRequest =
+        serde_json::from_value(serde_json::to_value(&split).unwrap()).unwrap();
+    assert_eq!(back.split_of.as_deref(), Some("abc"));
+}
+
+#[test]
+fn layout_args_take_one_pane_and_resize_a_percent() {
+    for op in ["focus", "close"] {
+        let parsed = parse_args(&args(&[op, "api", "--json"])).unwrap();
+        assert_eq!(parsed.request.op, op);
+        assert_eq!(parsed.request.target.as_deref(), Some("api"));
+        assert!(parsed.json);
+    }
+    let parsed = parse_args(&args(&["resize", "2", "30"])).unwrap();
+    assert_eq!(parsed.request.target.as_deref(), Some("2"));
+    assert_eq!(parsed.request.percent, Some(30));
+    assert_eq!(
+        parse_args(&args(&["resize", "2", "70%"]))
+            .unwrap()
+            .request
+            .percent,
+        Some(70)
+    );
+    for bad in [
+        &["focus"][..],
+        &["close", "1", "2"],
+        &["focus", "1", "--lines", "3"],
+        &["resize", "1"],
+        &["resize", "1", "5"],
+        &["resize", "1", "95"],
+        &["resize", "1", "0.3"],
+        &["resize", "1", "30", "x"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn zoom_swap_move_and_directional_focus_args() {
+    let zoom = parse_args(&args(&["zoom", "api"])).unwrap();
+    assert_eq!(
+        (zoom.request.op.as_str(), zoom.request.target.as_deref()),
+        ("zoom", Some("api"))
+    );
+
+    let swap = parse_args(&args(&["swap", "1", "3", "--json"])).unwrap();
+    assert_eq!(swap.request.target.as_deref(), Some("1"));
+    assert_eq!(swap.request.other.as_deref(), Some("3"));
+    assert!(swap.json);
+
+    let moved = parse_args(&args(&["move", "1", "right", "api", "30%"])).unwrap();
+    assert_eq!(moved.request.target.as_deref(), Some("1"));
+    assert_eq!(moved.request.direction.as_deref(), Some("right"));
+    assert_eq!(moved.request.other.as_deref(), Some("api"));
+    assert_eq!(moved.request.percent, Some(30));
+    let plain = parse_args(&args(&["move", "1", "up", "2"])).unwrap();
+    assert_eq!(plain.request.percent, None);
+
+    for dir in ["left", "right", "up", "down", "back"] {
+        let focus = parse_args(&args(&["focus", &format!("--{dir}")])).unwrap();
+        assert_eq!(focus.request.direction.as_deref(), Some(dir));
+        assert_eq!(focus.request.target, None);
+    }
+    // Sem direção, `focus` segue pedindo um pane.
+    assert_eq!(
+        parse_args(&args(&["focus", "api"]))
+            .unwrap()
+            .request
+            .direction,
+        None
+    );
+
+    for bad in [
+        &["zoom"][..],
+        &["zoom", "1", "2"],
+        &["swap", "1"],
+        &["swap", "1", "2", "3"],
+        &["move", "1", "right"],
+        &["move", "1", "sideways", "2"],
+        &["move", "1", "left", "2", "95"],
+        &["move", "1", "left", "2", "30", "x"],
+        &["focus", "--left", "api"],
+        &["focus", "--left", "--back"],
+        &["zoom", "--left"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn layout_result_json_only_carries_zoomed_for_zoom() {
+    let plain = serde_json::to_value(LayoutResult {
+        pane: "p".into(),
+        zoomed: None,
+    })
+    .unwrap();
+    assert_eq!(plain, serde_json::json!({"pane": "p"}));
+    let zoom = serde_json::to_value(LayoutResult {
+        pane: "p".into(),
+        zoomed: Some(true),
+    })
+    .unwrap();
+    assert_eq!(zoom, serde_json::json!({"pane": "p", "zoomed": true}));
+}
+
+#[test]
+fn close_refuses_an_agent_that_is_working_or_waiting_like_the_app_asks() {
+    let agent = |status| Session {
+        status,
+        ..session(
+            SessionKind::Agent {
+                runner: AgentRunnerKind::ClaudeCode,
+            },
+            "a",
+        )
+    };
+    assert!(close_refusal(&agent(SessionStatus::Running)).is_some());
+    assert!(close_refusal(&agent(SessionStatus::AwaitingInput {
+        hint: None,
+        reason: Default::default(),
+    }))
+    .is_some());
+    assert!(close_refusal(&agent(SessionStatus::Idle { summary: None })).is_none());
+    assert!(close_refusal(&agent(SessionStatus::Exited { code: 0 })).is_none());
+    assert!(close_refusal(&session(SessionKind::Shell, "zsh")).is_none());
+}
+
+#[test]
+fn layout_ops_print_nothing_and_json_carries_the_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let handler: ControlHandler = Arc::new(|req, _| {
+        assert_eq!(req.target.as_deref(), Some("api"));
+        ControlResponse::ok(serde_json::json!({"pane": "p-1"}))
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+    assert_eq!(
+        run_capture(&["focus", "api"], &socket),
+        (EXIT_OK, String::new(), String::new())
+    );
+    let (code, out, _) = run_capture(&["close", "api", "--json"], &socket);
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(out, "{\"pane\":\"p-1\"}\n");
+}
+
+#[test]
+fn skill_homes_follow_the_env_then_the_home() {
+    let home = Some(PathBuf::from("/h"));
+    let none = |_: &str| None;
+    assert_eq!(
+        skill_homes(none, home.clone()),
+        vec![
+            ("claude", PathBuf::from("/h/.claude")),
+            ("codex", PathBuf::from("/h/.codex"))
+        ]
+    );
+    let env = |k: &str| (k == "CODEX_HOME").then(|| "/c".to_string());
+    assert_eq!(skill_homes(env, home)[1], ("codex", PathBuf::from("/c")));
+    assert_eq!(skill_homes(env, None), vec![("codex", PathBuf::from("/c"))]);
+}
+
+#[test]
+fn skill_install_writes_each_present_agent_and_updates_only_its_own_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir.path().join(".claude");
+    let codex = dir.path().join(".codex");
+    fs::create_dir_all(&claude).unwrap();
+    let homes = vec![("claude", claude.clone()), ("codex", codex.clone())];
+    let install = |homes: &[(&str, PathBuf)]| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = install_skill(homes, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+
+    // Só o Claude existe: grava nele, pula o Codex.
+    let (code, out, _) = install(&homes);
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("codex:") && out.contains("pulado"), "{out}");
+    let file = claude.join("skills/tyba/SKILL.md");
+    assert_eq!(fs::read_to_string(&file).unwrap(), SKILL);
+
+    // Versão antiga nossa: atualiza.
+    fs::write(&file, format!("{SKILL_MARKER} velho -->\n")).unwrap();
+    assert_eq!(install(&homes).0, EXIT_OK);
+    assert_eq!(fs::read_to_string(&file).unwrap(), SKILL);
+
+    // SKILL.md do dono: fica como está e sai com 1.
+    fs::create_dir_all(codex.join("skills/tyba")).unwrap();
+    let mine = codex.join("skills/tyba/SKILL.md");
+    fs::write(&mine, "minha skill").unwrap();
+    let (code, _, err) = install(&homes);
+    assert_eq!(code, EXIT_FAILURE);
+    assert!(err.contains("não sobrescrevi"), "{err}");
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "minha skill");
+
+    // Nenhum agente: falha.
+    let empty = dir.path().join("vazio");
+    assert_eq!(install(&[("claude", empty)]).0, EXIT_FAILURE);
+}
+
+#[test]
+fn zoom_help_says_the_screen_does_not_draw_it_yet() {
+    // A tela ainda não desenha o zoom: a ajuda e a skill não podem prometer.
+    assert!(USAGE.contains("tela ainda não desenha o zoom"), "{USAGE}");
+    assert!(SKILL.contains("tela ainda não desenha o zoom"));
+    assert!(!USAGE.contains("maximiza o pane na aba"));
+}
+
+// ------------------------------ pane_moved ------------------------------
+
+/// Um `ls` sintético: cada workspace com os ids dos panes na ordem da tela.
+fn listing_of(workspaces: &[(&str, &[&str])]) -> Listing {
+    let mut position = 0;
+    Listing {
+        workspaces: workspaces
+            .iter()
+            .map(|(ws, panes)| WorkspaceEntry {
+                id: (*ws).into(),
+                name: (*ws).into(),
+                active: false,
+                panes: panes
+                    .iter()
+                    .map(|id| {
+                        position += 1;
+                        PaneEntry {
+                            id: (*id).into(),
+                            position,
+                            label: (*id).into(),
+                            kind: "shell".into(),
+                            agent: None,
+                        }
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// A ordem de cada workspace depois de aplicar os eventos sobre `before`.
+fn order_after_apply(before: &Listing, after: &Listing) -> Vec<(String, Vec<String>)> {
+    let mut listing = before.clone();
+    for event in events::diff(before, after) {
+        events::apply(&mut listing, &event);
+    }
+    listing
+        .workspaces
+        .iter()
+        .filter(|w| !w.panes.is_empty())
+        .map(|w| (w.id.clone(), w.panes.iter().map(|p| p.id.clone()).collect()))
+        .collect()
+}
+
+fn order(listing: &Listing) -> Vec<(String, Vec<String>)> {
+    listing
+        .workspaces
+        .iter()
+        .filter(|w| !w.panes.is_empty())
+        .map(|w| (w.id.clone(), w.panes.iter().map(|p| p.id.clone()).collect()))
+        .collect()
+}
+
+fn moved_ids(before: &Listing, after: &Listing) -> Vec<String> {
+    events::diff(before, after)
+        .into_iter()
+        .filter_map(|e| match e {
+            events::Event::PaneMoved { pane, .. } => Some(pane),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn pane_moved_one_event_when_a_pane_jumps_to_the_front() {
+    let before = listing_of(&[("w", &["a", "b", "c", "d"])]);
+    let after = listing_of(&[("w", &["d", "a", "b", "c"])]);
+    assert_eq!(moved_ids(&before, &after), vec!["d".to_string()]);
+    assert_eq!(
+        events::diff(&before, &after),
+        vec![events::Event::PaneMoved {
+            pane: "d".into(),
+            workspace: "w".into(),
+            after: None,
+            position: 1,
+        }]
+    );
+    assert_eq!(order_after_apply(&before, &after), order(&after));
+}
+
+#[test]
+fn pane_moved_swap_rebuilds_the_order() {
+    let before = listing_of(&[("w", &["a", "b", "c"])]);
+    let after = listing_of(&[("w", &["c", "b", "a"])]);
+    assert!(!moved_ids(&before, &after).is_empty());
+    assert_eq!(order_after_apply(&before, &after), order(&after));
+}
+
+#[test]
+fn pane_moved_across_workspaces_and_with_closes_and_opens() {
+    let before = listing_of(&[("w1", &["a", "b", "c"]), ("w2", &["d"])]);
+    let after = listing_of(&[("w1", &["c", "a"]), ("w2", &["d", "b", "e"])]);
+    let moved = moved_ids(&before, &after);
+    assert!(moved.contains(&"b".to_string()), "trocou de workspace");
+    assert!(!moved.contains(&"d".to_string()), "d não saiu do lugar");
+    assert_eq!(order_after_apply(&before, &after), order(&after));
+}
+
+#[test]
+fn pane_moved_not_emitted_when_others_close() {
+    // Fechar um pane muda a `position` dos de depois, mas não move ninguém.
+    let before = listing_of(&[("w", &["a", "b", "c"])]);
+    let after = listing_of(&[("w", &["b", "c"])]);
+    assert!(moved_ids(&before, &after).is_empty());
+}
+
+#[test]
+fn pane_moved_renders_and_serializes_with_its_type() {
+    let event = events::Event::PaneMoved {
+        pane: "0000000000000000000000000000abcd".into(),
+        workspace: "w".into(),
+        after: Some("x".into()),
+        position: 3,
+    };
+    assert!(events::render(&event).starts_with("moveu"));
+    let json = serde_json::to_value(&event).unwrap();
+    assert_eq!(json["event"], "pane_moved");
+    assert_eq!(json["after"], "x");
+}

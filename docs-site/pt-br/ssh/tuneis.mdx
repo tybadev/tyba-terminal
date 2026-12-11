@@ -27,7 +27,10 @@ A partir daí o túnel sobe em **toda** conexão a esse host — pelo TYBA e por
 
 ## O painel
 
-Numa sessão SSH, o ícone de túneis abre o painel ao lado do terminal. Cada túnel mostra o tipo, o caminho e um ponto de estado:
+Os túneis da sessão moram na tela **Serviços e portas**, seção **Túneis** (o ícone do plugue no header). Numa sessão SSH, ela mostra os túneis daquele host; numa sessão local, ela avisa que túnel é de sessão SSH. Cada túnel mostra o tipo, o caminho e um ponto de estado:
+
+{/* PRINT: tuneis-servicos — tela Serviços e portas na seção Túneis, numa sessão SSH do host fictício "prod-api": um túnel -L 127.0.0.1:5432 → localhost:5432 verde e um -R vermelho com o motivo e "Tentar de novo"
+<Frame>![Seção Túneis da tela Serviços e portas, com um túnel de pé e um que falhou](/images/v2/tuneis-servicos.png)</Frame> */}
 
 | Ponto | Significa |
 |---|---|

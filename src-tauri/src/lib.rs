@@ -1,8 +1,14 @@
+pub mod accept_loop;
 pub mod agent;
+pub mod app_icon;
 pub mod approvals;
 pub mod blocks;
 pub mod boot;
+pub mod cli;
 pub mod completion;
+pub mod config;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod daemon;
 pub mod docker;
 pub mod editor;
 pub mod error;
@@ -14,14 +20,22 @@ pub mod launch_config;
 pub mod layout;
 pub mod lsp;
 pub mod menu;
+pub mod notifications;
+pub mod orbit;
+pub mod profile;
 pub mod pty;
+pub mod quit;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod remote;
 pub mod repo;
 pub mod repo_config;
 pub mod rich_input;
 pub mod sandbox;
+pub mod services;
 pub mod session;
 pub mod shell_path;
 pub mod snippet;
+pub mod splash;
 pub mod ssh;
 pub mod stats;
 pub mod status;
@@ -50,8 +64,11 @@ struct AppState {
     sessions: SharedSessionManager,
     approvals: SharedApprovals,
     themes: theme::SharedThemes,
+    /// `~/.tyba/config.toml`: tema, fonte e atalhos. Ver [`config`].
+    config: config::SharedConfig,
     layout: layout::SharedLayout,
     docker: docker::SharedDocker,
+    docker_logs: Arc<docker::logs::LogsManager>,
     repos: repo::SharedRepoWatcher,
     files: files::SharedFiles,
     remote_files: files::remote::SharedRemoteFiles,
@@ -59,16 +76,28 @@ struct AppState {
     managed_lsp: lsp::managed::SharedManaged,
     repo_reconcile: std::sync::mpsc::Sender<()>,
     rich_input_submit: parking_lot::Mutex<()>,
+    /// O que o dono anda digitando em cada sessão: a conversa do Orbit não
+    /// cola por cima (ver `orbit::talk::OwnerKeys`).
+    owner_input: orbit::talk::OwnerInput,
     worktree_files: rich_input::FilesCache,
     hook_servers: Arc<agent::session::HookServerRegistry>,
     subagents: agent::subagents::SharedSubagents,
+    /// O palpite de tela segurado em "trabalhando" enquanto há subagente
+    /// ativo (sintoma 3 do bug dos subagentes em background).
+    observed_hold: Arc<status::observed_hold::ObservedHold>,
     agent_prober: agent::process_probe::SharedAgentProber,
     disk_observer: agent::disk_observer::SharedDiskObserver,
     tunnel_states: crate::ssh::tunnel::SharedTunnelStates,
     /// O canal próprio de cada Host (regras 20, 24 e 25).
     host_queries: crate::ssh::query::SharedHostQueries,
+    /// Um "Conectar" em voo por Host: clique repetido não abre outra sessão.
+    connect_gate: crate::ssh::connect_gate::SharedConnectGate,
+    /// O último `ssh` digitado avisado por shell: autoriza a troca no pane.
+    typed_seen: crate::ssh::typed_swap::SeenBook,
     /// Fecha em `false` e abre quando a thread de boot termina. Ver [`boot`].
     boot: Arc<boot::BootGate>,
+    /// Serviços e portas: TERMs pendentes e o chip de portas por sessão.
+    services: services::SharedServices,
 }
 
 /// Resposta que separa "carregou e está vazio" de "ainda não carregou".
@@ -130,14 +159,10 @@ async fn wait_for_boot(boot: Arc<boot::BootGate>) -> bool {
 }
 
 /// As sessões que estão dentro de algum pane, em qualquer workspace ou tab.
-///
-/// `AgentViewer` conta junto com `Leaf`: os dois prendem uma sessão a um pane, e
-/// os dois podem estar em foco.
 fn pane_bound_sessions(layout: &layout::LayoutState) -> std::collections::HashSet<SessionId> {
     fn walk(node: &layout::PaneNode, out: &mut std::collections::HashSet<SessionId>) {
         match node {
-            layout::PaneNode::Leaf { session_id, .. }
-            | layout::PaneNode::AgentViewer { session_id, .. } => {
+            layout::PaneNode::Leaf { session_id, .. } => {
                 out.insert(*session_id);
             }
             layout::PaneNode::Split { first, second, .. } => {
@@ -281,6 +306,7 @@ fn install_screen_observers(
     sessions: &SharedSessionManager,
     store: &Arc<session::store::Store>,
     prober: &agent::process_probe::SharedAgentProber,
+    observed_hold: &Arc<status::observed_hold::ObservedHold>,
     manifests_dir: &std::path::Path,
 ) {
     // Uma varredura só, no boot: reler o disco a cada avaliação colocaria IO no
@@ -293,6 +319,8 @@ fn install_screen_observers(
     let probe_prober = Arc::clone(prober);
     let observed_app = app.clone();
     let observed_sessions = Arc::clone(sessions);
+    let observed_hold = Arc::clone(observed_hold);
+    let observed_store = Arc::clone(store);
     let notify_app = app.clone();
     let notify_sessions = Arc::clone(sessions);
     let notify_store = Arc::clone(store);
@@ -309,7 +337,27 @@ fn install_screen_observers(
                 .map(str::to_string)
         }),
         observed: Arc::new(move |id, observed| {
-            observed_sessions.set_observed(&observed_app, id, observed)
+            let working = matches!(
+                observed.as_ref().and_then(|o| o.state),
+                Some(session::ObservedState::Running)
+            );
+            observed_hold.screen(id, observed, |shown, held| {
+                observed_sessions.set_observed(&observed_app, id, shown);
+                observed_sessions.set_subagents_working(&observed_app, id, held);
+            });
+            // Fatia 5: o claude cru que pediu permissão voltou a trabalhar —
+            // o "pedindo" do plugin sai.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if working {
+                agent::session::plugin_ask_settled(
+                    &observed_app,
+                    &observed_sessions,
+                    &observed_store,
+                    id,
+                );
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let _ = (working, &observed_store);
         }),
         // O palpite sai pelo mesmo `notify_native` do agente com hook — mesma
         // checagem de foco, mesma redação, mesma leitura de preferência.
@@ -359,6 +407,42 @@ fn install_auth_watchers(
     }));
 }
 
+/// O `ssh` digitado num shell local: a sessão de shell ganha a detecção, e o
+/// login confirmado vira o aviso `ssh-typed://detected`. Só informa — nada é
+/// injetado no PTY, e nada da saída do servidor é guardado.
+fn install_typed_ssh(app: &AppHandle, pty_pool: &SharedPtyPool) {
+    let app = app.clone();
+    pty_pool.set_typed_ssh(Arc::new(move |id, kind| {
+        if !matches!(kind, SessionKind::Shell) {
+            return None;
+        }
+        let app = app.clone();
+        Some(pty::TypedSshPipe {
+            tracker: Default::default(),
+            on_detect: Box::new(move |detected| {
+                let state = app.state::<AppState>();
+                let hosts = state.store.load_hosts().unwrap_or_default();
+                let prefs = crate::ssh::typed_prefs::load(&state.store);
+                if let Some(event) = crate::ssh::typed::DetectedEvent::build(
+                    id.to_string(),
+                    detected,
+                    &hosts,
+                    &prefs,
+                ) {
+                    state.typed_seen.record(
+                        id,
+                        crate::ssh::typed_swap::Seen {
+                            destination: event.destination.clone(),
+                            open: event.open,
+                        },
+                    );
+                    let _ = app.emit(crate::ssh::typed::EVENT_DETECTED, event);
+                }
+            }),
+        })
+    }));
+}
+
 /// Um tick do poll de detecção de agente: monta a lista de shells vivos com seu
 /// `leader_pid`, sonda a árvore de processos e emite só as sessões que mudaram.
 /// Quando não há shell aberto, nem varre os processos — custo zero (só um par de
@@ -377,10 +461,41 @@ fn poll_agent_probers(app: &AppHandle) {
         agent::process_probe::snapshot()
     };
     let changes = state.agent_prober.reconcile(&shells, &rows);
+    // O agente hospedado num nó Terminal saiu (o shell segue): o nó deixa de
+    // dizer `hostedAgent`.
+    if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
+        let prober = &state.agent_prober;
+        runs.hosted_agent_tick(
+            &|session| {
+                SessionId::parse_str(session)
+                    .ok()
+                    .is_some_and(|id| prober.detected(id).is_some())
+            },
+            approvals::now_ms(),
+        );
+        // O claude digitado no Terminal pede permissão, pergunta ou fecha o
+        // turno na sessão do shell. Fim de turno só com o agente de pé: o
+        // shell parado no prompt não espera ninguém.
+        runs.terminal_attention(
+            &|session| {
+                let id = SessionId::parse_str(session).ok()?;
+                let attention = orbit::agent::waiting_you(Some(&state.sessions.get(id)?.status))?;
+                (attention.reason != orbit::agent::WaitReason::TurnEnd
+                    || prober.detected(id).is_some())
+                .then_some(attention)
+            },
+            approvals::now_ms(),
+        );
+    }
     let leader_by_session: std::collections::HashMap<SessionId, u32> =
         shells.iter().copied().collect();
     let changed: std::collections::HashSet<SessionId> = changes.iter().map(|(id, _)| *id).collect();
     for (session_id, detected) in &changes {
+        // Um agente subiu no shell: o convite de retomar a conversa de antes
+        // do restart perdeu o sentido (ou acabou de ser aceito).
+        if detected.is_some() {
+            state.sessions.clear_shell_resume_offer(app, *session_id);
+        }
         // O binário mudou: a outra entrada da identidade de tela acabou de
         // mudar sem que a tela tenha mexido. Sem esta cutucada, a thread
         // emissora segue bloqueada no `recv` e o agente que subiu numa tela
@@ -397,11 +512,11 @@ fn poll_agent_probers(app: &AppHandle) {
     }
     // Detecção estável não re-emite: uma sessão cujo transcript ainda não existia
     // na transição da F1 (janela de startup do claude) jamais ganharia observer.
-    // Re-tenta a cada poll enquanto o agente segue detectado e o bind não é
-    // forte — sem thread viva OU bind provisório (melhor-esforço por mtime),
-    // que re-resolve até aparecer candidato datado pós-agente.
+    // Re-tenta a cada poll enquanto o agente segue detectado — inclusive com
+    // bind forte: o vínculo é com a conversa, e `/clear`/`/resume` trocam de
+    // transcript sem trocar de processo (M2 do claude-monitor).
     for session_id in leader_by_session.keys().copied() {
-        if changed.contains(&session_id) || state.disk_observer.is_settled(session_id) {
+        if changed.contains(&session_id) {
             continue;
         }
         if let Some(detected) = state.agent_prober.detected(session_id) {
@@ -412,24 +527,146 @@ fn poll_agent_probers(app: &AppHandle) {
     state
         .disk_observer
         .retain_live(app, &state.subagents, &live);
+    // O fim (ou o começo) de um subagente não mexe na tela: reavalia aqui o
+    // palpite segurado, senão o "trabalhando" ficaria preso até a tela mudar.
+    for session_id in &live {
+        state.observed_hold.refresh(*session_id, |shown, held| {
+            state.sessions.set_observed(app, *session_id, shown);
+            state.sessions.set_subagents_working(app, *session_id, held);
+        });
+    }
+    state.observed_hold.retain(&live);
     for (session_id, detected) in changes {
-        // Track C (tech-spec §7): derivado do env do PID detectado a cada
-        // mudança — nunca armazenado (§5 da spec, decisão 5). `(false,
-        // false)` quando não há mais agente nenhum.
-        let (hosting, jailed) = detected
-            .as_ref()
-            .map(|d| agent::process_probe::hosting_markers(d.pid))
-            .unwrap_or((false, false));
         let _ = app.emit(
             agent::process_probe::EVENT_CHANGED,
-            agent::process_probe::AgentDetectedPayload {
-                session_id,
-                detected,
-                hosting,
-                jailed,
-            },
+            agent_payload(session_id, detected),
         );
     }
+}
+
+/// O payload de detecção de uma sessão. Track C (tech-spec §7): derivado do
+/// env do PID detectado a cada leitura — nunca armazenado (§5 da spec,
+/// decisão 5). `(false, false)` quando não há agente nenhum.
+fn agent_payload(
+    session_id: SessionId,
+    detected: Option<agent::process_probe::DetectedAgent>,
+) -> agent::process_probe::AgentDetectedPayload {
+    let (hosting, jailed) = detected
+        .as_ref()
+        .map(|d| agent::process_probe::hosting_markers(d.pid))
+        .unwrap_or((false, false));
+    let suggest_plugin = detected
+        .as_ref()
+        .is_some_and(|d| wants_plugin_chip(&d.kind, hosting) && plugin_suggested(d.pid));
+    agent::process_probe::AgentDetectedPayload {
+        session_id,
+        detected,
+        hosting,
+        jailed,
+        suggest_plugin,
+    }
+}
+
+/// Fatia 4 do agente livre: o chip só vale para o claude CRU. O hospedado
+/// pelo shim (`TYBA_HOSTED=1`) já fala com o TYBA pelos hooks da sessão, e o
+/// hook do plugin sai na primeira linha nele — o plugin não mudaria nada.
+fn wants_plugin_chip(kind: &crate::session::AgentRunnerKind, hosting: bool) -> bool {
+    matches!(kind, crate::session::AgentRunnerKind::ClaudeCode) && !hosting
+}
+
+/// O `CLAUDE_CONFIG_DIR` do claude detectado (do env dele, não do TYBA).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn pane_claude_config_dir(pid: u32) -> Option<String> {
+    agent::process_probe::env_var(pid, "CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty())
+}
+
+/// O plugin do TYBA falta no config do Claude deste claude.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn plugin_suggested(pid: u32) -> bool {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .is_some_and(|home| {
+            agent::claude_plugin::suggest_install(&home, pane_claude_config_dir(pid).as_deref())
+        })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn plugin_suggested(_pid: u32) -> bool {
+    false
+}
+
+/// Depois de instalar ou desinstalar o plugin, cada pane com agente recebe o
+/// payload de novo: é o que faz o chip sumir (ou voltar) sem esperar o
+/// agente mudar.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reemit_agent_payloads(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    for session_id in state.sessions.shell_ids() {
+        if let Some(detected) = state.agent_prober.detected(session_id) {
+            let _ = app.emit(
+                agent::process_probe::EVENT_CHANGED,
+                agent_payload(session_id, Some(detected)),
+            );
+        }
+    }
+}
+
+/// M6-B: um evento do plugin do Claude Code. O token tem que ser o de um
+/// pane e o peer tem que estar na árvore do shell desse pane; senão o core
+/// recusa. O plugin só observa: o evento chega validado e nada é respondido
+/// ao Claude (o guarda-corpo do `PreToolUse` é decidido no próprio cliente).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn handle_plugin_event(
+    app: &AppHandle,
+    peer_pid: u32,
+    request: &hook_ipc::channel::ChannelRequest,
+) -> hook_ipc::channel::ChannelResponse {
+    use hook_ipc::channel::{ChannelResponse, RefusedReason};
+
+    let state = app.state::<AppState>();
+    let refused = ChannelResponse::Refused {
+        reason: RefusedReason::NoSession,
+    };
+    let Some(token) = request.token.as_deref() else {
+        return refused;
+    };
+    let shells: Vec<(SessionId, u32)> = state
+        .sessions
+        .shell_ids()
+        .into_iter()
+        .filter_map(|id| state.pty_pool.leader_pid(id).map(|pid| (id, pid)))
+        .collect();
+    let rows = agent::process_probe::snapshot();
+    let peer_session = agent::process_probe::find_owning_session(peer_pid, &shells, &rows);
+    let Some(session) = agent::claude_plugin::resolve_plugin_event(token, peer_session, |t| {
+        state.sessions.session_for_pane_token(t)
+    }) else {
+        return refused;
+    };
+    // Fatia 5: o claude cru pedindo permissão marca o pane e avisa. Fora da
+    // thread do canal: o hook não espera, e o aviso lê git.
+    let event = request.event.as_deref().unwrap_or("");
+    match agent::claude_plugin::plugin_signal(event, request.notification_type.as_deref()) {
+        agent::claude_plugin::PluginSignal::Asking => {
+            let app = app.clone();
+            let summary = request.summary.clone().or_else(|| request.tool.clone());
+            std::thread::spawn(move || {
+                let state = app.state::<AppState>();
+                agent::session::plugin_asking(
+                    &app,
+                    &state.sessions,
+                    &state.store,
+                    session,
+                    summary,
+                );
+            });
+        }
+        agent::claude_plugin::PluginSignal::Settled => {
+            agent::session::plugin_ask_settled(app, &state.sessions, &state.store, session);
+        }
+        agent::claude_plugin::PluginSignal::None => {}
+    }
+    ChannelResponse::Plugin
 }
 
 /// A decisão pura de quando o disk observer (F1→F2) entra em ação: só para
@@ -473,30 +710,81 @@ fn drive_disk_observer(
                     .and_then(|pid| repo::process_cwd(*pid))
             });
             if let Some(cwd) = cwd {
-                state.disk_observer.observe(
+                // O registro do próprio Claude (`~/.claude/sessions/<pid>.json`)
+                // é o vínculo exato; sem ele, a heurística de sempre.
+                let exact = agent::disk_observer::claude_sessions_dir().and_then(|dir| {
+                    agent::disk_observer::pid_file_conversation(&dir, agent.pid, agent.start_ms)
+                });
+                let rebound = state.disk_observer.observe(
                     app,
                     &state.subagents,
                     session_id,
                     &cwd,
+                    exact.as_deref(),
                     agent.start_ms,
                 );
+                // Com o registro, a conversa gravada é a dele, já — mesmo antes
+                // do transcript existir. Senão um palpite provisório do
+                // primeiro tick (registro ainda não escrito) ficaria gravado e
+                // viraria convite de retomar a conversa de OUTRO pane.
+                if let Some(id) = &exact {
+                    state
+                        .sessions
+                        .set_agent_conversation_id(app, session_id, id, Some(&cwd));
+                }
+                // A sessão de shell também guarda a conversa que está rodando
+                // nela (vai pro SQLite pelo mesmo `set_agent_conversation_id`
+                // do caminho com hook): é o que deixa um restart saber qual
+                // conversa retomar.
+                if rebound && exact.is_none() {
+                    if let Some(id) = state.disk_observer.bound_conversation(session_id) {
+                        state
+                            .sessions
+                            .set_agent_conversation_id(app, session_id, &id, Some(&cwd));
+                    }
+                }
             }
         }
         None => state.disk_observer.stop(app, &state.subagents, session_id),
     }
 }
 
+/// Algo da sessão precisa do dono (pedido de aprovação, aviso de agente
+/// remoto): se o pane dela está escondido atrás de um zoom, o zoom cai.
+pub(crate) fn reveal_for_owner(app: &AppHandle, session: SessionId) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if state.layout.reveal_session(session).unwrap_or(false) {
+        emit_layout(app, &state);
+    }
+}
+
 fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
-    let _ = app.emit(layout::EVENT_CHANGED, state.layout.state());
+    let (generation, snapshot) = state.layout.versioned_state();
+    // Toda mudança de layout passa aqui: seguidor de logs sem aba morre.
+    state
+        .docker_logs
+        .retain(&layout::open_log_containers(&snapshot));
+    // E o shell/logs da tela de Docker, se a tela fechou por qualquer caminho.
+    release_docker_screen_sessions(state, &snapshot);
+    // O `tyba events` fica sabendo junto com a tela.
+    cli::events::hub().layout_changed(generation, &snapshot, || state.sessions.list());
+    let _ = app.emit(layout::EVENT_CHANGED, snapshot);
     let _ = state.repo_reconcile.send(());
 }
 
 fn dispose_shells(state: &State<'_, AppState>, ids: &[SessionId]) {
     for id in ids {
         if let Some(s) = state.sessions.get(*id) {
-            if matches!(s.kind, SessionKind::Shell | SessionKind::Ssh { .. }) {
+            // A do daemon de um host também: fechar encerra lá (decisão 5).
+            if matches!(
+                s.kind,
+                SessionKind::Shell | SessionKind::Ssh { .. } | SessionKind::Remote { .. }
+            ) {
                 end_ssh_session_on_host(state, &s);
                 state.sessions.dispose(&state.pty_pool, *id);
+                REMOTE_MARKS.lock().closed(*id);
             }
         }
     }
@@ -507,18 +795,34 @@ pub(crate) fn coordinate_subagent_viewer(
     session: SessionId,
     coordination: agent::subagents::Coordination,
 ) {
+    // Quadro 4B′: a rodada começou, a gaveta Fila/Agentes da sessão abre
+    // sozinha. Ela mora no canto do pane e não disputa slot de layout: abrir
+    // sempre dá, e a rodada fica coordenada na primeira chegada.
     let state = app.state::<AppState>();
-    let mut changed = false;
-    if !coordination.viewer_disarmed {
-        changed |= state.layout.ensure_agent_viewer(session);
+    state.subagents.mark_coordinated(session);
+    if coordination.panel_disarmed {
+        return;
     }
-    if !coordination.panel_disarmed {
-        changed |= state.layout.ensure_agents_panel(session);
+    if state.subagents.auto_open_drawer(session) {
+        let _ = app.emit(
+            agent::subagents::EVENT_DRAWER_CHANGED,
+            state.subagents.drawer_state(session),
+        );
     }
-    if changed {
-        state.subagents.mark_coordinated(session);
-        emit_layout(app, &state);
-    }
+}
+
+/// Tick do recolhimento automático da gaveta (quadro 4D): o relógio mora no
+/// `SubagentTracker`; aqui só se emite o que venceu. O detalhe aberto na
+/// lateral (4E) fica.
+fn spawn_agents_panel_closer(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let state = app.state::<AppState>();
+        let due = state.subagents.due_drawer_collapses(approvals::now_ms());
+        for drawer in due {
+            let _ = app.emit(agent::subagents::EVENT_DRAWER_CHANGED, drawer);
+        }
+    });
 }
 
 fn gc_host(state: &State<'_, AppState>, alias: &str) {
@@ -580,19 +884,649 @@ fn dispose_all(app: &AppHandle, state: &State<'_, AppState>, ids: &[SessionId]) 
             end_ssh_session_on_host(state, &s);
         }
         state.sessions.dispose(&state.pty_pool, *id);
+        REMOTE_MARKS.lock().closed(*id);
     }
 }
 
-/// Entrega F: a aba que o TYBA abriu pelo gate se recolhe sozinha quando o
-/// agente sai — mas só se ele chegou a trabalhar. Os dois fatos, e só eles:
-/// nunca o exit code, que **não existe** neste ponto (`session_exited` não o
-/// recebe; o `-1` do ramo abaixo é sentinela hard-coded, não um código real).
+/// Quanto o `tyba run` espera o shell novo pintar o prompt antes de desistir.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CLI_RUN_PROMPT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Quanto o `tyba send` espera o agente começar o turno (o hook
+/// `UserPromptSubmit` tira a sessão do `Idle`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CLI_SEND_CONFIRM_WAIT: Duration = Duration::from_secs(10);
+
+/// Um `send` por vez no app inteiro: dois em paralelo passariam ambos pelo
+/// `Idle` e o segundo Enter poderia cair num prompt de permissão aberto pelo
+/// turno do primeiro. Quem chega com outro em curso é recusado, sem fila
+/// (fila prenderia as vagas do socket).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static CLI_SEND_BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// O agente tem de estar NA FRENTE do terminal: suspenso (Ctrl-Z), em
+/// segundo plano (`&`) ou atrás de outro programa, o que se escreve iria para
+/// o shell — que não tem o hook — ou para o programa da frente. Sessão de
+/// agente aberta pelo TYBA não tem shell atrás.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn agent_in_front(state: &AppState, id: SessionId, kind: &SessionKind) -> bool {
+    match kind {
+        SessionKind::Agent { .. } => true,
+        SessionKind::Shell => state.agent_prober.detected(id).is_some_and(|agent| {
+            let group = unsafe { libc::getpgid(agent.pid as libc::pid_t) };
+            group > 0 && state.pty_pool.foreground_group(id) == Some(group as u32)
+        }),
+        _ => false,
+    }
+}
+
+/// "Negar" no aviso do prompt nativo (`notifications::deny_macos`): `Esc` ao
+/// PTY, só se a sessão ainda estiver no prompt nativo. O token do aviso já foi
+/// trocado pela sessão; o estado é conferido aqui, sob a mesma trava do input
+/// rico e com a mesma régua do `tyba send` ([`cli::send_refusal`]).
+#[cfg(target_os = "macos")]
+fn deny_from_notification(app: &AppHandle, id: SessionId) {
+    let input = cli::SendInput::NotificationDeny;
+    let Some(bytes) = input.fixed_bytes() else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    let _submitting = state.rich_input_submit.lock();
+    let Some(session) = state.sessions.get(id) else {
+        return;
+    };
+    let refusal = cli::send_refusal(
+        input,
+        agent_in_front(&state, id, &session.kind),
+        &session.status,
+        state.pty_pool.shell_at_prompt(id),
+    );
+    if let Some(reason) = refusal {
+        eprintln!("[tyba] Negar do aviso de {id} ignorado: {reason}");
+        return;
+    }
+    match state.pty_pool.write(id, bytes) {
+        Ok(()) => eprintln!("[tyba] Negar do aviso: Esc enviado a {id}"),
+        Err(e) => eprintln!("[tyba] Negar do aviso de {id} falhou: {e}"),
+    }
+}
+
+/// O rótulo do botão "Negar" do aviso, no idioma do app.
+#[tauri::command]
+fn set_notification_deny_label(label: String) {
+    #[cfg(target_os = "macos")]
+    notifications::deny_macos::set_label(&label);
+    #[cfg(not(target_os = "macos"))]
+    let _ = label;
+}
+
+/// `tyba send <pane> <texto>`: entrega o texto ao agente do pane, como a fila
+/// de prompts (colagem, pausa, Enter). Ver [`cli::checked_send_text`] e
+/// [`cli::send_refusal`] para o que é recusado; a recusa é conferida de novo
+/// antes do Enter.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_send(
+    app: &AppHandle,
+    request: &cli::ControlRequest,
+    _connected: &dyn Fn() -> bool,
+) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+
+    let text = match cli::checked_send_text(request) {
+        Ok(text) => text,
+        Err(response) => return response,
+    };
+    // Envenenado (um `send` anterior entrou em pânico) não é ocupado: segue.
+    let _busy = match CLI_SEND_BUSY.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                "outro `tyba send` em andamento; tente de novo",
+            )
+        }
+    };
+    let state = app.state::<AppState>();
+    let pane = match cli::resolve_target(
+        &state.layout.state(),
+        &state.sessions.list(),
+        request.target.as_deref().unwrap_or(""),
+    ) {
+        Ok(pane) => pane,
+        Err(response) => return response,
+    };
+    let Ok(id) = pane.parse::<SessionId>() else {
+        return ControlResponse::error(EXIT_FAILURE, "pane inválido");
+    };
+    let refusal = |state: &AppState| {
+        let Some(session) = state.sessions.get(id) else {
+            return Some("o pane fechou");
+        };
+        cli::send_refusal(
+            cli::SendInput::Text,
+            agent_in_front(state, id, &session.kind),
+            &session.status,
+            state.pty_pool.shell_at_prompt(id),
+        )
+    };
+    let (pastes, strategy) = match rich_input_plan(&state, id) {
+        Ok(plan) => plan,
+        Err(e) => return ControlResponse::error(EXIT_FAILURE, e),
+    };
+    let (normalized, _) = rich_input::normalize(&text);
+    let payload = match rich_input::plan_injection(&normalized, pastes) {
+        Ok(payload) => payload,
+        Err(e) => return ControlResponse::error(EXIT_FAILURE, e),
+    };
+    {
+        // A trava do input rico: nem a caixa de texto nem a fila entram no
+        // meio da colagem e do Enter.
+        let _submitting = state.rich_input_submit.lock();
+        if let Some(reason) = refusal(&state) {
+            return ControlResponse::error(EXIT_FAILURE, reason);
+        }
+        if let Err(e) = state.pty_pool.write(id, &payload) {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                format!("não deu para escrever no pane: {e}"),
+            );
+        }
+        if !strategy.delay.is_zero() {
+            std::thread::sleep(strategy.delay);
+        }
+        // O agente pode ter acordado sozinho na pausa (um bash de fundo
+        // acabou) e aberto um prompt: o Enter não vai.
+        if let Some(reason) = refusal(&state) {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                format!("texto colado mas não enviado: {reason}"),
+            );
+        }
+        if let Err(e) = state.pty_pool.write(id, strategy.submit_bytes) {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                format!("não deu para escrever no pane: {e}"),
+            );
+        }
+    }
+    // O texto já foi enviado: espera o prazo inteiro mesmo com o cliente
+    // fora, para a resposta (que a idempotência guarda) ser a verdadeira.
+    let delivered = cli::confirm_delivery(
+        || {
+            !state
+                .sessions
+                .get(id)
+                .is_some_and(|s| matches!(s.status, SessionStatus::Idle { .. }))
+        },
+        std::time::Instant::now() + CLI_SEND_CONFIRM_WAIT,
+        Duration::from_millis(100),
+    );
+    match serde_json::to_value(cli::SendResult { pane, delivered }) {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    }
+}
+
+/// `tyba focus|close|resize|zoom|swap|move`: o mesmo que o clique, o × e o
+/// arrasto da divisória no app, sobre o pane que o alvo nomeia.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+
+    let state = app.state::<AppState>();
+    let respond = |result: Result<cli::LayoutResult, String>| match result
+        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+    {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e),
+    };
+    // `focus --<direção>`/`--back`: parte do foco do app, sem alvo.
+    if request.op == "focus" {
+        if let Some(direction) = request.direction.as_deref() {
+            let moved = match direction {
+                "back" => state.layout.focus_back(),
+                other => match layout::arrange::Direction::parse(other) {
+                    Some(dir) => state.layout.focus_direction(dir),
+                    None => return ControlResponse::error(cli::EXIT_USAGE, "direção desconhecida"),
+                },
+            };
+            let pane = match moved {
+                Ok(Some(pane)) => pane,
+                Ok(None) if direction == "back" => {
+                    return ControlResponse::error(EXIT_FAILURE, "não há foco anterior para voltar")
+                }
+                Ok(None) => {
+                    return ControlResponse::error(EXIT_FAILURE, "nenhum pane naquela direção")
+                }
+                Err(e) => return ControlResponse::error(EXIT_FAILURE, e.to_string()),
+            };
+            emit_layout(app, &state);
+            let session = state.layout.session_of_pane(pane);
+            return respond(Ok(cli::LayoutResult {
+                pane: session.map(|s| s.to_string()).unwrap_or_default(),
+                zoomed: None,
+            }));
+        }
+    }
+    let sessions = state.sessions.list();
+    // O alvo como o dono digitou → (sessão, pane na tela).
+    let locate =
+        |target: Option<&str>| -> Result<(String, SessionId, layout::PaneId), ControlResponse> {
+            let pane = cli::resolve_target(&state.layout.state(), &sessions, target.unwrap_or(""))?;
+            pane.parse::<SessionId>()
+                .ok()
+                .and_then(|id| Some((pane.clone(), id, state.layout.pane_of_session(id)?)))
+                .ok_or_else(|| ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela"))
+        };
+    let (pane, session_id, pane_id) = match locate(request.target.as_deref()) {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let mut zoomed = None;
+    let done = match request.op.as_str() {
+        "focus" => state
+            .layout
+            .focus_pane(pane_id)
+            .map(|()| emit_layout(app, &state))
+            .map_err(|e| e.to_string()),
+        "close" => {
+            let Some(session) = sessions.iter().find(|s| s.id == session_id) else {
+                return ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela");
+            };
+            match cli::close_refusal(session) {
+                Some(reason) => return ControlResponse::error(EXIT_FAILURE, reason),
+                None => close_pane_now(app, &state, pane_id),
+            }
+        }
+        "zoom" => match state.layout.toggle_zoom(pane_id) {
+            Ok(now) => {
+                zoomed = Some(now);
+                emit_layout(app, &state);
+                Ok(())
+            }
+            Err(layout::LayoutError::NotASplit(_)) => {
+                return ControlResponse::error(
+                    EXIT_FAILURE,
+                    "o pane está sozinho na aba; não há o que maximizar",
+                )
+            }
+            Err(e) => Err(e.to_string()),
+        },
+        "swap" | "move" => {
+            let (_, _, other) = match locate(request.other.as_deref()) {
+                Ok(found) => found,
+                Err(response) => return response,
+            };
+            let result = if request.op == "swap" {
+                state.layout.swap_panes(pane_id, other)
+            } else {
+                let Some(side) = request
+                    .direction
+                    .as_deref()
+                    .and_then(layout::arrange::Direction::parse)
+                else {
+                    return ControlResponse::error(
+                        cli::EXIT_USAGE,
+                        "falta o lado (left, right, up, down)",
+                    );
+                };
+                let share = request.percent.map(|p| f64::from(p) / 100.0);
+                state.layout.move_pane(pane_id, other, side, share)
+            };
+            match result {
+                Ok(()) => {
+                    emit_layout(app, &state);
+                    Ok(())
+                }
+                Err(layout::LayoutError::SamePane(_)) => {
+                    return ControlResponse::error(EXIT_FAILURE, "os dois alvos são o mesmo pane")
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        _ => match request.percent {
+            Some(percent) => match state
+                .layout
+                .set_pane_share(pane_id, f64::from(percent) / 100.0)
+            {
+                Ok(()) => {
+                    emit_layout(app, &state);
+                    Ok(())
+                }
+                Err(layout::LayoutError::NotASplit(_)) => {
+                    return ControlResponse::error(
+                        EXIT_FAILURE,
+                        "o pane está sozinho na aba; não há o que redimensionar",
+                    )
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            None => return ControlResponse::error(cli::EXIT_USAGE, "falta o tamanho (10–90)"),
+        },
+    };
+    respond(done.map(|()| cli::LayoutResult { pane, zoomed }))
+}
+
+/// `tyba run [--wait] -- <comando>`: abre uma aba com um shell novo e digita o
+/// comando nela, como o dono digitaria.
 ///
-/// Separada do `else` de [`session_exited`] para poder testar a decisão sem
-/// `AppState` inteiro — que exige um `AppHandle` de runtime real e não se
-/// constrói só com `tauri::test::mock_app()`.
-fn should_auto_close_gate_tab(session: &Session) -> bool {
-    session.opened_by_gate && session.did_work
+/// Guarda-corpo, nesta ordem e sem exceção: o texto passa pelo
+/// [`cli::checked_run_command`] (uma linha só, nada que o guarda-corpo fixo
+/// recuse); o shell nasce com o `core.hooksPath` do TYBA no env, como uma
+/// sessão de agente — sem a pasta de hooks, recusa (fail closed) em vez de
+/// abrir um shell sem o pre-push. Só digita com a integração do shell dizendo
+/// "prompt pintado, nada rodando".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_run(
+    app: &AppHandle,
+    request: &cli::ControlRequest,
+    connected: &dyn Fn() -> bool,
+) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+
+    let command = match cli::checked_run_command(request) {
+        Ok(command) => command,
+        Err(response) => return response,
+    };
+    let state = app.state::<AppState>();
+    if !state.boot.wait_ready(BOOT_WAIT) {
+        return ControlResponse::error(EXIT_FAILURE, "o TYBA ainda está abrindo; tente de novo");
+    }
+    let hooks = match session::ensure_git_hooks() {
+        Ok(dir) => dir,
+        Err(detail) => {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                format!("sem o hook pre-push do TYBA ({detail}); recusado"),
+            )
+        }
+    };
+    let mut env = agent::git_hooks::config_env(|k| std::env::var(k).ok(), &hooks.to_string_lossy());
+    // Um `git -c core.hooksPath=…` herdado venceria o nosso: o mesmo corte do
+    // agente (`with_hooks`). Vazio = nada para o git ler.
+    if let Ok(params) = std::env::var("GIT_CONFIG_PARAMETERS") {
+        let kept = agent::git_hooks::strip_hookspath_params(&params).unwrap_or_default();
+        env.push(("GIT_CONFIG_PARAMETERS".into(), kept));
+    }
+    let cwd = request.cwd.as_deref().map(std::path::PathBuf::from);
+    if cwd.as_deref().is_some_and(|dir| !dir.is_dir()) {
+        return ControlResponse::error(cli::EXIT_USAGE, "--cwd não é uma pasta");
+    }
+    // `--split`: acha o pane de quem chamou ANTES de criar a sessão — pane que
+    // não existe mais não deixa shell órfão para trás.
+    let split_origin = match request.split_of.as_deref() {
+        None => None,
+        Some(pane) => match SessionId::parse_str(pane)
+            .ok()
+            .and_then(|id| state.layout.pane_of_session(id))
+        {
+            Some(origin) => Some(origin),
+            None => {
+                return ControlResponse::error(
+                    cli::EXIT_TARGET,
+                    "o pane de onde o `--split` veio não está mais na tela",
+                )
+            }
+        },
+    };
+    // Redige ANTES de cortar: cortada no meio, a senha de uma URL perde o `@`
+    // e o padrão não casa mais — iria crua para o título no banco.
+    let title: String = session::redact::redact(&command).chars().take(40).collect();
+    let handle = app.clone();
+    let session = match state.sessions.create_shell_session_as(
+        app.clone(),
+        &state.pty_pool,
+        CreateSessionOpts {
+            kind: SessionKind::Shell,
+            title: Some(title),
+            cwd,
+            cols: 120,
+            rows: 32,
+            worktree_task: None,
+            attach_existing: false,
+            shell: None,
+            inherit_cwd_from: None,
+            initial_prompt: None,
+            agent_model: None,
+            agent_command: None,
+            prepared_worktree: None,
+        },
+        session::SessionOwner::Grid,
+        &env,
+        move |id| {
+            cli::waiters::cancel(&id.to_string());
+            session_exited(&handle, id);
+        },
+    ) {
+        Ok(session) => session,
+        Err(e) => return ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    };
+    let id = session.id;
+    let placed = match split_origin {
+        None => state.layout.open_session(id),
+        // Lado a lado, e o foco volta a quem chamou: o dono (ou o agente)
+        // segue digitando no pane dele, não no shell novo.
+        Some(origin) => match state.layout.split_pane(origin, layout::SplitKind::V, id) {
+            Ok(_) => state.layout.focus_pane(origin),
+            Err(e) => {
+                // O pane sumiu entre achar e dividir: o shell novo não fica
+                // rodando fora da tela.
+                dispose_shells(&state, &[id]);
+                Err(e)
+            }
+        },
+    };
+    if let Err(e) = placed {
+        return ControlResponse::error(EXIT_FAILURE, e.to_string());
+    }
+    emit_layout(app, &state);
+
+    let deadline = std::time::Instant::now() + CLI_RUN_PROMPT_WAIT;
+    while state.pty_pool.shell_at_prompt(id) != Some(true) {
+        if state.pty_pool.hook_expected(id) == Some(false) {
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                "o shell padrão não tem a integração do TYBA (só bash e zsh)",
+            );
+        }
+        if std::time::Instant::now() >= deadline || !connected() {
+            return ControlResponse::error(EXIT_FAILURE, "o shell novo não chegou ao prompt");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let pane = id.to_string();
+    let done = request.wait.then(|| cli::waiters::register(&pane));
+    let withdraw = |done: &Option<(u64, _)>| {
+        if let Some((ticket, _)) = done {
+            cli::waiters::withdraw(&pane, *ticket);
+        }
+    };
+    // A aba nova tem o foco: o que o dono digitou nela enquanto o shell subia
+    // se somaria ao comando. Limpa a linha antes, como o `--resume`.
+    let mut line = KILL_LINE.to_vec();
+    line.extend_from_slice(b"\x05\x15");
+    line.extend_from_slice(cli::typed_run_line(&command).as_bytes());
+    line.push(b'\r');
+    {
+        let _submitting = state.rich_input_submit.lock();
+        if let Err(e) = state.pty_pool.write(id, &line) {
+            withdraw(&done);
+            return ControlResponse::error(EXIT_FAILURE, e.to_string());
+        }
+    }
+    let result = match done {
+        None => cli::RunResult {
+            pane,
+            exit_code: None,
+            lines: None,
+        },
+        Some((_, ref rx)) => loop {
+            use std::sync::mpsc::RecvTimeoutError;
+            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(done) => break cli::run_result(pane, done),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return ControlResponse::error(EXIT_FAILURE, "o terminal fechou antes do fim")
+                }
+                // Ninguém mais lê (Ctrl-C, timeout do agente): solta a vaga.
+                // O comando segue rodando na aba.
+                Err(RecvTimeoutError::Timeout) if !connected() => {
+                    withdraw(&done);
+                    // Já foi digitado: a resposta (que a idempotência guarda)
+                    // diz onde, para quem repetir não rodar de novo às cegas.
+                    return cli::abandoned_run(&pane);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        },
+    };
+    match serde_json::to_value(result) {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    }
+}
+
+/// `tyba wait <pane> [--for D]`: espera o comando que roda no pane fechar o
+/// bloco (`133;D`, a mesma espera do `run --wait`) e responde o código dele.
+/// Com o shell já no prompt, responde na hora o código do último comando
+/// (`null` se nenhum fechou). Sem a integração do shell não há como saber o
+/// fim: recusa em vez de esperar para sempre.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_wait(
+    app: &AppHandle,
+    request: &cli::ControlRequest,
+    connected: &dyn Fn() -> bool,
+) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+
+    let state = app.state::<AppState>();
+    let sessions = state.sessions.list();
+    let pane = match cli::resolve_target(
+        &state.layout.state(),
+        &sessions,
+        request.target.as_deref().unwrap_or(""),
+    ) {
+        Ok(pane) => pane,
+        Err(response) => return response,
+    };
+    let Ok(id) = SessionId::parse_str(&pane) else {
+        return ControlResponse::error(EXIT_FAILURE, "o pane não tem terminal vivo");
+    };
+    let respond = |result: cli::WaitResult| match serde_json::to_value(result) {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    };
+    // Registra ANTES de olhar o prompt: um bloco que fechar entre as duas
+    // coisas não se perde.
+    let (ticket, rx) = cli::waiters::register(&pane);
+    match state.pty_pool.shell_at_prompt(id) {
+        Some(true) => {
+            cli::waiters::withdraw(&pane, ticket);
+            return respond(cli::WaitResult {
+                pane,
+                exit_code: state.pty_pool.last_exit_code(id),
+                waited: false,
+            });
+        }
+        Some(false) if state.pty_pool.hook_expected(id) != Some(false) => {}
+        Some(false) => {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                "o pane não tem a integração de shell do TYBA (só bash e zsh); não dá para saber quando o comando acaba",
+            );
+        }
+        None => {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(EXIT_FAILURE, "o pane não tem terminal vivo");
+        }
+    }
+    let deadline = request
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    loop {
+        let step = deadline.map_or(Duration::from_millis(500), |d| {
+            d.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500))
+        });
+        match rx.recv_timeout(step) {
+            Ok(done) => {
+                return respond(cli::WaitResult {
+                    pane,
+                    exit_code: done.exit_code,
+                    waited: true,
+                })
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return ControlResponse::error(EXIT_FAILURE, "o terminal fechou antes do fim")
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if !connected() {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(EXIT_FAILURE, "quem pediu parou de esperar");
+        }
+        // O pane morreu sem fechar o bloco (o `cancel` só vem do `run`).
+        if state.pty_pool.shell_at_prompt(id).is_none() {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(EXIT_FAILURE, "o terminal fechou antes do fim");
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(
+                cli::EXIT_TIMEOUT,
+                format!("o comando no pane {pane} segue rodando; o prazo do --for acabou"),
+            );
+        }
+    }
+}
+
+/// Sessões que o "Encerrar todas as sessões" derrubou (D6): o fim delas não
+/// fecha a aba (decisão do dono, 2026-12-01).
+#[derive(Default)]
+struct EndingAll(parking_lot::Mutex<std::collections::HashSet<SessionId>>);
+
+impl EndingAll {
+    // Quem marca é o "Encerrar todas", que só existe com o daemon (macOS e Linux).
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    fn mark(&self, ids: impl IntoIterator<Item = SessionId>) {
+        self.0.lock().extend(ids);
+    }
+
+    fn take(&self, id: SessionId) -> bool {
+        self.0.lock().remove(&id)
+    }
+}
+
+/// O shell da grade que saiu sozinho (`exit`) fecha a aba: some do layout e
+/// do banco. O que o dono encerrou com o "Encerrar todas as sessões" fica na
+/// aba mostrando o fim, no banco, e dá para abrir um shell novo nela
+/// ([`reopen_shell_tab`]). Devolve se o layout mudou.
+fn retire_exited_shell(
+    sessions: &session::SessionManager,
+    pty_pool: &SharedPtyPool,
+    layout: &layout::LayoutManager,
+    id: SessionId,
+    kind: &SessionKind,
+    ended_by_owner: bool,
+) -> bool {
+    if !matches!(kind, SessionKind::Shell) || ended_by_owner {
+        return false;
+    }
+    sessions.dispose(pty_pool, id);
+    let _ = layout.session_disposed(id);
+    true
+}
+
+/// O que a saída de `id` é, se a sessão é de host (`None`: não é). Com
+/// `Some(Dropped | Quit)`, o [`session_exited`] para ali: a aba não vai ao
+/// banco como encerrada.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn host_exit_of(pool: &pty::PtyPool, kind: &SessionKind, id: SessionId) -> Option<pty::HostExit> {
+    matches!(kind, SessionKind::Remote { .. }).then(|| pool.host_exit(id))
 }
 
 fn session_exited(app: &AppHandle, id: SessionId) {
@@ -600,25 +1534,55 @@ fn session_exited(app: &AppHandle, id: SessionId) {
     let Some(session) = state.sessions.get(id) else {
         return;
     };
+    // Sessão de host cuja conexão caiu (R2 bloco 5): o processo segue lá. A
+    // aba fica, sem entrada, e espera a volta — nada de turno encerrado nem
+    // de saída.
+    // No ⌘Q (R2 bloco 6) o `detach_daemon` já tirou o handle do pool: a
+    // queda que chegou junto não é a saída, e a aba não vai ao banco como
+    // encerrada (o boot a religa).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match host_exit_of(&state.pty_pool, &session.kind, id) {
+        Some(pty::HostExit::Dropped(daemon)) => {
+            // Caiu no meio do "Desanexar": não há volta a esperar nem `Kill`
+            // a mandar — a sessão segue lá, como o dono pediu.
+            if REMOTE_MARKS.lock().is_detached(id) {
+                // A tela herdada que o `release_dropped` acabou de guardar
+                // não vale para o próximo "Abrir".
+                state.pty_pool.detach_on_host(id);
+                return;
+            }
+            let (back, decision) = crate::remote::back::Back::dropped(std::time::Instant::now());
+            track_host_drop(app, id, Some(daemon), back, decision);
+            return;
+        }
+        Some(pty::HostExit::Quit) => return,
+        Some(pty::HostExit::Exited) | None => {}
+    }
+    // O processo morreu sem `SessionEnd` (crash, SIGKILL): o turno que
+    // estava aberto acaba aqui.
+    agent::session::close_turn(
+        app,
+        &state.sessions,
+        id,
+        agent::turn::TurnOutcome::Interrupted,
+        None,
+    );
     teardown_agent_session(app, &state, id);
-    if matches!(session.kind, SessionKind::Shell) {
-        state.sessions.dispose(&state.pty_pool, id);
-        let _ = state.layout.session_disposed(id);
+    let ended_by_owner = app.try_state::<EndingAll>().is_some_and(|e| e.take(id));
+    if retire_exited_shell(
+        &state.sessions,
+        &state.pty_pool,
+        &state.layout,
+        id,
+        &session.kind,
+        ended_by_owner,
+    ) {
         emit_layout(app, &state);
     } else {
-        let should_close = should_auto_close_gate_tab(&session);
         state
             .sessions
             .set_status(app, id, SessionStatus::Exited { code: -1 });
         let _ = state.repo_reconcile.send(());
-        // Só o LAYOUT: `session_disposed` tira a aba do workspace sem tocar a
-        // linha da sessão. NUNCA `sessions.dispose` aqui — apagaria a linha
-        // e, com ela, `agent_conversation_id`: mataria o resume da MESMA
-        // conversa que este fechamento automático existe para não estragar.
-        if should_close {
-            let _ = state.layout.session_disposed(id);
-            emit_layout(app, &state);
-        }
     }
 }
 
@@ -804,10 +1768,13 @@ fn cano_logged_in(app: &AppHandle, id: SessionId) {
 /// Sem canal (Windows, Host de senha sem master) a lista fica **vazia**, e
 /// vazia é o certo: a alternativa seria sugerir os binários da máquina local
 /// numa sessão que roda no servidor (regra 25).
+///
+/// Vazia não conta como lida: o próximo prompt pergunta de novo, e uma falha
+/// passageira do login não deixa a sessão sem nomes até o fim.
 fn load_remote_command_names(app: &AppHandle, id: SessionId) {
     let state = app.state::<AppState>();
     let key = id.to_string();
-    if crate::completion::binary::has_remote_names(&key) {
+    if !crate::completion::binary::needs_remote_names(&key) {
         return;
     }
     let Some((host_id, alias, _)) = ssh_target(&state, id) else {
@@ -931,7 +1898,11 @@ fn run_cano_decision(app: AppHandle, id: SessionId, decision: session::cano::Can
 #[derive(Clone, serde::Serialize)]
 struct SetupResultPayload {
     session_id: SessionId,
+    branch: String,
     ok: bool,
+    /// Código de saída na falha; `None` no sucesso ou quando o `sh` nem rodou.
+    code: Option<i32>,
+    /// Saída já redigida (`worktree::run_setup`); na falha, só o fim dela.
     log: String,
 }
 
@@ -957,18 +1928,23 @@ fn run_setup_if_consented(app: &AppHandle, state: &AppState, session: &Session) 
     let path = wt.path.clone();
     let env = worktree::setup_env(&path);
     let session_id = session.id;
+    let branch = wt.branch.clone();
     std::thread::Builder::new()
         .name("worktree-setup".into())
         .spawn(move || {
-            let (ok, log) = match worktree::run_setup(&path, &script, &env) {
-                Ok(log) => (true, log),
-                Err(e) => (false, e),
+            let (ok, code, log) = match worktree::run_setup(&path, &script, &env) {
+                Ok(log) => (true, None, log),
+                Err(e) => (false, e.code, e.log),
             };
+            // Um evento só, com o id no payload: o setup pode terminar antes
+            // de o front assinar um evento por sessão, e aí o resultado sumia.
             let _ = app.emit(
-                &format!("worktree://setup/{session_id}"),
+                "worktree://setup",
                 SetupResultPayload {
                     session_id,
+                    branch,
                     ok,
+                    code,
                     log,
                 },
             );
@@ -990,6 +1966,21 @@ fn teardown_agent_session(app: &AppHandle, state: &AppState, id: SessionId) {
             request.requested_at_ms,
         );
     }
+    // Pedido do plugin (claude cru) ainda aberto: fecha sem veredito e tira
+    // a marca do pane — o plugin não sabe se foi aprovado.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(Some((row, key))) = agent::claude_plugin::take_plugin_ask(id) {
+        if agent::session::settle_plugin_inferred(&state.store, id, &key) {
+            notifications::record(app, |n| n.native_prompt_settled(row));
+        }
+    }
+    // Prompt nativo do Claude ainda aberto quando a sessão acaba: a chamada
+    // não rodou. Fecha como negado (deduzido) em vez de deixar `pending` para
+    // sempre, fora de toda contagem.
+    let _ = state
+        .store
+        .deny_pending_inferred_for_session(&id.to_string(), approvals::now_ms());
+    notifications::record(app, |n| n.native_prompts_denied(id));
 }
 
 /// Reabre no boot as sessões que morreram com o app anterior, conforme a pref de
@@ -1027,6 +2018,7 @@ fn resume_startup(
     store: &Arc<session::store::Store>,
     sessions: &SharedSessionManager,
     pty_pool: &SharedPtyPool,
+    alive: &std::collections::HashSet<SessionId>,
 ) -> std::collections::HashMap<SessionId, SessionId> {
     let mode = session::StartupMode::parse(
         store
@@ -1042,9 +2034,11 @@ fn resume_startup(
     let home = session::cwd::home();
 
     let mut reattach = sessions.boot_ssh(mode, chrono::Utc::now());
+    // D4: o PTY ainda vive no daemon — a sessão não morreu, e volta pelo
+    // `reattach_alive` com o mesmo id, seja qual for a preferência.
     let dead = dead
         .into_iter()
-        .filter(|s| sessions.get(s.id).is_some())
+        .filter(|s| sessions.get(s.id).is_some() && !alive.contains(&s.id))
         .collect::<Vec<_>>();
 
     if mode == session::StartupMode::Fresh {
@@ -1108,6 +2102,7 @@ fn resume_startup(
             _ => {}
         }
         let handle = app.clone();
+        let reopened_in = cwd.clone();
         let opts = CreateSessionOpts {
             kind: SessionKind::Shell,
             title: Some(old.title.clone()),
@@ -1119,12 +2114,41 @@ fn resume_startup(
             shell: None,
             inherit_cwd_from: None,
             initial_prompt: None,
-            opened_by_gate: false,
+            agent_model: None,
+            agent_command: None,
+            prepared_worktree: None,
         };
         match sessions.create_shell_session(app.clone(), pty_pool, opts, move |id| {
             session_exited(&handle, id)
         }) {
             Ok(fresh) => {
+                // A conversa do claude que rodava neste shell atravessa o
+                // restart junto com o cwd — `forget` apaga a linha antiga.
+                if let Some(conversation) = &old.agent_conversation_id {
+                    sessions.set_agent_conversation_id(
+                        app,
+                        fresh.id,
+                        conversation,
+                        old.agent_conversation_cwd.as_deref(),
+                    );
+                    // E o pane oferece retomá-la, se o `claude --resume` a
+                    // acharia — na pasta em que ela rodava ou na que o shell
+                    // reabriu (item 3 do claude-monitor). Só oferece: nada
+                    // roda sem clique.
+                    let on_disk = home.as_deref().is_some_and(|home| {
+                        agent::claude_resume_dir(
+                            home,
+                            &home.join(".claude").join("projects"),
+                            old.agent_conversation_cwd.as_deref(),
+                            Some(&reopened_in),
+                            conversation,
+                        )
+                        .is_some()
+                    });
+                    if cfg!(unix) && on_disk {
+                        sessions.offer_shell_resume(app, fresh.id);
+                    }
+                }
                 remap.insert(old.id, fresh.id);
                 sessions.forget(old.id);
             }
@@ -1134,6 +2158,275 @@ fn resume_startup(
         }
     }
     remap
+}
+
+/// O que o boot faz com cada PTY vivo no daemon.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Default, PartialEq)]
+struct BootPtys {
+    /// Abas da grade a religar (D4): o banco as conhece e nenhum outro app
+    /// está ligado a elas.
+    grid: Vec<daemon::protocol::PtyInfo>,
+    /// Toda aba da grade viva lá, religável ou de outra instância: nenhuma é
+    /// tratada como morta (reaberta do zero, checkpoint drenado).
+    grid_alive: std::collections::HashSet<SessionId>,
+    /// Destas, as ligadas a outro app (outra instância da mesma versão).
+    grid_attached: std::collections::HashSet<SessionId>,
+    /// As do Orbit (D5: fora do banco, nascidas com varredura), vivas ou que
+    /// saíram com o app fechado → se outro app está ligado a ela. Quem decide
+    /// é o [`orbit::run::Runs::restore`].
+    orbit: std::collections::HashMap<String, bool>,
+    /// Abas da grade que saíram (com o app fechado, ou com ele aberto e o ⌘Q
+    /// antes de fechar a aba) e que ninguém religa: o boot as tira da tabela
+    /// do daemon (D6) — senão a entrada fica para sempre e o daemon nunca
+    /// sai sozinho. A ligada a outro app é da outra instância.
+    grid_gone: Vec<SessionId>,
+    /// PTYs da grade (sem varredura) que o banco não conhece e que nenhum
+    /// app segura: de um app que caiu antes de gravar a sessão, ou de uma
+    /// aba fechada cujo kill não chegou ao daemon (D6). Ninguém os religa e,
+    /// vivos, segurariam o daemon para sempre.
+    grid_orphans: Vec<SessionId>,
+}
+
+/// A sessão do banco é da grade do daemon local? A de host (R2) nunca é,
+/// mesmo quando o host é esta máquina e o id aparece na lista do daemon
+/// daqui (no macOS o remoto usa o mesmo socket): quem a religa é o
+/// `boot_remote`, e nada do boot local (religar, esquecer, matar) a toca.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn local_grid_knows(kind: Option<&SessionKind>) -> bool {
+    kind.is_some_and(|k| !matches!(k, SessionKind::Remote { .. }))
+}
+
+/// Separa a lista do daemon (v6). A ligada a outro app é de outra instância
+/// viva (TYBA Dev de uso e build de teste da mesma versão do app, no mesmo
+/// daemon e banco): o boot não a religa (roubaria a tela e o `hook.sock`)
+/// nem a mata.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sort_boot_ptys(
+    listed: Vec<daemon::protocol::PtyInfo>,
+    known: impl Fn(SessionId) -> bool,
+) -> BootPtys {
+    let mut out = BootPtys::default();
+    for info in listed {
+        // A do Orbit que saiu com o app fechado religa para o nó fechar
+        // pela saída (o `.exit`, o fim do turno); a da grade é aba morta.
+        if known(info.id) && info.exited.is_some() {
+            if !info.attached {
+                out.grid_gone.push(info.id);
+            }
+            continue;
+        }
+        if known(info.id) {
+            out.grid_alive.insert(info.id);
+            if info.attached {
+                out.grid_attached.insert(info.id);
+            } else {
+                out.grid.push(info);
+            }
+        } else if info.sweep != daemon::protocol::Sweep::Never {
+            out.orbit.insert(info.id.to_string(), info.attached);
+        } else if !info.attached && info.meta.is_some() {
+            out.grid_orphans.push(info.id);
+        }
+        // Sem `meta`: não nasceu de um pane desta máquina (todo spawn da
+        // grade leva o `TYBA_PANE_TOKEN`). É a sessão que um TYBA de outra
+        // máquina abriu neste daemon pelo SSH (R2, decisão 4 do R1; o spawn
+        // remoto nunca leva `meta`): não está no banco daqui e não é órfã —
+        // quem a encerra é a aba de lá ou o "Remover do servidor" (bloco 6).
+    }
+    out
+}
+
+/// As abas da grade que o boot não dá por mortas (não reabre, não esquece,
+/// não drena o checkpoint).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Default, PartialEq)]
+struct BootKeep {
+    /// Vivas num daemon de versão anterior que o dono pode encerrar: ficam
+    /// marcadas "rodando numa versão anterior" (D6).
+    previous_tabs: std::collections::HashSet<SessionId>,
+    /// Não reabrem nem saem do banco: as vivas neste daemon
+    /// ([`BootPtys::grid_alive`]), as da versão anterior e as `held` de outro
+    /// daemon (ligadas a outro app, ou de uma versão mais nova). Reabrir a
+    /// `held` esquecia a sessão, e o app dono a mataria depois como órfã.
+    kept_tabs: std::collections::HashSet<SessionId>,
+    /// O checkpoint destas fica: é de quem segue com a sessão (este app, ao
+    /// religar, ou o outro app que a segura).
+    spared_checkpoints: std::collections::HashSet<SessionId>,
+    /// Abertas em outro TYBA: ligadas a outro app neste daemon, ou `held`
+    /// noutro. A aba mostra "segue aberta em outro TYBA" e não reabre, não
+    /// retoma nem fecha aqui ([`session::SessionManager::is_elsewhere`]).
+    elsewhere_tabs: std::collections::HashSet<SessionId>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn boot_keep(
+    grid_alive: &std::collections::HashSet<SessionId>,
+    grid_attached: &std::collections::HashSet<SessionId>,
+    previous: &[daemon::previous::Previous],
+    known: impl Fn(SessionId) -> bool,
+) -> BootKeep {
+    let previous_tabs: std::collections::HashSet<SessionId> = previous
+        .iter()
+        .flat_map(|p| p.alive.iter().copied())
+        .filter(|id| known(*id))
+        .collect();
+    let held: std::collections::HashSet<SessionId> = previous
+        .iter()
+        .flat_map(|p| p.held.iter().copied())
+        .filter(|id| known(*id))
+        .collect();
+    let kept_tabs = grid_alive
+        .iter()
+        .chain(&previous_tabs)
+        .chain(&held)
+        .copied()
+        .collect();
+    BootKeep {
+        previous_tabs,
+        kept_tabs,
+        spared_checkpoints: grid_alive.union(&held).copied().collect(),
+        elsewhere_tabs: grid_attached.union(&held).copied().collect(),
+    }
+}
+
+/// D6: tira da tabela do daemon as abas da grade que saíram e que o boot
+/// não religa (ver [`BootPtys::grid_gone`]). O processo já saiu: o `Kill`
+/// só esquece a entrada (o daemon não sinaliza pid já colhido).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn forget_gone_tabs(pty_pool: &pty::PtyPool, gone: &[SessionId]) {
+    for id in gone {
+        if let Err(e) = pty_pool.kill_unclaimed(*id) {
+            eprintln!("tyba: aba {id} que saiu não saiu do daemon ({e})");
+        }
+    }
+}
+
+/// D6: mata pelo daemon os PTYs da grade sem dono ([`BootPtys::grid_orphans`]).
+/// Depois esquece da marca de não gravadas o que o daemon não tem mais (só
+/// com a lista dele na mão: sem ela, a marca fica como está).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kill_orphan_ptys(
+    pty_pool: &pty::PtyPool,
+    store: &session::store::Store,
+    orphans: &[SessionId],
+    listed: Option<std::collections::HashSet<SessionId>>,
+    sessions_read: bool,
+) {
+    let unsaved = store.unsaved();
+    let trusted = OrphanTrust {
+        sessions_read,
+        on_disk: store.is_on_disk(),
+        default_data_dir: std::env::var_os("TYBA_DATA_DIR").is_none(),
+    };
+    let doomed = if orphans.is_empty() {
+        Vec::new()
+    } else {
+        orphans_to_kill(orphans, trusted, unsaved.as_ref(), || {
+            daemon::previous::another_instance()
+        })
+    };
+    for id in doomed {
+        if let Err(e) = pty_pool.kill_unclaimed(id) {
+            eprintln!("tyba: PTY {id} sem dono não morreu no daemon ({e})");
+        }
+    }
+    if let Some(listed) = listed {
+        store.keep_unsaved(&listed);
+    }
+}
+
+/// Se o banco deste boot vale para dizer "ninguém conhece este PTY".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy)]
+struct OrphanTrust {
+    /// `sessions.restore()` leu o banco.
+    sessions_read: bool,
+    /// O banco é o do disco, não o de memória da queda do `open_store`.
+    on_disk: bool,
+    /// Sem `TYBA_DATA_DIR`: o banco é o padrão do perfil. Uma instância com
+    /// pasta de dados própria divide o daemon (o socket é por perfil) mas
+    /// não conhece as abas do banco padrão.
+    default_data_dir: bool,
+}
+
+/// Quais órfãos morrem. Nenhum se o banco não vale ([`OrphanTrust`]), se a
+/// marca de não gravadas não dá para ler, ou se outra instância do TYBA
+/// roda (a sessão que ela acabou de abrir pode não estar no banco que este
+/// boot leu). A sessão que alguma execução não conseguiu gravar não morre.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn orphans_to_kill(
+    orphans: &[SessionId],
+    trust: OrphanTrust,
+    unsaved: Option<&std::collections::HashSet<SessionId>>,
+    another_instance: impl FnOnce() -> bool,
+) -> Vec<SessionId> {
+    let Some(unsaved) = unsaved else {
+        return Vec::new();
+    };
+    if !(trust.sessions_read && trust.on_disk && trust.default_data_dir) || another_instance() {
+        return Vec::new();
+    }
+    orphans
+        .iter()
+        .copied()
+        .filter(|id| !unsaved.contains(id))
+        .collect()
+}
+
+/// D4: religa cada sessão cujo PTY seguiu vivo no daemon, no mesmo id. Falhou
+/// o `attach`: a aba fica como as mortas de antes, sem processo (nem respawn),
+/// e o checkpoint dela vai pelo dreno de sempre — bloco "sem fim".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reattach_alive(
+    app: &AppHandle,
+    store: &session::store::Store,
+    sessions: &SharedSessionManager,
+    pty_pool: &SharedPtyPool,
+    alive: &[daemon::protocol::PtyInfo],
+) {
+    // D5: o retrato dos processos sai antes do laço (os do daemon já estão
+    // vivos), e o socket de hooks de cada sessão religa logo depois DELA —
+    // não no fim de todas —, para o hook que chegar no meio achar ouvinte.
+    // Antes do `reattach_session` não dá: o `register_spawned` dele põe o
+    // status em `Running` por cima do que um hook já tivesse dito.
+    let hooks = (!alive.is_empty())
+        .then(|| app.try_state::<AppState>())
+        .flatten()
+        .map(|state| {
+            let ctx = agent::session::AgentSessionCtx {
+                app: app.clone(),
+                sessions: Arc::clone(&state.sessions),
+                pty_pool: Arc::clone(&state.pty_pool),
+                approvals: Arc::clone(&state.approvals),
+                store: Arc::clone(&state.store),
+                servers: Arc::clone(&state.hook_servers),
+                subagents: Arc::clone(&state.subagents),
+            };
+            (ctx, agent::process_probe::snapshot())
+        });
+    for info in alive {
+        let handle = app.clone();
+        match sessions.reattach_session(app.clone(), pty_pool, info, move |id| {
+            session_exited(&handle, id)
+        }) {
+            Ok(session) => {
+                if let Some((ctx, rows)) = &hooks {
+                    if let Err(e) = agent::session::rebind_hooks(ctx, &session, info.pid, rows) {
+                        eprintln!(
+                            "[tyba] sessão {}: hooks do agente não religaram ({e})",
+                            info.id
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[tyba] sessão {} não religou ao daemon: {e}", info.id);
+                let failed = info.id.to_string();
+                let _ = store.drain_checkpoints_where(|id| id == failed);
+            }
+        }
+    }
 }
 
 /// `async` de propósito: comando síncrono roda na **main thread**, e este aqui
@@ -1157,6 +2450,14 @@ async fn create_session(
     // salvo — ao contrário do `apply_launch_config`, que precisa do layout lido
     // para não duplicar workspace.
     let _ = wait_for_boot(Arc::clone(&state.boot)).await;
+
+    // A pasta que o usuário escolheu, para as recentes da tela inicial. Fora
+    // o split (herda o cwd vivo, que é `cd` e não escolha) e o agente anexado
+    // a um worktree que o próprio TYBA criou (review, conflitos).
+    let recent = opts
+        .inherit_cwd_from
+        .is_none()
+        .then(|| (opts.kind.clone(), opts.cwd.clone()));
 
     let handle = app.clone();
     let session = match &opts.kind {
@@ -1190,9 +2491,10 @@ async fn create_session(
                 })
                 .map_err(|e| e.to_string())?
         }
-        // Container nasce pelo painel de Docker (open_container_tab), não por aqui.
-        SessionKind::Container { .. } => {
-            return Err(crate::error::AppError::new("session.kind_unsupported").to_string())
+        // Container nasce pelo painel de Docker (open_container_tab), e a
+        // sessão no daemon de um host pelo `remote_session_create`.
+        SessionKind::Container { .. } | SessionKind::Remote { .. } => {
+            return Err(crate::error::AppError::new("session.kind_unsupported").json())
         }
         SessionKind::Ssh { host_id } => {
             let host = state
@@ -1204,13 +2506,25 @@ async fn create_session(
                 .ok_or_else(|| {
                     crate::error::AppError::new("ssh.host_not_found")
                         .with("id", host_id.clone())
-                        .to_string()
+                        .json()
                 })?;
             open_ssh_session(&app, &state, &host, opts.cols, opts.rows)?
         }
     };
     run_setup_if_consented(&app, &state, &session);
+    if let Some((kind, cwd)) = recent {
+        state.sessions.remember_recent_folder(&kind, cwd.as_deref());
+    }
     Ok(session)
+}
+
+/// As pastas locais abertas por último, para a tela inicial. `async` porque
+/// confere cada pasta no disco, e isso não pode segurar a main thread.
+#[tauri::command]
+async fn list_recent_folders(
+    state: State<'_, AppState>,
+) -> Result<Vec<session::store::RecentFolder>, String> {
+    state.store.list_recent_folders().map_err(|e| e.to_string())
 }
 
 fn store_err(e: session::store::StoreError) -> crate::error::AppError {
@@ -1314,6 +2628,962 @@ async fn list_hosts(
     state.store.load_hosts().map_err(store_err)
 }
 
+/// O Host cadastrado em que um shell está enquanto roda este `ssh` digitado:
+/// o que o split herda. A regra é a de [`crate::ssh::typed::live_host_id`].
+#[tauri::command]
+async fn ssh_typed_host(
+    state: State<'_, AppState>,
+    command: String,
+) -> Result<Option<String>, crate::error::AppError> {
+    let hosts = state.store.load_hosts().map_err(store_err)?;
+    Ok(crate::ssh::typed::live_host_id(&command, &hosts))
+}
+
+/// As sessões do daemon do TYBA no Host (remoto, bloco R1.6), só leitura:
+/// nada se instala nem se mata. Ver [`crate::remote::hello_list`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_hello_list(
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::HelloList, crate::error::AppError> {
+    let alias = state
+        .store
+        .load_hosts()
+        .map_err(store_err)?
+        .into_iter()
+        .find(|h| h.id == host_id)
+        .map(|h| h.alias)
+        .ok_or_else(|| {
+            crate::error::AppError::new("ssh.host_not_found").with("id", host_id.clone())
+        })?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // O sha256 esperado por alvo vem compilado no app (bloco R1.5); build
+        // sem ele dá `Unsupported` e nada roda no host (fail-closed).
+        crate::remote::hello_list(&host_id, &alias, &crate::remote::bundle::expected)
+            .map_err(|e| e.to_app_error())
+    })
+    .await
+    .map_err(|e| {
+        crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+    })?
+}
+
+/// O cliente Windows não tem ControlMaster (fora do 2.0): o comando existe
+/// para a superfície de IPC ser a mesma, e sempre recusa.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+async fn remote_daemon_hello_list(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(crate::error::AppError::new("remote.unsupported_platform")
+        .with("detail", "o remoto só existe no TYBA de macOS e Linux"))
+}
+
+/// R2 bloco 3: uma sessão nova no daemon do TYBA do Host (decisão 1). Tudo
+/// que fala com o servidor (link, `spawn`) roda fora da main thread. A aba
+/// segura o link até fechar; sem a conta de lá ou sem os hooks deste build
+/// conferidos, a sessão não nasce (nunca vira shell local).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_session_create(
+    app: AppHandle,
+    host_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<Session, crate::error::AppError> {
+    remote_daemon_blocking(move || {
+        let state = app.state::<AppState>();
+        let alias = remote_host_alias(&state, &host_id)?;
+        let links = app
+            .try_state::<crate::remote::link::Links>()
+            .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
+        let link = crate::remote::flow::connect_link(&app, &state.store, &links, &host_id, &alias)
+            .map_err(|e| e.to_app_error())?;
+        link.room_for_session().map_err(|e| e.to_app_error())?;
+        let refused = |why: &str| {
+            crate::error::AppError::new("remote.spawn_refused").with("detail", why.to_string())
+        };
+        let account = link
+            .account()
+            .ok_or_else(|| refused("o servidor não informou a conta"))?;
+        let hooks_home = link
+            .hooks_home()
+            .ok_or_else(|| refused("o servidor não informou o $HOME do login"))?;
+        let id = uuid::Uuid::new_v4();
+        let daemon = crate::remote::spawn::RemoteDaemon {
+            bin: link.bin(),
+            socket: link.ensured().0,
+        };
+        let spawn = crate::remote::spawn::remote_spawn(
+            account, hooks_home, daemon, id,
+            // Sem o modo prompt até o front tratar a aba `remote` como
+            // integrada (bloco 9): com ele, o rc troca o prompt pela linha do
+            // TYBA, que nessa aba não aparece — e não sobra onde digitar.
+            false,
+        )
+        .map_err(|e| refused(&format!("{e:?}")))?;
+        let exit_app = app.clone();
+        state
+            .sessions
+            .create_remote_session(
+                app.clone(),
+                &state.pty_pool,
+                id,
+                host_id,
+                &alias,
+                link,
+                spawn,
+                cols,
+                rows,
+                move |id| session_exited(&exit_app, id),
+            )
+            .map_err(|e| {
+                crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+            })
+    })
+    .await
+}
+
+/// A sessão aberta e se outro app está ligado a ela agora (a faixa da
+/// decisão 3 do R2).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(serde::Serialize)]
+struct RemoteOpened {
+    session: Session,
+    elsewhere: bool,
+}
+
+/// R2 bloco 4: abre aqui a sessão `id` que já vive no daemon do host (de
+/// outro TYBA, ou deste antes). A tela volta pelo anel. Só abre a que a
+/// lista de lá tem viva e fora do Orbit de lá (decisão 4), e nunca um id que
+/// já é de uma sessão deste app.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_session_open(
+    app: AppHandle,
+    host_id: String,
+    id: SessionId,
+) -> Result<RemoteOpened, crate::error::AppError> {
+    remote_daemon_blocking(move || {
+        let state = app.state::<AppState>();
+        let alias = remote_host_alias(&state, &host_id)?;
+        let links = app
+            .try_state::<crate::remote::link::Links>()
+            .ok_or_else(|| crate::error::AppError::new("remote.unsupported_platform"))?;
+        let link = crate::remote::flow::connect_link(&app, &state.store, &links, &host_id, &alias)
+            .map_err(|e| e.to_app_error())?;
+        link.room_for_session().map_err(|e| e.to_app_error())?;
+        let list = link.client().list().map_err(|e| {
+            crate::error::AppError::new("remote.daemon_failed")
+                .with("detail", session::redact::redact(&e).into_owned())
+        })?;
+        // Reservado até o registro: o id vem de fora e pode chegar duas vezes.
+        let opening = crate::remote::open::Opening::reserve(id);
+        // Só a desanexada (do mesmo host, encerrada, sem pane) religa no
+        // mesmo id, com o histórico dela (`remote::open::taken`).
+        let known = state.sessions.get(id);
+        let here = crate::remote::open::taken(
+            &host_id,
+            opening.is_none(),
+            state.pty_pool.is_alive(id),
+            known.as_ref().map(|s| crate::remote::open::Known {
+                kind: &s.kind,
+                finished: matches!(
+                    s.status,
+                    session::SessionStatus::Exited { .. } | session::SessionStatus::Failed { .. }
+                ),
+                has_pane: state.layout.tab_of_session(id).is_some(),
+            }),
+        );
+        let info = crate::remote::open::pick(list, id, here)
+            .map_err(|refused| crate::error::AppError::new(refused.code()))?;
+        let exit_app = app.clone();
+        let session = state
+            .sessions
+            .open_remote_session(
+                app.clone(),
+                &state.pty_pool,
+                &info,
+                host_id,
+                &alias,
+                link,
+                move |id| session_exited(&exit_app, id),
+            )
+            .map_err(|e| {
+                crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+            })?;
+        drop(opening);
+        REMOTE_MARKS.lock().opened(session.id, info.attached);
+        Ok(RemoteOpened {
+            session,
+            elsewhere: info.attached,
+        })
+    })
+    .await
+}
+
+/// As sessões de host que, ao abrir aqui, já tinham outro TYBA anexado
+/// (decisão 3 do R2): a faixa do pane e a confirmação de fechar (decisão 5).
+/// O daemon v7 só diz se há alguém anexado, sem contar quantos: depois de
+/// abrir, este app conta como um deles, e um outro que chegue ou saia depois
+/// não muda a marca.
+///
+/// E as desanexadas (gate C1 do R2): uma sonda da volta que já estava no ar
+/// e religa depois do "Desanexar" só solta — o `Kill` é da aba fechada. A
+/// marca vale até a sessão abrir de novo aqui.
+#[derive(Default)]
+struct RemoteMarks {
+    elsewhere: std::collections::HashSet<SessionId>,
+    detached: std::collections::HashSet<SessionId>,
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+impl RemoteMarks {
+    /// Aberta aqui: com outro cliente lá (`attached`) ou sozinha.
+    fn opened(&mut self, id: SessionId, attached: bool) {
+        self.detached.remove(&id);
+        if attached {
+            self.elsewhere.insert(id);
+        } else {
+            self.elsewhere.remove(&id);
+        }
+    }
+
+    /// O dono desanexou: antes de soltar o PTY, para a sonda tardia achar.
+    fn detaching(&mut self, id: SessionId) {
+        self.elsewhere.remove(&id);
+        self.detached.insert(id);
+    }
+
+    /// A aba fechou (fechar encerra lá): a faixa não tem mais de quem falar.
+    fn closed(&mut self, id: SessionId) {
+        self.elsewhere.remove(&id);
+    }
+
+    fn is_detached(&self, id: SessionId) -> bool {
+        self.detached.contains(&id)
+    }
+
+    /// A volta religou a aba (a sonda da queda ou o "Reconectar" do dono,
+    /// também na aba do boot): com outro cliente lá, ganha a faixa como no
+    /// abrir. A marca de desanexada fica: só o abrir de novo a limpa, e a
+    /// sonda tardia depois do "Desanexar" tem de seguir só soltando.
+    fn came_back(&mut self, id: SessionId, attached: bool) {
+        if attached {
+            self.elsewhere.insert(id);
+        }
+    }
+}
+
+static REMOTE_MARKS: std::sync::LazyLock<parking_lot::Mutex<RemoteMarks>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// As abas de host marcadas "também aberta em outro TYBA" que seguem aqui.
+#[tauri::command]
+fn remote_elsewhere_sessions(app: AppHandle) -> Vec<SessionId> {
+    let state = app.state::<AppState>();
+    let mut marks = REMOTE_MARKS.lock();
+    marks
+        .elsewhere
+        .retain(|id| state.sessions.get(*id).is_some());
+    marks.elsewhere.iter().copied().collect()
+}
+
+/// "Desanexar" a aba de host `id` (decisão 5 do R2): a aba fecha e a sessão
+/// segue viva lá, na lista do daemon, para abrir de novo daqui ou de outro
+/// TYBA. Nada é morto: o PTY sai do pool com `Detach` (o daemon conta como
+/// visto o que mandou), e a queda em curso, se houver, é esquecida sem o
+/// `Kill` que fechar mandaria.
+///
+/// O histórico daqui fica (decisão do dono, 2026-12-05): a linha, os blocos
+/// e o scrollback, como os de uma sessão encerrada aqui. Fora da main
+/// thread: o `Detach` espera a thread emissora processar o que já chegou.
+#[tauri::command]
+async fn remote_session_detach(
+    app: AppHandle,
+    id: SessionId,
+) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || detach_host_session(&app, id))
+        .await
+        .map_err(|e| {
+            crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+        })?
+}
+
+fn detach_host_session(app: &AppHandle, id: SessionId) -> Result<(), crate::error::AppError> {
+    let state = app.state::<AppState>();
+    let is_remote = state
+        .sessions
+        .get(id)
+        .is_some_and(|s| matches!(s.kind, SessionKind::Remote { .. }));
+    if !is_remote {
+        return Err(crate::error::AppError::new("remote.not_a_host_session"));
+    }
+    // A marca vem antes de tudo: uma queda que chegue entre a remoção da
+    // entrada e o `detach_on_host` não recria a entrada (`session_exited`),
+    // e a sonda já no ar solta em vez de matar (`conduct_back`).
+    REMOTE_MARKS.lock().detaching(id);
+    // Morta e sem aba ANTES do `Detach` na rede (até ~1 s): um ⌘Q nessa
+    // janela já acha a linha encerrada, e o boot não a religa.
+    state.sessions.mark_detached(app, id);
+    let _ = state.layout.session_disposed(id);
+    emit_layout(app, &state);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Sem a entrada, o `on_orphaned` não manda `Kill`.
+        if let Some(dropped) = app.try_state::<DroppedOnHost>() {
+            dropped.0.lock().remove(&id);
+        }
+        state.pty_pool.detach_on_host(id);
+    }
+    // Sem `dispose`: nada a matar (o PTY já saiu do pool) e a linha fica.
+    teardown_agent_session(app, &state, id);
+    state.sessions.detach_here(id);
+    state.typed_seen.forget(id);
+    close_files_panel(&state, id);
+    Ok(())
+}
+
+/// O cliente Windows não tem ControlMaster (fora do 2.0).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+async fn remote_session_open(host_id: String, id: SessionId) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, id);
+    Err(crate::error::AppError::new("remote.unsupported_platform")
+        .with("detail", "o remoto só existe no TYBA de macOS e Linux"))
+}
+
+/// O cliente Windows não tem ControlMaster (fora do 2.0).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+async fn remote_session_create(
+    host_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, cols, rows);
+    Err(crate::error::AppError::new("remote.unsupported_platform")
+        .with("detail", "o remoto só existe no TYBA de macOS e Linux"))
+}
+
+/// O alias do Host cadastrado, ou `ssh.host_not_found`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remote_host_alias(state: &AppState, host_id: &str) -> Result<String, crate::error::AppError> {
+    state
+        .store
+        .load_hosts()
+        .map_err(store_err)?
+        .into_iter()
+        .find(|h| h.id == host_id)
+        .map(|h| h.alias)
+        .ok_or_else(|| crate::error::AppError::new("ssh.host_not_found").with("id", host_id))
+}
+
+/// As sessões de host que caíram (R2 bloco 5) e o daemon em que cada uma
+/// vive: o pool já largou o PTY, e quem as encerra ou religa confere que o
+/// daemon de agora é o mesmo.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct DroppedOnHost(parking_lot::Mutex<std::collections::HashMap<SessionId, HostDrop>>);
+
+/// Uma queda em curso (R2 5c): o daemon da queda e a máquina da volta.
+/// `cycle` é único no app: uma espera ou sonda de uma queda anterior da
+/// mesma sessão (que voltou e caiu de novo) não age sobre esta.
+///
+/// `daemon` é `None` na aba que voltou desligada do boot (R2 bloco 6): o
+/// `DaemonId` nunca vai ao banco (é o pid de lá), então a volta e o kill
+/// conferem só o id da sessão (UUID v4) na lista do daemon de agora.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct HostDrop {
+    daemon: Option<daemon::client::DaemonId>,
+    back: crate::remote::back::Back,
+    cycle: u64,
+    /// A volta é a do boot, sem o "Reconectar" do dono: a sessão ligada a
+    /// outro TYBA não é religada (gate do bloco 6, [`boot_leaves_it`]).
+    boot: bool,
+}
+
+/// No boot, a sessão de host que outro TYBA tem aberta (a outra instância
+/// no mesmo banco) fica com ele, como a da grade local (`elsewhere_tabs`).
+/// O "Reconectar" do dono anexa mesmo assim.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn boot_leaves_it(boot: bool, attached: bool) -> bool {
+    boot && attached
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static NEXT_BACK_CYCLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Registra a queda (ou o desligado do boot) da aba `id` e executa a
+/// primeira decisão da máquina da volta.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn track_host_drop(
+    app: &AppHandle,
+    id: SessionId,
+    daemon: Option<daemon::client::DaemonId>,
+    back: crate::remote::back::Back,
+    decision: crate::remote::back::Decision,
+) {
+    let boot = daemon.is_none();
+    let cycle = NEXT_BACK_CYCLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let shown = back.state();
+    if let Some(dropped) = app.try_state::<DroppedOnHost>() {
+        dropped.0.lock().insert(
+            id,
+            HostDrop {
+                daemon,
+                back,
+                cycle,
+                boot,
+            },
+        );
+    }
+    app.state::<AppState>()
+        .sessions
+        .set_connection(app, id, shown);
+    conduct_back(app.clone(), id, cycle, decision);
+}
+
+/// Roda um evento na máquina da volta da queda `cycle` (`None`: a de agora)
+/// e copia o estado para a aba, sob a trava do `DroppedOnHost`: uma queda
+/// nova da mesma sessão entra depois, nunca no meio. `None`: a queda não é
+/// mais esta (voltou, caiu de novo, ou a aba fechou).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn apply_back(
+    app: &AppHandle,
+    id: SessionId,
+    cycle: Option<u64>,
+    event: impl FnOnce(&mut crate::remote::back::Back) -> crate::remote::back::Decision,
+) -> Option<(u64, crate::remote::back::Decision)> {
+    use crate::remote::back::Decision;
+    let dropped = app.try_state::<DroppedOnHost>()?;
+    let mut drops = dropped.0.lock();
+    let entry = drops
+        .get_mut(&id)
+        .filter(|e| cycle.is_none_or(|c| c == e.cycle))?;
+    let decision = event(&mut entry.back);
+    let (now, cycle) = (entry.back.state(), entry.cycle);
+    // Voltou, ou não existe mais lá: a queda acaba aqui. Fechar a aba de
+    // uma sessão que sumiu não manda `Kill` (o `on_orphaned` não a acha).
+    let gone = decision == Decision::Gone;
+    if now == session::ConnectionState::Live || gone {
+        drops.remove(&id);
+    }
+    // A que sumiu termina como saída (`conduct_back`): sem véu de conexão.
+    let shown = if gone {
+        session::ConnectionState::Live
+    } else {
+        now
+    };
+    app.state::<AppState>()
+        .sessions
+        .set_connection(app, id, shown);
+    Some((cycle, decision))
+}
+
+/// Boot (R2 bloco 6, decisões 6 e 8): cada aba de host que o banco trouxe
+/// viva volta desligada e espera a volta como a de uma queda. Religa
+/// sozinha quando o arranque retoma e o host autentica sem perguntar
+/// (chave/agente); host de senha sem master, ou arranque que não retoma,
+/// espera o "Reconectar". Nada aqui olha o daemon local: órfão, `previous`
+/// e "Encerrar todas" nunca veem estas abas (decisão 7).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn boot_remote(
+    app: &AppHandle,
+    store: &session::store::Store,
+    sessions: &SharedSessionManager,
+    pty_pool: &SharedPtyPool,
+) {
+    let detached = sessions.detached_on_host();
+    if detached.is_empty() {
+        return;
+    }
+    let mode = session::StartupMode::parse(
+        store
+            .get_setting(session::STARTUP_PREF_KEY)
+            .ok()
+            .flatten()
+            .as_deref(),
+    );
+    let hosts = store.load_hosts().unwrap_or_default();
+    let alias_of = |host_id: &str| {
+        hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| h.alias.clone())
+    };
+    let plan = remote_boot_plan(mode, &detached, alias_of, |alias| {
+        crate::ssh::command::require_session_if_password(alias).is_err()
+    });
+    let now = std::time::Instant::now();
+    for (id, alone) in plan {
+        let (back, decision) = crate::remote::back::Back::booted(alone, now);
+        pty_pool.await_host(id);
+        track_host_drop(app, id, None, back, decision);
+    }
+}
+
+/// Que aba de host religa sozinha no boot: só com o "Retomar" do arranque
+/// e com host que autentica sem perguntar. Host de senha sem master espera
+/// o "Reconectar" (decisão 8); host que sumiu do cadastro sonda para a aba
+/// terminar como saída ("sumiu"). `asks` (o `ssh -O check` do host de
+/// senha) roda só no "Retomar" e uma vez por host, não por aba.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remote_boot_plan(
+    mode: session::StartupMode,
+    detached: &[(SessionId, String)],
+    alias_of: impl Fn(&str) -> Option<String>,
+    mut asks: impl FnMut(&str) -> bool,
+) -> Vec<(SessionId, bool)> {
+    let resume = mode == session::StartupMode::Resume;
+    let mut asked: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    detached
+        .iter()
+        .map(|(id, host_id)| {
+            let alone = resume
+                && !*asked
+                    .entry(host_id.as_str())
+                    .or_insert_with(|| alias_of(host_id).is_some_and(|a| asks(&a)));
+            (*id, alone)
+        })
+        .collect()
+}
+
+/// Executa a decisão da máquina da volta (R2 5c). Esperas e sondas em
+/// threads: é rede, e o `session_exited` que começa a queda pode estar na
+/// thread emissora.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn conduct_back(
+    app: AppHandle,
+    id: SessionId,
+    cycle: u64,
+    decision: crate::remote::back::Decision,
+) {
+    use crate::remote::back::Decision;
+    match decision {
+        Decision::Nothing | Decision::GaveUp => {}
+        Decision::Wait { token, delay } => {
+            let _ = std::thread::Builder::new()
+                .name("tyba-remote-back".into())
+                .spawn(move || {
+                    std::thread::sleep(delay);
+                    let now = std::time::Instant::now();
+                    if let Some((cycle, next)) =
+                        apply_back(&app, id, Some(cycle), |b| b.timer_fired(token, now))
+                    {
+                        conduct_back(app, id, cycle, next);
+                    }
+                });
+        }
+        Decision::Probe { token } => {
+            let _ = std::thread::Builder::new()
+                .name("tyba-remote-back".into())
+                .spawn(move || {
+                    let verdict = probe_back(&app, id, cycle);
+                    let now = std::time::Instant::now();
+                    match apply_back(&app, id, Some(cycle), |b| b.probed(token, verdict, now)) {
+                        Some((cycle, next)) => conduct_back(app, id, cycle, next),
+                        // Religou, mas a queda já não era esta: a aba fechou
+                        // no meio da sonda. Fechar encerra lá (decisão 5);
+                        // desanexar só solta (gate C1).
+                        // A desanexada fica no banco (morta, sem aba): a marca
+                        // decide antes de "a aba existe?".
+                        None if verdict == crate::remote::back::Verdict::Back => {
+                            let state = app.state::<AppState>();
+                            let detached = REMOTE_MARKS.lock().is_detached(id);
+                            if detached || state.sessions.get(id).is_none() {
+                                state.pty_pool.settle_late_back(id, detached);
+                            }
+                        }
+                        None => {}
+                    }
+                });
+        }
+        // A aba termina como uma saída e fica, com o histórico: o servidor
+        // não decide apagar nada daqui (gate do 5c). Quem fecha é o dono.
+        Decision::Gone => session_exited(&app, id),
+    }
+}
+
+/// A sonda da volta: o link de agora, o mesmo daemon da queda e o id na
+/// lista dele → o `attach` no mesmo id, com replay (o daemon já contou como
+/// visto o que estava em voo na queda). Outro daemon, ou o id fora da
+/// lista → a sessão não existe mais. O pid de lá nunca entra: a comparação
+/// é só o [`daemon::client::DaemonId`] da queda.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn probe_back(app: &AppHandle, id: SessionId, cycle: u64) -> crate::remote::back::Verdict {
+    use crate::remote::back::Verdict;
+    let state = app.state::<AppState>();
+    let Some((daemon, boot)) = app.try_state::<DroppedOnHost>().and_then(|d| {
+        d.0.lock()
+            .get(&id)
+            .filter(|e| e.cycle == cycle)
+            .map(|e| (e.daemon, e.boot))
+    }) else {
+        return Verdict::Unreachable;
+    };
+    let Some(session) = state.sessions.get(id) else {
+        return Verdict::Unreachable;
+    };
+    let SessionKind::Remote { host_id } = &session.kind else {
+        return Verdict::Gone;
+    };
+    // Host apagado: o `delete_host` já esqueceu o link e o daemon dele.
+    // Erro de leitura do banco é passageiro (gate do 5c).
+    let alias = match remote_host_alias(&state, host_id) {
+        Ok(alias) => alias,
+        Err(e) if e.code == "ssh.host_not_found" => return Verdict::Gone,
+        Err(_) => return Verdict::Unreachable,
+    };
+    let Some(links) = app.try_state::<crate::remote::link::Links>() else {
+        return Verdict::Unreachable;
+    };
+    let Ok(link) = crate::remote::flow::connect_link(app, &state.store, &links, host_id, &alias)
+    else {
+        return Verdict::Unreachable;
+    };
+    if daemon.is_some_and(|daemon| link.client().daemon_id() != daemon) {
+        return Verdict::Gone;
+    }
+    // O teto da ponte (decisão 12) vale para a volta como para o "Abrir".
+    if link.room_for_session().is_err() {
+        return Verdict::Unreachable;
+    }
+    let Ok(list) = link.client().list() else {
+        return Verdict::Unreachable;
+    };
+    let Some(mut info) = list.into_iter().find(|p| p.id == id) else {
+        return Verdict::Gone;
+    };
+    if boot_leaves_it(boot, info.attached) {
+        return Verdict::Elsewhere;
+    }
+    info.cols = info.cols.clamp(1, crate::remote::open::MAX_DIM);
+    info.rows = info.rows.clamp(1, crate::remote::open::MAX_DIM);
+    let client = Arc::clone(link.client());
+    let exit_app = app.clone();
+    match state.pty_pool.attach_on_host(
+        app.clone(),
+        &info,
+        &client,
+        Box::new(link),
+        &session.kind,
+        Box::new(move || session_exited(&exit_app, id)),
+    ) {
+        Ok(()) => {
+            REMOTE_MARKS.lock().came_back(id, info.attached);
+            Verdict::Back
+        }
+        Err(_) => Verdict::Unreachable,
+    }
+}
+
+/// O dono fechou a aba de uma sessão de host caída: a sessão segue viva lá,
+/// e fechar a aba a encerra lá (decisão 5 do R2). Sai pelo link de pé ou
+/// pela conversa curta do "Remover" (sem exigir a pasta do agente), numa
+/// thread (é rede), e só se o daemon de agora é o mesmo da queda — outro
+/// daemon não tem a sessão (o id nem vai a ele). Sem chegar ao daemon (host
+/// fora do ar, senha sem master), a sessão fica lá até "Remover do servidor".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kill_dropped_on_host(app: &AppHandle, session: &Session) {
+    let SessionKind::Remote { host_id } = &session.kind else {
+        return;
+    };
+    if REMOTE_MARKS.lock().is_detached(session.id) {
+        return;
+    }
+    let Some(daemon) = app
+        .try_state::<DroppedOnHost>()
+        .and_then(|dropped| dropped.0.lock().remove(&session.id))
+        .map(|drop| drop.daemon)
+    else {
+        return;
+    };
+    let (app, host_id, id) = (app.clone(), host_id.clone(), session.id);
+    let _ = std::thread::Builder::new()
+        .name("tyba-remote-close".into())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            let (Ok(alias), Some(links)) = (
+                remote_host_alias(&state, &host_id),
+                app.try_state::<crate::remote::link::Links>(),
+            ) else {
+                return;
+            };
+            // Matar não é abrir agente: sem link de pé, a conversa curta do
+            // "Remover", que não exige a pasta do agente como o `connect`.
+            if let Some(link) = links.live(&host_id) {
+                if kills_through_link(Some(link.client().daemon_id()), daemon) {
+                    let _ = link.client().kill(id);
+                    return;
+                }
+            }
+            let _ = crate::remote::hello_list::kill_one(
+                &host_id,
+                &alias,
+                &crate::remote::bundle::expected,
+                id,
+                daemon,
+            );
+        });
+}
+
+/// O kill do [`kill_dropped_on_host`] vai pelo link de pé (`live`: o daemon
+/// dele) só quando o daemon é o da queda (ou a queda não o soube); sem link,
+/// ou com outro daemon atrás dele, vai pela conversa curta do `kill_one`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kills_through_link(
+    live: Option<daemon::client::DaemonId>,
+    dropped: Option<daemon::client::DaemonId>,
+) -> bool {
+    live.is_some_and(|live| dropped.is_none_or(|dropped| live == dropped))
+}
+
+/// Roda uma ação do [`crate::remote::flow`] fora da thread do IPC.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn remote_daemon_blocking<T: Send + 'static>(
+    run: impl FnOnce() -> Result<T, crate::error::AppError> + Send + 'static,
+) -> Result<T, crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(run)
+        .await
+        .map_err(|e| {
+            crate::error::AppError::new("remote.daemon_failed").with("detail", e.to_string())
+        })?
+}
+
+/// O nome que a aba mostra mudou (pasta, renomear): o daemon que segura a
+/// sessão passa a listá-la com ele (v7, decisão 13 do R2). Redigido antes de
+/// sair do core (princípio 10). Fora da main thread: o daemon local responde
+/// por socket, e o de um host só enfileira.
+#[tauri::command]
+async fn session_set_label(
+    app: AppHandle,
+    id: SessionId,
+    label: String,
+) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let label = session::redact::redact(&label).into_owned();
+        app.state::<AppState>().pty_pool.relabel(id, Some(label));
+    })
+    .await
+    .map_err(|e| crate::error::AppError::new("session.label_failed").with("detail", e.to_string()))
+}
+
+/// Configurações › Hosts SSH: o daemon de cada Host como a última
+/// conferência viu, sem conectar a nada (escolha 4 do quadro RemotoR1).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+fn remote_daemon_states(
+    state: State<'_, AppState>,
+) -> Result<crate::remote::state::States, crate::error::AppError> {
+    let hosts: std::collections::HashSet<String> = state
+        .store
+        .load_hosts()
+        .map_err(store_err)?
+        .into_iter()
+        .map(|h| h.id)
+        .collect();
+    let mut all = crate::remote::state::load(&state.store);
+    all.retain(|id, _| hosts.contains(id));
+    Ok(all)
+}
+
+/// "Conferir de novo".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_check(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || crate::remote::flow::check(&app, &store, &host_id, &alias)).await
+}
+
+/// "Instalar" / "Sempre neste host": o clique é o consentimento.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_install(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    choice: crate::remote::flow::Choice,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || {
+        crate::remote::flow::install(&app, &store, &host_id, &alias, choice)
+    })
+    .await
+}
+
+/// "Encerrar daemon anterior" (SSH fase 2, decisão 7), depois da
+/// confirmação: as sessões do daemon v7 do host, pelo protocolo dele.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_end_previous(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || {
+        crate::remote::flow::end_previous(&app, &store, &host_id, &alias)
+    })
+    .await
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_end_previous(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(remote_daemon_unsupported())
+}
+
+/// "Remover do servidor": encerra as sessões do daemon, apaga a pasta e
+/// zera o consentimento.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn remote_daemon_remove(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    session_ids: Vec<uuid::Uuid>,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    let alias = remote_host_alias(&state, &host_id)?;
+    let store = Arc::clone(&state.store);
+    remote_daemon_blocking(move || {
+        crate::remote::flow::remove(&app, &store, &host_id, &alias, &session_ids)
+    })
+    .await
+}
+
+/// "Nunca neste host" / "Permitir".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+fn remote_daemon_consent(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    consent: crate::remote::flow::SetConsent,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    remote_host_alias(&state, &host_id)?;
+    crate::remote::flow::set_consent(&app, &state.store, &host_id, consent)
+}
+
+/// "Não avisar de novo em <host>".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+fn remote_daemon_quiet(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::remote::state::HostDaemon, crate::error::AppError> {
+    remote_host_alias(&state, &host_id)?;
+    crate::remote::flow::quiet_installed(&app, &state.store, &host_id)
+}
+
+/// Windows: a parte do daemon não existe (escolha 10). A lista vem vazia e
+/// as ações recusam, para a superfície de IPC ser a mesma.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_states() -> std::collections::BTreeMap<String, ()> {
+    std::collections::BTreeMap::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn remote_daemon_unsupported() -> crate::error::AppError {
+    crate::error::AppError::new("remote.unsupported_platform")
+        .with("detail", "o remoto só existe no TYBA de macOS e Linux")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_check(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_install(host_id: String, choice: String) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, choice);
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_remove(
+    host_id: String,
+    session_ids: Vec<String>,
+) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, session_ids);
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_consent(host_id: String, consent: String) -> Result<(), crate::error::AppError> {
+    let _ = (host_id, consent);
+    Err(remote_daemon_unsupported())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tauri::command]
+fn remote_daemon_quiet(host_id: String) -> Result<(), crate::error::AppError> {
+    let _ = host_id;
+    Err(remote_daemon_unsupported())
+}
+
+/// Configurações › SSH › Integração: detectar, "Quando detectar" e os hosts
+/// negados. Ver [`crate::ssh::typed_prefs`].
+#[tauri::command]
+fn ssh_typed_prefs(state: State<'_, AppState>) -> crate::ssh::typed_prefs::TypedPrefs {
+    crate::ssh::typed_prefs::load(&state.store)
+}
+
+#[tauri::command]
+fn ssh_typed_set(
+    state: State<'_, AppState>,
+    detect: Option<bool>,
+    mode: Option<crate::ssh::typed_prefs::TypedMode>,
+) -> Result<crate::ssh::typed_prefs::TypedPrefs, String> {
+    crate::ssh::typed_prefs::update(&state.store, |p| {
+        if let Some(detect) = detect {
+            p.detect = detect;
+        }
+        if let Some(mode) = mode {
+            p.mode = mode;
+        }
+        Ok(())
+    })
+}
+
+/// Adiciona aos hosts negados. `target` é `user@host:porta`, validado aqui.
+#[tauri::command]
+fn ssh_typed_deny(
+    state: State<'_, AppState>,
+    target: String,
+) -> Result<crate::ssh::typed_prefs::TypedPrefs, String> {
+    let target = crate::ssh::typed_prefs::TypedTarget::parse(&target)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    crate::ssh::typed_prefs::update(&state.store, |p| p.deny(target, now))
+}
+
+#[tauri::command]
+fn ssh_typed_allow(
+    state: State<'_, AppState>,
+    target: String,
+) -> Result<crate::ssh::typed_prefs::TypedPrefs, String> {
+    let target = crate::ssh::typed_prefs::TypedTarget::parse(&target)?;
+    crate::ssh::typed_prefs::update(&state.store, |p| {
+        p.allow(&target);
+        Ok(())
+    })
+}
+
 #[tauri::command]
 fn list_host_groups(
     state: State<'_, AppState>,
@@ -1361,9 +3631,106 @@ fn update_host(
     // O canal em cache fala pelo Host de ANTES da edição: alias, autenticação e
     // a chave de integração podem ter mudado, e o shell detectado com eles.
     state.host_queries.forget_host(&host.id);
-    save_host(&state.store, home.as_deref(), host, confirmed, &|| {
-        notify_hosts_changed(&app)
-    })
+    edit_host(
+        &state.store,
+        home.as_deref(),
+        host,
+        confirmed,
+        &|| notify_hosts_changed(&app),
+        &|id| forget_remote_daemon(&app, &state.store, id),
+    )
+}
+
+/// O consentimento do daemon remoto do host some (`remote::flow::forget`).
+fn forget_remote_daemon(
+    app: &AppHandle,
+    store: &Store,
+    host_id: &str,
+) -> Result<(), crate::error::AppError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return crate::remote::flow::forget(app, store, host_id);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (app, store, host_id);
+        Ok(())
+    }
+}
+
+/// Editar um Host. O consentimento do daemon remoto era dado àquele
+/// servidor, não ao id: com o destino mudado (hostname, usuário, porta,
+/// proxy_jump), ele é esquecido ANTES de gravar, e uma escrita que falha
+/// no meio (banco ou `~/.ssh/config.d`) não deixa "Sempre" valendo para o
+/// destino novo; e de novo DEPOIS, para o que ligou no meio.
+fn edit_host(
+    store: &Store,
+    home: Option<&std::path::Path>,
+    host: crate::ssh::Host,
+    confirmed: Option<bool>,
+    written: &dyn Fn(),
+    forget_daemon: &dyn Fn(&str) -> Result<(), crate::error::AppError>,
+) -> Result<crate::ssh::Host, crate::error::AppError> {
+    let before = store
+        .load_hosts()
+        .map_err(store_err)?
+        .into_iter()
+        .find(|h| h.id == host.id);
+    let changed = before.is_some_and(|b| destination_changed(&b, &host));
+    let id = host.id.clone();
+    if changed {
+        forget_daemon(&id)?;
+        forget_guard_quiet(store, &id)?;
+    }
+    let saved = save_host(store, home, host, confirmed, written)?;
+    // De novo depois de gravar (re-gate do #518): um `connect` que correu
+    // entre o primeiro `forget` e a gravação pode ter ligado o link (e o
+    // "Sempre") pelo destino antigo.
+    if changed {
+        forget_daemon(&id)?;
+    }
+    Ok(saved)
+}
+
+/// "Não avisar em <host>" da faixa do guarda-corpo parcial (decisão 10 do
+/// R2): uma chave por Host, gravada pelo front. Vale para aquele servidor,
+/// como o consentimento: destino mudado ou host apagado a esquecem.
+fn guard_quiet_key(host_id: &str) -> String {
+    format!("pref.remote_guard_quiet.{host_id}")
+}
+
+/// A faixa verde do guarda-corpo já vista naquele host (SSH fase 2, S1):
+/// aparece uma vez por host e não volta. Conjunto próprio, à parte do "Não
+/// avisar" âmbar; destino mudado ou host apagado a esquecem também.
+fn guard_hooked_seen_key(host_id: &str) -> String {
+    format!("pref.remote_guard_hooked_seen.{host_id}")
+}
+
+fn forget_guard_quiet(store: &Store, host_id: &str) -> Result<(), crate::error::AppError> {
+    store
+        .set_setting(&guard_quiet_key(host_id), "")
+        .map_err(store_err)?;
+    store
+        .set_setting(&guard_hooked_seen_key(host_id), "")
+        .map_err(store_err)
+}
+
+/// O mesmo servidor? hostname, usuário, porta e salto.
+fn destination_changed(old: &crate::ssh::Host, new: &crate::ssh::Host) -> bool {
+    old.hostname != new.hostname
+        || old.username != new.username
+        || old.port != new.port
+        || old.proxy_jump != new.proxy_jump
+}
+
+/// Apagar um Host: o consentimento do daemon some primeiro, para uma falha
+/// dele não deixar o host fora do banco mas ainda no `tyba.conf`.
+fn remove_host_and_daemon(
+    store: &Store,
+    id: &str,
+    forget_daemon: &dyn Fn(&str) -> Result<(), crate::error::AppError>,
+) -> Result<(), crate::error::AppError> {
+    forget_daemon(id)?;
+    forget_guard_quiet(store, id)?;
+    store.remove_host(id).map_err(store_err)
 }
 
 fn save_new_host(
@@ -1444,9 +3811,10 @@ fn list_session_tunnels(
     Ok(tunnels)
 }
 
-#[tauri::command]
-fn open_session_tunnel(
-    state: State<'_, AppState>,
+/// Abre um túnel na sessão SSH: o caminho de "Novo túnel" e de "Trazer para
+/// cá" da tela de Serviços.
+fn open_tunnel_now(
+    state: &AppState,
     session_id: SessionId,
     tunnel: crate::ssh::tunnel::Tunnel,
     confirmed: bool,
@@ -1457,7 +3825,7 @@ fn open_session_tunnel(
             .with("kind", tunnel.kind.flag())
             .with("port", tunnel.listen_port.to_string()));
     }
-    let alias = ssh_target(&state, session_id)
+    let alias = ssh_target(state, session_id)
         .map(|(_, alias, _)| alias)
         .ok_or_else(|| crate::error::AppError::new("ssh.session_not_found"))?;
 
@@ -1493,26 +3861,44 @@ fn open_session_tunnel(
 }
 
 #[tauri::command]
-fn close_session_tunnel(
-    state: State<'_, AppState>,
+async fn open_session_tunnel(
+    app: AppHandle,
+    session_id: SessionId,
+    tunnel: crate::ssh::tunnel::Tunnel,
+    confirmed: bool,
+) -> Result<crate::ssh::tunnel::SessionTunnel, crate::error::AppError> {
+    off_main(app, move |_app, state| {
+        open_tunnel_now(&state, session_id, tunnel, confirmed)
+    })
+    .await
+    .map_err(|e| crate::error::AppError::new("ssh.tunnel_control_failed").with("detail", e))?
+}
+
+#[tauri::command]
+async fn close_session_tunnel(
+    app: AppHandle,
     session_id: SessionId,
     tunnel_id: String,
 ) -> Result<(), crate::error::AppError> {
-    let tunnels = state
-        .store
-        .load_session_tunnels(session_id)
-        .map_err(store_err)?;
-    let Some(entry) = tunnels.into_iter().find(|t| t.id == tunnel_id) else {
-        return Ok(());
-    };
-    if let Some((_, alias, _)) = ssh_target(&state, session_id) {
-        let _ = crate::ssh::tunnel::close_on_master(&alias, &entry.tunnel);
-    }
-    state.tunnel_states.forget(&tunnel_id);
-    state
-        .store
-        .remove_session_tunnel(&tunnel_id)
-        .map_err(store_err)
+    off_main(app, move |_app, state| {
+        let tunnels = state
+            .store
+            .load_session_tunnels(session_id)
+            .map_err(store_err)?;
+        let Some(entry) = tunnels.into_iter().find(|t| t.id == tunnel_id) else {
+            return Ok(());
+        };
+        if let Some((_, alias, _)) = ssh_target(&state, session_id) {
+            let _ = crate::ssh::tunnel::close_on_master(&alias, &entry.tunnel);
+        }
+        state.tunnel_states.forget(&tunnel_id);
+        state
+            .store
+            .remove_session_tunnel(&tunnel_id)
+            .map_err(store_err)
+    })
+    .await
+    .map_err(|e| crate::error::AppError::new("ssh.tunnel_control_failed").with("detail", e))?
 }
 
 /// Regra 28. Fora da thread do command: `ssh -G` e `ssh-add` são processos.
@@ -1552,7 +3938,9 @@ fn delete_host(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), crate::error::AppError> {
-    state.store.remove_host(&id).map_err(store_err)?;
+    remove_host_and_daemon(&state.store, &id, &|id| {
+        forget_remote_daemon(&app, &state.store, id)
+    })?;
     state.host_queries.forget_host(&id);
     notify_hosts_changed(&app);
     rematerialize_hosts(&state)?;
@@ -1663,38 +4051,45 @@ struct SetupScriptInfo {
 }
 
 #[tauri::command]
-fn worktree_setup_script(state: State<'_, AppState>, repo_root: String) -> Option<SetupScriptInfo> {
-    let param = repo::canonicalize_or(std::path::Path::new(&repo_root));
-    let root = repo::toplevel(&param).map(|t| repo::canonicalize_or(&t))?;
-    let script = worktree::setup_script(&root)?;
-    let consent = state
-        .store
-        .setup_consent(&root.to_string_lossy(), &script.hash)
-        .ok()
-        .flatten();
-    Some(SetupScriptInfo {
-        path: script.path,
-        content: script.content,
-        hash: script.hash,
-        consent,
+async fn worktree_setup_script(app: AppHandle, repo_root: String) -> Option<SetupScriptInfo> {
+    off_main(app, move |_app, state| {
+        let param = repo::canonicalize_or(std::path::Path::new(&repo_root));
+        let root = repo::toplevel(&param).map(|t| repo::canonicalize_or(&t))?;
+        let script = worktree::setup_script(&root)?;
+        let consent = state
+            .store
+            .setup_consent(&root.to_string_lossy(), &script.hash)
+            .ok()
+            .flatten();
+        Some(SetupScriptInfo {
+            path: script.path,
+            content: script.content,
+            hash: script.hash,
+            consent,
+        })
     })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
-fn worktree_set_setup_consent(
-    state: State<'_, AppState>,
+async fn worktree_set_setup_consent(
+    app: AppHandle,
     repo_root: String,
     hash: String,
     allow: bool,
 ) -> Result<(), String> {
-    let param = repo::canonicalize_or(std::path::Path::new(&repo_root));
-    let root = repo::toplevel(&param)
-        .map(|t| repo::canonicalize_or(&t))
-        .ok_or("fora de repositório git")?;
-    state
-        .store
-        .set_setup_consent(&root.to_string_lossy(), &hash, allow)
-        .map_err(|e| e.to_string())
+    off_main(app, move |_app, state| {
+        let param = repo::canonicalize_or(std::path::Path::new(&repo_root));
+        let root = repo::toplevel(&param)
+            .map(|t| repo::canonicalize_or(&t))
+            .ok_or("fora de repositório git")?;
+        state
+            .store
+            .set_setup_consent(&root.to_string_lossy(), &hash, allow)
+            .map_err(|e| e.to_string())
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -1722,7 +4117,7 @@ async fn worktree_remove(
                 .unwrap_or(false)
     });
     if busy {
-        return Err("worktree tem sessão ativa — encerre a sessão antes de remover".into());
+        return Err(crate::error::AppError::new("worktree.session_active").json());
     }
     worktree::remove(&path, delete_branch, force)
 }
@@ -1802,16 +4197,113 @@ async fn session_git_status(
 }
 
 #[tauri::command]
-fn open_diff_tab(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> Result<(), String> {
-    session_repo_context(&state, id)?;
+async fn open_diff_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
+    off_main(app, move |app, state| {
+        session_repo_context(&state, id)?;
+        let previous = session_side_view(&state, id);
+        state
+            .layout
+            .open_workspace_side_view(id, &layout::diff_view(id))
+            .map_err(|e| e.to_string())?;
+        close_orphaned_files_panel(&state, previous, None);
+        emit_layout(app, &state);
+        Ok(())
+    })
+    .await?
+}
+
+/// Painel Git da sessão no slot lateral único. Só existe para sessão com repo:
+/// sem repo não há branch nem alteração para mostrar.
+#[tauri::command]
+async fn open_git_panel(app: AppHandle, id: SessionId) -> Result<(), String> {
+    off_main(app, move |app, state| {
+        session_repo_context(&state, id)?;
+        let previous = session_side_view(&state, id);
+        state
+            .layout
+            .open_workspace_side_view(id, &layout::git_view(id))
+            .map_err(|e| e.to_string())?;
+        close_orphaned_files_panel(&state, previous, None);
+        emit_layout(app, &state);
+        Ok(())
+    })
+    .await?
+}
+
+/// Tela de Docker da sessão (o `side_view` `docker:<sessão>`).
+#[tauri::command]
+fn open_docker_panel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+) -> Result<(), String> {
+    if state.sessions.get(id).is_none() {
+        return Err(format!("sessão não encontrada: {id}"));
+    }
     let previous = session_side_view(&state, id);
     state
         .layout
-        .open_workspace_side_view(id, &layout::diff_view(id))
+        .open_workspace_side_view(id, &layout::docker_view(id))
         .map_err(|e| e.to_string())?;
     close_orphaned_files_panel(&state, previous, None);
     emit_layout(&app, &state);
     Ok(())
+}
+
+/// Painel Histórico da sessão no slot lateral único.
+#[tauri::command]
+fn open_history_panel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+) -> Result<(), String> {
+    if state.sessions.get(id).is_none() {
+        return Err(format!("sessão não encontrada: {id}"));
+    }
+    let previous = session_side_view(&state, id);
+    state
+        .layout
+        .open_workspace_side_view(id, &layout::history_view(id))
+        .map_err(|e| e.to_string())?;
+    close_orphaned_files_panel(&state, previous, None);
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Execuções gravadas para o painel Histórico. `repo = true` amplia da sessão
+/// para o repo dela (resolvido aqui, no core, a partir do cwd da sessão).
+#[tauri::command]
+async fn history_runs(
+    state: State<'_, AppState>,
+    session_id: SessionId,
+    repo: bool,
+    query: String,
+    limit: usize,
+) -> Result<Vec<history::HistoryRun>, String> {
+    let repo_root = if repo {
+        session_repo_context(&state, session_id)
+            .ok()
+            .map(|ctx| ctx.path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    // Fora de repo, "do repo" cai para a sessão em vez de virar "tudo".
+    let session_filter = (repo_root.is_none()).then(|| session_id.to_string());
+    let host = history::session_host(&session_id.to_string());
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .history_runs(
+                Some(&query),
+                session_filter.as_deref(),
+                repo_root.as_deref(),
+                host.as_deref(),
+                limit.min(500) as i64,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1827,12 +4319,44 @@ fn open_tunnels_panel(
     if !matches!(session.kind, SessionKind::Ssh { .. }) {
         return Err(crate::error::AppError::new("ssh.not_an_ssh_session"));
     }
-    let previous = session_side_view(&state, id);
-    state
+    // Os túneis moram na seção Túneis da tela de Serviços.
+    open_services_screen(&state, id, Some(layout::screens::ServicesSection::Tunnels))
+        .map_err(|e| crate::error::AppError::new("layout.failed").with("detail", e))?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+fn open_services_screen(
+    state: &AppState,
+    id: SessionId,
+    section: Option<layout::screens::ServicesSection>,
+) -> Result<(), String> {
+    let previous = session_side_view(state, id);
+    let ws = state
         .layout
-        .open_workspace_side_view(id, &layout::tunnels_view(id))
-        .map_err(|e| crate::error::AppError::new("layout.failed").with("detail", e.to_string()))?;
-    close_orphaned_files_panel(&state, previous, None);
+        .open_workspace_side_view(id, &layout::services_view(id))
+        .map_err(|e| e.to_string())?;
+    if let Some(section) = section {
+        state
+            .layout
+            .with_screens(ws, |s| s.services.section = section)
+            .map_err(|e| e.to_string())?;
+    }
+    close_orphaned_files_panel(state, previous, None);
+    Ok(())
+}
+
+/// Tela de Serviços e portas da sessão (o `side_view` `services:<sessão>`).
+#[tauri::command]
+fn open_services_panel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+) -> Result<(), String> {
+    if state.sessions.get(id).is_none() {
+        return Err(format!("sessão não encontrada: {id}"));
+    }
+    open_services_screen(&state, id, None)?;
     emit_layout(&app, &state);
     Ok(())
 }
@@ -1976,7 +4500,60 @@ fn close_orphaned_files_panel(state: &AppState, previous: Option<String>, keep: 
         .strip_prefix(layout::VIEW_FILES_PREFIX)
         .and_then(|s| s.parse::<SessionId>().ok())
     {
-        close_files_panel(state, id);
+        // Aba de editor aberta usa o mesmo painel (watcher, LSP): fica vivo.
+        if !state.layout.has_editor_tabs(id) {
+            close_files_panel(state, id);
+        }
+    }
+}
+
+fn docker_screen_open(snapshot: &layout::LayoutState) -> bool {
+    snapshot.workspaces.iter().any(|w| {
+        w.side_view
+            .as_deref()
+            .is_some_and(|v| v.starts_with(layout::VIEW_DOCKER_PREFIX))
+    })
+}
+
+/// O shell e os logs remotos da tela de Docker moram nela: sem tela de Docker
+/// aberta em workspace nenhum, os `docker exec`/`logs -f` dela morrem
+/// (process group inteiro). Chamado de `emit_layout`, por onde passa toda
+/// mudança de layout.
+fn release_docker_screen_sessions(state: &AppState, snapshot: &layout::LayoutState) {
+    if docker_screen_open(snapshot) {
+        return;
+    }
+    for id in state.docker.screen_sessions() {
+        state.sessions.dispose(&state.pty_pool, id);
+    }
+    state.docker.forget_screen_sessions();
+}
+
+/// Uma aba de conteúdo fechou: solta o que só ela segurava — o `docker logs
+/// -f` do container, o painel de arquivos/LSP da sessão do editor.
+fn release_content_view(state: &AppState, view: &str) {
+    let still_open = state
+        .layout
+        .state()
+        .workspaces
+        .iter()
+        .flat_map(|w| w.tabs.iter())
+        .any(|t| t.view.as_deref() == Some(view));
+    if still_open {
+        return;
+    }
+    // O seguidor de logs é solto pelo `emit_layout` (vale para todo caminho
+    // que tira a aba, não só este).
+    if let Some(session) = layout::editor_view_session(view) {
+        let files_open = state
+            .layout
+            .state()
+            .workspaces
+            .iter()
+            .any(|w| w.side_view.as_deref() == Some(layout::files_view(session).as_str()));
+        if !files_open && !state.layout.has_editor_tabs(session) {
+            close_files_panel(state, session);
+        }
     }
 }
 
@@ -2301,32 +4878,6 @@ async fn files_search(
 }
 
 #[tauri::command]
-async fn files_focus(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: SessionId,
-    path: Option<String>,
-) -> Result<Vec<files::gutter::GutterMarker>, String> {
-    if let Some(t) = remote_target(&state, id) {
-        let (rf, alias, tmux) = t?;
-        let panel = open_remote_panel(rf, id, alias, tmux).await?;
-        panel.set_open(path.clone());
-        return Ok(match path {
-            Some(rel) => on_remote(panel, move |p| p.gutter(&rel)).await?,
-            None => Vec::new(),
-        });
-    }
-    state
-        .files
-        .ensure(&app, id, || resolve_files_root(&state, id))?;
-    state.files.set_open(id, path.clone());
-    Ok(match path {
-        Some(rel) => state.files.gutter(id, &rel),
-        None => Vec::new(),
-    })
-}
-
-#[tauri::command]
 async fn files_gutter(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2380,57 +4931,55 @@ fn files_edit_end(state: State<'_, AppState>, id: SessionId) {
 }
 
 #[tauri::command]
-fn lsp_status(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: SessionId,
-    path: String,
-) -> Result<lsp::LspStatus, String> {
-    // LSP é local-only (fatia 3): sessão SSH nunca sobe server (o LSP remoto é a
-    // fatia 4b). Guarda no core — não resolve raiz local nem spawna. UI espelha.
-    if is_ssh_session(&state, id) {
-        return Ok(lsp::LspStatus::Unsupported);
-    }
-    let (root, _ctx) = state
-        .files
-        .ensure(&app, id, || resolve_files_root(&state, id))?;
-    Ok(state.lsp.status(id, &path, &root))
+async fn lsp_status(app: AppHandle, id: SessionId, path: String) -> Result<lsp::LspStatus, String> {
+    off_main(app, move |app, state| {
+        // LSP é local-only (fatia 3): sessão SSH nunca sobe server (o LSP remoto é a
+        // fatia 4b). Guarda no core — não resolve raiz local nem spawna. UI espelha.
+        if is_ssh_session(&state, id) {
+            return Ok(lsp::LspStatus::Unsupported);
+        }
+        let (root, _ctx) = state
+            .files
+            .ensure(app, id, || resolve_files_root(&state, id))?;
+        Ok(state.lsp.status(id, &path, &root))
+    })
+    .await?
 }
 
 #[tauri::command]
-fn lsp_open(
+async fn lsp_open(
     app: AppHandle,
-    state: State<'_, AppState>,
     id: SessionId,
     path: String,
     text: String,
     spawn: bool,
 ) -> Result<lsp::LspStatus, String> {
-    if is_ssh_session(&state, id) {
-        return Ok(lsp::LspStatus::Unsupported);
-    }
-    let (root, _ctx) = state
-        .files
-        .ensure(&app, id, || resolve_files_root(&state, id))?;
-    files::resolve_within(&root, &path)?;
-    Ok(state.lsp.open(&app, id, &root, &path, &text, spawn))
+    off_main(app, move |app, state| {
+        if is_ssh_session(&state, id) {
+            return Ok(lsp::LspStatus::Unsupported);
+        }
+        let (root, _ctx) = state
+            .files
+            .ensure(app, id, || resolve_files_root(&state, id))?;
+        files::resolve_within(&root, &path)?;
+        Ok(state.lsp.open(app, id, &root, &path, &text, spawn))
+    })
+    .await?
 }
 
 #[tauri::command]
-fn lsp_retry(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: SessionId,
-    path: String,
-) -> Result<lsp::LspStatus, String> {
-    if is_ssh_session(&state, id) {
-        return Ok(lsp::LspStatus::Unsupported);
-    }
-    let (root, _ctx) = state
-        .files
-        .ensure(&app, id, || resolve_files_root(&state, id))?;
-    files::resolve_within(&root, &path)?;
-    Ok(state.lsp.retry(&app, id, &root, &path))
+async fn lsp_retry(app: AppHandle, id: SessionId, path: String) -> Result<lsp::LspStatus, String> {
+    off_main(app, move |app, state| {
+        if is_ssh_session(&state, id) {
+            return Ok(lsp::LspStatus::Unsupported);
+        }
+        let (root, _ctx) = state
+            .files
+            .ensure(app, id, || resolve_files_root(&state, id))?;
+        files::resolve_within(&root, &path)?;
+        Ok(state.lsp.retry(app, id, &root, &path))
+    })
+    .await?
 }
 
 fn managed_progress_emitter(app: &AppHandle) -> Arc<lsp::managed::ProgressEmit> {
@@ -2450,60 +4999,67 @@ fn lsp_managed_registry(state: State<'_, AppState>) -> Vec<lsp::managed::Card> {
 }
 
 #[tauri::command]
-fn lsp_managed_consent(
+async fn lsp_managed_consent(
     app: AppHandle,
-    state: State<'_, AppState>,
     id: SessionId,
     server_id: String,
     decision: lsp::managed::consent::Decision,
     path: String,
 ) -> Result<lsp::LspStatus, String> {
-    if is_ssh_session(&state, id) {
-        return Ok(lsp::LspStatus::Unsupported);
-    }
-    state.managed_lsp.record_decision(&server_id, decision)?;
-    if decision == lsp::managed::consent::Decision::Accept {
-        state
-            .managed_lsp
-            .start_download(&server_id, managed_progress_emitter(&app))?;
-    }
-    let (root, _ctx) = state
-        .files
-        .ensure(&app, id, || resolve_files_root(&state, id))?;
-    Ok(state.lsp.status(id, &path, &root))
+    off_main(app, move |app, state| {
+        if is_ssh_session(&state, id) {
+            return Ok(lsp::LspStatus::Unsupported);
+        }
+        state.managed_lsp.record_decision(&server_id, decision)?;
+        if decision == lsp::managed::consent::Decision::Accept {
+            state
+                .managed_lsp
+                .start_download(&server_id, managed_progress_emitter(app))?;
+        }
+        let (root, _ctx) = state
+            .files
+            .ensure(app, id, || resolve_files_root(&state, id))?;
+        Ok(state.lsp.status(id, &path, &root))
+    })
+    .await?
 }
 
 #[tauri::command]
-fn lsp_managed_download(
+async fn lsp_managed_download(
     app: AppHandle,
-    state: State<'_, AppState>,
     id: SessionId,
     server_id: String,
     path: String,
 ) -> Result<lsp::LspStatus, String> {
-    if is_ssh_session(&state, id) {
-        return Ok(lsp::LspStatus::Unsupported);
-    }
-    if state.managed_lsp.is_consented(&server_id) {
-        state
-            .managed_lsp
-            .start_download(&server_id, managed_progress_emitter(&app))?;
-    }
-    let (root, _ctx) = state
-        .files
-        .ensure(&app, id, || resolve_files_root(&state, id))?;
-    Ok(state.lsp.status(id, &path, &root))
+    off_main(app, move |app, state| {
+        if is_ssh_session(&state, id) {
+            return Ok(lsp::LspStatus::Unsupported);
+        }
+        if state.managed_lsp.is_consented(&server_id) {
+            state
+                .managed_lsp
+                .start_download(&server_id, managed_progress_emitter(app))?;
+        }
+        let (root, _ctx) = state
+            .files
+            .ensure(app, id, || resolve_files_root(&state, id))?;
+        Ok(state.lsp.status(id, &path, &root))
+    })
+    .await?
 }
 
 #[tauri::command]
-fn lsp_managed_use_mine(
-    state: State<'_, AppState>,
+async fn lsp_managed_use_mine(
+    app: AppHandle,
     server_id: String,
 ) -> Result<lsp::InstallHints, String> {
-    state
-        .managed_lsp
-        .record_decision(&server_id, lsp::managed::consent::Decision::UseMine)?;
-    Ok(state.lsp.install_hints(&server_id))
+    off_main(app, move |_app, state| {
+        state
+            .managed_lsp
+            .record_decision(&server_id, lsp::managed::consent::Decision::UseMine)?;
+        Ok(state.lsp.install_hints(&server_id))
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -2538,48 +5094,80 @@ fn lsp_close_doc(state: State<'_, AppState>, id: SessionId, path: String) {
     state.lsp.close_doc(id, &path);
 }
 
+/// Command síncrono do Tauri roda na main thread — a mesma que entrega
+/// teclado, pintura e eventos ao webview. Qualquer espera ali (subprocesso
+/// `git`/`ssh`/`docker`, pedido ao language server, varredura de disco)
+/// congela a janela inteira: foi assim que digitar no editor travava, com o
+/// completar esperando o server até 2,5 s. Trabalho que pode esperar roda
+/// aqui, numa thread de `spawn_blocking`; a guarda
+/// `blocking_commands_are_async` (testes deste arquivo) cobra isso.
+///
+/// O `State` sai do `AppHandle` dentro da tarefa: nada emprestado atravessa o
+/// `.await`. Join que falhou (pânico na tarefa) vira erro de texto.
+async fn off_main<T: Send + 'static>(
+    app: AppHandle,
+    f: impl FnOnce(&AppHandle, State<'_, AppState>) -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || f(&app, app.state::<AppState>()))
+        .await
+        .map_err(|e| format!("tarefa interrompida: {e}"))
+}
+
+/// [`off_main`] para quem não precisa do estado e responde vazio na falha.
+async fn blocking_or_default<T: Default + Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .unwrap_or_default()
+}
+
 #[tauri::command]
-fn lsp_completion(
-    state: State<'_, AppState>,
+async fn lsp_completion(
+    app: AppHandle,
     id: SessionId,
     path: String,
     line: u32,
     character: u32,
 ) -> Vec<lsp::CompletionItem> {
-    state.lsp.completion(id, &path, line, character)
+    let lsp = Arc::clone(&app.state::<AppState>().lsp);
+    blocking_or_default(move || lsp.completion(id, &path, line, character)).await
 }
 
 #[tauri::command]
-fn lsp_hover(
-    state: State<'_, AppState>,
+async fn lsp_hover(
+    app: AppHandle,
     id: SessionId,
     path: String,
     line: u32,
     character: u32,
 ) -> Option<lsp::Hover> {
-    state.lsp.hover(id, &path, line, character)
+    let lsp = Arc::clone(&app.state::<AppState>().lsp);
+    blocking_or_default(move || lsp.hover(id, &path, line, character)).await
 }
 
 #[tauri::command]
-fn lsp_definition(
-    state: State<'_, AppState>,
+async fn lsp_definition(
+    app: AppHandle,
     id: SessionId,
     path: String,
     line: u32,
     character: u32,
 ) -> Vec<lsp::LocationIpc> {
-    state.lsp.definition(id, &path, line, character)
+    let lsp = Arc::clone(&app.state::<AppState>().lsp);
+    blocking_or_default(move || lsp.definition(id, &path, line, character)).await
 }
 
 #[tauri::command]
-fn lsp_signature(
-    state: State<'_, AppState>,
+async fn lsp_signature(
+    app: AppHandle,
     id: SessionId,
     path: String,
     line: u32,
     character: u32,
 ) -> Option<lsp::SignatureHelp> {
-    state.lsp.signature(id, &path, line, character)
+    let lsp = Arc::clone(&app.state::<AppState>().lsp);
+    blocking_or_default(move || lsp.signature(id, &path, line, character)).await
 }
 
 #[tauri::command]
@@ -2593,13 +5181,6 @@ fn close_side_view(
         .layout
         .close_side_view(workspace_id)
         .map_err(|e| e.to_string())?;
-    if let Some(session) = previous
-        .as_deref()
-        .and_then(|v| v.strip_prefix(layout::VIEW_AGENTS_PREFIX))
-        .and_then(|s| s.parse::<SessionId>().ok())
-    {
-        state.subagents.disarm_panel(session);
-    }
     close_orphaned_files_panel(&state, previous, None);
     emit_layout(&app, &state);
     Ok(())
@@ -2674,6 +5255,58 @@ async fn worktree_commit(
 ) -> Result<(), String> {
     let ctx = session_repo_context(&state, id)?;
     worktree::ops::commit(&ctx.path, &message)
+}
+
+/// Mesmas regras do `worktree_commit`; recusa amend de commit já publicado
+/// (em qualquer ref remota) e, em sessão de worktree, do próprio base.
+#[tauri::command]
+async fn worktree_commit_amend(
+    state: State<'_, AppState>,
+    id: SessionId,
+    message: String,
+) -> Result<(), AppError> {
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    // Sessão de worktree: HEAD no base salvo na criação = nada da sessão.
+    let base = state
+        .sessions
+        .get(id)
+        .and_then(|s| s.worktree)
+        .map(|wt| wt.base_ref);
+    let path = ctx.path;
+    forge_blocking(move || worktree::ops::commit_amend(&path, &message, base.as_deref())).await
+}
+
+/// Rede por clique do usuário (como `session_fetch`), não ação automática.
+#[tauri::command]
+async fn worktree_pull(state: State<'_, AppState>, id: SessionId) -> Result<u64, AppError> {
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    let path = ctx.path;
+    forge_blocking(move || worktree::ops::pull(&path)).await
+}
+
+#[tauri::command]
+async fn worktree_hunk_action(
+    state: State<'_, AppState>,
+    id: SessionId,
+    path: String,
+    scope: worktree::diff::DiffScope,
+    hunk_index: usize,
+    header: String,
+    action: worktree::ops::HunkAction,
+) -> Result<(), AppError> {
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    forge_blocking(move || {
+        worktree::ops::hunk_action(
+            &ctx.path,
+            &ctx.base_ref,
+            &path,
+            scope,
+            hunk_index,
+            &header,
+            action,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2817,6 +5450,287 @@ async fn forge_workflow_jobs(
     let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
     let path = ctx.path;
     forge_blocking(move || forge::workflow_jobs(&path, run_id)).await
+}
+
+/// Log de um job (`gh run view --job <id> --log`), com teto e redação.
+#[tauri::command]
+async fn forge_run_log(
+    state: State<'_, AppState>,
+    id: SessionId,
+    job_id: u64,
+) -> Result<forge::RunLog, AppError> {
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    let path = ctx.path;
+    forge_blocking(move || forge::github::run_log(&path, job_id)).await
+}
+
+/// VERMELHO: só a UI chama, depois da confirmação (como `forge_pr_merge`).
+/// `gh run rerun` digitado por agente cai no classificador de aprovações.
+#[tauri::command]
+async fn forge_run_rerun(
+    state: State<'_, AppState>,
+    id: SessionId,
+    run_id: u64,
+    failed_only: bool,
+) -> Result<(), AppError> {
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    let path = ctx.path;
+    forge_blocking(move || forge::github::run_rerun(&path, run_id, failed_only)).await
+}
+
+/// Sessão do TYBA cujo worktree está na branch `head` do PR, no mesmo repo da
+/// sessão que perguntou. Nome de branch sozinho não basta: um fork pode criar
+/// uma `tyba/<slug>-<sufixo>` igual, então PR cujo head não é do próprio repo
+/// (`own_head`) nunca liga — e sem `repo_root` de quem pergunta também não.
+fn pr_session_link(
+    sessions: &[session::Session],
+    repo_root: Option<&std::path::Path>,
+    head: &str,
+    own_head: bool,
+) -> Option<forge::prs::PrSessionLink> {
+    let root = repo_root.filter(|_| own_head)?;
+    let s = sessions.iter().find(|s| {
+        s.worktree.as_ref().is_some_and(|wt| wt.branch == head)
+            && s.repo_root.as_deref() == Some(root)
+    })?;
+    let agent = match &s.kind {
+        session::SessionKind::Agent { runner } => Some(match runner {
+            session::AgentRunnerKind::ClaudeCode => "claude".to_string(),
+            session::AgentRunnerKind::Codex => "codex".to_string(),
+            session::AgentRunnerKind::Opencode => "opencode".to_string(),
+            session::AgentRunnerKind::Custom(name) => name.clone(),
+        }),
+        _ => None,
+    };
+    Some(forge::prs::PrSessionLink {
+        session: s.id,
+        title: s.title.clone(),
+        agent,
+    })
+}
+
+/// Mudou algo na forja depois de uma revalidação em segundo plano (SWR): a UI
+/// relê pelo cache. Payload: [`forge::prs::ForgeChange`].
+const EVENT_FORGE_CHANGED: &str = "forge://changed";
+
+fn forge_notify(app: AppHandle) -> forge::prs::Notify {
+    std::sync::Arc::new(move |change| {
+        let _ = app.emit(EVENT_FORGE_CHANGED, change);
+    })
+}
+
+/// Lista rica de PRs. `None` = a forja não tem lista rica (GitLab, sem `gh`).
+/// O vínculo com sessão é preenchido aqui, fora do cache da forja.
+#[tauri::command]
+async fn forge_pr_page(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+    filter: forge::prs::PrFilter,
+    fresh: bool,
+    limit: Option<u32>,
+) -> Result<Option<forge::prs::PrPage>, AppError> {
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    let repo_root = state.sessions.get(id).and_then(|s| s.repo_root);
+    let sessions = state.sessions.list();
+    let path = ctx.path;
+    let notify = forge_notify(app);
+    let mut page =
+        forge_blocking(move || forge::prs::page(&path, filter, limit, fresh, notify)).await?;
+    if let Some(page) = page.as_mut() {
+        for item in page.items.iter_mut().chain(page.recent_merged.iter_mut()) {
+            item.session =
+                pr_session_link(&sessions, repo_root.as_deref(), &item.head, item.own_head);
+        }
+    }
+    Ok(page)
+}
+
+#[tauri::command]
+async fn forge_pr_detail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+    number: u64,
+    fresh: bool,
+) -> Result<Option<forge::prs::PrDetail>, AppError> {
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    let repo_root = state.sessions.get(id).and_then(|s| s.repo_root);
+    let sessions = state.sessions.list();
+    let path = ctx.path;
+    let notify = forge_notify(app);
+    let mut detail =
+        forge_blocking(move || forge::prs::detail(&path, number, fresh, notify)).await?;
+    if let Some(detail) = detail.as_mut() {
+        detail.session = pr_session_link(
+            &sessions,
+            repo_root.as_deref(),
+            &detail.head,
+            detail.own_head,
+        );
+    }
+    Ok(detail)
+}
+
+/// VERMELHO: só a UI chama, depois da confirmação (como `forge_create_pr`).
+/// Agente não alcança command do Tauri; `gh pr review` digitado por agente cai
+/// no classificador de aprovações, que sempre pergunta.
+#[tauri::command]
+async fn forge_pr_review(
+    state: State<'_, AppState>,
+    id: SessionId,
+    number: u64,
+    event: forge::prs::PrReviewEvent,
+    body: String,
+    head_sha: String,
+) -> Result<(), AppError> {
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    let path = ctx.path;
+    forge_blocking(move || forge::prs::review(&path, number, event, &body, &head_sha)).await
+}
+
+/// VERMELHO: só a UI chama, depois da confirmação. Ver [`forge::prs::merge`].
+#[tauri::command]
+async fn forge_pr_merge(
+    state: State<'_, AppState>,
+    id: SessionId,
+    number: u64,
+    strategy: forge::prs::PrMergeStrategy,
+    head_sha: String,
+) -> Result<(), AppError> {
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    let path = ctx.path;
+    forge_blocking(move || forge::prs::merge(&path, number, strategy, &head_sha)).await
+}
+
+/// "Checkout" de um PR no checkout do próprio usuário, em HEAD destacado.
+/// Só a UI chama, depois da confirmação. Recusa árvore suja, o worktree de
+/// uma sessão e a pasta de outra sessão viva (lá o caminho é
+/// [`forge_pr_open_session`]). Ver `forge::local`.
+#[tauri::command]
+async fn forge_pr_checkout(
+    state: State<'_, AppState>,
+    id: SessionId,
+    number: u64,
+    head_sha: String,
+) -> Result<(), AppError> {
+    let session = state
+        .sessions
+        .get(id)
+        .ok_or_else(|| session_setup_error(format!("sessão não encontrada: {id}")))?;
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    let path = ctx.path;
+    if pr_checkout_in_worktree(&session, &path, &state.sessions.list()) {
+        return Err(AppError::new("forge.pr_checkout_in_worktree"));
+    }
+    forge_blocking(move || forge::local::checkout(&path, number, &head_sha)).await
+}
+
+/// O checkout cairia num worktree do TYBA: o da própria sessão ou, para um
+/// shell comum que entrou (`cd`) num worktree gerido — ou um shell de PR
+/// retomado depois de reiniciar, que perde o `worktree` —, o caminho do repo.
+/// Ou cairia debaixo de outra sessão viva: um agente in-place
+/// (`attach_agent_session`/`resume_agent_session`) trabalha na pasta do próprio
+/// usuário, que não é gerida, e trocar o checkout ali muda os arquivos sob ele.
+fn pr_checkout_in_worktree(
+    session: &Session,
+    repo_path: &std::path::Path,
+    sessions: &[Session],
+) -> bool {
+    if session.worktree.is_some() || worktree::is_managed(repo_path) {
+        return true;
+    }
+    let repo_path = repo::canonicalize_or(repo_path);
+    sessions.iter().any(|s| {
+        s.id != session.id
+            && !matches!(
+                s.status,
+                SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+            )
+            && s.worktree
+                .as_ref()
+                .is_some_and(|wt| repo::canonicalize_or(&wt.path).starts_with(&repo_path))
+    })
+}
+
+/// Sessão do TYBA que já abriu o PR `number` no repo `main` NESTE head: shell
+/// viva num worktree `tyba/pr/<n>-<8 hex>` (criado por [`forge_pr_open_session`])
+/// cujo `base_ref` é `head_sha`. Um PR que recebeu force-push depois ganha
+/// worktree novo, em vez de cair no antigo.
+fn pr_open_session(
+    sessions: &[session::Session],
+    main: &std::path::Path,
+    number: u64,
+    head_sha: &str,
+) -> Option<session::Session> {
+    sessions
+        .iter()
+        .find(|s| {
+            s.repo_root.as_deref() == Some(main)
+                && matches!(s.kind, SessionKind::Shell)
+                && !matches!(
+                    s.status,
+                    SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+                )
+                && s.worktree.as_ref().is_some_and(|wt| {
+                    worktree::is_pr_branch(&wt.branch, number)
+                        && wt.base_ref.eq_ignore_ascii_case(head_sha)
+                })
+        })
+        .cloned()
+}
+
+/// "Abrir no TYBA" para um PR sem sessão: busca o head do PR e abre uma sessão
+/// de shell num worktree NOVO e isolado, sem tocar no checkout do usuário. Se
+/// uma sessão já abriu este PR, devolve ela. Só a UI chama, depois da
+/// confirmação. Ver `forge::local`.
+#[tauri::command]
+async fn forge_pr_open_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+    number: u64,
+    head_sha: String,
+    cols: u16,
+    rows: u16,
+) -> Result<Session, AppError> {
+    let _ = wait_for_boot(Arc::clone(&state.boot)).await;
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    let path = ctx.path;
+    if let Ok(main) = worktree::main_repo_of(&path) {
+        let main = repo::canonicalize_or(&main);
+        if let Some(existing) = pr_open_session(&state.sessions.list(), &main, number, &head_sha) {
+            return Ok(existing);
+        }
+    }
+    let prepared =
+        forge_blocking(move || forge::local::open_worktree(&path, number, &head_sha)).await?;
+    let handle = app.clone();
+    // Sem `run_setup_if_consented`: o script de setup veio com o PR, não é o
+    // que o usuário consentiu.
+    state
+        .sessions
+        .create_shell_session(
+            app.clone(),
+            &state.pty_pool,
+            CreateSessionOpts {
+                kind: SessionKind::Shell,
+                title: Some(format!("PR #{number}")),
+                cwd: None,
+                cols,
+                rows,
+                worktree_task: None,
+                attach_existing: false,
+                shell: None,
+                inherit_cwd_from: None,
+                initial_prompt: None,
+                agent_model: None,
+                agent_command: None,
+                prepared_worktree: Some(prepared),
+            },
+            move |sid| session_exited(&handle, sid),
+        )
+        .map_err(|e| session_setup_error(e.to_string()))
 }
 
 /// Abre um arquivo do worktree como TEXTO — nunca "executa" o arquivo.
@@ -2990,9 +5904,10 @@ async fn suggest_commit_message(
     state: State<'_, AppState>,
     id: SessionId,
     agent: String,
+    lang: String,
 ) -> Result<String, AppError> {
     let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
-    agent::suggest::suggest_commit_message(&ctx.path, &agent)
+    agent::suggest::suggest_commit_message(&ctx.path, &agent, &lang)
 }
 
 #[tauri::command]
@@ -3039,6 +5954,200 @@ async fn session_branch_hunks(
     )
 }
 
+/// As árvores do turno `seq` da sessão, só enquanto ele for o último que
+/// fechou com diff.
+fn turn_trees(state: &AppState, id: SessionId, seq: u64) -> Result<agent::turn::TurnTrees, String> {
+    state
+        .sessions
+        .turns
+        .trees_of(id, seq)
+        .ok_or_else(|| "o diff deste turno não está mais disponível".to_string())
+}
+
+/// "Ver diff do turno": todos os arquivos que mudaram entre o prompt e o fim
+/// do último turno. Só lê as duas árvores guardadas; nada da pasta de agora.
+#[tauri::command]
+async fn session_turn_diff(
+    state: State<'_, AppState>,
+    id: SessionId,
+    seq: u64,
+) -> Result<Vec<worktree::diff::FileDiff>, String> {
+    turn_trees(&state, id, seq)?
+        .files(agent::turn::DIFF_MAX)
+        .ok_or_else(|| "não deu para ler o diff deste turno".to_string())
+}
+
+/// Os trechos de um arquivo do diff do último turno.
+#[tauri::command]
+async fn session_turn_hunks(
+    state: State<'_, AppState>,
+    id: SessionId,
+    seq: u64,
+    path: String,
+    old_path: Option<String>,
+) -> Result<worktree::diff::FileHunks, String> {
+    turn_trees(&state, id, seq)?
+        .file_hunks(&path, old_path.as_deref(), agent::turn::DIFF_MAX)
+        .ok_or_else(|| "não deu para ler o diff deste turno".to_string())
+}
+
+/// Uma página do histórico do repo da sessão (aba "git · histórico"). Tudo
+/// fora da main thread e do runtime (`off_main`): resolver o repo da sessão e
+/// o `log` esperam processo, e num repo grande são dezenas de ms.
+#[tauri::command]
+async fn repo_log(
+    app: AppHandle,
+    id: SessionId,
+    filter: worktree::log::LogFilter,
+    cursor: Option<worktree::log::LogCursor>,
+    limit: Option<usize>,
+) -> Result<worktree::log::LogPage, String> {
+    off_main(app, move |_, state| {
+        let ctx = session_repo_context(&state, id)?;
+        worktree::log::log_page(
+            &ctx.path,
+            &filter,
+            cursor.as_ref(),
+            limit.unwrap_or(worktree::log::PAGE_DEFAULT),
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn repo_commit_detail(
+    app: AppHandle,
+    id: SessionId,
+    sha: String,
+) -> Result<worktree::log::CommitDetail, String> {
+    off_main(app, move |_, state| {
+        let ctx = session_repo_context(&state, id)?;
+        worktree::log::commit_detail(&ctx.path, &sha)
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn repo_commit_hunks(
+    app: AppHandle,
+    id: SessionId,
+    sha: String,
+    path: String,
+    old_path: Option<String>,
+) -> Result<worktree::diff::FileHunks, String> {
+    off_main(app, move |_, state| {
+        let ctx = session_repo_context(&state, id)?;
+        worktree::log::commit_hunks(&ctx.path, &sha, &path, old_path.as_deref())
+    })
+    .await?
+}
+
+/// Checkout/cherry-pick/revert de um commit do histórico. Só a UI chama, por
+/// clique; árvore suja exige `allow_dirty` (a UI confirmou antes).
+#[tauri::command]
+async fn repo_commit_action(
+    app: AppHandle,
+    id: SessionId,
+    sha: String,
+    action: worktree::log::CommitAction,
+    allow_dirty: bool,
+) -> Result<(), AppError> {
+    off_main(app, move |_, state| {
+        let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+        worktree::log::apply_commit_action(&ctx.path, &sha, action, allow_dirty)
+    })
+    .await
+    .map_err(|e| AppError::new("history.failed").with("detail", e))?
+}
+
+#[tauri::command]
+async fn repo_log_stats(
+    app: AppHandle,
+    id: SessionId,
+    filter: worktree::log::LogFilter,
+) -> Result<worktree::log::LogStats, String> {
+    off_main(app, move |_, state| {
+        let ctx = session_repo_context(&state, id)?;
+        worktree::log::log_stats(&ctx.path, &filter)
+    })
+    .await?
+}
+
+/// Cria branch em `at` sem trocar de branch. Só a UI chama, por clique.
+#[tauri::command]
+async fn repo_branch_create(
+    state: State<'_, AppState>,
+    id: SessionId,
+    name: String,
+    at: String,
+) -> Result<(), AppError> {
+    let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
+    let path = ctx.path;
+    forge_blocking(move || worktree::branches::create(&path, &name, &at)).await
+}
+
+/// Grava o commit-graph (escreve no repo) — só por clique, depois da
+/// confirmação que diz isso.
+#[tauri::command]
+async fn repo_commit_graph_write(app: AppHandle, id: SessionId) -> Result<(), String> {
+    off_main(app, move |_, state| {
+        let ctx = session_repo_context(&state, id)?;
+        worktree::log::write_commit_graph(&ctx.path)
+    })
+    .await?
+}
+
+/// Lista de PRs do repo da sessão como ABA de conteúdo.
+#[tauri::command]
+async fn open_pr_list_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
+    off_main(app, move |app, state| {
+        session_repo_context(&state, id)?;
+        let ws = state.layout.workspace_of_session(id);
+        state
+            .layout
+            .open_content_tab(ws, &layout::pr_list_view(id))
+            .map_err(|e| e.to_string())?;
+        emit_layout(app, &state);
+        Ok(())
+    })
+    .await?
+}
+
+/// Um PR do repo da sessão como ABA de conteúdo.
+#[tauri::command]
+async fn open_pr_tab(app: AppHandle, id: SessionId, number: u64) -> Result<(), String> {
+    if number == 0 {
+        return Err("número de PR inválido".into());
+    }
+    off_main(app, move |app, state| {
+        session_repo_context(&state, id)?;
+        let ws = state.layout.workspace_of_session(id);
+        state
+            .layout
+            .open_content_tab(ws, &layout::pr_view(id, number))
+            .map_err(|e| e.to_string())?;
+        emit_layout(app, &state);
+        Ok(())
+    })
+    .await?
+}
+
+/// Histórico do repo da sessão como ABA de conteúdo.
+#[tauri::command]
+async fn open_git_log_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
+    off_main(app, move |app, state| {
+        session_repo_context(&state, id)?;
+        let ws = state.layout.workspace_of_session(id);
+        state
+            .layout
+            .open_content_tab(ws, &layout::git_log_view(id))
+            .map_err(|e| e.to_string())?;
+        emit_layout(app, &state);
+        Ok(())
+    })
+    .await?
+}
+
 fn known_worktree_paths(
     sessions: &SharedSessionManager,
 ) -> std::collections::HashSet<std::path::PathBuf> {
@@ -3054,70 +6163,217 @@ fn write_to_session(state: State<'_, AppState>, id: SessionId, data: String) -> 
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&data)
         .map_err(|e| e.to_string())?;
+    // Aba de host fora do ar (R2, decisão 4 do quadro): a tecla não chega a
+    // lugar nenhum nem fica guardada para depois — e não é erro.
+    if state.sessions.get(id).is_some_and(|s| {
+        matches!(s.kind, SessionKind::Remote { .. })
+            && s.connection != session::ConnectionState::Live
+    }) {
+        return Ok(());
+    }
+    state
+        .owner_input
+        .record(&id.to_string(), &bytes, approvals::now_ms());
     state.pty_pool.write(id, &bytes).map_err(|e| e.to_string())
+}
+
+/// O que um "Conectar" fez. Espelha `ConnectHostResult` em `ipc.ts`.
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ConnectHostResult {
+    /// Sessão nova, já num workspace próprio — ou, com `replaced`, no pane do
+    /// shell que ela substituiu.
+    Opened {
+        session: Session,
+        replaced: Option<crate::ssh::typed_swap::Replaced>,
+    },
+    /// Já havia uma conexão a este Host conectando: nada foi aberto e o foco
+    /// foi para o pane dela.
+    Existing { session: Session },
+    /// O pedido anterior ainda não tem sessão; este não abre nada.
+    AlreadyConnecting,
+}
+
+/// "Conectar" de um Host salvo: SSH Session + workspace, numa chamada só.
+///
+/// Idempotente por Host enquanto a conexão está em voo
+/// ([`crate::ssh::connect_gate`]): clique repetido não vira N sessões. Sessão a
+/// mais no mesmo Host continua possível pelos caminhos explícitos (nova aba,
+/// split, e "Conectar" de novo depois que a primeira logou), que não passam
+/// pelo portão ou já o encontram livre.
+#[tauri::command]
+async fn connect_host(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host_id: String,
+    replace: Option<SessionId>,
+) -> Result<ConnectHostResult, String> {
+    // O portão vem antes de qualquer `await`: é nessa janela que o segundo
+    // clique chegava.
+    let still_connecting = |id: SessionId| {
+        state
+            .sessions
+            .get(id)
+            .is_some_and(|s| s.connection == session::ConnectionState::Connecting)
+    };
+    let ticket = match state.connect_gate.begin(&host_id, still_connecting) {
+        Ok(ticket) => ticket,
+        Err(crate::ssh::connect_gate::InFlight::Starting) => {
+            return Ok(ConnectHostResult::AlreadyConnecting)
+        }
+        Err(crate::ssh::connect_gate::InFlight::Session(id)) => {
+            let Some(session) = state.sessions.get(id) else {
+                return Ok(ConnectHostResult::AlreadyConnecting);
+            };
+            if let Some(pane) = state.layout.pane_of_session(id) {
+                if state.layout.focus_pane(pane).is_ok() {
+                    emit_layout(&app, &state);
+                }
+            }
+            return Ok(ConnectHostResult::Existing { session });
+        }
+    };
+
+    let _ = wait_for_boot(Arc::clone(&state.boot)).await;
+
+    let host = state
+        .store
+        .load_hosts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|h| h.id == host_id)
+        .ok_or_else(|| {
+            crate::error::AppError::new("ssh.host_not_found")
+                .with("id", host_id.clone())
+                .json()
+        })?;
+    let group = match &host.group_id {
+        Some(gid) => state
+            .store
+            .load_host_groups()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|g| &g.id == gid)
+            .map(|g| g.name),
+        None => None,
+    };
+
+    // "Abrir como sessão TYBA" no aviso do `ssh` digitado: a sessão nova
+    // assume o pane do shell e o shell é encerrado (quadros 1A′–1D).
+    if let Some(old) = replace {
+        let kind = state.sessions.get(old).map(|s| s.kind);
+        let auto =
+            crate::ssh::typed_swap::check(kind.as_ref(), state.typed_seen.get(old).as_ref(), &host)
+                // Em JSON, para o front traduzir o código (`translateError`).
+                .map_err(|e| serde_json::to_string(&e).unwrap_or_else(|_| e.to_string()))?;
+        let session = open_ssh_session(&app, &state, &host, 100, 30)?;
+        if let Err(e) = crate::ssh::typed_swap::swap(&state.layout, old, session.id, |old| {
+            dispose_session_now(&app, &state, old)
+        }) {
+            state.sessions.dispose(&state.pty_pool, session.id);
+            return Err(e.to_string());
+        }
+        ticket.opened(session.id);
+        emit_layout(&app, &state);
+        run_setup_if_consented(&app, &state, &session);
+        let replaced = crate::ssh::typed_swap::Replaced {
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            auto,
+        };
+        return Ok(ConnectHostResult::Opened {
+            session,
+            replaced: Some(replaced),
+        });
+    }
+
+    let session = open_ssh_session(&app, &state, &host, 100, 30)?;
+    if let Err(e) = state.layout.create_workspace_tagged(
+        &host.alias,
+        None,
+        session.id,
+        layout::Tag {
+            lock_name: true,
+            color: host.color.clone(),
+            group,
+        },
+    ) {
+        // Sessão sem pane seria uma conexão ao Host que ninguém vê.
+        state.sessions.dispose(&state.pty_pool, session.id);
+        return Err(e.to_string());
+    }
+    ticket.opened(session.id);
+    emit_layout(&app, &state);
+    run_setup_if_consented(&app, &state, &session);
+    Ok(ConnectHostResult::Opened {
+        session,
+        replaced: None,
+    })
 }
 
 /// Abre um Host Group inteiro como **panes de um workspace só** — é o que dá
 /// sentido visual ao broadcast: digitar uma vez e conferir as N saídas lado a
 /// lado. Um workspace por host deixaria a rajada acontecendo fora da tela.
 #[tauri::command]
-fn connect_host_group(
+async fn connect_host_group(
     app: AppHandle,
-    state: State<'_, AppState>,
     host_ids: Vec<String>,
     name: String,
     color: Option<String>,
     group: Option<String>,
 ) -> Result<Vec<Session>, String> {
-    let hosts = state.store.load_hosts().map_err(|e| e.to_string())?;
-    let picked: Vec<_> = host_ids
-        .iter()
-        .filter_map(|id| hosts.iter().find(|h| &h.id == id))
-        .collect();
-    if picked.is_empty() {
-        return Err(crate::error::AppError::new("ssh.host_not_found").to_string());
-    }
-
-    let mut opened: Vec<Session> = Vec::new();
-    let mut last_pane: Option<layout::PaneId> = None;
-
-    for host in picked {
-        let session = open_ssh_session(&app, &state, host, 100, 30)?;
-
-        match last_pane {
-            None => {
-                state
-                    .layout
-                    .create_workspace_tagged(
-                        &name,
-                        None,
-                        session.id,
-                        layout::Tag {
-                            lock_name: true,
-                            color: color.clone(),
-                            group: group.clone(),
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-            Some(pane) => {
-                // Vertical: as saídas ficam lado a lado, que é o ponto de olhar
-                // N hosts ao mesmo tempo.
-                state
-                    .layout
-                    .split_pane(pane, layout::SplitKind::V, session.id)
-                    .map_err(|e| e.to_string())?;
-            }
+    off_main(app, move |app, state| {
+        let hosts = state.store.load_hosts().map_err(|e| e.to_string())?;
+        let picked: Vec<_> = host_ids
+            .iter()
+            .filter_map(|id| hosts.iter().find(|h| &h.id == id))
+            .collect();
+        if picked.is_empty() {
+            return Err(crate::error::AppError::new("ssh.host_not_found").json());
         }
-        last_pane = state.layout.pane_of_session(session.id);
-        opened.push(session);
-    }
-    emit_layout(&app, &state);
-    Ok(opened)
+
+        let mut opened: Vec<Session> = Vec::new();
+        let mut last_pane: Option<layout::PaneId> = None;
+
+        for host in picked {
+            let session = open_ssh_session(app, &state, host, 100, 30)?;
+
+            match last_pane {
+                None => {
+                    state
+                        .layout
+                        .create_workspace_tagged(
+                            &name,
+                            None,
+                            session.id,
+                            layout::Tag {
+                                lock_name: true,
+                                color: color.clone(),
+                                group: group.clone(),
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                Some(pane) => {
+                    // Vertical: as saídas ficam lado a lado, que é o ponto de olhar
+                    // N hosts ao mesmo tempo.
+                    state
+                        .layout
+                        .split_pane(pane, layout::SplitKind::V, session.id)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            last_pane = state.layout.pane_of_session(session.id);
+            opened.push(session);
+        }
+        emit_layout(app, &state);
+        Ok(opened)
+    })
+    .await?
 }
 
-/// Espelha tecla crua nos alvos. Sem gate de propósito: tecla não executa nada
-/// — o que executa é o Enter, e é lá que o core decide (ver [`broadcast_submit`]).
+/// Espelha tecla crua nos alvos. Sem classificação: tecla comum não executa
+/// nada. O que executa (Enter, quebra de linha colada, Ctrl-O) é recusado aqui,
+/// antes de qualquer PTY, e só sai pelo [`broadcast_submit`], onde o core decide.
 #[tauri::command]
 fn broadcast_write(
     state: State<'_, AppState>,
@@ -3127,6 +6383,9 @@ fn broadcast_write(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&data)
         .map_err(|e| e.to_string())?;
+    if !ssh::broadcast::write_allowed(&bytes) {
+        return Err(crate::error::AppError::new("broadcast.write_refused").json());
+    }
     // Falha de um alvo não pode sumir calada: a tecla ir para 1 de 3 hosts e o
     // app dizer "ok" é como o usuário descobre tarde que a rajada não foi.
     let mut failed = Vec::new();
@@ -3140,7 +6399,7 @@ fn broadcast_write(
     } else {
         Err(crate::error::AppError::new("broadcast.write_failed")
             .with("detail", failed.join("; "))
-            .to_string())
+            .json())
     }
 }
 
@@ -3153,8 +6412,9 @@ fn broadcast_submit(
     ids: Vec<SessionId>,
     command: String,
     confirmed: bool,
+    line_known: bool,
 ) -> Result<ssh::broadcast::BroadcastVerdict, String> {
-    let verdict = ssh::broadcast::decide(&command, ids.len(), confirmed);
+    let verdict = ssh::broadcast::decide(&command, ids.len(), confirmed, line_known);
     if let ssh::broadcast::BroadcastVerdict::Sent { .. } = verdict {
         for id in ids {
             let _ = state.pty_pool.write(id, b"\r");
@@ -3188,23 +6448,76 @@ fn submit_rich_input(
     text: String,
     submit: bool,
 ) -> Result<(), String> {
+    state
+        .owner_input
+        .record_rich(&id.to_string(), submit, approvals::now_ms());
+    inject_rich_input(&state, id, &text, submit)
+}
+
+/// A estratégia de envio do agente que lê o input da sessão e se a colagem
+/// de várias linhas chega inteira (bracketed paste ligado e usado por ela).
+fn rich_input_plan(
+    state: &AppState,
+    id: SessionId,
+) -> Result<(bool, agent::SubmitStrategy), String> {
     let bracketed = state
         .pty_pool
         .bracketed_paste(id)
         .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
+    // Um claude digitado num pane de shell é sessão `Shell`, mas quem lê o
+    // input é o agente: sem a estratégia dele (pausa entre a colagem e o
+    // Enter), o Claude Code engole o Enter e o prompt fica parado na caixa.
     let strategy = state
         .sessions
         .get(id)
-        .map(|s| agent::submit_strategy_for(&s.kind))
+        .map(|s| match (&s.kind, state.agent_prober.detected(id)) {
+            (SessionKind::Shell, Some(found)) => {
+                agent::submit_strategy_for(&SessionKind::Agent { runner: found.kind })
+            }
+            (kind, _) => agent::submit_strategy_for(kind),
+        })
         .unwrap_or_default();
-    let (normalized, _) = rich_input::normalize(&text);
-    let payload =
-        rich_input::plan_injection(&normalized, bracketed && strategy.use_bracketed_paste)?;
+    Ok((bracketed && strategy.use_bracketed_paste, strategy))
+}
+
+/// A colagem de várias linhas chega inteira nesta sessão (a conversa do
+/// Orbit vai numa linha só quando não).
+pub(crate) fn rich_input_pastes(state: &AppState, id: SessionId) -> Result<bool, String> {
+    rich_input_plan(state, id).map(|(pastes, _)| pastes)
+}
+
+/// Cola `text` no terminal da sessão e, com `submit`, envia — pela
+/// estratégia do agente que lê o input. É o input rico do dono e a entrega
+/// da conversa do Orbit (`orbit::run`).
+pub(crate) fn inject_rich_input(
+    state: &AppState,
+    id: SessionId,
+    text: &str,
+    submit: bool,
+) -> Result<(), String> {
+    inject_rich_input_guarded(state, id, text, submit, &|| Ok(()))
+}
+
+/// [`inject_rich_input`] com uma conferência (`guard`) feita logo antes de
+/// cada escrita, já com a vez de escrever: antes da colagem e de novo antes
+/// do Enter. A recusa antes da colagem não escreve nada; entre a colagem e o
+/// Enter, o texto fica no terminal sem Enter.
+pub(crate) fn inject_rich_input_guarded(
+    state: &AppState,
+    id: SessionId,
+    text: &str,
+    submit: bool,
+    guard: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let (pastes, strategy) = rich_input_plan(state, id)?;
+    let (normalized, _) = rich_input::normalize(text);
+    let payload = rich_input::plan_injection(&normalized, pastes)?;
     if payload.is_empty() {
         return Ok(());
     }
 
     let _submitting = state.rich_input_submit.lock();
+    guard()?;
     state
         .pty_pool
         .write(id, &payload)
@@ -3213,6 +6526,7 @@ fn submit_rich_input(
         if !strategy.delay.is_zero() {
             std::thread::sleep(strategy.delay);
         }
+        guard().map_err(|why| format!("{why} (o texto ficou colado no terminal, sem Enter)"))?;
         state
             .pty_pool
             .write(id, strategy.submit_bytes)
@@ -3238,10 +6552,13 @@ async fn session_remote_chips(
     let Some((host_id, alias, name)) = ssh_target(&state, id) else {
         return Ok(None);
     };
-    Ok(state
-        .host_queries
-        .get(&host_id, &alias)
-        .session_chips(id, &name))
+    // Três `exec` pelo ssh, em série: segundos num servidor distante. Fora do
+    // runtime async, como o docker remoto — senão a espera prende um worker que
+    // os outros comandos usam.
+    let query = state.host_queries.get(&host_id, &alias);
+    tauri::async_runtime::spawn_blocking(move || query.session_chips(id, &name))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// A integração daquela sessão, para a tela desenhar a linha do pane sem ter de
@@ -3276,11 +6593,21 @@ fn session_integration(
 /// desenha a faixa. Nada é instalado, interceptado ou bloqueado no servidor: a
 /// faixa diz que ali não há jaula nem inbox de aprovações, e é só o que ela faz.
 #[tauri::command]
-fn remote_agent_without_jail(state: State<'_, AppState>, id: SessionId, command: String) -> bool {
-    matches!(
+fn remote_agent_without_jail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+    command: String,
+) -> bool {
+    let agent = matches!(
         state.sessions.get(id).map(|s| s.kind),
         Some(SessionKind::Ssh { .. })
-    ) && rich_input::agent_matcher().matches(&command)
+    ) && rich_input::agent_matcher().matches(&command);
+    // A faixa do agente sem jaula precisa ser vista: o zoom não a esconde.
+    if agent {
+        reveal_for_owner(&app, id);
+    }
+    agent
 }
 
 #[tauri::command]
@@ -3302,16 +6629,19 @@ fn session_rel_path(state: State<'_, AppState>, id: SessionId, path: String) -> 
 }
 
 #[tauri::command]
-fn list_worktree_files(
-    state: State<'_, AppState>,
+async fn list_worktree_files(
+    app: AppHandle,
     id: SessionId,
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<String>, String> {
-    let cwd = session_cwd_of(&state, id)?;
-    state
-        .worktree_files
-        .files_for(&cwd, &query, limit.unwrap_or(50).min(500))
+    off_main(app, move |_app, state| {
+        let cwd = session_cwd_of(&state, id)?;
+        state
+            .worktree_files
+            .files_for(&cwd, &query, limit.unwrap_or(50).min(500))
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -3320,7 +6650,7 @@ async fn attach_session(
     window: tauri::Window,
     state: State<'_, AppState>,
     id: SessionId,
-) -> Result<(), String> {
+) -> Result<pty::PtyGrid, String> {
     state
         .pty_pool
         .attach(&app, window.label(), id)
@@ -3373,11 +6703,18 @@ fn session_mark_seen(app: AppHandle, state: State<'_, AppState>, id: SessionId) 
 
 #[tauri::command]
 fn dispose_session(app: AppHandle, state: State<'_, AppState>, id: SessionId) {
-    teardown_agent_session(&app, &state, id);
-    state.sessions.dispose(&state.pty_pool, id);
-    close_files_panel(&state, id);
-    let _ = state.layout.session_disposed(id);
+    dispose_session_now(&app, &state, id);
     emit_layout(&app, &state);
+}
+
+/// Encerra a sessão (o PTY morre com o process group, princípio 9) e tira dela
+/// tudo que o layout e os painéis guardavam.
+fn dispose_session_now(app: &AppHandle, state: &AppState, id: SessionId) {
+    teardown_agent_session(app, state, id);
+    state.sessions.dispose(&state.pty_pool, id);
+    state.typed_seen.forget(id);
+    close_files_panel(state, id);
+    let _ = state.layout.session_disposed(id);
 }
 
 #[tauri::command]
@@ -3441,7 +6778,14 @@ async fn boot_snapshot(state: State<'_, AppState>) -> Result<BootSnapshot, Strin
         // depois de a mensagem estar gravada (ver `BootGate::mark_failed`), então
         // ler o `ready` primeiro nunca devolve `true` com falha em branco.
         boot_failure: state.boot.failure(),
-        prefs: state.store.prefs().map_err(|e| e.to_string())?,
+        prefs: {
+            // As chaves do arquivo vêm do arquivo; o SQLite ainda pode ter a
+            // cópia de antes da migração, e ela não vale mais.
+            let mut prefs = state.store.prefs().map_err(|e| e.to_string())?;
+            prefs.retain(|k, _| !config::is_file_key(k));
+            prefs.extend(state.config.prefs());
+            prefs
+        },
         sessions: state.sessions.list(),
         layout: state.layout.state(),
     })
@@ -3659,6 +7003,10 @@ struct AppliedLaunchConfig {
 struct PrefillPayload {
     session_id: SessionId,
     prompt: String,
+    /// `true` só para slot de shell com `run_on_open` — ver
+    /// [`launch_config::Slot::submits_on_open`]. Agente nunca: o prompt chega
+    /// escrito, esperando o Enter do usuário.
+    submit: bool,
 }
 
 struct SlotSpawn<'a> {
@@ -3705,7 +7053,9 @@ async fn spawn_slot(
                 shell: None,
                 inherit_cwd_from: None,
                 initial_prompt: slot.initial_prompt.clone(),
-                opened_by_gate: false,
+                agent_model: slot.agent_model().map(str::to_string),
+                agent_command: None,
+                prepared_worktree: None,
             },
         )
         .await;
@@ -3753,7 +7103,9 @@ async fn spawn_slot(
             shell: None,
             inherit_cwd_from: None,
             initial_prompt: slot.initial_prompt.clone(),
-            opened_by_gate: false,
+            agent_model: slot.agent_model().map(str::to_string),
+            agent_command: None,
+            prepared_worktree: None,
         },
     )
     .await
@@ -3891,6 +7243,7 @@ async fn apply_launch_config(
                     prefills.push(PrefillPayload {
                         session_id: session.id,
                         prompt: prompt.clone(),
+                        submit: slot.submits_on_open(),
                     });
                 }
                 bindings.insert(slot.id, session.id);
@@ -3999,25 +7352,6 @@ fn create_workspace(
     Ok(id)
 }
 
-/// O painel de containers é singleton e o alvo dele muda: o workspace segue o
-/// que está na tela (nome, cor e grupo do host, ou "Docker" quando é local).
-/// Numa chamada só — nome/cor/grupo em três round-trips fazem a sidebar piscar.
-#[tauri::command]
-fn tag_workspace(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: layout::WorkspaceId,
-    name: String,
-    tag: WorkspaceTag,
-) -> Result<(), String> {
-    state
-        .layout
-        .tag_workspace(id, &name, tag.into())
-        .map_err(|e| e.to_string())?;
-    emit_layout(&app, &state);
-    Ok(())
-}
-
 #[derive(Debug, serde::Deserialize)]
 struct WorkspaceTag {
     #[serde(default)]
@@ -4044,6 +7378,7 @@ fn close_workspace(
     state: State<'_, AppState>,
     id: layout::WorkspaceId,
 ) -> Result<(), String> {
+    refuse_closing_elsewhere(&state, |s| state.layout.workspace_of_session(s) == Some(id))?;
     let bound = state
         .layout
         .close_workspace(id)
@@ -4084,7 +7419,19 @@ fn create_tab(
 
 #[tauri::command]
 fn close_tab(app: AppHandle, state: State<'_, AppState>, id: layout::TabId) -> Result<(), String> {
+    let view = state
+        .layout
+        .state()
+        .workspaces
+        .iter()
+        .flat_map(|w| w.tabs.iter())
+        .find(|t| t.id == id)
+        .and_then(|t| t.view.clone());
+    refuse_closing_elsewhere(&state, |s| state.layout.tab_of_session(s) == Some(id))?;
     let bound = state.layout.close_tab(id).map_err(|e| e.to_string())?;
+    if let Some(view) = view {
+        release_content_view(&state, &view);
+    }
     dispose_shells(&state, &bound);
     emit_layout(&app, &state);
     Ok(())
@@ -4095,9 +7442,25 @@ fn reconnect_ssh(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> R
     let session = state
         .sessions
         .get(id)
-        .ok_or_else(|| crate::error::AppError::new("ssh.session_not_found").to_string())?;
+        .ok_or_else(|| crate::error::AppError::new("ssh.session_not_found").json())?;
+    // A aba de host (R2 5c): no meio da espera, sonda já; depois do prazo,
+    // um ciclo novo.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if matches!(session.kind, SessionKind::Remote { .. }) {
+        // O dono pediu: a sessão aberta em outro TYBA anexa também.
+        if let Some(dropped) = app.try_state::<DroppedOnHost>() {
+            if let Some(entry) = dropped.0.lock().get_mut(&id) {
+                entry.boot = false;
+            }
+        }
+        let now = std::time::Instant::now();
+        if let Some((cycle, decision)) = apply_back(&app, id, None, |b| b.retry(now)) {
+            conduct_back(app.clone(), id, cycle, decision);
+        }
+        return Ok(());
+    }
     if !matches!(session.kind, SessionKind::Ssh { .. }) {
-        return Err(crate::error::AppError::new("ssh.not_an_ssh_session").to_string());
+        return Err(crate::error::AppError::new("ssh.not_an_ssh_session").json());
     }
     // O canal SFTP do painel morreu com a conexão anterior; derruba o painel
     // (teardown unificado) para a próxima operação reconstruí-lo sobre a conexão
@@ -4153,11 +7516,13 @@ fn set_workspace_group(
     Ok(())
 }
 
+/// Async **de propósito**: criar janela em command síncrono trava no Windows
+/// (o build espera a main thread, que está presa no próprio command).
 #[tauri::command]
-fn new_window(app: AppHandle) -> Result<(), String> {
+async fn new_window(app: AppHandle) -> Result<(), String> {
     let label = format!("tyba-{}", uuid::Uuid::new_v4().simple());
     let builder = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::default())
-        .title("Tyba")
+        .title(profile::product_name(app.config()))
         .inner_size(1100.0, 720.0);
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -4165,21 +7530,53 @@ fn new_window(app: AppHandle) -> Result<(), String> {
         .hidden_title(true);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.decorations(false);
+    #[cfg(target_os = "macos")]
     builder.build().map_err(|e| e.to_string())?;
+    // Fora do macOS o ícone mora em cada janela: a nova nasce com o do bundle.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let window = builder.build().map_err(|e| e.to_string())?;
+        let icon = app_icon::current(&app.state::<AppState>().config);
+        app_icon::apply_to_window(&window, icon);
+    }
     Ok(())
 }
 
+/// O id do ícone do app em vigor (Configurações → Aparência).
 #[tauri::command]
-fn list_editors() -> Vec<editor::Editor> {
-    editor::detect()
+fn get_app_icon(state: State<'_, AppState>) -> &'static str {
+    state.config.app_icon()
+}
+
+/// Troca o ícone do app: só um id da lista embutida, nunca um caminho. Grava
+/// no `config.toml`; quem aplica é o ouvinte do `config::EVENT_APP_ICON`
+/// ([`app_icon::follow_config`]), o mesmo da edição na mão.
+#[tauri::command]
+fn set_app_icon(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let icon = app_icon::AppIcon::from_id(&id).ok_or("ícone desconhecido")?;
+    match state.config.set_app_icon(icon.id()) {
+        Ok(changes) => {
+            emit_config_changes(&app, &state.config, &state.themes, changes);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = app.emit(config::EVENT_WARNINGS, vec![e.clone()]);
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+async fn list_editors() -> Vec<editor::Editor> {
+    blocking_or_default(editor::detect).await
 }
 
 /// Shells que o usuário pode escolher ao abrir uma sessão. No Windows: PowerShell
 /// 7, Windows PowerShell, Prompt de Comando e cada distro WSL instalada. Fora do
 /// Windows: uma entrada com o `$SHELL` do usuário.
 #[tauri::command]
-fn list_shells() -> Vec<session::ShellOption> {
-    session::available_shells()
+async fn list_shells() -> Vec<session::ShellOption> {
+    blocking_or_default(session::available_shells).await
 }
 
 #[tauri::command]
@@ -4187,18 +7584,100 @@ async fn get_pref(state: State<'_, AppState>, key: String) -> Result<Option<Stri
     if !key.starts_with("pref.") {
         return Err("chave de preferência inválida".into());
     }
+    if config::is_file_key(&key) {
+        return Ok(state.config.get(&key));
+    }
     state.store.get_setting(&key).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn set_pref(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
+async fn set_pref(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    key: String,
+    value: String,
+) -> Result<(), String> {
     if !key.starts_with("pref.") {
         return Err("chave de preferência inválida".into());
+    }
+    if config::is_file_key(&key) {
+        return match state.config.set(&key, &value) {
+            Ok(changes) => {
+                emit_config_changes(&app, &state.config, &state.themes, changes);
+                Ok(())
+            }
+            Err(e) => {
+                // O front engole o erro do `set_pref` (`.catch(() => {})`):
+                // sem o aviso, a mudança sumiria em silêncio.
+                let _ = app.emit(config::EVENT_WARNINGS, vec![e.clone()]);
+                Err(e)
+            }
+        };
     }
     state
         .store
         .set_setting(&key, &value)
         .map_err(|e| e.to_string())
+}
+
+/// Avisos do `~/.tyba/config.toml` vigentes agora. Segunda via do
+/// `config://warnings`, que no arranque sai antes de o front ouvir.
+#[tauri::command]
+fn config_warnings(state: State<'_, AppState>) -> Vec<String> {
+    let mut warnings = state.config.warnings();
+    warnings.extend(state.themes.slot_warnings());
+    warnings.extend(state.themes.rename_warnings());
+    warnings
+}
+
+/// Publica o que um reload ou uma gravação do `config.toml` mudou: o tema pelo
+/// evento de sempre, as prefs e os avisos pelos do [`config`].
+fn emit_config_changes(
+    app: &AppHandle,
+    config: &config::SharedConfig,
+    themes: &theme::SharedThemes,
+    changes: config::Changes,
+) {
+    if changes.theme {
+        themes.emit(app);
+    }
+    if changes.prefs {
+        let _ = app.emit(config::EVENT_PREFS, config.prefs());
+    }
+    if changes.app_icon {
+        let _ = app.emit(config::EVENT_APP_ICON, config.app_icon());
+    }
+    if let Some(warnings) = changes.warnings {
+        let _ = app.emit(config::EVENT_WARNINGS, warnings);
+    }
+    if changes.theme {
+        let slots = themes.slot_warnings();
+        if !slots.is_empty() {
+            let _ = app.emit(config::EVENT_WARNINGS, slots);
+        }
+    }
+}
+
+/// Fim de `set_theme_mode`/`set_theme_slot`: o tema já foi emitido pelo
+/// [`theme::ThemeManager`]; aqui sai o resto do que a gravação mudou, e a falha
+/// vira aviso — o front engole o erro do comando.
+fn finish_theme_set(
+    app: &AppHandle,
+    state: &AppState,
+    result: Result<config::Changes, theme::ThemeError>,
+) -> Result<(), String> {
+    match result {
+        Ok(mut changes) => {
+            changes.theme = false;
+            emit_config_changes(app, &state.config, &state.themes, changes);
+            Ok(())
+        }
+        Err(e) => {
+            let e = e.to_string();
+            let _ = app.emit(config::EVENT_WARNINGS, vec![e.clone()]);
+            Err(e)
+        }
+    }
 }
 
 /// Review r1 (v0.6.2), MAJOR: o front chama isto quando o toast de
@@ -4260,6 +7739,98 @@ fn update_dismiss(state: State<'_, AppState>, version: String) -> Result<(), Str
     update::dismiss(&state.store, &version)
 }
 
+/// Fatia 5: os pedidos de permissão em aberto (o card "pedindo algo"), mais
+/// antigo primeiro. A mesma lista sai em `agent://asks` a cada mudança.
+#[tauri::command]
+fn agent_asks() -> Vec<agent::asking::Ask> {
+    agent::asking::book().list()
+}
+
+/// Fatia 5: o dono dispensou o card. O pedido segue aberto no prompt do
+/// agente; só o card some.
+#[tauri::command]
+fn dismiss_ask(app: AppHandle, id: SessionId) {
+    agent::asking::clear(&app, id);
+}
+
+/// Proposta 12: a fila de prompts da sessão (só memória). O mesmo estado sai
+/// em `prompt-queue://changed` a cada mudança.
+#[tauri::command]
+async fn prompt_queue_list(id: SessionId) -> agent::prompt_queue::QueueState {
+    agent::prompt_queue::book().state(id)
+}
+
+/// Enfileira um prompt. Com o agente parado (status `Idle`, que só vem de
+/// hook), ele sai na hora; senão espera o fim do turno.
+#[tauri::command]
+async fn prompt_queue_enqueue(app: AppHandle, id: SessionId, text: String) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("prompt vazio".into());
+    }
+    off_main(app, move |app, state| {
+        let session = state
+            .sessions
+            .get(id)
+            .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
+        if !matches!(session.kind, SessionKind::Agent { .. } | SessionKind::Shell) {
+            return Err("fila de prompts só em sessão de agente ou pane local".into());
+        }
+        let idle = matches!(session.status, SessionStatus::Idle { .. });
+        let outcome = agent::prompt_queue::book().enqueue(id, idle, text);
+        agent::prompt_queue::apply(app, id, outcome);
+        Ok(())
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn prompt_queue_remove(app: AppHandle, id: SessionId, prompt_id: uuid::Uuid) {
+    let outcome = agent::prompt_queue::book().remove(id, prompt_id);
+    agent::prompt_queue::apply(&app, id, outcome);
+}
+
+/// `order`: todos os ids da fila, na ordem nova.
+#[tauri::command]
+async fn prompt_queue_reorder(
+    app: AppHandle,
+    id: SessionId,
+    order: Vec<uuid::Uuid>,
+) -> Result<(), String> {
+    let outcome = agent::prompt_queue::book().reorder(id, &order)?;
+    agent::prompt_queue::apply(&app, id, outcome);
+    Ok(())
+}
+
+#[tauri::command]
+async fn prompt_queue_pause(app: AppHandle, id: SessionId) {
+    let outcome = agent::prompt_queue::book().pause(id);
+    agent::prompt_queue::apply(&app, id, outcome);
+}
+
+/// Tira a pausa (da pessoa ou automática). Só manda o próximo se o agente
+/// está parado; senão espera o fim do turno.
+#[tauri::command]
+async fn prompt_queue_resume(app: AppHandle, id: SessionId) {
+    let outcome = agent::prompt_queue::book().resume(id);
+    agent::prompt_queue::apply(&app, id, outcome);
+}
+
+#[tauri::command]
+async fn prompt_queue_clear(app: AppHandle, id: SessionId) {
+    let outcome = agent::prompt_queue::book().clear(id);
+    agent::prompt_queue::apply(&app, id, outcome);
+}
+
+/// Fatia 5: o "Ir" do card de pedido — workspace, aba e pane da sessão. Só
+/// por clique; o foco da janela nunca troca de pane sozinho.
+#[tauri::command]
+fn focus_session(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> Result<(), String> {
+    if state.layout.focus_session(id).map_err(|e| e.to_string())? {
+        emit_layout(&app, &state);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn activate_tab(
     app: AppHandle,
@@ -4319,16 +7890,22 @@ fn close_pane(
     state: State<'_, AppState>,
     pane_id: layout::PaneId,
 ) -> Result<(), String> {
-    let viewer_session = state.layout.agent_viewer_session(pane_id);
+    close_pane_now(&app, &state, pane_id)
+}
+
+/// O × do pane: o do app e o do `tyba close`.
+fn close_pane_now(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    pane_id: layout::PaneId,
+) -> Result<(), String> {
+    refuse_closing_elsewhere(state, |s| state.layout.pane_of_session(s) == Some(pane_id))?;
     let unbound = state
         .layout
         .close_pane(pane_id)
         .map_err(|e| e.to_string())?;
-    match viewer_session {
-        Some(session) => state.subagents.disarm_viewer(session),
-        None => dispose_shells(&state, &unbound),
-    }
-    emit_layout(&app, &state);
+    dispose_shells(state, &unbound);
+    emit_layout(app, state);
     Ok(())
 }
 
@@ -4344,6 +7921,126 @@ fn focus_pane(
         .map_err(|e| e.to_string())?;
     emit_layout(&app, &state);
     Ok(())
+}
+
+/// O erro de arrumar panes como a tela o lê: código estável para o que ela
+/// trata (o aviso de "último pane da sessão"), o texto do core no resto.
+fn layout_ui_error(e: layout::LayoutError) -> crate::error::AppError {
+    match e {
+        layout::LayoutError::LastPaneOfWorkspace(_) => {
+            crate::error::AppError::new("layout.last_pane_of_workspace")
+        }
+        layout::LayoutError::NotASplit(_) => crate::error::AppError::new("layout.not_a_split"),
+        other => crate::error::AppError::new("layout.failed").with("detail", other.to_string()),
+    }
+}
+
+/// Maximiza o pane na aba (ou desfaz). Devolve se ficou com zoom.
+#[tauri::command]
+fn toggle_pane_zoom(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: layout::PaneId,
+) -> Result<bool, crate::error::AppError> {
+    let zoomed = state.layout.toggle_zoom(pane_id).map_err(layout_ui_error)?;
+    emit_layout(&app, &state);
+    Ok(zoomed)
+}
+
+/// Troca dois panes de lugar, sem mexer no foco.
+#[tauri::command]
+fn swap_panes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    a: layout::PaneId,
+    b: layout::PaneId,
+) -> Result<(), crate::error::AppError> {
+    state.layout.swap_panes(a, b).map_err(layout_ui_error)?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Troca o pane com o vizinho daquele lado (sem lado: o primeiro que houver);
+/// `null` sem vizinho.
+#[tauri::command]
+fn swap_pane_with_neighbor(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: layout::PaneId,
+    direction: Option<layout::arrange::Direction>,
+) -> Result<Option<layout::PaneId>, crate::error::AppError> {
+    let other = state
+        .layout
+        .swap_with_neighbor(pane_id, direction)
+        .map_err(layout_ui_error)?;
+    if other.is_some() {
+        emit_layout(&app, &state);
+    }
+    Ok(other)
+}
+
+/// Leva o pane para um lado de `anchor_id`, com a sessão de sempre.
+#[tauri::command]
+fn move_pane(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: layout::PaneId,
+    anchor_id: layout::PaneId,
+    side: layout::arrange::Direction,
+    share: Option<f64>,
+) -> Result<(), crate::error::AppError> {
+    state
+        .layout
+        .move_pane(pane_id, anchor_id, side, share)
+        .map_err(layout_ui_error)?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Leva o pane para outra aba (`tab_id`) ou para uma aba nova (`null`).
+#[tauri::command]
+fn move_pane_to_tab(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: layout::PaneId,
+    tab_id: Option<layout::TabId>,
+) -> Result<(), crate::error::AppError> {
+    state
+        .layout
+        .move_pane_to_tab(pane_id, tab_id)
+        .map_err(layout_ui_error)?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Foca o vizinho do pane com foco na direção pedida; `null` sem vizinho.
+#[tauri::command]
+fn focus_direction(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    direction: layout::arrange::Direction,
+) -> Result<Option<layout::PaneId>, String> {
+    let to = state
+        .layout
+        .focus_direction(direction)
+        .map_err(|e| e.to_string())?;
+    if to.is_some() {
+        emit_layout(&app, &state);
+    }
+    Ok(to)
+}
+
+/// Volta ao pane que tinha o foco antes; `null` sem histórico.
+#[tauri::command]
+fn focus_back(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<layout::PaneId>, String> {
+    let to = state.layout.focus_back().map_err(|e| e.to_string())?;
+    if to.is_some() {
+        emit_layout(&app, &state);
+    }
+    Ok(to)
 }
 
 #[tauri::command]
@@ -4412,6 +8109,10 @@ async fn docker_list_containers(
     .await?
 }
 
+/// `bash` se o container tiver (sem rc: o `/etc/bash.bashrc` do Debian
+/// sobrescreveria o prompt), senão `sh`. O prompt é o marcador azul do container.
+const CONTAINER_SHELL_SCRIPT: &str = "if command -v bash >/dev/null 2>&1; then export PS1='\\[\\e[34m\\]'\"$TYBA_CTR\"' ❯\\[\\e[0m\\] '; exec bash --norc -i; else export PS1=\"$(printf '\\033[34m')$TYBA_CTR ❯$(printf '\\033[0m') \"; exec sh -i; fi";
+
 fn open_container_tab(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -4421,7 +8122,7 @@ fn open_container_tab(
 ) -> Result<(), String> {
     let name = state
         .docker
-        .container_name(container_id)
+        .ensure_known(container_id, host)
         .map_err(|e| e.to_string())?;
 
     if let Some(existing) = state.docker.tab_session(container_id, tab) {
@@ -4447,49 +8148,20 @@ fn open_container_tab(
             .find(|h| h.alias == alias)?;
         Some(host)
     });
-    let workspace_id = match &remote {
-        Some(_) => None,
-        None => Some(state.layout.docker_workspace().map_err(|e| e.to_string())?),
+    // A aba nasce ao lado das do workspace em uso; sem workspace ativo, no
+    // workspace do Docker.
+    let active = state.layout.state().active_workspace;
+    let workspace_id = match (&remote, active) {
+        (Some(_), _) => None,
+        (None, Some(ws)) => Some(ws),
+        (None, None) => Some(state.layout.docker_workspace().map_err(|e| e.to_string())?),
     };
 
     if let Some(alias) = host {
         crate::ssh::command::require_session_if_password(alias).map_err(|e| e.to_string())?;
     }
     let bin = docker::docker_bin().ok_or("binário docker não encontrado")?;
-    let (args, title) = match tab {
-        docker::ContainerTab::Logs => (
-            vec![
-                "logs".to_string(),
-                "-f".to_string(),
-                "--tail".to_string(),
-                "200".to_string(),
-                container_id.to_string(),
-            ],
-            format!("logs: {name}"),
-        ),
-        docker::ContainerTab::Shell => (
-            vec![
-                "exec".to_string(),
-                "-it".to_string(),
-                container_id.to_string(),
-                "sh".to_string(),
-                "-c".to_string(),
-                "command -v bash >/dev/null && exec bash || exec sh".to_string(),
-            ],
-            format!("sh: {name}"),
-        ),
-    };
-
-    // `-H` é flag global do docker e vem antes do subcomando: evita carregar
-    // env pelo spawn e deixa o alvo explícito na própria linha de comando.
-    let args = match docker::docker_host_env(host) {
-        Some(target) => {
-            let mut with_host = vec!["-H".to_string(), target];
-            with_host.extend(args);
-            with_host
-        }
-        None => args,
-    };
+    let (args, title) = container_command(container_id, tab, &name, host)?;
 
     let session = match &remote {
         // Container do host tem workspace próprio: `create_tab` sem alvo cai no
@@ -4505,6 +8177,7 @@ fn open_container_tab(
                     &state.pty_pool,
                     bin.as_path(),
                     &args,
+                    &[],
                     title.clone(),
                     None,
                     100,
@@ -4513,6 +8186,8 @@ fn open_container_tab(
                         host_id: Some(h.id.clone()),
                         container_id: container_id.to_string(),
                     },
+                    crate::session::SessionOwner::Grid,
+                    None,
                     move |id| session_exited(&handle, id),
                 )
                 .map_err(|e| e.to_string())?;
@@ -4560,6 +8235,60 @@ fn open_container_tab(
     Ok(())
 }
 
+/// Linha de comando do `docker` para a aba/tela de container: `logs -f` ou o
+/// `exec -it … sh` do shell, já com `-H` do host remoto. Devolve (args, título).
+fn container_command(
+    container_id: &str,
+    tab: docker::ContainerTab,
+    name: &str,
+    host: Option<&str>,
+) -> Result<(Vec<String>, String), String> {
+    let (args, title) = match tab {
+        docker::ContainerTab::Logs => (
+            vec![
+                "logs".to_string(),
+                "-f".to_string(),
+                "--tail".to_string(),
+                "200".to_string(),
+                container_id.to_string(),
+            ],
+            format!("logs: {name}"),
+        ),
+        docker::ContainerTab::Shell | docker::ContainerTab::ScreenShell => (
+            vec![
+                "exec".to_string(),
+                "-it".to_string(),
+                // O nome vai por env, nunca interpolado no script: o prompt
+                // azul diz "isto é o container" sem abrir porta para injeção.
+                "-e".to_string(),
+                format!(
+                    "TYBA_CTR={}",
+                    name.chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || "_.-".contains(*c))
+                        .collect::<String>()
+                ),
+                container_id.to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                CONTAINER_SHELL_SCRIPT.to_string(),
+            ],
+            format!("sh: {name}"),
+        ),
+    };
+
+    // `-H` é flag global do docker e vem antes do subcomando: evita carregar
+    // env pelo spawn e deixa o alvo explícito na própria linha de comando.
+    let args = match docker::docker_host_env(host).map_err(|e| e.to_string())? {
+        Some(target) => {
+            let mut with_host = vec!["-H".to_string(), target];
+            with_host.extend(args);
+            with_host
+        }
+        None => args,
+    };
+    Ok((args, title))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_tab_session(
     app: &AppHandle,
@@ -4580,11 +8309,14 @@ fn spawn_tab_session(
             &state.pty_pool,
             program,
             args,
+            &[],
             title,
             cwd,
             100,
             30,
             kind,
+            crate::session::SessionOwner::Grid,
+            None,
             move |id| session_exited(&handle, id),
         )
         .map_err(|e| e.to_string())?;
@@ -4603,36 +8335,1082 @@ fn spawn_tab_session(
     Ok(session.id)
 }
 
+#[derive(serde::Serialize)]
+struct EditorTabOpened {
+    session: SessionId,
+    rel: String,
+    view: String,
+}
+
+/// Abre (ou foca) um arquivo na tela de Arquivos da sessão — todo "abrir
+/// arquivo" do app cai aqui (telas-cheias). `path` pode ser absoluto (link de
+/// log já mapeado para o host) ou relativo à raiz/repo da sessão. Sem
+/// `session`, tenta as sessões do workspace ativo, da em foco para as demais.
+/// `preview`: aba em pré-visualização (clique simples na árvore).
 #[tauri::command]
-fn docker_open_logs(
+async fn open_editor_tab(
     app: AppHandle,
     state: State<'_, AppState>,
-    container_id: String,
-    host: Option<String>,
+    session: Option<SessionId>,
+    path: String,
+    preview: Option<bool>,
+) -> Result<EditorTabOpened, String> {
+    let candidates = match session {
+        Some(s) => vec![s],
+        None => state.layout.active_sessions(),
+    };
+    open_in_files_screen(&app, &state, candidates, &path, preview.unwrap_or(false)).await
+}
+
+/// O corpo de `open_editor_tab`: a primeira sessão de `candidates` cuja raiz
+/// contém `path` recebe o arquivo na tela de Arquivos.
+async fn open_in_files_screen(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    candidates: Vec<SessionId>,
+    path: &str,
+    preview: bool,
+) -> Result<EditorTabOpened, String> {
+    let mut last_err = "nenhuma sessão para abrir o arquivo".to_string();
+    for sid in candidates {
+        let (root, remote) = match remote_target(state, sid) {
+            Some(t) => {
+                let (rf, alias, tmux) = t?;
+                let root = open_remote_panel(rf, sid, alias, tmux).await?.info().root;
+                (std::path::PathBuf::from(root), true)
+            }
+            None => match state
+                .files
+                .ensure(app, sid, || resolve_files_root(state, sid))
+            {
+                Ok((root, _)) => (root, false),
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            },
+        };
+        let repo_root = if remote {
+            None
+        } else {
+            files::find_repo_root(&root)
+        };
+        match files::editor_rel_path(&root, repo_root.as_deref(), path, |p| remote || p.is_file()) {
+            Ok(rel) => {
+                let view = layout::editor_view(sid, &rel);
+                let files_view = layout::files_view(sid);
+                let previous = session_side_view(state, sid);
+                state
+                    .layout
+                    .open_file_screen(sid, &view, preview)
+                    .map_err(|e| e.to_string())?;
+                close_orphaned_files_panel(state, previous, Some(&files_view));
+                emit_layout(app, state);
+                return Ok(EditorTabOpened {
+                    session: sid,
+                    rel,
+                    view,
+                });
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Foca uma aba interna da tela de Arquivos.
+#[tauri::command]
+fn files_screen_activate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    view: String,
 ) -> Result<(), String> {
-    open_container_tab(
-        &app,
-        &state,
-        &container_id,
-        docker::ContainerTab::Logs,
-        host.as_deref(),
-    )
+    let changed = state
+        .layout
+        .with_screens(workspace, |s| s.files.activate(&view))
+        .map_err(|e| e.to_string())?;
+    if changed {
+        emit_layout(&app, &state);
+    }
+    Ok(())
+}
+
+/// Tira a aba da pré-visualização (o buffer ficou sujo, duplo clique).
+#[tauri::command]
+fn files_screen_pin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    view: String,
+) -> Result<(), String> {
+    let changed = state
+        .layout
+        .with_screens(workspace, |s| s.files.pin(&view))
+        .map_err(|e| e.to_string())?;
+    if changed {
+        emit_layout(&app, &state);
+    }
+    Ok(())
+}
+
+/// Fecha uma aba interna da tela de Arquivos. Sem aba nem tela da sessão, o
+/// watcher e o LSP dela são soltos.
+#[tauri::command]
+fn files_screen_close(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    view: String,
+) -> Result<(), String> {
+    state
+        .layout
+        .with_screens(workspace, |s| s.files.close(&view))
+        .map_err(|e| e.to_string())?;
+    if let Some(session) = layout::editor_view_session(&view) {
+        let screen_open = state
+            .layout
+            .state()
+            .workspaces
+            .iter()
+            .any(|w| w.side_view.as_deref() == Some(layout::files_view(session).as_str()));
+        if !screen_open && !state.layout.has_editor_tabs(session) {
+            close_files_panel(&state, session);
+        }
+    }
+    emit_layout(&app, &state);
+    Ok(())
 }
 
 #[tauri::command]
-fn docker_open_shell(
+fn files_screen_section(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    section: layout::screens::FilesSection,
+) -> Result<(), String> {
+    state
+        .layout
+        .with_screens(workspace, |s| s.files.section = section)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// "Buscar no projeto": texto nos arquivos rastreados da sessão (`git grep`).
+/// Sessão remota ainda não tem.
+#[tauri::command]
+async fn files_grep(
+    app: AppHandle,
+    id: SessionId,
+    query: String,
+    limit: Option<usize>,
+) -> Result<files::grep::GrepOutcome, crate::error::AppError> {
+    let cap = limit.unwrap_or(200).min(1000);
+    off_main(app, move |app, state| {
+        if remote_target(&state, id).is_some() {
+            return Err(crate::error::AppError::new("files.grep_remote"));
+        }
+        let (root, _) = state
+            .files
+            .ensure(app, id, || resolve_files_root(&state, id))
+            .map_err(|e| crate::error::AppError::new("files.grep_failed").with("detail", e))?;
+        files::grep::grep(&root, &query, cap)
+            .map_err(|e| crate::error::AppError::new("files.grep_failed").with("detail", e))
+    })
+    .await
+    .map_err(|e| crate::error::AppError::new("files.grep_failed").with("detail", e))?
+}
+
+/// Shells locais vivos (shell e agente) com o pid do líder: é a âncora da
+/// origem "sessão do TYBA".
+fn services_ctx(state: &AppState) -> services::Ctx {
+    let shells = state
+        .sessions
+        .list()
+        .into_iter()
+        .filter(|s| matches!(s.kind, SessionKind::Shell | SessionKind::Agent { .. }))
+        .filter_map(|s| state.pty_pool.leader_pid(s.id).map(|pid| (s.id, pid)))
+        .collect();
+    services::Ctx::current(shells)
+}
+
+fn emit_session_ports(
+    app: &AppHandle,
+    state: &AppState,
+    scan: &services::Scan,
+    ctx: &services::Ctx,
+) {
+    if state.services.set_chip(services::session_ports(scan, ctx)) {
+        let _ = app.emit(services::EVENT_SESSION_PORTS, state.services.chip());
+    }
+}
+
+/// O poll lento do chip da sidebar. Sem shell aberto, nem varre.
+fn poll_session_ports(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let ctx = services_ctx(&state);
+    if ctx.shells.is_empty() {
+        if state.services.set_chip(Default::default()) {
+            let _ = app.emit(services::EVENT_SESSION_PORTS, state.services.chip());
+        }
+        return;
+    }
+    if let Ok(scan) = services::scan_local(false) {
+        emit_session_ports(app, &state, &scan, &ctx);
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "target", rename_all = "snake_case")]
+enum ServicesList {
+    Local {
+        ports: Vec<services::PortEntry>,
+    },
+    Remote {
+        alias: String,
+        ports: Vec<services::remote::RemotePort>,
+    },
+}
+
+/// O que escuta na máquina da sessão: a local, ou o servidor numa sessão SSH
+/// (só leitura). Chamado a cada ~3 s com a tela aberta.
+#[tauri::command]
+async fn services_list(app: AppHandle, id: Option<SessionId>) -> Result<ServicesList, AppError> {
+    off_main(app, move |app, state| {
+        // Sem sessão (a tela aberta pelo Workspace/Orbit): a máquina local.
+        if let Some((host_id, alias, _)) = id.and_then(|id| ssh_target(&state, id)) {
+            let out = state
+                .host_queries
+                .get(&host_id, &alias)
+                .exec_script(&services::remote::script())?;
+            if out.code == 127 {
+                return Err(AppError::new("services.remote_no_ss"));
+            }
+            if out.code == 3 {
+                return Err(AppError::new("services.remote_ss_failed"));
+            }
+            return Ok(ServicesList::Remote {
+                alias,
+                ports: services::remote::parse_ss(&out.stdout),
+            });
+        }
+        let ctx = services_ctx(&state);
+        let scan = services::scan_local(true)?;
+        emit_session_ports(app, &state, &scan, &ctx);
+        Ok(ServicesList::Local {
+            ports: services::build_ports(&scan, &ctx),
+        })
+    })
+    .await
+    .map_err(|e| AppError::new("services.scan_failed").with("detail", e))?
+}
+
+/// Árvore do processo e quem vai junto no encerrar.
+#[tauri::command]
+async fn services_detail(app: AppHandle, pid: u32) -> Result<services::Detail, AppError> {
+    off_main(app, move |_app, state| {
+        let ctx = services_ctx(&state);
+        let scan = services::scan_processes()?;
+        Ok(services::build_detail(&scan, &ctx, pid))
+    })
+    .await
+    .map_err(|e| AppError::new("services.scan_failed").with("detail", e))?
+}
+
+/// Seção Processos: a árvore de cada sessão.
+#[tauri::command]
+async fn services_processes(app: AppHandle) -> Result<Vec<services::SessionProcs>, AppError> {
+    off_main(app, move |_app, state| {
+        let ctx = services_ctx(&state);
+        let scan = services::scan_processes()?;
+        Ok(services::build_processes(&scan, &ctx))
+    })
+    .await
+    .map_err(|e| AppError::new("services.scan_failed").with("detail", e))?
+}
+
+/// SIGTERM no grupo do processo. `start_ms` é a identidade vista na lista: o
+/// core confere de novo antes do sinal. A UI sempre confirmou antes; `group`
+/// é o grupo que a confirmação mostrou (`None` = só o processo).
+#[tauri::command]
+async fn services_kill(
+    app: AppHandle,
+    pid: u32,
+    start_ms: u64,
+    group: Option<u32>,
+) -> Result<services::KillOutcome, AppError> {
+    off_main(app, move |app, state| {
+        let ctx = services_ctx(&state);
+        let runs = app.try_state::<orbit::run::SharedRuns>();
+        state
+            .services
+            .terminate(&ctx, pid, start_ms, group, |session| {
+                if let (Some(runs), Some(session)) = (runs, session) {
+                    runs.owner_stopped_session(&session.to_string());
+                }
+            })
+    })
+    .await
+    .map_err(|e| AppError::new("services.kill_failed").with("detail", e))?
+}
+
+/// SIGKILL: segundo comando explícito, só ≥ 5 s depois do TERM.
+#[tauri::command]
+async fn services_force_kill(
+    app: AppHandle,
+    pid: u32,
+    start_ms: u64,
+    group: Option<u32>,
+) -> Result<services::KillOutcome, AppError> {
+    off_main(app, move |_app, state| {
+        let ctx = services_ctx(&state);
+        state.services.force(&ctx, pid, start_ms, group)
+    })
+    .await
+    .map_err(|e| AppError::new("services.kill_failed").with("detail", e))?
+}
+
+/// As portas de cada sessão (o chip da sidebar), do último retrato.
+#[tauri::command]
+fn services_session_ports(
+    state: State<'_, AppState>,
+) -> std::collections::HashMap<SessionId, Vec<u16>> {
+    state.services.chip()
+}
+
+/// "Trazer para cá": túnel local para uma porta do servidor da sessão SSH,
+/// na mesma porta se estiver livre.
+#[tauri::command]
+async fn services_bring_here(
+    app: AppHandle,
+    session_id: SessionId,
+    port: u16,
+) -> Result<crate::ssh::tunnel::SessionTunnel, AppError> {
+    off_main(app, move |_app, state| {
+        if port == 0 {
+            return Err(AppError::new("ssh.tunnel_port_invalid"));
+        }
+        let probe = |p: u16| crate::ssh::tunnel::Tunnel {
+            kind: crate::ssh::tunnel::TunnelKind::Local,
+            listen_port: p,
+            listen_host: None,
+            target_host: Some("localhost".into()),
+            target_port: Some(port),
+        };
+        // O bind de teste não basta: com SO_REUSEADDR, 127.0.0.1:P liga por
+        // cima de quem escuta em *:P. Porta que o lsof vê é ocupada.
+        let busy: std::collections::HashSet<u16> = services::listen::listeners()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| l.port)
+            .collect();
+        let local = services::remote::pick_local_port(port, |p| {
+            services::remote::free_locally(p, &busy, |p| {
+                crate::ssh::tunnel::local_port_free(&probe(p))
+            })
+        })
+        .ok_or_else(|| {
+            AppError::new("ssh.tunnel_open_failed")
+                .with("port", port.to_string())
+                .with("detail", "nenhuma porta local livre perto dessa")
+        })?;
+        open_tunnel_now(&state, session_id, probe(local), false)
+    })
+    .await
+    .map_err(|e| AppError::new("ssh.tunnel_control_failed").with("detail", e))?
+}
+
+/// Seção do trilho da tela de Serviços.
+#[tauri::command]
+fn services_screen_section(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    section: layout::screens::ServicesSection,
+) -> Result<(), String> {
+    state
+        .layout
+        .with_screens(workspace, |s| s.services.section = section)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// "Só das minhas sessões".
+#[tauri::command]
+fn services_screen_only_mine(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    only_mine: bool,
+) -> Result<(), String> {
+    state
+        .layout
+        .with_screens(workspace, |s| s.services.only_mine = only_mine)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Porta escolhida (o detalhe).
+#[tauri::command]
+fn services_screen_select(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    port: Option<u16>,
+    pid: Option<u32>,
+) -> Result<(), String> {
+    let selected = match (port, pid) {
+        (Some(port), Some(pid)) => Some(layout::screens::SelectedPort { port, pid }),
+        (None, None) => None,
+        _ => return Err("porta e pid vêm juntos".into()),
+    };
+    state
+        .layout
+        .with_screens(workspace, |s| s.services.selected = selected)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Seção do trilho da tela de Docker.
+#[tauri::command]
+fn docker_screen_section(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    section: layout::screens::DockerSection,
+) -> Result<(), String> {
+    state
+        .layout
+        .with_screens(workspace, |s| s.docker.section = section)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Container escolhido na tela de Docker. Id fora do formato é recusado.
+#[tauri::command]
+fn docker_screen_select(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    container: Option<String>,
+) -> Result<(), String> {
+    if let Some(id) = container.as_deref() {
+        if !docker::is_valid_container_id(id) {
+            return Err("container inválido".into());
+        }
+    }
+    state
+        .layout
+        .with_screens(workspace, |s| s.docker.container = container)
+        .map_err(|e| e.to_string())?;
+    // `emit_layout` também solta/segura o `docker logs -f`.
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Logs | Shell | Arquivos | Detalhes do container escolhido.
+#[tauri::command]
+fn docker_screen_pane(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    pane: layout::screens::ContainerPane,
+) -> Result<(), String> {
+    state
+        .layout
+        .with_screens(workspace, |s| s.docker.pane = pane)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Projeto escolhido na seção Compose. Nome fora do formato é recusado.
+#[tauri::command]
+fn docker_screen_project(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    project: Option<String>,
+) -> Result<(), String> {
+    if project
+        .as_deref()
+        .is_some_and(|p| !docker::is_valid_project_name(p))
+    {
+        return Err("projeto inválido".into());
+    }
+    state
+        .layout
+        .with_screens(workspace, |s| s.docker.project = project)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// "Ocultar parados" da seção Compose.
+#[tauri::command]
+fn docker_screen_hide_stopped(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    hide: bool,
+) -> Result<(), String> {
+    state
+        .layout
+        .with_screens(workspace, |s| s.docker.hide_stopped = hide)
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// Logs/Shell de um serviço na seção Compose: o container em Containers, de
+/// uma vez (seção, container e painel).
+#[tauri::command]
+fn docker_screen_show(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace: layout::WorkspaceId,
+    container: String,
+    pane: layout::screens::ContainerPane,
+) -> Result<(), String> {
+    if !docker::is_valid_container_id(&container) {
+        return Err("container inválido".into());
+    }
+    state
+        .layout
+        .with_screens(workspace, |s| s.docker.show_container(container, pane))
+        .map_err(|e| e.to_string())?;
+    emit_layout(&app, &state);
+    Ok(())
+}
+
+/// O shell (PTY de `docker exec`) que mora DENTRO da tela de Docker: sem aba,
+/// um por container, reaproveitado enquanto vivo. Morre quando a tela fecha.
+#[tauri::command]
+async fn docker_screen_shell(
+    app: AppHandle,
+    container_id: String,
+    host: Option<String>,
+) -> Result<SessionId, String> {
+    off_main(app, move |app, state| {
+        screen_container_session(
+            app,
+            &state,
+            &container_id,
+            host.as_deref(),
+            docker::ContainerTab::ScreenShell,
+        )
+    })
+    .await?
+}
+
+/// Sessão de terminal sem aba que mora na tela de Docker (`ScreenShell`).
+fn screen_container_session(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    container_id: &str,
+    host: Option<&str>,
+    tab: docker::ContainerTab,
+) -> Result<SessionId, String> {
+    debug_assert!(tab.is_screen());
+    let name = state
+        .docker
+        .ensure_known(container_id, host)
+        .map_err(|e| e.to_string())?;
+    let session = state.docker.screen_session(
+        container_id,
+        tab,
+        |existing| match state.sessions.get(existing).map(|s| s.status) {
+            Some(SessionStatus::Exited { .. } | SessionStatus::Failed { .. }) => {
+                state.sessions.dispose(&state.pty_pool, existing);
+                false
+            }
+            Some(_) => true,
+            None => false,
+        },
+        || -> Result<SessionId, String> {
+            if let Some(alias) = host {
+                crate::ssh::command::require_session_if_password(alias)
+                    .map_err(|e| e.to_string())?;
+            }
+            let host_id = match host {
+                Some(alias) => Some(
+                    state
+                        .store
+                        .load_hosts()
+                        .ok()
+                        .and_then(|hosts| hosts.into_iter().find(|h| h.alias == alias))
+                        .map(|h| h.id)
+                        .ok_or("host não encontrado")?,
+                ),
+                None => None,
+            };
+            let bin = docker::docker_bin().ok_or("binário docker não encontrado")?;
+            let (args, title) = container_command(container_id, tab, &name, host)?;
+            let title = match host {
+                Some(alias) => format!("{alias} · {title}"),
+                None => title,
+            };
+            let handle = app.clone();
+            let session = state
+                .sessions
+                .create_command_session(
+                    app.clone(),
+                    &state.pty_pool,
+                    bin.as_path(),
+                    &args,
+                    &[],
+                    title,
+                    None,
+                    100,
+                    30,
+                    SessionKind::Container {
+                        host_id,
+                        container_id: container_id.to_string(),
+                    },
+                    crate::session::SessionOwner::Grid,
+                    None,
+                    move |id| session_exited(&handle, id),
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(session.id)
+        },
+    )?;
+    // Corrida: a tela pode ter fechado durante o spawn, com o `emit_layout`
+    // do fechamento passando antes do registro acima — ninguém soltaria esta
+    // sessão depois. A entrada que sobra aponta para sessão morta e é
+    // recriada/esquecida pelos caminhos de sempre.
+    if !docker_screen_open(&state.layout.state()) {
+        state.sessions.dispose(&state.pty_pool, session);
+        return Err("a tela de Docker foi fechada".into());
+    }
+    Ok(session)
+}
+
+/// Imagens do alvo (seção Imagens da tela de Docker, só leitura).
+#[tauri::command]
+async fn docker_list_images(
+    state: State<'_, AppState>,
+    host: Option<String>,
+) -> Result<Vec<docker::ImageInfo>, String> {
+    let docker = Arc::clone(&state.docker);
+    docker_blocking(move || docker.images(host.as_deref()).map_err(|e| e.to_string())).await?
+}
+
+/// Volumes do alvo (seção Volumes da tela de Docker, só leitura).
+#[tauri::command]
+async fn docker_list_volumes(
+    state: State<'_, AppState>,
+    host: Option<String>,
+) -> Result<Vec<docker::VolumeInfo>, String> {
+    let docker = Arc::clone(&state.docker);
+    docker_blocking(move || docker.volumes(host.as_deref()).map_err(|e| e.to_string())).await?
+}
+
+/// Diff da sessão como ABA (ao lado das de terminal), com o mesmo conteúdo do
+/// painel de diff.
+#[tauri::command]
+async fn open_diff_content_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
+    off_main(app, move |app, state| {
+        session_repo_context(&state, id)?;
+        let ws = state.layout.workspace_of_session(id);
+        state
+            .layout
+            .open_content_tab(ws, &layout::session_diff_view(id))
+            .map_err(|e| e.to_string())?;
+        emit_layout(app, &state);
+        Ok(())
+    })
+    .await?
+}
+
+/// ⌘[ — volta para a aba usada antes da atual.
+#[tauri::command]
+fn back_tab(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let moved = state.layout.back_tab().map_err(|e| e.to_string())?;
+    if moved {
+        emit_layout(&app, &state);
+    }
+    Ok(moved)
+}
+
+/// Aba de conteúdo de container a partir do painel lateral: `logs` (view
+/// estruturada), `shell` (PTY de `docker exec`) ou `files` (painel lateral,
+/// só leitura). Nasce no workspace em uso, ao lado das abas de terminal.
+#[tauri::command]
+async fn container_open_tab(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    container_id: String,
+    host: Option<String>,
+) -> Result<(), String> {
+    let docker = Arc::clone(&state.docker);
+    let id = container_id.clone();
+    let probe_host = host.clone();
+    docker_blocking(move || docker.ensure_known(&id, probe_host.as_deref()))
+        .await?
+        .map_err(|e| e.to_string())?;
+    match (kind.as_str(), host.as_deref()) {
+        ("shell", _) => open_container_tab(
+            &app,
+            &state,
+            &container_id,
+            docker::ContainerTab::Shell,
+            host.as_deref(),
+        ),
+        // Logs e arquivos estruturados leem o docker local; o do host remoto
+        // continua no terminal de `docker logs -f`.
+        ("logs", Some(_)) => open_container_tab(
+            &app,
+            &state,
+            &container_id,
+            docker::ContainerTab::Logs,
+            host.as_deref(),
+        ),
+        ("logs", None) => {
+            let view = format!("{}{container_id}", layout::VIEW_CONTAINER_LOGS_PREFIX);
+            let ws = match state.layout.state().active_workspace {
+                Some(ws) => ws,
+                None => state.layout.docker_workspace().map_err(|e| e.to_string())?,
+            };
+            state
+                .layout
+                .open_content_tab(Some(ws), &view)
+                .map_err(|e| e.to_string())?;
+            emit_layout(&app, &state);
+            Ok(())
+        }
+        ("files", Some(_)) => Err("arquivos de container remoto ainda não são suportados".into()),
+        ("files", None) => {
+            let view = format!("{}{container_id}", layout::VIEW_CONTAINER_FILES_PREFIX);
+            let previous = state
+                .layout
+                .state()
+                .active_workspace
+                .and_then(|ws| workspace_side_view(&state, ws));
+            state
+                .layout
+                .open_active_side_view(&view)
+                .map_err(|e| e.to_string())?;
+            close_orphaned_files_panel(&state, previous, None);
+            emit_layout(&app, &state);
+            Ok(())
+        }
+        (other, _) => Err(format!("aba de container desconhecida: {other}")),
+    }
+}
+
+/// Liga (ou reaproveita) o `docker logs -f` do container e devolve o que já
+/// foi lido. As linhas novas chegam em lote por `docker-logs://<id>`. Com
+/// `host`, o seguidor fala com o docker do servidor (`DOCKER_HOST=ssh://`).
+#[tauri::command]
+async fn docker_logs_start(
     app: AppHandle,
     state: State<'_, AppState>,
     container_id: String,
     host: Option<String>,
+) -> Result<docker::logs::LogsSnapshot, String> {
+    // Aba já fechada (corrida com o fechamento): não liga seguidor que nenhum
+    // `emit_layout` voltaria a soltar.
+    if !layout::open_log_containers(&state.layout.state()).contains(&container_id) {
+        return Err("aba de logs não está aberta".into());
+    }
+    let docker = Arc::clone(&state.docker);
+    let logs = Arc::clone(&state.docker_logs);
+    docker_blocking(move || {
+        // Sem inspect (container removido) ainda dá para ler o que houver;
+        // só os links de arquivo ficam desabilitados. No remoto o mount aponta
+        // para o disco do servidor, não deste Mac: nem se pergunta (uma ida a
+        // menos), e os links de stack trace ficam de fora.
+        let mapping = match host {
+            Some(_) => docker::logs::PathMapping::default(),
+            None => docker
+                .detail(&container_id, None)
+                .map(|d| docker::logs::PathMapping {
+                    workdir: d.workdir,
+                    mounts: d.mounts,
+                })
+                .unwrap_or_default(),
+        };
+        let event = format!("docker-logs://{container_id}");
+        let emit: docker::logs::Emit = Arc::new(move |batch| {
+            let _ = app.emit(&event, batch);
+        });
+        logs.start(&container_id, mapping, emit, |since| {
+            docker::spawn_logs_follow(&container_id, since.as_deref(), host.as_deref())
+                .map_err(|e| e.to_string())
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn docker_container_detail(
+    state: State<'_, AppState>,
+    container_id: String,
+    host: Option<String>,
+) -> Result<docker::ContainerDetail, String> {
+    let docker = Arc::clone(&state.docker);
+    docker_blocking(move || {
+        docker
+            .detail(&container_id, host.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn docker_container_stats(
+    state: State<'_, AppState>,
+    container_id: String,
+    host: Option<String>,
+) -> Result<docker::ContainerStats, String> {
+    let docker = Arc::clone(&state.docker);
+    docker_blocking(move || {
+        docker
+            .stats(&container_id, host.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn docker_container_action(
+    state: State<'_, AppState>,
+    container_id: String,
+    action: docker::ContainerAction,
+    host: Option<String>,
 ) -> Result<(), String> {
-    open_container_tab(
-        &app,
-        &state,
-        &container_id,
-        docker::ContainerTab::Shell,
-        host.as_deref(),
-    )
+    let docker = Arc::clone(&state.docker);
+    let logs = Arc::clone(&state.docker_logs);
+    docker_blocking(move || {
+        docker
+            .action(&container_id, action, host.as_deref())
+            .map_err(|e| e.to_string())?;
+        if action == docker::ContainerAction::Restart {
+            reopen_logs_after_restart(&logs, &container_id, host.as_deref());
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// O restart derruba o `docker logs -f` do container (o stop fecha o stream):
+/// sem reabrir, a aba de logs para de receber. Reabre no mesmo alvo.
+fn reopen_logs_after_restart(
+    logs: &docker::logs::LogsManager,
+    container_id: &str,
+    host: Option<&str>,
+) {
+    let _ = logs.restart(container_id, |since| {
+        docker::spawn_logs_follow(container_id, since.as_deref(), host).map_err(|e| e.to_string())
+    });
+}
+
+#[tauri::command]
+async fn docker_fs_list(
+    state: State<'_, AppState>,
+    container_id: String,
+    path: String,
+    host: Option<String>,
+) -> Result<Vec<docker::FsEntry>, String> {
+    let docker = Arc::clone(&state.docker);
+    docker_blocking(move || {
+        docker
+            .fs_list(&container_id, &path, host.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn docker_fs_read(
+    state: State<'_, AppState>,
+    container_id: String,
+    path: String,
+    host: Option<String>,
+) -> Result<docker::FsFile, String> {
+    let docker = Arc::clone(&state.docker);
+    docker_blocking(move || {
+        docker
+            .fs_read(&container_id, &path, host.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await?
+}
+
+/// Texto para a área de transferência, com segredos mascarados (#10).
+#[tauri::command]
+fn export_redacted(lines: Vec<String>) -> String {
+    docker::logs::export_text(&lines)
+}
+
+/// "Baixar": grava o texto mascarado em ~/Downloads e devolve o caminho.
+#[tauri::command]
+async fn export_download(name: String, lines: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || write_export(name, lines))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn write_export(name: String, lines: Vec<String>) -> Result<String, String> {
+    let home = crate::ssh::home_dir().ok_or("pasta pessoal não encontrada")?;
+    let dir = home.join("Downloads");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = docker::logs::download_target(&dir, &name);
+    std::fs::write(&target, docker::logs::export_text(&lines)).map_err(|e| e.to_string())?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn lsp_code_actions(
+    app: AppHandle,
+    id: SessionId,
+    path: String,
+    diagnostics: Vec<lsp::DiagnosticIn>,
+) -> Vec<lsp::QuickFix> {
+    let lsp = Arc::clone(&app.state::<AppState>().lsp);
+    blocking_or_default(move || lsp.code_actions(id, &path, &diagnostics)).await
+}
+
+#[tauri::command]
+async fn lsp_symbol_path(
+    app: AppHandle,
+    id: SessionId,
+    path: String,
+    line: u32,
+    character: u32,
+) -> Vec<String> {
+    let lsp = Arc::clone(&app.state::<AppState>().lsp);
+    blocking_or_default(move || lsp.symbol_path(id, &path, line, character)).await
+}
+
+/// O `config.toml` do usuário: o caminho, para a tela de Configurações dizer
+/// onde tudo fica e abrir o arquivo no editor do TYBA.
+#[tauri::command]
+fn user_config_path(state: State<'_, AppState>) -> Option<String> {
+    state
+        .config
+        .file_path()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// "▶ ouvir" nas Notificações: toca o som escolhido uma vez (só macOS, só os
+/// sons de `MAC_SOUNDS`).
+///
+/// `async` pela guarda de `command_threading_tests`: o `spawn` do `afplay` é
+/// subprocesso, e command síncrono roda na main thread.
+#[tauri::command]
+async fn preview_notify_sound(name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || play_notify_sound(&name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn play_notify_sound(name: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = agent::notify::preview_sound_path(name).ok_or("som desconhecido")?;
+        let mut child = std::process::Command::new("/usr/bin/afplay")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        // Colhe o processo quando o som acaba, para não sobrar zumbi.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = name;
+    Ok(())
+}
+
+/// "Avisos do macOS" nas Configurações: se o sistema deixa o TYBA avisar.
+/// `None` fora do macOS (a linha some).
+#[tauri::command]
+async fn notification_permission() -> Option<notifications::permission::NotifyPermission> {
+    tauri::async_runtime::spawn_blocking(notifications::permission::current)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Um `.tyba/config.toml` aprovado, para "Ver aprovados" (Segurança).
+/// `current`: o arquivo de hoje é o mesmo que foi aprovado (mudou, vale de
+/// novo só depois de outra aprovação).
+#[derive(serde::Serialize)]
+struct ApprovedRepoConfig {
+    repo_root: String,
+    decided_at: String,
+    current: bool,
+}
+
+#[tauri::command]
+async fn list_approved_configs(app: AppHandle) -> Result<Vec<ApprovedRepoConfig>, String> {
+    off_main(app, move |_app, state| {
+        let approved = state.store.approved_configs().map_err(|e| e.to_string())?;
+        Ok(approved
+            .into_iter()
+            .map(|c| {
+                let current = repo_config::load(std::path::Path::new(&c.repo_root))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(_, hash)| hash == c.config_hash);
+                ApprovedRepoConfig {
+                    repo_root: c.repo_root,
+                    decided_at: c.decided_at,
+                    current,
+                }
+            })
+            .collect())
+    })
+    .await?
+}
+
+/// "Testar aviso" das Configurações: um aviso do sistema na hora, para ver
+/// se chega (ou se os Ajustes do Sistema o bloqueiam). O texto vem traduzido
+/// do front e é cortado: é só um teste, não um canal.
+#[tauri::command]
+fn test_notification(app: AppHandle, title: String, body: String) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    let cut = |s: &str| s.chars().take(120).collect::<String>();
+    app.notification()
+        .builder()
+        .title(cut(&title))
+        .body(cut(&body))
+        .show()
+        .map_err(|e| e.to_string())
+}
+
+/// Abre os Ajustes do Sistema em Notificações (endereço fixo, só macOS).
+#[tauri::command]
+async fn open_notification_settings() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(open_notification_settings_blocking)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn open_notification_settings_blocking() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = std::process::Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -4653,49 +9431,35 @@ fn open_view_tab(app: AppHandle, state: State<'_, AppState>, view: String) -> Re
     Ok(())
 }
 
+/// `docker compose up -d|restart|down` de um projeto local, sem terminal: a
+/// tela de Docker espera o fim e mostra o erro, se houver. `down` só chega
+/// aqui depois da confirmação da tela.
 #[tauri::command]
-fn docker_open_dashboard(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state
-        .layout
-        .open_docker_dashboard()
-        .map_err(|e| e.to_string())?;
-    emit_layout(&app, &state);
-    Ok(())
-}
-
-#[tauri::command]
-fn docker_compose_op(
+async fn docker_compose_op(
     app: AppHandle,
     state: State<'_, AppState>,
     project: String,
     op: docker::ComposeOp,
 ) -> Result<(), String> {
-    let info = state
-        .docker
-        .project_info(&project)
-        .map_err(|e| e.to_string())?;
-    docker::validate_working_dir(&info.working_dir).map_err(|e| e.to_string())?;
-    let bin = docker::docker_bin().ok_or("binário docker não encontrado")?;
-    let workspace_id = Some(state.layout.docker_workspace().map_err(|e| e.to_string())?);
+    let docker = Arc::clone(&state.docker);
+    docker_blocking(move || {
+        // Saída em lotes (o core junta ~16 ms), nunca um evento por pedaço.
+        docker
+            .compose_op(&project, op, |batch| {
+                let _ = app.emit("docker-compose-output", batch);
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await?
+}
 
-    let script = format!(
-        "'{}' {}; ec=$?; if [ $ec -ne 0 ]; then printf '\\n[falhou — enter para fechar]\\n'; read _; fi",
-        bin.display(),
-        op.compose_args(),
-    );
-    let title = format!("compose {}: {}", op.label(), project);
-    spawn_tab_session(
-        &app,
-        &state,
-        std::path::Path::new("/bin/sh"),
-        &["-c".to_string(), script],
-        title,
-        Some(std::path::Path::new(&info.working_dir)),
-        &project,
-        workspace_id,
-        SessionKind::Shell,
-    )?;
-    Ok(())
+/// Compose em andamento, última falha e saída por projeto: a tela pede junto
+/// do refresh e junta os lotes de `docker-compose-output` por posição.
+#[tauri::command]
+fn docker_compose_runs(
+    state: State<'_, AppState>,
+) -> std::collections::HashMap<String, docker::ComposeRun> {
+    state.docker.compose_runs()
 }
 
 #[tauri::command]
@@ -4743,7 +9507,9 @@ fn docker_open_project(
                 shell: None,
                 inherit_cwd_from: None,
                 initial_prompt: None,
-                opened_by_gate: false,
+                agent_model: None,
+                agent_command: None,
+                prepared_worktree: None,
             },
             move |id| session_exited(&handle, id),
         )
@@ -4756,46 +9522,75 @@ fn docker_open_project(
     Ok(())
 }
 
+/// Abre o(s) arquivo(s) compose do projeto na tela de Arquivos da sessão,
+/// **só leitura** (view `compose-file:`): vale para projeto de qualquer pasta,
+/// porque nada é gravado fora do worktree. Só sessão local (o caminho é desta
+/// máquina); o primeiro arquivo fica em foco.
 #[tauri::command]
 fn docker_open_compose_file(
     app: AppHandle,
     state: State<'_, AppState>,
+    session: SessionId,
     project: String,
 ) -> Result<(), String> {
+    if state.sessions.get(session).is_none() {
+        return Err(format!("sessão não encontrada: {session}"));
+    }
+    if remote_target(&state, session).is_some() {
+        return Err("compose só na máquina local".into());
+    }
+    if !docker::is_valid_project_name(&project) {
+        return Err("projeto inválido".into());
+    }
     let info = state
         .docker
         .project_info(&project)
         .map_err(|e| e.to_string())?;
-    let files = info.config_files;
-    if files.is_empty() {
+    if info.config_files.is_empty() {
         return Err("projeto sem arquivo compose".into());
     }
-    for file in &files {
-        docker::validate_compose_file(file).map_err(|e| e.to_string())?;
-    }
-    docker::validate_working_dir(&info.working_dir).map_err(|e| e.to_string())?;
-    let workspace_id = Some(state.layout.docker_workspace().map_err(|e| e.to_string())?);
-
-    let shell = session::default_shell();
-    let quoted = files
+    let views: Vec<String> = info
+        .config_files
         .iter()
-        .map(|file| format!("'{file}'"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let script = format!("exec \"${{EDITOR:-vi}}\" {quoted}");
-    let title = format!("compose: {project}");
-    spawn_tab_session(
-        &app,
-        &state,
-        std::path::Path::new(&shell),
-        &["-lc".to_string(), script],
-        title,
-        Some(std::path::Path::new(&info.working_dir)),
-        &project,
-        workspace_id,
-        SessionKind::Shell,
-    )?;
+        .enumerate()
+        .map(|(index, file)| {
+            docker::validate_compose_file(file).map_err(|e| e.to_string())?;
+            let name = std::path::Path::new(file)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "compose.yml".into());
+            Ok(layout::compose_file_view(session, &project, index, &name))
+        })
+        .collect::<Result<_, String>>()?;
+    let previous = session_side_view(&state, session);
+    for view in views
+        .iter()
+        .chain(views.first().filter(|_| views.len() > 1))
+    {
+        state
+            .layout
+            .open_file_screen(session, view, false)
+            .map_err(|e| e.to_string())?;
+    }
+    close_orphaned_files_panel(&state, previous, Some(&layout::files_view(session)));
+    emit_layout(&app, &state);
     Ok(())
+}
+
+/// O texto de um arquivo compose (só leitura) para a aba `compose-file:`.
+#[tauri::command]
+async fn docker_compose_file(
+    state: State<'_, AppState>,
+    project: String,
+    index: usize,
+) -> Result<docker::ComposeFile, String> {
+    let docker = Arc::clone(&state.docker);
+    docker_blocking(move || {
+        docker
+            .compose_file(&project, index)
+            .map_err(|e| e.to_string())
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -4805,7 +9600,9 @@ async fn docker_remove_container(
     host: Option<String>,
 ) -> Result<(), String> {
     let docker = Arc::clone(&state.docker);
+    let logs = Arc::clone(&state.docker_logs);
     docker_blocking(move || {
+        logs.stop(&container_id);
         docker
             .remove(&container_id, host.as_deref())
             .map_err(|e| e.to_string())
@@ -4814,7 +9611,50 @@ async fn docker_remove_container(
 }
 
 #[tauri::command]
-fn docker_open_desktop() -> Result<(), String> {
+async fn docker_container_op(
+    state: State<'_, AppState>,
+    container_id: String,
+    op: docker::ContainerOp,
+    host: Option<String>,
+) -> Result<(), String> {
+    let docker = Arc::clone(&state.docker);
+    let logs = Arc::clone(&state.docker_logs);
+    docker_blocking(move || {
+        docker
+            .container_op(&container_id, op, host.as_deref())
+            .map_err(|e| e.to_string())?;
+        if op == docker::ContainerOp::Restart {
+            reopen_logs_after_restart(&logs, &container_id, host.as_deref());
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// CPU/RAM e motivo de saída para o painel Docker (só ele chama, só aberto).
+#[tauri::command]
+async fn docker_panel_usage(
+    state: State<'_, AppState>,
+    exited: Vec<String>,
+    host: Option<String>,
+) -> Result<docker::PanelUsage, String> {
+    let docker = Arc::clone(&state.docker);
+    docker_blocking(move || {
+        docker
+            .panel_usage(&exited, host.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn docker_open_desktop() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(open_docker_desktop)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn open_docker_desktop() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let attempts: [&[&str]; 2] = [&["-a", "Docker"], &["-b", "com.docker.docker"]];
@@ -4901,38 +9741,67 @@ fn focus_subagent(
     state.subagents.snapshot(session_id)
 }
 
-/// Mata o agente cru detectado numa sessão de shell (F3 do
-/// detectar-agente-no-shell) e devolve o cwd do agente pro front encadear o
-/// attach gerenciado. Valida ANTES de matar que a pasta é um repo git — nunca
-/// derruba o agente pra depois falhar o reopen. O shell da sessão sobrevive.
+/// M6-B: estado da integração com o Claude Code (o plugin do TYBA).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tauri::command]
-async fn kill_shell_agent(
-    state: State<'_, AppState>,
-    session_id: SessionId,
-) -> Result<String, crate::error::AppError> {
-    let agent = state
-        .agent_prober
-        .detected(session_id)
-        .ok_or_else(|| crate::error::AppError::new("agent.reopen_not_detected"))?;
-    let leader = state.pty_pool.leader_pid(session_id);
-    let cwd = repo::process_cwd(agent.pid)
-        .or_else(|| leader.and_then(repo::process_cwd))
-        .ok_or_else(|| crate::error::AppError::new("agent.reopen_no_cwd"))?;
-    if repo::toplevel(&cwd).is_none() {
-        return Err(
-            crate::error::AppError::new("agent.reopen_not_git").with("path", cwd.to_string_lossy())
-        );
-    }
-    // O grace do SIGTERM (~1,5s) roda fora da thread do command — mesmo padrão
-    // do painel remoto: worker do Tokio nunca dorme.
-    tauri::async_runtime::spawn_blocking(move || {
-        agent::process_probe::terminate_detected(agent.pid, agent.start_ms, leader)
+async fn claude_plugin_status() -> Result<agent::claude_plugin::PluginStatus, String> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or("HOME indisponível")?;
+    // `resolved_binary` pode resolver o PATH de login (`$SHELL -lic`): fora
+    // do worker do runtime.
+    tauri::async_runtime::spawn_blocking(move || agent::claude_plugin::status(&home, None))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// M6-B: instala o plugin do TYBA no Claude Code do usuário. Só por clique
+/// explícito em Configurações → Integrações: mexe na config global do Claude.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn install_claude_plugin(
+    app: AppHandle,
+    session_id: Option<SessionId>,
+) -> Result<agent::claude_plugin::PluginStatus, String> {
+    // Pelo chip: o config do Claude é o do claude daquele pane.
+    let config_dir = session_id
+        .and_then(|id| app.state::<AppState>().agent_prober.detected(id))
+        .and_then(|d| pane_claude_config_dir(d.pid));
+    let dir = std::env::var_os("TYBA_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| app.path().app_data_dir().ok())
+        .ok_or("pasta de dados do TYBA indisponível")?
+        .join("claude-plugin");
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or("HOME indisponível")?;
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        agent::claude_plugin::install(&dir, config_dir.as_deref())?;
+        Ok(agent::claude_plugin::status(&home, config_dir.as_deref()))
     })
     .await
-    .map_err(|e| {
-        crate::error::AppError::new("agent.reopen_kill_failed").with("detail", e.to_string())
-    })??;
-    Ok(cwd.to_string_lossy().into_owned())
+    .map_err(|e| e.to_string())?;
+    reemit_agent_payloads(&app);
+    status
+}
+
+/// M6-B: remove o plugin e o marketplace local do Claude Code.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tauri::command]
+async fn uninstall_claude_plugin(
+    app: AppHandle,
+) -> Result<agent::claude_plugin::PluginStatus, String> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or("HOME indisponível")?;
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        agent::claude_plugin::uninstall()?;
+        Ok(agent::claude_plugin::status(&home, None))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    reemit_agent_payloads(&app);
+    status
 }
 
 /// Se a sessão morta ainda dá para retomar pela conversa nativa do agente.
@@ -4946,11 +9815,12 @@ async fn can_resume_agent_session(
     id: SessionId,
 ) -> Result<bool, String> {
     let _ = wait_for_boot(Arc::clone(&state.boot)).await;
-    Ok(state
-        .sessions
-        .get(id)
-        .map(|s| agent::session::can_resume(&s))
-        .unwrap_or(false))
+    Ok(!state.sessions.is_elsewhere(id)
+        && state
+            .sessions
+            .get(id)
+            .map(|s| agent::session::can_resume(&s))
+            .unwrap_or(false))
 }
 
 /// Retoma a conversa nativa do agente na sessão morta `id`, com o comando de
@@ -4971,6 +9841,10 @@ async fn resume_agent_session(
     // Mensagens deste caminho são texto direto, como as do resto do
     // `agent::session`: o `translateError` do front repassa string crua.
     let dead = state.sessions.get(id).ok_or("a sessão não existe mais")?;
+    // Dois agentes na mesma conversa: o dela segue no outro TYBA.
+    if state.sessions.is_elsewhere(id) {
+        return Err(ELSEWHERE_REFUSAL.into());
+    }
     let ctx = agent::session::AgentSessionCtx {
         app: app.clone(),
         sessions: Arc::clone(&state.sessions),
@@ -4984,6 +9858,106 @@ async fn resume_agent_session(
     agent::session::resume_agent_session(&ctx, &dead, cols, rows, move |id| {
         session_exited(&handle, id)
     })
+}
+
+/// Retoma, no shell restaurado, a conversa do Claude que rodava nele antes do
+/// restart (item 3 do claude-monitor). Só por clique no convite do pane.
+///
+/// O core digita `claude --resume <id>` no próprio shell: o comando passa pelo
+/// shim e pelo `_jail` como qualquer `claude` digitado, então gate, jaula e a
+/// validação do id do lado do canal (M4/M6-A) valem iguais — este caminho não
+/// sobe processo nenhum por conta própria. O id sai de
+/// [`session::SessionManager::shell_resume_target`], já validado por
+/// `conversation::is_plausible`: só `[A-Za-z0-9_-]`, nada que o shell
+/// interprete.
+///
+/// Nunca digita por cima de um programa rodando nem de um agente vivo, e o
+/// `^U` da frente limpa o que o dono tiver deixado pela metade na linha.
+#[tauri::command]
+async fn resume_shell_conversation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+) -> Result<(), String> {
+    let _ = wait_for_boot(Arc::clone(&state.boot)).await;
+    // A sessão no daemon de um host (R2): nada dela é desta máquina (nem o
+    // prompt pelo grupo, nem a pasta do `claude`), então não se digita nada.
+    if matches!(
+        state.sessions.get(id).map(|s| s.kind),
+        Some(SessionKind::Remote { .. })
+    ) {
+        return Err(crate::error::AppError::new("session.resume_remote").json());
+    }
+    let (conversation, recorded) = state.sessions.shell_resume_target(id)?;
+    if state.agent_prober.detected(id).is_some() {
+        return Err(crate::error::AppError::new("session.resume_agent_running").json());
+    }
+    // A integração do shell (OSC 133) tem de dizer "prompt pintado, nada
+    // rodando". Sem ela — `exec ssh`, um `read` do rc, shell sem integração —
+    // não se digita nada: o convite fica e o dono tenta de novo no prompt.
+    if state.pty_pool.hook_expected(id) != Some(true) {
+        return Err(crate::error::AppError::new("session.resume_no_integration").json());
+    }
+    if state.pty_pool.shell_at_prompt(id) != Some(true) {
+        return Err(
+            "o terminal não está pronto no prompt (comando rodando ou modo de comando do vi): volte ao prompt e tente de novo"
+                .into(),
+        );
+    }
+    // A pasta gravada com a conversa, validada; senão a pasta de AGORA (não a
+    // do boot): depois de um `cd` o `--resume` procuraria em outro slug.
+    let here = state.pty_pool.leader_pid(id).and_then(repo::process_cwd);
+    let home = crate::ssh::home_dir().ok_or("HOME indisponível")?;
+    let dir = agent::claude_resume_dir(
+        &home,
+        &home.join(".claude").join("projects"),
+        recorded.as_deref(),
+        here.as_deref(),
+        &conversation,
+    )
+    .ok_or("a conversa não está mais no disco nem na pasta deste terminal")?;
+    let line = shell_resume_line(&conversation, &dir)
+        .ok_or("o caminho da conversa não dá para digitar no terminal")?;
+    {
+        let _submitting = state.rich_input_submit.lock();
+        state.pty_pool.write(id, &line).map_err(|e| e.to_string())?;
+    }
+    // Outro shell restaurado com a mesma conversa perde o convite: aceitar os
+    // dois subiria dois `claude` escrevendo no mesmo transcript.
+    state
+        .sessions
+        .clear_shell_resume_offers_for(&app, &conversation);
+    Ok(())
+}
+
+/// A linha que o [`resume_shell_conversation`] digita. Limpa a linha inteira
+/// antes: o [`KILL_LINE`] do rc do TYBA (em todo keymap, inclusive o modo de
+/// comando do vi) e, de reserva, `^E^U` (fim da linha e apaga tudo para trás).
+/// Só `^U` não basta no bash: ele apaga do cursor para trás, e o que sobrasse
+/// depois do cursor iria junto no Enter.
+///
+/// Com [`agent::ResumeDir::Cd`], entra antes na pasta da conversa, entre aspas
+/// simples e com `builtin` (um `cd` redefinido pelo dono, como o do zoxide,
+/// não decide para onde vai). `None` se o caminho não dá para digitar.
+fn shell_resume_line(conversation: &str, dir: &agent::ResumeDir) -> Option<Vec<u8>> {
+    let command = match dir {
+        agent::ResumeDir::Here => format!("claude --resume {conversation}"),
+        agent::ResumeDir::Cd(path) => format!(
+            "builtin cd -- {} && claude --resume {conversation}",
+            agent::shell_single_quote(path)?
+        ),
+    };
+    let mut bytes = KILL_LINE.to_vec();
+    bytes.extend_from_slice(b"\x05\x15");
+    bytes.extend_from_slice(command.as_bytes());
+    bytes.push(b'\r');
+    Some(bytes)
+}
+
+/// O dono dispensou o convite de retomar a conversa no shell restaurado.
+#[tauri::command]
+fn dismiss_shell_resume_offer(app: AppHandle, state: State<'_, AppState>, id: SessionId) {
+    state.sessions.clear_shell_resume_offer(&app, id);
 }
 
 /// Abre ou fecha a fila de agentes no workspace ativo.
@@ -5013,33 +9987,50 @@ fn open_agents_panel(
     Ok(())
 }
 
-/// Fecha os splits de viewer de subagente da sessão — o par do auto-fechar do
-/// painel Agentes no fim da rodada: viewer e painel são uma feature só.
+/// Estado das gavetas Fila/Agentes (quadros 4A′–4E), para a carga inicial.
 #[tauri::command]
-fn close_agent_viewers(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    session_id: SessionId,
-) -> Result<(), String> {
-    for pane in state.layout.agent_viewer_panes(session_id) {
-        let _ = state.layout.close_pane(pane);
-    }
-    emit_layout(&app, &state);
-    Ok(())
+fn agents_drawer_list(state: State<'_, AppState>) -> Vec<agent::subagents::DrawerState> {
+    state.subagents.drawer_states()
 }
 
+fn emit_drawer(app: &AppHandle, drawer: agent::subagents::DrawerState) {
+    let _ = app.emit(agent::subagents::EVENT_DRAWER_CHANGED, drawer);
+}
+
+/// O dono clicou na pílula: a gaveta abre e fica até ele recolher. `tab` é a
+/// aba em que o clique abre, quando não é a da regra.
 #[tauri::command]
-fn open_subagent_viewer(
+fn agents_drawer_open(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: SessionId,
-) -> Result<(), String> {
-    state
-        .layout
-        .open_agent_viewer(session_id)
-        .map_err(|e| e.to_string())?;
-    emit_layout(&app, &state);
-    Ok(())
+    tab: Option<agent::subagents::DrawerTab>,
+) {
+    emit_drawer(&app, state.subagents.open_drawer(session_id, tab));
+}
+
+/// O dono recolheu a gaveta (⌄ ou Esc).
+#[tauri::command]
+fn agents_drawer_collapse(app: AppHandle, state: State<'_, AppState>, session_id: SessionId) {
+    emit_drawer(&app, state.subagents.collapse_drawer(session_id));
+}
+
+/// O dono escolheu a aba; vale até a gaveta recolher.
+#[tauri::command]
+fn agents_drawer_tab(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: SessionId,
+    tab: agent::subagents::DrawerTab,
+) {
+    emit_drawer(&app, state.subagents.set_drawer_tab(session_id, tab));
+}
+
+/// Mouse em cima ou foco dentro da gaveta: segura o recolhimento automático
+/// até o dono sair.
+#[tauri::command]
+fn agents_drawer_presence(state: State<'_, AppState>, session_id: SessionId, present: bool) {
+    state.subagents.set_drawer_presence(session_id, present);
 }
 
 #[derive(serde::Serialize)]
@@ -5050,26 +10041,29 @@ struct SubagentTranscript {
 }
 
 #[tauri::command]
-fn subagent_transcript(
-    state: State<'_, AppState>,
+async fn subagent_transcript(
+    app: AppHandle,
     session_id: SessionId,
     agent_id: String,
     cursor: Option<u64>,
 ) -> Result<SubagentTranscript, String> {
-    let path = state
-        .subagents
-        .resolve_transcript_path(session_id, &agent_id)
-        .ok_or("subagente sem transcript disponível")?;
-    let (entries, cursor, complete) = status::subagent_transcript::read_entries(
-        &path,
-        cursor,
-        status::subagent_transcript::TAIL_ENTRIES,
-    );
-    Ok(SubagentTranscript {
-        entries,
-        cursor,
-        complete,
+    off_main(app, move |_app, state| {
+        let path = state
+            .subagents
+            .resolve_transcript_path(session_id, &agent_id)
+            .ok_or("subagente sem transcript disponível")?;
+        let (entries, cursor, complete) = status::subagent_transcript::read_entries(
+            &path,
+            cursor,
+            status::subagent_transcript::TAIL_ENTRIES,
+        );
+        Ok(SubagentTranscript {
+            entries,
+            cursor,
+            complete,
+        })
     })
+    .await?
 }
 
 #[derive(serde::Serialize)]
@@ -5077,6 +10071,9 @@ struct AgentConfigInfo {
     hash: String,
     default_agent: Option<String>,
     env_allow: Vec<String>,
+    /// Os snippets do repo (`nome — comando`): entram na paleta do dono só
+    /// depois do consentimento, e o diálogo mostra o que eles rodam.
+    snippets: Vec<String>,
     consent: Option<bool>,
 }
 
@@ -5093,6 +10090,98 @@ async fn agent_binary_available(runner: crate::session::AgentRunnerKind) -> bool
         .unwrap_or(false)
 }
 
+/// Handoff entre agentes: os agentes para onde a sessão pode passar o
+/// trabalho. `spawn_blocking` pelo mesmo motivo de [`agent_binary_available`].
+#[tauri::command]
+async fn handoff_targets(
+    state: State<'_, AppState>,
+    id: SessionId,
+) -> Result<Vec<agent::handoff::HandoffTarget>, String> {
+    let session = state.sessions.get(id).ok_or("sessão não encontrada")?;
+    let origin = agent::handoff::origin_agent(&session).ok_or("a sessão não é de agente")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        agent::handoff::targets(&origin, agent::binary_available)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+async fn prepare_handoff(
+    state: &State<'_, AppState>,
+    id: SessionId,
+    target: String,
+    note: String,
+) -> Result<agent::handoff::Prepared, String> {
+    let session = state.sessions.get(id).ok_or("sessão não encontrada")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        agent::handoff::prepare(&session, &target, &note, agent::binary_available, |p| {
+            repo::toplevel(p).is_some()
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// O texto exato que o handoff vai mandar, já redigido no core.
+#[tauri::command]
+async fn session_handoff_preview(
+    state: State<'_, AppState>,
+    id: SessionId,
+    target: String,
+    note: String,
+) -> Result<agent::handoff::HandoffPreview, String> {
+    Ok(prepare_handoff(&state, id, target, note).await?.preview)
+}
+
+/// Abre o agente de destino na MESMA pasta da origem (nunca worktree novo),
+/// pelo caminho da launch config: `create_session` em attach e o texto como
+/// prompt inicial, escrito no pane esperando o Enter. O texto é remontado e
+/// redigido aqui de novo: do webview vêm só o agente e a nota. A origem não
+/// é tocada e nenhuma aprovação passa para a sessão nova.
+#[tauri::command]
+async fn session_handoff_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+    target: String,
+    note: String,
+) -> Result<Session, String> {
+    let agent::handoff::Prepared {
+        runner,
+        folder,
+        preview,
+    } = prepare_handoff(&state, id, target, note).await?;
+    let session = create_session(
+        app.clone(),
+        state.clone(),
+        CreateSessionOpts {
+            kind: SessionKind::Agent { runner },
+            title: Some(preview.target_label),
+            cwd: Some(folder),
+            cols: 100,
+            rows: 30,
+            worktree_task: None,
+            attach_existing: true,
+            shell: None,
+            inherit_cwd_from: None,
+            initial_prompt: None,
+            agent_model: None,
+            agent_command: None,
+            prepared_worktree: None,
+        },
+    )
+    .await?;
+    let _ = app.emit(
+        launch_config::EVENT_PREFILL,
+        PrefillPayload {
+            session_id: session.id,
+            prompt: preview.text,
+            submit: false,
+        },
+    );
+    Ok(session)
+}
+
 /// Agente (claude/codex) detectado rodando na sessão de shell `session_id`, se
 /// houver. Estado alimentado pelo poll de [`poll_agent_probers`]. Mesma forma
 /// de payload que `agent-detected://changed` (Track C, tech-spec §7) — o
@@ -5103,61 +10192,63 @@ async fn detected_agent(
     state: State<'_, AppState>,
     session_id: SessionId,
 ) -> Result<Option<agent::process_probe::AgentDetectedPayload>, String> {
-    let detected = state.agent_prober.detected(session_id);
-    let (hosting, jailed) = detected
-        .as_ref()
-        .map(|d| agent::process_probe::hosting_markers(d.pid))
-        .unwrap_or((false, false));
-    Ok(
-        detected.map(|detected| agent::process_probe::AgentDetectedPayload {
-            session_id,
-            detected: Some(detected),
-            hosting,
-            jailed,
-        }),
-    )
+    Ok(state
+        .agent_prober
+        .detected(session_id)
+        .map(|detected| agent_payload(session_id, Some(detected))))
 }
 
 #[tauri::command]
-fn agent_repo_config(
-    state: State<'_, AppState>,
+async fn agent_repo_config(
+    app: AppHandle,
     repo_root: String,
 ) -> Result<Option<AgentConfigInfo>, String> {
-    let param = repo::canonicalize_or(std::path::Path::new(&repo_root));
-    let root = repo::toplevel(&param)
-        .map(|t| repo::canonicalize_or(&t))
-        .ok_or("fora de repositório git")?;
-    let Some((config, hash)) = repo_config::load(&root).map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-    let consent = state
-        .store
-        .config_consent(&root.to_string_lossy(), &hash)
-        .ok()
-        .flatten();
-    Ok(Some(AgentConfigInfo {
-        hash,
-        default_agent: config.default_agent,
-        env_allow: config.env_allow,
-        consent,
-    }))
+    off_main(app, move |_app, state| {
+        let param = repo::canonicalize_or(std::path::Path::new(&repo_root));
+        let root = repo::toplevel(&param)
+            .map(|t| repo::canonicalize_or(&t))
+            .ok_or("fora de repositório git")?;
+        let Some((config, hash)) = repo_config::load(&root).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let consent = state
+            .store
+            .config_consent(&root.to_string_lossy(), &hash)
+            .ok()
+            .flatten();
+        Ok(Some(AgentConfigInfo {
+            hash,
+            default_agent: config.default_agent,
+            env_allow: config.env_allow,
+            snippets: config
+                .snippets
+                .iter()
+                .map(|s| format!("{} — {}", s.name, s.command))
+                .collect(),
+            consent,
+        }))
+    })
+    .await?
 }
 
 #[tauri::command]
-fn set_agent_config_consent(
-    state: State<'_, AppState>,
+async fn set_agent_config_consent(
+    app: AppHandle,
     repo_root: String,
     hash: String,
     allowed: bool,
 ) -> Result<(), String> {
-    let param = repo::canonicalize_or(std::path::Path::new(&repo_root));
-    let root = repo::toplevel(&param)
-        .map(|t| repo::canonicalize_or(&t))
-        .ok_or("fora de repositório git")?;
-    state
-        .store
-        .set_config_consent(&root.to_string_lossy(), &hash, allowed)
-        .map_err(|e| e.to_string())
+    off_main(app, move |_app, state| {
+        let param = repo::canonicalize_or(std::path::Path::new(&repo_root));
+        let root = repo::toplevel(&param)
+            .map(|t| repo::canonicalize_or(&t))
+            .ok_or("fora de repositório git")?;
+        state
+            .store
+            .set_config_consent(&root.to_string_lossy(), &hash, allowed)
+            .map_err(|e| e.to_string())
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -5210,14 +10301,7 @@ async fn submit_shell_line(
     state: State<'_, AppState>,
     id: SessionId,
     text: String,
-) -> Result<(), String> {
-    let bracketed = state
-        .pty_pool
-        .bracketed_paste(id)
-        .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
-    let (normalized, _) = rich_input::normalize(&text);
-    let bytes = shell_line_bytes(&normalized, bracketed)?;
-
+) -> Result<ShellSubmit, String> {
     // A espera vem ANTES do lock de submissão: um shell que demora seguraria a
     // fila de todas as outras sessões por [`LINE_EDITOR_WAIT`].
     //
@@ -5230,8 +10314,355 @@ async fn submit_shell_line(
         .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
     let _ = wait_for_line_editor(gate).await;
 
+    // Lido DEPOIS da espera: quem liga o bracketed paste é o editor de linha
+    // do shell, e lido antes, numa sessão nova, ainda daria `false` — o
+    // multiline seria recusado por um estado que já não valia.
+    let bracketed = state
+        .pty_pool
+        .bracketed_paste(id)
+        .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
+    let continuing = state.pty_pool.continuation(id).unwrap_or(false);
+    let (normalized, _) = rich_input::normalize(&text);
+    // Snippet chamado pelo nome vira o comando dele (S5). Só no começo de um
+    // comando: na continuação o texto é o resto de outro.
+    let normalized = if continuing {
+        normalized
+    } else {
+        match expand_snippet_alias(&state, id, &normalized)? {
+            Some(SnippetAlias::Run(command)) => command,
+            // Segredo: nada vai ao PTY agora. O diálogo pede, mascarado, e
+            // quem escreve depois é o `run_snippet`.
+            Some(SnippetAlias::Ask(ask)) => return Ok(ShellSubmit::Ask(ask)),
+            None => normalized,
+        }
+    };
+    if shell_line_waits(&normalized, bracketed, continuing) {
+        return Ok(ShellSubmit::Incomplete);
+    }
+    let bytes = shell_line_bytes(&normalized, bracketed)?;
+
     let _submitting = state.rich_input_submit.lock();
-    state.pty_pool.write(id, &bytes).map_err(|e| e.to_string())
+    state
+        .pty_pool
+        .write(id, &bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(ShellSubmit::Sent)
+}
+
+/// O que o nome de um snippet na linha virou.
+enum SnippetAlias {
+    Run(String),
+    Ask(SnippetAsk),
+}
+
+/// O pedido de segredo do quadro D2: o snippet e os campos, os comuns já com
+/// o que veio pela linha. O segredo nunca vem preenchido.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnippetAsk {
+    snippet_id: String,
+    name: String,
+    description: Option<String>,
+    command: String,
+    fields: Vec<snippet::AskField>,
+    /// De onde o snippet veio: o de repositório foi escrito por outra pessoa,
+    /// e o diálogo diz isso antes de o segredo ser colado.
+    source: snippet::Source,
+    /// A pasta do repositório, quando o snippet veio de lá.
+    repo: Option<String>,
+}
+
+/// O nome da pasta do repositório de `cwd` (`.tyba/config.toml` mora nela).
+fn repo_name_of(cwd: Option<&std::path::Path>) -> Option<String> {
+    let top = repo::toplevel(&repo::canonicalize_or(cwd?))?;
+    Some(top.file_name()?.to_string_lossy().into_owned())
+}
+
+/// A linha, se ela chama um snippet pelo nome, já trocada pelo comando dele.
+/// Ver [`snippet::expand_alias`].
+fn expand_snippet_alias(
+    state: &AppState,
+    id: SessionId,
+    line: &str,
+) -> Result<Option<SnippetAlias>, String> {
+    let cwd = session_cwd_of(state, id).ok();
+    let snippets = snippets_for(state, cwd.as_deref()).unwrap_or_default();
+    if snippets.is_empty() {
+        return Ok(None);
+    }
+    let sid = id.to_string();
+    let shadows = |name: &str| {
+        completion::binary::path_names(&sid)
+            .iter()
+            .any(|n| n == name)
+            || completion::binary::reported(&sid)
+                .iter()
+                .any(|c| c.name == name)
+    };
+    match snippet::expand_alias(line, &snippets, &shadows) {
+        Ok(Some((hit, snippet::Expansion::Command(command)))) => {
+            let _ = state.store.touch_snippet(&hit.id);
+            Ok(Some(SnippetAlias::Run(command)))
+        }
+        Ok(Some((hit, snippet::Expansion::Ask(fields)))) => {
+            Ok(Some(SnippetAlias::Ask(SnippetAsk {
+                snippet_id: hit.id.clone(),
+                name: hit.name.clone(),
+                description: hit.description.clone(),
+                command: hit.command.clone(),
+                fields,
+                source: hit.source,
+                repo: (hit.source == snippet::Source::Repo)
+                    .then(|| repo_name_of(cwd.as_deref()))
+                    .flatten(),
+            })))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// O que o Enter da linha do TYBA fez.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ShellSubmit {
+    /// Foi para o shell.
+    Sent,
+    /// O comando está pela metade: nada foi escrito, e a caixa quebra a linha.
+    Incomplete,
+    /// Snippet com segredo: nada foi escrito, e o front abre o diálogo
+    /// mascarado. A linha fica como está até o dono rodar ou cancelar.
+    Ask(SnippetAsk),
+}
+
+/// Roda um snippet com segredo (quadro D2) pela MESMA escrita do Enter da
+/// linha: portão do editor de linha, `shell_line_bytes` e o lock de
+/// submissão. A quebra que executa é montada aqui, no core, depois das
+/// checagens — o webview só manda o id do snippet e os valores.
+///
+/// O segredo entra na redação ANTES de chegar ao PTY: bloco, checkpoint,
+/// histórico e o header do comando em execução só o veem redigido — também
+/// depois de reiniciar, pelo replay do daemon. No disco fica só a impressão
+/// ([`session::prints`]), nunca o valor.
+#[tauri::command]
+async fn run_snippet(
+    state: State<'_, AppState>,
+    id: SessionId,
+    snippet_id: String,
+    values: Vec<(String, String)>,
+) -> Result<(), String> {
+    let cwd = session_cwd_of(&state, id).ok();
+    let found = snippets_for(&state, cwd.as_deref())?
+        .into_iter()
+        .find(|s| s.id == snippet_id)
+        .ok_or("snippet não encontrado")?;
+    let fields = snippet::placeholders(&found.command);
+    let secrets: Vec<String> = fields
+        .iter()
+        .filter(|f| f.secret)
+        .map(|f| {
+            let value = values
+                .iter()
+                .find(|(k, _)| *k == f.name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            snippet::check_secret(&f.name, &value).map(|()| value)
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let command = snippet::render(&found.command, &values);
+    snippet::validate(&found.name, &command).map_err(|e| e.to_string())?;
+    if command.contains('\n') {
+        return Err(snippet::AliasError::Multiline(found.name).to_string());
+    }
+    // O Enter da linha seguraria isto como continuação; aqui não há caixa
+    // para quebrar a linha, então a aspa aberta é recusada.
+    if rich_input::is_incomplete(&command) {
+        return Err("o comando do snippet ficou com aspas ou barra abertas".into());
+    }
+    let gate = state
+        .pty_pool
+        .line_editor_gate(id)
+        .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
+    let _ = wait_for_line_editor(gate).await;
+    if state.pty_pool.continuation(id).unwrap_or(false) {
+        return Err("o shell ainda espera o resto de outro comando".into());
+    }
+    let bracketed = state
+        .pty_pool
+        .bracketed_paste(id)
+        .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
+    let bytes = shell_line_bytes(&command, bracketed)?;
+    for value in &secrets {
+        session::prints::remember(value);
+    }
+    let _submitting = state.rich_input_submit.lock();
+    state
+        .pty_pool
+        .write(id, &bytes)
+        .map_err(|e| e.to_string())?;
+    let _ = state.store.touch_snippet(&found.id);
+    Ok(())
+}
+
+/// Prévia do quadro D2 ("Vai rodar"): o comando com os campos comuns
+/// preenchidos e o segredo mascarado. Não toca o snippet.
+#[tauri::command]
+fn snippet_ask_preview(command: String, values: Vec<(String, String)>) -> String {
+    let masked: Vec<(String, String)> = snippet::placeholders(&command)
+        .into_iter()
+        .map(|p| {
+            let value = if p.secret {
+                "••••".to_string()
+            } else {
+                values
+                    .iter()
+                    .find(|(k, _)| *k == p.name)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default()
+            };
+            (p.name, value)
+        })
+        .collect();
+    snippet::render(&command, &masked)
+}
+
+/// O "Salvar como snippet" (quadro B): alias sugerido e campos, com o
+/// segredo já mascarado. `command` é o do bloco ou do histórico, já redigido.
+#[tauri::command]
+fn snippet_suggest(command: String) -> Result<snippet::suggest::Suggestion, String> {
+    snippet::suggest::suggest(&command).map_err(|e| e.to_string())
+}
+
+/// A prévia do comando que fica salvo, com as escolhas aplicadas.
+#[tauri::command]
+fn snippet_suggest_preview(
+    command: String,
+    choices: Vec<snippet::suggest::Choice>,
+) -> Result<String, String> {
+    let suggestion = snippet::suggest::suggest(&command).map_err(|e| e.to_string())?;
+    snippet::suggest::apply(&command, &suggestion, &choices).map_err(|e| e.to_string())
+}
+
+/// O alias está livre? `shell` quando um binário, alias ou função do shell da
+/// sessão já atende pelo nome (o snippet local ganharia dele: o diálogo
+/// avisa), `snippet` quando outro snippet já o usa, `invalid` quando não serve
+/// de nome.
+fn alias_status(state: &AppState, id: Option<SessionId>, alias: &str) -> &'static str {
+    let valid = !alias.is_empty()
+        && alias.len() <= 64
+        && !alias.starts_with('-')
+        && alias
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid {
+        return "invalid";
+    }
+    let taken = state
+        .store
+        .list_snippets()
+        .unwrap_or_default()
+        .iter()
+        .any(|s| s.name == alias);
+    if taken {
+        return "snippet";
+    }
+    if let Some(id) = id {
+        let sid = id.to_string();
+        let shell = completion::binary::path_names(&sid)
+            .iter()
+            .any(|n| n == alias)
+            || completion::binary::reported(&sid)
+                .iter()
+                .any(|c| c.name == alias);
+        if shell {
+            return "shell";
+        }
+    }
+    "free"
+}
+
+#[tauri::command]
+fn snippet_alias_status(
+    state: State<'_, AppState>,
+    id: Option<SessionId>,
+    alias: String,
+) -> &'static str {
+    alias_status(&state, id, alias.trim())
+}
+
+/// Grava o snippet do diálogo. O comando sai do core com as escolhas
+/// aplicadas: o webview manda o alias e as escolhas, não o texto final.
+#[tauri::command]
+fn snippet_save_suggested(
+    state: State<'_, AppState>,
+    command: String,
+    alias: String,
+    description: Option<String>,
+    choices: Vec<snippet::suggest::Choice>,
+) -> Result<(), String> {
+    let suggestion = snippet::suggest::suggest(&command).map_err(|e| e.to_string())?;
+    let saved =
+        snippet::suggest::apply(&command, &suggestion, &choices).map_err(|e| e.to_string())?;
+    let alias = alias.trim().to_string();
+    snippet::validate(&alias, &saved).map_err(|e| e.to_string())?;
+    match alias_status(&state, None, &alias) {
+        "free" => {}
+        "snippet" => return Err(format!("{alias}: já existe um snippet com esse nome")),
+        _ => return Err(format!("{alias}: nome inválido")),
+    }
+    state
+        .store
+        .save_snippet(&snippet::Snippet {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: alias,
+            command: saved,
+            description: description
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty()),
+            tags: Vec::new(),
+            source: snippet::Source::Local,
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// "Não perguntar mais para este comando": grava a assinatura do curl,
+/// calculada aqui a partir do comando do bloco, e nunca o comando.
+#[tauri::command]
+fn snippet_invite_refuse(state: State<'_, AppState>, command: String) -> Result<(), String> {
+    let sig = snippet::suggest::signature(&command).ok_or("não é um curl")?;
+    state
+        .store
+        .refuse_snippet_invite(&sig)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn snippet_invite_refusals(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    state
+        .store
+        .list_snippet_invite_refusals()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn snippet_invite_unrefuse(state: State<'_, AppState>, signature: String) -> Result<(), String> {
+    state
+        .store
+        .delete_snippet_invite_refusal(&signature)
+        .map_err(|e| e.to_string())
+}
+
+/// O Enter deve virar quebra de linha na caixa em vez de submissão?
+///
+/// Só quando o comando inteiro pode sair depois como UM bracketed paste. Sem
+/// bracketed paste (bash 3.2 do macOS) o multiline é recusado, e segurar o
+/// `ls \` na caixa trocaria uma continuação que funciona — o shell no `PS2`,
+/// linha a linha — por um erro. Na continuação o texto é o RESTO de um
+/// comando que o shell já tem: julgá-lo sozinho daria errado (`echo "` fecha
+/// aspas abertas antes, não abre novas).
+fn shell_line_waits(normalized: &str, bracketed: bool, continuing: bool) -> bool {
+    bracketed && !continuing && rich_input::is_incomplete(normalized)
 }
 
 /// O que a linha do TYBA escreve no PTY por um Enter: limpa, texto, quebra.
@@ -5261,13 +10692,103 @@ fn write_control(state: State<'_, AppState>, id: SessionId, bytes: String) -> Re
         return Err("apenas caracteres de controle".into());
     }
     state
+        .owner_input
+        .record(&id.to_string(), bytes.as_bytes(), approvals::now_ms());
+    state
         .pty_pool
         .write(id, bytes.as_bytes())
         .map_err(|e| e.to_string())
 }
 
+/// Pausa/retoma o agente da sessão (botão ‖ do FocusHUD): SIGSTOP/SIGCONT
+/// no process group e o estado no core. Só Unix; no Windows a UI nem
+/// mostra o botão.
+#[tauri::command]
+fn agent_pause(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+    paused: bool,
+) -> Result<(), String> {
+    pause_agent(&app, &state, id, paused)
+}
+
+#[cfg(unix)]
+fn pause_agent(
+    app: &AppHandle,
+    state: &AppState,
+    id: SessionId,
+    paused: bool,
+) -> Result<(), String> {
+    let now = approvals::now_ms();
+    let session = state.sessions.get(id).ok_or("sessão não existe")?;
+    if session.paused_at_ms.is_some() == paused {
+        return Ok(());
+    }
+    // Checa antes de mandar o sinal: nada de parar um processo que o core
+    // não vai registrar como pausado.
+    if paused {
+        if !matches!(session.kind, session::SessionKind::Agent { .. }) {
+            return Err(crate::error::AppError::new("session.pause_not_agent").json());
+        }
+        if session.turn_started_at_ms.is_none() {
+            return Err(crate::error::AppError::new("session.pause_no_turn").json());
+        }
+    }
+    state
+        .pty_pool
+        .pause_group(id, paused)
+        .map_err(|e| e.to_string())?;
+    state.sessions.set_paused(app, id, paused, now)
+}
+
+#[cfg(not(unix))]
+fn pause_agent(_: &AppHandle, _: &AppState, _: SessionId, _: bool) -> Result<(), String> {
+    Err(crate::error::AppError::new("session.pause_unsupported_os").json())
+}
+
+/// Encerra o turno do agente como o dono faria: Esc no PTY (Claude Code e
+/// Codex cancelam o turno com Esc). Nunca mata a sessão. Pausado, retoma
+/// antes: parado, o agente não leria a tecla.
+#[tauri::command]
+fn agent_stop_turn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: SessionId,
+) -> Result<(), String> {
+    if state
+        .sessions
+        .get(id)
+        .is_some_and(|s| s.paused_at_ms.is_some())
+    {
+        pause_agent(&app, &state, id, false)?;
+    }
+    state
+        .owner_input
+        .record(&id.to_string(), b"\x1b", approvals::now_ms());
+    state.pty_pool.write(id, b"\x1b").map_err(|e| e.to_string())
+}
+
 /// Consulta o modo prompt em vez de esperar o evento: quem assina depois do
 /// primeiro prompt nunca receberia o `633;P` e ficaria sem a linha de comando.
+/// Prévia de texto de uma sessão (nó do Orbit fora do zoom 100%): as
+/// últimas linhas da tela renderizada pelo core, no tamanho real do PTY.
+#[tauri::command]
+fn session_screen_lines(state: State<'_, AppState>, id: SessionId, max: usize) -> Vec<String> {
+    state
+        .pty_pool
+        .screen_lines(id, max.min(200))
+        .unwrap_or_default()
+}
+
+/// Ctrl+L na linha de comando: limpa a lista de blocos da sessão, pelo mesmo
+/// caminho do `clear` (apaga do disco e avisa o front), sem rodar comando nem
+/// deixar bloco.
+#[tauri::command]
+fn wipe_blocks(id: SessionId) {
+    blocks::submit(blocks::Work::Wipe(id.to_string()));
+}
+
 /// Blocos já gravados de uma sessão, para reabrir mostrando o que aconteceu
 /// antes. Nada é gravado sem ser usado (ADR de 2026-07-10).
 #[tauri::command]
@@ -5275,6 +10796,10 @@ async fn session_blocks(
     state: State<'_, AppState>,
     id: SessionId,
 ) -> Result<Vec<blocks::Block>, String> {
+    // Sessão efêmera (nó Terminal do Orbit): os blocos só existem em memória.
+    if let Some(live) = blocks::LIVE.list(&id.to_string()) {
+        return Ok(live);
+    }
     state
         .store
         .list_blocks(&id.to_string(), 200)
@@ -5286,6 +10811,18 @@ fn session_prompt_mode(state: State<'_, AppState>, id: SessionId) -> bool {
     state.pty_pool.prompt_mode(id).unwrap_or(false)
 }
 
+/// O estado do comando da sessão, o mesmo do `session://command/{id}`.
+/// Consulta além do evento: o religar do daemon (D4) refaz o comando em curso
+/// no boot, antes de o front assinar, e quem assina tarde não ouve nada.
+/// `None` para sessão inexistente ou já morta.
+#[tauri::command]
+fn session_command(
+    state: State<'_, AppState>,
+    id: SessionId,
+) -> Option<pty::SessionCommandPayload> {
+    state.pty_pool.command_state(id)
+}
+
 /// Esta sessão subiu com o hook do TYBA injetado?
 ///
 /// Separado de [`session_prompt_mode`] porque `false` lá é ambíguo — responde
@@ -5295,6 +10832,14 @@ fn session_prompt_mode(state: State<'_, AppState>, id: SessionId) -> bool {
 /// e acaba prometendo uma linha de comando que nunca chega.
 ///
 /// `false` também para sessão inexistente ou já morta: sem PTY não há hook.
+/// O shell que está subindo (qual, e o rc que lê): a etapa real da linha do
+/// TYBA enquanto o primeiro prompt não chega. `None` em sessão remota, de
+/// agente ou já morta.
+#[tauri::command]
+fn session_shell_boot(state: State<'_, AppState>, id: SessionId) -> Option<pty::ShellBoot> {
+    state.pty_pool.shell_boot(id)
+}
+
 #[tauri::command]
 fn session_hook_expected(state: State<'_, AppState>, id: SessionId) -> bool {
     state.pty_pool.hook_expected(id).unwrap_or(false)
@@ -5353,7 +10898,13 @@ struct HistoryHit {
 /// Só conta: nada entra no banco antes de o usuário mandar importar. É o que o
 /// convite de primeiro uso mostra.
 #[tauri::command]
-fn scan_shell_history_sources() -> Result<Vec<history::import::source::SourceScan>, String> {
+async fn scan_shell_history_sources() -> Result<Vec<history::import::source::SourceScan>, String> {
+    tauri::async_runtime::spawn_blocking(scan_history_sources)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn scan_history_sources() -> Result<Vec<history::import::source::SourceScan>, String> {
     let Some(home) = ssh::home_dir() else {
         return Ok(Vec::new());
     };
@@ -5370,19 +10921,19 @@ fn scan_shell_history_sources() -> Result<Vec<history::import::source::SourceSca
 /// aqui. O único canal que o agente tem com o core é o socket de hook, e a
 /// resposta dele é uma decisão (`HookAction`), nunca uma ação como esta.
 #[tauri::command]
-fn import_shell_history(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<history::import::ImportReport, String> {
-    let Some(home) = ssh::home_dir() else {
-        return Err("history_import_no_home".into());
-    };
-    let sources = history::import::source::resolve(&home, &|name| std::env::var(name).ok());
-    let report = history::import::run(&state.store, &sources, &mut |progress| {
-        let _ = app.emit(history::import::EVENT_PROGRESS, progress);
+async fn import_shell_history(app: AppHandle) -> Result<history::import::ImportReport, String> {
+    off_main(app, move |app, state| {
+        let Some(home) = ssh::home_dir() else {
+            return Err("history_import_no_home".into());
+        };
+        let sources = history::import::source::resolve(&home, &|name| std::env::var(name).ok());
+        let report = history::import::run(&state.store, &sources, &mut |progress| {
+            let _ = app.emit(history::import::EVENT_PROGRESS, progress);
+        })
+        .map_err(|error| error.to_string())?;
+        Ok(report)
     })
-    .map_err(|error| error.to_string())?;
-    Ok(report)
+    .await?
 }
 
 /// Fuzzy + frecência no core: o webview recebe a lista já ordenada (princípio #1).
@@ -5425,6 +10976,7 @@ fn history_hits(
     cwd: Option<&str>,
     repo_root: Option<&str>,
     limit: usize,
+    ordem: history::Ordem,
 ) -> Result<Vec<HistoryHit>, String> {
     history_hits_filtered(
         state,
@@ -5434,10 +10986,7 @@ fn history_hits(
         None,
         &history::HistoryFilter::default(),
         limit,
-        // O ghost PREVÊ: "o que você provavelmente vai rodar". Aqui o que se
-        // usa todo dia vale mais que o que rodou uma vez — trocar por recência
-        // faria o cinza sugerir o último comando em vez do provável.
-        history::Ordem::Frecencia,
+        ordem,
     )
 }
 
@@ -5452,14 +11001,53 @@ fn history_hits_filtered(
     limit: usize,
     ordem: history::Ordem,
 ) -> Result<Vec<HistoryHit>, String> {
+    let candidates = state
+        .store
+        .history_candidates_filtered(Some(query.trim()), cwd, repo_root, session_id, filter)
+        .map_err(|e| e.to_string())?;
+    let grid = rank_history(candidates, query, limit, ordem);
+    let Some(mut own) = own_history_hits(session_id, query, cwd, repo_root, filter, limit, ordem)
+    else {
+        return Ok(grid);
+    };
+    // Sessão efêmera: o histórico dela primeiro; o da grade, que é do mesmo
+    // dono, depois — sem repetir o que ela já mostra.
+    for hit in grid {
+        if !own.iter().any(|mine| mine.command == hit.command) {
+            own.push(hit);
+        }
+    }
+    own.truncate(limit.min(500));
+    Ok(own)
+}
+
+/// O histórico da própria sessão efêmera (`history::LIVE`), ranqueado como o
+/// do banco. `None` quando a sessão não é efêmera (então só o banco responde).
+fn own_history_hits(
+    session_id: Option<&str>,
+    query: &str,
+    cwd: Option<&str>,
+    repo_root: Option<&str>,
+    filter: &history::HistoryFilter,
+    limit: usize,
+    ordem: history::Ordem,
+) -> Option<Vec<HistoryHit>> {
+    let records = history::LIVE.list(session_id?)?;
+    let candidates = history::live_candidates(&records, cwd, repo_root, filter);
+    Some(rank_history(candidates, query, limit, ordem))
+}
+
+/// Fuzzy filtra, a `ordem` ordena, o teto corta.
+fn rank_history(
+    candidates: Vec<history::HistoryCandidate>,
+    query: &str,
+    limit: usize,
+    ordem: history::Ordem,
+) -> Vec<HistoryHit> {
     use fuzzy_matcher::skim::SkimMatcherV2;
     use fuzzy_matcher::FuzzyMatcher;
 
     let query = query.trim();
-    let candidates = state
-        .store
-        .history_candidates_filtered(Some(query), cwd, repo_root, session_id, filter)
-        .map_err(|e| e.to_string())?;
     let matcher = SkimMatcherV2::default();
     let now = approvals::now_ms() as i64;
     // O fuzzy FILTRA — decide quem aparece. Quem ordena é a `ordem`, e ela
@@ -5498,11 +11086,11 @@ fn history_hits_filtered(
         })
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Ok(scored
+    scored
         .into_iter()
         .take(limit.min(500))
         .map(|(_, hit)| hit)
-        .collect())
+        .collect()
 }
 
 #[derive(serde::Serialize)]
@@ -5519,8 +11107,8 @@ struct CommandSuggestion {
 
 const SUGGEST_LIMIT: usize = 8;
 
-/// O que aparece embaixo da linha de comando: histórico ranqueado por frecência
-/// e snippets, numa lista só. O ranking fica no core (princípio #1) — o webview
+/// O que aparece na lista da linha de comando: histórico em ORDEM DE EXECUÇÃO
+/// e, depois dele, snippets. O ranking fica no core (princípio #1) — o webview
 /// recebe pronto e só desenha.
 #[tauri::command]
 async fn suggest_commands(
@@ -5529,56 +11117,138 @@ async fn suggest_commands(
     cwd: Option<String>,
     repo_root: Option<String>,
 ) -> Result<Vec<CommandSuggestion>, String> {
-    command_suggestions(&state, &query, cwd.as_deref(), repo_root.as_deref())
+    command_suggestions(&state, &query, cwd.as_deref(), repo_root.as_deref(), None)
 }
 
+/// A lista responde "o que eu rodei?", e a resposta é cronológica.
+///
+/// Ela era ordenada por frecência — a mesma conta do ghost — e o comando que
+/// acabou de rodar aparecia no meio, abaixo de um que se usa todo dia. Quem
+/// abre a lista com ↑ espera o gesto do shell: o último executado, já
+/// escolhido, colado na caixa. A frecência continua mandando no cinza (ver
+/// [`ghost_command`]), que é previsão, não registro.
+///
+/// Snippet vem DEPOIS do histórico: antes ele vinha primeiro, e com a lista
+/// abrindo acima da caixa isso o punha no lugar do último comando executado —
+/// justamente o item que o ↑ escolhe.
+///
+/// Sessão efêmera (nó Terminal do Orbit): a lista é SÓ o histórico dela. O ↑
+/// já escolhe o primeiro item, e ↑ e Enter rodando um comando da grade, nunca
+/// digitado no nó, é o defeito que isto fecha. A grade ainda entra no cinza
+/// ([`ghost_command`]), que é previsão e só o `→` aceita.
 fn command_suggestions(
     state: &AppState,
     query: &str,
     cwd: Option<&str>,
     repo_root: Option<&str>,
+    session_id: Option<&str>,
 ) -> Result<Vec<CommandSuggestion>, String> {
     use fuzzy_matcher::skim::SkimMatcherV2;
     use fuzzy_matcher::FuzzyMatcher;
 
     let query = query.trim();
     let matcher = SkimMatcherV2::default();
-    let mut out: Vec<CommandSuggestion> = Vec::new();
-
-    // Snippet primeiro quando o nome casa: foi o usuário que o nomeou, então é
-    // mais intencional do que um comando que ele rodou uma vez sem querer.
+    let mut snippets: Vec<CommandSuggestion> = Vec::new();
     if !query.is_empty() {
         for snippet in state.store.list_snippets().unwrap_or_default() {
             if matcher.fuzzy_match(&snippet.name, query).is_some()
                 || snippet.command.starts_with(query)
             {
-                out.push(CommandSuggestion {
+                snippets.push(CommandSuggestion {
                     command: snippet.command,
                     failed: false,
                     kind: "snippet",
                     label: Some(snippet.name),
                 });
             }
-            if out.len() >= 3 {
+            if snippets.len() >= 3 {
                 break;
             }
         }
     }
 
-    let hits = history_hits(state, query, cwd, repo_root, SUGGEST_LIMIT)?;
-    for hit in hits {
-        if out.iter().any(|s| s.command == hit.command) {
-            continue;
-        }
-        out.push(CommandSuggestion {
-            command: hit.command,
-            failed: hit.failed,
-            kind: "history",
-            label: None,
-        });
+    let own = own_history_hits(
+        session_id,
+        query,
+        cwd,
+        repo_root,
+        &history::HistoryFilter::default(),
+        SUGGEST_LIMIT,
+        history::Ordem::Recencia,
+    );
+    let history = match own {
+        Some(own) => own,
+        None => history_hits(
+            state,
+            query,
+            cwd,
+            repo_root,
+            SUGGEST_LIMIT,
+            history::Ordem::Recencia,
+        )?,
     }
-    out.truncate(SUGGEST_LIMIT);
-    Ok(out)
+    .into_iter()
+    .map(|hit| CommandSuggestion {
+        command: hit.command,
+        failed: hit.failed,
+        kind: "history",
+        label: None,
+    })
+    .collect();
+    Ok(history_then_snippets(history, snippets, SUGGEST_LIMIT))
+}
+
+/// Histórico na ordem em que chegou, depois os snippets que ainda não estão
+/// nele, até o limite. Snippet que repete um comando do histórico sai: o
+/// histórico já o mostra, e mais perto da caixa.
+fn history_then_snippets(
+    history: Vec<CommandSuggestion>,
+    snippets: Vec<CommandSuggestion>,
+    limit: usize,
+) -> Vec<CommandSuggestion> {
+    let mut out = history;
+    for snippet in snippets {
+        if !out.iter().any(|s| s.command == snippet.command) {
+            out.push(snippet);
+        }
+    }
+    out.truncate(limit);
+    out
+}
+
+/// O resto em cinza: o comando que o dono PROVAVELMENTE vai rodar.
+///
+/// Frecência, e não recência: o que se usa todo dia vale mais que o que rodou
+/// uma vez — trocar por recência faria o cinza sugerir o último comando em vez
+/// do provável. Só serve comando que começa EXATAMENTE com o que está escrito
+/// (sem `trim`): ghost que não é prefixo mentiria sobre o que o `→` completa.
+///
+/// Sessão efêmera: o histórico dela primeiro, a grade depois
+/// ([`history_hits_filtered`]).
+fn ghost_command(
+    state: &AppState,
+    raw_query: &str,
+    cwd: Option<&str>,
+    repo_root: Option<&str>,
+    session_id: Option<&str>,
+) -> Option<String> {
+    if raw_query.trim().is_empty() {
+        return None;
+    }
+    history_hits_filtered(
+        state,
+        raw_query,
+        cwd,
+        repo_root,
+        session_id,
+        &history::HistoryFilter::default(),
+        SUGGEST_LIMIT,
+        history::Ordem::Frecencia,
+    )
+    .ok()?
+    .into_iter()
+    .map(|hit| hit.command)
+    .find(|command| command.len() > raw_query.len() && command.starts_with(raw_query))
 }
 
 #[derive(serde::Serialize)]
@@ -5594,6 +11264,9 @@ struct BinarySuggestion {
 #[serde(rename_all = "camelCase")]
 struct LineSuggestions {
     commands: Vec<CommandSuggestion>,
+    /// Ver [`ghost_command`]. Separado de `commands` porque as duas perguntas
+    /// têm ordens diferentes: a lista é cronológica, o cinza é frecência.
+    ghost: Option<String>,
     paths: Vec<String>,
     arguments: Vec<ArgumentSuggestion>,
     binaries: Vec<BinarySuggestion>,
@@ -5611,6 +11284,11 @@ fn remote_path_suggestions(
     token: &str,
 ) -> Option<Vec<String>> {
     let id = SessionId::parse_str(session_id?).ok()?;
+    // A sessão no daemon de um host: o painel de arquivos de lá ainda não
+    // existe (R2), e o disco local responderia sobre outra máquina (regra 25).
+    if matches!(state.sessions.get(id)?.kind, SessionKind::Remote { .. }) {
+        return Some(Vec::new());
+    }
     let (host_id, alias, _) = ssh_target(state, id)?;
     let panel = state
         .remote_files
@@ -5626,8 +11304,10 @@ fn remote_path_suggestions(
 /// O Host de uma sessão SSH, pelo id que o front manda como texto.
 fn host_of_session(state: &AppState, session_id: &str) -> Option<String> {
     let id = SessionId::parse_str(session_id).ok()?;
+    // A sessão no daemon de um host também é do servidor: sem os nomes de
+    // lá a lista fica vazia, nunca a do disco local (regra 25).
     match state.sessions.get(id)?.kind {
-        SessionKind::Ssh { host_id } => Some(host_id),
+        SessionKind::Ssh { host_id } | SessionKind::Remote { host_id } => Some(host_id),
         _ => None,
     }
 }
@@ -5727,10 +11407,24 @@ async fn suggest_line(
         }
         _ => Vec::new(),
     };
-    let commands = command_suggestions(&state, &query, cwd.as_deref(), repo_root.as_deref())?;
+    let commands = command_suggestions(
+        &state,
+        &query,
+        cwd.as_deref(),
+        repo_root.as_deref(),
+        session_id.as_deref(),
+    )?;
+    let ghost = ghost_command(
+        &state,
+        &query,
+        cwd.as_deref(),
+        repo_root.as_deref(),
+        session_id.as_deref(),
+    );
     let binaries = binary_suggestions(&state, session_id.as_deref(), command_prefix.as_deref());
     Ok(LineSuggestions {
         commands,
+        ghost,
         paths,
         arguments,
         binaries,
@@ -5742,16 +11436,13 @@ async fn suggest_line(
 /// listar para sugerir: nenhuma decisão de segurança sai daqui, e o usuário
 /// alcança qualquer caminho digitando de qualquer jeito.
 #[tauri::command]
-fn complete_path(cwd: String, token: String) -> Vec<String> {
+async fn complete_path(cwd: String, token: String) -> Vec<String> {
     if cwd.is_empty() {
         return Vec::new();
     }
-    completion::complete_path(std::path::Path::new(&cwd), &token)
+    blocking_or_default(move || completion::complete_path(std::path::Path::new(&cwd), &token)).await
 }
 
-/// Subcomando e flag vêm do histórico do próprio dono: para `git co`, os
-/// comandos que começaram com `git `. Personalizado, sem base externa e sem
-/// manutenção — a do Warp é AGPL e está fora de alcance.
 /// Candidatos vindos de quem sabe: o git, o `package.json`, o `Makefile`, o
 /// gestor de conexões.
 ///
@@ -5773,15 +11464,25 @@ fn provider_candidates(
     let root = repo_root.map(std::path::Path::new);
     let here = cwd.map(std::path::Path::new);
 
+    use completion::generator::GitQuery;
+    // Onde o git roda: o diretório do painel, quando ele está dentro do repo —
+    // é o que faz `git add ` em `src/` oferecer `main.rs` e não `src/main.rs`.
+    // Fora do repo (ou sem repo, como na sessão SSH, cujo cwd é de OUTRA
+    // máquina) não há o que perguntar ao git local.
+    let git_dir = root.map(|repo| match here {
+        Some(dir) if dir.starts_with(repo) => dir,
+        _ => repo,
+    });
+    let ask_git = |query: GitQuery| -> Vec<String> {
+        git_dir
+            .map(|dir| completion::generator::run(query, dir))
+            .unwrap_or_default()
+    };
+
     match provider {
-        Provider::GitBranch => {
-            let Some(repo) = root else {
-                return Vec::new();
-            };
-            worktree::branches::list(repo)
-                .map(|list| list.branches.into_iter().map(|b| b.name).collect())
-                .unwrap_or_default()
-        }
+        Provider::GitBranch => ask_git(GitQuery::Branches),
+        Provider::GitRemote => ask_git(GitQuery::Remotes),
+        Provider::GitChangedFile => ask_git(GitQuery::ChangedFiles),
         Provider::NpmScript => here
             .and_then(|dir| find_upwards(dir, "package.json", root))
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -5812,6 +11513,12 @@ fn provider_candidates(
 struct ArgumentSuggestion {
     value: String,
     description: Option<String>,
+    /// Quantas vezes o histórico já rodou este passo; 0 = nunca.
+    uses: u32,
+    /// `subcommand` ou `option` quando vem da base — separa os grupos na tela.
+    kind: Option<String>,
+    /// A forma longa da mesma flag (`--message` para `-m`).
+    alias: Option<String>,
 }
 
 /// O comando e o que já foi digitado depois dele.
@@ -5841,6 +11548,14 @@ fn argument_candidates(
         .history_with_prefix(prefix, 400)
         .map_err(|e| e.to_string())?;
     let from_history = completion::next_tokens(&used, prefix, token);
+    let uses = completion::argument::token_uses(
+        &state
+            .store
+            .history_counts_with_prefix(prefix, 400)
+            .unwrap_or_default(),
+        prefix,
+        token,
+    );
 
     let mut found = completion::argument::rank(
         provider_candidates(state, prefix, cwd, repo_root)
@@ -5865,29 +11580,46 @@ fn argument_candidates(
     // histórico, e é a base que sabe o que `commit` FAZ. Então ela enriquece o
     // que já está lá antes de acrescentar o que falta.
     let (comando, escopo) = command_and_scope(prefix);
+    // 150 e não 40: `git ` tem 95 subcomandos, e cortar em ordem alfabética
+    // deixava `push` e `status` de fora da lista que diz "digite para filtrar".
     let da_base = state
         .store
-        .spec_completions(&comando, &escopo, token, 40)
+        .spec_completions_with_kind(&comando, &escopo, token, 150)
         .unwrap_or_default();
     let mut descricoes: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    for (nome, descricao) in &da_base {
+    let mut tipos: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (nome, descricao, tipo) in &da_base {
         if let Some(d) = descricao {
             descricoes.insert(nome.clone(), d.clone());
         }
+        tipos.insert(nome.clone(), tipo.clone());
     }
-    for (nome, _) in da_base {
+    for (nome, _, _) in da_base {
         if !found.contains(&nome) && nome != token {
             found.push(nome);
         }
     }
 
-    found.truncate(40);
-    Ok(found
+    found.truncate(150);
+    let candidates = found
         .into_iter()
-        .map(|value| ArgumentSuggestion {
+        .map(|value| completion::argument::Candidate {
             description: descricoes.remove(&value),
+            uses: uses.get(&value).copied().unwrap_or(0),
+            kind: tipos.remove(&value),
+            alias: None,
             value,
+        })
+        .collect();
+    Ok(completion::argument::pair_flags(candidates)
+        .into_iter()
+        .map(|c| ArgumentSuggestion {
+            value: c.value,
+            description: c.description,
+            uses: c.uses,
+            kind: c.kind,
+            alias: c.alias,
         })
         .collect())
 }
@@ -5914,14 +11646,22 @@ async fn complete_argument(
 }
 
 #[tauri::command]
-fn clear_command_history(
-    state: State<'_, AppState>,
-    repo_root: Option<String>,
-) -> Result<(), String> {
+fn command_history_total(state: State<'_, AppState>) -> Result<i64, String> {
     state
         .store
-        .clear_command_history(repo_root.as_deref())
+        .command_history_total()
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_command_history(app: AppHandle, repo_root: Option<String>) -> Result<(), String> {
+    off_main(app, move |_app, state| {
+        state
+            .store
+            .clear_command_history(repo_root.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await?
 }
 
 /// Painel de estatísticas de agente: agregação em SQL, no core (princípio #1).
@@ -5954,6 +11694,24 @@ fn set_history_enabled(state: State<'_, AppState>, enabled: bool) -> Result<(), 
     Ok(())
 }
 
+/// Spike da proposta 13 (flag `[experimental] codex_app_server`): o que o
+/// observador do `codex app-server` sabe da sessão — tokens, rate limits,
+/// modelo, tamanho do diff e contadores. `None` sem observador (flag
+/// desligada, fluxo normal, outra plataforma). Sem UI por ora.
+#[tauri::command]
+fn codex_observer_snapshot(session_id: String) -> Result<Option<serde_json::Value>, String> {
+    let _id: session::SessionId = session_id.parse().map_err(|_| "id inválido".to_string())?;
+    #[cfg(unix)]
+    {
+        Ok(agent::codex_app_server::snapshot(_id)
+            .and_then(|state| serde_json::to_value(state).ok()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(None)
+    }
+}
+
 /// Locais sempre; do repositório **só depois do consentimento** por hash — o
 /// mesmo de `.tyba/config.toml`. Clonar um repo não coloca comando na paleta.
 #[tauri::command]
@@ -5961,11 +11719,19 @@ async fn list_snippets(
     state: State<'_, AppState>,
     repo_root: Option<String>,
 ) -> Result<Vec<snippet::Snippet>, String> {
+    snippets_for(&state, repo_root.as_deref().map(std::path::Path::new))
+}
+
+/// Os snippets que valem em `dir`: locais e, com consentimento, os do repo.
+fn snippets_for(
+    state: &AppState,
+    dir: Option<&std::path::Path>,
+) -> Result<Vec<snippet::Snippet>, String> {
     let mut snippets = state.store.list_snippets().map_err(|e| e.to_string())?;
-    let Some(root) = repo_root else {
+    let Some(root) = dir else {
         return Ok(snippets);
     };
-    let param = repo::canonicalize_or(std::path::Path::new(&root));
+    let param = repo::canonicalize_or(root);
     let Some(top) = repo::toplevel(&param).map(|t| repo::canonicalize_or(&t)) else {
         return Ok(snippets);
     };
@@ -6001,6 +11767,2007 @@ fn delete_snippet(state: State<'_, AppState>, id: String) -> Result<(), String> 
     state.store.delete_snippet(&id).map_err(|e| e.to_string())
 }
 
+/// A lista já traz o texto que mudou no `.md` com o app fechado (B5), sem
+/// criar arquivo: a nota ainda sem `.md` vai para o disco na primeira
+/// gravação do dono ou no `orbit_get_graph`.
+#[tauri::command]
+fn orbit_list_graphs(
+    state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+) -> Result<Vec<orbit::Graph>, String> {
+    let graphs = state.store.list_orbit_graphs().map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(graphs.len());
+    for graph in graphs {
+        let stored = state
+            .store
+            .get_orbit_graph(&graph.id)
+            .map_err(|e| e.to_string())?;
+        let Some(mut stored) = stored else { continue };
+        let consented = stored.consented;
+        let r = notes.refresh(&mut stored, &mut |g| {
+            state
+                .store
+                .save_orbit_graph(g, consented, None)
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = r {
+            eprintln!("[orbit] notas do grafo {}: {e}", graph.id);
+        }
+        out.push(stored.value);
+    }
+    Ok(out)
+}
+
+/// Abrir o grafo traz para as notas o que mudou no `.md` com o app fechado,
+/// e manda para o disco a nota que ainda não tinha arquivo (B5).
+#[tauri::command]
+fn orbit_get_graph(
+    state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    id: String,
+) -> Result<Option<orbit::Graph>, String> {
+    let Some(mut stored) = state
+        .store
+        .get_orbit_graph(&id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let consented = stored.consented;
+    let mut wrote = false;
+    notes.open(&mut stored, &mut |g| {
+        wrote = true;
+        state
+            .store
+            .save_orbit_graph(g, consented, None)
+            .map_err(|e| e.to_string())
+    })?;
+    if wrote {
+        let mut stripped = stored.value.clone();
+        orbit::secret::strip(&mut stripped);
+        runs.graph_saved(&stripped);
+    }
+    Ok(Some(stored.value))
+}
+
+/// Estado de cada nota do grafo para a tela (B5): no disco, só no TYBA, sem
+/// arquivo, em conflito (com as duas versões) ou recusada.
+#[tauri::command]
+fn orbit_note_states(
+    state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    graph_id: String,
+) -> Result<Vec<orbit::note_file::NoteState>, String> {
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    notes.states(&stored)
+}
+
+/// Conflito da nota: `keep_mine = false` recarrega do disco, `true` grava a
+/// versão do dono por cima. Devolve o texto que a nota fica tendo.
+#[tauri::command]
+async fn orbit_note_resolve(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+    keep_mine: bool,
+) -> Result<String, String> {
+    off_main(app, move |app, _| {
+        app.state::<orbit::note_file::SharedNoteFiles>()
+            .resolve(&graph_id, &node_id, keep_mine)
+    })
+    .await?
+}
+
+/// "Gravar de novo": recria o `.md` da nota sem arquivo. Devolve o caminho
+/// relativo à pasta do grafo.
+#[tauri::command]
+async fn orbit_note_rewrite(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+) -> Result<String, String> {
+    off_main(app, move |app, _| {
+        app.state::<orbit::note_file::SharedNoteFiles>()
+            .rewrite(&graph_id, &node_id)
+    })
+    .await?
+}
+
+/// "Mostrar no Finder" (no Linux e no Windows, "Mostrar na pasta") do `.md`
+/// da nota: o core acha o arquivo pelo nó e recusa o que sair da pasta do
+/// grafo.
+#[tauri::command]
+fn orbit_note_reveal(
+    state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    graph_id: String,
+    node_id: String,
+) -> Result<(), String> {
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    let path = notes.reveal_path(&graph_id, &stored.value.dir, &node_id)?;
+    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string())
+}
+
+/// "Abrir no editor" do `.md` da nota: a aba de editor de uma sessão local
+/// cuja pasta contém o arquivo. Sessão SSH nunca: o caminho é desta máquina,
+/// e o prefixo dele pode casar com um caminho do remoto.
+#[tauri::command]
+async fn orbit_note_open_editor(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    graph_id: String,
+    node_id: String,
+) -> Result<EditorTabOpened, String> {
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    let path = notes.reveal_path(&graph_id, &stored.value.dir, &node_id)?;
+    let local: Vec<SessionId> = state
+        .layout
+        .active_sessions()
+        .into_iter()
+        .filter(|s| remote_target(&state, *s).is_none())
+        .collect();
+    open_in_files_screen(&app, &state, local, &path.to_string_lossy(), false).await
+}
+
+/// "Remover nó" da nota sem arquivo: devolve o grafo gravado.
+#[tauri::command]
+fn orbit_note_remove(
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    graph_id: String,
+    node_id: String,
+) -> Result<orbit::Graph, String> {
+    notes.remove(&graph_id, &node_id)
+}
+
+/// Valida no core antes de gravar: o front oferece só ligação válida, mas não
+/// é quem decide. Grafo salvo pelo dono é dele — fica consentido. Navegador
+/// que saiu do grafo leva junto cookies, login e armazenamento.
+#[tauri::command]
+fn orbit_save_graph(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    views: State<'_, orbit::browser::BrowserViews>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    mut graph: orbit::Graph,
+    note_bases: Option<std::collections::HashMap<String, String>>,
+) -> Result<(), String> {
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    // Nó apagado sai do grupo; o grupo que fica vazio some com as ligações.
+    orbit::group::prune(&mut graph);
+    orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+    let before = state
+        .store
+        .get_orbit_graph(&graph.id)
+        .map_err(|e| e.to_string())?;
+    // B5: o texto das notas é acertado com o `.md` e gravado no banco sob o
+    // mesmo lock (o disco vence; conflito não grava e vira evento).
+    let graph = notes.owner_save(graph, &note_bases.unwrap_or_default(), &mut |g| {
+        state
+            .store
+            .save_orbit_graph(g, true, None)
+            .map_err(|e| e.to_string())
+    })?;
+    // O que o front manda nunca traz valor de secreta (o run segura o dele).
+    let mut stripped = graph.clone();
+    orbit::secret::strip(&mut stripped);
+    runs.graph_saved(&stripped);
+    // Nó apagado leva o rascunho do compositor junto (B2); grupo desfeito
+    // passa o dele a um membro (B3).
+    app.state::<orbit::compose::Drafts>()
+        .retain(before.as_ref().map(|b| &b.value), &graph);
+    app.state::<orbit::design::Design>().retain(&graph);
+    if let Some(before) = before {
+        for node in orbit::browser::removed_browsers(&before.value, &graph) {
+            views.forget(&app, &browser_key(graph.id.clone(), node));
+        }
+        forget_secrets_off_main(before.value, Some(stripped));
+    }
+    Ok(())
+}
+
+/// Secreta destrancada, removida ou do grafo apagado sai do Keychain. Fora
+/// da main thread: o Keychain pode abrir o diálogo de acesso do macOS.
+fn forget_secrets_off_main(before: orbit::Graph, after: Option<orbit::Graph>) {
+    if before.secrets.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        orbit::secret::forget_removed(&orbit::secret::Keychain, &before, after.as_ref());
+    });
+}
+
+/// O Keychain existe neste sistema (só macOS por enquanto). Sem ele o cadeado
+/// das variáveis fica desligado, com aviso.
+#[tauri::command]
+fn orbit_secrets_supported() -> bool {
+    orbit::secret::SUPPORTED
+}
+
+/// Guarda o valor de uma variável secreta no Keychain. O valor só entra:
+/// nunca vai ao banco nem volta ao front por aqui. O Terminal aberto do
+/// grafo fica sabendo que ela mudou (só o nome chega ao front).
+#[tauri::command]
+async fn orbit_secret_set(
+    app: AppHandle,
+    graph_id: String,
+    name: String,
+    value: String,
+) -> Result<(), String> {
+    off_main(app, move |app, _state| {
+        orbit::secret::set(&orbit::secret::Keychain, &graph_id, &name, &value)?;
+        // O Terminal aberto compara pela impressão: "↻ variáveis" (O2).
+        app.state::<orbit::run::SharedRuns>()
+            .secret_changed(&graph_id, &name, &value);
+        Ok(())
+    })
+    .await?
+}
+
+/// O valor de uma secreta para o Revelar (o olho, enquanto pressionado). O
+/// front mostra e descarta; nada é guardado do lado de lá.
+#[tauri::command]
+async fn orbit_secret_reveal(
+    app: AppHandle,
+    graph_id: String,
+    name: String,
+) -> Result<Option<String>, String> {
+    off_main(app, move |_app, _state| {
+        orbit::secret::reveal(&orbit::secret::Keychain, &graph_id, &name)
+    })
+    .await?
+}
+
+#[tauri::command]
+fn orbit_delete_graph(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    views: State<'_, orbit::browser::BrowserViews>,
+    id: String,
+) -> Result<(), String> {
+    // Com execução aberta recusa; senão as execuções (linha e pasta) saem
+    // antes do grafo.
+    app.state::<orbit::run::SharedRuns>().forget_graph(&id)?;
+    let before = state
+        .store
+        .get_orbit_graph(&id)
+        .map_err(|e| e.to_string())?;
+    state
+        .store
+        .delete_orbit_graph(&id)
+        .map_err(|e| e.to_string())?;
+    app.state::<orbit::compose::Drafts>().forget_graph(&id);
+    app.state::<orbit::design::Design>().forget_graph(&id);
+    for node in before
+        .as_ref()
+        .map(|g| orbit::browser::browsers(&g.value))
+        .unwrap_or_default()
+    {
+        views.forget(&app, &browser_key(id.clone(), node));
+    }
+    if let Some(before) = before {
+        forget_secrets_off_main(before.value, None);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn orbit_list_integrations(state: State<'_, AppState>) -> Result<Vec<orbit::Integration>, String> {
+    state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn orbit_save_integration(
+    state: State<'_, AppState>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    integration: orbit::Integration,
+) -> Result<(), String> {
+    orbit::validate_integration(&integration).map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_orbit_integration(&integration, true, None)
+        .map_err(|e| e.to_string())?;
+    runs.integration_saved(&integration);
+    Ok(())
+}
+
+#[tauri::command]
+fn orbit_delete_integration(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    // Integração em uso não sai: o grafo dela deixaria de validar no ▶.
+    let graphs = state.store.list_orbit_graphs().map_err(|e| e.to_string())?;
+    let users = orbit::graphs_using_integration(&graphs, &id);
+    if !users.is_empty() {
+        return Err(format!(
+            "em uso no grafo {}: tire o nó antes de apagar",
+            users
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    // O molde também: aplicado, o grafo não validaria.
+    let templates = state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())?;
+    let users: Vec<&str> = templates
+        .iter()
+        .filter(|t| t.uses_integration(&id))
+        .map(|t| t.name.as_str())
+        .collect();
+    if !users.is_empty() {
+        return Err(format!(
+            "em uso no molde {}: apague o molde antes",
+            users
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    state
+        .store
+        .delete_orbit_integration(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn orbit_list_roles(state: State<'_, AppState>) -> Result<Vec<orbit::Role>, String> {
+    state.store.list_orbit_roles().map_err(|e| e.to_string())
+}
+
+/// Grava o papel na biblioteca desta máquina (o nome é a chave). Instruções
+/// que mudaram marcam "↻ para aplicar" nos agentes rodando com esse papel.
+#[tauri::command]
+fn orbit_save_role(
+    state: State<'_, AppState>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    role: orbit::Role,
+) -> Result<(), String> {
+    orbit::validate_role(&role).map_err(|e| e.to_string())?;
+    let before = state
+        .store
+        .get_orbit_role(&role.name)
+        .map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_orbit_role(&role, None)
+        .map_err(|e| e.to_string())?;
+    if before.as_ref() != Some(&role) {
+        runs.role_saved(&role.name);
+    }
+    Ok(())
+}
+
+/// Apagar deixa o nome como rótulo nos nós que o usavam.
+#[tauri::command]
+fn orbit_delete_role(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state
+        .store
+        .delete_orbit_role(&name)
+        .map_err(|e| e.to_string())
+}
+
+/// Renomear leva junto os nós de todos os grafos desta máquina (e dos runs
+/// abertos, sem marcar nada). Recusa nome que já existe.
+#[tauri::command]
+fn orbit_rename_role(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    from: String,
+    to: String,
+) -> Result<(), String> {
+    let to = to.trim().to_string();
+    if to == from {
+        return Ok(());
+    }
+    orbit::validate_role(&orbit::Role {
+        name: to.clone(),
+        instructions: String::new(),
+    })
+    .map_err(|e| e.to_string())?;
+    if state
+        .store
+        .get_orbit_role(&to)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err(format!("já existe um papel chamado \"{to}\""));
+    }
+    state
+        .store
+        .rename_orbit_role(&from, &to)
+        .map_err(|e| e.to_string())?;
+    let graphs = state.store.list_orbit_graphs().map_err(|e| e.to_string())?;
+    for mut graph in graphs {
+        if orbit::rename_role_in(&mut graph, &from, &to) == 0 {
+            continue;
+        }
+        let consented = state
+            .store
+            .get_orbit_graph(&graph.id)
+            .map_err(|e| e.to_string())?
+            .is_none_or(|s| s.consented);
+        state
+            .store
+            .save_orbit_graph(&graph, consented, None)
+            .map_err(|e| e.to_string())?;
+    }
+    // E os moldes guardados: aplicados, os agentes seguem com o papel.
+    let templates = state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())?;
+    for mut template in templates {
+        if template.rename_role(&from, &to) > 0 {
+            state
+                .store
+                .save_orbit_template(&template)
+                .map_err(|e| e.to_string())?;
+            let _ = app.emit(orbit::template::EVENT_TEMPLATES_CHANGED, ());
+        }
+    }
+    runs.role_renamed(&from, &to);
+    Ok(())
+}
+
+#[tauri::command]
+fn orbit_list_templates(
+    state: State<'_, AppState>,
+) -> Result<Vec<orbit::template::Template>, String> {
+    state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())
+}
+
+/// Guarda os nós `node_ids` do grafo como molde, com as ligações entre eles.
+/// O core lê o grafo do banco: o front grava o que está no debounce antes.
+/// Pasta vira relativa à do grafo; pasta fora dela recusa.
+#[tauri::command]
+fn orbit_save_template(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    graph_id: String,
+    node_ids: Vec<String>,
+    name: String,
+) -> Result<orbit::template::Template, String> {
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    // Conteúdo importado sem consentimento não vira molde: aplicado, rodaria.
+    if !stored.consented {
+        return Err(orbit::template::TemplateError::NotConsented.to_string());
+    }
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    let roles = state.store.list_orbit_roles().map_err(|e| e.to_string())?;
+    let templates = state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())?;
+    orbit::template::check_name_free(&templates, &name, None).map_err(|e| e.to_string())?;
+    let template = orbit::template::from_selection(
+        &stored.value,
+        &integrations,
+        &roles,
+        &node_ids,
+        uuid::Uuid::new_v4().to_string(),
+        &name,
+    )
+    .map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_orbit_template(&template)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit(orbit::template::EVENT_TEMPLATES_CHANGED, ());
+    Ok(template)
+}
+
+#[tauri::command]
+fn orbit_rename_template(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<(), String> {
+    orbit::template::validate_name(&name).map_err(|e| e.to_string())?;
+    let mut template = state
+        .store
+        .get_orbit_template(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or("molde não encontrado")?;
+    let templates = state
+        .store
+        .list_orbit_templates()
+        .map_err(|e| e.to_string())?;
+    orbit::template::check_name_free(&templates, &name, Some(&id)).map_err(|e| e.to_string())?;
+    template.name = name.trim().to_string();
+    state
+        .store
+        .save_orbit_template(&template)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit(orbit::template::EVENT_TEMPLATES_CHANGED, ());
+    Ok(())
+}
+
+#[tauri::command]
+fn orbit_delete_template(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    state
+        .store
+        .delete_orbit_template(&id)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit(orbit::template::EVENT_TEMPLATES_CHANGED, ());
+    Ok(())
+}
+
+/// O que `orbit_apply_template` devolve: o grafo gravado (a tela o adota),
+/// os ids dos nós novos (ficam selecionados) e o que mudou nas variáveis
+/// (o aviso e o ⌘Z).
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OrbitTemplateApplied {
+    graph: orbit::Graph,
+    node_ids: Vec<String>,
+    variables: orbit::template::AppliedVariables,
+}
+
+/// Aplica o molde no grafo com o canto de cima à esquerda em `at`: nós e
+/// ligações com ids novos, pasta sob a do grafo. Valida e grava; devolve o
+/// grafo novo, os nós novos e as variáveis. O front grava o que está no
+/// debounce antes.
+#[tauri::command]
+fn orbit_apply_template(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    graph_id: String,
+    template_id: String,
+    at: orbit::Position,
+) -> Result<OrbitTemplateApplied, String> {
+    let template = state
+        .store
+        .get_orbit_template(&template_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("molde não encontrado")?;
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    let before = stored.value.clone();
+    let mut graph = stored.value;
+    let applied = orbit::template::apply(&template, &mut graph, at, || {
+        uuid::Uuid::new_v4().to_string()
+    })
+    .map_err(|e| e.to_string())?;
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+    // A nota nova do molde grava o próprio `.md` na pasta deste grafo.
+    app.state::<orbit::note_file::SharedNoteFiles>().core_save(
+        Some(&before),
+        &mut graph,
+        stored.consented,
+        &mut |g| {
+            state
+                .store
+                .save_orbit_graph(g, stored.consented, None)
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    runs.graph_saved(&graph);
+    Ok(OrbitTemplateApplied {
+        graph,
+        node_ids: applied.node_ids,
+        variables: applied.variables,
+    })
+}
+
+/// O que o dono faz num grupo (B3): agrupar a seleção, renomear, pôr e
+/// tirar membro, reordenar e desagrupar ([`orbit::group::GroupOp`]). O core
+/// aplica no grafo gravado, valida e grava; devolve o grafo novo. O front
+/// grava o que está no debounce antes e adota o grafo devolvido, como no
+/// molde.
+#[tauri::command]
+fn orbit_group_edit(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    graph_id: String,
+    op: orbit::group::GroupOp,
+) -> Result<orbit::Graph, String> {
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    let before = stored.value.clone();
+    let mut graph = stored.value;
+    orbit::group::apply(&mut graph, op, || uuid::Uuid::new_v4().to_string())
+        .map_err(|e| e.to_string())?;
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+    app.state::<orbit::note_file::SharedNoteFiles>().core_save(
+        Some(&before),
+        &mut graph,
+        stored.consented,
+        &mut |g| {
+            state
+                .store
+                .save_orbit_graph(g, stored.consented, None)
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    let mut stripped = graph.clone();
+    orbit::secret::strip(&mut stripped);
+    runs.graph_saved(&stripped);
+    app.state::<orbit::compose::Drafts>()
+        .retain(Some(&before), &graph);
+    app.state::<orbit::design::Design>().retain(&graph);
+    Ok(graph)
+}
+
+/// ▶ Executar. Recusa no core grafo importado e não confirmado, e revalida o
+/// grafo antes de rodar — o banco não é prova de que ele ainda é válido.
+/// Fora da main thread: parar o run anterior e gravar o novo não seguram a
+/// tela; os nós sobem depois, em outra thread (ver `Runs::start`).
+#[tauri::command]
+async fn orbit_run_start(app: AppHandle, graph_id: String) -> Result<String, String> {
+    // D6 fatia 3: antes do boot religar os runs do Orbit (`Runs::restore`),
+    // o ▶ não via o run que ia voltar e subia um segundo agente ao lado.
+    if !wait_for_boot(Arc::clone(&app.state::<AppState>().boot)).await {
+        return Err(BOOT_NOT_READY.into());
+    }
+    off_main(app, move |app, state| {
+        let stored = state
+            .store
+            .get_orbit_graph(&graph_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("grafo não encontrado")?;
+        let mut graph = orbit::run::startable(stored)?;
+        let integrations = state
+            .store
+            .list_orbit_integrations()
+            .map_err(|e| e.to_string())?;
+        orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+        // O valor das secretas só em memória, para este run.
+        orbit::secret::fill(&mut graph, &orbit::secret::Keychain)?;
+        let runs = app.state::<orbit::run::SharedRuns>();
+        Ok(runs.start(graph, integrations)?.id)
+    })
+    .await?
+}
+
+/// Abre o nó Terminal (sem ▶): uma sessão ao vivo do grafo com o shell do
+/// dono na pasta do nó. Nunca no boot nem ao carregar o grafo — só por este
+/// pedido do dono. Mesmas barreiras do ▶: grafo consentido e válido.
+#[tauri::command]
+async fn orbit_terminal_open(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+) -> Result<orbit::run::Run, String> {
+    // Ver `orbit_run_start`: só depois do boot religar os runs.
+    if !wait_for_boot(Arc::clone(&app.state::<AppState>().boot)).await {
+        return Err(BOOT_NOT_READY.into());
+    }
+    off_main(app, move |app, state| {
+        let stored = state
+            .store
+            .get_orbit_graph(&graph_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("grafo não encontrado")?;
+        let mut graph = orbit::run::startable(stored)?;
+        let integrations = state
+            .store
+            .list_orbit_integrations()
+            .map_err(|e| e.to_string())?;
+        orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+        orbit::secret::fill(&mut graph, &orbit::secret::Keychain)?;
+        app.state::<orbit::run::SharedRuns>()
+            .open_terminal(graph, &node_id)
+    })
+    .await?
+}
+
+/// Os agentes do Orbit que rodavam quando o app fechou (A6): o aviso do
+/// "Retomar". Nada retoma sem o clique do dono.
+#[tauri::command]
+fn orbit_interrupted(app: AppHandle) -> Vec<orbit::resume::Interrupted> {
+    app.state::<orbit::run::SharedRuns>().interrupted()
+}
+
+/// O grafo de um agente do aviso, pelas mesmas barreiras do ▶ e do Abrir
+/// (consentido, válido, segredos do chaveiro). `Ok(None)`: o grafo foi apagado.
+fn orbit_resume_graph(state: &AppState, graph_id: &str) -> Result<Option<orbit::Graph>, String> {
+    let Some(stored) = state
+        .store
+        .get_orbit_graph(graph_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let mut graph = orbit::run::startable(stored)?;
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+    orbit::secret::fill(&mut graph, &orbit::secret::Keychain)?;
+    Ok(Some(graph))
+}
+
+/// "Retomar" de um agente do aviso: `claude --resume`/`codex resume` na pasta
+/// em que ele rodava, como nó do grafo.
+#[tauri::command]
+async fn orbit_interrupted_resume(
+    app: AppHandle,
+    run_id: String,
+    node_id: String,
+) -> Result<orbit::run::Run, String> {
+    // Ver `orbit_run_start`: só depois do boot religar os runs.
+    if !wait_for_boot(Arc::clone(&app.state::<AppState>().boot)).await {
+        return Err(BOOT_NOT_READY.into());
+    }
+    off_main(app, move |app, state| {
+        app.state::<orbit::run::SharedRuns>()
+            .resume_interrupted(&run_id, &node_id, &|g| orbit_resume_graph(&state, g))
+    })
+    .await?
+}
+
+/// "Retomar todos" do aviso (um clique do dono): o core retoma cada agente
+/// da lista e devolve o resultado de cada um; o que falha não segura os outros.
+#[tauri::command]
+async fn orbit_interrupted_resume_all(
+    app: AppHandle,
+) -> Result<Vec<orbit::resume::ResumeOutcome>, String> {
+    // Ver `orbit_run_start`: só depois do boot religar os runs.
+    if !wait_for_boot(Arc::clone(&app.state::<AppState>().boot)).await {
+        return Err(BOOT_NOT_READY.into());
+    }
+    off_main(app, move |app, state| {
+        app.state::<orbit::run::SharedRuns>()
+            .resume_all_interrupted(&|g| orbit_resume_graph(&state, g))
+    })
+    .await
+}
+
+/// "Dispensar" o aviso do "Retomar": a lista some e nada retoma.
+#[tauri::command]
+fn orbit_interrupted_dismiss(app: AppHandle) {
+    app.state::<orbit::run::SharedRuns>().dismiss_interrupted();
+}
+
+/// Fecha o nó Terminal (⋯ → Fechar): mata o process group do shell e fecha a
+/// sessão ao vivo dele, parando os nós criados nela (salvo os mantidos).
+#[tauri::command]
+async fn orbit_terminal_close(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+) -> Result<(), String> {
+    off_main(app, move |app, _state| {
+        app.state::<orbit::run::SharedRuns>()
+            .close_terminal(&graph_id, &node_id)
+    })
+    .await?
+}
+
+/// O ▶ num nó de integração manual: ele roda assim que as entradas chegarem.
+#[tauri::command]
+fn orbit_run_node(
+    runs: State<'_, orbit::run::SharedRuns>,
+    run_id: String,
+    node_id: String,
+) -> Result<(), String> {
+    runs.run_node(&run_id, &node_id)
+}
+
+/// B2: o rascunho do compositor para o nó (vazio se não há). Só em memória.
+#[tauri::command]
+fn orbit_draft_get(
+    drafts: State<'_, orbit::compose::Drafts>,
+    graph_id: String,
+    node_id: String,
+) -> orbit::compose::Draft {
+    drafts.get(&graph_id, &node_id)
+}
+
+/// Guarda o rascunho do nó e devolve os nós do grafo com rascunho (a pílula
+/// "rascunho" no cabeçalho deles).
+#[tauri::command]
+fn orbit_draft_set(
+    drafts: State<'_, orbit::compose::Drafts>,
+    design: State<'_, orbit::design::Design>,
+    graph_id: String,
+    node_id: String,
+    draft: orbit::compose::Draft,
+) -> Result<Vec<String>, String> {
+    design.set_draft(&drafts, &graph_id, &node_id, draft)
+}
+
+/// O recorte que o rascunho anexa (B7), conferido: existe em memória e é
+/// deste grafo.
+fn draft_clip(
+    design: &orbit::design::Design,
+    graph_id: &str,
+    draft: &orbit::compose::Draft,
+) -> Result<Option<orbit::design::Clip>, String> {
+    let Some(id) = &draft.clip else {
+        return Ok(None);
+    };
+    match design.clip(id) {
+        Some(c) if c.graph == graph_id => Ok(Some(c)),
+        _ => Err(orbit::design::CLIP_GONE.into()),
+    }
+}
+
+#[tauri::command]
+fn orbit_drafts(drafts: State<'_, orbit::compose::Drafts>, graph_id: String) -> Vec<String> {
+    drafts.nodes(&graph_id)
+}
+
+/// O que o `@` do compositor lista fora dos nós: os `.md` sem nó no canvas e
+/// os arquivos da pasta do grafo (a busca do input rico, sem a pasta das
+/// notas). Grafo sem pasta ou fora de repositório: listas vazias.
+#[tauri::command]
+async fn orbit_compose_files(
+    app: AppHandle,
+    graph_id: String,
+    query: String,
+    limit: Option<usize>,
+) -> Result<orbit::compose::ComposeFiles, String> {
+    off_main(app, move |app, state| {
+        let Some(stored) = state
+            .store
+            .get_orbit_graph(&graph_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(orbit::compose::ComposeFiles::default());
+        };
+        let notes = app.state::<orbit::note_file::SharedNoteFiles>();
+        let orphans = notes.orphans(&stored);
+        let dir = &stored.value.dir;
+        let files = if dir.is_empty() || !stored.consented {
+            Vec::new()
+        } else {
+            let rel = notes.rel();
+            let limit = limit.unwrap_or(20).min(200);
+            // Grafo numa subpasta: a busca é do repositório inteiro, e o que
+            // fica fora da pasta do grafo sai no filtro — pede com folga.
+            state
+                .worktree_files
+                .files_for(std::path::Path::new(dir), &query, limit + 400)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| orbit::compose::listed_file(f, &rel))
+                .take(limit)
+                .collect()
+        };
+        Ok(orbit::compose::ComposeFiles { orphans, files })
+    })
+    .await?
+}
+
+/// Resolve o que cada menção leva, pelo core: caminho relativo à pasta do
+/// agente (a do grafo no caso comum), o último turno do @nó Agente, a tela
+/// do @Terminal, o texto da nota só no TYBA. É a mesma conta do envio e da
+/// linha "chega ao…".
+fn compose_resolve(
+    app: &AppHandle,
+    state: &AppState,
+    graph: &orbit::Graph,
+    node: &orbit::Node,
+    mentions: Vec<orbit::compose::Mention>,
+) -> Result<Vec<(orbit::compose::Mention, orbit::compose::Resolved)>, String> {
+    use orbit::compose::{BlockKind, Mention, Resolved};
+    let runs = app.state::<orbit::run::SharedRuns>();
+    let notes = app.state::<orbit::note_file::SharedNoteFiles>();
+    let graph_dir = std::path::Path::new(&graph.dir);
+    let agent_dir = std::path::Path::new(graph.node_dir(node));
+    let at = |rel: &str| -> Result<Resolved, String> {
+        let rel = orbit::compose::safe_rel(rel)?;
+        Ok(Resolved::Path(rich_input::rel_path(
+            &graph_dir.join(rel),
+            agent_dir,
+        )))
+    };
+    let mut resolved = Vec::with_capacity(mentions.len());
+    for m in mentions {
+        let r = match &m {
+            Mention::File { path, .. } => at(path)?,
+            Mention::Note {
+                node_id: None,
+                path: Some(path),
+                ..
+            } => at(path)?,
+            Mention::Note {
+                node_id: Some(id), ..
+            } => match notes.path(&graph.id, &graph.dir, id) {
+                Some(abs) => Resolved::Path(rich_input::rel_path(&abs, agent_dir)),
+                None => match graph.nodes.iter().find(|n| &n.id == id).map(|n| &n.kind) {
+                    Some(orbit::NodeKind::Note { markdown, .. }) if !markdown.trim().is_empty() => {
+                        Resolved::Block {
+                            what: BlockKind::Note,
+                            body: markdown.clone(),
+                        }
+                    }
+                    _ => Resolved::Name,
+                },
+            },
+            Mention::Note { .. } => Resolved::Name,
+            Mention::Node { node_id: id, .. } => {
+                match graph.nodes.iter().find(|n| &n.id == id).map(|n| &n.kind) {
+                    Some(orbit::NodeKind::Agent { .. }) => {
+                        runs.last_turn(&graph.id, id)
+                            .map_or(Resolved::Name, |body| Resolved::Block {
+                                what: BlockKind::Turn,
+                                body,
+                            })
+                    }
+                    Some(orbit::NodeKind::Terminal { .. }) => runs
+                        .live_session(&graph.id, id)
+                        .and_then(|s| s.parse::<SessionId>().ok())
+                        .and_then(|s| state.pty_pool.screen_lines(s, orbit::compose::SCREEN_LINES))
+                        .map(|lines| lines.join("\n"))
+                        .filter(|t| !t.trim().is_empty())
+                        .map_or(Resolved::Name, |body| Resolved::Block {
+                            what: BlockKind::Screen,
+                            body,
+                        }),
+                    _ => Resolved::Name,
+                }
+            }
+        };
+        resolved.push((m, r));
+    }
+    Ok(resolved)
+}
+
+/// O grafo gravado e o nó Agente destino do compositor.
+fn compose_target(
+    state: &AppState,
+    graph_id: &str,
+    node_id: &str,
+) -> Result<(orbit::Graph, orbit::Node), String> {
+    let graph = state
+        .store
+        .get_orbit_graph(graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?
+        .value;
+    let node = graph
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .cloned()
+        .ok_or("o nó não existe mais no grafo")?;
+    if !matches!(node.kind, orbit::NodeKind::Agent { .. }) {
+        return Err("o compositor só escreve para nó Agente".into());
+    }
+    Ok((graph, node))
+}
+
+/// A linha "chega ao…" do compositor (C3): o que o core levaria agora com as
+/// menções do rascunho, pela mesma resolução do envio.
+#[tauri::command]
+async fn orbit_compose_goes(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+    draft: orbit::compose::Draft,
+) -> Result<orbit::compose::Goes, String> {
+    off_main(app, move |app, state| {
+        orbit::compose::check(&draft)?;
+        let (graph, node) = compose_target(&state, &graph_id, &node_id)?;
+        let clip = draft_clip(&app.state::<orbit::design::Design>(), &graph_id, &draft)?;
+        let mentions = orbit::compose::live_mentions(&draft.text, &draft.mentions);
+        let resolved = compose_resolve(app, &state, &graph, &node, mentions)?;
+        let mut goes = orbit::compose::goes(&resolved);
+        // O mesmo caminho que o envio vai usar; sem pasta, nenhum.
+        goes.clip = clip.map(|c| clip_goes(&graph, &node, &c));
+        Ok(goes)
+    })
+    .await?
+}
+
+/// ⌘↵ do compositor (B2): monta no core o texto com o que cada menção leva
+/// ([`orbit::compose::assemble`]) e o escreve no terminal do agente pelo
+/// caminho do input rico do dono (colagem e Enter), contando como tecla do
+/// dono (`owner_keys`): a conversa do Orbit não cola por cima. Agente
+/// trabalhando recebe já (a fila é a do próprio CLI); esperando o dono
+/// (prompt de permissão, pergunta) ou com texto digitado no terminal dele,
+/// recusa — o Enter responderia ao pedido ([`orbit::compose::send_refusal`],
+/// conferido logo antes de cada escrita). Nunca no nó Terminal: o shell é do
+/// dono. O rascunho enviado fica guardado até a escrita dar certo. Devolve os
+/// nós do grafo que seguem com rascunho.
+#[tauri::command]
+async fn orbit_compose_send(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+    draft: orbit::compose::Draft,
+) -> Result<Vec<String>, String> {
+    off_main(app, move |app, state| {
+        let drafts = app.state::<orbit::compose::Drafts>();
+        // O que vai é o que fica guardado se o envio falhar (tetos inclusos).
+        let design = app.state::<orbit::design::Design>();
+        design.attach(&graph_id, draft.clip.as_deref(), || {
+            drafts.set(&graph_id, &node_id, draft.clone())
+        })?;
+        let (graph, node) = compose_target(&state, &graph_id, &node_id)?;
+        compose_send_node(app, &state, &graph, &node, &draft)?;
+        drafts.wrote(&graph_id, &node_id);
+        let left = drafts.clear(&graph_id, &node_id);
+        design.sweep(|| drafts.clip_ids());
+        Ok(left)
+    })
+    .await?
+}
+
+/// O envio protegido do compositor para um nó Agente (B2): monta o texto
+/// com o que cada menção leva e cola com Enter, conferindo o estado do
+/// agente antes da colagem e antes do Enter. Não mexe no rascunho.
+fn compose_send_node(
+    app: &AppHandle,
+    state: &AppState,
+    graph: &orbit::Graph,
+    node: &orbit::Node,
+    draft: &orbit::compose::Draft,
+) -> Result<(), String> {
+    let session = app
+        .state::<orbit::run::SharedRuns>()
+        .live_session(&graph.id, &node.id)
+        .ok_or_else(|| format!("{} não está rodando: o rascunho fica guardado", node.title))?;
+    let sid: SessionId = session
+        .parse()
+        .map_err(|_| format!("sessão inválida: {session}"))?;
+    let multiline = rich_input_pastes(state, sid)?;
+    let mentions = orbit::compose::live_mentions(&draft.text, &draft.mentions);
+    let resolved = compose_resolve(app, state, graph, node, mentions)?;
+    let design = app.state::<orbit::design::Design>();
+    let clip = match draft_clip(&design, &graph.id, draft)? {
+        Some(c) => Some(clip_part(state, &design, graph, node, &c)?),
+        None => None,
+    };
+    let text =
+        orbit::compose::assemble_with_clip(&draft.text, &resolved, clip.as_ref(), multiline)?;
+    // A primeira conferência que passa libera a colagem.
+    let pasted = std::cell::Cell::new(false);
+    let refusal = || -> Result<(), String> {
+        let status = state
+            .sessions
+            .get(sid)
+            .map(|s| s.status)
+            .ok_or("o agente não está mais rodando: o rascunho fica guardado")?;
+        let pending = state.owner_input.get(&session).pending;
+        if let Some(why) = orbit::compose::send_refusal(&status, pending) {
+            return Err(why.to_string());
+        }
+        pasted.set(true);
+        Ok(())
+    };
+    let sent = inject_rich_input_guarded(state, sid, &text, true, &refusal);
+    // Colou e não enviou: o texto no terminal conta como do dono, pendente.
+    if sent.is_ok() || pasted.get() {
+        state
+            .owner_input
+            .record_rich(&session, sent.is_ok(), approvals::now_ms());
+    }
+    if sent.is_ok() {
+        if let Some(id) = &draft.clip {
+            design.mark_sent(id);
+        }
+    }
+    sent
+}
+
+/// O que o recorte leva ao nó (a linha "chega ao…"): o caminho que o envio
+/// usaria, ou por que vai só o texto (runner que não lê imagem, ou o motivo
+/// de [`orbit::design::send_path`]).
+fn clip_goes(
+    graph: &orbit::Graph,
+    node: &orbit::Node,
+    clip: &orbit::design::Clip,
+) -> orbit::compose::ClipGoes {
+    let reads_image = clip_reads_image(node);
+    let at = reads_image.then(|| orbit::design::send_path(clip.saved.as_deref(), &graph.dir));
+    let (path, blocked) = match at {
+        Some(Ok(at)) => (
+            Some(rich_input::rel_path(
+                &at,
+                std::path::Path::new(graph.node_dir(node)),
+            )),
+            None,
+        ),
+        Some(Err(why)) => (None, Some(why)),
+        None => (None, None),
+    };
+    orbit::compose::ClipGoes {
+        path,
+        marks: clip.marks.len(),
+        reads_image,
+        blocked,
+    }
+}
+
+/// O runner do nó lê imagem por `@caminho` (B7, [`orbit::design::reads_image`]).
+fn clip_reads_image(node: &orbit::Node) -> bool {
+    matches!(&node.kind, orbit::NodeKind::Agent { runner, .. } if orbit::design::reads_image(*runner))
+}
+
+/// O recorte como vai ao agente (B7): para o runner que lê imagem, o PNG é
+/// gravado agora (uma vez por recorte) em `.tyba/recortes` e vai como
+/// `@caminho` relativo à pasta do agente; para o outro, só o texto. Grafo
+/// importado sem consentimento não grava nem manda nada.
+fn clip_part(
+    state: &AppState,
+    design: &orbit::design::Design,
+    graph: &orbit::Graph,
+    node: &orbit::Node,
+    clip: &orbit::design::Clip,
+) -> Result<orbit::compose::ClipPart, String> {
+    graph_consented(state, &graph.id)?;
+    let image = clip_reads_image(node);
+    let at = if image {
+        // A régua do `send_path` (a prévia "chega ao…"): já gravado e ainda
+        // no disco, reaproveita; senão grava agora.
+        let path = match clip.saved.as_ref().filter(|p| p.exists()) {
+            Some(p) => p.clone(),
+            None => {
+                if graph.dir.is_empty() {
+                    return Err(orbit::design::NO_GRAPH_DIR.into());
+                }
+                let p = orbit::design::save_clip(&graph.dir, &clip.png)?;
+                design.set_saved(&clip.id, p.clone());
+                p
+            }
+        };
+        Some(rich_input::rel_path(
+            &path,
+            std::path::Path::new(graph.node_dir(node)),
+        ))
+    } else {
+        None
+    };
+    Ok(orbit::compose::ClipPart {
+        at,
+        title: clip.browser_title.clone(),
+        body: orbit::design::clip_body(clip, image),
+    })
+}
+
+/// Grafo importado ainda sem consentimento do dono: o Design Mode não lê a
+/// página, não grava recorte e não manda nada.
+fn graph_consented(state: &AppState, graph_id: &str) -> Result<orbit::Graph, String> {
+    let stored = state
+        .store
+        .get_orbit_graph(graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    if !stored.consented {
+        return Err(
+            "grafo importado ainda não confirmado: confirme antes de marcar ou mandar".into(),
+        );
+    }
+    Ok(stored.value)
+}
+
+/// O aviso C6 do compositor: o texto do dono cita algo sensível, ou o
+/// recorte anexado tem algo que a redação pega (página ou notas).
+#[tauri::command]
+fn orbit_compose_sensitive(
+    design: State<'_, orbit::design::Design>,
+    graph_id: String,
+    draft: orbit::compose::Draft,
+) -> bool {
+    rich_input::mentions_sensitive(&draft.text)
+        || draft_clip(&design, &graph_id, &draft)
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.sensitive)
+}
+
+/// O nó Navegador do grafo (título), conferido.
+fn design_browser(graph: &orbit::Graph, node_id: &str) -> Result<String, String> {
+    graph
+        .nodes
+        .iter()
+        .find(|n| n.id == node_id && matches!(n.kind, orbit::NodeKind::Browser { .. }))
+        .map(|n| n.title.clone())
+        .ok_or_else(|| "o nó não é um navegador deste grafo".to_string())
+}
+
+/// B7, Design Mode: o elemento no ponto (x, y em px CSS da página), lido
+/// pelo mundo isolado sem a página ver.
+#[tauri::command]
+async fn orbit_design_element_at(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+    x: f64,
+    y: f64,
+) -> Result<orbit::design::PageElement, String> {
+    off_main(app, move |app, state| {
+        let graph = graph_consented(&state, &graph_id)?;
+        design_browser(&graph, &node_id)?;
+        app.state::<orbit::browser::BrowserViews>().element_at(
+            app,
+            &browser_key(graph_id, node_id),
+            x,
+            y,
+        )
+    })
+    .await?
+}
+
+/// B7: congela a página para marcar. O PNG volta já com os campos
+/// sensíveis cobertos (o cru nunca sai do core).
+#[tauri::command]
+async fn orbit_design_freeze(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+) -> Result<orbit::design::FrozenView, String> {
+    off_main(app, move |app, state| {
+        let graph = graph_consented(&state, &graph_id)?;
+        let title = design_browser(&graph, &node_id)?;
+        let ticket = app
+            .state::<orbit::design::Design>()
+            .freezing(&graph_id, &node_id);
+        let (raw, url) = app
+            .state::<orbit::browser::BrowserViews>()
+            .freeze(app, &browser_key(graph_id.clone(), node_id.clone()))?;
+        let frozen =
+            orbit::design::freeze(&graph_id, &node_id, &title, &url, raw, approvals::now_ms())?;
+        let view = orbit::design::FrozenView::from(&frozen);
+        if !app
+            .state::<orbit::design::Design>()
+            .put_print(frozen, ticket)
+        {
+            return Err("o modo foi fechado ou congelado de novo: entre no modo de novo".into());
+        }
+        Ok(view)
+    })
+    .await?
+}
+
+/// B7: sair do modo (as marcas não ficam; o print parado sai da memória).
+#[tauri::command]
+fn orbit_design_discard(
+    design: State<'_, orbit::design::Design>,
+    graph_id: String,
+    node_id: String,
+) {
+    design.discard_print(&graph_id, &node_id);
+}
+
+/// B7, "Mandar ao agente": desenha as marcas no print parado (coberto) e
+/// guarda o recorte em memória; a tela o anexa ao rascunho do destino
+/// (`clip` do `orbit_draft_set`). Acima de 8 MB volta `tooBig` (a tela
+/// oferece "Só a área das marcas", `onlyMarks`). Pronto, o print sai.
+#[tauri::command]
+async fn orbit_design_cut(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+    print_id: String,
+    marks: Vec<orbit::design::Mark>,
+    only_marks: bool,
+) -> Result<orbit::design::CutOutcome, String> {
+    off_main(app, move |app, state| {
+        graph_consented(&state, &graph_id)?;
+        let design = app.state::<orbit::design::Design>();
+        let frozen = design.print(&graph_id, &node_id, &print_id)?;
+        match orbit::design::cut(&frozen, &marks, only_marks) {
+            Ok(clip) => {
+                let info = orbit::design::ClipInfo::from(&clip);
+                let drafts = app.state::<orbit::compose::Drafts>();
+                design.put_clip(clip, || drafts.clip_ids())?;
+                design.discard_print(&graph_id, &node_id);
+                Ok(orbit::design::CutOutcome::Ready { clip: info })
+            }
+            Err(orbit::design::CutError::TooBig(bytes)) => {
+                Ok(orbit::design::CutOutcome::TooBig { bytes, only_marks })
+            }
+            Err(orbit::design::CutError::Invalid(e)) => Err(e),
+        }
+    })
+    .await?
+}
+
+/// B7, decisão 7: o destino padrão do recorte (quem controla o navegador,
+/// senão o último a quem o dono escreveu); `None`: a tela abre o Para.
+#[tauri::command]
+fn orbit_design_target(
+    state: State<'_, AppState>,
+    drafts: State<'_, orbit::compose::Drafts>,
+    views: State<'_, orbit::browser::BrowserViews>,
+    graph_id: String,
+    node_id: String,
+) -> Result<Option<String>, String> {
+    let used_by = views.used_by(&browser_key(graph_id.clone(), node_id.clone()));
+    let graph = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?
+        .value;
+    Ok(orbit::design::default_target(
+        &graph,
+        &node_id,
+        used_by.as_deref(),
+        drafts.last_to(&graph_id).as_deref(),
+    ))
+}
+
+/// O anexo do compositor: o recorte (coberto, com as marcas) e as notas.
+#[tauri::command]
+fn orbit_clip_info(
+    design: State<'_, orbit::design::Design>,
+    clip_id: String,
+) -> Result<orbit::design::ClipInfo, String> {
+    design
+        .clip(&clip_id)
+        .map(|c| orbit::design::ClipInfo::from(&c))
+        .ok_or_else(|| "o recorte não existe mais".to_string())
+}
+
+/// O × do anexo no rascunho de `nodeId`: o anexo sai desse rascunho; o
+/// recorte só sai da memória se nenhum outro rascunho o tem. Devolve os nós
+/// do grafo com rascunho.
+#[tauri::command]
+fn orbit_clip_drop(
+    design: State<'_, orbit::design::Design>,
+    drafts: State<'_, orbit::compose::Drafts>,
+    graph_id: String,
+    node_id: String,
+    clip_id: String,
+) -> Result<Vec<String>, String> {
+    design.drop_from_draft(&drafts, &graph_id, &node_id, &clip_id)
+}
+
+/// Enviar para o grupo (B3, G5): o mesmo texto e as mesmas menções a cada
+/// membro, um por vez, pelo envio protegido do B2 (cada menção resolvida
+/// para a pasta daquele membro). Quem espera o dono, tem texto pendente ou
+/// não tem sessão fica de fora com o rascunho guardado; a resposta diz
+/// "enviado para N de M" e o motivo de cada um que ficou.
+#[tauri::command]
+async fn orbit_compose_send_group(
+    app: AppHandle,
+    graph_id: String,
+    group_id: String,
+    draft: orbit::compose::Draft,
+) -> Result<orbit::compose::GroupSent, String> {
+    off_main(app, move |app, state| {
+        let drafts = app.state::<orbit::compose::Drafts>();
+        let design = app.state::<orbit::design::Design>();
+        design.attach(&graph_id, draft.clip.as_deref(), || {
+            drafts.set(&graph_id, &group_id, draft.clone())
+        })?;
+        let graph = state
+            .store
+            .get_orbit_graph(&graph_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("grafo não encontrado")?
+            .value;
+        let group = graph
+            .groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .ok_or("o grupo não existe mais no grafo")?;
+        // Só nó Agente, como o `compose_target` do B2.
+        let members: Vec<orbit::Node> = group
+            .members
+            .iter()
+            .filter_map(|m| graph.nodes.iter().find(|n| &n.id == m).cloned())
+            .filter(|n| matches!(n.kind, orbit::NodeKind::Agent { .. }))
+            .collect();
+        let sent = orbit::compose::send_to_group(
+            &drafts,
+            &graph_id,
+            &group_id,
+            &members,
+            &draft,
+            |node| compose_send_node(app, &state, &graph, node, &draft),
+        )?;
+        if !sent.sent.is_empty() {
+            drafts.wrote(&graph_id, &group_id);
+        }
+        design.sweep(|| drafts.clip_ids());
+        Ok(sent)
+    })
+    .await?
+}
+
+/// "Testar com a última entrada": roda só o script da integração com o `in/`
+/// da última execução daquele nó. Mesmas barreiras do ▶ Executar: grafo e
+/// integração consentidos e válidos.
+#[tauri::command]
+fn orbit_integration_test(
+    state: State<'_, AppState>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    integration_id: String,
+    graph_id: String,
+    node_id: String,
+) -> Result<orbit::run::Run, String> {
+    let stored = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?;
+    let graph = orbit::run::startable(stored)?;
+    let integration = state
+        .store
+        .get_orbit_integration(&integration_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("integração não encontrada")?;
+    if !integration.consented {
+        return Err(
+            "integração importada ainda não confirmada: revise e confirme antes de testar".into(),
+        );
+    }
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+    orbit::validate_integration(&integration.value).map_err(|e| e.to_string())?;
+    runs.test_integration(graph, integration.value, &node_id)
+}
+
+/// "↻ o que falhou" do grupo (B3, G6): roda de novo só os membros que
+/// falharam no run aberto (o parado com ■ fica), cada um numa tentativa
+/// nova; o destino que esperava o grupo volta a aguardar. Devolve quem
+/// subiu e quem não, com o motivo. Fora da main thread, como o ↻ do nó.
+#[tauri::command]
+async fn orbit_run_rerun_group(
+    app: AppHandle,
+    run_id: String,
+    group_id: String,
+) -> Result<orbit::run::GroupRerun, String> {
+    off_main(app, move |app, _state| {
+        app.state::<orbit::run::SharedRuns>()
+            .rerun_failed_members(&run_id, &group_id)
+    })
+    .await?
+}
+
+#[tauri::command]
+fn orbit_run_stop(runs: State<'_, orbit::run::SharedRuns>, run_id: String) -> Result<(), String> {
+    runs.stop(&run_id)
+}
+
+/// Apagar um nó rodando: o core para só ele (e o agente vivo depois do
+/// turno) antes de o front tirá-lo do grafo.
+#[tauri::command]
+fn orbit_run_stop_node(
+    runs: State<'_, orbit::run::SharedRuns>,
+    run_id: String,
+    node_id: String,
+) -> Result<(), String> {
+    runs.stop_one(&run_id, &node_id)
+}
+
+/// Apagar no canvas um nó criado por agente: o core o marca descartado,
+/// registra "você apagou" (o agente que o criou fica sabendo) e o para se
+/// ainda vive.
+#[tauri::command]
+fn orbit_run_discard_node(
+    runs: State<'_, orbit::run::SharedRuns>,
+    run_id: String,
+    node_id: String,
+) -> Result<(), String> {
+    runs.discard_created(&run_id, &node_id)
+}
+
+/// ↻ do nó: reiniciar o que roda ou rodar de novo o que terminou, falhou ou
+/// parou, sem ■ Parar tudo. Só com a execução aberta (rodando ou assentada).
+/// Fora da main thread: matar a sessão velha e subir a nova (git, PTY,
+/// agente) não seguram a tela.
+#[tauri::command]
+async fn orbit_run_restart_node(
+    app: AppHandle,
+    run_id: String,
+    node_id: String,
+) -> Result<(), String> {
+    off_main(app, move |app, _state| {
+        app.state::<orbit::run::SharedRuns>()
+            .restart_node(&run_id, &node_id)
+    })
+    .await?
+}
+
+/// "Manter no grafo": os nós que o orquestrador criou no run (ativo,
+/// terminado, parado ou do histórico) entram no grafo salvo como nós normais —
+/// só `node_id` (o "Manter" do nó) ou todos os do `orchestrator` (o "Manter
+/// tudo" do ⋯ dele). O front grava o
+/// que está no debounce antes; o grafo resultante passa pela mesma validação
+/// do salvar e volta para a tela.
+#[tauri::command]
+fn orbit_keep_created(
+    state: State<'_, AppState>,
+    runs: State<'_, orbit::run::SharedRuns>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    run_id: String,
+    node_id: Option<String>,
+    orchestrator: Option<String>,
+) -> Result<orbit::Graph, String> {
+    let run = runs.get(&run_id).ok_or("execução não encontrada")?;
+    let created = orbit::orchestrator::pick_to_keep(
+        runs.created_to_keep(&run_id)?,
+        node_id.as_deref(),
+        orchestrator.as_deref(),
+    )?;
+    let graph_id = run.graph_id;
+    let mut graph = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?
+        .value;
+    let before = graph.clone();
+    orbit::orchestrator::merge_kept(&mut graph, &created, &run.created);
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    orbit::validate_graph(&graph, &integrations).map_err(|e| e.to_string())?;
+    notes.core_save(Some(&before), &mut graph, true, &mut |g| {
+        state
+            .store
+            .save_orbit_graph(g, true, None)
+            .map_err(|e| e.to_string())
+    })?;
+    let ids: Vec<String> = created.into_iter().map(|c| c.node.id).collect();
+    runs.mark_kept(&run_id, &ids);
+    Ok(graph)
+}
+
+#[tauri::command]
+fn orbit_run_get(
+    runs: State<'_, orbit::run::SharedRuns>,
+    run_id: String,
+) -> Result<Option<orbit::run::Run>, String> {
+    Ok(runs.get(&run_id))
+}
+
+/// O fim do log de um nó do run (sem cor, redigido): o card do processo que
+/// já terminou mostra isto no lugar do terminal.
+#[tauri::command]
+fn orbit_node_log(
+    runs: State<'_, orbit::run::SharedRuns>,
+    run_id: String,
+    node_id: String,
+    lines: usize,
+) -> Result<Vec<String>, String> {
+    runs.node_log(&run_id, &node_id, lines)
+}
+
+/// "Ver log inteiro" do nó: o log gravado pelo core, sem cor e redigido.
+#[tauri::command]
+fn orbit_node_log_whole(
+    runs: State<'_, orbit::run::SharedRuns>,
+    run_id: String,
+    node_id: String,
+) -> Result<orbit::run::WholeLog, String> {
+    runs.node_log_whole(&run_id, &node_id)
+}
+
+#[tauri::command]
+fn orbit_runs_list(
+    runs: State<'_, orbit::run::SharedRuns>,
+    graph_id: String,
+) -> Vec<orbit::run::Run> {
+    runs.list(&graph_id)
+}
+
+/// Log ao vivo do contêiner no nó de serviço: liga (ou reaproveita) o
+/// seguidor do Orbit e devolve o que já foi lido. As linhas novas chegam em
+/// lote por `orbit-logs://<id>`.
+#[tauri::command]
+async fn orbit_service_logs_start(
+    app: AppHandle,
+    container_id: String,
+) -> Result<docker::logs::LogsSnapshot, String> {
+    docker_blocking(move || orbit::service::start_logs(&app, &container_id)).await?
+}
+
+/// Estado vivo do serviço no card (no ar / caiu / parado) e se "Subir"
+/// vale. Só lê: o card chama de tempos em tempos.
+#[tauri::command]
+async fn orbit_service_probe(
+    app: AppHandle,
+    source: orbit::ServiceSource,
+) -> Result<orbit::service::ServiceLive, String> {
+    docker_blocking(move || orbit::service::probe(&app, &source)).await
+}
+
+/// "Subir" do nó de serviço: o alvo sai do grafo salvo (não do front), o
+/// contêiner parado sobe e fica registrado para o ⌘Q; o nó que tinha caído
+/// no run aberto roda de novo.
+#[tauri::command]
+async fn orbit_service_start(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+) -> Result<orbit::service::ServiceLive, String> {
+    off_main(app, move |app, state| {
+        let graph = state
+            .store
+            .get_orbit_graph(&graph_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("grafo não encontrado")?
+            .value;
+        let source = graph
+            .nodes
+            .iter()
+            .find_map(|n| match &n.kind {
+                orbit::NodeKind::Service { source } if n.id == node_id => Some(source.clone()),
+                _ => None,
+            })
+            .ok_or("nó de serviço não encontrado")?;
+        orbit::service::start(app, &source)?;
+        app.state::<orbit::run::SharedRuns>()
+            .rerun_service(&graph_id, &node_id);
+        Ok(orbit::service::probe(app, &source))
+    })
+    .await?
+}
+
+/// Só sobrevive o seguidor de contêiner que algum nó de serviço do canvas
+/// mostra; o canvas fechado manda a lista vazia.
+#[tauri::command]
+fn orbit_service_logs_retain(
+    logs: State<'_, orbit::service::ServiceLogs>,
+    container_ids: Vec<String>,
+) {
+    logs.0.retain(&container_ids.into_iter().collect());
+}
+
+/// Por que cada nome de variável do grafo não vira `$NOME` nos terminais do
+/// grafo (`"invalid"`, `"reserved"`), ou `None` quando vira. A regra é a do
+/// core ([`orbit::env::env_name_problem`]); o painel só mostra o aviso.
+#[tauri::command]
+fn orbit_var_env_problems(names: Vec<String>) -> Vec<Option<&'static str>> {
+    names
+        .iter()
+        .map(|n| {
+            orbit::env::env_name_problem(n).map(|p| match p {
+                orbit::env::EnvNameProblem::Invalid => "invalid",
+                orbit::env::EnvNameProblem::Reserved => "reserved",
+            })
+        })
+        .collect()
+}
+
+/// Navegador nativo do nó (Fase 5): o nó existe neste sistema? Sem ele, o
+/// front segue no iframe.
+#[tauri::command]
+fn orbit_browser_native() -> bool {
+    orbit::browser::NATIVE
+}
+
+fn browser_key(graph_id: String, node_id: String) -> orbit::browser::ViewKey {
+    orbit::browser::ViewKey {
+        graph: graph_id,
+        node: node_id,
+    }
+}
+
+/// Abre `url` no navegador nativo do nó. A regra é a do core
+/// (`orbit::browser::policy`): só local; `file://` só `.html` dentro da
+/// pasta do workspace ou de um nó ligado ao navegador. `async`: a regra
+/// confere o disco (`canonicalize`); a view nativa vai para a main thread
+/// pelo `run_on_main_thread`.
+#[tauri::command]
+async fn orbit_browser_navigate(
+    app: AppHandle,
+    graph_id: String,
+    node_id: String,
+    url: String,
+) -> Result<(), String> {
+    off_main(app, move |app, state| {
+        let roots = state
+            .store
+            .get_orbit_graph(&graph_id)
+            .map_err(|e| e.to_string())?
+            .map(|g| orbit::browser::file_roots(&g.value, &node_id))
+            .unwrap_or_default();
+        app.state::<orbit::browser::BrowserViews>().navigate(
+            app,
+            &browser_key(graph_id, node_id),
+            &url,
+            &roots,
+        )
+    })
+    .await?
+}
+
+/// "Apagar dados do navegador" no ⋯ do nó: cookies, login e armazenamento
+/// do nó saem, e a página carrega de novo sem eles. `async`: o apagar mexe
+/// em disco (Windows e Linux) e o navegar de volta também.
+#[tauri::command]
+async fn orbit_browser_clear_data(app: AppHandle, graph_id: String, node_id: String) {
+    let _ = off_main(app, move |app, _| {
+        app.state::<orbit::browser::BrowserViews>()
+            .clear_data(app, &browser_key(graph_id, node_id));
+    })
+    .await;
+}
+
+/// A intenção de geometria do card: `rect` com o marcador e `clip` com a
+/// parte dele à vista, sem nada por cima (sem `clip`, o marcador inteiro),
+/// ou `null` para esconder (o card mostra o print).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn orbit_browser_view(
+    app: AppHandle,
+    views: State<'_, orbit::browser::BrowserViews>,
+    graph_id: String,
+    node_id: String,
+    rect: Option<orbit::browser::ViewRect>,
+    clip: Option<orbit::browser::ViewRect>,
+    zoom: f64,
+    center: Option<(f64, f64)>,
+) {
+    views.set_view(
+        &app,
+        &browser_key(graph_id, node_id),
+        rect,
+        clip,
+        zoom,
+        center,
+    );
+}
+
+#[tauri::command]
+fn orbit_browser_back(
+    app: AppHandle,
+    views: State<'_, orbit::browser::BrowserViews>,
+    graph_id: String,
+    node_id: String,
+) {
+    views.back(&app, &browser_key(graph_id, node_id));
+}
+
+#[tauri::command]
+fn orbit_browser_reload(
+    app: AppHandle,
+    views: State<'_, orbit::browser::BrowserViews>,
+    graph_id: String,
+    node_id: String,
+) {
+    views.reload(&app, &browser_key(graph_id, node_id));
+}
+
+/// O estado atual de um navegador (o card remontado não perde o que já
+/// passou pelo evento).
+#[tauri::command]
+fn orbit_browser_state(
+    views: State<'_, orbit::browser::BrowserViews>,
+    graph_id: String,
+    node_id: String,
+) -> Option<orbit::browser::BrowserState> {
+    views.state(&browser_key(graph_id, node_id))
+}
+
+/// A prévia do card: o último print da página (JPEG em base64).
+#[tauri::command]
+fn orbit_browser_preview(
+    views: State<'_, orbit::browser::BrowserViews>,
+    graph_id: String,
+    node_id: String,
+) -> Option<String> {
+    views.preview(&browser_key(graph_id, node_id))
+}
+
+/// Só sobrevivem os navegadores que o canvas mostra; o Orbit fechado manda
+/// a lista vazia e toda view nativa é destruída.
+#[tauri::command]
+fn orbit_browser_retain(
+    app: AppHandle,
+    views: State<'_, orbit::browser::BrowserViews>,
+    graph_id: String,
+    node_ids: Vec<String>,
+) {
+    views.retain(&app, &graph_id, &node_ids);
+}
+
+/// Grava o `.tyba-orbit.toml` com o grafo e as integrações que ele usa.
+/// Devolve as variáveis zeradas e os campos com segredo literal, para avisar.
+#[tauri::command]
+fn orbit_export(
+    state: State<'_, AppState>,
+    graph_id: String,
+    path: String,
+) -> Result<orbit::export::ExportReport, String> {
+    let graph = state
+        .store
+        .get_orbit_graph(&graph_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("grafo não encontrado")?
+        .value;
+    let integrations = state
+        .store
+        .list_orbit_integrations()
+        .map_err(|e| e.to_string())?;
+    let roles = state.store.list_orbit_roles().map_err(|e| e.to_string())?;
+    orbit::export::export_to(std::path::Path::new(&path), &graph, &integrations, &roles)
+        .map_err(|e| e.to_string())
+}
+
+/// Prévia da importação: lê e valida, devolve tudo que vai rodar e o hash.
+/// Não grava nada.
+#[tauri::command]
+fn orbit_import_preview(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<orbit::export::ImportPreview, String> {
+    let imported =
+        orbit::export::read_import(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
+    let replaces_graph = state
+        .store
+        .get_orbit_graph(&imported.graph.id)
+        .map_err(|e| e.to_string())?
+        .is_some();
+    // Mesma regra do Confirmar, numa cópia: a prévia mostra o arquivo como veio.
+    let renamed_integrations = orbit::export::resolve_integration_ids(
+        &mut imported.clone(),
+        |id| local_orbit_integration(&state, id),
+        String::new,
+    )?
+    .renamed;
+    let dirs = orbit::export::import_dirs(&imported.graph);
+    let role_statuses =
+        orbit::export::role_statuses(&imported.roles, |name| local_orbit_role(&state, name))?;
+    Ok(orbit::export::ImportPreview {
+        imported,
+        replaces_graph,
+        renamed_integrations,
+        dirs,
+        role_statuses,
+    })
+}
+
+fn local_orbit_role(state: &AppState, name: &str) -> Result<Option<orbit::Role>, String> {
+    state.store.get_orbit_role(name).map_err(|e| e.to_string())
+}
+
+fn local_orbit_integration(
+    state: &AppState,
+    id: &str,
+) -> Result<Option<orbit::Integration>, String> {
+    Ok(state
+        .store
+        .get_orbit_integration(id)
+        .map_err(|e| e.to_string())?
+        .map(|stored| stored.value))
+}
+
+/// Confirmar da importação: relê o arquivo e só grava se o hash for o mesmo
+/// que o dono viu na prévia. Grava consentido e com a origem (`imported_hash`).
+/// Cada nó roda na pasta que o dono escolheu em `dirs` (id do nó → pasta) ou
+/// na do arquivo, se ela existe aqui; pasta inexistente sem escolha recusa.
+/// `dir` vira a pasta padrão do grafo. Integração local de mesmo id e outro
+/// conteúdo nunca é sobrescrita — a do arquivo entra com id novo. Papel do
+/// arquivo diferente do daqui segue a escolha do dono em `roles` (nome →
+/// escolha; sem escolha, entra como cópia).
+#[tauri::command]
+fn orbit_import_confirm(
+    state: State<'_, AppState>,
+    notes: State<'_, orbit::note_file::SharedNoteFiles>,
+    path: String,
+    hash: String,
+    dir: String,
+    dirs: std::collections::HashMap<String, String>,
+    roles: std::collections::HashMap<String, orbit::export::RoleChoice>,
+) -> Result<String, String> {
+    let mut imported = orbit::export::read_confirmed(std::path::Path::new(&path), &hash)
+        .map_err(|e| e.to_string())?;
+    orbit::export::place_dirs(&mut imported, &dir, &dirs).map_err(|e| e.to_string())?;
+    let resolved = orbit::export::resolve_integration_ids(
+        &mut imported,
+        |id| local_orbit_integration(&state, id),
+        || uuid::Uuid::new_v4().to_string(),
+    )?;
+    let roles =
+        orbit::export::resolve_roles(&mut imported, |name| local_orbit_role(&state, name), &roles)?;
+    orbit::validate_graph(&imported.graph, &imported.integrations).map_err(|e| e.to_string())?;
+    for integration in &resolved.to_save {
+        state
+            .store
+            .save_orbit_integration(integration, true, Some(&imported.hash))
+            .map_err(|e| e.to_string())?;
+    }
+    for role in &roles.to_save {
+        state
+            .store
+            .save_orbit_role(role, Some(&imported.hash))
+            .map_err(|e| e.to_string())?;
+    }
+    // Confirmado: a nota importada grava o próprio `.md` no destino.
+    let before = state
+        .store
+        .get_orbit_graph(&imported.graph.id)
+        .map_err(|e| e.to_string())?
+        .map(|s| s.value);
+    let hash = imported.hash.clone();
+    notes.core_save(before.as_ref(), &mut imported.graph, true, &mut |g| {
+        state
+            .store
+            .save_orbit_graph(g, true, Some(&hash))
+            .map_err(|e| e.to_string())
+    })?;
+    Ok(imported.graph.id)
+}
+
+/// Histórico de notificações: mais nova primeiro, até 500, dos últimos 7 dias.
+#[tauri::command]
+async fn notifications_list(
+    app: AppHandle,
+) -> Result<Vec<notifications::NotificationEntry>, String> {
+    off_main(app, |app, _| {
+        app.state::<notifications::Notifications>()
+            .list()
+            .map_err(|e| e.to_string())
+    })
+    .await?
+}
+
+/// `ids` = essas; `None` = todas. Avisa `notifications://changed` se mudou algo.
+#[tauri::command]
+async fn notifications_mark_read(app: AppHandle, ids: Option<Vec<u64>>) -> Result<(), String> {
+    off_main(app, move |app, _| {
+        let changed = app
+            .state::<notifications::Notifications>()
+            .mark_read(ids.as_deref())
+            .map_err(|e| e.to_string())?;
+        if changed {
+            notifications::emit_changed(app);
+        }
+        Ok(())
+    })
+    .await?
+}
+
 #[tauri::command]
 fn snippet_placeholders(command: String) -> Vec<snippet::Placeholder> {
     snippet::placeholders(&command)
@@ -6021,8 +13788,17 @@ fn render_snippet(
 }
 
 #[tauri::command]
-async fn list_themes(state: State<'_, AppState>) -> Result<Vec<theme::Theme>, String> {
-    Ok(state.themes.list())
+async fn list_themes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<theme::Theme>, String> {
+    let themes = state.themes.list();
+    // Arquivo posto à mão que a leitura acabou de renomear para o id: avisa.
+    let renamed = state.themes.take_unannounced_renames();
+    if !renamed.is_empty() {
+        let _ = app.emit(config::EVENT_WARNINGS, renamed);
+    }
+    Ok(themes)
 }
 
 #[tauri::command]
@@ -6036,7 +13812,8 @@ fn set_theme_mode(
     state: State<'_, AppState>,
     mode: theme::ThemeMode,
 ) -> Result<(), String> {
-    state.themes.set_mode(&app, mode).map_err(|e| e.to_string())
+    let result = state.themes.set_mode(&app, mode);
+    finish_theme_set(&app, &state, result)
 }
 
 #[tauri::command]
@@ -6046,19 +13823,16 @@ fn set_theme_slot(
     base: theme::ThemeBase,
     id: String,
 ) -> Result<(), String> {
-    state
-        .themes
-        .set_slot(&app, base, &id)
-        .map_err(|e| e.to_string())
+    let result = state.themes.set_slot(&app, base, &id);
+    finish_theme_set(&app, &state, result)
 }
 
 #[tauri::command]
-fn import_theme(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<theme::Theme, String> {
-    state.themes.import(&app, &path).map_err(|e| e.to_string())
+async fn import_theme(app: AppHandle, path: String) -> Result<theme::Theme, String> {
+    off_main(app, move |app, state| {
+        state.themes.import(app, &path).map_err(|e| e.to_string())
+    })
+    .await?
 }
 
 /// Abre o banco de sessões — e devolve, junto, o que se perdeu no caminho.
@@ -6089,6 +13863,9 @@ fn open_store(app: &AppHandle) -> (session::store::Store, Option<String>) {
         .or_else(|| app.path().app_data_dir().ok())
         .map(|dir| {
             let _ = std::fs::create_dir_all(&dir);
+            // Antes de qualquer replay gravar: o segredo de snippet de um
+            // comando que acabou com o app fechado sai redigido.
+            session::prints::load(&dir);
             dir.join("tyba.db")
         });
 
@@ -6152,11 +13929,74 @@ fn run_boot(
     span.end();
 
     let span = boot::Span::start("sessions.restore");
-    let _ = sessions.restore();
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unused_variables)
+    )]
+    let sessions_read = sessions.restore().is_ok();
     span.end();
 
+    // D4: o que seguiu vivo no daemon com o app fechado, das sessões que o
+    // banco conhece. D5: o do Orbit (nunca no banco) vai ao run. D6: o da
+    // grade sem sessão aqui nem ninguém ligado morre ([`kill_orphan_ptys`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let listed = pty_pool.daemon_list();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let BootPtys {
+        grid: alive,
+        grid_alive: alive_ids,
+        grid_attached,
+        orbit: orbit_alive,
+        grid_gone,
+        grid_orphans,
+    } = sort_boot_ptys(listed.clone().unwrap_or_default(), |id| {
+        local_grid_knows(sessions.get(id).map(|s| s.kind).as_ref())
+    });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    forget_gone_tabs(&pty_pool, &grid_gone);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    kill_orphan_ptys(
+        &pty_pool,
+        &store,
+        &grid_orphans,
+        listed
+            .as_ref()
+            .map(|all| all.iter().map(|info| info.id).collect()),
+        sessions_read,
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let alive_ids = std::collections::HashSet::new();
+    // D6: o que segue vivo num daemon de versão anterior (o app foi
+    // atualizado com sessões abertas). Não volta nesta versão; o dono decide
+    // depois do `ready` ([`offer_to_end_previous`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let previous = daemon::previous::find(&daemon::resolve_daemon_socket_path());
+
+    // D6: a aba da grade cuja sessão ficou no daemon antigo não reabre como
+    // shell novo: fica marcada "rodando numa versão anterior", com o
+    // Encerrar dela ([`end_previous_session`]).
+    // D7 (c): a `held` de outro daemon (ligada a outro app, de versão mais
+    // nova) também não é aba morta.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let BootKeep {
+        previous_tabs,
+        kept_tabs,
+        spared_checkpoints,
+        elsewhere_tabs,
+    } = boot_keep(&alive_ids, &grid_attached, &previous, |id| {
+        local_grid_knows(sessions.get(id).map(|s| s.kind).as_ref())
+    });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    sessions.set_elsewhere(elsewhere_tabs);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (kept_tabs, spared_checkpoints) = (alive_ids.clone(), alive_ids.clone());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(left) = app.try_state::<daemon::previous::Left>() {
+        left.set(previous.clone(), previous_tabs);
+    }
+
     let span = boot::Span::start("resume_startup");
-    let remap = resume_startup(&app, &store, &sessions, &pty_pool);
+    let remap = resume_startup(&app, &store, &sessions, &pty_pool, &kept_tabs);
     let valid: std::collections::HashSet<SessionId> =
         sessions.list().iter().map(|s| s.id).collect();
     span.end_with(format!(
@@ -6174,10 +14014,64 @@ fn run_boot(
 
     // Checkpoint órfão = o app morreu com um comando rodando. Vira bloco sem
     // exit code, que é exatamente o "não terminou".
+    // O de uma sessão viva no daemon (D4) fica: ele dá a hora do bloco que o
+    // replay refaz, e quem decide o destino dele é o `reattach_alive`. O da
+    // que segue noutro daemon com outro app (D7 (c)) é daquele app.
     let span = boot::Span::start("checkpoints.drain");
-    let _ = store.drain_checkpoints();
+    let _ = store.drain_checkpoints_where(|id| {
+        !spared_checkpoints
+            .iter()
+            .any(|alive| alive.to_string() == id)
+    });
     span.end();
+
+    // Uma vez por banco: o que versões antigas gravaram sem a redação de hoje.
+    // Depois do dreno (que já redige o que monta) e antes do `ready`: depois
+    // dele a tela leria o bloco antigo antes da passada, e um comando síncrono
+    // esperaria o lock do store na main thread. O WAL que o `VACUUM` deixa sai
+    // no `checkpoint_truncate` da manutenção.
+    let span = boot::Span::start("store.redact_legacy");
+    match store.redact_legacy_once() {
+        Ok(Some(n)) => span.end_with(format!("{n} alterações")),
+        Ok(None) => span.end(),
+        Err(e) => {
+            span.end();
+            eprintln!("tyba: redação do legado falhou, repete no próximo boot: {e}");
+        }
+    }
     blocks::install(app.clone(), Arc::clone(&store));
+
+    // Depois do `blocks::install`: o replay do anel grava os blocos que
+    // acabaram com o app fechado, e antes dele o finalizador os descartaria.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    reattach_alive(&app, &store, &sessions, &pty_pool, &alive);
+    // R2 bloco 6: as abas de host que o ⌘Q desanexou. Pelo mesmo motivo,
+    // depois do `blocks::install` (a volta refaz a tela pelo anel).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    boot_remote(&app, &store, &sessions, &pty_pool);
+    // D5 fatia 3: os runs do Orbit com sessão viva no daemon voltam ativos.
+    // Sem resposta do daemon, nada religa nem morre: o run aberto fecha sem
+    // ir ao "Retomar" e o próximo boot decide (D6 fatia 3). O run aberto sem
+    // sessão aqui, com outro TYBA no mesmo banco, pode ser dele: fica.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let (Some(runs), Some(state)) = (
+        app.try_state::<orbit::run::SharedRuns>(),
+        app.try_state::<AppState>(),
+    ) {
+        let others = daemon::previous::another_instance;
+        if listed.is_some() {
+            let span = boot::Span::start("orbit.restore");
+            runs.restore_on_boot(
+                &orbit_boot_alive(orbit_alive.clone(), &daemon::previous::held_ids(&previous)),
+                &daemon::previous::alive_ids(&previous),
+                &others,
+                &|g| orbit_resume_graph(&state, g),
+            );
+            span.end_with(format!("{} sessões do Orbit no daemon", orbit_alive.len()));
+        } else if pty_pool.has_daemon() {
+            runs.close_unlisted(&others);
+        }
+    }
 
     // Abrir o portão antes de avisar: quem for reconsultar por causa do evento
     // precisa achar `ready: true`, não uma corrida.
@@ -6199,6 +14093,8 @@ fn run_boot(
     let _ = app.emit(layout::EVENT_CHANGED, layout.state());
     let _ = app.emit(boot::EVENT_READY, ());
     let _ = reconcile.send(());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    offer_to_end_previous(&app, previous);
 
     total.end();
 
@@ -6230,7 +14126,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///
 /// A thread de boot é a única que chama `mark_ready`. Se ela morrer antes
 /// disso, o portão fica fechado PARA SEMPRE, e o sintoma não é um crash: o
-/// splash desiste em `SPLASH_CEILING_MS` e entrega um app sem sessões e sem
+/// splash desiste em [`splash::CEILING`] e entrega um app sem sessões e sem
 /// layout, enquanto todo `create_session`/`apply_launch_config` paga
 /// [`BOOT_WAIT`] antes de fazer qualquer coisa. Falha disfarçada de lentidão.
 /// Enquanto o boot morava no `.setup()`, o mesmo erro matava o app na hora, com
@@ -6339,6 +14235,520 @@ fn spawn_boot(
         .expect("failed to spawn boot thread");
 }
 
+/// D6: o boot do Orbit trata a sessão viva num daemon de outra versão que
+/// não é deste app oferecer ([`daemon::previous::held_ids`]: ligada a outra
+/// instância, de daemon mais novo, ou "não sei") como a ligada a outro app:
+/// nada religa, fecha nem vai ao "Retomar".
+// Só o boot com daemon (macOS e Linux) a chama; o teste do Orbit roda em todo SO.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) fn orbit_boot_alive(
+    mut alive: std::collections::HashMap<String, bool>,
+    held: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, bool> {
+    for session in held {
+        alive.insert(session.clone(), true);
+    }
+    alive
+}
+
+/// D6: o app foi atualizado com sessões vivas no daemon da versão de antes.
+/// Elas não voltam nesta (o daemon de antes fala outra versão), mas seguem
+/// rodando: o dono vê quantas e escolhe encerrá-las — cada uma pelo próprio
+/// daemon, com a varredura de lá — ou deixá-las. O botão padrão (Return) é
+/// "Deixar rodando": só o clique em "Encerrar" encerra.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn offer_to_end_previous(app: &AppHandle, found: Vec<daemon::previous::Previous>) {
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+    };
+
+    let alive = found.iter().map(|p| p.alive.len()).sum();
+    let Some(message) = daemon::previous::prompt(alive) else {
+        return;
+    };
+    let handle = app.clone();
+    app.dialog()
+        .message(message)
+        .title(daemon::previous::PROMPT_TITLE)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            daemon::previous::KEEP_LABEL.into(),
+            daemon::previous::END_LABEL.into(),
+        ))
+        .show_with_result(move |result| {
+            let clicked = match &result {
+                MessageDialogResult::Custom(label) => Some(label.as_str()),
+                _ => None,
+            };
+            if daemon::previous::ends(clicked) {
+                std::thread::spawn(move || {
+                    let killed = daemon::previous::kill(&found);
+                    previous_killed(&handle, &killed, true);
+                });
+            }
+        });
+}
+
+/// Um "Encerrar todas as sessões" por vez.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static KILL_ALL_ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// "Encerrar todas as sessões" pelo menu (D6), o `kill_all` de antes do
+/// daemon como ação explícita: pergunta (diálogo nativo, como o do ⌘Q) e
+/// encerra as sessões deste TYBA — os runs do Orbit param pelo ■ de cada um,
+/// sem ir ao "Retomar", e cada processo morre com a varredura dele — e as
+/// que seguem num daemon de versão anterior. Fora da main thread: contar
+/// pergunta aos daemons.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ask_kill_all(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+    };
+
+    if KILL_ALL_ASKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("kill-all-ask".into())
+        .spawn(move || {
+            let Some(state) = app.try_state::<AppState>() else {
+                KILL_ALL_ASKING.store(false, Ordering::SeqCst);
+                return;
+            };
+            // Como no ⌘Q: a sessão do pool que não saiu (grade e Orbit). As
+            // SSH ficam de fora: o tmux segue no host (decisão do dono).
+            let open: Vec<session::Session> = state
+                .sessions
+                .list()
+                .into_iter()
+                .filter(|s| {
+                    !matches!(
+                        s.status,
+                        session::SessionStatus::Exited { .. }
+                            | session::SessionStatus::Failed { .. }
+                    ) && state.pty_pool.is_alive(s.id)
+                })
+                .collect();
+            let ssh = open
+                .iter()
+                .filter(|s| matches!(s.kind, SessionKind::Ssh { .. }))
+                .count();
+            let own = open.iter().filter(|s| !s.kind.stays_on_host()).count();
+            // As de host contam vivas ou desligadas (a queda, o boot): o
+            // processo segue lá do mesmo jeito (decisão 7).
+            let on_host = state
+                .sessions
+                .list()
+                .iter()
+                .filter(|s| {
+                    matches!(s.kind, SessionKind::Remote { .. })
+                        && !matches!(
+                            s.status,
+                            session::SessionStatus::Exited { .. }
+                                | session::SessionStatus::Failed { .. }
+                        )
+                })
+                .count();
+            // O que a confirmação conta é o que o "Encerrar" encerra: a sessão
+            // ou o run que começa com ela na tela fica (D6 fatia 3). O pool
+            // antes dos runs: o run que começa entre as duas leituras para
+            // pelo ■ dele, que mata as sessões dele.
+            let counted = KillAllCount::read(&app, &state);
+            let previous = daemon::previous::find(&daemon::resolve_daemon_socket_path());
+            let older = previous.iter().map(|p| p.alive.len()).sum();
+            let Some(prompt) = quit::kill_all_prompt(own, older, ssh, on_host) else {
+                KILL_ALL_ASKING.store(false, Ordering::SeqCst);
+                return;
+            };
+            let handle = app.clone();
+            app.dialog()
+                .message(prompt.message)
+                .title(prompt.title)
+                .kind(MessageDialogKind::Warning)
+                // O padrão (Return) é "Cancelar": só o clique em "Encerrar"
+                // encerra.
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    quit::KILL_ALL_CANCEL.into(),
+                    quit::KILL_ALL_END.into(),
+                ))
+                .show_with_result(move |result| {
+                    KILL_ALL_ASKING.store(false, Ordering::SeqCst);
+                    let clicked = match &result {
+                        MessageDialogResult::Custom(label) => Some(label.as_str()),
+                        _ => None,
+                    };
+                    if quit::kill_all_confirmed(clicked) {
+                        std::thread::spawn(move || kill_all_sessions(&handle, &counted, &previous));
+                    }
+                });
+        });
+    if spawned.is_err() {
+        KILL_ALL_ASKING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// O que o "Encerrar todas" encerra, lido quando a confirmação abre.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct KillAllCount {
+    /// Sessões do pool, sem as SSH (o tmux segue no host).
+    ptys: std::collections::HashSet<SessionId>,
+    runs: Vec<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl KillAllCount {
+    fn read(app: &tauri::AppHandle, state: &AppState) -> Self {
+        let ssh: std::collections::HashSet<SessionId> = state
+            .sessions
+            .list()
+            .iter()
+            .filter(|s| s.kind.stays_on_host())
+            .map(|s| s.id)
+            .collect();
+        let ptys = state
+            .pty_pool
+            .ids()
+            .into_iter()
+            .filter(|id| !ssh.contains(id))
+            .collect();
+        let runs = app
+            .try_state::<orbit::run::SharedRuns>()
+            .map(|runs| runs.open_runs())
+            .unwrap_or_default();
+        Self { ptys, runs }
+    }
+}
+
+/// O Orbit antes do pool: o run fecha parado pelo ■, e a saída dos
+/// processos que morrem depois não vira "falhou".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kill_all_sessions(
+    app: &tauri::AppHandle,
+    counted: &KillAllCount,
+    previous: &[daemon::previous::Previous],
+) {
+    if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
+        runs.stop_these(&counted.runs);
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        // Antes do kill: o fim de cada uma deixa a aba como está.
+        if let Some(ending) = app.try_state::<EndingAll>() {
+            ending.mark(
+                state
+                    .sessions
+                    .list()
+                    .iter()
+                    .filter(|s| {
+                        matches!(s.kind, SessionKind::Shell) && counted.ptys.contains(&s.id)
+                    })
+                    .map(|s| s.id),
+            );
+        }
+        state.pty_pool.terminate_these(&counted.ptys);
+    }
+    let killed = daemon::previous::kill(previous);
+    // A aba que seguia numa versão anterior também fica mostrando o fim.
+    previous_killed(app, &killed, false);
+}
+
+/// Sessões que o dono encerrou num daemon de versão anterior (aviso, aba ou
+/// menu): vale como o ■ — o agente do Orbit delas não vai ao "Retomar" — e
+/// a aba de cada uma deixa de estar marcada. Com `reopen` (o aviso da
+/// volta), reabre como shell novo; sem (o "Encerrar todas"), fica mostrando
+/// o fim, como as outras.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn previous_killed(app: &AppHandle, killed: &[uuid::Uuid], reopen: bool) {
+    if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
+        let sessions: Vec<String> = killed.iter().map(uuid::Uuid::to_string).collect();
+        runs.previous_ended(&sessions);
+    }
+    let Some(left) = app.try_state::<daemon::previous::Left>() else {
+        return;
+    };
+    for tab in left.ended(killed) {
+        if reopen {
+            reopen_tab_shell(app, tab);
+        }
+    }
+    let _ = app.emit(PREVIOUS_CHANGED_EVENT, left.tabs());
+}
+
+/// As abas marcadas "rodando numa versão anterior" mudaram.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PREVIOUS_CHANGED_EVENT: &str = "daemon://previous-changed";
+
+/// Um shell novo na aba da sessão de shell que acabou (a do daemon antigo
+/// que morreu, a que o "Encerrar todas" derrubou): na mesma pasta, no mesmo
+/// pane (como o boot faria). Aba de agente fica como as mortas de sempre
+/// (o "Retomar conversa" dela já não abre um segundo). Devolve se reabriu.
+fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
+    let state = app.state::<AppState>();
+    let Some(session) = state.sessions.get(old) else {
+        return false;
+    };
+    if !matches!(session.kind, SessionKind::Shell) {
+        return false;
+    }
+    let handle = app.clone();
+    let opts = CreateSessionOpts {
+        kind: SessionKind::Shell,
+        title: Some(session.title.clone()),
+        cwd: session.cwd.clone().filter(|cwd| cwd.is_dir()),
+        cols: 100,
+        rows: 30,
+        worktree_task: None,
+        attach_existing: false,
+        shell: None,
+        inherit_cwd_from: None,
+        initial_prompt: None,
+        agent_model: None,
+        agent_command: None,
+        prepared_worktree: None,
+    };
+    match state
+        .sessions
+        .create_shell_session(app.clone(), &state.pty_pool, opts, move |id| {
+            session_exited(&handle, id)
+        }) {
+        Ok(fresh) => {
+            if let Err(e) = state.layout.replace_session(old, fresh.id) {
+                eprintln!("tyba: a aba {old} não trocou de sessão ({e})");
+            }
+            // O handle morto (se houver) sai do pool junto com a sessão.
+            state.sessions.dispose(&state.pty_pool, old);
+            emit_layout(app, &state);
+            true
+        }
+        Err(e) => {
+            eprintln!("tyba: shell novo na aba {old} não abriu: {e}");
+            false
+        }
+    }
+}
+
+/// "Abrir shell" na aba de shell que acabou sem fechar (D6: o "Encerrar
+/// todas as sessões" a deixa mostrando o fim). A aba marcada "rodando numa
+/// versão anterior" não: a sessão dela pode estar viva lá.
+#[tauri::command]
+async fn reopen_shell_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let session = state.sessions.get(id).ok_or("a sessão não existe")?;
+    if !matches!(session.kind, SessionKind::Shell)
+        || !matches!(
+            session.status,
+            session::SessionStatus::Exited { .. } | session::SessionStatus::Failed { .. }
+        )
+    {
+        return Err("só a aba de shell que acabou reabre".into());
+    }
+    if state.sessions.is_elsewhere(id) {
+        return Err(ELSEWHERE_REFUSAL.into());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if app
+        .try_state::<daemon::previous::Left>()
+        .is_some_and(|left| left.tabs().contains(&id))
+    {
+        return Err("a sessão desta aba segue numa versão anterior: encerre-a antes".into());
+    }
+    let reopened = tauri::async_runtime::spawn_blocking(move || reopen_tab_shell(&app, id))
+        .await
+        .map_err(|e| e.to_string())?;
+    if reopened {
+        Ok(())
+    } else {
+        Err("o shell novo não abriu".into())
+    }
+}
+
+/// A recusa de mexer na aba aberta em outro TYBA (D7 (c)).
+const ELSEWHERE_REFUSAL: &str = "esta sessão segue aberta em outro TYBA: feche-a lá";
+
+/// Recusa fechar o que tem sessão aberta em outro TYBA: o layout é do banco
+/// que os dois dividem, e a aba sumiria também do app dono dela.
+fn refuse_closing_elsewhere(
+    state: &AppState,
+    closes: impl Fn(SessionId) -> bool,
+) -> Result<(), String> {
+    if state.sessions.elsewhere().into_iter().any(closes) {
+        return Err(ELSEWHERE_REFUSAL.into());
+    }
+    Ok(())
+}
+
+/// As abas abertas em outro TYBA (D7 (c)): mortas aqui, marcadas, sem
+/// reabrir nem retomar.
+#[tauri::command]
+async fn other_instance_sessions(state: State<'_, AppState>) -> Result<Vec<SessionId>, String> {
+    let _ = wait_for_boot(Arc::clone(&state.boot)).await;
+    Ok(state.sessions.elsewhere())
+}
+
+/// As abas marcadas "rodando numa versão anterior" (D6).
+#[tauri::command]
+async fn previous_version_sessions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<SessionId>, String> {
+    let _ = wait_for_boot(Arc::clone(&state.boot)).await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return Ok(app
+        .try_state::<daemon::previous::Left>()
+        .map(|left| left.tabs())
+        .unwrap_or_default());
+    // Sem daemon no Windows: nenhuma aba fica numa versão anterior.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = app;
+        Ok(Vec::new())
+    }
+}
+
+/// O "Encerrar" da aba marcada (D6): mata a sessão dela no daemon antigo
+/// (o kill e a varredura de lá) e reabre um shell novo no pane. Se não deu
+/// para matar (o daemon não respondeu, um app daquela versão está ligado a
+/// ela, o kill foi recusado), nada muda — a marca e a aba ficam, o Orbit
+/// não dá o ■ — e o erro volta à faixa.
+#[tauri::command]
+async fn end_previous_session(app: AppHandle, id: SessionId) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let found = app
+            .try_state::<daemon::previous::Left>()
+            .and_then(|left| left.found_for(id))
+            .ok_or("esta aba não está numa versão anterior")?;
+        tauri::async_runtime::spawn_blocking(move || {
+            daemon::previous::kill_one(&found, id)?;
+            // Morta agora ou já antes: a aba deixa a marca e reabre.
+            if let Some(left) = app.try_state::<daemon::previous::Left>() {
+                left.ended(&[id]);
+            }
+            reopen_tab_shell(&app, id);
+            if let Some(runs) = app.try_state::<orbit::run::SharedRuns>() {
+                runs.previous_ended(&[id.to_string()]);
+            }
+            if let Some(left) = app.try_state::<daemon::previous::Left>() {
+                let _ = app.emit(PREVIOUS_CHANGED_EVENT, left.tabs());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (app, id);
+        Err("sem daemon nesta plataforma".into())
+    }
+}
+
+/// Um diálogo de saída por vez: ⌘Q de novo com ele aberto não empilha outro.
+#[cfg(target_os = "macos")]
+static QUIT_ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// ⌘Q pelo menu (ver [`quit`]): pergunta só com agente ou comando rodando.
+/// "Sair" chama `app.exit(0)`, que segue o caminho de sempre até o
+/// `RunEvent::Exit` (detach do daemon + `kill_all`) e não passa por aqui de
+/// novo. Quit do Dock e logout/reinício do sistema vêm pelo `terminate:` do
+/// AppKit, não por este item, e saem sem perguntar.
+#[cfg(target_os = "macos")]
+fn ask_quit(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+
+    if QUIT_ASKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // A coleta pergunta ao daemon (grupo da frente de cada shell remoto, até
+    // 1 s cada com ele travado): fora da main thread, senão o ⌘Q vira
+    // beachball. O `show` do diálogo já é assíncrono.
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("quit-ask".into())
+        .spawn(move || ask_quit_off_main(&handle));
+    if spawned.is_err() {
+        QUIT_ASKING.store(false, Ordering::SeqCst);
+        app.exit(0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ask_quit_off_main(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    let prompt = app
+        .try_state::<AppState>()
+        .and_then(|state| quit_prompt(app, &state));
+    let Some(prompt) = prompt else {
+        QUIT_ASKING.store(false, Ordering::SeqCst);
+        app.exit(0);
+        return;
+    };
+    let handle = app.clone();
+    app.dialog()
+        .message(prompt.message)
+        .title(prompt.title)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Sair".into(),
+            "Cancelar".into(),
+        ))
+        .show(move |quit| {
+            QUIT_ASKING.store(false, Ordering::SeqCst);
+            if quit {
+                handle.exit(0);
+            }
+        });
+}
+
+/// O que o core sabe de cada sessão viva, passado pela régua de [`quit`].
+#[cfg(target_os = "macos")]
+fn quit_prompt(app: &tauri::AppHandle, state: &AppState) -> Option<quit::QuitPrompt> {
+    let runs = app.try_state::<orbit::run::SharedRuns>();
+    let mut remote = Vec::new();
+    let mut on_host = 0;
+    for session in state.sessions.list() {
+        let id = session.id;
+        if !state.pty_pool.is_alive(id) {
+            continue;
+        }
+        let command_in_front = match (
+            state.pty_pool.foreground_group(id),
+            state.pty_pool.leader_pid(id),
+        ) {
+            (Some(front), Some(leader)) => Some(front != leader),
+            _ => None,
+        };
+        let snapshot = quit::Snapshot {
+            kind: &session.kind,
+            status: &session.status,
+            observed: session.observed.as_ref().and_then(|o| o.state),
+            turn_open: session.turn_open,
+            subagents_working: session.subagents_working,
+            agent_in_front: agent_in_front(state, id, &session.kind),
+            command_in_front,
+            orbit_process: runs
+                .as_ref()
+                .is_some_and(|runs| runs.is_process_session(&id.to_string())),
+        };
+        if !quit::is_busy(&snapshot) {
+            continue;
+        }
+        // R2 bloco 6: a sessão de host só é desanexada e continua lá.
+        if matches!(session.kind, SessionKind::Remote { .. }) {
+            on_host += 1;
+            continue;
+        }
+        // A sessão do Orbit no daemon (agente, Terminal, Processo)
+        // continua: o run fica aberto e o boot a religa ao nó.
+        remote.push(state.pty_pool.survives_quit(id));
+    }
+    let (kept, killed) = quit::split(&remote);
+    quit::prompt(kept, killed, on_host)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -6349,6 +14759,16 @@ pub fn run() {
         // clique em "Nova aba" abriria uma aba em cada janela aberta.
         .on_menu_event(|app, event| {
             let action = event.id().0.clone();
+            #[cfg(target_os = "macos")]
+            if action == quit::QUIT_MENU_ID {
+                ask_quit(app);
+                return;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if action == quit::KILL_ALL_MENU_ID {
+                ask_kill_all(app);
+                return;
+            }
             let focused = app
                 .webview_windows()
                 .into_values()
@@ -6363,11 +14783,34 @@ pub fn run() {
             }
         })
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        // O splash não tem estado a lembrar, e a visibilidade da `main` é do
+        // `splash::finish`: restaurada pelo plugin, ela apareceria antes de o
+        // app estar pronto, por baixo do splash.
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_denylist(&[splash::SPLASH_LABEL])
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::all()
+                        - tauri_plugin_window_state::StateFlags::VISIBLE,
+                )
+                .build(),
+        )
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .on_window_event(|window, event| {
+            // Clicar no aviso do sistema traz a janela: a primeira volta de
+            // foco depois dele vai ao nó do Orbit que ainda espera o dono.
+            if matches!(event, tauri::WindowEvent::Focused(true)) && window.label() == "main" {
+                if let Some(id) = agent::notify::click_target().take(std::time::Instant::now()) {
+                    let waits = window
+                        .try_state::<orbit::run::SharedRuns>()
+                        .is_some_and(|runs| runs.waits_for_you(&id.to_string()));
+                    if waits {
+                        let _ = window.emit(orbit::run::EVENT_FOCUS_SESSION, id);
+                    }
+                }
+            }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 if let Some(state) = window.try_state::<AppState>() {
                     state.pty_pool.drop_window_attachers(window.label());
@@ -6383,6 +14826,21 @@ pub fn run() {
         })
         .setup(|app| {
             let setup_span = boot::Span::start("setup.total");
+            // Antes de abrir qualquer banco: build de dev com o identificador
+            // de release abriria os dados do app instalado.
+            profile::check_identifier(&app.config().identifier)?;
+            // O título da `main` no tauri.conf.json é o de release; o nome
+            // vem do `productName` da config com que o app subiu.
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.set_title(&profile::product_name(app.config()));
+            }
+            app.manage(splash::SplashLatch::default());
+            #[cfg(target_os = "macos")]
+            notifications::deny_macos::register(app.handle().clone(), deny_from_notification);
+            // `docker logs -f` órfãos de uma execução que não saiu direito
+            // (crash, kill, reinício do dev): sem isto se acumulavam.
+            std::thread::spawn(docker::logs::reap_orphan_followers);
+            splash::arm_ceiling(app.handle().clone());
             let (opened_store, store_degraded) = open_store(app.handle());
             let store = Arc::new(opened_store);
 
@@ -6398,6 +14856,15 @@ pub fn run() {
             }
 
             let pty_pool: SharedPtyPool = Arc::new(pty::PtyPool::new());
+            // Os PTYs moram no daemon (macOS e Linux). Sem ele (não subiu,
+            // não respondeu) e no Windows, nascem no app como antes.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            match daemon::client::connect_or_start(&daemon::resolve_daemon_socket_path()) {
+                Ok(client) => pty_pool.set_daemon(client),
+                Err(e) => eprintln!("[tyba] daemon indisponível, PTYs no app: {e}"),
+            }
+            // Sobra de um processo que morreu: nenhum turno atravessa o boot.
+            agent::turn::sweep(&agent::turn::private_root());
             let sessions: SharedSessionManager =
                 Arc::new(session::SessionManager::new(Arc::clone(&store)));
             let host_queries: crate::ssh::query::SharedHostQueries =
@@ -6406,6 +14873,18 @@ pub fn run() {
             // canal por Host precisa ser avisado de lá, não de cada um dos
             // pontos que fecham sessão.
             sessions.attach_host_queries(Arc::clone(&host_queries));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                app.manage(DroppedOnHost::default());
+                let handle = app.handle().clone();
+                sessions.on_orphaned(move |session| kill_dropped_on_host(&handle, session));
+            }
+            // Antes de qualquer sessão ou pedido poder gravar no histórico; o
+            // `new` encerra os pedidos pendentes do processo anterior.
+            app.manage(notifications::Notifications::new(
+                Arc::clone(&store),
+                Arc::clone(&sessions),
+            ));
             let layout: layout::SharedLayout =
                 Arc::new(layout::LayoutManager::new(Arc::clone(&store)));
 
@@ -6413,22 +14892,53 @@ pub fn run() {
                 .path()
                 .app_config_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("tyba"));
-            let themes: theme::SharedThemes = Arc::new(theme::ThemeManager::new(
-                Arc::clone(&store),
-                config_dir.join("themes"),
+            // `~/.tyba/` antes do splash: o tema que ele pinta vem do arquivo.
+            // A primeira abertura gera o arquivo a partir do SQLite e traz os
+            // temas importados da pasta antiga.
+            let user_config: config::SharedConfig = Arc::new(config::ConfigManager::open(
+                config::root_dir(ssh::home_dir().as_deref())
+                    .unwrap_or_else(|| config_dir.join("user")),
+                &store,
             ));
+            // Raiz recusada: nada se grava nela, e não há o que vigiar.
+            if user_config.usable() {
+                config::migrate_themes(&config_dir.join("themes"), &user_config.themes_dir());
+            }
+            let themes: theme::SharedThemes = Arc::new(theme::ThemeManager::new(
+                Arc::clone(&user_config),
+                user_config.themes_dir(),
+            ));
+            // O splash nasce aqui, e não no `tauri.conf.json`: precisa do tema
+            // salvo, que só existe depois de o banco abrir.
+            splash::open(app.handle(), &theme::splash_boot_json(&themes.state()));
+            if user_config.usable() {
+                let app = app.handle().clone();
+                let cfg = Arc::clone(&user_config);
+                let themes = Arc::clone(&themes);
+                config::watch::spawn(user_config.watch_files(), move || {
+                    let changes = cfg.load();
+                    emit_config_changes(&app, &cfg, &themes, changes);
+                });
+            }
 
             let agent_prober: agent::process_probe::SharedAgentProber =
                 Arc::new(agent::process_probe::AgentProber::default());
+            let subagents: agent::subagents::SharedSubagents =
+                Arc::new(agent::subagents::SubagentTracker::new());
+            let observed_hold = Arc::new(status::observed_hold::ObservedHold::new(Arc::clone(
+                &subagents,
+            )));
             install_screen_observers(
                 app.handle(),
                 &pty_pool,
                 &sessions,
                 &store,
                 &agent_prober,
+                &observed_hold,
                 &config_dir.join("manifests"),
             );
             install_auth_watchers(app.handle(), &pty_pool, &sessions);
+            install_typed_ssh(app.handle(), &pty_pool);
 
             let repos: repo::SharedRepoWatcher = Arc::new(repo::RepoWatcher::new());
             let (reconcile_tx, reconcile_rx) = std::sync::mpsc::channel::<()>();
@@ -6437,7 +14947,7 @@ pub fn run() {
             lsp::spawn_reaper(Arc::clone(&lsp));
 
             let managed_data_dir = lsp::resolve_data_dir()
-                .unwrap_or_else(|| std::env::temp_dir().join("dev.tyba.app"));
+                .unwrap_or_else(|| std::env::temp_dir().join(profile::IDENTIFIER));
             let managed_lsp: lsp::managed::SharedManaged = Arc::new(
                 lsp::managed::ManagedManager::new(Arc::clone(&store), managed_data_dir),
             );
@@ -6449,8 +14959,10 @@ pub fn run() {
                 sessions: Arc::clone(&sessions),
                 approvals: Arc::new(approvals::ApprovalsManager::new()),
                 themes,
+                config: user_config,
                 layout: Arc::clone(&layout),
                 docker: Arc::new(docker::DockerManager::new()),
+                docker_logs: Arc::new(docker::logs::LogsManager::new()),
                 repos,
                 files: Arc::new(files::FilesManager::new()),
                 remote_files: Arc::new(files::remote::RemoteFilesManager::new()),
@@ -6458,9 +14970,11 @@ pub fn run() {
                 managed_lsp,
                 repo_reconcile: reconcile_tx.clone(),
                 rich_input_submit: parking_lot::Mutex::new(()),
+                owner_input: orbit::talk::OwnerInput::default(),
                 worktree_files: rich_input::FilesCache::default(),
                 hook_servers: Arc::new(agent::session::HookServerRegistry::default()),
-                subagents: Arc::new(agent::subagents::SubagentTracker::new()),
+                subagents,
+                observed_hold,
                 agent_prober: Arc::clone(&agent_prober),
                 disk_observer: Arc::new(agent::disk_observer::DiskObserver::with_coordinator({
                     let coordinate_app = app.handle().clone();
@@ -6470,25 +14984,92 @@ pub fn run() {
                 })),
                 tunnel_states: Arc::new(crate::ssh::tunnel::TunnelStates::default()),
                 host_queries,
+                connect_gate: Arc::default(),
+                typed_seen: Default::default(),
                 boot: Arc::clone(&boot_gate),
+                services: Arc::default(),
             });
+            // Com o daemon, o run aberto no banco pode ter sessão viva lá: o
+            // boot decide ([`orbit::run::Runs::restore`]). Sem ele, fecha já.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let restoring = pty_pool.has_daemon();
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let restoring = false;
+            let orbit_host = orbit::run::TauriHost::new(app.handle().clone());
+            let orbit_runs: orbit::run::SharedRuns = if restoring {
+                orbit::run::Runs::new_restoring(
+                    orbit_host,
+                    Arc::clone(&store),
+                    orbit::run::default_root(),
+                )
+            } else {
+                orbit::run::Runs::new(orbit_host, Arc::clone(&store), orbit::run::default_root())
+            };
+            // Notas como `.md` (B5): a pasta vem do `config.toml` a cada uso.
+            let note_files = {
+                let cfg = Arc::clone(&app.state::<AppState>().config);
+                let emitter = app.handle().clone();
+                let saved = app.handle().clone();
+                orbit::note_file::NoteFiles::new(
+                    Arc::clone(&store),
+                    move || {
+                        cfg.get(config::schema::KEY_ORBIT_NOTES_DIR)
+                            .unwrap_or_else(|| config::schema::DEFAULT_ORBIT_NOTES_DIR.into())
+                    },
+                    move |event| {
+                        let _ = emitter.emit(event.name(), &event);
+                    },
+                    move |graph| {
+                        let mut stripped = graph.clone();
+                        orbit::secret::strip(&mut stripped);
+                        saved
+                            .state::<orbit::run::SharedRuns>()
+                            .graph_saved(&stripped);
+                    },
+                )
+            };
+            note_files.start_watcher();
+            orbit_runs.set_note_files(Arc::clone(&note_files));
+            app.manage(note_files);
+            app.manage(orbit_runs);
+            app.manage(orbit::compose::Drafts::default());
+            app.manage(orbit::design::Design::default());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            app.manage(daemon::previous::Left::default());
+            // Os links com o daemon de cada host SSH (R2, bloco 2). Sem
+            // chamador de `connect` até o bloco 3; o `forget` já vale.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            match remote::link::LinkEnv::real() {
+                Ok(env) => {
+                    let handle = app.handle().clone();
+                    app.manage(remote::link::Links::new(env, move |event| {
+                        let _ = handle.emit(remote::link::EVENT_LINK, event);
+                    }));
+                }
+                Err(e) => eprintln!("[tyba] links remotos desligados: {e}"),
+            }
+            app.manage(EndingAll::default());
+            app.manage(orbit::service::ServiceLogs::default());
+            app.manage(orbit::service::StartedContainers::default());
+            app.manage(orbit::browser::BrowserViews::default());
 
             // O canal shim↔core (shim v2, passo 2, tech-spec §3/§4): socket por
             // usuário, ligado uma vez no boot, depois do `app.manage` acima —
             // `channel_app` fecha só o `AppHandle`, e cada conexão relê
             // `app.state::<AppState>()` na hora (o mesmo padrão de
             // `resume_agent_session`), porque `sessions`/`pty_pool`/... só
-            // existem a partir daqui. Bind escopo Linux (`ChannelServer` só
-            // existe sob `target_os = "linux"`, §15 — não `cfg(unix)`: macOS é
-            // unix e o peer cred via SO_PEERCRED que o servidor exige é
-            // Linux-only, ver `hook_ipc::peercred`); falha em bind NÃO é
+            // existem a partir daqui. Liga no Linux e no macOS, onde há peer
+            // cred do kernel (ver `hook_ipc::peercred`); falha em bind NÃO é
             // fatal — o cliente (`tyba _jail`) já é fail-open por construção
             // (§6): sem socket, roda o binário de verdade e sai do caminho.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 let channel_app = app.handle().clone();
                 let channel_handler: hook_ipc::channel::ChannelHandler =
                     Arc::new(move |peer_pid, request| {
+                        if request.op == hook_ipc::channel::PLUGIN_EVENT_OP {
+                            return handle_plugin_event(&channel_app, peer_pid, &request);
+                        }
                         let state = channel_app.state::<AppState>();
                         let ctx = agent::session::AgentSessionCtx {
                             app: channel_app.clone(),
@@ -6499,7 +15080,29 @@ pub fn run() {
                             servers: Arc::clone(&state.hook_servers),
                             subagents: Arc::clone(&state.subagents),
                         };
-                        agent::channel_host::handle(&ctx, peer_pid, request)
+                        // O `claude` digitado no shell de um nó Terminal
+                        // aberto do Orbit ganha as ferramentas dele.
+                        let runs = channel_app.try_state::<orbit::run::SharedRuns>();
+                        let orbit_tools = |id: SessionId| {
+                            runs.as_ref()
+                                .and_then(|r| r.terminal_tools(&id.to_string()))
+                        };
+                        let on_hosted = |id: SessionId, agent: &'static str| {
+                            if let Some(runs) = runs.as_ref() {
+                                runs.hosted_agent_started(
+                                    &id.to_string(),
+                                    agent,
+                                    approvals::now_ms(),
+                                );
+                            }
+                        };
+                        agent::channel_host::handle(
+                            &ctx,
+                            peer_pid,
+                            request,
+                            &orbit_tools,
+                            &on_hosted,
+                        )
                     });
                 let channel_socket_path = hook_ipc::channel::resolve_channel_socket_path();
                 match hook_ipc::channel::ChannelServer::bind(&channel_socket_path, channel_handler)
@@ -6516,12 +15119,71 @@ pub fn run() {
                 }
             }
 
+            // O socket de controle da CLI (`tyba ls`), irmão do canal acima.
+            // Cada pedido relê o estado na hora. Falha em bind não é fatal:
+            // a CLI sai com 4 (TYBA não está aberto) e o app segue.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let control_app = app.handle().clone();
+                let control_handler: cli::server::ControlHandler =
+                    Arc::new(move |request, connected| {
+                        // Com `idempotency_key`, repetir devolve a resposta
+                        // anterior em vez de digitar de novo.
+                        if request.op == "run" {
+                            return cli::idempotency::cache()
+                                .run(&request, || cli_run(&control_app, &request, connected));
+                        }
+                        if request.op == "send" {
+                            return cli::idempotency::cache()
+                                .run(&request, || cli_send(&control_app, &request, connected));
+                        }
+                        if request.op == "wait" {
+                            return cli_wait(&control_app, &request, connected);
+                        }
+                        if matches!(
+                            request.op.as_str(),
+                            "focus" | "close" | "resize" | "zoom" | "swap" | "move"
+                        ) {
+                            return cli_layout(&control_app, &request);
+                        }
+                        let state = control_app.state::<AppState>();
+                        cli::handle(
+                            &request,
+                            &state.layout.state(),
+                            &state.sessions.list(),
+                            |id| state.pty_pool.scrollback_rows(id),
+                        )
+                    });
+                let events_app = app.handle().clone();
+                let events = cli::server::EventsFeed {
+                    hub: cli::events::hub().clone(),
+                    state: Arc::new(move || {
+                        let state = events_app.state::<AppState>();
+                        let (generation, layout) = state.layout.versioned_state();
+                        (generation, layout, state.sessions.list())
+                    }),
+                };
+                match cli::server::ControlServer::bind_with_events(
+                    &cli::resolve_control_socket_path(),
+                    control_handler,
+                    Some(events),
+                ) {
+                    Ok(server) => {
+                        app.manage(server);
+                    }
+                    Err(e) => eprintln!("[tyba] socket de controle da CLI não ligou ({e})"),
+                }
+            }
+
+            spawn_agents_panel_closer(app.handle().clone());
+
             // Fim de subagente async detectado por arquivo desce a sessão a Idle
             // — mas só se ela ainda estiver segurada em Running (não pisa em
             // AwaitingInput/Exited nem em turno novo já iniciado).
             {
                 let state = app.state::<AppState>();
                 let coord_sessions = Arc::clone(&state.sessions);
+                let coord_store = Arc::clone(&state.store);
                 let coord_app = app.handle().clone();
                 state
                     .subagents
@@ -6530,10 +15192,35 @@ pub fn run() {
                             .get(session)
                             .is_some_and(|s| matches!(s.status, SessionStatus::Running))
                         {
+                            // É aqui que o turno de quem soltou subagentes em
+                            // segundo plano fecha de verdade: o `Stop` do
+                            // orquestrador veio antes, segurado. Sem o aviso
+                            // aqui, "6 subagentes terminaram" passava calado.
+                            let body = summary
+                                .clone()
+                                .unwrap_or_else(|| "Terminou o que tinha pra rodar".into());
                             coord_sessions.set_status(
                                 &coord_app,
                                 session,
                                 SessionStatus::Idle { summary },
+                            );
+                            agent::prompt_queue::on_signal(
+                                &coord_app,
+                                session,
+                                agent::prompt_queue::Signal::TurnEnded,
+                            );
+                            agent::session::close_stopped_turn(
+                                &coord_app,
+                                &coord_sessions,
+                                session,
+                            );
+                            agent::session::notify_native(
+                                &coord_app,
+                                &coord_sessions,
+                                &coord_store,
+                                agent::notify::NotifyKind::Done,
+                                session,
+                                &body,
                             );
                         }
                     }));
@@ -6560,7 +15247,12 @@ pub fn run() {
                     return;
                 }
                 let app = chips_handle.clone();
-                std::thread::spawn(move || emit_remote_chips(&app, id));
+                std::thread::spawn(move || {
+                    // A leitura do login falhou? Tenta de novo aqui; lida,
+                    // `load_remote_command_names` volta sem tocar no servidor.
+                    load_remote_command_names(&app, id);
+                    emit_remote_chips(&app, id);
+                });
             });
 
             let reconcile_handle = app.handle().clone();
@@ -6584,6 +15276,15 @@ pub fn run() {
                 })
                 .expect("failed to spawn agent probe thread");
 
+            let ports_handle = app.handle().clone();
+            std::thread::Builder::new()
+                .name("session-ports".into())
+                .spawn(move || loop {
+                    std::thread::sleep(services::CHIP_POLL);
+                    poll_session_ports(&ports_handle);
+                })
+                .expect("failed to spawn session ports thread");
+
             #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
                 let hidden = window.clone();
@@ -6594,6 +15295,10 @@ pub fn run() {
                     }
                 });
             }
+
+            // O ícone do Dock trocado em tempo de execução morre com o processo:
+            // a escolha salva volta a cada abertura (no `RunEvent::Ready`).
+            app_icon::follow_config(app.handle(), Arc::clone(&app.state::<AppState>().config));
 
             // Único passo caro que fica: montar o NSMenu é operação de main
             // thread, não há para onde mover.
@@ -6616,17 +15321,42 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             boot_snapshot,
+            get_app_icon,
+            set_app_icon,
+            config_warnings,
             boot_gate,
             agent_binary_available,
+            handoff_targets,
+            session_handoff_preview,
+            session_handoff_open,
             detected_agent,
             create_session,
+            session_set_label,
             broadcast_write,
             broadcast_submit,
+            connect_host,
             connect_host_group,
             reconnect_ssh,
             list_agent_keys,
             test_host_connection,
             list_hosts,
+            ssh_typed_host,
+            remote_daemon_hello_list,
+            remote_session_create,
+            remote_session_open,
+            remote_session_detach,
+            remote_elsewhere_sessions,
+            remote_daemon_states,
+            remote_daemon_check,
+            remote_daemon_install,
+            remote_daemon_remove,
+            remote_daemon_end_previous,
+            remote_daemon_consent,
+            remote_daemon_quiet,
+            ssh_typed_prefs,
+            ssh_typed_set,
+            ssh_typed_deny,
+            ssh_typed_allow,
             list_host_groups,
             create_host,
             update_host,
@@ -6665,8 +15395,35 @@ pub fn run() {
             suggest_commit_message,
             session_branch_diff,
             session_branch_hunks,
+            session_turn_diff,
+            session_turn_hunks,
+            repo_log,
+            repo_commit_detail,
+            repo_commit_hunks,
+            repo_commit_action,
+            repo_branch_create,
+            repo_log_stats,
+            repo_commit_graph_write,
+            open_git_log_tab,
+            open_pr_list_tab,
+            open_pr_tab,
             open_diff_tab,
             open_tunnels_panel,
+            open_services_panel,
+            services_list,
+            services_detail,
+            services_processes,
+            services_kill,
+            services_force_kill,
+            services_session_ports,
+            services_bring_here,
+            services_screen_section,
+            services_screen_only_mine,
+            services_screen_select,
+            open_git_panel,
+            open_docker_panel,
+            open_history_panel,
+            history_runs,
             open_files_panel,
             files_panel_info,
             files_list_dir,
@@ -6683,7 +15440,6 @@ pub fn run() {
             files_rename,
             files_delete,
             files_search,
-            files_focus,
             files_gutter,
             files_edit_begin,
             files_edit_end,
@@ -6704,12 +15460,29 @@ pub fn run() {
             lsp_signature,
             lsp_open_external,
             close_side_view,
+            files_screen_activate,
+            files_screen_pin,
+            files_screen_close,
+            files_screen_section,
+            files_grep,
+            docker_screen_section,
+            docker_screen_project,
+            docker_screen_hide_stopped,
+            docker_screen_show,
+            docker_screen_select,
+            docker_screen_pane,
+            docker_screen_shell,
+            docker_list_images,
+            docker_list_volumes,
             set_side_view_expanded,
             set_side_view_ratio,
             worktree_stage,
             worktree_unstage,
             worktree_discard,
             worktree_commit,
+            worktree_commit_amend,
+            worktree_pull,
+            worktree_hunk_action,
             worktree_push,
             worktree_merge_preview,
             worktree_merge_materialize,
@@ -6720,7 +15493,15 @@ pub fn run() {
             forge_create_pr,
             forge_pr_list,
             forge_workflow_runs,
+            forge_pr_page,
+            forge_pr_detail,
+            forge_pr_review,
+            forge_pr_merge,
+            forge_pr_checkout,
+            forge_pr_open_session,
             forge_workflow_jobs,
+            forge_run_log,
+            forge_run_rerun,
             session_git_status,
             open_worktree_file,
             repo_snapshots,
@@ -6737,21 +15518,51 @@ pub fn run() {
             subagent_transcript,
             open_agents_panel,
             toggle_agent_queue,
-            kill_shell_agent,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            claude_plugin_status,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            install_claude_plugin,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            uninstall_claude_plugin,
             can_resume_agent_session,
             resume_agent_session,
-            open_subagent_viewer,
-            close_agent_viewers,
+            resume_shell_conversation,
+            dismiss_shell_resume_offer,
+            previous_version_sessions,
+            other_instance_sessions,
+            end_previous_session,
+            reopen_shell_tab,
+            agents_drawer_list,
+            agents_drawer_open,
+            agents_drawer_collapse,
+            agents_drawer_tab,
+            agents_drawer_presence,
             agent_repo_config,
             set_agent_config_consent,
             set_app_menu,
             submit_shell_line,
             write_control,
+            agent_pause,
+            agent_stop_turn,
             toggle_prompt_mode,
             session_prompt_mode,
+            session_command,
             session_hook_expected,
+            session_shell_boot,
             session_line_echo,
             session_blocks,
+            wipe_blocks,
+            session_screen_lines,
+            focus_session,
+            agent_asks,
+            dismiss_ask,
+            prompt_queue_list,
+            prompt_queue_enqueue,
+            prompt_queue_remove,
+            prompt_queue_reorder,
+            prompt_queue_pause,
+            prompt_queue_resume,
+            prompt_queue_clear,
             search_command_history,
             scan_shell_history_sources,
             import_shell_history,
@@ -6760,13 +15571,104 @@ pub fn run() {
             complete_argument,
             suggest_line,
             clear_command_history,
+            command_history_total,
             set_history_enabled,
+            codex_observer_snapshot,
             agent_stats,
             list_snippets,
+            list_recent_folders,
             save_snippet,
             delete_snippet,
+            orbit_list_graphs,
+            orbit_get_graph,
+            orbit_save_graph,
+            orbit_delete_graph,
+            orbit_list_integrations,
+            orbit_save_integration,
+            orbit_delete_integration,
+            orbit_list_roles,
+            orbit_save_role,
+            orbit_delete_role,
+            orbit_rename_role,
+            orbit_list_templates,
+            orbit_save_template,
+            orbit_rename_template,
+            orbit_delete_template,
+            orbit_apply_template,
+            orbit_group_edit,
+            orbit_note_states,
+            orbit_note_resolve,
+            orbit_note_rewrite,
+            orbit_note_reveal,
+            orbit_note_open_editor,
+            orbit_note_remove,
+            orbit_run_start,
+            orbit_run_node,
+            orbit_draft_get,
+            orbit_draft_set,
+            orbit_drafts,
+            orbit_compose_files,
+            orbit_compose_send,
+            orbit_compose_send_group,
+            orbit_compose_sensitive,
+            orbit_design_element_at,
+            orbit_design_freeze,
+            orbit_design_discard,
+            orbit_design_cut,
+            orbit_design_target,
+            orbit_clip_info,
+            orbit_clip_drop,
+            orbit_compose_goes,
+            orbit_integration_test,
+            orbit_run_stop,
+            orbit_run_stop_node,
+            orbit_run_discard_node,
+            orbit_run_restart_node,
+            orbit_run_rerun_group,
+            orbit_run_get,
+            orbit_node_log,
+            orbit_node_log_whole,
+            orbit_keep_created,
+            orbit_runs_list,
+            orbit_terminal_open,
+            orbit_interrupted,
+            orbit_interrupted_resume,
+            orbit_interrupted_resume_all,
+            orbit_interrupted_dismiss,
+            orbit_terminal_close,
+            orbit_service_logs_start,
+            orbit_browser_native,
+            orbit_var_env_problems,
+            orbit_secrets_supported,
+            orbit_secret_set,
+            orbit_secret_reveal,
+            orbit_browser_navigate,
+            orbit_browser_view,
+            orbit_browser_back,
+            orbit_browser_reload,
+            orbit_browser_state,
+            orbit_browser_preview,
+            orbit_browser_retain,
+            orbit_browser_clear_data,
+            orbit_service_logs_retain,
+            orbit_service_probe,
+            orbit_service_start,
+            orbit_export,
+            orbit_import_preview,
+            orbit_import_confirm,
             snippet_placeholders,
+            notifications_list,
+            notifications_mark_read,
             render_snippet,
+            run_snippet,
+            snippet_ask_preview,
+            snippet_suggest,
+            snippet_suggest_preview,
+            snippet_alias_status,
+            snippet_save_suggested,
+            snippet_invite_refuse,
+            snippet_invite_refusals,
+            snippet_invite_unrefuse,
             list_themes,
             get_theme_state,
             set_theme_mode,
@@ -6779,7 +15681,6 @@ pub fn run() {
             save_launch_config,
             delete_launch_config,
             launch_config_seed,
-            tag_workspace,
             close_workspace,
             activate_workspace,
             rename_workspace,
@@ -6794,6 +15695,13 @@ pub fn run() {
             split_pane,
             close_pane,
             focus_pane,
+            toggle_pane_zoom,
+            swap_panes,
+            swap_pane_with_neighbor,
+            move_pane,
+            move_pane_to_tab,
+            focus_direction,
+            focus_back,
             set_split_ratio,
             get_pref,
             ack_drift_warning,
@@ -6806,15 +15714,38 @@ pub fn run() {
             list_shells,
             docker_available,
             docker_list_containers,
-            docker_open_logs,
-            docker_open_shell,
+            open_editor_tab,
+            open_diff_content_tab,
+            back_tab,
+            container_open_tab,
+            docker_logs_start,
+            docker_container_detail,
+            docker_container_stats,
+            docker_container_action,
+            docker_fs_list,
+            docker_fs_read,
+            export_redacted,
+            export_download,
+            lsp_code_actions,
+            lsp_symbol_path,
             docker_remove_container,
+            docker_container_op,
+            docker_panel_usage,
             docker_open_desktop,
             docker_compose_op,
+            docker_compose_runs,
+            docker_compose_file,
             docker_open_project,
             docker_open_compose_file,
-            docker_open_dashboard,
             open_view_tab,
+            user_config_path,
+            preview_notify_sound,
+            open_notification_settings,
+            test_notification,
+            set_notification_deny_label,
+            notification_permission,
+            list_approved_configs,
+            splash::splash_done,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tyba")
@@ -6826,17 +15757,560 @@ pub fn run() {
                     let _ = window.set_focus();
                 }
             }
-            if matches!(event, tauri::RunEvent::Exit) {
+            if matches!(event, tauri::RunEvent::Ready) {
                 if let Some(state) = app_handle.try_state::<AppState>() {
+                    app_icon::apply_at_startup(app_handle, &state.config);
+                }
+            }
+            if matches!(event, tauri::RunEvent::Exit) {
+                // Antes do `kill_all`: o run fecha como "o TYBA fechou", e a
+                // saída dos processos mortos aqui não vira "falhou". O run com
+                // agente que segue no daemon fica aberto: o boot o religa.
+                // D6: o contêiner que o Orbit subiu só fica de pé se alguma
+                // sessão do Orbit segue viva no daemon (sem ele, nenhuma).
+                let orbit_survives = app_handle
+                    .try_state::<orbit::run::SharedRuns>()
+                    .is_some_and(|runs| runs.close_for_quit());
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    // D4: o que mora no daemon só desliga — o processo segue
+                    // lá e o próximo boot o religa (as do Orbit também, ao
+                    // nó delas: D5).
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    state
+                        .pty_pool
+                        .detach_daemon(std::time::Duration::from_millis(500));
                     state.pty_pool.kill_all();
+                    state.docker_logs.stop_all();
+                }
+                // Spike da proposta 13: nenhum `codex app-server` fica órfão.
+                #[cfg(unix)]
+                agent::codex_app_server::stop_all();
+                if let Some(logs) = app_handle.try_state::<orbit::service::ServiceLogs>() {
+                    logs.0.stop_all();
+                }
+                // ⌘Q com nada do Orbit vivo: o contêiner que o Orbit subiu
+                // nesta execução do TYBA para; o que já rodava antes não é
+                // tocado.
+                if let (Some(started), Some(state)) = (
+                    app_handle.try_state::<orbit::service::StartedContainers>(),
+                    app_handle.try_state::<AppState>(),
+                ) {
+                    let ids = started.take_for_quit(orbit_survives);
+                    if !ids.is_empty() {
+                        if let Err(e) = state.docker.stop_many(&ids) {
+                            eprintln!("[orbit] parar contêineres do Orbit na saída: {e}");
+                        }
+                    }
                 }
             }
         });
 }
 
+/// Todo `git` que a suíte dispara — helper de teste ou builder de produção
+/// (`worktree::git_in*`) — lê só a config do repositório temporário. Sem isto
+/// a config global do dono vaza para os testes: `commit.gpgsign=true` com
+/// assinatura pelo 1Password faz o commit depender de um agente externo
+/// (falha com "agent returned an error" e pode abrir prompt no meio do
+/// `cargo test`). Roda antes do `main` do harness, sem thread nenhuma ainda,
+/// e só existe no binário de teste: o app real segue com a config do usuário.
+#[cfg(test)]
+#[ctor::ctor]
+fn hermetic_git_config() {
+    #[cfg(windows)]
+    const NULL: &str = "NUL";
+    #[cfg(not(windows))]
+    const NULL: &str = "/dev/null";
+    std::env::set_var("GIT_CONFIG_GLOBAL", NULL);
+    std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+}
+
+#[cfg(test)]
+mod hermetic_git_tests {
+    #[test]
+    fn git_of_the_suite_sees_no_global_or_system_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = crate::worktree::git_in(dir.path())
+            .args(["config", "--list", "--show-scope"])
+            .output()
+            .expect("git config");
+        let listed = String::from_utf8_lossy(&out.stdout);
+        let leaked: Vec<&str> = listed
+            .lines()
+            .filter(|l| l.starts_with("global") || l.starts_with("system"))
+            .collect();
+        assert!(leaked.is_empty(), "config do dono vazou: {leaked:?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tela trata o "último pane da sessão" pelo código, nunca pelo texto.
+    #[test]
+    fn layout_ui_error_gives_the_screen_stable_codes() {
+        let pane = uuid::Uuid::new_v4();
+        assert_eq!(
+            layout_ui_error(layout::LayoutError::LastPaneOfWorkspace(pane)).code,
+            "layout.last_pane_of_workspace"
+        );
+        assert_eq!(
+            layout_ui_error(layout::LayoutError::NotASplit(pane)).code,
+            "layout.not_a_split"
+        );
+        let other = layout_ui_error(layout::LayoutError::SamePane(pane));
+        assert_eq!(other.code, "layout.failed");
+        assert!(other.params["detail"].contains(&pane.to_string()));
+    }
+
+    /// Gate do R2 (C1, marca velha): as marcas de "outro TYBA" e de
+    /// "desanexada" seguem a aba, e abrir de novo limpa as duas.
+    #[test]
+    fn marcas_da_aba_de_host_seguem_abrir_desanexar_e_fechar() {
+        let id = uuid::Uuid::new_v4();
+        let mut marks = RemoteMarks::default();
+        marks.opened(id, true);
+        assert!(marks.elsewhere.contains(&id));
+        marks.detaching(id);
+        assert!(marks.is_detached(id), "a sonda tardia só solta");
+        assert!(!marks.elsewhere.contains(&id));
+        marks.opened(id, false);
+        assert!(!marks.is_detached(id), "de volta aqui: fechar encerra lá");
+        assert!(!marks.elsewhere.contains(&id), "sozinha não tem faixa");
+        marks.opened(id, true);
+        marks.closed(id);
+        assert!(
+            !marks.elsewhere.contains(&id),
+            "fechada não deixa marca velha"
+        );
+        assert!(!marks.is_detached(id));
+    }
+
+    /// "Reconectar" numa aba do boot aberta em outro TYBA: a volta anexa
+    /// e a aba ganha a faixa e a confirmação de fechar (decisão 5), sem
+    /// perder a marca de desanexada.
+    #[test]
+    fn a_volta_com_outro_cliente_la_poe_a_marca_de_outro_tyba() {
+        let id = uuid::Uuid::new_v4();
+        let mut marks = RemoteMarks::default();
+        marks.came_back(id, false);
+        assert!(!marks.elsewhere.contains(&id), "sozinha não tem faixa");
+        marks.came_back(id, true);
+        assert!(marks.elsewhere.contains(&id), "outro TYBA anexado lá");
+
+        let gone = uuid::Uuid::new_v4();
+        marks.detaching(gone);
+        marks.came_back(gone, true);
+        assert!(marks.is_detached(gone), "a sonda tardia segue só soltando");
+    }
+
+    /// Gate do #490 (dono, 2026-12-01): o shell da grade que o "Encerrar
+    /// todas as sessões" derrubou fica na aba mostrando o fim — layout igual,
+    /// sessão no banco. O que saiu sozinho (`exit`) fecha a aba, como antes.
+    /// Conta o layout, não só o pool.
+    #[test]
+    fn a_shell_ended_by_the_owner_keeps_its_tab_and_one_that_exits_closes_it() {
+        let store = Arc::new(session::store::Store::open_in_memory().unwrap());
+        let sessions = session::SessionManager::new(Arc::clone(&store));
+        let layout = layout::LayoutManager::new(Arc::clone(&store));
+        let pool: SharedPtyPool = Arc::new(pty::PtyPool::new());
+        let (ended, exited) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        layout.create_workspace("ws", None, ended).unwrap();
+        let pane = layout.pane_of_session(ended).unwrap();
+        layout
+            .split_pane(pane, layout::SplitKind::H, exited)
+            .unwrap();
+
+        let ending = EndingAll::default();
+        ending.mark([ended]);
+        let changed = retire_exited_shell(
+            &sessions,
+            &pool,
+            &layout,
+            ended,
+            &SessionKind::Shell,
+            ending.take(ended),
+        );
+        assert!(!changed);
+        assert!(
+            layout.pane_of_session(ended).is_some(),
+            "a aba do encerrado ficou"
+        );
+
+        let changed = retire_exited_shell(
+            &sessions,
+            &pool,
+            &layout,
+            exited,
+            &SessionKind::Shell,
+            ending.take(exited),
+        );
+        assert!(changed);
+        assert!(
+            layout.pane_of_session(exited).is_none(),
+            "a do `exit` fechou"
+        );
+        assert!(layout.pane_of_session(ended).is_some());
+        assert!(!ending.take(ended), "a marca vale uma vez");
+    }
+
+    /// Gate do #499: a aba da grade viva noutro daemon que não é deste app
+    /// oferecer (`held`: ligada a outro app, ou de versão mais nova) não é
+    /// aba morta — não reabre (o que a esquecia do banco, e o app dono a
+    /// mataria depois como órfã) e o checkpoint dela fica.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_tab_held_by_another_daemon_is_not_treated_as_dead() {
+        let [here, offered, held, unknown] = std::array::from_fn(|_| uuid::Uuid::new_v4());
+        let grid_alive = std::collections::HashSet::from([here]);
+        let previous = [daemon::previous::Previous::for_test(
+            vec![offered],
+            vec![held, unknown],
+        )];
+        let attached = uuid::Uuid::new_v4();
+        let grid_alive = grid_alive.into_iter().chain([attached]).collect();
+        let keep = boot_keep(&grid_alive, &[attached].into(), &previous, |id| {
+            id != unknown
+        });
+        assert_eq!(keep.previous_tabs, [offered].into());
+        assert_eq!(keep.kept_tabs, [here, attached, offered, held].into());
+        assert_eq!(keep.spared_checkpoints, [here, attached, held].into());
+        assert_eq!(
+            keep.elsewhere_tabs,
+            [attached, held].into(),
+            "abertas em outro TYBA"
+        );
+    }
+
+    /// v6 + D5: o boot separa o que o daemon tem. Aba da grade ligada a outro
+    /// app (outra instância da mesma versão, no mesmo daemon e banco) não
+    /// religa, mas também não conta como morta; a que saiu é aba morta, como
+    /// antes. A do Orbit vai ao run com a marca, viva ou não; o da grade que
+    /// não é de ninguém aqui (sem sessão, sem varredura, sem app ligado) é
+    /// órfão (D6).
+    /// Gate da D6 fatia 2: o órfão só morre com o banco do disco, lido, da
+    /// pasta padrão do perfil, sem outra instância, e nunca a sessão que
+    /// alguma execução não conseguiu gravar.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn orphans_die_only_when_the_database_can_vouch_for_it() {
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let orphans = [a, b];
+        let trust = OrphanTrust {
+            sessions_read: true,
+            on_disk: true,
+            default_data_dir: true,
+        };
+        let none = std::collections::HashSet::new();
+        let unsaved_b = std::collections::HashSet::from([b]);
+        assert_eq!(
+            orphans_to_kill(&orphans, trust, Some(&none), || false),
+            vec![a, b]
+        );
+        assert_eq!(
+            orphans_to_kill(&orphans, trust, Some(&unsaved_b), || false),
+            vec![a]
+        );
+        for broken in [
+            OrphanTrust {
+                sessions_read: false,
+                ..trust
+            },
+            // Banco de memória (o do disco não abriu): nada morre.
+            OrphanTrust {
+                on_disk: false,
+                ..trust
+            },
+            // `TYBA_DATA_DIR` próprio: outra pasta, o mesmo daemon.
+            OrphanTrust {
+                default_data_dir: false,
+                ..trust
+            },
+        ] {
+            assert!(orphans_to_kill(&orphans, broken, Some(&none), || false).is_empty());
+        }
+        assert!(orphans_to_kill(&orphans, trust, None, || false).is_empty());
+        assert!(orphans_to_kill(&orphans, trust, Some(&none), || true).is_empty());
+    }
+
+    /// R2 bloco 6 (decisões 6 e 8): a aba de host religa sozinha só com o
+    /// "Retomar" do arranque e host que não pede senha.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_host_tab_comes_back_alone_only_with_resume_and_no_password() {
+        use session::StartupMode::{Fresh, KeepLayout, Resume};
+        let (a1, a2, b, gone) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        let detached = vec![
+            (a1, "senha".to_string()),
+            (a2, "senha".to_string()),
+            (b, "chave".to_string()),
+            (gone, "apagado".to_string()),
+        ];
+        let alias_of = |h: &str| (h != "apagado").then(|| format!("{h}-alias"));
+        let checks = std::cell::Cell::new(0);
+        let plan = remote_boot_plan(Resume, &detached, alias_of, |alias| {
+            checks.set(checks.get() + 1);
+            alias == "senha-alias"
+        });
+        assert_eq!(
+            plan,
+            vec![(a1, false), (a2, false), (b, true), (gone, true)]
+        );
+        assert_eq!(checks.get(), 2, "um `ssh -O check` por host, não por aba");
+        for mode in [KeepLayout, Fresh] {
+            let plan = remote_boot_plan(mode, &detached, alias_of, |_| {
+                checks.set(checks.get() + 1);
+                false
+            });
+            assert!(plan.iter().all(|(_, alone)| !alone));
+        }
+        assert_eq!(checks.get(), 2, "sem \"Retomar\", nenhum `ssh -O check`");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_boot_sorts_the_daemon_ptys_and_skips_another_instances() {
+        use daemon::protocol::{PtyInfo, Sweep};
+        let info = |sweep: Sweep, attached: bool| PtyInfo {
+            label: None,
+            id: uuid::Uuid::new_v4(),
+            pid: Some(1),
+            cols: 80,
+            rows: 24,
+            exited: None,
+            // Todo pane desta máquina nasce com o token (sintético aqui).
+            meta: Some(daemon::protocol::Opaque("token-sintetico".into())),
+            sweep,
+            attached,
+        };
+        let grid_free = info(Sweep::Never, false);
+        let grid_other = info(Sweep::Never, true);
+        let orbit_free = info(Sweep::OnKill, false);
+        let orbit_other = info(Sweep::OnKillAndExit, true);
+        let stranger = info(Sweep::Never, false);
+        let stranger_held = info(Sweep::Never, true);
+        let stranger_gone = PtyInfo {
+            exited: Some(None),
+            ..info(Sweep::Never, false)
+        };
+        let grid_gone = PtyInfo {
+            exited: Some(Some(0)),
+            ..info(Sweep::Never, false)
+        };
+        let grid_gone_other = PtyInfo {
+            exited: Some(Some(0)),
+            ..info(Sweep::Never, true)
+        };
+        let orbit_gone = PtyInfo {
+            exited: Some(Some(1)),
+            ..info(Sweep::OnKill, false)
+        };
+        // R2 bloco 6: aberta aqui por um TYBA de outra máquina (sem `meta`),
+        // desanexada (o ⌘Q de lá) — viva ou já encerrada.
+        let foreign = PtyInfo {
+            meta: None,
+            ..info(Sweep::Never, false)
+        };
+        let foreign_gone = PtyInfo {
+            meta: None,
+            exited: Some(Some(0)),
+            ..info(Sweep::Never, false)
+        };
+        let known = [
+            grid_free.id,
+            grid_other.id,
+            grid_gone.id,
+            grid_gone_other.id,
+        ];
+        let sorted = sort_boot_ptys(
+            vec![
+                grid_free.clone(),
+                grid_other.clone(),
+                orbit_free.clone(),
+                orbit_other.clone(),
+                stranger.clone(),
+                stranger_held,
+                stranger_gone.clone(),
+                grid_gone.clone(),
+                grid_gone_other,
+                orbit_gone.clone(),
+                foreign.clone(),
+                foreign_gone.clone(),
+            ],
+            |id| known.contains(&id),
+        );
+        assert_eq!(sorted.grid, vec![grid_free.clone()]);
+        assert_eq!(
+            sorted.grid_alive,
+            std::collections::HashSet::from([grid_free.id, grid_other.id])
+        );
+        assert_eq!(
+            sorted.orbit,
+            std::collections::HashMap::from([
+                (orbit_free.id.to_string(), false),
+                (orbit_other.id.to_string(), true),
+                // Saiu com o app fechado: religa para o nó fechar pela saída.
+                (orbit_gone.id.to_string(), false),
+            ])
+        );
+        // A aba que saiu sai da tabela do daemon (D6); a de outro app, não.
+        assert_eq!(sorted.grid_gone, vec![grid_gone.id]);
+        // Sem sessão e sem app ligado, vivo ou não: órfão. O ligado a outro
+        // app é da outra instância (a sessão dela pode não estar no banco
+        // que este boot leu).
+        let mut orphans = sorted.grid_orphans.clone();
+        orphans.sort();
+        let mut want = vec![stranger.id, stranger_gone.id];
+        want.sort();
+        assert_eq!(orphans, want);
+        // A sessão de outra máquina não é órfã daqui, nem aba desta grade.
+        for theirs in [foreign.id, foreign_gone.id] {
+            assert!(!sorted.grid_orphans.contains(&theirs));
+            assert!(!sorted.grid_alive.contains(&theirs));
+            assert!(!sorted.grid_gone.contains(&theirs));
+        }
+    }
+
+    /// Gate do bloco 6: host = esta máquina. A aba de host deste banco
+    /// aparece na lista do daemon local (mesmo socket), viva ou encerrada:
+    /// o boot da grade não a religa, não a esquece nem a mata.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_boot_of_the_local_grid_never_takes_a_host_session() {
+        use daemon::protocol::{PtyInfo, Sweep};
+        let info = |exited| PtyInfo {
+            label: None,
+            id: uuid::Uuid::new_v4(),
+            pid: None,
+            cols: 80,
+            rows: 24,
+            exited,
+            meta: None,
+            sweep: Sweep::Never,
+            attached: false,
+        };
+        let (alive, ended) = (info(None), info(Some(Some(0))));
+        let remote = SessionKind::Remote {
+            host_id: "h1".into(),
+        };
+        let kinds =
+            std::collections::HashMap::from([(alive.id, remote.clone()), (ended.id, remote)]);
+        let known = |id| local_grid_knows(kinds.get(&id));
+        let sorted = sort_boot_ptys(vec![alive.clone(), ended.clone()], known);
+        assert_eq!(sorted, BootPtys::default());
+        assert!(local_grid_knows(Some(&SessionKind::Shell)));
+        assert!(!local_grid_knows(None));
+    }
+
+    /// Gate do bloco 6: no ⌘Q a saída da aba de host é `Quit` (o
+    /// `session_exited` para e não grava `Exited`); fora dele, saída. A aba
+    /// local nunca passa por aqui.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_host_exit_during_quit_is_not_written_as_ended() {
+        let remote = SessionKind::Remote {
+            host_id: "h1".into(),
+        };
+        let pool = pty::PtyPool::new();
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            host_exit_of(&pool, &remote, id),
+            Some(pty::HostExit::Exited)
+        );
+        pool.detach_daemon(std::time::Duration::from_millis(10));
+        assert_eq!(host_exit_of(&pool, &remote, id), Some(pty::HostExit::Quit));
+        assert_eq!(host_exit_of(&pool, &SessionKind::Shell, id), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn at_boot_a_host_session_open_in_another_tyba_stays_with_it() {
+        assert!(boot_leaves_it(true, true));
+        assert!(!boot_leaves_it(true, false));
+        assert!(!boot_leaves_it(false, true), "o Reconectar anexa");
+    }
+
+    /// Fechar a aba de uma sessão de host caída: pelo link de pé só se o
+    /// daemon dele é o da queda (ou a queda não o soube); senão, `kill_one`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn closing_a_dropped_host_tab_kills_through_the_live_link_only_on_the_same_daemon() {
+        use daemon::client::DaemonId;
+        let (a, b) = (DaemonId::of_hello(1), DaemonId::of_hello(2));
+        assert!(kills_through_link(Some(a), Some(a)));
+        assert!(kills_through_link(Some(a), None), "queda sem daemon");
+        assert!(
+            !kills_through_link(Some(a), Some(b)),
+            "outro daemon: kill_one"
+        );
+        assert!(!kills_through_link(None, Some(a)), "sem link: kill_one");
+        assert!(!kills_through_link(None, None), "sem link: kill_one");
+    }
+
+    /// Nó Terminal (sessão efêmera): o histórico dele responde, o mais
+    /// recente primeiro — o item que o ↑ escolhe. Sessão que não é efêmera:
+    /// `None`, e quem responde é só o banco.
+    #[test]
+    fn own_history_hits_answer_for_the_ephemeral_session_most_recent_first() {
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(own_history_hits(
+            Some(&id),
+            "",
+            None,
+            None,
+            &history::HistoryFilter::default(),
+            8,
+            history::Ordem::Recencia,
+        )
+        .is_none());
+        assert!(own_history_hits(
+            None,
+            "",
+            None,
+            None,
+            &history::HistoryFilter::default(),
+            8,
+            history::Ordem::Recencia,
+        )
+        .is_none());
+
+        history::LIVE.open(&id);
+        let own = |query: &str| {
+            own_history_hits(
+                Some(&id),
+                query,
+                None,
+                None,
+                &history::HistoryFilter::default(),
+                8,
+                history::Ordem::Recencia,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.command)
+            .collect::<Vec<_>>()
+        };
+        assert!(own("").is_empty(), "nó sem comando: nada a escolher");
+        for (at, command) in [(1, "cargo build"), (2, "ls"), (3, "cargo test")] {
+            history::LIVE.remember(history::CommandRecord {
+                session_id: id.clone(),
+                cwd: None,
+                command: command.into(),
+                exit_code: Some(0),
+                started_at_ms: at,
+                duration_ms: Some(1),
+                host_id: None,
+            });
+        }
+        assert_eq!(own(""), ["cargo test", "ls", "cargo build"]);
+        assert_eq!(own("cargo"), ["cargo test", "cargo build"]);
+        history::LIVE.close(&id);
+    }
 
     #[test]
     fn split_inherits_the_kernel_cwd_of_the_source_process() {
@@ -6919,6 +16393,141 @@ mod tests {
         assert_eq!(err.code, "ssh.config_invalid");
         assert_eq!(store.load_hosts().unwrap()[0].port, None);
         assert_eq!(std::fs::read_to_string(&conf).unwrap(), before);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn forget_daemon_in(store: &Store) -> impl Fn(&str) -> Result<(), crate::error::AppError> + '_ {
+        move |id| crate::remote::flow::forget_with(store, &|_, _, _| {}, id)
+    }
+
+    /// Re-gate do #512 (1): destino mudado esquece o consentimento antes de
+    /// gravar, mesmo quando a gravação falha; outra edição não esquece.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn editar_destino_do_host_esquece_o_daemon_antes_de_gravar() {
+        use crate::remote::state::{self, Consent};
+        let store = Store::open_in_memory().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = save_new_host(&store, Some(home.path()), host_form("d"), None, &|| {}).unwrap();
+        let forget = forget_daemon_in(&store);
+        let always = || state::update(&store, &host.id, |h| h.consent = Consent::Always).unwrap();
+        let kept = || state::load(&store).contains_key(&host.id);
+
+        always();
+        let mut notes = host.clone();
+        notes.notes = Some("só nota".into());
+        edit_host(&store, Some(home.path()), notes, None, &|| {}, &forget).unwrap();
+        assert!(kept(), "nota não muda o servidor");
+
+        // Destino novo com porta inválida: a gravação falha, e "Sempre" já
+        // não vale.
+        let mut moved = host.clone();
+        moved.hostname = "outro.exemplo".into();
+        moved.port = Some(0);
+        let err = edit_host(&store, Some(home.path()), moved, None, &|| {}, &forget).unwrap_err();
+        assert_eq!(err.code, "ssh.config_invalid");
+        assert!(!kept());
+
+        always();
+        let mut user = host.clone();
+        user.username = Some("outro".into());
+        edit_host(&store, Some(home.path()), user, None, &|| {}, &forget).unwrap();
+        assert!(!kept());
+    }
+
+    /// Gate do R2 (S3): "Não avisar em <host>" era para aquele servidor;
+    /// destino mudado ou host apagado volta a avisar. Nota não muda nada.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn destino_mudado_volta_a_avisar_do_guarda_corpo() {
+        let store = Store::open_in_memory().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = save_new_host(&store, Some(home.path()), host_form("g"), None, &|| {}).unwrap();
+        let forget = |_: &str| Ok(());
+        let key = guard_quiet_key(&host.id);
+        let seen_key = guard_hooked_seen_key(&host.id);
+        let quiet = || store.get_setting(&key).unwrap().is_some_and(|v| v == "1");
+        let seen = || {
+            store
+                .get_setting(&seen_key)
+                .unwrap()
+                .is_some_and(|v| v == "1")
+        };
+        store.set_setting(&key, "1").unwrap();
+        store.set_setting(&seen_key, "1").unwrap();
+
+        let mut notes = host.clone();
+        notes.notes = Some("só nota".into());
+        edit_host(&store, Some(home.path()), notes, None, &|| {}, &forget).unwrap();
+        assert!(quiet(), "nota não muda o servidor");
+        assert!(seen());
+
+        let mut moved = host.clone();
+        moved.hostname = "outro.exemplo".into();
+        edit_host(&store, Some(home.path()), moved, None, &|| {}, &forget).unwrap();
+        assert!(!quiet(), "servidor novo, aviso de volta");
+        assert!(!seen(), "servidor novo, faixa verde de volta");
+
+        store.set_setting(&key, "1").unwrap();
+        store.set_setting(&seen_key, "1").unwrap();
+        remove_host_and_daemon(&store, &host.id, &forget).unwrap();
+        assert!(!quiet(), "host apagado não deixa a chave");
+        assert!(!seen());
+    }
+
+    /// Re-gate do #518 (2): destino mudado esquece antes E depois de gravar
+    /// (o que ligou no meio, pelo destino antigo, também sai).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn editar_destino_esquece_de_novo_depois_de_gravar() {
+        let store = Store::open_in_memory().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = save_new_host(&store, Some(home.path()), host_form("e"), None, &|| {}).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let forget = |id: &str| {
+            let saved = store
+                .load_hosts()
+                .unwrap()
+                .into_iter()
+                .find(|h| h.id == id)
+                .unwrap()
+                .hostname;
+            seen.borrow_mut().push(saved);
+            Ok(())
+        };
+        let mut moved = host.clone();
+        moved.hostname = "novo.exemplo".into();
+        edit_host(&store, Some(home.path()), moved, None, &|| {}, &forget).unwrap();
+        assert_eq!(
+            *seen.borrow(),
+            [host.hostname.clone(), "novo.exemplo".to_string()]
+        );
+
+        seen.borrow_mut().clear();
+        let mut notes = store.load_hosts().unwrap().remove(0);
+        notes.notes = Some("só nota".into());
+        edit_host(&store, Some(home.path()), notes, None, &|| {}, &forget).unwrap();
+        assert!(seen.borrow().is_empty());
+    }
+
+    /// Re-gate do #512 (3): apagar esquece o daemon antes de tirar o host
+    /// do banco; se esquecer falha, o host fica.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn apagar_host_esquece_o_daemon_antes() {
+        use crate::remote::state::{self, Consent};
+        let store = Store::open_in_memory().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = save_new_host(&store, Some(home.path()), host_form("x"), None, &|| {}).unwrap();
+        state::update(&store, &host.id, |h| h.consent = Consent::Always).unwrap();
+
+        let failing = |_: &str| Err(crate::error::AppError::new("remote.state_failed"));
+        assert!(remove_host_and_daemon(&store, &host.id, &failing).is_err());
+        assert_eq!(store.load_hosts().unwrap().len(), 1, "o host fica");
+
+        remove_host_and_daemon(&store, &host.id, &forget_daemon_in(&store)).unwrap();
+        assert!(store.load_hosts().unwrap().is_empty());
+        assert!(!state::load(&store).contains_key(&host.id));
     }
 
     #[test]
@@ -7038,6 +16647,101 @@ mod tests {
         );
     }
 
+    fn sugestao(command: &str, kind: &'static str) -> CommandSuggestion {
+        CommandSuggestion {
+            command: command.to_string(),
+            failed: false,
+            kind,
+            label: None,
+        }
+    }
+
+    /// O segredo de um snippet entra na redação antes do PTY: o que o bloco
+    /// e o histórico gravam (ambos passam pelo `redact`) sai sem ele, mesmo
+    /// sendo um token que nenhum padrão reconhece. Duas execuções com valores
+    /// diferentes redigem os dois.
+    #[test]
+    fn segredo_do_snippet_sai_redigido_do_bloco_e_do_historico() {
+        let _global = crate::session::prints::TEST_LOCK.lock();
+        let first = "tok-falso-snippet-aaaa1111";
+        let second = "tok-falso-snippet-bbbb2222";
+        for value in [first, second] {
+            crate::session::prints::remember(value);
+        }
+        for value in [first, second] {
+            let line =
+                format!("curl -H \"Authorization: Bearer {value}\" https://api.exemplo.dev/v1");
+            let stored = crate::session::redact::redact(&line);
+            assert!(!stored.contains(value), "{stored}");
+            assert!(stored.contains(crate::session::redact::REDACTION_MARK));
+        }
+    }
+
+    /// O pedido de segredo atravessa a fronteira como `{"ask": …}`, ao lado
+    /// das strings `sent`/`incomplete` que o front já conhece.
+    #[test]
+    fn shell_submit_ask_serializa_para_o_front() {
+        let ask = super::ShellSubmit::Ask(super::SnippetAsk {
+            snippet_id: "s".into(),
+            name: "pedido".into(),
+            description: None,
+            command: "curl {{token}}".into(),
+            fields: vec![crate::snippet::AskField {
+                name: "token".into(),
+                secret: true,
+                value: String::new(),
+            }],
+            source: crate::snippet::Source::Repo,
+            repo: Some("loja".into()),
+        });
+        let json = serde_json::to_value(&ask).unwrap();
+        assert_eq!(json["ask"]["snippetId"], "s");
+        assert_eq!(json["ask"]["source"], "repo");
+        assert_eq!(json["ask"]["repo"], "loja");
+        assert_eq!(json["ask"]["fields"][0]["secret"], true);
+        assert_eq!(
+            serde_json::to_value(super::ShellSubmit::Sent).unwrap(),
+            "sent"
+        );
+    }
+
+    /// O último executado fica em primeiro — é ele que encosta na caixa e que
+    /// o ↑ escolhe. Snippet vinha antes e tomava esse lugar.
+    #[test]
+    fn historico_vem_antes_do_snippet_e_o_snippet_repetido_sai() {
+        let out = history_then_snippets(
+            vec![
+                sugestao("ls -la", "history"),
+                sugestao("make deploy", "history"),
+            ],
+            vec![
+                sugestao("make deploy", "snippet"),
+                sugestao("kubectl get pods", "snippet"),
+            ],
+            8,
+        );
+        let ordem: Vec<(&str, &str)> = out.iter().map(|s| (s.command.as_str(), s.kind)).collect();
+        assert_eq!(
+            ordem,
+            vec![
+                ("ls -la", "history"),
+                ("make deploy", "history"),
+                ("kubectl get pods", "snippet"),
+            ]
+        );
+    }
+
+    #[test]
+    fn o_limite_corta_o_snippet_antes_do_historico() {
+        let out = history_then_snippets(
+            vec![sugestao("a", "history"), sugestao("b", "history")],
+            vec![sugestao("c", "snippet")],
+            2,
+        );
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|s| s.kind == "history"));
+    }
+
     /// Flag digitada antes do subcomando não vira escopo.
     ///
     /// `git --no-pager log ` continua sendo `log` dentro de `git`. Sem o filtro,
@@ -7112,7 +16816,7 @@ mod tests {
     ) {
         fn assert_future<T>(_: impl std::future::Future<Output = T>) {}
 
-        assert_future::<Result<(), String>>(submit_shell_line(state, id, text));
+        assert_future::<Result<super::ShellSubmit, String>>(submit_shell_line(state, id, text));
     }
 
     /// `ls \` + Enter deixa o shell no `PS2`, e quem digita o resto é a linha
@@ -7130,6 +16834,19 @@ mod tests {
                 b"\x1b=\n".to_vec()
             );
         }
+    }
+
+    /// O Enter só vira quebra de linha onde o comando inteiro poderá sair
+    /// depois como UM bracketed paste, e nunca no meio de uma continuação.
+    #[test]
+    fn comando_pela_metade_espera_so_com_bracketed_e_fora_do_ps2() {
+        assert!(super::shell_line_waits("ls \\", true, false));
+        assert!(super::shell_line_waits("echo 'a", true, false));
+        assert!(!super::shell_line_waits("ls -la", true, false));
+        // bash 3.2: sem bracketed paste o shell continua decidindo no `PS2`.
+        assert!(!super::shell_line_waits("ls \\", false, false));
+        // No `PS2` o texto é o resto: `"` aqui FECHA as aspas de antes.
+        assert!(!super::shell_line_waits("fim\"", true, true));
     }
 
     #[test]
@@ -7456,9 +17173,171 @@ mod tests {
             connection_failure: None,
             agent_conversation_id: None,
             observed: None,
-            opened_by_gate: false,
-            did_work: false,
+            remote_agent: None,
+            remote_install: None,
+            agent_model: None,
+            status_note: None,
+            subagents_working: false,
+            agent_usage: None,
+            last_turn: None,
+            turn_open: false,
+            turn_started_at_ms: None,
+            turn_prompt: None,
+            paused_at_ms: None,
+            paused_ms: 0,
+            waiting_since_ms: None,
+            last_words: None,
+            shell_resume_offer: false,
+            epoch: 0,
+            agent_conversation_cwd: None,
+            owner: Default::default(),
         }
+    }
+
+    #[test]
+    fn pr_open_session_reuses_only_a_live_shell_on_the_same_pr_head() {
+        let main = std::path::PathBuf::from("/repos/app");
+        let head = "ab".repeat(20);
+        let pr_shell = |branch: &str, base_ref: &str| {
+            let mut s = agent_session(uuid::Uuid::new_v4(), Some("/wt/pr".into()));
+            s.kind = SessionKind::Shell;
+            s.status = SessionStatus::Running;
+            s.repo_root = Some(main.clone());
+            let wt = s.worktree.as_mut().unwrap();
+            wt.branch = branch.into();
+            wt.base_ref = base_ref.into();
+            s
+        };
+        let good = pr_shell("tyba/pr/7-abcd1234", &head);
+        let found = |sessions: &[Session], sha: &str| {
+            pr_open_session(sessions, &main, 7, sha).map(|s| s.id)
+        };
+
+        assert_eq!(found(std::slice::from_ref(&good), &head), Some(good.id));
+        // sha em maiúsculas é o mesmo commit.
+        assert_eq!(
+            found(std::slice::from_ref(&good), &head.to_ascii_uppercase()),
+            Some(good.id)
+        );
+        // O PR andou (force-push): worktree novo, não o antigo.
+        assert_eq!(found(std::slice::from_ref(&good), &"cd".repeat(20)), None);
+        // Task do usuário chamada "PR 7 …" (`tyba/pr-7-…`): não é do PR.
+        assert_eq!(
+            found(&[pr_shell("tyba/pr-7-conserta-abcd1234", &head)], &head),
+            None
+        );
+        // Outro PR com prefixo parecido.
+        assert_eq!(
+            found(&[pr_shell("tyba/pr/70-abcd1234", &head)], &head),
+            None
+        );
+        // Launch config chamado "PR" (`tyba/pr/<slot>`) e sufixos fora do
+        // formato `<8 hex>`: o namespace não é exclusivo, o prefixo não basta.
+        for branch in [
+            "tyba/pr/7-review",
+            "tyba/pr/7-abcd12345",
+            "tyba/pr/7-abcd123",
+            "tyba/pr/7-ABCD1234",
+            "tyba/pr/7-abcd123g",
+        ] {
+            assert_eq!(found(&[pr_shell(branch, &head)], &head), None, "{branch}");
+        }
+        // Sessão encerrada.
+        let mut exited = good.clone();
+        exited.status = SessionStatus::Exited { code: 0 };
+        assert_eq!(found(&[exited], &head), None);
+        let mut failed = good.clone();
+        failed.status = SessionStatus::Failed {
+            reason: "pty".into(),
+        };
+        assert_eq!(found(&[failed], &head), None);
+        // Sessão de agente no mesmo worktree.
+        let mut agent = good.clone();
+        agent.kind = SessionKind::Agent {
+            runner: session::AgentRunnerKind::ClaudeCode,
+        };
+        assert_eq!(found(&[agent], &head), None);
+        // Outro repo.
+        let mut other = good.clone();
+        other.repo_root = Some("/repos/outro".into());
+        assert_eq!(found(&[other], &head), None);
+    }
+
+    #[test]
+    fn pr_checkout_is_refused_in_any_tyba_worktree() {
+        let plain = agent_session(uuid::Uuid::new_v4(), None);
+        let user_repo = std::env::temp_dir().join("tyba-repo-do-usuario");
+        assert!(!pr_checkout_in_worktree(&plain, &user_repo, &[]));
+        // Shell comum que entrou num worktree gerido (ou shell de PR retomado
+        // sem o `worktree`).
+        let managed = worktree::managed_root().unwrap().join("app").join("pr-7-x");
+        assert!(pr_checkout_in_worktree(&plain, &managed, &[]));
+        // A sessão tem worktree.
+        let with_wt = agent_session(uuid::Uuid::new_v4(), Some("/wt/x".into()));
+        assert!(pr_checkout_in_worktree(&with_wt, &user_repo, &[]));
+    }
+
+    #[test]
+    fn pr_checkout_is_refused_under_a_live_in_place_agent() {
+        let user_repo = std::env::temp_dir().join("tyba-repo-do-usuario");
+        let plain = agent_session(uuid::Uuid::new_v4(), None);
+        // Agente in-place (`worktree::existing`) na pasta do usuário.
+        let mut agent = agent_session(uuid::Uuid::new_v4(), Some(user_repo.clone()));
+        agent.status = SessionStatus::Running;
+        let refused = |others: &[Session]| pr_checkout_in_worktree(&plain, &user_repo, others);
+
+        assert!(refused(std::slice::from_ref(&agent)));
+        // Numa subpasta do repo também é o mesmo checkout.
+        let mut in_subdir = agent.clone();
+        in_subdir.worktree.as_mut().unwrap().path = user_repo.join("src");
+        assert!(refused(&[in_subdir]));
+        // Encerrada ou falha: não segura nada.
+        let mut exited = agent.clone();
+        exited.status = SessionStatus::Exited { code: 0 };
+        let mut failed = agent.clone();
+        failed.status = SessionStatus::Failed {
+            reason: "pty".into(),
+        };
+        assert!(!refused(&[exited, failed]));
+        // Outra pasta, com prefixo de nome parecido.
+        let mut elsewhere = agent.clone();
+        elsewhere.worktree.as_mut().unwrap().path =
+            std::env::temp_dir().join("tyba-repo-do-usuario-2");
+        assert!(!refused(&[elsewhere]));
+        // A própria sessão na lista não conta contra ela.
+        assert!(!refused(std::slice::from_ref(&plain)));
+    }
+
+    #[test]
+    fn pr_links_to_a_session_only_from_the_own_repo_and_with_repo_root() {
+        let root = std::path::PathBuf::from("/repos/app");
+        let mut s = agent_session(uuid::Uuid::new_v4(), Some("/wt/x".into()));
+        s.repo_root = Some(root.clone());
+        let sessions = vec![s.clone()];
+        // PR do próprio repo, mesma branch: liga.
+        let link = pr_session_link(&sessions, Some(&root), "tyba/x", true).unwrap();
+        assert_eq!(link.session, s.id);
+        assert_eq!(link.agent.as_deref(), Some("claude"));
+        // PR de fork com o mesmo nome de branch: não liga.
+        assert_eq!(
+            pr_session_link(&sessions, Some(&root), "tyba/x", false),
+            None
+        );
+        // Quem pergunta não sabe o repo: não liga.
+        assert_eq!(pr_session_link(&sessions, None, "tyba/x", true), None);
+        // Sessão de outro repo com a mesma branch: não liga.
+        let outro = std::path::PathBuf::from("/repos/outro");
+        assert_eq!(
+            pr_session_link(&sessions, Some(&outro), "tyba/x", true),
+            None
+        );
+        // Sessão sem repo_root: não liga.
+        let mut sem_root = s;
+        sem_root.repo_root = None;
+        assert_eq!(
+            pr_session_link(&[sem_root], Some(&root), "tyba/x", true),
+            None
+        );
     }
 
     fn leaf(session: SessionId) -> layout::PaneNode {
@@ -7477,6 +17356,7 @@ mod tests {
                 view: None,
                 active_pane: None,
                 root: Some(root),
+                zoomed: None,
                 created_at: chrono::Utc::now(),
             })
             .collect();
@@ -7495,42 +17375,34 @@ mod tests {
                 side_view: None,
                 side_ratio: 0.5,
                 side_expanded: false,
+                history: Vec::new(),
+                screens: Default::default(),
                 created_at: chrono::Utc::now(),
             }],
             active_workspace: None,
         }
     }
 
-    /// Split aninhado, tab que não é a ativa e pane de `AgentViewer` contam: o
-    /// que decide é estar preso a um pane, não estar visível agora.
+    /// Split aninhado e tab que não é a ativa contam: o que decide é estar
+    /// preso a um pane, não estar visível agora.
     #[test]
     fn as_sessoes_de_todos_os_panes_entram_no_corte() {
         let visible = uuid::Uuid::new_v4();
         let nested = uuid::Uuid::new_v4();
         let other_tab = uuid::Uuid::new_v4();
-        let viewer = uuid::Uuid::new_v4();
 
         let split = layout::PaneNode::Split {
             id: uuid::Uuid::new_v4(),
             split: layout::SplitKind::H,
             ratio: 0.5,
             first: Box::new(leaf(visible)),
-            second: Box::new(layout::PaneNode::Split {
-                id: uuid::Uuid::new_v4(),
-                split: layout::SplitKind::V,
-                ratio: 0.5,
-                first: Box::new(leaf(nested)),
-                second: Box::new(layout::PaneNode::AgentViewer {
-                    id: uuid::Uuid::new_v4(),
-                    session_id: viewer,
-                }),
-            }),
+            second: Box::new(leaf(nested)),
         };
         let layout = workspace_with(vec![split, leaf(other_tab)]);
 
         let bound = pane_bound_sessions(&layout);
-        assert_eq!(bound.len(), 4);
-        for id in [visible, nested, other_tab, viewer] {
+        assert_eq!(bound.len(), 3);
+        for id in [visible, nested, other_tab] {
             assert!(bound.contains(&id), "{id} ficou de fora");
         }
     }
@@ -7664,97 +17536,6 @@ mod tests {
         assert!(json.contains("\"commit_date\":\"\""));
     }
 
-    /// A costura do `session_exited`, Entrega F: item 1 do contrato de
-    /// cobertura — agente de gate que trabalhou (atingiu `Idle`) e saiu fecha
-    /// a própria aba sozinho.
-    #[test]
-    fn gate_agent_that_did_work_auto_closes() {
-        let mut s = agent_session(uuid::Uuid::new_v4(), None);
-        s.opened_by_gate = true;
-        s.did_work = true;
-        assert!(should_auto_close_gate_tab(&s));
-    }
-
-    /// Item 2: agente de gate que nunca atingiu `Idle` (não trabalhou) sai —
-    /// a aba fica.
-    #[test]
-    fn gate_agent_that_never_worked_stays_open() {
-        let mut s = agent_session(uuid::Uuid::new_v4(), None);
-        s.opened_by_gate = true;
-        s.did_work = false;
-        assert!(!should_auto_close_gate_tab(&s));
-    }
-
-    /// Item 3: sessão de review (`opened_by_gate=false`) que trabalhou e saiu
-    /// — a aba fica. Trabalhar sozinho não basta; a origem tem de ser o gate.
-    #[test]
-    fn review_session_that_worked_stays_open() {
-        let mut s = agent_session(uuid::Uuid::new_v4(), None);
-        s.opened_by_gate = false;
-        s.did_work = true;
-        assert!(!should_auto_close_gate_tab(&s));
-    }
-
-    /// Item 4: mesma coisa para resolução de conflitos — a chamada que a
-    /// origina nunca passa `opened_by_gate: true`.
-    #[test]
-    fn conflict_resolution_session_that_worked_stays_open() {
-        let mut s = agent_session(uuid::Uuid::new_v4(), None);
-        s.opened_by_gate = false;
-        s.did_work = true;
-        assert!(!should_auto_close_gate_tab(&s));
-    }
-
-    /// Item 5: sessão de agente aberta manualmente (nunca passa por
-    /// `opened_by_gate: true`) que trabalhou e saiu — a aba fica.
-    #[test]
-    fn manually_opened_agent_session_that_worked_stays_open() {
-        let mut s = agent_session(uuid::Uuid::new_v4(), None);
-        s.did_work = true;
-        assert!(!s.opened_by_gate);
-        assert!(!should_auto_close_gate_tab(&s));
-    }
-
-    /// Item 6: nem `opened_by_gate` nem `did_work` chegam a `true` fora de
-    /// sessão de agente (o latch de `did_work` está preso a
-    /// `SessionKind::Agent` em `apply_status`) — então o `else` de
-    /// `session_exited`, que também recebe `Container`, nunca autofecha um.
-    #[test]
-    fn container_kind_never_auto_closes_even_if_the_gate_flag_were_set() {
-        let s = Session {
-            kind: SessionKind::Container {
-                host_id: None,
-                container_id: "c1".into(),
-            },
-            // Hipotético — não há call site que ligue isto para Container —,
-            // mas mesmo assim a decisão não fecha sem `did_work`, que este
-            // kind nunca latcha.
-            opened_by_gate: true,
-            did_work: false,
-            ..agent_session(uuid::Uuid::new_v4(), None)
-        };
-        assert!(!should_auto_close_gate_tab(&s));
-    }
-
-    /// Item 12: a decisão é EXCLUSIVAMENTE `opened_by_gate && did_work` — o
-    /// exit code (aqui sempre o sentinela `-1`, mas a função nem o recebe)
-    /// nunca entra na conta. Varre a tabela-verdade inteira.
-    #[test]
-    fn the_decision_is_exclusively_the_two_flags() {
-        for opened_by_gate in [false, true] {
-            for did_work in [false, true] {
-                let mut s = agent_session(uuid::Uuid::new_v4(), None);
-                s.opened_by_gate = opened_by_gate;
-                s.did_work = did_work;
-                assert_eq!(
-                    should_auto_close_gate_tab(&s),
-                    opened_by_gate && did_work,
-                    "opened_by_gate={opened_by_gate} did_work={did_work}"
-                );
-            }
-        }
-    }
-
     // --- Bug do retest: `claude` hospedado (shim v2) contava subagente
     // duas vezes ---------------------------------------------------------
     //
@@ -7769,6 +17550,36 @@ mod tests {
     // o "agente iniciado duas vezes" que o dono viu no painel. A própria doc
     // de `drive_disk_observer` já dizia "Claude cru num shell ganha captura
     // por disco": o corte por `hosted` só nunca tinha sido escrito.
+
+    #[test]
+    fn shell_resume_line_clears_the_prompt_and_submits_the_resume() {
+        let id = "5f2a1c40-0000-4000-8000-00000000abcd";
+        assert_eq!(
+            shell_resume_line(id, &agent::ResumeDir::Here),
+            Some(b"\x1b=\x05\x15claude --resume 5f2a1c40-0000-4000-8000-00000000abcd\r".to_vec())
+        );
+        let cd = agent::ResumeDir::Cd(std::path::PathBuf::from("/home/u/o 'repo'"));
+        assert_eq!(
+            shell_resume_line(id, &cd),
+            Some(
+                b"\x1b=\x05\x15builtin cd -- '/home/u/o '\\''repo'\\''' && claude --resume 5f2a1c40-0000-4000-8000-00000000abcd\r"
+                    .to_vec()
+            )
+        );
+        let newline = agent::ResumeDir::Cd(std::path::PathBuf::from("/home/u/a\nb"));
+        assert_eq!(shell_resume_line(id, &newline), None);
+    }
+
+    #[test]
+    fn plugin_chip_only_for_a_raw_claude() {
+        use crate::session::AgentRunnerKind;
+        assert!(wants_plugin_chip(&AgentRunnerKind::ClaudeCode, false));
+        assert!(
+            !wants_plugin_chip(&AgentRunnerKind::ClaudeCode, true),
+            "claude hospedado pelo shim: o hook do plugin nem roda"
+        );
+        assert!(!wants_plugin_chip(&AgentRunnerKind::Codex, false));
+    }
 
     #[test]
     fn wants_disk_observer_is_true_for_a_bare_claude_code_without_hosting() {
@@ -7800,5 +17611,124 @@ mod tests {
                 hosted
             ));
         }
+    }
+}
+
+/// Guarda de [`off_main`]: command síncrono roda na main thread do Tauri, e
+/// qualquer espera ali congela a janela. Lê este arquivo e recusa command sem
+/// `async` cujo corpo chame algo que sabidamente espera (subprocesso, pedido
+/// ao language server, leitura de disco, sono).
+#[cfg(test)]
+mod command_threading_tests {
+    /// Chamadas que esperam: subprocesso, rede, disco, LSP, sono.
+    const BLOCKING: &[&str] = &[
+        "Command::new(",
+        "std_command()",
+        "repo::toplevel(",
+        "session_repo_context(",
+        "run_docker(",
+        "ensure_known(",
+        "open_container_tab(",
+        "master_alive(",
+        "require_session_if_password(",
+        "open_on_master(",
+        "close_on_master(",
+        "open_ssh_session(",
+        "recv_timeout(",
+        ".recv()",
+        "thread::sleep(",
+        "read_dir(",
+        "std::fs::",
+        "lsp.open(",
+        "lsp.retry(",
+        "lsp.status(",
+        "lsp.completion(",
+        "lsp.hover(",
+        "lsp.definition(",
+        "lsp.signature(",
+        "lsp.code_actions(",
+        "lsp.symbol_path(",
+        "install_hints(",
+        "editor::detect(",
+        "available_shells(",
+        "completion::complete_path(",
+        "read_entries(",
+        "history::import::run(",
+        "themes.import(",
+        "files_for(",
+        "runs.start(",
+    ];
+
+    /// Síncronos de propósito, com o motivo.
+    const ALLOWED: &[(&str, &str)] = &[(
+        "submit_rich_input",
+        "50 ms entre colar e Enter; síncrono para manter a ordem com write_to_session",
+    )];
+
+    /// (nome, corpo) de cada `#[tauri::command]` sem `async`.
+    fn sync_commands(src: &str) -> Vec<(String, String)> {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i].trim_start().starts_with("#[tauri::command") {
+                let mut j = i + 1;
+                while j < lines.len()
+                    && (lines[j].trim_start().starts_with("#[")
+                        || lines[j].trim_start().starts_with("//"))
+                {
+                    j += 1;
+                }
+                let sig = lines.get(j).copied().unwrap_or("").trim_start();
+                let sig = sig.strip_prefix("pub ").unwrap_or(sig);
+                if let Some(rest) = sig.strip_prefix("fn ") {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    let end = (j..lines.len()).find(|&k| lines[k] == "}").unwrap_or(j);
+                    out.push((name, lines[j..=end].join("\n")));
+                }
+                i = j;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn offenders(src: &str) -> Vec<String> {
+        sync_commands(src)
+            .into_iter()
+            .filter(|(name, _)| !ALLOWED.iter().any(|(n, _)| n == name))
+            .filter_map(|(name, body)| {
+                let hits: Vec<&str> = BLOCKING
+                    .iter()
+                    .copied()
+                    .filter(|t| body.contains(t))
+                    .collect();
+                (!hits.is_empty()).then(|| format!("{name}: {}", hits.join(", ")))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn blocking_commands_are_async() {
+        let src = include_str!("lib.rs");
+        // Se o leitor parar de achar os commands, a guarda passaria calada.
+        assert!(sync_commands(src).len() > 50, "leitor de commands quebrou");
+        let found = offenders(src);
+        assert!(
+            found.is_empty(),
+            "command síncrono com espera (roda na main thread e congela a UI) — \
+             torne-o async com off_main/spawn_blocking: {found:#?}"
+        );
+    }
+
+    #[test]
+    fn guard_flags_a_sync_command_that_spawns() {
+        let src =
+            "#[tauri::command]\nfn bad(state: State<'_, AppState>) {\n    repo::toplevel(&p);\n}\n\
+                   #[tauri::command]\nasync fn good() {\n    repo::toplevel(&p);\n}\n";
+        assert_eq!(offenders(src), vec!["bad: repo::toplevel(".to_string()]);
     }
 }

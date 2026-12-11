@@ -25,6 +25,7 @@ export const MENU_EXTRA_IDS = [
   "menu:docs",
   "menu:changelog",
   "menu:issues",
+  "menu:services",
 ] as const;
 
 export type MenuExtraId = (typeof MENU_EXTRA_IDS)[number];
@@ -69,9 +70,11 @@ function action(
   t: Translate,
   bindings: Bindings,
 ): MenuItemSpec {
-  const accelerator = isTerminalAction(id)
-    ? null
-    : toAccelerator(bindings[id]);
+  // Voltar de aba sem acelerador: no macOS o AppKit consumiria o ⌘[ antes do
+  // webview, e dentro do editor de código ele é "desindentar". O atalho vive
+  // no teclado do webview (ver `tabBackRoute`); o menu só lembra os dois.
+  const accelerator =
+    isTerminalAction(id) || id === "tabBack" ? null : toAccelerator(bindings[id]);
   return {
     kind: "action",
     id,
@@ -79,6 +82,12 @@ function action(
     ...(accelerator ? { accelerator } : {}),
   };
 }
+
+/**
+ * "Encerrar todas as sessões": o core intercepta o clique (pergunta e
+ * encerra) e ele nunca volta ao front. Mesmo id de `quit::KILL_ALL_MENU_ID`.
+ */
+export const KILL_ALL_SESSIONS_ID = "tyba:killAllSessions";
 
 function extra(id: MenuExtraId, label: string): MenuItemSpec {
   return { kind: "action", id, label };
@@ -114,6 +123,11 @@ export function buildMenuSpec(t: Translate, bindings: Bindings): MenuSpec {
           },
           { kind: "predefined", name: "show_all", label: t("menuShowAll") },
           { kind: "separator" },
+          {
+            kind: "action",
+            id: KILL_ALL_SESSIONS_ID,
+            label: t("menuKillAllSessions"),
+          },
           { kind: "predefined", name: "quit", label: t("menuQuit") },
         ],
       },
@@ -161,7 +175,9 @@ export function buildMenuSpec(t: Translate, bindings: Bindings): MenuSpec {
           action("filesFinder", t, bindings),
           { kind: "separator" },
           action("panel", t, bindings),
+          action("toggleOrbit", t, bindings),
           action("files", t, bindings),
+          extra("menu:services", t("servicesTitle")),
         ],
       },
       {
@@ -169,10 +185,12 @@ export function buildMenuSpec(t: Translate, bindings: Bindings): MenuSpec {
         items: [
           action("splitRight", t, bindings),
           action("splitDown", t, bindings),
+          action("paneZoom", t, bindings),
           { kind: "separator" },
           action("nextPane", t, bindings),
           action("prevTab", t, bindings),
           action("nextTab", t, bindings),
+          action("tabBack", t, bindings),
         ],
       },
       {

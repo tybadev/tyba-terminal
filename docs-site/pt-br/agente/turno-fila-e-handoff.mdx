@@ -1,0 +1,97 @@
+---
+title: "Turno, fila e Passar para…"
+sidebarTitle: "Turno, fila e Passar para…"
+description: "O que mudou no último turno do agente, os prompts que esperam o turno acabar e o handoff para outro agente com o turno como primeiro prompt."
+---
+
+Uma sessão de agente (aberta pelo TYBA ou o `claude` digitado num pane) ganha uma gaveta no rodapé do app, ancorada no pane. A pílula dela resume o estado: **Fila · 2**, os subagentes, **rodando 1m12s** durante o turno. Clique e a gaveta sobe com três abas: **Fila**, **Agentes** (os [subagentes](/pt-br/agente/subagentes)) e **Turno**.
+
+{/* PRINT: turno-gaveta — gaveta "Fila e turno" aberta na aba Turno de uma sessão de claude em ~/projetos/loja: o pedido "> adiciona cupom ao carrinho", a linha "2m10s · 48 mil tokens · US$ 0,42 · 1 commit", a faixa "3 arquivos mudaram neste turno +31 −4", a lista src/carrinho.ts, src/cupom.ts, tests/cupom.test.ts com letras M/A, e os botões "Ver diff do turno" e "Passar para…".
+<Frame>![A aba Turno da gaveta com o resumo do último turno](/images/v2/turno-gaveta.png)</Frame> */}
+
+## O resumo do turno
+
+Um turno vai do seu prompt até o agente parar. Quando ele termina, a aba **Turno** mostra:
+
+- o pedido que abriu o turno e há quanto tempo ele acabou;
+- a duração, os tokens e o custo (quando o Claude informa) e os commits feitos no turno;
+- uma faixa com o resultado: *"3 arquivos mudaram neste turno"* com `+`/`−`, *"Nenhum arquivo mudou neste turno"*, **Turno falhou**, *"Você interrompeu o turno"* ou *"Esta pasta não é um repositório git"*;
+- a lista dos arquivos, com a letra do status (`A`, `M`, `D`, `R`) e as linhas de cada um.
+
+**Ver diff do turno**, ou o clique num arquivo, abre a seção **Turno** da [tela de Git](/pt-br/git/tela-de-git) com o diff.
+
+<Note>
+**A comparação é com a pasta na hora do prompt, não com a `main`.** O que já estava sujo antes do turno fica de fora; o que mudou durante ele entra, inclusive o que você mesmo editou no meio, porque o git não sabe quem escreveu. Sem git, o resumo mostra só o tempo e o custo.
+</Note>
+
+O resumo guarda caminhos e contagens, nunca o conteúdo dos arquivos, e não vai para o banco do TYBA. Os snapshots que permitem o diff ficam numa pasta privada do TYBA, nunca no seu repositório, e somem com o turno seguinte.
+
+## A fila de prompts
+
+A aba **Fila** guarda prompts para mandar depois. Escreva no campo **Adicionar à fila** e aperte `⌘↩` (`Ctrl+↩` no Windows e no Linux). Quando o agente fecha o turno, o TYBA manda o primeiro da fila, como se você tivesse digitado; no fim do turno seguinte, o próximo. O estado no topo diz **Envia quando o turno terminar** e qual é o próximo.
+
+{/* PRINT: turno-fila — aba Fila da gaveta com três prompts ("roda os testes do carrinho", "atualiza o README da API", "abre o PR"), o estado verde "Envia quando o turno terminar · próximo: nº 1", os botões Pausar e Limpar e o campo "Adicionar à fila" com ⌘⏎.
+<Frame>![A fila de prompts esperando o turno terminar](/images/v2/turno-fila.png)</Frame> */}
+
+- Arraste uma linha para mudar a ordem; o **×** tira o prompt da fila.
+- **Pausar** segura a fila; **Retomar** solta; **Limpar** esvazia.
+- A fila nunca manda com o agente trabalhando. Ela só anda quando o próprio agente avisa que terminou, nunca por palpite de tela.
+
+A fila também pausa sozinha, e só você retoma:
+
+| Estado | Por quê |
+| --- | --- |
+| **Pausada: aprovação pendente** | O agente está pedindo permissão. |
+| **Pausada: falha** | O turno terminou com erro da API. |
+| **Pausada: você interrompeu** | Você interrompeu o turno. |
+| **Pausada: o envio falhou** | O prompt não chegou ao agente. |
+| **Pausada: você pausou** | Você apertou **Pausar**. |
+| **Pausada: o agente saiu** | O agente fechou. |
+| **Pausada: a sessão terminou** | A sessão acabou. |
+
+A fila vive só na memória: prompt é texto seu e pode carregar segredo, então nada dela vai para o disco.
+
+## Passar para outro agente
+
+**Passar para…**, no pé da aba Turno, abre outro agente na mesma pasta com o último turno como primeiro prompt. Também está na paleta, em **Passar para outro agente**. Durante o turno o botão fica desligado (*"Espere o turno terminar"*).
+
+{/* PRINT: turno-handoff — folha "Passar para outro agente": De "Claude · turno das 14:32", "Para qual agente" com Codex (instalado) escolhido e Gemini desligado, o quadro "O que vai como primeiro prompt" com o texto do handoff de ~/projetos/loja (Pedido, O que mudou, O que o Claude disse por último), a nota "agora escreve os testes do cupom" e o botão "Abrir no Codex".
+<Frame>![A folha Passar para outro agente](/images/v2/turno-handoff.png)</Frame> */}
+
+<Steps>
+  <Step title="Escolha o agente">
+    Em **Para qual agente**, o Claude ou o Codex (o que não é o de origem). Agente não instalado aparece desligado; o Gemini está na lista, mas ainda sem suporte.
+  </Step>
+  <Step title="Confira o primeiro prompt">
+    **O que vai como primeiro prompt** mostra o texto inteiro, só leitura: o pedido do turno, o resultado, os arquivos que mudaram com as contagens e a última fala do agente anterior, citada. O texto é montado no core e passa pela redação de segredos; o que foi trocado aparece marcado como **redigido no core**.
+  </Step>
+  <Step title="Escreva a sua nota">
+    **Sua nota (o que fazer agora):** é a única parte que você edita, e entra no fim do texto (*"ex.: agora escreve os testes do billing"*).
+  </Step>
+  <Step title="Abra">
+    **Abrir no Codex** abre o agente na mesma pasta, numa aba ao lado, com o texto como primeiro prompt.
+  </Step>
+</Steps>
+
+O handoff leva caminhos e contagens do diff, nunca o conteúdo dos arquivos. A sessão nova começa sem as aprovações da anterior: o agente novo pede permissão do jeito dele. A pasta precisa ser um repositório git.
+
+<Note>
+O texto do handoff é montado pelo core em português (*"Handoff de Claude · loja"*, *"Pedido:"*, *"O que mudou"*), qualquer que seja o idioma do app.
+</Note>
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="A tela de Git" icon="git-branch" href="/pt-br/git/tela-de-git">
+    O diff do turno, com o resto do git.
+  </Card>
+  <Card title="Uso e contexto" icon="gauge" href="/pt-br/agente/uso-e-contexto">
+    Os números que o resumo do turno usa.
+  </Card>
+  <Card title="Subagentes" icon="git-fork" href="/pt-br/agente/subagentes">
+    A aba Agentes da mesma gaveta.
+  </Card>
+  <Card title="Três agentes em paralelo" icon="columns-3" href="/pt-br/guias/tres-agentes-em-paralelo">
+    Um guia com vários agentes ao mesmo tempo.
+  </Card>
+</CardGroup>

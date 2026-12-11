@@ -1,106 +1,103 @@
 ---
-title: "User configuration"
+title: "User config"
 sidebarTitle: "~/.tyba/config.toml"
-description: "The file that loosens the sandbox's reads — one field, and it doesn't do what it looks like on every system."
+description: "Theme, fonts, icon, scale, shortcuts and the Orbit notes folder in a readable file, edited by hand or through the UI."
 ---
 
-TYBA reads a configuration file from your home:
+Appearance and shortcut preferences live in a file in your home:
 
 ```
 ~/.tyba/config.toml
 ```
 
-It **is not created on installation**. If it doesn't exist, TYBA uses the defaults and doesn't complain. Create it by hand when you need it.
-
-The path is always `$HOME/.tyba/config.toml`, on any system. There is no per-platform variation — not even `%APPDATA%` on Windows.
+The path is always `$HOME/.tyba/config.toml`, on every system.
 
 <Warning>
-On Windows, TYBA requires the `HOME` variable to be defined and to be an absolute path. It does not fall back to `%USERPROFILE%`. Without `HOME`, agent sessions fail before starting.
+On Windows, TYBA requires the `HOME` variable to be set and to be an absolute path. It does not fall back to `%USERPROFILE%`.
 </Warning>
 
-## The whole file
+## The UI and the file are the same thing
 
-Today there is **one field**:
+- What you change in **Settings** is written to this file, keeping your comments.
+- What you edit by hand applies **right away**, without restarting: TYBA watches the file.
+- When you update from a version that kept these preferences in the local database, TYBA generates the file with what you already had.
+
+## The fields
 
 ```toml title="~/.tyba/config.toml"
-[sandbox]
-read_allow = [
-  "~/referencias",
-  "/opt/sdk-compartilhado",
-]
+[theme]
+mode = "system"        # dark, light or system
+dark = "…"             # theme id for dark mode
+light = "…"            # theme id for light mode
+
+[font]
+ui = "grotesk"         # mono or grotesk
+terminal = "jetbrains" # jetbrains (bundled) or system
+terminal_size = 13     # 10 to 20
+terminal_line_height = 100  # 100 to 160
+
+[appearance]
+app_icon = "blackout"
+ui_scale = 100         # 100, 110 or 125
+
+[keybindings]
+toggleOrbit = "meta+shift+m"
+
+[orbit]
+notes_dir = ".tyba/notas"
+
+[experimental]
+codex_app_server = false
 ```
 
-| Field | Type | Default | What it does |
-| --- | --- | --- | --- |
-| `sandbox.read_allow` | list of strings | `[]` | Extra paths the agent can **read** inside the sandbox |
-
-Unknown sections and keys are ignored silently — there is no error for an extra field.
-
-## Which paths are valid
-
-Each entry must be **absolute** or start with `~`:
-
-```toml
-read_allow = [
-  "~",                        # your entire home
-  "~/referencias",            # a subfolder of home
-  "/opt/sdk-compartilhado",   # absolute path
-]
-```
-
-A relative path is refused:
-
-```toml
-read_allow = ["./referencias"]   # ✗
-```
-
-```
-read_allow exige path absoluto ou ~/: ./referencias
-```
-
-## When the change takes effect
-
-The file is read **once per agent session**, at the moment it starts. There is no watcher and no hot reload.
-
-In practice: you edit, you save, and the next agent session you create already uses the new value. **You don't need to restart TYBA.** Sessions already running carry on with the old value until they die.
+| Field | What it does |
+| --- | --- |
+| `theme.mode` | Dark, light or follow the system. |
+| `theme.dark`, `theme.light` | The theme for each mode. See [Themes](/en/themes/the-themes). |
+| `font.ui` | The interface font. |
+| `font.terminal` | The font for the terminal and blocks: the JetBrains Mono bundled with the app, or the system mono. |
+| `font.terminal_size` | The terminal font size. |
+| `font.terminal_line_height` | Line height of the terminal and blocks, as a % of the font size (100 to 160). Default 100. Also in Settings → Appearance → Line height. |
+| `appearance.app_icon` | The app icon: `blackout`, `aurora`, `filamento`, `assinatura`, `fosforo`, `violeta`, `grafite` or `papel`. |
+| `appearance.ui_scale` | The interface scale, in %. |
+| `keybindings.<action>` | One shortcut per action, like `meta+shift+m` or `ctrl+alt+m`. The same thing [Settings → Shortcuts](/en/interface/shortcuts) writes. |
+| `orbit.notes_dir` | The folder for [Orbit notes](/en/orbit/notes), relative to the graph folder. No `..` and no absolute path. |
+| `security.git_jail` | The git TYBA runs on its own (sidebar, diff, history) stays isolated, so a repository you received can't run programs on your computer. On by default; `false` turns it off at your own risk. Also in Settings → Security. |
+| `experimental.codex_app_server` | Experimental, off by default. See its own section below. |
 
 ## When the file is wrong
 
+The file never brings the app down.
+
+- **A value of the wrong type or out of range** (a size of 40, a `blue` mode): it becomes a warning, and that field falls back to its default.
+- **An unknown section or key:** it becomes a warning and is ignored.
+- **Broken TOML:** it becomes a warning, and TYBA keeps the last good state until you fix it. It doesn't rewrite the file.
+
+## `read_allow`: extra read access for language servers
+
+```toml
+[sandbox]
+read_allow = ["~/references", "/opt/shared-sdk"]
+```
+
+Agents run free and don't read this section. The [language servers](/en/files/language-server) of the file panel, which run boxed, do: each entry is one more path they can read. Each entry must be absolute or start with `~`.
+
+If `config.toml` (or the `~/.tyba` folder) is a link to somewhere outside `~/.tyba`, as in a dotfiles repository, `read_allow` is ignored with a warning. The other sections still apply.
+
+## `[experimental] codex_app_server`
+
+```toml
+[experimental]
+codex_app_server = true
+```
+
+Off by default, and it may change or go away. When on, the Codex that TYBA opens runs on top of `codex app-server`, and TYBA follows the conversation through it, read-only: Codex itself still asks for permission, in the pane. It applies to new sessions, on macOS and Linux.
+
 <Warning>
-Malformed TOML or a relative path **takes down the creation of the agent session**. TYBA does not fall back to the default — it fails, with the message pointing at the error.
+With this option, the Codex session doesn't survive ⌘Q: when you reopen TYBA, it doesn't come back like the other [sessions that keep running](/en/terminal/sessions-keep-running).
 </Warning>
-
-```
-~/.tyba/config.toml inválido: expected an equals, found a newline at line 2
-```
-
-This is deliberate: a sandbox file that doesn't parse is too ambiguous to guess at. A **missing** file is different from a **broken** one — missing is the normal case and raises no error.
-
-## What it cannot loosen
-
-`read_allow` **does not open your secrets**. The denials are applied after any permission and always win:
-
-```
-~/.ssh   ~/.aws   ~/.gnupg   ~/.kube
-~/.config/gcloud   ~/.config/gh   ~/.docker
-```
-
-Even `read_allow = ["~"]` — your entire home — leaves those paths unreadable to the agent. There is no configuration that reverses this.
-
-## It does nothing on Windows
-
-<Warning>
-On Windows this field is accepted, validated and **discarded**. It has no effect at all.
-</Warning>
-
-This isn't a hole, it's a consequence of how each system contains reads:
-
-- **macOS and Linux** — reads are **closed by default**. `read_allow` is what opens exceptions. Without it, the agent does not read the path.
-- **Windows** — reads are **open by default**, and only a list of known secrets is closed. There is nothing to open: what `read_allow` would grant is already granted.
-
-The field is inert there because there is no lock to loosen. If you use Windows, read [Platforms](/en/security/platforms) — the difference is bigger than this field and worth understanding.
 
 ## See also
 
-- [Repository configuration](/en/reference/repo-config) — the other `.tyba/config.toml`, with quite different rules
-- [Platforms](/en/security/platforms) — what the sandbox guarantees on each system
+- [Repo config](/en/reference/repo-config): each project's `.tyba/config.toml`, with different rules
+- [Shortcuts](/en/interface/shortcuts): the action names

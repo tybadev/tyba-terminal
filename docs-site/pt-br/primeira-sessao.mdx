@@ -1,100 +1,62 @@
 ---
 title: "Primeira sessão"
-description: "O que acontece entre você descrever a tarefa e o código existir."
+description: "Abra um terminal, rode o agente como você rodaria em qualquer lugar, e deixe o TYBA observar: status, avisos, histórico e o diff."
 ---
 
-Uma sessão de agente no TYBA não é uma janela de chat. É um pipeline, e cada etapa é imposta pelo core em Rust — a interface só desenha o que ele decidiu.
+No TYBA, o agente roda **como no seu terminal**. Você abre uma sessão, digita `claude` ou `codex`, e trabalha. O que o TYBA acrescenta está em volta: ele sabe o que o agente está fazendo, avisa quando ele precisa de você, guarda a conversa e mostra o que mudou. E recusa o que não tem volta.
 
-Entender essas sete etapas é entender o produto inteiro.
+## 1. Abrir uma sessão
 
-```mermaid
-flowchart LR
-    A["<b>1. Criar</b><br/>tarefa → branch"] --> B["<b>2. Worktree</b><br/>base fixada"]
-    B --> C["<b>3. Subir</b><br/>PTY na jaula"]
-    C --> D["<b>4. Acompanhar</b><br/>inbox"]
-    D --> E["<b>5. Revisar</b><br/>diff local"]
-    E --> F["<b>6. Integrar</b><br/>merge · PR"]
-    F --> G["<b>7. Limpar</b><br/>worktree removido"]
-```
+`⌘N` (`Ctrl+Shift+N` no Windows e no Linux) pergunta **onde**: a pasta padrão, a última pasta, outra pasta, a sua home ou um host SSH. A sessão abre um shell ali.
 
-## 1. Criar
+Na tela vazia, o cartão **Começar uma sessão** pergunta também **com quê**: **Shell**, **Claude** (abre o `claude` na pasta) ou **Codex**.
 
-Você descreve a tarefa. O core resolve a raiz do repositório e deriva uma branch:
+<Note>
+A sessão roda **na pasta que você escolheu**, como um terminal comum. Se quiser isolar o trabalho numa cópia separada do repositório, ligue **Isolar em git worktree** no mesmo diálogo, ou use `⌘⇧T`. Ver [Worktrees](/pt-br/git/worktrees).
+</Note>
 
-```
-tyba/<slug>-<sufixo>
-```
+## 2. Rodar o agente
 
-O sufixo aleatório curto é o que impede duas sessões na mesma tarefa de brigarem pelo mesmo nome de branch.
+Digite `claude` ou `codex` no shell, como sempre. O agente sobe com o **seu env**, o do shell daquele pane, e com a configuração dele.
 
-## 2. Worktree
+Quem pede permissão é **o próprio agente**: o prompt nativo do Claude Code, o sandbox e a aprovação do Codex. Você responde no terminal, uma vez. O TYBA não pergunta de novo e não aprova nada por você.
 
-`git worktree add` a partir da base atual — e **o SHA da base é fixado aqui**.
+## 3. Acompanhar
 
-Isso é o que faz a revisão do passo 5 ser utilizável: todo diff que você vê depois é `base_sha..HEAD`. Um agente que passou duas horas trabalhando não te afoga com tudo que entrou na `main` nesse meio-tempo.
+O TYBA lê o que o agente faz e mostra na sessão:
 
-Se o repositório tiver um `.tyba/setup.sh`, ele roda agora — é o lugar de fazer symlink do `.env`, `bun install`, subir banco por worktree.
-
-## 3. Subir
-
-O PTY nasce **dentro** do sandbox, com ambiente montado por allowlist.
-
-Seu `DATABASE_URL` e seus tokens simplesmente não estão lá — o agente recebe seis variáveis e o que o [`.tyba/config.toml` do repositório](/pt-br/configuracao/repositorio) autorizar, depois de você aprovar.
-
-A escrita fica no worktree e em temp. A leitura depende da plataforma — e essa diferença está em [Plataformas](/pt-br/seguranca/plataformas).
-
-## 4. Acompanhar
-
-A sessão reporta status:
-
-| Status | O que é |
+| Estado | O que é |
 | --- | --- |
-| `Running` | trabalhando |
-| `AwaitingInput` | **precisa de você** |
-| `Idle` | terminou, esperando |
-| `Exited` | acabou |
+| **rodando** | trabalhando (no quadro de agentes, **em andamento**) |
+| **pede permissão** | parou no prompt de permissão do agente: precisa de você |
+| **espera você** | parou numa pergunta, esperando a sua resposta |
+| **concluído** | fechou o turno |
 
-Quando algo precisa da sua aprovação, vira item no inbox com notificação nativa — e a sessão **fica bloqueada** até você responder. Você responde ali, sem trocar de janela, e a resposta é escrita direto naquele PTY.
+Quando o agente precisa de você, o pane ganha o aviso, o **Inbox** ganha um item e o sistema mostra uma notificação. **Ir** leva ao pane; a resposta é no prompt do agente. Observar nunca trava o agente.
 
-O que precisa de aprovação e o que passa sozinho está em [Classificação de risco](/pt-br/seguranca/classificacao-de-risco).
+Junto disso: os [subagentes](/pt-br/agente/subagentes) que ele abriu, o histórico da conversa, a [fila de prompts](/pt-br/agente/subagentes#a-fila) e o resumo de cada turno.
 
-<Note>
-O status não é adivinhado raspando a tela. O TYBA injeta hooks no agente e escuta os eventos num canal local: a ferramenta que vai rodar vira `Running`, o fim de turno vira `Idle`, e um pedido de resposta vira `AwaitingInput`. É o mesmo canal que alimenta o inbox de aprovações — [como o TYBA fala com o agente](/pt-br/agente/hooks).
-</Note>
+## 4. Ver o que mudou
 
-## 5. Revisar
+A [revisão](/pt-br/review/ler-o-diff) é montada **só do git local**: timeline de commits, resumo por arquivo e os hunks carregados sob demanda. Numa sessão em worktree, o diff é sempre contra a base de quando o worktree nasceu: o que entrou na `main` nesse meio-tempo não aparece misturado.
 
-A revisão é montada **só do git local** — não há ida ao GitHub. Timeline de commits, resumo por arquivo, e os hunks carregados sob demanda ao clicar.
+## 5. Entregar
 
-<Note>
-O diff de um lockfile tem dezenas de milhares de linhas. Ele fica fechado até você pedir.
-</Note>
+Commit, push, merge local ou pull request: pela [revisão](/pt-br/review/commit-e-push) ou pelo seu próprio shell.
 
-O que o agente deixou sem commitar também aparece.
+O agente tem o mesmo poder que você no shell, com uma exceção fixa: [push de agente para `main` ou `master`, merge e aprovação de PR são recusados](/pt-br/seguranca/classificacao-de-risco#o-que-nem-chega-a-ser-perguntado). Sempre, sem perguntar.
 
-## 6. Integrar
+## Fechar o app
 
-Merge local, squash, ou `gh pr create` pelo seu próprio `gh`.
-
-<Note>
-Push e merge são executados **pelo TYBA, fora da jaula**. A sessão do agente nunca teve credencial de rede — e é exatamente esse o ponto. O botão que aprova um push mora dentro da revisão, depois de você ter visto o diff.
-</Note>
-
-E, aconteça o que acontecer: [push de agente para `main` ou `master` é recusado pelo core](/pt-br/seguranca/classificacao-de-risco#o-que-nem-chega-a-ser-perguntado). Sempre.
-
-## 7. Limpar
-
-`git worktree remove` e coleta das branches órfãs.
+No macOS e no Linux, fechar o TYBA não mata o agente nem o build: eles seguem rodando e voltam quando você abre o app. Ver [Sessões que continuam](/pt-br/terminal/sessoes-que-continuam).
 
 ## O que fazer agora
 
-Rode duas sessões ao mesmo tempo no mesmo repositório. É onde o desenho aparece: a sessão A editando `src/` não vê nem atropela a árvore da sessão B, e nenhuma das duas encosta na sua cópia de trabalho.
-
 <CardGroup cols={2}>
-  <Card title="Classificação de risco" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
-    O que o agente faz sozinho e o que espera por você.
+  <Card title="O guarda-corpo" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
+    O que o TYBA recusa sem perguntar.
   </Card>
-  <Card title="Configuração" icon="sliders" href="/pt-br/configuracao/repositorio">
-    Ambiente e agente padrão por repositório.
+  <Card title="O Orbit" icon="orbit" href="/pt-br/orbit/visao-geral">
+    Vários agentes ligados num canvas, de ponta a ponta.
   </Card>
 </CardGroup>

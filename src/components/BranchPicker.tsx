@@ -21,6 +21,7 @@ import {
   type SessionId,
 } from "../lib/ipc";
 import { translateError } from "../lib/errors";
+import { GitLoading } from "./GitLoading";
 
 interface Props {
   sessionId: SessionId;
@@ -32,9 +33,10 @@ interface Props {
    *
    * `pill` é o do painel de diff, que flutua sobre conteúdo e precisa de
    * contorno para existir. `chip` é o da barra de status, onde ele convive com
-   * os outros chips e um contorno o faria destoar de todos eles.
+   * os outros chips e um contorno o faria destoar de todos eles. `base` é o
+   * SHA da base no cabeçalho do Diff (mockup Diff: chip com fundo, sem ícone).
    */
-  variant?: "pill" | "chip";
+  variant?: "pill" | "chip" | "base";
   /**
    * A lista serve para NAVEGAR até uma branch, ou só para trocar de branch?
    *
@@ -60,6 +62,7 @@ export function BranchPicker({
   const [list, setList] = useState<BranchList | null>(null);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
+  const [loadAt, setLoadAt] = useState(() => Date.now());
   const [fetching, setFetching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [armedCheckout, setArmedCheckout] = useState<string | null>(null);
@@ -68,6 +71,7 @@ export function BranchPicker({
 
   const load = useCallback(() => {
     setLoading(true);
+    setLoadAt(Date.now());
     setError(null);
     sessionBranches(sessionId)
       .then(setList)
@@ -136,14 +140,19 @@ export function BranchPicker({
           className={
             variant === "chip"
               ? "flex min-w-0 shrink items-center gap-1 rounded-[3px] px-1 -mx-1 transition-colors hover:bg-tyba-text/[.06] hover:text-tyba-text"
-              : `flex min-w-0 shrink items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] transition-colors ${
+              : variant === "base"
+                ? `flex min-w-0 shrink items-center rounded-[4px] bg-tyba-raised px-1.5 py-px font-mono text-[12px] transition-colors hover:bg-tyba-text/[.08] ${
+                    browsing ? "text-tyba-violet" : "text-tyba-text"
+                  }`
+                : `flex min-w-0 shrink items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] transition-colors ${
                   browsing
                     ? "border-tyba-violet/50 text-tyba-violet hover:bg-tyba-violet/10"
                     : "border-tyba-border text-tyba-text-faint hover:bg-tyba-text/[.04] hover:text-tyba-text"
                 }`
           }
         >
-          <GitBranch size={variant === "chip" ? 12 : 10} className="shrink-0" />
+          {/* Na barra de status, só o nome em azul (mockup Proposta). */}
+          {variant === "pill" && <GitBranch size={10} className="shrink-0" />}
           <span className="truncate">{label}</span>
         </button>
       </PopoverTrigger>
@@ -156,7 +165,7 @@ export function BranchPicker({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t("branchPickerSearch")}
-            className="h-7 min-w-0 flex-1 rounded-[4px] border border-tyba-border bg-black/20 px-2 font-mono text-[11px] text-tyba-text outline-none placeholder:text-tyba-text-faint focus:border-tyba-green/50"
+            className="h-7 min-w-0 flex-1 rounded-[6px] border border-tyba-border-field bg-tyba-sunken px-2 font-mono text-[11px] text-tyba-text outline-none placeholder:text-tyba-text-faint focus:border-tyba-green/50"
           />
           <button
             title={t("branchFetch")}
@@ -186,9 +195,7 @@ export function BranchPicker({
         )}
         <div className="max-h-72 overflow-y-auto">
           {loading && (
-            <div className="px-2 py-4 text-center text-[11px] text-tyba-text-faint">
-              {t("diffLoading")}
-            </div>
+            <GitLoading step={t("loadBranches")} startedAt={loadAt} shape="list" rows={4} />
           )}
           {!loading && error && (
             <div className="px-2 py-4 text-center text-[11px] text-tyba-red">
@@ -217,8 +224,8 @@ export function BranchPicker({
                     onBrowse(b.is_current ? null : b.name);
                     setOpen(false);
                   }}
-                  className={`flex w-full items-center gap-2 rounded-md p-2 text-left text-[11px] hover:bg-tyba-text/[.04] ${
-                    active ? "bg-tyba-text/[.06]" : ""
+                  className={`flex w-full items-center gap-2 rounded-md p-2 text-left text-[11px] ${
+                    active ? "tyba-pill-on" : "hover:bg-tyba-text/[.04]"
                   }`}
                 >
                   <GitBranch

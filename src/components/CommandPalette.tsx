@@ -1,7 +1,10 @@
 import { type KeyboardEvent, useEffect, useState } from "react";
+import { PLATE, PLATE_FLOAT, PLATE_LINE } from "./plate";
 import { useTranslation } from "react-i18next";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
+  ArrowLineRight,
+  BookmarkSimple,
   BracketsCurly,
   ChartBar,
   ClockCounterClockwise,
@@ -15,6 +18,7 @@ import {
   MagnifyingGlass,
   Moon,
   Palette,
+  Plug,
   Plus,
   SidebarSimple,
   Stack,
@@ -25,6 +29,7 @@ import {
 } from "@phosphor-icons/react";
 
 import { AgentIcon } from "./icons/AgentIcon";
+import { GitIcon } from "./icons/GitIcon";
 
 import {
   CommandDialog,
@@ -37,6 +42,7 @@ import {
 } from "@/components/ui/command";
 import { Kbd, Shortcut } from "@/components/ui/kbd";
 import { LANGUAGES, setLanguage } from "../i18n";
+import { IS_MAC } from "../lib/platform";
 import {
   applyTheme,
   DEFAULT_THEME_IDS,
@@ -53,10 +59,12 @@ import {
 } from "../font";
 import {
   importThemeCmd,
+  listHosts,
   listSnippets,
   listThemes,
   searchCommandHistory,
   type FileSearchResult,
+  type Host,
   type HistoryFilter,
   type HistoryHit,
   type HistoryScope,
@@ -67,10 +75,12 @@ import {
   type Workspace,
   type WorkspaceId,
 } from "../lib/ipc";
-import { type Bindings, type KeyAction } from "../lib/keys";
+import { type Bindings, type KeyAction, formatCombo } from "../lib/keys";
 import { nextPaletteMode, type PaletteMode } from "../lib/paletteMode";
 import { fileIcon } from "../lib/fileIcon";
 import { toastError } from "../lib/toast";
+import { useRemoteDaemons } from "../lib/useRemoteDaemons";
+import { RemoteDaemonItems } from "./RemoteDaemonItems";
 
 const THEME_ICONS: Record<ThemeMode, typeof Moon> = {
   dark: Moon,
@@ -103,7 +113,7 @@ const MODE_BINDINGS: Record<PaletteMode, KeyAction> = {
 };
 
 const PLACEHOLDER_KEYS: Record<PaletteMode, string> = {
-  actions: "searchCommand",
+  actions: "paletteAsk",
   files: "filesFinderPlaceholder",
   sessions: "searchSessions",
   history: "paletteHistory",
@@ -138,6 +148,10 @@ interface Props {
   onOpenStats: () => void;
   onTogglePanel: () => void;
   onOpenFiles: () => void;
+  /** Tela de Serviços e portas da sessão em foco. */
+  onOpenServices: () => void;
+  /** Só com a sessão ativa num repo git. */
+  onOpenGitHistory?: () => void;
   onGoToWorkspace: (id: WorkspaceId) => void;
   launchConfigs: LaunchConfig[];
   onApplyLaunchConfig: (id: LaunchConfigId) => void;
@@ -150,7 +164,16 @@ interface Props {
     sessionId: SessionId | null;
   };
   onPickHistory: (command: string) => void;
+  /** ⌘S no modo Histórico (quadro C2): salvar o item como snippet. */
+  onSaveHistorySnippet: (command: string) => void;
   onPickSnippet: (snippet: Snippet) => void;
+  /** "Passar para outro agente" (HandoffAgentes H4): só em sessão de agente.
+   *  `detail` é o texto da direita; desligado enquanto o turno está aberto. */
+  handoff?: { detail: string; disabled: boolean; onRun: () => void };
+  /** R2: a mesma lista do ⌘T › Conexões para o daemon dos Hosts (decisão 2). */
+  onOpenRemote?: (hostId: string, id: string | null) => void;
+  /** Ids das sessões deste app: a que já está numa aba não aparece. */
+  hereIds?: ReadonlySet<string>;
 }
 
 const HISTORY_SCOPES: Array<{ id: HistoryScope; label: string }> = [
@@ -269,6 +292,8 @@ export function CommandPalette({
   onOpenStats,
   onTogglePanel,
   onOpenFiles,
+  onOpenServices,
+  onOpenGitHistory,
   onGoToWorkspace,
   launchConfigs,
   onApplyLaunchConfig,
@@ -276,9 +301,23 @@ export function CommandPalette({
   onSaveWorkspaceAsLaunchConfig,
   historyScope,
   onPickHistory,
+  onSaveHistorySnippet,
   onPickSnippet,
+  handoff,
+  onOpenRemote,
+  hereIds,
 }: Props) {
   const { t, i18n } = useTranslation();
+  const remoteActive = open && mode === "actions" && Boolean(onOpenRemote);
+  const daemons = useRemoteDaemons(remoteActive);
+  const [hosts, setHosts] = useState<Host[]>([]);
+  useEffect(() => {
+    if (!remoteActive) return;
+    void listHosts()
+      .then(setHosts)
+      .catch(() => setHosts([]));
+  }, [remoteActive]);
+  const readyHosts = hosts.filter((h) => daemons[h.id]);
   const [selectableThemes, setSelectableThemes] = useState<Theme[]>([]);
   const [query, setQuery] = useState("");
   const [fileResults, setFileResults] = useState<string[]>([]);
@@ -373,7 +412,9 @@ export function CommandPalette({
   }, [open]);
 
   useEffect(() => {
-    if (!open || mode !== "snippets") return;
+    // No ⌘P também: a paleta de ações lista os snippets que casam com a busca
+    // (como a do Warp mostra os Workflows junto das ações).
+    if (!open || (mode !== "snippets" && mode !== "actions")) return;
     let alive = true;
     void listSnippets(historyScope.repoRoot)
       .then((found) => {
@@ -387,7 +428,31 @@ export function CommandPalette({
     };
   }, [open, mode, historyScope.repoRoot]);
 
+  // ⌘S (Ctrl+S no PC) no Histórico: o item selecionado vira snippet. O
+  // selecionado é o que o cmdk marca com `data-selected`.
+  const saveSelected = () => {
+    const item = document.querySelector<HTMLElement>(
+      '[cmdk-item][data-selected="true"][data-history]',
+    );
+    const command = item?.dataset.history;
+    if (!command) return;
+    onOpenChange(false);
+    onSaveHistorySnippet(command);
+  };
+
   const cycleMode = (e: KeyboardEvent) => {
+    if (
+      mode === "history" &&
+      e.key.toLowerCase() === "s" &&
+      (IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) &&
+      !e.altKey &&
+      !e.shiftKey
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      saveSelected();
+      return;
+    }
     if (e.key !== "Tab") return;
     e.preventDefault();
     onModeChange(nextPaletteMode(mode, e.shiftKey ? -1 : 1));
@@ -420,9 +485,12 @@ export function CommandPalette({
       description={t("searchCommand")}
       shouldFilter={mode !== "files" && mode !== "history"}
       showCloseButton={false}
-      className="top-28 max-w-[560px] translate-y-0 rounded-[6px] border-tyba-border-strong bg-tyba-surface shadow-2xl"
+      className={`top-28 max-w-[580px] translate-y-0 ${PLATE} ${PLATE_LINE} ${PLATE_FLOAT} is-deep rounded-[18px]`}
     >
-      <div className="flex items-center gap-1 tyba-divide-b px-2 py-1.5">
+      {/* No claro a paleta abre direto no campo, como no quadro Main: os
+          modos seguem no Tab e nos atalhos, e o placeholder diz em qual se
+          está. */}
+      <div className="tyba-mk-hide flex items-center gap-1 tyba-divide-b px-2 py-1.5">
         {(
           ["actions", "files", "sessions", "history", "snippets"] as const
         ).map((m) => {
@@ -433,7 +501,8 @@ export function CommandPalette({
             <button
               key={m}
               onClick={() => onModeChange(m)}
-              className={`flex items-center gap-1.5 rounded-[4px] px-2 py-1 text-[11px] transition-colors ${
+              title={combo ? `${label} · ${formatCombo(combo)}` : label}
+              className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] transition-colors ${
                 mode === m
                   ? "bg-tyba-text/[.06] text-tyba-text"
                   : "text-tyba-text-faint hover:text-tyba-text-muted"
@@ -441,11 +510,13 @@ export function CommandPalette({
             >
               <Icon size={12} />
               {label}
-              <Shortcut combo={combo} className="ml-1" />
+              {/* Abas cabem numa linha (dono, 2026-11-19): o atalho só na
+                  aba ativa; nas outras ele fica no tooltip. */}
+              {mode === m && <Shortcut combo={combo} className="ml-1" />}
             </button>
           );
         })}
-        <span className="ml-auto text-[10px] text-tyba-text-faint">
+        <span className="ml-auto shrink-0 whitespace-nowrap text-[10px] text-tyba-text-faint">
           {t("paletteTabHint")}
         </span>
       </div>
@@ -455,6 +526,7 @@ export function CommandPalette({
         onValueChange={setQuery}
         onKeyDown={cycleMode}
         placeholder={t(PLACEHOLDER_KEYS[mode])}
+        kbd="esc"
       />
       <CommandList>
         <CommandEmpty>{t("noResults")}</CommandEmpty>
@@ -480,7 +552,7 @@ export function CommandPalette({
                   <Icon size={15} />
                   <span className="truncate">{name}</span>
                   {dir && (
-                    <span className="ml-auto min-w-0 truncate font-mono text-[10px] text-tyba-text-faint">
+                    <span className="tyba-cmd-meta ml-auto min-w-0 truncate font-mono text-[10px] text-tyba-text-faint">
                       {dir}
                     </span>
                   )}
@@ -499,13 +571,30 @@ export function CommandPalette({
               <CommandItem
                 key={hit.command}
                 value={hit.command}
+                data-history={hit.command}
                 onSelect={run(() => onPickHistory(hit.command))}
               >
                 <ClockCounterClockwise size={15} />
                 <span className="truncate font-mono text-[12px]">
                   {hit.command}
                 </span>
-                <span className="ml-auto shrink-0 text-[10px] text-tyba-text-faint">
+                {/* Só no item selecionado (quadro C2): o ícone de snippet,
+                    que também salva com um clique. */}
+                <button
+                  type="button"
+                  title={t("blockSaveSnippet")}
+                  aria-label={t("blockSaveSnippet")}
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenChange(false);
+                    onSaveHistorySnippet(hit.command);
+                  }}
+                  className="ml-auto hidden size-[22px] shrink-0 items-center justify-center rounded-[5px] text-tyba-violet in-data-[selected=true]:inline-flex"
+                >
+                  <BookmarkSimple size={13} />
+                </button>
+                <span className="tyba-cmd-meta ml-auto shrink-0 text-[10px] text-tyba-text-faint in-data-[selected=true]:ml-0">
                   {hit.inCwd
                     ? t("historyHere")
                     : hit.inRepo
@@ -517,7 +606,9 @@ export function CommandPalette({
           </CommandGroup>
         )}
 
-        {mode === "snippets" && (
+        {/* No ⌘P só com busca: vazia, a paleta de ações fica como era. */}
+        {(mode === "snippets" ||
+          (mode === "actions" && query.trim() !== "" && snippets.length > 0)) && (
           <CommandGroup heading={t("paletteSnippets")}>
             {snippets.map((snippet) => (
               <CommandItem
@@ -585,6 +676,18 @@ export function CommandPalette({
               <Shortcut combo={bindings.files} className="ml-auto" />
             </CommandItem>
           )}
+          {activeWorkspace && (
+            <CommandItem onSelect={run(onOpenServices)}>
+              <Plug size={15} />
+              {t("servicesTitle")}
+            </CommandItem>
+          )}
+          {onOpenGitHistory && (
+            <CommandItem onSelect={run(onOpenGitHistory)}>
+              <GitIcon size={15} />
+              {t("gitLogOpenPalette")}
+            </CommandItem>
+          )}
           <CommandItem onSelect={run(onOpenAgentsBoard)}>
             <AgentIcon size={15} />
             {t("agentsBoard")}
@@ -597,6 +700,18 @@ export function CommandPalette({
             <GearSix size={15} />
             {t("settings")}
           </CommandItem>
+          {handoff && (
+            <CommandItem disabled={handoff.disabled} onSelect={run(handoff.onRun)}>
+              <ArrowLineRight
+                size={15}
+                className={handoff.disabled ? "text-tyba-text-ghost" : "text-tyba-blue"}
+              />
+              {t("handoffTitle")}
+              <span className="tyba-cmd-meta ml-auto font-mono text-[10px] text-tyba-text-faint">
+                {handoff.detail}
+              </span>
+            </CommandItem>
+          )}
         </CommandGroup>
         )}
 
@@ -610,11 +725,26 @@ export function CommandPalette({
               >
                 <Stack size={15} className="text-tyba-violet" />
                 <span className="truncate">{config.name}</span>
-                <span className="ml-auto font-mono text-[10px] text-tyba-text-faint">
+                <span className="tyba-cmd-meta ml-auto font-mono text-[10px] text-tyba-text-faint">
                   {config.slots.length}{" "}
                   {config.slots.length === 1 ? "pane" : "panes"}
                 </span>
               </CommandItem>
+            ))}
+          </CommandGroup>
+        )}
+
+        {mode === "actions" && onOpenRemote && readyHosts.length > 0 && (
+          <CommandGroup heading={t("connectionsTitle")}>
+            {readyHosts.map((host) => (
+              <RemoteDaemonItems
+                key={host.id}
+                host={host}
+                daemon={daemons[host.id]}
+                here={hereIds ?? new Set()}
+                nested={false}
+                onOpen={(hostId, id) => run(() => onOpenRemote(hostId, id))()}
+              />
             ))}
           </CommandGroup>
         )}
@@ -636,7 +766,7 @@ export function CommandPalette({
                   />
                   <span className="truncate">{w.name}</span>
                   {w.tabs.length > 0 && (
-                    <span className="ml-auto font-mono text-[10px] text-tyba-text-faint">
+                    <span className="tyba-cmd-meta ml-auto font-mono text-[10px] text-tyba-text-faint">
                       {w.tabs.length} {w.tabs.length === 1 ? "tab" : "tabs"}
                     </span>
                   )}
@@ -700,17 +830,26 @@ export function CommandPalette({
         </>
         )}
       </CommandList>
-      <div className="flex items-center gap-3 tyba-divide-t px-3 py-1.5 text-[10px] text-tyba-text-faint">
-        <span className="flex items-center gap-1">
+      {/* Rodapé do Muriki (`.mk-cmd-foot`) no claro: 12px muted, 12 20, gap
+          20, "abrir" e o fechar na fila; fora dele, o de antes. */}
+      <div className="flex items-center gap-[var(--tyba-mk-cmd-foot-gap,12px)] tyba-divide-t px-[var(--tyba-mk-cmd-foot-px,12px)] py-[var(--tyba-mk-cmd-foot-py,6px)] text-[length:var(--tyba-mk-cmd-foot-size,10px)] text-[var(--tyba-mk-cmd-foot-ink,var(--tyba-text-faint))]">
+        <span className="flex items-center gap-[var(--tyba-mk-cmd-foot-kgap,4px)]">
           <Kbd>↑</Kbd>
           <Kbd>↓</Kbd>
           {t("hintNavigate")}
         </span>
-        <span className="flex items-center gap-1">
+        <span className="flex items-center gap-[var(--tyba-mk-cmd-foot-kgap,4px)]">
           <Kbd>↵</Kbd>
-          {t("hintRun")}
+          <span className="tyba-mk-hide">{t("hintRun")}</span>
+          <span className="tyba-mk-only">{t("hintOpen")}</span>
         </span>
-        <span className="ml-auto flex items-center gap-1">
+        {mode === "history" && (
+          <span className="flex items-center gap-[var(--tyba-mk-cmd-foot-kgap,4px)] text-tyba-violet">
+            <Kbd>{formatCombo(IS_MAC ? "meta+s" : "ctrl+s")}</Kbd>
+            {t("paletteSaveSnippet")}
+          </span>
+        )}
+        <span className="ml-[var(--tyba-mk-cmd-close-ml,auto)] flex items-center gap-[var(--tyba-mk-cmd-foot-kgap,4px)]">
           <Kbd>⎋</Kbd>
           {t("hintClose")}
         </span>

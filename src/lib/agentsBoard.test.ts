@@ -21,11 +21,10 @@ import {
   nextAttention,
   oldestApprovalBySession,
   placesBySession,
-  rowShowsNoGate,
-  sectionShowsNoGate,
   urgencyOf,
   wantsAttention,
   agentForWorkspace,
+  agentLabelOf,
 } from "./agentsBoard";
 
 const session = (
@@ -118,6 +117,11 @@ const asking: SessionStatus = {
   hint: null,
   reason: "reply",
 };
+const nativePrompt: SessionStatus = {
+  state: "awaiting_input",
+  hint: "Bash: ls",
+  reason: "native_prompt",
+};
 const running: SessionStatus = { state: "running" };
 const failed: SessionStatus = { state: "failed", reason: "boom" };
 const done: SessionStatus = { state: "idle", summary: null };
@@ -127,6 +131,15 @@ describe("urgência", () => {
     // As duas são `awaiting_input` e valem rank 3 no sidebar, onde a linha
     // mostra o motivo. No quadro, quem ordena é a urgência.
     expect(urgencyOf(session("a", blocked))).toBeGreaterThan(
+      urgencyOf(session("b", asking)),
+    );
+  });
+
+  test("prompt nativo desempata como aprovação, não como resposta (R5)", () => {
+    expect(urgencyOf(session("a", nativePrompt))).toBe(
+      urgencyOf(session("b", blocked)),
+    );
+    expect(urgencyOf(session("a", nativePrompt))).toBeGreaterThan(
       urgencyOf(session("b", asking)),
     );
   });
@@ -165,25 +178,6 @@ describe("lugar no layout", () => {
     expect(places.get("s1")?.paneId).toBe("p1");
     expect(places.get("s2")?.paneId).toBe("p2");
     expect(places.get("s1")?.tabId).toBe("t1");
-  });
-
-  test("o visualizador de subagente não vira uma segunda linha da mesma sessão", () => {
-    const split: PaneNode = {
-      type: "split",
-      id: "p0",
-      split: "v",
-      ratio: 0.5,
-      first: leaf("p1", "s1"),
-      second: { type: "agentviewer", id: "p2", session_id: "s1" },
-    } as PaneNode;
-
-    const rows = buildRows(
-      [session("s1", running)],
-      layout([workspace("w1", "w", [tab("t1", split)])]),
-    ).managed;
-
-    expect(rows).toHaveLength(1);
-    expect(rows[0].place.paneId).toBe("p1");
   });
 });
 
@@ -256,6 +250,42 @@ describe("agente do workspace, para a barra lateral", () => {
     );
   });
 
+  // SSH fase 2, escolha 17: na aba de host o estado do hook do servidor vence
+  // o palpite de tela da mesma sessão; mesmos rótulos do local.
+  test("aba de host: o estado do hook vence o palpite de tela", () => {
+    const remoto = (remote_agent: Session["remote_agent"]) =>
+      session("remoto", running, {
+        kind: { type: "remote", host_id: "h1" } as SessionKind,
+        observed: { agent: "claude", state: "running" },
+        remote_agent,
+      });
+    const agent = {
+      status: { state: "awaiting_input", hint: null, reason: "native_prompt" },
+      tool_name: "Bash",
+      subagents_working: false,
+      note: null,
+      unseen: false,
+    } as const;
+    const w = workspace("w1", "w", [tab("t1", leaf("p1", "remoto"))]);
+    const asking = agentForWorkspace(w, mapa([remoto(agent)]));
+    expect(asking?.remote).toBe(true);
+    expect(asking?.observed).toBeNull();
+    expect(asking?.visual.labelKey).toBe("sessionNeedsPermission");
+
+    const done = agentForWorkspace(
+      w,
+      mapa([remoto({ ...agent, status: { state: "idle", summary: null }, unseen: true })]),
+    );
+    expect(done?.visual.labelKey).toBe("sessionFinished");
+    // Visto: repouso, e o palpite de tela não toma o lugar.
+    expect(
+      agentForWorkspace(
+        w,
+        mapa([remoto({ ...agent, status: { state: "idle", summary: null } })]),
+      ),
+    ).toBeNull();
+  });
+
   test("sem gerenciado, o observado representa o workspace", () => {
     const observado = session("observado", running, {
       kind: { type: "shell" } as SessionKind,
@@ -312,6 +342,78 @@ describe("agente do workspace, para a barra lateral", () => {
     ]);
 
     expect(agentForWorkspace(w, mapa([calmo, preso]))?.session.id).toBe("preso");
+  });
+});
+
+describe("quais sessões viram cartão de agente", () => {
+  const shell = (id: string, over: Partial<Session> = {}): Session =>
+    session(id, running, { kind: { type: "shell" } as SessionKind, ...over });
+  const umaAba = (...ids: string[]) =>
+    layout(
+      ids.map((id, i) =>
+        workspace(`w${i}`, `pasta${i}`, [tab(`t${i}`, leaf(`p${i}`, id))]),
+      ),
+    );
+
+  test("agente aberto pelo TYBA vira cartão", () => {
+    const rows = boardOrder(buildRows([session("a", running)], umaAba("a")));
+    expect(rows.map((r) => r.session.id)).toEqual(["a"]);
+  });
+
+  test("claude digitado no pane vira cartão pelo palpite de tela", () => {
+    const s = shell("s", { observed: { agent: "claude-code", state: "running" } });
+    const rows = boardOrder(buildRows([s], umaAba("s")));
+    expect(rows.map((r) => r.observed?.agent)).toEqual(["claude-code"]);
+  });
+
+  test("codex digitado (sem manifesto de tela) vira cartão pela sonda de processo", () => {
+    const rows = boardOrder(
+      buildRows([shell("s")], umaAba("s"), new Map([["s", "codex"]])),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].observed).toEqual({ agent: "codex", state: null });
+    // Sem estado ninguém afirma nada: "sem sinal", nunca o "rodando" do shell.
+    expect(rows[0].visual.labelKey).toBe(NO_SIGNAL.labelKey);
+  });
+
+  test("palpite de tela vence a sonda: ele sabe o estado", () => {
+    const s = shell("s", { observed: { agent: "claude-code", state: "awaiting_input" } });
+    const rows = boardOrder(buildRows([s], umaAba("s"), new Map([["s", "claude"]])));
+    expect(rows[0].observed?.state).toBe("awaiting_input");
+  });
+
+  test("shell sem agente não vira cartão", () => {
+    expect(boardOrder(buildRows([shell("s")], umaAba("s"), new Map()))).toEqual([]);
+  });
+
+  test("agente do TYBA não duplica pela sonda", () => {
+    const rows = boardOrder(
+      buildRows([session("a", running)], umaAba("a"), new Map([["a", "claude"]])),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].observed).toBeNull();
+  });
+
+  test("sessão fora do layout não vira cartão", () => {
+    expect(
+      boardOrder(buildRows([shell("s")], layout([]), new Map([["s", "codex"]]))),
+    ).toEqual([]);
+  });
+
+  test("a linha da sessão também acha o codex digitado", () => {
+    const w = workspace("w", "api", [tab("t", leaf("p", "s"))]);
+    const found = agentForWorkspace(
+      w,
+      new Map([["s", shell("s")]]),
+      new Map([["s", "codex"]]),
+    );
+    expect(found?.observed?.agent).toBe("codex");
+  });
+
+  test("nome curto do agente: o id do manifesto do Claude vira claude", () => {
+    expect(agentLabelOf("claude-code")).toBe("claude");
+    expect(agentLabelOf("codex")).toBe("codex");
+    expect(agentLabelOf("opencode")).toBe("opencode");
   });
 });
 
@@ -463,7 +565,7 @@ describe("seção dos observados", () => {
     expect(semSinal.visual.dotClass).not.toMatch(
       /bg-tyba-(amber|blue|green|red)/,
     );
-    expect(semSinal.visual.dotClass).not.toMatch(/animate-pulse/);
+    expect(semSinal.visual.dotClass).not.toMatch(/tyba-pulse/);
     expect(semSinal.urgency).toBe(0);
 
     // O contraste que discrimina: estado deduzido de verdade ganha cor, e o
@@ -516,82 +618,10 @@ describe("seção dos observados", () => {
     expect(sections.managed.map((r) => r.session.id)).toEqual(["s1"]);
     expect(sections.observed).toHaveLength(0);
     expect(boardOrder(sections)).toHaveLength(1);
-    // E sem o selo de "sem gate": a linha tem gate, e o selo sai do `observed`
-    // da linha, nunca do da sessão.
+    // O `observed` da linha é o dela, nunca o da sessão.
     expect(sections.managed[0].observed).toBeNull();
     // O que ela mostra é o fato do hook, não o palpite da tela.
     expect(sections.managed[0].urgency).toBe(urgencyOf(dupla));
-  });
-});
-
-describe("selo 'sem gate' respeita o hosting do shim v2 (tech-spec §7)", () => {
-  test("observado sem hosting no mapa → linha sem gate (comportamento de sempre)", () => {
-    const [row] = board([observedSession("s1", "running")]).observed;
-
-    expect(row.hosting).toBe(false);
-    expect(rowShowsNoGate(row)).toBe(true);
-  });
-
-  test("observado hospedado (hosting=true) → linha NÃO mostra sem gate", () => {
-    const sections = buildRows(
-      [observedSession("s1", "running")],
-      layout([workspace("w1", "w", [tab("t1", leaf("p1", "s1"))])]),
-      new Map([["s1", true]]),
-    );
-    const [row] = sections.observed;
-
-    expect(row.hosting).toBe(true);
-    expect(rowShowsNoGate(row)).toBe(false);
-  });
-
-  test("gerenciado nunca mostra sem gate, mesmo sem entrada no mapa de hosting", () => {
-    const [row] = board([session("gerenciado", running)]).managed;
-
-    expect(rowShowsNoGate(row)).toBe(false);
-  });
-
-  test("seção com todos os observados hospedados: nenhum aviso de 'sem gate' — nem no cabeçalho", () => {
-    // O caso que o review pegou: cabeçalho da seção ficou incondicional
-    // enquanto a nota e o selo por linha já respeitavam hosting. Duas
-    // sessões observadas, as duas hospedadas — o mesmo ícone âmbar de
-    // "sem gate" não pode sobrar em lugar nenhum, nem no `<h3>`.
-    const sections = buildRows(
-      [
-        observedSession("s1", "running"),
-        observedSession("s2", "awaiting_input"),
-      ],
-      layout([
-        workspace("w1", "w", [
-          tab("t1", leaf("p1", "s1")),
-          tab("t2", leaf("p2", "s2")),
-        ]),
-      ]),
-      new Map([
-        ["s1", true],
-        ["s2", true],
-      ]),
-    );
-
-    expect(sections.observed).toHaveLength(2);
-    expect(sectionShowsNoGate(sections)).toBe(false);
-  });
-
-  test("um observado cru entre hospedados basta para o aviso da seção aparecer", () => {
-    const sections = buildRows(
-      [
-        observedSession("hospedado", "running"),
-        observedSession("cru", "awaiting_input"),
-      ],
-      layout([
-        workspace("w1", "w", [
-          tab("t1", leaf("p1", "hospedado")),
-          tab("t2", leaf("p2", "cru")),
-        ]),
-      ]),
-      new Map([["hospedado", true]]),
-    );
-
-    expect(sectionShowsNoGate(sections)).toBe(true);
   });
 });
 
@@ -640,6 +670,7 @@ const approval = (
   command: "rm -rf build",
   cwd: null,
   risk: "green",
+  risk_reason: null,
   context: null,
   requested_at_ms: requestedAtMs,
 });

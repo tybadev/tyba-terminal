@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
-import { Info, Warning, WarningOctagon } from "@phosphor-icons/react";
+import { Bell, CheckCircle, Info, Warning, WarningCircle, WarningOctagon } from "@phosphor-icons/react";
+
+import { buttonVariants } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
 import {
   Toast,
@@ -20,12 +23,23 @@ import {
 
 const TONE_ICON: Record<ToastTone, typeof Info> = {
   info: Info,
+  success: CheckCircle,
   warning: Warning,
   error: WarningOctagon,
 };
 
+/** O ícone do toast do Muriki (`check-circle`, `warning-circle`, `bell`),
+ *  em traço regular e centrado: só no claro do TYBA. */
+const MK_TONE_ICON: Record<ToastTone, typeof Info> = {
+  info: Bell,
+  success: CheckCircle,
+  warning: Warning,
+  error: WarningCircle,
+};
+
 const TONE_CLASS: Record<ToastTone, string> = {
   info: "text-tyba-blue",
+  success: "text-tyba-green",
   warning: "text-tyba-amber",
   error: "text-tyba-red",
 };
@@ -39,6 +53,7 @@ export function ToastHost() {
     <ToastProvider swipeDirection="right" duration={Infinity}>
       {toasts.map((toast) => {
         const Icon = TONE_ICON[toast.tone];
+        const MkIcon = MK_TONE_ICON[toast.tone];
         return (
           <Toast
             key={toast.id}
@@ -47,33 +62,43 @@ export function ToastHost() {
               if (!open) dismissToast(toast.id);
             }}
           >
-            <ToastClose />
-            <div className="flex items-start gap-2 pr-4">
+            {/* Linha do Muriki: ícone, texto, ação e fechar lado a lado. */}
+            <div className="flex items-center gap-3">
               <Icon
                 aria-hidden="true"
-                size={16}
+                size={20}
                 weight="fill"
-                className={`mt-0.5 shrink-0 ${TONE_CLASS[toast.tone]}`}
+                className={`tyba-mk-hide shrink-0 self-start ${TONE_CLASS[toast.tone]}`}
+              />
+              <MkIcon
+                aria-hidden="true"
+                size={20}
+                className={`tyba-mk-only shrink-0 ${TONE_CLASS[toast.tone]}`}
               />
               <div className="min-w-0 flex-1">
                 <ToastTitle>{toast.title}</ToastTitle>
                 {toast.detail && (
                   <ToastDescription>
-                    <span className="block break-words font-mono text-xs">
+                    {/* No claro, a descrição sans 13 do Muriki; fora dele, mono 12. */}
+                    <span className="block break-words [font-family:var(--tyba-mk-toast-font,var(--font-mono))] text-[length:var(--tyba-mk-toast-desc,0.75rem)] leading-[var(--tyba-mk-toast-lh,1rem)]">
                       {toast.detail}
                     </span>
                   </ToastDescription>
                 )}
-                {toast.action && (
-                  <ToastAction
-                    altText={toast.action.label}
-                    onClick={toast.action.run}
-                    className="tyba-label mt-2 inline-flex w-fit items-center rounded-md border border-tyba-border px-2 py-1 text-tyba-blue hover:bg-tyba-blue/10"
-                  >
-                    {toast.action.label}
-                  </ToastAction>
-                )}
               </div>
+              {toast.action && (
+                <ToastAction
+                  altText={toast.action.label}
+                  onClick={toast.action.run}
+                  className={cn(
+                    buttonVariants({ variant: "ghost", size: "sm" }),
+                    "shrink-0 text-tyba-blue hover:text-tyba-blue",
+                  )}
+                >
+                  {toast.action.label}
+                </ToastAction>
+              )}
+              <ToastClose className="static shrink-0 rounded-[8px] p-1.5" />
             </div>
           </Toast>
         );

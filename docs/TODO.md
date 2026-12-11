@@ -46,7 +46,7 @@ Regra: **notificar sempre; auto-instalar só onde faz sentido** (`.dmg` e AppIma
 
 ## Segurança
 
-- **Sandbox Linux em kernel sem user namespace** — Ubuntu 24.04 (AppArmor restritivo) e kernels hardened. Hoje: sessão de agente recusada fail-closed e op de git com filtro recusada, ambas com mensagem acionável. Falta decidir se vale um card de escalada na UI ensinando a habilitar, em vez de só o erro.
+- **Sandbox Linux em kernel sem user namespace** — Ubuntu 24.04 (AppArmor restritivo) e kernels hardened. Hoje: sessão de agente recusada fail-closed e op de git que pede jaula recusada, ambas com mensagem acionável. Falta decidir se vale um card de escalada na UI ensinando a habilitar, em vez de só o erro.
 - **Card de escalada quando o sandbox nega** — hoje a falha é seca (deny do SO é indistinguível do erro real; o Codex usa heurística de string e assume falso-positivo). Os paths de toolchain já vêm liberados e o dono acrescenta o que faltar em `~/.tyba/config.toml`. Melhoria posterior, quando a lista de paths estabilizar com uso real.
 - **Runner Custom** — bloqueado **por desenho**: binário arbitrário não tem hooks, logo não tem `PreToolUse`, logo **não tem gate de aprovação**. Só faz sentido quando a contenção vier inteira do SO e o inbox aprovar escaladas.
 - **Testes automáticos pós-resolução de conflito** — o agente resolve e para antes do commit; não há verificação de que o resultado compila.

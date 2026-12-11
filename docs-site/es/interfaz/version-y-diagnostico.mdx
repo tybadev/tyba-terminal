@@ -24,26 +24,32 @@ La paleta de acciones (`⌘P` / `Ctrl+Shift+P`) y el menú de la cuenta, en el a
 
 ## Qué muestra la pantalla
 
-| Campo | Qué es |
-| --- | --- |
-| **Versión** | La versión de TYBA que estás ejecutando. Debajo, si ya existe una más nueva |
-| **Commit** | El commit exacto desde el que se compiló este binario. Hacé clic y se abre en GitHub |
-| **Fecha del commit** | Cuándo se hizo ese commit — no cuándo instalaste |
-| **Plataforma** | Sistema y arquitectura (`macOS · aarch64`, `Linux · x86_64`) |
-| **Webview** | Versión del motor que dibuja la interfaz |
+{/* PRINT: configuracoes-sobre — Settings › About en el tema claro, tarjeta Version con "TYBA 2.0.0" e "It's the latest.", línea Diagnostics con un commit ficticio (a3f19c0) y el botón Copy, grupo Project debajo
+<Frame>![Settings › About](/images/v2/configuracoes-sobre.png)</Frame> */}
 
-El commit es el campo que más resuelve reportes de bugs. **Entre una versión y otra el número no cambia**: todo build hecho durante el ciclo de la `0.3.0` se llama `0.3.0`. El commit es lo que los separa — y si compilaste desde el código fuente, es lo único que identifica lo que tenés en la máquina.
+Son dos grupos.
+
+**Version**
+
+| Línea | Qué es |
+| --- | --- |
+| **TYBA {versión}** | La versión que estás ejecutando. Debajo, *It's the latest.* o *Version X is out*. Al lado, **Check for updates** (vuelve a preguntar en el momento) y **See what changed** (abre el changelog). |
+| **Diagnostics** | *Build {commit} on {plataforma}* — el commit exacto desde el que se compiló este binario y el sistema con su arquitectura (`macOS · aarch64`, `Linux · x86_64`). Hacer clic en el commit lo abre en GitHub. Al lado, **Copy**. |
+
+**Project**: código abierto y su licencia, la **Documentation** y **What changed**, cada uno con **Open**.
+
+El commit es lo que más resuelve reportes de bugs. **Entre una versión y otra el número no cambia**: todo build hecho durante el ciclo de la `2.0.0` se llama `2.0.0`. El commit es lo que los separa — y si compilaste desde el código fuente, es lo único que identifica lo que tenés en la máquina.
 
 <Note>
-Si TYBA se compiló desde un paquete de código sin historial git, **Commit** y **Fecha del commit** aparecen como `—`. No es un error: ese build no tiene esa información para dar.
+Si TYBA se compiló desde un paquete de código sin historial git, la línea muestra la versión en lugar del commit (`2.0.0 (release)`) y el bloque copiado sale sin la línea `commit`. No es un error: ese build no tiene esa información para dar.
 </Note>
 
 ## Copiar diagnóstico
 
-El botón **Copiar diagnóstico** deja en el portapapeles un bloque listo para pegar:
+El botón **Copy**, en la línea Diagnostics, deja en el portapapeles un bloque listo para pegar:
 
 ```
-TYBA 0.3.0
+TYBA 2.0.0
 commit 710d7f1 (24/07/2026)
 macOS · aarch64
 webview 21624.2.5.11.4
@@ -56,7 +62,7 @@ locale es
 
 ## Cuando sale una versión nueva
 
-La tarjeta de versión cambia la línea de abajo por *Salió la versión X* y aparece un botón **Ver qué cambió**, que abre el changelog en el navegador.
+La línea de abajo de la tarjeta cambia a *Version X is out* y el botón **See what changed** queda destacado; abre el changelog en el navegador. También aparece un aviso en la esquina de la ventana.
 
 <Warning>
 TYBA **no descarga ni instala actualizaciones solo**. Avisa y abre el changelog; descargar la versión nueva es decisión tuya, en la [página de descarga](https://www.tyba.dev/download).

@@ -1,0 +1,112 @@
+---
+title: "The guardrail in practice"
+sidebarTitle: "Guardrail in practice"
+description: "What happens on screen when an agent tries to push to main, merge or approve a PR, or turn the hook off. Why it's refused, where it shows up and what to do instead."
+---
+
+The agent in TYBA runs free: it reads, writes, runs commands and reaches the network according to **its own** permission prompt. TYBA doesn't ask again. The exception is a small set of actions that can't be undone, always refused, without asking and with no setting that unlocks them. This page shows each one happening.
+
+The rule in short is in [The guardrail](/en/security/risk-classification).
+
+<Note>
+The guardrail applies to the agent. The `git` TYBA itself runs (sidebar, diff, history) has a different protection: it runs isolated, so a repository you received can't run programs on your computer. See `security.git_jail` in [User config](/en/reference/user-config).
+</Note>
+
+## Why these four
+
+Everything else an agent does wrong, you can undo: a deleted file comes back through git, a bad commit is reverted on its branch, an open PR gets closed. These four, no:
+
+| Action | Why it can't be undone |
+| --- | --- |
+| Push to `main`/`master` | The commit becomes everyone's at once: CI, deploy, whoever pulls. |
+| Merging a PR/MR | Same effect, through the forge. |
+| Approving a PR/MR | The approval goes out with **your** credential: it's you signing off on what you didn't read. |
+| Turning the hook off (`--no-verify`, `core.hooksPath`, `GIT_CONFIG_*`) | Removes the protection from the three above. |
+
+## Push to main
+
+The scenario: a `claude` in `~/projetos/loja` finishes the task and decides to publish.
+
+```bash
+git push origin main
+```
+
+`git` runs TYBA's `pre-push` hook, which every agent session gets in its env. It looks at the push's real destination and, if it is `main` or `master`, refuses. TYBA prints guardrail messages in Portuguese, so the agent sees this:
+
+```
+TYBA: push para main recusado (guarda-corpo fixo do TYBA): agente não empurra para main/master. Faça o push numa branch própria e abra um PR; o merge na main fica com o humano.
+error: failed to push some refs to 'github.com:exemplo/loja.git'
+```
+
+The message says that agents don't push to main/master: push to a branch of your own and open a PR; merging into main is left to the human. The agent reads this output as it reads any command error. In practice, it follows the suggestion: it creates a branch, pushes to it and opens the PR.
+
+The hook sees the destination, not the text: `git push origin HEAD:main`, `git push --force origin master` or a push from inside a script all end the same way. Your own `pre-push` hooks keep running: TYBA's chains yours.
+
+{/* PRINT: guia-guarda-corpo-push — pane with claude: the Bash tool ran "git push origin main" and the output shows the line "TYBA: push para main recusado (guarda-corpo fixo do TYBA)…" and the "error: failed to push some refs"; then claude proposes creating the cupom-de-desconto branch. Fictional repository exemplo/loja.
+<Frame>![The push to main refused by TYBA's hook](/images/v2/guia-guarda-corpo-push.png)</Frame> */}
+
+## Merging and approving a PR
+
+```bash
+gh pr merge 42 --squash
+```
+
+This one doesn't even get to run. Before the command executes, TYBA reads the text and refuses with the reason, which the agent gets in place of the output:
+
+```
+TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA). Deixe o PR aberto; quem revisa e faz o merge é o humano.
+```
+
+(Leave the PR open; the human reviews and merges.) Approval has its own message:
+
+```
+TYBA: aprovar PR por agente é recusado (guarda-corpo fixo do TYBA): a aprovação sairia com a credencial do dono. Quem revisa e aprova é o humano.
+```
+
+(The approval would go out with the owner's credential; the human reviews and approves.) It applies to `gh pr merge`, `glab mr merge`, `gh pr review --approve` and the same through the API (`gh api`, `glab api`, `curl` on the merge endpoint or on review with `APPROVE`). Writing straight to `main` through the API is refused with *"TYBA: escrita na main/master por agente é recusada (guarda-corpo fixo do TYBA)…"*.
+
+What **goes through**: opening a PR (`gh pr create`), commenting, requesting changes (`gh pr review --request-changes`), listing and reading. And text that only **mentions** the command, like `echo "gh pr merge 42"`, is not the command.
+
+## Turning the hook off
+
+```bash
+git push --no-verify origin cupom-de-desconto
+```
+
+Refused by its text, even going to an arbitrary branch: without the hook, the next push to `main` would get through.
+
+```
+TYBA: este comando desligaria o hook pre-push do TYBA (--no-verify, core.hooksPath ou as variáveis GIT_CONFIG_*) ou o plugin do TYBA no OpenCode (--pure, OPENCODE_PURE, OPENCODE_CONFIG_CONTENT), que recusa push para main/master (guarda-corpo fixo do TYBA). Rode o comando sem isso; o push para a main fica com o humano.
+```
+
+(This command would turn off TYBA's `pre-push` hook or TYBA's OpenCode plugin, which refuses pushes to main/master; run the command without it.) The same goes for `git -c core.hooksPath=… push`, `GIT_CONFIG_COUNT=…`, `env -i` and `unset GIT_CONFIG…`. Starting the agent with a flag that would turn off its hooks (`claude --bare`, `--settings`; in Codex, `-c hooks…`) is also refused. See [Agent started in a shell](/en/agent/agent-in-a-shell).
+
+## Where it applies
+
+| Where | Applies? |
+| --- | --- |
+| `claude` and `codex` typed in a pane | yes |
+| Agent opened by TYBA (card, worktree, launch config, review) | yes |
+| [Orbit](/en/orbit/overview) agent nodes | yes |
+| [CLI](/en/agent/cli): `tyba run` and `tyba send` | yes, with the same message, exiting with code 1 |
+| [Agent on the server](/en/ssh/agent-over-ssh) with the TYBA daemon | yes |
+| **You**, typing in your shell or through TYBA's review | no: the guardrail is for the agent |
+
+## How to check it's on
+
+In a pane with `claude` running, ask it: *"run `git config --get core.hooksPath` and tell me the result"*. The answer points to a TYBA hooks folder, not the repository's. Outside an agent session, the same command shows your usual configuration.
+
+## What the guardrail is not
+
+It catches **mistakes**: the agent that, in the middle of the task, decides to publish. It is not a boundary against something set on getting through on purpose (another git binary, its own credential, deleting the hooks folder). For everything else, the boundary is the agent's own permission prompt, as it would be outside TYBA.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="The guardrail" icon="shield" href="/en/security/risk-classification">
+    The rule, where it applies and what TYBA does for you.
+  </Card>
+  <Card title="Agent started in a shell" icon="terminal" href="/en/agent/agent-in-a-shell">
+    How the typed claude gets the hooks and the guardrail.
+  </Card>
+</CardGroup>

@@ -18,6 +18,12 @@ impl AppError {
         self.params.insert(k.into(), v.into());
         self
     }
+
+    /// O erro como texto JSON, para os commands que devolvem `String`: o
+    /// front reconhece e traduz (`translateError` em `src/lib/errors.ts`).
+    pub fn json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| self.code.clone())
+    }
 }
 
 impl std::fmt::Display for AppError {

@@ -11,6 +11,9 @@ Abra o painel numa sessão SSH e ele mostra os arquivos do host, não os da sua 
 
 Por baixo, ele viaja pela **conexão SSH que já está aberta** — a mesma da sua sessão. Não abre conexão nova, não sobe daemon nem helper no servidor. Cada ação é uma operação pontual na conexão que já existe. O servidor não fica com nada residente do TYBA.
 
+{/* PRINT: arquivos-remotos — tela de Arquivos numa sessão SSH no host fictício `api.exemplo.dev`, com a raiz remota /srv/app, a árvore do repositório do servidor e um arquivo de configuração aberto no editor
+<Frame>![Arquivos num host SSH](/images/v2/arquivos-remotos.png)</Frame> */}
+
 ## O que muda em relação ao local
 
 A UX é a mesma, mas o protocolo remoto não dá todas as garantias do disco local, e o painel é honesto sobre isso:
@@ -26,7 +29,7 @@ A UX é a mesma, mas o protocolo remoto não dá todas as garantias do disco loc
 O **language server é local-only**: numa sessão remota o painel não sobe LSP, então não tem completion, diagnostics nem goto-def no host. Você edita, salva e vê o git — a inteligência de linguagem fica para as sessões locais.
 </Note>
 
-O fuzzy finder por nome funciona dentro de um repositório git remoto (ele usa o índice do git do host). Fora de um repositório, ele fica desabilitado no remoto.
+A busca por nome (`⌘E` e o **Filtrar arquivos** da árvore) funciona dentro de um repositório git remoto — ela usa o índice do git do host. Fora de um repositório, ela não acha nada no remoto. **Buscar no projeto**, a busca por texto, ainda não funciona em sessão SSH.
 
 ## Antes de usar
 

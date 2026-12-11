@@ -31,6 +31,46 @@ jobs:
           docker run --rm -v "$PWD":/repo zricethezav/gitleaks:latest \
             detect --source=/repo --no-banner --redact --exit-code 1
 
+  # Does this change need the Rust gates? On a PR whose files are all front-end
+  # (src/, public/, docs/, *.md) the answer is no. Anything else — and every
+  # push or tag — runs them. The rust job still runs and reports its check (a
+  # required check that never appears would block the merge forever); only its
+  # steps are skipped.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.diff.outputs.rust }}
+      lsp: ${{ steps.diff.outputs.lsp }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "lsp=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          files=$(git diff --name-only "$BASE" HEAD)
+          printf '%s\n' "$files"
+          if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -qvE '^(src/|public/|docs/)|\.md$'; then
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          fi
+          # Os pins do LSP só quebram quando mudam os pins, o código do LSP, a
+          # jaula onde ele sobe ou as dependências; o push da integração e o
+          # bump semanal rodam sempre.
+          if printf '%s\n' "$files" | grep -qE '^src-tauri/src/(lsp|sandbox)/|^src-tauri/Cargo\.(toml|lock)$|^\.github/workflows/|^scripts/bump-lsp-pins\.py$'; then
+            echo "lsp=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "lsp=false" >> "$GITHUB_OUTPUT"
+          fi
+
   frontend:
     runs-on: ubuntu-latest
     steps:
@@ -44,18 +84,25 @@ jobs:
       - run: bun test
 
   rust:
+    needs: changes
     runs-on: ${{ matrix.os }}
+    env:
+      RUST: ${{ needs.changes.outputs.rust }}
+      LSP: ${{ needs.changes.outputs.lsp }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS fora do PR: o gate roda no Mac local antes do push (decisão do
+        # dono, 2026-12-08). No push da integração e no agendado os 3 SOs rodam.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest","windows-latest"]') || fromJSON('["ubuntu-latest","macos-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        if: env.RUST == 'true'
         with:
           components: clippy, rustfmt
       - name: Tauri system deps (Linux)
-        if: matrix.os == 'ubuntu-latest'
+        if: env.RUST == 'true' && matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
@@ -65,66 +112,140 @@ jobs:
       # would SKIP — a green CI that never exercised the cage is worse than a red
       # one.
       - name: Enable unprivileged user namespaces (Linux)
-        if: matrix.os == 'ubuntu-latest'
+        if: env.RUST == 'true' && matrix.os == 'ubuntu-latest'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        if: env.RUST == 'true'
         with:
           workspaces: src-tauri
       - run: cargo fmt --check
+        if: env.RUST == 'true'
         working-directory: src-tauri
-      - run: cargo clippy -- -D warnings
+      # O clippy roda no job `clippy`, em paralelo a este.
+      #
+      # Cerca de 60% da suíte é espera (PTY, processo, sleep), não CPU: com o
+      # padrão (uma thread por núcleo) o runner fica ocioso. Medido no Mac:
+      # 4 threads 160 s, 16 threads 57 s.
+      #
+      # Só a lib e o daemon: `tests/` do app só tem e2e `#[ignore]` (host SSH
+      # real, jaula do Windows), e compilá-los custava uma segunda compilação
+      # inteira da lib. Eles seguem compilando no clippy `--all-targets`.
+      - run: cargo test -p tyba --lib -- --test-threads=12
+        if: env.RUST == 'true' && matrix.os != 'windows-latest'
         working-directory: src-tauri
-      - run: cargo test
-        if: matrix.os != 'windows-latest'
+      - run: cargo test -p tyba-ptyd
+        if: env.RUST == 'true' && matrix.os != 'windows-latest'
         working-directory: src-tauri
 
       # Windows compila e linka, mas o binário de teste não SOBE
       # (STATUS_ENTRYPOINT_NOT_FOUND — issue #163), então nenhum teste jamais
       # rodou lá. `--no-run` cobre o que dá para cobrir hoje e é deliberadamente
-      # menos que as outras plataformas. Quando a #163 fechar: voltar para
-      # `cargo test` e apagar estes dois `if`.
-      - run: cargo test --no-run
-        if: matrix.os == 'windows-latest'
+      # menos que as outras plataformas. Quando a #163 fechar: tirar o
+      # `--no-run`, apagar estes `if` e rodar também
+      # `cargo test -p tyba --test jail_windows`, que só sobe como teste de
+      # integração (o manifesto comctl6 vai só para ele, ver o arquivo).
+      - run: cargo test -p tyba --lib --no-run
+        if: env.RUST == 'true' && matrix.os == 'windows-latest'
+        working-directory: src-tauri
+      - run: cargo test -p tyba-ptyd --no-run
+        if: env.RUST == 'true' && matrix.os == 'windows-latest'
         working-directory: src-tauri
 
-      # Same reasoning as `bun audit`, on the Rust side. Exceptions live in
-      # src-tauri/.cargo/audit.toml — each one dated and justified, never a blanket
-      # ignore. Anything not listed there fails.
-      - name: cargo audit
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          set -euo pipefail
-          cargo install cargo-audit --locked --quiet
-          cargo audit
-        working-directory: src-tauri
-
-  # Gate de integridade dos pins de LSP gerenciado + a prova viva do LSP na jaula.
-  # Baixa os artefatos EXATOS dos pins, confere o sha256 de cada byte e sobe os
-  # servers gerenciados (nativo e node) na jaula real de cada plataforma. É o
-  # único lugar onde o LSP-no-bwrap é exercido de ponta a ponta.
-  lsp-pins:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-      - name: Tauri system deps (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
-            librsvg2-dev patchelf libgtk-3-dev bubblewrap python3
-      - name: Enable unprivileged user namespaces (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
-        with:
-          workspaces: src-tauri
-      - name: Baixar pins, verificar sha256 e subir na jaula
+      # Gate de integridade dos pins de LSP gerenciado + a prova viva do LSP na jaula.
+      # Baixa os artefatos EXATOS dos pins, confere o sha256 de cada byte e sobe os
+      # servers gerenciados (nativo e node) na jaula real de cada plataforma. É o
+      # único lugar onde o LSP-no-bwrap é exercido de ponta a ponta. Era um job
+      # próprio (lsp-pins): virou passo daqui para reaproveitar a compilação e
+      # pedir uma máquina macOS por PR em vez de duas.
+      - name: LSP pins — baixar, verificar sha256 e subir na jaula
+        if: env.RUST == 'true' && env.LSP == 'true' && matrix.os != 'windows-latest'
         run: cargo test --lib live_managed_ -- --ignored --nocapture
         working-directory: src-tauri
         env:
           TYBA_LSP_STDERR: "1"
+
+      # Same reasoning as `bun audit`, on the Rust side. Exceptions live in
+      # src-tauri/.cargo/audit.toml — each one dated and justified, never a blanket
+      # ignore. Anything not listed there fails.
+      # Prebuilt binary: compiling cargo-audit from source cost ~2–3 min per run.
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        if: env.RUST == 'true' && matrix.os == 'ubuntu-latest'
+        with:
+          tool: cargo-audit
+      - name: cargo audit
+        if: env.RUST == 'true' && matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          cargo audit
+        working-directory: src-tauri
+
+  # Job próprio para o clippy não ficar no caminho do teste: os dois compilam
+  # do zero em paralelo, cada um com o seu cache. Mesmo `if`, toolchain e cache
+  # do job `rust`.
+  clippy:
+    needs: changes
+    runs-on: ${{ matrix.os }}
+    env:
+      RUST: ${{ needs.changes.outputs.rust }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            targets: --all-targets
+          # O código de teste nunca foi checado no Windows e tem lint parado
+          # (imports e código morto de teste). Até alguém limpar, o Windows
+          # fica no clippy de antes; os e2e de `tests/` compilam no Ubuntu.
+          - os: windows-latest
+            targets: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        if: env.RUST == 'true'
+        with:
+          components: clippy
+      - name: Tauri system deps (Linux)
+        if: env.RUST == 'true' && matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
+            librsvg2-dev patchelf libgtk-3-dev
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        if: env.RUST == 'true'
+        with:
+          workspaces: src-tauri
+      # `--all-targets` (no Ubuntu): é o que compila os e2e `#[ignore]` de
+      # `tests/`, que o `cargo test -p tyba --lib` do job `rust` não toca.
+      - run: cargo clippy ${{ matrix.targets }} -- -D warnings
+        if: env.RUST == 'true'
+        working-directory: src-tauri
+
+  # O daemon remoto sai no release como musl estático (release.yml, `ptyd-musl`).
+  # Este job pega no PR o que quebraria só no dia do release: uma dependência
+  # nova com código C, ou algo que não compila para musl. Só x86_64 — o aarch64
+  # é o mesmo código, e o release confere os dois.
+  ptyd-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          workspaces: src-tauri
+          key: x86_64-unknown-linux-musl
+      - run: cargo build -p tyba-ptyd --release --locked --target x86_64-unknown-linux-musl
+        working-directory: src-tauri
+      - name: Conferir que é estático
+        run: |
+          set -euo pipefail
+          bin=src-tauri/target/x86_64-unknown-linux-musl/release/tyba-ptyd
+          file "$bin"
+          # Saída em variável antes do grep: `grep -q` num pipe com pipefail pode
+          # matar o readelf de SIGPIPE e o `if` ler falha onde havia achado.
+          headers=$(readelf -lW "$bin")
+          dynamic=$(readelf -dW "$bin")
+          if grep -q INTERP <<<"$headers" || grep -q NEEDED <<<"$dynamic"; then
+            echo "::error::tyba-ptyd não saiu estático"; exit 1
+          fi

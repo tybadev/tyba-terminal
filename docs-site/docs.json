@@ -23,15 +23,29 @@
             "group": "Começando",
             "pages": [
               "pt-br/index",
+              "pt-br/novidades-2-0",
               "pt-br/instalacao",
               "pt-br/primeira-sessao",
               "pt-br/tour-da-interface"
             ]
           },
           {
+            "group": "Guias",
+            "pages": [
+              "pt-br/guias/tres-agentes-em-paralelo",
+              "pt-br/guias/mac-e-servidor-linux",
+              "pt-br/guias/orquestrar-pelo-cli",
+              "pt-br/guias/agentes-conversando-no-orbit",
+              "pt-br/guias/guarda-corpo-na-pratica",
+              "pt-br/guias/curl-para-snippet",
+              "pt-br/guias/repositorio-para-o-time"
+            ]
+          },
+          {
             "group": "O terminal",
             "pages": [
               "pt-br/terminal/usando-o-terminal",
+              "pt-br/terminal/sessoes-que-continuam",
               "pt-br/terminal/busca",
               "pt-br/terminal/colar-com-seguranca",
               "pt-br/terminal/shell-integration",
@@ -70,13 +84,30 @@
             "group": "Sessões de agente",
             "pages": [
               "pt-br/agente/claude-code-e-codex",
+              "pt-br/agente/launch-config",
               "pt-br/agente/composer",
+              "pt-br/agente/turno-fila-e-handoff",
               "pt-br/agente/subagentes",
               "pt-br/agente/agente-no-shell",
+              "pt-br/agente/cli",
               "pt-br/agente/hooks",
               "pt-br/agente/notificacoes",
+              "pt-br/agente/uso-e-contexto",
               "pt-br/agente/quadro-de-agentes",
               "pt-br/agente/estatisticas"
+            ]
+          },
+          {
+            "group": "Orbit",
+            "pages": [
+              "pt-br/orbit/visao-geral",
+              "pt-br/orbit/ligacoes",
+              "pt-br/orbit/no-terminal",
+              "pt-br/orbit/compositor",
+              "pt-br/orbit/grupos",
+              "pt-br/orbit/moldes",
+              "pt-br/orbit/notas",
+              "pt-br/orbit/design-mode"
             ]
           },
           {
@@ -85,7 +116,8 @@
               "pt-br/git/worktrees",
               "pt-br/git/setup-script",
               "pt-br/git/branches",
-              "pt-br/git/conflitos"
+              "pt-br/git/conflitos",
+              "pt-br/git/tela-de-git"
             ]
           },
           {
@@ -103,6 +135,7 @@
             "pages": [
               "pt-br/ssh/hosts-e-grupos",
               "pt-br/ssh/persistencia",
+              "pt-br/ssh/daemon-no-host",
               "pt-br/ssh/broadcast",
               "pt-br/ssh/tuneis",
               "pt-br/ssh/agente-via-ssh"
@@ -151,15 +184,29 @@
             "group": "Getting started",
             "pages": [
               "en/index",
+              "en/whats-new-2-0",
               "en/installation",
               "en/first-session",
               "en/interface-tour"
             ]
           },
           {
+            "group": "Guides",
+            "pages": [
+              "en/guides/three-agents-in-parallel",
+              "en/guides/mac-and-linux-server",
+              "en/guides/orchestrate-from-the-cli",
+              "en/guides/agents-talking-in-orbit",
+              "en/guides/guardrail-in-practice",
+              "en/guides/curl-to-snippet",
+              "en/guides/repo-for-the-team"
+            ]
+          },
+          {
             "group": "The terminal",
             "pages": [
               "en/terminal/using-the-terminal",
+              "en/terminal/sessions-keep-running",
               "en/terminal/search",
               "en/terminal/safe-paste",
               "en/terminal/shell-integration",
@@ -198,13 +245,30 @@
             "group": "Agent sessions",
             "pages": [
               "en/agent/claude-code-and-codex",
+              "en/agent/launch-config",
               "en/agent/composer",
+              "en/agent/turn-queue-and-handoff",
               "en/agent/subagents",
               "en/agent/agent-in-a-shell",
+              "en/agent/cli",
               "en/agent/hooks",
               "en/agent/notifications",
+              "en/agent/usage-and-context",
               "en/agent/agents-board",
               "en/agent/statistics"
+            ]
+          },
+          {
+            "group": "Orbit",
+            "pages": [
+              "en/orbit/overview",
+              "en/orbit/connections",
+              "en/orbit/terminal-node",
+              "en/orbit/composer",
+              "en/orbit/groups",
+              "en/orbit/templates",
+              "en/orbit/notes",
+              "en/orbit/design-mode"
             ]
           },
           {
@@ -213,7 +277,8 @@
               "en/git/worktrees",
               "en/git/setup-script",
               "en/git/branches",
-              "en/git/conflicts"
+              "en/git/conflicts",
+              "en/git/git-screen"
             ]
           },
           {
@@ -231,6 +296,7 @@
             "pages": [
               "en/ssh/hosts-and-groups",
               "en/ssh/persistence",
+              "en/ssh/host-daemon",
               "en/ssh/broadcast",
               "en/ssh/tunnels",
               "en/ssh/agent-over-ssh"
@@ -279,15 +345,29 @@
             "group": "Empezando",
             "pages": [
               "es/index",
+              "es/novedades-2-0",
               "es/instalacion",
               "es/primera-sesion",
               "es/tour-de-la-interfaz"
             ]
           },
           {
+            "group": "Guías",
+            "pages": [
+              "es/guias/tres-agentes-en-paralelo",
+              "es/guias/mac-y-servidor-linux",
+              "es/guias/orquestar-desde-la-cli",
+              "es/guias/agentes-conversando-en-orbit",
+              "es/guias/baranda-en-la-practica",
+              "es/guias/curl-a-snippet",
+              "es/guias/repositorio-para-el-equipo"
+            ]
+          },
+          {
             "group": "La terminal",
             "pages": [
               "es/terminal/usando-la-terminal",
+              "es/terminal/sesiones-que-siguen",
               "es/terminal/busqueda",
               "es/terminal/pegar-con-seguridad",
               "es/terminal/shell-integration",
@@ -326,13 +406,30 @@
             "group": "Sesiones de agente",
             "pages": [
               "es/agente/claude-code-y-codex",
+              "es/agente/launch-config",
               "es/agente/composer",
+              "es/agente/turno-cola-y-handoff",
               "es/agente/subagentes",
               "es/agente/agente-en-el-shell",
+              "es/agente/cli",
               "es/agente/hooks",
               "es/agente/notificaciones",
+              "es/agente/uso-y-contexto",
               "es/agente/tablero-de-agentes",
               "es/agente/estadisticas"
+            ]
+          },
+          {
+            "group": "Orbit",
+            "pages": [
+              "es/orbit/vision-general",
+              "es/orbit/conexiones",
+              "es/orbit/nodo-terminal",
+              "es/orbit/compositor",
+              "es/orbit/grupos",
+              "es/orbit/plantillas",
+              "es/orbit/notas",
+              "es/orbit/design-mode"
             ]
           },
           {
@@ -341,7 +438,8 @@
               "es/git/worktrees",
               "es/git/setup-script",
               "es/git/branches",
-              "es/git/conflictos"
+              "es/git/conflictos",
+              "es/git/pantalla-de-git"
             ]
           },
           {
@@ -359,6 +457,7 @@
             "pages": [
               "es/ssh/hosts-y-grupos",
               "es/ssh/persistencia",
+              "es/ssh/daemon-en-el-host",
               "es/ssh/broadcast",
               "es/ssh/tuneles",
               "es/ssh/agente-por-ssh"

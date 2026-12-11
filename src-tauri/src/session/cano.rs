@@ -66,7 +66,7 @@ fn to_chrono(d: Duration) -> chrono::Duration {
     chrono::Duration::from_std(d).unwrap_or(chrono::Duration::MAX)
 }
 
-const BACKOFF_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
+pub(crate) const BACKOFF_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
 
 /// O que o driver (`lib.rs`) tem de executar depois de cada evento.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1011,8 +1011,24 @@ mod tests {
                         connection_failure: None,
                         agent_conversation_id: None,
                         observed: None,
-                        opened_by_gate: false,
-                        did_work: false,
+                        remote_agent: None,
+                        remote_install: None,
+                        agent_model: None,
+                        status_note: None,
+                        subagents_working: false,
+                        agent_usage: None,
+                        last_turn: None,
+                        turn_open: false,
+                        turn_started_at_ms: None,
+                        turn_prompt: None,
+                        paused_at_ms: None,
+                        paused_ms: 0,
+                        waiting_since_ms: None,
+                        last_words: None,
+                        shell_resume_offer: false,
+                        epoch: 0,
+                        agent_conversation_cwd: None,
+                        owner: Default::default(),
                     },
                 );
                 manager.track_cano(id, CanoLifecycle::connecting());

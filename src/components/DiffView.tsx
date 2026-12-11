@@ -11,14 +11,12 @@ import {
   Check,
   CircleNotch,
   GitBranch,
+  GitDiff,
   GitCommit,
   Minus,
   Sparkle,
   Warning,
-  PaperPlaneTilt,
   Plus,
-  Rows,
-  SquareSplitHorizontal,
   Trash,
   UploadSimple,
   X,
@@ -53,20 +51,27 @@ import {
   defaultCollapsed,
   MANY_FILES_AUTO_COLLAPSE,
   fileKeyOf,
+  fileSignature,
   isSectionOpen,
   keyPath,
   keyScope,
   langOfPath,
+  reviewProgress,
   toggleSection,
+  viewedNow,
   type DiffMode,
   type DiffScopeKey,
   type ReviewComment,
   type Row,
   type SectionOpenState,
 } from "../lib/diff";
+import { requestConfirm } from "../lib/confirm";
+import { openEditorTab } from "../lib/contentTabs";
 import { translateError } from "../lib/errors";
 import { highlightBlock, type TokenSpan } from "../lib/highlight";
 import { BranchPicker } from "./BranchPicker";
+import { GitLoading, useDiffStep } from "./GitLoading";
+import { LoadingSkeleton } from "./ui/loading";
 import { DeliverySection } from "./DeliverySection";
 
 const STATUS_LETTER: Record<FileDiff["status"], string> = {
@@ -143,10 +148,12 @@ function LineText({
   );
 }
 
+// Mockup Diff: fundo e texto tingido vêm dos tokens `--tyba-diff-*`
+// (literais do mockup no TYBA escuro e claro; fórmula nos outros temas).
 const LINE_BG: Record<string, string> = {
-  add: "bg-tyba-green/[.07]",
-  del: "bg-tyba-red/[.07]",
-  context: "",
+  add: "bg-tyba-diff-add-bg text-tyba-diff-add-text",
+  del: "bg-tyba-diff-del-bg text-tyba-diff-del-text",
+  context: "text-tyba-text/90",
 };
 
 const GUTTER_SIGN: Record<string, { sign: string; cls: string }> = {
@@ -164,6 +171,9 @@ interface Props {
   onClose: () => void;
   onSendToAgent: (prompt: string) => Promise<void>;
   onResolveConflicts: (state: ConflictState) => Promise<void>;
+  /** Aberto como aba (mockup Diff): o rótulo da aba já diz sessão e branch,
+   *  e fechar é na aba — some o título, expandir e fechar do cabeçalho. */
+  asTab?: boolean;
 }
 
 type DisplayRow =
@@ -199,12 +209,14 @@ export function DiffView({
   onClose,
   onSendToAgent,
   onResolveConflicts,
+  asTab = false,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [diff, setDiff] = useState<SessionDiff | null>(
     () => diffCache.get(session.id) ?? null,
   );
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [diffAt, setDiffAt] = useState(() => Date.now());
   const [hunksByKey, setHunksByKey] = useState<
     Record<string, FileHunks | undefined>
   >({});
@@ -228,10 +240,20 @@ export function DiffView({
   const [pushedInfo, setPushedInfo] = useState<string | null>(null);
   const [discardArm, setDiscardArm] = useState<string | null>(null);
   const [browseBranch, setBrowseBranch] = useState<string | null>(null);
+  const diffStep = useDiffStep(session, browseBranch);
   const [conflicts, setConflicts] = useState<ConflictState | null>(null);
   const [resolvingConflicts, setResolvingConflicts] = useState(false);
   const [conflictBusy, setConflictBusy] = useState<string | null>(null);
   const [suggesting, setSuggesting] = useState(false);
+  // "Visto" por arquivo (chave escopo+caminho → assinatura do arquivo quando
+  // foi marcado), só desta montagem. Se o arquivo muda, deixa de contar.
+  const [viewedMarks, setViewedMarks] = useState<Map<string, string>>(() => new Map());
+  // Mockup Diff: na tela de Git (asTab) mostra um arquivo por vez.
+  const single = asTab;
+  // A coluna de arquivos (onde moram as ações em lote) só aparece expandida
+  // ou com >= 1280px; sem ela, o título de seção volta ao código, com as ações.
+  const columnShown = useMinWidth(1280) || expanded;
+  const [focusKey, setFocusKey] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const requestedRef = useRef(new Set<string>());
@@ -329,6 +351,7 @@ export function DiffView({
       lastSnapRef.current = null;
       setDiff(branch === null ? (diffCache.get(session.id) ?? null) : null);
       setLoadError(null);
+      setDiffAt(Date.now());
     },
     [clearCaches, session.id],
   );
@@ -448,13 +471,18 @@ export function DiffView({
       const manyFiles = files.length > MANY_FILES_AUTO_COLLAPSE;
       for (const file of files) {
         const key = fileKeyOf(scope, file.path);
+        // Um arquivo por vez: só o arquivo em foco precisa dos trechos.
+        if (single) {
+          if (key === focusKey) fetchHunks(scope, file);
+          continue;
+        }
         const collapsed =
           collapsedByKey[key] ??
           defaultCollapsed(file, hunksByKey[key], manyFiles);
         if (!collapsed) fetchHunks(scope, file);
       }
     }
-  }, [diff, collapsedByKey, hunksByKey, fetchHunks]);
+  }, [diff, collapsedByKey, hunksByKey, fetchHunks, single, focusKey]);
 
   useEffect(() => {
     for (const [key, hunks] of Object.entries(hunksByKey)) {
@@ -484,20 +512,30 @@ export function DiffView({
             staged: diff.staged_files,
             unstaged: diff.unstaged_files,
             hunksByKey,
-            collapsedByKey,
+            collapsedByKey:
+              single && focusKey ? { ...collapsedByKey, [focusKey]: false } : collapsedByKey,
             mode,
           })
         : [],
-    [diff, hunksByKey, collapsedByKey, mode],
+    [diff, hunksByKey, collapsedByKey, mode, single, focusKey],
   );
 
   const displayRows = useMemo<DisplayRow[]>(() => {
     const out: DisplayRow[] = [];
+    // Mockup Diff: sem título acima do código; com uma seção só, o título da
+    // coluna basta.
+    const manySections = rows.filter((r) => r.kind === "section").length > 1;
+    // Um arquivo por vez: só as linhas do arquivo em foco (até o próximo).
+    let inFocus = !single;
     for (const row of rows) {
+      // Um arquivo por vez só existe expandido, então com a coluna à vista.
+      if (row.kind === "section" && (single || (columnShown && !manySections))) continue;
+      if (single && row.kind === "file") inFocus = row.key === focusKey;
+      if (!inFocus) continue;
       out.push(row);
       if (row.kind !== "line") continue;
       const saved = comments[row.key];
-      if (saved) {
+      if (saved && draftAnchor !== row.key) {
         out.push({
           kind: "comment",
           key: `${row.key}:c`,
@@ -505,19 +543,34 @@ export function DiffView({
           anchor: row.key,
         });
       }
-      if (draftAnchor === row.key && !saved) {
+      if (draftAnchor === row.key) {
         out.push({ kind: "commentEditor", key: `${row.key}:e`, anchor: row.key });
       }
     }
     return out;
-  }, [rows, comments, draftAnchor]);
+  }, [rows, comments, draftAnchor, single, focusKey, columnShown]);
+
+  // Foco some (arquivo commitado, descartado) ou ainda não existe → o primeiro.
+  useEffect(() => {
+    if (!single) return;
+    const files = rows.filter((r) => r.kind === "file");
+    if (!files.some((r) => r.kind === "file" && r.key === focusKey)) {
+      const first = files[0];
+      setFocusKey(first && first.kind === "file" ? first.key : null);
+    }
+  }, [single, rows, focusKey]);
+
+  // Um arquivo por vez: trocar de arquivo começa do topo dele.
+  useEffect(() => {
+    if (single) scrollRef.current?.scrollTo({ top: 0 });
+  }, [single, focusKey]);
 
   const virtualizer = useVirtualizer({
     count: displayRows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => {
       const kind = displayRows[index]?.kind;
-      if (kind === "line" || kind === "split") return 20;
+      if (kind === "line" || kind === "split") return 21;
       if (kind === "hunk") return 24;
       if (kind === "file") return 40;
       if (kind === "section") return 40;
@@ -594,7 +647,7 @@ export function DiffView({
       setComments({});
     } catch (e) {
       setSendState("error");
-      setSendError(String(e));
+      setSendError(translateError(e, t));
     }
   }, [commentList, sendState, onSendToAgent, diff]);
 
@@ -602,6 +655,60 @@ export function DiffView({
   const baseShort = diff?.base_ref.slice(0, 7) ?? "";
   const stagedCount = diff?.staged_files.length ?? 0;
   const unstagedCount = diff?.unstaged_files.length ?? 0;
+
+  const viewedScopes = useMemo(
+    () =>
+      diff
+        ? { committed: diff.files, staged: diff.staged_files, unstaged: diff.unstaged_files }
+        : {},
+    [diff],
+  );
+  const viewed = useMemo(() => viewedNow(viewedMarks, viewedScopes), [viewedMarks, viewedScopes]);
+  const progress = reviewProgress(viewedScopes, viewed);
+  const totals = useMemo(() => {
+    const all = diff ? [...diff.files, ...diff.staged_files, ...diff.unstaged_files] : [];
+    return {
+      files: new Set(all.map((f) => f.path)).size,
+      insertions: all.reduce((n, f) => n + (f.insertions ?? 0), 0),
+      deletions: all.reduce((n, f) => n + (f.deletions ?? 0), 0),
+    };
+  }, [diff]);
+  const commentsByPath = useMemo(() => {
+    const out = new Map<string, number>();
+    for (const c of commentList) out.set(c.path, (out.get(c.path) ?? 0) + 1);
+    return out;
+  }, [commentList]);
+
+  // Marcar visto recolhe o arquivo; desmarcar abre de novo.
+  const toggleViewed = (key: string) => {
+    const next = !viewed.has(key);
+    const file = (viewedScopes[keyScope(key) as DiffScopeKey] ?? []).find(
+      (f) => f.path === keyPath(key),
+    );
+    setViewedMarks((prev) => {
+      const out = new Map(prev);
+      if (next && file) out.set(key, fileSignature(file));
+      else out.delete(key);
+      return out;
+    });
+    if (!single) {
+      toggleFile(key, next);
+      return;
+    }
+    if (next) {
+      const keys = rows.flatMap((r) => (r.kind === "file" ? [r.key] : []));
+      const after = [...keys.slice(keys.indexOf(key) + 1), ...keys.slice(0, keys.indexOf(key))];
+      const nextKey = after.find((k) => !viewed.has(k));
+      if (nextKey) setFocusKey(nextKey);
+    }
+  };
+
+  const openInEditor = (file: FileDiff) =>
+    // Abre como aba de editor do TYBA; o caminho do diff é do repo
+    // e o core o resolve contra a raiz da sessão.
+    void openEditorTab(file.path, undefined, {
+      session: session.id,
+    }).catch((e) => setActionError(String(e)));
 
   const fileActions = (scope: DiffScopeKey, file: FileDiff) => {
     const discardKey = `file:${file.path}`;
@@ -661,20 +768,6 @@ export function DiffView({
               <Trash size={12} />
             </button>
           ))}
-        {file.status !== "deleted" && (
-          <button
-            title={t("diffOpenFile")}
-            aria-label={t("diffOpenFile")}
-            onClick={() =>
-              void openWorktreeFile(session.id, file.path, editor).catch(
-                (e) => setActionError(String(e)),
-              )
-            }
-            className="flex size-5 items-center justify-center rounded-[3px] text-tyba-text-faint hover:bg-tyba-text/[.08] hover:text-tyba-text"
-          >
-            <ArrowSquareOut size={12} />
-          </button>
-        )}
       </span>
     );
   };
@@ -799,41 +892,54 @@ export function DiffView({
     const open = isSectionOpen(openSections, scope);
     return (
       <div className="flex flex-col gap-px">
-        <button
-          onClick={() => setOpenSections((prev) => toggleSection(prev, scope))}
-          aria-expanded={open}
-          className="tyba-label flex items-center gap-1 px-2 pb-1 pt-3 hover:text-tyba-text-muted"
-        >
-          {open ? (
-            <CaretDown size={9} className="shrink-0" />
-          ) : (
-            <CaretRight size={9} className="shrink-0" />
-          )}
-          {t(SECTION_LABEL_KEY[scope])} · {files.length}
-        </button>
+        {/* Mockup Diff: as ações em lote moram no título da seção na coluna. */}
+        <div className="flex items-center justify-between gap-2 pb-1 pl-2 pr-2.5 pt-3">
+          <button
+            onClick={() => setOpenSections((prev) => toggleSection(prev, scope))}
+            aria-expanded={open}
+            className="tyba-label flex items-center gap-1 hover:text-tyba-text-muted"
+          >
+            {open ? (
+              <CaretDown size={9} className="shrink-0" />
+            ) : (
+              <CaretRight size={9} className="shrink-0" />
+            )}
+            {t(SECTION_LABEL_KEY[scope])} · {files.length}
+          </button>
+          {sectionActions(scope)}
+        </div>
         {open &&
           files.map((file) => {
             const key = fileKeyOf(scope, file.path);
-            const active = stickyFile?.key === key;
+            const active = single ? focusKey === key : stickyFile?.key === key;
+            const seen = viewed.has(key);
+            const notes = commentsByPath.get(file.path) ?? 0;
             return (
               <button
                 key={key}
-                onClick={() => jumpTo(key)}
-                className={`flex items-center gap-2 rounded-[4px] px-2 py-1 text-left transition-colors ${
+                onClick={() => (single ? setFocusKey(key) : jumpTo(key))}
+                className={`flex items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left font-mono text-[12.5px] transition-colors ${
                   active
-                    ? "bg-tyba-text/[.06] text-tyba-text"
-                    : "text-tyba-text-muted hover:bg-tyba-text/[.03] hover:text-tyba-text"
+                    ? "tyba-pill-on text-tyba-text"
+                    : seen
+                      ? "text-tyba-text-faint hover:bg-tyba-text/[.03]"
+                      : "text-tyba-text-muted hover:bg-tyba-text/[.03] hover:text-tyba-text"
                 }`}
               >
-                <span
-                  className={`w-3 shrink-0 text-center font-mono text-[10px] ${STATUS_COLOR[file.status]}`}
-                >
+                <span className={`shrink-0 ${STATUS_COLOR[file.status]}`}>
                   {STATUS_LETTER[file.status]}
                 </span>
-                <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
+                <span className="min-w-0 flex-1 truncate" title={file.path}>
                   {file.path}
+                  {seen && " ✓"}
                 </span>
-                <Numstat file={file} />
+                {notes > 0 ? (
+                  <span className="shrink-0 text-[11px] text-tyba-violet">
+                    {t("diffCommentCount", { count: notes })}
+                  </span>
+                ) : (
+                  <Numstat file={file} />
+                )}
               </button>
             );
           })}
@@ -845,32 +951,50 @@ export function DiffView({
     switch (row.kind) {
       case "comment":
         return (
-          <div className="flex items-start gap-2 border-l-2 border-tyba-green/50 bg-tyba-green/[.04] py-1.5 pl-[104px] pr-4">
-            <ChatCircleText
-              size={13}
-              className="mt-0.5 shrink-0 text-tyba-green"
-            />
-            <span className="min-w-0 flex-1 whitespace-pre-wrap text-[12px] leading-snug text-tyba-text">
+          // Mockup Diff: cartão violeta (borda 0,35, fundo 0,06, cantos de 8px)
+          // recuado até a coluna do código.
+          <div className="py-1.5 pl-24 pr-4">
+          <div className="flex flex-col gap-2 rounded-[8px] border border-tyba-violet/35 bg-tyba-violet/[.06] px-3 py-2.5 text-[12px]">
+            <span className="text-[color-mix(in_srgb,var(--tyba-violet)_60%,var(--tyba-text))]">
+              {t("diffCommentYours", {
+                line: row.comment.newNo ?? row.comment.oldNo ?? "",
+              })}
+            </span>
+            <span className="whitespace-pre-wrap leading-snug text-tyba-text">
               {row.comment.text}
             </span>
-            <button
-              aria-label={t("diffCommentRemove")}
-              onClick={() =>
-                setComments((prev) => {
-                  const next = { ...prev };
-                  delete next[row.anchor];
-                  return next;
-                })
-              }
-              className="shrink-0 text-tyba-text-faint hover:text-tyba-red"
-            >
-              <Trash size={12} />
-            </button>
+            <span className="flex flex-wrap items-center gap-3 text-[11px] text-tyba-text-muted">
+              <button
+                onClick={() => {
+                  setDraftAnchor(row.anchor);
+                  setDraftText(row.comment.text);
+                }}
+                className="hover:text-tyba-text"
+              >
+                {t("diffCommentEdit")}
+              </button>
+              <button
+                aria-label={t("diffCommentRemove")}
+                onClick={() =>
+                  setComments((prev) => {
+                    const next = { ...prev };
+                    delete next[row.anchor];
+                    return next;
+                  })
+                }
+                className="hover:text-tyba-red"
+              >
+                {t("diffCommentDelete")}
+              </button>
+              <span className="text-tyba-text-faint">{t("diffCommentPending")}</span>
+            </span>
+          </div>
           </div>
         );
       case "commentEditor":
         return (
-          <div className="flex flex-col gap-1.5 border-l-2 border-tyba-green/50 bg-tyba-green/[.04] py-2 pl-[104px] pr-4">
+          <div className="py-1.5 pl-24 pr-4">
+          <div className="flex flex-col gap-1.5 rounded-[8px] border border-tyba-violet/35 bg-tyba-violet/[.06] px-3 py-2.5">
             <textarea
               autoCapitalize="sentences"
               autoCorrect="on"
@@ -890,7 +1014,7 @@ export function DiffView({
                 }
               }}
               placeholder={t("diffCommentPlaceholder")}
-              className="min-h-[52px] w-full max-w-xl resize-y rounded-[4px] border border-tyba-border bg-black/30 p-2 font-sans text-[12px] text-tyba-text outline-none focus:border-tyba-green/50"
+              className="min-h-[52px] w-full max-w-xl resize-y rounded-[6px] border border-tyba-border-field bg-tyba-sunken p-2 font-sans text-[12px] text-tyba-text outline-none focus:border-tyba-violet/50"
             />
             <div className="flex gap-2">
               <Button size="sm" className="h-6 px-2 text-[11px]" onClick={() => saveDraft(row.anchor)}>
@@ -909,18 +1033,17 @@ export function DiffView({
               </Button>
             </div>
           </div>
+          </div>
         );
       case "section":
+        // Rótulo fino que separa as seções (ver displayRows). As ações ficam
+        // na coluna; sem ela, aqui.
         return (
-          <div className="flex items-baseline gap-2 px-4 pb-2 pt-5">
-            <span className="text-[12px] font-medium uppercase tracking-wide text-tyba-text-muted">
-              {t(SECTION_LABEL_KEY[row.scope])}
+          <div className="flex items-center justify-between gap-2 px-4 pb-1.5 pt-4">
+            <span className="tyba-label">
+              {t(SECTION_LABEL_KEY[row.scope])} · {row.count}
             </span>
-            <span className="font-mono text-[10px] text-tyba-text-faint">
-              {row.count}
-            </span>
-            <span className="flex-1" />
-            {sectionActions(row.scope)}
+            {!columnShown && sectionActions(row.scope)}
           </div>
         );
       case "file": {
@@ -936,7 +1059,7 @@ export function DiffView({
                 toggleFile(row.key, !row.collapsed);
               }
             }}
-            className="group/file flex w-full cursor-pointer items-center gap-2 tyba-divide-t bg-tyba-surface/60 px-4 py-2 text-left hover:bg-tyba-text/[.03]"
+            className="group/file flex w-full cursor-pointer items-center gap-2 shadow-[inset_0_1px_0_var(--tyba-line)] bg-tyba-surface/60 px-4 py-2 text-left hover:bg-tyba-text/[.03]"
           >
             {row.collapsed ? (
               <CaretRight size={11} className="shrink-0 text-tyba-text-faint" />
@@ -948,16 +1071,40 @@ export function DiffView({
             >
               {STATUS_LETTER[file.status]}
             </span>
-            <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-tyba-text">
+            <span className="min-w-0 truncate font-mono text-[12px] text-tyba-text">
               {file.old_path ? `${file.old_path} → ${file.path}` : file.path}
             </span>
+            <Numstat file={file} />
             {row.generated && (
               <span className="shrink-0 rounded-full bg-tyba-text/[.06] px-1.5 text-[9px] text-tyba-text-faint">
                 {t("diffGenerated")}
               </span>
             )}
+            <span className="flex-1" />
             {fileActions(row.scope, file)}
-            <Numstat file={file} />
+            <span
+              className="flex shrink-0 items-center gap-3.5 text-[11px] text-tyba-text-muted"
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => e.stopPropagation()}
+            >
+              {file.status !== "deleted" && (
+                <button
+                  onClick={() => openInEditor(file)}
+                  className="hover:text-tyba-text"
+                >
+                  {t("diffOpenInEditor")}
+                </button>
+              )}
+              <label className="flex cursor-pointer items-center gap-1.5 hover:text-tyba-text">
+                <input
+                  type="checkbox"
+                  checked={viewed.has(row.key)}
+                  onChange={() => toggleViewed(row.key)}
+                  className="accent-tyba-green"
+                />
+                {t("diffViewed")}
+              </label>
+            </span>
           </div>
         );
       }
@@ -972,9 +1119,9 @@ export function DiffView({
         const spans = tokens[row.hunkKey]?.[row.idx];
         return (
           <div
-            className={`group/line flex items-stretch font-mono text-[12px] leading-[20px] ${LINE_BG[row.line.kind]}`}
+            className={`group/line flex items-stretch font-mono text-[12.5px] leading-[21px] ${LINE_BG[row.line.kind]}`}
           >
-            <span className="relative w-12 shrink-0 select-none pr-2 text-right text-[10px] leading-[20px] text-tyba-text-faint">
+            <span className="relative w-10 shrink-0 select-none pr-2.5 text-right text-[12px] leading-[21px] text-tyba-text-ghost">
               <button
                 aria-label={t("diffCommentAdd")}
                 onClick={() => {
@@ -987,7 +1134,7 @@ export function DiffView({
               </button>
               {row.oldNo ?? ""}
             </span>
-            <span className="w-12 shrink-0 select-none pr-2 text-right text-[10px] leading-[20px] text-tyba-text-faint">
+            <span className="w-10 shrink-0 select-none pr-2.5 text-right text-[12px] leading-[21px] text-tyba-text-ghost">
               {row.newNo ?? ""}
             </span>
             <span
@@ -995,7 +1142,7 @@ export function DiffView({
             >
               {gutter.sign}
             </span>
-            <span className="min-w-0 flex-1 whitespace-pre pr-4 text-tyba-text/90">
+            <span className="min-w-0 flex-1 whitespace-pre pr-4">
               <LineText text={row.line.text} spans={spans} />
             </span>
           </div>
@@ -1014,7 +1161,7 @@ export function DiffView({
             <div
               className={`flex min-w-0 flex-1 items-stretch ${LINE_BG[entry.kind]}`}
             >
-              <span className="w-10 shrink-0 select-none pr-2 text-right text-[10px] leading-[20px] text-tyba-text-faint">
+              <span className="w-10 shrink-0 select-none pr-2.5 text-right text-[12px] leading-[21px] text-tyba-text-ghost">
                 {entry.no}
               </span>
               <span
@@ -1022,17 +1169,17 @@ export function DiffView({
               >
                 {gutter.sign}
               </span>
-              <span className="min-w-0 flex-1 truncate whitespace-pre pr-3 text-tyba-text/90">
+              <span className="min-w-0 flex-1 truncate whitespace-pre pr-3">
                 <LineText text={entry.text} spans={spans} />
               </span>
               {signKind === "left" && (
-                <span className="w-px shrink-0 bg-tyba-border" />
+                <span className="w-px shrink-0 bg-[var(--tyba-line)]" />
               )}
             </div>
           );
         };
         return (
-          <div className="flex font-mono text-[12px] leading-[20px]">
+          <div className="flex font-mono text-[12.5px] leading-[21px] text-tyba-text/90">
             {side(row.left, "left")}
             {side(row.right, "right")}
           </div>
@@ -1058,13 +1205,18 @@ export function DiffView({
             </div>
           );
         }
+        // Hunks deste arquivo a caminho: as linhas do diff em esqueleto, sem
+        // texto — a etapa do diff inteiro já está no topo.
+        if (row.label === "loading") {
+          return (
+            <div aria-hidden className="flex flex-col gap-1 px-16 py-2">
+              <LoadingSkeleton shape="lines" rows={3} />
+            </div>
+          );
+        }
         return (
           <div className="px-16 py-2 font-mono text-[11px] text-tyba-text-faint">
-            {row.label === "binary"
-              ? t("diffBinary")
-              : row.label === "loading"
-                ? t("diffLoading")
-                : t("diffNoChanges")}
+            {row.label === "binary" ? t("diffBinary") : t("diffNoChanges")}
           </div>
         );
       }
@@ -1074,74 +1226,97 @@ export function DiffView({
   return (
     <div
       ref={containerRef}
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-tyba-bg"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
     >
-      <header className="flex h-8 shrink-0 items-center gap-2 tyba-divide-b px-3">
-        <GitBranch size={13} className="shrink-0 text-tyba-green" />
-        <span className="min-w-0 truncate text-[12px] text-tyba-text">
-          {session.title}
+      {/* Mockup Diff: faixa de 40px, 12px. Na opção G ela é a própria folha,
+          separada do diff por fio. */}
+      <header className="flex h-10 shrink-0 items-center gap-3.5 shadow-[inset_0_-1px_0_var(--tyba-line)] px-4 text-[12px] text-tyba-text-muted">
+        {!asTab && (
+          <span className="flex min-w-0 shrink items-center gap-2">
+            <GitDiff size={13} className="shrink-0 text-tyba-violet" />
+            <span className="min-w-0 truncate text-tyba-text">{session.title}</span>
+            <span className="truncate font-mono text-[11px]">{branch}</span>
+          </span>
+        )}
+        <span className="flex min-w-0 shrink items-center gap-1.5 whitespace-nowrap">
+          {/* Sem worktree não há base congelada: o diff é contra o HEAD. */}
+          {!browseBranch && (
+            <span className="shrink-0">
+              {t(session.worktree ? "diffComparingBase" : "diffComparingHead")}
+            </span>
+          )}
+          <BranchPicker
+            sessionId={session.id}
+            browsing={browseBranch}
+            label={browseBranch ?? baseShort}
+            onBrowse={browseTo}
+            variant="base"
+          />
+          {!browseBranch && session.worktree && (
+            <span className="min-w-0 truncate text-tyba-text-faint">
+              {t("diffBaseFrozen")}
+            </span>
+          )}
         </span>
-        <span className="truncate font-mono text-[11px] text-tyba-text-muted">
-          {branch}
-        </span>
-        <BranchPicker
-          sessionId={session.id}
-          browsing={browseBranch}
-          label={
-            browseBranch ?? `${t("diffBase")} ${baseShort} ‥ HEAD`
-          }
-          onBrowse={browseTo}
-        />
         <div className="flex-1" />
-        <div className="flex items-center gap-0.5 rounded-[5px] border border-tyba-border p-0.5">
+        {diff && totals.files > 0 && (
+          <span className="shrink-0 whitespace-nowrap">
+            {t("diffFilesSummary", { count: totals.files })} ·{" "}
+            <span className="text-tyba-green">+{totals.insertions}</span>{" "}
+            <span className="text-tyba-red">−{totals.deletions}</span>
+          </span>
+        )}
+        <div className="tyba-segment items-center">
           <button
             aria-pressed={mode === "unified"}
             onClick={() => setMode("unified")}
-            className={`flex h-6 items-center gap-1.5 rounded-[3px] px-2 text-[11px] ${
+            className={`flex h-5 items-center rounded-[4px] px-2 text-[12px] ${
               mode === "unified"
-                ? "bg-tyba-text/[.06] text-tyba-text"
-                : "text-tyba-text-faint hover:text-tyba-text"
+                ? "tyba-pill-on text-tyba-text"
+                : "text-tyba-text-muted hover:text-tyba-text"
             }`}
           >
-            <Rows size={12} />
             {t("diffUnified")}
           </button>
           <button
             aria-pressed={mode === "split"}
             onClick={() => setMode("split")}
-            className={`flex h-6 items-center gap-1.5 rounded-[3px] px-2 text-[11px] ${
+            className={`flex h-5 items-center rounded-[4px] px-2 text-[12px] ${
               mode === "split"
-                ? "bg-tyba-text/[.06] text-tyba-text"
-                : "text-tyba-text-faint hover:text-tyba-text"
+                ? "tyba-pill-on text-tyba-text"
+                : "text-tyba-text-muted hover:text-tyba-text"
             }`}
           >
-            <SquareSplitHorizontal size={12} />
             {t("diffSplit")}
           </button>
         </div>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={expanded ? t("diffCollapse") : t("diffExpand")}
-          onClick={onToggleExpand}
-          className="size-6"
-        >
-          {expanded ? <ArrowsInSimple size={13} /> : <ArrowsOutSimple size={13} />}
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={t("diffClose")}
-          onClick={onClose}
-          className="size-6"
-        >
-          <X size={13} />
-        </Button>
+        {!asTab && (
+          <>
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label={expanded ? t("diffCollapse") : t("diffExpand")}
+              onClick={onToggleExpand}
+              className="size-6"
+            >
+              {expanded ? <ArrowsInSimple size={13} /> : <ArrowsOutSimple size={13} />}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label={t("diffClose")}
+              onClick={onClose}
+              className="size-6"
+            >
+              <X size={13} />
+            </Button>
+          </>
+        )}
       </header>
 
       {conflicts && !browseBranch && (
         <div
-          className={`flex shrink-0 items-start gap-2 tyba-divide-b px-3 py-2 ${
+          className={`flex shrink-0 items-start gap-2 shadow-[inset_0_-1px_0_var(--tyba-line)] px-3 py-2 ${
             conflicts.files.length > 0 ? "bg-tyba-red/[.06]" : "bg-tyba-amber/[.06]"
           }`}
         >
@@ -1287,10 +1462,15 @@ export function DiffView({
 
       <div className="flex min-h-0 flex-1">
         <aside
-          className={`w-64 shrink-0 flex-col overflow-y-auto tyba-divide-r px-2 py-2 ${
+          className={`w-[260px] shrink-0 flex-col overflow-y-auto shadow-[inset_-1px_0_0_var(--tyba-line)] p-2.5 ${
             expanded ? "flex" : "hidden xl:flex"
           }`}
         >
+          {progress.total > 0 && (
+            <span className="px-2.5 pb-2 pt-0.5 text-[11px] text-tyba-text-faint">
+              {t("diffViewedCount", progress)}
+            </span>
+          )}
           {diff && diff.commits.length > 0 && (
             <div className="flex flex-col gap-px">
               <span className="tyba-label px-2 pb-1 pt-1">
@@ -1310,6 +1490,11 @@ export function DiffView({
                   </span>
                 </div>
               ))}
+              {diff.commits_truncated && (
+                <span className="px-2 py-1 text-[11px] text-tyba-text-faint">
+                  {t("diffCommitsMore")}
+                </span>
+              )}
             </div>
           )}
           {diff && sidebarSection("committed", diff.files)}
@@ -1318,10 +1503,10 @@ export function DiffView({
         </aside>
 
         <main className="relative min-w-0 flex-1">
-          {stickyFile && (
+          {stickyFile && !single && (
             <button
               onClick={() => jumpTo(stickyFile.key)}
-              className="absolute inset-x-0 top-0 z-10 flex items-center gap-2 tyba-divide-b bg-tyba-bg/95 px-4 py-1.5 text-left backdrop-blur"
+              className="absolute inset-x-0 top-0 z-10 flex items-center gap-2 shadow-[inset_0_-1px_0_var(--tyba-line)] bg-tyba-paper-solid px-4 py-1.5 text-left"
             >
               <span
                 className={`w-3 shrink-0 text-center font-mono text-[10px] ${STATUS_COLOR[stickyFile.file.status]}`}
@@ -1334,13 +1519,22 @@ export function DiffView({
             </button>
           )}
           <div ref={scrollRef} className="h-full overflow-y-auto">
-            {loadError && (
+            {loadError && diff && (
               <div className="p-6 text-[12px] text-tyba-red">{loadError}</div>
             )}
-            {!diff && !loadError && (
-              <div className="p-6 font-mono text-[12px] text-tyba-text-faint">
-                {t("diffLoading")}
-              </div>
+            {!diff && (
+              <GitLoading
+                {...diffStep}
+                startedAt={diffAt}
+                error={loadError}
+                onRetry={() => {
+                  setLoadError(null);
+                  setDiffAt(Date.now());
+                  refresh();
+                }}
+                shape="diff"
+                rows={4}
+              />
             )}
             {diff &&
               diff.files.length === 0 &&
@@ -1378,7 +1572,7 @@ export function DiffView({
       </div>
 
       {stagedCount + unstagedCount > 0 && (
-        <div className="flex h-8 shrink-0 items-center gap-2 tyba-divide-t px-4">
+        <div className="flex h-8 shrink-0 items-center gap-2 shadow-[inset_0_1px_0_var(--tyba-line)] px-4">
           <GitCommit size={13} className="shrink-0 text-tyba-text-faint" />
           <input
             spellCheck={false}
@@ -1411,7 +1605,7 @@ export function DiffView({
                 ? t("diffCommitMsgPlaceholder")
                 : t("diffCommitStageFirst")
             }
-            className="h-6 min-w-0 flex-1 rounded-[4px] border border-tyba-border bg-black/20 px-2 font-mono text-[12px] text-tyba-text outline-none placeholder:text-tyba-text-faint focus:border-tyba-green/50"
+            className="h-7 min-w-0 flex-1 rounded-[6px] border border-tyba-border-field bg-tyba-sunken px-2.5 font-mono text-[12px] text-tyba-text outline-none placeholder:text-tyba-text-faint focus:border-tyba-green/50"
           />
           <Button
             variant="ghost"
@@ -1422,7 +1616,7 @@ export function DiffView({
             onClick={() => {
               setSuggesting(true);
               setActionError(null);
-              suggestCommitMessage(session.id, suggestAgent)
+              suggestCommitMessage(session.id, suggestAgent, i18n.language)
                 .then(setCommitMsg)
                 .catch((e) => setActionError(translateError(e, t)))
                 .finally(() => setSuggesting(false));
@@ -1456,73 +1650,75 @@ export function DiffView({
         </div>
       )}
 
-      {browseBranch === null && (
-      <div className="max-h-[45%] shrink-0 overflow-y-auto">
-        <DeliverySection
-          session={session}
-          hasUncommittedWork={
-            (diff?.staged_files.length ?? 0) > 0 ||
-            (diff?.unstaged_files.length ?? 0) > 0
-          }
-          aheadCount={diff?.commits.length ?? 0}
-          isWorktree={Boolean(session.worktree)}
-          onSendToAgent={onSendToAgent}
-          onResolveConflicts={onResolveConflicts}
-          onClose={onClose}
-        />
-      </div>
-      )}
-
-      <footer className="flex h-6 shrink-0 items-center gap-3 tyba-divide-t px-4 font-mono text-[11px] text-tyba-text-muted">
-        <GitBranch size={12} className="shrink-0" />
-        <span>
-          {browseBranch
-            ? t("branchExploring", { branch: browseBranch })
-            : t("diffAhead", { count: diff?.commits.length ?? 0 })}
-        </span>
-        <span className="text-tyba-text-faint">·</span>
-        <span className={stagedCount + unstagedCount > 0 ? "text-tyba-amber" : ""}>
-          {browseBranch
-            ? t("diffAhead", { count: diff?.commits.length ?? 0 })
-            : stagedCount + unstagedCount > 0
-              ? t("diffDirty")
-              : t("diffClean")}
-        </span>
-        <div className="flex-1" />
-        {actionError && (
-          <span className="max-w-md truncate text-tyba-red" title={actionError}>
-            {actionError}
-          </span>
-        )}
-        {pushedInfo !== null && !actionError && (
-          <span className="max-w-md truncate text-tyba-green">
-            {t("diffPushed")}
-          </span>
-        )}
-        {sendState === "sent" && commentList.length === 0 && (
-          <span className="text-tyba-green">{t("diffCommentsSent")}</span>
-        )}
-        {sendError && <span className="max-w-md truncate text-tyba-red">{sendError}</span>}
-        {commentList.length > 0 && (
+      {(() => {
+        const ahead = diff?.commits.length ?? 0;
+        const dirty = stagedCount + unstagedCount > 0;
+        // Esquerda da barra: com comentário, o envio ao agente (mockup);
+        // sem, o estado do worktree. Mensagens de ação ficam junto.
+        const leading = (
+          <>
+            {commentList.length > 0 ? (
+              <>
+                <Button
+                  size="sm"
+                  className="h-auto shrink-0 gap-1.5 rounded-[6px] bg-tyba-violet px-3.5 py-1.5 text-[12px] font-normal text-white hover:bg-tyba-violet/90"
+                  disabled={sendState === "sending"}
+                  onClick={() => void sendToAgent()}
+                >
+                  {sendState === "sending"
+                    ? t("diffCommentsSending")
+                    : t("diffCommentsSend", { count: commentList.length })}
+                </Button>
+                <span className="truncate text-[11px] text-tyba-text-faint">
+                  {t("diffSendHint", { agent: suggestAgent })}
+                </span>
+              </>
+            ) : (
+              <span className="flex min-w-0 items-center gap-2 truncate font-mono text-[11px] text-tyba-text-muted">
+                <GitBranch size={12} className="shrink-0" />
+                {browseBranch
+                  ? t("branchExploring", { branch: browseBranch })
+                  : t("diffAhead", { count: ahead })}
+                <span className="text-tyba-text-faint">·</span>
+                <span className={dirty ? "text-tyba-amber" : ""}>
+                  {browseBranch
+                    ? t("diffAhead", { count: ahead })
+                    : dirty
+                      ? t("diffDirty")
+                      : t("diffClean")}
+                </span>
+              </span>
+            )}
+            {actionError && (
+              <span className="min-w-0 truncate text-[11px] text-tyba-red" title={actionError}>
+                {actionError}
+              </span>
+            )}
+            {pushedInfo !== null && !actionError && (
+              <span className="truncate text-[11px] text-tyba-green">{t("diffPushed")}</span>
+            )}
+            {sendState === "sent" && commentList.length === 0 && (
+              <span className="text-[11px] text-tyba-green">{t("diffCommentsSent")}</span>
+            )}
+            {sendError && (
+              <span className="min-w-0 truncate text-[11px] text-tyba-red">{sendError}</span>
+            )}
+          </>
+        );
+        const push = browseBranch === null && ahead > 0 && (
           <Button
+            variant="ghost"
             size="sm"
-            className="h-6 gap-1.5 px-2.5 text-[11px]"
-            disabled={sendState === "sending"}
-            onClick={() => void sendToAgent()}
-          >
-            <PaperPlaneTilt size={12} />
-            {sendState === "sending"
-              ? t("diffCommentsSending")
-              : t("diffCommentsSend", { count: commentList.length })}
-          </Button>
-        )}
-        {browseBranch === null && (diff?.commits.length ?? 0) > 0 && (
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-6 gap-1.5 px-2.5 text-[11px]"
+            className="h-auto shrink-0 gap-1.5 rounded-[6px] border border-tyba-border-strong bg-transparent px-3 py-[5px] text-[12px] font-normal text-tyba-text-muted hover:bg-transparent hover:text-tyba-text"
             disabled={busy !== null}
-            onClick={() =>
+            onClick={async () => {
+              // Push é vermelho: confirmação toda vez, como na tela de Git.
+              const ok = await requestConfirm({
+                title: t("gitScreenPushConfirm", { branch: branch || "HEAD" }),
+                detail: t("gitScreenPushConfirmDetail"),
+                confirmLabel: t("gitScreenPush"),
+              });
+              if (!ok) return;
               void gitAction(async () => {
                 const info = await worktreePush(session.id);
                 setPushedInfo(info);
@@ -1530,14 +1726,46 @@ export function DiffView({
                   () => setPushedInfo((cur) => (cur === info ? null : cur)),
                   5000,
                 );
-              }, "push")
-            }
+              }, "push");
+            }}
           >
             <UploadSimple size={12} />
             {busy === "push" ? t("diffPushing") : t("diffPush")}
           </Button>
-        )}
-      </footer>
+        );
+        return browseBranch === null ? (
+          <div className="max-h-[45%] shrink-0 overflow-y-auto">
+            <DeliverySection
+              session={session}
+              hasUncommittedWork={dirty}
+              aheadCount={ahead}
+              isWorktree={Boolean(session.worktree)}
+              onSendToAgent={onSendToAgent}
+              onResolveConflicts={onResolveConflicts}
+              onClose={onClose}
+              leading={leading}
+              trailing={push}
+            />
+          </div>
+        ) : (
+          <div className="flex shrink-0 items-center gap-2.5 shadow-[inset_0_1px_0_var(--tyba-line)] px-4 py-3">
+            {leading}
+          </div>
+        );
+      })()}
     </div>
   );
+}
+
+function useMinWidth(px: number): boolean {
+  const query = `(min-width: ${px}px)`;
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const media = window.matchMedia(query);
+    const onChange = () => setMatches(media.matches);
+    onChange();
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, [query]);
+  return matches;
 }

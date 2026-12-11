@@ -3,7 +3,7 @@ title: "Commit and push"
 description: "The commit bar in the review panel, the agent's message suggestion, and the two things push refuses."
 ---
 
-Commit and push live in the review panel, after the diff — in the order you read, not the order git executes. And both run **through TYBA, outside the jail**: the agent's session never had network credentials.
+Commit and push live in the review panel, after the diff — in the order you read, not the order git executes. And both run **through TYBA**, when you click.
 
 ## The commit bar
 
@@ -22,7 +22,7 @@ It only exists when something is staged or modified. If it's gone, the worktree 
 Only what is staged goes into the commit — it is plain `git commit -m`. An empty message is refused before it touches git.
 
 <Note>
-**There is no** amend, no sign-off option, no `--no-verify`, and no multi-line message: the field is a single line.
+**There is no** amend, no sign-off option, no `--no-verify`, and no multi-line message: the field is a single line. (The Git screen's **Changes** section has its own commit bar, with amend.)
 </Note>
 
 ## Suggest the message
@@ -43,7 +43,7 @@ The `✦` button next to the field sends the **staged diff** to a headless agent
   </Tab>
 </Tabs>
 
-The prompt asks for a single line, in **conventional commits** (`type(scope): summary`), in Portuguese. From the answer, TYBA takes the first non-empty line and strips surrounding quotes and backticks — if the agent decides to explain itself, the explanation is thrown away.
+The prompt asks for a single line, in **conventional commits** (`type(scope): summary`), in the interface language: Portuguese with the UI in Portuguese, English with any other. From the answer, TYBA takes the first non-empty line and strips surrounding quotes and backticks — if the agent decides to explain itself, the explanation is thrown away.
 
 | Detail | Value |
 | --- | --- |
@@ -57,10 +57,10 @@ The prompt asks for a single line, in **conventional commits** (`type(scope): su
 
 ### Which agent answers
 
-The one in **Settings → Preferences → Review agent**. And there is a catch here:
+The one in **Settings → Agents → Diff review → Who gets your comments**. And there is a catch here:
 
 <Note>
-The suggestion only accepts `claude` or `codex`. If your review agent is a **custom command**, the suggestion falls back to **`claude`** — not to your command. The core refuses any other name before executing anything.
+The suggestion only accepts `claude` or `codex`. If your review agent is **Other**, the suggestion falls back to **`claude`** — not to your command. The core refuses any other name before executing anything.
 </Note>
 
 ## Push
@@ -78,7 +78,7 @@ No dialog, no picking a remote, no picking a branch. `origin` and the branch the
 <Warning>
 **`main` and `master` are refused by the core, always.** It does not matter who clicked: the check is on the current branch, not on who asked.
 
-On the agent's side the same rule is even harder — `git push origin main` [never even becomes an approval request](/en/security/risk-classification#what-never-even-gets-asked).
+On the agent's side the same applies: a `git push origin main` it makes is [refused without asking](/en/security/risk-classification#what-never-even-gets-asked), by the `pre-push` hook.
 </Warning>
 
 **Detached HEAD** is refused too: with no branch, there is nothing to do with `-u`.
@@ -89,7 +89,7 @@ On the agent's side the same rule is even harder — `git push origin main` [nev
 | --- | --- |
 | **Force push** | Does not exist. No option, no checkbox. |
 | **Picking a remote** | Does not exist. It is `origin`. |
-| **Pull / rebase in the panel** | Does not exist. There is `fetch` in the branch selector, and that's it. |
+| **Pull / rebase in the panel** | Does not exist. There is `fetch` in the branch selector, and that's it. Fetch, pull (fast-forward only) and push with a confirmation live in the Git screen's header. |
 | **Push without having committed** | The button doesn't even appear. |
 
 ## See also
@@ -104,7 +104,7 @@ On the agent's side the same rule is even harder — `git push origin main` [nev
   <Card title="Local merge" icon="git-merge" href="/en/review/local-merge">
     When the destination is the base branch, not the remote.
   </Card>
-  <Card title="Risk classification" icon="shield" href="/en/security/risk-classification">
-    Why the agent has no network credentials.
+  <Card title="The guardrail" icon="shield" href="/en/security/risk-classification">
+    The push the agent doesn't make.
   </Card>
 </CardGroup>

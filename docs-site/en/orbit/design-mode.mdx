@@ -1,0 +1,68 @@
+---
+title: "Design Mode"
+description: "Mark the Browser node's page (an element, a box, an arrow, a text) and send the clip with your notes to the agent."
+---
+
+"That button is misaligned" is easy to see and tedious to describe. In Design Mode you point at the page itself, write a note on each mark and send it all to the agent at once: an image with the marks drawn on it and the text of each one.
+
+{/* PRINT: orbit-design-mode — a Browser node in Design Mode over http://localhost:3000/checkout, *page paused at 14:32*, three marks (a "Pay" button element, a box and an arrow) with their notes in the list beside it and the **Send to agent** button
+<Frame>![A Browser node in Design Mode with three marks](/images/v2/orbit-design-mode.png)</Frame> */}
+
+## Enter
+
+Select a **Browser** node with the page open and press `⌘⇧D` (`Ctrl+Shift+D` on Windows and Linux), or click **Mark** on the node.
+
+The page **pauses**: TYBA takes a screenshot and you mark on top of it. The node shows *"page paused at 14:32"* until you exit. That's why Design Mode needs the system's native browser, and doesn't open without a loaded page or with a refused address.
+
+## Mark
+
+| Tool | Key | Marks |
+| --- | --- | --- |
+| **Element** | `E` | The clicked element, with its type, name and selector. |
+| **Box** | `C` | A dragged area. |
+| **Arrow** | `S` | An arrow to an element or a point. |
+| **Text** | `T` | A loose note at a point on the page. |
+
+Each mark gets a note (up to 300 characters). Up to **9 marks** per clip.
+
+| Key | What it does |
+| --- | --- |
+| `1`…`9` | Chooses the mark. |
+| `⌫` | Deletes the chosen mark. |
+| `⌘Z` / `Ctrl+Z` | Undo. |
+| `⌘↵` / `Ctrl+↵` | **Send to agent**. |
+| `Esc` | Exits. With marks, it asks first: **Discard** or **Keep marking**. |
+
+Marks aren't saved: they only live while you're in the mode.
+
+## Send
+
+**Send to agent** puts the clip in the target's [composer](/en/orbit/composer) (*"clip in …'s draft"*). You still write the request and send it from there.
+
+The default target is the agent that controls the browser (the last one to use the page). Without one, the first connected by **controls**; without any, the last agent you wrote to; otherwise you pick in **To**. Changing the target in **To** takes the clip along.
+
+The clip has two parts:
+
+- **the image** of the visible page, with the marks drawn on it. Above 8 MB, TYBA offers to send **only the marked area**;
+- **the text**: the url, and each element's type, name and selector, with your notes.
+
+The image is written to `<graph folder>/.tyba/recortes/` only at send time, with a `.gitignore` that keeps it out of git.
+
+<Note>
+Only Claude Code receives the image. Codex and OpenCode get only the notes, and the composer warns: *"… can't see images: only the notes go"*.
+</Note>
+
+## What never shows in the image
+
+Password fields, card data, one-time codes and any value redaction catches come out **covered** in the image, and redacted in the text. A frame from another origin is covered entirely. If the page's visible text has something sensitive, the composer warns before sending.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Composer" icon="message-square" href="/en/orbit/composer">
+    Where the clip lands and where it's sent from.
+  </Card>
+  <Card title="Orbit" icon="orbit" href="/en/orbit/overview">
+    The Browser node and the other nodes.
+  </Card>
+</CardGroup>

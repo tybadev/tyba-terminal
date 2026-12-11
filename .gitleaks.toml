@@ -14,8 +14,20 @@ regexes = [
   '''gh[pousr]_(abcdefghijklmnopqrstuvwxyz|ABCDEFGHIJKLMNOPQRSTUVWXYZ)0123456789''',
   '''glpat-abcdefghij1234567890''',
   '''AKIAIOSFODNN7EXAMPLE''',
+  # Chave AWS falsa dos testes do compositor do Orbit (src-tauri/src/orbit/compose.rs):
+  # só o alfabeto em sequência, não uma chave.
+  '''AKIAABCDEFGHIJKLMNOP''',
   '''sk-abcdef1234567890ABCDEFghijkl''',
   '''sk-abcdefghij0123456789ABCD''',
   '''abc123def456''',
   '''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.''',
+  # Chave PEM falsa dos testes da CLI (src-tauri/src/cli/tests.rs): o corpo é a
+  # constante FAKE_KEY_BODY ("FAKEFAKE…" em base64), não uma chave.
+  '''PRIVATE KEY-----",\s*FAKE_KEY_BODY,''',
+  # Token falso dos testes de eventos da CLI (src-tauri/src/cli/tests.rs): o
+  # corpo é só "FAKE" repetido, não uma chave.
+  '''sk-ant-api03-(FAKE)+''',
+  # Teste de corte do hook remoto (crates/tyba-ptyd/src/hook.rs, commit 22e19fe5):
+  # o achado é só o cabeçalho literal num assert_eq!, sem corpo de chave.
+  '''-----BEGIN PRIVATE KEY-----"\);''',
 ]

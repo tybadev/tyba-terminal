@@ -3,19 +3,23 @@
 // só serialização de intenções e subscrição de eventos.
 
 import { invoke } from "@tauri-apps/api/core";
+import type { ShellBoot } from "./loading";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import type { MenuSpec } from "./appMenu";
+import type { QueueState } from "./promptQueue";
 
 export type SessionId = string;
 
 export type SessionKind =
   | { type: "shell" }
-  | { type: "agent"; runner: "claude_code" | "codex" | { custom: string } }
+  | { type: "agent"; runner: AgentRunner }
   | { type: "ssh"; host_id: string }
+  /** Sessão no daemon do TYBA de um host SSH (R2): o PTY mora lá. */
+  | { type: "remote"; host_id: string }
   | { type: "container"; host_id: string | null; container_id: string };
 
-export type AwaitingReason = "approval" | "reply";
+export type AwaitingReason = "approval" | "reply" | "native_prompt";
 
 export type SessionStatus =
   | { state: "running" }
@@ -53,6 +57,15 @@ export interface CanoFailure {
   detail: string;
 }
 
+/**
+ * A instalação do agente do TYBA que o connect de uma aba de host faz quando
+ * ele falta (quadro S5). Espelha `RemoteInstall` do core; `detail` já
+ * redigido, vazio quando não há texto do host.
+ */
+export type RemoteInstall =
+  | { state: "installing" }
+  | { state: "failed"; detail: string };
+
 /** O que a tela sugere. Espelha `ObservedState` do core. */
 export type ObservedState = "running" | "awaiting_input" | "idle";
 
@@ -67,6 +80,29 @@ export type ObservedState = "running" | "awaiting_input" | "idle";
 export interface ObservedAgent {
   agent: string;
   state: ObservedState | null;
+  /**
+   * Do que está esperando, quando o próprio programa diz (OSC 7501 `kind=`).
+   * Ausente no palpite de tela. Espelha `ObservedWait` do core.
+   */
+  kind?: ObservedWait;
+}
+
+export type ObservedWait = "permission" | "question" | "auth";
+
+/**
+ * O agente de uma aba de host, pelo hook do servidor (SSH fase 2). Espelha
+ * `RemoteAgent` do core: fato de hook, à parte do palpite de tela
+ * (`observed`) e do status do processo (`status`). Só memória no core.
+ */
+export interface RemoteAgent {
+  /** Os mesmos estados e motivos do local. */
+  status: SessionStatus;
+  /** A ferramenta do pedido de permissão aberto; só o nome. */
+  tool_name: string | null;
+  subagents_working: boolean;
+  note: string | null;
+  /** O turno acabou e o dono ainda não viu a aba ("concluído"). */
+  unseen: boolean;
 }
 
 export interface Session {
@@ -86,6 +122,68 @@ export interface Session {
   agent_conversation_id?: string | null;
   /** Nunca vem do banco: é derivado da tela de agora. */
   observed?: ObservedAgent | null;
+  /** Só na aba de host com o claude aberto pelo TYBA: o estado que o hook
+   * do servidor mandou. Nunca vem do banco. */
+  remote_agent?: RemoteAgent | null;
+  /** S5: só na aba de host, enquanto o connect instala o agente ou depois
+   * de falhar. Nunca vem do banco. */
+  remote_install?: RemoteInstall | null;
+  /** Modelo ativo que o agente declarou no último hook do fio principal.
+   * Só em memória no core: ausente depois de reiniciar o app. */
+  agent_model?: string | null;
+  /** Nota curta do que o agente faz além do status (ex.: "compactando
+   * contexto"). Só em memória no core. */
+  status_note?: string | null;
+  /** A sessão está rodando só porque há subagente trabalhando (o turno do
+   * orquestrador acabou). Decidido pelo core; só em memória. */
+  subagents_working?: boolean;
+  /** O que o `statusLine` do Claude reportou. Só memória no core. */
+  agent_usage?: AgentUsage | null;
+  /** Resumo do último turno que terminou. Continua enquanto o turno seguinte
+   * roda; o core troca quando ele acaba. Só memória no core. */
+  last_turn?: TurnDigest | null;
+  /** Há um turno aberto: o prompt chegou e o resumo dele ainda não. Só
+   * memória no core. */
+  turn_open?: boolean;
+  /** Quando o turno aberto começou (ms desde a época). Anda com
+   * `turn_open`; o front só conta o tempo a partir dele. Só memória no core. */
+  turn_started_at_ms?: number | null;
+  /** O prompt do turno aberto, redigido e cortado pelo core. */
+  turn_prompt?: string | null;
+  /** O dono pausou o agente (SIGSTOP no core): desde quando. */
+  paused_at_ms?: number | null;
+  /** Quanto do turno aberto já ficou pausado, sem a pausa de agora. */
+  paused_ms?: number;
+  /** Desde quando a sessão espera o dono; ausente fora disso. */
+  waiting_since_ms?: number | null;
+  /** Shell restaurado com uma conversa do Claude que ainda dá para retomar.
+   * Decidido pelo core no boot; só em memória. */
+  shell_resume_offer?: boolean;
+  /** Sobe quando o core reabre uma sessão encerrada no mesmo id (o "Abrir"
+   * de uma de host desanexada). Só ela deixa a tela trocar o "encerrada"
+   * pelo vivo. */
+  epoch?: number;
+}
+
+export interface RateWindow {
+  pct: number;
+  /** Epoch em segundos. */
+  resets_at?: number | null;
+}
+
+/** Espelha `agent::usage::AgentUsage`: só números e o nome do modelo. */
+export interface AgentUsage {
+  model?: string | null;
+  context_pct?: number | null;
+  context_window_size?: number | null;
+  tokens_in?: number | null;
+  tokens_out?: number | null;
+  cost_usd?: number | null;
+  duration_ms?: number | null;
+  lines_added?: number | null;
+  lines_removed?: number | null;
+  rate_5h?: RateWindow | null;
+  rate_7d?: RateWindow | null;
 }
 
 export interface CreateSessionOpts {
@@ -96,16 +194,16 @@ export interface CreateSessionOpts {
   rows: number;
   worktree_task?: string;
   /** Agente na pasta de `cwd`, que já existe (review, conflitos), em vez de num
-   * worktree novo. Sandbox e gate de aprovação continuam valendo. */
+   * worktree novo. O claude sobe como o digitado: a permissão é do prompt
+   * dele, e o TYBA só observa. */
   attach_existing?: boolean;
   /** Id do shell escolhido no picker (ver `listShells`). Ausente = default do OS. */
   shell?: string;
   /** Split de shell: o core abre no cwd vivo desta sessão (lido do kernel). */
   inherit_cwd_from?: SessionId;
-  /** A sessão de agente nasce pelo gate (reabrir um shell-agent gerenciado),
-   * não por review, resolução de conflito ou clique manual. Controla se a
-   * aba se recolhe sozinha quando o agente sai depois de trabalhar. */
-  opened_by_gate?: boolean;
+  /** "Comando do agente" das Configurações, cru: o core divide em argv (sem
+   * shell) e valida os argumentos. */
+  agent_command?: string;
 }
 
 /** Um shell disponível para abrir uma sessão (ver `listShells`). */
@@ -115,6 +213,13 @@ export interface ShellOption {
   program: string;
   args: string[];
 }
+
+/** Pausa (SIGSTOP) ou retoma o agente da sessão. Só Unix. */
+export const agentPause = (id: SessionId, paused: boolean) =>
+  invoke<void>("agent_pause", { id, paused });
+
+/** Encerra o turno do agente como o dono faria (Esc), sem matar a sessão. */
+export const agentStopTurn = (id: SessionId) => invoke<void>("agent_stop_turn", { id });
 
 export const listShells = () => invoke<ShellOption[]>("list_shells");
 
@@ -166,6 +271,49 @@ export interface FileDiff {
   deletions: number | null;
 }
 
+/** Espelha `agent::turn::TurnCounts`: o que do resumo do turno vai para o
+ * histórico de notificações. Só números. */
+export interface TurnCounts {
+  seq: number;
+  /** `null`: o turno não foi medido (sem git, ou o snapshot falhou). */
+  files: number | null;
+  insertions: number;
+  deletions: number;
+  duration_ms: number;
+  cost_usd: number | null;
+}
+
+/** Espelha `agent::turn::TurnDigest`: o que mudou na pasta entre o prompt e o
+ * fim do turno. Só caminhos e contagens, nunca conteúdo. */
+export interface TurnDigest {
+  /** Ordem dos turnos da sessão; o core nunca troca um resumo por outro de
+   * `seq` menor. */
+  seq: number;
+  outcome: "completed" | "failed" | "interrupted";
+  /** Motivo da falha, só com `outcome === "failed"`. */
+  failure: string | null;
+  started_at_ms: number;
+  ended_at_ms: number;
+  duration_ms: number;
+  /** Redigido e cortado pelo core. */
+  prompt: string | null;
+  /** `no_repo`: a pasta não é um repositório git. `unavailable`: é, mas o
+   * snapshot falhou ou estourou o teto. Nos dois só há duração e custo. */
+  diff: "ok" | "no_repo" | "unavailable";
+  /** Ordenada por caminho e cortada pelo core (200); `files_total` é o
+   * número real. */
+  files: FileDiff[];
+  files_total: number;
+  /** Totais de todos os arquivos, não só dos listados. */
+  insertions: number;
+  deletions: number;
+  commits: number;
+  /** Custo e tokens do turno; `null` quando o agente não reporta uso. O core
+   * reemite o resumo quando o custo do fim do turno chega. */
+  cost_usd: number | null;
+  tokens: number | null;
+}
+
 export interface CommitInfo {
   sha: string;
   subject: string;
@@ -179,6 +327,10 @@ export interface SessionDiff {
   files: FileDiff[];
   staged_files: FileDiff[];
   unstaged_files: FileDiff[];
+  /** Quais de `unstaged_files` são untracked (`ls-files --others`). */
+  untracked: string[];
+  /** `commits` parou no teto do core: o range tem mais. */
+  commits_truncated: boolean;
 }
 
 export type DiffScope = "committed" | "staged" | "unstaged";
@@ -216,8 +368,11 @@ export const sessionCheckout = (
   isRemote: boolean,
 ) => invoke<void>("session_checkout", { id, branch, isRemote });
 
-export const suggestCommitMessage = (id: SessionId, agent: string) =>
-  invoke<string>("suggest_commit_message", { id, agent });
+export const suggestCommitMessage = (
+  id: SessionId,
+  agent: string,
+  lang: string,
+) => invoke<string>("suggest_commit_message", { id, agent, lang });
 
 export interface DiffLine {
   kind: "context" | "add" | "del";
@@ -241,6 +396,35 @@ export interface FileHunks {
 export const openDiffTab = (id: SessionId) =>
   invoke<void>("open_diff_tab", { id });
 
+/** Painel Git da sessão no slot lateral único (`side_view = "git:<id>"`). */
+export const openGitPanel = (id: SessionId) =>
+  invoke<void>("open_git_panel", { id });
+
+/** Painel Histórico da sessão no slot lateral único (`side_view = "history:<id>"`). */
+export const openHistoryPanel = (id: SessionId) =>
+  invoke<void>("open_history_panel", { id });
+
+/** Uma execução gravada (espelha `history::HistoryRun`). */
+export interface HistoryRun {
+  command: string;
+  cwd: string | null;
+  exit_code: number | null;
+  started_at_ms: number;
+  duration_ms: number | null;
+}
+
+/** Execuções mais recentes primeiro; `repo` amplia da sessão para o repo dela. */
+export const historyRuns = (
+  sessionId: SessionId,
+  repo: boolean,
+  query: string,
+  limit: number,
+) => invoke<HistoryRun[]>("history_runs", { sessionId, repo, query, limit });
+
+/** Painel Docker da sessão no slot lateral único (`side_view = "docker:<id>"`). */
+export const openDockerPanel = (id: SessionId) =>
+  invoke<void>("open_docker_panel", { id });
+
 export interface SessionGitStatus {
   root: string;
   branch: string | null;
@@ -261,6 +445,35 @@ export const worktreeDiscard = (id: SessionId, paths: string[]) =>
 
 export const worktreeCommit = (id: SessionId, message: string) =>
   invoke<void>("worktree_commit", { id, message });
+
+/** Amend do último commit. O core recusa se o HEAD já está no upstream
+ *  (reescrever história publicada). */
+export const worktreeCommitAmend = (id: SessionId, message: string) =>
+  invoke<void>("worktree_commit_amend", { id, message });
+
+/** `git pull --ff-only`; devolve quantos commits entraram (0 = já em dia). */
+export const worktreePull = (id: SessionId) =>
+  invoke<number>("worktree_pull", { id });
+
+export type HunkAction = "stage" | "unstage" | "discard";
+
+/**
+ * Age num trecho só. `hunkIndex` e `header` vêm do `sessionDiffHunks` do
+ * mesmo `scope`; o core recalcula o diff e recusa se o trecho mudou
+ * (`header` diferente). stage/discard valem para "unstaged"; unstage para "staged".
+ */
+export const worktreeHunkAction = (
+  id: SessionId,
+  path: string,
+  scope: DiffScope,
+  hunkIndex: number,
+  header: string,
+  action: HunkAction,
+) => invoke<void>("worktree_hunk_action", { id, path, scope, hunkIndex, header, action });
+
+/** Cria branch apontando para `at` (sha); não troca de branch. */
+export const repoBranchCreate = (id: SessionId, name: string, at: string) =>
+  invoke<void>("repo_branch_create", { id, name, at });
 
 export const worktreePush = (id: SessionId) =>
   invoke<string>("worktree_push", { id });
@@ -308,6 +521,19 @@ export const sessionFetch = (id: SessionId) =>
 
 export const sessionBranchDiff = (id: SessionId, branch: string) =>
   invoke<SessionDiff>("session_branch_diff", { id, branch });
+
+/** "Ver diff do turno": todos os arquivos do turno `seq`, só enquanto ele for
+ * o último que fechou. */
+export const sessionTurnDiff = (id: SessionId, seq: number) =>
+  invoke<FileDiff[]>("session_turn_diff", { id, seq });
+
+export const sessionTurnHunks = (
+  id: SessionId,
+  seq: number,
+  path: string,
+  oldPath?: string | null,
+) =>
+  invoke<FileHunks>("session_turn_hunks", { id, seq, path, oldPath: oldPath ?? null });
 
 export const sessionBranchHunks = (
   id: SessionId,
@@ -392,6 +618,247 @@ export const forgePrForSession = (id: SessionId) =>
 export const forgePrList = (id: SessionId) =>
   invoke<PullRequest[]>("forge_pr_list", { id });
 
+// --- PRs ricos (git completo, fatias 3–4: só leitura) ----------------------
+// Todo texto que vem da forja (título, corpo, comentário, nome) é entrada não
+// confiável: a UI renderiza como texto, nunca como HTML.
+
+export type PrFilter = "open" | "mine" | "review" | "closed";
+export type PrState = "open" | "draft" | "merged" | "closed";
+export type PrReviewDecision = "approved" | "changes_requested" | "review_required";
+export type PrCheckStatus = "success" | "failure" | "pending" | "skipped";
+
+export interface PrCiSummary {
+  passed: number;
+  failed: number;
+  pending: number;
+  total: number;
+}
+
+/** Sessão do TYBA que trabalha na branch do PR (worktree com a mesma branch). */
+export interface PrSessionLink {
+  session: SessionId;
+  title: string;
+  /** "claude" | "codex" quando a sessão é de agente; `null` se é shell. */
+  agent: string | null;
+}
+
+export interface PrListItem {
+  number: number;
+  title: string;
+  url: string;
+  state: PrState;
+  author: string;
+  author_name: string | null;
+  head: string;
+  base: string;
+  updated_at: string;
+  merged_at: string | null;
+  merged_by: string | null;
+  ci: PrCiSummary;
+  review: PrReviewDecision | null;
+  approvals: number;
+  /** Alguém pediu revisão do usuário logado no `gh`. */
+  review_requested: boolean;
+  comments: number;
+  additions: number;
+  deletions: number;
+  /** PR vindo de fork (`isCrossRepository`): nunca ligado a sessão. */
+  cross_repo: boolean;
+  session: PrSessionLink | null;
+}
+
+export interface PrPage {
+  /** Itens do filtro pedido; em "open", rascunhos inclusos. */
+  items: PrListItem[];
+  /** Mesclados recentemente (até 5); só vem no filtro "open". */
+  recent_merged: PrListItem[];
+  counts: { open: number; mine: number; review: number; draft: number };
+  /** A lista bateu no `limit` pedido: há mais PRs (a UI oferece "carregar mais"
+   *  e mostra as contagens como "N+"). */
+  capped: boolean;
+  /** `owner/repo`. */
+  repo: string;
+  forge: ForgeKind;
+  /** ISO; quando o core buscou (o cache pode devolver algo de antes). */
+  fetched_at: string;
+  /** Limite da API baixo: a revalidação automática parou até `reset_at`. */
+  rate_limit: ForgeRateLimit | null;
+}
+
+/** Balde de limite da API do GitHub (`core` = REST, `graphql`). */
+export interface ForgeRateLimit {
+  resource: string;
+  /** `0` = limite desconhecido (erro de limite sem os cabeçalhos). */
+  limit: number;
+  remaining: number;
+  /** ISO (UTC). */
+  reset_at: string;
+}
+
+/**
+ * Revalidação em segundo plano (stale-while-revalidate) achou dado novo:
+ * quem mostra `repo` relê pelo cache (`fresh: false`). `number` nulo é a
+ * lista; com número, o detalhe daquele PR.
+ */
+export interface ForgeChange {
+  repo: string;
+  number: number | null;
+}
+
+export const EVENT_FORGE_CHANGED = "forge://changed";
+
+export const onForgeChanged = (handler: (change: ForgeChange) => void): Promise<UnlistenFn> =>
+  listen<ForgeChange>(EVENT_FORGE_CHANGED, (e) => handler(e.payload));
+
+export interface PrCommit {
+  sha: string;
+  subject: string;
+  author: string;
+  authored_at: string;
+}
+
+export interface PrFile {
+  path: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface PrCheck {
+  name: string;
+  /** Nome do workflow (GitHub Actions) quando houver. */
+  workflow: string | null;
+  status: PrCheckStatus;
+  started_at: string | null;
+  completed_at: string | null;
+  url: string | null;
+}
+
+export interface PrReview {
+  author: string;
+  /** Nome do perfil (só usuário tem): as iniciais do avatar. */
+  author_name: string | null;
+  state: "approved" | "changes_requested" | "commented" | "dismissed" | "pending";
+  submitted_at: string | null;
+  body: string;
+  commit: string | null;
+}
+
+export interface PrThreadComment {
+  author: string;
+  body: string;
+  created_at: string;
+}
+
+/** Comentário em linha (thread de revisão), com o trecho do diff. */
+export interface PrThread {
+  path: string;
+  line: number | null;
+  diff_hunk: string;
+  comments: PrThreadComment[];
+}
+
+export interface PrDetail {
+  number: number;
+  title: string;
+  url: string;
+  state: PrState;
+  author: string;
+  /** Nome do perfil do autor (só usuário tem): as iniciais do avatar. */
+  author_name: string | null;
+  head: string;
+  base: string;
+  /** SHA do head quando o core buscou: o merge e a revisão só valem para ele. */
+  head_sha: string;
+  created_at: string;
+  body: string;
+  additions: number;
+  deletions: number;
+  changed_files: number;
+  /** Total de commits do PR; `commits` pode trazer só os 100 últimos. */
+  commits_total: number;
+  commits: PrCommit[];
+  files: PrFile[];
+  checks: PrCheck[];
+  reviews: PrReview[];
+  /** Revisores pedidos que ainda não revisaram. */
+  pending_reviewers: string[];
+  threads: PrThread[];
+  /** Comentários gerais da conversa (não em linha). */
+  comments: PrThreadComment[];
+  review: PrReviewDecision | null;
+  mergeable: "mergeable" | "conflicting" | "unknown";
+  /** `mergeStateStatus` do GitHub em minúsculas: clean, behind, blocked, dirty… */
+  merge_state: string;
+  /** PR vindo de fork (`isCrossRepository`): código de terceiros. */
+  cross_repo: boolean;
+  session: PrSessionLink | null;
+  /**
+   * O core trouxe no máximo 100 commits/checks/threads/comentários/revisões/
+   * arquivos e o PR tem mais.
+   */
+  truncated: boolean;
+  /** Ver `PrPage.rate_limit`. */
+  rate_limit: ForgeRateLimit | null;
+}
+
+/** `null` = a forja da sessão não tem lista rica (GitLab por enquanto). */
+/** `limit`: 100 por padrão; "carregar mais" pede 200, 300… (teto 1000). */
+export const forgePrPage = (id: SessionId, filter: PrFilter, fresh: boolean, limit?: number) =>
+  invoke<PrPage | null>("forge_pr_page", { id, filter, fresh, limit: limit ?? null });
+
+export const forgePrDetail = (id: SessionId, number: number, fresh: boolean) =>
+  invoke<PrDetail | null>("forge_pr_detail", { id, number, fresh });
+
+// --- revisar e mergear PR (fatias 5–6): VERMELHO ---------------------------
+// Só a UI dispara, sempre depois de confirmação que mostra o PR alvo e o texto.
+// Nunca por agente. `head_sha` amarra a ação ao que o usuário viu: se o PR
+// andou, o core recusa (`--match-head-commit` no merge).
+
+export type PrReviewEvent = "comment" | "approve" | "request_changes";
+export type PrMergeStrategy = "squash" | "merge" | "rebase";
+
+export const forgePrReview = (
+  id: SessionId,
+  number: number,
+  event: PrReviewEvent,
+  body: string,
+  headSha: string,
+) => invoke<void>("forge_pr_review", { id, number, event, body, headSha });
+
+export const forgePrMerge = (
+  id: SessionId,
+  number: number,
+  strategy: PrMergeStrategy,
+  headSha: string,
+) => invoke<void>("forge_pr_merge", { id, number, strategy, headSha });
+
+// --- PR sem sessão: "Abrir no TYBA" e "Checkout" ---------------------------
+// Só pela UI, sempre depois de confirmação. O core busca `refs/pull/<n>/head`,
+// confere contra `headSha` (o que o usuário viu) e nunca empurra nada.
+
+/** Sessão de shell num worktree NOVO no head do PR (branch `tyba/pr/<n>-…`);
+ *  o checkout do usuário não muda. Se uma sessão já abriu o PR, devolve ela. */
+export const forgePrOpenSession = (
+  id: SessionId,
+  number: number,
+  headSha: string,
+  cols: number,
+  rows: number,
+) => invoke<Session>("forge_pr_open_session", { id, number, headSha, cols, rows });
+
+/** Checkout do head do PR no repo da sessão, em HEAD destacado. Recusa árvore
+ *  suja e sessão com worktree. */
+export const forgePrCheckout = (id: SessionId, number: number, headSha: string) =>
+  invoke<void>("forge_pr_checkout", { id, number, headSha });
+
+/** Aba "git · pull requests" do repo da sessão. */
+export const openPrListTab = (id: SessionId) =>
+  invoke<void>("open_pr_list_tab", { id });
+
+/** Aba "PR #N". */
+export const openPrTab = (id: SessionId, number: number) =>
+  invoke<void>("open_pr_tab", { id, number });
+
 export interface WorkflowRun {
   id: number;
   name: string;
@@ -403,12 +870,42 @@ export interface WorkflowRun {
   created_at: string;
 }
 
+export interface WorkflowStep {
+  name: string;
+  status: string;
+  conclusion: string | null;
+}
+
 export interface WorkflowJob {
+  /** id do job no GitHub (para buscar o log). */
+  id: number;
   name: string;
   status: string;
   conclusion: string | null;
   url: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  steps: WorkflowStep[];
 }
+
+export interface RunLog {
+  /** Texto do log, já com segredos mascarados pelo core. */
+  text: string;
+  /** O core cortou o começo para caber no teto. */
+  truncated: boolean;
+  /** Nome do primeiro passo que falhou, quando o job falhou. */
+  failed_step: string | null;
+  /** Índice (0-based, em `text` já cortado) da primeira linha `##[error]`. */
+  error_line: number | null;
+}
+
+/** Log de um job (`gh run view --job <id> --log`, com teto e redação). */
+export const forgeRunLog = (id: SessionId, jobId: number) =>
+  invoke<RunLog>("forge_run_log", { id, jobId });
+
+/** VERMELHO: só pela UI, depois de confirmação. `failedOnly` = só os jobs que falharam. */
+export const forgeRunRerun = (id: SessionId, runId: number, failedOnly: boolean) =>
+  invoke<void>("forge_run_rerun", { id, runId, failedOnly });
 
 /**
  * `null` = a forja não sabe olhar CI (GitLab hoje). `[]` = não há run.
@@ -436,10 +933,27 @@ export const worktreeSetSetupConsent = (
   allow: boolean,
 ) => invoke<void>("worktree_set_setup_consent", { repoRoot, hash, allow });
 
+/** Espelha `SetupResultPayload` do core: `log` já vem redigido e, na falha,
+ * é só o fim da saída. */
+export interface WorktreeSetupResult {
+  session_id: SessionId;
+  branch: string;
+  ok: boolean;
+  code: number | null;
+  log: string;
+}
+
+export const onWorktreeSetup = (
+  handler: (result: WorktreeSetupResult) => void,
+): Promise<UnlistenFn> =>
+  listen<WorktreeSetupResult>("worktree://setup", (e) => handler(e.payload));
+
 export interface AgentRepoConfig {
   hash: string;
   default_agent: string | null;
   env_allow: string[];
+  /** `nome — comando` de cada snippet do repo. */
+  snippets: string[];
   consent: boolean | null;
 }
 
@@ -485,7 +999,8 @@ export type SandboxWarningKind =
   | "CredencialSombreadaDepois"
   | "CredencialHostNaoGrava"
   | "HomeRoClaudeJsonNaoPersiste"
-  | "FilhoDesconhecidoEmClaude";
+  | "FilhoDesconhecidoEmClaude"
+  | "HooksGitIndisponiveis";
 
 export interface AgentSandboxWarningPayload {
   session_id: SessionId;
@@ -530,7 +1045,78 @@ export const onAgentAuthAlert = (
 ): Promise<UnlistenFn> =>
   listen<AgentAuthAlertPayload>("agent://auth-alert", (e) => handler(e.payload));
 
-export type AgentRunner = "claude_code" | "codex" | { custom: string };
+/** `agent://alert`: falha de turno (`StopFailure`) ou limite de uso ≥ 85%.
+ * `reason` é o motivo fixo em pt-BR do core, nunca texto da API. */
+export type AgentAlertPayload =
+  | {
+      kind: "stop_failure";
+      session_id: SessionId;
+      error: string;
+      reason: string;
+    }
+  | {
+      kind: "usage_limit";
+      session_id: SessionId;
+      window: "five_hour" | "seven_day";
+      pct: number;
+      resets_at: number | null;
+    };
+
+export const onAgentAlert = (
+  handler: (payload: AgentAlertPayload) => void,
+): Promise<UnlistenFn> =>
+  listen<AgentAlertPayload>("agent://alert", (e) => handler(e.payload));
+
+/** Agente livre, fatia 5: um pedido de permissão em aberto no prompt do
+ * agente. O core guarda um por sessão e manda a lista inteira, mais antigo
+ * primeiro, com os campos; o texto é montado aqui, com i18n. Nada aqui
+ * aprova. */
+export interface AgentAsk {
+  session_id: SessionId;
+  /** "Claude", "Codex". */
+  agent: string;
+  project: string | null;
+  branch: string | null;
+}
+
+export const onAgentAsks = (
+  handler: (asks: AgentAsk[]) => void,
+): Promise<UnlistenFn> =>
+  listen<AgentAsk[]>("agent://asks", (e) => handler(e.payload));
+
+export const agentAsks = () => invoke<AgentAsk[]>("agent_asks");
+
+/** Só o card some; o pedido segue aberto no prompt do agente. */
+export const dismissAsk = (id: SessionId) => invoke<void>("dismiss_ask", { id });
+
+/** Fila de prompts da sessão (quadros 4A/4B). O core guarda e manda o
+ * estado inteiro a cada mudança; daqui só saem intenções. */
+export const onPromptQueueChanged = (
+  handler: (state: QueueState) => void,
+): Promise<UnlistenFn> =>
+  listen<QueueState>("prompt-queue://changed", (e) => handler(e.payload));
+
+export const promptQueueList = (id: SessionId) =>
+  invoke<QueueState>("prompt_queue_list", { id });
+export const promptQueueEnqueue = (id: SessionId, text: string) =>
+  invoke<void>("prompt_queue_enqueue", { id, text });
+export const promptQueueRemove = (id: SessionId, promptId: string) =>
+  invoke<void>("prompt_queue_remove", { id, promptId });
+/** `order`: todos os ids da fila, na ordem nova. */
+export const promptQueueReorder = (id: SessionId, order: string[]) =>
+  invoke<void>("prompt_queue_reorder", { id, order });
+export const promptQueuePause = (id: SessionId) =>
+  invoke<void>("prompt_queue_pause", { id });
+export const promptQueueResume = (id: SessionId) =>
+  invoke<void>("prompt_queue_resume", { id });
+export const promptQueueClear = (id: SessionId) =>
+  invoke<void>("prompt_queue_clear", { id });
+
+/** Workspace, aba e pane da sessão — só pelo clique no "Ir". */
+export const focusSession = (id: SessionId) =>
+  invoke<void>("focus_session", { id });
+
+export type AgentRunner = "claude_code" | "codex" | "opencode" | { custom: string };
 
 export interface DetectedAgent {
   pid: number;
@@ -551,13 +1137,32 @@ export interface AgentDetectedPayload {
   detected: DetectedAgent | null;
   hosting: boolean;
   jailed: boolean;
+  /** Agente livre, fatia 4: claude no pane sem o plugin do TYBA — o chip de
+   * instalar aparece. Decidido no core. */
+  suggest_plugin: boolean;
 }
+
+/** M6-B: a integração com o Claude Code (plugin do TYBA). */
+export interface ClaudePluginStatus {
+  available: boolean;
+  installed: boolean;
+  blocked: "disable_all_hooks" | "managed_hooks_only" | null;
+}
+
+export const claudePluginStatus = () =>
+  invoke<ClaudePluginStatus>("claude_plugin_status");
+
+/** Mexe na config global do Claude: só por clique do usuário. */
+export const installClaudePlugin = (sessionId?: SessionId) =>
+  invoke<ClaudePluginStatus>("install_claude_plugin", {
+    sessionId: sessionId ?? null,
+  });
+
+export const uninstallClaudePlugin = () =>
+  invoke<ClaudePluginStatus>("uninstall_claude_plugin");
 
 export const detectedAgent = (sessionId: SessionId) =>
   invoke<AgentDetectedPayload | null>("detected_agent", { sessionId });
-
-export const killShellAgent = (sessionId: SessionId) =>
-  invoke<string>("kill_shell_agent", { sessionId });
 
 /** Se o core consegue retomar a conversa nativa desta sessão morta — id
  * capturado, binário do runner no PATH e pasta ainda no lugar. A decisão é do
@@ -569,6 +1174,40 @@ export const canResumeAgentSession = (id: SessionId) =>
  * resume da CLI dele. Só por clique do usuário — nunca no boot. */
 export const resumeAgentSession = (id: SessionId, cols = 100, rows = 30) =>
   invoke<Session>("resume_agent_session", { id, cols, rows });
+
+/** Retoma, no shell restaurado, a conversa do Claude de antes do restart: o
+ * core digita `claude --resume <id>` no próprio shell, que passa pelo TYBA
+ * como qualquer `claude` digitado (sem jaula, hooks que só observam e o
+ * guarda-corpo). Só por clique. */
+export const resumeShellConversation = (id: SessionId) =>
+  invoke<void>("resume_shell_conversation", { id });
+
+export const dismissShellResumeOffer = (id: SessionId) =>
+  invoke<void>("dismiss_shell_resume_offer", { id });
+
+/** Abas cuja sessão segue rodando num daemon de versão anterior do TYBA
+ * (D6): o core as deixa mortas e marcadas em vez de abrir shell novo. */
+export const previousVersionSessions = () =>
+  invoke<SessionId[]>("previous_version_sessions");
+
+/** Abas cuja sessão segue aberta em outro TYBA (D7 (c)): ligada a outro app
+ * no mesmo daemon, ou viva no daemon de outra versão sem ser oferecida. */
+export const otherInstanceSessions = () =>
+  invoke<SessionId[]>("other_instance_sessions");
+
+/** Abre um shell novo na aba de shell que acabou sem fechar (o "Encerrar
+ * todas as sessões" a deixa mostrando o fim). */
+export const reopenShellTab = (id: SessionId) =>
+  invoke<void>("reopen_shell_tab", { id });
+
+/** Encerra a sessão da aba no daemon antigo e reabre um shell novo nela. */
+export const endPreviousSession = (id: SessionId) =>
+  invoke<void>("end_previous_session", { id });
+
+export const onPreviousVersionChanged = (
+  handler: (ids: SessionId[]) => void,
+): Promise<UnlistenFn> =>
+  listen<SessionId[]>("daemon://previous-changed", (e) => handler(e.payload));
 
 export const onAgentDetected = (
   handler: (p: AgentDetectedPayload) => void,
@@ -589,14 +1228,82 @@ const encodeBase64 = (data: string): string => {
   return btoa(bin);
 };
 
+/** Toca o som de notificação uma vez (macOS). */
+export const previewNotifySound = (name: string) =>
+  invoke<void>("preview_notify_sound", { name });
+
+/** Ajustes do Sistema → Notificações (macOS). */
+export const openNotificationSettings = () => invoke<void>("open_notification_settings");
+/** Se o sistema deixa o TYBA avisar; `null` fora do macOS. */
+export type NotifyPermission = "granted" | "denied" | "not_determined";
+export const notificationPermission = () =>
+  invoke<NotifyPermission | null>("notification_permission");
+
+/** Um `.tyba/config.toml` aprovado (Segurança → "Ver aprovados"). */
+export interface ApprovedRepoConfig {
+  repo_root: string;
+  decided_at: string;
+  /** O arquivo de hoje é o aprovado. */
+  current: boolean;
+}
+export const listApprovedConfigs = () => invoke<ApprovedRepoConfig[]>("list_approved_configs");
+
+/** Um aviso do sistema de teste (Configurações → Notificações). */
+export const testNotification = (title: string, body: string) =>
+  invoke<void>("test_notification", { title, body });
+
+/** O rótulo do botão "Negar" do aviso do prompt nativo (só macOS). */
+export const setNotificationDenyLabel = (label: string) =>
+  invoke<void>("set_notification_deny_label", { label });
+
+
+/** Onde mora o `config.toml` do usuário; `null` se a pasta foi recusada. */
+export const userConfigPath = () => invoke<string | null>("user_config_path");
+
 export const createSession = (opts: CreateSessionOpts) =>
   invoke<Session>("create_session", { opts });
+
+/** Handoff entre agentes: para quem a sessão pode passar o trabalho. */
+export type HandoffAgent = "claude" | "codex" | "gemini";
+
+export interface HandoffTarget {
+  agent: HandoffAgent;
+  label: string;
+  available: boolean;
+  /** Por que não dá (ex.: "sem suporte ainda"); `null` quando dá. */
+  reason: string | null;
+}
+
+/** O texto exato que vai como primeiro prompt, montado e redigido no core. */
+export interface HandoffPreview {
+  /** Tudo, exatamente como vai. */
+  text: string;
+  /** O texto sem o bloco da nota: o que a folha desenha. */
+  body: string;
+  /** A nota exatamente como vai (redigida, cortada, sem invisíveis); "" se vazia. */
+  note: string;
+  /** Quantos trechos o core redigiu. */
+  redacted: number;
+  folder: string;
+  target_label: string;
+}
+
+export const handoffTargets = (id: SessionId) =>
+  invoke<HandoffTarget[]>("handoff_targets", { id });
+
+/** Só o agente e a nota saem daqui; o texto é sempre do core. */
+export const sessionHandoffPreview = (id: SessionId, target: HandoffAgent, note: string) =>
+  invoke<HandoffPreview>("session_handoff_preview", { id, target, note });
+
+/** O core remonta e redige o texto de novo e abre a sessão nova. */
+export const sessionHandoffOpen = (id: SessionId, target: HandoffAgent, note: string) =>
+  invoke<Session>("session_handoff_open", { id, target, note });
 
 export const writeToSession = (id: SessionId, data: string) =>
   invoke<void>("write_to_session", { id, data: encodeBase64(data) });
 
 export const attachSession = (id: SessionId) =>
-  invoke<void>("attach_session", { id });
+  invoke<{ cols: number; rows: number }>("attach_session", { id });
 
 export const detachSession = (id: SessionId) =>
   invoke<void>("detach_session", { id });
@@ -675,8 +1382,13 @@ export const openSessionTunnel = (
 export const closeSessionTunnel = (sessionId: SessionId, tunnelId: string) =>
   invoke<void>("close_session_tunnel", { sessionId, tunnelId });
 
+/** A tela de Serviços na seção Túneis (o core redireciona o painel antigo). */
 export const openTunnelsPanel = (id: SessionId) =>
   invoke<void>("open_tunnels_panel", { id });
+
+/** Tela de Serviços e portas da sessão (`side_view = "services:<id>"`). */
+export const openServicesPanel = (id: SessionId) =>
+  invoke<void>("open_services_panel", { id });
 
 export const onSessionTunnels = (
   handler: (p: { session_id: SessionId; tunnels: SessionTunnel[] }) => void,
@@ -718,7 +1430,209 @@ export interface HostGroupInput {
 }
 
 export const listHosts = () => invoke<Host[]>("list_hosts");
+
+/** Uma pasta aberta numa sessão local, a mais recente primeiro (core). */
+export interface RecentFolder {
+  path: string;
+  last_opened_at_ms: number;
+}
+
+export function listRecentFolders(): Promise<RecentFolder[]> {
+  return invoke<RecentFolder[]>("list_recent_folders");
+}
 export const listHostGroups = () => invoke<HostGroup[]>("list_host_groups");
+
+/** Configurações › SSH › Integração — espelho de `ssh::typed_prefs` no core. */
+export type TypedSshMode = "ask" | "open" | "never";
+export interface TypedSshTarget {
+  user: string | null;
+  host: string;
+  port: number;
+}
+export interface TypedSshDenied extends TypedSshTarget {
+  since_ms: number;
+}
+export interface TypedSshPrefs {
+  detect: boolean;
+  mode: TypedSshMode;
+  denied: TypedSshDenied[];
+}
+/** O Host cadastrado em que o shell está enquanto roda este `ssh` digitado; o core decide. */
+export const sshTypedHost = (command: string) =>
+  invoke<string | null>("ssh_typed_host", { command });
+export const sshTypedPrefs = () => invoke<TypedSshPrefs>("ssh_typed_prefs");
+export const sshTypedSet = (change: { detect?: boolean; mode?: TypedSshMode }) =>
+  invoke<TypedSshPrefs>("ssh_typed_set", change);
+/** `target` em `user@host:porta`; o core valida. */
+export const sshTypedDeny = (target: string) => invoke<TypedSshPrefs>("ssh_typed_deny", { target });
+export const sshTypedAllow = (target: string) => invoke<TypedSshPrefs>("ssh_typed_allow", { target });
+
+/** Remoto (R1.6) — espelho de `remote::locate::Located` no core. */
+export type RemoteTarget = "linux_x86_64" | "linux_aarch64" | "macos_x86_64" | "macos_aarch64";
+export type RemoteLocated =
+  | { state: "ready"; target: RemoteTarget; path: string }
+  | { state: "missing"; target: RemoteTarget }
+  | { state: "mismatch"; target: RemoteTarget; path: string }
+  | {
+      state: "unsafe";
+      target: RemoteTarget;
+      path: string;
+      component: "home" | "tyba_dir" | "install_dir" | "binary";
+      reason: "symlink" | "not_directory" | "not_regular_file" | "not_owned" | "writable";
+    }
+  | { state: "unsupported"; os: string; arch: string }
+  | { state: "no_hash_tool"; target: RemoteTarget; path: string };
+/** Uma sessão do daemon remoto, sem pid nem meta. */
+export interface RemoteSession {
+  id: string;
+  cols: number;
+  rows: number;
+  alive: boolean;
+  exit_code: number | null;
+  attached: boolean;
+  /** Nome que o TYBA que a criou gravou, já conferido e redigido no core. Texto puro. */
+  label?: string | null;
+  /** Do Orbit do TYBA de lá: aparece, mas não abre. */
+  orbit?: boolean;
+}
+/** Espelho de `remote::hello_list::HelloList`. */
+export type RemoteHelloList =
+  | { state: "not_ready"; located: RemoteLocated }
+  | { state: "listed"; v: number; app: string; socket: string; via: "forward" | "bridge"; sessions: RemoteSession[] };
+/**
+ * As sessões do daemon do TYBA no Host, só leitura. Erros: `ssh.*` (Host
+ * desconhecido, host de senha sem sessão aberta) ou `remote.*`
+ * (`remote.stream_local_refused`: o servidor recusa encaminhar o socket e
+ * a ponte por stdio também falhou);
+ * no Windows, sempre `remote.unsupported_platform`.
+ */
+export const remoteDaemonHelloList = (hostId: string) =>
+  invoke<RemoteHelloList>("remote_daemon_hello_list", { hostId });
+
+/** O nome que a aba mostra, para a lista do daemon (v7, decisão 13 do R2). */
+export const sessionSetLabel = (id: SessionId, label: string) =>
+  invoke<void>("session_set_label", { id, label });
+
+/** R2: uma sessão nova no daemon do TYBA do host (fora da main thread). */
+export const remoteSessionCreate = (hostId: string, cols: number, rows: number) =>
+  invoke<Session>("remote_session_create", { hostId, cols, rows });
+/** Abre aqui uma sessão que já vive no daemon do host; `elsewhere`: outro app está nela. */
+export const remoteSessionOpen = (hostId: string, id: string) =>
+  invoke<{ session: Session; elsewhere: boolean }>("remote_session_open", { hostId, id });
+/** "Desanexar" (decisão 5 do R2): a aba fecha e a sessão segue viva lá. */
+export const remoteSessionDetach = (id: SessionId) =>
+  invoke<void>("remote_session_detach", { id });
+/** As abas de host que, ao abrir, já tinham outro TYBA nelas (decisão 3). */
+export const remoteElsewhereSessions = () =>
+  invoke<SessionId[]>("remote_elsewhere_sessions");
+
+/** Espelho de `remote::state` (tela do R1): consentimento e última conferência por Host. */
+export type RemoteConsent =
+  | { kind: "ask" }
+  | { kind: "version"; version: string }
+  | { kind: "always" }
+  | { kind: "never" };
+export type RemoteDaemon =
+  | {
+      state: "installed";
+      version: string;
+      path: string;
+      socket_dir: string | null;
+      /** `false`: socket na `/tmp`, o host não tem linger para o usuário. */
+      linger: boolean | null;
+      link: "forwarded" | "bridged" | null;
+      sessions: RemoteSession[] | null;
+      /** Um daemon anterior (protocolo v7) vivo no host (SSH fase 2,
+       * decisão 7): `alive` são as sessões que o "Encerrar" encerra; `held`,
+       * as ligadas a outro TYBA, que ficam; `ids`, as vivas que o "Encerrar"
+       * confirma. */
+      previous?: { socket: string; alive: number; held: number; ids: string[] };
+    }
+  | { state: "missing" }
+  | {
+      state: "unsafe";
+      component: "home" | "tyba_dir" | "install_dir" | "binary";
+      reason: "symlink" | "not_directory" | "not_regular_file" | "not_owned" | "writable";
+    }
+  | { state: "unsupported"; os: string; arch: string }
+  | { state: "no_hash_tool" }
+  | {
+      state: "failed";
+      detail: string;
+      /** Só a pasta de hooks falhou, com o binário conferido e o daemon de
+       * pé: a linha mostra "Remover do servidor", e estas são as sessões
+       * que a confirmação conta. */
+      remove?: RemoteSession[] | null;
+    };
+export interface RemoteHostDaemon {
+  consent: RemoteConsent;
+  quiet_installed: boolean;
+  checked: { at_ms: number; daemon: RemoteDaemon } | null;
+}
+/** Por id de Host; Host nunca conferido nem respondido não aparece. Vazio no Windows. */
+export const remoteDaemonStates = () =>
+  invoke<Record<string, RemoteHostDaemon>>("remote_daemon_states");
+/** "Conferir de novo". Erro `remote.busy` com outra ação em curso no Host. */
+export const remoteDaemonCheck = (hostId: string) =>
+  invoke<RemoteHostDaemon>("remote_daemon_check", { hostId });
+/** "Instalar" (`once`, só esta versão) ou "Sempre neste host" (`always`). */
+export const remoteDaemonInstall = (hostId: string, choice: "once" | "always") =>
+  invoke<RemoteHostDaemon>("remote_daemon_install", { hostId, choice });
+/** "Remover do servidor": encerra as sessões, apaga a pasta, volta a perguntar.
+ * `sessionIds` são as vivas que a confirmação mostrou; se as vivas agora
+ * forem outras, nada para e o erro é `remote.sessions_changed` (o estado
+ * novo chega por `remote-daemon://changed`). */
+export const remoteDaemonRemove = (hostId: string, sessionIds: string[]) =>
+  invoke<RemoteHostDaemon>("remote_daemon_remove", { hostId, sessionIds });
+/** "Encerrar daemon anterior" (SSH fase 2, decisão 7), depois da confirmação:
+ * as sessões do daemon v7 do host, pelo protocolo dele; o estado novo volta. */
+export const remoteDaemonEndPrevious = (hostId: string) =>
+  invoke<RemoteHostDaemon>("remote_daemon_end_previous", { hostId });
+/** "Nunca neste host" (`never`) ou "Permitir" (`ask`). */
+export const remoteDaemonConsent = (hostId: string, consent: "ask" | "never") =>
+  invoke<RemoteHostDaemon>("remote_daemon_consent", { hostId, consent });
+/** "Não avisar de novo em <host>". */
+export const remoteDaemonQuiet = (hostId: string) =>
+  invoke<RemoteHostDaemon>("remote_daemon_quiet", { hostId });
+
+/** `remote-daemon://offer`: sessão integrada logou num host sem o daemon desta versão. */
+export interface RemoteDaemonOffer {
+  session_id: SessionId;
+  host_id: string;
+  target: RemoteTarget;
+}
+export const onRemoteDaemonOffer = (handler: (e: RemoteDaemonOffer) => void): Promise<UnlistenFn> =>
+  listen<RemoteDaemonOffer>("remote-daemon://offer", (e) => handler(e.payload));
+/** `remote-daemon://changed`; `installed_in`: a sessão onde o "Sempre" instalou sozinho. */
+export interface RemoteDaemonChanged {
+  host_id: string;
+  daemon: RemoteHostDaemon;
+  installed_in: SessionId | null;
+}
+export const onRemoteDaemonChanged = (
+  handler: (e: RemoteDaemonChanged) => void,
+): Promise<UnlistenFn> =>
+  listen<RemoteDaemonChanged>("remote-daemon://changed", (e) => handler(e.payload));
+
+/** `ssh-typed://detected`: um `ssh` digitado logou (espelho de `DetectedEvent`). */
+export interface TypedSshDetected {
+  session_id: SessionId;
+  /** O bloco vivo, pelo `started_at_ms` do `SessionCommand`. */
+  block_started_at_ms: number | null;
+  destination: {
+    host: string;
+    user: string | null;
+    port: number | null;
+    identity_file: string | null;
+    proxy_jump: string | null;
+  };
+  host_id: string | null;
+  target: TypedSshTarget;
+  /** "Sempre abrir integrado" com host cadastrado: abre direto, sem aviso. */
+  open: boolean;
+}
+export const onTypedSshDetected = (handler: (e: TypedSshDetected) => void): Promise<UnlistenFn> =>
+  listen<TypedSshDetected>("ssh-typed://detected", (e) => handler(e.payload));
 
 /** Host ou grupo gravado com sucesso. Sem payload: quem escuta relê as listas. */
 export const EVENT_HOSTS_CHANGED = "ssh://hosts-changed";
@@ -885,6 +1799,7 @@ export type BroadcastVerdict =
       risk: "green" | "yellow" | "red";
       command: string;
       targets: number;
+      line_known: boolean;
     };
 
 /** Tecla crua espelhada: nada executa sem Enter. */
@@ -897,7 +1812,14 @@ export const broadcastSubmit = (
   ids: SessionId[],
   command: string,
   confirmed: boolean,
-) => invoke<BroadcastVerdict>("broadcast_submit", { ids, command, confirmed });
+  lineKnown: boolean,
+) =>
+  invoke<BroadcastVerdict>("broadcast_submit", {
+    ids,
+    command,
+    confirmed,
+    lineKnown,
+  });
 
 /** Abre o grupo inteiro como panes de um workspace só — é o que dá sentido
  * visual ao broadcast (digitar uma vez, conferir as N saídas lado a lado). */
@@ -909,9 +1831,26 @@ export const connectHostGroup = (
 ) =>
   invoke<Session[]>("connect_host_group", { hostIds, name, color, group });
 
-/** Conecta a um Host abrindo uma SSH Session (reusa create_session). */
-export const connectHost = (hostId: string, cols: number, rows: number) =>
-  createSession({ kind: { type: "ssh", host_id: hostId }, cols, rows });
+/** A troca no mesmo pane: espelho de `typed_swap::Replaced` no core. */
+export interface ReplacedShell {
+  at_ms: number;
+  /** Veio do "Sempre abrir integrado". */
+  auto: boolean;
+}
+
+/** O que o "Conectar" fez. Espelha `ConnectHostResult` do core. */
+export type ConnectHostResult =
+  /** `replaced`: a sessão entrou no pane do shell do `ssh` digitado. */
+  | { type: "opened"; session: Session; replaced: ReplacedShell | null }
+  /** Já havia conexão a este Host conectando; o core focou o pane dela. */
+  | { type: "existing"; session: Session }
+  /** O pedido anterior ainda não tem sessão; nada foi aberto. */
+  | { type: "already_connecting" };
+
+/** "Conectar" de um Host salvo: sessão + workspace. Idempotente por Host
+ * enquanto a conexão está em voo — quem garante é o core. */
+export const connectHost = (hostId: string, replace: SessionId | null = null) =>
+  invoke<ConnectHostResult>("connect_host", { hostId, replace });
 
 export const reconnectSsh = (id: SessionId) =>
   invoke<void>("reconnect_ssh", { id });
@@ -947,14 +1886,41 @@ export const disposeSession = (id: SessionId) =>
 export type RiskLevel = "green" | "yellow" | "red";
 export type ApprovalDecision = "approved" | "denied" | "approved_always";
 
+/** Chave estável (i18n) do motivo de um pedido ser vermelho — `RedReason::key`
+ *  no core. A tradução é da interface; o core não manda texto. */
+export type RedReasonKey =
+  | "sudo"
+  | "network"
+  | "pipe_to_shell"
+  | "recursive_force_remove"
+  | "permissions"
+  | "git_push"
+  | "pr_create"
+  | "forge_write"
+  | "outside_worktree"
+  | "web_access"
+  | "claude_config_write";
+
+/** Por que o pedido é vermelho: chave + argumento opcional (o caminho, em
+ *  `outside_worktree`; a ação, em `forge_write`). */
+export interface RiskReason {
+  key: RedReasonKey;
+  arg?: string;
+}
+
 export interface ApprovalRequest {
   id: number;
   session_id: SessionId;
+  /** Texto inteiro até 64 KiB; acima disso termina em `\n…[+N bytes]`. */
   command: string;
   cwd: string | null;
   risk: RiskLevel;
+  /** Só no vermelho; `null` nos demais. */
+  risk_reason: RiskReason | null;
   context: string | null;
   requested_at_ms: number;
+  /** Subagente que pediu; `null` é o agente principal. */
+  agent_id?: string | null;
 }
 
 export const requestApproval = (
@@ -989,6 +1955,86 @@ export const onApprovalRequested = (
 ): Promise<UnlistenFn> =>
   listen<ApprovalRequest>("approvals://requested", (e) => handler(e.payload));
 
+// --- histórico de notificações (painel Notificações) -----------------------
+// O core grava cada evento que merece atenção (pedido, erro, conclusão, limite)
+// no SQLite, com segredos mascarados ANTES de gravar, e guarda o lido/não lido.
+// A UI monta o texto a partir de `kind` + campos (i18n); nada de frase pronta.
+
+export type NotificationKind =
+  /** Pedido de aprovação; `pending` diz se ainda espera decisão. */
+  | "approval"
+  /** Amarelo do Claude decidido no prompt NATIVO (fora do TYBA). O core só
+   *  observa os hooks; a decisão é deduzida (a chamada rodou = aprovado; o
+   *  turno seguiu sem ela = negado). Nunca se decide pelo painel. */
+  | "native_approval"
+  /** Agente parou de trabalhar e voltou ao prompt (running → idle). */
+  | "agent_finished"
+  /** Turno falhou (`StopFailure`) ou sessão `failed`. Não vem de `exited`:
+   *  o core ignora o código de saída (-1 quando foi morto). */
+  | "agent_failed"
+  /** Limite de uso ≥ 85% (`pct` < 100) ou atingido (`pct` ≥ 100). */
+  | "usage_limit"
+  /** O agente de uma aba de host (SSH), pelo hook do servidor. Só aviso: o
+   *  card tem só "Ir", nunca "Negar". `remote` diz o host e o evento. */
+  | "remote_agent";
+
+export interface NotificationRemote {
+  host_id: string;
+  /** `question`: espera com resumo; `needs_input`: sem (decidido no core). */
+  event: "permission" | "question" | "needs_input" | "turn_ended" | "turn_failed";
+  /** Só o nome da ferramenta; nunca comando nem caminho. */
+  tool_name: string | null;
+}
+
+export type NotificationCategory = "request" | "error" | "done" | "info";
+
+export interface NotificationEntry {
+  id: number;
+  at_ms: number;
+  session_id: SessionId;
+  /** Título da sessão quando o evento aconteceu (a sessão pode ter morrido). */
+  session_title: string;
+  /** "claude" | "codex" | nome do agente custom; `null` em shell. */
+  agent: string | null;
+  kind: NotificationKind;
+  /** request = approval pendente; error = agent_failed ou limite atingido;
+   *  done = agent_finished ou approval resolvida; info = aviso de limite. */
+  category: NotificationCategory;
+  /** approval: id do pedido no ApprovalsManager. native_approval: id da
+   *  linha deduzida em `approval_history` (outro espaço de ids). */
+  approval_id: number | null;
+  /** approval: ainda sem decisão. Pedido encerrado sem decisão (o app
+   *  reiniciou com ele aberto) fica `pending=false, decision=null`. */
+  pending: boolean;
+  /** approval: decisão tomada ("approved" | "denied" | "approved_always");
+   *  `null` se pendente ou encerrado sem decisão. */
+  decision: ApprovalDecision | null;
+  risk: RiskLevel | null;
+  /** approval: o comando pedido (mascarado, até 2 KiB). */
+  command: string | null;
+  /** agent_finished: resumo do status idle; agent_failed: motivo (mascarado). */
+  detail: string | null;
+  usage: { window: "five_hour" | "seven_day"; pct: number; resets_at: number | null } | null;
+  /** agent_finished/agent_failed: contagens do turno que a linha fechou.
+   *  `null` em linha sem resumo de turno. */
+  turn?: TurnCounts | null;
+  /** remote_agent: host, evento e ferramenta. */
+  remote?: NotificationRemote | null;
+  /** Resolver um pedido grava `read=true` (quem decidiu já viu). */
+  read: boolean;
+}
+
+/** Mais nova primeiro; até 500, dos últimos 7 dias. */
+export const notificationsList = () => invoke<NotificationEntry[]>("notifications_list");
+
+/** `ids` = esses; `null` = todas. */
+export const notificationsMarkRead = (ids: number[] | null) =>
+  invoke<void>("notifications_mark_read", { ids });
+
+/** Mudou algo no histórico (entrou, resolveu, leu): a UI relê a lista. */
+export const onNotificationsChanged = (handler: () => void): Promise<UnlistenFn> =>
+  listen<null>("notifications://changed", () => handler());
+
 export const onApprovalResolved = (
   handler: (resolved: { id: number; decision: ApprovalDecision }) => void,
 ): Promise<UnlistenFn> =>
@@ -1003,7 +2049,6 @@ export type SplitKind = "h" | "v";
 
 export type PaneNode =
   | { type: "leaf"; id: PaneId; session_id: SessionId }
-  | { type: "agentviewer"; id: PaneId; session_id: SessionId }
   | {
       type: "split";
       id: PaneId;
@@ -1019,6 +2064,9 @@ export interface Tab {
   view: string | null;
   active_pane: PaneId | null;
   root: PaneNode | null;
+  /** O pane maximizado na aba (quadro PanesZoomTroca Z2); as regras de
+   * quando o zoom cai são do core. */
+  zoomed?: PaneId | null;
   created_at: string;
 }
 
@@ -1039,8 +2087,127 @@ export interface Workspace {
   side_view: string | null;
   side_ratio: number;
   side_expanded: boolean;
+  /** Telas cheias de Arquivos e Docker (estado do core, não persiste). */
+  screens: Screens;
   created_at: string;
 }
+
+export type FilesSection = "files" | "search" | "recent";
+
+export interface FileScreenTab {
+  /** `editor:<sessão>:<rel>` */
+  view: string;
+  /** Pré-visualização (itálico): o próximo arquivo aberto assim a substitui. */
+  preview: boolean;
+}
+
+export interface FilesScreenState {
+  section: FilesSection;
+  tabs: FileScreenTab[];
+  active: string | null;
+  recent: string[];
+}
+
+export type DockerSection = "containers" | "compose" | "images" | "volumes";
+export type ContainerPane = "logs" | "shell" | "files" | "details";
+
+export interface DockerScreenState {
+  section: DockerSection;
+  container: string | null;
+  pane: ContainerPane;
+  /** Projeto escolhido na seção Compose. */
+  project: string | null;
+  /** "Ocultar parados" da seção Compose. */
+  hide_stopped: boolean;
+}
+
+export type ServicesSection = "ports" | "processes" | "tunnels";
+
+export interface ServicesScreenState {
+  section: ServicesSection;
+  /** "Só das minhas sessões" (ligado por padrão). */
+  only_mine: boolean;
+  /** Linha escolhida (o detalhe): porta e pid. */
+  selected: { port: number; pid: number } | null;
+}
+
+export interface Screens {
+  files: FilesScreenState;
+  docker: DockerScreenState;
+  services: ServicesScreenState;
+}
+
+export const filesScreenActivate = (workspace: WorkspaceId, view: string) =>
+  invoke<void>("files_screen_activate", { workspace, view });
+
+export const filesScreenPin = (workspace: WorkspaceId, view: string) =>
+  invoke<void>("files_screen_pin", { workspace, view });
+
+export const filesScreenClose = (workspace: WorkspaceId, view: string) =>
+  invoke<void>("files_screen_close", { workspace, view });
+
+export const filesScreenSection = (workspace: WorkspaceId, section: FilesSection) =>
+  invoke<void>("files_screen_section", { workspace, section });
+
+export interface GrepHit {
+  path: string;
+  /** 1-based */
+  line: number;
+  /** Já redigido no core. */
+  text: string;
+}
+
+export interface GrepOutcome {
+  hits: GrepHit[];
+  truncated: boolean;
+}
+
+/** "Buscar no projeto": texto nos arquivos rastreados (`git grep`), só local. */
+export const filesGrep = (id: SessionId, query: string, limit?: number) =>
+  invoke<GrepOutcome>("files_grep", { id, query, limit: limit ?? null });
+
+export const dockerScreenSection = (workspace: WorkspaceId, section: DockerSection) =>
+  invoke<void>("docker_screen_section", { workspace, section });
+
+export const dockerScreenSelect = (workspace: WorkspaceId, container: string | null) =>
+  invoke<void>("docker_screen_select", { workspace, container });
+
+export const dockerScreenPane = (workspace: WorkspaceId, pane: ContainerPane) =>
+  invoke<void>("docker_screen_pane", { workspace, pane });
+
+export const dockerScreenProject = (workspace: WorkspaceId, project: string | null) =>
+  invoke<void>("docker_screen_project", { workspace, project });
+
+export const dockerScreenHideStopped = (workspace: WorkspaceId, hide: boolean) =>
+  invoke<void>("docker_screen_hide_stopped", { workspace, hide });
+
+/** Logs/Shell de um serviço do Compose: o container na seção Containers. */
+export const dockerScreenShow = (workspace: WorkspaceId, container: string, pane: ContainerPane) =>
+  invoke<void>("docker_screen_show", { workspace, container, pane });
+
+/** O shell (`docker exec`) que mora na tela de Docker: devolve a sessão dele. */
+export const dockerScreenShell = (containerId: string, host?: string | null) =>
+  invoke<SessionId>("docker_screen_shell", { containerId, host: host ?? null });
+
+export interface ImageInfo {
+  id: string;
+  repository: string;
+  tag: string;
+  size: string;
+  created_since: string;
+}
+
+export interface VolumeInfo {
+  name: string;
+  driver: string;
+  mountpoint: string;
+}
+
+export const dockerListImages = (host?: string | null) =>
+  invoke<ImageInfo[]>("docker_list_images", { host: host ?? null });
+
+export const dockerListVolumes = (host?: string | null) =>
+  invoke<VolumeInfo[]>("docker_list_volumes", { host: host ?? null });
 
 export interface LayoutState {
   workspaces: Workspace[];
@@ -1159,6 +2326,12 @@ export interface LaunchSlot {
   cwd_rel: string | null;
   isolate: boolean;
   initial_prompt: string | null;
+  /** Alias do modelo do agente Claude: `opus`, `sonnet` ou `haiku`. Outro
+   * valor é recusado no save; fora de agente Claude é ignorado. */
+  model?: string | null;
+  /** Só shell: o `initial_prompt` é um comando digitado e enviado ao abrir.
+   * Em agente é ignorado — o prompt chega escrito, esperando o Enter. */
+  run_on_open?: boolean;
 }
 
 export interface LaunchConfigTab {
@@ -1239,10 +2412,17 @@ export const launchConfigSeed = (workspaceId?: WorkspaceId) =>
     workspaceId: workspaceId ?? null,
   });
 
+export interface LaunchConfigPrefill {
+  session_id: SessionId;
+  prompt: string;
+  /** `true` só para slot de shell com `run_on_open`: o comando é enviado. */
+  submit: boolean;
+}
+
 export const onLaunchConfigPrefill = (
-  handler: (payload: { session_id: SessionId; prompt: string }) => void,
+  handler: (payload: LaunchConfigPrefill) => void,
 ): Promise<UnlistenFn> =>
-  listen<{ session_id: SessionId; prompt: string }>(
+  listen<LaunchConfigPrefill>(
     "launch-config://prefill",
     (e) => handler(e.payload),
   );
@@ -1267,9 +2447,6 @@ export const createWorkspace = (
     sessionId,
     tag: tag ?? null,
   });
-
-export const tagWorkspace = (id: WorkspaceId, name: string, tag: WorkspaceTag) =>
-  invoke<void>("tag_workspace", { id, name, tag });
 
 export const closeWorkspace = (id: WorkspaceId) =>
   invoke<void>("close_workspace", { id });
@@ -1346,6 +2523,31 @@ export const closePane = (paneId: PaneId) =>
 export const focusPane = (paneId: PaneId) =>
   invoke<void>("focus_pane", { paneId });
 
+export type PaneDirection = "left" | "right" | "up" | "down";
+
+/** Maximiza o pane (ou desfaz); devolve se ficou com zoom. */
+export const togglePaneZoom = (paneId: PaneId) =>
+  invoke<boolean>("toggle_pane_zoom", { paneId });
+
+export const swapPanes = (a: PaneId, b: PaneId) =>
+  invoke<void>("swap_panes", { a, b });
+
+/** Troca com o vizinho daquele lado (sem lado: o primeiro que houver). */
+export const swapPaneWithNeighbor = (paneId: PaneId, direction: PaneDirection | null) =>
+  invoke<PaneId | null>("swap_pane_with_neighbor", { paneId, direction });
+
+export const movePane = (paneId: PaneId, anchorId: PaneId, side: PaneDirection) =>
+  invoke<void>("move_pane", { paneId, anchorId, side, share: null });
+
+/** Leva o pane para outra aba, ou para uma aba nova (`null`). */
+export const movePaneToTab = (paneId: PaneId, tabId: TabId | null) =>
+  invoke<void>("move_pane_to_tab", { paneId, tabId });
+
+export const focusDirection = (direction: PaneDirection) =>
+  invoke<PaneId | null>("focus_direction", { direction });
+
+export const focusBack = () => invoke<PaneId | null>("focus_back");
+
 export const setSplitRatio = (paneId: PaneId, ratio: number, commit = true) =>
   invoke<void>("set_split_ratio", { paneId, ratio, commit });
 
@@ -1397,6 +2599,18 @@ export interface SubagentRun {
   ended_at_ms: number | null;
   summary: string | null;
   interrupted: boolean;
+  /** Acabou parado (`blocked`): não concluiu nem foi interrompido. */
+  blocked?: boolean;
+  /** Rodada do nó (1, 2, …), contada pelo core. */
+  round: number;
+  /** Ferramenta em curso (`Bash`, `Read`…), pelo core; ausente se parado. */
+  activity_tool?: string | null;
+  /** Argumento curto da ferramenta (comando, caminho), redigido pelo core. */
+  activity_detail?: string | null;
+  /** Quando a ação em curso começou (ms). */
+  activity_at_ms?: number | null;
+  /** Ações anteriores, mais nova primeiro (até 2), redigidas pelo core. */
+  recent_activity?: { tool: string; detail: string | null; at_ms: number }[];
 }
 
 export interface SubagentSnapshot {
@@ -1449,11 +2663,39 @@ export const toggleAgentQueue = () => invoke<void>("toggle_agent_queue");
 export const openAgentsPanel = (id: SessionId) =>
   invoke<void>("open_agents_panel", { id });
 
-export const openSubagentViewer = (sessionId: SessionId) =>
-  invoke<void>("open_subagent_viewer", { sessionId });
+/** Aba da gaveta Fila/Agentes escolhida pelo dono (quadro 4C). */
+export type DrawerTab = "queue" | "agents" | "turn";
 
-export const closeAgentViewers = (sessionId: SessionId) =>
-  invoke<void>("close_agent_viewers", { sessionId });
+/** A gaveta Fila/Agentes de uma sessão, como o core a decide (4A′–4E). */
+export interface DrawerState {
+  session_id: SessionId;
+  open: boolean;
+  /** A aba que o dono escolheu; `null` segue a regra (`drawerTab`). */
+  tab: DrawerTab | null;
+  /** O dono já abriu a gaveta depois que a rodada assentou: a pílula larga
+   * o ✓ (ou o vermelho). */
+  outcome_seen: boolean;
+}
+
+export const agentsDrawerList = () => invoke<DrawerState[]>("agents_drawer_list");
+
+export const onAgentsDrawerChanged = (
+  handler: (state: DrawerState) => void,
+): Promise<UnlistenFn> =>
+  listen<DrawerState>("agents-drawer://changed", (e) => handler(e.payload));
+
+export const agentsDrawerOpen = (sessionId: SessionId, tab: DrawerTab | null = null) =>
+  invoke<void>("agents_drawer_open", { sessionId, tab });
+
+export const agentsDrawerCollapse = (sessionId: SessionId) =>
+  invoke<void>("agents_drawer_collapse", { sessionId });
+
+export const agentsDrawerTab = (sessionId: SessionId, tab: DrawerTab) =>
+  invoke<void>("agents_drawer_tab", { sessionId, tab });
+
+/** Mouse em cima ou foco dentro da gaveta: o core adia o recolhimento. */
+export const agentsDrawerPresence = (sessionId: SessionId, present: boolean) =>
+  invoke<void>("agents_drawer_presence", { sessionId, present });
 
 export const subagentTranscript = (
   sessionId: SessionId,
@@ -1481,6 +2723,8 @@ export const onSubagentTranscript = (
 export interface RepoSnapshot {
   ahead: number | null;
   behind: number | null;
+  /** `origin/main`; `null` sem upstream. */
+  upstream: string | null;
   root: string;
   branch: string | null;
   status: RepoStatus | null;
@@ -1503,14 +2747,12 @@ export const onRepoChanged = (
   listen<RepoSnapshot>("repo://changed", (e) => handler(e.payload));
 
 export function paneSession(node: PaneNode, pane: PaneId): SessionId | null {
-  if (node.type === "leaf" || node.type === "agentviewer")
-    return node.id === pane ? node.session_id : null;
+  if (node.type === "leaf") return node.id === pane ? node.session_id : null;
   return paneSession(node.first, pane) ?? paneSession(node.second, pane);
 }
 
 export function leafSessions(node: PaneNode): SessionId[] {
   if (node.type === "leaf") return [node.session_id];
-  if (node.type === "agentviewer") return [];
   return [...leafSessions(node.first), ...leafSessions(node.second)];
 }
 
@@ -1529,6 +2771,8 @@ export interface ContainerInfo {
   config_files: string | null;
   working_dir_status: PathStatus | null;
   compose_file_status: PathStatus | null;
+  /** Do projeto compose do repo pedido (o core decide, regra do `filter_project`). */
+  in_repo: boolean;
 }
 
 export type ComposeOp = "up" | "down" | "restart";
@@ -1547,15 +2791,6 @@ export const dockerListContainers = (
     all,
     host: host ?? null,
   });
-
-export const dockerOpenLogs = (containerId: string, host?: string | null) =>
-  invoke<void>("docker_open_logs", { containerId, host: host ?? null });
-
-export const dockerOpenShell = (containerId: string, host?: string | null) =>
-  invoke<void>("docker_open_shell", { containerId, host: host ?? null });
-
-export const dockerOpenDashboard = () =>
-  invoke<void>("docker_open_dashboard");
 
 export const openViewTab = (view: string) =>
   invoke<void>("open_view_tab", { view });
@@ -1610,17 +2845,85 @@ export const dockerRemoveContainer = (
   host?: string | null,
 ) => invoke<void>("docker_remove_container", { containerId, host: host ?? null });
 
+export type ContainerOp = "start" | "restart" | "stop";
+
+export interface ContainerUsage {
+  id: string;
+  cpu_percent: number | null;
+  mem_bytes: number | null;
+}
+
+export interface ExitReason {
+  id: string;
+  oom_killed: boolean;
+  exit_code: number | null;
+}
+
+export interface PanelUsage {
+  usage: ContainerUsage[];
+  exits: ExitReason[];
+}
+
+/** CPU/RAM (`docker stats`) e motivo de saída — só o painel Docker aberto pede. */
+export const dockerPanelUsage = (exited: string[], host?: string | null) =>
+  invoke<PanelUsage>("docker_panel_usage", { exited, host: host ?? null });
+
+export const dockerContainerOp = (
+  containerId: string,
+  op: ContainerOp,
+  host?: string | null,
+) =>
+  invoke<void>("docker_container_op", { containerId, op, host: host ?? null });
+
 export const dockerOpenDesktop = () =>
   invoke<void>("docker_open_desktop");
 
+/** Roda o compose sem terminal e resolve quando ele termina. */
 export const dockerComposeOp = (project: string, op: ComposeOp) =>
   invoke<void>("docker_compose_op", { project, op });
+
+/** Compose de um projeto, no core: op rodando agora e motivo da última falha. */
+export type ComposeRun = {
+  /** Identidade da execução (cresce a cada compose). */
+  run: number;
+  /** Pasta do projeto (resolvida pelo core). */
+  working_dir: string | null;
+  op: ComposeOp | null;
+  /** A op da última execução (rodando ou terminada). */
+  last_op: ComposeOp | null;
+  error: string | null;
+  /** Últimas linhas da saída (já redigidas pelo core). */
+  output: string[];
+  /** Linhas recebidas na execução, inclusive as cortadas do começo. */
+  total: number;
+};
+
+/** Lote de saída do compose: `start` é a posição da primeira linha em `total`. */
+export type ComposeOutput = {
+  project: string;
+  run: number;
+  op: ComposeOp;
+  start: number;
+  lines: string[];
+};
+
+export const onComposeOutput = (handler: (batch: ComposeOutput) => void): Promise<UnlistenFn> =>
+  listen<ComposeOutput>("docker-compose-output", (e) => handler(e.payload));
+
+/** Um arquivo compose, só leitura (`index` em `config_files`). */
+export const dockerComposeFile = (project: string, index: number) =>
+  invoke<{ path: string; text: string }>("docker_compose_file", { project, index });
+
+/** Projetos que já rodaram compose nesta execução do app (só local). */
+export const dockerComposeRuns = () =>
+  invoke<Record<string, ComposeRun>>("docker_compose_runs");
 
 export const dockerOpenProject = (project: string) =>
   invoke<void>("docker_open_project", { project });
 
-export const dockerOpenComposeFile = (project: string) =>
-  invoke<void>("docker_open_compose_file", { project });
+/** Abre o compose do projeto, só leitura, na tela de Arquivos da sessão. */
+export const dockerOpenComposeFile = (session: SessionId, project: string) =>
+  invoke<void>("docker_open_compose_file", { session, project });
 
 export type ThemeMode = "dark" | "light" | "system";
 export type ThemeBase = "dark" | "light";
@@ -1662,16 +2965,80 @@ export const setThemeSlot = (base: ThemeBase, id: string) =>
 export const importThemeCmd = (path: string) =>
   invoke<Theme>("import_theme", { path });
 
+/** Avisos vigentes do `~/.tyba/config.toml` (segunda via do evento). */
+export const configWarnings = () => invoke<string[]>("config_warnings");
+
+/** O core aplicou o `config.toml` e as prefs que moram nele mudaram. */
+export const onConfigPrefs = (
+  handler: (prefs: Record<string, string>) => void,
+): Promise<UnlistenFn> =>
+  listen<Record<string, string>>("config://prefs", (e) => handler(e.payload));
+
+/** Avisos do `config.toml`, em pt-BR, prontos para o toast. */
+export const onConfigWarnings = (
+  handler: (warnings: string[]) => void,
+): Promise<UnlistenFn> =>
+  listen<string[]>("config://warnings", (e) => handler(e.payload));
+
 export const onThemeChanged = (
   handler: (state: ThemeState) => void,
 ): Promise<UnlistenFn> =>
   listen<ThemeState>("theme://changed", (e) => handler(e.payload));
 
+/** Id do ícone do app em vigor; a lista mora em `./appIcon`. */
+export const getAppIcon = () => invoke<string>("get_app_icon");
+export const setAppIcon = (id: string) => invoke<void>("set_app_icon", { id });
+export const onAppIconChanged = (
+  handler: (id: string) => void,
+): Promise<UnlistenFn> =>
+  listen<string>("config://app-icon", (e) => handler(e.payload));
+
 export const setAppMenu = (spec: MenuSpec) =>
   invoke<void>("set_app_menu", { spec });
 
+/**
+ * O que o Enter da linha do TYBA fez. `incomplete`: o core julgou o comando
+ * pela metade (`ls \`, aspas abertas, heredoc sem terminador) e NÃO escreveu
+ * nada no PTY — a caixa quebra a linha no caret.
+ */
+export type ShellSubmit = "sent" | "incomplete" | { ask: SnippetAsk };
+
+/** Um campo do pedido de segredo (quadro D2). O segredo vem sempre vazio. */
+export interface SnippetAskField {
+  name: string;
+  secret: boolean;
+  value: string;
+}
+
+/**
+ * Snippet com segredo chamado pelo nome: o core NÃO escreveu nada no PTY. O
+ * diálogo pede o segredo mascarado e quem roda é o `runSnippet`.
+ */
+export interface SnippetAsk {
+  snippetId: string;
+  name: string;
+  description: string | null;
+  command: string;
+  fields: SnippetAskField[];
+  /** De repositório: escrito por outra pessoa, e o diálogo avisa. */
+  source: SnippetSource;
+  /** A pasta do repositório, quando veio de lá. */
+  repo: string | null;
+}
+
+/** Roda o snippet com os valores do diálogo. Quem escreve no PTY é o core. */
+export const runSnippet = (
+  id: SessionId,
+  snippetId: string,
+  values: [string, string][],
+) => invoke<void>("run_snippet", { id, snippetId, values });
+
+/** "Vai rodar": o comando com os campos e o segredo mascarado. */
+export const snippetAskPreview = (command: string, values: [string, string][]) =>
+  invoke<string>("snippet_ask_preview", { command, values });
+
 export const submitShellLine = (id: SessionId, text: string) =>
-  invoke<void>("submit_shell_line", { id, text });
+  invoke<ShellSubmit>("submit_shell_line", { id, text });
 
 export const writeControl = (id: SessionId, bytes: string) =>
   invoke<void>("write_control", { id, bytes });
@@ -1694,7 +3061,10 @@ export const completePath = (cwd: string, token: string) =>
   invoke<string[]>("complete_path", { cwd, token });
 
 export interface LineSuggestions {
+  /** Em ordem de execução, o mais recente primeiro. */
   commands: CommandSuggestion[];
+  /** O comando do cinza, por frecência — outra ordem que a da lista. */
+  ghost: string | null;
   paths: string[];
   arguments: ArgumentSuggestion[];
   binaries: BinarySuggestion[];
@@ -1705,6 +3075,12 @@ export interface ArgumentSuggestion {
   value: string;
   /** Só a base conhece; provedor e histórico vêm sem. */
   description: string | null;
+  /** Quantas vezes o histórico já rodou este passo; 0 = nunca. */
+  uses: number;
+  /** `subcommand` ou `option` quando vem da base. */
+  kind: string | null;
+  /** A forma longa da mesma flag (`--message` para `-m`). */
+  alias: string | null;
 }
 
 /** Um comando que existe na sessão — do `$PATH` ou contado pelo shell. */
@@ -1781,6 +3157,13 @@ export const onBlockFinalized = (
   listen<Block>(`block://finalized/${id}`, (e) => handler(e.payload));
 
 /** `clear`/`reset`: em modo bloco a tela é a lista, e ela some inteira. */
+/** As últimas linhas da tela renderizada pelo core, no tamanho real do PTY. */
+export const sessionScreenLines = (id: SessionId, max: number) =>
+  invoke<string[]>("session_screen_lines", { id, max });
+
+/** Ctrl+L: limpa a lista de blocos da sessão, como o `clear`. */
+export const wipeBlocks = (id: SessionId) => invoke<void>("wipe_blocks", { id });
+
 export const onBlocksCleared = (
   id: SessionId,
   handler: () => void,
@@ -1796,6 +3179,15 @@ export const sessionPromptMode = (id: SessionId) =>
  */
 export function sessionHookExpected(id: SessionId): Promise<boolean> {
   return invoke<boolean>("session_hook_expected", { id });
+}
+
+/**
+ * O shell que está subindo (qual, e o rc que ele lê), para a linha dizer a
+ * etapa real até o primeiro prompt. `null` em sessão remota, de agente ou
+ * morta.
+ */
+export function sessionShellBoot(id: SessionId): Promise<ShellBoot | null> {
+  return invoke<ShellBoot | null>("session_shell_boot", { id });
 }
 
 /**
@@ -1842,6 +3234,8 @@ export interface HistoryFilter {
 
 export type SnippetSource = "local" | "repo";
 
+export const commandHistoryTotal = () => invoke<number>("command_history_total");
+
 export interface Snippet {
   id: string;
   name: string;
@@ -1854,7 +3248,73 @@ export interface Snippet {
 export interface SnippetPlaceholder {
   name: string;
   default: string | null;
+  /** Campo de segredo: pedido mascarado, e o snippet roda direto. */
+  secret: boolean;
 }
+
+export type SnippetFieldKind = "secret" | "host" | "id";
+
+/** Um trecho do comando que pode virar campo (quadro B). */
+export interface SnippetSuggestField {
+  kind: SnippetFieldKind;
+  name: string;
+  /** De onde veio, em texto técnico: `Authorization: Bearer`, `/pedidos/…`. */
+  detail: string;
+  /** Segredo vem mascarado do core. */
+  value: string;
+  /** Variável sugerida para o segredo (`API_TOKEN`). */
+  env: string | null;
+}
+
+export interface SnippetSuggestion {
+  alias: string;
+  fields: SnippetSuggestField[];
+}
+
+export type SnippetChoice = "field" | "env" | "fixed";
+
+export type SnippetAliasStatus = "free" | "shell" | "snippet" | "invalid";
+
+export const snippetSuggest = (command: string) =>
+  invoke<SnippetSuggestion>("snippet_suggest", { command });
+
+export const snippetSuggestPreview = (command: string, choices: SnippetChoice[]) =>
+  invoke<string>("snippet_suggest_preview", { command, choices });
+
+export const snippetAliasStatus = (id: SessionId | null, alias: string) =>
+  invoke<SnippetAliasStatus>("snippet_alias_status", { id, alias });
+
+export const snippetSaveSuggested = (
+  command: string,
+  alias: string,
+  description: string | null,
+  choices: SnippetChoice[],
+) =>
+  invoke<void>("snippet_save_suggested", { command, alias, description, choices });
+
+/** O convite do quadro A, para o bloco que acabou de rodar. */
+export interface SnippetInvite {
+  blockId: number;
+  count: number;
+  /** O comando tem segredo ("· sem o token"). */
+  secret: boolean;
+}
+
+export const onSnippetInvite = (
+  id: SessionId,
+  handler: (invite: SnippetInvite) => void,
+): Promise<UnlistenFn> =>
+  listen<SnippetInvite>(`snippet://invite/${id}`, (e) => handler(e.payload));
+
+/** "Não perguntar mais": o core grava a assinatura do curl, nunca o comando. */
+export const snippetInviteRefuse = (command: string) =>
+  invoke<void>("snippet_invite_refuse", { command });
+
+export const snippetInviteRefusals = () =>
+  invoke<string[]>("snippet_invite_refusals");
+
+export const snippetInviteUnrefuse = (signature: string) =>
+  invoke<void>("snippet_invite_unrefuse", { signature });
 
 export const searchCommandHistory = (
   query: string,
@@ -1973,6 +3433,8 @@ export interface SessionCommand {
    * diferentes do mesmo ciclo.
    */
   continuation: boolean;
+  /** Quando o comando em execução começou (ms desde a época); `null` ocioso. */
+  started_at_ms?: number | null;
 }
 
 export const submitRichInput = (id: SessionId, text: string, submit: boolean) =>
@@ -2014,6 +3476,10 @@ export const onSessionCommand = (
   handler: (payload: SessionCommand) => void,
 ): Promise<UnlistenFn> =>
   listen<SessionCommand>(`session://command/${id}`, (e) => handler(e.payload));
+
+/** O estado do comando agora — o mesmo do `session://command`. `null` sem sessão. */
+export const sessionCommand = (id: SessionId) =>
+  invoke<SessionCommand | null>("session_command", { id });
 
 export interface SessionCwd {
   cwd: string;
@@ -2213,9 +3679,6 @@ export interface FileSearchResult {
 export const filesSearch = (id: SessionId, query: string, limit?: number) =>
   invoke<FileSearchResult>("files_search", { id, query, limit: limit ?? null });
 
-export const filesFocus = (id: SessionId, path: string | null) =>
-  invoke<GutterMarker[]>("files_focus", { id, path });
-
 export const filesGutter = (id: SessionId, path: string) =>
   invoke<GutterMarker[]>("files_gutter", { id, path });
 
@@ -2263,6 +3726,7 @@ export interface LspDiagnostic {
   severity: number;
   message: string;
   source: string | null;
+  code?: string | number | null;
 }
 
 export interface LspCompletionItem {
@@ -2328,7 +3792,6 @@ export type LspStatus =
   | {
       state: "absent";
       server: string;
-      /** O que falta, em pt-BR (ex.: TypeScript sem tsserver). */
       missing: string | null;
       install: LspInstallHint | null;
       alternatives: LspInstallHint[];
@@ -2457,6 +3920,13 @@ export const onLspManagedError = (
     cb(e.payload),
   );
 
+/** O core avisa quando o server da sessão muda de estado (subiu, caiu,
+ * reiniciando, indisponível) — o painel repergunta o status do arquivo aberto. */
+export const onLspStatus = (
+  id: SessionId,
+  handler: () => void,
+): Promise<UnlistenFn> => listen(`lsp://status/${id}`, () => handler());
+
 export const onLspDiagnostics = (
   id: SessionId,
   handler: (
@@ -2470,3 +3940,409 @@ export const onLspDiagnostics = (
   }>(`lsp://diagnostics/${id}`, (e) =>
     handler(e.payload.files, e.payload.files_truncated),
   );
+
+// --- Abas de conteúdo (editor, container) -----------------------------------
+
+export interface EditorTabOpened {
+  session: SessionId;
+  rel: string;
+  view: string;
+}
+
+export const openEditorTabCmd = (
+  session: SessionId | null,
+  path: string,
+  preview = false,
+) => invoke<EditorTabOpened>("open_editor_tab", { session, path, preview });
+
+/** Diff da sessão como aba de conteúdo (não o painel lateral). */
+export const openDiffContentTab = (id: SessionId) =>
+  invoke<void>("open_diff_content_tab", { id });
+
+// --- histórico do repo (aba "git · histórico") -----------------------------
+
+export type RefKind = "head" | "branch" | "remote" | "tag" | "agent";
+
+export interface RefLabel {
+  name: string;
+  kind: RefKind;
+  /** `HEAD -> <esta branch>`. */
+  is_head: boolean;
+}
+
+export interface LogRow {
+  sha: string;
+  parents: string[];
+  author: string;
+  authored_at: string;
+  refs: RefLabel[];
+  subject: string;
+}
+
+/** Opaco: só se devolve ao core para pedir a próxima página. */
+export type LogCursor = Record<string, unknown>;
+
+/** Aresta de uma linha do grafo (calculada no core). `pass` atravessa a
+ *  linha; `in` desce do topo da coluna `from` até o nó; `out` sai do nó até
+ *  a base da coluna `to`. */
+export type GraphEdge =
+  | { kind: "pass"; lane: number; color: number }
+  | { kind: "in"; from: number; color: number }
+  | { kind: "out"; to: number; color: number };
+
+export interface GraphRow {
+  lane: number;
+  /** 0 = branch de agente (âmbar); 1..7 = paleta. */
+  color: number;
+  edges: GraphEdge[];
+  width: number;
+}
+
+export interface LogPage {
+  rows: LogRow[];
+  /** `null` = acabou o histórico. */
+  cursor: LogCursor | null;
+  /** Página filtrada: sem grafo. */
+  filtered: boolean;
+  /** Um por `rows[i]`; vazio na página filtrada. */
+  graph: GraphRow[];
+}
+
+export interface LogStats {
+  total: number | null;
+  has_commit_graph: boolean;
+  suggest_commit_graph: boolean;
+}
+
+export const repoLogStats = (id: SessionId, filter: LogFilter) =>
+  invoke<LogStats>("repo_log_stats", { id, filter });
+
+/** Escreve `objects/info/commit-graph` no repo — só depois de confirmar. */
+export const repoCommitGraphWrite = (id: SessionId) =>
+  invoke<void>("repo_commit_graph_write", { id });
+
+export interface LogFilter {
+  refName?: string | null;
+  allBranches?: boolean;
+  author?: string | null;
+  path?: string | null;
+  query?: string | null;
+}
+
+export interface CommitDetail {
+  sha: string;
+  parents: string[];
+  author_name: string;
+  author_email: string;
+  authored_at: string;
+  committer_name: string;
+  committed_at: string;
+  refs: RefLabel[];
+  subject: string;
+  body: string;
+  files: FileDiff[];
+  files_truncated: number;
+}
+
+export type CommitAction = "checkout" | "cherry_pick" | "revert";
+
+export const repoLog = (
+  id: SessionId,
+  filter: LogFilter,
+  cursor: LogCursor | null,
+  limit?: number,
+) => invoke<LogPage>("repo_log", { id, filter, cursor, limit: limit ?? null });
+
+export const repoCommitDetail = (id: SessionId, sha: string) =>
+  invoke<CommitDetail>("repo_commit_detail", { id, sha });
+
+export const repoCommitHunks = (
+  id: SessionId,
+  sha: string,
+  path: string,
+  oldPath?: string | null,
+) =>
+  invoke<FileHunks>("repo_commit_hunks", {
+    id,
+    sha,
+    path,
+    oldPath: oldPath ?? null,
+  });
+
+export const repoCommitAction = (
+  id: SessionId,
+  sha: string,
+  action: CommitAction,
+  allowDirty: boolean,
+) => invoke<void>("repo_commit_action", { id, sha, action, allowDirty });
+
+/** Histórico do repo da sessão como aba de conteúdo. */
+export const openGitLogTab = (id: SessionId) =>
+  invoke<void>("open_git_log_tab", { id });
+
+/** ⌘[ — `false` quando não há aba anterior no histórico do workspace. */
+export const backTab = () => invoke<boolean>("back_tab");
+
+export type ContainerTabKind = "logs" | "shell" | "files";
+
+export const containerOpenTab = (
+  kind: ContainerTabKind,
+  containerId: string,
+  host?: string | null,
+) =>
+  invoke<void>("container_open_tab", {
+    kind,
+    containerId,
+    host: host ?? null,
+  });
+
+export type LogLevel = "error" | "warn" | "info" | "debug";
+
+export interface LogFrame {
+  path: string;
+  line: number;
+  col: number | null;
+  /** Mesmo arquivo no host (bind mount); `null` = link desabilitado. */
+  host_path: string | null;
+}
+
+export interface LogLine {
+  seq: number;
+  ts: string | null;
+  ts_ms: number | null;
+  level: LogLevel | null;
+  continuation: boolean;
+  stderr: boolean;
+  text: string;
+  frame: LogFrame | null;
+}
+
+export interface LogsSnapshot {
+  lines: LogLine[];
+  following: boolean;
+}
+
+export const dockerLogsStart = (containerId: string, host?: string | null) =>
+  invoke<LogsSnapshot>("docker_logs_start", { containerId, host: host ?? null });
+
+export const onDockerLogs = (
+  containerId: string,
+  handler: (lines: LogLine[], ended: boolean) => void,
+): Promise<UnlistenFn> =>
+  listen<{ lines: LogLine[]; ended: boolean }>(
+    `docker-logs://${containerId}`,
+    (e) => handler(e.payload.lines, e.payload.ended),
+  );
+
+export interface ContainerDetail {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  started_at: string | null;
+  workdir: string | null;
+  mounts: { source: string; destination: string }[];
+  ports: string[];
+}
+
+export interface ContainerStats {
+  cpu: string;
+  mem: string;
+}
+
+export const dockerContainerDetail = (containerId: string, host?: string | null) =>
+  invoke<ContainerDetail>("docker_container_detail", {
+    containerId,
+    host: host ?? null,
+  });
+
+export const dockerContainerStats = (containerId: string, host?: string | null) =>
+  invoke<ContainerStats>("docker_container_stats", {
+    containerId,
+    host: host ?? null,
+  });
+
+export const dockerContainerAction = (
+  containerId: string,
+  action: "restart" | "stop",
+  host?: string | null,
+) =>
+  invoke<void>("docker_container_action", {
+    containerId,
+    action,
+    host: host ?? null,
+  });
+
+export interface ContainerFsEntry {
+  name: string;
+  is_dir: boolean;
+  /** Bytes, só para arquivo comum. */
+  size: number | null;
+  /** Alvo, quando é link simbólico. */
+  link_target: string | null;
+}
+
+export interface ContainerFsFile {
+  text: string;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export const dockerFsList = (containerId: string, path: string, host?: string | null) =>
+  invoke<ContainerFsEntry[]>("docker_fs_list", { containerId, path, host: host ?? null });
+
+export const dockerFsRead = (containerId: string, path: string, host?: string | null) =>
+  invoke<ContainerFsFile>("docker_fs_read", { containerId, path, host: host ?? null });
+
+/** Texto com segredos mascarados pelo core (#10), para copiar. */
+export const exportRedacted = (lines: string[]) =>
+  invoke<string>("export_redacted", { lines });
+
+/** Grava o texto mascarado em ~/Downloads; devolve o caminho. */
+export const exportDownload = (name: string, lines: string[]) =>
+  invoke<string>("export_download", { name, lines });
+
+export interface LspTextEdit {
+  range: LspRange;
+  new_text: string;
+}
+
+export interface LspQuickFix {
+  title: string;
+  preferred: boolean;
+  edits: LspTextEdit[];
+}
+
+export const lspCodeActions = (
+  id: SessionId,
+  path: string,
+  diagnostics: LspDiagnostic[],
+) => invoke<LspQuickFix[]>("lsp_code_actions", { id, path, diagnostics });
+
+export const lspSymbolPath = (
+  id: SessionId,
+  path: string,
+  line: number,
+  character: number,
+) => invoke<string[]>("lsp_symbol_path", { id, path, line, character });
+
+// --- Serviços e portas -------------------------------------------------------
+
+export type ServiceOrigin =
+  | { kind: "session"; session_id: SessionId }
+  | { kind: "tyba" }
+  | { kind: "docker" }
+  | { kind: "outside" }
+  | { kind: "system" }
+  | { kind: "other_user" };
+
+/** Por que o core não encerra o processo. */
+export type KillRefusal =
+  | "pid1"
+  | "tyba"
+  | "system"
+  | "other_user"
+  | "session_shell"
+  | "docker"
+  | "unknown";
+
+export interface PortEntry {
+  port: number;
+  addresses: string[];
+  pid: number;
+  /** Identidade do processo junto do pid: volta no encerrar. */
+  start_ms: number;
+  comm: string;
+  /** Já redigido no core. */
+  command: string;
+  origin: ServiceOrigin;
+  cpu_percent: number | null;
+  rss_bytes: number | null;
+  pgid: number | null;
+  refusal: KillRefusal | null;
+}
+
+export interface RemotePort {
+  port: number;
+  addresses: string[];
+  process: string | null;
+  pid: number | null;
+}
+
+export type ServicesList =
+  | { target: "local"; ports: PortEntry[] }
+  | { target: "remote"; alias: string; ports: RemotePort[] };
+
+export interface ServiceTreeNode {
+  pid: number;
+  start_ms: number;
+  depth: number;
+  comm: string;
+  command: string;
+  ports: number[];
+  cpu_percent: number | null;
+  rss_bytes: number | null;
+  refusal: KillRefusal | null;
+}
+
+export type SignalTarget = { kind: "group"; pgid: number } | { kind: "process"; pid: number };
+
+export interface ServiceDetail {
+  tree: ServiceTreeNode[];
+  group: { pid: number; comm: string }[];
+  target: SignalTarget | null;
+}
+
+export interface SessionProcs {
+  session_id: SessionId;
+  nodes: ServiceTreeNode[];
+}
+
+export interface KillOutcome {
+  exited: boolean;
+  target: SignalTarget | null;
+  /** > 0: o SIGKILL fica disponível depois disso (segundo comando). */
+  force_after_ms: number;
+}
+
+/** `null` = a máquina local, sem sessão (a tela aberta pelo Orbit). */
+export const servicesList = (id: SessionId | null) => invoke<ServicesList>("services_list", { id });
+
+export const servicesDetail = (pid: number) => invoke<ServiceDetail>("services_detail", { pid });
+
+export const servicesProcesses = () => invoke<SessionProcs[]>("services_processes");
+
+/** `group` = o pgid que a confirmação mostrou (`null` = só o processo); o
+ *  core recusa se o alvo mudou. */
+export const servicesKill = (pid: number, startMs: number, group: number | null) =>
+  invoke<KillOutcome>("services_kill", { pid, startMs, group });
+
+export const servicesForceKill = (pid: number, startMs: number, group: number | null) =>
+  invoke<KillOutcome>("services_force_kill", { pid, startMs, group });
+
+export const servicesBringHere = (sessionId: SessionId, port: number) =>
+  invoke<SessionTunnel>("services_bring_here", { sessionId, port });
+
+export const servicesSessionPorts = () =>
+  invoke<Record<SessionId, number[]>>("services_session_ports");
+
+export const onSessionPorts = (
+  handler: (ports: Record<SessionId, number[]>) => void,
+): Promise<UnlistenFn> =>
+  listen<Record<SessionId, number[]>>("services://session-ports", (e) => handler(e.payload));
+
+export const servicesScreenSection = (workspace: WorkspaceId, section: ServicesSection) =>
+  invoke<void>("services_screen_section", { workspace, section });
+
+export const servicesScreenOnlyMine = (workspace: WorkspaceId, onlyMine: boolean) =>
+  invoke<void>("services_screen_only_mine", { workspace, onlyMine });
+
+export const servicesScreenSelect = (
+  workspace: WorkspaceId,
+  row: { port: number; pid: number } | null,
+) =>
+  invoke<void>("services_screen_select", {
+    workspace,
+    port: row?.port ?? null,
+    pid: row?.pid ?? null,
+  });

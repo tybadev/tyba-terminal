@@ -84,12 +84,15 @@ Você lê o que vai colar. É esse o ponto.
 
 Escolheu, o foco volta para o terminal.
 
+{/* PRINT: colar-varias-linhas — diálogo "Colar várias linhas?" sobre um pane de shell, com três linhas fictícias (`cd ~/projetos/api`, `bun install`, `bun run build`) e os botões Cancelar, Colar como uma linha e Colar
+<Frame>![Diálogo Colar várias linhas?](/images/v2/colar-varias-linhas.png)</Frame> */}
+
 ## O que isso não é
 
 <Warning>
 A checagem de colagem olha para a **forma** do texto: ele pode rodar sozinho? Ela **não julga o que o comando faz**. `rm -rf /` colado numa linha só, sem controle nenhum, cola direto e em silêncio — para a checagem, é um comando esperando seu Enter, e é você quem aperta.
 
-Quem julga o que um comando faz é a [classificação de risco](/pt-br/seguranca/classificacao-de-risco), e ela vale para o que **os agentes** pedem para executar. Colar é você. A responsabilidade continua sua.
+Colar é você, e a responsabilidade continua sua.
 </Warning>
 
 ## O que não existe
@@ -103,8 +106,8 @@ Quem julga o que um comando faz é a [classificação de risco](/pt-br/seguranca
 ## Veja também
 
 <CardGroup cols={2}>
-  <Card title="Classificação de risco" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
-    Verde, amarelo, vermelho — o que os agentes podem rodar.
+  <Card title="O guarda-corpo" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
+    O que os agentes não fazem, nunca.
   </Card>
   <Card title="Usando o terminal" icon="terminal" href="/pt-br/terminal/usando-o-terminal">
     O outro lado: selecionar e copiar.

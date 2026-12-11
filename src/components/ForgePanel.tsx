@@ -3,8 +3,6 @@ import { useTranslation } from "react-i18next";
 import {
   CaretDown,
   CaretRight,
-  GithubLogo,
-  GitlabLogo,
 } from "@phosphor-icons/react";
 
 import { Button } from "@/components/ui/button";
@@ -19,6 +17,10 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { PrStatusIcon } from "@/components/icons/PrStatusIcon";
+import { ForgeLoading } from "./ForgeLoading";
+import { useRelative } from "./GitHistoryView";
+import { GitHubIcon } from "@/components/icons/GitHubIcon";
+import { GitLabIcon } from "@/components/icons/GitLabIcon";
 import { openExternalUrl } from "@/lib/clipboard";
 import { translateError } from "@/lib/errors";
 import {
@@ -56,9 +58,9 @@ const REFRESH_MS = 15000;
 type Tab = "ci" | "prs";
 
 const TONE_DOT_CLASS: Record<CheckTone, string> = {
-  success: "bg-tyba-green",
-  failure: "bg-tyba-red",
-  pending: "bg-tyba-amber",
+  success: "bg-tyba-green-fill",
+  failure: "bg-tyba-red-fill",
+  pending: "bg-tyba-amber-fill",
 };
 
 function ToneDot({ tone }: { tone: CheckTone }) {
@@ -66,7 +68,7 @@ function ToneDot({ tone }: { tone: CheckTone }) {
     <span
       aria-hidden="true"
       className={`size-1.5 shrink-0 rounded-full ${TONE_DOT_CLASS[tone]} ${
-        tone === "pending" ? "motion-safe:animate-pulse" : ""
+        tone === "pending" ? "tyba-pulse" : ""
       }`}
     />
   );
@@ -106,6 +108,7 @@ function Expander({
 function Jobs({ sessionId, runId }: { sessionId: SessionId; runId: number }) {
   const { t } = useTranslation();
   const [jobs, setJobs] = useState<WorkflowJob[] | null>(null);
+  const [startedAt] = useState(() => Date.now());
 
   useEffect(() => {
     let alive = true;
@@ -119,9 +122,7 @@ function Jobs({ sessionId, runId }: { sessionId: SessionId; runId: number }) {
 
   if (jobs === null) {
     return (
-      <p className="py-1 pl-6 text-[11px] text-tyba-text-faint">
-        {t("ciLoading")}
-      </p>
+      <ForgeLoading step={t("loadForgeJobs")} startedAt={startedAt} shape={null} className="pl-3" />
     );
   }
 
@@ -144,12 +145,27 @@ function Jobs({ sessionId, runId }: { sessionId: SessionId; runId: number }) {
   );
 }
 
-function CiTab({ sessionId }: { sessionId: SessionId }) {
+const RUN_STATUS_KEY: Record<CheckTone, string> = {
+  success: "ciRunPassed",
+  failure: "ciRunFailed",
+  pending: "ciRunRunning",
+};
+
+const RUN_STATUS_CLASS: Record<CheckTone, string> = {
+  success: "text-tyba-green",
+  failure: "text-tyba-red",
+  pending: "text-tyba-amber",
+};
+
+/** Runs de CI da sessão. `wide` é o filtro "CI" da aba de PRs (sem teto de altura). */
+export function CiTab({ sessionId, wide = false }: { sessionId: SessionId; wide?: boolean }) {
   const { t } = useTranslation();
+  const relative = useRelative();
   const [runs, setRuns] = useState<WorkflowRun[] | null>(null);
   const [supported, setSupported] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
+  const [startedAt, setStartedAt] = useState(() => Date.now());
 
   const load = useCallback(async () => {
     try {
@@ -160,8 +176,9 @@ function CiTab({ sessionId }: { sessionId: SessionId }) {
       setRuns(result ?? []);
       setError(null);
     } catch (e) {
+      // Sem `setRuns([])`: na primeira carga, `runs` segue `null` e a falha
+      // aparece no carregamento, com "Tentar de novo".
       setError(translateError(e, t));
-      setRuns([]);
     }
   }, [sessionId, t]);
 
@@ -175,17 +192,32 @@ function CiTab({ sessionId }: { sessionId: SessionId }) {
     return () => window.clearInterval(timer);
   }, [runs, load]);
 
+  if (runs === null) {
+    return (
+      <ForgeLoading
+        step={t("loadForgeRuns")}
+        startedAt={startedAt}
+        error={error}
+        onRetry={() => {
+          setError(null);
+          setStartedAt(Date.now());
+          void load();
+        }}
+        rows={3}
+      />
+    );
+  }
   if (error) {
     return <div className="px-2 py-5 text-center text-xs text-tyba-red">{error}</div>;
   }
-  if (runs === null) return <Message>{t("ciLoading")}</Message>;
   if (!supported) return <Message>{t("ciUnsupported")}</Message>;
   if (runs.length === 0) return <Message>{t("ciEmpty")}</Message>;
 
   return (
-    <ul className="flex max-h-80 flex-col gap-0.5 overflow-y-auto p-1">
+    <ul className={`flex flex-col gap-0.5 p-1 ${wide ? "" : "max-h-80 overflow-y-auto"}`}>
       {sortRuns(runs).map((run) => {
         const open = expanded === run.id;
+        const tone = runTone(run);
         return (
           <li key={run.id}>
             <div className="flex items-center gap-1">
@@ -199,10 +231,19 @@ function CiTab({ sessionId }: { sessionId: SessionId }) {
                 onClick={() => void openExternalUrl(run.url)}
                 className="flex min-w-0 flex-1 items-center gap-2 rounded-md p-1.5 text-left text-xs hover:bg-tyba-text/[.04]"
               >
-                <ToneDot tone={runTone(run)} />
-                <span className="min-w-0 truncate">{run.name}</span>
-                <span className="ml-auto shrink-0 truncate font-mono text-[10px] text-tyba-text-faint">
+                <ToneDot tone={tone} />
+                <span className="min-w-0 flex-1 truncate">
+                  {run.name}
+                  <span className="text-tyba-text-faint"> · {run.event}</span>
+                </span>
+                <span className="shrink-0 truncate font-mono text-[10px] text-tyba-text-faint">
                   {run.head_branch}
+                </span>
+                <span className={`shrink-0 text-[11px] ${RUN_STATUS_CLASS[tone]}`}>
+                  {t(RUN_STATUS_KEY[tone])}
+                </span>
+                <span className="shrink-0 text-[10px] text-tyba-text-faint">
+                  {relative(run.created_at, Date.now())}
                 </span>
               </button>
             </div>
@@ -219,6 +260,7 @@ function PrsTab({ sessionId, isMr }: { sessionId: SessionId; isMr: boolean }) {
   const [prs, setPrs] = useState<PullRequest[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
+  const [startedAt] = useState(() => Date.now());
 
   useEffect(() => {
     let alive = true;
@@ -237,7 +279,16 @@ function PrsTab({ sessionId, isMr }: { sessionId: SessionId; isMr: boolean }) {
   if (error) {
     return <div className="px-2 py-5 text-center text-xs text-tyba-red">{error}</div>;
   }
-  if (prs === null) return <Message>{t("ciLoading")}</Message>;
+  if (prs === null) {
+    return (
+      <ForgeLoading
+        step={t(isMr ? "loadForgeMrs" : "loadForgePrs", { forge: isMr ? "GitLab" : "GitHub" })}
+        em={[isMr ? "GitLab" : "GitHub"]}
+        startedAt={startedAt}
+        shape="prs"
+      />
+    );
+  }
   if (prs.length === 0) {
     return (
       <Message>{t(isMr ? "headerPrPanelEmptyMr" : "headerPrPanelEmpty")}</Message>
@@ -343,8 +394,11 @@ export function ForgePanel({
   if (!sessionId || !shouldShowPrIcon(status)) return null;
 
   const isMr = status?.kind === "gitlab";
-  const Logo = isMr ? GitlabLogo : GithubLogo;
+  const Logo = isMr ? GitLabIcon : GitHubIcon;
   const title = t(isMr ? "headerMrPanelTitle" : "headerPrPanelTitle");
+
+  // GitHub: PRs e CI moram na tela cheia de Git (seções PRs e CI).
+  if (!isMr) return null;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -355,7 +409,7 @@ export function ForgePanel({
               variant="ghost"
               size="icon"
               aria-label={title}
-              className="size-6 rounded-[4px] text-tyba-text-muted hover:text-tyba-text"
+              className="h-7 w-[30px] rounded-[6px] text-tyba-text-faint hover:text-tyba-text"
             >
               <Logo size={16} />
             </Button>

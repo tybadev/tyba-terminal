@@ -2,8 +2,18 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # The integration branch also runs on push: that is what saves the Rust
+    # cache there. PRs into it can only restore caches from their base branch
+    # or the default one — without this, every PR compiled from scratch.
+    branches: [main, v2/integracao-hibrida]
   pull_request:
+
+# A new push to the same PR (or another merge into the integration branch)
+# cancels the run it replaces instead of queueing behind it for the same
+# scarce macOS runners. main is never cancelled: each run there checks a merge.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # The gates live in one place (gates.yml) and are called from here and from the
 # release. Duplicating the steps meant a fix to one copy silently left the other

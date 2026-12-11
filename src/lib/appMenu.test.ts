@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
 import {
+  KILL_ALL_SESSIONS_ID,
   buildMenuSpec,
   isMenuExtraId,
   toAccelerator,
@@ -94,6 +95,24 @@ describe("buildMenuSpec", () => {
       "paste",
       "select_all",
     ]);
+  });
+
+  it("põe o Encerrar todas as sessões logo antes do Encerrar, sem atalho", () => {
+    const app = buildMenuSpec(t, MAC_BINDINGS).submenus[0].items;
+    const at = app.findIndex(
+      (item) => item.kind === "action" && item.id === KILL_ALL_SESSIONS_ID,
+    );
+    expect(at).toBeGreaterThan(0);
+    expect(app[at]).toEqual({
+      kind: "action",
+      id: KILL_ALL_SESSIONS_ID,
+      label: "menuKillAllSessions",
+    });
+    expect(app[at + 1]).toEqual({
+      kind: "predefined",
+      name: "quit",
+      label: "menuQuit",
+    });
   });
 
   it("não traz nenhum item do Tauri no Ajuda", () => {

@@ -1,4 +1,8 @@
-export type ToastTone = "info" | "warning" | "error";
+import i18next from "i18next";
+
+import { translateError } from "./errors";
+
+export type ToastTone = "info" | "success" | "warning" | "error";
 
 /** Entrega B (§5.3): a única ação de um toast é o clique que abre o
  * navegador -- run() nunca é chamado sozinho, só pela mão do dono. */
@@ -93,10 +97,15 @@ export function toastDuration(
   return toast.action || toast.sticky ? Infinity : TOAST_AUTO_DISMISS_MS;
 }
 
+/** `detail` é o erro como veio: código do core (`AppError`) sai traduzido,
+ * texto solto sai como está. */
 export function toastError(title: string, detail?: unknown) {
   return pushToast({
     tone: "error",
     title,
-    detail: detail === undefined ? undefined : String(detail),
+    detail:
+      detail === undefined
+        ? undefined
+        : translateError(detail, (key, options) => i18next.t(key, options)),
   });
 }

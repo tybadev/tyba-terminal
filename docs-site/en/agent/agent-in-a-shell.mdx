@@ -1,120 +1,44 @@
 ---
 title: "Agent started in a shell"
-description: "Typing `claude` in a TYBA shell starts the agent with a gate — where that applies, when the jail kicks in, and what the app does when an agent starts unprotected."
+description: "Typing claude or codex in a TYBA pane starts the agent free, like in any terminal, and TYBA starts following it. What it gets, and how to run without TYBA."
 ---
 
-There are three ways an agent can start inside TYBA, and they don't give you the same protection:
+In TYBA, typing `claude` or `codex` in a pane is the normal way to run an agent. It starts **free**, in the same pane, with your shell's env and its own configuration. What changes compared to a regular terminal is that TYBA starts following it.
 
-| How it starts | What you get |
-| --- | --- |
-| **TYBA runs it** — agent session, launch config, reopen managed | Approval inbox, jail, filtered env, subagent capture, its own worktree |
-| **You type `claude` in a shell** — Linux, bash or zsh | Approval inbox, filtered env and subagent capture, always. A jail when the folder is inside a git repository in your home |
-| **Anything else** — `claude` with arguments, `command claude`, `codex`, other shells, Windows | None of that. The shell started the process, not TYBA |
+## What happens when you type `claude`
 
-## Typing `claude` turns the gate on
+On macOS and Linux, in bash or zsh with [shell integration](/en/terminal/shell-integration) on (the default), the integration defines a shell function called `claude` (`type claude` shows it). It starts the real `claude` **as a child of your shell, in the same pane**, with:
 
-On Linux, in a bash or zsh shell with [shell integration](/en/terminal/shell-integration) on (the default), typing `claude` with no arguments doesn't start a raw agent. TYBA intercepts the command **before the process is born** and starts `claude` with the approval hooks, a filtered env and, when the folder allows it, a jail.
+- **TYBA's hooks**, which only observe: status, a notice when it asks for permission, history and [subagents](/en/agent/subagents);
+- the **guardrail**: pushing to `main`/`master` refused by the `pre-push` hook, and merging and approving PRs and `--no-verify` refused by the command's text. See [The guardrail](/en/security/risk-classification).
 
-Everything happens **in the same pane**: no button, nothing ended, no new session. The agent runs as a child of your shell — when it exits, you're back at the prompt you typed from.
+When it exits, you're back at the prompt you typed it from. The first time, a notice explains:
 
-The first time, a toast explains the change:
+> TYBA now follows the claude you run here — monitor, history and notifications — with no jail and no prompts. The guard rail refuses pushes to main and PR merges.
 
-> TYBA now jails + gates when you run claude. To run without it, use command claude.
+Arguments pass straight through: `claude --resume` and `claude -p "…"` start the same way. Four flags are the exception, because they would turn off the session's hooks and, with them, the text part of the guardrail: `--bare`, `--safe-mode`, `--settings` and `--setting-sources`. The `CLAUDE_CODE_SIMPLE` and `CLAUDE_CODE_SAFE_MODE` variables are removed from the pane's env for the same reason.
 
-<Note>
-Intercepting first is what makes this possible. The approval hooks and the jail are only set up **at the moment the process is born**; a `claude` that already started raw can't have them attached afterwards. To get there first, shell integration defines a shell function called `claude` — `type claude` shows what it does.
-</Note>
+## And `codex`
 
-### When the jail kicks in
+A typed `codex` also goes through the integration: it starts free, with the sandbox and approval you configured in it, and with TYBA's `pre-push` hook. Merging and approving PRs and `--no-verify` are refused by the command's text, like with Claude. An argument that would turn that guardrail off doesn't start codex: `--disable`/`--enable` of a feature with `hooks` in its name and `-c`/`--config` with a key starting with `hooks`, `features.hooks` or `shell_environment_policy` or replacing the whole `features` table.
 
-The **gate always applies**: a risky command asks for approval in any folder. The **jail**, which limits what the agent reads and writes, only kicks in when the folder is inside a **git repository whose root is a visible folder in your home**:
+## Running without TYBA
 
-| Where you typed `claude` | Gate | Jail |
-| --- | --- | --- |
-| In a repository at `~/projects/app` | Yes | Yes |
-| In a folder without git | Yes | No |
-| In a repository at your home itself (`~`) | Yes | No |
-| In a repository under a hidden folder (`~/.config/…`) | Yes | No |
-| In a repository outside your home (`/tmp`, `/opt`…) | Yes | No |
+- **`command claude`** (or `command codex`) skips the function and runs the binary directly.
+- **An absolute path** (`/usr/local/bin/claude`) does too.
+- **`TYBA_AGENT_SHIM=0`** in your rc turns the function off for good.
 
-In the other cases there is no safe root for the jail. Without a repository there is no boundary to draw; and a repository at your home, under a hidden folder or outside your home would put within the agent's reach exactly what the jail protects — keys, tokens, other programs' config. TYBA doesn't fake protection: it starts with a gate and no jail, and says so in an **amber strip at the top of the session**:
+If TYBA can't prepare the session (the app isn't responding), `claude` starts raw instead of not starting, with a warning that it runs without TYBA's hooks: a terminal that refuses to run what you typed is broken.
 
-> claude is gated, but not jailed — the folder isn't under a repo visible under home.
+## A `claude` that slips past
 
-The same strip shows up when the system won't let the jail be set up — no user namespaces, for instance. The gate still applies.
+A `claude` that starts without going through the function (absolute path, `npx`, fish, PowerShell, shell integration off) runs without TYBA's hooks. TYBA still notices it from the process and follows what it can from disk: the transcript and the subagents.
 
-<Warning>
-**Without a jail, the agent has your user's reach.** The gate keeps asking for approval on risky commands, but whatever goes through without approval isn't confined to a folder.
-</Warning>
-
-### Running it without TYBA
-
-Two ways, and both start the agent **with no gate**, as in a plain terminal:
-
-- **`command claude`** skips the function and runs the binary directly.
-- **`claude` with any argument** — `claude --resume`, `claude -p "…"` — also starts raw. Only a bare `claude` goes through the gate: arguments change how the agent starts, and TYBA doesn't pass them into the protected path.
-
-If TYBA can't prepare the session (the app isn't responding, the folder no longer exists), `claude` starts raw instead of not starting at all: a terminal that refuses to run what you typed is broken. In all these cases TYBA notices the ungated agent and warns you, as described below.
-
-### Where it doesn't apply
-
-- **Windows and macOS** — typing `claude` in a shell doesn't go through the gate.
-- **fish, PowerShell and cmd** — the function only exists in bash and zsh.
-- **Shell integration off** — the function isn't installed, in zsh or in bash.
-- **`codex`** — only `claude` goes through the gate when typed.
-
-## Ungated agent: TYBA notices and warns you
-
-When a known agent (`claude`, `codex`) starts running **with no gate** inside a shell session, an **amber strip appears at the top of that session**:
-
-> ⚠ claude running without TYBA's gate — no approval inbox, no sandbox
-> **[Reopen managed]** **[Ignore]**
-
-The strip is **per session**, not per window: if you have a split with two shells, only the one running the agent shows the warning.
-
-<Note>
-Detection watches the terminal's processes — it **does not depend on shell integration**. It works with zsh, bash, fish, and with `claude` installed through any path.
-</Note>
-
-## Reopen managed
-
-The button takes the only path that exists for gating an already-running agent: it **ends the raw process and starts a new one, managed, in the same folder**. There is no way to inject the protections into a process that already started — the hooks are read when the agent boots.
-
-That is why it asks first. What happens:
-
-<Steps>
-<Step title="Confirmation">
-TYBA tells you it is about to end the current agent. Nothing happens without your **ok**.
-</Step>
-<Step title="Surgical shutdown">
-Only the agent dies — `SIGTERM`, a moment of grace, `SIGKILL` for whatever is left. **Your shell survives** and returns to the prompt.
-</Step>
-<Step title="Managed session">
-A new session starts in the **same folder**, with inbox, sandbox and subagent capture.
-</Step>
-</Steps>
-
-<Warning>
-**The new session starts with no history.** The raw agent's conversation is not carried over. The transcript stays on disk: inside the new agent, use `/resume` to pick up where you left off.
-</Warning>
-
-### When it can't
-
-The folder has to be a **git repository**. A managed session is repo-centric — that is what gives you the git panel, the diff and the jail's reach. `claude` running in a folder with no git shows a clear error, and the warning stays put.
-
-## Ignore
-
-Hides the warning **for that process**. A new agent in the same shell warns again — and reloading the window brings the warning back, deliberately: the session is still ungated, and TYBA will not pretend otherwise.
-
-What does **not** go away is the **no gate** badge in the session panel. As long as that agent runs unprotected, the badge stays. A `claude` that TYBA started with a gate doesn't get the badge — jailed or not.
-
-## The Agents panel works in both cases
-
-Subagents of a `claude` typed into a shell show up in the **Agents** panel, gated or not. With a gate, they arrive through the hooks, as in an agent session. Without one, TYBA reads the transcript from disk — it is the one protection that survives the raw path, and it is read-only: it shows what is happening, it does not intercept anything.
+To get the request notice and the guardrail on it too, the pane shows the **Install plugin** chip: *"This claude runs without the TYBA plugin. Install it to get notified when it asks for something."* The plugin lives in your Claude Code and only acts inside a TYBA pane. See [How TYBA talks to the agent](/en/agent/hooks#the-plugin-for-a-raw-claude).
 
 ## See also
 
-- [Claude Code and Codex](/en/agent/claude-code-and-codex) — how TYBA starts a managed agent
-- [Shell integration](/en/terminal/shell-integration) — what it injects into the shell, and how to turn it off
-- [Subagents](/en/agent/subagents) — the Agents panel and the execution tree
-- [Risk classification](/en/security/risk-classification) — what the approval gate holds back
+- [Claude Code and Codex](/en/agent/claude-code-and-codex): the agents and what the session shows
+- [Shell integration](/en/terminal/shell-integration): what it injects into the shell, and how to turn it off
+- [Subagents](/en/agent/subagents): the Agents panel
+- [The guardrail](/en/security/risk-classification): what is refused without asking

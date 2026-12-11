@@ -1,0 +1,70 @@
+---
+title: "Notes"
+description: "An Orbit note is a .md file in the graph folder. You edit it on the canvas or in your editor, and the disk always wins."
+---
+
+The Note node holds Markdown: the shared request for several agents, the plan an agent writes, the memory it looks things up in. Each note is a **real `.md` file**, which you open, version and edit wherever you like.
+
+{/* PRINT: orbit-note — a Note node "Request" with short Markdown, the **Read-only for agents** lock, the line *Reviewer wrote · 14:32* and the **Note file** menu open (Open in editor, Show in Finder, Copy path), with the path .tyba/notas/Request.md
+<Frame>![A Note node with the file menu open](/images/v2/orbit-note.png)</Frame> */}
+
+## Where the file lives
+
+```
+<graph folder>/.tyba/notas/<note name>.md
+```
+
+- With the first note, TYBA creates the folder and writes a `.gitignore` with `*` in it: notes stay **out of git** by default. To version them, delete that `.gitignore`.
+- **Renaming the node renames the `.md`**, without overwriting another file (the name gets `-2`).
+- **Deleting the node leaves the `.md` on disk.** It still shows up in the composer's `@`, marked "no node on the canvas".
+- A graph without a folder: the note stays **only in TYBA** until you pick one (**Choose folder**).
+
+The notes folder changes in `~/.tyba/config.toml`, relative to the graph folder:
+
+```toml title="~/.tyba/config.toml"
+[orbit]
+notes_dir = "docs/notes"
+```
+
+The **Note file** menu has **Open in editor**, **Show in Finder** (or **Show in folder**) and **Copy path**, which copies the relative path.
+
+## The disk always wins
+
+The `.md` is the source of truth. If it changes outside TYBA (in your editor, through a `git pull`), the note reloads by itself and shows *reloaded from disk*.
+
+If the file changed **while you were typing** in the note, nothing is lost silently. The **Changed outside TYBA** notice shows up:
+
+| Button | What it does |
+| --- | --- |
+| **Reload** | The disk version stays. |
+| **Keep mine** | Writes your text over it. |
+| **Show diff** | Shows the difference between *on disk* and *yours*. |
+
+Until you choose, nothing is written, and the notice stays even if you quit the app. The losing version isn't kept.
+
+The file was deleted or moved somewhere else? The note shows **the last text TYBA saw**, read-only, with **Write it again** and **Remove node**. An `mv` within the same folder is followed.
+
+## Who writes to the note
+
+| Connection | Who | Can |
+| --- | --- | --- |
+| **memory** | A connected Agent or Terminal | Read and write. The node shows who wrote and when. |
+| **plan** | The agent that wrote the plan | Write and check off steps. |
+| **context** (out of the note) | The receiver | Read the text, redacted. |
+
+The lock (**Read-only for agents**) locks the note: agents only read, you keep editing. On a locked note, a change from outside becomes the conflict notice instead of coming in by itself.
+
+## A note with sensitive data
+
+If the `.md` has something redaction catches (a key, a token), the note becomes **read-only in TYBA**, with the notice *"Has sensitive data: edit it in the editor."* and the **Open in editor** button. No agent writes to it. TYBA never writes redacted text into your file.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Connections" icon="share-2" href="/en/orbit/connections">
+    Memory, plan and the note → note chain.
+  </Card>
+  <Card title="Composer" icon="message-square" href="/en/orbit/composer">
+    Cite a note with `@`.
+  </Card>
+</CardGroup>

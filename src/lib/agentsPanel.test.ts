@@ -2,20 +2,15 @@ import { describe, expect, test } from "bun:test";
 
 import type {
   Session,
-  SessionKind,
   SessionStatus,
   SubagentRun,
   Workspace,
 } from "./ipc";
 import {
-  agentsPanelRunConcluded,
   agentsPanelSession,
-  agentsPanelUngated,
   deadAgentsPanels,
+  mainColumn,
   orchestratorVisual,
-  showAgentsButton,
-  trackPanelRun,
-  type PanelRunEntry,
 } from "./agentsPanel";
 
 const workspace = (over: Partial<Workspace> = {}): Workspace =>
@@ -57,6 +52,7 @@ const sub = (status: SubagentRun["status"]): SubagentRun => ({
   started_at_ms: 0,
   ended_at_ms: status === "done" ? 1 : null,
   summary: status === "done" ? "fez X" : null,
+  round: 1,
   interrupted: false,
 });
 
@@ -135,48 +131,6 @@ describe("deadAgentsPanels", () => {
   });
 });
 
-describe("showAgentsButton", () => {
-  const shell: SessionKind = { type: "shell" };
-  const agent: SessionKind = { type: "agent", runner: "claude_code" };
-  const ssh: SessionKind = { type: "ssh", host_id: "h1" };
-
-  test("shell com agente detectado → mostra o botão", () => {
-    expect(showAgentsButton(shell, true)).toBe(true);
-  });
-
-  test("shell sem detecção → sem botão", () => {
-    expect(showAgentsButton(shell, false)).toBe(false);
-  });
-
-  test("sessão de agente gerenciada → botão como hoje, independe de detecção", () => {
-    expect(showAgentsButton(agent, false)).toBe(true);
-    expect(showAgentsButton(agent, true)).toBe(true);
-  });
-
-  test("ssh nunca abre o painel de agentes, mesmo com detecção", () => {
-    expect(showAgentsButton(ssh, true)).toBe(false);
-  });
-});
-
-describe("agentsPanelUngated", () => {
-  test("shell com claude detectado, sem hosting → badge sem gate", () => {
-    expect(agentsPanelUngated({ type: "shell" }, false)).toBe(true);
-  });
-
-  test("shell com claude hospedado pelo shim v2 (hosting) → sem badge, o gate está de pé (tech-spec §7)", () => {
-    expect(agentsPanelUngated({ type: "shell" }, true)).toBe(false);
-  });
-
-  test("sessão de agente é gerenciada → sem badge, com ou sem hosting", () => {
-    expect(
-      agentsPanelUngated({ type: "agent", runner: "claude_code" }, false),
-    ).toBe(false);
-    expect(
-      agentsPanelUngated({ type: "agent", runner: "claude_code" }, true),
-    ).toBe(false);
-  });
-});
-
 describe("orchestratorVisual", () => {
   test("subagente ativo domina: em andamento (azul)", () => {
     const v = orchestratorVisual({ state: "running" }, false, [
@@ -225,94 +179,43 @@ describe("orchestratorVisual", () => {
   });
 });
 
-describe("agentsPanelRunConcluded", () => {
-  const agentKind: SessionKind = { type: "agent", runner: "claude_code" };
-  const shellKind: SessionKind = { type: "shell" };
-  const idle: SessionStatus = { state: "idle", summary: "resumo" };
+describe("mainColumn", () => {
+  // Quadro a quadro de uma rodada: painel abre, rodada assenta, `sideView`
+  // volta a null, o fade de 150ms corre com o painel ainda montado, e só então
+  // ele desmonta. Quem refaz o fit do terminal ouve `slot`.
+  test("fechar só devolve a largura cheia quando o fade termina", () => {
+    const closed = mainColumn(null, false, null, false, 0.5);
+    const open = mainColumn("agents:s1", true, "s1", false, 0.5);
+    const fading = mainColumn(null, true, "s1", false, 0.5);
+    const gone = mainColumn(null, false, "s1", false, 0.5);
 
-  test("gerenciada: turno encerrado com todos os subagentes Done conclui", () => {
-    expect(agentsPanelRunConcluded(agentKind, idle, [sub("done")])).toBe(true);
-    expect(
-      agentsPanelRunConcluded(agentKind, { state: "exited", code: 0 }, [
-        sub("done"),
-      ]),
-    ).toBe(true);
+    expect(closed.slot).toBe("full");
+    expect(open.slot).toBe("narrow");
+    // Durante o fade a coluna ainda é estreita: um relayout aqui mede 380px a
+    // menos — era o único que existia, e o terminal ficava estreito.
+    expect(fading.slot).toBe("narrow");
+    expect(fading.renderSideView).toBe("agents:s1");
+    // O desmonte muda o slot: é este quadro que tem que pedir o relayout.
+    expect(gone.slot).toBe("full");
+    expect(gone.slot).not.toBe(fading.slot);
+    expect(gone).toEqual(closed);
   });
 
-  test("gerenciada: turno ainda rodando não conclui, mesmo com subagentes Done", () => {
-    expect(
-      agentsPanelRunConcluded(agentKind, { state: "running" }, [sub("done")]),
-    ).toBe(false);
-    expect(
-      agentsPanelRunConcluded(
-        agentKind,
-        { state: "awaiting_input", hint: null, reason: "approval" },
-        [sub("done")],
-      ),
-    ).toBe(false);
+  test("segunda rodada reabre o painel estreito", () => {
+    const gone = mainColumn(null, false, "s1", false, 0.5);
+    const reopened = mainColumn("agents:s1", true, "s1", false, 0.5);
+    expect(reopened.slot).toBe("narrow");
+    expect(reopened.agentsSideNarrow).toBe(true);
+    expect(reopened.slot).not.toBe(gone.slot);
   });
 
-  test("subagente ativo nunca conclui", () => {
-    expect(agentsPanelRunConcluded(agentKind, idle, [sub("running")])).toBe(
-      false,
+  test("expandido esconde a coluna; outras views dividem pela razão", () => {
+    expect(mainColumn("agents:s1", true, "s1", true, 0.5).slot).toBe("hidden");
+    expect(mainColumn("diff:s1", false, null, false, 0.3).slot).toBe(
+      "split:0.3",
     );
-    expect(
-      agentsPanelRunConcluded(shellKind, { state: "running" }, [
-        sub("done"),
-        sub("starting"),
-      ]),
-    ).toBe(false);
-  });
-
-  test("painel sem rodada (zero subagentes) nunca conclui", () => {
-    expect(agentsPanelRunConcluded(agentKind, idle, [])).toBe(false);
-    expect(agentsPanelRunConcluded(shellKind, { state: "running" }, [])).toBe(
-      false,
+    expect(mainColumn("diff:s1", false, null, false, 0.4).slot).toBe(
+      "split:0.4",
     );
-  });
-
-  test("shell: todos Done conclui independente do status da sessão", () => {
-    expect(
-      agentsPanelRunConcluded(shellKind, { state: "running" }, [sub("done")]),
-    ).toBe(true);
-  });
-});
-
-describe("trackPanelRun", () => {
-  test("painel abrindo no meio da rodada arma e fecha na conclusão", () => {
-    const opened = trackPanelRun(undefined, "s1", false);
-    expect(opened.entry).toEqual({ session: "s1", armed: true });
-    expect(opened.action).toBe("cancel");
-
-    const running = trackPanelRun(opened.entry, "s1", false);
-    expect(running.action).toBe("cancel");
-
-    const concluded = trackPanelRun(running.entry, "s1", true);
-    expect(concluded.action).toBe("schedule");
-    expect(concluded.entry.armed).toBe(false);
-
-    const after = trackPanelRun(concluded.entry, "s1", true);
-    expect(after.action).toBe("none");
-  });
-
-  test("painel reaberto depois da conclusão não agenda fechamento", () => {
-    const reopened = trackPanelRun(undefined, "s1", true);
-    expect(reopened.entry).toEqual({ session: "s1", armed: false });
-    expect(reopened.action).toBe("cancel");
-    expect(trackPanelRun(reopened.entry, "s1", true).action).toBe("none");
-  });
-
-  test("rodada nova depois da conclusão re-arma e fecha de novo no fim", () => {
-    const handled: PanelRunEntry = { session: "s1", armed: false };
-    const rearmed = trackPanelRun(handled, "s1", false);
-    expect(rearmed.entry.armed).toBe(true);
-    expect(trackPanelRun(rearmed.entry, "s1", true).action).toBe("schedule");
-  });
-
-  test("painel trocando de sessão recomeça o rastreio", () => {
-    const s1: PanelRunEntry = { session: "s1", armed: false };
-    const swapped = trackPanelRun(s1, "s2", false);
-    expect(swapped.entry).toEqual({ session: "s2", armed: true });
-    expect(swapped.action).toBe("cancel");
   });
 });

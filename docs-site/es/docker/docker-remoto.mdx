@@ -1,19 +1,20 @@
 ---
 title: "Docker remoto"
-description: "El panel apuntando a un host SSH — inferido del workspace activo. Exige clave, y el compose se queda fuera."
+description: "La pantalla de Docker en una sesión SSH muestra los containers del servidor. Un host con contraseña necesita una sesión abierta, y el compose se queda fuera."
 ---
 
-El panel de containers tiene un **selector de objetivo**: **Local** o el **alias** de cualquier host SSH registrado.
+Es el buen caso de uso de todo esto: estás en una sesión SSH en un host, abres la [pantalla de Docker](/es/docker/contenedores), y ya está listando los containers **de allá**.
 
-Es el buen caso de uso de todo esto: estás en una sesión SSH en un host, abres el panel, y ya está listando los containers **de allá**.
-
-## El objetivo se infiere del workspace
+## El objetivo viene de la sesión
 
 <Note>
-**Casi nunca necesitas tocar el selector.** Si el workspace activo es una sesión SSH, el panel ya abre apuntando a ese host.
+**No hay selector de objetivo.** La pantalla de Docker de una sesión SSH apunta a su host; la de una sesión local, a esta máquina. El subtítulo dice cuál: `local` o el alias del host. En una [sesión en el daemon del host](/es/ssh/daemon-en-el-host), el icono de Docker no aparece.
 </Note>
 
-Workspace local, objetivo Local. Workspace de un host, ese host como objetivo. El selector está ahí para cuando quieras salir del valor por defecto.
+Para ver los containers de otro host, abre la pantalla en una sesión SSH de ese host.
+
+{/* PRINT: docker-remoto — pantalla de Docker en una sesión SSH del host ficticio "prod-api": subtítulo con el alias, franja "Docker on prod-api" y 2 containers ficticios
+<Frame>![Pantalla de Docker en una sesión SSH, listando los containers del servidor](/images/v2/docker-remoto.png)</Frame> */}
 
 ## Cómo funciona por debajo
 
@@ -29,47 +30,45 @@ Nada de daemon expuesto, nada de puerto abierto, nada de TLS que configurar. Es 
 
 ### El shell de un container remoto
 
-Abrir el shell de un container remoto crea un **workspace propio**, con el **alias en el título y el color del host**.
+En la pantalla de Docker, el shell del container vive dentro de la propia pantalla, con la franja azul que dice dónde corren los comandos. En cambio, el shell o los logs de un container remoto abiertos **en una pestaña** crean un **workspace propio**, con el **alias en el título y el color del host**.
 
 Eso es a propósito: **no secuestra tu pane SSH**. Mezclar los dos dejaría el `sh: postgres` de esta máquina con la misma cara que el que corre en el host remoto, y confundirlos sale caro.
 
 ## Las limitaciones
 
 <Warning>
-**Un host solo-contraseña no funciona. El Docker remoto exige clave.**
+**Un host con contraseña solo funciona con una sesión SSH abierta en él.**
 
-El helper de Docker llama a `ssh` con el stdin nulo — no hay dónde aparezca el prompt de contraseña, ni quién lo responda. El caso no da un error claro: **cae en el timeout**.
-
-Forzar `BatchMode` daría un mensaje mejor, pero rompería tu sesión interactiva. Entonces: registra una **Private key (path)** en el host, y el panel remoto funciona.
+El helper de Docker llama a `ssh` con el stdin nulo — no hay dónde aparezca el prompt de contraseña. Por eso, en un host con autenticación **Password**, la pantalla remota solo conecta por la conexión reutilizada de una sesión SSH ya abierta en ese host. Sin ella (y siempre en Windows, que no tiene `ControlMaster`), TYBA lo rechaza en el acto con *"uses a password: open an SSH session on that host first"*. Con clave (agente o archivo), la pantalla funciona sin sesión abierta. Ver [Autenticación](/es/ssh/hosts-y-grupos).
 </Warning>
 
 <Warning>
-**El compose no corre en el objetivo remoto.** Up, down, restart, abrir la carpeta del proyecto y abrir el archivo compose quedan **deshabilitados** cuando el objetivo es un host SSH.
+**El compose no corre en el objetivo remoto.** compose up, down, restart, **Open project** y **View `compose.yml`** quedan **deshabilitados** cuando el objetivo es un host SSH, con la pista *"Compose is local only — compose paths are local."*
 
 El motivo: esas acciones dependen de rutas del proyecto **en esta máquina**, y la ruta del host remoto no existe aquí. Para compose remoto, usa un pane SSH y corre `docker compose` allá.
 </Warning>
 
-Lo que **sí** funciona remotamente: listar, logs, shell y remover.
+Lo que **sí** funciona remotamente: listar, logs, shell, archivos, detalles, parar, reiniciar, remover, imágenes y volúmenes.
 
 ### Es más lento — y está bien
 
-El refresh remoto paga handshake, red y, en la primera conexión, **lo que tu autenticación SSH exija** — escribir la passphrase de la clave, tocar la YubiKey, aprobar en el agent. El timeout local mide un Docker que responde en milisegundos; el remoto gana bastante más holgura, porque con el techo local el panel remoto solo entregaba una lista vacía.
+El refresh remoto (cada 15 segundos) paga handshake, red y, en la primera conexión, **lo que tu autenticación SSH exija** — escribir la passphrase de la clave, tocar la YubiKey, aprobar en el agent. El timeout local mide un Docker que responde en milisegundos; el remoto gana bastante más holgura, porque con el techo local la pantalla remota solo entregaba una lista vacía.
 
 Después de la primera conexión, el [`ControlMaster`](/es/ssh/hosts-y-grupos) reusa la conexión y las llamadas vuelven a ser rápidas.
 
 <Note>
-**La disponibilidad se cachea por objetivo.** Docker en esta máquina no dice nada sobre Docker en un host remoto, así que cada objetivo tiene su propio estado — y el panel no se queda repreguntando cada vez que le echas un ojo.
+**La disponibilidad se cachea por objetivo.** Docker en esta máquina no dice nada sobre Docker en un host remoto, así que cada objetivo tiene su propio estado — y la pantalla no se queda repreguntando cada vez que le echas un ojo.
 </Note>
 
 <Warning>
-Esto vale para **Windows** también: sin `ControlMaster`, cada llamada del panel remoto puede reabrir la conexión y volver a pedir autenticación.
+Esto vale para **Windows** también: sin `ControlMaster`, cada llamada de la pantalla remota puede reabrir la conexión y volver a pedir autenticación.
 </Warning>
 
 ## Ver también
 
 <CardGroup cols={2}>
   <Card title="Containers" icon="container" href="/es/docker/contenedores">
-    El panel, la integración y lo que hace en local.
+    La pantalla, la integración y lo que hace en local.
   </Card>
   <Card title="Hosts y grupos" icon="hard-drive" href="/es/ssh/hosts-y-grupos">
     El registro, la clave y el Include que hacen que esto funcione.

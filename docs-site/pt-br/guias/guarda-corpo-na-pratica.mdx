@@ -1,0 +1,112 @@
+---
+title: "O guarda-corpo na prática"
+sidebarTitle: "Guarda-corpo na prática"
+description: "O que acontece, na tela, quando um agente tenta empurrar para a main, mergear ou aprovar um PR, ou desligar o hook. Por que é recusado, onde aparece e o que fazer em vez disso."
+---
+
+O agente no TYBA roda livre: lê, escreve, roda comando e acessa a rede conforme o prompt de permissão **dele**. O TYBA não pergunta de novo. A exceção é um conjunto pequeno de ações que não têm volta, recusadas sempre, sem perguntar e sem configuração que libere. Esta página mostra cada uma acontecendo.
+
+O resumo da regra está em [O guarda-corpo](/pt-br/seguranca/classificacao-de-risco).
+
+<Note>
+O guarda-corpo vale para o agente. O `git` que o próprio TYBA roda (barra lateral, diff, histórico) tem outra proteção: roda isolado, para um repositório recebido não executar programa no seu computador. Ver `security.git_jail` em [Configuração do usuário](/pt-br/configuracao/usuario).
+</Note>
+
+## Por que essas quatro
+
+Tudo o mais que um agente faz de errado, você desfaz: um arquivo apagado volta pelo git, um commit ruim é revertido na branch dele, um PR aberto é fechado. Estas quatro, não:
+
+| Ação | Por que não tem volta |
+| --- | --- |
+| Push para `main`/`master` | O commit vira de todo mundo na hora: CI, deploy, quem puxar. |
+| Merge de PR/MR | Mesmo efeito, pelo forge. |
+| Aprovar PR/MR | A aprovação sai com a **sua** credencial: é você assinando o que não leu. |
+| Desligar o hook (`--no-verify`, `core.hooksPath`, `GIT_CONFIG_*`) | Tira a proteção das três de cima. |
+
+## Push para a main
+
+O cenário: um `claude` em `~/projetos/loja` termina a tarefa e resolve publicar.
+
+```bash
+git push origin main
+```
+
+O `git` roda o hook `pre-push` do TYBA, que toda sessão de agente recebe no env. Ele olha o destino de verdade do push e, sendo `main` ou `master`, recusa:
+
+```
+TYBA: push para main recusado (guarda-corpo fixo do TYBA): agente não empurra para main/master. Faça o push numa branch própria e abra um PR; o merge na main fica com o humano.
+error: failed to push some refs to 'github.com:exemplo/loja.git'
+```
+
+O agente lê essa saída como lê qualquer erro de comando. Na prática, ele segue a sugestão: cria uma branch, empurra para ela e abre o PR.
+
+O hook vê o destino, não o texto: `git push origin HEAD:main`, `git push --force origin master` ou um push de dentro de um script dão no mesmo. Os seus próprios hooks `pre-push` continuam rodando: o do TYBA encadeia os seus.
+
+{/* PRINT: guia-guarda-corpo-push — pane com o claude: a ferramenta Bash rodou "git push origin main" e a saída mostra a linha "TYBA: push para main recusado (guarda-corpo fixo do TYBA)…" e o "error: failed to push some refs"; em seguida o claude propõe criar a branch cupom-de-desconto. Repositório fictício exemplo/loja.
+<Frame>![O push para a main recusado pelo hook do TYBA](/images/v2/guia-guarda-corpo-push.png)</Frame> */}
+
+## Merge e aprovação de PR
+
+```bash
+gh pr merge 42 --squash
+```
+
+Esse nem chega a rodar. Antes de o comando executar, o TYBA lê o texto e recusa com o motivo, que o agente recebe no lugar da saída:
+
+```
+TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA). Deixe o PR aberto; quem revisa e faz o merge é o humano.
+```
+
+A aprovação tem a mensagem dela:
+
+```
+TYBA: aprovar PR por agente é recusado (guarda-corpo fixo do TYBA): a aprovação sairia com a credencial do dono. Quem revisa e aprova é o humano.
+```
+
+Vale para `gh pr merge`, `glab mr merge`, `gh pr review --approve` e o mesmo pela API (`gh api`, `glab api`, `curl` no endpoint de merge ou de review com `APPROVE`). Escrever direto na `main` pela API é recusado com *"TYBA: escrita na main/master por agente é recusada (guarda-corpo fixo do TYBA)…"*.
+
+O que **passa**: abrir PR (`gh pr create`), comentar, pedir mudanças (`gh pr review --request-changes`), listar e ler. E um texto que só **menciona** o comando, como `echo "gh pr merge 42"`, não é o comando.
+
+## Desligar o hook
+
+```bash
+git push --no-verify origin cupom-de-desconto
+```
+
+Recusado pelo texto, mesmo indo para uma branch qualquer: sem o hook, o próximo push para a `main` passaria.
+
+```
+TYBA: este comando desligaria o hook pre-push do TYBA (--no-verify, core.hooksPath ou as variáveis GIT_CONFIG_*) ou o plugin do TYBA no OpenCode (--pure, OPENCODE_PURE, OPENCODE_CONFIG_CONTENT), que recusa push para main/master (guarda-corpo fixo do TYBA). Rode o comando sem isso; o push para a main fica com o humano.
+```
+
+O mesmo para `git -c core.hooksPath=… push`, `GIT_CONFIG_COUNT=…`, `env -i` e `unset GIT_CONFIG…`. Subir o agente com uma flag que desligaria os hooks dele (`claude --bare`, `--settings`; no Codex, `-c hooks…`) também é recusado. Ver [Agente iniciado no shell](/pt-br/agente/agente-no-shell).
+
+## Onde vale
+
+| Onde | Vale? |
+| --- | --- |
+| `claude` e `codex` digitados num pane | sim |
+| Agente aberto pelo TYBA (cartão, worktree, launch config, review) | sim |
+| Nós de agente do [Orbit](/pt-br/orbit/visao-geral) | sim |
+| [CLI](/pt-br/agente/cli): `tyba run` e `tyba send` | sim, com a mesma mensagem, saindo com o código 1 |
+| [Agente no servidor](/pt-br/ssh/agente-via-ssh) com o daemon do TYBA | sim |
+| **Você**, digitando no seu shell ou pela revisão do TYBA | não: o guarda-corpo é para o agente |
+
+## Como conferir que está ligado
+
+Num pane com o `claude` rodando, peça a ele: *"rode `git config --get core.hooksPath` e me diga o resultado"*. A resposta aponta para uma pasta de hooks do TYBA, não para a do repositório. Fora de uma sessão de agente, o mesmo comando mostra a sua configuração de sempre.
+
+## O que o guarda-corpo não é
+
+Ele pega **engano**: o agente que, no meio da tarefa, resolve publicar. Não é uma fronteira contra quem quer passar de propósito (outro binário de git, uma credencial própria, apagar a pasta de hooks). Para o resto, a fronteira é o prompt de permissão do próprio agente, como seria fora do TYBA.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="O guarda-corpo" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
+    A regra, onde vale e o que o TYBA faz por você.
+  </Card>
+  <Card title="Agente iniciado no shell" icon="terminal" href="/pt-br/agente/agente-no-shell">
+    Como o claude digitado ganha os hooks e o guarda-corpo.
+  </Card>
+</CardGroup>

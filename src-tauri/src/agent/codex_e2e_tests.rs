@@ -62,7 +62,7 @@ fn codex_real_executa_o_hook_do_tyba_e_o_session_start_chega_no_core() {
             env.insert(key.to_string(), value);
         }
     }
-    let built = CodexRunner.build_command(&repo, &env, &hooks, None);
+    let built = CodexRunner.build_command(&repo, &env, &hooks, None, None);
 
     let argv: Vec<String> = built
         .get_argv()
@@ -102,6 +102,13 @@ fn codex_real_executa_o_hook_do_tyba_e_o_session_start_chega_no_core() {
         "o hook do Tyba não chegou no core — trust rejeitado ou hook ignorado.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+    // `UserPromptSubmit` também dispara antes da chamada ao modelo: prova que
+    // o trust computado vale para os hooks de observação, não só para o
+    // `SessionStart`.
+    assert!(
+        events.iter().any(|e| e == "UserPromptSubmit"),
+        "hook de observação ignorado pelo Codex: {events:?}"
     );
 }
 

@@ -22,6 +22,7 @@ export type KeyAction =
   | "nextAttentionSession"
   | "prevTab"
   | "nextTab"
+  | "tabBack"
   | "splitRight"
   | "splitDown"
   | "nextPane"
@@ -29,12 +30,19 @@ export type KeyAction =
   | "paneRight"
   | "paneUp"
   | "paneDown"
+  | "paneZoom"
+  | "paneSwapLeft"
+  | "paneSwapRight"
+  | "paneSwapUp"
+  | "paneSwapDown"
+  | "paneBack"
   | "copy"
   | "paste"
   | "search"
   | "selectAll"
   | "richInput"
-  | "promptLine";
+  | "promptLine"
+  | "toggleOrbit";
 
 export const KEY_ACTIONS: KeyAction[] = [
   "paletteActions",
@@ -57,6 +65,7 @@ export const KEY_ACTIONS: KeyAction[] = [
   "nextAttentionSession",
   "prevTab",
   "nextTab",
+  "tabBack",
   "splitRight",
   "splitDown",
   "nextPane",
@@ -64,12 +73,19 @@ export const KEY_ACTIONS: KeyAction[] = [
   "paneRight",
   "paneUp",
   "paneDown",
+  "paneZoom",
+  "paneSwapLeft",
+  "paneSwapRight",
+  "paneSwapUp",
+  "paneSwapDown",
+  "paneBack",
   "copy",
   "paste",
   "search",
   "selectAll",
   "richInput",
   "promptLine",
+  "toggleOrbit",
 ];
 
 export type KeyCategory =
@@ -112,17 +128,25 @@ export const KEY_ACTION_CATEGORY: Record<KeyAction, KeyCategory> = {
   nextAttentionSession: "navigation",
   prevTab: "navigation",
   nextTab: "navigation",
+  tabBack: "navigation",
   nextPane: "navigation",
   paneLeft: "navigation",
   paneRight: "navigation",
   paneUp: "navigation",
   paneDown: "navigation",
+  paneZoom: "panes",
+  paneSwapLeft: "panes",
+  paneSwapRight: "panes",
+  paneSwapUp: "panes",
+  paneSwapDown: "panes",
+  paneBack: "panes",
   copy: "terminal",
   paste: "terminal",
   search: "terminal",
   selectAll: "terminal",
   richInput: "general",
   promptLine: "general",
+  toggleOrbit: "general",
 };
 
 export const ACTION_LABEL_KEYS: Record<KeyAction, string> = {
@@ -146,6 +170,7 @@ export const ACTION_LABEL_KEYS: Record<KeyAction, string> = {
   nextAttentionSession: "nextAttentionSessionNav",
   prevTab: "prevTabNav",
   nextTab: "nextTabNav",
+  tabBack: "tabBackNav",
   splitRight: "splitRight",
   splitDown: "splitDown",
   nextPane: "nextPane",
@@ -153,12 +178,19 @@ export const ACTION_LABEL_KEYS: Record<KeyAction, string> = {
   paneRight: "paneRight",
   paneUp: "paneUp",
   paneDown: "paneDown",
+  paneZoom: "paneZoom",
+  paneSwapLeft: "paneSwapLeft",
+  paneSwapRight: "paneSwapRight",
+  paneSwapUp: "paneSwapUp",
+  paneSwapDown: "paneSwapDown",
+  paneBack: "paneBack",
   copy: "copySelection",
   paste: "pasteClipboard",
   search: "searchTerminal",
   selectAll: "selectAllTerminal",
   richInput: "richInputToggle",
   promptLine: "promptModeEnabled",
+  toggleOrbit: "toggleOrbit",
 };
 
 export const KEY_CATEGORY_LABEL_KEYS: Record<KeyCategory, string> = {
@@ -172,6 +204,24 @@ export const KEY_CATEGORY_LABEL_KEYS: Record<KeyCategory, string> = {
 
 export function isTerminalAction(action: KeyAction): boolean {
   return KEY_ACTION_CATEGORY[action] === "terminal";
+}
+
+/**
+ * Com o Orbit aberto, o teclado é dele: das ações do app (atalho ou menu
+ * nativo) só valem as que não mexem na grade de terminais escondida embaixo.
+ * ⌘W fecharia um pane que nem está à vista, ⌘L mandaria `clear` a outro
+ * shell; o resto (copiar, colar, selecionar) fica com o xterm do nó. O
+ * ⌘⇧G do Rich Input vale: no Orbit ele abre o compositor (B2), não a caixa
+ * da grade escondida. O ⌘⇧D (dividir abaixo) também: no Orbit é o Design
+ * Mode do nó Navegador selecionado (B7).
+ */
+export function allowedUnderOrbit(action: KeyAction): boolean {
+  return (
+    action === "newWindow" ||
+    action === "toggleOrbit" ||
+    action === "richInput" ||
+    action === "splitDown"
+  );
 }
 
 export function actionsByCategory(): [KeyCategory, KeyAction[]][] {
@@ -204,6 +254,7 @@ export const MAC_BINDINGS: Bindings = {
   nextAttentionSession: "meta+shift+a",
   prevTab: "meta+shift+arrowleft",
   nextTab: "meta+shift+arrowright",
+  tabBack: "meta+[",
   splitRight: "meta+d",
   splitDown: "meta+shift+d",
   nextPane: "meta+]",
@@ -211,12 +262,19 @@ export const MAC_BINDINGS: Bindings = {
   paneRight: "meta+alt+arrowright",
   paneUp: "meta+alt+arrowup",
   paneDown: "meta+alt+arrowdown",
+  paneZoom: "meta+shift+enter",
+  paneSwapLeft: "meta+alt+shift+arrowleft",
+  paneSwapRight: "meta+alt+shift+arrowright",
+  paneSwapUp: "meta+alt+shift+arrowup",
+  paneSwapDown: "meta+alt+shift+arrowdown",
+  paneBack: "meta+alt+[",
   copy: "meta+c",
   paste: "meta+v",
   search: "meta+f",
   selectAll: "meta+a",
   richInput: "meta+shift+g",
   promptLine: "meta+shift+l",
+  toggleOrbit: "meta+shift+m",
 };
 
 export const PC_BINDINGS: Bindings = {
@@ -240,6 +298,7 @@ export const PC_BINDINGS: Bindings = {
   nextAttentionSession: "ctrl+alt+shift+a",
   prevTab: "ctrl+pageup",
   nextTab: "ctrl+pagedown",
+  tabBack: "alt+[",
   splitRight: "ctrl+alt+d",
   splitDown: "ctrl+shift+d",
   nextPane: "ctrl+tab",
@@ -247,12 +306,22 @@ export const PC_BINDINGS: Bindings = {
   paneRight: "ctrl+alt+arrowright",
   paneUp: "ctrl+alt+arrowup",
   paneDown: "ctrl+alt+arrowdown",
+  // Sem tecla de fábrica no PC (o dono escolhe no editor de atalhos).
+  // Ctrl+Alt+[ é o AltGr+[ de teclados europeus, Alt+Shift+setas é do
+  // CodeMirror e das TUIs, Ctrl+Shift+Enter é a quebra de linha do agente.
+  paneZoom: "",
+  paneSwapLeft: "",
+  paneSwapRight: "",
+  paneSwapUp: "",
+  paneSwapDown: "",
+  paneBack: "",
   copy: "ctrl+shift+c",
   paste: "ctrl+shift+v",
   search: "ctrl+shift+f",
   selectAll: "ctrl+shift+a",
   richInput: "ctrl+shift+g",
   promptLine: "ctrl+shift+l",
+  toggleOrbit: "ctrl+alt+m",
 };
 
 export const DEFAULT_BINDINGS: Bindings = IS_MAC ? MAC_BINDINGS : PC_BINDINGS;
@@ -272,6 +341,30 @@ export function isPaneResizeChord(e: KeyboardEvent): boolean {
 
 export const PANE_RESIZE_COMBO_PREFIX = IS_MAC ? "meta+ctrl" : "ctrl+alt+shift";
 
+/**
+ * Voltar de aba com o foco DENTRO do editor de código. Lá o ⌘[ é do
+ * CodeMirror (desindentar) e fica com ele; o voltar passa a este acorde. No
+ * editor não há panes, então o acorde de foco de pane não perde nada.
+ */
+export const TAB_BACK_EDITOR_COMBO = IS_MAC
+  ? "meta+alt+arrowleft"
+  : "ctrl+alt+arrowleft";
+
+/**
+ * Quem fica com o acorde de voltar: `back` (volta de aba), `native` (deixa o
+ * editor de código tratar — ⌘[ desindenta) ou `null` (não é voltar).
+ */
+export function tabBackRoute(
+  combo: string | null,
+  bindings: Bindings,
+  inCodeEditor: boolean,
+): "back" | "native" | null {
+  if (!combo) return null;
+  if (combo === bindings.tabBack) return inCodeEditor ? "native" : "back";
+  if (inCodeEditor && combo === TAB_BACK_EDITOR_COMBO) return "back";
+  return null;
+}
+
 export const OPEN_LATEST_SESSION_COMBO = IS_MAC
   ? "meta+shift+o"
   : "ctrl+alt+shift+o";
@@ -286,8 +379,26 @@ export const BINDINGS_PREF_KEY = "pref.keybindings";
 
 export const captureState = { active: false };
 
+/**
+ * No mac, Option troca a tecla pelo caractere dela (⌥[ vira "“"), e o combo
+ * ⌘⌥[ nunca casaria. Caractere fora do ASCII com Option: a tecla do
+ * `code` (posição do teclado americano). Só no mac — no PC Ctrl+Alt é o
+ * AltGr, e "€" (AltGr+E) viraria um atalho.
+ */
+export function optionBaseKey(key: string, code: string | undefined): string {
+  if (key.length !== 1 || key.charCodeAt(0) < 128 || !code) return key;
+  if (code === "BracketLeft") return "[";
+  if (code === "BracketRight") return "]";
+  const letter = /^Key([A-Z])$/.exec(code);
+  if (letter) return letter[1].toLowerCase();
+  const digit = /^Digit(\d)$/.exec(code);
+  return digit ? digit[1] : key;
+}
+
 export function comboOf(e: KeyboardEvent): string | null {
-  const key = e.key.toLowerCase();
+  const key = (
+    IS_MAC && e.altKey ? optionBaseKey(e.key, e.code) : e.key
+  ).toLowerCase();
   if (["meta", "control", "alt", "shift"].includes(key)) return null;
   const parts: string[] = [];
   if (e.metaKey) parts.push("meta");
@@ -340,9 +451,46 @@ export function formatCombo(combo: string): string {
 }
 
 export function comboKeys(combo: string): string[] {
+  // Ação sem atalho ("" — ver `PC_BINDINGS`): nenhuma tecla.
+  if (!combo) return [];
   return combo
     .split("+")
     .map((part) => SYMBOLS[part] ?? part.toUpperCase());
+}
+
+/**
+ * O atalho do "Trocar com o vizinho" no menu do pane (quadro Z1: ⌘⌥⇧
+ * ←→↑↓): os modificadores comuns às quatro trocas e as setas. Se o dono
+ * separou as quatro em acordes diferentes, cada uma com o seu.
+ */
+export function swapHintLabel(bindings: Bindings): string {
+  const combos = [
+    bindings.paneSwapLeft,
+    bindings.paneSwapRight,
+    bindings.paneSwapUp,
+    bindings.paneSwapDown,
+  ];
+  const prefixes = combos.map((c) => c.split("+").slice(0, -1).join("+"));
+  const keys = combos.map((c) => c.split("+").pop() ?? "");
+  const arrows = ["arrowleft", "arrowright", "arrowup", "arrowdown"];
+  if (prefixes.every((p) => p === prefixes[0]) && keys.every((k, i) => k === arrows[i])) {
+    const mods = comboKeys(`${prefixes[0]}+x`).slice(0, -1).join(COMBO_SEPARATOR);
+    return `${mods} ←→↑↓`;
+  }
+  return combos.filter(Boolean).map(formatCombo).join(" ");
+}
+
+/**
+ * Quem fica com o acorde de maximizar: com o foco na caixa de prompt
+ * (RichInput), ⌘⇧↩ é dela (Shift+Enter quebra a linha); fora, maximiza.
+ */
+export function paneZoomRoute(
+  combo: string | null,
+  bindings: Bindings,
+  inRichInput: boolean,
+): "zoom" | "native" | null {
+  if (!combo || combo !== bindings.paneZoom) return null;
+  return inRichInput ? "native" : "zoom";
 }
 
 /**
@@ -420,6 +568,19 @@ export function ptyNewlineFor(
   if (event.metaKey) return null;
   const modified = event.shiftKey || event.ctrlKey || event.altKey;
   return modified ? PTY_NEWLINE : null;
+}
+
+/** Só os atalhos que fogem do padrão: é isso que vai para o config.toml, que
+ * guarda apenas os ajustes e assim serve em Mac e PC. */
+export function bindingOverrides(
+  bindings: Bindings,
+  defaults: Bindings = DEFAULT_BINDINGS,
+): Partial<Bindings> {
+  const out: Partial<Bindings> = {};
+  for (const action of KEY_ACTIONS) {
+    if (bindings[action] !== defaults[action]) out[action] = bindings[action];
+  }
+  return out;
 }
 
 export function parseBindings(raw: string | null): Bindings {

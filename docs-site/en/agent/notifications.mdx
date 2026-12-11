@@ -1,97 +1,69 @@
 ---
 title: "Notifications"
 sidebarTitle: "Notifications"
-description: "When the system pings you, why the text comes censored, and the shortcut that opens the session behind the last alert."
+description: "When TYBA notifies you, what the notice carries, Deny on macOS, the usage limit warning and the shortcut that opens the last notice's session."
 ---
 
-An agent session has dead time. You leave the window, and the question is how to come back at the right moment — without staring at it.
+Agent sessions have dead time. You leave the window, and the question is how to come back at the right moment without watching.
 
-## Only when you are not looking
+## What notifies
 
-<Note>
-**A native notification only fires when the TYBA window is out of focus.**
-</Note>
+In **Settings → Notifications → When to notify**:
 
-It is the first thing TYBA checks. With the window focused, it does not notify: you are looking at the sidebar and the inbox, and a system banner would be noise on top of information already on screen.
-
-## When it fires
-
-| Situation | When |
+| Event | What it is |
 | --- | --- |
-| The agent finished the turn | after ~2s of settling |
-| The agent wants an answer | immediately |
-| A command is waiting for approval | immediately |
+| **An agent needs you** | It asked for permission, asked a question or stopped waiting. The notice takes you to the session; you answer in the agent's prompt. |
+| **An agent finished its turn** | Stays quiet if you're already looking at the session. |
+| **Usage limit is close** | At 85% of Claude's 5-hour window. |
+
+The end of a turn waits about 2 seconds before notifying: agents often stop and come back in a blink, and a new turn in the meantime swallows the notice. Permission requests and questions notify right away.
+
+**Sound** (macOS only): in **When to play** (**Never**, **On requests**, **Always**) and **Which sound**, with **Listen** to try it first.
+
+The system notification only goes out with the TYBA window out of focus. Whether the system lets TYBA notify is up to macOS: under **Outside the window → macOS notifications** you see the state, send a **Test notification** and open System Settings with **Open Settings**.
+
+{/* PRINT: configuracoes-notificacoes — Settings › Notifications in the light theme, macOS: the three When to notify events on, Sound on "On requests" with the Glass sound, and the macOS notifications line with Test notification and Open Settings
+<Frame>![Settings › Notifications](/images/v2/configuracoes-notificacoes.png)</Frame> */}
+
+## Inside the app: Notifications
+
+The tray icon in the header opens the list, with a counter when something needs you. At the top, what **Needs you**; below, the rest: finished turns, failures, limit warnings and the request history (*approved in the terminal*, *denied in the terminal*, *closed without a decision*). **Go** takes you to the session; **Mark all as read** clears the counter.
 
 <Note>
-**The ~2 seconds only apply to the end of a turn.** The agent tends to stop and come back in a blink — the delay keeps you from being told about a "done" that is no longer true. If a new turn started in the meantime, the alert is swallowed.
-
-TYBA also uses those 2s to re-read the end of the conversation and write a body better than "finished". Approvals and requests for an answer wait for nothing — you are the one blocking the agent.
+**Nothing is approved from a notice.** The request shows up so you know; you answer in the agent's prompt, in the terminal.
 </Note>
 
-## What shows up
+### Deny from the notification (macOS)
 
-**Title:** `Tyba — <session name>`. With no name, it becomes `Tyba — agent session`.
+On macOS, the notice that the agent asked for permission has a **Deny** button. It sends `Esc` to the prompt, **only if that request is still open**: if you already answered in the terminal, or another request opened since, the old Deny does nothing. Approving still happens only in the terminal.
 
-**Body:** what happened — `Approval pending: <command>`, `Agent waiting for your answer`, or a summary of what it did.
+## Usage limit
 
-### The body is redacted
+With Claude Code, TYBA reads the usage of the 5-hour and 7-day windows. At 85% of the 5-hour window, it warns you: the toast says *5h limit at 85%, resets at 03:40 PM* and the Notifications entry reads *85% of the 5-hour limit*. When the limit is hit, the notice says the agent stopped and when it comes back.
+
+## The text is redacted
 
 <Warning>
-**Secrets do not become notifications.** Before the text turns into a system banner, it passes through a filter that swaps known patterns for `[REDACTED]`.
+**Secrets don't become notifications.** Before it becomes a notice, the text goes through a filter that swaps known patterns (AWS keys, `sk-…` tokens, GitHub and GitLab tokens, JWTs) for `[REDACTED]`.
 </Warning>
 
-What gets wiped:
+A system notification shows on the lock screen and may go to another paired device: it's the TYBA text that most easily leaves your machine. It's a filter by **known pattern**, not a universal detector.
 
-```
-AKIA… / ASIA…      AWS keys
-sk-…               OpenAI-format keys
-ghp_ ghu_ gho_     GitHub tokens
-ghs_ ghr_
-glpat-…            GitLab tokens
-JWT                three-part tokens
-```
-
-The reason is reach: a system notification shows on the lock screen, lands in the notification center, and can travel to your watch or the other paired laptop. It is the TYBA text that most escapes your machine — so it is the one that can least afford to carry a secret.
-
-<Note>
-It is a **known-pattern** filter, not a universal detector. A password that doesn't look like any of those formats gets through. The real defense is the agent [not receiving your secrets](/en/reference/repo-config) — redaction is the last line, not the first.
-</Note>
-
-## Back to the session behind the last alert
+## Back to the last notice's session
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
-| Open the session behind the last alert | `⌘⇧O` | `Ctrl+Alt+Shift+O` |
+| Open the last notice's session | `⌘⇧O` | `Ctrl+Alt+Shift+O` |
 
-It takes you straight to the last session that asked for attention — no hunting through the sidebar for which of the seven tabs it was.
-
-<Note>
-**It cannot be remapped.** It does not appear in Settings → Shortcuts; it is constant. There is even a test that stops any default shortcut from colliding with that combination.
-
-With no alert pending, it does nothing.
-</Note>
-
-## What does not exist
-
-<Warning>
-**There is no notification on/off switch.** No preference, nowhere. If TYBA has something to say and the window is out of focus, it says it.
-
-**There is no sound.** None, neither configurable nor fixed. The notifications are visual.
-</Warning>
-
-To silence them, the tool is **your system**: macOS's Do Not Disturb, Windows's Focus Assist, whatever your Linux desktop offers. TYBA uses the native API, so respecting the system's silence comes for free.
-
-<Note>
-The only thing called "Notifications" in Settings is the **title of the inbox panel**. It is not a group of options.
-</Note>
+With no pending notice, it does nothing.
 
 ## See also
 
 <CardGroup cols={2}>
   <Card title="Claude Code and Codex" icon="robot" href="/en/agent/claude-code-and-codex">
-    The statuses that generate the alerts.
+    The statuses that create notices.
   </Card>
-  <Card title="Risk classification" icon="shield" href="/en/security/risk-classification">
-    What makes a command stop and call you.
+  <Card title="The guardrail" icon="shield" href="/en/security/risk-classification">
+    What is refused without asking.
   </Card>
 </CardGroup>

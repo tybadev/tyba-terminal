@@ -33,6 +33,22 @@ pub enum NotifyKind {
     ///
     /// Nasce desligada — ver [`default_enabled`].
     ObservedRequest,
+    /// O prompt de permissão do próprio Claude abriu no terminal da sessão.
+    ///
+    /// É um pedido de fato (o hook `PermissionRequest` declarou), e por isso
+    /// lê e grava **a mesma preferência** de [`NotifyKind::Request`]: para o
+    /// usuário, "o agente parou pedindo permissão" é uma coisa só, venha a
+    /// pergunta do gate do TYBA ou do prompt nativo. Espécie separada só para
+    /// o core saber de onde o aviso saiu — nunca um interruptor a mais.
+    NativePrompt,
+    /// O uso da conta cruzou 85% de uma janela de limite (ver
+    /// `agent::usage::LimitTracker`).
+    ///
+    /// Espécie própria porque o quadro de Configurações dá a ela um interruptor
+    /// próprio ("O limite de uso está perto"): não é o agente parado esperando
+    /// alguém, é um aviso de que ele vai parar em breve. Quem desliga o pedido
+    /// não perde este, e vice-versa.
+    UsageLimit,
 }
 
 impl NotifyKind {
@@ -40,17 +56,19 @@ impl NotifyKind {
     /// encontrada, e o usuário volta ao default sem ter mexido em nada.
     pub const fn enabled_key(self) -> &'static str {
         match self {
-            NotifyKind::Request => "pref.notify.request.enabled",
+            NotifyKind::Request | NotifyKind::NativePrompt => "pref.notify.request.enabled",
             NotifyKind::Done => "pref.notify.done.enabled",
             NotifyKind::ObservedRequest => "pref.notify.observed_request.enabled",
+            NotifyKind::UsageLimit => "pref.notify.usage_limit.enabled",
         }
     }
 
     pub const fn sound_key(self) -> &'static str {
         match self {
-            NotifyKind::Request => "pref.notify.request.sound",
+            NotifyKind::Request | NotifyKind::NativePrompt => "pref.notify.request.sound",
             NotifyKind::Done => "pref.notify.done.sound",
             NotifyKind::ObservedRequest => "pref.notify.observed_request.sound",
+            NotifyKind::UsageLimit => "pref.notify.usage_limit.sound",
         }
     }
 }
@@ -65,13 +83,19 @@ impl NotifyKind {
 /// decide quem pode interromper — o `notifies` do manifesto — é declarada por
 /// **nós**, nos manifestos embutidos. Com o padrão ligado, o usuário consentiria
 /// uma vez ao conceito e daí em diante o TYBA escolheria por release quem tem
-/// licença de interromper a máquina dele. E destoaria do resto do desenho: o
-/// agente sem gate tem seção separada no quadro, badge "sem gate" e "sem sinal"
-/// em vez de cor — tudo diz que ele é de segunda classe, e só a notificação
-/// nasceria tão barulhenta quanto a do agente com hook.
+/// licença de interromper a máquina dele. E o palpite é de tela, não de hook:
+/// o agente deduzido mostra "sem sinal" em vez de cor quando a tela não diz o
+/// estado, e a notificação dele não deveria nascer tão barulhenta quanto a do
+/// agente com hook.
 pub const fn default_enabled(kind: NotifyKind) -> bool {
     match kind {
-        NotifyKind::Request | NotifyKind::Done => true,
+        // O limite nasce ligado: é o aviso que já saía antes de ter
+        // interruptor (pela preferência de pedido), e é fato da conta, não
+        // palpite.
+        NotifyKind::Request
+        | NotifyKind::NativePrompt
+        | NotifyKind::Done
+        | NotifyKind::UsageLimit => true,
         NotifyKind::ObservedRequest => false,
     }
 }
@@ -87,13 +111,15 @@ pub const fn default_sound(kind: NotifyKind) -> Option<&'static str> {
     #[cfg(target_os = "macos")]
     {
         match kind {
-            NotifyKind::Request => Some("Ping"),
+            NotifyKind::Request | NotifyKind::NativePrompt => Some("Ping"),
             NotifyKind::Done => Some("Glass"),
             // O mesmo som do pedido de propósito: o som carrega **urgência**, e
             // um agente esperando é igualmente urgente venha o sinal do hook ou
             // da tela. O que separa as duas espécies é o interruptor, não o
             // timbre — e quem quiser distinguir de ouvido troca este aqui.
             NotifyKind::ObservedRequest => Some("Ping"),
+            // O som que ele tinha quando saía pela preferência de pedido.
+            NotifyKind::UsageLimit => Some("Ping"),
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -101,6 +127,17 @@ pub const fn default_sound(kind: NotifyKind) -> Option<&'static str> {
         let _ = kind;
         None
     }
+}
+
+/// Os sons do macOS que as Configurações oferecem. O "▶ ouvir" só toca um
+/// destes: o nome vira caminho fixo em `/System/Library/Sounds`, nunca um
+/// caminho vindo de fora.
+pub const MAC_SOUNDS: &[&str] = &["Ping", "Glass", "Submarine", "Hero", "Funk", "Blow"];
+
+pub fn preview_sound_path(name: &str) -> Option<std::path::PathBuf> {
+    MAC_SOUNDS
+        .contains(&name)
+        .then(|| std::path::PathBuf::from(format!("/System/Library/Sounds/{name}.aiff")))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,9 +181,108 @@ pub fn resolve(
     NotifyPolicy { enabled, sound }
 }
 
+/// Agente livre, fatia 5: o aviso de quando o agente pede algo. Diz só quem
+/// pede e onde — a pergunta está no prompt do próprio agente, e é lá que se
+/// responde. Nada aqui aprova coisa nenhuma.
+pub fn asking_body(agent: &str, project: Option<&str>, branch: Option<&str>) -> String {
+    let mut body = format!("O {agent} está pedindo algo");
+    for part in [project, branch].into_iter().flatten() {
+        if !part.is_empty() {
+            body.push_str(" · ");
+            body.push_str(part);
+        }
+    }
+    body
+}
+
+/// Por quanto tempo o clique num aviso ainda leva à sessão dele.
+pub const CLICK_TARGET_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// A sessão do último aviso do sistema mostrado com o TYBA fora de foco.
+///
+/// O plugin de notificação não avisa o clique no desktop; clicar no aviso só
+/// traz o app para a frente. Então a primeira vez que a janela ganha foco
+/// depois do aviso conta como o clique nele (uma vez só, e só dentro de
+/// [`CLICK_TARGET_TTL`]): quem decide se há aonde ir é quem consome.
+#[derive(Debug, Default)]
+pub struct ClickTarget(parking_lot::Mutex<Option<(crate::session::SessionId, std::time::Instant)>>);
+
+impl ClickTarget {
+    /// Saiu um aviso da sessão `id` com a janela fora de foco.
+    pub fn shown(&self, id: crate::session::SessionId, at: std::time::Instant) {
+        *self.0.lock() = Some((id, at));
+    }
+
+    /// A janela ganhou foco: a sessão do aviso, se ainda vale. Esvazia sempre.
+    pub fn take(&self, now: std::time::Instant) -> Option<crate::session::SessionId> {
+        let (id, at) = self.0.lock().take()?;
+        (now.saturating_duration_since(at) <= CLICK_TARGET_TTL).then_some(id)
+    }
+}
+
+/// O alvo do clique do app (um só, como a janela).
+pub fn click_target() -> &'static ClickTarget {
+    static TARGET: std::sync::OnceLock<ClickTarget> = std::sync::OnceLock::new();
+    TARGET.get_or_init(ClickTarget::default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_target_is_the_last_notice_once_and_while_fresh() {
+        use std::time::{Duration, Instant};
+        let target = ClickTarget::default();
+        let t0 = Instant::now();
+        assert_eq!(target.take(t0), None);
+        let (a, b) = (
+            crate::session::SessionId::new_v4(),
+            crate::session::SessionId::new_v4(),
+        );
+        target.shown(a, t0);
+        target.shown(b, t0);
+        assert_eq!(target.take(t0 + Duration::from_secs(5)), Some(b));
+        // Uma vez só: o foco seguinte não volta à sessão.
+        assert_eq!(target.take(t0 + Duration::from_secs(6)), None);
+        // Velho: o foco já não é o clique no aviso, e esvazia igual.
+        target.shown(a, t0);
+        assert_eq!(
+            target.take(t0 + CLICK_TARGET_TTL + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(target.take(t0), None);
+    }
+
+    #[test]
+    fn pedido_diz_quem_projeto_e_branch() {
+        assert_eq!(
+            asking_body("Claude", Some("muriki-api"), Some("feat/x")),
+            "O Claude está pedindo algo · muriki-api · feat/x"
+        );
+        assert_eq!(
+            asking_body("Claude", Some("notas"), None),
+            "O Claude está pedindo algo · notas"
+        );
+        assert_eq!(
+            asking_body("Claude", None, None),
+            "O Claude está pedindo algo"
+        );
+        assert_eq!(
+            asking_body("Codex", Some(""), Some("main")),
+            "O Codex está pedindo algo · main"
+        );
+    }
+
+    #[test]
+    fn ouvir_so_toca_som_da_lista() {
+        assert_eq!(
+            preview_sound_path("Ping"),
+            Some(std::path::PathBuf::from("/System/Library/Sounds/Ping.aiff"))
+        );
+        assert_eq!(preview_sound_path("../../etc/passwd"), None);
+        assert_eq!(preview_sound_path(""), None);
+    }
 
     #[test]
     fn sem_preferencia_gravada_o_aviso_sai_com_o_som_de_fabrica() {
@@ -216,10 +352,14 @@ mod tests {
         );
     }
 
-    const ESPECIES: [NotifyKind; 3] = [
+    /// Espécies com interruptor próprio. `NativePrompt` fica de fora de
+    /// propósito: divide as chaves de `Request` (ver
+    /// `prompt_nativo_segue_a_preferencia_de_pedido`).
+    const ESPECIES: [NotifyKind; 4] = [
         NotifyKind::Request,
         NotifyKind::Done,
         NotifyKind::ObservedRequest,
+        NotifyKind::UsageLimit,
     ];
 
     #[test]
@@ -267,6 +407,62 @@ mod tests {
         assert!(
             leia(NotifyKind::Done).enabled,
             "a conclusão foi arrastada por uma escolha que não era dela"
+        );
+    }
+
+    /// O prompt nativo é pedido: mesma chave, mesmo default, mesmo som. Quem
+    /// desligou o aviso de pedido não pode ser interrompido pelo prompt nativo.
+    #[test]
+    fn prompt_nativo_segue_a_preferencia_de_pedido() {
+        assert_eq!(
+            NotifyKind::NativePrompt.enabled_key(),
+            NotifyKind::Request.enabled_key()
+        );
+        assert_eq!(
+            NotifyKind::NativePrompt.sound_key(),
+            NotifyKind::Request.sound_key()
+        );
+        assert_eq!(
+            default_sound(NotifyKind::NativePrompt),
+            default_sound(NotifyKind::Request)
+        );
+        assert!(resolve(NotifyKind::NativePrompt, None, None).enabled);
+        assert!(!resolve(NotifyKind::NativePrompt, Some("off"), None).enabled);
+        assert!(resolve(NotifyKind::NativePrompt, Some("talvez"), None).enabled);
+    }
+
+    /// O interruptor "O limite de uso está perto": nasce ligado, desliga só
+    /// ele, e o pedido desligado não o leva junto.
+    #[test]
+    fn limite_de_uso_tem_interruptor_proprio() {
+        assert_eq!(
+            NotifyKind::UsageLimit.enabled_key(),
+            "pref.notify.usage_limit.enabled"
+        );
+        assert_eq!(
+            NotifyKind::UsageLimit.sound_key(),
+            "pref.notify.usage_limit.sound"
+        );
+        assert!(resolve(NotifyKind::UsageLimit, None, None).enabled);
+        assert!(!resolve(NotifyKind::UsageLimit, Some("off"), None).enabled);
+        assert!(resolve(NotifyKind::UsageLimit, Some("talvez"), None).enabled);
+        assert_eq!(
+            default_sound(NotifyKind::UsageLimit),
+            default_sound(NotifyKind::Request)
+        );
+
+        let gravado = [(NotifyKind::Request.enabled_key(), "off")];
+        let leia = |kind: NotifyKind| {
+            let bruto = gravado
+                .iter()
+                .find(|(chave, _)| *chave == kind.enabled_key())
+                .map(|(_, valor)| *valor);
+            resolve(kind, bruto, None)
+        };
+        assert!(!leia(NotifyKind::Request).enabled);
+        assert!(
+            leia(NotifyKind::UsageLimit).enabled,
+            "desligar o pedido calou o aviso de limite"
         );
     }
 

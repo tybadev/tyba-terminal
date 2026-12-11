@@ -42,9 +42,9 @@ O clipe ao lado abre o seletor de arquivos do sistema e insere o caminho — rel
 
 Esta é a parte que confunde, então aqui está inteira.
 
-O que manda é a preferência **"Enviar com Ctrl+Enter"** (Configurações → Preferências), **ligada por padrão**:
+O que manda é a opção **Enviar com** (Configurações → Agentes → Caixa de prompt), que vem em **Ctrl Enter**:
 
-| Você aperta | Ligada (padrão) | Desligada |
+| Você aperta | Ctrl Enter (padrão) | Enter |
 | --- | --- | --- |
 | `↵` | Quebra linha | **Envia** |
 | `Ctrl+↵` / `⌘↵` | **Envia** | **Nada acontece** |
@@ -70,7 +70,7 @@ O atalho de envio (`⌘↵` / `Ctrl+↵`) [não é remapeável](/pt-br/interface
 
 ## O aviso de prompt sensível
 
-Com **"Avisar sobre prompt sensível"** ligada (padrão), o core olha o texto antes de enviar. Se ele acha que tem dado sensível, o envio **não acontece**: o botão fica âmbar e aparece *"Pode conter dado sensível — clique de novo para enviar."*
+Com **"Avisar se o prompt tiver uma chave"** ligada (padrão), o core olha o texto antes de enviar. Se ele acha que tem dado sensível, o envio **não acontece**: o botão fica âmbar e aparece *"Pode conter dado sensível — clique de novo para enviar."*
 
 Apertar de novo envia. É um pedágio de um clique, não um bloqueio.
 
@@ -91,15 +91,15 @@ Editar o texto rearma o aviso. Se a checagem falhar, o prompt **vai** — ela fa
 
 ## As preferências
 
-Todas em **Configurações → Preferências**:
+Todas em **Configurações → Agentes → Caixa de prompt**:
 
 | Preferência | Padrão | O que faz |
 | --- | --- | --- |
-| Enviar com Ctrl+Enter | **Ligada** | A tabela acima |
-| Abrir sozinho quando o agente estiver ocioso | Desligada | A caixa aparece quando o agente para |
+| Enviar com | **Ctrl Enter** | A tabela acima |
+| Abrir quando o agente para | Desligada | A caixa aparece quando o agente para |
 | Abrir ao iniciar sessão de agente | Desligada | Já nasce aberta na sessão de agente |
 | Fechar após enviar | **Ligada** | Some depois do envio, foco volta ao terminal |
-| Avisar sobre prompt sensível | **Ligada** | O pedágio acima |
+| Avisar se o prompt tiver uma chave | **Ligada** | O pedágio acima |
 
 Com "Fechar após enviar" desligada, a caixa fica aberta e vazia — bom para quem manda vários prompts seguidos.
 

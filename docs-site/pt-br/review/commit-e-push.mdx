@@ -3,7 +3,7 @@ title: "Commit e push"
 description: "A barra de commit do painel de revisão, a sugestão de mensagem pelo agente, e as duas coisas que o push recusa."
 ---
 
-Commit e push moram no painel de revisão, depois do diff — na ordem em que você lê, não em que o git executa. E ambos rodam **pelo TYBA, fora da jaula**: a sessão do agente nunca teve credencial de rede.
+Commit e push moram no painel de revisão, depois do diff — na ordem em que você lê, não em que o git executa. E ambos rodam **pelo TYBA**, quando você clica.
 
 ## A barra de commit
 
@@ -22,7 +22,7 @@ Ela só existe quando há algo staged ou modificado. Sumiu, é porque o worktree
 Só entra no commit o que está staged — é `git commit -m` puro. Mensagem vazia é recusada antes de encostar no git.
 
 <Note>
-**Não existe** amend, commit assinado por opção, `--no-verify`, nem mensagem de múltiplas linhas: o campo é de uma linha só.
+**Não existe** amend, commit assinado por opção, `--no-verify`, nem mensagem de múltiplas linhas: o campo é de uma linha só. (A seção **Alterações** da tela Git tem a própria barra de commit, com amend.)
 </Note>
 
 ## Sugerir a mensagem
@@ -43,7 +43,7 @@ O botão `✦` ao lado do campo manda o **diff staged** para um agente headless 
   </Tab>
 </Tabs>
 
-O prompt pede uma linha só, em **conventional commits** (`tipo(escopo): resumo`), em português. Da resposta, o TYBA pega a primeira linha não-vazia e tira aspas e crases em volta — se o agente resolver explicar, a explicação é jogada fora.
+O prompt pede uma linha só, em **conventional commits** (`tipo(escopo): resumo`), no idioma da interface: português com a UI em português, inglês com qualquer outro. Da resposta, o TYBA pega a primeira linha não-vazia e tira aspas e crases em volta — se o agente resolver explicar, a explicação é jogada fora.
 
 | Detalhe | Valor |
 | --- | --- |
@@ -57,7 +57,7 @@ O prompt pede uma linha só, em **conventional commits** (`tipo(escopo): resumo`
 
 ### Qual agente responde
 
-O de **Configurações → Preferências → Agente de review**. E aqui há uma pegadinha:
+O de **Configurações → Agentes → Review do diff → Quem recebe seus comentários**. E aqui há uma pegadinha:
 
 <Note>
 A sugestão só aceita `claude` ou `codex`. Se o seu agente de review é um **comando custom**, a sugestão cai em **`claude`** — não no seu comando. O core recusa qualquer outro nome antes de executar nada.
@@ -78,7 +78,7 @@ Sem diálogo, sem escolher remote, sem escolher branch. O `origin` e a branch em
 <Warning>
 **`main` e `master` são recusadas pelo core, sempre.** Não importa quem clicou: a checagem é da branch atual, não de quem pediu.
 
-Do lado do agente a mesma regra é mais dura ainda — `git push origin main` [nem chega a virar pedido de aprovação](/pt-br/seguranca/classificacao-de-risco#o-que-nem-chega-a-ser-perguntado).
+Do lado do agente vale o mesmo: `git push origin main` feito por ele é [recusado sem perguntar](/pt-br/seguranca/classificacao-de-risco#o-que-nem-chega-a-ser-perguntado), pelo hook `pre-push`.
 </Warning>
 
 **HEAD destacado** também é recusado: sem branch, não há o que fazer com `-u`.
@@ -89,7 +89,7 @@ Do lado do agente a mesma regra é mais dura ainda — `git push origin main` [n
 | --- | --- |
 | **Force push** | Não existe. Nem opção, nem caixinha. |
 | **Escolher remote** | Não existe. É `origin`. |
-| **Pull / rebase no painel** | Não existe. Há `fetch` no seletor de branch, e é só. |
+| **Pull / rebase no painel** | Não existe. Há `fetch` no seletor de branch, e é só. Fetch, pull (só fast-forward) e push com confirmação ficam no cabeçalho da tela Git. |
 | **Push sem ter commitado** | O botão nem aparece. |
 
 ## Veja também
@@ -104,7 +104,7 @@ Do lado do agente a mesma regra é mais dura ainda — `git push origin main` [n
   <Card title="Merge local" icon="git-merge" href="/pt-br/review/merge-local">
     Quando o destino é a branch base, não o remote.
   </Card>
-  <Card title="Classificação de risco" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
-    Por que o agente não tem credencial de rede.
+  <Card title="O guarda-corpo" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
+    O push que o agente não faz.
   </Card>
 </CardGroup>

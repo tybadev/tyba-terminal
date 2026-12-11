@@ -1,15 +1,8 @@
 //! O handler do core para o canal shim↔core (shim v2, passo 2, tech-spec
-//! §4): quem decide se um `host_agent` vira sessão gerenciada, e a allowlist
-//! positiva de jaula (§1 / ADR 2026-09-02) que substitui o piso denylist que
-//! o design-review furou em bwrap real.
-//!
-//! A allowlist é a decisão central de segurança desta entrega: `jail_target`
-//! só devolve `Some` quando o toplevel git da cwd é um descendente ESTRITO e
-//! VISÍVEL de `$HOME` — nunca a home em si, nunca sob um dot-dir, nunca fora
-//! dela. Structurally disjunto de toda superfície de segredo do Linux
-//! (dot-dirs, dot-files, fora da home), então nada precisa ser lembrado numa
-//! lista de exclusão — é isso que corrige o furo medido (§XDG_RUNTIME_DIR,
-//! ~/.config/~/.local/~/.cache, /var/tmp, shadow_swallows_worktree).
+//! §4): quem decide se um `host_agent` vira sessão hospedada, e em qual
+//! sessão de shell e cwd. Agente livre (2026-10-15): o claude digitado sobe
+//! sem jaula; a allowlist de jaula (§1 / ADR 2026-09-02) saiu deste caminho,
+//! e só [`visible_strict_descendant`] continua, para o `cd` do retomar.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -18,15 +11,19 @@ use crate::hook_ipc::channel::{ChannelRequest, ChannelResponse, RefusedReason};
 use crate::session::SessionId;
 
 const HOST_AGENT_AGENT: &str = "claude";
+/// O `codex` digitado no shell de um nó Terminal do Orbit (fatia 4, pelo
+/// `tyba _jail-codex`). Só esse shell o hospeda; ver [`hosted_runner`].
+const HOST_AGENT_CODEX: &str = "codex";
 
 /// O que a resolução decidiu, antes de `prepare_hosted_agent` (Track B, em
-/// `agent::session`) montar o `argv`/`env` de verdade: qual sessão hospeda,
-/// em que cwd, e se a jaula entra ou não.
+/// `agent::session`) montar o `argv`/`env` de verdade: qual sessão hospeda e
+/// em que cwd.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedHost {
     pub session_id: SessionId,
     pub cwd: PathBuf,
-    pub jail_target: Option<PathBuf>,
+    /// Os args do `claude`, já reclassificados aqui como sessão hospedável.
+    pub args: Vec<String>,
 }
 
 /// As dependências da resolução, injetadas — o mesmo motivo de sempre:
@@ -37,9 +34,6 @@ pub struct ResolveDeps<'a> {
     pub rows: &'a [ProcRow],
     pub starttime: &'a dyn Fn(u32) -> Option<u64>,
     pub cwd_of: &'a dyn Fn(u32) -> Option<PathBuf>,
-    pub home: &'a Path,
-    pub toplevel: &'a dyn Fn(&Path) -> Option<PathBuf>,
-    pub userns_ok: bool,
 }
 
 /// Review round 1 (correção/contrato), achado MINOR: `/proc/<pid>/cwd` de um
@@ -125,15 +119,29 @@ mod cwd_is_live_tests {
 /// 4. cwd do líder — nunca da requisição.
 /// 5. RECHECK do starttime: se o pid foi reciclado durante os passos 3-4,
 ///    diverge daqui e a resposta é `peer_unresolved` — pior caso de corrida
-///    perdida é gate na cwd da PRÓPRIA sessão do atacante, sem escalação.
-/// 6. a allowlist decide a jaula.
+///    perdida é hospedar na cwd da PRÓPRIA sessão do atacante, sem escalação.
 pub fn resolve_host_request(
     peer_pid: u32,
     request: &ChannelRequest,
     deps: &ResolveDeps,
 ) -> Result<ResolvedHost, RefusedReason> {
-    if request.agent != HOST_AGENT_AGENT {
-        return Err(RefusedReason::UnknownAgent);
+    // M6-A: o core refaz a classificação do cliente sobre os args que
+    // chegaram. Só sessão de agente é hospedada; flag que tiraria os hooks do
+    // TYBA (ou qualquer coisa que o cliente não devia ter mandado) é recusada.
+    // O cliente do `codex` roda o de verdade em qualquer recusa.
+    let hostable = match request.agent.as_str() {
+        HOST_AGENT_AGENT => {
+            crate::agent::claude_cli::route(&request.args)
+                == crate::agent::claude_cli::ClaudeRoute::Host
+        }
+        HOST_AGENT_CODEX => {
+            crate::agent::codex_cli::hosts(&request.args)
+                && crate::agent::codex_cli::breaks_guard(&request.args).is_none()
+        }
+        _ => return Err(RefusedReason::UnknownAgent),
+    };
+    if !hostable {
+        return Err(RefusedReason::ForbiddenArgs);
     }
     let starttime_before = (deps.starttime)(peer_pid).ok_or(RefusedReason::PeerUnresolved)?;
 
@@ -154,24 +162,32 @@ pub fn resolve_host_request(
         return Err(RefusedReason::PeerUnresolved);
     }
 
-    let target = jail_target(&cwd, deps.home, deps.toplevel);
-    let jail_target = decide_jail(target, deps.userns_ok);
     Ok(ResolvedHost {
         session_id,
         cwd,
-        jail_target,
+        args: request.args.clone(),
     })
 }
 
 /// O ponto de entrada de produção — o `ChannelHandler` que `lib.rs` liga ao
-/// `ChannelServer::bind`. Fecha as dependências reais (`/proc`, git,
-/// `userns_usable`) e delega a `resolve_host_request`; em caso de acerto,
+/// `ChannelServer::bind`. Fecha as dependências reais (`/proc`) e delega a
+/// `resolve_host_request`; em caso de acerto,
 /// chama `agent::session::prepare_hosted_agent` (Track B) para montar o
 /// `argv`/`env`/`hooks.json`/`HookServer` de verdade e escrever o plano.
+///
+/// `orbit_tools`: as ferramentas do Orbit para a sessão dona, quando ela é o
+/// shell de um nó Terminal aberto. A sessão vem da árvore de processos
+/// (`find_owning_session` + recheque do starttime), nunca do pedido.
+///
+/// `on_hosted`: roda quando o agente foi hospedado COM as ferramentas, com
+/// a sessão e o nome dele ([`hosted_agent_name`]) — é o que acende o
+/// `hostedAgent` do nó Terminal.
 pub fn handle(
     ctx: &super::session::AgentSessionCtx,
     peer_pid: u32,
     request: ChannelRequest,
+    orbit_tools: &dyn Fn(SessionId) -> Option<crate::orbit::orchestrator::ToolHandler>,
+    on_hosted: &dyn Fn(SessionId, &'static str),
 ) -> ChannelResponse {
     let shells: Vec<(SessionId, u32)> = ctx
         .sessions
@@ -180,33 +196,43 @@ pub fn handle(
         .filter_map(|id| ctx.pty_pool.leader_pid(id).map(|pid| (id, pid)))
         .collect();
     let rows = crate::agent::process_probe::snapshot();
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return ChannelResponse::Refused {
-            reason: RefusedReason::NoCwd,
-        };
-    };
     let deps = ResolveDeps {
         shells: &shells,
         rows: &rows,
         starttime: &crate::repo::process_start_time,
         cwd_of: &crate::repo::process_cwd,
-        home: &home,
-        toplevel: &crate::repo::toplevel,
-        userns_ok: userns_usable(),
     };
     match resolve_host_request(peer_pid, &request, &deps) {
         Err(reason) => ChannelResponse::Refused { reason },
         Ok(resolved) => {
+            let tools = orbit_tools(resolved.session_id);
+            let Some(runner) = hosted_runner(&request.agent, tools.is_some()) else {
+                // `codex` fora de um nó Terminal aberto: nada é montado e o
+                // cliente roda o `codex` de verdade, como sempre.
+                return ChannelResponse::Refused {
+                    reason: RefusedReason::NoSession,
+                };
+            };
+            let with_tools = tools.is_some();
+            let name = hosted_agent_name(&runner);
             match super::session::prepare_hosted_agent(
                 ctx,
                 resolved.session_id,
                 resolved.cwd,
-                resolved.jail_target,
+                &resolved.args,
+                runner,
+                tools,
             ) {
-                Ok((plan_path, jailed)) => ChannelResponse::Host {
-                    plan_path: plan_path.to_string_lossy().into_owned(),
-                    jailed,
-                },
+                // Agente livre: nunca jaulado.
+                Ok(plan_path) => {
+                    if with_tools {
+                        on_hosted(resolved.session_id, name);
+                    }
+                    ChannelResponse::Host {
+                        plan_path: plan_path.to_string_lossy().into_owned(),
+                        jailed: false,
+                    }
+                }
                 // Falhou preparar (binário ausente, fs quebrado, git indisponível
                 // no repo alvo): degrada para a MESMA resposta de "não posso
                 // ajudar agora" que o cliente já trata — sem 5º motivo de recusa
@@ -220,14 +246,29 @@ pub fn handle(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn userns_usable() -> bool {
-    crate::sandbox::bwrap::userns_usable()
+/// Quem o core hospeda para o pedido de `agent`, já resolvida a sessão dona:
+/// o `claude` em qualquer shell (como sempre); o `codex` só quando a sessão é
+/// o shell de um nó Terminal aberto do Orbit (`with_orbit_tools`) — em todo
+/// outro shell ele segue sendo o `codex` de sempre, sem o core no meio.
+fn hosted_runner(agent: &str, with_orbit_tools: bool) -> Option<crate::session::AgentRunnerKind> {
+    use crate::session::AgentRunnerKind;
+    match agent {
+        HOST_AGENT_AGENT => Some(AgentRunnerKind::ClaudeCode),
+        HOST_AGENT_CODEX if with_orbit_tools => Some(AgentRunnerKind::Codex),
+        _ => None,
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn userns_usable() -> bool {
-    false
+/// O nome que o `hostedAgent` do nó Terminal leva: `"codex"` ou `"claude"`.
+/// O OpenCode não é hospedado ([`hosted_runner`] nunca o devolve), mas o
+/// nome dele é o dele, nunca o do claude.
+pub(crate) fn hosted_agent_name(runner: &crate::session::AgentRunnerKind) -> &'static str {
+    use crate::session::AgentRunnerKind;
+    match runner {
+        AgentRunnerKind::Codex => HOST_AGENT_CODEX,
+        AgentRunnerKind::Opencode => "opencode",
+        AgentRunnerKind::ClaudeCode | AgentRunnerKind::Custom(_) => HOST_AGENT_AGENT,
+    }
 }
 
 /// O componente que faz `T` deixar de ser um descendente ESTRITO e VISÍVEL de
@@ -235,7 +276,7 @@ fn userns_usable() -> bool {
 /// componente do caminho relativo começa com `.` (dot-dir/dot-file no
 /// caminho). Pura — nenhuma chamada a disco, opera só sobre os dois `Path`
 /// já canonicalizados por quem chama.
-fn visible_strict_descendant(candidate: &Path, home: &Path) -> bool {
+pub(crate) fn visible_strict_descendant(candidate: &Path, home: &Path) -> bool {
     let Ok(rel) = candidate.strip_prefix(home) else {
         return false;
     };
@@ -254,36 +295,6 @@ fn visible_strict_descendant(candidate: &Path, home: &Path) -> bool {
     })
 }
 
-/// A allowlist positiva (§1): `Some(T)` só quando `T = toplevel(cwd)` é um
-/// repositório git cujo toplevel é um descendente estrito e visível de
-/// `home`. Todo o resto — cwd fora de repo, repo na própria home, repo sob um
-/// dot-dir, repo fora da home — devolve `None`, e `None` aqui é
-/// "gate-sem-jaula", nunca uma recusa (§3: não existe `no_repo` como motivo
-/// de `refused`).
-///
-/// `toplevel` é injetado pelo mesmo motivo de `find_agent::kind_of`: a
-/// resolução real faz `git rev-parse` (`crate::repo::toplevel`), e o teste
-/// prova a decisão sem precisar de um repositório de verdade no disco.
-pub fn jail_target(
-    cwd: &Path,
-    home: &Path,
-    toplevel: impl Fn(&Path) -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    let target = crate::repo::canonicalize_or(&toplevel(cwd)?);
-    let home = crate::repo::canonicalize_or(home);
-    visible_strict_descendant(&target, &home).then_some(target)
-}
-
-/// O segundo eixo da decisão de jaula (§4.7): mesmo com um `jail_target`
-/// positivo, sem user namespace utilizável a sessão degrada para
-/// gate-sem-jaula — nunca recusa, e nunca tenta montar bwrap sem checar
-/// antes (`platform_sandbox()` fail-closed é para o caminho de HOJE, não
-/// para este). Pura sobre o resultado já calculado de `userns_usable()`, pelo
-/// mesmo motivo dos outros: o teste não precisa de bwrap de verdade.
-pub fn decide_jail(target: Option<PathBuf>, userns_ok: bool) -> Option<PathBuf> {
-    target.filter(|_| userns_ok)
-}
-
 #[cfg(test)]
 mod resolve_tests {
     use super::*;
@@ -293,7 +304,23 @@ mod resolve_tests {
             v: crate::hook_ipc::channel::CHANNEL_PROTOCOL_VERSION,
             op: "host_agent".into(),
             agent: "claude".into(),
+            args: Vec::new(),
+            token: None,
+            event: None,
+            tool: None,
+            summary: None,
+            notification_type: None,
         }
+    }
+
+    /// O nome que vai no `hostedAgent` do nó Terminal.
+    #[test]
+    fn hosted_agent_name_is_claude_or_codex() {
+        use crate::session::AgentRunnerKind;
+        assert_eq!(hosted_agent_name(&AgentRunnerKind::ClaudeCode), "claude");
+        assert_eq!(hosted_agent_name(&AgentRunnerKind::Codex), "codex");
+        assert_eq!(hosted_agent_name(&AgentRunnerKind::Opencode), "opencode");
+        assert_eq!(hosted_runner("opencode", true), None);
     }
 
     fn row(pid: u32, ppid: u32) -> ProcRow {
@@ -306,7 +333,7 @@ mod resolve_tests {
     }
 
     /// Deps de um caso feliz de fábrica: peer(200) filho do shell líder(100)
-    /// da sessão `s`, starttime estável, cwd sob um repo visível na home.
+    /// da sessão `s`, starttime estável, cwd viva no disco.
     ///
     /// Review round 1, achado MINOR: `home`/`cwd` moram num `tempfile::
     /// TempDir` de verdade, criado no disco — desde o fix de `cwd_is_live`
@@ -321,29 +348,24 @@ mod resolve_tests {
         session: SessionId,
         shells: Vec<(SessionId, u32)>,
         rows: Vec<ProcRow>,
-        home: PathBuf,
         cwd: PathBuf,
         cwd_of: Box<dyn Fn(u32) -> Option<PathBuf>>,
-        toplevel: Box<dyn Fn(&Path) -> Option<PathBuf>>,
     }
 
     fn fixture() -> Fixture {
         let session = SessionId::new_v4();
         let home_dir = tempfile::tempdir().expect("tempdir da home de teste");
-        let home = home_dir.path().to_path_buf();
+        let home = crate::repo::canonicalize_or(home_dir.path());
         let cwd = home.join("projetos").join("tyba");
         std::fs::create_dir_all(&cwd).expect("cria o repo de teste no disco");
         let cwd_for_leader = cwd.clone();
-        let cwd_for_toplevel = cwd.clone();
         Fixture {
             _home_dir: home_dir,
             session,
             shells: vec![(session, 100)],
             rows: vec![row(100, 1), row(200, 100)],
-            home,
             cwd,
             cwd_of: Box::new(move |_leader| Some(cwd_for_leader.clone())),
-            toplevel: Box::new(move |_cwd| Some(cwd_for_toplevel.clone())),
         }
     }
 
@@ -351,22 +373,19 @@ mod resolve_tests {
         Some(999)
     }
 
-    fn deps_from(f: &Fixture, userns_ok: bool) -> ResolveDeps<'_> {
+    fn deps_from(f: &Fixture) -> ResolveDeps<'_> {
         ResolveDeps {
             shells: &f.shells,
             rows: &f.rows,
             starttime: &stable_starttime,
             cwd_of: &*f.cwd_of,
-            home: &f.home,
-            toplevel: &*f.toplevel,
-            userns_ok,
         }
     }
 
     #[test]
     fn an_unknown_agent_is_refused_before_touching_proc() {
         let f = fixture();
-        let deps = deps_from(&f, true);
+        let deps = deps_from(&f);
         let mut request = req();
         request.agent = "vim".into();
         assert_eq!(
@@ -378,7 +397,7 @@ mod resolve_tests {
     #[test]
     fn a_peer_unrelated_to_any_shell_is_no_session() {
         let f = fixture();
-        let deps = deps_from(&f, true);
+        let deps = deps_from(&f);
         // 777 não é filho de líder nenhum conhecido.
         assert_eq!(
             resolve_host_request(777, &req(), &deps),
@@ -389,7 +408,7 @@ mod resolve_tests {
     #[test]
     fn a_leader_without_a_resolvable_cwd_is_no_cwd() {
         let f = fixture();
-        let mut deps = deps_from(&f, true);
+        let mut deps = deps_from(&f);
         let none_cwd = |_leader: u32| None;
         deps.cwd_of = &none_cwd;
         assert_eq!(
@@ -408,7 +427,7 @@ mod resolve_tests {
     #[test]
     fn a_deleted_cwd_from_the_kernel_suffix_is_no_cwd_not_a_dangling_bind() {
         let f = fixture();
-        let mut deps = deps_from(&f, true);
+        let mut deps = deps_from(&f);
         let deleted_path = PathBuf::from(format!("{} (deleted)", f.cwd.display()));
         let deleted_cwd = move |_leader: u32| Some(deleted_path.clone());
         deps.cwd_of = &deleted_cwd;
@@ -424,7 +443,7 @@ mod resolve_tests {
     #[test]
     fn a_peer_that_vanishes_before_starttime_can_be_read_is_peer_unresolved() {
         let f = fixture();
-        let mut deps = deps_from(&f, true);
+        let mut deps = deps_from(&f);
         let no_starttime = |_pid: u32| None;
         deps.starttime = &no_starttime;
         assert_eq!(
@@ -436,7 +455,7 @@ mod resolve_tests {
     #[test]
     fn a_recycled_peer_pid_fails_the_toctou_recheck() {
         let f = fixture();
-        let mut deps = deps_from(&f, true);
+        let mut deps = deps_from(&f);
         // Primeira leitura de starttime (antes do trabalho) bate; a segunda
         // (depois de resolver sessão+cwd) diverge — pid foi reciclado no
         // meio da corrida.
@@ -454,113 +473,144 @@ mod resolve_tests {
     }
 
     #[test]
-    fn a_visible_repo_resolves_to_a_jailed_host_request() {
+    fn a_live_cwd_resolves_to_a_host_request_in_the_owning_shell() {
         let f = fixture();
-        let deps = deps_from(&f, true);
+        let deps = deps_from(&f);
         let resolved = resolve_host_request(200, &req(), &deps).expect("deveria resolver");
         assert_eq!(resolved.session_id, f.session);
         assert_eq!(resolved.cwd, f.cwd);
-        assert_eq!(resolved.jail_target, Some(f.cwd.clone()));
+    }
+
+    /// M6-A: o core refaz a classificação dos args — nunca confia no `_jail`.
+    #[test]
+    fn args_that_would_drop_tybas_hooks_are_refused_by_the_core() {
+        let f = fixture();
+        let deps = deps_from(&f);
+        for args in [
+            vec!["--bare"],
+            vec!["--settings", "/tmp/sem-hooks.json"],
+            vec!["--resume", "não é um id"],
+            // Passthrough nunca devia chegar ao canal: também recusa.
+            vec!["--version"],
+        ] {
+            let mut request = req();
+            request.args = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(
+                resolve_host_request(200, &request, &deps),
+                Err(RefusedReason::ForbiddenArgs),
+                "{args:?}"
+            );
+        }
+    }
+
+    /// Agente livre: pular a permissão do próprio Claude é de quem digita —
+    /// o core hospeda (com os hooks e o guarda-corpo) em vez de recusar.
+    #[test]
+    fn skipping_claudes_own_permissions_is_hosted_by_the_core() {
+        let f = fixture();
+        let deps = deps_from(&f);
+        for args in [
+            vec!["--dangerously-skip-permissions"],
+            vec!["--permission-mode", "bypassPermissions"],
+        ] {
+            let mut request = req();
+            request.args = args.iter().map(|a| a.to_string()).collect();
+            let resolved = resolve_host_request(200, &request, &deps).expect("hospeda");
+            assert_eq!(resolved.args, request.args);
+        }
     }
 
     #[test]
-    fn no_userns_resolves_to_a_gate_only_host_request_not_a_refusal() {
+    fn session_args_ride_along_untouched() {
         let f = fixture();
-        let deps = deps_from(&f, false);
-        let resolved = resolve_host_request(200, &req(), &deps).expect("gate sem jaula não recusa");
-        assert_eq!(resolved.jail_target, None);
+        let deps = deps_from(&f);
+        let mut request = req();
+        request.args = vec![
+            "--resume".into(),
+            "11111111-2222-3333-4444-555555555555".into(),
+            "-p".into(),
+            "a; rm -rf ~ $(x) `y`".into(),
+        ];
+        let resolved = resolve_host_request(200, &request, &deps).expect("hospeda");
+        assert_eq!(resolved.args, request.args);
     }
 
+    /// Fatia 4 do Orbit: o `codex` digitado resolve a sessão dona pela
+    /// mesma árvore de processos; sessão de agente passa com os args
+    /// intactos, versão/ajuda/conta são recusadas (o cliente roda o `codex`
+    /// de verdade).
     #[test]
-    fn a_non_git_cwd_resolves_to_a_gate_only_host_request_not_a_refusal() {
+    fn a_typed_codex_resolves_its_owning_shell_like_claude() {
         let f = fixture();
-        let mut deps = deps_from(&f, true);
-        let no_repo = |_cwd: &Path| None;
-        deps.toplevel = &no_repo;
-        let resolved = resolve_host_request(200, &req(), &deps).expect("repo faltando degrada");
-        assert_eq!(resolved.jail_target, None);
+        let deps = deps_from(&f);
+        let mut request = req();
+        request.agent = "codex".into();
+        request.args = vec!["resume".into(), "--last".into()];
+        let resolved = resolve_host_request(200, &request, &deps).expect("hospeda");
+        assert_eq!(resolved.session_id, f.session);
+        assert_eq!(resolved.args, request.args);
+        for args in [
+            vec!["--version"],
+            vec!["login"],
+            // Desligaria o guarda-corpo: `--disable hooks` vence o `--enable`.
+            vec!["--disable", "hooks"],
+            vec!["-c", "shell_environment_policy.set.GIT_CONFIG_COUNT=\"0\""],
+        ] {
+            request.args = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(
+                resolve_host_request(200, &request, &deps),
+                Err(RefusedReason::ForbiddenArgs),
+                "{args:?}"
+            );
+        }
+        // Um `codex` de outra janela não vira dono de sessão nenhuma.
+        request.args = Vec::new();
         assert_eq!(
-            resolved.cwd, f.cwd,
-            "cwd continua sendo a cwd real, mesmo sem jaula"
+            resolve_host_request(777, &request, &deps),
+            Err(RefusedReason::NoSession)
         );
+    }
+
+    /// O `codex` só é hospedado no shell de um nó Terminal aberto (com as
+    /// ferramentas do Orbit); em qualquer outro shell o core não monta nada
+    /// e o cliente roda o `codex` de sempre. O `claude` não muda.
+    #[test]
+    fn only_the_codex_of_an_orbit_terminal_is_hosted() {
+        use crate::session::AgentRunnerKind;
+        assert_eq!(hosted_runner("codex", true), Some(AgentRunnerKind::Codex));
+        assert_eq!(hosted_runner("codex", false), None);
+        assert_eq!(
+            hosted_runner("claude", false),
+            Some(AgentRunnerKind::ClaudeCode)
+        );
+        assert_eq!(
+            hosted_runner("claude", true),
+            Some(AgentRunnerKind::ClaudeCode)
+        );
+        assert_eq!(hosted_runner("vim", true), None);
     }
 }
 
 #[cfg(test)]
-mod allowlist_tests {
+mod visible_strict_descendant_tests {
     use super::*;
 
-    fn git_repo_at(path: &str) -> impl Fn(&Path) -> Option<PathBuf> {
-        let repo = PathBuf::from(path);
-        move |_cwd: &Path| Some(repo.clone())
-    }
-
-    fn no_repo(_cwd: &Path) -> Option<PathBuf> {
-        None
-    }
-
     #[test]
-    fn a_visible_repo_under_home_is_jailed() {
+    fn only_a_strict_visible_descendant_of_home_counts() {
         let home = Path::new("/home/dono");
-        let cwd = Path::new("/home/dono/projetos/tyba");
-        let target = jail_target(cwd, home, git_repo_at("/home/dono/projetos/tyba"));
-        assert_eq!(target, Some(PathBuf::from("/home/dono/projetos/tyba")));
-    }
-
-    #[test]
-    fn a_non_git_cwd_degrades_to_gate_only() {
-        let home = Path::new("/home/dono");
-        let cwd = Path::new("/home/dono/scratch");
-        assert_eq!(jail_target(cwd, home, no_repo), None);
-    }
-
-    #[test]
-    fn a_repo_that_is_the_home_itself_degrades_to_gate_only() {
-        let home = Path::new("/home/dono");
-        let cwd = Path::new("/home/dono");
-        assert_eq!(jail_target(cwd, home, git_repo_at("/home/dono")), None);
-    }
-
-    #[test]
-    fn a_repo_under_a_dot_dir_degrades_to_gate_only() {
-        let home = Path::new("/home/dono");
-        let cwd = Path::new("/home/dono/.config/myrepo");
-        let target = jail_target(cwd, home, git_repo_at("/home/dono/.config/myrepo"));
-        assert_eq!(
-            target, None,
-            "~/.config carrega segredo — nunca vira raiz gravável"
-        );
-    }
-
-    #[test]
-    fn a_repo_outside_home_degrades_to_gate_only() {
-        let home = Path::new("/home/dono");
-        let cwd = Path::new("/var/tmp/repo");
-        assert_eq!(jail_target(cwd, home, git_repo_at("/var/tmp/repo")), None);
-    }
-
-    #[test]
-    fn a_repo_under_a_deep_dot_ancestor_degrades_to_gate_only() {
-        // O dot-dir pode estar no MEIO do caminho, não só logo abaixo da home.
-        let home = Path::new("/home/dono");
-        let cwd = Path::new("/home/dono/projetos/.oculto/repo");
-        let target = jail_target(cwd, home, git_repo_at("/home/dono/projetos/.oculto/repo"));
-        assert_eq!(target, None);
-    }
-
-    #[test]
-    fn no_userns_degrades_a_positive_target_to_gate_only() {
-        let target = Some(PathBuf::from("/home/dono/projetos/tyba"));
-        assert_eq!(decide_jail(target, false), None);
-    }
-
-    #[test]
-    fn userns_usable_keeps_a_positive_target_jailed() {
-        let target = Some(PathBuf::from("/home/dono/projetos/tyba"));
-        assert_eq!(
-            decide_jail(target.clone(), true),
-            target,
-            "userns disponível não muda a decisão da allowlist"
-        );
+        for (dir, expected) in [
+            ("/home/dono/projetos/tyba", true),
+            ("/home/dono/scratch", true),
+            ("/home/dono", false),
+            ("/home/dono/.config/x", false),
+            ("/home/dono/projetos/.oculto/repo", false),
+            ("/var/tmp/repo", false),
+        ] {
+            assert_eq!(
+                visible_strict_descendant(Path::new(dir), home),
+                expected,
+                "{dir}"
+            );
+        }
     }
 }

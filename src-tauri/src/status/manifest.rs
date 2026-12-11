@@ -594,6 +594,27 @@ applies_to = ["shell"]
         ));
     }
 
+    /// O tempo de CPU gasto por esta thread: o tempo em que ela esperou a
+    /// vez na CPU não conta.
+    #[cfg(unix)]
+    fn cpu_da_thread() -> std::time::Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` é um `timespec` válido desta pilha.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID)");
+        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
+    /// Fora do unix (o Windows só compila a suíte), o relógio de parede.
+    #[cfg(not(unix))]
+    fn cpu_da_thread() -> std::time::Duration {
+        static INICIO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        INICIO.get_or_init(std::time::Instant::now).elapsed()
+    }
+
     /// O teto de custo é parte da decisão, não um extra.
     ///
     /// Manifesto sintético no limite dos tetos — 128 regras, matchers de 512
@@ -630,12 +651,24 @@ applies_to = ["shell"]
         // Nenhuma regra casa: é o pior caso, porque todas as 128 são avaliadas.
         assert_eq!(m.evaluate_shell(&tela), Verdict::NoMatch);
 
-        const RODADAS: u32 = 200;
-        let inicio = std::time::Instant::now();
-        for _ in 0..RODADAS {
-            std::hint::black_box(m.evaluate_shell(std::hint::black_box(&tela)));
-        }
-        let por_avaliacao = inicio.elapsed() / RODADAS;
+        // O melhor de 5 lotes, não a média de um só, medido no tempo de CPU
+        // da thread: na CI os outros testes disputam a CPU, e no relógio de
+        // parede um lote preemptado passava do teto sem o motor ter mudado
+        // (no runner macOS, 12 threads em 3 núcleos, todos os 5 lotes
+        // passaram de 1 ms). Motor que engordou de verdade gasta mais CPU em
+        // todo lote.
+        const LOTES: u32 = 5;
+        const RODADAS: u32 = 40;
+        let por_avaliacao = (0..LOTES)
+            .map(|_| {
+                let inicio = cpu_da_thread();
+                for _ in 0..RODADAS {
+                    std::hint::black_box(m.evaluate_shell(std::hint::black_box(&tela)));
+                }
+                (cpu_da_thread() - inicio) / RODADAS
+            })
+            .min()
+            .unwrap();
 
         assert!(
             por_avaliacao < std::time::Duration::from_millis(1),

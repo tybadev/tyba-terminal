@@ -1,37 +1,48 @@
 import type { ElementType } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  ArrowBendUpLeft,
   CaretDown,
   CaretRight,
   Check,
+  Columns,
+  Copy,
+  DotsSixVertical,
   DotsThree,
-  FolderOpen,
+  Eye,
+  EyeSlash,
+  FolderSimple,
+  Funnel,
   GearSix,
-  GitBranch,
-  TreeStructure,
-  TreeView,
   GitDiff,
+  GithubLogo,
   HardDrives,
-  Keyboard,
   MagnifyingGlass,
+  Monitor,
+  Plug,
   Plus,
-  Prohibit,
-  SidebarSimple,
+  Rows,
+  Sparkle,
   SquaresFour,
-  TerminalWindow,
-  User,
+  Tag,
+  Terminal as TerminalGlyph,
+  TextT,
+  Trash,
+  Tray,
   X,
 } from "@phosphor-icons/react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { Button } from "@/components/ui/button";
+import { Loader } from "@/components/ui/loader";
+import { FocusHUD } from "@/components/ui/focus-hud";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuGroup,
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuSub,
@@ -61,25 +72,20 @@ import { NotificationToaster } from "./components/NotificationToaster";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { WindowControls, WindowResizeEdges } from "./components/WindowChrome";
 import { UpdateToast } from "./components/UpdateToast";
-import { IS_MAC } from "./lib/platform";
-import { AgentIcon } from "./components/icons/AgentIcon";
+import { IS_MAC, IS_WINDOWS } from "./lib/platform";
 import { AgentsBoard } from "./components/AgentsBoard";
 import { AgentsQueue } from "./components/AgentsQueue";
-import { AgentsSidebar } from "./components/AgentsSidebar";
-import { ClaudeIcon } from "./components/icons/ClaudeIcon";
-import { OpenAIIcon } from "./components/icons/OpenAIIcon";
-import { Clock } from "./components/Clock";
+import { AgentsSidebar, RobotIcon } from "./components/AgentsSidebar";
+import { Input } from "./components/ui/input";
+import { FilterChip } from "./components/ui/filter-chip";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConfirmHost } from "./components/ConfirmHost";
+import { HandoffSheet } from "./components/HandoffSheet";
+import { handoffReady, handoffSource, requestHandoff } from "./lib/handoff";
 import { ToastHost } from "./components/ToastHost";
 import { requestConfirm } from "./lib/confirm";
-import { translateError } from "./lib/errors";
-import {
-  agentBinaryName,
-  noticeKey,
-  showShellAgentNotice,
-  showUnjailedNotice,
-} from "./lib/shellAgentNotice";
+import { errorCode, translateError } from "./lib/errors";
+import { agentBinaryName } from "./lib/shellAgentNotice";
 import { resumeCandidates, showAgentResumeInvite } from "./lib/agentResume";
 import {
   paneRunningAgent,
@@ -103,12 +109,23 @@ import {
   withoutRecoveredAuthAlerts,
 } from "./lib/authAlert";
 import { agentOpenUrlToastInput } from "./lib/agentOpenUrlToast";
+import { worktreeSetupToastInput } from "./lib/worktreeSetupToast";
+import { agentAlertToast } from "./lib/agentUsage";
 import {
-  LaunchConfigDialog,
+  LaunchConfigScreen,
   type LaunchConfigDraftState,
-} from "./components/LaunchConfigDialog";
+} from "./components/LaunchConfigScreen";
+import { OrbitScreen, type FocusSessionRequest } from "./components/orbit/OrbitScreen";
+import { ORBIT_COMPOSE_EVENT } from "./lib/orbitCompose";
+import { guardDesignExit, ORBIT_DESIGN_EVENT } from "./lib/orbitDesign";
+import { onFocusSession } from "./lib/orbit";
+import { formatElapsed } from "./lib/agentTree";
+import { useNow } from "./components/ui/loading";
 import { ShortcutsPanel } from "./components/ShortcutsPanel";
-import { ContainersView } from "./components/ContainersView";
+import { EmptySessions } from "./components/EmptySessions";
+import { OrbitIcon } from "./components/icons/OrbitIcon";
+import { ShellGlyph } from "./components/icons/ShellGlyph";
+import { agentGlyph } from "./components/icons/agentGlyph";
 import { ConnectionsView } from "./components/ConnectionsView";
 import {
   HostFormDialog,
@@ -122,20 +139,87 @@ import {
   type BroadcastTarget,
 } from "./components/BroadcastBar";
 import { ptyExitEndsSession } from "./lib/sessionExit";
-import { matchSshHost } from "./lib/sshCommand";
+import {
+  SESSION_DOT_CLASS,
+  SESSION_DOT_LABEL_KEY,
+  sessionDot,
+} from "./lib/sessionCard";
+import {
+  hostFormFromDetected,
+  hostInputFromDetected,
+  liveSshNote,
+  runningCommands,
+  targetLabel,
+} from "./lib/typedSsh";
+import {
+  broadcastLineOnToggle,
+  classifyBroadcastInput,
+} from "./lib/broadcastInput";
+import type { SshNoteAction } from "./components/SshTypedNote";
+import {
+  daemonRow,
+  hereSessionIds as remoteHereSessionIds,
+  type DaemonNoteAction,
+  type PaneDaemonNote,
+} from "./lib/remoteDaemon";
+import { RemotePasswordNote } from "./components/RemotePasswordNote";
+import { RemoteCloseDialog, type RemoteCloseAnswer } from "./components/RemoteCloseDialog";
+import {
+  hostDaemonId,
+  remoteAgentWaitOnDrop,
+  remoteGuardBar,
+  type RemoteGuardBar,
+} from "./lib/remoteTab";
+import { RemoteDaemonNote } from "./components/RemoteDaemonNote";
+import { SshSwapToast } from "./components/SshSwap";
 import { DockerIcon } from "./components/icons/DockerIcon";
 import { NewSessionPrompt } from "./components/NewSessionPrompt";
 import { WorktreeCreateDialog } from "./components/WorktreeCreateDialog";
 import { WorktreesView } from "./components/WorktreesView";
 import { StatsView } from "./components/StatsView";
 import { DiffView } from "./components/DiffView";
-import { TunnelsView } from "./components/TunnelsView";
-import { FilesPanel } from "./components/FilesPanel";
-import { AgentsPanel } from "./components/AgentsPanel";
-import { SubagentViewer } from "./components/SubagentViewer";
+import { FilesScreen, closeScreenFile } from "./components/FilesScreen";
+import { GitHistoryView } from "./components/GitHistoryView";
+import { DockerScreen } from "./components/DockerScreen";
+import { ServicesScreen } from "./components/ServicesScreen";
+import { HistoryPanel } from "./components/HistoryPanel";
+import { HeaderPanelIcon, SidePanelBar, type PanelTab } from "./components/SidePanelBar";
+import {
+  escClosesPanel,
+  litPanel,
+  panelAriaLabel,
+  panelClick,
+  panelIndicator,
+  parseSideView,
+  visiblePanels,
+  type PanelKind,
+} from "./lib/sidePanel";
+import { ContainerLogsView } from "./components/ContainerLogsView";
+import { ContainerShellBanner, ContainerStrip } from "./components/ContainerStrip";
+import { ContainerFilesPanel } from "./components/ContainerFilesPanel";
+import {
+  baseName,
+  containerFilesTarget,
+  dirtyEditorsOf,
+  isEditorDirty,
+  openDiffTab as openDiffContentTab,
+  openEditorTab,
+  openHistoryTab,
+  parseContentView,
+  setEditorDirty,
+} from "./lib/contentTabs";
+import { PrListView } from "./components/PrListView";
+import { GitScreen } from "./components/GitScreen";
+import { activeFile, allScreenEditors, closeTarget, screenOf, sideSlotView, sshTunnelTargets } from "./lib/screens";
+import { openGitScreen } from "./lib/gitScreen";
+import { PrDetailView } from "./components/PrDetailView";
+import { SubagentDetail } from "./components/SubagentViewer";
 import { ForgePanel } from "./components/ForgePanel";
 import { PasteConfirmDialog } from "./components/PasteConfirmDialog";
 import { SnippetArgsDialog } from "./components/SnippetArgsDialog";
+import { SaveSnippetDialog } from "./components/SaveSnippetDialog";
+import { SnippetSecretDialog } from "./components/SnippetSecretDialog";
+import type { SnippetInviteAction } from "./components/BlockList";
 import { DiffStat } from "./components/DiffStat";
 import { SessionHoverCard } from "./components/SessionHoverCard";
 import { PromptDialog } from "./components/PromptDialog";
@@ -143,23 +227,27 @@ import { TerminalSearch } from "./components/TerminalSearch";
 import {
   SettingsView,
   type DetailsPref,
-  type SidebarTogglePref,
   type StartupMode,
 } from "./components/SettingsView";
-import { TabBar } from "./components/TabBar";
+import { TabBar, tabLabel } from "./components/TabBar";
 import {
   requestTerminalRelayout,
   FONT_SIZE_EVENT,
   getDefaultFontSize,
   setDefaultFontSize,
+  setDefaultLineHeight,
+  getDefaultLineHeight,
+  LINE_HEIGHT_EVENT,
   TERMINAL_CELL_WIDTH,
-  TERMINAL_LINE_HEIGHT,
   TerminalView,
+  type PaneMenu,
 } from "./components/TerminalView";
+import { parseLineHeightPref } from "./lib/lineHeight";
+import { PromptQueue } from "./components/PromptQueue";
+import { usePromptQueue } from "./components/usePromptQueue";
 import {
   activateTab,
   activateWorkspace,
-  closeAgentViewers,
   closePane,
   closeSideView,
   closeTab,
@@ -167,20 +255,33 @@ import {
   createSession,
   createTab,
   createWorkspace,
+  moveTab,
+  userConfigPath,
   disposeSession,
   dockerAvailable,
   dockerListContainers,
-  dockerOpenDashboard,
   ackDriftWarning,
   bootGate,
   bootSnapshot,
+  configWarnings,
+  onConfigPrefs,
+  onConfigWarnings,
   onAgentOpenUrl,
+  onWorktreeSetup,
   onAgentSandboxWarning,
   onAgentAuthAlert,
+  onAgentAlert,
   type AuthAlertKind,
   onAppReady,
   onBootFailed,
   focusPane,
+  focusBack,
+  focusDirection,
+  movePane,
+  movePaneToTab,
+  swapPaneWithNeighbor,
+  swapPanes,
+  togglePaneZoom,
   layoutState,
   leafSessions,
   listApprovals,
@@ -199,11 +300,25 @@ import {
   onLayoutChanged,
   onSessionCommand,
   onSessionCwd,
+  onTypedSshDetected,
+  onRemoteDaemonChanged,
+  onRemoteDaemonOffer,
+  remoteDaemonConsent,
+  remoteDaemonInstall,
+  remoteDaemonQuiet,
+  sshTypedDeny,
+  type TypedSshDetected,
+  type ReplacedShell,
   onSessionIntegration,
   onSessionRemoteChips,
   onSessionStatus,
   onSessionTransport,
   remoteAgentWithoutJail,
+  remoteSessionCreate,
+  remoteSessionOpen,
+  remoteSessionDetach,
+  remoteElsewhereSessions,
+  getPref,
   sessionIntegration as fetchSessionIntegration,
   sessionRemoteChips,
   type Integration,
@@ -211,21 +326,31 @@ import {
   type SessionTransport,
   filesSearch,
   type FileSearchResult,
-  openDiffTab,
+  backTab,
   openFilesPanel,
-  openTunnelsPanel,
+  openServicesPanel,
   openAgentsPanel,
-  openSubagentViewer,
+  openGitPanel,
+  openDockerPanel,
+  openHistoryPanel,
   openViewTab,
   toggleAgentQueue,
   paneSession,
   listSubagents,
   focusSubagent,
   onSubagentsChanged,
+  agentsDrawerList,
+  agentsDrawerCollapse,
+  agentsDrawerOpen,
+  onAgentsDrawerChanged,
+  agentPause,
+  agentStopTurn,
+  type DrawerState,
   detectedAgent,
-  killShellAgent,
   canResumeAgentSession,
   resumeAgentSession,
+  resumeShellConversation,
+  dismissShellResumeOffer,
   type AgentRunner,
   onAgentDetected,
   type AgentDetectedPayload,
@@ -241,6 +366,7 @@ import {
   sessionGitStatus,
   setAgentMatchPattern,
   submitRichInput,
+  submitShellLine,
   setPref,
   setSideViewExpanded,
   setSideViewRatio,
@@ -252,12 +378,16 @@ import {
   type LayoutState,
   type Loaded,
   type RepoSnapshot,
+  type ServicesSection,
+  type PaneId,
   type Session,
+  type Tab,
   type SessionCommand,
   type ConflictState,
   type SessionCwd,
   type SessionGitStatus,
   type SessionId,
+  type TabId,
   type SessionKind,
   type SplitKind,
   type Workspace,
@@ -265,15 +395,17 @@ import {
   type HostGroup,
   broadcastWrite,
   broadcastSubmit,
+  connectHost,
+  createHost,
   connectHostGroup,
   reconnectSsh,
   listHosts,
   listHostGroups,
   onHostsChanged,
-  tagWorkspace,
   appVersion,
   updateCheck,
   setAppMenu,
+  setNotificationDenyLabel,
   onMenuAction,
   onBlockFinalized,
   onBlocksCleared,
@@ -281,33 +413,80 @@ import {
   sessionBlocks,
   sessionLineEcho,
   sessionHookExpected,
+  sessionShellBoot,
   sessionPromptMode,
+  sessionCommand,
   togglePromptMode,
   renderSnippet,
   snippetPlaceholders,
+  onSnippetInvite,
+  snippetInviteRefuse,
+  sshTypedHost,
   type Block,
   type Snippet,
+  type SnippetAsk,
+  type SnippetInvite,
   type SnippetPlaceholder,
   updateDismiss,
   writeToSession,
   type UpdateStatus,
   type BootFailure,
+  previousVersionSessions,
+  otherInstanceSessions,
+  endPreviousSession,
+  onPreviousVersionChanged,
+  reopenShellTab,
 } from "./lib/ipc";
+import { useDaemonLabels } from "./lib/daemonLabels";
 import { bootFailureTitleKey } from "./lib/bootFailure";
 import { hiddenApprovalIds as computeHiddenApprovalIds } from "./lib/notifications";
-import { basename } from "@/lib/utils";
-import { buildConflictPrompt } from "./lib/conflicts";
-import { isFinishedStatus, mergeSessionUpdate } from "./lib/sessionStatus";
 import {
-  AGENTS_PANEL_LINGER_MS,
-  agentsPanelRunConcluded,
-  agentsPanelSession,
-  agentsPanelUngated,
+  panelRequestsBySession,
+  panelVisibleApprovalIds,
+  withoutResolved,
+} from "./lib/approvalPanel";
+import { basename } from "@/lib/utils";
+import {
+  SESSION_FILTER_KEYS,
+  SESSION_FILTER_STATES,
+  activeSessionFilterCount,
+  folderFilterLabels,
+  isRemoveFilterKey,
+  searchSidebarGroups,
+  sessionFilterState,
+  sessionFilterValues,
+  showsInFilteredList,
+  toggleSessionFilter,
+  type SessionFacets,
+  type SessionFilterKey,
+  type SessionFilters,
+} from "./lib/sessionFilters";
+import { buildConflictPrompt } from "./lib/conflicts";
+import {
+  applySessionFromCommand,
+  connectingHostIds,
+  isFinishedStatus,
+  liveSessionsByHost,
+  mergeSessionUpdate,
+  statusVisual,
+  turnElapsedMs,
+  upsertSession,
+} from "./lib/sessionStatus";
+import {
+  agentsPanelActionableIds,
   deadAgentsPanels,
-  showAgentsButton,
-  trackPanelRun,
-  type PanelRunEntry,
+  mainColumn,
+  subagentInlineApprovals,
 } from "./lib/agentsPanel";
+import {
+  drawerPill,
+  drawerTab,
+  hasAgentDrawer,
+  pendingSubagentApprovals,
+  pillOpensTab,
+  pillTurn,
+  roundProgress,
+} from "./lib/agentsDrawer";
 import { usePresence } from "./lib/usePresence";
 import {
   SPINNER_FRAMES,
@@ -330,10 +509,14 @@ import {
 } from "./lib/startup";
 import {
   compactPath,
+  dirLabel,
   resolveWorkspaceCwd,
   workspaceMatchDir,
 } from "./lib/workspaceCwd";
 import { findSessionLocation } from "./lib/sessionLocation";
+import type { LaunchPlan } from "./lib/emptySessions";
+import { chipText, workspacePorts } from "./lib/services";
+import { useSessionPorts } from "./lib/useSessionPorts";
 import {
   agentQueueVisibleApprovalIds,
   boardOrder,
@@ -341,12 +524,21 @@ import {
   nextAttention,
   wantsAttention,
   agentForWorkspace,
+  agentLabelOf,
+  observedVisual,
   type SessionPlace,
 } from "./lib/agentsBoard";
 import {
   computeRects,
   findAncestorSplit,
+  paneCount,
+  paneDropAt,
+  paneDragAlive,
+  zoomedLayout,
   type DividerRect,
+  type DropSide,
+  type PaneDrop,
+  type PaneRect,
 } from "./lib/panes";
 import {
   DEFAULT_TOOLBAR,
@@ -361,6 +553,7 @@ import {
   termRect,
   usedFraction,
 } from "./components/ActiveBlock";
+import { termCovered } from "./lib/liveSeam";
 import { SessionBlocks } from "./components/SessionBlocks";
 import { sessionBlocksData } from "./lib/sessionBlocks";
 
@@ -379,9 +572,41 @@ const LINE_ECHO_POLL_MS = 200;
  *  resto é o mínimo para o conteúdo ao lado dela não virar uma fresta. Abaixo
  *  disso o painel fica menor que o próprio conteúdo e a árvore transborda. */
 const SIDE_MIN_PX = 360;
+/** Largura da superfície de agentes (árvore + detalhe inline). */
+const AGENTS_PANEL_WIDTH_PX = 380;
 /** Piso do terminal. Sem ele o arrasto para o outro lado engole a área de
  *  trabalho, que é o problema simétrico e igualmente fácil de provocar. */
 const MAIN_MIN_PX = 320;
+/**
+ * A área de conteúdo de um painel, nas coordenadas DELA: o painel inteiro.
+ *
+ * Terminal e blocos moram dentro de um invólucro por painel que já desconta a
+ * linha do TYBA, então medem em % desse invólucro e não da área de painéis.
+ * Objeto único e fixo: o `rect` derivado dele compara igual entre renders
+ * (`sameRect`), e o fit só roda quando o invólucro muda de tamanho de verdade.
+ */
+const PANE_BOX = { left: 0, top: 0, width: 100, height: 100 } as const;
+
+/** A metade do alvo que acende ao arrastar um pane para a borda (quadro Z4). */
+const DROP_EDGE_STYLE: Record<DropSide, React.CSSProperties> = {
+  down: { left: 6, right: 6, bottom: 6, height: "44%" },
+  up: { left: 6, right: 6, top: 6, height: "44%" },
+  left: { top: 6, bottom: 6, left: 6, width: "44%" },
+  right: { top: 6, bottom: 6, right: 6, width: "44%" },
+};
+/** O nó do Orbit não está no layout do core: não há painel para focar. */
+const noFocusPane = async (_pane: PaneId) => {};
+/**
+ * No canvas o xterm desfaz o zoom dentro de um invólucro com a margem do
+ * nó (a mesma do padding do terminal na grade). Sem zoom, o terminal vai
+ * como na grade.
+ */
+const wrapNodeTerminal = (zoom: number | undefined, el: React.ReactNode) =>
+  zoom === undefined ? (
+    el
+  ) : (
+    <div className="absolute top-2 right-2.5 bottom-3 left-2.5">{el}</div>
+  );
 import { handlerCache, withEntry } from "./lib/perSession";
 import { useStableCallback } from "./lib/stableProps";
 import { mergeBlockHistory } from "./lib/blockHistory";
@@ -396,24 +621,41 @@ import {
 import { CommandLine } from "./components/CommandLine";
 import { RichInput } from "./components/RichInput";
 import {
+  TerminalPaneContext,
+  type TerminalPaneHost,
+} from "./components/TerminalPaneHost";
+import {
   DEFAULT_RICH_INPUT,
   RICH_INPUT_PREF_KEY,
   parseRichInputPref,
+  richInputToAutoOpen,
+  richInputToUndismiss,
   richInputVisibility,
   shouldShowRichInput,
   type RichInputPref,
 } from "./lib/richInput";
 import {
+  gridAttention,
+  loadWithRetry,
+  orbitPanesToPrune,
+  orbitPickKey,
+} from "./lib/orbitPanes";
+import {
   captureState,
   comboOf,
+  tabBackRoute,
   DEFAULT_BINDINGS,
   KEY_ACTIONS,
   formatCombo,
   parseBindings,
+  bindingOverrides,
   BINDINGS_PREF_KEY,
+  allowedUnderOrbit,
   isTerminalAction,
   isPaneResizeChord,
   isTabDigitChord,
+  swapHintLabel,
+  paneZoomRoute,
   type Bindings,
   type KeyAction,
 } from "./lib/keys";
@@ -424,11 +666,11 @@ import {
   type MenuExtraId,
 } from "./lib/appMenu";
 import {
-  keyboardOwner,
+  adoptQueriedCommand,
+  paneLine,
+  type PaneLine,
   programName,
   swallowsArrow,
-  lineState,
-  lineVisible,
   PROMPT_MODE_PREF_KEY,
   promptModeEnabled,
 } from "./lib/commandLine";
@@ -447,6 +689,7 @@ import {
   flattenPaste,
   openExternalUrl,
   readClipboardText,
+  pasteKeyRoute,
   routePaste,
   sanitizePaste,
   writeClipboardText,
@@ -458,7 +701,8 @@ import {
   type TerminalPasteDetail,
 } from "./lib/termRegistry";
 import { HoverCard, HoverCardTrigger } from "@/components/ui/hover-card";
-import { Shortcut } from "@/components/ui/kbd";
+import { Kbd, Shortcut } from "@/components/ui/kbd";
+import { shellBootStep, type ShellBoot } from "./lib/loading";
 
 const EMPTY_LAYOUT: LayoutState = { workspaces: [], active_workspace: null };
 type MenuParts = {
@@ -485,7 +729,6 @@ const CONTEXT_MENU_PARTS: MenuParts = {
   SubContent: ContextMenuSubContent,
 };
 
-const TOGGLE_PREF_KEY = "pref.sidebar_toggle";
 const DETAILS_PREF_KEY = "pref.sidebar_details";
 const DETAILS_OVERRIDES_KEY = "pref.session_details";
 const TOOLBAR_PREF_KEY = "pref.toolbar";
@@ -495,6 +738,7 @@ const REVIEW_AGENT_KEY = "pref.review_agent";
 const DEFAULT_REVIEW_AGENT = "claude";
 const ACCOUNT_NAME_KEY = "pref.account_name";
 const FONT_SIZE_KEY = "pref.code.font_size";
+const LINE_HEIGHT_KEY = "pref.code.line_height";
 const SHOW_CONTAINERS_KEY = "pref.code.show_containers";
 const GIT_STATUS_KEY = "pref.git_status";
 const SHELL_INTEGRATION_KEY = "pref.shell_integration";
@@ -504,6 +748,7 @@ function runnerLabel(kind: SessionKind): string | null {
   if (kind.type !== "agent") return null;
   if (kind.runner === "claude_code") return "claude";
   if (kind.runner === "codex") return "codex";
+  if (kind.runner === "opencode") return "opencode";
   return kind.runner.custom;
 }
 
@@ -534,29 +779,104 @@ function agentFromCommand(command: string | null): string | null {
   return AGENT_COMMAND.exec(command)?.[1] ?? null;
 }
 
-function agentGlyph(label: string, size = 16): React.ReactNode {
-  if (label === "claude")
-    return (
-      <ClaudeIcon
-        size={size}
-        className="shrink-0"
-        style={{ color: "#d97757" }}
-      />
-    );
-  if (label === "codex")
-    return <OpenAIIcon size={size} className="shrink-0 text-tyba-text" />;
-  return <AgentIcon size={size} className="shrink-0" />;
+/** Badge amarelo do Muriki (`mk-sb-badge`): contagem que pede você. */
+function SidebarBadge({ count }: { count: number }) {
+  return (
+    <span className="ml-auto grid h-[18px] min-w-[18px] place-items-center rounded-full bg-tyba-amber-fill px-[5px] text-[11px] font-bold text-[var(--tyba-on-spark,color-mix(in_srgb,var(--tyba-amber-fill)_16%,black))]">
+      {count > 9 ? "9+" : count}
+    </span>
+  );
 }
 
+/**
+ * Item de navegação da barra lateral (`mk-sb-item` do quadro Sidebar): ícone,
+ * rótulo, tecla ou badge à direita. Aceso = o cartão branco do item ativo,
+ * com o ícone azul. Fechada (trilho), sobra o ícone com o tooltip.
+ */
+function SidebarItem({
+  open,
+  active = false,
+  icon,
+  label,
+  kbd,
+  badge = 0,
+  onClick,
+  ariaLabel,
+}: {
+  open: boolean;
+  active?: boolean;
+  icon: React.ReactNode;
+  label: string;
+  kbd?: string;
+  badge?: number;
+  onClick: () => void;
+  ariaLabel?: string;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          onClick={onClick}
+          aria-label={ariaLabel ?? label}
+          aria-pressed={active}
+          className={`relative flex h-9 shrink-0 items-center gap-3 rounded-[8px] text-[14px] transition-colors ${
+            open ? "px-3" : "justify-center px-0"
+          } ${
+            active
+              ? "tyba-pill-on font-semibold text-tyba-text"
+              : "text-tyba-text-muted hover:bg-tyba-raised/50 hover:text-tyba-text"
+          }`}
+        >
+          <span className={`flex shrink-0 ${active ? "text-tyba-blue" : ""}`}>{icon}</span>
+          {open && (
+            <>
+              <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+              {badge > 0 ? (
+                <SidebarBadge count={badge} />
+              ) : (
+                kbd && (
+                  <span className="ml-auto font-mono text-[11px] font-normal text-tyba-text-faint">
+                    {kbd}
+                  </span>
+                )
+              )}
+            </>
+          )}
+          {!open && badge > 0 && (
+            <span aria-hidden className="absolute right-1 top-1 size-1.5 rounded-full bg-tyba-amber-fill" />
+          )}
+        </button>
+      </TooltipTrigger>
+      {!open && (
+        <TooltipContent side="right" className="flex items-center gap-2">
+          {label}
+          {kbd && <span className="font-mono text-tyba-text-faint">{kbd}</span>}
+        </TooltipContent>
+      )}
+    </Tooltip>
+  );
+}
+
+// Ordem do quadro SessionMenu (azul, amarelo, verde, vermelho, violeta);
+// ciano e magenta por último, só fora do claro do TYBA.
 const SESSION_COLORS = [
-  "green",
-  "amber",
-  "magenta",
-  "violet",
   "blue",
-  "cyan",
+  "amber",
+  "green",
   "red",
+  "violet",
+  "cyan",
+  "magenta",
 ];
+
+/** No claro do TYBA o ciano é o azul e o magenta é o vermelho. */
+const LIGHT_REPEATED_COLORS = new Set(["cyan", "magenta"]);
+
+/** A cor como mancha (amostra, quadradinho do grupo): o tom de preenchimento
+ *  quando o tema tem um (no claro, o amarelo #fdce04 em vez do âmbar de
+ *  texto); fora dele, a cor de sempre. */
+const colorFill = (c: string) => `var(--tyba-${c}-fill, var(--tyba-${c}))`;
 
 const copyText = (text: string) => {
   void navigator.clipboard?.writeText(text).catch(() => {});
@@ -565,20 +885,82 @@ const copyText = (text: string) => {
 type SidebarMode = "open" | "rail" | "hidden";
 
 const SIDEBAR_WIDTH: Record<SidebarMode, number> = {
-  open: 224,
+  open: 272,
   rail: 44,
   hidden: 0,
 };
+
+/** Listras do header só no build de dev (ver o `<header>` do App). */
+// O preview do navegador (`preview.html`) fotografa a tela para comparar com
+// o quadro: sem as listras do dev.
+const DEV_HEADER_STYLE: React.CSSProperties | undefined =
+  import.meta.env.DEV && !location.pathname.endsWith("/preview.html")
+  ? {
+      backgroundImage:
+        // Borda em degradê (desfocada), não corte seco: presente sem pesar.
+        "repeating-linear-gradient(-45deg, transparent 0, color-mix(in srgb, var(--tyba-text) 5%, transparent) 7px, transparent 14px, transparent 26px)",
+    }
+  : undefined;
+
+/** O tempo do turno no cabeçalho do painel ("em andamento · 1m 12s",
+ *  quadro ShellSplit). Componente próprio: só ele anda de segundo em
+ *  segundo, não o App. */
+function PaneTurnTime({ session }: { session: Session }) {
+  const now = useNow(turnElapsedMs(session, 0) !== null);
+  const ms = turnElapsedMs(session, now);
+  return ms === null ? null : <>{` · ${formatElapsed(ms)}`}</>;
+}
+
+/** "01:12", "1:02:05": o relógio do FocusHUD. */
+const hudClock = (ms: number): string => {
+  const total = Math.floor(ms / 1000);
+  const two = (n: number) => String(n).padStart(2, "0");
+  const [h, m, s] = [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60];
+  return h > 0 ? `${h}:${two(m)}:${two(s)}` : `${two(m)}:${two(s)}`;
+};
+
+/** O FocusHUD do turno que roda no painel ativo (quadro Main): tempo do
+ *  turno sem as pausas, agente · prompt, pausar (SIGSTOP no core, só agente
+ *  aberto pelo TYBA e fora do Windows) e encerrar (Esc, como o dono). Tudo
+ *  do core; componente próprio para só ele andar de segundo em segundo. */
+function PaneFocusHud({ session, agent }: { session: Session; agent: string }) {
+  const { t } = useTranslation();
+  const paused = session.paused_at_ms != null;
+  const now = useNow(!paused);
+  const ms = turnElapsedMs(session, now);
+  if (ms === null) return null;
+  const fail = (e: unknown) => toastError(t("focusHudFailed"), e);
+  return (
+    <FocusHUD
+      className="pointer-events-auto"
+      time={hudClock(ms)}
+      task={session.turn_prompt ? `${agent} · ${session.turn_prompt}` : agent}
+      paused={paused}
+      onPause={
+        !IS_WINDOWS && session.kind.type === "agent"
+          ? () => void agentPause(session.id, !paused).catch(fail)
+          : undefined
+      }
+      onStop={() => void agentStopTurn(session.id).catch(fail)}
+    />
+  );
+}
+
+/** Ícones do header no Orbit, na ordem do terminal (quadro Header). */
+const ORBIT_HEADER_PANELS: readonly PanelKind[] = ["history", "docker", "services", "git"];
 
 function IconAction({
   label,
   shortcut,
   onClick,
+  disabled = false,
   children,
 }: {
   label: string;
   shortcut?: string;
   onClick?: () => void;
+  /** Sem efeito agora: `aria-disabled` (não `disabled`) para o tooltip seguir dizendo por quê. */
+  disabled?: boolean;
   children: React.ReactNode;
 }) {
   return (
@@ -587,9 +969,12 @@ function IconAction({
         <Button
           variant="ghost"
           size="icon"
-          onClick={onClick}
+          onClick={disabled ? undefined : onClick}
           aria-label={label}
-          className="size-6 rounded-[4px] text-tyba-text-muted hover:text-tyba-text"
+          aria-disabled={disabled || undefined}
+          className={`size-[34px] rounded-[10px] text-tyba-text-muted ${
+            disabled ? "cursor-not-allowed opacity-40 hover:bg-transparent" : "hover:text-tyba-text"
+          }`}
         >
           {children}
         </Button>
@@ -609,16 +994,46 @@ function IconAction({
  * à parte: são derivados a cada leitura, e viajam sempre COM a identidade do
  * processo a que pertencem.
  */
-type DetectedAgentState = DetectedAgent & { hosting: boolean; jailed: boolean };
+type DetectedAgentState = DetectedAgent & {
+  hosting: boolean;
+  jailed: boolean;
+  suggestPlugin: boolean;
+};
 
 const withHostingState = (p: AgentDetectedPayload): DetectedAgentState | null =>
-  p.detected ? { ...p.detected, hosting: p.hosting, jailed: p.jailed } : null;
+  p.detected
+    ? {
+        ...p.detected,
+        hosting: p.hosting,
+        jailed: p.jailed,
+        suggestPlugin: p.suggest_plugin ?? false,
+      }
+    : null;
 
 /** Shim v2 (tech-spec §9): flag local de "já mostrou o toast de introdução",
  * uma vez por usuário. Durabilidade local — pior caso de perder o flag
  * (reinstall, limpar dados do app) é mostrar o toast de novo, nunca um gate
  * a menos: não é decisão de segurança. */
 const HOSTING_INTRO_TOAST_SEEN_KEY = "tyba.shim-v2-hosting-intro-seen";
+
+/** Descobre um painel recém-dividido a partir de `from` (um `inset` do lado
+ *  do vizinho), no mesmo tempo e curva do deslize dos painéis. */
+function revealPane(el: HTMLElement, from: string) {
+  el.style.animation = "none";
+  el.animate([{ clipPath: from }, { clipPath: "inset(0 0 0 0)" }], {
+    duration: 280,
+    easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+  });
+}
+
+/** "Não avisar em <host>" da faixa do guarda-corpo parcial (decisão 10 do
+ * R2). A mesma chave do `guard_quiet_key` do core, que a esquece quando o
+ * destino do Host muda. */
+const remoteGuardQuietKey = (hostId: string) => `pref.remote_guard_quiet.${hostId}`;
+// A faixa verde já vista naquele host (S1): conjunto próprio, à parte do
+// "Não avisar" âmbar; o core a esquece junto quando o destino muda.
+const remoteGuardHookedSeenKey = (hostId: string) =>
+  `pref.remote_guard_hooked_seen.${hostId}`;
 
 export default function App() {
   const { t, i18n } = useTranslation();
@@ -627,13 +1042,12 @@ export default function App() {
   const [subagentsBySession, setSubagentsBySession] = useState<
     Map<SessionId, SubagentSnapshot>
   >(() => new Map());
+  // Gaveta Fila/Agentes de cada sessão (aberta, aba do dono): o core decide.
+  const [drawers, setDrawers] = useState<Map<SessionId, DrawerState>>(
+    () => new Map(),
+  );
   const [detectedBySession, setDetectedBySession] = useState<
     Map<SessionId, DetectedAgentState>
-  >(() => new Map());
-  // F2/F3 do detectar-agente-no-shell: "Ignorar" esconde o aviso só pra
-  // aquela instância de processo (pid+start) — um agente novo re-avisa.
-  const [dismissedShellNotices, setDismissedShellNotices] = useState<
-    Map<SessionId, string>
   >(() => new Map());
   // Veredito do core sobre retomar a conversa nativa de uma sessão de agente
   // morta. `undefined` = ainda não perguntado; o convite só nasce do `true`.
@@ -643,6 +1057,69 @@ export default function App() {
   const [dismissedResumeInvites, setDismissedResumeInvites] = useState<
     Set<SessionId>
   >(() => new Set());
+  // D6: abas cuja sessão segue rodando num daemon de versão anterior. Quem
+  // decide é o core; aqui só a marca e o clique em "Encerrar".
+  const [previousTabs, setPreviousTabs] = useState<Set<SessionId>>(
+    () => new Set(),
+  );
+  // D7 (c): abas cuja sessão segue aberta em outro TYBA. Quem decide é o
+  // core, no boot; aqui só a faixa, sem reabrir nem retomar.
+  const [elsewhereTabs, setElsewhereTabs] = useState<Set<SessionId>>(
+    () => new Set(),
+  );
+  useEffect(() => {
+    let cancelled = false;
+    void otherInstanceSessions()
+      .then((ids) => {
+        if (!cancelled) setElsewhereTabs(new Set(ids));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  // O "Encerrar" que não matou a sessão lá: o erro fica na faixa da aba.
+  const [previousErrors, setPreviousErrors] = useState<
+    Map<SessionId, string>
+  >(() => new Map());
+  const endPrevious = useCallback(
+    (sessionId: SessionId) => {
+      endPreviousSession(sessionId)
+        .then(() =>
+          setPreviousErrors((prev) => {
+            if (!prev.has(sessionId)) return prev;
+            const next = new Map(prev);
+            next.delete(sessionId);
+            return next;
+          }),
+        )
+        .catch((e) =>
+          setPreviousErrors((prev) =>
+            new Map(prev).set(sessionId, translateError(e, t)),
+          ),
+        );
+    },
+    [t],
+  );
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void previousVersionSessions()
+      .then((ids) => {
+        if (!cancelled) setPreviousTabs(new Set(ids));
+      })
+      .catch(() => {});
+    void onPreviousVersionChanged((ids) => {
+      if (!cancelled) setPreviousTabs(new Set(ids));
+    }).then((un) => {
+      if (cancelled) un();
+      else unlisten = un;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
   // Entrega C, F2/F3: a faixa de auth de RUNTIME (fase preflight vira toast,
   // não entra aqui -- ver o listener de `agent://auth-alert`). Some da tela
   // por dois caminhos: dispensa manual (`dismissAuthAlert`) ou a sessão
@@ -657,7 +1134,6 @@ export default function App() {
     () => new Map(),
   );
   const [sidebar, setSidebar] = useState<SidebarMode>("open");
-  const [togglePref, setTogglePref] = useState<SidebarTogglePref>("hidden");
   const [detailsPref, setDetailsPref] = useState<DetailsPref>("on");
   const [detailOverrides, setDetailOverrides] = useState<
     Record<string, DetailsPref>
@@ -665,13 +1141,9 @@ export default function App() {
   const [bindings, setBindings] = useState<Bindings>(DEFAULT_BINDINGS);
   const [accountName, setAccountName] = useState("");
   const [sessionQuery, setSessionQuery] = useState("");
+  const [sessionFilters, setSessionFilters] = useState<SessionFilters>({});
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteMode, setPaletteMode] = useState<PaletteMode>("actions");
-  const [fileOpenRequest, setFileOpenRequest] = useState<{
-    id: string;
-    path: string;
-    nonce: number;
-  } | null>(null);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionIsolate, setNewSessionIsolate] = useState(false);
   const [worktreeDir, setWorktreeDir] = useState<string | null>(null);
@@ -691,9 +1163,23 @@ export default function App() {
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let disposed = false;
-    void onLaunchConfigPrefill(({ session_id, prompt }) => {
-      setLaunchPrefills((prev) => ({ ...prev, [session_id]: prompt }));
-      setRichInputOpened((prev) => new Set(prev).add(session_id));
+    void onLaunchConfigPrefill(({ session_id, prompt, submit }) => {
+      const prefill = () => {
+        setLaunchPrefills((prev) => ({ ...prev, [session_id]: prompt }));
+        setRichInputOpened((prev) => new Set(prev).add(session_id));
+      };
+      if (!submit) {
+        prefill();
+        return;
+      }
+      // Slot de shell com "rodar ao abrir": o mesmo Enter da linha do TYBA,
+      // que espera o editor de linha do shell recém-aberto. Comando pela
+      // metade ou falha cai no prefill: o comando fica à vista, sem rodar.
+      void submitShellLine(session_id, prompt)
+        .then((outcome) => {
+          if (outcome === "incomplete") prefill();
+        })
+        .catch(prefill);
     }).then((un) => {
       if (disposed) un();
       else unlisten = un;
@@ -830,11 +1316,10 @@ export default function App() {
   /**
    * O que foi digitado e não enviado, por sessão.
    *
-   * A linha de comando é uma só e remonta a cada troca de sessão — a `key`
-   * dela inclui o id de propósito, porque sugestão, histórico e caret são de
-   * uma sessão só e não podem vazar para a outra. O rascunho ia junto: meio
-   * comando escrito num pane, um clique no pane ao lado, e sumia sem aviso.
-   * Valia para pane, aba e sessão.
+   * Cada painel tem a própria linha, e trocar o foco não a remonta. Mas ela
+   * remonta quando o painel sai da tela (troca de aba) e ao voltar de um app
+   * de tela cheia, e o rascunho ia junto: meio comando escrito, uma ida a
+   * outra aba, e ele sumia sem aviso. Nunca vai para o disco.
    *
    * `ref` e não estado: ninguém lê isto durante o render, só a próxima
    * montagem da caixa. Como estado, cada tecla digitada re-renderizaria o
@@ -847,6 +1332,13 @@ export default function App() {
   const rememberDraft = useCallback((id: SessionId, text: string) => {
     drafts.current[id] = text;
   }, []);
+  // As linhas já enviadas de um comando em continuação (`ls \`), por sessão e
+  // pelo mesmo motivo do rascunho: sobreviver à remontagem da caixa. Só em
+  // memória, como o rascunho.
+  const pendings = useRef<Record<string, string[]>>({});
+  const rememberPending = useCallback((id: SessionId, lines: string[]) => {
+    pendings.current[id] = lines;
+  }, []);
   /**
    * Sessões que subiram com o hook do TYBA injetado.
    *
@@ -857,6 +1349,8 @@ export default function App() {
    * linha do TYBA na tela dizendo "Carregando o shell…".
    */
   const [hookExpected, setHookExpected] = useState<Record<string, boolean>>({});
+  /** O shell e o rc de cada sessão local subindo: a etapa da linha em espera. */
+  const [shellBoots, setShellBoots] = useState<Record<string, ShellBoot | null>>({});
   const [blocks, setBlocks] = useState<Record<string, Block[]>>({});
   // Lido por handler de clique e de tecla; num deles é `window`, e reassinar o
   // listener a cada bloco que chega seria trabalho por nada.
@@ -865,7 +1359,26 @@ export default function App() {
   const [snippetPrompt, setSnippetPrompt] = useState<{
     snippet: Snippet;
     placeholders: SnippetPlaceholder[];
+    /** O painel que pediu o snippet. Ver `pickSnippet`. */
+    sessionId: SessionId;
   } | null>(null);
+  // Snippet com segredo (quadro D2): o diálogo mascarado, e o core roda.
+  const [snippetAsk, setSnippetAsk] = useState<{
+    ask: SnippetAsk;
+    sessionId: SessionId;
+    /** A linha do Enter, quando veio do alias; `null` pela paleta. */
+    line: string | null;
+    done?: () => void;
+  } | null>(null);
+  // "Salvar como snippet" (quadro B): o comando do bloco ou do histórico.
+  const [saveSnippetFor, setSaveSnippetFor] = useState<{
+    command: string;
+    sessionId: SessionId | null;
+  } | null>(null);
+  // O convite do curl repetido (quadro A), por sessão. Quem decide é o core.
+  const [snippetInvites, setSnippetInvites] = useState<
+    Record<SessionId, SnippetInvite>
+  >({});
   const [pastePrompt, setPastePrompt] = useState<TerminalPasteDetail | null>(
     null,
   );
@@ -888,6 +1401,11 @@ export default function App() {
   const richInputFocused = useRef(false);
   const richInputAutoOpened = useRef<Set<string>>(new Set());
   const dismissedCommand = useRef<Record<string, string | null>>({});
+  // Sessões fora da grade que mostram o painel da aba Terminal: o nó
+  // Terminal do Orbit (ver `TerminalPaneHost`). Contador por montagem.
+  const [orbitPanes, setOrbitPanes] = useState<Record<string, number>>({});
+  const orbitPanesRef = useRef(orbitPanes);
+  orbitPanesRef.current = orbitPanes;
   const [showGitStatus, setShowGitStatus] = useState(true);
   const [shellIntegration, setShellIntegration] = useState(true);
   const [startup, setStartup] = useState<StartupMode>("resume");
@@ -899,10 +1417,12 @@ export default function App() {
   const [pendingGroup, setPendingGroup] = useState<string | null>(null);
   const [showContainers, setShowContainers] = useState(false);
   const [dockerUp, setDockerUp] = useState(true);
-  const [dockerRunning, setDockerRunning] = useState(false);
+  const [dockerRunning, setDockerRunning] = useState(0);
   const [theme, setTheme] = useState<ThemeMode>(getThemeMode);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const sessionPorts = useSessionPorts();
   const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxBadge, setInboxBadge] = useState(0);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [version, setVersion] = useState("");
   const [update, setUpdate] = useState<UpdateStatus | null>(null);
@@ -948,7 +1468,7 @@ export default function App() {
     );
     track(
       onApprovalResolved(({ id }) =>
-        setApprovals((prev) => prev.filter((p) => p.id !== id)),
+        setApprovals((prev) => withoutResolved(prev, id)),
       ),
     );
     listApprovals()
@@ -991,6 +1511,16 @@ export default function App() {
     [activeWorkspace],
   );
 
+  // As abas vão na barra (opção G) nas mesmas telas em que a faixa aparecia:
+  // as de tela cheia (Configurações, Conexões…) não têm abas para mostrar.
+  const tabsInBar =
+    !!activeWorkspace &&
+    activeWorkspace.tabs.length > 0 &&
+    activeTab?.view !== "settings" &&
+    activeTab?.view !== "connections" &&
+    activeTab?.view !== "stats" &&
+    activeTab?.view !== "agent-board";
+
   const activeId = useMemo(
     () =>
       activeTab?.root && activeTab.active_pane
@@ -999,21 +1529,35 @@ export default function App() {
     [activeTab],
   );
 
+  // Sessão dona dos arquivos do que está em foco: o pane ativo; numa aba de
+  // editor/diff, a dona dela; numa aba de logs, o primeiro terminal do
+  // workspace. É o alvo do ⌘⇧E e da busca de arquivos da paleta.
+  const fileSessionId = useMemo(() => {
+    if (activeId) return activeId;
+    const content = parseContentView(activeTab?.view);
+    if (content && content.kind !== "container-logs") return content.session;
+    for (const tab of activeWorkspace?.tabs ?? []) {
+      if (tab.root) return leafSessions(tab.root)[0] ?? null;
+    }
+    return null;
+  }, [activeId, activeTab, activeWorkspace]);
+
   const searchFilesForPalette = useCallback(
     (query: string): Promise<FileSearchResult> =>
-      activeId
-        ? filesSearch(activeId, query)
+      fileSessionId
+        ? filesSearch(fileSessionId, query)
         : Promise.resolve({ paths: [], truncated: false }),
-    [activeId],
+    [fileSessionId],
   );
 
   const openFileFromFinder = useCallback(
     (rel: string) => {
-      if (!activeId) return;
-      void openFilesPanel(activeId).catch(() => {});
-      setFileOpenRequest({ id: activeId, path: rel, nonce: Date.now() });
+      if (!fileSessionId) return;
+      void openEditorTab(rel, undefined, { session: fileSessionId }).catch((e) =>
+        toastError(t("editorOpenError"), e),
+      );
     },
-    [activeId],
+    [fileSessionId, t],
   );
 
   /**
@@ -1056,9 +1600,15 @@ export default function App() {
     if (bootReady) window.dispatchEvent(new Event(SPLASH_DONE_EVENT));
   }, [bootReady]);
 
-  const paneLayout = useMemo(
+  // Todos os panes da aba, e o que a tela mostra: com um maximizado (quadro
+  // PanesZoomTroca Z2), só ele.
+  const fullPaneLayout = useMemo(
     () => (activeTab?.root ? computeRects(activeTab.root) : null),
     [activeTab],
+  );
+  const paneLayout = useMemo(
+    () => fullPaneLayout && zoomedLayout(fullPaneLayout, activeTab?.zoomed),
+    [fullPaneLayout, activeTab],
   );
 
   /**
@@ -1087,14 +1637,6 @@ export default function App() {
     }
     return ids;
   }, [layout.workspaces]);
-
-  const workspaces = useMemo(() => {
-    const query = sessionQuery.trim().toLowerCase();
-    if (!query) return layout.workspaces;
-    return layout.workspaces.filter((w) =>
-      `${w.name} ${w.repo_root ?? ""}`.toLowerCase().includes(query),
-    );
-  }, [layout.workspaces, sessionQuery]);
 
   /** Recarrega a lista de sessões. Devolve se o core respondeu pronto. */
   const refreshSessions = useCallback(async () => {
@@ -1153,7 +1695,6 @@ export default function App() {
     if (prefsApplied.current) return;
     prefsApplied.current = true;
     const pref = (key: string) => prefs[key] ?? null;
-    const togglePrefRaw = pref(TOGGLE_PREF_KEY);
     const detailsRaw = pref(DETAILS_PREF_KEY);
     const overridesRaw = pref(DETAILS_OVERRIDES_KEY);
     const nameRaw = pref(ACCOUNT_NAME_KEY);
@@ -1170,9 +1711,6 @@ export default function App() {
     const reviewAgentRaw = pref(REVIEW_AGENT_KEY);
     const promptModeRaw = pref(PROMPT_MODE_PREF_KEY);
     setPromptModePref(promptModeEnabled(promptModeRaw));
-    if (togglePrefRaw === "rail" || togglePrefRaw === "hidden") {
-      setTogglePref(togglePrefRaw);
-    }
     if (detailsRaw === "on" || detailsRaw === "off") setDetailsPref(detailsRaw);
     if (overridesRaw) {
       try {
@@ -1202,6 +1740,7 @@ export default function App() {
     }
     const fontSize = Number(fontRaw);
     if (fontSize >= 10 && fontSize <= 20) setDefaultFontSize(fontSize);
+    setDefaultLineHeight(parseLineHeightPref(pref(LINE_HEIGHT_KEY)) ?? 1);
   }, []);
   applyPrefsRef.current = applyPrefs;
 
@@ -1235,6 +1774,32 @@ export default function App() {
     };
   }, [reportBootFailure]);
 
+  // `~/.tyba/config.toml`: o core valida, aplica e manda. Aqui só se pinta.
+  // Os avisos do arranque saem antes de o listener existir, então o mount
+  // pede a lista vigente; os seguintes chegam pelo evento.
+  useEffect(() => {
+    const warn = (warnings: string[]) => {
+      if (warnings.length === 0) return;
+      pushToast({
+        tone: "warning",
+        title: t("configWarningTitle"),
+        detail: warnings.join("\n"),
+      });
+    };
+    void configWarnings().then(warn).catch(() => {});
+    const offWarnings = onConfigWarnings(warn);
+    const offPrefs = onConfigPrefs((prefs) => {
+      setBindings(parseBindings(prefs[BINDINGS_PREF_KEY] ?? null));
+      const size = Number(prefs[FONT_SIZE_KEY] ?? 13);
+      if (size >= 10 && size <= 20) setDefaultFontSize(size);
+      setDefaultLineHeight(parseLineHeightPref(prefs[LINE_HEIGHT_KEY]) ?? 1);
+    });
+    return () => {
+      void offWarnings.then((off) => off());
+      void offPrefs.then((off) => off());
+    };
+  }, [t]);
+
   // Entrega B (§5.3): o toast é a superfície PRIMÁRIA do 1-clique — com
   // $BROWSER setado, o fallback na tela do próprio Claude só aparece depois
   // de 3s (M8). O clique é a única coisa que abre o navegador (item 26 do
@@ -1242,6 +1807,16 @@ export default function App() {
   useEffect(() => {
     const unlisten = onAgentOpenUrl((payload) => {
       pushToast(agentOpenUrlToastInput(payload, t));
+    });
+    return () => {
+      void unlisten.then((off) => off());
+    };
+  }, [t]);
+
+  // Resultado do `.tyba/setup.sh` que o core roda depois de criar o worktree.
+  useEffect(() => {
+    const unlisten = onWorktreeSetup((result) => {
+      pushToast(worktreeSetupToastInput(result, t));
     });
     return () => {
       void unlisten.then((off) => off());
@@ -1306,6 +1881,23 @@ export default function App() {
       void unlisten.then((off) => off());
     };
   }, [t]);
+
+  // `agent://alert` (proposta 4 da ia-v2): falha de turno e limite de uso
+  // viram toast. O aviso do sistema, fora de foco e conforme a preferência,
+  // o core já mandou — aqui é só a superfície dentro do app. O título da
+  // sessão vem de um ref para o listener não ser refeito a cada update.
+  const alertSessionsRef = useRef(sessions);
+  alertSessionsRef.current = sessions;
+  useEffect(() => {
+    const unlisten = onAgentAlert((payload) => {
+      const title =
+        alertSessionsRef.current.find((s) => s.id === payload.session_id)?.title ?? null;
+      pushToast(agentAlertToast(payload, title, i18n.language, t));
+    });
+    return () => {
+      void unlisten.then((off) => off());
+    };
+  }, [t, i18n.language]);
 
   // F3: metade "recovery" do dismiss -- a mesma sessão que carrega a faixa
   // volta a `running` (o dono rodou `/login` e o agente seguiu). `sessions`
@@ -1394,12 +1986,28 @@ export default function App() {
     () => new Map(sessions.map((s) => [s.id, s])),
     [sessions],
   );
+  // As sessões deste app: a lista do daemon de um Host não oferece abrir de
+  // novo a que já está aqui (R2, quadros 3 e 4).
+  // A desanexada fica, morta e sem aba (o histórico): só ela o "Abrir" religa.
+  const hereSessionIds = useMemo<ReadonlySet<string>>(() => {
+    const bound = new Set(
+      layout.workspaces.flatMap((w) =>
+        w.tabs.flatMap((tab) => (tab.root ? leafSessions(tab.root) : [])),
+      ),
+    );
+    return remoteHereSessionIds(sessions, bound);
+  }, [sessions, layout.workspaces]);
 
   const [collapsedGroups, setCollapsedGroups] = useState<
     Record<string, boolean>
   >({});
   const [sshHosts, setSshHosts] = useState<Host[]>([]);
   const [hostGroups, setHostGroups] = useState<HostGroup[]>([]);
+  // A cor de cada Host, para o glifo da aba de sessão no daemon dele (R2).
+  const hostColors = useMemo(
+    () => Object.fromEntries(sshHosts.map((h) => [h.id, h.color])),
+    [sshHosts],
+  );
   const [hostPickerOpen, setHostPickerOpen] = useState(false);
   // Uma falha de conexão pode vir de Host criado depois da última leitura;
   // o cartão precisa dele para o "Editar host" e o `ssh-keygen -R`.
@@ -1467,13 +2075,10 @@ export default function App() {
         : null,
     [sideView, sessionById],
   );
-  const tunnelsTarget = useMemo(
-    () =>
-      sideView?.startsWith("tunnels:")
-        ? (sessionById.get(sideView.slice(8)) ?? null)
-        : null,
-    [sideView, sessionById],
-  );
+  const servicesTarget = useMemo(() => {
+    const view = parseSideView(sideView);
+    return view?.kind === "services" ? (sessionById.get(view.session) ?? null) : null;
+  }, [sideView, sessionById]);
   const filesTarget = useMemo(
     () =>
       sideView?.startsWith("files:")
@@ -1481,17 +2086,75 @@ export default function App() {
         : null,
     [sideView, sessionById],
   );
-  const tunnelsHostAlias = useMemo(() => {
-    const kind = tunnelsTarget?.kind;
-    if (kind?.type !== "ssh") return "";
-    return sshHosts.find((h) => h.id === kind.host_id)?.alias ?? "";
-  }, [tunnelsTarget, sshHosts]);
+  const gitPanelTarget = useMemo(() => {
+    const view = parseSideView(sideView);
+    return view?.kind === "git" && view.session
+      ? (sessionById.get(view.session) ?? null)
+      : null;
+  }, [sideView, sessionById]);
+  const dockerPanelTarget = useMemo(() => {
+    const view = parseSideView(sideView);
+    return view?.kind === "docker" && view.session
+      ? (sessionById.get(view.session) ?? null)
+      : null;
+  }, [sideView, sessionById]);
+  const historyPanelTarget = useMemo(() => {
+    const view = parseSideView(sideView);
+    return view?.kind === "history" && view.session
+      ? (sessionById.get(view.session) ?? null)
+      : null;
+  }, [sideView, sessionById]);
+  // Docker numa sessão SSH fala com o servidor dela (alias no ssh_config).
+  const dockerPanelHost = useMemo(() => {
+    const kind = dockerPanelTarget?.kind;
+    if (kind?.type !== "ssh") return null;
+    return sshHosts.find((h) => h.id === kind.host_id)?.alias ?? null;
+  }, [dockerPanelTarget, sshHosts]);
+  // Serviços numa sessão SSH listam as portas do servidor dela.
+  const servicesHostAlias = useMemo(() => {
+    const kind = servicesTarget?.kind;
+    if (kind?.type !== "ssh") return null;
+    return sshHosts.find((h) => h.id === kind.host_id)?.alias ?? null;
+  }, [servicesTarget, sshHosts]);
   const sideExpanded = Boolean(sideView && activeWorkspace?.side_expanded);
   const sideRatio = activeWorkspace?.side_ratio ?? 0.5;
 
   const reducedMotion = useMemo(
     () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
     [],
+  );
+  // Tela cheia de Git: `git:<id>` no slot vira a tela por cima da área
+  // principal, não um painel de 380px. Fica montada durante a saída.
+  const gitMotion = usePresence(gitPanelTarget !== null, reducedMotion ? 0 : 260);
+  const lastGitSessionRef = useRef<Session | null>(null);
+  if (gitPanelTarget) lastGitSessionRef.current = gitPanelTarget;
+  const gitScreenSession = gitPanelTarget ?? (gitMotion.mounted ? lastGitSessionRef.current : null);
+  // Tela cheia de Arquivos: mesma entrada/saída da de Git.
+  const filesMotion = usePresence(filesTarget !== null, reducedMotion ? 0 : 260);
+  const lastFilesSessionRef = useRef<Session | null>(null);
+  if (filesTarget) lastFilesSessionRef.current = filesTarget;
+  const filesScreenSession =
+    filesTarget ?? (filesMotion.mounted ? lastFilesSessionRef.current : null);
+  // Launch config e Configurações entram e saem como as outras telas cheias.
+  const launchMotion = usePresence(launchDraft !== null, reducedMotion ? 0 : 260);
+  const lastLaunchDraftRef = useRef<LaunchConfigDraftState | null>(null);
+  if (launchDraft) lastLaunchDraftRef.current = launchDraft;
+  const shownLaunchDraft = launchDraft ?? (launchMotion.mounted ? lastLaunchDraftRef.current : null);
+  const [settingsExiting, setSettingsExiting] = useState(false);
+  const dockerMotion = usePresence(dockerPanelTarget !== null, reducedMotion ? 0 : 260);
+  const lastDockerSessionRef = useRef<Session | null>(null);
+  if (dockerPanelTarget) lastDockerSessionRef.current = dockerPanelTarget;
+  const dockerScreenSession =
+    dockerPanelTarget ?? (dockerMotion.mounted ? lastDockerSessionRef.current : null);
+  const servicesMotion = usePresence(servicesTarget !== null, reducedMotion ? 0 : 260);
+  const lastServicesSessionRef = useRef<Session | null>(null);
+  if (servicesTarget) lastServicesSessionRef.current = servicesTarget;
+  const servicesScreenSession =
+    servicesTarget ?? (servicesMotion.mounted ? lastServicesSessionRef.current : null);
+  // Tela cheia por cima do terminal: a gaveta Fila/Agentes é do terminal e
+  // some enquanto ela está aberta (sobrava por cima do Docker e dos PRs).
+  const screenOverTerminal = Boolean(
+    gitScreenSession || filesScreenSession || dockerScreenSession || servicesScreenSession,
   );
   const agentsSideActive = Boolean(sideView?.startsWith("agents:"));
   const agentsMotion = usePresence(agentsSideActive, reducedMotion ? 0 : 150);
@@ -1505,12 +2168,17 @@ export default function App() {
   // O painel Agentes continua montado durante o fade de saída (agentsMotion):
   // renderSideView guarda a sessão que estava aberta para desenhar o último
   // quadro enquanto ela sai, sem que a coluna principal reflua na hora.
-  const sideVisible = Boolean(sideView) || agentsMotion.mounted;
-  const renderSideView =
-    sideView ??
-    (agentsMotion.mounted && lastAgentsSessionRef.current
-      ? `agents:${lastAgentsSessionRef.current}`
-      : null);
+  // A superfície de agentes é uma coluna estreita de largura fixa (A5.3): o
+  // terminal fica com o resto. Expandida, ocupa tudo como as outras views.
+  const { sideVisible, renderSideView, agentsSideNarrow, slot: mainSlot } =
+    mainColumn(
+      // Git, Arquivos e Docker são telas cheias por cima, não coluna lateral.
+      sideSlotView(sideView),
+      agentsMotion.mounted,
+      lastAgentsSessionRef.current,
+      sideExpanded,
+      sideRatio,
+    );
   const agentsTarget = useMemo(() => {
     const sid = renderSideView?.startsWith("agents:")
       ? renderSideView.slice(7)
@@ -1539,68 +2207,12 @@ export default function App() {
     }
   }, [layout.workspaces, sessions]);
 
-  // Rodada de subagentes concluiu (todos Done e, em sessão gerenciada, turno
-  // encerrado) → o painel mostra a conclusão por um instante e fecha sozinho.
-  // Só no flanco de subida: painel reaberto DEPOIS da conclusão fica aberto —
-  // o usuário o abriu pra rever, não é lixo de rodada.
-  const layoutRef = useRef(layout);
-  layoutRef.current = layout;
-  const panelRuns = useRef<Map<string, PanelRunEntry>>(new Map());
-  const panelCloseTimers = useRef<Map<string, number>>(new Map());
-  useEffect(() => {
-    const cancelTimer = (wsId: string) => {
-      const timer = panelCloseTimers.current.get(wsId);
-      if (timer != null) {
-        window.clearTimeout(timer);
-        panelCloseTimers.current.delete(wsId);
-      }
-    };
-    const open = new Set<string>();
-    for (const ws of layout.workspaces) {
-      const sessionId = agentsPanelSession(ws.side_view);
-      if (!sessionId) continue;
-      const session = sessionById.get(sessionId);
-      if (!session) continue;
-      open.add(ws.id);
-      const concluded = agentsPanelRunConcluded(
-        session.kind,
-        session.status,
-        subagentsBySession.get(sessionId)?.subagents ?? [],
-      );
-      const { entry, action } = trackPanelRun(
-        panelRuns.current.get(ws.id),
-        sessionId,
-        concluded,
-      );
-      panelRuns.current.set(ws.id, entry);
-      if (action === "cancel") cancelTimer(ws.id);
-      if (action !== "schedule" || panelCloseTimers.current.has(ws.id)) {
-        continue;
-      }
-      const timer = window.setTimeout(() => {
-        panelCloseTimers.current.delete(ws.id);
-        const current = layoutRef.current.workspaces.find(
-          (w) => w.id === ws.id,
-        );
-        if (current && agentsPanelSession(current.side_view) === sessionId) {
-          void closeSideView(ws.id).catch(() => {});
-          // Viewer e painel são uma feature: o fim da rodada fecha os dois —
-          // o split do viewer não pode ficar órfão na tela.
-          void closeAgentViewers(sessionId).catch(() => {});
-        }
-      }, AGENTS_PANEL_LINGER_MS);
-      panelCloseTimers.current.set(ws.id, timer);
-    }
-    for (const wsId of [...panelRuns.current.keys()]) {
-      if (open.has(wsId)) continue;
-      panelRuns.current.delete(wsId);
-      cancelTimer(wsId);
-    }
-  }, [layout.workspaces, sessionById, subagentsBySession]);
-
+  // `mainSlot`, não só `sideView`: o painel Agentes fecha com fade e só libera
+  // a largura quando desmonta — ver `mainColumn`. O ResizeObserver do terminal
+  // sozinho não bastou para pegar essa volta à largura cheia.
   useEffect(() => {
     requestTerminalRelayout();
-  }, [sideView, sideRatio, sideExpanded]);
+  }, [sideView, sideRatio, sideExpanded, mainSlot]);
 
   const mainAreaRef = useRef<HTMLDivElement>(null);
   const sideDragThrottle = useRef(0);
@@ -1670,6 +2282,33 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    const put = (d: DrawerState) =>
+      setDrawers((prev) => new Map(prev).set(d.session_id, d));
+    void onAgentsDrawerChanged((d) => {
+      if (!cancelled) put(d);
+    }).then((un) => {
+      if (cancelled) un();
+      else unlisten = un;
+    });
+    void agentsDrawerList()
+      .then((list) => {
+        if (cancelled) return;
+        setDrawers((prev) => {
+          const next = new Map(prev);
+          for (const d of list) if (!next.has(d.session_id)) next.set(d.session_id, d);
+          return next;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
     const live = new Set(sessions.map((s) => s.id));
     setSubagentsBySession((prev) => {
       let changed = false;
@@ -1718,21 +2357,28 @@ export default function App() {
     };
   }, []);
 
+  const typedAgentSessions = useMemo(
+    () => new Set(detectedBySession.keys()),
+    [detectedBySession],
+  );
+  // O agente que a sonda de processo achou em cada sessão, pelo nome curto: é
+  // o que põe o `codex` digitado (sem palpite de tela) nos cartões de Agentes
+  // e no ícone da linha da sessão.
+  const detectedAgents = useMemo(
+    () =>
+      new Map(
+        [...detectedBySession].map(([id, d]) => [
+          id,
+          runnerLabel({ type: "agent", runner: d.kind }) ?? "",
+        ]),
+      ),
+    [detectedBySession],
+  );
+
   const probedDetection = useRef<Set<string>>(new Set());
   useEffect(() => {
     const live = new Set(sessions.map((s) => s.id));
     setDetectedBySession((prev) => {
-      let changed = false;
-      const next = new Map(prev);
-      for (const key of [...next.keys()]) {
-        if (!live.has(key)) {
-          next.delete(key);
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-    setDismissedShellNotices((prev) => {
       let changed = false;
       const next = new Map(prev);
       for (const key of [...next.keys()]) {
@@ -1792,6 +2438,39 @@ export default function App() {
     [layout.workspaces],
   );
 
+  // "Abrir no TYBA" do rodapé das Configurações: o `config.toml` abre no
+  // editor do próprio TYBA, numa sessão na pasta dele — a tela de Arquivos só
+  // abre o que está dentro da raiz de uma sessão. Reusa a sessão se ela ainda
+  // estiver viva, para não empilhar uma por clique.
+  const openUserConfig = useCallback(async () => {
+    const file = await userConfigPath();
+    if (!file) return;
+    const dir = file.slice(0, file.lastIndexOf("/"));
+    const title = file.slice(file.lastIndexOf("/") + 1);
+    try {
+      let session = sessions.find(
+        (s) => s.title === title && !isFinishedStatus(s.status),
+      );
+      if (!session) {
+        session = await createSession({
+          kind: { type: "shell" },
+          cwd: dir,
+          title,
+          cols: 100,
+          rows: 30,
+        });
+        const fresh = session;
+        setSessions((prev) => upsertSession(prev, fresh));
+        await createWorkspace(title, dir, fresh.id);
+      } else {
+        goToSession(session.id);
+      }
+      await openEditorTab(file, undefined, { session: session.id });
+    } catch (e) {
+      toastError(t("editorOpenError"), e);
+    }
+  }, [sessions, goToSession, t]);
+
   /**
    * Salto do quadro: além do workspace e da aba, foca o painel.
    *
@@ -1807,26 +2486,32 @@ export default function App() {
     [goToSession],
   );
 
-  // O `hosting` do shim v2 (tech-spec §7), por sessão — projeção de
-  // `detectedBySession` porque `agentsBoard.buildRows`/`AgentRow` só
-  // precisam do booleano, nunca do `pid`/`start_ms`/`jailed` que o resto do
-  // App usa. É o que decide o selo "sem gate" no quadro, na fila e na barra
-  // lateral (ver `agentsBoard.rowShowsNoGate`): hospedado já está dentro do
-  // gate, mesmo continuando `kind.type === "shell"`.
-  const hostingBySession = useMemo(() => {
-    const map = new Map<SessionId, boolean>();
-    for (const [id, d] of detectedBySession) map.set(id, d.hosting);
-    return map;
-  }, [detectedBySession]);
+  // Linha de subagente na gaveta (4E): abre o detalhe dele na lateral,
+  // troca de subagente, ou fecha quando é a linha já aberta.
+  const selectSubagent = useCallback(
+    (sessionId: SessionId, agentId: string) => {
+      const open =
+        sideView === `agents:${sessionId}` &&
+        subagentsBySession.get(sessionId)?.focused === agentId;
+      if (open && activeWorkspace) {
+        void closeSideView(activeWorkspace.id).catch(() => {});
+        return;
+      }
+      void focusSubagent(sessionId, agentId)
+        .then(() => openAgentsPanel(sessionId))
+        .catch(() => {});
+    },
+    [activeWorkspace, sideView, subagentsBySession],
+  );
 
-  // Conta as duas seções do quadro: o agente sem gate também pede alguém, e o
+  // Conta as duas seções do quadro: o agente deduzido da tela também pede alguém, e o
 
   // Uma lista só, consumida pelo contador e pela seção da barra lateral. Duas
   // derivações independentes do mesmo estado dariam contador e lista que
   // discordam — e é exatamente o número em cima da lista que denuncia.
   const agentRows = useMemo(
-    () => boardOrder(buildAgentRows(sessions, layout, hostingBySession)),
-    [sessions, layout, hostingBySession],
+    () => boardOrder(buildAgentRows(sessions, layout, detectedAgents)),
+    [sessions, layout, detectedAgents],
   );
   const agentsWaiting = useMemo(
     () => agentRows.filter(wantsAttention).length,
@@ -1842,6 +2527,51 @@ export default function App() {
     () => agentQueueVisibleApprovalIds(agentRows, approvals),
     [agentRows, approvals],
   );
+  // Painel vermelho dentro da sessão: um pedido por sessão (o mais antigo).
+  // Os que um painel NA TELA mostra saem do toast — acionável em um lugar só.
+  const panelRequests = useMemo(
+    () => panelRequestsBySession(approvals),
+    [approvals],
+  );
+  const sessionPanelIds = useMemo(
+    () =>
+      panelVisibleApprovalIds(
+        approvals,
+        new Set(paneLayout?.panes.map((p) => p.session) ?? []),
+      ),
+    [approvals, paneLayout],
+  );
+  // Gaveta aberta na aba Agentes, num pane na tela: os pedidos que ela deixa
+  // aprovar na linha do subagente (não-vermelhos) saem do toast. A mesma
+  // derivação que a gaveta usa para desenhar — `subagentInlineApprovals` e
+  // `drawerTab` —, para as duas concordarem.
+  const agentsPanelIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const sessionId of new Set(paneLayout?.panes.map((p) => p.session) ?? [])) {
+      const drawer = drawers.get(sessionId);
+      if (!drawer?.open) continue;
+      const subagents = subagentsBySession.get(sessionId)?.subagents ?? [];
+      const tab = drawerTab({
+        owner: drawer.tab,
+        hasSubagents: subagents.length > 0,
+        pending: pendingSubagentApprovals(sessionId, subagents, approvals),
+        running: roundProgress(subagents)?.running ?? false,
+        turn: sessionById.get(sessionId),
+      });
+      if (tab !== "agents") continue;
+      for (const id of agentsPanelActionableIds(
+        subagentInlineApprovals(sessionId, subagents, approvals),
+      )) {
+        ids.add(id);
+      }
+    }
+    return ids;
+  }, [paneLayout, drawers, subagentsBySession, approvals, sessionById]);
+  // Cápsulas dos nós do grafo na tela (Permitir/Negar no próprio nó): o que
+  // elas mostram sai do toast. A tela do grafo avisa e zera ao fechar.
+  const [nodeCardIds, setNodeCardIds] = useState<ReadonlySet<number>>(
+    () => new Set(),
+  );
   const approvalHiddenIds = useMemo(
     () =>
       computeHiddenApprovalIds({
@@ -1849,8 +2579,19 @@ export default function App() {
         notificationsOpen: inboxOpen,
         agentQueueOpen: sideView === "agent-queue",
         agentQueueVisibleIds,
+        sessionPanelIds,
+        agentsPanelIds,
+        nodeCardIds,
       }),
-    [approvals, inboxOpen, sideView, agentQueueVisibleIds],
+    [
+      approvals,
+      inboxOpen,
+      sideView,
+      agentQueueVisibleIds,
+      sessionPanelIds,
+      agentsPanelIds,
+      nodeCardIds,
+    ],
   );
 
   const goToNextAttention = useCallback(() => {
@@ -1879,27 +2620,25 @@ export default function App() {
     [],
   );
 
-  // Sessão de AGENTE na pasta que já existe — nunca uma sessão de shell com o
-  // binário digitado dentro. Digitar `claude` num shell sobe o agente sem
-  // sandbox, com o env inteiro do usuário e, sobretudo, sem os hooks: sem
-  // PreToolUse não há gate, e um agente fora do inbox faz o que quiser.
+  // Sessão de AGENTE na pasta que já existe (review, conflitos): o core sobe o
+  // claude com os hooks do observador — monitor, conversa, subagentes e o
+  // guarda-corpo de push/merge —, como o claude digitado.
   const spawnAgentSession = useCallback(
     async (
       title: string,
       cwd: string,
       runner?: AgentRunner,
-      openedByGate = false,
     ) => {
       const fresh = await createSession({
         kind: { type: "agent", runner: runner ?? runnerFromCommand(reviewAgent) },
+        agent_command: runner ? undefined : reviewAgent,
         cwd,
         title,
         attach_existing: true,
         cols: 100,
         rows: 30,
-        opened_by_gate: openedByGate,
       });
-      setSessions((prev) => [...prev, fresh]);
+      setSessions((prev) => upsertSession(prev, fresh));
       try {
         await createWorkspace(title, cwd, fresh.id);
       } catch {
@@ -1939,64 +2678,12 @@ export default function App() {
     [sessions, goToSession, spawnAgentSession, typeIntoSession],
   );
 
-  const dismissShellAgentNotice = useCallback(
-    (sessionId: SessionId) => {
-      const detected = detectedBySession.get(sessionId);
-      if (!detected) return;
-      setDismissedShellNotices((prev) =>
-        new Map(prev).set(sessionId, noticeKey(detected)),
-      );
-    },
-    [detectedBySession],
-  );
-
   // Entrega C, F3: a outra metade do "some" -- dispensa manual. A metade de
   // recovery (sessão volta a `running`) mora no `useEffect` que observa
   // `sessions` logo abaixo, porque só ele já escuta status de sessão.
   const dismissRuntimeAuthAlert = useCallback((sessionId: SessionId) => {
     setRuntimeAuthAlerts((prev) => withoutAuthAlert(prev, sessionId));
   }, []);
-
-  const reopeningShellAgents = useRef<Set<SessionId>>(new Set());
-  const reopenShellAgentManaged = useCallback(
-    async (sessionId: SessionId) => {
-      const detected = detectedBySession.get(sessionId);
-      if (!detected || reopeningShellAgents.current.has(sessionId)) return;
-      reopeningShellAgents.current.add(sessionId);
-      try {
-        const binary = agentBinaryName(detected.kind);
-        const proceed = await requestConfirm({
-          title: t("shellAgentReopenTitle"),
-          detail: t("shellAgentReopenDetail", { binary }),
-          confirmLabel: t("shellAgentReopen"),
-          destructive: true,
-        });
-        if (!proceed) return;
-        let cwd: string;
-        try {
-          cwd = await killShellAgent(sessionId);
-        } catch (e) {
-          toastError(t("shellAgentReopenFailed"), translateError(e, t));
-          return;
-        }
-        try {
-          const title = cwd.split("/").filter(Boolean).pop() ?? binary;
-          // A aba que o TYBA abre aqui é a que ele mesmo se propõe a fechar
-          // de novo quando o agente sair depois de trabalhar — ver
-          // `opened_by_gate` no core. Review e resolução de conflitos NÃO
-          // marcam isto: só este fluxo reabre por trás de uma confirmação
-          // explícita ("gate") e é dono da aba que criou.
-          const sid = await spawnAgentSession(title, cwd, detected.kind, true);
-          goToSession(sid);
-        } catch (e) {
-          toastError(t("shellAgentReopenSpawnFailed"), translateError(e, t));
-        }
-      } finally {
-        reopeningShellAgents.current.delete(sessionId);
-      }
-    },
-    [detectedBySession, spawnAgentSession, goToSession, t],
-  );
 
   // Pergunta ao core, uma vez por sessão candidata, se dá pra retomar a conversa
   // nativa daquele agente. Quem decide é ele: só o core sabe se o id foi
@@ -2062,6 +2749,20 @@ export default function App() {
     setDismissedResumeInvites((prev) => new Set(prev).add(sessionId));
   }, []);
 
+  // Shell restaurado: o convite e a retomada são do core (ele digita o
+  // `claude --resume` no próprio shell). Aqui só a intenção e o erro.
+  const resumeShellClaude = useCallback(
+    async (sessionId: SessionId) => {
+      try {
+        await resumeShellConversation(sessionId);
+        goToSession(sessionId);
+      } catch (e) {
+        toastError(t("agentResumeFailed"), translateError(e, t));
+      }
+    },
+    [goToSession, t],
+  );
+
   // Sessão com agente vivo recebe o prompt direto; sessão plain (ou morta)
   // ganha uma sessão de agente nova apontada pro repo conflitado.
   const resolveConflictsWithAgent = useCallback(
@@ -2118,9 +2819,38 @@ export default function App() {
   useEffect(() => {
     sessionCommandsRef.current = sessionCommands;
   }, [sessionCommands]);
+  // Shell que rodou `ssh` à mão ESTÁ num Host: qual, quem decide é o core
+  // (`ssh_typed_host`). Aqui só se guarda a resposta por comando vivo, e se
+  // pergunta de novo quando os comandos ou o cadastro mudam.
+  const runningKey = useMemo(
+    () => JSON.stringify(runningCommands(sessionCommands)),
+    [sessionCommands],
+  );
+  const [typedSshHostIds, setTypedSshHostIds] = useState<
+    Record<string, string | null>
+  >({});
+  useEffect(() => {
+    let stale = false;
+    const commands: string[] = JSON.parse(runningKey);
+    void Promise.all(
+      commands.map((c) =>
+        sshTypedHost(c).then(
+          (id) => [c, id] as const,
+          () => [c, null] as const,
+        ),
+      ),
+    ).then((entries) => {
+      if (!stale) setTypedSshHostIds(Object.fromEntries(entries));
+    });
+    return () => {
+      stale = true;
+    };
+  }, [runningKey, sshHosts]);
   const [sessionCwds, setSessionCwds] = useState<Record<string, SessionCwd>>(
     {},
   );
+  // v7, decisão 13 do R2: o daemon lista cada sessão pelo nome da aba.
+  useDaemonLabels(layout.workspaces, sessions, sessionCwds, paneEpochs);
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
@@ -2133,7 +2863,20 @@ export default function App() {
         // ainda não tinha chegado — e ele aparecia logo depois. Agora o próprio
         // fluxo de bytes traz a limpeza, no lugar exato do `133;C`.
         setSessionCommands((prev) => ({ ...prev, [id]: payload }));
-      }).then((un) => (disposed ? un() : unlisteners.push(un)));
+      }).then((un) => {
+        if (disposed) return un();
+        unlisteners.push(un);
+        // Consulta além de assinar, e só depois de assinar: o religar do
+        // daemon anuncia o comando em curso no boot, antes deste listener
+        // existir. Ver `adoptQueriedCommand`.
+        void sessionCommand(id)
+          .then((queried) => {
+            if (!disposed) {
+              setSessionCommands((prev) => adoptQueriedCommand(prev, id, queried));
+            }
+          })
+          .catch(() => {});
+      });
       void onSessionCwd(id, (payload) =>
         setSessionCwds((prev) =>
           prev[id]?.cwd === payload.cwd &&
@@ -2328,6 +3071,10 @@ export default function App() {
   const activeCwdKey = activeId
     ? (sessionCwds[activeId]?.canonical ?? sessionCwds[activeId]?.cwd ?? null)
     : null;
+  // O mesmo, para qualquer sessão: cada painel tem a própria linha, e o cwd do
+  // rodapé dela e o escopo do histórico são os da sessão DELA.
+  const cwdKeyOf = (id: SessionId) =>
+    sessionCwds[id]?.canonical ?? sessionCwds[id]?.cwd ?? null;
   const statusSessionRef = useRef<SessionId | null>(null);
   useEffect(() => {
     if (!activeId) {
@@ -2360,13 +3107,159 @@ export default function App() {
   const gitTone = gitIconTone(activeGitStatus);
 
   const activeSession = activeId ? sessionById.get(activeId) : undefined;
+
+  // "Passar para outro agente" na paleta (H4): só na sessão ativa de claude
+  // ou codex (inclusive o agente livre que o probe achou no shell); runner
+  // custom fica de fora.
+  const activeDetected = activeId ? (detectedBySession.get(activeId) ?? null) : null;
+  const activeHandoffFrom = !activeSession
+    ? null
+    : activeSession.kind.type === "agent"
+      ? handoffSource(activeSession.kind.runner)
+      : activeSession.kind.type === "shell"
+        ? handoffSource(activeDetected?.kind)
+        : null;
+  const paletteHandoff =
+    activeSession && activeHandoffFrom
+      ? (() => {
+          const ready = handoffReady(activeSession);
+          const turn = activeSession.last_turn;
+          const from = activeHandoffFrom;
+          const time = turn
+            ? new Date(turn.started_at_ms).toLocaleTimeString(i18n.language, {
+                hour: "2-digit",
+                minute: "2-digit",
+              })
+            : "";
+          return {
+            disabled: !ready,
+            detail: ready ? t("handoffPaletteFrom", { agent: from, time }) : t("handoffPaletteWait"),
+            onRun: () => {
+              if (turn) requestHandoff({ sessionId: activeSession.id, from, turn });
+            },
+          };
+        })()
+      : undefined;
+
+  // A pílula da gaveta mora no rodapé da janela (quadro GavetaPaneEstreito) e
+  // mostra a sessão do pane ativo, como o nome da sessão ao lado dela.
+  const footerRef = useRef<HTMLDivElement>(null);
+  const pillSessionId =
+    activeSession &&
+    hasAgentDrawer(activeSession.kind.type, detectedBySession.has(activeSession.id))
+      ? activeSession.id
+      : null;
+  const pillQueue = usePromptQueue(pillSessionId);
+  const footerPill = useMemo(() => {
+    if (!pillSessionId) return null;
+    const drawer = drawers.get(pillSessionId) ?? null;
+    const subagents = subagentsBySession.get(pillSessionId)?.subagents ?? [];
+    const open = drawer?.open ?? false;
+    return {
+      queueCount: pillQueue?.prompts.length ?? 0,
+      agents: drawerPill(
+        subagents,
+        pendingSubagentApprovals(pillSessionId, subagents, approvals),
+        drawer?.outcome_seen ?? false,
+      ),
+      turn: pillTurn(activeSession),
+      // Começo do turno somado ao tempo já pausado: a pílula desconta a pausa.
+      runningSince:
+        activeSession && turnElapsedMs(activeSession, 0) !== null && activeSession.turn_started_at_ms != null
+          ? activeSession.turn_started_at_ms + (activeSession.paused_ms ?? 0)
+          : null,
+      pausedAt: activeSession?.paused_at_ms ?? null,
+      open,
+      onToggle: () =>
+        void (
+          open
+            ? agentsDrawerCollapse(pillSessionId)
+            : agentsDrawerOpen(
+                pillSessionId,
+                pillOpensTab({
+                  hasSubagents: subagents.length > 0,
+                  pending: pendingSubagentApprovals(pillSessionId, subagents, approvals),
+                  running: roundProgress(subagents)?.running ?? false,
+                  queuePaused: Boolean(pillQueue?.paused),
+                  turn: activeSession,
+                }),
+              )
+        ).catch(() => {}),
+    };
+  }, [pillSessionId, pillQueue, drawers, subagentsBySession, approvals, activeSession]);
+
+  // Abas de conteúdo. Editores moram na tela de Arquivos e ficam montados em
+  // TODOS os workspaces enquanto a aba interna existe: o buffer não salvo é do
+  // CodeMirror.
+  const activeContent = parseContentView(activeTab?.view);
+  const screenEditors = useMemo(
+    () => allScreenEditors(layout.workspaces),
+    [layout.workspaces],
+  );
+  // Faixa de contexto: aba de logs estruturados, ou o shell (PTY) de um
+  // container local em foco.
+  const containerStrip: { id: string; current: "logs" | "shell" } | null =
+    activeContent?.kind === "container-logs"
+      ? { id: activeContent.containerId, current: "logs" }
+      : activeSession?.kind.type === "container" && !activeSession.kind.host_id
+        ? { id: activeSession.kind.container_id, current: "shell" }
+        : null;
+  const [logsRestart, setLogsRestart] = useState<Record<string, number>>({});
   const activeCommand = activeId ? sessionCommands[activeId] : undefined;
-  const agentsButtonVisible =
-    activeSession != null &&
-    showAgentsButton(
-      activeSession.kind,
-      activeId != null && detectedBySession.has(activeId),
+
+  // Painel lateral único: os ícones do header são as abas dele, e qual está
+  // aberta é o `side_view` do workspace no core — aqui só se deriva o que o
+  // header mostra (regras em `lib/sidePanel`, testadas). A sessão dos painéis
+  // é `fileSessionId`: numa aba de editor/diff/logs não há pane em foco, e os
+  // ícones seguem valendo para a sessão dona dela.
+  const activeRepoSnapshot = activeGitStatus
+    ? snapshotForDir(repoSnapshots, activeGitStatus.root)
+    : undefined;
+  const panelIndicatorInput = {
+    dockerUp,
+    dockerRunning,
+    gitDirty: activeGitStatus?.dirty ?? false,
+  };
+  const panelTabs: PanelTab[] = visiblePanels({
+    hasSession: fileSessionId != null,
+    isSsh: activeSession?.kind.type === "ssh",
+    showDocker: showContainers,
+    hasRepo: gitTone != null,
+    onHostDaemon: activeSession?.kind.type === "remote",
+  }).map((kind) => {
+    const label = panelAriaLabel(
+      kind,
+      {
+        ...panelIndicatorInput,
+        gitChanged: activeRepoSnapshot?.status?.changed ?? null,
+      },
+      t,
     );
+    return {
+      kind,
+      label,
+      tooltip: label,
+      shortcut: kind === "files" ? bindings.files : undefined,
+      indicator: panelIndicator(kind, panelIndicatorInput),
+    };
+  });
+  const onPanelClick = (kind: PanelKind) => {
+    if (!fileSessionId || !activeWorkspace) return;
+    if (panelClick(kind, sideView, fileSessionId) === "close") {
+      void closeSideView(activeWorkspace.id).catch(() => {});
+      return;
+    }
+    const open = {
+      history: openHistoryPanel,
+      docker: openDockerPanel,
+      services: openServicesPanel,
+      files: openFilesPanel,
+      git: openGitPanel,
+      // O Diff abre a tela de Git na seção Revisar, não um painel lateral.
+      diff: openDiffContentTab,
+    }[kind];
+    void open(fileSessionId).catch(() => {});
+  };
 
   useEffect(() => {
     const markSeen = () => {
@@ -2436,29 +3329,64 @@ export default function App() {
     setRichInputDismissed(prune);
   }, [sessions]);
 
+  // A caixa é por sessão: a ativa da grade e as presas a um nó do Orbit (que
+  // nunca são a ativa). Ver `richInputToUndismiss`/`richInputToAutoOpen`.
+  const orbitPaneIds = Object.keys(orbitPanes).join("\n");
   useEffect(() => {
-    if (!activeId) return;
-    const current = activeCommand?.command ?? null;
-    if (
-      richInputDismissed.has(activeId) &&
-      dismissedCommand.current[activeId] !== current
-    ) {
-      setRichInputDismissed((prev) => {
-        const next = new Set(prev);
-        next.delete(activeId);
-        return next;
-      });
-    }
-  }, [activeId, activeCommand?.command, richInputDismissed]);
+    const ids = [activeId, ...orbitPaneIds.split("\n")].filter(
+      (id): id is string => Boolean(id),
+    );
+    const undismiss = richInputToUndismiss(
+      ids,
+      richInputDismissed,
+      dismissedCommand.current,
+      (id) => sessionCommands[id]?.command ?? null,
+    );
+    if (undismiss.length === 0) return;
+    setRichInputDismissed((prev) => {
+      const next = new Set(prev);
+      for (const id of undismiss) next.delete(id);
+      return next;
+    });
+  }, [activeId, orbitPaneIds, sessionCommands, richInputDismissed]);
 
   useEffect(() => {
-    if (!richInputPref.autoOpenOnStart || !activeId || !richInputEligible) {
-      return;
+    const ids = [activeId, ...orbitPaneIds.split("\n")].filter(
+      (id): id is string => Boolean(id),
+    );
+    const open = richInputToAutoOpen(
+      ids,
+      richInputPref,
+      (id) => {
+        if (id === activeId) return richInputEligible;
+        const s = sessionById.get(id);
+        return (
+          s !== undefined &&
+          shouldShowRichInput(
+            s.kind,
+            sessionCommands[id]?.agent_match ?? false,
+            richInputPref,
+          )
+        );
+      },
+      richInputAutoOpened.current,
+    );
+    for (const id of open) {
+      richInputAutoOpened.current.add(id);
+      // A do nó abre sem o pulso de foco: ele é da caixa da sessão ativa.
+      if (id === activeId) openRichInput(id);
+      else
+        setRichInputOpened((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
     }
-    if (richInputAutoOpened.current.has(activeId)) return;
-    richInputAutoOpened.current.add(activeId);
-    openRichInput(activeId);
-  }, [activeId, richInputEligible, richInputPref.autoOpenOnStart, openRichInput]);
+  }, [
+    activeId,
+    orbitPaneIds,
+    richInputEligible,
+    richInputPref,
+    sessionById,
+    sessionCommands,
+    openRichInput,
+  ]);
 
 
   useEffect(() => {
@@ -2529,9 +3457,26 @@ export default function App() {
   // observado, e o visual do observado não herda o `status` da sessão de shell
   // — que está sempre `running` e pintaria de azul um agente parado.
   const workspaceAgentStatus = useCallback(
-    (w: Workspace) => agentForWorkspace(w, sessionById),
-    [sessionById],
+    (w: Workspace) => agentForWorkspace(w, sessionById, detectedAgents),
+    [sessionById, detectedAgents],
   );
+
+  const workspaceCwd = useCallback(
+    (w: Workspace): string | null => resolveWorkspaceCwd(w, sessionCwds)?.cwd ?? null,
+    [sessionCwds],
+  );
+
+  // O nome da sessão como a lateral mostra: segue o cwd vivo (`cd` troca o
+  // contexto), a não ser que o dono tenha renomeado de propósito. A migalha
+  // usava `w.name`, o nome do momento em que a sessão abriu.
+  const activeWorkspaceName = activeWorkspace
+    ? activeWorkspace.name_locked
+      ? activeWorkspace.name
+      : (() => {
+          const dir = workspaceCwd(activeWorkspace) ?? activeWorkspace.repo_root;
+          return dir ? basename(dir) : activeWorkspace.name;
+        })()
+    : null;
 
   const titleBase =
     activeWorkspace &&
@@ -2540,14 +3485,17 @@ export default function App() {
     !isConnectionsWorkspace(activeWorkspace) &&
     !isStatsWorkspace(activeWorkspace) &&
     !isAgentBoardWorkspace(activeWorkspace)
-      ? activeWorkspace.name
+      ? (activeWorkspaceName ?? activeWorkspace.name)
       : "Tyba";
   const activeAgentRunning = activeWorkspace
     ? workspaceAgentStatus(activeWorkspace)?.session.status.state === "running"
     : false;
   const unseenAttention = useMemo(
-    () => sessions.some((s) => s.attention),
-    [sessions],
+    () =>
+      gridAttention(sessions, (id) =>
+        Boolean(findSessionLocation(layout.workspaces, id)),
+      ),
+    [sessions, layout.workspaces],
   );
 
   useEffect(() => {
@@ -2577,11 +3525,6 @@ export default function App() {
     }, SPINNER_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [titleBase, activeAgentRunning, unseenAttention]);
-
-  const workspaceCwd = useCallback(
-    (w: Workspace): string | null => resolveWorkspaceCwd(w, sessionCwds)?.cwd ?? null,
-    [sessionCwds],
-  );
 
   const workspaceGitDir = useCallback(
     (w: Workspace): string | null => workspaceMatchDir(w, sessionCwds),
@@ -2616,7 +3559,8 @@ export default function App() {
   const activeChips = useMemo(
     () =>
       toolbarChips({
-        remote: activeSession?.kind.type === "ssh",
+        // A do daemon de um host também: o disco daqui não é o de lá (R2).
+        remote: activeSession?.kind.type === "ssh" || activeSession?.kind.type === "remote",
         chips: activeId ? remoteChips[activeId] : undefined,
         local: {
           cwd: activeWorkspace ? workspaceCwd(activeWorkspace) : null,
@@ -2659,15 +3603,15 @@ export default function App() {
           // Derivar do comando vivo dá o mesmo contexto e se desfaz sozinho no
           // exit, em vez de deixar a sessão mentindo que é remota.
           const cmd = sessionCommands[sid];
-          if (cmd?.running) {
-            const host = matchSshHost(cmd.command, sshHosts);
-            if (host) return host.id;
+          if (cmd?.running && cmd.command) {
+            const hostId = typedSshHostIds[cmd.command];
+            if (hostId) return hostId;
           }
         }
       }
       return null;
     },
-    [sessionById, sessionCommands, sshHosts],
+    [sessionById, sessionCommands, typedSshHostIds],
   );
 
   const workspaceSshHost = useCallback(
@@ -2728,7 +3672,7 @@ export default function App() {
   const groupedWorkspaces = useMemo(() => {
     const groups = new Map<string, Workspace[]>();
     const loose: Workspace[] = [];
-    for (const w of workspaces) {
+    for (const w of layout.workspaces) {
       if (w.group) {
         groups.set(w.group, [...(groups.get(w.group) ?? []), w]);
       } else {
@@ -2739,7 +3683,64 @@ export default function App() {
       groups: [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)),
       loose,
     };
-  }, [workspaces]);
+  }, [layout.workspaces]);
+
+  // Grupos da barra lateral no quadro Sidebar: por tipo (este computador,
+  // cada host SSH) e depois os grupos manuais. As telas cheias (Configurações,
+  // Conexões…) ficam fora da lista, como sempre.
+  const sidebarGroups = useMemo(() => {
+    const local: Workspace[] = [];
+    const byHost = new Map<string, Workspace[]>();
+    for (const w of groupedWorkspaces.loose) {
+      if (
+        isConfigWorkspace(w) ||
+        isWorktreesWorkspace(w) ||
+        isConnectionsWorkspace(w) ||
+        isStatsWorkspace(w) ||
+        isAgentBoardWorkspace(w)
+      )
+        continue;
+      const hostId = workspaceSshHostId(w);
+      if (hostId) byHost.set(hostId, [...(byHost.get(hostId) ?? []), w]);
+      else local.push(w);
+    }
+    const out: {
+      key: string;
+      kind: "local" | "ssh" | "manual";
+      label: string;
+      host: Host | null;
+      color: string | null;
+      list: Workspace[];
+    }[] = [];
+    if (local.length > 0) {
+      out.push({ key: "\u0000local", kind: "local", label: "", host: null, color: null, list: local });
+    }
+    for (const [hostId, list] of byHost) {
+      const host = sshHosts.find((h) => h.id === hostId) ?? null;
+      out.push({
+        key: `\u0000ssh:${hostId}`,
+        kind: "ssh",
+        label: host?.alias ?? host?.hostname ?? hostId,
+        host,
+        color: null,
+        list,
+      });
+    }
+    for (const [name, list] of groupedWorkspaces.groups) {
+      out.push({
+        key: name,
+        kind: "manual",
+        label: name,
+        host: null,
+        color:
+          hostGroups.find((g) => g.name === name)?.color ??
+          list.find((w) => w.color)?.color ??
+          null,
+        list,
+      });
+    }
+    return out;
+  }, [groupedWorkspaces, workspaceSshHostId, sshHosts, hostGroups]);
 
   const cycleWorkspace = useCallback(
     (dir: 1 | -1) => {
@@ -2752,50 +3753,6 @@ export default function App() {
     [layout],
   );
 
-  // O painel Docker segue a conexão vigente. Abrir o painel troca o workspace
-  // ativo (ele tem o seu), então o alvo é lembrado do último workspace de
-  // trabalho — as views (docker/settings/conexões) não mexem no contexto.
-  const [dockerSshHost, setDockerSshHost] = useState<string | null>(null);
-  useEffect(() => {
-    if (!activeWorkspace) return;
-    if (
-      activeWorkspace.kind === "docker" ||
-      isConfigWorkspace(activeWorkspace) ||
-      isConnectionsWorkspace(activeWorkspace) ||
-      isWorktreesWorkspace(activeWorkspace) ||
-      isStatsWorkspace(activeWorkspace) ||
-      isAgentBoardWorkspace(activeWorkspace)
-    ) {
-      return;
-    }
-    const id = workspaceSshHostId(activeWorkspace);
-    setDockerSshHost(
-      id ? (sshHosts.find((h) => h.id === id)?.alias ?? null) : null,
-    );
-  }, [activeWorkspace, workspaceSshHostId, sshHosts]);
-
-  // O painel de containers é um só e o alvo dele muda: o workspace do Docker
-  // segue o que está na tela, senão a sidebar diz "Docker" enquanto a lista
-  // mostra a VPS — e um `sh` na máquina errada é caro.
-  const tagDockerWorkspace = useCallback(
-    (alias: string | null) => {
-      const ws = layout.workspaces.find((w) => w.kind === "docker");
-      if (!ws) return;
-      const host = alias ? sshHosts.find((h) => h.alias === alias) : undefined;
-      const group = host?.group_id
-        ? (hostGroups.find((g) => g.id === host.group_id)?.name ?? null)
-        : null;
-      const name = host ? `${host.alias} · Docker` : "Docker";
-      if (ws.name === name && ws.color === (host?.color ?? null)) return;
-      void tagWorkspace(ws.id, name, {
-        lock_name: true,
-        color: host?.color ?? null,
-        group,
-      }).catch(() => {});
-    },
-    [layout.workspaces, sshHosts, hostGroups],
-  );
-
   const connectGroup = useCallback(
     async (group: HostGroup | null, hosts: Host[]) => {
       if (hosts.length === 0) return;
@@ -2805,7 +3762,7 @@ export default function App() {
         group?.color ?? null,
         group?.name ?? null,
       );
-      setSessions((prev) => [...prev, ...opened]);
+      setSessions((prev) => upsertSession(prev, ...opened));
     },
     [],
   );
@@ -2818,6 +3775,20 @@ export default function App() {
   // seta/tab/histórico não passam por aqui, então serve ao gate, não à verdade
   // do terminal — o que executa continua sendo o que está no prompt.
   const broadcastLine = useRef("");
+  // Tecla que a reconstrução não acompanha (`↑`, Tab, Ctrl-R…) deixa a linha
+  // desconhecida: o core trata como vermelha e pede confirmação.
+  const broadcastLineKnown = useRef(true);
+  // Colagem com quebra esperando confirmação: linhas que a quebra executaria
+  // e o que sobra no prompt. Nada foi escrito nos PTYs ainda.
+  const broadcastPending = useRef<{ run: string[]; rest: string } | null>(null);
+  // Ligar a rajada com texto já no prompt dos panes: a linha é desconhecida.
+  const toggleBroadcast = useCallback((on: boolean) => {
+    const fresh = broadcastLineOnToggle(on);
+    broadcastLine.current = fresh.line;
+    broadcastLineKnown.current = fresh.known;
+    broadcastPending.current = null;
+    setBroadcastOn(on);
+  }, []);
 
   // Só os panes do workspace ativo: rajada em sessão que você não está vendo é
   // comando disparado no escuro — metade do valor do broadcast é conferir as
@@ -2852,31 +3823,67 @@ export default function App() {
 
   const submitBroadcast = useCallback(
     async (confirmed: boolean) => {
-      const line = broadcastLine.current;
-      const verdict = await broadcastSubmit(broadcastSet, line, confirmed);
-      if (verdict.outcome === "needs_confirmation") {
-        setBroadcastAsk(verdict.command);
-        return;
+      const pending = broadcastPending.current;
+      const known = broadcastLineKnown.current && pending === null;
+      if (!confirmed) {
+        const shown = pending
+          ? broadcastLine.current + pending.run.join("\n")
+          : broadcastLine.current;
+        const verdict = await broadcastSubmit(broadcastSet, shown, false, known);
+        if (verdict.outcome === "needs_confirmation") {
+          setBroadcastAsk(
+            verdict.line_known ? verdict.command : t("broadcastLineUnknown"),
+          );
+          return;
+        }
+      } else if (pending) {
+        // Colagem confirmada: cada linha sai como texto + Enter confirmado — o
+        // core recusa quebra de linha no write, então o Enter é sempre dele.
+        for (const line of pending.run) {
+          if (line) await broadcastWrite(broadcastSet, line);
+          await broadcastSubmit(broadcastSet, line, true, false);
+        }
+        if (pending.rest) await broadcastWrite(broadcastSet, pending.rest);
+      } else {
+        await broadcastSubmit(broadcastSet, broadcastLine.current, true, known);
       }
-      broadcastLine.current = "";
+      broadcastPending.current = null;
+      broadcastLine.current = pending?.rest ?? "";
+      broadcastLineKnown.current = true;
       setBroadcastAsk(null);
     },
-    [broadcastSet],
+    [broadcastSet, t],
   );
 
   const handleBroadcastInput = useCallback(
     (data: string): boolean => {
       if (!broadcastOn || broadcastSet.length === 0) return false;
-      if (data === "\r" || data === "\n") {
-        void submitBroadcast(false).catch(() => {});
-        return true;
-      }
-      if (data === "") {
-        broadcastLine.current = broadcastLine.current.slice(0, -1);
-      } else if (data === "") {
-        broadcastLine.current = "";
-      } else if (!data.startsWith("")) {
-        broadcastLine.current += data;
+      const input = classifyBroadcastInput(data);
+      switch (input.kind) {
+        case "enter":
+          void submitBroadcast(false).catch(() => {});
+          return true;
+        case "run_unknown":
+          broadcastLineKnown.current = false;
+          void submitBroadcast(false).catch(() => {});
+          return true;
+        case "paste_lines":
+          broadcastPending.current = { run: input.run, rest: input.rest };
+          void submitBroadcast(false).catch(() => {});
+          return true;
+        case "backspace":
+          broadcastLine.current = broadcastLine.current.slice(0, -1);
+          break;
+        case "cancel":
+          broadcastLine.current = "";
+          broadcastLineKnown.current = true;
+          break;
+        case "opaque":
+          broadcastLineKnown.current = false;
+          break;
+        case "text":
+          broadcastLine.current += data;
+          break;
       }
       void broadcastWrite(broadcastSet, data).catch((e) => {
         console.error("broadcast", e);
@@ -2897,7 +3904,7 @@ export default function App() {
         cols: 80,
         rows: 24,
       });
-      setSessions((prev) => [...prev, session]);
+      setSessions((prev) => upsertSession(prev, session));
       try {
         await splitPane(activeTab.active_pane as string, kind, session.id);
       } catch {
@@ -2908,13 +3915,13 @@ export default function App() {
   );
 
   const cyclePane = useCallback(() => {
-    if (!activeTab || !paneLayout || paneLayout.panes.length < 2) return;
-    const idx = paneLayout.panes.findIndex(
+    if (!activeTab || !fullPaneLayout || fullPaneLayout.panes.length < 2) return;
+    const idx = fullPaneLayout.panes.findIndex(
       (p) => p.pane === activeTab.active_pane,
     );
-    const next = paneLayout.panes[(idx + 1) % paneLayout.panes.length];
+    const next = fullPaneLayout.panes[(idx + 1) % fullPaneLayout.panes.length];
     if (next) void focusPane(next.pane);
-  }, [activeTab, paneLayout]);
+  }, [activeTab, fullPaneLayout]);
 
   const cycleTab = useCallback(
     (dir: 1 | -1) => {
@@ -2932,39 +3939,45 @@ export default function App() {
     [activeWorkspace],
   );
 
+  // Foco por direção: o vizinho é calculado no core (`focus_direction`).
   const focusPaneInDirection = useCallback(
     (dir: "left" | "right" | "up" | "down") => {
-      if (!activeTab || !paneLayout || paneLayout.panes.length < 2) return;
-      const current = paneLayout.panes.find(
-        (p) => p.pane === activeTab.active_pane,
-      );
-      if (!current) return;
-      const cx = current.x + current.w / 2;
-      const cy = current.y + current.h / 2;
-      let best: (typeof paneLayout.panes)[number] | null = null;
-      let bestScore = Infinity;
-      for (const p of paneLayout.panes) {
-        if (p.pane === current.pane) continue;
-        const dx = p.x + p.w / 2 - cx;
-        const dy = p.y + p.h / 2 - cy;
-        const forward =
-          dir === "left" ? -dx : dir === "right" ? dx : dir === "up" ? -dy : dy;
-        if (forward <= 0.5) continue;
-        const lateral = dir === "left" || dir === "right" ? dy : dx;
-        const score = forward + Math.abs(lateral) * 2;
-        if (score < bestScore) {
-          bestScore = score;
-          best = p;
-        }
-      }
-      if (best) void focusPane(best.pane);
+      void focusDirection(dir).catch(() => {});
     },
-    [activeTab, paneLayout],
+    [],
+  );
+
+  // Recusa de mover (quadro Z5b): o último pane da sessão não sai dela.
+  const paneArrangeFailed = useCallback((e: unknown) => {
+    if (errorCode(e) === "layout.last_pane_of_workspace") {
+      pushToast({
+        tone: "warning",
+        title: t("paneMoveRefusedTitle"),
+        detail: t("paneMoveRefusedLastPane"),
+      });
+      return;
+    }
+    pushToast({ tone: "warning", title: t("paneMoveFailed") });
+  }, [t]);
+
+  const toggleZoomOf = useCallback((pane: string) => {
+    void togglePaneZoom(pane).catch(() => {});
+  }, []);
+
+  const swapActiveWith = useCallback(
+    (dir: "left" | "right" | "up" | "down") => {
+      const pane = activeTab?.active_pane;
+      if (pane) void swapPaneWithNeighbor(pane, dir).catch(paneArrangeFailed);
+    },
+    [activeTab, paneArrangeFailed],
   );
 
   const resizeActivePane = useCallback(
     (kind: SplitKind, delta: number) => {
       if (!activeTab?.root || !activeTab.active_pane) return;
+      // Com um pane maximizado as divisórias estão escondidas: redimensionar
+      // mexeria em proporções que ninguém vê.
+      if (activeTab.zoomed) return;
       const split = findAncestorSplit(
         activeTab.root,
         activeTab.active_pane,
@@ -2978,12 +3991,242 @@ export default function App() {
   const paneAreaRef = useRef<HTMLDivElement>(null);
   const dragThrottle = useRef(0);
 
+  // Movimento dos painéis (dono, 2026-11-22), por FLIP: o layout vai direto
+  // ao tamanho final — terminal, blocos e linha medem certo de primeira — e
+  // só a imagem desliza do lugar antigo ao novo por `transform`. Animar
+  // left/width de verdade fazia a lista de blocos medir o painel no meio do
+  // caminho e guardar a altura errada. O arrasto do divisor não anima.
+  const lastPaneRects = useRef(new Map<string, PaneRect>());
+  const paneDragging = useRef(false);
+  // Painel novo cujo elemento ainda não montou quando o layout chegou (a
+  // sessão vem depois): o `ref` do painel aplica a revelação ao montar.
+  const pendingReveal = useRef(new Map<string, string>());
+  useLayoutEffect(() => {
+    const prev = lastPaneRects.current;
+    const next = new Map<string, PaneRect>();
+    for (const p of paneLayout?.panes ?? []) next.set(p.session, p);
+    lastPaneRects.current = next;
+    const area = paneAreaRef.current;
+    if (!area || paneDragging.current) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    // Painel que nasce de uma divisão: o vizinho que o continha antes diz de
+    // que lado ele vem. Ele já está no lugar final e vai sendo descoberto
+    // por `clip-path` junto com a borda do vizinho que recua — sem
+    // `transform`, o texto não estica. Troca de aba (nenhum painel em comum)
+    // fica no fade de sempre.
+    const sameTab = [...next.keys()].some((k) => prev.has(k));
+    for (const p of next.values()) {
+      if (prev.has(p.session) || !sameTab) continue;
+      const parent = [...prev.values()].find(
+        (q) =>
+          next.has(q.session) &&
+          q.x <= p.x + 1e-6 &&
+          q.y <= p.y + 1e-6 &&
+          q.x + q.w >= p.x + p.w - 1e-6 &&
+          q.y + q.h >= p.y + p.h - 1e-6,
+      );
+      const now = parent && next.get(parent.session);
+      if (!now) continue;
+      const from =
+        now.x < p.x
+          ? "inset(0 0 0 100%)"
+          : now.x > p.x
+            ? "inset(0 100% 0 0)"
+            : now.y < p.y
+              ? "inset(100% 0 0 0)"
+              : "inset(0 0 100% 0)";
+      const el = area.querySelector<HTMLElement>(`[data-pane-session="${p.session}"]`);
+      if (el) revealPane(el, from);
+      else pendingReveal.current.set(p.session, from);
+    }
+    for (const p of next.values()) {
+      const old = prev.get(p.session);
+      if (!old || (old.x === p.x && old.y === p.y && old.w === p.w && old.h === p.h)) continue;
+      const el = area.querySelector<HTMLElement>(`[data-pane-session="${p.session}"]`);
+      if (!el) continue;
+      const dx = ((old.x - p.x) / p.w) * 100;
+      const dy = ((old.y - p.y) / p.h) * 100;
+      el.animate(
+        [
+          { transformOrigin: "0 0", transform: `translate(${dx}%, ${dy}%) scale(${old.w / p.w}, ${old.h / p.h})` },
+          { transformOrigin: "0 0", transform: "none" },
+        ],
+        { duration: 280, easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
+      );
+    }
+  }, [paneLayout]);
+
+  // Arrastar o pane pela alça (quadros PanesZoomTroca Z3/Z4). Só o alvo sai
+  // daqui (`paneDropAt`); trocar e mover são do core.
+  type PaneDragState = {
+    from: string;
+    label: string;
+    x: number;
+    y: number;
+    drop: PaneDrop | null;
+  };
+  const paneDragRef = useRef<PaneDragState | null>(null);
+  const [paneDrag, setPaneDragState] = useState<PaneDragState | null>(null);
+  const setPaneDrag = (next: PaneDragState | null) => {
+    paneDragRef.current = next;
+    setPaneDragState(next);
+  };
+  const dragging = paneDrag !== null;
+  useEffect(() => {
+    if (!dragging) return;
+    const cancel = () => {
+      paneDragRef.current = null;
+      setPaneDragState(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+    };
+    // A alça pode sumir no meio do arrasto (pane fechou, zoom): o soltar cai
+    // na janela e não nela. Depois do soltar da alça (que já fez a troca),
+    // isto só limpa o que sobrou. Janela sem foco também cancela.
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("pointerup", cancel);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("pointerup", cancel);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [dragging]);
+  // A origem saiu da tela no meio do arrasto: cancela (some o fantasma e a
+  // opacidade volta).
+  useEffect(() => {
+    if (paneDrag && !paneDragAlive(paneDrag.from, paneLayout?.panes ?? [])) {
+      paneDragRef.current = null;
+      setPaneDragState(null);
+    }
+  }, [paneDrag, paneLayout]);
+  const paneGripHandlers = (pane: string, label: string) => {
+    const point = (e: React.PointerEvent) => {
+      const box = paneAreaRef.current?.getBoundingClientRect();
+      if (!box || box.width === 0 || box.height === 0) return null;
+      const x = e.clientX - box.left;
+      const y = e.clientY - box.top;
+      return { x, y, px: (x / box.width) * 100, py: (y / box.height) * 100 };
+    };
+    return {
+      onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+        if (e.button !== 0) return;
+        const at = point(e);
+        if (!at) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setPaneDrag({ from: pane, label, x: at.x, y: at.y, drop: null });
+      },
+      onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
+        const current = paneDragRef.current;
+        const at = point(e);
+        if (!current || current.from !== pane || !at) return;
+        const drop = paneDropAt(paneLayout?.panes ?? [], pane, at.px, at.py);
+        setPaneDrag({ ...current, x: at.x, y: at.y, drop });
+      },
+      onPointerUp: () => {
+        const current = paneDragRef.current;
+        setPaneDrag(null);
+        const drop = current?.from === pane ? current.drop : null;
+        if (!drop) return;
+        const done =
+          drop.kind === "swap"
+            ? swapPanes(pane, drop.pane)
+            : movePane(pane, drop.pane, drop.side);
+        void done.catch(paneArrangeFailed);
+      },
+      onPointerCancel: () => setPaneDrag(null),
+      onLostPointerCapture: () => {
+        if (paneDragRef.current?.from === pane) setPaneDrag(null);
+      },
+    };
+  };
+  // O bloco de arrumar o pane no menu do terminal (quadro Z1/Z5b). Só lê o
+  // estado do core; as recusas finais também são dele.
+  const paneMenuFor = (pane: string): PaneMenu | null => {
+    if (!activeTab || !activeWorkspace || !fullPaneLayout) return null;
+    const lonely = paneCount(fullPaneLayout) < 2;
+    return {
+      zoomed: activeTab.zoomed === pane,
+      canZoom: !lonely,
+      canSwap: !lonely,
+      canMove: !(lonely && activeWorkspace.tabs.length === 1),
+      canNewTab: !lonely,
+      zoomCombo: formatCombo(bindings.paneZoom),
+      swapHint: swapHintLabel(bindings),
+      tabs: activeWorkspace.tabs
+        .filter((tab) => tab.id !== activeTab.id && tab.root && !tab.view)
+        .map((tab) => ({
+          id: tab.id,
+          label: tabLabel(tab, sessionById, sessionCwds),
+        })),
+      onZoom: () => toggleZoomOf(pane),
+      onSwap: () => void swapPaneWithNeighbor(pane, null).catch(paneArrangeFailed),
+      onMoveToTab: (tab) => void movePaneToTab(pane, tab).catch(paneArrangeFailed),
+    };
+  };
+  // O nome do pane como o cabeçalho dele mostra (agente ou título).
+  const paneHeadName = (s: Session): string => {
+    const detected = detectedBySession.get(s.id) ?? null;
+    const command = sessionCommands[s.id]?.running
+      ? (sessionCommands[s.id]?.command ?? null)
+      : null;
+    return (
+      runnerLabel(s.kind) ??
+      (detected ? agentBinaryName(detected.kind) : null) ??
+      agentFromCommand(command) ??
+      s.title
+    );
+  };
+
+  /** Fecha um painel com saída: fade e uma escala leve em 160ms, e só então
+   *  pede ao core. Se o core recusar, a animação é desfeita e o painel volta.
+   *  O último painel da aba não anima (fecha a aba inteira). */
+  const closePaneAnimated = useCallback(async (pane: PaneId) => {
+    const area = paneAreaRef.current;
+    let anim: Animation | null = null;
+    const rects = [...lastPaneRects.current.values()];
+    const session = rects.find((r) => r.pane === pane)?.session;
+    if (
+      area &&
+      session &&
+      rects.length > 1 &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      const el = area.querySelector<HTMLElement>(`[data-pane-session="${session}"]`);
+      if (el) {
+        anim = el.animate(
+          [
+            { opacity: 1, transform: "none" },
+            { opacity: 0, transform: "scale(0.985)" },
+          ],
+          { duration: 160, easing: "cubic-bezier(0.4, 0, 1, 1)", fill: "forwards" },
+        );
+        await anim.finished.catch(() => {});
+      }
+    }
+    try {
+      await closePane(pane);
+    } catch (e) {
+      anim?.cancel();
+      throw e;
+    }
+  }, []);
+
   const startDividerDrag = useCallback(
     (divider: DividerRect) => (e: React.PointerEvent) => {
       e.preventDefault();
       const area = paneAreaRef.current;
       if (!area) return;
       const bounds = area.getBoundingClientRect();
+      paneDragging.current = true;
       const compute = (ev: PointerEvent) => {
         const pct =
           divider.kind === "v"
@@ -3000,7 +4243,11 @@ export default function App() {
       const up = (ev: PointerEvent) => {
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
-        void setSplitRatio(divider.split, compute(ev), true).catch(() => {});
+        void setSplitRatio(divider.split, compute(ev), true)
+          .catch(() => {})
+          .finally(() => {
+            paneDragging.current = false;
+          });
       };
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
@@ -3024,7 +4271,7 @@ export default function App() {
         worktree_task: worktreeTask,
         shell,
       });
-      setSessions((prev) => [...prev, session]);
+      setSessions((prev) => upsertSession(prev, session));
       try {
         const workspaceId = await createWorkspace(
           name,
@@ -3039,27 +4286,406 @@ export default function App() {
     [],
   );
 
-  const connectToHost = useCallback(async (host: Host) => {
-    const session = await createSession({
-      kind: { type: "ssh", host_id: host.id },
-      cols: 100,
-      rows: 30,
+  // Só a janela entre o clique e a resposta do core: dali em diante quem diz
+  // "conectando" é o `connection` da sessão. Quem impede a segunda sessão é o
+  // core (`connect_host`), não este estado.
+  const [connectRequests, setConnectRequests] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const connectingHosts = useMemo(() => {
+    const ids = connectingHostIds(sessions);
+    for (const id of connectRequests) ids.add(id);
+    return ids;
+  }, [sessions, connectRequests]);
+  const liveHostSessions = useMemo(() => liveSessionsByHost(sessions), [sessions]);
+
+  // A troca no mesmo pane (quadros 1C/1D de SshTrocaNoPane): a marca no topo
+  // do pane integrado e, na troca automática, o toast no pé dele. O que trocou
+  // e quando vem do core (`replaced`); aqui só se mostra.
+  const [swapMarks, setSwapMarks] = useState<Record<SessionId, ReplacedShell>>({});
+  const [swapToasts, setSwapToasts] = useState<ReadonlySet<SessionId>>(() => new Set());
+  const closeSwapToast = useCallback((id: SessionId) => {
+    setSwapToasts((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
     });
-    setSessions((prev) => [...prev, session]);
-    try {
-      const group = host.group_id
-        ? ((await listHostGroups()).find((g) => g.id === host.group_id)?.name ??
-          null)
-        : null;
-      await createWorkspace(host.alias, null, session.id, {
-        lock_name: true,
-        color: host.color,
-        group,
-      });
-    } catch {
-      void disposeSession(session.id).catch(() => {});
-    }
   }, []);
+
+  // "Ajustar" do toast: Configurações já na seção SSH. Volta ao normal quando
+  // a tela de Configurações sai.
+  const [settingsSection, setSettingsSection] = useState<"ssh" | undefined>();
+  const activeView = activeTab?.view;
+  useEffect(() => {
+    if (activeView !== "settings") setSettingsSection(undefined);
+  }, [activeView]);
+  const openSshSettings = useCallback(() => {
+    setSettingsSection("ssh");
+    void openViewTab("settings").catch(() => {});
+  }, []);
+
+  /** `replace`: o shell do `ssh` digitado que a sessão integrada substitui. */
+  const connectToHost = useCallback(async (host: Host, replace: SessionId | null = null) => {
+    setConnectRequests((prev) => new Set(prev).add(host.id));
+    try {
+      const result = await connectHost(host.id, replace);
+      if (result.type === "opened") {
+        const { session, replaced } = result;
+        setSessions((prev) =>
+          prev.some((s) => s.id === session.id) ? prev : [...prev, session],
+        );
+        if (replaced) {
+          setSwapMarks((prev) => ({ ...prev, [session.id]: replaced }));
+          if (replaced.auto) setSwapToasts((prev) => new Set(prev).add(session.id));
+          // O shell foi encerrado no core: a lista dele sai daqui também.
+          void refreshSessions();
+        }
+      }
+    } catch (e) {
+      console.error("connect_host", e);
+      if (replace) toastError(t("connectionsActionFailed"), translateError(e, t));
+    } finally {
+      setConnectRequests((prev) => {
+        const next = new Set(prev);
+        next.delete(host.id);
+        return next;
+      });
+    }
+  }, [refreshSessions, t]);
+
+  // R2 decisão 8: Host de senha sem conexão aberta. O cartão fica no pane de
+  // onde se pediu, até abrir a aba SSH ou fechar; nada pede nem guarda senha.
+  const [passwordNote, setPasswordNote] = useState<
+    { sessionId: SessionId; hostId: string } | null
+  >(null);
+
+  // Decisão 3: as abas de host que já tinham outro TYBA ao abrir (o core
+  // guarda; aqui só o espelho para desenhar a faixa e pedir confirmação).
+  const [remoteElsewhere, setRemoteElsewhere] = useState<ReadonlySet<SessionId>>(new Set());
+  const refreshRemoteElsewhere = useCallback(() => {
+    void remoteElsewhereSessions()
+      .then((ids) => setRemoteElsewhere(new Set(ids)))
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (bootReady) refreshRemoteElsewhere();
+  }, [bootReady, refreshRemoteElsewhere]);
+  // Decisão 10: "Entendi" na âmbar vale para a sessão e para a faixa que
+  // estava na tela (S1, escolha 4); "Não avisar em <host>" e o "Entendi" da
+  // verde (uma vez por host) ficam gravados por Host.
+  const [guardDismissed, setGuardDismissed] = useState<
+    ReadonlyMap<SessionId, ReadonlySet<RemoteGuardBar>>
+  >(new Map());
+  // Uma chave por Host, que o core esquece quando o destino muda (S3).
+  const [guardQuietHosts, setGuardQuietHosts] = useState<ReadonlySet<string>>(new Set());
+  const [guardSeenHosts, setGuardSeenHosts] = useState<ReadonlySet<string>>(new Set());
+  // Ordem das leituras e escritas: um "Não avisar" clicado depois que a
+  // leitura começou não some quando ela volta (gate do R2).
+  const guardQuietSeq = useRef(0);
+  const guardQuietWrites = useRef(new Map<string, number>());
+  const guardSeenWrites = useRef(new Map<string, number>());
+  useEffect(() => {
+    if (!bootReady) return;
+    let alive = true;
+    const started = ++guardQuietSeq.current;
+    const read = (key: (id: string) => string) =>
+      Promise.all(
+        sshHosts.map((h) =>
+          getPref(key(h.id))
+            .then((v) => (v === "1" ? h.id : null))
+            .catch(() => null),
+        ),
+      );
+    const merge =
+      (writes: Map<string, number>, ids: (string | null)[]) =>
+      (prev: ReadonlySet<string>) => {
+        const next = new Set(ids.filter((x): x is string => x !== null));
+        for (const id of prev) {
+          if ((writes.get(id) ?? 0) > started) next.add(id);
+        }
+        return next;
+      };
+    void read(remoteGuardQuietKey).then((ids) => {
+      if (alive) setGuardQuietHosts(merge(guardQuietWrites.current, ids));
+    });
+    void read(remoteGuardHookedSeenKey).then((ids) => {
+      if (alive) setGuardSeenHosts(merge(guardSeenWrites.current, ids));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [bootReady, sshHosts]);
+  const quietGuardOn = useCallback((hostId: string) => {
+    guardQuietWrites.current.set(hostId, ++guardQuietSeq.current);
+    setGuardQuietHosts((prev) => new Set(prev).add(hostId));
+    void setPref(remoteGuardQuietKey(hostId), "1").catch(() => {});
+  }, []);
+  const seenGuardOn = useCallback((hostId: string) => {
+    guardSeenWrites.current.set(hostId, ++guardQuietSeq.current);
+    setGuardSeenHosts((prev) => new Set(prev).add(hostId));
+    void setPref(remoteGuardHookedSeenKey(hostId), "1").catch(() => {});
+  }, []);
+
+  // R2: a sessão no daemon do TYBA de um Host vira uma aba (`id` nulo: uma
+  // nova; senão a que já vive lá). Quem confere tudo é o core; aqui só se
+  // pede e se põe a sessão devolvida numa aba.
+  const openRemoteSession = useCallback(
+    async (hostId: string, id: string | null) => {
+      const from = activeId;
+      try {
+        const opened = id
+          ? await remoteSessionOpen(hostId, id)
+          : { session: await remoteSessionCreate(hostId, 100, 30), elsewhere: false };
+        const session = opened.session;
+        // Sempre: a marca do core vale para este id agora (com ou sem outro
+        // TYBA), e o espelho não guarda a de uma aba fechada antes.
+        refreshRemoteElsewhere();
+        // Pela regra de época: a reaberta volta viva no lugar da desanexada,
+        // e um encerrado que o evento já trouxe não é desfeito pela cópia.
+        setSessions((prev) => applySessionFromCommand(prev, session));
+        try {
+          await createTab(session.id, activeWorkspace?.id);
+        } catch (e) {
+          // A nova nasceu agora: sem aba, encerra lá. A aberta segue viva
+          // lá, desanexada (sem aba, ninguém a fecharia).
+          if (!id) void disposeSession(session.id).catch(() => {});
+          else void remoteSessionDetach(session.id).catch(() => {});
+          throw e;
+        }
+        setPasswordNote((prev) => (prev?.hostId === hostId ? null : prev));
+      } catch (e) {
+        if (errorCode(e) === "ssh.password_needs_session" && from) {
+          setPasswordNote({ sessionId: from, hostId });
+          return;
+        }
+        toastError(t("remoteOpenFailed"), translateError(e, t));
+      }
+    },
+    [activeId, activeWorkspace, t, refreshRemoteElsewhere],
+  );
+  // "Ir" do card do agente de uma aba de host (Inbox): a aba, se ela existe;
+  // senão anexa a sessão de lá numa aba nova (decisão 8 do bloco 9).
+  const goToRemote = useCallback(
+    (hostId: string, sessionId: SessionId) => {
+      if (findSessionLocation(layout.workspaces, sessionId)) goToSession(sessionId);
+      else void openRemoteSession(hostId, sessionId);
+    },
+    [layout.workspaces, goToSession, openRemoteSession],
+  );
+  const inboxHosts = useMemo(
+    () => Object.fromEntries(sshHosts.map((h) => [h.id, { alias: h.alias, color: h.color }])),
+    [sshHosts],
+  );
+
+  // "Desanexar" (decisão 5): a aba fecha e a sessão segue viva lá.
+  const detachRemote = useCallback(
+    async (id: SessionId) => {
+      try {
+        await remoteSessionDetach(id);
+      } catch (e) {
+        toastError(t("closeFailed"), translateError(e, t));
+        return;
+      }
+      setRemoteElsewhere((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+      await refreshSessions();
+    },
+    [t, refreshSessions],
+  );
+
+  // Decisão 5: fechar a aba de host com outro TYBA nela pede confirmação
+  // (Cancelar · Desanexar · Encerrar). `true`: pode fechar (encerra lá).
+  const [remoteCloseAsk, setRemoteCloseAsk] = useState<{
+    name: string;
+    host: string;
+    resolve: (answer: RemoteCloseAnswer) => void;
+  } | null>(null);
+  const confirmCloseRemote = useCallback(
+    async (ids: SessionId[]): Promise<boolean> => {
+      const target = ids
+        .map((id) => sessionById.get(id))
+        .find(
+          (x): x is Session =>
+            Boolean(x && hostDaemonId(x) && remoteElsewhere.has(x.id) && !isFinishedStatus(x.status)),
+        );
+      if (!target) return true;
+      const hostId = hostDaemonId(target) ?? "";
+      const host = sshHosts.find((h) => h.id === hostId)?.alias ?? hostId;
+      const answer = await new Promise<RemoteCloseAnswer>((resolve) =>
+        setRemoteCloseAsk({ name: target.title, host, resolve }),
+      );
+      setRemoteCloseAsk(null);
+      if (answer === "detach") {
+        await detachRemote(target.id);
+        return false;
+      }
+      return answer === "end";
+    },
+    [sessionById, remoteElsewhere, sshHosts, detachRemote],
+  );
+
+  // O `ssh` digitado que logou (`ssh-typed://detected`): o aviso no bloco vivo,
+  // por sessão. O core já decidiu se ele sai (detecção, modo, negados); aqui só
+  // se mostra e se responde. Nada vai para o PTY vivo.
+  const [sshNotes, setSshNotes] = useState<Record<SessionId, TypedSshDetected>>({});
+  const sshHostsRef = useRef(sshHosts);
+  sshHostsRef.current = sshHosts;
+  // A sessão integrada abre no lugar do shell que detectou o `ssh`.
+  const openDetectedHost = useCallback(
+    (hostId: string, replace: SessionId) => {
+      const known = sshHostsRef.current.find((h) => h.id === hostId);
+      if (known) {
+        void connectToHost(known, replace);
+        return;
+      }
+      void listHosts()
+        .then((hosts) => {
+          setSshHosts(hosts);
+          const host = hosts.find((h) => h.id === hostId);
+          if (host) void connectToHost(host, replace);
+        })
+        .catch((e) => toastError(t("connectionsActionFailed"), translateError(e, t)));
+    },
+    [connectToHost, t],
+  );
+  useEffect(() => {
+    let disposed = false;
+    let off: (() => void) | null = null;
+    void onTypedSshDetected((e) => {
+      // "Sempre abrir integrado": o core só manda `open` com host cadastrado.
+      if (e.open && e.host_id) {
+        openDetectedHost(e.host_id, e.session_id);
+        return;
+      }
+      setSshNotes((prev) => ({ ...prev, [e.session_id]: e }));
+    }).then((un) => (disposed ? un() : (off = un)));
+    return () => {
+      disposed = true;
+      off?.();
+    };
+  }, [openDetectedHost]);
+  const answerSshNote = useCallback(
+    (sessionId: SessionId, action: SshNoteAction) => {
+      const note = sshNotes[sessionId];
+      setSshNotes((prev) => {
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      if (!note || action === "dismiss") return;
+      if (action === "never") {
+        void sshTypedDeny(targetLabel(note.target)).catch((e) =>
+          toastError(t("sshTypedSaveFailed"), e),
+        );
+        return;
+      }
+      if (note.host_id) {
+        openDetectedHost(note.host_id, sessionId);
+        return;
+      }
+      // "Cadastrar e abrir integrado" (1B′): cadastra com o destino detectado,
+      // sem formulário, e faz a mesma troca. O formulário só volta quando o
+      // cadastro direto não fecha (ex.: apelido já usado por outro host).
+      const openForm = () =>
+        setHostEditor({ mode: "create", prefill: hostFormFromDetected(note), connect: true });
+      const input = hostInputFromDetected(note);
+      if (!input) {
+        openForm();
+        return;
+      }
+      void createHost(input)
+        .then((host) => void connectToHost(host, sessionId))
+        .catch((e) => {
+          toastError(t("connectionsActionFailed"), translateError(e, t));
+          openForm();
+        });
+    },
+    [sshNotes, openDetectedHost, connectToHost, t],
+  );
+
+  // O daemon do TYBA no host (RemotoR1, quadros 1 e 3): o core decide se o
+  // cartão sai (`remote-daemon://offer`) e quando a instalação automática do
+  // "Sempre" mostra o resultado (`installed_in`); aqui só se mostra e responde.
+  const [daemonNotes, setDaemonNotes] = useState<Record<SessionId, PaneDaemonNote>>({});
+  const daemonNotesRef = useRef(daemonNotes);
+  daemonNotesRef.current = daemonNotes;
+  useEffect(() => {
+    let disposed = false;
+    const offs: (() => void)[] = [];
+    const keep = (un: () => void) => (disposed ? un() : offs.push(un));
+    void onRemoteDaemonOffer((e) =>
+      setDaemonNotes((prev) => ({
+        ...prev,
+        [e.session_id]: { kind: "offer", hostId: e.host_id, target: e.target, busy: false },
+      })),
+    ).then(keep);
+    void onRemoteDaemonChanged((e) => {
+      const pane = e.installed_in;
+      if (!pane) return;
+      setDaemonNotes((prev) => ({
+        ...prev,
+        [pane]: { kind: "installed", hostId: e.host_id, daemon: e.daemon },
+      }));
+    }).then(keep);
+    return () => {
+      disposed = true;
+      offs.forEach((off) => off());
+    };
+  }, []);
+  const answerDaemonNote = useCallback(
+    (sessionId: SessionId, action: DaemonNoteAction) => {
+      const note = daemonNotesRef.current[sessionId];
+      if (!note) return;
+      const drop = () =>
+        setDaemonNotes((prev) => {
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+      const fail = (e: unknown) => toastError(t("remoteDaemonActionFailed"), translateError(e, t));
+      switch (action) {
+        case "install":
+        case "always": {
+          if (note.kind !== "offer") return;
+          setDaemonNotes((prev) => ({ ...prev, [sessionId]: { ...note, busy: true } }));
+          void remoteDaemonInstall(note.hostId, action === "always" ? "always" : "once")
+            .then((daemon) => {
+              if (daemon.checked?.daemon.state === "installed") {
+                setDaemonNotes((prev) => ({
+                  ...prev,
+                  [sessionId]: { kind: "installed", hostId: note.hostId, daemon },
+                }));
+                return;
+              }
+              drop();
+              toastError(t("remoteDaemonInstallFailed"), t(daemonRow(daemon).labelKey));
+            })
+            .catch((e) => {
+              setDaemonNotes((prev) => ({ ...prev, [sessionId]: { ...note, busy: false } }));
+              toastError(t("remoteDaemonInstallFailed"), translateError(e, t));
+            });
+          return;
+        }
+        case "never":
+          drop();
+          void remoteDaemonConsent(note.hostId, "never").catch(fail);
+          return;
+        case "quiet":
+          drop();
+          void remoteDaemonQuiet(note.hostId).catch(fail);
+          return;
+        case "not_now":
+        case "got_it":
+          drop();
+          return;
+      }
+    },
+    [t],
+  );
 
   const newAgentSession = useCallback(
     async (
@@ -3095,7 +4721,7 @@ export default function App() {
         disposeEarly();
         throw e;
       }
-      setSessions((prev) => [...prev, session]);
+      setSessions((prev) => upsertSession(prev, session));
       try {
         const workspaceId = await createWorkspace(
           name,
@@ -3194,13 +4820,59 @@ export default function App() {
       cols: 100,
       rows: 30,
     });
-    setSessions((prev) => [...prev, session]);
+    setSessions((prev) => upsertSession(prev, session));
     try {
       await createTab(session.id, activeWorkspace.id);
     } catch {
       void disposeSession(session.id).catch(() => {});
     }
   }, [activeWorkspace, openNewSession, workspaceSshHostId]);
+
+  // Sessão aberta pelo core para um PR ("Abrir no TYBA"): se já existia e
+  // está numa aba, só vai até ela; senão ganha uma aba no workspace ativo. Nos
+  // dois casos a tela de Git fecha, para o shell do PR aparecer. Falha ao criar
+  // a aba sobe para quem chamou (o detalhe do PR mostra o erro); a sessão só é
+  // descartada se acabou de nascer.
+  const adoptOpenedSession = useCallback(
+    async (opened: Session) => {
+      if (!activeWorkspace) return;
+      const known = sessionById.has(opened.id);
+      if (known && findSessionLocation(layout.workspaces, opened.id)) {
+        goToSession(opened.id);
+      } else {
+        if (!known) setSessions((prev) => upsertSession(prev, opened));
+        try {
+          await createTab(opened.id, activeWorkspace.id);
+        } catch (e) {
+          if (!known) void disposeSession(opened.id).catch(() => {});
+          throw e;
+        }
+      }
+      void closeSideView(activeWorkspace.id).catch(() => {});
+    },
+    [activeWorkspace, sessionById, goToSession, layout.workspaces],
+  );
+
+  // Handoff entre agentes (H3): a sessão nova ganha aba logo depois da de
+  // origem e fica ativa (o `create_tab` já ativa). Falha ao criar a aba
+  // descarta a sessão recém-nascida e sobe para a folha mostrar o erro.
+  const adoptHandoffSession = useCallback(
+    async (opened: Session, origin: SessionId) => {
+      const location = findSessionLocation(layout.workspaces, origin);
+      setSessions((prev) => upsertSession(prev, opened));
+      let tab: TabId;
+      try {
+        tab = await createTab(opened.id, location?.workspaceId);
+      } catch (e) {
+        void disposeSession(opened.id).catch(() => {});
+        throw e;
+      }
+      const w = layout.workspaces.find((ws) => ws.id === location?.workspaceId);
+      const at = w ? w.tabs.findIndex((x) => x.id === location?.tabId) : -1;
+      if (at >= 0) void moveTab(tab, at + 1).catch(() => {});
+    },
+    [layout.workspaces],
+  );
 
   const runInTerminal = useCallback(
     async (command: string) => {
@@ -3214,7 +4886,7 @@ export default function App() {
         cols: 100,
         rows: 30,
       });
-      setSessions((prev) => [...prev, session]);
+      setSessions((prev) => upsertSession(prev, session));
       try {
         await createTab(session.id, activeWorkspace.id);
         window.setTimeout(() => {
@@ -3233,6 +4905,25 @@ export default function App() {
     void setPref("pref.last_session_dir", dir).catch(() => {});
     await newSession(dir, basename(dir));
   }, [newSession]);
+
+  // "Abrir sessão" da tela inicial: cada combinação pela intenção que já
+  // existe — shell como o "Abrir pasta", agente na pasta como o review
+  // (`attach_existing`, sem worktree), host pelo `connect_host`.
+  const launchFromEmpty = useCallback(
+    (plan: LaunchPlan) => {
+      const run = async () => {
+        if (plan.kind === "ssh") return connectToHost(plan.host);
+        if (plan.cwd) void setPref("pref.last_session_dir", plan.cwd).catch(() => {});
+        if (plan.kind === "shell") {
+          return newSession(plan.cwd, plan.cwd ? basename(plan.cwd) : "shell");
+        }
+        const cwd = plan.cwd ?? (await homeDir());
+        await spawnAgentSession(dirLabel(cwd), cwd, plan.runner);
+      };
+      void run().catch((e) => toastError(t("startFailed"), e));
+    },
+    [connectToHost, newSession, spawnAgentSession, t],
+  );
 
   const confirmCloseWithRunningAgent = useCallback(
     async (running: Session | null): Promise<boolean> => {
@@ -3255,27 +4946,99 @@ export default function App() {
       const ws = layout.workspaces.find((w) => w.id === id);
       const running = ws ? workspaceRunningAgent(ws, sessionById) : null;
       if (!(await confirmCloseWithRunningAgent(running))) return;
-      await closeWorkspace(id);
+      // Decisão 5: uma aba de host com outro TYBA nela confirma uma vez.
+      const bound = ws?.tabs.flatMap((tab) => (tab.root ? leafSessions(tab.root) : [])) ?? [];
+      if (!(await confirmCloseRemote(bound))) return;
+      // O core recusa fechar sessão aberta em outro TYBA: a recusa vira aviso.
+      try {
+        await closeWorkspace(id);
+      } catch (e) {
+        toastError(t("closeFailed"), translateError(e, t));
+        return;
+      }
       await refreshSessions();
     },
-    [layout.workspaces, sessionById, confirmCloseWithRunningAgent, refreshSessions],
+    [layout.workspaces, sessionById, confirmCloseWithRunningAgent, confirmCloseRemote, refreshSessions, t],
+  );
+
+  /** Editores com alteração não salva que fechar esta aba levaria junto: o
+   *  próprio editor, ou os editores das sessões do terminal que fecha. */
+  const confirmCloseDirtyEditors = useCallback(
+    async (tab: Tab): Promise<boolean> => {
+      const views = tab.root
+        ? dirtyEditorsOf(leafSessions(tab.root))
+        : isEditorDirty(tab.view)
+          ? [tab.view as string]
+          : [];
+      if (views.length === 0) return true;
+      const parsed = parseContentView(views[0]);
+      const name = parsed?.kind === "editor" ? baseName(parsed.rel) : "";
+      const ok = await requestConfirm({
+        title: t("editorUnsavedTitle", { name }),
+        detail: t("editorUnsavedDetail"),
+        confirmLabel: t("editorUnsavedConfirm"),
+        destructive: true,
+      });
+      if (ok) for (const view of views) setEditorDirty(view, false);
+      return ok;
+    },
+    [t],
   );
 
   const closeActivePane = useCallback(async () => {
+    // Tela cheia aberta: o pane fica escondido por baixo e não é o alvo.
+    const screen = screenOf(sideView);
+    if (screen && activeWorkspace) {
+      const file =
+        screen.kind === "files" ? activeFile(activeWorkspace.screens.files, screen.session) : null;
+      if (closeTarget(screen.kind, file) === "file" && file) {
+        await closeScreenFile(activeWorkspace.id, file);
+      } else {
+        await closeSideView(activeWorkspace.id).catch(() => {});
+      }
+      return;
+    }
     if (!activeTab) return;
+    if (!activeTab.active_pane && !(await confirmCloseDirtyEditors(activeTab))) return;
     if (activeTab.active_pane) {
       const running = activeTab.root
         ? paneRunningAgent(activeTab.root, activeTab.active_pane, sessionById)
         : null;
       if (!(await confirmCloseWithRunningAgent(running))) return;
-      await closePane(activeTab.active_pane);
+      const paneSid = activeTab.root
+        ? paneSession(activeTab.root, activeTab.active_pane)
+        : null;
+      if (paneSid && !(await confirmCloseRemote([paneSid]))) return;
+      try {
+        await closePaneAnimated(activeTab.active_pane);
+      } catch (e) {
+        toastError(t("closeFailed"), translateError(e, t));
+        return;
+      }
     } else {
       const running = tabRunningAgent(activeTab, sessionById);
       if (!(await confirmCloseWithRunningAgent(running))) return;
-      await closeTab(activeTab.id);
+      if (activeTab.root && !(await confirmCloseRemote(leafSessions(activeTab.root)))) return;
+      try {
+        await closeTab(activeTab.id);
+      } catch (e) {
+        toastError(t("closeFailed"), translateError(e, t));
+        return;
+      }
     }
     await refreshSessions();
-  }, [activeTab, sessionById, confirmCloseWithRunningAgent, refreshSessions]);
+  }, [
+    t,
+    sideView,
+    activeWorkspace,
+    activeTab,
+    sessionById,
+    confirmCloseWithRunningAgent,
+    confirmCloseDirtyEditors,
+    confirmCloseRemote,
+    refreshSessions,
+    closePaneAnimated,
+  ]);
 
   const closeTabAndRefresh = useCallback(
     async (id: string) => {
@@ -3284,10 +5047,25 @@ export default function App() {
         .find((tt) => tt.id === id);
       const running = tab ? tabRunningAgent(tab, sessionById) : null;
       if (!(await confirmCloseWithRunningAgent(running))) return;
-      await closeTab(id);
+      if (tab && !(await confirmCloseDirtyEditors(tab))) return;
+      if (tab?.root && !(await confirmCloseRemote(leafSessions(tab.root)))) return;
+      try {
+        await closeTab(id);
+      } catch (e) {
+        toastError(t("closeFailed"), translateError(e, t));
+        return;
+      }
       await refreshSessions();
     },
-    [layout.workspaces, sessionById, confirmCloseWithRunningAgent, refreshSessions],
+    [
+      t,
+      layout.workspaces,
+      sessionById,
+      confirmCloseWithRunningAgent,
+      confirmCloseDirtyEditors,
+      confirmCloseRemote,
+      refreshSessions,
+    ],
   );
 
   const toggleSettings = useCallback(() => {
@@ -3298,11 +5076,19 @@ export default function App() {
     }
   }, [activeTab, closeTabAndRefresh]);
 
-  const changeTogglePref = useCallback((value: SidebarTogglePref) => {
-    setTogglePref(value);
-    setSidebar((current) => (current === "open" ? current : value));
-    void setPref(TOGGLE_PREF_KEY, value).catch(() => {});
-  }, []);
+  // Fechar pelo ✕/Esc toca a saída antes de a aba sumir.
+  const closeSettingsAnimated = useCallback(() => {
+    if (reducedMotion) {
+      toggleSettings();
+      return;
+    }
+    setSettingsExiting(true);
+    window.setTimeout(() => {
+      setSettingsExiting(false);
+      toggleSettings();
+    }, 260);
+  }, [reducedMotion, toggleSettings]);
+
 
   const changeDetailsPref = useCallback((value: DetailsPref) => {
     setDetailsPref(value);
@@ -3332,7 +5118,9 @@ export default function App() {
 
   const changeBindings = useCallback((value: Bindings) => {
     setBindings(value);
-    void setPref(BINDINGS_PREF_KEY, JSON.stringify(value)).catch(() => {});
+    void setPref(BINDINGS_PREF_KEY, JSON.stringify(bindingOverrides(value))).catch(
+      () => {},
+    );
   }, []);
 
   const changeShowContainers = useCallback((value: boolean) => {
@@ -3394,12 +5182,33 @@ export default function App() {
     void setPref(STARTUP_KEY, value).catch(() => {});
   }, []);
 
+  // ⌘B só mostra ou esconde a barra inteira (dono, 2026-11-19: o modo "só
+  // ícones" não precisa existir).
   const toggleSidebar = useCallback(() => {
-    setSidebar((current) => (current === "open" ? togglePref : "open"));
-  }, [togglePref]);
+    setSidebar((current) => (current === "open" ? "hidden" : "open"));
+  }, []);
 
   useEffect(() => {
     requestTerminalRelayout();
+  }, [sidebar]);
+
+  // ⌘B com movimento (dono, 2026-11-22), por FLIP como os painéis: a área
+  // principal vai direto à largura nova e só desliza do lugar antigo; a
+  // barra entra com fade (`.tyba-sidebar-in`). `offsetLeft` não enxerga o
+  // `transform`, então um ⌘B no meio do deslize mede o lugar certo.
+  const mainLeft = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const el = mainAreaRef.current;
+    if (!el) return;
+    const left = el.offsetLeft;
+    const old = mainLeft.current;
+    mainLeft.current = left;
+    if (old === null || old === left) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    el.animate([{ transform: `translateX(${old - left}px)` }, { transform: "none" }], {
+      duration: 280,
+      easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+    });
   }, [sidebar]);
 
   useEffect(() => {
@@ -3411,17 +5220,17 @@ export default function App() {
         if (cancelled) return;
         setDockerUp(ok);
         if (!ok) {
-          setDockerRunning(false);
+          setDockerRunning(0);
           return;
         }
         const list = await dockerListContainers(null, true);
         if (!cancelled) {
-          setDockerRunning(list.some((c) => c.state === "running"));
+          setDockerRunning(list.filter((c) => c.state === "running").length);
         }
       } catch {
         if (!cancelled) {
           setDockerUp(false);
-          setDockerRunning(false);
+          setDockerRunning(0);
         }
       }
     };
@@ -3503,29 +5312,38 @@ export default function App() {
   // Texto que a linha do TYBA recebeu de fora — paste, histórico, snippet.
   // Declarado aqui, e não junto do resto da linha lá embaixo, porque o
   // `deliverPaste` precisa dele.
-  const [injected, setInjected] = useState<{
-    text: string;
-    nonce: number;
-  } | null>(null);
-  // A linha do TYBA está no comando do teclado? Ref pelo mesmo motivo que
-  // `promptModesRef` existe: `ownsCommandLine` só é calculado bem abaixo, e uma
+  //
+  // Por SESSÃO: cada painel tem a própria linha, e o texto vai para a linha do
+  // painel a que foi endereçado — nunca para "a linha", que com a tela dividida
+  // seria a do painel que por acaso tem o foco.
+  const [injected, setInjected] = useState<
+    Record<string, { text: string; nonce: number }>
+  >({});
+  const injectLine = useCallback((sessionId: SessionId, text: string) => {
+    setInjected((prev) => ({
+      ...prev,
+      [sessionId]: { text, nonce: Date.now() },
+    }));
+  }, []);
+  // Qual linha está no comando do teclado, por sessão. Ref pelo mesmo motivo
+  // que `promptModesRef` existe: as linhas só são calculadas bem abaixo, e uma
   // dependência de `useCallback` seria lida antes de existir.
-  const ownsCommandLineRef = useRef(false);
+  const ownsLineRef = useRef<Record<string, boolean>>({});
 
   const deliverPaste = useCallback(
     (sessionId: SessionId, raw: string) => {
       const entry = getTerm(sessionId);
       if (!entry) return;
-      // A dona do teclado é a linha da sessão ATIVA. Colar num painel vizinho
-      // continua indo para o terminal dele, que não está somente-leitura.
+      // A dona do teclado é a linha DESTA sessão. Colar num painel vizinho vai
+      // para o que é dono do teclado lá — a linha dele ou o terminal dele.
       const route = routePaste({
         raw,
-        ownsCommandLine: sessionId === activeId && ownsCommandLineRef.current,
+        ownsCommandLine: ownsLineRef.current[sessionId] ?? false,
         bracketed: entry.term.modes.bracketedPasteMode,
       });
       if (!route) return;
       if (route.to === "line") {
-        setInjected({ text: route.text, nonce: Date.now() });
+        injectLine(sessionId, route.text);
         return;
       }
       if (route.to === "terminal") {
@@ -3534,18 +5352,21 @@ export default function App() {
       }
       setPastePrompt({ sessionId, text: route.text });
     },
-    [activeId],
+    [injectLine],
   );
 
   const pasteFromClipboard = useCallback(async () => {
     if (!activeId) return;
+    // O alvo é decidido ANTES de esperar a área de transferência: o foco pode
+    // trocar de painel enquanto ela responde.
+    const target = activeId;
     let text = "";
     try {
       text = await readClipboardText();
     } catch {
       return;
     }
-    deliverPaste(activeId, text);
+    deliverPaste(target, text);
   }, [activeId, deliverPaste]);
 
   const confirmPaste = useCallback(
@@ -3559,11 +5380,8 @@ export default function App() {
       // O comando pode ter terminado entre abrir o preview e confirmar, e aí a
       // linha do TYBA voltou a ser a dona do teclado: o `term.paste` seria
       // engolido e o texto confirmado sumiria sem aviso.
-      if (
-        pastePrompt.sessionId === activeId &&
-        ownsCommandLineRef.current
-      ) {
-        setInjected({ text, nonce: Date.now() });
+      if (ownsLineRef.current[pastePrompt.sessionId]) {
+        injectLine(pastePrompt.sessionId, text);
         setPastePrompt(null);
         return;
       }
@@ -3571,9 +5389,11 @@ export default function App() {
       entry?.term.focus();
       setPastePrompt(null);
     },
-    [activeId, pastePrompt],
+    [pastePrompt, injectLine],
   );
 
+  // O Orbit aberto (declarado mais abaixo): o ⌘⇧G vai para o compositor.
+  const orbitOpenRef = useRef(false);
   // Despacho único das ações: o teclado e o menu nativo do macOS entram por
   // aqui. Duas cópias desta lista divergiriam no primeiro atalho novo.
   const runAction = useCallback(
@@ -3589,7 +5409,7 @@ export default function App() {
       } else if (action === "panel") {
         toggleSidebar();
       } else if (action === "files") {
-        if (activeId) void openFilesPanel(activeId).catch(() => {});
+        if (fileSessionId) void openFilesPanel(fileSessionId).catch(() => {});
       } else if (action === "clear") {
         // Manda `clear` para o shell em vez de limpar por conta própria: esse
         // caminho já existe e já leva os BLOCOS junto (`Action::Wipe`), que em
@@ -3612,6 +5432,12 @@ export default function App() {
         void closeActivePane();
       } else if (action === "openFolder") {
         void openProjectFolder();
+      } else if (action === "toggleOrbit") {
+        // Indo para o Orbit, o terminal de baixo não fica com o foco: as
+        // teclas cairiam num xterm escondido.
+        (document.activeElement as HTMLElement | null)?.blur();
+        setMachineScreen(null);
+        setOrbitOpen((o) => !o);
       } else if (action === "newSession") {
         openNewSession();
       } else if (action === "newWorktreeSession") {
@@ -3628,6 +5454,8 @@ export default function App() {
         cycleTab(-1);
       } else if (action === "nextTab") {
         cycleTab(1);
+      } else if (action === "tabBack") {
+        void backTab().catch(() => {});
       } else if (action === "paneLeft") {
         focusPaneInDirection("left");
       } else if (action === "paneRight") {
@@ -3636,10 +5464,25 @@ export default function App() {
         focusPaneInDirection("up");
       } else if (action === "paneDown") {
         focusPaneInDirection("down");
+      } else if (action === "paneZoom") {
+        if (activeTab?.active_pane) toggleZoomOf(activeTab.active_pane);
+      } else if (action === "paneSwapLeft") {
+        swapActiveWith("left");
+      } else if (action === "paneSwapRight") {
+        swapActiveWith("right");
+      } else if (action === "paneSwapUp") {
+        swapActiveWith("up");
+      } else if (action === "paneSwapDown") {
+        swapActiveWith("down");
+      } else if (action === "paneBack") {
+        void focusBack().catch(() => {});
       } else if (action === "settings") {
         toggleSettings();
       } else if (action === "splitRight") {
         void splitActive("v");
+      } else if (action === "splitDown" && orbitOpenRef.current) {
+        // No Orbit o ⌘⇧D é o Design Mode do navegador (B7); no Terminal, dividir.
+        window.dispatchEvent(new Event(ORBIT_DESIGN_EVENT));
       } else if (action === "splitDown") {
         void splitActive("h");
       } else if (action === "nextPane") {
@@ -3652,6 +5495,9 @@ export default function App() {
         // Alterna na sessão VIVA: a preferência só entra por env no spawn, e
         // pedir sessão nova para experimentar é atrito demais.
         void togglePromptMode(activeId).catch(() => {});
+      } else if (action === "richInput" && orbitOpenRef.current) {
+        // No Orbit o ⌘⇧G é do compositor (B2); no Terminal, do Rich Input.
+        window.dispatchEvent(new Event(ORBIT_COMPOSE_EVENT));
       } else if (action === "richInput" && activeId) {
         if (richInputFocused.current) {
           richInputFocused.current = false;
@@ -3663,6 +5509,7 @@ export default function App() {
     },
     [
       activeId,
+      fileSessionId,
       openPalette,
       toggleSidebar,
       newTab,
@@ -3672,6 +5519,9 @@ export default function App() {
       cycleWorkspace,
       cycleTab,
       focusPaneInDirection,
+      activeTab,
+      toggleZoomOf,
+      swapActiveWith,
       toggleSettings,
       splitActive,
       cyclePane,
@@ -3681,73 +5531,204 @@ export default function App() {
 
   // Quem é dono do teclado agora. A regra vive em lib/commandLine.ts, testada:
   // é ela que impede a caixa de engolir a senha que o sudo está pedindo.
-  const promptMode = activeId ? (promptModes[activeId] ?? false) : false;
+  //
+  // Por PAINEL: cada sessão com painel tem a própria linha, e o estado dela —
+  // visível, editável, dona do teclado — sai só do estado DAQUELA sessão. O
+  // vizinho do `vim` continua no prompt; o vizinho de um comando rodando
+  // continua aceitando texto. Ver `paneLine`.
+  //
   // O shell só reporta o modo no primeiro prompt — depois de carregar rc,
   // framework e plugins. Até lá a linha aparece desabilitada em vez de a tela
-  // ficar em branco sem lugar nenhum para digitar.
-  // A linha aparece sempre que a sessão é um shell em modo prompt — inclusive
-  // com comando rodando ou app de tela cheia aberto. Ela só muda de estado.
-  // A preferência só vale onde o hook pode chegar. Ligada, ela adianta a linha
-  // para antes do primeiro `633;P` — que é o ponto dela, evitar a barra
-  // aparecendo do nada depois do `rc` carregar. Mas num shell sem integração
-  // não há primeiro `633;P` nenhum, e adiantar viraria promessa permanente:
-  // uma linha desabilitada dizendo "Carregando o shell…" para sempre.
-  // O plano da sessão ativa: é ele que trocou o gate `kind === "shell"` da
-  // linha do TYBA pela pergunta "esta sessão é integrada?" (regra 15).
-  const activeIntegration = activeId ? integrations[activeId] : undefined;
-  const lineIsVisible =
-    activeId != null &&
-    lineVisible({
-      kind: activeSession?.kind,
-      sessionIntegration: activeIntegration,
-      promptMode,
-      promptModePref,
-      hookExpected: hookExpected[activeId],
-    });
+  // ficar em branco sem lugar nenhum para digitar. A preferência só adianta a
+  // linha onde o hook pode chegar (ver `lineVisible`).
+  const paneLines = new Map<string, PaneLine>();
+  for (const s of sessions) {
+    if (!pannedSessions.has(s.id) && !orbitPanes[s.id]) continue;
+    paneLines.set(
+      s.id,
+      paneLine({
+        kind: s.kind,
+        sessionIntegration: integrations[s.id],
+        reported: promptModes[s.id],
+        promptModePref,
+        hookExpected: hookExpected[s.id],
+        // A rajada é interceptada no xterm; a linha do TYBA o deixa
+        // somente-leitura. Ver `OwnerInput.broadcasting`.
+        broadcasting:
+          broadcastOn &&
+          s.kind.type === "ssh" &&
+          broadcastSet.includes(s.id),
+        altScreen: altScreens[s.id] ?? false,
+        command: sessionCommands[s.id],
+        agentRunning: detectedBySession.has(s.id),
+      }),
+    );
+  }
+  const ownsLines: Record<string, boolean> = {};
+  for (const [id, line] of paneLines) ownsLines[id] = line.owns;
+  ownsLineRef.current = ownsLines;
+  // A sessão ativa ainda decide o que é da JANELA: a caixa de agente e o
+  // histórico/snippet pedidos pela paleta.
+  const ownsCommandLine = activeId ? (ownsLines[activeId] ?? false) : false;
 
-  // A rajada é interceptada no xterm; a linha do TYBA o deixa somente-leitura.
-  // Ver `OwnerInput.broadcasting`.
-  const activeBroadcasting =
-    broadcastOn &&
-    activeSession?.kind.type === "ssh" &&
-    activeId != null &&
-    broadcastSet.includes(activeId);
-
-  const commandLineState = lineState({
-    reported: activeId ? promptModes[activeId] : undefined,
-    promptMode,
-    kind: activeSession?.kind,
-    sessionIntegration: activeIntegration,
-    broadcasting: activeBroadcasting,
-    altScreen: activeId ? (altScreens[activeId] ?? false) : false,
-    command: activeCommand,
-    integrated: promptMode,
-  });
-  const ownsCommandLine =
-    keyboardOwner({
-      promptMode,
-      kind: activeSession?.kind,
-      sessionIntegration: activeIntegration,
-      altScreen: activeId ? (altScreens[activeId] ?? false) : false,
-      command: activeCommand,
-      integrated: promptMode,
-      broadcasting: activeBroadcasting,
-    }) === "tybaLine";
-
-  ownsCommandLineRef.current = ownsCommandLine;
-
-  // Voltar do vim ou do fim de um comando devolve o foco para a linha.
-  const [commandLineNonce, setCommandLineNonce] = useState(0);
+  // Voltar do vim, o fim de um comando ou a troca de painel devolvem o foco à
+  // linha — só à do painel ATIVO. Cada linha guarda o próprio contador; o
+  // painel que terminou um comando sem estar em foco não rouba o teclado.
+  const [lineFocusNonces, setLineFocusNonces] = useState<
+    Record<string, number>
+  >({});
+  const focusLine = useCallback((id: SessionId) => {
+    setLineFocusNonces((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+  }, []);
+  const attachOrbitPane = useCallback((id: SessionId) => {
+    setOrbitPanes((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+    return () =>
+      setOrbitPanes((prev) => {
+        const next = { ...prev };
+        if ((next[id] ?? 0) <= 1) delete next[id];
+        else next[id] -= 1;
+        return next;
+      });
+  }, []);
+  // A sessão do nó não entra pela grade: o estado do painel (comando, modo
+  // prompt, blocos…) sai das assinaturas por `sessions`, então ela entra na
+  // lista pela leitura do core. Uma pergunta por sessão — a que já morreu e
+  // saiu do core não vira laço.
+  // Marcada só depois de uma leitura que deu certo; a que falha (ou volta
+  // `ready: false`) tenta de novo algumas vezes (`loadWithRetry`).
+  const askedOrbitPanes = useRef<Set<string>>(new Set());
+  // A altura da linha do TYBA de cada nó, medida: a faixa "O claude está com
+  // o teclado" ocupa a mesma (ver `renderPane`).
+  const orbitLineHeights = useRef<Record<string, number>>({});
+  const askingOrbitPanes = useRef<Set<string>>(new Set());
   useEffect(() => {
+    const missing = Object.keys(orbitPanes).filter(
+      (id) =>
+        !sessionById.has(id) &&
+        !askedOrbitPanes.current.has(id) &&
+        !askingOrbitPanes.current.has(id),
+    );
+    if (missing.length === 0) return;
+    for (const id of missing) askingOrbitPanes.current.add(id);
+    void loadWithRetry(refreshSessions).then((ok) => {
+      for (const id of missing) {
+        askingOrbitPanes.current.delete(id);
+        if (ok) askedOrbitPanes.current.add(id);
+      }
+    });
+  }, [orbitPanes, sessionById, refreshSessions]);
+  // Painel solto (nó fechado, fora da tela, modo foco): esquece a pergunta e
+  // relê a lista do core. A sessão que fechou sai da lista do `App` com os
+  // blocos dela; a que segue viva fica (ver `orbitPanesToPrune`).
+  const prevOrbitPanes = useRef<string[]>([]);
+  const detachedOrbitPanes = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const left = prevOrbitPanes.current.filter((id) => !orbitPanes[id]);
+    prevOrbitPanes.current = Object.keys(orbitPanes);
+    for (const id of Object.keys(orbitPanes)) detachedOrbitPanes.current.delete(id);
+    if (left.length === 0) return;
+    for (const id of left) {
+      askedOrbitPanes.current.delete(id);
+      detachedOrbitPanes.current.add(id);
+    }
+    void refreshSessions();
+  }, [orbitPanes, refreshSessions]);
+  useEffect(() => {
+    const detached = detachedOrbitPanes.current;
+    if (detached.size === 0) return;
+    const drop = new Set(
+      orbitPanesToPrune({
+        detached,
+        sessions: sessions.map((s) => ({
+          id: s.id,
+          finished: isFinishedStatus(s.status),
+        })),
+        attached: (id) => Boolean(orbitPanes[id]),
+        inLayout: (id) => Boolean(findSessionLocation(layout.workspaces, id)),
+      }),
+    );
+    // A que já saiu do core (o `refreshSessions` a tirou) só leva os blocos.
+    for (const id of detached) if (!sessionById.has(id)) drop.add(id);
+    // Fica em `detached` até voltar a um nó: se uma leitura do core a trouxer
+    // de novo (fechada), sai de novo.
+    if (drop.size === 0) return;
+    setSessions((prev) =>
+      prev.some((s) => drop.has(s.id)) ? prev.filter((s) => !drop.has(s.id)) : prev,
+    );
+    setBlocks((prev) => {
+      if (![...drop].some((id) => id in prev)) return prev;
+      const next = { ...prev };
+      for (const id of drop) delete next[id];
+      return next;
+    });
+  }, [sessions, sessionById, orbitPanes, layout.workspaces]);
+  const focusOrbitInput = useCallback(
+    (id: SessionId) => {
+      if (ownsLineRef.current[id]) focusLine(id);
+      else getTerm(id)?.term.focus();
+    },
+    [focusLine],
+  );
+  // Com a tela de Git aberta o teclado é dela (Esc, campos): nada de puxar o
+  // foco de volta por baixo. Quando ela desmonta, o effect roda de novo e o
+  // foco volta ao terminal.
+  const gitScreenOpen =
+    gitScreenSession !== null ||
+    filesScreenSession !== null ||
+    dockerScreenSession !== null ||
+    servicesScreenSession !== null;
+  // O Orbit cobre a área inteira: o teclado é dele enquanto estiver aberto.
+  const [orbitOpen, setOrbitOpenNow] = useState(false);
+  orbitOpenRef.current = orbitOpen;
+  // B7 (D2): fechar o Orbit com marcas no Design Mode pergunta antes; o
+  // "Descartar" fecha.
+  const setOrbitOpen = useCallback((next: boolean | ((open: boolean) => boolean)) => {
+    const value = typeof next === "function" ? next(orbitOpenRef.current) : next;
+    if (!value && orbitOpenRef.current && guardDesignExit(() => setOrbitOpenNow(false))) return;
+    setOrbitOpenNow(value);
+  }, []);
+  // Serviços e portas / Túneis abertos pelo Orbit: a tela da máquina,
+  // sem sessão, por cima do Orbit (lá não há sessão à vista).
+  const [machineScreen, setMachineScreen] = useState<ServicesSection | null>(null);
+  // "Ir para o terminal" de uma sessão de nó, pedido ao Orbit.
+  const [orbitFocus, setOrbitFocus] = useState<FocusSessionRequest | null>(null);
+  // "Ir para o terminal" de Serviços e portas, no Terminal ou no Workspace.
+  // Sessão da grade: vai ao Terminal, na aba dela. Sessão de nó do Orbit
+  // não está em layout nenhum: abre o Workspace e vai ao nó.
+  const focusSessionOrNode = useCallback(
+    (id: SessionId) => {
+      if (findSessionLocation(layout.workspaces, id)) {
+        setOrbitOpen(false);
+        goToSession(id);
+        return;
+      }
+      // O terminal de baixo não fica com o foco (ver o botão Workspace).
+      (document.activeElement as HTMLElement | null)?.blur();
+      setOrbitOpen(true);
+      setOrbitFocus((f) => ({ sessionId: id, nonce: (f?.nonce ?? 0) + 1 }));
+    },
+    [layout.workspaces, goToSession],
+  );
+  // Clicou no aviso do sistema de um nó que espera você: vai ao nó (o core
+  // decide se o foco da janela foi esse clique).
+  useEffect(() => {
+    const off = onFocusSession((id) => focusSessionOrNode(id as SessionId));
+    return () => {
+      void off.then((fn) => fn());
+    };
+  }, [focusSessionOrNode]);
+  const machineTunnels = useMemo(() => sshTunnelTargets(sessions, sshHosts), [sessions, sshHosts]);
+  useEffect(() => {
+    if (!activeId || gitScreenOpen || orbitOpen) return;
     if (ownsCommandLine) {
-      setCommandLineNonce((n) => n + 1);
+      focusLine(activeId);
       return;
     }
     // Devolveu o teclado ao terminal (vim abriu, comando começou, modo
     // desligado): o foco vai junto, senão as teclas caem numa caixa que já não
     // é dona da linha.
-    if (activeId) getTerm(activeId)?.term.focus();
-  }, [ownsCommandLine, activeId]);
+    getTerm(activeId)?.term.focus();
+  }, [ownsCommandLine, activeId, focusLine, gitScreenOpen, orbitOpen]);
 
   // Quem responde se o PS1 saiu da tela é o SHELL, não o app: o hook relata por
   // `633;P` a cada prompt. Assumir pela preferência mentiria quando o hook não
@@ -3759,6 +5740,9 @@ export default function App() {
     const vivos = new Set<string>(ids);
     for (const id of Object.keys(drafts.current)) {
       if (!vivos.has(id)) delete drafts.current[id];
+    }
+    for (const id of Object.keys(pendings.current)) {
+      if (!vivos.has(id)) delete pendings.current[id];
     }
     let disposed = false;
     const unlisteners: Array<() => void> = [];
@@ -3782,6 +5766,14 @@ export default function App() {
         .catch(() => {});
       // Ao contrário do modo prompt, esta resposta é definitiva no instante do
       // spawn: não muda depois, então basta perguntar uma vez.
+      // Também definitivo no spawn: o shell e o rc não mudam depois.
+      void sessionShellBoot(id)
+        .then((boot) => {
+          if (!disposed) {
+            setShellBoots((prev) => (id in prev ? prev : { ...prev, [id]: boot }));
+          }
+        })
+        .catch(() => {});
       void sessionHookExpected(id)
         .then((expected) => {
           if (!disposed) {
@@ -3803,11 +5795,14 @@ export default function App() {
   useEffect(() => {
     // A SSH Session integrada grava bloco pelo mesmo caminho do shell local
     // (regra 14) — é o mesmo `133;A/B/C/D`, vindo do servidor.
-    const ids = sessions
-      .filter((s) =>
-        isIntegratedSession({ kind: s.kind, integration: integrations[s.id] }),
-      )
-      .map((s) => s.id);
+    // Sem id repetido: um listener a mais duplicaria cada bloco.
+    const ids = new Set(
+      sessions
+        .filter((s) =>
+          isIntegratedSession({ kind: s.kind, integration: integrations[s.id] }),
+        )
+        .map((s) => s.id),
+    );
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     for (const id of ids) {
@@ -3822,6 +5817,20 @@ export default function App() {
         .catch(() => {});
       void onBlockFinalized(id, (block) => {
         setBlocks((prev) => ({ ...prev, [id]: [...(prev[id] ?? []), block] }));
+        // Bloco novo tira de cena o convite do anterior; o dele, se houver,
+        // chega logo depois.
+        setSnippetInvites((prev) => {
+          if (!prev[id]) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }).then((un) => {
+        if (disposed) un();
+        else unlisteners.push(un);
+      });
+      void onSnippetInvite(id, (invite) => {
+        setSnippetInvites((prev) => ({ ...prev, [id]: invite }));
       }).then((un) => {
         if (disposed) un();
         else unlisteners.push(un);
@@ -3950,7 +5959,8 @@ export default function App() {
   );
   // Enquanto o terminal de uma sessão não mediu, a estimativa sai da fonte —
   // é o que evita o primeiro render posicionar os blocos com altura chutada.
-  const fallbackLineHeight = termFontSize * TERMINAL_LINE_HEIGHT;
+  const [termLineFactor, setTermLineFactor] = useState(getDefaultLineHeight);
+  const fallbackLineHeight = termFontSize * termLineFactor;
   const reportLineHeight = useCallback((id: SessionId, px: number) => {
     setTermLineHeight((prev) => withEntry(prev, id, px));
   }, []);
@@ -3969,6 +5979,12 @@ export default function App() {
     sync();
     window.addEventListener(FONT_SIZE_EVENT, sync);
     return () => window.removeEventListener(FONT_SIZE_EVENT, sync);
+  }, []);
+  useEffect(() => {
+    const sync = () => setTermLineFactor(getDefaultLineHeight());
+    sync();
+    window.addEventListener(LINE_HEIGHT_EVENT, sync);
+    return () => window.removeEventListener(LINE_HEIGHT_EVENT, sync);
   }, []);
 
   // O tty entrega linhas ou teclas? Decide se a seta vai ao PTY ou morre no
@@ -4035,37 +6051,117 @@ export default function App() {
   // paste detectado, control chars sanitizados e confirmação quando é multilinha.
   // Nada é executado — quem aperta Enter é o dono.
   //
+  // Endereçado pela sessão que pediu, nunca por `activeId` lido depois: entre o
+  // clique e a entrega o foco pode ter trocado de painel, e o texto iria parar
+  // na linha errada.
+  //
   // `useStableCallback` e não `useCallback`: isto desce como `onInject` para o
   // `SessionBlocks`, que é `memo`. As dependências naturais deste handler são
-  // as que mais mudam no app — `activeId` a cada troca de foco de painel e
-  // `ownsCommandLine` a cada começo e fim de comando —, então a lista daria
-  // identidade nova em toda fronteira de comando e invalidaria a memoização de
-  // TODOS os painéis, inclusive os que nada tinham a ver com o comando. Ver
-  // `lib/stableProps`.
-  const injectIntoActive = useStableCallback((text: string) => {
-    if (!activeId || !text) return;
+  // as que mais mudam no app — `ownsLines` a cada começo e fim de comando —,
+  // então a lista daria identidade nova em toda fronteira de comando e
+  // invalidaria a memoização de TODOS os painéis, inclusive os que nada tinham
+  // a ver com o comando. Ver `lib/stableProps`.
+  const injectInto = useStableCallback((sessionId: SessionId, text: string) => {
+    if (!text) return;
     // Sem decidir de novo para onde o texto vai: quem decide é o
     // `deliverPaste`, e duas cópias da regra divergiriam — foi assim que o
     // "Colar" do menu de contexto ficou inerte enquanto histórico e snippet
     // funcionavam.
-    deliverPaste(activeId, text);
-    if (!ownsCommandLine) getTerm(activeId)?.term.focus();
+    deliverPaste(sessionId, text);
+    if (!ownsLineRef.current[sessionId]) getTerm(sessionId)?.term.focus();
+  });
+  // A paleta de histórico é da janela: o alvo é o painel ativo no momento da
+  // escolha.
+  const injectIntoActive = useStableCallback((text: string) => {
+    if (activeId) injectInto(activeId, text);
   });
 
+  const activeRepoRoot = activeSession?.repo_root ?? null;
   const pickSnippet = useCallback(
     (snippet: Snippet) => {
+      // O alvo é o painel ativo NA ESCOLHA. Os placeholders e o render são
+      // assíncronos, e o foco pode trocar de painel até o texto voltar.
+      const target = activeId;
+      if (!target) return;
       void snippetPlaceholders(snippet.command)
         .then((found) => {
+          // Com segredo o snippet não vai para a linha: o token ficaria à
+          // vista nela. O diálogo mascarado pede e o core roda (decisão 5).
+          if (found.some((p) => p.secret)) {
+            setSnippetAsk({
+              ask: {
+                snippetId: snippet.id,
+                name: snippet.name,
+                description: snippet.description,
+                command: snippet.command,
+                source: snippet.source,
+                repo:
+                  snippet.source === "repo"
+                    ? (activeRepoRoot?.split(/[\\/]/).filter(Boolean).pop() ??
+                      null)
+                    : null,
+                fields: found.map((p) => ({
+                  name: p.name,
+                  secret: p.secret,
+                  value: p.secret ? "" : (p.default ?? ""),
+                })),
+              },
+              sessionId: target,
+              line: null,
+            });
+            return;
+          }
           if (found.length === 0) {
             return renderSnippet(snippet.id, snippet.command, []).then(
-              injectIntoActive,
+              (text) => injectInto(target, text),
             );
           }
-          setSnippetPrompt({ snippet, placeholders: found });
+          setSnippetPrompt({ snippet, placeholders: found, sessionId: target });
         })
         .catch((error) => toastError(t("snippetsError"), error));
     },
-    [injectIntoActive, t],
+    [activeId, activeRepoRoot, injectInto, t],
+  );
+
+  // Estáveis: entram em `SessionBlocks` e `CommandLine`, que são `memo`.
+  const openSaveSnippet = useCallback(
+    (sessionId: SessionId, command: string) =>
+      setSaveSnippetFor({ command, sessionId }),
+    [],
+  );
+  const closeSaveSnippet = useCallback(() => setSaveSnippetFor(null), []);
+  const saveHistorySnippet = useStableCallback((command: string) =>
+    setSaveSnippetFor({ command, sessionId: activeId ?? null }),
+  );
+  const dropSnippetInvite = useCallback((sessionId: SessionId) => {
+    setSnippetInvites((prev) => {
+      if (!prev[sessionId]) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  }, []);
+  const answerSnippetInvite = useCallback(
+    (sessionId: SessionId, action: SnippetInviteAction, command: string) => {
+      if (action === "save") {
+        setSaveSnippetFor({ command, sessionId });
+        return;
+      }
+      if (action === "dismiss") {
+        // Some só neste bloco: a próxima repetição convida de novo.
+        dropSnippetInvite(sessionId);
+        return;
+      }
+      void snippetInviteRefuse(command)
+        .then(() => dropSnippetInvite(sessionId))
+        .catch((error) => toastError(t("snippetSaveFailed"), error));
+    },
+    [dropSnippetInvite, t],
+  );
+  const askSnippetSecret = useCallback(
+    (sessionId: SessionId, ask: SnippetAsk, line: string, done: () => void) =>
+      setSnippetAsk({ ask, sessionId, line, done }),
+    [],
   );
 
   const confirmSnippet = useCallback(
@@ -4074,10 +6170,10 @@ export default function App() {
       setSnippetPrompt(null);
       if (!prompt) return;
       void renderSnippet(prompt.snippet.id, prompt.snippet.command, values)
-        .then(injectIntoActive)
+        .then((text) => injectInto(prompt.sessionId, text))
         .catch((error) => toastError(t("snippetsError"), error));
     },
-    [snippetPrompt, injectIntoActive, t],
+    [snippetPrompt, injectInto, t],
   );
 
   const runMenuExtra = useCallback(
@@ -4095,9 +6191,11 @@ export default function App() {
         void openExternalUrl(changelogUrl(i18n.language)).catch(() => {});
       } else if (id === "menu:issues") {
         void openExternalUrl(`${REPO_URL}/issues/new`).catch(() => {});
+      } else if (id === "menu:services") {
+        if (fileSessionId) void openServicesPanel(fileSessionId).catch(() => {});
       }
     },
-    [i18n.language, openViewTab],
+    [i18n.language, openViewTab, fileSessionId],
   );
 
   // O menu nativo espelha os atalhos e o idioma correntes: rebind e troca de
@@ -4105,6 +6203,11 @@ export default function App() {
   useEffect(() => {
     void setAppMenu(buildMenuSpec(t, bindings)).catch(() => {});
   }, [t, bindings, i18n.language]);
+
+  // O botão "Negar" do aviso do sistema segue o idioma do app.
+  useEffect(() => {
+    void setNotificationDenyLabel(t("notifyDenyAction")).catch(() => {});
+  }, [t, i18n.language]);
 
   useEffect(() => {
     let disposed = false;
@@ -4114,7 +6217,11 @@ export default function App() {
         runMenuExtra(id);
         return;
       }
-      if ((KEY_ACTIONS as string[]).includes(id)) runAction(id as KeyAction);
+      if (!(KEY_ACTIONS as string[]).includes(id)) return;
+      // No macOS o acelerador do menu (⌘W, ⌘T…) chega por aqui, não pelo
+      // keydown: com o Orbit aberto vale a mesma regra do teclado.
+      if (orbitOpen && !allowedUnderOrbit(id as KeyAction)) return;
+      runAction(id as KeyAction);
     }).then((un) => {
       if (disposed) un();
       else unlisten = un;
@@ -4123,11 +6230,53 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [runAction, runMenuExtra]);
+  }, [runAction, runMenuExtra, orbitOpen]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (captureState.active) return;
+      // Orbit aberto: o teclado é dele (o xterm do nó, os campos, o canvas).
+      // Atalho do app que mexeria na grade escondida embaixo não age nem
+      // consome a tecla.
+      if (orbitOpen) {
+        const combo = comboOf(e);
+        const action = combo
+          ? (Object.keys(bindings) as KeyAction[]).find((a) => bindings[a] === combo)
+          : undefined;
+        // Blocos marcados no nó Terminal: ⌘C copia e Esc limpa, como na grade.
+        const pick = blockPickRef.current;
+        const pickTerm = pick ? getTerm(pick.session) : undefined;
+        const selection = window.getSelection();
+        const pickKey = orbitPickKey({
+          key: e.key,
+          isCopy: action === "copy",
+          pickSession: pick?.session ?? null,
+          attached: (id) => Boolean(orbitPanesRef.current[id]),
+          inTextField: inTextField(document.activeElement),
+          textSelected:
+            (selection !== null && !selection.isCollapsed) ||
+            (isTermFocused(pickTerm) && (pickTerm?.term.hasSelection() ?? false)),
+        });
+        if (pick && pickKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.repeat) return;
+          if (pickKey === "clear") {
+            setBlockPick(null);
+            return;
+          }
+          const chosen = pickedBlocks(pick.selection, blocksRef.current[pick.session] ?? []);
+          if (chosen.length > 0) {
+            void writeClipboardText(blocksMarkdown(chosen)).catch(() => {});
+          }
+          return;
+        }
+        if (!action || !allowedUnderOrbit(action)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) runAction(action);
+        return;
+      }
       // Esc só sai da seleção de blocos quando o teclado não é de um campo:
       // com o foco na caixa de comando, Esc é dela — fecha a sugestão.
       if (
@@ -4154,6 +6303,22 @@ export default function App() {
       }
       const combo = comboOf(e);
       if (!combo) return;
+      // ⌘[ é "voltar de aba" — menos dentro do editor de código, onde é do
+      // CodeMirror (desindentar); lá o voltar é ⌘⌥←.
+      const backRoute = tabBackRoute(
+        combo,
+        bindings,
+        Boolean((document.activeElement as HTMLElement | null)?.closest?.(".cm-editor")),
+      );
+      if (backRoute === "native") return;
+      // ⌘⇧↩ na caixa de prompt é dela (quebra a linha), não maximizar.
+      if (paneZoomRoute(combo, bindings, richInputFocused.current) === "native") return;
+      if (backRoute === "back") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) void backTab().catch(() => {});
+        return;
+      }
       const action = (Object.keys(bindings) as KeyAction[]).find(
         (a) => bindings[a] === combo,
       );
@@ -4192,6 +6357,22 @@ export default function App() {
           setSearchOpen((v) => !v);
           return;
         }
+        if (action === "paste") {
+          const active = document.activeElement;
+          const route = pasteKeyRoute({
+            termFocused: focused,
+            focusIdle: !active || active === document.body,
+            termShown: Boolean(entry?.term.element?.offsetParent),
+          });
+          if (!entry || !activeId || route === "native") return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.repeat) return;
+          suppressNativePaste();
+          if (!focused && !ownsLineRef.current[activeId]) entry.term.focus();
+          void pasteFromClipboard();
+          return;
+        }
         if (!entry || !focused) return;
         if (action === "copy") {
           if (!entry.term.hasSelection()) return;
@@ -4204,12 +6385,7 @@ export default function App() {
         e.preventDefault();
         e.stopPropagation();
         if (e.repeat) return;
-        if (action === "selectAll") {
-          entry.term.selectAll();
-        } else {
-          suppressNativePaste();
-          void pasteFromClipboard();
-        }
+        if (action === "selectAll") entry.term.selectAll();
         return;
       }
       if (action) {
@@ -4248,6 +6424,7 @@ export default function App() {
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [
+    orbitOpen,
     activeId,
     searchOpen,
     pasteFromClipboard,
@@ -4258,6 +6435,9 @@ export default function App() {
   ]);
 
   const open = sidebar === "open";
+  const agentQueueOpen =
+    activeWorkspace?.side_view === "agent-queue" ||
+    !!activeWorkspace?.side_view?.startsWith("agents:");
 
   const worktreeSessionOf = (w: Workspace): Session | null => {
     for (const tab of w.tabs) {
@@ -4270,125 +6450,370 @@ export default function App() {
     return null;
   };
 
+  /** Cor de um grupo manual: a do grupo de hosts de mesmo nome, se houver;
+   *  senão a da primeira sessão colorida dele. Sem nenhuma, neutro. */
+  const groupColor = (name: string): string | null =>
+    hostGroups.find((g) => g.name === name)?.color ??
+    layout.workspaces.find((w) => w.group === name && w.color)?.color ??
+    null;
+
+  // Menu ⋯ da sessão no quadro SessionMenu: seção "Sessão"; Cor e grupo em
+  // submenu (cores em grade, grupos com o quadradinho de cor, Novo grupo…).
   const renderWorkspaceMenuItems = (
     w: Workspace,
     branch: string | undefined,
     M: MenuParts,
   ) => (
     <>
+      <div className="px-3 pb-1 pt-2 text-[11px] font-semibold uppercase leading-4 tracking-[0.04em] text-tyba-text-faint">
+        {t("menuSession")}
+      </div>
       <M.Item
-        className="text-xs"
         onSelect={() => setPrompt({ kind: "rename", ws: w })}
       >
-        {t("renameSession")}
+        <TextT size={18} className="shrink-0" />
+        {t("menuRename")}
       </M.Item>
-      {worktreeSessionOf(w) && (
-        <M.Item
-          className="text-xs"
-          onSelect={() => {
-            const target = worktreeSessionOf(w);
-            if (target) void openDiffTab(target.id).catch(() => {});
-          }}
-        >
-          {t("diffReviewAction")}
-        </M.Item>
-      )}
       <M.Sub>
-        <M.SubTrigger className="text-xs">{t("groupSession")}</M.SubTrigger>
-        <M.SubContent className="w-44">
-          {groupNames.map((name) => (
-            <M.Item
-              key={name}
-              className="text-xs"
-              onSelect={() =>
-                void setWorkspaceGroup(w.id, w.group === name ? null : name)
-              }
-            >
-              <span className="min-w-0 flex-1 truncate">{name}</span>
-              {w.group === name && (
-                <Check size={11} weight="bold" className="text-tyba-green" />
-              )}
-            </M.Item>
-          ))}
-          {groupNames.length > 0 && <M.Separator />}
+        <M.SubTrigger>
+          <FolderSimple size={18} className="shrink-0" />
+          {t("menuColorGroup")}
+        </M.SubTrigger>
+        <M.SubContent className="flex w-[220px] flex-col gap-0.5 p-2">
+          <div className="px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-tyba-text-faint">
+            {t("menuColor")}
+          </div>
+          {/* As seis do quadro, numa linha e na ordem dele: sem cor, azul,
+              amarelo, verde, vermelho e violeta. Ciano e magenta, que no
+              claro repetem o azul e o vermelho, só aparecem fora dele. */}
+          <div className="grid grid-cols-6 gap-2 px-2.5 pb-2 pt-1">
+            <button
+              aria-label={t("noColor")}
+              title={t("noColor")}
+              onClick={() => void setWorkspaceColor(w.id, null)}
+              className={`size-[22px] rounded-[7px] bg-tyba-raised ${
+                !w.color
+                  ? "shadow-[0_0_0_2px_var(--tyba-paper-solid),0_0_0_4px_var(--tyba-blue)]"
+                  : "shadow-[inset_0_0_0_1px_var(--tyba-mk-swatch-line,var(--tyba-border-strong))]"
+              }`}
+            />
+            {SESSION_COLORS.map((c) => (
+              <button
+                key={c}
+                aria-label={c}
+                title={c}
+                onClick={() => void setWorkspaceColor(w.id, c)}
+                className={`size-[22px] rounded-[7px] ${
+                  LIGHT_REPEATED_COLORS.has(c) ? "tyba-mk-hide" : ""
+                } ${
+                  w.color === c
+                    ? "shadow-[0_0_0_2px_var(--tyba-paper-solid),0_0_0_4px_var(--tyba-blue)]"
+                    : "shadow-[inset_0_0_0_1px_var(--tyba-mk-swatch-line,var(--tyba-line))]"
+                }`}
+                style={{ background: colorFill(c) }}
+              />
+            ))}
+          </div>
+          <div className="px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-tyba-text-faint">
+            {t("menuMoveToGroup")}
+          </div>
+          {groupNames.map((name) => {
+            const color = groupColor(name);
+            return (
+              <M.Item
+                key={name}
+                className={`h-[34px] gap-2.5 px-2.5 text-[13.5px] ${
+                  w.group === name ? "tyba-pill-on font-semibold" : ""
+                }`}
+                onSelect={() =>
+                  void setWorkspaceGroup(w.id, w.group === name ? null : name)
+                }
+              >
+                <span
+                  aria-hidden
+                  className={`size-2 shrink-0 rounded-[3px] ${color ? "" : "bg-tyba-text-faint"}`}
+                  style={color ? { background: colorFill(color) } : undefined}
+                />
+                <span className="min-w-0 flex-1 truncate">{name}</span>
+              </M.Item>
+            );
+          })}
           <M.Item
-            className="text-xs"
+            className="h-[34px] gap-2.5 px-2.5 text-[13.5px]"
             onSelect={() => setPrompt({ kind: "group", ws: w })}
           >
-            <Plus size={11} weight="bold" />
+            <Plus size={15} className="shrink-0" />
             {t("newGroup")}
           </M.Item>
         </M.SubContent>
       </M.Sub>
       {w.group && (
         <M.Item
-          className="text-xs"
+          
           onSelect={() => void setWorkspaceGroup(w.id, null)}
         >
-          {t("removeFromGroup")}
+          <ArrowBendUpLeft size={18} className="shrink-0" />
+          {t("menuLeaveGroup")}
+        </M.Item>
+      )}
+      {/* Divide o painel ativo, a mesma ação do atalho e da paleta: por isso
+          só aparece no menu da sessão que está na tela. */}
+      {w.id === layout.active_workspace && activeTab?.active_pane && (
+        <M.Item
+          
+          onSelect={() => void splitActive("v")}
+        >
+          <Columns size={18} className="shrink-0" />
+          {t("splitRight")}
+          <Shortcut combo={bindings.splitRight} className="ml-auto" />
         </M.Item>
       )}
       <M.Separator />
       {branch && (
-        <M.Item className="text-xs" onSelect={() => copyText(branch)}>
+        <M.Item onSelect={() => copyText(branch)}>
+          <Copy size={18} className="shrink-0" />
           {t("copyBranch")}
         </M.Item>
       )}
       {w.repo_root && (
         <M.Item
-          className="text-xs"
+          
           onSelect={() => copyText(w.repo_root as string)}
         >
-          {t("copyDir")}
+          <FolderSimple size={18} className="shrink-0" />
+          {t("menuCopyDir")}
         </M.Item>
       )}
-      {(branch || w.repo_root) && <M.Separator />}
-      <div className="flex items-center gap-1.5 px-2 py-1.5">
-        <button
-          aria-label={t("noColor")}
-          onClick={() => void setWorkspaceColor(w.id, null)}
-          className={`flex size-4 items-center justify-center rounded-full border text-tyba-text-faint ${
-            !w.color ? "border-tyba-text-muted" : "border-tyba-border-strong"
-          }`}
-        >
-          <Prohibit size={10} />
-        </button>
-        {SESSION_COLORS.map((c) => (
-          <button
-            key={c}
-            aria-label={c}
-            onClick={() => void setWorkspaceColor(w.id, c)}
-            className={`size-4 rounded-full border ${
-              w.color === c ? "border-tyba-text" : "border-transparent"
-            }`}
-            style={{ background: `var(--tyba-${c})` }}
-          />
-        ))}
-      </div>
-      <M.Separator />
       <M.Item
-        className="text-xs"
         onSelect={() => toggleWorkspaceDetails(w.id)}
       >
+        {detailsFor(w.id) ? (
+          <EyeSlash size={18} className="shrink-0" />
+        ) : (
+          <Eye size={18} className="shrink-0" />
+        )}
         {detailsFor(w.id) ? t("detailsHide") : t("detailsShow")}
       </M.Item>
+      {worktreeSessionOf(w) && (
+        <M.Item
+          
+          onSelect={() => {
+            const target = worktreeSessionOf(w);
+            if (target) void openDiffContentTab(target.id).catch(() => {});
+          }}
+        >
+          <GithubLogo size={18} className="shrink-0" />
+          {t("diffReviewAction")}
+        </M.Item>
+      )}
       <M.Separator />
-      <M.Item
-        className="text-xs text-tyba-red focus:text-tyba-red"
-        onSelect={() => void killWorkspace(w.id)}
-      >
-        <X size={12} weight="bold" />
+      <M.Item variant="destructive" onSelect={() => void killWorkspace(w.id)}>
+        <Trash size={18} className="shrink-0" />
         {t("killSession")}
       </M.Item>
     </>
   );
+
+  /** O ponto de estado de um workspace (regra em `lib/sessionCard`): o do
+   *  ícone da sessão e, somado, o do cabeçalho do grupo. */
+  const workspaceDotOf = (w: Workspace) => {
+    if (isConfigWorkspace(w) || isWorktreesWorkspace(w)) return "idle" as const;
+    const sessionsOf = new Set(
+      w.tabs.flatMap((tab) => (tab.root ? leafSessions(tab.root) : [])),
+    );
+    return sessionDot({
+      approvals: approvals.filter((a) => sessionsOf.has(a.session_id)).length,
+      agentRank: workspaceAgentStatus(w)?.visual.rank ?? null,
+      commandRunning: workspaceCommand(w) != null,
+    });
+  };
+
+  // De onde branch e diff de uma linha vêm (regra 23) — a decisão mora em
+  // `sidebarChips`, testada; aqui só se junta o estado.
+  const workspaceChipsOf = (w: Workspace) => {
+    const gitDir = workspaceGitDir(w);
+    const snapshot = gitDir ? snapshotForDir(repoSnapshots, gitDir) : undefined;
+    const remoteSessionId =
+      isConfigWorkspace(w) || isWorktreesWorkspace(w) ? null : workspaceRemoteSessionId(w);
+    return sidebarChips({
+      remote: remoteSessionId !== null,
+      showStatus: showGitStatus,
+      chips: remoteSessionId ? remoteChips[remoteSessionId] : undefined,
+      local: { branch: snapshot?.branch, status: snapshot?.status },
+    });
+  };
+
+  // O agente digitado no pane (palpite de tela ou sonda de processo) também
+  // dá o logo e o nome da linha, não só o lançado pelo TYBA.
+  const workspaceAgentNameOf = (w: Workspace): string | null => {
+    if (isConfigWorkspace(w) || isWorktreesWorkspace(w)) return null;
+    const agentStatus = workspaceAgentStatus(w);
+    return (
+      workspaceAgent(w) ??
+      (agentStatus?.observed ? agentLabelOf(agentStatus.observed.agent) : null) ??
+      agentFromCommand(workspaceCommand(w))
+    );
+  };
+
+  /** O que a linha mostra, no formato dos chips de filtro (quadro SidebarFiltros). */
+  const workspaceFacetsOf = (w: Workspace): SessionFacets => {
+    const ids = w.tabs.flatMap((tab) => (tab.root ? leafSessions(tab.root) : []));
+    const allExited =
+      ids.length > 0 && ids.every((id) => sessionById.get(id)?.status.state === "exited");
+    return {
+      agent: workspaceAgentNameOf(w),
+      branch: workspaceChipsOf(w).branch ?? null,
+      folder: workspaceCwd(w) ?? w.repo_root ?? null,
+      state: sessionFilterState(workspaceDotOf(w), allExited),
+    };
+  };
+
+  // Os chips filtram o que a busca por texto deixou (E entre todos); os
+  // valores de cada menu saem dessas mesmas linhas.
+  // A busca por texto vale só para a lista aberta: o trilho (fechada) lista
+  // todas, como com os filtros do funil — filtrado, ele esconderia sessões
+  // sem sinal nenhum.
+  const searchedGroups = searchSidebarGroups(sidebarGroups, sessionQuery);
+  const searchedRows = searchedGroups.flatMap((g) => g.list);
+  const facetsById = new Map(searchedRows.map((w) => [w.id, workspaceFacetsOf(w)]));
+  const activeFilters = activeSessionFilterCount(sessionFilters);
+  const visibleGroups =
+    activeFilters === 0
+      ? searchedGroups
+      : searchedGroups
+          .map((g) => ({
+            ...g,
+            list: g.list.filter((w) => {
+              const facets = facetsById.get(w.id);
+              return facets
+                ? showsInFilteredList(facets, sessionFilters, w.id === layout.active_workspace)
+                : false;
+            }),
+          }))
+          .filter((g) => g.list.length > 0);
+  const visibleRowCount = visibleGroups.reduce((n, g) => n + g.list.length, 0);
+
+  // Funil da busca (quadro SidebarFiltrosV2, F1): nenhum chip parado; o
+  // funil abre o menu e só o filtro aceso vira chip, com o X que o tira.
+  const folderLabels = folderFilterLabels(
+    [...facetsById.values()].flatMap((f) => (f.folder ? [f.folder] : [])),
+  );
+  const filterLabelOf = (key: SessionFilterKey, v: string) =>
+    key === "state"
+      ? t(`sessionFilterState_${v}`)
+      : key === "folder"
+        ? (folderLabels.get(v) ?? basename(v))
+        : v;
+  const filterValuesOf = (key: SessionFilterKey) =>
+    key === "state"
+      ? [...SESSION_FILTER_STATES]
+      : sessionFilterValues([...facetsById.values()], key);
+  const removeFilter = (key: SessionFilterKey) =>
+    setSessionFilters((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+
+  /** Os valores de uma chave no menu do funil, com ✓ no escolhido. */
+  const renderFilterOptions = (key: SessionFilterKey, icon?: React.ReactNode) =>
+    filterValuesOf(key).map((v) => {
+      const on = sessionFilters[key] === v;
+      return (
+        <DropdownMenuItem
+          key={v}
+          onSelect={() => setSessionFilters((prev) => toggleSessionFilter(prev, key, v))}
+          title={filterLabelOf(key, v)}
+          className={on ? "bg-[var(--tyba-glass-active)]" : undefined}
+        >
+          {icon}
+          <span className="min-w-0 truncate">{filterLabelOf(key, v)}</span>
+          {on && <Check className="ml-auto text-tyba-blue" />}
+        </DropdownMenuItem>
+      );
+    });
+
+  /** Branch e Pasta: um item com "…" que abre os valores ao lado. */
+  const renderFilterSub = (key: "branch" | "folder", icon: React.ReactNode) => (
+    <DropdownMenuSub>
+      <DropdownMenuSubTrigger disabled={filterValuesOf(key).length === 0}>
+        {icon}
+        <span>{t(`sessionFilter_${key}`)}…</span>
+      </DropdownMenuSubTrigger>
+      <DropdownMenuSubContent className="w-[180px]">
+        {renderFilterOptions(key)}
+      </DropdownMenuSubContent>
+    </DropdownMenuSub>
+  );
+
+  const renderFilterMenu = () => (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          aria-label={t("sessionFilterMenu")}
+          title={t("sessionFilterMenu")}
+          className={`relative grid size-[30px] shrink-0 place-items-center rounded-[8px] outline-none focus-visible:outline-2 focus-visible:outline-ring ${
+            activeFilters > 0
+              ? "bg-[var(--tyba-brand-soft,color-mix(in_oklab,var(--tyba-blue)_10%,transparent))] text-tyba-blue"
+              : "text-tyba-text-muted hover:text-tyba-text"
+          }`}
+        >
+          <Funnel size={16} />
+          {activeFilters > 0 && (
+            <span className="absolute top-0.5 right-0.5 h-3.5 min-w-3.5 rounded-full bg-tyba-blue px-[3px] text-center text-[10px] leading-[14px] text-white">
+              {activeFilters}
+            </span>
+          )}
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-[220px]">
+        {filterValuesOf("agent").length > 0 && (
+          <DropdownMenuLabel>{t("sessionFilter_agent")}</DropdownMenuLabel>
+        )}
+        {renderFilterOptions("agent", <Sparkle />)}
+        <DropdownMenuLabel>{t("sessionFilter_state")}</DropdownMenuLabel>
+        {renderFilterOptions("state")}
+        <DropdownMenuLabel>
+          {t("sessionFilter_branch")} · {t("sessionFilter_folder")}
+        </DropdownMenuLabel>
+        {renderFilterSub("branch", <Tag />)}
+        {renderFilterSub("folder", <FolderSimple />)}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+
+  /** O filtro aceso vira chip sob a busca: rótulo, valor em negrito e X. */
+  const renderActiveFilterChip = (key: SessionFilterKey) => {
+    const value = sessionFilters[key];
+    if (value === undefined) return null;
+    const label = t(`sessionFilter_${key}`);
+    const valueLabel = filterLabelOf(key, value);
+    return (
+      <FilterChip
+        key={key}
+        label={label}
+        active
+        value={<span className="inline-block max-w-[96px] truncate align-bottom">{valueLabel}</span>}
+        title={`${label} ${valueLabel}`}
+        aria-label={t("sessionFilterActiveLabel", { label, value: valueLabel })}
+        // Pelo teclado, Backspace/Delete no chip aceso tira o filtro.
+        onKeyDown={(e) => {
+          if (isRemoveFilterKey(e.key)) {
+            e.preventDefault();
+            removeFilter(key);
+          }
+        }}
+        onRemove={() => removeFilter(key)}
+      />
+    );
+  };
 
   const renderWorkspace = (w: Workspace) => {
     const isActive = w.id === layout.active_workspace;
     const isConfig = isConfigWorkspace(w);
     const isWtView = isWorktreesWorkspace(w);
     const showDetails = open && detailsFor(w.id) && !isConfig && !isWtView;
-    const gitDir = workspaceGitDir(w);
     const sshHost = workspaceSshHost(w);
     const displayDir = workspaceCwd(w) ?? w.repo_root;
     // Nome automático segue o cwd vivo (cd troca o contexto da sessão);
@@ -4398,145 +6823,114 @@ export default function App() {
       : displayDir
         ? basename(displayDir)
         : w.name;
-    const snapshot = gitDir ? snapshotForDir(repoSnapshots, gitDir) : undefined;
-    // De onde branch e diff desta linha vêm (regra 23) — a decisão mora em
-    // `sidebarChips`, testada; aqui só se junta o estado.
-    const remoteSessionId =
-      isConfig || isWtView ? null : workspaceRemoteSessionId(w);
-    const chips = sidebarChips({
-      remote: remoteSessionId !== null,
-      showStatus: showGitStatus,
-      chips: remoteSessionId ? remoteChips[remoteSessionId] : undefined,
-      local: { branch: snapshot?.branch, status: snapshot?.status },
-    });
+    const chips = workspaceChipsOf(w);
     const branch = chips.branch ?? undefined;
     const gitStatus = chips.status;
-    const runner = isConfig || isWtView ? null : workspaceAgent(w);
     const runningCmd = isConfig || isWtView ? null : workspaceCommand(w);
-    const hoverAgent = runner ?? agentFromCommand(runningCmd);
     const agentStatus = isConfig || isWtView ? null : workspaceAgentStatus(w);
+    const hoverAgent = workspaceAgentNameOf(w);
+    const agentLabel = agentStatus ? t(agentStatus.visual.labelKey) : null;
     const agentDetail = (() => {
       if (!agentStatus) return null;
-      const label = t(agentStatus.visual.labelKey);
-      // Observado não tem `hint` nem `reason`: o que a tela diz é o estado, e
-      // mais nada. O nome do agente é o que orienta — sem ele a linha diria
-      // "sem sinal" sem dizer de quem.
-      if (agentStatus.observed) {
-        return `${agentStatus.observed.agent} · ${label}`;
-      }
+      // Quadro: "claude rodando" — o nome já vem do `hoverAgent`; aqui o estado.
+      // O do hook do servidor (aba de host): o rótulo do local, sem o shell.
+      if (agentStatus.observed || agentStatus.remote) return agentLabel;
       const status = agentStatus.session.status;
-      if (status.state === "awaiting_input" && status.hint) {
-        return `${label}: ${status.hint}`;
-      }
-      if (status.state === "failed") return `${label}: ${status.reason}`;
-      if (status.state === "running") return runningCmd ?? label;
-      return label;
+      if (status.state === "awaiting_input" && status.hint) return status.hint;
+      if (status.state === "failed") return status.reason;
+      if (status.state === "running" && runningCmd) return runningCmd;
+      return hoverAgent ?? agentLabel;
     })();
-    const turnEndedUnseen =
-      agentStatus?.session.attention === true &&
-      agentStatus.session.status.state === "idle";
+    // Linha de estado do quadro ("claude em andamento"): quem é e o que faz;
+    // a pergunta pendente ou o motivo da falha no lugar do estado quando há.
+    const agentLine = agentStatus
+      ? [
+          hoverAgent,
+          agentDetail && agentDetail !== hoverAgent ? agentDetail : agentLabel,
+        ]
+          .filter(Boolean)
+          .join(" ")
+      : null;
+    const workspaceSessions = new Set(
+      w.tabs.flatMap((tab) => (tab.root ? leafSessions(tab.root) : [])),
+    );
+    const ports = workspacePorts(sessionPorts, workspaceSessions);
+    const portsChip = chipText(ports);
+    const dot = workspaceDotOf(w);
+    // O ponto do ícone (quadro: `sdot`): pedir alguém vence; depois o estado
+    // do agente; um comando rodando numa sessão sem agente.
+    const iconDot =
+      isConfig || isWtView
+        ? null
+        : dot === "attention"
+          ? SESSION_DOT_CLASS.attention
+          : agentStatus
+            ? agentStatus.visual.dotClass
+            : dot === "running"
+              ? SESSION_DOT_CLASS.running
+              : null;
     const workspaceButton = (
       <button
         key={w.id}
         onClick={() => void activateWorkspace(w.id)}
         style={
-          w.color
+          w.color && !isActive
             ? {
-                background: `color-mix(in srgb, var(--tyba-${w.color}) ${
-                  isActive ? 14 : 8
-                }%, transparent)`,
+                background: `color-mix(in srgb, var(--tyba-${w.color}) 8%, transparent)`,
               }
             : undefined
         }
-        className={`group relative flex shrink-0 items-center gap-2 rounded-[4px] text-[13px] transition-colors ${
-          showDetails ? "h-[3.75rem]" : "h-8"
-        } ${open ? "px-2" : "justify-center px-0"} ${
+        // Item do quadro Sidebar (`mk-sb-item ses`): ícone, nome e a linha de
+        // estado embaixo; o ativo é o cartão branco do Muriki.
+        className={`group relative flex shrink-0 gap-3 overflow-hidden rounded-[8px] text-[14px] transition-colors ${
+          open ? "items-start px-3 py-2" : "h-9 items-center justify-center px-0"
+        } ${
           isActive
-            ? `text-tyba-text ${w.color ? "" : "bg-tyba-text/[.05]"}`
-            : "text-tyba-text-faint hover:bg-tyba-text/[.03] hover:text-tyba-text-muted"
+            ? "tyba-pill-on font-semibold text-tyba-text"
+            : "text-tyba-text-muted hover:bg-tyba-raised/50 hover:text-tyba-text"
         }`}
       >
-        {isActive && (
-          <span
-            className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-full"
-            style={{
-              background: w.color
-                ? `var(--tyba-${w.color})`
-                : "var(--tyba-gradient-soft)",
-            }}
-          />
-        )}
-        <span className="relative shrink-0">
+        <span className={`relative inline-flex shrink-0 ${open ? "mt-px" : ""}`}>
           {isWtView ? (
-            <SquaresFour
-              size={16}
-              className={
-                isActive
-                  ? "shrink-0 text-tyba-text [filter:drop-shadow(0_0_6px_rgba(255,255,255,.2))]"
-                  : "shrink-0"
-              }
-            />
+            <SquaresFour size={18} className="shrink-0" />
           ) : isConfig ? (
-            <GearSix
-              size={16}
-              className={
-                isActive
-                  ? "shrink-0 text-tyba-text [filter:drop-shadow(0_0_6px_rgba(255,255,255,.2))]"
-                  : "shrink-0"
-              }
-            />
+            <GearSix size={18} className="shrink-0" />
           ) : w.kind === "docker" ? (
             <DockerIcon
-              size={16}
+              size={18}
               style={w.color ? { color: `var(--tyba-${w.color})` } : undefined}
-              className={
-                isActive
-                  ? `shrink-0 ${w.color ? "" : "text-tyba-cyan"} [filter:drop-shadow(0_0_6px_rgba(45,212,191,.35))]`
-                  : "shrink-0"
-              }
+              className={`shrink-0 ${isActive && !w.color ? "text-tyba-cyan" : ""}`}
             />
           ) : hoverAgent ? (
-            agentGlyph(hoverAgent)
+            agentGlyph(hoverAgent, 18)
           ) : (
-            <TerminalWindow
-              size={16}
+            <ShellGlyph
+              size={18}
               style={w.color ? { color: `var(--tyba-${w.color})` } : undefined}
-              className={
-                isActive
-                  ? `shrink-0 ${w.color ? "" : "text-tyba-green"} [filter:drop-shadow(0_0_6px_rgba(124,197,68,.35))]`
-                  : "shrink-0"
-              }
+              className={isActive && !w.color ? "text-tyba-text" : undefined}
             />
           )}
-          {agentStatus && (
+          {iconDot && (
             <span
-              aria-hidden
-              title={t(agentStatus.visual.labelKey)}
-              className={`absolute -right-0.5 -top-0.5 size-1.5 rounded-full ${agentStatus.visual.dotClass}`}
+              role="img"
+              aria-label={t(SESSION_DOT_LABEL_KEY[dot])}
+              title={agentLabel ?? t(SESSION_DOT_LABEL_KEY[dot])}
+              className={`tyba-sdot absolute -right-[3px] -top-0.5 size-[7px] rounded-full shadow-[0_0_0_2px_var(--tyba-paper-solid)] ${iconDot}`}
             />
           )}
         </span>
         {open && (
           <>
-            <span className="flex min-w-0 flex-1 flex-col items-start gap-1">
-              <span className="flex w-full items-center gap-1.5">
-                <span className="min-w-0 flex-1 truncate text-left leading-none">
-                  {isConfig
-                    ? t("settings")
-                    : isWtView
-                      ? t("workspaceView")
-                      : displayName}
-                </span>
-                {turnEndedUnseen && (
-                  <span
-                    aria-hidden
-                    title={t("sessionFinished")}
-                    className="size-1.5 shrink-0 rounded-full bg-tyba-green"
-                  />
-                )}
+            <span className="flex min-w-0 flex-1 flex-col items-start">
+              <span className="w-full truncate text-left leading-[var(--tyba-mk-ses-lh,22px)]">
+                {isConfig
+                  ? t("settings")
+                  : isWtView
+                    ? t("workspaceView")
+                    : displayName}
               </span>
               {showDetails && (
-                <span className="w-full truncate text-left font-mono text-[10px] leading-none text-tyba-text-faint">
+                <span className="w-full truncate text-left font-mono text-[10.5px] font-medium leading-[15px] text-tyba-text-faint">
                   {sshHost
                     ? sshHost
                     : displayDir
@@ -4544,70 +6938,84 @@ export default function App() {
                       : "~"}
                 </span>
               )}
-              {showDetails && (
-                <span className="flex w-full items-center gap-1.5">
-                  {agentStatus && agentDetail ? (
-                    <span className="flex min-w-0 items-center gap-1">
+              {!isConfig && !isWtView && (agentLine || runningCmd || branch || showDetails) && (
+                <span className="flex w-full min-w-0 items-center gap-1.5 font-mono text-[10.5px] font-medium leading-4">
+                  {agentStatus && agentLine ? (
+                    <span
+                      className={`flex min-w-0 items-center gap-1.5 ${agentStatus.visual.textClass}`}
+                      title={agentLabel ?? undefined}
+                    >
                       <span
-                        className={`size-1 shrink-0 rounded-full ${agentStatus.visual.dotClass}`}
+                        aria-hidden
+                        className={`size-[7px] shrink-0 rounded-full ${agentStatus.visual.dotClass}`}
                       />
-                      <span
-                        className={`min-w-0 truncate font-mono text-[10px] leading-none ${agentStatus.visual.textClass}`}
-                      >
-                        {agentDetail}
+                      <span className="min-w-0 truncate">
+                        {agentLine}
+                        {/* S3d: o último estado fica com a conexão fora do ar. */}
+                        {agentStatus.remote &&
+                          (agentStatus.session.connection === "reconnecting" ||
+                            agentStatus.session.connection === "dropped") && (
+                            <span className="text-tyba-text-faint">
+                              {` · ${t("remoteNoConnection")}`}
+                            </span>
+                          )}
                       </span>
                     </span>
                   ) : runningCmd ? (
-                    <span className="flex min-w-0 items-center gap-1">
-                      <span className="size-1 shrink-0 rounded-full bg-tyba-green [box-shadow:var(--tyba-glow-green)] motion-safe:animate-pulse" />
-                      <span className="min-w-0 truncate font-mono text-[10px] leading-none text-tyba-text-muted">
-                        {runningCmd}
-                      </span>
+                    <span className="min-w-0 truncate text-tyba-text-muted">
+                      {runningCmd}
+                    </span>
+                  ) : branch ? (
+                    // A branch cede a linha quando há agente ou comando: os
+                    // dois lado a lado truncavam e nenhum ficava legível.
+                    <span title={branch} className="min-w-0 truncate text-tyba-text-muted">
+                      ⎇ {branch}
                     </span>
                   ) : null}
-                  {/* A branch cede a linha quando há agente. Os dois cabiam em
-                      teoria e truncavam na prática — medido: `em and…` e
-                      `feat/mcp-…` lado a lado, nenhum dos dois legível. O que
-                      muda e urge é o estado; a branch é estável e está no
-                      cabeçalho. E o texto completo do estado vive no painel. */}
-                  {branch && !agentDetail && !runningCmd && (
-                    <span
-                      title={branch}
-                      className="flex min-w-0 items-center gap-0.5 font-mono text-[10px] leading-none text-tyba-text-faint"
-                    >
-                      <GitBranch size={9} className="shrink-0" />
-                      <span className="truncate">{branch}</span>
-                    </span>
-                  )}
-                  {(gitStatus?.dirty || chips.remoteChanged != null) && (
+                  {showDetails && (gitStatus?.dirty || chips.remoteChanged != null) && (
                     <span
                       title={
                         gitStatus?.dirty
                           ? t("gitChanges", { count: gitStatus.changed })
                           : t("toolbarRemoteDiff")
                       }
-                      className="flex shrink-0 items-center gap-1 rounded-[3px] bg-tyba-amber-tint px-1 py-px"
+                      className="flex shrink-0 items-center gap-1"
                     >
-                      <span className="size-1 shrink-0 rounded-full bg-tyba-amber" />
+                      <span className="size-1.5 shrink-0 rounded-full bg-tyba-amber-fill" />
                       {gitStatus?.dirty ? (
-                        <DiffStat status={gitStatus} />
+                        <DiffStat status={gitStatus} size="lg" />
                       ) : (
                         // O servidor responde só quantos arquivos mudaram
-                        // (regra 24): sem linhas somadas nem removidas, o
-                        // número sozinho é exatamente o que o `DiffStat` já
+                        // (regra 24): o número sozinho é o que o `DiffStat`
                         // desenha quando não há linhas a mostrar.
-                        <span className="font-mono text-[9px] leading-none text-tyba-amber">
+                        <span className="leading-none text-tyba-amber">
                           {chips.remoteChanged}
                         </span>
                       )}
                     </span>
                   )}
+                  {/* As portas que os processos desta sessão abriram
+                      (Serviços e portas), discretas no fim da linha. */}
+                  {showDetails && portsChip && (
+                    <span
+                      title={t("servicesChip", { ports: ports.map((p) => `:${p}`).join(" ") })}
+                      className="ml-auto flex shrink-0 items-center gap-1 leading-none text-tyba-text-faint"
+                    >
+                      <span aria-hidden className="size-1 shrink-0 rounded-full bg-tyba-green-fill" />
+                      {portsChip}
+                    </span>
+                  )}
                 </span>
               )}
             </span>
-            {!isConfig && (
-              <span className="font-mono text-[10px] text-tyba-text-faint">
-                {w.tabs.length > 0 ? w.tabs.length : ""}
+            {!isConfig && !isWtView && w.tabs.length > 1 && (
+              <span
+                title={t("sessionPanes", { count: w.tabs.length })}
+                className={`mt-[3px] shrink-0 font-mono text-[10.5px] font-medium text-tyba-text-faint ${
+                  menuWorkspace === w.id ? "hidden" : "group-hover:hidden"
+                }`}
+              >
+                {w.tabs.length}
               </span>
             )}
             {!isConfig && (
@@ -4619,12 +7027,14 @@ export default function App() {
                   role="button"
                   aria-label={t("sessionOptions")}
                   onClick={(e) => e.stopPropagation()}
-                  className="rounded-[3px] text-tyba-text-faint opacity-0 transition-opacity hover:text-tyba-text group-hover:opacity-100"
+                  className={`mt-[3px] rounded-[3px] text-tyba-text-faint hover:text-tyba-text ${
+                    menuWorkspace === w.id ? "" : "hidden group-hover:block"
+                  }`}
                 >
-                  <DotsThree size={14} weight="bold" />
+                  <DotsThree size={16} weight="bold" />
                 </span>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-52">
+              <DropdownMenuContent align="start" className="w-[248px]">
                 {renderWorkspaceMenuItems(w, branch, DROPDOWN_MENU_PARTS)}
               </DropdownMenuContent>
             </DropdownMenu>
@@ -4645,14 +7055,14 @@ export default function App() {
             <ContextMenuTrigger asChild>
               <HoverCardTrigger asChild>{workspaceButton}</HoverCardTrigger>
             </ContextMenuTrigger>
-            <ContextMenuContent className="w-52">
+            <ContextMenuContent className="w-[248px]">
               {renderWorkspaceMenuItems(w, branch, CONTEXT_MENU_PARTS)}
             </ContextMenuContent>
           </ContextMenu>
           {menuWorkspace !== w.id && (
             <SessionHoverCard
               name={displayName}
-              path={workspaceCwd(w) ?? w.repo_root}
+              path={sshHost ?? workspaceCwd(w) ?? w.repo_root}
               branch={branch}
               status={gitStatus}
               runner={hoverAgent}
@@ -4666,7 +7076,7 @@ export default function App() {
           )}
         </HoverCard>
         {sideDiff && (
-          <div className="group/diff flex h-7 shrink-0 items-center gap-2 rounded-[4px] pl-8 pr-2 text-[12px] text-tyba-text-faint transition-colors hover:bg-tyba-text/[.03] hover:text-tyba-text-muted">
+          <div className="group/diff flex h-7 shrink-0 items-center gap-2 rounded-[6px] pl-9 pr-2 text-[12px] text-tyba-text-faint transition-colors hover:bg-tyba-raised/50 hover:text-tyba-text-muted">
             <button
               onClick={() => void activateWorkspace(w.id)}
               className="flex h-full min-w-0 flex-1 items-center gap-1.5"
@@ -4692,11 +7102,723 @@ export default function App() {
     );
   };
 
+  /**
+   * O painel de uma sessão da grade: terminal, blocos e a linha do TYBA.
+   * Fora do `map` do render para o nó Terminal do Orbit desenhar o mesmo
+   * painel (ver `TerminalPaneHost`).
+   *
+   * `orbit` é o painel dentro do nó: sem `paneRect` (o nó não está no
+   * layout do core), sempre visível, e nada do que é da grade — foco de
+   * painel do core, split, busca, avisos e convites (que abrem ou mexem em
+   * sessões da grade). `zoom` é o do canvas; ausente no modo foco.
+   */
+  const renderPane = (
+    s: Session,
+    paneRect: NonNullable<typeof paneLayout>["panes"][number] | null,
+    orbit: { zoom?: number; hostedAgent?: "claude" | "codex" | null } | null = null,
+  ) => {
+    const bare = orbit !== null;
+    const nodeZoom = orbit?.zoom;
+    // O claude/codex com as ferramentas do Orbit no shell do nó (quadro
+    // OrbitTerminalTyba, B).
+    const hostedAgent = orbit?.hostedAgent ?? null;
+    // O terminal e os blocos medem em % da ÁREA DE CONTEÚDO do
+    // painel — o painel menos a linha do TYBA, que mora no
+    // rodapé dele. Ver o invólucro abaixo.
+    const pane = paneRect || bare ? PANE_BOX : null;
+    const line = paneLines.get(s.id);
+    // Em modo prompt o terminal ocupa uma faixa FIXA embaixo: a
+    // lista de blocos a cobre quando ocioso e a revela quando um
+    // comando roda, sem nunca redimensionar o PTY. Alt-screen é
+    // a exceção — `vim` precisa do painel inteiro.
+    const blocked =
+      (promptModes[s.id] ?? false) &&
+      !(altScreens[s.id] ?? false);
+    const terminalBox =
+      pane && blocked ? termRect(pane) : pane;
+    const detected = detectedBySession.get(s.id) ?? null;
+    // O cartão do daemon remoto deste pane e o Host dele (RemotoR1).
+    const daemonNote = daemonNotes[s.id];
+    const daemonHost = daemonNote
+      ? sshHosts.find((h) => h.id === daemonNote.hostId)
+      : undefined;
+    const sshHostId =
+      s.kind.type === "ssh" ? s.kind.host_id : null;
+    // Sessão no daemon de um Host (R2): o alias para as faixas e o véu.
+    const daemonHostId = hostDaemonId(s);
+    const daemonHostAlias = daemonHostId
+      ? (sshHosts.find((h) => h.id === daemonHostId)?.alias ?? daemonHostId)
+      : null;
+    const resumeInvite = showAgentResumeInvite(
+      s,
+      resumableAgents.get(s.id),
+      dismissedResumeInvites.has(s.id),
+    );
+    // No nó, o agente que toma o painel deixa no lugar da linha "O claude
+    // está com o teclado deste pane." — na MESMA altura da linha, para o PTY
+    // não mudar de tamanho quando ele entra e sai.
+    const keyboardAgent =
+      bare && blocked && !line?.visible
+        ? (hostedAgent ?? (detected ? agentBinaryName(detected.kind) : null))
+        : null;
+    // A faixa da sessão remota: a linha que explica por que ela
+    // é comum, ou o agente rodando no servidor sem jaula. Uma
+    // só — as duas ocupam o mesmo lugar do pane.
+    const remoteNotice = sshHostId
+      ? paneNotice({
+          integration: integrations[s.id],
+          agent: remoteAgentNotice({
+            command: sessionCommands[s.id],
+            confirmed: remoteAgents[s.id],
+          }),
+        })
+      : null;
+    // Cabeçalho de 24px do painel, só com o terminal dividido (quadro
+    // ShellSplit): ícone, nome, estado do agente ou o comando que roda com a
+    // porta, e o fechar no hover. Maximizar ainda não existe.
+    const splitHeader =
+      !bare && paneRect !== null && (paneLayout?.panes.length ?? 0) > 1;
+    const paneDimmed = splitHeader && s.id !== activeId;
+    const paneCommand = sessionCommands[s.id]?.running
+      ? (sessionCommands[s.id]?.command ?? null)
+      : null;
+    const paneAgent =
+      runnerLabel(s.kind) ??
+      (detected ? agentBinaryName(detected.kind) : null) ??
+      agentFromCommand(paneCommand);
+    const paneVisual =
+      s.kind.type === "agent"
+        ? statusVisual(s.status, s.attention)
+        : s.observed
+          ? observedVisual(s.observed)
+          : null;
+    const panePorts = chipText(sessionPorts[s.id] ?? []);
+    const paneState = paneAgent
+      ? paneVisual
+        ? // Quadro ShellSplit: "claude rodando · 1m 12s".
+          paneVisual.labelKey === "sessionInProgress"
+          ? t("sidebarRunning")
+          : t(paneVisual.labelKey)
+        : null
+      : [paneCommand, panePorts].filter(Boolean).join(" · ") || null;
+    return (
+      // O painel é uma coluna: a área de conteúdo (terminal e
+      // blocos) em cima, a linha do TYBA embaixo. A altura da
+      // linha sai da área de conteúdo DESTE painel e de nenhum
+      // outro — um resize por painel, e só quando a linha muda
+      // de altura, nunca por comando.
+      <div
+        key={`pane-${s.id}`}
+        className={bare ? "absolute inset-0 flex flex-col" : "tyba-pane flex flex-col"}
+        data-pane-session={bare ? undefined : s.id}
+        ref={
+          bare
+            ? undefined
+            : (el) => {
+                const from = el && pendingReveal.current.get(s.id);
+                if (el && from) {
+                  pendingReveal.current.delete(s.id);
+                  revealPane(el, from);
+                }
+              }
+        }
+        // Foco B (dono, 2026-11-18): com o terminal dividido, o painel sem
+        // foco fica num papel um tom abaixo e apagado; o com foco não ganha
+        // borda nenhuma.
+        data-pane-dim={
+          !bare && paneRect && (paneLayout?.panes.length ?? 0) > 1 && s.id !== activeId
+            ? ""
+            : undefined
+        }
+        style={
+          bare
+            ? undefined
+            : paneRect
+            ? {
+                position: "absolute",
+                left: `${paneRect.x}%`,
+                top: `${paneRect.y}%`,
+                width: `${paneRect.w}%`,
+                height: `${paneRect.h}%`,
+              }
+            : { display: "none" }
+        }
+      >
+        {splitHeader && paneRect && (
+          <div
+            className={`group/ph relative flex h-6 shrink-0 items-center gap-1.5 px-2.5 font-sans text-[11px] text-tyba-text-faint shadow-[inset_0_-1px_0_var(--tyba-line)] ${
+              paneDimmed ? "tyba-pane-head-dim bg-tyba-text/[.03]" : ""
+            }`}
+          >
+            {/* Quadro Z3: a alça "⠿ mover" no topo do pane, no hover. */}
+            <span
+              role="button"
+              aria-label={t("paneGrip")}
+              {...paneGripHandlers(paneRect.pane, paneCommand ?? paneAgent ?? s.title)}
+              className={`absolute left-1/2 top-[3px] z-[1] flex h-[18px] -translate-x-1/2 cursor-grab touch-none select-none items-center gap-1 rounded-full bg-[var(--tyba-glass-float)] px-[7px] text-[10.5px] text-tyba-text-muted transition-opacity [box-shadow:var(--tyba-lens)] active:cursor-grabbing group-hover/ph:opacity-100 ${
+                paneDrag?.from === paneRect.pane ? "opacity-100" : "opacity-0"
+              }`}
+            >
+              <DotsSixVertical size={11} weight="bold" />
+              {t("paneGrip")}
+            </span>
+            {paneAgent ? (
+              agentGlyph(paneAgent, 11)
+            ) : (
+              <ShellGlyph size={12} />
+            )}
+            <span
+              className={`shrink-0 font-semibold ${
+                paneDimmed ? "text-tyba-text-muted" : "text-tyba-text"
+              }`}
+            >
+              {paneAgent ?? s.title}
+            </span>
+            {paneState && (
+              <span
+                className={`min-w-0 truncate font-mono text-[10.5px] ${
+                  paneAgent && paneVisual ? paneVisual.textClass : ""
+                }`}
+              >
+                {paneState}
+                {paneAgent && <PaneTurnTime session={s} />}
+              </span>
+            )}
+            <button
+              aria-label={t("closePane")}
+              title={t("closePane")}
+              onClick={() =>
+                void confirmCloseRemote([s.id]).then((go) =>
+                  go ? closePaneAnimated(paneRect.pane).catch(() => {}) : undefined,
+                )
+              }
+              className="ml-auto flex size-4 shrink-0 items-center justify-center rounded-[4px] opacity-0 transition-opacity hover:bg-tyba-text/[.08] hover:text-tyba-text focus-visible:opacity-100 group-hover/ph:opacity-100"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
+        {s.kind.type === "container" && (
+          <ContainerShellBanner containerId={s.kind.container_id} />
+        )}
+        <div
+          className="tyba-pane-body relative min-h-0 flex-1"
+          style={paneRect && paneDrag?.from === paneRect.pane ? { opacity: 0.45 } : undefined}
+        >
+          {/* R2 decisão 8: o Host de senha sem conexão aberta (quadro 8). */}
+          {!bare &&
+            passwordNote?.sessionId === s.id &&
+            (() => {
+              const host = sshHosts.find((h) => h.id === passwordNote.hostId);
+              if (!host) return null;
+              return (
+                <div className="absolute inset-x-0 top-0 z-20">
+                  <RemotePasswordNote
+                    alias={host.alias}
+                    onOpenSsh={() => {
+                      setPasswordNote(null);
+                      void connectToHost(host);
+                    }}
+                    onClose={() => setPasswordNote(null)}
+                  />
+                </div>
+              );
+            })()}
+          {/* Sessão abrindo (o shell ainda não chegou ao prompt): o Loader do
+              quadro Main no meio do painel, com a etapa que o core mandou. */}
+          {!bare &&
+            s.kind.type !== "agent" &&
+            line?.state === "waiting" &&
+            promptModes[s.id] !== true &&
+            !isFinishedStatus(s.status) &&
+            (blocks[s.id]?.length ?? 0) === 0 && (
+              <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center">
+                {(() => {
+                  const step = shellBootStep(
+                    shellBoots[s.id] ?? null,
+                    s.kind.type === "ssh"
+                      ? (sshHosts.find((h) => s.kind.type === "ssh" && h.id === s.kind.host_id)
+                          ?.alias ?? null)
+                      : null,
+                  );
+                  return <Loader label={t(step.key, step.params)} />;
+                })()}
+              </div>
+            )}
+          {/* Agente com turno rodando no painel ativo: o FocusHUD no canto
+              de baixo, acima do rodapé; some com a gaveta de Agentes aberta. */}
+          {!bare &&
+            s.id === activeId &&
+            !(drawers.get(s.id)?.open ?? false) &&
+            turnElapsedMs(s, 0) !== null &&
+            (s.kind.type === "agent" || detected) && (
+              <div className="pointer-events-none absolute right-4 bottom-4 z-20">
+                <PaneFocusHud
+                  session={s}
+                  agent={agentBinaryName(
+                    s.kind.type === "agent" ? s.kind.runner : detected!.kind,
+                  )}
+                />
+              </div>
+            )}
+          {wrapNodeTerminal(nodeZoom, <TerminalView
+            key={`${s.id}:${paneEpochs.get(s.id) ?? 0}`}
+            sessionId={s.id}
+            transport={transports[s.id] ?? INITIAL_TRANSPORT}
+            remoteNotice={bare ? null : remoteNotice}
+            paneCard={
+              !bare && !blocked && daemonNote && daemonHost ? (
+                <RemoteDaemonNote
+                  note={daemonNote}
+                  alias={daemonHost.alias}
+                  user={daemonHost.username}
+                  onAction={(action) => answerDaemonNote(s.id, action)}
+                />
+              ) : null
+            }
+            resumeNotice={
+              !bare && resumeInvite && s.kind.type === "agent"
+                ? { binary: agentBinaryName(s.kind.runner) }
+                : null
+            }
+            onResumeAgent={() =>
+              void resumeAgentConversation(s.id)
+            }
+            onDismissResume={() => dismissResumeInvite(s.id)}
+            previousVersion={previousTabs.has(s.id)}
+            elsewhere={elsewhereTabs.has(s.id)}
+            onEndPrevious={() => endPrevious(s.id)}
+            previousError={previousErrors.get(s.id) ?? null}
+            onReopenShell={
+              s.kind.type === "shell" &&
+              !previousTabs.has(s.id) &&
+              !elsewhereTabs.has(s.id)
+                ? () =>
+                    void reopenShellTab(s.id).catch((e) =>
+                      toastError(t("shellReopen"), translateError(e, t)),
+                    )
+                : undefined
+            }
+            shellResumeNotice={
+              !bare &&
+              s.kind.type === "shell" &&
+              Boolean(s.shell_resume_offer)
+            }
+            onResumeShell={() => void resumeShellClaude(s.id)}
+            onDismissShellResume={() =>
+              void dismissShellResumeOffer(s.id).catch(() => {})
+            }
+            authAlert={
+              !bare && runtimeAuthAlerts.has(s.id)
+                ? { kind: runtimeAuthAlerts.get(s.id)! }
+                : null
+            }
+            onDismissAuthAlert={() =>
+              dismissRuntimeAuthAlert(s.id)
+            }
+            approvalRequest={bare ? null : (panelRequests.get(s.id) ?? null)}
+            onPaste={deliverPaste}
+            onSearch={bare ? undefined : () => setSearchOpen(true)}
+            readOnly={line?.owns ?? false}
+            onReclaimFocus={() => focusLine(s.id)}
+            onAltScreen={(alt) =>
+              setAltScreens((prev) =>
+                prev[s.id] === alt
+                  ? prev
+                  : { ...prev, [s.id]: alt },
+              )
+            }
+            onSplit={bare ? undefined : (kind) => void splitActive(kind)}
+            paneMenu={bare || !paneRect ? null : paneMenuFor(paneRect.pane)}
+            visible={bare || paneRect !== null}
+            // No nó, selecionar não foca o terminal (ver `NodeTerminal`);
+            // no modo foco ele já nasce com o teclado.
+            focused={bare ? nodeZoom === undefined : s.id === activeId}
+            reattaches={!ptyExitEndsSession(s.kind)}
+            connection={
+              s.kind.type === "ssh" || daemonHostId ? s.connection : undefined
+            }
+            connectionFailure={
+              s.kind.type === "ssh" ? s.connection_failure : null
+            }
+            remoteHost={bare ? null : daemonHostAlias}
+            remoteElsewhere={remoteElsewhere.has(s.id)}
+            remoteEnded={
+              daemonHostId
+                ? {
+                    code:
+                      s.status.state === "exited" && s.status.code >= 0
+                        ? s.status.code
+                        : null,
+                    onReopen: () => void openRemoteSession(daemonHostId, null),
+                  }
+                : null
+            }
+            remoteGuard={(() => {
+              const bar = remoteGuardBar({
+                session: s,
+                agent: detected
+                  ? agentBinaryName(detected.kind)
+                  : (s.observed?.agent ?? null),
+                dismissed: guardDismissed.get(s.id) ?? new Set(),
+                quietHosts: guardQuietHosts,
+                seenHosts: guardSeenHosts,
+              });
+              return bar && daemonHostId
+                ? {
+                    bar,
+                    onGotIt: () =>
+                      bar === "hooked"
+                        ? seenGuardOn(daemonHostId)
+                        : setGuardDismissed((prev) =>
+                        new Map(prev).set(
+                          s.id,
+                          new Set(prev.get(s.id) ?? []).add(bar),
+                        ),
+                      ),
+                    onQuiet: () => quietGuardOn(daemonHostId),
+                  }
+                : null;
+            })()}
+            remoteAgentWait={remoteAgentWaitOnDrop(s)}
+            remoteInstall={daemonHostId ? s.remote_install : null}
+            onOpenSettings={daemonHostId ? openSshSettings : undefined}
+            knownHostsCommand={
+              sshHostId ? knownHostsCommandFor(sshHostId) : null
+            }
+            onReconnect={
+              s.kind.type === "ssh" || daemonHostId
+                ? () =>
+                    void reconnectSsh(s.id).catch((e) =>
+                      toastError(
+                        t("connectionsActionFailed"),
+                        translateError(e, t),
+                      ),
+                    )
+                : undefined
+            }
+            onEditHost={
+              sshHostId ? () => editSshHost(sshHostId) : undefined
+            }
+            onBroadcastInput={
+              broadcastOn && s.kind.type === "ssh"
+                ? handleBroadcastInput
+                : undefined
+            }
+            exited={isFinishedStatus(s.status)}
+            rect={terminalBox}
+            zoom={nodeZoom}
+            // No canvas a margem é do invólucro (`wrapNodeTerminal`).
+            fullBleed={nodeZoom !== undefined || (altScreens[s.id] ?? false)}
+            // Só com a faixa ABERTA. `liveUsed` guarda a última
+            // medida e não se apaga quando o comando termina: sem
+            // esta guarda o recorte fica valendo para sempre, e o
+            // terminal vira uma tira no rodapé assim que a lista
+            // deixa de cobri-lo — num split, o painel sem blocos.
+            liveUsed={
+              blocked && liveOf(s.id) ? liveUsed[s.id] : undefined
+            }
+            covered={termCovered(blocked, liveOf(s.id))}
+            swallowArrows={swallowsArrow({
+              running: Boolean(sessionCommands[s.id]?.running),
+              lineEcho: lineEcho[s.id] ?? false,
+              altScreen: altScreens[s.id] ?? false,
+            })}
+            bindings={bindings}
+            // Quem lê o teclado neste painel é um composer de
+            // agente: a sessão gerenciada, ou o `claude` cru que
+            // o probe achou rodando no shell. É o que libera
+            // Shift/Ctrl/Option+Enter como quebra de linha.
+            agentTui={s.kind.type === "agent" || detected !== null}
+            onLineHeight={(px) => reportLineHeight(s.id, px)}
+            onCellWidth={(px) => reportCellWidth(s.id, px)}
+            onLiveRows={
+              blocked
+                ? (used, total, scrolled) =>
+                    reportLiveRows(s.id, used, total, scrolled)
+                : undefined
+            }
+            onFocus={
+              bare
+                ? () => getTerm(s.id)?.term.focus()
+                : paneRect
+                ? () => void focusPane(paneRect.pane)
+                : undefined
+            }
+            onExit={() => void refreshSessions()}
+          />)}
+          {/* Nada de objeto ou arrow montados aqui
+              dentro: o corpo do painel é `memo`, e prop com
+              identidade nova a cada quadro faz a comparação
+              rasa falhar sempre. Ver `SessionBlocks`. */}
+          {blocked && (paneRect || bare) && (
+            <SessionBlocks
+              key={`blocks-${s.id}`}
+              {...sessionBlocksData({
+                session: s,
+                pane: {
+                  pane: paneRect?.pane ?? s.id,
+                  x: PANE_BOX.left,
+                  y: PANE_BOX.top,
+                  w: PANE_BOX.width,
+                  h: PANE_BOX.height,
+                },
+                blocks: blocks[s.id],
+                // `clear` não abre a faixa: ele não tem saída para
+                // mostrar, e meio painel preto que aparece para logo
+                // esvaziar tudo é um solavanco em cima de um comando
+                // cujo ponto é sumir com as coisas.
+                live: liveOf(s.id),
+                // A lista cede à faixa só a altura que a saída usa de
+                // fato. Sem isto ela larga metade do painel para um
+                // terminal que costuma estar em boa parte vazio, e o
+                // cartão nasce longe de onde a saída estava.
+                used: liveUsed[s.id],
+                headerPx: activeHeaderPx[s.id],
+                fontSizePx: termFontSize,
+                lineHeightPx:
+                  termLineHeight[s.id] ?? fallbackLineHeight,
+                cellWidthPx:
+                  termCellWidth[s.id] ?? fallbackCellWidth,
+                cwd: sessionCwds[s.id],
+                // O nó é o próprio painel: "Rodar de novo" vai à linha dele.
+                active: bare || s.id === activeId,
+                command: sessionCommands[s.id]?.command,
+                commandStartedAtMs:
+                  sessionCommands[s.id]?.started_at_ms,
+                runningNote:
+                  bare && hostedAgent ? t("orbitTerminalTools") : null,
+                marked:
+                  blockPick?.session === s.id
+                    ? markedBlocks
+                    : null,
+                copyCombo: formatCombo(bindings.copy),
+                sshNote: liveSshNote(sshNotes[s.id], sessionCommands[s.id]),
+                sshNoteAlias:
+                  sshHosts.find((h) => h.id === sshNotes[s.id]?.host_id)?.alias ?? null,
+                swapMark: swapMarks[s.id],
+                daemonNote: daemonNote ?? null,
+                daemonNoteAlias: daemonHost?.alias ?? null,
+                daemonNoteUser: daemonHost?.username ?? null,
+                snippetInvite: snippetInvites[s.id] ?? null,
+              })}
+              onInject={injectInto}
+              onFocusPane={bare ? noFocusPane : focusPane}
+              onPick={pickerFor(s.id)}
+              onClearPick={clearPick}
+              onHeaderPx={reportHeaderPx}
+              onSshNote={answerSshNote}
+              onDaemonNote={answerDaemonNote}
+              onSaveSnippet={openSaveSnippet}
+              onSnippetInvite={answerSnippetInvite}
+            />
+          )}
+          {/* Gaveta Fila/Agentes, só no pane ATIVO com agente (a sessão de
+              agente ou o claude cru que o probe achou no shell): sobe do
+              rodapé da janela, onde mora a pílula (GavetaPaneEstreito).
+              Recolhida, não desenha nada sobre o pane. */}
+          {!bare &&
+            !screenOverTerminal &&
+            paneRect &&
+            s.id === activeId &&
+            hasAgentDrawer(s.kind.type, detected !== null) && (
+              <PromptQueue
+                session={s}
+                footer={footerRef}
+                drawer={drawers.get(s.id) ?? null}
+                snapshot={subagentsBySession.get(s.id) ?? null}
+                approvals={approvals}
+                agentName={agentBinaryName(
+                  s.kind.type === "agent" ? s.kind.runner : (detected?.kind ?? "claude_code"),
+                )}
+                orchestratorTitle={
+                  s.kind.type === "shell" && detected
+                    ? agentBinaryName(detected.kind)
+                    : null
+                }
+                runner={
+                  s.kind.type === "agent" ? s.kind.runner : (detected?.kind ?? null)
+                }
+                selectedSubagent={
+                  sideView === `agents:${s.id}`
+                    ? (subagentsBySession.get(s.id)?.focused ?? null)
+                    : null
+                }
+                onSelectSubagent={(agentId) => selectSubagent(s.id, agentId)}
+              />
+            )}
+          {!bare && paneRect && swapToasts.has(s.id) && (
+            <SshSwapToast
+              sessionId={s.id}
+              onAdjust={openSshSettings}
+              onClose={closeSwapToast}
+            />
+          )}
+        </div>
+        {(paneRect || bare) && line?.visible && (
+          // Clicar (ou focar) a linha de outro painel passa o
+          // foco do CORE para ele antes de qualquer tecla: é o
+          // core que decide o painel ativo, e o atalho, a
+          // paleta e a caixa de agente seguem essa resposta.
+          <div
+            className="tyba-pane-line shrink-0"
+            ref={
+              bare
+                ? (el) => {
+                    if (el) orbitLineHeights.current[s.id] = el.offsetHeight;
+                  }
+                : undefined
+            }
+            onPointerDownCapture={() => {
+              if (paneRect && s.id !== activeId) {
+                void focusPane(paneRect.pane).catch(() => {});
+              }
+            }}
+            onFocusCapture={() => {
+              if (paneRect && s.id !== activeId) {
+                void focusPane(paneRect.pane).catch(() => {});
+              }
+            }}
+          >
+            {/* `key` só pela sessão: trocar o foco NÃO remonta
+                a linha. Texto, caret, linhas pendentes e menu
+                de cada painel ficam onde estavam. */}
+            <CommandLine
+              key={`${s.id}:line`}
+              sessionId={s.id}
+              cwd={cwdKeyOf(s.id)}
+              program={programName(
+                sessionCommands[s.id]?.command,
+              )}
+              // A branch DESTA sessão, pela mesma regra do
+              // chip da barra (sem emprestar de outro repo).
+              // SSH fica sem: o snapshot é local.
+              branch={(() => {
+                if (s.kind.type === "ssh" || s.kind.type === "remote") return null;
+                const chip = toolbarBranchChip({
+                  session: {
+                    id: s.id,
+                    worktree: s.worktree?.path ?? null,
+                    alive: !isFinishedStatus(s.status),
+                    cwd: sessionCwds[s.id]?.canonical ?? null,
+                  },
+                  workspaceDir: null,
+                  snapshots: repoSnapshots,
+                });
+                return chip?.state === "known"
+                  ? chip.label
+                  : null;
+              })()}
+              scope={{
+                cwd: cwdKeyOf(s.id),
+                repoRoot: s.repo_root ?? null,
+              }}
+              // No nó só no modo foco (sem zoom): lá ele nasce com o teclado.
+              focusOnMount={
+                (bare ? nodeZoom === undefined : s.id === activeId) &&
+                line.owns
+              }
+              focusNonce={lineFocusNonces[s.id] ?? 0}
+              onYieldFocus={() => getTerm(s.id)?.term.focus()}
+              state={line.state}
+              boot={shellBoots[s.id] ?? null}
+              booting={
+                promptModes[s.id] !== true &&
+                !isFinishedStatus(s.status)
+              }
+              broadcasting={
+                broadcastOn &&
+                s.kind.type === "ssh" &&
+                broadcastSet.includes(s.id)
+              }
+              bootHost={
+                s.kind.type === "ssh"
+                  ? (sshHosts.find(
+                      (h) =>
+                        s.kind.type === "ssh" &&
+                        h.id === s.kind.host_id,
+                    )?.alias ?? null)
+                  : null
+              }
+              inject={injected[s.id] ?? null}
+              draft={drafts.current[s.id] ?? ""}
+              onDraftChange={rememberDraft}
+              pending={pendings.current[s.id]}
+              onPendingChange={rememberPending}
+              onSnippetAsk={askSnippetSecret}
+            />
+          </div>
+        )}
+        {keyboardAgent && (
+          <div
+            className="flex shrink-0 items-center border-t border-tyba-border px-4 font-mono text-[11px] text-tyba-text-faint"
+            style={{ height: orbitLineHeights.current[s.id] }}
+          >
+            <span className="truncate py-[11px]">
+              {t("orbitTerminalAgentKeyboard", { agent: keyboardAgent })}
+            </span>
+          </div>
+        )}
+        {bare && !line?.owns && orbitRichInput(s)}
+      </div>
+    );
+  };
+
+  /**
+   * A caixa de agente do nó: a mesma regra da grade (`richInputVisibility`),
+   * só que por sessão do nó e flutuando sobre o rodapé dele.
+   */
+  const orbitRichInput = (s: Session) => {
+    const shown = richInputVisibility({
+      kind: s.kind,
+      command: sessionCommands[s.id],
+      pref: richInputPref,
+      opened: richInputOpened.has(s.id),
+      dismissed: richInputDismissed.has(s.id),
+    });
+    if (!shown) return null;
+    return (
+      <div className="absolute inset-x-0 bottom-0 z-40 px-4 pb-4">
+        <RichInput
+          key={s.id}
+          sessionId={s.id}
+          pref={richInputPref}
+          focusNonce={richInputFocusNonce}
+          openedExplicitly={richInputOpened.has(s.id)}
+          prefill={launchPrefills[s.id] ?? null}
+          onFocusChange={(focused) => {
+            richInputFocused.current = focused;
+          }}
+          onClose={() => closeRichInput(s.id)}
+        />
+      </div>
+    );
+  };
+
+  // Novo a cada render de propósito: o nó re-renderiza junto com o estado
+  // do painel, como os painéis da grade.
+  const terminalPaneHost: TerminalPaneHost = {
+    render: (id, zoom, hostedAgent) => {
+      const s = sessionById.get(id);
+      return s ? renderPane(s, null, { zoom, hostedAgent }) : null;
+    },
+    attach: attachOrbitPane,
+    focusInput: focusOrbitInput,
+  };
+
   return (
     <TooltipProvider delayDuration={400}>
       <ErrorBoundary region="notificações">
         <ToastHost />
         <ConfirmHost />
+        {remoteCloseAsk && (
+          <RemoteCloseDialog
+            name={remoteCloseAsk.name}
+            host={remoteCloseAsk.host}
+            onAnswer={remoteCloseAsk.resolve}
+          />
+        )}
+        <HandoffSheet onOpened={adoptHandoffSession} />
         <UpdateToast
           status={update}
           onDismiss={() => {
@@ -4710,6 +7832,9 @@ export default function App() {
           activeSessionId={activeId}
           agentReadyWarnings={agentReadyWarnings}
           hiddenApprovalIds={approvalHiddenIds}
+          viewportRightPx={
+            agentsSideNarrow ? AGENTS_PANEL_WIDTH_PX + 16 : undefined
+          }
           onDismissAgentReady={(sessionId) =>
             setAgentReadyWarnings((prev) => {
               const next = { ...prev };
@@ -4717,7 +7842,20 @@ export default function App() {
               return next;
             })
           }
-          onGoToSession={goToSession}
+          onGoToSession={focusSessionOrNode}
+          typedAgentSessions={typedAgentSessions}
+          sessionLabel={(id) => {
+            // O nome que a barra lateral mostra para a sessão, não o do
+            // shell ("zsh"): é por ele que o dono acha de onde veio o aviso.
+            const location = findSessionLocation(layout.workspaces, id);
+            const w = layout.workspaces.find(
+              (ws) => ws.id === location?.workspaceId,
+            );
+            if (!w) return null;
+            if (w.name_locked) return w.name;
+            const dir = workspaceCwd(w) ?? w.repo_root;
+            return dir ? basename(dir) : w.name;
+          }}
         />
       </ErrorBoundary>
       <CommandPalette
@@ -4743,8 +7881,16 @@ export default function App() {
         onOpenStats={() => void openViewTab("stats").catch(() => {})}
         onTogglePanel={toggleSidebar}
         onOpenFiles={() => {
-          if (activeId) void openFilesPanel(activeId).catch(() => {});
+          if (fileSessionId) void openFilesPanel(fileSessionId).catch(() => {});
         }}
+        onOpenServices={() => {
+          if (fileSessionId) void openServicesPanel(fileSessionId).catch(() => {});
+        }}
+        onOpenGitHistory={
+          activeId && activeGitStatus
+            ? () => void openHistoryTab(activeId).catch(() => {})
+            : undefined
+        }
         onGoToWorkspace={(id) => void activateWorkspace(id)}
         launchConfigs={launchConfigs}
         onApplyLaunchConfig={applyLaunchConfigById}
@@ -4752,18 +7898,19 @@ export default function App() {
         onSaveWorkspaceAsLaunchConfig={saveWorkspaceAsLaunchConfig}
         historyScope={historyScope}
         onPickHistory={injectIntoActive}
+        onSaveHistorySnippet={saveHistorySnippet}
         onPickSnippet={pickSnippet}
-      />
-      <LaunchConfigDialog
-        draft={launchDraft}
-        onClose={() => setLaunchDraft(null)}
-        onSaved={refreshLaunchConfigs}
+        handoff={paletteHandoff}
+        onOpenRemote={(hostId, id) => void openRemoteSession(hostId, id)}
+        hereIds={hereSessionIds}
       />
       <HostFormDialog
         state={hostEditor}
         groups={hostGroups}
         onClose={() => setHostEditor(null)}
         onSaved={(saved) => {
+          // "Cadastrar e abrir integrado": gravou, conecta.
+          if (hostEditor?.mode === "create" && hostEditor.connect) void connectToHost(saved);
           setHostEditor(null);
           setSshHosts((prev) => prev.map((h) => (h.id === saved.id ? saved : h)));
         }}
@@ -4773,6 +7920,30 @@ export default function App() {
         onCancel={() => setPastePrompt(null)}
         onConfirm={confirmPaste}
       />
+      {snippetAsk && (
+        <SnippetSecretDialog
+          ask={snippetAsk.ask}
+          sessionId={snippetAsk.sessionId}
+          line={snippetAsk.line}
+          onCancel={() => setSnippetAsk(null)}
+          onDone={() => {
+            snippetAsk.done?.();
+            setSnippetAsk(null);
+          }}
+        />
+      )}
+      {saveSnippetFor && (
+        <SaveSnippetDialog
+          command={saveSnippetFor.command}
+          sessionId={saveSnippetFor.sessionId}
+          paletteCombo={formatCombo(bindings.paletteSnippets)}
+          onClose={closeSaveSnippet}
+          onSaved={() => {
+            const sessionId = saveSnippetFor.sessionId;
+            if (sessionId) dropSnippetInvite(sessionId);
+          }}
+        />
+      )}
       {snippetPrompt && (
         <SnippetArgsDialog
           snippet={snippetPrompt.snippet}
@@ -4791,10 +7962,19 @@ export default function App() {
         command={broadcastAsk ?? ""}
         targets={broadcastSet.length}
         onConfirm={() => void submitBroadcast(true).catch(() => {})}
-        onCancel={() => setBroadcastAsk(null)}
+        onCancel={() => {
+          broadcastPending.current = null;
+          setBroadcastAsk(null);
+        }}
       />
       <NewSessionPrompt
         onConnectHost={(host) => void connectToHost(host)}
+        onOpenRemote={(hostId, id) => void openRemoteSession(hostId, id)}
+        hereIds={hereSessionIds}
+        onOpenOrbit={() => {
+          (document.activeElement as HTMLElement | null)?.blur();
+          setOrbitOpen(true);
+        }}
         open={newSessionOpen}
         onOpenChange={(open) => {
           setNewSessionOpen(open);
@@ -4862,560 +8042,659 @@ export default function App() {
       />
       <div className="tyba-aurora flex h-screen flex-col text-tyba-text">
         <WindowResizeEdges />
+        <div className="tyba-window">
         <header
           data-tauri-drag-region
-          className={`tyba-glass tyba-lift-b flex h-9 shrink-0 items-center gap-1 pr-2.5 ${
-            IS_MAC ? "pl-20" : "pl-2.5"
+          // Build de dev: listras diagonais no header, como os apps do GNOME em
+          // desenvolvimento, para nunca confundir com o app instalado. O build
+          // de release não tem `import.meta.env.DEV`.
+          style={DEV_HEADER_STYLE}
+          // Barra B do quadro PropostaClaro: seção de vidro na largura toda,
+          // semáforos, marca, migalha, branch e, à direita, os ícones do painel.
+          // Os semáforos nativos ficam dentro dela (`trafficLightPosition`,
+          // centrado nos 52px do `.hd` do quadro Header, em todo tema).
+          className={`tyba-section tyba-mk-glass tyba-bar flex h-[52px] shrink-0 items-center gap-2.5 pr-2.5 ${
+            IS_MAC ? "pl-[84px]" : "pl-2.5"
           }`}
         >
-          <IconAction
-            label={t("panelToggle")}
-            shortcut={bindings.panel}
-            onClick={toggleSidebar}
-          >
-            <SidebarSimple size={16} />
-          </IconAction>
+          {/* Só o wordmark, como no quadro Header. Sem eventos: o clique cai no header, que
+              arrasta a janela. */}
+          {/* Quadro Header: wordmark 14/700 e o fio de 1×20 a 10px, no claro
+              (`--tyba-mk-hd-*`); os outros temas ficam no 600 e no 1×18 a 12px. */}
+          <span className="pointer-events-none flex shrink-0 items-center gap-[var(--tyba-mk-hd-gap,12px)]">
+            <span className="font-sans text-[14px] [font-weight:var(--tyba-mk-wordmark-weight,600)] tracking-[0.02em] text-tyba-text">
+              TYBA
+            </span>
+            <span aria-hidden className="h-[var(--tyba-mk-hd-sep,18px)] w-px bg-[var(--tyba-mk-glass-line,var(--tyba-border))]" />
+          </span>
 
-          <IconAction
-            label={t("commandPalette")}
-            shortcut={bindings.paletteActions}
-            onClick={() => openPalette("actions")}
+          <nav
+            aria-label={t("breadcrumb")}
+            className="flex min-w-0 items-center gap-[var(--tyba-mk-hd-gap,8px)] text-[13px] font-medium text-tyba-text-faint"
           >
-            <MagnifyingGlass size={16} />
-          </IconAction>
-
-          <div className="pointer-events-none absolute inset-x-0 top-0 flex h-9 items-center justify-center">
-            <div className="pointer-events-auto flex items-center gap-0.5 rounded-[5px] border border-tyba-border bg-tyba-text/[.02] p-0.5">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    aria-label={t("terminalView")}
-                    aria-pressed
-                    className="flex h-6 items-center gap-1.5 rounded-[3px] bg-tyba-text/[.06] px-2 text-[11px] text-tyba-text"
-                  >
-                    <TerminalWindow size={14} />
-                    {t("terminalView")}
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">
-                  {t("terminalView")}
-                </TooltipContent>
-              </Tooltip>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    aria-label={`${t("workspaceView")} — ${t("comingSoon")}`}
-                    aria-disabled
-                    disabled
-                    className="flex h-6 cursor-not-allowed items-center gap-1.5 rounded-[3px] px-2 text-[11px] text-tyba-text-faint/50"
-                  >
-                    <SquaresFour size={14} />
-                    {t("workspaceView")}
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">
-                  {t("comingSoon")}
-                </TooltipContent>
-              </Tooltip>
-            </div>
-          </div>
+            {/* O modo atual (Terminal ou Workspace/Orbit). Quem troca de modo é
+                a lateral — o item Workspace (dono, 2026-11-02); clicar aqui no
+                Workspace volta ao Terminal. */}
+            <button
+              onClick={() => {
+                if (!orbitOpen) return;
+                setOrbitOpen(false);
+                setMachineScreen(null);
+              }}
+              // Pílula de modo do quadro Header: branca, fio fino, ícone azul.
+              className="flex h-[30px] shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-[var(--tyba-line)] bg-tyba-raised px-3 text-[13px] font-semibold text-tyba-text"
+            >
+              {/* Na tinta do texto, como sai renderizado o quadro Header. */}
+              {orbitOpen ? <OrbitIcon size={15} /> : <CaretRight size={15} />}
+              {orbitOpen ? t("orbitView") : t("terminalView")}
+            </button>
+            {/* Com as abas na barra, o nome da sessão sai da migalha: ele
+                repetia a pasta da aba, e o caminho já está no campo de
+                comando (dono, 2026-11-02). */}
+            {!orbitOpen && activeWorkspace && !tabsInBar && (
+              <>
+                <span aria-hidden>/</span>
+                <span className="truncate">{activeWorkspaceName}</span>
+              </>
+            )}
+            {/* Opção G: as abas moram na migalha, no lugar do título da
+                sessão — a faixa de abas saiu e o terminal ganhou a altura. */}
+            {orbitOpen ? null : tabsInBar && activeWorkspace ? (
+              <>
+                <span aria-hidden>/</span>
+                <TabBar
+                  hostColors={hostColors}
+                  onDetach={(id) => void detachRemote(id)}
+                  tabs={activeWorkspace.tabs}
+                  activeTab={activeWorkspace.active_tab}
+                  sessions={sessions}
+                  cwds={sessionCwds}
+                  onActivate={(id) => void activateTab(id)}
+                  onClose={(id) => void closeTabAndRefresh(id)}
+                  onNew={() => void newTab()}
+                  onRestoreZoom={toggleZoomOf}
+                  zoomCombo={formatCombo(bindings.paneZoom)}
+                  agentOf={(sid) => {
+                    // A mesma regra do cabeçalho do pane (`paneAgent`).
+                    const s = sessionById.get(sid);
+                    if (!s) return null;
+                    const detected = detectedBySession.get(sid) ?? null;
+                    const command = sessionCommands[sid]?.running
+                      ? (sessionCommands[sid]?.command ?? null)
+                      : null;
+                    return (
+                      runnerLabel(s.kind) ??
+                      (detected ? agentBinaryName(detected.kind) : null) ??
+                      agentFromCommand(command)
+                    );
+                  }}
+                />
+              </>
+            ) : (
+              activeSession && (
+                <>
+                  <span aria-hidden>/</span>
+                  <b className="truncate font-medium text-tyba-text">
+                    {activeSession.title}
+                  </b>
+                </>
+              )
+            )}
+          </nav>
+          {activeChips.branch?.state === "known" && (
+            <span className="flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--tyba-brand-soft,var(--tyba-blue-tint))] px-2.5 text-[12px] font-semibold text-tyba-blue">
+              <span aria-hidden className="size-1.5 rounded-full bg-current" />
+              {activeChips.branch.label}
+            </span>
+          )}
 
           <div className="h-full flex-1" data-tauri-drag-region />
 
-          <Clock />
+          {/* Ícones do painel lateral: soltos na barra (opção G). No claro,
+              a 4px um do outro, como no quadro Header. */}
+          <div className="flex items-center gap-[var(--tyba-mk-hd-icons-gap,2px)]">
+            {orbitOpen ? (
+              // No Orbit não há sessão à vista: Serviços abre a tela da
+              // máquina por cima dele (os túneis são uma seção dela); o que
+              // depende de sessão fica desabilitado dizendo onde funciona, em
+              // vez de não fazer nada. A ordem é a do terminal (quadro Header:
+              // relógio, Docker, plugue, Git e pasta).
+              <>
+                {ORBIT_HEADER_PANELS.filter((kind) => kind !== "docker" || showContainers).map(
+                  (kind) =>
+                    kind === "services" ? (
+                      <IconAction
+                        key={kind}
+                        label={t("servicesTitle")}
+                        onClick={() => setMachineScreen("ports")}
+                      >
+                        <Plug size={18} />
+                      </IconAction>
+                    ) : (
+                      <IconAction
+                        key={kind}
+                        disabled
+                        label={t("openInTerminalHint", {
+                          what: panelAriaLabel(
+                            kind,
+                            { ...panelIndicatorInput, gitChanged: null },
+                            t,
+                          ),
+                        })}
+                      >
+                        <HeaderPanelIcon kind={kind} />
+                      </IconAction>
+                    ),
+                )}
+                <IconAction disabled label={t("openInTerminalHint", { what: t("filesPanel") })}>
+                  <FolderSimple size={18} />
+                </IconAction>
+              </>
+            ) : (
+            <>
+            <SidePanelBar
+              tabs={panelTabs}
+              lit={
+                activeContent?.kind === "session-diff"
+                  ? "diff"
+                  : litPanel(sideView, fileSessionId)
+              }
+              onClick={onPanelClick}
+              onEscape={() => {
+                if (activeWorkspace) {
+                  void closeSideView(activeWorkspace.id).catch(() => {});
+                }
+              }}
+            />
 
-          {showContainers && (
+            <ErrorBoundary region="forge">
+              <ForgePanel
+                sessionId={activeId}
+                repoRoot={activeGitStatus?.root ?? null}
+              />
+            </ErrorBoundary>
+
+            {/* A pasta do header abre a tela de Arquivos da sessão (pedido do dono,
+                2026-10-14); "Abrir pasta do projeto" fica no menu, na paleta e no
+                atalho. */}
+            {fileSessionId && (
+              <IconAction
+                label={t("filesPanel")}
+                shortcut={bindings.files}
+                // Alterna (dono, 2026-11-19): com Arquivos aberto, o mesmo
+                // ícone fecha a tela.
+                onClick={() => {
+                  if (filesTarget && activeWorkspace) {
+                    void closeSideView(activeWorkspace.id).catch(() => {});
+                  } else {
+                    void openFilesPanel(fileSessionId).catch(() => {});
+                  }
+                }}
+              >
+                <FolderSimple size={18} />
+              </IconAction>
+            )}
+            </>
+            )}
+          </div>
+
+          {/* Fixos no header (dono, 2026-11-19): só o Inbox e o avatar. As
+              Configurações moram no menu do avatar; a barra lateral fica com
+              Nova sessão, Orbit, SSH, Sessões e Agentes. */}
+          <div className="flex items-center gap-1 pl-1">
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
                   variant="ghost"
                   size="icon"
-                  aria-label={t("containers")}
-                  onClick={() => void dockerOpenDashboard().catch(() => {})}
-                  className={`relative size-6 rounded-[4px] ${
-                    dockerUp
-                      ? "text-tyba-text-muted hover:text-tyba-text"
-                      : "text-tyba-text-faint"
-                  } ${
-                    activeWorkspace?.kind === "docker"
-                      ? "bg-tyba-text/[.06] text-tyba-text"
-                      : ""
+                  onClick={() => setInboxOpen((o) => !o)}
+                  aria-label={inboxBadge > 0 ? t("notifAria", { count: inboxBadge }) : t("inbox")}
+                  aria-pressed={inboxOpen}
+                  className={`relative size-[34px] rounded-[10px] text-tyba-text-muted hover:text-tyba-text ${
+                    inboxOpen ? "tyba-icon-on" : ""
                   }`}
                 >
-                  <DockerIcon size={16} />
-                  {!dockerUp ? (
-                    <span className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-tyba-red [box-shadow:var(--tyba-glow-red)]" />
-                  ) : (
-                    dockerRunning && (
-                      <span className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-tyba-green [box-shadow:var(--tyba-glow-green)]" />
-                    )
+                  <Tray size={18} />
+                  {inboxBadge > 0 && (
+                    <span className="absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-tyba-amber-fill px-1 text-[10px] font-bold text-[var(--tyba-on-spark,color-mix(in_srgb,var(--tyba-amber-fill)_16%,black))]">
+                      {inboxBadge > 9 ? "9+" : inboxBadge}
+                    </span>
                   )}
                 </Button>
               </TooltipTrigger>
-              <TooltipContent side="bottom">
-                {dockerUp ? t("containers") : t("dockerUnavailable")}
-              </TooltipContent>
+              <TooltipContent side="bottom">{t("inbox")}</TooltipContent>
             </Tooltip>
-          )}
-
-          {activeId && activeSession?.kind.type === "ssh" && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label={t("tunnelsAction")}
-                  onClick={() =>
-                    void openTunnelsPanel(activeId).catch(() => {})
-                  }
-                  className="size-6 rounded-[4px] text-tyba-text-faint hover:text-tyba-text"
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  aria-label={t("accountMenu")}
+                  className="grid size-[30px] place-items-center rounded-full bg-tyba-blue-tint text-[12px] font-bold text-tyba-blue outline-none focus-visible:[box-shadow:var(--tyba-focus-ring)]"
                 >
-                  <TreeStructure size={16} />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">{t("tunnelsAction")}</TooltipContent>
-            </Tooltip>
-          )}
-
-          {activeId && agentsButtonVisible && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label={t("agentsAction")}
-                  onClick={() => {
-                    if (!activeId || !activeWorkspace) return;
-                    if (sideView === `agents:${activeId}`) {
-                      void closeSideView(activeWorkspace.id).catch(() => {});
-                    } else {
-                      void openAgentsPanel(activeId).catch(() => {});
-                    }
-                  }}
-                  className={`size-6 rounded-[4px] ${
-                    sideView === `agents:${activeId}`
-                      ? "bg-tyba-text/[.06] text-tyba-text"
-                      : "text-tyba-text-faint hover:text-tyba-text"
-                  }`}
-                >
-                  <TreeStructure size={16} />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">{t("agentsAction")}</TooltipContent>
-            </Tooltip>
-          )}
-
-          {activeId && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label={t("filesPanel")}
-                  onClick={() => {
-                    if (!activeId || !activeWorkspace) return;
-                    if (sideView === `files:${activeId}`) {
-                      void closeSideView(activeWorkspace.id).catch(() => {});
-                    } else {
-                      void openFilesPanel(activeId).catch(() => {});
-                    }
-                  }}
-                  className={`size-6 rounded-[4px] ${
-                    sideView === `files:${activeId}`
-                      ? "bg-tyba-text/[.06] text-tyba-text"
-                      : "text-tyba-text-faint hover:text-tyba-text"
-                  }`}
-                >
-                  <TreeView size={16} />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">
-                {`${t("filesPanel")} (${formatCombo(bindings.files)})`}
-              </TooltipContent>
-            </Tooltip>
-          )}
-
-          {gitTone && activeId && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label={t("gitStatusIconLabel")}
-                  onClick={() => void openDiffTab(activeId).catch(() => {})}
-                  className={`size-6 rounded-[4px] ${
-                    gitTone === "dirty"
-                      ? "text-tyba-amber hover:text-tyba-amber/80"
-                      : "text-tyba-text-faint hover:text-tyba-text"
-                  }`}
-                >
-                  <GitBranch
-                    size={16}
-                    weight={gitTone === "dirty" ? "fill" : "regular"}
-                  />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">
-                {t("gitStatusIconLabel")}
-              </TooltipContent>
-            </Tooltip>
-          )}
-
-          <ErrorBoundary region="forge">
-            <ForgePanel
-              sessionId={activeId}
-              repoRoot={activeGitStatus?.root ?? null}
-            />
-          </ErrorBoundary>
-
-          <IconAction
-            label={t("openProjectFolder")}
-            shortcut={bindings.openFolder}
-            onClick={() => void openProjectFolder()}
-          >
-            <FolderOpen size={16} />
-          </IconAction>
-
-          <ErrorBoundary region="notificações">
-            <NotificationsInbox
-              sessions={sessions}
-              approvals={approvals}
-              open={inboxOpen}
-              onOpenChange={setInboxOpen}
-              onGoToSession={goToSession}
-            />
-          </ErrorBoundary>
-
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                aria-label={t("account")}
-                className="ml-1 rounded-full p-px"
-                style={{ background: "var(--tyba-gradient)" }}
-              >
-                <span className="flex size-5 items-center justify-center rounded-full bg-tyba-raised text-tyba-text-muted">
-                  <User size={11} weight="bold" />
-                </span>
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              align="end"
-              className="w-56"
-            >
-              <DropdownMenuLabel className="flex min-w-0 flex-col">
-                <span className="truncate text-xs font-medium text-tyba-text">
-                  {accountName || t("localAccount")}
-                </span>
-                {accountName && (
-                  <span className="truncate text-[11px] font-normal text-tyba-text-faint">
-                    {t("localAccount")}
-                  </span>
+                  {(accountName.trim()[0] ?? "?").toUpperCase()}
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-[220px]">
+                {accountName.trim() && (
+                  <div className="px-2 py-1.5 text-[13px] font-semibold text-tyba-text">{accountName.trim()}</div>
                 )}
-              </DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              <DropdownMenuGroup>
-                <DropdownMenuItem
-                  className="text-xs"
-                  onSelect={() => void openViewTab("settings").catch(() => {})}
-                >
-                  <GearSix size={16} className="opacity-60" />
-                  {t("settings")}
+                <DropdownMenuItem onSelect={() => void openViewTab("settings").catch(() => {})}>
+                  <GearSix size={16} />
+                  <span className="flex-1">{t("settings")}</span>
+                  <span className="text-[12px] text-tyba-text-faint">{formatCombo(bindings.settings)}</span>
                 </DropdownMenuItem>
-                <DropdownMenuItem
-                  className="text-xs"
-                  onSelect={() => openPalette("actions")}
-                >
-                  <MagnifyingGlass size={16} className="opacity-60" />
-                  {t("commandPalette")}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  className="text-xs"
-                  onSelect={() => setShortcutsOpen(true)}
-                >
-                  <Keyboard size={16} className="opacity-60" />
-                  {t("shortcuts")}
-                </DropdownMenuItem>
-              </DropdownMenuGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
 
           <WindowControls />
         </header>
 
-        <div className="flex min-h-0 flex-1">
+        <div className="relative flex min-h-0 flex-1">
+          {/* Orbit em tela cheia, sem a barra de sessões. Fica por cima em
+              vez de desmontar a área: os terminais seguem vivos embaixo. */}
+          {orbitOpen && (
+            <div className="absolute inset-0 z-40 flex">
+              <ErrorBoundary region="orbit">
+                <TerminalPaneContext.Provider value={terminalPaneHost}>
+                  <OrbitScreen
+                    focusSession={orbitFocus}
+                    approvals={approvals}
+                    onCardApprovals={setNodeCardIds}
+                    covered={machineScreen !== null}
+                    sessions={sessions}
+                    onBackToTerminal={() => {
+                      setMachineScreen(null);
+                      setOrbitOpen(false);
+                    }}
+                  />
+                </TerminalPaneContext.Provider>
+              </ErrorBoundary>
+              {machineScreen && (
+                <ServicesScreen
+                  key={machineScreen}
+                  session={null}
+                  workspaceId={null}
+                  state={{ section: machineScreen, only_mine: false, selected: null }}
+                  hostAlias={null}
+                  sshTunnels={machineTunnels}
+                  exiting={false}
+                  labelOf={(id) => {
+                    const loc = findSessionLocation(layout.workspaces, id);
+                    const ws = loc && layout.workspaces.find((w) => w.id === loc.workspaceId);
+                    return ws?.name ?? sessionById.get(id)?.title ?? null;
+                  }}
+                  onFocusSession={focusSessionOrNode}
+                  onClose={() => setMachineScreen(null)}
+                />
+              )}
+            </div>
+          )}
           <>
-            {sidebar !== "hidden" && (
+            {sidebar !== "hidden" && !orbitOpen && (
                 <aside
-                  // `tyba-divide-r`: a sidebar nunca teve borda direita. Ela se
-                  // separava do terminal por um degrau de fundo — que existe no
-                  // `github-dark` e some no `tyba-dark`, onde `surface` e
-                  // `sunken` distam 5/255. E acima do terminal ela encosta na
-                  // faixa de abas, que é `surface` também: mesma cor, zero
-                  // separação, em TODO tema.
-                  className="tyba-lift-r tyba-glass flex shrink-0 flex-col"
+                  // Barra lateral do quadro Sidebar (aprovada em 2026-11-15):
+                  // busca, Nova sessão/Orbit/Conexões SSH, Sessões por grupo,
+                  // Agentes em cartões e, no pé, Inbox e Configurações.
+                  className="tyba-section tyba-mk-sidebar tyba-sidebar-in flex shrink-0 flex-col overflow-hidden"
                   style={{ width: SIDEBAR_WIDTH[sidebar] }}
                 >
+                  {/* A busca é o Input do Muriki com ícone (quadro Sidebar). */}
                   {open && (
-                    <label className="mx-2 mt-3 flex h-7 items-center gap-1.5 rounded-[4px] bg-tyba-text/[.03] px-2 focus-within:bg-tyba-text/[.05]">
-                      <MagnifyingGlass
-                        size={12}
-                        className="shrink-0 text-tyba-text-faint"
-                      />
-                      <input
-                        spellCheck={false}
-                        autoCapitalize="off"
-                        autoCorrect="off"
-                        value={sessionQuery}
-                        onChange={(e) => setSessionQuery(e.target.value)}
-                        placeholder={t("searchSessions")}
-                        className="w-full bg-transparent text-[12px] text-tyba-text outline-none placeholder:text-tyba-text-faint"
-                      />
-                    </label>
+                    <Input
+                      icon={<MagnifyingGlass size={18} />}
+                      value={sessionQuery}
+                      onChange={(e) => setSessionQuery(e.target.value)}
+                      placeholder={t("searchSessions")}
+                      aria-label={t("searchSessions")}
+                      trail={renderFilterMenu()}
+                      className="mx-3 mt-3 w-auto shrink-0 pr-1.5"
+                    />
                   )}
+                  {/* Só o filtro aceso vira chip sob a busca (quadro
+                      SidebarFiltrosV2, F1). */}
+                  {open && activeFilters > 0 && (
+                    <div className="mx-3 flex shrink-0 flex-wrap gap-1.5 px-0.5 pt-2">
+                      {SESSION_FILTER_KEYS.map(renderActiveFilterChip)}
+                    </div>
+                  )}
+                  <div className={`flex shrink-0 flex-col gap-0.5 ${open ? "mt-1.5 px-3" : "mt-2 px-1"}`}>
+                    <SidebarItem
+                      open={open}
+                      icon={<Plus size={18} />}
+                      label={t("newSession")}
+                      kbd={formatCombo(bindings.newSession)}
+                      onClick={() => openNewSession()}
+                    />
+                    {/* Um item só para o Orbit (dono, 2026-11-02: "a lateral não
+                        pode estar poluída"); aceso enquanto ele está aberto. */}
+                    <SidebarItem
+                      open={open}
+                      active={orbitOpen}
+                      icon={<OrbitIcon size={18} />}
+                      label={t("orbitView")}
+                      kbd={formatCombo(bindings.toggleOrbit)}
+                      onClick={() => {
+                        // Indo para o Orbit, o terminal de baixo não fica com
+                        // o foco: as teclas cairiam num xterm escondido.
+                        if (!orbitOpen) (document.activeElement as HTMLElement | null)?.blur();
+                        setMachineScreen(null);
+                        setOrbitOpen((o) => !o);
+                      }}
+                    />
+                    <SidebarItem
+                      open={open}
+                      active={activeTab?.view === "connections"}
+                      icon={<Rows size={18} />}
+                      label={t("connectionsTitle")}
+                      onClick={() => void openViewTab("connections").catch(() => {})}
+                    />
+                  </div>
+                  {/* Sessões e Agentes são duas áreas fixas (dono, 2026-11-19):
+                      cada uma com o seu título, o seu espaço e a sua rolagem,
+                      separadas por uma linha. "Sessões" aparece mesmo vazia,
+                      e toda sessão nova abre dentro dela. */}
+                  {/* Com filtro, a contagem toma o lugar do título (quadro
+                      SidebarFiltros F2/F3); "Limpar filtros" com dois ou mais. */}
+                  {open && activeFilters > 0 ? (
+                    <div className="mx-3 flex shrink-0 items-center justify-between px-3 pb-1.5 pt-4 text-[11.5px] leading-4 text-tyba-text-faint">
+                      <span>
+                        {t("sessionFilterCount", {
+                          shown: visibleRowCount,
+                          count: searchedRows.length,
+                        })}
+                      </span>
+                      {activeFilters > 1 && (
+                        <button
+                          onClick={() => setSessionFilters({})}
+                          className="font-semibold text-tyba-blue hover:underline"
+                        >
+                          {t("sessionFilterClear")}
+                        </button>
+                      )}
+                    </div>
+                  ) : open ? (
+                    <span className="mx-3 shrink-0 px-3 pb-1.5 pt-4 text-[11px] font-semibold uppercase tracking-[0.04em] text-tyba-text-faint">
+                      {t("sessionsTitle")}
+                    </span>
+                  ) : null}
                   <nav
-                    className={`tyba-scroll-fade flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2 pb-2 ${
-                      open ? "mt-2" : "mt-3"
+                    className={`tyba-scroll-fade flex min-h-[96px] flex-[3] flex-col overflow-y-auto pb-2 ${
+                      open ? "px-3" : "mt-2 gap-0.5 px-1"
                     }`}
                   >
-                    {layout.workspaces.some(isConfigWorkspace) && (
-                      <div className="mb-1 flex flex-col gap-px rounded-[6px] border border-tyba-border/70 bg-tyba-text/[.015] p-1">
-                        {open && (
-                          <span className="flex items-center gap-2 px-1.5 pt-1 pb-1.5">
-                            <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-tyba-text-faint">
-                              {t("systemGroup")}
-                            </span>
-                            <span className="h-px min-w-0 flex-1 bg-tyba-border" />
-                          </span>
-                        )}
-                        <Tooltip>
-                        <TooltipTrigger asChild>
-                        <button
-                          onClick={() =>
-                            void openViewTab("settings").catch(() => {})
-                          }
-                          aria-label={t("settings")}
-                          className={`group relative flex h-8 shrink-0 items-center gap-2 rounded-[4px] text-[13px] transition-colors ${
-                            open ? "px-2" : "justify-center px-0"
-                          } ${
-                            activeTab?.view === "settings"
-                              ? "bg-tyba-text/[.05] text-tyba-text"
-                              : "text-tyba-text-faint hover:bg-tyba-text/[.03] hover:text-tyba-text-muted"
-                          }`}
-                        >
-                          {activeTab?.view === "settings" && (
-                            <span
-                              className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-full"
-                              style={{ background: "var(--tyba-gradient-soft)" }}
-                            />
-                          )}
-                          <GearSix size={16} className="shrink-0" />
-                          {open && (
-                            <span className="min-w-0 flex-1 truncate text-left">
-                              {t("settings")}
-                            </span>
-                          )}
-                        </button>
-                        </TooltipTrigger>
-                        {!open && (
-                          <TooltipContent side="right">
-                            {t("settings")}
-                          </TooltipContent>
-                        )}
-                        </Tooltip>
-                      </div>
-                    )}
-                    {layout.workspaces.some(isWorktreesWorkspace) && (
-                      <div className="mb-1 flex flex-col gap-px rounded-[6px] border border-tyba-border/70 bg-tyba-text/[.015] p-1">
-                        {open && (
-                          <span className="flex items-center gap-2 px-1.5 pt-1 pb-1.5">
-                            <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-tyba-text-faint">
-                              {t("codeGroup")}
-                            </span>
-                            <span className="h-px min-w-0 flex-1 bg-tyba-border" />
-                          </span>
-                        )}
-                        <button
-                          disabled
-                          aria-disabled
-                          aria-label={`${t("worktreesTitle")} — ${t("comingSoon")}`}
-                          title={t("comingSoon")}
-                          className={`group relative flex h-8 shrink-0 cursor-not-allowed items-center gap-2 rounded-[4px] text-[13px] text-tyba-text-faint/50 ${
-                            open ? "px-2" : "justify-center px-0"
-                          }`}
-                        >
-                          <SquaresFour size={16} className="shrink-0" />
-                          {open && (
-                            <>
-                              <span className="min-w-0 flex-1 truncate text-left">
-                                {t("worktreesTitle")}
-                              </span>
-                              <span className="shrink-0 rounded-[3px] bg-tyba-text/[.06] px-1.5 py-0.5 text-[9px] uppercase tracking-wider">
-                                {t("comingSoon")}
-                              </span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    )}
-                    {groupedWorkspaces.groups.map(([name, list]) => (
-                      <div
-                        key={name}
-                        className="mb-1 flex flex-col gap-px rounded-[6px] border border-tyba-border/70 bg-tyba-text/[.015] p-1"
-                      >
-                        <span className="flex items-center gap-2 px-1.5 pt-1 pb-1.5">
+                    {/* Vazia, a caixa tracejada do quadro SidebarVazia (`.vz`). */}
+                    {open && visibleGroups.length === 0 && (
+                      <div className="tyba-vz mx-1 mb-1 mt-0.5 flex flex-col gap-1 rounded-[12px] px-3 py-3.5 text-[12px] leading-[17px] text-tyba-text-muted">
+                        <b className="text-[12.5px] font-semibold text-tyba-text">
+                          {activeFilters > 0
+                            ? t("sessionFilterEmpty")
+                            : sessionQuery.trim()
+                              ? t("sessionSearchEmpty")
+                              : t("sidebarNoSessions")}
+                        </b>
+                        {activeFilters > 0 ? (
                           <button
-                            aria-label={name}
-                            aria-expanded={!collapsedGroups[name]}
+                            onClick={() => setSessionFilters({})}
+                            className="self-start font-semibold text-tyba-blue hover:underline"
+                          >
+                            {t("sessionFilterClear")}
+                          </button>
+                        ) : (
+                          !sessionQuery.trim() && <span>{t("sidebarNoSessionsHint")}</span>
+                        )}
+                      </div>
+                    )}
+                    {/* O trilho não mostra busca, filtro nem chip: filtrado,
+                        esconderia sessões sem sinal nenhum. Ele lista todas. */}
+                    {(open ? visibleGroups : sidebarGroups).map((g) => {
+                      // Fechada, a lateral é o trilho: só os ícones.
+                      if (!open) return g.list.map(renderWorkspace);
+                      const collapsed = !!collapsedGroups[g.key];
+                      const dots = g.list.map(workspaceDotOf);
+                      const live =
+                        g.kind === "ssh" &&
+                        g.list.some((w) =>
+                          w.tabs.some((tab) =>
+                            (tab.root ? leafSessions(tab.root) : []).some(
+                              (sid) => sessionById.get(sid)?.connection === "live",
+                            ),
+                          ),
+                        );
+                      const groupDot = dots.includes("attention")
+                        ? SESSION_DOT_CLASS.attention
+                        : dots.includes("running")
+                          ? SESSION_DOT_CLASS.running
+                          : live
+                            ? "bg-tyba-green-fill"
+                            : "bg-tyba-text-faint";
+                      const header = (
+                        <div className="mt-1.5 flex h-[26px] items-center gap-2 px-3 text-[12px] font-semibold text-tyba-text-muted">
+                          <button
+                            aria-label={g.kind === "local" ? t("sidebarThisComputer") : g.label}
+                            aria-expanded={!collapsed}
                             onClick={() =>
                               setCollapsedGroups((prev) => ({
                                 ...prev,
-                                [name]: !prev[name],
+                                [g.key]: !prev[g.key],
                               }))
                             }
-                            className="flex min-w-0 items-center gap-1 text-tyba-text-faint transition-colors hover:text-tyba-text"
+                            className="flex min-w-0 flex-1 items-center gap-2 transition-colors hover:text-tyba-text"
                           >
-                            {collapsedGroups[name] ? (
-                              <CaretRight size={9} weight="bold" />
+                            {g.kind === "local" ? (
+                              <Monitor size={15} className="shrink-0" />
+                            ) : g.kind === "ssh" ? (
+                              <HardDrives size={15} className="shrink-0" />
                             ) : (
-                              <CaretDown size={9} weight="bold" />
+                              <span
+                                aria-hidden
+                                className={`size-2 shrink-0 rounded-[3px] ${g.color ? "" : "bg-tyba-text-faint"}`}
+                                style={g.color ? { background: colorFill(g.color) } : undefined}
+                              />
                             )}
-                            <span className="truncate text-[10px] font-medium uppercase tracking-[0.14em]">
-                              {name}
+                            <span className="min-w-0 flex-1 truncate text-left">
+                              {g.kind === "local" ? t("sidebarThisComputer") : g.label}
                             </span>
                           </button>
-                          <span className="h-px min-w-0 flex-1 bg-tyba-border" />
-                          <span className="font-mono text-[9px] text-tyba-text-faint">
-                            {list.length}
-                          </span>
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <button
                                 aria-label={t("addToGroup")}
-                                onClick={() => newSessionInGroup(name)}
-                                className="rounded-[3px] text-tyba-text-faint transition-colors hover:text-tyba-text"
+                                onClick={() => {
+                                  if (g.kind === "local") openNewSession();
+                                  else if (g.kind === "ssh" && g.host) void connectToHost(g.host);
+                                  else newSessionInGroup(g.label);
+                                }}
+                                className="text-[15px] font-medium leading-none text-tyba-text-faint transition-colors hover:text-tyba-text"
                               >
-                                <Plus size={11} weight="bold" />
+                                +
                               </button>
                             </TooltipTrigger>
-                            <TooltipContent side="bottom">
-                              {t("addToGroup")}
-                            </TooltipContent>
+                            <TooltipContent side="bottom">{t("addToGroup")}</TooltipContent>
                           </Tooltip>
-                        </span>
-                        {!collapsedGroups[name] && list.map(renderWorkspace)}
-                      </div>
-                    ))}
-                    {groupedWorkspaces.loose
-                      .filter(
-                        (w) =>
-                          !isConfigWorkspace(w) &&
-                          !isWorktreesWorkspace(w) &&
-                          !isConnectionsWorkspace(w) &&
-                          !isStatsWorkspace(w) &&
-                          !isAgentBoardWorkspace(w),
-                      )
-                      .map(renderWorkspace)}
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          variant="ghost"
-                          onClick={() => openNewSession()}
-                          aria-label={t("newSession")}
-                          className={`mt-0.5 h-8 shrink-0 gap-2 rounded-[4px] text-[13px] font-normal text-tyba-text-faint hover:bg-tyba-text/[.03] hover:text-tyba-text ${
-                            open ? "justify-start px-2" : "justify-center px-0"
-                          }`}
+                          <span aria-hidden className={`size-[7px] shrink-0 rounded-full ${groupDot}`} />
+                          <button
+                            aria-hidden
+                            tabIndex={-1}
+                            onClick={() =>
+                              setCollapsedGroups((prev) => ({
+                                ...prev,
+                                [g.key]: !prev[g.key],
+                              }))
+                            }
+                            // A seta na tinta do título (`.gh2`), não apagada.
+                            className="transition-colors hover:text-tyba-text"
+                          >
+                            {collapsed ? <CaretRight size={13} /> : <CaretDown size={13} />}
+                          </button>
+                        </div>
+                      );
+                      if (collapsed) return <div key={g.key}>{header}</div>;
+                      // Grupo aberto: o contorno fino em volta (referência: herdr).
+                      return (
+                        <div
+                          key={g.key}
+                          className="mx-0.5 mb-1.5 mt-1 flex flex-col gap-[3px] rounded-[12px] bg-tyba-raised/35 px-2 pb-2 pt-1 shadow-[inset_0_0_0_1px_var(--tyba-line)]"
                         >
-                          <Plus size={14} />
-                          {open && t("newSession")}
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent
-                        side={open ? "bottom" : "right"}
-                        className="flex items-center gap-2"
-                      >
-                        {t("newSession")}
-                      </TooltipContent>
-                    </Tooltip>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          variant="ghost"
-                          onClick={() =>
-                            void openViewTab("connections").catch(() => {})
-                          }
-                          aria-label={t("connectionsTitle")}
-                          className={`mt-0.5 h-8 shrink-0 gap-2 rounded-[4px] text-[13px] font-normal ${
-                            open ? "justify-start px-2" : "justify-center px-0"
-                          } ${
-                            activeTab?.view === "connections"
-                              ? "bg-tyba-text/[.05] text-tyba-text"
-                              : "text-tyba-text-faint hover:bg-tyba-text/[.03] hover:text-tyba-text"
-                          }`}
-                        >
-                          <HardDrives size={14} />
-                          {open && t("connectionsTitle")}
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent side={open ? "bottom" : "right"}>
-                        {t("connectionsTitle")}
-                      </TooltipContent>
-                    </Tooltip>
+                          {header}
+                          {g.list.map(renderWorkspace)}
+                        </div>
+                      );
+                    })}
                   </nav>
-                  {/* Sem divisa: quem marca a fronteira de rolagem é o fade
-                      no `nav` acima. A linha aqui ficava 21px acima da borda da
-                      linha de comando — duas pilhas ancoradas embaixo, com
-                      alturas que não têm por que coincidir, então qualquer
-                      valor escolhido hoje quebra quando uma delas mudar.
-                      O fade resolve por deleção, e informa mais: ele só existe
-                      quando há conteúdo escondido acima. */}
-                  <div className="flex shrink-0 flex-col px-2 pt-1 pb-2">
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          variant="ghost"
-                          onClick={() => void toggleAgentQueue().catch(() => {})}
-                          aria-label={t("agentsQueue")}
-                          className={`relative mt-0.5 h-8 shrink-0 gap-2 rounded-[4px] text-[13px] font-normal ${
-                            open ? "justify-start px-2" : "justify-center px-0"
-                          } ${
-                            activeWorkspace?.side_view === "agent-queue"
-                              ? "bg-tyba-text/[.05] text-tyba-text"
-                              : "text-tyba-text-faint hover:bg-tyba-text/[.03] hover:text-tyba-text"
-                          }`}
-                        >
-                          <AgentIcon size={14} />
-                          {open && t("agentsQueue")}
-                          {agentsWaiting > 0 && (
-                            <span
-                              className={
-                                open
-                                  ? "ml-auto text-[11px] text-tyba-amber"
-                                  : "absolute right-1 top-1 size-1.5 rounded-full bg-tyba-amber"
-                              }
-                            >
-                              {open ? agentsWaiting : null}
-                            </span>
-                          )}
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent side={open ? "bottom" : "right"}>
+                  <div
+                    className={`flex min-h-[96px] flex-[2] flex-col overflow-hidden shadow-[inset_0_1px_0_var(--tyba-line)] ${
+                      open ? "mx-3" : "mx-1"
+                    }`}
+                  >
+                    {/* Agentes (quadro): o rótulo com o badge de quem espera é
+                        a entrada da fila; embaixo, um cartão por agente. */}
+                    {open ? (
+                      <button
+                        onClick={() => void toggleAgentQueue().catch(() => {})}
+                        aria-label={t("agentsQueue")}
+                        aria-pressed={agentQueueOpen}
+                        className={`flex items-center px-3 pb-1.5 pt-4 text-[11px] font-semibold uppercase tracking-[0.04em] transition-colors hover:text-tyba-text ${
+                          agentQueueOpen ? "text-tyba-blue" : "text-tyba-text-faint"
+                        }`}
+                      >
                         {t("agentsQueue")}
-                      </TooltipContent>
-                    </Tooltip>
-                    {agentRows.length > 0 && (
-                      <div className="mt-0.5 max-h-[40vh] min-h-0 overflow-y-auto">
-                        <AgentsSidebar
-                          rows={agentRows}
-                          open={open}
-                          onSelect={jumpToAgent}
+                        {(approvals.length > 0 || agentsWaiting > 0) && (
+                          <span
+                            title={
+                              approvals.length > 0
+                                ? t("agentsApprovals", { count: approvals.length })
+                                : undefined
+                            }
+                            className="ml-auto flex"
+                          >
+                            <SidebarBadge count={approvals.length > 0 ? approvals.length : agentsWaiting} />
+                          </span>
+                        )}
+                      </button>
+                    ) : (
+                      <div className="mt-2">
+                        <SidebarItem
+                          open={false}
+                          active={agentQueueOpen}
+                          icon={<RobotIcon size={18} />}
+                          label={t("agentsQueue")}
+                          badge={approvals.length > 0 ? approvals.length : agentsWaiting}
+                          onClick={() => void toggleAgentQueue().catch(() => {})}
                         />
                       </div>
                     )}
+                    <div className="tyba-scroll-fade min-h-0 flex-1 overflow-y-auto pb-2">
+                      <AgentsSidebar
+                        rows={agentRows}
+                        open={open}
+                        subagents={subagentsBySession}
+                        onSelect={(sessionId, place) => {
+                          jumpToAgent(sessionId, place);
+                        }}
+                      />
+                    </div>
                   </div>
                 </aside>
               )}
 
-              <main ref={mainAreaRef} className="flex min-h-0 min-w-0 flex-1">
+              <main ref={mainAreaRef} className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
+                {gitScreenSession && activeWorkspace && (
+                  <GitScreen
+                    // Key com o tipo: Git, Docker e Serviços são irmãos aqui e
+                    // podem ser da MESMA sessão (um saindo enquanto o outro entra).
+                    // Só o id dava duas crianças com a mesma key, e o React
+                    // deixava a tela órfã no DOM, sem fechar (trava de 2026-11-02).
+                    key={`git:${gitScreenSession.id}`}
+                    session={gitScreenSession}
+                    // O repo da PRÓPRIA sessão da tela (worktree, senão o cwd
+                    // dela), não o do painel em foco: branch, ↑↓, Pull, push e
+                    // o "esta branch" do CI têm de bater com ela.
+                    repoRoot={gitScreenSession.worktree?.path ?? cwdKeyOf(gitScreenSession.id)}
+                    snapshots={repoSnapshots}
+                    exiting={gitMotion.exiting}
+                    editor={editorPref}
+                    suggestAgent={reviewAgent.trim() === "codex" ? "codex" : "claude"}
+                    onClose={() => void closeSideView(activeWorkspace.id).catch(() => {})}
+                    onFocusSession={goToSession}
+                    findSession={(id) => sessionById.get(id)}
+                    onSendToAgent={sendReviewToAgent}
+                    onResolveConflicts={resolveConflictsWithAgent}
+                    onOpenSession={adoptOpenedSession}
+                  />
+                )}
+                {dockerScreenSession && activeWorkspace && (
+                  <DockerScreen
+                    key={`docker:${dockerScreenSession.id}`}
+                    session={dockerScreenSession}
+                    workspaceId={activeWorkspace.id}
+                    state={activeWorkspace.screens.docker}
+                    host={dockerPanelHost}
+                    repoRoot={
+                      dockerScreenSession.id === activeId
+                        ? (activeGitStatus?.root ?? null)
+                        : null
+                    }
+                    exiting={dockerMotion.exiting}
+                    // Sessão que a lista ainda não tem acabou de nascer, não morreu.
+                    exitedOf={(id) => {
+                      const s = sessionById.get(id);
+                      return s ? isFinishedStatus(s.status) : false;
+                    }}
+                    onSessionsChanged={() => void refreshSessions()}
+                    onClose={() => void closeSideView(activeWorkspace.id).catch(() => {})}
+                  />
+                )}
+                {servicesScreenSession && activeWorkspace && (
+                  <ServicesScreen
+                    key={`services:${servicesScreenSession.id}`}
+                    session={servicesScreenSession}
+                    workspaceId={activeWorkspace.id}
+                    state={activeWorkspace.screens.services}
+                    hostAlias={servicesHostAlias}
+                    exiting={servicesMotion.exiting}
+                    labelOf={(id) => {
+                      const loc = findSessionLocation(layout.workspaces, id);
+                      const ws = loc && layout.workspaces.find((w) => w.id === loc.workspaceId);
+                      return ws?.name ?? sessionById.get(id)?.title ?? null;
+                    }}
+                    onFocusSession={focusSessionOrNode}
+                    onClose={() => void closeSideView(activeWorkspace.id).catch(() => {})}
+                  />
+                )}
+                {(filesScreenSession || screenEditors.length > 0) && (
+                  <FilesScreen
+                    open={filesTarget !== null}
+                    exiting={filesMotion.exiting}
+                    workspace={activeWorkspace ?? null}
+                    session={filesScreenSession}
+                    editors={screenEditors}
+                    findSession={(id) => sessionById.get(id)}
+                    snapshot={
+                      filesScreenSession
+                        ? snapshotForDir(
+                            repoSnapshots,
+                            filesScreenSession.worktree?.path ?? cwdKeyOf(filesScreenSession.id),
+                          )
+                        : undefined
+                    }
+                    editorPref={editorPref}
+                    finderShortcut={formatCombo(bindings.filesFinder)}
+                    rootLabelOf={(owner, wsId) => {
+                      const ws = layout.workspaces.find((w) => w.id === wsId);
+                      const root = ws?.repo_root ?? owner.worktree?.path ?? null;
+                      return root ? baseName(root.replace(/[/\\]+$/, "")) : (ws?.name ?? "");
+                    }}
+                    onClose={() =>
+                      activeWorkspace && void closeSideView(activeWorkspace.id).catch(() => {})
+                    }
+                    onOpenDiff={(sid) => void openDiffContentTab(sid).catch(() => {})}
+                    // O terminal novo nasce debaixo da tela: fecha ela para ele aparecer.
+                    onRunInTerminal={(command) => {
+                      if (activeWorkspace) void closeSideView(activeWorkspace.id).catch(() => {});
+                      void runInTerminal(command);
+                    }}
+                  />
+                )}
                 <div
                   // Sem `px-2`, de propósito. O respiro morava AQUI, e o que
                   // ele abria era uma faixa de 8px do fundo do app entre a
@@ -5429,11 +8708,13 @@ export default function App() {
                     sideVisible
                       ? sideExpanded
                         ? "hidden"
-                        : "flex shrink-0"
+                        : agentsSideNarrow
+                          ? "flex flex-1"
+                          : "flex shrink-0"
                       : "flex flex-1"
                   }`}
                   style={
-                    sideVisible && !sideExpanded
+                    sideVisible && !sideExpanded && !agentsSideNarrow
                       ? // O `minWidth` não é redundante com o clamp do arrasto:
                         // a razão é persistida, então uma janela redimensionada
                         // para menos — ou um valor gravado antes deste conserto
@@ -5445,20 +8726,17 @@ export default function App() {
                       : undefined
                   }
                 >
-                {activeWorkspace &&
-                  activeWorkspace.tabs.length > 0 &&
-                  activeTab?.view !== "settings" &&
-                  activeTab?.view !== "connections" &&
-                  activeTab?.view !== "stats" &&
-                  activeTab?.view !== "agent-board" && (
-                  <TabBar
-                    tabs={activeWorkspace.tabs}
-                    activeTab={activeWorkspace.active_tab}
-                    sessions={sessions}
-                    cwds={sessionCwds}
-                    onActivate={(id) => void activateTab(id)}
-                    onClose={(id) => void closeTabAndRefresh(id)}
-                    onNew={() => void newTab()}
+                {containerStrip && (
+                  <ContainerStrip
+                    key={containerStrip.id}
+                    containerId={containerStrip.id}
+                    current={containerStrip.current}
+                    onRestarted={() =>
+                      setLogsRestart((prev) => ({
+                        ...prev,
+                        [containerStrip.id]: (prev[containerStrip.id] ?? 0) + 1,
+                      }))
+                    }
                   />
                 )}
                 {broadcastTargets.length > 1 && (
@@ -5466,12 +8744,15 @@ export default function App() {
                     targets={broadcastTargets}
                     enabled={broadcastOn}
                     selected={broadcastSet}
-                    onToggle={setBroadcastOn}
+                    onToggle={toggleBroadcast}
                     onSelectedChange={setBroadcastSet}
                   />
                 )}
                 <div
                   ref={paneAreaRef}
+                  // A folha do terminal (opção G): acrílico, colada na barra e
+                  // na lateral — o material está em `[data-terminal-piece]`.
+                  data-terminal-piece
                   className="relative min-h-0 flex-1 overflow-hidden"
                 >
                   {searchOpen && activeId && (
@@ -5480,23 +8761,101 @@ export default function App() {
                       onClose={() => setSearchOpen(false)}
                     />
                   )}
-                  {activeTab?.view === "containers" && (
-                    <div className="absolute inset-0 flex">
-                      <ContainersView
-                        sshHost={dockerSshHost}
-                        onTargetChange={tagDockerWorkspace}
-                        onAvailableChange={setDockerUp}
-                        onRunningChange={setDockerRunning}
-                      />
-                    </div>
+                  {activeContent?.kind === "container-logs" && (
+                    <ContainerLogsView
+                      key={activeContent.containerId}
+                      containerId={activeContent.containerId}
+                      restartNonce={logsRestart[activeContent.containerId] ?? 0}
+                    />
                   )}
+                  {activeContent?.kind === "session-diff" &&
+                    (sessionById.get(activeContent.session) ? (
+                      <div className="absolute inset-0 flex">
+                        <DiffView
+                          key={activeContent.session}
+                          session={sessionById.get(activeContent.session) as Session}
+                          editor={editorPref}
+                          suggestAgent={
+                            reviewAgent.trim() === "codex" ? "codex" : "claude"
+                          }
+                          expanded
+                          asTab
+                          onToggleExpand={() => {}}
+                          onClose={() =>
+                            activeTab && void closeTabAndRefresh(activeTab.id)
+                          }
+                          onSendToAgent={(prompt) =>
+                            sendReviewToAgent(
+                              sessionById.get(activeContent.session) as Session,
+                              prompt,
+                            )
+                          }
+                          onResolveConflicts={(state) =>
+                            resolveConflictsWithAgent(
+                              sessionById.get(activeContent.session) as Session,
+                              state,
+                            )
+                          }
+                        />
+                      </div>
+                    ) : (
+                      <div className="absolute inset-0 flex items-center justify-center text-[12px] text-tyba-text-faint">
+                        {t("diffSessionGone")}
+                      </div>
+                    ))}
+                  {activeContent?.kind === "pr-list" &&
+                    (sessionById.get(activeContent.session) ? (
+                      <PrListView
+                        key={activeContent.session}
+                        session={sessionById.get(activeContent.session) as Session}
+                        onFocusSession={goToSession}
+                        onOpenPr={(n) =>
+                          void openGitScreen(activeContent.session, "prs", n).catch(() => {})
+                        }
+                      />
+                    ) : (
+                      <div className="absolute inset-0 flex items-center justify-center text-[12px] text-tyba-text-faint">
+                        {t("diffSessionGone")}
+                      </div>
+                    ))}
+                  {activeContent?.kind === "pr" &&
+                    (sessionById.get(activeContent.session) ? (
+                      <PrDetailView
+                        key={`${activeContent.session}:${activeContent.number}`}
+                        session={sessionById.get(activeContent.session) as Session}
+                        number={activeContent.number}
+                        onForward={async (sid, prompt) => {
+                          const target = sessionById.get(sid);
+                          if (target) await sendReviewToAgent(target, prompt);
+                        }}
+                        onOpenSession={adoptOpenedSession}
+                      />
+                    ) : (
+                      <div className="absolute inset-0 flex items-center justify-center text-[12px] text-tyba-text-faint">
+                        {t("diffSessionGone")}
+                      </div>
+                    ))}
+                  {activeContent?.kind === "git-log" &&
+                    (sessionById.get(activeContent.session) ? (
+                      <GitHistoryView
+                        key={activeContent.session}
+                        session={sessionById.get(activeContent.session) as Session}
+                      />
+                    ) : (
+                      <div className="absolute inset-0 flex items-center justify-center text-[12px] text-tyba-text-faint">
+                        {t("diffSessionGone")}
+                      </div>
+                    ))}
                   {activeTab?.view === "connections" && (
                     <div className="absolute inset-0 flex">
                       <ConnectionsView
                         onConnect={(host) => void connectToHost(host)}
+                        connectingHostIds={connectingHosts}
                         onConnectGroup={(group, hosts) =>
                           void connectGroup(group, hosts)
                         }
+                        liveSessions={liveHostSessions}
+                        onOpenSession={focusSessionOrNode}
                       />
                     </div>
                   )}
@@ -5511,7 +8870,6 @@ export default function App() {
                         sessions={sessions}
                         layout={layout}
                         activeSessionId={activeId}
-                        hostingBySession={hostingBySession}
                         nextAttentionCombo={bindings.nextAttentionSession}
                         onJump={jumpToAgent}
                         onNextAttention={goToNextAttention}
@@ -5528,14 +8886,34 @@ export default function App() {
                         }
                         onFocusSession={goToSession}
                         onReviewSession={(id) =>
-                          void openDiffTab(id).catch(() => {})
+                          void openDiffContentTab(id).catch(() => {})
                         }
                       />
                     </div>
                   )}
+                  {/* A launch config abre no lugar do shell, por cima de tudo
+                      que estiver na área — inclusive das Configurações, de
+                      onde ela costuma ser chamada. */}
+                  {shownLaunchDraft && (
+                    <div
+                      className="tyba-git-screen absolute inset-0 z-30 flex"
+                      data-exiting={launchMotion.exiting}
+                    >
+                      <LaunchConfigScreen
+                        key={shownLaunchDraft.id ?? "nova"}
+                        draft={shownLaunchDraft}
+                        onClose={() => setLaunchDraft(null)}
+                        onSaved={refreshLaunchConfigs}
+                        onOpen={(id) => void applyLaunchConfigById(id)}
+                      />
+                    </div>
+                  )}
                   {activeTab?.view === "settings" && (
-                    <div className="absolute inset-0 flex">
+                    <div className="tyba-git-screen absolute inset-0 flex" data-exiting={settingsExiting}>
                       <SettingsView
+                        initialSection={settingsSection}
+                        onClose={closeSettingsAnimated}
+                        onOpenConfig={() => void openUserConfig()}
                         launchConfigs={launchConfigs}
                         onApplyLaunchConfig={applyLaunchConfigById}
                         onEditLaunchConfig={editLaunchConfig}
@@ -5544,8 +8922,6 @@ export default function App() {
                         onRefreshLaunchConfigs={refreshLaunchConfigs}
                         version={version}
                         update={update}
-                        togglePref={togglePref}
-                        onTogglePrefChange={changeTogglePref}
                         detailsPref={detailsPref}
                         onDetailsPrefChange={changeDetailsPref}
                         bindings={bindings}
@@ -5573,29 +8949,13 @@ export default function App() {
                         onEditorChange={changeEditor}
                         reviewAgent={reviewAgent}
                         onReviewAgentChange={changeReviewAgent}
+                        remote={{
+                          hereIds: hereSessionIds,
+                          onOpen: (hostId, id) => void openRemoteSession(hostId, id),
+                        }}
                       />
                     </div>
                   )}
-                  {/* O painel É a área de terminal, e pinta como tal.
-                      Antes dos terminais no DOM, portanto atrás de todos.
-
-                      Sem isto, tudo que não é coberto pelo terminal nem pela
-                      lista mostra o fundo do app, mais claro: a faixa entre o
-                      último cartão e o bloco em execução, e a margem em volta
-                      dele. Cada pedaço aparece como um degrau de cor. */}
-                  {paneLayout?.panes.map((p) => (
-                    <div
-                      key={`pane-bg-${p.pane}`}
-                      className="pointer-events-none bg-tyba-sunken"
-                      style={{
-                        position: "absolute",
-                        left: `${p.x}%`,
-                        top: `${p.y}%`,
-                        width: `${p.w}%`,
-                        height: `${p.h}%`,
-                      }}
-                    />
-                  ))}
                   {sessions.map((s) => {
                     // Sem painel em aba nenhuma, sem terminal. Ver
                     // `pannedSessions`: a lista de sessões guarda as mortas, e
@@ -5605,297 +8965,65 @@ export default function App() {
                     const paneRect =
                       paneLayout?.panes.find((p) => p.session === s.id) ??
                       null;
-                    const pane = paneRect
-                      ? {
-                          left: paneRect.x,
-                          top: paneRect.y,
-                          width: paneRect.w,
-                          height: paneRect.h,
-                        }
-                      : null;
-                    // Em modo prompt o terminal ocupa uma faixa FIXA embaixo: a
-                    // lista de blocos a cobre quando ocioso e a revela quando um
-                    // comando roda, sem nunca redimensionar o PTY. Alt-screen é
-                    // a exceção — `vim` precisa do painel inteiro.
-                    const blocked =
-                      (promptModes[s.id] ?? false) &&
-                      !(altScreens[s.id] ?? false);
-                    const terminalBox =
-                      pane && blocked ? termRect(pane) : pane;
-                    const detected = detectedBySession.get(s.id) ?? null;
-                    const sshHostId =
-                      s.kind.type === "ssh" ? s.kind.host_id : null;
-                    const hosting = detected?.hosting ?? false;
-                    const jailed = detected?.jailed ?? false;
-                    const notice = showShellAgentNotice(
-                      s.kind,
-                      detected,
-                      hosting,
-                      dismissedShellNotices.get(s.id),
-                    );
-                    const unjailedNotice = showUnjailedNotice(
-                      s.kind,
-                      detected,
-                      hosting,
-                      jailed,
-                    );
-                    const resumeInvite = showAgentResumeInvite(
-                      s,
-                      resumableAgents.get(s.id),
-                      dismissedResumeInvites.has(s.id),
-                    );
-                    // A faixa da sessão remota: a linha que explica por que ela
-                    // é comum, ou o agente rodando no servidor sem jaula. Uma
-                    // só — as duas ocupam o mesmo lugar do pane.
-                    const remoteNotice = sshHostId
-                      ? paneNotice({
-                          integration: integrations[s.id],
-                          agent: remoteAgentNotice({
-                            command: sessionCommands[s.id],
-                            confirmed: remoteAgents[s.id],
-                          }),
-                        })
-                      : null;
-                    return (
-                      <TerminalView
-                        key={`${s.id}:${paneEpochs.get(s.id) ?? 0}`}
-                        sessionId={s.id}
-                        transport={transports[s.id] ?? INITIAL_TRANSPORT}
-                        agentNotice={
-                          notice && detected
-                            ? { binary: agentBinaryName(detected.kind) }
-                            : null
-                        }
-                        onReopenManaged={() =>
-                          void reopenShellAgentManaged(s.id)
-                        }
-                        onDismissNotice={() => dismissShellAgentNotice(s.id)}
-                        unjailedNotice={
-                          unjailedNotice && detected
-                            ? { binary: agentBinaryName(detected.kind) }
-                            : null
-                        }
-                        remoteNotice={remoteNotice}
-                        resumeNotice={
-                          resumeInvite && s.kind.type === "agent"
-                            ? { binary: agentBinaryName(s.kind.runner) }
-                            : null
-                        }
-                        onResumeAgent={() =>
-                          void resumeAgentConversation(s.id)
-                        }
-                        onDismissResume={() => dismissResumeInvite(s.id)}
-                        authAlert={
-                          runtimeAuthAlerts.has(s.id)
-                            ? { kind: runtimeAuthAlerts.get(s.id)! }
-                            : null
-                        }
-                        onDismissAuthAlert={() =>
-                          dismissRuntimeAuthAlert(s.id)
-                        }
-                        onPaste={deliverPaste}
-                        onSearch={() => setSearchOpen(true)}
-                        readOnly={s.id === activeId && ownsCommandLine}
-                        onReclaimFocus={() => setCommandLineNonce((n) => n + 1)}
-                        onAltScreen={(alt) =>
-                          setAltScreens((prev) =>
-                            prev[s.id] === alt
-                              ? prev
-                              : { ...prev, [s.id]: alt },
-                          )
-                        }
-                        onSplit={(kind) => void splitActive(kind)}
-                        visible={paneRect !== null}
-                        focused={s.id === activeId}
-                        reattaches={!ptyExitEndsSession(s.kind)}
-                        connection={
-                          s.kind.type === "ssh" ? s.connection : undefined
-                        }
-                        connectionFailure={
-                          s.kind.type === "ssh" ? s.connection_failure : null
-                        }
-                        knownHostsCommand={
-                          sshHostId ? knownHostsCommandFor(sshHostId) : null
-                        }
-                        onReconnect={
-                          s.kind.type === "ssh"
-                            ? () =>
-                                void reconnectSsh(s.id).catch((e) =>
-                                  toastError(
-                                    t("connectionsActionFailed"),
-                                    translateError(e, t),
-                                  ),
-                                )
-                            : undefined
-                        }
-                        onEditHost={
-                          sshHostId ? () => editSshHost(sshHostId) : undefined
-                        }
-                        onBroadcastInput={
-                          broadcastOn && s.kind.type === "ssh"
-                            ? handleBroadcastInput
-                            : undefined
-                        }
-                        exited={isFinishedStatus(s.status)}
-                        rect={terminalBox}
-                        // Só com a faixa ABERTA. `liveUsed` guarda a última
-                        // medida e não se apaga quando o comando termina: sem
-                        // esta guarda o recorte fica valendo para sempre, e o
-                        // terminal vira uma tira no rodapé assim que a lista
-                        // deixa de cobri-lo — num split, o painel sem blocos.
-                        liveUsed={
-                          blocked && liveOf(s.id) ? liveUsed[s.id] : undefined
-                        }
-                        swallowArrows={swallowsArrow({
-                          running: Boolean(sessionCommands[s.id]?.running),
-                          lineEcho: lineEcho[s.id] ?? false,
-                          altScreen: altScreens[s.id] ?? false,
-                        })}
-                        bindings={bindings}
-                        // Quem lê o teclado neste painel é um composer de
-                        // agente: a sessão gerenciada, ou o `claude` cru que
-                        // o probe achou rodando no shell. É o que libera
-                        // Shift/Ctrl/Option+Enter como quebra de linha.
-                        agentTui={s.kind.type === "agent" || detected !== null}
-                        onLineHeight={(px) => reportLineHeight(s.id, px)}
-                        onCellWidth={(px) => reportCellWidth(s.id, px)}
-                        onLiveRows={
-                          blocked
-                            ? (used, total, scrolled) =>
-                                reportLiveRows(s.id, used, total, scrolled)
-                            : undefined
-                        }
-                        onFocus={
-                          paneRect
-                            ? () => void focusPane(paneRect.pane)
-                            : undefined
-                        }
-                        onExit={() => void refreshSessions()}
-                      />
-                    );
+                    return renderPane(s, paneRect);
                   })}
-                  {/* Nada de objeto ou arrow montados aqui dentro: o corpo do
-                      painel é `memo`, e prop com identidade nova a cada quadro
-                      faz a comparação rasa falhar sempre. Ver
-                      `SessionBlocks`. */}
-                  {sessions.map((s) => {
-                    const paneRect =
-                      paneLayout?.panes.find((p) => p.session === s.id) ?? null;
-                    const blocked =
-                      paneRect !== null &&
-                      (promptModes[s.id] ?? false) &&
-                      !(altScreens[s.id] ?? false);
-                    if (!blocked || !paneRect) return null;
-                    return (
-                      <SessionBlocks
-                        key={`blocks-${s.id}`}
-                        {...sessionBlocksData({
-                          session: s,
-                          pane: paneRect,
-                          blocks: blocks[s.id],
-                          // `clear` não abre a faixa: ele não tem saída para
-                          // mostrar, e meio painel preto que aparece para logo
-                          // esvaziar tudo é um solavanco em cima de um comando
-                          // cujo ponto é sumir com as coisas.
-                          live: liveOf(s.id),
-                          // A lista cede à faixa só a altura que a saída usa de
-                          // fato. Sem isto ela larga metade do painel para um
-                          // terminal que costuma estar em boa parte vazio, e o
-                          // cartão nasce longe de onde a saída estava.
-                          used: liveUsed[s.id],
-                          headerPx: activeHeaderPx[s.id],
-                          fontSizePx: termFontSize,
-                          lineHeightPx:
-                            termLineHeight[s.id] ?? fallbackLineHeight,
-                          cellWidthPx: termCellWidth[s.id] ?? fallbackCellWidth,
-                          cwd: sessionCwds[s.id],
-                          active: s.id === activeId,
-                          command: sessionCommands[s.id]?.command,
-                          marked:
-                            blockPick?.session === s.id ? markedBlocks : null,
-                          copyCombo: formatCombo(bindings.copy),
-                        })}
-                        onInject={injectIntoActive}
-                        onFocusPane={focusPane}
-                        onPick={pickerFor(s.id)}
-                        onClearPick={clearPick}
-                        onHeaderPx={reportHeaderPx}
-                      />
-                    );
-                  })}
-                  {/* Onde o foco está. Uma barra, não uma moldura.
-
-                      O retângulo que morava aqui tinha dois problemas. O
-                      visível: ele somava-se ao contorno do cartão de bloco, e o
-                      olho lia dois retângulos aninhados sem saber qual dizia o
-                      quê. O invisível, e pior: ele não pintava. Medido num
-                      print real de dois painéis, varrendo a área inteira pixel
-                      a pixel, não havia UMA coluna verde — os 1833 pixels
-                      esverdeados eram chevron de bloco e saída de `ls`,
-                      espalhados por 1701 colunas e só 33 linhas. Uma borda
-                      seria uma coluna com mil linhas seguidas.
-
-                      O contorno volta inteiro, e em verde sólido — não em
-                      gradiente: gradiente esticado por um retângulo de mil
-                      pixels vira moldura de arco-íris. O gesto do gradiente é
-                      da ABA, curto; aqui o que se quer é cercar.
-
-                      Só o painel ATIVO ganha marca. Os inativos não precisam de
-                      contorno: o degrau de fundo (`pane-bg`) e o divisor já os
-                      separam, e era o retângulo neutro deles que fazia o
-                      segundo tipo de linha na tela. */}
-                  {(paneLayout?.panes.length ?? 0) > 1 &&
-                    paneLayout?.panes
-                      .filter((p) => p.session === activeId)
-                      .map((p) => (
-                        <div
-                          key={`pane-focus-${p.pane}`}
-                          className="pointer-events-none rounded-[4px]"
-                          style={{
-                            position: "absolute",
-                            left: `${p.x}%`,
-                            top: `${p.y}%`,
-                            width: `${p.w}%`,
-                            height: `${p.h}%`,
-                            border:
-                              "1px solid color-mix(in srgb, var(--tyba-green) 90%, transparent)",
-                            boxShadow:
-                              "0 0 0 1px color-mix(in srgb, var(--tyba-green) 18%, transparent), 0 0 16px -4px color-mix(in srgb, var(--tyba-green) 45%, transparent)",
-                            // Acima da lista de blocos, que é `z-10`. Sem isto
-                            // a marca fica DEBAIXO dos cartões — e como eles
-                            // cobrem quase todo o painel, ela some. Era isso, e
-                            // não o formato, que fazia o contorno antigo
-                            // parecer inexistente: ele estava lá, embaixo.
-                            zIndex: 30,
-                          }}
-                        />
-                      ))}
-                  {paneLayout?.agentViewers.map((v) => {
-                    const owner = sessionById.get(v.session);
-                    return (
-                      <SubagentViewer
-                        key={v.pane}
-                        sessionId={v.session}
-                        snapshot={subagentsBySession.get(v.session) ?? null}
-                        sessionEnded={
-                          owner ? isFinishedStatus(owner.status) : true
-                        }
-                        rect={{
-                          left: v.x,
-                          top: v.y,
-                          width: v.w,
-                          height: v.h,
-                        }}
-                        onClose={() => void closePane(v.pane).catch(() => {})}
-                        onFocus={() => void focusPane(v.pane).catch(() => {})}
-                      />
-                    );
-                  })}
+                  {/* Onde o foco está: foco B (dono, 2026-11-18) — sem marca
+                      no painel ativo; quem diz "é aqui" é o contraste dos
+                      outros, apagados (`.tyba-pane[data-pane-dim]`). */}
+                  {paneDrag &&
+                    (() => {
+                      // Quadros Z3/Z4: o alvo acende (centro troca, borda
+                      // move) e o fantasma segue o mouse.
+                      const drop = paneDrag.drop;
+                      const target = drop
+                        ? paneLayout?.panes.find((p) => p.pane === drop.pane)
+                        : undefined;
+                      const targetSession = target
+                        ? sessionById.get(target.session)
+                        : undefined;
+                      return (
+                        <>
+                          {drop && target && (
+                            <div
+                              className="pointer-events-none absolute z-30"
+                              style={{
+                                left: `${target.x}%`,
+                                top: `${target.y}%`,
+                                width: `${target.w}%`,
+                                height: `${target.h}%`,
+                              }}
+                            >
+                              {drop.kind === "swap" ? (
+                                <div className="absolute inset-[22%] flex items-center justify-center rounded-[6px] bg-[color-mix(in_srgb,var(--tyba-primary)_14%,transparent)] text-[11.5px] font-medium text-[var(--tyba-primary)] [box-shadow:inset_0_0_0_1.5px_var(--tyba-primary)]">
+                                  {t("paneDropSwap")}
+                                </div>
+                              ) : (
+                                <div
+                                  className="absolute flex items-center justify-center rounded-[6px] bg-[color-mix(in_srgb,var(--tyba-cyan)_14%,transparent)] text-[11.5px] font-medium text-[var(--tyba-cyan)] [box-shadow:inset_0_0_0_1.5px_var(--tyba-cyan)]"
+                                  style={DROP_EDGE_STYLE[drop.side]}
+                                >
+                                  {t(`paneDropMove_${drop.side}`, {
+                                    title: targetSession ? paneHeadName(targetSession) : "",
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          <div
+                            className="pointer-events-none absolute z-40 flex w-[150px] items-center gap-1.5 rounded-[8px] bg-[var(--tyba-glass-float)] px-[9px] py-1.5 text-[11px] text-tyba-text [box-shadow:var(--tyba-lens),var(--tyba-shadow-md)]"
+                            style={{ left: paneDrag.x + 12, top: paneDrag.y + 12 }}
+                          >
+                            <TerminalGlyph size={11} className="shrink-0" />
+                            <span className="truncate">{paneDrag.label}</span>
+                          </div>
+                        </>
+                      );
+                    })()}
                   {paneLayout?.dividers.map((d) => (
                     <div
                       key={d.split}
                       onPointerDown={startDividerDrag(d)}
-                      className={`absolute z-10 flex items-center justify-center ${
+                      className={`tyba-pane-divider absolute z-10 flex items-center justify-center ${
                         d.kind === "v"
                           ? "w-[7px] -translate-x-1/2 cursor-col-resize"
                           : "h-[7px] -translate-y-1/2 cursor-row-resize"
@@ -5918,124 +9046,145 @@ export default function App() {
                         // Mesmo peso do divisor do painel lateral: são a mesma
                         // peça de linguagem visual e destoar entre elas se lê
                         // como defeito.
-                        className={`rounded-full bg-tyba-border-strong/60 transition-colors hover:bg-tyba-green/70 ${
+                        // No claro, o fio do quadro ShellSplit (`.pane+.pane`):
+                        // glass-line e sem hover (`.tyba-mk-divider`).
+                        className={`tyba-mk-divider rounded-full bg-tyba-border-strong/60 transition-colors hover:bg-tyba-green/70 ${
                           d.kind === "v" ? "h-full w-px" : "h-px w-full"
                         }`}
                       />
                     </div>
                   ))}
                   {!activeTab && (
-                    <div
-                      className="absolute inset-0 flex flex-col items-center justify-center gap-5"
-                      style={{
-                        transform: `translateX(${-SIDEBAR_WIDTH[sidebar] / 2}px)`,
-                      }}
-                    >
-                      <TerminalWindow
-                        size={36}
-                        className="text-tyba-text-faint"
+                    // Quadro DirAB: centrada na área à direita da barra lateral.
+                    <div className="absolute inset-0 flex flex-col items-center justify-center">
+                      <EmptySessions
+                        hasWorkspaces={layout.workspaces.length > 0}
+                        bindings={bindings}
+                        hosts={sshHosts}
+                        onLaunch={launchFromEmpty}
+                        onChooseFolder={async () => {
+                          const dir = await openFileDialog({
+                            directory: true,
+                            multiple: false,
+                          });
+                          return typeof dir === "string" ? dir : null;
+                        }}
+                        onNewTab={() => void newTab()}
+                        onConnectSsh={() =>
+                          sshHosts.length > 0
+                            ? setHostPickerOpen(true)
+                            : void openViewTab("connections").catch(() => {})
+                        }
+                        onOrbit={() => {
+                          (document.activeElement as HTMLElement | null)?.blur();
+                          setOrbitOpen(true);
+                        }}
+                        onPalette={() => openPalette("actions")}
                       />
-                      <p className="text-sm text-tyba-text-faint">
-                        {layout.workspaces.length === 0
-                          ? t("noSessions")
-                          : t("noTabs")}
-                      </p>
-                      <div className="flex w-64 flex-col gap-px">
-                        {layout.workspaces.length === 0 ? (
-                          <button
-                            onClick={() => openNewSession()}
-                            className="flex h-8 items-center gap-2.5 rounded-[4px] px-2.5 text-[13px] text-tyba-text-muted transition-colors hover:bg-tyba-text/[.04] hover:text-tyba-text"
-                          >
-                            <Plus size={14} className="text-tyba-green" />
-                            <span className="flex-1 text-left">
-                              {t("newSession")}
-                            </span>
-                            <Shortcut combo={bindings.newTab} />
-                          </button>
-                        ) : (
-                          <button
-                            onClick={() => void newTab()}
-                            className="flex h-8 items-center gap-2.5 rounded-[4px] px-2.5 text-[13px] text-tyba-text-muted transition-colors hover:bg-tyba-text/[.04] hover:text-tyba-text"
-                          >
-                            <Plus size={14} className="text-tyba-green" />
-                            <span className="flex-1 text-left">
-                              {t("newTab")}
-                            </span>
-                            <Shortcut combo={bindings.newTab} />
-                          </button>
-                        )}
-                        <button
-                          onClick={() =>
-                            sshHosts.length > 0
-                              ? setHostPickerOpen(true)
-                              : void openViewTab("connections").catch(() => {})
-                          }
-                          className="flex h-8 items-center gap-2.5 rounded-[4px] px-2.5 text-[13px] text-tyba-text-muted transition-colors hover:bg-tyba-text/[.04] hover:text-tyba-text"
-                        >
-                          <HardDrives size={14} className="text-tyba-cyan" />
-                          <span className="flex-1 text-left">
-                            {sshHosts.length > 0
-                              ? t("connectSsh")
-                              : t("connectionsTitle")}
-                          </span>
-                        </button>
-                        <button
-                          onClick={() => openPalette("actions")}
-                          className="flex h-8 items-center gap-2.5 rounded-[4px] px-2.5 text-[13px] text-tyba-text-muted transition-colors hover:bg-tyba-text/[.04] hover:text-tyba-text"
-                        >
-                          <MagnifyingGlass size={14} />
-                          <span className="flex-1 text-left">
-                            {t("commandPalette")}
-                          </span>
-                          <Shortcut combo={bindings.paletteActions} />
-                        </button>
-                        <button
-                          onClick={toggleSidebar}
-                          className="flex h-8 items-center gap-2.5 rounded-[4px] px-2.5 text-[13px] text-tyba-text-muted transition-colors hover:bg-tyba-text/[.04] hover:text-tyba-text"
-                        >
-                          <SidebarSimple size={14} />
-                          <span className="flex-1 text-left">
-                            {t("togglePanel")}
-                          </span>
-                          <Shortcut combo={bindings.panel} />
-                        </button>
-                      </div>
                     </div>
                   )}
+                  {activeSession && richInputVisible && !ownsCommandLine && (() => {
+                    // Flutua sobre o rodapé do painel ativo em vez de ocupar
+                    // uma faixa abaixo dele: abrir e fechar a caixa não
+                    // redimensiona o PTY, e o agente segue com o painel todo.
+                    const rect = paneLayout?.panes.find(
+                      (p) => p.session === activeSession.id,
+                    );
+                    return (
+                      <div
+                        className="absolute z-40 px-4 pb-4"
+                        style={
+                          rect
+                            ? {
+                                left: `${rect.x}%`,
+                                width: `${rect.w}%`,
+                                bottom: `${100 - rect.y - rect.h}%`,
+                              }
+                            : { left: 0, right: 0, bottom: 0 }
+                        }
+                      >
+                        <RichInput
+                          key={activeSession.id}
+                          sessionId={activeSession.id}
+                          pref={richInputPref}
+                          focusNonce={richInputFocusNonce}
+                          openedExplicitly={richInputOpened.has(activeSession.id)}
+                          prefill={launchPrefills[activeSession.id] ?? null}
+                          onFocusChange={(focused) => {
+                            richInputFocused.current = focused;
+                          }}
+                          onClose={() => closeRichInput(activeSession.id)}
+                        />
+                      </div>
+                    );
+                  })()}
                 </div>
-                {activeSession && lineIsVisible && (
-                  <CommandLine
-                    key={`${activeSession.id}:line`}
-                    sessionId={activeSession.id}
-                    cwd={activeCwdKey}
-                    program={programName(activeCommand?.command)}
-                    canCollapse={(paneLayout?.panes.length ?? 1) <= 1}
-                    scope={historyScope}
-                    focusNonce={commandLineNonce}
-                    state={commandLineState}
-                    inject={injected}
-                    draft={drafts.current[activeSession.id] ?? ""}
-                    onDraftChange={rememberDraft}
-                  />
-                )}
-                {activeSession && richInputVisible && !ownsCommandLine && (
-                  <RichInput
-                    key={activeSession.id}
-                    sessionId={activeSession.id}
-                    pref={richInputPref}
-                    focusNonce={richInputFocusNonce}
-                    openedExplicitly={richInputOpened.has(activeSession.id)}
-                    prefill={launchPrefills[activeSession.id] ?? null}
-                    onFocusChange={(focused) => {
-                      richInputFocused.current = focused;
+                {/* Rodapé da COLUNA do terminal (quadro Shell): começa à direita da
+                    lateral e para onde o terminal para. Some junto com a coluna
+                    quando o painel lateral vai para tela cheia (`hidden`), então não
+                    empilha com o rodapé do painel nem monta o `RichInput` num
+                    `display: none`. */}
+                {activeTab && activeWorkspace && (
+                  <Toolbar
+                    hints={[
+                      {
+                        key: "actions",
+                        label: t("hintCommands"),
+                        combo: bindings.paletteActions,
+                        onClick: () => openPalette("actions"),
+                      },
+                      {
+                        key: "history",
+                        label: t("hintHistory"),
+                        combo: bindings.paletteHistory,
+                        onClick: () => openPalette("history"),
+                      },
+                      {
+                        key: "snippets",
+                        label: t("hintSnippets"),
+                        combo: bindings.paletteSnippets,
+                        onClick: () => openPalette("snippets"),
+                      },
+                      {
+                        key: "shortcuts",
+                        label: t("hintShortcuts"),
+                        icon: <Kbd>?</Kbd>,
+                        onClick: () => setShortcutsOpen((open) => !open),
+                      },
+                    ]}
+                    pref={toolbarPref}
+                    cwd={activeChips.cwd}
+                    branch={activeChips.branch}
+                    snapshot={activeChips.snapshot}
+                    remoteChanged={activeChips.remoteChanged}
+                    hasWorktree={Boolean(
+                      activeSession?.worktree ??
+                        worktreeSessionOf(activeWorkspace)?.worktree,
+                    )}
+                    onOpenDiff={() => {
+                      const target = activeSession?.worktree
+                        ? activeSession
+                        : (worktreeSessionOf(activeWorkspace) ?? activeSession);
+                      if (target) void openDiffContentTab(target.id).catch(() => {});
                     }}
-                    onClose={() => closeRichInput(activeSession.id)}
+                    showRichInput={richInputEligible && !richInputVisible}
+                    richInputCombo={bindings.richInput}
+                    onOpenRichInput={() => {
+                      if (activeId) openRichInput(activeId);
+                    }}
+                    suggestPlugin={
+                      (activeId && detectedBySession.get(activeId)?.suggestPlugin) ||
+                      false
+                    }
+                    sessionId={activeId ?? null}
+                    pill={footerPill}
+                    rootRef={footerRef}
                   />
                 )}
                 </div>
                 {sideVisible && activeWorkspace && (
                   <>
-                    {!sideExpanded && (
+                    {!sideExpanded && !agentsSideNarrow && (
                       <div
                         onPointerDown={startSideDrag}
                         className="z-10 flex w-[7px] shrink-0 cursor-col-resize items-stretch justify-center"
@@ -6058,24 +9207,84 @@ export default function App() {
                       // na metade de cima e sumia na de baixo, onde os dois
                       // lados mediam a mesma cor. Fundo constante é o que
                       // permite a linha do divisor recuar para o hover.
-                      style={sideExpanded ? undefined : { minWidth: SIDE_MIN_PX }}
-                      className={`flex min-h-0 min-w-0 flex-1 bg-tyba-surface${
+                      // Mockups Painel*: no escuro `#0a0a0b`, no claro o vidro
+                      // a 62%, sempre com a linha fina à esquerda.
+                      style={
+                        sideExpanded
+                          ? undefined
+                          : agentsSideNarrow
+                            ? { width: AGENTS_PANEL_WIDTH_PX }
+                            : { minWidth: SIDE_MIN_PX }
+                      }
+                      className={`flex min-h-0 min-w-0 ${
+                        agentsSideNarrow
+                          ? "tyba-side-sheet shrink-0"
+                          : "tyba-side-sheet flex-1"
+                      }${
                         renderSideView?.startsWith("agents:")
                           ? agentsMotion.exiting
                             ? " tyba-panel-exit"
                             : " motion-safe:animate-tyba-panel-in"
                           : ""
                       }`}
+                      role="complementary"
+                      aria-label={t("sidePanelNav")}
+                      onKeyDown={(e) => {
+                        const target = e.target as HTMLElement;
+                        // Evento de portal (popover, select) borbulha pela
+                        // árvore React mas não está no DOM do painel: o Esc
+                        // é dele, não do painel.
+                        if (!e.currentTarget.contains(target)) return;
+                        if (
+                          escClosesPanel({
+                            key: e.key,
+                            defaultPrevented: e.defaultPrevented,
+                            targetEditable:
+                              target.isContentEditable ||
+                              target.tagName === "INPUT" ||
+                              target.tagName === "TEXTAREA" ||
+                              target.tagName === "SELECT",
+                          })
+                        ) {
+                          void closeSideView(activeWorkspace.id).catch(
+                            () => {},
+                          );
+                        }
+                      }}
                     >
-                      {renderSideView === "agent-queue" ? (
+                      {renderSideView?.startsWith("history:") ? (
+                        historyPanelTarget ? (
+                          <HistoryPanel
+                            key={historyPanelTarget.id}
+                            session={historyPanelTarget}
+                            repoRoot={
+                              historyPanelTarget.id === activeId
+                                ? (activeGitStatus?.root ?? null)
+                                : null
+                            }
+                            onInsert={(command) =>
+                              injectInto(historyPanelTarget.id, command)
+                            }
+                            onClose={() =>
+                              void closeSideView(activeWorkspace.id).catch(
+                                () => {},
+                              )
+                            }
+                          />
+                        ) : (
+                          <div className="flex flex-1 items-center justify-center text-[12px] text-tyba-text-faint">
+                            {t("diffSessionGone")}
+                          </div>
+                        )
+                      ) : renderSideView === "agent-queue" ? (
                         <AgentsQueue
                           sessions={sessions}
                           layout={layout}
                           approvals={approvals}
-                          hostingBySession={hostingBySession}
-                          onJump={jumpToAgent}
+                          detected={detectedAgents}
+                            onJump={jumpToAgent}
                           onReviewDiff={(id) =>
-                            void openDiffTab(id).catch(() => {})
+                            void openDiffContentTab(id).catch(() => {})
                           }
                           onClose={() =>
                             void closeSideView(activeWorkspace.id).catch(
@@ -6085,114 +9294,31 @@ export default function App() {
                         />
                       ) : renderSideView?.startsWith("agents:") ? (
                         agentsTarget ? (
-                          <AgentsPanel
+                          <SubagentDetail
                             key={agentsTarget.id}
-                            session={agentsTarget}
+                            sessionId={agentsTarget.id}
                             snapshot={
                               subagentsBySession.get(agentsTarget.id) ?? null
-                            }
-                            ungated={agentsPanelUngated(
-                              agentsTarget.kind,
-                              hostingBySession.get(agentsTarget.id) ?? false,
-                            )}
-                            orchestratorTitle={
-                              agentsTarget.kind.type === "shell"
-                                ? (() => {
-                                    const d = detectedBySession.get(
-                                      agentsTarget.id,
-                                    );
-                                    return d ? agentBinaryName(d.kind) : null;
-                                  })()
-                                : null
-                            }
-                            expanded={sideExpanded}
-                            onToggleExpand={() =>
-                              void setSideViewExpanded(
-                                activeWorkspace.id,
-                                !sideExpanded,
-                              ).catch(() => {})
                             }
                             onClose={() =>
                               void closeSideView(activeWorkspace.id).catch(
                                 () => {},
                               )
                             }
-                            onSelect={(agentId) => {
-                              void focusSubagent(
-                                agentsTarget.id,
-                                agentId,
-                              ).catch(() => {});
-                              void openSubagentViewer(agentsTarget.id).catch(
-                                () => {},
-                              );
-                            }}
                           />
                         ) : (
                           <div className="flex flex-1 items-center justify-center text-[12px] text-tyba-text-faint">
                             {t("agentsSessionGone")}
                           </div>
                         )
-                      ) : renderSideView?.startsWith("tunnels:") ? (
-                        tunnelsTarget ? (
-                          <TunnelsView
-                            key={tunnelsTarget.id}
-                            session={tunnelsTarget}
-                            hostAlias={tunnelsHostAlias}
-                            expanded={sideExpanded}
-                            onToggleExpand={() =>
-                              void setSideViewExpanded(
-                                activeWorkspace.id,
-                                !sideExpanded,
-                              ).catch(() => {})
-                            }
-                            onClose={() =>
-                              void closeSideView(activeWorkspace.id).catch(
-                                () => {},
-                              )
-                            }
-                          />
-                        ) : (
-                          <div className="flex flex-1 items-center justify-center text-[12px] text-tyba-text-faint">
-                            {t("tunnelsSessionGone")}
-                          </div>
-                        )
-                      ) : renderSideView?.startsWith("files:") ? (
-                        filesTarget ? (
-                          <FilesPanel
-                            key={filesTarget.id}
-                            session={filesTarget}
-                            editor={editorPref}
-                            expanded={sideExpanded}
-                            openRequest={
-                              fileOpenRequest &&
-                              fileOpenRequest.id === filesTarget.id
-                                ? {
-                                    path: fileOpenRequest.path,
-                                    nonce: fileOpenRequest.nonce,
-                                  }
-                                : null
-                            }
-                            onToggleExpand={() =>
-                              void setSideViewExpanded(
-                                activeWorkspace.id,
-                                !sideExpanded,
-                              ).catch(() => {})
-                            }
-                            onClose={() =>
-                              void closeSideView(activeWorkspace.id).catch(
-                                () => {},
-                              )
-                            }
-                            onJumpToDiff={() =>
-                              void openDiffTab(filesTarget.id).catch(() => {})
-                            }
-                            onRunInTerminal={runInTerminal}
-                          />
-                        ) : (
-                          <div className="flex flex-1 items-center justify-center text-[12px] text-tyba-text-faint">
-                            {t("filesSessionGone")}
-                          </div>
-                        )
+                      ) : containerFilesTarget(renderSideView) ? (
+                        <ContainerFilesPanel
+                          key={containerFilesTarget(renderSideView) as string}
+                          containerId={containerFilesTarget(renderSideView) as string}
+                          onClose={() =>
+                            void closeSideView(activeWorkspace.id).catch(() => {})
+                          }
+                        />
                       ) : sideTarget ? (
                         <DiffView
                           key={sideTarget.id}
@@ -6230,6 +9356,27 @@ export default function App() {
                 )}
               </main>
 
+              {/* O Inbox abre pela direita, do lado do ícone dele no header
+                  (dono, 2026-11-19). */}
+              <ErrorBoundary region="notificações">
+                <NotificationsInbox
+                  sessions={sessions}
+                  approvals={approvals}
+                  open={inboxOpen}
+                  onOpenChange={setInboxOpen}
+                  onGoToSession={goToSession}
+                  onGoToRemote={goToRemote}
+                  hosts={inboxHosts}
+                  onBadgeChange={setInboxBadge}
+                  onResumedNode={(node) => {
+                    // Vai ao nó retomado no Orbit (o terminal de baixo larga o foco).
+                    (document.activeElement as HTMLElement | null)?.blur();
+                    setOrbitOpen(true);
+                    setOrbitFocus((f) => ({ node, nonce: (f?.nonce ?? 0) + 1 }));
+                  }}
+                />
+              </ErrorBoundary>
+
               <ShortcutsPanel
                 open={shortcutsOpen}
                 bindings={bindings}
@@ -6237,39 +9384,7 @@ export default function App() {
               />
           </>
         </div>
-        {/* Rodapé da JANELA, não da coluna do terminal. Enquanto ele morava
-            dentro da coluna, a linha dele parava no meio da tela — aqui é uma
-            só, de moldura a moldura.
-            `!sideExpanded` não é detalhe: com o painel em tela cheia a coluna
-            do terminal ganha `hidden`, e antes o rodapé sumia junto por ser
-            filho dela. Solto aqui ele sobreviveria — empilhando uma segunda
-            barra debaixo do rodapé do próprio painel, e pior, o botão de
-            entrada rica continuaria montando o `RichInput` DENTRO da coluna
-            escondida: nada aparece e o foco entra num `display: none`. */}
-        {activeTab && activeWorkspace && !(sideVisible && sideExpanded) && (
-          <Toolbar
-            pref={toolbarPref}
-            cwd={activeChips.cwd}
-            branch={activeChips.branch}
-            snapshot={activeChips.snapshot}
-            remoteChanged={activeChips.remoteChanged}
-            hasWorktree={Boolean(
-              activeSession?.worktree ??
-                worktreeSessionOf(activeWorkspace)?.worktree,
-            )}
-            onOpenDiff={() => {
-              const target = activeSession?.worktree
-                ? activeSession
-                : (worktreeSessionOf(activeWorkspace) ?? activeSession);
-              if (target) void openDiffTab(target.id).catch(() => {});
-            }}
-            showRichInput={richInputEligible && !richInputVisible}
-            richInputCombo={bindings.richInput}
-            onOpenRichInput={() => {
-              if (activeId) openRichInput(activeId);
-            }}
-          />
-        )}
+        </div>
       </div>
     </TooltipProvider>
   );

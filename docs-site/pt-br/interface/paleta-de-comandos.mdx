@@ -30,9 +30,9 @@ description: "É um diálogo com vários modos — e o que você quer depende de
 **Se você vem do VS Code, o `⇧` está trocado.** Lá `⌘⇧P` é a paleta de comandos. Aqui `⌘⇧P` é a de **sessões** — a de ações é `⌘P` limpo.
 </Warning>
 
-É o mesmo diálogo. No topo há um botão por modo, cada um com o próprio atalho ao lado; dá para trocar com o clique, sem fechar.
+É o mesmo diálogo. `Tab` passa de um modo ao outro sem fechar; no tema escuro há também um botão por modo no topo. Com a paleta de ações aberta, o campo pergunta *O que você quer fazer?*
 
-O ícone de lupa no cabeçalho abre a paleta de **ações**.
+A dica **Comandos**, no rodapé do terminal, abre a paleta de **ações**.
 
 ## Navegar
 
@@ -46,21 +46,32 @@ Digitar filtra. Sem resultado, ela diz *Nada encontrado*.
 
 ## A paleta de ações
 
-`⌘P` / `Ctrl+Shift+P`. Quatro grupos.
+`⌘P` / `Ctrl+Shift+P`. Os grupos, de cima para baixo: **Ações**, **Abrir launch config** (quando há alguma salva), **Conexões SSH** (os hosts com o [daemon do TYBA](/pt-br/ssh/daemon-no-host): abre uma sessão que segue viva lá), **Tema**, **Fonte da interface** e **Idioma**.
+
+{/* PRINT: paleta-acoes — paleta de ações aberta no tema claro, campo "O que você quer fazer?" vazio, grupo Ações à vista com Nova sessão, Nova launch config, Arquivos, Serviços e portas, Git: histórico do repositório
+<Frame>![A paleta de ações](/images/v2/paleta-acoes.png)</Frame> */}
 
 ### Ações
 
 | Item | Atalho |
 | --- | --- |
-| **Nova sessão** | — |
+| **Nova sessão** | `⌘N` / `Ctrl+Shift+N` |
+| **Nova launch config** | — |
+| **Salvar workspace como launch config** | — |
 | **Nova sessão isolada em worktree** | `⌘⇧T` / `Ctrl+Alt+Shift+T` |
-| **Nova aba** | `⌘T` / `Ctrl+Shift+T` |
-| **Fechar painel** | `⌘W` / `Ctrl+Shift+W` |
+| **Nova tab** | `⌘T` / `Ctrl+Shift+T` |
+| **Fechar pane** | `⌘W` / `Ctrl+Shift+W` |
 | **Alternar painel** | `⌘B` / `Ctrl+Shift+B` |
-| **Configurações** | — |
+| **Arquivos** | `⌘⇧E` / `Ctrl+Shift+E` |
+| **Serviços e portas** | — |
+| **Git: histórico do repositório** | — |
+| **Agentes** (o [quadro de agentes](/pt-br/agente/quadro-de-agentes)) | — |
+| **Estatísticas de agentes** | — |
+| **Configurações** | `⌘,` / `Ctrl+,` |
+| **Passar para outro agente** | — |
 
 <Note>
-*Fechar painel* só aparece quando há um workspace ativo. Sem nada aberto, não há painel para fechar.
+Os itens que agem numa sessão — *Salvar workspace…*, *Fechar pane*, *Arquivos*, *Serviços e portas*, o histórico do Git e *Passar para outro agente* — só aparecem quando há uma sessão que os comporte. *Passar para outro agente* fica apagado enquanto o turno não termina.
 </Note>
 
 ### Tema
@@ -110,23 +121,48 @@ O ranking não é só cronológico: pesa quantas vezes você rodou e há quanto 
 <Note>
 O histórico é gravado pela [shell integration](/pt-br/terminal/shell-integration), e **não** depende da [linha de comando do TYBA](/pt-br/terminal/linha-de-comando): funciona com o prompt do seu shell do jeito que sempre foi.
 
-Comando iniciado por **espaço** não entra — é a mesma convenção do `HISTCONTROL=ignorespace` do shell. Desligar de vez e apagar o que já foi gravado: **Configurações → Code**.
+Comando iniciado por **espaço** não entra — é a mesma convenção do `HISTCONTROL=ignorespace` do shell. Desligar de vez e apagar o que já foi gravado: **Configurações → Terminal → Histórico**, em *Guardar os comandos* e *Apagar o histórico*.
 </Note>
 
 ## Snippets
 
 `⌘⇧R` / `Ctrl+Alt+Shift+R`. Comandos que você guardou com nome e descrição, para não decorar.
 
-Um snippet pode ter **campos**: ao escolher, o TYBA pergunta o valor de cada um antes de devolver o comando pronto para a linha. Criar, editar e apagar é em **Configurações → Code**.
+Um snippet pode ter **campos**: ao escolher, o TYBA pergunta o valor de cada um antes de devolver o comando pronto para a linha. Criar, editar e apagar é em **Configurações → Terminal → Snippets**.
+
+### Salvar como snippet
+
+Qualquer comando que você rodou vira snippet em dois gestos:
+
+- **No bloco**: o ícone de marcador, o último da fileira que aparece ao passar o mouse.
+- **No histórico** (`⌘R`): selecione o comando e aperte `⌘S` / `Ctrl+S`.
+
+Quando o **mesmo `curl`** roda pela segunda vez — mesmo método, host e caminho; ids numéricos e UUIDs do caminho contam como iguais —, o TYBA oferece salvar numa linha discreta no pé do bloco: **Salvar…**, **Agora não** (volta na próxima repetição) ou **Não perguntar mais para este comando** (a lista fica em **Configurações → Terminal → Snippets**, de onde você pode desfazer). Só `curl` recebe esse convite.
+
+O diálogo sugere um **alias** a partir do caminho (`/pedidos/4821` → `pedido`), avisa se um comando do shell ou outro snippet já tem esse nome e mostra o comando que fica salvo. Host e ids do caminho viram campos (`{{host}}`, `{{id}}`) ou ficam fixos, à sua escolha.
+
+<Warning>
+**Segredo nunca vai para o snippet.** Token de `Authorization`, senha do `-u user:senha`, `api_key=`/`token=` na URL e tudo que o TYBA já redige viram `{{token}}` (pedido na hora) ou uma variável de ambiente como `$API_TOKEN` (lida pelo shell). Fixo não é opção.
+</Warning>
+
+### Snippet com segredo
+
+Digite o alias na linha com os campos comuns na ordem — `pedido 4821` preenche o `{{id}}`. O segredo **nunca** vem pela posição: o TYBA abre um diálogo com o campo mascarado e, ao **Rodar**, executa o comando direto, sem devolvê-lo para a linha com o token à vista. O bloco e o histórico gravam o token redigido — também quando o app fecha com o comando ainda rodando: no disco fica só uma impressão do valor (HMAC com uma chave da instalação), nunca o valor. Escolher o snippet pela paleta segue o mesmo caminho.
+
+O valor precisa ter pelo menos 12 caracteres, só letras, dígitos e `. _ ~ + / = : @ % -`, e não pode começar por `-`, `@`, `:`, `~` ou `=`. Fora disso, salve o snippet com a variável de ambiente. Snippet que veio do `.tyba/config.toml` de um repositório mostra de qual repositório é antes de pedir o segredo.
+
+<Note>
+O que o shell guarda no próprio arquivo de histórico (`~/.zsh_history`, `~/.bash_history`) é com ele. Para o token não passar nem por ali, salve o snippet com a variável de ambiente.
+</Note>
 
 ## O que não tem na paleta
 
 | | |
 | --- | --- |
 | **Split** | Não existe. Dividir é só por atalho ou botão direito no terminal — veja [split de painéis](/pt-br/interface/split-de-paineis). |
-| **SSH / conexões** | Não existe. Conectar num host é pela vista *Conexões SSH*, no rodapé da sidebar. |
 | **Renomear, colorir, agrupar ou encerrar workspace** | Não existe. Tudo isso é [menu de contexto](/pt-br/interface/abas-e-workspaces#o-menu-de-contexto). |
 | **Trocar de aba** | Não existe. A paleta de sessões vai a workspaces, nunca a uma aba específica. |
+| **Conectar num host novo** | Não existe. A paleta só reabre sessões do daemon de um host; conectar é pela vista *Conexões SSH*, no topo da sidebar. |
 | **Chips, atalhos, containers** | Não existem. Só via *Configurações* e o cabeçalho. |
 
 <Warning>
