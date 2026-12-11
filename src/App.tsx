@@ -446,6 +446,9 @@ import {
   withoutResolved,
 } from "./lib/approvalPanel";
 import { basename } from "@/lib/utils";
+import { accountProfileLogin, type AccountProfileView, type ProfileAccount } from "./lib/accountProfile";
+import { firstProfile, loginAccountKey, profileStartDir } from "./lib/accountProfileView";
+import { ProfileChip } from "./components/ProfileChip";
 import {
   SESSION_FILTER_KEYS,
   SESSION_FILTER_STATES,
@@ -4315,7 +4318,7 @@ export default function App() {
 
   // "Ajustar" do toast: Configurações já na seção SSH. Volta ao normal quando
   // a tela de Configurações sai.
-  const [settingsSection, setSettingsSection] = useState<"ssh" | undefined>();
+  const [settingsSection, setSettingsSection] = useState<"ssh" | "profiles" | undefined>();
   const activeView = activeTab?.view;
   useEffect(() => {
     if (activeView !== "settings") setSettingsSection(undefined);
@@ -4324,6 +4327,34 @@ export default function App() {
     setSettingsSection("ssh");
     void openViewTab("settings").catch(() => {});
   }, []);
+  // Perfis (P3): "Voltar a Perfis" da aba de login.
+  const openProfileSettings = useCallback(() => {
+    setSettingsSection("profiles");
+    void openViewTab("settings").catch(() => {});
+  }, []);
+  // Perfis: as duas ações do detalhe que abrem sessão. O perfil da sessão é
+  // decidido pelo core (pela pasta, ou pela aba de login); aqui só se abre.
+  const profileActions = useMemo(
+    () => ({
+      onNewSession: (profile: AccountProfileView) => {
+        const dir = profileStartDir(profile.folders);
+        void newSession(dir, dir ? basename(dir) : "shell");
+      },
+      onLogin: async (profile: AccountProfileView, account: ProfileAccount) => {
+        const session = await accountProfileLogin(profile.id, account);
+        setSessions((prev) => upsertSession(prev, session));
+        const name = t("profileLoginTab", { account: t(loginAccountKey(account)) });
+        try {
+          const workspaceId = await createWorkspace(name, null, session.id);
+          // Nome fixo: o automático seguiria o cwd e perderia o "Entrar · …".
+          await renameWorkspace(workspaceId, name);
+        } catch {
+          void disposeSession(session.id).catch(() => {});
+        }
+      },
+    }),
+    [newSession, t],
+  );
 
   /** `replace`: o shell do `ssh` digitado que a sessão integrada substitui. */
   const connectToHost = useCallback(async (host: Host, replace: SessionId | null = null) => {
@@ -6856,6 +6887,8 @@ export default function App() {
     );
     const ports = workspacePorts(sessionPorts, workspaceSessions);
     const portsChip = chipText(ports);
+    // Perfis (P4): a etiqueta do perfil na linha de estado.
+    const wsProfile = isConfig || isWtView ? null : firstProfile(workspaceSessions, sessionById);
     const dot = workspaceDotOf(w);
     // O ponto do ícone (quadro: `sdot`): pedir alguém vence; depois o estado
     // do agente; um comando rodando numa sessão sem agente.
@@ -6938,8 +6971,9 @@ export default function App() {
                       : "~"}
                 </span>
               )}
-              {!isConfig && !isWtView && (agentLine || runningCmd || branch || showDetails) && (
+              {!isConfig && !isWtView && (agentLine || runningCmd || branch || showDetails || wsProfile) && (
                 <span className="flex w-full min-w-0 items-center gap-1.5 font-mono text-[10.5px] font-medium leading-4">
+                  {wsProfile && <ProfileChip name={wsProfile.name} color={wsProfile.color} small />}
                   {agentStatus && agentLine ? (
                     <span
                       className={`flex min-w-0 items-center gap-1.5 ${agentStatus.visual.textClass}`}
@@ -7483,6 +7517,11 @@ export default function App() {
             remoteAgentWait={remoteAgentWaitOnDrop(s)}
             remoteInstall={daemonHostId ? s.remote_install : null}
             onOpenSettings={daemonHostId ? openSshSettings : undefined}
+            profileLogin={
+              s.login_for && s.profile
+                ? { name: s.profile.name, onBack: openProfileSettings }
+                : null
+            }
             knownHostsCommand={
               sshHostId ? knownHostsCommandFor(sshHostId) : null
             }
@@ -7687,6 +7726,7 @@ export default function App() {
               key={`${s.id}:line`}
               sessionId={s.id}
               cwd={cwdKeyOf(s.id)}
+              profile={s.profile ?? null}
               program={programName(
                 sessionCommands[s.id]?.command,
               )}
@@ -8953,6 +8993,7 @@ export default function App() {
                           hereIds: hereSessionIds,
                           onOpen: (hostId, id) => void openRemoteSession(hostId, id),
                         }}
+                        profileActions={profileActions}
                       />
                     </div>
                   )}

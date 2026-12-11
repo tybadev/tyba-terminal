@@ -78,6 +78,8 @@ export const SessionBlocks = memo(function SessionBlocks({
   cellWidthPx,
   openedCwd,
   openedAtMs,
+  openedProfileName,
+  openedProfileColor,
   active,
   command,
   commandStartedAtMs,
@@ -114,8 +116,15 @@ export const SessionBlocks = memo(function SessionBlocks({
   // padding do terminal. Lista e header acompanham pelo mesmo tanto.
   const lift = padSlackPx(LIVE_PAD_Y_PX, used);
   const opened = useMemo(
-    () => ({ cwd: openedCwd, atMs: openedAtMs }),
-    [openedCwd, openedAtMs],
+    () => ({
+      cwd: openedCwd,
+      atMs: openedAtMs,
+      profile:
+        openedProfileName && openedProfileColor
+          ? { name: openedProfileName, color: openedProfileColor }
+          : null,
+    }),
+    [openedCwd, openedAtMs, openedProfileName, openedProfileColor],
   );
   const activate = useCallback(() => {
     void onFocusPane(paneId);
