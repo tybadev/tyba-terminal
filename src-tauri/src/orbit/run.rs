@@ -9531,6 +9531,7 @@ impl RunHost for TauriHost {
             agent_model: None,
             agent_command: None,
             prepared_worktree: None,
+            account_profile: None,
             inherit_cwd_from: None,
         };
         let session = state

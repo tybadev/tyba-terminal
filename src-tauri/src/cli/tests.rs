@@ -41,6 +41,8 @@ fn session(kind: SessionKind, title: &str) -> Session {
         shell_resume_offer: false,
         epoch: 0,
         agent_conversation_cwd: None,
+        profile: None,
+        login_for: None,
         owner: Default::default(),
     }
 }

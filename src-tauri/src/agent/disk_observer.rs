@@ -107,14 +107,17 @@ pub fn choose_active_transcript(
     }
 }
 
-/// Lista `~/.claude/projects/<slug>/<sessionId>.jsonl` do cwd do agente. Vazio
-/// quando o slug não existe — tolerante, nunca panica.
-fn slug_candidates(cwd: &Path, agent_start_ms: u64) -> Vec<TranscriptCandidate> {
-    claude_projects_dir()
-        .map(|dir| {
-            list_transcript_candidates(&dir.join(claude_project_dir_name(cwd)), agent_start_ms)
-        })
-        .unwrap_or_default()
+/// Lista `<pasta do Claude>/projects/<slug>/<sessionId>.jsonl` do cwd do
+/// agente. A pasta do Claude é a do perfil da sessão, ou `~/.claude`
+/// ([`crate::account_profile::claude_dir`]). Vazio quando o slug não existe —
+/// tolerante, nunca panica.
+fn slug_candidates(claude_dir: &Path, cwd: &Path, agent_start_ms: u64) -> Vec<TranscriptCandidate> {
+    list_transcript_candidates(
+        &claude_dir
+            .join("projects")
+            .join(claude_project_dir_name(cwd)),
+        agent_start_ms,
+    )
 }
 
 /// Escrito perto do nascimento do agente ou depois — o filtro de
@@ -123,12 +126,8 @@ fn is_fresh(candidate: &TranscriptCandidate, agent_start_ms: u64) -> bool {
     candidate.mtime_ms.saturating_add(HEURISTIC_SLACK_MS) >= agent_start_ms
 }
 
-fn claude_projects_dir() -> Option<PathBuf> {
-    crate::ssh::home_dir().map(|home| home.join(".claude").join("projects"))
-}
-
-pub fn claude_sessions_dir() -> Option<PathBuf> {
-    crate::ssh::home_dir().map(|home| home.join(".claude").join("sessions"))
+pub fn claude_sessions_dir(claude_dir: &Path) -> PathBuf {
+    claude_dir.join("sessions")
 }
 
 /// A conversa que o próprio Claude Code diz estar rodando no processo `pid`.
@@ -408,16 +407,20 @@ impl DiskObserver {
     /// Antes das duas, o registro do próprio Claude ([`pid_file_conversation`]):
     /// com ele, o bind é exato e as réguas não entram — ver
     /// [`DiskObserver::observe_exact`].
+    #[allow(clippy::too_many_arguments)]
     pub fn observe<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         tracker: &SharedSubagents,
         session: SessionId,
+        claude_dir: Option<&Path>,
         cwd: &Path,
         exact: Option<&str>,
         agent_start_ms: u64,
     ) -> bool {
-        let candidates = slug_candidates(cwd, agent_start_ms);
+        let candidates = claude_dir
+            .map(|dir| slug_candidates(dir, cwd, agent_start_ms))
+            .unwrap_or_default();
         self.observe_candidates(app, tracker, session, &candidates, exact, agent_start_ms)
     }
 
@@ -1005,6 +1008,28 @@ mod tests {
 
     fn write(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
+    }
+
+    /// C2 do gate: o transcript é procurado na pasta do Claude da sessão (a
+    /// do perfil), não em `~/.claude` fixo.
+    #[test]
+    fn slug_candidates_come_from_the_given_claude_dir() {
+        let claude = TempDir::new().unwrap();
+        let cwd = std::path::Path::new("/fixture/acme/app");
+        let slug = claude
+            .path()
+            .join("projects")
+            .join(claude_project_dir_name(cwd));
+        std::fs::create_dir_all(&slug).unwrap();
+        let path = slug.join("session-1.jsonl");
+        write(&path, "{\"type\":\"user\"}\n");
+        let candidates = slug_candidates(claude.path(), cwd, 0);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].path, path);
+        assert_eq!(
+            claude_sessions_dir(claude.path()),
+            claude.path().join("sessions")
+        );
     }
 
     #[test]

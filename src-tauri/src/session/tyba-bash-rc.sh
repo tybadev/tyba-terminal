@@ -297,3 +297,23 @@ if [ -n "${TYBA_BIN:-}" ] && [ "${TYBA_AGENT_SHIM:-1}" = "1" ]; then
     esac
   fi
 fi
+
+# --- 3. Perfil de conta (por ultimo) ---
+# O rc do usuario rodou depois do env do spawn e pode ter reexportado um token
+# (`export GH_TOKEN=...` no .bashrc) ou outra CLAUDE_CONFIG_DIR. O core deixou
+# a lista do perfil e uma copia de cada valor em TYBA_PROFILE__<NOME>, que o rc
+# do usuario nao conhece: aqui o perfil volta a valer, e as copias somem (so
+# TYBA_PROFILE fica).
+if [ -n "${TYBA_PROFILE_SET+x}${TYBA_PROFILE_UNSET+x}" ]; then
+  for __tyba_n in ${TYBA_PROFILE_SET:-}; do
+    case "$__tyba_n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    __tyba_ref="TYBA_PROFILE__$__tyba_n"
+    export "$__tyba_n=${!__tyba_ref}"
+    unset "$__tyba_ref"
+  done
+  for __tyba_n in ${TYBA_PROFILE_UNSET:-}; do
+    case "$__tyba_n" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    unset "$__tyba_n"
+  done
+  unset TYBA_PROFILE_SET TYBA_PROFILE_UNSET __tyba_n __tyba_ref
+fi
