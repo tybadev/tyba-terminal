@@ -1,7 +1,7 @@
 {
   "name": "tyba",
   "private": true,
-  "version": "0.8.1",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
