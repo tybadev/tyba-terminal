@@ -73,18 +73,34 @@ pub fn maybe_run_hook_mode() -> Option<i32> {
     }
     let mode = args.next();
     let socket = || std::env::var_os("TYBA_HOOK_SOCKET").map(PathBuf::from);
-    let stdin = std::io::stdin();
+    // Lido inteiro antes: o `SessionStart` abaixo olha o mesmo payload que o
+    // cliente recebe.
+    let mut input = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut input);
     let stdout = std::io::stdout();
     // O guarda-corpo é multiplataforma: no Windows também recusa push para
     // main/master e merge de PR (princípio 5).
     let guard = &crate::agent::guard_rail::guard_rail_output;
     let code = match mode.as_deref() {
-        Some(GUARD_ONLY_FLAG) => run_guard_only_client(stdin.lock(), stdout.lock(), guard),
+        Some(GUARD_ONLY_FLAG) => run_guard_only_client(input.as_slice(), stdout.lock(), guard),
         Some(OBSERVE_FLAG) => {
-            run_observer_client(stdin.lock(), stdout.lock(), socket().as_deref(), guard)
+            run_observer_client(input.as_slice(), stdout.lock(), socket().as_deref(), guard)
         }
-        _ => run_client(stdin.lock(), stdout.lock(), socket().as_deref()),
+        _ => run_client(input.as_slice(), stdout.lock(), socket().as_deref()),
     };
+    // O aninhado (guard-only) não tem `SessionStart`, e o pane é do pai. A
+    // CLI só existe no macOS e no Linux.
+    if cfg!(any(target_os = "linux", target_os = "macos"))
+        && mode.as_deref() != Some(GUARD_ONLY_FLAG)
+    {
+        let pane = std::env::var("TYBA_PANE").ok();
+        if let Some(out) = client::session_start_context(&input, pane.as_deref()) {
+            let mut stdout = stdout.lock();
+            let _ = std::io::Write::write_all(&mut stdout, out.as_bytes());
+            let _ = std::io::Write::write_all(&mut stdout, b"\n");
+            let _ = std::io::Write::flush(&mut stdout);
+        }
+    }
     Some(code)
 }
 

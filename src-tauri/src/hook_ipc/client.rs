@@ -84,6 +84,36 @@ struct PermissionRequestOutput {
     hook_specific_output: PermissionRequestSpecificOutput,
 }
 
+/// O que o hook do `SessionStart` devolve ao agente: onde ele está rodando.
+/// O Claude Code e o Codex leem o `hookSpecificOutput.additionalContext`
+/// desse evento como contexto da sessão (o Codex com o mesmo formato, desde
+/// que tem hooks). Em inglês, porque o leitor é o modelo.
+///
+/// Só com `TYBA_PANE` no env, e só se ele for um id de pane (UUID): fora do
+/// TYBA, ou com o env estranho, nada. Leva só o id do pane; nada de caminho
+/// nem segredo.
+pub(crate) fn session_start_context(input: &[u8], pane: Option<&str>) -> Option<String> {
+    let event = serde_json::from_slice::<serde_json::Value>(input).ok()?;
+    if event.get("hook_event_name").and_then(|v| v.as_str()) != Some("SessionStart") {
+        return None;
+    }
+    let pane = uuid::Uuid::parse_str(pane?.trim()).ok()?;
+    let context = format!(
+        "You are running inside a TYBA terminal pane (pane id {pane}; the TYBA \
+         session id is the same). The `tyba` CLI talks to the open TYBA app: \
+         `tyba whoami` shows this pane, its workspace and cwd; `tyba skill` \
+         prints the `tyba` skill (run commands in a visible pane and read the \
+         result, read other panes, wait for a command, message an idle agent)."
+    );
+    serde_json::to_string(&serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": context,
+        }
+    }))
+    .ok()
+}
+
 pub fn run_client<R: Read, W: Write>(stdin: R, stdout: W, socket_path: Option<&Path>) -> i32 {
     run_client_inner(stdin, stdout, socket_path, RetryPlan::default())
 }

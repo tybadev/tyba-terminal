@@ -1337,6 +1337,11 @@ fn cli_run(
 
     let pane = id.to_string();
     let done = request.wait.then(|| cli::waiters::register(&pane));
+    let withdraw = |done: &Option<(u64, _)>| {
+        if let Some((ticket, _)) = done {
+            cli::waiters::withdraw(&pane, *ticket);
+        }
+    };
     // A aba nova tem o foco: o que o dono digitou nela enquanto o shell subia
     // se somaria ao comando. Limpa a linha antes, como o `--resume`.
     let mut line = KILL_LINE.to_vec();
@@ -1346,7 +1351,7 @@ fn cli_run(
     {
         let _submitting = state.rich_input_submit.lock();
         if let Err(e) = state.pty_pool.write(id, &line) {
-            cli::waiters::cancel(&pane);
+            withdraw(&done);
             return ControlResponse::error(EXIT_FAILURE, e.to_string());
         }
     }
@@ -1356,7 +1361,7 @@ fn cli_run(
             exit_code: None,
             lines: None,
         },
-        Some(rx) => loop {
+        Some((_, ref rx)) => loop {
             use std::sync::mpsc::RecvTimeoutError;
             match rx.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(done) => break cli::run_result(pane, done),
@@ -1366,7 +1371,7 @@ fn cli_run(
                 // Ninguém mais lê (Ctrl-C, timeout do agente): solta a vaga.
                 // O comando segue rodando na aba.
                 Err(RecvTimeoutError::Timeout) if !connected() => {
-                    cli::waiters::cancel(&pane);
+                    withdraw(&done);
                     // Já foi digitado: a resposta (que a idempotência guarda)
                     // diz onde, para quem repetir não rodar de novo às cegas.
                     return cli::abandoned_run(&pane);
@@ -1378,6 +1383,103 @@ fn cli_run(
     match serde_json::to_value(result) {
         Ok(value) => ControlResponse::ok(value),
         Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    }
+}
+
+/// `tyba wait <pane> [--for D]`: espera o comando que roda no pane fechar o
+/// bloco (`133;D`, a mesma espera do `run --wait`) e responde o código dele.
+/// Com o shell já no prompt, responde na hora o código do último comando
+/// (`null` se nenhum fechou). Sem a integração do shell não há como saber o
+/// fim: recusa em vez de esperar para sempre.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_wait(
+    app: &AppHandle,
+    request: &cli::ControlRequest,
+    connected: &dyn Fn() -> bool,
+) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+
+    let state = app.state::<AppState>();
+    let sessions = state.sessions.list();
+    let pane = match cli::resolve_target(
+        &state.layout.state(),
+        &sessions,
+        request.target.as_deref().unwrap_or(""),
+    ) {
+        Ok(pane) => pane,
+        Err(response) => return response,
+    };
+    let Ok(id) = SessionId::parse_str(&pane) else {
+        return ControlResponse::error(EXIT_FAILURE, "o pane não tem terminal vivo");
+    };
+    let respond = |result: cli::WaitResult| match serde_json::to_value(result) {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    };
+    // Registra ANTES de olhar o prompt: um bloco que fechar entre as duas
+    // coisas não se perde.
+    let (ticket, rx) = cli::waiters::register(&pane);
+    match state.pty_pool.shell_at_prompt(id) {
+        Some(true) => {
+            cli::waiters::withdraw(&pane, ticket);
+            return respond(cli::WaitResult {
+                pane,
+                exit_code: state.pty_pool.last_exit_code(id),
+                waited: false,
+            });
+        }
+        Some(false) if state.pty_pool.hook_expected(id) != Some(false) => {}
+        Some(false) => {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                "o pane não tem a integração de shell do TYBA (só bash e zsh); não dá para saber quando o comando acaba",
+            );
+        }
+        None => {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(EXIT_FAILURE, "o pane não tem terminal vivo");
+        }
+    }
+    let deadline = request
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    loop {
+        let step = deadline.map_or(Duration::from_millis(500), |d| {
+            d.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500))
+        });
+        match rx.recv_timeout(step) {
+            Ok(done) => {
+                return respond(cli::WaitResult {
+                    pane,
+                    exit_code: done.exit_code,
+                    waited: true,
+                })
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return ControlResponse::error(EXIT_FAILURE, "o terminal fechou antes do fim")
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if !connected() {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(EXIT_FAILURE, "quem pediu parou de esperar");
+        }
+        // O pane morreu sem fechar o bloco (o `cancel` só vem do `run`).
+        if state.pty_pool.shell_at_prompt(id).is_none() {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(EXIT_FAILURE, "o terminal fechou antes do fim");
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(
+                cli::EXIT_TIMEOUT,
+                format!("o comando no pane {pane} segue rodando; o prazo do --for acabou"),
+            );
+        }
     }
 }
 
@@ -14740,6 +14842,9 @@ pub fn run() {
                             return cli::idempotency::cache()
                                 .run(&request, || cli_send(&control_app, &request, connected));
                         }
+                        if request.op == "wait" {
+                            return cli_wait(&control_app, &request, connected);
+                        }
                         if matches!(
                             request.op.as_str(),
                             "focus" | "close" | "resize" | "zoom" | "swap" | "move"
@@ -14751,7 +14856,7 @@ pub fn run() {
                             &request,
                             &state.layout.state(),
                             &state.sessions.list(),
-                            |id| state.pty_pool.scrollback_lines(id),
+                            |id| state.pty_pool.scrollback_rows(id),
                         )
                     });
                 let events_app = app.handle().clone();

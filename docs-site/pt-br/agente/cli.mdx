@@ -8,8 +8,10 @@ Todo pane do TYBA tem o comando `tyba` no `PATH`. Ele fala com o app **aberto**:
 | Comando | O que faz |
 | --- | --- |
 | `tyba ls` | Lista workspaces e panes, com o estado do agente de cada um |
-| `tyba capture <pane>` | Mostra o que apareceu no pane, já sem segredos |
+| `tyba whoami` | Diz em que pane você está: sessão, workspace, pasta e se ele ainda existe |
+| `tyba capture <pane> [--trim] [--unwrap]` | Mostra o que apareceu no pane, já sem segredos |
 | `tyba run [--wait] [--split] -- <comando>` | Abre uma aba com um shell e roda o comando nela |
+| `tyba wait <pane> [--for <duração>]` | Espera o comando que está rodando no pane terminar e sai com o código dele |
 | `tyba events` | Imprime uma linha a cada mudança: pane abriu, fechou, agente mudou de estado |
 | `tyba send <pane> <texto>` | Manda o texto ao agente do pane, quando ele está parado esperando você |
 | `tyba focus <pane>` | Leva o foco para o pane |
@@ -26,7 +28,26 @@ Todo comando aceita `--json`, com campos estáveis: versões novas só acrescent
 
 `<pane>` aceita, nesta ordem: o id completo, o rótulo, a posição no `tyba ls` (1, 2, 3…) ou o fim do id. Se mais de um pane bate, a CLI sai com o código 3 e não faz nada.
 
-Dentro de um pane, `TYBA_PANE` e `TYBA_SESSION` dizem qual é ele.
+Dentro de um pane, `TYBA_PANE` e `TYBA_SESSION` dizem qual é ele, e `tyba whoami` mostra onde ele está:
+
+```bash
+tyba whoami
+pane       e5f6a7b8-…
+sessão     e5f6a7b8-…
+workspace  api
+rótulo     zsh
+pasta      /projetos/api
+```
+
+Se o pane do `TYBA_PANE` não existe mais no TYBA aberto, o `whoami` diz isso e sai com o código 3. Fora de um pane, sai com 2.
+
+## `tyba capture`
+
+```bash
+tyba capture 2 --lines 40 --trim --unwrap
+```
+
+Imprime o scrollback do pane linha por linha, como aparece na tela, já sem segredos. `--lines N` fica com as últimas N linhas. `--trim` tira as linhas em branco do fim (a parte da tela abaixo do cursor). `--unwrap` junta as linhas que o terminal quebrou só por falta de largura; uma quebra de linha de verdade continua separada. Uma linha em que a redação escondeu um segredo sai sempre inteira.
 
 ## `tyba run`
 
@@ -37,6 +58,14 @@ tyba run --wait -- 'cargo test 2>&1 | tail -20'
 Abre uma aba nova, espera o shell ficar pronto e digita o comando. Com `--wait`, espera o comando terminar, imprime a saída e sai com o código dele, como o `ssh` e o `docker run` fazem. Use `--cwd <pasta>` para escolher a pasta da aba. Com `--split`, em vez de abrir aba, divide o seu pane lado a lado, e o foco continua no seu pane.
 
 Você vê o comando rodando na aba, e quem chamou recebe o resultado.
+
+## `tyba wait`
+
+```bash
+tyba wait 2 --for 10m
+```
+
+Espera o comando que está rodando no pane terminar e sai com o código dele, como o `run --wait`, mas num pane que já existe. Se o shell já está no prompt, sai na hora com o código do último comando, ou com 0 se nenhum rodou ainda. `--for` limita a espera (`30s`, `5m`, `1h`, `500ms`; um número sozinho é em segundos): se o prazo acaba, sai com o código 124 e o comando continua rodando. Funciona em pane de shell bash ou zsh, onde o TYBA sabe quando um comando termina.
 
 ## `tyba events`
 
@@ -95,6 +124,8 @@ Qualquer programa rodando como o seu usuário pode chamar a CLI, inclusive um ag
 tyba skill install
 ```
 
+O Claude Code e o Codex que rodam num pane do TYBA já começam a sessão sabendo disso: o TYBA diz a eles qual é o pane e que o `tyba whoami` e a skill existem.
+
 `tyba skill install` instala a skill no Claude Code e no Codex que estiverem na máquina (`~/.claude/skills/tyba` e `~/.codex/skills/tyba`, ou `CLAUDE_CONFIG_DIR` e `CODEX_HOME`). Rode de novo depois de atualizar o TYBA, para a skill acompanhar a versão. Um `SKILL.md` que você mesmo escreveu ali não é sobrescrito. `tyba skill` só imprime a skill.
 
 ## Códigos de saída
@@ -106,6 +137,7 @@ tyba skill install
 | 2 | uso inválido |
 | 3 | pane não encontrado ou ambíguo |
 | 4 | o TYBA não está aberto |
+| 124 | o prazo do `wait --for` acabou |
 | 130 | interrompido |
 
-No `run --wait`, o código é o do comando.
+No `run --wait` e no `wait`, o código é o do comando.

@@ -183,6 +183,10 @@ struct ScreenState {
     /// Cópia de [`capture::CaptureMachine::ready_at_prompt`] depois de cada
     /// chunk: a máquina mora na thread de leitura, e quem pergunta é o pool.
     prompt_ready: bool,
+    /// O código do último bloco que fechou (`133;D`); `None` sem bloco ainda,
+    /// ou quando o shell não disse. É o que o `tyba wait` devolve com o
+    /// shell já no prompt.
+    last_exit_code: Option<i32>,
 }
 
 impl ScreenState {
@@ -197,6 +201,7 @@ impl ScreenState {
             line_editor: Arc::new(LineEditorGate::default()),
             continuation: false,
             prompt_ready: false,
+            last_exit_code: None,
         }
     }
 
@@ -1199,58 +1204,59 @@ pub struct PtyPool {
     quitting: std::sync::atomic::AtomicBool,
 }
 
-/// O histórico do `vt100` (scrollback e tela), linha lógica por linha
-/// lógica. O `vt100` só mostra a janela visível no deslocamento atual, então
-/// a leitura anda o deslocamento do topo até 0 e devolve o deslocamento que
-/// estava — tudo sob o lock de quem chama, a tela nunca fica num meio-termo.
-///
-/// Teto: UMA tela de scrollback acima da tela. O `vt100` 0.15 entra em
-/// pânico (subtração em `Grid::visible_rows`) com deslocamento maior que a
-/// altura da tela, então o que está mais acima não é alcançável por aqui.
-fn scrollback_lines<CB: vt100::Callbacks>(parser: &mut vt100::Parser<CB>) -> Vec<String> {
+/// Uma linha FÍSICA do terminal, como o `vt100` guarda. `wrapped`: o
+/// terminal a quebrou por largura (soft-wrap) e ela continua na de baixo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenRow {
+    pub text: String,
+    pub wrapped: bool,
+}
+
+/// O histórico do `vt100` (scrollback e tela), linha física por linha
+/// física, com a flag de soft-wrap de cada uma. O `vt100` só mostra a janela
+/// visível no deslocamento atual, então a leitura anda o deslocamento do topo
+/// até 0 e devolve o deslocamento que estava — tudo sob o lock de quem chama,
+/// a tela nunca fica num meio-termo.
+fn scrollback_rows<CB: vt100::Callbacks>(parser: &mut vt100::Parser<CB>) -> Vec<ScreenRow> {
     let previous = parser.screen().scrollback();
     let (_, cols) = parser.screen().size();
     // O histórico inteiro, não só uma tela: o vt100 0.16 corrigiu o offset
     // maior que a altura da tela (no 0.15 ele estourava).
     parser.screen_mut().set_scrollback(usize::MAX);
     let depth = parser.screen().scrollback();
-    let mut rows: Vec<(String, bool)> = Vec::new();
+    let mut rows = Vec::new();
     for offset in (1..=depth).rev() {
         parser.screen_mut().set_scrollback(offset);
         let screen = parser.screen();
         if let Some(text) = screen.rows(0, cols).next() {
-            rows.push((text, screen.row_wrapped(0)));
+            rows.push(ScreenRow {
+                text,
+                wrapped: screen.row_wrapped(0),
+            });
         }
     }
     parser.screen_mut().set_scrollback(0);
     let screen = parser.screen();
     for (i, text) in screen.rows(0, cols).enumerate() {
-        rows.push((text, screen.row_wrapped(i as u16)));
+        rows.push(ScreenRow {
+            text,
+            wrapped: screen.row_wrapped(i as u16),
+        });
     }
     parser.screen_mut().set_scrollback(previous);
-
-    let mut out = Vec::new();
-    let mut current = String::new();
-    for (text, wrapped) in rows {
-        if wrapped {
-            current.push_str(&text);
-        } else {
-            current.push_str(text.trim_end());
-            out.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    while out.last().is_some_and(|l| l.is_empty()) {
-        out.pop();
-    }
-    out
+    rows
 }
 
 #[cfg(test)]
 mod scrollback_tests {
-    use super::scrollback_lines;
+    use super::{scrollback_rows, ScreenRow};
+
+    fn texts(rows: &[ScreenRow]) -> Vec<&str> {
+        rows.iter()
+            .map(|r| r.text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
 
     #[test]
     fn reads_the_whole_history_above_the_screen_in_order() {
@@ -1259,24 +1265,25 @@ mod scrollback_tests {
             parser.process(format!("linha {i}\r\n").as_bytes());
         }
         let expected: Vec<String> = (0..3).map(|i| format!("linha {i}")).collect();
-        assert_eq!(scrollback_lines(&mut parser), expected);
+        assert_eq!(texts(&scrollback_rows(&mut parser)), expected);
 
         // Mais fundo que uma tela: vem o histórico inteiro, sem pânico.
         for i in 3..20 {
             parser.process(format!("linha {i}\r\n").as_bytes());
         }
         let expected: Vec<String> = (0..20).map(|i| format!("linha {i}")).collect();
-        assert_eq!(scrollback_lines(&mut parser), expected);
+        assert_eq!(texts(&scrollback_rows(&mut parser)), expected);
     }
 
     #[test]
-    fn wrapped_rows_come_back_as_one_line() {
+    fn wrapped_rows_carry_the_flag() {
         let mut parser = vt100::Parser::new(4, 10, 100);
         parser.process(b"abcdefghijKLMNOPQRST\r\nfim\r\n");
-        assert_eq!(
-            scrollback_lines(&mut parser),
-            ["abcdefghijKLMNOPQRST", "fim"]
-        );
+        let rows = scrollback_rows(&mut parser);
+        assert_eq!(texts(&rows), ["abcdefghij", "KLMNOPQRST", "fim"]);
+        assert!(rows[0].wrapped);
+        assert!(!rows[1].wrapped);
+        assert!(!rows[2].wrapped);
     }
 
     #[test]
@@ -1286,7 +1293,7 @@ mod scrollback_tests {
             parser.process(format!("linha {i}\r\n").as_bytes());
         }
         parser.screen_mut().set_scrollback(3);
-        let _ = scrollback_lines(&mut parser);
+        let _ = scrollback_rows(&mut parser);
         assert_eq!(parser.screen().scrollback(), 3);
     }
 }
@@ -1365,6 +1372,7 @@ fn apply_screen(state: &mut ScreenState, chunk: &[u8], actions: &[capture::Actio
                 state.line_editor.mark_open();
             }
             capture::Action::CommandState(command) => state.continuation = command.continuation,
+            capture::Action::Finalize(block) => state.last_exit_code = block.exit_code,
             _ => {}
         }
     }
@@ -3445,14 +3453,20 @@ impl PtyPool {
         Some(rows.split_off(start))
     }
 
-    /// Scrollback + tela do core, em linhas lógicas (as linhas que o terminal
-    /// quebrou por largura voltam inteiras — a redação precisa da linha toda
-    /// para achar um segredo). Texto CRU: quem entrega para fora redige antes
-    /// (`tyba capture`, ver [`crate::cli`]).
-    pub fn scrollback_lines(&self, id: PtyId) -> Option<Vec<String>> {
+    /// O código do último comando que fechou no pane (`133;D`). `None`: pane
+    /// sem terminal, nenhum comando fechou ainda, ou o shell não disse.
+    pub fn last_exit_code(&self, id: PtyId) -> Option<i32> {
+        self.screen_of(id)?.lock().last_exit_code
+    }
+
+    /// Scrollback + tela do core, em linhas físicas com a flag de soft-wrap
+    /// ([`ScreenRow`]). Texto CRU: quem entrega para fora junta as linhas
+    /// quebradas e redige a linha lógica inteira antes (`tyba capture`, ver
+    /// [`crate::cli`]).
+    pub fn scrollback_rows(&self, id: PtyId) -> Option<Vec<ScreenRow>> {
         let screen = self.screen_of(id)?;
         let mut state = screen.lock();
-        Some(scrollback_lines(&mut state.parser))
+        Some(scrollback_rows(&mut state.parser))
     }
 
     pub fn bracketed_paste(&self, id: PtyId) -> Option<bool> {
