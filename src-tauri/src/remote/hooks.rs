@@ -807,6 +807,11 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
+    /// O prazo do host falso: cada `locate`/`install` faz um hash por script
+    /// (no macOS o `shasum` é Perl), e no runner macOS carregado 10 s não
+    /// bastavam. Só um host travado chega perto disto.
+    const PRAZO: Duration = Duration::from_secs(60);
+
     /// Os hooks de outro build (TYBA Dev × release da mesma versão).
     fn other_build() -> HookSet {
         let mut set = HookSet::current();
@@ -829,13 +834,7 @@ mod tests {
 
         fn locate_of(&self, set: &HookSet) -> HooksLocated {
             let script = self.script.clone();
-            locate_hooks_with(
-                &move || Command::new(&script),
-                "h",
-                set,
-                Duration::from_secs(10),
-            )
-            .unwrap()
+            locate_hooks_with(&move || Command::new(&script), "h", set, PRAZO).unwrap()
         }
 
         fn locate_hooks(&self) -> HooksLocated {
@@ -857,7 +856,7 @@ mod tests {
                 },
                 "host-de-teste",
                 set,
-                Duration::from_secs(10),
+                PRAZO,
             )
         }
 
@@ -1161,7 +1160,7 @@ mod tests {
             },
             "host-de-teste",
             &guard_sets().each_ref(),
-            Duration::from_secs(10),
+            PRAZO,
         )
     }
 
@@ -1171,7 +1170,7 @@ mod tests {
             &move || Command::new(&script),
             "h",
             &guard_sets().each_ref(),
-            Duration::from_secs(10),
+            PRAZO,
         )
         .unwrap()
     }
