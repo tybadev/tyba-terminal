@@ -1,61 +1,67 @@
 ---
 title: "Subagents"
 sidebarTitle: "Subagents"
-description: "Watch a Claude Code session's subagent tree unfold live."
+description: "The agent session's drawer: subagents live, the prompt queue and the turn summary."
 ---
 
-When Claude Code hands work off to a subagent, its TUI shows a spinner and nothing else — something is running, but not what. TYBA opens that up: the **Agents** panel lists every subagent the moment it starts, and a split shows the transcript of whoever is working, live.
+When Claude Code or Codex hands work to a subagent, its TUI only shows a spinner — something is running, but you can't tell what. In TYBA the session shows what's behind it, in a **drawer** attached to the agent's pane.
 
-## The Agents panel
+## The pill and the drawer
 
-It opens on its own the moment the session's **first subagent** starts — as long as the session is in the active workspace. Missed that, or closed it since? The **Agents** button in an agent session's toolbar opens it by hand.
+In the bottom-right corner of an agent session sits a pill summing up what's going on: **Queue · N**, **Agents** with how many of the round's subagents have finished (`2/3`), and **Turn** with the files the last turn changed. When something needs you, the pill gets an amber outline.
 
-The **orchestrator** — the session itself — sits at the root of the tree. Under it, each subagent shows:
+Clicking the pill opens the drawer, with three tabs:
+
+| Tab | What it shows |
+| --- | --- |
+| **Queue** | The prompts you left for later. See [The queue](#the-queue). |
+| **Agents** | The orchestrator and the session's subagents. Only shows when there is a subagent. |
+| **Turn** | What the last turn changed. Only shows after the first turn. |
+
+{/* PRINT: gaveta-agentes — agent session with the drawer open on the Agents tab: orchestrator "in progress" and three fictitious subagents (two finished, one running with the NOW · Bash · npm test box), pill "Queue · 0 | Agents 2/3" in the corner
+<Frame>![The session drawer on the Agents tab](/images/v2/gaveta-agentes.png)</Frame> */}
+
+The drawer **opens on its own** when a round of subagents starts, and collapses on its own a few seconds after the round ends — only if it opened itself and you didn't touch it. Once you open or collapse it by hand, it's yours and stays as you left it. **Collapse** closes it.
+
+## The Agents tab
+
+At the root is the **orchestrator** — the session itself —, with session time and context usage. Below it, the round's subagents, each with:
 
 | Field | What it shows |
 | --- | --- |
-| Type | Which subagent it is |
-| Task | What it was asked to do |
-| Status | **Running** (pulsing) or **done** |
-| Duration | How long it has been running — or took |
-| Summary | Only once it's done: what it did |
+| Type and task | Which subagent it is and what it was asked to do |
+| State | **starting**, **running**, **done**, **stopped** or **interrupted** |
+| Time | How long it's taking — or took |
+| **NOW** | While it runs: the current tool and command |
 
-Clicking a subagent focuses its transcript in the split — reopening the split too, if you had closed it.
+Earlier rounds are grouped below (*Round N*).
 
-## The transcript split
-
-<Steps>
-<Step title="Opens on the first subagent">
-The session pane splits: the terminal on one side, the transcript viewer on the other.
-</Step>
-<Step title="Streams the work live">
-The subagent's own text, every tool it calls — one compact line, with the tool's name and target — and each call's result.
-</Step>
-<Step title="Scroll follows the tail">
-Like `tail -f`: new output pushes the view down. Scroll up to read something that passed, and it stops following — until you're back at the bottom, where auto-scroll picks up again on its own.
-</Step>
-<Step title="The summary gets highlighted on completion">
-When the subagent finishes, what it did shows up highlighted right in the transcript.
-</Step>
-</Steps>
-
-Closing the split — or closing the Agents panel — disarms that automatic behavior **for that session**: TYBA won't reopen anything on its own after that. Getting back is the same path as always: the **Agents** button in the toolbar, then a click on a subagent in the list.
+Clicking a subagent opens its **detail** in the side panel: the live transcript (the text it writes, each tool it calls and the result), with the scroll following the end like `tail -f` — scroll up to read something that went by, and it stops following until you're back at the end. When it finishes, the **Summary** of what it did is highlighted.
 
 <Note>
-**The subagent follows the session's rules.** Claude Code itself asks for permission for what it runs, in the session's prompt, and the [guardrail](/en/security/risk-classification) applies to it too.
+**A subagent follows the session's rules.** Permission for what it runs is asked by the agent itself, in the session's prompt, and the [guardrail](/en/security/risk-classification) applies to it too.
 </Note>
 
-<Note>
-**Subagents exist in Claude Code sessions.** Codex sessions don't spawn subagents — the Agents panel stays empty in them.
-</Note>
+## The queue
+
+Write the next prompt while the agent is still working: **Add to queue** keeps the text, and the queue **sends when the turn ends**, one at a time. You can reorder by dragging, remove an item, **Pause** / **Resume** and **Clear**.
+
+The queue only delivers to an agent that's stopped waiting for its next prompt. It pauses on its own — and says why — when the agent asks for permission, when the turn fails, when you interrupt or when the agent exits.
+
+## The Turn tab
+
+After each turn, the tab says what changed **since it started**: the files with `+` and `−`, the duration, the tokens and the turn's commits (Codex doesn't report usage, so only the duration shows). A turn that answered without touching a file says *No files changed in this turn*.
+
+- **See turn diff** opens the Git screen on the Turn section, with the diff of that turn only.
+- **Hand off to…** opens *Hand off to another agent* (also in the palette): the last turn's summary becomes the first prompt of a new session with another agent, in the same folder, in a tab next to it. You see the text first, can add a note, and secrets come out redacted. Only once the turn has ended.
 
 ## See also
 
 <CardGroup cols={2}>
   <Card title="Claude Code and Codex" icon="robot" href="/en/agent/claude-code-and-codex">
-    Where an agent session is born.
+    Where the agent session is born.
   </Card>
   <Card title="The guardrail" icon="shield" href="/en/security/risk-classification">
-    What is refused without asking.
+    What gets refused without asking.
   </Card>
 </CardGroup>

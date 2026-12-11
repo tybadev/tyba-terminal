@@ -44,7 +44,9 @@ Um repositório pode pré-selecionar o agente com `agent.default` no `.tyba/conf
 | Aparece como | O que é |
 | --- | --- |
 | **em andamento** (azul) | trabalhando |
-| **aguardando** (âmbar) | parou num pedido de permissão ou numa pergunta: precisa de você |
+| **subagentes trabalhando** (azul) | o turno dele acabou, mas subagentes que ele abriu seguem rodando |
+| **pede permissão** (âmbar) | parou no prompt de permissão do agente: precisa de você |
+| **espera você** (âmbar) | parou numa pergunta, esperando a sua resposta |
 | **concluído** (verde) | terminou o turno |
 | **falhou** (vermelho) | a sessão quebrou |
 
@@ -52,7 +54,7 @@ Um repositório pode pré-selecionar o agente com `agent.default` no `.tyba/conf
 **Sessão que acabou não desenha nada.** Silêncio é o estado certo de quem terminou. E o verde de **concluído** some quando você já viu o resultado.
 </Note>
 
-O status aparece na **entrada da barra lateral** e no **hover card**, não na aba. Quando um workspace tem várias sessões, a barra lateral mostra a mais urgente: falhou > aguardando > concluído > em andamento.
+O status aparece na **entrada da barra lateral** e no **hover card**, não na aba. Quando um workspace tem várias sessões, a barra lateral mostra a mais urgente: falhou > âmbar (pede permissão, espera você) > concluído > em andamento.
 
 Quem decide que o processo é um agente é a lista **Comandos de agente**, em **Configurações → Agentes → Reconhecer o agente**: quando um deles roda, o TYBA passa a observar a sessão.
 
