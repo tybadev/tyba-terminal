@@ -45,6 +45,9 @@ toggleOrbit = "meta+shift+m"
 
 [orbit]
 notes_dir = ".tyba/notas"
+
+[experimental]
+codex_app_server = false
 ```
 
 | Campo | Qué hace |
@@ -59,6 +62,7 @@ notes_dir = ".tyba/notas"
 | `appearance.ui_scale` | La escala de la interfaz, en %. |
 | `keybindings.<acción>` | Un atajo por acción, como `meta+shift+m` o `ctrl+alt+m`. Lo mismo que graba [Settings → Shortcuts](/es/interfaz/atajos). |
 | `orbit.notes_dir` | La carpeta de las [notas de Orbit](/es/orbit/notas), relativa a la carpeta del grafo. Sin `..` y sin ruta absoluta. |
+| `experimental.codex_app_server` | Experimental, apagado por defecto. Ver su sección, más abajo. |
 
 ## Cuando el archivo está mal
 
@@ -76,6 +80,21 @@ read_allow = ["~/referencias", "/opt/sdk-compartido"]
 ```
 
 Los agentes corren libres y no leen esta sección. La leen los [language servers](/es/archivos/language-server) del panel de archivos, que corren encajonados: cada entrada es una ruta más que pueden leer. Cada entrada tiene que ser absoluta o empezar con `~`.
+
+Si el `config.toml` (o la carpeta `~/.tyba`) es un enlace hacia fuera de `~/.tyba`, como en un repositorio de dotfiles, el `read_allow` se ignora con un aviso. Las otras secciones valen igual.
+
+## `[experimental] codex_app_server`
+
+```toml
+[experimental]
+codex_app_server = true
+```
+
+Apagado por defecto, y puede cambiar o desaparecer. Encendido, el Codex que abre TYBA corre sobre `codex app-server`, y TYBA sigue la conversación por ahí, solo leyendo: quien pide permiso sigue siendo el propio Codex, en el panel. Vale para sesiones nuevas, en macOS y Linux.
+
+<Warning>
+Con esta opción, la sesión de Codex no sobrevive al ⌘Q: al reabrir TYBA, no vuelve como las otras [sesiones que siguen](/es/terminal/sesiones-que-siguen).
+</Warning>
 
 ## Ver también
 

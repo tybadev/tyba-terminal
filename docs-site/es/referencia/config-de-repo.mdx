@@ -30,7 +30,7 @@ tags = ["dev"]
 | Campo | Qué hace |
 | --- | --- |
 | `agent.default` | El agente preseleccionado al abrir una sesión en este repositorio |
-| `[[snippet]]` | Snippets del proyecto, que aparecen en la [paleta de snippets](/es/interfaz/paleta-de-comandos#snippets) marcados `this repo` |
+| `[[snippet]]` | Snippets del proyecto, que aparecen en la [paleta de snippets](/es/interfaz/paleta-de-comandos#snippets) marcados `from the repository` |
 
 ## `agent.default`
 
@@ -43,7 +43,7 @@ Cualquier otro valor se **ignora en silencio**. Como Claude Code ya es el valor 
 
 ## `[[snippet]]`
 
-Cada snippet tiene `name` y `command`, y puede tener `description` y `tags`. Elegir uno en la paleta pone el comando en la línea; nada corre solo.
+Cada snippet tiene `name` y `command`, y puede tener `description` y `tags`. Valen hasta 100 por repositorio; el resto se ignora. Elegir uno en la paleta pone el comando en la línea; nada corre solo.
 
 <Note>
 **`agent.env.allow` ya no hace nada.** En el modelo anterior, el agente recibía solo una base fija de variables y esta lista sumaba otras. Hoy el agente corre con tu env (el de la shell del panel, o el de tu shell de login cuando lo abre TYBA), así que la lista se lee y se ignora.
@@ -78,7 +78,7 @@ Esto significa que un `.tyba/config.toml` correcto **no funciona solo en una má
 
 ## Un archivo roto se ignora, no tira nada abajo
 
-Al contrario que la [config del usuario](/es/referencia/config-de-usuario), un `.tyba/config.toml` de repositorio con TOML inválido **no impide que la sesión levante**. Simplemente se ignora.
+Un `.tyba/config.toml` de repositorio con TOML inválido **no impide que la sesión levante**. Simplemente se ignora, sin aviso. La [config del usuario](/es/referencia/config-de-usuario) rota tampoco traba nada, pero avisa.
 
 La asimetría es intencional. La config del usuario es tuya — si está rota, es un error tuyo y quieres saberlo ahora. La config del repositorio puede haber venido de cualquier persona, y un archivo malformado en un repositorio clonado no debería poder trabar tu herramienta.
 
