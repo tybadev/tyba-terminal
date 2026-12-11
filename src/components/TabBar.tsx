@@ -20,6 +20,8 @@ import {
 
 import { DockerIcon } from "./icons/DockerIcon";
 import { GitIcon } from "./icons/GitIcon";
+import { ShellGlyph } from "./icons/ShellGlyph";
+import { agentGlyph } from "./icons/agentGlyph";
 
 import i18n from "../i18n";
 import { formatCombo, tabDigitCombo } from "@/lib/keys";
@@ -75,6 +77,8 @@ interface Props {
   onRestoreZoom?: (pane: PaneId) => void;
   /** O atalho de maximizar, para o tooltip da cápsula. */
   zoomCombo?: string;
+  /** O agente que roda na aba (`claude`, `codex`…), para o glifo dela. */
+  agentOf?: (tab: Tab) => string | null;
 }
 
 /** A sessão no daemon de um host (R2) que a aba mostra, se for o caso. */
@@ -97,13 +101,14 @@ function containerSession(tab: Tab, sessions: Map<SessionId, Session>): Session 
   return null;
 }
 
-// Só os glifos que os mockups mostram: selo de linguagem no editor, docker
-// azul no container, git no diff/histórico e o glifo do agente. Terminal e as
-// demais abas são só texto (mockup Proposta) — `null` aqui.
-function tabIcon(
+// Selo de linguagem no editor, docker azul no container, git no
+// diff/histórico e, na aba de terminal, o glifo da barra lateral. As demais
+// abas (vistas como Conexões) são só texto — `null` aqui.
+export function tabIcon(
   tab: Tab,
   sessions: Map<SessionId, Session>,
   hostColors: Record<string, string | null>,
+  agentOf?: (tab: Tab) => string | null,
 ): React.ReactNode {
   // Sessão no daemon de um host (escolhas 1 e 2 do RemotoR2): o glifo de
   // servidor na cor do Host ao vivo, apagado fora do ar.
@@ -135,8 +140,12 @@ function tabIcon(
   if (content?.kind === "pr-list" || content?.kind === "pr") {
     return <GitPullRequest size={12} className="text-tyba-blue" />;
   }
-  // Aba de terminal (com ou sem agente) é só o nome, como no quadro Header;
-  // quem espera você ganha o ponto antes do nome.
+  // Aba de terminal (dono, 2026-12-11): o glifo da barra lateral, o do agente
+  // que roda nela ou o de shell. O ponto de atenção pousa no canto dele.
+  if (tab.root && !tab.view) {
+    const agent = agentOf?.(tab) ?? null;
+    return agent ? agentGlyph(agent, 13) : <ShellGlyph size={13} />;
+  }
   return null;
 }
 
@@ -198,6 +207,7 @@ export function TabBar({
   onDetach,
   onRestoreZoom,
   zoomCombo,
+  agentOf,
 }: Props) {
   const { t } = useTranslation();
   const byId = new Map(sessions.map((s) => [s.id, s]));
@@ -301,7 +311,7 @@ export function TabBar({
         // Selo de "parou por sua causa" — decidido em `tabAttention` (testado);
         // aqui só se pinta, no mesmo desenho do ponto da barra lateral.
         const attention = attentionOf(tab);
-        const icon = tabIcon(tab, byId, hostColors);
+        const icon = tabIcon(tab, byId, hostColors, agentOf);
         const onHost = onDetach ? hostDaemonSession(tab, byId) : null;
         const pill = (
           <button
@@ -416,6 +426,20 @@ export function TabBar({
             {hiddenAttention && (
               <span aria-hidden className="size-1.5 rounded-full bg-tyba-amber" />
             )}
+            {/* Os glifos das escondidas, empilhados (dono, 2026-12-11). */}
+            <span aria-hidden className="flex items-center -space-x-1">
+              {hidden.slice(0, 3).map((tab) => {
+                const icon = tabIcon(tab, byId, hostColors, agentOf);
+                return icon ? (
+                  <span
+                    key={tab.id}
+                    className="grid size-[18px] place-items-center rounded-full bg-[var(--tyba-paper-solid)] text-tyba-text-faint [box-shadow:0_0_0_1.5px_var(--tyba-paper-solid)]"
+                  >
+                    {icon}
+                  </span>
+                ) : null;
+              })}
+            </span>
             +{hidden.length}
             <CaretDown size={13} />
           </DropdownMenuTrigger>
@@ -426,18 +450,30 @@ export function TabBar({
             {hidden.map((tab) => {
               const attention = attentionOf(tab);
               const cwd = tabCwd(tab, cwds);
+              const icon = tabIcon(tab, byId, hostColors, agentOf);
               return (
                 <DropdownMenuItem
                   key={tab.id}
                   onSelect={() => onActivate(tab.id)}
                   className="gap-2.5 text-[13px]"
                 >
-                  <span
-                    aria-hidden
-                    className={`size-1.5 shrink-0 rounded-full ${
-                      attention ? attention.dotClass : "bg-tyba-text-faint"
-                    }`}
-                  />
+                  {icon ? (
+                    <span aria-hidden className="relative shrink-0 text-tyba-text-faint">
+                      {icon}
+                      {attention && (
+                        <span
+                          className={`absolute -right-0.5 -top-0.5 size-1.5 rounded-full ${attention.dotClass}`}
+                        />
+                      )}
+                    </span>
+                  ) : (
+                    <span
+                      aria-hidden
+                      className={`size-1.5 shrink-0 rounded-full ${
+                        attention ? attention.dotClass : "bg-tyba-text-faint"
+                      }`}
+                    />
+                  )}
                   {attention && <span className="sr-only">{t(attention.labelKey)}</span>}
                   <span className="min-w-0 flex-1 truncate">{tabLabel(tab, byId, cwds)}</span>
                   {cwd && (
