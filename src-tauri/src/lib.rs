@@ -2636,7 +2636,7 @@ async fn account_profile_status(
 ) -> Result<account_profile::accounts::AccountStatus, crate::error::AppError> {
     let home = profile_home()?;
     let profile = load_profile(&state, &id)?;
-    let cwd = account_profile::gitconfig::write_files(&profile, &home).unwrap_or(home);
+    let cwd = account_profile::gitconfig::ensure_files(&profile, &home).unwrap_or(home);
     tauri::async_runtime::spawn_blocking(move || {
         let env = account_profile::command_env(&profile);
         account_profile::accounts::status(&profile, &env, &cwd)
@@ -2659,7 +2659,7 @@ async fn account_profile_login(
     let _ = wait_for_boot(Arc::clone(&state.boot)).await;
     let home = profile_home()?;
     let profile = load_profile(&state, &id)?;
-    account_profile::gitconfig::write_files(&profile, &home).map_err(|e| {
+    account_profile::gitconfig::ensure_files(&profile, &home).map_err(|e| {
         crate::error::AppError::new("account_profile.files_failed").with("detail", e.to_string())
     })?;
     let opts = CreateSessionOpts {
@@ -2712,7 +2712,7 @@ async fn account_profile_logout(
 ) -> Result<(), crate::error::AppError> {
     let home = profile_home()?;
     let profile = load_profile(&state, &id)?;
-    let cwd = account_profile::gitconfig::write_files(&profile, &home).unwrap_or(home);
+    let cwd = account_profile::gitconfig::ensure_files(&profile, &home).unwrap_or(home);
     tauri::async_runtime::spawn_blocking(move || {
         let env = account_profile::command_env(&profile);
         account_profile::accounts::logout(account, &env, &cwd)
