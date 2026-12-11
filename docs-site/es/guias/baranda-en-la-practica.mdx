@@ -8,7 +8,9 @@ El agente en TYBA corre libre: lee, escribe, corre comandos y accede a la red se
 
 El resumen de la regla está en [La baranda](/es/seguridad/clasificacion-de-riesgo).
 
-{/* TODO jaula do git: entra no dia do corte */}
+<Note>
+La baranda vale para el agente. El `git` que ejecuta TYBA mismo (barra lateral, diff, historial) tiene otra protección: corre aislado, para que un repositorio recibido no ejecute programas en tu computadora. Ver `security.git_jail` en [Config de usuario](/es/referencia/config-de-usuario).
+</Note>
 
 ## Por qué estas cuatro
 

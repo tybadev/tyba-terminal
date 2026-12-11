@@ -8,7 +8,9 @@ The agent in TYBA runs free: it reads, writes, runs commands and reaches the net
 
 The rule in short is in [The guardrail](/en/security/risk-classification).
 
-{/* TODO jaula do git: entra no dia do corte */}
+<Note>
+The guardrail applies to the agent. The `git` TYBA itself runs (sidebar, diff, history) has a different protection: it runs isolated, so a repository you received can't run programs on your computer. See `security.git_jail` in [User config](/en/reference/user-config).
+</Note>
 
 ## Why these four
 

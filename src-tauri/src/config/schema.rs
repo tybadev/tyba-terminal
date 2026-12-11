@@ -48,6 +48,10 @@ pub const DEFAULT_ORBIT_NOTES_DIR: &str = ".tyba/notas";
 /// no SQLite nem na UI, desligado por padrão (ausente = `false`); lido a cada
 /// sessão por [`crate::agent::codex_app_server`].
 pub const KEY_EXPERIMENTAL_CODEX_APP_SERVER: &str = "experimental.codex_app_server";
+/// `[security] git_jail`: todo git que o TYBA dispara roda na jaula. Ausente =
+/// ligada; `false` volta ao detector (só repositório com config perigosa
+/// vista). Ver [`crate::sandbox::git::wrap`].
+pub const KEY_SECURITY_GIT_JAIL: &str = "security.git_jail";
 const MAX_REL_DIR_CHARS: usize = 200;
 
 /// Chave de `settings` → valor, no formato que ela tinha no SQLite.
@@ -138,6 +142,12 @@ pub const FIELDS: &[Field] = &[
         key: KEY_EXPERIMENTAL_CODEX_APP_SERVER,
         kind: Kind::Bool,
     },
+    Field {
+        section: "security",
+        name: "git_jail",
+        key: KEY_SECURITY_GIT_JAIL,
+        kind: Kind::Bool,
+    },
 ];
 
 pub const SECTION_BINDINGS: &str = "keybindings";
@@ -159,6 +169,7 @@ pub const FILE_KEYS: &[&str] = &[
     KEY_UI_SCALE,
     KEY_ORBIT_NOTES_DIR,
     KEY_EXPERIMENTAL_CODEX_APP_SERVER,
+    KEY_SECURITY_GIT_JAIL,
 ];
 
 /// Espelho de `KEY_ACTIONS` em `src/lib/keys.ts` — o teste

@@ -17,7 +17,9 @@ Claude Code and Codex run as they would in a regular terminal: typed in a pane o
 
 In exchange for that freedom, four things are refused without asking, on every system and with no setting that unlocks them: an agent pushing to `main` or `master`, merging a PR/MR, approving a PR/MR and turning the protection off (`--no-verify`, `core.hooksPath`, `GIT_CONFIG_*`). It applies to the typed agent, to the one TYBA opens, to Orbit nodes, to the CLI and to the SSH server with the daemon. See [The guardrail](/en/security/risk-classification) and the [Guardrail in practice](/en/guides/guardrail-in-practice) guide.
 
-{/* TODO jaula do git: entra no dia do corte */}
+## The git TYBA runs is isolated
+
+To show the sidebar, the diff and the history, TYBA itself runs `git` in the session folder. A repository you received can carry configuration that makes that `git` run a program. On macOS and Linux, that `git` now runs isolated: no network, no writing outside the repository and, when it only reads, no writing anywhere. It's on by default; you can turn it off in **Settings → Security**, at your own risk. On Linux without user namespaces, TYBA refuses to run `git` in a repository with dangerous configuration. On Windows this protection doesn't exist yet. See [User config](/en/reference/user-config).
 
 ## Orbit: agents connected on a canvas
 

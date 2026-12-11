@@ -81,6 +81,13 @@ app_icon = "blackout"
 # nem com ..): cada nota é um .md lá dentro.
 # notes_dir = ".tyba/notas"
 
+[security]
+# Todo git que o TYBA roda sozinho (status, diff, log da lateral e do Git)
+# fica na jaula: o .git/config de um repositório recebido pode mandar o git
+# executar programa. false desliga por sua conta e risco: só o repositório
+# com config perigosa que o TYBA reconhece continua na jaula.
+# git_jail = true
+
 # Atalhos: ação = "modificadores+tecla", com meta, ctrl, alt e shift.
 # Ex.: paletteActions = "meta+p". O que não estiver aqui usa o padrão.
 [keybindings]
@@ -142,6 +149,7 @@ fn diff(old: &Values, new: &Values) -> (bool, bool, bool) {
         if old.get(key) != new.get(key) {
             if *key == schema::KEY_ORBIT_NOTES_DIR
                 || *key == schema::KEY_EXPERIMENTAL_CODEX_APP_SERVER
+                || *key == schema::KEY_SECURITY_GIT_JAIL
             {
                 // Lidas a cada uso (notas do Orbit, sessão do Codex): sem evento.
                 continue;
@@ -358,6 +366,11 @@ impl ConfigManager {
         let mut changes = Changes::default();
         if let Some(values) = values {
             (changes.theme, changes.prefs, changes.app_icon) = diff(&state.values, &values);
+            crate::sandbox::git::set_always_caged(crate::sandbox::git::always_caged_from(
+                values
+                    .get(schema::KEY_SECURITY_GIT_JAIL)
+                    .map(String::as_str),
+            ));
             state.values = values;
         }
         if text.is_some() {
