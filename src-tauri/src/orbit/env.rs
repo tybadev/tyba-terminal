@@ -56,6 +56,10 @@ pub const RESERVED: &[&str] = &[
     "MANPATH",
     "HISTFILE",
     "DISPLAY",
+    // Desligariam os hooks de um claude aberto no terminal do grafo (e com
+    // eles o guarda-corpo).
+    "CLAUDE_CODE_SIMPLE",
+    "CLAUDE_CODE_SAFE_MODE",
     "_",
     // Windows.
     "SYSTEMROOT",

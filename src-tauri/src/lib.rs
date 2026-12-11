@@ -2601,6 +2601,9 @@ async fn delete_account_profile(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), crate::error::AppError> {
+    if !account_profile::valid_id(&id) {
+        return Err(crate::error::AppError::new("account_profile.not_found").with("id", id));
+    }
     let home = profile_home()?;
     let profile = load_profile(&state, &id)?;
     let dir = profile.dir(&home);

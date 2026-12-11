@@ -99,8 +99,8 @@ impl GitAccess {
 
 /// O perfil como o core o guarda. Os valores de `vars` podem ser segredo:
 /// nunca vão para log, evento nem scrollback (princípio 10), e a tela só
-/// recebe os nomes ([`AccountProfileView`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// recebe os nomes ([`AccountProfileView`]). O `Debug` é à mão por isso.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AccountProfile {
     /// Slug estável gerado do nome na criação; nunca muda.
     pub id: String,
@@ -112,6 +112,37 @@ pub struct AccountProfile {
     pub git_name: Option<String>,
     pub git_email: Option<String>,
     pub vars: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for AccountProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let vars: Vec<(&str, &str)> = self
+            .vars
+            .iter()
+            .map(|(name, value)| (name.as_str(), if value.is_empty() { "" } else { "***" }))
+            .collect();
+        f.debug_struct("AccountProfile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("color", &self.color)
+            .field("folders", &self.folders)
+            .field("git_access", &self.git_access)
+            .field("git_name", &self.git_name)
+            .field("git_email", &self.git_email)
+            .field("vars", &vars)
+            .finish()
+    }
+}
+
+/// Id que pode virar nome de pasta: o charset do [`slug`]. Id de banco
+/// adulterado (`../..`) nunca chega a [`AccountProfile::dir`] nem ao delete.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 /// Marca do perfil numa sessão (aba, lateral, ⌘T).
@@ -399,6 +430,30 @@ mod tests {
         assert_eq!(slug("ÇÃ!", &[]), "perfil");
         assert_eq!(slug("Acme", &["acme"]), "acme-2");
         assert_eq!(slug("Acme", &["acme", "acme-2"]), "acme-3");
+    }
+
+    #[test]
+    fn debug_never_prints_var_values() {
+        let mut i = input("Acme");
+        i.vars = vec![VarInput {
+            name: "GH_TOKEN".into(),
+            value: Some("fixture-secret-Qz7".into()),
+        }];
+        let p = build(i, &[], Path::new("/h")).unwrap();
+        let shown = format!("{p:?}");
+        assert!(shown.contains("GH_TOKEN"), "{shown}");
+        assert!(!shown.contains("fixture-secret-Qz7"), "{shown}");
+    }
+
+    #[test]
+    fn only_slug_ids_are_valid() {
+        for ok in ["acme", "acme-2", "perfil", "a1"] {
+            assert!(valid_id(ok), "{ok}");
+        }
+        for bad in ["", "../..", "..", "a/b", "-x", "Acme", "a b", "a\\b"] {
+            assert!(!valid_id(bad), "{bad}");
+        }
+        assert!(valid_id(&slug("Qualquer Nome / ..", &[])));
     }
 
     #[test]

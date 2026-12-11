@@ -1946,6 +1946,10 @@ impl Store {
             .into_iter()
             .filter_map(
                 |(id, name, color, folders, access, git_name, git_email, vars)| {
+                    // Id fora do charset (banco adulterado) nunca vira pasta.
+                    if !crate::account_profile::valid_id(&id) {
+                        return None;
+                    }
                     Some(AccountProfile {
                         id,
                         name,
@@ -5358,6 +5362,9 @@ mod tests {
         let loaded = store.load_account_profiles().unwrap();
         assert_eq!(loaded, vec![edited, p("a")]);
         store.remove_account_profile("b").unwrap();
+        assert_eq!(store.load_account_profiles().unwrap(), vec![p("a")]);
+        // Id adulterado no banco não é lido (S5 do gate).
+        store.upsert_account_profile(&p("../.."), 4).unwrap();
         assert_eq!(store.load_account_profiles().unwrap(), vec![p("a")]);
     }
 

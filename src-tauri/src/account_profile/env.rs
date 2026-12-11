@@ -65,6 +65,8 @@ pub fn var_name_problem(name: &str) -> Option<VarNameProblem> {
     let upper = name.to_ascii_uppercase();
     let reserved = RESERVED.contains(&upper.as_str())
         || SET_NAMES.contains(&upper.as_str())
+        // Desligariam os hooks do claude, e com eles o guarda-corpo.
+        || crate::agent::claude_cli::HOOK_DISABLING_ENV.contains(&upper.as_str())
         || RESERVED_PREFIXES.iter().any(|p| upper.starts_with(p));
     reserved.then_some(VarNameProblem::Reserved)
 }
@@ -243,6 +245,8 @@ mod tests {
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
             "GH_CONFIG_DIR",
+            "CLAUDE_CODE_SIMPLE",
+            "claude_code_safe_mode",
         ] {
             assert_eq!(
                 var_name_problem(name),
