@@ -27,6 +27,7 @@ import i18n from "../i18n";
 import { formatCombo, tabDigitCombo } from "@/lib/keys";
 import {
   leafSessions,
+  paneSession,
   type Session,
   type SessionCwd,
   type SessionId,
@@ -141,12 +142,25 @@ export function tabIcon(
     return <GitPullRequest size={12} className="text-tyba-blue" />;
   }
   // Aba de terminal (dono, 2026-12-11): um glifo por pane, o da barra
-  // lateral — o do agente que roda nele ou o de shell —, agrupados quando a
-  // aba está dividida. O ponto de atenção pousa no canto do grupo.
+  // lateral — o do agente que roda nele ou o de shell. Aba dividida empilha
+  // os glifos um à frente do outro, o do pane em foco na frente; trocar o
+  // foco reordena. O ponto de atenção pousa no canto do grupo.
   if (tab.root && !tab.view) {
-    const glyphs = paneGlyphs(tab.root, agentOf);
+    const glyphs = paneGlyphs(tab.root, agentOf, tab.active_pane);
     if (glyphs.length === 1) return glyphs[0];
-    return <span className="flex items-center">{glyphs}</span>;
+    return (
+      <span className="flex items-center -space-x-1.5">
+        {glyphs.map((glyph, i) => (
+          <span
+            key={i}
+            className="relative grid size-[15px] place-items-center rounded-full bg-[var(--tyba-paper-solid)]"
+            style={{ zIndex: glyphs.length - i }}
+          >
+            {glyph}
+          </span>
+        ))}
+      </span>
+    );
   }
   return null;
 }
@@ -154,11 +168,16 @@ export function tabIcon(
 /** Até três panes: dividir mais que isso não cabe numa aba de 160px. */
 const MAX_GLYPHS = 3;
 
+/** Os glifos dos panes, o do pane em foco primeiro. */
 function paneGlyphs(
   root: NonNullable<Tab["root"]>,
   agentOf?: (session: SessionId) => string | null,
+  activePane?: Tab["active_pane"],
 ): React.ReactNode[] {
-  return leafSessions(root)
+  const sessions = leafSessions(root);
+  const focused = activePane ? paneSession(root, activePane) : null;
+  const ordered = focused ? [focused, ...sessions.filter((sid) => sid !== focused)] : sessions;
+  return ordered
     .slice(0, MAX_GLYPHS)
     .map((sid) => {
       const agent = agentOf?.(sid) ?? null;
@@ -462,7 +481,7 @@ export function TabBar({
             <span aria-hidden className="flex items-center text-tyba-text-muted">
               {hidden.slice(0, MAX_GLYPHS).map((tab) => {
                 const icon = tab.root && !tab.view
-                  ? paneGlyphs(tab.root, agentOf)[0]
+                  ? paneGlyphs(tab.root, agentOf, tab.active_pane)[0]
                   : tabIcon(tab, byId, hostColors, agentOf);
                 return icon ? (
                   <span key={tab.id} className="flex">

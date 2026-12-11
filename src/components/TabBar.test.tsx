@@ -65,6 +65,25 @@ describe("ícone nas abas de terminal", () => {
     expect(isClaude(h)).toBe(true);
   });
 
+  test("o glifo do pane em foco vem na frente, e troca com o foco", () => {
+    const split = (active: string): Tab => ({
+      ...tab(1),
+      active_pane: active,
+      root: {
+        type: "split",
+        id: "p0",
+        split: "v",
+        ratio: 0.5,
+        first: { type: "leaf", id: "p1", session_id: "s1" },
+        second: { type: "leaf", id: "p2", session_id: "s2" },
+      },
+    });
+    const agentOf = (sid: string) => (sid === "s2" ? "claude" : null);
+    const claudeFirst = (h: string) => h.indexOf("#d97757") < h.indexOf('r="114"');
+    expect(claudeFirst(html(split("p2"), agentOf))).toBe(true);
+    expect(claudeFirst(html(split("p1"), agentOf))).toBe(false);
+  });
+
   test("vista sem sessão segue só texto", () => {
     expect(html({ ...tab(1), root: null, view: "connections" })).toBe("");
   });
