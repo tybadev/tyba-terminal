@@ -801,42 +801,60 @@ pub fn setup_env(worktree: &Path) -> Vec<(String, String)> {
     filter_setup_env(std::env::vars(), &crate::shell_path::agent_path(), worktree)
 }
 
+/// Falha do setup: o código de saída (`None` quando nem chegou a rodar ou
+/// morreu por sinal) e o fim da saída, já redigido.
+#[derive(Debug, Clone)]
+pub struct SetupFailure {
+    pub code: Option<i32>,
+    pub log: String,
+}
+
 /// Executa o conteúdo CONSENTIDO via stdin do `sh` — o que roda é
 /// byte a byte o que foi hasheado no consent; trocar o arquivo em
 /// disco entre o check e a execução não muda o que executa.
+///
+/// A saída sai daqui já redigida (ela vai para a tela): mascara antes de
+/// cortar, senão o corte parte um segredo ao meio e a metade não casa.
 pub fn run_setup(
     worktree: &Path,
     script: &SetupScript,
     env: &[(String, String)],
-) -> Result<String, String> {
+) -> Result<String, SetupFailure> {
     use std::io::Write;
 
+    let spawn_failed = |e: String| SetupFailure { code: None, log: e };
     let mut cmd = Command::new("sh");
     cmd.current_dir(worktree).stdin(Stdio::piped()).env_clear();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("setup.sh: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| spawn_failed(format!("setup.sh: {e}")))?;
     child
         .stdin
         .take()
-        .ok_or("stdin do setup indisponível")?
+        .ok_or_else(|| spawn_failed("setup.sh: stdin".into()))?
         .write_all(script.content.as_bytes())
-        .map_err(|e| format!("setup.sh stdin: {e}"))?;
+        .map_err(|e| spawn_failed(format!("setup.sh stdin: {e}")))?;
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("setup.sh: {e}"))?;
-    let log = format!(
+        .map_err(|e| spawn_failed(format!("setup.sh: {e}")))?;
+    let log = crate::session::redact::redact(&format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    );
+    ))
+    .into_owned();
     if !out.status.success() {
         let trimmed = log.trim();
         let skip = trimmed.chars().count().saturating_sub(400);
         let tail: String = trimmed.chars().skip(skip).collect();
-        return Err(format!("setup.sh saiu com {}: {tail}", out.status));
+        return Err(SetupFailure {
+            code: out.status.code(),
+            log: tail,
+        });
     }
     Ok(log)
 }
@@ -1588,14 +1606,23 @@ mod lifecycle_tests {
         let base = temp_base("setupfail");
         let repo = temp_repo(&base);
         std::fs::create_dir_all(repo.join(".tyba")).unwrap();
-        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo quebrou >&2; exit 3\n").unwrap();
+        std::fs::write(
+            repo.join(SETUP_SCRIPT_REL),
+            "echo AKIAIOSFODNN7EXAMPLE; echo quebrou >&2; exit 3\n",
+        )
+        .unwrap();
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-qm", "setup"]);
         let wt = create_in(&base.join("managed"), &repo, "fail", None).unwrap();
         let script = setup_script(&wt.path).expect("script");
 
         let err = run_setup(&wt.path, &script, &[]).unwrap_err();
-        assert!(err.contains("quebrou"), "{err}");
+        assert!(err.log.contains("quebrou"), "{err:?}");
+        assert_eq!(err.code, Some(3));
+        assert!(
+            !err.log.contains("AKIAIOSFODNN7EXAMPLE"),
+            "a saída vai para a tela: passa pela redação: {err:?}"
+        );
         std::fs::remove_dir_all(&base).ok();
     }
     #[test]

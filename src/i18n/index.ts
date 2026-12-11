@@ -3110,6 +3110,10 @@ const resources = {
       agentOpenUrlKnownLoginTitle: "Concluir o login do Claude — {{host}}",
       agentOpenUrlUnknownTitle: "O agente pediu para abrir {{host}}",
       agentOpenUrlAction: "Abrir no navegador",
+      worktreeSetupOk: "setup.sh rodou em {{branch}}",
+      worktreeSetupFailed: "setup.sh falhou em {{branch}} (saída {{code}})",
+      worktreeSetupFailedNoCode: "setup.sh não rodou em {{branch}}",
+      worktreeSetupCopyOutput: "Copiar saída",
       sandboxWarningCredencialPaiNaoEhRw:
         "O diretório da credencial do Claude não ficou gravável dentro da jaula — o login pode não persistir na próxima sessão.",
       sandboxWarningCredencialSombreadaDepois:
@@ -6515,6 +6519,10 @@ const resources = {
       agentOpenUrlKnownLoginTitle: "Finish signing in to Claude — {{host}}",
       agentOpenUrlUnknownTitle: "The agent asked to open {{host}}",
       agentOpenUrlAction: "Open in browser",
+      worktreeSetupOk: "setup.sh ran in {{branch}}",
+      worktreeSetupFailed: "setup.sh failed in {{branch}} (exit {{code}})",
+      worktreeSetupFailedNoCode: "setup.sh did not run in {{branch}}",
+      worktreeSetupCopyOutput: "Copy output",
       sandboxWarningCredencialPaiNaoEhRw:
         "The Claude credential directory didn't become writable inside the cage — the login may not persist to the next session.",
       sandboxWarningCredencialSombreadaDepois:

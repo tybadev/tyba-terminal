@@ -930,6 +930,21 @@ export const worktreeSetSetupConsent = (
   allow: boolean,
 ) => invoke<void>("worktree_set_setup_consent", { repoRoot, hash, allow });
 
+/** Espelha `SetupResultPayload` do core: `log` já vem redigido e, na falha,
+ * é só o fim da saída. */
+export interface WorktreeSetupResult {
+  session_id: SessionId;
+  branch: string;
+  ok: boolean;
+  code: number | null;
+  log: string;
+}
+
+export const onWorktreeSetup = (
+  handler: (result: WorktreeSetupResult) => void,
+): Promise<UnlistenFn> =>
+  listen<WorktreeSetupResult>("worktree://setup", (e) => handler(e.payload));
+
 export interface AgentRepoConfig {
   hash: string;
   default_agent: string | null;

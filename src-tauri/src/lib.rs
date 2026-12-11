@@ -1897,7 +1897,11 @@ fn run_cano_decision(app: AppHandle, id: SessionId, decision: session::cano::Can
 #[derive(Clone, serde::Serialize)]
 struct SetupResultPayload {
     session_id: SessionId,
+    branch: String,
     ok: bool,
+    /// Código de saída na falha; `None` no sucesso ou quando o `sh` nem rodou.
+    code: Option<i32>,
+    /// Saída já redigida (`worktree::run_setup`); na falha, só o fim dela.
     log: String,
 }
 
@@ -1923,18 +1927,23 @@ fn run_setup_if_consented(app: &AppHandle, state: &AppState, session: &Session) 
     let path = wt.path.clone();
     let env = worktree::setup_env(&path);
     let session_id = session.id;
+    let branch = wt.branch.clone();
     std::thread::Builder::new()
         .name("worktree-setup".into())
         .spawn(move || {
-            let (ok, log) = match worktree::run_setup(&path, &script, &env) {
-                Ok(log) => (true, log),
-                Err(e) => (false, e),
+            let (ok, code, log) = match worktree::run_setup(&path, &script, &env) {
+                Ok(log) => (true, None, log),
+                Err(e) => (false, e.code, e.log),
             };
+            // Um evento só, com o id no payload: o setup pode terminar antes
+            // de o front assinar um evento por sessão, e aí o resultado sumia.
             let _ = app.emit(
-                &format!("worktree://setup/{session_id}"),
+                "worktree://setup",
                 SetupResultPayload {
                     session_id,
+                    branch,
                     ok,
+                    code,
                     log,
                 },
             );
