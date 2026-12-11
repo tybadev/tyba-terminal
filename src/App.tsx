@@ -3997,6 +3997,7 @@ export default function App() {
   // left/width de verdade fazia a lista de blocos medir o painel no meio do
   // caminho e guardar a altura errada. O arrasto do divisor não anima.
   const lastPaneRects = useRef(new Map<string, PaneRect>());
+  const closingPanes = useRef(new Set<PaneId>());
   const paneDragging = useRef(false);
   // Painel novo cujo elemento ainda não montou quando o layout chegou (a
   // sessão vem depois): o `ref` do painel aplica a revelação ao montar.
@@ -4188,8 +4189,16 @@ export default function App() {
 
   /** Fecha um painel com saída: fade e uma escala leve em 160ms, e só então
    *  pede ao core. Se o core recusar, a animação é desfeita e o painel volta.
-   *  O último painel da aba não anima (fecha a aba inteira). */
+   *  O último painel da aba não anima (fecha a aba inteira).
+   *
+   *  Um painel já pedido não se pede de novo: durante a animação, e até o
+   *  layout novo chegar, o painel ativo ainda é o que está saindo, e cada ⌘W
+   *  a mais pedia o mesmo fechamento — o core respondia "pane não
+   *  encontrado" num toast por tecla. O id só sai da lista se o core recusar,
+   *  para dar para tentar de novo; id de painel nunca se repete. */
   const closePaneAnimated = useCallback(async (pane: PaneId) => {
+    if (closingPanes.current.has(pane)) return;
+    closingPanes.current.add(pane);
     const area = paneAreaRef.current;
     let anim: Animation | null = null;
     const rects = [...lastPaneRects.current.values()];
@@ -4215,6 +4224,7 @@ export default function App() {
     try {
       await closePane(pane);
     } catch (e) {
+      closingPanes.current.delete(pane);
       anim?.cancel();
       throw e;
     }
