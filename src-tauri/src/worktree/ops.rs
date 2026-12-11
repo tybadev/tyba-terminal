@@ -172,7 +172,7 @@ pub fn discard(worktree: &Path, paths: &[String]) -> Result<(), String> {
 pub fn commit(worktree: &Path, message: &str) -> Result<(), String> {
     let message = message.trim();
     if message.is_empty() {
-        return Err("mensagem de commit vazia".into());
+        return Err(AppError::new("git.commit_message_empty").json());
     }
     let mut c = git_in_signing(worktree);
     c.args(["commit", "-m", message]);
@@ -232,15 +232,12 @@ fn head_on_a_remote(worktree: &Path) -> Result<bool, String> {
 pub fn commit_amend(worktree: &Path, message: &str, base: Option<&str>) -> Result<(), AppError> {
     let message = message.trim();
     if message.is_empty() {
-        return Err(git_failed("git.amend_failed", "mensagem de commit vazia"));
+        return Err(AppError::new("git.commit_message_empty"));
     }
     if let Some(base) = base {
         let head = super::head_sha(worktree).map_err(|e| git_failed("git.amend_failed", e))?;
         if head.eq_ignore_ascii_case(base.trim()) {
-            return Err(git_failed(
-                "git.amend_failed",
-                "não há commit da sessão para emendar",
-            ));
+            return Err(AppError::new("git.amend_nothing"));
         }
     }
     let on_remote = head_on_a_remote(worktree).map_err(|e| git_failed("git.amend_failed", e))?;
@@ -257,7 +254,7 @@ pub fn commit_amend(worktree: &Path, message: &str, base: Option<&str>) -> Resul
 /// de rede e o avanço (`merge --ff-only`, que escreve arquivos e pode rodar
 /// filtro de conteúdo) roda na jaula de escrita — um `pull` inteiro no perfil
 /// de rede escaparia dela. Só por clique; nunca rebase nem merge commit.
-pub fn pull(worktree: &Path) -> Result<String, AppError> {
+pub fn pull(worktree: &Path) -> Result<u64, AppError> {
     let upstream = git_text(
         {
             let mut c = git_in(worktree);
@@ -283,7 +280,7 @@ pub fn pull(worktree: &Path) -> Result<String, AppError> {
     .map_err(|e| git_failed("git.pull_failed", e))?;
     let failed = |e: String| git_failed("git.pull_failed", e);
     if is_ancestor(worktree, "@{upstream}", "HEAD").map_err(failed)? {
-        return Ok("já em dia".into());
+        return Ok(0);
     }
     if !is_ancestor(worktree, "HEAD", "@{upstream}").map_err(failed)? {
         return Err(AppError::new("git.pull_not_ff").with("upstream", upstream));
@@ -307,11 +304,7 @@ pub fn pull(worktree: &Path) -> Result<String, AppError> {
         "git rev-list --count",
     )
     .map_err(failed)?;
-    Ok(match count.as_str() {
-        "0" => "já em dia".into(),
-        "1" => "1 commit".into(),
-        n => format!("{n} commits"),
-    })
+    count.trim().parse().map_err(|_| failed(count))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -665,7 +658,7 @@ pub fn merge_into_base(
             MergeStrategy::Squash => format!("squash: {}", preview.source_branch),
             MergeStrategy::MergeCommit => {
                 format!(
-                    "merge: {} em {}",
+                    "merge: {} into {}",
                     preview.source_branch, preview.base_branch
                 )
             }
@@ -877,6 +870,20 @@ mod merge_tests {
         assert_eq!(
             fs::read_to_string(fx.repo.join("f.txt")).unwrap(),
             "a\nX\nc\n"
+        );
+        // Commit é público: mensagem padrão sempre em inglês.
+        let subject = git_text(
+            {
+                let mut c = git_in(&fx.repo);
+                c.args(["log", "-1", "--format=%s", &sha]);
+                c
+            },
+            "git log",
+        )
+        .unwrap();
+        assert!(
+            subject.starts_with("merge: ") && subject.trim_end().ends_with(" into main"),
+            "{subject}"
         );
     }
 
@@ -1214,7 +1221,7 @@ mod tests {
         git_ok(&repo, &["commit", "-qam", "local"]);
         assert_eq!(
             commit_amend(&repo, "  ", None).unwrap_err().code,
-            "git.amend_failed"
+            "git.commit_message_empty"
         );
         let before = sha(&repo, "HEAD");
         commit_amend(&repo, "local reescrito", None).unwrap();
@@ -1265,8 +1272,7 @@ mod tests {
         let solo = temp_repo();
         let base = sha(&solo, "HEAD");
         let err = commit_amend(&solo, "x", Some(&base)).unwrap_err();
-        assert_eq!(err.code, "git.amend_failed", "{err}");
-        assert_eq!(err.params["detail"], "não há commit da sessão para emendar");
+        assert_eq!(err.code, "git.amend_nothing", "{err}");
 
         fs::write(solo.join("a.txt"), "sessao\n").unwrap();
         git_ok(&solo, &["commit", "-qam", "da sessão"]);
@@ -1279,13 +1285,13 @@ mod tests {
     fn pull_fast_forwards_and_refuses_divergence_or_missing_upstream() {
         let origin = temp_repo();
         let repo = cloned(&origin);
-        assert_eq!(pull(&repo).unwrap(), "já em dia");
+        assert_eq!(pull(&repo).unwrap(), 0);
 
         for (i, msg) in ["um", "dois"].iter().enumerate() {
             fs::write(origin.join("a.txt"), format!("{i}\n")).unwrap();
             git_ok(&origin, &["commit", "-qam", msg]);
         }
-        assert_eq!(pull(&repo).unwrap(), "2 commits");
+        assert_eq!(pull(&repo).unwrap(), 2);
         assert_eq!(sha(&repo, "HEAD"), sha(&origin, "HEAD"));
 
         fs::write(origin.join("a.txt"), "remoto\n").unwrap();

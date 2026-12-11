@@ -39,7 +39,7 @@ Ou seja: você conecta o grupo "Produção" inteiro e depois tira aquele um host
 
 Aqui está a parte que importa.
 
-**As teclas passam livres.** Digitar não executa nada, então não há o que barrar — o que você digita aparece nos N prompts, e pronto.
+**As teclas comuns passam livres.** Digitar não executa nada, então não há o que barrar — o que você digita aparece nos N prompts, e pronto. O que executa a linha — Enter, colar texto com quebra de linha, `Ctrl-O` — o core recusa no espelho de teclas: só sai pela decisão abaixo.
 
 **No Enter, o core decide.** Antes do fan-out, ele classifica a linha numa lista curta de comandos de alto risco: `sudo`, `curl` e `wget`, baixar e executar (`curl … | sh`), `rm -rf`, mudar permissões e `git push`.
 
@@ -49,7 +49,7 @@ Se a linha for **VERMELHA** e não confirmada, **nada é enviado**. Nenhum host 
 Abre um diálogo com o comando na íntegra, o badge **VERMELHO**, o aviso de que **vai rodar em N hosts**, e o **Cancelar já em foco**. Você confirma explicitamente ou não sai.
 </Warning>
 
-A decisão vive **no core**, não na interface. O webview não dispara comando vermelho em N máquinas nem que queira.
+A decisão vive **no core**, não na interface: é o core que recusa Enter, quebra de linha e `Ctrl-O` vindos como tecla comum, então a interface não consegue mandar a linha executar sem passar pela classificação.
 
 ```bash
 # Param e perguntam
@@ -79,7 +79,9 @@ Não é inconsistência: o perigo que o broadcast trata é o **fan-out** — o m
 
 A linha que o core classifica é **reconstruída pelo que você digitou** naquela rajada. Seta, `Tab`, histórico do shell — não passam por ali.
 
-Na prática: comando trazido do histórico com `↑` não é o que a checagem vê. O que executa continua sendo o que está no prompt.
+Por isso a linha conta como **desconhecida**, e é tratada como vermelha, quando: entrou alguma tecla que a reconstrução não acompanha (seta, `Tab`, `Ctrl-R`); você colou texto com quebra de linha; apertou `Ctrl-O`; ou ligou o broadcast com texto já no prompt. Nesses casos o diálogo pede confirmação e manda conferir no terminal o que vai rodar — inclusive o comando trazido do histórico com `↑`.
+
+Fica fora do alcance um **atalho personalizado do shell** que execute a linha (`bindkey` no zsh, `.inputrc` no bash): o TYBA não sabe que aquela tecla executa, e ela passa como tecla comum.
 
 ## Quando algo falha
 

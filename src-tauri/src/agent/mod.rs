@@ -17,6 +17,7 @@ pub mod codex_app_server;
 pub mod codex_cli;
 pub mod codex_hooks;
 pub mod codex_shim;
+pub mod command_words;
 pub mod conversation;
 pub mod credentials;
 pub mod disk_observer;
@@ -932,7 +933,7 @@ mod tests {
         assert_eq!(argv[sandbox + 1], "workspace-write");
         let approval = argv.iter().position(|a| a == "--ask-for-approval").unwrap();
         assert_eq!(argv[approval + 1], "on-request");
-        assert!(argv.iter().filter(|a| *a == "--config").count() == 13);
+        assert!(argv.iter().filter(|a| *a == "--config").count() == 14);
     }
 
     #[test]
@@ -1075,8 +1076,9 @@ mod tests {
             .filter(|(i, _)| *i > 0 && argv[i - 1] == "--config")
             .map(|(_, a)| a)
             .collect();
-        assert_eq!(overrides.len(), 13);
+        assert_eq!(overrides.len(), 14);
         for key in [
+            "features.hooks=true",
             "hooks.PreToolUse=",
             "hooks.PermissionRequest=",
             "hooks.SessionStart=",

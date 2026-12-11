@@ -153,6 +153,7 @@ export function NoteFileNotice({
         >
           <b>{t("orbitNoteGoneTitle", { name: fileName(view.path) || title })}</b>{" "}
           {t(view.mine === null ? "orbitNoteGoneBody" : "orbitNoteGoneMineBody")}
+          {view.copied && <> {t("orbitNoteGoneCopied")}</>}
         </Notice>
       );
     case "sensitive":

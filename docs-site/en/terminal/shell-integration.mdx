@@ -7,7 +7,7 @@ An ordinary terminal has no idea what's going on inside it. It sees bytes. "Is s
 
 **Shell integration** fixes that: TYBA injects a handful of hooks into the session's shell, and the shell starts *reporting* where it is — prompt started, command started, command finished with this exit code, the directory changed.
 
-**Settings → Terminal → What TYBA knows about the session → zsh integration.** It ships **on**.
+**Settings → Terminal → What TYBA knows about the session → zsh and bash integration.** It ships **on**.
 
 ## What you get
 
@@ -43,7 +43,7 @@ It's the same pattern VS Code and iTerm2 use. Uninstalling TYBA leaves no residu
 | **SSH sessions** | No — the shell is on the other side, and TYBA doesn't write to the remote machine. |
 
 <Note>
-The toggle is called **"Shell integration (zsh)"** because zsh is the main path and macOS's default. It governs both: turn it off and neither zsh nor bash gets hooks.
+The toggle is called **"zsh and bash integration"** and governs both: turn it off and neither zsh nor bash gets hooks.
 </Note>
 
 TYBA uses the system's `$SHELL` — [there's no configurable default shell](/en/terminal/using-the-terminal). If you want the hooks, the way there is having zsh or bash as your shell.
@@ -69,7 +69,7 @@ On macOS and Linux it goes beyond detecting: it defines `claude` and `codex` fun
 
 ## Turning it off
 
-**Settings → Terminal → What TYBA knows about the session → zsh integration**, toggle off. It applies to **new** sessions — the hooks go in when the shell is born, so sessions already open stay as they are until you open another.
+**Settings → Terminal → What TYBA knows about the session → zsh and bash integration**, toggle off. It applies to **new** sessions — the hooks go in when the shell is born, so sessions already open stay as they are until you open another.
 
 A legitimate reason to turn it off: your shell has an exotic config and something started behaving strangely — a duplicated prompt, `PROMPT_COMMAND` fighting back, a plugin that doesn't like company. Turning it off is the two-line test for whether TYBA is to blame.
 

@@ -516,10 +516,10 @@ fn remove_managed_by(
     managed: bool,
 ) -> Result<(), String> {
     if !managed {
-        return Err("worktree fora do diretório gerenciado do TYBA".into());
+        return Err(crate::error::AppError::new("worktree.not_managed").json());
     }
     if !force && is_dirty(worktree)? {
-        return Err("worktree tem mudanças não commitadas (use force para descartar)".into());
+        return Err(crate::error::AppError::new("worktree.dirty").json());
     }
     let branch = git_text(
         {
@@ -538,9 +538,9 @@ fn remove_managed_by(
         };
         let unmerged = ahead_count(worktree, &base)?;
         if unmerged > 0 {
-            return Err(format!(
-                "worktree tem {unmerged} commit(s) não mergeado(s) (use force para descartar)"
-            ));
+            return Err(crate::error::AppError::new("worktree.unmerged")
+                .with("count", unmerged.to_string())
+                .json());
         }
     }
 
@@ -748,15 +748,53 @@ pub struct SetupScript {
     pub hash: String,
 }
 
+/// Lê o `.tyba/setup.sh` **commitado no HEAD** de `root`, nunca a cópia de
+/// trabalho. O worktree nasce do HEAD do repo, então o diálogo (que lê no
+/// repo) e a execução (que lê no worktree recém-criado) hasheiam o mesmo blob:
+/// o que se aprova é byte a byte o que roda. Ler a cópia de trabalho no
+/// diálogo fazia um script editado e não commitado ser aprovado e nunca rodar.
+///
+/// Só arquivo comum (modo 100644/100755): versionado como symlink (120000) é
+/// recusado como se não existisse — o diálogo mostraria o alvo do link, não
+/// um script.
 pub fn setup_script(root: &Path) -> Option<SetupScript> {
     let path = root.join(SETUP_SCRIPT_REL);
-    let content = std::fs::read_to_string(&path).ok()?;
+    let entry = run_git(
+        {
+            let mut c = git_in(root);
+            c.args(["ls-tree", "-z", "HEAD", "--", SETUP_SCRIPT_REL]);
+            c
+        },
+        "git ls-tree",
+    )
+    .ok()?;
+    let oid = regular_blob_oid(&entry)?;
+    let blob = run_git(
+        {
+            let mut c = git_in(root);
+            c.args(["cat-file", "blob", &oid]);
+            c
+        },
+        "git cat-file",
+    )
+    .ok()?;
+    let content = String::from_utf8(blob).ok()?;
     let hash = format!("{:x}", sha2::Sha256::digest(content.as_bytes()));
     Some(SetupScript {
         path,
         content,
         hash,
     })
+}
+
+/// Oid de uma entrada do `ls-tree -z` (`<modo> <tipo> <oid>\t<caminho>\0`) só
+/// se ela for arquivo comum.
+fn regular_blob_oid(entry: &[u8]) -> Option<String> {
+    let entry = std::str::from_utf8(entry).ok()?;
+    let (meta, _path) = entry.split_once('\t')?;
+    let mut fields = meta.split(' ');
+    let (mode, kind, oid) = (fields.next()?, fields.next()?, fields.next()?);
+    (matches!(mode, "100644" | "100755") && kind == "blob").then(|| oid.to_string())
 }
 
 /// Env mínimo do setup: o script é código do repo, não do usuário —
@@ -784,42 +822,60 @@ pub fn setup_env(worktree: &Path) -> Vec<(String, String)> {
     filter_setup_env(std::env::vars(), &crate::shell_path::agent_path(), worktree)
 }
 
+/// Falha do setup: o código de saída (`None` quando nem chegou a rodar ou
+/// morreu por sinal) e o fim da saída, já redigido.
+#[derive(Debug, Clone)]
+pub struct SetupFailure {
+    pub code: Option<i32>,
+    pub log: String,
+}
+
 /// Executa o conteúdo CONSENTIDO via stdin do `sh` — o que roda é
 /// byte a byte o que foi hasheado no consent; trocar o arquivo em
 /// disco entre o check e a execução não muda o que executa.
+///
+/// A saída sai daqui já redigida (ela vai para a tela): mascara antes de
+/// cortar, senão o corte parte um segredo ao meio e a metade não casa.
 pub fn run_setup(
     worktree: &Path,
     script: &SetupScript,
     env: &[(String, String)],
-) -> Result<String, String> {
+) -> Result<String, SetupFailure> {
     use std::io::Write;
 
+    let spawn_failed = |e: String| SetupFailure { code: None, log: e };
     let mut cmd = Command::new("sh");
     cmd.current_dir(worktree).stdin(Stdio::piped()).env_clear();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("setup.sh: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| spawn_failed(format!("setup.sh: {e}")))?;
     child
         .stdin
         .take()
-        .ok_or("stdin do setup indisponível")?
+        .ok_or_else(|| spawn_failed("setup.sh: stdin".into()))?
         .write_all(script.content.as_bytes())
-        .map_err(|e| format!("setup.sh stdin: {e}"))?;
+        .map_err(|e| spawn_failed(format!("setup.sh stdin: {e}")))?;
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("setup.sh: {e}"))?;
-    let log = format!(
+        .map_err(|e| spawn_failed(format!("setup.sh: {e}")))?;
+    let log = crate::session::redact::redact(&format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    );
+    ))
+    .into_owned();
     if !out.status.success() {
         let trimmed = log.trim();
         let skip = trimmed.chars().count().saturating_sub(400);
         let tail: String = trimmed.chars().skip(skip).collect();
-        return Err(format!("setup.sh saiu com {}: {tail}", out.status));
+        return Err(SetupFailure {
+            code: out.status.code(),
+            log: tail,
+        });
     }
     Ok(log)
 }
@@ -1367,7 +1423,7 @@ mod lifecycle_tests {
         std::fs::write(wt.path.join("novo.txt"), "x").unwrap();
 
         let err = remove_managed_by(&wt.path, false, false, true).unwrap_err();
-        assert!(err.contains("não commitadas"), "{err}");
+        assert!(err.contains("worktree.dirty"), "{err}");
         assert!(wt.path.exists());
 
         remove_managed_by(&wt.path, true, true, true).expect("force remove");
@@ -1380,7 +1436,7 @@ mod lifecycle_tests {
         let base = temp_base("unmanaged");
         let repo = temp_repo(&base);
         let err = remove_managed_by(&repo, false, false, false).unwrap_err();
-        assert!(err.contains("fora do diretório gerenciado"), "{err}");
+        assert!(err.contains("worktree.not_managed"), "{err}");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -1564,7 +1620,7 @@ mod lifecycle_tests {
         assert_eq!(report.kept[0].unmerged_commits, 2);
         // Sem base gravada é `-d`: a branch com commits não sai sem `force`.
         let err = remove_managed_by(&review.path, true, false, true).unwrap_err();
-        assert!(err.contains("não mergeado"), "{err}");
+        assert!(err.contains("worktree.unmerged"), "{err}");
         assert!(branch_exists(&repo, "tyba/pr/review"));
 
         std::fs::remove_dir_all(&base).ok();
@@ -1607,13 +1663,79 @@ mod lifecycle_tests {
 
         std::fs::create_dir_all(repo.join(".tyba")).unwrap();
         std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo oi\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "setup"]);
         let first = setup_script(&repo).unwrap();
         std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo tchau\n").unwrap();
+        git(&repo, &["commit", "-qam", "setup 2"]);
         let second = setup_script(&repo).unwrap();
 
         assert_ne!(first.hash, second.hash);
         assert_eq!(first.hash.len(), 64);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// O diálogo lê no repo e a execução no worktree recém-criado: os dois
+    /// têm de ver o mesmo conteúdo, mesmo com o script editado e não
+    /// commitado no repo — senão a aprovação nunca casa com o que roda.
+    #[test]
+    fn setup_script_consented_in_repo_is_the_one_found_in_the_new_worktree() {
+        let base = temp_base("setupsame");
+        let repo = temp_repo(&base);
+        std::fs::create_dir_all(repo.join(".tyba")).unwrap();
+        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo commitado\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "setup"]);
+        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo editado\n").unwrap();
+
+        let shown = setup_script(&repo).expect("diálogo");
+        assert_eq!(shown.content, "echo commitado\n");
+        let wt = create_in(&base.join("managed"), &repo, "mesmo", None).unwrap();
+        let runs = setup_script(&wt.path).expect("execução");
+        assert_eq!(shown.hash, runs.hash);
+
+        // Só na cópia de trabalho (nunca commitado): não aparece nem roda.
+        let base2 = temp_base("setupnovo");
+        let repo2 = temp_repo(&base2);
+        std::fs::create_dir_all(repo2.join(".tyba")).unwrap();
+        std::fs::write(repo2.join(SETUP_SCRIPT_REL), "echo novo\n").unwrap();
+        assert!(setup_script(&repo2).is_none());
+
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::remove_dir_all(&base2).ok();
+    }
+
+    /// Versionado como symlink (modo 120000): recusado como script ausente —
+    /// não aparece no diálogo e não roda.
+    #[test]
+    #[cfg(unix)]
+    fn setup_script_committed_as_symlink_is_refused() {
+        let base = temp_base("setuplink");
+        let repo = temp_repo(&base);
+        std::fs::create_dir_all(repo.join(".tyba")).unwrap();
+        std::fs::write(repo.join("real.sh"), "echo oi\n").unwrap();
+        std::os::unix::fs::symlink("../real.sh", repo.join(SETUP_SCRIPT_REL)).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "setup como link"]);
+
+        assert!(setup_script(&repo).is_none());
+        let wt = create_in(&base.join("managed"), &repo, "link", None).unwrap();
+        assert!(setup_script(&wt.path).is_none());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn regular_blob_oid_accepts_only_plain_files() {
+        let oid = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        let entry = |mode: &str, kind: &str| format!("{mode} {kind} {oid}\t.tyba/setup.sh\0");
+        assert_eq!(
+            regular_blob_oid(entry("100644", "blob").as_bytes()).as_deref(),
+            Some(oid)
+        );
+        assert!(regular_blob_oid(entry("100755", "blob").as_bytes()).is_some());
+        assert!(regular_blob_oid(entry("120000", "blob").as_bytes()).is_none());
+        assert!(regular_blob_oid(entry("160000", "commit").as_bytes()).is_none());
+        assert!(regular_blob_oid(b"").is_none());
     }
 
     #[test]
@@ -1718,7 +1840,7 @@ mod lifecycle_tests {
         git(&wt.path, &["commit", "-qm", "trabalho"]);
 
         let err = remove_managed_by(&wt.path, true, false, true).unwrap_err();
-        assert!(err.contains("não mergeado"), "{err}");
+        assert!(err.contains("worktree.unmerged"), "{err}");
         assert!(wt.path.exists());
 
         remove_managed_by(&wt.path, true, true, true).expect("force");
@@ -1731,14 +1853,23 @@ mod lifecycle_tests {
         let base = temp_base("setupfail");
         let repo = temp_repo(&base);
         std::fs::create_dir_all(repo.join(".tyba")).unwrap();
-        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo quebrou >&2; exit 3\n").unwrap();
+        std::fs::write(
+            repo.join(SETUP_SCRIPT_REL),
+            "echo AKIAIOSFODNN7EXAMPLE; echo quebrou >&2; exit 3\n",
+        )
+        .unwrap();
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-qm", "setup"]);
         let wt = create_in(&base.join("managed"), &repo, "fail", None).unwrap();
         let script = setup_script(&wt.path).expect("script");
 
         let err = run_setup(&wt.path, &script, &[]).unwrap_err();
-        assert!(err.contains("quebrou"), "{err}");
+        assert!(err.log.contains("quebrou"), "{err:?}");
+        assert_eq!(err.code, Some(3));
+        assert!(
+            !err.log.contains("AKIAIOSFODNN7EXAMPLE"),
+            "a saída vai para a tela: passa pela redação: {err:?}"
+        );
         std::fs::remove_dir_all(&base).ok();
     }
     #[test]

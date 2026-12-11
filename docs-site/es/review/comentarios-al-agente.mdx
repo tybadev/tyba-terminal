@@ -99,7 +99,7 @@ El agente que arranca es el mismo que escribirías: libre, con el env completo d
 | --- | --- |
 | **Claude Code** | `claude` |
 | **Codex** | `codex` |
-| **Other** | el campo **Agent command**. Solo cuenta el nombre del binario: `codex` arranca Codex, el resto arranca Claude Code |
+| **Other** | el campo **Agent command**. El nombre del programa elige el agente (`codex` arranca Codex, el resto arranca Claude Code) y los argumentos van a él |
 
 El agente **corre dentro del worktree antes de que el prompt se pegue**. Tiene que ser un agente interactivo de verdad: TYBA espera a que el TUI encienda el bracketed paste (`DECSET 2004`) para saber que el composer está listo — son hasta 30 intentos de medio segundo, porque el cold start de un agente revienta cualquier `sleep` fijo. Un comando que nunca enciende bracketed paste no recibe el prompt.
 

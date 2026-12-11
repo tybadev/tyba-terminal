@@ -1289,6 +1289,7 @@ fn cli_run(
             inherit_cwd_from: None,
             initial_prompt: None,
             agent_model: None,
+            agent_command: None,
             prepared_worktree: None,
         },
         session::SessionOwner::Grid,
@@ -1337,6 +1338,11 @@ fn cli_run(
 
     let pane = id.to_string();
     let done = request.wait.then(|| cli::waiters::register(&pane));
+    let withdraw = |done: &Option<(u64, _)>| {
+        if let Some((ticket, _)) = done {
+            cli::waiters::withdraw(&pane, *ticket);
+        }
+    };
     // A aba nova tem o foco: o que o dono digitou nela enquanto o shell subia
     // se somaria ao comando. Limpa a linha antes, como o `--resume`.
     let mut line = KILL_LINE.to_vec();
@@ -1346,7 +1352,7 @@ fn cli_run(
     {
         let _submitting = state.rich_input_submit.lock();
         if let Err(e) = state.pty_pool.write(id, &line) {
-            cli::waiters::cancel(&pane);
+            withdraw(&done);
             return ControlResponse::error(EXIT_FAILURE, e.to_string());
         }
     }
@@ -1356,7 +1362,7 @@ fn cli_run(
             exit_code: None,
             lines: None,
         },
-        Some(rx) => loop {
+        Some((_, ref rx)) => loop {
             use std::sync::mpsc::RecvTimeoutError;
             match rx.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(done) => break cli::run_result(pane, done),
@@ -1366,7 +1372,7 @@ fn cli_run(
                 // Ninguém mais lê (Ctrl-C, timeout do agente): solta a vaga.
                 // O comando segue rodando na aba.
                 Err(RecvTimeoutError::Timeout) if !connected() => {
-                    cli::waiters::cancel(&pane);
+                    withdraw(&done);
                     // Já foi digitado: a resposta (que a idempotência guarda)
                     // diz onde, para quem repetir não rodar de novo às cegas.
                     return cli::abandoned_run(&pane);
@@ -1378,6 +1384,103 @@ fn cli_run(
     match serde_json::to_value(result) {
         Ok(value) => ControlResponse::ok(value),
         Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    }
+}
+
+/// `tyba wait <pane> [--for D]`: espera o comando que roda no pane fechar o
+/// bloco (`133;D`, a mesma espera do `run --wait`) e responde o código dele.
+/// Com o shell já no prompt, responde na hora o código do último comando
+/// (`null` se nenhum fechou). Sem a integração do shell não há como saber o
+/// fim: recusa em vez de esperar para sempre.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cli_wait(
+    app: &AppHandle,
+    request: &cli::ControlRequest,
+    connected: &dyn Fn() -> bool,
+) -> cli::ControlResponse {
+    use cli::{ControlResponse, EXIT_FAILURE};
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+
+    let state = app.state::<AppState>();
+    let sessions = state.sessions.list();
+    let pane = match cli::resolve_target(
+        &state.layout.state(),
+        &sessions,
+        request.target.as_deref().unwrap_or(""),
+    ) {
+        Ok(pane) => pane,
+        Err(response) => return response,
+    };
+    let Ok(id) = SessionId::parse_str(&pane) else {
+        return ControlResponse::error(EXIT_FAILURE, "o pane não tem terminal vivo");
+    };
+    let respond = |result: cli::WaitResult| match serde_json::to_value(result) {
+        Ok(value) => ControlResponse::ok(value),
+        Err(e) => ControlResponse::error(EXIT_FAILURE, e.to_string()),
+    };
+    // Registra ANTES de olhar o prompt: um bloco que fechar entre as duas
+    // coisas não se perde.
+    let (ticket, rx) = cli::waiters::register(&pane);
+    match state.pty_pool.shell_at_prompt(id) {
+        Some(true) => {
+            cli::waiters::withdraw(&pane, ticket);
+            return respond(cli::WaitResult {
+                pane,
+                exit_code: state.pty_pool.last_exit_code(id),
+                waited: false,
+            });
+        }
+        Some(false) if state.pty_pool.hook_expected(id) != Some(false) => {}
+        Some(false) => {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                "o pane não tem a integração de shell do TYBA (só bash e zsh); não dá para saber quando o comando acaba",
+            );
+        }
+        None => {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(EXIT_FAILURE, "o pane não tem terminal vivo");
+        }
+    }
+    let deadline = request
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    loop {
+        let step = deadline.map_or(Duration::from_millis(500), |d| {
+            d.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500))
+        });
+        match rx.recv_timeout(step) {
+            Ok(done) => {
+                return respond(cli::WaitResult {
+                    pane,
+                    exit_code: done.exit_code,
+                    waited: true,
+                })
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return ControlResponse::error(EXIT_FAILURE, "o terminal fechou antes do fim")
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if !connected() {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(EXIT_FAILURE, "quem pediu parou de esperar");
+        }
+        // O pane morreu sem fechar o bloco (o `cancel` só vem do `run`).
+        if state.pty_pool.shell_at_prompt(id).is_none() {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(EXIT_FAILURE, "o terminal fechou antes do fim");
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            cli::waiters::withdraw(&pane, ticket);
+            return ControlResponse::error(
+                cli::EXIT_TIMEOUT,
+                format!("o comando no pane {pane} segue rodando; o prazo do --for acabou"),
+            );
+        }
     }
 }
 
@@ -1795,7 +1898,11 @@ fn run_cano_decision(app: AppHandle, id: SessionId, decision: session::cano::Can
 #[derive(Clone, serde::Serialize)]
 struct SetupResultPayload {
     session_id: SessionId,
+    branch: String,
     ok: bool,
+    /// Código de saída na falha; `None` no sucesso ou quando o `sh` nem rodou.
+    code: Option<i32>,
+    /// Saída já redigida (`worktree::run_setup`); na falha, só o fim dela.
     log: String,
 }
 
@@ -1821,18 +1928,23 @@ fn run_setup_if_consented(app: &AppHandle, state: &AppState, session: &Session) 
     let path = wt.path.clone();
     let env = worktree::setup_env(&path);
     let session_id = session.id;
+    let branch = wt.branch.clone();
     std::thread::Builder::new()
         .name("worktree-setup".into())
         .spawn(move || {
-            let (ok, log) = match worktree::run_setup(&path, &script, &env) {
-                Ok(log) => (true, log),
-                Err(e) => (false, e),
+            let (ok, code, log) = match worktree::run_setup(&path, &script, &env) {
+                Ok(log) => (true, None, log),
+                Err(e) => (false, e.code, e.log),
             };
+            // Um evento só, com o id no payload: o setup pode terminar antes
+            // de o front assinar um evento por sessão, e aí o resultado sumia.
             let _ = app.emit(
-                &format!("worktree://setup/{session_id}"),
+                "worktree://setup",
                 SetupResultPayload {
                     session_id,
+                    branch,
                     ok,
+                    code,
                     log,
                 },
             );
@@ -2003,6 +2115,7 @@ fn resume_startup(
             inherit_cwd_from: None,
             initial_prompt: None,
             agent_model: None,
+            agent_command: None,
             prepared_worktree: None,
         };
         match sessions.create_shell_session(app.clone(), pty_pool, opts, move |id| {
@@ -2381,7 +2494,7 @@ async fn create_session(
         // Container nasce pelo painel de Docker (open_container_tab), e a
         // sessão no daemon de um host pelo `remote_session_create`.
         SessionKind::Container { .. } | SessionKind::Remote { .. } => {
-            return Err(crate::error::AppError::new("session.kind_unsupported").to_string())
+            return Err(crate::error::AppError::new("session.kind_unsupported").json())
         }
         SessionKind::Ssh { host_id } => {
             let host = state
@@ -2393,7 +2506,7 @@ async fn create_session(
                 .ok_or_else(|| {
                     crate::error::AppError::new("ssh.host_not_found")
                         .with("id", host_id.clone())
-                        .to_string()
+                        .json()
                 })?;
             open_ssh_session(&app, &state, &host, opts.cols, opts.rows)?
         }
@@ -4004,7 +4117,7 @@ async fn worktree_remove(
                 .unwrap_or(false)
     });
     if busy {
-        return Err("worktree tem sessão ativa — encerre a sessão antes de remover".into());
+        return Err(crate::error::AppError::new("worktree.session_active").json());
     }
     worktree::remove(&path, delete_branch, force)
 }
@@ -5165,7 +5278,7 @@ async fn worktree_commit_amend(
 
 /// Rede por clique do usuário (como `session_fetch`), não ação automática.
 #[tauri::command]
-async fn worktree_pull(state: State<'_, AppState>, id: SessionId) -> Result<String, AppError> {
+async fn worktree_pull(state: State<'_, AppState>, id: SessionId) -> Result<u64, AppError> {
     let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
     let path = ctx.path;
     forge_blocking(move || worktree::ops::pull(&path)).await
@@ -5612,6 +5725,7 @@ async fn forge_pr_open_session(
                 inherit_cwd_from: None,
                 initial_prompt: None,
                 agent_model: None,
+                agent_command: None,
                 prepared_worktree: Some(prepared),
             },
             move |sid| session_exited(&handle, sid),
@@ -5790,9 +5904,10 @@ async fn suggest_commit_message(
     state: State<'_, AppState>,
     id: SessionId,
     agent: String,
+    lang: String,
 ) -> Result<String, AppError> {
     let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
-    agent::suggest::suggest_commit_message(&ctx.path, &agent)
+    agent::suggest::suggest_commit_message(&ctx.path, &agent, &lang)
 }
 
 #[tauri::command]
@@ -6130,7 +6245,7 @@ async fn connect_host(
         .ok_or_else(|| {
             crate::error::AppError::new("ssh.host_not_found")
                 .with("id", host_id.clone())
-                .to_string()
+                .json()
         })?;
     let group = match &host.group_id {
         Some(gid) => state
@@ -6213,7 +6328,7 @@ async fn connect_host_group(
             .filter_map(|id| hosts.iter().find(|h| &h.id == id))
             .collect();
         if picked.is_empty() {
-            return Err(crate::error::AppError::new("ssh.host_not_found").to_string());
+            return Err(crate::error::AppError::new("ssh.host_not_found").json());
         }
 
         let mut opened: Vec<Session> = Vec::new();
@@ -6256,8 +6371,9 @@ async fn connect_host_group(
     .await?
 }
 
-/// Espelha tecla crua nos alvos. Sem gate de propósito: tecla não executa nada
-/// — o que executa é o Enter, e é lá que o core decide (ver [`broadcast_submit`]).
+/// Espelha tecla crua nos alvos. Sem classificação: tecla comum não executa
+/// nada. O que executa (Enter, quebra de linha colada, Ctrl-O) é recusado aqui,
+/// antes de qualquer PTY, e só sai pelo [`broadcast_submit`], onde o core decide.
 #[tauri::command]
 fn broadcast_write(
     state: State<'_, AppState>,
@@ -6267,6 +6383,9 @@ fn broadcast_write(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&data)
         .map_err(|e| e.to_string())?;
+    if !ssh::broadcast::write_allowed(&bytes) {
+        return Err(crate::error::AppError::new("broadcast.write_refused").json());
+    }
     // Falha de um alvo não pode sumir calada: a tecla ir para 1 de 3 hosts e o
     // app dizer "ok" é como o usuário descobre tarde que a rajada não foi.
     let mut failed = Vec::new();
@@ -6280,7 +6399,7 @@ fn broadcast_write(
     } else {
         Err(crate::error::AppError::new("broadcast.write_failed")
             .with("detail", failed.join("; "))
-            .to_string())
+            .json())
     }
 }
 
@@ -6293,8 +6412,9 @@ fn broadcast_submit(
     ids: Vec<SessionId>,
     command: String,
     confirmed: bool,
+    line_known: bool,
 ) -> Result<ssh::broadcast::BroadcastVerdict, String> {
-    let verdict = ssh::broadcast::decide(&command, ids.len(), confirmed);
+    let verdict = ssh::broadcast::decide(&command, ids.len(), confirmed, line_known);
     if let ssh::broadcast::BroadcastVerdict::Sent { .. } = verdict {
         for id in ids {
             let _ = state.pty_pool.write(id, b"\r");
@@ -6934,6 +7054,7 @@ async fn spawn_slot(
                 inherit_cwd_from: None,
                 initial_prompt: slot.initial_prompt.clone(),
                 agent_model: slot.agent_model().map(str::to_string),
+                agent_command: None,
                 prepared_worktree: None,
             },
         )
@@ -6983,6 +7104,7 @@ async fn spawn_slot(
             inherit_cwd_from: None,
             initial_prompt: slot.initial_prompt.clone(),
             agent_model: slot.agent_model().map(str::to_string),
+            agent_command: None,
             prepared_worktree: None,
         },
     )
@@ -7320,7 +7442,7 @@ fn reconnect_ssh(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> R
     let session = state
         .sessions
         .get(id)
-        .ok_or_else(|| crate::error::AppError::new("ssh.session_not_found").to_string())?;
+        .ok_or_else(|| crate::error::AppError::new("ssh.session_not_found").json())?;
     // A aba de host (R2 5c): no meio da espera, sonda já; depois do prazo,
     // um ciclo novo.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -7338,7 +7460,7 @@ fn reconnect_ssh(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> R
         return Ok(());
     }
     if !matches!(session.kind, SessionKind::Ssh { .. }) {
-        return Err(crate::error::AppError::new("ssh.not_an_ssh_session").to_string());
+        return Err(crate::error::AppError::new("ssh.not_an_ssh_session").json());
     }
     // O canal SFTP do painel morreu com a conexão anterior; derruba o painel
     // (teardown unificado) para a próxima operação reconstruí-lo sobre a conexão
@@ -9386,6 +9508,7 @@ fn docker_open_project(
                 inherit_cwd_from: None,
                 initial_prompt: None,
                 agent_model: None,
+                agent_command: None,
                 prepared_worktree: None,
             },
             move |id| session_exited(&handle, id),
@@ -9763,20 +9886,17 @@ async fn resume_shell_conversation(
         state.sessions.get(id).map(|s| s.kind),
         Some(SessionKind::Remote { .. })
     ) {
-        return Err("esta sessão roda no servidor: rode o claude --resume você mesmo nela".into());
+        return Err(crate::error::AppError::new("session.resume_remote").json());
     }
     let (conversation, recorded) = state.sessions.shell_resume_target(id)?;
     if state.agent_prober.detected(id).is_some() {
-        return Err("já há um agente rodando neste terminal".into());
+        return Err(crate::error::AppError::new("session.resume_agent_running").json());
     }
     // A integração do shell (OSC 133) tem de dizer "prompt pintado, nada
     // rodando". Sem ela — `exec ssh`, um `read` do rc, shell sem integração —
     // não se digita nada: o convite fica e o dono tenta de novo no prompt.
     if state.pty_pool.hook_expected(id) != Some(true) {
-        return Err(
-            "este terminal não tem a integração do TYBA (só bash e zsh): rode o claude --resume você mesmo"
-                .into(),
-        );
+        return Err(crate::error::AppError::new("session.resume_no_integration").json());
     }
     if state.pty_pool.shell_at_prompt(id) != Some(true) {
         return Err(
@@ -10046,6 +10166,7 @@ async fn session_handoff_open(
             inherit_cwd_from: None,
             initial_prompt: None,
             agent_model: None,
+            agent_command: None,
             prepared_worktree: None,
         },
     )
@@ -10207,7 +10328,13 @@ async fn submit_shell_line(
     let normalized = if continuing {
         normalized
     } else {
-        expand_snippet_alias(&state, id, &normalized)?.unwrap_or(normalized)
+        match expand_snippet_alias(&state, id, &normalized)? {
+            Some(SnippetAlias::Run(command)) => command,
+            // Segredo: nada vai ao PTY agora. O diálogo pede, mascarado, e
+            // quem escreve depois é o `run_snippet`.
+            Some(SnippetAlias::Ask(ask)) => return Ok(ShellSubmit::Ask(ask)),
+            None => normalized,
+        }
     };
     if shell_line_waits(&normalized, bracketed, continuing) {
         return Ok(ShellSubmit::Incomplete);
@@ -10222,13 +10349,42 @@ async fn submit_shell_line(
     Ok(ShellSubmit::Sent)
 }
 
+/// O que o nome de um snippet na linha virou.
+enum SnippetAlias {
+    Run(String),
+    Ask(SnippetAsk),
+}
+
+/// O pedido de segredo do quadro D2: o snippet e os campos, os comuns já com
+/// o que veio pela linha. O segredo nunca vem preenchido.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnippetAsk {
+    snippet_id: String,
+    name: String,
+    description: Option<String>,
+    command: String,
+    fields: Vec<snippet::AskField>,
+    /// De onde o snippet veio: o de repositório foi escrito por outra pessoa,
+    /// e o diálogo diz isso antes de o segredo ser colado.
+    source: snippet::Source,
+    /// A pasta do repositório, quando o snippet veio de lá.
+    repo: Option<String>,
+}
+
+/// O nome da pasta do repositório de `cwd` (`.tyba/config.toml` mora nela).
+fn repo_name_of(cwd: Option<&std::path::Path>) -> Option<String> {
+    let top = repo::toplevel(&repo::canonicalize_or(cwd?))?;
+    Some(top.file_name()?.to_string_lossy().into_owned())
+}
+
 /// A linha, se ela chama um snippet pelo nome, já trocada pelo comando dele.
 /// Ver [`snippet::expand_alias`].
 fn expand_snippet_alias(
     state: &AppState,
     id: SessionId,
     line: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<SnippetAlias>, String> {
     let cwd = session_cwd_of(state, id).ok();
     let snippets = snippets_for(state, cwd.as_deref()).unwrap_or_default();
     if snippets.is_empty() {
@@ -10244,9 +10400,22 @@ fn expand_snippet_alias(
                 .any(|c| c.name == name)
     };
     match snippet::expand_alias(line, &snippets, &shadows) {
-        Ok(Some((hit, command))) => {
+        Ok(Some((hit, snippet::Expansion::Command(command)))) => {
             let _ = state.store.touch_snippet(&hit.id);
-            Ok(Some(command))
+            Ok(Some(SnippetAlias::Run(command)))
+        }
+        Ok(Some((hit, snippet::Expansion::Ask(fields)))) => {
+            Ok(Some(SnippetAlias::Ask(SnippetAsk {
+                snippet_id: hit.id.clone(),
+                name: hit.name.clone(),
+                description: hit.description.clone(),
+                command: hit.command.clone(),
+                fields,
+                source: hit.source,
+                repo: (hit.source == snippet::Source::Repo)
+                    .then(|| repo_name_of(cwd.as_deref()))
+                    .flatten(),
+            })))
         }
         Ok(None) => Ok(None),
         Err(e) => Err(e.to_string()),
@@ -10254,13 +10423,234 @@ fn expand_snippet_alias(
 }
 
 /// O que o Enter da linha do TYBA fez.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 enum ShellSubmit {
     /// Foi para o shell.
     Sent,
     /// O comando está pela metade: nada foi escrito, e a caixa quebra a linha.
     Incomplete,
+    /// Snippet com segredo: nada foi escrito, e o front abre o diálogo
+    /// mascarado. A linha fica como está até o dono rodar ou cancelar.
+    Ask(SnippetAsk),
+}
+
+/// Roda um snippet com segredo (quadro D2) pela MESMA escrita do Enter da
+/// linha: portão do editor de linha, `shell_line_bytes` e o lock de
+/// submissão. A quebra que executa é montada aqui, no core, depois das
+/// checagens — o webview só manda o id do snippet e os valores.
+///
+/// O segredo entra na redação ANTES de chegar ao PTY: bloco, checkpoint,
+/// histórico e o header do comando em execução só o veem redigido — também
+/// depois de reiniciar, pelo replay do daemon. No disco fica só a impressão
+/// ([`session::prints`]), nunca o valor.
+#[tauri::command]
+async fn run_snippet(
+    state: State<'_, AppState>,
+    id: SessionId,
+    snippet_id: String,
+    values: Vec<(String, String)>,
+) -> Result<(), String> {
+    let cwd = session_cwd_of(&state, id).ok();
+    let found = snippets_for(&state, cwd.as_deref())?
+        .into_iter()
+        .find(|s| s.id == snippet_id)
+        .ok_or("snippet não encontrado")?;
+    let fields = snippet::placeholders(&found.command);
+    let secrets: Vec<String> = fields
+        .iter()
+        .filter(|f| f.secret)
+        .map(|f| {
+            let value = values
+                .iter()
+                .find(|(k, _)| *k == f.name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            snippet::check_secret(&f.name, &value).map(|()| value)
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let command = snippet::render(&found.command, &values);
+    snippet::validate(&found.name, &command).map_err(|e| e.to_string())?;
+    if command.contains('\n') {
+        return Err(snippet::AliasError::Multiline(found.name).to_string());
+    }
+    // O Enter da linha seguraria isto como continuação; aqui não há caixa
+    // para quebrar a linha, então a aspa aberta é recusada.
+    if rich_input::is_incomplete(&command) {
+        return Err("o comando do snippet ficou com aspas ou barra abertas".into());
+    }
+    let gate = state
+        .pty_pool
+        .line_editor_gate(id)
+        .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
+    let _ = wait_for_line_editor(gate).await;
+    if state.pty_pool.continuation(id).unwrap_or(false) {
+        return Err("o shell ainda espera o resto de outro comando".into());
+    }
+    let bracketed = state
+        .pty_pool
+        .bracketed_paste(id)
+        .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
+    let bytes = shell_line_bytes(&command, bracketed)?;
+    for value in &secrets {
+        session::prints::remember(value);
+    }
+    let _submitting = state.rich_input_submit.lock();
+    state
+        .pty_pool
+        .write(id, &bytes)
+        .map_err(|e| e.to_string())?;
+    let _ = state.store.touch_snippet(&found.id);
+    Ok(())
+}
+
+/// Prévia do quadro D2 ("Vai rodar"): o comando com os campos comuns
+/// preenchidos e o segredo mascarado. Não toca o snippet.
+#[tauri::command]
+fn snippet_ask_preview(command: String, values: Vec<(String, String)>) -> String {
+    let masked: Vec<(String, String)> = snippet::placeholders(&command)
+        .into_iter()
+        .map(|p| {
+            let value = if p.secret {
+                "••••".to_string()
+            } else {
+                values
+                    .iter()
+                    .find(|(k, _)| *k == p.name)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default()
+            };
+            (p.name, value)
+        })
+        .collect();
+    snippet::render(&command, &masked)
+}
+
+/// O "Salvar como snippet" (quadro B): alias sugerido e campos, com o
+/// segredo já mascarado. `command` é o do bloco ou do histórico, já redigido.
+#[tauri::command]
+fn snippet_suggest(command: String) -> Result<snippet::suggest::Suggestion, String> {
+    snippet::suggest::suggest(&command).map_err(|e| e.to_string())
+}
+
+/// A prévia do comando que fica salvo, com as escolhas aplicadas.
+#[tauri::command]
+fn snippet_suggest_preview(
+    command: String,
+    choices: Vec<snippet::suggest::Choice>,
+) -> Result<String, String> {
+    let suggestion = snippet::suggest::suggest(&command).map_err(|e| e.to_string())?;
+    snippet::suggest::apply(&command, &suggestion, &choices).map_err(|e| e.to_string())
+}
+
+/// O alias está livre? `shell` quando um binário, alias ou função do shell da
+/// sessão já atende pelo nome (o snippet local ganharia dele: o diálogo
+/// avisa), `snippet` quando outro snippet já o usa, `invalid` quando não serve
+/// de nome.
+fn alias_status(state: &AppState, id: Option<SessionId>, alias: &str) -> &'static str {
+    let valid = !alias.is_empty()
+        && alias.len() <= 64
+        && !alias.starts_with('-')
+        && alias
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid {
+        return "invalid";
+    }
+    let taken = state
+        .store
+        .list_snippets()
+        .unwrap_or_default()
+        .iter()
+        .any(|s| s.name == alias);
+    if taken {
+        return "snippet";
+    }
+    if let Some(id) = id {
+        let sid = id.to_string();
+        let shell = completion::binary::path_names(&sid)
+            .iter()
+            .any(|n| n == alias)
+            || completion::binary::reported(&sid)
+                .iter()
+                .any(|c| c.name == alias);
+        if shell {
+            return "shell";
+        }
+    }
+    "free"
+}
+
+#[tauri::command]
+fn snippet_alias_status(
+    state: State<'_, AppState>,
+    id: Option<SessionId>,
+    alias: String,
+) -> &'static str {
+    alias_status(&state, id, alias.trim())
+}
+
+/// Grava o snippet do diálogo. O comando sai do core com as escolhas
+/// aplicadas: o webview manda o alias e as escolhas, não o texto final.
+#[tauri::command]
+fn snippet_save_suggested(
+    state: State<'_, AppState>,
+    command: String,
+    alias: String,
+    description: Option<String>,
+    choices: Vec<snippet::suggest::Choice>,
+) -> Result<(), String> {
+    let suggestion = snippet::suggest::suggest(&command).map_err(|e| e.to_string())?;
+    let saved =
+        snippet::suggest::apply(&command, &suggestion, &choices).map_err(|e| e.to_string())?;
+    let alias = alias.trim().to_string();
+    snippet::validate(&alias, &saved).map_err(|e| e.to_string())?;
+    match alias_status(&state, None, &alias) {
+        "free" => {}
+        "snippet" => return Err(format!("{alias}: já existe um snippet com esse nome")),
+        _ => return Err(format!("{alias}: nome inválido")),
+    }
+    state
+        .store
+        .save_snippet(&snippet::Snippet {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: alias,
+            command: saved,
+            description: description
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty()),
+            tags: Vec::new(),
+            source: snippet::Source::Local,
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// "Não perguntar mais para este comando": grava a assinatura do curl,
+/// calculada aqui a partir do comando do bloco, e nunca o comando.
+#[tauri::command]
+fn snippet_invite_refuse(state: State<'_, AppState>, command: String) -> Result<(), String> {
+    let sig = snippet::suggest::signature(&command).ok_or("não é um curl")?;
+    state
+        .store
+        .refuse_snippet_invite(&sig)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn snippet_invite_refusals(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    state
+        .store
+        .list_snippet_invite_refusals()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn snippet_invite_unrefuse(state: State<'_, AppState>, signature: String) -> Result<(), String> {
+    state
+        .store
+        .delete_snippet_invite_refusal(&signature)
+        .map_err(|e| e.to_string())
 }
 
 /// O Enter deve virar quebra de linha na caixa em vez de submissão?
@@ -10339,25 +10729,22 @@ fn pause_agent(
     // não vai registrar como pausado.
     if paused {
         if !matches!(session.kind, session::SessionKind::Agent { .. }) {
-            return Err("só dá para pausar agente aberto pelo TYBA".into());
+            return Err(crate::error::AppError::new("session.pause_not_agent").json());
         }
         if session.turn_started_at_ms.is_none() {
-            return Err("o agente não está num turno".into());
+            return Err(crate::error::AppError::new("session.pause_no_turn").json());
         }
     }
     state
         .pty_pool
         .pause_group(id, paused)
         .map_err(|e| e.to_string())?;
-    state
-        .sessions
-        .set_paused(app, id, paused, now)
-        .map_err(str::to_string)
+    state.sessions.set_paused(app, id, paused, now)
 }
 
 #[cfg(not(unix))]
 fn pause_agent(_: &AppHandle, _: &AppState, _: SessionId, _: bool) -> Result<(), String> {
-    Err("pausar o agente só existe no macOS e no Linux".into())
+    Err(crate::error::AppError::new("session.pause_unsupported_os").json())
 }
 
 /// Encerra o turno do agente como o dono faria: Esc no PTY (Claude Code e
@@ -13464,6 +13851,9 @@ fn open_store(app: &AppHandle) -> (session::store::Store, Option<String>) {
         .or_else(|| app.path().app_data_dir().ok())
         .map(|dir| {
             let _ = std::fs::create_dir_all(&dir);
+            // Antes de qualquer replay gravar: o segredo de snippet de um
+            // comando que acabou com o app fechado sai redigido.
+            session::prints::load(&dir);
             dir.join("tyba.db")
         });
 
@@ -14102,6 +14492,7 @@ fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
         inherit_cwd_from: None,
         initial_prompt: None,
         agent_model: None,
+        agent_command: None,
         prepared_worktree: None,
     };
     match state
@@ -14734,6 +15125,9 @@ pub fn run() {
                             return cli::idempotency::cache()
                                 .run(&request, || cli_send(&control_app, &request, connected));
                         }
+                        if request.op == "wait" {
+                            return cli_wait(&control_app, &request, connected);
+                        }
                         if matches!(
                             request.op.as_str(),
                             "focus" | "close" | "resize" | "zoom" | "swap" | "move"
@@ -14745,7 +15139,7 @@ pub fn run() {
                             &request,
                             &state.layout.state(),
                             &state.sessions.list(),
-                            |id| state.pty_pool.scrollback_lines(id),
+                            |id| state.pty_pool.scrollback_rows(id),
                         )
                     });
                 let events_app = app.handle().clone();
@@ -15253,6 +15647,15 @@ pub fn run() {
             notifications_list,
             notifications_mark_read,
             render_snippet,
+            run_snippet,
+            snippet_ask_preview,
+            snippet_suggest,
+            snippet_suggest_preview,
+            snippet_alias_status,
+            snippet_save_suggested,
+            snippet_invite_refuse,
+            snippet_invite_refusals,
+            snippet_invite_unrefuse,
             list_themes,
             get_theme_state,
             set_theme_mode,
@@ -16238,6 +16641,55 @@ mod tests {
             kind,
             label: None,
         }
+    }
+
+    /// O segredo de um snippet entra na redação antes do PTY: o que o bloco
+    /// e o histórico gravam (ambos passam pelo `redact`) sai sem ele, mesmo
+    /// sendo um token que nenhum padrão reconhece. Duas execuções com valores
+    /// diferentes redigem os dois.
+    #[test]
+    fn segredo_do_snippet_sai_redigido_do_bloco_e_do_historico() {
+        let _global = crate::session::prints::TEST_LOCK.lock();
+        let first = "tok-falso-snippet-aaaa1111";
+        let second = "tok-falso-snippet-bbbb2222";
+        for value in [first, second] {
+            crate::session::prints::remember(value);
+        }
+        for value in [first, second] {
+            let line =
+                format!("curl -H \"Authorization: Bearer {value}\" https://api.exemplo.dev/v1");
+            let stored = crate::session::redact::redact(&line);
+            assert!(!stored.contains(value), "{stored}");
+            assert!(stored.contains(crate::session::redact::REDACTION_MARK));
+        }
+    }
+
+    /// O pedido de segredo atravessa a fronteira como `{"ask": …}`, ao lado
+    /// das strings `sent`/`incomplete` que o front já conhece.
+    #[test]
+    fn shell_submit_ask_serializa_para_o_front() {
+        let ask = super::ShellSubmit::Ask(super::SnippetAsk {
+            snippet_id: "s".into(),
+            name: "pedido".into(),
+            description: None,
+            command: "curl {{token}}".into(),
+            fields: vec![crate::snippet::AskField {
+                name: "token".into(),
+                secret: true,
+                value: String::new(),
+            }],
+            source: crate::snippet::Source::Repo,
+            repo: Some("loja".into()),
+        });
+        let json = serde_json::to_value(&ask).unwrap();
+        assert_eq!(json["ask"]["snippetId"], "s");
+        assert_eq!(json["ask"]["source"], "repo");
+        assert_eq!(json["ask"]["repo"], "loja");
+        assert_eq!(json["ask"]["fields"][0]["secret"], true);
+        assert_eq!(
+            serde_json::to_value(super::ShellSubmit::Sent).unwrap(),
+            "sent"
+        );
     }
 
     /// O último executado fica em primeiro — é ele que encosta na caixa e que

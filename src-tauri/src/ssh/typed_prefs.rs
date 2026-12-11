@@ -114,10 +114,14 @@ impl TypedTarget {
     }
 
     /// Lê `user@host:porta` (usuário e porta opcionais; IPv6 entre
-    /// colchetes). Erro em pt-BR para a tela.
+    /// colchetes). Erro como código (`ssh.typed_target_invalid`) para a tela.
     pub fn parse(input: &str) -> Result<Self, String> {
         let input = input.trim();
-        let bad = || format!("destino inválido: use user@host:porta ({input})");
+        let bad = || {
+            crate::error::AppError::new("ssh.typed_target_invalid")
+                .with("input", input)
+                .json()
+        };
         if input.is_empty() || input.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(bad());
         }
@@ -210,9 +214,9 @@ impl TypedPrefs {
             return Ok(false);
         }
         if self.denied.len() >= MAX_DENIED {
-            return Err(format!(
-                "a lista de hosts negados tem no máximo {MAX_DENIED} hosts"
-            ));
+            return Err(crate::error::AppError::new("ssh.typed_denied_full")
+                .with("max", MAX_DENIED.to_string())
+                .json());
         }
         self.denied.push(DeniedHost {
             target,

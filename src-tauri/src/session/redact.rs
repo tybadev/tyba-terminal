@@ -148,8 +148,17 @@ fn redact_literals(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-pub fn redact(input: &str) -> Cow<'_, str> {
+/// Os literais em memória e as impressões dos segredos de snippet
+/// ([`super::prints`]), que sobrevivem a reiniciar o app.
+fn redact_known(input: &str) -> Cow<'_, str> {
     match redact_literals(input) {
+        Cow::Borrowed(s) => super::prints::redact(s),
+        Cow::Owned(s) => Cow::Owned(super::prints::redact(&s).into_owned()),
+    }
+}
+
+pub fn redact(input: &str) -> Cow<'_, str> {
+    match redact_known(input) {
         Cow::Borrowed(s) => redact_patterns(s),
         Cow::Owned(s) => Cow::Owned(redact_patterns(&s).into_owned()),
     }
@@ -174,7 +183,7 @@ fn redact_patterns(input: &str) -> Cow<'_, str> {
 
 /// Mesmos padrões do [`redact`], como pergunta: o texto carrega um segredo?
 pub fn contains_secret(input: &str) -> bool {
-    matches!(redact_literals(input), Cow::Owned(_))
+    matches!(redact_known(input), Cow::Owned(_))
         || SECRETS.is_match(input)
         || URL_PASSWORD
             .captures_iter(input)

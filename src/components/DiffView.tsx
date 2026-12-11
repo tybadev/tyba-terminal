@@ -211,7 +211,7 @@ export function DiffView({
   onResolveConflicts,
   asTab = false,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [diff, setDiff] = useState<SessionDiff | null>(
     () => diffCache.get(session.id) ?? null,
   );
@@ -647,7 +647,7 @@ export function DiffView({
       setComments({});
     } catch (e) {
       setSendState("error");
-      setSendError(String(e));
+      setSendError(translateError(e, t));
     }
   }, [commentList, sendState, onSendToAgent, diff]);
 
@@ -1616,7 +1616,7 @@ export function DiffView({
             onClick={() => {
               setSuggesting(true);
               setActionError(null);
-              suggestCommitMessage(session.id, suggestAgent)
+              suggestCommitMessage(session.id, suggestAgent, i18n.language)
                 .then(setCommitMsg)
                 .catch((e) => setActionError(translateError(e, t)))
                 .finally(() => setSuggesting(false));

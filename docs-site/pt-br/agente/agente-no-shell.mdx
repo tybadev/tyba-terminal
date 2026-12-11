@@ -20,7 +20,7 @@ Argumentos passam direto: `claude --resume` e `claude -p "…"` sobem do mesmo j
 
 ## E o `codex`
 
-O `codex` digitado também passa pela integração: sobe livre, com o sandbox e a aprovação que você configurou nele, e com o hook `pre-push` do TYBA. Merge e aprovação de PR e `--no-verify` são recusados pelo texto do comando, como no Claude.
+O `codex` digitado também passa pela integração: sobe livre, com o sandbox e a aprovação que você configurou nele, e com o hook `pre-push` do TYBA. Merge e aprovação de PR e `--no-verify` são recusados pelo texto do comando, como no Claude. Argumento que desligaria esse guarda-corpo não sobe o codex: `--disable`/`--enable` de feature com `hooks` no nome e `-c`/`--config` com chave começando em `hooks`, `features.hooks` ou `shell_environment_policy` ou trocando a tabela `features` inteira.
 
 ## Rodar sem o TYBA
 

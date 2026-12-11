@@ -20,7 +20,7 @@ Una vez, en la creación del worktree, justo después del `git worktree add` y a
 
 - **El `cwd` es el worktree**, no el repo principal.
 - Corre en un hilo de fondo. **Nunca bloquea la creación de la sesión.**
-- Si falla, el worktree sigue en pie. El fallo se convierte en log — TYBA guarda la salida del script (con la cola del log, los últimos 400 caracteres, cuando da error) y la sesión sigue.
+- El resultado aparece en un aviso: el éxito se va solo; un fallo queda en pantalla con el código de salida, los últimos 400 caracteres de la salida (con secretos enmascarados) y el botón **Copy output**. El worktree sigue en pie y la sesión sigue.
 
 <Note>
 Sin `.tyba/setup.sh` en el worktree, no pasa nada — ningún aviso, ningún error. No tener script es lo normal.
@@ -108,16 +108,14 @@ Nada limpia lo que el script creó. La base de datos del ejemplo sigue ahí desp
 
 ## ¿Editaste el script? Commitea
 
-El diálogo lee el `.tyba/setup.sh` de **tu copia de trabajo**, y es el hash de esa copia el que sella tu "sí". Lo que corre es el `.tyba/setup.sh` **del worktree** — que nació en el `base_sha`, o sea, en la versión **commiteada**.
-
-Si editaste el script y no lo commiteaste, los dos hashes son diferentes, y el resultado es silencioso: el setup simplemente no corre. Commitea el cambio y crea el worktree de nuevo.
+El diálogo muestra y sella el `.tyba/setup.sh` **commiteado en HEAD** — el mismo blob del que nace el worktree, así que lo que apruebas es byte a byte lo que corre. Un cambio sin commitear no aparece en el diálogo y no corre: commitea antes de crear el worktree.
 
 ## Qué no existe
 
 - **Volver a correr el setup en una sesión existente.** Es creación de worktree, o nada.
 - **`.tyba/setup.ps1` o equivalente.** El contrato es `sh` con el contenido en el stdin.
 - **Timeout.** Un script que se cuelga se queda colgado; la sesión arranca igual.
-- **Panel de logs del setup.** El resultado sale como evento de la sesión, no como una pestaña.
+- **Panel de logs del setup.** El resultado sale en un aviso, no en una pestaña, y la salida no se guarda.
 - **Consentimiento que viaja.** Es tuyo, local, por máquina. Una máquina nueva pregunta de nuevo — es el comportamiento pretendido.
 
 ## Ver también

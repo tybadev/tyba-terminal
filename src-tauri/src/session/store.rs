@@ -232,6 +232,13 @@ CREATE TABLE IF NOT EXISTS snippet (
     uses INTEGER NOT NULL DEFAULT 0,
     last_used_at_ms INTEGER
 );
+-- Não perguntar mais para este comando, do convite de snippet: a
+-- assinatura do curl (método, host e caminho, já redigida), nunca o comando.
+-- Nasce aqui, em toda abertura, sem degrau de migração.
+CREATE TABLE IF NOT EXISTS snippet_invite_refusal (
+    signature TEXT PRIMARY KEY,
+    created_at_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS notification (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at_ms INTEGER NOT NULL,
@@ -3380,6 +3387,68 @@ impl Store {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM snippet WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// "Não perguntar mais": a assinatura entra redigida, como tudo que vai
+    /// ao disco (princípio #10).
+    pub fn refuse_snippet_invite(&self, signature: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO snippet_invite_refusal (signature, created_at_ms)
+             VALUES (?1, ?2)",
+            params![
+                redact(signature).as_ref(),
+                crate::approvals::now_ms() as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn snippet_invite_refused(&self, signature: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM snippet_invite_refusal WHERE signature = ?1)",
+            params![redact(signature).as_ref()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn list_snippet_invite_refusals(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT signature FROM snippet_invite_refusal ORDER BY created_at_ms DESC")?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_snippet_invite_refusal(&self, signature: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM snippet_invite_refusal WHERE signature = ?1",
+            params![signature],
+        )?;
+        Ok(())
+    }
+
+    /// Os `curl` do histórico que começaram antes de `before_ms`, os mais
+    /// novos primeiro — o convite conta repetições que atravessam reinícios.
+    pub fn curl_history_before(
+        &self,
+        before_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT command FROM command_history
+             WHERE command LIKE 'curl %' AND started_at_ms < ?1
+             ORDER BY started_at_ms DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![before_ms, limit], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
     }
 
     pub fn touch_snippet(&self, id: &str) -> Result<(), StoreError> {
@@ -8529,6 +8598,35 @@ mod tests {
 
         store.delete_snippet("s-1").unwrap();
         assert!(store.list_snippets().unwrap().is_empty());
+    }
+
+    #[test]
+    fn snippet_invite_refusal_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let sig = "GET api.exemplo.dev/v1/pedidos/:id";
+        assert!(!store.snippet_invite_refused(sig).unwrap());
+        store.refuse_snippet_invite(sig).unwrap();
+        store.refuse_snippet_invite(sig).unwrap();
+        assert!(store.snippet_invite_refused(sig).unwrap());
+        assert_eq!(store.list_snippet_invite_refusals().unwrap(), vec![sig]);
+        store.delete_snippet_invite_refusal(sig).unwrap();
+        assert!(!store.snippet_invite_refused(sig).unwrap());
+    }
+
+    #[test]
+    fn curl_history_before_skips_later_and_other_commands() {
+        let store = Store::open_in_memory().unwrap();
+        for (cmd, at) in [
+            ("curl https://api.exemplo.dev/a", 10),
+            ("ls", 20),
+            ("curl https://api.exemplo.dev/b", 30),
+        ] {
+            store.insert_command(&command(cmd, None, at)).unwrap();
+        }
+        assert_eq!(
+            store.curl_history_before(30, 10).unwrap(),
+            vec!["curl https://api.exemplo.dev/a"]
+        );
     }
 
     #[test]

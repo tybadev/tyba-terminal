@@ -9529,6 +9529,7 @@ impl RunHost for TauriHost {
             shell: None,
             initial_prompt: None,
             agent_model: None,
+            agent_command: None,
             prepared_worktree: None,
             inherit_cwd_from: None,
         };

@@ -201,6 +201,9 @@ export interface CreateSessionOpts {
   shell?: string;
   /** Split de shell: o core abre no cwd vivo desta sessão (lido do kernel). */
   inherit_cwd_from?: SessionId;
+  /** "Comando do agente" das Configurações, cru: o core divide em argv (sem
+   * shell) e valida os argumentos. */
+  agent_command?: string;
 }
 
 /** Um shell disponível para abrir uma sessão (ver `listShells`). */
@@ -365,8 +368,11 @@ export const sessionCheckout = (
   isRemote: boolean,
 ) => invoke<void>("session_checkout", { id, branch, isRemote });
 
-export const suggestCommitMessage = (id: SessionId, agent: string) =>
-  invoke<string>("suggest_commit_message", { id, agent });
+export const suggestCommitMessage = (
+  id: SessionId,
+  agent: string,
+  lang: string,
+) => invoke<string>("suggest_commit_message", { id, agent, lang });
 
 export interface DiffLine {
   kind: "context" | "add" | "del";
@@ -445,9 +451,9 @@ export const worktreeCommit = (id: SessionId, message: string) =>
 export const worktreeCommitAmend = (id: SessionId, message: string) =>
   invoke<void>("worktree_commit_amend", { id, message });
 
-/** `git pull --ff-only`; devolve um resumo curto ("3 commits", "já em dia"). */
+/** `git pull --ff-only`; devolve quantos commits entraram (0 = já em dia). */
 export const worktreePull = (id: SessionId) =>
-  invoke<string>("worktree_pull", { id });
+  invoke<number>("worktree_pull", { id });
 
 export type HunkAction = "stage" | "unstage" | "discard";
 
@@ -926,6 +932,21 @@ export const worktreeSetSetupConsent = (
   hash: string,
   allow: boolean,
 ) => invoke<void>("worktree_set_setup_consent", { repoRoot, hash, allow });
+
+/** Espelha `SetupResultPayload` do core: `log` já vem redigido e, na falha,
+ * é só o fim da saída. */
+export interface WorktreeSetupResult {
+  session_id: SessionId;
+  branch: string;
+  ok: boolean;
+  code: number | null;
+  log: string;
+}
+
+export const onWorktreeSetup = (
+  handler: (result: WorktreeSetupResult) => void,
+): Promise<UnlistenFn> =>
+  listen<WorktreeSetupResult>("worktree://setup", (e) => handler(e.payload));
 
 export interface AgentRepoConfig {
   hash: string;
@@ -1778,6 +1799,7 @@ export type BroadcastVerdict =
       risk: "green" | "yellow" | "red";
       command: string;
       targets: number;
+      line_known: boolean;
     };
 
 /** Tecla crua espelhada: nada executa sem Enter. */
@@ -1790,7 +1812,14 @@ export const broadcastSubmit = (
   ids: SessionId[],
   command: string,
   confirmed: boolean,
-) => invoke<BroadcastVerdict>("broadcast_submit", { ids, command, confirmed });
+  lineKnown: boolean,
+) =>
+  invoke<BroadcastVerdict>("broadcast_submit", {
+    ids,
+    command,
+    confirmed,
+    lineKnown,
+  });
 
 /** Abre o grupo inteiro como panes de um workspace só — é o que dá sentido
  * visual ao broadcast (digitar uma vez, conferir as N saídas lado a lado). */
@@ -2972,7 +3001,41 @@ export const setAppMenu = (spec: MenuSpec) =>
  * pela metade (`ls \`, aspas abertas, heredoc sem terminador) e NÃO escreveu
  * nada no PTY — a caixa quebra a linha no caret.
  */
-export type ShellSubmit = "sent" | "incomplete";
+export type ShellSubmit = "sent" | "incomplete" | { ask: SnippetAsk };
+
+/** Um campo do pedido de segredo (quadro D2). O segredo vem sempre vazio. */
+export interface SnippetAskField {
+  name: string;
+  secret: boolean;
+  value: string;
+}
+
+/**
+ * Snippet com segredo chamado pelo nome: o core NÃO escreveu nada no PTY. O
+ * diálogo pede o segredo mascarado e quem roda é o `runSnippet`.
+ */
+export interface SnippetAsk {
+  snippetId: string;
+  name: string;
+  description: string | null;
+  command: string;
+  fields: SnippetAskField[];
+  /** De repositório: escrito por outra pessoa, e o diálogo avisa. */
+  source: SnippetSource;
+  /** A pasta do repositório, quando veio de lá. */
+  repo: string | null;
+}
+
+/** Roda o snippet com os valores do diálogo. Quem escreve no PTY é o core. */
+export const runSnippet = (
+  id: SessionId,
+  snippetId: string,
+  values: [string, string][],
+) => invoke<void>("run_snippet", { id, snippetId, values });
+
+/** "Vai rodar": o comando com os campos e o segredo mascarado. */
+export const snippetAskPreview = (command: string, values: [string, string][]) =>
+  invoke<string>("snippet_ask_preview", { command, values });
 
 export const submitShellLine = (id: SessionId, text: string) =>
   invoke<ShellSubmit>("submit_shell_line", { id, text });
@@ -3185,7 +3248,73 @@ export interface Snippet {
 export interface SnippetPlaceholder {
   name: string;
   default: string | null;
+  /** Campo de segredo: pedido mascarado, e o snippet roda direto. */
+  secret: boolean;
 }
+
+export type SnippetFieldKind = "secret" | "host" | "id";
+
+/** Um trecho do comando que pode virar campo (quadro B). */
+export interface SnippetSuggestField {
+  kind: SnippetFieldKind;
+  name: string;
+  /** De onde veio, em texto técnico: `Authorization: Bearer`, `/pedidos/…`. */
+  detail: string;
+  /** Segredo vem mascarado do core. */
+  value: string;
+  /** Variável sugerida para o segredo (`API_TOKEN`). */
+  env: string | null;
+}
+
+export interface SnippetSuggestion {
+  alias: string;
+  fields: SnippetSuggestField[];
+}
+
+export type SnippetChoice = "field" | "env" | "fixed";
+
+export type SnippetAliasStatus = "free" | "shell" | "snippet" | "invalid";
+
+export const snippetSuggest = (command: string) =>
+  invoke<SnippetSuggestion>("snippet_suggest", { command });
+
+export const snippetSuggestPreview = (command: string, choices: SnippetChoice[]) =>
+  invoke<string>("snippet_suggest_preview", { command, choices });
+
+export const snippetAliasStatus = (id: SessionId | null, alias: string) =>
+  invoke<SnippetAliasStatus>("snippet_alias_status", { id, alias });
+
+export const snippetSaveSuggested = (
+  command: string,
+  alias: string,
+  description: string | null,
+  choices: SnippetChoice[],
+) =>
+  invoke<void>("snippet_save_suggested", { command, alias, description, choices });
+
+/** O convite do quadro A, para o bloco que acabou de rodar. */
+export interface SnippetInvite {
+  blockId: number;
+  count: number;
+  /** O comando tem segredo ("· sem o token"). */
+  secret: boolean;
+}
+
+export const onSnippetInvite = (
+  id: SessionId,
+  handler: (invite: SnippetInvite) => void,
+): Promise<UnlistenFn> =>
+  listen<SnippetInvite>(`snippet://invite/${id}`, (e) => handler(e.payload));
+
+/** "Não perguntar mais": o core grava a assinatura do curl, nunca o comando. */
+export const snippetInviteRefuse = (command: string) =>
+  invoke<void>("snippet_invite_refuse", { command });
+
+export const snippetInviteRefusals = () =>
+  invoke<string[]>("snippet_invite_refusals");
+
+export const snippetInviteUnrefuse = (signature: string) =>
+  invoke<void>("snippet_invite_unrefuse", { signature });
 
 export const searchCommandHistory = (
   query: string,

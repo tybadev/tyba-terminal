@@ -410,13 +410,21 @@ impl CaptureMachine {
                         // eco, e limpava uma tela onde ele ainda não estava.
                         actions.push(Action::LiveRestart(from..chunk.len()));
                     }
-                    actions.push(self.announce(SessionCommandPayload {
-                        command: self.tracker.command().map(str::to_string),
-                        running: true,
-                        agent_match: self.agent_match,
-                        continuation: false,
-                        started_at_ms: Some(now_ms),
-                    }));
+                    actions.push(
+                        self.announce(SessionCommandPayload {
+                            // Redigido como o bloco: o header do comando em
+                            // execução não mostra o token que um snippet acabou
+                            // de mandar (nem o `sk-…` digitado).
+                            command: self
+                                .tracker
+                                .command()
+                                .map(|c| crate::session::redact::redact(c).into_owned()),
+                            running: true,
+                            agent_match: self.agent_match,
+                            continuation: false,
+                            started_at_ms: Some(now_ms),
+                        }),
+                    );
                 }
                 // `133;D` traz exit code; prompt novo sem ele é comando que não
                 // terminou (Ctrl+C no meio, shell reiniciado) — grava sem

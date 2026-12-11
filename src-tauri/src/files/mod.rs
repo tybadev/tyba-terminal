@@ -507,7 +507,7 @@ pub fn read_file(root: &Path, rel: &str, offset: usize) -> Result<FileContent, S
         .metadata()
         .map_err(|e| format!("arquivo inacessível: {e}"))?;
     if !meta.is_file() {
-        return Err("não é um arquivo".into());
+        return Err(crate::error::AppError::new("files.not_a_file").json());
     }
     let total = meta.len();
     let name = real
@@ -801,26 +801,29 @@ impl FilesManager {
     }
 
     pub fn edit_begin(&self, id: SessionId, rel: &str) -> Result<(String, String), String> {
-        let (root, _) = self.info(id).ok_or("painel não encontrado")?;
+        let (root, _) = self
+            .info(id)
+            .ok_or_else(|| crate::error::AppError::new("files.panel_not_found").json())?;
         let full = resolve_within(&root, rel)?;
         let (mut file, real) = open_verified(&root, &full)?;
         let meta = file
             .metadata()
             .map_err(|e| format!("arquivo inacessível: {e}"))?;
         if !meta.is_file() {
-            return Err("não é um arquivo".into());
+            return Err(crate::error::AppError::new("files.not_a_file").json());
         }
         if meta.len() > EDIT_MAX_BYTES {
-            return Err("arquivo grande demais para editar no painel".into());
+            return Err(crate::error::AppError::new("files.too_big_to_edit").json());
         }
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)
             .map_err(|e| format!("falha ao ler: {e}"))?;
         if buf.contains(&0) {
-            return Err("arquivo binário não é editável".into());
+            return Err(crate::error::AppError::new("files.binary").json());
         }
         let hash = write::hash_bytes(&buf);
-        let text = String::from_utf8(buf).map_err(|_| "arquivo não é UTF-8 válido")?;
+        let text = String::from_utf8(buf)
+            .map_err(|_| crate::error::AppError::new("files.not_utf8").json())?;
 
         let mut panels = self.panels.lock();
         if let Some(panel) = panels.get_mut(&id) {

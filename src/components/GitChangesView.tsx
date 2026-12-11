@@ -76,7 +76,7 @@ export function GitChangesView({
   session: Session;
   suggestAgent: string;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [diff, setDiff] = useState<SessionDiff | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAt] = useState(() => Date.now());
@@ -392,7 +392,7 @@ export function GitChangesView({
               disabled={suggesting || staged.length === 0}
               onClick={() => {
                 setSuggesting(true);
-                suggestCommitMessage(session.id, suggestAgent)
+                suggestCommitMessage(session.id, suggestAgent, i18n.language)
                   .then(setMessage)
                   .catch((e) => setActionError(translateError(e, t)))
                   .finally(() => setSuggesting(false));

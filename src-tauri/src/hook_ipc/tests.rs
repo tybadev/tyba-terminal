@@ -1092,3 +1092,29 @@ fn guard_only_never_talks_to_the_core() {
     assert_eq!(seen.load(Ordering::SeqCst), 0);
     server.shutdown();
 }
+
+/// O `SessionStart` diz ao agente onde ele está, só dentro de um pane.
+#[test]
+fn session_start_tells_the_agent_which_pane_it_is_in() {
+    use super::client::session_start_context;
+    let pane = "0b7c2a52-1d0e-4f43-9a51-2c5f0d3e8a11";
+    let start =
+        serde_json::to_vec(&json!({"hook_event_name": "SessionStart", "source": "startup"}))
+            .unwrap();
+    let out = session_start_context(&start, Some(pane)).expect("contexto no SessionStart");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    let context = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains(pane), "{context}");
+    assert!(context.contains("tyba whoami"), "{context}");
+
+    // Fora do TYBA, com env estranho ou em outro evento: nada.
+    assert_eq!(session_start_context(&start, None), None);
+    assert_eq!(session_start_context(&start, Some("")), None);
+    assert_eq!(session_start_context(&start, Some("../../etc")), None);
+    let stop = serde_json::to_vec(&json!({"hook_event_name": "Stop"})).unwrap();
+    assert_eq!(session_start_context(&stop, Some(pane)), None);
+    assert_eq!(session_start_context(b"nao e json", Some(pane)), None);
+}

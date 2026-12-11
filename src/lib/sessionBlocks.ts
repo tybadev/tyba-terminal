@@ -4,6 +4,7 @@ import type {
   ReplacedShell,
   SessionCwd,
   SessionId,
+  SnippetInvite,
   TypedSshDetected,
 } from "./ipc";
 import type { PaneDaemonNote } from "./remoteDaemon";
@@ -62,6 +63,8 @@ export interface SessionBlocksData {
   /** Alias e usuário do Host do cartão (texto do cadastro). */
   daemonNoteAlias: string | null;
   daemonNoteUser: string | null;
+  /** O convite de salvar o curl repetido — a referência do estado do `App`. */
+  snippetInvite: SnippetInvite | null;
 }
 
 /**
@@ -95,6 +98,7 @@ export function sessionBlocksData(input: {
   daemonNote?: PaneDaemonNote | null;
   daemonNoteAlias?: string | null;
   daemonNoteUser?: string | null;
+  snippetInvite?: SnippetInvite | null;
 }): SessionBlocksData {
   return {
     sessionId: input.session.id,
@@ -124,5 +128,6 @@ export function sessionBlocksData(input: {
     daemonNote: input.daemonNote ?? null,
     daemonNoteAlias: input.daemonNoteAlias ?? null,
     daemonNoteUser: input.daemonNoteUser ?? null,
+    snippetInvite: input.snippetInvite ?? null,
   };
 }

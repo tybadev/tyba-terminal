@@ -6,7 +6,7 @@ import {
   liveRect,
   padSlackPx,
 } from "./ActiveBlock";
-import { BLOCK_GAP_PX, BlockList } from "./BlockList";
+import { BLOCK_GAP_PX, BlockList, type SnippetInviteAction } from "./BlockList";
 import { SshTypedNote, type SshNoteAction } from "./SshTypedNote";
 import { RemoteDaemonNote } from "./RemoteDaemonNote";
 import type { DaemonNoteAction } from "../lib/remoteDaemon";
@@ -36,6 +36,14 @@ interface Props extends SessionBlocksData {
   onSshNote: (sessionId: SessionId, action: SshNoteAction) => void;
   /** Resposta ao cartão do daemon remoto; a sessão vai junto, como no `onInject`. */
   onDaemonNote: (sessionId: SessionId, action: DaemonNoteAction) => void;
+  /** "Salvar como snippet" pelo bloco; a sessão vai junto, como no `onInject`. */
+  onSaveSnippet: (sessionId: SessionId, command: string) => void;
+  /** Resposta ao convite de snippet; a sessão vai junto, como no `onInject`. */
+  onSnippetInvite: (
+    sessionId: SessionId,
+    action: SnippetInviteAction,
+    command: string,
+  ) => void;
 }
 
 /**
@@ -82,6 +90,7 @@ export const SessionBlocks = memo(function SessionBlocks({
   daemonNote,
   daemonNoteAlias,
   daemonNoteUser,
+  snippetInvite,
   onInject,
   onFocusPane,
   onPick,
@@ -89,6 +98,8 @@ export const SessionBlocks = memo(function SessionBlocks({
   onHeaderPx,
   onSshNote,
   onDaemonNote,
+  onSaveSnippet,
+  onSnippetInvite,
 }: Props) {
   const pane = useMemo(
     () => ({ left, top, width, height }),
@@ -112,6 +123,15 @@ export const SessionBlocks = memo(function SessionBlocks({
   const inject = useCallback(
     (text: string) => onInject(sessionId, text),
     [onInject, sessionId],
+  );
+  const saveSnippet = useCallback(
+    (command: string) => onSaveSnippet(sessionId, command),
+    [onSaveSnippet, sessionId],
+  );
+  const answerInvite = useCallback(
+    (action: SnippetInviteAction, command: string) =>
+      onSnippetInvite(sessionId, action, command),
+    [onSnippetInvite, sessionId],
   );
   const answerSshNote = useCallback(
     (action: SshNoteAction) => onSshNote(sessionId, action),
@@ -153,6 +173,10 @@ export const SessionBlocks = memo(function SessionBlocks({
         swapMark={swapMark}
         tail={daemonCard}
         onInject={active ? inject : undefined}
+        onSaveSnippet={active ? saveSnippet : undefined}
+        // Some quando o próximo comando começa (notas do quadro A).
+        invite={live ? null : snippetInvite}
+        onInvite={answerInvite}
         onActivate={active ? undefined : activate}
         marked={marked}
         onPick={onPick}

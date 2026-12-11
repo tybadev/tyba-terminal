@@ -77,7 +77,12 @@ In **Settings → Agents → Diff review**, **Who gets your comments** decides w
 | Other | opens the **Agent command** field |
 
 <Warning>
-**"Other" doesn't run the whole line.** TYBA reads **only the binary name**: `codex` starts Codex, **anything else starts Claude Code**, without the arguments. `claude --model opus` starts a plain Claude Code.
+**"Other" doesn't go through a shell.** The program name only picks the agent: `codex` starts Codex, **anything else starts Claude Code**. The arguments go to it as a list: `claude --model opus` starts Claude Code with `--model opus`. Spaces separate arguments; single or double quotes group them (`--append-system-prompt "be brief"`); `$VAR`, `~`, `*`, `;` and `|` arrive as text, with no expansion. On Windows, when the installed `claude` or `codex` is a `.cmd`, Windows passes the arguments through `cmd.exe`, and `&`, `|` and `%VAR%` are interpreted again: there, avoid those characters in the field.
+
+Arguments that would turn off TYBA's guardrail and the ones that resume another conversation are left out: the session doesn't open and the error names the refused argument.
+
+- **Claude Code:** `--bare`, `--safe-mode`, `--settings`, `--setting-sources`; to resume, `--resume` and `--continue`.
+- **Codex:** `--disable`/`--enable` of a feature with `hooks` in its name, and `-c`/`--config` with a key starting with `hooks`, `features.hooks` or `shell_environment_policy` or replacing the whole `features` table (that's how TYBA sets the guardrail and the `pre-push` hook); to resume, `resume` and `fork`.
 </Warning>
 
 ## See also

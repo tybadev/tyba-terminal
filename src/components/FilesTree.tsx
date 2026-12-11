@@ -399,10 +399,10 @@ export function FilesTree({
         setTreeEdit(null);
         setTreeError(null);
       } catch (e) {
-        setTreeError(String(e));
+        setTreeError(translateError(e, t));
       }
     },
-    [treeEdit, session.id, relist, selected, remote],
+    [treeEdit, session.id, relist, selected, remote, t],
   );
 
   const deleteEntry = useCallback(

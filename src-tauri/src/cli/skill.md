@@ -9,6 +9,10 @@ description: Use o comando `tyba` quando estiver rodando dentro de um pane do TY
 Só funciona dentro do TYBA aberto (`TYBA_PANE` no env). Fora dele, a CLI sai
 com o código 4. Todo comando aceita `--json`.
 
+```bash
+tyba whoami    # o seu pane: id, sessão, workspace, pasta; sai com 3 se ele sumiu
+```
+
 ## Rodar um comando que a pessoa deve ver
 
 ```bash
@@ -21,12 +25,25 @@ progresso (testes longos, build, servidor). `--cwd <pasta>` escolhe a pasta.
 `--split` divide o seu pane (lado a lado) em vez de abrir aba, e o foco fica
 com você. Sem `--wait`, imprime o id do pane e volta na hora.
 
+```bash
+tyba wait <pane> --for 10m   # espera o comando que roda no pane terminar
+```
+
+Sai com o código do comando que estava rodando. Com o shell já no prompt, sai
+na hora com o código do último comando (0 se nenhum rodou). `--for` limita a
+espera (`30s`, `5m`, `1h`); passou do prazo, sai com 124 e o comando segue
+rodando. Só em pane de shell bash ou zsh: o fim vem da integração do shell.
+
 ## Ver o que existe e o que apareceu
 
 ```bash
 tyba ls --json                 # workspaces, panes, agente e estado de cada um
-tyba capture <pane> --lines 80 # as últimas linhas do pane, já sem segredos
+tyba capture <pane> --lines 80 --trim --unwrap # as últimas linhas, já sem segredos
 ```
+
+`capture` devolve as linhas como na tela. `--trim` tira as linhas em branco do
+fim (a tela abaixo do cursor); `--unwrap` junta as linhas que o terminal quebrou
+por largura. Para ler saída, use os dois.
 
 `<pane>`: id, rótulo, posição no `tyba ls` ou fim do id.
 
@@ -84,4 +101,5 @@ tela ainda não desenha o zoom, então não conte com ele para a pessoa ver.
 - Uma linha só, sem TAB nem caractere de controle.
 
 Códigos de saída: 0 ok, 1 falha ou recusa, 2 uso inválido, 3 pane não achado ou
-ambíguo, 4 TYBA fechado, 130 interrompido.
+ambíguo, 4 TYBA fechado, 124 prazo do `wait --for` acabou, 130 interrompido.
+`run --wait` e `wait` saem com o código do comando.

@@ -95,12 +95,19 @@ fn specs_for(hook_cmd: &str) -> Vec<HookSpec> {
         .collect()
 }
 
+/// Os `--config` do guarda-corpo no codex. O `features.hooks=true` vem
+/// primeiro: o `-c` vence o `config.toml` e o perfil (`-p`), conferido no
+/// codex 0.163, então um `[features] hooks = false` do dono não desliga os
+/// hooks do TYBA. O `--disable hooks` do usuário venceria, e por isso é
+/// recusado antes ([`crate::agent::codex_cli::breaks_guard`]).
 pub fn codex_config_overrides(hook_cmd: &str) -> Vec<String> {
     let specs = specs_for(hook_cmd);
-    let mut overrides: Vec<String> = specs
-        .iter()
-        .map(|spec| format!("hooks.{}={}", spec.event, event_groups_toml(spec, hook_cmd)))
-        .collect();
+    let mut overrides: Vec<String> = vec!["features.hooks=true".to_string()];
+    overrides.extend(
+        specs
+            .iter()
+            .map(|spec| format!("hooks.{}={}", spec.event, event_groups_toml(spec, hook_cmd))),
+    );
     overrides.push(format!(
         "hooks.state={}",
         trust_state_toml(&specs, hook_cmd)
@@ -242,7 +249,8 @@ mod tests {
     #[test]
     fn emits_every_event_and_trust_state() {
         let overrides = codex_config_overrides(CMD);
-        assert_eq!(overrides.len(), EVENTS.len() + 1);
+        assert_eq!(overrides.len(), EVENTS.len() + 2);
+        assert_eq!(overrides[0], "features.hooks=true");
         for key in EVENTS
             .iter()
             .map(|(event, _)| format!("hooks.{event}"))

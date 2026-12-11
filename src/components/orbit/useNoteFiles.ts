@@ -202,10 +202,11 @@ export function useNoteFileState({
           opts.force?.has(s.nodeId) ?? false,
         );
         if (!r) continue;
-        // Virou só leitura com texto do dono ainda no debounce: ele vai para
-        // a área de transferência (nunca para o arquivo) e o aviso diz isso.
+        // Virou só leitura (sensível ou arquivo sumido) com texto do dono
+        // ainda no debounce: ele vai para a área de transferência (nunca
+        // para o arquivo) e o aviso diz isso.
         const lost =
-          s.status === "sensitive" && opts.force?.has(s.nodeId)
+          (s.status === "sensitive" || s.status === "missing") && opts.force?.has(s.nodeId)
             ? unsavedOnReadOnly(current, known.current.get(s.nodeId), r.markdown)
             : null;
         if (lost !== null) {

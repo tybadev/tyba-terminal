@@ -39,7 +39,7 @@ In other words: you connect the whole "Production" group and then drop that one 
 
 Here is the part that matters.
 
-**Keystrokes pass through freely.** Typing doesn't execute anything, so there is nothing to block — what you type shows up in the N prompts, and that's it.
+**Ordinary keystrokes pass through freely.** Typing doesn't execute anything, so there is nothing to block — what you type shows up in the N prompts, and that's it. What runs the line — Enter, pasting text with a line break, `Ctrl-O` — the core refuses on the keystroke mirror: it only goes out through the decision below.
 
 **On Enter, the core decides.** Before the fan-out, it classifies the line against a short list of high-risk commands: `sudo`, `curl` and `wget`, download-and-run (`curl … | sh`), `rm -rf`, changing permissions and `git push`.
 
@@ -49,7 +49,7 @@ If the line is **RED** and not confirmed, **nothing is sent**. No host receives 
 A dialog opens with the command in full, the **RED** badge, the warning that it **will run on N hosts**, and **Cancel already focused**. You confirm explicitly or it doesn't go.
 </Warning>
 
-The decision lives **in the core**, not in the interface. The webview cannot fire a red command at N machines even if it wanted to.
+The decision lives **in the core**, not in the interface: the core is what refuses Enter, line breaks and `Ctrl-O` sent as ordinary keystrokes, so the interface can't make the line run without going through the classification.
 
 ```bash
 # Stop and ask
@@ -79,7 +79,9 @@ That is not an inconsistency: the danger broadcast addresses is the **fan-out** 
 
 The line the core classifies is **reconstructed from what you typed** in that burst. Arrow keys, `Tab`, shell history — those don't pass through it.
 
-In practice: a command pulled from history with `↑` is not what the check sees. What executes is still what's at the prompt.
+So the line counts as **unknown**, and is treated as red, when: the burst included a key the reconstruction can't follow (arrows, `Tab`, `Ctrl-R`); you pasted text with a line break; you pressed `Ctrl-O`; or you turned broadcast on with text already at the prompt. In those cases the dialog asks for confirmation and tells you to check in the terminal what will run — including a command pulled from history with `↑`.
+
+Out of reach: a **custom shell shortcut** that runs the line (`bindkey` in zsh, `.inputrc` in bash). TYBA doesn't know that key runs anything, and it goes through as an ordinary keystroke.
 
 ## When something fails
 
