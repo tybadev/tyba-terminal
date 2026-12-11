@@ -15,6 +15,8 @@ import {
   setPref,
   saveSnippet,
   setHistoryEnabled,
+  snippetInviteRefusals,
+  snippetInviteUnrefuse,
   type ImportProgress,
   type ImportReport,
   type ShellHistorySource,
@@ -70,10 +72,17 @@ export function ShellSettings({ lineRows }: { lineRows?: React.ReactNode }) {
   );
   const [importReport, setImportReport] = useState<ImportReport | null>(null);
 
+  // "Não perguntar mais" do convite de snippet: as assinaturas do curl
+  // (método, host e caminho), nunca o comando.
+  const [refusals, setRefusals] = useState<string[]>([]);
+
   const refresh = useCallback(() => {
     void listSnippets(null)
       .then((found) => setSnippets(found.filter((s) => s.source === "local")))
       .catch(() => setSnippets([]));
+    void snippetInviteRefusals()
+      .then(setRefusals)
+      .catch(() => setRefusals([]));
   }, []);
 
   useEffect(() => {
@@ -300,6 +309,28 @@ export function ShellSettings({ lineRows }: { lineRows?: React.ReactNode }) {
             </SettingButton>
           </SettingLine>
         )}
+        {refusals.length > 0 && (
+          <SettingNote>
+            {t("snippetRefusals")} — {t("snippetRefusalsHint")}
+          </SettingNote>
+        )}
+        {refusals.map((signature) => (
+          <SettingLine
+            key={signature}
+            hint={<span className="font-mono text-[12.5px] text-tyba-text">{signature}</span>}
+          >
+            <SettingButton
+              tone="ghost"
+              onClick={() =>
+                void snippetInviteUnrefuse(signature)
+                  .then(refresh)
+                  .catch((error) => toastError(t("snippetSaveFailed"), error))
+              }
+            >
+              {t("snippetRefusalUndo")}
+            </SettingButton>
+          </SettingLine>
+        ))}
       </SettingGroup>
     </>
   );

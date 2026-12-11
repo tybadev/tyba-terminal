@@ -119,6 +119,29 @@ Comando iniciado por **espaço** não entra — é a mesma convenção do `HISTC
 
 Um snippet pode ter **campos**: ao escolher, o TYBA pergunta o valor de cada um antes de devolver o comando pronto para a linha. Criar, editar e apagar é em **Configurações → Terminal → Snippets**.
 
+### Salvar como snippet
+
+Qualquer comando que você rodou vira snippet em dois gestos:
+
+- **No bloco**: o ícone de marcador, o último da fileira que aparece ao passar o mouse.
+- **No histórico** (`⌘R`): selecione o comando e aperte `⌘S` / `Ctrl+S`.
+
+Quando o **mesmo `curl`** roda pela segunda vez — mesmo método, host e caminho; ids numéricos e UUIDs do caminho contam como iguais —, o TYBA oferece salvar numa linha discreta no pé do bloco: **Salvar…**, **Agora não** (volta na próxima repetição) ou **Não perguntar mais para este comando** (a lista fica em **Configurações → Terminal → Snippets**, de onde você pode desfazer). Só `curl` recebe esse convite.
+
+O diálogo sugere um **alias** a partir do caminho (`/pedidos/4821` → `pedido`), avisa se um comando do shell ou outro snippet já tem esse nome e mostra o comando que fica salvo. Host e ids do caminho viram campos (`{{host}}`, `{{id}}`) ou ficam fixos, à sua escolha.
+
+<Warning>
+**Segredo nunca vai para o snippet.** Token de `Authorization`, senha do `-u user:senha`, `api_key=`/`token=` na URL e tudo que o TYBA já redige viram `{{token}}` (pedido na hora) ou uma variável de ambiente como `$API_TOKEN` (lida pelo shell). Fixo não é opção.
+</Warning>
+
+### Snippet com segredo
+
+Digite o alias na linha com os campos comuns na ordem — `pedido 4821` preenche o `{{id}}`. O segredo **nunca** vem pela posição: o TYBA abre um diálogo com o campo mascarado e, ao **Rodar**, executa o comando direto, sem devolvê-lo para a linha com o token à vista. O bloco e o histórico gravam o token redigido. Escolher o snippet pela paleta segue o mesmo caminho.
+
+<Note>
+O que o shell guarda no próprio arquivo de histórico (`~/.zsh_history`, `~/.bash_history`) é com ele. Para o token não passar nem por ali, salve o snippet com a variável de ambiente.
+</Note>
+
 ## O que não tem na paleta
 
 | | |

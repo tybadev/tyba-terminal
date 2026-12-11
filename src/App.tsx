@@ -218,6 +218,9 @@ import { SubagentDetail } from "./components/SubagentViewer";
 import { ForgePanel } from "./components/ForgePanel";
 import { PasteConfirmDialog } from "./components/PasteConfirmDialog";
 import { SnippetArgsDialog } from "./components/SnippetArgsDialog";
+import { SaveSnippetDialog } from "./components/SaveSnippetDialog";
+import { SnippetSecretDialog } from "./components/SnippetSecretDialog";
+import type { SnippetInviteAction } from "./components/BlockList";
 import { DiffStat } from "./components/DiffStat";
 import { SessionHoverCard } from "./components/SessionHoverCard";
 import { PromptDialog } from "./components/PromptDialog";
@@ -415,9 +418,13 @@ import {
   togglePromptMode,
   renderSnippet,
   snippetPlaceholders,
+  onSnippetInvite,
+  snippetInviteRefuse,
   sshTypedHost,
   type Block,
   type Snippet,
+  type SnippetAsk,
+  type SnippetInvite,
   type SnippetPlaceholder,
   updateDismiss,
   writeToSession,
@@ -1367,6 +1374,23 @@ export default function App() {
     /** O painel que pediu o snippet. Ver `pickSnippet`. */
     sessionId: SessionId;
   } | null>(null);
+  // Snippet com segredo (quadro D2): o diálogo mascarado, e o core roda.
+  const [snippetAsk, setSnippetAsk] = useState<{
+    ask: SnippetAsk;
+    sessionId: SessionId;
+    /** A linha do Enter, quando veio do alias; `null` pela paleta. */
+    line: string | null;
+    done?: () => void;
+  } | null>(null);
+  // "Salvar como snippet" (quadro B): o comando do bloco ou do histórico.
+  const [saveSnippetFor, setSaveSnippetFor] = useState<{
+    command: string;
+    sessionId: SessionId | null;
+  } | null>(null);
+  // O convite do curl repetido (quadro A), por sessão. Quem decide é o core.
+  const [snippetInvites, setSnippetInvites] = useState<
+    Record<SessionId, SnippetInvite>
+  >({});
   const [pastePrompt, setPastePrompt] = useState<TerminalPasteDetail | null>(
     null,
   );
@@ -5781,6 +5805,20 @@ export default function App() {
         .catch(() => {});
       void onBlockFinalized(id, (block) => {
         setBlocks((prev) => ({ ...prev, [id]: [...(prev[id] ?? []), block] }));
+        // Bloco novo tira de cena o convite do anterior; o dele, se houver,
+        // chega logo depois.
+        setSnippetInvites((prev) => {
+          if (!prev[id]) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }).then((un) => {
+        if (disposed) un();
+        else unlisteners.push(un);
+      });
+      void onSnippetInvite(id, (invite) => {
+        setSnippetInvites((prev) => ({ ...prev, [id]: invite }));
       }).then((un) => {
         if (disposed) un();
         else unlisteners.push(un);
@@ -6034,6 +6072,26 @@ export default function App() {
       if (!target) return;
       void snippetPlaceholders(snippet.command)
         .then((found) => {
+          // Com segredo o snippet não vai para a linha: o token ficaria à
+          // vista nela. O diálogo mascarado pede e o core roda (decisão 5).
+          if (found.some((p) => p.secret)) {
+            setSnippetAsk({
+              ask: {
+                snippetId: snippet.id,
+                name: snippet.name,
+                description: snippet.description,
+                command: snippet.command,
+                fields: found.map((p) => ({
+                  name: p.name,
+                  secret: p.secret,
+                  value: p.secret ? "" : (p.default ?? ""),
+                })),
+              },
+              sessionId: target,
+              line: null,
+            });
+            return;
+          }
           if (found.length === 0) {
             return renderSnippet(snippet.id, snippet.command, []).then(
               (text) => injectInto(target, text),
@@ -6044,6 +6102,47 @@ export default function App() {
         .catch((error) => toastError(t("snippetsError"), error));
     },
     [activeId, injectInto, t],
+  );
+
+  // Estáveis: entram em `SessionBlocks` e `CommandLine`, que são `memo`.
+  const openSaveSnippet = useCallback(
+    (sessionId: SessionId, command: string) =>
+      setSaveSnippetFor({ command, sessionId }),
+    [],
+  );
+  const closeSaveSnippet = useCallback(() => setSaveSnippetFor(null), []);
+  const saveHistorySnippet = useStableCallback((command: string) =>
+    setSaveSnippetFor({ command, sessionId: activeId ?? null }),
+  );
+  const dropSnippetInvite = useCallback((sessionId: SessionId) => {
+    setSnippetInvites((prev) => {
+      if (!prev[sessionId]) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  }, []);
+  const answerSnippetInvite = useCallback(
+    (sessionId: SessionId, action: SnippetInviteAction, command: string) => {
+      if (action === "save") {
+        setSaveSnippetFor({ command, sessionId });
+        return;
+      }
+      if (action === "dismiss") {
+        // Some só neste bloco: a próxima repetição convida de novo.
+        dropSnippetInvite(sessionId);
+        return;
+      }
+      void snippetInviteRefuse(command)
+        .then(() => dropSnippetInvite(sessionId))
+        .catch((error) => toastError(t("snippetSaveFailed"), error));
+    },
+    [dropSnippetInvite, t],
+  );
+  const askSnippetSecret = useCallback(
+    (sessionId: SessionId, ask: SnippetAsk, line: string, done: () => void) =>
+      setSnippetAsk({ ask, sessionId, line, done }),
+    [],
   );
 
   const confirmSnippet = useCallback(
@@ -7482,6 +7581,7 @@ export default function App() {
                 daemonNote: daemonNote ?? null,
                 daemonNoteAlias: daemonHost?.alias ?? null,
                 daemonNoteUser: daemonHost?.username ?? null,
+                snippetInvite: snippetInvites[s.id] ?? null,
               })}
               onInject={injectInto}
               onFocusPane={bare ? noFocusPane : focusPane}
@@ -7490,6 +7590,8 @@ export default function App() {
               onHeaderPx={reportHeaderPx}
               onSshNote={answerSshNote}
               onDaemonNote={answerDaemonNote}
+              onSaveSnippet={openSaveSnippet}
+              onSnippetInvite={answerSnippetInvite}
             />
           )}
           {/* Gaveta Fila/Agentes, só no pane ATIVO com agente (a sessão de
@@ -7624,6 +7726,7 @@ export default function App() {
               onDraftChange={rememberDraft}
               pending={pendings.current[s.id]}
               onPendingChange={rememberPending}
+              onSnippetAsk={askSnippetSecret}
             />
           </div>
         )}
@@ -7776,6 +7879,7 @@ export default function App() {
         onSaveWorkspaceAsLaunchConfig={saveWorkspaceAsLaunchConfig}
         historyScope={historyScope}
         onPickHistory={injectIntoActive}
+        onSaveHistorySnippet={saveHistorySnippet}
         onPickSnippet={pickSnippet}
         handoff={paletteHandoff}
         onOpenRemote={(hostId, id) => void openRemoteSession(hostId, id)}
@@ -7797,6 +7901,30 @@ export default function App() {
         onCancel={() => setPastePrompt(null)}
         onConfirm={confirmPaste}
       />
+      {snippetAsk && (
+        <SnippetSecretDialog
+          ask={snippetAsk.ask}
+          sessionId={snippetAsk.sessionId}
+          line={snippetAsk.line}
+          onCancel={() => setSnippetAsk(null)}
+          onDone={() => {
+            snippetAsk.done?.();
+            setSnippetAsk(null);
+          }}
+        />
+      )}
+      {saveSnippetFor && (
+        <SaveSnippetDialog
+          command={saveSnippetFor.command}
+          sessionId={saveSnippetFor.sessionId}
+          paletteCombo={formatCombo(bindings.paletteSnippets)}
+          onClose={closeSaveSnippet}
+          onSaved={() => {
+            const sessionId = saveSnippetFor.sessionId;
+            if (sessionId) dropSnippetInvite(sessionId);
+          }}
+        />
+      )}
       {snippetPrompt && (
         <SnippetArgsDialog
           snippet={snippetPrompt.snippet}

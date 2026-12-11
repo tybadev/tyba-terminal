@@ -119,6 +119,29 @@ A command starting with a **space** doesn't go in — the same convention as the
 
 A snippet can have **fields**: when you pick it, TYBA asks for each value before handing the finished command to the line. Creating, editing and deleting happens in **Settings → Terminal → Snippets**.
 
+### Save as snippet
+
+Any command you ran becomes a snippet in two gestures:
+
+- **On the block**: the bookmark icon, the last one in the row that shows up on hover.
+- **In history** (`⌘R`): select the command and press `⌘S` / `Ctrl+S`.
+
+When the **same `curl`** runs for the second time — same method, host and path; numeric ids and UUIDs in the path count as equal —, TYBA offers to save it in a quiet line at the foot of the block: **Save…**, **Not now** (it comes back on the next repetition) or **Don't ask again for this command** (the list lives in **Settings → Terminal → Snippets**, where you can undo it). Only `curl` gets this invite.
+
+The dialog suggests an **alias** from the path (`/orders/4821` → `order`), warns when a shell command or another snippet already has that name, and shows the command that gets saved. Host and path ids become fields (`{{host}}`, `{{id}}`) or stay fixed, your choice.
+
+<Warning>
+**A secret never goes into the snippet.** An `Authorization` token, the password in `-u user:password`, `api_key=`/`token=` in the URL and anything TYBA already redacts become `{{token}}` (asked at run time) or an environment variable such as `$API_TOKEN` (read by the shell). Fixed is not an option.
+</Warning>
+
+### Snippet with a secret
+
+Type the alias on the line with the regular fields in order — `order 4821` fills `{{id}}`. The secret **never** comes by position: TYBA opens a dialog with the field masked and, on **Run**, executes the command right away, without handing it back to the line with the token in sight. The block and the history record the token redacted. Picking the snippet from the palette takes the same path.
+
+<Note>
+What the shell keeps in its own history file (`~/.zsh_history`, `~/.bash_history`) is up to the shell. To keep the token out of there too, save the snippet with the environment variable.
+</Note>
+
 ## What the palette doesn't have
 
 | | |

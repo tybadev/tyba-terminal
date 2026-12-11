@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowClockwise,
+  BookmarkSimple,
   Check,
   ClipboardText,
   Copy,
@@ -15,7 +16,14 @@ import { cwdChange, formatDuration } from "../lib/blockLayout";
 import { blockMarkdown, blockOutput, failed, interrupted, shortPath } from "../lib/blockText";
 import { writeClipboardText } from "../lib/clipboard";
 import { ensureContrast, parseRgb, type Rgb } from "../lib/contrast";
-import type { Block, BlockColor, LogicalLine, ReplacedShell, StyleRun } from "../lib/ipc";
+import type {
+  Block,
+  BlockColor,
+  LogicalLine,
+  ReplacedShell,
+  SnippetInvite,
+  StyleRun,
+} from "../lib/ipc";
 import { toastError } from "../lib/toast";
 import { compactPath } from "../lib/workspaceCwd";
 import { ansiColor, getTerminalTheme, onTerminalThemeChange } from "../theme";
@@ -134,10 +142,13 @@ type ActionId = "command" | "output" | "markdown";
 const BlockActions = memo(function BlockActions({
   block,
   onInject,
+  onSaveSnippet,
   visible,
 }: {
   block: Block;
   onInject?: (text: string) => void;
+  /** "Salvar como snippet" (quadro C1): abre o diálogo com este comando. */
+  onSaveSnippet?: (command: string) => void;
   /** Acesa sem hover — o bloco marcado mostra o que dá para fazer com ele. */
   visible?: boolean;
 }) {
@@ -168,7 +179,7 @@ const BlockActions = memo(function BlockActions({
   // Ícones (decisão do dono, depois do mockup), com o espaçamento e a cor
   // da fileira do mockup Proposta: 14px entre eles, `muted`, acesos no hover.
   const items: Array<{
-    id: ActionId | "inject";
+    id: ActionId | "inject" | "snippet";
     icon: Icon;
     title: string;
     run: () => void;
@@ -202,6 +213,15 @@ const BlockActions = memo(function BlockActions({
       // Reinsere na linha e para por aí: quem aperta Enter é o dono.
       run: () => onInject?.(block.command),
       show: Boolean(onInject) && block.command.length > 0,
+    },
+    {
+      // Quinto, no fim, com o mesmo tamanho e cor (quadro C1). Vale para
+      // qualquer comando, não só curl.
+      id: "snippet",
+      icon: BookmarkSimple,
+      title: t("blockSaveSnippet"),
+      run: () => onSaveSnippet?.(block.command),
+      show: Boolean(onSaveSnippet) && block.command.trim().length > 0,
     },
   ];
 
@@ -246,11 +266,13 @@ const BlockHeader = memo(function BlockHeader({
   pinned,
   marked,
   onInject,
+  onSaveSnippet,
 }: {
   block: Block;
   pinned?: boolean;
   marked?: boolean;
   onInject?: (text: string) => void;
+  onSaveSnippet?: (command: string) => void;
 }) {
   const { t, i18n } = useTranslation();
   const broke = failed(block.exitCode);
@@ -290,7 +312,12 @@ const BlockHeader = memo(function BlockHeader({
       >
         {block.command}
       </span>
-      <BlockActions block={block} onInject={onInject} visible={marked} />
+      <BlockActions
+        block={block}
+        onInject={onInject}
+        onSaveSnippet={onSaveSnippet}
+        visible={marked}
+      />
       {/* Canto direito, em texto como no quadro: `✓ 0,1s` quando deu certo,
           `✗ saiu com 1 · 4,2s` quando deu errado. */}
       {broke ? (
@@ -383,12 +410,19 @@ const BlockCard = memo(function BlockCard({
   fontSizePx,
   lineHeightPx,
   onInject,
+  onSaveSnippet,
+  invite,
+  onInvite,
   marked,
   onPick,
   shown,
   onShowMore,
   cwd,
 }: {
+  onSaveSnippet?: (command: string) => void;
+  /** O convite do quadro A, quando é deste bloco. */
+  invite?: SnippetInvite | null;
+  onInvite?: (action: SnippetInviteAction, command: string) => void;
   block: Block;
   /** O diretório a anunciar acima do bloco, quando mudou. Ver `cwdChange`. */
   cwd: string | null;
@@ -456,7 +490,12 @@ const BlockCard = memo(function BlockCard({
         failed(block.exitCode) && !marked ? " bg-tyba-red/[.05]" : ""
       }`}
     >
-      <BlockHeader block={block} onInject={onInject} marked={marked} />
+      <BlockHeader
+        block={block}
+        onInject={onInject}
+        onSaveSnippet={onSaveSnippet}
+        marked={marked}
+      />
       {/* Sem corpo, mas com motivo: um cartão vazio e mudo pareceria comando
           que não imprimiu nada. */}
       {block.altScreen && (
@@ -501,10 +540,83 @@ const BlockCard = memo(function BlockCard({
           {t("blockTruncated", { count: block.truncated })}
         </div>
       )}
+      {invite && onInvite && (
+        <SnippetInviteRow
+          invite={invite}
+          onAction={(action) => onInvite(action, block.command)}
+        />
+      )}
     </div>
     </>
   );
 });
+
+export type SnippetInviteAction = "save" | "dismiss" | "never";
+
+/**
+ * Altura do convite no pé do bloco (38 + 12 de respiro embaixo). Entra na
+ * estimativa do virtualizador, como o "mostrar mais".
+ */
+const INVITE_PX = 50;
+
+/**
+ * Quadro A de `SalvarCurlAlias`: uma linha no pé do bloco que acabou de rodar,
+ * depois da saída. Não é modal e não rouba o teclado; rola junto com o bloco.
+ * Quem decide se ela aparece é o core (o mesmo curl pela segunda vez).
+ */
+function SnippetInviteRow({
+  invite,
+  onAction,
+}: {
+  invite: SnippetInvite;
+  onAction: (action: SnippetInviteAction) => void;
+}) {
+  const { t } = useTranslation();
+  // Clicar no convite não é clicar no bloco: sem isto, o clique marcaria o
+  // cartão.
+  const act = (action: SnippetInviteAction) => (event: React.MouseEvent) => {
+    event.stopPropagation();
+    onAction(action);
+  };
+  return (
+    <div
+      role="status"
+      className="tyba-piece mr-[18px] mb-3 ml-[38px] flex h-[38px] items-center gap-2.5 rounded-[8px] pr-1.5 pl-2.5 text-[12px]"
+    >
+      <BookmarkSimple size={15} className="shrink-0 text-tyba-violet" />
+      <span className="truncate text-tyba-text">
+        {t("snippetInvite", { count: invite.count })}
+      </span>
+      {invite.secret && (
+        <span className="shrink-0 whitespace-nowrap text-tyba-text-faint">
+          {t("snippetInviteNoToken")}
+        </span>
+      )}
+      <span className="flex-1" />
+      <button
+        type="button"
+        onClick={act("save")}
+        className="inline-flex h-6 shrink-0 items-center rounded-[6px] bg-tyba-green px-[9px] text-[11.5px] font-medium whitespace-nowrap text-tyba-text-inverse hover:bg-tyba-green/90"
+      >
+        {t("snippetInviteSave")}
+      </button>
+      <button
+        type="button"
+        onClick={act("dismiss")}
+        className="inline-flex h-6 shrink-0 items-center rounded-[6px] px-[9px] text-[11.5px] whitespace-nowrap text-tyba-text-muted hover:text-tyba-text"
+      >
+        {t("snippetInviteNotNow")}
+      </button>
+      <button
+        type="button"
+        onClick={act("never")}
+        className="inline-flex h-6 shrink-0 items-center rounded-[6px] px-[9px] text-[11.5px] whitespace-nowrap text-tyba-text-faint hover:text-tyba-text"
+      >
+        {t("snippetInviteNever")}
+      </button>
+    </div>
+  );
+}
 
 /**
  * O começo da pilha: onde e quando a sessão abriu.
@@ -683,6 +795,14 @@ interface Props {
   swapMark?: ReplacedShell | null;
   /** O cartão do daemon remoto (RemotoR1): depois do último bloco, colado no prompt. Estável (useMemo). */
   tail?: React.ReactNode;
+  /** "Salvar como snippet" no bloco (quadro C1). Ausente fora do painel ativo, como o `onInject`. */
+  onSaveSnippet?: (command: string) => void;
+  /**
+   * O convite do quadro A — só desenhado no ÚLTIMO bloco e se for dele: o
+   * próximo comando terminar já o tira de cena.
+   */
+  invite?: SnippetInvite | null;
+  onInvite?: (action: SnippetInviteAction, command: string) => void;
 }
 
 /**
@@ -709,6 +829,9 @@ export const BlockList = memo(function BlockList({
   swapMark,
   tail,
   onInject,
+  onSaveSnippet,
+  invite,
+  onInvite,
   onActivate,
   marked,
   onPick,
@@ -769,6 +892,12 @@ export const BlockList = memo(function BlockList({
       blocks[index]?.cwd,
     );
 
+  // O convite só vale no último bloco, e só se for dele.
+  const inviteOf = (index: number) =>
+    invite && index === blocks.length - 1 && blocks[index]?.id === invite.blockId
+      ? invite
+      : null;
+
   // A estimativa sai do número de linhas, não de um número fixo: com 80px
   // chutados, o primeiro layout põe o bloco no lugar errado e ele PULA quando a
   // medição real chega — que é o "aparece com delay e renderiza".
@@ -790,9 +919,10 @@ export const BlockList = memo(function BlockList({
     const more = block.lines.length > limit ? SHOW_MORE_PX : 0;
     const footer = block.truncated > 0 ? SHOW_MORE_PX : 0;
     const where = cwdOf(index) ? CWD_LINE_PX : 0;
+    const invited = inviteOf(index) ? INVITE_PX : 0;
     return (
-      where + HEADER_PX + reason + body + more + footer + BLOCK_PAD_PX +
-      BLOCK_GAP_PX
+      where + HEADER_PX + reason + body + more + footer + invited +
+      BLOCK_PAD_PX + BLOCK_GAP_PX
     );
   };
 
@@ -973,7 +1103,9 @@ export const BlockList = memo(function BlockList({
       el.scrollTop = el.scrollHeight;
     });
     return () => cancelAnimationFrame(id);
-  }, [rect.height, bottomInset, last]);
+    // O convite chega logo depois do bloco e cresce o último cartão: quem
+    // estava no fim continua vendo o fim, com o convite.
+  }, [rect.height, bottomInset, last, invite?.blockId]);
 
   // Bloco mais alto que o painel some com o próprio header ao rolar, e o que
   // sobra na tela é uma parede de texto igual à de um terminal comum — some
@@ -1137,6 +1269,9 @@ export const BlockList = memo(function BlockList({
                 fontSizePx={fontSizePx}
                 lineHeightPx={lineHeightPx}
                 onInject={onInject}
+                onSaveSnippet={onSaveSnippet}
+                invite={inviteOf(item.index)}
+                onInvite={onInvite}
                 marked={marked?.has(blocks[item.index].id) ?? false}
                 // Repassado direto, sem amarrar o id aqui: ver o comentário do
                 // prop em `BlockCard`.
