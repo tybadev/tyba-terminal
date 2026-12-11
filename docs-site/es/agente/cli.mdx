@@ -10,7 +10,7 @@ Todo panel de TYBA tiene el comando `tyba` en el `PATH`. Habla con la app **abie
 | `tyba ls` | Lista workspaces y paneles, con el estado del agente de cada uno |
 | `tyba whoami` | Dice en qué panel estás: sesión, workspace, carpeta y si todavía existe |
 | `tyba capture <panel> [--trim] [--unwrap]` | Muestra lo que apareció en el panel, ya sin secretos |
-| `tyba run [--wait] [--split] -- <comando>` | Abre una pestaña con un shell y ejecuta el comando en ella |
+| `tyba run [--wait] [--split] [--cwd <carpeta>] -- <comando>` | Abre una pestaña con un shell y ejecuta el comando en ella |
 | `tyba wait <panel> [--for <duración>]` | Espera a que termine el comando que corre en el panel y sale con su código |
 | `tyba events` | Imprime una línea por cada cambio: panel abierto, cerrado, agente que cambió de estado |
 | `tyba focus <panel>` | Lleva el foco al panel |
@@ -55,7 +55,7 @@ Imprime el scrollback del panel línea por línea, como aparece en la pantalla, 
 tyba run --wait -- 'cargo test 2>&1 | tail -20'
 ```
 
-Abre una pestaña nueva, espera a que el shell esté listo y escribe el comando. Con `--wait`, espera a que el comando termine, imprime la salida y sale con su código, igual que `ssh` y `docker run`. Usa `--cwd <carpeta>` para elegir la carpeta de la pestaña. Con `--split`, en vez de abrir pestaña, divide tu panel lado a lado, y el foco sigue en tu panel.
+Abre una pestaña nueva, espera a que el shell esté listo y escribe el comando. Con `--wait`, espera a que el comando termine, imprime la salida y sale con su código, igual que `ssh` y `docker run`. Usa `--cwd <carpeta>` para elegir la carpeta de la pestaña: **sin él, el comando no hereda la carpeta desde donde lo llamaste** — para ejecutarlo donde estás, pasa `--cwd "$PWD"` (una ruta relativa vale, desde la actual). Con `--split`, en vez de abrir pestaña, divide tu panel lado a lado, y el foco sigue en tu panel.
 
 Tú ves el comando corriendo en la pestaña, y quien lo llamó recibe el resultado.
 

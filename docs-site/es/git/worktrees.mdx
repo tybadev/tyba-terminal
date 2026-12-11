@@ -34,7 +34,7 @@ En el diálogo le das un **título de la task** (`fix del watcher`) y, si quiere
 <Frame>![Diálogo de nueva sesión aislada en worktree, con agente y setup.sh](/images/v2/worktree-dialogo.png)</Frame> */}
 
 <Note>
-La sesión de agente que abre este diálogo **exige** worktree: por aquí, no hay forma de levantar un agente sin aislar. El `claude` o el `codex` que escribes en un pane corre libre en la carpeta del pane, sin worktree. Si el spawn del agente falla, el worktree recién creado se elimina con él — no te quedas con una carpeta huérfana por culpa de un binario que no abrió.
+El worktree **no es requisito** del agente: este diálogo es solo el camino que ya levanta el agente dentro de un worktree nuevo. El `claude` o el `codex` que escribes en un pane, y el agente de una launch config sin **Isolate in a git worktree**, corren libres en la carpeta del workspace — ver [Claude Code y Codex](/es/agente/claude-code-y-codex). Si el spawn del agente falla, el worktree recién creado se elimina con él — no te quedas con una carpeta huérfana por culpa de un binario que no abrió.
 </Note>
 
 ## La branch
@@ -73,7 +73,7 @@ En una sesión **no aislada** no hay `base_sha` — TYBA usa `HEAD`, y el panel 
 
 ## Listar y abrir
 
-Cada sesión aislada es un workspace en la sidebar. Por ahí es como vuelves a ella, y es el `Review` de la sesión lo que abre el [panel de diff](/es/review/leer-el-diff) con el `base_sha..HEAD`.
+Cada sesión aislada es un workspace en la sidebar. Por ahí es como vuelves a ella, y es el *Review diff* de la sesión lo que abre la [revisión](/es/review/leer-el-diff) — la sección **Review** de la pantalla Git — con el `base_sha..HEAD`.
 
 <Note>
 **No existe un panel "Worktrees".** El antiguo ítem Workspace de la barra lateral se volvió [Orbit](/es/orbit/vision-general), que no es una lista de worktrees. Un worktree se encuentra por su sesión.

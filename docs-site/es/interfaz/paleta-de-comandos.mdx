@@ -11,18 +11,18 @@ description: "Es un diálogo con varios modos — y el que quieres depende de si
 | --- | --- | --- |
 | **Actions** | `⌘P` | Hacer algo |
 | **Sessions** | `⌘⇧P` | Ir a algún lugar |
-| **Historial de comandos** | `⌘R` | Encontrar un comando que ya ejecutaste |
+| **Command history** | `⌘R` | Encontrar un comando que ya ejecutaste |
 | **Snippets** | `⌘⇧R` | Ejecutar un comando que guardaste |
-| **Archivos** | `⌘E` | Abrir un archivo del repositorio |
+| **Files** | `⌘E` | Abrir un archivo del repositorio |
 </Tab>
 <Tab title="Windows y Linux">
 | Modo | Atajo | Para qué sirve |
 | --- | --- | --- |
 | **Actions** | `Ctrl+Shift+P` | Hacer algo |
 | **Sessions** | `Ctrl+Alt+Shift+P` | Ir a algún lugar |
-| **Historial de comandos** | `Ctrl+Shift+R` | Encontrar un comando que ya ejecutaste |
+| **Command history** | `Ctrl+Shift+R` | Encontrar un comando que ya ejecutaste |
 | **Snippets** | `Ctrl+Alt+Shift+R` | Ejecutar un comando que guardaste |
-| **Archivos** | `Ctrl+Alt+E` | Abrir un archivo del repositorio |
+| **Files** | `Ctrl+Alt+E` | Abrir un archivo del repositorio |
 </Tab>
 </Tabs>
 
@@ -84,11 +84,11 @@ Los ítems que actúan sobre una sesión — *Save workspace…*, *Close pane*, 
 
 Ver [los temas](/es/temas/los-temas) e [importar un tema](/es/temas/importar-un-tema).
 
-### Fuente de la interfaz
+### Interface font
 
 **Switch font to {name}** — la fuente activa no aparece.
 
-### Idioma
+### Language
 
 **Switch language to {language}** — el idioma activo no aparece.
 
@@ -137,7 +137,7 @@ Cualquier comando que ejecutaste se vuelve snippet en dos gestos:
 - **En el bloque**: el ícono de marcador, el último de la fila que aparece al pasar el mouse.
 - **En el historial** (`⌘R`): selecciona el comando y presiona `⌘S` / `Ctrl+S`.
 
-Cuando el **mismo `curl`** se ejecuta por segunda vez — mismo método, host y ruta; los ids numéricos y UUID de la ruta cuentan como iguales —, TYBA ofrece guardarlo en una línea discreta al pie del bloque: **Guardar…**, **Ahora no** (vuelve en la próxima repetición) o **No preguntar más por este comando** (la lista queda en **Settings → Terminal → Snippets**, donde puedes deshacerlo). Solo `curl` recibe esta invitación.
+Cuando el **mismo `curl`** se ejecuta por segunda vez — mismo método, host y ruta; los ids numéricos y UUID de la ruta cuentan como iguales —, TYBA ofrece guardarlo en una línea discreta al pie del bloque: **Save…**, **Not now** (vuelve en la próxima repetición) o **Don't ask again for this command** (la lista queda en **Settings → Terminal → Snippets**, donde puedes deshacerlo). Solo `curl` recibe esta invitación.
 
 El diálogo sugiere un **alias** a partir de la ruta (`/pedidos/4821` → `pedido`), avisa si un comando del shell u otro snippet ya tiene ese nombre y muestra el comando que queda guardado. El host y los ids de la ruta se vuelven campos (`{{host}}`, `{{id}}`) o quedan fijos, a tu elección.
 
@@ -147,7 +147,7 @@ El diálogo sugiere un **alias** a partir de la ruta (`/pedidos/4821` → `pedid
 
 ### Snippet con secreto
 
-Escribe el alias en la línea con los campos comunes en orden — `pedido 4821` llena el `{{id}}`. El secreto **nunca** viene por posición: TYBA abre un diálogo con el campo enmascarado y, al **Ejecutar**, corre el comando directo, sin devolverlo a la línea con el token a la vista. El bloque y el historial guardan el token redactado — también cuando la app se cierra con el comando todavía corriendo: en el disco queda solo una huella del valor (HMAC con una clave de la instalación), nunca el valor. Elegir el snippet desde la paleta sigue el mismo camino.
+Escribe el alias en la línea con los campos comunes en orden — `pedido 4821` llena el `{{id}}`. El secreto **nunca** viene por posición: TYBA abre un diálogo con el campo enmascarado y, con **Run**, corre el comando directo, sin devolverlo a la línea con el token a la vista. El bloque y el historial guardan el token redactado — también cuando la app se cierra con el comando todavía corriendo: en el disco queda solo una huella del valor (HMAC con una clave de la instalación), nunca el valor. Elegir el snippet desde la paleta sigue el mismo camino.
 
 El valor necesita al menos 12 caracteres, solo letras, dígitos y `. _ ~ + / = : @ % -`, y no puede empezar por `-`, `@`, `:`, `~` o `=`. Si no, guarda el snippet con la variable de entorno. Un snippet que vino del `.tyba/config.toml` de un repositorio muestra de qué repositorio es antes de pedir el secreto.
 

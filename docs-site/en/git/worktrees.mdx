@@ -34,7 +34,7 @@ In the dialog you give a **task title** (`watcher fix`) and, if you want, turn o
 <Frame>![New isolated worktree session dialog, with an agent and setup.sh](/images/v2/worktree-dialogo.png)</Frame> */}
 
 <Note>
-The agent session this dialog opens **requires** a worktree: from here, there is no way to start an agent without isolating. The `claude` or `codex` you type in a pane runs free in the pane's folder, with no worktree. If the agent spawn fails, the freshly created worktree is removed along with it — you don't get left with an orphan folder because a binary wouldn't open.
+A worktree is **not a requirement** for an agent: this dialog is just the path that starts the agent inside a fresh worktree. The `claude` or `codex` you type in a pane, and the agent of a launch config without **Isolate in a git worktree**, run free in the workspace folder — see [Claude Code and Codex](/en/agent/claude-code-and-codex). If the agent spawn fails, the freshly created worktree is removed along with it — you don't get left with an orphan folder because a binary wouldn't open.
 </Note>
 
 ## The branch
@@ -73,7 +73,7 @@ In a **non-isolated** session there is no `base_sha` — TYBA uses `HEAD`, and t
 
 ## Listing and opening
 
-Each isolated session is a workspace in the sidebar. That is how you get back to it, and it is the session's `Review` that opens the [diff panel](/en/review/reading-the-diff) with `base_sha..HEAD`.
+Each isolated session is a workspace in the sidebar. That is how you get back to it, and it is the session's *Review diff* that opens the [review](/en/review/reading-the-diff) — the Git screen's **Review** section — with `base_sha..HEAD`.
 
 <Note>
 **There is no "Worktrees" panel.** The old Workspace item in the sidebar became [Orbit](/en/orbit/overview), which is not a list of worktrees. You find a worktree through its session.

@@ -10,7 +10,7 @@ Todo pane do TYBA tem o comando `tyba` no `PATH`. Ele fala com o app **aberto**:
 | `tyba ls` | Lista workspaces e panes, com o estado do agente de cada um |
 | `tyba whoami` | Diz em que pane você está: sessão, workspace, pasta e se ele ainda existe |
 | `tyba capture <pane> [--trim] [--unwrap]` | Mostra o que apareceu no pane, já sem segredos |
-| `tyba run [--wait] [--split] -- <comando>` | Abre uma aba com um shell e roda o comando nela |
+| `tyba run [--wait] [--split] [--cwd <pasta>] -- <comando>` | Abre uma aba com um shell e roda o comando nela |
 | `tyba wait <pane> [--for <duração>]` | Espera o comando que está rodando no pane terminar e sai com o código dele |
 | `tyba events` | Imprime uma linha a cada mudança: pane abriu, fechou, agente mudou de estado |
 | `tyba send <pane> <texto>` | Manda o texto ao agente do pane, quando ele está parado esperando você |
@@ -55,7 +55,7 @@ Imprime o scrollback do pane linha por linha, como aparece na tela, já sem segr
 tyba run --wait -- 'cargo test 2>&1 | tail -20'
 ```
 
-Abre uma aba nova, espera o shell ficar pronto e digita o comando. Com `--wait`, espera o comando terminar, imprime a saída e sai com o código dele, como o `ssh` e o `docker run` fazem. Use `--cwd <pasta>` para escolher a pasta da aba. Com `--split`, em vez de abrir aba, divide o seu pane lado a lado, e o foco continua no seu pane.
+Abre uma aba nova, espera o shell ficar pronto e digita o comando. Com `--wait`, espera o comando terminar, imprime a saída e sai com o código dele, como o `ssh` e o `docker run` fazem. Use `--cwd <pasta>` para escolher a pasta da aba: **sem ele, o comando não herda a pasta de onde você chamou** — para rodar onde você está, passe `--cwd "$PWD"` (pasta relativa vale, a partir da atual). Com `--split`, em vez de abrir aba, divide o seu pane lado a lado, e o foco continua no seu pane.
 
 Você vê o comando rodando na aba, e quem chamou recebe o resultado.
 

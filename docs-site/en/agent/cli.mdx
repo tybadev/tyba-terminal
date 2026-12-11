@@ -10,7 +10,7 @@ Every TYBA pane has the `tyba` command on its `PATH`. It talks to the **running*
 | `tyba ls` | Lists workspaces and panes, with each agent's state |
 | `tyba whoami` | Tells which pane you are in: session, workspace, folder, and whether it still exists |
 | `tyba capture <pane> [--trim] [--unwrap]` | Shows what appeared in the pane, with secrets already redacted |
-| `tyba run [--wait] [--split] -- <command>` | Opens a tab with a shell and runs the command in it |
+| `tyba run [--wait] [--split] [--cwd <dir>] -- <command>` | Opens a tab with a shell and runs the command in it |
 | `tyba wait <pane> [--for <duration>]` | Waits for the command running in the pane to finish and exits with its code |
 | `tyba events` | Prints one line per change: pane opened, closed, agent changed state |
 | `tyba focus <pane>` | Moves focus to the pane |
@@ -55,7 +55,7 @@ Prints the pane's scrollback line by line, as it appears on screen, with secrets
 tyba run --wait -- 'cargo test 2>&1 | tail -20'
 ```
 
-Opens a new tab, waits for the shell to be ready and types the command. With `--wait`, it waits for the command to finish, prints its output and exits with its code, just like `ssh` and `docker run`. Use `--cwd <dir>` to pick the tab's folder. With `--split`, instead of a tab it splits your pane side by side, and focus stays on your pane.
+Opens a new tab, waits for the shell to be ready and types the command. With `--wait`, it waits for the command to finish, prints its output and exits with its code, just like `ssh` and `docker run`. Use `--cwd <dir>` to pick the tab's folder: **without it, the command does not inherit the folder you called it from** — to run where you are, pass `--cwd "$PWD"` (a relative path works, from the current folder). With `--split`, instead of a tab it splits your pane side by side, and focus stays on your pane.
 
 You see the command running in the tab, and the caller gets the result.
 
