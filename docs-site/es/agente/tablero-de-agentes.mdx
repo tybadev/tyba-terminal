@@ -4,16 +4,19 @@ sidebarTitle: "Tablero de agentes"
 description: "Todos los agentes de todos los workspaces en un solo lugar, ordenados por quién te necesita primero."
 ---
 
-El estado de un agente siempre existió **por sesión** — el color en la barra lateral, el inbox, la notificación. Lo que faltaba era responder "quién está bloqueado ahora, en cualquier worktree" sin cambiar de workspace a mano para averiguarlo.
+El estado de un agente siempre existió **por sesión** — el color en la barra lateral, el sello en la pestaña, la notificación. Lo que faltaba era responder "quién está bloqueado ahora, en cualquier worktree" sin cambiar de workspace a mano para averiguarlo.
 
 ## Dos superficies, y son distintas
 
 | | Qué es | Cómo se abre |
 | --- | --- | --- |
-| **Tablero de agentes** | Una pestaña, con **todos** los workspaces | Paleta de comandos → *Agentes* |
-| **Cola de agentes** | Un panel en la barra lateral, con los de esta ventana | `⌘⇧A` (`Ctrl+Alt+Shift+A` fuera de macOS), o el botón *Agentes* en la barra |
+| **Tablero de agentes** | Una pantalla propia, con **todos** los workspaces | Paleta de acciones → *Agents* |
+| **Cola de agentes** | El [panel lateral](/es/interfaz/pestanas-y-workspaces#el-panel-lateral) del workspace, con los agentes de esta ventana | `⌘⇧A` (`Ctrl+Alt+Shift+A` fuera de macOS), o haciendo clic en el título **Agents**, debajo de la lista de workspaces en la barra lateral |
 
-La cola es para el rabillo del ojo mientras trabajas. El tablero es para cuando quieres verlo todo.
+La cola es para el rabillo del ojo mientras trabajas: cada línea tiene **Go to**, y sin nadie esperando dice *Nobody waiting on you.* El tablero es para cuando quieres verlo todo. El mismo atajo cierra la cola.
+
+{/* PRINT: quadro-de-agentes — tablero de agentes en el tema claro con dos workspaces ficticios (api, site): un claude en "needs permission", un codex en "waiting for you", uno "in progress", y la sección "Detected on screen" con un agente tecleado
+<Frame>![Tablero de agentes](/images/v2/quadro-de-agentes.png)</Frame> */}
 
 ## El orden no es el de llegada
 
@@ -21,20 +24,27 @@ Lo que ordena es quién te necesita primero:
 
 | Primero | |
 | --- | --- |
-| **Espera aprobación** | Tienes una decisión de riesgo detenida en tus manos |
-| **Espera respuesta** | El agente preguntó y no puede avanzar |
-| **Terminó y nadie miró** | Acabó, y el resultado todavía no fue revisado |
-| **Corriendo** | No te necesita ahora |
+| **failed** | El agente se cayó y el trabajo paró |
+| **needs permission** | El CLI está detenido en un pedido de sí o no |
+| **waiting for you** | El agente preguntó y no puede avanzar |
+| **finished** | Acabó, y nadie miró todavía |
+| **in progress** / **subagents working** | No te necesita ahora |
+
+En el empate, el orden es por nombre. Los nombres son los mismos de la [barra lateral](/es/agente/claude-code-y-codex).
 
 <Note>
-La aprobación va antes que la pregunta a propósito. Las dos frenan al agente, pero solo una está esperando que **tú decidas sobre un riesgo** — y esa es la que no debe quedar abajo.
+El permiso va antes que la pregunta a propósito. Los dos frenan al agente, pero solo uno está esperando que **tú decidas** — y ese es el que no debe quedar abajo.
 </Note>
 
 El workspace hereda al peor hijo, no el promedio: un agente bloqueado entre diez vuelve bloqueado al workspace, porque es ahí donde tienes que mirar primero.
 
+### Detected on screen
+
+Un agente que TYBA reconoce pero no sigue por los hooks — un `codex` tecleado, por ejemplo, o un agente adivinado por el título de la terminal — entra en una sección aparte, **Detected on screen**, con sello propio. Queda separado porque TYBA sabe menos de él: el estado puede faltar o llegar tarde.
+
 ## Ir al siguiente
 
-Dentro del tablero, **Ir al siguiente** lleva a la próxima sesión que pide atención y salta hacia ella — la pestaña, el panel y el workspace correctos.
+Dentro del tablero, **Go to next** lleva a la próxima sesión que pide atención y salta hacia ella — la pestaña, el panel y el workspace correctos.
 
 **Cicla** desde donde estás, en vez de ir siempre a la más urgente. Con dos sesiones bloqueadas, "siempre la más urgente" te dejaría atrapado en la primera y la segunda nunca se alcanzaría.
 

@@ -1,0 +1,69 @@
+---
+title: "Usage and context"
+description: "How TYBA reads Claude's usage through the statusline without wiping out yours, where context, tokens and cost show up, and the limit and failure warnings."
+---
+
+In Claude sessions, TYBA knows how much of the context is already used, how many tokens the turn took and what it cost, and how much of your account's usage window is gone. All of it comes from Claude Code's **statusline**, without replacing the one you already have.
+
+## How TYBA reads usage
+
+Claude Code runs a statusline command after each assistant message, with a JSON on stdin, and shows whatever the command prints in its footer. In the Claude sessions TYBA opens, and in `claude` typed in a pane with shell integration, that command is `tyba _statusline`. It does two things:
+
+1. **Sends the numbers to the core** over the session's socket: the model, the context in %, the tokens, the cost, the duration, the lines added and removed and the limit windows. Only numbers and the model name: never the prompt, the folder, the transcript path or the session id.
+2. **Prints the footer line.** If you already had a statusline (in `~/.claude/settings.json` or in the project settings), it runs with the same stdin and it is the one that shows, with your `padding` and your `refreshInterval`. Without a statusline of yours, TYBA's minimal line comes out:
+
+```text
+Opus 5.5 · ctx 13%
+```
+
+Your statusline doesn't move or change files: TYBA doesn't rewrite your settings, it only passes its own on the session's command line. It also never blocks Claude: your statusline gets 5 seconds, sending to the core gets 800 ms, and a failure turns into an empty line.
+
+<Note>
+Usage comes only from Claude Code. Codex has no statusline, so Codex sessions don't show context or warn about limits.
+</Note>
+
+The numbers live in the session's memory and go away with it; none of it goes into TYBA's database.
+
+## Where they show up
+
+{/* PRINT: uso-linha-do-agente — the session drawer on the Agents tab, the card of the claude session in ~/projetos/loja with the usage line "Opus 5.5 — context 13%, 48K tokens, $0.42, 4m12s".
+<Frame>![The usage line of a Claude session in the Agents drawer](/images/v2/uso-linha-do-agente.png)</Frame> */}
+
+- **In the agent drawer**, **Agents** tab: the session card gets the usage line, for example *"Opus 5.5 — context 13%, 48K tokens, $0.42, 4m12s"*. Only what Claude sent goes in.
+- **In the turn summary**: that turn's duration, tokens and cost. See [Turn, queue and Hand off to…](/en/agent/turn-queue-and-handoff).
+- **In Orbit**: the **⋯** of the agent node shows the model, the context and the lines added and removed.
+
+## The limit warning
+
+Claude reports how much of your account's **5-hour** and **7-day** windows is used. When one of them reaches **85%**, TYBA warns you once:
+
+> **5h limit at 87%, resets at 18:00**
+
+For the 7-day window the warning carries the date (*"7-day limit at 90%, resets 10/14 18:00"*). The warning is about the account, not the session: with four sessions open, it goes out only once. It doesn't repeat on every message; it applies again when usage drops below 85% or when the window resets.
+
+The warning also goes into the app's [notifications](/en/agent/notifications), and you turn it off in **Settings → Notifications → When to notify**, on the **Usage limit is close** row (*"At 85% of the 5-hour window."*).
+
+## When the agent stops on an error
+
+If the turn ends because of an API error (limit hit, overload, Claude network failure), TYBA shows a warning that stays until you close it:
+
+> **The agent stopped: limite de uso atingido**
+
+The reason comes from the core, in Portuguese, whatever the app's language: *limite de uso atingido* (usage limit hit), *API sobrecarregada* (API overloaded), *falha de autenticação* (authentication failure), *erro no servidor da API* (API server error) and others; anything it doesn't recognize becomes *erro da API* (API error). The detail says which session it came from. That session's [prompt queue](/en/agent/turn-queue-and-handoff#the-prompt-queue) pauses along with it (*"Paused: failure"*) and only moves when you resume it.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Notifications" icon="bell" href="/en/agent/notifications">
+    The agent's notices and how to turn each one off.
+  </Card>
+  <Card title="Turn, queue and Hand off to…" icon="list-ordered" href="/en/agent/turn-queue-and-handoff">
+    The summary of the last turn.
+  </Card>
+  <Card title="How TYBA talks to the agent" icon="webhook" href="/en/agent/hooks">
+    The other channel TYBA uses to observe the agent.
+  </Card>
+  <Card title="Agent stats" icon="chart-bar" href="/en/agent/statistics">
+    The usage history of the sessions.
+  </Card>
+</CardGroup>

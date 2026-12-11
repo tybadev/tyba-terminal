@@ -1,0 +1,146 @@
+---
+title: "Orchestrate agents from the CLI"
+sidebarTitle: "Orchestrate from the CLI"
+description: "A script that runs the build in a visible tab, waits, reads the result, calls an agent to fix it, waits for its turn to end and sends the next request. With tyba run, wait, capture, events and send."
+---
+
+The scenario: before opening a PR for the store (`~/projetos/loja`), you want a script to run the tests and, if they fail, hand the output to a `claude` to fix, wait for it to finish and run the tests again. All in tabs you can see, without pasting anything by hand.
+
+The `tyba` CLI is in every TYBA pane and talks to the open app. The reference for each command is in [TYBA CLI](/en/agent/cli); here they work together.
+
+## The script's building blocks
+
+| Command | Role in the script |
+| --- | --- |
+| `tyba run --wait -- <cmd>` | Opens a tab, runs the command, waits, prints the output and exits with its code |
+| `tyba run -- <cmd>` | Opens the tab, types the command and prints the pane id, without waiting |
+| `tyba wait <pane> --for 10m` | Waits for the pane's command to finish and exits with its code (124 if time runs out) |
+| `tyba capture <pane> --trim --unwrap` | Reads what showed up in the pane, without the blank lines at the end and with lines broken by width joined back |
+| `tyba events --json` | One JSON line per change: pane opened, closed, moved, agent changed state |
+| `tyba send <pane> <text>` | Hands the text to the pane's agent, when it is idle waiting for you |
+
+Everything these outputs carry is already **redacted**: keys and tokens come out masked.
+
+## Step by step
+
+<Steps>
+<Step title="Run the tests in a tab and get the code">
+```bash
+tyba run --wait --cwd ~/projetos/loja -- 'bun test 2>&1 | tail -40'
+echo "exited with $?"
+```
+
+A new tab opens in `~/projetos/loja`, you see `bun test` running in it, and the script gets the output and the code, as it would from an `ssh` or a `docker run`.
+
+{/* PRINT: guia-cli-run-wait — on the left, a pane with the script running ("tyba run --wait …" and the test output with 2 failures); on the right, the tab tyba run opened with bun test finished in red. Folder ~/projetos/loja.
+<Frame>![The script and the tab opened by tyba run](/images/v2/guia-cli-run-wait.png)</Frame> */}
+</Step>
+<Step title="Start the agent without waiting">
+```bash
+agente=$(tyba run --cwd ~/projetos/loja -- 'claude "run bun test and fix whatever fails, without touching the tests"')
+echo "$agente"
+```
+
+Without `--wait`, `run` prints only the pane id and returns. `claude` starts its turn with the request that came on the line. It runs free, like the typed one: if it asks for permission, the request shows up in its prompt and in the Inbox, and you are the one who answers.
+</Step>
+<Step title="Wait for the agent's turn to end">
+`tyba wait` is for shell commands. For an agent, what tells you the turn is over is `tyba events`: wait for the line where the pane's agent becomes `idle` (the `parado` in the text output, which the CLI prints in Portuguese).
+
+```bash
+tyba events --json \
+  | jq --unbuffered -r --arg p "$agente" \
+      'select(.event == "agent" and .pane == $p and .agent.state == "idle") | .pane' \
+  | head -n 1
+```
+
+`head -n 1` closes the read on the first matching line, and `tyba events` exits with 0. Each JSON line carries `seq` and `revision`, for anyone who wants to check that none was missed.
+</Step>
+<Step title="Read what the agent answered">
+```bash
+tyba capture "$agente" --lines 60 --trim --unwrap
+```
+
+`--lines 60` keeps the last 60 lines; `--trim` drops the empty space below the cursor; `--unwrap` joins the lines the terminal broke only because of width, so a `grep` finds the whole sentence.
+</Step>
+<Step title="Send the next request">
+```bash
+tyba send "$agente" 'now run bun run lint and fix the warnings' \
+  --idempotency-key loja-lint-1
+```
+
+`send` only delivers to an agent **idle waiting for you** and waits up to 10 seconds for it to start the turn. With `--idempotency-key`, if the script repeats the same request with the same key (in a retry after a timeout, for example) within 10 minutes, it gets the response from the first time and the text isn't typed again.
+</Step>
+</Steps>
+
+## The whole script
+
+```bash title="~/projetos/loja/scripts/corrigir.sh"
+#!/usr/bin/env bash
+set -u
+loja=~/projetos/loja
+
+if tyba run --wait --cwd "$loja" -- 'bun test 2>&1 | tail -40'; then
+  echo "tests green, nothing to fix"
+  exit 0
+fi
+
+agente=$(tyba run --cwd "$loja" --idempotency-key loja-fix-1 -- \
+  'claude "run bun test and fix whatever fails, without touching the tests"') || exit 1
+
+tyba events --json \
+  | jq --unbuffered -r --arg p "$agente" \
+      'select(.event == "agent" and .pane == $p and .agent.state == "idle") | .pane' \
+  | head -n 1 > /dev/null
+
+tyba capture "$agente" --lines 60 --trim --unwrap
+
+tyba run --wait --cwd "$loja" -- 'bun test 2>&1 | tail -40'
+echo "after the fix: $?"
+```
+
+Always pass `--cwd`: without it, the new tab doesn't inherit the caller's folder. The `--idempotency-key` on the second `run` makes sure that, if you run the script again within the next 10 minutes, it doesn't start a second `claude`: it gets the first one's pane.
+
+## Exit codes
+
+The script decides by the code. The CLI's codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | ok |
+| 1 | failure, or a guardrail refusal |
+| 2 | invalid usage |
+| 3 | pane not found or ambiguous |
+| 4 | TYBA is not open |
+| 124 | the `wait --for` time ran out (the command keeps running) |
+| 130 | interrupted |
+
+In `run --wait` and `wait`, the code is that of the command that ran in the pane.
+
+## What the CLI refuses
+
+- **`run` and `send` go through the guardrail.** `tyba run -- 'gh pr merge 42'` exits with 1 and the message *"TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA)…"* (TYBA prints guardrail messages in Portuguese). The shell that `run` opens is born with TYBA's `pre-push` hook: pushing to `main`/`master` is refused.
+- **One line only.** A line break, TAB or control character in the command exits with 2.
+- **`send` doesn't approve anything.** Agent working, at a permission prompt or in a regular shell: `send` refuses and says why. Text starting with `!` or `/`, or that is just `exit`/`quit`, too.
+
+See [Guardrail in practice](/en/guides/guardrail-in-practice).
+
+## Letting the agent itself orchestrate
+
+The `claude` and `codex` running in a TYBA pane already know the CLI exists and which pane they are in. For them to know how to use each command, install the skill:
+
+```bash
+tyba skill install
+```
+
+From then on, a request like *"run the tests in a TYBA tab and tell me what failed"* becomes `tyba run --wait` without you explaining.
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="TYBA CLI" icon="terminal" href="/en/agent/cli">
+    Every command and option.
+  </Card>
+  <Card title="Three agents in parallel" icon="git-branch" href="/en/guides/three-agents-in-parallel">
+    Agents in worktrees, followed on screen.
+  </Card>
+</CardGroup>

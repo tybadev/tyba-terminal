@@ -1,19 +1,20 @@
 ---
 title: "Docker remoto"
-description: "O painel apontando para um host SSH — inferido do workspace ativo. Host de senha só com sessão aberta, e o compose fica de fora."
+description: "A tela de Docker numa sessão SSH mostra os containers do servidor. Host de senha só com sessão aberta, e o compose fica de fora."
 ---
 
-O painel de containers tem um **seletor de alvo**: **Local** ou o **apelido** de qualquer host SSH cadastrado.
+É o caso de uso bom da coisa toda: você está numa sessão SSH num host, abre a [tela de Docker](/pt-br/docker/containers), e ela já está listando os containers **de lá**.
 
-É o caso de uso bom da coisa toda: você está numa sessão SSH num host, abre o painel, e ele já está listando os containers **de lá**.
-
-## O alvo é inferido do workspace
+## O alvo vem da sessão
 
 <Note>
-**Você quase nunca precisa mexer no seletor.** Se o workspace ativo é uma sessão SSH, o painel já abre apontando para aquele host.
+**Não há seletor de alvo.** A tela de Docker de uma sessão SSH aponta para o host dela; a de uma sessão local, para esta máquina. O subtítulo diz qual: `local` ou o apelido do host. Numa [sessão no daemon do host](/pt-br/ssh/daemon-no-host), o ícone de Docker não aparece.
 </Note>
 
-Workspace local, alvo Local. Workspace de um host, aquele host como alvo. O seletor está lá para quando você quiser sair do padrão.
+Para ver os containers de outro host, abra a tela numa sessão SSH daquele host.
+
+{/* PRINT: docker-remoto — tela de Docker numa sessão SSH do host fictício "prod-api": subtítulo com o apelido, faixa "Docker de prod-api" e 2 containers fictícios
+<Frame>![Tela de Docker numa sessão SSH, listando os containers do servidor](/images/v2/docker-remoto.png)</Frame> */}
 
 ## Como funciona por baixo
 
@@ -29,7 +30,7 @@ Nada de daemon exposto, nada de porta aberta, nada de TLS para configurar. É o 
 
 ### O shell de um container remoto
 
-Abrir o shell de um container remoto cria um **workspace próprio**, com o **apelido no título e a cor do host**.
+Na tela de Docker, o shell do container mora dentro da própria tela, com a faixa azul que diz onde os comandos rodam. Já o shell ou os logs de um container remoto abertos **numa aba** criam um **workspace próprio**, com o **apelido no título e a cor do host**.
 
 Isso é de propósito: ele **não sequestra o seu pane SSH**. Misturar os dois deixaria o `sh: postgres` desta máquina com a mesma cara do que roda no host remoto, e confundir os dois custa caro.
 
@@ -38,36 +39,36 @@ Isso é de propósito: ele **não sequestra o seu pane SSH**. Misturar os dois d
 <Warning>
 **Host de senha só funciona com uma sessão SSH aberta nele.**
 
-O helper do Docker chama o `ssh` com o stdin nulo — não há onde o prompt de senha aparecer. Por isso, num host com autenticação **Senha**, o painel remoto só conecta pela conexão reaproveitada de uma sessão SSH já aberta nesse host. Sem ela (e sempre no Windows, que não tem `ControlMaster`), o TYBA recusa na hora com *"usa senha: abra uma sessão SSH nesse host antes"*. Com chave (agente ou arquivo), o painel funciona sem sessão aberta. Ver [Autenticação](/pt-br/ssh/hosts-e-grupos).
+O helper do Docker chama o `ssh` com o stdin nulo — não há onde o prompt de senha aparecer. Por isso, num host com autenticação **Senha**, a tela remota só conecta pela conexão reaproveitada de uma sessão SSH já aberta nesse host. Sem ela (e sempre no Windows, que não tem `ControlMaster`), o TYBA recusa na hora com *"usa senha: abra uma sessão SSH nesse host antes"*. Com chave (agente ou arquivo), a tela funciona sem sessão aberta. Ver [Autenticação](/pt-br/ssh/hosts-e-grupos).
 </Warning>
 
 <Warning>
-**Compose não roda no alvo remoto.** Up, down, restart, abrir a pasta do projeto e abrir o arquivo compose ficam **desabilitados** quando o alvo é um host SSH.
+**Compose não roda no alvo remoto.** compose up, down, restart, **Abrir projeto** e **Ver `compose.yml`** ficam **desabilitados** quando o alvo é um host SSH, com a dica *"Compose só na máquina local — os caminhos do compose são locais."*
 
 O motivo: essas ações dependem de caminhos do projeto **nesta máquina**, e o caminho do host remoto não existe aqui. Para compose remoto, use um pane SSH e rode `docker compose` lá.
 </Warning>
 
-O que **funciona** remotamente: listar, logs, shell e remover.
+O que **funciona** remotamente: listar, logs, shell, arquivos, detalhes, parar, reiniciar, remover, imagens e volumes.
 
 ### É mais lento — e tudo bem
 
-O refresh remoto paga handshake, rede e, na primeira conexão, **o que a sua autenticação SSH exigir** — digitar a senha da chave, tocar a YubiKey, aprovar no agent. O timeout local mede um Docker que responde em milissegundos; o remoto ganha bem mais folga, porque com o teto local o painel remoto só entregava lista vazia.
+O refresh remoto (a cada 15 segundos) paga handshake, rede e, na primeira conexão, **o que a sua autenticação SSH exigir** — digitar a senha da chave, tocar a YubiKey, aprovar no agent. O timeout local mede um Docker que responde em milissegundos; o remoto ganha bem mais folga, porque com o teto local a tela remota só entregava lista vazia.
 
 Depois da primeira conexão, o [`ControlMaster`](/pt-br/ssh/hosts-e-grupos) reusa a conexão e as chamadas voltam a ser rápidas.
 
 <Note>
-**A disponibilidade é cacheada por alvo.** Docker nesta máquina não diz nada sobre Docker num host remoto, então cada alvo tem o próprio estado — e o painel não fica reperguntando a cada pisada de olho.
+**A disponibilidade é cacheada por alvo.** Docker nesta máquina não diz nada sobre Docker num host remoto, então cada alvo tem o próprio estado — e a tela não fica reperguntando a cada pisada de olho.
 </Note>
 
 <Warning>
-Isso vale para o **Windows** também: sem `ControlMaster`, cada chamada do painel remoto pode reabrir conexão e repedir autenticação.
+Isso vale para o **Windows** também: sem `ControlMaster`, cada chamada da tela remota pode reabrir conexão e repedir autenticação.
 </Warning>
 
 ## Veja também
 
 <CardGroup cols={2}>
   <Card title="Containers" icon="container" href="/pt-br/docker/containers">
-    O painel, a integração e o que ele faz local.
+    A tela, a integração e o que ela faz local.
   </Card>
   <Card title="Hosts e grupos" icon="hard-drive" href="/pt-br/ssh/hosts-e-grupos">
     O cadastro, a chave e o Include que fazem isso funcionar.

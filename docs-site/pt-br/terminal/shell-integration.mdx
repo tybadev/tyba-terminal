@@ -9,6 +9,9 @@ A **shell integration** resolve isso: o TYBA injeta um punhado de hooks no shell
 
 **Configurações → Terminal → O que o TYBA sabe da sessão → Integração com o zsh e o bash.** Vem **ligada**.
 
+{/* PRINT: configuracoes-terminal — Configurações na seção Terminal, com os grupos Digitar, O que o TYBA sabe da sessão (Integração com o zsh e o bash ligada), Histórico e Snippets; um snippet fictício `deploy-staging`
+<Frame>![Configurações → Terminal](/images/v2/configuracoes-terminal.png)</Frame> */}
+
 ## O que você ganha
 
 | | |
@@ -40,7 +43,7 @@ Consequência: sua configuração roda inteira, na ordem de sempre, e o TYBA ent
 | **bash** | Sim — via `--rcfile`, reproduzindo a cadeia de init de login e o `~/.bashrc` antes dos hooks. Verificado no bash 3.2 do macOS e no 5.2 do Linux. |
 | **fish, nu, outros** | Não. A sessão funciona normalmente, só não reporta status. |
 | **PowerShell, cmd** | Não. |
-| **Sessões SSH** | Não — o shell é do outro lado, e o TYBA não escreve na máquina remota. |
+| **Sessões SSH** | Sim, com a [Integração do TYBA](/pt-br/ssh/hosts-e-grupos) do host ligada e zsh ou bash no servidor. O script viaja dentro do próprio comando do `ssh` e se apaga depois que o shell sobe: nada do TYBA fica no servidor. |
 
 <Note>
 O toggle se chama **"Integração com o zsh e o bash"** e governa os dois: desligou, nem zsh nem bash recebem hooks.
@@ -90,6 +93,6 @@ O que você perde:
     O que muda e o que não muda no terminal.
   </Card>
   <Card title="Configurações do usuário" icon="sliders" href="/pt-br/configuracao/usuario">
-    Onde mora o toggle, e o resto da seção Code.
+    Onde mora o toggle, e o resto da seção Terminal.
   </Card>
 </CardGroup>

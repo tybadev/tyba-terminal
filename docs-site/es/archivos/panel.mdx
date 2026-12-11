@@ -3,55 +3,73 @@ title: "Panel de Archivos"
 description: "Navegar, leer y revisar el trabajo del agente sin salir de TYBA."
 ---
 
-El panel de Archivos existe por un motivo práctico: revisar lo que hizo el agente sin soltar TYBA y abrir VSCode al lado. Abrís el archivo, lo leés, lo comparás con el diff y lo ajustás — todo en la misma ventana donde corre la sesión. En una sesión SSH la ganancia es todavía mayor, porque ahí no hay editor externo al que escaparse.
+La pantalla de Archivos existe por un motivo práctico: revisar lo que hizo el agente sin dejar TYBA para abrir el VSCode al lado. Abres el archivo, lo lees, lo comparas con el diff y lo ajustas — todo en la misma ventana donde corre la sesión. En una sesión SSH la ganancia es aún mayor, porque allá no hay editor externo al que escapar.
 
-**No es un IDE** y no intenta serlo. Es la superficie para ver y tocar los archivos del proyecto que la sesión está trabajando, con git a la vista.
+**No es un IDE** y no intenta serlo. Es la superficie para ver y tocar los archivos del proyecto que la sesión está trabajando, con el git a la vista.
 
-## Abrir el panel
+{/* PRINT: tela-de-arquivos — pantalla de Archivos abierta sobre la terminal: riel a la derecha (Files, Search project, Recent), barra superior con "Files", ~/proyectos/api, la branch feat/pedidos y "3 changes", árbol con `src/` abierto y marcas M y A, y dos pestañas de editor (`pedidos.ts` fija, `README.md` en cursiva como vista previa)
+<Frame>![Pantalla de Archivos](/images/v2/tela-de-arquivos.png)</Frame> */}
+
+## Abrirla
 
 <Steps>
-  <Step title="Apretá el atajo">
-    `⌘⇧E` en macOS, `Ctrl+Shift+E` en Windows y Linux — la misma tecla que VSCode. Se puede cambiar en **Configuración → Atajos**.
+  <Step title="Pulsa el atajo">
+    `⌘⇧E` en macOS, `Ctrl+Shift+E` en Windows y Linux — la misma tecla de VSCode. Se puede cambiar en **Settings → Shortcuts**.
   </Step>
-  <Step title="El panel abre sobre la sesión actual">
-    Aparece al lado de la terminal, dividido en dos: el árbol de archivos a la izquierda, el contenido a la derecha.
+  <Step title="La pantalla cubre la terminal">
+    Se abre encima de la terminal de la sesión activa: el editor en el centro, el árbol a la derecha y, pegado a él, el riel con las secciones. `Esc` o la **X** del riel la cierran. La sesión sigue corriendo debajo, y lo que dejaste abierto está ahí cuando la pantalla vuelve.
   </Step>
 </Steps>
 
-La raíz del árbol no se elige en el momento: viene del contexto de la sesión. En una sesión de agente, la raíz es el worktree de esa sesión. En una sesión dentro de un repositorio, es la raíz del repo. Fuera de un repositorio, es la carpeta donde estaba la sesión cuando abriste el panel.
+La barra superior muestra la raíz, la branch y cuántos cambios tiene el repositorio, y trae **New file** y **New folder**.
 
-**No sigue** ningún `cd` que hagas después — queda fija en lo que era cuando la abriste. Si necesitás realinear, hay un botón para volver a anclar en el directorio actual. Y cerrar el panel termina ese estado: cuando lo reabrís, la raíz se resuelve de nuevo, en el contexto de ese momento.
+La raíz del árbol no se elige en el momento: viene del contexto de la sesión. En una sesión en worktree, la raíz es el worktree. En una sesión dentro de un repositorio, es la raíz del repositorio. Fuera de un repositorio, es la carpeta donde estaba la sesión cuando abriste la pantalla.
+
+**No sigue** el `cd` que hagas después — queda fija en lo que era al abrirse. Si la sesión cambió de carpeta, el árbol ofrece **Re-anchor to current cwd**.
+
+## Las secciones
+
+| Sección | Qué muestra |
+| --- | --- |
+| **Files** | El árbol, con el campo **Filter files** arriba. |
+| **Search project** | Búsqueda de **texto** en los archivos que git rastrea, con los resultados agrupados por archivo y la línea de cada uno. Un clic abre el archivo ya en la línea. Los archivos de secretos (`.env`, claves) quedan fuera. |
+| **Recent** | Los archivos que abriste en esta pantalla. |
 
 ## El árbol
 
-El árbol carga bajo demanda: solo lee lo que expandís, así que abrir un proyecto grande no traba nada.
+El árbol carga bajo demanda: solo lee lo que expandes, así que abrir un proyecto grande no traba nada.
 
-- **Los dotfiles aparecen.** En una terminal esperás ver `.env` y `.github/`, así que están.
-- **Los archivos en `.gitignore` aparecen atenuados** y siempre arrancan cerrados. `node_modules/` y `target/` no cuestan CPU hasta que los expandís a propósito — el core está compitiendo con los agentes por el procesador, y no lo va a gastar al pedo.
+- **Los dotfiles aparecen.** En una terminal esperas ver `.env` y `.github/`, así que están ahí.
+- **Los archivos en `.gitignore` aparecen atenuados** y siempre vienen cerrados. `node_modules/` y `target/` no cuestan CPU hasta que los expandes a propósito — el core compite con los agentes por el procesador, y no va a gastarlo en vano.
 - **El `.git/` queda oculto.**
-- Cada archivo tiene un ícono por extensión, y un directorio muy grande muestra una línea "+N ítems" en vez de volcar todo de una.
+- **Un archivo que parece secreto** (`.env`, claves) lleva la marca *protected*: el panel Git no lo mete en un commit sin confirmación.
+- Cada archivo tiene un ícono según la extensión, y un directorio muy grande muestra una línea "+N items not shown" en lugar de volcar todo de una vez.
 
-## Leer un archivo
+Pasa el ratón por una fila para ver sus acciones: **View in diff** (solo en un archivo cambiado), **Rename** y **Move to Trash**.
 
-Hacé clic en cualquier archivo y su contenido abre en el viewer de la derecha. Siempre es el mismo gesto — clic para leer.
+## Abrir un archivo
 
-- **El código viene con syntax highlighting.**
-- **El markdown abre renderizado por defecto**, con un toggle para ver la fuente cruda.
-- **Las imágenes aparecen.** SVG y HTML no: abren como texto, a propósito — renderizar SVG o HTML de un archivo que escribió un agente es abrir una puerta que no necesita estar abierta. Por lo mismo, una imagen remota dentro de un markdown no se descarga (el `alt` queda como texto) y los links no navegan solos.
-- **Los archivos grandes vienen paginados**, en bloques, con un botón para cargar el resto. El panel nunca tira decenas de MB a la pantalla de una vez.
+Cada archivo se abre en una pestaña **de la propia pantalla**, encima del editor.
+
+- **Un clic simple abre una vista previa**: la pestaña aparece en cursiva, y el próximo archivo que abras ocupa su lugar. Un doble clic, o empezar a editar, fija la pestaña.
+- **El código abre directo en el editor**, con syntax highlight.
+- **El Markdown abre renderizado**, con **Edit** / **Preview** arriba y **View source** para el texto crudo. Las imágenes remotas dentro de un markdown no se buscan (el `alt` se vuelve texto) y los links no navegan solos.
+- **Los binarios y los archivos de más de 8 MB no abren en el editor**: la pestaña lo explica y ofrece **Open in default editor**.
+
+Un punto en la pestaña marca lo que no está guardado. Cerrar una pestaña sucia pide confirmación.
 
 <Note>
-El contenido que abrís en el viewer **no se guarda** en ningún lado — ni en base de datos, ni en log. El viewer es pasajero: muestra y olvida.
+El contenido que abres **no se graba** en ningún lado — ni en base de datos, ni en log. La pantalla es pasajera: muestra y olvida.
 </Note>
 
-## Git a la vista
+## El git a la vista
 
-Cada archivo del árbol lleva su estado de git al lado: modificado, nuevo, sin trackear, staged. Lo que significa la marca depende de dónde estés:
+Cada archivo del árbol lleva el estado de git al lado: `M` modificado, `A` nuevo, `D` eliminado, `R` renombrado, `?` sin rastrear. Lo que significa la marca depende de dónde estés:
 
-- **En una sesión de agente**, la marca es lo que *esa sesión* tocó — la diferencia desde que arrancó. Un archivo que el agente cambió y ya commiteó sigue marcado, porque la pregunta que responde el árbol es "qué tocó esta sesión".
+- **En una sesión en worktree**, la marca es lo que *esa sesión* tocó — la diferencia desde que empezó. Un archivo que el agente cambió y ya commiteó sigue marcado, porque la pregunta que responde el árbol es "qué tocó esta sesión".
 - **En un repositorio normal**, es el estado de working tree de siempre, igual que el panel de git.
 
-Al lado de un archivo modificado hay un ícono `±`. Al hacer clic saltás directo al diff de ese archivo, sin reabrir nada. Y el header del viewer siempre tiene un botón para abrir el archivo en tu editor externo, si querés salir de TYBA a propósito.
+**View in diff**, en la fila del archivo, y **Diff with HEAD**, arriba del editor, saltan al diff. **Open in default editor**, también arriba, lleva el archivo a tu editor externo si quieres salir de TYBA a propósito — qué editor es cosa de **Settings → Integrations → Editor**.
 
 ## Siguiente
 

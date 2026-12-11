@@ -15,24 +15,29 @@ Con **bloques**, cada comando ejecutado pasa a ser una tarjeta: el comando, la s
 
 | | |
 | --- | --- |
-| **`❯` verde o rojo** | Cómo terminó. El rojo tiñe la tarjeta entera. |
-| **El comando** | Tal como lo enviaste. |
-| **La carpeta** | Acortada; la ruta completa queda en el *tooltip*. |
-| **El código de salida** | Solo cuando falló — el éxito no necesita número. |
-| **La duración** | Solo a partir de 1 segundo. Por debajo, el número no informa nada. |
+| **`❯`** | En el color de acento del tema cuando salió bien; rojo cuando falló. La tarjeta que falló recibe un velo rojo tenue. |
+| **El comando** | Tal como lo enviaste. Un comando de varias líneas aparece con sus saltos. |
+| **La esquina derecha** | `✓ 0.4s` cuando salió bien; `✗ exited with 1 · 4.2s` cuando falló; `^C interrupted` cuando lo paraste con `Ctrl+C` — interrumpir no cuenta como fallo. |
+| **La carpeta** | Una línea discreta encima de la tarjeta, solo cuando el directorio cambió desde el comando anterior. Acortada; la ruta completa queda en el *tooltip*. |
 
 Al hacer scroll en un bloque alto, su cabecera queda fijada arriba, para que no pierdas de vista qué comando estás leyendo.
 
+{/* PRINT: blocos-de-comando — pane de shell con cuatro bloques en ~/proyectos/api: `bun test` con ✓, `cargo build` con ✗ exited with 101 y el velo rojo, un `curl https://api.ejemplo.dev/pedidos/4821` con la fila de invitación "Ran 2 times. Save as a snippet?" al pie, y el ratón sobre un bloque mostrando las cinco acciones
+<Frame>![Bloques de comando](/images/v2/blocos-de-comando.png)</Frame> */}
+
 ## Qué puedes hacer con uno
 
-Pasa el ratón por la cabecera:
+Pasa el ratón por cualquier parte del bloque:
 
 | Acción | |
 | --- | --- |
-| **Copiar comando** | Solo la línea que escribiste. |
-| **Copiar salida completa** | Incluido lo que queda más allá de lo que muestra la pantalla. |
-| **Copiar como markdown** | Comando y salida en bloque de código, listo para pegar en un issue o un chat. |
-| **Devolver a la línea** | El comando vuelve a la caja de escritura **sin ejecutarse** — lo editas y pulsas Enter. |
+| **Copy command** | Solo la línea que escribiste. |
+| **Copy full output** | Incluido lo que queda más allá de lo que muestra la pantalla. |
+| **Copy as markdown** | Comando y salida en bloque de código, listo para pegar en un issue o un chat. |
+| **Send back to the line — you press Enter** | El comando vuelve a la caja de escritura **sin ejecutarse** — lo editas y pulsas Enter. |
+| **Save as snippet** | Abre el diálogo de [guardar como snippet](/es/interfaz/paleta-de-comandos), con cualquier comando. |
+
+Cuando el **mismo `curl`** se ejecuta por segunda vez, TYBA también ofrece guardarlo en una fila al pie del bloque: *Ran 2 times. Save as a snippet?*, con **Save…**, **Not now** y **Don't ask again for this command**. Un secreto nunca va al snippet — el resto está en la [paleta de comandos](/es/interfaz/paleta-de-comandos).
 
 <Note>
 Las acciones leen el **modelo**, nunca lo dibujado. Copiar la salida de un bloque largo la trae entera, no solo la parte renderizada.
@@ -47,7 +52,7 @@ Copiar cinco comandos de una vez es **selección de bloque**, no selección de t
 | **Clic** en la tarjeta | La marca, y pasa a ser el ancla. Volver a hacer clic en la única marcada la desmarca. |
 | **Shift + clic** | Extiende desde el ancla hasta la que clicaste. |
 | **⌘ / Ctrl + clic** | Marca y desmarca de una en una, sin tocar el resto. |
-| **⌘C / Ctrl+C** | Copia todas las marcadas en markdown, en el orden de la lista. |
+| **`⌘C` / `Ctrl+Shift+C`** | Copia todas las marcadas en markdown, en el orden de la lista. El pie muestra cuántas están marcadas. |
 | **`Esc`** o clic en el fondo | Limpia la marcación. |
 
 Arrastrar **dentro** de un bloque sigue siendo selección de texto normal — y un arrastre que terminó con texto seleccionado no marca el bloque.
@@ -60,7 +65,7 @@ Arrastrar **dentro** de un bloque sigue siendo selección de texto normal — y 
 
 `vim`, `htop`, `less` y compañía dibujan la pantalla entera y la borran al salir. Guardar eso produciría basura con forma de salida.
 
-Esos comandos pasan a ser una tarjeta **sin cuerpo**, con el motivo escrito: *app de pantalla completa — la salida no se guarda*. La tarjeta se queda: hacer desaparecer el comando sería peor que una tarjeta sin salida.
+Esos comandos pasan a ser una tarjeta **sin cuerpo**, con el motivo escrito: *full-screen app — output is not kept*. La tarjeta se queda: hacer desaparecer el comando sería peor que una tarjeta sin salida.
 
 ## `clear` también borra del disco
 
@@ -80,7 +85,7 @@ Los bloques sobreviven al cierre de la sesión: al reabrirla se muestra el histo
 | --- | --- |
 | **Retención** | 1.000 bloques **y** 64 MB por sesión. Lo que pase de ahí poda primero los más antiguos. |
 | **Bloques muy largos** | Cortados en el límite, con el aviso de cuántas líneas quedaron fuera. |
-| **Cuerpos grandes** | Muestran las primeras líneas, con *mostrar N líneas más* al pie. |
+| **Cuerpos grandes** | Muestran las primeras líneas, con *show N more lines* al pie. |
 | **Secrets** | Redactados **antes** de escribir. Claves de API, tokens y similares no llegan al disco. |
 
 ## Mira también

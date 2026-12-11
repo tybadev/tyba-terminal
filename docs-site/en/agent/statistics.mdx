@@ -1,14 +1,15 @@
 ---
 title: "Agent stats"
 sidebarTitle: "Stats"
-description: "How many approvals the agents asked for, how many you had to decide, and how long you took to decide."
+description: "What the agents asked permission for, how much of it was denied, and in which sessions."
 ---
 
-TYBA was already recording two sets of data nobody looked at: every approval request — with the command, its risk, the decision, and the times of the request and its resolution — and every command run, with exit code and duration.
+TYBA records every permission request it sees the agent make — with the command, its risk and what happened — and every command run, with exit code and duration. This screen puts the two together to answer **what the agents have been asking for, and how much of it was stopped**.
 
-The question they answer is not "which command do I use most". It is **how much of your attention the agents cost**.
+Open it from the actions palette, under *Agent stats*.
 
-Open it from the command palette, under *Agent stats*.
+{/* PRINT: estatisticas — Agent stats in the light theme, 30 days period, Approvals requested and Denied cards with fictitious numbers, commands table with bun test, git push and cargo build
+<Frame>![Agent stats](/images/v2/estatisticas.png)</Frame> */}
 
 <Note>
 **Read-only.** Nothing on this screen runs, re-runs or deletes. It is a picture of what already happened.
@@ -18,23 +19,22 @@ Open it from the command palette, under *Agent stats*.
 
 | | |
 | --- | --- |
-| **Approvals requested** | Everything that went through the gate in the period |
-| **Auto-approved** | Green risk, or something already cleared earlier in that session |
-| **Decided by a human** | Someone had to stop and look |
-| **Denied** | You said no |
-| **Median time to decide** | How long the agent sat waiting on you |
+| **Approvals requested** | The agent's permission requests in the period — the CLI's own prompts that TYBA picks up through hooks, and the [guardrail](/en/security/risk-classification)'s refusals |
+| **Denied** | How many of those didn't go through, with the share of the total |
 
-The median time is the number that changes decisions: if it grows, the agent is blocked longer than you think, and it is worth reviewing what keeps landing in the gate.
+<Note>
+The CLI itself does the asking (see [Claude Code and Codex](/en/agent/claude-code-and-codex)), so TYBA can't know what was auto-approved or how long you took to decide. Those cards belonged to the time when TYBA showed its own approval card, and were removed in 2.0.
+</Note>
 
 ## The tables
 
-**Commands the agent asks for most** — with each one's risk and how often it gets approved. A command asked for constantly and always approved is a candidate for a rule; one asked for constantly and sometimes denied is the one that deserves attention.
+**Commands the agent asked for most** — with the number of requests, the risk of each, and the approval rate. A command that keeps coming back and is sometimes denied is the one worth a look.
 
-**Agent sessions** — how many commands ran, how many approvals passed through, and how long the session lasted.
+**Agent sessions** — how many commands ran, how many approvals went through, and how long the session lasted.
 
 ## Filters
 
-By period — **7 days**, **30 days** or **everything** — and by **repository**, because an agent working in a write-heavy repo behaves differently from one that only reads.
+A period of **7 days**, **30 days** or **All time**, and by **repository** (*All repositories* by default). **Refresh** reloads the numbers without closing the screen.
 
 ## See also
 

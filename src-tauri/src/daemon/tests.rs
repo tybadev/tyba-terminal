@@ -1286,13 +1286,33 @@ fn a_dropped_connection_still_counts_the_queue_as_seen() {
     drop(first);
 
     let mut second = Client::connect(&dir.socket());
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while attached(&mut second, id) {
         assert!(Instant::now() < deadline, "a queda não chegou ao daemon");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let (seen, ring) = attach_seen(&mut second, id);
-    let seen = String::from_utf8_lossy(&ring[..seen as usize]).into_owned();
+    // A lista diz "desligado" assim que o assinante sai, e o visto entra
+    // logo depois, fora do lock (`unsubscribe` no host do daemon): no CI
+    // carregado o `attach` caía entre os dois e via 0. Então espera o
+    // visto, religando com `Detach` de `processed` 0, que nunca o avança.
+    let seen = loop {
+        let (seen, ring) = attach_seen(&mut second, id);
+        let seen = String::from_utf8_lossy(&ring[..seen as usize]).into_owned();
+        if seen.ends_with("dois") || Instant::now() >= deadline {
+            break seen;
+        }
+        let seq = second.seq();
+        second.send(
+            Request::Detach {
+                seq,
+                id,
+                processed: Some(0),
+            },
+            vec![],
+        );
+        while !matches!(second.next(), Reply::Ok { seq: s } if s == seq) {}
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(seen.ends_with("dois"), "visto: {seen:?}");
     let seq = second.seq();
     second.send(Request::Kill { seq, id }, vec![]);

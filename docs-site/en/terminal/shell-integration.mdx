@@ -9,6 +9,9 @@ An ordinary terminal has no idea what's going on inside it. It sees bytes. "Is s
 
 **Settings → Terminal → What TYBA knows about the session → zsh and bash integration.** It ships **on**.
 
+{/* PRINT: configuracoes-terminal — Settings on the Terminal section, with the Typing, What TYBA knows about the session (zsh and bash integration on), History and Snippets groups; a fictitious `deploy-staging` snippet
+<Frame>![Settings → Terminal](/images/v2/configuracoes-terminal.png)</Frame> */}
+
 ## What you get
 
 | | |
@@ -40,7 +43,7 @@ It's the same pattern VS Code and iTerm2 use. Uninstalling TYBA leaves no residu
 | **bash** | Yes — via `--rcfile`, reproducing the login init chain and `~/.bashrc` before the hooks. Verified on macOS's bash 3.2 and Linux's 5.2. |
 | **fish, nu, others** | No. The session works normally, it just doesn't report status. |
 | **PowerShell, cmd** | No. |
-| **SSH sessions** | No — the shell is on the other side, and TYBA doesn't write to the remote machine. |
+| **SSH sessions** | Yes, with the host's [TYBA integration](/en/ssh/hosts-and-groups) on and zsh or bash on the server. The script travels inside the `ssh` command itself and deletes itself once the shell is up: nothing from TYBA stays on the server. |
 
 <Note>
 The toggle is called **"zsh and bash integration"** and governs both: turn it off and neither zsh nor bash gets hooks.
@@ -90,6 +93,6 @@ What you lose:
     What changes and what doesn't in the terminal.
   </Card>
   <Card title="User settings" icon="sliders" href="/en/reference/user-config">
-    Where the toggle lives, and the rest of the Code section.
+    Where the toggle lives, and the rest of the Terminal section.
   </Card>
 </CardGroup>

@@ -10811,6 +10811,18 @@ fn session_prompt_mode(state: State<'_, AppState>, id: SessionId) -> bool {
     state.pty_pool.prompt_mode(id).unwrap_or(false)
 }
 
+/// O estado do comando da sessão, o mesmo do `session://command/{id}`.
+/// Consulta além do evento: o religar do daemon (D4) refaz o comando em curso
+/// no boot, antes de o front assinar, e quem assina tarde não ouve nada.
+/// `None` para sessão inexistente ou já morta.
+#[tauri::command]
+fn session_command(
+    state: State<'_, AppState>,
+    id: SessionId,
+) -> Option<pty::SessionCommandPayload> {
+    state.pty_pool.command_state(id)
+}
+
 /// Esta sessão subiu com o hook do TYBA injetado?
 ///
 /// Separado de [`session_prompt_mode`] porque `false` lá é ambíguo — responde
@@ -15534,6 +15546,7 @@ pub fn run() {
             agent_stop_turn,
             toggle_prompt_mode,
             session_prompt_mode,
+            session_command,
             session_hook_expected,
             session_shell_boot,
             session_line_echo,

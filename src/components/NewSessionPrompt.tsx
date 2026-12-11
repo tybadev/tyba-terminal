@@ -155,7 +155,9 @@ export function NewSessionPrompt({
               }}
             >
               <FolderOpen size={15} className="text-tyba-green" />
-              <span className="min-w-0 flex-1 truncate">{defaultDir}</span>
+              <span className="min-w-0 flex-1 truncate" title={defaultDir}>
+                {defaultDir.replace(/^\/(Users|home)\/[^/]+/, "~")}
+              </span>
               <span className="ml-auto font-mono text-[10px] text-tyba-text-faint">
                 {t("defaultFolder")}
               </span>
@@ -169,7 +171,9 @@ export function NewSessionPrompt({
               }}
             >
               <ClockCounterClockwise size={15} />
-              <span className="min-w-0 flex-1 truncate">{lastDir}</span>
+              <span className="min-w-0 flex-1 truncate" title={lastDir}>
+                {lastDir.replace(/^\/(Users|home)\/[^/]+/, "~")}
+              </span>
               <span className="ml-auto font-mono text-[10px] text-tyba-text-faint">
                 {t("lastFolder")}
               </span>

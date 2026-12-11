@@ -2,7 +2,7 @@
 name = "tyba-ptyd"
 # Igual à do app (`src-tauri/Cargo.toml`): o nome do socket do daemon leva a
 # versão. Um teste do app e o job `version` do release conferem.
-version = "0.8.1"
+version = "2.0.0"
 description = "TYBA — daemon de PTY, sem interface."
 authors = ["TYBA contributors"]
 license = "Apache-2.0"

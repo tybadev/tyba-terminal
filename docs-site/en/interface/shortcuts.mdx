@@ -3,66 +3,88 @@ title: "Keyboard shortcuts"
 description: "The full list, what you can remap, and the silent-conflict trap."
 ---
 
-Every shortcut below works with the TYBA window in focus. There's no native system menu and no global shortcut — nothing fires with the app in the background.
+Every shortcut below works with the TYBA window focused. There are no global shortcuts — nothing fires while the app is in the background.
 
-To see and change them: **Settings → Shortcuts** (`⌘,` on macOS, `Ctrl+,` on Windows and Linux).
+To see and change them: **Settings → Shortcuts** (`⌘,` on macOS, `Ctrl+,` on Windows and Linux). On macOS, **Tyba → Shortcuts** in the menu bar opens the same list in a column next to the terminal, for reference only.
+
+{/* PRINT: configuracoes-atalhos — Settings › Shortcuts in the light theme, General and Sessions groups visible, "restore defaults" link at the top, one row showing "recording…"
+<Frame>![Settings › Shortcuts](/images/v2/configuracoes-atalhos.png)</Frame> */}
 
 <Note>
-On Windows and Linux the default is `Ctrl+Shift+…`. That's deliberate: `Ctrl+C` and `Ctrl+V` **still belong to the shell** — interrupting a process matters more than copying.
+On Windows and Linux the default is `Ctrl+Shift+…` or `Ctrl+Alt+…`. That's deliberate: `Ctrl+C` and `Ctrl+V` **still belong to the shell** — interrupting a process matters more than copying.
 </Note>
+
+The tables follow the groups on the Shortcuts screen, with each action named as it appears there.
 
 ## General
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
-| Command palette | `⌘P` | `Ctrl+Shift+P` |
+| Actions palette | `⌘P` | `Ctrl+Shift+P` |
 | Sessions palette | `⌘⇧P` | `Ctrl+Alt+Shift+P` |
 | Command history | `⌘R` | `Ctrl+Shift+R` |
 | Snippets | `⌘⇧R` | `Ctrl+Alt+Shift+R` |
-| Toggle sidebar | `⌘B` | `Ctrl+Shift+B` |
+| Toggle panel (sidebar) | `⌘B` | `Ctrl+Shift+B` |
+| Files (the session's panel) | `⌘⇧E` | `Ctrl+Shift+E` |
+| Go to file | `⌘E` | `Ctrl+Alt+E` |
+| Clear screen | `⌘L` | `Ctrl+Alt+L` |
 | Settings | `⌘,` | `Ctrl+,` |
+| Rich Input | `⌘⇧G` | `Ctrl+Shift+G` |
+| Use the TYBA line | `⌘⇧L` | `Ctrl+Shift+L` |
+| Toggle Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
+
+<Note>
+**Clear screen** sends `clear` to the shell, so the blocks go with it. While a command is running it does nothing: `clear` would become input to the program. **Use the TYBA line** turns the [command line](/en/terminal/command-line) on and off in the open session, no new session needed.
+</Note>
 
 ## Sessions
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
 | New session | `⌘N` | `Ctrl+Shift+N` |
-| New worktree session | `⌘⇧T` | `Ctrl+Alt+Shift+T` |
+| New isolated worktree session | `⌘⇧T` | `Ctrl+Alt+Shift+T` |
 | New window | `⌘⇧N` | `Ctrl+Alt+Shift+N` |
 | Open project folder | `⌘O` | `Ctrl+Shift+O` |
 
-## Tabs and workspaces
+## Tabs
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
 | New tab | `⌘T` | `Ctrl+Shift+T` |
-| Previous tab | `⌘⇧←` | `Ctrl+PgUp` |
-| Next tab | `⌘⇧→` | `Ctrl+PgDn` |
-| Go to tab N | `⌘1`…`⌘9` | `Alt+1`…`Alt+9` |
-| Previous workspace | `⌘⇧↑` | `Ctrl+Shift+↑` |
-| Next workspace | `⌘⇧↓` | `Ctrl+Shift+↓` |
+| Close pane | `⌘W` | `Ctrl+Shift+W` |
 
 ## Panes
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
-| Split right | `⌘D` | `Ctrl+Shift+E` |
+| Split right | `⌘D` | `Ctrl+Alt+D` |
 | Split down | `⌘⇧D` | `Ctrl+Shift+D` |
-| Close pane | `⌘W` | `Ctrl+Shift+W` |
-| Next pane | `⌘]` | `Ctrl+Tab` |
-| Pane by direction | `⌘⌥` + arrows | `Ctrl+Alt` + arrows |
-| Resize | `⌘⌃` + arrows | `Ctrl+Alt+Shift` + arrows |
 | Maximize / restore pane | `⌘⇧↩` | no shortcut |
-| Swap with the pane in a direction | `⌘⌥⇧` + arrows | no shortcut |
+| Swap with the pane on the left / right / above / below | `⌘⌥⇧` + arrows | no shortcut |
 | Back to the previous pane | `⌘⌥[` | no shortcut |
 
-## Orbit
+<Note>
+On Windows and Linux, maximize, swap and back-to-previous-pane **ship without a shortcut**: `Ctrl+Alt+[` is `AltGr+[` on European keyboards, `Alt+Shift` + arrows belongs to the editor and many TUIs, and `Ctrl+Shift+Enter` is the agent's line break. Pick your own in **Settings → Shortcuts**; until then, maximize and swap are in the pane context menu.
+</Note>
+
+## Navigation
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
-| Toggle Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
+| Previous session | `⌘⇧↑` | `Ctrl+Shift+↑` |
+| Next session | `⌘⇧↓` | `Ctrl+Shift+↓` |
+| Next agent waiting | `⌘⇧A` | `Ctrl+Alt+Shift+A` |
+| Previous tab | `⌘⇧←` | `Ctrl+PgUp` |
+| Next tab | `⌘⇧→` | `Ctrl+PgDn` |
+| Back to previous tab | `⌘[` | `Alt+[` |
+| Next pane | `⌘]` | `Ctrl+Tab` |
+| Pane left / right / up / down | `⌘⌥` + arrows | `Ctrl+Alt` + arrows |
 
-The shortcuts inside the canvas are in [Orbit](/en/orbit/overview#canvas-shortcuts).
+**Next agent waiting** opens and closes the **Agents** queue, the same one behind the label with the badge in the sidebar.
+
+<Note>
+**Inside the code editor, `⌘[` dedents** (on Windows and Linux, `Alt+[` goes to the editor as well). There, use `⌘⌥←` (`Ctrl+Alt+←`) to go back a tab. The Shortcuts screen shows both, the second marked **in editor**.
+</Note>
 
 ## Terminal
 
@@ -70,13 +92,25 @@ The shortcuts inside the canvas are in [Orbit](/en/orbit/overview#canvas-shortcu
 | --- | --- | --- |
 | Copy selection | `⌘C` | `Ctrl+Shift+C` |
 | Paste | `⌘V` | `Ctrl+Shift+V` |
+| Search in terminal | `⌘F` | `Ctrl+Shift+F` |
 | Select all | `⌘A` | `Ctrl+Shift+A` |
-| Search | `⌘F` | `Ctrl+Shift+F` |
-| Composer (rich input) | `⌘⇧G` | `Ctrl+Shift+G` |
 
 <Note>
 `⌘C` only copies **when there is a selection**. Without one, it passes straight through to the shell and keeps interrupting the process, as you'd expect.
 </Note>
+
+## With Orbit open
+
+The keyboard belongs to the canvas. Of the app's shortcuts, only the ones that don't touch the terminal grid hidden underneath still work:
+
+| Action | In Orbit |
+| --- | --- |
+| Toggle Terminal / Orbit | back to the Terminal |
+| Rich Input (`⌘⇧G`) | opens the [composer](/en/orbit/composer) |
+| Split down (`⌘⇧D`) | turns on [Design Mode](/en/orbit/design-mode) for the selected Browser node |
+| New window | opens another window |
+
+The shortcuts inside the canvas are in [Orbit](/en/orbit/overview#canvas-shortcuts).
 
 ## In dialogs
 
@@ -87,17 +121,17 @@ The shortcuts inside the canvas are in [Orbit](/en/orbit/overview#canvas-shortcu
 
 ## The menu bar, on macOS
 
-TYBA draws its own menu bar — **Tyba, File, Edit, View, Session, Window and Help** — and the shortcuts shown there are the ones on this page: the bar reads your configuration, not a second table. Remapping a shortcut changes what the menu displays.
+On macOS TYBA builds the native menu bar — **Tyba, File, Edit, View, Session, Window and Help** — and the shortcuts shown there are the ones on this page: the bar reads your configuration, not a second table. Remapping a shortcut changes what the menu displays.
 
 <Note>
 **There is no menu bar on Windows or Linux.** Both run with TYBA's own title bar, and there is nowhere to draw one. Nothing is lost: everything in the menu has a shortcut or lives in the palette.
 </Note>
 
-Terminal shortcuts — copy, paste, find, select all — are deliberately **not** in the menu. On macOS a menu accelerator is consumed by the system before it reaches the terminal: putting `⌘C` there would switch the key off inside the session.
+Terminal shortcuts — copy, paste, find, select all — and back-to-previous-tab (`⌘[`) deliberately carry **no** accelerator in the menu. On macOS a menu accelerator is consumed by the system before it reaches the terminal: putting `⌘C` there would switch the key off inside the session.
 
 ## Remapping
 
-**Settings → Shortcuts.** Click the shortcut, press the new combination, done. `Esc` cancels the capture.
+**Settings → Shortcuts.** Click the shortcut, press the new combination, done. `Esc` cancels the capture. **restore defaults**, at the top of the list, puts every shortcut back to the factory setting at once.
 
 While you're recording, the app's shortcuts are turned off — otherwise the combination you're typing would fire the action instead of being recorded.
 
@@ -107,11 +141,15 @@ While you're recording, the app's shortcuts are turned off — otherwise the com
 If a shortcut "disappeared" after you changed things, look for a duplicate.
 </Warning>
 
-An invalid combination reverts to the default. If the whole configuration gets corrupted, everything reverts to the defaults — you don't get stuck without shortcuts.
+What you change goes to the `[keybindings]` section of `~/.tyba/config.toml`, holding only the shortcuts that differ from the default — the same file works on Mac and PC. See [User configuration](/en/reference/user-config).
 
-<Note>
-**There's no "restore defaults" button**, per shortcut or overall.
-</Note>
+```toml
+[keybindings]
+paletteActions = "meta+shift+k"
+paneZoom = "ctrl+alt+z"
+```
+
+An invalid combination reverts to the default, with one warning per entry. If the whole configuration gets corrupted, everything reverts to the defaults — you don't get stuck without shortcuts.
 
 ## The ones you can't remap
 
@@ -119,8 +157,9 @@ An invalid combination reverts to the default. If the whole configuration gets c
 | --- | --- | --- |
 | Go to tab N | `⌘1`…`⌘9` | `Alt+1`…`Alt+9` |
 | Resize pane | `⌘⌃` + arrows | `Ctrl+Alt+Shift` + arrows |
+| Back a tab from inside the code editor | `⌘⌥←` | `Ctrl+Alt+←` |
 | Open the session from the last notification | `⌘⇧O` | `Ctrl+Alt+Shift+O` |
-| Send the prompt in the composer | `⌘↵` | `Ctrl+↵` |
+| Send the prompt in Rich Input · open the session on the start screen | `⌘↵` | `Ctrl+↵` |
 
 <Note>
 `⌘1` through `⌘9` are **always consumed**, even when the tab doesn't exist. `⌘7` with four tabs open does nothing — and the important part is that it doesn't type `7` into your shell either.

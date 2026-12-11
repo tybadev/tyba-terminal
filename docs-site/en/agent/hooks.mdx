@@ -35,23 +35,29 @@ On each event, the agent runs the hook command, which hands the event to the app
 | --- | --- |
 | `PreToolUse` | The tool is about to run: **in progress** status, and the guardrail check |
 | `PermissionRequest` | The agent's own permission prompt opened: becomes a notice for you |
-| `PostToolUse` | The tool ran (or failed): closes the line in the request history |
+| `PostToolUse`, `PostToolUseFailure` | The tool ran (or failed): closes the line in the request history |
+| `UserPromptSubmit` | You sent a prompt: the turn starts, which the [turn summary](/en/agent/subagents#the-turn-tab) measures |
 | `Stop` | The turn ended |
+| `StopFailure` | The turn died on an error (usage limit, API failure): the session shows why |
 | `Notification` | The agent is waiting for you |
 | `SubagentStart`, `SubagentStop` | The [subagents](/en/agent/subagents) |
 | `SessionStart`, `SessionEnd` | The session started or died |
 
 While the `PreToolUse` hook runs, Claude Code shows *"Conferindo no TYBA…"*.
 
+<Note>
+**Claude Code older than 2.1.78** throws away the whole configuration when it gets an event it doesn't know. So the guardrail isn't lost with it, TYBA sends those versions only the older events: status and guardrail work, but without turn start or `StopFailure`. Update Claude Code to get everything.
+</Note>
+
 ## The hook approves nothing
 
 `PermissionRequest` is **just a signal**: TYBA answers without deciding, and the agent's native prompt is what asks. Approving for you is exactly what TYBA doesn't do.
 
-What `PreToolUse` can do is **refuse**, and only what's in the [guardrail](/en/security/risk-classification): pushing to `main`/`master`, merging and approving PRs/MRs, and turning the `pre-push` hook off. Everything else goes through without TYBA weighing in.
+What `PreToolUse` can do is **refuse**, and only what's in the [guardrail](/en/security/risk-classification): pushing to `main`/`master`, merging and approving PRs/MRs, writing to the default branch through the API or an MCP tool, and turning the `pre-push` hook off. Everything else goes through without TYBA weighing in.
 
 ## Where the session status comes from
 
-From the same channel. Events become status directly: `PreToolUse` is **in progress**, `Notification` and `PermissionRequest` are **waiting**, `Stop` is **done**. It's structured data, not text scraped from the screen.
+From the same channel. Events become status directly: `PreToolUse` is **in progress**, `PermissionRequest` is **needs permission**, a `Notification` for a question is **waiting for you**, `Stop` is **finished** and `StopFailure` is **failed**. It's structured data, not text scraped from the screen.
 
 When there's no hook (a `claude` started some other way, without the plugin), TYBA still follows along from disk: the conversation transcript and the session file Claude Code itself writes.
 

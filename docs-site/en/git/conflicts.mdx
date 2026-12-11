@@ -25,6 +25,9 @@ Next to the title come the two sides: `main ← feature`. **Ours** is your branc
 It doesn't matter who started the merge. You running `git merge` in the session's terminal, or the agent doing it on its own: the source is git's real state, and the banner reflects both the same way.
 </Note>
 
+{/* PRINT: conflito-faixa — red "Merge in progress with conflicts" strip at the top of the review panel, main ← feature, 2 fictitious files (UU src/app.ts, AA bun.lock) with keep/take/Open in editor/Mark resolved actions and the "Resolve with agent" button
+<Frame>![Conflict strip in the review panel with the files and actions](/images/v2/conflito-faixa.png)</Frame> */}
+
 ## The file list
 
 Each conflicted file is a row, with git's `XY` code beside it — `UU` (both changed), `AA` (both added), `DD`, `AU`… The code is there because it changes what "pick a side" means.

@@ -20,11 +20,14 @@ Once, when the worktree is created, right after `git worktree add` and before yo
 
 - **`cwd` is the worktree**, not the main repo.
 - It runs on a background thread. **It never blocks session creation.**
-- The result shows up in a notice: success goes away on its own; a failure stays on screen with the exit code, the last 400 characters of the output (secrets masked) and a **Copy output** button. The worktree stays up and the session moves on.
+- The result shows up in a notice: success (*"setup.sh ran in …"*) goes away on its own; a failure stays on screen with the exit code, the last 400 characters of the output (secrets masked) and a **Copy output** button. The worktree stays up and the session moves on.
 
 <Note>
 With no `.tyba/setup.sh` in the worktree, nothing happens — no warning, no error. Having no script is the normal case.
 </Note>
+
+{/* PRINT: setup-toast — failure toast "setup.sh failed in tyba/watcher-fix-a3f19c02 (exit 1)" with the end of a fictitious output and the "Copy output" button
+<Frame>![setup.sh failure notice with the output and the copy button](/images/v2/setup-toast.png)</Frame> */}
 
 ## A new script counts for nothing until you approve it
 
@@ -65,7 +68,7 @@ The script is the repo's code, not yours. It does not inherit your shell. The en
 
 | Variable | Where it comes from |
 | --- | --- |
-| `HOME` `USER` `LANG` `TMPDIR` `SHELL` | from your environment, when they exist |
+| `HOME` `USER` `LANG` `TMPDIR` `SHELL` `TERM` `COLORTERM` | from your environment, when they exist |
 | `PATH` | from your **login shell** — not from the app's process |
 | `TYBA_WORKTREE` | absolute path of the freshly created worktree |
 
@@ -109,6 +112,8 @@ Nothing cleans up what the script created. The database in the example is still 
 ## Edited the script? Commit it
 
 The dialog shows and stamps the `.tyba/setup.sh` **committed at HEAD** — the same blob the worktree is born from, so what you approve is byte for byte what runs. Uncommitted changes don't show in the dialog and don't run: commit before creating the worktree.
+
+A `.tyba/setup.sh` committed as a **symbolic link** counts as missing: it doesn't show in the dialog and doesn't run. The dialog would show the link's target, not a script.
 
 ## What does not exist
 

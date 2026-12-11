@@ -30,9 +30,9 @@ description: "One dialog with several modes — and which one you want depends o
 **If you come from VS Code, the `⇧` is swapped.** There, `⌘⇧P` is the command palette. Here `⌘⇧P` is the **sessions** one — the actions palette is plain `⌘P`.
 </Warning>
 
-It's the same dialog. At the top there is one button per mode, each with its own shortcut next to it; you can switch with a click, without closing.
+It's the same dialog. `Tab` moves from one mode to the next without closing; in the dark theme there's also one button per mode at the top. With the actions palette open, the field asks *What do you want to do?*
 
-The magnifying-glass icon in the header opens the **actions** palette.
+The **Commands** hint, in the terminal footer, opens the **actions** palette.
 
 ## Navigating
 
@@ -46,21 +46,32 @@ Typing filters. With no match, it says *No results.*
 
 ## The actions palette
 
-`⌘P` / `Ctrl+Shift+P`. Four groups.
+`⌘P` / `Ctrl+Shift+P`. The groups, top to bottom: **Actions**, **Open launch config** (when you have one saved), **SSH Connections** (hosts with the [TYBA daemon](/en/ssh/host-daemon): opens a session that's still alive there), **Theme**, **Interface font** and **Language**.
+
+{/* PRINT: paleta-acoes — actions palette open in the light theme, empty "What do you want to do?" field, Actions group visible with New session, New launch config, Files, Services and ports, Git: repository history
+<Frame>![The actions palette](/images/v2/paleta-acoes.png)</Frame> */}
 
 ### Actions
 
 | Item | Shortcut |
 | --- | --- |
-| **New session** | — |
+| **New session** | `⌘N` / `Ctrl+Shift+N` |
+| **New launch config** | — |
+| **Save workspace as launch config** | — |
 | **New isolated worktree session** | `⌘⇧T` / `Ctrl+Alt+Shift+T` |
 | **New tab** | `⌘T` / `Ctrl+Shift+T` |
 | **Close pane** | `⌘W` / `Ctrl+Shift+W` |
 | **Toggle panel** | `⌘B` / `Ctrl+Shift+B` |
-| **Settings** | — |
+| **Files** | `⌘⇧E` / `Ctrl+Shift+E` |
+| **Services and ports** | — |
+| **Git: repository history** | — |
+| **Agents** (the [agents board](/en/agent/agents-board)) | — |
+| **Agent stats** | — |
+| **Settings** | `⌘,` / `Ctrl+,` |
+| **Hand off to another agent** | — |
 
 <Note>
-*Close pane* only appears when there's an active workspace. With nothing open, there's no pane to close.
+The items that act on a session — *Save workspace…*, *Close pane*, *Files*, *Services and ports*, the Git history and *Hand off to another agent* — only show when there's a session they apply to. *Hand off to another agent* stays greyed out until the turn ends.
 </Note>
 
 ### Theme
@@ -110,7 +121,7 @@ The ranking isn't merely chronological: it weighs how often you ran it and how r
 <Note>
 History is recorded by [shell integration](/en/terminal/shell-integration), and does **not** depend on the [TYBA command line](/en/terminal/command-line): it works with your own shell prompt, exactly as it always was.
 
-A command starting with a **space** doesn't go in — the same convention as the shell's `HISTCONTROL=ignorespace`. To turn it off for good and erase what was already recorded: **Settings → Terminal → History**.
+A command starting with a **space** doesn't go in — the same convention as the shell's `HISTCONTROL=ignorespace`. To turn it off for good and erase what was already recorded: **Settings → Terminal → History**, under *Keep the commands* and *Clear the history*.
 </Note>
 
 ## Snippets
@@ -149,9 +160,9 @@ What the shell keeps in its own history file (`~/.zsh_history`, `~/.bash_history
 | | |
 | --- | --- |
 | **Split** | Doesn't exist. Splitting is shortcut or right-click in the terminal only — see [split panes](/en/interface/split-panes). |
-| **SSH / connections** | Doesn't exist. Connecting to a host goes through the *SSH Connections* view, in the sidebar footer. |
 | **Renaming, coloring, grouping or killing a workspace** | Doesn't exist. All of that is the [context menu](/en/interface/tabs-and-workspaces#the-context-menu). |
 | **Switching tabs** | Doesn't exist. The sessions palette goes to workspaces, never to a specific tab. |
+| **Connecting to a new host** | Doesn't exist. The palette only reopens sessions from a host's daemon; connecting goes through the *SSH Connections* view, at the top of the sidebar. |
 | **Chips, shortcuts, containers** | Don't exist. Only via *Settings* and the header. |
 
 <Warning>

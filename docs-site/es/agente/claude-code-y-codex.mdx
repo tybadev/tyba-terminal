@@ -43,16 +43,18 @@ Un repositorio puede preseleccionar el agente con `agent.default` en el `.tyba/c
 
 | Aparece como | Qué es |
 | --- | --- |
-| **en curso** (azul) | trabajando |
-| **esperando** (ámbar) | se detuvo en un pedido de permiso o una pregunta: te necesita |
-| **listo** (verde) | terminó el turno |
-| **falló** (rojo) | la sesión se rompió |
+| **running** (azul) | trabajando. En el tablero, la cola y la hover card el mismo estado se llama **in progress** |
+| **subagents working** (azul) | su turno acabó, pero los subagentes que abrió siguen corriendo |
+| **needs permission** (ámbar) | se detuvo en el prompt de permiso del agente: te necesita |
+| **waiting for you** (ámbar) | se detuvo en una pregunta, esperando tu respuesta |
+| **finished** (verde) | terminó el turno |
+| **failed** (rojo) | la sesión se rompió |
 
 <Note>
-**Una sesión que terminó no dibuja nada.** El silencio es el estado correcto de lo que acabó. Y el verde de **listo** desaparece cuando ya viste el resultado.
+**Una sesión que terminó no dibuja nada.** El silencio es el estado correcto de lo que acabó. Y el verde de **finished** desaparece cuando ya viste el resultado.
 </Note>
 
-El estado aparece en la **entrada de la barra lateral** y en la **hover card**, no en la pestaña. Cuando un workspace tiene varias sesiones, la barra lateral muestra la más urgente: falló > esperando > listo > en curso.
+El estado aparece en la **entrada de la barra lateral** y en la **hover card**, no en la pestaña. Cuando un workspace tiene varias sesiones, la barra lateral muestra la más urgente: failed > ámbar (needs permission, waiting for you) > finished > in progress.
 
 Lo que decide que un proceso es un agente es la lista **Agent commands**, en **Settings → Agents → Recognizing the agent**: cuando uno de ellos corre, TYBA empieza a observar la sesión.
 

@@ -28,6 +28,9 @@ E por baixo, o que o preview foi buscar de verdade:
 
 O `merge-tree` é o ponto: o TYBA sabe se vai dar conflito **sem** fazer o merge, sem checkout, sem stash, sem encostar no seu diretório de trabalho.
 
+{/* PRINT: merge-local-dialogo — diálogo Merge local: "tyba/corrige-login-a3f19c02 → main", 3 commits · 12 arquivos, Estratégia Squash selecionada, botão "Mergear na base"
+<Frame>![Diálogo de merge local com o preview e a estratégia](/images/v2/merge-local-dialogo.png)</Frame> */}
+
 ## As três travas
 
 O botão *Mergear na base* fica desligado, com o motivo escrito, em três casos:
@@ -49,7 +52,7 @@ O botão *Mergear na base* fica desligado, com o motivo escrito, em três casos:
 | | |
 | --- | --- |
 | **Squash** (padrão) | Um commit único na base. Mensagem automática: `squash: <branch>` |
-| **Merge commit** | Preserva o histórico da sessão. Mensagem automática: `merge: <branch> em <base>` |
+| **Merge commit** | Preserva o histórico da sessão. Mensagem automática: `merge: <branch> into <base>` (em inglês, porque o commit é público) |
 
 <Note>
 O core aceita mensagem custom, **mas o diálogo não tem campo para ela**. Hoje a mensagem é sempre a automática.

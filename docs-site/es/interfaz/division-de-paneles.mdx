@@ -15,7 +15,7 @@ description: "Dividir, navegar, redimensionar — y la diferencia que confunde a
 <Tab title="Windows y Linux">
 | Acción | Atajo |
 | --- | --- |
-| Split a la derecha | `Ctrl+Shift+E` |
+| Split a la derecha | `Ctrl+Alt+D` |
 | Split abajo | `Ctrl+Shift+D` |
 </Tab>
 </Tabs>
@@ -127,9 +127,9 @@ Lo que vuelve *dentro* de los paneles cuya sesión murió (máquina reiniciada, 
 
 | Opción | Qué hace |
 | --- | --- |
-| **Reopen the sessions** (por defecto) | Recrea las sesiones de shell y **reengancha las sesiones SSH** al tmux que siguió vivo en el host |
+| **The sessions** (por defecto) | Recrea las sesiones de shell y **reengancha las sesiones SSH** al tmux que siguió vivo en el host |
 | **Layout only** | Mantiene el diseño, sin volver a levantar nada |
-| **New window** | Empieza limpio |
+| **Nothing** | Empieza limpio |
 
 <Note>
 El panel SSH también devuelve trabajo, por otro camino: la shell remota nunca se detuvo, y el reattach te entrega lo que estaba corriendo. Ver [persistencia de la sesión](/es/ssh/persistencia).
@@ -140,6 +140,9 @@ El panel SSH también devuelve trabajo, por otro camino: la shell remota nunca s
 </Warning>
 
 ## Maximizar, intercambiar y mover
+
+{/* PRINT: pane-zoom-e-mover — pestaña con tres paneles, menú contextual abierto en uno mostrando Maximize pane / Swap with neighbor / Move to another tab; proyecto ficticio "tienda-api"
+<Frame>![Menú contextual del panel](/images/v2/pane-zoom-e-mover.png)</Frame> */}
 
 Clic derecho en un panel:
 

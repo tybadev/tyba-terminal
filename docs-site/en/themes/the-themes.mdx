@@ -1,19 +1,22 @@
 ---
 title: "The themes"
-description: "18 built-ins, the preview grid, and the detail that a theme paints the whole app — not just the terminal."
+description: "18 built-ins, the live preview, and the detail that a theme paints the whole app — not just the terminal."
 ---
 
 ## Where to switch
 
-**Settings → Appearance** (`⌘,` on macOS, `Ctrl+,` on Windows and Linux). The **Themes** section is a grid of preview cards: the terminal background and six colors from the ANSI palette, exactly as they will look. The one in use has a green border and a check.
+**Settings → Appearance** (`⌘,` on macOS, `Ctrl+,` on Windows and Linux). At the top, a real terminal painted with the theme; below it, the themes for the base in use as pills, with each one's background and accent color. Hovering a pill previews the whole app; clicking picks it. The one in use is highlighted. Built-ins show without the side in the name — *Solarized*, not *Solarized Light* — because the screen is already on light or dark.
 
 Also from the [command palette](/en/interface/command-palette) (`⌘P` / `Ctrl+Shift+P`), under **Theme**: *Use X theme*.
 
 <Note>
-The palette lists every theme **except** TYBA Dark and TYBA Light. The two defaults only appear in the Settings grid.
+The palette lists every theme **except** TYBA Dark and TYBA Light. The two defaults only appear among the Settings pills.
 </Note>
 
 Clicking a theme puts it in the slot for its base — and may change the mode along with it. That is covered in [Light and dark mode](/en/themes/light-and-dark).
+
+{/* PRINT: temas-embutidos — Settings → Appearance in Dark mode, with the preview terminal painted in Gruvbox (mouse over the Gruvbox pill) and the pills for the 12 dark themes, TYBA highlighted; fictitious prompt in ~/projects/api
+<Frame>![Built-in themes in Appearance](/images/v2/temas-embutidos.png)</Frame> */}
 
 ## The theme paints the whole app
 
@@ -57,36 +60,30 @@ What the theme does **not** change is TYBA's identity: typography, spacing, corn
 </Tabs>
 
 <Note>
-**There is no Catppuccin, Nord or Tokyo Night.** If you want one of them, you can bring your own — see [Import a theme](/en/themes/import-a-theme).
+**There is no Catppuccin, Nord or Tokyo Night.** If you want one of them, you can bring your own — straight from a VS Code theme, even. See [Import a theme](/en/themes/import-a-theme).
 </Note>
 
 Some classic schemes don't have a complete palette; in those cases TYBA derives what is missing instead of inventing it. In the Monokai family, for example, the official "red" is pinkish and becomes the **magenta** — the error red is derived darker, so that an error still looks like an error.
 
 ## Font
 
-Same screen — **Settings → Appearance → Font**. There are two selectors, and they do different things:
+Same screen — **Settings → Appearance → Text**. The controls are independent:
 
-| Selector | What it controls |
+| Row | What it controls |
 | --- | --- |
-| **Family** | The **interface** font: JetBrains Mono (default) or Space Grotesk. |
-| **Size** | The **terminal** size, from 11px to 16px. Default: 13px. |
+| **Font** | The **terminal** and blocks font: JetBrains Mono (default) or System mono. |
+| **Size** | The terminal size: Small (12px), Medium (13px, default) or Large (15px). |
+| **Line height** | The space between lines in the terminal and in blocks, from 1.0 to 1.4. |
+| **Interface font** | The font for **the rest of the app**: JetBrains Mono (default) or Space Grotesk. |
+| **Interface scale** | Enlarges the whole window, terminal included: 100%, 110% or 125%. |
 
-<Warning>
-The **interface family** does not affect the terminal, and the **size** does not affect the interface. The section has a single name, but the two controls don't talk to each other.
-</Warning>
-
-<Note>
-**The terminal family is fixed** and not configurable. The terminal runs on JetBrains Mono, with Symbols Nerd Font Mono and Fira Code behind it for missing glyphs, and the system monospace at the end of the line. There is no field to change it.
-</Note>
-
-The size applies to the terminals you open next and to the ones already open — the change is immediate across every pane.
+The change is immediate in every pane. Details in [Using the terminal](/en/terminal/using-the-terminal).
 
 ## What does not exist
 
 | | |
 | --- | --- |
 | **A visual theme editor** | Does not exist. Your own themes are a [JSON file](/en/themes/import-a-theme). |
-| **Choosing the terminal font** | Fixed. |
 | **Window opacity / background blur** | Does not exist. |
 | **A theme per tab, pane or workspace** | The theme belongs to the whole app. |
 

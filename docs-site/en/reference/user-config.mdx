@@ -45,6 +45,9 @@ toggleOrbit = "meta+shift+m"
 
 [orbit]
 notes_dir = ".tyba/notas"
+
+[experimental]
+codex_app_server = false
 ```
 
 | Field | What it does |
@@ -60,6 +63,7 @@ notes_dir = ".tyba/notas"
 | `keybindings.<action>` | One shortcut per action, like `meta+shift+m` or `ctrl+alt+m`. The same thing [Settings → Shortcuts](/en/interface/shortcuts) writes. |
 | `orbit.notes_dir` | The folder for [Orbit notes](/en/orbit/notes), relative to the graph folder. No `..` and no absolute path. |
 | `security.git_jail` | The git TYBA runs on its own (sidebar, diff, history) stays isolated, so a repository you received can't run programs on your computer. On by default; `false` turns it off at your own risk. Also in Settings → Security. |
+| `experimental.codex_app_server` | Experimental, off by default. See its own section below. |
 
 ## When the file is wrong
 
@@ -77,6 +81,21 @@ read_allow = ["~/references", "/opt/shared-sdk"]
 ```
 
 Agents run free and don't read this section. The [language servers](/en/files/language-server) of the file panel, which run boxed, do: each entry is one more path they can read. Each entry must be absolute or start with `~`.
+
+If `config.toml` (or the `~/.tyba` folder) is a link to somewhere outside `~/.tyba`, as in a dotfiles repository, `read_allow` is ignored with a warning. The other sections still apply.
+
+## `[experimental] codex_app_server`
+
+```toml
+[experimental]
+codex_app_server = true
+```
+
+Off by default, and it may change or go away. When on, the Codex that TYBA opens runs on top of `codex app-server`, and TYBA follows the conversation through it, read-only: Codex itself still asks for permission, in the pane. It applies to new sessions, on macOS and Linux.
+
+<Warning>
+With this option, the Codex session doesn't survive ⌘Q: when you reopen TYBA, it doesn't come back like the other [sessions that keep running](/en/terminal/sessions-keep-running).
+</Warning>
 
 ## See also
 

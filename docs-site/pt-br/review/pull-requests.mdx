@@ -77,6 +77,9 @@ Antes de tudo isso, a mesma trava do push: **branch `main` ou `master` é recusa
 | Há trabalho não commitado e nenhum PR | Fica esmaecido, mas funciona — o que não foi commitado não vai. |
 | PR já existe para a branch | Vira *Ver PR* e abre no navegador. |
 
+{/* PRINT: abrir-pr-dialogo — diálogo "Abrir Pull Request" com título e descrição fictícios preenchidos, acima a seção Entregar com Abrir PR e Merge local
+<Frame>![Diálogo de abrir PR com título e descrição](/images/v2/abrir-pr-dialogo.png)</Frame> */}
+
 ## Acompanhar
 
 Com PR aberto para a branch da sessão, a seção Entregar ganha uma linha: estado (`aberto`, `mergeado`, `fechado`, `rascunho`), `#número`, um ponto agregado dos checks — verde, vermelho, ou âmbar girando — e um link para a forja.
@@ -92,7 +95,7 @@ O ícone do GitHub (ou do GitLab) no cabeçalho abre um popover com duas abas.
     Enquanto houver run rodando, o painel se atualiza a cada 15 segundos. Tudo parado, ele para — cada tick é um processo `gh` competindo com os seus agentes.
   </Tab>
   <Tab title="Pull requests">
-    Os PRs do repositório, do mais novo para o mais antigo. Expandir um PR lista **qual check** está de que jeito — não só o pontinho agregado.
+    Os PRs **abertos** do repositório (até 30), do mais novo para o mais antigo. Expandir um PR lista **qual check** está de que jeito — não só o pontinho agregado.
   </Tab>
 </Tabs>
 

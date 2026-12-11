@@ -26,6 +26,9 @@ Junto con el daemon van el hook `pre-push` de TYBA y la carpeta del agente (para
 
 Si el servidor no tiene *linger* activado para tu usuario, la tarjeta avisa: las sesiones **mueren si el servidor se reinicia** y pueden morir cuando termina tu última sesión SSH ahí, si el servidor mata los procesos del usuario al cerrar sesión. La tarjeta muestra el comando para activarlo (puede pedir `sudo`) con **Copy**. TYBA no lo activa por ti.
 
+{/* PRINT: daemon-instalar — tarjeta "Install the TYBA daemon on prod-api?" en el pane SSH, con los tres puntos (envío por la conexión, sha256, sin sudo) y los botones Install / Always on this host / Not now / Never on this host
+<Frame>![Tarjeta para instalar el daemon de TYBA en un host](/images/v2/daemon-instalar.png)</Frame> */}
+
 ## Abrir una sesión
 
 Con el daemon listo, el host recibe, en `⌘T` y en la paleta:

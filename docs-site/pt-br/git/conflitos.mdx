@@ -25,6 +25,9 @@ Ao lado do título vêm os dois lados: `main ← feature`. O **ours** é a sua b
 Não importa quem começou o merge. Você rodando `git merge` no terminal da sessão, ou o agente fazendo isso sozinho: a fonte é o estado real do git, e a faixa reflete os dois igual.
 </Note>
 
+{/* PRINT: conflito-faixa — faixa vermelha "Merge em andamento com conflitos" no topo do painel de revisão, main ← feature, 2 arquivos fictícios (UU src/app.ts, AA bun.lock) com as ações manter/aceitar/Abrir no editor/Marcar resolvido e o botão "Resolver com agente"
+<Frame>![Faixa de conflito no painel de revisão com os arquivos e as ações](/images/v2/conflito-faixa.png)</Frame> */}
+
 ## A lista de arquivos
 
 Cada arquivo em conflito é uma linha, com o código `XY` do git ao lado — `UU` (os dois mudaram), `AA` (os dois adicionaram), `DD`, `AU`… O código está ali porque ele muda o que "escolher um lado" significa.

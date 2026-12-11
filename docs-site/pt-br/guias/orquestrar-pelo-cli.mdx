@@ -1,0 +1,146 @@
+---
+title: "Orquestrar agentes pelo CLI"
+sidebarTitle: "Orquestrar pelo CLI"
+description: "Um script que roda o build numa aba visível, espera, lê o resultado, chama um agente para corrigir, espera o turno dele acabar e manda o próximo pedido. Com tyba run, wait, capture, events e send."
+---
+
+O cenário: antes de abrir um PR da loja (`~/projetos/loja`), você quer que um script rode os testes, e, se falharem, entregue a saída a um `claude` para corrigir, espere ele terminar e rode os testes de novo. Tudo em abas que você vê, sem colar nada à mão.
+
+A CLI `tyba` existe em todo pane do TYBA e fala com o app aberto. A referência de cada comando está em [CLI do TYBA](/pt-br/agente/cli); aqui elas trabalham juntas.
+
+## Os blocos do script
+
+| Comando | Papel no script |
+| --- | --- |
+| `tyba run --wait -- <cmd>` | Abre uma aba, roda o comando, espera, imprime a saída e sai com o código dele |
+| `tyba run -- <cmd>` | Abre a aba, digita o comando e imprime o id do pane, sem esperar |
+| `tyba wait <pane> --for 10m` | Espera o comando do pane terminar e sai com o código dele (124 se o prazo acaba) |
+| `tyba capture <pane> --trim --unwrap` | Lê o que apareceu no pane, sem as linhas em branco do fim e com as linhas quebradas pela largura juntadas |
+| `tyba events --json` | Uma linha JSON a cada mudança: pane abriu, fechou, mudou de lugar, agente mudou de estado |
+| `tyba send <pane> <texto>` | Entrega o texto ao agente do pane, quando ele está parado esperando você |
+
+Tudo que essas saídas trazem já vem **redigido**: chave e token saem mascarados.
+
+## Passo a passo
+
+<Steps>
+<Step title="Rode os testes numa aba e pegue o código">
+```bash
+tyba run --wait --cwd ~/projetos/loja -- 'bun test 2>&1 | tail -40'
+echo "saiu com $?"
+```
+
+Uma aba nova abre em `~/projetos/loja`, você vê o `bun test` rodando nela, e o script recebe a saída e o código, como faria um `ssh` ou um `docker run`.
+
+{/* PRINT: guia-cli-run-wait — à esquerda, um pane com o script rodando ("tyba run --wait …" e a saída dos testes com 2 falhas); à direita, a aba que o tyba run abriu com o bun test terminado em vermelho. Pasta ~/projetos/loja.
+<Frame>![O script e a aba aberta pelo tyba run](/images/v2/guia-cli-run-wait.png)</Frame> */}
+</Step>
+<Step title="Suba o agente sem esperar">
+```bash
+agente=$(tyba run --cwd ~/projetos/loja -- 'claude "rode bun test e corrija o que falhar, sem mexer nos testes"')
+echo "$agente"
+```
+
+Sem `--wait`, o `run` imprime só o id do pane e volta. O `claude` começa o turno com o pedido que veio na linha. Ele roda livre, como o digitado: se pedir permissão, o pedido aparece no prompt dele e no Inbox, e quem responde é você.
+</Step>
+<Step title="Espere o turno do agente acabar">
+O `tyba wait` serve para comando de shell. Para um agente, quem diz que o turno acabou é o `tyba events`: espere a linha em que o agente do pane fica `idle` (o `parado` da saída de texto).
+
+```bash
+tyba events --json \
+  | jq --unbuffered -r --arg p "$agente" \
+      'select(.event == "agent" and .pane == $p and .agent.state == "idle") | .pane' \
+  | head -n 1
+```
+
+O `head -n 1` fecha a leitura na primeira linha que bate, e o `tyba events` sai com 0. Cada linha JSON leva `seq` e `revision`, para quem quiser conferir que não perdeu nenhuma.
+</Step>
+<Step title="Leia o que o agente respondeu">
+```bash
+tyba capture "$agente" --lines 60 --trim --unwrap
+```
+
+`--lines 60` fica com as últimas 60 linhas; `--trim` tira o vazio abaixo do cursor; `--unwrap` junta as linhas que o terminal quebrou só por largura, para um `grep` achar a frase inteira.
+</Step>
+<Step title="Mande o próximo pedido">
+```bash
+tyba send "$agente" 'agora rode bun run lint e corrija os avisos' \
+  --idempotency-key loja-lint-1
+```
+
+O `send` só entrega a um agente **parado esperando você** e espera até 10 segundos ele começar o turno. Com `--idempotency-key`, se o script repetir o mesmo pedido com a mesma chave (num retry depois de um timeout, por exemplo), em até 10 minutos, recebe a resposta da primeira vez e o texto não é digitado de novo.
+</Step>
+</Steps>
+
+## O script inteiro
+
+```bash title="~/projetos/loja/scripts/corrigir.sh"
+#!/usr/bin/env bash
+set -u
+loja=~/projetos/loja
+
+if tyba run --wait --cwd "$loja" -- 'bun test 2>&1 | tail -40'; then
+  echo "testes verdes, nada a corrigir"
+  exit 0
+fi
+
+agente=$(tyba run --cwd "$loja" --idempotency-key loja-fix-1 -- \
+  'claude "rode bun test e corrija o que falhar, sem mexer nos testes"') || exit 1
+
+tyba events --json \
+  | jq --unbuffered -r --arg p "$agente" \
+      'select(.event == "agent" and .pane == $p and .agent.state == "idle") | .pane' \
+  | head -n 1 > /dev/null
+
+tyba capture "$agente" --lines 60 --trim --unwrap
+
+tyba run --wait --cwd "$loja" -- 'bun test 2>&1 | tail -40'
+echo "depois da correção: $?"
+```
+
+Passe sempre `--cwd`: sem ele, a aba nova não herda a pasta de quem chamou. O `--idempotency-key` no segundo `run` garante que, se você rodar o script de novo nos 10 minutos seguintes, ele não sobe um segundo `claude`: recebe o pane do primeiro.
+
+## Códigos de saída
+
+O script decide pelo código. Os da CLI:
+
+| Código | Significado |
+| --- | --- |
+| 0 | ok |
+| 1 | falha, ou recusa do guarda-corpo |
+| 2 | uso inválido |
+| 3 | pane não encontrado ou ambíguo |
+| 4 | o TYBA não está aberto |
+| 124 | o prazo do `wait --for` acabou (o comando continua rodando) |
+| 130 | interrompido |
+
+No `run --wait` e no `wait`, o código é o do comando que rodou no pane.
+
+## O que a CLI recusa
+
+- **`run` e `send` passam pelo guarda-corpo.** `tyba run -- 'gh pr merge 42'` sai com 1 e a mensagem *"TYBA: merge de PR/MR por agente é recusado (guarda-corpo fixo do TYBA)…"*. O shell que o `run` abre nasce com o hook `pre-push` do TYBA: push para `main`/`master` é recusado.
+- **Uma linha só.** Quebra de linha, TAB ou caractere de controle no comando saem com 2.
+- **O `send` não aprova nada.** Agente trabalhando, num prompt de permissão ou num shell comum: o `send` recusa e diz por quê. Texto que começa com `!` ou `/`, ou que é só `exit`/`quit`, também.
+
+Ver [Guarda-corpo na prática](/pt-br/guias/guarda-corpo-na-pratica).
+
+## Deixar o próprio agente orquestrar
+
+O `claude` e o `codex` que rodam num pane do TYBA já sabem que a CLI existe e em que pane estão. Para eles saberem usar cada comando, instale a skill:
+
+```bash
+tyba skill install
+```
+
+Daí um pedido como *"rode os testes numa aba do TYBA e me diga o que falhou"* vira `tyba run --wait` sem você explicar.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="CLI do TYBA" icon="terminal" href="/pt-br/agente/cli">
+    Todos os comandos e opções.
+  </Card>
+  <Card title="Três agentes em paralelo" icon="git-branch" href="/pt-br/guias/tres-agentes-em-paralelo">
+    Agentes em worktrees, acompanhados pela tela.
+  </Card>
+</CardGroup>

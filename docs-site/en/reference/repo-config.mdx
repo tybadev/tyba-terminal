@@ -30,7 +30,7 @@ tags = ["dev"]
 | Field | What it does |
 | --- | --- |
 | `agent.default` | The agent preselected when opening a session in this repository |
-| `[[snippet]]` | Project snippets, which show up in the [snippets palette](/en/interface/command-palette#snippets) tagged `this repo` |
+| `[[snippet]]` | Project snippets, which show up in the [snippets palette](/en/interface/command-palette#snippets) tagged `from the repository` |
 
 ## `agent.default`
 
@@ -43,7 +43,7 @@ Any other value is **ignored silently**. Since Claude Code is already the defaul
 
 ## `[[snippet]]`
 
-Each snippet has `name` and `command`, and may have `description` and `tags`. Picking one in the palette puts the command on the line; nothing runs on its own.
+Each snippet has `name` and `command`, and may have `description` and `tags`. Up to 100 per repository count; the rest are ignored. Picking one in the palette puts the command on the line; nothing runs on its own.
 
 <Note>
 **`agent.env.allow` no longer does anything.** In the previous model, the agent only got a fixed baseline of variables and this list added more. Today the agent runs with your env (the pane shell's, or your login shell's when TYBA opens it), so the list is read and ignored.
@@ -78,7 +78,7 @@ This means a correct `.tyba/config.toml` **does not work on its own on a new mac
 
 ## A broken file is ignored, it doesn't take things down
 
-Unlike the [user config](/en/reference/user-config), a repository's `.tyba/config.toml` with invalid TOML **does not stop the session from starting**. It is simply ignored.
+A repository's `.tyba/config.toml` with invalid TOML **does not stop the session from starting**. It is simply ignored, without a warning. A broken [user config](/en/reference/user-config) doesn't lock anything up either, but it warns you.
 
 The asymmetry is intentional. The user config is yours — if it's broken, it's your mistake and you want to know now. The repository config may have come from anyone, and a malformed file in a cloned repository should not be able to lock up your tool.
 

@@ -30,8 +30,11 @@ La carpeta tiene que ser un repositorio git. Si no lo es, la creación falla con
 
 En el diálogo le das un **título de la task** (`fix del watcher`) y, si quieres, activas **Start an agent in this worktree** — [Claude Code, o Codex cuando el binario está en el `PATH`](/es/agente/claude-code-y-codex).
 
+{/* PRINT: worktree-dialogo — diálogo "New isolated worktree session" con el título de la task "fix del watcher", el toggle "Start an agent in this worktree" activado (Claude Code) y el bloque "This repo has a .tyba/setup.sh" con un script corto ficticio
+<Frame>![Diálogo de nueva sesión aislada en worktree, con agente y setup.sh](/images/v2/worktree-dialogo.png)</Frame> */}
+
 <Note>
-Una sesión de agente **exige** worktree: no hay forma de levantar un agente sin aislar. Si el spawn del agente falla, el worktree recién creado se elimina con él — no te quedas con una carpeta huérfana por culpa de un binario que no abrió.
+El worktree **no es requisito** del agente: este diálogo es solo el camino que ya levanta el agente dentro de un worktree nuevo. El `claude` o el `codex` que escribes en un pane, y el agente de una launch config sin **Isolate in a git worktree**, corren libres en la carpeta del workspace — ver [Claude Code y Codex](/es/agente/claude-code-y-codex). Si el spawn del agente falla, el worktree recién creado se elimina con él — no te quedas con una carpeta huérfana por culpa de un binario que no abrió.
 </Note>
 
 ## La branch
@@ -70,10 +73,10 @@ En una sesión **no aislada** no hay `base_sha` — TYBA usa `HEAD`, y el panel 
 
 ## Listar y abrir
 
-Cada sesión aislada es un workspace en la sidebar. Por ahí es como vuelves a ella, y es el `Review` de la sesión lo que abre el [panel de diff](/es/review/leer-el-diff) con el `base_sha..HEAD`.
+Cada sesión aislada es un workspace en la sidebar. Por ahí es como vuelves a ella, y es el *Review diff* de la sesión lo que abre la [revisión](/es/review/leer-el-diff) — la sección **Review** de la pantalla Git — con el `base_sha..HEAD`.
 
 <Note>
-**No existe un panel "Worktrees".** La vista de Workspace de arriba aparece deshabilitada, marcada como *Soon* — el botón sigue visible a propósito, porque quitarlo escondería la intención. Mientras tanto, un worktree se encuentra por su sesión.
+**No existe un panel "Worktrees".** El antiguo ítem Workspace de la barra lateral se volvió [Orbit](/es/orbit/vision-general), que no es una lista de worktrees. Un worktree se encuentra por su sesión.
 </Note>
 
 ## Eliminar
@@ -91,8 +94,8 @@ No hay deshacer. El worktree desaparece, la branch desaparece, y lo que no se co
 
 Dos cosas que el core rechaza, siempre:
 
-- **Worktree con una sesión corriendo** — *"close the session before removing"*.
-- **Worktree fuera de `~/.tyba/worktrees`** — *"worktree outside TYBA's managed directory"*. TYBA no borra una carpeta que no creó él.
+- **Worktree con una sesión corriendo** — *"The worktree has an active session: end it before removing."*
+- **Worktree fuera de `~/.tyba/worktrees`** — *"This worktree wasn't created by TYBA; remove it with git."* TYBA no borra una carpeta que no creó él.
 
 ## El gc de huérfanos
 
@@ -125,8 +128,8 @@ Si pasa las cinco, el worktree y su branch se eliminan, y sale una línea en el 
 - **Botón de gc.** No hay forma de pedir la limpieza; ocurre al abrir la app.
 - **Informe del gc en la interfaz.** Lo que se eliminó sale en el log del proceso, no en una pantalla.
 - **Eliminar un worktree fuera del flujo de entrega.** El diálogo posterior a la entrega es la puerta.
-- **Crear un worktree a partir de otra base.** La base es siempre el `HEAD` del repo en ese instante.
-- **Reaprovechar un worktree.** Cada sesión aislada crea el suyo.
+- **Elegir otra base al crear.** La base es siempre el `HEAD` del repo en ese instante. La excepción es el PR abierto en TYBA desde la pantalla Git (**Open in TYBA**): el worktree nace en el head del PR, en una branch `tyba/pr/<número>-<sufijo>`.
+- **Reaprovechar el worktree de otra sesión.** Cada sesión aislada crea el suyo; solo un pane de launch config con **Isolate in a git worktree** reusa su worktree cuando ya existe.
 
 ## Ver también
 

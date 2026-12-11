@@ -3477,6 +3477,10 @@ export const onSessionCommand = (
 ): Promise<UnlistenFn> =>
   listen<SessionCommand>(`session://command/${id}`, (e) => handler(e.payload));
 
+/** O estado do comando agora — o mesmo do `session://command`. `null` sem sessão. */
+export const sessionCommand = (id: SessionId) =>
+  invoke<SessionCommand | null>("session_command", { id });
+
 export interface SessionCwd {
   cwd: string;
   canonical: string;

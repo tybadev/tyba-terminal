@@ -20,11 +20,14 @@ import {
 
 import { DockerIcon } from "./icons/DockerIcon";
 import { GitIcon } from "./icons/GitIcon";
+import { ShellGlyph } from "./icons/ShellGlyph";
+import { agentGlyph } from "./icons/agentGlyph";
 
 import i18n from "../i18n";
 import { formatCombo, tabDigitCombo } from "@/lib/keys";
 import {
   leafSessions,
+  paneSession,
   type Session,
   type SessionCwd,
   type SessionId,
@@ -75,6 +78,8 @@ interface Props {
   onRestoreZoom?: (pane: PaneId) => void;
   /** O atalho de maximizar, para o tooltip da cápsula. */
   zoomCombo?: string;
+  /** O agente que roda numa sessão (`claude`, `codex`…), para o glifo do pane. */
+  agentOf?: (session: SessionId) => string | null;
 }
 
 /** A sessão no daemon de um host (R2) que a aba mostra, se for o caso. */
@@ -97,13 +102,14 @@ function containerSession(tab: Tab, sessions: Map<SessionId, Session>): Session 
   return null;
 }
 
-// Só os glifos que os mockups mostram: selo de linguagem no editor, docker
-// azul no container, git no diff/histórico e o glifo do agente. Terminal e as
-// demais abas são só texto (mockup Proposta) — `null` aqui.
-function tabIcon(
+// Selo de linguagem no editor, docker azul no container, git no
+// diff/histórico e, na aba de terminal, o glifo da barra lateral. As demais
+// abas (vistas como Conexões) são só texto — `null` aqui.
+export function tabIcon(
   tab: Tab,
   sessions: Map<SessionId, Session>,
   hostColors: Record<string, string | null>,
+  agentOf?: (session: SessionId) => string | null,
 ): React.ReactNode {
   // Sessão no daemon de um host (escolhas 1 e 2 do RemotoR2): o glifo de
   // servidor na cor do Host ao vivo, apagado fora do ar.
@@ -135,9 +141,52 @@ function tabIcon(
   if (content?.kind === "pr-list" || content?.kind === "pr") {
     return <GitPullRequest size={12} className="text-tyba-blue" />;
   }
-  // Aba de terminal (com ou sem agente) é só o nome, como no quadro Header;
-  // quem espera você ganha o ponto antes do nome.
+  // Aba de terminal (dono, 2026-12-11): um glifo por pane, o da barra
+  // lateral — o do agente que roda nele ou o de shell. Aba dividida empilha
+  // os glifos um à frente do outro, o do pane em foco na frente; trocar o
+  // foco reordena. O ponto de atenção pousa no canto do grupo.
+  if (tab.root && !tab.view) {
+    const glyphs = paneGlyphs(tab.root, agentOf, tab.active_pane);
+    if (glyphs.length === 1) return glyphs[0];
+    return (
+      <span className="flex items-center -space-x-1.5">
+        {glyphs.map((glyph, i) => (
+          <span
+            key={i}
+            className="relative grid size-[15px] place-items-center rounded-full bg-[var(--tyba-paper-solid)]"
+            style={{ zIndex: glyphs.length - i }}
+          >
+            {glyph}
+          </span>
+        ))}
+      </span>
+    );
+  }
   return null;
+}
+
+/** Até três panes: dividir mais que isso não cabe numa aba de 160px. */
+const MAX_GLYPHS = 3;
+
+/** Os glifos dos panes, o do pane em foco primeiro. */
+function paneGlyphs(
+  root: NonNullable<Tab["root"]>,
+  agentOf?: (session: SessionId) => string | null,
+  activePane?: Tab["active_pane"],
+): React.ReactNode[] {
+  const sessions = leafSessions(root);
+  const focused = activePane ? paneSession(root, activePane) : null;
+  const ordered = focused ? [focused, ...sessions.filter((sid) => sid !== focused)] : sessions;
+  return ordered
+    .slice(0, MAX_GLYPHS)
+    .map((sid) => {
+      const agent = agentOf?.(sid) ?? null;
+      return (
+        <span key={sid} className="flex">
+          {agent ? agentGlyph(agent, 13) : <ShellGlyph size={13} />}
+        </span>
+      );
+    });
 }
 
 /** O cwd da primeira sessão da aba que já tem um — o rótulo usa a pasta, o
@@ -198,6 +247,7 @@ export function TabBar({
   onDetach,
   onRestoreZoom,
   zoomCombo,
+  agentOf,
 }: Props) {
   const { t } = useTranslation();
   const byId = new Map(sessions.map((s) => [s.id, s]));
@@ -222,15 +272,41 @@ export function TabBar({
   const medir = useCallback(() => {
     const el = faixaRef.current;
     if (!el) return;
-    setBorda({ antes: temAntes(el), depois: temDepois(el) });
-    setMarca(filete(el));
+    // A largura do conteúdo vem da última aba, não do `scrollWidth`: o knob
+    // é absoluto e a mola dele passa da borda na animação — o navegador conta
+    // isso como transbordo, e o fade da direita acendia com tudo cabendo.
+    const ultima = el.lastElementChild as HTMLElement | null;
+    const fim = ultima ? ultima.offsetLeft + ultima.offsetWidth + 3 : el.clientWidth;
+    const faixa = { scrollLeft: el.scrollLeft, clientWidth: el.clientWidth, scrollWidth: fim };
+    const antes = temAntes(faixa);
+    const depois = temDepois(faixa);
+    setBorda((prev) => (prev.antes === antes && prev.depois === depois ? prev : { antes, depois }));
+    const next = filete(faixa);
+    setMarca((prev) =>
+      prev.esquerda === next.esquerda && prev.largura === next.largura ? prev : next,
+    );
   }, []);
+  // O conteúdo muda sem a faixa mudar de tamanho nem rolar — o rótulo chega
+  // depois, um pane fecha e a aba perde um glifo. Medir a cada render é barato
+  // (três leituras de layout) e o estado só muda quando a borda muda.
+  useLayoutEffect(medir);
 
   // O filete acende ao rolar e apaga sozinho. O mesmo filamento significa
   // "vivo" no topo da aba; deixá-lo aceso embaixo o tempo todo daria duas
   // leituras para a mesma luz.
+  // Fechar aba (⌘W) rola a faixa sem ninguém rolar: o conteúdo encolhe e o
+  // navegador puxa o scroll, e a faixa traz a nova ativa para a vista. O
+  // filete aceso ali é uma barra que aparece do nada; nesse intervalo, só mede.
+  const quietoAteRef = useRef(0);
+  const contagemRef = useRef(tabs.length);
+  useLayoutEffect(() => {
+    if (tabs.length < contagemRef.current) quietoAteRef.current = performance.now() + 600;
+    contagemRef.current = tabs.length;
+  }, [tabs.length]);
+
   const aoRolar = useCallback(() => {
     medir();
+    if (performance.now() < quietoAteRef.current) return;
     setRolando(true);
     window.clearTimeout(apagarRef.current);
     apagarRef.current = window.setTimeout(() => setRolando(false), 700);
@@ -301,7 +377,7 @@ export function TabBar({
         // Selo de "parou por sua causa" — decidido em `tabAttention` (testado);
         // aqui só se pinta, no mesmo desenho do ponto da barra lateral.
         const attention = attentionOf(tab);
-        const icon = tabIcon(tab, byId, hostColors);
+        const icon = tabIcon(tab, byId, hostColors, agentOf);
         const onHost = onDetach ? hostDaemonSession(tab, byId) : null;
         const pill = (
           <button
@@ -324,8 +400,8 @@ export function TabBar({
           >
             {icon ? (
               <span
-                className={`relative shrink-0 ${
-                  isActive ? "text-tyba-text-muted" : "text-tyba-text-faint"
+                className={`relative flex shrink-0 ${
+                  isActive ? "text-tyba-text" : "text-tyba-text-muted"
                 }`}
               >
                 {icon}
@@ -416,6 +492,19 @@ export function TabBar({
             {hiddenAttention && (
               <span aria-hidden className="size-1.5 rounded-full bg-tyba-amber" />
             )}
+            {/* Os glifos das escondidas, empilhados (dono, 2026-12-11). */}
+            <span aria-hidden className="flex items-center text-tyba-text-muted">
+              {hidden.slice(0, MAX_GLYPHS).map((tab) => {
+                const icon = tab.root && !tab.view
+                  ? paneGlyphs(tab.root, agentOf, tab.active_pane)[0]
+                  : tabIcon(tab, byId, hostColors, agentOf);
+                return icon ? (
+                  <span key={tab.id} className="flex">
+                    {icon}
+                  </span>
+                ) : null;
+              })}
+            </span>
             +{hidden.length}
             <CaretDown size={13} />
           </DropdownMenuTrigger>
@@ -426,18 +515,30 @@ export function TabBar({
             {hidden.map((tab) => {
               const attention = attentionOf(tab);
               const cwd = tabCwd(tab, cwds);
+              const icon = tabIcon(tab, byId, hostColors, agentOf);
               return (
                 <DropdownMenuItem
                   key={tab.id}
                   onSelect={() => onActivate(tab.id)}
                   className="gap-2.5 text-[13px]"
                 >
-                  <span
-                    aria-hidden
-                    className={`size-1.5 shrink-0 rounded-full ${
-                      attention ? attention.dotClass : "bg-tyba-text-faint"
-                    }`}
-                  />
+                  {icon ? (
+                    <span aria-hidden className="relative flex shrink-0 text-tyba-text-muted">
+                      {icon}
+                      {attention && (
+                        <span
+                          className={`absolute -right-0.5 -top-0.5 size-1.5 rounded-full ${attention.dotClass}`}
+                        />
+                      )}
+                    </span>
+                  ) : (
+                    <span
+                      aria-hidden
+                      className={`size-1.5 shrink-0 rounded-full ${
+                        attention ? attention.dotClass : "bg-tyba-text-faint"
+                      }`}
+                    />
+                  )}
                   {attention && <span className="sr-only">{t(attention.labelKey)}</span>}
                   <span className="min-w-0 flex-1 truncate">{tabLabel(tab, byId, cwds)}</span>
                   {cwd && (

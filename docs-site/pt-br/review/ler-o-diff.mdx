@@ -10,8 +10,8 @@ Isso é o que faz a revisão funcionar antes de existir PR — que é justamente
 ## Como abrir
 
 <CardGroup cols={3}>
-  <Card title="Ícone de git" icon="git-branch">
-    No cabeçalho, quando a sessão ativa está num repositório.
+  <Card title="Tela Git → Revisar" icon="git-branch">
+    O ícone de git no cabeçalho abre a tela Git; a seção **Revisar** é esta revisão. Só existe em sessão com worktree.
   </Card>
   <Card title="Chips da toolbar" icon="square-dashed">
     *Alterações não commitadas* ou *Revisar diff do worktree*.
@@ -21,10 +21,13 @@ Isso é o que faz a revisão funcionar antes de existir PR — que é justamente
   </Card>
 </CardGroup>
 
-Ele abre como **side view do workspace**: um painel ao lado da coluna de abas, com divisor arrastável e botão de expandir. A mecânica está em [O side view](/pt-br/interface/abas-e-workspaces#o-side-view).
+Os três caminhos levam ao mesmo lugar: a **tela Git**, que desliza da direita por cima das abas (ver [O painel lateral](/pt-br/interface/abas-e-workspaces#o-painel-lateral)), aberta na seção **Revisar**. Sessão sem worktree não tem essa seção: ali o chip abre a tela Git em **Alterações**.
+
+{/* PRINT: revisao-diff — tela Git na seção Revisar numa sessão com worktree fictícia: chip "base a3f19c0 ‥ HEAD", timeline com 3 commits fictícios, seções Commitado/Staged/Mudanças, um arquivo aberto em Unificado e a barra de commit no rodapé
+<Frame>![Painel de revisão com a timeline de commits, o resumo por arquivo e um hunk aberto](/images/v2/revisao-diff.png)</Frame> */}
 
 <Note>
-**Não existe aba de diff.** Existiu, e ao carregar um layout antigo as abas de diff simplesmente somem. Hoje o diff é side view — um por workspace.
+**Não existe aba de diff.** Existiu, e ao carregar um layout antigo as abas de diff simplesmente somem. Hoje a revisão é a seção Revisar da tela Git — uma por workspace.
 </Note>
 
 ## O que você vê
@@ -92,8 +95,8 @@ Tirar do stage um arquivo renomeado tira o par inteiro (o path antigo junto), se
 
 | | |
 | --- | --- |
-| **Stage por hunk ou por linha** | Não existe. O core recebe `paths` — a unidade é o **arquivo**, ou a seção inteira. |
-| **Diff em aba própria** | Não existe mais. Só side view. |
+| **Stage por hunk ou por linha** | Não existe neste painel. O core recebe `paths` — a unidade é o **arquivo**, ou a seção inteira. Por trecho, só na seção **Alterações** da tela Git. |
+| **Diff em aba própria** | Não existe mais. É a tela Git. |
 | **Diff vindo do GitHub** | Não existe. Só git local. |
 | **Ignorar whitespace / mudar contexto** | Não existe. O `git diff` roda sem opções de apresentação. |
 

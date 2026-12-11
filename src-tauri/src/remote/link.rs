@@ -1229,8 +1229,12 @@ mod tests {
             if screen.contains(want) {
                 return screen;
             }
+            // Generoso: cada passo destes testes sobe vários processos (git,
+            // hooks, python, `tyba-ptyd`), e no runner macOS (3 núcleos, 12
+            // threads de teste) 10 s não bastavam. Só custa no teste que já
+            // falharia.
             assert!(
-                started.elapsed() < Duration::from_secs(10),
+                started.elapsed() < Duration::from_secs(60),
                 "sem {want:?} na tela: {screen:?}"
             );
             std::thread::sleep(Duration::from_millis(20));

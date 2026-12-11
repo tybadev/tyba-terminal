@@ -1,6 +1,6 @@
 ---
 title: "Modo claro e escuro"
-description: "Dois slots, um modo — e por que clicar num tema claro te joga no claro."
+description: "Dois slots, um modo — e por que escolher um tema claro pela paleta te joga no claro."
 ---
 
 O TYBA não tem "um tema ativo". Ele tem **dois slots** — um tema para o escuro, um tema para o claro — e um **modo** que decide qual dos dois está na tela agora.
@@ -20,37 +20,46 @@ Um tema só entra no slot da própria base. Um tema de base `dark` nunca ocupa o
 
 ## O modo
 
-**Configurações → Aparência → Modo de cor** (`⌘,` no macOS, `Ctrl+,` no Windows e Linux). Três opções:
+**Configurações → Aparência** (`⌘,` no macOS, `Ctrl+,` no Windows e Linux), no seletor **Modo de cor** ao lado do título. Três opções:
 
 | Modo | O que faz |
 | --- | --- |
-| **Escuro** (padrão) | Sempre o slot escuro. |
 | **Claro** | Sempre o slot claro. |
-| **Sistema** | Segue o `prefers-color-scheme` do sistema operacional. |
+| **Escuro** (padrão) | Sempre o slot escuro. |
+| **Sistema** | Segue o claro e o escuro do sistema operacional. |
 
-No **Sistema**, a troca é ao vivo: o sistema operacional virou para o claro ao anoitecer, o TYBA vira junto — sem reiniciar, sem reabrir a janela.
+No **Sistema**, a troca é ao vivo: o sistema operacional virou para o claro ao amanhecer, o TYBA vira junto — sem reiniciar, sem reabrir a janela.
 
 Também dá pela [paleta de comandos](/pt-br/interface/paleta-de-comandos) (`⌘P` / `Ctrl+Shift+P`), no grupo **Tema**: *Mudar tema para Escuro / Claro / Sistema*. A paleta só oferece os dois modos que você **não** está usando.
 
-## Clicar num tema de outra base muda o modo junto
+## Escolher o tema de cada slot
+
+Abaixo do seletor, a Aparência mostra um terminal de verdade pintado com o tema, e embaixo dele os temas daquela base como pílulas. Passar o mouse numa pílula **pré-visualiza** o app inteiro; clicar grava o tema no slot.
+
+- **No Claro ou no Escuro**, aparece um terminal só — o do modo em uso — e só os temas dessa base. Escolher ali troca o slot e não mexe no modo.
+- **No Sistema**, aparecem os dois terminais lado a lado, **Claro** e **Escuro**. Clique num deles para escolher qual slot as pílulas vão trocar.
+
+{/* PRINT: aparencia-temas — Configurações → Aparência com Modo de cor em Sistema, os dois terminais lado a lado (Claro com GitHub, Escuro com Dracula, este selecionado), as pílulas dos temas escuros e a pílula "Importar do VS Code"; prompt fictício em ~/projetos/api
+<Frame>![Aparência: modo e temas](/images/v2/aparencia-temas.png)</Frame> */}
 
 <Warning>
-**Escolher um tema faz duas coisas.** Ele vai para o slot da base dele — e, se essa base não for a que está na tela, o **modo muda para segui-lo**.
+**Pela paleta de comandos, escolher um tema muda o modo junto.** *Usar tema X* põe o tema no slot da base dele — e, se essa base não for a que está na tela, o **modo muda para segui-lo**.
 </Warning>
 
-Você está no escuro, clica em **GitHub Light**. O TYBA grava GitHub Light no slot claro **e passa o modo para Claro**. Não tem como "guardar um tema claro para depois" pelo clique — clicar é usar.
-
-Isso vale inclusive saindo do **Sistema**: se você está em Sistema (com o SO no escuro) e clica num tema claro, o modo deixa de ser Sistema e vira Claro fixo. Para voltar a seguir o sistema, escolha **Sistema** de novo no Modo de cor.
-
-O caminho inverso é indolor: no escuro, clicar num tema escuro só troca o slot. O modo não se mexe.
+Você está no escuro e escolhe *Usar tema GitHub Light* na paleta. O TYBA grava GitHub Light no slot claro **e passa o modo para Claro**. Isso vale inclusive saindo do **Sistema**: o modo deixa de ser Sistema e vira Claro fixo. Para voltar a seguir o sistema, escolha **Sistema** de novo no Modo de cor.
 
 ## O que fica gravado
 
-O modo e os dois slots ficam no banco do TYBA (`tyba.db`), não em arquivo de texto. Fechou e abriu, tudo volta como estava.
+O modo e os dois slots ficam em `~/.tyba/config.toml`, na seção `[theme]`:
 
-<Note>
-Há um cache no navegador embutido, mas ele existe só para o app não piscar branco por um quadro no arranque. Quem manda é o banco.
-</Note>
+```toml
+[theme]
+mode = "system"   # "dark", "light" ou "system"
+dark = "dracula"
+light = "github-light"
+```
+
+Fechou e abriu, tudo volta como estava. Editar o arquivo à mão também vale, e o app acompanha a mudança sem reiniciar.
 
 ## O que não existe
 

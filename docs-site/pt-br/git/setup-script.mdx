@@ -20,11 +20,14 @@ Uma vez, na criação do worktree, logo depois do `git worktree add` e antes de 
 
 - **`cwd` é o worktree**, não o repo principal.
 - Roda numa thread de fundo. **Nunca bloqueia a criação da sessão.**
-- O resultado aparece num aviso: sucesso some sozinho; falha fica na tela com o código de saída, os últimos 400 caracteres da saída (com segredos mascarados) e o botão **Copiar saída**. O worktree continua de pé e a sessão segue.
+- O resultado aparece num aviso: sucesso (*"setup.sh rodou em …"*) some sozinho; falha fica na tela com o código de saída, os últimos 400 caracteres da saída (com segredos mascarados) e o botão **Copiar saída**. O worktree continua de pé e a sessão segue.
 
 <Note>
 Sem `.tyba/setup.sh` no worktree, nada acontece — nenhum aviso, nenhum erro. Não ter script é o normal.
 </Note>
+
+{/* PRINT: setup-toast — toast de falha "setup.sh falhou em tyba/fix-do-watcher-a3f19c02 (saída 1)" com o fim da saída fictícia e o botão "Copiar saída"
+<Frame>![Aviso de falha do setup.sh com a saída e o botão de copiar](/images/v2/setup-toast.png)</Frame> */}
 
 ## Um script novo não vale nada até você aprovar
 
@@ -65,7 +68,7 @@ O script é código do repo, não seu. Ele não herda o seu shell. O ambiente é
 
 | Variável | De onde vem |
 | --- | --- |
-| `HOME` `USER` `LANG` `TMPDIR` `SHELL` | do seu ambiente, quando existem |
+| `HOME` `USER` `LANG` `TMPDIR` `SHELL` `TERM` `COLORTERM` | do seu ambiente, quando existem |
 | `PATH` | do seu **shell de login** — não do processo do app |
 | `TYBA_WORKTREE` | caminho absoluto do worktree recém-criado |
 
@@ -109,6 +112,8 @@ Nada limpa o que o script criou. O banco do exemplo continua lá depois que o wo
 ## Editou o script? Commite
 
 O diálogo mostra e carimba o `.tyba/setup.sh` **commitado no HEAD** — o mesmo blob de que o worktree nasce, então o que você aprova é byte a byte o que roda. Mudança não commitada não aparece no diálogo e não roda: commite antes de criar o worktree.
+
+Um `.tyba/setup.sh` versionado como **link simbólico** conta como ausente: não aparece no diálogo e não roda. O diálogo mostraria o alvo do link, não um script.
 
 ## O que não existe
 

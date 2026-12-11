@@ -22,7 +22,7 @@ Solo existe cuando hay algo staged o modificado. Si desapareció, es porque el w
 Al commit solo entra lo que está staged — es `git commit -m` puro. Un mensaje vacío se rechaza antes de tocar git.
 
 <Note>
-**No existe** amend, ni commit firmado por opción, ni `--no-verify`, ni mensaje de varias líneas: el campo es de una sola línea.
+**No existe** amend, ni commit firmado por opción, ni `--no-verify`, ni mensaje de varias líneas: el campo es de una sola línea. (La sección **Changes** de la pantalla Git tiene su propia barra de commit, con amend.)
 </Note>
 
 ## Sugerir el mensaje
@@ -43,7 +43,7 @@ El botón `✦` al lado del campo manda el **diff staged** a un agente headless 
   </Tab>
 </Tabs>
 
-El prompt pide una sola línea, en **conventional commits** (`tipo(alcance): resumen`), en portugués. De la respuesta, TYBA se queda con la primera línea no vacía y le quita las comillas y las comillas invertidas de alrededor — si al agente le da por explicarse, la explicación se tira.
+El prompt pide una sola línea, en **conventional commits** (`tipo(alcance): resumen`), en el idioma de la interfaz: portugués con la UI en portugués, inglés con cualquier otro. De la respuesta, TYBA se queda con la primera línea no vacía y le quita las comillas y las comillas invertidas de alrededor — si al agente le da por explicarse, la explicación se tira.
 
 | Detalle | Valor |
 | --- | --- |
@@ -89,7 +89,7 @@ Del lado del agente vale lo mismo: un `git push origin main` hecho por él se [r
 | --- | --- |
 | **Force push** | No existe. Ni opción, ni casilla. |
 | **Elegir remote** | No existe. Es `origin`. |
-| **Pull / rebase en el panel** | No existe. Hay `fetch` en el selector de branch, y ya. |
+| **Pull / rebase en el panel** | No existe. Hay `fetch` en el selector de branch, y ya. Fetch, pull (solo fast-forward) y push con confirmación están en el encabezado de la pantalla Git. |
 | **Push sin haber commiteado** | El botón ni aparece. |
 
 ## Ver también

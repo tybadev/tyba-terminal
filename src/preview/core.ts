@@ -431,6 +431,7 @@ const handlers: Record<string, Handler> = {
   agent_stop_turn: () => null,
   session_mark_seen: () => null,
   session_blocks: ({ id }) => BLOCKS[String(id)] ?? [],
+  session_command: () => null,
   session_prompt_mode: ({ id }) => isShell(id) && !state.booting.includes(String(id)),
   session_hook_expected: ({ id }) => isShell(id),
   session_shell_boot: ({ id }) =>

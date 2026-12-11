@@ -27,13 +27,14 @@ TYBA reads what the agent does and shows it in the session:
 
 | State | What it means |
 | --- | --- |
-| **in progress** | working |
-| **waiting** | stopped at a permission request or a question: it needs you |
-| **done** | finished its turn |
+| **running** | working (on the agents board, **in progress**) |
+| **needs permission** | stopped at the agent's permission prompt: it needs you |
+| **waiting for you** | stopped at a question, waiting for your answer |
+| **finished** | finished its turn |
 
 When the agent needs you, the pane gets the notice, the **Inbox** gets an item and the system shows a notification. **Go** takes you to the pane; you answer in the agent's prompt. Observing never blocks the agent.
 
-Along with that: the [subagents](/en/agent/subagents) it opened, the conversation history and the [prompt queue](/en/agent/composer).
+Along with that: the [subagents](/en/agent/subagents) it opened, the conversation history, the [prompt queue](/en/agent/subagents#the-queue) and each turn's summary.
 
 ## 4. See what changed
 

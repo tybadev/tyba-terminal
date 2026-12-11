@@ -20,11 +20,14 @@ Una vez, en la creación del worktree, justo después del `git worktree add` y a
 
 - **El `cwd` es el worktree**, no el repo principal.
 - Corre en un hilo de fondo. **Nunca bloquea la creación de la sesión.**
-- El resultado aparece en un aviso: el éxito se va solo; un fallo queda en pantalla con el código de salida, los últimos 400 caracteres de la salida (con secretos enmascarados) y el botón **Copy output**. El worktree sigue en pie y la sesión sigue.
+- El resultado aparece en un aviso: el éxito (*"setup.sh ran in …"*) se va solo; un fallo queda en pantalla con el código de salida, los últimos 400 caracteres de la salida (con secretos enmascarados) y el botón **Copy output**. El worktree sigue en pie y la sesión sigue.
 
 <Note>
 Sin `.tyba/setup.sh` en el worktree, no pasa nada — ningún aviso, ningún error. No tener script es lo normal.
 </Note>
+
+{/* PRINT: setup-toast — toast de fallo "setup.sh failed in tyba/fix-del-watcher-a3f19c02 (exit 1)" con el final de una salida ficticia y el botón "Copy output"
+<Frame>![Aviso de fallo del setup.sh con la salida y el botón de copiar](/images/v2/setup-toast.png)</Frame> */}
 
 ## Un script nuevo no vale nada hasta que lo apruebes
 
@@ -65,7 +68,7 @@ El script es código del repo, no tuyo. No hereda tu shell. El entorno se monta 
 
 | Variable | De dónde viene |
 | --- | --- |
-| `HOME` `USER` `LANG` `TMPDIR` `SHELL` | de tu entorno, cuando existen |
+| `HOME` `USER` `LANG` `TMPDIR` `SHELL` `TERM` `COLORTERM` | de tu entorno, cuando existen |
 | `PATH` | de tu **shell de login** — no del proceso de la app |
 | `TYBA_WORKTREE` | ruta absoluta del worktree recién creado |
 
@@ -109,6 +112,8 @@ Nada limpia lo que el script creó. La base de datos del ejemplo sigue ahí desp
 ## ¿Editaste el script? Commitea
 
 El diálogo muestra y sella el `.tyba/setup.sh` **commiteado en HEAD** — el mismo blob del que nace el worktree, así que lo que apruebas es byte a byte lo que corre. Un cambio sin commitear no aparece en el diálogo y no corre: commitea antes de crear el worktree.
+
+Un `.tyba/setup.sh` versionado como **enlace simbólico** cuenta como ausente: no aparece en el diálogo y no corre. El diálogo mostraría el destino del enlace, no un script.
 
 ## Qué no existe
 

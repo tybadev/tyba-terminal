@@ -15,7 +15,7 @@ description: "Duas camadas que parecem uma só — e o que cada uma deixa você 
 O workspace é o projeto: uma pasta, uma cor, um grupo, um lugar na sidebar. A aba é uma vista **dentro** dele.
 
 <Warning>
-**A interface chama workspace de "sessão".** *Renomear sessão*, *Opções da sessão*, *Buscar sessão…* — tudo isso age no workspace. Veja o [tour da interface](/pt-br/tour-da-interface).
+**A interface chama workspace de "sessão".** *Opções da sessão*, *Encerrar sessão*, *Buscar sessão…* — tudo isso age no workspace. Veja o [tour da interface](/pt-br/tour-da-interface).
 </Warning>
 
 ## Abas
@@ -106,24 +106,27 @@ Com muitos workspaces abertos, a [paleta de sessões](/pt-br/interface/paleta-de
 
 Botão direito num workspace da sidebar — ou o `⋯` que aparece no hover (*Opções da sessão*):
 
+{/* PRINT: menu-da-sessao — menu ⋯ de uma sessão da sidebar aberto, submenu Cor e grupo à vista com a grade de cores e dois grupos fictícios ("cliente-a", "pessoal")
+<Frame>![Menu da sessão na sidebar](/images/v2/menu-da-sessao.png)</Frame> */}
+
 | Item | O que faz |
 | --- | --- |
-| **Renomear sessão** | Abre um diálogo. Renomear **trava** o nome: ele para de seguir a pasta. |
-| **Revisar diff** | Só quando a sessão tem worktree. Abre o [side view](#o-side-view). |
-| **Agrupar em…** | Submenu com os grupos que existem, mais *Novo grupo…*. Escolher o grupo atual desagrupa. |
-| **Remover do grupo** | Só quando já está num grupo. |
+| **Renomear** | Abre um diálogo. Renomear **trava** o nome: ele para de seguir a pasta. |
+| **Cor e grupo** | Submenu: **Cor** (uma grade de cores mais *Sem cor*) e **Mover para grupo** (os grupos que existem, mais *Novo grupo…*). Escolher o grupo atual tira dele. |
+| **Tirar do grupo** | Só quando já está num grupo. |
+| **Dividir à direita** | Só no workspace que está na tela: divide o painel ativo. |
 | **Copiar branch** | Só quando a branch é conhecida. |
-| **Copiar diretório** | Só quando o workspace tem pasta. |
-| **Cores** | Uma fileira de 7 cores mais *Sem cor*. |
+| **Copiar pasta** | Só quando o workspace tem pasta. |
 | **Mostrar / Ocultar detalhes** | Sobrescreve a preferência global, só para este workspace. |
+| **Revisar diff** | Só quando a sessão tem worktree. Abre a tela de Git na seção Revisar. |
 | **Encerrar sessão** | Em vermelho. Fecha o workspace. |
 
 <Warning>
-**Encerrar sessão não pergunta nada.** Não há diálogo de confirmação e não há desfazer.
+**Encerrar sessão só pergunta quando há um agente rodando** (a mesma confirmação de fechar a aba). Shell comum fecha direto, sem desfazer.
 </Warning>
 
 <Note>
-O workspace de **Configurações** não tem menu de contexto nem preview.
+Os workspaces das vistas especiais (Configurações, Conexões SSH, Estatísticas, o quadro de Agentes) não têm menu de contexto nem preview.
 </Note>
 
 ### Cor e grupo
@@ -132,39 +135,38 @@ Cor e grupo são só do workspace — a aba não herda nem tem os seus. A cor ap
 
 Criar grupo é digitar um nome que ainda não existe em *Novo grupo…*. **Nome vazio remove do grupo.**
 
-## O side view
+## O painel lateral
 
-Um painel que vive **ao lado da coluna de abas** — não dentro de uma aba. Hoje ele serve para uma coisa só: **o diff de uma sessão**.
+Um painel por workspace que abre **por cima das abas**, deslizando da direita — não dentro de uma aba. Quem ocupa esse lugar:
 
-Abre por:
-
-- O botão **Ver alterações** no cabeçalho.
-- **Revisar diff** no menu de contexto do workspace.
-- Os chips **Alterações não commitadas** e **Revisar diff do worktree**.
-
-Arraste o divisor para mudar a proporção — travada entre 10% e 90%, igual aos painéis. O botão de expandir (*Expandir diff*) esconde a coluna do terminal; *Voltar ao split* traz de volta.
-
-Enquanto está aberto, o workspace ganha uma linha filha na sidebar com o título da sessão e um `X` (*Fechar diff*). O `X` do próprio diff é *Fechar revisão*.
+| Painel | Como abre |
+| --- | --- |
+| **Git** (Alterações, Turno, Revisar, Histórico, Pull requests e CI) | Ícone de Git no cabeçalho, *Revisar diff* no menu da sessão, o chip **Alterações não commitadas** |
+| **Arquivos** | Ícone no cabeçalho, ou `⌘⇧E` / `Ctrl+Shift+E` |
+| **Histórico** de comandos | Ícone no cabeçalho |
+| **Docker** | Ícone no cabeçalho (só com Docker) |
+| **Serviços e portas** | Ícone no cabeçalho |
+| **Agentes** (a fila de quem espera) | O rótulo *Agentes* na sidebar, ou `⌘⇧A` / `Ctrl+Alt+Shift+A` |
+| O detalhe de um **subagente** | Clicar num subagente na gaveta da sessão |
 
 <Note>
-É **um por workspace**. Abrir o diff de outra sessão troca o que está ali.
+É **um por workspace**. Abrir outro troca o que está ali; os que pertencem a uma sessão fecham quando ela termina.
 </Note>
 
 ## Vistas especiais
 
-Algumas abas não têm painéis nem terminal — ocupam a aba inteira:
+Algumas telas não têm painéis nem terminal — ocupam um workspace próprio, que aparece na sidebar:
 
 | Vista | Como abre |
 | --- | --- |
-| **Configurações** | Engrenagem na sidebar, menu da conta, paleta, ou `⌘,` / `Ctrl+,` |
-| **Conexões SSH** | Botão no rodapé da sidebar |
-| **Containers** | Ícone do Docker no cabeçalho |
+| **Configurações** | Menu da conta (o avatar no cabeçalho), paleta, ou `⌘,` / `Ctrl+,` |
+| **Conexões SSH** | Item fixo no topo da sidebar |
+| **Estatísticas de agentes** | Paleta |
+| **Agentes** (o [quadro de agentes](/pt-br/agente/quadro-de-agentes)) | Paleta |
 
-Na vista de Configurações e na de Conexões, a **barra de abas some**.
+Nessas vistas, a **barra de abas some**.
 
-<Note>
-Containers vive num workspace próprio, de tipo `docker` — ele não se mistura com os seus.
-</Note>
+Também abrem como aba, dentro do workspace da sessão: um arquivo no [editor](/pt-br/arquivos/edicao), e os logs ou o shell de um container (`nome · logs`, `nome · shell`).
 
 ## Workspaces de SSH
 
@@ -183,8 +185,6 @@ Veja [hosts e grupos](/pt-br/ssh/hosts-e-grupos).
 | **Renomear aba** | Não existe. O modelo tem um campo de título, mas **nenhuma parte da interface escreve nele**. O rótulo vem da pasta. |
 | **Reordenar aba** | Não existe. Não há arraste nem comando. |
 | **Menu de contexto na aba** | Não existe. Botão direito numa aba não faz nada. |
-| **Vista de Workspace / Worktrees** | Desligada, marcada **Em breve** — no cabeçalho e na sidebar. |
-| **Side view que não seja diff** | Não existe. Só diff. |
 
 <Note>
 Quer nome próprio? **Renomeie o workspace.** É a única camada que aceita nome seu.

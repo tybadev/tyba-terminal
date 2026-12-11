@@ -60,17 +60,24 @@ Botón derecho en la terminal:
 
 | Ítem | Qué hace |
 | --- | --- |
+| **Copy link** | Solo aparece con el clic encima de un link. Copia la URL sin abrirla. |
 | **Copy selection** | Texto plano. |
 | **Copy as Markdown** | Lo mismo, entre ```` ``` ````. |
 | **Paste** | Pasa por la [comprobación de pegado](/es/terminal/pegar-con-seguridad). |
 | **Search in terminal** | Abre la [búsqueda](/es/terminal/busqueda). |
+| **Maximize pane** / **Swap with neighbor** / **Move to another tab** | Solo con la pestaña dividida. Los mismos gestos del [split](/es/interfaz/division-de-paneles). |
 | **Split right** / **Split down** | Igual que los atajos de [split](/es/interfaz/division-de-paneles). |
 
 Los dos ítems de copia quedan deshabilitados sin selección.
 
+{/* PRINT: terminal-menu-de-contexto — menú contextual abierto sobre un link en un pane de una pestaña dividida, con Copy link arriba y los ítems de pane visibles; output ficticio de `bun run dev` en ~/proyectos/api con http://localhost:3000
+<Frame>![Menú contextual de la terminal](/images/v2/terminal-menu-de-contexto.png)</Frame> */}
+
 ## Links clicables
 
-Las URL del output se vuelven links. Al hacer clic se abren **en tu navegador por defecto**, no dentro de TYBA.
+Las URL del output se vuelven links. **`⌘`+clic** (`Ctrl`+clic en Windows y Linux) las abre **en tu navegador por defecto**, no dentro de TYBA. Un clic simple no abre nada: sigue siendo selección. Al pasar el mouse aparece la pista.
+
+Las rutas de archivo también se vuelven links — `src/app.tsx`, `./lib/db.rs:12`. El mismo `⌘`+clic abre el archivo en la [pantalla de Archivos](/es/archivos/panel), ya en la línea. Para apagarlo, usa **Settings → Integrations → Editor → ⌘-click opens inside TYBA** (`Ctrl-click` fuera de macOS).
 
 <Warning>
 Solo abren `http://` y `https://`. Cualquier otro esquema — `file:`, `javascript:`, un protocolo custom que alguien plantó en el output — se **ignora en silencio**. Una URL con credenciales embebidas (`https://user:password@host`) tampoco abre.
@@ -90,18 +97,21 @@ La terminal usa la tabla de anchos de **Unicode 11**: los emoji y los caracteres
 
 ## Fuente
 
-**Settings → Appearance → Font.** Solo el **tamaño** de la terminal es configurable: `11`, `12`, `13`, `14`, `15` o `16` px. El valor por defecto es `13`.
+**Settings → Appearance → Text.** Tres filas valen para la terminal (y para los [bloques](/es/terminal/bloques-de-comando), que usan la misma métrica):
+
+| Fila | Opciones |
+| --- | --- |
+| **Font** | **JetBrains Mono** (por defecto) o **System mono**. |
+| **Size** | **Small** (12px), **Medium** (13px, por defecto) o **Large** (15px). |
+| **Line height** | De `1.0` (por defecto) a `1.4`. |
+
+El cambio es inmediato en todos los paneles abiertos. En el archivo `~/.tyba/config.toml`, la sección `[font]` acepta `terminal` (`"jetbrains"` o `"system"`), `terminal_size` (10 a 20) y `terminal_line_height` (100 a 160, en % de la fuente).
 
 <Note>
-El otro selector de esa misma fila (**JetBrains Mono** / **Space Grotesk**) es la fuente de la **interfaz** — sidebar, menús, diálogos. No toca la terminal.
+En la misma sección, **Interface font** (**JetBrains Mono** / **Space Grotesk**) e **Interface scale** (100%, 110%, 125%) son de la ventana entera — sidebar, menús, diálogos. La fuente de la interfaz no toca la terminal; la escala agranda todo, terminal incluida.
 </Note>
 
-La familia de la terminal es fija, en este orden:
-
-```
-"JetBrains Mono", "Symbols Nerd Font Mono", "Fira Code",
-ui-monospace, SFMono-Regular, Menlo, monospace
-```
+Detrás de la fuente elegida viene siempre **Symbols Nerd Font Mono**, para los glifos del prompt, y la monoespaciada del sistema al final de la cadena.
 
 ## Lo que no existe
 
@@ -111,15 +121,15 @@ ui-monospace, SFMono-Regular, Menlo, monospace
 | **Estilo de cursor** | Siempre bloque parpadeando. No se puede cambiar la forma ni **apagar el parpadeo**. |
 | **Opacidad / transparencia de la ventana** | No existe. |
 | **Toggle de ligaduras** | No existe. Lo que haga la fuente, queda. |
-| **Notificación sonora / bell** | No hay toggle. Las notificaciones nativas, justo abajo, son otra cosa. |
+| **Bell de la terminal** | No hay toggle. El sonido de las notificaciones, justo abajo, es otra cosa. |
 | **Shell por defecto configurable** | No hay campo. TYBA usa el `$SHELL` del sistema. |
 
 ## Notificaciones
 
-No lo confundas con el bell: TYBA dispara una **notificación nativa del sistema** cuando una sesión de agente termina el turno o queda esperando que respondas.
+No lo confundas con el bell: TYBA dispara una **notificación nativa del sistema** cuando una sesión de agente termina el turno o queda esperando que respondas. Cuándo avisar y qué sonido tocar están en **Settings → Notifications**.
 
 <Note>
-Solo se disparan con la **ventana de TYBA fuera de foco**. Si estás mirando la app, no te avisa de lo que está delante de ti. Y el cuerpo de la notificación pasa por redacción — los secretos que aparecieron en el output no se filtran al centro de notificaciones del sistema.
+Se queda callada cuando la **ventana de TYBA está en foco y estás mirando esa sesión** — no te avisa de lo que está delante de ti. Con el foco en otra sesión o en otra app, el aviso sale. Y el cuerpo de la notificación pasa por redacción — los secretos que aparecieron en el output no se filtran al centro de notificaciones del sistema.
 </Note>
 
 ## Ver también

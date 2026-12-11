@@ -176,10 +176,14 @@ struct ScreenState {
     /// Aberto pelo mesmo `633;P` que atualiza o campo acima — ver
     /// [`LineEditorGate`].
     line_editor: Arc<LineEditorGate>,
-    /// O shell está no `PS2` — o último `CommandState` anunciado. Guardado para
-    /// a linha do TYBA consultar: na continuação o texto é o RESTO de um
-    /// comando, e julgá-lo sozinho como "pela metade" prenderia o usuário.
-    continuation: bool,
+    /// O último `CommandState` anunciado, guardado para poder ser CONSULTADO:
+    /// evento só é entregue a quem já estava ouvindo. O religar do daemon (D4)
+    /// refaz o comando em curso no boot, antes de o front assinar — sem a
+    /// consulta o pane do `claude` aberto voltava como shell ocioso. A linha
+    /// do TYBA também lê o `continuation` daqui: na continuação o texto é o
+    /// RESTO de um comando, e julgá-lo sozinho como "pela metade" prenderia o
+    /// usuário.
+    command: SessionCommandPayload,
     /// Cópia de [`capture::CaptureMachine::ready_at_prompt`] depois de cada
     /// chunk: a máquina mora na thread de leitura, e quem pergunta é o pool.
     prompt_ready: bool,
@@ -199,7 +203,7 @@ impl ScreenState {
             hook_expected: false,
             boot: None,
             line_editor: Arc::new(LineEditorGate::default()),
-            continuation: false,
+            command: SessionCommandPayload::default(),
             prompt_ready: false,
             last_exit_code: None,
         }
@@ -1371,7 +1375,7 @@ fn apply_screen(state: &mut ScreenState, chunk: &[u8], actions: &[capture::Actio
                 state.prompt_mode = *on;
                 state.line_editor.mark_open();
             }
-            capture::Action::CommandState(command) => state.continuation = command.continuation,
+            capture::Action::CommandState(command) => state.command = command.clone(),
             capture::Action::Finalize(block) => state.last_exit_code = block.exit_code,
             _ => {}
         }
@@ -3420,7 +3424,7 @@ impl PtyPool {
         let (ready, continuing) = {
             let screen = self.screen_of(id)?;
             let state = screen.lock();
-            (state.prompt_ready, state.continuation)
+            (state.prompt_ready, state.command.continuation)
         };
         Some(ready && u32::try_from(foreground).ok() == Some(leader) && !continuing)
     }
@@ -3439,11 +3443,19 @@ impl PtyPool {
     }
 
     /// O shell está esperando o resto de um comando (`PS2`)? Ver
-    /// [`ScreenState::continuation`].
+    /// [`ScreenState::command`].
     pub fn continuation(&self, id: PtyId) -> Option<bool> {
         let screen = self.screen_of(id)?;
-        let continuing = screen.lock().continuation;
+        let continuing = screen.lock().command.continuation;
         Some(continuing)
+    }
+
+    /// O estado do comando da sessão — o mesmo do `session://command`. Ver
+    /// [`ScreenState::command`].
+    pub fn command_state(&self, id: PtyId) -> Option<SessionCommandPayload> {
+        let screen = self.screen_of(id)?;
+        let command = screen.lock().command.clone();
+        Some(command)
     }
 
     /// As últimas `max` linhas da tela renderizada, no tamanho real do PTY.
@@ -6843,6 +6855,23 @@ mod daemon_pool_tests {
         assert_eq!(pool.leader_pid(id), Some(leader), "o mesmo processo");
         pool.write(id, b"\n").expect("write");
         wait_command_end(&states);
+        pool.kill(id).expect("kill");
+    }
+
+    /// O `claude` deixado aberto no ⌘Q: o replay do anel anuncia o comando em
+    /// curso no boot, antes de o front assinar o `session://command` — o
+    /// evento se perde, e o pane voltava como shell ocioso, com a linha do
+    /// TYBA ativa por cima do agente. O estado tem de poder ser CONSULTADO.
+    #[test]
+    fn o_comando_religado_no_boot_pode_ser_consultado_sem_o_evento() {
+        let daemon = daemon();
+        let (id, _leader) = command_then_cmd_q(&daemon, "read x", ":");
+        let (pool, _app, _states) = boot(&daemon, id, None);
+        wait_screen(&pool, id, "meio");
+        let state = pool.command_state(id).expect("sessão viva");
+        assert!(state.running, "{state:?}");
+        assert_eq!(state.command.as_deref(), Some(COMMAND));
+        assert!(!state.continuation);
         pool.kill(id).expect("kill");
     }
 
