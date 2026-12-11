@@ -73,14 +73,11 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { WindowControls, WindowResizeEdges } from "./components/WindowChrome";
 import { UpdateToast } from "./components/UpdateToast";
 import { IS_MAC, IS_WINDOWS } from "./lib/platform";
-import { AgentIcon } from "./components/icons/AgentIcon";
 import { AgentsBoard } from "./components/AgentsBoard";
 import { AgentsQueue } from "./components/AgentsQueue";
 import { AgentsSidebar, RobotIcon } from "./components/AgentsSidebar";
 import { Input } from "./components/ui/input";
 import { FilterChip } from "./components/ui/filter-chip";
-import { ClaudeIcon } from "./components/icons/ClaudeIcon";
-import { OpenAIIcon } from "./components/icons/OpenAIIcon";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConfirmHost } from "./components/ConfirmHost";
 import { HandoffSheet } from "./components/HandoffSheet";
@@ -128,6 +125,7 @@ import { ShortcutsPanel } from "./components/ShortcutsPanel";
 import { EmptySessions } from "./components/EmptySessions";
 import { OrbitIcon } from "./components/icons/OrbitIcon";
 import { ShellGlyph } from "./components/icons/ShellGlyph";
+import { agentGlyph } from "./components/icons/agentGlyph";
 import { ConnectionsView } from "./components/ConnectionsView";
 import {
   HostFormDialog,
@@ -777,20 +775,6 @@ const AGENT_COMMAND = /^\s*(?:\S*\/)?(claude|codex|gemini)\b/;
 function agentFromCommand(command: string | null): string | null {
   if (!command) return null;
   return AGENT_COMMAND.exec(command)?.[1] ?? null;
-}
-
-function agentGlyph(label: string, size = 16): React.ReactNode {
-  if (label === "claude")
-    return (
-      <ClaudeIcon
-        size={size}
-        className="shrink-0"
-        style={{ color: "#d97757" }}
-      />
-    );
-  if (label === "codex")
-    return <OpenAIIcon size={size} className="shrink-0 text-tyba-text" />;
-  return <AgentIcon size={size} className="shrink-0" />;
 }
 
 /** Badge amarelo do Muriki (`mk-sb-badge`): contagem que pede você. */
@@ -8115,6 +8099,20 @@ export default function App() {
                   onNew={() => void newTab()}
                   onRestoreZoom={toggleZoomOf}
                   zoomCombo={formatCombo(bindings.paneZoom)}
+                  agentOf={(sid) => {
+                    // A mesma regra do cabeçalho do pane (`paneAgent`).
+                    const s = sessionById.get(sid);
+                    if (!s) return null;
+                    const detected = detectedBySession.get(sid) ?? null;
+                    const command = sessionCommands[sid]?.running
+                      ? (sessionCommands[sid]?.command ?? null)
+                      : null;
+                    return (
+                      runnerLabel(s.kind) ??
+                      (detected ? agentBinaryName(detected.kind) : null) ??
+                      agentFromCommand(command)
+                    );
+                  }}
                 />
               </>
             ) : (
