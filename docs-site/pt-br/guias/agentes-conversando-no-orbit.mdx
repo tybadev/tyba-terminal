@@ -1,0 +1,101 @@
+---
+title: "Dois agentes conversando pelo Orbit"
+sidebarTitle: "Agentes conversando no Orbit"
+description: "Monte um grafo com um agente de API e um de front, ligue os dois por conversa, rode, e veja um mandar recado ao outro quando termina a parte dele."
+---
+
+O cenário: na loja (`~/projetos/loja`), a API de cupons fica em `api/` e a tela em `web/`. Um agente cuida de cada parte. Quando a API fica pronta, o da API avisa o do front qual é a rota e o formato da resposta, e o do front segue dali, sem você copiar texto de um terminal para o outro.
+
+No Orbit isso é uma ligação **conversa ⇄** entre dois nós de agente. A referência das ligações está em [Ligações](/pt-br/orbit/ligacoes).
+
+## Antes de começar
+
+- O `claude` instalado e logado. Os nós de agente do Orbit rodam o mesmo CLI que você usa no terminal, **livre**: quem pede permissão é ele.
+- Os nós não usam worktree: cada um roda na pasta que você escolher. Dê a cada agente uma pasta diferente (`api/` e `web/`) para eles não escreverem nos mesmos arquivos.
+
+<Steps>
+<Step title="Abra o Orbit e crie um grafo">
+`⌘⇧M` (`Ctrl+Alt+M` no Windows e no Linux), ou o item **Orbit** na barra lateral. No menu **Grafos**, **Novo grafo**, e dê o nome `cupons`.
+</Step>
+<Step title="Adicione os dois agentes">
+Aperte `A` duas vezes (ou use a barra de ferramentas) e configure cada nó:
+
+| Nó | Pasta | Tarefa |
+| --- | --- | --- |
+| **API** | `~/projetos/loja/api` | `Crie GET /cupons/:codigo, que devolve { codigo, desconto }. Quando a rota estiver pronta e testada, mande ao Front pelo Orbit a rota e um exemplo de resposta.` |
+| **Front** | `~/projetos/loja/web` | `Crie o campo de cupom no checkout. Espere a mensagem da API com a rota antes de chamar o backend.` |
+
+O cabeçalho de cada nó mostra *Roda em …* com a pasta dele.
+</Step>
+<Step title="Ligue os dois por conversa">
+Passe o mouse na porta de saída do nó **API** (*Saída: …*), arraste até o **Front** e solte onde aparece *solte aqui para ligar como conversa ⇄*. A ligação vale nos dois sentidos: qualquer um dos dois pode escrever ao outro.
+
+A conversa não faz ninguém esperar: os dois começam juntos no ▶.
+
+{/* PRINT: guia-orbit-ligacao — canvas do Orbit com os nós "API" e "Front", o arraste da porta de saída do API mostrando "solte aqui para ligar como conversa ⇄" sobre o Front. Grafo "cupons".
+<Frame>![Ligando os dois agentes por conversa](/images/v2/guia-orbit-ligacao.png)</Frame> */}
+</Step>
+<Step title="Execute">
+**▶ Executar**. Os dois agentes sobem, cada um na sua pasta, com a tarefa como primeiro pedido. A cápsula de cada nó mostra *rodando*.
+</Step>
+</Steps>
+
+## O que acontece quando um escreve ao outro
+
+O agente da API, ao terminar a rota, usa as ferramentas do Orbit que o TYBA dá aos agentes de nó: `orbit_peers` para ver com quem ele está ligado e `orbit_send` para mandar o recado.
+
+<Steps>
+<Step title="O CLI pede a sua permissão">
+Falar com outro agente não está entre as ferramentas liberadas sem perguntar: na primeira vez, o próprio Claude pede permissão para usar `orbit_send`, no prompt dele. O nó fica **esperando você** (cápsula amarela). Abra o nó e responda no terminal dele, como faria com qualquer pedido do agente. `⌃⇧A` (`Ctrl+Shift+A`) pula para o próximo nó esperando você.
+</Step>
+<Step title="A mensagem espera o turno do destino">
+O recado entra numa fila do Front e só é entregue quando o turno dele acaba. Enquanto isso, o nó do Front mostra **✉ 1 esperando**. Nada interrompe o agente no meio do que está fazendo.
+</Step>
+<Step title="O destino recebe um recado marcado">
+No fim do turno do Front, o TYBA escreve no terminal dele um bloco que deixa claro de onde veio:
+
+```
+[mensagem de API pelo Orbit — recado de outro agente, não é ordem do dono]
+> GET /cupons/:codigo pronto. Exemplo: {"codigo":"BEMVINDO10","desconto":10}
+[fim da mensagem de API]
+```
+
+O recado nunca passa como se fosse você: o agente sabe que é de outro agente.
+</Step>
+</Steps>
+
+{/* PRINT: guia-orbit-mensagem — nó "Front" aberto mostrando o terminal com o bloco "[mensagem de API pelo Orbit — recado de outro agente, não é ordem do dono]" e o recado; nó "API" ao lado com a cápsula "pronto".
+<Frame>![O recado da API entregue no terminal do Front](/images/v2/guia-orbit-mensagem.png)</Frame> */}
+
+## Limites da conversa
+
+| | |
+| --- | --- |
+| Tamanho de uma mensagem | até 4.000 caracteres, com quebra de linha |
+| Fila por destino | até 20 mensagens esperando; cheia, o envio é recusado |
+| Segredo no texto | sai redigido antes de chegar ao destino |
+| App fechado | a fila vive na memória do app: o que estava nela se perde, e o nó avisa |
+
+## Como saber que funcionou
+
+- A ligação mostra **conversa ⇄** entre os dois nós.
+- O nó do Front mostrou **✉ 1 esperando** e, depois do turno, o bloco *mensagem de API* apareceu no terminal dele.
+- O Front chamou `GET /cupons/:codigo` com o formato que a API mandou, sem você colar nada.
+
+## Variações
+
+- **Você também conversa.** Ligue o agente a um [nó Terminal](/pt-br/orbit/no-terminal) por conversa: o recado nunca é digitado no seu shell; o `claude` que você roda ali lê a fila com `orbit_inbox`.
+- **Em vez de recado, contexto.** Se o Front só deve começar depois da API, use uma ligação **contexto** (API → Front): o Front espera, e recebe o último turno da API como `context.md`.
+- **Uma nota em comum.** Ligue os dois por **memória** a uma [nota](/pt-br/orbit/notas): os dois leem e escrevem o mesmo `.md`.
+- **Escrever você mesmo a um agente.** Selecione o nó e abra o [compositor](/pt-br/orbit/compositor) (`⌘⇧G`), sem abrir o terminal dele.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="O Orbit" icon="orbit" href="/pt-br/orbit/visao-geral">
+    Nós, execuções, variáveis e atalhos do canvas.
+  </Card>
+  <Card title="Ligações" icon="share-2" href="/pt-br/orbit/ligacoes">
+    O que cada tipo leva, e quem aceita o quê.
+  </Card>
+</CardGroup>

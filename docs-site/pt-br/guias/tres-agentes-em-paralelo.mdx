@@ -1,0 +1,136 @@
+---
+title: "Três agentes em paralelo, cada um no seu worktree"
+sidebarTitle: "Três agentes em paralelo"
+description: "Abra três sessões isoladas no mesmo repositório, com um agente e uma tarefa em cada, acompanhe as três e revise o diff de cada uma antes de entregar."
+---
+
+O cenário: a loja (`~/projetos/loja`) tem três tarefas independentes — o cupom de desconto, a página de pedidos e os testes do carrinho. Você quer um agente em cada uma, ao mesmo tempo, sem que um atropele o arquivo do outro.
+
+A peça que resolve é o **worktree**: cada sessão isolada ganha a sua pasta, a sua branch e um `base_sha` congelado. O que um agente escreve não aparece na pasta do outro, e o diff de cada um mostra só o que ele fez. A mecânica está em [Worktrees](/pt-br/git/worktrees).
+
+## Antes de começar
+
+- `~/projetos/loja` é um repositório git, com o trabalho que você quer como base já commitado. O worktree nasce do `HEAD` daquele instante.
+- O `claude` (ou o `codex`) está instalado e logado. O TYBA não instala agente: ver [Claude Code e Codex](/pt-br/agente/claude-code-e-codex).
+
+<Steps>
+<Step title="Abra a primeira sessão isolada">
+Com uma sessão em `~/projetos/loja` em foco, aperte `⌘⇧T` (`Ctrl+Alt+Shift+T` no Windows e no Linux). O diálogo **Nova sessão isolada em worktree** abre com **Isolar em git worktree** já ligado.
+
+Preencha:
+
+| Campo | Valor |
+| --- | --- |
+| **Título da task** | `cupom de desconto` |
+| **Subir um agente neste worktree** | ligado |
+| **Agente** | Claude Code |
+| **Prompt inicial (opcional)** | `Implemente o cupom de desconto em src/cupom.ts, com testes. Não mexa no carrinho.` |
+
+Clique em **Criar sessão isolada**.
+
+{/* PRINT: guia-paralelo-dialogo — diálogo "Nova sessão isolada em worktree" preenchido: Título da task "cupom de desconto", toggle "Subir um agente neste worktree" ligado, Agente "Claude Code", Prompt inicial com o texto do cupom. Repositório ~/projetos/loja.
+<Frame>![O diálogo de sessão isolada preenchido](/images/v2/guia-paralelo-dialogo.png)</Frame> */}
+</Step>
+<Step title="Se o repositório tiver .tyba/setup.sh, decida">
+Se o projeto versiona um `.tyba/setup.sh`, o diálogo mostra **Este repo tem um .tyba/setup.sh**, com o script inteiro. Leia e ligue **Permitir e rodar no worktree** se ele for seguro: ele instala dependências e prepara o `.env` em cada worktree novo. A aprovação vale para aquele conteúdo, então a segunda e a terceira sessão já vêm com *setup.sh já permitido para este repo.* Ver [Preparar um repositório para o time](/pt-br/guias/repositorio-para-o-time).
+</Step>
+<Step title="Repita para as outras duas tarefas">
+Mais duas vezes `⌘⇧T`, mudando o título e o prompt:
+
+| Título da task | Prompt inicial |
+| --- | --- |
+| `página de pedidos` | `Crie a página /pedidos listando os pedidos do usuário, com paginação.` |
+| `testes do carrinho` | `Escreva testes para src/carrinho.ts cobrindo frete grátis e estoque zerado.` |
+
+Cada uma vira uma branch própria, com o título em slug e um sufixo aleatório:
+
+```
+tyba/cupom-de-desconto-a3f19c02
+tyba/pagina-de-pedidos-7d40b1e8
+tyba/testes-do-carrinho-0c5e92aa
+```
+
+E uma pasta própria em `~/.tyba/worktrees/loja/`.
+</Step>
+</Steps>
+
+## Acompanhar os três
+
+Cada sessão isolada é um workspace. Na barra lateral, a parte **Agentes** mostra um cartão por agente, com o estado e o que ele está fazendo agora:
+
+| Estado | O que quer dizer |
+| --- | --- |
+| **em andamento** | trabalhando |
+| **aguardando** | parou num pedido de permissão ou numa pergunta: precisa de você |
+| **concluído** | fechou o turno |
+
+{/* PRINT: guia-paralelo-sidebar — barra lateral com três cartões de Agentes: "cupom de desconto" em andamento, "página de pedidos" aguardando (amarelo), "testes do carrinho" concluído. Todos com o logo do Claude Code.
+<Frame>![Três agentes na barra lateral, cada um num estado](/images/v2/guia-paralelo-sidebar.png)</Frame> */}
+
+Você não precisa ficar olhando. Quando um deles pede permissão ou termina o turno, sai um aviso do sistema e um item no Inbox, com **Ir** para o pane. A resposta é sempre no prompt do próprio agente. Ver [Notificações](/pt-br/agente/notificacoes).
+
+Pelo terminal, `tyba ls` mostra o mesmo quadro, com o título da task como nome do workspace e do pane:
+
+```bash
+tyba ls
+loja (ativa)
+    1  4c1d9e20  zsh  [shell]
+cupom de desconto
+    2  5b2e81f0  cupom de desconto  [agent]  claude · rodando
+página de pedidos
+    3  9c47d3a1  página de pedidos  [agent]  claude · esperando você
+testes do carrinho
+    4  e06f2b44  testes do carrinho  [agent]  claude · parado
+```
+
+## Revisar o diff de cada um
+
+Quando um agente fecha o turno, abra a sessão dele e revise antes de qualquer entrega:
+
+<Steps>
+<Step title="Abra a revisão">
+O chip **Revisar diff do worktree** na barra da sessão, ou o ícone **Git** no cabeçalho e a seção **Revisar**.
+</Step>
+<Step title="Confira a base">
+O cabeçalho mostra `base <sha> ‥ HEAD`. É o `HEAD` de quando você criou a sessão: se a `main` andou nesse meio-tempo, nada disso aparece aqui. Os três agentes são comparados com o mesmo ponto de partida, cada um no seu diff.
+</Step>
+<Step title="Leia por seção">
+**Commitado** é o que o agente commitou; **Staged** e **Mudanças** são o que ele deixou sem commitar, que também aparece. Abra os arquivos um por um, em **Unificado** ou **Lado a lado**.
+</Step>
+<Step title="Peça ajustes ou entregue">
+Achou algo? Comente no diff e mande o comentário para o agente daquela sessão ([Comentários para o agente](/pt-br/review/comentarios-para-o-agente)). Ficou bom? [Commit e push](/pt-br/review/commit-e-push), abra o [pull request](/pt-br/review/pull-requests) ou faça o [merge local](/pt-br/review/merge-local).
+</Step>
+</Steps>
+
+{/* PRINT: guia-paralelo-diff — revisão da sessão "cupom de desconto": cabeçalho "base 1a2b3c4 ‥ HEAD", seção Commitado com src/cupom.ts e src/cupom.test.ts, hunk aberto em Lado a lado.
+<Frame>![A revisão do diff de um dos worktrees](/images/v2/guia-paralelo-diff.png)</Frame> */}
+
+<Note>
+O agente pode empurrar a branch `tyba/…` dele e até abrir o PR. O que ele não faz é empurrar para `main`/`master`, mergear ou aprovar o PR: isso o [guarda-corpo](/pt-br/seguranca/classificacao-de-risco) recusa, e fica com você.
+</Note>
+
+## Encerrar
+
+Depois de abrir o PR ou fazer o merge local, o TYBA pergunta **Entrega feita — e o worktree?**. **Remover worktree e encerrar sessão** apaga a pasta e a branch `tyba/…`; **Manter** deixa tudo como está. Se ainda houver trabalho não commitado, o aviso diz isso antes do segundo clique.
+
+## Como saber que deu certo
+
+- `git worktree list` em `~/projetos/loja` mostra as três pastas em `~/.tyba/worktrees/loja/`, cada uma na sua branch `tyba/…`.
+- O diff de cada sessão só tem os arquivos daquela tarefa.
+- A sua cópia de trabalho em `~/projetos/loja` não mudou: os agentes escreveram nos worktrees.
+
+## Variações
+
+- **Mesmo layout todo dia:** monte os três panes numa launch config (**Configurações → Agentes → Atalhos de abertura**), com **Isolar em git worktree** e um **Prompt inicial** em cada pane.
+- **Sem worktree:** duas sessões na mesma pasta funcionam, mas escrevem nos mesmos arquivos. Para tarefas que se tocam, worktree é o caminho.
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Worktrees" icon="git-branch" href="/pt-br/git/worktrees">
+    A branch, o base_sha fixo e a limpeza de órfãos.
+  </Card>
+  <Card title="Ler o diff" icon="file-diff" href="/pt-br/review/ler-o-diff">
+    Tudo que a revisão mostra.
+  </Card>
+</CardGroup>

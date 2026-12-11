@@ -1,0 +1,125 @@
+---
+title: "O que há de novo no 2.0"
+sidebarTitle: "Novidades do 2.0"
+description: "A porta de entrada da versão 2.0: o agente livre, o Orbit, o resumo do turno, a tela de Git, a CLI `tyba`, sessões que continuam no servidor, o snippet do curl repetido e o visual novo."
+---
+
+O 2.0 é a maior mudança do TYBA desde o começo. Cada parágrafo abaixo resume uma novidade e leva para a página que explica do começo ao fim. Se você quer pôr a mão na massa, os [Guias](/pt-br/guias/tres-agentes-em-paralelo) mostram as novidades trabalhando juntas, com exemplo concreto.
+
+{/* PRINT: novidades-visao-geral — janela inteira do TYBA 2.0 no tema claro: barra lateral com Sessões em cima e dois cartões de Agentes embaixo (um "em andamento", um "aguardando"), um pane com o claude rodando em ~/projetos/loja e a pílula "Turno" no rodapé. Dados fictícios.
+<Frame>![O TYBA 2.0 com a barra lateral de Sessões e Agentes](/images/v2/novidades-visao-geral.png)</Frame> */}
+
+## O agente roda livre, e o TYBA observa
+
+O Claude Code e o Codex rodam como num terminal comum: digitados num pane ou abertos pelo TYBA, com o seu env, a sua configuração e o prompt de permissão deles. Quem pede permissão é o próprio agente, uma vez só. O TYBA não pergunta de novo, não abre cartão de aprovação e não põe jaula em volta. Ele observa: estado, conversa, subagentes, diff e o aviso quando o agente precisa de você. Ver [Claude Code e Codex](/pt-br/agente/claude-code-e-codex) e [Agente iniciado no shell](/pt-br/agente/agente-no-shell).
+
+## Um guarda-corpo fixo para o que não tem volta
+
+Em troca da liberdade, quatro coisas são recusadas sem perguntar, em todo sistema e sem configuração que as libere: push de agente para `main` ou `master`, merge de PR/MR, aprovação de PR/MR e desligar a proteção (`--no-verify`, `core.hooksPath`, `GIT_CONFIG_*`). Vale no agente digitado, no aberto pelo TYBA, nos nós do Orbit, na CLI e no servidor SSH com o daemon. Ver [O guarda-corpo](/pt-br/seguranca/classificacao-de-risco) e o guia [Guarda-corpo na prática](/pt-br/guias/guarda-corpo-na-pratica).
+
+{/* TODO jaula do git: entra no dia do corte */}
+
+## Orbit: agentes ligados num canvas
+
+O Orbit é a segunda tela do TYBA (`⌘⇧M` / `Ctrl+Alt+M`). Cada nó é um agente (Claude Code, Codex ou OpenCode), um terminal, um processo, uma nota, um navegador, um serviço ou uma integração sua, e as ligações levam o resultado de um para o outro. **▶ Executar** roda o grafo de ponta a ponta, em paralelo onde dá.
+
+- [Visão geral](/pt-br/orbit/visao-geral): nós, execuções, variáveis, papéis, integrações e exportar o grafo.
+- [Ligações](/pt-br/orbit/ligacoes): contexto, diff, arquivo, log, JSON e url; e as que abrem um canal, como **conversa ⇄** e **memória**.
+- [Nó Terminal](/pt-br/orbit/no-terminal): um shell de verdade no canvas, sem ▶.
+- [Compositor](/pt-br/orbit/compositor): escrever a um agente sem abrir o terminal dele, citando nós, notas e arquivos com `@`.
+- [Grupos](/pt-br/orbit/grupos): vários agentes num nó só.
+- [Moldes](/pt-br/orbit/moldes): grafos prontos para começar.
+- [Notas](/pt-br/orbit/notas): Markdown gravado como `.md` no disco, que os agentes leem e escrevem.
+- [Design Mode](/pt-br/orbit/design-mode): marcar a página do navegador e mandar o recorte ao agente.
+
+O guia [Dois agentes conversando pelo Orbit](/pt-br/guias/agentes-conversando-no-orbit) monta um grafo do zero.
+
+{/* PRINT: novidades-orbit — o Orbit em tela cheia com três nós: Agente "API" (rodando), Agente "Front" (esperando você, cápsula amarela) e uma Nota "plano.md", ligados por "contexto" e "conversa ⇄". Barra flutuante no topo com ▶ Executar.
+<Frame>![O Orbit com dois agentes e uma nota ligados](/images/v2/novidades-orbit.png)</Frame> */}
+
+## Resumo do turno e passar para outro agente
+
+Quando um turno do agente acaba, a pílula **Turno** na barra de status diz quanto mudou. Ela abre a gaveta **Fila e turno**: o pedido, quantos arquivos mudaram neste turno (com `+`/`−`), os commits e **Ver diff do turno**, que compara com o `HEAD` do começo do turno, não com a `main`. Na mesma gaveta, **Passar para…** abre outro agente na mesma pasta com o último turno como primeiro prompt (redigido) e uma nota sua. A **Fila** guarda prompts que vão para o agente quando o turno terminar.
+
+{/* PRINT: novidades-resumo-do-turno — gaveta "Fila e turno" aberta na aba Turno: "3 arquivos mudaram neste turno", lista com src/carrinho.ts +24 −3 etc., botões "Ver diff do turno" e "Passar para…". Sessão de claude em ~/projetos/loja.
+<Frame>![A gaveta Fila e turno com o resumo do turno](/images/v2/novidades-resumo-do-turno.png)</Frame> */}
+
+## Git completo numa tela
+
+O ícone **Git** no cabeçalho abre uma tela inteira de Git, com **Fetch**, **Pull** e **Push** no topo e as seções **Alterações**, **Revisar**, **Histórico**, **Pull requests**, **CI** e **Turno**. O **Histórico** mostra o grafo de commits com filtro por autor e branch; **Pull requests** e **CI** trazem a lista, o detalhe e o log do job sem sair do app. O diff da sessão continua contra a base fixa do worktree. Ver [Ler o diff](/pt-br/review/ler-o-diff), [Pull requests](/pt-br/review/pull-requests) e [Commit e push](/pt-br/review/commit-e-push).
+
+{/* PRINT: novidades-git-historico — tela de Git na seção Histórico: coluna "Grafo" com duas branches (main e tyba/carrinho-a3f19c02), colunas Commit, Mensagem, Autor e Data, autores fictícios.
+<Frame>![A tela de Git no Histórico, com o grafo de commits](/images/v2/novidades-git-historico.png)</Frame> */}
+
+## Uso, contexto e o limite chegando
+
+Nas sessões de Claude que o TYBA abre, ele lê o uso pela statusline do Claude, sem apagar a statusline que você já tinha: ela continua aparecendo, e o TYBA só lê os números. A linha de uso do agente, na gaveta de Agentes, mostra **contexto N%** e os tokens; em 85% da janela de 5 horas sai o aviso **O limite de uso está perto**, e quando o agente para por erro da API o aviso diz **O agente parou:** e o motivo. Ver [Notificações](/pt-br/agente/notificacoes).
+
+## A CLI `tyba`
+
+Todo pane tem o comando `tyba` no `PATH`, para você ou para um agente: `ls`, `whoami`, `capture` (com `--trim` e `--unwrap`), `run` (com `--wait`, `--split` e `--cwd`), `wait`, `events`, `send`, `focus`, `close`, `resize`, `swap`, `move` e `zoom`, todos com `--json`. `run` e `send` aceitam `--idempotency-key`, e `tyba skill install` ensina o Claude Code e o Codex a usar. Tudo que sai já vem redigido, e `run` e `send` passam pelo mesmo guarda-corpo dos agentes. Ver [CLI do TYBA](/pt-br/agente/cli) e o guia [Orquestrar agentes pelo CLI](/pt-br/guias/orquestrar-pelo-cli).
+
+## Sessões que continuam, aqui e no servidor
+
+No macOS e no Linux, fechar o TYBA não mata nada: o build e o agente seguem rodando num processo separado da janela e voltam na mesma aba ([Sessões que continuam](/pt-br/terminal/sessoes-que-continuam)). O mesmo processo agora vai para o servidor: numa sessão SSH, o TYBA oferece instalar o daemon no host Linux, e as abas abertas nele sobrevivem à queda da conexão e ao ⌘Q. Ver [Sessões no daemon do host](/pt-br/ssh/daemon-no-host), [Agente no servidor](/pt-br/ssh/agente-via-ssh) e o guia [Mac e servidor Linux pelo SSH](/pt-br/guias/mac-e-servidor-linux).
+
+{/* PRINT: novidades-daemon-remoto — pane SSH com o cartão "Instalar o daemon do TYBA em servidor?" e os botões Instalar, Sempre neste host, Agora não, Nunca neste host. Host fictício deploy@servidor.
+<Frame>![O cartão que oferece instalar o daemon no servidor](/images/v2/novidades-daemon-remoto.png)</Frame> */}
+
+## SSH mais esperto
+
+- O `ssh` digitado num pane local é reconhecido: o TYBA oferece abrir aquilo como sessão integrada, ou cadastrar o host e abrir ([Hosts e grupos](/pt-br/ssh/hosts-e-grupos)).
+- O [broadcast](/pt-br/ssh/broadcast) ficou mais firme: a linha em espera diz para onde vão as teclas, e o que executa a linha nos N hosts só sai pela decisão do core.
+- No [Docker remoto](/pt-br/docker/docker-remoto), os logs e os arquivos de dentro do container do servidor abrem no app.
+
+## Do `curl` repetido ao snippet
+
+Rodou o mesmo `curl` pela segunda vez? O pé do bloco oferece **Salvar…** como snippet com alias. O token nunca vai para o snippet: vira `{{token}}`, pedido na hora num diálogo mascarado, ou `$VARIAVEL`, lida pelo shell. Qualquer comando vira snippet pelo ícone do bloco ou com `⌘S` no histórico. Ver [Snippets](/pt-br/interface/paleta-de-comandos#snippets) e o guia [Do curl repetido ao snippet](/pt-br/guias/curl-para-snippet).
+
+## Erros na sua língua
+
+Os erros que vêm do core (git, worktree, sessão, arquivos, SSH, Orbit) chegam à tela como código e aparecem traduzidos no idioma do app, em vez de uma frase técnica solta. Trocar o idioma: **Configurações → Geral**.
+
+## Panes: maximizar, trocar e mover
+
+Um pane pode ocupar a aba inteira e voltar (`⌘⇧↩`), trocar de lugar com o vizinho, ir para o lado de outro pane (até em outra aba, com o mesmo processo) e devolver o foco ao pane anterior. Tudo pelo menu de contexto do pane, pelos atalhos e pela CLI (`tyba zoom`, `swap`, `move`, `focus --back`). Ver [Split de painéis](/pt-br/interface/split-de-paineis).
+
+## O visual novo
+
+O 2.0 redesenhou o app inteiro:
+
+- **Tema claro novo**, com a paleta azul, amarelo e marinho, e o escuro acertado junto. Ver [Os temas](/pt-br/temas/os-temas).
+- **Barra lateral** em duas partes: **Sessões** em cima e **Agentes** embaixo, um cartão por agente com o logo, o estado, o tempo e o que ele está fazendo. A busca de sessões filtra por **Agente**, **Branch**, **Pasta** e **Estado** num funil dentro do campo.
+- **Telas foscas**: Git, Docker, CI e Pull requests ganharam o vidro sobre o fundo do app.
+- **Tela inicial** com o cartão **Começar uma sessão** (onde e com quê) e as pastas recentes.
+- **Configurações** com a lista de seções do lado e a prévia do terminal; em **Aparência**, a **Entrelinha** do terminal e dos blocos.
+- **Inbox** com filtro e o que **Precisa de você** em destaque.
+
+Ver o [Tour da interface](/pt-br/tour-da-interface).
+
+{/* PRINT: novidades-barra-lateral — barra lateral no tema claro com a busca aberta no funil "Filtrar sessões" (chips Agente: claude, Estado: Precisa de você), contador "2 de 5 sessões" e os cartões de Agentes embaixo.
+<Frame>![A barra lateral com os filtros da busca](/images/v2/novidades-barra-lateral.png)</Frame> */}
+
+## Atalhos novos no 2.0
+
+| Ação | macOS | Windows / Linux |
+| --- | --- | --- |
+| Alternar Terminal / Orbit | `⌘⇧M` | `Ctrl+Alt+M` |
+| Voltar para a aba anterior | `⌘[` | `Alt+[` |
+| Maximizar / restaurar pane | `⌘⇧↩` | sem atalho de fábrica |
+| Trocar com o pane na direção | `⌘⌥⇧` + setas | sem atalho de fábrica |
+| Voltar ao pane anterior | `⌘⌥[` | sem atalho de fábrica |
+| Salvar como snippet (no histórico, `⌘R`) | `⌘S` | `Ctrl+S` |
+
+No Windows e no Linux, maximizar, trocar e voltar ao pane anterior nascem sem tecla: os acordes óbvios já são de outros programas (o `AltGr` de teclados europeus, editores e TUIs). Escolha os seus em **Configurações → Atalhos**. Nenhum atalho que já existia mudou de tecla. O Orbit tem os atalhos próprios do canvas, em [O Orbit](/pt-br/orbit/visao-geral#atalhos-do-canvas). A lista inteira está em [Atalhos de teclado](/pt-br/interface/atalhos).
+
+## Veja também
+
+<CardGroup cols={2}>
+  <Card title="Guias" icon="book-open" href="/pt-br/guias/tres-agentes-em-paralelo">
+    As novidades trabalhando juntas, do começo ao fim.
+  </Card>
+  <Card title="O guarda-corpo" icon="shield" href="/pt-br/seguranca/classificacao-de-risco">
+    Exatamente o que o TYBA recusa.
+  </Card>
+</CardGroup>
