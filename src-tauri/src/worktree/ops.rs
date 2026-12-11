@@ -665,7 +665,7 @@ pub fn merge_into_base(
             MergeStrategy::Squash => format!("squash: {}", preview.source_branch),
             MergeStrategy::MergeCommit => {
                 format!(
-                    "merge: {} em {}",
+                    "merge: {} into {}",
                     preview.source_branch, preview.base_branch
                 )
             }
@@ -877,6 +877,20 @@ mod merge_tests {
         assert_eq!(
             fs::read_to_string(fx.repo.join("f.txt")).unwrap(),
             "a\nX\nc\n"
+        );
+        // Commit é público: mensagem padrão sempre em inglês.
+        let subject = git_text(
+            {
+                let mut c = git_in(&fx.repo);
+                c.args(["log", "-1", "--format=%s", &sha]);
+                c
+            },
+            "git log",
+        )
+        .unwrap();
+        assert!(
+            subject.starts_with("merge: ") && subject.trim_end().ends_with(" into main"),
+            "{subject}"
         );
     }
 

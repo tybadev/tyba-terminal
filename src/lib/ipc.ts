@@ -365,8 +365,11 @@ export const sessionCheckout = (
   isRemote: boolean,
 ) => invoke<void>("session_checkout", { id, branch, isRemote });
 
-export const suggestCommitMessage = (id: SessionId, agent: string) =>
-  invoke<string>("suggest_commit_message", { id, agent });
+export const suggestCommitMessage = (
+  id: SessionId,
+  agent: string,
+  lang: string,
+) => invoke<string>("suggest_commit_message", { id, agent, lang });
 
 export interface DiffLine {
   kind: "context" | "add" | "del";
@@ -1778,6 +1781,7 @@ export type BroadcastVerdict =
       risk: "green" | "yellow" | "red";
       command: string;
       targets: number;
+      line_known: boolean;
     };
 
 /** Tecla crua espelhada: nada executa sem Enter. */
@@ -1790,7 +1794,14 @@ export const broadcastSubmit = (
   ids: SessionId[],
   command: string,
   confirmed: boolean,
-) => invoke<BroadcastVerdict>("broadcast_submit", { ids, command, confirmed });
+  lineKnown: boolean,
+) =>
+  invoke<BroadcastVerdict>("broadcast_submit", {
+    ids,
+    command,
+    confirmed,
+    lineKnown,
+  });
 
 /** Abre o grupo inteiro como panes de um workspace só — é o que dá sentido
  * visual ao broadcast (digitar uma vez, conferir as N saídas lado a lado). */

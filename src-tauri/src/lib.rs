@@ -5790,9 +5790,10 @@ async fn suggest_commit_message(
     state: State<'_, AppState>,
     id: SessionId,
     agent: String,
+    lang: String,
 ) -> Result<String, AppError> {
     let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
-    agent::suggest::suggest_commit_message(&ctx.path, &agent)
+    agent::suggest::suggest_commit_message(&ctx.path, &agent, &lang)
 }
 
 #[tauri::command]
@@ -6256,8 +6257,9 @@ async fn connect_host_group(
     .await?
 }
 
-/// Espelha tecla crua nos alvos. Sem gate de propósito: tecla não executa nada
-/// — o que executa é o Enter, e é lá que o core decide (ver [`broadcast_submit`]).
+/// Espelha tecla crua nos alvos. Sem classificação: tecla comum não executa
+/// nada. O que executa (Enter, quebra de linha colada, Ctrl-O) é recusado aqui,
+/// antes de qualquer PTY, e só sai pelo [`broadcast_submit`], onde o core decide.
 #[tauri::command]
 fn broadcast_write(
     state: State<'_, AppState>,
@@ -6267,6 +6269,9 @@ fn broadcast_write(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&data)
         .map_err(|e| e.to_string())?;
+    if !ssh::broadcast::write_allowed(&bytes) {
+        return Err(crate::error::AppError::new("broadcast.write_refused").to_string());
+    }
     // Falha de um alvo não pode sumir calada: a tecla ir para 1 de 3 hosts e o
     // app dizer "ok" é como o usuário descobre tarde que a rajada não foi.
     let mut failed = Vec::new();
@@ -6293,8 +6298,9 @@ fn broadcast_submit(
     ids: Vec<SessionId>,
     command: String,
     confirmed: bool,
+    line_known: bool,
 ) -> Result<ssh::broadcast::BroadcastVerdict, String> {
-    let verdict = ssh::broadcast::decide(&command, ids.len(), confirmed);
+    let verdict = ssh::broadcast::decide(&command, ids.len(), confirmed, line_known);
     if let ssh::broadcast::BroadcastVerdict::Sent { .. } = verdict {
         for id in ids {
             let _ = state.pty_pool.write(id, b"\r");

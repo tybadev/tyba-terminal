@@ -15,7 +15,7 @@ use crate::worktree::{git_in, run_git};
 const MAX_DIFF_BYTES: usize = 48 * 1024;
 const SUGGEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub fn suggest_commit_message(repo: &Path, agent: &str) -> Result<String, AppError> {
+pub fn suggest_commit_message(repo: &Path, agent: &str, lang: &str) -> Result<String, AppError> {
     if !matches!(agent, "claude" | "codex") {
         return Err(AppError::new("suggest.unsupported_agent").with("agent", agent));
     }
@@ -23,7 +23,7 @@ pub fn suggest_commit_message(repo: &Path, agent: &str) -> Result<String, AppErr
     if diff.trim().is_empty() {
         return Err(AppError::new("suggest.no_staged"));
     }
-    let prompt = build_prompt(&diff);
+    let prompt = build_prompt(&diff, lang);
 
     let out = if agent == "claude" {
         exec::run(
@@ -76,9 +76,16 @@ fn cap_diff(diff: &str) -> String {
     )
 }
 
-fn build_prompt(diff: &str) -> String {
+/// Idioma da mensagem segue o da UI: `pt-BR` (ou qualquer `pt*`) → português;
+/// qualquer outro → inglês.
+fn build_prompt(diff: &str, lang: &str) -> String {
+    let language = if lang.starts_with("pt") {
+        "em português"
+    } else {
+        "in English"
+    };
     [
-        "Escreva a mensagem de commit pro diff staged abaixo, no padrão conventional commits (`tipo(escopo): resumo`), em português.",
+        &format!("Escreva a mensagem de commit pro diff staged abaixo, no padrão conventional commits (`tipo(escopo): resumo`), {language}."),
         "Responda com UMA linha apenas: a mensagem crua, sem aspas, sem crases, sem explicação antes ou depois.",
         "",
         diff,
@@ -103,10 +110,18 @@ mod tests {
 
     #[test]
     fn prompt_carries_the_diff_and_the_one_line_rule() {
-        let prompt = build_prompt("diff --git a/x b/x\n+linha\n");
+        let prompt = build_prompt("diff --git a/x b/x\n+linha\n", "pt-BR");
         assert!(prompt.contains("conventional commits"));
         assert!(prompt.contains("UMA linha"));
         assert!(prompt.ends_with("+linha\n"));
+    }
+
+    #[test]
+    fn prompt_language_follows_the_ui() {
+        assert!(build_prompt("d", "pt-BR").contains("em português"));
+        let en = build_prompt("d", "en");
+        assert!(en.contains("in English"), "{en}");
+        assert!(!en.contains("em português"), "{en}");
     }
 
     #[test]
@@ -130,7 +145,7 @@ mod tests {
 
     #[test]
     fn unsupported_agent_is_refused_before_any_exec() {
-        let err = suggest_commit_message(Path::new("/tmp"), "meu-script").unwrap_err();
+        let err = suggest_commit_message(Path::new("/tmp"), "meu-script", "pt-BR").unwrap_err();
         assert_eq!(err.code, "suggest.unsupported_agent", "{err}");
     }
 }

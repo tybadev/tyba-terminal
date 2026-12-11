@@ -108,9 +108,7 @@ Nada limpa o que o script criou. O banco do exemplo continua lá depois que o wo
 
 ## Editou o script? Commite
 
-O diálogo lê o `.tyba/setup.sh` da **sua cópia de trabalho**, e é o hash dela que o seu "sim" carimba. O que roda é o `.tyba/setup.sh` **do worktree** — que nasceu no `base_sha`, ou seja, na versão **commitada**.
-
-Se você editou o script e não commitou, os dois hashes são diferentes, e o resultado é silencioso: o setup simplesmente não roda. Commite a mudança e crie o worktree de novo.
+O diálogo mostra e carimba o `.tyba/setup.sh` **commitado no HEAD** — o mesmo blob de que o worktree nasce, então o que você aprova é byte a byte o que roda. Mudança não commitada não aparece no diálogo e não roda: commite antes de criar o worktree.
 
 ## O que não existe
 

@@ -727,15 +727,53 @@ pub struct SetupScript {
     pub hash: String,
 }
 
+/// Lê o `.tyba/setup.sh` **commitado no HEAD** de `root`, nunca a cópia de
+/// trabalho. O worktree nasce do HEAD do repo, então o diálogo (que lê no
+/// repo) e a execução (que lê no worktree recém-criado) hasheiam o mesmo blob:
+/// o que se aprova é byte a byte o que roda. Ler a cópia de trabalho no
+/// diálogo fazia um script editado e não commitado ser aprovado e nunca rodar.
+///
+/// Só arquivo comum (modo 100644/100755): versionado como symlink (120000) é
+/// recusado como se não existisse — o diálogo mostraria o alvo do link, não
+/// um script.
 pub fn setup_script(root: &Path) -> Option<SetupScript> {
     let path = root.join(SETUP_SCRIPT_REL);
-    let content = std::fs::read_to_string(&path).ok()?;
+    let entry = run_git(
+        {
+            let mut c = git_in(root);
+            c.args(["ls-tree", "-z", "HEAD", "--", SETUP_SCRIPT_REL]);
+            c
+        },
+        "git ls-tree",
+    )
+    .ok()?;
+    let oid = regular_blob_oid(&entry)?;
+    let blob = run_git(
+        {
+            let mut c = git_in(root);
+            c.args(["cat-file", "blob", &oid]);
+            c
+        },
+        "git cat-file",
+    )
+    .ok()?;
+    let content = String::from_utf8(blob).ok()?;
     let hash = format!("{:x}", sha2::Sha256::digest(content.as_bytes()));
     Some(SetupScript {
         path,
         content,
         hash,
     })
+}
+
+/// Oid de uma entrada do `ls-tree -z` (`<modo> <tipo> <oid>\t<caminho>\0`) só
+/// se ela for arquivo comum.
+fn regular_blob_oid(entry: &[u8]) -> Option<String> {
+    let entry = std::str::from_utf8(entry).ok()?;
+    let (meta, _path) = entry.split_once('\t')?;
+    let mut fields = meta.split(' ');
+    let (mode, kind, oid) = (fields.next()?, fields.next()?, fields.next()?);
+    (matches!(mode, "100644" | "100755") && kind == "blob").then(|| oid.to_string())
 }
 
 /// Env mínimo do setup: o script é código do repo, não do usuário —
@@ -1360,13 +1398,79 @@ mod lifecycle_tests {
 
         std::fs::create_dir_all(repo.join(".tyba")).unwrap();
         std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo oi\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "setup"]);
         let first = setup_script(&repo).unwrap();
         std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo tchau\n").unwrap();
+        git(&repo, &["commit", "-qam", "setup 2"]);
         let second = setup_script(&repo).unwrap();
 
         assert_ne!(first.hash, second.hash);
         assert_eq!(first.hash.len(), 64);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// O diálogo lê no repo e a execução no worktree recém-criado: os dois
+    /// têm de ver o mesmo conteúdo, mesmo com o script editado e não
+    /// commitado no repo — senão a aprovação nunca casa com o que roda.
+    #[test]
+    fn setup_script_consented_in_repo_is_the_one_found_in_the_new_worktree() {
+        let base = temp_base("setupsame");
+        let repo = temp_repo(&base);
+        std::fs::create_dir_all(repo.join(".tyba")).unwrap();
+        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo commitado\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "setup"]);
+        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo editado\n").unwrap();
+
+        let shown = setup_script(&repo).expect("diálogo");
+        assert_eq!(shown.content, "echo commitado\n");
+        let wt = create_in(&base.join("managed"), &repo, "mesmo", None).unwrap();
+        let runs = setup_script(&wt.path).expect("execução");
+        assert_eq!(shown.hash, runs.hash);
+
+        // Só na cópia de trabalho (nunca commitado): não aparece nem roda.
+        let base2 = temp_base("setupnovo");
+        let repo2 = temp_repo(&base2);
+        std::fs::create_dir_all(repo2.join(".tyba")).unwrap();
+        std::fs::write(repo2.join(SETUP_SCRIPT_REL), "echo novo\n").unwrap();
+        assert!(setup_script(&repo2).is_none());
+
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::remove_dir_all(&base2).ok();
+    }
+
+    /// Versionado como symlink (modo 120000): recusado como script ausente —
+    /// não aparece no diálogo e não roda.
+    #[test]
+    #[cfg(unix)]
+    fn setup_script_committed_as_symlink_is_refused() {
+        let base = temp_base("setuplink");
+        let repo = temp_repo(&base);
+        std::fs::create_dir_all(repo.join(".tyba")).unwrap();
+        std::fs::write(repo.join("real.sh"), "echo oi\n").unwrap();
+        std::os::unix::fs::symlink("../real.sh", repo.join(SETUP_SCRIPT_REL)).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "setup como link"]);
+
+        assert!(setup_script(&repo).is_none());
+        let wt = create_in(&base.join("managed"), &repo, "link", None).unwrap();
+        assert!(setup_script(&wt.path).is_none());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn regular_blob_oid_accepts_only_plain_files() {
+        let oid = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        let entry = |mode: &str, kind: &str| format!("{mode} {kind} {oid}\t.tyba/setup.sh\0");
+        assert_eq!(
+            regular_blob_oid(entry("100644", "blob").as_bytes()).as_deref(),
+            Some(oid)
+        );
+        assert!(regular_blob_oid(entry("100755", "blob").as_bytes()).is_some());
+        assert!(regular_blob_oid(entry("120000", "blob").as_bytes()).is_none());
+        assert!(regular_blob_oid(entry("160000", "commit").as_bytes()).is_none());
+        assert!(regular_blob_oid(b"").is_none());
     }
 
     #[test]

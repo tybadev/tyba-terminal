@@ -1041,7 +1041,7 @@ const resources = {
         "Quem recebe os comentários do diff quando não há sessão aberta no worktree: o Tyba abre uma sessão, sobe esse agente e cola o prompt no composer.",
       reviewAgentCustom: "Comando custom…",
       reviewAgentCustomCommand: "Comando do agente",
-      reviewAgentCustomHint: "Executado dentro do worktree antes de colar o prompt.",
+      reviewAgentCustomHint: "Só o nome do programa conta: codex abre o Codex, qualquer outro abre o Claude Code. Argumentos são ignorados.",
       diffCommentAdd: "Comentar linha",
       diffCommentPlaceholder:
         "O que precisa mudar aqui? Isso vira prompt pro agente.",
@@ -1196,7 +1196,7 @@ const resources = {
       worktreeCreating: "Criando worktree…",
       worktreeSetupFound: "Este repo tem um .tyba/setup.sh",
       worktreeSetupHint:
-        "Revise antes de permitir. Roda uma vez na criação do worktree, com env mínimo. Se o script mudar, o Tyba pergunta de novo.",
+        "Revise antes de permitir. É a versão commitada (HEAD) — mudança não commitada não entra. Roda uma vez na criação do worktree, com env mínimo. Se o script mudar, o Tyba pergunta de novo.",
       worktreeSetupAllow: "Permitir e rodar no worktree",
       worktreeSetupConsented: "setup.sh já permitido para este repo.",
       worktreeDefaultPref: "Novas sessões isoladas por padrão",
@@ -3104,6 +3104,8 @@ const resources = {
       broadcastConfirmCount_one: "{{count}} host",
       broadcastConfirmCount_other: "{{count}} hosts",
       broadcastConfirmAction: "Rodar em todos",
+      broadcastLineUnknown:
+        "Linha mexida por tecla que o TYBA não lê (↑ do histórico, Tab, Ctrl-R…): confira no terminal o que vai rodar.",
       commandLineBroadcasting: "Broadcast: digite no terminal — vai para todos os hosts",
       agentOpenUrlKnownLoginTitle: "Concluir o login do Claude — {{host}}",
       agentOpenUrlUnknownTitle: "O agente pediu para abrir {{host}}",
@@ -3211,7 +3213,7 @@ const resources = {
       cfgAutoOpen: "Abrir sugestões sozinho",
       cfgAutoOpenHint: "Depois do espaço num comando conhecido. Desligado, só com Tab ou ↓.",
       cfgGroupSessionKnows: "O que o TYBA sabe da sessão",
-      cfgZsh: "Integração com o zsh",
+      cfgZsh: "Integração com o zsh e o bash",
       cfgZshHint: "Mostra o comando que está rodando e se terminou bem. Não mexe nos seus dotfiles.",
       cfgGroupHistory: "Histórico",
       cfgHistoryOn: "Guardar os comandos",
@@ -4455,7 +4457,7 @@ const resources = {
         "Who receives the diff comments when no session is open in the worktree: Tyba opens a session, starts this agent and pastes the prompt into its composer.",
       reviewAgentCustom: "Custom command…",
       reviewAgentCustomCommand: "Agent command",
-      reviewAgentCustomHint: "Runs inside the worktree before the prompt is pasted.",
+      reviewAgentCustomHint: "Only the program name counts: codex opens Codex, anything else opens Claude Code. Arguments are ignored.",
       diffCommentAdd: "Comment on line",
       diffCommentPlaceholder:
         "What should change here? This becomes the agent prompt.",
@@ -4610,7 +4612,7 @@ const resources = {
       worktreeCreating: "Creating worktree…",
       worktreeSetupFound: "This repo has a .tyba/setup.sh",
       worktreeSetupHint:
-        "Review before allowing. Runs once when the worktree is created, with a minimal env. If the script changes, Tyba asks again.",
+        "Review before allowing. This is the committed version (HEAD) — uncommitted changes are not included. Runs once when the worktree is created, with a minimal env. If the script changes, Tyba asks again.",
       worktreeSetupAllow: "Allow and run in the worktree",
       worktreeSetupConsented: "setup.sh already allowed for this repo.",
       worktreeDefaultPref: "Isolate new sessions by default",
@@ -6507,6 +6509,8 @@ const resources = {
       broadcastConfirmCount_one: "{{count}} host",
       broadcastConfirmCount_other: "{{count}} hosts",
       broadcastConfirmAction: "Run on all",
+      broadcastLineUnknown:
+        "Line changed by a key TYBA can't read (↑ from history, Tab, Ctrl-R…): check in the terminal what will run.",
       commandLineBroadcasting: "Broadcast: type in the terminal — it goes to every host",
       agentOpenUrlKnownLoginTitle: "Finish signing in to Claude — {{host}}",
       agentOpenUrlUnknownTitle: "The agent asked to open {{host}}",
@@ -6614,7 +6618,7 @@ const resources = {
       cfgAutoOpen: "Open suggestions on their own",
       cfgAutoOpenHint: "After the space in a known command. Off, only with Tab or ↓.",
       cfgGroupSessionKnows: "What TYBA knows about the session",
-      cfgZsh: "zsh integration",
+      cfgZsh: "zsh and bash integration",
       cfgZshHint: "Shows the running command and whether it ended well. Doesn't touch your dotfiles.",
       cfgGroupHistory: "History",
       cfgHistoryOn: "Keep the commands",
