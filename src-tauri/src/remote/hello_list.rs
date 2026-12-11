@@ -864,12 +864,16 @@ pub(super) mod tests {
     /// O master falso: liga o socket local e repassa cada conexão ao socket
     /// "remoto" (`relay`), fecha toda conexão na hora (`eof`, a recusa do
     /// servidor) ou só a primeira (`eof-once`, o daemon que saiu ocioso).
+    /// O socket só aparece em `local` (o que o `ssh` falso espera) depois do
+    /// `listen`: entre o `bind` e o `listen` o `connect` dá ECONNREFUSED, e
+    /// no runner macOS carregado o teste caía nessa janela.
     const RELAY: &str = r#"
 import os, socket, sys, threading
 local, remote, mode, flag = sys.argv[1:5]
 s = socket.socket(socket.AF_UNIX)
-s.bind(local)
+s.bind(local + ".tmp")
 s.listen(8)
+os.rename(local + ".tmp", local)
 def pipe(a, b):
     try:
         while True:
@@ -1068,7 +1072,7 @@ while True:
                          python3 \"$S/relay.py\" \"$l\" \"$r\" \"$(cat \"$S/mode\")\" \"$S/eof-flag\" \
                            </dev/null >/dev/null 2>&1 &\n\
                          echo $! > \"$S/relay-${{l##*/}}.pid\"\n\
-                         i=0; while [ ! -S \"$l\" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n\
+                         i=0; while [ ! -S \"$l\" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n\
                        elif [ -f \"$S/relay-${{l##*/}}.pid\" ]; then\n\
                          kill \"$(cat \"$S/relay-${{l##*/}}.pid\")\" 2>/dev/null; rm -f \"$S/relay-${{l##*/}}.pid\"\n\
                        fi\n\
