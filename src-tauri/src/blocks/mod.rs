@@ -881,6 +881,15 @@ pub fn install(app: tauri::AppHandle, store: std::sync::Arc<crate::session::stor
                         // reabrir, quem manda é o rowid que a leitura devolve.
                         let event = format!("block://finalized/{session}");
                         let _ = app.emit(&event, block.clone());
+                        // Depois do bloco: o convite mora no pé dele.
+                        if let Some(invite) = crate::snippet::suggest::invite_for(
+                            &store,
+                            &block.command,
+                            block.started_at_ms,
+                            block.id,
+                        ) {
+                            let _ = app.emit(&format!("snippet://invite/{session}"), invite);
+                        }
                         if let Err(err) = store.insert_block(&block) {
                             eprintln!("tyba: bloco não persistido: {err}");
                         }

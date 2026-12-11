@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLineRight,
+  BookmarkSimple,
   BracketsCurly,
   ChartBar,
   ClockCounterClockwise,
@@ -41,6 +42,7 @@ import {
 } from "@/components/ui/command";
 import { Kbd, Shortcut } from "@/components/ui/kbd";
 import { LANGUAGES, setLanguage } from "../i18n";
+import { IS_MAC } from "../lib/platform";
 import {
   applyTheme,
   DEFAULT_THEME_IDS,
@@ -162,6 +164,8 @@ interface Props {
     sessionId: SessionId | null;
   };
   onPickHistory: (command: string) => void;
+  /** ⌘S no modo Histórico (quadro C2): salvar o item como snippet. */
+  onSaveHistorySnippet: (command: string) => void;
   onPickSnippet: (snippet: Snippet) => void;
   /** "Passar para outro agente" (HandoffAgentes H4): só em sessão de agente.
    *  `detail` é o texto da direita; desligado enquanto o turno está aberto. */
@@ -297,6 +301,7 @@ export function CommandPalette({
   onSaveWorkspaceAsLaunchConfig,
   historyScope,
   onPickHistory,
+  onSaveHistorySnippet,
   onPickSnippet,
   handoff,
   onOpenRemote,
@@ -423,7 +428,31 @@ export function CommandPalette({
     };
   }, [open, mode, historyScope.repoRoot]);
 
+  // ⌘S (Ctrl+S no PC) no Histórico: o item selecionado vira snippet. O
+  // selecionado é o que o cmdk marca com `data-selected`.
+  const saveSelected = () => {
+    const item = document.querySelector<HTMLElement>(
+      '[cmdk-item][data-selected="true"][data-history]',
+    );
+    const command = item?.dataset.history;
+    if (!command) return;
+    onOpenChange(false);
+    onSaveHistorySnippet(command);
+  };
+
   const cycleMode = (e: KeyboardEvent) => {
+    if (
+      mode === "history" &&
+      e.key.toLowerCase() === "s" &&
+      (IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) &&
+      !e.altKey &&
+      !e.shiftKey
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      saveSelected();
+      return;
+    }
     if (e.key !== "Tab") return;
     e.preventDefault();
     onModeChange(nextPaletteMode(mode, e.shiftKey ? -1 : 1));
@@ -542,13 +571,30 @@ export function CommandPalette({
               <CommandItem
                 key={hit.command}
                 value={hit.command}
+                data-history={hit.command}
                 onSelect={run(() => onPickHistory(hit.command))}
               >
                 <ClockCounterClockwise size={15} />
                 <span className="truncate font-mono text-[12px]">
                   {hit.command}
                 </span>
-                <span className="tyba-cmd-meta ml-auto shrink-0 text-[10px] text-tyba-text-faint">
+                {/* Só no item selecionado (quadro C2): o ícone de snippet,
+                    que também salva com um clique. */}
+                <button
+                  type="button"
+                  title={t("blockSaveSnippet")}
+                  aria-label={t("blockSaveSnippet")}
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenChange(false);
+                    onSaveHistorySnippet(hit.command);
+                  }}
+                  className="ml-auto hidden size-[22px] shrink-0 items-center justify-center rounded-[5px] text-tyba-violet in-data-[selected=true]:inline-flex"
+                >
+                  <BookmarkSimple size={13} />
+                </button>
+                <span className="tyba-cmd-meta ml-auto shrink-0 text-[10px] text-tyba-text-faint in-data-[selected=true]:ml-0">
                   {hit.inCwd
                     ? t("historyHere")
                     : hit.inRepo
@@ -797,6 +843,12 @@ export function CommandPalette({
           <span className="tyba-mk-hide">{t("hintRun")}</span>
           <span className="tyba-mk-only">{t("hintOpen")}</span>
         </span>
+        {mode === "history" && (
+          <span className="flex items-center gap-[var(--tyba-mk-cmd-foot-kgap,4px)] text-tyba-violet">
+            <Kbd>{formatCombo(IS_MAC ? "meta+s" : "ctrl+s")}</Kbd>
+            {t("paletteSaveSnippet")}
+          </span>
+        )}
         <span className="ml-[var(--tyba-mk-cmd-close-ml,auto)] flex items-center gap-[var(--tyba-mk-cmd-foot-kgap,4px)]">
           <Kbd>⎋</Kbd>
           {t("hintClose")}

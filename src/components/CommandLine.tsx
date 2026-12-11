@@ -10,6 +10,7 @@ import {
   wipeBlocks,
   type CommandSuggestion,
   type SessionId,
+  type SnippetAsk,
 } from "../lib/ipc";
 import { compactPath } from "../lib/workspaceCwd";
 import { autocompleteAutoOpen, autocompleteShowUses } from "../lib/autocompletePrefs";
@@ -144,6 +145,17 @@ interface Props {
    * quem a usa devolve o teclado ao terminal, senão o Ctrl-C cai no `body`.
    */
   onYieldFocus?: () => void;
+  /**
+   * O Enter chamou um snippet com segredo (quadro D2): nada foi ao shell. Quem
+   * abre o diálogo é o `App`; `done` limpa a linha depois que o core rodou o
+   * comando — o texto digitado (`pedido 4821`) fica na linha até lá.
+   */
+  onSnippetAsk?: (
+    sessionId: SessionId,
+    ask: SnippetAsk,
+    line: string,
+    done: () => void,
+  ) => void;
 }
 
 /**
@@ -173,6 +185,7 @@ export function CommandLine({
   pending: pendingSaved = NO_PENDING,
   onPendingChange,
   onYieldFocus,
+  onSnippetAsk,
 }: Props) {
   // Não é "a linha não é minha", é "a caixa não aceita tecla". A diferença é
   // o `waiting`: a linha ainda não é do TYBA, mas o rascunho pode ser escrito
@@ -622,10 +635,21 @@ export function CommandLine({
           }
           return;
         }
-        setIncomplete(null);
-        setPending((prev) => (continuing ? [...prev, value] : [value]));
-        apply("", 0);
-        setHits([]);
+        const sent = () => {
+          setIncomplete(null);
+          setPending((prev) => (continuing ? [...prev, value] : [value]));
+          apply("", 0);
+          setHits([]);
+        };
+        if (typeof outcome === "object") {
+          // O segredo nunca passa pela linha: o diálogo pede e o core roda.
+          // A linha só limpa se ainda for a do Enter.
+          onSnippetAsk?.(sessionId, outcome.ask, value, () => {
+            if (textRef.current === value) sent();
+          });
+          return;
+        }
+        sent();
       })
       .catch((error) => toastError(t("commandLineFailed"), error))
       .finally(() => setSubmitting(false));

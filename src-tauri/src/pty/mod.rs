@@ -1614,7 +1614,18 @@ thread_local! {
 static PERSISTED_ROWS: std::sync::Mutex<Vec<(String, &'static str, String, i64)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// A saída dos blocos gravados (sessão, bytes, colunas, linhas), para o teste
+/// ver o que o bloco levaria ao disco.
+#[cfg(test)]
+type PersistedOutput = (String, Vec<u8>, u16, u16);
+#[cfg(test)]
+static PERSISTED_OUTPUT: std::sync::Mutex<Vec<PersistedOutput>> = std::sync::Mutex::new(Vec::new());
+
 fn persist(work: Persist) {
+    #[cfg(test)]
+    if let (Persist::Block(b), Ok(mut out)) = (&work, PERSISTED_OUTPUT.lock()) {
+        out.push((b.session_id.clone(), b.bytes.clone(), b.cols, b.rows));
+    }
     #[cfg(test)]
     if let Ok(mut rows) = PERSISTED_ROWS.lock() {
         rows.push(match &work {
@@ -6538,6 +6549,16 @@ mod daemon_pool_tests {
     /// `133;D`) depois de `gate` (um trecho de shell que espera), e roda
     /// `after` logo depois.
     fn command_then_cmd_q(daemon: &Daemon, gate: &str, after: &str) -> (PtyId, u32) {
+        command_then_cmd_q_as(daemon, COMMAND, gate, after)
+    }
+
+    /// [`command_then_cmd_q`] com o comando que o shell anuncia.
+    fn command_then_cmd_q_as(
+        daemon: &Daemon,
+        command: &str,
+        gate: &str,
+        after: &str,
+    ) -> (PtyId, u32) {
         use tauri::Listener;
         let id = PtyId::new_v4();
         let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
@@ -6547,7 +6568,7 @@ mod daemon_pool_tests {
             "printf '\\033]633;P;tyba-prompt=1\\007antes\\n\\033]633;E;{}\\007\\033]133;C\\007'; \
              sleep 0.2; printf 'meio\\n'; {gate}; \
              printf 'fim\\n\\033]133;D;0\\007\\033]133;A\\007'; {after}; sleep 300",
-            b64(COMMAND),
+            b64(command),
         );
         let (exited, exit_seen) = std::sync::mpsc::channel();
         let app = tauri::test::mock_app();
@@ -6737,6 +6758,77 @@ mod daemon_pool_tests {
             rows.iter().all(|(_, command, _)| command == COMMAND),
             "{rows:?}"
         );
+        pool.kill(id).expect("kill");
+    }
+
+    /// O segredo de um snippet num comando que acaba com o app fechado: o
+    /// boot é outro processo, que nunca viu o valor, e o replay grava bloco e
+    /// histórico. Só a impressão da pasta de dados ([`crate::session::prints`])
+    /// o redige — no comando e na saída que o ecoa (`curl -v`).
+    #[test]
+    fn o_replay_redige_o_segredo_de_snippet_que_o_app_anterior_rodou() {
+        let _global = crate::session::prints::TEST_LOCK.lock();
+        // Sintético, por partes.
+        let token = format!("{}_{}", "tok_falso_replay", "7c1d9e2a4b6f");
+        let command =
+            format!("curl -v -H 'Authorization: Bearer {token}' https://api.exemplo.test/v1");
+        let data = tempfile::tempdir().unwrap();
+        // O app de antes roda o snippet: o segredo entra na redação.
+        crate::session::prints::load(data.path());
+        crate::session::prints::remember(&token);
+
+        let daemon = daemon();
+        let go = daemon.dir.join("go");
+        let done = daemon.dir.join("done");
+        let (id, _leader) = command_then_cmd_q_as(
+            &daemon,
+            &command,
+            &format!(
+                "printf '> Authorization: Bearer {token}\\n'; while [ ! -e '{}' ]; do sleep 0.05; done",
+                go.display()
+            ),
+            &format!(": > '{}'", done.display()),
+        );
+        std::fs::write(&go, b"").unwrap();
+        wait_file(&done);
+        std::thread::sleep(Duration::from_millis(200));
+
+        // Outro processo: a memória do app de antes sumiu. Uma pasta sem
+        // impressões não redige nada…
+        let other = tempfile::tempdir().unwrap();
+        crate::session::prints::load(other.path());
+        assert!(crate::session::redact::redact(&command).contains(&token));
+        // …e a pasta de dados do app é o que o arranque carrega.
+        crate::session::prints::load(data.path());
+
+        let (pool, _app, states) = boot(&daemon, id, Some(1_000));
+        wait_command_end(&states);
+        let rows = wait_persisted(id, &["history", "block"]);
+        for (kind, stored, _) in rows
+            .iter()
+            .filter(|(k, ..)| *k == "history" || *k == "block")
+        {
+            assert!(stored.contains(&token), "o comando cru chega ao persist");
+            let disk = crate::session::redact::redact(stored);
+            assert!(!disk.contains(&token), "{kind}: {disk}");
+        }
+        let output: Vec<_> = super::PERSISTED_OUTPUT
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, ..)| *s == id.to_string())
+            .cloned()
+            .collect();
+        assert_eq!(output.len(), 1, "um bloco");
+        let (_, bytes, cols, rows) = &output[0];
+        let (lines, _) = crate::blocks::extract_lines(bytes, *cols, *rows);
+        assert!(
+            lines.iter().any(|l| l.text.contains(&token)),
+            "a saída ecoa o segredo"
+        );
+        for line in crate::blocks::redact_lines(lines) {
+            assert!(!line.text.contains(&token), "{}", line.text);
+        }
         pool.kill(id).expect("kill");
     }
 

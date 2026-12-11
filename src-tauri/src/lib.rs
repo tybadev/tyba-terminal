@@ -10328,7 +10328,13 @@ async fn submit_shell_line(
     let normalized = if continuing {
         normalized
     } else {
-        expand_snippet_alias(&state, id, &normalized)?.unwrap_or(normalized)
+        match expand_snippet_alias(&state, id, &normalized)? {
+            Some(SnippetAlias::Run(command)) => command,
+            // Segredo: nada vai ao PTY agora. O diálogo pede, mascarado, e
+            // quem escreve depois é o `run_snippet`.
+            Some(SnippetAlias::Ask(ask)) => return Ok(ShellSubmit::Ask(ask)),
+            None => normalized,
+        }
     };
     if shell_line_waits(&normalized, bracketed, continuing) {
         return Ok(ShellSubmit::Incomplete);
@@ -10343,13 +10349,42 @@ async fn submit_shell_line(
     Ok(ShellSubmit::Sent)
 }
 
+/// O que o nome de um snippet na linha virou.
+enum SnippetAlias {
+    Run(String),
+    Ask(SnippetAsk),
+}
+
+/// O pedido de segredo do quadro D2: o snippet e os campos, os comuns já com
+/// o que veio pela linha. O segredo nunca vem preenchido.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnippetAsk {
+    snippet_id: String,
+    name: String,
+    description: Option<String>,
+    command: String,
+    fields: Vec<snippet::AskField>,
+    /// De onde o snippet veio: o de repositório foi escrito por outra pessoa,
+    /// e o diálogo diz isso antes de o segredo ser colado.
+    source: snippet::Source,
+    /// A pasta do repositório, quando o snippet veio de lá.
+    repo: Option<String>,
+}
+
+/// O nome da pasta do repositório de `cwd` (`.tyba/config.toml` mora nela).
+fn repo_name_of(cwd: Option<&std::path::Path>) -> Option<String> {
+    let top = repo::toplevel(&repo::canonicalize_or(cwd?))?;
+    Some(top.file_name()?.to_string_lossy().into_owned())
+}
+
 /// A linha, se ela chama um snippet pelo nome, já trocada pelo comando dele.
 /// Ver [`snippet::expand_alias`].
 fn expand_snippet_alias(
     state: &AppState,
     id: SessionId,
     line: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<SnippetAlias>, String> {
     let cwd = session_cwd_of(state, id).ok();
     let snippets = snippets_for(state, cwd.as_deref()).unwrap_or_default();
     if snippets.is_empty() {
@@ -10365,9 +10400,22 @@ fn expand_snippet_alias(
                 .any(|c| c.name == name)
     };
     match snippet::expand_alias(line, &snippets, &shadows) {
-        Ok(Some((hit, command))) => {
+        Ok(Some((hit, snippet::Expansion::Command(command)))) => {
             let _ = state.store.touch_snippet(&hit.id);
-            Ok(Some(command))
+            Ok(Some(SnippetAlias::Run(command)))
+        }
+        Ok(Some((hit, snippet::Expansion::Ask(fields)))) => {
+            Ok(Some(SnippetAlias::Ask(SnippetAsk {
+                snippet_id: hit.id.clone(),
+                name: hit.name.clone(),
+                description: hit.description.clone(),
+                command: hit.command.clone(),
+                fields,
+                source: hit.source,
+                repo: (hit.source == snippet::Source::Repo)
+                    .then(|| repo_name_of(cwd.as_deref()))
+                    .flatten(),
+            })))
         }
         Ok(None) => Ok(None),
         Err(e) => Err(e.to_string()),
@@ -10375,13 +10423,234 @@ fn expand_snippet_alias(
 }
 
 /// O que o Enter da linha do TYBA fez.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 enum ShellSubmit {
     /// Foi para o shell.
     Sent,
     /// O comando está pela metade: nada foi escrito, e a caixa quebra a linha.
     Incomplete,
+    /// Snippet com segredo: nada foi escrito, e o front abre o diálogo
+    /// mascarado. A linha fica como está até o dono rodar ou cancelar.
+    Ask(SnippetAsk),
+}
+
+/// Roda um snippet com segredo (quadro D2) pela MESMA escrita do Enter da
+/// linha: portão do editor de linha, `shell_line_bytes` e o lock de
+/// submissão. A quebra que executa é montada aqui, no core, depois das
+/// checagens — o webview só manda o id do snippet e os valores.
+///
+/// O segredo entra na redação ANTES de chegar ao PTY: bloco, checkpoint,
+/// histórico e o header do comando em execução só o veem redigido — também
+/// depois de reiniciar, pelo replay do daemon. No disco fica só a impressão
+/// ([`session::prints`]), nunca o valor.
+#[tauri::command]
+async fn run_snippet(
+    state: State<'_, AppState>,
+    id: SessionId,
+    snippet_id: String,
+    values: Vec<(String, String)>,
+) -> Result<(), String> {
+    let cwd = session_cwd_of(&state, id).ok();
+    let found = snippets_for(&state, cwd.as_deref())?
+        .into_iter()
+        .find(|s| s.id == snippet_id)
+        .ok_or("snippet não encontrado")?;
+    let fields = snippet::placeholders(&found.command);
+    let secrets: Vec<String> = fields
+        .iter()
+        .filter(|f| f.secret)
+        .map(|f| {
+            let value = values
+                .iter()
+                .find(|(k, _)| *k == f.name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            snippet::check_secret(&f.name, &value).map(|()| value)
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let command = snippet::render(&found.command, &values);
+    snippet::validate(&found.name, &command).map_err(|e| e.to_string())?;
+    if command.contains('\n') {
+        return Err(snippet::AliasError::Multiline(found.name).to_string());
+    }
+    // O Enter da linha seguraria isto como continuação; aqui não há caixa
+    // para quebrar a linha, então a aspa aberta é recusada.
+    if rich_input::is_incomplete(&command) {
+        return Err("o comando do snippet ficou com aspas ou barra abertas".into());
+    }
+    let gate = state
+        .pty_pool
+        .line_editor_gate(id)
+        .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
+    let _ = wait_for_line_editor(gate).await;
+    if state.pty_pool.continuation(id).unwrap_or(false) {
+        return Err("o shell ainda espera o resto de outro comando".into());
+    }
+    let bracketed = state
+        .pty_pool
+        .bracketed_paste(id)
+        .ok_or_else(|| format!("sessão não encontrada: {id}"))?;
+    let bytes = shell_line_bytes(&command, bracketed)?;
+    for value in &secrets {
+        session::prints::remember(value);
+    }
+    let _submitting = state.rich_input_submit.lock();
+    state
+        .pty_pool
+        .write(id, &bytes)
+        .map_err(|e| e.to_string())?;
+    let _ = state.store.touch_snippet(&found.id);
+    Ok(())
+}
+
+/// Prévia do quadro D2 ("Vai rodar"): o comando com os campos comuns
+/// preenchidos e o segredo mascarado. Não toca o snippet.
+#[tauri::command]
+fn snippet_ask_preview(command: String, values: Vec<(String, String)>) -> String {
+    let masked: Vec<(String, String)> = snippet::placeholders(&command)
+        .into_iter()
+        .map(|p| {
+            let value = if p.secret {
+                "••••".to_string()
+            } else {
+                values
+                    .iter()
+                    .find(|(k, _)| *k == p.name)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default()
+            };
+            (p.name, value)
+        })
+        .collect();
+    snippet::render(&command, &masked)
+}
+
+/// O "Salvar como snippet" (quadro B): alias sugerido e campos, com o
+/// segredo já mascarado. `command` é o do bloco ou do histórico, já redigido.
+#[tauri::command]
+fn snippet_suggest(command: String) -> Result<snippet::suggest::Suggestion, String> {
+    snippet::suggest::suggest(&command).map_err(|e| e.to_string())
+}
+
+/// A prévia do comando que fica salvo, com as escolhas aplicadas.
+#[tauri::command]
+fn snippet_suggest_preview(
+    command: String,
+    choices: Vec<snippet::suggest::Choice>,
+) -> Result<String, String> {
+    let suggestion = snippet::suggest::suggest(&command).map_err(|e| e.to_string())?;
+    snippet::suggest::apply(&command, &suggestion, &choices).map_err(|e| e.to_string())
+}
+
+/// O alias está livre? `shell` quando um binário, alias ou função do shell da
+/// sessão já atende pelo nome (o snippet local ganharia dele: o diálogo
+/// avisa), `snippet` quando outro snippet já o usa, `invalid` quando não serve
+/// de nome.
+fn alias_status(state: &AppState, id: Option<SessionId>, alias: &str) -> &'static str {
+    let valid = !alias.is_empty()
+        && alias.len() <= 64
+        && !alias.starts_with('-')
+        && alias
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid {
+        return "invalid";
+    }
+    let taken = state
+        .store
+        .list_snippets()
+        .unwrap_or_default()
+        .iter()
+        .any(|s| s.name == alias);
+    if taken {
+        return "snippet";
+    }
+    if let Some(id) = id {
+        let sid = id.to_string();
+        let shell = completion::binary::path_names(&sid)
+            .iter()
+            .any(|n| n == alias)
+            || completion::binary::reported(&sid)
+                .iter()
+                .any(|c| c.name == alias);
+        if shell {
+            return "shell";
+        }
+    }
+    "free"
+}
+
+#[tauri::command]
+fn snippet_alias_status(
+    state: State<'_, AppState>,
+    id: Option<SessionId>,
+    alias: String,
+) -> &'static str {
+    alias_status(&state, id, alias.trim())
+}
+
+/// Grava o snippet do diálogo. O comando sai do core com as escolhas
+/// aplicadas: o webview manda o alias e as escolhas, não o texto final.
+#[tauri::command]
+fn snippet_save_suggested(
+    state: State<'_, AppState>,
+    command: String,
+    alias: String,
+    description: Option<String>,
+    choices: Vec<snippet::suggest::Choice>,
+) -> Result<(), String> {
+    let suggestion = snippet::suggest::suggest(&command).map_err(|e| e.to_string())?;
+    let saved =
+        snippet::suggest::apply(&command, &suggestion, &choices).map_err(|e| e.to_string())?;
+    let alias = alias.trim().to_string();
+    snippet::validate(&alias, &saved).map_err(|e| e.to_string())?;
+    match alias_status(&state, None, &alias) {
+        "free" => {}
+        "snippet" => return Err(format!("{alias}: já existe um snippet com esse nome")),
+        _ => return Err(format!("{alias}: nome inválido")),
+    }
+    state
+        .store
+        .save_snippet(&snippet::Snippet {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: alias,
+            command: saved,
+            description: description
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty()),
+            tags: Vec::new(),
+            source: snippet::Source::Local,
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// "Não perguntar mais para este comando": grava a assinatura do curl,
+/// calculada aqui a partir do comando do bloco, e nunca o comando.
+#[tauri::command]
+fn snippet_invite_refuse(state: State<'_, AppState>, command: String) -> Result<(), String> {
+    let sig = snippet::suggest::signature(&command).ok_or("não é um curl")?;
+    state
+        .store
+        .refuse_snippet_invite(&sig)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn snippet_invite_refusals(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    state
+        .store
+        .list_snippet_invite_refusals()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn snippet_invite_unrefuse(state: State<'_, AppState>, signature: String) -> Result<(), String> {
+    state
+        .store
+        .delete_snippet_invite_refusal(&signature)
+        .map_err(|e| e.to_string())
 }
 
 /// O Enter deve virar quebra de linha na caixa em vez de submissão?
@@ -13582,6 +13851,9 @@ fn open_store(app: &AppHandle) -> (session::store::Store, Option<String>) {
         .or_else(|| app.path().app_data_dir().ok())
         .map(|dir| {
             let _ = std::fs::create_dir_all(&dir);
+            // Antes de qualquer replay gravar: o segredo de snippet de um
+            // comando que acabou com o app fechado sai redigido.
+            session::prints::load(&dir);
             dir.join("tyba.db")
         });
 
@@ -15375,6 +15647,15 @@ pub fn run() {
             notifications_list,
             notifications_mark_read,
             render_snippet,
+            run_snippet,
+            snippet_ask_preview,
+            snippet_suggest,
+            snippet_suggest_preview,
+            snippet_alias_status,
+            snippet_save_suggested,
+            snippet_invite_refuse,
+            snippet_invite_refusals,
+            snippet_invite_unrefuse,
             list_themes,
             get_theme_state,
             set_theme_mode,
@@ -16360,6 +16641,55 @@ mod tests {
             kind,
             label: None,
         }
+    }
+
+    /// O segredo de um snippet entra na redação antes do PTY: o que o bloco
+    /// e o histórico gravam (ambos passam pelo `redact`) sai sem ele, mesmo
+    /// sendo um token que nenhum padrão reconhece. Duas execuções com valores
+    /// diferentes redigem os dois.
+    #[test]
+    fn segredo_do_snippet_sai_redigido_do_bloco_e_do_historico() {
+        let _global = crate::session::prints::TEST_LOCK.lock();
+        let first = "tok-falso-snippet-aaaa1111";
+        let second = "tok-falso-snippet-bbbb2222";
+        for value in [first, second] {
+            crate::session::prints::remember(value);
+        }
+        for value in [first, second] {
+            let line =
+                format!("curl -H \"Authorization: Bearer {value}\" https://api.exemplo.dev/v1");
+            let stored = crate::session::redact::redact(&line);
+            assert!(!stored.contains(value), "{stored}");
+            assert!(stored.contains(crate::session::redact::REDACTION_MARK));
+        }
+    }
+
+    /// O pedido de segredo atravessa a fronteira como `{"ask": …}`, ao lado
+    /// das strings `sent`/`incomplete` que o front já conhece.
+    #[test]
+    fn shell_submit_ask_serializa_para_o_front() {
+        let ask = super::ShellSubmit::Ask(super::SnippetAsk {
+            snippet_id: "s".into(),
+            name: "pedido".into(),
+            description: None,
+            command: "curl {{token}}".into(),
+            fields: vec![crate::snippet::AskField {
+                name: "token".into(),
+                secret: true,
+                value: String::new(),
+            }],
+            source: crate::snippet::Source::Repo,
+            repo: Some("loja".into()),
+        });
+        let json = serde_json::to_value(&ask).unwrap();
+        assert_eq!(json["ask"]["snippetId"], "s");
+        assert_eq!(json["ask"]["source"], "repo");
+        assert_eq!(json["ask"]["repo"], "loja");
+        assert_eq!(json["ask"]["fields"][0]["secret"], true);
+        assert_eq!(
+            serde_json::to_value(super::ShellSubmit::Sent).unwrap(),
+            "sent"
+        );
     }
 
     /// O último executado fica em primeiro — é ele que encosta na caixa e que
