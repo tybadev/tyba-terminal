@@ -210,6 +210,24 @@ export function keyboardOwner({
   return "tybaLine";
 }
 
+/**
+ * A resposta da consulta `session_command` entra só onde nenhum evento chegou.
+ *
+ * O evento só chega a quem já ouvia: o religar do daemon refaz o comando em
+ * curso (o `claude` deixado aberto no ⌘Q) no boot, antes de o front assinar, e
+ * sem a consulta o pane voltava como shell ocioso — linha do TYBA ativa por
+ * cima do agente. Evento que chegou é sempre mais novo que a consulta, então
+ * ele vence.
+ */
+export function adoptQueriedCommand(
+  prev: Record<string, SessionCommand>,
+  id: string,
+  queried: SessionCommand | null | undefined,
+): Record<string, SessionCommand> {
+  if (!queried || id in prev) return prev;
+  return { ...prev, [id]: queried };
+}
+
 /** A linha de UM painel: se está na tela, em que estado, e se é dona do teclado. */
 export interface PaneLine {
   visible: boolean;

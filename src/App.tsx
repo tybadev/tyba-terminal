@@ -415,6 +415,7 @@ import {
   sessionHookExpected,
   sessionShellBoot,
   sessionPromptMode,
+  sessionCommand,
   togglePromptMode,
   renderSnippet,
   snippetPlaceholders,
@@ -665,6 +666,7 @@ import {
   type MenuExtraId,
 } from "./lib/appMenu";
 import {
+  adoptQueriedCommand,
   paneLine,
   type PaneLine,
   programName,
@@ -2861,7 +2863,20 @@ export default function App() {
         // ainda não tinha chegado — e ele aparecia logo depois. Agora o próprio
         // fluxo de bytes traz a limpeza, no lugar exato do `133;C`.
         setSessionCommands((prev) => ({ ...prev, [id]: payload }));
-      }).then((un) => (disposed ? un() : unlisteners.push(un)));
+      }).then((un) => {
+        if (disposed) return un();
+        unlisteners.push(un);
+        // Consulta além de assinar, e só depois de assinar: o religar do
+        // daemon anuncia o comando em curso no boot, antes deste listener
+        // existir. Ver `adoptQueriedCommand`.
+        void sessionCommand(id)
+          .then((queried) => {
+            if (!disposed) {
+              setSessionCommands((prev) => adoptQueriedCommand(prev, id, queried));
+            }
+          })
+          .catch(() => {});
+      });
       void onSessionCwd(id, (payload) =>
         setSessionCwds((prev) =>
           prev[id]?.cwd === payload.cwd &&
