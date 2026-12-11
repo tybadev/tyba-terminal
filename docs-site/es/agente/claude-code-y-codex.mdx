@@ -82,7 +82,7 @@ En **Settings → Agents → Diff review**, **Who gets your comments** decide qu
 Quedan fuera los argumentos que apagarían la baranda de TYBA y los que retoman otra conversación: la sesión no se abre y el error dice qué argumento se rechazó.
 
 - **Claude Code:** `--bare`, `--safe-mode`, `--settings`, `--setting-sources`; para retomar, `--resume` y `--continue`.
-- **Codex:** `--disable`/`--enable` de una feature con `hooks` en el nombre, y `-c`/`--config` con clave que empieza por `hooks`, `features.hooks` o `shell_environment_policy` (por ahí TYBA pone la baranda y el hook `pre-push`); para retomar, `resume` y `fork`.
+- **Codex:** `--disable`/`--enable` de una feature con `hooks` en el nombre, y `-c`/`--config` con clave que empieza por `hooks`, `features.hooks` o `shell_environment_policy` o que reemplace la tabla `features` entera (por ahí TYBA pone la baranda y el hook `pre-push`); para retomar, `resume` y `fork`.
 </Warning>
 
 ## Ver también

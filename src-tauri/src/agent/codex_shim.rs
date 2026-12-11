@@ -17,11 +17,12 @@
 
 use std::path::{Path, PathBuf};
 
-/// O argv do codex de verdade: os args do usuário intactos e os `--config`
-/// do TYBA depois deles, para o último `-c` de cada chave ser o do TYBA
-/// (defesa em profundidade: o que desligaria o guarda-corpo já é recusado
-/// antes, por [`crate::agent::codex_cli::breaks_guard`]). Com `--` nos args
-/// do usuário, o que vem depois é posicional: aí os do TYBA vão na frente.
+/// O argv do codex de verdade: os `--config` do TYBA na frente (opções
+/// globais do codex) e os args do usuário intactos depois. Nunca no fim:
+/// subcomando de passthrough engole o resto como argumento (`codex mcp add
+/// x npx …` gravaria os `--config` no `config.toml` do dono; `codex sandbox
+/// cmd …` os passaria ao comando). O que desligaria o guarda-corpo é recusado
+/// antes, por [`crate::agent::codex_cli::breaks_guard`].
 ///
 /// O `-c hooks.*` não troca os hooks do dono: o codex põe os `-c` numa
 /// camada própria (`SessionFlags`), descobre os hooks camada por camada e
@@ -34,10 +35,6 @@ pub fn codex_argv(
     env_get: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
     let mut argv = Vec::new();
-    let tyba_last = !user_args.iter().any(|a| a == "--");
-    if tyba_last {
-        argv.extend(user_args.iter().cloned());
-    }
     for over in guard_hook_cmd
         .map(crate::agent::codex_hooks::codex_config_overrides)
         .unwrap_or_default()
@@ -52,9 +49,7 @@ pub fn codex_argv(
             crate::agent::codex_hooks::toml_string(&value)
         ));
     }
-    if !tyba_last {
-        argv.extend(user_args.iter().cloned());
-    }
+    argv.extend(user_args.iter().cloned());
     argv
 }
 
@@ -157,7 +152,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_argv_puts_tyba_options_last_and_keeps_user_args() {
+    fn codex_argv_puts_tyba_options_first_and_keeps_user_args() {
         let mut env = std::collections::HashMap::new();
         crate::agent::git_hooks::with_hooks(&mut env, Path::new("/dados/git-hooks"));
         let argv = codex_argv(
@@ -165,17 +160,8 @@ mod tests {
             Some("'/usr/bin/tyba' _hook --guard-only"),
             |k| env.get(k).cloned(),
         );
-        // Os do usuário na frente; os `--config` do TYBA por último vencem.
-        assert_eq!(&argv[..2], ["exec", "faz x"]);
-        assert_eq!(argv[argv.len() - 2], "--config");
-        // Com `--`, o resto é posicional: os do TYBA vão na frente.
-        let dashed = codex_argv(
-            &["--".to_string(), "-c".to_string()],
-            Some("'/usr/bin/tyba' _hook --guard-only"),
-            |k| env.get(k).cloned(),
-        );
-        assert_eq!(&dashed[dashed.len() - 2..], ["--", "-c"]);
-        assert_eq!(dashed[0], "--config");
+        assert_eq!(&argv[argv.len() - 2..], ["exec", "faz x"]);
+        assert_eq!(&argv[..2], ["--config", "features.hooks=true"]);
         // O guarda-corpo de texto (merge, aprovação, desligar o hook) vai por
         // `-c hooks.*`, que soma aos hooks do dono.
         assert!(argv.iter().any(|a| a.starts_with("hooks.PreToolUse=")));
@@ -184,6 +170,33 @@ mod tests {
         assert!(argv
             .iter()
             .any(|a| a == "shell_environment_policy.set.GIT_CONFIG_KEY_0=\"core.hooksPath\""));
+    }
+
+    /// Subcomando de passthrough engole o resto como argumento: os `--config`
+    /// do TYBA no fim iriam para o `config.toml` (`mcp add`) ou para o
+    /// comando (`sandbox`). Ficam sempre na frente.
+    #[test]
+    fn codex_argv_never_trails_a_passthrough_subcommand() {
+        for user in [
+            &["mcp", "add", "foo", "npx", "-y", "@x/server"][..],
+            &["sandbox", "macos", "ls", "-la"],
+            &["exec", "--", "-c"],
+        ] {
+            let user: Vec<String> = user.iter().map(|s| s.to_string()).collect();
+            let argv = codex_argv(&user, Some("'/usr/bin/tyba' _hook --guard-only"), |_| None);
+            assert_eq!(&argv[argv.len() - user.len()..], &user[..]);
+            let first_user = argv.len() - user.len();
+            assert!(
+                argv[..first_user]
+                    .iter()
+                    .all(|a| a == "--config" || a.contains('=')),
+                "{argv:?}"
+            );
+            assert!(
+                !argv[first_user..].iter().any(|a| a == "--config"),
+                "{argv:?}"
+            );
+        }
     }
 
     #[test]

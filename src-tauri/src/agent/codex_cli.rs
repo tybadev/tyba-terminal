@@ -62,8 +62,9 @@ pub fn hosts(args: &[String]) -> bool {
 ///
 /// - `--disable`/`--enable` de qualquer feature com `hooks` no nome;
 /// - `-c`/`--config` cuja chave comece com `hooks`, `features.hooks` ou
-///   `shell_environment_policy`, ou que troque a tabela `features` inteira
-///   com `hooks` no valor.
+///   `shell_environment_policy`, ou que troque a tabela `features` inteira —
+///   qualquer valor: é TOML, e chave entre aspas aceita escape unicode
+///   (`{"\u0068ooks"=false}`), então procurar `hooks` no texto não basta.
 pub fn breaks_guard(args: &[String]) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
@@ -109,12 +110,11 @@ fn normalized(s: &str) -> String {
 }
 
 fn config_touches_guard(kv: &str) -> bool {
-    let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
-    let key = normalized(key);
-    key.starts_with("hooks")
+    let key = normalized(kv.split_once('=').map_or(kv, |(k, _)| k));
+    key == "features"
+        || key.starts_with("hooks")
         || key.starts_with("features.hooks")
         || key.starts_with("shell_environment_policy")
-        || (key == "features" && normalized(value).contains("hooks"))
 }
 
 #[cfg(test)]
@@ -138,6 +138,13 @@ mod tests {
             &["-c", "\"features\".hooks=false"],
             &["-c", " features . hooks =false"],
             &["-c", "features={hooks=false}"],
+            // Valor TOML: escape unicode em chave entre aspas. Qualquer troca
+            // da tabela `features` inteira é recusada.
+            &["-c", "features={\"\\u0068ooks\"=false}"],
+            &["-c", "features={\"\\U00000068ooks\"=false}"],
+            &["-c", "features = {\"\\u0068ooks\" = false}"],
+            &["--config=features={}"],
+            &["-c", "\"features\"={web_search=true}"],
             &["-c", "shell_environment_policy.set.GIT_CONFIG_COUNT=\"0\""],
             &["-c", "shell_environment_policy.inherit=\"none\""],
             &["--config=shell_environment_policy={}"],
