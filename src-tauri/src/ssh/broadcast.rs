@@ -50,9 +50,29 @@ pub fn decide(
     BroadcastVerdict::Sent { targets }
 }
 
+/// Tecla crua da rajada pode sair sem gate, menos o que **executa** a linha:
+/// `\r`/`\n` (Enter, ou colar com quebra) e `\x0f` (Ctrl-O: operate-and-get-next
+/// no bash, accept-line-and-down-history no zsh). Esses só saem pelo
+/// [`decide`] — o webview não contorna mandando o Enter dentro de um chunk.
+pub fn write_allowed(bytes: &[u8]) -> bool {
+    !bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 0x0f))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tecla_que_executa_nao_passa_pelo_write() {
+        assert!(write_allowed(b"rm -rf /tmp/x"));
+        assert!(write_allowed(b"\x1b[A"));
+        assert!(write_allowed(b"\x7f\t\x12"));
+        assert!(!write_allowed(b"\r"));
+        assert!(!write_allowed(b"\n"));
+        assert!(!write_allowed(b"rm -rf /\r"));
+        assert!(!write_allowed(b"\x1b[200~a\nb\x1b[201~"));
+        assert!(!write_allowed(b"\x0f"));
+    }
 
     #[test]
     fn comando_benigno_dispara_na_hora() {

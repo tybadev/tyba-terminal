@@ -152,6 +152,10 @@ import {
   runningCommands,
   targetLabel,
 } from "./lib/typedSsh";
+import {
+  broadcastLineOnToggle,
+  classifyBroadcastInput,
+} from "./lib/broadcastInput";
 import type { SshNoteAction } from "./components/SshTypedNote";
 import {
   daemonRow,
@@ -3738,6 +3742,17 @@ export default function App() {
   // Tecla que a reconstrução não acompanha (`↑`, Tab, Ctrl-R…) deixa a linha
   // desconhecida: o core trata como vermelha e pede confirmação.
   const broadcastLineKnown = useRef(true);
+  // Colagem com quebra esperando confirmação: linhas que a quebra executaria
+  // e o que sobra no prompt. Nada foi escrito nos PTYs ainda.
+  const broadcastPending = useRef<{ run: string[]; rest: string } | null>(null);
+  // Ligar a rajada com texto já no prompt dos panes: a linha é desconhecida.
+  const toggleBroadcast = useCallback((on: boolean) => {
+    const fresh = broadcastLineOnToggle(on);
+    broadcastLine.current = fresh.line;
+    broadcastLineKnown.current = fresh.known;
+    broadcastPending.current = null;
+    setBroadcastOn(on);
+  }, []);
 
   // Só os panes do workspace ativo: rajada em sessão que você não está vendo é
   // comando disparado no escuro — metade do valor do broadcast é conferir as
@@ -3772,20 +3787,32 @@ export default function App() {
 
   const submitBroadcast = useCallback(
     async (confirmed: boolean) => {
-      const line = broadcastLine.current;
-      const verdict = await broadcastSubmit(
-        broadcastSet,
-        line,
-        confirmed,
-        broadcastLineKnown.current,
-      );
-      if (verdict.outcome === "needs_confirmation") {
-        setBroadcastAsk(
-          verdict.line_known ? verdict.command : t("broadcastLineUnknown"),
-        );
-        return;
+      const pending = broadcastPending.current;
+      const known = broadcastLineKnown.current && pending === null;
+      if (!confirmed) {
+        const shown = pending
+          ? broadcastLine.current + pending.run.join("\n")
+          : broadcastLine.current;
+        const verdict = await broadcastSubmit(broadcastSet, shown, false, known);
+        if (verdict.outcome === "needs_confirmation") {
+          setBroadcastAsk(
+            verdict.line_known ? verdict.command : t("broadcastLineUnknown"),
+          );
+          return;
+        }
+      } else if (pending) {
+        // Colagem confirmada: cada linha sai como texto + Enter confirmado — o
+        // core recusa quebra de linha no write, então o Enter é sempre dele.
+        for (const line of pending.run) {
+          if (line) await broadcastWrite(broadcastSet, line);
+          await broadcastSubmit(broadcastSet, line, true, false);
+        }
+        if (pending.rest) await broadcastWrite(broadcastSet, pending.rest);
+      } else {
+        await broadcastSubmit(broadcastSet, broadcastLine.current, true, known);
       }
-      broadcastLine.current = "";
+      broadcastPending.current = null;
+      broadcastLine.current = pending?.rest ?? "";
       broadcastLineKnown.current = true;
       setBroadcastAsk(null);
     },
@@ -3795,19 +3822,32 @@ export default function App() {
   const handleBroadcastInput = useCallback(
     (data: string): boolean => {
       if (!broadcastOn || broadcastSet.length === 0) return false;
-      if (data === "\r" || data === "\n") {
-        void submitBroadcast(false).catch(() => {});
-        return true;
-      }
-      if (data === "") {
-        broadcastLine.current = broadcastLine.current.slice(0, -1);
-      } else if (data === "") {
-        broadcastLine.current = "";
-        broadcastLineKnown.current = true;
-      } else if (/[\x00-\x1f]/.test(data)) {
-        broadcastLineKnown.current = false;
-      } else {
-        broadcastLine.current += data;
+      const input = classifyBroadcastInput(data);
+      switch (input.kind) {
+        case "enter":
+          void submitBroadcast(false).catch(() => {});
+          return true;
+        case "run_unknown":
+          broadcastLineKnown.current = false;
+          void submitBroadcast(false).catch(() => {});
+          return true;
+        case "paste_lines":
+          broadcastPending.current = { run: input.run, rest: input.rest };
+          void submitBroadcast(false).catch(() => {});
+          return true;
+        case "backspace":
+          broadcastLine.current = broadcastLine.current.slice(0, -1);
+          break;
+        case "cancel":
+          broadcastLine.current = "";
+          broadcastLineKnown.current = true;
+          break;
+        case "opaque":
+          broadcastLineKnown.current = false;
+          break;
+        case "text":
+          broadcastLine.current += data;
+          break;
       }
       void broadcastWrite(broadcastSet, data).catch((e) => {
         console.error("broadcast", e);
@@ -7775,7 +7815,10 @@ export default function App() {
         command={broadcastAsk ?? ""}
         targets={broadcastSet.length}
         onConfirm={() => void submitBroadcast(true).catch(() => {})}
-        onCancel={() => setBroadcastAsk(null)}
+        onCancel={() => {
+          broadcastPending.current = null;
+          setBroadcastAsk(null);
+        }}
       />
       <NewSessionPrompt
         onConnectHost={(host) => void connectToHost(host)}
@@ -8540,7 +8583,7 @@ export default function App() {
                     targets={broadcastTargets}
                     enabled={broadcastOn}
                     selected={broadcastSet}
-                    onToggle={setBroadcastOn}
+                    onToggle={toggleBroadcast}
                     onSelectedChange={setBroadcastSet}
                   />
                 )}

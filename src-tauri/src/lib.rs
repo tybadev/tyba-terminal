@@ -6257,8 +6257,9 @@ async fn connect_host_group(
     .await?
 }
 
-/// Espelha tecla crua nos alvos. Sem gate de propósito: tecla não executa nada
-/// — o que executa é o Enter, e é lá que o core decide (ver [`broadcast_submit`]).
+/// Espelha tecla crua nos alvos. Sem classificação: tecla comum não executa
+/// nada. O que executa (Enter, quebra de linha colada, Ctrl-O) é recusado aqui,
+/// antes de qualquer PTY, e só sai pelo [`broadcast_submit`], onde o core decide.
 #[tauri::command]
 fn broadcast_write(
     state: State<'_, AppState>,
@@ -6268,6 +6269,9 @@ fn broadcast_write(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&data)
         .map_err(|e| e.to_string())?;
+    if !ssh::broadcast::write_allowed(&bytes) {
+        return Err(crate::error::AppError::new("broadcast.write_refused").to_string());
+    }
     // Falha de um alvo não pode sumir calada: a tecla ir para 1 de 3 hosts e o
     // app dizer "ok" é como o usuário descobre tarde que a rajada não foi.
     let mut failed = Vec::new();
