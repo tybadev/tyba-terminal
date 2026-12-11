@@ -19,8 +19,11 @@ flowchart TD
 | **Painel** | A árvore de splits dentro da aba. Todo painel pode ser dividido de novo. |
 | **Sessão** | O shell, o agente ou a conexão SSH que roda ali. É o processo. |
 
+{/* PRINT: tela-principal — janela inteira no tema claro: sidebar com duas sessões locais e uma SSH fictícia ("api", "web", "deploy@staging"), um cartão de agente em "em andamento", cabeçalho com abas e ícones, terminal dividido em dois panes com o rodapé de chips
+<Frame>![A janela do TYBA](/images/v2/tela-principal.png)</Frame> */}
+
 <Warning>
-**A interface chama workspace de "sessão".** A sidebar, o menu de contexto (*Renomear sessão*, *Opções da sessão*) e a paleta (*Buscar sessão…*) usam a palavra "sessão" para falar do **workspace** — não do shell.
+**A interface chama workspace de "sessão".** A sidebar, o menu de contexto (*Opções da sessão*, *Encerrar sessão*) e a paleta (*Buscar sessão…*) usam a palavra "sessão" para falar do **workspace** — não do shell.
 
 Nesta documentação, *workspace* é a camada e *sessão* é o processo. Quando você vir "sessão" na tela, na maioria das vezes é o workspace.
 </Warning>
@@ -44,6 +47,9 @@ As **Configurações** não ficam na sidebar: estão no menu da conta, o avatar 
 
 ### Filtrar a lista
 
+{/* PRINT: sidebar-filtros — menu "Filtrar sessões" aberto pelo funil da busca, filtro Estado › Precisa de você ligado e virando chip sob a busca, título "2 de 7 sessões"
+<Frame>![Filtros da busca de sessões](/images/v2/sidebar-filtros.png)</Frame> */}
+
 O **funil** no canto direito de *Buscar sessão…* abre o menu de filtros (*Filtrar sessões*):
 
 | Filtro | Valores |
@@ -65,7 +71,7 @@ Os filtros são só da tela: não ficam gravados.
 
 ### Preview ao passar o mouse
 
-Passar o mouse **num workspace da sidebar** abre um cartão com status (*Executando* / *Ocioso* ou o estado do agente), o runner, a pasta, a branch, o diff e a contagem de abas.
+Passar o mouse **num workspace da sidebar** abre um cartão com status (*Executando* / *Pronto* ou o estado do agente), o runner, a pasta, a branch, o diff e a contagem de abas.
 
 <Note>
 Esse preview é **da sidebar**. Passar o mouse numa **aba** não mostra nada — a aba só tem o tooltip do atalho numérico.
@@ -73,7 +79,7 @@ Esse preview é **da sidebar**. Passar o mouse numa **aba** não mostra nada —
 
 ### Dois toggles que mudam a densidade
 
-Em **Configurações → Geral → Barra lateral e terminal**:
+Em **Configurações → Aparência → Barra lateral e terminal**:
 
 | Preferência | O que faz |
 | --- | --- |
@@ -115,7 +121,7 @@ Vazio, ele diz: *Tudo em dia. Notificações de sessões de agente chegam aqui.*
 
 ## A barra de chips
 
-Uma faixa de 24px no **rodapé do terminal**, ligada por padrão. É o que a preferência **Barra de chips** controla.
+Uma faixa de 24px no **rodapé do terminal**, ligada por padrão. É o que a preferência **Rodapé do terminal** (em **Configurações → Aparência → Barra lateral e terminal**) controla.
 
 Seis chips existem — e "diff" na verdade são dois:
 
@@ -128,11 +134,11 @@ Seis chips existem — e "diff" na verdade são dois:
 | **Commits à frente e atrás do upstream** | Some quando os dois são zero. |
 | **Relógio** | Atualiza a cada 30s. |
 
-Padrão: *Alterações não commitadas* e *Revisar diff* à esquerda; *à frente/atrás*, *branch*, *pasta* e *relógio* à direita.
+Padrão: *Alterações não commitadas* e *Revisar diff* à esquerda; *pasta*, *branch*, *à frente/atrás* e *relógio* à direita.
 
 ### Reorganizar
 
-Com a barra ligada, aparece o editor **Chips da barra**: arraste entre **Esquerda**, **Direita** e **Ocultos**. *Restaurar padrão* devolve o arranjo original — mas **não** liga nem desliga a barra.
+Com a barra ligada, aparece o editor **Chips do rodapé**: arraste entre **Esquerda**, **Direita** e **Ocultos**. *Restaurar padrão* devolve o arranjo original — mas **não** liga nem desliga a barra.
 
 Funciona pelo teclado: espaço levanta o chip, as setas movem, espaço solta, `Esc` cancela.
 
