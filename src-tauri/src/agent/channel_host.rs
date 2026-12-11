@@ -134,7 +134,10 @@ pub fn resolve_host_request(
             crate::agent::claude_cli::route(&request.args)
                 == crate::agent::claude_cli::ClaudeRoute::Host
         }
-        HOST_AGENT_CODEX => crate::agent::codex_cli::hosts(&request.args),
+        HOST_AGENT_CODEX => {
+            crate::agent::codex_cli::hosts(&request.args)
+                && crate::agent::codex_cli::breaks_guard(&request.args).is_none()
+        }
         _ => return Err(RefusedReason::UnknownAgent),
     };
     if !hostable {
@@ -546,7 +549,13 @@ mod resolve_tests {
         let resolved = resolve_host_request(200, &request, &deps).expect("hospeda");
         assert_eq!(resolved.session_id, f.session);
         assert_eq!(resolved.args, request.args);
-        for args in [vec!["--version"], vec!["login"]] {
+        for args in [
+            vec!["--version"],
+            vec!["login"],
+            // Desligaria o guarda-corpo: `--disable hooks` vence o `--enable`.
+            vec!["--disable", "hooks"],
+            vec!["-c", "shell_environment_policy.set.GIT_CONFIG_COUNT=\"0\""],
+        ] {
             request.args = args.iter().map(|a| a.to_string()).collect();
             assert_eq!(
                 resolve_host_request(200, &request, &deps),

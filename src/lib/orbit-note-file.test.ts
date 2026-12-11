@@ -211,4 +211,16 @@ describe("só leitura com texto no debounce", () => {
     const again = viewsFromStates([{ nodeId: "n", status: "sensitive", path: PATH } as NoteState], marked);
     expect(again.get("n")).toEqual({ status: "sensitive", path: PATH, copied: true });
   });
+
+  test("arquivo sumido também marca copiado, e o estado relido não apaga", () => {
+    const start = new Map<string, NoteView>([["n", { status: "missing", path: PATH, mine: null }]]);
+    const marked = markCopied(start, "n");
+    expect(marked.get("n")).toEqual({ status: "missing", path: PATH, mine: null, copied: true });
+    expect(markCopied(marked, "n")).toBe(marked);
+    const again = viewsFromStates(
+      [{ nodeId: "n", status: "missing", path: PATH, mine: null } as NoteState],
+      marked,
+    );
+    expect(again.get("n")).toEqual({ status: "missing", path: PATH, mine: null, copied: true });
+  });
 });

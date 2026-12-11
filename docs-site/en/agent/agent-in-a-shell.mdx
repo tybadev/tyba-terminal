@@ -20,7 +20,7 @@ Arguments pass straight through: `claude --resume` and `claude -p "…"` start t
 
 ## And `codex`
 
-A typed `codex` also goes through the integration: it starts free, with the sandbox and approval you configured in it, and with TYBA's `pre-push` hook. Merging and approving PRs and `--no-verify` are refused by the command's text, like with Claude.
+A typed `codex` also goes through the integration: it starts free, with the sandbox and approval you configured in it, and with TYBA's `pre-push` hook. Merging and approving PRs and `--no-verify` are refused by the command's text, like with Claude. An argument that would turn that guardrail off doesn't start codex: `--disable`/`--enable` of a feature with `hooks` in its name and `-c`/`--config` with a key starting with `hooks`, `features.hooks` or `shell_environment_policy` or replacing the whole `features` table.
 
 ## Running without TYBA
 

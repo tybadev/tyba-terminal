@@ -112,6 +112,7 @@ import {
   withoutRecoveredAuthAlerts,
 } from "./lib/authAlert";
 import { agentOpenUrlToastInput } from "./lib/agentOpenUrlToast";
+import { worktreeSetupToastInput } from "./lib/worktreeSetupToast";
 import { agentAlertToast } from "./lib/agentUsage";
 import {
   LaunchConfigScreen,
@@ -265,6 +266,7 @@ import {
   onConfigPrefs,
   onConfigWarnings,
   onAgentOpenUrl,
+  onWorktreeSetup,
   onAgentSandboxWarning,
   onAgentAuthAlert,
   onAgentAlert,
@@ -1801,6 +1803,16 @@ export default function App() {
     };
   }, [t]);
 
+  // Resultado do `.tyba/setup.sh` que o core roda depois de criar o worktree.
+  useEffect(() => {
+    const unlisten = onWorktreeSetup((result) => {
+      pushToast(worktreeSetupToastInput(result, t));
+    });
+    return () => {
+      void unlisten.then((off) => off());
+    };
+  }, [t]);
+
   // Aviso sem ação (ao contrário do toast acima) -- cada SandboxWarningKind
   // vira um toast warning com o texto do §6 (item 35 do contrato).
   //
@@ -2609,6 +2621,7 @@ export default function App() {
     ) => {
       const fresh = await createSession({
         kind: { type: "agent", runner: runner ?? runnerFromCommand(reviewAgent) },
+        agent_command: runner ? undefined : reviewAgent,
         cwd,
         title,
         attach_existing: true,

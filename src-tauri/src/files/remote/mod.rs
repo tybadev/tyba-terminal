@@ -148,7 +148,7 @@ impl FileBackend for SftpBackend<'_> {
         let target = confine_existing(self.fs, self.root, rel)?;
         let st = self.fs.stat(&target).map_err(String::from)?;
         if st.is_dir() {
-            return Err("não é um arquivo".into());
+            return Err(crate::error::AppError::new("files.not_a_file").json());
         }
         let total = st.size;
         let name = leaf_of(rel);
@@ -193,26 +193,27 @@ impl FileBackend for SftpBackend<'_> {
         let target = confine_existing(self.fs, self.root, rel)?;
         let st = self.fs.stat(&target).map_err(String::from)?;
         if !st.is_file() {
-            return Err("não é um arquivo".into());
+            return Err(crate::error::AppError::new("files.not_a_file").json());
         }
         let buf = self
             .fs
             .read_chunk(&target, 0, EDIT_MAX_BYTES as usize + 1)
             .map_err(String::from)?;
         if buf.len() as u64 > EDIT_MAX_BYTES {
-            return Err("arquivo grande demais para editar no painel".into());
+            return Err(crate::error::AppError::new("files.too_big_to_edit").json());
         }
         if buf.contains(&0) {
-            return Err("arquivo binário não é editável".into());
+            return Err(crate::error::AppError::new("files.binary").json());
         }
         let hash = hash_bytes(&buf);
-        let text = String::from_utf8(buf).map_err(|_| "arquivo não é UTF-8 válido")?;
+        let text = String::from_utf8(buf)
+            .map_err(|_| crate::error::AppError::new("files.not_utf8").json())?;
         Ok((text, hash))
     }
 
     fn write(&self, rel: &str, content: &str, expected_hash: &str) -> Result<WriteResult, String> {
         if content.len() as u64 > EDIT_MAX_BYTES {
-            return Err("arquivo grande demais para salvar pelo painel".into());
+            return Err(crate::error::AppError::new("files.too_big_to_save").json());
         }
         let (parent_rel, leaf) = split_leaf(rel)?;
         let parent_real = confine_parent(self.fs, self.root, &parent_rel)?;
@@ -225,10 +226,10 @@ impl FileBackend for SftpBackend<'_> {
         };
         if let Some(st) = &existing {
             if st.is_symlink() {
-                return Err("destino é um symlink; não é editável pelo painel".into());
+                return Err(crate::error::AppError::new("files.target_is_symlink").json());
             }
             if st.is_dir() {
-                return Err("destino não é um arquivo comum".into());
+                return Err(crate::error::AppError::new("files.target_not_regular").json());
             }
         }
         let (disk_hash, perm) = match &existing {
@@ -269,7 +270,7 @@ impl FileBackend for SftpBackend<'_> {
         let parent_real = confine_parent(self.fs, self.root, &parent_rel)?;
         let target = join(&parent_real, &leaf);
         match self.fs.lstat(&target) {
-            Ok(_) => return Err("já existe um item com esse nome".into()),
+            Ok(_) => return Err(crate::error::AppError::new("files.already_exists").json()),
             Err(RemoteError::NotFound) => {}
             Err(e) => return Err(e.into()),
         }
@@ -291,7 +292,7 @@ impl FileBackend for SftpBackend<'_> {
             return Ok(());
         }
         match self.fs.lstat(&dst) {
-            Ok(_) => return Err("já existe um item com esse nome".into()),
+            Ok(_) => return Err(crate::error::AppError::new("files.already_exists").json()),
             Err(RemoteError::NotFound) => {}
             Err(e) => return Err(e.into()),
         }

@@ -693,7 +693,12 @@ fn run_codex_client(socket_path: Option<&Path>, args: &[String]) -> i32 {
     use std::os::unix::process::CommandExt;
 
     let nested = std::env::var("TYBA_HOSTED").as_deref() == Ok("1");
-    if !nested && crate::agent::codex_cli::hosts(args) {
+    // Argumento que desligaria o guarda-corpo: nem pede para hospedar; o
+    // livre recusa com a mensagem.
+    if !nested
+        && crate::agent::codex_cli::hosts(args)
+        && crate::agent::codex_cli::breaks_guard(args).is_none()
+    {
         if let JailOutcome::Exec {
             argv,
             env,

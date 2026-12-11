@@ -56,7 +56,7 @@ fn split_leaf(rel: &str) -> Result<(String, String), String> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or("nome inválido")?
+        .ok_or_else(|| crate::error::AppError::new("files.name_invalid").json())?
         .to_string();
     valid_component(&name)?;
     let parent = path
@@ -99,7 +99,7 @@ fn write_file_hooked<F: FnOnce(&Path)>(
     before_rename: F,
 ) -> Result<WriteResult, String> {
     if content.len() as u64 > EDIT_MAX_BYTES {
-        return Err("arquivo grande demais para salvar pelo painel".into());
+        return Err(crate::error::AppError::new("files.too_big_to_save").json());
     }
     reject_root_rel(rel)?;
     let (parent_rel, leaf) = split_leaf(rel)?;
@@ -234,7 +234,7 @@ mod imp {
             Ok(fd) => {
                 let stat = fs::fstat(&fd).map_err(|e| format!("stat falhou: {e}"))?;
                 if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-                    return Err("destino não é um arquivo comum".into());
+                    return Err(crate::error::AppError::new("files.target_not_regular").json());
                 }
                 let mode = (stat.st_mode as u32) & 0o7777;
                 let mut file = std::fs::File::from(fd);
@@ -245,7 +245,7 @@ mod imp {
             }
             Err(rustix::io::Errno::NOENT) => Ok(None),
             Err(rustix::io::Errno::LOOP) => {
-                Err("destino é um symlink; não é editável pelo painel".into())
+                Err(crate::error::AppError::new("files.target_is_symlink").json())
             }
             Err(e) => Err(format!("falha ao abrir destino: {e}")),
         }
@@ -324,7 +324,9 @@ mod imp {
         let dir = open_dir_verified(root_canon, parent)?;
         if is_dir {
             fs::mkdirat(&dir, leaf, Mode::from_raw_mode(0o755)).map_err(|e| match e {
-                rustix::io::Errno::EXIST => "já existe um item com esse nome".to_string(),
+                rustix::io::Errno::EXIST => {
+                    crate::error::AppError::new("files.already_exists").json()
+                }
                 other => format!("falha ao criar pasta: {other}"),
             })
         } else {
@@ -335,7 +337,9 @@ mod imp {
                 Mode::from_raw_mode(0o644),
             )
             .map_err(|e| match e {
-                rustix::io::Errno::EXIST => "já existe um item com esse nome".to_string(),
+                rustix::io::Errno::EXIST => {
+                    crate::error::AppError::new("files.already_exists").json()
+                }
                 other => format!("falha ao criar arquivo: {other}"),
             })?;
             drop(fd);
@@ -354,7 +358,7 @@ mod imp {
         let to_dir = open_dir_verified(root_canon, to_parent)?;
         // Destino não pode existir (sem seguir symlink).
         match fs::statat(&to_dir, to_leaf, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => return Err("já existe um item com esse nome".into()),
+            Ok(_) => return Err(crate::error::AppError::new("files.already_exists").json()),
             Err(rustix::io::Errno::NOENT) => {}
             Err(e) => return Err(format!("falha ao checar destino: {e}")),
         }
@@ -453,7 +457,7 @@ mod imp {
         let dir = revalidate(root_canon, parent)?;
         let target = dir.join(leaf);
         if target.exists() {
-            return Err("já existe um item com esse nome".into());
+            return Err(crate::error::AppError::new("files.already_exists").json());
         }
         if is_dir {
             std::fs::create_dir(&target).map_err(|e| format!("falha ao criar pasta: {e}"))
@@ -476,7 +480,7 @@ mod imp {
         let from = from_dir.join(from_leaf);
         let to = to_dir.join(to_leaf);
         if to.exists() {
-            return Err("já existe um item com esse nome".into());
+            return Err(crate::error::AppError::new("files.already_exists").json());
         }
         std::fs::rename(&from, &to).map_err(|e| format!("falha ao renomear: {e}"))
     }

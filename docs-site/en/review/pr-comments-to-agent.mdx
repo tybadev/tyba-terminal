@@ -99,7 +99,7 @@ The agent that starts is the same one you would type: free, with your login shel
 | --- | --- |
 | **Claude Code** | `claude` |
 | **Codex** | `codex` |
-| **Other** | the **Agent command** field. Only the binary name counts: `codex` starts Codex, anything else starts Claude Code |
+| **Other** | the **Agent command** field. The program name picks the agent (`codex` starts Codex, anything else starts Claude Code) and the arguments go to it |
 
 The agent **runs inside the worktree before the prompt is pasted**. It has to be a genuinely interactive agent: TYBA waits for the TUI to turn on bracketed paste (`DECSET 2004`) to know the composer is ready — up to 30 attempts of half a second each, because an agent's cold start blows past any fixed `sleep`. A command that never turns on bracketed paste never receives the prompt.
 

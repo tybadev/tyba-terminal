@@ -647,7 +647,7 @@ export function DiffView({
       setComments({});
     } catch (e) {
       setSendState("error");
-      setSendError(String(e));
+      setSendError(translateError(e, t));
     }
   }, [commentList, sendState, onSendToAgent, diff]);
 

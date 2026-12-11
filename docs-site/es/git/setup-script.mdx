@@ -20,7 +20,7 @@ Una vez, en la creación del worktree, justo después del `git worktree add` y a
 
 - **El `cwd` es el worktree**, no el repo principal.
 - Corre en un hilo de fondo. **Nunca bloquea la creación de la sesión.**
-- Si falla, el worktree sigue en pie. El fallo se convierte en log — TYBA guarda la salida del script (con la cola del log, los últimos 400 caracteres, cuando da error) y la sesión sigue.
+- El resultado aparece en un aviso: el éxito se va solo; un fallo queda en pantalla con el código de salida, los últimos 400 caracteres de la salida (con secretos enmascarados) y el botón **Copy output**. El worktree sigue en pie y la sesión sigue.
 
 <Note>
 Sin `.tyba/setup.sh` en el worktree, no pasa nada — ningún aviso, ningún error. No tener script es lo normal.
@@ -115,7 +115,7 @@ El diálogo muestra y sella el `.tyba/setup.sh` **commiteado en HEAD** — el mi
 - **Volver a correr el setup en una sesión existente.** Es creación de worktree, o nada.
 - **`.tyba/setup.ps1` o equivalente.** El contrato es `sh` con el contenido en el stdin.
 - **Timeout.** Un script que se cuelga se queda colgado; la sesión arranca igual.
-- **Panel de logs del setup.** El resultado sale como evento de la sesión, no como una pestaña.
+- **Panel de logs del setup.** El resultado sale en un aviso, no en una pestaña, y la salida no se guarda.
 - **Consentimiento que viaja.** Es tuyo, local, por máquina. Una máquina nueva pregunta de nuevo — es el comportamiento pretendido.
 
 ## Ver también

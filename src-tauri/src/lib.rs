@@ -1289,6 +1289,7 @@ fn cli_run(
             inherit_cwd_from: None,
             initial_prompt: None,
             agent_model: None,
+            agent_command: None,
             prepared_worktree: None,
         },
         session::SessionOwner::Grid,
@@ -1897,7 +1898,11 @@ fn run_cano_decision(app: AppHandle, id: SessionId, decision: session::cano::Can
 #[derive(Clone, serde::Serialize)]
 struct SetupResultPayload {
     session_id: SessionId,
+    branch: String,
     ok: bool,
+    /// Código de saída na falha; `None` no sucesso ou quando o `sh` nem rodou.
+    code: Option<i32>,
+    /// Saída já redigida (`worktree::run_setup`); na falha, só o fim dela.
     log: String,
 }
 
@@ -1923,18 +1928,23 @@ fn run_setup_if_consented(app: &AppHandle, state: &AppState, session: &Session) 
     let path = wt.path.clone();
     let env = worktree::setup_env(&path);
     let session_id = session.id;
+    let branch = wt.branch.clone();
     std::thread::Builder::new()
         .name("worktree-setup".into())
         .spawn(move || {
-            let (ok, log) = match worktree::run_setup(&path, &script, &env) {
-                Ok(log) => (true, log),
-                Err(e) => (false, e),
+            let (ok, code, log) = match worktree::run_setup(&path, &script, &env) {
+                Ok(log) => (true, None, log),
+                Err(e) => (false, e.code, e.log),
             };
+            // Um evento só, com o id no payload: o setup pode terminar antes
+            // de o front assinar um evento por sessão, e aí o resultado sumia.
             let _ = app.emit(
-                &format!("worktree://setup/{session_id}"),
+                "worktree://setup",
                 SetupResultPayload {
                     session_id,
+                    branch,
                     ok,
+                    code,
                     log,
                 },
             );
@@ -2105,6 +2115,7 @@ fn resume_startup(
             inherit_cwd_from: None,
             initial_prompt: None,
             agent_model: None,
+            agent_command: None,
             prepared_worktree: None,
         };
         match sessions.create_shell_session(app.clone(), pty_pool, opts, move |id| {
@@ -2483,7 +2494,7 @@ async fn create_session(
         // Container nasce pelo painel de Docker (open_container_tab), e a
         // sessão no daemon de um host pelo `remote_session_create`.
         SessionKind::Container { .. } | SessionKind::Remote { .. } => {
-            return Err(crate::error::AppError::new("session.kind_unsupported").to_string())
+            return Err(crate::error::AppError::new("session.kind_unsupported").json())
         }
         SessionKind::Ssh { host_id } => {
             let host = state
@@ -2495,7 +2506,7 @@ async fn create_session(
                 .ok_or_else(|| {
                     crate::error::AppError::new("ssh.host_not_found")
                         .with("id", host_id.clone())
-                        .to_string()
+                        .json()
                 })?;
             open_ssh_session(&app, &state, &host, opts.cols, opts.rows)?
         }
@@ -4106,7 +4117,7 @@ async fn worktree_remove(
                 .unwrap_or(false)
     });
     if busy {
-        return Err("worktree tem sessão ativa — encerre a sessão antes de remover".into());
+        return Err(crate::error::AppError::new("worktree.session_active").json());
     }
     worktree::remove(&path, delete_branch, force)
 }
@@ -5267,7 +5278,7 @@ async fn worktree_commit_amend(
 
 /// Rede por clique do usuário (como `session_fetch`), não ação automática.
 #[tauri::command]
-async fn worktree_pull(state: State<'_, AppState>, id: SessionId) -> Result<String, AppError> {
+async fn worktree_pull(state: State<'_, AppState>, id: SessionId) -> Result<u64, AppError> {
     let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
     let path = ctx.path;
     forge_blocking(move || worktree::ops::pull(&path)).await
@@ -5714,6 +5725,7 @@ async fn forge_pr_open_session(
                 inherit_cwd_from: None,
                 initial_prompt: None,
                 agent_model: None,
+                agent_command: None,
                 prepared_worktree: Some(prepared),
             },
             move |sid| session_exited(&handle, sid),
@@ -6233,7 +6245,7 @@ async fn connect_host(
         .ok_or_else(|| {
             crate::error::AppError::new("ssh.host_not_found")
                 .with("id", host_id.clone())
-                .to_string()
+                .json()
         })?;
     let group = match &host.group_id {
         Some(gid) => state
@@ -6316,7 +6328,7 @@ async fn connect_host_group(
             .filter_map(|id| hosts.iter().find(|h| &h.id == id))
             .collect();
         if picked.is_empty() {
-            return Err(crate::error::AppError::new("ssh.host_not_found").to_string());
+            return Err(crate::error::AppError::new("ssh.host_not_found").json());
         }
 
         let mut opened: Vec<Session> = Vec::new();
@@ -6372,7 +6384,7 @@ fn broadcast_write(
         .decode(&data)
         .map_err(|e| e.to_string())?;
     if !ssh::broadcast::write_allowed(&bytes) {
-        return Err(crate::error::AppError::new("broadcast.write_refused").to_string());
+        return Err(crate::error::AppError::new("broadcast.write_refused").json());
     }
     // Falha de um alvo não pode sumir calada: a tecla ir para 1 de 3 hosts e o
     // app dizer "ok" é como o usuário descobre tarde que a rajada não foi.
@@ -6387,7 +6399,7 @@ fn broadcast_write(
     } else {
         Err(crate::error::AppError::new("broadcast.write_failed")
             .with("detail", failed.join("; "))
-            .to_string())
+            .json())
     }
 }
 
@@ -7042,6 +7054,7 @@ async fn spawn_slot(
                 inherit_cwd_from: None,
                 initial_prompt: slot.initial_prompt.clone(),
                 agent_model: slot.agent_model().map(str::to_string),
+                agent_command: None,
                 prepared_worktree: None,
             },
         )
@@ -7091,6 +7104,7 @@ async fn spawn_slot(
             inherit_cwd_from: None,
             initial_prompt: slot.initial_prompt.clone(),
             agent_model: slot.agent_model().map(str::to_string),
+            agent_command: None,
             prepared_worktree: None,
         },
     )
@@ -7428,7 +7442,7 @@ fn reconnect_ssh(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> R
     let session = state
         .sessions
         .get(id)
-        .ok_or_else(|| crate::error::AppError::new("ssh.session_not_found").to_string())?;
+        .ok_or_else(|| crate::error::AppError::new("ssh.session_not_found").json())?;
     // A aba de host (R2 5c): no meio da espera, sonda já; depois do prazo,
     // um ciclo novo.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -7446,7 +7460,7 @@ fn reconnect_ssh(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> R
         return Ok(());
     }
     if !matches!(session.kind, SessionKind::Ssh { .. }) {
-        return Err(crate::error::AppError::new("ssh.not_an_ssh_session").to_string());
+        return Err(crate::error::AppError::new("ssh.not_an_ssh_session").json());
     }
     // O canal SFTP do painel morreu com a conexão anterior; derruba o painel
     // (teardown unificado) para a próxima operação reconstruí-lo sobre a conexão
@@ -9494,6 +9508,7 @@ fn docker_open_project(
                 inherit_cwd_from: None,
                 initial_prompt: None,
                 agent_model: None,
+                agent_command: None,
                 prepared_worktree: None,
             },
             move |id| session_exited(&handle, id),
@@ -9871,20 +9886,17 @@ async fn resume_shell_conversation(
         state.sessions.get(id).map(|s| s.kind),
         Some(SessionKind::Remote { .. })
     ) {
-        return Err("esta sessão roda no servidor: rode o claude --resume você mesmo nela".into());
+        return Err(crate::error::AppError::new("session.resume_remote").json());
     }
     let (conversation, recorded) = state.sessions.shell_resume_target(id)?;
     if state.agent_prober.detected(id).is_some() {
-        return Err("já há um agente rodando neste terminal".into());
+        return Err(crate::error::AppError::new("session.resume_agent_running").json());
     }
     // A integração do shell (OSC 133) tem de dizer "prompt pintado, nada
     // rodando". Sem ela — `exec ssh`, um `read` do rc, shell sem integração —
     // não se digita nada: o convite fica e o dono tenta de novo no prompt.
     if state.pty_pool.hook_expected(id) != Some(true) {
-        return Err(
-            "este terminal não tem a integração do TYBA (só bash e zsh): rode o claude --resume você mesmo"
-                .into(),
-        );
+        return Err(crate::error::AppError::new("session.resume_no_integration").json());
     }
     if state.pty_pool.shell_at_prompt(id) != Some(true) {
         return Err(
@@ -10154,6 +10166,7 @@ async fn session_handoff_open(
             inherit_cwd_from: None,
             initial_prompt: None,
             agent_model: None,
+            agent_command: None,
             prepared_worktree: None,
         },
     )
@@ -10447,25 +10460,22 @@ fn pause_agent(
     // não vai registrar como pausado.
     if paused {
         if !matches!(session.kind, session::SessionKind::Agent { .. }) {
-            return Err("só dá para pausar agente aberto pelo TYBA".into());
+            return Err(crate::error::AppError::new("session.pause_not_agent").json());
         }
         if session.turn_started_at_ms.is_none() {
-            return Err("o agente não está num turno".into());
+            return Err(crate::error::AppError::new("session.pause_no_turn").json());
         }
     }
     state
         .pty_pool
         .pause_group(id, paused)
         .map_err(|e| e.to_string())?;
-    state
-        .sessions
-        .set_paused(app, id, paused, now)
-        .map_err(str::to_string)
+    state.sessions.set_paused(app, id, paused, now)
 }
 
 #[cfg(not(unix))]
 fn pause_agent(_: &AppHandle, _: &AppState, _: SessionId, _: bool) -> Result<(), String> {
-    Err("pausar o agente só existe no macOS e no Linux".into())
+    Err(crate::error::AppError::new("session.pause_unsupported_os").json())
 }
 
 /// Encerra o turno do agente como o dono faria: Esc no PTY (Claude Code e
@@ -14210,6 +14220,7 @@ fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
         inherit_cwd_from: None,
         initial_prompt: None,
         agent_model: None,
+        agent_command: None,
         prepared_worktree: None,
     };
     match state

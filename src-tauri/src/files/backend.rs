@@ -59,20 +59,21 @@ impl FileBackend for LocalBackend {
             .metadata()
             .map_err(|e| format!("arquivo inacessível: {e}"))?;
         if !meta.is_file() {
-            return Err("não é um arquivo".into());
+            return Err(crate::error::AppError::new("files.not_a_file").json());
         }
         if meta.len() > super::EDIT_MAX_BYTES {
-            return Err("arquivo grande demais para editar no painel".into());
+            return Err(crate::error::AppError::new("files.too_big_to_edit").json());
         }
         use std::io::Read;
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)
             .map_err(|e| format!("falha ao ler: {e}"))?;
         if buf.contains(&0) {
-            return Err("arquivo binário não é editável".into());
+            return Err(crate::error::AppError::new("files.binary").json());
         }
         let hash = super::write::hash_bytes(&buf);
-        let text = String::from_utf8(buf).map_err(|_| "arquivo não é UTF-8 válido")?;
+        let text = String::from_utf8(buf)
+            .map_err(|_| crate::error::AppError::new("files.not_utf8").json())?;
         Ok((text, hash))
     }
 

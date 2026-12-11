@@ -12,7 +12,7 @@ export type NoteView =
   | { status: "unconsented" }
   | { status: "unlinked" }
   | { status: "disk"; path: string; flash?: NoteFlash }
-  | { status: "missing"; path: string; mine: string | null }
+  | { status: "missing"; path: string; mine: string | null; copied?: boolean }
   | { status: "sensitive"; path: string; copied?: boolean }
   | { status: "conflict"; path: string | null; disk: string; mine: string }
   | { status: "error"; path: string | null; message: string };
@@ -46,7 +46,9 @@ export function viewOfState(state: NoteState, prev?: NoteView): NoteView {
         ? { status: "disk", path: state.path, flash: prev.flash }
         : { status: "disk", path: state.path };
     case "missing":
-      return { status: "missing", path: state.path, mine: state.mine };
+      return prev?.status === "missing" && prev.path === state.path && prev.copied
+        ? { status: "missing", path: state.path, mine: state.mine, copied: true }
+        : { status: "missing", path: state.path, mine: state.mine };
     case "sensitive":
       return prev?.status === "sensitive" && prev.path === state.path && prev.copied
         ? { status: "sensitive", path: state.path, copied: true }
@@ -89,7 +91,7 @@ export function reconcileNote(
 }
 
 /**
- * A nota virou só leitura (dado sensível) e o editor vai trocar `current`
+ * A nota virou só leitura (dado sensível ou arquivo sumido) e o editor vai trocar `current`
  * por `next`: o texto do dono que o core não viu (`known`: o último que ele
  * recebeu) sairia sem aviso. Devolve esse texto, para a área de
  * transferência, ou `null`. Nunca vai para o arquivo.
@@ -103,10 +105,10 @@ export function unsavedOnReadOnly(
   return current;
 }
 
-/** O aviso de dado sensível diz que o digitado por último foi copiado. */
+/** O aviso (dado sensível, arquivo sumido) diz que o digitado por último foi copiado. */
 export function markCopied(views: NoteViews, nodeId: string): NoteViews {
   const v = views.get(nodeId);
-  if (v?.status !== "sensitive" || v.copied) return views;
+  if ((v?.status !== "sensitive" && v?.status !== "missing") || v.copied) return views;
   const next = new Map(views);
   next.set(nodeId, { ...v, copied: true });
   return next;

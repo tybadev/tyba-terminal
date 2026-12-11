@@ -201,6 +201,9 @@ export interface CreateSessionOpts {
   shell?: string;
   /** Split de shell: o core abre no cwd vivo desta sessão (lido do kernel). */
   inherit_cwd_from?: SessionId;
+  /** "Comando do agente" das Configurações, cru: o core divide em argv (sem
+   * shell) e valida os argumentos. */
+  agent_command?: string;
 }
 
 /** Um shell disponível para abrir uma sessão (ver `listShells`). */
@@ -448,9 +451,9 @@ export const worktreeCommit = (id: SessionId, message: string) =>
 export const worktreeCommitAmend = (id: SessionId, message: string) =>
   invoke<void>("worktree_commit_amend", { id, message });
 
-/** `git pull --ff-only`; devolve um resumo curto ("3 commits", "já em dia"). */
+/** `git pull --ff-only`; devolve quantos commits entraram (0 = já em dia). */
 export const worktreePull = (id: SessionId) =>
-  invoke<string>("worktree_pull", { id });
+  invoke<number>("worktree_pull", { id });
 
 export type HunkAction = "stage" | "unstage" | "discard";
 
@@ -929,6 +932,21 @@ export const worktreeSetSetupConsent = (
   hash: string,
   allow: boolean,
 ) => invoke<void>("worktree_set_setup_consent", { repoRoot, hash, allow });
+
+/** Espelha `SetupResultPayload` do core: `log` já vem redigido e, na falha,
+ * é só o fim da saída. */
+export interface WorktreeSetupResult {
+  session_id: SessionId;
+  branch: string;
+  ok: boolean;
+  code: number | null;
+  log: string;
+}
+
+export const onWorktreeSetup = (
+  handler: (result: WorktreeSetupResult) => void,
+): Promise<UnlistenFn> =>
+  listen<WorktreeSetupResult>("worktree://setup", (e) => handler(e.payload));
 
 export interface AgentRepoConfig {
   hash: string;

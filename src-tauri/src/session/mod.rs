@@ -378,6 +378,11 @@ pub struct CreateSessionOpts {
     /// de [`crate::agent::claude_model_alias`]. Só vale para agente Claude.
     #[serde(default)]
     pub agent_model: Option<String>,
+    /// "Comando do agente" das Configurações (review, conflitos), como o
+    /// usuário escreveu. O core divide em argv sem shell e valida os
+    /// argumentos ([`crate::agent::command_words::agent_args`]).
+    #[serde(default)]
+    pub agent_command: Option<String>,
     /// Worktree já criado pelo core (PR aberto no TYBA) e o repo dele. Nunca
     /// vem do webview (`skip`): um caminho vindo de lá viraria cwd e base do
     /// diff sem nenhuma validação.
@@ -1853,17 +1858,19 @@ impl SessionManager {
         id: SessionId,
         paused: bool,
         now_ms: u64,
-    ) -> Result<Option<Session>, &'static str> {
+    ) -> Result<Option<Session>, String> {
         let mut sessions = self.sessions.write();
-        let s = sessions.get_mut(&id).ok_or("sessão não existe")?;
+        let s = sessions
+            .get_mut(&id)
+            .ok_or_else(|| crate::error::AppError::new("session.not_found").json())?;
         match (paused, s.paused_at_ms) {
             (true, Some(_)) | (false, None) => Ok(None),
             (true, None) => {
                 if !matches!(s.kind, SessionKind::Agent { .. }) {
-                    return Err("só dá para pausar agente aberto pelo TYBA");
+                    return Err(crate::error::AppError::new("session.pause_not_agent").json());
                 }
                 if s.turn_started_at_ms.is_none() {
-                    return Err("o agente não está num turno");
+                    return Err(crate::error::AppError::new("session.pause_no_turn").json());
                 }
                 s.paused_at_ms = Some(now_ms);
                 Ok(Some(s.clone()))
@@ -1883,7 +1890,7 @@ impl SessionManager {
         id: SessionId,
         paused: bool,
         now_ms: u64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), String> {
         if let Some(session) = self.apply_paused(id, paused, now_ms)? {
             emit_status(app, &session);
         }
@@ -1985,7 +1992,9 @@ impl SessionManager {
     /// digitado no shell.
     pub fn shell_resume_target(&self, id: SessionId) -> Result<(String, Option<PathBuf>), String> {
         let sessions = self.sessions.read();
-        let s = sessions.get(&id).ok_or("a sessão não existe mais")?;
+        let s = sessions
+            .get(&id)
+            .ok_or_else(|| crate::error::AppError::new("session.not_found").json())?;
         shell_resume_target_of(s)
     }
 
@@ -2540,23 +2549,24 @@ fn pair_conversation(s: &mut Session, conversation: &str, cwd: Option<&Path>) ->
 
 /// A regra de [`SessionManager::shell_resume_target`], separada para teste.
 fn shell_resume_target_of(s: &Session) -> Result<(String, Option<PathBuf>), String> {
+    let refused = |code: &str| crate::error::AppError::new(code).json();
     if !matches!(s.kind, SessionKind::Shell) {
-        return Err("retomar conversa por aqui só vale para sessão de shell".into());
+        return Err(refused("session.resume_shell_only"));
     }
     if !s.shell_resume_offer {
-        return Err("não há conversa para retomar neste terminal".into());
+        return Err(refused("session.resume_none"));
     }
     if matches!(
         s.status,
         SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
     ) {
-        return Err("o terminal já foi encerrado".into());
+        return Err(refused("session.resume_ended"));
     }
     s.agent_conversation_id
         .clone()
         .filter(|c| crate::agent::conversation::is_plausible(c))
         .map(|c| (c, s.agent_conversation_cwd.clone()))
-        .ok_or_else(|| "a sessão não tem conversa registrada".into())
+        .ok_or_else(|| refused("session.resume_none"))
 }
 
 pub(crate) fn emit_status(app: &AppHandle, session: &Session) {

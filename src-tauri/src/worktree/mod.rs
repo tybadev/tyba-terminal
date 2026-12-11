@@ -495,10 +495,10 @@ fn remove_managed_by(
     managed: bool,
 ) -> Result<(), String> {
     if !managed {
-        return Err("worktree fora do diretório gerenciado do TYBA".into());
+        return Err(crate::error::AppError::new("worktree.not_managed").json());
     }
     if !force && is_dirty(worktree)? {
-        return Err("worktree tem mudanças não commitadas (use force para descartar)".into());
+        return Err(crate::error::AppError::new("worktree.dirty").json());
     }
     let branch = git_text(
         {
@@ -517,9 +517,9 @@ fn remove_managed_by(
         };
         let unmerged = ahead_count(worktree, &base)?;
         if unmerged > 0 {
-            return Err(format!(
-                "worktree tem {unmerged} commit(s) não mergeado(s) (use force para descartar)"
-            ));
+            return Err(crate::error::AppError::new("worktree.unmerged")
+                .with("count", unmerged.to_string())
+                .json());
         }
     }
 
@@ -801,42 +801,60 @@ pub fn setup_env(worktree: &Path) -> Vec<(String, String)> {
     filter_setup_env(std::env::vars(), &crate::shell_path::agent_path(), worktree)
 }
 
+/// Falha do setup: o código de saída (`None` quando nem chegou a rodar ou
+/// morreu por sinal) e o fim da saída, já redigido.
+#[derive(Debug, Clone)]
+pub struct SetupFailure {
+    pub code: Option<i32>,
+    pub log: String,
+}
+
 /// Executa o conteúdo CONSENTIDO via stdin do `sh` — o que roda é
 /// byte a byte o que foi hasheado no consent; trocar o arquivo em
 /// disco entre o check e a execução não muda o que executa.
+///
+/// A saída sai daqui já redigida (ela vai para a tela): mascara antes de
+/// cortar, senão o corte parte um segredo ao meio e a metade não casa.
 pub fn run_setup(
     worktree: &Path,
     script: &SetupScript,
     env: &[(String, String)],
-) -> Result<String, String> {
+) -> Result<String, SetupFailure> {
     use std::io::Write;
 
+    let spawn_failed = |e: String| SetupFailure { code: None, log: e };
     let mut cmd = Command::new("sh");
     cmd.current_dir(worktree).stdin(Stdio::piped()).env_clear();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("setup.sh: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| spawn_failed(format!("setup.sh: {e}")))?;
     child
         .stdin
         .take()
-        .ok_or("stdin do setup indisponível")?
+        .ok_or_else(|| spawn_failed("setup.sh: stdin".into()))?
         .write_all(script.content.as_bytes())
-        .map_err(|e| format!("setup.sh stdin: {e}"))?;
+        .map_err(|e| spawn_failed(format!("setup.sh stdin: {e}")))?;
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("setup.sh: {e}"))?;
-    let log = format!(
+        .map_err(|e| spawn_failed(format!("setup.sh: {e}")))?;
+    let log = crate::session::redact::redact(&format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    );
+    ))
+    .into_owned();
     if !out.status.success() {
         let trimmed = log.trim();
         let skip = trimmed.chars().count().saturating_sub(400);
         let tail: String = trimmed.chars().skip(skip).collect();
-        return Err(format!("setup.sh saiu com {}: {tail}", out.status));
+        return Err(SetupFailure {
+            code: out.status.code(),
+            log: tail,
+        });
     }
     Ok(log)
 }
@@ -1158,7 +1176,7 @@ mod lifecycle_tests {
         std::fs::write(wt.path.join("novo.txt"), "x").unwrap();
 
         let err = remove_managed_by(&wt.path, false, false, true).unwrap_err();
-        assert!(err.contains("não commitadas"), "{err}");
+        assert!(err.contains("worktree.dirty"), "{err}");
         assert!(wt.path.exists());
 
         remove_managed_by(&wt.path, true, true, true).expect("force remove");
@@ -1171,7 +1189,7 @@ mod lifecycle_tests {
         let base = temp_base("unmanaged");
         let repo = temp_repo(&base);
         let err = remove_managed_by(&repo, false, false, false).unwrap_err();
-        assert!(err.contains("fora do diretório gerenciado"), "{err}");
+        assert!(err.contains("worktree.not_managed"), "{err}");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -1355,7 +1373,7 @@ mod lifecycle_tests {
         assert_eq!(report.kept[0].unmerged_commits, 2);
         // Sem base gravada é `-d`: a branch com commits não sai sem `force`.
         let err = remove_managed_by(&review.path, true, false, true).unwrap_err();
-        assert!(err.contains("não mergeado"), "{err}");
+        assert!(err.contains("worktree.unmerged"), "{err}");
         assert!(branch_exists(&repo, "tyba/pr/review"));
 
         std::fs::remove_dir_all(&base).ok();
@@ -1575,7 +1593,7 @@ mod lifecycle_tests {
         git(&wt.path, &["commit", "-qm", "trabalho"]);
 
         let err = remove_managed_by(&wt.path, true, false, true).unwrap_err();
-        assert!(err.contains("não mergeado"), "{err}");
+        assert!(err.contains("worktree.unmerged"), "{err}");
         assert!(wt.path.exists());
 
         remove_managed_by(&wt.path, true, true, true).expect("force");
@@ -1588,14 +1606,23 @@ mod lifecycle_tests {
         let base = temp_base("setupfail");
         let repo = temp_repo(&base);
         std::fs::create_dir_all(repo.join(".tyba")).unwrap();
-        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo quebrou >&2; exit 3\n").unwrap();
+        std::fs::write(
+            repo.join(SETUP_SCRIPT_REL),
+            "echo AKIAIOSFODNN7EXAMPLE; echo quebrou >&2; exit 3\n",
+        )
+        .unwrap();
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-qm", "setup"]);
         let wt = create_in(&base.join("managed"), &repo, "fail", None).unwrap();
         let script = setup_script(&wt.path).expect("script");
 
         let err = run_setup(&wt.path, &script, &[]).unwrap_err();
-        assert!(err.contains("quebrou"), "{err}");
+        assert!(err.log.contains("quebrou"), "{err:?}");
+        assert_eq!(err.code, Some(3));
+        assert!(
+            !err.log.contains("AKIAIOSFODNN7EXAMPLE"),
+            "a saída vai para a tela: passa pela redação: {err:?}"
+        );
         std::fs::remove_dir_all(&base).ok();
     }
     #[test]

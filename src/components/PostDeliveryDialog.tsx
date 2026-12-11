@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { translateError } from "@/lib/errors";
 import { CheckCircle } from "@phosphor-icons/react";
 
 import {
@@ -50,7 +51,7 @@ export function PostDeliveryDialog({
       await disposeSession(session.id);
       onRemoved();
     } catch (e) {
-      setError(String(e));
+      setError(translateError(e, t));
       setBusy(false);
       setArmed(false);
     }
