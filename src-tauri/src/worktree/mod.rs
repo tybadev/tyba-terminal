@@ -727,9 +727,23 @@ pub struct SetupScript {
     pub hash: String,
 }
 
+/// Lê o `.tyba/setup.sh` **commitado no HEAD** de `root`, nunca a cópia de
+/// trabalho. O worktree nasce do HEAD do repo, então o diálogo (que lê no
+/// repo) e a execução (que lê no worktree recém-criado) hasheiam o mesmo blob:
+/// o que se aprova é byte a byte o que roda. Ler a cópia de trabalho no
+/// diálogo fazia um script editado e não commitado ser aprovado e nunca rodar.
 pub fn setup_script(root: &Path) -> Option<SetupScript> {
     let path = root.join(SETUP_SCRIPT_REL);
-    let content = std::fs::read_to_string(&path).ok()?;
+    let blob = run_git(
+        {
+            let mut c = git_in(root);
+            c.args(["cat-file", "blob", &format!("HEAD:{SETUP_SCRIPT_REL}")]);
+            c
+        },
+        "git cat-file",
+    )
+    .ok()?;
+    let content = String::from_utf8(blob).ok()?;
     let hash = format!("{:x}", sha2::Sha256::digest(content.as_bytes()));
     Some(SetupScript {
         path,
@@ -1360,13 +1374,46 @@ mod lifecycle_tests {
 
         std::fs::create_dir_all(repo.join(".tyba")).unwrap();
         std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo oi\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "setup"]);
         let first = setup_script(&repo).unwrap();
         std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo tchau\n").unwrap();
+        git(&repo, &["commit", "-qam", "setup 2"]);
         let second = setup_script(&repo).unwrap();
 
         assert_ne!(first.hash, second.hash);
         assert_eq!(first.hash.len(), 64);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// O diálogo lê no repo e a execução no worktree recém-criado: os dois
+    /// têm de ver o mesmo conteúdo, mesmo com o script editado e não
+    /// commitado no repo — senão a aprovação nunca casa com o que roda.
+    #[test]
+    fn setup_script_consented_in_repo_is_the_one_found_in_the_new_worktree() {
+        let base = temp_base("setupsame");
+        let repo = temp_repo(&base);
+        std::fs::create_dir_all(repo.join(".tyba")).unwrap();
+        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo commitado\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "setup"]);
+        std::fs::write(repo.join(SETUP_SCRIPT_REL), "echo editado\n").unwrap();
+
+        let shown = setup_script(&repo).expect("diálogo");
+        assert_eq!(shown.content, "echo commitado\n");
+        let wt = create_in(&base.join("managed"), &repo, "mesmo", None).unwrap();
+        let runs = setup_script(&wt.path).expect("execução");
+        assert_eq!(shown.hash, runs.hash);
+
+        // Só na cópia de trabalho (nunca commitado): não aparece nem roda.
+        let base2 = temp_base("setupnovo");
+        let repo2 = temp_repo(&base2);
+        std::fs::create_dir_all(repo2.join(".tyba")).unwrap();
+        std::fs::write(repo2.join(SETUP_SCRIPT_REL), "echo novo\n").unwrap();
+        assert!(setup_script(&repo2).is_none());
+
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::remove_dir_all(&base2).ok();
     }
 
     #[test]

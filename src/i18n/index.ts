@@ -1196,7 +1196,7 @@ const resources = {
       worktreeCreating: "Criando worktree…",
       worktreeSetupFound: "Este repo tem um .tyba/setup.sh",
       worktreeSetupHint:
-        "Revise antes de permitir. Roda uma vez na criação do worktree, com env mínimo. Se o script mudar, o Tyba pergunta de novo.",
+        "Revise antes de permitir. É a versão commitada (HEAD) — mudança não commitada não entra. Roda uma vez na criação do worktree, com env mínimo. Se o script mudar, o Tyba pergunta de novo.",
       worktreeSetupAllow: "Permitir e rodar no worktree",
       worktreeSetupConsented: "setup.sh já permitido para este repo.",
       worktreeDefaultPref: "Novas sessões isoladas por padrão",
@@ -4610,7 +4610,7 @@ const resources = {
       worktreeCreating: "Creating worktree…",
       worktreeSetupFound: "This repo has a .tyba/setup.sh",
       worktreeSetupHint:
-        "Review before allowing. Runs once when the worktree is created, with a minimal env. If the script changes, Tyba asks again.",
+        "Review before allowing. This is the committed version (HEAD) — uncommitted changes are not included. Runs once when the worktree is created, with a minimal env. If the script changes, Tyba asks again.",
       worktreeSetupAllow: "Allow and run in the worktree",
       worktreeSetupConsented: "setup.sh already allowed for this repo.",
       worktreeDefaultPref: "Isolate new sessions by default",
