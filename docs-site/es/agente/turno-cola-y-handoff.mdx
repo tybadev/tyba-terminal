@@ -1,0 +1,97 @@
+---
+title: "Turno, cola y Hand off to…"
+sidebarTitle: "Turno, cola y Hand off to…"
+description: "Lo que cambió en el último turno del agente, los prompts que esperan a que termine el turno y el handoff a otro agente con el turno como primer prompt."
+---
+
+Una sesión de agente (abierta por TYBA o el `claude` escrito en un panel) recibe un cajón en el pie de la app, anclado al panel. Su píldora resume el estado: **Queue · 2**, los subagentes, **running 1m12s** durante el turno. Haz clic y el cajón sube con tres pestañas: **Queue**, **Agents** (los [subagentes](/es/agente/subagentes)) y **Turn**.
+
+{/* PRINT: turno-gaveta — cajón "Queue and turn" abierto en la pestaña Turn de una sesión de claude en ~/projetos/loja: el pedido "> adiciona cupom ao carrinho", la línea "2m10s · 48K tokens · $0.42 · 1 commit", la franja "3 files changed in this turn +31 −4", la lista src/carrinho.ts, src/cupom.ts, tests/cupom.test.ts con letras M/A, y los botones "See turn diff" y "Hand off to…".
+<Frame>![La pestaña Turn del cajón con el resumen del último turno](/images/v2/turno-gaveta.png)</Frame> */}
+
+## El resumen del turno
+
+Un turno va desde tu prompt hasta que el agente se detiene. Cuando termina, la pestaña **Turn** muestra:
+
+- el pedido que abrió el turno y hace cuánto terminó;
+- la duración, los tokens y el costo (cuando Claude los informa) y los commits hechos en el turno;
+- una franja con el resultado: *"3 files changed in this turn"* con `+`/`−`, *"No files changed in this turn"*, **Turn failed**, *"You interrupted the turn"* o *"This folder is not a git repository"*;
+- la lista de archivos, con la letra del estado (`A`, `M`, `D`, `R`) y las líneas de cada uno.
+
+**See turn diff**, o el clic en un archivo, abre la sección **Turn** de la [pantalla de Git](/es/git/pantalla-de-git) con el diff.
+
+<Note>
+**La comparación es con la carpeta en el momento del prompt, no con `main`.** Lo que ya estaba sucio antes del turno queda afuera; lo que cambió durante él entra, incluso lo que tú mismo editaste en medio, porque git no sabe quién escribió. Sin git, el resumen muestra solo el tiempo y el costo.
+</Note>
+
+El resumen guarda rutas y conteos, nunca el contenido de los archivos, y no va a la base de datos de TYBA. Los snapshots que permiten el diff quedan en una carpeta privada de TYBA, nunca en tu repositorio, y desaparecen con el turno siguiente.
+
+## La cola de prompts
+
+La pestaña **Queue** guarda prompts para mandar después. Escribe en el campo **Add to queue** y pulsa `⌘↩` (`Ctrl+↩` en Windows y Linux). Cuando el agente cierra el turno, TYBA manda el primero de la cola, como si lo hubieras escrito tú; al final del turno siguiente, el próximo. El estado de arriba dice **Sends when the turn ends** y cuál es el próximo.
+
+{/* PRINT: turno-fila — pestaña Queue del cajón con tres prompts ("roda os testes do carrinho", "atualiza o README da API", "abre o PR"), el estado verde "Sends when the turn ends · next: #1", los botones Pause y Clear y el campo "Add to queue" con ⌘⏎.
+<Frame>![La cola de prompts esperando a que termine el turno](/images/v2/turno-fila.png)</Frame> */}
+
+- Arrastra una línea para cambiar el orden; la **×** saca el prompt de la cola.
+- **Pause** detiene la cola; **Resume** la suelta; **Clear** la vacía.
+- La cola nunca manda con el agente trabajando. Solo avanza cuando el propio agente avisa que terminó, nunca por una suposición de pantalla.
+
+La cola también se pausa sola, y solo tú la reanudas:
+
+| Estado | Por qué |
+| --- | --- |
+| **Paused: approval pending** | El agente está pidiendo permiso. |
+| **Paused: failure** | El turno terminó con un error de la API. |
+| **Paused: you interrupted** | Interrumpiste el turno. |
+| **Paused: sending failed** | El prompt no llegó al agente. |
+| **Paused: you paused** | Pulsaste **Pause**. |
+| **Paused: the agent exited** | El agente se cerró. |
+| **Paused: the session ended** | La sesión terminó. |
+
+La cola vive solo en memoria: un prompt es texto tuyo y puede llevar un secreto, así que nada de ella va al disco.
+
+## Pasarle el trabajo a otro agente
+
+**Hand off to…**, al pie de la pestaña Turn, abre otro agente en la misma carpeta con el último turno como primer prompt. También está en la paleta, en **Hand off to another agent**. Durante el turno el botón queda desactivado (*"Wait for the turn to finish"*).
+
+{/* PRINT: turno-handoff — hoja "Hand off to another agent": From "Claude · turn at 14:32", "Which agent" con Codex (installed) elegido y Gemini desactivado, el cuadro "What goes as the first prompt" con el texto del handoff de ~/projetos/loja (Pedido, O que mudou, lo último que dijo Claude), la nota "agora escreve os testes do cupom" y el botón "Open in Codex".
+<Frame>![La hoja Hand off to another agent](/images/v2/turno-handoff.png)</Frame> */}
+
+<Steps>
+  <Step title="Elige el agente">
+    En **Which agent**, Claude o Codex (el que no es el de origen). Un agente no instalado aparece desactivado; Gemini está en la lista, pero todavía sin soporte.
+  </Step>
+  <Step title="Revisa el primer prompt">
+    **What goes as the first prompt** muestra el texto entero, solo lectura: el pedido del turno, el resultado, los archivos que cambiaron con los conteos y lo último que dijo el agente anterior, citado. El texto se arma en el core y pasa por la redacción de secretos; lo que se reemplazó aparece marcado como **redacted in the core**.
+  </Step>
+  <Step title="Escribe tu nota">
+    **Your note (what to do now):** es la única parte que editas, y va al final del texto (*"e.g. now write the billing tests"*).
+  </Step>
+  <Step title="Abre">
+    **Open in Codex** abre el agente en la misma carpeta, en una pestaña al lado, con el texto como primer prompt.
+  </Step>
+</Steps>
+
+El handoff lleva rutas y conteos del diff, nunca el contenido de los archivos. La sesión nueva empieza sin las aprobaciones de la anterior: el agente nuevo pide permiso a su manera. La carpeta tiene que ser un repositorio git.
+
+<Note>
+El texto del handoff lo arma el core en portugués (*"Handoff de Claude · loja"*, *"Pedido:"* para el pedido, *"O que mudou"* para lo que cambió), sea cual sea el idioma de la app.
+</Note>
+
+## Ver también
+
+<CardGroup cols={2}>
+  <Card title="La pantalla de Git" icon="git-branch" href="/es/git/pantalla-de-git">
+    El diff del turno, con el resto de git.
+  </Card>
+  <Card title="Uso y contexto" icon="gauge" href="/es/agente/uso-y-contexto">
+    Los números que usa el resumen del turno.
+  </Card>
+  <Card title="Subagentes" icon="git-fork" href="/es/agente/subagentes">
+    La pestaña Agents del mismo cajón.
+  </Card>
+  <Card title="Tres agentes en paralelo" icon="columns-3" href="/es/guias/tres-agentes-en-paralelo">
+    Una guía con varios agentes al mismo tiempo.
+  </Card>
+</CardGroup>

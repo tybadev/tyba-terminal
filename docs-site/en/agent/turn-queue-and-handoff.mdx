@@ -1,0 +1,97 @@
+---
+title: "Turn, queue and Hand off to…"
+sidebarTitle: "Turn, queue and Hand off to…"
+description: "What changed in the agent's last turn, the prompts waiting for the turn to end and the handoff to another agent with the turn as its first prompt."
+---
+
+An agent session (opened by TYBA or `claude` typed in a pane) gets a drawer in the app's footer, anchored to the pane. Its pill sums up the state: **Queue · 2**, the subagents, **running 1m12s** during the turn. Click it and the drawer slides up with three tabs: **Queue**, **Agents** (the [subagents](/en/agent/subagents)) and **Turn**.
+
+{/* PRINT: turno-gaveta — "Queue and turn" drawer open on the Turn tab of a claude session in ~/projetos/loja: the request "> adiciona cupom ao carrinho", the line "2m10s · 48K tokens · $0.42 · 1 commit", the strip "3 files changed in this turn +31 −4", the list src/carrinho.ts, src/cupom.ts, tests/cupom.test.ts with M/A letters, and the "See turn diff" and "Hand off to…" buttons.
+<Frame>![The drawer's Turn tab with the summary of the last turn](/images/v2/turno-gaveta.png)</Frame> */}
+
+## The turn summary
+
+A turn runs from your prompt until the agent stops. When it ends, the **Turn** tab shows:
+
+- the request that opened the turn and how long ago it ended;
+- the duration, the tokens and the cost (when Claude reports them) and the commits made in the turn;
+- a strip with the result: *"3 files changed in this turn"* with `+`/`−`, *"No files changed in this turn"*, **Turn failed**, *"You interrupted the turn"* or *"This folder is not a git repository"*;
+- the list of files, with the status letter (`A`, `M`, `D`, `R`) and the lines of each one.
+
+**See turn diff**, or a click on a file, opens the **Turn** section of the [Git screen](/en/git/git-screen) with the diff.
+
+<Note>
+**The comparison is with the folder at prompt time, not with `main`.** What was already dirty before the turn is left out; what changed during it goes in, including what you edited yourself in the middle, because git doesn't know who wrote it. Without git, the summary shows only the time and the cost.
+</Note>
+
+The summary keeps paths and counts, never the content of the files, and doesn't go into TYBA's database. The snapshots that make the diff possible live in a private TYBA folder, never in your repository, and go away with the next turn.
+
+## The prompt queue
+
+The **Queue** tab holds prompts to send later. Write in the **Add to queue** field and press `⌘↩` (`Ctrl+↩` on Windows and Linux). When the agent closes its turn, TYBA sends the first one in the queue, as if you had typed it; at the end of the next turn, the next one. The state at the top says **Sends when the turn ends** and which one is next.
+
+{/* PRINT: turno-fila — the drawer's Queue tab with three prompts ("roda os testes do carrinho", "atualiza o README da API", "abre o PR"), the green state "Sends when the turn ends · next: #1", the Pause and Clear buttons and the "Add to queue" field with ⌘⏎.
+<Frame>![The prompt queue waiting for the turn to end](/images/v2/turno-fila.png)</Frame> */}
+
+- Drag a row to change the order; the **×** removes the prompt from the queue.
+- **Pause** holds the queue; **Resume** releases it; **Clear** empties it.
+- The queue never sends while the agent is working. It only moves when the agent itself says it finished, never on a guess from the screen.
+
+The queue also pauses on its own, and only you resume it:
+
+| State | Why |
+| --- | --- |
+| **Paused: approval pending** | The agent is asking for permission. |
+| **Paused: failure** | The turn ended with an API error. |
+| **Paused: you interrupted** | You interrupted the turn. |
+| **Paused: sending failed** | The prompt didn't reach the agent. |
+| **Paused: you paused** | You pressed **Pause**. |
+| **Paused: the agent exited** | The agent closed. |
+| **Paused: the session ended** | The session ended. |
+
+The queue lives only in memory: a prompt is your text and may carry a secret, so none of it goes to disk.
+
+## Handing off to another agent
+
+**Hand off to…**, at the bottom of the Turn tab, opens another agent in the same folder with the last turn as its first prompt. It is also in the palette, under **Hand off to another agent**. During the turn the button is off (*"Wait for the turn to finish"*).
+
+{/* PRINT: turno-handoff — "Hand off to another agent" sheet: From "Claude · turn at 14:32", "Which agent" with Codex (installed) selected and Gemini off, the "What goes as the first prompt" box with the handoff text from ~/projetos/loja (Pedido, O que mudou, O que o Claude disse por último), the note "agora escreve os testes do cupom" and the "Open in Codex" button.
+<Frame>![The Hand off to another agent sheet](/images/v2/turno-handoff.png)</Frame> */}
+
+<Steps>
+  <Step title="Pick the agent">
+    In **Which agent**, Claude or Codex (whichever isn't the source). An agent that isn't installed shows up off; Gemini is on the list, but not supported yet.
+  </Step>
+  <Step title="Check the first prompt">
+    **What goes as the first prompt** shows the whole text, read-only: the turn's request, the result, the files that changed with their counts and the previous agent's last message, quoted. The text is built in the core and goes through secret redaction; whatever was replaced shows up marked as **redacted in the core**.
+  </Step>
+  <Step title="Write your note">
+    **Your note (what to do now):** is the only part you edit, and it goes at the end of the text (*"e.g. now write the billing tests"*).
+  </Step>
+  <Step title="Open">
+    **Open in Codex** opens the agent in the same folder, in a tab next to this one, with the text as its first prompt.
+  </Step>
+</Steps>
+
+The handoff carries paths and counts from the diff, never the content of the files. The new session starts without the previous one's approvals: the new agent asks for permission its own way. The folder has to be a git repository.
+
+<Note>
+The handoff text is built by the core in Portuguese (*"Handoff de Claude · loja"*, *"Pedido:"* for the request, *"O que mudou"* for what changed), whatever the app's language.
+</Note>
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="The Git screen" icon="git-branch" href="/en/git/git-screen">
+    The turn diff, with the rest of git.
+  </Card>
+  <Card title="Usage and context" icon="gauge" href="/en/agent/usage-and-context">
+    The numbers the turn summary uses.
+  </Card>
+  <Card title="Subagents" icon="git-fork" href="/en/agent/subagents">
+    The Agents tab of the same drawer.
+  </Card>
+  <Card title="Three agents in parallel" icon="columns-3" href="/en/guides/three-agents-in-parallel">
+    A guide with several agents at the same time.
+  </Card>
+</CardGroup>

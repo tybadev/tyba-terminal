@@ -1,0 +1,65 @@
+---
+title: "Launch config"
+description: "Save an arrangement of tabs and panes, with what runs in each one, and open it all at once in a repository."
+---
+
+A **launch config** is a saved arrangement: the tabs, the panes of each tab and what runs in each pane (a shell with a command, a Claude, a Codex or an SSH session). Opening the config brings everything up at once, in the repository's folder. It is meant for the arrangement you set up every day: the dev server in one pane, Claude on the core, Codex on the tests.
+
+A launch config needs a git repository: it stores the repo root and the pane folders relative to it.
+
+## Create
+
+There are two ways, both from the action palette (`⌘P`; `Ctrl+Shift+P` on Windows and Linux):
+
+- **New launch config** opens the empty editor.
+- **Save workspace as launch config** opens the editor already filled with the current workspace's tabs and panes.
+
+{/* PRINT: launch-editor — full-screen "Launch config" with the name "loja: feature", the folder ~/projetos/loja, two tabs ("tab 1", "tab 2"); on tab 1 three panes (claude, codex, shell) with the claude one selected and the panel on the right with Runs = claude, Model = Sonnet, "Folder, from the repo root" = api, "Isolate in a git worktree" off and the "Initial prompt" "Você cuida da API de pagamentos. Leia docs/…"; at the bottom "2 tabs · 4 panes · 0 with their own worktree" and the Save and "Save and open" buttons.
+<Frame>![The launch config editor with three panes and the selected pane's panel](/images/v2/launch-editor.png)</Frame> */}
+
+The editor is a full screen. On the left is the layout of the tabs: **split right** and **split down** create panes, **Duplicate pane** copies the selected one, the divider between panes changes the size and **tab** creates another tab. Click a pane to choose what runs in it; the panel on the right shows the fields:
+
+| Field | What it does |
+| --- | --- |
+| **Runs** | `shell`, `claude`, `codex` or `ssh`. `ssh` only turns on with a host saved in SSH Connections. |
+| **Model** | Only for `claude`: **Default**, Opus, Sonnet or Haiku. |
+| **Folder, from the repo root** | The subfolder the pane opens in, for example `api`. |
+| **Isolate in a git worktree** | The pane opens in its own worktree. *"Reuses this pane's worktree if it already exists; creates it if missing."* |
+| **Command** | Only for `shell`: what to type on open, for example `bun run dev`. |
+| **Run on open** | Only for `shell`. *"Off, the command arrives typed and waits for your Enter."* |
+| **Initial prompt** | For `claude` and `codex`. *"Arrives typed in the input, waiting for your enter."* |
+| **Host** | Only for `ssh`. *"The config stores only a reference to the saved host, never the credential."* |
+
+The bottom sums up the arrangement (*"2 tabs · 4 panes · 0 with their own worktree"*). **Save** stores it; **Save and open** stores it and opens it right away.
+
+<Note>
+**The agent runs free, like the typed one.** The `claude` and `codex` in a launch config ask for permission through their own prompt (for Codex, also through its own sandbox), once. TYBA observes and refuses pushes to `main`/`master` and PR merges, as in any agent session.
+</Note>
+
+<Warning>
+**The initial prompt is stored as you wrote it.** If it looks like it contains a credential, TYBA warns you before saving (*"The prompt for api looks like it holds a credential. It will be stored exactly as you wrote it."*) and asks for **Save anyway**. Put the secret in an environment variable, not in the prompt.
+</Warning>
+
+## Open
+
+- From the palette: saved configs show up in the **Open launch config** group.
+- In **Settings → Agents → Launch shortcuts**: **Open**, **Edit** and **Delete** on each one.
+
+Opening creates a workspace with the config's tabs and panes. If it is already open, TYBA goes to its workspace instead of creating another one. When a pane fails to start, the rest opens anyway and the notice says how many were left out (*"loja: feature opened, but 1 pane failed to start"*).
+
+## See also
+
+<CardGroup cols={2}>
+  <Card title="Claude Code and Codex" icon="bot" href="/en/agent/claude-code-and-codex">
+    The other ways to open an agent.
+  </Card>
+  <Card title="Worktrees" icon="git-branch" href="/en/git/worktrees">
+    What changes when the pane is isolated.
+  </Card>
+  <Card title="Three agents in parallel" icon="columns-3" href="/en/guides/three-agents-in-parallel">
+    A guide with several agents at the same time.
+  </Card>
+  <Card title="Command palette" icon="command" href="/en/interface/command-palette">
+    Where the launch config actions live.
+  </Card>
+</CardGroup>

@@ -39,21 +39,25 @@ La guía [Dos agentes conversando por Orbit](/es/guias/agentes-conversando-en-or
 
 ## Resumen del turno y pasarle el trabajo a otro agente
 
-Cuando termina un turno del agente, la píldora **Turn** en la barra de estado dice cuánto cambió. Abre el cajón **Queue and turn**: el pedido, cuántos archivos cambiaron en este turno (con `+`/`−`), los commits y **See turn diff**, que compara con el `HEAD` del comienzo del turno, no con `main`. En el mismo cajón, **Hand off to…** abre otro agente en la misma carpeta con el último turno como primer prompt (redactado) y una nota tuya. La **Queue** guarda prompts que van al agente cuando termina el turno.
+Cuando termina un turno del agente, la píldora del cajón en el pie dice cuánto cambió. Abre el cajón **Queue and turn**: el pedido, cuántos archivos cambiaron en este turno (con `+`/`−`), los commits y **See turn diff**, que compara con la carpeta como estaba en el momento del prompt, no con `main`. En el mismo cajón, **Hand off to…** abre otro agente en la misma carpeta con el último turno como primer prompt (redactado) y una nota tuya. La **Queue** guarda prompts que van al agente cuando termina el turno. Ver [Turno, cola y Hand off to…](/es/agente/turno-cola-y-handoff).
 
 {/* PRINT: novidades-resumo-do-turno — cajón "Queue and turn" abierto en la pestaña Turn: "3 files changed in this turn", lista con src/carrinho.ts +24 −3 etc., botones "See turn diff" y "Hand off to…". Sesión de claude en ~/projetos/loja.
 <Frame>![El cajón Queue and turn con el resumen del turno](/images/v2/novidades-resumo-do-turno.png)</Frame> */}
 
 ## Git completo en una pantalla
 
-El ícono **Git** en el encabezado abre una pantalla entera de Git, con **Fetch**, **Pull** y **Push** arriba y las secciones **Changes**, **Review**, **History**, **Pull requests**, **CI** y **Turn**. **History** muestra el grafo de commits con filtro por autor y branch; **Pull requests** y **CI** traen la lista, el detalle y el log del job sin salir de la app. El diff de la sesión sigue siendo contra la base fija del worktree. Ver [Leer el diff](/es/review/leer-el-diff), [Pull requests](/es/review/pull-requests) y [Commit y push](/es/review/commit-y-push).
+El ícono **Git** en el encabezado abre una pantalla entera de Git, con **Fetch**, **Pull** y **Push** arriba y las secciones **Changes**, **Review**, **History**, **Pull requests**, **CI** y **Turn**. **History** muestra el grafo de commits con filtro por autor y branch; **Pull requests** y **CI** traen la lista, el detalle y el log del job sin salir de la app. El diff de la sesión sigue siendo contra la base fija del worktree. Ver [La pantalla de Git](/es/git/pantalla-de-git).
 
 {/* PRINT: novidades-git-historico — pantalla de Git en la sección History: columna "Graph" con dos branches (main y tyba/carrinho-a3f19c02), columnas Commit, Description, Author y Date, autores ficticios.
 <Frame>![La pantalla de Git en History, con el grafo de commits](/images/v2/novidades-git-historico.png)</Frame> */}
 
 ## Uso, contexto y el límite que se acerca
 
-En las sesiones de Claude que abre TYBA, lee el uso por la statusline de Claude, sin borrar la statusline que ya tenías: sigue apareciendo, y TYBA solo lee los números. La línea de uso del agente, en el cajón de Agents, muestra **context N%** y los tokens; al 85% de la ventana de 5 horas sale el aviso **Usage limit is close**, y cuando el agente se detiene por un error de la API el aviso dice **The agent stopped:** y el motivo. Ver [Notificaciones](/es/agente/notificaciones).
+En las sesiones de Claude que abre TYBA, lee el uso por la statusline de Claude, sin borrar la statusline que ya tenías: sigue apareciendo, y TYBA solo lee los números. La línea de uso del agente, en el cajón de Agents, muestra **context N%** y los tokens; al 85% de la ventana de 5 horas sale el aviso **5h limit at 85%**, con la hora en que se reinicia, y cuando el agente se detiene por un error de la API el aviso dice **The agent stopped:** y el motivo. Ver [Uso y contexto](/es/agente/uso-y-contexto).
+
+## Launch config en pantalla completa
+
+La launch config pasó a ser una pantalla completa: dibujas las pestañas y los paneles y eliges, en cada uno, lo que corre (shell con comando, Claude con modelo, Codex o SSH), la carpeta, el prompt inicial y si el panel queda en un worktree propio. **Save workspace as launch config** convierte la disposición abierta en una config. Ver [Launch config](/es/agente/launch-config).
 
 ## La CLI `tyba`
 
