@@ -28,8 +28,10 @@ Preencha:
 
 Clique em **Criar sessão isolada**.
 
-{/* PRINT: guia-paralelo-dialogo — diálogo "Nova sessão isolada em worktree" preenchido: Título da task "cupom de desconto", toggle "Subir um agente neste worktree" ligado, Agente "Claude Code", Prompt inicial com o texto do cupom. Repositório ~/projetos/loja.
-<Frame>![O diálogo de sessão isolada preenchido](/images/v2/guia-paralelo-dialogo.png)</Frame> */}
+<Frame>
+  <img className="block dark:hidden" src="/images/v2/guia-paralelo-dialogo-claro.png" alt="O diálogo de sessão isolada preenchido" />
+  <img className="hidden dark:block" src="/images/v2/guia-paralelo-dialogo-escuro.png" alt="O diálogo de sessão isolada preenchido" />
+</Frame>
 </Step>
 <Step title="Se o repositório tiver .tyba/setup.sh, decida">
 Se o projeto versiona um `.tyba/setup.sh`, o diálogo mostra **Este repo tem um .tyba/setup.sh**, com o script inteiro. Leia e ligue **Permitir e rodar no worktree** se ele for seguro: ele instala dependências e prepara o `.env` em cada worktree novo. A aprovação vale para aquele conteúdo, então a segunda e a terceira sessão já vêm com *setup.sh já permitido para este repo.* Ver [Preparar um repositório para o time](/pt-br/guias/repositorio-para-o-time).

@@ -92,8 +92,10 @@ Sem **Permitir**, o arquivo é como se não existisse, e a sessão sobe normalme
 <Step title="Ao criar o primeiro worktree">
 O diálogo de sessão isolada mostra **Este repo tem um .tyba/setup.sh** com o script **inteiro** e o toggle **Permitir e rodar no worktree**. Ao ligar, o script roda; nos próximos worktrees, o diálogo já vem com *setup.sh já permitido para este repo.* O resultado sai num aviso: *setup.sh rodou em …*, ou, se falhar, o código de saída, o fim da saída (com segredos mascarados) e **Copiar saída**.
 
-{/* PRINT: guia-time-setup — diálogo "Nova sessão isolada em worktree" com a seção "Este repo tem um .tyba/setup.sh", o script inteiro visível e o toggle "Permitir e rodar no worktree" ligado.
-<Frame>![O setup.sh mostrado no diálogo de worktree](/images/v2/guia-time-setup.png)</Frame> */}
+<Frame>
+  <img className="block dark:hidden" src="/images/v2/guia-paralelo-dialogo-claro.png" alt="O setup.sh mostrado no diálogo de worktree" />
+  <img className="hidden dark:block" src="/images/v2/guia-paralelo-dialogo-escuro.png" alt="O setup.sh mostrado no diálogo de worktree" />
+</Frame>
 </Step>
 <Step title="No dia a dia">
 Os snippets aparecem na paleta de snippets (`⌘⇧R` / `Ctrl+Alt+Shift+R`) marcados como do repositório. Escolher `migrar` pede o `ambiente`, com `dev` preenchido. Na linha do TYBA, `testes` vira `bun test`, mas só porque nenhum comando do shell se chama `testes`: snippet de repositório **nunca** toma o lugar de um comando que já existe, como `ls` ou `git`.

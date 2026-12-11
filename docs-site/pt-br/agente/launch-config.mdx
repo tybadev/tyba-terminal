@@ -14,8 +14,10 @@ Há dois caminhos, os dois pela paleta de ações (`⌘P`; `Ctrl+Shift+P` no Win
 - **Nova launch config** abre o editor vazio.
 - **Salvar workspace como launch config** abre o editor já com as abas e panes do workspace atual.
 
-{/* PRINT: launch-editor — tela cheia "Launch config" com o nome "loja: feature", a pasta ~/projetos/loja, duas abas ("aba 1", "aba 2"); na aba 1 três panes (claude, codex, shell) com o do claude selecionado e o painel à direita com Roda = claude, Modelo = Sonnet, "Pasta, a partir da raiz do repo" = api, "Isolar em git worktree" desligado e o "Prompt inicial" "Você cuida da API de pagamentos. Leia docs/…"; no pé "2 abas · 4 panes · 0 com worktree próprio" e os botões Salvar e "Salvar e abrir".
-<Frame>![O editor de launch config com três panes e o painel do pane selecionado](/images/v2/launch-editor.png)</Frame> */}
+<Frame>
+  <img className="block dark:hidden" src="/images/v2/launch-editor-claro.png" alt="O editor de launch config com dois panes e o painel do pane selecionado" />
+  <img className="hidden dark:block" src="/images/v2/launch-editor-escuro.png" alt="O editor de launch config com dois panes e o painel do pane selecionado" />
+</Frame>
 
 O editor é uma tela cheia. À esquerda fica o desenho das abas: **dividir ao lado** e **dividir abaixo** criam panes, **Duplicar pane** copia o selecionado, a divisória entre panes muda o tamanho e **aba** cria outra aba. Clique num pane para escolher o que roda nele; o painel à direita mostra os campos:
 
