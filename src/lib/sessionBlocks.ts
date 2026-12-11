@@ -1,3 +1,4 @@
+import type { ProfileColor, ProfileRef } from "./accountProfile";
 import type {
   Block,
   PaneId,
@@ -44,6 +45,9 @@ export interface SessionBlocksData {
   cellWidthPx: number;
   openedCwd: string | null;
   openedAtMs: number | null;
+  /** Perfis (P4): o perfil da sessão, em primitivos (o `memo` compara por valor). */
+  openedProfileName: string | null;
+  openedProfileColor: ProfileColor | null;
   active: boolean;
   command: string;
   /** Quando o comando em execução começou, pelo relógio do core. */
@@ -74,7 +78,7 @@ export interface SessionBlocksData {
  * que ela previne compila, roda e não aparece na tela — só custa quadro.
  */
 export function sessionBlocksData(input: {
-  session: { id: SessionId; created_at: string };
+  session: { id: SessionId; created_at: string; profile?: ProfileRef | null };
   pane: { pane: PaneId; x: number; y: number; w: number; h: number };
   blocks: Block[] | undefined;
   live: boolean;
@@ -116,6 +120,8 @@ export function sessionBlocksData(input: {
     cellWidthPx: input.cellWidthPx,
     openedCwd: input.cwd?.cwd ?? input.cwd?.canonical ?? null,
     openedAtMs: Date.parse(input.session.created_at) || null,
+    openedProfileName: input.session.profile?.name ?? null,
+    openedProfileColor: input.session.profile?.color ?? null,
     active: input.active,
     command: input.command ?? "",
     commandStartedAtMs: input.commandStartedAtMs ?? null,

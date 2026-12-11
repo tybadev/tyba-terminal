@@ -36,6 +36,8 @@ import {
   type TabId,
 } from "../lib/ipc";
 import { zoomCapsule } from "../lib/panes";
+import { firstProfile, loginAccountKey } from "../lib/accountProfileView";
+import { ProfileDot } from "./ProfileChip";
 import { tabAttention } from "../lib/sessionStatus";
 import { remoteTabGlyph } from "../lib/remoteTab";
 import {
@@ -189,6 +191,14 @@ function paneGlyphs(
     });
 }
 
+/** Perfis (P4): o perfil da aba de terminal, o do pane em foco primeiro. */
+function tabProfile(tab: Tab, sessions: Map<SessionId, Session>) {
+  if (!tab.root || tab.view) return null;
+  const leaves = leafSessions(tab.root);
+  const focused = tab.active_pane ? paneSession(tab.root, tab.active_pane) : null;
+  return firstProfile(focused ? [focused, ...leaves] : leaves, sessions);
+}
+
 /** O cwd da primeira sessão da aba que já tem um — o rótulo usa a pasta, o
  *  tooltip o caminho inteiro. */
 function tabCwd(tab: Tab, cwds: Record<string, SessionCwd>): string | null {
@@ -225,6 +235,13 @@ export function tabLabel(
     const name = known !== id.slice(0, 12) ? known : container.title.replace(/^sh: /, "");
     return i18n.t("tabContainerShell", { name });
   }
+  // Perfis (P3): a aba de login diz a conta, não a pasta.
+  const login = tab.root
+    ? leafSessions(tab.root)
+        .map((id) => sessions.get(id)?.login_for)
+        .find(Boolean)
+    : null;
+  if (login) return i18n.t("profileLoginTab", { account: i18n.t(loginAccountKey(login)) });
   const cwd = tabCwd(tab, cwds);
   if (cwd) return dirLabel(cwd);
   if (tab.title) return tab.title;
@@ -378,6 +395,7 @@ export function TabBar({
         // aqui só se pinta, no mesmo desenho do ponto da barra lateral.
         const attention = attentionOf(tab);
         const icon = tabIcon(tab, byId, hostColors, agentOf);
+        const profile = tabProfile(tab, byId);
         const onHost = onDetach ? hostDaemonSession(tab, byId) : null;
         const pill = (
           <button
@@ -398,6 +416,7 @@ export function TabBar({
                 : "font-medium text-tyba-text-muted hover:text-tyba-text"
             }`}
           >
+            {profile && <ProfileDot name={profile.name} color={profile.color} />}
             {icon ? (
               <span
                 className={`relative flex shrink-0 ${

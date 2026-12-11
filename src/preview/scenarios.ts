@@ -8,7 +8,7 @@ import { openGitScreen } from "../lib/gitScreen";
 import { requestHandoff } from "../lib/handoff";
 import { dockerScreenSelect, openDockerPanel, openFilesPanel } from "../lib/ipc";
 import type { NotificationEntry, RemoteAgent, RemoteDaemon, Session } from "../lib/ipc";
-import { seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
+import { PREFS, seedDesign, seedDraft, seedGroups, seedMolds, type setup } from "./core";
 import { DESIGN_MARKS, DESIGN_PAGE } from "./fixtures-design";
 import { ID, REPO, SESSIONS, TURN_HANDOFF } from "./fixtures";
 import { GIT_SESSION, REMOTE_DAEMONS, REMOTE_HOSTS, SSH_HOST_GROUPS, SSH_HOSTS } from "./fixtures-screens";
@@ -235,6 +235,9 @@ async function remoteDetail() {
   byText("h2", /^Hosts SSH$/)?.scrollIntoView({ block: "start" });
 }
 
+const ACME = { id: "acme", name: "Acme", color: "blue" as const };
+const PESSOAL = { id: "pessoal", name: "Pessoal", color: "green" as const };
+
 /** Estado inicial do core falso por cenário (antes do app montar). */
 export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
   main: { branch: "main" },
@@ -272,6 +275,25 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
   "pane-remote-installed": REMOTE_PANE_SETUP,
   // Quadro 3 do RemotoR2: ⌘T › Conexões com o daemon de build-01.
   "new-session-remote": REMOTE_SETUP,
+  // Quadro Perfis: P1, P2, P3 e P4.
+  "settings-profiles": { profiles: true },
+  "settings-profiles-new": { profiles: true },
+  "profile-login": {
+    profiles: true,
+    workspace: "ws-api",
+    sessions: { [ID.dev]: { profile: ACME, login_for: "claude" } },
+  },
+  "profile-sessions": {
+    profiles: true,
+    branch: "main",
+    sessions: {
+      [ID.api]: { profile: ACME },
+      [ID.dev]: { profile: ACME },
+      [ID.claudeApi]: { profile: ACME },
+      [ID.site]: { profile: PESSOAL },
+    },
+  },
+  "new-session-profiles": { profiles: true, branch: "main", sessions: { [ID.api]: { profile: ACME } } },
   // Quadros 1, 2, 5 e 7 do RemotoR2: a aba de sessão no daemon.
   "pane-daemon-live": daemonTab(),
   "pane-daemon-connecting": daemonTab({ connection: "connecting" }),
@@ -516,6 +538,19 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
     remove.click();
   },
   "new-session-remote": () => menu("newSession"),
+  "settings-profiles": async () => {
+    await settingsPage("Perfis");
+    (await waitFor(() => document.querySelector<HTMLElement>('button[aria-label="Abrir o detalhe do perfil"]'))).click();
+  },
+  "settings-profiles-new": async () => {
+    await settingsPage("Perfis");
+    (await waitFor(() => byText("button", /^Novo perfil$/))).click();
+  },
+  "new-session-profiles": () => {
+    PREFS["pref.default_session_dir"] = "~/acme/billing-api";
+    PREFS["pref.last_session_dir"] = "~/personal/blog";
+    return menu("newSession");
+  },
   "pane-remote-offer": () =>
     emit("remote-daemon://offer", { session_id: ID.prod, host_id: "host-build", target: "linux_x86_64" }),
   "pane-remote-installed": () =>

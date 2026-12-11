@@ -1,4 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { ProfileRef } from "../lib/accountProfile";
+import { ProfileChip } from "./ProfileChip";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -69,6 +71,8 @@ interface Props {
   program?: string | null;
   /** A branch onde o comando vai rodar, quando se sabe. Ver o rodapé. */
   branch?: string | null;
+  /** Perfis (P4): o perfil com que a sessão nasceu, antes do caminho. */
+  profile?: ProfileRef | null;
   /**
    * A caixa nasce com o foco?
    *
@@ -171,6 +175,7 @@ export function CommandLine({
   cwd,
   program,
   branch = null,
+  profile = null,
   focusOnMount = false,
   scope,
   focusNonce,
@@ -1024,10 +1029,11 @@ export function CommandLine({
             de apertar Enter que essa distinção importa.
             A branch vem antes, em azul (a cor do git): com dois painéis em
             repositórios diferentes, a da status bar é só a do painel ativo. */}
-        {(where || branch) && !collapsed && (
+        {(where || branch || profile) && !collapsed && (
           // No claro, branch e caminho a 13px, o caminho em muted (quadro
           // Shell, `.cmdl`).
           <span className="flex shrink-0 items-center gap-2 truncate pt-[var(--tyba-mk-cmd-where-pt,6px)] font-mono text-[length:var(--tyba-mk-cmd-where-size,11px)] leading-[var(--tyba-mk-cmd-where-lh,17px)] text-[var(--tyba-mk-cmd-where-ink,var(--tyba-text-faint))]">
+            {profile && <ProfileChip name={profile.name} color={profile.color} small />}
             {branch && <span className="text-tyba-blue">{branch}</span>}
             {where && <span title={cwd ?? undefined}>{where}</span>}
           </span>

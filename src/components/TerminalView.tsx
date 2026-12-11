@@ -12,6 +12,7 @@ import {
   ShieldSlash,
   Terminal as TerminalGlyph,
   WarningOctagon,
+  Users,
 } from "@phosphor-icons/react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -399,6 +400,9 @@ interface Props {
   remoteInstall?: RemoteInstall | null;
   /** S5b: "Configurações" do cartão de falha. */
   onOpenSettings?: () => void;
+  /** Perfis (P3): a aba de login de uma conta do perfil. A faixa diz em que
+   * perfil o login fica e volta a Configurações › Perfis. */
+  profileLogin?: { name: string; onBack: () => void } | null;
   onEndPrevious?: () => void;
   /** O último "Encerrar" não matou a sessão lá: a faixa diz por quê. */
   previousError?: string | null;
@@ -640,6 +644,7 @@ export function TerminalView({
   remoteAgentWait = null,
   remoteInstall = null,
   onOpenSettings,
+  profileLogin = null,
   onEndPrevious,
   previousError = null,
   onReopenShell,
@@ -1569,6 +1574,16 @@ export function TerminalView({
           )
         }
         message={i18n.t(remoteNotice.messageKey, remoteNotice.params)}
+      />
+    )}
+    {profileLogin && rect && visible && !exited && (
+      <SessionNoticeBar
+        rect={rect}
+        tone="cyan"
+        icon={<Users size={12} className="text-tyba-blue" />}
+        message={i18n.t("profileLoginNotice", { name: profileLogin.name })}
+        actionLabel={i18n.t("profileBackToSettings")}
+        onAction={profileLogin.onBack}
       />
     )}
     {remoteHost && remoteElsewhere && rect && visible && !exited && (

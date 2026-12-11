@@ -6,6 +6,7 @@ import { emit } from "@tauri-apps/api/event";
 
 import type { DrawerState, Host, HostGroup, LayoutState, RemoteHostDaemon, RepoSnapshot, Session, Workspace } from "../lib/ipc";
 import type { Graph, Run } from "../lib/orbit";
+import type { AccountProfileView, AccountStatus } from "../lib/accountProfile";
 import type { Template } from "../lib/orbitTemplate";
 import type { ClipInfo, Mark } from "../lib/orbitDesign";
 import {
@@ -76,6 +77,48 @@ export const state = {
   booting: [] as string[],
   /** Repos a mais no `repo_snapshots`, só no cenário que pede. */
   snapshots: [] as RepoSnapshot[],
+  /** Perfis (quadro Perfis): só nos cenários que pedem; nos outros, nenhum. */
+  profiles: [] as AccountProfileView[],
+};
+
+// Quadro Perfis: dados fictícios do próprio quadro (Acme e Pessoal).
+export const PREVIEW_PROFILES: AccountProfileView[] = [
+  {
+    id: "acme",
+    name: "Acme",
+    color: "blue",
+    folders: ["~/acme/*", "~/clients/acme-*"],
+    git_access: "https_gh",
+    git_name: "Dev",
+    git_email: "dev@acme.example",
+    vars: [],
+    dir: "~/.tyba/profiles/acme",
+  },
+  {
+    id: "pessoal",
+    name: "Pessoal",
+    color: "green",
+    folders: ["~/personal/*"],
+    git_access: "https_gh",
+    git_name: "Dev",
+    git_email: "dev@personal.example",
+    vars: [],
+    dir: "~/.tyba/profiles/pessoal",
+  },
+];
+const PROFILE_STATUS: Record<string, AccountStatus> = {
+  acme: {
+    claude: { state: "in", who: "dev@acme.example" },
+    codex: { state: "out", who: null },
+    gh: { state: "in", who: "acme-dev" },
+    git: { state: "in", who: null },
+  },
+  pessoal: {
+    claude: { state: "in", who: "dev@personal.example" },
+    codex: { state: "in", who: null },
+    gh: { state: "in", who: "dev-personal" },
+    git: { state: "in", who: null },
+  },
 };
 
 function activeWorkspace(): Workspace {
@@ -142,7 +185,7 @@ const themeState = () => ({
 });
 
 // O quadro mostra o Docker no header (o dono liga o ícone nas Configurações).
-const PREFS: Record<string, string> = { "pref.code.show_containers": "on" };
+export const PREFS: Record<string, string> = { "pref.code.show_containers": "on" };
 const LSP_READY = { state: "ready", server: "typescript", diagnostics: 0, truncated: false };
 
 const REMOTE_DAEMON_STATES: Record<string, RemoteHostDaemon> = {};
@@ -378,6 +421,12 @@ const handlers: Record<string, Handler> = {
   update_check: () => null,
   config_warnings: () => [],
   list_hosts: () => HOSTS,
+  list_account_profiles: () => state.profiles,
+  account_profile_status: ({ id }) => PROFILE_STATUS[String(id)],
+  account_profile_public_key: () => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE Acme (TYBA)",
+  // ⌘T: a pasta padrão do preview pega o Acme; a pessoal, nenhum.
+  resolve_account_profiles: ({ paths }) =>
+    (paths as string[]).map((p) => (p === "~" ? null : { id: "acme", name: "Acme", color: "blue" })),
   // O ⌘T (NewSessionPrompt) só mostra os shells com mais de um.
   list_shells: () => [],
   // Listas que o Inbox e o boot leem: vazias no preview (null derrubava o Inbox).
@@ -742,7 +791,10 @@ export function setup(opts: {
   remoteElsewhere?: string[];
   /** Linhas do Inbox só deste cenário, antes das de sempre. */
   notifications?: typeof NOTIFICATIONS;
+  /** Perfis do quadro Perfis (Acme e Pessoal). */
+  profiles?: boolean;
 }): void {
+  if (opts.profiles) state.profiles = PREVIEW_PROFILES;
   if (opts.remoteElsewhere) REMOTE_ELSEWHERE.push(...opts.remoteElsewhere);
   if (opts.notifications) NOTIFICATIONS.unshift(...opts.notifications);
   if (opts.remoteDaemons) Object.assign(REMOTE_DAEMON_STATES, opts.remoteDaemons);

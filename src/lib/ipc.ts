@@ -8,6 +8,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import type { MenuSpec } from "./appMenu";
 import type { QueueState } from "./promptQueue";
+import type { ProfileRef } from "./accountProfile";
 
 export type SessionId = string;
 
@@ -163,6 +164,10 @@ export interface Session {
    * de uma de host desanexada). Só ela deixa a tela trocar o "encerrada"
    * pelo vivo. */
   epoch?: number;
+  /** Perfis: o perfil com que a sessão nasceu (não troca). Gravado no store. */
+  profile?: ProfileRef | null;
+  /** Perfis: a conta que esta aba de login entra ("claude", "codex", "gh"). */
+  login_for?: string | null;
 }
 
 export interface RateWindow {
