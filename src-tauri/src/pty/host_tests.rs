@@ -631,9 +631,10 @@ fn corte_no_meio_da_saida_volta_sem_buraco_nem_repeticao() {
     let _exit = come_back(&pool, &app, &daemon, id);
     wait_screen(&pool, id, "fim");
     let lines: Vec<String> = pool
-        .scrollback_lines(id)
+        .scrollback_rows(id)
         .unwrap()
         .into_iter()
+        .map(|r| r.text.trim_end().to_string())
         .filter(|l| l.starts_with('L'))
         .collect();
     let expected: Vec<String> = (1..=40).map(|i| format!("L{i}")).collect();

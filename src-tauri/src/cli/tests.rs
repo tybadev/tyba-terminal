@@ -141,7 +141,7 @@ const FAKE_AWS: &str = "AKIAFAKEFAKEFAKEFAKE";
 const FAKE_SK: &str = "sk-FAKEfakeFAKEfakeFAKEfake00";
 const FAKE_KEY_BODY: &str = "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRQ==";
 
-fn fake_scrollback(_: SessionId) -> Option<Vec<String>> {
+fn fake_scrollback(_: SessionId) -> Option<Vec<ScreenRow>> {
     Some(
         [
             "$ echo oi",
@@ -155,7 +155,10 @@ fn fake_scrollback(_: SessionId) -> Option<Vec<String>> {
             "fim",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(|s| ScreenRow {
+            text: s.to_string(),
+            wrapped: false,
+        })
         .collect(),
     )
 }
@@ -271,6 +274,216 @@ fn capture_args_are_validated_locally() {
     ] {
         assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
     }
+}
+
+/// As linhas físicas que um `vt100` de verdade guarda depois de `bytes`
+/// (`PtyPool::scrollback_rows` lê as mesmas, com a flag de soft-wrap).
+fn rows_after(bytes: &[u8], rows: u16, cols: u16) -> Vec<ScreenRow> {
+    let mut parser = vt100::Parser::new(rows, cols, 100);
+    parser.process(bytes);
+    let screen = parser.screen();
+    screen
+        .rows(0, cols)
+        .enumerate()
+        .map(|(i, text)| ScreenRow {
+            text,
+            wrapped: screen.row_wrapped(i as u16),
+        })
+        .collect()
+}
+
+fn shaped(rows: Vec<ScreenRow>, trim: bool, unwrap: bool) -> Vec<String> {
+    let request = ControlRequest {
+        trim,
+        unwrap,
+        ..capture_request("1", None)
+    };
+    capture_lines(rows, &request)
+}
+
+#[test]
+fn capture_keeps_screen_rows_and_unwrap_joins_soft_wraps() {
+    // Tela de 10 colunas: a primeira linha quebra por largura; a segunda é
+    // uma quebra de verdade (`\r\n`) e não junta nunca.
+    let rows = rows_after(b"abcdefghijKLMNO\r\ncurta\r\nfim", 6, 10);
+    assert!(rows[0].wrapped, "o vt100 marca o soft-wrap");
+
+    assert_eq!(
+        shaped(rows.clone(), false, false),
+        ["abcdefghij", "KLMNO", "curta", "fim", "", ""],
+        "sem flag: como na tela, com as linhas em branco do fim"
+    );
+    assert_eq!(
+        shaped(rows.clone(), true, false),
+        ["abcdefghij", "KLMNO", "curta", "fim"]
+    );
+    assert_eq!(
+        shaped(rows.clone(), false, true),
+        ["abcdefghijKLMNO", "curta", "fim", "", ""]
+    );
+    assert_eq!(
+        shaped(rows, true, true),
+        ["abcdefghijKLMNO", "curta", "fim"]
+    );
+}
+
+#[test]
+fn trim_only_drops_blank_lines_at_the_end() {
+    let rows = rows_after(b"um\r\n\r\ndois\r\n", 6, 20);
+    assert_eq!(shaped(rows, true, false), ["um", "", "dois"]);
+}
+
+#[test]
+fn a_secret_split_by_the_width_is_redacted_even_without_unwrap() {
+    // A chave cai partida em duas linhas da tela: sozinha, nenhuma metade
+    // casa com o padrão. A redação roda na linha lógica inteira.
+    let line = format!("token: {FAKE_SK}");
+    let rows = rows_after(line.as_bytes(), 6, 16);
+    assert!(rows[0].wrapped);
+    for (trim, unwrap) in [(false, false), (true, false), (true, true)] {
+        let out = shaped(rows.clone(), trim, unwrap);
+        assert_clean(&out);
+        assert!(
+            !out.iter().any(|l| l.contains("FAKEfake")),
+            "nem metade da chave sai: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn capture_flags_are_parsed() {
+    let parsed = parse_args(&args(&["capture", "api", "--trim", "--unwrap"])).unwrap();
+    assert!(parsed.request.trim && parsed.request.unwrap);
+    let parsed = parse_args(&args(&["capture", "api"])).unwrap();
+    assert!(!parsed.request.trim && !parsed.request.unwrap);
+    assert!(parse_args(&args(&["ls", "--trim"])).is_err());
+    assert!(parse_args(&args(&["run", "--unwrap", "--", "ls"])).is_err());
+}
+
+// ================================ `tyba whoami` ================================
+
+fn whoami_request(pane: &str) -> ControlRequest {
+    ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: "whoami".into(),
+        target: Some(pane.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn whoami_says_where_the_pane_is() {
+    let (layout, mut sessions) = fixture();
+    sessions[1].cwd = Some(PathBuf::from("/projetos/api"));
+    let pane = sessions[1].id.to_string();
+    let response = handle(&whoami_request(&pane), &layout, &sessions, fake_scrollback);
+    let w: WhoamiResult = serde_json::from_value(response.result.unwrap()).unwrap();
+    assert!(w.exists);
+    assert_eq!(w.pane, pane);
+    assert_eq!(w.session, pane);
+    assert_eq!(w.workspace.as_deref(), Some("api"));
+    assert_eq!(w.label.as_deref(), Some("corrige o parser"));
+    assert_eq!(w.cwd.as_deref(), Some("/projetos/api"));
+}
+
+#[test]
+fn whoami_of_a_pane_that_is_gone_exits_with_3() {
+    let (layout, sessions) = fixture();
+    let gone = SessionId::new_v4().to_string();
+    let response = handle(&whoami_request(&gone), &layout, &sessions, fake_scrollback);
+    let result = response.result.unwrap();
+    let w: WhoamiResult = serde_json::from_value(result.clone()).unwrap();
+    assert!(!w.exists);
+    assert_eq!(w.workspace, None);
+    let invocation = parse_args(&args(&["whoami"])).unwrap();
+    assert_eq!(command_exit_code(&invocation, &result), EXIT_TARGET);
+    assert!(render_whoami(&w).contains("não existe mais"));
+
+    let empty = handle(&whoami_request(""), &layout, &sessions, fake_scrollback);
+    assert_eq!(empty.code, Some(EXIT_USAGE));
+}
+
+#[test]
+fn whoami_takes_no_pane() {
+    let parsed = parse_args(&args(&["whoami", "--json"])).unwrap();
+    assert_eq!(parsed.request.op, "whoami");
+    assert_eq!(parsed.request.target, None);
+    assert!(parsed.json);
+    assert!(parse_args(&args(&["whoami", "1"])).is_err());
+}
+
+// ================================ `tyba wait` ================================
+
+#[test]
+fn wait_args_and_durations() {
+    let parsed = parse_args(&args(&["wait", "api"])).unwrap();
+    assert_eq!(parsed.request.op, "wait");
+    assert_eq!(parsed.request.target.as_deref(), Some("api"));
+    assert_eq!(parsed.request.timeout_ms, None);
+    for (text, ms) in [
+        ("30s", 30_000),
+        ("5m", 300_000),
+        ("1h", 3_600_000),
+        ("500ms", 500),
+        ("7", 7_000),
+    ] {
+        let parsed = parse_args(&args(&["wait", "api", "--for", text])).unwrap();
+        assert_eq!(parsed.request.timeout_ms, Some(ms), "{text}");
+    }
+    for bad in [
+        &["wait"][..],
+        &["wait", "a", "b"],
+        &["wait", "a", "--for"],
+        &["wait", "a", "--for", "0"],
+        &["wait", "a", "--for", "dez"],
+        &["wait", "a", "--for", "-3s"],
+        &["ls", "--for", "3s"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn wait_exits_with_the_command_code() {
+    let invocation = parse_args(&args(&["wait", "api"])).unwrap();
+    let code = |result: serde_json::Value| command_exit_code(&invocation, &result);
+    assert_eq!(
+        code(serde_json::json!({"pane": "p", "exit_code": 3, "waited": true})),
+        3
+    );
+    // Já no prompt: o código do último comando.
+    assert_eq!(
+        code(serde_json::json!({"pane": "p", "exit_code": 2, "waited": false})),
+        2
+    );
+    // Nenhum comando ainda: nada a esperar.
+    assert_eq!(
+        code(serde_json::json!({"pane": "p", "exit_code": null, "waited": false})),
+        EXIT_OK
+    );
+    // Terminou sem o shell dizer o código.
+    assert_eq!(
+        code(serde_json::json!({"pane": "p", "exit_code": null, "waited": true})),
+        EXIT_FAILURE
+    );
+}
+
+#[test]
+fn wait_for_a_pane_that_does_not_exist_is_target_error_over_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctl").join("control.sock");
+    let (layout, sessions) = fixture();
+    // O app de verdade resolve o alvo com o mesmo `resolve_target`.
+    let handler: ControlHandler = Arc::new(move |req, _| {
+        match resolve_target(&layout, &sessions, req.target.as_deref().unwrap_or("")) {
+            Ok(_) => ControlResponse::error(EXIT_FAILURE, "não devia chegar aqui"),
+            Err(response) => response,
+        }
+    });
+    let _server = ControlServer::bind(&socket, handler).unwrap();
+    let (code, _, err) = run_capture(&["wait", "zz-nenhum"], &socket);
+    assert_eq!(code, EXIT_TARGET);
+    assert!(err.contains("nenhum pane"), "{err}");
 }
 
 // ======================= socket de verdade num tempdir =======================

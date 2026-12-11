@@ -32,6 +32,9 @@ pub const EXIT_FAILURE: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_TARGET: i32 = 3;
 pub const EXIT_NOT_RUNNING: i32 = 4;
+/// `tyba wait --for`: o prazo acabou com o comando ainda rodando. O mesmo
+/// código do `timeout(1)`.
+pub const EXIT_TIMEOUT: i32 = 124;
 /// Ctrl-C: o shell já reporta 128+SIGINT quando o sinal mata o processo.
 pub const EXIT_INTERRUPTED: i32 = 130;
 
@@ -39,7 +42,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 const CONTROL_SOCKET_FILE: &str = "control.sock";
 const SUBCOMMANDS: &[&str] = &[
     "ls", "capture", "run", "events", "send", "skill", "focus", "close", "resize", "zoom", "swap",
-    "move",
+    "move", "whoami", "wait",
 ];
 const CLI_MODE: &str = "_cli";
 /// A skill que ensina o Claude Code a usar a CLI (`tyba skill`).
@@ -50,14 +53,26 @@ const SKILL_MARKER: &str = "<!-- Gerado por `tyba skill`.";
 const USAGE: &str = "\
 uso:
   tyba ls [--json]       sessões e panes do TYBA aberto, com o estado do agente
-  tyba capture <pane> [--lines N] [--json]
-                         o scrollback do pane, já redigido (sem segredos)
+  tyba whoami [--json]   o pane de onde você chama (TYBA_PANE): sessão,
+                         workspace, pasta e se ele ainda existe no TYBA; pane
+                         que não existe mais sai com 3
+  tyba capture <pane> [--lines N] [--trim] [--unwrap] [--json]
+                         o scrollback do pane, já redigido (sem segredos),
+                         linha por linha como na tela; --trim tira as linhas
+                         em branco do fim; --unwrap junta as linhas que o
+                         terminal quebrou por largura
   tyba run [--wait] [--split] [--cwd DIR] [--idempotency-key K] [--json] -- <comando>
                          abre uma aba com um shell e digita o comando nela;
                          com --split, divide o seu pane (lado a lado) em vez
                          de abrir aba, e o foco fica com você; com --wait,
                          espera o fim e devolve a saída (redigida) e sai com
                          o código do comando
+  tyba wait <pane> [--for DURAÇÃO] [--json]
+                         espera o comando que está rodando no pane terminar e
+                         sai com o código dele; sem comando rodando, sai na
+                         hora com o código do último (0 se nenhum rodou);
+                         --for (30s, 5m, 1h, 500ms; número = segundos) limita
+                         a espera: passou do prazo, sai com 124
   tyba send <pane> [--idempotency-key K] [--json] [--] <texto>
                          manda o texto ao agente (claude, codex) do pane, só
                          com ele parado esperando você; nunca a um shell nem
@@ -105,7 +120,8 @@ A CLI fala com o app aberto: com o TYBA fechado, ela sai com 4. No macOS e
 no Linux, com o processo das sessões de pé, os terminais seguem rodando e
 voltam quando o app abre; sem ele, fecham com o app.
 Saída: 0 ok, 1 falha, 2 uso inválido, 3 alvo não achado/ambíguo,
-       4 TYBA não está aberto, 130 interrompido.";
+       4 TYBA não está aberto, 124 prazo do `wait --for` acabou,
+       130 interrompido. `run --wait` e `wait` saem com o código do comando.";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlRequest {
@@ -117,6 +133,16 @@ pub struct ControlRequest {
     /// `capture --lines N`: só as últimas N linhas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines: Option<usize>,
+    /// `capture --trim`: sem as linhas em branco do fim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trim: bool,
+    /// `capture --unwrap`: as linhas que o terminal quebrou por largura voltam
+    /// inteiras.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unwrap: bool,
+    /// `wait --for`: quanto esperar, em ms. Sem ele, até o comando acabar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     /// `run`: a linha de shell a digitar no pane novo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -317,6 +343,35 @@ pub struct CaptureResult {
     pub pane: String,
     /// Já redigidas: o texto cru nunca sai do app.
     pub lines: Vec<String>,
+}
+
+/// A saída do `tyba whoami --json`. Campos estáveis: só se acrescenta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoamiResult {
+    /// O `TYBA_PANE` de quem perguntou.
+    pub pane: String,
+    /// A sessão do core (`TYBA_SESSION`): hoje o mesmo id do pane.
+    pub session: String,
+    /// A sessão ainda existe no TYBA aberto.
+    pub exists: bool,
+    /// O workspace onde o pane está na tela; `null` fora do layout.
+    pub workspace: Option<String>,
+    /// O título do pane, redigido.
+    pub label: Option<String>,
+    /// A pasta da sessão, redigida; `null` quando o core não sabe.
+    pub cwd: Option<String>,
+}
+
+/// A saída do `tyba wait --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitResult {
+    pub pane: String,
+    /// O código do comando; `null` quando o shell não disse (ou, sem
+    /// `waited`, quando nenhum comando fechou ainda no pane).
+    pub exit_code: Option<i32>,
+    /// `true`: havia um comando rodando e ele terminou. `false`: o shell já
+    /// estava no prompt, e `exit_code` é o do último comando.
+    pub waited: bool,
 }
 
 /// A saída de `tyba focus|close|resize|zoom|swap|move --json`.
@@ -549,13 +604,13 @@ pub fn run_result(pane: String, done: waiters::Done) -> RunResult {
 }
 
 /// Lado do app: responde um pedido já autenticado (peer do mesmo usuário).
-/// `scrollback` lê o texto CRU de um pane (`PtyPool::scrollback_lines`); a
-/// redação acontece aqui, antes de qualquer byte sair.
+/// `scrollback` lê as linhas CRUAS de um pane (`PtyPool::scrollback_rows`);
+/// a redação acontece aqui, antes de qualquer byte sair.
 pub fn handle(
     request: &ControlRequest,
     layout: &LayoutState,
     sessions: &[Session],
-    scrollback: impl Fn(SessionId) -> Option<Vec<String>>,
+    scrollback: impl Fn(SessionId) -> Option<Vec<ScreenRow>>,
 ) -> ControlResponse {
     let to_response = |value: Result<serde_json::Value, serde_json::Error>| match value {
         Ok(value) => ControlResponse::ok(value),
@@ -574,8 +629,15 @@ pub fn handle(
             };
             to_response(serde_json::to_value(CaptureResult {
                 pane,
-                lines: redacted_tail(raw, request.lines),
+                lines: capture_lines(raw, request),
             }))
+        }
+        "whoami" => {
+            let pane = request.target.as_deref().unwrap_or("").trim();
+            if pane.is_empty() {
+                return ControlResponse::error(EXIT_USAGE, "falta o pane (TYBA_PANE)");
+            }
+            to_response(serde_json::to_value(whoami(layout, sessions, pane)))
         }
         other => ControlResponse::error(EXIT_USAGE, format!("operação desconhecida: {other}")),
     }
@@ -616,25 +678,107 @@ fn resolve_pane(listing: &Listing, target: &str) -> Result<String, ControlRespon
     }
 }
 
-/// Redige o scrollback INTEIRO e só depois corta as últimas `lines`: a
-/// redação de chave PEM depende das linhas de antes (o BEGIN), e cortar
-/// primeiro deixaria o corpo de uma chave passar.
-fn redacted_tail(raw: Vec<String>, lines: Option<usize>) -> Vec<String> {
-    let logical = raw
-        .into_iter()
-        .map(|text| crate::blocks::LogicalLine {
-            text,
-            runs: Vec::new(),
-        })
-        .collect();
-    let mut out: Vec<String> = crate::blocks::redact_lines(logical)
-        .into_iter()
-        .map(|l| l.text)
-        .collect();
-    if let Some(n) = lines {
+pub use crate::pty::ScreenRow;
+
+/// O `capture`, das linhas físicas do terminal ao que sai do app:
+/// 1. junta as linhas que o terminal quebrou por largura (`wrapped`) numa
+///    linha lógica e redige o scrollback INTEIRO por linha lógica: um
+///    segredo partido pela largura só casa inteiro, e a chave PEM depende
+///    das linhas de antes (o BEGIN);
+/// 2. sem `--unwrap`, devolve as linhas como na tela; a lógica que a
+///    redação mexeu sai inteira (já redigida), porque parti-la de novo
+///    exigiria adivinhar a largura do que entrou no lugar;
+/// 3. `--trim` tira as linhas em branco do fim (a tela abaixo do cursor);
+/// 4. só então corta as últimas `lines`: cortar antes deixaria o corpo de
+///    uma chave passar.
+pub fn capture_lines(rows: Vec<ScreenRow>, request: &ControlRequest) -> Vec<String> {
+    let mut logical: Vec<(String, Vec<String>)> = Vec::new();
+    let mut text = String::new();
+    let mut physical = Vec::new();
+    for row in rows {
+        physical.push(row.text.trim_end().to_string());
+        if row.wrapped {
+            text.push_str(&row.text);
+        } else {
+            text.push_str(row.text.trim_end());
+            logical.push((std::mem::take(&mut text), std::mem::take(&mut physical)));
+        }
+    }
+    if !physical.is_empty() {
+        logical.push((text, physical));
+    }
+    let redacted = crate::blocks::redact_lines(
+        logical
+            .iter()
+            .map(|(text, _)| crate::blocks::LogicalLine {
+                text: text.clone(),
+                runs: Vec::new(),
+            })
+            .collect(),
+    );
+    let mut out = Vec::new();
+    for ((original, physical), redacted) in logical.into_iter().zip(redacted) {
+        if request.unwrap || redacted.text != original {
+            out.push(redacted.text);
+        } else {
+            out.extend(physical);
+        }
+    }
+    if request.trim {
+        while out.last().is_some_and(|l| l.is_empty()) {
+            out.pop();
+        }
+    }
+    if let Some(n) = request.lines {
         out.drain(..out.len().saturating_sub(n));
     }
     out
+}
+
+/// O `whoami` do pane `pane` (o `TYBA_PANE` de quem chamou). Pane que o core
+/// não conhece vem com `exists: false`; quem decide o código é o cliente.
+pub fn whoami(layout: &LayoutState, sessions: &[Session], pane: &str) -> WhoamiResult {
+    let session = SessionId::parse_str(pane)
+        .ok()
+        .and_then(|id| sessions.iter().find(|s| s.id == id));
+    let listing = build_listing(layout, sessions);
+    let placed = listing
+        .workspaces
+        .iter()
+        .find_map(|w| w.panes.iter().find(|p| p.id == pane).map(|p| (w, p)));
+    WhoamiResult {
+        pane: pane.to_string(),
+        session: pane.to_string(),
+        exists: session.is_some(),
+        workspace: placed.map(|(w, _)| w.name.clone()),
+        label: placed.map(|(_, p)| p.label.clone()),
+        cwd: session
+            .and_then(|s| s.cwd.as_ref())
+            .map(|dir| redact::redact(&dir.to_string_lossy()).into_owned()),
+    }
+}
+
+/// `--for`: `500ms`, `30s`, `5m`, `1h`; número sozinho = segundos. Em ms,
+/// maior que zero.
+fn parse_duration(text: &str) -> Result<u64, String> {
+    let bad = || format!("--for pede uma duração como 30s, 5m, 1h ou 500ms, veio '{text}'");
+    let (number, unit_ms) = if let Some(n) = text.strip_suffix("ms") {
+        (n, 1)
+    } else if let Some(n) = text.strip_suffix('s') {
+        (n, 1_000)
+    } else if let Some(n) = text.strip_suffix('m') {
+        (n, 60_000)
+    } else if let Some(n) = text.strip_suffix('h') {
+        (n, 3_600_000)
+    } else {
+        (text, 1_000)
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit_ms))
+        .filter(|ms| *ms > 0)
+        .ok_or_else(bad)
 }
 
 // ================================ cliente ================================
@@ -754,6 +898,9 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
     let mut lines = None;
     let mut wait = false;
     let mut split = false;
+    let mut trim = false;
+    let mut unwrap = false;
+    let mut timeout_ms = None;
     let mut direction: Option<String> = None;
     let mut idempotency_key = None;
     let mut cwd = None;
@@ -772,6 +919,20 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             }
             "--split" if op == "run" => {
                 split = true;
+                continue;
+            }
+            "--trim" if op == "capture" => {
+                trim = true;
+                continue;
+            }
+            "--unwrap" if op == "capture" => {
+                unwrap = true;
+                continue;
+            }
+            "--for" if op == "wait" => {
+                timeout_ms = Some(parse_duration(
+                    rest.next().ok_or("--for pede uma duração")?,
+                )?);
                 continue;
             }
             flag @ ("--left" | "--right" | "--up" | "--down" | "--back") if op == "focus" => {
@@ -843,7 +1004,11 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         }),
         ("ls", _) => Err("`tyba ls` não recebe pane nem --lines".into()),
         ("capture", [target]) => Ok(Invocation {
-            request: request("capture", Some(target.clone())),
+            request: ControlRequest {
+                trim,
+                unwrap,
+                ..request("capture", Some(target.clone()))
+            },
             json,
             split: false,
         }),
@@ -869,6 +1034,22 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             split: false,
         }),
         ("events", _) => Err("`tyba events` não recebe pane nem --lines".into()),
+        // O pane vem do `TYBA_PANE`, no [`run`].
+        ("whoami", []) if lines.is_none() => Ok(Invocation {
+            request: request("whoami", None),
+            json,
+            split: false,
+        }),
+        ("whoami", _) => Err("`tyba whoami` não recebe pane: usa o TYBA_PANE".into()),
+        ("wait", [target]) if lines.is_none() => Ok(Invocation {
+            request: ControlRequest {
+                timeout_ms,
+                ..request("wait", Some(target.clone()))
+            },
+            json,
+            split: false,
+        }),
+        ("wait", _) => Err("uso: `tyba wait <pane> [--for 30s]`".into()),
         ("send", [target, words @ ..]) if lines.is_none() => {
             let text = match (command, words.is_empty()) {
                 (Some(text), true) => text,
@@ -1006,6 +1187,21 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
             }
         }
     }
+    if invocation.request.op == "whoami" {
+        match std::env::var("TYBA_PANE")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+        {
+            Some(pane) => invocation.request.target = Some(pane),
+            None => {
+                let _ = writeln!(
+                    err,
+                    "tyba: você não está num pane do TYBA (falta TYBA_PANE)"
+                );
+                return EXIT_USAGE;
+            }
+        }
+    }
     if invocation.request.op == "events" {
         return events::watch(socket, invocation.json, out, err);
     }
@@ -1029,6 +1225,13 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
     }
     let result = response.result.unwrap_or(serde_json::Value::Null);
     let exit = command_exit_code(&invocation, &result);
+    if invocation.request.op == "whoami" && exit == EXIT_TARGET {
+        let pane = result.get("pane").and_then(|p| p.as_str()).unwrap_or("");
+        let _ = writeln!(
+            err,
+            "tyba: o pane {pane} (TYBA_PANE) não existe mais no TYBA aberto"
+        );
+    }
     let rendered = if invocation.json {
         Ok(format!("{result}\n"))
     } else if invocation.request.op == "capture" {
@@ -1039,6 +1242,11 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
             Some(lines) => lines.iter().map(|l| format!("{l}\n")).collect(),
             None => format!("{}\n", r.pane),
         })
+    } else if invocation.request.op == "whoami" {
+        serde_json::from_value::<WhoamiResult>(result).map(|w| render_whoami(&w))
+    } else if invocation.request.op == "wait" {
+        // Como o `wait` do shell: o código diz tudo.
+        Ok(String::new())
     } else if invocation.request.op == "send" {
         serde_json::from_value::<SendResult>(result).map(|r| {
             if r.delivered {
@@ -1078,6 +1286,21 @@ fn command_exit_code(invocation: &Invocation, result: &serde_json::Value) -> i32
             _ => EXIT_FAILURE,
         };
     }
+    if invocation.request.op == "whoami" {
+        return match result.get("exists").and_then(serde_json::Value::as_bool) {
+            Some(true) => EXIT_OK,
+            _ => EXIT_TARGET,
+        };
+    }
+    if invocation.request.op == "wait" {
+        let waited = result.get("waited").and_then(serde_json::Value::as_bool);
+        return match result.get("exit_code").and_then(serde_json::Value::as_i64) {
+            Some(code @ 0..=255) => code as i32,
+            // Shell no prompt e nenhum comando fechou ainda: nada a esperar.
+            None if waited == Some(false) => EXIT_OK,
+            _ => EXIT_FAILURE,
+        };
+    }
     if invocation.request.op != "run" || !invocation.request.wait {
         return EXIT_OK;
     }
@@ -1112,6 +1335,19 @@ fn render_listing(listing: &Listing) -> String {
     text
 }
 
+fn render_whoami(w: &WhoamiResult) -> String {
+    let mut text = format!("pane       {}\nsessão     {}\n", w.pane, w.session);
+    if !w.exists {
+        text.push_str("estado     não existe mais no TYBA aberto\n");
+        return text;
+    }
+    let or_dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "—".into());
+    text.push_str(&format!("workspace  {}\n", or_dash(&w.workspace)));
+    text.push_str(&format!("rótulo     {}\n", or_dash(&w.label)));
+    text.push_str(&format!("pasta      {}\n", or_dash(&w.cwd)));
+    text
+}
+
 fn state_label(state: Option<&str>) -> &'static str {
     match state {
         Some("running") => "rodando",
@@ -1131,9 +1367,11 @@ const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 fn exchange(socket: &Path, request: &ControlRequest) -> Result<ControlResponse, (i32, String)> {
     use std::io::{BufRead, BufReader, Read};
 
-    // `run --wait` espera o comando, que pode levar horas: sem teto. O resto
-    // é leitura de estado, e 10 s é muito.
-    let timeout = (!request.wait).then(|| std::time::Duration::from_secs(10));
+    // `run --wait` e `wait` esperam o comando, que pode levar horas: sem
+    // teto (o `--for` do `wait` corre no app). O resto é leitura de estado, e
+    // 10 s é muito.
+    let timeout =
+        (!request.wait && request.op != "wait").then(|| std::time::Duration::from_secs(10));
     let stream = open_request(socket, request, timeout)?;
     let failure = |e: std::io::Error| (EXIT_FAILURE, format!("falha falando com o TYBA: {e}"));
     let mut line = String::new();
