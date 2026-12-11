@@ -1041,7 +1041,7 @@ const resources = {
         "Quem recebe os comentários do diff quando não há sessão aberta no worktree: o Tyba abre uma sessão, sobe esse agente e cola o prompt no composer.",
       reviewAgentCustom: "Comando custom…",
       reviewAgentCustomCommand: "Comando do agente",
-      reviewAgentCustomHint: "Executado dentro do worktree antes de colar o prompt.",
+      reviewAgentCustomHint: "Só o nome do programa conta: codex abre o Codex, qualquer outro abre o Claude Code. Argumentos são ignorados.",
       diffCommentAdd: "Comentar linha",
       diffCommentPlaceholder:
         "O que precisa mudar aqui? Isso vira prompt pro agente.",
@@ -4455,7 +4455,7 @@ const resources = {
         "Who receives the diff comments when no session is open in the worktree: Tyba opens a session, starts this agent and pastes the prompt into its composer.",
       reviewAgentCustom: "Custom command…",
       reviewAgentCustomCommand: "Agent command",
-      reviewAgentCustomHint: "Runs inside the worktree before the prompt is pasted.",
+      reviewAgentCustomHint: "Only the program name counts: codex opens Codex, anything else opens Claude Code. Arguments are ignored.",
       diffCommentAdd: "Comment on line",
       diffCommentPlaceholder:
         "What should change here? This becomes the agent prompt.",
