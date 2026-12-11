@@ -17,9 +17,26 @@ Estas acciones se **rechazan**, sin preguntar, en todo sistema. No hay configura
 | **Push a `main` o `master`** hecho por un agente | Por un hook `pre-push` de TYBA que toda sesión de agente recibe en su env (`core.hooksPath`). El hook ve el destino real del push, venga de donde venga. |
 | **Merge de PR/MR** (`gh pr merge`, `glab mr merge`, lo mismo por la API) | Por el texto del comando. |
 | **Aprobar PR/MR** (`gh pr review --approve`, lo mismo por la API) | Por el texto del comando. |
-| **Apagar el hook** (`git push --no-verify`, `-c core.hooksPath=…`, tocar `GIT_CONFIG_*`) | Por el texto del comando. |
+| **Escribir en el branch por defecto por la API** (`gh api`, `curl`) | Por el texto del comando. |
+| **Merge, aprobación y escritura en el branch por defecto con una herramienta MCP** de GitHub o GitLab | Por el nombre de la herramienta, antes de que corra. |
+| **Apagar el hook** (`git push --no-verify`, `-c core.hooksPath=…`, tocar `GIT_CONFIG_*`, `env -i`) | Por el texto del comando. |
 
 Tus propios hooks `pre-push` siguen valiendo: el de TYBA corre y encadena los tuyos.
+
+Las mismas reglas aparecen, solo lectura, en **Settings → Security → Always on**, con la marca **Fixed**: no hay interruptor que buscar.
+
+{/* PRINT: configuracoes-seguranca — Settings › Security en el tema claro: grupo "Always on" con las tres reglas marcadas "Fixed" y el grupo "How the agent runs" con "Free, like in your terminal"
+<Frame>![Settings › Security](/images/v2/configuracoes-seguranca.png)</Frame> */}
+
+### Lo que apagaría la baranda también se rechaza
+
+La parte de texto de la baranda llega por los hooks de la sesión del agente. Por eso, lo que apagaría esos hooks no levanta el agente:
+
+- **Claude Code:** las flags `--bare`, `--safe-mode`, `--settings` y `--setting-sources`. Las variables `CLAUDE_CODE_SIMPLE` y `CLAUDE_CODE_SAFE_MODE` salen del env del panel.
+- **Codex:** `--disable`/`--enable` de una feature con `hooks` en el nombre, y `-c`/`--config` con una clave que empiece por `hooks`, `features.hooks` o `shell_environment_policy`, o que reemplace la tabla `features` entera.
+- **OpenCode** (en Orbit): `opencode --pure` y tocar `OPENCODE_PURE` u `OPENCODE_CONFIG_CONTENT`.
+
+Ver [Agente iniciado en el shell](/es/agente/agente-en-el-shell).
 
 <Note>
 La baranda vale para el agente, no para ti. El push que **tú** escribes en tu shell, o haces desde la revisión de TYBA, sigue el camino normal.
@@ -28,7 +45,7 @@ La baranda vale para el agente, no para ti. El push que **tú** escribes en tu s
 ## Dónde vale
 
 - En todo `claude` y `codex` que corre en un panel de TYBA, escrito o abierto por él, y en lo que ellos abran.
-- En los agentes de [Orbit](/es/orbit/vision-general), y en sus procesos e integraciones.
+- En los agentes de [Orbit](/es/orbit/vision-general) (Claude Code, Codex y OpenCode), y en sus procesos e integraciones.
 - En la [CLI](/es/agente/cli): `tyba run` y `tyba send` rechazan lo mismo.
 - En un host SSH, depende de cómo se abrió la sesión: ver [El agente en el servidor](/es/ssh/agente-por-ssh).
 

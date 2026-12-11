@@ -17,9 +17,26 @@ Estas ações são **recusadas**, sem perguntar, em todo sistema. Não há confi
 | **Push para `main` ou `master`** feito por um agente | Por um hook `pre-push` do TYBA, que toda sessão de agente recebe no env (`core.hooksPath`). O hook vê o destino de verdade do push, venha de onde vier. |
 | **Merge de PR/MR** (`gh pr merge`, `glab mr merge`, o mesmo pela API) | Pelo texto do comando. |
 | **Aprovar PR/MR** (`gh pr review --approve`, o mesmo pela API) | Pelo texto do comando. |
-| **Desligar o hook** (`git push --no-verify`, `-c core.hooksPath=…`, mexer em `GIT_CONFIG_*`) | Pelo texto do comando. |
+| **Escrever na branch padrão pela API** (`gh api`, `curl`) | Pelo texto do comando. |
+| **Merge, aprovação e escrita na branch padrão por ferramenta MCP** de GitHub ou GitLab | Pelo nome da ferramenta, antes de ela rodar. |
+| **Desligar o hook** (`git push --no-verify`, `-c core.hooksPath=…`, mexer em `GIT_CONFIG_*`, `env -i`) | Pelo texto do comando. |
 
 Os seus próprios hooks `pre-push` continuam valendo: o do TYBA roda e encadeia os seus.
+
+As mesmas regras aparecem, como leitura, em **Configurações → Segurança → Sempre ligado**, com a marca **Fixo**: não há interruptor para procurar.
+
+{/* PRINT: configuracoes-seguranca — Configurações › Segurança no tema claro: grupo "Sempre ligado" com as três regras marcadas "Fixo" e o grupo "Como o agente roda" com "Livre, como no seu terminal"
+<Frame>![Configurações › Segurança](/images/v2/configuracoes-seguranca.png)</Frame> */}
+
+### O que desligaria o guarda-corpo também é recusado
+
+O texto do guarda-corpo vem pelos hooks da sessão do agente. Por isso, o que desligaria esses hooks não sobe o agente:
+
+- **Claude Code:** as flags `--bare`, `--safe-mode`, `--settings` e `--setting-sources`. As variáveis `CLAUDE_CODE_SIMPLE` e `CLAUDE_CODE_SAFE_MODE` saem do env do pane.
+- **Codex:** `--disable`/`--enable` de feature com `hooks` no nome, e `-c`/`--config` com chave começando em `hooks`, `features.hooks` ou `shell_environment_policy`, ou trocando a tabela `features` inteira.
+- **OpenCode** (no Orbit): `opencode --pure` e mexer em `OPENCODE_PURE` ou `OPENCODE_CONFIG_CONTENT`.
+
+Ver [Agente iniciado no shell](/pt-br/agente/agente-no-shell).
 
 <Note>
 O guarda-corpo vale para o agente, não para você. O push que **você** digita no seu shell, ou faz pela revisão do TYBA, segue o caminho normal.
@@ -28,7 +45,7 @@ O guarda-corpo vale para o agente, não para você. O push que **você** digita 
 ## Onde vale
 
 - Em todo `claude` e `codex` que roda num pane do TYBA, digitado ou aberto por ele, e no que eles abrirem.
-- Nos agentes do [Orbit](/pt-br/orbit/visao-geral), nos processos e nas integrações dele.
+- Nos agentes do [Orbit](/pt-br/orbit/visao-geral) (Claude Code, Codex e OpenCode), nos processos e nas integrações dele.
 - Na [CLI](/pt-br/agente/cli): `tyba run` e `tyba send` recusam o mesmo.
 - Num host SSH, depende de como a sessão foi aberta: ver [Agente no servidor](/pt-br/ssh/agente-via-ssh).
 
