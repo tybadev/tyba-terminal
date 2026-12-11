@@ -412,6 +412,37 @@ pub struct ProfilePick {
     pub login_for: Option<String>,
 }
 
+/// O perfil de uma sessão nova feita a partir de `origin` (split, reabrir a
+/// aba, `tyba run --split`): o dela, sem a marca de login. Origem sem perfil
+/// dá sessão sem perfil — não resolve pela pasta.
+pub fn inherited_profile(origin: Option<&Session>) -> ProfilePick {
+    ProfilePick {
+        id: origin
+            .and_then(|s| s.profile.as_ref())
+            .map(|p| p.id.clone()),
+        login_for: None,
+    }
+}
+
+/// O perfil do shell novo: o escolhido pelo core; no split, o da sessão de
+/// origem (`split_origin`: `Some` quando há origem, com a sessão se ela
+/// ainda existe); senão `None`, que resolve pela pasta.
+pub(crate) fn shell_profile_pick(
+    explicit: Option<ProfilePick>,
+    split_origin: Option<Option<Session>>,
+) -> Option<ProfilePick> {
+    explicit.or_else(|| split_origin.map(|origin| inherited_profile(origin.as_ref())))
+}
+
+/// O perfil que o registro grava: o que o spawn marcou; sem marca (religar
+/// no daemon, host), o que a sessão já tinha — ela não troca de perfil.
+fn mark_or_previous(mark: Option<ProfileMark>, previous: Option<&Session>) -> ProfileMark {
+    mark.unwrap_or_else(|| ProfileMark {
+        profile: previous.and_then(|s| s.profile.clone()),
+        login_for: previous.and_then(|s| s.login_for.clone()),
+    })
+}
+
 /// O perfil que o spawn aplicou, esperando o `register_spawned` gravar na
 /// sessão.
 #[derive(Debug, Clone, Default)]
@@ -778,14 +809,10 @@ impl SessionManager {
         // Perfil de conta: o escolhido pelo core, o da sessão de origem no
         // split, ou o da pasta (a do repo, no worktree). Também antes do env
         // do TYBA: nenhum nome dele é aceito no perfil.
-        let pick = match (opts.account_profile.take(), opts.inherit_cwd_from) {
-            (Some(pick), _) => Some(pick),
-            (None, Some(origin)) => Some(ProfilePick {
-                id: self.get(origin).and_then(|s| s.profile).map(|p| p.id),
-                login_for: None,
-            }),
-            (None, None) => None,
-        };
+        let pick = shell_profile_pick(
+            opts.account_profile.take(),
+            opts.inherit_cwd_from.map(|origin| self.get(origin)),
+        );
         let folder = crate::account_profile::resolve::folder_for(
             &resolve_cwd(opts.cwd.as_deref()),
             repo_root.as_deref(),
@@ -1558,14 +1585,7 @@ impl SessionManager {
         let previous = self.sessions.read().get(&id).cloned();
         // O perfil vem do spawn; sem marca (religar no daemon, host), fica o
         // que a sessão já tinha: ela não troca de perfil.
-        let mark = self
-            .profile_marks
-            .lock()
-            .remove(&id)
-            .unwrap_or_else(|| ProfileMark {
-                profile: previous.as_ref().and_then(|s| s.profile.clone()),
-                login_for: previous.as_ref().and_then(|s| s.login_for.clone()),
-            });
+        let mark = mark_or_previous(self.profile_marks.lock().remove(&id), previous.as_ref());
         // O processo é outro: turno aberto e árvores do anterior não valem.
         self.turns.forget(id);
         // A aba de host reaberta é o MESMO PTY no daemon: o estado do agente
@@ -3593,6 +3613,56 @@ pub(crate) mod tests {
     }
 
     // --- item 3 do claude-monitor: retomar a conversa no shell restaurado ---
+
+    fn with_profile(id: &str, login_for: Option<&str>) -> Session {
+        let mut s = make(SessionKind::Shell, SessionStatus::Running);
+        s.profile = Some(crate::account_profile::ProfileRef {
+            id: id.into(),
+            name: id.into(),
+            color: crate::account_profile::ProfileColor::Amber,
+        });
+        s.login_for = login_for.map(str::to_string);
+        s
+    }
+
+    /// C7/C11 do gate: split, reabrir a aba e `tyba run --split` herdam o
+    /// perfil da sessão de origem (sem a marca de login); sem origem, a pasta
+    /// decide.
+    #[test]
+    fn split_inherits_the_origin_profile() {
+        let origin = with_profile("acme", Some("gh"));
+        let pick = shell_profile_pick(None, Some(Some(origin))).unwrap();
+        assert_eq!(pick.id.as_deref(), Some("acme"));
+        assert_eq!(pick.login_for, None);
+        // Origem sem perfil: sem perfil, nunca o da pasta.
+        let plain = make(SessionKind::Shell, SessionStatus::Running);
+        let pick = shell_profile_pick(None, Some(Some(plain))).unwrap();
+        assert_eq!(pick.id, None);
+        // Origem que já sumiu: idem.
+        assert_eq!(shell_profile_pick(None, Some(None)).unwrap().id, None);
+        // Sem split: resolve pela pasta.
+        assert!(shell_profile_pick(None, None).is_none());
+        // A escolha do core vence.
+        let login = ProfilePick {
+            id: Some("pessoal".into()),
+            login_for: Some("claude".into()),
+        };
+        let pick = shell_profile_pick(Some(login), Some(Some(with_profile("acme", None))));
+        assert_eq!(pick.unwrap().id.as_deref(), Some("pessoal"));
+    }
+
+    /// C11 do gate: religar no daemon (sem marca de spawn) mantém o perfil e
+    /// a marca de login que a sessão tinha; spawn novo vale o que marcou.
+    #[test]
+    fn reattach_keeps_the_profile_it_had() {
+        let previous = with_profile("acme", Some("codex"));
+        let kept = mark_or_previous(None, Some(&previous));
+        assert_eq!(kept.profile, previous.profile);
+        assert_eq!(kept.login_for.as_deref(), Some("codex"));
+        let fresh = mark_or_previous(Some(ProfileMark::default()), Some(&previous));
+        assert_eq!(fresh.profile, None);
+        assert_eq!(mark_or_previous(None, None).profile, None);
+    }
 
     fn offered_shell(conversation: Option<&str>) -> Session {
         let mut s = make(SessionKind::Shell, SessionStatus::Running);

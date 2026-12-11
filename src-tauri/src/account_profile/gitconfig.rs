@@ -177,7 +177,7 @@ pub fn public_key(profile: &AccountProfile, home: &Path) -> Result<Option<String
         }
         private_dir(&ssh).map_err(|e| e.to_string())?;
         let comment = format!("{} (TYBA)", profile.name);
-        let status = std::process::Command::new("ssh-keygen")
+        let status = crate::ssh::command::keygen_command()
             .args(["-q", "-t", "ed25519", "-N", "", "-C", &comment, "-f"])
             .arg(&key)
             .stdin(std::process::Stdio::null())
@@ -489,7 +489,8 @@ mod tests {
         let config = dir.join(SSH_CONFIG);
         std::fs::write(&config, render_ssh_config(&home, &dir)).unwrap();
         let resolved = |host: &str| -> Option<String> {
-            let out = std::process::Command::new("ssh")
+            // O construtor do TYBA (regra 26); o HOME sintético vem por cima.
+            let out = crate::ssh::command::std_command()
                 .arg("-G")
                 .arg("-F")
                 .arg(&config)

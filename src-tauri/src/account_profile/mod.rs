@@ -191,6 +191,16 @@ pub fn command_env(profile: &AccountProfile) -> std::collections::HashMap<String
     base
 }
 
+/// A pasta do Claude de uma sessão: a do perfil dela (`CLAUDE_CONFIG_DIR`),
+/// ou `~/.claude` sem perfil. É onde moram `projects/` (transcripts, para
+/// retomar) e `sessions/` (o registro pid→conversa).
+pub fn claude_dir(profile: Option<&ProfileRef>, home: &Path) -> PathBuf {
+    match profile.filter(|p| valid_id(&p.id)) {
+        Some(p) => profiles_root(home).join(&p.id).join("claude"),
+        None => home.join(".claude"),
+    }
+}
+
 pub fn profiles_root(home: &Path) -> PathBuf {
     home.join(crate::profile::HOME_DIR).join("profiles")
 }
@@ -430,6 +440,28 @@ mod tests {
         assert_eq!(slug("ÇÃ!", &[]), "perfil");
         assert_eq!(slug("Acme", &["acme"]), "acme-2");
         assert_eq!(slug("Acme", &["acme", "acme-2"]), "acme-3");
+    }
+
+    /// C2 do gate: sessão com perfil procura a conversa na pasta do Claude do
+    /// perfil, não em `~/.claude`.
+    #[test]
+    fn claude_dir_follows_the_session_profile() {
+        let home = Path::new("/h");
+        assert_eq!(claude_dir(None, home), home.join(".claude"));
+        let acme = ProfileRef {
+            id: "acme".into(),
+            name: "Acme".into(),
+            color: ProfileColor::Red,
+        };
+        assert_eq!(
+            claude_dir(Some(&acme), home),
+            home.join(".tyba/profiles/acme/claude")
+        );
+        let forged = ProfileRef {
+            id: "../..".into(),
+            ..acme
+        };
+        assert_eq!(claude_dir(Some(&forged), home), home.join(".claude"));
     }
 
     #[test]

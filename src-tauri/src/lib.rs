@@ -713,13 +713,23 @@ fn drive_disk_observer(
             if let Some(cwd) = cwd {
                 // O registro do próprio Claude (`~/.claude/sessions/<pid>.json`)
                 // é o vínculo exato; sem ele, a heurística de sempre.
-                let exact = agent::disk_observer::claude_sessions_dir().and_then(|dir| {
-                    agent::disk_observer::pid_file_conversation(&dir, agent.pid, agent.start_ms)
+                // A pasta do Claude é a do perfil da sessão, se houver.
+                let claude_dir = crate::ssh::home_dir().map(|home| {
+                    let profile = state.sessions.get(session_id).and_then(|s| s.profile);
+                    account_profile::claude_dir(profile.as_ref(), &home)
+                });
+                let exact = claude_dir.as_deref().and_then(|dir| {
+                    agent::disk_observer::pid_file_conversation(
+                        &agent::disk_observer::claude_sessions_dir(dir),
+                        agent.pid,
+                        agent.start_ms,
+                    )
                 });
                 let rebound = state.disk_observer.observe(
                     app,
                     &state.subagents,
                     session_id,
+                    claude_dir.as_deref(),
                     &cwd,
                     exact.as_deref(),
                     agent.start_ms,
@@ -1271,6 +1281,12 @@ fn cli_run(
             }
         },
     };
+    // A sessão de quem pediu o `--split` (o pane é a sessão).
+    let split_source = request
+        .split_of
+        .as_deref()
+        .and_then(|pane| SessionId::parse_str(pane).ok())
+        .map(|id| state.sessions.get(id));
     // Redige ANTES de cortar: cortada no meio, a senha de uma URL perde o `@`
     // e o padrão não casa mais — iria crua para o título no banco.
     let title: String = session::redact::redact(&command).chars().take(40).collect();
@@ -1292,7 +1308,8 @@ fn cli_run(
             agent_model: None,
             agent_command: None,
             prepared_worktree: None,
-            account_profile: None,
+            // `--split`: o perfil de quem chamou, não o da pasta.
+            account_profile: split_source.map(|origin| session::inherited_profile(origin.as_ref())),
         },
         session::SessionOwner::Grid,
         &env,
@@ -2121,10 +2138,7 @@ fn resume_startup(
             prepared_worktree: None,
             // A sessão restaurada mantém o perfil em que nasceu (a pasta de
             // agora pode ser outra).
-            account_profile: Some(session::ProfilePick {
-                id: old.profile.as_ref().map(|p| p.id.clone()),
-                login_for: None,
-            }),
+            account_profile: Some(session::inherited_profile(Some(&old))),
         };
         match sessions.create_shell_session(app.clone(), pty_pool, opts, move |id| {
             session_exited(&handle, id)
@@ -2146,7 +2160,8 @@ fn resume_startup(
                     let on_disk = home.as_deref().is_some_and(|home| {
                         agent::claude_resume_dir(
                             home,
-                            &home.join(".claude").join("projects"),
+                            &account_profile::claude_dir(old.profile.as_ref(), home)
+                                .join("projects"),
                             old.agent_conversation_cwd.as_deref(),
                             Some(&reopened_in),
                             conversation,
@@ -10158,9 +10173,10 @@ async fn resume_shell_conversation(
     // do boot): depois de um `cd` o `--resume` procuraria em outro slug.
     let here = state.pty_pool.leader_pid(id).and_then(repo::process_cwd);
     let home = crate::ssh::home_dir().ok_or("HOME indisponível")?;
+    let profile = state.sessions.get(id).and_then(|s| s.profile);
     let dir = agent::claude_resume_dir(
         &home,
-        &home.join(".claude").join("projects"),
+        &account_profile::claude_dir(profile.as_ref(), &home).join("projects"),
         recorded.as_deref(),
         here.as_deref(),
         &conversation,
@@ -14757,7 +14773,8 @@ fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
         agent_model: None,
         agent_command: None,
         prepared_worktree: None,
-        account_profile: None,
+        // O shell novo da aba continua no perfil da aba.
+        account_profile: Some(session::inherited_profile(Some(&session))),
     };
     match state
         .sessions
