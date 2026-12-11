@@ -1,6 +1,6 @@
 ---
 title: "Modo claro y oscuro"
-description: "Dos slots, un modo — y por qué hacer clic en un tema claro te lleva al claro."
+description: "Dos slots, un modo — y por qué elegir un tema claro desde la paleta te lleva al claro."
 ---
 
 TYBA no tiene "un tema activo". Tiene **dos slots** — un tema para el oscuro, un tema para el claro — y un **modo** que decide cuál de los dos está en pantalla ahora.
@@ -20,37 +20,46 @@ Un tema solo entra en el slot de su propia base. Un tema de base `dark` nunca oc
 
 ## El modo
 
-**Settings → Appearance → Color mode** (`⌘,` en macOS, `Ctrl+,` en Windows y Linux). Tres opciones:
+**Settings → Appearance** (`⌘,` en macOS, `Ctrl+,` en Windows y Linux), en el selector **Color mode** junto al título. Tres opciones:
 
 | Modo | Qué hace |
 | --- | --- |
-| **Dark** (por defecto) | Siempre el slot oscuro. |
 | **Light** | Siempre el slot claro. |
-| **System** | Sigue el `prefers-color-scheme` del sistema operativo. |
+| **Dark** (por defecto) | Siempre el slot oscuro. |
+| **System** | Sigue el claro y el oscuro del sistema operativo. |
 
-En **System**, el cambio es en vivo: el sistema operativo pasa al claro al anochecer y TYBA cambia con él — sin reiniciar, sin reabrir la ventana.
+En **System**, el cambio es en vivo: el sistema operativo pasa a claro al amanecer y TYBA pasa con él — sin reiniciar, sin reabrir la ventana.
 
 También se puede desde la [paleta de comandos](/es/interfaz/paleta-de-comandos) (`⌘P` / `Ctrl+Shift+P`), en el grupo **Theme**: *Switch theme to Dark / Light / System*. La paleta solo ofrece los dos modos que **no** estás usando.
 
-## Hacer clic en un tema de otra base cambia el modo también
+## Elegir el tema de cada slot
+
+Debajo del selector, Appearance muestra una terminal de verdad pintada con el tema, y debajo de ella los temas de esa base como píldoras. Pasar el ratón por una píldora **previsualiza** la app entera; hacer clic graba el tema en el slot.
+
+- **En Light o Dark**, aparece una sola terminal — la del modo en uso — y solo los temas de esa base. Elegir ahí cambia el slot y no toca el modo.
+- **En System**, aparecen las dos terminales lado a lado, **Light** y **Dark**. Haz clic en una para elegir qué slot van a cambiar las píldoras.
+
+{/* PRINT: aparencia-temas — Settings → Appearance con Color mode en System, las dos terminales lado a lado (Light con GitHub, Dark con Dracula, esta seleccionada), las píldoras de los temas oscuros y la píldora "Import from VS Code"; prompt ficticio en ~/proyectos/api
+<Frame>![Appearance: modo y temas](/images/v2/aparencia-temas.png)</Frame> */}
 
 <Warning>
-**Elegir un tema hace dos cosas.** Va al slot de su base — y, si esa base no es la que está en pantalla, el **modo cambia para seguirlo**.
+**Desde la paleta de comandos, elegir un tema cambia el modo también.** *Use X theme* pone el tema en el slot de su base — y, si esa base no es la que está en pantalla, el **modo cambia para seguirlo**.
 </Warning>
 
-Estás en el oscuro y haces clic en **GitHub Light**. TYBA graba GitHub Light en el slot claro **y pasa el modo a Light**. No hay forma de "guardar un tema claro para después" con el clic — hacer clic es usar.
-
-Esto vale incluso para salir de **System**: si estás en System (con el SO en oscuro) y haces clic en un tema claro, el modo deja de ser System y pasa a Light fijo. Para volver a seguir al sistema, elige **System** otra vez en Color mode.
-
-El camino inverso es indoloro: en el oscuro, hacer clic en un tema oscuro solo cambia el slot. El modo no se mueve.
+Estás en oscuro y eliges *Use GitHub Light theme* en la paleta. TYBA graba GitHub Light en el slot claro **y pasa el modo a Light**. Eso vale también saliendo de **System**: el modo deja de ser System y pasa a Light fijo. Para volver a seguir el sistema, elige **System** de nuevo en Color mode.
 
 ## Qué queda guardado
 
-El modo y los dos slots viven en la base de datos de TYBA (`tyba.db`), no en un archivo de texto. Cierras y abres, y todo vuelve como estaba.
+El modo y los dos slots viven en `~/.tyba/config.toml`, en la sección `[theme]`:
 
-<Note>
-Hay una caché en el navegador integrado, pero existe solo para que la app no parpadee en blanco por un frame al arrancar. Quien manda es la base de datos.
-</Note>
+```toml
+[theme]
+mode = "system"   # "dark", "light" o "system"
+dark = "dracula"
+light = "github-light"
+```
+
+Cierras y abres, y todo vuelve como estaba. Editar el archivo a mano también vale, y la app sigue el cambio sin reiniciar.
 
 ## Qué no existe
 

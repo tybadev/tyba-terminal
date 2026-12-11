@@ -1,19 +1,22 @@
 ---
 title: "Os temas"
-description: "18 embutidos, a grade de preview, e o detalhe de que o tema pinta o app inteiro — não só o terminal."
+description: "18 embutidos, a prévia ao vivo, e o detalhe de que o tema pinta o app inteiro — não só o terminal."
 ---
 
 ## Onde trocar
 
-**Configurações → Aparência** (`⌘,` no macOS, `Ctrl+,` no Windows e Linux). A seção **Temas** é uma grade de cards com preview: o fundo do terminal e seis cores da paleta ANSI, do jeito que vão ficar. O que está em uso aparece com a borda verde e um check.
+**Configurações → Aparência** (`⌘,` no macOS, `Ctrl+,` no Windows e Linux). No topo, um terminal de verdade pintado com o tema; embaixo, os temas da base em uso como pílulas, com o fundo e a cor de destaque de cada um. Passar o mouse numa pílula pré-visualiza o app inteiro; clicar escolhe. A que está em uso fica destacada. Os embutidos aparecem sem o lado no nome — *Solarized*, não *Solarized Light* —, porque a tela já está no claro ou no escuro.
 
 Também pela [paleta de comandos](/pt-br/interface/paleta-de-comandos) (`⌘P` / `Ctrl+Shift+P`), no grupo **Tema**: *Usar tema X*.
 
 <Note>
-A paleta lista os temas **menos** TYBA Dark e TYBA Light. Os dois padrões só aparecem na grade de Configurações.
+A paleta lista os temas **menos** TYBA Dark e TYBA Light. Os dois padrões só aparecem nas pílulas de Configurações.
 </Note>
 
 Clicar num tema o coloca no slot da base dele — e pode mudar o modo junto. Isso está em [Modo claro e escuro](/pt-br/temas/modo-e-slots).
+
+{/* PRINT: temas-embutidos — Configurações → Aparência no modo Escuro, com o terminal de prévia pintado com Gruvbox (mouse sobre a pílula Gruvbox) e as pílulas dos 12 temas escuros, TYBA destacada; prompt fictício em ~/projetos/api
+<Frame>![Temas embutidos na Aparência](/images/v2/temas-embutidos.png)</Frame> */}
 
 ## O tema pinta o app inteiro
 
@@ -57,36 +60,30 @@ O que o tema **não** muda é a identidade do TYBA: tipografia, espaçamento, ra
 </Tabs>
 
 <Note>
-**Não há Catppuccin, Nord nem Tokyo Night.** Se você quer um deles, dá para trazer o seu — veja [Importar um tema](/pt-br/temas/importar-tema).
+**Não há Catppuccin, Nord nem Tokyo Night.** Se você quer um deles, dá para trazer o seu — inclusive direto de um tema do VS Code. Veja [Importar um tema](/pt-br/temas/importar-tema).
 </Note>
 
 Alguns esquemas clássicos não têm paleta completa; nesses casos o TYBA deriva o que falta em vez de inventar. Na família Monokai, por exemplo, o "vermelho" oficial é rosado e vira o **magenta** — o vermelho de erro é derivado mais grave, para que erro continue parecendo erro.
 
 ## Fonte
 
-Mesma tela — **Configurações → Aparência → Fonte**. São dois seletores, e eles fazem coisas diferentes:
+Mesma tela — **Configurações → Aparência → Texto**. Os controles são independentes:
 
-| Seletor | O que controla |
+| Linha | O que controla |
 | --- | --- |
-| **Família** | A fonte da **interface**: JetBrains Mono (padrão) ou Space Grotesk. |
-| **Tamanho** | O tamanho do **terminal**, de 11px a 16px. Padrão: 13px. |
+| **Fonte** | A fonte do **terminal** e dos blocos: JetBrains Mono (padrão) ou Mono do sistema. |
+| **Tamanho** | O tamanho do terminal: Pequeno (12px), Médio (13px, padrão) ou Grande (15px). |
+| **Entrelinha** | O espaço entre as linhas do terminal e dos blocos, de 1,0 a 1,4. |
+| **Fonte da interface** | A fonte do **resto do app**: JetBrains Mono (padrão) ou Space Grotesk. |
+| **Escala da interface** | Aumenta a janela inteira, terminal incluso: 100%, 110% ou 125%. |
 
-<Warning>
-A **família da interface** não afeta o terminal, e o **tamanho** não afeta a interface. O nome da seção é um só, mas os dois controles não conversam.
-</Warning>
-
-<Note>
-**A família do terminal é fixa** e não é configurável. O terminal roda em JetBrains Mono, com Symbols Nerd Font Mono e Fira Code atrás para glifos que faltarem, e a monoespaçada do sistema no fim da fila. Não há campo para trocar.
-</Note>
-
-O tamanho vale para os terminais que você abrir e para os que já estão abertos — a troca é imediata em todos os painéis.
+A troca é imediata em todos os painéis. Detalhes em [Usando o terminal](/pt-br/terminal/usando-o-terminal).
 
 ## O que não existe
 
 | | |
 | --- | --- |
 | **Editor visual de tema** | Não existe. Temas próprios são [arquivo JSON](/pt-br/temas/importar-tema). |
-| **Escolher a fonte do terminal** | Fixa. |
 | **Opacidade da janela / blur de fundo** | Não existe. |
 | **Tema por aba, painel ou workspace** | O tema é do app inteiro. |
 
