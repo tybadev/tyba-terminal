@@ -454,6 +454,22 @@ fn writable_roots(repo: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
     roots
 }
 
+/// Só as raízes que não estão dentro de outra. O `--bind` do bwrap é
+/// recursivo: montar `managed/repo` depois de `managed/repo/t-1` copia a
+/// montagem de dentro, e o `git worktree remove` falha com EBUSY ao apagar
+/// uma pasta que virou ponto de montagem. A de fora já libera a de dentro.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "só o bwrap monta uma raiz por vez")
+)]
+fn outermost(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter(|r| !roots.iter().any(|o| o != *r && r.starts_with(o)))
+        .cloned()
+        .collect()
+}
+
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
     allow(dead_code, reason = "só o imp de macOS/Linux monta política de jaula")
@@ -608,7 +624,7 @@ mod imp {
             cmd.arg("--unshare-net");
         }
         if profile != GitProfile::ReadOnly {
-            for root in profile_roots(profile, repo, extra) {
+            for root in outermost(profile_roots(profile, repo, extra)) {
                 if root.exists() {
                     let s = root.to_string_lossy().into_owned();
                     cmd.args(["--bind", &s, &s]);
@@ -760,6 +776,29 @@ mod tests {
         let roots = writable_roots(&repo, std::slice::from_ref(&extra));
         assert!(roots.contains(&crate::repo::canonicalize_or(&repo)));
         assert!(roots.contains(&crate::repo::canonicalize_or(&extra)));
+    }
+
+    /// O `worktree remove` libera o worktree e a pasta-mãe dele: só a mãe
+    /// pode virar `--bind`, senão o worktree vira ponto de montagem (EBUSY).
+    #[test]
+    fn outermost_drops_roots_nested_in_another() {
+        let p = |s: &str| PathBuf::from(s);
+        let roots = vec![
+            p("/home/u/repo"),
+            p("/home/u/.tyba/worktrees/repo/t-1"),
+            p("/home/u/.tyba/worktrees/repo"),
+            p("/home/u/repo/.git"),
+            p("/home/u/.tyba/worktrees"),
+            p("/home/u/repo-2"),
+        ];
+        assert_eq!(
+            outermost(roots),
+            vec![
+                p("/home/u/repo"),
+                p("/home/u/.tyba/worktrees"),
+                p("/home/u/repo-2")
+            ]
+        );
     }
 
     #[cfg(target_os = "macos")]
