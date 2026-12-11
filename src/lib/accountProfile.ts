@@ -51,7 +51,8 @@ export interface AccountProfileInput {
   vars: { name: string; value: string | null }[];
 }
 
-export type AccountState = "in" | "out" | "missing";
+/** `unknown`: o core não conseguiu conferir (offline, passou do teto). */
+export type AccountState = "in" | "out" | "missing" | "unknown";
 
 export interface AccountStateView {
   state: AccountState;

@@ -47,6 +47,18 @@ describe("accountRow", () => {
     });
   });
 
+  test("não deu para conferir: âmbar vazado, Conferir de novo, nunca Entrar", () => {
+    const unknown = { state: "unknown" as const, who: null };
+    for (const kind of ["claude", "codex", "gh", "git"] as const) {
+      expect(accountRow(kind, unknown)).toEqual({
+        labelKey: "profileAccountUnknown",
+        tone: "amber",
+        hollow: true,
+        action: "recheck",
+      });
+    }
+  });
+
   test("identidade do git: Definida ou não, sempre com Editar", () => {
     expect(accountRow("git", IN).labelKey).toBe("profileGitSet");
     expect(accountRow("git", IN).action).toBe("edit");
@@ -165,6 +177,8 @@ test("as chaves da tela de Perfis existem em pt-BR e en", () => {
     "profileAccountIn",
     "profileAccountOut",
     "profileAccountMissing",
+    "profileAccountUnknown",
+    "profileRecheck",
     "profileGitSet",
     "profileGitUnset",
     "profileAccountsCount",

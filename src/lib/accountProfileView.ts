@@ -26,12 +26,17 @@ export interface AccountRow {
   labelKey: string;
   tone: "green" | "amber" | "faint";
   hollow: boolean;
-  /** O botão da direita: Entrar, Sair, Editar (identidade do git) ou nenhum. */
-  action: "login" | "logout" | "edit" | null;
+  /** O botão da direita: Entrar, Sair, Editar (identidade do git), Conferir
+   *  de novo (estado desconhecido) ou nenhum. */
+  action: "login" | "logout" | "edit" | "recheck" | null;
 }
 
 /** A linha de uma conta na tabela do perfil (quadro P1). */
 export function accountRow(kind: AccountRowKind, view: AccountStateView): AccountRow {
+  // Não conferido: nunca "Entrar" — a pessoa pode já estar logada.
+  if (view.state === "unknown") {
+    return { labelKey: "profileAccountUnknown", tone: "amber", hollow: true, action: "recheck" };
+  }
   if (kind === "git") {
     return view.state === "in"
       ? { labelKey: "profileGitSet", tone: "green", hollow: false, action: "edit" }

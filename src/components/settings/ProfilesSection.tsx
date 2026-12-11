@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import {
+  ArrowClockwise,
   CaretDown,
   CaretRight,
   Copy,
@@ -365,6 +366,12 @@ function ProfileDetail({
                       }
                     >
                       {t("profileLogout")}
+                    </Button>
+                  )}
+                  {row?.action === "recheck" && (
+                    <Button type="button" variant="outline" className={SM} disabled={busy} onClick={onRefresh}>
+                      <ArrowClockwise size={13} />
+                      {t("profileRecheck")}
                     </Button>
                   )}
                   {row?.action === "edit" && (
