@@ -5790,9 +5790,10 @@ async fn suggest_commit_message(
     state: State<'_, AppState>,
     id: SessionId,
     agent: String,
+    lang: String,
 ) -> Result<String, AppError> {
     let ctx = session_repo_context(&state, id).map_err(session_setup_error)?;
-    agent::suggest::suggest_commit_message(&ctx.path, &agent)
+    agent::suggest::suggest_commit_message(&ctx.path, &agent, &lang)
 }
 
 #[tauri::command]
