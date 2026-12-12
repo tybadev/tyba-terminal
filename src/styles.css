@@ -2242,6 +2242,18 @@ html {
 .tyba-pane[data-pane-dim] > .tyba-pane-line {
   opacity: 0.55;
 }
+/* Arquivo arrastado sobre o painel: o contorno inteiro e um véu leve no
+   painel que vai receber os caminhos. Nunca barra de um lado só. */
+.tyba-pane[data-drop-target]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+  border-radius: inherit;
+  background: var(--tyba-blue-tint);
+  box-shadow: inset 0 0 0 1.5px var(--tyba-blue);
+}
 
 /* Vidro do Muriki (`mk-glass` e variantes, bundle.css): fundo branco .58,
    blur 24 com saturação 180, sombra azulada e o brilho dos 40% de cima. Só
