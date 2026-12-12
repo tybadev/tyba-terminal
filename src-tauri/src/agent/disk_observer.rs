@@ -2089,6 +2089,149 @@ mod tests {
         observer.retain_live(&handle, &tracker, &HashSet::new());
     }
 
+    /// Rodada assíncrona do Claude Code atual, do lançamento ao fechamento do
+    /// painel (relato de 2026-12-12, "crie 5 subagentes"): o pai lança cinco
+    /// `Agent` sem `run_in_background`, recebe o "launched" na hora e FECHA o
+    /// turno antes de qualquer subagente acabar; os cinco entregam por
+    /// `SubagentHandback` e o fim chega depois pela fila do pai
+    /// (`enqueue` + linha `user` de `origin.kind = "task-notification"`). A
+    /// rodada tem de assentar e o relógio do fim tem de fechar gaveta e
+    /// detalhe ~10s depois — e só segurar enquanto o dono está em cima.
+    /// Linhas escritas à mão: só a forma, nada de sessão real.
+    #[test]
+    fn async_round_of_five_settles_and_closes_drawer_and_detail_after_ten_seconds() {
+        use crate::agent::subagents::PANEL_AUTO_CLOSE_MS;
+        use crate::status::subagent_completion::fixtures as pai;
+        const IDS: [&str; 5] = [
+            "a1010101010101010",
+            "a2020202020202020",
+            "a3030303030303030",
+            "a4040404040404040",
+            "a5050505050505050",
+        ];
+        let line = |v: serde_json::Value| v.to_string();
+
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let tracker: SharedSubagents = Arc::new(SubagentTracker::new());
+        // O que `coordinate_subagent_viewer` faz no core: rodada coordenada,
+        // gaveta aberta sozinha e detalhe aberto na lateral.
+        let coordinated = Arc::clone(&tracker);
+        let observer = DiskObserver::with_coordinator(Arc::new(move |session, coordination| {
+            coordinated.mark_coordinated(session);
+            if !coordination.panel_disarmed {
+                coordinated.auto_open_drawer(session);
+                coordinated.mark_detail_auto_open(session);
+            }
+        }));
+        let session = SessionId::new_v4();
+        let dir = TempDir::new().unwrap();
+        let parent = dir
+            .path()
+            .join("00000000-0000-4000-8000-000000000002.jsonl");
+        let sidecar = parent.with_extension("").join("subagents");
+        fs::create_dir_all(&sidecar).unwrap();
+
+        let mut lines = vec![pai::human_prompt("crie 5 subagentes")];
+        for (n, id) in IDS.iter().enumerate() {
+            lines.push(line(serde_json::json!({
+                "type": "assistant", "isSidechain": false,
+                "message": { "role": "assistant", "stop_reason": "tool_use", "content": [{
+                    "type": "tool_use", "id": format!("toolu_s{n}"), "name": "Agent",
+                    "input": { "description": format!("laço {n}"), "prompt": "rode o laço",
+                               "subagent_type": "general-purpose" },
+                }] },
+            })));
+            lines.push(pai::agent_result(
+                &format!("toolu_s{n}"),
+                id,
+                "async_launched",
+            ));
+            write(
+                &sidecar.join(format!("agent-{id}.jsonl")),
+                &sidecar_lines(id, None),
+            );
+            write(
+                &sidecar.join(format!("agent-{id}.meta.json")),
+                &background_meta(&format!("laço {n}"), &format!("toolu_s{n}")),
+            );
+        }
+        // O turno do pai acaba ANTES dos subagentes.
+        lines.push(line(serde_json::json!({
+            "type": "system", "subtype": "stop_hook_summary", "isSidechain": false,
+        })));
+        lines.push(line(serde_json::json!({
+            "type": "system", "subtype": "turn_duration", "durationMs": 9000,
+        })));
+        write(&parent, &(lines.join("\n") + "\n"));
+
+        observer.begin(&handle, &tracker, session, parent.clone());
+        let running = || {
+            tracker
+                .snapshot(session)
+                .subagents
+                .iter()
+                .filter(|run| run.status == SubagentStatus::Running)
+                .count()
+        };
+        assert!(wait_until(|| running() == IDS.len()));
+        assert!(tracker.drawer_state(session).open, "a gaveta abriu sozinha");
+        // Rodada rodando: o relógio não corre.
+        assert!(tracker.due_round_closes(now_ms() + 60_000).is_empty());
+
+        // Os cinco entregam e o fim chega pela fila do pai, depois do turno.
+        for id in IDS {
+            write(
+                &sidecar.join(format!("agent-{id}.jsonl")),
+                &sidecar_lines(id, Some("pronto")),
+            );
+        }
+        let mut more = fs::OpenOptions::new().append(true).open(&parent).unwrap();
+        for id in IDS {
+            let notification = pai::notification(id, "completed", "pronto");
+            writeln!(more, "{}", pai::enqueue(&notification)).unwrap();
+            writeln!(
+                more,
+                "{}",
+                line(serde_json::json!({
+                    "type": "user", "isSidechain": false,
+                    "message": { "role": "user", "content": notification },
+                    "origin": { "kind": "task-notification", "producer": "session-task",
+                                "runId": "run-sintetico" },
+                }))
+            )
+            .unwrap();
+        }
+        drop(more);
+        assert!(wait_until(|| !tracker.has_active(session)));
+        assert_eq!(tracker.snapshot(session).subagents.len(), IDS.len());
+
+        // Primeiro tick depois de assentar marca o começo; 10s depois fecha.
+        let settled = now_ms();
+        assert!(tracker.due_round_closes(settled).is_empty());
+        assert!(tracker
+            .due_round_closes(settled + PANEL_AUTO_CLOSE_MS - 1)
+            .is_empty());
+        // Dono em cima do detalhe segura; saiu, fecha no tick seguinte.
+        tracker.set_detail_presence(session, true);
+        assert!(tracker
+            .due_round_closes(settled + PANEL_AUTO_CLOSE_MS)
+            .is_empty());
+        tracker.set_detail_presence(session, false);
+        let due = tracker.due_round_closes(settled + PANEL_AUTO_CLOSE_MS + 1_000);
+        assert_eq!(due.len(), 1);
+        let (drawer, close) = &due[0];
+        assert_eq!(drawer.session_id, session);
+        assert!(!drawer.open, "a gaveta recolheu");
+        assert!(close.drawer && close.detail, "gaveta e detalhe juntos");
+        // Uma vez só.
+        assert!(tracker
+            .due_round_closes(settled + PANEL_AUTO_CLOSE_MS + 60_000)
+            .is_empty());
+
+        observer.retain_live(&handle, &tracker, &HashSet::new());
+    }
+
     fn strong_transcript(path: &Path) -> ActiveTranscript {
         ActiveTranscript {
             path: path.to_path_buf(),

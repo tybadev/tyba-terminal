@@ -289,3 +289,27 @@ export function queueGoesToAgents(paused: PauseReason | null, pending: number): 
 export function hasAgentDrawer(kind: Session["kind"]["type"], detected: boolean): boolean {
   return kind === "agent" || (kind === "shell" && detected);
 }
+
+/** Evento de ponteiro sobre a gaveta ou o detalhe, só no que importa. */
+export type OwnerPointer =
+  | { type: "move"; movementX: number; movementY: number }
+  | { type: "leave" };
+
+/**
+ * O dono está com o mouse em cima (segura o fechamento do fim da rodada)?
+ * Só conta movimento de verdade dentro do painel. Gaveta e detalhe abrem
+ * sozinhos — e o pane encolhe quando o detalhe abre —, então aparecem embaixo
+ * de um ponteiro parado (o do clique no prompt do pane): o WebKit manda
+ * `pointerenter` (e um `pointermove` sem deslocamento) sem o dono ter feito
+ * nada, e como ele não sai de onde nunca entrou, o `pointerleave` não vinha e
+ * o painel nunca fechava. Por isso `pointerenter` não marca presença; mexer o
+ * mouse em cima, sim.
+ */
+export function ownerHover(hovering: boolean, ev: OwnerPointer): boolean {
+  switch (ev.type) {
+    case "leave":
+      return false;
+    case "move":
+      return hovering || ev.movementX !== 0 || ev.movementY !== 0;
+  }
+}
