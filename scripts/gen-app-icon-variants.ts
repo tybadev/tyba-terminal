@@ -6,9 +6,11 @@
  *
  *   bun scripts/gen-app-icon-variants.ts
  *
- * Fonte: a marca (`src-tauri/icons/art/tyba-mark.svg`) e a tabela `VARIANTS`
- * abaixo, cópia da prancha aprovada pelo dono em 2026-10-14 (fundo, modo da
- * marca e brilho de cada variante). As proporções seguem o ícone do bundle, a
+ * Fonte: a marca (`src-tauri/icons/art/tyba-mark.png`, logo aprovado pelo dono
+ * em 2026-12-12) e a tabela `VARIANTS` abaixo, cópia da prancha aprovada em
+ * 2026-10-14 (fundo e borda de cada variante). O logo é sempre a mesma imagem,
+ * com o brilho que já traz: as variantes mudam só o fundo do ladrilho.
+ * As proporções seguem o ícone do bundle, a
  * pedido do dono, para que trocar de variante não mude o tamanho da marca. Não usa ferramenta nova: rasteriza com o
  * `tauri icon` (resvg) que o `gen-app-icons.ts` já usa.
  *
@@ -16,13 +18,14 @@
  *
  * - `icons/app/src/<id>.svg` — o ladrilho 1024×1024 na grade de ícone do
  *   macOS: corpo de 824 centrado com 100 de margem transparente, cantos com
- *   raio de ~22,37% do corpo. É a fonte versionada do PNG.
+ *   raio de ~22,37% do corpo. É a fonte versionada do PNG; aponta para a
+ *   marca por caminho relativo (`../../art/tyba-mark.png`).
  * - `icons/app/<id>.png` — 1024×1024. O core embute (`include_bytes!`) e põe
  *   no Dock em tempo de execução.
  * - `icons/app/thumb/<id>.png` — 128×128 só do corpo (sem a margem), para a
  *   grade da tela de Configurações.
  */
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -40,7 +43,12 @@ const BODY = 824;
 const INSET = (CANVAS - BODY) / 2;
 const RADIUS = 185;
 const MARK = 540;
-const PAD = (BODY - MARK) / 2;
+/**
+ * A PNG da marca tem 6% de folga transparente de cada lado (recorte de
+ * 1,12× a marca), então a imagem é 1,12× maior para a marca medir 540.
+ */
+const MARK_IMAGE = Math.round(MARK * 1.12);
+const MARK_HREF = "../../art/tyba-mark.png";
 const EDGE = 2;
 const THUMB = 128;
 
@@ -53,9 +61,6 @@ type Layer = string | Radial | Linear;
 type Variant = {
   id: string;
   layers: Layer[];
-  /** `brand` = cores da marca; senão, uma cor sólida para todos os traços. */
-  mark: "brand" | string;
-  glow: boolean;
   edge: string;
   edgeOpacity: number;
 };
@@ -66,7 +71,7 @@ const fade = (color: string, opacity: number, end: number): Stop[] => [
 ];
 
 const VARIANTS: Variant[] = [
-  { id: "blackout", layers: ["#050505"], mark: "brand", glow: false, edge: "#ffffff", edgeOpacity: 0.1 },
+  { id: "blackout", layers: ["#050505"], edge: "#ffffff", edgeOpacity: 0.1 },
   {
     id: "aurora",
     layers: [
@@ -74,8 +79,6 @@ const VARIANTS: Variant[] = [
       { kind: "radial", rx: 0.9, ry: 0.7, cx: 0.15, cy: -0.05, stops: fade("#0f9d8c", 0.18, 0.6) },
       { kind: "radial", rx: 1.2, ry: 0.8, cx: 0.75, cy: -0.1, stops: fade("#7a4ce8", 0.22, 0.6) },
     ],
-    mark: "brand",
-    glow: false,
     edge: "#000000",
     edgeOpacity: 0.08,
   },
@@ -87,8 +90,6 @@ const VARIANTS: Variant[] = [
         stops: [{ at: 0, color: "#14141a" }, { at: 0.7, color: "#050505" }],
       },
     ],
-    mark: "brand",
-    glow: true,
     edge: "#ffffff",
     edgeOpacity: 0.1,
   },
@@ -106,47 +107,29 @@ const VARIANTS: Variant[] = [
         ],
       },
     ],
-    mark: "#ffffff",
-    glow: false,
     edge: "#000000",
     edgeOpacity: 0.06,
   },
-  { id: "fosforo", layers: ["#050505"], mark: "#7cc544", glow: true, edge: "#7cc544", edgeOpacity: 0.25 },
+  { id: "fosforo", layers: ["#050505"], edge: "#7cc544", edgeOpacity: 0.25 },
   {
     id: "violeta",
     layers: [{ kind: "linear", deg: 160, stops: [{ at: 0, color: "#2a1659" }, { at: 1, color: "#12092b" }] }],
-    mark: "#e9e2ff",
-    glow: false,
     edge: "#ffffff",
     edgeOpacity: 0.1,
   },
   {
     id: "grafite",
     layers: [{ kind: "linear", deg: 160, stops: [{ at: 0, color: "#2a2a2e" }, { at: 1, color: "#141416" }] }],
-    mark: "#f5f5f6",
-    glow: false,
     edge: "#ffffff",
     edgeOpacity: 0.1,
   },
   {
     id: "papel",
     layers: [{ kind: "linear", deg: 160, stops: [{ at: 0, color: "#ffffff" }, { at: 1, color: "#ececf0" }] }],
-    mark: "#121218",
-    glow: false,
     edge: "#000000",
     edgeOpacity: 0.1,
   },
 ];
-
-// O comentário do SVG da marca tem `--`, que é XML inválido.
-const markSvg = readFileSync(join(ICONS, "art", "tyba-mark.svg"), "utf8").replace(/<!--[\s\S]*?-->\s*/g, "");
-const markInner = markSvg.replace(/^[\s\S]*?<svg[^>]*>/, "").replace(/<\/svg>\s*$/, "").trim();
-
-function markBody(mode: string): string {
-  if (mode === "brand") return markInner;
-  // Cor sólida: some o `<defs>` dos gradientes e todo `url(#…)` vira a cor.
-  return markInner.replace(/<defs>[\s\S]*?<\/defs>\s*/, "").replace(/url\(#[^)]+\)/g, mode);
-}
 
 const n = (v: number) => Number(v.toFixed(3));
 
@@ -184,19 +167,13 @@ function tile(v: Variant): string {
   const rects = fills.map((f) => `<rect width="${BODY}" height="${BODY}" rx="${RADIUS}" fill="${f}"/>`).join("\n    ");
   const e = n(EDGE / 2);
   const edge = `<rect x="${e}" y="${e}" width="${n(BODY - EDGE)}" height="${n(BODY - EDGE)}" rx="${n(RADIUS - EDGE / 2)}" fill="none" stroke="${v.edge}" stroke-opacity="${v.edgeOpacity}" stroke-width="${n(EDGE)}"/>`;
-  if (v.glow) {
-    defs.push(
-      `<filter id="glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="1.6" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>`,
-    );
-  }
-  const body = markBody(v.mark);
-  const mark = v.glow ? `<g filter="url(#glow)">${body}</g>` : body;
+  const at = (BODY - MARK_IMAGE) / 2;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${CANVAS}" height="${CANVAS}" viewBox="0 0 ${CANVAS} ${CANVAS}" fill="none">
   <defs>${defs.join("")}</defs>
   <g transform="translate(${INSET} ${INSET})">
     ${rects}
     ${edge}
-    <g transform="translate(${PAD} ${PAD}) scale(${n(MARK / 64)})">${mark}</g>
+    <image href="${MARK_HREF}" x="${at}" y="${at}" width="${MARK_IMAGE}" height="${MARK_IMAGE}"/>
   </g>
 </svg>
 `;
@@ -212,7 +189,8 @@ async function rasterize(svg: string, size: number, dest: string): Promise<void>
   const tmp = mkdtempSync(join(tmpdir(), "tyba-icon-variant-"));
   try {
     const input = join(tmp, "in.svg");
-    writeFileSync(input, svg);
+    // Fora de `icons/app/src/` o caminho relativo da marca não resolve.
+    writeFileSync(input, svg.replace(MARK_HREF, join(ICONS, "art", "tyba-mark.png")));
     await run(["bunx", "tauri", "icon", input, "-o", join(tmp, "out"), "-p", String(size)]);
     renameSync(join(tmp, "out", `${size}x${size}.png`), dest);
   } finally {
