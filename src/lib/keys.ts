@@ -1,4 +1,5 @@
 import { isArrowKey } from "./commandLine";
+import type { AgentRunner } from "./ipc";
 import { IS_MAC } from "./platform";
 
 export type KeyAction =
@@ -541,31 +542,48 @@ export function keydownGoesToPty(
 export const PTY_NEWLINE = "\x1b\r";
 
 /**
- * Os bytes a escrever no PTY quando a tecla é "quebrar linha", ou `null`
- * quando a tecla não é isso e segue o caminho normal.
+ * Ctrl+Enter no protocolo de teclado do kitty (CSI u): codepoint 13 (Enter),
+ * modificador 5 (1 + Ctrl).
  *
- * Por que existia o buraco: o xterm manda `\r` para Enter com QUALQUER
- * modificador, e o TYBA nasce com `macOptionIsMeta: false` (mexer nisso
- * quebraria Option+letra em teclado ABNT2). Resultado: Shift, Ctrl e Option
- * com Enter chegavam ao agente indistinguíveis de um Enter pelado — não
- * havia NENHUMA tecla que abrisse linha no Claude pelo TYBA, só o velho
- * truque de terminar a linha com `\`.
+ * É o "manda já" do Claude Code: com mensagem na fila, ele interrompe o
+ * passo atual e envia. O Claude lê CSI u mesmo sem o terminal ter ligado o
+ * protocolo — ele pergunta `\x1b[?u`, o xterm.js 5.5 não responde, e ainda
+ * assim `\x1b[13;5u` chega como Ctrl+Enter (provado num PTY com API falsa: a
+ * fila sai na hora; com `\x1b\r` ou `\r` ela fica parada).
+ */
+export const PTY_CTRL_ENTER = "\x1b[13;5u";
+
+/**
+ * Os bytes a escrever no PTY para um Enter com modificador num composer de
+ * agente, ou `null` quando a tecla segue o caminho normal do xterm.
  *
- * `agentTui` amarra a regra à sessão que tem um agente lendo o teclado —
- * gerenciada ou agente cru detectado no shell. Fora dali nada muda: em
- * `vim` um Shift+Enter que virasse ESC+CR sairia do modo de inserção, que
- * é o oposto do que se pediu.
+ * Por que existe: o xterm manda `\r` para Enter com QUALQUER modificador, e o
+ * TYBA nasce com `macOptionIsMeta: false` (mexer nisso quebraria Option+letra
+ * em teclado ABNT2). Sem esta troca, Shift, Ctrl e Option com Enter chegavam
+ * ao agente indistinguíveis de um Enter pelado.
+ *
+ * - Shift+Enter e Option+Enter: `PTY_NEWLINE`, quebra de linha.
+ * - Ctrl+Enter (só Ctrl): no Claude, `PTY_CTRL_ENTER` — o "manda já" da fila
+ *   que o próprio Claude sugere. Como quebra de linha ele nunca funcionava.
+ *   No codex e nos outros segue quebra de linha: não há evidência de que eles
+ *   deem outro sentido à tecla.
+ *
+ * `agent` é quem lê o teclado na sessão — gerenciada ou agente cru detectado
+ * no shell. Sem agente nada muda: em `vim` um Shift+Enter que virasse ESC+CR
+ * sairia do modo de inserção, que é o oposto do que se pediu.
  *
  * ⌘+Enter fica DE FORA de propósito: é o `SEND_PROMPT_COMBO` do mac, e no
  * Windows/Linux Meta é a tecla do sistema. Enviar continua sendo Enter.
  */
-export function ptyNewlineFor(
+export function ptyEnterFor(
   event: KeyboardEvent,
-  agentTui: boolean,
+  agent: AgentRunner | null,
 ): string | null {
-  if (!agentTui) return null;
+  if (agent === null) return null;
   if (event.key !== "Enter") return null;
   if (event.metaKey) return null;
+  const onlyCtrl = event.ctrlKey && !event.shiftKey && !event.altKey;
+  if (onlyCtrl && agent === "claude_code") return PTY_CTRL_ENTER;
   const modified = event.shiftKey || event.ctrlKey || event.altKey;
   return modified ? PTY_NEWLINE : null;
 }

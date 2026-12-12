@@ -7598,10 +7598,13 @@ export default function App() {
             })}
             bindings={bindings}
             // Quem lê o teclado neste painel é um composer de
-            // agente: a sessão gerenciada, ou o `claude` cru que
-            // o probe achou rodando no shell. É o que libera
-            // Shift/Ctrl/Option+Enter como quebra de linha.
-            agentTui={s.kind.type === "agent" || detected !== null}
+            // agente: a sessão gerenciada, ou o agente cru que o
+            // probe achou rodando no shell. É o que libera Enter
+            // com modificador (quebra de linha; Ctrl+Enter no
+            // Claude é o "manda já" da fila).
+            agentTui={
+              s.kind.type === "agent" ? s.kind.runner : (detected?.kind ?? null)
+            }
             onLineHeight={(px) => reportLineHeight(s.id, px)}
             onCellWidth={(px) => reportCellWidth(s.id, px)}
             onLiveRows={

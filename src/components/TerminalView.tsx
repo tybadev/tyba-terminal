@@ -19,7 +19,7 @@ import i18n from "../i18n";
 import { CanoStatus } from "./CanoStatus";
 import { SessionNoticeBar } from "./SessionNoticeBar";
 import { ApprovalPanel } from "./ApprovalPanel";
-import type { ApprovalRequest, RemoteInstall } from "../lib/ipc";
+import type { AgentRunner, ApprovalRequest, RemoteInstall } from "../lib/ipc";
 
 import {
   ContextMenu,
@@ -88,7 +88,7 @@ import {
 import {
   DEFAULT_BINDINGS,
   keydownGoesToPty,
-  ptyNewlineFor,
+  ptyEnterFor,
   type Bindings,
 } from "../lib/keys";
 import { getTerminalTheme, onTerminalThemeChange } from "../theme";
@@ -485,14 +485,15 @@ interface Props {
    */
   bindings?: Bindings;
   /**
-   * Há um agente lendo o teclado neste painel — sessão gerenciada ou `claude`
-   * cru detectado no shell.
+   * O agente lendo o teclado neste painel — sessão gerenciada ou agente cru
+   * detectado no shell —, ou `null`.
    *
-   * Só serve a UMA regra: Shift/Ctrl/Option+Enter abre linha no composer do
-   * agente em vez de enviar (ver `ptyNewlineFor`). Fica amarrado ao agente de
-   * propósito — num `vim` a mesma tecla sairia do modo de inserção.
+   * Só serve a UMA regra: Enter com modificador vira os bytes que o composer
+   * do agente entende (quebra de linha; Ctrl+Enter no Claude é o "manda já"
+   * da fila — ver `ptyEnterFor`). Fica amarrado ao agente de propósito — num
+   * `vim` a mesma tecla sairia do modo de inserção.
    */
-  agentTui?: boolean;
+  agentTui?: AgentRunner | null;
 }
 
 export function TerminalView({
@@ -612,8 +613,8 @@ export function TerminalView({
   bindingsRef.current = bindings ?? DEFAULT_BINDINGS;
   // Mesmo motivo dos dois acima: o handler é assinado no mount, e um agente
   // que sobe DEPOIS (o `claude` que se digita no shell) precisa chegar aqui.
-  const agentTuiRef = useRef(false);
-  agentTuiRef.current = Boolean(agentTui);
+  const agentTuiRef = useRef<AgentRunner | null>(null);
+  agentTuiRef.current = agentTui ?? null;
   const hoveredLinkRef = useRef<string | null>(null);
   // Dica "⌘+clique para abrir" sobre o link sob o mouse. Própria, e não o
   // `title` do container: com o mouse tracking do Claude o xterm refaz o link a
@@ -801,20 +802,20 @@ export function TerminalView({
     // decide o que o xterm faz, não `stopPropagation`).
     term.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
-      // Quebra de linha no composer do agente. Antes do resto porque é a
-      // ÚNICA regra que troca os bytes em vez de só decidir se eles saem: o
-      // xterm mandaria `\r` (= enviar) para os três modificadores, e é daí
-      // que vinha o "não dá pra quebrar linha no Claude".
-      const newline = readOnlyRef.current
+      // Enter com modificador no composer do agente (quebra de linha, ou o
+      // Ctrl+Enter "manda já" do Claude). Antes do resto porque é a ÚNICA
+      // regra que troca os bytes em vez de só decidir se eles saem: o xterm
+      // mandaria `\r` (= enviar) para os três modificadores.
+      const enterBytes = readOnlyRef.current
         ? null
-        : ptyNewlineFor(event, agentTuiRef.current);
-      if (newline !== null) {
+        : ptyEnterFor(event, agentTuiRef.current);
+      if (enterBytes !== null) {
         event.preventDefault();
-        // Mesmo caminho do `onData` abaixo, broadcast incluso: a quebra de
-        // linha é digitação como qualquer outra, e num conjunto de sessões
-        // ela tem que chegar a todas.
-        if (!broadcastRef.current?.(newline)) {
-          void writeToSession(sessionId, newline).catch(() => {});
+        // Mesmo caminho do `onData` abaixo, broadcast incluso: é digitação
+        // como qualquer outra, e num conjunto de sessões tem que chegar a
+        // todas.
+        if (!broadcastRef.current?.(enterBytes)) {
+          void writeToSession(sessionId, enterBytes).catch(() => {});
         }
         return false;
       }

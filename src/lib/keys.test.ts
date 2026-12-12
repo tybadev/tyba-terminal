@@ -22,8 +22,9 @@ import {
   swapHintLabel,
   parseBindings,
   bindingOverrides,
+  PTY_CTRL_ENTER,
   PTY_NEWLINE,
-  ptyNewlineFor,
+  ptyEnterFor,
   tabDigitCombo,
   allowedUnderOrbit,
   type Bindings,
@@ -310,43 +311,71 @@ describe("keydownGoesToPty", () => {
   });
 });
 
-describe("ptyNewlineFor", () => {
-  // O buraco relatado: no Mac não havia NENHUMA tecla que abrisse linha no
-  // composer do Claude. Enter com Shift, Ctrl ou Option chegava lá como `\r`
+describe("ptyEnterFor", () => {
+  // O buraco original: no Mac não havia NENHUMA tecla que abrisse linha no
+  // composer do agente. Enter com Shift, Ctrl ou Option chegava lá como `\r`
   // puro (o xterm manda o mesmo byte para os três) e o agente ENVIAVA.
   it.each([
     ["Shift", { shiftKey: true }],
-    ["Ctrl", { ctrlKey: true }],
     ["Option/Alt", { altKey: true }],
-  ])("%s+Enter vira ESC+CR num TUI de agente", (_nome, mods) => {
+  ])("%s+Enter vira ESC+CR (quebra de linha) no Claude e no codex", (_nome, mods) => {
     const event = chord({ key: "Enter", ...mods });
-    expect(ptyNewlineFor(event, true)).toBe(PTY_NEWLINE);
+    expect(ptyEnterFor(event, "claude_code")).toBe(PTY_NEWLINE);
+    expect(ptyEnterFor(event, "codex")).toBe(PTY_NEWLINE);
     expect(PTY_NEWLINE).toBe("\x1b\r");
   });
 
-  it("Enter pelado continua sendo ENVIAR, nunca quebra de linha", () => {
-    expect(ptyNewlineFor(chord({ key: "Enter" }), true)).toBeNull();
+  // O bug do dono: com mensagem na fila, o Claude manda apertar Ctrl+Enter
+  // para enviá-la já. Como ESC+CR ele só via uma quebra de linha.
+  it("Ctrl+Enter no Claude vira CSI u (o \"manda já\" da fila)", () => {
+    const event = chord({ key: "Enter", ctrlKey: true });
+    expect(ptyEnterFor(event, "claude_code")).toBe(PTY_CTRL_ENTER);
+    expect(PTY_CTRL_ENTER).toBe("\x1b[13;5u");
+  });
+
+  // Sem evidência de outro sentido no codex: fica a quebra de linha de antes.
+  it("Ctrl+Enter no codex continua quebra de linha", () => {
+    expect(ptyEnterFor(chord({ key: "Enter", ctrlKey: true }), "codex")).toBe(
+      PTY_NEWLINE,
+    );
+  });
+
+  // Só Ctrl puro é o "manda já"; Ctrl com Shift ou Option segue quebra.
+  it("Ctrl+Shift+Enter e Ctrl+Option+Enter no Claude seguem quebra de linha", () => {
+    for (const mods of [{ shiftKey: true }, { altKey: true }]) {
+      const event = chord({ key: "Enter", ctrlKey: true, ...mods });
+      expect(ptyEnterFor(event, "claude_code")).toBe(PTY_NEWLINE);
+    }
+  });
+
+  it("Enter pelado continua sendo ENVIAR", () => {
+    expect(ptyEnterFor(chord({ key: "Enter" }), "claude_code")).toBeNull();
   });
 
   // ⌘+Enter é o SEND_PROMPT_COMBO do mac e a tecla do sistema no resto —
-  // roubá-la trocaria "enviar" por "quebrar linha" sem ninguém pedir.
+  // roubá-la trocaria "enviar" por outra coisa sem ninguém pedir.
   it("Meta+Enter fica fora, com ou sem outro modificador junto", () => {
-    expect(ptyNewlineFor(chord({ key: "Enter", metaKey: true }), true)).toBeNull();
     expect(
-      ptyNewlineFor(chord({ key: "Enter", metaKey: true, shiftKey: true }), true),
+      ptyEnterFor(chord({ key: "Enter", metaKey: true }), "claude_code"),
+    ).toBeNull();
+    expect(
+      ptyEnterFor(
+        chord({ key: "Enter", metaKey: true, ctrlKey: true }),
+        "claude_code",
+      ),
     ).toBeNull();
   });
 
   // Fora de uma sessão com agente a regra não existe: num `vim`, ESC+CR sairia
   // do modo de inserção e desceria uma linha — o oposto do que se pediu.
-  it("sem agente lendo o teclado, nenhum Enter vira ESC+CR", () => {
+  it("sem agente lendo o teclado, nenhum Enter troca de bytes", () => {
     for (const mods of [{ shiftKey: true }, { ctrlKey: true }, { altKey: true }]) {
-      expect(ptyNewlineFor(chord({ key: "Enter", ...mods }), false)).toBeNull();
+      expect(ptyEnterFor(chord({ key: "Enter", ...mods }), null)).toBeNull();
     }
   });
 
-  it("tecla que não é Enter nunca vira quebra de linha", () => {
-    expect(ptyNewlineFor(chord({ key: "j", ctrlKey: true }), true)).toBeNull();
+  it("tecla que não é Enter nunca troca de bytes", () => {
+    expect(ptyEnterFor(chord({ key: "j", ctrlKey: true }), "claude_code")).toBeNull();
   });
 });
 
