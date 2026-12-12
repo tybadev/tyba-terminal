@@ -30,4 +30,9 @@ regexes = [
   # Teste de corte do hook remoto (crates/tyba-ptyd/src/hook.rs, commit 22e19fe5):
   # o achado é só o cabeçalho literal num assert_eq!, sem corpo de chave.
   '''-----BEGIN PRIVATE KEY-----"\);''',
+  # Chaves PEM falsas dos testes de redação com prefixo de linha e do
+  # transcript de subagente (session/redact.rs, status/subagent_transcript.rs):
+  # o corpo é "SYNTHETICFAKE…", ou montado fora do literal, não uma chave.
+  '''-----BEGIN PRIVATE KEY-----"\.to_string\(\)\];''',
+  '''PRIVATE KEY-----\\nSYNTHETICFAKE''',
 ]
