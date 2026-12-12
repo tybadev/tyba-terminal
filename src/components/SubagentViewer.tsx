@@ -37,7 +37,8 @@ import {
   subagentTranscript,
 } from "@/lib/ipc";
 import { formatElapsed, runLabelKey } from "@/lib/agentTree";
-import { ownerHover } from "@/lib/agentsDrawer";
+import { ownerHover, ownerPresent } from "@/lib/agentsDrawer";
+import { useWindowActive } from "@/lib/useWindowActive";
 import { writeClipboardText } from "@/lib/clipboard";
 import { translateError } from "@/lib/errors";
 import {
@@ -542,12 +543,18 @@ const FILTERS: { id: StepFilter; key: string }[] = [
  * Mouse em cima ou foco de teclado dentro do detalhe: o core não o fecha no
  * fim da rodada enquanto o dono está nele. Mesma regra da gaveta: foco
  * deixado por clique não conta, e o mouse só conta mexendo em cima
- * (`ownerHover`). Desmontar avisa a saída.
+ * (`ownerHover`); com a janela em segundo plano nada conta (`ownerPresent`).
+ * Desmontar avisa a saída.
  */
 function useOwnerPresence(sessionId: SessionId) {
   const [hover, setHover] = useState(false);
   const [focusWithin, setFocusWithin] = useState(false);
-  const present = hover || focusWithin;
+  const windowActive = useWindowActive();
+  // Saiu para outro app: o hover que ficou não volta a contar sem mexer o mouse.
+  useEffect(() => {
+    if (!windowActive) setHover(false);
+  }, [windowActive]);
+  const present = ownerPresent({ windowActive, hover, focusWithin });
   const sent = useRef(false);
   useEffect(() => {
     if (present === sent.current) return;

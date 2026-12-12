@@ -37,6 +37,7 @@ import {
 import {
   drawerTab,
   ownerHover,
+  ownerPresent,
   pendingSubagentApprovals,
   pillTurnCount,
   pillTurnHead,
@@ -57,6 +58,7 @@ import { AgentsPanel, RobotIcon } from "./AgentsPanel";
 import { PLATE, PLATE_FLOAT, PLATE_LINE } from "./plate";
 import { TurnPanel } from "./TurnPanel";
 import { usePromptQueue } from "./usePromptQueue";
+import { useWindowActive } from "../lib/useWindowActive";
 
 interface Props {
   session: Session;
@@ -119,7 +121,13 @@ export function PromptQueue({
   // Mouse em cima ou foco de teclado dentro: o core não recolhe a gaveta aberta
   // sozinha enquanto o dono está nela (4D). Foco deixado por clique não conta:
   // o mouse sai e o botão clicado segue focado, e a gaveta nunca recolheria.
-  const present = open && (hover || focusWithin);
+  // Com a janela em segundo plano não conta (`ownerPresent`): o dono em
+  // outro app não segura o fim da rodada.
+  const windowActive = useWindowActive();
+  useEffect(() => {
+    if (!windowActive) setHover(false);
+  }, [windowActive]);
+  const present = open && ownerPresent({ windowActive, hover, focusWithin });
   const sentPresent = useRef(false);
   useEffect(() => {
     if (present === sentPresent.current) return;
