@@ -1395,6 +1395,20 @@ impl SubagentTracker {
         run.transcript_path.clone()
     }
 
+    /// O detalhe lateral da sessão tem o que mostrar: o subagente em foco
+    /// existe, ou há rodada correndo. Sem isso ele seria só "Nenhum subagente
+    /// em foco." (tracker reiniciado, sessão sem subagentes).
+    pub fn detail_has_subject(&self, session: SessionId) -> bool {
+        let sessions = self.sessions.lock().expect("subagents lock");
+        let Some(entry) = sessions.get(&session) else {
+            return false;
+        };
+        entry.runs.iter().any(|run| {
+            run.status == SubagentStatus::Running
+                || (entry.focused.is_some() && run.agent_id == entry.focused)
+        })
+    }
+
     pub fn snapshot(&self, session: SessionId) -> SubagentSnapshot {
         self.sessions
             .lock()
@@ -2879,6 +2893,25 @@ mod tests {
         assert!(tracker
             .due_round_closes(10 * PANEL_AUTO_CLOSE_MS)
             .is_empty());
+    }
+
+    #[test]
+    fn detail_has_subject_only_with_focus_or_a_running_round() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        // Tracker recém-criado (TYBA reaberto): nada a mostrar.
+        let fresh = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        assert!(!fresh.detail_has_subject(session));
+        fresh.register_session(session);
+        assert!(!fresh.detail_has_subject(session));
+
+        // Rodada correndo e, depois de assentada, o subagente em foco: tem.
+        let (tracker, session) = round_of_three(handle);
+        assert!(tracker.detail_has_subject(session));
+        settle_all(&tracker, handle, session);
+        tracker.focus(handle, session, "a1".into());
+        assert!(tracker.detail_has_subject(session));
     }
 
     #[test]

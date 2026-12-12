@@ -858,6 +858,18 @@ fn spawn_agents_panel_closer(app: AppHandle) {
                 emit_layout(&app, &state);
             }
         }
+        // Detalhe aberto sem nada a mostrar (tracker sem foco nem rodada):
+        // fecha em vez de ficar em "Nenhum subagente em foco.".
+        for session in state.layout.agents_side_view_sessions() {
+            if !state.subagents.detail_has_subject(session)
+                && state
+                    .layout
+                    .close_side_view_if(&layout::agents_view(session))
+                    .unwrap_or(false)
+            {
+                emit_layout(&app, &state);
+            }
+        }
     });
 }
 
