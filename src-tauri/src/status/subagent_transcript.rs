@@ -83,6 +83,11 @@ pub struct EntryDiff {
     pub total: usize,
     pub added: usize,
     pub removed: usize,
+    /// Número de linha no arquivo de cada linha guardada (a antiga no `-`, a
+    /// nova no `+` e no contexto). Só vem do `structuredPatch` do Claude
+    /// Code; o diff montado do input não sabe onde o trecho está.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub numbers: Option<Vec<u64>>,
 }
 
 impl TranscriptEntry {
@@ -110,6 +115,8 @@ const OUTPUT_LINE_CHARS: usize = 400;
 /// Teto do que um campo leva ao IPC, somando as linhas.
 const FIELD_CHARS_MAX: usize = 16 * 1024;
 const DETAIL_MAX: usize = 4 * 1024;
+/// `id` de tool_use é curto (`toolu_…`); o teto só segura um JSONL estranho.
+const TOOL_USE_ID_MAX: usize = 128;
 /// Fala do subagente e prompt: inteiros, mas com teto para o IPC.
 const TEXT_MAX: usize = 32 * 1024;
 
@@ -268,15 +275,92 @@ fn tool_use_diff(block: &Value, name: &str) -> Option<EntryDiff> {
         }
         _ => return None,
     }
+    Some(finish_diff(lines, None))
+}
+
+fn finish_diff(lines: Vec<String>, numbers: Option<Vec<u64>>) -> EntryDiff {
     let added = lines.iter().filter(|l| l.starts_with('+')).count();
     let removed = lines.iter().filter(|l| l.starts_with('-')).count();
     let total = lines.len();
-    Some(EntryDiff {
-        lines: keep_head(lines),
+    let lines = keep_head(lines);
+    let numbers = numbers.map(|mut n| {
+        n.truncate(lines.len());
+        n
+    });
+    EntryDiff {
+        lines,
         total,
         added,
         removed,
-    })
+        numbers,
+    }
+}
+
+/// Diff com número de linha, do `toolUseResult.structuredPatch` que o Claude
+/// Code grava junto do resultado de Edit/MultiEdit/Write (hunks com
+/// `oldStart`/`newStart` e as linhas com `+`, `-` ou espaço). O texto das
+/// linhas é redigido junto, como um bloco só, antes de cortar: chave de várias
+/// linhas não escapa. Sem patch (ou vazio, como no Write de arquivo novo),
+/// `None` e a tela fica com o diff montado do input.
+fn structured_patch_diff(v: &Value) -> Option<EntryDiff> {
+    let hunks = v.get("toolUseResult")?.get("structuredPatch")?.as_array()?;
+    let mut signs = Vec::new();
+    let mut bodies = Vec::new();
+    let mut numbers = Vec::new();
+    for hunk in hunks {
+        let mut old_n = hunk.get("oldStart").and_then(Value::as_u64)?;
+        let mut new_n = hunk.get("newStart").and_then(Value::as_u64)?;
+        for line in hunk.get("lines")?.as_array()? {
+            let line = line.as_str()?;
+            let mut chars = line.chars();
+            let sign = chars.next().unwrap_or(' ');
+            let number = match sign {
+                '-' => {
+                    old_n += 1;
+                    old_n - 1
+                }
+                '+' => {
+                    new_n += 1;
+                    new_n - 1
+                }
+                // `\ No newline at end of file` não é linha do arquivo.
+                '\\' => continue,
+                _ => {
+                    old_n += 1;
+                    new_n += 1;
+                    new_n - 1
+                }
+            };
+            signs.push(if matches!(sign, '+' | '-') { sign } else { ' ' });
+            bodies.push(chars.as_str());
+            numbers.push(number);
+        }
+    }
+    if signs.is_empty() {
+        return None;
+    }
+    // O `redact` troca um bloco de chave por uma marca e as mesmas quebras:
+    // o número de linhas não muda e cada uma volta ao seu sinal e número. Se
+    // mudar, redige linha a linha.
+    let joined = redact(&bodies.join("\n")).into_owned();
+    let redacted: Vec<String> = if joined.split('\n').count() == bodies.len() {
+        joined.split('\n').map(str::to_string).collect()
+    } else {
+        bodies.iter().map(|b| redact(b).into_owned()).collect()
+    };
+    let lines = signs
+        .into_iter()
+        .zip(redacted)
+        .map(|(sign, body)| format!("{sign}{body}"))
+        .collect();
+    Some(finish_diff(lines, Some(numbers)))
+}
+
+fn tool_use_id(block: &Value, key: &str) -> Option<String> {
+    block
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|id| id.chars().take(TOOL_USE_ID_MAX).collect())
 }
 
 fn tool_result_raw(block: &Value) -> String {
@@ -319,12 +403,12 @@ fn tool_use_summary(block: &Value, name: &str) -> String {
         .or_else(|| input.and_then(|i| i.get("file_path").and_then(Value::as_str)))
         .or_else(|| input.and_then(|i| i.get("description").and_then(Value::as_str)))
         .unwrap_or(name);
-    let redacted = redact(&collapse_whitespace(raw)).into_owned();
+    let redacted = collapse_whitespace(&redact(raw));
     truncate_chars(&redacted, TOOL_SUMMARY_MAX)
 }
 
 fn tool_result_text(raw: &str) -> String {
-    let redacted = redact(&collapse_whitespace(raw)).into_owned();
+    let redacted = collapse_whitespace(&redact(raw));
     truncate_chars(&redacted, TOOL_RESULT_MAX)
 }
 
@@ -390,7 +474,7 @@ fn parse_assistant(
             let name = block.get("name").and_then(Value::as_str).unwrap_or("");
             let mut entry = TranscriptEntry::new(EntryKind::ToolUse, tool_use_summary(block, name));
             entry.tool_name = (!name.is_empty()).then(|| name.to_string());
-            entry.tool_use_id = block.get("id").and_then(Value::as_str).map(str::to_string);
+            entry.tool_use_id = tool_use_id(block, "id");
             entry.detail = tool_use_detail(block, name);
             entry.diff = tool_use_diff(block, name);
             push_entry(out, line_offset, local, entry, ts);
@@ -424,19 +508,24 @@ fn parse_user(
     let Some(blocks) = content.as_array() else {
         return;
     };
+    // O `toolUseResult` é da linha inteira: só vale com um resultado nela.
+    let results = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .count();
     for block in blocks {
         if block.get("type").and_then(Value::as_str) == Some("tool_result") {
             let raw = tool_result_raw(block);
             let text = tool_result_text(&raw);
             let (lines, total) = tool_result_output(&raw);
             let mut entry = TranscriptEntry::new(EntryKind::ToolResult, text);
-            entry.tool_use_id = block
-                .get("tool_use_id")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            entry.tool_use_id = tool_use_id(block, "tool_use_id");
             entry.output_lines = Some(lines);
             entry.output_total = Some(total);
             entry.is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+            if results == 1 && !entry.is_error {
+                entry.diff = structured_patch_diff(v);
+            }
             push_entry(out, line_offset, local, entry, ts);
         }
     }
@@ -1427,6 +1516,153 @@ mod tests {
             .lines
             .join("\n")
             .contains(sk));
+    }
+
+    fn synthetic_pem() -> String {
+        "-----BEGIN RSA PRIVATE KEY-----\nSYNTHETICFAKEpemAAAA0001\nSYNTHETICFAKEpemBBBB0002\n-----END RSA PRIVATE KEY-----\n".to_string()
+    }
+
+    #[test]
+    fn multiline_pem_never_leaves_in_output_text_or_diff() {
+        let pem = synthetic_pem();
+        let read: String = pem
+            .lines()
+            .enumerate()
+            .map(|(i, l)| format!("{:>6}→{l}\n", i + 1))
+            .collect();
+        for raw in [pem.clone(), read] {
+            let out = parse_line(&tool_result_line(&format!("ok\n{raw}fim\n"), false), 0);
+            let lines = out[0].output_lines.as_ref().unwrap().join("\n");
+            for field in [lines.as_str(), out[0].text.as_str()] {
+                assert!(!field.contains("SYNTHETICFAKE"), "{field}");
+                assert!(!field.contains("END RSA"), "{field}");
+            }
+        }
+        let cmd = parse_line(
+            &tool_use_line(
+                "Bash",
+                serde_json::json!({"command": format!("cat <<EOF > k.pem\n{pem}EOF")}),
+            ),
+            0,
+        );
+        for field in [cmd[0].text.as_str(), cmd[0].detail.as_deref().unwrap()] {
+            assert!(!field.contains("SYNTHETICFAKE"), "{field}");
+        }
+        let write = parse_line(
+            &tool_use_line(
+                "Write",
+                serde_json::json!({"file_path": "k.pem", "content": pem}),
+            ),
+            0,
+        );
+        let diff = &write[0].diff.as_ref().unwrap().lines;
+        assert!(
+            diff.iter().all(|l| !l.contains("SYNTHETICFAKE")),
+            "{diff:?}"
+        );
+        assert!(diff.iter().all(|l| !l.starts_with("+-----END")), "{diff:?}");
+    }
+
+    #[test]
+    fn secret_near_the_line_cap_is_never_cut_in_half() {
+        let sk = "sk-SYNTHETICabcdefghijklmnop1234";
+        let line = format!("{} {sk} resto", "x".repeat(OUTPUT_LINE_CHARS - 10));
+        let out = parse_line(&tool_result_line(&line, false), 0);
+        let kept = &out[0].output_lines.as_ref().unwrap()[0];
+        assert!(!kept.contains("sk-SYNTH"), "{kept}");
+        assert!(kept.chars().count() <= OUTPUT_LINE_CHARS);
+    }
+
+    #[test]
+    fn tool_use_id_is_capped() {
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": "t".repeat(5000), "name": "Bash", "input": {"command": "ls"}}]}
+        })
+        .to_string();
+        let entries = parse_line(&line, 0);
+        assert_eq!(
+            entries[0].tool_use_id.as_ref().unwrap().len(),
+            TOOL_USE_ID_MAX
+        );
+    }
+
+    fn patch_result_line(patch: serde_json::Value) -> String {
+        serde_json::json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_x1", "content": "The file src/osc133.rs has been updated."}]},
+            "toolUseResult": {"filePath": "src/osc133.rs", "structuredPatch": patch}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn structured_patch_gives_line_numbers() {
+        let line = patch_result_line(serde_json::json!([{
+            "oldStart": 88, "oldLines": 6, "newStart": 88, "newLines": 7,
+            "lines": [
+                "     Some(b\"133;D;\") => parse_exit(rest),",
+                "     Some(b\"133;C\") => Ok(Mark::Start),",
+                "     // fim",
+                "-    Some(b\"133;D\") => Err(ParseError::MissingCode),",
+                "+    // D sem código",
+                "+    Some(b\"133;D\") => Ok(Mark::CommandEnd { exit: None }),",
+                "     _ => Err(ParseError::Unknown),"
+            ]
+        }]));
+        let entries = parse_line(&line, 0);
+        let diff = entries[0].diff.as_ref().unwrap();
+        assert_eq!(
+            diff.numbers.as_deref(),
+            Some(&[88, 89, 90, 91, 91, 92, 93][..])
+        );
+        assert_eq!(
+            diff.lines[3],
+            "-    Some(b\"133;D\") => Err(ParseError::MissingCode),"
+        );
+        assert_eq!((diff.added, diff.removed, diff.total), (2, 1, 7));
+    }
+
+    #[test]
+    fn structured_patch_is_redacted_and_empty_patch_falls_back() {
+        let pem: Vec<String> = synthetic_pem().lines().map(|l| format!("+{l}")).collect();
+        let mut lines = vec![
+            " KEY=1".to_string(),
+            format!("+OPENAI=sk-SYNTHETICabcdefghijklmnop1234"),
+        ];
+        lines.extend(pem);
+        let line = patch_result_line(
+            serde_json::json!([{ "oldStart": 1, "newStart": 1, "lines": lines }]),
+        );
+        let diff = parse_line(&line, 0)[0].diff.clone().unwrap();
+        let joined = diff.lines.join("\n");
+        assert!(
+            !joined.contains("sk-SYNTH") && !joined.contains("SYNTHETICFAKE"),
+            "{joined}"
+        );
+        assert!(
+            diff.lines.iter().all(|l| !l.starts_with("+-----END")),
+            "{joined}"
+        );
+        assert_eq!(diff.numbers.as_ref().unwrap().len(), diff.lines.len());
+
+        let empty = parse_line(&patch_result_line(serde_json::json!([])), 0);
+        assert!(empty[0].diff.is_none());
+        let plain = parse_line(&tool_result_line("ok", false), 0);
+        assert!(plain[0].diff.is_none());
+    }
+
+    #[test]
+    fn structured_patch_numbers_follow_the_line_cap() {
+        let lines: Vec<String> = (0..300).map(|n| format!("+l{n}")).collect();
+        let line = patch_result_line(
+            serde_json::json!([{ "oldStart": 1, "newStart": 10, "lines": lines }]),
+        );
+        let diff = parse_line(&line, 0)[0].diff.clone().unwrap();
+        assert_eq!(diff.lines.len(), OUTPUT_LINES_MAX);
+        assert_eq!(diff.numbers.as_ref().unwrap().len(), OUTPUT_LINES_MAX);
+        assert_eq!(diff.numbers.as_ref().unwrap()[0], 10);
+        assert_eq!(diff.total, 300);
     }
 
     fn write(path: &Path, body: &str) {
