@@ -26,6 +26,7 @@ import type {
   SnippetInvite,
   StyleRun,
 } from "../lib/ipc";
+import { BLOCK_LIST_LAYER } from "../lib/paneLayers";
 import { toastError } from "../lib/toast";
 import { compactPath } from "../lib/workspaceCwd";
 import { ansiColor, getTerminalTheme, onTerminalThemeChange } from "../theme";
@@ -1203,7 +1204,7 @@ export const BlockList = memo(function BlockList({
       //
       // Seguro porque esta lista só existe em modo prompt (ver `App`): no modo
       // clássico ela não é montada e o terminal recebe o ponteiro inteiro.
-      className="pointer-events-none z-10"
+      className={`pointer-events-none ${BLOCK_LIST_LAYER}`}
       style={{
         position: "absolute",
         left: `${rect.left}%`,
