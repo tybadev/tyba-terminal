@@ -19,6 +19,14 @@ const KEY_END: &str =
 const KEY_HEADER: &str = r"(?:Proc-Type|DEK-Info|Comment|Version|Hash):";
 /// Quebra de linha real ou `\n` escapado (chave dentro de JSON/YAML).
 const KEY_SEP: &str = r"(?:[\t ]*(?:\r?\n|\\n))+[\t ]*";
+/// Prefixo de número de linha que ferramentas põem em cada linha do arquivo:
+/// `cat -n` e o Read do Claude (`     2\tMIIE…`, `     2→MIIE…`) e o
+/// `grep -n` (`caminho:2:MIIE…`, `2:MIIE…`, `caminho-2-` no contexto). Sem
+/// ele na regra, só o BEGIN de uma chave lida assim virava marca e o corpo
+/// passava inteiro.
+/// O caminho do grep pode ter espaço e `:` (drive do Windows): vai até o
+/// último `:n:` da linha. O crate `regex` é linear, então o `.*?` não explode.
+const LINE_PREFIX: &str = r"(?:[\t ]*[0-9]+(?:\t|→)|(?:[^\r\n]*?[:-])?[0-9]+[:-])";
 
 /// O bloco de chave vem primeiro. Ele engole a linha do começo, as linhas
 /// seguintes enquanto tiverem cara de corpo e, se vier logo depois, a do fim.
@@ -29,11 +37,13 @@ const KEY_SEP: &str = r"(?:[\t ]*(?:\r?\n|\\n))+[\t ]*";
 /// base64 comeria o prefixo de `src/a.rs:10: …`. No `\n` escapado não há fim
 /// de linha a exigir; o pior caso é um prefixo a mais dentro da mesma string.
 static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
-    let real_line =
-        format!(r"(?:[\t ]*\r?\n)+[\t ]*(?:{KEY_HEADER}[^\r\n]*|[A-Za-z0-9+/=]+[\t ]*\r?(?m:$))");
+    let real_line = format!(
+        r"(?:[\t ]*\r?\n)+[\t ]*{LINE_PREFIX}?(?:{KEY_HEADER}[^\r\n]*|[A-Za-z0-9+/=]+[\t ]*\r?(?m:$))"
+    );
     let escaped_line = format!(r#"(?:\\n)+(?:{KEY_HEADER}[^\\"\r\n]*|[A-Za-z0-9+/=]+)"#);
-    let key_block =
-        format!(r"(?:{KEY_START})(?:{real_line}|{escaped_line})*(?:{KEY_SEP}(?:{KEY_END}))?");
+    let key_block = format!(
+        r"(?:{KEY_START})(?:{real_line}|{escaped_line})*(?:{KEY_SEP}{LINE_PREFIX}?(?:{KEY_END}))?"
+    );
     // Token de prefixo só vale no começo de uma palavra: sem a fronteira,
     // `task-runner-for-monorepos` virava `ta[REDACTED]`. O crate `regex` não
     // tem lookbehind, então o caractere anterior entra no match (grupo `b`) e
@@ -99,8 +109,12 @@ fn redact_url_passwords(input: &str) -> Cow<'_, str> {
 
 static KEY_START_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(KEY_START).unwrap());
 static KEY_END_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(KEY_END).unwrap());
-static KEY_BODY_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^\s*(?:[A-Za-z0-9+/=]*|{KEY_HEADER}.*)\s*$")).unwrap());
+static KEY_BODY_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"^\s*{LINE_PREFIX}?(?:[A-Za-z0-9+/=]*|{KEY_HEADER}.*)\s*$"
+    ))
+    .unwrap()
+});
 
 /// Valores literais a redigir além dos padrões: as variáveis secretas do
 /// Orbit vigentes ([`crate::orbit::secret`]), por chave de quem registrou.
@@ -266,6 +280,51 @@ mod tests {
         let redacted = redact(&summary);
         assert!(!redacted.contains("SYNTHETICFAKE"), "{redacted}");
         assert!(redacted.contains("A chave:"), "{redacted}");
+    }
+
+    /// PEM sintético lido por ferramenta: cru, `cat -n` com tab, Read do
+    /// Claude com `→` e `grep -n` com caminho. Nenhuma linha de corpo nem o
+    /// END passam, nem no `redact` nem no `LineRedactor`.
+    #[test]
+    fn pem_with_line_number_prefixes_is_redacted_whole() {
+        let body = [
+            "SYNTHETICFAKEbodyAAAA0001",
+            "SYNTHETICFAKEbodyBBBB0002",
+            "SYNTHETICFAKEbodyCC==",
+        ];
+        let mut lines = vec!["-----BEGIN PRIVATE KEY-----".to_string()];
+        lines.extend(body.iter().map(|b| b.to_string()));
+        lines.push("-----END PRIVATE KEY-----".to_string());
+        type Fmt = dyn Fn(usize, &str) -> String;
+        let formats: [&Fmt; 6] = [
+            &|_, l| l.to_string(),
+            &|n, l| format!("{n:>6}\t{l}"),
+            &|n, l| format!("{n:>6}→{l}"),
+            &|n, l| format!("keys/fake.pem:{n}:{l}"),
+            &|n, l| format!("my keys/fake.pem:{n}:{l}"),
+            &|n, l| format!("C:\\Users\\x\\fake.pem:{n}:{l}"),
+        ];
+        for fmt in formats {
+            let text: Vec<String> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| fmt(i + 1, l))
+                .collect();
+            let text = format!("antes\n{}\ndepois\n", text.join("\n"));
+            let out = redact(&text).into_owned();
+            assert!(!out.contains("SYNTHETICFAKE"), "{out}");
+            assert!(!out.contains("END PRIVATE"), "{out}");
+            assert!(out.contains("antes") && out.contains("depois"), "{out}");
+            assert_eq!(out.lines().count(), text.lines().count(), "{out}");
+            let mut r = LineRedactor::default();
+            for line in text.lines() {
+                let red = r.line(line);
+                assert!(
+                    !red.contains("SYNTHETICFAKE") && !red.contains("END PRIVATE"),
+                    "{red}"
+                );
+            }
+        }
     }
 
     #[test]

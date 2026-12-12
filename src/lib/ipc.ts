@@ -2638,9 +2638,32 @@ export type TranscriptKind =
 export interface TranscriptEntry {
   seq: number;
   kind: TranscriptKind;
+  /** Resumo de uma linha (achatado e cortado). */
   text: string;
   tool_name?: string | null;
   ts?: string | null;
+  /** Casa o `tool_result` com o seu `tool_use`. */
+  tool_use_id?: string | null;
+  /** Argumento inteiro da ferramenta, redigido pelo core. */
+  detail?: string | null;
+  /** Diff de Edit/MultiEdit/Write, redigido pelo core. No `tool_use` vem
+   * montado do input; no `tool_result`, com número de linha. */
+  diff?: EntryDiff | null;
+  /** Cauda da saída (até 200 linhas), redigida pelo core. */
+  output_lines?: string[] | null;
+  /** Linhas da saída inteira, antes do teto. */
+  output_total?: number | null;
+  is_error?: boolean;
+}
+
+/** Cada linha começa com `+`, `-` ou espaço (contexto). */
+export interface EntryDiff {
+  lines: string[];
+  total: number;
+  added: number;
+  removed: number;
+  /** Número de linha de cada linha (só com o `structuredPatch`). */
+  numbers?: number[] | null;
 }
 
 export interface SubagentTranscript {
@@ -2701,6 +2724,20 @@ export const agentsDrawerTab = (sessionId: SessionId, tab: DrawerTab) =>
 /** Mouse em cima ou foco dentro da gaveta: o core adia o recolhimento. */
 export const agentsDrawerPresence = (sessionId: SessionId, present: boolean) =>
   invoke<void>("agents_drawer_presence", { sessionId, present });
+
+/** Onde e com quê o subagente roda, pelo core (JSONL + git da pasta). */
+export interface SubagentContext {
+  model: string | null;
+  cwd: string | null;
+  folder: string | null;
+  is_worktree: boolean;
+  branch: string | null;
+  /** `null` na pasta do claude principal: ali a conta seria de todo mundo. */
+  changed_files: number | null;
+}
+
+export const subagentContext = (sessionId: SessionId, agentId: string) =>
+  invoke<SubagentContext>("subagent_context", { sessionId, agentId });
 
 export const subagentTranscript = (
   sessionId: SessionId,
