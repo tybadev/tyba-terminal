@@ -1657,7 +1657,7 @@ mod tests {
         let pem: Vec<String> = synthetic_pem().lines().map(|l| format!("+{l}")).collect();
         let mut lines = vec![
             " KEY=1".to_string(),
-            format!("+OPENAI=sk-SYNTHETICabcdefghijklmnop1234"),
+            "+OPENAI=sk-SYNTHETICabcdefghijklmnop1234".to_string(),
         ];
         lines.extend(pem);
         let line = patch_result_line(
