@@ -808,7 +808,9 @@ pub(crate) fn coordinate_subagent_viewer(
 ) {
     // Quadro 4B′: a rodada começou, a gaveta Fila/Agentes da sessão abre
     // sozinha. Ela mora no canto do pane e não disputa slot de layout: abrir
-    // sempre dá, e a rodada fica coordenada na primeira chegada.
+    // sempre dá, e a rodada fica coordenada na primeira chegada. O detalhe
+    // do subagente abre junto na lateral (decisão de 2026-12-12), sem tirar
+    // o dono de onde está nem tomar o lugar de outro painel.
     let state = app.state::<AppState>();
     state.subagents.mark_coordinated(session);
     if coordination.panel_disarmed {
@@ -820,18 +822,41 @@ pub(crate) fn coordinate_subagent_viewer(
             state.subagents.drawer_state(session),
         );
     }
+    let view = layout::agents_view(session);
+    let opened = state
+        .layout
+        .open_side_view_beside(session, &view)
+        .unwrap_or(false);
+    let already = session_side_view(&state, session).as_deref() == Some(view.as_str());
+    if opened || already {
+        state.subagents.mark_detail_auto_open(session);
+    }
+    if opened {
+        emit_layout(app, &state);
+    }
 }
 
-/// Tick do recolhimento automático da gaveta (quadro 4D): o relógio mora no
-/// `SubagentTracker`; aqui só se emite o que venceu. O detalhe aberto na
-/// lateral (4E) fica.
+/// Tick do fim da rodada (quadro 4D, revisto em 2026-12-12): o relógio mora
+/// no `SubagentTracker`; aqui só se emite a gaveta que recolheu e se fecha o
+/// detalhe lateral da rodada, se ainda é ele que está aberto.
 fn spawn_agents_panel_closer(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let state = app.state::<AppState>();
-        let due = state.subagents.due_drawer_collapses(approvals::now_ms());
-        for drawer in due {
-            let _ = app.emit(agent::subagents::EVENT_DRAWER_CHANGED, drawer);
+        let due = state.subagents.due_round_closes(approvals::now_ms());
+        for (drawer, close) in due {
+            let session = drawer.session_id;
+            if close.drawer {
+                let _ = app.emit(agent::subagents::EVENT_DRAWER_CHANGED, drawer);
+            }
+            if close.detail
+                && state
+                    .layout
+                    .close_side_view_if(&layout::agents_view(session))
+                    .unwrap_or(false)
+            {
+                emit_layout(&app, &state);
+            }
         }
     });
 }
@@ -10296,6 +10321,13 @@ fn agents_drawer_presence(state: State<'_, AppState>, session_id: SessionId, pre
     state.subagents.set_drawer_presence(session_id, present);
 }
 
+/// Mouse em cima ou foco dentro do detalhe do subagente: segura o
+/// fechamento do fim da rodada até o dono sair.
+#[tauri::command]
+fn agents_detail_presence(state: State<'_, AppState>, session_id: SessionId, present: bool) {
+    state.subagents.set_detail_presence(session_id, present);
+}
+
 /// Onde e com quê o subagente roda (linha de contexto do detalhe). A tela
 /// pede de novo a cada poucos segundos enquanto ele roda; o git tem prazo.
 #[tauri::command]
@@ -15842,6 +15874,7 @@ pub fn run() {
             agents_drawer_collapse,
             agents_drawer_tab,
             agents_drawer_presence,
+            agents_detail_presence,
             agent_repo_config,
             set_agent_config_consent,
             set_app_menu,

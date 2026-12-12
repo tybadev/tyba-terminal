@@ -2280,7 +2280,11 @@ export default function App() {
       if (cancelled) return;
       setSubagentsBySession((prev) => {
         const next = new Map(prev);
-        next.set(p.session_id, { focused: p.focused, subagents: p.subagents });
+        next.set(p.session_id, {
+          focused: p.focused,
+          following: p.following,
+          subagents: p.subagents,
+        });
         return next;
       });
     }).then((un) => {
@@ -2499,12 +2503,15 @@ export default function App() {
   );
 
   // Linha de subagente na gaveta (4E): abre o detalhe dele na lateral,
-  // troca de subagente, ou fecha quando é a linha já aberta.
+  // troca de subagente, ou fecha quando é a linha já aberta e escolhida. A
+  // linha que o detalhe só acompanha (rodada correndo) fica escolhida.
   const selectSubagent = useCallback(
     (sessionId: SessionId, agentId: string) => {
+      const snap = subagentsBySession.get(sessionId);
       const open =
         sideView === `agents:${sessionId}` &&
-        subagentsBySession.get(sessionId)?.focused === agentId;
+        snap?.focused === agentId &&
+        !snap.following;
       if (open && activeWorkspace) {
         void closeSideView(activeWorkspace.id).catch(() => {});
         return;

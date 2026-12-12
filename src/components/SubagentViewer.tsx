@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FocusEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
@@ -23,6 +23,7 @@ import type {
   TranscriptEntry,
 } from "@/lib/ipc";
 import {
+  agentsDetailPresence,
   onSubagentTranscript,
   subagentContext,
   subagentTranscript,
@@ -529,6 +530,40 @@ const FILTERS: { id: StepFilter; key: string }[] = [
 ];
 
 /**
+ * Mouse em cima ou foco de teclado dentro do detalhe: o core não o fecha no
+ * fim da rodada enquanto o dono está nele. Mesma regra da gaveta: foco
+ * deixado por clique não conta. Desmontar avisa a saída.
+ */
+function useOwnerPresence(sessionId: SessionId) {
+  const [hover, setHover] = useState(false);
+  const [focusWithin, setFocusWithin] = useState(false);
+  const present = hover || focusWithin;
+  const sent = useRef(false);
+  useEffect(() => {
+    if (present === sent.current) return;
+    sent.current = present;
+    void agentsDetailPresence(sessionId, present).catch(() => {});
+  }, [present, sessionId]);
+  useEffect(
+    () => () => {
+      if (sent.current) void agentsDetailPresence(sessionId, false).catch(() => {});
+    },
+    [sessionId],
+  );
+  return {
+    onPointerEnter: () => setHover(true),
+    onPointerLeave: () => setHover(false),
+    onFocus: (e: FocusEvent<HTMLElement>) =>
+      setFocusWithin(e.target.matches(":focus-visible")),
+    onBlur: (e: FocusEvent<HTMLElement>) => {
+      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+        setFocusWithin(false);
+      }
+    },
+  };
+}
+
+/**
  * Quadros S1–S3 (2.1): o detalhe de um subagente — na lateral de 520px ou
  * ampliado na área do pane — com o transcript no desenho do Claude, o filtro
  * no topo e o rodapé que diz se segue o fim ou se o resultado foi entregue.
@@ -547,6 +582,7 @@ export function SubagentDetail({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const presence = useOwnerPresence(sessionId);
   const focusedId = snapshot?.focused ?? null;
   const run = useMemo(
     () => snapshot?.subagents.find((s) => s.agent_id === focusedId) ?? null,
@@ -572,7 +608,7 @@ export function SubagentDetail({
     "inline-flex size-6 shrink-0 items-center justify-center rounded-[5px] text-tyba-text-faint hover:text-tyba-text";
 
   const detail = (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col" {...(expanded ? {} : presence)}>
       <header className="flex h-10 shrink-0 items-center gap-2 pl-4 pr-3 text-[12px] shadow-[inset_0_-1px_0_var(--tyba-line)]">
         {expanded && (
           <button
@@ -693,7 +729,7 @@ export function SubagentDetail({
   if (!expanded) return detail;
   // S2: ampliado na área do pane, com a trilha de quem é.
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col" {...presence}>
       <div className="flex h-[34px] shrink-0 items-center gap-2 px-3.5 text-[12px] text-tyba-text-muted shadow-[inset_0_-1px_0_var(--tyba-line)]">
         <span className="flex text-tyba-amber">
           <AgentIcon size={13} />

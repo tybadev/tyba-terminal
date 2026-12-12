@@ -125,6 +125,14 @@ export function PromptQueue({
     sentPresent.current = present;
     void agentsDrawerPresence(sessionId, present).catch(() => {});
   }, [present, sessionId]);
+  // Desmontada com o dono em cima (o pane deixou de ser o ativo, o painel
+  // lateral abriu): sem avisar a saída, o core segurava a gaveta para sempre.
+  useEffect(
+    () => () => {
+      if (sentPresent.current) void agentsDrawerPresence(sessionId, false).catch(() => {});
+    },
+    [sessionId],
+  );
   useEffect(() => {
     if (!open) {
       setHover(false);
