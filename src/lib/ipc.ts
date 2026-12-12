@@ -2646,7 +2646,8 @@ export interface TranscriptEntry {
   tool_use_id?: string | null;
   /** Argumento inteiro da ferramenta, redigido pelo core. */
   detail?: string | null;
-  /** Diff de Edit/MultiEdit/Write, redigido pelo core. */
+  /** Diff de Edit/MultiEdit/Write, redigido pelo core. No `tool_use` vem
+   * montado do input; no `tool_result`, com número de linha. */
   diff?: EntryDiff | null;
   /** Cauda da saída (até 200 linhas), redigida pelo core. */
   output_lines?: string[] | null;
@@ -2661,6 +2662,8 @@ export interface EntryDiff {
   total: number;
   added: number;
   removed: number;
+  /** Número de linha de cada linha (só com o `structuredPatch`). */
+  numbers?: number[] | null;
 }
 
 export interface SubagentTranscript {
