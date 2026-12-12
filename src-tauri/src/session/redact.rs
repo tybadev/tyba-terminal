@@ -24,7 +24,9 @@ const KEY_SEP: &str = r"(?:[\t ]*(?:\r?\n|\\n))+[\t ]*";
 /// `grep -n` (`caminho:2:MIIE…`, `2:MIIE…`, `caminho-2-` no contexto). Sem
 /// ele na regra, só o BEGIN de uma chave lida assim virava marca e o corpo
 /// passava inteiro.
-const LINE_PREFIX: &str = r"(?:[\t ]*[0-9]+(?:\t|→)|(?:[^\s:]+[:-])?[0-9]+[:-])";
+/// O caminho do grep pode ter espaço e `:` (drive do Windows): vai até o
+/// último `:n:` da linha. O crate `regex` é linear, então o `.*?` não explode.
+const LINE_PREFIX: &str = r"(?:[\t ]*[0-9]+(?:\t|→)|(?:[^\r\n]*?[:-])?[0-9]+[:-])";
 
 /// O bloco de chave vem primeiro. Ele engole a linha do começo, as linhas
 /// seguintes enquanto tiverem cara de corpo e, se vier logo depois, a do fim.
@@ -294,11 +296,13 @@ mod tests {
         lines.extend(body.iter().map(|b| b.to_string()));
         lines.push("-----END PRIVATE KEY-----".to_string());
         type Fmt = dyn Fn(usize, &str) -> String;
-        let formats: [&Fmt; 4] = [
+        let formats: [&Fmt; 6] = [
             &|_, l| l.to_string(),
             &|n, l| format!("{n:>6}\t{l}"),
             &|n, l| format!("{n:>6}→{l}"),
             &|n, l| format!("keys/fake.pem:{n}:{l}"),
+            &|n, l| format!("my keys/fake.pem:{n}:{l}"),
+            &|n, l| format!("C:\\Users\\x\\fake.pem:{n}:{l}"),
         ];
         for fmt in formats {
             let text: Vec<String> = lines

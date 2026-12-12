@@ -11,7 +11,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::agent::subagents::{session_orchestrator_idle, SharedCoordinator, SharedSessions};
-use crate::session::redact::redact;
+use crate::session::redact::{looks_like_key_body, redact, LineRedactor, REDACTION_MARK};
 use crate::session::SessionId;
 use crate::status::transcript::clean_summary;
 
@@ -348,6 +348,9 @@ fn structured_patch_diff(v: &Value) -> Option<EntryDiff> {
     } else {
         bodies.iter().map(|b| redact(b).into_owned()).collect()
     };
+    // O hunk pode pegar só o fim de uma chave (corpo e END de contexto, sem
+    // o BEGIN): o corpo antes do END é redigido para trás.
+    let redacted = redact_unseen_heads(redacted);
     let lines = signs
         .into_iter()
         .zip(redacted)
@@ -388,12 +391,38 @@ fn tool_result_raw(block: &Value) -> String {
 /// nas últimas `OUTPUT_LINES_MAX` linhas. Devolve (cauda, total de linhas).
 fn tool_result_output(raw: &str) -> (Vec<String>, usize) {
     let redacted = redact(raw.trim_end());
-    let lines: Vec<&str> = if redacted.trim().is_empty() {
+    let lines: Vec<String> = if redacted.trim().is_empty() {
         Vec::new()
     } else {
-        redacted.lines().collect()
+        // Um Read com `offset` começa no meio de uma chave do mesmo jeito.
+        redact_unseen_heads(redacted.lines().map(str::to_string).collect())
     };
-    (keep_tail(&lines), lines.len())
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    (keep_tail(&refs), lines.len())
+}
+
+/// Linhas já redigidas como bloco passam de novo pelo `LineRedactor`; um END
+/// cujo BEGIN não está nelas (ficou fora do trecho) vira marca, e as linhas
+/// com cara de corpo logo antes dele também — como o `redact_lines` dos
+/// blocos.
+fn redact_unseen_heads(lines: Vec<String>) -> Vec<String> {
+    let mut redactor = LineRedactor::default();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for line in lines {
+        if redactor.closes_unseen(&line) {
+            for prev in out.iter_mut().rev() {
+                if !looks_like_key_body(prev) {
+                    break;
+                }
+                *prev = REDACTION_MARK.to_string();
+            }
+            out.push(REDACTION_MARK.to_string());
+            continue;
+        }
+        let red = redactor.line(&line).into_owned();
+        out.push(red);
+    }
+    out
 }
 
 fn tool_use_summary(block: &Value, name: &str) -> String {
@@ -1650,6 +1679,40 @@ mod tests {
         assert!(empty[0].diff.is_none());
         let plain = parse_line(&tool_result_line("ok", false), 0);
         assert!(plain[0].diff.is_none());
+    }
+
+    #[test]
+    fn patch_with_only_the_tail_of_a_key_is_redacted_backwards() {
+        // config.yaml com a chave inline; a edição é logo abaixo do END e o
+        // hunk começa no meio do corpo, sem o BEGIN.
+        let line = patch_result_line(serde_json::json!([{
+            "oldStart": 3, "newStart": 3,
+            "lines": [
+                "   SYNTHETICFAKEyamlAAAA0001",
+                "   SYNTHETICFAKEyamlBBBB0002",
+                "   -----END PRIVATE KEY-----",
+                "-port: 8080",
+                "+port: 9090"
+            ]
+        }]));
+        let diff = parse_line(&line, 0)[0].diff.clone().unwrap();
+        let joined = diff.lines.join("\n");
+        assert!(!joined.contains("SYNTHETICFAKE"), "{joined}");
+        assert!(!joined.contains("END PRIVATE"), "{joined}");
+        assert!(joined.contains("+port: 9090"), "{joined}");
+        assert_eq!(diff.lines.len(), 5);
+    }
+
+    #[test]
+    fn read_output_starting_mid_key_is_redacted_backwards() {
+        let out = "    10→SYNTHETICFAKEreadAAAA0001\n    11→SYNTHETICFAKEreadBBBB0002\n    12→-----END PRIVATE KEY-----\n    13→fim\n";
+        let entries = parse_line(&tool_result_line(out, false), 0);
+        let lines = entries[0].output_lines.as_ref().unwrap().join("\n");
+        assert!(
+            !lines.contains("SYNTHETICFAKE") && !lines.contains("END PRIVATE"),
+            "{lines}"
+        );
+        assert!(lines.contains("fim"), "{lines}");
     }
 
     #[test]
