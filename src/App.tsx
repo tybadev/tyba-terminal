@@ -736,6 +736,7 @@ const DETAILS_PREF_KEY = "pref.sidebar_details";
 const DETAILS_OVERRIDES_KEY = "pref.session_details";
 const TOOLBAR_PREF_KEY = "pref.toolbar";
 const WORKTREE_DEFAULT_KEY = "pref.worktree_default";
+const FOCUS_HUD_KEY = "pref.focus_hud";
 const EDITOR_PREF_KEY = "pref.editor";
 const REVIEW_AGENT_KEY = "pref.review_agent";
 const DEFAULT_REVIEW_AGENT = "claude";
@@ -1151,6 +1152,7 @@ export default function App() {
   const [newSessionIsolate, setNewSessionIsolate] = useState(false);
   const [worktreeDir, setWorktreeDir] = useState<string | null>(null);
   const [worktreeDefault, setWorktreeDefault] = useState(false);
+  const [focusHud, setFocusHud] = useState(false);
   const [launchConfigs, setLaunchConfigs] = useState<LaunchConfig[]>([]);
   const [launchDraft, setLaunchDraft] =
     useState<LaunchConfigDraftState | null>(null);
@@ -1711,6 +1713,7 @@ export default function App() {
     const richInputRaw = pref(RICH_INPUT_PREF_KEY);
     const editorRaw = pref(EDITOR_PREF_KEY);
     const worktreeDefaultRaw = pref(WORKTREE_DEFAULT_KEY);
+    const focusHudRaw = pref(FOCUS_HUD_KEY);
     const reviewAgentRaw = pref(REVIEW_AGENT_KEY);
     const promptModeRaw = pref(PROMPT_MODE_PREF_KEY);
     setPromptModePref(promptModeEnabled(promptModeRaw));
@@ -1733,6 +1736,7 @@ export default function App() {
     setToolbarPref(parseToolbarPref(toolbarRaw));
     if (editorRaw) setEditorPref(editorRaw);
     setWorktreeDefault(worktreeDefaultRaw === "on");
+    setFocusHud(focusHudRaw === "on");
     if (reviewAgentRaw) setReviewAgent(reviewAgentRaw);
     const richInput = parseRichInputPref(richInputRaw);
     setRichInputPref(richInput);
@@ -5179,6 +5183,11 @@ export default function App() {
     void setPref(WORKTREE_DEFAULT_KEY, value ? "on" : "off").catch(() => {});
   }, []);
 
+  const changeFocusHud = useCallback((value: boolean) => {
+    setFocusHud(value);
+    void setPref(FOCUS_HUD_KEY, value ? "on" : "off").catch(() => {});
+  }, []);
+
   const changeToolbarPref = useCallback((next: ToolbarPref) => {
     setToolbarPref(next);
     void setPref(TOOLBAR_PREF_KEY, JSON.stringify(next)).catch(() => {});
@@ -7390,8 +7399,10 @@ export default function App() {
               </div>
             )}
           {/* Agente com turno rodando no painel ativo: o FocusHUD no canto
-              de baixo, acima do rodapé; some com a gaveta de Agentes aberta. */}
-          {!bare &&
+              de baixo, acima do rodapé; some com a gaveta de Agentes aberta.
+              Só com a chave de Configurações ligada (desligada por padrão). */}
+          {focusHud &&
+            !bare &&
             s.id === activeId &&
             !(drawers.get(s.id)?.open ?? false) &&
             turnElapsedMs(s, 0) !== null &&
@@ -8990,6 +9001,8 @@ export default function App() {
                         onToolbarPrefChange={changeToolbarPref}
                         worktreeDefault={worktreeDefault}
                         onWorktreeDefaultChange={changeWorktreeDefault}
+                        focusHud={focusHud}
+                        onFocusHudChange={changeFocusHud}
                         richInputPref={richInputPref}
                         onRichInputPrefChange={(next) => {
                           void changeRichInputPref(next);

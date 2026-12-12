@@ -332,6 +332,7 @@ const searchKeys = (): Record<Section, string[]> => ({
     "cfgAgentCommands",
     "richInputShowOnMatch",
     "worktreeDefaultPref",
+    "cfgFocusHud",
     "cfgReviewer",
     "cfgGroupLaunch",
   ],
@@ -474,6 +475,8 @@ interface Props {
   onToolbarPrefChange: (value: ToolbarPref) => void;
   worktreeDefault: boolean;
   onWorktreeDefaultChange: (value: boolean) => void;
+  focusHud: boolean;
+  onFocusHudChange: (value: boolean) => void;
   onShowGitStatusChange: (value: boolean) => void;
   shellIntegration: boolean;
   onShellIntegrationChange: (value: boolean) => void;
@@ -903,6 +906,8 @@ export function SettingsView({
   onToolbarPrefChange,
   worktreeDefault,
   onWorktreeDefaultChange,
+  focusHud,
+  onFocusHudChange,
   onShowGitStatusChange,
   shellIntegration,
   onShellIntegrationChange,
@@ -1428,6 +1433,13 @@ export function SettingsView({
                     checked={worktreeDefault}
                     onCheckedChange={onWorktreeDefaultChange}
                     aria-label={t("worktreeDefaultPref")}
+                  />
+                </SettingLine>
+                <SettingLine label={t("cfgFocusHud")} hint={t("cfgFocusHudHint")}>
+                  <Switch
+                    checked={focusHud}
+                    onCheckedChange={onFocusHudChange}
+                    aria-label={t("cfgFocusHud")}
                   />
                 </SettingLine>
               </SettingGroup>
