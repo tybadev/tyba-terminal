@@ -112,8 +112,11 @@ interface Props {
    *
    * Com o terminal somente-leitura, injetar via `term.paste` seria engolido em
    * silêncio — o destino passa a ser a caixa, que é quem edita a linha.
+   *
+   * `insert` (arquivo solto no painel) entra no cursor, como o ⌘V nativo na
+   * caixa; sem ele o texto troca a linha inteira.
    */
-  inject?: { text: string; nonce: number } | null;
+  inject?: { text: string; nonce: number; insert?: boolean } | null;
   /**
    * O que estava digitado e não foi enviado, guardado por SESSÃO.
    *
@@ -274,14 +277,20 @@ export function CommandLine({
   useEffect(() => {
     if (!inject || inject.nonce === seenInject.current) return;
     seenInject.current = inject.nonce;
-    setText(inject.text);
-    setCaret(inject.text.length);
+    const input = inputRef.current;
+    const base = inject.insert ? (input?.value ?? "") : "";
+    const start = inject.insert ? (input?.selectionStart ?? base.length) : 0;
+    const end = inject.insert ? (input?.selectionEnd ?? base.length) : 0;
+    const next = base.slice(0, start) + inject.text + base.slice(end);
+    const pos = start + inject.text.length;
+    setText(next);
+    setCaret(pos);
     setMenuOpen(false);
     requestAnimationFrame(() => {
       const el = inputRef.current;
       if (!el) return;
       el.focus();
-      el.setSelectionRange(inject.text.length, inject.text.length);
+      el.setSelectionRange(pos, pos);
     });
   }, [inject]);
 

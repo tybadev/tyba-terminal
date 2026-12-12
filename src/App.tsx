@@ -73,6 +73,9 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { WindowControls, WindowResizeEdges } from "./components/WindowChrome";
 import { UpdateToast } from "./components/UpdateToast";
 import { IS_MAC, IS_WINDOWS } from "./lib/platform";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { dropPointToCss, dropText, paneAtPoint } from "./lib/fileDrop";
+import { uiScaleFactor } from "./uiScale";
 import { AgentsBoard } from "./components/AgentsBoard";
 import { AgentsQueue } from "./components/AgentsQueue";
 import { AgentsSidebar, RobotIcon } from "./components/AgentsSidebar";
@@ -5327,21 +5330,26 @@ export default function App() {
   // painel a que foi endereçado — nunca para "a linha", que com a tela dividida
   // seria a do painel que por acaso tem o foco.
   const [injected, setInjected] = useState<
-    Record<string, { text: string; nonce: number }>
+    Record<string, { text: string; nonce: number; insert?: boolean }>
   >({});
-  const injectLine = useCallback((sessionId: SessionId, text: string) => {
-    setInjected((prev) => ({
-      ...prev,
-      [sessionId]: { text, nonce: Date.now() },
-    }));
-  }, []);
+  const injectLine = useCallback(
+    (sessionId: SessionId, text: string, insert?: boolean) => {
+      setInjected((prev) => ({
+        ...prev,
+        [sessionId]: { text, nonce: Date.now(), insert },
+      }));
+    },
+    [],
+  );
   // Qual linha está no comando do teclado, por sessão. Ref pelo mesmo motivo
   // que `promptModesRef` existe: as linhas só são calculadas bem abaixo, e uma
   // dependência de `useCallback` seria lida antes de existir.
   const ownsLineRef = useRef<Record<string, boolean>>({});
 
+  // `insert`: na linha do TYBA o texto entra no cursor em vez de trocar a
+  // linha (arquivo solto no painel).
   const deliverPaste = useCallback(
-    (sessionId: SessionId, raw: string) => {
+    (sessionId: SessionId, raw: string, insert?: boolean) => {
       const entry = getTerm(sessionId);
       if (!entry) return;
       // A dona do teclado é a linha DESTA sessão. Colar num painel vizinho vai
@@ -5353,7 +5361,7 @@ export default function App() {
       });
       if (!route) return;
       if (route.to === "line") {
-        injectLine(sessionId, route.text);
+        injectLine(sessionId, route.text, insert);
         return;
       }
       if (route.to === "terminal") {
@@ -5589,6 +5597,80 @@ export default function App() {
   >({});
   const focusLine = useCallback((id: SessionId) => {
     setLineFocusNonces((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+  }, []);
+
+  // Arquivo solto na janela (Finder, miniatura de captura do macOS): o Tauri
+  // intercepta o drop e manda os caminhos; eles entram no painel sob o ponto
+  // pelo mesmo caminho do paste — linha do TYBA se ela é dona do teclado,
+  // senão o PTY. Fora de um painel (Configurações, telas cheias, Orbit) nada
+  // acontece. Drag interno do webview (templates do Orbit) chega sem caminho
+  // e é ignorado.
+  const [dropTarget, setDropTarget] = useState<SessionId | null>(null);
+  const fileDropRef = useRef({ deliverPaste, paneLayout });
+  fileDropRef.current = { deliverPaste, paneLayout };
+  useEffect(() => {
+    const paneAt = (pos: { x: number; y: number }): SessionId | null => {
+      const p = dropPointToCss(pos, {
+        windows: IS_WINDOWS,
+        devicePixelRatio: window.devicePixelRatio,
+        zoom: uiScaleFactor(),
+      });
+      const boxes = Array.from(
+        document.querySelectorAll<HTMLElement>("[data-pane-session]"),
+        (el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            session: el.dataset.paneSession ?? "",
+            left: r.left,
+            top: r.top,
+            width: r.width,
+            height: r.height,
+          };
+        },
+      );
+      const hit = paneAtPoint(p, boxes);
+      // Painel coberto (modal, tela cheia por cima) não recebe.
+      const top = document
+        .elementFromPoint(p.x, p.y)
+        ?.closest<HTMLElement>("[data-pane-session]");
+      return hit && top?.dataset.paneSession === hit ? hit : null;
+    };
+    let hasFiles = false;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent(({ payload }) => {
+        if (payload.type === "leave") {
+          hasFiles = false;
+          setDropTarget(null);
+          return;
+        }
+        if (payload.type === "enter") hasFiles = payload.paths.length > 0;
+        if (!hasFiles) return;
+        const target = paneAt(payload.position);
+        if (payload.type !== "drop") {
+          setDropTarget(target);
+          return;
+        }
+        hasFiles = false;
+        setDropTarget(null);
+        const text = dropText(payload.paths);
+        if (!target || !text) return;
+        const { deliverPaste, paneLayout } = fileDropRef.current;
+        const pane = paneLayout?.panes.find((p) => p.session === target);
+        if (pane) void focusPane(pane.pane).catch(() => {});
+        deliverPaste(target, text, true);
+        if (!ownsLineRef.current[target]) getTerm(target)?.term.focus();
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, []);
   const attachOrbitPane = useCallback((id: SessionId) => {
     setOrbitPanes((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
@@ -7221,6 +7303,7 @@ export default function App() {
         key={`pane-${s.id}`}
         className={bare ? "absolute inset-0 flex flex-col" : "tyba-pane flex flex-col"}
         data-pane-session={bare ? undefined : s.id}
+        data-drop-target={!bare && dropTarget === s.id ? "" : undefined}
         ref={
           bare
             ? undefined
