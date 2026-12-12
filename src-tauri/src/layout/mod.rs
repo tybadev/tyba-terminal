@@ -1527,6 +1527,17 @@ impl LayoutManager {
         Ok(true)
     }
 
+    /// Sessões com o detalhe de subagente (`agents:<sessão>`) aberto na lateral.
+    pub fn agents_side_view_sessions(&self) -> Vec<SessionId> {
+        self.inner
+            .read()
+            .workspaces
+            .iter()
+            .filter_map(|w| w.side_view.as_deref()?.strip_prefix(VIEW_AGENTS_PREFIX))
+            .filter_map(|s| s.parse().ok())
+            .collect()
+    }
+
     /// Fecha o painel lateral que ainda é `view` (o dono pode ter trocado por
     /// outro, e esse fica). `true` se fechou.
     pub fn close_side_view_if(&self, view: &str) -> Result<bool, LayoutError> {
@@ -2178,8 +2189,12 @@ pub fn rows_to_workspaces(rows: &LayoutRows, valid: &HashSet<SessionId>) -> Vec<
                         }
                         None => view.to_string(),
                     });
-            let side_view =
-                side_view.filter(|view| side_view_session(view).is_none_or(|s| valid.contains(&s)));
+            // O detalhe do subagente é da rodada: ao reabrir não há rodada nem
+            // foco no tracker, e ele voltaria vazio para sempre.
+            let side_view = side_view.filter(|view| {
+                !view.starts_with(VIEW_AGENTS_PREFIX)
+                    && side_view_session(view).is_none_or(|s| valid.contains(&s))
+            });
             Some(Workspace {
                 id: ws_id,
                 name: w.name.clone(),
@@ -2605,6 +2620,29 @@ mod tests {
     }
 
     #[test]
+    fn load_drops_the_subagent_detail_but_keeps_other_side_views() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (a, b) = (sid(), sid());
+        {
+            let mgr = LayoutManager::new(Arc::clone(&store));
+            mgr.create_workspace("api", None, a).unwrap();
+            mgr.create_workspace("web", None, b).unwrap();
+            assert!(mgr.open_side_view_beside(a, &agents_view(a)).unwrap());
+            mgr.open_workspace_side_view(b, &diff_view(b)).unwrap();
+        }
+
+        let mgr = LayoutManager::new(Arc::clone(&store));
+        mgr.load(&HashSet::from([a, b]));
+        let views: Vec<Option<String>> = mgr
+            .state()
+            .workspaces
+            .into_iter()
+            .map(|w| w.side_view)
+            .collect();
+        assert_eq!(views, vec![None, Some(diff_view(b))]);
+    }
+
+    #[test]
     fn workspace_of_session_acha_o_dono_e_ignora_sessao_solta() {
         let mgr = manager();
         let session = SessionId::new_v4();
@@ -2815,6 +2853,7 @@ mod tests {
         assert_eq!(state.active_workspace, Some(other));
         let target = state.workspaces.iter().find(|w| w.id == ws_id).unwrap();
         assert_eq!(target.side_view.as_deref(), Some(agents_view(s).as_str()));
+        assert_eq!(mgr.agents_side_view_sessions(), vec![s]);
 
         // Fecha só se ainda é o mesmo painel.
         assert!(mgr.close_side_view_if(&agents_view(s)).unwrap());
