@@ -152,7 +152,15 @@ function MoreLines({ count, onClick }: { count: number; onClick: () => void }) {
   );
 }
 
-function DiffLine({ line }: { line: string }) {
+function DiffLine({
+  line,
+  number,
+  width,
+}: {
+  line: string;
+  number?: number;
+  width: number;
+}) {
   const sign = line[0];
   const body = line.slice(1);
   const tone =
@@ -163,6 +171,7 @@ function DiffLine({ line }: { line: string }) {
         : "text-tyba-text-faint";
   return (
     <span className={`block rounded-[3px] px-1 ${tone}`}>
+      {number != null && `${String(number).padEnd(width)}  `}
       {sign === "+" || sign === "-" ? sign : " "} {body}
     </span>
   );
@@ -181,7 +190,14 @@ function StepBody({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const name = use?.tool_name ?? "";
-  const diff = use?.diff && EDIT_TOOLS.has(name) && !result?.is_error ? use.diff : null;
+  // O diff do resultado (structuredPatch) tem número de linha; sem ele, o
+  // montado do input na chamada.
+  const diff =
+    EDIT_TOOLS.has(name) && !result?.is_error
+      ? (result?.diff ?? use?.diff ?? null)
+      : null;
+  const numbers = diff?.numbers ?? null;
+  const numWidth = numbers ? String(Math.max(0, ...numbers)).length : 0;
 
   let head: string | null = null;
   let lines: string[] = [];
@@ -217,7 +233,14 @@ function StepBody({
       <div className="min-w-0 whitespace-pre-wrap break-all">
         {head && <span className="block">{head}</span>}
         {isDiff
-          ? lines.map((line, i) => <DiffLine key={i} line={line} />)
+          ? lines.map((line, i) => (
+              <DiffLine
+                key={i}
+                line={line}
+                number={numbers?.[i]}
+                width={numWidth}
+              />
+            ))
           : lines.length > 0 && <span className="block">{lines.join("\n")}</span>}
         {hidden > 0 && !open && (
           <MoreLines count={hidden} onClick={() => setOpen(true)} />
