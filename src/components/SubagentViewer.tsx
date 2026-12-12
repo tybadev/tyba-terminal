@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type FocusEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FocusEvent,
+  type PointerEvent,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
@@ -29,6 +37,7 @@ import {
   subagentTranscript,
 } from "@/lib/ipc";
 import { formatElapsed, runLabelKey } from "@/lib/agentTree";
+import { ownerHover } from "@/lib/agentsDrawer";
 import { writeClipboardText } from "@/lib/clipboard";
 import { translateError } from "@/lib/errors";
 import {
@@ -532,7 +541,8 @@ const FILTERS: { id: StepFilter; key: string }[] = [
 /**
  * Mouse em cima ou foco de teclado dentro do detalhe: o core não o fecha no
  * fim da rodada enquanto o dono está nele. Mesma regra da gaveta: foco
- * deixado por clique não conta. Desmontar avisa a saída.
+ * deixado por clique não conta, e o mouse só conta mexendo em cima
+ * (`ownerHover`). Desmontar avisa a saída.
  */
 function useOwnerPresence(sessionId: SessionId) {
   const [hover, setHover] = useState(false);
@@ -551,7 +561,10 @@ function useOwnerPresence(sessionId: SessionId) {
     [sessionId],
   );
   return {
-    onPointerEnter: () => setHover(true),
+    onPointerMove: (e: PointerEvent<HTMLElement>) =>
+      setHover((h) =>
+        ownerHover(h, { type: "move", movementX: e.movementX, movementY: e.movementY }),
+      ),
     onPointerLeave: () => setHover(false),
     onFocus: (e: FocusEvent<HTMLElement>) =>
       setFocusWithin(e.target.matches(":focus-visible")),

@@ -36,6 +36,7 @@ import {
 } from "../lib/ipc";
 import {
   drawerTab,
+  ownerHover,
   pendingSubagentApprovals,
   pillTurnCount,
   pillTurnHead,
@@ -238,7 +239,11 @@ export function PromptQueue({
       // Quadro Agentes (`.g4-dw`): vidro `is-float` com raio 14.
       className={cn(PLATE, PLATE_LINE, PLATE_FLOAT, "fixed z-30 overflow-hidden rounded-[14px]")}
       style={{ left: box.box.left, width: box.box.width, bottom: box.box.bottom }}
-      onPointerEnter={() => setHover(true)}
+      onPointerMove={(e) =>
+        setHover((h) =>
+          ownerHover(h, { type: "move", movementX: e.movementX, movementY: e.movementY }),
+        )
+      }
       onPointerLeave={() => setHover(false)}
       onFocus={(e) => setFocusWithin(e.target.matches(":focus-visible"))}
       onBlur={(e) => {
