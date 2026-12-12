@@ -575,8 +575,13 @@ const LINE_ECHO_POLL_MS = 200;
  *  resto é o mínimo para o conteúdo ao lado dela não virar uma fresta. Abaixo
  *  disso o painel fica menor que o próprio conteúdo e a árvore transborda. */
 const SIDE_MIN_PX = 360;
-/** Largura da superfície de agentes (árvore + detalhe inline). */
+/** Largura dos painéis estreitos (git, docker, túneis). */
 const AGENTS_PANEL_WIDTH_PX = 380;
+/** O detalhe do subagente é mais largo (quadro S1 da 2.1): cabe o comando
+ *  inteiro e o diff sem quebrar tudo. */
+const SUBAGENT_DETAIL_WIDTH_PX = 520;
+const narrowPanelWidth = (view: string | null) =>
+  view?.startsWith("agents:") ? SUBAGENT_DETAIL_WIDTH_PX : AGENTS_PANEL_WIDTH_PX;
 /** Piso do terminal. Sem ele o arrasto para o outro lado engole a área de
  *  trabalho, que é o problema simétrico e igualmente fácil de provocar. */
 const MAIN_MIN_PX = 320;
@@ -7883,7 +7888,7 @@ export default function App() {
           agentReadyWarnings={agentReadyWarnings}
           hiddenApprovalIds={approvalHiddenIds}
           viewportRightPx={
-            agentsSideNarrow ? AGENTS_PANEL_WIDTH_PX + 16 : undefined
+            agentsSideNarrow ? narrowPanelWidth(renderSideView) + 16 : undefined
           }
           onDismissAgentReady={(sessionId) =>
             setAgentReadyWarnings((prev) => {
@@ -9264,7 +9269,7 @@ export default function App() {
                         sideExpanded
                           ? undefined
                           : agentsSideNarrow
-                            ? { width: AGENTS_PANEL_WIDTH_PX }
+                            ? { width: narrowPanelWidth(renderSideView) }
                             : { minWidth: SIDE_MIN_PX }
                       }
                       className={`flex min-h-0 min-w-0 ${
@@ -9350,6 +9355,13 @@ export default function App() {
                             sessionId={agentsTarget.id}
                             snapshot={
                               subagentsBySession.get(agentsTarget.id) ?? null
+                            }
+                            expanded={sideExpanded}
+                            onToggleExpand={() =>
+                              void setSideViewExpanded(
+                                activeWorkspace.id,
+                                !sideExpanded,
+                              ).catch(() => {})
                             }
                             onClose={() =>
                               void closeSideView(activeWorkspace.id).catch(
