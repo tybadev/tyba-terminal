@@ -313,3 +313,18 @@ export function ownerHover(hovering: boolean, ev: OwnerPointer): boolean {
       return hovering || ev.movementX !== 0 || ev.movementY !== 0;
   }
 }
+
+/**
+ * O dono está no painel (gaveta ou detalhe) e segura o fechamento do fim da
+ * rodada? Mouse mexendo em cima ou foco de teclado dentro — mas só com a
+ * janela do TYBA ativa. Com o dono em outro app, o WebKit para de mandar
+ * eventos de ponteiro à janela inativa: o `pointerleave` não vem, o hover
+ * ficava `true` e o painel só fechava quando ele voltava e mexia o mouse.
+ */
+export function ownerPresent(input: {
+  windowActive: boolean;
+  hover: boolean;
+  focusWithin: boolean;
+}): boolean {
+  return input.windowActive && (input.hover || input.focusWithin);
+}
