@@ -1248,6 +1248,18 @@ export function TerminalView({
     // `[visible, rect]`, abaixo, chama por aqui — nunca `fit.fit()` cru. Ver
     // D4 na tech-spec: todo fit avisa o PTY.
     refitRef.current = refit;
+    // Outra janela (⌘⇧N) mostra as mesmas sessões e redimensiona os mesmos
+    // PTYs: ao voltar para esta, o `lastCols`/`lastRows` daqui já não é o do
+    // PTY. Ao ganhar foco, o pane visível esquece o último tamanho e reenvia o
+    // seu — um envio por evento; tamanho igual o core ignora sem SIGWINCH
+    // (`PtyPool::resize` em pty/mod.rs). Só o `focus` da própria janela: o de
+    // elemento não borbulha, mas o alvo confere.
+    const onWindowFocus = (e: FocusEvent) => {
+      if (e.target !== window || !visibleRef.current) return;
+      lastCols = -1;
+      lastRows = -1;
+      refit();
+    };
     const schedule = () => {
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(refit, 80);
@@ -1387,6 +1399,7 @@ export function TerminalView({
     el.addEventListener("mouseleave", onLinkLeave);
     window.addEventListener("keydown", onModifierKey, true);
     window.addEventListener("keyup", onModifierKey, true);
+    window.addEventListener("focus", onWindowFocus);
 
     return () => {
       disposed = true;
@@ -1407,6 +1420,7 @@ export function TerminalView({
       el.removeEventListener("mouseleave", onLinkLeave);
       window.removeEventListener("keydown", onModifierKey, true);
       window.removeEventListener("keyup", onModifierKey, true);
+      window.removeEventListener("focus", onWindowFocus);
       offTheme();
       linkProvider.dispose();
       queryHandlers.forEach((h) => h.dispose());
