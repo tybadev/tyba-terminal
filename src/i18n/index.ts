@@ -914,8 +914,8 @@ const resources = {
       shellReopen: "Abrir shell",
       previousVersionEndFailed:
         "Não deu para encerrar a sessão na versão anterior ({{error}}): ela pode seguir rodando.",
-      shellResumeNotice:
-        "A conversa do Claude que rodava aqui continua no disco. Retomar roda claude --resume neste terminal, e o TYBA segue acompanhando.",
+      shellResumeNotice: "A conversa do Claude que estava aqui pode ser retomada.",
+      shellResume: "Retomar",
       subagentsSummary: "Resumo",
       subagentsViewerEmpty: "Nenhum subagente em foco.",
       subagentsViewerNoTranscript: "Sem transcript ainda.",
@@ -1534,6 +1534,9 @@ const resources = {
       "error.session.resume_remote": "Esta sessão roda no servidor: rode o claude --resume você mesmo nela.",
       "error.session.resume_agent_running": "Já há um agente rodando neste terminal.",
       "error.session.resume_no_integration": "Este terminal não tem a integração do TYBA (só bash e zsh): rode o claude --resume você mesmo.",
+      "error.session.resume_not_at_prompt": "O terminal não está no prompt (comando rodando ou modo de comando do vi): volte ao prompt e tente de novo.",
+      "error.session.resume_gone": "A conversa não está mais no disco nem na pasta deste terminal.",
+      "error.session.resume_untypeable": "O caminho da conversa não dá para digitar no terminal: rode o claude --resume você mesmo.",
       "error.files.not_a_file": "Não é um arquivo.",
       "error.files.too_big_to_edit": "Arquivo grande demais para editar no painel.",
       "error.files.too_big_to_save": "Arquivo grande demais para salvar pelo painel.",
@@ -4549,8 +4552,8 @@ const resources = {
       shellReopen: "Open shell",
       previousVersionEndFailed:
         "Could not end the session in the previous version ({{error}}): it may still be running.",
-      shellResumeNotice:
-        "The Claude conversation that ran here is still on disk. Resuming runs claude --resume in this terminal, and TYBA keeps following it.",
+      shellResumeNotice: "The Claude conversation that was here can be resumed.",
+      shellResume: "Resume",
       subagentsSummary: "Summary",
       subagentsViewerEmpty: "No subagent in focus.",
       subagentsViewerNoTranscript: "No transcript yet.",
@@ -5164,6 +5167,9 @@ const resources = {
       "error.session.resume_remote": "This session runs on the server: run claude --resume there yourself.",
       "error.session.resume_agent_running": "An agent is already running in this terminal.",
       "error.session.resume_no_integration": "This terminal doesn't have TYBA's integration (bash and zsh only): run claude --resume yourself.",
+      "error.session.resume_not_at_prompt": "The terminal isn't at the prompt (a command is running or vi command mode is on): go back to the prompt and try again.",
+      "error.session.resume_gone": "The conversation is no longer on disk or in this terminal's folder.",
+      "error.session.resume_untypeable": "The conversation's path can't be typed into the terminal: run claude --resume yourself.",
       "error.files.not_a_file": "Not a file.",
       "error.files.too_big_to_edit": "File too big to edit in the panel.",
       "error.files.too_big_to_save": "File too big to save from the panel.",

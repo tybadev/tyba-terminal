@@ -1,18 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { TERMINAL_FONT_EVENT, getTerminalFont, terminalFontFamily } from "@/lib/terminalFont";
 import {
-  ArrowCounterClockwise,
   ArrowsLeftRight,
   CaretDoubleRight,
   CornersIn,
   CornersOut,
-  Info,
   Plus,
-  ShieldCheck,
-  ShieldSlash,
   Terminal as TerminalGlyph,
-  WarningOctagon,
-  Users,
 } from "@phosphor-icons/react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -23,6 +17,7 @@ import "@xterm/xterm/css/xterm.css";
 
 import i18n from "../i18n";
 import { CanoStatus } from "./CanoStatus";
+import { SessionNoticeBar } from "./SessionNoticeBar";
 import { ApprovalPanel } from "./ApprovalPanel";
 import type { ApprovalRequest, RemoteInstall } from "../lib/ipc";
 
@@ -498,113 +493,6 @@ interface Props {
    * propósito — num `vim` a mesma tecla sairia do modo de inserção.
    */
   agentTui?: boolean;
-}
-
-type NoticeTone = "amber" | "cyan" | "red" | "green";
-
-/** Cada classe é uma string LITERAL completa -- não um template dinâmico
- * (`` `text-tyba-${tone}` ``) -- porque o scanner do Tailwind v4 procura por
- * strings de classe inteiras no código-fonte; uma classe montada em runtime
- * não aparece no CSS gerado. Mesmo desenho de `TONE_CLASS`/`TONE_ICON` em
- * `ToastHost.tsx`. */
-const NOTICE_TONE_CLASSES: Record<
-  NoticeTone,
-  { border: string; icon: string; action: string }
-> = {
-  amber: {
-    border: "border-tyba-amber/30",
-    icon: "text-tyba-amber",
-    action: "border-tyba-amber/40 text-tyba-amber hover:bg-tyba-amber/10",
-  },
-  cyan: {
-    border: "border-tyba-cyan/30",
-    icon: "text-tyba-cyan",
-    action: "border-tyba-cyan/40 text-tyba-cyan hover:bg-tyba-cyan/10",
-  },
-  red: {
-    border: "border-tyba-red/30",
-    icon: "text-tyba-red",
-    action: "border-tyba-red/40 text-tyba-red hover:bg-tyba-red/10",
-  },
-  green: {
-    border: "border-tyba-green/30",
-    icon: "text-tyba-green",
-    action: "border-tyba-green/40 text-tyba-green hover:bg-tyba-green/10",
-  },
-};
-
-interface SessionNoticeBarProps {
-  rect: { left: number; top: number; width: number };
-  tone: NoticeTone;
-  icon: ReactNode;
-  message: string;
-  actionLabel?: string;
-  onAction?: () => void;
-  dismissLabel?: string;
-  onDismiss?: () => void;
-}
-
-/**
- * Uma faixa fixa no topo do painel do terminal: ícone + mensagem truncada +
- * até dois botões opcionais (ação e dispensa), posicionada pelo `rect` do
- * layout de painéis.
- *
- * Terceira ocorrência do mesmo desenho inline (`agentNotice`, `resumeNotice`
- * -- e agora a faixa de auth de runtime da Entrega C): a regra do
- * `ui-component` é extrair um componente na terceira repetição, não copiar
- * de novo. As duas faixas antigas passaram a usar este componente sem
- * mudar de marcação (mesmas classes, só vindas de `NOTICE_TONE_CLASSES` em
- * vez de escritas duas vezes).
- */
-function SessionNoticeBar({
-  rect,
-  tone,
-  icon,
-  message,
-  actionLabel,
-  onAction,
-  dismissLabel,
-  onDismiss,
-}: SessionNoticeBarProps) {
-  const classes = NOTICE_TONE_CLASSES[tone];
-  return (
-    <div
-      className={`z-10 flex items-center gap-2 border-b ${classes.border} bg-tyba-paper-solid px-2 py-1`}
-      style={{
-        position: "absolute",
-        left: `${rect.left}%`,
-        top: `${rect.top}%`,
-        width: `${rect.width}%`,
-      }}
-    >
-      <span className={`shrink-0 ${classes.icon}`}>{icon}</span>
-      {/* Cortada na largura do painel; o texto inteiro no hover. */}
-      <span
-        title={message}
-        className="min-w-0 flex-1 truncate font-mono text-[11px] text-tyba-text-muted"
-      >
-        {message}
-      </span>
-      {onAction && actionLabel && (
-        <button
-          type="button"
-          onClick={onAction}
-          className={`shrink-0 rounded-[3px] border px-2 py-0.5 font-mono text-[10px] ${classes.action}`}
-        >
-          {actionLabel}
-        </button>
-      )}
-      {onDismiss && dismissLabel && (
-        <button
-          type="button"
-          onClick={onDismiss}
-          className="shrink-0 rounded-[3px] px-1.5 py-0.5 font-mono text-[10px] text-tyba-text-faint hover:text-tyba-text"
-        >
-          {dismissLabel}
-        </button>
-      )}
-    </div>
-  );
 }
 
 export function TerminalView({
@@ -1566,13 +1454,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone={remoteNotice.tone}
-        icon={
-          remoteNotice.tone === "amber" ? (
-            <ShieldSlash size={12} weight="fill" />
-          ) : (
-            <Info size={12} weight="fill" />
-          )
-        }
         message={i18n.t(remoteNotice.messageKey, remoteNotice.params)}
       />
     )}
@@ -1580,7 +1461,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="cyan"
-        icon={<Users size={12} className="text-tyba-blue" />}
         message={i18n.t("profileLoginNotice", { name: profileLogin.name })}
         actionLabel={i18n.t("profileBackToSettings")}
         onAction={profileLogin.onBack}
@@ -1590,7 +1470,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="amber"
-        icon={<Info size={12} weight="fill" />}
         message={i18n.t("remoteElsewhereNotice")}
       />
     )}
@@ -1598,13 +1477,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone={remoteGuard.bar === "hooked" ? "green" : "amber"}
-        icon={
-          remoteGuard.bar === "hooked" ? (
-            <ShieldCheck size={12} weight="fill" />
-          ) : (
-            <ShieldSlash size={12} weight="fill" />
-          )
-        }
         message={i18n.t(
           remoteGuard.bar === "hooked"
             ? "remoteGuardHooked"
@@ -1627,7 +1499,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="cyan"
-        icon={<ArrowCounterClockwise size={12} weight="bold" />}
         message={
           remoteEnded.code === null
             ? i18n.t("remoteEndedNotice", { host: remoteHost })
@@ -1655,9 +1526,8 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="cyan"
-        icon={<ArrowCounterClockwise size={12} weight="bold" />}
         message={i18n.t("shellResumeNotice")}
-        actionLabel={onResumeShell ? i18n.t("agentResume") : undefined}
+        actionLabel={onResumeShell ? i18n.t("shellResume") : undefined}
         onAction={onResumeShell}
         dismissLabel={onDismissShellResume ? i18n.t("agentResumeIgnore") : undefined}
         onDismiss={onDismissShellResume}
@@ -1667,7 +1537,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="amber"
-        icon={<Info size={12} weight="fill" />}
         message={i18n.t("otherInstanceTab")}
       />
     )}
@@ -1675,7 +1544,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="amber"
-        icon={<Info size={12} weight="fill" />}
         message={
           previousError
             ? i18n.t("previousVersionEndFailed", { error: previousError })
@@ -1689,7 +1557,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="cyan"
-        icon={<ArrowCounterClockwise size={12} weight="bold" />}
         message={i18n.t("shellEndedNotice")}
         actionLabel={i18n.t("shellReopen")}
         onAction={onReopenShell}
@@ -1699,13 +1566,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone={exitedNotice.tone}
-        icon={
-          exitedNotice.tone === "red" ? (
-            <WarningOctagon size={12} weight="fill" />
-          ) : (
-            <ArrowCounterClockwise size={12} weight="bold" />
-          )
-        }
         message={i18n.t(exitedNotice.messageKey, exitedNotice.messageParams)}
         actionLabel={
           exitedNotice.showResumeAction && onResumeAgent
@@ -1731,7 +1591,6 @@ export function TerminalView({
       <SessionNoticeBar
         rect={rect}
         tone="red"
-        icon={<WarningOctagon size={12} weight="fill" />}
         message={i18n.t(authAlertMessageKey(authAlert.kind, "runtime"))}
         dismissLabel={
           onDismissAuthAlert ? i18n.t("authAlertDismiss") : undefined

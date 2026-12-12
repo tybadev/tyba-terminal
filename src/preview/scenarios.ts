@@ -246,6 +246,17 @@ export const SCENARIO_SETUP: Record<string, Parameters<typeof setup>[0]> = {
   "session-menu": { branch: "main" },
   toasts: { branch: "main" },
   opening: { branch: "main", workspace: "ws-site", booting: [ID.site] },
+  // Shell restaurado com a conversa do Claude no disco: a faixa "Retomar".
+  "shell-resume": {
+    branch: "main",
+    workspace: "ws-site",
+    sessions: {
+      [ID.site]: {
+        shell_resume_offer: true,
+        agent_conversation_id: "00000000-0000-4000-8000-00000000c0de",
+      },
+    },
+  },
   "shell-split": { workspace: "ws-api", tab: "tab-api-split", branch: "main" },
   agents: {
     branch: "main",
@@ -877,6 +888,7 @@ export const SCENARIOS: Record<string, () => Promise<unknown> | void> = {
   // Os avisos do quadro Main: o turno do claude em core termina (toast
   // "Turno terminou") e o codex em api pede permissão (faixa "precisa de você").
   opening: () => {},
+  "shell-resume": () => {},
   toasts: async () => {
     const core = SESSIONS.find((x) => x.id === ID.core);
     await emit("agent://asks", [{ session_id: ID.api, agent: "Codex", project: "api", branch: "main" }]);

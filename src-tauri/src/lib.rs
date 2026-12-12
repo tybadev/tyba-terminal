@@ -10164,10 +10164,7 @@ async fn resume_shell_conversation(
         return Err(crate::error::AppError::new("session.resume_no_integration").json());
     }
     if state.pty_pool.shell_at_prompt(id) != Some(true) {
-        return Err(
-            "o terminal não está pronto no prompt (comando rodando ou modo de comando do vi): volte ao prompt e tente de novo"
-                .into(),
-        );
+        return Err(crate::error::AppError::new("session.resume_not_at_prompt").json());
     }
     // A pasta gravada com a conversa, validada; senão a pasta de AGORA (não a
     // do boot): depois de um `cd` o `--resume` procuraria em outro slug.
@@ -10181,9 +10178,9 @@ async fn resume_shell_conversation(
         here.as_deref(),
         &conversation,
     )
-    .ok_or("a conversa não está mais no disco nem na pasta deste terminal")?;
+    .ok_or_else(|| crate::error::AppError::new("session.resume_gone").json())?;
     let line = shell_resume_line(&conversation, &dir)
-        .ok_or("o caminho da conversa não dá para digitar no terminal")?;
+        .ok_or_else(|| crate::error::AppError::new("session.resume_untypeable").json())?;
     {
         let _submitting = state.rich_input_submit.lock();
         state.pty_pool.write(id, &line).map_err(|e| e.to_string())?;
