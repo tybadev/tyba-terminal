@@ -1249,6 +1249,8 @@ const resources = {
       worktreeSetupAllow: "Permitir e rodar no worktree",
       worktreeSetupConsented: "setup.sh já permitido para este repo.",
       worktreeDefaultPref: "Novas sessões isoladas por padrão",
+      cfgFocusHud: "Mostrar o cronômetro do turno no painel",
+      cfgFocusHudHint: "Tempo do turno, pausar e encerrar o agente, no canto do painel.",
       worktreeDefaultHint:
         "O toggle de worktree do diálogo de Nova Sessão já abre ligado.",
       worktreeAgentMode: "Subir um agente neste worktree",
@@ -4851,6 +4853,8 @@ const resources = {
       worktreeSetupAllow: "Allow and run in the worktree",
       worktreeSetupConsented: "setup.sh already allowed for this repo.",
       worktreeDefaultPref: "Isolate new sessions by default",
+      cfgFocusHud: "Show the turn timer in the pane",
+      cfgFocusHudHint: "Turn time, pause and stop the agent, in the corner of the pane.",
       worktreeDefaultHint:
         "The worktree toggle in the New Session dialog starts on.",
       worktreeAgentMode: "Start an agent in this worktree",
