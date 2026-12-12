@@ -50,10 +50,68 @@ pub enum EntryKind {
 pub struct TranscriptEntry {
     pub seq: u64,
     pub kind: EntryKind,
+    /// Resumo de uma linha (espaço achatado, cortado): o contrato antigo.
     pub text: String,
     pub tool_name: Option<String>,
     pub ts: Option<String>,
+    /// `id` do `tool_use` (ou o `tool_use_id` do `tool_result`): casa o
+    /// resultado com a chamada quando o subagente chama em paralelo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    /// Argumento inteiro da ferramenta (comando, caminho e padrão,
+    /// descrição), com as quebras de linha; redigido.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Diff do trecho de Edit/MultiEdit/Write, montado do input; redigido.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<EntryDiff>,
+    /// Cauda da saída da ferramenta (até `OUTPUT_LINES_MAX` linhas); redigida.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_lines: Option<Vec<String>>,
+    /// Quantas linhas a saída tinha ao todo (antes do teto).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_total: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
 }
+
+/// Diff de uma edição. Cada linha começa com `+`, `-` ou espaço (contexto).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryDiff {
+    pub lines: Vec<String>,
+    /// Linhas do diff inteiro (antes do teto).
+    pub total: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl TranscriptEntry {
+    fn new(kind: EntryKind, text: String) -> Self {
+        Self {
+            seq: 0,
+            kind,
+            text,
+            tool_name: None,
+            ts: None,
+            tool_use_id: None,
+            detail: None,
+            diff: None,
+            output_lines: None,
+            output_total: None,
+            is_error: false,
+        }
+    }
+}
+
+/// Teto de linhas guardadas por passo (saída e diff).
+const OUTPUT_LINES_MAX: usize = 200;
+/// Teto por linha guardada.
+const OUTPUT_LINE_CHARS: usize = 400;
+/// Teto do que um campo leva ao IPC, somando as linhas.
+const FIELD_CHARS_MAX: usize = 16 * 1024;
+const DETAIL_MAX: usize = 4 * 1024;
+/// Fala do subagente e prompt: inteiros, mas com teto para o IPC.
+const TEXT_MAX: usize = 32 * 1024;
 
 fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -68,7 +126,190 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 fn clean_text(text: &str) -> String {
-    redact(text.trim()).into_owned()
+    truncate_chars(&redact(text.trim()), TEXT_MAX)
+}
+
+fn input_str<'a>(input: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    input
+        .and_then(|i| i.get(key))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// O argumento inteiro, como o Claude mostra em `Ferramenta(argumento)`:
+/// Bash o comando, Grep/Glob o padrão e o caminho, Read o caminho, Task a
+/// descrição. Sem achatar espaço; redigido e com teto.
+fn tool_use_detail(block: &Value, name: &str) -> Option<String> {
+    let input = block.get("input");
+    let raw = match name {
+        "Grep" | "Glob" => {
+            input_str(input, "pattern").map(|pattern| match input_str(input, "path") {
+                Some(path) => format!("\"{pattern}\", path: \"{path}\""),
+                None => format!("\"{pattern}\""),
+            })
+        }
+        "SubagentHandback" => input_str(input, "message").map(str::to_string),
+        _ => [
+            "command",
+            "file_path",
+            "notebook_path",
+            "url",
+            "query",
+            "description",
+        ]
+        .iter()
+        .find_map(|key| input_str(input, key))
+        .map(str::to_string),
+    }?;
+    let max = if name == "SubagentHandback" {
+        TEXT_MAX
+    } else {
+        DETAIL_MAX
+    };
+    Some(truncate_chars(&redact(raw.trim_end()), max))
+}
+
+/// Corta uma linha guardada no teto, sem partir caractere.
+fn cap_line(line: &str) -> String {
+    truncate_chars(line.trim_end_matches('\r'), OUTPUT_LINE_CHARS)
+}
+
+/// Guarda o fim das linhas: até `OUTPUT_LINES_MAX` e `FIELD_CHARS_MAX`.
+fn keep_tail(lines: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = 0usize;
+    for line in lines.iter().rev().take(OUTPUT_LINES_MAX) {
+        let line = cap_line(line);
+        chars += line.chars().count() + 1;
+        if chars > FIELD_CHARS_MAX && !out.is_empty() {
+            break;
+        }
+        out.push(line);
+    }
+    out.reverse();
+    out
+}
+
+/// Guarda o começo das linhas (o diff se lê de cima): mesmos tetos.
+fn keep_head(lines: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = 0usize;
+    for line in lines.into_iter().take(OUTPUT_LINES_MAX) {
+        let line = cap_line(&line);
+        chars += line.chars().count() + 1;
+        if chars > FIELD_CHARS_MAX && !out.is_empty() {
+            break;
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Diff de linhas entre o trecho antigo e o novo: o que é igual no começo e
+/// no fim vira contexto, o miolo sai como `-` e `+`. Basta para o tamanho de
+/// trecho que um Edit troca.
+fn hunk_lines(old: &str, new: &str, out: &mut Vec<String>) {
+    let old: Vec<&str> = if old.is_empty() {
+        Vec::new()
+    } else {
+        old.lines().collect()
+    };
+    let new: Vec<&str> = if new.is_empty() {
+        Vec::new()
+    } else {
+        new.lines().collect()
+    };
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    for line in &old[..prefix] {
+        out.push(format!(" {line}"));
+    }
+    for line in &old[prefix..old.len() - suffix] {
+        out.push(format!("-{line}"));
+    }
+    for line in &new[prefix..new.len() - suffix] {
+        out.push(format!("+{line}"));
+    }
+    for line in &old[old.len() - suffix..] {
+        out.push(format!(" {line}"));
+    }
+}
+
+/// Diff de Edit/MultiEdit/Write a partir do input. Cada trecho é redigido
+/// ANTES de virar linha: segredo em várias linhas (chave PEM) não escapa.
+fn tool_use_diff(block: &Value, name: &str) -> Option<EntryDiff> {
+    let input = block.get("input")?;
+    let text = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|s| redact(s).into_owned())
+    };
+    let mut lines = Vec::new();
+    match name {
+        "Edit" => hunk_lines(&text("old_string")?, &text("new_string")?, &mut lines),
+        "Write" => hunk_lines("", &text("content")?, &mut lines),
+        "MultiEdit" => {
+            for edit in input.get("edits")?.as_array()? {
+                let get = |key: &str| {
+                    edit.get(key)
+                        .and_then(Value::as_str)
+                        .map(|s| redact(s).into_owned())
+                };
+                if let (Some(old), Some(new)) = (get("old_string"), get("new_string")) {
+                    hunk_lines(&old, &new, &mut lines);
+                }
+            }
+        }
+        _ => return None,
+    }
+    let added = lines.iter().filter(|l| l.starts_with('+')).count();
+    let removed = lines.iter().filter(|l| l.starts_with('-')).count();
+    let total = lines.len();
+    Some(EntryDiff {
+        lines: keep_head(lines),
+        total,
+        added,
+        removed,
+    })
+}
+
+fn tool_result_raw(block: &Value) -> String {
+    match block.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let mut acc = String::new();
+            for part in parts {
+                if part.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        if !acc.is_empty() && !acc.ends_with('\n') {
+                            acc.push('\n');
+                        }
+                        acc.push_str(text);
+                    }
+                }
+            }
+            acc
+        }
+        _ => String::new(),
+    }
+}
+
+/// A saída inteira, redigida de uma vez (segredo de várias linhas), cortada
+/// nas últimas `OUTPUT_LINES_MAX` linhas. Devolve (cauda, total de linhas).
+fn tool_result_output(raw: &str) -> (Vec<String>, usize) {
+    let redacted = redact(raw.trim_end());
+    let lines: Vec<&str> = if redacted.trim().is_empty() {
+        Vec::new()
+    } else {
+        redacted.lines().collect()
+    };
+    (keep_tail(&lines), lines.len())
 }
 
 fn tool_use_summary(block: &Value, name: &str) -> String {
@@ -82,23 +323,8 @@ fn tool_use_summary(block: &Value, name: &str) -> String {
     truncate_chars(&redacted, TOOL_SUMMARY_MAX)
 }
 
-fn tool_result_text(block: &Value) -> String {
-    let raw = match block.get("content") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => {
-            let mut acc = String::new();
-            for part in parts {
-                if part.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                        acc.push_str(text);
-                    }
-                }
-            }
-            acc
-        }
-        _ => String::new(),
-    };
-    let redacted = redact(&collapse_whitespace(&raw)).into_owned();
+fn tool_result_text(raw: &str) -> String {
+    let redacted = redact(&collapse_whitespace(raw)).into_owned();
     truncate_chars(&redacted, TOOL_RESULT_MAX)
 }
 
@@ -106,18 +332,12 @@ fn push_entry(
     out: &mut Vec<TranscriptEntry>,
     line_offset: u64,
     local: &mut u64,
-    kind: EntryKind,
-    text: String,
-    tool_name: Option<String>,
+    mut entry: TranscriptEntry,
     ts: &Option<String>,
 ) {
-    out.push(TranscriptEntry {
-        seq: line_offset + *local,
-        kind,
-        text,
-        tool_name,
-        ts: ts.clone(),
-    });
+    entry.seq = line_offset + *local;
+    entry.ts = ts.clone();
+    out.push(entry);
     *local += 1;
 }
 
@@ -138,9 +358,7 @@ fn parse_assistant(
                 out,
                 line_offset,
                 local,
-                EntryKind::AssistantText,
-                text,
-                None,
+                TranscriptEntry::new(EntryKind::AssistantText, text),
                 ts,
             );
         }
@@ -163,26 +381,19 @@ fn parse_assistant(
             out,
             line_offset,
             local,
-            EntryKind::AssistantText,
-            combined,
-            None,
+            TranscriptEntry::new(EntryKind::AssistantText, combined),
             ts,
         );
     }
     for block in blocks {
         if block.get("type").and_then(Value::as_str) == Some("tool_use") {
             let name = block.get("name").and_then(Value::as_str).unwrap_or("");
-            let summary = tool_use_summary(block, name);
-            let tool_name = (!name.is_empty()).then(|| name.to_string());
-            push_entry(
-                out,
-                line_offset,
-                local,
-                EntryKind::ToolUse,
-                summary,
-                tool_name,
-                ts,
-            );
+            let mut entry = TranscriptEntry::new(EntryKind::ToolUse, tool_use_summary(block, name));
+            entry.tool_name = (!name.is_empty()).then(|| name.to_string());
+            entry.tool_use_id = block.get("id").and_then(Value::as_str).map(str::to_string);
+            entry.detail = tool_use_detail(block, name);
+            entry.diff = tool_use_diff(block, name);
+            push_entry(out, line_offset, local, entry, ts);
         }
     }
 }
@@ -200,7 +411,13 @@ fn parse_user(
     if let Some(text) = content.as_str() {
         let text = clean_text(text);
         if !text.is_empty() {
-            push_entry(out, line_offset, local, EntryKind::UserText, text, None, ts);
+            push_entry(
+                out,
+                line_offset,
+                local,
+                TranscriptEntry::new(EntryKind::UserText, text),
+                ts,
+            );
         }
         return;
     }
@@ -209,18 +426,18 @@ fn parse_user(
     };
     for block in blocks {
         if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-            let text = tool_result_text(block);
-            if !text.is_empty() {
-                push_entry(
-                    out,
-                    line_offset,
-                    local,
-                    EntryKind::ToolResult,
-                    text,
-                    None,
-                    ts,
-                );
-            }
+            let raw = tool_result_raw(block);
+            let text = tool_result_text(&raw);
+            let (lines, total) = tool_result_output(&raw);
+            let mut entry = TranscriptEntry::new(EntryKind::ToolResult, text);
+            entry.tool_use_id = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            entry.output_lines = Some(lines);
+            entry.output_total = Some(total);
+            entry.is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+            push_entry(out, line_offset, local, entry, ts);
         }
     }
 }
@@ -987,6 +1204,229 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(!entries[0].text.contains("sk-abcdef1234567890ABCDEFghijkl"));
         assert!(entries[0].text.contains("[REDACTED]"));
+    }
+
+    // ---- Subagente por dentro: argumento inteiro, saída, diff ----
+    // Fixtures escritas à mão; as chaves são sintéticas.
+
+    fn tool_use_line(name: &str, input: serde_json::Value) -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": "toolu_x1", "name": name, "input": input}]}
+        })
+        .to_string()
+    }
+
+    fn tool_result_line(content: &str, is_error: bool) -> String {
+        serde_json::json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_x1", "content": content, "is_error": is_error}]}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn bash_detail_is_the_whole_command_with_newlines() {
+        let command = "cd src-tauri && \\\n  cargo test --lib status::osc133 -- --nocapture 2>&1 | tail -40 && echo 'sem reticências no fim do comando longo'";
+        let entries = parse_line(
+            &tool_use_line(
+                "Bash",
+                serde_json::json!({"command": command, "description": "testes"}),
+            ),
+            0,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].detail.as_deref(), Some(command));
+        assert_eq!(entries[0].tool_use_id.as_deref(), Some("toolu_x1"));
+        assert!(entries[0].diff.is_none());
+    }
+
+    #[test]
+    fn grep_detail_has_pattern_and_path_and_read_has_path() {
+        let grep = parse_line(
+            &tool_use_line(
+                "Grep",
+                serde_json::json!({"pattern": "133;D", "path": "src/status"}),
+            ),
+            0,
+        );
+        assert_eq!(
+            grep[0].detail.as_deref(),
+            Some(r#""133;D", path: "src/status""#)
+        );
+        let read = parse_line(
+            &tool_use_line(
+                "Read",
+                serde_json::json!({"file_path": "src/status/osc133.rs"}),
+            ),
+            0,
+        );
+        assert_eq!(read[0].detail.as_deref(), Some("src/status/osc133.rs"));
+        let task = parse_line(
+            &tool_use_line(
+                "Task",
+                serde_json::json!({"description": "Revisar parser", "prompt": "longo"}),
+            ),
+            0,
+        );
+        assert_eq!(task[0].detail.as_deref(), Some("Revisar parser"));
+    }
+
+    #[test]
+    fn bash_output_keeps_every_line_and_counts_the_total() {
+        let out: String = (1..=10).map(|n| format!("linha {n}\n")).collect();
+        let entries = parse_line(&tool_result_line(&out, false), 0);
+        assert_eq!(entries.len(), 1);
+        let lines = entries[0].output_lines.as_ref().unwrap();
+        assert_eq!(entries[0].output_total, Some(10));
+        assert_eq!(lines.len(), 10);
+        assert_eq!(lines.last().map(String::as_str), Some("linha 10"));
+        // As últimas 6 são as que a tela mostra; estão no fim, na ordem.
+        assert_eq!(
+            &lines[4..],
+            &["linha 5", "linha 6", "linha 7", "linha 8", "linha 9", "linha 10"]
+        );
+        assert!(!entries[0].is_error);
+    }
+
+    #[test]
+    fn bash_output_keeps_only_the_last_200_lines() {
+        let out: String = (1..=450).map(|n| format!("l{n}\n")).collect();
+        let entries = parse_line(&tool_result_line(&out, false), 0);
+        let lines = entries[0].output_lines.as_ref().unwrap();
+        assert_eq!(entries[0].output_total, Some(450));
+        assert_eq!(lines.len(), OUTPUT_LINES_MAX);
+        assert_eq!(lines.first().map(String::as_str), Some("l251"));
+        assert_eq!(lines.last().map(String::as_str), Some("l450"));
+    }
+
+    #[test]
+    fn output_field_has_a_size_cap() {
+        let big = "x".repeat(5000);
+        let out: String = (0..150).map(|_| format!("{big}\n")).collect();
+        let entries = parse_line(&tool_result_line(&out, false), 0);
+        let lines = entries[0].output_lines.as_ref().unwrap();
+        let chars: usize = lines.iter().map(|l| l.chars().count()).sum();
+        assert!(chars <= FIELD_CHARS_MAX);
+        assert!(lines.iter().all(|l| l.chars().count() <= OUTPUT_LINE_CHARS));
+        assert_eq!(entries[0].output_total, Some(150));
+    }
+
+    #[test]
+    fn empty_result_still_closes_the_step_and_error_is_flagged() {
+        let entries = parse_line(&tool_result_line("", false), 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].output_total, Some(0));
+        let err = parse_line(&tool_result_line("String to replace not found", true), 0);
+        assert!(err[0].is_error);
+    }
+
+    #[test]
+    fn edit_diff_keeps_context_and_marks_the_change() {
+        let old = "    Some(b\"133;D;\") => parse_exit(rest),\n    Some(b\"133;D\") => Err(ParseError::MissingCode),\n    _ => Err(ParseError::Unknown),";
+        let new = "    Some(b\"133;D;\") => parse_exit(rest),\n    // D sem código\n    Some(b\"133;D\") => Ok(Mark::CommandEnd { exit: None }),\n    _ => Err(ParseError::Unknown),";
+        let entries = parse_line(
+            &tool_use_line(
+                "Edit",
+                serde_json::json!({"file_path": "src/osc133.rs", "old_string": old, "new_string": new}),
+            ),
+            0,
+        );
+        let diff = entries[0].diff.as_ref().unwrap();
+        assert_eq!(
+            diff.lines,
+            vec![
+                "     Some(b\"133;D;\") => parse_exit(rest),",
+                "-    Some(b\"133;D\") => Err(ParseError::MissingCode),",
+                "+    // D sem código",
+                "+    Some(b\"133;D\") => Ok(Mark::CommandEnd { exit: None }),",
+                "     _ => Err(ParseError::Unknown),",
+            ]
+        );
+        assert_eq!((diff.added, diff.removed, diff.total), (2, 1, 5));
+        assert_eq!(entries[0].detail.as_deref(), Some("src/osc133.rs"));
+    }
+
+    #[test]
+    fn write_diff_is_all_added_and_capped_at_200_lines() {
+        let content: String = (1..=300).map(|n| format!("fn f{n}() {{}}\n")).collect();
+        let entries = parse_line(
+            &tool_use_line(
+                "Write",
+                serde_json::json!({"file_path": "src/novo.rs", "content": content}),
+            ),
+            0,
+        );
+        let diff = entries[0].diff.as_ref().unwrap();
+        assert_eq!((diff.added, diff.removed, diff.total), (300, 0, 300));
+        assert_eq!(diff.lines.len(), OUTPUT_LINES_MAX);
+        assert_eq!(diff.lines[0], "+fn f1() {}");
+        assert!(diff.lines.iter().all(|l| l.starts_with('+')));
+    }
+
+    #[test]
+    fn multiedit_diff_joins_every_edit() {
+        let entries = parse_line(
+            &tool_use_line(
+                "MultiEdit",
+                serde_json::json!({"file_path": "a.rs", "edits": [
+                    {"old_string": "a", "new_string": "b"},
+                    {"old_string": "c", "new_string": "d"}
+                ]}),
+            ),
+            0,
+        );
+        let diff = entries[0].diff.as_ref().unwrap();
+        assert_eq!(diff.lines, vec!["-a", "+b", "-c", "+d"]);
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_output_detail_and_diff() {
+        let sk = "sk-SYNTHETICabcdefghijklmnop1234";
+        let aws = "AKIAZZZZSYNTHETIC123";
+        let out = parse_line(
+            &tool_result_line(&format!("ok\nOPENAI={sk}\nAWS={aws}\n"), false),
+            0,
+        );
+        let joined = out[0].output_lines.as_ref().unwrap().join("\n");
+        assert!(!joined.contains(sk) && !joined.contains(aws));
+        assert!(joined.contains("[REDACTED]"));
+        assert!(!out[0].text.contains(sk));
+
+        let cmd = parse_line(
+            &tool_use_line(
+                "Bash",
+                serde_json::json!({"command": format!("curl -H 'Authorization: Bearer {sk}' x")}),
+            ),
+            0,
+        );
+        assert!(!cmd[0].detail.as_ref().unwrap().contains(sk));
+
+        let edit = parse_line(
+            &tool_use_line(
+                "Edit",
+                serde_json::json!({"file_path": ".env", "old_string": "KEY=", "new_string": format!("KEY={aws}\nOTHER={sk}")}),
+            ),
+            0,
+        );
+        let diff = edit[0].diff.as_ref().unwrap().lines.join("\n");
+        assert!(!diff.contains(sk) && !diff.contains(aws));
+        assert!(diff.contains("[REDACTED]"));
+
+        let write = parse_line(
+            &tool_use_line(
+                "Write",
+                serde_json::json!({"file_path": ".env", "content": format!("A={sk}\n")}),
+            ),
+            0,
+        );
+        assert!(!write[0]
+            .diff
+            .as_ref()
+            .unwrap()
+            .lines
+            .join("\n")
+            .contains(sk));
     }
 
     fn write(path: &Path, body: &str) {

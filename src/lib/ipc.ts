@@ -2638,9 +2638,29 @@ export type TranscriptKind =
 export interface TranscriptEntry {
   seq: number;
   kind: TranscriptKind;
+  /** Resumo de uma linha (achatado e cortado). */
   text: string;
   tool_name?: string | null;
   ts?: string | null;
+  /** Casa o `tool_result` com o seu `tool_use`. */
+  tool_use_id?: string | null;
+  /** Argumento inteiro da ferramenta, redigido pelo core. */
+  detail?: string | null;
+  /** Diff de Edit/MultiEdit/Write, redigido pelo core. */
+  diff?: EntryDiff | null;
+  /** Cauda da saída (até 200 linhas), redigida pelo core. */
+  output_lines?: string[] | null;
+  /** Linhas da saída inteira, antes do teto. */
+  output_total?: number | null;
+  is_error?: boolean;
+}
+
+/** Cada linha começa com `+`, `-` ou espaço (contexto). */
+export interface EntryDiff {
+  lines: string[];
+  total: number;
+  added: number;
+  removed: number;
 }
 
 export interface SubagentTranscript {
