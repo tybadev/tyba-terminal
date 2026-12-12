@@ -133,6 +133,9 @@ pub struct RecentActivityDto {
 #[derive(Debug, Clone, Serialize)]
 pub struct SubagentSnapshot {
     pub focused: Option<String>,
+    /// O detalhe acompanha a rodada (passa sozinho para o subagente mais
+    /// novo que roda). Falso depois que o dono escolhe um.
+    pub following: bool,
     pub subagents: Vec<SubagentRunDto>,
 }
 
@@ -140,6 +143,7 @@ pub struct SubagentSnapshot {
 struct SubagentsChangedPayload {
     session_id: SessionId,
     focused: Option<String>,
+    following: bool,
     subagents: Vec<SubagentRunDto>,
 }
 
@@ -239,6 +243,15 @@ pub struct Coordination {
     pub panel_disarmed: bool,
 }
 
+/// O que o fim de uma rodada fechou numa sessão: a gaveta (já recolhida no
+/// tracker; o chamador emite) e/ou o detalhe lateral (o chamador fecha o
+/// painel `agents:` no layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundClose {
+    pub drawer: bool,
+    pub detail: bool,
+}
+
 /// A aba da gaveta que o dono escolheu. Sem escolha, o front aplica a regra
 /// do quadro 4C (aprovação pendente → Agentes; rodada rodando → Agentes;
 /// senão Fila).
@@ -272,11 +285,21 @@ pub(crate) struct SessionSubagents {
     orchestrator_idle_summary: Option<String>,
     /// Rodada corrente. 0 antes do primeiro subagente.
     round: u32,
-    /// A gaveta aberta agora foi aberta pela coordenação (não pelo dono).
-    /// Só essa recolhe sozinha.
+    /// A gaveta aberta agora é da rodada: abriu sozinha nela, ou o dono a
+    /// abriu com a rodada rodando. Recolhe no fim da rodada mesmo que o dono
+    /// tenha mexido nela; só a aberta à mão FORA de rodada fica.
     panel_auto_open: bool,
+    /// O detalhe lateral é da rodada (abriu sozinho nela ou o dono escolheu
+    /// um subagente com ela rodando): fecha junto com a gaveta.
+    detail_round: bool,
+    /// O detalhe acompanha a rodada: mostra o subagente que começou por
+    /// último entre os que rodam. O clique do dono num subagente desliga.
+    detail_follow: bool,
+    /// Mouse em cima ou foco dentro do detalhe lateral: segura o fechamento
+    /// como `drawer_present`.
+    detail_present: bool,
     /// Desde quando (rodada, ms) a rodada corrente está assentada, enquanto
-    /// `panel_auto_open`. A rodada no par faz uma rodada nova inteira entre
+    /// algo é da rodada. A rodada no par faz uma rodada nova inteira entre
     /// dois ticks reiniciar o relógio.
     panel_settled_since: Option<(u32, u64)>,
     /// A gaveta Fila/Agentes está aberta (senão é a pílula).
@@ -314,6 +337,7 @@ impl SessionSubagents {
         let round_settled = self.current_round_settled();
         if self.round == 0 || round_settled {
             self.round += 1;
+            self.detail_follow = true;
         }
         if round_settled {
             self.focused = None;
@@ -336,14 +360,43 @@ impl SessionSubagents {
         any_done && !any_running
     }
 
-    /// Relógio do recolhimento automático. Gaveta aberta sozinha + rodada
-    /// assentada há `PANEL_AUTO_CLOSE_MS` + dono fora dela → recolhe e
-    /// devolve `true` (uma vez). Rodada que volta a rodar zera o relógio; dono
-    /// em cima só adia: recolhe no primeiro tick depois que ele sai.
-    fn panel_close_due(&mut self, now: u64) -> bool {
-        if !self.panel_auto_open || !self.current_round_settled() {
+    /// Há rodada em curso: algum nó da rodada corrente ainda não terminou e
+    /// ela não assentou.
+    fn round_running(&self) -> bool {
+        !self.current_round_settled()
+            && self
+                .runs
+                .iter()
+                .any(|run| run.round == self.round && run.status != SubagentStatus::Done)
+    }
+
+    /// Detalhe acompanhando: passa para o subagente que começou por último
+    /// entre os que rodam. Sem nenhum rodando, fica no último mostrado.
+    fn follow_newest(&mut self) {
+        if !self.detail_follow {
+            return;
+        }
+        let newest = self
+            .runs
+            .iter()
+            .filter(|run| run.status == SubagentStatus::Running)
+            .max_by_key(|run| run.started_at_ms)
+            .and_then(|run| run.agent_id.clone());
+        if newest.is_some() {
+            self.focused = newest;
+        }
+    }
+
+    /// Relógio do fim da rodada. Gaveta e/ou detalhe da rodada + rodada
+    /// assentada há `PANEL_AUTO_CLOSE_MS` + dono fora dos dois → fecham e
+    /// devolve o que fechou (uma vez). Rodada que volta a rodar zera o
+    /// relógio; dono em cima só adia: fecha no primeiro tick depois que ele
+    /// sai.
+    fn round_close_due(&mut self, now: u64) -> Option<RoundClose> {
+        let armed = self.panel_auto_open || self.detail_round;
+        if !armed || !self.current_round_settled() {
             self.panel_settled_since = None;
-            return false;
+            return None;
         }
         let since = match self.panel_settled_since {
             Some((round, since)) if round == self.round => since,
@@ -352,11 +405,21 @@ impl SessionSubagents {
                 now
             }
         };
-        if now.saturating_sub(since) < PANEL_AUTO_CLOSE_MS || self.drawer_present {
-            return false;
+        if now.saturating_sub(since) < PANEL_AUTO_CLOSE_MS
+            || self.drawer_present
+            || self.detail_present
+        {
+            return None;
         }
-        self.collapse_drawer();
-        true
+        let drawer = self.panel_auto_open;
+        let detail = self.detail_round;
+        if drawer {
+            self.collapse_drawer();
+        }
+        self.detail_round = false;
+        self.detail_present = false;
+        self.panel_settled_since = None;
+        Some(RoundClose { drawer, detail })
     }
 
     fn collapse_drawer(&mut self) {
@@ -516,6 +579,7 @@ impl SessionSubagents {
         if self.focused.is_none() {
             self.focused = Some(agent_id);
         }
+        self.follow_newest();
     }
 
     /// Subagente que já tem entrada e começa de novo — no modo background ele
@@ -535,6 +599,7 @@ impl SessionSubagents {
         else {
             return false;
         };
+        let woke = run.status == SubagentStatus::Done;
         if run.transcript_path.is_none() {
             run.transcript_path = transcript_path;
         }
@@ -557,6 +622,9 @@ impl SessionSubagents {
                 .as_deref()
                 .and_then(|path| std::fs::metadata(path).ok())
                 .map(|meta| meta.len());
+        }
+        if woke {
+            self.follow_newest();
         }
         true
     }
@@ -613,6 +681,7 @@ impl SessionSubagents {
             run.status = SubagentStatus::Done;
             run.ended_at_ms = Some(now);
             run.summary = summary;
+            self.follow_newest();
             return true;
         }
         let known = self
@@ -741,6 +810,7 @@ impl SessionSubagents {
         run.status = SubagentStatus::Done;
         run.ended_at_ms = Some(now);
         run.summary = summary.and_then(|s| clean_summary(&s, SUMMARY_MAX_CHARS));
+        self.follow_newest();
         true
     }
 
@@ -791,6 +861,7 @@ impl SessionSubagents {
         run.status = SubagentStatus::Done;
         run.ended_at_ms = Some(now);
         run.interrupted = true;
+        self.follow_newest();
         true
     }
 
@@ -813,6 +884,9 @@ impl SessionSubagents {
         }
     }
 
+    /// O dono escolheu um subagente: o detalhe para de acompanhar e fica
+    /// nele. Escolhido com a rodada rodando, o detalhe é dela e fecha no fim;
+    /// fora de rodada, fica até o dono fechar.
     fn set_focus(&mut self, agent_id: String) {
         if self
             .runs
@@ -820,6 +894,8 @@ impl SessionSubagents {
             .any(|run| run.agent_id.as_deref() == Some(agent_id.as_str()))
         {
             self.focused = Some(agent_id);
+            self.detail_follow = false;
+            self.detail_round = self.round_running();
         }
     }
 
@@ -835,6 +911,7 @@ impl SessionSubagents {
         });
         SubagentSnapshot {
             focused: self.focused.clone(),
+            following: self.detail_follow,
             subagents: ordered.into_iter().map(SubagentRunDto::redacted).collect(),
         }
     }
@@ -1082,23 +1159,34 @@ impl SubagentTracker {
         sessions.entry(session).or_default().coordinated = true;
     }
 
-    /// A rodada começou: a gaveta abre sozinha na sessão. Devolve `true` se
-    /// abriu agora — já aberta (pelo dono ou antes) não vira "automática".
+    /// A rodada começou: a gaveta abre sozinha na sessão e passa a ser da
+    /// rodada (fecha no fim dela), mesmo que já estivesse aberta. Devolve
+    /// `true` se abriu agora.
     pub fn auto_open_drawer(&self, session: SessionId) -> bool {
         let mut sessions = self.sessions.lock().expect("subagents lock");
         let entry = sessions.entry(session).or_default();
+        entry.panel_auto_open = true;
+        entry.panel_settled_since = None;
         if entry.drawer_open {
             return false;
         }
         entry.drawer_open = true;
-        entry.panel_auto_open = true;
-        entry.panel_settled_since = None;
         true
     }
 
-    /// O dono abriu a gaveta (clicou na pílula): fica até ele recolher. Abrir
-    /// com a rodada assentada é ver como ela terminou. `tab` é a aba em que
-    /// o clique abre (Turno, depois de um turno terminado): vale como
+    /// A rodada começou e o detalhe lateral abriu sozinho (o chamador abriu
+    /// o painel no layout): fecha no fim da rodada.
+    pub fn mark_detail_auto_open(&self, session: SessionId) {
+        let mut sessions = self.sessions.lock().expect("subagents lock");
+        let entry = sessions.entry(session).or_default();
+        entry.detail_round = true;
+        entry.panel_settled_since = None;
+    }
+
+    /// O dono abriu a gaveta (clicou na pílula). Fora de rodada, fica até ele
+    /// recolher; com a rodada rodando, é da rodada e fecha no fim dela.
+    /// Abrir com a rodada assentada é ver como ela terminou. `tab` é a aba
+    /// em que o clique abre (Turno, depois de um turno terminado): vale como
     /// escolha do dono, para a gaveta aberta não trocar de aba sozinha.
     pub fn open_drawer(&self, session: SessionId, tab: Option<DrawerTab>) -> DrawerState {
         let mut sessions = self.sessions.lock().expect("subagents lock");
@@ -1108,6 +1196,7 @@ impl SubagentTracker {
             entry.drawer_tab = tab;
         }
         entry.keep_panel();
+        entry.panel_auto_open = entry.round_running();
         if entry.current_round_settled() {
             entry.outcome_seen = true;
         }
@@ -1141,6 +1230,14 @@ impl SubagentTracker {
         }
     }
 
+    /// Mouse em cima ou foco dentro do detalhe lateral (`true`), ou fora.
+    pub fn set_detail_presence(&self, session: SessionId, present: bool) {
+        let mut sessions = self.sessions.lock().expect("subagents lock");
+        if let Some(entry) = sessions.get_mut(&session) {
+            entry.detail_present = present;
+        }
+    }
+
     pub fn drawer_state(&self, session: SessionId) -> DrawerState {
         let sessions = self.sessions.lock().expect("subagents lock");
         sessions
@@ -1157,13 +1254,18 @@ impl SubagentTracker {
             .collect()
     }
 
-    /// Gavetas abertas sozinhas que recolhem agora, já recolhidas. `now`
-    /// injetável para os testes do relógio; o tick do core passa `now_ms()`.
-    pub fn due_drawer_collapses(&self, now: u64) -> Vec<DrawerState> {
+    /// Sessões cuja rodada acabou e cuja gaveta/detalhe fecham agora (a
+    /// gaveta já recolhida aqui). `now` injetável para os testes do relógio;
+    /// o tick do core passa `now_ms()`.
+    pub fn due_round_closes(&self, now: u64) -> Vec<(DrawerState, RoundClose)> {
         let mut sessions = self.sessions.lock().expect("subagents lock");
         sessions
             .iter_mut()
-            .filter_map(|(id, entry)| entry.panel_close_due(now).then(|| entry.drawer_state(*id)))
+            .filter_map(|(id, entry)| {
+                entry
+                    .round_close_due(now)
+                    .map(|close| (entry.drawer_state(*id), close))
+            })
             .collect()
     }
 
@@ -1301,6 +1403,7 @@ impl SubagentTracker {
             .map(SessionSubagents::to_snapshot)
             .unwrap_or_else(|| SubagentSnapshot {
                 focused: None,
+                following: false,
                 subagents: Vec::new(),
             })
     }
@@ -1311,6 +1414,7 @@ fn changed_payload(session: SessionId, entry: &SessionSubagents) -> SubagentsCha
     SubagentsChangedPayload {
         session_id: session,
         focused: snapshot.focused,
+        following: snapshot.following,
         subagents: snapshot.subagents,
     }
 }
@@ -1421,6 +1525,7 @@ pub(crate) fn emit_snapshot<R: Runtime>(
         SubagentsChangedPayload {
             session_id: session,
             focused: snapshot.focused,
+            following: snapshot.following,
             subagents: snapshot.subagents,
         },
     );
@@ -1624,12 +1729,12 @@ mod tests {
     }
 
     #[test]
-    fn first_running_becomes_default_focus() {
+    fn focus_follows_the_newest_start_while_the_round_runs() {
         let mut session = SessionSubagents::default();
         session.promote("a1".into(), "reviewer".into(), None, None, None, 10);
         assert_eq!(session.focused.as_deref(), Some("a1"));
         session.promote("a2".into(), "explorer".into(), None, None, None, 20);
-        assert_eq!(session.focused.as_deref(), Some("a1"));
+        assert_eq!(session.focused.as_deref(), Some("a2"));
     }
 
     #[test]
@@ -2089,7 +2194,11 @@ mod tests {
         );
         assert_eq!(snapshot.subagents[0].status, SubagentStatus::Running);
         assert_eq!(snapshot.subagents[2].status, SubagentStatus::Done);
-        assert_eq!(snapshot.focused.as_deref(), Some("bbbb0001"));
+        assert_eq!(
+            snapshot.focused.as_deref(),
+            Some("bbbb0004"),
+            "acompanha o mais novo"
+        );
         let rounds: Vec<u32> = snapshot.subagents.iter().map(|run| run.round).collect();
         assert_eq!(
             rounds,
@@ -2451,12 +2560,19 @@ mod tests {
         tracker.mark_coordinated(session);
         assert!(tracker.auto_open_drawer(session), "a rodada abre a gaveta");
         assert!(tracker.drawer_state(session).open);
-        assert!(
-            tracker.due_drawer_collapses(0).is_empty(),
-            "rodando não recolhe"
-        );
+        assert!(drawers_due(&tracker, 0).is_empty(), "rodando não recolhe");
         tracker.on_subagent_stopped(handle, session, "a1".into(), None, None);
         (tracker, session)
+    }
+
+    /// Gavetas que o tick recolheria em `now`.
+    fn drawers_due(tracker: &SubagentTracker, now: u64) -> Vec<DrawerState> {
+        tracker
+            .due_round_closes(now)
+            .into_iter()
+            .filter(|(_, close)| close.drawer)
+            .map(|(drawer, _)| drawer)
+            .collect()
     }
 
     fn collapsed(states: Vec<DrawerState>) -> Vec<SessionId> {
@@ -2469,22 +2585,15 @@ mod tests {
         let app = tauri::test::mock_app();
         let (tracker, session) = settled_auto_panel(app.handle());
 
-        assert!(
-            tracker.due_drawer_collapses(1_000).is_empty(),
-            "relógio começa"
-        );
-        assert!(tracker
-            .due_drawer_collapses(1_000 + PANEL_AUTO_CLOSE_MS - 1)
-            .is_empty());
+        assert!(drawers_due(&tracker, 1_000).is_empty(), "relógio começa");
+        assert!(drawers_due(&tracker, 1_000 + PANEL_AUTO_CLOSE_MS - 1).is_empty());
         assert_eq!(
-            collapsed(tracker.due_drawer_collapses(1_000 + PANEL_AUTO_CLOSE_MS)),
+            collapsed(drawers_due(&tracker, 1_000 + PANEL_AUTO_CLOSE_MS)),
             vec![session]
         );
         assert!(!tracker.drawer_state(session).open);
         assert!(
-            tracker
-                .due_drawer_collapses(1_000 + 2 * PANEL_AUTO_CLOSE_MS)
-                .is_empty(),
+            drawers_due(&tracker, 1_000 + 2 * PANEL_AUTO_CLOSE_MS).is_empty(),
             "recolhe uma vez só"
         );
     }
@@ -2494,16 +2603,14 @@ mod tests {
         let app = tauri::test::mock_app();
         let (tracker, session) = settled_auto_panel(app.handle());
 
-        assert!(tracker.due_drawer_collapses(1_000).is_empty());
+        assert!(drawers_due(&tracker, 1_000).is_empty());
         tracker.set_drawer_presence(session, true); // mouse em cima, foco dentro
-        assert!(tracker
-            .due_drawer_collapses(1_000 + 10 * PANEL_AUTO_CLOSE_MS)
-            .is_empty());
+        assert!(drawers_due(&tracker, 1_000 + 10 * PANEL_AUTO_CLOSE_MS).is_empty());
         assert!(tracker.drawer_state(session).open);
 
         tracker.set_drawer_presence(session, false); // saiu
         assert_eq!(
-            collapsed(tracker.due_drawer_collapses(1_001 + 10 * PANEL_AUTO_CLOSE_MS)),
+            collapsed(drawers_due(&tracker, 1_001 + 10 * PANEL_AUTO_CLOSE_MS)),
             vec![session]
         );
     }
@@ -2514,60 +2621,287 @@ mod tests {
         let handle = app.handle();
         let (tracker, session) = settled_auto_panel(handle);
 
-        assert!(tracker.due_drawer_collapses(1_000).is_empty());
+        assert!(drawers_due(&tracker, 1_000).is_empty());
         // Rodada nova aos 5 s: a gaveta já está aberta (a coordenação não
         // reabre), e o relógio para enquanto ela roda.
         tracker.on_subagent_started(handle, session, "b2".into(), "reviewer".into(), None, None);
         assert!(!tracker.auto_open_drawer(session), "já aberta");
-        assert!(tracker.due_drawer_collapses(6_000).is_empty());
-        assert!(tracker
-            .due_drawer_collapses(1_000 + PANEL_AUTO_CLOSE_MS)
-            .is_empty());
+        assert!(drawers_due(&tracker, 6_000).is_empty());
+        assert!(drawers_due(&tracker, 1_000 + PANEL_AUTO_CLOSE_MS).is_empty());
         assert!(
-            tracker.due_drawer_collapses(30_000).is_empty(),
+            drawers_due(&tracker, 30_000).is_empty(),
             "rodando não recolhe"
         );
 
         // Ela assenta: o relógio recomeça do zero, e a gaveta continua sendo
         // a aberta sozinha.
         tracker.on_subagent_stopped(handle, session, "b2".into(), None, None);
-        assert!(tracker.due_drawer_collapses(31_000).is_empty());
-        assert!(tracker
-            .due_drawer_collapses(31_000 + PANEL_AUTO_CLOSE_MS - 1)
-            .is_empty());
+        assert!(drawers_due(&tracker, 31_000).is_empty());
+        assert!(drawers_due(&tracker, 31_000 + PANEL_AUTO_CLOSE_MS - 1).is_empty());
         assert_eq!(
-            collapsed(tracker.due_drawer_collapses(31_000 + PANEL_AUTO_CLOSE_MS)),
+            collapsed(drawers_due(&tracker, 31_000 + PANEL_AUTO_CLOSE_MS)),
             vec![session]
         );
     }
 
+    /// Regra de 2026-12-12 (substitui "tocou nesta rodada não recolhe" do
+    /// 4D): a gaveta que o dono abriu, reabriu ou já tinha aberta durante a
+    /// rodada fecha no fim dela.
     #[test]
-    fn owner_opened_drawer_never_collapses_by_itself() {
+    fn round_end_closes_the_drawer_even_if_the_owner_touched_it() {
         let app = tauri::test::mock_app();
         let handle = app.handle();
         let tracker = SubagentTracker::new();
         let session = SessionId::new_v4();
         tracker.register_session(session);
-        // O dono abriu antes da rodada: a coordenação não a marca automática.
+        // Já aberta pelo dono quando a rodada começa: a rodada a assume.
         tracker.open_drawer(session, None);
         tracker.on_subagent_started(handle, session, "a1".into(), "explorer".into(), None, None);
         tracker.mark_coordinated(session);
-        assert!(!tracker.auto_open_drawer(session));
+        assert!(!tracker.auto_open_drawer(session), "já aberta");
+        tracker.set_drawer_tab(session, DrawerTab::Agents);
         tracker.on_subagent_stopped(handle, session, "a1".into(), None, None);
-        assert!(tracker.due_drawer_collapses(0).is_empty());
-        assert!(tracker
-            .due_drawer_collapses(10 * PANEL_AUTO_CLOSE_MS)
-            .is_empty());
-        assert!(tracker.drawer_state(session).open);
+        assert!(drawers_due(&tracker, 0).is_empty());
+        assert_eq!(
+            collapsed(drawers_due(&tracker, PANEL_AUTO_CLOSE_MS)),
+            vec![session]
+        );
 
-        // Aberta sozinha e depois reaberta pela pílula: passa a ser do dono.
-        let (tracker, session) = settled_auto_panel(handle);
+        // Aberta sozinha, recolhida e reaberta pela pílula na rodada: fecha.
+        let tracker = SubagentTracker::new();
+        tracker.register_session(session);
+        tracker.on_subagent_started(handle, session, "a1".into(), "explorer".into(), None, None);
+        tracker.mark_coordinated(session);
+        tracker.auto_open_drawer(session);
         tracker.collapse_drawer(session);
         tracker.open_drawer(session, None);
-        assert!(tracker.due_drawer_collapses(0).is_empty());
+        tracker.on_subagent_stopped(handle, session, "a1".into(), None, None);
+        assert!(drawers_due(&tracker, 0).is_empty());
+        assert_eq!(
+            collapsed(drawers_due(&tracker, PANEL_AUTO_CLOSE_MS)),
+            vec![session]
+        );
+    }
+
+    #[test]
+    fn drawer_opened_by_hand_outside_a_round_stays() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        // Sem rodada nenhuma.
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        tracker.register_session(session);
+        tracker.open_drawer(session, None);
+        assert!(drawers_due(&tracker, 0).is_empty());
+        assert!(drawers_due(&tracker, 10 * PANEL_AUTO_CLOSE_MS).is_empty());
+        assert!(tracker.drawer_state(session).open);
+
+        // Depois que a rodada assentou e a gaveta recolheu: aberta de novo
+        // pela pílula para ver o resultado, fica.
+        let (tracker, session) = settled_auto_panel(handle);
+        assert!(drawers_due(&tracker, 0).is_empty());
+        assert_eq!(drawers_due(&tracker, PANEL_AUTO_CLOSE_MS).len(), 1);
+        tracker.open_drawer(session, None);
+        assert!(drawers_due(&tracker, 2 * PANEL_AUTO_CLOSE_MS).is_empty());
+        assert!(drawers_due(&tracker, 10 * PANEL_AUTO_CLOSE_MS).is_empty());
+        assert!(tracker.drawer_state(session).open);
+    }
+
+    fn focused(tracker: &SubagentTracker, session: SessionId) -> Option<String> {
+        tracker.snapshot(session).focused
+    }
+
+    /// Rodada com três subagentes, iniciados em ordem, detalhe aberto pela
+    /// coordenação.
+    fn round_of_three(
+        handle: &tauri::AppHandle<tauri::test::MockRuntime>,
+    ) -> (SubagentTracker, SessionId) {
+        let tracker = SubagentTracker::new();
+        let session = SessionId::new_v4();
+        tracker.register_session(session);
+        {
+            let mut sessions = tracker.sessions.lock().unwrap();
+            let entry = sessions.get_mut(&session).unwrap();
+            entry.promote("a1".into(), "explorer".into(), None, None, None, 10);
+        }
+        tracker.mark_coordinated(session);
+        tracker.auto_open_drawer(session);
+        tracker.mark_detail_auto_open(session);
+        assert_eq!(focused(&tracker, session).as_deref(), Some("a1"));
+        assert!(tracker.snapshot(session).following);
+        {
+            let mut sessions = tracker.sessions.lock().unwrap();
+            let entry = sessions.get_mut(&session).unwrap();
+            entry.promote("a2".into(), "explorer".into(), None, None, None, 20);
+            entry.promote("a3".into(), "explorer".into(), None, None, None, 30);
+        }
+        let _ = handle;
+        (tracker, session)
+    }
+
+    #[test]
+    fn detail_follows_the_newest_running_subagent() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        let (tracker, session) = round_of_three(handle);
+        assert_eq!(
+            focused(&tracker, session).as_deref(),
+            Some("a3"),
+            "o mais novo"
+        );
+
+        // Um que não é o acompanhado termina: fica onde está.
+        tracker.on_subagent_stopped(handle, session, "a1".into(), None, None);
+        assert_eq!(focused(&tracker, session).as_deref(), Some("a3"));
+
+        // O acompanhado termina: passa para o mais novo entre os que rodam.
+        tracker.on_subagent_stopped(handle, session, "a3".into(), None, None);
+        assert_eq!(focused(&tracker, session).as_deref(), Some("a2"));
+
+        // Fim por arquivo e por interrupção seguem a mesma regra.
+        tracker
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&session)
+            .unwrap()
+            .promote("a4".into(), "explorer".into(), None, None, None, 40);
+        assert_eq!(focused(&tracker, session).as_deref(), Some("a4"));
+        {
+            let mut sessions = tracker.sessions.lock().unwrap();
+            let entry = sessions.get_mut(&session).unwrap();
+            assert!(entry.finish_running_interrupted("a4", 50));
+        }
+        assert_eq!(focused(&tracker, session).as_deref(), Some("a2"));
+
+        // O último termina: o detalhe fica nele.
+        tracker.on_subagent_stopped(handle, session, "a2".into(), None, None);
+        assert_eq!(focused(&tracker, session).as_deref(), Some("a2"));
+    }
+
+    #[test]
+    fn owner_click_pins_the_detail_until_the_round_ends() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        let (tracker, session) = round_of_three(handle);
+        tracker.focus(handle, session, "a1".into());
+        assert!(!tracker.snapshot(session).following);
+        assert_eq!(focused(&tracker, session).as_deref(), Some("a1"));
+
+        // Novo subagente e fim de outros não tiram o detalhe da escolha.
+        tracker
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&session)
+            .unwrap()
+            .promote("a4".into(), "explorer".into(), None, None, None, 40);
+        tracker.on_subagent_stopped(handle, session, "a3".into(), None, None);
+        assert_eq!(focused(&tracker, session).as_deref(), Some("a1"));
+
+        // Rodada nova: volta a acompanhar.
+        for id in ["a1", "a2", "a4"] {
+            tracker.on_subagent_stopped(handle, session, id.into(), None, None);
+        }
+        tracker.on_subagent_started(handle, session, "b1".into(), "explorer".into(), None, None);
+        assert!(tracker.snapshot(session).following);
+        assert_eq!(focused(&tracker, session).as_deref(), Some("b1"));
+    }
+
+    /// Fecha o detalhe? (o que o tick mandaria fechar no layout)
+    fn detail_due(tracker: &SubagentTracker, now: u64) -> bool {
+        tracker
+            .due_round_closes(now)
+            .iter()
+            .any(|(_, close)| close.detail)
+    }
+
+    fn settle_all(
+        tracker: &SubagentTracker,
+        handle: &tauri::AppHandle<tauri::test::MockRuntime>,
+        session: SessionId,
+    ) {
+        for id in ["a1", "a2", "a3"] {
+            tracker.on_subagent_stopped(handle, session, id.into(), None, None);
+        }
+    }
+
+    #[test]
+    fn round_end_closes_drawer_and_detail_together() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        let (tracker, session) = round_of_three(handle);
+        assert!(tracker.due_round_closes(0).is_empty(), "rodando não fecha");
+        settle_all(&tracker, handle, session);
+        assert!(tracker.due_round_closes(1_000).is_empty(), "relógio começa");
+        let due = tracker.due_round_closes(1_000 + PANEL_AUTO_CLOSE_MS);
+        assert_eq!(due.len(), 1);
+        assert_eq!(
+            due[0].1,
+            RoundClose {
+                drawer: true,
+                detail: true
+            }
+        );
+        assert!(!due[0].0.open);
+        assert!(
+            tracker
+                .due_round_closes(1_000 + 2 * PANEL_AUTO_CLOSE_MS)
+                .is_empty(),
+            "fecha uma vez só"
+        );
+    }
+
+    /// Regra de 2026-12-12 (substitui a do 4E, "o fim da rodada não fecha o
+    /// detalhe aberto"): o detalhe que o dono escolheu na rodada fecha no fim.
+    #[test]
+    fn round_end_closes_the_detail_the_owner_picked_during_the_round() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        let (tracker, session) = round_of_three(handle);
+        tracker.focus(handle, session, "a2".into());
+        settle_all(&tracker, handle, session);
+        assert!(!detail_due(&tracker, 0));
+        assert!(detail_due(&tracker, PANEL_AUTO_CLOSE_MS));
+    }
+
+    #[test]
+    fn detail_picked_outside_a_round_stays() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        let (tracker, session) = round_of_three(handle);
+        settle_all(&tracker, handle, session);
+        assert!(tracker.due_round_closes(0).is_empty());
+        assert!(detail_due(&tracker, PANEL_AUTO_CLOSE_MS));
+        // Rodada assentada: o dono abre o detalhe de um subagente. Fica.
+        tracker.focus(handle, session, "a1".into());
+        assert!(tracker.due_round_closes(2 * PANEL_AUTO_CLOSE_MS).is_empty());
         assert!(tracker
-            .due_drawer_collapses(10 * PANEL_AUTO_CLOSE_MS)
+            .due_round_closes(10 * PANEL_AUTO_CLOSE_MS)
             .is_empty());
+    }
+
+    #[test]
+    fn owner_in_the_detail_holds_the_round_close_until_he_leaves() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        let (tracker, session) = round_of_three(handle);
+        settle_all(&tracker, handle, session);
+        assert!(tracker.due_round_closes(1_000).is_empty());
+        tracker.set_detail_presence(session, true);
+        assert!(tracker
+            .due_round_closes(1_000 + 10 * PANEL_AUTO_CLOSE_MS)
+            .is_empty());
+        assert!(tracker.drawer_state(session).open, "a gaveta espera junto");
+        tracker.set_detail_presence(session, false);
+        let due = tracker.due_round_closes(1_001 + 10 * PANEL_AUTO_CLOSE_MS);
+        assert_eq!(
+            due.first().map(|(_, close)| *close),
+            Some(RoundClose {
+                drawer: true,
+                detail: true
+            })
+        );
     }
 
     #[test]
@@ -2576,9 +2910,9 @@ mod tests {
         let handle = app.handle();
         let (tracker, session) = settled_auto_panel(handle);
         tracker.set_drawer_tab(session, DrawerTab::Queue);
-        assert!(tracker.due_drawer_collapses(0).is_empty());
+        assert!(drawers_due(&tracker, 0).is_empty());
         assert_eq!(
-            collapsed(tracker.due_drawer_collapses(PANEL_AUTO_CLOSE_MS)),
+            collapsed(drawers_due(&tracker, PANEL_AUTO_CLOSE_MS)),
             vec![session]
         );
 
@@ -2590,9 +2924,9 @@ mod tests {
         assert!(tracker.auto_open_drawer(session), "rodada nova reabre");
         assert_eq!(tracker.drawer_state(session).tab, None, "aba volta à regra");
         tracker.on_subagent_stopped(handle, session, "b2".into(), None, None);
-        assert!(tracker.due_drawer_collapses(50_000).is_empty());
+        assert!(drawers_due(&tracker, 50_000).is_empty());
         assert_eq!(
-            collapsed(tracker.due_drawer_collapses(50_000 + PANEL_AUTO_CLOSE_MS)),
+            collapsed(drawers_due(&tracker, 50_000 + PANEL_AUTO_CLOSE_MS)),
             vec![session]
         );
     }

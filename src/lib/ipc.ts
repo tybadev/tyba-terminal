@@ -2620,12 +2620,15 @@ export interface SubagentRun {
 
 export interface SubagentSnapshot {
   focused: string | null;
+  /** O detalhe acompanha a rodada (o core troca `focused` sozinho). */
+  following: boolean;
   subagents: SubagentRun[];
 }
 
 export interface SubagentsChanged {
   session_id: SessionId;
   focused: string | null;
+  following: boolean;
   subagents: SubagentRun[];
 }
 
@@ -2724,6 +2727,11 @@ export const agentsDrawerTab = (sessionId: SessionId, tab: DrawerTab) =>
 /** Mouse em cima ou foco dentro da gaveta: o core adia o recolhimento. */
 export const agentsDrawerPresence = (sessionId: SessionId, present: boolean) =>
   invoke<void>("agents_drawer_presence", { sessionId, present });
+
+/** Mouse em cima ou foco dentro do detalhe do subagente: o core adia o
+ *  fechamento do fim da rodada. */
+export const agentsDetailPresence = (sessionId: SessionId, present: boolean) =>
+  invoke<void>("agents_detail_presence", { sessionId, present });
 
 /** Onde e com quê o subagente roda, pelo core (JSONL + git da pasta). */
 export interface SubagentContext {

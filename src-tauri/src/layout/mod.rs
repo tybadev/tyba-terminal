@@ -1502,6 +1502,49 @@ impl LayoutManager {
         self.persist()
     }
 
+    /// Abre o painel lateral ao lado da sessão SEM tirar o dono de onde ele
+    /// está (o detalhe do subagente que abre sozinho na rodada). Só abre se a
+    /// aba da sessão é a ativa do workspace dela e o lado está livre (ou já é
+    /// este painel): nunca troca um diff ou arquivos que o dono abriu.
+    /// `true` se mudou.
+    pub fn open_side_view_beside(
+        &self,
+        session: SessionId,
+        view: &str,
+    ) -> Result<bool, LayoutError> {
+        let mut inner = self.inner.write();
+        let Some((ws_id, tab_id, _)) = find_session_pane(&inner.workspaces, session) else {
+            return Ok(false);
+        };
+        let idx = ws_index(&inner.workspaces, ws_id)?;
+        let ws = &mut inner.workspaces[idx];
+        if ws.active_tab != Some(tab_id) || ws.side_view.is_some() {
+            return Ok(false);
+        }
+        ws.side_view = Some(view.to_string());
+        drop(inner);
+        self.persist()?;
+        Ok(true)
+    }
+
+    /// Fecha o painel lateral que ainda é `view` (o dono pode ter trocado por
+    /// outro, e esse fica). `true` se fechou.
+    pub fn close_side_view_if(&self, view: &str) -> Result<bool, LayoutError> {
+        let mut inner = self.inner.write();
+        let Some(ws) = inner
+            .workspaces
+            .iter_mut()
+            .find(|w| w.side_view.as_deref() == Some(view))
+        else {
+            return Ok(false);
+        };
+        ws.side_view = None;
+        ws.side_expanded = false;
+        drop(inner);
+        self.persist()?;
+        Ok(true)
+    }
+
     pub fn set_side_view_expanded(
         &self,
         workspace: WorkspaceId,
@@ -2757,6 +2800,37 @@ mod tests {
         assert!(!target.side_expanded);
         // Fechar o painel nunca toca nas sessões/tabs.
         assert_eq!(target.tabs.len(), 1);
+    }
+
+    #[test]
+    fn side_view_beside_never_steals_focus_nor_replaces_the_owners_panel() {
+        let mgr = manager();
+        let s = sid();
+        let ws_id = mgr.create_workspace("api", None, s).unwrap();
+        let other = ws(&mgr);
+
+        // Workspace de fundo: abre ao lado sem trazê-lo para a frente.
+        assert!(mgr.open_side_view_beside(s, &agents_view(s)).unwrap());
+        let state = mgr.state();
+        assert_eq!(state.active_workspace, Some(other));
+        let target = state.workspaces.iter().find(|w| w.id == ws_id).unwrap();
+        assert_eq!(target.side_view.as_deref(), Some(agents_view(s).as_str()));
+
+        // Fecha só se ainda é o mesmo painel.
+        assert!(mgr.close_side_view_if(&agents_view(s)).unwrap());
+        assert!(!mgr.close_side_view_if(&agents_view(s)).unwrap());
+
+        // Diff do dono aberto: o detalhe não toma o lugar, e não fecha o diff.
+        mgr.open_workspace_side_view(s, &diff_view(s)).unwrap();
+        assert!(!mgr.open_side_view_beside(s, &agents_view(s)).unwrap());
+        assert!(!mgr.close_side_view_if(&agents_view(s)).unwrap());
+        let target = mgr
+            .state()
+            .workspaces
+            .into_iter()
+            .find(|w| w.id == ws_id)
+            .unwrap();
+        assert_eq!(target.side_view.as_deref(), Some(diff_view(s).as_str()));
     }
 
     #[test]
