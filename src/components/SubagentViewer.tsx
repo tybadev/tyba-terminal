@@ -437,14 +437,22 @@ function useSubagentContext(
   useEffect(() => {
     if (!agentId) return;
     let cancelled = false;
-    const load = () =>
+    // Um pedido por vez: git travado (NFS) não empilha chamadas.
+    let inflight = false;
+    const load = () => {
+      if (inflight) return;
+      inflight = true;
       void subagentContext(sessionId, agentId)
         .then((c) => {
           if (!cancelled) setCtx(c);
         })
         .catch(() => {
           if (!cancelled) setCtx(null);
+        })
+        .finally(() => {
+          inflight = false;
         });
+    };
     load();
     const timer = live ? window.setInterval(load, CONTEXT_POLL_MS) : null;
     return () => {
