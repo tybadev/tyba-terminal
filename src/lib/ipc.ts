@@ -2725,6 +2725,20 @@ export const agentsDrawerTab = (sessionId: SessionId, tab: DrawerTab) =>
 export const agentsDrawerPresence = (sessionId: SessionId, present: boolean) =>
   invoke<void>("agents_drawer_presence", { sessionId, present });
 
+/** Onde e com quê o subagente roda, pelo core (JSONL + git da pasta). */
+export interface SubagentContext {
+  model: string | null;
+  cwd: string | null;
+  folder: string | null;
+  is_worktree: boolean;
+  branch: string | null;
+  /** `null` na pasta do claude principal: ali a conta seria de todo mundo. */
+  changed_files: number | null;
+}
+
+export const subagentContext = (sessionId: SessionId, agentId: string) =>
+  invoke<SubagentContext>("subagent_context", { sessionId, agentId });
+
 export const subagentTranscript = (
   sessionId: SessionId,
   agentId: string,
