@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
@@ -6,6 +6,8 @@ import {
   ArrowsOutSimple,
   Check,
   Copy,
+  FolderSimple,
+  GitBranch,
   X,
 } from "@phosphor-icons/react";
 
@@ -15,11 +17,16 @@ import { LoadingState } from "./ui/loading";
 
 import type {
   SessionId,
+  SubagentContext,
   SubagentRun,
   SubagentSnapshot,
   TranscriptEntry,
 } from "@/lib/ipc";
-import { onSubagentTranscript, subagentTranscript } from "@/lib/ipc";
+import {
+  onSubagentTranscript,
+  subagentContext,
+  subagentTranscript,
+} from "@/lib/ipc";
 import { formatElapsed, runLabelKey } from "@/lib/agentTree";
 import { writeClipboardText } from "@/lib/clipboard";
 import { translateError } from "@/lib/errors";
@@ -414,6 +421,99 @@ export function SubagentTranscript({
   );
 }
 
+/** Pede ao core o contexto do subagente; enquanto ele roda, de novo a cada
+ *  poucos segundos (a branch e os arquivos mudam). Falha: sem chips. */
+const CONTEXT_POLL_MS = 5000;
+
+function useSubagentContext(
+  sessionId: SessionId,
+  agentId: string | null,
+  live: boolean,
+): SubagentContext | null {
+  const [ctx, setCtx] = useState<SubagentContext | null>(null);
+  useEffect(() => {
+    setCtx(null);
+  }, [sessionId, agentId]);
+  useEffect(() => {
+    if (!agentId) return;
+    let cancelled = false;
+    const load = () =>
+      void subagentContext(sessionId, agentId)
+        .then((c) => {
+          if (!cancelled) setCtx(c);
+        })
+        .catch(() => {
+          if (!cancelled) setCtx(null);
+        });
+    load();
+    const timer = live ? window.setInterval(load, CONTEXT_POLL_MS) : null;
+    return () => {
+      cancelled = true;
+      if (timer != null) window.clearInterval(timer);
+    };
+  }, [sessionId, agentId, live]);
+  return ctx;
+}
+
+function Chip({
+  label,
+  icon,
+  title,
+  children,
+}: {
+  label?: string;
+  icon?: ReactNode;
+  title?: string;
+  children: ReactNode;
+}) {
+  return (
+    <span
+      title={title}
+      className="inline-flex min-w-0 max-w-full items-center gap-[5px] rounded-[6px] px-2 py-[3px] text-tyba-text shadow-[inset_0_0_0_1px_var(--tyba-border)]"
+    >
+      {icon}
+      {label && <span className="shrink-0 text-tyba-text-faint">{label}</span>}
+      <span className="min-w-0 truncate">{children}</span>
+    </span>
+  );
+}
+
+/** "Onde e com quê": modelo, pasta ou worktree, branch e arquivos mudados. */
+function ContextRow({ ctx, live }: { ctx: SubagentContext; live: boolean }) {
+  const { t } = useTranslation();
+  if (!ctx.model && !ctx.folder && !ctx.branch && ctx.changed_files == null)
+    return null;
+  return (
+    <div className="flex shrink-0 flex-wrap gap-1.5 px-4 pt-2.5 text-[11px]">
+      {ctx.model && <Chip label={t("subagentCtxModel")}>{ctx.model}</Chip>}
+      {ctx.folder && (
+        <Chip
+          icon={<FolderSimple size={11} className="shrink-0" />}
+          label={t(ctx.is_worktree ? "subagentCtxWorktree" : "subagentCtxFolder")}
+          title={ctx.cwd ?? undefined}
+        >
+          {ctx.folder}
+        </Chip>
+      )}
+      {ctx.branch && (
+        <Chip
+          icon={<GitBranch size={11} className="shrink-0" />}
+          label={t("subagentCtxBranch")}
+        >
+          {ctx.branch}
+        </Chip>
+      )}
+      {ctx.changed_files != null && (
+        <Chip>
+          {t(live ? "subagentChangedFilesLive" : "subagentChangedFiles", {
+            count: ctx.changed_files,
+          })}
+        </Chip>
+      )}
+    </div>
+  );
+}
+
 const FILTERS: { id: StepFilter; key: string }[] = [
   { id: "all", key: "subagentFilterAll" },
   { id: "commands", key: "subagentFilterCommands" },
@@ -448,6 +548,7 @@ export function SubagentDetail({
   const now = useLiveClock(live);
   const loaded = useSubagentEntries(sessionId, run);
   const steps = useMemo(() => groupSteps(loaded.entries), [loaded.entries]);
+  const ctx = useSubagentContext(sessionId, run?.agent_id ?? null, live);
   const [filter, setFilter] = useState<StepFilter>("all");
   const [copied, setCopied] = useState(false);
   const result = run && !live ? (finalText(steps) ?? run.summary) : null;
@@ -522,6 +623,7 @@ export function SubagentDetail({
           <X size={13} />
         </button>
       </header>
+      {run && ctx && <ContextRow ctx={ctx} live={live} />}
       {run && (
         <div className="flex shrink-0 items-center gap-2 px-4 pb-1.5 pt-2.5 text-[10.5px] text-tyba-text-faint">
           <span>{t("subagentToolCount", { count: toolCount(steps) })}</span>
