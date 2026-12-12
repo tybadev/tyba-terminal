@@ -12,6 +12,7 @@
 pub mod agent_events;
 pub mod remote_agent;
 pub mod subagent_completion;
+pub mod subagent_context;
 pub mod subagent_transcript;
 pub mod transcript;
 

@@ -10299,6 +10299,36 @@ fn agents_drawer_presence(state: State<'_, AppState>, session_id: SessionId, pre
     state.subagents.set_drawer_presence(session_id, present);
 }
 
+/// Onde e com quê o subagente roda (linha de contexto do detalhe). A tela
+/// pede de novo a cada poucos segundos enquanto ele roda; o git tem prazo.
+#[tauri::command]
+async fn subagent_context(
+    app: AppHandle,
+    session_id: SessionId,
+    agent_id: String,
+) -> Result<status::subagent_context::SubagentContext, String> {
+    off_main(app, move |_app, state| {
+        let path = state
+            .subagents
+            .resolve_transcript_path(session_id, &agent_id)
+            .ok_or("subagente sem transcript disponível")?;
+        let (model, cwd) = status::subagent_context::transcript_context(&path);
+        let mut ctx = match cwd {
+            Some(cwd) => {
+                let parent = session_repo_context(&state, session_id).ok();
+                status::subagent_context::git_context(
+                    std::path::Path::new(&cwd),
+                    parent.as_ref().map(|p| p.path.as_path()),
+                )
+            }
+            None => Default::default(),
+        };
+        ctx.model = model;
+        Ok(ctx)
+    })
+    .await?
+}
+
 #[derive(serde::Serialize)]
 struct SubagentTranscript {
     entries: Vec<status::subagent_transcript::TranscriptEntry>,
@@ -15793,6 +15823,7 @@ pub fn run() {
             list_subagents,
             focus_subagent,
             subagent_transcript,
+            subagent_context,
             open_agents_panel,
             toggle_agent_queue,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
