@@ -93,7 +93,11 @@ pub struct PeerInfo {
     pub user_id: i64,
     pub stable_node_id: Option<String>,
     pub node_name: Option<String>,
+    /// Só as tags que passam no `clean_label`, para mostrar.
     pub tags: Vec<String>,
+    /// Se o par tem **alguma** tag, inclusive as que o `clean_label` tirou de
+    /// `tags`: a recusa de nó com tag (T4) olha este, nunca a lista limpa.
+    pub tagged: bool,
     pub shared: bool,
     pub addr: Option<SocketAddr>,
 }
@@ -106,6 +110,7 @@ impl PeerInfo {
             stable_node_id: label(&raw.stable_node_id),
             node_name: label(&raw.node_name),
             tags: raw.tags.iter().filter_map(|t| label(t)).collect(),
+            tagged: !raw.tags.is_empty(),
             shared: raw.shared,
             addr: raw.addr.parse().ok(),
         }
@@ -274,6 +279,19 @@ mod tests {
         assert_eq!(peer.stable_node_id, None);
         assert_eq!(peer.node_name.as_deref(), Some("ok-name"));
         assert_eq!(peer.tags, vec!["tag:ci"]);
+        assert!(peer.tagged);
+        // Só tags que o `clean_label` tira: a lista fica vazia, mas o par
+        // continua marcado como com tag.
+        let hidden = PeerInfo::from_raw(&RawPeer {
+            login: "a@x".into(),
+            user_id: 1,
+            stable_node_id: "n1".into(),
+            node_name: "x".into(),
+            tags: vec!["tag:\u{200b}ci".into()],
+            shared: false,
+            addr: "".into(),
+        });
+        assert!(hidden.tags.is_empty() && hidden.tagged);
         assert!(peer.shared);
         assert!(peer.addr.is_some());
         let me = SelfInfo::from_raw(&RawSelf {
