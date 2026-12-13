@@ -16,15 +16,17 @@
 //!
 //! **Permissão.** Pasta 0700 do próprio usuário (criada assim; se já existe,
 //! tem de ser dele e é fechada para 0700), arquivo 0600. Symlink no lugar da
-//! pasta ou do arquivo é recusado.
+//! pasta ou do arquivo é recusado; o arquivo é aberto sem seguir symlink e
+//! conferido pelo descritor aberto.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::Layout;
+use crate::tree::MAX_PANE_DEPTH;
 
 pub const FILE_NAME: &str = "registry.json";
 /// Versão do formato do arquivo. Versão desconhecida é erro: o registro não
@@ -41,7 +43,9 @@ pub enum StorageError {
     #[error("registro ilegível: {0}")]
     Format(#[from] serde_json::Error),
     #[error("registro em versão {0}, esta lê até {FORMAT_VERSION}")]
-    UnknownVersion(u32),
+    UnknownVersion(u64),
+    #[error("árvore de panes com {0} níveis, o teto é {MAX_PANE_DEPTH}")]
+    TooDeep(usize),
     #[error("registro inseguro: {0}")]
     Unsafe(String),
     /// Armazenamento de fora do crate (o SQLite do app na S1b).
@@ -99,11 +103,12 @@ pub struct FileStorage {
 }
 
 impl FileStorage {
-    /// Cria (0700) ou confere a pasta privada `dir`. Pastas acima dela têm
-    /// de existir.
+    /// Cria (0700) ou confere a pasta privada `dir` e apaga temporários
+    /// órfãos de gravação interrompida. Pastas acima dela têm de existir.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let dir = dir.into();
         create_private_dir(&dir)?;
+        remove_orphan_temps(&dir)?;
         Ok(Self { dir })
     }
 
@@ -115,38 +120,24 @@ impl FileStorage {
 impl Storage for FileStorage {
     fn load(&self) -> Result<Option<Layout>, StorageError> {
         let path = self.path();
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(bytes) = read_private_file(&path)? else {
+            return Ok(None);
         };
-        if !meta.is_file() {
-            return Err(StorageError::Unsafe(format!(
-                "{} não é um arquivo",
-                path.display()
-            )));
-        }
-        if meta.len() > MAX_FILE_BYTES {
-            return Err(StorageError::Unsafe(format!(
-                "{} tem {} bytes",
-                path.display(),
-                meta.len()
-            )));
-        }
-        let bytes = std::fs::read(&path)?;
         let version = serde_json::from_slice::<serde_json::Value>(&bytes)?
             .get("version")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as u32;
-        if version != FORMAT_VERSION {
+            .unwrap_or(0);
+        if version != u64::from(FORMAT_VERSION) {
             return Err(StorageError::UnknownVersion(version));
         }
         let mut layout = serde_json::from_slice::<FileIn>(&bytes)?.layout;
+        check_depth(&layout)?;
         layout.repair_refs();
         Ok(Some(layout))
     }
 
     fn save(&self, layout: &Layout) -> Result<(), StorageError> {
+        check_depth(layout)?;
         let bytes = serde_json::to_vec(&FileOut {
             version: FORMAT_VERSION,
             layout,
@@ -156,12 +147,111 @@ impl Storage for FileStorage {
     }
 }
 
-/// Grava em `<dir>/.registry.json.<pid>.<n>` (0600, `create_new`), `fsync`,
+/// Árvore acima do teto é erro claro, nunca layout vazio nem arquivo que
+/// não reabre.
+fn check_depth(layout: &Layout) -> Result<(), StorageError> {
+    match layout.max_pane_depth() {
+        depth if depth > MAX_PANE_DEPTH => Err(StorageError::TooDeep(depth)),
+        _ => Ok(()),
+    }
+}
+
+/// Lê o arquivo sem seguir symlink (`O_NOFOLLOW`; `O_NONBLOCK` para um FIFO
+/// no lugar não travar a abertura) e confere pelo descritor aberto: arquivo
+/// regular, do próprio usuário, até [`MAX_FILE_BYTES`]. `None` se não existe.
+fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(StorageError::Unsafe(format!(
+                "{} é um symlink",
+                path.display()
+            )))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(StorageError::Unsafe(format!(
+            "{} não é um arquivo",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `getuid` não falha nem mexe em memória.
+        if meta.uid() != unsafe { libc::getuid() } {
+            return Err(StorageError::Unsafe(format!(
+                "{} pertence a outro usuário",
+                path.display()
+            )));
+        }
+    }
+    let too_big = || {
+        StorageError::Unsafe(format!(
+            "{} passa de {MAX_FILE_BYTES} bytes",
+            path.display()
+        ))
+    };
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(too_big());
+    }
+    // O tamanho pode crescer entre o `fstat` e a leitura: o teto vale de novo.
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_big());
+    }
+    Ok(Some(bytes))
+}
+
+/// Prefixo e sufixo do temporário: `.registry.json.<uuid>.tmp`.
+const TEMP_SUFFIX: &str = ".tmp";
+
+fn temp_prefix() -> String {
+    format!(".{FILE_NAME}.")
+}
+
+/// O nome é um temporário nosso: prefixo, uuid e sufixo, nada mais.
+fn is_temp_name(name: &str) -> bool {
+    name.strip_prefix(&temp_prefix())
+        .and_then(|rest| rest.strip_suffix(TEMP_SUFFIX))
+        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+}
+
+/// Apaga temporários órfãos (gravação interrompida por queda): só arquivo
+/// regular e só no padrão do [`write_atomic`]; symlink, pasta e outro nome
+/// ficam.
+fn remove_orphan_temps(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let is_ours = entry.file_name().to_str().is_some_and(is_temp_name);
+        // `file_type` da entrada não segue symlink.
+        if is_ours && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Grava em `<dir>/.registry.json.<uuid>.tmp` (0600, `create_new`), `fsync`,
 /// `rename` por cima do arquivo e `fsync` da pasta.
 fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{FILE_NAME}.{}.{n}", std::process::id()));
+    let tmp = dir.join(format!(
+        "{}{}{TEMP_SUFFIX}",
+        temp_prefix(),
+        uuid::Uuid::new_v4().simple()
+    ));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -287,6 +377,139 @@ mod tests {
         ));
         std::fs::write(storage.path(), b"{nope").unwrap();
         assert!(matches!(storage.load(), Err(StorageError::Format(_))));
+    }
+
+    #[test]
+    fn version_beyond_u32_is_unknown_not_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FileStorage::open(tmp.path().join("reg")).unwrap();
+        // 2^32 + 1: truncado para u32 daria 1.
+        std::fs::write(
+            storage.path(),
+            br#"{"version":4294967297,"sessions":[],"active_session":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            storage.load(),
+            Err(StorageError::UnknownVersion(4294967297))
+        ));
+    }
+
+    #[test]
+    fn null_ratio_reads_as_half() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FileStorage::open(tmp.path().join("reg")).unwrap();
+        storage.save(&sample()).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(storage.path()).unwrap()).unwrap();
+        json["sessions"][0]["tabs"][0]["root"]["ratio"] = serde_json::Value::Null;
+        std::fs::write(storage.path(), serde_json::to_vec(&json).unwrap()).unwrap();
+        let back = storage.load().unwrap().unwrap();
+        let Some(crate::PaneNode::Split { ratio, .. }) = &back.sessions[0].tabs[0].root else {
+            panic!("split");
+        };
+        assert_eq!(*ratio, 0.5);
+    }
+
+    #[test]
+    fn tree_at_the_depth_cap_reopens_and_deeper_is_a_clear_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FileStorage::open(tmp.path().join("reg")).unwrap();
+        let mut layout = Layout::default();
+        let bottom = crate::layout::tests::deepest(&mut layout);
+        storage.save(&layout).unwrap();
+        let back = storage.load().unwrap().unwrap();
+        assert_eq!(back.max_pane_depth(), MAX_PANE_DEPTH);
+
+        // Um nível a mais, por fora do `split_pane`: a gravação recusa...
+        let mut deep = layout.clone();
+        deep.sessions[0].tabs[0]
+            .root
+            .as_mut()
+            .unwrap()
+            .split_leaf(bottom, crate::SplitKind::H, Uuid::new_v4())
+            .unwrap();
+        assert!(matches!(
+            storage.save(&deep),
+            Err(StorageError::TooDeep(d)) if d == MAX_PANE_DEPTH + 1
+        ));
+        // ...e um arquivo assim (escrito por fora) não abre vazio: dá erro.
+        let bytes = serde_json::to_vec(&FileOut {
+            version: FORMAT_VERSION,
+            layout: &deep,
+        })
+        .unwrap();
+        std::fs::write(storage.path(), bytes).unwrap();
+        assert!(matches!(storage.load(), Err(StorageError::TooDeep(_))));
+    }
+
+    #[test]
+    fn nan_ratio_round_trips_as_half() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FileStorage::open(tmp.path().join("reg")).unwrap();
+        let mut layout = sample();
+        if let Some(crate::PaneNode::Split { ratio, .. }) = layout.sessions[0].tabs[0].root.as_mut()
+        {
+            *ratio = f64::NAN;
+        }
+        storage.save(&layout).unwrap();
+        let back = storage.load().unwrap().unwrap();
+        let Some(crate::PaneNode::Split { ratio, .. }) = &back.sessions[0].tabs[0].root else {
+            panic!("split");
+        };
+        assert_eq!(*ratio, 0.5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_does_not_follow_symlinks_nor_hang_on_a_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.json");
+        std::fs::write(&target, br#"{"version":1,"sessions":[]}"#).unwrap();
+        let link = tmp.path().join("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            read_private_file(&link),
+            Err(StorageError::Unsafe(_))
+        ));
+        assert!(read_private_file(&target).unwrap().is_some());
+
+        let fifo = tmp.path().join("fifo.json");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c` é um caminho C válido até o fim da chamada.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            read_private_file(&fifo),
+            Err(StorageError::Unsafe(_))
+        ));
+    }
+
+    #[test]
+    fn open_removes_orphan_temps_of_its_own_pattern_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("reg");
+        FileStorage::open(&dir).unwrap();
+        let temp_name = || format!(".{FILE_NAME}.{}.tmp", Uuid::new_v4().simple());
+        let orphan = dir.join(temp_name());
+        std::fs::write(&orphan, b"{").unwrap();
+        let other = dir.join(format!(".{FILE_NAME}.bak"));
+        std::fs::write(&other, b"{").unwrap();
+        let folder = dir.join(temp_name());
+        std::fs::create_dir(&folder).unwrap();
+        #[cfg(unix)]
+        let link = {
+            let target = tmp.path().join("target");
+            std::fs::write(&target, b"x").unwrap();
+            let link = dir.join(temp_name());
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            link
+        };
+        FileStorage::open(&dir).unwrap();
+        assert!(!orphan.exists());
+        assert!(other.exists());
+        assert!(folder.is_dir());
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(&link).is_ok());
     }
 
     #[test]

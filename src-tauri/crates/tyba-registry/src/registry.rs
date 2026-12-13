@@ -46,16 +46,16 @@ impl Registry {
         f(&self.lock.read())
     }
 
-    /// Muda o layout e grava. Com erro da mudança nada é gravado e a geração
-    /// não sobe; as operações do [`Layout`] conferem tudo antes de mexer.
-    /// A gravação acontece ainda sob o lock: duas mudanças seguidas chegam
-    /// ao disco na ordem em que aconteceram.
+    /// Muda o layout e grava. `f` trabalha numa cópia: com erro dela (mesmo
+    /// depois de já ter mexido) a memória fica como estava, nada é gravado e
+    /// a geração não sobe. A gravação acontece ainda sob o lock: duas
+    /// mudanças seguidas chegam ao disco na ordem em que aconteceram.
     pub fn update<R>(
         &self,
         f: impl FnOnce(&mut Layout) -> Result<R, RegistryError>,
     ) -> Result<R, RegistryError> {
         let mut layout = self.lock.write();
-        let out = f(&mut layout)?;
+        let out = Self::apply(&mut layout, f)?;
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.save_locked(&layout)?;
         Ok(out)
@@ -67,8 +67,19 @@ impl Registry {
         f: impl FnOnce(&mut Layout) -> Result<R, RegistryError>,
     ) -> Result<R, RegistryError> {
         let mut layout = self.lock.write();
-        let out = f(&mut layout)?;
+        let out = Self::apply(&mut layout, f)?;
         self.generation.fetch_add(1, Ordering::SeqCst);
+        Ok(out)
+    }
+
+    /// Roda `f` numa cópia e só troca o layout se ela deu certo.
+    fn apply<R>(
+        layout: &mut Layout,
+        f: impl FnOnce(&mut Layout) -> Result<R, RegistryError>,
+    ) -> Result<R, RegistryError> {
+        let mut next = layout.clone();
+        let out = f(&mut next)?;
+        *layout = next;
         Ok(out)
     }
 
@@ -166,6 +177,29 @@ mod tests {
         assert!(matches!(err, Err(RegistryError::TabNotFound(_))));
         assert_eq!(reg.snapshot().0, 0);
         assert!(mem.saved().is_none());
+    }
+
+    #[test]
+    fn update_that_changes_then_fails_leaves_memory_untouched() {
+        let mem = Arc::new(MemoryStorage::default());
+        let reg = Registry::open(Box::new(Shared(mem.clone())), fake_redact()).unwrap();
+        let s = reg
+            .update(|l| l.create_session("dev", None, Uuid::new_v4(), Tag::default()))
+            .unwrap();
+        let before = reg.snapshot();
+        let saved = mem.saved();
+        let err = reg.update(|l| {
+            l.rename_session(s, "outro")?;
+            l.close_tab(Uuid::new_v4())
+        });
+        assert!(matches!(err, Err(RegistryError::TabNotFound(_))));
+        let err = reg.update_unsaved(|l| {
+            l.rename_session(s, "outro")?;
+            l.close_tab(Uuid::new_v4())
+        });
+        assert!(matches!(err, Err(RegistryError::TabNotFound(_))));
+        assert_eq!(reg.snapshot(), before);
+        assert_eq!(mem.saved(), saved);
     }
 
     #[test]

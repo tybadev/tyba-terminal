@@ -52,6 +52,10 @@ pub enum RegistryError {
     PtyAlreadyBound(PtyId),
     #[error("processo sem pane: {0}")]
     PtyNotVisible(PtyId),
+    #[error("a árvore de panes já tem {max} níveis: {0}", max = tree::MAX_PANE_DEPTH)]
+    TooDeep(PaneId),
+    #[error("proporção inválida: {0}")]
+    InvalidRatio(f64),
     #[error(transparent)]
     Storage(#[from] StorageError),
 }

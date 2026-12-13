@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::tree::{PaneNode, SplitKind, MAX_RATIO, MIN_RATIO};
+use crate::tree::{PaneNode, SplitKind, MAX_PANE_DEPTH, MAX_RATIO, MIN_RATIO};
 use crate::{history, PaneId, PtyId, RegistryError, SessionId, TabId};
 
 pub const DEFAULT_SIDE_RATIO: f64 = 0.5;
@@ -178,6 +178,16 @@ impl Layout {
     pub fn session_short_ids(&self) -> Vec<String> {
         let ids: Vec<String> = self.sessions.iter().map(|s| s.id.to_string()).collect();
         crate::short_id::short_ids(&ids.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    /// A árvore de panes mais funda entre todas as abas (0 sem nenhuma).
+    pub fn max_pane_depth(&self) -> usize {
+        self.sessions
+            .iter()
+            .flat_map(|s| s.tabs.iter())
+            .filter_map(|t| t.root.as_ref().map(PaneNode::depth))
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn locate_pty(&self, pty: PtyId) -> Option<Place> {
@@ -358,7 +368,8 @@ impl Layout {
     // ---- panes ----
 
     /// Divide `pane` com um PTY novo ao lado; a fileira se reparte por igual
-    /// e o foco vai para o pane novo.
+    /// e o foco vai para o pane novo. Recusa (`TooDeep`) o split que passaria
+    /// a árvore de [`MAX_PANE_DEPTH`] níveis.
     pub fn split_pane(
         &mut self,
         pane: PaneId,
@@ -372,6 +383,9 @@ impl Layout {
         let session = &mut self.sessions[si];
         let tab = &mut session.tabs[ti];
         let root = tab.root.as_mut().ok_or(RegistryError::PaneNotFound(pane))?;
+        if root.leaf_depth(pane).is_some_and(|d| d >= MAX_PANE_DEPTH) {
+            return Err(RegistryError::TooDeep(pane));
+        }
         let new_pane = root
             .split_leaf(pane, kind, pty)
             .ok_or(RegistryError::PaneNotFound(pane))?;
@@ -435,16 +449,24 @@ impl Layout {
         Ok(())
     }
 
-    /// O ratio do split `split` (arrastar o divisor).
+    /// O ratio do split `split` (arrastar o divisor). NaN e infinito são
+    /// recusados (`InvalidRatio`).
     pub fn set_split_ratio(&mut self, split: PaneId, ratio: f64) -> Result<(), RegistryError> {
+        if !ratio.is_finite() {
+            return Err(RegistryError::InvalidRatio(ratio));
+        }
         self.any_root(|r| r.set_ratio(split, ratio))
             .then_some(())
             .ok_or(RegistryError::NotASplit(split))
     }
 
     /// O pane passa a ocupar `share` (0.1–0.9) do split em volta dele. Pane
-    /// sozinho na aba não tem o que dividir: `NotASplit`.
+    /// sozinho na aba não tem o que dividir: `NotASplit`. NaN e infinito são
+    /// recusados (`InvalidRatio`).
     pub fn set_pane_share(&mut self, pane: PaneId, share: f64) -> Result<(), RegistryError> {
+        if !share.is_finite() {
+            return Err(RegistryError::InvalidRatio(share));
+        }
         self.any_root(|r| r.set_share(pane, share))
             .then_some(())
             .ok_or(RegistryError::NotASplit(pane))
@@ -552,8 +574,9 @@ impl Layout {
     }
 
     /// Tira os panes de PTY que não voltou. Aba de terminal sem pane some;
-    /// a sessão fica, mesmo vazia (como no boot do app). Foco que apontava
-    /// para o que saiu cai no primeiro que ficou.
+    /// a sessão fica, mesmo vazia, menos a de Docker, que some sem aba (como
+    /// no boot do app, `rows_to_workspaces`). Foco que apontava para o que
+    /// saiu cai no primeiro que ficou.
     pub fn prune_ptys(&mut self, valid: &HashSet<PtyId>) {
         for session in self.sessions.iter_mut() {
             session.tabs.retain_mut(|tab| {
@@ -570,6 +593,8 @@ impl Layout {
                 true
             });
         }
+        self.sessions
+            .retain(|s| s.kind != SessionKind::Docker || !s.tabs.is_empty());
         self.repair_refs();
     }
 
@@ -595,7 +620,14 @@ impl Layout {
                         if !tab.active_pane.is_some_and(|p| root.is_leaf(p)) {
                             tab.active_pane = Some(root.first_leaf());
                         }
-                        if !tab.zoomed.is_some_and(|p| root.is_leaf(p)) {
+                        // Como o `restore_zoom` do app: só vale num split e
+                        // no pane ativo.
+                        let fits = |p: PaneId| {
+                            matches!(root, PaneNode::Split { .. })
+                                && root.is_leaf(p)
+                                && tab.active_pane == Some(p)
+                        };
+                        if !tab.zoomed.is_some_and(fits) {
                             tab.zoomed = None;
                         }
                     }
@@ -616,7 +648,7 @@ impl Layout {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn pty() -> PtyId {
@@ -820,6 +852,81 @@ mod tests {
         assert_eq!(l.locate_pty(reborn).map(|x| x.1), Some(tab));
         assert!(l.session(dead_session).unwrap().tabs.is_empty());
         assert_eq!(l.session(dead_session).unwrap().active_tab, None);
+    }
+
+    #[test]
+    fn prune_drops_docker_session_left_without_tabs() {
+        let mut l = Layout::default();
+        let (user, _) = one(&mut l);
+        let (docker, _) = one(&mut l);
+        l.sessions[1].kind = SessionKind::Docker;
+        l.prune_ptys(&HashSet::new());
+        assert!(l.session(user).is_some());
+        assert!(l.session(docker).is_none());
+        assert_eq!(l.active_session, Some(user));
+    }
+
+    #[test]
+    fn repair_keeps_zoom_only_on_the_active_pane_of_a_split() {
+        let mut l = Layout::default();
+        let (_, p0) = one(&mut l);
+        let (_, _, pane0) = l.locate_pty(p0).unwrap();
+        // Aba de um pane só: não há o que maximizar.
+        l.sessions[0].tabs[0].zoomed = Some(pane0);
+        l.repair_refs();
+        assert_eq!(l.sessions[0].tabs[0].zoomed, None);
+        // Split com o foco no pane novo: zoom no outro cai.
+        let pane1 = l.split_pane(pane0, SplitKind::V, pty()).unwrap();
+        l.sessions[0].tabs[0].zoomed = Some(pane0);
+        l.repair_refs();
+        assert_eq!(l.sessions[0].tabs[0].zoomed, None);
+        l.sessions[0].tabs[0].zoomed = Some(pane1);
+        l.repair_refs();
+        assert_eq!(l.sessions[0].tabs[0].zoomed, Some(pane1));
+    }
+
+    /// Uma aba com `MAX_PANE_DEPTH` níveis de split; devolve a folha do fundo.
+    pub(crate) fn deepest(l: &mut Layout) -> PaneId {
+        let (_, p0) = one(l);
+        let (_, _, mut pane) = l.locate_pty(p0).unwrap();
+        for _ in 1..MAX_PANE_DEPTH {
+            pane = l.split_pane(pane, SplitKind::V, pty()).unwrap();
+        }
+        pane
+    }
+
+    #[test]
+    fn split_stops_at_the_depth_cap() {
+        let mut l = Layout::default();
+        let pane = deepest(&mut l);
+        assert_eq!(l.max_pane_depth(), MAX_PANE_DEPTH);
+        let before = l.clone();
+        assert!(matches!(
+            l.split_pane(pane, SplitKind::H, pty()),
+            Err(RegistryError::TooDeep(p)) if p == pane
+        ));
+        assert_eq!(l, before);
+    }
+
+    #[test]
+    fn non_finite_ratio_and_share_are_refused() {
+        let mut l = Layout::default();
+        let (_, p0) = one(&mut l);
+        let (_, _, pane) = l.locate_pty(p0).unwrap();
+        let new = l.split_pane(pane, SplitKind::H, pty()).unwrap();
+        let split = l.sessions[0].tabs[0].root.as_ref().unwrap().id();
+        let before = l.clone();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                l.set_split_ratio(split, bad),
+                Err(RegistryError::InvalidRatio(_))
+            ));
+            assert!(matches!(
+                l.set_pane_share(new, bad),
+                Err(RegistryError::InvalidRatio(_))
+            ));
+        }
+        assert_eq!(l, before);
     }
 
     #[test]

@@ -12,6 +12,25 @@ use crate::{PaneId, PtyId};
 
 pub const MIN_RATIO: f64 = 0.1;
 pub const MAX_RATIO: f64 = 0.9;
+/// Teto de níveis da árvore (folha sozinha = 1). O `serde_json` lê com
+/// limite de recursão 128; sem teto na escrita, um laço de splits gravaria
+/// um arquivo que nunca mais abre.
+pub const MAX_PANE_DEPTH: usize = 32;
+
+/// Ratio vindo de fora para dentro da faixa; NaN e infinito viram 0.5.
+fn clamp_ratio(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(MIN_RATIO, MAX_RATIO)
+    } else {
+        0.5
+    }
+}
+
+/// `ratio: null` (o que o `serde_json` grava para NaN) lê como 0.5, como o
+/// `row.ratio.unwrap_or(0.5)` do app.
+fn ratio_or_half<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(0.5))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,6 +49,7 @@ pub enum PaneNode {
     Split {
         id: PaneId,
         split: SplitKind,
+        #[serde(deserialize_with = "ratio_or_half")]
         ratio: f64,
         first: Box<PaneNode>,
         second: Box<PaneNode>,
@@ -63,6 +83,25 @@ impl PaneNode {
             PaneNode::Split {
                 id, first, second, ..
             } => *id == pane || first.contains(pane) || second.contains(pane),
+        }
+    }
+
+    /// Níveis da árvore: folha sozinha = 1.
+    pub fn depth(&self) -> usize {
+        match self {
+            PaneNode::Leaf { .. } => 1,
+            PaneNode::Split { first, second, .. } => 1 + first.depth().max(second.depth()),
+        }
+    }
+
+    /// Em que nível está a folha `pane` (a raiz é o nível 1).
+    pub fn leaf_depth(&self, pane: PaneId) -> Option<usize> {
+        match self {
+            PaneNode::Leaf { id, .. } => (*id == pane).then_some(1),
+            PaneNode::Split { first, second, .. } => first
+                .leaf_depth(pane)
+                .or_else(|| second.leaf_depth(pane))
+                .map(|d| d + 1),
         }
     }
 
@@ -234,7 +273,7 @@ impl PaneNode {
                 ..
             } => {
                 if *id == target {
-                    *ratio = value.clamp(MIN_RATIO, MAX_RATIO);
+                    *ratio = clamp_ratio(value);
                     true
                 } else {
                     first.set_ratio(target, value) || second.set_ratio(target, value)
@@ -255,10 +294,10 @@ impl PaneNode {
                 ..
             } => {
                 if first.id() == target {
-                    *ratio = share.clamp(MIN_RATIO, MAX_RATIO);
+                    *ratio = clamp_ratio(share);
                     true
                 } else if second.id() == target {
-                    *ratio = (1.0 - share).clamp(MIN_RATIO, MAX_RATIO);
+                    *ratio = clamp_ratio(1.0 - share);
                     true
                 } else {
                     first.set_share(target, share) || second.set_share(target, share)
@@ -332,11 +371,7 @@ impl PaneNode {
             ..
         } = self
         {
-            *ratio = if ratio.is_finite() {
-                ratio.clamp(MIN_RATIO, MAX_RATIO)
-            } else {
-                0.5
-            };
+            *ratio = clamp_ratio(*ratio);
             first.clamp_ratios();
             second.clamp_ratios();
         }
