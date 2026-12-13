@@ -1216,6 +1216,31 @@ mod tests {
         assert_eq!(mgr.state_for_window("dois").active_workspace, Some(first));
     }
 
+    /// Gate da S3a: outro cliente fecha a sessão que a janela da vez
+    /// mostrava: ela vai à vizinha (a seguinte), a mesma regra das outras
+    /// janelas — nem a primeira, nem a ativa do outro cliente.
+    #[test]
+    fn a_session_closed_by_another_client_moves_the_current_window_to_the_neighbor() {
+        let daemon = Daemon::start(true);
+        let (_store, mut valid, mgr) = booted(&daemon);
+        let first = mgr.state().workspaces[0].id;
+        let (b, c) = (Uuid::new_v4(), Uuid::new_v4());
+        let second = mgr.create_workspace("b", None, b).unwrap();
+        let third = mgr.create_workspace("c", None, c).unwrap();
+        valid.extend([b, c]);
+        mgr.activate_workspace_in("um", second).unwrap();
+
+        let version = change_from_outside(&daemon, |layout| {
+            layout.sessions.retain(|s| s.id != second);
+            layout.active_session = Some(first);
+        });
+        assert!(mgr
+            .refresh_from_daemon_registry(Some(version), &valid)
+            .unwrap());
+        assert_eq!(mgr.state().active_workspace, Some(third));
+        assert_eq!(mgr.state_for_window("um").active_workspace, Some(third));
+    }
+
     /// Os `Get` que a releitura de `mgr` fez.
     fn rereads(mgr: &LayoutManager) -> u64 {
         mgr.target

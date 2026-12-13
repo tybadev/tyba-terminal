@@ -818,20 +818,16 @@ fn emit_layout(app: &AppHandle, state: &State<'_, AppState>) {
     release_docker_screen_sessions(state, &snapshot);
     // O `tyba events` fica sabendo junto com a tela.
     cli::events::hub().layout_changed(generation, &snapshot, || state.sessions.list());
-    emit_layout_to_windows(app, &state.layout, &snapshot);
+    emit_layout_to_windows(app, &state.layout);
     let _ = state.repo_reconcile.send(());
 }
 
 /// O layout a cada janela, com a sessão ativa **dela** (S3): `emit_to` a
-/// janela, e o front ouve só o da própria janela.
-fn emit_layout_to_windows(
-    app: &AppHandle,
-    layout: &layout::LayoutManager,
-    snapshot: &layout::LayoutState,
-) {
-    for label in app.webview_windows().into_keys() {
-        let mut view = snapshot.clone();
-        view.active_workspace = layout.active_for_window(&label, snapshot);
+/// janela, e o front ouve só o da própria janela. O estado é lido agora, sob
+/// o lock das janelas (nunca um retrato anterior: gate da S3a).
+fn emit_layout_to_windows(app: &AppHandle, layout: &layout::LayoutManager) {
+    let labels = app.webview_windows().into_keys();
+    for (label, view) in layout.states_for_windows(labels) {
         let _ = app.emit_to(
             tauri::EventTarget::webview_window(label),
             layout::EVENT_CHANGED,
@@ -840,19 +836,56 @@ fn emit_layout_to_windows(
     }
 }
 
-/// A janela ganhou foco: vira a janela da vez e o layout passa a ter a
-/// sessão ativa dela (S3). Fora da main thread: com o registro no daemon, a
-/// troca de sessão ativa espera a gravação.
-fn follow_window_focus(app: &AppHandle, label: String) {
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        match state.layout.window_focused(&label) {
-            Ok(true) => emit_layout(&app, &state),
-            Ok(false) => {}
-            Err(e) => eprintln!("[tyba] sessão ativa da janela: {e}"),
-        }
+/// O que acontece com uma janela e mexe na sessão ativa dela (S3).
+enum WindowSignal {
+    Focused(String),
+    Destroyed(String),
+}
+
+/// Foco e fechamento de janela vão a uma fila só, tratada em ordem por uma
+/// thread (gate da S3a): dois focos seguidos nunca se cruzam, e o
+/// fechamento nunca passa à frente de um foco da mesma janela. Fora da main
+/// thread: com o registro no daemon, a troca de sessão ativa espera a
+/// gravação.
+fn follow_window(app: &AppHandle, signal: WindowSignal) {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<WindowSignal>> =
+        std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = app.clone();
+        std::thread::Builder::new()
+            .name("tyba-window-focus".into())
+            .spawn(move || {
+                for signal in rx {
+                    on_window_signal(&app, signal);
+                }
+            })
+            .expect("failed to spawn window focus thread");
+        tx
     });
+    let _ = queue.send(signal);
+}
+
+fn on_window_signal(app: &AppHandle, signal: WindowSignal) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    match signal {
+        WindowSignal::Focused(label) => match state.layout.window_focused(&label) {
+            Ok(true) => emit_layout(app, &state),
+            // Sem troca, a janela que ganhou foco recebe o layout dela do
+            // mesmo jeito (gate da S3a).
+            Ok(false) => {
+                let _ = app.emit_to(
+                    tauri::EventTarget::webview_window(label.as_str()),
+                    layout::EVENT_CHANGED,
+                    state.layout.state_for_window(&label),
+                );
+            }
+            Err(e) => eprintln!("[tyba] sessão ativa da janela: {e}"),
+        },
+        WindowSignal::Destroyed(label) => state.layout.window_closed(&label),
+    }
 }
 
 fn dispose_shells(state: &State<'_, AppState>, ids: &[SessionId]) {
@@ -4686,9 +4719,12 @@ async fn open_git_panel(app: AppHandle, id: SessionId) -> Result<(), String> {
 #[tauri::command]
 fn open_docker_panel(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: SessionId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     if state.sessions.get(id).is_none() {
         return Err(format!("sessão não encontrada: {id}"));
     }
@@ -4706,9 +4742,12 @@ fn open_docker_panel(
 #[tauri::command]
 fn open_history_panel(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: SessionId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     if state.sessions.get(id).is_none() {
         return Err(format!("sessão não encontrada: {id}"));
     }
@@ -7665,7 +7704,7 @@ async fn apply_launch_config(
                 .layout
                 .activate_workspace(ws)
                 .map_err(|e| e.to_string())?;
-            emit_layout_to_windows(&app, &state.layout, &state.layout.state());
+            emit_layout_to_windows(&app, &state.layout);
             return Ok(AppliedLaunchConfig {
                 workspace_id: ws,
                 reused: true,
@@ -7777,7 +7816,7 @@ async fn apply_launch_config(
         .insert_workspace(workspace)
         .map_err(|e| e.to_string())?;
 
-    emit_layout_to_windows(&app, &state.layout, &state.layout.state());
+    emit_layout_to_windows(&app, &state.layout);
     for prefill in prefills {
         let _ = app.emit(launch_config::EVENT_PREFILL, prefill);
     }
@@ -7792,6 +7831,7 @@ async fn apply_launch_config(
 #[tauri::command]
 fn create_workspace(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     name: String,
     repo_root: Option<String>,
@@ -7800,6 +7840,8 @@ fn create_workspace(
     // separadas faz a sidebar piscar entre os estados intermediários.
     #[allow(unused_variables)] tag: Option<WorkspaceTag>,
 ) -> Result<layout::WorkspaceId, String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     let repo_root = repo_root.map(|r| {
         let expanded = session::expand_home(std::path::Path::new(&r));
         // Sem o prefixo verbatim (`\\?\`) que o canonicalize adiciona no Windows:
@@ -7876,10 +7918,13 @@ fn activate_workspace(
 #[tauri::command]
 fn create_tab(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     session_id: SessionId,
     workspace_id: Option<layout::WorkspaceId>,
 ) -> Result<layout::TabId, String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     let id = state
         .layout
         .create_tab(session_id, workspace_id)
@@ -8295,7 +8340,14 @@ async fn prompt_queue_clear(app: AppHandle, id: SessionId) {
 /// Fatia 5: o "Ir" do card de pedido — workspace, aba e pane da sessão. Só
 /// por clique; o foco da janela nunca troca de pane sozinho.
 #[tauri::command]
-fn focus_session(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> Result<(), String> {
+fn focus_session(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    id: SessionId,
+) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     if state.layout.focus_session(id).map_err(|e| e.to_string())? {
         emit_layout(&app, &state);
     }
@@ -8305,9 +8357,12 @@ fn focus_session(app: AppHandle, state: State<'_, AppState>, id: SessionId) -> R
 #[tauri::command]
 fn activate_tab(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: layout::TabId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     state.layout.activate_tab(id).map_err(|e| e.to_string())?;
     emit_layout(&app, &state);
     Ok(())
@@ -8328,9 +8383,12 @@ fn move_tab(
 #[tauri::command]
 fn open_session_in_tab(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     session_id: SessionId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     state
         .layout
         .open_session(session_id)
@@ -8342,11 +8400,14 @@ fn open_session_in_tab(
 #[tauri::command]
 fn split_pane(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     pane_id: layout::PaneId,
     kind: layout::SplitKind,
     session_id: SessionId,
 ) -> Result<layout::PaneId, String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     let id = state
         .layout
         .split_pane(pane_id, kind, session_id)
@@ -8383,9 +8444,12 @@ fn close_pane_now(
 #[tauri::command]
 fn focus_pane(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     pane_id: layout::PaneId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     state
         .layout
         .focus_pane(pane_id)
@@ -8454,12 +8518,15 @@ fn swap_pane_with_neighbor(
 #[tauri::command]
 fn move_pane(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     pane_id: layout::PaneId,
     anchor_id: layout::PaneId,
     side: layout::arrange::Direction,
     share: Option<f64>,
 ) -> Result<(), crate::error::AppError> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     state
         .layout
         .move_pane(pane_id, anchor_id, side, share)
@@ -9885,7 +9952,14 @@ fn open_notification_settings_blocking() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_view_tab(app: AppHandle, state: State<'_, AppState>, view: String) -> Result<(), String> {
+fn open_view_tab(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    view: String,
+) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     if view != layout::VIEW_SETTINGS
         && view != layout::VIEW_WORKSPACE
         && view != layout::VIEW_CONNECTIONS
@@ -9936,9 +10010,12 @@ fn docker_compose_runs(
 #[tauri::command]
 fn docker_open_project(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     project: String,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     let info = state
         .docker
         .project_info(&project)
@@ -10432,7 +10509,13 @@ fn dismiss_shell_resume_offer(app: AppHandle, state: State<'_, AppState>, id: Se
 
 /// Abre ou fecha a fila de agentes no workspace ativo.
 #[tauri::command]
-fn toggle_agent_queue(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn toggle_agent_queue(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     state
         .layout
         .toggle_agent_queue()
@@ -10444,9 +10527,12 @@ fn toggle_agent_queue(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
 #[tauri::command]
 fn open_agents_panel(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: SessionId,
 ) -> Result<(), String> {
+    // A mudança de sessão ativa vale para esta janela (S3, gate da S3a).
+    let _in_window = layout::in_window(window.label());
     let previous = session_side_view(&state, id);
     state
         .layout
@@ -14695,7 +14781,7 @@ fn run_boot(
     if let Some(failure) = boot.failure() {
         let _ = app.emit(boot::EVENT_FAILED, failure);
     }
-    emit_layout_to_windows(&app, &layout, &layout.state());
+    emit_layout_to_windows(&app, &layout);
     let _ = app.emit(boot::EVENT_READY, ());
     let _ = reconcile.send(());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -15421,12 +15507,18 @@ pub fn run() {
             if matches!(event, tauri::WindowEvent::Focused(true))
                 && window.try_state::<AppState>().is_some()
             {
-                follow_window_focus(window.app_handle(), window.label().to_string());
+                follow_window(
+                    window.app_handle(),
+                    WindowSignal::Focused(window.label().to_string()),
+                );
             }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 if let Some(state) = window.try_state::<AppState>() {
                     state.pty_pool.drop_window_attachers(window.label());
-                    state.layout.window_closed(window.label());
+                    follow_window(
+                        window.app_handle(),
+                        WindowSignal::Destroyed(window.label().to_string()),
+                    );
                 }
             }
         })
