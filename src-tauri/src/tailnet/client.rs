@@ -474,11 +474,13 @@ mod tests {
     #[test]
     fn take_fds_never_reads_past_the_returned_control() {
         // Um cabeçalho que diz 12 descritores num controle com espaço para 1:
-        // o que o macOS devolve com MSG_CTRUNC.
+        // o que o macOS devolve com MSG_CTRUNC. O controle tem o tamanho
+        // exato que o kernel devolve em `msg_controllen` (CMSG_LEN, sem o
+        // enchimento do CMSG_SPACE, que no Linux viraria um fd 0 falso).
         // SAFETY: contas puras.
         let (one, full) = unsafe {
             (
-                libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize,
+                libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize,
                 libc::CMSG_LEN((12 * std::mem::size_of::<RawFd>()) as u32),
             )
         };

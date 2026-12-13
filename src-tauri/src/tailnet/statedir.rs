@@ -88,7 +88,11 @@ fn lock(dir: &OwnedFd) -> Result<OwnedFd, String> {
     let st = rfs::fstat(&fd).map_err(|_| "state_dir".to_string())?;
     // SAFETY: geteuid não tem pré-condição nem falha.
     let me = unsafe { libc::geteuid() };
-    if st.st_uid != me || (st.st_mode as u32) & libc::S_IFMT as u32 != libc::S_IFREG as u32 {
+    // `st_mode`/`S_IFMT` são u16 no macOS e u32 no Linux: o cast é necessário
+    // num e redundante no outro.
+    #[allow(clippy::unnecessary_cast)]
+    let regular = (st.st_mode as u32) & (libc::S_IFMT as u32) == libc::S_IFREG as u32;
+    if st.st_uid != me || !regular {
         return Err("state_dir".into());
     }
     match rfs::flock(&fd, rfs::FlockOperation::NonBlockingLockExclusive) {
