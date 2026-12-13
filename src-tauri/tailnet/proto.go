@@ -8,7 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/netip"
 	"net/url"
+	"reflect"
+	"strings"
+	"time"
+	"unicode/utf8"
 )
 
 // protoVersion is the version of the local protocol with the core. The first
@@ -41,6 +46,12 @@ const (
 	errWhoIsFailed      = "whois_failed"
 	errLogoutFailed     = "logout_failed"
 	errInternal         = "internal"
+	errNotRunning       = "not_running"
+	errNotTailnet       = "not_tailnet"
+	errNotNeedsLogin    = "not_needs_login"
+	errLoginFailed      = "login_failed"
+	// errResponseTooLarge replaces a response that would not fit in maxFrame.
+	errResponseTooLarge = "response_too_large"
 )
 
 // protoError is a fatal protocol error carrying its code.
@@ -102,6 +113,9 @@ type Status struct {
 	Self  *Self  `json:"self,omitempty"`
 	// authURL goes out only through login-url.
 	authURL string
+	// magicDNSSuffix is the tailnet's MagicDNS suffix (no dots at the ends),
+	// used to check dial names. Empty before login.
+	magicDNSSuffix string
 }
 
 // Self identifies this node and its owner once logged in.
@@ -111,6 +125,66 @@ type Self struct {
 	StableNodeID string   `json:"stable_node_id"`
 	DNSName      string   `json:"dns_name"`
 	IPs          []string `json:"ips"`
+	// KeyExpiry is when the node key expires (then the state goes back to
+	// NeedsLogin). null when the key does not expire.
+	KeyExpiry *time.Time `json:"key_expiry"`
+}
+
+// Caps on text that comes from the tailnet (WhoIs, status), so an event or
+// response always fits in maxFrame: each string at most maxTextField bytes
+// once JSON-encoded (an escape like \u0001 counts 6), at most maxTags tags.
+// 4 peer fields + 32 tags of 258 bytes is under 10 KiB.
+const (
+	maxTextField = 256
+	maxTags      = 32
+)
+
+// clampText cuts s, at a rune start, until its JSON encoding (without the
+// quotes) fits in maxTextField bytes.
+func clampText(s string) string {
+	if len(s) > maxTextField {
+		s = cutAt(s, maxTextField)
+	}
+	for {
+		b, _ := json.Marshal(s)
+		over := len(b) - 2 - maxTextField
+		if over <= 0 {
+			return s
+		}
+		// Each byte encodes to at most 6, so this never cuts too much.
+		s = cutAt(s, len(s)-(over+5)/6)
+	}
+}
+
+// cutAt returns s[:n], moved back to a rune start.
+func cutAt(s string, n int) string {
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// clampPeer clamps every text field of p and keeps at most maxTags tags.
+func clampPeer(p *Peer) {
+	p.Login = clampText(p.Login)
+	p.StableNodeID = clampText(p.StableNodeID)
+	p.NodeName = clampText(p.NodeName)
+	p.Addr = clampText(p.Addr)
+	if len(p.Tags) > maxTags {
+		p.Tags = p.Tags[:maxTags]
+	}
+	for i, t := range p.Tags {
+		p.Tags[i] = clampText(t)
+	}
+}
+
+func clampSelf(s *Self) {
+	s.Login = clampText(s.Login)
+	s.StableNodeID = clampText(s.StableNodeID)
+	s.DNSName = clampText(s.DNSName)
+	if len(s.IPs) > maxTags {
+		s.IPs = s.IPs[:maxTags]
+	}
 }
 
 // readFrame reads one length-prefixed frame: 4 bytes big-endian length, then
@@ -151,9 +225,51 @@ func encodeFrame(v any) ([]byte, error) {
 	return append(out, body...), nil
 }
 
-// decodeRequest parses one request strictly: one JSON object, no unknown
-// fields, nothing after it, id >= 1.
+// requestKeys are the exact JSON keys of request, from its struct tags.
+var requestKeys = func() map[string]bool {
+	m := map[string]bool{}
+	t := reflect.TypeOf(request{})
+	for i := 0; i < t.NumField(); i++ {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		m[name] = true
+	}
+	return m
+}()
+
+// checkKeys walks the top-level object and refuses a duplicated key or one
+// that is not exactly a request key: encoding/json keeps the last duplicate
+// and matches keys without case, so DisallowUnknownFields alone lets
+// {"op":"a","OP":"b"} through.
+func checkKeys(b []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return protoError(errBadFrame)
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return protoError(errBadFrame)
+		}
+		k, ok := t.(string)
+		if !ok || !requestKeys[k] || seen[k] {
+			return protoError(errBadFrame)
+		}
+		seen[k] = true
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return protoError(errBadFrame)
+		}
+	}
+	return nil
+}
+
+// decodeRequest parses one request strictly: one JSON object, only exact
+// request keys, each once, nothing after it, id >= 1.
 func decodeRequest(b []byte) (request, error) {
+	if err := checkKeys(b); err != nil {
+		return request{}, err
+	}
 	var req request
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
@@ -211,6 +327,39 @@ func validDialHost(s string) bool {
 		}
 	}
 	return true
+}
+
+// The tailnet's address ranges: CGNAT for IPv4, Tailscale's ULA for IPv6.
+var (
+	tailnetV4 = netip.MustParsePrefix("100.64.0.0/10")
+	tailnetV6 = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+)
+
+func isTailnetIP(a netip.Addr) bool {
+	return a.Zone() == "" && (tailnetV4.Contains(a) || tailnetV6.Contains(a))
+}
+
+// tailnetHost accepts only what stays inside the tailnet: an IP in its
+// ranges, a short MagicDNS name (one label), or "<label>.<suffix>" with the
+// tailnet's MagicDNS suffix. tsnet's Dial falls back to the host network for
+// anything else. Call validDialHost first.
+func tailnetHost(host, suffix string) bool {
+	if a, err := netip.ParseAddr(host); err == nil {
+		return isTailnetIP(a)
+	}
+	if strings.Contains(host, ":") {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	label, rest, dotted := strings.Cut(name, ".")
+	if label == "" || label[0] == '-' || label[len(label)-1] == '-' || len(label) > 63 {
+		return false
+	}
+	if !dotted {
+		return true
+	}
+	suffix = strings.ToLower(strings.Trim(suffix, "."))
+	return suffix != "" && rest == suffix
 }
 
 func validPort(p int) bool { return p >= 1 && p <= 65535 }

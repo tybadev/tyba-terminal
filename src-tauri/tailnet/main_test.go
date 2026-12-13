@@ -9,7 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+
+	"tailscale.com/feature/buildfeatures"
 )
 
 func TestReadFrame(t *testing.T) {
@@ -94,21 +97,30 @@ func TestStateDir(t *testing.T) {
 	}
 }
 
-func TestScrubEnvRemovesCredentials(t *testing.T) {
-	keys := []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID",
-		"TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL", "TSNET_FORCE_LOGIN"}
-	for _, k := range keys {
-		t.Setenv(k, "synthetic-not-a-key")
-	}
-	t.Setenv("TYBA_KEEP", "1")
-	scrubEnv()
-	for _, k := range keys {
-		if _, ok := os.LookupEnv(k); ok {
-			t.Errorf("%s still set", k)
+func TestTSEnvIsRefused(t *testing.T) {
+	for _, k := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID",
+		"TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL", "TSNET_FORCE_LOGIN", "TS_DEBUG_ANYTHING"} {
+		if !tsEnv([]string{"HOME=/h", k + "=synthetic-not-a-key"}) {
+			t.Errorf("%s not refused", k)
 		}
 	}
-	if os.Getenv("TYBA_KEEP") != "1" {
-		t.Error("scrub removed an unrelated var")
+	if tsEnv([]string{"HOME=/h", "TYBA_KEEP=1", "XTS_AUTHKEY=1", "ts_authkey=1"}) {
+		t.Error("refused an env without TS_*/TSNET_*")
+	}
+}
+
+// The tests run without the ts_omit_* tags too: the check must name every
+// feature that is still in, and nothing that was compiled out.
+func TestBuiltWithNamesFeaturesStillIn(t *testing.T) {
+	in := strings.Join(builtWith(), ",")
+	if buildfeatures.HasPeerAPIServer != strings.Contains(in, "peerapiserver") ||
+		buildfeatures.HasLogTail != strings.Contains(in, "logtail") {
+		t.Fatalf("builtWith() = %q", in)
+	}
+	for _, f := range omitted {
+		if f.has != strings.Contains(","+in+",", ","+f.name+",") {
+			t.Errorf("%s: has=%v, builtWith=%q", f.name, f.has, in)
+		}
 	}
 }
 
@@ -140,4 +152,19 @@ func TestControlChannelMustBeStreamSocket(t *testing.T) {
 		t.Fatalf("socketpair refused: %v", err)
 	}
 	c.Close()
+
+	// A datagram or seqpacket socketpair is a unix socket too: only SO_TYPE
+	// tells it apart.
+	for name, typ := range map[string]int{"dgram": syscall.SOCK_DGRAM, "seqpacket": syscall.SOCK_SEQPACKET} {
+		fds, err := syscall.Socketpair(syscall.AF_UNIX, typ, 0)
+		if err != nil {
+			t.Logf("%s socketpair not supported here: %v", name, err)
+			continue
+		}
+		defer syscall.Close(fds[1])
+		if c, err := controlConn(os.NewFile(uintptr(fds[0]), name)); err == nil {
+			c.Close()
+			t.Errorf("%s socketpair accepted as control channel", name)
+		}
+	}
 }

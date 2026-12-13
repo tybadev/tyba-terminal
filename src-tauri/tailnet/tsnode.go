@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"strconv"
+	"strings"
 
 	"tailscale.com/client/local"
 	"tailscale.com/tsnet"
@@ -31,8 +32,8 @@ func newTSNode(dir, hostname, controlURL string) (node, error) {
 		Logf:         silent,
 		UserLogf:     silent,
 		// AuthKey, ClientSecret, ClientID, IDToken, Audience and
-		// AdvertiseTags stay empty, and the matching env vars were removed in
-		// main: login is always interactive, through the URL.
+		// AdvertiseTags stay empty, and main refuses to start with any TS_*
+		// in the env: login is always interactive, through the URL.
 	}
 	if err := srv.Start(); err != nil {
 		srv.Close()
@@ -52,12 +53,16 @@ func (n *tsNode) Status(ctx context.Context) (*Status, error) {
 		return nil, err
 	}
 	out := &Status{State: st.BackendState, authURL: st.AuthURL}
+	if t := st.CurrentTailnet; t != nil {
+		out.magicDNSSuffix = strings.Trim(t.MagicDNSSuffix, ".")
+	}
 	if p := st.Self; p != nil && p.ID != "" {
 		self := &Self{
 			UserID:       int64(p.UserID),
 			StableNodeID: string(p.ID),
 			DNSName:      p.DNSName,
 			IPs:          []string{},
+			KeyExpiry:    p.KeyExpiry,
 		}
 		if u, ok := st.User[p.UserID]; ok {
 			self.Login = u.LoginName
@@ -74,8 +79,25 @@ func (n *tsNode) Listen(port int) (net.Listener, error) {
 	return n.srv.Listen("tcp", ":"+strconv.Itoa(port))
 }
 
+// Dial connects only inside the tailnet. The server already refused hosts
+// outside it by syntax, but tsnet's Dial still goes to the host network for an
+// IP that is not a peer, or for a name its MagicDNS does not know (or that an
+// extra record points elsewhere). So the address is planned first and must be
+// a tailnet IP of a peer; the dial then goes to that IP, resolving nothing
+// twice.
 func (n *tsNode) Dial(ctx context.Context, host string, port int) (net.Conn, error) {
-	return n.srv.Dial(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	d, ok := n.srv.Sys().Dialer.GetOK()
+	if !ok {
+		return nil, errors.New("dial: no dialer")
+	}
+	ipp, via, err := d.UserDialPlan(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return nil, err
+	}
+	if !via || !isTailnetIP(ipp.Addr()) {
+		return nil, errors.New("dial: not a tailnet peer")
+	}
+	return n.srv.Dial(ctx, "tcp", ipp.String())
 }
 
 func (n *tsNode) WhoIs(ctx context.Context, addr string) (*Peer, error) {
@@ -100,6 +122,8 @@ func (n *tsNode) WhoIs(ctx context.Context, addr string) (*Peer, error) {
 		Addr:         addr,
 	}, nil
 }
+
+func (n *tsNode) StartLogin(ctx context.Context) error { return n.lc.StartLoginInteractive(ctx) }
 
 func (n *tsNode) Logout(ctx context.Context) error { return n.lc.Logout(ctx) }
 

@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -37,7 +39,13 @@ type fakeNode struct {
 	ln       *fakeListener
 	dialed   chan net.Conn // tailnet side of each dial, for the test
 	whoisErr error
+	peer     *Peer // WhoIs answer when set
+	self     *Self // Status.Self when set
 	closed   chan struct{}
+
+	mu      sync.Mutex
+	state   string
+	authURL string
 }
 
 func newFakeNode() *fakeNode {
@@ -45,11 +53,26 @@ func newFakeNode() *fakeNode {
 		ln:     &fakeListener{conns: make(chan net.Conn, 4), closed: make(chan struct{})},
 		dialed: make(chan net.Conn, 4),
 		closed: make(chan struct{}),
+		state:  "Running",
 	}
 }
 
+func (n *fakeNode) set(state, authURL string) {
+	n.mu.Lock()
+	n.state, n.authURL = state, authURL
+	n.mu.Unlock()
+}
+
 func (n *fakeNode) Status(context.Context) (*Status, error) {
-	return &Status{State: "NeedsLogin", authURL: "https://login.example/a/abc"}, nil
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return &Status{State: n.state, authURL: n.authURL, magicDNSSuffix: "tail-fake.ts.net", Self: n.self}, nil
+}
+
+// StartLogin is what the coordinator does: a fresh URL, still NeedsLogin.
+func (n *fakeNode) StartLogin(context.Context) error {
+	n.set("NeedsLogin", "https://login.example/a/new")
+	return nil
 }
 func (n *fakeNode) Listen(int) (net.Listener, error) { return n.ln, nil }
 func (n *fakeNode) Dial(_ context.Context, host string, _ int) (net.Conn, error) {
@@ -63,6 +86,11 @@ func (n *fakeNode) Dial(_ context.Context, host string, _ int) (net.Conn, error)
 func (n *fakeNode) WhoIs(_ context.Context, addr string) (*Peer, error) {
 	if n.whoisErr != nil {
 		return nil, n.whoisErr
+	}
+	if n.peer != nil {
+		p := *n.peer
+		p.Tags = append([]string{}, n.peer.Tags...)
+		return &p, nil
 	}
 	return &Peer{Login: "owner@example.com", UserID: 7, StableNodeID: "nFAKE", NodeName: "peer",
 		Tags: []string{}, Addr: addr}, nil
@@ -265,6 +293,10 @@ func TestMalformedJSONIsFatal(t *testing.T) {
 		"unknown field": `{"id":1,"op":"hello","proto":1,"authkey":"x"}`,
 		"trailing":      `{"id":1,"op":"hello","proto":1}{}`,
 		"id zero":       `{"id":0,"op":"hello","proto":1}`,
+		"duplicate key": `{"id":1,"op":"hello","proto":1,"proto":1}`,
+		"other case":    `{"id":1,"op":"hello","Proto":1}`,
+		"case dup":      `{"id":1,"op":"hello","proto":1,"OP":"up"}`,
+		"not object":    `[1]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			cl := start(t, newFakeNode())
@@ -292,7 +324,7 @@ func TestUnknownOpKeepsChannel(t *testing.T) {
 
 func TestNeedsUp(t *testing.T) {
 	cl := startHello(t, newFakeNode())
-	for _, op := range []string{"status", "login-url", "listen", "dial", "logout"} {
+	for _, op := range []string{"status", "login-url", "login", "listen", "dial", "logout"} {
 		wantErr(t, cl.call(map[string]any{"id": 2, "op": op, "port": 1, "host": "x"}), errNotUp)
 	}
 }
@@ -320,7 +352,9 @@ func TestUpValidatesArgs(t *testing.T) {
 }
 
 func TestStatusAndLoginURL(t *testing.T) {
-	cl := startHello(t, newFakeNode())
+	fn := newFakeNode()
+	fn.set("NeedsLogin", "https://login.example/a/abc")
+	cl := startHello(t, fn)
 	cl.call(map[string]any{"id": 2, "op": "up", "hostname": "tyba-x"})
 	st := cl.call(map[string]any{"id": 3, "op": "status"})
 	if st["ok"] != true || st["status"].(map[string]any)["state"] != "NeedsLogin" {
@@ -367,7 +401,7 @@ func TestListenOnceAndIncomingCarriesWhoIsAndFD(t *testing.T) {
 	echo(t, tailnetSide, core, "from the tailnet")
 	echo(t, core, tailnetSide, "from the core")
 
-	// Half-close travels: the core closes its write side, the tailnet sees EOF.
+	// No half-close: the core shutting its write side ends the connection.
 	core.CloseWrite()
 	tailnetSide.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if n, err := tailnetSide.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
@@ -465,4 +499,188 @@ func TestCoreGoneClosesNode(t *testing.T) {
 		t.Fatal("server did not stop")
 	}
 	<-fn.closed
+}
+
+// Item of the T1 gate: the core closes its fd while the tailnet peer stays
+// silent. The tailnet connection must close whole and give the slot back.
+func TestCoreCloseFreesSlotWithSilentPeer(t *testing.T) {
+	fn := newFakeNode()
+	core, aux := unixPair()
+	s := newServer(aux, "/unused", func(string, string, string) (node, error) { return fn, nil })
+	s.maxConns = 1
+	cl := &client{t: t, c: core, done: make(chan error, 1)}
+	go func() { cl.done <- s.run(context.Background()) }()
+	defer core.Close()
+	cl.call(map[string]any{"id": 1, "op": "hello", "proto": protoVersion})
+	cl.call(map[string]any{"id": 2, "op": "up", "hostname": "tyba-x"})
+	cl.call(map[string]any{"id": 3, "op": "listen", "port": 7651})
+
+	silentPeer, auxSide := unixPair()
+	defer silentPeer.Close()
+	fn.ln.conns <- auxSide
+	if ev, err := cl.recv(); err != nil || ev["event"] != "incoming" {
+		t.Fatalf("event: %v %v", ev, err)
+	}
+	cl.popFD().Close() // the core is done; the peer never writes nor closes
+
+	silentPeer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := silentPeer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("tailnet side must be closed, got %v", err)
+	}
+	// release runs right after the close; give it a moment.
+	deadline := time.Now().Add(5 * time.Second)
+	for id := 4; ; id++ {
+		m := cl.call(map[string]any{"id": id, "op": "dial", "host": "tyba-peer", "port": 1})
+		if m["ok"] == true {
+			cl.popFD().Close()
+			(<-fn.dialed).Close()
+			break
+		}
+		if m["error"] != errTooManyConns || time.Now().After(deadline) {
+			t.Fatalf("slot not released: %v", m)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestLoginAfterKeyExpiry(t *testing.T) {
+	fn := newFakeNode()
+	exp := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	fn.self = &Self{Login: "owner@example.com", StableNodeID: "nSELF", IPs: []string{}, KeyExpiry: &exp}
+	cl := startHello(t, fn)
+	cl.call(map[string]any{"id": 2, "op": "up", "hostname": "tyba-x"})
+
+	st := cl.call(map[string]any{"id": 3, "op": "status"})["status"].(map[string]any)
+	if st["self"].(map[string]any)["key_expiry"] != "2027-01-02T03:04:05Z" {
+		t.Fatalf("status must carry key_expiry: %v", st)
+	}
+	wantErr(t, cl.call(map[string]any{"id": 4, "op": "login"}), errNotNeedsLogin)
+
+	// The key expired: NeedsLogin, and no URL until a login starts.
+	fn.set("NeedsLogin", "")
+	if u := cl.call(map[string]any{"id": 5, "op": "login-url"}); u["url"] != "" {
+		t.Fatalf("login-url: %v", u)
+	}
+	if m := cl.call(map[string]any{"id": 6, "op": "login"}); m["ok"] != true {
+		t.Fatalf("login: %v", m)
+	}
+	if u := cl.call(map[string]any{"id": 7, "op": "login-url"}); u["url"] != "https://login.example/a/new" {
+		t.Fatalf("login-url after login: %v", u)
+	}
+}
+
+func TestResponseTooLargeKeepsID(t *testing.T) {
+	fn := newFakeNode()
+	fn.set("NeedsLogin", "https://login.example/"+strings.Repeat("a", 17000))
+	cl := startHello(t, fn)
+	cl.call(map[string]any{"id": 2, "op": "up", "hostname": "tyba-x"})
+	m := cl.call(map[string]any{"id": 9, "op": "login-url"})
+	wantErr(t, m, errResponseTooLarge)
+	if m["id"] != float64(9) {
+		t.Fatalf("id: %v", m)
+	}
+	// The channel stays open.
+	if m := cl.call(map[string]any{"id": 10, "op": "status"}); m["ok"] != true {
+		t.Fatalf("status: %v", m)
+	}
+}
+
+func TestIncomingPeerIsClamped(t *testing.T) {
+	fn := newFakeNode()
+	big := strings.Repeat("\x01", 5000) // escapes to \u0001: 6 bytes each in JSON
+	tags := make([]string, 200)
+	for i := range tags {
+		tags[i] = big
+	}
+	fn.peer = &Peer{Login: big, StableNodeID: big, NodeName: "é" + big, Tags: tags}
+	cl := startHello(t, fn)
+	cl.call(map[string]any{"id": 2, "op": "up", "hostname": "tyba-x"})
+	cl.call(map[string]any{"id": 3, "op": "listen", "port": 7651})
+	tailnetSide, auxSide := unixPair()
+	defer tailnetSide.Close()
+	fn.ln.conns <- auxSide
+	ev, err := cl.recv()
+	if err != nil || ev["event"] != "incoming" {
+		t.Fatalf("event: %v %v", ev, err)
+	}
+	defer cl.popFD().Close()
+	p := ev["peer"].(map[string]any)
+	if len(p["tags"].([]any)) != maxTags {
+		t.Fatalf("tags not capped: %d", len(p["tags"].([]any)))
+	}
+	for _, v := range append([]any{p["login"], p["node_name"], p["stable_node_id"]}, p["tags"].([]any)...) {
+		b, _ := json.Marshal(v)
+		if len(b)-2 > maxTextField || len(b) < 40 {
+			t.Fatalf("field not clamped to %d encoded bytes: %d", maxTextField, len(b)-2)
+		}
+	}
+	if !strings.HasPrefix(p["node_name"].(string), "é") {
+		t.Fatalf("node_name cut wrong: %q", p["node_name"])
+	}
+}
+
+func TestDialOnlyInsideTailnet(t *testing.T) {
+	fn := newFakeNode()
+	cl := startHello(t, fn)
+	cl.call(map[string]any{"id": 2, "op": "up", "hostname": "tyba-x"})
+	for _, h := range []string{"8.8.8.8", "192.168.1.10", "127.0.0.1", "::1", "fd00::1",
+		"peer.example.com", "tyba-peer.other.ts.net", "a.b.tail-fake.ts.net", "fe80::1"} {
+		wantErr(t, cl.call(map[string]any{"id": 3, "op": "dial", "host": h, "port": 1}), errNotTailnet)
+	}
+	for i, h := range []string{"tyba-peer", "tyba-peer.tail-fake.ts.net", "TYBA-peer.tail-fake.ts.net.",
+		"100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::1"} {
+		m := cl.call(map[string]any{"id": 10 + i, "op": "dial", "host": h, "port": 1})
+		if m["ok"] != true {
+			t.Fatalf("%s: %v", h, m)
+		}
+		cl.popFD().Close()
+		(<-fn.dialed).Close()
+	}
+}
+
+func TestDialBeforeRunningAnswersNow(t *testing.T) {
+	fn := newFakeNode()
+	fn.set("NeedsLogin", "")
+	core, aux := unixPair()
+	s := newServer(aux, "/unused", func(string, string, string) (node, error) { return fn, nil })
+	s.maxConns = 1
+	cl := &client{t: t, c: core, done: make(chan error, 1)}
+	go func() { cl.done <- s.run(context.Background()) }()
+	defer core.Close()
+	cl.call(map[string]any{"id": 1, "op": "hello", "proto": protoVersion})
+	cl.call(map[string]any{"id": 2, "op": "up", "hostname": "tyba-x"})
+	for id := 3; id < 6; id++ {
+		wantErr(t, cl.call(map[string]any{"id": id, "op": "dial", "host": "tyba-peer", "port": 1}), errNotRunning)
+	}
+	if s.conns != 0 {
+		t.Fatalf("not_running took a slot: %d", s.conns)
+	}
+}
+
+func TestDialWhoIsFailed(t *testing.T) {
+	fn := newFakeNode()
+	fn.whoisErr = errors.New("unknown peer")
+	cl := startHello(t, fn)
+	cl.call(map[string]any{"id": 2, "op": "up", "hostname": "tyba-x"})
+	wantErr(t, cl.call(map[string]any{"id": 3, "op": "dial", "host": "tyba-peer", "port": 1}), errWhoIsFailed)
+	if len(cl.fds) != 0 {
+		t.Fatal("whois_failed must not carry an fd")
+	}
+	peerSide := <-fn.dialed
+	peerSide.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := peerSide.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("dialed connection must be closed, got %v", err)
+	}
+}
+
+func TestChannelResetIsNormalEnd(t *testing.T) {
+	for _, err := range []error{io.EOF, syscall.ECONNRESET,
+		&net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNRESET)}} {
+		if !channelClosed(err) {
+			t.Errorf("%v: not a normal end", err)
+		}
+	}
+	if channelClosed(io.ErrUnexpectedEOF) || channelClosed(syscall.EBADF) {
+		t.Error("truncated frame or other error taken as a normal end")
+	}
 }

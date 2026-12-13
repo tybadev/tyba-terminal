@@ -5,7 +5,9 @@
 //
 //	mkdir -m 700 /some/private/dir
 //	TYBA_TAILNET_LIVE_DIR=/some/private/dir \
-//	  go test -tags 'tailnet_live ts_omit_logtail' -run Live -v -timeout 10m
+//	  go test -tags "tailnet_live,$TAILNET_TAGS" -run Live -v -timeout 10m
+//
+// with TAILNET_TAGS as in README.md.
 //
 // The node keys stay in that dir: keep it outside the repo and delete it after.
 
@@ -22,18 +24,19 @@ import (
 	"time"
 
 	"tailscale.com/envknob"
-	"tailscale.com/feature/buildfeatures"
 )
 
 func TestLiveListenDialWhoIs(t *testing.T) {
-	if buildfeatures.HasLogTail {
-		t.Fatal("build with -tags ts_omit_logtail")
+	if in := builtWith(); len(in) > 0 {
+		t.Fatalf("build with the ts_omit_* tags of README.md; still in: %v", in)
 	}
 	dir := os.Getenv("TYBA_TAILNET_LIVE_DIR")
 	if dir == "" {
 		t.Skip("TYBA_TAILNET_LIVE_DIR not set")
 	}
-	scrubEnv()
+	if tsEnv(os.Environ()) {
+		t.Fatal("unset every TS_*/TSNET_* variable")
+	}
 	envknob.SetNoLogsNoSupport()
 	if err := checkStateDir(dir); err != nil {
 		t.Fatal(err)

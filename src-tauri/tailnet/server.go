@@ -30,6 +30,8 @@ type node interface {
 	Listen(port int) (net.Listener, error)
 	Dial(ctx context.Context, host string, port int) (net.Conn, error)
 	WhoIs(ctx context.Context, addr string) (*Peer, error)
+	// StartLogin asks the coordination server for a new login URL.
+	StartLogin(ctx context.Context) error
 	Logout(ctx context.Context) error
 	Close() error
 }
@@ -70,8 +72,8 @@ func (s *server) run(ctx context.Context) error {
 				s.reply(response{Error: string(pe)})
 				return pe
 			}
-			if errors.Is(err, io.EOF) {
-				return nil // the core closed its end
+			if channelClosed(err) {
+				return nil // the core closed its end (EOF or ECONNRESET)
 			}
 			return err
 		}
@@ -103,7 +105,7 @@ func (s *server) run(ctx context.Context) error {
 func (s *server) handle(ctx context.Context, req request) bool {
 	fail := func(code string) { s.reply(response{ID: req.ID, Error: code}) }
 	switch req.Op {
-	case "status", "login-url", "listen", "dial", "logout":
+	case "status", "login-url", "login", "listen", "dial", "logout":
 		if s.node == nil {
 			fail(errNotUp)
 			return false
@@ -139,11 +141,34 @@ func (s *server) handle(ctx context.Context, req request) bool {
 			return false
 		}
 		if req.Op == "status" {
+			if st.Self != nil {
+				clampSelf(st.Self)
+			}
 			s.reply(response{ID: req.ID, OK: true, Status: st})
 		} else {
 			u := st.authURL
 			s.reply(response{ID: req.ID, OK: true, URL: &u})
 		}
+
+	case "login":
+		// Only from NeedsLogin: after the key expires (Running -> NeedsLogin)
+		// login-url stays empty until a new interactive login starts.
+		sctx, cancel := context.WithTimeout(ctx, statusTimeout)
+		defer cancel()
+		st, err := s.node.Status(sctx)
+		if err != nil {
+			fail(errStatusFailed)
+			return false
+		}
+		if st.State != "NeedsLogin" {
+			fail(errNotNeedsLogin)
+			return false
+		}
+		if err := s.node.StartLogin(sctx); err != nil {
+			fail(errLoginFailed)
+			return false
+		}
+		s.reply(response{ID: req.ID, OK: true})
 
 	case "listen":
 		if s.ln != nil {
@@ -166,6 +191,23 @@ func (s *server) handle(ctx context.Context, req request) bool {
 	case "dial":
 		if !validDialHost(req.Host) || !validPort(req.Port) {
 			fail(errBadArgs)
+			return false
+		}
+		// Before Running, tsnet's Dial would block until the deadline holding
+		// a slot: answer now instead.
+		sctx, cancel := context.WithTimeout(ctx, statusTimeout)
+		st, err := s.node.Status(sctx)
+		cancel()
+		if err != nil {
+			fail(errStatusFailed)
+			return false
+		}
+		if st.State != "Running" {
+			fail(errNotRunning)
+			return false
+		}
+		if !tailnetHost(req.Host, st.magicDNSSuffix) {
+			fail(errNotTailnet)
 			return false
 		}
 		if !s.acquire() {
@@ -211,6 +253,8 @@ func (s *server) acceptLoop(ctx context.Context, ln net.Listener, n node) {
 				s.release()
 				return
 			}
+			clampPeer(peer)
+			// On failure handOff already closed c and released the slot.
 			s.handOff(c, event{Event: "incoming", Peer: peer, FD: true})
 		}()
 	}
@@ -234,21 +278,26 @@ func (s *server) dial(ctx context.Context, req request, n node) {
 		s.reply(response{ID: req.ID, Error: errWhoIsFailed})
 		return
 	}
-	if !s.handOff(c, response{ID: req.ID, OK: true, Peer: peer, FD: true}) {
-		s.reply(response{ID: req.ID, Error: errInternal})
+	clampPeer(peer)
+	if err := s.handOff(c, response{ID: req.ID, OK: true, Peer: peer, FD: true}); err != nil {
+		if err == protoError(errFrameTooLarge) {
+			s.reply(response{ID: req.ID, Error: errResponseTooLarge})
+		} else {
+			s.reply(response{ID: req.ID, Error: errInternal})
+		}
 	}
 }
 
 // handOff creates a private socketpair, sends one end to the core with msg
 // (SCM_RIGHTS on the control channel) and copies bytes between the other end
 // and the tailnet connection. The slot taken by acquire is released when the
-// copy ends, or here on failure.
-func (s *server) handOff(c net.Conn, msg any) bool {
+// copy ends (either side ending ends it), or here on failure.
+func (s *server) handOff(c net.Conn, msg any) error {
 	local, remote, err := socketPair()
 	if err != nil {
 		c.Close()
 		s.release()
-		return false
+		return err
 	}
 	err = s.sendWithFD(msg, remote)
 	remote.Close()
@@ -256,13 +305,13 @@ func (s *server) handOff(c net.Conn, msg any) bool {
 		local.Close()
 		c.Close()
 		s.release()
-		return false
+		return err
 	}
 	go func() {
 		pump(c, local)
 		s.release()
 	}()
-	return true
+	return nil
 }
 
 func (s *server) acquire() bool {
@@ -281,10 +330,16 @@ func (s *server) release() {
 	s.cmu.Unlock()
 }
 
-func (s *server) reply(msg any) {
+// reply sends one response. One that does not fit in maxFrame (say, a huge
+// login URL) becomes response_too_large for the same id, so the core is never
+// left waiting.
+func (s *server) reply(msg response) {
 	b, err := encodeFrame(msg)
 	if err != nil {
-		return
+		b, err = encodeFrame(response{ID: msg.ID, Error: errResponseTooLarge})
+		if err != nil {
+			return
+		}
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
@@ -318,6 +373,12 @@ func (s *server) shutdown() {
 	s.ctl.Close()
 }
 
+// channelClosed says the core is gone: EOF, or ECONNRESET when it closed with
+// data still unread. Both are a normal end.
+func channelClosed(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)
+}
+
 // socketPair returns an anonymous connected pair, close-on-exec: the local end
 // as a net.Conn, the end for the core as a file to send over SCM_RIGHTS.
 func socketPair() (net.Conn, *os.File, error) {
@@ -341,20 +402,16 @@ func socketPair() (net.Conn, *os.File, error) {
 	return local, os.NewFile(uintptr(fds[1]), "tailnet-core"), nil
 }
 
-// pump copies both ways with half-close. An error on either side closes both.
+// pump copies both ways until either side ends (EOF or error), then closes
+// both. No half-close: when the core closes its end, the tailnet connection
+// is closed whole, so a silent peer cannot hold a slot.
 func pump(a, b net.Conn) {
 	var once sync.Once
 	closeBoth := func() { once.Do(func() { a.Close(); b.Close() }) }
 	done := make(chan struct{}, 2)
 	cp := func(dst, src net.Conn) {
-		_, err := io.Copy(dst, src)
-		if err != nil {
-			closeBoth()
-		} else if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			cw.CloseWrite()
-		} else {
-			closeBoth()
-		}
+		io.Copy(dst, src)
+		closeBoth()
 		done <- struct{}{}
 	}
 	go cp(a, b)
