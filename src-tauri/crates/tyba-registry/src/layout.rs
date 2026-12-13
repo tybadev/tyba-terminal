@@ -21,6 +21,31 @@ use crate::{history, PaneId, PtyId, RegistryError, SessionId, TabId};
 
 pub const DEFAULT_SIDE_RATIO: f64 = 0.5;
 
+/// O lado de `anchor` para onde [`Layout::move_pane`] leva o pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Side {
+    /// Esquerda/direita é lado a lado (`V`), cima/baixo é empilhado (`H`).
+    fn split(self) -> SplitKind {
+        match self {
+            Side::Left | Side::Right => SplitKind::V,
+            Side::Up | Side::Down => SplitKind::H,
+        }
+    }
+
+    /// O pane que chega fica no `first` do split novo?
+    fn comes_first(self) -> bool {
+        matches!(self, Side::Left | Side::Up)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionKind {
@@ -201,6 +226,17 @@ impl Layout {
         })
     }
 
+    /// O pane com o foco: sessão ativa → aba ativa (de terminal) → pane ativo.
+    pub fn focused_pane(&self) -> Option<PaneId> {
+        let session = self.session(self.active_session?)?;
+        let tab = session
+            .tabs
+            .iter()
+            .find(|t| Some(t.id) == session.active_tab)?;
+        tab.root.as_ref()?;
+        tab.active_pane
+    }
+
     /// (índice da sessão, índice da aba) da folha `pane`.
     fn locate_leaf(&self, pane: PaneId) -> Option<(usize, usize)> {
         self.sessions.iter().enumerate().find_map(|(si, s)| {
@@ -363,6 +399,88 @@ impl Layout {
         let to = to.min(tabs.len());
         tabs.insert(to, moved);
         Ok(())
+    }
+
+    /// Volta para a aba usada antes da atual na sessão ativa (o "voltar" do
+    /// navegador). `false` quando não há para onde voltar.
+    pub fn back_tab(&mut self) -> Result<bool, RegistryError> {
+        let id = self.active_session.ok_or(RegistryError::NoActiveSession)?;
+        let idx = self.session_index(id)?;
+        let session = &mut self.sessions[idx];
+        let alive: Vec<TabId> = session.tabs.iter().map(|t| t.id).collect();
+        let Some(target) = history::pop_back(&mut session.history, session.active_tab, |t| {
+            alive.contains(&t)
+        }) else {
+            return Ok(false);
+        };
+        // Sem registrar a atual: voltar duas vezes anda duas abas para trás,
+        // como no navegador, em vez de alternar entre as duas últimas.
+        session.active_tab = Some(target);
+        Ok(true)
+    }
+
+    // ---- abas de tela ----
+
+    /// A página `view` (Configurações, Conexões…): uma só no layout inteiro,
+    /// numa sessão própria de rótulo `label` (travado), nunca como aba de uma
+    /// sessão de terminal. Se já existe, ela e a sessão dela viram as ativas.
+    pub fn open_view_session(&mut self, label: &str, view: &str) -> SessionId {
+        let existing = self.sessions.iter_mut().find_map(|s| {
+            let tab = s.tabs.iter().find(|t| t.view.as_deref() == Some(view))?.id;
+            Some((s, tab))
+        });
+        if let Some((session, tab)) = existing {
+            // Como no app: abrir a página não passa pelo histórico de abas.
+            session.active_tab = Some(tab);
+            let id = session.id;
+            self.active_session = Some(id);
+            return id;
+        }
+        let tag = Tag {
+            lock_label: true,
+            ..Tag::default()
+        };
+        let session = Session::new(label, None, Tab::from_view(view), tag);
+        let id = session.id;
+        self.sessions.push(session);
+        self.active_session = Some(id);
+        id
+    }
+
+    /// Abre (ou foca, se a sessão já tem) a aba de tela `view` na sessão dada
+    /// ou na ativa: ao lado da aba ativa, como um link aberto no navegador.
+    pub fn open_content_tab(
+        &mut self,
+        session: Option<SessionId>,
+        view: &str,
+    ) -> Result<TabId, RegistryError> {
+        let target = session
+            .or(self.active_session)
+            .ok_or(RegistryError::NoActiveSession)?;
+        let idx = self.session_index(target)?;
+        let session = &mut self.sessions[idx];
+        let existing = session
+            .tabs
+            .iter()
+            .find(|t| t.view.as_deref() == Some(view))
+            .map(|t| t.id);
+        let tab_id = match existing {
+            Some(id) => id,
+            None => {
+                let tab = Tab::from_view(view);
+                let id = tab.id;
+                let at = session
+                    .active_tab
+                    .and_then(|a| session.tabs.iter().position(|t| t.id == a))
+                    .map(|p| p + 1)
+                    .unwrap_or(session.tabs.len());
+                session.tabs.insert(at, tab);
+                id
+            }
+        };
+        session.set_active_tab(tab_id);
+        self.active_session = Some(target);
+        Ok(tab_id)
     }
 
     // ---- panes ----
@@ -554,6 +672,165 @@ impl Layout {
             }
         }
         Ok(())
+    }
+
+    /// Leva o pane para o lado `side` de `anchor` (até em outra aba ou
+    /// sessão), com o id e o PTY de sempre. `share` é a parte (0.1–0.9) do
+    /// split novo que o pane ocupa; sem ela, a fileira se reparte por igual,
+    /// como no split. De onde ele saiu fecha como o `close_pane`: o split some
+    /// e a fileira se reparte; aba vazia fecha. Tirar o último pane da sessão
+    /// a fecharia: recusa (`LastPaneOfSession`). O foco segue o pane se estava
+    /// nele.
+    pub fn move_pane(
+        &mut self,
+        pane: PaneId,
+        anchor: PaneId,
+        side: Side,
+        share: Option<f64>,
+    ) -> Result<(), RegistryError> {
+        if pane == anchor {
+            return Err(RegistryError::SamePane(pane));
+        }
+        if let Some(share) = share.filter(|s| !s.is_finite()) {
+            return Err(RegistryError::InvalidRatio(share));
+        }
+        let (si, ti) = self
+            .locate_leaf(pane)
+            .ok_or(RegistryError::PaneNotFound(pane))?;
+        let (sa, ta) = self
+            .locate_leaf(anchor)
+            .ok_or(RegistryError::PaneNotFound(anchor))?;
+        // Tudo conferido ANTES de tirar o pane do lugar.
+        let tab = &self.sessions[si].tabs[ti];
+        let root = tab.root.clone().ok_or(RegistryError::PaneNotFound(pane))?;
+        let active_before = tab.active_pane;
+        let node = root
+            .leaf_node(pane)
+            .cloned()
+            .ok_or(RegistryError::PaneNotFound(pane))?;
+        let anchor_root = self.sessions[sa].tabs[ta]
+            .root
+            .as_ref()
+            .ok_or(RegistryError::PaneNotFound(anchor))?;
+        let anchor_node = anchor_root
+            .leaf_node(anchor)
+            .cloned()
+            .ok_or(RegistryError::PaneNotFound(anchor))?;
+        if anchor_root
+            .leaf_depth(anchor)
+            .is_some_and(|d| d >= MAX_PANE_DEPTH)
+        {
+            return Err(RegistryError::TooDeep(anchor));
+        }
+        let anchor_tab = self.sessions[sa].tabs[ta].id;
+        let hint = root.close_hint(pane);
+        let rest = root.remove_leaf(pane);
+        if rest.is_none() && self.sessions[si].tabs.len() == 1 {
+            return Err(RegistryError::LastPaneOfSession(pane));
+        }
+        let was_focused = self.focused_pane() == Some(pane);
+
+        match rest {
+            Some(mut rest) => {
+                if let Some((kind, neighbor)) = hint {
+                    rest.equalize_toward(neighbor, kind);
+                }
+                let slot = &mut self.sessions[si].tabs[ti];
+                slot.active_pane = match active_before {
+                    Some(current) if rest.contains(current) => Some(current),
+                    _ => Some(rest.first_leaf()),
+                };
+                slot.root = Some(rest);
+            }
+            // Só a aba fecha: a sessão tem outras (conferido acima).
+            None => {
+                self.sessions[si].remove_tab_at(ti);
+            }
+        }
+        let kind = side.split();
+        let ratio = share.map_or(0.5, |s| {
+            let s = s.clamp(MIN_RATIO, MAX_RATIO);
+            if side.comes_first() {
+                s
+            } else {
+                1.0 - s
+            }
+        });
+        let (first, second) = if side.comes_first() {
+            (node, anchor_node)
+        } else {
+            (anchor_node, node)
+        };
+        let split = PaneNode::Split {
+            id: Uuid::new_v4(),
+            split: kind,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        // A aba da âncora segue de pé (a âncora é outra folha), achada pelo
+        // id porque os índices podem ter mudado.
+        if let Some(root) = self
+            .sessions
+            .iter_mut()
+            .flat_map(|s| s.tabs.iter_mut())
+            .find(|t| t.id == anchor_tab)
+            .and_then(|t| t.root.as_mut())
+        {
+            let placed = root.replace_leaf(anchor, split).is_ok();
+            debug_assert!(placed, "a âncora foi achada antes");
+            if placed && share.is_none() {
+                root.equalize_toward(pane, kind);
+            }
+        }
+        if was_focused {
+            self.focus_pane(pane)?;
+        }
+        Ok(())
+    }
+
+    /// Tira o pane do split e abre uma aba nova só dele na mesma sessão; ela
+    /// e a sessão viram as ativas. Pane sozinho na aba não tem o que levar
+    /// (`NotASplit`).
+    pub fn move_pane_to_new_tab(&mut self, pane: PaneId) -> Result<TabId, RegistryError> {
+        let (si, ti) = self
+            .locate_leaf(pane)
+            .ok_or(RegistryError::PaneNotFound(pane))?;
+        let tab = &self.sessions[si].tabs[ti];
+        let root = tab.root.clone().ok_or(RegistryError::PaneNotFound(pane))?;
+        let active_before = tab.active_pane;
+        let node = root
+            .leaf_node(pane)
+            .cloned()
+            .ok_or(RegistryError::PaneNotFound(pane))?;
+        let hint = root.close_hint(pane);
+        let Some(mut rest) = root.remove_leaf(pane) else {
+            return Err(RegistryError::NotASplit(pane));
+        };
+        if let Some((kind, neighbor)) = hint {
+            rest.equalize_toward(neighbor, kind);
+        }
+        let session = &mut self.sessions[si];
+        let slot = &mut session.tabs[ti];
+        slot.active_pane = match active_before {
+            Some(current) if rest.contains(current) => Some(current),
+            _ => Some(rest.first_leaf()),
+        };
+        slot.root = Some(rest);
+        let fresh = Tab {
+            id: Uuid::new_v4(),
+            title: None,
+            view: None,
+            active_pane: Some(pane),
+            root: Some(node),
+            zoomed: None,
+            created_at: Utc::now(),
+        };
+        let fresh_id = fresh.id;
+        session.tabs.push(fresh);
+        session.set_active_tab(fresh_id);
+        self.active_session = Some(session.id);
+        Ok(fresh_id)
     }
 
     // ---- boot ----
@@ -939,5 +1216,172 @@ pub(crate) mod tests {
         for (s, short) in l.sessions.iter().zip(short) {
             assert!(s.id.simple().to_string().ends_with(&short));
         }
+    }
+
+    #[test]
+    fn back_tab_walks_history_and_stops_when_empty() {
+        let mut l = Layout::default();
+        assert!(matches!(l.back_tab(), Err(RegistryError::NoActiveSession)));
+        let (s, p0) = one(&mut l);
+        let t0 = l.locate_pty(p0).unwrap().1;
+        let t1 = l.create_tab(pty(), Some(s)).unwrap();
+        let t2 = l.create_tab(pty(), Some(s)).unwrap();
+        assert_eq!(l.session(s).unwrap().active_tab, Some(t2));
+        assert!(l.back_tab().unwrap());
+        assert_eq!(l.session(s).unwrap().active_tab, Some(t1));
+        assert!(l.back_tab().unwrap());
+        assert_eq!(l.session(s).unwrap().active_tab, Some(t0));
+        assert!(!l.back_tab().unwrap());
+    }
+
+    #[test]
+    fn view_session_is_a_singleton_with_a_locked_label() {
+        let mut l = Layout::default();
+        let (user, _) = one(&mut l);
+        let page = l.open_view_session("tyba", "settings");
+        assert_ne!(page, user);
+        let session = l.session(page).unwrap();
+        assert!(session.label_locked);
+        assert_eq!(session.tabs.len(), 1);
+        assert_eq!(session.tabs[0].view.as_deref(), Some("settings"));
+        assert!(session.tabs[0].root.is_none());
+        l.activate_session(user).unwrap();
+        assert_eq!(l.open_view_session("tyba", "settings"), page);
+        assert_eq!(l.active_session, Some(page));
+        assert_eq!(l.sessions.len(), 2);
+    }
+
+    #[test]
+    fn content_tab_opens_beside_the_active_one_and_is_a_singleton() {
+        let mut l = Layout::default();
+        let (s, p0) = one(&mut l);
+        let t0 = l.locate_pty(p0).unwrap().1;
+        let t1 = l.create_tab(pty(), Some(s)).unwrap();
+        l.activate_tab(t0).unwrap();
+        let view = l.open_content_tab(None, "editor:x").unwrap();
+        let order: Vec<TabId> = l.session(s).unwrap().tabs.iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![t0, view, t1]);
+        l.activate_tab(t1).unwrap();
+        assert_eq!(l.open_content_tab(Some(s), "editor:x").unwrap(), view);
+        assert_eq!(l.session(s).unwrap().active_tab, Some(view));
+        assert_eq!(l.session(s).unwrap().tabs.len(), 3);
+        // Voltar a partir dela vai para a aba de onde veio.
+        assert!(l.back_tab().unwrap());
+        assert_eq!(l.session(s).unwrap().active_tab, Some(t1));
+    }
+
+    #[test]
+    fn move_pane_puts_it_beside_the_anchor_and_the_old_row_evens_out() {
+        let mut l = Layout::default();
+        let (s, p0) = one(&mut l);
+        let (_, tab, a) = l.locate_pty(p0).unwrap();
+        let b = l.split_pane(a, SplitKind::V, pty()).unwrap();
+        let c = l.split_pane(b, SplitKind::V, pty()).unwrap();
+        // a | b | c → a | c, e b embaixo de c com 30%.
+        l.focus_pane(b).unwrap();
+        l.move_pane(b, c, Side::Down, Some(0.3)).unwrap();
+        let root = l.session(s).unwrap().tabs[0].root.clone().unwrap();
+        let PaneNode::Split {
+            split,
+            ratio,
+            second,
+            ..
+        } = &root
+        else {
+            panic!("split");
+        };
+        assert_eq!((*split, *ratio), (SplitKind::V, 0.5));
+        let PaneNode::Split {
+            split,
+            ratio,
+            first,
+            second,
+            ..
+        } = second.as_ref()
+        else {
+            panic!("split");
+        };
+        assert_eq!(*split, SplitKind::H);
+        assert!((ratio - 0.7).abs() < 1e-9);
+        assert_eq!((first.id(), second.id()), (c, b));
+        // O foco seguiu o pane.
+        assert_eq!(l.focused_pane(), Some(b));
+        assert_eq!(l.locate_pty(p0).map(|x| x.1), Some(tab));
+    }
+
+    #[test]
+    fn move_pane_refuses_itself_the_last_pane_and_bad_share() {
+        let mut l = Layout::default();
+        let (_, p0) = one(&mut l);
+        let a = l.locate_pty(p0).unwrap().2;
+        let (_, p1) = one(&mut l);
+        let b = l.locate_pty(p1).unwrap().2;
+        let before = l.clone();
+        assert!(matches!(
+            l.move_pane(a, a, Side::Left, None),
+            Err(RegistryError::SamePane(_))
+        ));
+        assert!(matches!(
+            l.move_pane(a, b, Side::Left, None),
+            Err(RegistryError::LastPaneOfSession(p)) if p == a
+        ));
+        assert!(matches!(
+            l.move_pane(a, b, Side::Left, Some(f64::NAN)),
+            Err(RegistryError::InvalidRatio(_))
+        ));
+        assert_eq!(l, before);
+    }
+
+    #[test]
+    fn move_last_pane_of_a_tab_closes_only_the_tab() {
+        let mut l = Layout::default();
+        let (s, p0) = one(&mut l);
+        let a = l.locate_pty(p0).unwrap().2;
+        let p1 = pty();
+        let t1 = l.create_tab(p1, Some(s)).unwrap();
+        let b = l.locate_pty(p1).unwrap().2;
+        l.move_pane(b, a, Side::Left, None).unwrap();
+        let session = l.session(s).unwrap();
+        assert_eq!(session.tabs.len(), 1);
+        assert!(session.tabs.iter().all(|t| t.id != t1));
+        assert_eq!(l.focused_pane(), Some(b));
+        let Some(PaneNode::Split { first, .. }) = &session.tabs[0].root else {
+            panic!("split");
+        };
+        assert_eq!(first.id(), b);
+    }
+
+    #[test]
+    fn move_pane_stops_at_the_depth_cap() {
+        let mut l = Layout::default();
+        let deep = deepest(&mut l);
+        let (_, p) = one(&mut l);
+        let lone = l.locate_pty(p).unwrap().2;
+        l.split_pane(lone, SplitKind::H, pty()).unwrap();
+        let before = l.clone();
+        assert!(matches!(
+            l.move_pane(lone, deep, Side::Right, None),
+            Err(RegistryError::TooDeep(p)) if p == deep
+        ));
+        assert_eq!(l, before);
+    }
+
+    #[test]
+    fn move_to_new_tab_leaves_the_rest_and_refuses_a_lone_pane() {
+        let mut l = Layout::default();
+        let (s, p0) = one(&mut l);
+        let a = l.locate_pty(p0).unwrap().2;
+        assert!(matches!(
+            l.move_pane_to_new_tab(a),
+            Err(RegistryError::NotASplit(_))
+        ));
+        let b = l.split_pane(a, SplitKind::V, pty()).unwrap();
+        let fresh = l.move_pane_to_new_tab(b).unwrap();
+        let session = l.session(s).unwrap();
+        assert_eq!(session.tabs.len(), 2);
+        assert_eq!(session.active_tab, Some(fresh));
+        assert_eq!(session.tabs[0].active_pane, Some(a));
+        assert_eq!(session.tabs[1].active_pane, Some(b));
+        assert_eq!(l.focused_pane(), Some(b));
     }
 }

@@ -21,7 +21,7 @@ pub mod tree;
 
 use uuid::Uuid;
 
-pub use layout::{Layout, Session, SessionKind, Tab, Tag};
+pub use layout::{Layout, Session, SessionKind, Side, Tab, Tag};
 pub use registry::{Redact, Registry};
 pub use short_id::short_ids;
 pub use storage::{FileStorage, MemoryStorage, Storage, StorageError};
@@ -54,6 +54,8 @@ pub enum RegistryError {
     PtyNotVisible(PtyId),
     #[error("a árvore de panes já tem {max} níveis: {0}", max = tree::MAX_PANE_DEPTH)]
     TooDeep(PaneId),
+    #[error("é o último pane da sessão; mover fecharia a sessão: {0}")]
+    LastPaneOfSession(PaneId),
     #[error("proporção inválida: {0}")]
     InvalidRatio(f64),
     #[error(transparent)]

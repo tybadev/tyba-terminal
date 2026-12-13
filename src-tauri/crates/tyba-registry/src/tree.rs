@@ -453,4 +453,42 @@ mod tests {
         assert_eq!(root, PaneNode::Leaf { id: pb, pty: c });
         assert!(root.retain_ptys(&HashSet::new()).is_none());
     }
+
+    fn three_in_a_row() -> (PaneNode, [PaneId; 3]) {
+        let mut root = PaneNode::leaf(Uuid::new_v4());
+        let a = root.first_leaf();
+        let b = root.split_leaf(a, SplitKind::V, Uuid::new_v4()).unwrap();
+        root.equalize_toward(b, SplitKind::V);
+        let c = root.split_leaf(b, SplitKind::V, Uuid::new_v4()).unwrap();
+        root.equalize_toward(c, SplitKind::V);
+        (root, [a, b, c])
+    }
+
+    #[test]
+    fn equalize_keeps_a_cross_split_as_one_pane() {
+        let mut root = PaneNode::leaf(Uuid::new_v4());
+        let a = root.first_leaf();
+        let b = root.split_leaf(a, SplitKind::V, Uuid::new_v4()).unwrap();
+        root.equalize_toward(b, SplitKind::V);
+        // Divide o da direita na horizontal: a raiz V continua meio a meio.
+        let c = root.split_leaf(b, SplitKind::H, Uuid::new_v4()).unwrap();
+        root.equalize_toward(c, SplitKind::H);
+        let mut r = Vec::new();
+        ratios(&root, &mut r);
+        assert_eq!(r, vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn closing_the_first_or_the_middle_of_three_gives_halves() {
+        for pick in [0, 1] {
+            let (root, panes) = three_in_a_row();
+            let target = panes[pick];
+            let (kind, neighbor) = root.close_hint(target).unwrap();
+            let mut root = root.remove_leaf(target).unwrap();
+            root.equalize_toward(neighbor, kind);
+            let mut r = Vec::new();
+            ratios(&root, &mut r);
+            assert_eq!(r, vec![0.5], "fechando {pick}");
+        }
+    }
 }
