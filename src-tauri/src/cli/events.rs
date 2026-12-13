@@ -174,17 +174,17 @@ pub fn render(event: &Event) -> String {
     };
     let agent = |a: &Option<AgentEntry>| match a {
         Some(a) => format!("{} · {}", a.name, super::state_label(a.state.as_deref())),
-        None => "sem agente".into(),
+        None => "no agent".into(),
     };
     match event {
         Event::PaneOpened {
             pane, label, kind, ..
-        } => format!("abriu    {}  {label}  [{kind}]", short(pane)),
-        Event::PaneClosed { pane } => format!("fechou   {}", short(pane)),
+        } => format!("opened   {}  {label}  [{kind}]", short(pane)),
+        Event::PaneClosed { pane } => format!("closed   {}", short(pane)),
         Event::PaneMoved { pane, position, .. } => {
-            format!("moveu    {}  → posição {position}", short(pane))
+            format!("moved    {}  → position {position}", short(pane))
         }
-        Event::Agent { pane, agent: a } => format!("agente   {}  {}", short(pane), agent(a)),
+        Event::Agent { pane, agent: a } => format!("agent    {}  {}", short(pane), agent(a)),
     }
 }
 
@@ -555,7 +555,7 @@ impl Hub {
     ) -> Result<(Arc<Subscriber>, u64, Snapshot), &'static str> {
         let mut inner = self.inner.lock();
         if inner.subscribers.len() >= MAX_SUBSCRIBERS {
-            return Err("muitos `tyba events` abertos; feche algum e tente de novo");
+            return Err("too many `tyba events` open; close one and try again");
         }
         // Layout mais velho que o do hub (um `emit_layout` chegou entre a
         // leitura e o lock) é descartado aqui dentro.
@@ -634,7 +634,7 @@ pub fn watch(socket: &Path, json: bool, out: &mut impl Write, err: &mut impl Wri
     loop {
         match watch_once(socket, json, &mut known, out, err) {
             Ended::Reread => {
-                let _ = writeln!(err, "tyba: a fila de eventos encheu; relendo o estado");
+                let _ = writeln!(err, "tyba: the event queue filled up; rereading the state");
             }
             Ended::Exit(code) => return code,
         }
@@ -676,7 +676,11 @@ fn watch_once(
     };
     let mut line = String::new();
     if !matches!(read_line(&mut line), Ok(n) if n > 0) {
-        return fail(err, EXIT_FAILURE, "o TYBA fechou a conexão sem responder");
+        return fail(
+            err,
+            EXIT_FAILURE,
+            "TYBA closed the connection without answering",
+        );
     }
     let first: serde_json::Value = match serde_json::from_str(line.trim_end()) {
         Ok(v) => v,
@@ -684,7 +688,7 @@ fn watch_once(
             return fail(
                 err,
                 EXIT_FAILURE,
-                &format!("resposta inválida do TYBA: {e}"),
+                &format!("invalid response from TYBA: {e}"),
             )
         }
     };
@@ -696,13 +700,13 @@ fn watch_once(
                 return fail(
                     err,
                     EXIT_FAILURE,
-                    &format!("resposta inválida do TYBA: {e}"),
+                    &format!("invalid response from TYBA: {e}"),
                 )
             }
         };
         let message = response
             .error
-            .unwrap_or_else(|| "o TYBA recusou o pedido".into());
+            .unwrap_or_else(|| "TYBA refused the request".into());
         return fail(err, response.code.unwrap_or(EXIT_FAILURE), &message);
     }
     let (snapshot, revision) = match serde_json::from_value::<Frame>(first) {
@@ -713,12 +717,12 @@ fn watch_once(
                     return fail(
                         err,
                         EXIT_FAILURE,
-                        &format!("resposta inválida do TYBA: {e}"),
+                        &format!("invalid response from TYBA: {e}"),
                     )
                 }
             }
         }
-        _ => return fail(err, EXIT_FAILURE, "o TYBA não começou pelo estado"),
+        _ => return fail(err, EXIT_FAILURE, "TYBA did not start with the state"),
     };
     let write = |out: &mut dyn Write, event: &Event, seq: Option<u64>, revision: u64| {
         writeln!(out, "{}", line_of(event, json, seq, revision)).and_then(|_| out.flush())
@@ -735,27 +739,27 @@ fn watch_once(
         // No stderr: o stdout do `--json` fica só com eventos. Sem isto o
         // bloco parece travado até a primeira mudança.
         None => {
-            let _ = writeln!(err, "observando o TYBA… (Ctrl-C para sair)");
+            let _ = writeln!(err, "watching TYBA… (Ctrl-C to stop)");
         }
     }
     let listing = known.insert(snapshot.listing);
     let mut last_seq = snapshot.through_seq;
     loop {
         if !matches!(read_line(&mut line), Ok(n) if n > 0) {
-            return fail(err, super::EXIT_NOT_RUNNING, "o TYBA fechou");
+            return fail(err, super::EXIT_NOT_RUNNING, "TYBA closed");
         }
         let frame: Frame = match serde_json::from_str(line.trim_end()) {
             Ok(f) => f,
-            Err(e) => return fail(err, EXIT_FAILURE, &format!("evento inválido do TYBA: {e}")),
+            Err(e) => return fail(err, EXIT_FAILURE, &format!("invalid event from TYBA: {e}")),
         };
         if frame.seq != last_seq + 1 {
-            return fail(err, EXIT_FAILURE, "evento fora de ordem; rode de novo");
+            return fail(err, EXIT_FAILURE, "event out of order; run again");
         }
         last_seq = frame.seq;
         if frame.kind == "closed" {
             return match frame.payload.get("reason").and_then(|r| r.as_str()) {
                 Some("backlog") => Ended::Reread,
-                _ => fail(err, super::EXIT_NOT_RUNNING, "o TYBA fechou"),
+                _ => fail(err, super::EXIT_NOT_RUNNING, "TYBA closed"),
             };
         }
         // Tipo que um app mais novo inventou: pula, não derruba o fluxo.
@@ -780,6 +784,6 @@ fn watch_once(
     fail(
         err,
         EXIT_FAILURE,
-        "a CLI do TYBA ainda não existe neste sistema (só Linux e macOS)",
+        "the TYBA CLI is not available on this system yet (Linux and macOS only)",
     )
 }

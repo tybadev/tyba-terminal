@@ -10,6 +10,7 @@
 //! `TYBA_PANE` no env de todo pane.
 
 pub mod events;
+pub mod help;
 pub mod idempotency;
 pub mod target;
 pub mod waiters;
@@ -48,80 +49,10 @@ const CLI_MODE: &str = "_cli";
 /// A skill que ensina o Claude Code a usar a CLI (`tyba skill`).
 const SKILL: &str = include_str!("skill.md");
 /// A linha que marca um `SKILL.md` como nosso: só esse o `install` sobrescreve.
-const SKILL_MARKER: &str = "<!-- Gerado por `tyba skill`.";
-
-const USAGE: &str = "\
-uso:
-  tyba ls [--json]       sessões e panes do TYBA aberto, com o estado do agente
-  tyba whoami [--json]   o pane de onde você chama (TYBA_PANE): sessão,
-                         workspace, pasta e se ele ainda existe no TYBA; pane
-                         que não existe mais sai com 3
-  tyba capture <pane> [--lines N] [--trim] [--unwrap] [--json]
-                         o scrollback do pane, já redigido (sem segredos),
-                         linha por linha como na tela; --trim tira as linhas
-                         em branco do fim; --unwrap junta as linhas que o
-                         terminal quebrou por largura
-  tyba run [--wait] [--split] [--cwd DIR] [--idempotency-key K] [--json] -- <comando>
-                         abre uma aba com um shell e digita o comando nela;
-                         com --split, divide o seu pane (lado a lado) em vez
-                         de abrir aba, e o foco fica com você; com --wait,
-                         espera o fim e devolve a saída (redigida) e sai com
-                         o código do comando
-  tyba wait <pane> [--for DURAÇÃO] [--json]
-                         espera o comando que está rodando no pane terminar e
-                         sai com o código dele; sem comando rodando, sai na
-                         hora com o código do último (0 se nenhum rodou);
-                         --for (30s, 5m, 1h, 500ms; número = segundos) limita
-                         a espera: passou do prazo, sai com 124
-  tyba send <pane> [--idempotency-key K] [--json] [--] <texto>
-                         manda o texto ao agente (claude, codex) do pane, só
-                         com ele parado esperando você; nunca a um shell nem
-                         a um prompt de permissão
-  tyba focus <pane>      leva o foco (workspace, aba e pane) para o pane
-  tyba focus --left|--right|--up|--down
-                         foca o vizinho do pane com foco naquela direção
-  tyba focus --back      volta ao pane que tinha o foco antes
-  tyba zoom <pane>       marca o pane como maximizado na aba (de novo desfaz)
-                         e foca nele; por enquanto só no estado do app: a
-                         tela ainda não desenha o zoom (chega com a UI)
-  tyba swap <pane> <pane>
-                         troca os dois de lugar; o foco fica na mesma aba
-  tyba move <pane> <left|right|up|down> <outro> [N]
-                         leva o pane para aquele lado do outro (até em outra
-                         aba), com o mesmo processo; N = % (10–90) que ele
-                         ocupa ali; recusa tirar o último pane de um
-                         workspace
-  tyba close <pane>      fecha o pane, como o × do app; recusa agente
-                         rodando ou esperando você (feche pelo app)
-  tyba resize <pane> <N> o pane passa a ocupar N% (10–90) do split em volta
-  tyba skill             imprime a skill do Claude Code para esta CLI
-  tyba skill install     instala (ou atualiza) a skill no Claude Code e no
-                         Codex: <home>/skills/tyba/SKILL.md, para cada um que
-                         existir (CLAUDE_CONFIG_DIR ou ~/.claude, CODEX_HOME
-                         ou ~/.codex); nunca sobrescreve um SKILL.md que não
-                         seja do tyba
-  tyba events [--json]   o que muda no TYBA aberto (pane abriu/fechou, estado
-                         do agente), uma linha por mudança, até o app fechar;
-                         o app empurra cada mudança na hora. Com --json, cada
-                         linha leva `seq` (sem buraco na conexão) e
-                         `revision` (sobe a cada mudança no app); se a CLI
-                         não acompanhar, ela relê o estado e segue, e as
-                         linhas da releitura vêm sem `seq`
-
---idempotency-key K (run e send): repetir o mesmo pedido com a mesma chave
-devolve a resposta da primeira vez em vez de rodar de novo (até 10 min;
-chave de 1 a 128 caracteres de A-Z a-z 0-9 . _ : -).
-
-<pane>: id, rótulo, posição no `tyba ls` ou sufixo do id, nessa ordem.
-<comando>: uma linha de shell (`tyba run -- 'cargo test | tail'`). Passa
-pelo guarda-corpo do TYBA, e o shell nasce com o hook pre-push dele.
-
-A CLI fala com o app aberto: com o TYBA fechado, ela sai com 4. No macOS e
-no Linux, com o processo das sessões de pé, os terminais seguem rodando e
-voltam quando o app abre; sem ele, fecham com o app.
-Saída: 0 ok, 1 falha, 2 uso inválido, 3 alvo não achado/ambíguo,
-       4 TYBA não está aberto, 124 prazo do `wait --for` acabou,
-       130 interrompido. `run --wait` e `wait` saem com o código do comando.";
+const SKILL_MARKER: &str = "<!-- Generated by `tyba skill`.";
+/// O marcador das versões em pt-BR da skill: um `SKILL.md` instalado por
+/// elas também é nosso, e o `install` o atualiza.
+const LEGACY_SKILL_MARKER: &str = "<!-- Gerado por `tyba skill`.";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlRequest {
@@ -391,7 +322,7 @@ pub fn close_refusal(session: &Session) -> Option<&'static str> {
         (
             SessionKind::Agent { .. },
             SessionStatus::Running | SessionStatus::AwaitingInput { .. },
-        ) => Some("o agente do pane está rodando ou esperando você; feche pelo app"),
+        ) => Some("the pane's agent is running or waiting for you; close it from the app"),
         _ => None,
     }
 }
@@ -426,12 +357,12 @@ pub fn checked_send_text(request: &ControlRequest) -> Result<String, ControlResp
     let raw = request.text.as_deref().unwrap_or("");
     let text = raw.trim();
     if text.is_empty() {
-        return Err(ControlResponse::error(EXIT_USAGE, "falta o texto"));
+        return Err(ControlResponse::error(EXIT_USAGE, "missing text"));
     }
     if raw.chars().any(char::is_control) {
         return Err(ControlResponse::error(
             EXIT_USAGE,
-            "o texto tem quebra de linha, TAB ou caractere de controle; mande uma linha só",
+            "the text has a newline, TAB or control character; send a single line",
         ));
     }
     // `!…` é o modo shell do Claude Code e do Codex: roda direto, sem
@@ -439,13 +370,13 @@ pub fn checked_send_text(request: &ControlRequest) -> Result<String, ControlResp
     if text.starts_with('!') {
         return Err(ControlResponse::error(
             EXIT_FAILURE,
-            "texto que começa com `!` vira comando de shell no agente; use `tyba run`",
+            "text starting with `!` becomes a shell command in the agent; use `tyba run`",
         ));
     }
     if text.starts_with('/') || ["exit", "quit"].contains(&text.to_lowercase().as_str()) {
         return Err(ControlResponse::error(
             EXIT_FAILURE,
-            "comando de barra e exit/quit não passam pelo `tyba send`; digite no pane",
+            "slash commands and exit/quit do not go through `tyba send`; type them in the pane",
         ));
     }
     if let Some(reason) = crate::agent::guard_rail::guard_rail(text) {
@@ -498,19 +429,19 @@ pub fn send_refusal(
     at_prompt: Option<bool>,
 ) -> Option<&'static str> {
     if !agent_in_front || at_prompt == Some(true) {
-        return Some("nenhum agente no pane; para rodar comando, use `tyba run`");
+        return Some("no agent in the pane; to run a command, use `tyba run`");
     }
     match input {
         SendInput::Text => {
             if !matches!(status, crate::session::SessionStatus::Idle { .. }) {
                 return Some(
-                    "o agente não está parado esperando você (trabalhando ou pedindo permissão); tente quando o turno acabar",
+                    "the agent is not idle waiting for you (working or asking for permission); try when the turn ends",
                 );
             }
         }
         SendInput::NotificationDeny => {
             if !crate::status::agent_events::is_native_prompt(status) {
-                return Some("o agente não está mais no prompt de permissão");
+                return Some("the agent is no longer at the permission prompt");
             }
         }
     }
@@ -526,7 +457,7 @@ pub fn abandoned_run(pane: &str) -> ControlResponse {
         ..ControlResponse::error(
             EXIT_FAILURE,
             format!(
-                "o comando já foi digitado no pane {pane} e segue rodando; quem pediu parou de esperar. Veja com `tyba capture {pane}`"
+                "the command was already typed into pane {pane} and is still running; the caller stopped waiting. See it with `tyba capture {pane}`"
             ),
         )
     }
@@ -564,13 +495,13 @@ pub fn checked_run_command(request: &ControlRequest) -> Result<String, ControlRe
     let raw = request.command.as_deref().unwrap_or("");
     let command = raw.trim();
     if command.is_empty() {
-        return Err(ControlResponse::error(EXIT_USAGE, "falta o comando"));
+        return Err(ControlResponse::error(EXIT_USAGE, "missing command"));
     }
     // No texto CRU: o `trim` também come TAB e quebra de linha das pontas.
     if raw.chars().any(char::is_control) {
         return Err(ControlResponse::error(
             EXIT_USAGE,
-            "o comando tem quebra de linha, TAB ou caractere de controle; mande uma linha só",
+            "the command has a newline, TAB or control character; send a single line",
         ));
     }
     if let Some(reason) = crate::agent::guard_rail::guard_rail(command) {
@@ -625,7 +556,7 @@ pub fn handle(
                 Err(response) => return response,
             };
             let Some(raw) = SessionId::parse_str(&pane).ok().and_then(&scrollback) else {
-                return ControlResponse::error(EXIT_FAILURE, "o pane não tem terminal vivo");
+                return ControlResponse::error(EXIT_FAILURE, "the pane has no live terminal");
             };
             to_response(serde_json::to_value(CaptureResult {
                 pane,
@@ -635,11 +566,11 @@ pub fn handle(
         "whoami" => {
             let pane = request.target.as_deref().unwrap_or("").trim();
             if pane.is_empty() {
-                return ControlResponse::error(EXIT_USAGE, "falta o pane (TYBA_PANE)");
+                return ControlResponse::error(EXIT_USAGE, "missing pane (TYBA_PANE)");
             }
             to_response(serde_json::to_value(whoami(layout, sessions, pane)))
         }
-        other => ControlResponse::error(EXIT_USAGE, format!("operação desconhecida: {other}")),
+        other => ControlResponse::error(EXIT_USAGE, format!("unknown operation: {other}")),
     }
 }
 
@@ -666,14 +597,14 @@ fn resolve_pane(listing: &Listing, target: &str) -> Result<String, ControlRespon
         .collect();
     match target::resolve(&refs, target) {
         Ok(i) => Ok(panes[i].id.clone()),
-        Err(target::TargetError::Empty) => Err(ControlResponse::error(EXIT_USAGE, "falta o pane")),
+        Err(target::TargetError::Empty) => Err(ControlResponse::error(EXIT_USAGE, "missing pane")),
         Err(target::TargetError::NotFound) => Err(ControlResponse::error(
             EXIT_TARGET,
-            format!("nenhum pane chamado '{target}' (veja `tyba ls`)"),
+            format!("no pane named '{target}' (see `tyba ls`)"),
         )),
         Err(target::TargetError::Ambiguous(ids)) => Err(ControlResponse::error(
             EXIT_TARGET,
-            format!("'{target}' é ambíguo: {}", ids.join(", ")),
+            format!("'{target}' is ambiguous: {}", ids.join(", ")),
         )),
     }
 }
@@ -761,7 +692,7 @@ pub fn whoami(layout: &LayoutState, sessions: &[Session], pane: &str) -> WhoamiR
 /// `--for`: `500ms`, `30s`, `5m`, `1h`; número sozinho = segundos. Em ms,
 /// maior que zero.
 fn parse_duration(text: &str) -> Result<u64, String> {
-    let bad = || format!("--for pede uma duração como 30s, 5m, 1h ou 500ms, veio '{text}'");
+    let bad = || format!("--for takes a duration like 30s, 5m, 1h or 500ms, got '{text}'");
     let (number, unit_ms) = if let Some(n) = text.strip_suffix("ms") {
         (n, 1)
     } else if let Some(n) = text.strip_suffix('s') {
@@ -796,13 +727,17 @@ pub fn resolve_control_socket_path() -> PathBuf {
 ///   primeiro argumento devolve `None` e o app sobe normalmente.
 pub fn maybe_run_cli_mode() -> Option<i32> {
     let args = cli_args(std::env::args().skip(1).collect())?;
+    use std::io::IsTerminal;
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
-    Some(run(
+    // Negrito só para gente: TTY e sem `NO_COLOR` (https://no-color.org).
+    let bold = stdout.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    Some(run_styled(
         &args,
         &resolve_control_socket_path(),
         &mut stdout.lock(),
         &mut stderr.lock(),
+        bold,
     ))
 }
 
@@ -848,16 +783,16 @@ fn install_skill(homes: &[(&str, PathBuf)], out: &mut impl Write, err: &mut impl
     let mut refused = false;
     for (agent, home) in homes {
         if !home.is_dir() {
-            let _ = writeln!(out, "{agent}: {} não existe, pulado", home.display());
+            let _ = writeln!(out, "{agent}: {} does not exist, skipped", home.display());
             continue;
         }
         let dir = home.join("skills").join("tyba");
         let file = dir.join("SKILL.md");
         if let Ok(existing) = std::fs::read_to_string(&file) {
-            if !existing.contains(SKILL_MARKER) {
+            if !existing.contains(SKILL_MARKER) && !existing.contains(LEGACY_SKILL_MARKER) {
                 let _ = writeln!(
                     err,
-                    "tyba: {agent}: {} não foi gerado pelo tyba; não sobrescrevi",
+                    "tyba: {agent}: {} was not written by tyba; left it alone",
                     file.display()
                 );
                 refused = true;
@@ -877,7 +812,7 @@ fn install_skill(homes: &[(&str, PathBuf)], out: &mut impl Write, err: &mut impl
     }
     if refused || installed == 0 {
         if installed == 0 && !refused {
-            let _ = writeln!(err, "tyba: nem Claude Code nem Codex instalados");
+            let _ = writeln!(err, "tyba: neither Claude Code nor Codex is installed");
         }
         return EXIT_FAILURE;
     }
@@ -896,11 +831,11 @@ struct Invocation {
 /// um pane do TYBA não há o que dividir — erro de uso, antes de conectar.
 fn split_origin(pane: Option<String>) -> Result<String, String> {
     pane.filter(|p| !p.trim().is_empty())
-        .ok_or_else(|| "--split só funciona dentro de um pane do TYBA (falta TYBA_PANE)".into())
+        .ok_or_else(|| "--split only works inside a TYBA pane (TYBA_PANE is not set)".into())
 }
 
 fn parse_args(args: &[String]) -> Result<Invocation, String> {
-    let (op, rest) = args.split_first().ok_or("falta o subcomando")?;
+    let (op, rest) = args.split_first().ok_or("missing command")?;
     let mut json = false;
     let mut lines = None;
     let mut wait = false;
@@ -938,22 +873,22 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             }
             "--for" if op == "wait" => {
                 timeout_ms = Some(parse_duration(
-                    rest.next().ok_or("--for pede uma duração")?,
+                    rest.next().ok_or("--for takes a duration")?,
                 )?);
                 continue;
             }
             flag @ ("--left" | "--right" | "--up" | "--down" | "--back") if op == "focus" => {
                 if direction.is_some() {
-                    return Err("`tyba focus` recebe uma direção só".into());
+                    return Err("`tyba focus` takes a single direction".into());
                 }
                 direction = Some(flag.trim_start_matches('-').into());
                 continue;
             }
             "--idempotency-key" if op == "run" || op == "send" => {
-                let key = rest.next().ok_or("--idempotency-key pede uma chave")?;
+                let key = rest.next().ok_or("--idempotency-key takes a key")?;
                 if !idempotency::valid_key(key) {
                     return Err(format!(
-                        "a chave tem de ter 1 a {} caracteres de A-Z a-z 0-9 . _ : -",
+                        "the key must be 1 to {} characters of A-Z a-z 0-9 . _ : -",
                         idempotency::MAX_KEY_LEN
                     ));
                 }
@@ -961,13 +896,13 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 continue;
             }
             "--cwd" if op == "run" => {
-                let dir = PathBuf::from(rest.next().ok_or("--cwd pede uma pasta")?);
+                let dir = PathBuf::from(rest.next().ok_or("--cwd takes a directory")?);
                 // Relativo vale a partir de quem chamou, não da pasta do app.
                 let dir = if dir.is_absolute() {
                     dir
                 } else {
                     std::env::current_dir()
-                        .map_err(|e| format!("--cwd relativo sem pasta atual: {e}"))?
+                        .map_err(|e| format!("relative --cwd without a current directory: {e}"))?
                         .join(dir)
                 };
                 cwd = Some(dir.to_string_lossy().into_owned());
@@ -978,7 +913,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 command = Some(words.join(" "));
                 continue;
             }
-            "--lines" => Some(rest.next().ok_or("--lines pede um número")?.as_str()),
+            "--lines" => Some(rest.next().ok_or("--lines takes a number")?.as_str()),
             other => other.strip_prefix("--lines="),
         };
         match value {
@@ -987,11 +922,11 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     n.parse::<usize>()
                         .ok()
                         .filter(|n| *n > 0)
-                        .ok_or(format!("--lines pede um número maior que zero, veio '{n}'"))?,
+                        .ok_or(format!("--lines takes a number above zero, got '{n}'"))?,
                 );
             }
             None if arg.starts_with('-') && arg.len() > 1 => {
-                return Err(format!("argumento desconhecido: {arg}"))
+                return Err(format!("unknown option: {arg}"))
             }
             None => positional.push(arg.clone()),
         }
@@ -1009,7 +944,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             json,
             split: false,
         }),
-        ("ls", _) => Err("`tyba ls` não recebe pane nem --lines".into()),
+        ("ls", _) => Err("`tyba ls` takes no pane and no --lines".into()),
         ("capture", [target]) => Ok(Invocation {
             request: ControlRequest {
                 trim,
@@ -1019,8 +954,8 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             json,
             split: false,
         }),
-        ("capture", []) => Err("falta o pane: `tyba capture <pane>`".into()),
-        ("capture", _) => Err("`tyba capture` recebe um pane só".into()),
+        ("capture", []) => Err("missing pane: `tyba capture <pane>`".into()),
+        ("capture", _) => Err("`tyba capture` takes a single pane".into()),
         ("run", []) if lines.is_none() => match command {
             Some(command) if !command.trim().is_empty() => Ok(Invocation {
                 request: ControlRequest {
@@ -1033,21 +968,21 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 json,
                 split,
             }),
-            _ => Err("falta o comando: `tyba run -- <comando>`".into()),
+            _ => Err("missing command: `tyba run -- <command>`".into()),
         },
         ("events", []) if lines.is_none() => Ok(Invocation {
             request: request("events", None),
             json,
             split: false,
         }),
-        ("events", _) => Err("`tyba events` não recebe pane nem --lines".into()),
+        ("events", _) => Err("`tyba events` takes no pane and no --lines".into()),
         // O pane vem do `TYBA_PANE`, no [`run`].
         ("whoami", []) if lines.is_none() => Ok(Invocation {
             request: request("whoami", None),
             json,
             split: false,
         }),
-        ("whoami", _) => Err("`tyba whoami` não recebe pane: usa o TYBA_PANE".into()),
+        ("whoami", _) => Err("`tyba whoami` takes no pane: it uses TYBA_PANE".into()),
         ("wait", [target]) if lines.is_none() => Ok(Invocation {
             request: ControlRequest {
                 timeout_ms,
@@ -1056,15 +991,15 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             json,
             split: false,
         }),
-        ("wait", _) => Err("uso: `tyba wait <pane> [--for 30s]`".into()),
+        ("wait", _) => Err("usage: `tyba wait <pane> [--for 30s]`".into()),
         ("send", [target, words @ ..]) if lines.is_none() => {
             let text = match (command, words.is_empty()) {
                 (Some(text), true) => text,
                 (None, false) => words.join(" "),
-                _ => return Err("o texto vem depois do pane, com ou sem `--`".into()),
+                _ => return Err("the text goes after the pane, with or without `--`".into()),
             };
             if text.trim().is_empty() {
-                return Err("falta o texto: `tyba send <pane> <texto>`".into());
+                return Err("missing text: `tyba send <pane> <text>`".into());
             }
             Ok(Invocation {
                 request: ControlRequest {
@@ -1076,7 +1011,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 split: false,
             })
         }
-        ("send", _) => Err("uso: `tyba send <pane> <texto>`".into()),
+        ("send", _) => Err("usage: `tyba send <pane> <text>`".into()),
         ("focus", []) if lines.is_none() && direction.is_some() => Ok(Invocation {
             request: ControlRequest {
                 direction,
@@ -1086,14 +1021,14 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             split: false,
         }),
         ("focus", _) if direction.is_some() => {
-            Err("`tyba focus --<direção>` não recebe pane: parte do pane com foco".into())
+            Err("`tyba focus --<direction>` takes no pane: it starts from the focused pane".into())
         }
         (op @ ("focus" | "close" | "zoom"), [target]) if lines.is_none() => Ok(Invocation {
             request: request(op, Some(target.clone())),
             json,
             split: false,
         }),
-        (op @ ("focus" | "close" | "zoom"), _) => Err(format!("uso: `tyba {op} <pane>`")),
+        (op @ ("focus" | "close" | "zoom"), _) => Err(format!("usage: `tyba {op} <pane>`")),
         ("swap", [a, b]) if lines.is_none() => Ok(Invocation {
             request: ControlRequest {
                 other: Some(b.clone()),
@@ -1102,10 +1037,10 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             json,
             split: false,
         }),
-        ("swap", _) => Err("uso: `tyba swap <pane> <pane>`".into()),
+        ("swap", _) => Err("usage: `tyba swap <pane> <pane>`".into()),
         ("move", [pane, side, anchor, rest @ ..]) if lines.is_none() && rest.len() <= 1 => {
             if crate::layout::arrange::Direction::parse(side).is_none() {
-                return Err(format!("o lado é left, right, up ou down, veio '{side}'"));
+                return Err(format!("the side is left, right, up or down, got '{side}'"));
             }
             let percent = match rest.first() {
                 None => None,
@@ -1122,7 +1057,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 split: false,
             })
         }
-        ("move", _) => Err("uso: `tyba move <pane> <left|right|up|down> <outro> [10–90]`".into()),
+        ("move", _) => Err("usage: `tyba move <pane> <left|right|up|down> <other> [10–90]`".into()),
         ("resize", [target, percent]) if lines.is_none() => {
             let percent = parse_percent(percent)?;
             Ok(Invocation {
@@ -1134,11 +1069,11 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 split: false,
             })
         }
-        ("resize", _) => Err("uso: `tyba resize <pane> <10–90>`".into()),
+        ("resize", _) => Err("usage: `tyba resize <pane> <10–90>`".into()),
         ("run", _) => {
-            Err("`tyba run` não recebe pane nem --lines; o comando vem depois de `--`".into())
+            Err("`tyba run` takes no pane and no --lines; the command goes after `--`".into())
         }
-        (other, _) => Err(format!("subcomando desconhecido: {other}")),
+        (other, _) => Err(format!("unknown command '{other}'")),
     }
 }
 
@@ -1148,30 +1083,85 @@ fn parse_percent(text: &str) -> Result<u8, String> {
         .parse::<u8>()
         .ok()
         .filter(|n| (10..=90).contains(n))
-        .ok_or(format!("o tamanho é um número de 10 a 90, veio '{text}'"))
+        .ok_or(format!("the size is a number from 10 to 90, got '{text}'"))
 }
 
 /// O cliente inteiro, com o endereço e as saídas na mão (o teste usa um
-/// socket num tempdir).
+/// socket num tempdir). Ajuda sem negrito: ver [`run_styled`].
 pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl Write) -> i32 {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("help" | "--help" | "-h")
-    ) {
-        let _ = writeln!(out, "{USAGE}");
+    run_styled(args, socket, out, err, false)
+}
+
+/// O pedido de ajuda em `args`, se houver: `None` = não é ajuda;
+/// `Some(None)` = a ajuda geral; `Some(Some(cmd))` = a de um comando.
+/// `--help`/`-h` depois de `--` é texto do comando, não ajuda.
+fn help_request(args: &[String]) -> Option<Option<&str>> {
+    let first = args.first().map(String::as_str);
+    match first {
+        None | Some("--help" | "-h") => return Some(None),
+        Some("help") => return Some(args.get(1).map(String::as_str)),
+        _ => {}
+    }
+    args[1..]
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--help" || a == "-h")
+        .then_some(first)
+}
+
+/// Erro de uso: uma linha de erro e onde achar a ajuda, nunca a ajuda
+/// inteira.
+fn usage_error(err: &mut impl Write, command: &str, message: &str) -> i32 {
+    let _ = writeln!(
+        err,
+        "tyba: {message}\nRun 'tyba {command} --help' for usage."
+    );
+    EXIT_USAGE
+}
+
+/// [`run`], com `bold` dizendo se os cabeçalhos da ajuda saem em negrito
+/// (stdout é TTY e sem `NO_COLOR`).
+pub fn run_styled(
+    args: &[String],
+    socket: &Path,
+    out: &mut impl Write,
+    err: &mut impl Write,
+    bold: bool,
+) -> i32 {
+    if let Some(topic) = help_request(args) {
+        let text = match topic {
+            None => help::GENERAL,
+            Some(command) => match help::command(command) {
+                Some(text) => text,
+                None => {
+                    let _ = writeln!(
+                        err,
+                        "tyba: unknown command '{command}'\n{}",
+                        help::suggestion(&args[usize::from(args[0] == "help")..])
+                    );
+                    return EXIT_USAGE;
+                }
+            },
+        };
+        let _ = writeln!(out, "{}", help::styled(text, bold));
         return EXIT_OK;
     }
-    if args.first().map(String::as_str) == Some("skill") {
+    let command = args[0].as_str();
+    if !help::COMMANDS.contains(&command) {
+        let _ = writeln!(
+            err,
+            "tyba: unknown command '{command}'\n{}",
+            help::suggestion(args)
+        );
+        return EXIT_USAGE;
+    }
+    if command == "skill" {
         if args.get(1).map(String::as_str) == Some("install") && args.len() == 2 {
             let homes = skill_homes(|k| std::env::var(k).ok(), crate::ssh::home_dir());
             return install_skill(&homes, out, err);
         }
         if args.len() > 1 {
-            let _ = writeln!(
-                err,
-                "tyba: uso: `tyba skill` ou `tyba skill install`\n\n{USAGE}"
-            );
-            return EXIT_USAGE;
+            return usage_error(err, "skill", "usage: `tyba skill` or `tyba skill install`");
         }
         return match out.write_all(SKILL.as_bytes()) {
             Ok(()) => EXIT_OK,
@@ -1180,10 +1170,7 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
     }
     let mut invocation = match parse_args(args) {
         Ok(i) => i,
-        Err(message) => {
-            let _ = writeln!(err, "tyba: {message}\n\n{USAGE}");
-            return EXIT_USAGE;
-        }
+        Err(message) => return usage_error(err, command, &message),
     };
     if invocation.split {
         match split_origin(std::env::var("TYBA_PANE").ok()) {
@@ -1203,7 +1190,7 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
             None => {
                 let _ = writeln!(
                     err,
-                    "tyba: você não está num pane do TYBA (falta TYBA_PANE)"
+                    "tyba: you are not in a TYBA pane (TYBA_PANE is not set)"
                 );
                 return EXIT_USAGE;
             }
@@ -1226,7 +1213,7 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
             response
                 .error
                 .as_deref()
-                .unwrap_or("o TYBA recusou o pedido")
+                .unwrap_or("TYBA refused the request")
         );
         return response.code.unwrap_or(EXIT_FAILURE);
     }
@@ -1236,7 +1223,7 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
         let pane = result.get("pane").and_then(|p| p.as_str()).unwrap_or("");
         let _ = writeln!(
             err,
-            "tyba: o pane {pane} (TYBA_PANE) não existe mais no TYBA aberto"
+            "tyba: pane {pane} (TYBA_PANE) no longer exists in the open TYBA"
         );
     }
     let rendered = if invocation.json {
@@ -1257,9 +1244,12 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
     } else if invocation.request.op == "send" {
         serde_json::from_value::<SendResult>(result).map(|r| {
             if r.delivered {
-                format!("entregue a {}\n", r.pane)
+                format!("delivered to {}\n", r.pane)
             } else {
-                format!("escrito em {}, mas o agente não começou o turno\n", r.pane)
+                format!(
+                    "typed into {}, but the agent did not start the turn\n",
+                    r.pane
+                )
             }
         })
     } else if matches!(
@@ -1274,7 +1264,7 @@ pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl 
     let written = match rendered {
         Ok(text) => out.write_all(text.as_bytes()),
         Err(e) => {
-            let _ = writeln!(err, "tyba: resposta inesperada do TYBA: {e}");
+            let _ = writeln!(err, "tyba: unexpected response from TYBA: {e}");
             return EXIT_FAILURE;
         }
     };
@@ -1320,7 +1310,7 @@ fn command_exit_code(invocation: &Invocation, result: &serde_json::Value) -> i32
 fn render_listing(listing: &Listing) -> String {
     let mut text = String::new();
     for ws in &listing.workspaces {
-        let mark = if ws.active { " (ativa)" } else { "" };
+        let mark = if ws.active { " (active)" } else { "" };
         text.push_str(&format!("{}{mark}\n", ws.name));
         for pane in &ws.panes {
             let short: String = pane.id.chars().filter(|c| *c != '-').collect();
@@ -1337,32 +1327,32 @@ fn render_listing(listing: &Listing) -> String {
         }
     }
     if listing.workspaces.is_empty() {
-        text.push_str("nenhuma sessão aberta\n");
+        text.push_str("no sessions open\n");
     }
     text
 }
 
 fn render_whoami(w: &WhoamiResult) -> String {
-    let mut text = format!("pane       {}\nsessão     {}\n", w.pane, w.session);
+    let mut text = format!("pane       {}\nsession    {}\n", w.pane, w.session);
     if !w.exists {
-        text.push_str("estado     não existe mais no TYBA aberto\n");
+        text.push_str("state      no longer exists in the open TYBA\n");
         return text;
     }
     let or_dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "—".into());
     text.push_str(&format!("workspace  {}\n", or_dash(&w.workspace)));
-    text.push_str(&format!("rótulo     {}\n", or_dash(&w.label)));
-    text.push_str(&format!("pasta      {}\n", or_dash(&w.cwd)));
+    text.push_str(&format!("label      {}\n", or_dash(&w.label)));
+    text.push_str(&format!("folder     {}\n", or_dash(&w.cwd)));
     text
 }
 
 fn state_label(state: Option<&str>) -> &'static str {
     match state {
-        Some("running") => "rodando",
-        Some("awaiting_input") => "esperando você",
-        Some("idle") => "parado",
-        Some("exited") => "saiu",
-        Some("failed") => "falhou",
-        _ => "sem sinal",
+        Some("running") => "running",
+        Some("awaiting_input") => "waiting for you",
+        Some("idle") => "idle",
+        Some("exited") => "exited",
+        Some("failed") => "failed",
+        _ => "no signal",
     }
 }
 
@@ -1380,16 +1370,19 @@ fn exchange(socket: &Path, request: &ControlRequest) -> Result<ControlResponse, 
     let timeout =
         (!request.wait && request.op != "wait").then(|| std::time::Duration::from_secs(10));
     let stream = open_request(socket, request, timeout)?;
-    let failure = |e: std::io::Error| (EXIT_FAILURE, format!("falha falando com o TYBA: {e}"));
+    let failure = |e: std::io::Error| (EXIT_FAILURE, format!("failed talking to TYBA: {e}"));
     let mut line = String::new();
     BufReader::new((&stream).take(MAX_RESPONSE_BYTES))
         .read_line(&mut line)
         .map_err(failure)?;
     if line.is_empty() {
-        return Err((EXIT_FAILURE, "o TYBA fechou a conexão sem responder".into()));
+        return Err((
+            EXIT_FAILURE,
+            "TYBA closed the connection without answering".into(),
+        ));
     }
     serde_json::from_str(line.trim_end())
-        .map_err(|e| (EXIT_FAILURE, format!("resposta inválida do TYBA: {e}")))
+        .map_err(|e| (EXIT_FAILURE, format!("invalid response from TYBA: {e}")))
 }
 
 /// Conecta (com as mesmas recusas de sempre: pasta que não é privada, peer de
@@ -1402,7 +1395,7 @@ fn open_request(
 ) -> Result<std::os::unix::net::UnixStream, (i32, String)> {
     use std::os::unix::net::UnixStream;
 
-    const NOT_RUNNING: &str = "o TYBA não está aberto (a CLI fala com o app aberto)";
+    const NOT_RUNNING: &str = "TYBA is not running (the CLI talks to the open app)";
     // Pasta que não é do usuário, ou aberta para os outros: alguém pode ter
     // plantado o socket. Recusa antes de conectar.
     if socket.parent().is_some_and(|dir| dir.exists())
@@ -1410,7 +1403,7 @@ fn open_request(
     {
         return Err((
             EXIT_FAILURE,
-            "a pasta do socket de controle não é privada deste usuário; recusado".into(),
+            "the control socket folder is not private to this user; refused".into(),
         ));
     }
     let stream = UnixStream::connect(socket).map_err(|_| (EXIT_NOT_RUNNING, NOT_RUNNING.into()))?;
@@ -1421,10 +1414,10 @@ fn open_request(
     if !ours {
         return Err((
             EXIT_FAILURE,
-            "o socket de controle não é de um TYBA deste usuário; recusado".into(),
+            "the control socket does not belong to this user's TYBA; refused".into(),
         ));
     }
-    let failure = |e: std::io::Error| (EXIT_FAILURE, format!("falha falando com o TYBA: {e}"));
+    let failure = |e: std::io::Error| (EXIT_FAILURE, format!("failed talking to TYBA: {e}"));
     let _ = stream.set_read_timeout(timeout);
     let mut payload = serde_json::to_vec(request).map_err(|e| (EXIT_FAILURE, e.to_string()))?;
     payload.push(b'\n');
@@ -1436,7 +1429,7 @@ fn open_request(
 fn exchange(_socket: &Path, _request: &ControlRequest) -> Result<ControlResponse, (i32, String)> {
     Err((
         EXIT_FAILURE,
-        "a CLI do TYBA ainda não existe neste sistema (só Linux e macOS)".into(),
+        "the TYBA CLI is not available on this system yet (Linux and macOS only)".into(),
     ))
 }
 

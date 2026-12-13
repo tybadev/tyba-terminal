@@ -1031,7 +1031,7 @@ fn cli_send(
         Err(std::sync::TryLockError::WouldBlock) => {
             return ControlResponse::error(
                 EXIT_FAILURE,
-                "outro `tyba send` em andamento; tente de novo",
+                "another `tyba send` is in progress; try again",
             )
         }
     };
@@ -1045,11 +1045,11 @@ fn cli_send(
         Err(response) => return response,
     };
     let Ok(id) = pane.parse::<SessionId>() else {
-        return ControlResponse::error(EXIT_FAILURE, "pane inválido");
+        return ControlResponse::error(EXIT_FAILURE, "invalid pane");
     };
     let refusal = |state: &AppState| {
         let Some(session) = state.sessions.get(id) else {
-            return Some("o pane fechou");
+            return Some("the pane closed");
         };
         cli::send_refusal(
             cli::SendInput::Text,
@@ -1077,7 +1077,7 @@ fn cli_send(
         if let Err(e) = state.pty_pool.write(id, &payload) {
             return ControlResponse::error(
                 EXIT_FAILURE,
-                format!("não deu para escrever no pane: {e}"),
+                format!("could not write to the pane: {e}"),
             );
         }
         if !strategy.delay.is_zero() {
@@ -1088,13 +1088,13 @@ fn cli_send(
         if let Some(reason) = refusal(&state) {
             return ControlResponse::error(
                 EXIT_FAILURE,
-                format!("texto colado mas não enviado: {reason}"),
+                format!("text pasted but not sent: {reason}"),
             );
         }
         if let Err(e) = state.pty_pool.write(id, strategy.submit_bytes) {
             return ControlResponse::error(
                 EXIT_FAILURE,
-                format!("não deu para escrever no pane: {e}"),
+                format!("could not write to the pane: {e}"),
             );
         }
     }
@@ -1136,16 +1136,19 @@ fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
                 "back" => state.layout.focus_back(),
                 other => match layout::arrange::Direction::parse(other) {
                     Some(dir) => state.layout.focus_direction(dir),
-                    None => return ControlResponse::error(cli::EXIT_USAGE, "direção desconhecida"),
+                    None => return ControlResponse::error(cli::EXIT_USAGE, "unknown direction"),
                 },
             };
             let pane = match moved {
                 Ok(Some(pane)) => pane,
                 Ok(None) if direction == "back" => {
-                    return ControlResponse::error(EXIT_FAILURE, "não há foco anterior para voltar")
+                    return ControlResponse::error(
+                        EXIT_FAILURE,
+                        "there is no previous focus to go back to",
+                    )
                 }
                 Ok(None) => {
-                    return ControlResponse::error(EXIT_FAILURE, "nenhum pane naquela direção")
+                    return ControlResponse::error(EXIT_FAILURE, "no pane in that direction")
                 }
                 Err(e) => return ControlResponse::error(EXIT_FAILURE, e.to_string()),
             };
@@ -1165,7 +1168,9 @@ fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
             pane.parse::<SessionId>()
                 .ok()
                 .and_then(|id| Some((pane.clone(), id, state.layout.pane_of_session(id)?)))
-                .ok_or_else(|| ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela"))
+                .ok_or_else(|| {
+                    ControlResponse::error(EXIT_FAILURE, "the pane is no longer on screen")
+                })
         };
     let (pane, session_id, pane_id) = match locate(request.target.as_deref()) {
         Ok(found) => found,
@@ -1180,7 +1185,7 @@ fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
             .map_err(|e| e.to_string()),
         "close" => {
             let Some(session) = sessions.iter().find(|s| s.id == session_id) else {
-                return ControlResponse::error(EXIT_FAILURE, "o pane não está mais na tela");
+                return ControlResponse::error(EXIT_FAILURE, "the pane is no longer on screen");
             };
             match cli::close_refusal(session) {
                 Some(reason) => return ControlResponse::error(EXIT_FAILURE, reason),
@@ -1196,7 +1201,7 @@ fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
             Err(layout::LayoutError::NotASplit(_)) => {
                 return ControlResponse::error(
                     EXIT_FAILURE,
-                    "o pane está sozinho na aba; não há o que maximizar",
+                    "the pane is alone in its tab; nothing to zoom",
                 )
             }
             Err(e) => Err(e.to_string()),
@@ -1216,7 +1221,7 @@ fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
                 else {
                     return ControlResponse::error(
                         cli::EXIT_USAGE,
-                        "falta o lado (left, right, up, down)",
+                        "missing side (left, right, up, down)",
                     );
                 };
                 let share = request.percent.map(|p| f64::from(p) / 100.0);
@@ -1228,7 +1233,7 @@ fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
                     Ok(())
                 }
                 Err(layout::LayoutError::SamePane(_)) => {
-                    return ControlResponse::error(EXIT_FAILURE, "os dois alvos são o mesmo pane")
+                    return ControlResponse::error(EXIT_FAILURE, "both targets are the same pane")
                 }
                 Err(e) => Err(e.to_string()),
             }
@@ -1245,12 +1250,12 @@ fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
                 Err(layout::LayoutError::NotASplit(_)) => {
                     return ControlResponse::error(
                         EXIT_FAILURE,
-                        "o pane está sozinho na aba; não há o que redimensionar",
+                        "the pane is alone in its tab; nothing to resize",
                     )
                 }
                 Err(e) => Err(e.to_string()),
             },
-            None => return ControlResponse::error(cli::EXIT_USAGE, "falta o tamanho (10–90)"),
+            None => return ControlResponse::error(cli::EXIT_USAGE, "missing size (10–90)"),
         },
     };
     respond(done.map(|()| cli::LayoutResult { pane, zoomed }))
@@ -1279,14 +1284,14 @@ fn cli_run(
     };
     let state = app.state::<AppState>();
     if !state.boot.wait_ready(BOOT_WAIT) {
-        return ControlResponse::error(EXIT_FAILURE, "o TYBA ainda está abrindo; tente de novo");
+        return ControlResponse::error(EXIT_FAILURE, "TYBA is still starting; try again");
     }
     let hooks = match session::ensure_git_hooks() {
         Ok(dir) => dir,
         Err(detail) => {
             return ControlResponse::error(
                 EXIT_FAILURE,
-                format!("sem o hook pre-push do TYBA ({detail}); recusado"),
+                format!("no TYBA pre-push hook ({detail}); refused"),
             )
         }
     };
@@ -1299,7 +1304,7 @@ fn cli_run(
     }
     let cwd = request.cwd.as_deref().map(std::path::PathBuf::from);
     if cwd.as_deref().is_some_and(|dir| !dir.is_dir()) {
-        return ControlResponse::error(cli::EXIT_USAGE, "--cwd não é uma pasta");
+        return ControlResponse::error(cli::EXIT_USAGE, "--cwd is not a directory");
     }
     // `--split`: acha o pane de quem chamou ANTES de criar a sessão — pane que
     // não existe mais não deixa shell órfão para trás.
@@ -1313,7 +1318,7 @@ fn cli_run(
             None => {
                 return ControlResponse::error(
                     cli::EXIT_TARGET,
-                    "o pane de onde o `--split` veio não está mais na tela",
+                    "the pane `--split` came from is no longer on screen",
                 )
             }
         },
@@ -1383,11 +1388,11 @@ fn cli_run(
         if state.pty_pool.hook_expected(id) == Some(false) {
             return ControlResponse::error(
                 EXIT_FAILURE,
-                "o shell padrão não tem a integração do TYBA (só bash e zsh)",
+                "the default shell has no TYBA integration (bash and zsh only)",
             );
         }
         if std::time::Instant::now() >= deadline || !connected() {
-            return ControlResponse::error(EXIT_FAILURE, "o shell novo não chegou ao prompt");
+            return ControlResponse::error(EXIT_FAILURE, "the new shell never reached the prompt");
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -1423,7 +1428,10 @@ fn cli_run(
             match rx.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(done) => break cli::run_result(pane, done),
                 Err(RecvTimeoutError::Disconnected) => {
-                    return ControlResponse::error(EXIT_FAILURE, "o terminal fechou antes do fim")
+                    return ControlResponse::error(
+                        EXIT_FAILURE,
+                        "the terminal closed before the command finished",
+                    )
                 }
                 // Ninguém mais lê (Ctrl-C, timeout do agente): solta a vaga.
                 // O comando segue rodando na aba.
@@ -1469,7 +1477,7 @@ fn cli_wait(
         Err(response) => return response,
     };
     let Ok(id) = SessionId::parse_str(&pane) else {
-        return ControlResponse::error(EXIT_FAILURE, "o pane não tem terminal vivo");
+        return ControlResponse::error(EXIT_FAILURE, "the pane has no live terminal");
     };
     let respond = |result: cli::WaitResult| match serde_json::to_value(result) {
         Ok(value) => ControlResponse::ok(value),
@@ -1492,12 +1500,12 @@ fn cli_wait(
             cli::waiters::withdraw(&pane, ticket);
             return ControlResponse::error(
                 EXIT_FAILURE,
-                "o pane não tem a integração de shell do TYBA (só bash e zsh); não dá para saber quando o comando acaba",
+                "the pane has no TYBA shell integration (bash and zsh only); cannot tell when the command ends",
             );
         }
         None => {
             cli::waiters::withdraw(&pane, ticket);
-            return ControlResponse::error(EXIT_FAILURE, "o pane não tem terminal vivo");
+            return ControlResponse::error(EXIT_FAILURE, "the pane has no live terminal");
         }
     }
     let deadline = request
@@ -1517,24 +1525,30 @@ fn cli_wait(
                 })
             }
             Err(RecvTimeoutError::Disconnected) => {
-                return ControlResponse::error(EXIT_FAILURE, "o terminal fechou antes do fim")
+                return ControlResponse::error(
+                    EXIT_FAILURE,
+                    "the terminal closed before the command finished",
+                )
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
         if !connected() {
             cli::waiters::withdraw(&pane, ticket);
-            return ControlResponse::error(EXIT_FAILURE, "quem pediu parou de esperar");
+            return ControlResponse::error(EXIT_FAILURE, "the caller stopped waiting");
         }
         // O pane morreu sem fechar o bloco (o `cancel` só vem do `run`).
         if state.pty_pool.shell_at_prompt(id).is_none() {
             cli::waiters::withdraw(&pane, ticket);
-            return ControlResponse::error(EXIT_FAILURE, "o terminal fechou antes do fim");
+            return ControlResponse::error(
+                EXIT_FAILURE,
+                "the terminal closed before the command finished",
+            );
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             cli::waiters::withdraw(&pane, ticket);
             return ControlResponse::error(
                 cli::EXIT_TIMEOUT,
-                format!("o comando no pane {pane} segue rodando; o prazo do --for acabou"),
+                format!("the command in pane {pane} is still running; --for timed out"),
             );
         }
     }
