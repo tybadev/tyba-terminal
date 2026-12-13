@@ -465,8 +465,20 @@ impl CaptureMachine {
                         // consultar pelo canônico (que é o que o front tem)
                         // faria o escopo nunca casar, em silêncio.
                         self.canonical_cwd = Some(PathBuf::from(&payload.canonical));
-                        actions.push(Action::Cwd(payload));
                     }
+                    // Sai a cada prompt, mesmo repetido: a pasta do processo
+                    // do agente pode ter mudado o pane no meio, e o prompt que
+                    // volta é o mais recente. Quem filtra a repetição é o
+                    // `PaneCwd` da sessão — sem custo de IPC aqui.
+                    actions.push(Action::Cwd(SessionCwdPayload {
+                        cwd: path.to_string_lossy().into_owned(),
+                        canonical: self
+                            .canonical_cwd
+                            .as_deref()
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .into_owned(),
+                    }));
                 }
             }
         }
@@ -1372,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn the_command_line_marks_the_agent_and_the_cwd_is_reported_once() {
+    fn the_command_line_marks_the_agent_and_the_cwd_is_reported_every_prompt() {
         let mut machine = in_prompt_mode();
         let actions = machine.on_chunk(
             format!(
@@ -1391,9 +1403,16 @@ mod tests {
             Action::CommandState(state)
                 if state.agent_match && state.command.as_deref() == Some("claude --continue")
         )));
-        // Mesmo diretório de novo não vira evento.
+        // Mesmo diretório de novo sai de novo, igual: quem decide se vira
+        // evento é o `PaneCwd` (a pasta do agente pode ter mudado o pane).
         let again = machine.on_chunk(b"\x1b]7;file://host/tmp\x07", 2_100, false);
-        assert!(!again.iter().any(|a| matches!(a, Action::Cwd(_))));
+        let first = actions.iter().find_map(|a| match a {
+            Action::Cwd(payload) => Some(payload.clone()),
+            _ => None,
+        });
+        assert!(again
+            .iter()
+            .any(|a| matches!(a, Action::Cwd(payload) if Some(payload) == first.as_ref())));
     }
 
     #[test]

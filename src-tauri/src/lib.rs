@@ -524,6 +524,17 @@ fn poll_agent_probers(app: &AppHandle) {
             drive_disk_observer(app, &state, &leader_by_session, session_id, Some(&detected));
         }
     }
+    // A pasta do pane com agente vem do processo, não só do `OSC 7`: o
+    // `cd x && claude` numa linha só não passa pelo `precmd`. No tick que já
+    // existe (nada de timer novo), uma leitura por pane com agente; evento só
+    // quando a pasta mostrada muda.
+    for (session_id, leader) in &leader_by_session {
+        if let Some(agent) = state.agent_prober.detected(*session_id) {
+            if let Some(dir) = repo::process_cwd(agent.pid).or_else(|| repo::process_cwd(*leader)) {
+                state.pty_pool.offer_process_cwd(app, *session_id, &dir);
+            }
+        }
+    }
     let live: std::collections::HashSet<SessionId> = leader_by_session.keys().copied().collect();
     state
         .disk_observer
@@ -7042,6 +7053,9 @@ async fn session_cwd(
     state: State<'_, AppState>,
     id: SessionId,
 ) -> Result<Option<pty::SessionCwdPayload>, String> {
+    if let Some(shown) = state.pty_pool.shown_cwd(id) {
+        return Ok(Some(shown));
+    }
     let Some(pid) = state.pty_pool.leader_pid(id) else {
         return Ok(None);
     };
@@ -15558,12 +15572,17 @@ pub fn run() {
                             return cli_layout(&control_app, &request);
                         }
                         let state = control_app.state::<AppState>();
-                        cli::handle(
-                            &request,
-                            &state.layout.state(),
-                            &state.sessions.list(),
-                            |id| state.pty_pool.scrollback_rows(id),
-                        )
+                        // A pasta de cada pane é a que ele mostra agora (`OSC 7`
+                        // ou o processo do agente), não a do spawn.
+                        let mut sessions = state.sessions.list();
+                        for s in &mut sessions {
+                            if let Some(shown) = state.pty_pool.shown_cwd(s.id) {
+                                s.cwd = Some(std::path::PathBuf::from(shown.cwd));
+                            }
+                        }
+                        cli::handle(&request, &state.layout.state(), &sessions, |id| {
+                            state.pty_pool.scrollback_rows(id)
+                        })
                     });
                 let events_app = app.handle().clone();
                 let events = cli::server::EventsFeed {

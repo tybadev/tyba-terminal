@@ -172,15 +172,17 @@ fn parse_cwd(rest: &str) -> Option<ShellEvent> {
     let decoded = percent_encoding::percent_decode_str(&after[slash..])
         .decode_utf8()
         .ok()?;
-    if decoded.chars().any(|c| c.is_control()) {
+    display_cwd(&decoded).map(ShellEvent::Cwd)
+}
+
+/// A régua de uma pasta para exibição: a do `OSC 7` e a lida do processo do
+/// pane passam pelas duas mesmas recusas — caractere de controle (que viraria
+/// sequência na tela de quem mostra) e caminho vazio.
+pub(crate) fn display_cwd(text: &str) -> Option<std::path::PathBuf> {
+    if text.is_empty() || text.chars().any(|c| c.is_control()) {
         return None;
     }
-    let path = std::path::PathBuf::from(decoded.as_ref());
-    if path.as_os_str().is_empty() {
-        None
-    } else {
-        Some(ShellEvent::Cwd(path))
-    }
+    Some(std::path::PathBuf::from(text))
 }
 
 fn parse_osc(payload: &[u8]) -> Option<ShellEvent> {

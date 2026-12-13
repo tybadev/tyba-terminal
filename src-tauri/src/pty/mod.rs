@@ -23,6 +23,7 @@ mod holdback;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod host_tests;
 mod observe;
+mod pane_cwd;
 pub(crate) use tyba_ptyd::session_kill;
 pub mod tmux_control;
 
@@ -191,6 +192,10 @@ struct ScreenState {
     /// ou quando o shell não disse. É o que o `tyba wait` devolve com o
     /// shell já no prompt.
     last_exit_code: Option<i32>,
+    /// A pasta que o pane mostra — ver [`pane_cwd`]. Fica aqui para o pool
+    /// (leitura do processo do agente) e a thread leitora (`OSC 7`) filtrarem
+    /// contra o mesmo estado.
+    pane_cwd: pane_cwd::PaneCwd,
 }
 
 impl ScreenState {
@@ -206,6 +211,7 @@ impl ScreenState {
             command: SessionCommandPayload::default(),
             prompt_ready: false,
             last_exit_code: None,
+            pane_cwd: pane_cwd::PaneCwd::default(),
         }
     }
 
@@ -1584,6 +1590,9 @@ impl ProgramStatusLink {
 struct ActionSink<R: Runtime> {
     app: AppHandle<R>,
     session_id: PtyId,
+    /// Só para o filtro da pasta ([`ScreenState::pane_cwd`]): o lock é curto
+    /// e sai antes do `emit`.
+    screen: SharedScreen,
     command_event: String,
     cwd_event: String,
     prompt_mode_event: String,
@@ -1766,8 +1775,11 @@ impl<R: Runtime> ActionSink<R> {
                     );
                 }
                 capture::Action::Cwd(payload) => {
-                    let _ = self.app.emit(&self.cwd_event, payload);
-                    let _ = self.app.emit(EVENT_CWD_CHANGED, self.session_id);
+                    let shown = self.screen.lock().pane_cwd.offer(payload);
+                    if let Some(payload) = shown {
+                        let _ = self.app.emit(&self.cwd_event, payload);
+                        let _ = self.app.emit(EVENT_CWD_CHANGED, self.session_id);
+                    }
                 }
                 capture::Action::Live(_)
                 | capture::Action::LiveEcho(_)
@@ -2819,6 +2831,7 @@ impl PtyPool {
                 let sink = ActionSink {
                     app: app.clone(),
                     session_id,
+                    screen: Arc::clone(&reader_screen),
                     command_event,
                     cwd_event,
                     prompt_mode_event,
@@ -3452,6 +3465,36 @@ impl PtyPool {
 
     /// O estado do comando da sessão — o mesmo do `session://command`. Ver
     /// [`ScreenState::command`].
+    /// A pasta que o pane `id` mostra agora; `None` sem leitura ainda.
+    pub fn shown_cwd(&self, id: PtyId) -> Option<SessionCwdPayload> {
+        let screen = self.screen_of(id)?;
+        let shown = screen.lock().pane_cwd.shown().cloned();
+        shown
+    }
+
+    /// A pasta real do processo em primeiro plano do pane (o agente, ou o
+    /// shell). Passa pela régua do `OSC 7` e pelo mesmo filtro; emite os
+    /// mesmos eventos do `OSC 7` só quando o que o pane mostra muda.
+    pub fn offer_process_cwd<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        id: PtyId,
+        dir: &std::path::Path,
+    ) {
+        let Some(dir) = dir.to_str().and_then(crate::status::display_cwd) else {
+            return;
+        };
+        let Some(screen) = self.screen_of(id) else {
+            return;
+        };
+        let payload = SessionCwdPayload::of(&dir);
+        let shown = screen.lock().pane_cwd.offer(payload);
+        if let Some(payload) = shown {
+            let _ = app.emit(&format!("session://cwd/{id}"), payload);
+            let _ = app.emit(EVENT_CWD_CHANGED, id);
+        }
+    }
+
     pub fn command_state(&self, id: PtyId) -> Option<SessionCommandPayload> {
         let screen = self.screen_of(id)?;
         let command = screen.lock().command.clone();
@@ -5789,6 +5832,7 @@ mod ephemeral_tests {
         ActionSink {
             app: app.clone(),
             session_id: PtyId::new_v4(),
+            screen: std::sync::Arc::new(parking_lot::Mutex::new(super::ScreenState::new(24, 80))),
             command_event: "c".into(),
             cwd_event: "w".into(),
             prompt_mode_event: "p".into(),

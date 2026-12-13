@@ -636,6 +636,16 @@ mod tests {
         assert_eq!(got, want, "cwd real divergiu");
     }
 
+    /// A pasta do pane com agente sai daqui: o leitor tem de dar a mesma
+    /// pasta que o próprio processo vê.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_cwd_of_this_very_process_is_its_current_dir() {
+        let seen = super::process_cwd(std::process::id()).expect("process_cwd devolveu None");
+        let want = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        assert_eq!(std::fs::canonicalize(seen).unwrap(), want);
+    }
+
     #[test]
     fn branch_of_a_repo_without_commits_is_the_unborn_name() {
         let base = std::env::temp_dir().join(format!("tyba-repo-{}", uuid::Uuid::new_v4()));
