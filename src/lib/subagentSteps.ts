@@ -30,12 +30,14 @@ export function groupSteps(entries: TranscriptEntry[]): SubagentStep[] {
   let lastOpen: Extract<SubagentStep, { kind: "tool" }> | null = null;
   for (const e of entries) {
     const key = String(e.seq);
-    if (e.kind === "user_text") steps.push({ kind: "prompt", key, text: e.text });
-    else if (e.kind === "assistant_text") steps.push({ kind: "say", key, text: e.text });
-    else if (e.kind === "tool_use") {
+    if (e.kind === "user_text" || e.kind === "assistant_text") {
+      const text = stripSystemReminders(e.text);
+      if (text) steps.push({ kind: e.kind === "user_text" ? "prompt" : "say", key, text });
+    } else if (e.kind === "tool_use") {
       // O relatório do SubagentHandback é a fala final, não uma ferramenta.
       if (e.tool_name === "SubagentHandback" && e.detail) {
-        steps.push({ kind: "say", key, text: e.detail });
+        const text = stripSystemReminders(e.detail);
+        if (text) steps.push({ kind: "say", key, text });
         if (e.tool_use_id) handbacks.add(e.tool_use_id);
         continue;
       }
@@ -56,6 +58,14 @@ export function groupSteps(entries: TranscriptEntry[]): SubagentStep[] {
     }
   }
   return steps;
+}
+
+/**
+ * Tira os blocos `<system-reminder>` que o Claude Code injeta no texto do
+ * subagente: não são do dono nem do claude principal.
+ */
+export function stripSystemReminders(text: string): string {
+  return text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "").trim();
 }
 
 export function stepMatches(step: SubagentStep, filter: StepFilter): boolean {
@@ -86,6 +96,65 @@ export function visibleLines(
   const shown =
     from === "tail" ? lines.slice(-VISIBLE_LINES) : lines.slice(0, VISIBLE_LINES);
   return { shown, hidden: Math.max(total, lines.length) - shown.length };
+}
+
+/** Teto de linhas à vista quando a saída é de teste. */
+export const TEST_VISIBLE_LINES = 20;
+/** Quantas linhas de resumo (depois do último resultado) entram no teto. */
+const TEST_SUMMARY_LINES = 8;
+
+const TEST_PASS = [
+  /^(✔|✓|√)\s/, // node, jest, vitest, bun antigo
+  /^ok \d+\b/, // TAP
+  /^\(pass\)\s/, // bun
+  /^PASS\s/, // jest
+  /^test \S.* \.\.\. ok$/, // cargo
+  /::\S+ PASSED\b/, // pytest -v
+];
+const TEST_FAIL = [
+  /^(✖|✗|✕|×)\s/,
+  /^not ok \d+\b/,
+  /^\(fail\)\s/,
+  /^FAIL\s/,
+  /^test \S.* \.\.\. FAILED$/,
+  /::\S+ FAILED\b/,
+  /^FAILED \S+::/, // resumo curto do pytest
+];
+
+/** Se a linha é resultado de um teste: passou, falhou ou nenhum dos dois. */
+export function testTone(line: string): "pass" | "fail" | null {
+  const t = line.trim();
+  if (TEST_FAIL.some((r) => r.test(t))) return "fail";
+  if (TEST_PASS.some((r) => r.test(t))) return "pass";
+  return null;
+}
+
+/**
+ * O que fica à vista da saída de um comando. Saída de teste mostra os
+ * resultados (falhas primeiro quando não cabem todos) e o resumo que vem
+ * depois deles, até `TEST_VISIBLE_LINES`; qualquer outra, a cauda de sempre.
+ */
+export function visibleOutput(
+  lines: string[],
+  total: number,
+): { shown: string[]; hidden: number; test: boolean } {
+  const tones = lines.map(testTone);
+  let last = tones.length - 1;
+  while (last >= 0 && tones[last] === null) last--;
+  if (last < 0) return { ...visibleLines(lines, total, "tail"), test: false };
+  const summary = lines
+    .slice(last + 1)
+    .filter((l) => l.trim())
+    .slice(-TEST_SUMMARY_LINES);
+  const budget = TEST_VISIBLE_LINES - summary.length;
+  let results = lines.filter((_, i) => tones[i] !== null);
+  if (results.length > budget) {
+    const fails = results.filter((l) => testTone(l) === "fail");
+    const passes = results.filter((l) => testTone(l) === "pass");
+    results = [...fails, ...passes].slice(0, budget);
+  }
+  const shown = [...results, ...summary];
+  return { shown, hidden: Math.max(total, lines.length) - shown.length, test: true };
 }
 
 /** Texto para "Copiar resultado": a última fala do subagente. */

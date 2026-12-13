@@ -5,9 +5,13 @@ import {
   finalText,
   groupSteps,
   stepMatches,
+  stripSystemReminders,
+  TEST_VISIBLE_LINES,
+  testTone,
   toolCount,
   toolLabel,
   visibleLines,
+  visibleOutput,
 } from "./subagentSteps";
 
 let seq = 0;
@@ -96,4 +100,84 @@ describe("visibleLines", () => {
 test("toolLabel segue o Claude: Edit aparece como Update", () => {
   expect(toolLabel("Edit")).toBe("Update");
   expect(toolLabel("Bash")).toBe("Bash");
+});
+
+describe("system-reminder", () => {
+  test("sai do texto do prompt e da fala", () => {
+    expect(
+      stripSystemReminders("<system-reminder>\nuse a ferramenta X\n</system-reminder>\nrevise o parser"),
+    ).toBe("revise o parser");
+  });
+  test("passo que fica vazio não aparece", () => {
+    const steps = groupSteps([
+      e("user_text", { text: "faça Y<system-reminder>a</system-reminder>" }),
+      e("user_text", { text: "<system-reminder>só isso</system-reminder>" }),
+      e("assistant_text", { text: " <system-reminder>b</system-reminder> " }),
+    ]);
+    expect(steps).toEqual([{ kind: "prompt", key: expect.any(String), text: "faça Y" }]);
+  });
+});
+
+describe("saída de teste", () => {
+  test("marcas de cada runner", () => {
+    const pass = [
+      "✔ soma dois números (1.2ms)",
+      "  ✓ renders (3 ms)",
+      "ok 1 - soma",
+      "(pass) parser > lê vazio [0.10ms]",
+      "PASS src/a.test.ts",
+      "test parser::reads_empty ... ok",
+      "tests/test_a.py::test_soma PASSED   [ 50%]",
+    ];
+    const fail = [
+      "✖ divide por zero (0.8ms)",
+      "  ✕ renders",
+      "× falha no vitest",
+      "not ok 2 - divide",
+      "(fail) parser > lê lixo",
+      "FAIL src/b.test.ts",
+      "test parser::reads_junk ... FAILED",
+      "tests/test_a.py::test_div FAILED   [100%]",
+      "FAILED tests/test_a.py::test_div - ZeroDivisionError",
+    ];
+    for (const l of pass) expect([l, testTone(l)]).toEqual([l, "pass"]);
+    for (const l of fail) expect([l, testTone(l)]).toEqual([l, "fail"]);
+    for (const l of ["ℹ pass 11", "test result: ok. 3 passed", "all ok", "...F.."])
+      expect(testTone(l)).toBeNull();
+  });
+
+  test("node --test: os testes e o resumo, não só o resumo", () => {
+    const tests = Array.from({ length: 11 }, (_, i) => `✔ produto ${i + 1} (1.${i}ms)`);
+    const summary = [
+      "ℹ tests 11",
+      "ℹ suites 0",
+      "ℹ pass 11",
+      "ℹ fail 0",
+      "ℹ cancelled 0",
+      "ℹ skipped 0",
+      "ℹ todo 0",
+      "ℹ duration_ms 97.59",
+    ];
+    const all = [...tests, ...summary];
+    const v = visibleOutput(all, all.length);
+    expect(v.test).toBe(true);
+    expect(v.shown).toEqual(all);
+    expect(v.hidden).toBe(0);
+  });
+
+  test("muitos testes: falhas primeiro, até o teto, resto contado", () => {
+    const tests = Array.from({ length: 30 }, (_, i) => `ok ${i + 1} - caso ${i + 1}`);
+    tests[24] = "not ok 25 - caso 25";
+    const all = ["TAP version 13", ...tests, "# pass 29", "# fail 1"];
+    const v = visibleOutput(all, all.length);
+    expect(v.shown).toHaveLength(TEST_VISIBLE_LINES);
+    expect(v.shown[0]).toBe("not ok 25 - caso 25");
+    expect(v.shown.slice(-2)).toEqual(["# pass 29", "# fail 1"]);
+    expect(v.hidden).toBe(all.length - TEST_VISIBLE_LINES);
+  });
+
+  test("saída que não é de teste continua a cauda de 6", () => {
+    const lines = Array.from({ length: 10 }, (_, i) => `l${i + 1}`);
+    expect(visibleOutput(lines, 10)).toEqual({ ...visibleLines(lines, 10, "tail"), test: false });
+  });
 });
