@@ -107,12 +107,18 @@ pub struct Slot(Arc<AtomicUsize>);
 
 impl Slot {
     pub fn take(counter: &Arc<AtomicUsize>, max: usize) -> Option<Slot> {
-        counter
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < max).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Slot(counter.clone()))
+        // Laço de compare_exchange à mão: `fetch_update` está obsoleto no
+        // Rust mais novo do CI e `try_update` não existe no daqui.
+        let mut n = counter.load(Ordering::SeqCst);
+        loop {
+            if n >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Slot(counter.clone())),
+                Err(now) => n = now,
+            }
+        }
     }
 }
 
