@@ -1,0 +1,3 @@
+# Binário de `go build` sem -o. O release monta o seu no T8.
+/tailnet
+/tyba-tailnet

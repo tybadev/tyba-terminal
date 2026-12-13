@@ -220,6 +220,33 @@ jobs:
         if: env.RUST == 'true'
         working-directory: src-tauri
 
+  # O auxiliar do tailnet (src-tauri/tailnet, Go, bloco T1 do Tailscale
+  # embutido). Ainda sem chamador no app e fora do release até o T8. Go exato
+  # do go.mod (GOTOOLCHAIN=local: nada de baixar outro toolchain no meio).
+  tailnet:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    defaults:
+      run:
+        working-directory: src-tauri/tailnet
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: src-tauri/tailnet/go.mod
+          cache-dependency-path: src-tauri/tailnet/go.sum
+      - run: go mod verify
+      - run: go vet ./...
+      - run: go vet -tags 'tailnet_live ts_omit_logtail' ./...
+      - run: go test -race ./...
+      - name: Build (ts_omit_logtail, sem cgo)
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -trimpath -tags ts_omit_logtail -ldflags="-s -w" \
+            -o "$RUNNER_TEMP/tyba-tailnet" .
+          ls -l "$RUNNER_TEMP/tyba-tailnet"
+
   # O daemon remoto sai no release como musl estático (release.yml, `ptyd-musl`).
   # Este job pega no PR o que quebraria só no dia do release: uma dependência
   # nova com código C, ou algo que não compila para musl. Só x86_64 — o aarch64
