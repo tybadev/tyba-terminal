@@ -653,6 +653,11 @@ impl RemoteFilesManager {
         self.panels.lock().insert(id, Arc::clone(&panel));
         Ok(panel)
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_panel(&self, id: SessionId) -> bool {
+        self.panels.lock().contains_key(&id)
+    }
 }
 
 /// Abre a conexão SFTP na conexão multiplexada e monta o painel remoto.

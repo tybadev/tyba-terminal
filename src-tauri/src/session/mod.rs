@@ -534,6 +534,10 @@ pub struct SessionManager {
     /// `SessionManager` nasce antes do `AppState` — e porque o construtor é o
     /// mesmo que os testes de outros módulos usam.
     host_queries: OnceLock<crate::ssh::query::SharedHostQueries>,
+    /// Os painéis de arquivos remotos (um `ssh -s sftp` cada), ligados no boot
+    /// como os canais: a sessão SSH que morre leva o painel dela junto, por
+    /// qualquer caminho que a feche.
+    remote_files: OnceLock<crate::files::remote::SharedRemoteFiles>,
     /// Quem encerra a sessão que fecha sem PTY no pool ([`Self::on_orphaned`]).
     orphaned: OnceLock<Orphaned>,
     /// M6-B: o token de cada pane (`TYBA_PANE_TOKEN`). O plugin do Claude
@@ -643,6 +647,7 @@ impl SessionManager {
             store,
             canos: parking_lot::Mutex::new(HashMap::new()),
             host_queries: OnceLock::new(),
+            remote_files: OnceLock::new(),
             orphaned: OnceLock::new(),
             pane_tokens: parking_lot::Mutex::new(HashMap::new()),
             turns: Default::default(),
@@ -680,6 +685,10 @@ impl SessionManager {
 
     pub fn attach_host_queries(&self, queries: crate::ssh::query::SharedHostQueries) {
         let _ = self.host_queries.set(queries);
+    }
+
+    pub fn attach_remote_files(&self, panels: crate::files::remote::SharedRemoteFiles) {
+        let _ = self.remote_files.set(panels);
     }
 
     /// Desligado por padrão: trocar o dono da linha de comando é uma mudança
@@ -2456,6 +2465,17 @@ impl SessionManager {
         // teto pendurado pela vida do app.
         if let Some(queries) = self.host_queries.get() {
             queries.forget_session(id);
+            // A última sessão do Host fecha o canal: o `ssh -s sftp` dele
+            // seguraria o ControlMaster de pé sem sessão nenhuma.
+            if let Some(SessionKind::Ssh { host_id }) = removed.as_ref().map(|s| &s.kind) {
+                if !self.has_open_ssh_session(host_id) {
+                    queries.forget_host(host_id);
+                }
+            }
+        }
+        // O painel de arquivos remoto é desta sessão (outro `ssh -s sftp`).
+        if let Some(panels) = self.remote_files.get() {
+            panels.close(id);
         }
         if pty_pool.kill(id).is_err() {
             if let (Some(session), Some(hook)) = (&removed, self.orphaned.get()) {
@@ -2470,6 +2490,17 @@ impl SessionManager {
         if !self.is_elsewhere(id) {
             let _ = self.store.remove_session(id);
         }
+    }
+
+    /// Se ainda há SSH Session aberta (não encerrada) deste Host.
+    fn has_open_ssh_session(&self, host_id: &str) -> bool {
+        self.sessions.read().values().any(|s| {
+            matches!(&s.kind, SessionKind::Ssh { host_id: h } if h == host_id)
+                && !matches!(
+                    s.status,
+                    SessionStatus::Exited { .. } | SessionStatus::Failed { .. }
+                )
+        })
     }
 
     /// "Desanexar" a sessão de host `id` (R2, decisão do dono 2026-12-05):
@@ -6448,6 +6479,208 @@ echo beta
             0,
             "o canal continuou acompanhando uma sessão que não existe mais"
         );
+    }
+
+    /// Uma conexão `ssh -s sftp` de mentira: só avisa quando cai (o `Drop`
+    /// do `SshRemote` real mata o filho `ssh`). Nenhuma rede.
+    pub(crate) struct DroppedFs(pub(crate) Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DroppedFs {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    mod dropped_fs {
+        use crate::files::remote::fs::{
+            ExecOutput, RemoteDirEntry, RemoteError, RemoteFs, RemoteResult, RemoteStat,
+        };
+
+        impl RemoteFs for super::DroppedFs {
+            fn host(&self) -> &str {
+                "vps"
+            }
+            fn realpath(&self, _: &str) -> RemoteResult<String> {
+                Ok("/srv".into())
+            }
+            fn readdir(&self, _: &str) -> RemoteResult<Vec<RemoteDirEntry>> {
+                Err(RemoteError::Disconnected)
+            }
+            fn lstat(&self, _: &str) -> RemoteResult<RemoteStat> {
+                Err(RemoteError::Disconnected)
+            }
+            fn stat(&self, _: &str) -> RemoteResult<RemoteStat> {
+                Err(RemoteError::Disconnected)
+            }
+            fn read_chunk(&self, _: &str, _: u64, _: usize) -> RemoteResult<Vec<u8>> {
+                Err(RemoteError::Disconnected)
+            }
+            fn write_new(&self, _: &str, _: &[u8], _: u32) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn posix_rename(&self, _: &str, _: &str) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn rename(&self, _: &str, _: &str) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn remove(&self, _: &str) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn rmdir(&self, _: &str) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn mkdir(&self, _: &str, _: u32) -> RemoteResult<()> {
+                Err(RemoteError::Disconnected)
+            }
+            fn exec(&self, _: &[&str]) -> RemoteResult<ExecOutput> {
+                Ok(ExecOutput {
+                    code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+    }
+
+    /// Os dois `ssh -s sftp` que o app segura por Host, de mentira: o canal
+    /// por Host (já conectado) e o painel de arquivos de `panel_of`. Devolve
+    /// quando cada um caiu.
+    pub(crate) struct SshChannels {
+        pub(crate) queries: crate::ssh::query::SharedHostQueries,
+        pub(crate) panels: crate::files::remote::SharedRemoteFiles,
+        pub(crate) channel_dropped: Arc<std::sync::atomic::AtomicBool>,
+        pub(crate) panel_dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SshChannels {
+        pub(crate) fn wire(manager: &SessionManager, host_id: &str, panel_of: SessionId) -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let queries = Arc::new(crate::ssh::query::HostQueries::new());
+            let channel_dropped = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&channel_dropped);
+            let canal = Arc::new(crate::ssh::query::HostQuery::new(
+                "vps",
+                Box::new(move |_| {
+                    Ok(Arc::new(DroppedFs(Arc::clone(&flag)))
+                        as Arc<dyn crate::files::remote::fs::RemoteFs>)
+                }),
+                Arc::new(crate::ssh::query::SystemClock),
+            ));
+            // Conecta de fato (o probe abre a conexão e a guarda).
+            let _ = canal.host_probe();
+            assert!(!channel_dropped.load(Ordering::SeqCst));
+            queries.track_for_test(host_id, canal);
+
+            let panels = Arc::new(crate::files::remote::RemoteFilesManager::new());
+            let panel_dropped = Arc::new(AtomicBool::new(false));
+            let fs = Arc::new(DroppedFs(Arc::clone(&panel_dropped)));
+            panels
+                .ensure(panel_of, || {
+                    Ok(Arc::new(crate::files::remote::RemotePanel::new(
+                        fs,
+                        "vps".into(),
+                        "/srv".into(),
+                        crate::files::remote::RemoteContext::OutsideRepo,
+                    )))
+                })
+                .unwrap();
+
+            manager.attach_host_queries(Arc::clone(&queries));
+            manager.attach_remote_files(Arc::clone(&panels));
+            Self {
+                queries,
+                panels,
+                channel_dropped,
+                panel_dropped,
+            }
+        }
+
+        pub(crate) fn channel_closed(&self, host_id: &str) -> bool {
+            !self.queries.has_host(host_id)
+                && self
+                    .channel_dropped
+                    .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(crate) fn panel_closed(&self, id: SessionId) -> bool {
+            !self.panels.has_panel(id)
+                && self.panel_dropped.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn live_ssh(manager: &SessionManager, host_id: &str) -> SessionId {
+        let s = make(
+            SessionKind::Ssh {
+                host_id: host_id.into(),
+            },
+            SessionStatus::Running,
+        );
+        let id = s.id;
+        manager.sessions.write().insert(id, s);
+        id
+    }
+
+    /// O bug do dono: fechada a única sessão SSH, o canal por Host e o painel
+    /// de arquivos seguiam com um `ssh -s sftp` cada, e o ControlMaster
+    /// (`ControlPersist`) nunca caía. Fechar a aba, o pane ou o workspace
+    /// passa por aqui (`dispose_shells`/`dispose_all`/`dispose_session_now`).
+    #[test]
+    fn fechar_a_ultima_sessao_do_host_fecha_o_canal_e_o_painel() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let id = live_ssh(&manager, "h1");
+        let ch = SshChannels::wire(&manager, "h1", id);
+
+        manager.dispose(&Arc::new(crate::pty::PtyPool::new()), id);
+
+        assert!(ch.channel_closed("h1"), "o canal do Host sobreviveu");
+        assert!(ch.panel_closed(id), "o painel de arquivos sobreviveu");
+    }
+
+    /// O canal é do Host: enquanto outra sessão dele estiver aberta, fica. O
+    /// painel é da sessão: sai com ela. Reabrir conecta um canal novo.
+    #[test]
+    fn o_canal_fica_enquanto_houver_outra_sessao_do_host() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let a = live_ssh(&manager, "h1");
+        let b = live_ssh(&manager, "h1");
+        let ch = SshChannels::wire(&manager, "h1", a);
+        let pool: SharedPtyPool = Arc::new(crate::pty::PtyPool::new());
+
+        manager.dispose(&pool, a);
+        assert!(ch.panel_closed(a));
+        assert!(ch.queries.has_host("h1"), "fechou o canal com `b` aberta");
+
+        manager.dispose(&pool, b);
+        assert!(ch.channel_closed("h1"));
+
+        // Reabrir: a próxima pergunta monta um canal novo (sem conectar aqui).
+        let _ = ch.queries.get("h1", "vps");
+        assert!(ch.queries.has_host("h1"));
+    }
+
+    /// Sessão de outro Host, ou encerrada deste, não segura o canal.
+    #[test]
+    fn sessao_encerrada_ou_de_outro_host_nao_segura_o_canal() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let manager = SessionManager::new(store);
+        let id = live_ssh(&manager, "h1");
+        let _other_host = live_ssh(&manager, "h2");
+        let mut ended = make(
+            SessionKind::Ssh {
+                host_id: "h1".into(),
+            },
+            SessionStatus::Exited { code: 0 },
+        );
+        ended.connection = ConnectionState::Live;
+        manager.sessions.write().insert(ended.id, ended);
+        let ch = SshChannels::wire(&manager, "h1", id);
+
+        manager.dispose(&Arc::new(crate::pty::PtyPool::new()), id);
+
+        assert!(ch.channel_closed("h1"));
     }
 
     #[test]

@@ -537,6 +537,7 @@ import {
 import {
   computeRects,
   findAncestorSplit,
+  layoutLostSession,
   paneCount,
   paneDropAt,
   paneDragAlive,
@@ -2275,6 +2276,10 @@ export default function App() {
   useEffect(() => {
     sessionIdsRef.current = new Set(sessions.map((s) => s.id));
   }, [sessions]);
+  const layoutRef = useRef<LayoutState>(layout);
+  useEffect(() => {
+    layoutRef.current = layout;
+  }, [layout]);
 
   useEffect(() => {
     let cancelled = false;
@@ -5313,6 +5318,7 @@ export default function App() {
     void (async () => {
       const un = await onLayoutChanged((state) => {
         if (cancelled) return;
+        const lost = layoutLostSession(layoutRef.current.workspaces, state.workspaces);
         setLayout(state);
         const known = sessionIdsRef.current;
         const hasUnknownSession = state.workspaces.some((w) =>
@@ -5322,7 +5328,7 @@ export default function App() {
               leafSessions(tab.root).some((id) => !known.has(id)),
           ),
         );
-        if (hasUnknownSession) void refreshSessions();
+        if (hasUnknownSession || lost) void refreshSessions();
       });
       if (cancelled) {
         un();

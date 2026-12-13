@@ -1122,6 +1122,34 @@ mod tests {
             );
         }
 
+        /// A SSH Session acabou no Host (`exit` no tmux): a sonda diz `Gone`, o
+        /// condutor descarta a sessão, e o canal do Host e o painel de arquivos
+        /// caem com ela — era a última do Host.
+        #[test]
+        fn sessao_que_acaba_no_host_fecha_o_canal_e_o_painel() {
+            let (h, id) = Harness::new(Probe::Gone);
+            let ch = crate::session::tests::SshChannels::wire(&h.manager, "h1", id);
+            h.drop_with_probe_in_flight(id);
+            h.answer_probes();
+            assert_gone(&h, id);
+            assert!(ch.channel_closed("h1"), "o canal do Host sobreviveu");
+            assert!(ch.panel_closed(id), "o painel de arquivos sobreviveu");
+        }
+
+        /// Queda de conexão não é fim de sessão: a sessão espera para religar,
+        /// e o canal e o painel ficam para quando ela voltar.
+        #[test]
+        fn queda_de_conexao_nao_fecha_o_canal() {
+            let (h, id) = Harness::new(Probe::Alive);
+            let ch = crate::session::tests::SshChannels::wire(&h.manager, "h1", id);
+            h.reconnecting(id);
+            assert!(ch.queries.has_host("h1"));
+            assert!(ch.panels.has_panel(id));
+            h.manager.dispose(&h.pool, id);
+            assert!(ch.channel_closed("h1"));
+            assert!(ch.panel_closed(id));
+        }
+
         #[test]
         fn aba_fechada_durante_a_espera_nao_religa() {
             let (h, id) = Harness::new(Probe::Alive);

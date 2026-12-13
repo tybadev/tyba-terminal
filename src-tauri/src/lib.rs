@@ -15324,6 +15324,9 @@ pub fn run() {
             // canal por Host precisa ser avisado de lá, não de cada um dos
             // pontos que fecham sessão.
             sessions.attach_host_queries(Arc::clone(&host_queries));
+            let remote_files: files::remote::SharedRemoteFiles =
+                Arc::new(files::remote::RemoteFilesManager::new());
+            sessions.attach_remote_files(Arc::clone(&remote_files));
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 app.manage(DroppedOnHost::default());
@@ -15416,7 +15419,7 @@ pub fn run() {
                 docker_logs: Arc::new(docker::logs::LogsManager::new()),
                 repos,
                 files: Arc::new(files::FilesManager::new()),
-                remote_files: Arc::new(files::remote::RemoteFilesManager::new()),
+                remote_files,
                 lsp,
                 managed_lsp,
                 repo_reconcile: reconcile_tx.clone(),
