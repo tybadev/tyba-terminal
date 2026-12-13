@@ -15,10 +15,20 @@
 //! - **Windows:** `unsupported` (o tailnet está fora do primeiro corte; DPAPI
 //!   quando entrar).
 //!
-//! Cuidados: a privada vive em [`Zeroizing`] (zerada ao soltar), [`DeviceKey`]
-//! não é `Clone` nem `Display` e o `Debug` redige. Limite registrado: o `snow`
-//! 0.10 não zera as cópias internas dele (estado do handshake e do transporte);
-//! elas duram só o tempo da conexão.
+//! Cuidados: a privada vive num `Box<Zeroizing<_>>` (zerada ao soltar e no
+//! heap, para mover o [`DeviceKey`] não deixar cópia na pilha), é gerada e
+//! lida direto ali, e a pública sai dela pelo `curve25519-dalek` com o escalar
+//! em [`Zeroizing`]. [`DeviceKey`] não é `Clone` nem `Display` e o `Debug`
+//! redige. Cópias que sobram sem zerar (limite registrado):
+//! - **`snow` 0.10:** o estado do handshake guarda a privada e as chaves de
+//!   sessão sem zerar; duram o tempo de cada handshake/conexão e voltam ao
+//!   alocador ao fim dela.
+//! - **Derivação da pública:** os `[u8; 32]` passados por valor dentro do
+//!   `curve25519-dalek` (`clamp_integer`) ficam na pilha até serem
+//!   sobrescritos, uma vez por carga da chave.
+//! - **Keychain (macOS):** o `CFData` que o `security-framework` cria para
+//!   gravar (uma vez, na criação) e o que o Keychain devolve a cada leitura
+//!   são soltos pelo CoreFoundation sem zerar; e o `securityd` tem as dele.
 
 use std::fmt;
 
@@ -61,7 +71,7 @@ impl fmt::Display for PublicKey {
 /// A chave do aparelho. Sem `Clone` (nenhuma cópia a mais da privada) e sem
 /// `Display`; o `Debug` mostra só a pública.
 pub struct DeviceKey {
-    secret: Zeroizing<[u8; KEY_LEN]>,
+    secret: Box<Zeroizing<[u8; KEY_LEN]>>,
     public: PublicKey,
 }
 
@@ -75,27 +85,33 @@ impl fmt::Debug for DeviceKey {
 }
 
 impl DeviceKey {
-    /// Uma chave nova, do RNG do sistema (o do `snow`: `getrandom`).
+    /// Uma chave nova, do RNG do sistema (o do `snow`: `getrandom`), sorteada
+    /// direto no lugar onde vai viver.
     pub fn generate() -> Result<DeviceKey, String> {
-        let kp = snow::Builder::new(super::noise::params_xx())
-            .generate_keypair()
+        use snow::resolvers::{CryptoResolver, DefaultResolver};
+        let mut rng = DefaultResolver.resolve_rng().ok_or("rng")?;
+        let mut secret = Box::new(Zeroizing::new([0u8; KEY_LEN]));
+        rng.try_fill_bytes(secret.as_mut_slice())
             .map_err(|_| "rng".to_string())?;
-        // O `Vec` do `snow` também é zerado ao soltar.
-        let private = Zeroizing::new(kp.private);
-        let secret: [u8; KEY_LEN] = private.as_slice().try_into().map_err(|_| "rng")?;
-        Ok(DeviceKey::from_secret(Zeroizing::new(secret)))
+        Ok(DeviceKey::with_secret(secret))
     }
 
     /// A pública sai da privada (`X25519(k, 9)`), nunca do disco: um arquivo
-    /// adulterado não consegue casar uma privada com outra pública.
-    pub fn from_secret(secret: Zeroizing<[u8; KEY_LEN]>) -> DeviceKey {
-        use snow::params::DHChoice;
-        use snow::resolvers::{CryptoResolver, DefaultResolver};
-        let mut dh = DefaultResolver
-            .resolve_dh(&DHChoice::Curve25519)
-            .expect("o resolver padrão tem 25519");
-        dh.set(secret.as_slice());
-        let public = PublicKey::from_slice(dh.pubkey()).expect("pública de 32 bytes");
+    /// adulterado não consegue casar uma privada com outra pública. Copia a
+    /// privada; quem chama zera a sua (ex.: num [`Zeroizing`]).
+    pub fn from_secret(secret: &[u8; KEY_LEN]) -> DeviceKey {
+        let mut boxed = Box::new(Zeroizing::new([0u8; KEY_LEN]));
+        boxed.copy_from_slice(secret);
+        DeviceKey::with_secret(boxed)
+    }
+
+    fn with_secret(secret: Box<Zeroizing<[u8; KEY_LEN]>>) -> DeviceKey {
+        use curve25519_dalek::montgomery::MontgomeryPoint;
+        use curve25519_dalek::scalar::{clamp_integer, Scalar};
+        // [k]B = [k mod l]B, porque a base tem ordem l: o escalar reduzido dá a
+        // mesma pública que o X25519 com o inteiro "clamped".
+        let scalar = Zeroizing::new(Scalar::from_bytes_mod_order(clamp_integer(**secret)));
+        let public = PublicKey(MontgomeryPoint::mul_base(&scalar).to_bytes());
         DeviceKey { secret, public }
     }
 
@@ -166,11 +182,11 @@ impl KeyStore for Keychain {
         match get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
             Ok(bytes) => {
                 let bytes = Zeroizing::new(bytes);
-                let secret: [u8; KEY_LEN] = bytes
+                let secret: &[u8; KEY_LEN] = bytes
                     .as_slice()
                     .try_into()
                     .map_err(|_| "key_corrupt".to_string())?;
-                Ok(Some(DeviceKey::from_secret(Zeroizing::new(secret))))
+                Ok(Some(DeviceKey::from_secret(secret)))
             }
             Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
             Err(e) => Err(format!("keychain:{}", e.code())),
@@ -270,8 +286,7 @@ mod file {
             if &buf[..MAGIC.len()] != MAGIC {
                 return Err("key_corrupt".into());
             }
-            let mut secret = Zeroizing::new([0u8; KEY_LEN]);
-            secret.copy_from_slice(&buf[MAGIC.len()..]);
+            let secret: &[u8; KEY_LEN] = buf[MAGIC.len()..].try_into().expect("tamanho fixo");
             Ok(Some(DeviceKey::from_secret(secret)))
         }
 
@@ -317,7 +332,36 @@ mod tests {
 
     // Fixture sintética: bytes fixos, não é chave de ninguém.
     fn fixed() -> DeviceKey {
-        DeviceKey::from_secret(Zeroizing::new([7u8; KEY_LEN]))
+        DeviceKey::from_secret(&[7u8; KEY_LEN])
+    }
+
+    fn unhex(s: &str) -> [u8; KEY_LEN] {
+        let mut out = [0u8; KEY_LEN];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn public_matches_rfc7748_and_snow() {
+        // RFC 7748 §6.1, a chave da Alice (vetor público do RFC).
+        let k = DeviceKey::from_secret(&unhex(
+            "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+        ));
+        assert_eq!(
+            k.public().to_hex(),
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        );
+        // E a mesma que o `snow` deriva, para chaves sorteadas.
+        use snow::params::DHChoice;
+        use snow::resolvers::{CryptoResolver, DefaultResolver};
+        for _ in 0..8 {
+            let k = DeviceKey::generate().unwrap();
+            let mut dh = DefaultResolver.resolve_dh(&DHChoice::Curve25519).unwrap();
+            dh.set(k.secret());
+            assert_eq!(dh.pubkey(), k.public().as_bytes());
+        }
     }
 
     #[test]

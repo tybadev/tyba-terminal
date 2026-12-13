@@ -117,7 +117,7 @@ fn pair() -> (Paired, Paired, PublicKey, PublicKey) {
     let (pa, pb) = (ka.public(), kb.public());
     let (ra, rb) = run(
         move |io| pair_initiate(&ka, &binding(), io),
-        move |io| pair_respond(&kb, &binding(), io),
+        move |io| pair_respond(&PairingWindow::open(), &kb, &binding(), io),
     );
     (ra.unwrap(), rb.unwrap(), pa, pb)
 }
@@ -175,16 +175,23 @@ fn xx_pairing_agrees_and_carries_data_both_ways() {
 }
 
 #[test]
-fn xx_sas_differs_under_mitm() {
+fn xx_sas_differs_under_non_adaptive_mitm() {
     // O intermediário (coordenador comprometido) termina as duas pernas com a
-    // chave dele: cada lado vê a chave do intermediário e um SAS diferente.
+    // chave dele, seguindo o protocolo sem escolher nada depois de ver o outro
+    // lado: cada lado vê a chave do intermediário e um SAS diferente. Contra o
+    // intermediário que mói o código, o que vale são o compromisso (os dois
+    // testes seguintes) e a janela de uso único (`pairing_window_*`).
     let (ka, kb, km1, km2) = (key(), key(), key(), key());
     let (pb, pm1) = (kb.public(), km1.public());
     let (mut a_end, mut m_from_a) = duplex();
     let (mut m_to_b, mut b_end) = duplex();
     let ta = thread::spawn(move || pair_initiate(&ka, &binding(), &mut a_end).unwrap());
-    let tb = thread::spawn(move || pair_respond(&kb, &binding(), &mut b_end).unwrap());
-    let tm1 = thread::spawn(move || pair_respond(&km1, &binding(), &mut m_from_a).unwrap());
+    let tb = thread::spawn(move || {
+        pair_respond(&PairingWindow::open(), &kb, &binding(), &mut b_end).unwrap()
+    });
+    let tm1 = thread::spawn(move || {
+        pair_respond(&PairingWindow::open(), &km1, &binding(), &mut m_from_a).unwrap()
+    });
     let tm2 = thread::spawn(move || pair_initiate(&km2, &binding(), &mut m_to_b).unwrap());
     let (a, b, m1, m2) = (
         ta.join().unwrap(),
@@ -213,7 +220,7 @@ fn xx_initiator_that_breaks_its_commitment_is_refused() {
             let other = random_nonce().unwrap();
             hs_send(&mut hs, io, other.as_slice())
         },
-        move |io| pair_respond(&kr, &binding(), io).map(|_| ()),
+        move |io| pair_respond(&PairingWindow::open(), &kr, &binding(), io).map(|_| ()),
     );
     ri.unwrap();
     assert_eq!(rr.unwrap_err(), Error::Commitment);
@@ -232,7 +239,7 @@ fn xx_commitment_binds_the_static_key() {
             hs_recv(&mut hs, io, 0).unwrap();
             hs_send(&mut hs, io, n.as_slice())
         },
-        move |io| pair_respond(&kr, &binding(), io).map(|_| ()),
+        move |io| pair_respond(&PairingWindow::open(), &kr, &binding(), io).map(|_| ()),
     );
     assert_eq!(rr.unwrap_err(), Error::Commitment);
 }
@@ -248,10 +255,100 @@ fn xx_fails_when_node_ids_differ() {
                 initiator: A_NODE,
                 responder: "nOTHER",
             };
-            pair_respond(&kb, &other, io).map(|_| ())
+            pair_respond(&PairingWindow::open(), &kb, &other, io).map(|_| ())
         },
     );
     assert!(ra.is_err() && rb.is_err());
+}
+
+#[test]
+fn pairing_window_takes_a_single_handshake() {
+    // Mesmo depois de um pareamento que deu certo, a mesma janela não aceita
+    // outra msg 1: o intermediário não tem uma segunda tentativa.
+    let window = std::sync::Arc::new(PairingWindow::open());
+    let kb = std::sync::Arc::new(key());
+    for round in 0..2 {
+        let (w, kb) = (window.clone(), kb.clone());
+        let ka = key();
+        let (ra, rb) = run(
+            move |io| pair_initiate(&ka, &binding(), io).map(|_| ()),
+            move |io| pair_respond(&w, &kb, &binding(), io).map(|_| ()),
+        );
+        if round == 0 {
+            ra.unwrap();
+            rb.unwrap();
+            assert!(!window.is_open());
+        } else {
+            assert_eq!(rb.unwrap_err(), Error::WindowClosed);
+            // Nada foi respondido: quem disca só vê o fim.
+            assert_eq!(ra.unwrap_err(), Error::Closed);
+        }
+    }
+}
+
+#[test]
+fn pairing_window_closes_even_when_the_first_attempt_fails() {
+    // O intermediário manda a msg 1, vê a msg 2 (e o SAS da perna) e aborta:
+    // a janela já fechou, e a próxima tentativa (dele ou de qualquer um) é
+    // recusada.
+    let window = std::sync::Arc::new(PairingWindow::open());
+    let kb = std::sync::Arc::new(key());
+    let (w, kb2) = (window.clone(), kb.clone());
+    let km = key();
+    let ((), rb) = run(
+        move |io| {
+            let mut hs = build(params_xx(), &km, None, &binding(), true).unwrap();
+            let n = random_nonce().unwrap();
+            hs_send(&mut hs, io, &commitment(&km.public(), &n)).unwrap();
+            hs_recv(&mut hs, io, 0).unwrap();
+            // Aborta antes da msg 3: o cano fecha ao soltar `io`.
+        },
+        move |io| pair_respond(&w, &kb2, &binding(), io).map(|_| ()),
+    );
+    assert_eq!(rb.unwrap_err(), Error::Closed);
+    assert!(!window.is_open());
+
+    let ka = key();
+    let (ra, rb) = run(
+        move |io| pair_initiate(&ka, &binding(), io).map(|_| ()),
+        move |io| pair_respond(&window, &kb, &binding(), io).map(|_| ()),
+    );
+    assert_eq!(rb.unwrap_err(), Error::WindowClosed);
+    assert!(ra.is_err());
+
+    // Uma msg 1 que nem decifra também fecha.
+    let window = PairingWindow::open();
+    let mut junk = Cursor::new({
+        let mut v = (KEY_LEN as u16).to_be_bytes().to_vec();
+        v.extend([0u8; KEY_LEN]);
+        v
+    });
+    let _ = pair_respond(&window, &key(), &binding(), &mut RwCursor(&mut junk));
+    assert!(!window.is_open());
+    // E conexão que cai antes de uma msg 1 inteira não fecha.
+    let window = PairingWindow::open();
+    let mut short = Cursor::new(vec![0u8, KEY_LEN as u8, 1, 2, 3]);
+    assert_eq!(
+        pair_respond(&window, &key(), &binding(), &mut RwCursor(&mut short)).unwrap_err(),
+        Error::Truncated
+    );
+    assert!(window.is_open());
+}
+
+/// Lê de um cursor e descarta o que se escreve.
+struct RwCursor<'a>(&'a mut Cursor<Vec<u8>>);
+impl Read for RwCursor<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.0.read(b)
+    }
+}
+impl Write for RwCursor<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -371,21 +468,7 @@ fn oversized_handshake_frame_is_refused() {
         v.extend(vec![0u8; MAX_HANDSHAKE + 1]);
         v
     });
-    struct Rw<'a>(&'a mut Cursor<Vec<u8>>);
-    impl Read for Rw<'_> {
-        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-            self.0.read(b)
-        }
-    }
-    impl Write for Rw<'_> {
-        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let r = accept(&kb, &binding(), &mut Rw(&mut evil), |_| true);
+    let r = accept(&kb, &binding(), &mut RwCursor(&mut evil), |_| true);
     assert_eq!(r.unwrap_err(), Error::BadFrame);
 }
 
@@ -431,12 +514,23 @@ fn dropped_message_fails() {
 
 #[test]
 fn reflected_message_fails() {
-    // O que A mandou não serve como se viesse de B (chaves por direção).
+    // Quem está no meio devolve a A os quadros que o próprio A mandou: não
+    // passam como se viessem de B (uma chave por direção).
     let (a, _b) = ik_pair();
-    let (a2, _) = ik_pair();
-    let frames = frames_from(a, &[b"x"]);
-    let mut r = reader(a2, &frames);
-    assert_eq!(r.recv().unwrap_err(), Error::Decrypt);
+    let (back, rx) = mpsc::channel();
+    let (mut a_rx, mut a_tx) = a.split(
+        Rx {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+        },
+        Vec::<u8>::new(),
+    );
+    a_tx.send(b"x").unwrap();
+    a_tx.send(b"y").unwrap();
+    back.send(a_tx.io.take().unwrap()).unwrap();
+    drop(back);
+    assert_eq!(a_rx.recv().unwrap_err(), Error::Decrypt);
 }
 
 #[test]
@@ -611,17 +705,20 @@ fn ik_replayed_first_message_never_connects() {
     });
     ta.join().unwrap().unwrap();
     tb.join().unwrap().unwrap();
+    // `write_frame` escreve um quadro por chamada: a 1ª mensagem e a
+    // confirmação de verdade.
     let first = tap_rx.recv().unwrap();
-    // Repetida: o atacante manda a 1ª e não tem como mandar a confirmação.
+    let confirmation = tap_rx.recv().unwrap();
+    assert_eq!(confirmation.len(), 2 + TAG_LEN);
+    // Repetidas as duas: a confirmação gravada foi cifrada com a efêmera da
+    // conexão antiga de quem atende, não com a nova.
     let (mut evil, mut victim) = duplex();
     let tb = thread::spawn(move || accept(&kb2, &binding(), &mut victim, |k| *k == pa).map(|_| ()));
     evil.write_all(&first).unwrap();
-    // Recebe a resposta e manda lixo no lugar da confirmação.
     let mut len = [0u8; 2];
     evil.read_exact(&mut len).unwrap();
     let mut resp = vec![0u8; u16::from_be_bytes(len) as usize];
     evil.read_exact(&mut resp).unwrap();
-    evil.write_all(&[0, TAG_LEN as u8]).unwrap();
-    evil.write_all(&[0u8; TAG_LEN]).unwrap();
+    evil.write_all(&confirmation).unwrap();
     assert_eq!(tb.join().unwrap().unwrap_err(), Error::Decrypt);
 }

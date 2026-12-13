@@ -891,6 +891,7 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -5482,6 +5483,7 @@ dependencies = [
  "block2",
  "chrono",
  "ctor",
+ "curve25519-dalek",
  "flate2",
  "fuzzy-matcher",
  "gtk",

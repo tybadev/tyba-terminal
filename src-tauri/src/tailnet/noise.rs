@@ -33,10 +33,23 @@
 //! recebida e o `n` contra o compromisso. Assim, em cada perna, quem fala por
 //! último já está preso ao que vai mandar, e quem fala antes não conhece o
 //! aleatório do outro: o código de cada perna é imprevisível para o
-//! intermediário, que acerta com chance 10⁻⁶ por tentativa (cada tentativa
-//! é um pareamento aberto à mão, que a pessoa vê falhar). É o mesmo argumento
-//! da comparação numérica do Bluetooth. 6 dígitos (~20 bits) porque é o que a
+//! intermediário até ele já estar preso ao que mandou. É o mesmo argumento da
+//! comparação numérica do Bluetooth. 6 dígitos (~20 bits) porque é o que a
 //! pessoa compara de verdade; mais que isso ninguém lê.
+//!
+//! **O limite de 10⁻⁶ vale por janela de pareamento, e só se a janela aceita
+//! um único handshake.** O intermediário no papel de iniciador diante do
+//! respondedor B já sabe o SAS da perna com B depois da msg 2 (tem tudo o que
+//! entra no hash) e pode abortar antes da msg 3: B não chega a mostrar nada.
+//! Se a janela de B aceitasse k handshakes, ele repetiria até achar um SAS
+//! igual ao da perna com A, com chance k×10⁻⁶, sem que ninguém visse as
+//! tentativas. Por isso a regra que o T4 cumpre, imposta pelo tipo
+//! [`PairingWindow`]: **a primeira msg 1 recebida fecha a janela, dê certo ou
+//! não, e toda falha aparece na tela** (a pessoa abre outra janela à mão, e
+//! cada janela é uma tentativa que ela vê). A janela não pode ser só por nó
+//! (o intermediário troca de nó) nem só por tempo (cabem milhares de
+//! tentativas em segundos): é de uso único.
+//!
 //! `SAS = SHA-256("TYBA-tailnet-sas/1" ‖ h)` → 8 primeiros bytes como u64
 //! big-endian `mod 10⁶` (viés de 2⁻⁴⁴, desprezível).
 //!
@@ -66,6 +79,7 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
@@ -128,6 +142,8 @@ pub enum Error {
     Commitment,
     /// A chave de quem discou não é a fixada.
     Unauthorized,
+    /// A janela de pareamento já recebeu a sua msg 1 (ver [`PairingWindow`]).
+    WindowClosed,
     /// O canal já quebrou antes.
     Broken,
 }
@@ -145,6 +161,7 @@ impl fmt::Display for Error {
             Error::BadBinding => "bad_binding",
             Error::Commitment => "commitment",
             Error::Unauthorized => "unauthorized",
+            Error::WindowClosed => "window_closed",
             Error::Broken => "broken",
         };
         f.write_str(s)
@@ -285,8 +302,17 @@ fn hs_recv<S: Read>(
     payload_len: usize,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
     let msg = read_frame(io, KEY_LEN, MAX_HANDSHAKE)?;
+    hs_read(hs, &msg, payload_len)
+}
+
+/// Processa uma mensagem do handshake já lida.
+fn hs_read(
+    hs: &mut HandshakeState,
+    msg: &[u8],
+    payload_len: usize,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut out = Zeroizing::new(vec![0u8; MAX_HANDSHAKE]);
-    let n = hs.read_message(&msg, &mut out).map_err(noise_err)?;
+    let n = hs.read_message(msg, &mut out).map_err(noise_err)?;
     if n != payload_len {
         return Err(Error::BadFrame);
     }
@@ -346,14 +372,50 @@ pub fn pair_initiate<S: Read + Write>(
     finish_pair(hs)
 }
 
-/// Pareamento, lado que atende (na janela aberta à mão — T4).
+/// Uma janela de pareamento aberta à mão (T4): vale para **um** handshake.
+///
+/// A primeira msg 1 que chega inteira a fecha, dê o pareamento certo ou não
+/// (ver "SAS e o compromisso" no topo do módulo). Conexão que cai antes de
+/// mandar uma msg 1 inteira não fecha: sem msg 1 não há msg 2, e o
+/// intermediário não aprende nada. Quem chama abre uma por ação da pessoa,
+/// mostra na tela toda falha (inclusive [`Error::WindowClosed`]) e, para tentar
+/// de novo, pede que ela abra outra. Várias conexões podem esperar na mesma
+/// janela; só a primeira msg 1 passa.
+#[derive(Debug, Default)]
+pub struct PairingWindow {
+    closed: AtomicBool,
+}
+
+impl PairingWindow {
+    pub fn open() -> PairingWindow {
+        PairingWindow::default()
+    }
+
+    pub fn is_open(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Fecha; `Err` se já estava fechada.
+    fn claim(&self) -> Result<(), Error> {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return Err(Error::WindowClosed);
+        }
+        Ok(())
+    }
+}
+
+/// Pareamento, lado que atende, dentro de uma [`PairingWindow`]. Se a janela
+/// já recebeu a sua msg 1, a desta conexão é recusada sem resposta.
 pub fn pair_respond<S: Read + Write>(
+    window: &PairingWindow,
     key: &DeviceKey,
     b: &Binding,
     io: &mut S,
 ) -> Result<Paired, Error> {
     let mut hs = build(params_xx(), key, None, b, false)?;
-    let commit = hs_recv(&mut hs, io, 32)?;
+    let msg1 = read_frame(io, KEY_LEN, MAX_HANDSHAKE)?;
+    window.claim()?;
+    let commit = hs_read(&mut hs, &msg1, 32)?;
     hs_send(&mut hs, io, &[])?;
     let nonce = hs_recv(&mut hs, io, NONCE_LEN)?;
     let nonce: &[u8; NONCE_LEN] = nonce.as_slice().try_into().map_err(|_| Error::BadFrame)?;
