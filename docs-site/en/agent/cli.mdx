@@ -33,10 +33,10 @@ Inside a pane, `TYBA_PANE` and `TYBA_SESSION` tell which one it is, and `tyba wh
 ```bash
 tyba whoami
 pane       e5f6a7b8-…
-sessão     e5f6a7b8-…
+session    e5f6a7b8-…
 workspace  api
-rótulo     zsh
-pasta      /projects/api
+label      zsh
+folder     /projects/api
 ```
 
 If the `TYBA_PANE` pane no longer exists in the running TYBA, `whoami` says so and exits with code 3. Outside a pane, it exits with 2.
@@ -71,9 +71,9 @@ Waits for the command running in the pane to finish and exits with its code, lik
 
 ```bash
 tyba events
-abriu    a1b2c3d4  zsh  [shell]
-agente   e5f6a7b8  claude · esperando você
-fechou   a1b2c3d4
+opened   a1b2c3d4  zsh  [shell]
+agent    e5f6a7b8  claude · waiting for you
+closed   a1b2c3d4
 ```
 
 Keeps running until you press Ctrl-C or the app closes. It only writes when something changes, so sitting still is normal. The initial state comes from `tyba ls`, and the app reports each change the moment it happens: one that comes and goes shows up twice. With `--json`, each line carries `seq` (counts without gaps within the connection) and `revision` (goes up with every change in the app). If the CLI can't keep up, it rereads the state and carries on; lines from that reread have no `seq`.
@@ -82,7 +82,7 @@ Keeps running until you press Ctrl-C or the app closes. It only writes when some
 
 ```bash
 tyba send 2 'run the tests and tell me if they pass'
-entregue a e5f6a7b8-…
+delivered to e5f6a7b8-…
 ```
 
 Delivers the text to the pane's Claude Code or Codex and waits up to 10 seconds for the agent to start its turn. If it doesn't, it exits with code 1.

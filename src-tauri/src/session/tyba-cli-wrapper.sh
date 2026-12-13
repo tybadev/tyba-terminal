@@ -5,5 +5,5 @@
 if [ -n "${TYBA_BIN:-}" ] && [ -x "$TYBA_BIN" ]; then
   exec "$TYBA_BIN" _cli "$@"
 fi
-echo "tyba: fora de um pane do TYBA (sem TYBA_BIN)" >&2
+echo "tyba: not in a TYBA pane (TYBA_BIN is not set)" >&2
 exit 4

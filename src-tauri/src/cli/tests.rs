@@ -399,7 +399,7 @@ fn whoami_of_a_pane_that_is_gone_exits_with_3() {
     assert_eq!(w.workspace, None);
     let invocation = parse_args(&args(&["whoami"])).unwrap();
     assert_eq!(command_exit_code(&invocation, &result), EXIT_TARGET);
-    assert!(render_whoami(&w).contains("não existe mais"));
+    assert!(render_whoami(&w).contains("no longer exists"));
 
     let empty = handle(&whoami_request(""), &layout, &sessions, fake_scrollback);
     assert_eq!(empty.code, Some(EXIT_USAGE));
@@ -485,7 +485,7 @@ fn wait_for_a_pane_that_does_not_exist_is_target_error_over_the_socket() {
     let _server = ControlServer::bind(&socket, handler).unwrap();
     let (code, _, err) = run_capture(&["wait", "zz-nenhum"], &socket);
     assert_eq!(code, EXIT_TARGET);
-    assert!(err.contains("nenhum pane"), "{err}");
+    assert!(err.contains("no pane named"), "{err}");
 }
 
 // ======================= socket de verdade num tempdir =======================
@@ -521,11 +521,11 @@ fn ls_over_the_socket_prints_the_listing() {
     let (code, out, err) = run_capture(&["ls"], &socket);
     assert_eq!(code, EXIT_OK, "{err}");
     assert!(
-        out.contains("api (ativa)") || out.contains("api\n"),
+        out.contains("api (active)") || out.contains("api\n"),
         "{out}"
     );
-    assert!(out.contains("claude · esperando você"), "{out}");
-    assert!(out.contains("codex · esperando você"), "{out}");
+    assert!(out.contains("claude · waiting for you"), "{out}");
+    assert!(out.contains("codex · waiting for you"), "{out}");
 }
 
 #[test]
@@ -561,7 +561,7 @@ fn no_app_means_exit_4() {
     let socket = dir.path().join("ctl").join("control.sock");
     let (code, _, err) = run_capture(&["ls"], &socket);
     assert_eq!(code, EXIT_NOT_RUNNING);
-    assert!(err.contains("não está aberto"), "{err}");
+    assert!(err.contains("not running"), "{err}");
 }
 
 #[test]
@@ -585,7 +585,7 @@ fn socket_in_a_dir_open_to_others_is_refused() {
     .unwrap();
     let (code, _, err) = run_capture(&["ls"], &socket);
     assert_eq!(code, EXIT_FAILURE);
-    assert!(err.contains("recusado"), "{err}");
+    assert!(err.contains("refused"), "{err}");
 }
 
 #[test]
@@ -593,11 +593,11 @@ fn error_code_from_the_app_becomes_the_exit_code() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("ctl").join("control.sock");
     let handler: ControlHandler =
-        Arc::new(|_, _| ControlResponse::error(EXIT_TARGET, "alvo ambíguo: a, b"));
+        Arc::new(|_, _| ControlResponse::error(EXIT_TARGET, "ambiguous target: a, b"));
     let _server = ControlServer::bind(&socket, handler).unwrap();
     let (code, _, err) = run_capture(&["ls"], &socket);
     assert_eq!(code, EXIT_TARGET);
-    assert!(err.contains("ambíguo"), "{err}");
+    assert!(err.contains("ambiguous"), "{err}");
 }
 
 #[test]
@@ -1482,11 +1482,11 @@ fn events_client_prints_pushed_changes_and_stops_when_the_output_closes() {
     }
     let (code, err) = client.join().unwrap();
     assert_eq!(code, EXIT_OK, "{err}");
-    assert!(err.starts_with("observando o TYBA"), "{err}");
+    assert!(err.starts_with("watching TYBA"), "{err}");
     let text = text.lock().unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert!(lines[0].contains("claude · rodando"), "{text}");
-    assert!(lines[1].contains("claude · esperando você"), "{text}");
+    assert!(lines[0].contains("claude · running"), "{text}");
+    assert!(lines[1].contains("claude · waiting for you"), "{text}");
 }
 
 #[test]
@@ -1526,7 +1526,7 @@ fn events_client_rereads_when_its_queue_overflows() {
     }
     let (code, err) = client.join().unwrap();
     assert_eq!(code, EXIT_OK, "{err}");
-    assert!(err.contains("relendo o estado"), "{err}");
+    assert!(err.contains("rereading the state"), "{err}");
     let text = text.lock().unwrap();
     let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
     assert_eq!(first["event"], "agent");
@@ -1680,8 +1680,8 @@ fn notification_deny_only_reaches_an_open_native_prompt() {
 fn send_exits_by_the_delivery_confirmation() {
     let dir = tempfile::tempdir().unwrap();
     for (delivered, code, text) in [
-        (true, EXIT_OK, "entregue a p1"),
-        (false, EXIT_FAILURE, "não começou"),
+        (true, EXIT_OK, "delivered to p1"),
+        (false, EXIT_FAILURE, "did not start"),
     ] {
         let socket = dir
             .path()
@@ -1944,12 +1944,16 @@ fn skill_install_writes_each_present_agent_and_updates_only_its_own_file() {
     // Só o Claude existe: grava nele, pula o Codex.
     let (code, out, _) = install(&homes);
     assert_eq!(code, EXIT_OK);
-    assert!(out.contains("codex:") && out.contains("pulado"), "{out}");
+    assert!(out.contains("codex:") && out.contains("skipped"), "{out}");
     let file = claude.join("skills/tyba/SKILL.md");
     assert_eq!(fs::read_to_string(&file).unwrap(), SKILL);
 
     // Versão antiga nossa: atualiza.
     fs::write(&file, format!("{SKILL_MARKER} velho -->\n")).unwrap();
+    assert_eq!(install(&homes).0, EXIT_OK);
+    assert_eq!(fs::read_to_string(&file).unwrap(), SKILL);
+    // A versão em pt-BR (marcador antigo) também é nossa.
+    fs::write(&file, format!("{LEGACY_SKILL_MARKER} velho -->\n")).unwrap();
     assert_eq!(install(&homes).0, EXIT_OK);
     assert_eq!(fs::read_to_string(&file).unwrap(), SKILL);
 
@@ -1959,7 +1963,7 @@ fn skill_install_writes_each_present_agent_and_updates_only_its_own_file() {
     fs::write(&mine, "minha skill").unwrap();
     let (code, _, err) = install(&homes);
     assert_eq!(code, EXIT_FAILURE);
-    assert!(err.contains("não sobrescrevi"), "{err}");
+    assert!(err.contains("left it alone"), "{err}");
     assert_eq!(fs::read_to_string(&mine).unwrap(), "minha skill");
 
     // Nenhum agente: falha.
@@ -1970,9 +1974,9 @@ fn skill_install_writes_each_present_agent_and_updates_only_its_own_file() {
 #[test]
 fn zoom_help_says_the_screen_does_not_draw_it_yet() {
     // A tela ainda não desenha o zoom: a ajuda e a skill não podem prometer.
-    assert!(USAGE.contains("tela ainda não desenha o zoom"), "{USAGE}");
-    assert!(SKILL.contains("tela ainda não desenha o zoom"));
-    assert!(!USAGE.contains("maximiza o pane na aba"));
+    let zoom = help::command("zoom").unwrap();
+    assert!(zoom.contains("screen does not draw the zoom"), "{zoom}");
+    assert!(SKILL.contains("screen does not draw the zoom"));
 }
 
 // ------------------------------ pane_moved ------------------------------
@@ -2089,7 +2093,7 @@ fn pane_moved_renders_and_serializes_with_its_type() {
         after: Some("x".into()),
         position: 3,
     };
-    assert!(events::render(&event).starts_with("moveu"));
+    assert!(events::render(&event).starts_with("moved"));
     let json = serde_json::to_value(&event).unwrap();
     assert_eq!(json["event"], "pane_moved");
     assert_eq!(json["after"], "x");
@@ -2116,4 +2120,127 @@ fn help_flags_on_the_app_binary_print_usage_instead_of_opening_the_app() {
     );
     assert_eq!(code, 0);
     assert!(String::from_utf8(out).unwrap().contains("tyba ls"));
+}
+
+// ================================ ajuda ================================
+
+fn no_socket() -> &'static Path {
+    Path::new("/nao/existe")
+}
+
+#[test]
+fn every_command_has_its_own_help_that_exits_0() {
+    for command in help::COMMANDS.iter().filter(|c| **c != "help") {
+        for args in [
+            vec![*command, "--help"],
+            vec![*command, "-h"],
+            vec!["help", *command],
+        ] {
+            let (code, out, err) = run_capture(&args, no_socket());
+            assert_eq!(code, EXIT_OK, "{args:?}: {err}");
+            assert!(out.contains(&format!("tyba {command}")), "{args:?}: {out}");
+            assert!(out.contains("Usage:"), "{args:?}: {out}");
+            assert!(err.is_empty(), "{args:?}: {err}");
+        }
+    }
+}
+
+#[test]
+fn help_after_double_dash_is_part_of_the_command() {
+    let parsed = parse_args(&args(&["run", "--", "grep", "--help"])).unwrap();
+    assert_eq!(parsed.request.command.as_deref(), Some("grep --help"));
+}
+
+#[test]
+fn every_help_line_fits_in_80_columns() {
+    let mut texts = vec![help::GENERAL];
+    texts.extend(help::COMMANDS.iter().filter_map(|c| help::command(c)));
+    for text in texts {
+        for line in text.lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "{} cols: {line}",
+                line.chars().count()
+            );
+        }
+    }
+    // O geral lista todos os comandos.
+    for command in help::COMMANDS.iter().filter(|c| **c != "help") {
+        assert!(
+            help::GENERAL.contains(&format!("\n  {command} ")),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn bare_tyba_and_help_flags_print_the_general_help() {
+    for list in [&[][..], &["help"], &["--help"], &["-h"]] {
+        let (code, out, _) = run_capture(list, no_socket());
+        assert_eq!(code, EXIT_OK, "{list:?}");
+        assert!(out.starts_with("tyba — control the open TYBA app"), "{out}");
+    }
+}
+
+#[test]
+fn help_is_bold_only_when_asked() {
+    let plain = help::styled(help::GENERAL, false);
+    assert!(!plain.contains('\x1b'));
+    let bold = help::styled(help::GENERAL, true);
+    assert!(bold.contains("\x1b[1mInspect\x1b[0m"), "{bold}");
+    assert!(
+        bold.contains("\x1b[1mUsage:\x1b[0m tyba <command>"),
+        "{bold}"
+    );
+    // "Run `tyba <command> --help`…" não é cabeçalho.
+    assert!(bold.contains("\nRun `tyba <command> --help`"), "{bold}");
+}
+
+#[test]
+fn unknown_command_is_two_lines_and_exit_2() {
+    let (code, out, err) = run_capture(&["session", "ls"], no_socket());
+    assert_eq!(code, EXIT_USAGE);
+    assert!(out.is_empty(), "{out}");
+    assert_eq!(
+        err,
+        "tyba: unknown command 'session'\nDid you mean 'tyba ls'?\n"
+    );
+
+    let (code, _, err) = run_capture(&["lss"], no_socket());
+    assert_eq!(code, EXIT_USAGE);
+    assert_eq!(
+        err,
+        "tyba: unknown command 'lss'\nDid you mean 'tyba ls'?\n"
+    );
+
+    let (code, _, err) = run_capture(&["xyzzy"], no_socket());
+    assert_eq!(code, EXIT_USAGE);
+    assert_eq!(
+        err,
+        "tyba: unknown command 'xyzzy'\nRun 'tyba --help' to see all commands.\n"
+    );
+
+    let (code, _, err) = run_capture(&["help", "captur"], no_socket());
+    assert_eq!(code, EXIT_USAGE);
+    assert_eq!(
+        err,
+        "tyba: unknown command 'captur'\nDid you mean 'tyba capture'?\n"
+    );
+}
+
+#[test]
+fn bad_usage_points_to_the_command_help_without_dumping_it() {
+    let (code, _, err) = run_capture(&["ls", "--xpto"], no_socket());
+    assert_eq!(code, EXIT_USAGE);
+    assert_eq!(
+        err,
+        "tyba: unknown option: --xpto\nRun 'tyba ls --help' for usage.\n"
+    );
+    let (code, _, err) = run_capture(&["skill", "x"], no_socket());
+    assert_eq!(code, EXIT_USAGE);
+    assert_eq!(err.lines().count(), 2, "{err}");
+    assert!(
+        err.ends_with("Run 'tyba skill --help' for usage.\n"),
+        "{err}"
+    );
 }

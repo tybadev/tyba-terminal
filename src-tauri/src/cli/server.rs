@@ -192,14 +192,16 @@ fn serve(
         Ok(request) if request.v == super::PROTOCOL_VERSION && request.op == "events" => {
             match events {
                 Some(feed) => return stream_events(stream, feed, shutdown),
-                None => ControlResponse::error(super::EXIT_FAILURE, "este TYBA não manda eventos"),
+                None => {
+                    ControlResponse::error(super::EXIT_FAILURE, "this TYBA does not send events")
+                }
             }
         }
         Ok(request) if request.v == super::PROTOCOL_VERSION => {
             handler(request, &|| client_connected(&stream))
         }
-        Ok(_) => ControlResponse::error(super::EXIT_FAILURE, "versão de protocolo diferente"),
-        Err(_) => ControlResponse::error(super::EXIT_USAGE, "pedido inválido"),
+        Ok(_) => ControlResponse::error(super::EXIT_FAILURE, "protocol version mismatch"),
+        Err(_) => ControlResponse::error(super::EXIT_USAGE, "invalid request"),
     };
     let Ok(mut payload) = serde_json::to_vec(&response) else {
         return;
