@@ -48,7 +48,9 @@ import {
   stepMatches,
   toolCount,
   toolLabel,
+  testTone,
   visibleLines,
+  visibleOutput,
   type StepFilter,
   type SubagentStep,
 } from "@/lib/subagentSteps";
@@ -221,6 +223,7 @@ function StepBody({
   let lines: string[] = [];
   let hidden = 0;
   let isDiff = false;
+  let isTest = false;
   if (diff) {
     isDiff = true;
     head = `+${diff.added} −${diff.removed}`;
@@ -236,7 +239,8 @@ function StepBody({
     const all = result.output_lines ?? (result.text ? [result.text] : []);
     const total = result.output_total ?? all.length;
     if (all.length === 0) head = t("subagentNoOutput");
-    const v = visibleLines(all, total, "tail");
+    const v = visibleOutput(all, total);
+    isTest = v.test;
     lines = open ? all : v.shown;
     hidden = open ? Math.max(0, total - all.length) : v.hidden;
   }
@@ -259,7 +263,25 @@ function StepBody({
                 width={numWidth}
               />
             ))
-          : lines.length > 0 && <span className="block">{lines.join("\n")}</span>}
+          : isTest
+            ? lines.map((line, i) => {
+                const tone = testTone(line);
+                return (
+                  <span
+                    key={i}
+                    className={`block ${
+                      tone === "pass"
+                        ? "text-tyba-green"
+                        : tone === "fail"
+                          ? "text-tyba-red"
+                          : ""
+                    }`}
+                  >
+                    {line || " "}
+                  </span>
+                );
+              })
+            : lines.length > 0 && <span className="block">{lines.join("\n")}</span>}
         {hidden > 0 && !open && (
           <MoreLines count={hidden} onClick={() => setOpen(true)} />
         )}
