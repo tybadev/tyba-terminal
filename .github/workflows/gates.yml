@@ -118,6 +118,14 @@ jobs:
         if: env.RUST == 'true'
         with:
           workspaces: src-tauri
+      # Os testes do `tailnet` compilam o `tyba-tailnet` de verdade. No Ubuntu
+      # o Go do `go.mod` vem daqui e `TYBA_REQUIRE_TAILNET_HELPER=1` (no passo
+      # do teste) faz build que falha ser teste que falha, não teste pulado.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: env.RUST == 'true' && matrix.os == 'ubuntu-latest'
+        with:
+          go-version-file: src-tauri/tailnet/go.mod
+          cache-dependency-path: src-tauri/tailnet/go.sum
       - run: cargo fmt --check
         if: env.RUST == 'true'
         working-directory: src-tauri
@@ -133,6 +141,9 @@ jobs:
       - run: cargo test -p tyba --lib -- --test-threads=12
         if: env.RUST == 'true' && matrix.os != 'windows-latest'
         working-directory: src-tauri
+        env:
+          GOTOOLCHAIN: local
+          TYBA_REQUIRE_TAILNET_HELPER: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
       - run: cargo test -p tyba-ptyd
         if: env.RUST == 'true' && matrix.os != 'windows-latest'
         working-directory: src-tauri

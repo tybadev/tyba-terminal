@@ -40,6 +40,7 @@ pub mod splash;
 pub mod ssh;
 pub mod stats;
 pub mod status;
+pub mod tailnet;
 pub mod theme;
 pub mod update;
 pub mod user_config;
