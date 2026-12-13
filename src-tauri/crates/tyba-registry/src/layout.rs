@@ -54,7 +54,8 @@ pub enum SessionKind {
     Docker,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `Debug` à mão, mais abaixo: sem o texto (título, tela).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tab {
     pub id: TabId,
     pub title: Option<String>,
@@ -102,7 +103,9 @@ impl Tab {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `Debug` à mão, mais abaixo: sem o texto (rótulo, pasta, cor, grupo,
+/// painel).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub id: SessionId,
     /// O rótulo que a lateral e `tyba session ls` mostram.
@@ -130,7 +133,7 @@ pub struct Session {
 }
 
 /// Identidade com que a sessão já nasce, em vez de mutações em sequência.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Tag {
     pub lock_label: bool,
     pub color: Option<String>,
@@ -180,6 +183,58 @@ impl Session {
 
     pub fn ptys(&self) -> Vec<PtyId> {
         self.tabs.iter().flat_map(Tab::ptys).collect()
+    }
+}
+
+/// O texto livre no `Debug`: só se havia algo, nunca o quê. Rótulo, título
+/// e pasta podem trazer segredo (vêm do terminal, OSC 0/2) e o `Debug` cai
+/// em log e em mensagem de pânico (princípio 10).
+struct Hidden(bool);
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0 { "\"..\"" } else { "None" })
+    }
+}
+
+fn hidden(text: Option<&str>) -> Hidden {
+    Hidden(text.is_some())
+}
+
+impl std::fmt::Debug for Tab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tab")
+            .field("id", &self.id)
+            .field("title", &hidden(self.title.as_deref()))
+            .field("view", &hidden(self.view.as_deref()))
+            .field("active_pane", &self.active_pane)
+            .field("root", &self.root)
+            .field("zoomed", &self.zoomed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Tag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tag")
+            .field("lock_label", &self.lock_label)
+            .field("color", &hidden(self.color.as_deref()))
+            .field("group", &hidden(self.group.as_deref()))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("label", &hidden(Some(&self.label)))
+            .field("repo_root", &hidden(self.repo_root.as_deref()))
+            .field("kind", &self.kind)
+            .field("active_tab", &self.active_tab)
+            .field("tabs", &self.tabs)
+            .field("side_view", &hidden(self.side_view.as_deref()))
+            .finish_non_exhaustive()
     }
 }
 

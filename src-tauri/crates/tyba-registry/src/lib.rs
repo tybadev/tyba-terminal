@@ -14,6 +14,7 @@
 
 mod history;
 pub mod layout;
+pub mod ops;
 pub mod registry;
 pub mod short_id;
 pub mod storage;
@@ -22,6 +23,7 @@ pub mod tree;
 use uuid::Uuid;
 
 pub use layout::{Layout, Session, SessionKind, Side, Tab, Tag};
+pub use ops::{Change, Outcome};
 pub use registry::{Redact, Registry};
 pub use short_id::short_ids;
 pub use storage::{FileStorage, MemoryStorage, Storage, StorageError};
@@ -58,6 +60,23 @@ pub enum RegistryError {
     LastPaneOfSession(PaneId),
     #[error("proporção inválida: {0}")]
     InvalidRatio(f64),
+    #[error("o registro mudou (geração {current}, esperada {expected})")]
+    Stale { expected: u64, current: u64 },
+    #[error("árvore de panes com {0} níveis, o teto é {max}", max = tree::MAX_PANE_DEPTH)]
+    TreeTooDeep(usize),
     #[error(transparent)]
     Storage(#[from] StorageError),
+}
+
+impl RegistryError {
+    /// A mensagem que pode sair do processo (para a CLI, o app pelo socket,
+    /// o remoto): sem caminho (que traz a home) e sem trecho do arquivo (o
+    /// erro do `serde_json` cita o valor que não leu). As demais só têm ids
+    /// e números.
+    pub fn public_message(&self) -> String {
+        match self {
+            RegistryError::Storage(e) => e.public_message(),
+            other => other.to_string(),
+        }
+    }
 }

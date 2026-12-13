@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::RwLock;
 
 use crate::layout::Layout;
+use crate::ops::{Change, Outcome};
 use crate::storage::{Storage, StorageError};
+use crate::tree::MAX_PANE_DEPTH;
 use crate::RegistryError;
 
 /// A redação de segredos (princípio 10). Na S1 o app passa a dele
@@ -65,12 +67,49 @@ impl Registry {
         &self,
         f: impl FnOnce(&mut Layout) -> Result<R, E>,
     ) -> Result<R, E> {
+        self.update_at(None, f).map(|(_, out)| out)
+    }
+
+    /// [`Self::update`] que devolve a geração nova, lida sob o mesmo lock.
+    /// Com `expect`, só muda se a geração atual é essa: quem mandou um
+    /// layout inteiro a partir de um snapshot velho recebe
+    /// [`RegistryError::Stale`] e nada muda.
+    pub fn update_at<R, E: From<RegistryError>>(
+        &self,
+        expect: Option<u64>,
+        f: impl FnOnce(&mut Layout) -> Result<R, E>,
+    ) -> Result<(u64, R), E> {
         let mut layout = self.lock.write();
+        let current = self.generation.load(Ordering::SeqCst);
+        if let Some(expected) = expect.filter(|e| *e != current) {
+            return Err(E::from(RegistryError::Stale { expected, current }));
+        }
         let out = Self::apply(&mut layout, f)?;
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.save_locked(&layout)
             .map_err(|e| E::from(RegistryError::from(e)))?;
-        Ok(out)
+        Ok((generation, out))
+    }
+
+    /// Uma mutação da API ([`Change`]); devolve a geração nova.
+    pub fn change(&self, change: Change) -> Result<(u64, Outcome), RegistryError> {
+        self.update_at(None, |l| l.apply(change))
+    }
+
+    /// Troca o layout inteiro (a migração do SQLite do app, e o que é opaco
+    /// para o registro: telas, zoom). A árvore passa pelo teto de
+    /// profundidade e pelo conserto das referências antes de entrar.
+    pub fn replace(&self, layout: Layout, expect: Option<u64>) -> Result<u64, RegistryError> {
+        let depth = layout.max_pane_depth();
+        if depth > MAX_PANE_DEPTH {
+            return Err(RegistryError::TreeTooDeep(depth));
+        }
+        self.update_at(expect, |l| -> Result<(), RegistryError> {
+            *l = layout;
+            l.repair_refs();
+            Ok(())
+        })
+        .map(|(generation, ())| generation)
     }
 
     /// Muda sem gravar: o arrasto do divisor, que grava só ao soltar.
@@ -99,6 +138,16 @@ impl Registry {
     pub fn save(&self) -> Result<(), RegistryError> {
         let layout = self.lock.write();
         Ok(self.save_locked(&layout)?)
+    }
+
+    /// O snapshot que sai do processo (CLI, remoto, o app pelo socket):
+    /// rótulos e títulos redigidos, como no disco.
+    pub fn snapshot_redacted(&self) -> (u64, Layout) {
+        let layout = self.lock.read();
+        (
+            self.generation.load(Ordering::SeqCst),
+            self.redacted(&layout),
+        )
     }
 
     fn save_locked(&self, layout: &Layout) -> Result<(), StorageError> {
@@ -252,5 +301,82 @@ mod tests {
         assert_eq!(generation, 0);
         assert_eq!(layout, saved);
         assert_eq!(layout.session_short_ids().len(), 1);
+    }
+
+    #[test]
+    fn replace_checks_the_generation_and_the_depth() {
+        let mem = Arc::new(MemoryStorage::default());
+        let reg = Registry::open(Box::new(Shared(mem.clone())), fake_redact()).unwrap();
+        let mut next = Layout::default();
+        next.create_session("novo", None, Uuid::new_v4(), Tag::default())
+            .unwrap();
+        // Snapshot velho: nada muda.
+        reg.change(crate::Change::CreateSession {
+            label: "dev".into(),
+            repo_root: None,
+            pty: Uuid::new_v4(),
+            lock_label: false,
+            color: None,
+            group: None,
+        })
+        .unwrap();
+        assert!(matches!(
+            reg.replace(next.clone(), Some(0)),
+            Err(RegistryError::Stale {
+                expected: 0,
+                current: 1
+            })
+        ));
+        assert_eq!(reg.read(|l| l.sessions[0].label.clone()), "dev");
+        // Na geração certa, troca e grava.
+        assert_eq!(reg.replace(next.clone(), Some(1)).unwrap(), 2);
+        assert_eq!(mem.saved().unwrap().sessions[0].label, "novo");
+        // Árvore funda demais nem entra.
+        let mut deep = Layout::default();
+        let bottom = crate::layout::tests::deepest(&mut deep);
+        deep.sessions[0].tabs[0]
+            .root
+            .as_mut()
+            .unwrap()
+            .split_leaf(bottom, crate::SplitKind::H, Uuid::new_v4())
+            .unwrap();
+        assert!(matches!(
+            reg.replace(deep, None),
+            Err(RegistryError::TreeTooDeep(_))
+        ));
+        assert_eq!(reg.snapshot().0, 2);
+    }
+
+    /// O que sai do processo vai redigido; o `Debug` não mostra texto.
+    #[test]
+    fn snapshot_out_and_debug_are_redacted() {
+        let reg = Registry::open(Box::new(MemoryStorage::default()), fake_redact()).unwrap();
+        let (generation, outcome) = reg
+            .change(crate::Change::CreateSession {
+                label: "key sk-FAKE0000".into(),
+                repo_root: Some("/home/fulano/sk-FAKE2222".into()),
+                pty: Uuid::new_v4(),
+                lock_label: true,
+                color: None,
+                group: Some("sk-FAKE3333".into()),
+            })
+            .unwrap();
+        assert_eq!(generation, 1);
+        assert!(matches!(outcome, crate::Outcome::Session { .. }));
+        reg.update(|l| -> Result<(), RegistryError> {
+            l.sessions[0].tabs[0].title = Some("export sk-FAKE1111".into());
+            Ok(())
+        })
+        .unwrap();
+        let (generation, out) = reg.snapshot_redacted();
+        assert_eq!(generation, 2);
+        assert_eq!(out.sessions[0].label, "key [redacted]");
+        assert_eq!(
+            out.sessions[0].tabs[0].title.as_deref(),
+            Some("export [redacted]")
+        );
+        let shown = format!("{:?}", reg.snapshot().1);
+        assert!(!shown.contains("sk-FAKE"), "{shown}");
+        assert!(!shown.contains("fulano"), "{shown}");
     }
 }

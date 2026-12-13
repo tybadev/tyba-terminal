@@ -28,6 +28,10 @@ use uuid::Uuid;
 /// v8 (SSH fase 2, bloco 3): o pedido `AgentEvent` (o hook do `claude` no
 /// servidor) e o quadro `Agent` na conexão de dados — um app v7 não
 /// decodifica o `Agent` e derrubaria a conexão de dados da aba.
+/// v9 (S2 do registro de sessões): os pedidos `RegistryGet`,
+/// `RegistryChange` e `RegistryReplace` e as respostas `Registry` e
+/// `RegistryChanged` — um daemon v8 não decodifica o pedido e derrubaria a
+/// conexão de controle.
 /// A versão está no nome do socket, junto com a do app
 /// (`daemon-v6-2.0.0.sock`; D6, e a do app no D7 (c)): versões diferentes
 /// têm daemons diferentes, e o app fala com o de outra versão só
@@ -36,7 +40,7 @@ use uuid::Uuid;
 /// `HelloOk`, `Ptys`, `Ok` e `Error` (com a recusa "protocolo do daemon é a
 /// versão N") **nunca mudam de forma incompatível**: campo novo só com
 /// `#[serde(default)]`.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// O env inteiro de um shell de login cabe com folga; um cabeçalho maior que
 /// isto é lixo ou ataque.
@@ -149,7 +153,7 @@ fn invisible(c: char) -> bool {
 }
 
 /// Pedido do app. `seq` volta na resposta; eventos (`Output`, `Exit`) não têm.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Hello {
@@ -238,6 +242,33 @@ pub enum Request {
         v: u32,
         event: AgentEvent,
     },
+    /// O registro de sessões (v9): responde `Registry` com o layout
+    /// REDIGIDO (rótulos e títulos, como no disco) em JSON no corpo.
+    RegistryGet {
+        seq: u64,
+    },
+    /// Uma mutação do registro (v9): responde `RegistryChanged`.
+    RegistryChange {
+        seq: u64,
+        change: tyba_registry::Change,
+    },
+    /// Troca o layout inteiro (v9; a migração do SQLite do app e o que é
+    /// opaco para o registro): o layout em JSON no corpo. Com `expect`, só
+    /// troca se o registro ainda é aquele (`instance` e `generation` de um
+    /// `Registry`/`RegistryChanged`); senão, `Error` e nada muda.
+    RegistryReplace {
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<RegistryVersion>,
+    },
+}
+
+/// Qual estado do registro: `instance` muda a cada vez que um daemon abre o
+/// arquivo (a geração recomeça do zero), `generation` sobe a cada mudança.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryVersion {
+    pub instance: Uuid,
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +445,17 @@ pub enum Reply {
         event: AgentEvent,
         #[serde(default)]
         replay: bool,
+    },
+    /// O registro (v9), em JSON no corpo, redigido.
+    Registry {
+        seq: u64,
+        version: RegistryVersion,
+    },
+    /// A mutação ou a troca entrou (v9). `outcome` só tem ids.
+    RegistryChanged {
+        seq: u64,
+        version: RegistryVersion,
+        outcome: tyba_registry::Outcome,
     },
 }
 

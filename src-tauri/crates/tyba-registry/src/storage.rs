@@ -51,6 +51,30 @@ pub enum StorageError {
     /// Armazenamento de fora do crate (o SQLite do app na S1b).
     #[error("registro: {0}")]
     Other(String),
+    /// Outro processo já segura o arquivo (um só escritor por pasta).
+    #[error("registro aberto por outro processo")]
+    Busy,
+}
+
+impl StorageError {
+    /// Ver [`crate::RegistryError::public_message`].
+    pub fn public_message(&self) -> String {
+        match self {
+            StorageError::Io(e) => format!("registro: falha de E/S ({:?})", e.kind()),
+            StorageError::Format(e) => format!(
+                "registro ilegível (linha {}, coluna {})",
+                e.line(),
+                e.column()
+            ),
+            StorageError::Unsafe(_) => {
+                "registro inseguro: a pasta ou o arquivo não é privado do usuário".into()
+            }
+            StorageError::Other(_) => "registro: falha do armazenamento".into(),
+            StorageError::UnknownVersion(_) | StorageError::TooDeep(_) | StorageError::Busy => {
+                self.to_string()
+            }
+        }
+    }
 }
 
 /// Onde o layout vive entre execuções. `load` devolve `None` quando ainda
@@ -100,16 +124,27 @@ struct FileIn {
 /// O arquivo do registro: `<dir>/registry.json`.
 pub struct FileStorage {
     dir: PathBuf,
+    /// A trava de `<dir>/registry.lock`, segura enquanto este valor vive:
+    /// um escritor só por pasta. Dois daemons de versões diferentes do app
+    /// (mesmo perfil, mesma pasta de dados) não regravam o arquivo um por
+    /// cima do outro — o segundo recebe [`StorageError::Busy`].
+    _lock: std::fs::File,
 }
 
+/// O nome da trava, ao lado do arquivo.
+pub const LOCK_NAME: &str = "registry.lock";
+
 impl FileStorage {
-    /// Cria (0700) ou confere a pasta privada `dir` e apaga temporários
-    /// órfãos de gravação interrompida. Pastas acima dela têm de existir.
+    /// Cria (0700) ou confere a pasta privada `dir`, pega a trava de
+    /// escritor único e só então apaga temporários órfãos de gravação
+    /// interrompida (com a trava, nenhum outro processo está gravando).
+    /// Pastas acima dela têm de existir.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let dir = dir.into();
         create_private_dir(&dir)?;
+        let lock = lock_dir(&dir)?;
         remove_orphan_temps(&dir)?;
-        Ok(Self { dir })
+        Ok(Self { dir, _lock: lock })
     }
 
     pub fn path(&self) -> PathBuf {
@@ -215,6 +250,43 @@ fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
     Ok(Some(bytes))
 }
 
+/// Abre `<dir>/registry.lock` (0600, sem seguir symlink) e pega a trava
+/// exclusiva sem esperar.
+fn lock_dir(dir: &Path) -> Result<std::fs::File, StorageError> {
+    let path = dir.join(LOCK_NAME);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(StorageError::Unsafe(format!(
+                "{} é um symlink",
+                path.display()
+            )))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(StorageError::Unsafe(format!(
+            "{} não é um arquivo",
+            path.display()
+        )));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(StorageError::Busy),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 /// Prefixo e sufixo do temporário: `.registry.json.<uuid>.tmp`.
 const TEMP_SUFFIX: &str = ".tmp";
 
@@ -311,6 +383,12 @@ fn create_private_dir(dir: &Path) -> Result<(), StorageError> {
         }
         if meta.mode() & 0o077 != 0 {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            if std::fs::symlink_metadata(dir)?.mode() & 0o077 != 0 {
+                return Err(StorageError::Unsafe(format!(
+                    "{} segue aberta a outros usuários",
+                    dir.display()
+                )));
+            }
         }
     }
     Ok(())
@@ -359,11 +437,18 @@ mod tests {
         }
         assert_eq!(back, expected);
         // Nenhum temporário sobra na pasta.
-        let names: Vec<_> = std::fs::read_dir(tmp.path().join("reg"))
+        let mut names: Vec<_> = std::fs::read_dir(tmp.path().join("reg"))
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from(FILE_NAME)]);
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                std::ffi::OsString::from(FILE_NAME),
+                std::ffi::OsString::from(LOCK_NAME)
+            ]
+        );
     }
 
     #[test]
@@ -572,6 +657,45 @@ mod tests {
         std::fs::write(&target, br#"{"version":1,"sessions":[]}"#).unwrap();
         std::os::unix::fs::symlink(&target, storage.path()).unwrap();
         assert!(matches!(storage.load(), Err(StorageError::Unsafe(_))));
+    }
+
+    /// Um escritor só por pasta: o segundo `open` recebe `Busy` enquanto o
+    /// primeiro vive, e abre depois que ele sai.
+    #[test]
+    fn a_second_writer_is_busy_until_the_first_goes_away() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("reg");
+        let first = FileStorage::open(&dir).unwrap();
+        assert!(matches!(FileStorage::open(&dir), Err(StorageError::Busy)));
+        drop(first);
+        FileStorage::open(&dir).unwrap();
+    }
+
+    /// O erro que sai do processo não leva caminho nem trecho do arquivo.
+    #[test]
+    fn public_messages_carry_no_path_nor_file_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FileStorage::open(tmp.path().join("reg")).unwrap();
+        std::fs::write(
+            storage.path(),
+            br#"{"version":1,"sessions":"sk-FAKE-secret-in-the-file"}"#,
+        )
+        .unwrap();
+        let err = storage.load().unwrap_err();
+        assert!(err.to_string().contains("sk-FAKE"), "{err}");
+        let public = err.public_message();
+        assert!(!public.contains("sk-FAKE"), "{public}");
+        assert!(public.contains("linha 1"), "{public}");
+
+        let dir = tmp.path().to_string_lossy().into_owned();
+        for err in [
+            StorageError::Unsafe(format!("{dir}/reg é um symlink")),
+            StorageError::Other(format!("{dir}/tyba.db travado")),
+            StorageError::Io(std::io::Error::other(format!("{dir}/x"))),
+        ] {
+            let public = err.public_message();
+            assert!(!public.contains(&dir), "{public}");
+        }
     }
 
     #[test]

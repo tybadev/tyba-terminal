@@ -16,6 +16,7 @@ use super::protocol::{
     read_frame, read_frame_within, write_frame, Frame, Reply, Request, MAX_AGENT_EVENT_BYTES,
     PROTOCOL_VERSION,
 };
+use super::registry_host::{RegistryHost, RegistrySetup};
 
 /// Quadros na fila de uma conexão. Cheia, o PTY que manda saída para ela
 /// espera (ver `host::pump`): o teto da memória por aba.
@@ -43,6 +44,9 @@ pub const IDLE_EXIT: Duration = Duration::from_secs(10);
 
 pub struct Server {
     host: Arc<Host>,
+    /// O registro de sessões (v9). Não conta para a ociosidade: o arquivo
+    /// fica no disco e o próximo daemon o reabre.
+    registry: RegistryHost,
     next_conn: AtomicU64,
     connections: Arc<AtomicUsize>,
     shutdown: AtomicBool,
@@ -61,9 +65,15 @@ impl Drop for ConnGuard {
 }
 
 impl Server {
+    /// Sem registro: os pedidos de registro são recusados.
     pub fn new(host: Arc<Host>) -> Arc<Self> {
+        Self::with_registry(host, None)
+    }
+
+    pub fn with_registry(host: Arc<Host>, registry: Option<RegistrySetup>) -> Arc<Self> {
         Arc::new(Server {
             host,
+            registry: RegistryHost::new(registry),
             next_conn: AtomicU64::new(1),
             connections: Arc::new(AtomicUsize::new(0)),
             shutdown: AtomicBool::new(false),
@@ -321,6 +331,30 @@ impl Server {
             Request::Detach { seq, id, processed } => {
                 self.host.detach(id, conn, processed);
                 Frame::new(Reply::Ok { seq })
+            }
+            Request::RegistryGet { seq } => match self.registry.get() {
+                Ok((version, body)) => Frame::with_body(Reply::Registry { seq, version }, body),
+                Err(message) => Frame::new(Reply::Error { seq, message }),
+            },
+            Request::RegistryChange { seq, change } => {
+                Frame::new(match self.registry.change(change) {
+                    Ok((version, outcome)) => Reply::RegistryChanged {
+                        seq,
+                        version,
+                        outcome,
+                    },
+                    Err(message) => Reply::Error { seq, message },
+                })
+            }
+            Request::RegistryReplace { seq, expect } => {
+                Frame::new(match self.registry.replace(&frame.body, expect) {
+                    Ok(version) => Reply::RegistryChanged {
+                        seq,
+                        version,
+                        outcome: tyba_registry::Outcome::Done,
+                    },
+                    Err(message) => Reply::Error { seq, message },
+                })
             }
             Request::Query { seq, id } => Frame::new(match self.host.query(id) {
                 Ok((foreground_group, line_echo)) => Reply::State {

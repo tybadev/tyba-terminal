@@ -59,7 +59,8 @@ fn one_line(raw: &[u8]) -> Option<&str> {
         .filter(|l| !l.contains('\n'))
 }
 
-/// O socket só vale com caminho de socket remoto seguro e o nome do v7.
+/// O socket só vale com caminho de socket remoto seguro e o nome de um
+/// daemon anterior (v7 ou v8).
 fn valid_socket(socket: &str) -> bool {
     crate::ssh::stream_forward::validate_remote_socket(socket).is_ok()
         && std::path::Path::new(socket)
@@ -157,12 +158,12 @@ mod tests {
             })
         );
         assert_eq!(parse_found(b"{\"previous\":[]}\n"), None);
-        // Nome que não é do v7, caminho relativo, ids que não batem com as
+        // Nome que não é de um anterior (v7/v8), caminho relativo, ids que não batem com as
         // vivas, id que não é uuid, campo a mais, duas linhas.
         for bad in [
             &b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock\",\"alive\":1,\"held\":0}]}\n"[..],
             b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v7-2.0.1.sock\",\"alive\":1,\"held\":0,\"ids\":[\"x\"]}]}\n",
-            b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v8-2.1.0.sock\",\"alive\":0,\"held\":1}]}\n",
+            b"{\"previous\":[{\"socket\":\"/tmp/tyba-channel-1000/daemon-v9-2.1.0.sock\",\"alive\":0,\"held\":1}]}\n",
             b"{\"previous\":[{\"socket\":\"daemon-v7-2.0.1.sock\",\"alive\":0,\"held\":1}]}\n",
             b"{\"previous\":[],\"x\":1}\n",
             b"{\"previous\":[]}\n{\"previous\":[]}\n",

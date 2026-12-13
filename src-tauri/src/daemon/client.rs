@@ -335,7 +335,9 @@ fn seq_of(reply: &Reply) -> Option<u64> {
         | Reply::Attached { seq, .. }
         | Reply::State { seq, .. }
         | Reply::Error { seq, .. }
-        | Reply::SpawnAborted { seq, .. } => Some(*seq),
+        | Reply::SpawnAborted { seq, .. }
+        | Reply::Registry { seq, .. }
+        | Reply::RegistryChanged { seq, .. } => Some(*seq),
         Reply::HelloOk { .. } | Reply::Output { .. } | Reply::Exit { .. } | Reply::Agent { .. } => {
             None
         }

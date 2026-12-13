@@ -63,6 +63,8 @@ pub enum LayoutError {
     Storage(tyba_registry::StorageError),
     #[error("store: {0}")]
     Store(#[from] crate::session::store::StoreError),
+    #[error("{0}")]
+    Registry(String),
 }
 
 /// As recusas do registro com o nome que o app (e a tela) já usam.
@@ -81,6 +83,10 @@ impl From<RegistryError> for LayoutError {
             RegistryError::TooDeep(id) => LayoutError::TooDeep(id),
             RegistryError::InvalidRatio(r) => LayoutError::InvalidRatio(r),
             RegistryError::Storage(e) => LayoutError::Storage(e),
+            // Só do `replace`/`update_at`, que o app ainda não usa (S2b).
+            e @ (RegistryError::Stale { .. } | RegistryError::TreeTooDeep(_)) => {
+                LayoutError::Registry(e.to_string())
+            }
         }
     }
 }
