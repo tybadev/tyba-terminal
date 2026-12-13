@@ -109,7 +109,7 @@ fn spawn_with(
 /// do guarda-corpo posto por `hooks`, e o script que confere o `pre-push` na
 /// pasta do env antes de abrir o shell de login (sem `pre-push`, não há
 /// sessão; decisão 10). Do R2 (`extra` = o agente de lá) e do portão do
-/// tailnet (T5, `extra` vazio e a pasta de hooks deste app).
+/// tailnet (T5, `extra` = o agente local e a pasta de hooks deste app).
 pub(crate) fn guarded_spawn(
     passwd: &RemotePasswd,
     id: SessionId,
@@ -184,15 +184,25 @@ fn agent_env(
     let wrapper = crate::remote::hooks::remote_agent_dir(hooks_home)
         .filter(|dir| !dir.contains(':'))
         .ok_or(SpawnRefused::Hooks)?;
+    Ok(agent_vars(
+        &format!("{home}/{}", daemon.bin),
+        &wrapper,
+        daemon.socket,
+    ))
+}
+
+/// As envs do agente com caminhos já conferidos: do R2 e do portão do
+/// tailnet (T5, paridade com o R2), com o mesmo [`AGENT_SHIM`].
+pub(crate) fn agent_vars(bin: &str, wrapper: &str, socket: &str) -> Vec<(String, String)> {
     let mut env = vec![
-        ("TYBA_BIN".to_string(), format!("{home}/{}", daemon.bin)),
-        ("TYBA_WRAPPER_DIR".to_string(), wrapper),
-        ("TYBA_PTYD_SOCKET".to_string(), daemon.socket.to_string()),
+        ("TYBA_BIN".to_string(), bin.to_string()),
+        ("TYBA_WRAPPER_DIR".to_string(), wrapper.to_string()),
+        ("TYBA_PTYD_SOCKET".to_string(), socket.to_string()),
     ];
     if !AGENT_SHIM {
         env.push(("TYBA_AGENT_SHIM".to_string(), "0".to_string()));
     }
-    Ok(env)
+    env
 }
 
 /// Recusa o passwd que não dá para pôr no env nem num caminho com segurança.

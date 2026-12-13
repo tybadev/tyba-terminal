@@ -56,7 +56,8 @@ fn tmp() -> tempfile::TempDir {
 // --- o daemon falso ----------------------------------------------------------
 
 /// Grava cada pedido que chega e responde o mínimo. A lista tem uma sessão
-/// da grade (com pid, meta e nome) e uma do Orbit.
+/// da grade (com pid, meta e nome), uma do Orbit e as que o spawn abriu (e
+/// o `Kill` não matou).
 struct FakeDaemon {
     _dir: tempfile::TempDir,
     path: PathBuf,
@@ -90,12 +91,13 @@ impl FakeDaemon {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let dials = Arc::new(AtomicUsize::new(0));
         let (s, d) = (seen.clone(), dials.clone());
+        let alive = Arc::new(Mutex::new(Vec::new()));
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { return };
                 d.fetch_add(1, Ordering::SeqCst);
-                let s = s.clone();
-                std::thread::spawn(move || fake_conn(conn, &s));
+                let (s, alive) = (s.clone(), alive.clone());
+                std::thread::spawn(move || fake_conn(conn, &s, &alive));
             }
         });
         FakeDaemon {
@@ -116,27 +118,45 @@ impl FakeDaemon {
     }
 }
 
-fn fake_conn(conn: UnixStream, seen: &Mutex<Vec<Request>>) {
+fn fake_conn(conn: UnixStream, seen: &Mutex<Vec<Request>>, alive: &Mutex<Vec<Uuid>>) {
     let mut out = conn.try_clone().unwrap();
     let mut input = BufReader::new(conn);
     while let Ok(Some(f)) = read_frame::<Request>(&mut input) {
         lock(seen).push(f.header.clone());
         let reply = match f.header {
             Request::Hello { v } => Reply::HelloOk { v, pid: 4242 },
-            Request::Spawn { seq, .. } => Reply::Spawned {
-                seq,
-                pid: Some(777),
-            },
-            Request::List { seq } => Reply::Ptys {
-                seq,
-                ptys: listed(),
-            },
+            Request::Spawn { seq, id, .. } => {
+                lock(alive).push(id);
+                Reply::Spawned {
+                    seq,
+                    pid: Some(777),
+                }
+            }
+            Request::List { seq } => {
+                let mut ptys = listed();
+                ptys.extend(lock(alive).iter().map(|id| PtyInfo {
+                    id: *id,
+                    pid: Some(778),
+                    cols: 80,
+                    rows: 24,
+                    exited: None,
+                    meta: None,
+                    sweep: Sweep::Never,
+                    attached: false,
+                    label: None,
+                }));
+                Reply::Ptys { seq, ptys }
+            }
+            Request::Kill { seq, id } => {
+                lock(alive).retain(|a| *a != id);
+                Reply::Ok { seq }
+            }
             Request::Query { seq, .. } => Reply::State {
                 seq,
                 foreground_group: Some(999),
                 line_echo: Some(true),
             },
-            Request::Kill { seq, .. } | Request::Write { seq, .. } => Reply::Ok { seq },
+            Request::Write { seq, .. } => Reply::Ok { seq },
             _ => continue,
         };
         if write_frame(&mut out, &Frame::new(reply)).is_err() {
@@ -168,6 +188,7 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
     let verified = check_peer(&me(), &whois(PEER_NODE, OWNER)).unwrap();
     pairings.pair(&peer_key.public(), &verified).unwrap();
     let hooks_dir = base.path().join("git-hooks");
+    let agent = fake_agent(base.path());
     let gate = Gate::new(
         true,
         Config {
@@ -183,6 +204,7 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
                 crate::agent::git_hooks::ensure_hooks(&hooks_dir).map_err(|e| e.to_string())?;
                 Ok(hooks_dir.clone())
             }),
+            agent: Arc::new(move || Ok(agent.clone())),
             limits,
         },
     )
@@ -195,6 +217,19 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
         pairings,
         server,
         peer_key,
+    }
+}
+
+/// O agente da sessão: a pasta de shims de verdade ([`ensure_agent_dir`]),
+/// um `tyba-ptyd` falso que só ecoa o que recebe e um socket qualquer.
+fn fake_agent(base: &Path) -> LocalAgent {
+    let bin = base.join("tyba-ptyd");
+    std::fs::write(&bin, "#!/bin/sh\necho \"PTYD $*\"\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    LocalAgent {
+        bin,
+        wrapper_dir: ensure_agent_dir(base).unwrap(),
+        socket: base.join("ptyd.sock"),
     }
 }
 
@@ -421,6 +456,10 @@ fn argv_and_env_from_the_peer_never_reach_the_daemon() {
         "LANG",
         "TYBA",
         "TYBA_SESSION_ID",
+        // O agente local (paridade com o R2, gate do T5).
+        "TYBA_BIN",
+        "TYBA_WRAPPER_DIR",
+        "TYBA_PTYD_SOCKET",
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_KEY_0",
         "GIT_CONFIG_VALUE_0",
@@ -429,8 +468,11 @@ fn argv_and_env_from_the_peer_never_reach_the_daemon() {
     for (k, _) in env {
         assert!(allowed.contains(&k.as_str()), "env fora da allowlist: {k}");
     }
-    // Nada do env deste processo (o do app) foi junto.
-    assert!(get("TYBA_PANE_TOKEN").is_none() && get("TYBA_BIN").is_none());
+    // Nada do env deste processo (o do app) foi junto: o `TYBA_BIN` é o
+    // `tyba-ptyd` do agente, nunca o executável do app.
+    assert!(get("TYBA_PANE_TOKEN").is_none());
+    let exe = std::env::current_exe().unwrap();
+    assert_ne!(get("TYBA_BIN"), exe.to_str());
 
     drop(p);
     assert_eq!(join(h), End::Dropped);
@@ -878,6 +920,7 @@ fn disabled_flag_builds_nothing() {
             shell: "/bin/sh".into(),
         },
         hooks: Arc::new(|| Err("x".into())),
+        agent: Arc::new(|| Err("x".into())),
         limits: Limits::default(),
     };
     assert_eq!(Gate::new(false, cfg).err().as_deref(), Some("disabled"));
@@ -900,6 +943,7 @@ fn no_hooks_no_session() {
                 shell: "/bin/sh".into(),
             },
             hooks: Arc::new(|| Err("sem pasta".into())),
+            agent: Arc::new(|| Err("sem pasta".into())),
             limits: Limits::default(),
         },
     )
@@ -925,4 +969,276 @@ fn no_hooks_no_session() {
     assert!(!d.seen().iter().any(|r| matches!(r, Request::Spawn { .. })));
     drop(p);
     let _ = join(h);
+}
+
+// --- gate do T5 ---------------------------------------------------------------
+
+fn spawned_env(d: &FakeDaemon, id: Uuid) -> Vec<(String, String)> {
+    d.seen()
+        .into_iter()
+        .find_map(|r| match r {
+            Request::Spawn { id: got, env, .. } if got == id => Some(env),
+            _ => None,
+        })
+        .expect("o spawn chegou ao daemon")
+}
+
+/// Paridade com o R2 (pergunta 6): a sessão aberta pelo portão leva o que o
+/// shim do agente precisa, e o rc integrado de verdade (bash), com esse env,
+/// liga a função `claude`, põe a pasta do agente na frente do `PATH` e o
+/// `claude`/`codex` digitado chega ao `tyba-ptyd _jail`/`_codex` (o que põe
+/// o hook do guarda-corpo por texto; provado no `tyba-ptyd`).
+#[test]
+fn a_session_opened_through_the_gate_carries_the_agent_shim_like_r2() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut p, h) = dial(&r);
+    p.hello();
+    let id = Uuid::new_v4();
+    assert!(matches!(p.new_session(id), Some(Reply::Spawned { .. })));
+    let env = spawned_env(&d, id);
+    let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
+    let agent = fake_agent(r._base.path());
+    assert_eq!(get("TYBA_BIN"), agent.bin.to_str());
+    assert_eq!(get("TYBA_WRAPPER_DIR"), agent.wrapper_dir.to_str());
+    assert_eq!(get("TYBA_PTYD_SOCKET"), agent.socket.to_str());
+    assert_eq!(get("TYBA_AGENT_SHIM"), None, "o shim vai ligado");
+    drop(p);
+    assert_eq!(join(h), End::Dropped);
+
+    let rc = r._base.path().join("rc.sh");
+    std::fs::write(&rc, crate::session::TYBA_BASH_RC).unwrap();
+    let script = format!(
+        "source {}\necho \"PATH=$PATH\"\necho \"TYPE=$(type -t claude || echo nenhum)\"\n\
+         claude a b\ncommand claude c\ncommand codex d\n",
+        rc.display()
+    );
+    let mut cmd = Command::new("bash");
+    cmd.args(["--norc", "--noprofile", "-i"])
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("sem bash: parte do rc pulada");
+            return;
+        }
+        Err(e) => panic!("bash: {e}"),
+    };
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let wrapper = get("TYBA_WRAPPER_DIR").unwrap();
+    let path = get("PATH").unwrap();
+    assert!(text.contains(&format!("PATH={wrapper}:{path}\n")), "{text}");
+    assert!(text.contains("TYPE=function\n"), "{text}");
+    assert!(text.contains("PTYD _jail -- a b\n"), "{text}");
+    assert!(text.contains("PTYD _jail -- c\n"), "{text}");
+    assert!(text.contains("PTYD _codex -- d\n"), "{text}");
+}
+
+/// Sem a pasta do agente, não há sessão (como sem o `pre-push`).
+#[test]
+fn no_agent_dir_no_session() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let hooks_dir = r._base.path().join("git-hooks");
+    let gate = Gate::new(
+        true,
+        Config {
+            key: Arc::new(DeviceKey::generate().unwrap()),
+            pairings: r.pairings.clone(),
+            daemon: d.dial(),
+            account: RemotePasswd {
+                user: "dev".into(),
+                home: r.home.path().to_str().unwrap().into(),
+                shell: "/bin/sh".into(),
+            },
+            hooks: Arc::new(move || {
+                crate::agent::git_hooks::ensure_hooks(&hooks_dir).map_err(|e| e.to_string())?;
+                Ok(hooks_dir.clone())
+            }),
+            // Uma pasta fora do padrão das de agente: o shim se chamaria.
+            agent: Arc::new(|| {
+                Ok(LocalAgent {
+                    bin: "/opt/tyba-ptyd".into(),
+                    wrapper_dir: "/opt/agent".into(),
+                    socket: "/run/ptyd.sock".into(),
+                })
+            }),
+            limits: Limits::default(),
+        },
+    )
+    .unwrap();
+    let r = Rig {
+        server: gate.cfg.key.public(),
+        gate,
+        ..r
+    };
+    r.gate.set_node(&NodeState::Running { me: me() });
+    let (mut p, h) = dial(&r);
+    p.hello();
+    assert_eq!(
+        p.new_session(Uuid::new_v4()),
+        Some(Reply::Error {
+            seq: 1,
+            message: SPAWN_REFUSED.into()
+        })
+    );
+    assert!(!d.seen().iter().any(|r| matches!(r, Request::Spawn { .. })));
+    assert!(r.gate.sessions().is_empty());
+    drop(p);
+    let _ = join(h);
+}
+
+fn killed(d: &FakeDaemon) -> Vec<Uuid> {
+    let mut ids: Vec<Uuid> = d
+        .seen()
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::Kill { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Duas sessões abertas pelo par, e a da grade que ele só viu no `List`.
+fn open_two(r: &Rig, p: &mut Peer) -> Vec<Uuid> {
+    p.hello();
+    let seq = p.seq();
+    p.send(Request::List { seq });
+    assert!(matches!(p.recv(), Some(Reply::Ptys { .. })));
+    let mut ids = vec![Uuid::new_v4(), Uuid::new_v4()];
+    for id in &ids {
+        assert!(matches!(p.new_session(*id), Some(Reply::Spawned { .. })));
+    }
+    ids.sort();
+    let key = r.peer_key.public();
+    let mut open = r.gate.sessions();
+    open.sort_by_key(|(id, _)| *id);
+    assert_eq!(open, ids.iter().map(|id| (*id, key)).collect::<Vec<_>>());
+    ids
+}
+
+/// Revogar mata no daemon as sessões que o aparelho abriu (e só elas: a da
+/// grade fica), além de derrubar a ponte.
+#[test]
+fn revocation_kills_the_sessions_the_device_opened() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut p, h) = dial(&r);
+    let ids = open_two(&r, &mut p);
+    assert!(killed(&d).is_empty());
+    assert_eq!(r.gate.revoke(&r.peer_key.public()), Ok(true));
+    peer_sees_end(&mut p);
+    assert_eq!(join(h), End::Revoked);
+    assert_eq!(killed(&d), ids, "nem GRID nem ORBIT");
+    assert!(r.gate.sessions().is_empty());
+}
+
+#[test]
+fn logout_kills_every_session_the_gate_opened() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut p, h) = dial(&r);
+    let ids = open_two(&r, &mut p);
+    r.gate.logout().unwrap();
+    peer_sees_end(&mut p);
+    assert_eq!(join(h), End::Revoked);
+    assert_eq!(killed(&d), ids);
+    assert!(r.gate.sessions().is_empty());
+}
+
+/// A troca de nó (decisão 8) derruba as conexões e mata as sessões, como o
+/// logout.
+#[test]
+fn a_new_node_kills_every_session_the_gate_opened() {
+    let d = FakeDaemon::start();
+    let r = rig(d.dial());
+    let (mut p, h) = dial(&r);
+    let ids = open_two(&r, &mut p);
+    let mut other = me();
+    other.stable_node_id = Some("nNEWSELF".into());
+    r.gate.set_node(&NodeState::Running { me: other });
+    peer_sees_end(&mut p);
+    assert_eq!(join(h), End::Revoked);
+    assert_eq!(killed(&d), ids);
+}
+
+/// Um nó (pareado ou não) não ocupa todas as vagas de handshake: o teto por
+/// nó recusa o terceiro dele, e outro nó ainda entra.
+#[test]
+fn one_node_cannot_take_every_handshake_slot() {
+    let d = FakeDaemon::start();
+    let limits = Limits {
+        handshake_timeout: Duration::from_millis(300),
+        max_handshaking: 16,
+        max_handshaking_per_node: 2,
+        ..Limits::default()
+    };
+    let r = rig_with(d.dial(), limits);
+    let quiet = |node: &str| {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        r.gate
+            .incoming(whois(node, OWNER), OwnedFd::from(theirs))
+            .map(|h| (ours, h))
+    };
+    let a = quiet("nSTRANGER").unwrap();
+    let b = quiet("nSTRANGER").unwrap();
+    assert_eq!(quiet("nSTRANGER").err(), Some(Refused::Busy));
+    let c = quiet(PEER_NODE).expect("outro nó tem vaga");
+    for (_ours, h) in [a, b, c] {
+        assert!(matches!(join(h), End::Handshake(_)));
+    }
+    // As vagas voltaram.
+    let (_ours, h) = quiet("nSTRANGER").unwrap();
+    assert!(matches!(join(h), End::Handshake(_)));
+}
+
+/// O `Spawn` além do teto de sessões do aparelho é recusado sem chegar ao
+/// daemon; uma sessão que acabou libera a vaga (o daemon diz quais vivem).
+#[test]
+fn sessions_opened_through_the_gate_are_capped() {
+    let d = FakeDaemon::start();
+    let limits = Limits {
+        max_sessions_per_device: 2,
+        ..Limits::default()
+    };
+    let r = rig_with(d.dial(), limits);
+    let (mut p, h) = dial(&r);
+    let ids = open_two(&r, &mut p);
+    let spawns = |d: &FakeDaemon| {
+        d.seen()
+            .iter()
+            .filter(|r| matches!(r, Request::Spawn { .. }))
+            .count()
+    };
+    let third = Uuid::new_v4();
+    let seq = p.seq + 1;
+    assert_eq!(
+        p.new_session(third),
+        Some(Reply::Error {
+            seq,
+            message: SESSIONS_FULL.into()
+        })
+    );
+    assert_eq!(spawns(&d), 2, "o terceiro não chegou ao daemon");
+    // O par mata uma das suas; a vaga volta.
+    let seq = p.seq();
+    p.send(Request::Kill { seq, id: ids[0] });
+    assert_eq!(p.recv(), Some(Reply::Ok { seq }));
+    assert!(matches!(p.new_session(third), Some(Reply::Spawned { .. })));
+    assert_eq!(spawns(&d), 3);
+    drop(p);
+    assert_eq!(join(h), End::Dropped);
 }
