@@ -194,7 +194,11 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
     match header {
         Request::Hello { v: _ } | Request::AgentEvent { v: _, event: _ } => Verdict::Close,
         Request::RegistryGet { seq }
-        | Request::RegistryChange { seq, change: _ }
+        | Request::RegistryChange {
+            seq,
+            change: _,
+            expect: _,
+        }
         | Request::RegistryReplace {
             seq,
             expect: _,
@@ -661,6 +665,20 @@ mod tests {
         }
         let v = req(Request::List { seq: 1 << 40 }, &known, &pending);
         assert!(in_flight(&v, 1 << 40));
+    }
+
+    /// A mudança com `expect` (S2b-2b) também não passa pelo portão (a
+    /// inscrição `RegistryWatch` já é coberta em `gate/tests.rs`).
+    #[test]
+    fn registry_change_never_reaches_the_daemon() {
+        let known = Known::default();
+        let pending = Pending::default();
+        let request = Request::RegistryChange {
+            seq: 2,
+            change: tyba_registry::Change::BackTab,
+            expect: None,
+        };
+        assert!(matches!(req(request, &known, &pending), Verdict::Refuse(_)));
     }
 
     /// Campo a campo: o que não está na allowlist não sai (o `pid` e o `meta`

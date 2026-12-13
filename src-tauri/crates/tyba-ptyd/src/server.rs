@@ -360,16 +360,18 @@ impl Server {
                 Ok((version, body)) => Frame::with_body(Reply::Registry { seq, version }, body),
                 Err(message) => Frame::new(Reply::Error { seq, message }),
             },
-            Request::RegistryChange { seq, change } => {
-                Frame::new(match self.registry.change(change) {
-                    Ok((version, outcome)) => Reply::RegistryChanged {
-                        seq,
-                        version,
-                        outcome,
-                    },
-                    Err(message) => Reply::Error { seq, message },
-                })
-            }
+            Request::RegistryChange {
+                seq,
+                change,
+                expect,
+            } => Frame::new(match self.registry.change(change, expect) {
+                Ok((version, outcome)) => Reply::RegistryChanged {
+                    seq,
+                    version,
+                    outcome,
+                },
+                Err(message) => Reply::Error { seq, message },
+            }),
             Request::RegistryReplace {
                 seq,
                 expect,

@@ -3024,6 +3024,12 @@ export const onConfigPrefs = (
 ): Promise<UnlistenFn> =>
   listen<Record<string, string>>("config://prefs", (e) => handler(e.payload));
 
+/** Aviso sobre o layout salvo no daemon (S2b-2b), em pt-BR, pronto para o toast. */
+export const onLayoutNotice = (
+  handler: (message: string) => void,
+): Promise<UnlistenFn> =>
+  listen<string>("layout://registry-notice", (e) => handler(e.payload));
+
 /** Avisos do `config.toml`, em pt-BR, prontos para o toast. */
 export const onConfigWarnings = (
   handler: (warnings: string[]) => void,

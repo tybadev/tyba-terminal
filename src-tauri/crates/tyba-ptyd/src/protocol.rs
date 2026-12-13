@@ -251,10 +251,14 @@ pub enum Request {
     RegistryGet {
         seq: u64,
     },
-    /// Uma mutação do registro (v9): responde `RegistryChanged`.
+    /// Uma mutação do registro (v9): responde `RegistryChanged`. Com
+    /// `expect` (S2b-2b, ainda v9: campo novo com `default`), só muda se o
+    /// registro ainda é aquele — senão `Error` com o `Stale` e nada muda.
     RegistryChange {
         seq: u64,
         change: tyba_registry::Change,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<RegistryVersion>,
     },
     /// Troca o layout inteiro (v9): o layout em JSON no corpo. Sempre
     /// guardada: com `expect`, só troca se o registro ainda é aquele
