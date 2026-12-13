@@ -1865,6 +1865,12 @@ impl PtyPool {
         daemon.list().ok()?.into_iter().find(|p| p.id == id)
     }
 
+    /// O cliente do daemon ligado a este pool (o registro de sessões, S2b).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn daemon_client(&self) -> Option<Arc<crate::daemon::client::DaemonClient>> {
+        self.daemon.lock().clone()
+    }
+
     /// Os PTYs que o daemon tem, para o boot, inclusive os que saíram com o
     /// app fechado (o do Orbit religa e fecha o nó pela saída). `None`: sem
     /// daemon, ou ele não respondeu — na dúvida, o boot não religa nem mata

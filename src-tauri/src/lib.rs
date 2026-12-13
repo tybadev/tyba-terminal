@@ -14353,6 +14353,49 @@ fn open_store(app: &AppHandle) -> (session::store::Store, Option<String>) {
 /// os panes para as sessões recém-nascidas; e `drain_checkpoints` fica antes de
 /// `blocks::install` porque o dreno grava blocos e o contador de ids vivos parte
 /// do maior id gravado.
+/// S2b: com `[experimental] sessions_in_daemon`, o layout passa a viver no
+/// registro do daemon local. Devolve o layout de lá para o boot (`None`: lê o
+/// SQLite — flag desligada, sem daemon, ou o registro vazio, que a primeira
+/// gravação migra). Qualquer falha fica no SQLite e vai ao log sem conteúdo
+/// (as mensagens do daemon só têm ids e números).
+///
+/// A instância com `TYBA_DATA_DIR` próprio fica no SQLite: o registro do
+/// daemon é um só por perfil, e misturaria o layout dela com o do dono.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn attach_sessions_registry(
+    app: &AppHandle,
+    layout: &layout::LayoutManager,
+    pty_pool: &SharedPtyPool,
+) -> Option<tyba_registry::Layout> {
+    let flag = app
+        .state::<AppState>()
+        .config
+        .get(config::schema::KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON);
+    if !layout::sessions_in_daemon_enabled(flag.as_deref()) {
+        return None;
+    }
+    if std::env::var_os("TYBA_DATA_DIR").is_some() {
+        eprintln!("[tyba] sessions_in_daemon: instância com TYBA_DATA_DIR; layout no SQLite");
+        return None;
+    }
+    let Some(client) = pty_pool.daemon_client() else {
+        eprintln!("[tyba] sessions_in_daemon: sem daemon; layout no SQLite");
+        return None;
+    };
+    match layout.attach_daemon_registry(client) {
+        Ok(from) => {
+            if from.is_none() {
+                eprintln!("[tyba] sessions_in_daemon: registro vazio; o layout do SQLite migra");
+            }
+            from
+        }
+        Err(e) => {
+            eprintln!("[tyba] sessions_in_daemon: registro do daemon indisponível ({e}); layout no SQLite");
+            None
+        }
+    }
+}
+
 fn run_boot(
     app: AppHandle,
     store: Arc<Store>,
@@ -14455,7 +14498,11 @@ fn run_boot(
     ));
 
     let span = boot::Span::start("layout.load");
-    layout.load_remapped(&valid, &remap);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let from_daemon = attach_sessions_registry(&app, &layout, &pty_pool);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let from_daemon = None;
+    layout.load_remapped_from(&valid, &remap, from_daemon);
     span.end();
 
     let enabled = history_enabled(&store);
