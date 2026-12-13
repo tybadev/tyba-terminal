@@ -220,6 +220,48 @@ jobs:
         if: env.RUST == 'true'
         working-directory: src-tauri
 
+  # O auxiliar do tailnet (src-tauri/tailnet, Go, bloco T1 do Tailscale
+  # embutido). Ainda sem chamador no app e fora do release até o T8. Go exato
+  # do go.mod (GOTOOLCHAIN=local: nada de baixar outro toolchain no meio).
+  tailnet:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+      # Servidores e uploads que o tsnet sobe sozinho, fora do build. O binário
+      # recusa subir sem cada um (código 5). Lista e motivo: README do tailnet.
+      TAILNET_TAGS: ts_omit_logtail,ts_omit_peerapiserver,ts_omit_debug,ts_omit_c2n,ts_omit_netlog,ts_omit_serve,ts_omit_webclient,ts_omit_ssh,ts_omit_taildrop,ts_omit_drive,ts_omit_relayserver,ts_omit_portlist,ts_omit_capture
+    defaults:
+      run:
+        working-directory: src-tauri/tailnet
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: src-tauri/tailnet/go.mod
+          cache-dependency-path: src-tauri/tailnet/go.sum
+      - run: go mod verify
+      - run: go vet ./...
+      - run: go vet -tags "tailnet_live,$TAILNET_TAGS" ./...
+      - run: GOOS=darwin go vet -tags "tailnet_live,$TAILNET_TAGS" ./...
+      - run: go test -race -tags "$TAILNET_TAGS" ./...
+      - name: Build (tags ts_omit_*, sem cgo)
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -trimpath -tags "$TAILNET_TAGS" -ldflags="-s -w" \
+            -o "$RUNNER_TEMP/tyba-tailnet" .
+          ls -l "$RUNNER_TEMP/tyba-tailnet"
+      # Prova que o binário com as tags passa pela checagem de build (5) e de
+      # env (6) e para só no canal de controle: stdin não é socket (4).
+      - name: Sobe até a checagem do stdin
+        run: |
+          set -uo pipefail
+          code=0
+          "$RUNNER_TEMP/tyba-tailnet" -state /x </dev/null || code=$?
+          if [ "$code" -ne 4 ]; then
+            echo "esperava código 4 (stdin não é socket), veio $code"
+            exit 1
+          fi
+
   # O daemon remoto sai no release como musl estático (release.yml, `ptyd-musl`).
   # Este job pega no PR o que quebraria só no dia do release: uma dependência
   # nova com código C, ou algo que não compila para musl. Só x86_64 — o aarch64
