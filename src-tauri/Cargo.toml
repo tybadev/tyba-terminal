@@ -50,6 +50,8 @@ png = "0.18"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tyba-ptyd = { path = "crates/tyba-ptyd" }
+# A árvore sessão → aba → pane (S1b: o `LayoutManager` delega a ela).
+tyba-registry = { path = "crates/tyba-registry" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

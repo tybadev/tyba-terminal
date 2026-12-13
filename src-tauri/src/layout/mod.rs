@@ -4,14 +4,18 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use tyba_registry::{Layout, Registry, RegistryError};
 use uuid::Uuid;
 
 use crate::session::store::Store;
 use crate::session::SessionId;
 
 pub mod arrange;
-pub mod history;
 pub mod screens;
+mod sqlite;
+mod view;
+
+pub use tyba_registry::SplitKind;
 
 pub const EVENT_CHANGED: &str = "layout://changed";
 
@@ -51,34 +55,54 @@ pub enum LayoutError {
     SessionAlreadyBound(SessionId),
     #[error("sessão sem pane no workspace ativo: {0}")]
     SessionNotVisible(SessionId),
+    #[error("a árvore de panes já tem {max} níveis: {0}", max = tyba_registry::tree::MAX_PANE_DEPTH)]
+    TooDeep(PaneId),
+    #[error("proporção inválida: {0}")]
+    InvalidRatio(f64),
+    #[error(transparent)]
+    Storage(tyba_registry::StorageError),
     #[error("store: {0}")]
     Store(#[from] crate::session::store::StoreError),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SplitKind {
-    H,
-    V,
-}
-
-impl SplitKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            SplitKind::H => "h",
-            SplitKind::V => "v",
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "h" => Some(SplitKind::H),
-            "v" => Some(SplitKind::V),
-            _ => None,
+/// As recusas do registro com o nome que o app (e a tela) já usam.
+impl From<RegistryError> for LayoutError {
+    fn from(e: RegistryError) -> Self {
+        match e {
+            RegistryError::SessionNotFound(id) => LayoutError::WorkspaceNotFound(id),
+            RegistryError::NoActiveSession => LayoutError::NoActiveWorkspace,
+            RegistryError::TabNotFound(id) => LayoutError::TabNotFound(id),
+            RegistryError::PaneNotFound(id) => LayoutError::PaneNotFound(id),
+            RegistryError::NotASplit(id) => LayoutError::NotASplit(id),
+            RegistryError::SamePane(id) => LayoutError::SamePane(id),
+            RegistryError::PtyAlreadyBound(id) => LayoutError::SessionAlreadyBound(id),
+            RegistryError::PtyNotVisible(id) => LayoutError::SessionNotVisible(id),
+            RegistryError::LastPaneOfSession(id) => LayoutError::LastPaneOfWorkspace(id),
+            RegistryError::TooDeep(id) => LayoutError::TooDeep(id),
+            RegistryError::InvalidRatio(r) => LayoutError::InvalidRatio(r),
+            RegistryError::Storage(e) => LayoutError::Storage(e),
         }
     }
 }
 
+fn split_str(kind: SplitKind) -> &'static str {
+    match kind {
+        SplitKind::H => "h",
+        SplitKind::V => "v",
+    }
+}
+
+fn parse_split(s: &str) -> Option<SplitKind> {
+    match s {
+        "h" => Some(SplitKind::H),
+        "v" => Some(SplitKind::V),
+        _ => None,
+    }
+}
+
+/// A árvore de panes como a tela, a CLI e o `tyba events` a recebem. O
+/// modelo é o do registro ([`tyba_registry::PaneNode`], com `pty`); esta é a
+/// forma serializada de sempre, com `session_id`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum PaneNode {
@@ -96,12 +120,6 @@ pub enum PaneNode {
 }
 
 impl PaneNode {
-    fn id(&self) -> PaneId {
-        match self {
-            PaneNode::Leaf { id, .. } | PaneNode::Split { id, .. } => *id,
-        }
-    }
-
     fn first_leaf(&self) -> PaneId {
         match self {
             PaneNode::Leaf { id, .. } => *id,
@@ -118,16 +136,7 @@ impl PaneNode {
         }
     }
 
-    fn find_leaf_by_session(&self, session: SessionId) -> Option<PaneId> {
-        match self {
-            PaneNode::Leaf { id, session_id } if *session_id == session => Some(*id),
-            PaneNode::Leaf { .. } => None,
-            PaneNode::Split { first, second, .. } => first
-                .find_leaf_by_session(session)
-                .or_else(|| second.find_leaf_by_session(session)),
-        }
-    }
-
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn leaf_session(&self, pane: PaneId) -> Option<SessionId> {
         match self {
             PaneNode::Leaf { id, session_id } if *id == pane => Some(*session_id),
@@ -135,192 +144,6 @@ impl PaneNode {
             PaneNode::Split { first, second, .. } => first
                 .leaf_session(pane)
                 .or_else(|| second.leaf_session(pane)),
-        }
-    }
-
-    fn split_leaf(
-        &mut self,
-        target: PaneId,
-        kind: SplitKind,
-        session: SessionId,
-    ) -> Option<PaneId> {
-        match self {
-            PaneNode::Leaf { id, .. } if *id == target => {
-                let new_leaf = PaneNode::Leaf {
-                    id: Uuid::new_v4(),
-                    session_id: session,
-                };
-                let new_id = new_leaf.id();
-                let old = std::mem::replace(
-                    self,
-                    PaneNode::Leaf {
-                        id: Uuid::new_v4(),
-                        session_id: session,
-                    },
-                );
-                *self = PaneNode::Split {
-                    id: Uuid::new_v4(),
-                    split: kind,
-                    ratio: 0.5,
-                    first: Box::new(old),
-                    second: Box::new(new_leaf),
-                };
-                Some(new_id)
-            }
-            PaneNode::Leaf { .. } => None,
-            PaneNode::Split { first, second, .. } => first
-                .split_leaf(target, kind, session)
-                .or_else(|| second.split_leaf(target, kind, session)),
-        }
-    }
-
-    fn remove_leaf(self, target: PaneId) -> Option<PaneNode> {
-        match self {
-            PaneNode::Leaf { id, .. } if id == target => None,
-            leaf @ PaneNode::Leaf { .. } => Some(leaf),
-            PaneNode::Split {
-                id,
-                split,
-                ratio,
-                first,
-                second,
-            } => {
-                let first = first.remove_leaf(target);
-                let second = second.remove_leaf(target);
-                match (first, second) {
-                    (Some(a), Some(b)) => Some(PaneNode::Split {
-                        id,
-                        split,
-                        ratio,
-                        first: Box::new(a),
-                        second: Box::new(b),
-                    }),
-                    (Some(only), None) | (None, Some(only)) => Some(only),
-                    (None, None) => None,
-                }
-            }
-        }
-    }
-
-    /// Quantos painéis a sequência de splits do mesmo `kind` reparte: um
-    /// split de outro tipo conta como um painel só.
-    fn span(&self, kind: SplitKind) -> usize {
-        match self {
-            PaneNode::Split {
-                split,
-                first,
-                second,
-                ..
-            } if *split == kind => first.span(kind) + second.span(kind),
-            _ => 1,
-        }
-    }
-
-    /// O tipo do split que segura `target` direto e um painel do irmão dele:
-    /// por onde reequilibrar depois de fechar `target`.
-    fn close_hint(&self, target: PaneId) -> Option<(SplitKind, PaneId)> {
-        match self {
-            PaneNode::Leaf { .. } => None,
-            PaneNode::Split {
-                split,
-                first,
-                second,
-                ..
-            } => {
-                if first.id() == target {
-                    Some((*split, second.first_leaf()))
-                } else if second.id() == target {
-                    Some((*split, first.first_leaf()))
-                } else {
-                    first
-                        .close_hint(target)
-                        .or_else(|| second.close_hint(target))
-                }
-            }
-        }
-    }
-
-    /// Divide por igual os splits do mesmo `kind` no caminho até `target`:
-    /// dividir três vezes na mesma direção dá três terços, não 1/2, 1/4, 1/4
-    /// (dono, 2026-11-22). Os outros ramos ficam como o usuário deixou.
-    fn equalize_toward(&mut self, target: PaneId, kind: SplitKind) -> bool {
-        match self {
-            PaneNode::Leaf { id, .. } => *id == target,
-            PaneNode::Split {
-                split,
-                ratio,
-                first,
-                second,
-                ..
-            } => {
-                let found =
-                    first.equalize_toward(target, kind) || second.equalize_toward(target, kind);
-                if found && *split == kind {
-                    let a = first.span(kind) as f64;
-                    let b = second.span(kind) as f64;
-                    *ratio = (a / (a + b)).clamp(MIN_RATIO, MAX_RATIO);
-                }
-                found
-            }
-        }
-    }
-
-    fn set_ratio(&mut self, target: PaneId, value: f64) -> bool {
-        match self {
-            PaneNode::Leaf { .. } => false,
-            PaneNode::Split {
-                id,
-                ratio,
-                first,
-                second,
-                ..
-            } => {
-                if *id == target {
-                    *ratio = value.clamp(MIN_RATIO, MAX_RATIO);
-                    true
-                } else {
-                    first.set_ratio(target, value) || second.set_ratio(target, value)
-                }
-            }
-        }
-    }
-
-    /// Dá ao pane `target` a fração `share` do split que o contém
-    /// diretamente (o `tyba resize`). `false` quando ele não tem vizinho.
-    fn set_share(&mut self, target: PaneId, share: f64) -> bool {
-        match self {
-            PaneNode::Leaf { .. } => false,
-            PaneNode::Split {
-                ratio,
-                first,
-                second,
-                ..
-            } => {
-                if first.id() == target {
-                    *ratio = share.clamp(MIN_RATIO, MAX_RATIO);
-                    true
-                } else if second.id() == target {
-                    *ratio = (1.0 - share).clamp(MIN_RATIO, MAX_RATIO);
-                    true
-                } else {
-                    first.set_share(target, share) || second.set_share(target, share)
-                }
-            }
-        }
-    }
-
-    /// Põe `new` no pane de terminal de `old`, no mesmo lugar da árvore e com
-    /// o mesmo id: posição, tamanho e o split em volta não mudam.
-    fn swap_leaf_session(&mut self, old: SessionId, new: SessionId) -> Option<PaneId> {
-        match self {
-            PaneNode::Leaf { id, session_id } if *session_id == old => {
-                *session_id = new;
-                Some(*id)
-            }
-            PaneNode::Leaf { .. } => None,
-            PaneNode::Split { first, second, .. } => first
-                .swap_leaf_session(old, new)
-                .or_else(|| second.swap_leaf_session(old, new)),
         }
     }
 
@@ -578,36 +401,6 @@ pub struct Tab {
     pub created_at: DateTime<Utc>,
 }
 
-impl Tab {
-    fn from_session(session: SessionId) -> Self {
-        let leaf = PaneNode::Leaf {
-            id: Uuid::new_v4(),
-            session_id: session,
-        };
-        Tab {
-            id: Uuid::new_v4(),
-            title: None,
-            view: None,
-            active_pane: Some(leaf.id()),
-            root: Some(leaf),
-            zoomed: None,
-            created_at: Utc::now(),
-        }
-    }
-
-    fn from_view(view: &str) -> Self {
-        Tab {
-            id: Uuid::new_v4(),
-            title: None,
-            view: Some(view.to_string()),
-            active_pane: None,
-            root: None,
-            zoomed: None,
-            created_at: Utc::now(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkspaceKind {
@@ -660,48 +453,6 @@ pub struct Workspace {
     /// Docker não.
     pub screens: screens::Screens,
     pub created_at: DateTime<Utc>,
-}
-
-impl Workspace {
-    /// Sessão em foco: a do pane ativo — ou, numa aba de editor, a dona do
-    /// arquivo (o diff e o painel de arquivos daquela sessão continuam valendo).
-    fn focused_session(&self) -> Option<SessionId> {
-        let tab = self.tabs.iter().find(|t| Some(t.id) == self.active_tab)?;
-        if let Some(view) = tab.view.as_deref() {
-            return content_view_session(view);
-        }
-        tab.root.as_ref()?.leaf_session(tab.active_pane?)
-    }
-
-    /// Troca a aba ativa registrando a anterior no histórico.
-    fn set_active_tab(&mut self, tab: TabId) {
-        history::record(&mut self.history, self.active_tab, tab);
-        self.active_tab = Some(tab);
-    }
-
-    /// Remove a aba `t_idx` e, se era a ativa, passa o foco para a usada antes
-    /// dela (ou a vizinha). Devolve a aba removida.
-    fn remove_tab_at(&mut self, t_idx: usize) -> Tab {
-        let removed = self.tabs.remove(t_idx);
-        let remaining: Vec<TabId> = self.tabs.iter().map(|t| t.id).collect();
-        if self.active_tab == Some(removed.id) {
-            self.active_tab =
-                history::successor_after_close(&mut self.history, removed.id, &remaining, t_idx);
-        } else {
-            self.history.retain(|t| *t != removed.id);
-        }
-        removed
-    }
-
-    fn bound_sessions(&self) -> Vec<SessionId> {
-        let mut out = Vec::new();
-        for tab in &self.tabs {
-            if let Some(root) = &tab.root {
-                root.leaf_sessions(&mut out);
-            }
-        }
-        out
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -757,89 +508,180 @@ pub struct LayoutRows {
     pub panes: Vec<PaneRow>,
 }
 
-struct Inner {
-    workspaces: Vec<Workspace>,
-    active: Option<WorkspaceId>,
+/// O que é só do app, ao lado do layout do registro: as telas cheias de cada
+/// workspace, o "voltar o foco" e a régua do zoom. Muda junto com o layout,
+/// sempre por [`LayoutManager::mutate`].
+#[derive(Clone, Default)]
+struct Extras {
+    /// Telas cheias de Arquivos e Docker por workspace. A de Arquivos persiste
+    /// à parte (`KEY_FILE_SCREENS`), a de Docker não.
+    screens: HashMap<WorkspaceId, screens::Screens>,
     /// Panes focados antes do atual, do mais antigo ao mais recente: o
     /// "voltar o foco" ([`LayoutManager::focus_back`]). Memória de uso, não
     /// persiste, como o histórico de abas.
     focus_history: Vec<PaneId>,
-    /// O pane com foco na última gravação: a régua para ver, a cada
-    /// mutação, se o foco mudou (e registrar no histórico), venha a mudança
-    /// de onde vier (split, fechar, trocar de aba, swap…).
+    /// O pane com foco na última mutação: a régua para ver, a cada mutação,
+    /// se o foco mudou (e registrar no histórico), venha a mudança de onde
+    /// vier (split, fechar, trocar de aba, swap…).
     last_focused: Option<PaneId>,
     /// As folhas de cada aba com zoom no momento do zoom: se o conjunto muda
     /// (pane entrou ou saiu), o zoom cai.
-    zoom_leaves: std::collections::HashMap<TabId, Vec<PaneId>>,
+    zoom_leaves: HashMap<TabId, Vec<PaneId>>,
+}
+
+/// Sessão em foco no workspace: a do pane ativo — ou, numa aba de editor, a
+/// dona do arquivo (o diff e o painel de arquivos daquela sessão continuam
+/// valendo).
+fn focused_session(ws: &tyba_registry::Session) -> Option<SessionId> {
+    let tab = ws.tabs.iter().find(|t| Some(t.id) == ws.active_tab)?;
+    if let Some(view) = tab.view.as_deref() {
+        return content_view_session(view);
+    }
+    tab.root.as_ref()?.leaf_pty(tab.active_pane?)
 }
 
 /// O painel de diff mostra staged/unstaged do repo da SESSÃO — aberto com o
 /// foco em outra sessão, induz stage/descarte no repo errado. Toda mutação
 /// que muda o foco varre os workspaces e fecha o painel que ficou órfão.
-fn drop_stale_diff_views(inner: &mut Inner) {
-    for ws in inner.workspaces.iter_mut() {
+fn drop_stale_diff_views(layout: &mut Layout) {
+    for ws in layout.sessions.iter_mut() {
         let Some(target) = ws.side_view.as_deref().and_then(diff_view_session) else {
             continue;
         };
-        if ws.focused_session() != Some(target) {
+        if focused_session(ws) != Some(target) {
             ws.side_view = None;
             ws.side_expanded = false;
         }
     }
 }
 
-/// O lock do layout com um contador de gerações: toda escrita sobe a
-/// geração DENTRO do lock, então quem lê `(geração, estado)` sob o lock de
-/// leitura recebe um par coerente — geração maior é estado mais novo. É o que
-/// deixa o `tyba events` descartar um layout lido antes de outro mais novo.
-struct Versioned {
-    lock: RwLock<Inner>,
-    generation: std::sync::atomic::AtomicU64,
+fn session_mut(
+    layout: &mut Layout,
+    id: WorkspaceId,
+) -> Result<&mut tyba_registry::Session, LayoutError> {
+    layout
+        .sessions
+        .iter_mut()
+        .find(|s| s.id == id)
+        .ok_or(LayoutError::WorkspaceNotFound(id))
 }
 
-impl Versioned {
-    fn new(inner: Inner) -> Self {
-        Self {
-            lock: RwLock::new(inner),
-            generation: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    fn read(&self) -> parking_lot::RwLockReadGuard<'_, Inner> {
-        self.lock.read()
-    }
-
-    fn write(&self) -> parking_lot::RwLockWriteGuard<'_, Inner> {
-        let guard = self.lock.write();
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        guard
-    }
-}
-
+/// O layout do app: a árvore sessão → aba → pane vive no
+/// [`tyba_registry::Registry`] (que grava no SQLite de sempre, com nome de
+/// workspace e título de aba redigidos); em volta dela fica o que é só do app
+/// — painel de diff órfão, zoom, telas cheias, abas aposentadas, workspace
+/// Docker, o boot com as migrações e os painéis (`view`/`side_view`).
 pub struct LayoutManager {
     store: Arc<Store>,
-    inner: Versioned,
+    registry: Registry,
+    /// Tomado SEMPRE antes do lock do registro (que o `update` toma por
+    /// dentro): toda escrita no registro acontece com este lock de escrita, e
+    /// quem lê os dois recebe um par coerente.
+    extras: RwLock<Extras>,
 }
 
 pub type SharedLayout = Arc<LayoutManager>;
 
 impl LayoutManager {
     pub fn new(store: Arc<Store>) -> Self {
+        let storage = sqlite::SqliteStorage::new(Arc::clone(&store));
+        // Princípio 10: nome de workspace e título de aba podem trazer
+        // segredo (colado no rename, OSC 0/2) e só saem para o disco redigidos.
+        let redact: tyba_registry::Redact =
+            Box::new(|s| crate::session::redact::redact(s).into_owned());
         Self {
+            // Começa vazio: quem enche é o `load_remapped` do boot.
+            registry: Registry::new(Layout::default(), Box::new(storage), redact),
             store,
-            inner: Versioned::new(Inner {
-                workspaces: Vec::new(),
-                active: None,
-                focus_history: Vec::new(),
-                last_focused: None,
-                zoom_leaves: std::collections::HashMap::new(),
-            }),
+            extras: RwLock::new(Extras::default()),
         }
     }
 
+    /// Muda o layout e as coisas do app em volta dele, e grava. `f` trabalha
+    /// em cópias: com erro dela nada muda. Antes de gravar, o zoom que perdeu
+    /// o sentido cai e a troca de foco vai para o histórico do "voltar".
+    fn mutate<R>(
+        &self,
+        f: impl FnOnce(&mut Layout, &mut Extras) -> Result<R, LayoutError>,
+    ) -> Result<R, LayoutError> {
+        self.mutate_inner(true, f)
+    }
+
+    /// Como [`Self::mutate`], sem gravar (o arrasto do divisor; ou quem só
+    /// sabe depois se mudou algo e chama [`Self::persist`]).
+    fn mutate_unsaved<R>(
+        &self,
+        f: impl FnOnce(&mut Layout, &mut Extras) -> Result<R, LayoutError>,
+    ) -> Result<R, LayoutError> {
+        self.mutate_inner(false, f)
+    }
+
+    fn mutate_inner<R>(
+        &self,
+        save: bool,
+        f: impl FnOnce(&mut Layout, &mut Extras) -> Result<R, LayoutError>,
+    ) -> Result<R, LayoutError> {
+        let mut extras = self.extras.write();
+        let mut staged = extras.clone();
+        let mut applied = false;
+        let run = |layout: &mut Layout| -> Result<R, LayoutError> {
+            let out = f(layout, &mut staged)?;
+            arrange::normalize_zoom(layout, &mut staged);
+            arrange::track_focus(layout, &mut staged);
+            staged.screens.retain(|id, _| layout.session(*id).is_some());
+            applied = true;
+            Ok(out)
+        };
+        let result = if save {
+            self.registry.update(run)
+        } else {
+            self.registry.update_unsaved(run)
+        };
+        // Erro da gravação deixa a mudança na memória (o registro já trocou
+        // o layout): as coisas do app acompanham.
+        if applied {
+            *extras = staged;
+        }
+        let out = result?;
+        if save {
+            self.save_file_screens(&extras)?;
+        }
+        Ok(out)
+    }
+
+    /// Grava o layout como está (depois de um [`Self::mutate_unsaved`]).
+    fn persist(&self) -> Result<(), LayoutError> {
+        let extras = self.extras.write();
+        self.registry.save()?;
+        self.save_file_screens(&extras)
+    }
+
+    fn save_file_screens(&self, extras: &Extras) -> Result<(), LayoutError> {
+        let json = self.registry.read(|layout| {
+            let saved: HashMap<String, screens::FilesScreen> = layout
+                .sessions
+                .iter()
+                .map(|s| {
+                    let files = extras
+                        .screens
+                        .get(&s.id)
+                        .map(|x| x.files.clone())
+                        .unwrap_or_default();
+                    (s.id.to_string(), files)
+                })
+                .collect();
+            serde_json::to_string(&saved).unwrap_or_default()
+        });
+        self.store.set_setting(KEY_FILE_SCREENS, &json)?;
+        Ok(())
+    }
+
+    fn read<R>(&self, f: impl FnOnce(&Layout) -> R) -> R {
+        self.registry.read(f)
+    }
+
     pub fn load(&self, valid_sessions: &HashSet<SessionId>) {
-        self.load_remapped(valid_sessions, &std::collections::HashMap::new());
+        self.load_remapped(valid_sessions, &HashMap::new());
     }
 
     /// `remap` liga a sessão morta do processo anterior à que acabou de nascer no
@@ -849,7 +691,7 @@ impl LayoutManager {
     pub fn load_remapped(
         &self,
         valid_sessions: &HashSet<SessionId>,
-        remap: &std::collections::HashMap<SessionId, SessionId>,
+        remap: &HashMap<SessionId, SessionId>,
     ) {
         let mut rows = self.store.load_layout().unwrap_or_default();
         if !remap.is_empty() {
@@ -880,7 +722,7 @@ impl LayoutManager {
             }
         }
         let mut workspaces = rows_to_workspaces(&rows, valid_sessions);
-        let saved_files: std::collections::HashMap<String, screens::FilesScreen> = self
+        let saved_files: HashMap<String, screens::FilesScreen> = self
             .store
             .get_setting(KEY_FILE_SCREENS)
             .ok()
@@ -921,34 +763,38 @@ impl LayoutManager {
         let saved_zoom = self.store.get_setting(KEY_ZOOMED_PANES).ok().flatten();
         arrange::restore_zoom(&mut workspaces, saved_zoom.as_deref());
 
-        let mut inner = self.inner.write();
-        inner.workspaces = workspaces;
-        inner.active = active;
-        inner.focus_history.clear();
-        inner.last_focused = None;
-        arrange::remember_zoom_leaves(&mut inner);
-        drop(inner);
-        let _ = self.persist();
+        let mut sessions = Vec::with_capacity(workspaces.len());
+        let mut screens = HashMap::new();
+        for ws in workspaces {
+            let (session, ws_screens) = view::session(ws);
+            screens.insert(session.id, ws_screens);
+            sessions.push(session);
+        }
+        let _ = self.mutate(|layout, extras| {
+            *layout = Layout {
+                sessions,
+                active_session: active,
+            };
+            *extras = Extras {
+                screens,
+                ..Extras::default()
+            };
+            arrange::remember_zoom_leaves(layout, extras);
+            Ok(())
+        });
     }
 
     pub fn state(&self) -> LayoutState {
         self.versioned_state().1
     }
 
-    /// O estado e a geração dele ([`Versioned`]), lidos juntos.
+    /// O estado e a geração dele, lidos juntos: geração maior é estado mais
+    /// novo. É o que deixa o `tyba events` descartar um layout lido antes de
+    /// outro mais novo.
     pub fn versioned_state(&self) -> (u64, LayoutState) {
-        let inner = self.inner.read();
-        let generation = self
-            .inner
-            .generation
-            .load(std::sync::atomic::Ordering::SeqCst);
-        (
-            generation,
-            LayoutState {
-                workspaces: inner.workspaces.clone(),
-                active_workspace: inner.active,
-            },
-        )
+        let extras = self.extras.read();
+        let (generation, layout) = self.registry.snapshot();
+        (generation, view::state(&layout, &extras.screens))
     }
 
     pub fn create_workspace(
@@ -970,144 +816,62 @@ impl LayoutManager {
         session: SessionId,
         tag: Tag,
     ) -> Result<WorkspaceId, LayoutError> {
-        let mut inner = self.inner.write();
-        if find_session_pane(&inner.workspaces, session).is_some() {
-            return Err(LayoutError::SessionAlreadyBound(session));
-        }
-        let tab = Tab::from_session(session);
-        let workspace = Workspace {
-            id: Uuid::new_v4(),
-            name: name.trim().to_string(),
-            name_locked: tag.lock_name,
-            repo_root,
+        let tag = tyba_registry::Tag {
+            lock_label: tag.lock_name,
             color: tag.color,
             group: tag.group,
-            kind: WorkspaceKind::User,
-            launch_config_id: None,
-            active_tab: Some(tab.id),
-            tabs: vec![tab],
-            side_view: None,
-            side_ratio: DEFAULT_SIDE_RATIO,
-            side_expanded: false,
-            history: Vec::new(),
-            screens: Default::default(),
-            created_at: Utc::now(),
         };
-        let id = workspace.id;
-        inner.workspaces.push(workspace);
-        inner.active = Some(id);
-        drop(inner);
-        self.persist()?;
-        Ok(id)
+        self.mutate(|layout, _| Ok(layout.create_session(name, repo_root, session, tag)?))
     }
 
     pub fn docker_workspace(&self) -> Result<WorkspaceId, LayoutError> {
-        let mut inner = self.inner.write();
-        let id = ensure_docker_workspace(&mut inner);
-        drop(inner);
-        self.persist()?;
-        Ok(id)
+        self.mutate(|layout, _| Ok(ensure_docker_workspace(layout)))
     }
 
+    /// Uma view (ex.: Configurações) é uma página, não uma sessão: vive no seu
+    /// próprio workspace dedicado (aparece na sidebar, sem tab), nunca como aba
+    /// de um workspace de terminal.
     pub fn open_view_tab(&self, view: &str) -> Result<(), LayoutError> {
-        let mut inner = self.inner.write();
-        let existing = inner.workspaces.iter().find_map(|w| {
-            w.tabs
-                .iter()
-                .find(|t| t.view.as_deref() == Some(view))
-                .map(|t| (w.id, t.id))
-        });
-        if let Some((ws_id, tab_id)) = existing {
-            let idx = ws_index(&inner.workspaces, ws_id)?;
-            inner.workspaces[idx].active_tab = Some(tab_id);
-            inner.active = Some(ws_id);
-            drop(inner);
-            return self.persist();
-        }
-        // Uma view (ex.: Configurações) é uma página, não uma sessão: vive
-        // no seu próprio workspace dedicado (aparece na sidebar, sem tab),
-        // nunca como aba de um workspace de terminal.
-        let tab = Tab::from_view(view);
-        let tab_id = tab.id;
-        let workspace = Workspace {
-            id: Uuid::new_v4(),
-            name: FALLBACK_WORKSPACE_NAME.to_string(),
-            name_locked: true,
-            repo_root: None,
-            color: None,
-            group: None,
-            kind: WorkspaceKind::User,
-            launch_config_id: None,
-            active_tab: Some(tab_id),
-            tabs: vec![tab],
-            side_view: None,
-            side_ratio: DEFAULT_SIDE_RATIO,
-            side_expanded: false,
-            history: Vec::new(),
-            screens: Default::default(),
-            created_at: Utc::now(),
-        };
-        let ws_id = workspace.id;
-        inner.workspaces.push(workspace);
-        inner.active = Some(ws_id);
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| {
+            layout.open_view_session(FALLBACK_WORKSPACE_NAME, view);
+            Ok(())
+        })
     }
 
     pub fn close_workspace(&self, id: WorkspaceId) -> Result<Vec<SessionId>, LayoutError> {
-        let mut inner = self.inner.write();
-        let idx = ws_index(&inner.workspaces, id)?;
-        let removed = inner.workspaces.remove(idx);
-        if inner.active == Some(id) {
-            inner.active = inner
-                .workspaces
-                .get(idx.min(inner.workspaces.len().saturating_sub(1)))
-                .map(|w| w.id)
-                .filter(|_| !inner.workspaces.is_empty());
-        }
-        drop(inner);
-        self.persist()?;
-        Ok(removed.bound_sessions())
+        self.mutate(|layout, _| Ok(layout.close_session(id)?))
     }
 
     pub fn workspace_of_launch_config(&self, config: Uuid) -> Option<WorkspaceId> {
-        self.inner
-            .read()
-            .workspaces
-            .iter()
-            .find(|w| w.launch_config_id == Some(config))
-            .map(|w| w.id)
+        self.read(|layout| {
+            layout
+                .sessions
+                .iter()
+                .find(|w| w.launch_config_id == Some(config))
+                .map(|w| w.id)
+        })
     }
 
     pub fn insert_workspace(&self, workspace: Workspace) -> Result<WorkspaceId, LayoutError> {
-        let id = workspace.id;
-        let mut inner = self.inner.write();
-        inner.workspaces.push(workspace);
-        inner.active = Some(id);
-        drop(inner);
-        self.persist()?;
-        Ok(id)
+        let (session, screens) = view::session(workspace);
+        let id = session.id;
+        self.mutate(|layout, extras| {
+            layout.sessions.push(session);
+            layout.active_session = Some(id);
+            extras.screens.insert(id, screens);
+            Ok(id)
+        })
     }
 
     pub fn activate_workspace(&self, id: WorkspaceId) -> Result<(), LayoutError> {
-        let mut inner = self.inner.write();
-        ws_index(&inner.workspaces, id)?;
-        inner.active = Some(id);
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| Ok(layout.activate_session(id)?))
     }
 
     pub fn rename_workspace(&self, id: WorkspaceId, name: &str) -> Result<(), LayoutError> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
+        if name.trim().is_empty() {
             return Ok(());
         }
-        let mut inner = self.inner.write();
-        let idx = ws_index(&inner.workspaces, id)?;
-        inner.workspaces[idx].name = trimmed.to_string();
-        inner.workspaces[idx].name_locked = true;
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| Ok(layout.rename_session(id, name)?))
     }
 
     pub fn set_workspace_color(
@@ -1115,11 +879,7 @@ impl LayoutManager {
         id: WorkspaceId,
         color: Option<String>,
     ) -> Result<(), LayoutError> {
-        let mut inner = self.inner.write();
-        let idx = ws_index(&inner.workspaces, id)?;
-        inner.workspaces[idx].color = color.filter(|c| !c.trim().is_empty());
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| Ok(layout.set_session_color(id, color)?))
     }
 
     pub fn set_workspace_group(
@@ -1127,13 +887,7 @@ impl LayoutManager {
         id: WorkspaceId,
         group: Option<String>,
     ) -> Result<(), LayoutError> {
-        let mut inner = self.inner.write();
-        let idx = ws_index(&inner.workspaces, id)?;
-        inner.workspaces[idx].group = group
-            .map(|g| g.trim().to_string())
-            .filter(|g| !g.is_empty());
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| Ok(layout.set_session_group(id, group)?))
     }
 
     pub fn create_tab(
@@ -1141,105 +895,56 @@ impl LayoutManager {
         session: SessionId,
         workspace: Option<WorkspaceId>,
     ) -> Result<TabId, LayoutError> {
-        let mut inner = self.inner.write();
-        if find_session_pane(&inner.workspaces, session).is_some() {
-            return Err(LayoutError::SessionAlreadyBound(session));
-        }
-        let target = workspace
-            .or(inner.active)
-            .ok_or(LayoutError::NoActiveWorkspace)?;
-        let idx = ws_index(&inner.workspaces, target)?;
-        let tab = Tab::from_session(session);
-        let tab_id = tab.id;
-        inner.workspaces[idx].tabs.push(tab);
-        inner.workspaces[idx].set_active_tab(tab_id);
-        inner.active = Some(target);
-        drop_stale_diff_views(&mut inner);
-        drop(inner);
-        self.persist()?;
-        Ok(tab_id)
+        self.mutate(|layout, _| {
+            let tab = layout.create_tab(session, workspace)?;
+            drop_stale_diff_views(layout);
+            Ok(tab)
+        })
     }
 
     pub fn close_tab(&self, tab: TabId) -> Result<Vec<SessionId>, LayoutError> {
-        let mut inner = self.inner.write();
-        let (w_idx, t_idx) = tab_index(&inner.workspaces, tab)?;
-        let removed = inner.workspaces[w_idx].remove_tab_at(t_idx);
-        remove_workspace_if_empty(&mut inner, w_idx);
-        drop_stale_diff_views(&mut inner);
-        drop(inner);
-        self.persist()?;
-        let mut bound = Vec::new();
-        if let Some(root) = &removed.root {
-            root.leaf_sessions(&mut bound);
-        }
-        Ok(bound)
+        self.mutate(|layout, _| {
+            let bound = layout.close_tab(tab)?;
+            drop_stale_diff_views(layout);
+            Ok(bound)
+        })
     }
 
     pub fn activate_tab(&self, tab: TabId) -> Result<(), LayoutError> {
-        let mut inner = self.inner.write();
-        let (w_idx, _) = tab_index(&inner.workspaces, tab)?;
-        let ws_id = inner.workspaces[w_idx].id;
-        inner.workspaces[w_idx].set_active_tab(tab);
-        inner.active = Some(ws_id);
-        drop_stale_diff_views(&mut inner);
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| {
+            layout.activate_tab(tab)?;
+            drop_stale_diff_views(layout);
+            Ok(())
+        })
     }
 
     pub fn move_tab(&self, tab: TabId, to: usize) -> Result<(), LayoutError> {
-        let mut inner = self.inner.write();
-        let (w_idx, t_idx) = tab_index(&inner.workspaces, tab)?;
-        let ws = &mut inner.workspaces[w_idx];
-        let moved = ws.tabs.remove(t_idx);
-        let to = to.min(ws.tabs.len());
-        ws.tabs.insert(to, moved);
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| Ok(layout.move_tab(tab, to)?))
     }
 
     pub fn workspace_of_session(&self, session: SessionId) -> Option<WorkspaceId> {
-        let inner = self.inner.read();
-        find_session_pane(&inner.workspaces, session).map(|(ws, _, _)| ws)
+        self.read(|layout| layout.locate_pty(session).map(|(ws, _, _)| ws))
     }
 
     pub fn tab_of_session(&self, session: SessionId) -> Option<TabId> {
-        let inner = self.inner.read();
-        find_session_pane(&inner.workspaces, session).map(|(_, tab, _)| tab)
+        self.read(|layout| layout.locate_pty(session).map(|(_, tab, _)| tab))
     }
 
     pub fn pane_of_session(&self, session: SessionId) -> Option<PaneId> {
-        let inner = self.inner.read();
-        find_session_pane(&inner.workspaces, session).map(|(_, _, pane)| pane)
+        self.read(|layout| layout.locate_pty(session).map(|(_, _, pane)| pane))
     }
 
     pub fn open_session(&self, session: SessionId) -> Result<(), LayoutError> {
-        let existing = {
-            let inner = self.inner.read();
-            find_session_pane(&inner.workspaces, session)
-        };
-        match existing {
-            Some((ws_id, tab_id, pane_id)) => {
-                let mut inner = self.inner.write();
-                inner.active = Some(ws_id);
-                if let Ok(idx) = ws_index(&inner.workspaces, ws_id) {
-                    inner.workspaces[idx].set_active_tab(tab_id);
-                    if let Some(tab) = inner.workspaces[idx]
-                        .tabs
-                        .iter_mut()
-                        .find(|t| t.id == tab_id)
-                    {
-                        tab.active_pane = Some(pane_id);
-                    }
+        self.mutate(|layout, _| {
+            match layout.locate_pty(session) {
+                Some((_, _, pane)) => layout.focus_pane(pane)?,
+                None => {
+                    layout.create_tab(session, None)?;
                 }
-                drop_stale_diff_views(&mut inner);
-                drop(inner);
-                self.persist()
             }
-            None => {
-                self.create_tab(session, None)?;
-                Ok(())
-            }
-        }
+            drop_stale_diff_views(layout);
+            Ok(())
+        })
     }
 
     pub fn split_pane(
@@ -1248,33 +953,11 @@ impl LayoutManager {
         kind: SplitKind,
         session: SessionId,
     ) -> Result<PaneId, LayoutError> {
-        let mut inner = self.inner.write();
-        if find_session_pane(&inner.workspaces, session).is_some() {
-            return Err(LayoutError::SessionAlreadyBound(session));
-        }
-        for ws in inner.workspaces.iter_mut() {
-            let ws_id = ws.id;
-            for tab in ws.tabs.iter_mut() {
-                let Some(root) = tab.root.as_mut() else {
-                    continue;
-                };
-                if root.contains(pane) {
-                    let new_pane = root
-                        .split_leaf(pane, kind, session)
-                        .ok_or(LayoutError::PaneNotFound(pane))?;
-                    root.equalize_toward(new_pane, kind);
-                    tab.active_pane = Some(new_pane);
-                    let tab_id = tab.id;
-                    ws.active_tab = Some(tab_id);
-                    inner.active = Some(ws_id);
-                    drop_stale_diff_views(&mut inner);
-                    drop(inner);
-                    self.persist()?;
-                    return Ok(new_pane);
-                }
-            }
-        }
-        Err(LayoutError::PaneNotFound(pane))
+        self.mutate(|layout, _| {
+            let new_pane = layout.split_pane(pane, kind, session)?;
+            drop_stale_diff_views(layout);
+            Ok(new_pane)
+        })
     }
 
     /// A sessão `new` assume o pane de terminal de `old` (o `ssh` digitado
@@ -1282,116 +965,35 @@ impl LayoutManager {
     /// foco vai para ele. `old` sai do layout sem fechar nada — quem a
     /// encerra é quem pediu a troca.
     pub fn replace_session(&self, old: SessionId, new: SessionId) -> Result<PaneId, LayoutError> {
-        let mut inner = self.inner.write();
-        if find_session_any_pane(&inner.workspaces, new).is_some() {
-            return Err(LayoutError::SessionAlreadyBound(new));
-        }
-        let Some((ws_id, tab_id, _)) = find_session_pane(&inner.workspaces, old) else {
-            return Err(LayoutError::SessionNotVisible(old));
-        };
-        let w_idx = ws_index(&inner.workspaces, ws_id)?;
-        let ws = &mut inner.workspaces[w_idx];
-        let tab = ws
-            .tabs
-            .iter_mut()
-            .find(|t| t.id == tab_id)
-            .ok_or(LayoutError::TabNotFound(tab_id))?;
-        let pane = tab
-            .root
-            .as_mut()
-            .and_then(|r| r.swap_leaf_session(old, new))
-            .ok_or(LayoutError::SessionNotVisible(old))?;
-        tab.active_pane = Some(pane);
-        ws.set_active_tab(tab_id);
-        inner.active = Some(ws_id);
-        drop_stale_diff_views(&mut inner);
-        drop(inner);
-        self.persist()?;
-        Ok(pane)
+        self.mutate(|layout, _| {
+            let pane = layout.replace_pty(old, new)?;
+            drop_stale_diff_views(layout);
+            Ok(pane)
+        })
     }
 
+    /// Fechar também reparte por igual a fileira que perdeu o painel (dono,
+    /// 2026-11-22): três terços viram duas metades.
     pub fn close_pane(&self, pane: PaneId) -> Result<Vec<SessionId>, LayoutError> {
-        let unbound = {
-            let inner = self.inner.read();
-            inner
-                .workspaces
-                .iter()
-                .flat_map(|w| w.tabs.iter())
-                .find_map(|t| t.root.as_ref().and_then(|r| r.leaf_session(pane)))
-        };
-        let Some(session) = unbound else {
-            return Err(LayoutError::PaneNotFound(pane));
-        };
-
-        let mut inner = self.inner.write();
-        let mut target: Option<(usize, usize)> = None;
-        'outer: for (wi, ws) in inner.workspaces.iter().enumerate() {
-            for (ti, tab) in ws.tabs.iter().enumerate() {
-                if tab.root.as_ref().is_some_and(|r| r.contains(pane)) {
-                    target = Some((wi, ti));
-                    break 'outer;
-                }
-            }
-        }
-        let (wi, ti) = target.ok_or(LayoutError::PaneNotFound(pane))?;
-        let tab = inner.workspaces[wi].tabs[ti].clone();
-        let tab_root = tab.root.clone().ok_or(LayoutError::PaneNotFound(pane))?;
-        let hint = tab_root.close_hint(pane);
-        match tab_root.remove_leaf(pane) {
-            Some(mut root) => {
-                // Fechar também reparte por igual a fileira que perdeu o
-                // painel (dono, 2026-11-22): três terços viram duas metades.
-                if let Some((kind, neighbor)) = hint {
-                    root.equalize_toward(neighbor, kind);
-                }
-                let active_pane = match tab.active_pane {
-                    Some(current) if root.contains(current) => Some(current),
-                    _ => Some(root.first_leaf()),
-                };
-                inner.workspaces[wi].tabs[ti] = Tab {
-                    root: Some(root),
-                    active_pane,
-                    ..tab
-                };
-            }
-            None => {
-                inner.workspaces[wi].remove_tab_at(ti);
-                remove_workspace_if_empty(&mut inner, wi);
-            }
-        }
-        drop_stale_diff_views(&mut inner);
-        drop(inner);
-        self.persist()?;
-        Ok(vec![session])
+        self.mutate(|layout, _| {
+            let bound = layout.close_pane(pane)?;
+            drop_stale_diff_views(layout);
+            Ok(bound)
+        })
     }
 
     pub fn focus_pane(&self, pane: PaneId) -> Result<(), LayoutError> {
-        let mut inner = self.inner.write();
-        let found = inner.workspaces.iter().enumerate().find_map(|(wi, ws)| {
-            ws.tabs
-                .iter()
-                .position(|t| t.root.as_ref().is_some_and(|r| r.contains(pane)))
-                .map(|ti| (wi, ti))
-        });
-        let Some((wi, ti)) = found else {
-            return Err(LayoutError::PaneNotFound(pane));
-        };
-        let ws = &mut inner.workspaces[wi];
-        ws.tabs[ti].active_pane = Some(pane);
-        let tab_id = ws.tabs[ti].id;
-        ws.set_active_tab(tab_id);
-        let ws_id = ws.id;
-        inner.active = Some(ws_id);
-        drop_stale_diff_views(&mut inner);
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| {
+            layout.focus_pane(pane)?;
+            drop_stale_diff_views(layout);
+            Ok(())
+        })
     }
 
     /// Foca o pane da sessão (workspace, aba e pane). `false` quando ela não
     /// está em pane nenhum — nada muda.
     pub fn focus_session(&self, session: SessionId) -> Result<bool, LayoutError> {
-        let pane = find_session_pane(&self.inner.read().workspaces, session).map(|(_, _, p)| p);
-        match pane {
+        match self.pane_of_session(session) {
             Some(pane) => self.focus_pane(pane).map(|()| true),
             None => Ok(false),
         }
@@ -1400,17 +1002,7 @@ impl LayoutManager {
     /// O pane `pane` passa a ocupar `share` (0.1–0.9) do split em volta
     /// dele. Pane sozinho na aba não tem o que dividir: `NotASplit`.
     pub fn set_pane_share(&self, pane: PaneId, share: f64) -> Result<(), LayoutError> {
-        let found = self
-            .inner
-            .write()
-            .workspaces
-            .iter_mut()
-            .flat_map(|w| w.tabs.iter_mut())
-            .any(|t| t.root.as_mut().is_some_and(|r| r.set_share(pane, share)));
-        if !found {
-            return Err(LayoutError::NotASplit(pane));
-        }
-        self.persist()
+        self.mutate(|layout, _| Ok(layout.set_pane_share(pane, share)?))
     }
 
     pub fn set_split_ratio(
@@ -1419,20 +1011,7 @@ impl LayoutManager {
         ratio: f64,
         commit: bool,
     ) -> Result<(), LayoutError> {
-        let mut inner = self.inner.write();
-        let found = inner
-            .workspaces
-            .iter_mut()
-            .flat_map(|w| w.tabs.iter_mut())
-            .any(|t| t.root.as_mut().is_some_and(|r| r.set_ratio(pane, ratio)));
-        if !found {
-            return Err(LayoutError::NotASplit(pane));
-        }
-        drop(inner);
-        if commit {
-            self.persist()?;
-        }
-        Ok(())
+        self.mutate_inner(commit, |layout, _| Ok(layout.set_split_ratio(pane, ratio)?))
     }
 
     /// Abre (ou foca) o painel lateral do workspace que contém a sessão.
@@ -1443,33 +1022,28 @@ impl LayoutManager {
         session: SessionId,
         view: &str,
     ) -> Result<WorkspaceId, LayoutError> {
-        let mut inner = self.inner.write();
-        let Some((ws_id, tab_id, pane_id)) = find_session_pane(&inner.workspaces, session) else {
-            return Err(LayoutError::NoActiveWorkspace);
-        };
-        let idx = ws_index(&inner.workspaces, ws_id)?;
-        inner.workspaces[idx].side_view = Some(view.to_string());
-        // Aba de editor da mesma sessão em foco: o painel abre ao lado dela,
-        // sem arrancar o usuário do arquivo para o terminal.
-        let editing_same = inner.workspaces[idx].focused_session() == Some(session)
-            && inner.workspaces[idx]
-                .tabs
-                .iter()
-                .any(|t| Some(t.id) == inner.workspaces[idx].active_tab && t.view.is_some());
-        if !editing_same {
-            inner.workspaces[idx].set_active_tab(tab_id);
-            if let Some(tab) = inner.workspaces[idx]
-                .tabs
-                .iter_mut()
-                .find(|t| t.id == tab_id)
-            {
-                tab.active_pane = Some(pane_id);
+        self.mutate(|layout, _| {
+            let Some((ws_id, tab_id, pane_id)) = layout.locate_pty(session) else {
+                return Err(LayoutError::NoActiveWorkspace);
+            };
+            let ws = session_mut(layout, ws_id)?;
+            ws.side_view = Some(view.to_string());
+            // Aba de editor da mesma sessão em foco: o painel abre ao lado dela,
+            // sem arrancar o usuário do arquivo para o terminal.
+            let editing_same = focused_session(ws) == Some(session)
+                && ws
+                    .tabs
+                    .iter()
+                    .any(|t| Some(t.id) == ws.active_tab && t.view.is_some());
+            if !editing_same {
+                ws.set_active_tab(tab_id);
+                if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.active_pane = Some(pane_id);
+                }
             }
-        }
-        inner.active = Some(ws_id);
-        drop(inner);
-        self.persist()?;
-        Ok(ws_id)
+            layout.active_session = Some(ws_id);
+            Ok(ws_id)
+        })
     }
 
     /// Abre (ou fecha) a fila de agentes no workspace ativo.
@@ -1478,28 +1052,28 @@ impl LayoutManager {
     /// aperta para "ver quem me espera", e apertar de novo tem de devolver a
     /// tela — senão o painel vira uma coisa que só se fecha com o mouse.
     pub fn toggle_agent_queue(&self) -> Result<WorkspaceId, LayoutError> {
-        let mut inner = self.inner.write();
-        let ws_id = inner.active.ok_or(LayoutError::NoActiveWorkspace)?;
-        let idx = ws_index(&inner.workspaces, ws_id)?;
-        let ja_aberta = inner.workspaces[idx].side_view.as_deref() == Some(VIEW_AGENT_QUEUE);
-        if ja_aberta {
-            inner.workspaces[idx].side_view = None;
-            inner.workspaces[idx].side_expanded = false;
-        } else {
-            inner.workspaces[idx].side_view = Some(VIEW_AGENT_QUEUE.to_string());
-        }
-        drop(inner);
-        self.persist()?;
-        Ok(ws_id)
+        self.mutate(|layout, _| {
+            let ws_id = layout
+                .active_session
+                .ok_or(LayoutError::NoActiveWorkspace)?;
+            let ws = session_mut(layout, ws_id)?;
+            if ws.side_view.as_deref() == Some(VIEW_AGENT_QUEUE) {
+                ws.side_view = None;
+                ws.side_expanded = false;
+            } else {
+                ws.side_view = Some(VIEW_AGENT_QUEUE.to_string());
+            }
+            Ok(ws_id)
+        })
     }
 
     pub fn close_side_view(&self, workspace: WorkspaceId) -> Result<(), LayoutError> {
-        let mut inner = self.inner.write();
-        let idx = ws_index(&inner.workspaces, workspace)?;
-        inner.workspaces[idx].side_view = None;
-        inner.workspaces[idx].side_expanded = false;
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| {
+            let ws = session_mut(layout, workspace)?;
+            ws.side_view = None;
+            ws.side_expanded = false;
+            Ok(())
+        })
     }
 
     /// Abre o painel lateral ao lado da sessão SEM tirar o dono de onde ele
@@ -1512,48 +1086,54 @@ impl LayoutManager {
         session: SessionId,
         view: &str,
     ) -> Result<bool, LayoutError> {
-        let mut inner = self.inner.write();
-        let Some((ws_id, tab_id, _)) = find_session_pane(&inner.workspaces, session) else {
-            return Ok(false);
-        };
-        let idx = ws_index(&inner.workspaces, ws_id)?;
-        let ws = &mut inner.workspaces[idx];
-        if ws.active_tab != Some(tab_id) || ws.side_view.is_some() {
-            return Ok(false);
+        let changed = self.mutate_unsaved(|layout, _| {
+            let Some((ws_id, tab_id, _)) = layout.locate_pty(session) else {
+                return Ok(false);
+            };
+            let ws = session_mut(layout, ws_id)?;
+            if ws.active_tab != Some(tab_id) || ws.side_view.is_some() {
+                return Ok(false);
+            }
+            ws.side_view = Some(view.to_string());
+            Ok(true)
+        })?;
+        if changed {
+            self.persist()?;
         }
-        ws.side_view = Some(view.to_string());
-        drop(inner);
-        self.persist()?;
-        Ok(true)
+        Ok(changed)
     }
 
     /// Sessões com o detalhe de subagente (`agents:<sessão>`) aberto na lateral.
     pub fn agents_side_view_sessions(&self) -> Vec<SessionId> {
-        self.inner
-            .read()
-            .workspaces
-            .iter()
-            .filter_map(|w| w.side_view.as_deref()?.strip_prefix(VIEW_AGENTS_PREFIX))
-            .filter_map(|s| s.parse().ok())
-            .collect()
+        self.read(|layout| {
+            layout
+                .sessions
+                .iter()
+                .filter_map(|w| w.side_view.as_deref()?.strip_prefix(VIEW_AGENTS_PREFIX))
+                .filter_map(|s| s.parse().ok())
+                .collect()
+        })
     }
 
     /// Fecha o painel lateral que ainda é `view` (o dono pode ter trocado por
     /// outro, e esse fica). `true` se fechou.
     pub fn close_side_view_if(&self, view: &str) -> Result<bool, LayoutError> {
-        let mut inner = self.inner.write();
-        let Some(ws) = inner
-            .workspaces
-            .iter_mut()
-            .find(|w| w.side_view.as_deref() == Some(view))
-        else {
-            return Ok(false);
-        };
-        ws.side_view = None;
-        ws.side_expanded = false;
-        drop(inner);
-        self.persist()?;
-        Ok(true)
+        let changed = self.mutate_unsaved(|layout, _| {
+            let Some(ws) = layout
+                .sessions
+                .iter_mut()
+                .find(|w| w.side_view.as_deref() == Some(view))
+            else {
+                return Ok(false);
+            };
+            ws.side_view = None;
+            ws.side_expanded = false;
+            Ok(true)
+        })?;
+        if changed {
+            self.persist()?;
+        }
+        Ok(changed)
     }
 
     pub fn set_side_view_expanded(
@@ -1561,11 +1141,10 @@ impl LayoutManager {
         workspace: WorkspaceId,
         expanded: bool,
     ) -> Result<(), LayoutError> {
-        let mut inner = self.inner.write();
-        let idx = ws_index(&inner.workspaces, workspace)?;
-        inner.workspaces[idx].side_expanded = expanded;
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| {
+            session_mut(layout, workspace)?.side_expanded = expanded;
+            Ok(())
+        })
     }
 
     pub fn set_side_view_ratio(
@@ -1574,63 +1153,55 @@ impl LayoutManager {
         ratio: f64,
         commit: bool,
     ) -> Result<(), LayoutError> {
-        let mut inner = self.inner.write();
-        let idx = ws_index(&inner.workspaces, workspace)?;
-        inner.workspaces[idx].side_ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
-        drop(inner);
-        if commit {
-            self.persist()?;
-        }
-        Ok(())
+        self.mutate_inner(commit, |layout, _| {
+            session_mut(layout, workspace)?.side_ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
+            Ok(())
+        })
     }
 
     pub fn session_disposed(&self, session: SessionId) -> Result<(), LayoutError> {
-        loop {
-            let target = {
-                let inner = self.inner.read();
-                find_session_any_pane(&inner.workspaces, session)
-            };
-            match target {
-                Some(pane) => {
-                    self.close_pane(pane)?;
+        while let Some(pane) = self.pane_of_session(session) {
+            self.close_pane(pane)?;
+        }
+        let changed = self.mutate_unsaved(|layout, extras| {
+            let mut changed = false;
+            // Todo painel de sessão (diff, arquivos, agentes, túneis, git,
+            // docker) referencia a sessão; sem ela vira casca órfã.
+            for ws in layout.sessions.iter_mut() {
+                if ws.side_view.as_deref().and_then(side_view_session) == Some(session) {
+                    ws.side_view = None;
+                    ws.side_expanded = false;
+                    changed = true;
                 }
-                None => break,
             }
-        }
-        // Todo painel de sessão (diff, arquivos, agentes, túneis, git, docker)
-        // referencia a sessão; sem ela vira casca órfã.
-        let mut inner = self.inner.write();
-        let mut changed = false;
-        for ws in inner.workspaces.iter_mut() {
-            if ws.side_view.as_deref().and_then(side_view_session) == Some(session) {
-                ws.side_view = None;
-                ws.side_expanded = false;
-                changed = true;
+            // Abas de editor da sessão: a raiz de arquivos e o LSP eram dela.
+            for screens in extras.screens.values_mut() {
+                screens
+                    .files
+                    .retain(|view| screen_file_session(view) != Some(session));
             }
-        }
-        // Abas de editor da sessão: a raiz de arquivos e o LSP eram dela.
-        for ws in inner.workspaces.iter_mut() {
-            ws.screens
-                .files
-                .retain(|view| screen_file_session(view) != Some(session));
-        }
-        let mut wi = 0;
-        while wi < inner.workspaces.len() {
-            while let Some(ti) = inner.workspaces[wi]
-                .tabs
+            let dead_tabs: Vec<TabId> = layout
+                .sessions
                 .iter()
-                .position(|t| t.view.as_deref().and_then(content_view_session) == Some(session))
-            {
-                inner.workspaces[wi].remove_tab_at(ti);
+                .flat_map(|w| w.tabs.iter())
+                .filter(|t| t.view.as_deref().and_then(content_view_session) == Some(session))
+                .map(|t| t.id)
+                .collect();
+            for tab in dead_tabs {
+                layout.close_tab(tab)?;
                 changed = true;
             }
-            let before = inner.workspaces.len();
-            remove_workspace_if_empty(&mut inner, wi);
-            if inner.workspaces.len() == before {
-                wi += 1;
+            // Workspace que ficou (ou já estava) sem aba some.
+            while let Some(empty) = layout
+                .sessions
+                .iter()
+                .find(|w| w.tabs.is_empty())
+                .map(|w| w.id)
+            {
+                layout.close_session(empty)?;
             }
-        }
-        drop(inner);
+            Ok(changed)
+        })?;
         if changed {
             self.persist()?;
         }
@@ -1645,60 +1216,25 @@ impl LayoutManager {
         workspace: Option<WorkspaceId>,
         view: &str,
     ) -> Result<TabId, LayoutError> {
-        let mut inner = self.inner.write();
-        let target = workspace
-            .or(inner.active)
-            .ok_or(LayoutError::NoActiveWorkspace)?;
-        let idx = ws_index(&inner.workspaces, target)?;
-        let existing = inner.workspaces[idx]
-            .tabs
-            .iter()
-            .find(|t| t.view.as_deref() == Some(view))
-            .map(|t| t.id);
-        let tab_id = match existing {
-            Some(id) => id,
-            None => {
-                let tab = Tab::from_view(view);
-                let id = tab.id;
-                // Ao lado da aba de onde veio, como um link aberto no navegador.
-                let ws = &mut inner.workspaces[idx];
-                let at = ws
-                    .active_tab
-                    .and_then(|a| ws.tabs.iter().position(|t| t.id == a))
-                    .map(|p| p + 1)
-                    .unwrap_or(ws.tabs.len());
-                ws.tabs.insert(at, tab);
-                id
-            }
-        };
-        inner.workspaces[idx].set_active_tab(tab_id);
-        inner.active = Some(target);
-        drop_stale_diff_views(&mut inner);
-        drop(inner);
-        self.persist()?;
-        Ok(tab_id)
+        self.mutate(|layout, _| {
+            let tab = layout.open_content_tab(workspace, view)?;
+            drop_stale_diff_views(layout);
+            Ok(tab)
+        })
     }
 
     /// ⌘[ — volta para a aba usada antes da atual no workspace ativo. `false`
     /// quando não há para onde voltar.
     pub fn back_tab(&self) -> Result<bool, LayoutError> {
-        let mut inner = self.inner.write();
-        let ws_id = inner.active.ok_or(LayoutError::NoActiveWorkspace)?;
-        let idx = ws_index(&inner.workspaces, ws_id)?;
-        let ws = &mut inner.workspaces[idx];
-        let alive: Vec<TabId> = ws.tabs.iter().map(|t| t.id).collect();
-        let Some(target) =
-            history::pop_back(&mut ws.history, ws.active_tab, |t| alive.contains(&t))
-        else {
-            return Ok(false);
-        };
-        // Sem registrar a atual: voltar duas vezes anda duas abas para trás,
-        // como no navegador, em vez de alternar entre as duas últimas.
-        ws.active_tab = Some(target);
-        drop_stale_diff_views(&mut inner);
-        drop(inner);
-        self.persist()?;
-        Ok(true)
+        let moved = self.mutate_unsaved(|layout, _| {
+            let moved = layout.back_tab()?;
+            drop_stale_diff_views(layout);
+            Ok(moved)
+        })?;
+        if moved {
+            self.persist()?;
+        }
+        Ok(moved)
     }
 
     /// Sessão em foco no workspace ativo (pane ativo ou dona da aba de editor).
@@ -1710,45 +1246,46 @@ impl LayoutManager {
     /// arquivo: a em foco, as das abas usadas por último, depois as demais.
     /// Com a aba de logs em foco, "a sessão" é a do terminal de onde se veio.
     pub fn active_sessions(&self) -> Vec<SessionId> {
-        let inner = self.inner.read();
-        let Some(ws) = inner
-            .active
-            .and_then(|id| inner.workspaces.iter().find(|w| w.id == id))
-        else {
-            return Vec::new();
-        };
-        let tab_session = |tab: &Tab| match tab.view.as_deref() {
-            Some(view) => content_view_session(view),
-            None => tab
-                .root
-                .as_ref()
-                .and_then(|r| tab.active_pane.and_then(|p| r.leaf_session(p))),
-        };
-        let mut out: Vec<SessionId> = ws.focused_session().into_iter().collect();
-        let recent = ws
-            .history
-            .iter()
-            .rev()
-            .filter_map(|id| ws.tabs.iter().find(|t| t.id == *id))
-            .filter_map(tab_session);
-        for s in recent.chain(ws.bound_sessions()) {
-            if !out.contains(&s) {
-                out.push(s);
+        self.read(|layout| {
+            let Some(ws) = layout.active_session.and_then(|id| layout.session(id)) else {
+                return Vec::new();
+            };
+            let tab_session = |tab: &tyba_registry::Tab| match tab.view.as_deref() {
+                Some(view) => content_view_session(view),
+                None => tab
+                    .root
+                    .as_ref()
+                    .and_then(|r| tab.active_pane.and_then(|p| r.leaf_pty(p))),
+            };
+            let mut out: Vec<SessionId> = focused_session(ws).into_iter().collect();
+            let recent = ws
+                .history
+                .iter()
+                .rev()
+                .filter_map(|id| ws.tabs.iter().find(|t| t.id == *id))
+                .filter_map(tab_session);
+            for s in recent.chain(ws.ptys()) {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
             }
-        }
-        out
+            out
+        })
     }
 
     /// Há aba de editor aberta para a sessão em algum workspace? O painel de
     /// arquivos da sessão (watcher, LSP) não pode morrer enquanto houver.
     pub fn has_editor_tabs(&self, session: SessionId) -> bool {
         let of_session = |view: &str| editor_view_session(view) == Some(session);
-        self.inner.read().workspaces.iter().any(|w| {
-            w.screens.files.has(of_session)
-                || w.tabs
+        let extras = self.extras.read();
+        extras.screens.values().any(|s| s.files.has(of_session))
+            || self.read(|layout| {
+                layout
+                    .sessions
                     .iter()
+                    .flat_map(|w| w.tabs.iter())
                     .any(|t| t.view.as_deref().is_some_and(of_session))
-        })
+            })
     }
 
     /// Abre a tela de Arquivos da sessão com o arquivo `view` (`editor:…`) na
@@ -1771,148 +1308,56 @@ impl LayoutManager {
         workspace: WorkspaceId,
         f: impl FnOnce(&mut screens::Screens) -> R,
     ) -> Result<R, LayoutError> {
-        let mut inner = self.inner.write();
-        let idx = ws_index(&inner.workspaces, workspace)?;
-        let out = f(&mut inner.workspaces[idx].screens);
-        drop(inner);
-        self.persist_file_screens()?;
+        let out = self.mutate_unsaved(|layout, extras| {
+            if layout.session(workspace).is_none() {
+                return Err(LayoutError::WorkspaceNotFound(workspace));
+            }
+            Ok(f(extras.screens.entry(workspace).or_default()))
+        })?;
+        let extras = self.extras.read();
+        self.save_file_screens(&extras)?;
         Ok(out)
     }
 
     /// Painel lateral sem sessão dona (ex.: arquivos de um container) no
     /// workspace ativo.
     pub fn open_active_side_view(&self, view: &str) -> Result<WorkspaceId, LayoutError> {
-        let mut inner = self.inner.write();
-        let ws_id = inner.active.ok_or(LayoutError::NoActiveWorkspace)?;
-        let idx = ws_index(&inner.workspaces, ws_id)?;
-        inner.workspaces[idx].side_view = Some(view.to_string());
-        drop(inner);
-        self.persist()?;
-        Ok(ws_id)
-    }
-
-    fn persist(&self) -> Result<(), LayoutError> {
-        // Toda mutação passa aqui: zoom que perdeu o sentido (foco saiu do
-        // pane, pane fechou, aba sem split) cai antes de gravar e de emitir.
-        {
-            let mut inner = self.inner.write();
-            arrange::normalize_zoom(&mut inner);
-            arrange::track_focus(&mut inner);
-        }
-        let state = self.state();
-        let rows = workspaces_to_rows(&state.workspaces);
-        self.store.save_layout(&rows)?;
-        self.store.set_setting(
-            KEY_ACTIVE_WORKSPACE,
-            &state
-                .active_workspace
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-        )?;
-        self.persist_file_screens()
-    }
-
-    fn persist_file_screens(&self) -> Result<(), LayoutError> {
-        let json = {
-            let inner = self.inner.read();
-            let saved: std::collections::HashMap<String, &screens::FilesScreen> = inner
-                .workspaces
-                .iter()
-                .map(|w| (w.id.to_string(), &w.screens.files))
-                .collect();
-            serde_json::to_string(&saved).unwrap_or_default()
-        };
-        self.store.set_setting(KEY_FILE_SCREENS, &json)?;
-        let zoomed = arrange::zoomed_panes_json(&self.inner.read());
-        self.store.set_setting(KEY_ZOOMED_PANES, &zoomed)?;
-        Ok(())
+        self.mutate(|layout, _| {
+            let ws_id = layout
+                .active_session
+                .ok_or(LayoutError::NoActiveWorkspace)?;
+            session_mut(layout, ws_id)?.side_view = Some(view.to_string());
+            Ok(ws_id)
+        })
     }
 }
 
 /// `editor:<antiga>:<rel>` → `editor:<nova>:<rel>` quando a sessão reabriu.
-fn remap_editor_view(
-    view: &str,
-    remap: &std::collections::HashMap<SessionId, SessionId>,
-) -> String {
+fn remap_editor_view(view: &str, remap: &HashMap<SessionId, SessionId>) -> String {
     match editor_view_session(view).and_then(|old| remap.get(&old).map(|new| (old, new))) {
         Some((old, new)) => view.replacen(&old.to_string(), &new.to_string(), 1),
         None => view.to_string(),
     }
 }
 
-fn remove_workspace_if_empty(inner: &mut Inner, w_idx: usize) {
-    if !inner.workspaces[w_idx].tabs.is_empty() {
-        return;
-    }
-    let id = inner.workspaces[w_idx].id;
-    inner.workspaces.remove(w_idx);
-    if inner.active == Some(id) {
-        inner.active = inner
-            .workspaces
-            .get(w_idx.min(inner.workspaces.len().saturating_sub(1)))
-            .map(|w| w.id)
-            .filter(|_| !inner.workspaces.is_empty());
-    }
-}
-
-fn ws_index(workspaces: &[Workspace], id: WorkspaceId) -> Result<usize, LayoutError> {
-    workspaces
-        .iter()
-        .position(|w| w.id == id)
-        .ok_or(LayoutError::WorkspaceNotFound(id))
-}
-
-fn tab_index(workspaces: &[Workspace], tab: TabId) -> Result<(usize, usize), LayoutError> {
-    for (wi, ws) in workspaces.iter().enumerate() {
-        if let Some(ti) = ws.tabs.iter().position(|t| t.id == tab) {
-            return Ok((wi, ti));
-        }
-    }
-    Err(LayoutError::TabNotFound(tab))
-}
-
-fn find_session_pane(
-    workspaces: &[Workspace],
-    session: SessionId,
-) -> Option<(WorkspaceId, TabId, PaneId)> {
-    workspaces.iter().find_map(|w| {
-        w.tabs.iter().find_map(|t| {
-            t.root
-                .as_ref()
-                .and_then(|r| r.find_leaf_by_session(session))
-                .map(|pane| (w.id, t.id, pane))
-        })
-    })
-}
-
-fn find_session_any_pane(workspaces: &[Workspace], session: SessionId) -> Option<PaneId> {
-    workspaces.iter().find_map(|w| {
-        w.tabs.iter().find_map(|t| {
-            t.root
-                .as_ref()
-                .and_then(|r| r.find_leaf_by_session(session))
-        })
-    })
-}
-
 /// O workspace Docker: onde cai a aba de container sem workspace ativo. Nasce
 /// vazio — quem pede cria a aba em seguida — e some quando a última fecha.
-fn ensure_docker_workspace(inner: &mut Inner) -> WorkspaceId {
-    if let Some(ws) = inner
-        .workspaces
+fn ensure_docker_workspace(layout: &mut Layout) -> WorkspaceId {
+    if let Some(ws) = layout
+        .sessions
         .iter()
-        .find(|w| w.kind == WorkspaceKind::Docker)
+        .find(|w| w.kind == tyba_registry::SessionKind::Docker)
     {
         return ws.id;
     }
-    let workspace = Workspace {
+    let workspace = tyba_registry::Session {
         id: Uuid::new_v4(),
-        name: DOCKER_WORKSPACE_NAME.to_string(),
-        name_locked: true,
+        label: DOCKER_WORKSPACE_NAME.to_string(),
+        label_locked: true,
         repo_root: None,
         color: None,
         group: None,
-        kind: WorkspaceKind::Docker,
+        kind: tyba_registry::SessionKind::Docker,
         launch_config_id: None,
         active_tab: None,
         tabs: Vec::new(),
@@ -1920,11 +1365,10 @@ fn ensure_docker_workspace(inner: &mut Inner) -> WorkspaceId {
         side_ratio: DEFAULT_SIDE_RATIO,
         side_expanded: false,
         history: Vec::new(),
-        screens: Default::default(),
         created_at: Utc::now(),
     };
     let id = workspace.id;
-    inner.workspaces.push(workspace);
+    layout.sessions.push(workspace);
     id
 }
 
@@ -1957,7 +1401,7 @@ fn push_pane_rows(
                 id: id_str.clone(),
                 tab_id: tab_id.to_string(),
                 parent_id: parent,
-                split: Some(split.as_str().to_string()),
+                split: Some(split_str(*split).to_string()),
                 ratio: Some(*ratio),
                 position,
                 session_id: None,
@@ -2033,7 +1477,7 @@ fn build_node(id: &str, panes: &[PaneRow], moved: &mut HashMap<PaneId, PaneId>) 
         }
         Some(RETIRED_AGENT_VIEWER_ROW) => Some(Err(vec![pane_id])),
         Some(kind) => {
-            let kind = SplitKind::parse(kind)?;
+            let kind = parse_split(kind)?;
             let mut children: Vec<&PaneRow> = panes
                 .iter()
                 .filter(|p| p.parent_id.as_deref() == Some(id))
@@ -2227,6 +1671,24 @@ pub fn rows_to_workspaces(rows: &LayoutRows, valid: &HashSet<SessionId>) -> Vec<
 mod tests {
     use super::*;
 
+    impl Tab {
+        fn from_view(view: &str) -> Self {
+            view::tab(&tyba_registry::Tab::from_view(view))
+        }
+
+        fn from_session(session: SessionId) -> Self {
+            view::tab(&tyba_registry::Tab::from_pty(session))
+        }
+    }
+
+    impl PaneNode {
+        fn id(&self) -> PaneId {
+            match self {
+                PaneNode::Leaf { id, .. } | PaneNode::Split { id, .. } => *id,
+            }
+        }
+    }
+
     fn manager() -> LayoutManager {
         LayoutManager::new(Arc::new(Store::open_in_memory().unwrap()))
     }
@@ -2278,97 +1740,6 @@ mod tests {
             mgr.create_tab(sid(), None).unwrap_err(),
             LayoutError::NoActiveWorkspace
         ));
-    }
-
-    fn ratios(node: &PaneNode, out: &mut Vec<f64>) {
-        if let PaneNode::Split {
-            ratio,
-            first,
-            second,
-            ..
-        } = node
-        {
-            out.push(*ratio);
-            ratios(first, out);
-            ratios(second, out);
-        }
-    }
-
-    #[test]
-    fn splitting_the_new_pane_again_gives_equal_thirds() {
-        let a = Uuid::new_v4();
-        let mut root = PaneNode::Leaf {
-            id: a,
-            session_id: sid(),
-        };
-        let b = root.split_leaf(a, SplitKind::V, sid()).unwrap();
-        root.equalize_toward(b, SplitKind::V);
-        let c = root.split_leaf(b, SplitKind::V, sid()).unwrap();
-        root.equalize_toward(c, SplitKind::V);
-        let mut r = Vec::new();
-        ratios(&root, &mut r);
-        // Raiz: 1 painel | 2 painéis = 1/3; o split de dentro: 1/2.
-        assert!((r[0] - 1.0 / 3.0).abs() < 1e-9, "{r:?}");
-        assert!((r[1] - 0.5).abs() < 1e-9, "{r:?}");
-    }
-
-    #[test]
-    fn equalize_keeps_a_cross_split_as_one_pane() {
-        let a = Uuid::new_v4();
-        let mut root = PaneNode::Leaf {
-            id: a,
-            session_id: sid(),
-        };
-        let b = root.split_leaf(a, SplitKind::V, sid()).unwrap();
-        root.equalize_toward(b, SplitKind::V);
-        // Divide o da direita na horizontal: a raiz V continua meio a meio.
-        let c = root.split_leaf(b, SplitKind::H, sid()).unwrap();
-        root.equalize_toward(c, SplitKind::H);
-        let mut r = Vec::new();
-        ratios(&root, &mut r);
-        assert!((r[0] - 0.5).abs() < 1e-9, "{r:?}");
-        assert!((r[1] - 0.5).abs() < 1e-9, "{r:?}");
-    }
-
-    #[test]
-    fn closing_one_of_three_gives_equal_halves() {
-        let a = Uuid::new_v4();
-        let mut root = PaneNode::Leaf {
-            id: a,
-            session_id: sid(),
-        };
-        let b = root.split_leaf(a, SplitKind::V, sid()).unwrap();
-        root.equalize_toward(b, SplitKind::V);
-        let c = root.split_leaf(b, SplitKind::V, sid()).unwrap();
-        root.equalize_toward(c, SplitKind::V);
-        // Fecha o primeiro (o terço da esquerda): sobram b | c.
-        let (kind, neighbor) = root.close_hint(a).unwrap();
-        let mut root = root.remove_leaf(a).unwrap();
-        root.equalize_toward(neighbor, kind);
-        let mut r = Vec::new();
-        ratios(&root, &mut r);
-        assert_eq!(r.len(), 1, "{r:?}");
-        assert!((r[0] - 0.5).abs() < 1e-9, "{r:?}");
-    }
-
-    #[test]
-    fn closing_the_middle_of_three_gives_equal_halves() {
-        let a = Uuid::new_v4();
-        let mut root = PaneNode::Leaf {
-            id: a,
-            session_id: sid(),
-        };
-        let b = root.split_leaf(a, SplitKind::V, sid()).unwrap();
-        root.equalize_toward(b, SplitKind::V);
-        let c = root.split_leaf(a, SplitKind::V, sid()).unwrap();
-        root.equalize_toward(c, SplitKind::V);
-        // a | c | b, com a raiz em 2/3: fechar o c deixa a | b em metades.
-        let (kind, neighbor) = root.close_hint(c).unwrap();
-        let mut root = root.remove_leaf(c).unwrap();
-        root.equalize_toward(neighbor, kind);
-        let mut r = Vec::new();
-        ratios(&root, &mut r);
-        assert!((r[0] - 0.5).abs() < 1e-9, "{r:?}");
     }
 
     #[test]
@@ -2598,6 +1969,40 @@ mod tests {
             state.workspaces[0].tabs[0].root,
             Some(PaneNode::Split { .. })
         ));
+    }
+
+    /// Princípio 10: nome de workspace e título de aba passam pela redação
+    /// antes do SQLite; na memória (a tela, a CLI) fica o que o dono digitou.
+    /// Segredo sintético, inventado para o teste.
+    #[test]
+    fn workspace_name_and_tab_title_are_redacted_before_the_store() {
+        let fake = format!("sk-{}", "Zq9fake0TestOnly1x".repeat(3));
+        assert!(fake.len() >= 43);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mgr = LayoutManager::new(Arc::clone(&store));
+        let s = sid();
+        let id = mgr.create_workspace("dev", None, s).unwrap();
+        mgr.rename_workspace(id, &format!("deploy {fake}")).unwrap();
+        let mut titled = mgr.state().workspaces[0].clone();
+        titled.id = Uuid::new_v4();
+        titled.tabs = vec![Tab::from_session(sid())];
+        titled.tabs[0].title = Some(format!("export KEY={fake}"));
+        mgr.insert_workspace(titled).unwrap();
+
+        let rows = store.load_layout().unwrap();
+        let saved = format!(
+            "{:?}{:?}",
+            rows.workspaces.iter().map(|w| &w.name).collect::<Vec<_>>(),
+            rows.tabs.iter().map(|t| &t.title).collect::<Vec<_>>()
+        );
+        assert!(!saved.contains(&fake), "{saved}");
+        assert!(saved.contains("deploy "), "{saved}");
+        let state = mgr.state();
+        assert_eq!(state.workspaces[0].name, format!("deploy {fake}"));
+        assert_eq!(
+            state.workspaces[1].tabs[0].title.as_deref(),
+            Some(format!("export KEY={fake}").as_str())
+        );
     }
 
     #[test]

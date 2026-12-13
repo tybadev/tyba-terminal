@@ -6,11 +6,12 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use tyba_registry::{Layout, Side};
 use uuid::Uuid;
 
 use super::{
-    drop_stale_diff_views, tab_index, Inner, LayoutError, LayoutManager, PaneId, PaneNode,
-    SplitKind, Tab, TabId, Workspace, MAX_RATIO, MIN_RATIO,
+    drop_stale_diff_views, view, Extras, LayoutError, LayoutManager, PaneId, PaneNode, SplitKind,
+    TabId, Workspace,
 };
 
 /// Quantos focos antigos o "voltar" lembra.
@@ -39,18 +40,14 @@ impl Direction {
         }
     }
 
-    /// O split que põe um pane deste lado de outro: esquerda/direita é lado
-    /// a lado (`V`), cima/baixo é empilhado (`H`).
-    fn split(self) -> SplitKind {
+    /// O lado do `move` no registro.
+    fn side(self) -> Side {
         match self {
-            Direction::Left | Direction::Right => SplitKind::V,
-            Direction::Up | Direction::Down => SplitKind::H,
+            Direction::Left => Side::Left,
+            Direction::Right => Side::Right,
+            Direction::Up => Side::Up,
+            Direction::Down => Side::Down,
         }
-    }
-
-    /// O pane que chega fica no `first` do split novo?
-    fn comes_first(self) -> bool {
-        matches!(self, Direction::Left | Direction::Up)
     }
 }
 
@@ -62,6 +59,13 @@ pub(crate) struct Rect {
     pub w: f64,
     pub h: f64,
 }
+
+const WHOLE: Rect = Rect {
+    x: 0.0,
+    y: 0.0,
+    w: 1.0,
+    h: 1.0,
+};
 
 impl PaneNode {
     fn is_leaf(&self, pane: PaneId) -> bool {
@@ -75,21 +79,6 @@ impl PaneNode {
             PaneNode::Split { first, second, .. } => {
                 first.leaf_node(pane).or_else(|| second.leaf_node(pane))
             }
-        }
-    }
-
-    /// Troca a folha `pane` por `node`, no mesmo lugar.
-    fn replace_leaf(&mut self, pane: PaneId, node: PaneNode) -> Result<(), PaneNode> {
-        match self {
-            PaneNode::Leaf { id, .. } if *id == pane => {
-                *self = node;
-                Ok(())
-            }
-            PaneNode::Leaf { .. } => Err(node),
-            PaneNode::Split { first, second, .. } => match first.replace_leaf(pane, node) {
-                Ok(()) => Ok(()),
-                Err(node) => second.replace_leaf(pane, node),
-            },
         }
     }
 
@@ -135,44 +124,30 @@ impl PaneNode {
     }
 }
 
-/// O pane com o foco do app: workspace ativo → aba ativa → pane ativo.
-pub(super) fn focused_pane(inner: &Inner) -> Option<PaneId> {
-    let ws = inner
-        .workspaces
-        .iter()
-        .find(|w| Some(w.id) == inner.active)?;
-    let tab = ws.tabs.iter().find(|t| Some(t.id) == ws.active_tab)?;
-    tab.root.as_ref()?;
-    tab.active_pane
+/// A geometria das folhas de uma árvore do registro.
+fn tab_rects(root: Option<&tyba_registry::PaneNode>) -> Vec<(PaneId, Rect)> {
+    let mut rects = Vec::new();
+    if let Some(root) = root {
+        view::pane(root).rects(WHOLE, &mut rects);
+    }
+    rects
 }
 
 /// O foco saiu de `previous` para `now`: `previous` vai para o fim do
 /// histórico (sem repetir).
-pub(super) fn record_focus(inner: &mut Inner, previous: Option<PaneId>, now: PaneId) {
+fn record_focus(extras: &mut Extras, previous: Option<PaneId>, now: PaneId) {
     let Some(previous) = previous.filter(|p| *p != now) else {
         return;
     };
-    inner.focus_history.retain(|p| *p != previous);
-    inner.focus_history.push(previous);
-    let excess = inner.focus_history.len().saturating_sub(FOCUS_HISTORY);
-    inner.focus_history.drain(..excess);
+    extras.focus_history.retain(|p| *p != previous);
+    extras.focus_history.push(previous);
+    let excess = extras.focus_history.len().saturating_sub(FOCUS_HISTORY);
+    extras.focus_history.drain(..excess);
 }
 
 /// As folhas da aba, em ordem estável (para comparar conjuntos).
-fn tab_leaves(root: Option<&PaneNode>) -> Vec<PaneId> {
-    let mut rects = Vec::new();
-    if let Some(root) = root {
-        root.rects(
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 1.0,
-                h: 1.0,
-            },
-            &mut rects,
-        );
-    }
-    let mut ids: Vec<PaneId> = rects.into_iter().map(|(id, _)| id).collect();
+fn tab_leaves(root: Option<&tyba_registry::PaneNode>) -> Vec<PaneId> {
+    let mut ids: Vec<PaneId> = tab_rects(root).into_iter().map(|(id, _)| id).collect();
     ids.sort();
     ids
 }
@@ -181,14 +156,14 @@ fn tab_leaves(root: Option<&PaneNode>) -> Vec<PaneId> {
 /// mesmas do momento do zoom. Qualquer outro caso desfaz: foco foi para
 /// outro pane, pane fechou, saiu ou CHEGOU (move, swap entre abas, visor de
 /// agente). Um pane novo nunca fica escondido atrás do zoom.
-pub(super) fn normalize_zoom(inner: &mut Inner) {
-    let mut kept = std::collections::HashMap::new();
-    for tab in inner.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()) {
+pub(super) fn normalize_zoom(layout: &mut Layout, extras: &mut Extras) {
+    let mut kept = HashMap::new();
+    for tab in layout.sessions.iter_mut().flat_map(|w| w.tabs.iter_mut()) {
         let keep = match (tab.zoomed, &tab.root) {
-            (Some(pane), Some(root @ PaneNode::Split { .. })) => {
+            (Some(pane), Some(root @ tyba_registry::PaneNode::Split { .. })) => {
                 tab.active_pane == Some(pane)
                     && root.is_leaf(pane)
-                    && inner.zoom_leaves.get(&tab.id) == Some(&tab_leaves(Some(root)))
+                    && extras.zoom_leaves.get(&tab.id) == Some(&tab_leaves(Some(root)))
             }
             _ => false,
         };
@@ -198,14 +173,14 @@ pub(super) fn normalize_zoom(inner: &mut Inner) {
             tab.zoomed = None;
         }
     }
-    inner.zoom_leaves = kept;
+    extras.zoom_leaves = kept;
 }
 
 /// Guarda as folhas de cada aba que está com zoom (zoom novo, ou o que voltou
 /// do disco).
-pub(super) fn remember_zoom_leaves(inner: &mut Inner) {
-    inner.zoom_leaves = inner
-        .workspaces
+pub(super) fn remember_zoom_leaves(layout: &Layout, extras: &mut Extras) {
+    extras.zoom_leaves = layout
+        .sessions
         .iter()
         .flat_map(|w| w.tabs.iter())
         .filter(|t| t.zoomed.is_some())
@@ -214,23 +189,23 @@ pub(super) fn remember_zoom_leaves(inner: &mut Inner) {
 }
 
 /// Registra no histórico do "voltar" toda troca de foco desde a última
-/// gravação, venha de onde vier (clique, split, fechar, trocar de aba,
+/// mutação, venha de onde vier (clique, split, fechar, trocar de aba,
 /// swap, move).
-pub(super) fn track_focus(inner: &mut Inner) {
-    let now = focused_pane(inner);
-    if now == inner.last_focused {
+pub(super) fn track_focus(layout: &Layout, extras: &mut Extras) {
+    let now = layout.focused_pane();
+    if now == extras.last_focused {
         return;
     }
     if let Some(now) = now {
-        record_focus(inner, inner.last_focused, now);
+        record_focus(extras, extras.last_focused, now);
     }
-    inner.last_focused = now;
+    extras.last_focused = now;
 }
 
-/// O que o `persist` grava: `{ <tab>: <pane> }` das abas com zoom.
-pub(super) fn zoomed_panes_json(inner: &Inner) -> String {
-    let saved: HashMap<String, String> = inner
-        .workspaces
+/// O que o storage grava: `{ <tab>: <pane> }` das abas com zoom.
+pub(super) fn zoomed_panes_json(layout: &Layout) -> String {
+    let saved: HashMap<String, String> = layout
+        .sessions
         .iter()
         .flat_map(|w| w.tabs.iter())
         .filter_map(|t| Some((t.id.to_string(), t.zoomed?.to_string())))
@@ -260,8 +235,8 @@ pub(super) fn restore_zoom(workspaces: &mut [Workspace], saved: Option<&str>) {
 }
 
 /// Onde está a folha `pane`: (workspace, aba).
-fn locate(inner: &Inner, pane: PaneId) -> Option<(usize, usize)> {
-    inner.workspaces.iter().enumerate().find_map(|(wi, ws)| {
+fn locate(layout: &Layout, pane: PaneId) -> Option<(usize, usize)> {
+    layout.sessions.iter().enumerate().find_map(|(wi, ws)| {
         ws.tabs
             .iter()
             .position(|t| t.root.as_ref().is_some_and(|r| r.is_leaf(pane)))
@@ -270,25 +245,21 @@ fn locate(inner: &Inner, pane: PaneId) -> Option<(usize, usize)> {
 }
 
 /// Foca a folha `pane` (workspace, aba e pane). O histórico do foco é
-/// registrado no `persist` ([`track_focus`]).
-fn focus_locked(inner: &mut Inner, pane: PaneId) -> Result<(), LayoutError> {
-    let (wi, ti) = locate(inner, pane).ok_or(LayoutError::PaneNotFound(pane))?;
-    let ws = &mut inner.workspaces[wi];
-    ws.tabs[ti].active_pane = Some(pane);
-    let tab_id = ws.tabs[ti].id;
-    ws.set_active_tab(tab_id);
-    inner.active = Some(ws.id);
-    drop_stale_diff_views(inner);
+/// registrado no fim da mutação ([`track_focus`]).
+fn focus_leaf(layout: &mut Layout, pane: PaneId) -> Result<(), LayoutError> {
+    locate(layout, pane).ok_or(LayoutError::PaneNotFound(pane))?;
+    layout.focus_pane(pane)?;
+    drop_stale_diff_views(layout);
     Ok(())
 }
 
 /// O pane com foco, ou por que não há: sem workspace ativo, ou a aba ativa
 /// é de conteúdo (arquivo, diff…), não de terminal.
-fn focused_or_why(inner: &Inner) -> Result<PaneId, LayoutError> {
-    if let Some(pane) = focused_pane(inner) {
+fn focused_or_why(layout: &Layout) -> Result<PaneId, LayoutError> {
+    if let Some(pane) = layout.focused_pane() {
         return Ok(pane);
     }
-    if inner.active.is_some() {
+    if layout.active_session.is_some() {
         Err(LayoutError::NotATerminalTab)
     } else {
         Err(LayoutError::NoActiveWorkspace)
@@ -341,34 +312,34 @@ pub(crate) fn neighbor(rects: &[(PaneId, Rect)], from: PaneId, dir: Direction) -
 impl LayoutManager {
     /// A sessão que o pane mostra (terminal ou visor de agente).
     pub fn session_of_pane(&self, pane: PaneId) -> Option<crate::session::SessionId> {
-        self.inner
-            .read()
-            .workspaces
-            .iter()
-            .flat_map(|w| w.tabs.iter())
-            .find_map(|t| t.root.as_ref().and_then(|r| r.leaf_session(pane)))
+        self.read(|layout| {
+            layout
+                .sessions
+                .iter()
+                .flat_map(|w| w.tabs.iter())
+                .find_map(|t| t.root.as_ref().and_then(|r| r.leaf_pty(pane)))
+        })
     }
 
     /// Liga ou desliga o zoom do pane: ele passa a ocupar a aba inteira, os
     /// ratios guardados não mudam, e o foco vai para ele. Devolve se ficou
     /// com zoom. Pane sozinho na aba não tem o que maximizar: `NotASplit`.
     pub fn toggle_zoom(&self, pane: PaneId) -> Result<bool, LayoutError> {
-        let mut inner = self.inner.write();
-        let (wi, ti) = locate(&inner, pane).ok_or(LayoutError::PaneNotFound(pane))?;
-        let tab = &mut inner.workspaces[wi].tabs[ti];
-        if !matches!(tab.root, Some(PaneNode::Split { .. })) {
-            return Err(LayoutError::NotASplit(pane));
-        }
-        let zoomed = tab.zoomed != Some(pane);
-        tab.zoomed = zoomed.then_some(pane);
-        let (tab_id, leaves) = (tab.id, tab_leaves(tab.root.as_ref()));
-        if zoomed {
-            inner.zoom_leaves.insert(tab_id, leaves);
-        }
-        focus_locked(&mut inner, pane)?;
-        drop(inner);
-        self.persist()?;
-        Ok(zoomed)
+        self.mutate(|layout, extras| {
+            let (wi, ti) = locate(layout, pane).ok_or(LayoutError::PaneNotFound(pane))?;
+            let tab = &mut layout.sessions[wi].tabs[ti];
+            if !matches!(tab.root, Some(tyba_registry::PaneNode::Split { .. })) {
+                return Err(LayoutError::NotASplit(pane));
+            }
+            let zoomed = tab.zoomed != Some(pane);
+            tab.zoomed = zoomed.then_some(pane);
+            let (tab_id, leaves) = (tab.id, tab_leaves(tab.root.as_ref()));
+            if zoomed {
+                extras.zoom_leaves.insert(tab_id, leaves);
+            }
+            focus_leaf(layout, pane)?;
+            Ok(zoomed)
+        })
     }
 
     /// Troca dois panes de lugar (até entre abas e workspaces). Cada um leva
@@ -376,59 +347,11 @@ impl LayoutManager {
     /// ficam; na mesma aba o pane com foco segue com ele (agora no outro
     /// lugar); entre abas, o pane ativo de cada aba passa a ser o que chegou.
     pub fn swap_panes(&self, a: PaneId, b: PaneId) -> Result<(), LayoutError> {
-        if a == b {
-            return Err(LayoutError::SamePane(a));
-        }
-        let mut inner = self.inner.write();
-        let (wa, ta) = locate(&inner, a).ok_or(LayoutError::PaneNotFound(a))?;
-        let (wb, tb) = locate(&inner, b).ok_or(LayoutError::PaneNotFound(b))?;
-        let node = |inner: &Inner, w: usize, t: usize, p: PaneId| {
-            inner.workspaces[w].tabs[t]
-                .root
-                .as_ref()
-                .and_then(|r| r.leaf_node(p))
-                .cloned()
-        };
-        let (Some(node_a), Some(node_b)) = (node(&inner, wa, ta, a), node(&inner, wb, tb, b))
-        else {
-            return Err(LayoutError::PaneNotFound(a));
-        };
-        // Por um lugar vago: na mesma árvore, trocar `a` por `b` direto
-        // deixaria dois `b` e a segunda troca poderia achar o errado.
-        let hole = Uuid::new_v4();
-        let placeholder = PaneNode::Leaf {
-            id: hole,
-            session_id: hole,
-        };
-        let mut put = |w: usize, t: usize, at: PaneId, node: PaneNode| {
-            inner.workspaces[w].tabs[t]
-                .root
-                .as_mut()
-                .map(|r| r.replace_leaf(at, node).is_ok())
-                .unwrap_or(false)
-        };
-        let done =
-            put(wa, ta, a, placeholder) && put(wb, tb, b, node_a) && put(wa, ta, hole, node_b);
-        debug_assert!(done, "as duas folhas foram achadas antes");
-        // Numa troca entre abas, o pane ativo de cada uma foi embora: passa a
-        // ser o que chegou no lugar dele.
-        for (w, t) in [(wa, ta), (wb, tb)] {
-            let tab = &mut inner.workspaces[w].tabs[t];
-            let Some(active) = tab.active_pane else {
-                continue;
-            };
-            if tab.root.as_ref().is_some_and(|r| r.is_leaf(active)) {
-                continue;
-            }
-            if active == a {
-                tab.active_pane = Some(b);
-            } else if active == b {
-                tab.active_pane = Some(a);
-            }
-        }
-        drop_stale_diff_views(&mut inner);
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| {
+            layout.swap_panes(a, b)?;
+            drop_stale_diff_views(layout);
+            Ok(())
+        })
     }
 
     /// Leva o pane para o lado `side` de `anchor` (até em outra aba), com a
@@ -443,94 +366,11 @@ impl LayoutManager {
         side: Direction,
         share: Option<f64>,
     ) -> Result<(), LayoutError> {
-        if pane == anchor {
-            return Err(LayoutError::SamePane(pane));
-        }
-        let mut inner = self.inner.write();
-        let (wi, ti) = locate(&inner, pane).ok_or(LayoutError::PaneNotFound(pane))?;
-        let (aw, at) = locate(&inner, anchor).ok_or(LayoutError::PaneNotFound(anchor))?;
-        // Tudo conferido ANTES de tirar o pane do lugar: depois disso nada
-        // pode falhar, ou o pane (e o processo dele) sumiria da tela.
-        let tab = inner.workspaces[wi].tabs[ti].clone();
-        let root = tab.root.clone().ok_or(LayoutError::PaneNotFound(pane))?;
-        let node = root
-            .leaf_node(pane)
-            .cloned()
-            .ok_or(LayoutError::PaneNotFound(pane))?;
-        let anchor_node = inner.workspaces[aw].tabs[at]
-            .root
-            .as_ref()
-            .and_then(|r| r.leaf_node(anchor))
-            .cloned()
-            .ok_or(LayoutError::PaneNotFound(anchor))?;
-        let anchor_tab = inner.workspaces[aw].tabs[at].id;
-        let rest = root.clone().remove_leaf(pane);
-        // Tirar o último pane fecharia o workspace inteiro (e a launch config
-        // dele abriria tudo de novo no próximo clique): recusa.
-        if rest.is_none() && inner.workspaces[wi].tabs.len() == 1 {
-            return Err(LayoutError::LastPaneOfWorkspace(pane));
-        }
-        let was_focused = focused_pane(&inner) == Some(pane);
-
-        let hint = root.close_hint(pane);
-        match rest {
-            Some(mut rest) => {
-                if let Some((kind, neighbor)) = hint {
-                    rest.equalize_toward(neighbor, kind);
-                }
-                let active_pane = match tab.active_pane {
-                    Some(current) if rest.contains(current) => Some(current),
-                    _ => Some(rest.first_leaf()),
-                };
-                let slot = &mut inner.workspaces[wi].tabs[ti];
-                slot.root = Some(rest);
-                slot.active_pane = active_pane;
-            }
-            None => {
-                // Só a aba fecha: o workspace tem outras (conferido acima).
-                inner.workspaces[wi].remove_tab_at(ti);
-            }
-        }
-        let kind = side.split();
-        let ratio = share.map_or(0.5, |s| {
-            let s = s.clamp(MIN_RATIO, MAX_RATIO);
-            if side.comes_first() {
-                s
-            } else {
-                1.0 - s
-            }
-        });
-        let (first, second) = if side.comes_first() {
-            (node, anchor_node)
-        } else {
-            (anchor_node, node)
-        };
-        let split = PaneNode::Split {
-            id: Uuid::new_v4(),
-            split: kind,
-            ratio,
-            first: Box::new(first),
-            second: Box::new(second),
-        };
-        // A aba da âncora segue de pé (ela não é a aba que pode ter fechado:
-        // a âncora é outra folha), achada pelo id porque os índices mudam.
-        if let Some(root) = inner
-            .workspaces
-            .iter_mut()
-            .flat_map(|w| w.tabs.iter_mut())
-            .find(|t| t.id == anchor_tab)
-            .and_then(|t| t.root.as_mut())
-        {
-            if root.replace_leaf(anchor, split).is_ok() && share.is_none() {
-                root.equalize_toward(pane, kind);
-            }
-        }
-        if was_focused {
-            let _ = focus_locked(&mut inner, pane);
-        }
-        drop_stale_diff_views(&mut inner);
-        drop(inner);
-        self.persist()
+        self.mutate(|layout, _| {
+            layout.move_pane(pane, anchor, side.side(), share)?;
+            drop_stale_diff_views(layout);
+            Ok(())
+        })
     }
 
     /// Troca o pane com o vizinho daquele lado na aba; o foco vai junto (ver
@@ -541,21 +381,9 @@ impl LayoutManager {
         pane: PaneId,
         dir: Option<Direction>,
     ) -> Result<Option<PaneId>, LayoutError> {
-        let other = {
-            let inner = self.inner.read();
-            let (wi, ti) = locate(&inner, pane).ok_or(LayoutError::PaneNotFound(pane))?;
-            let mut rects = Vec::new();
-            if let Some(root) = &inner.workspaces[wi].tabs[ti].root {
-                root.rects(
-                    Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        w: 1.0,
-                        h: 1.0,
-                    },
-                    &mut rects,
-                );
-            }
+        let other = self.read(|layout| {
+            let (wi, ti) = locate(layout, pane).ok_or(LayoutError::PaneNotFound(pane))?;
+            let rects = tab_rects(layout.sessions[wi].tabs[ti].root.as_ref());
             let order = [
                 Direction::Right,
                 Direction::Down,
@@ -566,8 +394,8 @@ impl LayoutManager {
                 Some(d) => std::slice::from_ref(d),
                 None => &order,
             };
-            dirs.iter().find_map(|d| neighbor(&rects, pane, *d))
-        };
+            Ok::<_, LayoutError>(dirs.iter().find_map(|d| neighbor(&rects, pane, *d)))
+        })?;
         let Some(other) = other else {
             return Ok(None);
         };
@@ -580,80 +408,50 @@ impl LayoutManager {
     /// do [`Self::move_pane`]; pane sozinho na aba não tem o que levar para
     /// uma aba nova (`NotASplit`), e aba de conteúdo não recebe pane.
     pub fn move_pane_to_tab(&self, pane: PaneId, tab: Option<TabId>) -> Result<(), LayoutError> {
-        if let Some(tab) = tab {
-            let anchor = {
-                let inner = self.inner.read();
-                let (wi, ti) = tab_index(&inner.workspaces, tab)?;
-                let target = &inner.workspaces[wi].tabs[ti];
-                let root = target.root.as_ref().ok_or(LayoutError::NotATerminalTab)?;
+        let Some(tab) = tab else {
+            return self.mutate(|layout, _| {
+                layout.move_pane_to_new_tab(pane)?;
+                drop_stale_diff_views(layout);
+                Ok(())
+            });
+        };
+        let anchor = self.read(|layout| {
+            let target = layout
+                .sessions
+                .iter()
+                .flat_map(|w| w.tabs.iter())
+                .find(|t| t.id == tab)
+                .ok_or(LayoutError::TabNotFound(tab))?;
+            let root = target.root.as_ref().ok_or(LayoutError::NotATerminalTab)?;
+            Ok::<_, LayoutError>(
                 target
                     .active_pane
                     .filter(|p| root.is_leaf(*p))
-                    .unwrap_or_else(|| root.first_leaf())
-            };
-            return self.move_pane(pane, anchor, Direction::Right, None);
-        }
-        let mut inner = self.inner.write();
-        let (wi, ti) = locate(&inner, pane).ok_or(LayoutError::PaneNotFound(pane))?;
-        let tab = inner.workspaces[wi].tabs[ti].clone();
-        let root = tab.root.clone().ok_or(LayoutError::PaneNotFound(pane))?;
-        let node = root
-            .leaf_node(pane)
-            .cloned()
-            .ok_or(LayoutError::PaneNotFound(pane))?;
-        let hint = root.close_hint(pane);
-        let Some(mut rest) = root.remove_leaf(pane) else {
-            return Err(LayoutError::NotASplit(pane));
-        };
-        if let Some((kind, neighbor)) = hint {
-            rest.equalize_toward(neighbor, kind);
-        }
-        let active_pane = match tab.active_pane {
-            Some(current) if rest.contains(current) => Some(current),
-            _ => Some(rest.first_leaf()),
-        };
-        let slot = &mut inner.workspaces[wi].tabs[ti];
-        slot.root = Some(rest);
-        slot.active_pane = active_pane;
-        let fresh = Tab {
-            id: Uuid::new_v4(),
-            title: None,
-            view: None,
-            active_pane: Some(pane),
-            root: Some(node),
-            zoomed: None,
-            created_at: chrono::Utc::now(),
-        };
-        let fresh_id = fresh.id;
-        let ws = &mut inner.workspaces[wi];
-        ws.tabs.push(fresh);
-        ws.set_active_tab(fresh_id);
-        let ws_id = ws.id;
-        inner.active = Some(ws_id);
-        drop_stale_diff_views(&mut inner);
-        drop(inner);
-        self.persist()
+                    .unwrap_or_else(|| root.first_leaf()),
+            )
+        })?;
+        self.move_pane(pane, anchor, Direction::Right, None)
     }
 
     /// Um pane que precisa do dono (pedido de aprovação, aviso de agente
     /// remoto) nunca fica escondido atrás do zoom: desfaz o zoom da aba que
     /// mostra a sessão quando o maximizado é outro pane. Devolve se mudou.
     pub fn reveal_session(&self, session: crate::session::SessionId) -> Result<bool, LayoutError> {
-        let mut changed = false;
-        {
-            let mut inner = self.inner.write();
-            for tab in inner.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()) {
+        let changed = self.mutate_unsaved(|layout, _| {
+            let mut changed = false;
+            for tab in layout.sessions.iter_mut().flat_map(|w| w.tabs.iter_mut()) {
                 let (Some(root), Some(zoomed)) = (&tab.root, tab.zoomed) else {
                     continue;
                 };
-                let mut shown = Vec::new();
-                root.leaf_sessions(&mut shown);
-                if shown.contains(&session) && root.leaf_session(zoomed) != Some(session) {
+                if root.find_leaf_by_pty(session).is_some()
+                    && root.leaf_pty(zoomed) != Some(session)
+                {
                     tab.zoomed = None;
                     changed = true;
                 }
             }
-        }
+            Ok(changed)
+        })?;
         if changed {
             self.persist()?;
         }
@@ -663,46 +461,41 @@ impl LayoutManager {
     /// Foca o vizinho do pane com foco na direção `dir`, pela geometria da
     /// aba. `None` quando não há ninguém daquele lado (nada muda).
     pub fn focus_direction(&self, dir: Direction) -> Result<Option<PaneId>, LayoutError> {
-        let mut inner = self.inner.write();
-        let from = focused_or_why(&inner)?;
-        let (wi, ti) = locate(&inner, from).ok_or(LayoutError::PaneNotFound(from))?;
-        let mut rects = Vec::new();
-        if let Some(root) = &inner.workspaces[wi].tabs[ti].root {
-            root.rects(
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 1.0,
-                    h: 1.0,
-                },
-                &mut rects,
-            );
+        let to = self.mutate_unsaved(|layout, _| {
+            let from = focused_or_why(layout)?;
+            let (wi, ti) = locate(layout, from).ok_or(LayoutError::PaneNotFound(from))?;
+            let rects = tab_rects(layout.sessions[wi].tabs[ti].root.as_ref());
+            let Some(to) = neighbor(&rects, from, dir) else {
+                return Ok(None);
+            };
+            focus_leaf(layout, to)?;
+            Ok(Some(to))
+        })?;
+        if to.is_some() {
+            self.persist()?;
         }
-        let Some(to) = neighbor(&rects, from, dir) else {
-            return Ok(None);
-        };
-        focus_locked(&mut inner, to)?;
-        drop(inner);
-        self.persist()?;
-        Ok(Some(to))
+        Ok(to)
     }
 
     /// Volta ao pane que tinha o foco antes (o que já fechou é pulado).
     /// Repetir alterna entre os dois, como o `last-pane` do tmux. `None`
     /// quando não há para onde voltar.
     pub fn focus_back(&self) -> Result<Option<PaneId>, LayoutError> {
-        let mut inner = self.inner.write();
-        let current = focused_pane(&inner);
-        while let Some(pane) = inner.focus_history.pop() {
-            if Some(pane) == current || locate(&inner, pane).is_none() {
-                continue;
+        let to = self.mutate_unsaved(|layout, extras| {
+            let current = layout.focused_pane();
+            while let Some(pane) = extras.focus_history.pop() {
+                if Some(pane) == current || locate(layout, pane).is_none() {
+                    continue;
+                }
+                focus_leaf(layout, pane)?;
+                return Ok(Some(pane));
             }
-            focus_locked(&mut inner, pane)?;
-            drop(inner);
+            Ok(None)
+        })?;
+        if to.is_some() {
             self.persist()?;
-            return Ok(Some(pane));
         }
-        Ok(None)
+        Ok(to)
     }
 }
 

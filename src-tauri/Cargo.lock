@@ -5109,6 +5109,7 @@ dependencies = [
  "toml_edit 0.20.2",
  "trash",
  "tyba-ptyd",
+ "tyba-registry",
  "uuid",
  "vt100",
  "webkit2gtk",
