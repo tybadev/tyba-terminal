@@ -35,6 +35,8 @@ pub(super) struct Target {
 }
 
 impl Target {
+    // Só o registro do daemon (Linux e macOS) troca o destino.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn attach(&self, storage: Box<dyn Storage>) {
         *self.over.write() = Some(storage);
     }
