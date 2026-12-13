@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import type { TranscriptEntry } from "./ipc";
 import {
   finalText,
+  testRows,
   groupSteps,
   stepMatches,
   stripSystemReminders,
@@ -179,5 +180,42 @@ describe("saída de teste", () => {
   test("saída que não é de teste continua a cauda de 6", () => {
     const lines = Array.from({ length: 10 }, (_, i) => `l${i + 1}`);
     expect(visibleOutput(lines, 10)).toEqual({ ...visibleLines(lines, 10, "tail"), test: false });
+  });
+});
+
+describe("testRows", () => {
+  const g = (name: string, failed: number) => ({
+    name,
+    failed,
+    passed: 3 - failed,
+    total: 3,
+    failures: [],
+  });
+  const report = (groups: ReturnType<typeof g>[]) => ({
+    runner: "vitest",
+    total: groups.length * 3,
+    passed: 0,
+    failed: 0,
+    groups,
+  });
+
+  test("tudo verde mostra 3 e recolhe o resto", () => {
+    const r = testRows(report(["a", "b", "c", "d", "e"].map((n) => g(n, 0))), false);
+    expect(r.failing).toEqual([]);
+    expect(r.greenShown.map((x) => x.name)).toEqual(["a", "b", "c"]);
+    expect(r.greenHidden).toBe(2);
+  });
+
+  test("com falha mostra as falhas e 1 verde", () => {
+    const r = testRows(report([g("x", 2), g("a", 0), g("b", 0), g("c", 0)]), false);
+    expect(r.failing.map((x) => x.name)).toEqual(["x"]);
+    expect(r.greenShown.map((x) => x.name)).toEqual(["a"]);
+    expect(r.greenHidden).toBe(2);
+  });
+
+  test("aberto mostra todos", () => {
+    const r = testRows(report([g("x", 1), g("a", 0), g("b", 0)]), true);
+    expect(r.greenShown).toHaveLength(2);
+    expect(r.greenHidden).toBe(0);
   });
 });

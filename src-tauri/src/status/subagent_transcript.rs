@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Runtime};
 use crate::agent::subagents::{session_orchestrator_idle, SharedCoordinator, SharedSessions};
 use crate::session::redact::{looks_like_key_body, redact, LineRedactor, REDACTION_MARK};
 use crate::session::SessionId;
+use crate::status::test_report::{self, TestReport};
 use crate::status::transcript::clean_summary;
 
 pub const EVENT_SUBAGENT_TRANSCRIPT: &str = "subagents://transcript";
@@ -73,6 +74,14 @@ pub struct TranscriptEntry {
     pub output_total: Option<usize>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_error: bool,
+    /// A lista de testes de um Bash que rodou um executor conhecido (quadro
+    /// `TestesNoSubagente.html`), lida da saída inteira já redigida.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests: Option<TestReport>,
+    /// O Bash roda um executor de testes conhecido: enquanto roda, o passo
+    /// avisa que a lista vem quando o comando terminar.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub runs_tests: bool,
 }
 
 /// Diff de uma edição. Cada linha começa com `+`, `-` ou espaço (contexto).
@@ -104,6 +113,8 @@ impl TranscriptEntry {
             output_lines: None,
             output_total: None,
             is_error: false,
+            tests: None,
+            runs_tests: false,
         }
     }
 }
@@ -388,8 +399,10 @@ fn tool_result_raw(block: &Value) -> String {
 }
 
 /// A saída inteira, redigida de uma vez (segredo de várias linhas), cortada
-/// nas últimas `OUTPUT_LINES_MAX` linhas. Devolve (cauda, total de linhas).
-fn tool_result_output(raw: &str) -> (Vec<String>, usize) {
+/// nas últimas `OUTPUT_LINES_MAX` linhas. Devolve (cauda, total de linhas) e,
+/// com `tests`, a lista de testes da saída inteira já redigida (antes do
+/// corte da cauda).
+fn tool_result_output(raw: &str, tests: bool) -> (Vec<String>, usize, Option<TestReport>) {
     let redacted = redact(raw.trim_end());
     let lines: Vec<String> = if redacted.trim().is_empty() {
         Vec::new()
@@ -397,8 +410,13 @@ fn tool_result_output(raw: &str) -> (Vec<String>, usize) {
         // Um Read com `offset` começa no meio de uma chave do mesmo jeito.
         redact_unseen_heads(redacted.lines().map(str::to_string).collect())
     };
+    let report = if tests {
+        test_report::parse(&lines)
+    } else {
+        None
+    };
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    (keep_tail(&refs), lines.len())
+    (keep_tail(&refs), lines.len(), report)
 }
 
 /// Linhas já redigidas como bloco passam de novo pelo `LineRedactor`; um END
@@ -506,6 +524,12 @@ fn parse_assistant(
             entry.tool_use_id = tool_use_id(block, "id");
             entry.detail = tool_use_detail(block, name);
             entry.diff = tool_use_diff(block, name);
+            entry.runs_tests = name == "Bash"
+                && block
+                    .get("input")
+                    .and_then(|i| i.get("command"))
+                    .and_then(Value::as_str)
+                    .is_some_and(runs_tests);
             push_entry(out, line_offset, local, entry, ts);
         }
     }
@@ -546,11 +570,15 @@ fn parse_user(
         if block.get("type").and_then(Value::as_str) == Some("tool_result") {
             let raw = tool_result_raw(block);
             let text = tool_result_text(&raw);
-            let (lines, total) = tool_result_output(&raw);
+            // Só o resultado de um Bash (o `toolUseResult` traz `stdout`),
+            // inclusive o que falhou: teste vermelho sai com erro.
+            let from_bash = results == 1 && is_bash_result(v);
+            let (lines, total, tests) = tool_result_output(&raw, from_bash);
             let mut entry = TranscriptEntry::new(EntryKind::ToolResult, text);
             entry.tool_use_id = tool_use_id(block, "tool_use_id");
             entry.output_lines = Some(lines);
             entry.output_total = Some(total);
+            entry.tests = tests;
             entry.is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
             if results == 1 && !entry.is_error {
                 entry.diff = structured_patch_diff(v);
@@ -558,6 +586,35 @@ fn parse_user(
             push_entry(out, line_offset, local, entry, ts);
         }
     }
+}
+
+/// Algum trecho do comando (separado por `&&`, `||`, `;`, `|` ou quebra de
+/// linha) começa, depois de `VAR=valor`, por um executor que a lista de
+/// testes lê: cargo test, bun test, vitest, jest, pytest ou go test.
+fn runs_tests(command: &str) -> bool {
+    command
+        .split(['&', '|', ';', '\n'])
+        .any(|part| {
+            let mut words = part
+                .split_whitespace()
+                .skip_while(|w| w.contains('=') && !w.starts_with('-'));
+            let first = words.next().unwrap_or("");
+            let second = words.next().unwrap_or("");
+            match first {
+                "cargo" | "bun" | "go" => second == "test",
+                "vitest" | "jest" | "pytest" => true,
+                "npx" | "bunx" | "pnpx" => matches!(second, "vitest" | "jest" | "pytest"),
+                "python" | "python3" => second == "-m" && words.next() == Some("pytest"),
+                _ => false,
+            }
+        })
+}
+
+/// O resultado da linha é de um Bash: o `toolUseResult` dele traz `stdout`.
+fn is_bash_result(v: &Value) -> bool {
+    v.get("toolUseResult")
+        .and_then(|r| r.get("stdout"))
+        .is_some_and(Value::is_string)
 }
 
 fn parse_into(out: &mut Vec<TranscriptEntry>, line: &str, line_offset: u64) {
@@ -1231,6 +1288,38 @@ mod tests {
     }
 
     #[test]
+    fn test_commands_are_recognized() {
+        for cmd in [
+            "cargo test --lib status::osc133",
+            "cd src-tauri && cargo test",
+            "RUST_LOG=off cargo test -- --nocapture",
+            "bun test src/lib",
+            "bunx vitest run",
+            "npx jest --ci",
+            "python -m pytest -q",
+            "pytest tests/",
+            "go test ./...",
+            "cargo build\ncargo test",
+        ] {
+            assert!(runs_tests(cmd), "{cmd}");
+        }
+        for cmd in [
+            "ls -la",
+            "cargo build",
+            "git commit -m 'cargo test passa'",
+            "echo pytest",
+            "bun run dev",
+            "cat test.log",
+        ] {
+            assert!(!runs_tests(cmd), "{cmd}");
+        }
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test --all"}}]}}"#;
+        assert!(parse_line(line, 0)[0].runs_tests);
+        let read = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"cargo test"}}]}}"#;
+        assert!(!parse_line(read, 0)[0].runs_tests);
+    }
+
+    #[test]
     fn tool_use_write_falls_back_to_file_path() {
         let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"/repo/src/main.rs","content":"x"}}]}}"#;
         let entries = parse_line(line, 0);
@@ -1614,6 +1703,38 @@ mod tests {
             entries[0].tool_use_id.as_ref().unwrap().len(),
             TOOL_USE_ID_MAX
         );
+    }
+
+    /// Saída sintética de `cargo test` com uma falha.
+    const CARGO_OUT: &str = "running 2 tests\ntest status::osc133::tests::a ... ok\ntest status::osc133::tests::b ... FAILED\n\nfailures:\n\n---- status::osc133::tests::b stdout ----\n\nthread 'status::osc133::tests::b' panicked at src/status/osc133.rs:9:5:\nassertion failed: ok\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+
+    fn result_line(content: &str, tool_use_result: serde_json::Value, is_error: bool) -> String {
+        serde_json::json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_t1", "content": content, "is_error": is_error}]},
+            "toolUseResult": tool_use_result
+        })
+        .to_string()
+    }
+
+    /// Quadro `TestesNoSubagente.html`: o Bash que rodou testes (inclusive
+    /// o que falhou) ganha a lista; outra ferramenta com o mesmo texto não.
+    #[test]
+    fn a_bash_with_test_output_gets_the_test_list() {
+        let bash = result_line(
+            CARGO_OUT,
+            serde_json::json!({"stdout": CARGO_OUT, "stderr": "", "interrupted": false}),
+            true,
+        );
+        let out = parse_line(&bash, 0);
+        let tests = out[0].tests.as_ref().expect("lista de testes do Bash");
+        assert_eq!((tests.passed, tests.failed), (1, 1));
+        assert!(tests.groups[0].failures[0].name.ends_with('b'));
+
+        let read = result_line(CARGO_OUT, serde_json::json!({"type": "text", "file": {}}), false);
+        assert!(parse_line(&read, 0)[0].tests.is_none());
+        let plain = result_line("total 0\ndrwxr-xr-x  2 dev  staff  64 .\n", serde_json::json!({"stdout": "total 0", "stderr": ""}), false);
+        assert!(parse_line(&plain, 0)[0].tests.is_none());
     }
 
     fn patch_result_line(patch: serde_json::Value) -> String {
