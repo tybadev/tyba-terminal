@@ -5134,6 +5134,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tyba-registry"
+version = "2.0.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

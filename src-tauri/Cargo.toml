@@ -6,11 +6,12 @@ authors = ["TYBA contributors"]
 license = "Apache-2.0"
 edition = "2021"
 
-# O daemon de PTY sem Tauri (`crates/tyba-ptyd`) mora no mesmo workspace e
-# entra no `cargo test`/`clippy` daqui por `default-members`.
+# O daemon de PTY sem Tauri (`crates/tyba-ptyd`) e o registro de sessões
+# (`crates/tyba-registry`) moram no mesmo workspace e entram no
+# `cargo test`/`clippy` daqui por `default-members`.
 [workspace]
-members = ["crates/tyba-ptyd"]
-default-members = [".", "crates/tyba-ptyd"]
+members = ["crates/tyba-ptyd", "crates/tyba-registry"]
+default-members = [".", "crates/tyba-ptyd", "crates/tyba-registry"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -1,0 +1,61 @@
+//! Registro de sessões do TYBA: a árvore **sessão → aba → pane**, com id
+//! curto e rótulo, e a persistência própria dela (só metadado, 0600).
+//!
+//! Decisão de 2026-12-12 ("as sessões passam a viver no daemon"): o registro
+//! é uma biblioteca usada pelo daemon no macOS e no Linux e dentro do app no
+//! Windows, sempre pela mesma API. Por isso aqui não entra Tauri, UI nem
+//! dependência C — o crate compila para o `tyba-ptyd` musl estático.
+//!
+//! - [`Layout`]: o modelo e as operações puras (criar, fechar, renomear,
+//!   mover, split, swap, resize, ativo).
+//! - [`Registry`]: o layout vivo atrás de um lock com geração, gravado a
+//!   cada mudança com rótulos e títulos redigidos.
+//! - [`Storage`]: onde ele vive; [`FileStorage`] é o arquivo próprio.
+
+mod history;
+pub mod layout;
+pub mod registry;
+pub mod short_id;
+pub mod storage;
+pub mod tree;
+
+use uuid::Uuid;
+
+pub use layout::{Layout, Session, SessionKind, Tab, Tag};
+pub use registry::{Redact, Registry};
+pub use short_id::short_ids;
+pub use storage::{FileStorage, MemoryStorage, Storage, StorageError};
+pub use tree::{PaneNode, SplitKind};
+
+/// A sessão da lateral (no código do app, *workspace*).
+pub type SessionId = Uuid;
+pub type TabId = Uuid;
+pub type PaneId = Uuid;
+/// O processo no PTY que um pane mostra (no código do app, *sessão*).
+pub type PtyId = Uuid;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryError {
+    #[error("sessão não encontrada: {0}")]
+    SessionNotFound(SessionId),
+    #[error("nenhuma sessão ativa")]
+    NoActiveSession,
+    #[error("aba não encontrada: {0}")]
+    TabNotFound(TabId),
+    #[error("pane não encontrado: {0}")]
+    PaneNotFound(PaneId),
+    #[error("pane não é um split: {0}")]
+    NotASplit(PaneId),
+    #[error("o pane não pode trocar com ele mesmo: {0}")]
+    SamePane(PaneId),
+    #[error("processo já aberto em um pane: {0}")]
+    PtyAlreadyBound(PtyId),
+    #[error("processo sem pane: {0}")]
+    PtyNotVisible(PtyId),
+    #[error("a árvore de panes já tem {max} níveis: {0}", max = tree::MAX_PANE_DEPTH)]
+    TooDeep(PaneId),
+    #[error("proporção inválida: {0}")]
+    InvalidRatio(f64),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
