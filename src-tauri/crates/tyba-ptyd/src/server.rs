@@ -132,6 +132,7 @@ impl Server {
                 .spawn(move || {
                     let _guard = guard;
                     server.handle(conn, stream);
+                    server.registry.unwatch(conn);
                     server.host.drop_connection(conn);
                 });
         }
@@ -381,6 +382,11 @@ impl Server {
                 },
                 Err(message) => Reply::Error { seq, message },
             }),
+            // O `Ok` sai pelo próprio registro, antes da inscrição.
+            Request::RegistryWatch { seq } => match self.registry.watch(conn, seq, outbox) {
+                Ok(()) => return None,
+                Err(message) => Frame::new(Reply::Error { seq, message }),
+            },
             Request::Query { seq, id } => Frame::new(match self.host.query(id) {
                 Ok((foreground_group, line_echo)) => Reply::State {
                     seq,

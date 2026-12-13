@@ -9135,6 +9135,25 @@ export default function App() {
                       null;
                     return renderPane(s, paneRect);
                   })}
+                  {/* Pane de um processo que esta janela não tem (outra
+                      instância o abriu no mesmo daemon): só o marcador, sem
+                      terminal e sem teclado. */}
+                  {paneLayout?.panes
+                    .filter((p) => !sessionById.has(p.session))
+                    .map((p) => (
+                      <div
+                        key={p.pane}
+                        className="tyba-pane-elsewhere pointer-events-none absolute flex items-center justify-center text-[12px] text-[var(--tyba-text-muted)]"
+                        style={{
+                          left: `${p.x}%`,
+                          top: `${p.y}%`,
+                          width: `${p.w}%`,
+                          height: `${p.h}%`,
+                        }}
+                      >
+                        {t("paneElsewhere")}
+                      </div>
+                    ))}
                   {/* Onde o foco está: foco B (dono, 2026-11-18) — sem marca
                       no painel ativo; quem diz "é aqui" é o contraste dos
                       outros, apagados (`.tyba-pane[data-pane-dim]`). */}

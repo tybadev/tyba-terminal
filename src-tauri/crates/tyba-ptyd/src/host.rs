@@ -102,6 +102,12 @@ impl Outbox {
         })
     }
 
+    /// Derruba a conexão (quem não dá conta da fila: o aviso do registro
+    /// que não coube, S2b-2).
+    pub fn cut(&self) {
+        (self.cut)();
+    }
+
     pub fn try_send(&self, frame: Frame<Reply>) -> Result<(), TrySendError<Frame<Reply>>> {
         let cost = queued_bytes(&frame);
         if !self.reserve(cost) {

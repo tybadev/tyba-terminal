@@ -22,14 +22,23 @@
 //! - **Redação na saída:** o snapshot sai com rótulos e títulos redigidos,
 //!   como no disco; o resultado das mutações só tem ids; os erros saem sem
 //!   caminho e sem trecho do arquivo (`public_message`).
+//! - **Avisos (S2b-2):** a conexão que pediu `RegistryWatch` recebe
+//!   `RegistryUpdated` (só a versão) a cada mudança aceita por ESTE daemon.
+//!   Outro daemon no mesmo perfil (o de outra versão do app, numa
+//!   atualização) grava o mesmo arquivo sem avisar aqui: quem precisa
+//!   relê com `Get`. Fila cheia derruba a conexão do aviso (quem a abriu
+//!   reabre e relê), nunca espera: o aviso não segura a mudança de ninguém.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::TrySendError;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tyba_registry::{Change, Layout, Outcome, ReplaceGuard, SharedRegistry, Stamp};
 
-use crate::protocol::{RegistryVersion, MAX_BODY_BYTES};
+use crate::host::Outbox;
+use crate::protocol::{Frame, RegistryVersion, Reply, MAX_BODY_BYTES};
 
 /// A redação de segredos que o daemon aplica ao gravar e ao responder. No
 /// `tyba _daemon` é a do app (`session::redact`); a S4 a leva para um crate
@@ -51,6 +60,8 @@ pub const MAX_REGISTRY_BYTES: usize = MAX_BODY_BYTES as usize / 2;
 pub struct RegistryHost {
     setup: Option<RegistrySetup>,
     open: Mutex<Option<Arc<SharedRegistry>>>,
+    /// As conexões inscritas nos avisos, pelo número da conexão.
+    watchers: Mutex<HashMap<u64, Outbox>>,
 }
 
 fn version(stamp: Stamp) -> RegistryVersion {
@@ -65,6 +76,7 @@ impl RegistryHost {
         Self {
             setup,
             open: Mutex::new(None),
+            watchers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -114,7 +126,58 @@ impl RegistryHost {
     pub fn change(&self, change: Change) -> Result<(RegistryVersion, Outcome), String> {
         let registry = self.registry()?;
         let (stamp, outcome) = registry.change(change).map_err(|e| e.public_message())?;
+        self.notify(version(stamp));
         Ok((version(stamp), outcome))
+    }
+
+    /// Inscreve a conexão `conn` nos avisos. Sem registro (o remoto),
+    /// recusa. O `Ok` (`seq`) sai sem esperar (`try_send`): ele é mandado
+    /// com a trava dos avisos na mão, e uma fila cheia não pode segurar a
+    /// mudança de ninguém.
+    pub fn watch(&self, conn: u64, seq: u64, outbox: &Outbox) -> Result<(), String> {
+        self.registry()?;
+        self.subscribe(conn, outbox, || {
+            outbox
+                .try_send(Frame::new(Reply::Ok { seq }))
+                .map_err(|_| "a conexão fechou ou não dá conta da fila".to_string())
+        })
+    }
+
+    /// A inscrição e a resposta (`reply`) sob a mesma trava do
+    /// [`Self::notify`] (gate da S2b-2a): nenhum aviso sai antes do `Ok`, e
+    /// nenhuma mudança cai entre os dois — a que foi aceita antes já está
+    /// no `Get` que quem se inscreveu faz depois do `Ok`; a de depois chega
+    /// como aviso.
+    fn subscribe(
+        &self,
+        conn: u64,
+        outbox: &Outbox,
+        reply: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut watchers = self.watchers.lock();
+        reply()?;
+        watchers.insert(conn, outbox.clone());
+        Ok(())
+    }
+
+    /// A conexão acabou: sai dos avisos.
+    pub fn unwatch(&self, conn: u64) {
+        self.watchers.lock().remove(&conn);
+    }
+
+    /// Avisa cada inscrito, sem esperar. Fila cheia: a conexão cai (quem a
+    /// abriu reabre e relê); fechada: sai da lista.
+    fn notify(&self, version: RegistryVersion) {
+        self.watchers.lock().retain(|_, outbox| {
+            match outbox.try_send(Frame::new(Reply::RegistryUpdated { version })) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    outbox.cut();
+                    false
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        });
     }
 
     /// Troca o layout inteiro pelo do corpo (JSON). Sempre guardada: com
@@ -158,6 +221,59 @@ impl RegistryHost {
         let stamp = registry
             .replace(layout, guard)
             .map_err(|e| e.public_message())?;
+        self.notify(version(stamp));
         Ok(version(stamp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    use uuid::Uuid;
+
+    use super::*;
+
+    /// Gate da S2b-2a: uma mudança aceita enquanto o `Ok` da inscrição sai
+    /// chega como aviso, e depois do `Ok` — antes, o `Ok` saía e só então a
+    /// conexão entrava na lista, e o aviso do meio se perdia.
+    #[test]
+    fn a_change_while_subscribing_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(RegistryHost::new(Some(RegistrySetup {
+            dir: dir.path().join("registry"),
+            redact: Arc::new(|s: &str| s.to_string()),
+        })));
+        let (tx, rx) = sync_channel(16);
+        let outbox = Outbox::new(tx, Arc::new(AtomicUsize::new(0)), 1 << 20, Arc::new(|| {}));
+
+        let mut writer = None;
+        host.subscribe(7, &outbox, || {
+            outbox.try_send(Frame::new(Reply::Ok { seq: 1 })).unwrap();
+            let host = Arc::clone(&host);
+            writer = Some(std::thread::spawn(move || {
+                host.change(tyba_registry::Change::CreateSession {
+                    label: "dev".into(),
+                    repo_root: None,
+                    pty: Uuid::new_v4(),
+                    lock_label: false,
+                    color: None,
+                    group: None,
+                })
+                .unwrap()
+                .0
+            }));
+            // Tempo de sobra para a mudança ser aceita e avisada.
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(())
+        })
+        .unwrap();
+        let accepted = writer.unwrap().join().unwrap();
+
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap().header;
+        assert_eq!(next(), Reply::Ok { seq: 1 });
+        assert_eq!(next(), Reply::RegistryUpdated { version: accepted });
     }
 }

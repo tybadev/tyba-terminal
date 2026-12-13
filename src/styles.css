@@ -1590,6 +1590,22 @@ samp {
   .tyba-load-bar > span { transition: none; }
 }
 
+/* Pane aberto em outra janela (S2b-2a): entra com atraso, porque a sessão
+   nova desta janela chega à lista logo depois do layout e não deve piscar o
+   marcador. */
+.tyba-pane-elsewhere {
+  animation: tyba-pane-elsewhere-in 150ms ease-out 600ms both;
+}
+
+@keyframes tyba-pane-elsewhere-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 @keyframes tyba-pop-in {
   from {
     opacity: 0;

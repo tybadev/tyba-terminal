@@ -553,6 +553,17 @@ struct Extras {
     /// workspace que só o registro do daemon tem, e uma execução com a
     /// cópia antiga do SQLite não pode apagá-la (gate da S2b-1).
     known: HashSet<WorkspaceId>,
+    /// Os workspaces que chegaram pela releitura do registro (outra
+    /// instância os criou) e cujas telas esta execução nunca teve: a
+    /// gravação das telas de Arquivos não escreve a entrada deles — a que
+    /// está gravada é da instância dona (gate da S2b-2a). Sai daqui quando
+    /// esta execução mexe nas telas deles ou quando eles saem do layout.
+    foreign: HashSet<WorkspaceId>,
+    /// O layout da memória tem mudança que não chegou ao destino: o arrasto
+    /// em curso (sem `commit`) ou a gravação que falhou. Enquanto isso, a
+    /// releitura do registro não sobrescreve a tela (gate da S2b-2a); a
+    /// próxima gravação que der certo leva a tela inteira.
+    unsaved: bool,
 }
 
 /// Sessão em foco no workspace: a do pane ativo — ou, numa aba de editor, a
@@ -577,6 +588,58 @@ fn drop_stale_diff_views(layout: &mut Layout) {
         if focused_session(ws) != Some(target) {
             ws.side_view = None;
             ws.side_expanded = false;
+        }
+    }
+}
+
+/// A releitura do registro nunca muda o foco desta janela (gate da
+/// S2b-2a): workspace, aba e pane ativos de `old` ficam em `next` enquanto
+/// existem. Se o pane focado sumiu (outro cliente o fechou), a aba fica sem
+/// pane ativo; se a aba ou o workspace ativo sumiu, o que fica no lugar
+/// também vem sem pane ativo. Nenhum terminal ganha o teclado sozinho no
+/// meio da digitação: o dono clica. Fora do que tem o foco, vale o que veio
+/// do registro.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn keep_focus(next: &mut Layout, old: &Layout) {
+    let focused = old.focused_pane();
+    let exists =
+        |next: &Layout, id: Option<WorkspaceId>| id.is_some_and(|id| next.session(id).is_some());
+    if exists(next, old.active_session) {
+        next.active_session = old.active_session;
+    } else if !exists(next, next.active_session) {
+        next.active_session = next.sessions.first().map(|s| s.id);
+    }
+    for ws in next.sessions.iter_mut() {
+        let Some(before) = old.session(ws.id) else {
+            continue;
+        };
+        if before
+            .active_tab
+            .is_some_and(|id| ws.tabs.iter().any(|t| t.id == id))
+        {
+            ws.active_tab = before.active_tab;
+        }
+        for tab in ws.tabs.iter_mut() {
+            let Some(was) = before.tabs.iter().find(|t| t.id == tab.id) else {
+                continue;
+            };
+            let alive = |p: &PaneId| tab.root.as_ref().is_some_and(|r| r.is_leaf(*p));
+            if was.active_pane.is_some_and(|p| alive(&p)) {
+                tab.active_pane = was.active_pane;
+            }
+        }
+    }
+    // Se o pane com o teclado agora seria outro (o focado sumiu, ou a aba
+    // ou o workspace dele), nenhum fica com o teclado.
+    if next.focused_pane().is_some_and(|now| Some(now) != focused) {
+        let place = next
+            .active_session
+            .and_then(|id| next.sessions.iter().position(|s| s.id == id));
+        if let Some(ws) = place.map(|i| &mut next.sessions[i]) {
+            let active = ws.active_tab;
+            if let Some(tab) = ws.tabs.iter_mut().find(|t| Some(t.id) == active) {
+                tab.active_pane = None;
+            }
         }
     }
 }
@@ -664,8 +727,256 @@ impl LayoutManager {
             (RegistryBase::Version(version), Some(layout))
         };
         self.target
-            .attach(Box::new(target::DaemonRegistry::new(client, base)?));
+            .attach(Arc::new(target::DaemonRegistry::new(client, base)?));
         Ok(from)
+    }
+
+    /// S2b-2: relê o registro do daemon e põe na tela o que outro cliente
+    /// (outra instância, a CLI) mudou. `told` é a versão do aviso: se não é
+    /// mais nova que a que a tela tem (a gravação deste próprio app, ou um
+    /// aviso atrasado), nada a fazer — nem o `Get`. `known`: as sessões que
+    /// este app tem. `true` quando a tela mudou. As regras estão em
+    /// [`Self::apply_registry`].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn refresh_from_daemon_registry(
+        &self,
+        told: Option<crate::daemon::protocol::RegistryVersion>,
+        known: &HashSet<SessionId>,
+    ) -> Result<bool, String> {
+        match self.fetch_registry(told)? {
+            Some(fetched) => self.apply_registry(fetched, known),
+            None => Ok(false),
+        }
+    }
+
+    /// A metade de fora do lock da releitura: o `Get` e a lista de PTYs que
+    /// o daemon segura. O layout que vem do daemon é entrada não confiável:
+    /// passa pelo teto de profundidade e pela validação do crate aqui, e
+    /// pelas linhas e poda do boot no [`Self::apply_registry`].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn fetch_registry(
+        &self,
+        told: Option<crate::daemon::protocol::RegistryVersion>,
+    ) -> Result<Option<target::Fetched>, String> {
+        use crate::daemon::client::RegistryBase;
+        let Some(daemon) = self.target.daemon() else {
+            return Ok(None);
+        };
+        let seen = daemon.base();
+        if told.is_some_and(|v| !target::is_news(v, seen)) {
+            return Ok(None);
+        }
+        let (version, layout) = daemon.reread()?;
+        if RegistryBase::Version(version) == seen {
+            return Ok(None);
+        }
+        let depth = layout.max_pane_depth();
+        if depth > tyba_registry::tree::MAX_PANE_DEPTH {
+            return Err(RegistryError::TreeTooDeep(depth).public_message());
+        }
+        layout.validate().map_err(|e| e.public_message())?;
+        // Os PTYs que o daemon segura, de qualquer instância: pane de um
+        // deles nunca é podado (gate da S2b-2a).
+        let held = daemon.client().list()?.into_iter().map(|p| p.id).collect();
+        Ok(Some(target::Fetched {
+            daemon,
+            seen,
+            version,
+            layout,
+            held,
+        }))
+    }
+
+    /// Põe na tela o que [`Self::fetch_registry`] trouxe. Nada é gravado: a
+    /// tela só alcança o registro. Regras (gate da S2b-2a):
+    ///
+    /// - **Validação, não reabertura.** Linhas, poda e zoom do boot
+    ///   (`rows_to_workspaces`), sem as regras que só valem ao reabrir: a
+    ///   lateral `agents:` (a rodada segue viva) fica, e o histórico de abas
+    ///   desta tela (que não vai ao registro) também.
+    /// - **Sem poda de pane alheio.** `valid` é o que este app tem mais o
+    ///   que o daemon segura: o pane de outra instância fica no layout e
+    ///   volta intacto na próxima gravação; a tela mostra "aberto em outra
+    ///   janela". Workspace que a poda deixaria sem aba fica como veio.
+    /// - **O foco desta janela não muda.** Workspace, aba e pane ativos
+    ///   ficam enquanto existem. Se o pane focado sumiu, a aba fica sem pane
+    ///   ativo — nenhum terminal ganha o teclado sozinho; o dono clica.
+    /// - **Mudança local não gravada vence.** Com o arrasto em curso ou a
+    ///   gravação que falhou, não aplica (a próxima gravação que der certo
+    ///   leva a tela inteira, em cima da versão nova). Se a tela gravou entre
+    ///   o `Get` e aqui, também não: o aviso dessa gravação traz a versão.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn apply_registry(
+        &self,
+        fetched: target::Fetched,
+        known: &HashSet<SessionId>,
+    ) -> Result<bool, String> {
+        use crate::daemon::client::RegistryBase;
+        let target::Fetched {
+            daemon,
+            seen,
+            version,
+            layout,
+            held,
+        } = fetched;
+        let valid: HashSet<SessionId> = known.union(&held).copied().collect();
+        let views: Vec<Workspace> = layout
+            .sessions
+            .iter()
+            .map(|s| view::workspace(s, Default::default()))
+            .collect();
+        let mut workspaces = rows_to_workspaces_with(&workspaces_to_rows(&views), &valid, false);
+        for ws in workspaces.iter_mut().filter(|w| w.tabs.is_empty()) {
+            let Some(raw) = views.iter().find(|v| v.id == ws.id && !v.tabs.is_empty()) else {
+                continue;
+            };
+            let mut all = valid.clone();
+            all.extend(layout.session(ws.id).map(|s| s.ptys()).unwrap_or_default());
+            all.extend(
+                raw.tabs
+                    .iter()
+                    .filter_map(|t| t.view.as_deref().and_then(content_view_session)),
+            );
+            let whole = rows_to_workspaces_with(
+                &workspaces_to_rows(std::slice::from_ref(raw)),
+                &all,
+                false,
+            );
+            if let Some(whole) = whole.into_iter().next() {
+                *ws = whole;
+            }
+        }
+        arrange::restore_zoom(
+            &mut workspaces,
+            Some(arrange::zoomed_panes_json(&layout).as_str()),
+        );
+
+        let mut extras = self.extras.write();
+        let still = self
+            .target
+            .daemon()
+            .is_some_and(|now| Arc::ptr_eq(&now, &daemon));
+        if !still || daemon.base() != seen {
+            return Ok(false);
+        }
+        if extras.unsaved {
+            eprintln!(
+                "[tyba] o registro do daemon mudou por fora; a tela tem mudança não gravada e fica como está"
+            );
+            return Ok(false);
+        }
+        let old = self.read(Layout::clone);
+        let mut screens = HashMap::new();
+        let mut arrived = Vec::new();
+        let mut sessions = Vec::with_capacity(workspaces.len());
+        for ws in workspaces {
+            let (session, fresh) = view::session(ws);
+            let kept = extras.screens.get(&session.id).cloned();
+            screens.insert(session.id, kept.unwrap_or(fresh));
+            if old.session(session.id).is_none() {
+                arrived.push(session.id);
+            }
+            sessions.push(session);
+        }
+        let mut next = Layout {
+            sessions,
+            active_session: layout.active_session,
+        };
+        keep_focus(&mut next, &old);
+        next.carry_history_from(&old);
+        drop_stale_diff_views(&mut next);
+        self.mutate_locked(&mut extras, false, |l, x| {
+            *l = next;
+            x.screens = screens;
+            x.foreign.extend(arrived);
+            arrange::remember_zoom_leaves(l, x);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        daemon.set_base(RegistryBase::Version(version));
+        Ok(true)
+    }
+
+    /// S2b-2: ouve os avisos do registro do daemon numa thread e, a cada
+    /// mudança de outro cliente, relê e põe na tela
+    /// ([`Self::refresh_from_daemon_registry`]); `changed` avisa quem emite
+    /// o layout ao webview. Os avisos acumulados viram uma releitura só, da
+    /// versão mais nova. A conexão do aviso que cai é reaberta (com espera
+    /// crescente, que só volta ao começo depois de uma conexão que durou) e,
+    /// ao voltar, relê uma vez — o que mudou enquanto ela estava fora entra
+    /// aí. Acaba quando o registro sai ou o `LayoutManager` some.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn watch_daemon_registry(
+        self: &Arc<Self>,
+        known: impl Fn() -> HashSet<SessionId> + Send + 'static,
+        changed: impl Fn() + Send + 'static,
+    ) {
+        self.watch_registry_with(|daemon| daemon.client().registry_watch(), known, changed);
+    }
+
+    /// [`Self::watch_daemon_registry`] com quem abre a inscrição (`open`):
+    /// os testes trocam a conexão.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn watch_registry_with(
+        self: &Arc<Self>,
+        open: impl Fn(&target::DaemonRegistry) -> Result<crate::daemon::client::RegistryWatch, String>
+            + Send
+            + 'static,
+        known: impl Fn() -> HashSet<SessionId> + Send + 'static,
+        changed: impl Fn() + Send + 'static,
+    ) {
+        let me = Arc::downgrade(self);
+        let refresh = move |told| {
+            let Some(me) = me.upgrade() else {
+                return false;
+            };
+            match me.refresh_from_daemon_registry(told, &known()) {
+                Ok(true) => changed(),
+                Ok(false) => {}
+                Err(e) => eprintln!("[tyba] registro do daemon não releu ({e})"),
+            }
+            me.target.daemon().is_some()
+        };
+        let me = Arc::downgrade(self);
+        let _ = std::thread::Builder::new()
+            .name("tyba-layout-registry-watch".into())
+            .spawn(move || {
+                let mut wait = target::FIRST_WAIT;
+                let mut told_failure = false;
+                loop {
+                    let Some(daemon) = me.upgrade().and_then(|me| me.target.daemon()) else {
+                        return;
+                    };
+                    let opened = open(&daemon);
+                    drop(daemon);
+                    match opened {
+                        Ok(watch) => {
+                            let since = std::time::Instant::now();
+                            told_failure = false;
+                            if !refresh(None) {
+                                return;
+                            }
+                            while let Some(version) = watch.next() {
+                                if !refresh(Some(version)) {
+                                    return;
+                                }
+                            }
+                            wait = target::next_wait(wait, Some(since.elapsed()));
+                            eprintln!("[tyba] avisos do registro do daemon caíram; reabrindo");
+                        }
+                        Err(e) => {
+                            wait = target::next_wait(wait, None);
+                            if !told_failure {
+                                eprintln!(
+                                    "[tyba] avisos do registro do daemon indisponíveis ({e})"
+                                );
+                                told_failure = true;
+                            }
+                        }
+                    }
+                    std::thread::sleep(wait);
+                }
+            });
     }
 
     /// Muda o layout e as coisas do app em volta dele, e grava. `f` trabalha
@@ -693,6 +1004,16 @@ impl LayoutManager {
         f: impl FnOnce(&mut Layout, &mut Extras) -> Result<R, LayoutError>,
     ) -> Result<R, LayoutError> {
         let mut extras = self.extras.write();
+        self.mutate_locked(&mut extras, save, f)
+    }
+
+    /// [`Self::mutate_inner`] com o lock de `extras` já na mão.
+    fn mutate_locked<R>(
+        &self,
+        extras: &mut Extras,
+        save: bool,
+        f: impl FnOnce(&mut Layout, &mut Extras) -> Result<R, LayoutError>,
+    ) -> Result<R, LayoutError> {
         let mut staged = extras.clone();
         let mut applied = false;
         let run = |layout: &mut Layout| -> Result<R, LayoutError> {
@@ -700,6 +1021,7 @@ impl LayoutManager {
             arrange::normalize_zoom(layout, &mut staged);
             arrange::track_focus(layout, &mut staged);
             staged.screens.retain(|id, _| layout.session(*id).is_some());
+            staged.foreign.retain(|id| layout.session(*id).is_some());
             staged.known.extend(layout.sessions.iter().map(|s| s.id));
             applied = true;
             Ok(out)
@@ -714,19 +1036,58 @@ impl LayoutManager {
         };
         if applied {
             *extras = staged;
+            if save {
+                extras.unsaved = result.is_err();
+            }
         }
         let out = result?;
         if save {
-            self.save_file_screens(&extras)?;
+            self.save_file_screens(extras)?;
         }
         Ok(out)
     }
 
-    /// Grava o layout como está (depois de um [`Self::mutate_unsaved`]).
-    fn persist(&self) -> Result<(), LayoutError> {
-        let extras = self.extras.write();
-        self.registry.save()?;
-        self.save_file_screens(&extras)
+    /// Muda sem gravar e, se `changed(&saída)`, grava — com o lock de
+    /// `extras` na mão do começo ao fim: a releitura do registro (que toma o
+    /// mesmo lock) nunca entra entre a mudança e a gravação e a apaga (gate
+    /// da S2b-2a). Para quem só sabe depois se mudou algo.
+    fn mutate_saving_if<R>(
+        &self,
+        f: impl FnOnce(&mut Layout, &mut Extras) -> Result<R, LayoutError>,
+        changed: impl FnOnce(&R) -> bool,
+    ) -> Result<R, LayoutError> {
+        let mut extras = self.extras.write();
+        let out = self.mutate_locked(&mut extras, false, f)?;
+        if changed(&out) {
+            self.persist_locked(&mut extras)?;
+        }
+        Ok(out)
+    }
+
+    /// O arrasto do divisor: sem `commit`, a memória muda e não grava — e
+    /// fica marcada como não gravada até o `commit` (a releitura não a
+    /// sobrescreve no meio do arrasto).
+    fn mutate_drag<R>(
+        &self,
+        commit: bool,
+        f: impl FnOnce(&mut Layout, &mut Extras) -> Result<R, LayoutError>,
+    ) -> Result<R, LayoutError> {
+        let mut extras = self.extras.write();
+        let out = self.mutate_locked(&mut extras, commit, f)?;
+        if !commit {
+            extras.unsaved = true;
+        }
+        Ok(out)
+    }
+
+    /// Grava o layout como está, com o lock de `extras` já na mão.
+    fn persist_locked(&self, extras: &mut Extras) -> Result<(), LayoutError> {
+        if let Err(e) = self.registry.save() {
+            extras.unsaved = true;
+            return Err(e.into());
+        }
+        extras.unsaved = false;
+        self.save_file_screens(extras)
     }
 
     /// Mescla com o que está gravado: a entrada de um workspace que esta
@@ -740,10 +1101,17 @@ impl LayoutManager {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         if self.target.attached() || !self.migrated_to_daemon() {
-            saved.retain(|id, _| Uuid::parse_str(id).is_ok_and(|id| !extras.known.contains(&id)));
+            saved.retain(|id, _| {
+                Uuid::parse_str(id)
+                    .is_ok_and(|id| !extras.known.contains(&id) || extras.foreign.contains(&id))
+            });
         }
         let json = self.registry.read(|layout| {
-            for s in &layout.sessions {
+            for s in layout
+                .sessions
+                .iter()
+                .filter(|s| !extras.foreign.contains(&s.id))
+            {
                 let files = extras
                     .screens
                     .get(&s.id)
@@ -889,6 +1257,9 @@ impl LayoutManager {
                 sessions,
                 active_session: active,
             };
+            // O painel de diff salvo com o foco em outra sessão (gate da
+            // S2b-2a): a mesma conferência de toda mutação.
+            drop_stale_diff_views(layout);
             *extras = Extras {
                 screens,
                 ..Extras::default()
@@ -1163,7 +1534,7 @@ impl LayoutManager {
         ratio: f64,
         commit: bool,
     ) -> Result<(), LayoutError> {
-        self.mutate_inner(commit, |layout, _| Ok(layout.set_split_ratio(pane, ratio)?))
+        self.mutate_drag(commit, |layout, _| Ok(layout.set_split_ratio(pane, ratio)?))
     }
 
     /// Abre (ou foca) o painel lateral do workspace que contém a sessão.
@@ -1238,21 +1609,20 @@ impl LayoutManager {
         session: SessionId,
         view: &str,
     ) -> Result<bool, LayoutError> {
-        let changed = self.mutate_unsaved(|layout, _| {
-            let Some((ws_id, tab_id, _)) = layout.locate_pty(session) else {
-                return Ok(false);
-            };
-            let ws = session_mut(layout, ws_id)?;
-            if ws.active_tab != Some(tab_id) || ws.side_view.is_some() {
-                return Ok(false);
-            }
-            ws.side_view = Some(view.to_string());
-            Ok(true)
-        })?;
-        if changed {
-            self.persist()?;
-        }
-        Ok(changed)
+        self.mutate_saving_if(
+            |layout, _| {
+                let Some((ws_id, tab_id, _)) = layout.locate_pty(session) else {
+                    return Ok(false);
+                };
+                let ws = session_mut(layout, ws_id)?;
+                if ws.active_tab != Some(tab_id) || ws.side_view.is_some() {
+                    return Ok(false);
+                }
+                ws.side_view = Some(view.to_string());
+                Ok(true)
+            },
+            |changed| *changed,
+        )
     }
 
     /// Sessões com o detalhe de subagente (`agents:<sessão>`) aberto na lateral.
@@ -1270,22 +1640,21 @@ impl LayoutManager {
     /// Fecha o painel lateral que ainda é `view` (o dono pode ter trocado por
     /// outro, e esse fica). `true` se fechou.
     pub fn close_side_view_if(&self, view: &str) -> Result<bool, LayoutError> {
-        let changed = self.mutate_unsaved(|layout, _| {
-            let Some(ws) = layout
-                .sessions
-                .iter_mut()
-                .find(|w| w.side_view.as_deref() == Some(view))
-            else {
-                return Ok(false);
-            };
-            ws.side_view = None;
-            ws.side_expanded = false;
-            Ok(true)
-        })?;
-        if changed {
-            self.persist()?;
-        }
-        Ok(changed)
+        self.mutate_saving_if(
+            |layout, _| {
+                let Some(ws) = layout
+                    .sessions
+                    .iter_mut()
+                    .find(|w| w.side_view.as_deref() == Some(view))
+                else {
+                    return Ok(false);
+                };
+                ws.side_view = None;
+                ws.side_expanded = false;
+                Ok(true)
+            },
+            |changed| *changed,
+        )
     }
 
     pub fn set_side_view_expanded(
@@ -1305,7 +1674,7 @@ impl LayoutManager {
         ratio: f64,
         commit: bool,
     ) -> Result<(), LayoutError> {
-        self.mutate_inner(commit, |layout, _| {
+        self.mutate_drag(commit, |layout, _| {
             session_mut(layout, workspace)?.side_ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
             Ok(())
         })
@@ -1315,48 +1684,48 @@ impl LayoutManager {
         while let Some(pane) = self.pane_of_session(session) {
             self.close_pane(pane)?;
         }
-        let changed = self.mutate_unsaved(|layout, extras| {
-            let mut changed = false;
-            // Todo painel de sessão (diff, arquivos, agentes, túneis, git,
-            // docker) referencia a sessão; sem ela vira casca órfã.
-            for ws in layout.sessions.iter_mut() {
-                if ws.side_view.as_deref().and_then(side_view_session) == Some(session) {
-                    ws.side_view = None;
-                    ws.side_expanded = false;
+        self.mutate_saving_if(
+            |layout, extras| {
+                let mut changed = false;
+                // Todo painel de sessão (diff, arquivos, agentes, túneis, git,
+                // docker) referencia a sessão; sem ela vira casca órfã.
+                for ws in layout.sessions.iter_mut() {
+                    if ws.side_view.as_deref().and_then(side_view_session) == Some(session) {
+                        ws.side_view = None;
+                        ws.side_expanded = false;
+                        changed = true;
+                    }
+                }
+                // Abas de editor da sessão: a raiz de arquivos e o LSP eram dela.
+                for screens in extras.screens.values_mut() {
+                    screens
+                        .files
+                        .retain(|view| screen_file_session(view) != Some(session));
+                }
+                let dead_tabs: Vec<TabId> = layout
+                    .sessions
+                    .iter()
+                    .flat_map(|w| w.tabs.iter())
+                    .filter(|t| t.view.as_deref().and_then(content_view_session) == Some(session))
+                    .map(|t| t.id)
+                    .collect();
+                for tab in dead_tabs {
+                    layout.close_tab(tab)?;
                     changed = true;
                 }
-            }
-            // Abas de editor da sessão: a raiz de arquivos e o LSP eram dela.
-            for screens in extras.screens.values_mut() {
-                screens
-                    .files
-                    .retain(|view| screen_file_session(view) != Some(session));
-            }
-            let dead_tabs: Vec<TabId> = layout
-                .sessions
-                .iter()
-                .flat_map(|w| w.tabs.iter())
-                .filter(|t| t.view.as_deref().and_then(content_view_session) == Some(session))
-                .map(|t| t.id)
-                .collect();
-            for tab in dead_tabs {
-                layout.close_tab(tab)?;
-                changed = true;
-            }
-            // Workspace que ficou (ou já estava) sem aba some.
-            while let Some(empty) = layout
-                .sessions
-                .iter()
-                .find(|w| w.tabs.is_empty())
-                .map(|w| w.id)
-            {
-                layout.close_session(empty)?;
-            }
-            Ok(changed)
-        })?;
-        if changed {
-            self.persist()?;
-        }
+                // Workspace que ficou (ou já estava) sem aba some.
+                while let Some(empty) = layout
+                    .sessions
+                    .iter()
+                    .find(|w| w.tabs.is_empty())
+                    .map(|w| w.id)
+                {
+                    layout.close_session(empty)?;
+                }
+                Ok(changed)
+            },
+            |changed| *changed,
+        )?;
         Ok(())
     }
 
@@ -1378,15 +1747,14 @@ impl LayoutManager {
     /// ⌘[ — volta para a aba usada antes da atual no workspace ativo. `false`
     /// quando não há para onde voltar.
     pub fn back_tab(&self) -> Result<bool, LayoutError> {
-        let moved = self.mutate_unsaved(|layout, _| {
-            let moved = layout.back_tab()?;
-            drop_stale_diff_views(layout);
-            Ok(moved)
-        })?;
-        if moved {
-            self.persist()?;
-        }
-        Ok(moved)
+        self.mutate_saving_if(
+            |layout, _| {
+                let moved = layout.back_tab()?;
+                drop_stale_diff_views(layout);
+                Ok(moved)
+            },
+            |moved| *moved,
+        )
     }
 
     /// Sessão em foco no workspace ativo (pane ativo ou dona da aba de editor).
@@ -1460,13 +1828,16 @@ impl LayoutManager {
         workspace: WorkspaceId,
         f: impl FnOnce(&mut screens::Screens) -> R,
     ) -> Result<R, LayoutError> {
-        let out = self.mutate_unsaved(|layout, extras| {
+        let mut extras = self.extras.write();
+        let out = self.mutate_locked(&mut extras, false, |layout, extras| {
             if layout.session(workspace).is_none() {
                 return Err(LayoutError::WorkspaceNotFound(workspace));
             }
+            // Mexeu nas telas aqui: a entrada gravada passa a ser desta
+            // execução.
+            extras.foreign.remove(&workspace);
             Ok(f(extras.screens.entry(workspace).or_default()))
         })?;
-        let extras = self.extras.read();
         self.save_file_screens(&extras)?;
         Ok(out)
     }
@@ -1747,6 +2118,18 @@ fn on_retired_dashboard(rows: &LayoutRows, active: Option<WorkspaceId>) -> bool 
 }
 
 pub fn rows_to_workspaces(rows: &LayoutRows, valid: &HashSet<SessionId>) -> Vec<Workspace> {
+    rows_to_workspaces_with(rows, valid, true)
+}
+
+/// [`rows_to_workspaces`]; `reopen` liga as regras que só valem ao reabrir
+/// o app (o detalhe do subagente, que é da rodada, não volta). A releitura
+/// do registro (gate da S2b-2a) passa só pela validação e pelas migrações
+/// de formato antigo: a rodada continua viva.
+fn rows_to_workspaces_with(
+    rows: &LayoutRows,
+    valid: &HashSet<SessionId>,
+    reopen: bool,
+) -> Vec<Workspace> {
     let mut ws_rows: Vec<&WorkspaceRow> = rows.workspaces.iter().collect();
     ws_rows.sort_by_key(|w| w.position);
     ws_rows
@@ -1800,7 +2183,7 @@ pub fn rows_to_workspaces(rows: &LayoutRows, valid: &HashSet<SessionId>) -> Vec<
             // O detalhe do subagente é da rodada: ao reabrir não há rodada nem
             // foco no tracker, e ele voltaria vazio para sempre.
             let side_view = side_view.filter(|view| {
-                !view.starts_with(VIEW_AGENTS_PREFIX)
+                !(reopen && view.starts_with(VIEW_AGENTS_PREFIX))
                     && side_view_session(view).is_none_or(|s| valid.contains(&s))
             });
             Some(Workspace {
