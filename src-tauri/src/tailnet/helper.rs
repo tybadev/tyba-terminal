@@ -2,10 +2,13 @@
 //!
 //! - **Integridade:** o sha256 vem compilado no app (`TYBA_TAILNET_SHA256`,
 //!   posto pelo build do release no T8, como o `tyba-ptyd` do R1). O arquivo
-//!   ao lado do executável é só a fonte dos bytes. Arquivo e pasta têm de ser
-//!   do usuário (ou root) e sem escrita de grupo/outros: assim, trocar o
-//!   binário entre a conferência e o `exec` pede o próprio uid ou root, que já
-//!   ganham de qualquer jeito. Divergiu → não executa.
+//!   ao lado do executável é só a fonte dos bytes. Arquivo e a pasta **pai**
+//!   têm de ser do usuário (ou root) e sem escrita de grupo/outros; os
+//!   ancestrais acima dela não são conferidos. Divergiu → não executa.
+//!   Limite conhecido: o hash é do arquivo lido, e o `exec` é **pelo
+//!   caminho**, então sobra uma janela entre a conferência e o `exec` para
+//!   quem puder trocar o arquivo ou um ancestral. Executar pelo descritor
+//!   conferido (`fexecve` no Linux) e conferir os ancestrais ficam para o T8.
 //! - **Spawn** pela trait `Sandbox` (princípio 2; passthrough), com o
 //!   socketpair de controle no stdin, **env vazio** e grupo de processo próprio
 //!   (`killpg` ao parar, princípio 9).
@@ -118,9 +121,8 @@ pub struct Killer(Arc<Mutex<Option<Child>>>);
 impl Killer {
     pub fn kill(&self) {
         if let Some(child) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            // SAFETY: o filho ainda não foi colhido (está no Option), então o
-            // grupo dele é o nosso.
-            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            // O filho ainda não foi colhido (está no Option): pid e grupo são dele.
+            kill_group(child.id() as libc::pid_t);
         }
     }
 }
@@ -136,8 +138,17 @@ impl Helper {
         Killer(self.child.clone())
     }
 
-    /// Espera o processo sair por até `grace` (sem colher), depois `killpg`
-    /// no grupo inteiro e colhe. Devolve o código de saída (`None` = sinal).
+    /// Um filho qualquer no papel do auxiliar (testes do ciclo do nó).
+    #[cfg(test)]
+    pub(super) fn from_child(child: Child) -> Helper {
+        Helper {
+            child: Arc::new(Mutex::new(Some(child))),
+        }
+    }
+
+    /// Espera o processo sair por até `grace` (sem colher), depois `SIGKILL`
+    /// no grupo inteiro e colhe com prazo. Devolve o código de saída (`None` =
+    /// sinal, ou já parado). Idempotente.
     pub fn stop(&self, grace: Duration) -> Option<i32> {
         let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let mut child = slot.take()?;
@@ -146,9 +157,50 @@ impl Helper {
         while Instant::now() < deadline && !exited(pid) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        // SAFETY: ainda não colhido: o grupo é o do filho.
-        unsafe { libc::killpg(pid, libc::SIGKILL) };
-        child.wait().ok()?.code()
+        kill_group(pid);
+        reap(&mut child, REAP_TIMEOUT)
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        self.stop(Duration::ZERO);
+    }
+}
+
+/// Prazo para colher depois do `SIGKILL` antes de insistir pelo pid.
+const REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `SIGKILL` no grupo do filho ainda não colhido. ESRCH = o filho trocou de
+/// grupo (e o grupo dele ficou vazio): sinal direto no pid, que segue nosso
+/// enquanto não colhido.
+fn kill_group(pid: libc::pid_t) {
+    // SAFETY: ainda não colhido: o pid (e o grupo, se existir) é do filho.
+    unsafe {
+        if libc::killpg(pid, libc::SIGKILL) != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// Colhe com prazo; estourando, `SIGKILL` pelo pid e colhe (bloqueia, mas
+/// depois do `SIGKILL` o kernel termina o processo).
+fn reap(child: &mut Child, timeout: Duration) -> Option<i32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.code(),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            // SAFETY: ainda não colhido.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+            return child.wait().ok()?.code();
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -250,25 +302,31 @@ fn spec(binary: &Path, state: &Path) -> crate::sandbox::SandboxSpec {
     }
 }
 
-/// O motivo do `Failed` pelo código de saída do auxiliar (README).
-pub fn exit_reason(code: Option<i32>) -> &'static str {
-    match code {
-        Some(0) => "exited",
-        Some(1) => "protocol",
-        Some(2) => "usage",
-        Some(3) => "state_dir",
-        Some(4) => "control_channel",
-        Some(5) => "build",
-        Some(6) => "ts_env",
-        Some(_) => "exited",
-        None => "killed",
-    }
+/// O motivo do `Failed` pelo código de saída do auxiliar (README). Os códigos
+/// 2–6 são de antes do `hello` (argumentos, pasta, canal, build, env); depois
+/// dele o auxiliar só sai com 0 ou 1, e outro código é queda (o runtime do Go
+/// sai com 2 num panic): vira `exited:<código>`.
+pub fn exit_reason(code: Option<i32>, after_hello: bool) -> String {
+    let word = match (code, after_hello) {
+        (None, _) => "killed",
+        (Some(0), _) => "exited",
+        (Some(1), _) => "protocol",
+        (Some(c), true) => return format!("exited:{c}"),
+        (Some(2), false) => "usage",
+        (Some(3), false) => "state_dir",
+        (Some(4), false) => "control_channel",
+        (Some(5), false) => "build",
+        (Some(6), false) => "ts_env",
+        (Some(c), false) => return format!("exited:{c}"),
+    };
+    word.to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
 
     #[test]
     fn compiled_hash_format_is_strict() {
@@ -333,9 +391,54 @@ mod tests {
 
     #[test]
     fn exit_codes_map_to_reasons() {
-        assert_eq!(exit_reason(Some(6)), "ts_env");
-        assert_eq!(exit_reason(Some(3)), "state_dir");
-        assert_eq!(exit_reason(None), "killed");
+        assert_eq!(exit_reason(Some(6), false), "ts_env");
+        assert_eq!(exit_reason(Some(3), false), "state_dir");
+        assert_eq!(exit_reason(Some(2), false), "usage");
+        assert_eq!(exit_reason(None, false), "killed");
+        // Depois do `hello`, 2 é o panic do Go, não argumento errado.
+        assert_eq!(exit_reason(Some(2), true), "exited:2");
+        assert_eq!(exit_reason(Some(6), true), "exited:6");
+        assert_eq!(exit_reason(Some(1), true), "protocol");
+        assert_eq!(exit_reason(Some(0), true), "exited");
+    }
+
+    fn gone(pid: i32) -> bool {
+        // SAFETY: só pergunta se o pid existe.
+        unsafe { libc::kill(pid, 0) != 0 }
+    }
+
+    #[test]
+    fn drop_kills_and_reaps() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 60"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        drop(Helper::from_child(child));
+        assert!(gone(pid), "o Drop colhe: nem zumbi sobra");
+    }
+
+    /// O filho sai do próprio grupo: `killpg` dá ESRCH e o sinal vai pelo pid.
+    #[test]
+    fn stop_kills_by_pid_when_the_child_left_its_group() {
+        let child = Command::new("perl")
+            .args(["-e", "setpgrp(0, getpgrp(getppid())) or die; sleep 60"])
+            .process_group(0)
+            .spawn()
+            .expect("perl");
+        let pid = child.id() as i32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: só consulta.
+        while unsafe { libc::getpgid(pid) } == pid {
+            assert!(Instant::now() < deadline, "o filho não trocou de grupo");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let h = Helper::from_child(child);
+        let t = Instant::now();
+        assert_eq!(h.stop(Duration::ZERO), None);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(gone(pid));
     }
 
     /// Um "auxiliar" de shell: confere env vazio, stdin socket, e o grupo

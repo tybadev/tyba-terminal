@@ -50,7 +50,7 @@ Ordem das checagens: build (5), env (6), argumentos (2), canal de controle (4), 
 
 - A pasta é do core. Ela tem de ser caminho absoluto e limpo (sem `..` nem `/` no fim), pasta de verdade (não symlink), modo `0700` e do próprio uid. Fora disso sai com código 3. O `umask` é `077`, e o `tsnet` grava ali só o `tailscaled.state` (0600).
 - O **stdin tem de ser uma ponta de um `socketpair(AF_UNIX, SOCK_STREAM)`** criado pelo core. Terminal, pipe ou arquivo são recusados (código 4), então rodar à mão não faz nada.
-- Códigos de saída: 0 (fim normal: o core fechou o canal, com EOF ou `ECONNRESET`, ou `logout`), 1 (erro fatal de protocolo), 2 (uso), 3 (pasta), 4 (canal de controle), 5 (build com alguma feature que devia sair por tag), 6 (`TS_*`/`TSNET_*` no env).
+- Códigos de saída: 0 (fim normal: o core fechou o canal, com EOF ou `ECONNRESET`, ou `logout`), 1 (erro fatal de protocolo), 2 (uso), 3 (pasta), 4 (canal de controle), 5 (build com alguma feature que devia sair por tag), 6 (`TS_*`/`TSNET_*` no env). Depois do `hello` só sai 0 ou 1; outro código (o runtime do Go sai com 2 num panic) o core trata como queda (`exited:<código>`), não como uso.
 
 ## Transporte: por que socketpair herdado com SCM_RIGHTS
 
@@ -61,6 +61,8 @@ Assim não existe listener local de nenhum tipo, nem caminho no disco, nem token
 ## Protocolo (versão 1)
 
 Quadro: 4 bytes de tamanho big-endian, depois JSON, no máximo **16 KiB**. Tamanho 0, JSON inválido, campo desconhecido, chave repetida, chave com caixa diferente (`"OP"`, `"Proto"`: o `encoding/json` casaria sem caixa), sobra depois do objeto ou `id` 0 dão `bad_frame`. Acima do máximo dá `frame_too_large`. Erro fatal manda a resposta (com `id` 0 se o pedido não deu para ler) e fecha o canal.
+
+O contrato fica amarrado nos dois lados por `testdata/proto_v1_golden.json`, com um exemplo de cada resposta e evento: o teste do Go (`golden_test.go`) prova que o servidor produz exatamente aqueles quadros e que todo campo dos tipos aparece lá; o do Rust (`proto.rs`), que o cliente aceita cada um. Campo novo num lado só quebra o teste.
 
 Pedidos do core, sempre com `id` ≥ 1:
 
@@ -88,7 +90,7 @@ Erros não fatais: `unknown_op`, `bad_args`, `not_up`, `already_up`, `already_li
 ### Contrato do descritor (para o T2)
 
 - Quadro com `fd: true` leva exatamente um descritor no `SCM_RIGHTS` do seu primeiro byte. O core lê com `recvmsg` sempre e casa os descritores, em ordem, com os quadros marcados.
-- **`MSG_CTRUNC`** no `recvmsg`, descritor sem quadro `fd: true`, ou quadro `fd: true` sem descritor pendente é **fatal**: o core mata o auxiliar (o casamento quadro↔fd não dá mais para confiar).
+- **`MSG_CTRUNC`** no `recvmsg`, descritor sem quadro `fd: true`, ou quadro `fd: true` sem descritor pendente é **fatal**: o core mata o auxiliar (o casamento quadro↔fd não dá mais para confiar). Com `MSG_CTRUNC` o core lê o controle só até o `msg_controllen` devolvido (no macOS o `cmsg_len` continua dizendo o tamanho original) e fecha só os descritores inteiros ali dentro; os que o macOS instalou e não couberam não são recuperáveis (o número deles se perdeu) e vazam no core; o fatal mata o auxiliar, então não chega mais nenhum.
 - **CLOEXEC** no descritor recebido: `MSG_CMSG_CLOEXEC` no Linux; no macOS (sem a flag) `fcntl(F_SETFD, FD_CLOEXEC)` logo depois do `recvmsg`. A ponta do core do socketpair de controle também é CLOEXEC, e a ponta do filho é fechada no core logo depois do spawn (senão o EOF nunca chega quando o core morre).
 - O core lê o canal **o tempo todo**, com um leitor dedicado, e não só quando espera resposta: eventos `incoming` chegam sem pedido. No macOS o buffer de um socket Unix é de 8 KiB; parar de ler trava as escritas do auxiliar.
 - **Fechar é fechar.** Não existe half-close: quando o core fecha (ou faz `shutdown`) a sua ponta, o auxiliar fecha a conexão do tailnet inteira e a vaga volta. O mesmo vale quando o par do tailnet fecha. Para encerrar uma direção e continuar lendo a outra, o protocolo de cima (T3) resolve.

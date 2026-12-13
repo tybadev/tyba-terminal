@@ -6,6 +6,11 @@
 //! O que vem do auxiliar é lido estrito (`deny_unknown_fields`): o binário é
 //! nosso e conferido por hash, então um campo estranho é sinal de versão
 //! errada ou de canal quebrado, e o cliente trata como fatal.
+//!
+//! O contrato fica amarrado nos dois lados por
+//! `src-tauri/tailnet/testdata/proto_v1_golden.json`: o teste do Go prova que
+//! o servidor produz exatamente aqueles quadros (e que todo campo dos tipos
+//! dele aparece lá); o daqui, que o cliente aceita cada um.
 
 use serde::{Deserialize, Serialize};
 
@@ -242,6 +247,47 @@ mod tests {
             frame(r#"{"event":"incoming","peer":{},"fd":true}"#),
         ] {
             assert_eq!(take_frame(&bad), Err(FrameError::Bad), "{bad:?}");
+        }
+    }
+
+    /// O contrato com o Go: cada quadro do golden (que o teste do Go prova
+    /// ser exatamente o que o servidor produz) é aceito aqui, na forma certa.
+    /// Campo que o Rust recusa (`deny_unknown_fields`) quebra este teste.
+    #[test]
+    fn golden_frames_from_the_go_side_are_accepted() {
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../../tailnet/testdata/proto_v1_golden.json"))
+                .unwrap();
+        let obj = golden.as_object().unwrap();
+        assert_eq!(obj.len(), 2, "só `responses` e `events`");
+        let responses = obj["responses"].as_object().unwrap();
+        let events = obj["events"].as_object().unwrap();
+        assert!(!responses.is_empty() && !events.is_empty());
+        let mut seen_expiry = false;
+        for (name, v) in responses {
+            let f = frame(&v.to_string());
+            let Ok(Some((Incoming::Response(r), used))) = take_frame(&f) else {
+                panic!("{name}: o cliente recusou {v}")
+            };
+            assert_eq!(used, f.len());
+            assert_eq!(u64::from(r.id), v["id"].as_u64().unwrap(), "{name}");
+            assert_eq!(r.fd, v["fd"] == true, "{name}");
+            if let Some(me) = r.status.as_ref().and_then(|s| s.self_.as_ref()) {
+                let info = crate::tailnet::SelfInfo::from_raw(me);
+                assert_eq!(info.user_id, 7, "{name}");
+                if me.key_expiry.is_some() {
+                    assert!(info.key_expiry.is_some(), "{name}: key_expiry RFC 3339");
+                    seen_expiry = true;
+                }
+            }
+        }
+        assert!(seen_expiry, "o golden tem um `self` com `key_expiry`");
+        for (name, v) in events {
+            let f = frame(&v.to_string());
+            let Ok(Some((Incoming::Event(e), _))) = take_frame(&f) else {
+                panic!("{name}: o cliente recusou {v}")
+            };
+            assert!(e.fd, "{name}");
         }
     }
 

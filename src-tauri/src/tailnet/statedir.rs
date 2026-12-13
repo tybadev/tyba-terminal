@@ -12,6 +12,12 @@
 //!   compara antes e depois do `up`. Trocar um componente no meio exige
 //!   escrever numa pasta `0700` do próprio uid — e esse uid já lê as chaves do
 //!   nó (fora do modelo de ameaça, como `~/.ssh`).
+//!
+//! **Um nó por pasta:** [`prepare`] toma `flock(LOCK_EX | LOCK_NB)` no arquivo
+//! [`LOCK_FILE`] dentro da pasta do nó e o [`StateDir`] guarda a trava enquanto
+//! vive (o `Session` o guarda enquanto o auxiliar vive). Um segundo nó na
+//! mesma pasta — outra instância do app — recebe `busy` em vez de dois
+//! `tsnet` escrevendo o mesmo `tailscaled.state`.
 
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -21,12 +27,17 @@ use rustix::fs::{self as rfs, Mode, OFlags};
 /// Os componentes abaixo da base, em ordem.
 const COMPONENTS: [&str; 2] = ["tailnet", "node"];
 
+/// A trava exclusiva do nó, dentro da pasta dele.
+pub const LOCK_FILE: &str = "tyba.lock";
+
 #[derive(Debug)]
 pub struct StateDir {
     path: PathBuf,
     id: (u64, u64),
     // Mantém a pasta conferida aberta enquanto o nó vive.
     _fd: OwnedFd,
+    // O `flock` exclusivo; solto quando o descritor fecha.
+    _lock: OwnedFd,
 }
 
 impl StateDir {
@@ -55,11 +66,36 @@ impl StateDir {
 pub fn prepare(base: &Path) -> Result<StateDir, String> {
     let base = std::fs::canonicalize(base).map_err(|_| "state_base".to_string())?;
     let (fd, id) = walk(&base, true)?;
+    let lock = lock(&fd)?;
     let mut path = base;
     for c in COMPONENTS {
         path.push(c);
     }
-    Ok(StateDir { path, id, _fd: fd })
+    Ok(StateDir {
+        path,
+        id,
+        _fd: fd,
+        _lock: lock,
+    })
+}
+
+/// Abre (ou cria, `0600`) o arquivo de trava pelo descritor da pasta e toma
+/// a trava exclusiva sem esperar. Ocupada → `busy`.
+fn lock(dir: &OwnedFd) -> Result<OwnedFd, String> {
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rfs::openat(dir, LOCK_FILE, flags, Mode::from_raw_mode(0o600))
+        .map_err(|_| "state_dir".to_string())?;
+    let st = rfs::fstat(&fd).map_err(|_| "state_dir".to_string())?;
+    // SAFETY: geteuid não tem pré-condição nem falha.
+    let me = unsafe { libc::geteuid() };
+    if st.st_uid != me || (st.st_mode as u32) & libc::S_IFMT as u32 != libc::S_IFREG as u32 {
+        return Err("state_dir".into());
+    }
+    match rfs::flock(&fd, rfs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(fd),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err("busy".into()),
+        Err(_) => Err("state_dir".into()),
+    }
 }
 
 fn walk(base: &Path, create: bool) -> Result<(OwnedFd, (u64, u64)), String> {
@@ -126,9 +162,35 @@ mod tests {
         assert_eq!(mode(sd.path().parent().unwrap()), 0o700);
         assert_eq!(mode(sd.path()), 0o700);
         sd.verify().unwrap();
-        // De novo, já existente: mesma pasta.
+        // De novo, já existente: mesma pasta (depois de soltar a trava).
+        let id = sd.id;
+        drop(sd);
         let again = prepare(b.path()).unwrap();
-        assert_eq!(again.id, sd.id);
+        assert_eq!(again.id, id);
+    }
+
+    #[test]
+    fn second_node_in_the_same_dir_is_busy_until_the_first_ends() {
+        let b = base();
+        let first = prepare(b.path()).unwrap();
+        assert_eq!(prepare(b.path()).unwrap_err(), "busy");
+        drop(first);
+        let second = prepare(b.path()).unwrap();
+        assert_eq!(
+            mode(&second.path().join(LOCK_FILE)),
+            0o600,
+            "a trava é privada"
+        );
+    }
+
+    #[test]
+    fn lock_file_that_is_a_link_is_refused() {
+        let b = base();
+        drop(prepare(b.path()).unwrap());
+        let node = b.path().join("tailnet/node");
+        std::fs::remove_file(node.join(LOCK_FILE)).unwrap();
+        symlink("/dev/null", node.join(LOCK_FILE)).unwrap();
+        assert_eq!(prepare(b.path()).unwrap_err(), "state_dir");
     }
 
     #[test]

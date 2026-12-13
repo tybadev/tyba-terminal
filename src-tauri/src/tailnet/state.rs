@@ -34,6 +34,10 @@ pub enum NodeState {
     NeedsLogin {
         url: Option<String>,
     },
+    /// Logado, mas o dono do tailnet ainda tem de aprovar a máquina no
+    /// painel de admin (`NeedsMachineAuth`). Não é `Starting`: só anda com
+    /// uma ação da pessoa fora do app.
+    NeedsApproval,
     Running {
         me: SelfInfo,
     },
@@ -181,9 +185,8 @@ impl Tracker {
                     None => NodeState::failed("bad_login_url"),
                 }
             }
-            ("Running", None) | ("NoState", _) | ("Starting", _) | ("NeedsMachineAuth", _) => {
-                NodeState::Starting
-            }
+            ("NeedsMachineAuth", _) => NodeState::NeedsApproval,
+            ("Running", None) | ("NoState", _) | ("Starting", _) => NodeState::Starting,
             ("Stopped", _) => NodeState::failed("stopped"),
             _ => NodeState::failed("unknown_state"),
         };
@@ -298,7 +301,7 @@ mod tests {
     #[test]
     fn starting_states() {
         let mut t = Tracker::default();
-        for st in ["NoState", "Starting", "NeedsMachineAuth"] {
+        for st in ["NoState", "Starting"] {
             assert_eq!(t.step(&status(st, false), None).state, NodeState::Starting);
         }
         assert_eq!(
@@ -312,6 +315,18 @@ mod tests {
         assert_eq!(
             t.step(&status("Weird", false), None).state,
             NodeState::failed("unknown_state")
+        );
+    }
+
+    #[test]
+    fn needs_machine_auth_is_its_own_state() {
+        let mut t = Tracker::default();
+        let s = t.step(&status("NeedsMachineAuth", true), None);
+        assert_eq!(s.state, NodeState::NeedsApproval);
+        assert!(!s.request_login);
+        assert_eq!(
+            serde_json::to_value(&s.state).unwrap(),
+            serde_json::json!({"state": "needsApproval"})
         );
     }
 

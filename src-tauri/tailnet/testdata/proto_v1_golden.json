@@ -1,0 +1,18 @@
+{
+  "responses": {
+    "hello": {"id": 1, "ok": true, "proto": 1},
+    "unsupported_version": {"id": 1, "ok": false, "error": "unsupported_version", "proto": 1},
+    "fatal": {"id": 0, "ok": false, "error": "bad_frame"},
+    "error": {"id": 2, "ok": false, "error": "not_up"},
+    "up": {"id": 3, "ok": true},
+    "status_needs_login": {"id": 4, "ok": true, "status": {"state": "NeedsLogin"}},
+    "status_running": {"id": 5, "ok": true, "status": {"state": "Running", "self": {"login": "owner@example.com", "user_id": 7, "stable_node_id": "nSynth1", "dns_name": "tyba-abc123.example.ts.net.", "ips": ["100.64.0.1", "fd7a:115c:a1e0::1"], "key_expiry": "2027-06-01T00:00:00Z"}}},
+    "status_running_no_expiry": {"id": 6, "ok": true, "status": {"state": "Running", "self": {"login": "owner@example.com", "user_id": 7, "stable_node_id": "nSynth1", "dns_name": "tyba-abc123.example.ts.net.", "ips": [], "key_expiry": null}}},
+    "login_url": {"id": 7, "ok": true, "url": "https://login.tailscale.com/a/synthetic"},
+    "login_url_empty": {"id": 8, "ok": true, "url": ""},
+    "dial": {"id": 9, "ok": true, "peer": {"login": "owner@example.com", "user_id": 7, "stable_node_id": "nPeer1", "node_name": "laptop", "tags": ["tag:dev"], "shared": false, "addr": "100.64.0.2:41641"}, "fd": true}
+  },
+  "events": {
+    "incoming": {"event": "incoming", "peer": {"login": "owner@example.com", "user_id": 7, "stable_node_id": "nPeer1", "node_name": "laptop", "tags": [], "shared": true, "addr": "100.64.0.2:41641"}, "fd": true}
+  }
+}

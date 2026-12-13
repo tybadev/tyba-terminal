@@ -1,6 +1,6 @@
 //! Tailscale embutido, bloco T2: o ciclo do nó no core. Sobe o `tyba-tailnet`
 //! (o cano em Go, `src-tauri/tailnet/`) conferido por hash, fala o protocolo v1
-//! com ele e mantém o estado `Off`/`Starting`/`NeedsLogin`/`Running`/`Failed`.
+//! com ele e mantém o estado `Off`/`Starting`/`NeedsLogin`/`NeedsApproval`/`Running`/`Failed`.
 //! Sem tela (T7) e sem portão (T5): toda conexão `incoming` é recusada aqui.
 //!
 //! Atrás da flag `[experimental] tailnet`, desligada por padrão: sem ela,
@@ -63,6 +63,10 @@ struct Shared {
     stopping: std::sync::atomic::AtomicBool,
     wake: std::sync::Condvar,
     wake_lock: Mutex<()>,
+    /// O canal do auxiliar atual, para o `stop` fechar e acordar quem espera
+    /// resposta (`up`, `hello`, `status`) sem esperar o prazo.
+    #[cfg(unix)]
+    channel: Mutex<Option<Arc<client::Client>>>,
 }
 
 impl Shared {
@@ -88,42 +92,99 @@ impl Shared {
             let _ = self.wake.wait_timeout(guard, d);
         }
     }
+
+    /// Guarda o canal novo; se o `stop` já veio, fecha na hora. O `stop` marca
+    /// `stopping` antes de olhar o canal, e aqui o canal é guardado antes de
+    /// olhar `stopping`: um dos dois sempre fecha.
+    #[cfg(unix)]
+    fn register(&self, c: &Arc<client::Client>) {
+        let mut slot = self.channel.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(c.clone());
+        if self.stopping() {
+            c.close();
+        }
+    }
 }
+
+/// Abre a sessão; recebe quem registra o canal (para o `stop` fechar).
+#[cfg(unix)]
+type Opener =
+    Box<dyn FnOnce(&dyn Fn(&Arc<client::Client>)) -> Result<Session, String> + Send + 'static>;
+
+/// Intervalo entre as leituras de estado.
+#[cfg(unix)]
+const POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Node {
     /// Liga o nó numa thread própria. Com a flag desligada não faz nada.
     pub fn start(opts: Options, on_change: impl Fn(&NodeState) + Send + Sync + 'static) -> Node {
+        #[cfg(unix)]
+        {
+            let base = opts.base.clone();
+            let open: Opener = Box::new(move |register| {
+                Session::open(
+                    helper::bundled_path().as_deref(),
+                    helper::expected(),
+                    &base,
+                    register,
+                )
+            });
+            Self::launch(opts, Arc::new(on_change), open, POLL)
+        }
+        #[cfg(not(unix))]
+        {
+            let node = Self::new(Arc::new(on_change));
+            if opts.enabled {
+                node.shared.set(NodeState::Starting);
+                node.shared.set(NodeState::failed("unsupported"));
+            }
+            node
+        }
+    }
+
+    fn new(on_change: OnChange) -> Node {
         let shared = Arc::new(Shared {
             state: Mutex::new(NodeState::Off),
-            on_change: Arc::new(on_change),
+            on_change,
             stopping: Default::default(),
             wake: Default::default(),
             wake_lock: Mutex::new(()),
+            #[cfg(unix)]
+            channel: Mutex::new(None),
         });
-        let node = Node {
-            shared: shared.clone(),
+        Node {
+            shared,
             worker: Mutex::new(None),
-        };
+        }
+    }
+
+    #[cfg(unix)]
+    fn launch(opts: Options, on_change: OnChange, open: Opener, poll: std::time::Duration) -> Node {
+        let node = Self::new(on_change);
         if !opts.enabled {
             return node;
         }
-        shared.set(NodeState::Starting);
-        #[cfg(unix)]
-        {
-            let handle = std::thread::Builder::new()
-                .name("tailnet-node".into())
-                .spawn(move || {
-                    let binary = helper::bundled_path();
-                    run(&shared, binary, helper::expected(), &opts);
-                });
-            match handle {
-                Ok(h) => *node.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(h),
-                Err(_) => node.shared.set(NodeState::failed("spawn")),
-            }
+        node.shared.set(NodeState::Starting);
+        let shared = node.shared.clone();
+        let handle = std::thread::Builder::new()
+            .name("tailnet-node".into())
+            .spawn(move || run(&shared, open, &opts.hostname, poll));
+        match handle {
+            Ok(h) => *node.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(h),
+            Err(_) => node.shared.set(NodeState::failed("spawn")),
         }
-        #[cfg(not(unix))]
-        shared.set(NodeState::failed("unsupported"));
         node
+    }
+
+    /// O ciclo com outra sessão no lugar do auxiliar do bundle (testes).
+    #[cfg(all(test, unix))]
+    fn start_with(
+        opts: Options,
+        on_change: impl Fn(&NodeState) + Send + Sync + 'static,
+        open: Opener,
+        poll: std::time::Duration,
+    ) -> Node {
+        Self::launch(opts, Arc::new(on_change), open, poll)
     }
 
     pub fn state(&self) -> NodeState {
@@ -134,7 +195,9 @@ impl Node {
             .clone()
     }
 
-    /// Derruba o auxiliar (EOF no canal, depois `killpg`) e volta a `Off`.
+    /// Derruba o auxiliar e volta a `Off`. Fecha o canal na hora: um pedido
+    /// em andamento (`up` de 30 s, `hello`, `status`) volta já, sem esperar o
+    /// prazo; depois EOF, espera curta e `killpg`.
     pub fn stop(&self) {
         self.shared
             .stopping
@@ -147,8 +210,20 @@ impl Node {
                 .unwrap_or_else(|e| e.into_inner());
             self.shared.wake.notify_all();
         }
+        #[cfg(unix)]
+        if let Some(c) = self
+            .shared
+            .channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            c.close();
+        }
         let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(w) = worker {
+            // Panic no worker (um `on_change` que estourou): o `Session` já
+            // caiu no unwind e o `Drop` dele parou o auxiliar.
             let _ = w.join();
         }
         self.shared.set(NodeState::Off);
@@ -191,36 +266,67 @@ mod session {
     const UP_TIMEOUT: Duration = Duration::from_secs(30);
     const STOP_GRACE: Duration = Duration::from_secs(2);
 
-    /// Um auxiliar vivo, já com `hello` feito.
+    /// Um auxiliar vivo, já com `hello` feito. O `Drop` para o auxiliar
+    /// (inclusive no unwind de um panic): nunca sobra processo órfão.
     pub struct Session {
         helper: Helper,
         client: Arc<Client>,
         dir: StateDir,
         closed: mpsc::Receiver<Closed>,
+        hello: bool,
     }
 
     pub(super) fn reply_err(r: &Response) -> String {
         r.error.clone().unwrap_or_else(|| "internal".into())
     }
 
+    /// O motivo de um fatal do canal: `recv` (o `recvmsg` falhou) fica como
+    /// está; o resto é quebra de protocolo.
+    pub(super) fn fatal_reason(why: &str) -> String {
+        if why == "recv" {
+            "recv".into()
+        } else {
+            format!("protocol:{why}")
+        }
+    }
+
+    /// O motivo do `Failed` depois de derrubar: o fatal do canal, senão o
+    /// código de saída do auxiliar (quando saiu sozinho com erro), senão
+    /// `fallback`.
+    pub(super) fn reason(
+        fatal: Option<&str>,
+        code: Option<i32>,
+        after_hello: bool,
+        fallback: &str,
+    ) -> String {
+        match (fatal, code) {
+            (Some(why), _) => fatal_reason(why),
+            (None, Some(c)) if c != 0 => helper::exit_reason(Some(c), after_hello),
+            _ => fallback.to_string(),
+        }
+    }
+
     impl Session {
-        /// Confere o binário, prepara a pasta, sobe e faz o `hello`.
+        /// Confere o binário, prepara a pasta (com a trava), sobe e faz o
+        /// `hello`.
         pub fn open(
             binary: Option<&Path>,
             expected: Option<[u8; 32]>,
             base: &Path,
+            register: &dyn Fn(&Arc<Client>),
         ) -> Result<Session, String> {
             let binary = binary.ok_or("missing")?;
             helper::verify(binary, expected)?;
             let dir = statedir::prepare(base)?;
             let (helper, stream) = helper::spawn(binary, dir.path())?;
-            Self::attach(helper, stream, dir)
+            Self::attach(helper, stream, dir, register)
         }
 
         pub(super) fn attach(
             helper: Helper,
             stream: std::os::unix::net::UnixStream,
             dir: StateDir,
+            register: &dyn Fn(&Arc<Client>),
         ) -> Result<Session, String> {
             let killer = helper.killer();
             let (tx, closed) = mpsc::channel();
@@ -241,37 +347,41 @@ mod session {
                     return Err("spawn".into());
                 }
             };
-            let s = Session {
+            register(&client);
+            let mut s = Session {
                 helper,
                 client,
                 dir,
                 closed,
+                hello: false,
             };
             let mut hello = proto::request(0, "hello");
             hello.proto = Some(proto::PROTO_VERSION);
             match s.client.call(hello, HELLO_TIMEOUT) {
-                Ok((r, _)) if r.ok && r.proto == Some(proto::PROTO_VERSION) => Ok(s),
-                Ok(_) => Err(s.fail("version")),
+                Ok((r, _)) if r.ok && r.proto == Some(proto::PROTO_VERSION) => {
+                    s.hello = true;
+                    Ok(s)
+                }
+                // Versão errada: o auxiliar sai com 1 (`protocol`), mas o que
+                // explica a queda é a versão.
+                Ok(_) => {
+                    s.halt();
+                    Err("version".into())
+                }
                 Err(_) => Err(s.fail("hello")),
             }
         }
 
-        /// Derruba e devolve o motivo que melhor explica a queda: o código de
-        /// saída do auxiliar quando ele saiu sozinho, senão `fallback`.
+        /// Derruba e devolve o motivo que melhor explica a queda ([`reason`]).
         pub fn fail(self, fallback: &str) -> String {
-            self.client.close();
-            let code = self.helper.stop(STOP_GRACE);
+            let code = self.halt();
             // Depois do `close` o leitor sempre termina; um fatal anterior
             // chega antes do EOF.
             let fatal = match self.closed.recv_timeout(STOP_GRACE) {
                 Ok(Closed::Fatal(why)) => Some(why),
                 _ => None,
             };
-            match (fatal, code) {
-                (Some(why), _) => format!("protocol:{why}"),
-                (None, Some(c)) if c != 0 => helper::exit_reason(Some(c)).to_string(),
-                _ => fallback.to_string(),
-            }
+            reason(fatal, code, self.hello, fallback)
         }
 
         pub fn pid(&self) -> Option<i32> {
@@ -333,11 +443,22 @@ mod session {
             }
         }
 
-        /// EOF no canal (o auxiliar fecha o nó e sai com 0), depois `killpg`
-        /// no grupo. Devolve o código de saída.
+        /// EOF no canal (o auxiliar fecha o nó e sai com 0), espera curta,
+        /// `killpg` no grupo e colhe com prazo. Devolve o código de saída.
         pub fn stop(self) -> Option<i32> {
+            self.halt()
+        }
+
+        /// Idempotente: a segunda vez não acha processo e devolve `None`.
+        fn halt(&self) -> Option<i32> {
             self.client.close();
             self.helper.stop(STOP_GRACE)
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.halt();
         }
     }
 
@@ -346,26 +467,42 @@ mod session {
     }
 }
 
-/// O laço do nó: abre, `up`, e lê o estado a cada segundo até o `stop` ou uma
-/// queda. Qualquer `Failed` derruba o auxiliar.
+/// Quantas vezes um `status_failed` isolado é tentado de novo (com recuo
+/// dobrando a partir de [`STATUS_BACKOFF`]) antes de virar `Failed`.
 #[cfg(unix)]
-fn run(shared: &Shared, binary: Option<PathBuf>, expected: Option<[u8; 32]>, opts: &Options) {
-    use std::time::Duration;
-    const POLL: Duration = Duration::from_secs(1);
+const STATUS_RETRIES: u32 = 3;
+#[cfg(unix)]
+const STATUS_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
 
-    let session = match Session::open(binary.as_deref(), expected, &opts.base) {
+/// O laço do nó: abre, `up`, e lê o estado a cada `poll` até o `stop` ou uma
+/// queda. Qualquer `Failed` derruba o auxiliar; durante o `stop`, erro não
+/// vira `Failed` (o `stop` põe `Off`).
+#[cfg(unix)]
+fn run(shared: &Shared, open: Opener, hostname: &str, poll: std::time::Duration) {
+    let failed = |session: Session, fallback: &str| {
+        let reason = session.fail(fallback);
+        if !shared.stopping() {
+            shared.set(NodeState::failed(&reason));
+        }
+    };
+    let session = match open(&|c| shared.register(c)) {
         Ok(s) => s,
-        Err(reason) => return shared.set(NodeState::failed(&reason)),
+        Err(reason) => {
+            if !shared.stopping() {
+                shared.set(NodeState::failed(&reason));
+            }
+            return;
+        }
     };
     if shared.stopping() {
         session.stop();
         return;
     }
-    if let Err(reason) = session.up(&opts.hostname) {
-        let reason = session.fail(&format!("up:{reason}"));
-        return shared.set(NodeState::failed(&reason));
+    if let Err(reason) = session.up(hostname) {
+        return failed(session, &format!("up:{reason}"));
     }
     let mut tracker = state::Tracker::default();
+    let mut status_fails = 0u32;
     loop {
         if shared.stopping() {
             session.stop();
@@ -373,14 +510,15 @@ fn run(shared: &Shared, binary: Option<PathBuf>, expected: Option<[u8; 32]>, opt
         }
         if let Some(why) = session.closed() {
             // O `closed` já foi lido: um fatal leva o próprio motivo.
-            let reason = match why {
+            return match why {
                 client::Closed::Fatal(w) => {
                     session.stop();
-                    format!("protocol:{w}")
+                    if !shared.stopping() {
+                        shared.set(NodeState::failed(&session::fatal_reason(w)));
+                    }
                 }
-                client::Closed::Eof => session.fail("exited"),
+                client::Closed::Eof => failed(session, "exited"),
             };
-            return shared.set(NodeState::failed(&reason));
         }
         let step = session.status().and_then(|st| {
             let url = if st.state == "NeedsLogin" {
@@ -391,23 +529,31 @@ fn run(shared: &Shared, binary: Option<PathBuf>, expected: Option<[u8; 32]>, opt
             Ok(tracker.step(&st, url.as_deref()))
         });
         let step = match step {
-            Ok(s) => s,
-            Err(e) => {
-                let reason = session.fail(&format!("status:{e}"));
-                return shared.set(NodeState::failed(&reason));
+            Ok(s) => {
+                status_fails = 0;
+                s
             }
+            // O `tsnet` às vezes não responde a tempo: passageiro.
+            Err(e) if e == "status_failed" && status_fails < STATUS_RETRIES => {
+                shared.sleep(STATUS_BACKOFF * 2u32.pow(status_fails));
+                status_fails += 1;
+                continue;
+            }
+            Err(e) => return failed(session, &format!("status:{e}")),
         };
         if let NodeState::Failed { reason } = &step.state {
-            let reason = session.fail(reason);
-            return shared.set(NodeState::failed(&reason));
+            return failed(session, reason);
         }
         shared.set(step.state);
         if step.request_login {
-            if let Err(e) = session.login() {
-                let reason = session.fail(&format!("login:{e}"));
-                return shared.set(NodeState::failed(&reason));
+            match session.login() {
+                Ok(()) => {}
+                // O nó saiu de `NeedsLogin` entre a leitura e o pedido: a
+                // próxima leitura diz onde ele está.
+                Err(e) if e == "not_needs_login" => {}
+                Err(e) => return failed(session, &format!("login:{e}")),
             }
         }
-        shared.sleep(POLL);
+        shared.sleep(poll);
     }
 }

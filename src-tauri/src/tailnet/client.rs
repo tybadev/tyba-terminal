@@ -6,6 +6,8 @@
 //! - `recvmsg` sempre; `MSG_CMSG_CLOEXEC` no Linux, `fcntl(FD_CLOEXEC)` logo
 //!   depois no macOS; todo descritor vira `OwnedFd` na hora, então qualquer
 //!   caminho de erro o fecha;
+//! - erro do `recvmsg` que não é EINTR/EAGAIN (nem ECONNRESET, que é EOF) é
+//!   fatal com o motivo `"recv"`, não EOF;
 //! - `MSG_CTRUNC`, controle que não é `SCM_RIGHTS`, descritor sem quadro
 //!   `fd: true` ou quadro `fd: true` sem descritor = **fatal**: o casamento
 //!   quadro↔fd não dá mais para confiar e o dono do cliente mata o auxiliar;
@@ -87,16 +89,46 @@ impl Matcher {
 }
 
 /// Quantos descritores cabem num `recvmsg`. O auxiliar manda um por quadro;
-/// sobra espaço para o kernel juntar alguns sem `MSG_CTRUNC`.
-const MAX_FDS: usize = 8;
+/// a folga é para o kernel juntar alguns sem `MSG_CTRUNC`.
+const MAX_FDS: usize = 16;
 const CHUNK: usize = 32 << 10;
 
+/// O que fazer com um erro do `recvmsg`.
+#[derive(Debug, PartialEq, Eq)]
+enum RecvErr {
+    /// EINTR/EAGAIN: chamar de novo.
+    Retry,
+    /// ECONNRESET: o auxiliar fechou com dado nosso sem ler; é EOF.
+    Eof,
+    /// Qualquer outro: o canal não dá mais para ler (`"recv"`).
+    Fatal,
+}
+
+fn classify(err: &std::io::Error) -> RecvErr {
+    match err.raw_os_error() {
+        Some(libc::EINTR) | Some(libc::EAGAIN) => RecvErr::Retry,
+        Some(libc::ECONNRESET) => RecvErr::Eof,
+        _ => RecvErr::Fatal,
+    }
+}
+
 /// Um `recvmsg`: bytes e descritores, ou `Err(motivo)` fatal. `Ok((0, _))` é EOF.
+///
+/// O controle é lido só até o `msg_controllen` que o kernel devolveu, nunca
+/// além do buffer: no macOS, com `MSG_CTRUNC`, o `cmsg_len` continua dizendo o
+/// tamanho original (ex.: 12 descritores) enquanto o `msg_controllen` volta
+/// menor. Só vira `OwnedFd` o descritor que está inteiro dentro do controle
+/// devolvido. Com `MSG_CTRUNC` esses são fechados e a volta é fatal: no Linux
+/// o kernel só instala os que couberam; no macOS os que não couberam podem ter
+/// sido instalados mesmo assim e não há como saber o número deles — vazam até
+/// o fatal matar o auxiliar (o dono do cliente faz isso em todo fatal).
 fn recv_chunk(fd: RawFd, buf: &mut [u8]) -> Result<(usize, Vec<OwnedFd>), &'static str> {
     // SAFETY: CMSG_SPACE é uma conta pura.
     let space = unsafe { libc::CMSG_SPACE((MAX_FDS * std::mem::size_of::<RawFd>()) as u32) };
-    // u64 para o alinhamento de `cmsghdr`.
-    let mut cbuf = vec![0u64; (space as usize).div_ceil(8)];
+    let space = space as usize;
+    // u64 para o alinhamento de `cmsghdr` (8 no Linux, 4 no macOS).
+    let mut cbuf = vec![0u64; space.div_ceil(8)];
+    let cap = cbuf.len() * 8;
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
@@ -106,7 +138,7 @@ fn recv_chunk(fd: RawFd, buf: &mut [u8]) -> Result<(usize, Vec<OwnedFd>), &'stat
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf.as_mut_ptr().cast();
-    msg.msg_controllen = space as _;
+    msg.msg_controllen = cap as _;
     #[cfg(target_os = "linux")]
     let flags = libc::MSG_CMSG_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
@@ -117,47 +149,79 @@ fn recv_chunk(fd: RawFd, buf: &mut [u8]) -> Result<(usize, Vec<OwnedFd>), &'stat
         if n >= 0 {
             break n as usize;
         }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
+        match classify(&std::io::Error::last_os_error()) {
+            RecvErr::Retry => continue,
+            RecvErr::Eof => return Ok((0, Vec::new())),
+            RecvErr::Fatal => return Err("recv"),
         }
-        // ECONNRESET etc.: o canal acabou do mesmo jeito.
-        return Ok((0, Vec::new()));
     };
-    // Primeiro tomar posse de todo descritor (fecha em qualquer saída), só
-    // depois decidir.
-    let mut fds = Vec::new();
-    let mut other = false;
-    // SAFETY: percorre o controle que o kernel preencheu, com as macros dele.
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            let hdr = &*cmsg;
-            if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_RIGHTS {
-                let data = libc::CMSG_DATA(cmsg) as *const RawFd;
-                let bytes = hdr.cmsg_len as usize - libc::CMSG_LEN(0) as usize;
-                for i in 0..bytes / std::mem::size_of::<RawFd>() {
-                    let raw = std::ptr::read_unaligned(data.add(i));
-                    fds.push(OwnedFd::from_raw_fd(raw));
-                }
-            } else {
-                other = true;
-            }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
-        }
-    }
+    let ctrunc = msg.msg_flags & libc::MSG_CTRUNC != 0;
+    let clen = (msg.msg_controllen as usize).min(cap);
+    // SAFETY: `cbuf` tem `cap` bytes e `clen <= cap`.
+    let control = unsafe { std::slice::from_raw_parts(cbuf.as_ptr().cast::<u8>(), clen) };
+    let (fds, bad) = take_fds(control);
     #[cfg(not(target_os = "linux"))]
     for fd in &fds {
         // SAFETY: fd é nosso e válido.
         unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
     }
-    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+    // Os descritores válidos caem (fechados) em qualquer saída de erro.
+    if ctrunc {
         return Err("ctrunc");
     }
-    if other {
-        return Err("cmsg");
+    if let Some(why) = bad {
+        return Err(why);
     }
     Ok((n, fds))
+}
+
+/// Percorre o controle devolvido (só `control`, nunca além) e toma posse de
+/// cada descritor de `SCM_RIGHTS` que está inteiro dentro dele. O segundo
+/// valor é o motivo fatal, se houver: controle que não é `SCM_RIGHTS` ou
+/// cabeçalho que passa do fim (truncado).
+fn take_fds(control: &[u8]) -> (Vec<OwnedFd>, Option<&'static str>) {
+    const FD: usize = std::mem::size_of::<RawFd>();
+    let hdr_size = std::mem::size_of::<libc::cmsghdr>();
+    // SAFETY: CMSG_LEN/CMSG_SPACE são contas puras.
+    let data_at = unsafe { libc::CMSG_LEN(0) } as usize;
+    let mut fds = Vec::new();
+    let mut bad = None;
+    let mut at = 0;
+    while at + hdr_size <= control.len() {
+        // SAFETY: há `hdr_size` bytes a partir de `at`; leitura sem alinhar.
+        let hdr: libc::cmsghdr =
+            unsafe { std::ptr::read_unaligned(control.as_ptr().add(at).cast()) };
+        let len = hdr.cmsg_len as usize;
+        if len < data_at {
+            bad = Some("cmsg");
+            break;
+        }
+        let end = at.saturating_add(len);
+        if end > control.len() {
+            bad = Some("ctrunc");
+        }
+        if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_RIGHTS {
+            let data_end = end.min(control.len());
+            let mut i = at + data_at;
+            while i + FD <= data_end {
+                // SAFETY: `i + FD <= control.len()`; leitura sem alinhar.
+                let raw: RawFd =
+                    unsafe { std::ptr::read_unaligned(control.as_ptr().add(i).cast()) };
+                // SAFETY: o kernel instalou este descritor para nós agora.
+                fds.push(unsafe { OwnedFd::from_raw_fd(raw) });
+                i += FD;
+            }
+        } else {
+            bad.get_or_insert("cmsg");
+        }
+        if end >= control.len() {
+            break;
+        }
+        // SAFETY: conta pura.
+        let step = unsafe { libc::CMSG_SPACE((len - data_at) as u32) } as usize;
+        at += step;
+    }
+    (fds, bad)
 }
 
 type Pending = Mutex<HashMap<u32, mpsc::Sender<(Response, Option<OwnedFd>)>>>;
@@ -351,9 +415,15 @@ mod tests {
 
     /// Lado do auxiliar, falso: escreve quadros, com descritor por `sendmsg`.
     fn send_with_fd(sock: &UnixStream, data: &[u8], fd: RawFd) {
+        send_fds(sock, data, &[fd]);
+    }
+
+    /// Um `sendmsg` com todos os `fds` num `SCM_RIGHTS` só.
+    fn send_fds(sock: &UnixStream, data: &[u8], fds: &[RawFd]) {
+        let bytes = std::mem::size_of_val(fds);
         // SAFETY: buffers locais válidos; conta de cmsg pelas macros.
         unsafe {
-            let space = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize;
+            let space = libc::CMSG_SPACE(bytes as u32) as usize;
             let mut cbuf = vec![0u64; space.div_ceil(8)];
             let mut iov = libc::iovec {
                 iov_base: data.as_ptr() as *mut _,
@@ -367,13 +437,79 @@ mod tests {
             let c = libc::CMSG_FIRSTHDR(&msg);
             (*c).cmsg_level = libc::SOL_SOCKET;
             (*c).cmsg_type = libc::SCM_RIGHTS;
-            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-            std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut RawFd, fd);
+            (*c).cmsg_len = libc::CMSG_LEN(bytes as u32) as _;
+            std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(c), bytes);
             assert_eq!(
                 libc::sendmsg(sock.as_raw_fd(), &msg, 0),
                 data.len() as isize
             );
         }
+    }
+
+    /// Mais descritores do que o controle comporta num `sendmsg` só: fatal
+    /// limpo, e nenhum descritor que não veio do auxiliar é fechado (no macOS
+    /// o `cmsg_len` truncado aponta além do controle devolvido).
+    #[test]
+    fn ctrunc_is_fatal_and_never_closes_a_foreign_fd() {
+        let sentinels: Vec<std::fs::File> = (0..8)
+            .map(|_| std::fs::File::open("/dev/null").unwrap())
+            .collect();
+        let (core, helper) = UnixStream::pair().unwrap();
+        let (one, _other) = UnixStream::pair().unwrap();
+        let fds = vec![one.as_raw_fd(); MAX_FDS * 3];
+        send_fds(&helper, b"x", &fds);
+        let mut buf = [0u8; 64];
+        assert_eq!(recv_chunk(core.as_raw_fd(), &mut buf).err(), Some("ctrunc"));
+        for s in &sentinels {
+            // SAFETY: só consulta.
+            let r = unsafe { libc::fcntl(s.as_raw_fd(), libc::F_GETFD) };
+            assert_ne!(r, -1, "fechou um descritor que não veio do auxiliar");
+        }
+        for fd in [core.as_raw_fd(), helper.as_raw_fd(), one.as_raw_fd()] {
+            // SAFETY: só consulta.
+            assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+        }
+    }
+
+    #[test]
+    fn take_fds_never_reads_past_the_returned_control() {
+        // Um cabeçalho que diz 12 descritores num controle com espaço para 1:
+        // o que o macOS devolve com MSG_CTRUNC.
+        // SAFETY: contas puras.
+        let (one, full) = unsafe {
+            (
+                libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize,
+                libc::CMSG_LEN((12 * std::mem::size_of::<RawFd>()) as u32),
+            )
+        };
+        let mut control = vec![0u8; one];
+        let fd: RawFd =
+            std::os::fd::IntoRawFd::into_raw_fd(std::fs::File::open("/dev/null").unwrap());
+        // SAFETY: `control` tem espaço para o cabeçalho e um descritor.
+        unsafe {
+            let hdr = control.as_mut_ptr().cast::<libc::cmsghdr>();
+            let mut h: libc::cmsghdr = std::mem::zeroed();
+            h.cmsg_level = libc::SOL_SOCKET;
+            h.cmsg_type = libc::SCM_RIGHTS;
+            h.cmsg_len = full as _;
+            std::ptr::write_unaligned(hdr, h);
+            let at = libc::CMSG_LEN(0) as usize;
+            std::ptr::write_unaligned(control.as_mut_ptr().add(at).cast::<RawFd>(), fd);
+        }
+        let (fds, bad) = take_fds(&control);
+        assert_eq!(bad, Some("ctrunc"));
+        assert_eq!(fds.len(), 1);
+        assert_eq!(fds[0].as_raw_fd(), fd);
+    }
+
+    #[test]
+    fn recv_errors_are_classified() {
+        let e = |n| std::io::Error::from_raw_os_error(n);
+        assert_eq!(classify(&e(libc::EINTR)), RecvErr::Retry);
+        assert_eq!(classify(&e(libc::EAGAIN)), RecvErr::Retry);
+        assert_eq!(classify(&e(libc::ECONNRESET)), RecvErr::Eof);
+        assert_eq!(classify(&e(libc::EBADF)), RecvErr::Fatal);
+        assert_eq!(classify(&e(libc::ENOMEM)), RecvErr::Fatal);
     }
 
     fn read_frame(sock: &mut UnixStream) -> serde_json::Value {
