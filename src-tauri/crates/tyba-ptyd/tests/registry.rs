@@ -145,8 +145,23 @@ impl Conn {
     }
 
     fn change(&mut self, change: Change) -> Result<(RegistryVersion, Outcome), String> {
+        self.change_at(change, None)
+    }
+
+    fn change_at(
+        &mut self,
+        change: Change,
+        expect: Option<RegistryVersion>,
+    ) -> Result<(RegistryVersion, Outcome), String> {
         let seq = self.seq();
-        self.send(Request::RegistryChange { seq, change }, Vec::new());
+        self.send(
+            Request::RegistryChange {
+                seq,
+                change,
+                expect,
+            },
+            Vec::new(),
+        );
         match self.next().header {
             Reply::RegistryChanged {
                 seq: got,
@@ -272,6 +287,32 @@ fn the_daemon_keeps_the_registry_in_a_private_file() {
         .unwrap_err();
     assert!(err.starts_with("aba não encontrada"), "{err}");
     assert_eq!(app.get().unwrap().0, v2);
+}
+
+/// S2b-2b: a mutação com `expect` só entra em cima daquela versão — a de
+/// um snapshot que outro cliente já mudou volta `Stale` e nada muda; sem
+/// `expect`, entra em cima da atual (como antes).
+#[test]
+fn a_change_with_an_old_expect_is_stale_and_changes_nothing() {
+    let daemon = Daemon::start(true);
+    let mut app = Conn::open(&daemon.socket);
+    let (v1, outcome) = app.change(create_session("dev", Uuid::new_v4())).unwrap();
+    let Outcome::Session { id: session } = outcome else {
+        panic!("{outcome:?}");
+    };
+    let rename = |label: &str| Change::RenameSession {
+        session,
+        label: label.into(),
+    };
+    let (v2, _) = app.change_at(rename("api"), Some(v1)).unwrap();
+    assert_eq!(v2.generation, v1.generation + 1);
+    let err = app.change_at(rename("velho"), Some(v1)).unwrap_err();
+    assert!(tyba_registry::RegistryError::is_conflict(&err), "{err}");
+    let (v, layout) = app.get().unwrap();
+    assert_eq!(v, v2);
+    assert_eq!(layout.sessions[0].label, "api");
+    let (v3, _) = app.change(rename("web")).unwrap();
+    assert_eq!(v3.generation, v2.generation + 1);
 }
 
 /// O registro sobrevive à troca de daemon (atualização com PTYs vivos): o

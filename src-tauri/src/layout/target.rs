@@ -13,16 +13,23 @@
 //!   primeira gravação do boot é a migração (`Replace` com `migrate`), com o
 //!   layout que o boot leu do SQLite. O cliente recusa `migrate` em conexão
 //!   remota antes de mandar qualquer byte.
-//! - **Troca inteira em cima da versão conhecida.** Cada gravação é um
-//!   `Replace` com `expect`. Se outro cliente gravou no meio (`Stale`), ou o
-//!   registro recomeçou, relê a versão e reaplica uma vez: o layout que vale
-//!   é o que o dono vê na tela, como no SQLite de hoje. As mutações por
-//!   `Change` ficam para a S2b-2b.
+//! - **`Change` quando é exata, senão a troca inteira (S2b-2b).** Cada
+//!   gravação sai em cima da versão conhecida (`expect`): as mutações à
+//!   espera vão como `Change` quando, aplicadas à base, dão exatamente a
+//!   tela ([`exact`]); senão um `Replace`. O boot (a migração) é sempre a
+//!   troca inteira.
+//! - **`Stale` resolve; queda não relê (S2b-2b).** Conflito de versão
+//!   (`WriteError::Conflict`) relê e refaz as mutações em cima da versão
+//!   nova ([`replay`]); o que não dá para refazer vai inteiro e o dono é
+//!   avisado. Conexão caída (`WriteError::Down`) só devolve o erro; a volta
+//!   do daemon é do `LayoutManager::recover_daemon_registry`.
+//! - **Fora do lock do layout (S2b-2b).** A gravação no daemon sai depois
+//!   que a mutação soltou o lock (`LayoutManager::flush`), uma por vez.
 //! - **Avisos de outro cliente (S2b-2a):** a tela ouve `RegistryUpdated`
 //!   numa conexão própria e relê o que não é dela
 //!   (`LayoutManager::watch_daemon_registry`).
-//! - **Falhou, a mudança fica na tela.** O erro volta ao `Registry` do app,
-//!   que grava em modo `update_best_effort`: a memória já mudou.
+//! - **Falhou, a mudança fica na tela.** A memória já mudou; o erro volta a
+//!   quem chamou e a mutação fica à espera, marcada como não gravada.
 
 use std::sync::Arc;
 
@@ -90,7 +97,10 @@ impl Storage for Routed {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) use daemon::DaemonRegistry;
+pub(super) use daemon::{DaemonRegistry, Reconnect, WriteError};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use plan::{exact, replay};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use watch::{is_news, next_wait, Fetched, FIRST_WAIT};
@@ -194,15 +204,18 @@ mod watch {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod daemon {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    use parking_lot::Mutex;
-    use tyba_registry::{Layout, Storage, StorageError};
+    use parking_lot::{Mutex, MutexGuard, RwLock};
+    use tyba_registry::{Change, Layout, RegistryError, Storage, StorageError};
 
     use crate::daemon::client::{DaemonClient, Failure, RegistryBase};
+    use crate::daemon::protocol::RegistryVersion;
 
     /// O [`DaemonRegistry`] dividido entre o `Registry` do app (que grava
-    /// por ele) e o [`super::Target`] (que o entrega aos avisos).
+    /// por ele no boot) e o [`super::Target`] (que o entrega às gravações e
+    /// aos avisos).
     pub(super) struct Shared(pub(super) Arc<DaemonRegistry>);
 
     impl Storage for Shared {
@@ -215,15 +228,81 @@ mod daemon {
         }
     }
 
+    /// Como abrir de novo a conexão com o daemon local quando ele cai e
+    /// volta (S2b-2b): no app, o `connect_or_start`.
+    pub(in crate::layout) type Reconnect =
+        Box<dyn Fn() -> Result<Arc<DaemonClient>, String> + Send + Sync>;
+
+    /// Por que um pedido ao registro do daemon não deu certo (S2b-2b).
+    #[derive(Debug)]
+    pub(in crate::layout) enum WriteError {
+        /// Outro cliente gravou no meio, ou o registro recomeçou: relê e
+        /// refaz em cima da versão nova.
+        Conflict(String),
+        /// Sem daemon: a conexão caiu ou ele não respondeu. Reler agora não
+        /// adianta — espera ele voltar.
+        Down(String),
+        /// O daemon recusou o conteúdo (teto, id repetido): reler não muda
+        /// nada.
+        Refused(String),
+    }
+
+    impl std::fmt::Display for WriteError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                WriteError::Conflict(why) | WriteError::Down(why) | WriteError::Refused(why) => {
+                    f.write_str(why)
+                }
+            }
+        }
+    }
+
+    /// O começo do texto da conexão que caiu (`DaemonClient::request`).
+    const DROPPED: &str = "a conexão com o daemon caiu";
+
+    fn classify(failure: Failure) -> WriteError {
+        match failure {
+            Failure::Uncertain(why) => WriteError::Down(why),
+            Failure::Refused(why) if RegistryError::is_conflict(&why) => WriteError::Conflict(why),
+            Failure::Refused(why) if why.starts_with(DROPPED) => WriteError::Down(why),
+            Failure::Refused(why) => WriteError::Refused(why),
+        }
+    }
+
+    /// O que este app sabe do registro do daemon.
+    #[derive(Clone)]
+    pub(in crate::layout) struct Synced {
+        /// Em cima de quê a próxima gravação entra: a versão da última
+        /// resposta ou releitura, ou a migração.
+        pub(in crate::layout) base: RegistryBase,
+        /// O layout do registro nessa versão (redigido), se o app sabe: é a
+        /// base para ver se uma `Change` leva exatamente à tela.
+        pub(in crate::layout) layout: Option<Layout>,
+        /// O registro tem o que a tela não tem (uma mudança de fora que
+        /// chegou com mudança local não gravada): a próxima gravação refaz
+        /// as mudanças locais em cima dele, em vez de trocá-lo pela tela.
+        pub(in crate::layout) behind: bool,
+    }
+
     /// O registro do daemon local como destino do layout.
     pub(in crate::layout) struct DaemonRegistry {
-        client: Arc<DaemonClient>,
-        /// Em cima de quê a próxima troca entra: a versão da última
-        /// resposta, ou a migração.
-        base: Mutex<RegistryBase>,
+        client: RwLock<Arc<DaemonClient>>,
+        reconnect: RwLock<Option<Reconnect>>,
+        synced: Mutex<Synced>,
+        /// Uma gravação por vez, FORA do lock do layout (S2b-2b): a tela
+        /// segue lendo e mudando na memória enquanto o daemon responde.
+        writer: Mutex<()>,
+        /// Um pedido achou o daemon fora; a volta relê antes de gravar.
+        down: AtomicBool,
         /// Quantos `Get` a releitura fez (os testes contam).
         #[cfg(test)]
         pub(in crate::layout) rereads: std::sync::atomic::AtomicU64,
+        /// O daemon lento do teste: espera antes de cada gravação.
+        #[cfg(test)]
+        pub(in crate::layout) slow: Mutex<std::time::Duration>,
+        /// Quantas `Change` e trocas inteiras saíram (os testes contam).
+        #[cfg(test)]
+        pub(in crate::layout) sent: Mutex<(u64, u64)>,
     }
 
     impl DaemonRegistry {
@@ -231,40 +310,142 @@ mod daemon {
         pub(in crate::layout) fn new(
             client: Arc<DaemonClient>,
             base: RegistryBase,
+            layout: Option<Layout>,
         ) -> Result<Self, String> {
             if client.is_remote() {
                 return Err("o registro de sessões só vale no daemon local".into());
             }
             Ok(Self {
-                client,
-                base: Mutex::new(base),
+                client: RwLock::new(client),
+                reconnect: RwLock::new(None),
+                synced: Mutex::new(Synced {
+                    base,
+                    layout,
+                    behind: false,
+                }),
+                writer: Mutex::new(()),
+                down: AtomicBool::new(false),
                 #[cfg(test)]
                 rereads: Default::default(),
+                #[cfg(test)]
+                slow: Mutex::new(std::time::Duration::ZERO),
+                #[cfg(test)]
+                sent: Mutex::new((0, 0)),
             })
         }
 
-        pub(in crate::layout) fn client(&self) -> &Arc<DaemonClient> {
-            &self.client
+        pub(in crate::layout) fn client(&self) -> Arc<DaemonClient> {
+            Arc::clone(&self.client.read())
         }
 
-        /// O `Get` da releitura (S2b-2).
-        pub(in crate::layout) fn reread(
-            &self,
-        ) -> Result<(crate::daemon::protocol::RegistryVersion, Layout), String> {
-            #[cfg(test)]
-            self.rereads
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.client.registry_get()
+        pub(in crate::layout) fn set_reconnect(&self, reconnect: Reconnect) {
+            *self.reconnect.write() = Some(reconnect);
+        }
+
+        /// Uma conexão nova com o daemon que serve agora (o que voltou), no
+        /// lugar da velha.
+        pub(in crate::layout) fn reconnect(&self) -> Result<(), String> {
+            let client = match self.reconnect.read().as_ref() {
+                Some(reconnect) => reconnect()?,
+                None => return Err("sem como reconectar ao daemon".into()),
+            };
+            if client.is_remote() {
+                return Err("o registro de sessões só vale no daemon local".into());
+            }
+            *self.client.write() = client;
+            Ok(())
+        }
+
+        /// A gravação em curso (uma por vez).
+        pub(in crate::layout) fn writer(&self) -> MutexGuard<'_, ()> {
+            self.writer.lock()
+        }
+
+        pub(in crate::layout) fn is_down(&self) -> bool {
+            self.down.load(Ordering::SeqCst)
+        }
+
+        /// Marca a queda; `true` se ela é nova (o aviso sai uma vez só).
+        pub(in crate::layout) fn mark_down(&self) -> bool {
+            !self.down.swap(true, Ordering::SeqCst)
+        }
+
+        pub(in crate::layout) fn mark_up(&self) {
+            self.down.store(false, Ordering::SeqCst);
         }
 
         /// A versão do registro que a tela tem: a da última gravação deste
         /// app ou a da última releitura.
         pub(in crate::layout) fn base(&self) -> RegistryBase {
-            *self.base.lock()
+            self.synced.lock().base
         }
 
-        pub(in crate::layout) fn set_base(&self, base: RegistryBase) {
-            *self.base.lock() = base;
+        pub(in crate::layout) fn synced(&self) -> Synced {
+            self.synced.lock().clone()
+        }
+
+        pub(in crate::layout) fn set_synced(
+            &self,
+            base: RegistryBase,
+            layout: Option<Layout>,
+            behind: bool,
+        ) {
+            *self.synced.lock() = Synced {
+                base,
+                layout,
+                behind,
+            };
+        }
+
+        #[cfg(test)]
+        fn wait_if_slow(&self) {
+            let slow = *self.slow.lock();
+            if !slow.is_zero() {
+                std::thread::sleep(slow);
+            }
+        }
+
+        #[cfg(not(test))]
+        fn wait_if_slow(&self) {}
+
+        /// O `Get` da releitura (S2b-2).
+        pub(in crate::layout) fn reread(&self) -> Result<(RegistryVersion, Layout), WriteError> {
+            #[cfg(test)]
+            self.rereads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.client().registry_get_or_fail().map_err(classify)
+        }
+
+        /// A troca inteira em cima de `base`.
+        pub(in crate::layout) fn replace(
+            &self,
+            layout: &Layout,
+            base: RegistryBase,
+        ) -> Result<RegistryVersion, WriteError> {
+            self.wait_if_slow();
+            #[cfg(test)]
+            {
+                self.sent.lock().1 += 1;
+            }
+            self.client()
+                .registry_replace(layout, base)
+                .map_err(classify)
+        }
+
+        /// Uma mutação em cima de `expect` (S2b-2b).
+        pub(in crate::layout) fn change(
+            &self,
+            change: &Change,
+            expect: RegistryVersion,
+        ) -> Result<RegistryVersion, WriteError> {
+            self.wait_if_slow();
+            #[cfg(test)]
+            {
+                self.sent.lock().0 += 1;
+            }
+            self.client()
+                .registry_change(change, expect)
+                .map_err(classify)
         }
     }
 
@@ -272,42 +453,211 @@ mod daemon {
         StorageError::Other(format!("registro do daemon: {why}"))
     }
 
+    /// O caminho do boot (a migração ou a primeira troca inteira). As
+    /// gravações das mutações passam pelo `LayoutManager::flush`.
     impl Storage for DaemonRegistry {
         fn load(&self) -> Result<Option<Layout>, StorageError> {
-            let (version, layout) = self.client.registry_get().map_err(other)?;
-            *self.base.lock() = RegistryBase::Version(version);
+            let (version, layout) = self.reread().map_err(other)?;
+            self.set_synced(RegistryBase::Version(version), Some(layout.clone()), false);
             Ok((version.generation > 0).then_some(layout))
         }
 
         fn save(&self, layout: &Layout) -> Result<(), StorageError> {
-            let mut base = self.base.lock();
-            let why = match self.client.registry_replace(layout, *base) {
+            let base = self.base();
+            let why = match self.replace(layout, base) {
                 Ok(version) => {
-                    *base = RegistryBase::Version(version);
+                    self.set_synced(RegistryBase::Version(version), Some(layout.clone()), false);
                     return Ok(());
                 }
-                // Sem resposta: nada a reaplicar com certeza.
-                Err(Failure::Uncertain(why)) => return Err(other(why)),
-                Err(Failure::Refused(why)) => why,
+                // Queda ou recusa do conteúdo: reler não adianta (S2b-2b).
+                Err(e @ (WriteError::Down(_) | WriteError::Refused(_))) => return Err(other(e)),
+                Err(WriteError::Conflict(why)) => why,
             };
-            // Recusado: outro cliente gravou no meio (`Stale`, `AlreadyWritten`),
-            // o registro recomeçou (`Recreated`) — ou o conteúdo não cabe, e a
-            // segunda volta recusa igual. Relê a versão e reaplica uma vez.
-            let (version, _) = self.client.registry_get().map_err(other)?;
-            let retry = match *base {
+            // Outro cliente gravou no meio (`Stale`, `AlreadyWritten`) ou o
+            // registro recomeçou (`Recreated`): relê a versão e reaplica uma
+            // vez.
+            let (version, _) = self.reread().map_err(other)?;
+            let retry = match base {
                 RegistryBase::Migrate if version.generation == 0 => RegistryBase::Migrate,
                 _ => RegistryBase::Version(version),
             };
-            match self.client.registry_replace(layout, retry) {
-                Ok(version) => {
-                    eprintln!(
-                        "[tyba] registro do daemon mudou por fora ({why}); layout reaplicado"
-                    );
-                    *base = RegistryBase::Version(version);
-                    Ok(())
-                }
-                Err(e) => Err(other(e)),
+            let version = self.replace(layout, retry).map_err(other)?;
+            eprintln!("[tyba] registro do daemon mudou por fora ({why}); layout reaplicado");
+            self.set_synced(RegistryBase::Version(version), Some(layout.clone()), false);
+            Ok(())
+        }
+    }
+}
+
+/// As mudanças por `Change` (S2b-2b): quando a lista de mutações locais
+/// leva a base do registro exatamente à tela, e quando ela pode ser refeita
+/// em cima de uma versão mais nova.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod plan {
+    use tyba_registry::{Change, Layout};
+
+    use crate::layout::Pending;
+
+    /// Acima disto a troca inteira sai mais barata que uma `Change` por vez
+    /// (cada uma é uma volta e uma gravação no daemon).
+    pub(in crate::layout) const MAX_CHANGES: usize = 8;
+
+    /// O mesmo layout como vai ao fio (o histórico de abas não vai).
+    pub(in crate::layout) fn same(a: &Layout, b: &Layout) -> bool {
+        match (serde_json::to_value(a), serde_json::to_value(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// A mudança depende do histórico de abas, que não vai ao registro e é
+    /// diferente em cada processo: voltar aba, ou fechar a aba ativa de uma
+    /// sessão (a próxima ativa sai do histórico). Essas vão inteiras.
+    fn reads_history(before: &Layout, after: &Layout, change: &Change) -> bool {
+        if matches!(change, Change::BackTab) {
+            return true;
+        }
+        before.sessions.iter().any(|s| {
+            s.active_tab.is_some_and(|active| {
+                after
+                    .session(s.id)
+                    .is_some_and(|now| !now.tabs.iter().any(|t| t.id == active))
+            })
+        })
+    }
+
+    /// `pending` aplicadas em cima de `base`, na ordem. `None` se alguma
+    /// não é `Change`, não se aplica ali ou depende do histórico.
+    pub(in crate::layout) fn replay(base: &Layout, pending: &[Pending]) -> Option<Layout> {
+        let mut layout = base.clone();
+        for change in pending {
+            let change = change.as_ref()?;
+            let before = layout.clone();
+            layout.apply(change.clone()).ok()?;
+            if reads_history(&before, &layout, change) {
+                return None;
             }
+        }
+        Some(layout)
+    }
+
+    /// As `Change` a mandar, se aplicá-las à base dá exatamente `screen`;
+    /// senão `None` (vai a troca inteira).
+    pub(in crate::layout) fn exact(
+        base: Option<&Layout>,
+        pending: &[Pending],
+        screen: &Layout,
+    ) -> Option<Vec<Change>> {
+        if pending.len() > MAX_CHANGES {
+            return None;
+        }
+        let replayed = replay(base?, pending)?;
+        same(&replayed, screen).then(|| pending.iter().flatten().cloned().collect())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use tyba_registry::{SplitKind, Tag};
+        use uuid::Uuid;
+
+        use super::*;
+
+        /// Uma sessão com duas abas, a segunda com split.
+        fn base() -> Layout {
+            let mut l = Layout::default();
+            let s = l
+                .create_session("dev", None, Uuid::new_v4(), Tag::default())
+                .unwrap();
+            l.create_tab(Uuid::new_v4(), Some(s)).unwrap();
+            let pane = l.focused_pane().unwrap();
+            l.split_pane(pane, SplitKind::V, Uuid::new_v4()).unwrap();
+            l
+        }
+
+        /// S2b-2b: renomear e focar levam a base exatamente à tela — vão
+        /// como `Change`; o daemon aplicando as mesmas chega ao mesmo
+        /// layout.
+        #[test]
+        fn a_change_that_reaches_the_screen_goes_as_a_change() {
+            let base = base();
+            let s = base.sessions[0].id;
+            let first = base.sessions[0].tabs[0].id;
+            let pending = vec![
+                Some(Change::RenameSession {
+                    session: s,
+                    label: "api".into(),
+                }),
+                Some(Change::ActivateTab { tab: first }),
+            ];
+            let mut screen = base.clone();
+            screen.rename_session(s, "api").unwrap();
+            screen.activate_tab(first).unwrap();
+            let sent = exact(Some(&base), &pending, &screen).expect("vai como Change");
+            let mut daemon = base.clone();
+            for change in sent {
+                daemon.apply(change).unwrap();
+            }
+            assert!(same(&daemon, &screen));
+        }
+
+        /// S2b-2b: o que a `Change` não leva exatamente à tela vai inteiro —
+        /// os ids que o daemon geraria no `create`/`split`, o ajuste próprio
+        /// do app depois da mutação (aqui, o zoom), a mutação sem `Change`,
+        /// a que depende do histórico e a base desconhecida.
+        #[test]
+        fn anything_else_falls_back_to_the_whole_layout() {
+            let base = base();
+            let s = base.sessions[0].id;
+            let tabs: Vec<_> = base.sessions[0].tabs.iter().map(|t| t.id).collect();
+
+            let pty = Uuid::new_v4();
+            let mut screen = base.clone();
+            screen.create_tab(pty, Some(s)).unwrap();
+            let create = vec![Some(Change::CreateTab {
+                pty,
+                session: Some(s),
+            })];
+            assert!(exact(Some(&base), &create, &screen).is_none());
+
+            let mut screen = base.clone();
+            screen.activate_tab(tabs[0]).unwrap();
+            screen.sessions[0].tabs[1].zoomed = screen.sessions[0].tabs[1].active_pane;
+            let activate = vec![Some(Change::ActivateTab { tab: tabs[0] })];
+            assert!(exact(Some(&base), &activate, &screen).is_none());
+
+            assert!(exact(Some(&base), &[None], &base).is_none());
+
+            // Fechar a aba ativa: a próxima sai do histórico.
+            let mut screen = base.clone();
+            screen.close_tab(tabs[1]).unwrap();
+            let close = vec![Some(Change::CloseTab { tab: tabs[1] })];
+            assert!(exact(Some(&base), &close, &screen).is_none());
+            // A que não é a ativa vai como `Change`.
+            let mut screen = base.clone();
+            screen.close_tab(tabs[0]).unwrap();
+            let close = vec![Some(Change::CloseTab { tab: tabs[0] })];
+            assert!(exact(Some(&base), &close, &screen).is_some());
+
+            assert!(exact(None, &activate, &base).is_none());
+        }
+
+        /// S2b-2b: a mudança local é refeita em cima da versão nova (outro
+        /// cliente renomeou); a que não cabe mais nela (a aba fechada lá)
+        /// não.
+        #[test]
+        fn local_changes_replay_on_a_newer_version() {
+            let base = base();
+            let s = base.sessions[0].id;
+            let first = base.sessions[0].tabs[0].id;
+            let mut newer = base.clone();
+            newer.rename_session(s, "de fora").unwrap();
+            let pending = vec![Some(Change::ActivateTab { tab: first })];
+            let merged = replay(&newer, &pending).unwrap();
+            assert_eq!(merged.sessions[0].label, "de fora");
+            assert_eq!(merged.sessions[0].active_tab, Some(first));
+
+            newer.close_tab(first).unwrap();
+            assert!(replay(&newer, &pending).is_none());
         }
     }
 }
@@ -336,6 +686,8 @@ mod tests {
         server: Arc<Server>,
         socket: PathBuf,
         _dir: tempfile::TempDir,
+        /// Quantas vezes subiu (o nome do socket da vez).
+        lives: u32,
     }
 
     impl Daemon {
@@ -348,20 +700,56 @@ mod tests {
                 .prefix("ts2b")
                 .tempdir_in("/tmp")
                 .unwrap();
-            let socket = dir.path().join("d.sock");
+            let (server, socket) = Self::serve(dir.path(), 0, with_registry);
+            Daemon {
+                server,
+                socket,
+                _dir: dir,
+                lives: 0,
+            }
+        }
+
+        fn serve(dir: &std::path::Path, life: u32, with_registry: bool) -> (Arc<Server>, PathBuf) {
+            let socket = dir.join(format!("d{life}.sock"));
             let listener = UnixListener::bind(&socket).unwrap();
             let setup = with_registry.then(|| RegistrySetup {
-                dir: dir.path().join("data").join("registry"),
+                dir: dir.join("data").join("registry"),
                 redact: Arc::new(|s: &str| s.to_string()),
             });
             let server = Server::with_registry(Arc::new(Host::new()), setup);
             let serving = Arc::clone(&server);
             std::thread::spawn(move || serving.serve(&listener));
-            Daemon {
-                server,
-                socket,
-                _dir: dir,
-            }
+            (server, socket)
+        }
+
+        /// O daemon some: para de aceitar, o socket sai, e a conexão de
+        /// controle do app (`app`) cai — como quando o processo morre.
+        fn die(&self, app: &LayoutManager) {
+            self.server.stop(&self.socket);
+            let _ = std::fs::remove_file(&self.socket);
+            app.target.daemon().unwrap().client().break_control();
+        }
+
+        /// Um daemon novo no mesmo perfil (a mesma pasta do registro), num
+        /// socket novo: a conexão velha não volta a ele sozinha.
+        fn come_back(&mut self) {
+            self.lives += 1;
+            let (server, socket) = Self::serve(self._dir.path(), self.lives, true);
+            self.server = server;
+            self.socket = socket;
+        }
+
+        /// Como o app reconecta: ao socket da vez.
+        fn reconnect(&self) -> super::Reconnect {
+            let dir = self._dir.path().to_path_buf();
+            Box::new(move || {
+                let newest = (0..100)
+                    .rev()
+                    .map(|n| dir.join(format!("d{n}.sock")))
+                    .find(|p| p.exists())
+                    .ok_or("sem daemon")?;
+                DaemonClient::connect(&newest)
+            })
         }
 
         fn client(&self) -> Arc<DaemonClient> {
@@ -488,7 +876,10 @@ mod tests {
                 .registry_replace(&layout, RegistryBase::Migrate),
             Err(Failure::Refused(_))
         ));
-        assert!(super::DaemonRegistry::new(daemon.remote_client(), RegistryBase::Migrate).is_err());
+        assert!(
+            super::DaemonRegistry::new(daemon.remote_client(), RegistryBase::Migrate, None)
+                .is_err()
+        );
         assert_eq!(daemon.client().registry_get().unwrap().0.generation, 0);
     }
 
@@ -964,8 +1355,9 @@ mod tests {
     }
 
     /// Gate da S2b-2a: com mudança na tela que não chegou ao registro — o
-    /// arrasto em curso, a gravação que falhou — a releitura não a apaga; a
-    /// próxima gravação que dá certo leva a tela.
+    /// arrasto em curso, a gravação que falhou — a releitura não a apaga.
+    /// S2b-2b: a gravação seguinte refaz a mudança da tela em cima da versão
+    /// de fora (rebase) — as duas ficam, no registro e na tela.
     #[test]
     fn a_refresh_never_overwrites_an_unsaved_change() {
         let daemon = Daemon::start(true);
@@ -976,10 +1368,15 @@ mod tests {
         assert!(!mgr.refresh_from_daemon_registry(None, &valid).unwrap());
         assert_eq!(mgr.state().workspaces[0].name, "dev");
         mgr.set_split_ratio(split, 0.3, true).unwrap();
-        assert_eq!(
-            daemon.client().registry_get().unwrap().1.sessions[0].label,
-            "dev"
-        );
+        let saved = daemon.client().registry_get().unwrap().1;
+        assert_eq!(saved.sessions[0].label, "de fora");
+        let ratio = |l: &tyba_registry::Layout| match l.sessions[0].tabs[0].root.as_ref() {
+            Some(tyba_registry::PaneNode::Split { ratio, .. }) => *ratio,
+            _ => panic!("split"),
+        };
+        assert_eq!(ratio(&saved), 0.3);
+        assert_eq!(mgr.state().workspaces[0].name, "de fora");
+        assert_eq!(mgr.read(ratio), 0.3);
 
         let ws = mgr.state().workspaces[0].id;
         let long = "n".repeat(600);
@@ -1153,5 +1550,202 @@ mod tests {
             daemon.client().registry_get().unwrap().1.sessions[0].label,
             "segue"
         );
+    }
+
+    /// As `Change` e trocas inteiras que `mgr` mandou.
+    fn sent(mgr: &LayoutManager) -> (u64, u64) {
+        *mgr.target.daemon().unwrap().sent.lock()
+    }
+
+    /// Os avisos ao dono, num canal.
+    fn notices(mgr: &LayoutManager) -> std::sync::mpsc::Receiver<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = parking_lot::Mutex::new(tx);
+        mgr.on_registry_notice(move |m| {
+            let _ = tx.lock().send(m.to_string());
+        });
+        rx
+    }
+
+    /// S2b-2b: a mutação que a `Change` leva exatamente à tela vai como
+    /// `Change`; a que o daemon faria diferente (o split, em que ele gera
+    /// os ids) vai inteira. Nos dois casos o registro fica igual à tela.
+    #[test]
+    fn a_mutation_goes_as_a_change_only_when_exact() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        let before = sent(&mgr);
+        let ws = mgr.state().workspaces[0].id;
+        mgr.rename_workspace(ws, "api").unwrap();
+        let focused = mgr.read(|l| l.focused_pane()).unwrap();
+        mgr.focus_pane(focused).unwrap();
+        assert_eq!(sent(&mgr), (before.0 + 2, before.1));
+
+        mgr.split_pane(focused, SplitKind::H, Uuid::new_v4())
+            .unwrap();
+        assert_eq!(sent(&mgr), (before.0 + 2, before.1 + 1));
+        let saved = daemon.client().registry_get().unwrap().1;
+        let screen = mgr.registry.snapshot_redacted().1;
+        assert!(super::plan::same(&saved, &screen));
+    }
+
+    /// S2b-2b: conexão caída não é conflito — a gravação erra sem `Get` nem
+    /// troca inteira, a mudança fica na tela e o dono é avisado uma vez.
+    #[test]
+    fn a_dropped_daemon_is_not_reread() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        let told = notices(&mgr);
+        daemon.die(&mgr);
+        let before = sent(&mgr);
+        let ws = mgr.state().workspaces[0].id;
+        assert!(mgr.rename_workspace(ws, "fora").is_err());
+        assert!(mgr.rename_workspace(ws, "fora 2").is_err());
+        assert_eq!(rereads(&mgr), 0);
+        assert_eq!(sent(&mgr), (before.0 + 2, before.1));
+        assert_eq!(mgr.state().workspaces[0].name, "fora 2");
+        assert_eq!(told.try_recv().unwrap(), super::super::NOTICE_DAEMON_DOWN);
+        assert!(told.try_recv().is_err());
+    }
+
+    /// S2b-2b: com o daemon lento, a gravação sai fora do lock do layout —
+    /// a tela lê (e muda a memória) enquanto ele responde.
+    #[test]
+    fn a_slow_daemon_never_holds_the_layout_lock() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        *mgr.target.daemon().unwrap().slow.lock() = Duration::from_millis(1500);
+        let ws = mgr.state().workspaces[0].id;
+        let writer = {
+            let mgr = Arc::clone(&mgr);
+            std::thread::spawn(move || mgr.rename_workspace(ws, "devagar"))
+        };
+        eventually("a memória mudou", || {
+            mgr.state().workspaces[0].name == "devagar"
+        });
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            let _ = mgr.state();
+        }
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(!writer.is_finished());
+        writer.join().unwrap().unwrap();
+        assert_eq!(
+            daemon.client().registry_get().unwrap().1.sessions[0].label,
+            "devagar"
+        );
+    }
+
+    /// S2b-2b: o daemon cai e volta (um processo novo, noutro socket) sem o
+    /// registro mudar — a tela vence: o que ela mudou enquanto ele estava
+    /// fora chega ao registro na volta.
+    #[test]
+    fn a_daemon_that_comes_back_takes_the_screen() {
+        let mut daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        mgr.reconnect_daemon_registry_with(daemon.reconnect());
+        daemon.die(&mgr);
+        let ws = mgr.state().workspaces[0].id;
+        assert!(mgr.rename_workspace(ws, "offline").is_err());
+        assert!(mgr.recover_daemon_registry().is_err());
+
+        daemon.come_back();
+        assert!(!mgr.recover_daemon_registry().unwrap());
+        assert_eq!(
+            daemon.client().registry_get().unwrap().1.sessions[0].label,
+            "offline"
+        );
+        mgr.rename_workspace(ws, "de volta").unwrap();
+        assert_eq!(
+            daemon.client().registry_get().unwrap().1.sessions[0].label,
+            "de volta"
+        );
+    }
+
+    /// S2b-2b: o daemon cai e, na volta, o registro mudou (outro cliente
+    /// gravou) — o registro vence, a mudança da tela feita nesse meio sai e
+    /// o dono é avisado.
+    #[test]
+    fn a_daemon_that_comes_back_changed_wins() {
+        let mut daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        let told = notices(&mgr);
+        mgr.reconnect_daemon_registry_with(daemon.reconnect());
+        daemon.die(&mgr);
+        let ws = mgr.state().workspaces[0].id;
+        assert!(mgr.rename_workspace(ws, "offline").is_err());
+        assert_eq!(told.try_recv().unwrap(), super::super::NOTICE_DAEMON_DOWN);
+
+        daemon.come_back();
+        rename_from_outside(&daemon, "de fora");
+        assert!(mgr.recover_daemon_registry().unwrap());
+        assert_eq!(mgr.state().workspaces[0].name, "de fora");
+        assert_eq!(told.try_recv().unwrap(), super::super::NOTICE_REGISTRY_WON);
+        mgr.rename_workspace(ws, "depois").unwrap();
+        assert_eq!(
+            daemon.client().registry_get().unwrap().1.sessions[0].label,
+            "depois"
+        );
+    }
+
+    /// S2b-2b: os avisos também passam ao daemon novo — antes, a
+    /// conferência de pid os deixava parados no velho para sempre.
+    #[test]
+    fn the_watch_follows_the_daemon_that_came_back() {
+        let mut daemon = Daemon::start(true);
+        let (_store, valid, mgr) = booted(&daemon);
+        mgr.reconnect_daemon_registry_with(daemon.reconnect());
+        let (opened, streams) = std::sync::mpsc::channel();
+        let opened = parking_lot::Mutex::new(opened);
+        let known = valid.clone();
+        mgr.watch_registry_with(
+            move |d| {
+                let watch = d.client().registry_watch()?;
+                let _ = opened.lock().send(watch.stream());
+                Ok(watch)
+            },
+            move || known.clone(),
+            || {},
+        );
+        let first = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+        daemon.die(&mgr);
+        first.shutdown(std::net::Shutdown::Both).unwrap();
+        daemon.come_back();
+        streams
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a inscrição reabriu no daemon novo");
+        rename_from_outside(&daemon, "no daemon novo");
+        eventually("o aviso do daemon novo chegou", || {
+            mgr.state().workspaces[0].name == "no daemon novo"
+        });
+    }
+
+    /// S2b-2b: outro cliente mudou no meio — a `Change` desta tela volta
+    /// `Stale` e é refeita em cima da versão nova (as duas ficam, e a tela
+    /// passa a ter a de fora); a mutação que não dá para refazer (o split)
+    /// grava a tela inteira, e o dono é avisado.
+    #[test]
+    fn a_stale_change_is_rebased_or_the_screen_wins_and_tells() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        let told = notices(&mgr);
+        let tab = mgr.state().workspaces[0].tabs[0].id;
+        let other = Uuid::new_v4();
+        mgr.create_tab(other, None).unwrap();
+        rename_from_outside(&daemon, "de fora");
+        mgr.activate_tab(tab).unwrap();
+        let saved = daemon.client().registry_get().unwrap().1;
+        assert_eq!(saved.sessions[0].label, "de fora");
+        assert_eq!(saved.sessions[0].active_tab, Some(tab));
+        assert_eq!(mgr.state().workspaces[0].name, "de fora");
+        assert!(told.try_recv().is_err());
+
+        rename_from_outside(&daemon, "de fora de novo");
+        let focused = mgr.read(|l| l.focused_pane()).unwrap();
+        mgr.split_pane(focused, SplitKind::H, Uuid::new_v4())
+            .unwrap();
+        let saved = daemon.client().registry_get().unwrap().1;
+        assert_eq!(saved.sessions[0].label, "de fora");
+        assert_eq!(told.try_recv().unwrap(), super::super::NOTICE_SCREEN_WON);
     }
 }

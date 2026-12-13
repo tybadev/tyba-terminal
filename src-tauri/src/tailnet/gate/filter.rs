@@ -191,12 +191,17 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
     match header {
         Request::Hello { v: _ } | Request::AgentEvent { v: _, event: _ } => Verdict::Close,
         Request::RegistryGet { seq }
-        | Request::RegistryChange { seq, change: _ }
+        | Request::RegistryChange {
+            seq,
+            change: _,
+            expect: _,
+        }
         | Request::RegistryReplace {
             seq,
             expect: _,
             migrate: _,
-        } => refuse(seq, OUTSIDE),
+        }
+        | Request::RegistryWatch { seq } => refuse(seq, OUTSIDE),
         Request::List { seq } => {
             if pending.begin(seq, InFlight::List) {
                 Verdict::Forward(Frame::new(Request::List { seq }))
@@ -300,7 +305,8 @@ fn seq_of(r: &Request) -> Option<u64> {
         | Request::Query { seq, .. }
         | Request::RegistryGet { seq }
         | Request::RegistryChange { seq, .. }
-        | Request::RegistryReplace { seq, .. } => Some(*seq),
+        | Request::RegistryReplace { seq, .. }
+        | Request::RegistryWatch { seq } => Some(*seq),
     }
 }
 
@@ -430,7 +436,8 @@ pub fn reply(
             seq: _,
             version: _,
             outcome: _,
-        } => return None,
+        }
+        | Reply::RegistryUpdated { version: _ } => return None,
     };
     Some(Frame { header, body })
 }
@@ -655,6 +662,24 @@ mod tests {
         }
         let v = req(Request::List { seq: 1 << 40 }, &known, &pending);
         assert!(in_flight(&v, 1 << 40));
+    }
+
+    /// O registro de sessões não passa pelo portão: nem a inscrição nos
+    /// avisos (S2b-2) nem a mudança com `expect` (S2b-2b).
+    #[test]
+    fn registry_requests_never_reach_the_daemon() {
+        let known = Known::default();
+        let pending = Pending::default();
+        for request in [
+            Request::RegistryWatch { seq: 1 },
+            Request::RegistryChange {
+                seq: 2,
+                change: tyba_registry::Change::BackTab,
+                expect: None,
+            },
+        ] {
+            assert!(matches!(req(request, &known, &pending), Verdict::Refuse(_)));
+        }
     }
 
     /// Campo a campo: o que não está na allowlist não sai (o `pid` e o `meta`

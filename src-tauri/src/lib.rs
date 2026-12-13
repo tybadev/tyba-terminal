@@ -14545,6 +14545,16 @@ fn run_boot(
     // lá aos PTYs que o daemon segura).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if layout.in_daemon_registry() {
+        // S2b-2b: o daemon que cai e volta — a gravação avisa o dono, e a
+        // volta reconecta ao daemon que serve agora (o mesmo caminho do boot).
+        let socket = daemon::resolve_daemon_socket_path();
+        layout.reconnect_daemon_registry_with(Box::new(move || {
+            daemon::client::connect_or_start(&socket)
+        }));
+        let to = app.clone();
+        layout.on_registry_notice(move |message| {
+            let _ = to.emit(layout::EVENT_REGISTRY_NOTICE, message.to_string());
+        });
         let known = Arc::clone(&sessions);
         let to = app.clone();
         layout.watch_daemon_registry(
