@@ -58,11 +58,13 @@ impl Storage for SqliteStorage {
                 .iter()
                 .filter_map(|w| w.side_view.as_deref().and_then(side_view_session)),
         );
+        let mut workspaces = rows_to_workspaces(&rows, &cited);
+        // O zoom mora fora das linhas (gate da S1b: a cópia para o registro
+        // do daemon não pode perdê-lo).
+        let zoom = self.store.get_setting(KEY_ZOOMED_PANES).map_err(other)?;
+        arrange::restore_zoom(&mut workspaces, zoom.as_deref());
         let mut layout = Layout {
-            sessions: rows_to_workspaces(&rows, &cited)
-                .into_iter()
-                .map(|w| view::session(w).0)
-                .collect(),
+            sessions: workspaces.into_iter().map(|w| view::session(w).0).collect(),
             active_session: self
                 .store
                 .get_setting(KEY_ACTIVE_WORKSPACE)
@@ -123,5 +125,27 @@ mod tests {
         layout.sessions[0].history.clear();
         loaded.sessions[0].history.clear();
         assert_eq!(loaded, layout);
+    }
+
+    /// O zoom mora numa chave à parte e volta no `load` (o que a cópia para
+    /// o registro do daemon lê).
+    #[test]
+    fn the_zoom_loads_back() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let storage = SqliteStorage::new(Arc::clone(&store));
+        let mut layout = Layout::default();
+        let pty = Uuid::new_v4();
+        layout
+            .create_session("dev", None, pty, Default::default())
+            .unwrap();
+        let pane = layout.locate_pty(pty).unwrap().2;
+        let right = layout
+            .split_pane(pane, tyba_registry::SplitKind::H, Uuid::new_v4())
+            .unwrap();
+        let tab = layout.sessions[0].tabs[0].id;
+        layout.set_zoom(tab, Some(right)).unwrap();
+        storage.save(&layout).unwrap();
+        let loaded = storage.load().unwrap().unwrap();
+        assert_eq!(loaded.sessions[0].tabs[0].zoomed, Some(right));
     }
 }

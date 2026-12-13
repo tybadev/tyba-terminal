@@ -50,6 +50,10 @@ pub const DEFAULT_ORBIT_NOTES_DIR: &str = ".tyba/notas";
 pub const KEY_EXPERIMENTAL_CODEX_APP_SERVER: &str = "experimental.codex_app_server";
 /// Tailscale embutido ([`crate::tailnet`]): sem `true` o nó nunca sobe.
 pub const KEY_EXPERIMENTAL_TAILNET: &str = "experimental.tailnet";
+/// S2b do registro de sessões: o layout passa a gravar no registro do daemon
+/// local (e o SQLite de layout fica como cópia legada). Sem `true`, tudo como
+/// antes. Lida só no boot ([`crate::layout::sessions_in_daemon_enabled`]).
+pub const KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON: &str = "experimental.sessions_in_daemon";
 /// `[security] git_jail`: todo git que o TYBA dispara roda na jaula. Ausente =
 /// ligada; `false` volta ao detector (só repositório com config perigosa
 /// vista). Ver [`crate::sandbox::git::wrap`].
@@ -151,6 +155,12 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
     },
     Field {
+        section: "experimental",
+        name: "sessions_in_daemon",
+        key: KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON,
+        kind: Kind::Bool,
+    },
+    Field {
         section: "security",
         name: "git_jail",
         key: KEY_SECURITY_GIT_JAIL,
@@ -178,6 +188,7 @@ pub const FILE_KEYS: &[&str] = &[
     KEY_ORBIT_NOTES_DIR,
     KEY_EXPERIMENTAL_CODEX_APP_SERVER,
     KEY_EXPERIMENTAL_TAILNET,
+    KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON,
     KEY_SECURITY_GIT_JAIL,
 ];
 

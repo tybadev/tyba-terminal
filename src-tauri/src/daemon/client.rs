@@ -27,8 +27,8 @@ use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, Pt
 use uuid::Uuid;
 
 use super::protocol::{
-    read_frame, write_frame, Frame, Opaque, PtyInfo, Reply, Request, Sweep, MAX_BODY_BYTES,
-    PROTOCOL_VERSION,
+    read_frame, write_frame, Frame, Opaque, PtyInfo, RegistryVersion, Reply, Request, Sweep,
+    MAX_BODY_BYTES, PROTOCOL_VERSION,
 };
 
 /// O token do pane (M6-B) no env do processo. O daemon o guarda como
@@ -160,6 +160,17 @@ impl Connector {
             Connector::Bridge(bridge) => bridge.dial().map(|(stream, keep)| (stream, Some(keep))),
         }
     }
+}
+
+/// Em cima de quê uma troca inteira do registro entra
+/// ([`DaemonClient::registry_replace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryBase {
+    /// O snapshot conhecido: o daemon recusa se o registro mudou desde ele.
+    Version(RegistryVersion),
+    /// A migração do SQLite do app: só no registro nunca gravado e só no
+    /// daemon local.
+    Migrate,
 }
 
 /// Um processo no daemon remoto ([`DaemonClient::spawn_remote`]): tudo
@@ -952,6 +963,21 @@ impl DaemonClient {
         self.send(build, body, timeout, late_kill)
     }
 
+    /// [`DaemonClient::request`] que devolve o quadro inteiro (o `Registry`
+    /// traz o layout no corpo).
+    fn request_frame(
+        &self,
+        build: impl FnOnce(u64) -> Request,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Frame<Reply>, Failure> {
+        if self.is_closed() {
+            self.reopen()
+                .map_err(|e| Failure::Refused(format!("a conexão com o daemon caiu ({e})")))?;
+        }
+        self.send_frame(build, body, timeout, None)
+    }
+
     /// [`DaemonClient::request`] sem reabrir a conexão caída.
     fn send(
         &self,
@@ -960,6 +986,17 @@ impl DaemonClient {
         timeout: Duration,
         late_kill: Option<Uuid>,
     ) -> Result<Reply, Failure> {
+        self.send_frame(build, body, timeout, late_kill)
+            .map(|frame| frame.header)
+    }
+
+    fn send_frame(
+        &self,
+        build: impl FnOnce(u64) -> Request,
+        body: Vec<u8>,
+        timeout: Duration,
+        late_kill: Option<Uuid>,
+    ) -> Result<Frame<Reply>, Failure> {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
         let generation = {
@@ -1021,7 +1058,7 @@ impl DaemonClient {
                 header: Reply::SpawnAborted { message, .. },
                 ..
             }) => Err(Failure::Uncertain(self.connector.told(message))),
-            Ok(frame) => Ok(frame.header),
+            Ok(frame) => Ok(frame),
             Err(why) => Err(Failure::Uncertain(why)),
         }
     }
@@ -1282,6 +1319,73 @@ impl DaemonClient {
         )
         .map(|_| ())
         .map_err(|e| e.to_string())
+    }
+
+    /// O registro de sessões (v9, S2b): a versão e o layout, redigido pelo
+    /// daemon (padrões) — o app já tinha mandado com a redação completa.
+    pub(crate) fn registry_get(&self) -> Result<(RegistryVersion, tyba_registry::Layout), String> {
+        let frame = self
+            .request_frame(
+                |seq| Request::RegistryGet { seq },
+                Vec::new(),
+                self.connector.deadlines().reply,
+            )
+            .map_err(|e| e.to_string())?;
+        match frame.header {
+            Reply::Registry { version, .. } => {
+                // O erro do `serde_json` cita o valor que não leu: só a posição.
+                let layout = serde_json::from_slice(&frame.body).map_err(|e| {
+                    format!(
+                        "registro ilegível (linha {}, coluna {})",
+                        e.line(),
+                        e.column()
+                    )
+                })?;
+                Ok((version, layout))
+            }
+            other => Err(self
+                .connector
+                .unexpected("registro: resposta inesperada", &other)),
+        }
+    }
+
+    /// Troca o registro inteiro pelo `layout`, que quem chama já redigiu
+    /// (a redação completa do app: literais do Orbit e impressões). A
+    /// migração ([`RegistryBase::Migrate`]) só vale no daemon local: pela
+    /// ponte ou pelo socket encaminhado de um host, recusada aqui, antes de
+    /// sair qualquer byte.
+    pub(crate) fn registry_replace(
+        &self,
+        layout: &tyba_registry::Layout,
+        base: RegistryBase,
+    ) -> Result<RegistryVersion, Failure> {
+        let (expect, migrate) = match base {
+            RegistryBase::Version(v) => (Some(v), false),
+            RegistryBase::Migrate if self.is_remote() => {
+                return Err(Failure::Refused(
+                    "a migração do layout só vale no daemon local".into(),
+                ))
+            }
+            RegistryBase::Migrate => (None, true),
+        };
+        let body = serde_json::to_vec(layout)
+            .map_err(|_| Failure::Refused("registro: falha ao serializar".into()))?;
+        match self.request(
+            |seq| Request::RegistryReplace {
+                seq,
+                expect,
+                migrate,
+            },
+            body,
+            self.connector.deadlines().reply,
+            None,
+        )? {
+            Reply::RegistryChanged { version, .. } => Ok(version),
+            other => Err(Failure::Refused(
+                self.connector
+                    .unexpected("registro: resposta inesperada", &other),
+            )),
+        }
     }
 
     /// `ECHO` do termios do PTY `id`, perguntado ao daemon.

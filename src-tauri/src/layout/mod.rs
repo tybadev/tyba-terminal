@@ -13,11 +13,18 @@ use crate::session::SessionId;
 pub mod arrange;
 pub mod screens;
 mod sqlite;
+mod target;
 mod view;
 
 pub use tyba_registry::SplitKind;
 
 pub const EVENT_CHANGED: &str = "layout://changed";
+
+/// A flag `[experimental] sessions_in_daemon` (S2b), pelo valor do
+/// `config.toml`. Só `"true"` liga; ausente = desligada.
+pub fn sessions_in_daemon_enabled(value: Option<&str>) -> bool {
+    value == Some("true")
+}
 
 const KEY_ACTIVE_WORKSPACE: &str = "layout.active_workspace";
 /// JSON `{ <workspace id>: FilesScreen }` — a tela de Arquivos de cada
@@ -26,6 +33,8 @@ const KEY_FILE_SCREENS: &str = "layout.file_screens";
 /// JSON `{ <tab id>: <pane id> }` — o pane maximizado de cada aba
 /// (`Tab::zoomed`), que não cabe nas linhas de layout.
 const KEY_ZOOMED_PANES: &str = "layout.zoomed_panes";
+/// Marca de que o layout deste banco já foi para o registro do daemon (S2b).
+const KEY_IN_DAEMON_REGISTRY: &str = "layout.in_daemon_registry";
 const MIN_RATIO: f64 = 0.1;
 const MAX_RATIO: f64 = 0.9;
 
@@ -83,8 +92,8 @@ impl From<RegistryError> for LayoutError {
             RegistryError::TooDeep(id) => LayoutError::TooDeep(id),
             RegistryError::InvalidRatio(r) => LayoutError::InvalidRatio(r),
             RegistryError::Storage(e) => LayoutError::Storage(e),
-            // Só do `replace`/`update_at`/`apply` e do registro no arquivo,
-            // que o app ainda não usa (S2b).
+            // Só do `replace`/`update_at`/`apply` e do registro no arquivo;
+            // pelo daemon (S2b) chegam como texto, em `Storage`.
             e @ (RegistryError::Stale { .. }
             | RegistryError::TreeTooDeep(_)
             | RegistryError::FieldTooLong { .. }
@@ -538,6 +547,12 @@ struct Extras {
     /// As folhas de cada aba com zoom no momento do zoom: se o conjunto muda
     /// (pane entrou ou saiu), o zoom cai.
     zoom_leaves: HashMap<TabId, Vec<PaneId>>,
+    /// Os workspaces que estiveram no layout desta execução. A gravação das
+    /// telas de Arquivos só descarta a entrada de quem passou por aqui e
+    /// saiu (fechado); a de quem esta execução nunca viu fica — é de um
+    /// workspace que só o registro do daemon tem, e uma execução com a
+    /// cópia antiga do SQLite não pode apagá-la (gate da S2b-1).
+    known: HashSet<WorkspaceId>,
 }
 
 /// Sessão em foco no workspace: a do pane ativo — ou, numa aba de editor, a
@@ -585,6 +600,9 @@ fn session_mut(
 pub struct LayoutManager {
     store: Arc<Store>,
     registry: Registry,
+    /// Para onde o `registry` grava: o SQLite, ou o registro do daemon (S2b,
+    /// [`Self::attach_daemon_registry`]).
+    target: Arc<target::Target>,
     /// Tomado SEMPRE antes do lock do registro (que o `update` toma por
     /// dentro): toda escrita no registro acontece com este lock de escrita, e
     /// quem lê os dois recebe um par coerente.
@@ -595,7 +613,11 @@ pub type SharedLayout = Arc<LayoutManager>;
 
 impl LayoutManager {
     pub fn new(store: Arc<Store>) -> Self {
-        let storage = sqlite::SqliteStorage::new(Arc::clone(&store));
+        let target = Arc::new(target::Target::default());
+        let storage = target::Routed {
+            sqlite: sqlite::SqliteStorage::new(Arc::clone(&store)),
+            target: Arc::clone(&target),
+        };
         // Princípio 10: nome de workspace e título de aba podem trazer
         // segredo (colado no rename, OSC 0/2) e só saem para o disco redigidos.
         let redact: tyba_registry::Redact =
@@ -604,8 +626,46 @@ impl LayoutManager {
             // Começa vazio: quem enche é o `load_remapped` do boot.
             registry: Registry::new(Layout::default(), Box::new(storage), redact),
             store,
+            target,
             extras: RwLock::new(Extras::default()),
         }
+    }
+
+    /// S2b, com `[experimental] sessions_in_daemon`: daqui em diante o layout
+    /// grava no registro do daemon local, e não mais no SQLite (que fica como
+    /// estava: a cópia legada, lida só quando o daemon falta). Chamado no
+    /// boot, antes do [`Self::load_remapped_from`]. Devolve o layout do
+    /// registro para o boot ler; `None` com o registro nunca gravado: o boot
+    /// lê o SQLite e a primeira gravação é a migração. Erro (daemon sem
+    /// registro, remoto, sem resposta): nada muda, o layout segue no SQLite.
+    ///
+    /// `trusted`: o boot confia no que leu (o banco é o do disco e as sessões
+    /// dele foram lidas — a mesma régua do `kill_orphan_ptys`). Sem isso o
+    /// registro nem é tocado: a migração levaria um layout vazio e a poda
+    /// do boot apagaria as abas de lá (gate da S2b-1). A execução fica no
+    /// SQLite, como antes da flag.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn attach_daemon_registry(
+        &self,
+        client: Arc<crate::daemon::client::DaemonClient>,
+        trusted: bool,
+    ) -> Result<Option<Layout>, String> {
+        use crate::daemon::client::RegistryBase;
+        if !trusted {
+            return Err("o boot não confia no banco de sessões que leu".into());
+        }
+        if client.is_remote() {
+            return Err("o registro de sessões só vale no daemon local".into());
+        }
+        let (version, layout) = client.registry_get()?;
+        let (base, from) = if version.generation == 0 {
+            (RegistryBase::Migrate, None)
+        } else {
+            (RegistryBase::Version(version), Some(layout))
+        };
+        self.target
+            .attach(Box::new(target::DaemonRegistry::new(client, base)?));
+        Ok(from)
     }
 
     /// Muda o layout e as coisas do app em volta dele, e grava. `f` trabalha
@@ -640,6 +700,7 @@ impl LayoutManager {
             arrange::normalize_zoom(layout, &mut staged);
             arrange::track_focus(layout, &mut staged);
             staged.screens.retain(|id, _| layout.session(*id).is_some());
+            staged.known.extend(layout.sessions.iter().map(|s| s.id));
             applied = true;
             Ok(out)
         };
@@ -668,20 +729,31 @@ impl LayoutManager {
         self.save_file_screens(&extras)
     }
 
+    /// Mescla com o que está gravado: a entrada de um workspace que esta
+    /// execução nunca viu ([`Extras::known`]) fica como está. Fora do
+    /// registro depois da migração (a cópia antiga do SQLite), nem a do
+    /// workspace fechado aqui sai: o registro ainda pode tê-lo.
     fn save_file_screens(&self, extras: &Extras) -> Result<(), LayoutError> {
+        let mut saved: HashMap<String, serde_json::Value> = self
+            .store
+            .get_setting(KEY_FILE_SCREENS)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if self.target.attached() || !self.migrated_to_daemon() {
+            saved.retain(|id, _| Uuid::parse_str(id).is_ok_and(|id| !extras.known.contains(&id)));
+        }
         let json = self.registry.read(|layout| {
-            let saved: HashMap<String, screens::FilesScreen> = layout
-                .sessions
-                .iter()
-                .map(|s| {
-                    let files = extras
-                        .screens
-                        .get(&s.id)
-                        .map(|x| x.files.clone())
-                        .unwrap_or_default();
-                    (s.id.to_string(), files)
-                })
-                .collect();
+            for s in &layout.sessions {
+                let files = extras
+                    .screens
+                    .get(&s.id)
+                    .map(|x| x.files.clone())
+                    .unwrap_or_default();
+                saved.insert(
+                    s.id.to_string(),
+                    serde_json::to_value(files).unwrap_or_default(),
+                );
+            }
             serde_json::to_string(&saved).unwrap_or_default()
         });
         self.store.set_setting(KEY_FILE_SCREENS, &json)?;
@@ -705,7 +777,44 @@ impl LayoutManager {
         valid_sessions: &HashSet<SessionId>,
         remap: &HashMap<SessionId, SessionId>,
     ) {
-        let mut rows = self.store.load_layout().unwrap_or_default();
+        self.load_remapped_from(valid_sessions, remap, None);
+    }
+
+    /// [`Self::load_remapped`] a partir do layout do registro do daemon
+    /// (`from`, S2b) ou, sem ele, do SQLite. O do daemon passa pelas mesmas
+    /// linhas, migrações e poda que o do SQLite. Se a gravação do boot no
+    /// registro do daemon falha (a migração recusada, o daemon parou), o
+    /// layout volta ao SQLite nesta execução: degradação explícita, nunca
+    /// tela vazia.
+    pub fn load_remapped_from(
+        &self,
+        valid_sessions: &HashSet<SessionId>,
+        remap: &HashMap<SessionId, SessionId>,
+        from: Option<Layout>,
+    ) {
+        let (mut rows, saved_active, saved_zoom) = match from {
+            Some(layout) => {
+                let views: Vec<Workspace> = layout
+                    .sessions
+                    .iter()
+                    .map(|s| view::workspace(s, Default::default()))
+                    .collect();
+                (
+                    workspaces_to_rows(&views),
+                    layout.active_session,
+                    Some(arrange::zoomed_panes_json(&layout)),
+                )
+            }
+            None => (
+                self.store.load_layout().unwrap_or_default(),
+                self.store
+                    .get_setting(KEY_ACTIVE_WORKSPACE)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| Uuid::parse_str(&s).ok()),
+                self.store.get_setting(KEY_ZOOMED_PANES).ok().flatten(),
+            ),
+        };
         if !remap.is_empty() {
             for pane in rows.panes.iter_mut() {
                 let Some(old) = pane
@@ -755,12 +864,6 @@ impl LayoutManager {
             ws.screens.files.absorb(migrated);
         }
 
-        let saved_active = self
-            .store
-            .get_setting(KEY_ACTIVE_WORKSPACE)
-            .ok()
-            .flatten()
-            .and_then(|s| Uuid::parse_str(&s).ok());
         let active = saved_active
             .filter(|id| workspaces.iter().any(|w| w.id == *id))
             .or_else(|| workspaces.first().map(|w| w.id));
@@ -772,7 +875,6 @@ impl LayoutManager {
             }
         }
 
-        let saved_zoom = self.store.get_setting(KEY_ZOOMED_PANES).ok().flatten();
         arrange::restore_zoom(&mut workspaces, saved_zoom.as_deref());
 
         let mut sessions = Vec::with_capacity(workspaces.len());
@@ -782,7 +884,7 @@ impl LayoutManager {
             screens.insert(session.id, ws_screens);
             sessions.push(session);
         }
-        let _ = self.mutate(|layout, extras| {
+        let _ = self.mutate_unsaved(|layout, extras| {
             *layout = Layout {
                 sessions,
                 active_session: active,
@@ -794,6 +896,44 @@ impl LayoutManager {
             arrange::remember_zoom_leaves(layout, extras);
             Ok(())
         });
+        // A gravação do layout e a das telas, separadas: só a falha da
+        // primeira (o `Replace` no daemon) solta o registro; erro do SQLite
+        // nas telas não tem nada com o daemon (gate da S2b-1).
+        let extras = self.extras.write();
+        if let Err(e) = self.registry.save() {
+            if self.target.detach() {
+                eprintln!("[tyba] registro do daemon não gravou o layout ({e}); segue no SQLite");
+                if let Err(e) = self.registry.save() {
+                    eprintln!("[tyba] layout não gravou no SQLite: {e}");
+                }
+            } else {
+                eprintln!("[tyba] layout não gravou no SQLite: {e}");
+            }
+        }
+        if let Err(e) = self.save_file_screens(&extras) {
+            eprintln!("[tyba] telas de Arquivos não gravaram no SQLite: {e}");
+        }
+        if self.target.attached() {
+            if let Err(e) = self.store.set_setting(KEY_IN_DAEMON_REGISTRY, "1") {
+                eprintln!("[tyba] marca do registro do daemon não gravou: {e}");
+            }
+        }
+    }
+
+    /// O layout já foi para o registro do daemon nalgum boot deste banco
+    /// (a marca que o [`Self::load_remapped_from`] grava). Com isso e o
+    /// registro solto, o que está na tela é a cópia antiga do SQLite.
+    pub fn migrated_to_daemon(&self) -> bool {
+        self.store
+            .get_setting(KEY_IN_DAEMON_REGISTRY)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// O layout grava no registro do daemon (S2b).
+    pub fn in_daemon_registry(&self) -> bool {
+        self.target.attached()
     }
 
     pub fn state(&self) -> LayoutState {
@@ -1476,7 +1616,19 @@ type Built = Result<PaneNode, Vec<PaneId>>;
 /// `None` é linha malformada. Viewer aposentado vira subárvore vazia; split
 /// com um filho vazio vira o outro, e com os dois vazios fica vazio e sobe.
 /// `moved` recebe, de cada pane podado, a folha que tomou o lugar dele.
-fn build_node(id: &str, panes: &[PaneRow], moved: &mut HashMap<PaneId, PaneId>) -> Option<Built> {
+/// `depth`: o nível do nó (a raiz é 1). Acima do teto do registro a aba não
+/// volta, como uma árvore ilegível: sem o teto, um laço de `parent_id` ou uma
+/// árvore funda demais estourava a pilha no boot, e a migração para o daemon
+/// seria recusada (`TreeTooDeep`).
+fn build_node(
+    id: &str,
+    panes: &[PaneRow],
+    moved: &mut HashMap<PaneId, PaneId>,
+    depth: usize,
+) -> Option<Built> {
+    if depth > tyba_registry::tree::MAX_PANE_DEPTH {
+        return None;
+    }
     let row = panes.iter().find(|p| p.id == id)?;
     let pane_id = Uuid::parse_str(&row.id).ok()?;
     match row.split.as_deref() {
@@ -1498,8 +1650,8 @@ fn build_node(id: &str, panes: &[PaneRow], moved: &mut HashMap<PaneId, PaneId>) 
             if children.len() != 2 {
                 return None;
             }
-            let first = build_node(&children[0].id, panes, moved)?;
-            let second = build_node(&children[1].id, panes, moved)?;
+            let first = build_node(&children[0].id, panes, moved, depth + 1)?;
+            let second = build_node(&children[1].id, panes, moved, depth + 1)?;
             Some(match (first, second) {
                 (Ok(first), Ok(second)) => Ok(PaneNode::Split {
                     id: pane_id,
@@ -1557,7 +1709,7 @@ fn build_tab(row: &TabRow, panes: &[PaneRow], valid: &HashSet<SessionId>) -> Opt
         .iter()
         .find(|p| p.tab_id == row.id && p.parent_id.is_none())?;
     let mut moved = HashMap::new();
-    let root = build_node(&root_row.id, panes, &mut moved)?
+    let root = build_node(&root_row.id, panes, &mut moved, 1)?
         .ok()?
         .retain_sessions(valid)?;
     let active_pane = row
@@ -1730,6 +1882,7 @@ mod tests {
                 Box::new(FailingStorage),
                 Box::new(|s| s.to_string()),
             ),
+            target: Default::default(),
             extras: RwLock::new(Extras::default()),
         };
         let s0 = sid();
@@ -1749,6 +1902,46 @@ mod tests {
 
     fn sid() -> SessionId {
         Uuid::new_v4()
+    }
+
+    /// Uma árvore em escada com `depth` níveis (a raiz é 1).
+    fn chain(depth: usize, valid: &mut HashSet<SessionId>) -> PaneNode {
+        let leaf = |valid: &mut HashSet<SessionId>| {
+            let session_id = sid();
+            valid.insert(session_id);
+            PaneNode::Leaf {
+                id: Uuid::new_v4(),
+                session_id,
+            }
+        };
+        if depth == 1 {
+            return leaf(valid);
+        }
+        PaneNode::Split {
+            id: Uuid::new_v4(),
+            split: SplitKind::V,
+            ratio: 0.5,
+            first: Box::new(leaf(valid)),
+            second: Box::new(chain(depth - 1, valid)),
+        }
+    }
+
+    /// Árvore acima do teto no SQLite (gate da S1b): o boot não recursa sem
+    /// fim e a aba não volta, então a migração para o daemon nunca leva uma
+    /// árvore que ele recusaria (`TreeTooDeep`). No teto, volta inteira.
+    #[test]
+    fn a_tree_deeper_than_the_cap_does_not_come_back_from_the_rows() {
+        let max = tyba_registry::tree::MAX_PANE_DEPTH;
+        let mgr = manager();
+        mgr.create_workspace("dev", None, sid()).unwrap();
+        let template = mgr.state().workspaces[0].clone();
+        for (depth, comes_back) in [(max, true), (max + 1, false), (max * 8, false)] {
+            let mut valid = HashSet::new();
+            let mut ws = template.clone();
+            ws.tabs[0].root = Some(chain(depth, &mut valid));
+            let back = rows_to_workspaces(&workspaces_to_rows(&[ws]), &valid);
+            assert_eq!(back[0].tabs.len(), usize::from(comes_back), "{depth}");
+        }
     }
 
     fn ws(mgr: &LayoutManager) -> WorkspaceId {
