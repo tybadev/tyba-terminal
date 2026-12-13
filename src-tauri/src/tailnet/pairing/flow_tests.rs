@@ -258,7 +258,12 @@ fn whois_refusal_exchanges_no_byte_and_keeps_the_window() {
         assert_eq!(r.unwrap_err(), Failure::Refused(why), "{what}");
         assert!(w.is_open(), "{what}: a janela segue aberta");
         let mut buf = [0u8; 4];
-        assert_eq!(other.read(&mut buf).unwrap(), 0, "{what}: nada respondido");
+        // No Linux, fechar um socket Unix com bytes não lidos chega ao par como
+        // ECONNRESET em vez de EOF; os dois dizem "nada respondido".
+        match other.read(&mut buf) {
+            Ok(n) => assert_eq!(n, 0, "{what}: nada respondido"),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{what}"),
+        }
         assert!(b.store.list().is_empty());
 
         // O mesmo vale para quem disca.
