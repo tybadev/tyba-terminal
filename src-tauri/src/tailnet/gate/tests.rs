@@ -764,6 +764,14 @@ fn list_hides_the_orbit_pids_and_meta_and_only_listed_ids_pass() {
             message: filter::OUTSIDE.into()
         })
     );
+    p.send(Request::RegistryWatch { seq: 10 });
+    assert_eq!(
+        p.recv(),
+        Some(Reply::Error {
+            seq: 10,
+            message: filter::OUTSIDE.into()
+        })
+    );
 
     let seen = d.seen();
     assert!(!seen.iter().any(|r| matches!(
@@ -772,6 +780,7 @@ fn list_hides_the_orbit_pids_and_meta_and_only_listed_ids_pass() {
             | Request::Attach { .. }
             | Request::Write { .. }
             | Request::RegistryGet { .. }
+            | Request::RegistryWatch { .. }
     )));
     assert!(!seen
         .iter()
