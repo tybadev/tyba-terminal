@@ -4,17 +4,34 @@
 
 /// Os comandos que a CLI conhece, na ordem do `--help`.
 pub const COMMANDS: &[&str] = &[
-    "ls", "whoami", "capture", "events", "run", "wait", "send", "focus", "resize", "swap", "move",
-    "close", "zoom", "skill", "help",
+    "ls", "session", "tab", "pane", "whoami", "capture", "events", "run", "wait", "send", "focus",
+    "resize", "swap", "move", "close", "zoom", "skill", "help",
 ];
+
+/// Os comandos que são grupo (`tyba session ls`) e os subcomandos de cada.
+const GROUPS: &[(&str, &[&str])] = &[("session", &["ls"]), ("tab", &["ls"]), ("pane", &["ls"])];
+
+/// Os subcomandos de `command`, se ele for um grupo.
+pub fn subcommands(command: &str) -> Option<&'static [&'static str]> {
+    GROUPS
+        .iter()
+        .find(|(group, _)| *group == command)
+        .map(|(_, subs)| *subs)
+}
 
 pub const GENERAL: &str = "\
 tyba — control the open TYBA app from its terminals
 
 Usage: tyba <command> [options]
 
+Sessions
+  ls                    Show sessions, tabs and panes as a tree
+  session ls            List sessions: label and short id
+  tab ls [-s S]         List tabs, of every session or of S
+  pane ls [-s S] [-t T]
+                        List panes, numbered inside S or T
+
 Inspect
-  ls                    List workspaces, panes and agent state
   whoami                Show the pane you are calling from
   capture <pane>        Print a pane's screen, secrets redacted
   events                Stream changes as they happen
@@ -37,43 +54,109 @@ Agents
   skill [install]       Print or install the skill for Claude Code and Codex
 
 Options
+  -s, --session <S>     Look for <pane> in session S (`run`: open there)
+  -t, --tab <T>         Look for <pane> in tab T (`run`: split it)
   --json                Machine-readable output (every command)
   -h, --help            Show help
 
 <pane> is an id, a label, a position from `tyba ls`, or the end of an id.
-Exit codes: 0 ok · 1 failed · 2 usage · 3 pane not found or ambiguous
+Sessions and tabs are named the same way (`tyba session ls`, `tyba tab ls`).
+With -s or -t, a position counts inside that session or tab.
+Exit codes: 0 ok · 1 failed · 2 usage · 3 not found or ambiguous
             4 TYBA not running · 124 timed out · 130 interrupted
 
 Run `tyba <command> --help` for details.";
 
 const LS: &str = "\
-tyba ls — list workspaces, panes and agent state
+tyba ls — show sessions, tabs and panes as a tree
 
 Usage: tyba ls [--json]
 
-Prints each workspace of the open TYBA with its panes in screen order. A
-pane running an agent shows the agent and its state: running, waiting for
-you, idle, exited or failed.
+Prints each session of the open TYBA (the sidebar), its tabs and the panes
+of each tab in screen order. A pane's number is its position across all
+sessions. A pane running an agent shows the agent and its state: running,
+waiting for you, idle, exited or failed.
 
 Options
-  --json    Stable JSON: {\"workspaces\": [{\"id\", \"name\", \"active\",
-            \"panes\": [{\"id\", \"position\", \"label\", \"kind\", \"agent\"}]}]}
+  --json    Stable JSON: {\"sessions\": [{\"id\", \"short_id\", \"label\",
+            \"active\", \"tabs\": [{\"id\", \"short_id\", \"position\",
+            \"label\", \"active\", \"panes\"}], \"panes\": [{\"id\",
+            \"position\", \"tab\", \"label\", \"kind\", \"agent\"}]}]}
+            Deprecated, kept for old scripts: \"workspaces\" (the same
+            list as \"sessions\") and \"name\" (the same as \"label\").
 
 Examples
   tyba ls
-  tyba ls --json | jq '.workspaces[].panes[] | select(.agent)'";
+  tyba ls --json | jq '.sessions[].panes[] | select(.agent)'";
+
+const SESSION: &str = "\
+tyba session ls — list sessions: label and short id
+
+Usage: tyba session ls [--json]
+
+One line per session, in sidebar order: its label, its short id (the end
+of its id, 6 characters or more when two would clash), and how many tabs
+and panes it has. * marks the active session. Pass a label, a short id or
+a row number to -s.
+
+Options
+  --json    {\"sessions\": [{\"id\", \"short_id\", \"label\", \"active\",
+            \"tabs\", \"panes\"}]}
+
+Example
+  tyba session ls";
+
+const TAB: &str = "\
+tyba tab ls — list tabs
+
+Usage: tyba tab ls [-s S] [--json]
+
+One line per tab, in tab-bar order: its session, its position inside the
+session (#), label, short id and how many panes it has. * marks the
+focused tab of each session.
+
+Options
+  -s, --session S    Only the tabs of session S
+  --json             {\"tabs\": [{\"session\", \"session_label\", \"id\",
+                     \"short_id\", \"position\", \"label\", \"active\",
+                     \"panes\"}]}
+
+Example
+  tyba tab ls -s api";
+
+const PANE: &str = "\
+tyba pane ls — list panes
+
+Usage: tyba pane ls [-s S] [-t T] [--json]
+
+One line per pane, in screen order. # is the number <pane> takes with the
+same -s and -t: inside tab T, else inside session S, else across all
+sessions (as in `tyba ls`).
+
+Options
+  -s, --session S    Only the panes of session S
+  -t, --tab T        Only the panes of tab T
+  --json             {\"panes\": [{\"id\", \"position\", \"session\",
+                     \"session_label\", \"tab\", \"tab_position\",
+                     \"label\", \"kind\", \"agent\"}]}
+
+Example
+  tyba pane ls -s api -t 2";
 
 const WHOAMI: &str = "\
 tyba whoami — show the pane you are calling from
 
 Usage: tyba whoami [--json]
 
-Reads TYBA_PANE from the environment and prints that pane's session,
-workspace, label and folder. Exits 3 if the pane no longer exists in the
-open TYBA, and 2 outside a TYBA pane.
+Reads TYBA_PANE from the environment and prints that pane's session, tab,
+label and folder. Exits 3 if the pane no longer exists in the open TYBA,
+and 2 outside a TYBA pane.
 
 Options
-  --json    Machine-readable output
+  --json    {\"pane\", \"exists\", \"session_id\", \"session_short_id\",
+            \"session_label\", \"tab_id\", \"tab_position\", \"tab_label\",
+            \"label\", \"cwd\"}. Deprecated: \"workspace\" (the same as
+            \"session_label\") and \"session\" (TYBA_SESSION, the pane id)
 
 Example
   tyba whoami --json";
@@ -81,19 +164,24 @@ Example
 const CAPTURE: &str = "\
 tyba capture — print a pane's screen, secrets redacted
 
-Usage: tyba capture <pane> [--lines N] [--trim] [--unwrap] [--json]
+Usage: tyba capture [-s S] [-t T] <pane> [--lines N] [--trim] [--unwrap]
+                    [--json]
 
 Prints the pane's scrollback line by line, as on screen. Secrets (keys,
 tokens, passwords) are redacted inside the app: raw text never leaves it.
 
 Options
-  --lines N    Only the last N lines
-  --trim       Drop the blank lines at the end (the screen below the cursor)
-  --unwrap     Join the lines the terminal wrapped at its width
-  --json       {\"pane\": …, \"lines\": [ … ]}
+  -s, --session S    Look for <pane> in session S; a number is then the
+                     pane's position inside S
+  -t, --tab T        Look for <pane> in tab T; a number counts inside T
+  --lines N          Only the last N lines
+  --trim             Drop the blank lines at the end (below the cursor)
+  --unwrap           Join the lines the terminal wrapped at its width
+  --json             {\"pane\": …, \"lines\": [ … ]}
 
-Example
-  tyba capture build --lines 80 --trim --unwrap";
+Examples
+  tyba capture build --lines 80 --trim --unwrap
+  tyba capture -s api 2 --trim";
 
 const EVENTS: &str = "\
 tyba events — stream changes as they happen
@@ -116,8 +204,8 @@ Example
 const RUN: &str = "\
 tyba run — open a tab and run a shell command in it
 
-Usage: tyba run [--wait] [--split] [--cwd DIR] [--idempotency-key K]
-                [--json] -- <command>
+Usage: tyba run [--wait] [--split | -s S] [-t T] [--cwd DIR]
+                [--idempotency-key K] [--json] -- <command>
 
 Opens a new tab with a shell and types <command> into it, where the person
 can watch it. <command> is one shell line: quote pipes and redirects.
@@ -127,6 +215,9 @@ Options
                          and exit with its exit code
   --split                Split your pane side by side instead of opening a
                          tab; the focus stays with you (needs TYBA_PANE)
+  -s, --session S        Open the tab in session S instead of the active one
+  -t, --tab T            Split the focused pane of tab T instead of opening
+                         a tab (with -s, T counts inside S)
   --cwd DIR              The new shell's folder (relative to yours)
   --idempotency-key K    Repeating the same request with the same key
                          returns the first answer instead of running again
@@ -146,16 +237,19 @@ Examples
 const WAIT: &str = "\
 tyba wait — wait for the pane's command to finish
 
-Usage: tyba wait <pane> [--for DURATION] [--json]
+Usage: tyba wait [-s S] [-t T] <pane> [--for DURATION] [--json]
 
 Waits for the command running in <pane> to finish and exits with its code.
 If the shell is already at the prompt, exits at once with the last
 command's code (0 if none ran). Needs a bash or zsh pane.
 
 Options
-  --for DURATION    Give up after DURATION: 500ms, 30s, 5m, 1h (a bare
-                    number is seconds). Exits 124; the command keeps running
-  --json            {\"pane\": …, \"exit_code\": …, \"waited\": true|false}
+  -s, --session S    Look for <pane> in session S (a number counts in S)
+  -t, --tab T        Look for <pane> in tab T (a number counts in T)
+  --for DURATION     Give up after DURATION: 500ms, 30s, 5m, 1h (a bare
+                     number is seconds). Exits 124; the command keeps
+                     running
+  --json             {\"pane\": …, \"exit_code\": …, \"waited\": true|false}
 
 Example
   tyba wait build --for 10m";
@@ -163,13 +257,16 @@ Example
 const SEND: &str = "\
 tyba send — message an idle agent (Claude Code, Codex)
 
-Usage: tyba send <pane> [--idempotency-key K] [--json] [--] <text>
+Usage: tyba send [-s S] [-t T] <pane> [--idempotency-key K] [--json]
+                 [--] <text>
 
 Types <text> into the agent in <pane> and presses Enter, only while the
 agent is idle waiting for you. Exits 0 once the agent starts the turn, 1
 otherwise.
 
 Options
+  -s, --session S        Look for <pane> in session S (a number counts in S)
+  -t, --tab T            Look for <pane> in tab T (a number counts in T)
   --idempotency-key K    Same key and request: returns the first answer
                          instead of sending again (for 10 min)
   --json                 {\"pane\": …, \"delivered\": true|false}
@@ -187,12 +284,16 @@ Example
 const FOCUS: &str = "\
 tyba focus — bring a pane to the front
 
-Usage: tyba focus <pane> [--json]
+Usage: tyba focus [-s S] [-t T] <pane> [--json]
        tyba focus --left|--right|--up|--down|--back [--json]
 
-Moves the focus (workspace, tab and pane) to <pane>. With a direction,
+Moves the focus (session, tab and pane) to <pane>. With a direction,
 focuses the neighbour of the focused pane on that side; --back returns to
 the pane that had the focus before.
+
+Options
+  -s, --session S    Look for <pane> in session S (a number counts in S)
+  -t, --tab T        Look for <pane> in tab T (a number counts in T)
 
 Examples
   tyba focus api
@@ -201,10 +302,14 @@ Examples
 const RESIZE: &str = "\
 tyba resize — make a pane take N% of its split
 
-Usage: tyba resize <pane> <N> [--json]
+Usage: tyba resize [-s S] [-t T] <pane> <N> [--json]
 
 <N> goes from 10 to 90 (a trailing % is fine). Fails if the pane is alone
 in its tab.
+
+Options
+  -s, --session S    Look for <pane> in session S (a number counts in S)
+  -t, --tab T        Look for <pane> in tab T (a number counts in T)
 
 Example
   tyba resize 2 30";
@@ -212,9 +317,13 @@ Example
 const SWAP: &str = "\
 tyba swap — swap two panes
 
-Usage: tyba swap <pane> <pane> [--json]
+Usage: tyba swap [-s S] [-t T] <pane> <pane> [--json]
 
 Swaps the places of the two panes; the focus stays on the same tab.
+
+Options
+  -s, --session S    Look for both panes in session S
+  -t, --tab T        Look for both panes in tab T
 
 Example
   tyba swap 1 3";
@@ -222,12 +331,17 @@ Example
 const MOVE: &str = "\
 tyba move — move a pane next to another
 
-Usage: tyba move <pane> <left|right|up|down> <other> [N] [--json]
+Usage: tyba move [-s S] [-t T] <pane> <left|right|up|down> <other> [N]
+                 [--json]
 
 Moves <pane> to that side of <other>, even into another tab, keeping its
 process. N (10–90) is the share it takes there. The spot it left closes
 like the × in the app (a tab left empty closes). Refuses to take the last
-pane out of a workspace.
+pane out of a session.
+
+Options
+  -s, --session S    Look for both panes in session S
+  -t, --tab T        Look for both panes in tab T
 
 Example
   tyba move 2 right api 40";
@@ -235,10 +349,14 @@ Example
 const CLOSE: &str = "\
 tyba close — close a pane
 
-Usage: tyba close <pane> [--json]
+Usage: tyba close [-s S] [-t T] <pane> [--json]
 
 Closes the pane like the × in the app. Refuses a pane whose agent is
 running or waiting for you: close that one from the app.
+
+Options
+  -s, --session S    Look for <pane> in session S (a number counts in S)
+  -t, --tab T        Look for <pane> in tab T (a number counts in T)
 
 Example
   tyba close build";
@@ -246,11 +364,15 @@ Example
 const ZOOM: &str = "\
 tyba zoom — toggle a pane's zoom
 
-Usage: tyba zoom <pane> [--json]
+Usage: tyba zoom [-s S] [-t T] <pane> [--json]
 
 Marks the pane as maximized in its tab and focuses it; run it again to
 undo. For now only in the app's state: the screen does not draw the zoom
 yet.
+
+Options
+  -s, --session S    Look for <pane> in session S (a number counts in S)
+  -t, --tab T        Look for <pane> in tab T (a number counts in T)
 
 Example
   tyba zoom api";
@@ -271,6 +393,9 @@ again after updating TYBA.";
 pub fn command(command: &str) -> Option<&'static str> {
     Some(match command {
         "ls" => LS,
+        "session" => SESSION,
+        "tab" => TAB,
+        "pane" => PANE,
         "whoami" => WHOAMI,
         "capture" => CAPTURE,
         "events" => EVENTS,
@@ -291,7 +416,7 @@ pub fn command(command: &str) -> Option<&'static str> {
 
 /// Os cabeçalhos de seção que ficam em negrito no TTY.
 const SECTIONS: &[&str] = &[
-    "Inspect", "Run", "Layout", "Agents", "Options", "Limits", "Example", "Examples",
+    "Sessions", "Inspect", "Run", "Layout", "Agents", "Options", "Limits", "Example", "Examples",
 ];
 
 /// O texto da ajuda, com os cabeçalhos em negrito quando `bold` (stdout é
@@ -331,11 +456,24 @@ fn distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// A segunda linha do "unknown command": um argumento seguinte que já é
-/// comando (`tyba session ls` → `tyba ls`), senão o comando mais perto por
-/// distância de edição (até 2), senão o `--help`.
+/// A segunda linha do "unknown command": um grupo quase igual ao digitado
+/// (`tyba sessions` e o antigo `tyba workspace` → `tyba session ls`), senão
+/// um argumento seguinte que já é comando (`tyba x ls` → `tyba ls`), senão o
+/// comando mais perto por distância de edição (até 2), senão o `--help`.
 pub fn suggestion(args: &[String]) -> String {
     let rest = args.get(1..).unwrap_or_default();
+    let typed = match args.first().map(String::as_str).unwrap_or("") {
+        "workspace" | "workspaces" => "session",
+        typed => typed,
+    };
+    if let Some((group, subs)) = GROUPS.iter().find(|(g, _)| distance(typed, g) <= 1) {
+        let sub = rest
+            .first()
+            .map(String::as_str)
+            .filter(|s| subs.contains(s))
+            .unwrap_or(subs[0]);
+        return format!("Did you mean 'tyba {group} {sub}'?");
+    }
     if let Some(i) = rest.iter().position(|a| COMMANDS.contains(&a.as_str())) {
         return format!("Did you mean 'tyba {}'?", rest[i..].join(" "));
     }

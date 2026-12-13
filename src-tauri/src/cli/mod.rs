@@ -42,8 +42,12 @@ pub const EXIT_INTERRUPTED: i32 = 130;
 pub const PROTOCOL_VERSION: u32 = 1;
 const CONTROL_SOCKET_FILE: &str = "control.sock";
 const SUBCOMMANDS: &[&str] = &[
-    "ls", "capture", "run", "events", "send", "skill", "focus", "close", "resize", "zoom", "swap",
-    "move", "whoami", "wait", "help", "--help", "-h",
+    "ls", "session", "tab", "pane", "capture", "run", "events", "send", "skill", "focus", "close",
+    "resize", "zoom", "swap", "move", "whoami", "wait", "help", "--help", "-h",
+];
+/// Os comandos que recebem `<pane>` e, com ele, `-s/--session` e `-t/--tab`.
+const PANE_OPS: &[&str] = &[
+    "capture", "wait", "send", "focus", "zoom", "swap", "move", "close", "resize",
 ];
 const CLI_MODE: &str = "_cli";
 /// A skill que ensina o Claude Code a usar a CLI (`tyba skill`).
@@ -104,6 +108,13 @@ pub struct ControlRequest {
     /// ([`idempotency`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// `-s/--session`: a sessão onde procurar o pane (e onde o `run` abre),
+    /// como o dono digitou. Sem ela, o pane é procurado em todas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// `-t/--tab`: a aba onde procurar o pane (e que o `run` divide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,25 +154,87 @@ impl ControlResponse {
 // ================================ `tyba ls` ================================
 
 /// A saída do `tyba ls --json`. Campos estáveis: só se acrescenta.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Na tela, "sessão" é o `Workspace` do core; a CLI fala `session → tab →
+/// pane`. O JSON sai com `sessions` e repete a mesma lista em `workspaces`
+/// (obsoleto, só para scripts antigos).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing {
+    /// As sessões (workspaces do core), na ordem da lateral.
     pub workspaces: Vec<WorkspaceEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl Serialize for Listing {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = s.serialize_struct("Listing", 2)?;
+        out.serialize_field("sessions", &self.workspaces)?;
+        out.serialize_field("workspaces", &self.workspaces)?;
+        out.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Listing {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            sessions: Option<Vec<WorkspaceEntry>>,
+            #[serde(default)]
+            workspaces: Option<Vec<WorkspaceEntry>>,
+        }
+        let wire = Wire::deserialize(d)?;
+        Ok(Listing {
+            workspaces: wire.sessions.or(wire.workspaces).unwrap_or_default(),
+        })
+    }
+}
+
+/// Uma sessão do `ls` (o `Workspace` do core).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceEntry {
     pub id: String,
+    /// O fim do id, 6 hex ou mais se outra sessão terminar igual
+    /// ([`short_ids`]). Serve de alvo (`-s 689b99`).
+    #[serde(default)]
+    pub short_id: String,
+    /// O nome da sessão, redigido.
+    #[serde(default)]
+    pub label: String,
+    /// Obsoleto: o mesmo que `label`.
     pub name: String,
     pub active: bool,
+    #[serde(default)]
+    pub tabs: Vec<TabEntry>,
     pub panes: Vec<PaneEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Uma aba de uma sessão, na ordem da barra de abas.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabEntry {
+    pub id: String,
+    /// O fim do id, único entre todas as abas ([`short_ids`]).
+    pub short_id: String,
+    /// 1-based, dentro da sessão.
+    pub position: usize,
+    /// O título da aba; sem ele, o do pane em foco; numa aba sem terminal,
+    /// o tipo da tela (`diff`, `git`…). Redigido.
+    pub label: String,
+    /// A aba em foco na sessão.
+    pub active: bool,
+    /// Os ids dos panes da aba, na ordem da tela.
+    pub panes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneEntry {
     /// O mesmo valor de `TYBA_PANE` no env do pane.
     pub id: String,
     /// 1-based, contando todos os panes na ordem desta lista.
     pub position: usize,
+    /// O id da aba onde o pane está.
+    #[serde(default)]
+    pub tab: String,
     /// O título do pane, redigido.
     pub label: String,
     /// `shell`, `agent`, `ssh` ou `container`.
@@ -180,38 +253,124 @@ pub struct AgentEntry {
     pub observed: bool,
 }
 
-/// O layout na ordem da tela: workspaces, abas, panes da esquerda para a
+/// Quantos hex do fim do id o id curto mostra, no mínimo (como o Rex).
+pub const SHORT_ID_LEN: usize = 6;
+
+/// O id curto de cada id: os últimos [`SHORT_ID_LEN`] hex (sem hífens, em
+/// minúsculas), crescendo um a um enquanto outro id da lista terminar igual.
+/// Estável: só muda se nascer outro id com o mesmo fim. Por ser o fim do id,
+/// digitar o id curto acha o item pelo sufixo ([`target`]).
+pub fn short_ids(ids: &[&str]) -> Vec<String> {
+    let simple: Vec<Vec<char>> = ids
+        .iter()
+        .map(|id| {
+            id.chars()
+                .filter(|c| *c != '-')
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        })
+        .collect();
+    let tail = |s: &[char], n: usize| s[s.len().saturating_sub(n)..].to_vec();
+    simple
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mut n = SHORT_ID_LEN.min(s.len());
+            while n < s.len()
+                && simple
+                    .iter()
+                    .enumerate()
+                    .any(|(j, o)| j != i && o.ends_with(&tail(s, n)))
+            {
+                n += 1;
+            }
+            tail(s, n).into_iter().collect()
+        })
+        .collect()
+}
+
+/// O rótulo de uma aba: o título que ela tem; sem ele, o do primeiro pane
+/// (estável, não muda com o foco); numa aba de tela (`diff:<id>`), o tipo da
+/// tela. A barra de abas pode mostrar a pasta no lugar: essa vive no webview.
+fn tab_label(tab: &crate::layout::Tab, sessions: &[Session]) -> String {
+    if let Some(title) = tab.title.as_deref().filter(|t| !t.trim().is_empty()) {
+        return redact::redact(title).into_owned();
+    }
+    if let Some(root) = &tab.root {
+        let mut ids = Vec::new();
+        root.leaf_sessions(&mut ids);
+        if let Some(s) = ids
+            .iter()
+            .find_map(|id| sessions.iter().find(|s| s.id == *id))
+        {
+            return redact::redact(&s.title).into_owned();
+        }
+    }
+    match tab.view.as_deref() {
+        Some(view) => view.split(':').next().unwrap_or(view).to_string(),
+        None => "shell".into(),
+    }
+}
+
+/// O layout na ordem da tela: sessões, abas, panes da esquerda para a
 /// direita. Pane de sessão que o core não conhece fica de fora.
 pub fn build_listing(layout: &LayoutState, sessions: &[Session]) -> Listing {
+    let ws_ids: Vec<String> = layout.workspaces.iter().map(|w| w.id.to_string()).collect();
+    let ws_short = short_ids(&ws_ids.iter().map(String::as_str).collect::<Vec<_>>());
+    let tab_ids: Vec<String> = layout
+        .workspaces
+        .iter()
+        .flat_map(|w| w.tabs.iter().map(|t| t.id.to_string()))
+        .collect();
+    let mut tab_short =
+        short_ids(&tab_ids.iter().map(String::as_str).collect::<Vec<_>>()).into_iter();
     let mut position = 0;
     let workspaces = layout
         .workspaces
         .iter()
-        .map(|ws| {
-            let mut ids = Vec::new();
-            for tab in &ws.tabs {
+        .zip(ws_short)
+        .map(|(ws, short_id)| {
+            let mut tabs = Vec::new();
+            let mut panes = Vec::new();
+            for (t_idx, tab) in ws.tabs.iter().enumerate() {
+                let mut ids = Vec::new();
                 if let Some(root) = &tab.root {
                     root.leaf_sessions(&mut ids);
                 }
-            }
-            let panes = ids
-                .iter()
-                .filter_map(|id| sessions.iter().find(|s| s.id == *id))
-                .map(|s| {
+                let tab_id = tab.id.to_string();
+                let mut tab_panes = Vec::new();
+                for s in ids
+                    .iter()
+                    .filter_map(|id| sessions.iter().find(|s| s.id == *id))
+                {
                     position += 1;
-                    PaneEntry {
+                    tab_panes.push(s.id.to_string());
+                    panes.push(PaneEntry {
                         id: s.id.to_string(),
                         position,
+                        tab: tab_id.clone(),
                         label: redact::redact(&s.title).into_owned(),
                         kind: kind_name(&s.kind).into(),
                         agent: agent_of(s),
-                    }
-                })
-                .collect();
+                    });
+                }
+                tabs.push(TabEntry {
+                    id: tab_id,
+                    short_id: tab_short.next().unwrap_or_default(),
+                    position: t_idx + 1,
+                    label: tab_label(tab, sessions),
+                    active: ws.active_tab == Some(tab.id),
+                    panes: tab_panes,
+                });
+            }
+            let label = redact::redact(&ws.name).into_owned();
             WorkspaceEntry {
                 id: ws.id.to_string(),
-                name: redact::redact(&ws.name).into_owned(),
+                short_id,
+                name: label.clone(),
+                label,
                 active: layout.active_workspace == Some(ws.id),
+                tabs,
                 panes,
             }
         })
@@ -281,12 +440,29 @@ pub struct CaptureResult {
 pub struct WhoamiResult {
     /// O `TYBA_PANE` de quem perguntou.
     pub pane: String,
-    /// A sessão do core (`TYBA_SESSION`): hoje o mesmo id do pane.
+    /// A sessão do core (`TYBA_SESSION`): hoje o mesmo id do pane. Não é a
+    /// sessão da tela: essa é `session_id`/`session_label`.
     pub session: String,
     /// A sessão ainda existe no TYBA aberto.
     pub exists: bool,
-    /// O workspace onde o pane está na tela; `null` fora do layout.
+    /// Obsoleto: o mesmo que `session_label`.
     pub workspace: Option<String>,
+    /// A sessão da tela (workspace do core) onde o pane está; `null` fora do
+    /// layout.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub session_short_id: Option<String>,
+    #[serde(default)]
+    pub session_label: Option<String>,
+    /// A aba onde o pane está.
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    /// 1-based, dentro da sessão.
+    #[serde(default)]
+    pub tab_position: Option<usize>,
+    #[serde(default)]
+    pub tab_label: Option<String>,
     /// O título do pane, redigido.
     pub label: Option<String>,
     /// A pasta da sessão, redigida; `null` quando o core não sabe.
@@ -551,10 +727,11 @@ pub fn handle(
         "ls" => to_response(serde_json::to_value(build_listing(layout, sessions))),
         "capture" => {
             let listing = build_listing(layout, sessions);
-            let pane = match resolve_pane(&listing, request.target.as_deref().unwrap_or("")) {
-                Ok(pane) => pane,
-                Err(response) => return response,
-            };
+            let pane =
+                match resolve_pane(&listing, request, request.target.as_deref().unwrap_or("")) {
+                    Ok(pane) => pane,
+                    Err(response) => return response,
+                };
             let Some(raw) = SessionId::parse_str(&pane).ok().and_then(&scrollback) else {
                 return ControlResponse::error(EXIT_FAILURE, "the pane has no live terminal");
             };
@@ -574,39 +751,182 @@ pub fn handle(
     }
 }
 
-/// O id do pane que `target` nomeia, ou a resposta de erro do contrato.
 /// O alvo, como o dono digitou, para o id do pane (o mesmo contrato do
-/// `capture`).
+/// `capture`), dentro do `-s`/`-t` do pedido.
 pub fn resolve_target(
     layout: &LayoutState,
     sessions: &[Session],
+    request: &ControlRequest,
     target: &str,
 ) -> Result<String, ControlResponse> {
-    resolve_pane(&build_listing(layout, sessions), target)
+    resolve_pane(&build_listing(layout, sessions), request, target)
 }
 
-fn resolve_pane(listing: &Listing, target: &str) -> Result<String, ControlResponse> {
-    let panes: Vec<&PaneEntry> = listing.workspaces.iter().flat_map(|w| &w.panes).collect();
-    let refs: Vec<target::PaneRef<'_>> = panes
-        .iter()
-        .map(|p| target::PaneRef {
-            id: &p.id,
-            label: &p.label,
-            position: p.position,
-        })
-        .collect();
-    match target::resolve(&refs, target) {
-        Ok(i) => Ok(panes[i].id.clone()),
-        Err(target::TargetError::Empty) => Err(ControlResponse::error(EXIT_USAGE, "missing pane")),
-        Err(target::TargetError::NotFound) => Err(ControlResponse::error(
+/// Onde `-s`/`-t` apontam: a sessão (índice em `listing.workspaces`) e,
+/// com `-t`, a aba (índice em `tabs` dessa sessão).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Scope {
+    pub session: Option<usize>,
+    pub tab: Option<(usize, usize)>,
+}
+
+impl Scope {
+    fn is_global(&self) -> bool {
+        self.session.is_none() && self.tab.is_none()
+    }
+}
+
+fn target_error(
+    what: &str,
+    target: &str,
+    hint: &str,
+    error: target::TargetError,
+) -> ControlResponse {
+    match error {
+        target::TargetError::Empty => ControlResponse::error(EXIT_USAGE, format!("missing {what}")),
+        target::TargetError::NotFound => ControlResponse::error(
             EXIT_TARGET,
-            format!("no pane named '{target}' (see `tyba ls`)"),
-        )),
-        Err(target::TargetError::Ambiguous(ids)) => Err(ControlResponse::error(
+            format!("no {what} named '{target}' (see `{hint}`)"),
+        ),
+        target::TargetError::Ambiguous(ids) => ControlResponse::error(
             EXIT_TARGET,
             format!("'{target}' is ambiguous: {}", ids.join(", ")),
-        )),
+        ),
     }
+}
+
+/// `-s`/`-t` do pedido sobre o `ls`: cada nível com o mesmo contrato do pane
+/// (id, rótulo, posição, fim do id). Sem `-s`, o `-t` procura em todas as
+/// sessões; aí a posição de aba (que conta dentro da sessão) costuma empatar.
+pub fn resolve_scope(
+    listing: &Listing,
+    request: &ControlRequest,
+) -> Result<Scope, ControlResponse> {
+    let mut scope = Scope::default();
+    if let Some(wanted) = request.session.as_deref() {
+        let refs: Vec<target::Candidate<'_>> = listing
+            .workspaces
+            .iter()
+            .enumerate()
+            .map(|(i, w)| target::Candidate {
+                id: &w.id,
+                label: &w.label,
+                position: i + 1,
+            })
+            .collect();
+        let i = target::resolve(&refs, wanted)
+            .map_err(|e| target_error("session", wanted, "tyba session ls", e))?;
+        scope.session = Some(i);
+    }
+    if let Some(wanted) = request.tab.as_deref() {
+        let tabs: Vec<(usize, usize, &TabEntry)> = listing
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(w, _)| scope.session.is_none_or(|s| s == *w))
+            .flat_map(|(w, ws)| ws.tabs.iter().enumerate().map(move |(t, tab)| (w, t, tab)))
+            .collect();
+        let refs: Vec<target::Candidate<'_>> = tabs
+            .iter()
+            .map(|(_, _, t)| target::Candidate {
+                id: &t.id,
+                label: &t.label,
+                position: t.position,
+            })
+            .collect();
+        let hint = match request.session.as_deref() {
+            Some(s) => format!("tyba tab ls -s {s}"),
+            None => "tyba tab ls".into(),
+        };
+        let i = target::resolve(&refs, wanted).map_err(|e| {
+            let mut response = target_error("tab", wanted, &hint, e);
+            if scope.session.is_none() && wanted.parse::<usize>().is_ok() {
+                if let Some(message) = response.error.as_mut() {
+                    message.push_str(" (a tab position counts inside its session: add -s)");
+                }
+            }
+            response
+        })?;
+        let (w, t, _) = tabs[i];
+        scope.session = Some(w);
+        scope.tab = Some((w, t));
+    }
+    Ok(scope)
+}
+
+/// Os panes dentro do escopo, cada um com a posição que vale nele: global
+/// sem `-s`/`-t` (a do `tyba ls`), senão contada dentro da sessão ou da aba.
+pub fn scoped_panes(listing: &Listing, scope: Scope) -> Vec<(&PaneEntry, usize)> {
+    if scope.is_global() {
+        return listing
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.panes)
+            .map(|p| (p, p.position))
+            .collect();
+    }
+    let Some(ws) = scope.session.and_then(|s| listing.workspaces.get(s)) else {
+        return Vec::new();
+    };
+    let tab = scope.tab.and_then(|(_, t)| ws.tabs.get(t));
+    ws.panes
+        .iter()
+        .filter(|p| tab.is_none_or(|t| t.id == p.tab))
+        .enumerate()
+        .map(|(i, p)| (p, i + 1))
+        .collect()
+}
+
+fn resolve_pane(
+    listing: &Listing,
+    request: &ControlRequest,
+    target: &str,
+) -> Result<String, ControlResponse> {
+    let scope = resolve_scope(listing, request)?;
+    let panes = scoped_panes(listing, scope);
+    let refs: Vec<target::Candidate<'_>> = panes
+        .iter()
+        .map(|(p, position)| target::Candidate {
+            id: &p.id,
+            label: &p.label,
+            position: *position,
+        })
+        .collect();
+    let hint = if scope.is_global() {
+        "tyba ls".to_string()
+    } else {
+        let mut hint = "tyba pane ls".to_string();
+        if let Some(s) = request.session.as_deref() {
+            hint.push_str(&format!(" -s {s}"));
+        }
+        if let Some(t) = request.tab.as_deref() {
+            hint.push_str(&format!(" -t {t}"));
+        }
+        hint
+    };
+    match target::resolve(&refs, target) {
+        Ok(i) => Ok(panes[i].0.id.clone()),
+        Err(e) => Err(target_error("pane", target, &hint, e)),
+    }
+}
+
+/// Onde o `run -s/-t` abre: a sessão (id do workspace) e, com `-t`, a aba
+/// (id) cujo pane em foco ele divide.
+pub fn resolve_place(
+    layout: &LayoutState,
+    sessions: &[Session],
+    request: &ControlRequest,
+) -> Result<(String, Option<String>), ControlResponse> {
+    let listing = build_listing(layout, sessions);
+    let scope = resolve_scope(&listing, request)?;
+    let Some(ws) = scope.session.and_then(|s| listing.workspaces.get(s)) else {
+        return Err(ControlResponse::error(EXIT_USAGE, "missing session"));
+    };
+    let tab = scope
+        .tab
+        .and_then(|(_, t)| ws.tabs.get(t))
+        .map(|t| t.id.clone());
+    Ok((ws.id.clone(), tab))
 }
 
 pub use crate::pty::ScreenRow;
@@ -677,11 +997,18 @@ pub fn whoami(layout: &LayoutState, sessions: &[Session], pane: &str) -> WhoamiR
         .workspaces
         .iter()
         .find_map(|w| w.panes.iter().find(|p| p.id == pane).map(|p| (w, p)));
+    let tab = placed.and_then(|(w, p)| w.tabs.iter().find(|t| t.id == p.tab));
     WhoamiResult {
         pane: pane.to_string(),
         session: pane.to_string(),
         exists: session.is_some(),
-        workspace: placed.map(|(w, _)| w.name.clone()),
+        workspace: placed.map(|(w, _)| w.label.clone()),
+        session_id: placed.map(|(w, _)| w.id.clone()),
+        session_short_id: placed.map(|(w, _)| w.short_id.clone()),
+        session_label: placed.map(|(w, _)| w.label.clone()),
+        tab_id: tab.map(|t| t.id.clone()),
+        tab_position: tab.map(|t| t.position),
+        tab_label: tab.map(|t| t.label.clone()),
         label: placed.map(|(_, p)| p.label.clone()),
         cwd: session
             .and_then(|s| s.cwd.as_ref())
@@ -825,6 +1152,16 @@ struct Invocation {
     json: bool,
     /// `run --split`: o pane de origem vem do env, no [`run`], não daqui.
     split: bool,
+    /// `session ls`, `tab ls`, `pane ls`: o pedido é um `ls`, e a CLI
+    /// recorta a resposta.
+    list: Option<ListView>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListView {
+    Sessions,
+    Tabs,
+    Panes,
 }
 
 /// O pane que o `run --split` divide: o `TYBA_PANE` de quem chamou. Fora de
@@ -836,6 +1173,26 @@ fn split_origin(pane: Option<String>) -> Result<String, String> {
 
 fn parse_args(args: &[String]) -> Result<Invocation, String> {
     let (op, rest) = args.split_first().ok_or("missing command")?;
+    let (list, rest) = match op.as_str() {
+        group @ ("session" | "tab" | "pane") => {
+            let view = match group {
+                "session" => ListView::Sessions,
+                "tab" => ListView::Tabs,
+                _ => ListView::Panes,
+            };
+            match rest.split_first() {
+                Some((sub, rest)) if sub == "ls" => (Some(view), rest),
+                _ => return Err(format!("usage: `tyba {group} ls`")),
+            }
+        }
+        _ => (None, rest),
+    };
+    let takes_session = PANE_OPS.contains(&op.as_str())
+        || op == "run"
+        || matches!(list, Some(ListView::Tabs | ListView::Panes));
+    let takes_tab = PANE_OPS.contains(&op.as_str()) || op == "run" || list == Some(ListView::Panes);
+    let mut session: Option<String> = None;
+    let mut tab: Option<String> = None;
     let mut json = false;
     let mut lines = None;
     let mut wait = false;
@@ -853,6 +1210,22 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         let value = match arg.as_str() {
             "--json" => {
                 json = true;
+                continue;
+            }
+            "-s" | "--session" if takes_session => {
+                session = Some(rest.next().ok_or("--session takes a session")?.clone());
+                continue;
+            }
+            "-t" | "--tab" if takes_tab => {
+                tab = Some(rest.next().ok_or("--tab takes a tab")?.clone());
+                continue;
+            }
+            other if takes_session && other.starts_with("--session=") => {
+                session = Some(other["--session=".len()..].to_string());
+                continue;
+            }
+            other if takes_tab && other.starts_with("--tab=") => {
+                tab = Some(other["--tab=".len()..].to_string());
                 continue;
             }
             "--wait" if op == "run" => {
@@ -936,13 +1309,37 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
         op: op.into(),
         target,
         lines,
+        session: session.clone(),
+        tab: tab.clone(),
         ..Default::default()
     };
+    if let Some(view) = list {
+        if !positional.is_empty() || lines.is_some() {
+            return Err(format!("`tyba {op} ls` takes no pane and no --lines"));
+        }
+        return Ok(Invocation {
+            request: request("ls", None),
+            json,
+            split: false,
+            list: Some(view),
+        });
+    }
+    if direction.is_some() && (session.is_some() || tab.is_some()) {
+        return Err(
+            "`tyba focus --<direction>` takes no -s/-t: it starts from the focused pane".into(),
+        );
+    }
+    if split && (session.is_some() || tab.is_some()) {
+        return Err(
+            "--split splits your own pane; -s/-t pick where the new pane opens. Use one".into(),
+        );
+    }
     match (op.as_str(), positional.as_slice()) {
         ("ls", []) if lines.is_none() => Ok(Invocation {
             request: request("ls", None),
             json,
             split: false,
+            list: None,
         }),
         ("ls", _) => Err("`tyba ls` takes no pane and no --lines".into()),
         ("capture", [target]) => Ok(Invocation {
@@ -953,6 +1350,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             },
             json,
             split: false,
+            list: None,
         }),
         ("capture", []) => Err("missing pane: `tyba capture <pane>`".into()),
         ("capture", _) => Err("`tyba capture` takes a single pane".into()),
@@ -967,6 +1365,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 },
                 json,
                 split,
+                list: None,
             }),
             _ => Err("missing command: `tyba run -- <command>`".into()),
         },
@@ -974,6 +1373,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             request: request("events", None),
             json,
             split: false,
+            list: None,
         }),
         ("events", _) => Err("`tyba events` takes no pane and no --lines".into()),
         // O pane vem do `TYBA_PANE`, no [`run`].
@@ -981,6 +1381,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             request: request("whoami", None),
             json,
             split: false,
+            list: None,
         }),
         ("whoami", _) => Err("`tyba whoami` takes no pane: it uses TYBA_PANE".into()),
         ("wait", [target]) if lines.is_none() => Ok(Invocation {
@@ -990,6 +1391,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             },
             json,
             split: false,
+            list: None,
         }),
         ("wait", _) => Err("usage: `tyba wait <pane> [--for 30s]`".into()),
         ("send", [target, words @ ..]) if lines.is_none() => {
@@ -1009,6 +1411,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 },
                 json,
                 split: false,
+                list: None,
             })
         }
         ("send", _) => Err("usage: `tyba send <pane> <text>`".into()),
@@ -1019,6 +1422,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             },
             json,
             split: false,
+            list: None,
         }),
         ("focus", _) if direction.is_some() => {
             Err("`tyba focus --<direction>` takes no pane: it starts from the focused pane".into())
@@ -1027,6 +1431,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             request: request(op, Some(target.clone())),
             json,
             split: false,
+            list: None,
         }),
         (op @ ("focus" | "close" | "zoom"), _) => Err(format!("usage: `tyba {op} <pane>`")),
         ("swap", [a, b]) if lines.is_none() => Ok(Invocation {
@@ -1036,6 +1441,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
             },
             json,
             split: false,
+            list: None,
         }),
         ("swap", _) => Err("usage: `tyba swap <pane> <pane>`".into()),
         ("move", [pane, side, anchor, rest @ ..]) if lines.is_none() && rest.len() <= 1 => {
@@ -1055,6 +1461,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 },
                 json,
                 split: false,
+                list: None,
             })
         }
         ("move", _) => Err("usage: `tyba move <pane> <left|right|up|down> <other> [10–90]`".into()),
@@ -1067,6 +1474,7 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                 },
                 json,
                 split: false,
+                list: None,
             })
         }
         ("resize", _) => Err("usage: `tyba resize <pane> <10–90>`".into()),
@@ -1155,6 +1563,24 @@ pub fn run_styled(
         );
         return EXIT_USAGE;
     }
+    if let Some(subs) = help::subcommands(command) {
+        let sub = args.get(1).map(String::as_str);
+        if !sub.is_some_and(|sub| subs.contains(&sub)) {
+            let typed = match sub {
+                Some(sub) => format!("unknown command '{command} {sub}'"),
+                None => format!("missing subcommand for '{command}'"),
+            };
+            let _ = writeln!(
+                err,
+                "tyba: {typed}\nDid you mean {}?",
+                subs.iter()
+                    .map(|s| format!("'tyba {command} {s}'"))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            );
+            return EXIT_USAGE;
+        }
+    }
     if command == "skill" {
         if args.get(1).map(String::as_str) == Some("install") && args.len() == 2 {
             let homes = skill_homes(|k| std::env::var(k).ok(), crate::ssh::home_dir());
@@ -1218,6 +1644,9 @@ pub fn run_styled(
         return response.code.unwrap_or(EXIT_FAILURE);
     }
     let result = response.result.unwrap_or(serde_json::Value::Null);
+    if let Some(view) = invocation.list {
+        return print_list(view, &invocation, result, out, err);
+    }
     let exit = command_exit_code(&invocation, &result);
     if invocation.request.op == "whoami" && exit == EXIT_TARGET {
         let pane = result.get("pane").and_then(|p| p.as_str()).unwrap_or("");
@@ -1307,23 +1736,55 @@ fn command_exit_code(invocation: &Invocation, result: &serde_json::Value) -> i32
     }
 }
 
+/// O fim de um id de pane como o `ls` mostra (8 hex).
+fn short_pane(id: &str) -> String {
+    let short: String = id.chars().filter(|c| *c != '-').collect();
+    short[short.len().saturating_sub(8)..].to_string()
+}
+
+fn pane_line(pane: &PaneEntry) -> String {
+    let agent = pane
+        .agent
+        .as_ref()
+        .map(|a| format!("  {} · {}", a.name, state_label(a.state.as_deref())))
+        .unwrap_or_default();
+    format!(
+        "pane {:>2}  {}  {}  [{}]{agent}",
+        pane.position,
+        short_pane(&pane.id),
+        pane.label,
+        pane.kind
+    )
+}
+
+/// A árvore do `tyba ls`: sessão → aba → pane. A posição do pane é a global
+/// (a que vale sem `-s`/`-t`).
 fn render_listing(listing: &Listing) -> String {
     let mut text = String::new();
     for ws in &listing.workspaces {
-        let mark = if ws.active { " (active)" } else { "" };
-        text.push_str(&format!("{}{mark}\n", ws.name));
-        for pane in &ws.panes {
-            let short: String = pane.id.chars().filter(|c| *c != '-').collect();
-            let short = &short[short.len().saturating_sub(8)..];
-            let agent = pane
-                .agent
-                .as_ref()
-                .map(|a| format!("  {} · {}", a.name, state_label(a.state.as_deref())))
-                .unwrap_or_default();
+        let mark = if ws.active { "  (active)" } else { "" };
+        text.push_str(&format!(
+            "session {}  {}{mark}\n",
+            ws.label_or_name(),
+            ws.short_id
+        ));
+        for tab in &ws.tabs {
+            let mark = if tab.active { "  (active)" } else { "" };
             text.push_str(&format!(
-                "  {:>3}  {short}  {}  [{}]{agent}\n",
-                pane.position, pane.label, pane.kind
+                "  tab {}  {}  {}{mark}\n",
+                tab.position, tab.label, tab.short_id
             ));
+            for pane in ws.panes.iter().filter(|p| p.tab == tab.id) {
+                text.push_str(&format!("    {}\n", pane_line(pane)));
+            }
+        }
+        // Panes sem aba conhecida (um app sem abas no `ls`): direto na sessão.
+        for pane in ws
+            .panes
+            .iter()
+            .filter(|p| !ws.tabs.iter().any(|t| t.id == p.tab))
+        {
+            text.push_str(&format!("  {}\n", pane_line(pane)));
         }
     }
     if listing.workspaces.is_empty() {
@@ -1332,14 +1793,292 @@ fn render_listing(listing: &Listing) -> String {
     text
 }
 
+impl WorkspaceEntry {
+    /// O rótulo; de um app que só mandava `name`, o `name`.
+    fn label_or_name(&self) -> &str {
+        if self.label.is_empty() {
+            &self.name
+        } else {
+            &self.label
+        }
+    }
+}
+
+/// Colunas alinhadas à esquerda, separadas por dois espaços; a primeira
+/// coluna de cada linha é a marca (`*` ou espaço) quando `marked`.
+fn table(header: &[&str], rows: &[(bool, Vec<String>)], marked: bool) -> String {
+    let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
+    for (_, row) in rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    let line = |mark: bool, cells: Vec<String>| {
+        let mut out = String::new();
+        if marked {
+            out.push_str(if mark { "* " } else { "  " });
+        }
+        let last = cells.len().saturating_sub(1);
+        for (i, (cell, w)) in cells.iter().zip(&widths).enumerate() {
+            out.push_str(cell);
+            if i < last {
+                out.push_str(&" ".repeat(w - cell.chars().count() + 2));
+            }
+        }
+        out.push('\n');
+        out
+    };
+    let mut text = line(false, header.iter().map(|h| h.to_string()).collect());
+    for (mark, row) in rows {
+        text.push_str(&line(*mark, row.clone()));
+    }
+    text
+}
+
+/// Uma linha do `tyba session ls --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub id: String,
+    pub short_id: String,
+    pub label: String,
+    pub active: bool,
+    pub tabs: usize,
+    pub panes: usize,
+}
+
+/// Uma linha do `tyba tab ls --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabRow {
+    /// O id da sessão.
+    pub session: String,
+    pub session_label: String,
+    pub id: String,
+    pub short_id: String,
+    /// 1-based, dentro da sessão.
+    pub position: usize,
+    pub label: String,
+    pub active: bool,
+    pub panes: usize,
+}
+
+/// Uma linha do `tyba pane ls --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneRow {
+    pub id: String,
+    /// 1-based, dentro do `-s`/`-t` pedido (sem eles, a do `tyba ls`): é o
+    /// número que `<pane>` aceita com os mesmos `-s`/`-t`.
+    pub position: usize,
+    /// O id da sessão.
+    pub session: String,
+    pub session_label: String,
+    /// O id da aba.
+    pub tab: String,
+    /// 1-based, dentro da sessão.
+    pub tab_position: usize,
+    pub label: String,
+    pub kind: String,
+    pub agent: Option<AgentEntry>,
+}
+
+pub fn session_rows(listing: &Listing) -> Vec<SessionRow> {
+    listing
+        .workspaces
+        .iter()
+        .map(|w| SessionRow {
+            id: w.id.clone(),
+            short_id: w.short_id.clone(),
+            label: w.label_or_name().to_string(),
+            active: w.active,
+            tabs: w.tabs.len(),
+            panes: w.panes.len(),
+        })
+        .collect()
+}
+
+pub fn tab_rows(listing: &Listing, scope: Scope) -> Vec<TabRow> {
+    listing
+        .workspaces
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| scope.session.is_none_or(|s| s == *i))
+        .flat_map(|(_, w)| {
+            w.tabs.iter().map(move |t| TabRow {
+                session: w.id.clone(),
+                session_label: w.label_or_name().to_string(),
+                id: t.id.clone(),
+                short_id: t.short_id.clone(),
+                position: t.position,
+                label: t.label.clone(),
+                active: t.active,
+                panes: t.panes.len(),
+            })
+        })
+        .collect()
+}
+
+pub fn pane_rows(listing: &Listing, scope: Scope) -> Vec<PaneRow> {
+    scoped_panes(listing, scope)
+        .into_iter()
+        .map(|(p, position)| {
+            let ws = listing
+                .workspaces
+                .iter()
+                .find(|w| w.panes.iter().any(|q| q.id == p.id));
+            let tab = ws.and_then(|w| w.tabs.iter().find(|t| t.id == p.tab));
+            PaneRow {
+                id: p.id.clone(),
+                position,
+                session: ws.map(|w| w.id.clone()).unwrap_or_default(),
+                session_label: ws
+                    .map(|w| w.label_or_name().to_string())
+                    .unwrap_or_default(),
+                tab: p.tab.clone(),
+                tab_position: tab.map_or(0, |t| t.position),
+                label: p.label.clone(),
+                kind: p.kind.clone(),
+                agent: p.agent.clone(),
+            }
+        })
+        .collect()
+}
+
+/// `tyba session|tab|pane ls`: recorta o `ls` que veio do app. O `-s`/`-t`
+/// é resolvido aqui, com o mesmo contrato do app.
+fn print_list(
+    view: ListView,
+    invocation: &Invocation,
+    result: serde_json::Value,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> i32 {
+    let listing = match serde_json::from_value::<Listing>(result) {
+        Ok(listing) => listing,
+        Err(e) => {
+            let _ = writeln!(err, "tyba: unexpected response from TYBA: {e}");
+            return EXIT_FAILURE;
+        }
+    };
+    let scope = match resolve_scope(&listing, &invocation.request) {
+        Ok(scope) => scope,
+        Err(response) => {
+            let _ = writeln!(err, "tyba: {}", response.error.unwrap_or_default());
+            return response.code.unwrap_or(EXIT_FAILURE);
+        }
+    };
+    let text = match (view, invocation.json) {
+        (ListView::Sessions, true) => {
+            serde_json::json!({ "sessions": session_rows(&listing) }).to_string() + "\n"
+        }
+        (ListView::Tabs, true) => {
+            serde_json::json!({ "tabs": tab_rows(&listing, scope) }).to_string() + "\n"
+        }
+        (ListView::Panes, true) => {
+            serde_json::json!({ "panes": pane_rows(&listing, scope) }).to_string() + "\n"
+        }
+        (ListView::Sessions, false) => render_sessions(&listing),
+        (ListView::Tabs, false) => render_tabs(&tab_rows(&listing, scope)),
+        (ListView::Panes, false) => render_panes(&pane_rows(&listing, scope)),
+    };
+    match out.write_all(text.as_bytes()) {
+        Ok(()) => EXIT_OK,
+        Err(_) => EXIT_FAILURE,
+    }
+}
+
+/// `tyba session ls`: `LABEL  ID` como o `rex session ls`, com a sessão
+/// ativa marcada e quantas abas e panes ela tem.
+fn render_sessions(listing: &Listing) -> String {
+    if listing.workspaces.is_empty() {
+        return "no sessions open\n".into();
+    }
+    let rows: Vec<(bool, Vec<String>)> = session_rows(listing)
+        .into_iter()
+        .map(|r| {
+            (
+                r.active,
+                vec![r.label, r.short_id, r.tabs.to_string(), r.panes.to_string()],
+            )
+        })
+        .collect();
+    table(&["LABEL", "ID", "TABS", "PANES"], &rows, true)
+}
+
+fn render_tabs(rows: &[TabRow]) -> String {
+    if rows.is_empty() {
+        return "no tabs\n".into();
+    }
+    let rows: Vec<(bool, Vec<String>)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.active,
+                vec![
+                    r.session_label.clone(),
+                    r.position.to_string(),
+                    r.label.clone(),
+                    r.short_id.clone(),
+                    r.panes.to_string(),
+                ],
+            )
+        })
+        .collect();
+    table(&["SESSION", "#", "LABEL", "ID", "PANES"], &rows, true)
+}
+
+fn render_panes(rows: &[PaneRow]) -> String {
+    if rows.is_empty() {
+        return "no panes\n".into();
+    }
+    let rows: Vec<(bool, Vec<String>)> = rows
+        .iter()
+        .map(|r| {
+            let agent = r
+                .agent
+                .as_ref()
+                .map(|a| format!("{} · {}", a.name, state_label(a.state.as_deref())))
+                .unwrap_or_default();
+            (
+                false,
+                vec![
+                    r.position.to_string(),
+                    r.session_label.clone(),
+                    r.tab_position.to_string(),
+                    short_pane(&r.id),
+                    r.label.clone(),
+                    r.kind.clone(),
+                    agent,
+                ],
+            )
+        })
+        .collect();
+    let text = table(
+        &["#", "SESSION", "TAB", "ID", "LABEL", "KIND", "AGENT"],
+        &rows,
+        false,
+    );
+    // Sem agente, a última coluna fica vazia: sem espaço sobrando no fim.
+    text.lines()
+        .map(|l| format!("{}\n", l.trim_end()))
+        .collect()
+}
+
 fn render_whoami(w: &WhoamiResult) -> String {
-    let mut text = format!("pane       {}\nsession    {}\n", w.pane, w.session);
+    let mut text = format!("pane       {}\n", w.pane);
     if !w.exists {
         text.push_str("state      no longer exists in the open TYBA\n");
         return text;
     }
     let or_dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "—".into());
-    text.push_str(&format!("workspace  {}\n", or_dash(&w.workspace)));
+    let session = match (&w.session_label, &w.session_short_id) {
+        (Some(label), Some(short)) => format!("{label} ({short})"),
+        _ => or_dash(&w.workspace),
+    };
+    text.push_str(&format!("session    {session}\n"));
+    let tab = match (w.tab_position, &w.tab_label) {
+        (Some(n), Some(label)) => format!("{n} {label}"),
+        _ => "—".into(),
+    };
+    text.push_str(&format!("tab        {tab}\n"));
     text.push_str(&format!("label      {}\n", or_dash(&w.label)));
     text.push_str(&format!("folder     {}\n", or_dash(&w.cwd)));
     text

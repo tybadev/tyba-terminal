@@ -11,7 +11,7 @@ exits with code 4. Every command takes `--json`; `tyba <command> --help` shows
 the details.
 
 ```bash
-tyba whoami    # your pane: id, session, workspace, folder; exits 3 if it is gone
+tyba whoami    # your pane: id, session, tab, folder; exits 3 if it is gone
 ```
 
 ## Run a command the person should see
@@ -22,7 +22,8 @@ tyba run --wait -- 'cargo test 2>&1 | tail -40'
 
 Opens a new tab, runs the command, prints the output (redacted) and exits with
 the command's code. Prefer this to running hidden when the person wants to see
-progress (long tests, builds, servers). `--cwd <dir>` picks the folder.
+progress (long tests, builds, servers). `--cwd <dir>` picks the folder; `-s
+<session>` opens the tab in that session, `-t <tab>` splits that tab instead.
 `--split` splits your pane (side by side) instead of opening a tab, and the
 focus stays with you. Without `--wait`, it prints the pane id and returns at
 once.
@@ -40,7 +41,9 @@ integration.
 ## See what exists and what appeared
 
 ```bash
-tyba ls --json                 # workspaces, panes, each agent and its state
+tyba ls --json                 # sessions → tabs → panes, each agent and its state
+tyba session ls                # sessions: LABEL and short ID (like `rex session ls`)
+tyba pane ls -s <session>      # the panes of one session, numbered inside it
 tyba capture <pane> --lines 80 --trim --unwrap # the last lines, secrets removed
 ```
 
@@ -48,7 +51,12 @@ tyba capture <pane> --lines 80 --trim --unwrap # the last lines, secrets removed
 end (the screen below the cursor); `--unwrap` joins the lines the terminal
 wrapped at its width. To read output, use both.
 
-`<pane>`: id, label, position in `tyba ls`, or the end of an id.
+`<pane>`: id, label, position in `tyba ls`, or the end of an id. Every command
+that takes `<pane>` also takes `-s/--session <S>` and `-t/--tab <T>` (named the
+same way: id, label, position, short id); with them a number counts inside that
+session or tab: `tyba capture -s api 2` is the second pane of session `api`.
+`tyba tab ls -s <S>` lists the tabs. The JSON says `sessions`; the old
+`workspaces` key (and `name`) are deprecated copies.
 
 ## Follow changes
 
@@ -87,7 +95,7 @@ tyba focus --back        # back to the pane that had the focus before
 ```
 
 `move` keeps the pane's process; the spot it left closes like the × (a tab left
-empty closes), but it refuses to take the last pane out of a workspace. `tyba
+empty closes), but it refuses to take the last pane out of a session. `tyba
 zoom <pane>` only marks the pane as maximized in the app's state (again undoes
 it): the screen does not draw the zoom yet, so do not count on the person
 seeing it.
@@ -105,6 +113,7 @@ them.
   never answers a permission prompt.
 - One line only, no TAB or control characters.
 
-Exit codes: 0 ok, 1 failed or refused, 2 usage, 3 pane not found or ambiguous,
+Exit codes: 0 ok, 1 failed or refused, 2 usage, 3 session, tab or pane not
+found or ambiguous,
 4 TYBA not running, 124 `wait --for` timed out, 130 interrupted. `run --wait`
 and `wait` exit with the command's code.

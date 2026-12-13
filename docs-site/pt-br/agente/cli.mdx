@@ -7,8 +7,11 @@ Todo pane do TYBA tem o comando `tyba` no `PATH`. Ele fala com o app **aberto**:
 
 | Comando | O que faz |
 | --- | --- |
-| `tyba ls` | Lista workspaces e panes, com o estado do agente de cada um |
-| `tyba whoami` | Diz em que pane você está: sessão, workspace, pasta e se ele ainda existe |
+| `tyba ls` | Mostra sessões, abas e panes em árvore, com o estado do agente de cada um |
+| `tyba session ls` | Lista as sessões: rótulo e id curto, como o `rex session ls` |
+| `tyba tab ls [-s <sessão>]` | Lista as abas, de todas as sessões ou de uma |
+| `tyba pane ls [-s <sessão>] [-t <aba>]` | Lista os panes, numerados dentro da sessão ou da aba |
+| `tyba whoami` | Diz em que pane você está: sessão, aba, pasta e se ele ainda existe |
 | `tyba capture <pane> [--trim] [--unwrap]` | Mostra o que apareceu no pane, já sem segredos |
 | `tyba run [--wait] [--split] [--cwd <pasta>] -- <comando>` | Abre uma aba com um shell e roda o comando nela |
 | `tyba wait <pane> [--for <duração>]` | Espera o comando que está rodando no pane terminar e sai com o código dele |
@@ -28,13 +31,27 @@ Todo comando aceita `--json`, com campos estáveis: versões novas só acrescent
 
 `<pane>` aceita, nesta ordem: o id completo, o rótulo, a posição no `tyba ls` (1, 2, 3…) ou o fim do id. Se mais de um pane bate, a CLI sai com o código 3 e não faz nada.
 
+Todo comando que recebe `<pane>` também aceita `-s/--session <sessão>` e `-t/--tab <aba>`. Sessão (a lateral) e aba se escolhem do mesmo jeito: id, rótulo, posição (1, 2, 3…, na lateral ou na barra de abas) ou o fim do id, como o id curto que o `tyba session ls` mostra. Com eles, a posição do pane conta dentro daquela sessão ou aba:
+
+```bash
+tyba session ls
+  LABEL  ID      TABS  PANES
+* api    689b99  2     3
+  web    1f0c2e  1     1
+
+tyba capture -s api 2      # o segundo pane da sessão api
+tyba capture -s api -t 2 1 # o primeiro pane da segunda aba dela
+```
+
+Sem `-s` e `-t`, o `<pane>` vale como antes, entre todas as sessões. A posição de aba conta dentro da sessão, então `-t 2` sozinho costuma bater em mais de uma aba: junte o `-s`. No `--json`, `sessions` substitui `workspaces`; a chave antiga (e o `name` de cada sessão) continua vindo, como cópia obsoleta.
+
 Dentro de um pane, `TYBA_PANE` e `TYBA_SESSION` dizem qual é ele, e `tyba whoami` mostra onde ele está:
 
 ```bash
 tyba whoami
 pane       e5f6a7b8-…
-session    e5f6a7b8-…
-workspace  api
+session    api (689b99)
+tab        1 zsh
 label      zsh
 folder     /projetos/api
 ```
@@ -55,7 +72,7 @@ Imprime o scrollback do pane linha por linha, como aparece na tela, já sem segr
 tyba run --wait -- 'cargo test 2>&1 | tail -20'
 ```
 
-Abre uma aba nova, espera o shell ficar pronto e digita o comando. Com `--wait`, espera o comando terminar, imprime a saída e sai com o código dele, como o `ssh` e o `docker run` fazem. Use `--cwd <pasta>` para escolher a pasta da aba: **sem ele, o comando não herda a pasta de onde você chamou** — para rodar onde você está, passe `--cwd "$PWD"` (pasta relativa vale, a partir da atual). Com `--split`, em vez de abrir aba, divide o seu pane lado a lado, e o foco continua no seu pane.
+Abre uma aba nova, espera o shell ficar pronto e digita o comando. Com `--wait`, espera o comando terminar, imprime a saída e sai com o código dele, como o `ssh` e o `docker run` fazem. Use `--cwd <pasta>` para escolher a pasta da aba: **sem ele, o comando não herda a pasta de onde você chamou** — para rodar onde você está, passe `--cwd "$PWD"` (pasta relativa vale, a partir da atual). Com `--split`, em vez de abrir aba, divide o seu pane lado a lado, e o foco continua no seu pane. `-s <sessão>` abre a aba naquela sessão em vez da ativa, e `-t <aba>` divide o pane em foco daquela aba.
 
 Você vê o comando rodando na aba, e quem chamou recebe o resultado.
 
@@ -97,7 +114,7 @@ tyba resize 2 30
 
 Fazem o mesmo que o clique, o × e o arrasto da divisória no app. O `close` recusa um pane com agente rodando ou esperando você, que o app perguntaria antes de fechar: feche esse pelo app. O `resize` sai com 1 se o pane estiver sozinho na aba.
 
-O `move` leva o pane, com o processo dele, para junto de outro, até em outra aba; de onde ele saiu fecha como o × (a aba que fica vazia fecha), mas ele recusa tirar o último pane de um workspace. O `N` opcional é quanto ele ocupa ali. O `focus --left` (e as outras direções) vai para o vizinho mais próximo daquele lado, sem dar a volta; o `--back` volta ao pane que tinha o foco antes.
+O `move` leva o pane, com o processo dele, para junto de outro, até em outra aba; de onde ele saiu fecha como o × (a aba que fica vazia fecha), mas ele recusa tirar o último pane de uma sessão. O `N` opcional é quanto ele ocupa ali. O `focus --left` (e as outras direções) vai para o vizinho mais próximo daquele lado, sem dar a volta; o `--back` volta ao pane que tinha o foco antes.
 
 ## Segurança
 
@@ -135,7 +152,7 @@ O Claude Code e o Codex que rodam num pane do TYBA já começam a sessão sabend
 | 0 | ok |
 | 1 | falha (ou recusa do guarda-corpo) |
 | 2 | uso inválido |
-| 3 | pane não encontrado ou ambíguo |
+| 3 | sessão, aba ou pane não encontrado ou ambíguo |
 | 4 | o TYBA não está aberto |
 | 124 | o prazo do `wait --for` acabou |
 | 130 | interrompido |

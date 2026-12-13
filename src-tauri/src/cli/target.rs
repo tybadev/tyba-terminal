@@ -1,16 +1,17 @@
-//! O alvo de um comando da CLI (`tyba capture <alvo>`): qual pane o dono quis
-//! dizer. Contrato copiado do Rex: ID → rótulo → posição → sufixo, nessa
-//! ordem; o primeiro critério que acha alguém decide. Mais de um pane no
+//! O alvo de um comando da CLI (`tyba capture <alvo>`, `-s <sessão>`,
+//! `-t <aba>`): qual item o dono quis dizer. O mesmo contrato em todo nível
+//! (sessão, aba, pane), copiado do Rex: ID → rótulo → posição → sufixo, nessa
+//! ordem; o primeiro critério que acha alguém decide. Mais de um item no
 //! critério que decidiu é ambíguo — sai com código 3 e nada muda.
 //!
 //! Pura sobre a lista: quem chama monta a lista do layout na hora.
 
-/// O que o parser precisa saber de um pane.
+/// O que o parser precisa saber de um item (sessão, aba ou pane).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PaneRef<'a> {
+pub struct Candidate<'a> {
     pub id: &'a str,
     pub label: &'a str,
-    /// 1-based, na ordem do `tyba ls`.
+    /// 1-based, na ordem da tela (lateral, abas, `tyba ls`).
     pub position: usize,
 }
 
@@ -19,12 +20,12 @@ pub enum TargetError {
     /// Alvo vazio: uso inválido (código 2).
     Empty,
     NotFound,
-    /// Os ids dos panes que empataram, para a mensagem.
+    /// Os ids dos itens que empataram, para a mensagem.
     Ambiguous(Vec<String>),
 }
 
-/// Índice em `panes` do pane que `target` nomeia.
-pub fn resolve(panes: &[PaneRef<'_>], target: &str) -> Result<usize, TargetError> {
+/// Índice em `panes` do item que `target` nomeia.
+pub fn resolve(panes: &[Candidate<'_>], target: &str) -> Result<usize, TargetError> {
     let target = target.trim();
     if target.is_empty() {
         return Err(TargetError::Empty);
@@ -39,8 +40,12 @@ pub fn resolve(panes: &[PaneRef<'_>], target: &str) -> Result<usize, TargetError
         return decided;
     }
 
-    // 2. Rótulo exato.
+    // 2. Rótulo exato; sem nenhum, o rótulo sem caixa (`API` acha `api`).
     if let Some(decided) = decide(panes, matching(panes, |p| p.label == target)) {
+        return decided;
+    }
+    let by_label = matching(panes, |p| p.label.to_lowercase() == target.to_lowercase());
+    if let Some(decided) = decide(panes, by_label) {
         return decided;
     }
 
@@ -68,7 +73,7 @@ fn simple(id: &str) -> String {
         .collect()
 }
 
-fn matching(panes: &[PaneRef<'_>], pred: impl Fn(&PaneRef<'_>) -> bool) -> Vec<usize> {
+fn matching(panes: &[Candidate<'_>], pred: impl Fn(&Candidate<'_>) -> bool) -> Vec<usize> {
     panes
         .iter()
         .enumerate()
@@ -77,7 +82,7 @@ fn matching(panes: &[PaneRef<'_>], pred: impl Fn(&PaneRef<'_>) -> bool) -> Vec<u
         .collect()
 }
 
-fn decide(panes: &[PaneRef<'_>], hits: Vec<usize>) -> Option<Result<usize, TargetError>> {
+fn decide(panes: &[Candidate<'_>], hits: Vec<usize>) -> Option<Result<usize, TargetError>> {
     match hits.as_slice() {
         [] => None,
         [one] => Some(Ok(*one)),
@@ -95,19 +100,19 @@ mod tests {
     const B: &str = "0a1b2c3d-0000-4000-8000-00000000bbb2";
     const C: &str = "0a1b2c3d-0000-4000-8000-00000000ccb2";
 
-    fn panes() -> Vec<PaneRef<'static>> {
+    fn panes() -> Vec<Candidate<'static>> {
         vec![
-            PaneRef {
+            Candidate {
                 id: A,
                 label: "api",
                 position: 1,
             },
-            PaneRef {
+            Candidate {
                 id: B,
                 label: "build",
                 position: 2,
             },
-            PaneRef {
+            Candidate {
                 id: C,
                 label: "build",
                 position: 3,
@@ -186,6 +191,18 @@ mod tests {
     fn empty_or_blank_target_is_usage_error() {
         assert_eq!(resolve(&panes(), ""), Err(TargetError::Empty));
         assert_eq!(resolve(&panes(), "   "), Err(TargetError::Empty));
+    }
+
+    #[test]
+    fn label_without_case_resolves_only_when_no_exact_label_does() {
+        assert_eq!(resolve(&panes(), "API"), Ok(0));
+        let mut list = panes();
+        list[1].label = "Api";
+        assert_eq!(resolve(&list, "Api"), Ok(1), "o exato vence");
+        assert_eq!(
+            resolve(&list, "API"),
+            Err(TargetError::Ambiguous(vec![A.into(), B.into()]))
+        );
     }
 
     #[test]
