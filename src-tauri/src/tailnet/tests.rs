@@ -72,7 +72,7 @@ fn private_base() -> tempfile::TempDir {
 fn real_helper_hello_status_and_clean_stop() {
     let Some((bin, sha)) = built() else { return };
     let base = private_base();
-    let s = Session::open(Some(bin), Some(*sha), base.path(), &|_| {}).expect("hello");
+    let s = Session::open(Some(bin), Some(*sha), base.path(), &|_| {}, None).expect("hello");
     // Sem `up` não há nó: o auxiliar responde e o canal segue.
     assert_eq!(s.status().unwrap_err(), "not_up");
     assert_eq!(s.login_url_raw().unwrap_err(), "not_up");
@@ -110,7 +110,9 @@ fn real_helper_refuses_ts_env_and_child_end_is_closed() {
     let (h, stream) =
         helper::spawn_with(bin, dir.path(), &[("TS_AUTHKEY", "tskey-synthetic")], true).unwrap();
     assert_eq!(
-        Session::attach(h, stream, dir, &|_| {}).err().as_deref(),
+        Session::attach(h, stream, dir, &|_| {}, None)
+            .err()
+            .as_deref(),
         Some("ts_env")
     );
 }
@@ -119,7 +121,7 @@ fn real_helper_refuses_ts_env_and_child_end_is_closed() {
 fn real_helper_is_killed_with_its_group() {
     let Some((bin, sha)) = built() else { return };
     let base = private_base();
-    let s = Session::open(Some(bin), Some(*sha), base.path(), &|_| {}).unwrap();
+    let s = Session::open(Some(bin), Some(*sha), base.path(), &|_| {}, None).unwrap();
     let pid = s.pid().expect("vivo");
     // SAFETY: só consulta.
     assert_eq!(unsafe { libc::getpgid(pid) }, pid, "grupo próprio");
@@ -141,15 +143,16 @@ fn wrong_hash_or_missing_binary_never_executes() {
     let marker = d.path().join("ran");
     std::fs::write(&fake, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let err = Session::open(Some(&fake), Some([7; 32]), base.path(), &|_| {}).err();
+    let err = Session::open(Some(&fake), Some([7; 32]), base.path(), &|_| {}, None).err();
     assert_eq!(err.as_deref(), Some("integrity"));
-    let err = Session::open(Some(&fake), None, base.path(), &|_| {}).err();
+    let err = Session::open(Some(&fake), None, base.path(), &|_| {}, None).err();
     assert_eq!(err.as_deref(), Some("no_hash"));
     let err = Session::open(
         Some(&d.path().join("nope")),
         Some([7; 32]),
         base.path(),
         &|_| {},
+        None,
     )
     .err();
     assert_eq!(err.as_deref(), Some("missing"));
@@ -179,6 +182,7 @@ fn flag_off_never_starts_anything() {
             enabled: false,
             base: base.path().to_path_buf(),
             hostname: random_hostname(),
+            incoming: None,
         },
         move |s| log.lock().unwrap().push(s.clone()),
     );
@@ -201,6 +205,7 @@ fn flag_on_without_bundled_binary_fails_missing_and_stop_turns_off() {
             enabled: true,
             base: base.path().to_path_buf(),
             hostname: random_hostname(),
+            incoming: None,
         },
         |_| {},
     );
@@ -228,7 +233,7 @@ fn random_hostname_is_a_short_label() {
 fn real_helper_up_reaches_needs_login_with_valid_url() {
     let Some((bin, sha)) = built() else { return };
     let base = private_base();
-    let s = Session::open(Some(bin), Some(*sha), base.path(), &|_| {}).unwrap();
+    let s = Session::open(Some(bin), Some(*sha), base.path(), &|_| {}, None).unwrap();
     s.up(&random_hostname()).unwrap();
     let mut tracker = state::Tracker::default();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -343,7 +348,7 @@ fn fake(
                 }
             }
         });
-        Session::attach(helper::Helper::from_child(child), core, dir, register)
+        Session::attach(helper::Helper::from_child(child), core, dir, register, None)
     })
 }
 
@@ -354,6 +359,7 @@ fn on(base: &Path) -> Options {
         enabled: true,
         base: base.to_path_buf(),
         hostname: random_hostname(),
+        incoming: None,
     }
 }
 

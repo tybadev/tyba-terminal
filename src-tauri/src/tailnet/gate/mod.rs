@@ -1,0 +1,705 @@
+//! Tailscale embutido, bloco T5: o portão. Cada conexão que o auxiliar
+//! entrega (fd + WhoIs, T2) passa, nesta ordem, por:
+//!
+//! 1. **Nó servindo:** só com o nó `Running` e a lista de pareamentos ligada
+//!    ao `StableNodeID` dele ([`Gate::set_node`], decisão 8).
+//! 2. **WhoIs** ([`check_peer`], T4): tag, compartilhado ou outra pessoa →
+//!    o fd fecha, nenhum byte lido ou escrito.
+//! 3. **Tetos antes do handshake** ([`limit`]): taxa por nó e global (o
+//!    coordenador comprometido troca de identidade), vagas de conexão no
+//!    total e em handshake (no total e por nó: um nó não pareado não ocupa
+//!    todas). Recusa = o fd fecha.
+//! 4. **Noise IK** (T3) com prazo absoluto ([`Limits::handshake_timeout`])
+//!    e o `authorize` puro do T4: nada de "último uso", "conectando" nem
+//!    aviso antes de `accept` voltar `Ok`.
+//! 5. **`admit`** (T4) com o teto por aparelho e um fechador que é um
+//!    `try_clone` próprio do socket (a revogação derruba a ponte na hora).
+//! 6. **Ponte cifrada** até o `tyba-ptyd` local: o primeiro quadro do par
+//!    tem de ser o `Hello`, com prazo; depois, cada pedido passa pelo
+//!    [`filter`] (o conjunto do cliente remoto do R2) e cada resposta
+//!    também. Os quadros do daemon viajam como um fluxo de bytes dentro das
+//!    mensagens do Noise, com teto de cabeçalho e de corpo por quadro.
+//!
+//! ## Spawn montado deste lado
+//! O par só pede "sessão nova" (id, tamanho, nome): o `argv`, o `env` e a
+//! pasta saem de [`crate::remote::spawn::guarded_spawn`], o mesmo do R2 —
+//! env mínimo da decisão 9 com a conta deste usuário (passwd, nunca o env do
+//! app), o `core.hooksPath` com o `pre-push` deste app (conferido e
+//! regravado a cada sessão; sem ele, não há sessão) e o shell de login.
+//! Paridade com o R2 (pergunta 6 do estudo, gate do T5): a sessão leva o
+//! `TYBA_BIN` (o `tyba-ptyd` local), o `TYBA_WRAPPER_DIR` (a pasta do agente
+//! com os shims do R2, [`ensure_agent_dir`]) e o `TYBA_PTYD_SOCKET`, para
+//! que o `claude`/`codex` digitado ali passe pelo `tyba-ptyd _jail` e leve o
+//! guarda-corpo por texto (princípio 5). Sem a pasta do agente, não há
+//! sessão, como sem o `pre-push`.
+//!
+//! ## Sessões do portão
+//! O portão guarda o aparelho de cada sessão que abriu ([`Gate::sessions`],
+//! o "aparelho X nesta sessão" da T7), com teto no total e por aparelho
+//! (o `Spawn` além dele não chega ao daemon). Revogar o aparelho
+//! ([`Gate::revoke`]), o logout ([`Gate::logout`]) e a troca de nó derrubam
+//! a ponte **e matam** essas sessões no daemon.
+//!
+//! ## Fim da conexão
+//! [`End::Revoked`] só quando o fechador do `admit` foi chamado (revogação,
+//! logout, troca de nó). Todo o resto é [`End::Dropped`], inclusive o
+//! `Closed` limpo do Noise: EOF entre quadros não é autenticado (um
+//! intermediário corta onde quiser), então nunca é fim proposital do par.
+//! A queda só fecha a ponte: as sessões seguem no daemon, como no R2. Só a
+//! revogação as mata.
+//!
+//! Atrás da flag `[experimental] tailnet`: sem ela, [`Gate::new`] recusa.
+//! Ainda sem a janela de pareamento na mesma porta (T7) e sem quem ligue o
+//! portão ao nó no app (T6/T7: [`Gate::handler`] e [`Gate::set_node`]).
+
+pub mod filter;
+pub mod limit;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::io::{self, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use tyba_ptyd::protocol::{
+    read_frame, read_frame_within, write_frame, Frame, Reply, Request, Sweep,
+};
+
+use self::filter::{Known, NewSession, Pending, Verdict};
+use self::limit::{Full, KeySlots, Rate, RateLimit, Sessions, Slot};
+use super::identity::{DeviceKey, PublicKey};
+use super::noise::{self, Binding, Receiver, Sender, Transport, MAX_PLAINTEXT};
+use super::pairing::flow::Until;
+use super::pairing::{check_peer, Pairings, Refusal, VerifiedPeer};
+use super::state::{NodeState, PeerInfo, SelfInfo};
+use crate::remote::spawn::{agent_vars, guarded_spawn, RemotePasswd};
+
+/// Os tetos do portão.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Do primeiro byte à confirmação do IK, absoluto.
+    pub handshake_timeout: Duration,
+    /// Até o `Hello` do par, depois do handshake.
+    pub hello_timeout: Duration,
+    /// Escrita para o par: um par que para de ler não segura a ponte.
+    pub write_timeout: Duration,
+    /// Conexões em handshake ao mesmo tempo.
+    pub max_handshaking: usize,
+    /// Conexões em handshake ao mesmo tempo de um mesmo nó.
+    pub max_handshaking_per_node: usize,
+    /// Conexões no total (em handshake e vivas).
+    pub max_total: usize,
+    /// Conexões vivas por aparelho (uma de controle e uma por PTY).
+    pub max_per_device: usize,
+    /// Sessões abertas pelo portão, no total e por aparelho.
+    pub max_sessions: usize,
+    pub max_sessions_per_device: usize,
+    pub node_rate: Rate,
+    pub global_rate: Rate,
+    /// Cabeçalho de um quadro do par (sem env nem argv, um pedido é pequeno).
+    pub max_header: u32,
+    /// Corpo de um quadro do par (só o `Write` tem corpo: uma colagem).
+    pub max_body: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            handshake_timeout: Duration::from_secs(10),
+            hello_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_secs(30),
+            max_handshaking: 16,
+            max_handshaking_per_node: 2,
+            max_total: 256,
+            max_per_device: 128,
+            max_sessions: 16,
+            max_sessions_per_device: 8,
+            node_rate: Rate {
+                burst: 32.0,
+                per_sec: 2.0,
+            },
+            global_rate: Rate {
+                burst: 64.0,
+                per_sec: 4.0,
+            },
+            max_header: 16 << 10,
+            max_body: 1 << 20,
+        }
+    }
+}
+
+/// Abre uma conexão nova com o `tyba-ptyd` local.
+pub type DaemonDial = Arc<dyn Fn() -> io::Result<UnixStream> + Send + Sync>;
+/// A pasta de hooks do guarda-corpo, conferida (e regravada) agora.
+pub type HooksDir = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
+
+/// O agente da sessão (paridade com o R2): o `tyba-ptyd` local, a pasta com
+/// os shims do agente ([`ensure_agent_dir`]) e o socket do daemon local.
+#[derive(Debug, Clone)]
+pub struct LocalAgent {
+    pub bin: PathBuf,
+    pub wrapper_dir: PathBuf,
+    pub socket: PathBuf,
+}
+
+/// O agente da sessão, conferido agora.
+pub type AgentDir = Arc<dyn Fn() -> Result<LocalAgent, String> + Send + Sync>;
+
+/// Grava (ou confere) os shims `claude` e `codex` do R2
+/// ([`crate::remote::hooks::HookSet::agent`]) em `<base>/.tyba/remote-server/agent-<id>`:
+/// o caminho que o shim e o `tyba-ptyd _jail` pulam ao procurar o agente de
+/// verdade no `PATH` (sem isso, o shim chamaria a si mesmo). Pasta e
+/// arquivos só do dono.
+pub fn ensure_agent_dir(base: &std::path::Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let set = crate::remote::hooks::HookSet::agent();
+    let dir = base.join(set.path());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (name, body) in set.files() {
+        let path = dir.join(name);
+        if std::fs::read(&path).ok().as_deref() != Some(body.as_bytes()) {
+            std::fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(dir)
+}
+
+pub struct Config {
+    pub key: Arc<DeviceKey>,
+    pub pairings: Pairings,
+    pub daemon: DaemonDial,
+    /// A conta deste usuário (passwd), para o env mínimo.
+    pub account: RemotePasswd,
+    pub hooks: HooksDir,
+    pub agent: AgentDir,
+    pub limits: Limits,
+}
+
+/// Por que uma conexão foi recusada antes do handshake (o fd fechou).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// O nó não está `Running` (ou a lista não ligou ao nó).
+    NotServing,
+    Peer(Refusal),
+    Rate,
+    Busy,
+}
+
+/// Como uma conexão aceita acabou.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    Handshake(noise::Error),
+    /// O `admit` recusou (revogado no meio, teto do aparelho).
+    Admit(String),
+    /// O primeiro quadro não foi um `Hello` no prazo.
+    Hello,
+    /// O daemon local não atendeu.
+    Daemon,
+    /// O fechador do `admit` foi chamado: revogação, logout ou troca de nó.
+    Revoked,
+    /// Rede, par ou daemon. Inclui o `Closed` limpo: nunca fim proposital.
+    Dropped,
+}
+
+pub const SPAWN_REFUSED: &str = "o guarda-corpo deste aparelho não está pronto; a sessão não abre";
+pub const SESSIONS_FULL: &str = "teto de sessões do tailnet; feche uma antes de abrir outra";
+pub const SESSION_TAKEN: &str = "sessão já em uso";
+
+/// Prazo de cada conversa do portão com o daemon (matar, listar).
+const DAEMON_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct Gate {
+    cfg: Config,
+    me: Mutex<Option<SelfInfo>>,
+    rate: RateLimit,
+    handshaking: Arc<AtomicUsize>,
+    node_handshaking: Arc<KeySlots>,
+    total: Arc<AtomicUsize>,
+    known: Arc<Known>,
+    sessions: Sessions,
+    salt: [u8; 16],
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Gate {
+    pub fn new(enabled: bool, cfg: Config) -> Result<Arc<Gate>, String> {
+        if !enabled {
+            return Err("disabled".into());
+        }
+        let rate = RateLimit::new(cfg.limits.node_rate, cfg.limits.global_rate);
+        let sessions = Sessions::new(cfg.limits.max_sessions, cfg.limits.max_sessions_per_device);
+        Ok(Arc::new(Gate {
+            cfg,
+            me: Mutex::new(None),
+            rate,
+            handshaking: Default::default(),
+            node_handshaking: Default::default(),
+            total: Default::default(),
+            known: Default::default(),
+            sessions,
+            salt: uuid::Uuid::new_v4().into_bytes(),
+        }))
+    }
+
+    /// O estado do nó (o `on_change` do [`super::Node`]). Só serve em
+    /// `Running`, e só depois de ligar a lista ao `StableNodeID` dele: um nó
+    /// novo exige pareamento novo (decisão 8), e as sessões que o portão
+    /// abriu morrem com as conexões. Gravação que falha = não serve.
+    pub fn set_node(&self, state: &NodeState) {
+        let me = match state {
+            NodeState::Running { me } => me.stable_node_id.as_deref().and_then(|id| {
+                let bound = self.cfg.pairings.bind_node(id);
+                if bound == Ok(true) {
+                    // Nó novo: as conexões já caíram.
+                    self.kill(self.sessions.take(None));
+                }
+                bound.ok().map(|_| me.clone())
+            }),
+            _ => None,
+        };
+        *lock(&self.me) = me;
+    }
+
+    /// Revoga o aparelho: a ponte cai na hora ([`Pairings::revoke`]) e as
+    /// sessões que ele abriu morrem no daemon, mesmo se a gravação falhar.
+    pub fn revoke(&self, key: &PublicKey) -> Result<bool, String> {
+        let r = self.cfg.pairings.revoke(key);
+        self.kill(self.sessions.take(Some(key)));
+        r
+    }
+
+    /// Logout do nó: toda ponte cai ([`Pairings::logout`]) e toda sessão que
+    /// o portão abriu morre no daemon.
+    pub fn logout(&self) -> Result<(), String> {
+        let r = self.cfg.pairings.logout();
+        self.kill(self.sessions.take(None));
+        r
+    }
+
+    /// As sessões abertas pelo portão e o aparelho de cada uma (T7:
+    /// "aparelho X nesta sessão").
+    pub fn sessions(&self) -> Vec<(uuid::Uuid, PublicKey)> {
+        self.sessions.open()
+    }
+
+    /// O que o [`super::Node`] chama a cada conexão que chega.
+    pub fn handler(self: &Arc<Self>) -> super::Incoming {
+        let gate = self.clone();
+        Arc::new(move |peer, fd| {
+            let _ = gate.incoming(peer, fd);
+        })
+    }
+
+    /// Confere e, se passar, atende numa thread própria. Roda na thread que
+    /// lê o canal do auxiliar: só o que é barato e sem bloqueio fica aqui.
+    pub fn incoming(
+        self: &Arc<Self>,
+        peer: PeerInfo,
+        fd: OwnedFd,
+    ) -> Result<JoinHandle<End>, Refused> {
+        let lim = &self.cfg.limits;
+        let me = lock(&self.me).clone().ok_or(Refused::NotServing)?;
+        let peer = check_peer(&me, &peer).map_err(Refused::Peer)?;
+        if !self.rate.take(peer.stable_node_id(), Instant::now()) {
+            return Err(Refused::Rate);
+        }
+        let total = Slot::take(&self.total, lim.max_total).ok_or(Refused::Busy)?;
+        let handshaking =
+            Slot::take(&self.handshaking, lim.max_handshaking).ok_or(Refused::Busy)?;
+        let node_handshaking = KeySlots::take(
+            &self.node_handshaking,
+            peer.stable_node_id(),
+            lim.max_handshaking_per_node,
+        )
+        .ok_or(Refused::Busy)?;
+        let stream = UnixStream::from(fd);
+        let gate = self.clone();
+        std::thread::Builder::new()
+            .name("tailnet-gate".into())
+            .spawn(move || {
+                let _total = total;
+                gate.serve(&me, &peer, stream, (handshaking, node_handshaking))
+            })
+            .map_err(|_| Refused::Busy)
+    }
+
+    fn serve(
+        self: &Arc<Self>,
+        me: &SelfInfo,
+        peer: &VerifiedPeer,
+        mut stream: UnixStream,
+        handshaking: (Slot, limit::KeySlot),
+    ) -> End {
+        let lim = &self.cfg.limits;
+        let Some(my_id) = me.stable_node_id.as_deref() else {
+            return End::Handshake(noise::Error::BadBinding);
+        };
+        let b = Binding {
+            initiator: peer.stable_node_id(),
+            responder: my_id,
+        };
+        let accepted = {
+            let mut io = Until {
+                conn: &mut stream,
+                deadline: Instant::now() + lim.handshake_timeout,
+            };
+            noise::accept(&self.cfg.key, &b, &mut io, |k| {
+                self.cfg.pairings.authorize(k, peer)
+            })
+        };
+        drop(handshaking);
+        let (transport, key) = match accepted {
+            Ok(x) => x,
+            Err(e) => return End::Handshake(e),
+        };
+        let Ok(closer) = stream.try_clone() else {
+            return End::Dropped;
+        };
+        let live = match self
+            .cfg
+            .pairings
+            .admit(&key, peer, lim.max_per_device, move || {
+                let _ = closer.shutdown(Shutdown::Both);
+            }) {
+            Ok(l) => l,
+            Err(e) => return End::Admit(e),
+        };
+        let end = self.bridge(stream, transport, key);
+        if live.revoked() {
+            End::Revoked
+        } else {
+            end
+        }
+    }
+
+    fn bridge(
+        self: &Arc<Self>,
+        stream: UnixStream,
+        transport: Transport,
+        device: PublicKey,
+    ) -> End {
+        let lim = &self.cfg.limits;
+        let (Ok(rx_io), Ok(tx_io), Ok(peer_closer)) =
+            (stream.try_clone(), stream.try_clone(), stream.try_clone())
+        else {
+            return End::Dropped;
+        };
+        let _ = stream.set_write_timeout(Some(lim.write_timeout));
+        let (rx, tx) = transport.split(rx_io, tx_io);
+        let mut from_peer = NoiseRead::new(rx);
+        let to_peer = Arc::new(Mutex::new(NoiseWrite(tx)));
+
+        let _ = stream.set_read_timeout(Some(lim.hello_timeout));
+        let hello = match read_frame_within::<Request>(&mut from_peer, lim.max_header, lim.max_body)
+        {
+            Ok(Some(f)) if matches!(f.header, Request::Hello { .. }) && f.body.is_empty() => f,
+            _ => {
+                let _ = stream.shutdown(Shutdown::Both);
+                return End::Hello;
+            }
+        };
+        let _ = stream.set_read_timeout(None);
+
+        let Ok(daemon) = (self.cfg.daemon)() else {
+            let _ = stream.shutdown(Shutdown::Both);
+            return End::Daemon;
+        };
+        let (Ok(daemon_in), Ok(mut daemon_out)) = (daemon.try_clone(), daemon.try_clone()) else {
+            let _ = stream.shutdown(Shutdown::Both);
+            return End::Daemon;
+        };
+        if write_frame(&mut daemon_out, &hello).is_err() {
+            let _ = stream.shutdown(Shutdown::Both);
+            return End::Daemon;
+        }
+
+        let pending = Arc::new(Pending::default());
+        let replies = {
+            let (gate, pending, to_peer) = (self.clone(), pending.clone(), to_peer.clone());
+            std::thread::Builder::new()
+                .name("tailnet-gate-replies".into())
+                .spawn(move || {
+                    let mut input = BufReader::new(daemon_in);
+                    while let Ok(Some(f)) = read_frame::<Reply>(&mut input) {
+                        let spawned = |id, ok| gate.spawn_resolved(id, ok);
+                        let mask = |p| mask(&gate.salt, p);
+                        let Some(f) = filter::reply(f, &gate.known, &pending, mask, spawned) else {
+                            continue;
+                        };
+                        if write_frame(&mut *lock(&to_peer), &f).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = peer_closer.shutdown(Shutdown::Both);
+                })
+        };
+        let Ok(replies) = replies else {
+            let _ = daemon.shutdown(Shutdown::Both);
+            let _ = stream.shutdown(Shutdown::Both);
+            return End::Dropped;
+        };
+
+        while let Ok(Some(frame)) =
+            read_frame_within::<Request>(&mut from_peer, lim.max_header, lim.max_body)
+        {
+            let sent = match filter::request(frame, &self.known, &pending) {
+                Verdict::Forward(f) => write_frame(&mut daemon_out, &f),
+                Verdict::Refuse(r) => write_frame(&mut *lock(&to_peer), &r),
+                Verdict::Open(s) => match self.open(&s, &device) {
+                    Ok(req) => write_frame(&mut daemon_out, &Frame::new(req)),
+                    Err(message) => {
+                        pending.cancel_spawn(s.seq);
+                        let r = Reply::Error {
+                            seq: s.seq,
+                            message: message.into(),
+                        };
+                        write_frame(&mut *lock(&to_peer), &Frame::new(r))
+                    }
+                },
+                Verdict::Close => break,
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+        let _ = daemon.shutdown(Shutdown::Both);
+        let _ = stream.shutdown(Shutdown::Both);
+        let _ = replies.join();
+        // Spawn sem resposta: a reserva sai (o id pode nem ser do portão).
+        for id in pending.spawns() {
+            self.sessions.cancel(id);
+        }
+        End::Dropped
+    }
+
+    /// Um `Spawn` do portão se resolveu no daemon. Aberto sem a reserva (o
+    /// aparelho foi revogado enquanto abria): a sessão é do portão e morre.
+    fn spawn_resolved(&self, id: uuid::Uuid, ok: bool) {
+        if !ok {
+            self.sessions.cancel(id);
+        } else if !self.sessions.confirm(id) {
+            self.kill(vec![id]);
+        }
+    }
+
+    /// O spawn da sessão nova, todo deste lado, já reservado na tabela do
+    /// aparelho. `Err`: a mensagem ao par. Sem guarda-corpo (hooks ou
+    /// agente) ou com a conta fora do formato, não há sessão; o motivo não
+    /// vai ao par (tem caminho local).
+    fn open(&self, s: &NewSession, device: &PublicKey) -> Result<Request, &'static str> {
+        let spawn = self.build(s).ok_or(SPAWN_REFUSED)?;
+        let reserved = match self.sessions.reserve(s.id, device) {
+            // Cheio: talvez com sessões que já acabaram; o daemon diz quais.
+            Err(Full::Cap) => {
+                self.prune();
+                self.sessions.reserve(s.id, device)
+            }
+            r => r,
+        };
+        match reserved {
+            Ok(()) => Ok(spawn),
+            Err(Full::Cap) => Err(SESSIONS_FULL),
+            Err(Full::Taken) => Err(SESSION_TAKEN),
+        }
+    }
+
+    fn build(&self, s: &NewSession) -> Option<Request> {
+        let dir = (self.cfg.hooks)().ok()?;
+        let agent = (self.cfg.agent)().ok()?;
+        let agent = agent_env(&agent)?;
+        let spawn = guarded_spawn(&self.cfg.account, s.id, false, agent, |base| {
+            let mut env: HashMap<String, String> = base.into_iter().collect();
+            crate::agent::git_hooks::with_hooks(&mut env, &dir);
+            let mut env: Vec<_> = env.into_iter().collect();
+            env.sort();
+            Some(env)
+        })
+        .ok()?;
+        Some(Request::Spawn {
+            seq: s.seq,
+            id: s.id,
+            argv: spawn.argv,
+            env: spawn.env,
+            cwd: spawn.cwd,
+            cols: s.cols,
+            rows: s.rows,
+            meta: None,
+            sweep: Sweep::Never,
+            label: s.label.clone(),
+        })
+    }
+}
+
+impl Gate {
+    /// Uma conexão própria com o daemon, já com o `Hello`.
+    fn daemon_conn(&self) -> Option<(BufReader<UnixStream>, UnixStream)> {
+        let conn = (self.cfg.daemon)().ok()?;
+        conn.set_read_timeout(Some(DAEMON_TIMEOUT)).ok()?;
+        conn.set_write_timeout(Some(DAEMON_TIMEOUT)).ok()?;
+        let mut out = conn.try_clone().ok()?;
+        let mut input = BufReader::new(conn);
+        let v = tyba_ptyd::protocol::PROTOCOL_VERSION;
+        write_frame(&mut out, &Frame::new(Request::Hello { v })).ok()?;
+        match read_frame::<Reply>(&mut input) {
+            Ok(Some(f)) if matches!(f.header, Reply::HelloOk { .. }) => Some((input, out)),
+            _ => None,
+        }
+    }
+
+    /// Mata `ids` no daemon e espera as respostas (com prazo).
+    fn kill(&self, ids: Vec<uuid::Uuid>) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some((mut input, mut out)) = self.daemon_conn() else {
+            return;
+        };
+        for (seq, id) in (1u64..).zip(&ids) {
+            if write_frame(&mut out, &Frame::new(Request::Kill { seq, id: *id })).is_err() {
+                return;
+            }
+        }
+        let mut left = ids.len();
+        while left > 0 {
+            match read_frame::<Reply>(&mut input) {
+                Ok(Some(Frame {
+                    header: Reply::Ok { .. } | Reply::Error { .. },
+                    ..
+                })) => left -= 1,
+                Ok(Some(_)) => {}
+                _ => return,
+            }
+        }
+    }
+
+    /// Tira da tabela as sessões abertas que o daemon não tem mais vivas.
+    fn prune(&self) {
+        let Some((mut input, mut out)) = self.daemon_conn() else {
+            return;
+        };
+        if write_frame(&mut out, &Frame::new(Request::List { seq: 1 })).is_err() {
+            return;
+        }
+        loop {
+            match read_frame::<Reply>(&mut input) {
+                Ok(Some(Frame {
+                    header: Reply::Ptys { ptys, .. },
+                    ..
+                })) => {
+                    let alive: Vec<_> = ptys
+                        .iter()
+                        .filter(|p| p.exited.is_none())
+                        .map(|p| p.id)
+                        .collect();
+                    self.sessions.retain_alive(&alive);
+                    return;
+                }
+                Ok(Some(_)) => {}
+                _ => return,
+            }
+        }
+    }
+}
+
+/// `TYBA_BIN`, `TYBA_WRAPPER_DIR` e `TYBA_PTYD_SOCKET` da sessão, os mesmos
+/// do R2 ([`agent_vars`]). `None` (sem sessão): caminho relativo, com
+/// controle, pasta com `:` (o rc a põe no `PATH`) ou fora do padrão das
+/// pastas de agente (o shim e o `_jail` não a pulariam e se chamariam).
+fn agent_env(a: &LocalAgent) -> Option<Vec<(String, String)>> {
+    fn ok(p: &std::path::Path) -> Option<&str> {
+        p.is_absolute()
+            .then(|| p.to_str())
+            .flatten()
+            .filter(|s| !s.chars().any(char::is_control))
+    }
+    let (bin, wrapper, socket) = (ok(&a.bin)?, ok(&a.wrapper_dir)?, ok(&a.socket)?);
+    if wrapper.contains(':') || !tyba_ptyd::jail::is_agent_dir(&a.wrapper_dir) {
+        return None;
+    }
+    Some(agent_vars(bin, wrapper, socket))
+}
+
+/// O pid do daemon como o par o vê: igual para o mesmo pid neste portão,
+/// sem dizer qual é.
+fn mask(salt: &[u8; 16], pid: u32) -> u32 {
+    let h = Sha256::new()
+        .chain_update(salt)
+        .chain_update(pid.to_be_bytes())
+        .finalize();
+    u32::from_be_bytes([h[0], h[1], h[2], h[3]])
+}
+
+/// As mensagens do Noise como um fluxo de bytes (os quadros do daemon
+/// passam de 64 KiB). `Closed` vira EOF: no meio de um quadro do daemon, o
+/// `read_frame` o recusa.
+pub struct NoiseRead<R> {
+    rx: Receiver<R>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<R: Read> NoiseRead<R> {
+    pub fn new(rx: Receiver<R>) -> NoiseRead<R> {
+        NoiseRead {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for NoiseRead<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(m) => {
+                    self.buf = m;
+                    self.pos = 0;
+                }
+                Err(noise::Error::Closed) => return Ok(0),
+                Err(noise::Error::Io(kind)) => return Err(kind.into()),
+                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// O outro lado do [`NoiseRead`]: cada escrita vira uma ou mais mensagens.
+pub struct NoiseWrite<W>(pub Sender<W>);
+
+impl<W: Write> Write for NoiseWrite<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        for chunk in buf.chunks(MAX_PLAINTEXT) {
+            self.0.send(chunk).map_err(|e| match e {
+                noise::Error::Io(kind) => io::Error::from(kind),
+                e => io::Error::new(io::ErrorKind::BrokenPipe, e),
+            })?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
