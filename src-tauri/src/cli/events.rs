@@ -47,6 +47,10 @@ const MAX_UNPLACED: usize = 256;
 pub enum Event {
     PaneOpened {
         pane: String,
+        /// A sessão (id) onde o pane abriu.
+        #[serde(default)]
+        session: String,
+        /// Obsoleto: o mesmo que `session`.
         workspace: String,
         label: String,
         kind: String,
@@ -55,13 +59,17 @@ pub enum Event {
     PaneClosed {
         pane: String,
     },
-    /// O pane trocou de workspace ou de lugar na ordem da tela (zoom não
-    /// conta: não muda a ordem). `after` é o pane logo antes dele no
-    /// workspace (`null` = o primeiro); `position` é a do `ls` depois da
+    /// O pane trocou de sessão ou de lugar na ordem da tela (zoom não
+    /// conta: não muda a ordem). `after` é o pane logo antes dele na
+    /// sessão (`null` = o primeiro); `position` é a do `ls` depois da
     /// mudança. Sai o mínimo que explica a ordem nova: numa troca de dois
     /// panes vizinhos, um evento só basta.
     PaneMoved {
         pane: String,
+        /// A sessão (id) onde o pane ficou.
+        #[serde(default)]
+        session: String,
+        /// Obsoleto: o mesmo que `session`.
         workspace: String,
         after: Option<String>,
         position: usize,
@@ -94,6 +102,7 @@ pub fn diff(before: &Listing, after: &Listing) -> Vec<Event> {
         let Some((_, o)) = old.iter().find(|(_, o)| o.id == pane.id) else {
             events.push(Event::PaneOpened {
                 pane: pane.id.clone(),
+                session: workspace.clone(),
                 workspace: workspace.clone(),
                 label: pane.label.clone(),
                 kind: pane.kind.clone(),
@@ -109,6 +118,7 @@ pub fn diff(before: &Listing, after: &Listing) -> Vec<Event> {
                 .map(|(_, p)| p.id.clone());
             events.push(Event::PaneMoved {
                 pane: pane.id.clone(),
+                session: workspace.clone(),
                 workspace: workspace.clone(),
                 after,
                 position: pane.position,
@@ -203,15 +213,14 @@ pub fn apply(listing: &mut Listing, event: &Event) {
             label,
             kind,
             agent,
+            ..
         } => {
             let index = match listing.workspaces.iter().position(|w| &w.id == workspace) {
                 Some(i) => i,
                 None => {
                     listing.workspaces.push(WorkspaceEntry {
                         id: workspace.clone(),
-                        name: String::new(),
-                        active: false,
-                        panes: Vec::new(),
+                        ..Default::default()
                     });
                     listing.workspaces.len() - 1
                 }
@@ -219,6 +228,7 @@ pub fn apply(listing: &mut Listing, event: &Event) {
             listing.workspaces[index].panes.push(PaneEntry {
                 id: pane.clone(),
                 position: 0,
+                tab: String::new(),
                 label: label.clone(),
                 kind: kind.clone(),
                 agent: agent.clone(),
@@ -229,6 +239,7 @@ pub fn apply(listing: &mut Listing, event: &Event) {
             workspace,
             after,
             position,
+            ..
         } => {
             let mut entry = None;
             for ws in &mut listing.workspaces {
@@ -243,9 +254,7 @@ pub fn apply(listing: &mut Listing, event: &Event) {
                 None => {
                     listing.workspaces.push(WorkspaceEntry {
                         id: workspace.clone(),
-                        name: String::new(),
-                        active: false,
-                        panes: Vec::new(),
+                        ..Default::default()
                     });
                     listing.workspaces.len() - 1
                 }

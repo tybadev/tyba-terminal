@@ -477,7 +477,12 @@ fn wait_for_a_pane_that_does_not_exist_is_target_error_over_the_socket() {
     let (layout, sessions) = fixture();
     // O app de verdade resolve o alvo com o mesmo `resolve_target`.
     let handler: ControlHandler = Arc::new(move |req, _| {
-        match resolve_target(&layout, &sessions, req.target.as_deref().unwrap_or("")) {
+        match resolve_target(
+            &layout,
+            &sessions,
+            &req,
+            req.target.as_deref().unwrap_or(""),
+        ) {
             Ok(_) => ControlResponse::error(EXIT_FAILURE, "não devia chegar aqui"),
             Err(response) => response,
         }
@@ -520,10 +525,15 @@ fn ls_over_the_socket_prints_the_listing() {
 
     let (code, out, err) = run_capture(&["ls"], &socket);
     assert_eq!(code, EXIT_OK, "{err}");
-    assert!(
-        out.contains("api (active)") || out.contains("api\n"),
-        "{out}"
-    );
+    // A árvore: sessão → aba → pane, com a posição global do pane.
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("session api  "), "{out}");
+    assert!(lines[1].starts_with("  tab 1  zsh  "), "{out}");
+    assert!(lines[2].starts_with("    pane  1  "), "{out}");
+    assert!(lines[3].starts_with("    pane  2  "), "{out}");
+    assert!(lines[4].starts_with("session web  "), "{out}");
+    assert!(lines[5].starts_with("  tab 1  web  "), "{out}");
+    assert!(lines[6].starts_with("    pane  3  "), "{out}");
     assert!(out.contains("claude · waiting for you"), "{out}");
     assert!(out.contains("codex · waiting for you"), "{out}");
 }
@@ -1990,7 +2000,10 @@ fn listing_of(workspaces: &[(&str, &[&str])]) -> Listing {
             .map(|(ws, panes)| WorkspaceEntry {
                 id: (*ws).into(),
                 name: (*ws).into(),
+                label: (*ws).into(),
                 active: false,
+                short_id: String::new(),
+                tabs: Vec::new(),
                 panes: panes
                     .iter()
                     .map(|id| {
@@ -1998,6 +2011,7 @@ fn listing_of(workspaces: &[(&str, &[&str])]) -> Listing {
                         PaneEntry {
                             id: (*id).into(),
                             position,
+                            tab: String::new(),
                             label: (*id).into(),
                             kind: "shell".into(),
                             agent: None,
@@ -2051,6 +2065,7 @@ fn pane_moved_one_event_when_a_pane_jumps_to_the_front() {
         events::diff(&before, &after),
         vec![events::Event::PaneMoved {
             pane: "d".into(),
+            session: "w".into(),
             workspace: "w".into(),
             after: None,
             position: 1,
@@ -2089,6 +2104,7 @@ fn pane_moved_not_emitted_when_others_close() {
 fn pane_moved_renders_and_serializes_with_its_type() {
     let event = events::Event::PaneMoved {
         pane: "0000000000000000000000000000abcd".into(),
+        session: "w".into(),
         workspace: "w".into(),
         after: Some("x".into()),
         position: 3,
@@ -2198,12 +2214,38 @@ fn help_is_bold_only_when_asked() {
 
 #[test]
 fn unknown_command_is_two_lines_and_exit_2() {
-    let (code, out, err) = run_capture(&["session", "ls"], no_socket());
+    let (code, out, err) = run_capture(&["workspace", "ls"], no_socket());
     assert_eq!(code, EXIT_USAGE);
     assert!(out.is_empty(), "{out}");
     assert_eq!(
         err,
-        "tyba: unknown command 'session'\nDid you mean 'tyba ls'?\n"
+        "tyba: unknown command 'workspace'\nDid you mean 'tyba session ls'?\n"
+    );
+
+    let (_, _, err) = run_capture(&["sessions"], no_socket());
+    assert_eq!(
+        err,
+        "tyba: unknown command 'sessions'\nDid you mean 'tyba session ls'?\n"
+    );
+
+    let (_, _, err) = run_capture(&["xyz", "ls"], no_socket());
+    assert_eq!(
+        err,
+        "tyba: unknown command 'xyz'\nDid you mean 'tyba ls'?\n"
+    );
+
+    // Subcomando desconhecido de um grupo sugere os do grupo.
+    let (code, _, err) = run_capture(&["session", "foo"], no_socket());
+    assert_eq!(code, EXIT_USAGE);
+    assert_eq!(
+        err,
+        "tyba: unknown command 'session foo'\nDid you mean 'tyba session ls'?\n"
+    );
+    let (code, _, err) = run_capture(&["pane"], no_socket());
+    assert_eq!(code, EXIT_USAGE);
+    assert_eq!(
+        err,
+        "tyba: missing subcommand for 'pane'\nDid you mean 'tyba pane ls'?\n"
     );
 
     let (code, _, err) = run_capture(&["lss"], no_socket());
@@ -2243,4 +2285,419 @@ fn bad_usage_points_to_the_command_help_without_dumping_it() {
         err.ends_with("Run 'tyba skill --help' for usage.\n"),
         "{err}"
     );
+}
+
+// ======================= session → tab → pane (S0) =======================
+
+/// Duas sessões: "api" com a aba 1 (shell | claude) e a aba 2 (um shell
+/// "cargo build"); "web" com uma aba (um shell). Posições globais: 1, 2, 3
+/// em api, 4 em web.
+fn tabs_fixture() -> (LayoutState, Vec<Session>) {
+    let (_, mut sessions) = fixture();
+    let build = session(SessionKind::Shell, "cargo build");
+    let mgr = LayoutManager::new(Arc::new(Store::open_in_memory().unwrap()));
+    mgr.create_workspace("api", None, sessions[0].id).unwrap();
+    let api = mgr.state().workspaces[0].id;
+    let pane = mgr.state().workspaces[0].tabs[0].active_pane.unwrap();
+    mgr.split_pane(pane, SplitKind::V, sessions[1].id).unwrap();
+    mgr.create_tab(build.id, Some(api)).unwrap();
+    mgr.create_workspace("web", None, sessions[2].id).unwrap();
+    sessions.insert(2, build);
+    (mgr.state(), sessions)
+}
+
+/// Um número a partir de `from` que não é o fim de nenhum id (sessão, aba,
+/// pane): os ids são UUIDs aleatórios, e o passo do sufixo lê dígitos como
+/// hexa. Fora das posições, ele tem de dar "não achado".
+fn number_ending_no_id(layout: &LayoutState, sessions: &[Session], from: usize) -> String {
+    let mut ids: Vec<String> = sessions.iter().map(|s| s.id.simple().to_string()).collect();
+    for ws in &layout.workspaces {
+        ids.push(ws.id.simple().to_string());
+        ids.extend(ws.tabs.iter().map(|t| t.id.simple().to_string()));
+    }
+    (from..)
+        .map(|n| n.to_string())
+        .find(|n| !ids.iter().any(|id| id.ends_with(n.as_str())))
+        .unwrap()
+}
+
+fn scoped(op: &str, target: &str, session: Option<&str>, tab: Option<&str>) -> ControlRequest {
+    ControlRequest {
+        v: PROTOCOL_VERSION,
+        op: op.into(),
+        target: Some(target.into()),
+        session: session.map(Into::into),
+        tab: tab.map(Into::into),
+        ..Default::default()
+    }
+}
+
+/// O pane que `capture` resolve, ou o código de erro.
+fn captured(
+    layout: &LayoutState,
+    sessions: &[Session],
+    request: ControlRequest,
+) -> Result<String, Option<i32>> {
+    let response = handle(&request, layout, sessions, fake_scrollback);
+    match response.result {
+        Some(result) => Ok(serde_json::from_value::<CaptureResult>(result)
+            .unwrap()
+            .pane),
+        None => Err(response.code),
+    }
+}
+
+#[test]
+fn short_id_is_the_end_of_the_id_six_hex_and_grows_on_a_clash() {
+    let a = "0a1b2c3d-0000-4000-8000-0000001234ab";
+    let b = "0a1b2c3d-0000-4000-8000-0000ff1234ab"; // mesmo fim de 6 que `a`
+    let c = "0a1b2c3d-0000-4000-8000-00000000cdef";
+    assert_eq!(short_ids(&[c]), ["00cdef"]);
+    assert_eq!(short_ids(&[a, b, c]), ["01234ab", "f1234ab", "00cdef"]);
+    // Estável: a ordem e os vizinhos sem conflito não mudam o id curto.
+    assert_eq!(short_ids(&[c, a]), ["00cdef", "1234ab"]);
+    assert_eq!(short_ids(&[c, b, a]), ["00cdef", "f1234ab", "01234ab"]);
+}
+
+#[test]
+fn every_short_id_in_the_listing_is_unique_and_resolves_its_session() {
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let shorts: Vec<&str> = listing
+        .workspaces
+        .iter()
+        .map(|w| w.short_id.as_str())
+        .collect();
+    assert!(shorts.iter().all(|s| s.len() >= SHORT_ID_LEN), "{shorts:?}");
+    assert_ne!(shorts[0], shorts[1]);
+    for (i, ws) in listing.workspaces.iter().enumerate() {
+        assert!(ws.id.replace('-', "").ends_with(&ws.short_id));
+        let request = ControlRequest {
+            session: Some(ws.short_id.clone()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_scope(&listing, &request).unwrap().session, Some(i));
+    }
+    let tab_shorts: Vec<&str> = listing
+        .workspaces
+        .iter()
+        .flat_map(|w| w.tabs.iter().map(|t| t.short_id.as_str()))
+        .collect();
+    assert_eq!(tab_shorts.len(), 3);
+    let mut unique = tab_shorts.clone();
+    unique.dedup();
+    assert_eq!(unique.len(), 3, "{tab_shorts:?}");
+}
+
+#[test]
+fn listing_carries_tabs_and_each_pane_knows_its_tab() {
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let api = &listing.workspaces[0];
+    assert_eq!(api.label, "api");
+    assert_eq!(api.name, "api", "name segue como alias");
+    assert_eq!(api.tabs.len(), 2);
+    assert_eq!(api.tabs[0].position, 1);
+    assert_eq!(api.tabs[0].label, "zsh", "sem título, o do primeiro pane");
+    assert_eq!(api.tabs[1].label, "cargo build");
+    assert!(api.tabs[1].active && !api.tabs[0].active);
+    assert_eq!(api.tabs[0].panes.len(), 2);
+    assert_eq!(api.panes[2].tab, api.tabs[1].id);
+    let positions: Vec<usize> = listing
+        .workspaces
+        .iter()
+        .flat_map(|w| w.panes.iter().map(|p| p.position))
+        .collect();
+    assert_eq!(positions, [1, 2, 3, 4], "posição global, como antes");
+}
+
+#[test]
+fn without_session_or_tab_the_pane_is_global_as_before() {
+    let (layout, sessions) = tabs_fixture();
+    let pane = |t: &str| captured(&layout, &sessions, capture_request(t, None));
+    assert_eq!(pane("4"), Ok(sessions[3].id.to_string()));
+    assert_eq!(pane("2"), Ok(sessions[1].id.to_string()));
+    assert_eq!(pane("cargo build"), Ok(sessions[2].id.to_string()));
+}
+
+#[test]
+fn session_flag_scopes_the_pane_and_its_position() {
+    let (layout, sessions) = tabs_fixture();
+    let pane = |t: &str, s: Option<&str>, tab: Option<&str>| {
+        captured(&layout, &sessions, scoped("capture", t, s, tab))
+    };
+    // -s por rótulo, rótulo sem caixa, posição e id curto: posição conta na sessão.
+    assert_eq!(pane("1", Some("web"), None), Ok(sessions[3].id.to_string()));
+    assert_eq!(pane("1", Some("WEB"), None), Ok(sessions[3].id.to_string()));
+    assert_eq!(pane("3", Some("1"), None), Ok(sessions[2].id.to_string()));
+    let listing = build_listing(&layout, &sessions);
+    let web_short = listing.workspaces[1].short_id.clone();
+    assert_eq!(
+        pane("1", Some(&web_short), None),
+        Ok(sessions[3].id.to_string())
+    );
+    let web_id = listing.workspaces[1].id.clone();
+    assert_eq!(
+        pane("1", Some(&web_id), None),
+        Ok(sessions[3].id.to_string())
+    );
+    // Fora da sessão não acha: o pane "cargo build" está em api.
+    assert_eq!(
+        pane("cargo build", Some("web"), None),
+        Err(Some(EXIT_TARGET))
+    );
+    let past_web = number_ending_no_id(&layout, &sessions, 2);
+    assert_eq!(pane(&past_web, Some("web"), None), Err(Some(EXIT_TARGET)));
+    // -t: posição dentro da aba.
+    assert_eq!(
+        pane("1", Some("api"), Some("2")),
+        Ok(sessions[2].id.to_string())
+    );
+    assert_eq!(
+        pane("2", Some("api"), Some("1")),
+        Ok(sessions[1].id.to_string())
+    );
+    // -t por rótulo, sem -s: único entre todas as abas.
+    assert_eq!(
+        pane("1", None, Some("cargo build")),
+        Ok(sessions[2].id.to_string())
+    );
+}
+
+#[test]
+fn scope_errors_follow_the_contract() {
+    let (layout, mut sessions) = tabs_fixture();
+    let code = |layout: &LayoutState, sessions: &[Session], s: Option<&str>, t: Option<&str>| {
+        captured(layout, sessions, scoped("capture", "1", s, t))
+            .err()
+            .flatten()
+    };
+    assert_eq!(
+        code(&layout, &sessions, Some("nenhuma"), None),
+        Some(EXIT_TARGET)
+    );
+    let past = number_ending_no_id(&layout, &sessions, 3);
+    assert_eq!(
+        code(&layout, &sessions, Some(&past), None),
+        Some(EXIT_TARGET)
+    );
+    assert_eq!(code(&layout, &sessions, Some(""), None), Some(EXIT_USAGE));
+    assert_eq!(
+        code(&layout, &sessions, Some("api"), Some(&past)),
+        Some(EXIT_TARGET)
+    );
+    // A posição de aba sem -s empata entre as sessões: ambíguo, com a dica.
+    let response = handle(
+        &scoped("capture", "1", None, Some("1")),
+        &layout,
+        &sessions,
+        fake_scrollback,
+    );
+    assert_eq!(response.code, Some(EXIT_TARGET));
+    let message = response.error.unwrap();
+    assert!(
+        message.contains("ambiguous") && message.contains("add -s"),
+        "{message}"
+    );
+    // Duas sessões com o mesmo rótulo: ambíguo, e a mensagem lista as duas.
+    let mut layout2 = layout.clone();
+    layout2.workspaces[1].name = "api".into();
+    let response = handle(
+        &scoped("capture", "1", Some("api"), None),
+        &layout2,
+        &sessions,
+        fake_scrollback,
+    );
+    assert_eq!(response.code, Some(EXIT_TARGET));
+    let message = response.error.unwrap();
+    for ws in &layout2.workspaces {
+        assert!(message.contains(&ws.id.to_string()), "{message}");
+    }
+    // O pane ambíguo dentro do escopo também sai com 3.
+    sessions[1].title = "zsh".into();
+    let response = handle(
+        &scoped("capture", "zsh", Some("api"), Some("1")),
+        &layout,
+        &sessions,
+        fake_scrollback,
+    );
+    assert_eq!(response.code, Some(EXIT_TARGET));
+}
+
+#[test]
+fn session_and_tab_flags_are_parsed_where_a_pane_is_taken() {
+    let parsed = parse_args(&args(&["capture", "-s", "api", "-t", "2", "1"])).unwrap();
+    assert_eq!(parsed.request.session.as_deref(), Some("api"));
+    assert_eq!(parsed.request.tab.as_deref(), Some("2"));
+    assert_eq!(parsed.request.target.as_deref(), Some("1"));
+    let parsed = parse_args(&args(&["send", "--session=web", "1", "oi"])).unwrap();
+    assert_eq!(parsed.request.session.as_deref(), Some("web"));
+    assert_eq!(parsed.request.text.as_deref(), Some("oi"));
+    let parsed = parse_args(&args(&["swap", "-t", "1", "1", "2"])).unwrap();
+    assert_eq!(parsed.request.tab.as_deref(), Some("1"));
+    let parsed = parse_args(&args(&["run", "-s", "api", "--", "ls"])).unwrap();
+    assert_eq!(parsed.request.session.as_deref(), Some("api"));
+    for op in [
+        "capture", "wait", "send", "focus", "zoom", "swap", "move", "close", "resize",
+    ] {
+        let mut list = vec![op, "-s", "1", "-t", "1", "1"];
+        match op {
+            "send" => list.push("oi"),
+            "swap" => list.push("2"),
+            "move" => list.extend(["left", "2"]),
+            "resize" => list.push("30"),
+            _ => {}
+        }
+        let parsed = parse_args(&args(&list)).unwrap_or_else(|e| panic!("{op}: {e}"));
+        assert_eq!(parsed.request.session.as_deref(), Some("1"), "{op}");
+        assert_eq!(parsed.request.tab.as_deref(), Some("1"), "{op}");
+    }
+    // Onde não há pane, -s/-t são opção desconhecida.
+    for list in [
+        &["ls", "-s", "1"][..],
+        &["events", "-t", "1"],
+        &["whoami", "-s", "1"],
+    ] {
+        assert!(parse_args(&args(list)).is_err(), "{list:?}");
+    }
+    assert!(parse_args(&args(&["session", "ls", "-s", "1"])).is_err());
+    assert!(parse_args(&args(&["tab", "ls", "-t", "1"])).is_err());
+    assert!(
+        parse_args(&args(&["capture", "-s"])).is_err(),
+        "-s sem valor"
+    );
+    assert!(parse_args(&args(&["focus", "-s", "1", "--left"])).is_err());
+    assert!(parse_args(&args(&["run", "--split", "-s", "1", "--", "ls"])).is_err());
+}
+
+fn serve_tabs_fixture(dir: &Path) -> (ControlServer, PathBuf, Vec<Session>, Listing) {
+    let socket = dir.join("ctl").join("control.sock");
+    let (layout, sessions) = tabs_fixture();
+    let listing = build_listing(&layout, &sessions);
+    let kept = sessions.clone();
+    let handler: ControlHandler =
+        Arc::new(move |req, _| handle(&req, &layout, &sessions, fake_scrollback));
+    (
+        ControlServer::bind(&socket, handler).unwrap(),
+        socket,
+        kept,
+        listing,
+    )
+}
+
+#[test]
+fn session_ls_prints_label_and_short_id_like_rex() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket, _, listing) = serve_tabs_fixture(dir.path());
+    let (code, out, err) = run_capture(&["session", "ls"], &socket);
+    assert_eq!(code, EXIT_OK, "{err}");
+    let (api, web) = (&listing.workspaces[0], &listing.workspaces[1]);
+    let mark = |active: bool| if active { "* " } else { "  " };
+    let expected = format!(
+        "  LABEL  ID{pad}  TABS  PANES\n{}api    {}  2     3\n{}web    {}  1     1\n",
+        mark(api.active),
+        api.short_id,
+        mark(web.active),
+        web.short_id,
+        pad = " ".repeat(api.short_id.len().max(web.short_id.len()) - 2),
+    );
+    assert_eq!(out, expected);
+    assert!(web.active, "a última sessão criada é a ativa");
+
+    let (code, out, _) = run_capture(&["session", "ls", "--json"], &socket);
+    assert_eq!(code, EXIT_OK);
+    let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let first = &value["sessions"][0];
+    assert_eq!(first["id"], api.id.as_str());
+    assert_eq!(first["short_id"], api.short_id.as_str());
+    assert_eq!(first["label"], "api");
+    assert_eq!(first["active"], false);
+    assert_eq!(first["tabs"], 2);
+    assert_eq!(first["panes"], 3);
+}
+
+#[test]
+fn tab_ls_and_pane_ls_number_inside_the_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket, sessions, _) = serve_tabs_fixture(dir.path());
+
+    let (code, out, err) = run_capture(&["tab", "ls", "-s", "api"], &socket);
+    assert_eq!(code, EXIT_OK, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("  SESSION  #  LABEL"), "{out}");
+    assert!(lines[1].starts_with("  api      1  zsh"), "{out}");
+    assert!(lines[2].starts_with("* api      2  cargo build"), "{out}");
+    assert_eq!(lines.len(), 3, "só as abas de api: {out}");
+
+    let (code, out, _) = run_capture(&["pane", "ls", "-s", "api", "-t", "2", "--json"], &socket);
+    assert_eq!(code, EXIT_OK);
+    let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let panes = value["panes"].as_array().unwrap();
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0]["id"], sessions[2].id.to_string().as_str());
+    assert_eq!(panes[0]["position"], 1, "posição dentro da aba");
+    assert_eq!(panes[0]["tab_position"], 2);
+    assert_eq!(panes[0]["session_label"], "api");
+
+    let (code, out, _) = run_capture(&["pane", "ls"], &socket);
+    assert_eq!(code, EXIT_OK);
+    assert!(out.starts_with("#  SESSION  TAB  ID"), "{out}");
+    assert_eq!(out.lines().count(), 5, "{out}");
+
+    // Sessão que não existe: 3, sem conectar de novo.
+    let (code, _, err) = run_capture(&["tab", "ls", "-s", "nenhuma"], &socket);
+    assert_eq!(code, EXIT_TARGET);
+    assert!(err.contains("no session named 'nenhuma'"), "{err}");
+}
+
+#[test]
+fn capture_with_session_and_position_over_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, socket, _, _) = serve_tabs_fixture(dir.path());
+    let (code, out, err) = run_capture(&["capture", "-s", "web", "1", "--json"], &socket);
+    assert_eq!(code, EXIT_OK, "{err}");
+    let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(value["pane"].is_string());
+    let (code, _, err) = run_capture(&["capture", "-s", "web", "cargo build"], &socket);
+    assert_eq!(code, EXIT_TARGET);
+    assert!(err.contains("tyba pane ls -s web"), "{err}");
+}
+
+#[test]
+fn ls_json_has_sessions_and_the_old_workspaces_alias() {
+    let (layout, sessions) = tabs_fixture();
+    let value = serde_json::to_value(build_listing(&layout, &sessions)).unwrap();
+    assert_eq!(value["sessions"], value["workspaces"]);
+    assert_eq!(value["sessions"][0]["label"], value["sessions"][0]["name"]);
+    // Um `ls` antigo, só com `workspaces`, ainda lê.
+    let old = serde_json::json!({"workspaces": [{"id": "w", "name": "api", "active": true,
+        "panes": []}]});
+    let listing: Listing = serde_json::from_value(old).unwrap();
+    assert_eq!(listing.workspaces[0].name, "api");
+    assert_eq!(listing.workspaces[0].label_or_name(), "api");
+}
+
+#[test]
+fn whoami_names_the_session_and_the_tab() {
+    let (layout, sessions) = tabs_fixture();
+    let pane = sessions[2].id.to_string();
+    let response = handle(&whoami_request(&pane), &layout, &sessions, fake_scrollback);
+    let w: WhoamiResult = serde_json::from_value(response.result.unwrap()).unwrap();
+    assert_eq!(w.session_label.as_deref(), Some("api"));
+    assert_eq!(w.workspace.as_deref(), Some("api"), "alias antigo");
+    assert_eq!(w.tab_position, Some(2));
+    assert_eq!(w.tab_label.as_deref(), Some("cargo build"));
+    let text = render_whoami(&w);
+    assert!(text.contains("session    api ("), "{text}");
+    assert!(text.contains("tab        2 cargo build"), "{text}");
+}
+
+#[test]
+fn events_carry_session_next_to_the_old_workspace() {
+    let before = listing_of(&[("w", &["a"])]);
+    let after = listing_of(&[("w", &["a", "b"])]);
+    let events = events::diff(&before, &after);
+    let json = serde_json::to_value(&events[0]).unwrap();
+    assert_eq!(json["session"], "w");
+    assert_eq!(json["workspace"], "w");
 }

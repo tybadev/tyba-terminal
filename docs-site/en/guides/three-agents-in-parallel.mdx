@@ -70,18 +70,22 @@ Each isolated session is a workspace. In the sidebar, the **Agents** part shows 
 
 You don't need to keep watching. When one of them asks for permission or ends its turn, you get a system notification and an Inbox item, with **Go** to the pane. The answer always goes in the agent's own prompt. See [Notifications](/en/agent/notifications).
 
-From the terminal, `tyba ls` shows the same picture, with the task title as the name of the workspace and the pane. The CLI prints its output in Portuguese, as below:
+From the terminal, `tyba ls` shows the same picture, with the task title as the name of the session and the pane:
 
 ```bash
 tyba ls
-loja (active)
-    1  4c1d9e20  zsh  [shell]
-cupom de desconto
-    2  5b2e81f0  cupom de desconto  [agent]  claude · running
-página de pedidos
-    3  9c47d3a1  página de pedidos  [agent]  claude · waiting for you
-testes do carrinho
-    4  e06f2b44  testes do carrinho  [agent]  claude · idle
+session loja  a3f01c  (active)
+  tab 1  zsh  7d2b90  (active)
+    pane  1  4c1d9e20  zsh  [shell]
+session cupom de desconto  e18b42
+  tab 1  cupom de desconto  0c5a1f  (active)
+    pane  2  5b2e81f0  cupom de desconto  [agent]  claude · running
+session página de pedidos  52c9d7
+  tab 1  página de pedidos  b4e630  (active)
+    pane  3  9c47d3a1  página de pedidos  [agent]  claude · waiting for you
+session testes do carrinho  f6a0e3
+  tab 1  testes do carrinho  2e97c8  (active)
+    pane  4  e06f2b44  testes do carrinho  [agent]  claude · idle
 ```
 
 ## Reviewing each one's diff

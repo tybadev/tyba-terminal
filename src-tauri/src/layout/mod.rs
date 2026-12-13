@@ -128,7 +128,7 @@ impl PaneNode {
         }
     }
 
-    fn leaf_session(&self, pane: PaneId) -> Option<SessionId> {
+    pub(crate) fn leaf_session(&self, pane: PaneId) -> Option<SessionId> {
         match self {
             PaneNode::Leaf { id, session_id } if *id == pane => Some(*session_id),
             PaneNode::Leaf { .. } => None,

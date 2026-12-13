@@ -1039,6 +1039,7 @@ fn cli_send(
     let pane = match cli::resolve_target(
         &state.layout.state(),
         &state.sessions.list(),
+        request,
         request.target.as_deref().unwrap_or(""),
     ) {
         Ok(pane) => pane,
@@ -1164,7 +1165,12 @@ fn cli_layout(app: &AppHandle, request: &cli::ControlRequest) -> cli::ControlRes
     // O alvo como o dono digitou → (sessão, pane na tela).
     let locate =
         |target: Option<&str>| -> Result<(String, SessionId, layout::PaneId), ControlResponse> {
-            let pane = cli::resolve_target(&state.layout.state(), &sessions, target.unwrap_or(""))?;
+            let pane = cli::resolve_target(
+                &state.layout.state(),
+                &sessions,
+                request,
+                target.unwrap_or(""),
+            )?;
             pane.parse::<SessionId>()
                 .ok()
                 .and_then(|id| Some((pane.clone(), id, state.layout.pane_of_session(id)?)))
@@ -1323,6 +1329,46 @@ fn cli_run(
             }
         },
     };
+    // `-s`/`-t`: onde abrir (a sessão da tela, e a aba cujo pane em foco o
+    // shell novo divide), achado também ANTES de criar a sessão.
+    let place = if request.session.is_some() || request.tab.is_some() {
+        let found = cli::resolve_place(&state.layout.state(), &state.sessions.list(), request)
+            .and_then(|(ws, tab)| {
+                let ws = ws
+                    .parse::<layout::WorkspaceId>()
+                    .map_err(|_| ControlResponse::error(EXIT_FAILURE, "invalid session id"))?;
+                let Some(tab) = tab else {
+                    return Ok((ws, None));
+                };
+                let layout = state.layout.state();
+                let pane = layout
+                    .workspaces
+                    .iter()
+                    .flat_map(|w| &w.tabs)
+                    .find(|t| t.id.to_string() == tab)
+                    .and_then(|t| {
+                        let root = t.root.as_ref()?;
+                        let mut ids = Vec::new();
+                        root.leaf_sessions(&mut ids);
+                        let focused = t.active_pane.filter(|p| root.leaf_session(*p).is_some());
+                        focused
+                            .or_else(|| ids.first().and_then(|s| state.layout.pane_of_session(*s)))
+                    });
+                match pane {
+                    Some(pane) => Ok((ws, Some(pane))),
+                    None => Err(ControlResponse::error(
+                        cli::EXIT_TARGET,
+                        "that tab has no terminal to split; pick another tab or only -s",
+                    )),
+                }
+            });
+        match found {
+            Ok(place) => Some(place),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
     // A sessão de quem pediu o `--split` (o pane é a sessão).
     let split_source = request
         .split_of
@@ -1364,11 +1410,21 @@ fn cli_run(
         Err(e) => return ControlResponse::error(EXIT_FAILURE, e.to_string()),
     };
     let id = session.id;
-    let placed = match split_origin {
-        None => state.layout.open_session(id),
+    let placed = match (split_origin, place) {
+        (None, Some((_, Some(pane)))) => state
+            .layout
+            .split_pane(pane, layout::SplitKind::V, id)
+            .map(|_| ())
+            .inspect_err(|_| dispose_shells(&state, &[id])),
+        (None, Some((ws, None))) => state
+            .layout
+            .create_tab(id, Some(ws))
+            .map(|_| ())
+            .inspect_err(|_| dispose_shells(&state, &[id])),
+        (None, None) => state.layout.open_session(id),
         // Lado a lado, e o foco volta a quem chamou: o dono (ou o agente)
         // segue digitando no pane dele, não no shell novo.
-        Some(origin) => match state.layout.split_pane(origin, layout::SplitKind::V, id) {
+        (Some(origin), _) => match state.layout.split_pane(origin, layout::SplitKind::V, id) {
             Ok(_) => state.layout.focus_pane(origin),
             Err(e) => {
                 // O pane sumiu entre achar e dividir: o shell novo não fica
@@ -1471,6 +1527,7 @@ fn cli_wait(
     let pane = match cli::resolve_target(
         &state.layout.state(),
         &sessions,
+        request,
         request.target.as_deref().unwrap_or(""),
     ) {
         Ok(pane) => pane,
