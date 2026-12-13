@@ -269,6 +269,7 @@ import {
   configWarnings,
   onConfigPrefs,
   onConfigWarnings,
+  onLayoutNotice,
   onAgentOpenUrl,
   onWorktreeSetup,
   onAgentSandboxWarning,
@@ -1804,6 +1805,9 @@ export default function App() {
     };
     void configWarnings().then(warn).catch(() => {});
     const offWarnings = onConfigWarnings(warn);
+    const offLayoutNotice = onLayoutNotice((message) =>
+      pushToast({ tone: "warning", title: t("layoutNoticeTitle"), detail: message }),
+    );
     const offPrefs = onConfigPrefs((prefs) => {
       setBindings(parseBindings(prefs[BINDINGS_PREF_KEY] ?? null));
       const size = Number(prefs[FONT_SIZE_KEY] ?? 13);
@@ -1812,6 +1816,7 @@ export default function App() {
     });
     return () => {
       void offWarnings.then((off) => off());
+      void offLayoutNotice.then((off) => off());
       void offPrefs.then((off) => off());
     };
   }, [t]);
@@ -8195,6 +8200,7 @@ export default function App() {
             ? (prompt.ws.group ?? "")
             : (prompt?.ws.name ?? "")
         }
+        maxLength={prompt?.kind === "rename" ? 512 : undefined}
         onSubmit={(value) => {
           if (!prompt) return;
           if (prompt.kind === "rename") {

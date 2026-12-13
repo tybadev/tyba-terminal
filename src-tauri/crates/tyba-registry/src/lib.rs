@@ -94,4 +94,49 @@ impl RegistryError {
             other => other.to_string(),
         }
     }
+
+    /// A mensagem pública (`public_message`) é de um conflito de versão —
+    /// outro cliente gravou no meio (`Stale`), o registro recomeçou
+    /// (`Recreated`) ou a migração chegou tarde (`AlreadyWritten`) — e não de
+    /// uma recusa do conteúdo? Quem recebe a recusa pelo socket só tem o
+    /// texto: relê e reaplica no conflito; na recusa de conteúdo, não adianta
+    /// (S2b-2b).
+    pub fn is_conflict(message: &str) -> bool {
+        const CONFLICTS: [&str; 3] = [
+            "o registro mudou (geração",
+            "o registro foi recriado",
+            "a migração só vale com o registro vazio",
+        ];
+        CONFLICTS.iter().any(|c| message.starts_with(c))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O texto de cada conflito é reconhecido; o de recusa de conteúdo não.
+    #[test]
+    fn conflicts_are_told_apart_from_refusals() {
+        for conflict in [
+            RegistryError::Stale {
+                expected: 1,
+                current: 2,
+            },
+            RegistryError::Recreated,
+            RegistryError::AlreadyWritten,
+        ] {
+            assert!(RegistryError::is_conflict(&conflict.public_message()));
+        }
+        for refusal in [
+            RegistryError::TooBig { max: 1 },
+            RegistryError::FieldTooLong {
+                field: "label",
+                max: 1,
+            },
+            RegistryError::TabNotFound(Uuid::nil()),
+        ] {
+            assert!(!RegistryError::is_conflict(&refusal.public_message()));
+        }
+    }
 }

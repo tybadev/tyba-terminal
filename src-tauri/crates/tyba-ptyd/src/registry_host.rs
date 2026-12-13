@@ -123,9 +123,25 @@ impl RegistryHost {
         Ok((version(stamp), body))
     }
 
-    pub fn change(&self, change: Change) -> Result<(RegistryVersion, Outcome), String> {
+    /// Uma mutação. Com `expect` (S2b-2b), só se o registro ainda é aquele:
+    /// o app manda a mudança em cima da versão que conhece e, se outro
+    /// cliente gravou no meio, recebe o `Stale` (e nada muda) para refazê-la
+    /// em cima da nova.
+    pub fn change(
+        &self,
+        change: Change,
+        expect: Option<RegistryVersion>,
+    ) -> Result<(RegistryVersion, Outcome), String> {
         let registry = self.registry()?;
-        let (stamp, outcome) = registry.change(change).map_err(|e| e.public_message())?;
+        let guard = expect.map(|v| {
+            ReplaceGuard::Version(Stamp {
+                instance: v.instance,
+                generation: v.generation,
+            })
+        });
+        let (stamp, outcome) = registry
+            .update_at(guard, |l| l.apply(change))
+            .map_err(|e: tyba_registry::RegistryError| e.public_message())?;
         self.notify(version(stamp));
         Ok((version(stamp), outcome))
     }
@@ -254,14 +270,17 @@ mod tests {
             outbox.try_send(Frame::new(Reply::Ok { seq: 1 })).unwrap();
             let host = Arc::clone(&host);
             writer = Some(std::thread::spawn(move || {
-                host.change(tyba_registry::Change::CreateSession {
-                    label: "dev".into(),
-                    repo_root: None,
-                    pty: Uuid::new_v4(),
-                    lock_label: false,
-                    color: None,
-                    group: None,
-                })
+                host.change(
+                    tyba_registry::Change::CreateSession {
+                        label: "dev".into(),
+                        repo_root: None,
+                        pty: Uuid::new_v4(),
+                        lock_label: false,
+                        color: None,
+                        group: None,
+                    },
+                    None,
+                )
                 .unwrap()
                 .0
             }));

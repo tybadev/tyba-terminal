@@ -15,6 +15,8 @@ interface Props {
   title: string;
   placeholder?: string;
   initial?: string;
+  /** Teto do campo (o rótulo do workspace: 512 bytes no registro). */
+  maxLength?: number;
   onSubmit: (value: string) => void;
 }
 
@@ -24,6 +26,7 @@ export function PromptDialog({
   title,
   placeholder,
   initial = "",
+  maxLength,
   onSubmit,
 }: Props) {
   const { t } = useTranslation();
@@ -69,6 +72,7 @@ export function PromptDialog({
             ref={inputRef}
             value={value}
             placeholder={placeholder}
+            maxLength={maxLength}
             onChange={(e) => setValue(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") submit();

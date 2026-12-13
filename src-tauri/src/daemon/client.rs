@@ -1358,28 +1358,35 @@ impl DaemonClient {
     /// O registro de sessões (v9, S2b): a versão e o layout, redigido pelo
     /// daemon (padrões) — o app já tinha mandado com a redação completa.
     pub(crate) fn registry_get(&self) -> Result<(RegistryVersion, tyba_registry::Layout), String> {
-        let frame = self
-            .request_frame(
-                |seq| Request::RegistryGet { seq },
-                Vec::new(),
-                self.connector.deadlines().reply,
-            )
-            .map_err(|e| e.to_string())?;
+        self.registry_get_or_fail().map_err(|e| e.to_string())
+    }
+
+    /// [`Self::registry_get`] que diz se o daemon respondeu (`Refused`) ou
+    /// não (`Uncertain`, ou a conexão caída): a queda não vira releitura.
+    pub(crate) fn registry_get_or_fail(
+        &self,
+    ) -> Result<(RegistryVersion, tyba_registry::Layout), Failure> {
+        let frame = self.request_frame(
+            |seq| Request::RegistryGet { seq },
+            Vec::new(),
+            self.connector.deadlines().reply,
+        )?;
         match frame.header {
             Reply::Registry { version, .. } => {
                 // O erro do `serde_json` cita o valor que não leu: só a posição.
                 let layout = serde_json::from_slice(&frame.body).map_err(|e| {
-                    format!(
+                    Failure::Refused(format!(
                         "registro ilegível (linha {}, coluna {})",
                         e.line(),
                         e.column()
-                    )
+                    ))
                 })?;
                 Ok((version, layout))
             }
-            other => Err(self
-                .connector
-                .unexpected("registro: resposta inesperada", &other)),
+            other => Err(Failure::Refused(
+                self.connector
+                    .unexpected("registro: resposta inesperada", &other),
+            )),
         }
     }
 
@@ -1411,6 +1418,33 @@ impl DaemonClient {
                 migrate,
             },
             body,
+            self.connector.deadlines().reply,
+            None,
+        )? {
+            Reply::RegistryChanged { version, .. } => Ok(version),
+            other => Err(Failure::Refused(
+                self.connector
+                    .unexpected("registro: resposta inesperada", &other),
+            )),
+        }
+    }
+
+    /// Uma mutação do registro (S2b-2b) em cima da versão `expect`: se outro
+    /// cliente gravou no meio, `Refused` com o `Stale` e nada muda. O texto
+    /// da mudança já vem redigido por quem chama (a redação completa do
+    /// app).
+    pub(crate) fn registry_change(
+        &self,
+        change: &tyba_registry::Change,
+        expect: RegistryVersion,
+    ) -> Result<RegistryVersion, Failure> {
+        match self.request(
+            |seq| Request::RegistryChange {
+                seq,
+                change: change.clone(),
+                expect: Some(expect),
+            },
+            Vec::new(),
             self.connector.deadlines().reply,
             None,
         )? {
