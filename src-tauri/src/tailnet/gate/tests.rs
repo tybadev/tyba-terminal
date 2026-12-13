@@ -206,6 +206,7 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
             }),
             agent: Arc::new(move || Ok(agent.clone())),
             limits,
+            pid_salt: [3; 16],
         },
     )
     .unwrap();
@@ -764,6 +765,14 @@ fn list_hides_the_orbit_pids_and_meta_and_only_listed_ids_pass() {
             message: filter::OUTSIDE.into()
         })
     );
+    p.send(Request::RegistryWatch { seq: 10 });
+    assert_eq!(
+        p.recv(),
+        Some(Reply::Error {
+            seq: 10,
+            message: filter::OUTSIDE.into()
+        })
+    );
 
     let seen = d.seen();
     assert!(!seen.iter().any(|r| matches!(
@@ -772,6 +781,7 @@ fn list_hides_the_orbit_pids_and_meta_and_only_listed_ids_pass() {
             | Request::Attach { .. }
             | Request::Write { .. }
             | Request::RegistryGet { .. }
+            | Request::RegistryWatch { .. }
     )));
     assert!(!seen
         .iter()
@@ -922,6 +932,7 @@ fn disabled_flag_builds_nothing() {
         hooks: Arc::new(|| Err("x".into())),
         agent: Arc::new(|| Err("x".into())),
         limits: Limits::default(),
+        pid_salt: [3; 16],
     };
     assert_eq!(Gate::new(false, cfg).err().as_deref(), Some("disabled"));
 }
@@ -945,6 +956,7 @@ fn no_hooks_no_session() {
             hooks: Arc::new(|| Err("sem pasta".into())),
             agent: Arc::new(|| Err("sem pasta".into())),
             limits: Limits::default(),
+            pid_salt: [3; 16],
         },
     )
     .unwrap();
@@ -1075,6 +1087,7 @@ fn no_agent_dir_no_session() {
                 })
             }),
             limits: Limits::default(),
+            pid_salt: [3; 16],
         },
     )
     .unwrap();

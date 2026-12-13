@@ -50,10 +50,13 @@
 //!
 //! Atrás da flag `[experimental] tailnet`: sem ela, [`Gate::new`] recusa.
 //! Ainda sem a janela de pareamento na mesma porta (T7) e sem quem ligue o
-//! portão ao nó no app (T6/T7: [`Gate::handler`] e [`Gate::set_node`]).
+//! portão ao nó no app (T6b: [`Gate::handler`] em `Options::incoming`, que
+//! faz o nó escutar [`super::GATE_PORT`], e [`Gate::set_node`] no
+//! `on_change`). O pid mascarado usa o sal guardado ([`salt`]).
 
 pub mod filter;
 pub mod limit;
+pub mod salt;
 #[cfg(test)]
 mod tests;
 
@@ -187,6 +190,9 @@ pub struct Config {
     pub hooks: HooksDir,
     pub agent: AgentDir,
     pub limits: Limits,
+    /// O sal do pid mascarado, guardado ([`salt::pid_salt`]): o mesmo daemon
+    /// dá o mesmo pid ao par depois de o app reiniciar.
+    pub pid_salt: [u8; salt::LEN],
 }
 
 /// Por que uma conexão foi recusada antes do handshake (o fd fechou).
@@ -231,7 +237,6 @@ pub struct Gate {
     total: Arc<AtomicUsize>,
     known: Arc<Known>,
     sessions: Sessions,
-    salt: [u8; 16],
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -254,7 +259,6 @@ impl Gate {
             total: Default::default(),
             known: Default::default(),
             sessions,
-            salt: uuid::Uuid::new_v4().into_bytes(),
         }))
     }
 
@@ -439,7 +443,7 @@ impl Gate {
                     let mut input = BufReader::new(daemon_in);
                     while let Ok(Some(f)) = read_frame::<Reply>(&mut input) {
                         let spawned = |id, ok| gate.spawn_resolved(id, ok);
-                        let mask = |p| mask(&gate.salt, p);
+                        let mask = |p| mask(&gate.cfg.pid_salt, p);
                         let Some(f) = filter::reply(f, &gate.known, &pending, mask, spawned) else {
                             continue;
                         };
@@ -636,9 +640,9 @@ fn agent_env(a: &LocalAgent) -> Option<Vec<(String, String)>> {
     Some(agent_vars(bin, wrapper, socket))
 }
 
-/// O pid do daemon como o par o vê: igual para o mesmo pid neste portão,
-/// sem dizer qual é.
-fn mask(salt: &[u8; 16], pid: u32) -> u32 {
+/// O pid do daemon como o par o vê: igual para o mesmo pid com o mesmo sal
+/// (guardado: sobrevive ao reinício do app, [`salt`]), sem dizer qual é.
+fn mask(salt: &[u8; salt::LEN], pid: u32) -> u32 {
     let h = Sha256::new()
         .chain_update(salt)
         .chain_update(pid.to_be_bytes())

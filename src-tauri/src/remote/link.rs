@@ -29,6 +29,14 @@
 //! é o de antes: [`LinkState::Gone`] (as sessões de antes não existem mais)
 //! e o link novo segue de pé. O pid remoto nunca sai do cliente.
 //!
+//! Tailnet (T6): o mesmo registro serve um aparelho pareado pelo tailnet
+//! ([`Links::connect_tailnet`]). Sem `locate`, `ensure`, forward nem ponte:
+//! o conector é o [`Connector::Tailnet`] de quem chama
+//! (`tailnet::connect::TailnetDial`), o link não tem `via` nem os campos do
+//! SSH (binário, socket, conta), e o spawn vai por
+//! `DaemonClient::spawn_tailnet` (quem monta é o portão de lá). Queda, volta,
+//! `Gone` (outro daemon) e os `spawn` sem dono seguem o caminho do SSH.
+//!
 //! Teto da ponte (decisão 12): cada conexão pela ponte é um `ssh` exec no
 //! master, e o `MaxSessions` do sshd é 10 por conexão (com as abas SSH e o
 //! SFTP do host). A conta é por host, de todas as gerações do link, e só de
@@ -300,7 +308,8 @@ impl Dial for CountedBridge {
 pub struct Link {
     host_id: String,
     generation: u64,
-    via: Via,
+    /// `None` no tailnet.
+    via: Option<Via>,
     /// O binário conferido pelo `locate` (`Ready`), relativo ao `$HOME`.
     bin: String,
     socket: String,
@@ -332,7 +341,8 @@ impl Link {
         &self.client
     }
 
-    pub fn via(&self) -> Via {
+    /// Por onde o SSH chega ao daemon; `None` no tailnet.
+    pub fn via(&self) -> Option<Via> {
         self.via
     }
 
@@ -373,7 +383,7 @@ impl Link {
         if self.forgotten.load(Ordering::SeqCst) {
             return Err(LinkError::Forgotten);
         }
-        if self.via == Via::Bridge && live_bridges(&mut self.bridges.lock()) >= BRIDGE_LIMIT {
+        if self.via == Some(Via::Bridge) && live_bridges(&mut self.bridges.lock()) >= BRIDGE_LIMIT {
             return Err(LinkError::BridgeLimit);
         }
         Ok(())
@@ -436,7 +446,7 @@ struct Inner {
 /// O que o caminho de abertura entrega.
 struct Opened {
     client: Arc<DaemonClient>,
-    via: Via,
+    via: Option<Via>,
     path: String,
     socket: String,
     also: Option<String>,
@@ -667,7 +677,7 @@ impl Inner {
                 Ok((client, forward)) => {
                     return Ok(Opened {
                         client,
-                        via,
+                        via: Some(via),
                         path,
                         account: ensured.account(),
                         login_home: ensured.login_home(),
@@ -710,21 +720,14 @@ impl Inner {
         bridges: &Bridges,
         forgotten: &Arc<AtomicBool>,
     ) -> Opened {
-        let (Some(before), Some(also)) = (before, opened.also.clone()) else {
+        let (Some(before), Some(also), Some(via)) = (before, opened.also.clone(), opened.via)
+        else {
             return opened;
         };
         if opened.client.daemon_id() == before {
             return opened;
         }
-        match self.attempt(
-            host,
-            alias,
-            &opened.path,
-            &also,
-            opened.via,
-            bridges,
-            forgotten,
-        ) {
+        match self.attempt(host, alias, &opened.path, &also, via, bridges, forgotten) {
             Ok((client, forward)) if client.daemon_id() == before => {
                 opened.client.close_control();
                 Opened {
@@ -780,6 +783,52 @@ impl Links {
     /// O link de pé do host, ou um novo. Sem laço de reconexão: cada
     /// chamada é uma tentativa (o bloco 5 decide quando chamar).
     pub fn connect(&self, host_id: &str, alias: &str) -> Result<Arc<Link>, LinkError> {
+        self.connect_by(host_id, |inner, bridges, forgotten, before| {
+            let opened = inner.open(host_id, alias, bridges, forgotten)?;
+            Ok(inner.prefer_before(host_id, alias, opened, before, bridges, forgotten))
+        })
+    }
+
+    /// O link de pé com o aparelho `host_id` do tailnet (T6), ou um novo
+    /// pelo `dial` (o `TailnetDial` do aparelho pareado). Mesmo registro,
+    /// mesmos estados e a mesma volta do SSH; ver o topo do módulo.
+    pub fn connect_tailnet(
+        &self,
+        host_id: &str,
+        dial: Arc<dyn Dial>,
+    ) -> Result<Arc<Link>, LinkError> {
+        self.connect_by(host_id, |inner, _, forgotten, _| {
+            let client = match DaemonClient::connect_via(
+                Connector::Tailnet(dial),
+                inner.env.spawn_timeout,
+            ) {
+                Ok(client) => client,
+                Err(e) => return Err(LinkError::Path(HelloListError::Daemon(String::from(e)))),
+            };
+            client.refuse_new_connections(Arc::clone(forgotten));
+            Ok(Opened {
+                client,
+                via: None,
+                path: String::new(),
+                socket: String::new(),
+                also: None,
+                account: None,
+                login_home: None,
+                forward: None,
+            })
+        })
+    }
+
+    fn connect_by(
+        &self,
+        host_id: &str,
+        open: impl FnOnce(
+            &Inner,
+            &Bridges,
+            &Arc<AtomicBool>,
+            Option<DaemonId>,
+        ) -> Result<Opened, LinkError>,
+    ) -> Result<Arc<Link>, LinkError> {
         if let Some(link) = self.inner.reuse(host_id) {
             return Ok(link);
         }
@@ -816,10 +865,8 @@ impl Links {
         };
 
         self.inner.set(host_id, LinkState::Connecting, None);
-        let opened = match self.inner.open(host_id, alias, &bridges, &forgotten) {
-            Ok(opened) => self
-                .inner
-                .prefer_before(host_id, alias, opened, before, &bridges, &forgotten),
+        let opened = match open(&self.inner, &bridges, &forgotten, before) {
+            Ok(opened) => opened,
             Err(e) => {
                 self.inner.set(host_id, LinkState::Down, None);
                 return Err(e);
@@ -874,7 +921,7 @@ impl Links {
         if link.replaced {
             self.inner.set(host_id, LinkState::Gone, None);
         }
-        self.inner.set(host_id, LinkState::Up, Some(link.via));
+        self.inner.set(host_id, LinkState::Up, link.via);
 
         if let Some(ids) = left_over {
             kill_left_behind(Arc::clone(&link), ids);
@@ -1734,7 +1781,7 @@ print("[notification:%d]" % code)
         let (links, events) = links(&host);
 
         let link = links.connect("h1", "host-de-teste").unwrap();
-        assert_eq!(link.via(), Via::Forward);
+        assert_eq!(link.via(), Some(Via::Forward));
         assert!(!link.replaced());
         assert_eq!(link.ensured().0, daemon.socket().display().to_string());
         assert_eq!(links.state("h1"), Some(LinkState::Up));
@@ -1972,7 +2019,7 @@ print("[notification:%d]" % code)
         let (links, events) = links(&host);
 
         let link = links.connect("h1", "host-de-teste").unwrap();
-        assert_eq!(link.via(), Via::Bridge);
+        assert_eq!(link.via(), Some(Via::Bridge));
         assert_eq!(events.lock().last().unwrap().via, Some(Via::Bridge));
         assert_eq!(host.ensures(), 2, "o primeiro EOF refaz o ensure");
         assert_eq!(host.bridges(), 1);
@@ -2069,7 +2116,7 @@ print("[notification:%d]" % code)
         let second = ChildDaemon::start();
         host.ensure_says(&second.socket(), "9.9.9");
         let link = links.connect("h1", "host-de-teste").unwrap();
-        assert_eq!(link.via(), Via::Bridge);
+        assert_eq!(link.via(), Some(Via::Bridge));
         assert!(link.room_for_session().is_ok());
         drop(held);
     }
@@ -2172,7 +2219,7 @@ print("[notification:%d]" % code)
         assert_eq!(host.bridges(), bridges, "nenhuma ponte nova");
 
         let new = links.connect("h1", "host-de-teste").unwrap();
-        assert_eq!(new.via(), Via::Bridge);
+        assert_eq!(new.via(), Some(Via::Bridge));
         new.client().list().unwrap();
     }
 

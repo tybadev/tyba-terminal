@@ -196,7 +196,8 @@ pub fn request(frame: Frame<Request>, known: &Known, pending: &Pending) -> Verdi
             seq,
             expect: _,
             migrate: _,
-        } => refuse(seq, OUTSIDE),
+        }
+        | Request::RegistryWatch { seq } => refuse(seq, OUTSIDE),
         Request::List { seq } => {
             if pending.begin(seq, InFlight::List) {
                 Verdict::Forward(Frame::new(Request::List { seq }))
@@ -300,7 +301,8 @@ fn seq_of(r: &Request) -> Option<u64> {
         | Request::Query { seq, .. }
         | Request::RegistryGet { seq }
         | Request::RegistryChange { seq, .. }
-        | Request::RegistryReplace { seq, .. } => Some(*seq),
+        | Request::RegistryReplace { seq, .. }
+        | Request::RegistryWatch { seq } => Some(*seq),
     }
 }
 
@@ -430,7 +432,8 @@ pub fn reply(
             seq: _,
             version: _,
             outcome: _,
-        } => return None,
+        }
+        | Reply::RegistryUpdated { version: _ } => return None,
     };
     Some(Frame { header, body })
 }
