@@ -1829,6 +1829,14 @@ impl WorkspaceEntry {
 /// Colunas alinhadas à esquerda, separadas por dois espaços; a primeira
 /// coluna de cada linha é a marca (`*` ou espaço) quando `marked`.
 fn table(header: &[&str], rows: &[(bool, Vec<String>)], marked: bool) -> String {
+    // Rótulo vem de fora (nome de pasta, título OSC, registro do daemon):
+    // caractere de controle nunca chega cru ao terminal de quem lê — um
+    // `ESC]52` escreveria no clipboard (gate da S4).
+    let rows: Vec<(bool, Vec<String>)> = rows
+        .iter()
+        .map(|(mark, row)| (*mark, row.iter().map(|c| printable(c)).collect()))
+        .collect();
+    let rows = &rows;
     let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
     for (_, row) in rows {
         for (w, cell) in widths.iter_mut().zip(row) {
@@ -1855,6 +1863,13 @@ fn table(header: &[&str], rows: &[(bool, Vec<String>)], marked: bool) -> String 
         text.push_str(&line(*mark, row.clone()));
     }
     text
+}
+
+/// A célula sem caracteres de controle (cada um vira `?`).
+fn printable(cell: &str) -> String {
+    cell.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 /// Uma linha do `tyba session ls --json`.

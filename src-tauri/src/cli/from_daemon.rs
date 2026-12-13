@@ -20,9 +20,13 @@ pub const UNKNOWN_KIND: &str = "unknown";
 
 /// A mesma montagem do [`super::build_listing`] — ordem da lateral, abas na
 /// ordem da barra, panes da esquerda para a direita, ids curtos e posições —
-/// a partir do registro. Pane cujo PTY o daemon não tem fica de fora, como
-/// o app faria ao abrir (ele poda o que não achou).
+/// a partir do registro. O registro é podado como o app o poda ao abrir
+/// ([`Layout::prune_ptys`]): pane cujo PTY o daemon não tem sai, aba de
+/// terminal que fica sem pane sai, e o foco cai no que ficou (gate da S4).
 pub fn listing_from_registry(layout: &Layout, ptys: &[PtyInfo]) -> Listing {
+    let mut layout = layout.clone();
+    layout.prune_ptys(&ptys.iter().map(|p| p.id).collect());
+    let layout = &layout;
     let ws_ids: Vec<String> = layout.sessions.iter().map(|s| s.id.to_string()).collect();
     let ws_short = short_ids(&ws_ids.iter().map(String::as_str).collect::<Vec<_>>());
     let tab_ids: Vec<String> = layout
@@ -43,11 +47,7 @@ pub fn listing_from_registry(layout: &Layout, ptys: &[PtyInfo]) -> Listing {
             for (t_idx, tab) in session.tabs.iter().enumerate() {
                 let tab_id = tab.id.to_string();
                 let mut tab_panes = Vec::new();
-                for pty in tab
-                    .ptys()
-                    .into_iter()
-                    .filter(|id| ptys.iter().any(|p| p.id == *id))
-                {
+                for pty in tab.ptys() {
                     position += 1;
                     tab_panes.push(pty.to_string());
                     panes.push(PaneEntry {
@@ -298,6 +298,29 @@ mod tests {
         assert_eq!(l.workspaces[1].panes[0].position, 2);
     }
 
+    /// Gate da S4: a aba que fica sem pane sai, e a aba ativa que saiu cai
+    /// na que ficou — a mesma lista que o app mostraria ao abrir.
+    #[test]
+    fn a_tab_left_without_panes_is_left_out_like_the_app() {
+        let (mut layout, ptys) = fixture();
+        let gone = Uuid::from_u128(0xdead);
+        let mut lone = tyba_registry::Tab::from_pty(gone);
+        lone.title = Some("gone".into());
+        let lone_id = lone.id;
+        layout.sessions[0].tabs.insert(0, lone);
+        layout.sessions[0].active_tab = Some(lone_id);
+        let l = listing_from_registry(&layout, &ptys);
+        let api = &l.workspaces[0];
+        assert!(api.tabs.iter().all(|t| t.label != "gone"), "{:?}", api.tabs);
+        assert_eq!(api.tabs[0].position, 1);
+        assert!(api.tabs.iter().any(|t| t.active));
+        assert_eq!(
+            l,
+            listing_from_registry(&fixture().0, &fixture().1),
+            "a aba que some não muda posições nem ids curtos"
+        );
+    }
+
     #[test]
     fn labels_are_redacted_again() {
         let (mut layout, ptys) = fixture();
@@ -480,7 +503,8 @@ mod daemon_tests {
         assert_eq!(json["source"], "daemon");
         assert_eq!(json["sessions"][0]["label"], "api");
         assert_eq!(json["sessions"][0]["active"], true);
-        assert_eq!(json["sessions"][0]["tabs"], 2);
+        // A aba cujo único PTY o daemon não tem some, como no app.
+        assert_eq!(json["sessions"][0]["tabs"], 1);
         assert_eq!(json["sessions"][0]["panes"], 1);
 
         let (code, out, _) = cli(&["tab", "ls", "-s", "api"], &daemon.socket, app_dir.path());

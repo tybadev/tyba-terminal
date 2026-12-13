@@ -2701,3 +2701,16 @@ fn events_carry_session_next_to_the_old_workspace() {
     assert_eq!(json["session"], "w");
     assert_eq!(json["workspace"], "w");
 }
+
+/// Gate da S4: caractere de controle num rótulo (nome de pasta, registro
+/// do daemon) nunca chega cru ao terminal de quem lê a tabela.
+#[test]
+fn table_never_prints_control_characters() {
+    let evil = "api\u{1b}]52;c;ZXZpbA==\u{7}";
+    let text = super::table(&["LABEL"], &[(false, vec![evil.to_string()])], false);
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    assert!(text.contains("api?]52;c;ZXZpbA==?"), "{text:?}");
+}
