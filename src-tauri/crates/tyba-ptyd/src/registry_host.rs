@@ -22,14 +22,23 @@
 //! - **Redação na saída:** o snapshot sai com rótulos e títulos redigidos,
 //!   como no disco; o resultado das mutações só tem ids; os erros saem sem
 //!   caminho e sem trecho do arquivo (`public_message`).
+//! - **Avisos (S2b-2):** a conexão que pediu `RegistryWatch` recebe
+//!   `RegistryUpdated` (só a versão) a cada mudança aceita por ESTE daemon.
+//!   Outro daemon no mesmo perfil (o de outra versão do app, numa
+//!   atualização) grava o mesmo arquivo sem avisar aqui: quem precisa
+//!   relê com `Get`. Fila cheia derruba a conexão do aviso (quem a abriu
+//!   reabre e relê), nunca espera: o aviso não segura a mudança de ninguém.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::TrySendError;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tyba_registry::{Change, Layout, Outcome, ReplaceGuard, SharedRegistry, Stamp};
 
-use crate::protocol::{RegistryVersion, MAX_BODY_BYTES};
+use crate::host::Outbox;
+use crate::protocol::{Frame, RegistryVersion, Reply, MAX_BODY_BYTES};
 
 /// A redação de segredos que o daemon aplica ao gravar e ao responder. No
 /// `tyba _daemon` é a do app (`session::redact`); a S4 a leva para um crate
@@ -51,6 +60,8 @@ pub const MAX_REGISTRY_BYTES: usize = MAX_BODY_BYTES as usize / 2;
 pub struct RegistryHost {
     setup: Option<RegistrySetup>,
     open: Mutex<Option<Arc<SharedRegistry>>>,
+    /// As conexões inscritas nos avisos, pelo número da conexão.
+    watchers: Mutex<HashMap<u64, Outbox>>,
 }
 
 fn version(stamp: Stamp) -> RegistryVersion {
@@ -65,6 +76,7 @@ impl RegistryHost {
         Self {
             setup,
             open: Mutex::new(None),
+            watchers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -114,7 +126,41 @@ impl RegistryHost {
     pub fn change(&self, change: Change) -> Result<(RegistryVersion, Outcome), String> {
         let registry = self.registry()?;
         let (stamp, outcome) = registry.change(change).map_err(|e| e.public_message())?;
+        self.notify(version(stamp));
         Ok((version(stamp), outcome))
+    }
+
+    /// Inscreve a conexão `conn` nos avisos. O `Ok` (`seq`) entra na fila
+    /// ANTES da inscrição: nenhum aviso chega antes da resposta. Uma
+    /// mudança no meio não é avisada — quem se inscreve relê com `Get`
+    /// depois do `Ok`. Sem registro (o remoto), recusa.
+    pub fn watch(&self, conn: u64, seq: u64, outbox: &Outbox) -> Result<(), String> {
+        self.registry()?;
+        outbox
+            .send(Frame::new(Reply::Ok { seq }))
+            .map_err(|_| "a conexão fechou".to_string())?;
+        self.watchers.lock().insert(conn, outbox.clone());
+        Ok(())
+    }
+
+    /// A conexão acabou: sai dos avisos.
+    pub fn unwatch(&self, conn: u64) {
+        self.watchers.lock().remove(&conn);
+    }
+
+    /// Avisa cada inscrito, sem esperar. Fila cheia: a conexão cai (quem a
+    /// abriu reabre e relê); fechada: sai da lista.
+    fn notify(&self, version: RegistryVersion) {
+        self.watchers.lock().retain(|_, outbox| {
+            match outbox.try_send(Frame::new(Reply::RegistryUpdated { version })) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    outbox.cut();
+                    false
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        });
     }
 
     /// Troca o layout inteiro pelo do corpo (JSON). Sempre guardada: com
@@ -158,6 +204,7 @@ impl RegistryHost {
         let stamp = registry
             .replace(layout, guard)
             .map_err(|e| e.public_message())?;
+        self.notify(version(stamp));
         Ok(version(stamp))
     }
 }

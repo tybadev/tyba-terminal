@@ -17,7 +17,10 @@
 //!   `Replace` com `expect`. Se outro cliente gravou no meio (`Stale`), ou o
 //!   registro recomeçou, relê a versão e reaplica uma vez: o layout que vale
 //!   é o que o dono vê na tela, como no SQLite de hoje. As mutações por
-//!   `Change` e os eventos de outro cliente ficam para a S2b-2.
+//!   `Change` ficam para a S2b-2b.
+//! - **Avisos de outro cliente (S2b-2a):** a tela ouve `RegistryUpdated`
+//!   numa conexão própria e relê o que não é dela
+//!   (`LayoutManager::watch_daemon_registry`).
 //! - **Falhou, a mudança fica na tela.** O erro volta ao `Registry` do app,
 //!   que grava em modo `update_best_effort`: a memória já mudou.
 
@@ -32,22 +35,35 @@ use super::sqlite::SqliteStorage;
 #[derive(Default)]
 pub(super) struct Target {
     over: RwLock<Option<Box<dyn Storage>>>,
+    /// O mesmo destino do `over`, com o tipo: os avisos de mudança (S2b-2)
+    /// leem e trocam a versão conhecida dele.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    daemon: RwLock<Option<Arc<DaemonRegistry>>>,
 }
 
 impl Target {
     // Só o registro do daemon (Linux e macOS) troca o destino.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn attach(&self, storage: Box<dyn Storage>) {
-        *self.over.write() = Some(storage);
+    pub(super) fn attach(&self, registry: Arc<DaemonRegistry>) {
+        *self.over.write() = Some(Box::new(daemon::Shared(Arc::clone(&registry))));
+        *self.daemon.write() = Some(registry);
     }
 
     /// Volta ao SQLite. `true` se havia outro destino.
     pub(super) fn detach(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.daemon.write().take();
         self.over.write().take().is_some()
     }
 
     pub(super) fn attached(&self) -> bool {
         self.over.read().is_some()
+    }
+
+    /// O registro do daemon ligado agora, se há.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn daemon(&self) -> Option<Arc<DaemonRegistry>> {
+        self.daemon.read().clone()
     }
 }
 
@@ -85,6 +101,20 @@ mod daemon {
 
     use crate::daemon::client::{DaemonClient, Failure, RegistryBase};
 
+    /// O [`DaemonRegistry`] dividido entre o `Registry` do app (que grava
+    /// por ele) e o [`super::Target`] (que o entrega aos avisos).
+    pub(super) struct Shared(pub(super) Arc<DaemonRegistry>);
+
+    impl Storage for Shared {
+        fn load(&self) -> Result<Option<Layout>, StorageError> {
+            self.0.load()
+        }
+
+        fn save(&self, layout: &Layout) -> Result<(), StorageError> {
+            self.0.save(layout)
+        }
+    }
+
     /// O registro do daemon local como destino do layout.
     pub(in crate::layout) struct DaemonRegistry {
         client: Arc<DaemonClient>,
@@ -106,6 +136,20 @@ mod daemon {
                 client,
                 base: Mutex::new(base),
             })
+        }
+
+        pub(in crate::layout) fn client(&self) -> &Arc<DaemonClient> {
+            &self.client
+        }
+
+        /// A versão do registro que a tela tem: a da última gravação deste
+        /// app ou a da última releitura.
+        pub(in crate::layout) fn base(&self) -> RegistryBase {
+            *self.base.lock()
+        }
+
+        pub(in crate::layout) fn set_base(&self, base: RegistryBase) {
+            *self.base.lock() = base;
         }
     }
 
@@ -540,5 +584,131 @@ mod tests {
         crate::session::redact::forget_literal(slot);
         assert!(!label.contains(literal), "{label}");
         assert!(label.starts_with("deploy "), "{label}");
+    }
+
+    /// A tela de `mgr` ouvindo os avisos; cada mudança aplicada manda um
+    /// `()` no canal.
+    fn watching(mgr: &Arc<LayoutManager>, valid: &HashSet<Uuid>) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let valid = valid.clone();
+        let tx = parking_lot::Mutex::new(tx);
+        mgr.watch_daemon_registry(
+            move || valid.clone(),
+            move || {
+                let _ = tx.lock().send(());
+            },
+        );
+        rx
+    }
+
+    /// Outro cliente troca o rótulo da sessão no registro.
+    fn rename_from_outside(
+        daemon: &Daemon,
+        label: &str,
+    ) -> crate::daemon::protocol::RegistryVersion {
+        let other = daemon.client();
+        let (version, mut layout) = other.registry_get().unwrap();
+        layout.sessions[0].label = label.into();
+        other
+            .registry_replace(&layout, RegistryBase::Version(version))
+            .unwrap()
+    }
+
+    /// S2b-2: dois clientes no mesmo daemon — um muda, a tela do outro
+    /// recebe o aviso, relê e aplica; a gravação seguinte dela entra em cima
+    /// da versão relida, sem `Stale`.
+    #[test]
+    fn a_change_by_another_client_reaches_the_screen() {
+        let daemon = Daemon::start(true);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let valid = sqlite_with_layout(&store);
+        let mgr = Arc::new(manager(&store));
+        boot(&mgr, daemon.client(), &valid);
+        let changed = watching(&mgr, &valid);
+
+        let version = rename_from_outside(&daemon, "de outro cliente");
+        changed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("o aviso chegou à tela");
+        assert_eq!(mgr.state().workspaces[0].name, "de outro cliente");
+        // O zoom do registro veio junto.
+        assert!(zoomed(&mgr).is_some());
+
+        let ws = mgr.state().workspaces[0].id;
+        mgr.activate_workspace(ws).unwrap();
+        let after = daemon.client().registry_get().unwrap().0;
+        assert_eq!(after.generation, version.generation + 1);
+    }
+
+    /// S2b-2: a gravação do próprio app volta como aviso com a versão que
+    /// ele já tem — nem relê nem reaplica.
+    #[test]
+    fn the_app_does_not_reapply_its_own_change() {
+        let daemon = Daemon::start(true);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let valid = sqlite_with_layout(&store);
+        let mgr = Arc::new(manager(&store));
+        boot(&mgr, daemon.client(), &valid);
+        let changed = watching(&mgr, &valid);
+
+        let ws = mgr.state().workspaces[0].id;
+        mgr.rename_workspace(ws, "da tela").unwrap();
+        let own = daemon.client().registry_get().unwrap().0;
+        assert!(!mgr.refresh_from_daemon_registry(Some(own), &valid).unwrap());
+        assert!(!mgr.refresh_from_daemon_registry(None, &valid).unwrap());
+        assert!(changed.recv_timeout(Duration::from_millis(500)).is_err());
+        assert_eq!(mgr.state().workspaces[0].name, "da tela");
+    }
+
+    /// S2b-2: o layout de fora é entrada não confiável — passa pela poda do
+    /// boot (pane de PTY que este app não tem não entra) e a sessão ativa
+    /// da tela fica onde estava.
+    #[test]
+    fn a_refresh_goes_through_the_boot_rules() {
+        let daemon = Daemon::start(true);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let valid = sqlite_with_layout(&store);
+        let mgr = Arc::new(manager(&store));
+        boot(&mgr, daemon.client(), &valid);
+        let ours = mgr.state().active_workspace;
+
+        let other = daemon.client();
+        let (version, mut layout) = other.registry_get().unwrap();
+        let foreign = Uuid::new_v4();
+        let mut copy = layout.clone();
+        let id = copy
+            .create_session("de fora", None, foreign, Default::default())
+            .unwrap();
+        layout.sessions = copy.sessions;
+        layout.active_session = Some(id);
+        other
+            .registry_replace(&layout, RegistryBase::Version(version))
+            .unwrap();
+
+        assert!(mgr.refresh_from_daemon_registry(None, &valid).unwrap());
+        let state = mgr.state();
+        assert_eq!(state.active_workspace, ours);
+        let outside = state.workspaces.iter().find(|w| w.id == id).unwrap();
+        assert!(outside.tabs.iter().all(|t| t.root.is_none()));
+        let shown = mgr.read(|l| l.locate_pty(foreign).is_some());
+        assert!(!shown);
+    }
+
+    /// S2b-2: pela conexão de um host não há aviso — recusado no cliente,
+    /// antes de sair byte.
+    #[test]
+    fn a_remote_connection_gets_no_registry_events() {
+        let daemon = Daemon::start(true);
+        let err = daemon.remote_client().registry_watch().err().unwrap();
+        assert!(err.contains("daemon local"), "{err}");
+        assert!(daemon.client().registry_watch().is_ok());
+    }
+
+    /// S2b-2: a conexão do aviso que cai (aqui, um daemon sem registro, que
+    /// recusa) não derruba nada: a tela segue, e a releitura falha limpa.
+    #[test]
+    fn a_daemon_without_the_registry_refuses_the_watch() {
+        let daemon = Daemon::start(false);
+        assert!(daemon.client().registry_watch().is_err());
     }
 }

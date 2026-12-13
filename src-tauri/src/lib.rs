@@ -14540,6 +14540,21 @@ fn run_boot(
         eprintln!("[tyba] {LAYOUT_OFF_REGISTRY_NOTE}");
         boot.note_failure(LAYOUT_OFF_REGISTRY_NOTE);
     }
+    // S2b-2: o que outro cliente muda no registro chega à tela, pelas mesmas
+    // regras do boot (`valid` = as sessões deste app).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if layout.in_daemon_registry() {
+        let known = Arc::clone(&sessions);
+        let to = app.clone();
+        layout.watch_daemon_registry(
+            move || known.list().iter().map(|s| s.id).collect(),
+            move || {
+                if let Some(state) = to.try_state::<AppState>() {
+                    emit_layout(&to, &state);
+                }
+            },
+        );
+    }
     span.end();
 
     let enabled = history_enabled(&store);

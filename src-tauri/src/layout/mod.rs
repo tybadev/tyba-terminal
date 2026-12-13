@@ -664,8 +664,160 @@ impl LayoutManager {
             (RegistryBase::Version(version), Some(layout))
         };
         self.target
-            .attach(Box::new(target::DaemonRegistry::new(client, base)?));
+            .attach(Arc::new(target::DaemonRegistry::new(client, base)?));
         Ok(from)
+    }
+
+    /// S2b-2: relê o registro do daemon e põe na tela o que outro cliente
+    /// (outra instância, a CLI) mudou. `told` é a versão do aviso: igual à
+    /// que a tela tem (a gravação deste próprio app), nada a fazer — nem o
+    /// `Get`. `known`: as sessões que este app tem (o `valid` do boot).
+    ///
+    /// O layout que vem do daemon é entrada não confiável: passa pelo teto
+    /// de profundidade, pela validação do crate e pelas mesmas linhas, poda
+    /// e zoom do boot (`rows_to_workspaces`). Pane de PTY que este app não
+    /// tem não entra na tela. Nada é gravado: a tela só alcança o registro.
+    /// A sessão ativa desta tela fica, se ainda existe (a janela não pula
+    /// para onde outro cliente foi; a S3 dá a cada janela a sua).
+    ///
+    /// Se a tela gravou no meio (a versão conhecida mudou entre o `Get` e o
+    /// lock), não aplica: o aviso da gravação seguinte traz a versão nova.
+    /// `true` quando a tela mudou.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn refresh_from_daemon_registry(
+        &self,
+        told: Option<crate::daemon::protocol::RegistryVersion>,
+        known: &HashSet<SessionId>,
+    ) -> Result<bool, String> {
+        use crate::daemon::client::RegistryBase;
+        let Some(daemon) = self.target.daemon() else {
+            return Ok(false);
+        };
+        let seen = daemon.base();
+        if told.is_some_and(|v| RegistryBase::Version(v) == seen) {
+            return Ok(false);
+        }
+        let (version, layout) = daemon.client().registry_get()?;
+        if RegistryBase::Version(version) == seen {
+            return Ok(false);
+        }
+        let depth = layout.max_pane_depth();
+        if depth > tyba_registry::tree::MAX_PANE_DEPTH {
+            return Err(RegistryError::TreeTooDeep(depth).public_message());
+        }
+        layout.validate().map_err(|e| e.public_message())?;
+        let views: Vec<Workspace> = layout
+            .sessions
+            .iter()
+            .map(|s| view::workspace(s, Default::default()))
+            .collect();
+        let mut workspaces = rows_to_workspaces(&workspaces_to_rows(&views), known);
+        arrange::restore_zoom(
+            &mut workspaces,
+            Some(arrange::zoomed_panes_json(&layout).as_str()),
+        );
+
+        let mut extras = self.extras.write();
+        let still = self
+            .target
+            .daemon()
+            .is_some_and(|now| Arc::ptr_eq(&now, &daemon));
+        if !still || daemon.base() != seen {
+            return Ok(false);
+        }
+        let mut sessions = Vec::with_capacity(workspaces.len());
+        let mut screens = HashMap::new();
+        for ws in workspaces {
+            let (session, fresh) = view::session(ws);
+            let kept = extras.screens.get(&session.id).cloned();
+            screens.insert(session.id, kept.unwrap_or(fresh));
+            sessions.push(session);
+        }
+        let ours = self.read(|l| l.active_session);
+        let active = [ours, layout.active_session]
+            .into_iter()
+            .flatten()
+            .find(|id| sessions.iter().any(|s| s.id == *id))
+            .or_else(|| sessions.first().map(|s| s.id));
+        self.mutate_locked(&mut extras, false, |l, x| {
+            *l = Layout {
+                sessions,
+                active_session: active,
+            };
+            x.screens = screens;
+            arrange::remember_zoom_leaves(l, x);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        daemon.set_base(RegistryBase::Version(version));
+        Ok(true)
+    }
+
+    /// S2b-2: ouve os avisos do registro do daemon numa thread e, a cada
+    /// mudança de outro cliente, relê e põe na tela
+    /// ([`Self::refresh_from_daemon_registry`]); `changed` avisa quem emite
+    /// o layout ao webview. A conexão do aviso que cai é reaberta (com
+    /// espera crescente) e, ao voltar, relê uma vez — o que mudou enquanto
+    /// ela estava fora entra aí. Acaba quando o registro sai ou o
+    /// `LayoutManager` some.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn watch_daemon_registry(
+        self: &Arc<Self>,
+        known: impl Fn() -> HashSet<SessionId> + Send + 'static,
+        changed: impl Fn() + Send + 'static,
+    ) {
+        const FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+        const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let me = Arc::downgrade(self);
+        let refresh = move |told| {
+            let Some(me) = me.upgrade() else {
+                return false;
+            };
+            match me.refresh_from_daemon_registry(told, &known()) {
+                Ok(true) => changed(),
+                Ok(false) => {}
+                Err(e) => eprintln!("[tyba] registro do daemon não releu ({e})"),
+            }
+            me.target.daemon().is_some()
+        };
+        let me = Arc::downgrade(self);
+        let _ = std::thread::Builder::new()
+            .name("tyba-layout-registry-watch".into())
+            .spawn(move || {
+                let mut wait = FIRST_WAIT;
+                let mut told_failure = false;
+                loop {
+                    let Some(daemon) = me.upgrade().and_then(|me| me.target.daemon()) else {
+                        return;
+                    };
+                    match daemon.client().registry_watch() {
+                        Ok(watch) => {
+                            drop(daemon);
+                            wait = FIRST_WAIT;
+                            told_failure = false;
+                            if !refresh(None) {
+                                return;
+                            }
+                            while let Some(version) = watch.next() {
+                                if !refresh(Some(version)) {
+                                    return;
+                                }
+                            }
+                            eprintln!("[tyba] avisos do registro do daemon caíram; reabrindo");
+                        }
+                        Err(e) => {
+                            if !told_failure {
+                                eprintln!(
+                                    "[tyba] avisos do registro do daemon indisponíveis ({e})"
+                                );
+                                told_failure = true;
+                            }
+                        }
+                    }
+                    std::thread::sleep(wait);
+                    wait = (wait * 2).min(MAX_WAIT);
+                }
+            });
     }
 
     /// Muda o layout e as coisas do app em volta dele, e grava. `f` trabalha
@@ -693,6 +845,16 @@ impl LayoutManager {
         f: impl FnOnce(&mut Layout, &mut Extras) -> Result<R, LayoutError>,
     ) -> Result<R, LayoutError> {
         let mut extras = self.extras.write();
+        self.mutate_locked(&mut extras, save, f)
+    }
+
+    /// [`Self::mutate_inner`] com o lock de `extras` já na mão.
+    fn mutate_locked<R>(
+        &self,
+        extras: &mut Extras,
+        save: bool,
+        f: impl FnOnce(&mut Layout, &mut Extras) -> Result<R, LayoutError>,
+    ) -> Result<R, LayoutError> {
         let mut staged = extras.clone();
         let mut applied = false;
         let run = |layout: &mut Layout| -> Result<R, LayoutError> {
@@ -717,7 +879,7 @@ impl LayoutManager {
         }
         let out = result?;
         if save {
-            self.save_file_screens(&extras)?;
+            self.save_file_screens(extras)?;
         }
         Ok(out)
     }

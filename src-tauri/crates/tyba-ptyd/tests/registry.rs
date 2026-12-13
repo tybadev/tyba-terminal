@@ -694,3 +694,96 @@ fn a_v8_client_gets_a_clear_version_error() {
     }
     assert!(read_frame::<Reply>(&mut input).unwrap().is_none());
 }
+
+impl Conn {
+    fn watch(&mut self) -> Result<(), String> {
+        let seq = self.seq();
+        self.send(Request::RegistryWatch { seq }, Vec::new());
+        match self.next().header {
+            Reply::Ok { seq: got } => {
+                assert_eq!(got, seq);
+                Ok(())
+            }
+            Reply::Error { seq: got, message } => {
+                assert_eq!(got, seq);
+                Err(message)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn updated(&mut self) -> RegistryVersion {
+        match self.next().header {
+            Reply::RegistryUpdated { version } => version,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Nada chega em `wait`.
+    fn quiet(&mut self, wait: std::time::Duration) -> bool {
+        self.out.set_read_timeout(Some(wait)).unwrap();
+        let quiet = matches!(
+            read_frame::<Reply>(&mut self.input),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        );
+        self.out
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        quiet
+    }
+}
+
+/// S2b-2: quem se inscreveu recebe a versão de cada mudança aceita — de
+/// outra conexão (`Change` e `Replace`) — só com a versão, sem layout. Quem
+/// não se inscreveu não recebe nada.
+#[test]
+fn a_watcher_is_told_the_version_of_every_accepted_change() {
+    let daemon = Daemon::start(true);
+    let mut watcher = Conn::open(&daemon.socket);
+    let mut writer = Conn::open(&daemon.socket);
+    let mut bystander = Conn::open(&daemon.socket);
+    watcher.watch().unwrap();
+
+    let (v1, _) = writer
+        .change(create_session("dev", Uuid::new_v4()))
+        .unwrap();
+    let frame = watcher.next();
+    assert!(frame.body.is_empty());
+    assert_eq!(frame.header, Reply::RegistryUpdated { version: v1 });
+
+    let (_, mut layout) = writer.get().unwrap();
+    layout.sessions[0].label = "api".into();
+    let v2 = writer
+        .replace(serde_json::to_vec(&layout).unwrap(), Some(v1))
+        .unwrap();
+    assert_eq!(watcher.updated(), v2);
+
+    // Recusada não avisa.
+    assert!(writer
+        .replace(serde_json::to_vec(&layout).unwrap(), Some(v1))
+        .is_err());
+    assert!(watcher.quiet(std::time::Duration::from_millis(200)));
+    assert!(bystander.quiet(std::time::Duration::from_millis(200)));
+
+    // A conexão do inscrito some: a próxima mudança segue sem ela.
+    drop(watcher);
+    writer
+        .change(create_session("outra", Uuid::new_v4()))
+        .unwrap();
+    assert_eq!(writer.get().unwrap().1.sessions.len(), 2);
+}
+
+/// Sem registro (o `tyba-ptyd` remoto): a inscrição é recusada, e nada de
+/// aviso.
+#[test]
+fn a_daemon_without_registry_refuses_the_watch() {
+    let daemon = Daemon::start(false);
+    let mut app = Conn::open(&daemon.socket);
+    assert_eq!(
+        app.watch().unwrap_err(),
+        "este daemon não guarda o registro de sessões"
+    );
+    let seq = app.seq();
+    app.send(Request::List { seq }, Vec::new());
+    assert!(matches!(app.next().header, Reply::Ptys { .. }));
+}

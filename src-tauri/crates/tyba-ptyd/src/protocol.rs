@@ -31,7 +31,11 @@ use uuid::Uuid;
 /// v9 (S2 do registro de sessões): os pedidos `RegistryGet`,
 /// `RegistryChange` e `RegistryReplace` e as respostas `Registry` e
 /// `RegistryChanged` — um daemon v8 não decodifica o pedido e derrubaria a
-/// conexão de controle.
+/// conexão de controle. Ainda na v9 (S2b-2, antes de a v9 sair em versão
+/// publicada): o pedido `RegistryWatch` e o evento `RegistryUpdated`. Um
+/// daemon v9 anterior a eles não decodifica o `RegistryWatch` e fecha a
+/// conexão — por isso o app o manda numa conexão própria, nunca na de
+/// controle: o pior caso é ficar sem avisos.
 /// A versão está no nome do socket, junto com a do app
 /// (`daemon-v6-2.0.0.sock`; D6, e a do app no D7 (c)): versões diferentes
 /// têm daemons diferentes, e o app fala com o de outra versão só
@@ -264,6 +268,15 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         migrate: bool,
     },
+    /// Inscreve esta conexão nos avisos de mudança do registro (v9, S2b-2):
+    /// responde `Ok` e, daí em diante, cada mudança aceita (`Change` ou
+    /// `Replace`, de qualquer conexão deste daemon) chega como
+    /// `RegistryUpdated` — só a versão; quem quer o layout pede `Get`. O
+    /// app usa uma conexão só para isto. Daemon sem registro (o remoto)
+    /// recusa com `Error`.
+    RegistryWatch {
+        seq: u64,
+    },
 }
 
 /// Qual estado do registro: `instance` é a do arquivo (nasce na primeira
@@ -460,6 +473,11 @@ pub enum Reply {
         seq: u64,
         version: RegistryVersion,
         outcome: tyba_registry::Outcome,
+    },
+    /// Evento (v9, S2b-2), a quem pediu `RegistryWatch`: o registro mudou e
+    /// está nesta versão. Sem layout e sem texto: quem quer, pede `Get`.
+    RegistryUpdated {
+        version: RegistryVersion,
     },
 }
 
