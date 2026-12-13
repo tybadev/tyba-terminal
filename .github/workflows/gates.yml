@@ -255,8 +255,8 @@ jobs:
       - name: Sobe até a checagem do stdin
         run: |
           set -uo pipefail
-          "$RUNNER_TEMP/tyba-tailnet" -state /x </dev/null
-          code=$?
+          code=0
+          "$RUNNER_TEMP/tyba-tailnet" -state /x </dev/null || code=$?
           if [ "$code" -ne 4 ]; then
             echo "esperava código 4 (stdin não é socket), veio $code"
             exit 1
