@@ -6253,6 +6253,39 @@ async fn lsp_open_external(path: String, editor: Option<String>) -> Result<(), S
     open_path_in_editor(real, editor)
 }
 
+/// Caminho absoluto de um arquivo local que existe, já canônico. É o que o
+/// ⌘-clique num caminho do terminal pode abrir fora da raiz da sessão.
+fn local_file_outside_root(path: &str) -> Result<std::path::PathBuf, String> {
+    let asked = std::path::Path::new(path);
+    if !asked.is_absolute() {
+        return Err(format!("arquivo não encontrado: {path}"));
+    }
+    let real = asked
+        .canonicalize()
+        .map_err(|e| format!("arquivo inacessível: {e}"))?;
+    if !real.is_file() {
+        return Err(format!("não é um arquivo: {path}"));
+    }
+    Ok(real)
+}
+
+/// ⌘-clique num caminho do terminal que a tela de Arquivos recusou por estar
+/// fora da raiz da sessão: abre no editor externo, como texto (ver
+/// `open_path_in_editor`). Sessão remota não tem esse arquivo aqui — o caminho
+/// é do outro host —, então é recusada.
+#[tauri::command]
+async fn terminal_open_path_external(
+    state: State<'_, AppState>,
+    id: SessionId,
+    path: String,
+    editor: Option<String>,
+) -> Result<(), String> {
+    if is_ssh_session(&state, id) || remote_target(&state, id).is_some() {
+        return Err("arquivo de sessão remota não abre no editor externo".into());
+    }
+    open_path_in_editor(local_file_outside_root(&path)?, editor)
+}
+
 #[tauri::command]
 async fn session_diff(
     state: State<'_, AppState>,
@@ -16036,6 +16069,7 @@ pub fn run() {
             lsp_definition,
             lsp_signature,
             lsp_open_external,
+            terminal_open_path_external,
             close_side_view,
             files_screen_activate,
             files_screen_pin,
@@ -16418,6 +16452,28 @@ mod hermetic_git_tests {
             .filter(|l| l.starts_with("global") || l.starts_with("system"))
             .collect();
         assert!(leaked.is_empty(), "config do dono vazou: {leaked:?}");
+    }
+}
+
+#[cfg(test)]
+mod terminal_path_external_tests {
+    use super::local_file_outside_root;
+
+    #[test]
+    fn accepts_an_existing_absolute_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, "x").unwrap();
+        let real = local_file_outside_root(file.to_str().unwrap()).unwrap();
+        assert_eq!(real, file.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn refuses_relative_missing_and_directory_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(local_file_outside_root("src/app.ts").is_err());
+        assert!(local_file_outside_root(dir.path().join("nope.md").to_str().unwrap()).is_err());
+        assert!(local_file_outside_root(dir.path().to_str().unwrap()).is_err());
     }
 }
 

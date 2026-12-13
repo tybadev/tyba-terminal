@@ -44,6 +44,8 @@ import {
   attachSession,
   detachSession,
   writeToSession,
+  getPref,
+  terminalOpenPathExternal,
   type SessionId,
   type CanoFailure,
   type ConnectionState,
@@ -76,7 +78,9 @@ import {
   parsePathUri,
   rangeContains,
 } from "../lib/terminalLinks";
-import { fileLinksEnabled } from "../lib/fileLinks";
+import { EDITOR_PREF_KEY, fileLinksEnabled } from "../lib/fileLinks";
+import { openTerminalPath } from "../lib/terminalPathOpen";
+import { pushToast, toastError } from "../lib/toast";
 import { openEditorTab } from "../lib/contentTabs";
 import { IS_MAC } from "../lib/platform";
 import {
@@ -642,7 +646,16 @@ export function TerminalView({
       // Caminho de arquivo abre no editor do TYBA, nunca no navegador.
       const file = parsePathUri(uri);
       if (file) {
-        void openEditorTab(file.path, file.line, { session: sessionId }).catch(() => {});
+        void openTerminalPath(file.path, file.line, {
+          openInFiles: (path, line) => openEditorTab(path, line, { session: sessionId }),
+          openExternal: async (path) => {
+            const editor = await getPref(EDITOR_PREF_KEY).catch(() => null);
+            await terminalOpenPathExternal(sessionId, path, editor || undefined);
+          },
+          notify: (input) => void pushToast(input),
+          notifyError: (title, error) => void toastError(title, error),
+          t: (key, options) => i18n.t(key, options),
+        });
         return;
       }
       void openExternalUrl(uri);

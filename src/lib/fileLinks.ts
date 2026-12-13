@@ -8,6 +8,9 @@ import { getPref, setPref } from "./ipc";
 
 export const FILE_LINKS_PREF_KEY = "pref.links.files";
 
+/** O editor externo preferido (Configurações → Geral). */
+export const EDITOR_PREF_KEY = "pref.editor";
+
 let enabled = true;
 void getPref(FILE_LINKS_PREF_KEY)
   .then((v) => {
