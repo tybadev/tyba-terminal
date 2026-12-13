@@ -2094,3 +2094,26 @@ fn pane_moved_renders_and_serializes_with_its_type() {
     assert_eq!(json["event"], "pane_moved");
     assert_eq!(json["after"], "x");
 }
+
+#[test]
+fn help_flags_on_the_app_binary_print_usage_instead_of_opening_the_app() {
+    let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    for flag in ["--help", "-h", "help"] {
+        assert_eq!(cli_args(argv(&[flag])), Some(argv(&[flag])), "{flag}");
+    }
+    assert_eq!(cli_args(argv(&["_cli", "--help"])), Some(argv(&["--help"])));
+    // Sem argumento ou com algo que não é da CLI, o app sobe como antes.
+    assert_eq!(cli_args(argv(&[])), None);
+    assert_eq!(cli_args(argv(&["--qualquer"])), None);
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run(
+        &argv(&["--help"]),
+        std::path::Path::new("/nao/existe"),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0);
+    assert!(String::from_utf8(out).unwrap().contains("tyba ls"));
+}

@@ -42,7 +42,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 const CONTROL_SOCKET_FILE: &str = "control.sock";
 const SUBCOMMANDS: &[&str] = &[
     "ls", "capture", "run", "events", "send", "skill", "focus", "close", "resize", "zoom", "swap",
-    "move", "whoami", "wait",
+    "move", "whoami", "wait", "help", "--help", "-h",
 ];
 const CLI_MODE: &str = "_cli";
 /// A skill que ensina o Claude Code a usar a CLI (`tyba skill`).
@@ -795,13 +795,7 @@ pub fn resolve_control_socket_path() -> PathBuf {
 /// - `<binário> ls …` direto — só os subcomandos conhecidos; qualquer outro
 ///   primeiro argumento devolve `None` e o app sobe normalmente.
 pub fn maybe_run_cli_mode() -> Option<i32> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let first = args.first()?.as_str();
-    if first == CLI_MODE {
-        args.remove(0);
-    } else if !SUBCOMMANDS.contains(&first) {
-        return None;
-    }
+    let args = cli_args(std::env::args().skip(1).collect())?;
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
     Some(run(
@@ -810,6 +804,19 @@ pub fn maybe_run_cli_mode() -> Option<i32> {
         &mut stdout.lock(),
         &mut stderr.lock(),
     ))
+}
+
+/// Os argumentos da CLI, ou `None` quando o binário deve subir o app. `help`,
+/// `--help` e `-h` contam como subcomando: chamados direto no binário do app,
+/// imprimem a ajuda em vez de abrir uma segunda instância.
+fn cli_args(mut args: Vec<String>) -> Option<Vec<String>> {
+    let first = args.first()?.as_str();
+    if first == CLI_MODE {
+        args.remove(0);
+    } else if !SUBCOMMANDS.contains(&first) {
+        return None;
+    }
+    Some(args)
 }
 
 /// Onde cada agente lê skills: o Claude Code em `CLAUDE_CONFIG_DIR` (senão
