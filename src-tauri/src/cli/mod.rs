@@ -2,14 +2,17 @@
 //!
 //! O mesmo binário do app, num modo (como o `tyba _hook`): `tyba ls` fala com
 //! o socket de controle do app que está rodando e imprime o que ele responde.
-//! A CLI não fala com o daemon: com o app fechado ela sai com 4, mesmo com
-//! os terminais vivos no daemon (macOS e Linux).
+//! Com o app fechado ela sai com 4 — menos `session|tab|pane ls`, que leem
+//! o registro de sessões do daemon de PTYs quando ele existe
+//! ([`from_daemon`], macOS e Linux). Nada mais fala com o daemon.
 //!
 //! Contrato (plano `tyba-cli`): alvo por ID → rótulo → posição → sufixo
 //! ([`target`]); `--json` estável; códigos de saída abaixo; `TYBA_SESSION` e
 //! `TYBA_PANE` no env de todo pane.
 
 pub mod events;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod from_daemon;
 pub mod help;
 pub mod idempotency;
 pub mod target;
@@ -1059,9 +1062,14 @@ pub fn maybe_run_cli_mode() -> Option<i32> {
     let stderr = std::io::stderr();
     // Negrito só para gente: TTY e sem `NO_COLOR` (https://no-color.org).
     let bold = stdout.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let daemon = Some(crate::daemon::resolve_daemon_socket_path());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let daemon: Option<PathBuf> = None;
     Some(run_styled(
         &args,
         &resolve_control_socket_path(),
+        daemon.as_deref(),
         &mut stdout.lock(),
         &mut stderr.lock(),
         bold,
@@ -1495,9 +1503,10 @@ fn parse_percent(text: &str) -> Result<u8, String> {
 }
 
 /// O cliente inteiro, com o endereço e as saídas na mão (o teste usa um
-/// socket num tempdir). Ajuda sem negrito: ver [`run_styled`].
+/// socket num tempdir). Ajuda sem negrito e sem cair no daemon: ver
+/// [`run_styled`].
 pub fn run(args: &[String], socket: &Path, out: &mut impl Write, err: &mut impl Write) -> i32 {
-    run_styled(args, socket, out, err, false)
+    run_styled(args, socket, None, out, err, false)
 }
 
 /// O pedido de ajuda em `args`, se houver: `None` = não é ajuda;
@@ -1528,10 +1537,12 @@ fn usage_error(err: &mut impl Write, command: &str, message: &str) -> i32 {
 }
 
 /// [`run`], com `bold` dizendo se os cabeçalhos da ajuda saem em negrito
-/// (stdout é TTY e sem `NO_COLOR`).
+/// (stdout é TTY e sem `NO_COLOR`), e `daemon` o socket do daemon de PTYs
+/// que `session|tab|pane ls` leem com o app fechado (`None`: não leem).
 pub fn run_styled(
     args: &[String],
     socket: &Path,
+    daemon: Option<&Path>,
     out: &mut impl Write,
     err: &mut impl Write,
     bold: bool,
@@ -1628,6 +1639,12 @@ pub fn run_styled(
     let response = match exchange(socket, &invocation.request) {
         Ok(r) => r,
         Err((code, message)) => {
+            // App fechado: os `ls` de sessão, aba e pane leem o daemon.
+            if let (EXIT_NOT_RUNNING, Some(view), Some(daemon)) = (code, invocation.list, daemon) {
+                if let Some(listing) = daemon_listing(daemon) {
+                    return print_list(view, &invocation, listing, true, out, err);
+                }
+            }
             let _ = writeln!(err, "tyba: {message}");
             return code;
         }
@@ -1645,7 +1662,13 @@ pub fn run_styled(
     }
     let result = response.result.unwrap_or(serde_json::Value::Null);
     if let Some(view) = invocation.list {
-        return print_list(view, &invocation, result, out, err);
+        return match serde_json::from_value::<Listing>(result) {
+            Ok(listing) => print_list(view, &invocation, listing, false, out, err),
+            Err(e) => {
+                let _ = writeln!(err, "tyba: unexpected response from TYBA: {e}");
+                EXIT_FAILURE
+            }
+        };
     }
     let exit = command_exit_code(&invocation, &result);
     if invocation.request.op == "whoami" && exit == EXIT_TARGET {
@@ -1807,6 +1830,14 @@ impl WorkspaceEntry {
 /// Colunas alinhadas à esquerda, separadas por dois espaços; a primeira
 /// coluna de cada linha é a marca (`*` ou espaço) quando `marked`.
 fn table(header: &[&str], rows: &[(bool, Vec<String>)], marked: bool) -> String {
+    // Rótulo vem de fora (nome de pasta, título OSC, registro do daemon):
+    // caractere de controle nunca chega cru ao terminal de quem lê — um
+    // `ESC]52` escreveria no clipboard (gate da S4).
+    let rows: Vec<(bool, Vec<String>)> = rows
+        .iter()
+        .map(|(mark, row)| (*mark, row.iter().map(|c| printable(c)).collect()))
+        .collect();
+    let rows = &rows;
     let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
     for (_, row) in rows {
         for (w, cell) in widths.iter_mut().zip(row) {
@@ -1833,6 +1864,13 @@ fn table(header: &[&str], rows: &[(bool, Vec<String>)], marked: bool) -> String 
         text.push_str(&line(*mark, row.clone()));
     }
     text
+}
+
+/// A célula sem caracteres de controle (cada um vira `?`).
+fn printable(cell: &str) -> String {
+    cell.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 /// Uma linha do `tyba session ls --json`.
@@ -1942,22 +1980,30 @@ pub fn pane_rows(listing: &Listing, scope: Scope) -> Vec<PaneRow> {
         .collect()
 }
 
-/// `tyba session|tab|pane ls`: recorta o `ls` que veio do app. O `-s`/`-t`
-/// é resolvido aqui, com o mesmo contrato do app.
+/// A lista do daemon de PTYs ([`from_daemon::read`]); fora do macOS e do
+/// Linux não há daemon.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn daemon_listing(socket: &Path) -> Option<Listing> {
+    from_daemon::read(socket)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn daemon_listing(_socket: &Path) -> Option<Listing> {
+    None
+}
+
+/// `tyba session|tab|pane ls`: recorta o `ls` que veio do app ou, com ele
+/// fechado (`from_daemon`), do registro do daemon. O `-s`/`-t` é resolvido
+/// aqui, com o mesmo contrato do app. Do daemon, o `--json` leva
+/// `"source": "daemon"` e a tabela, um aviso em stderr.
 fn print_list(
     view: ListView,
     invocation: &Invocation,
-    result: serde_json::Value,
+    listing: Listing,
+    from_daemon: bool,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> i32 {
-    let listing = match serde_json::from_value::<Listing>(result) {
-        Ok(listing) => listing,
-        Err(e) => {
-            let _ = writeln!(err, "tyba: unexpected response from TYBA: {e}");
-            return EXIT_FAILURE;
-        }
-    };
     let scope = match resolve_scope(&listing, &invocation.request) {
         Ok(scope) => scope,
         Err(response) => {
@@ -1965,19 +2011,28 @@ fn print_list(
             return response.code.unwrap_or(EXIT_FAILURE);
         }
     };
-    let text = match (view, invocation.json) {
-        (ListView::Sessions, true) => {
-            serde_json::json!({ "sessions": session_rows(&listing) }).to_string() + "\n"
+    let text = if invocation.json {
+        let mut json = match view {
+            ListView::Sessions => serde_json::json!({ "sessions": session_rows(&listing) }),
+            ListView::Tabs => serde_json::json!({ "tabs": tab_rows(&listing, scope) }),
+            ListView::Panes => serde_json::json!({ "panes": pane_rows(&listing, scope) }),
+        };
+        if from_daemon {
+            json["source"] = "daemon".into();
         }
-        (ListView::Tabs, true) => {
-            serde_json::json!({ "tabs": tab_rows(&listing, scope) }).to_string() + "\n"
+        json.to_string() + "\n"
+    } else {
+        if from_daemon {
+            let _ = writeln!(
+                err,
+                "tyba: TYBA is closed; listing from the session daemon (pane titles need the app)"
+            );
         }
-        (ListView::Panes, true) => {
-            serde_json::json!({ "panes": pane_rows(&listing, scope) }).to_string() + "\n"
+        match view {
+            ListView::Sessions => render_sessions(&listing),
+            ListView::Tabs => render_tabs(&tab_rows(&listing, scope)),
+            ListView::Panes => render_panes(&pane_rows(&listing, scope)),
         }
-        (ListView::Sessions, false) => render_sessions(&listing),
-        (ListView::Tabs, false) => render_tabs(&tab_rows(&listing, scope)),
-        (ListView::Panes, false) => render_panes(&pane_rows(&listing, scope)),
     };
     match out.write_all(text.as_bytes()) {
         Ok(()) => EXIT_OK,

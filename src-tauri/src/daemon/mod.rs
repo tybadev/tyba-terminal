@@ -59,8 +59,8 @@ pub fn maybe_run_daemon_mode() -> Option<i32> {
 /// sobrevive à troca de daemon numa atualização. Calculada pelo próprio
 /// daemon, nunca recebida de quem o chama; o `TYBA_DATA_DIR` de uma
 /// instância não muda o registro do daemon (que é um só por perfil). A
-/// redação ao gravar e ao responder é a do app (a S4 a leva a um crate
-/// comum).
+/// redação ao gravar e ao responder é a do app (literais e impressões); os
+/// padrões do `tyba-redact` o `registry_host` aplica sempre, por cima.
 ///
 /// No Windows não há daemon: o registro roda como biblioteca dentro do app
 /// (decisão 3 da ADR), no AppData **Local** (`%LOCALAPPDATA%`), não no

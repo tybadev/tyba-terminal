@@ -99,6 +99,9 @@ of its id, 6 characters or more when two would clash), and how many tabs
 and panes it has. * marks the active session. Pass a label, a short id or
 a row number to -s.
 
+With TYBA closed, it lists what the session daemon keeps (macOS, Linux);
+--json then adds \"source\": \"daemon\".
+
 Options
   --json    {\"sessions\": [{\"id\", \"short_id\", \"label\", \"active\",
             \"tabs\", \"panes\"}]}
@@ -114,6 +117,10 @@ Usage: tyba tab ls [-s S] [--json]
 One line per tab, in tab-bar order: its session, its position inside the
 session (#), label, short id and how many panes it has. * marks the
 focused tab of each session.
+
+With TYBA closed, it lists what the session daemon keeps (macOS, Linux);
+an untitled terminal tab has no label, and --json adds
+\"source\": \"daemon\".
 
 Options
   -s, --session S    Only the tabs of session S
@@ -132,6 +139,10 @@ Usage: tyba pane ls [-s S] [-t T] [--json]
 One line per pane, in screen order. # is the number <pane> takes with the
 same -s and -t: inside tab T, else inside session S, else across all
 sessions (as in `tyba ls`).
+
+With TYBA closed, it lists what the session daemon keeps (macOS, Linux):
+panes have no label or agent and kind `unknown`, and --json adds
+\"source\": \"daemon\".
 
 Options
   -s, --session S    Only the panes of session S

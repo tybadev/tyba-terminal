@@ -6,12 +6,13 @@ authors = ["TYBA contributors"]
 license = "Apache-2.0"
 edition = "2021"
 
-# O daemon de PTY sem Tauri (`crates/tyba-ptyd`) e o registro de sessões
-# (`crates/tyba-registry`) moram no mesmo workspace e entram no
-# `cargo test`/`clippy` daqui por `default-members`.
+# O daemon de PTY sem Tauri (`crates/tyba-ptyd`), o registro de sessões
+# (`crates/tyba-registry`) e a redação por padrões (`crates/tyba-redact`)
+# moram no mesmo workspace e entram no `cargo test`/`clippy` daqui por
+# `default-members`.
 [workspace]
-members = ["crates/tyba-ptyd", "crates/tyba-registry"]
-default-members = [".", "crates/tyba-ptyd", "crates/tyba-registry"]
+members = ["crates/tyba-ptyd", "crates/tyba-registry", "crates/tyba-redact"]
+default-members = [".", "crates/tyba-ptyd", "crates/tyba-registry", "crates/tyba-redact"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -52,6 +53,8 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 tyba-ptyd = { path = "crates/tyba-ptyd" }
 # A árvore sessão → aba → pane (S1b: o `LayoutManager` delega a ela).
 tyba-registry = { path = "crates/tyba-registry" }
+# Os padrões de redação (S4); `session::redact` põe os literais por cima.
+tyba-redact = { path = "crates/tyba-redact" }
 # Tailscale embutido, T3 (`tailnet::noise`): Noise XX/IK sobre o canal do
 # tailnet. Só as primitivas dos dois padrões (25519, ChaChaPoly, BLAKE2s), todas
 # RustCrypto em Rust puro; nada de `ring` nem de C.
