@@ -4682,8 +4682,12 @@ async fn session_git_status(
 }
 
 #[tauri::command]
-async fn open_diff_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
+async fn open_diff_tab(app: AppHandle, window: tauri::Window, id: SessionId) -> Result<(), String> {
+    let label = window.label().to_string();
     off_main(app, move |app, state| {
+        // A mudança de sessão ativa vale para esta janela (S3b): o label
+        // atravessa a thread; o guarda só existe nela, sem `await`.
+        let _in_window = layout::in_window(&label);
         session_repo_context(&state, id)?;
         let previous = session_side_view(&state, id);
         state
@@ -4700,8 +4704,16 @@ async fn open_diff_tab(app: AppHandle, id: SessionId) -> Result<(), String> {
 /// Painel Git da sessão no slot lateral único. Só existe para sessão com repo:
 /// sem repo não há branch nem alteração para mostrar.
 #[tauri::command]
-async fn open_git_panel(app: AppHandle, id: SessionId) -> Result<(), String> {
+async fn open_git_panel(
+    app: AppHandle,
+    window: tauri::Window,
+    id: SessionId,
+) -> Result<(), String> {
+    let label = window.label().to_string();
     off_main(app, move |app, state| {
+        // A mudança de sessão ativa vale para esta janela (S3b): o label
+        // atravessa a thread; o guarda só existe nela, sem `await`.
+        let _in_window = layout::in_window(&label);
         session_repo_context(&state, id)?;
         let previous = session_side_view(&state, id);
         state
@@ -5051,6 +5063,7 @@ fn release_content_view(state: &AppState, view: &str) {
 #[tauri::command]
 async fn open_files_panel(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: SessionId,
 ) -> Result<String, String> {
@@ -5066,6 +5079,9 @@ async fn open_files_panel(
             root.to_string_lossy().into_owned()
         }
     };
+    // A mudança de sessão ativa vale para esta janela (S3b): depois do
+    // último `await` (o guarda não é `Send`).
+    let _in_window = layout::in_window(window.label());
     let new_view = layout::files_view(id);
     let previous = session_side_view(&state, id);
     state
@@ -6696,6 +6712,7 @@ enum ConnectHostResult {
 #[tauri::command]
 async fn connect_host(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     host_id: String,
     replace: Option<SessionId>,
@@ -6718,6 +6735,8 @@ async fn connect_host(
                 return Ok(ConnectHostResult::AlreadyConnecting);
             };
             if let Some(pane) = state.layout.pane_of_session(id) {
+                // A mudança de sessão ativa vale para esta janela (S3b).
+                let _in_window = layout::in_window(window.label());
                 if state.layout.focus_pane(pane).is_ok() {
                     emit_layout(&app, &state);
                 }
@@ -6749,6 +6768,10 @@ async fn connect_host(
             .map(|g| g.name),
         None => None,
     };
+
+    // A mudança de sessão ativa vale para esta janela (S3b): depois do
+    // último `await` (o guarda não é `Send`).
+    let _in_window = layout::in_window(window.label());
 
     // "Abrir como sessão TYBA" no aviso do `ssh` digitado: a sessão nova
     // assume o pane do shell e o shell é encerrado (quadros 1A′–1D).
@@ -6808,12 +6831,17 @@ async fn connect_host(
 #[tauri::command]
 async fn connect_host_group(
     app: AppHandle,
+    window: tauri::Window,
     host_ids: Vec<String>,
     name: String,
     color: Option<String>,
     group: Option<String>,
 ) -> Result<Vec<Session>, String> {
+    let label = window.label().to_string();
     off_main(app, move |app, state| {
+        // A mudança de sessão ativa vale para esta janela (S3b): o label
+        // atravessa a thread; o guarda só existe nela, sem `await`.
+        let _in_window = layout::in_window(&label);
         let hosts = state.store.load_hosts().map_err(|e| e.to_string())?;
         let picked: Vec<_> = host_ids
             .iter()
@@ -7667,6 +7695,7 @@ fn decide_launch_reuse(boot_ready: bool, found: Option<layout::WorkspaceId>) -> 
 #[tauri::command]
 async fn apply_launch_config(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     id: launch_config::LaunchConfigId,
     clean: Option<bool>,
@@ -7700,9 +7729,10 @@ async fn apply_launch_config(
 
     match decide_launch_reuse(ready, found) {
         LaunchReuse::Reuse(ws) => {
+            // Só esta janela vai à sessão reusada (S3b).
             state
                 .layout
-                .activate_workspace(ws)
+                .activate_workspace_in(window.label(), ws)
                 .map_err(|e| e.to_string())?;
             emit_layout_to_windows(&app, &state.layout);
             return Ok(AppliedLaunchConfig {
@@ -7811,6 +7841,9 @@ async fn apply_launch_config(
     let workspace = layout::rows_to_workspaces(&layout_rows, &valid)
         .pop()
         .ok_or("não foi possível montar o layout da configuração")?;
+    // A mudança de sessão ativa vale para esta janela (S3b): depois do
+    // último `await` (o guarda não é `Send`).
+    let _in_window = layout::in_window(window.label());
     let workspace_id = state
         .layout
         .insert_workspace(workspace)
@@ -9582,6 +9615,7 @@ fn back_tab(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> 
 #[tauri::command]
 async fn container_open_tab(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, AppState>,
     kind: String,
     container_id: String,
@@ -9593,6 +9627,9 @@ async fn container_open_tab(
     docker_blocking(move || docker.ensure_known(&id, probe_host.as_deref()))
         .await?
         .map_err(|e| e.to_string())?;
+    // A mudança de sessão ativa vale para esta janela (S3b): depois do
+    // último `await` (o guarda não é `Send`).
+    let _in_window = layout::in_window(window.label());
     match (kind.as_str(), host.as_deref()) {
         ("shell", _) => open_container_tab(
             &app,
@@ -9612,7 +9649,12 @@ async fn container_open_tab(
         ),
         ("logs", None) => {
             let view = format!("{}{container_id}", layout::VIEW_CONTAINER_LOGS_PREFIX);
-            let ws = match state.layout.state().active_workspace {
+            // A sessão que esta janela mostra, não a da janela da vez.
+            let ws = match state
+                .layout
+                .state_for_window(window.label())
+                .active_workspace
+            {
                 Some(ws) => ws,
                 None => state.layout.docker_workspace().map_err(|e| e.to_string())?,
             };
@@ -14687,6 +14729,17 @@ fn run_boot(
         layout.on_registry_notice(move |message| {
             let _ = to.emit(layout::EVENT_REGISTRY_NOTICE, message.to_string());
         });
+        // S3b: a volta do daemon também troca o daemon dos PTYs seguintes.
+        let pool = Arc::clone(&pty_pool);
+        layout.on_daemon_reconnected(move |client| pool.set_daemon(Arc::clone(client)));
+        // S3b: o clique não espera o daemon — a gravação sai em segundo
+        // plano, e o que ela muda na tela (recusa desfeita, rebase) emite.
+        let to = app.clone();
+        layout.write_in_background(move || {
+            if let Some(state) = to.try_state::<AppState>() {
+                emit_layout(&to, &state);
+            }
+        });
         let known = Arc::clone(&sessions);
         let to = app.clone();
         layout.watch_daemon_registry(
@@ -16495,6 +16548,9 @@ pub fn run() {
                     .try_state::<orbit::run::SharedRuns>()
                     .is_some_and(|runs| runs.close_for_quit());
                 if let Some(state) = app_handle.try_state::<AppState>() {
+                    // S3b: a gravação do layout em segundo plano não
+                    // sobrevive ao processo — o que está à espera vai agora.
+                    state.layout.flush_now();
                     // D4: o que mora no daemon só desliga — o processo segue
                     // lá e o próximo boot o religa (as do Orbit também, ao
                     // nó delas: D5).
@@ -17514,6 +17570,7 @@ mod tests {
     #[allow(dead_code)]
     fn comandos_que_esperam_o_boot_seguem_assincronos(
         app: AppHandle,
+        window: tauri::Window,
         state: State<'_, AppState>,
         opts: CreateSessionOpts,
         id: launch_config::LaunchConfigId,
@@ -17529,6 +17586,7 @@ mod tests {
         assert_future::<Result<Session, String>>(create_session(app.clone(), state.clone(), opts));
         assert_future::<Result<AppliedLaunchConfig, String>>(apply_launch_config(
             app,
+            window,
             state.clone(),
             id,
             None,

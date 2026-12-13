@@ -814,6 +814,35 @@ pub struct LayoutManager {
     /// A sessão ativa de cada janela (S3). Tomado antes do lock do registro
     /// (nunca o contrário) e nunca durante uma gravação.
     windows: Mutex<windows::Windows>,
+    /// A gravação no daemon em segundo plano (S3b,
+    /// [`Self::write_in_background`]): ligada, o comando de layout volta (e
+    /// emite) sem esperar a resposta do daemon.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    background: Background,
+    /// Quem recebe a conexão nova quando o daemon cai e volta (S3b: o
+    /// `PtyPool`, para os PTYs seguintes nascerem no daemon novo).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    reconnected: RwLock<Option<Reconnected>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type Reconnected = Box<dyn Fn(&Arc<crate::daemon::client::DaemonClient>) + Send + Sync>;
+
+/// Os pedidos de gravação à thread de segundo plano (S3b): `asked` conta os
+/// pedidos, `done` até qual deles a thread já gravou.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct Background {
+    writes: Mutex<Writes>,
+    wake: parking_lot::Condvar,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct Writes {
+    on: bool,
+    asked: u64,
+    done: u64,
 }
 
 /// O evento com o aviso ao dono sobre o layout salvo no daemon (S2b-2b):
@@ -863,6 +892,10 @@ impl LayoutManager {
             known: RwLock::new(None),
             notice: RwLock::new(None),
             windows: Mutex::new(windows::Windows::default()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            background: Background::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            reconnected: RwLock::new(None),
         }
     }
 
@@ -926,6 +959,76 @@ impl LayoutManager {
     pub fn reconnect_daemon_registry_with(&self, reconnect: target::Reconnect) {
         if let Some(daemon) = self.target.daemon() {
             daemon.set_reconnect(reconnect);
+        }
+    }
+
+    /// Quem recebe a conexão nova com o daemon que voltou (S3b; no app, o
+    /// `PtyPool`): chamado na volta do daemon, quando o registro troca de
+    /// cliente.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn on_daemon_reconnected(
+        &self,
+        reconnected: impl Fn(&Arc<crate::daemon::client::DaemonClient>) + Send + Sync + 'static,
+    ) {
+        *self.reconnected.write() = Some(Box::new(reconnected));
+    }
+
+    /// S3b: daqui em diante a gravação no registro do daemon sai numa
+    /// thread própria, e o comando de layout volta (e emite o layout) sem
+    /// esperar a resposta do daemon. A ordem e as regras são as do
+    /// [`Self::flush`] (uma gravação por vez, a fila, o rebase, os avisos):
+    /// cada pedido acorda a thread, que grava a fila inteira de uma vez.
+    /// `changed`: a gravação mudou a tela (a `Change` recusada desfeita, a
+    /// mudança de fora trazida no rebase) — quem chama emite o layout.
+    /// Acaba quando o `LayoutManager` some.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn write_in_background(self: &Arc<Self>, changed: impl Fn() + Send + 'static) {
+        self.background.writes.lock().on = true;
+        let me = Arc::downgrade(self);
+        let _ = std::thread::Builder::new()
+            .name("tyba-layout-registry-write".into())
+            .spawn(move || loop {
+                let Some(me) = me.upgrade() else {
+                    return;
+                };
+                let asked = {
+                    let mut writes = me.background.writes.lock();
+                    if writes.asked == writes.done {
+                        // Acorda de tempos em tempos para sair quando o
+                        // `LayoutManager` some.
+                        me.background
+                            .wake
+                            .wait_for(&mut writes, std::time::Duration::from_secs(1));
+                    }
+                    writes.asked
+                };
+                if asked != me.background.writes.lock().done {
+                    let before = me.registry.snapshot().0;
+                    me.flush_logged();
+                    if me.registry.snapshot().0 != before {
+                        changed();
+                    }
+                    let mut writes = me.background.writes.lock();
+                    writes.done = asked;
+                    me.background.wake.notify_all();
+                }
+            });
+    }
+
+    /// Grava agora o que ainda está à espera, esperando a gravação em curso
+    /// (o ⌘Q: a thread de segundo plano não sobrevive ao processo).
+    pub fn flush_now(&self) {
+        self.flush_logged();
+    }
+
+    /// Espera a thread de segundo plano gravar todos os pedidos feitos até
+    /// aqui (os testes).
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    fn wait_written(&self) {
+        let mut writes = self.background.writes.lock();
+        let asked = writes.asked;
+        while writes.done < asked {
+            self.background.wake.wait(&mut writes);
         }
     }
 
@@ -1254,6 +1357,12 @@ impl LayoutManager {
             Ok(got) => got,
             Err(WriteError::Down(_)) => {
                 daemon.reconnect()?;
+                // O daemon que serve agora também é o dos PTYs seguintes
+                // (S3b): sem isto o `PtyPool` seguia com o cliente do que
+                // caiu, e a aba nova nascia no app.
+                if let Some(reconnected) = self.reconnected.read().as_ref() {
+                    reconnected(&daemon.client());
+                }
                 daemon.reread().map_err(|e| e.to_string())?
             }
             Err(e) => return Err(e.to_string()),
@@ -1575,7 +1684,7 @@ impl LayoutManager {
             let saved = self.save_locked(&mut extras);
             (out, saved)
         };
-        self.flush_logged();
+        self.flush_soon();
         saved?;
         Ok(out)
     }
@@ -1646,7 +1755,7 @@ impl LayoutManager {
             let saved = self.save_locked(&mut extras);
             (out, saved)
         };
-        self.flush_logged();
+        self.flush_soon();
         saved?;
         Ok(out)
     }
@@ -1666,6 +1775,22 @@ impl LayoutManager {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn flush(&self) -> Result<(), LayoutError> {
         Ok(())
+    }
+
+    /// A gravação no daemon depois de uma mutação: com a thread de segundo
+    /// plano ligada (S3b), só o pedido — a mutação volta sem esperar o
+    /// daemon; sem ela, a gravação aqui mesmo.
+    fn flush_soon(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut writes = self.background.writes.lock();
+            if writes.on {
+                writes.asked += 1;
+                self.background.wake.notify_all();
+                return;
+            }
+        }
+        self.flush_logged();
     }
 
     /// A gravação no daemon depois de uma mutação: o erro não volta a quem
@@ -2998,6 +3123,10 @@ mod tests {
             known: RwLock::new(None),
             notice: RwLock::new(None),
             windows: Mutex::new(windows::Windows::default()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            background: Background::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            reconnected: RwLock::new(None),
         };
         let s0 = sid();
         assert!(matches!(

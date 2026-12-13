@@ -1736,6 +1736,67 @@ mod tests {
         );
     }
 
+    /// S3b: com a gravação em segundo plano, o comando de layout volta sem
+    /// esperar o daemon lento — e a mudança chega a ele depois.
+    #[test]
+    fn a_slow_daemon_never_holds_the_command() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        mgr.write_in_background(|| {});
+        *mgr.target.daemon().unwrap().slow.lock() = Duration::from_millis(1500);
+        let ws = mgr.state().workspaces[0].id;
+        let started = std::time::Instant::now();
+        mgr.rename_workspace(ws, "sem esperar").unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(mgr.state().workspaces[0].name, "sem esperar");
+        mgr.wait_written();
+        assert_eq!(
+            daemon.client().registry_get().unwrap().1.sessions[0].label,
+            "sem esperar"
+        );
+    }
+
+    /// S3b: uma rajada de mutações com a gravação em segundo plano — a
+    /// ordem vale (a última chega ao registro) e nenhuma se perde.
+    #[test]
+    fn background_writes_keep_the_order() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        mgr.write_in_background(|| {});
+        let ws = mgr.state().workspaces[0].id;
+        for i in 0..20 {
+            mgr.rename_workspace(ws, &format!("n{i}")).unwrap();
+        }
+        mgr.create_tab(Uuid::new_v4(), Some(ws)).unwrap();
+        mgr.wait_written();
+        let (_, got) = daemon.client().registry_get().unwrap();
+        assert_eq!(got.sessions[0].label, "n19");
+        assert_eq!(got.sessions[0].tabs.len(), 2);
+    }
+
+    /// S3b: na volta do daemon, quem pediu (o `PtyPool`) recebe a conexão
+    /// nova — os PTYs seguintes nascem no daemon que serve agora.
+    #[test]
+    fn a_daemon_that_comes_back_hands_over_the_new_client() {
+        let mut daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        mgr.reconnect_daemon_registry_with(daemon.reconnect());
+        let got: Arc<parking_lot::Mutex<Vec<Arc<DaemonClient>>>> = Arc::default();
+        let into = Arc::clone(&got);
+        mgr.on_daemon_reconnected(move |client| into.lock().push(Arc::clone(client)));
+        let old = mgr.target.daemon().unwrap().client();
+        daemon.die(&mgr);
+        assert!(mgr.recover_daemon_registry().is_err());
+        assert!(got.lock().is_empty());
+
+        daemon.come_back();
+        mgr.recover_daemon_registry().unwrap();
+        let got = got.lock();
+        assert_eq!(got.len(), 1);
+        assert!(!Arc::ptr_eq(&got[0], &old));
+        assert!(Arc::ptr_eq(&got[0], &mgr.target.daemon().unwrap().client()));
+    }
+
     /// S2b-2b: o daemon cai e volta (um processo novo, noutro socket) sem o
     /// registro mudar — a tela vence: o que ela mudou enquanto ele estava
     /// fora chega ao registro na volta.
