@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tyba_registry::{Layout, Registry, RegistryError};
 use uuid::Uuid;
@@ -15,6 +15,7 @@ pub mod screens;
 mod sqlite;
 mod target;
 mod view;
+mod windows;
 
 pub use tyba_registry::SplitKind;
 
@@ -780,6 +781,9 @@ pub struct LayoutManager {
     /// caiu, voltou com outro layout, a tela venceu uma disputa).
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     notice: RwLock<Option<Notice>>,
+    /// A sessão ativa de cada janela (S3). Tomado antes do lock do registro
+    /// (nunca o contrário) e nunca durante uma gravação.
+    windows: Mutex<windows::Windows>,
 }
 
 /// O evento com o aviso ao dono sobre o layout salvo no daemon (S2b-2b):
@@ -828,6 +832,7 @@ impl LayoutManager {
             extras: RwLock::new(Extras::default()),
             known: RwLock::new(None),
             notice: RwLock::new(None),
+            windows: Mutex::new(windows::Windows::default()),
         }
     }
 
@@ -1929,6 +1934,64 @@ impl LayoutManager {
         })
     }
 
+    /// A janela `label` ganhou foco: vira a da vez (S3) e o layout passa a
+    /// ter a sessão ativa dela. Devolve se o layout mudou (emitir).
+    pub fn window_focused(&self, label: &str) -> Result<bool, LayoutError> {
+        let target = {
+            let mut windows = self.windows.lock();
+            let (sessions, active) = self.sessions_and_active();
+            windows.sync(&sessions);
+            windows.focus(label, active)
+        };
+        match target {
+            Some(id) => self.activate_workspace(id).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// O dono escolheu a sessão `id` na janela `label` (a lateral): só essa
+    /// janela muda de sessão, e ela vira a da vez (S3).
+    pub fn activate_workspace_in(&self, label: &str, id: WorkspaceId) -> Result<(), LayoutError> {
+        {
+            let mut windows = self.windows.lock();
+            let (sessions, active) = self.sessions_and_active();
+            windows.sync(&sessions);
+            windows.focus(label, active);
+        }
+        self.activate_workspace(id)
+    }
+
+    /// A janela `label` fechou (S3).
+    pub fn window_closed(&self, label: &str) {
+        self.windows.lock().closed(label);
+    }
+
+    /// A sessão ativa da janela `label` em `state` (um estado lido agora):
+    /// a do layout para a janela da vez, a dela para as outras (S3).
+    pub fn active_for_window(&self, label: &str, state: &LayoutState) -> Option<WorkspaceId> {
+        let mut windows = self.windows.lock();
+        let sessions: Vec<WorkspaceId> = state.workspaces.iter().map(|w| w.id).collect();
+        windows.sync(&sessions);
+        windows.active_of(label, state.active_workspace)
+    }
+
+    /// O layout como a janela `label` o vê: o de todas, com a sessão ativa
+    /// dela (S3).
+    pub fn state_for_window(&self, label: &str) -> LayoutState {
+        let mut state = self.state();
+        state.active_workspace = self.active_for_window(label, &state);
+        state
+    }
+
+    fn sessions_and_active(&self) -> (Vec<WorkspaceId>, Option<WorkspaceId>) {
+        self.read(|layout| {
+            (
+                layout.sessions.iter().map(|s| s.id).collect(),
+                layout.active_session,
+            )
+        })
+    }
+
     pub fn activate_workspace(&self, id: WorkspaceId) -> Result<(), LayoutError> {
         self.mutate_as(
             |_| Some(tyba_registry::Change::ActivateSession { session: id }),
@@ -2873,6 +2936,7 @@ mod tests {
             extras: RwLock::new(Extras::default()),
             known: RwLock::new(None),
             notice: RwLock::new(None),
+            windows: Mutex::new(windows::Windows::default()),
         };
         let s0 = sid();
         assert!(matches!(
@@ -2891,6 +2955,81 @@ mod tests {
 
     fn sid() -> SessionId {
         Uuid::new_v4()
+    }
+
+    /// S3: duas janelas, cada uma com a sua sessão ativa. A lateral (a lista
+    /// de sessões) é a mesma nas duas; o layout guarda a da janela da vez.
+    #[test]
+    fn each_window_shows_its_own_active_session() {
+        let mgr = manager();
+        let a = mgr.create_workspace("a", None, sid()).unwrap();
+        let b = mgr.create_workspace("b", None, sid()).unwrap();
+        assert!(!mgr.window_focused("main").unwrap());
+        mgr.activate_workspace_in("main", a).unwrap();
+        // ⌘⇧N: a janela nova começa na sessão de quem a abriu…
+        assert_eq!(mgr.state_for_window("nova").active_workspace, Some(a));
+        assert!(!mgr.window_focused("nova").unwrap());
+        // …e escolhe outra só para ela.
+        mgr.activate_workspace_in("nova", b).unwrap();
+        assert_eq!(mgr.state_for_window("nova").active_workspace, Some(b));
+        assert_eq!(mgr.state_for_window("main").active_workspace, Some(a));
+        assert_eq!(mgr.state_for_window("main").workspaces.len(), 2);
+        // A volta do foco devolve ao layout a sessão da janela.
+        assert!(mgr.window_focused("main").unwrap());
+        assert_eq!(mgr.state().active_workspace, Some(a));
+        assert_eq!(mgr.state_for_window("nova").active_workspace, Some(b));
+        // A sessão criada na janela da vez é dela, não da outra.
+        let c = mgr.create_workspace("c", None, sid()).unwrap();
+        assert_eq!(mgr.state_for_window("main").active_workspace, Some(c));
+        assert_eq!(mgr.state_for_window("nova").active_workspace, Some(b));
+    }
+
+    /// S3: a sessão ativa de uma janela fechada em outra janela: a primeira
+    /// passa à vizinha; a da vez não muda.
+    #[test]
+    fn closing_the_active_session_of_another_window_moves_it_to_the_neighbor() {
+        let mgr = manager();
+        let a = mgr.create_workspace("a", None, sid()).unwrap();
+        let b = mgr.create_workspace("b", None, sid()).unwrap();
+        let c = mgr.create_workspace("c", None, sid()).unwrap();
+        mgr.activate_workspace_in("um", b).unwrap();
+        mgr.activate_workspace_in("dois", a).unwrap();
+        mgr.close_workspace(b).unwrap();
+        assert_eq!(mgr.state_for_window("um").active_workspace, Some(c));
+        assert_eq!(mgr.state_for_window("dois").active_workspace, Some(a));
+        // E a volta à janela "um" ativa a vizinha no layout.
+        assert!(mgr.window_focused("um").unwrap());
+        assert_eq!(mgr.state().active_workspace, Some(c));
+    }
+
+    /// S3: a janela da vez fecha a própria sessão ativa: a regra de sempre
+    /// (a vizinha), e a outra janela fica onde estava.
+    #[test]
+    fn closing_the_own_active_session_keeps_the_other_window() {
+        let mgr = manager();
+        let a = mgr.create_workspace("a", None, sid()).unwrap();
+        let b = mgr.create_workspace("b", None, sid()).unwrap();
+        mgr.activate_workspace_in("um", a).unwrap();
+        mgr.activate_workspace_in("dois", b).unwrap();
+        mgr.close_workspace(b).unwrap();
+        assert_eq!(mgr.state_for_window("dois").active_workspace, Some(a));
+        assert_eq!(mgr.state_for_window("um").active_workspace, Some(a));
+    }
+
+    /// S3: a janela que fecha é esquecida; a que ganha foco depois devolve a
+    /// sessão dela ao layout.
+    #[test]
+    fn a_closed_window_hands_over_to_the_next_focused() {
+        let mgr = manager();
+        let a = mgr.create_workspace("a", None, sid()).unwrap();
+        let b = mgr.create_workspace("b", None, sid()).unwrap();
+        mgr.activate_workspace_in("um", a).unwrap();
+        mgr.activate_workspace_in("dois", b).unwrap();
+        mgr.window_closed("dois");
+        assert!(mgr.window_focused("um").unwrap());
+        assert_eq!(mgr.state().active_workspace, Some(a));
+        // Um label reaproveitado nasce sem sessão própria.
+        assert_eq!(mgr.state_for_window("dois").active_workspace, Some(a));
     }
 
     /// Uma árvore em escada com `depth` níveis (a raiz é 1).

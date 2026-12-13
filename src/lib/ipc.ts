@@ -5,6 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ShellBoot } from "./loading";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
 import type { MenuSpec } from "./appMenu";
 import type { QueueState } from "./promptQueue";
@@ -2588,10 +2589,14 @@ export const onBootFailed = (
 ): Promise<UnlistenFn> =>
   listen<BootFailure>("app://boot-failed", (e) => handler(e.payload));
 
+/** Só o layout desta janela: o core manda a cada janela o dela, com a sessão
+ * ativa dela (S3). */
 export const onLayoutChanged = (
   handler: (state: LayoutState) => void,
 ): Promise<UnlistenFn> =>
-  listen<LayoutState>("layout://changed", (e) => handler(e.payload));
+  getCurrentWebviewWindow().listen<LayoutState>("layout://changed", (e) =>
+    handler(e.payload),
+  );
 
 export type SubagentStatus = "starting" | "running" | "done";
 
