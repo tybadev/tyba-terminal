@@ -1,8 +1,9 @@
 import { describe, expect, it } from "bun:test";
 
-import type { PaneNode } from "./ipc";
+import type { PaneNode, Workspace } from "./ipc";
 import {
   computeRects,
+  layoutLostSession,
   paneDragAlive,
   paneDropAt,
   zoomCapsule,
@@ -86,5 +87,24 @@ describe("paneDragAlive", () => {
   it("cancela se a origem sumiu ou a aba ficou com um pane só (zoom)", () => {
     expect(paneDragAlive("x", panes)).toBe(false);
     expect(paneDragAlive("b", zoomedLayout(computeRects(three), "b").panes)).toBe(false);
+  });
+});
+
+describe("layoutLostSession", () => {
+  const ws = (...roots: (PaneNode | null)[]): Workspace[] =>
+    [{ tabs: roots.map((root) => ({ root })) } as unknown as Workspace];
+
+  it("acusa a sessão que saiu de um pane (o × do pane, a SSH que acabou no Host)", () => {
+    expect(layoutLostSession(ws(three), ws(leaf("a")))).toBe(true);
+  });
+
+  it("não acusa nada quando só entrou sessão ou nada mudou", () => {
+    expect(layoutLostSession(ws(leaf("a")), ws(three))).toBe(false);
+    expect(layoutLostSession(ws(three), ws(three))).toBe(false);
+    expect(layoutLostSession(ws(null), ws(null))).toBe(false);
+  });
+
+  it("a sessão que mudou de aba não saiu do layout", () => {
+    expect(layoutLostSession(ws(leaf("a"), leaf("b")), ws(null, three))).toBe(false);
   });
 });

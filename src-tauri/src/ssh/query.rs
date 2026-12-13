@@ -393,11 +393,14 @@ fn git_argv<'a>(cwd: &'a str, sub: &[&'a str]) -> Vec<&'a str> {
     argv
 }
 
-/// Um canal por Host, vivo enquanto o app estiver de pé.
+/// Um canal por Host, vivo enquanto houver sessão SSH daquele Host.
 ///
 /// O cache é por Host e não por sessão de propósito: duas sessões do mesmo
 /// servidor perguntam a mesma coisa, e pagar dois `ssh` por resposta idêntica é
-/// o que a conexão multiplexada existe para evitar.
+/// o que a conexão multiplexada existe para evitar. Quando a última sessão do
+/// Host morre, o `SessionManager::dispose` chama [`HostQueries::forget_host`]:
+/// o `ssh -s sftp` do canal segurava o ControlMaster (`ControlPersist`) de pé
+/// sem sessão nenhuma. A próxima pergunta reconecta.
 #[derive(Default)]
 pub struct HostQueries {
     by_host: Mutex<HashMap<String, Arc<HostQuery>>>,
@@ -438,7 +441,7 @@ impl HostQueries {
     }
 
     /// Chamado de onde a sessão morre (`SessionManager::dispose`): o canal é
-    /// por Host e vive enquanto o app estiver de pé, então o que é por sessão
+    /// por Host e sobrevive às outras sessões dele, então o que é por sessão
     /// precisa sair explicitamente.
     pub fn forget_session(&self, session: uuid::Uuid) {
         for q in self.by_host.lock().values() {
@@ -450,6 +453,11 @@ impl HostQueries {
     #[cfg(test)]
     pub(crate) fn track_for_test(&self, host_id: &str, query: Arc<HostQuery>) {
         self.by_host.lock().insert(host_id.to_string(), query);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_host(&self, host_id: &str) -> bool {
+        self.by_host.lock().contains_key(host_id)
     }
 }
 
