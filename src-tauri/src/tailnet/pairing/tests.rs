@@ -54,8 +54,19 @@ fn key(n: u8) -> PublicKey {
     PublicKey([n; 32])
 }
 
+/// Reabrir logo depois de soltar pode dar `busy` por um instante: um
+/// `fork` de outro teste (PTY, git) herda o fd da trava até o `exec` (o
+/// `CLOEXEC` só fecha no `exec`), e o `flock` vai junto com ele.
 fn open(b: &Path) -> Pairings {
-    Pairings::open(true, b).unwrap()
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match Pairings::open(true, b) {
+            Err(e) if e == "busy" && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            r => return r.unwrap(),
+        }
+    }
 }
 
 // --- WhoIs -------------------------------------------------------------------
@@ -245,8 +256,12 @@ fn admit_records_last_use_and_refuses_unknown() {
     let b = base();
     let s = open(b.path());
     s.pair(&key(1), &verified("nPEER")).unwrap();
-    assert!(s.admit(&key(2), &verified("nPEER"), || {}).is_err());
-    let live = s.admit(&key(1), &verified("nPEER"), || {}).unwrap();
+    assert!(s
+        .admit(&key(2), &verified("nPEER"), usize::MAX, || {})
+        .is_err());
+    let live = s
+        .admit(&key(1), &verified("nPEER"), usize::MAX, || {})
+        .unwrap();
     assert_eq!(s.live_count(&key(1)), 1);
     drop(s);
     let s = {
@@ -264,7 +279,7 @@ fn live_conn(s: &Pairings, k: &PublicKey, node: &str) -> (Live, std::thread::Joi
     let (ours, theirs) = UnixStream::pair().unwrap();
     let closer = ours.try_clone().unwrap();
     let live = s
-        .admit(k, &verified(node), move || {
+        .admit(k, &verified(node), usize::MAX, move || {
             let _ = closer.shutdown(std::net::Shutdown::Both);
         })
         .unwrap();
@@ -296,7 +311,9 @@ fn revoke_drops_live_connections_at_once_and_persists() {
     assert_eq!(s.live_count(&key(1)), 0);
     assert_eq!(s.live_count(&key(2)), 1);
     assert!(!s.authorize(&key(1), &verified("nPEER")));
-    assert!(s.admit(&key(1), &verified("nPEER"), || {}).is_err());
+    assert!(s
+        .admit(&key(1), &verified("nPEER"), usize::MAX, || {})
+        .is_err());
     assert_eq!(s.revoke(&key(1)), Ok(false));
 
     assert_eq!(s.revoke(&key(2)), Ok(true));
@@ -432,7 +449,7 @@ fn save_has_the_same_caps_as_load() {
     big.name = Some("x".repeat(MAX_FILE as usize));
     let dir = super::super::statedir::private_dir(b.path(), &DIR).unwrap();
     let before = std::fs::read(file(b.path())).unwrap();
-    assert_eq!(save(&dir, &[big]), Err("pairings_full".into()));
+    assert_eq!(save(&dir, None, &[big]), Err("pairings_full".into()));
     assert_eq!(std::fs::read(file(b.path())).unwrap(), before);
 }
 
@@ -481,9 +498,81 @@ fn a_live_connection_does_not_hold_the_lock() {
     let b = base();
     let s = open(b.path());
     s.pair(&key(1), &verified("nPEER")).unwrap();
-    let live = s.admit(&key(1), &verified("nPEER"), || {}).unwrap();
+    let live = s
+        .admit(&key(1), &verified("nPEER"), usize::MAX, || {})
+        .unwrap();
     drop(s);
     let again = open(b.path());
     assert_eq!(again.live_count(&key(1)), 0);
     drop(live);
+}
+
+// --- T5: teto por aparelho, "último uso" e o nó deste lado -------------------
+
+#[test]
+fn admit_refuses_above_the_per_device_cap_and_frees_the_slot_on_drop() {
+    let b = base();
+    let s = open(b.path());
+    s.pair(&key(1), &verified("nPEER")).unwrap();
+    s.pair(&key(2), &verified("nOTHER")).unwrap();
+    let a = s.admit(&key(1), &verified("nPEER"), 2, || {}).unwrap();
+    let _b = s.admit(&key(1), &verified("nPEER"), 2, || {}).unwrap();
+    assert_eq!(
+        s.admit(&key(1), &verified("nPEER"), 2, || {}).err(),
+        Some("too_many".into())
+    );
+    // O teto é por aparelho.
+    let _c = s.admit(&key(2), &verified("nOTHER"), 2, || {}).unwrap();
+    drop(a);
+    assert!(s.admit(&key(1), &verified("nPEER"), 2, || {}).is_ok());
+}
+
+#[test]
+fn last_use_is_written_at_most_once_per_interval() {
+    let b = base();
+    let s = open(b.path());
+    s.pair(&key(1), &verified("nPEER")).unwrap();
+    let _first = s
+        .admit(&key(1), &verified("nPEER"), usize::MAX, || {})
+        .unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let ino = || std::fs::metadata(file(b.path())).unwrap().ino();
+    let written = ino();
+    let text = std::fs::read_to_string(file(b.path())).unwrap();
+    assert!(!text.contains("\"last_used_at\": null"), "{text}");
+    // A escrita é atômica (arquivo novo a cada gravação): o mesmo inode
+    // prova que nada foi gravado.
+    for _ in 0..5 {
+        let _l = s
+            .admit(&key(1), &verified("nPEER"), usize::MAX, || {})
+            .unwrap();
+    }
+    assert_eq!(ino(), written);
+}
+
+#[test]
+fn bind_node_keeps_the_first_and_a_new_node_requires_repairing() {
+    let b = base();
+    let s = open(b.path());
+    s.pair(&key(1), &verified("nPEER")).unwrap();
+    assert_eq!(s.bind_node("nSELF"), Ok(false));
+    assert_eq!(s.bind_node("nSELF"), Ok(false));
+    assert!(s.authorize(&key(1), &verified("nPEER")));
+    drop(s);
+    let s = open(b.path());
+    // Gravado: reaberto, o mesmo nó não muda nada.
+    assert_eq!(s.bind_node("nSELF"), Ok(false));
+    assert!(s.authorize(&key(1), &verified("nPEER")));
+
+    let (live, reader) = live_conn(&s, &key(1), "nPEER");
+    assert_eq!(s.bind_node("nNEW"), Ok(true));
+    assert!(live.revoked());
+    reader.join().unwrap();
+    assert!(!s.authorize(&key(1), &verified("nPEER")));
+    assert!(s.list()[0].needs_repair);
+    drop(s);
+    let s = open(b.path());
+    assert!(s.list()[0].needs_repair);
+    assert_eq!(s.bind_node("nNEW"), Ok(false));
+    assert_eq!(s.bind_node(""), Err("node_invalid".into()));
 }

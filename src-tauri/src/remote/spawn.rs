@@ -99,6 +99,25 @@ fn spawn_with(
         return Err(SpawnRefused::Hooks);
     }
     let agent = agent_env(hooks_home, daemon)?;
+    guarded_spawn(passwd, id, prompt_mode, agent, |base| {
+        hooks(base, hooks_home)
+    })
+}
+
+/// O spawn montado do lado de quem serve, sem nada de quem pede: o env
+/// mínimo da decisão 9 (a allowlist, o passwd e `extra`), o `core.hooksPath`
+/// do guarda-corpo posto por `hooks`, e o script que confere o `pre-push` na
+/// pasta do env antes de abrir o shell de login (sem `pre-push`, não há
+/// sessão; decisão 10). Do R2 (`extra` = o agente de lá) e do portão do
+/// tailnet (T5, `extra` vazio e a pasta de hooks deste app).
+pub(crate) fn guarded_spawn(
+    passwd: &RemotePasswd,
+    id: SessionId,
+    prompt_mode: bool,
+    extra: Vec<(String, String)>,
+    hooks: impl FnOnce(Vec<(String, String)>) -> Option<Vec<(String, String)>>,
+) -> Result<RemoteSpawn, SpawnRefused> {
+    check(passwd)?;
     let base = [
         ("HOME", passwd.home.as_str()),
         ("USER", passwd.user.as_str()),
@@ -114,9 +133,9 @@ fn spawn_with(
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .chain([("TYBA_SESSION_ID".to_string(), id.to_string())])
-    .chain(agent)
+    .chain(extra)
     .collect();
-    let env = hooks(base, hooks_home).ok_or(SpawnRefused::Hooks)?;
+    let env = hooks(base).ok_or(SpawnRefused::Hooks)?;
     // Qual `GIT_CONFIG_VALUE_<n>` é o `core.hooksPath` que acabou de entrar.
     let slot = env
         .iter()

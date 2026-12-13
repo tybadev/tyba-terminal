@@ -34,8 +34,11 @@
 //!   Bate chave do aparelho + `StableNodeID` + login com um pareamento válido.
 //! - [`Pairings::admit`] o T5 chama só depois de `accept` voltar `Ok`: confere
 //!   de novo (sob a mesma trava da revogação, então uma revogação entre o
-//!   `authorize` e o `admit` não deixa a conexão passar), registra a conexão
-//!   viva com o seu fechador e grava o "último uso".
+//!   `authorize` e o `admit` não deixa a conexão passar), aplica o teto de
+//!   conexões vivas do aparelho, registra a conexão viva com o seu fechador e
+//!   anota o "último uso". O "último uso" vai ao disco no máximo a cada
+//!   [`LAST_USED_EVERY`] por aparelho: o cliente abre uma conexão por PTY, e
+//!   gravar a cada uma, sob a trava da revogação, a seguraria a cada aba.
 //!
 //! ## Revogação e logout
 //! - [`Pairings::revoke`] tira o pareamento e chama, na hora, o fechador de
@@ -49,6 +52,10 @@
 //!   toda conexão viva cai. Gravação que falha como na revogação: nada muda
 //!   na lista, as conexões caem. **Expiração da chave não chama nada:** o login
 //!   renovado mantém o `StableNodeID` e o pareamento.
+//! - [`Pairings::bind_node`] (decisão 8): o arquivo guarda o `StableNodeID`
+//!   deste nó. Se o nó volta com outro (logout fora do app, nó removido no
+//!   console e recriado), é como o logout: todos `needs_repair`, conexões
+//!   caem. O portão (T5) só aceita depois de ligar o nó atual.
 //!
 //! Atrás da flag `[experimental] tailnet`: sem ela, [`Pairings::open`] recusa
 //! sem tocar em disco.
@@ -78,6 +85,8 @@ pub const MAX_FILE: u64 = 1 << 20;
 /// Teto de aparelhos pareados, na leitura e na escrita.
 pub const MAX_DEVICES: usize = 64;
 const FORMAT_VERSION: u32 = 1;
+/// Segundos entre duas gravações do "último uso" de um aparelho.
+pub const LAST_USED_EVERY: i64 = 300;
 
 // --- WhoIs -------------------------------------------------------------------
 
@@ -228,6 +237,9 @@ mod hex_key {
 #[serde(deny_unknown_fields)]
 struct FileFormat {
     version: u32,
+    /// O `StableNodeID` deste nó quando os pareamentos valiam (decisão 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
     devices: Vec<Device>,
 }
 
@@ -255,6 +267,9 @@ struct LiveConn {
 }
 
 struct Inner {
+    node: Option<String>,
+    /// O "último uso" que está no disco, por aparelho (para [`LAST_USED_EVERY`]).
+    saved_use: std::collections::HashMap<PublicKey, i64>,
     devices: Vec<Device>,
     live: Vec<LiveConn>,
     next_id: u64,
@@ -318,8 +333,8 @@ impl Pairings {
         }
         let dir = super::statedir::private_dir(base, &DIR)?;
         let lock = super::statedir::lock_file(&dir, LOCK_FILE)?;
-        let devices = load(&dir)?;
-        Ok(Pairings::with(dir, lock, devices))
+        let (node, devices) = load(&dir)?;
+        Ok(Pairings::with(dir, lock, node, devices))
     }
 
     /// A saída de um arquivo que [`Pairings::open`] recusa (`pairings_*`):
@@ -342,15 +357,21 @@ impl Pairings {
             Err(_) => return Err("pairings_file".into()),
         }
         let _ = rfs::fsync(&dir);
-        Ok(Pairings::with(dir, lock, Vec::new()))
+        Ok(Pairings::with(dir, lock, None, Vec::new()))
     }
 
-    fn with(dir: OwnedFd, lock: OwnedFd, devices: Vec<Device>) -> Pairings {
+    fn with(dir: OwnedFd, lock: OwnedFd, node: Option<String>, devices: Vec<Device>) -> Pairings {
+        let saved_use = devices
+            .iter()
+            .filter_map(|d| d.last_used_at.map(|t| (d.device_pubkey, t)))
+            .collect();
         Pairings {
             shared: Arc::new(Shared {
                 dir,
                 _lock: lock,
                 inner: Mutex::new(Inner {
+                    node,
+                    saved_use,
                     devices,
                     live: Vec::new(),
                     next_id: 0,
@@ -372,22 +393,35 @@ impl Pairings {
             .any(|d| d.matches(key, peer))
     }
 
-    /// Depois de `accept` `Ok`: confere de novo, registra a conexão viva com o
-    /// fechador (chamado na revogação) e grava o "último uso". O "último uso"
-    /// é metadado: se a gravação falha, a conexão segue e a data fica só na
-    /// memória até a próxima gravação.
+    /// Depois de `accept` `Ok`: confere de novo, recusa acima de `max_live`
+    /// conexões vivas do aparelho (`too_many`), registra a conexão viva com o
+    /// fechador (chamado na revogação) e anota o "último uso". O "último uso"
+    /// é metadado: vai ao disco no máximo a cada [`LAST_USED_EVERY`]; se a
+    /// gravação falha, a conexão segue e a data fica só na memória até a
+    /// próxima gravação.
     pub fn admit(
         &self,
         key: &PublicKey,
         peer: &VerifiedPeer,
+        max_live: usize,
         close: impl Fn() + Send + Sync + 'static,
     ) -> Result<Live, String> {
         let mut inner = self.shared.inner();
         let Some(i) = inner.devices.iter().position(|d| d.matches(key, peer)) else {
             return Err("unauthorized".into());
         };
-        inner.devices[i].last_used_at = Some(now());
-        let _ = save(&self.shared.dir, &inner.devices);
+        if inner.live.iter().filter(|c| c.key == *key).count() >= max_live {
+            return Err("too_many".into());
+        }
+        let t = now();
+        inner.devices[i].last_used_at = Some(t);
+        let stale = inner
+            .saved_use
+            .get(key)
+            .is_none_or(|s| t.saturating_sub(*s) >= LAST_USED_EVERY);
+        if stale && save(&self.shared.dir, inner.node.as_deref(), &inner.devices).is_ok() {
+            inner.saved_use.insert(*key, t);
+        }
         let id = inner.next_id;
         inner.next_id += 1;
         let revoked = Arc::new(AtomicBool::new(false));
@@ -402,6 +436,40 @@ impl Pairings {
             revoked,
             shared: Arc::downgrade(&self.shared),
         })
+    }
+
+    /// Liga a lista ao `StableNodeID` deste nó (decisão 8). O primeiro fica
+    /// gravado; outro depois dele é um nó novo: todos passam a
+    /// `needs_repair`, toda conexão viva cai e `Ok(true)` diz que houve troca.
+    /// Gravação que falha: a lista não muda (e o portão não aceita), mas na
+    /// troca as conexões caem do mesmo jeito.
+    pub fn bind_node(&self, node: &str) -> Result<bool, String> {
+        if !node_id_ok(node) {
+            return Err("node_invalid".into());
+        }
+        let mut inner = self.shared.inner();
+        match inner.node.as_deref() {
+            Some(n) if n == node => return Ok(false),
+            None => {
+                save(&self.shared.dir, Some(node), &inner.devices)?;
+                inner.node = Some(node.to_string());
+                return Ok(false);
+            }
+            Some(_) => {}
+        }
+        let mut next = inner.devices.clone();
+        for d in &mut next {
+            d.needs_repair = true;
+        }
+        let saved = save(&self.shared.dir, Some(node), &next);
+        if saved.is_ok() {
+            inner.devices = next;
+            inner.node = Some(node.to_string());
+        }
+        let conns = take_live(&mut inner, |_| true);
+        drop(inner);
+        close_all(conns);
+        saved.map(|()| true)
     }
 
     /// Grava o pareamento confirmado dos dois lados. Substitui o que houver
@@ -437,7 +505,7 @@ impl Pairings {
             .cloned()
             .collect();
         next.push(device.clone());
-        save(&self.shared.dir, &next)?;
+        save(&self.shared.dir, inner.node.as_deref(), &next)?;
         inner.devices = next;
         let drop_conns = take_live(&mut inner, |c| old.contains(&c.key));
         drop(inner);
@@ -459,7 +527,7 @@ impl Pairings {
             .collect();
         let found = next.len() != inner.devices.len();
         let saved = if found {
-            save(&self.shared.dir, &next)
+            save(&self.shared.dir, inner.node.as_deref(), &next)
         } else {
             Ok(())
         };
@@ -481,7 +549,7 @@ impl Pairings {
         for d in &mut next {
             d.needs_repair = true;
         }
-        let saved = save(&self.shared.dir, &next);
+        let saved = save(&self.shared.dir, inner.node.as_deref(), &next);
         if saved.is_ok() {
             inner.devices = next;
         }
@@ -510,11 +578,11 @@ fn take_live(inner: &mut Inner, pick: impl Fn(&LiveConn) -> bool) -> Vec<LiveCon
 
 /// Lê a lista. Sem arquivo → vazia. Qualquer outra coisa fora do esperado é
 /// erro, e o arquivo fica como está.
-fn load(dir: &OwnedFd) -> Result<Vec<Device>, String> {
+fn load(dir: &OwnedFd) -> Result<(Option<String>, Vec<Device>), String> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = match rfs::openat(dir, FILE, flags, Mode::empty()) {
         Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
+        Err(rustix::io::Errno::NOENT) => return Ok((None, Vec::new())),
         // ELOOP: o arquivo é um link.
         Err(_) => return Err("pairings_file".into()),
     };
@@ -547,18 +615,22 @@ fn load(dir: &OwnedFd) -> Result<Vec<Device>, String> {
             return Err("pairings_corrupt".into());
         }
     }
-    Ok(parsed.devices)
+    if parsed.node.as_deref().is_some_and(|n| !node_id_ok(n)) {
+        return Err("pairings_corrupt".into());
+    }
+    Ok((parsed.node, parsed.devices))
 }
 
 /// Escrita atômica: temporário único (`O_EXCL`, `0600`, `fsync`) e
 /// `renameat` por cima do final, depois `fsync` da pasta. Recusa, antes de
 /// escrever, o que a leitura recusaria por tamanho (`pairings_full`).
-fn save(dir: &OwnedFd, devices: &[Device]) -> Result<(), String> {
+fn save(dir: &OwnedFd, node: Option<&str>, devices: &[Device]) -> Result<(), String> {
     if devices.len() > MAX_DEVICES {
         return Err("pairings_full".into());
     }
     let body = serde_json::to_vec_pretty(&FileFormat {
         version: FORMAT_VERSION,
+        node: node.map(str::to_string),
         devices: devices.to_vec(),
     })
     .map_err(|_| "pairings_file".to_string())?;

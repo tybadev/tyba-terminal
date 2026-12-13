@@ -158,10 +158,10 @@ impl Drop for Entered<'_> {
 }
 
 /// A conexão durante o handshake: cada leitura tem só o que falta até o
-/// prazo absoluto.
-struct Until<'a, C: Conn> {
-    conn: &'a mut C,
-    deadline: Instant,
+/// prazo absoluto. O portão (T5) usa o mesmo no IK.
+pub(in crate::tailnet) struct Until<'a, C: Conn> {
+    pub conn: &'a mut C,
+    pub deadline: Instant,
 }
 
 impl<C: Conn> Read for Until<'_, C> {

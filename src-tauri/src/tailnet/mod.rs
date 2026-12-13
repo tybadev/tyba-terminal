@@ -1,7 +1,8 @@
 //! Tailscale embutido, bloco T2: o ciclo do nó no core. Sobe o `tyba-tailnet`
 //! (o cano em Go, `src-tauri/tailnet/`) conferido por hash, fala o protocolo v1
 //! com ele e mantém o estado `Off`/`Starting`/`NeedsLogin`/`NeedsApproval`/`Running`/`Failed`.
-//! Sem tela (T7) e sem portão (T5): toda conexão `incoming` é recusada aqui.
+//! Sem tela (T7). Cada conexão `incoming` vai ao portão ([`gate`], T5) que
+//! [`Options::incoming`] trouxer; sem ele, é recusada aqui.
 //!
 //! Atrás da flag `[experimental] tailnet`, desligada por padrão: sem ela,
 //! [`Node::start`] fica em `Off` e não toca em disco nem em processo.
@@ -10,6 +11,8 @@
 //! `Failed("unsupported")`: o canal é socketpair com `SCM_RIGHTS`, que lá não
 //! existe (e o Windows ficou fora do primeiro corte, decisão de 2026-12-10).
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod gate;
 pub mod identity;
 pub mod noise;
 #[cfg(unix)]
@@ -51,7 +54,16 @@ pub struct Options {
     pub base: PathBuf,
     /// Um rótulo DNS em minúsculas (o auxiliar recusa outro formato).
     pub hostname: String,
+    /// Quem atende cada conexão que chega (o portão, [`gate::Gate::handler`]).
+    /// `None`: toda conexão é recusada ([`refuse_incoming`]).
+    #[cfg(unix)]
+    pub incoming: Option<Incoming>,
 }
+
+/// Recebe o WhoIs e o fd de cada conexão que chega. Roda na thread que lê o
+/// canal do auxiliar: não pode bloquear.
+#[cfg(unix)]
+pub type Incoming = Arc<dyn Fn(PeerInfo, std::os::fd::OwnedFd) + Send + Sync>;
 
 type OnChange = Arc<dyn Fn(&NodeState) + Send + Sync>;
 
@@ -125,12 +137,14 @@ impl Node {
         #[cfg(unix)]
         {
             let base = opts.base.clone();
+            let incoming = opts.incoming.clone();
             let open: Opener = Box::new(move |register| {
                 Session::open(
                     helper::bundled_path().as_deref(),
                     helper::expected(),
                     &base,
                     register,
+                    incoming,
                 )
             });
             Self::launch(opts, Arc::new(on_change), open, POLL)
@@ -240,8 +254,8 @@ impl Drop for Node {
     }
 }
 
-/// T2: toda conexão que chega é recusada (o descritor fecha aqui, e o
-/// auxiliar fecha a conexão do tailnet inteira). Autorizar é do portão (T5).
+/// Sem portão: toda conexão que chega é recusada (o descritor fecha aqui, e
+/// o auxiliar fecha a conexão do tailnet inteira). Autorizar é do portão (T5).
 #[cfg(unix)]
 pub fn refuse_incoming(_peer: PeerInfo, fd: std::os::fd::OwnedFd) {
     drop(fd);
@@ -262,7 +276,7 @@ mod session {
     use super::helper::{self, Helper};
     use super::proto::{self, RawStatus, Response};
     use super::statedir::{self, StateDir};
-    use super::{refuse_incoming, PeerInfo};
+    use super::{refuse_incoming, Incoming, PeerInfo};
 
     const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
     /// O auxiliar tem 5 s para o `status` dele; folga para o canal.
@@ -318,12 +332,13 @@ mod session {
             expected: Option<[u8; 32]>,
             base: &Path,
             register: &dyn Fn(&Arc<Client>),
+            incoming: Option<Incoming>,
         ) -> Result<Session, String> {
             let binary = binary.ok_or("missing")?;
             helper::verify(binary, expected)?;
             let dir = statedir::prepare(base)?;
             let (helper, stream) = helper::spawn(binary, dir.path())?;
-            Self::attach(helper, stream, dir, register)
+            Self::attach(helper, stream, dir, register, incoming)
         }
 
         pub(super) fn attach(
@@ -331,12 +346,19 @@ mod session {
             stream: std::os::unix::net::UnixStream,
             dir: StateDir,
             register: &dyn Fn(&Arc<Client>),
+            incoming: Option<Incoming>,
         ) -> Result<Session, String> {
             let killer = helper.killer();
             let (tx, closed) = mpsc::channel();
             let client = Client::start(
                 stream,
-                |event, fd: OwnedFd| refuse_incoming(PeerInfo::from_raw(&event.peer), fd),
+                move |event, fd: OwnedFd| {
+                    let peer = PeerInfo::from_raw(&event.peer);
+                    match &incoming {
+                        Some(gate) => gate(peer, fd),
+                        None => refuse_incoming(peer, fd),
+                    }
+                },
                 move |why| {
                     if matches!(why, Closed::Fatal(_)) {
                         killer.kill();
