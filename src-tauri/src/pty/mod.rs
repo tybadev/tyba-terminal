@@ -24,6 +24,7 @@ mod holdback;
 mod host_tests;
 mod observe;
 mod pane_cwd;
+pub(crate) use pane_cwd::offers_process_cwd;
 pub(crate) use tyba_ptyd::session_kill;
 pub mod tmux_control;
 
@@ -194,8 +195,9 @@ struct ScreenState {
     last_exit_code: Option<i32>,
     /// A pasta que o pane mostra — ver [`pane_cwd`]. Fica aqui para o pool
     /// (leitura do processo do agente) e a thread leitora (`OSC 7`) filtrarem
-    /// contra o mesmo estado.
-    pane_cwd: pane_cwd::PaneCwd,
+    /// contra o mesmo estado. Trava própria, e o `emit` sai sob ela: os dois
+    /// lados emitem na ordem em que gravaram. Quem a segura não toma outra.
+    pane_cwd: Arc<Mutex<pane_cwd::PaneCwd>>,
 }
 
 impl ScreenState {
@@ -211,7 +213,7 @@ impl ScreenState {
             command: SessionCommandPayload::default(),
             prompt_ready: false,
             last_exit_code: None,
-            pane_cwd: pane_cwd::PaneCwd::default(),
+            pane_cwd: Arc::default(),
         }
     }
 
@@ -1590,9 +1592,9 @@ impl ProgramStatusLink {
 struct ActionSink<R: Runtime> {
     app: AppHandle<R>,
     session_id: PtyId,
-    /// Só para o filtro da pasta ([`ScreenState::pane_cwd`]): o lock é curto
-    /// e sai antes do `emit`.
-    screen: SharedScreen,
+    /// O filtro da pasta ([`ScreenState::pane_cwd`]); o `emit` sai sob a
+    /// trava dele.
+    pane_cwd: Arc<Mutex<pane_cwd::PaneCwd>>,
     command_event: String,
     cwd_event: String,
     prompt_mode_event: String,
@@ -1775,8 +1777,8 @@ impl<R: Runtime> ActionSink<R> {
                     );
                 }
                 capture::Action::Cwd(payload) => {
-                    let shown = self.screen.lock().pane_cwd.offer(payload);
-                    if let Some(payload) = shown {
+                    let mut pane = self.pane_cwd.lock();
+                    if let Some(payload) = pane.offer(payload) {
                         let _ = self.app.emit(&self.cwd_event, payload);
                         let _ = self.app.emit(EVENT_CWD_CHANGED, self.session_id);
                     }
@@ -2831,7 +2833,7 @@ impl PtyPool {
                 let sink = ActionSink {
                     app: app.clone(),
                     session_id,
-                    screen: Arc::clone(&reader_screen),
+                    pane_cwd: Arc::clone(&reader_screen.lock().pane_cwd),
                     command_event,
                     cwd_event,
                     prompt_mode_event,
@@ -3463,38 +3465,38 @@ impl PtyPool {
         Some(continuing)
     }
 
-    /// O estado do comando da sessão — o mesmo do `session://command`. Ver
-    /// [`ScreenState::command`].
     /// A pasta que o pane `id` mostra agora; `None` sem leitura ainda.
     pub fn shown_cwd(&self, id: PtyId) -> Option<SessionCwdPayload> {
-        let screen = self.screen_of(id)?;
-        let shown = screen.lock().pane_cwd.shown().cloned();
+        let pane = Arc::clone(&self.screen_of(id)?.lock().pane_cwd);
+        let shown = pane.lock().shown().cloned();
         shown
     }
 
-    /// A pasta real do processo em primeiro plano do pane (o agente, ou o
-    /// shell). Passa pela régua do `OSC 7` e pelo mesmo filtro; emite os
-    /// mesmos eventos do `OSC 7` só quando o que o pane mostra muda.
+    /// A pasta real do agente recém-detectado (fallback: o shell). Passa pela
+    /// régua do `OSC 7` e pelo filtro por canônico; emite os mesmos eventos
+    /// do `OSC 7`, sob a trava do filtro, só quando o que o pane mostra muda.
     pub fn offer_process_cwd<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         id: PtyId,
         dir: &std::path::Path,
     ) {
-        let Some(dir) = dir.to_str().and_then(crate::status::display_cwd) else {
+        let Some(payload) = pane_cwd::process_payload(dir) else {
             return;
         };
         let Some(screen) = self.screen_of(id) else {
             return;
         };
-        let payload = SessionCwdPayload::of(&dir);
-        let shown = screen.lock().pane_cwd.offer(payload);
-        if let Some(payload) = shown {
+        let pane = Arc::clone(&screen.lock().pane_cwd);
+        let mut pane = pane.lock();
+        if let Some(payload) = pane.offer_process(payload) {
             let _ = app.emit(&format!("session://cwd/{id}"), payload);
             let _ = app.emit(EVENT_CWD_CHANGED, id);
         }
     }
 
+    /// O estado do comando da sessão — o mesmo do `session://command`. Ver
+    /// [`ScreenState::command`].
     pub fn command_state(&self, id: PtyId) -> Option<SessionCommandPayload> {
         let screen = self.screen_of(id)?;
         let command = screen.lock().command.clone();
@@ -5832,7 +5834,7 @@ mod ephemeral_tests {
         ActionSink {
             app: app.clone(),
             session_id: PtyId::new_v4(),
-            screen: std::sync::Arc::new(parking_lot::Mutex::new(super::ScreenState::new(24, 80))),
+            pane_cwd: std::sync::Arc::default(),
             command_event: "c".into(),
             cwd_event: "w".into(),
             prompt_mode_event: "p".into(),
@@ -5859,6 +5861,41 @@ mod ephemeral_tests {
         sink.run(actions, 80, 24);
         sink.checkpoint(&machine, 80, 24);
         PERSISTED.with(|log| std::mem::take(&mut *log.borrow_mut()))
+    }
+
+    /// O `OSC 7` sai a cada prompt; quem segura a repetição é o `PaneCwd`.
+    /// O mesmo prompt de novo não vira IPC (`session://cwd/<id>`) nem cutuca o
+    /// `reconcile_repo_watchers` (que escuta o `EVENT_CWD_CHANGED`).
+    #[test]
+    fn o_osc7_repetido_nao_vira_ipc_nem_reconcile() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        let sink = sink(app.handle(), false);
+        let count = |event: &str| {
+            let n = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&n);
+            app.listen_any(event, move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+            });
+            n
+        };
+        let ipc = count("w");
+        let reconcile = count(super::EVENT_CWD_CHANGED);
+        let mut machine = capture::CaptureMachine::new("s".into());
+        machine.on_chunk(b"\x1b]633;P;tyba-prompt=1\x07", 1_000, false);
+        let mut prompt = |dir: &str, at: i64| {
+            let osc7 = format!("\x1b]7;file://host{dir}\x07");
+            let actions = machine.on_chunk(osc7.as_bytes(), at, false);
+            assert!(actions.iter().any(|a| matches!(a, capture::Action::Cwd(_))));
+            sink.run(actions, 80, 24);
+            (ipc.load(Ordering::SeqCst), reconcile.load(Ordering::SeqCst))
+        };
+        assert_eq!(prompt("/repos/api", 2_000), (1, 1));
+        assert_eq!(prompt("/repos/api", 3_000), (1, 1));
+        assert_eq!(prompt("/repos/api", 4_000), (1, 1));
+        assert_eq!(prompt("/repos/web", 5_000), (2, 2));
     }
 
     #[test]
