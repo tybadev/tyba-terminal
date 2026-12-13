@@ -10,6 +10,8 @@
 //! `Failed("unsupported")`: o canal é socketpair com `SCM_RIGHTS`, que lá não
 //! existe (e o Windows ficou fora do primeiro corte, decisão de 2026-12-10).
 
+pub mod identity;
+pub mod noise;
 pub mod proto;
 pub mod state;
 
