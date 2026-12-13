@@ -5007,6 +5007,22 @@ impl Store {
         )?)
     }
 
+    /// Testes: a gravação da chave de configuração `key` passa a falhar (o
+    /// resto do banco segue gravando).
+    #[cfg(test)]
+    pub(crate) fn fail_setting_writes_for_test(&self, key: &str) {
+        let key = key.replace('\'', "''");
+        self.conn
+            .lock()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_setting_insert BEFORE INSERT ON settings
+                     WHEN NEW.key = '{key}' BEGIN SELECT RAISE(ABORT, 'teste'); END;
+                 CREATE TRIGGER fail_setting_update BEFORE UPDATE ON settings
+                     WHEN NEW.key = '{key}' BEGIN SELECT RAISE(ABORT, 'teste'); END;"
+            ))
+            .unwrap();
+    }
+
     /// Grava um grafo ilegível, para o teste do banco que falha na leitura.
     #[cfg(test)]
     pub(crate) fn corrupt_orbit_graph_for_test(&self, id: &str) {

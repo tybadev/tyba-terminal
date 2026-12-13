@@ -5,8 +5,10 @@
 //!
 //! - **A redação completa é do app.** O que chega ao `save` já passou pela
 //!   redação do [`tyba_registry::Registry`] do app (`session::redact`: os
-//!   literais do Orbit, as impressões dos segredos de snippet e os padrões).
-//!   O daemon só conhece os padrões; nada que ele não saiba redigir sai daqui.
+//!   literais do Orbit já carregados nesta execução, as impressões dos
+//!   segredos de snippet e os padrões). O daemon só conhece os padrões. A
+//!   migração do boot sai antes do `secret::fill`/`restore_on_boot`, então
+//!   ela não tem os literais do Orbit: requisito da S4/S6.
 //! - **Migração só no daemon local.** Com o registro nunca gravado, a
 //!   primeira gravação do boot é a migração (`Replace` com `migrate`), com o
 //!   layout que o boot leu do SQLite. O cliente recusa `migrate` em conexão
@@ -239,7 +241,7 @@ mod tests {
     }
 
     fn boot(mgr: &LayoutManager, client: Arc<DaemonClient>, valid: &HashSet<Uuid>) {
-        let from = mgr.attach_daemon_registry(client).unwrap();
+        let from = mgr.attach_daemon_registry(client, true).unwrap();
         mgr.load_remapped_from(valid, &HashMap::new(), from);
     }
 
@@ -258,7 +260,10 @@ mod tests {
         let legacy = store.load_layout().unwrap();
 
         let mgr = manager(&store);
-        assert_eq!(mgr.attach_daemon_registry(daemon.client()).unwrap(), None);
+        assert_eq!(
+            mgr.attach_daemon_registry(daemon.client(), true).unwrap(),
+            None
+        );
         mgr.load_remapped(&valid, &HashMap::new());
         assert!(mgr.in_daemon_registry());
         let zoom = zoomed(&mgr).expect("zoom do SQLite");
@@ -305,7 +310,9 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let valid = sqlite_with_layout(&store);
         let mgr = manager(&store);
-        assert!(mgr.attach_daemon_registry(daemon.remote_client()).is_err());
+        assert!(mgr
+            .attach_daemon_registry(daemon.remote_client(), true)
+            .is_err());
         mgr.load_remapped(&valid, &HashMap::new());
         assert!(!mgr.in_daemon_registry());
 
@@ -355,7 +362,7 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let valid = sqlite_with_layout(&store);
         let mgr = manager(&store);
-        assert!(mgr.attach_daemon_registry(daemon.client()).is_err());
+        assert!(mgr.attach_daemon_registry(daemon.client(), true).is_err());
         mgr.load_remapped(&valid, &HashMap::new());
         assert!(!mgr.in_daemon_registry());
         assert_eq!(mgr.state().workspaces.len(), 1);
@@ -407,18 +414,121 @@ mod tests {
         );
     }
 
+    /// Gate da S2b-1: boot sem confiança (banco em memória, sessões não
+    /// lidas) com o registro nunca gravado: não migra o layout vazio, e a
+    /// execução fica no SQLite.
+    #[test]
+    fn an_untrusted_boot_never_migrates() {
+        let daemon = Daemon::start(true);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mgr = manager(&store);
+        assert!(mgr.attach_daemon_registry(daemon.client(), false).is_err());
+        mgr.load_remapped(&HashSet::new(), &HashMap::new());
+        assert!(!mgr.in_daemon_registry());
+        mgr.create_workspace("dev", None, Uuid::new_v4()).unwrap();
+        assert_eq!(daemon.client().registry_get().unwrap().0.generation, 0);
+        assert!(!mgr.migrated_to_daemon());
+    }
+
+    /// Gate da S2b-1: com o registro já gravado, o boot sem confiança — o
+    /// banco em memória (nada lido), ou o do disco com as sessões não lidas
+    /// (`valid` vazio) — não grava a poda no registro nem o sobrescreve
+    /// depois.
+    #[test]
+    fn an_untrusted_boot_never_prunes_the_registry() {
+        let daemon = Daemon::start(true);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let valid = sqlite_with_layout(&store);
+        boot(&manager(&store), daemon.client(), &valid);
+        let before = daemon.client().registry_get().unwrap();
+        assert_eq!(before.1.sessions.len(), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let on_disk = Arc::new(Store::open(&dir.path().join("tyba.db")).unwrap());
+        sqlite_with_layout(&on_disk);
+        for store in [Arc::new(Store::open_in_memory().unwrap()), on_disk] {
+            let mgr = manager(&store);
+            assert!(mgr.attach_daemon_registry(daemon.client(), false).is_err());
+            mgr.load_remapped(&HashSet::new(), &HashMap::new());
+            assert!(!mgr.in_daemon_registry());
+            mgr.create_workspace("outra", None, Uuid::new_v4()).unwrap();
+            assert_eq!(daemon.client().registry_get().unwrap(), before);
+        }
+    }
+
+    /// Gate da S2b-1, a sequência do revisor: workspace com tela de Arquivos
+    /// criado com o registro → boot degradado (cópia antiga do SQLite) que
+    /// muda algo → boot com o registro: a tela continua lá.
+    #[test]
+    fn a_degraded_boot_keeps_the_file_screens_of_the_registry() {
+        let daemon = Daemon::start(true);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut valid = sqlite_with_layout(&store);
+        let c = Uuid::new_v4();
+        valid.insert(c);
+        let view = super::super::editor_view(c, "src/main.rs");
+        let a = *valid.iter().find(|id| **id != c).unwrap();
+        let view_a = super::super::editor_view(a, "README.md");
+        {
+            let mgr = manager(&store);
+            boot(&mgr, daemon.client(), &valid);
+            mgr.open_file_screen(a, &view_a, false).unwrap();
+            mgr.create_workspace("so no registro", None, c).unwrap();
+            mgr.open_file_screen(c, &view, false).unwrap();
+        }
+
+        let degraded = manager(&store);
+        degraded.load_remapped(&valid, &HashMap::new());
+        assert!(degraded.migrated_to_daemon());
+        assert!(!degraded.in_daemon_registry());
+        assert_eq!(degraded.state().workspaces.len(), 1);
+        let ws = degraded.state().workspaces[0].id;
+        degraded.rename_workspace(ws, "mexido").unwrap();
+        // Fechar ali o workspace que o registro também tem não apaga a tela
+        // dele.
+        degraded.close_workspace(ws).unwrap();
+
+        let next = manager(&store);
+        boot(&next, daemon.client(), &valid);
+        let state = next.state();
+        let only = state
+            .workspaces
+            .iter()
+            .find(|w| w.name == "so no registro")
+            .expect("o workspace do registro");
+        assert_eq!(only.screens.files.active.as_deref(), Some(view.as_str()));
+        let dev = state.workspaces.iter().find(|w| w.name == "dev").unwrap();
+        assert_eq!(dev.screens.files.active.as_deref(), Some(view_a.as_str()));
+    }
+
+    /// Gate da S2b-1: o `Replace` do boot no daemon deu certo e só a
+    /// gravação das telas no SQLite falhou — o registro continua ligado.
+    #[test]
+    fn a_sqlite_error_on_the_screens_keeps_the_registry() {
+        let daemon = Daemon::start(true);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let valid = sqlite_with_layout(&store);
+        store.fail_setting_writes_for_test(super::super::KEY_FILE_SCREENS);
+        let mgr = manager(&store);
+        boot(&mgr, daemon.client(), &valid);
+        assert!(mgr.in_daemon_registry());
+        assert_eq!(daemon.client().registry_get().unwrap().0.generation, 1);
+    }
+
     /// A redação completa é a do app: o literal do Orbit (que o daemon não
-    /// conhece) nunca chega a ele.
+    /// conhece) nunca chega a ele — os literais já carregados nesta
+    /// execução. No boot real o `secret::fill`/`restore_on_boot` vem depois
+    /// da migração, então o teste carrega o literal depois do boot.
     #[test]
     fn an_orbit_literal_never_reaches_the_daemon() {
         let slot = "teste:s2b_orbit_literal";
         let literal = "fixture-orbit-literal-Kp27Vx";
-        crate::session::redact::set_literal(slot, literal);
         let daemon = Daemon::start(true);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let valid = sqlite_with_layout(&store);
         let mgr = manager(&store);
         boot(&mgr, daemon.client(), &valid);
+        crate::session::redact::set_literal(slot, literal);
         let ws = mgr.state().workspaces[0].id;
         mgr.rename_workspace(ws, &format!("deploy {literal}"))
             .unwrap();

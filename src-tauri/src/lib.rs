@@ -2482,11 +2482,7 @@ fn kill_orphan_ptys(
     sessions_read: bool,
 ) {
     let unsaved = store.unsaved();
-    let trusted = OrphanTrust {
-        sessions_read,
-        on_disk: store.is_on_disk(),
-        default_data_dir: std::env::var_os("TYBA_DATA_DIR").is_none(),
-    };
+    let trusted = OrphanTrust::of_boot(store, sessions_read);
     let doomed = if orphans.is_empty() {
         Vec::new()
     } else {
@@ -2518,6 +2514,23 @@ struct OrphanTrust {
     default_data_dir: bool,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl OrphanTrust {
+    fn of_boot(store: &session::store::Store, sessions_read: bool) -> Self {
+        Self {
+            sessions_read,
+            on_disk: store.is_on_disk(),
+            default_data_dir: std::env::var_os("TYBA_DATA_DIR").is_none(),
+        }
+    }
+
+    /// As três valem. É também a régua do boot para gravar no registro de
+    /// sessões do daemon ([`attach_sessions_registry`]).
+    fn holds(self) -> bool {
+        self.sessions_read && self.on_disk && self.default_data_dir
+    }
+}
+
 /// Quais órfãos morrem. Nenhum se o banco não vale ([`OrphanTrust`]), se a
 /// marca de não gravadas não dá para ler, ou se outra instância do TYBA
 /// roda (a sessão que ela acabou de abrir pode não estar no banco que este
@@ -2532,7 +2545,7 @@ fn orphans_to_kill(
     let Some(unsaved) = unsaved else {
         return Vec::new();
     };
-    if !(trust.sessions_read && trust.on_disk && trust.default_data_dir) || another_instance() {
+    if !trust.holds() || another_instance() {
         return Vec::new();
     }
     orphans
@@ -14361,28 +14374,37 @@ fn open_store(app: &AppHandle) -> (session::store::Store, Option<String>) {
 ///
 /// A instância com `TYBA_DATA_DIR` próprio fica no SQLite: o registro do
 /// daemon é um só por perfil, e misturaria o layout dela com o do dono.
+///
+/// O boot só grava no registro quando confia no que leu (`trust`, a régua do
+/// [`kill_orphan_ptys`]): com o banco em memória ou as sessões não lidas, a
+/// migração levaria um layout vazio e a poda apagaria as abas do registro.
+/// Aí a execução fica no SQLite e o registro não é tocado.
+///
+/// O `bool` diz se a flag pediu o registro (para o aviso da execução que
+/// ficou na cópia antiga, depois do `load`).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn attach_sessions_registry(
     app: &AppHandle,
     layout: &layout::LayoutManager,
     pty_pool: &SharedPtyPool,
-) -> Option<tyba_registry::Layout> {
+    trust: OrphanTrust,
+) -> (bool, Option<tyba_registry::Layout>) {
     let flag = app
         .state::<AppState>()
         .config
         .get(config::schema::KEY_EXPERIMENTAL_SESSIONS_IN_DAEMON);
     if !layout::sessions_in_daemon_enabled(flag.as_deref()) {
-        return None;
+        return (false, None);
     }
-    if std::env::var_os("TYBA_DATA_DIR").is_some() {
+    if !trust.default_data_dir {
         eprintln!("[tyba] sessions_in_daemon: instância com TYBA_DATA_DIR; layout no SQLite");
-        return None;
+        return (false, None);
     }
     let Some(client) = pty_pool.daemon_client() else {
         eprintln!("[tyba] sessions_in_daemon: sem daemon; layout no SQLite");
-        return None;
+        return (true, None);
     };
-    match layout.attach_daemon_registry(client) {
+    let from = match layout.attach_daemon_registry(client, trust.holds()) {
         Ok(from) => {
             if from.is_none() {
                 eprintln!("[tyba] sessions_in_daemon: registro vazio; o layout do SQLite migra");
@@ -14393,8 +14415,14 @@ fn attach_sessions_registry(
             eprintln!("[tyba] sessions_in_daemon: registro do daemon indisponível ({e}); layout no SQLite");
             None
         }
-    }
+    };
+    (true, from)
 }
+
+/// O aviso da execução com a flag ligada que ficou na cópia antiga do SQLite
+/// depois de o layout já ter ido para o registro do daemon.
+const LAYOUT_OFF_REGISTRY_NOTE: &str = "o layout salvo no daemon não pôde ser lido; mostrando \
+     uma cópia antiga; o que você mudar agora não substitui o do daemon";
 
 fn run_boot(
     app: AppHandle,
@@ -14499,10 +14527,19 @@ fn run_boot(
 
     let span = boot::Span::start("layout.load");
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let from_daemon = attach_sessions_registry(&app, &layout, &pty_pool);
+    let (wants_registry, from_daemon) = attach_sessions_registry(
+        &app,
+        &layout,
+        &pty_pool,
+        OrphanTrust::of_boot(&store, sessions_read),
+    );
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let from_daemon = None;
+    let (wants_registry, from_daemon) = (false, None);
     layout.load_remapped_from(&valid, &remap, from_daemon);
+    if wants_registry && !layout.in_daemon_registry() && layout.migrated_to_daemon() {
+        eprintln!("[tyba] {LAYOUT_OFF_REGISTRY_NOTE}");
+        boot.note_failure(LAYOUT_OFF_REGISTRY_NOTE);
+    }
     span.end();
 
     let enabled = history_enabled(&store);
@@ -16544,6 +16581,22 @@ mod tests {
         }
         assert!(orphans_to_kill(&orphans, trust, None, || false).is_empty());
         assert!(orphans_to_kill(&orphans, trust, Some(&none), || true).is_empty());
+    }
+
+    /// Gate da S2b-1: a régua do boot para gravar no registro do daemon é a
+    /// dos órfãos. Banco em memória ou sessões não lidas: não confia.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_boot_trusts_the_registry_only_with_the_database_read_from_disk() {
+        let memory = session::store::Store::open_in_memory().unwrap();
+        assert!(!OrphanTrust::of_boot(&memory, true).holds());
+        let dir = tempfile::tempdir().unwrap();
+        let disk = session::store::Store::open(&dir.path().join("tyba.db")).unwrap();
+        assert!(!OrphanTrust::of_boot(&disk, false).holds());
+        assert_eq!(
+            OrphanTrust::of_boot(&disk, true).holds(),
+            std::env::var_os("TYBA_DATA_DIR").is_none()
+        );
     }
 
     /// R2 bloco 6 (decisões 6 e 8): a aba de host religa sozinha só com o

@@ -33,6 +33,8 @@ const KEY_FILE_SCREENS: &str = "layout.file_screens";
 /// JSON `{ <tab id>: <pane id> }` — o pane maximizado de cada aba
 /// (`Tab::zoomed`), que não cabe nas linhas de layout.
 const KEY_ZOOMED_PANES: &str = "layout.zoomed_panes";
+/// Marca de que o layout deste banco já foi para o registro do daemon (S2b).
+const KEY_IN_DAEMON_REGISTRY: &str = "layout.in_daemon_registry";
 const MIN_RATIO: f64 = 0.1;
 const MAX_RATIO: f64 = 0.9;
 
@@ -545,6 +547,12 @@ struct Extras {
     /// As folhas de cada aba com zoom no momento do zoom: se o conjunto muda
     /// (pane entrou ou saiu), o zoom cai.
     zoom_leaves: HashMap<TabId, Vec<PaneId>>,
+    /// Os workspaces que estiveram no layout desta execução. A gravação das
+    /// telas de Arquivos só descarta a entrada de quem passou por aqui e
+    /// saiu (fechado); a de quem esta execução nunca viu fica — é de um
+    /// workspace que só o registro do daemon tem, e uma execução com a
+    /// cópia antiga do SQLite não pode apagá-la (gate da S2b-1).
+    known: HashSet<WorkspaceId>,
 }
 
 /// Sessão em foco no workspace: a do pane ativo — ou, numa aba de editor, a
@@ -630,12 +638,22 @@ impl LayoutManager {
     /// registro para o boot ler; `None` com o registro nunca gravado: o boot
     /// lê o SQLite e a primeira gravação é a migração. Erro (daemon sem
     /// registro, remoto, sem resposta): nada muda, o layout segue no SQLite.
+    ///
+    /// `trusted`: o boot confia no que leu (o banco é o do disco e as sessões
+    /// dele foram lidas — a mesma régua do `kill_orphan_ptys`). Sem isso o
+    /// registro nem é tocado: a migração levaria um layout vazio e a poda
+    /// do boot apagaria as abas de lá (gate da S2b-1). A execução fica no
+    /// SQLite, como antes da flag.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn attach_daemon_registry(
         &self,
         client: Arc<crate::daemon::client::DaemonClient>,
+        trusted: bool,
     ) -> Result<Option<Layout>, String> {
         use crate::daemon::client::RegistryBase;
+        if !trusted {
+            return Err("o boot não confia no banco de sessões que leu".into());
+        }
         if client.is_remote() {
             return Err("o registro de sessões só vale no daemon local".into());
         }
@@ -682,6 +700,7 @@ impl LayoutManager {
             arrange::normalize_zoom(layout, &mut staged);
             arrange::track_focus(layout, &mut staged);
             staged.screens.retain(|id, _| layout.session(*id).is_some());
+            staged.known.extend(layout.sessions.iter().map(|s| s.id));
             applied = true;
             Ok(out)
         };
@@ -710,20 +729,31 @@ impl LayoutManager {
         self.save_file_screens(&extras)
     }
 
+    /// Mescla com o que está gravado: a entrada de um workspace que esta
+    /// execução nunca viu ([`Extras::known`]) fica como está. Fora do
+    /// registro depois da migração (a cópia antiga do SQLite), nem a do
+    /// workspace fechado aqui sai: o registro ainda pode tê-lo.
     fn save_file_screens(&self, extras: &Extras) -> Result<(), LayoutError> {
+        let mut saved: HashMap<String, serde_json::Value> = self
+            .store
+            .get_setting(KEY_FILE_SCREENS)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if self.target.attached() || !self.migrated_to_daemon() {
+            saved.retain(|id, _| Uuid::parse_str(id).is_ok_and(|id| !extras.known.contains(&id)));
+        }
         let json = self.registry.read(|layout| {
-            let saved: HashMap<String, screens::FilesScreen> = layout
-                .sessions
-                .iter()
-                .map(|s| {
-                    let files = extras
-                        .screens
-                        .get(&s.id)
-                        .map(|x| x.files.clone())
-                        .unwrap_or_default();
-                    (s.id.to_string(), files)
-                })
-                .collect();
+            for s in &layout.sessions {
+                let files = extras
+                    .screens
+                    .get(&s.id)
+                    .map(|x| x.files.clone())
+                    .unwrap_or_default();
+                saved.insert(
+                    s.id.to_string(),
+                    serde_json::to_value(files).unwrap_or_default(),
+                );
+            }
             serde_json::to_string(&saved).unwrap_or_default()
         });
         self.store.set_setting(KEY_FILE_SCREENS, &json)?;
@@ -854,7 +884,7 @@ impl LayoutManager {
             screens.insert(session.id, ws_screens);
             sessions.push(session);
         }
-        let loaded = self.mutate(|layout, extras| {
+        let _ = self.mutate_unsaved(|layout, extras| {
             *layout = Layout {
                 sessions,
                 active_session: active,
@@ -866,14 +896,39 @@ impl LayoutManager {
             arrange::remember_zoom_leaves(layout, extras);
             Ok(())
         });
-        if let Err(e) = loaded {
+        // A gravação do layout e a das telas, separadas: só a falha da
+        // primeira (o `Replace` no daemon) solta o registro; erro do SQLite
+        // nas telas não tem nada com o daemon (gate da S2b-1).
+        let extras = self.extras.write();
+        if let Err(e) = self.registry.save() {
             if self.target.detach() {
                 eprintln!("[tyba] registro do daemon não gravou o layout ({e}); segue no SQLite");
-                if let Err(e) = self.persist() {
+                if let Err(e) = self.registry.save() {
                     eprintln!("[tyba] layout não gravou no SQLite: {e}");
                 }
+            } else {
+                eprintln!("[tyba] layout não gravou no SQLite: {e}");
             }
         }
+        if let Err(e) = self.save_file_screens(&extras) {
+            eprintln!("[tyba] telas de Arquivos não gravaram no SQLite: {e}");
+        }
+        if self.target.attached() {
+            if let Err(e) = self.store.set_setting(KEY_IN_DAEMON_REGISTRY, "1") {
+                eprintln!("[tyba] marca do registro do daemon não gravou: {e}");
+            }
+        }
+    }
+
+    /// O layout já foi para o registro do daemon nalgum boot deste banco
+    /// (a marca que o [`Self::load_remapped_from`] grava). Com isso e o
+    /// registro solto, o que está na tela é a cópia antiga do SQLite.
+    pub fn migrated_to_daemon(&self) -> bool {
+        self.store
+            .get_setting(KEY_IN_DAEMON_REGISTRY)
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     /// O layout grava no registro do daemon (S2b).
