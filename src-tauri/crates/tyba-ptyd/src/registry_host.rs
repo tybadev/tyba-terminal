@@ -130,16 +130,33 @@ impl RegistryHost {
         Ok((version(stamp), outcome))
     }
 
-    /// Inscreve a conexão `conn` nos avisos. O `Ok` (`seq`) entra na fila
-    /// ANTES da inscrição: nenhum aviso chega antes da resposta. Uma
-    /// mudança no meio não é avisada — quem se inscreve relê com `Get`
-    /// depois do `Ok`. Sem registro (o remoto), recusa.
+    /// Inscreve a conexão `conn` nos avisos. Sem registro (o remoto),
+    /// recusa. O `Ok` (`seq`) sai sem esperar (`try_send`): ele é mandado
+    /// com a trava dos avisos na mão, e uma fila cheia não pode segurar a
+    /// mudança de ninguém.
     pub fn watch(&self, conn: u64, seq: u64, outbox: &Outbox) -> Result<(), String> {
         self.registry()?;
-        outbox
-            .send(Frame::new(Reply::Ok { seq }))
-            .map_err(|_| "a conexão fechou".to_string())?;
-        self.watchers.lock().insert(conn, outbox.clone());
+        self.subscribe(conn, outbox, || {
+            outbox
+                .try_send(Frame::new(Reply::Ok { seq }))
+                .map_err(|_| "a conexão fechou ou não dá conta da fila".to_string())
+        })
+    }
+
+    /// A inscrição e a resposta (`reply`) sob a mesma trava do
+    /// [`Self::notify`] (gate da S2b-2a): nenhum aviso sai antes do `Ok`, e
+    /// nenhuma mudança cai entre os dois — a que foi aceita antes já está
+    /// no `Get` que quem se inscreveu faz depois do `Ok`; a de depois chega
+    /// como aviso.
+    fn subscribe(
+        &self,
+        conn: u64,
+        outbox: &Outbox,
+        reply: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut watchers = self.watchers.lock();
+        reply()?;
+        watchers.insert(conn, outbox.clone());
         Ok(())
     }
 
@@ -206,5 +223,57 @@ impl RegistryHost {
             .map_err(|e| e.public_message())?;
         self.notify(version(stamp));
         Ok(version(stamp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    use uuid::Uuid;
+
+    use super::*;
+
+    /// Gate da S2b-2a: uma mudança aceita enquanto o `Ok` da inscrição sai
+    /// chega como aviso, e depois do `Ok` — antes, o `Ok` saía e só então a
+    /// conexão entrava na lista, e o aviso do meio se perdia.
+    #[test]
+    fn a_change_while_subscribing_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(RegistryHost::new(Some(RegistrySetup {
+            dir: dir.path().join("registry"),
+            redact: Arc::new(|s: &str| s.to_string()),
+        })));
+        let (tx, rx) = sync_channel(16);
+        let outbox = Outbox::new(tx, Arc::new(AtomicUsize::new(0)), 1 << 20, Arc::new(|| {}));
+
+        let mut writer = None;
+        host.subscribe(7, &outbox, || {
+            outbox.try_send(Frame::new(Reply::Ok { seq: 1 })).unwrap();
+            let host = Arc::clone(&host);
+            writer = Some(std::thread::spawn(move || {
+                host.change(tyba_registry::Change::CreateSession {
+                    label: "dev".into(),
+                    repo_root: None,
+                    pty: Uuid::new_v4(),
+                    lock_label: false,
+                    color: None,
+                    group: None,
+                })
+                .unwrap()
+                .0
+            }));
+            // Tempo de sobra para a mudança ser aceita e avisada.
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(())
+        })
+        .unwrap();
+        let accepted = writer.unwrap().join().unwrap();
+
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap().header;
+        assert_eq!(next(), Reply::Ok { seq: 1 });
+        assert_eq!(next(), Reply::RegistryUpdated { version: accepted });
     }
 }

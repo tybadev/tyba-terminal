@@ -437,65 +437,62 @@ impl LayoutManager {
     /// remoto) nunca fica escondido atrás do zoom: desfaz o zoom da aba que
     /// mostra a sessão quando o maximizado é outro pane. Devolve se mudou.
     pub fn reveal_session(&self, session: crate::session::SessionId) -> Result<bool, LayoutError> {
-        let changed = self.mutate_unsaved(|layout, _| {
-            let mut changed = false;
-            for tab in layout.sessions.iter_mut().flat_map(|w| w.tabs.iter_mut()) {
-                let (Some(root), Some(zoomed)) = (&tab.root, tab.zoomed) else {
-                    continue;
-                };
-                if root.find_leaf_by_pty(session).is_some()
-                    && root.leaf_pty(zoomed) != Some(session)
-                {
-                    tab.zoomed = None;
-                    changed = true;
+        self.mutate_saving_if(
+            |layout, _| {
+                let mut changed = false;
+                for tab in layout.sessions.iter_mut().flat_map(|w| w.tabs.iter_mut()) {
+                    let (Some(root), Some(zoomed)) = (&tab.root, tab.zoomed) else {
+                        continue;
+                    };
+                    if root.find_leaf_by_pty(session).is_some()
+                        && root.leaf_pty(zoomed) != Some(session)
+                    {
+                        tab.zoomed = None;
+                        changed = true;
+                    }
                 }
-            }
-            Ok(changed)
-        })?;
-        if changed {
-            self.persist()?;
-        }
-        Ok(changed)
+                Ok(changed)
+            },
+            |changed| *changed,
+        )
     }
 
     /// Foca o vizinho do pane com foco na direção `dir`, pela geometria da
     /// aba. `None` quando não há ninguém daquele lado (nada muda).
     pub fn focus_direction(&self, dir: Direction) -> Result<Option<PaneId>, LayoutError> {
-        let to = self.mutate_unsaved(|layout, _| {
-            let from = focused_or_why(layout)?;
-            let (wi, ti) = locate(layout, from).ok_or(LayoutError::PaneNotFound(from))?;
-            let rects = tab_rects(layout.sessions[wi].tabs[ti].root.as_ref());
-            let Some(to) = neighbor(&rects, from, dir) else {
-                return Ok(None);
-            };
-            focus_leaf(layout, to)?;
-            Ok(Some(to))
-        })?;
-        if to.is_some() {
-            self.persist()?;
-        }
-        Ok(to)
+        self.mutate_saving_if(
+            |layout, _| {
+                let from = focused_or_why(layout)?;
+                let (wi, ti) = locate(layout, from).ok_or(LayoutError::PaneNotFound(from))?;
+                let rects = tab_rects(layout.sessions[wi].tabs[ti].root.as_ref());
+                let Some(to) = neighbor(&rects, from, dir) else {
+                    return Ok(None);
+                };
+                focus_leaf(layout, to)?;
+                Ok(Some(to))
+            },
+            Option::is_some,
+        )
     }
 
     /// Volta ao pane que tinha o foco antes (o que já fechou é pulado).
     /// Repetir alterna entre os dois, como o `last-pane` do tmux. `None`
     /// quando não há para onde voltar.
     pub fn focus_back(&self) -> Result<Option<PaneId>, LayoutError> {
-        let to = self.mutate_unsaved(|layout, extras| {
-            let current = layout.focused_pane();
-            while let Some(pane) = extras.focus_history.pop() {
-                if Some(pane) == current || locate(layout, pane).is_none() {
-                    continue;
+        self.mutate_saving_if(
+            |layout, extras| {
+                let current = layout.focused_pane();
+                while let Some(pane) = extras.focus_history.pop() {
+                    if Some(pane) == current || locate(layout, pane).is_none() {
+                        continue;
+                    }
+                    focus_leaf(layout, pane)?;
+                    return Ok(Some(pane));
                 }
-                focus_leaf(layout, pane)?;
-                return Ok(Some(pane));
-            }
-            Ok(None)
-        })?;
-        if to.is_some() {
-            self.persist()?;
-        }
-        Ok(to)
+                Ok(None)
+            },
+            Option::is_some,
+        )
     }
 }
 

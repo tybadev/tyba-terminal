@@ -709,9 +709,21 @@ pub(crate) struct RegistryWatch {
 }
 
 impl RegistryWatch {
-    /// A próxima versão avisada; `None` quando a conexão acabou.
+    /// A versão mais nova avisada: espera a primeira e esvazia a fila — os
+    /// avisos acumulados viram uma releitura só (gate da S2b-2a). `None`
+    /// quando a conexão acabou.
     pub(crate) fn next(&self) -> Option<RegistryVersion> {
-        self.updates.recv().ok()
+        let mut newest = self.updates.recv().ok()?;
+        while let Ok(version) = self.updates.try_recv() {
+            newest = version;
+        }
+        Some(newest)
+    }
+
+    /// A ponta da conexão, para o teste derrubá-la.
+    #[cfg(test)]
+    pub(crate) fn stream(&self) -> UnixStream {
+        self.stream.try_clone().unwrap()
     }
 }
 
@@ -2027,6 +2039,53 @@ mod tests {
                 return;
             }
         }
+    }
+
+    /// Gate da S2b-2a: a inscrição nos avisos confere o pid do `hello`.
+    /// Outro daemon no mesmo socket (o deste cliente saiu e outro subiu no
+    /// lugar) nem recebe o pedido: os avisos seriam de outro registro.
+    #[test]
+    fn the_registry_watch_refuses_another_daemon_on_the_socket() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdw-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let socket = dir.join("daemon.sock");
+        let published = crate::daemon::endpoint::publish(&socket).expect("publica");
+        let (asked, watches) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _lock = &published;
+            for (n, stream) in published.listener.incoming().enumerate() {
+                let Ok(stream) = stream else { break };
+                let asked = asked.clone();
+                std::thread::spawn(move || {
+                    let mut input = BufReader::new(stream.try_clone().unwrap());
+                    let mut out = stream;
+                    let _ = read_frame::<Request>(&mut input);
+                    // A primeira conexão é a do cliente; as outras, de
+                    // "outro daemon".
+                    let pid = if n == 0 { FAKE_PID } else { FAKE_PID + 1 };
+                    let hello = Frame::new(Reply::HelloOk {
+                        v: PROTOCOL_VERSION,
+                        pid,
+                    });
+                    if write_frame(&mut out, &hello).is_err() {
+                        return;
+                    }
+                    while let Ok(Some(frame)) = read_frame::<Request>(&mut input) {
+                        if let Request::RegistryWatch { seq } = frame.header {
+                            let _ = asked.send(());
+                            let _ = write_frame(&mut out, &Frame::new(Reply::Ok { seq }));
+                        }
+                    }
+                });
+            }
+        });
+        let client = DaemonClient::connect(&socket).unwrap();
+        let err = client.registry_watch().err().expect("recusada");
+        assert!(err.contains("não é mais"), "{err}");
+        assert!(watches.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn wait_closed(client: &DaemonClient) {
