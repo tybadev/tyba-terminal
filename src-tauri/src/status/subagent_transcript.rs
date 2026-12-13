@@ -592,22 +592,20 @@ fn parse_user(
 /// linha) começa, depois de `VAR=valor`, por um executor que a lista de
 /// testes lê: cargo test, bun test, vitest, jest, pytest ou go test.
 fn runs_tests(command: &str) -> bool {
-    command
-        .split(['&', '|', ';', '\n'])
-        .any(|part| {
-            let mut words = part
-                .split_whitespace()
-                .skip_while(|w| w.contains('=') && !w.starts_with('-'));
-            let first = words.next().unwrap_or("");
-            let second = words.next().unwrap_or("");
-            match first {
-                "cargo" | "bun" | "go" => second == "test",
-                "vitest" | "jest" | "pytest" => true,
-                "npx" | "bunx" | "pnpx" => matches!(second, "vitest" | "jest" | "pytest"),
-                "python" | "python3" => second == "-m" && words.next() == Some("pytest"),
-                _ => false,
-            }
-        })
+    command.split(['&', '|', ';', '\n']).any(|part| {
+        let mut words = part
+            .split_whitespace()
+            .skip_while(|w| w.contains('=') && !w.starts_with('-'));
+        let first = words.next().unwrap_or("");
+        let second = words.next().unwrap_or("");
+        match first {
+            "cargo" | "bun" | "go" => second == "test",
+            "vitest" | "jest" | "pytest" => true,
+            "npx" | "bunx" | "pnpx" => matches!(second, "vitest" | "jest" | "pytest"),
+            "python" | "python3" => second == "-m" && words.next() == Some("pytest"),
+            _ => false,
+        }
+    })
 }
 
 /// O resultado da linha é de um Bash: o `toolUseResult` dele traz `stdout`.
@@ -1731,9 +1729,17 @@ mod tests {
         assert_eq!((tests.passed, tests.failed), (1, 1));
         assert!(tests.groups[0].failures[0].name.ends_with('b'));
 
-        let read = result_line(CARGO_OUT, serde_json::json!({"type": "text", "file": {}}), false);
+        let read = result_line(
+            CARGO_OUT,
+            serde_json::json!({"type": "text", "file": {}}),
+            false,
+        );
         assert!(parse_line(&read, 0)[0].tests.is_none());
-        let plain = result_line("total 0\ndrwxr-xr-x  2 dev  staff  64 .\n", serde_json::json!({"stdout": "total 0", "stderr": ""}), false);
+        let plain = result_line(
+            "total 0\ndrwxr-xr-x  2 dev  staff  64 .\n",
+            serde_json::json!({"stdout": "total 0", "stderr": ""}),
+            false,
+        );
         assert!(parse_line(&plain, 0)[0].tests.is_none());
     }
 

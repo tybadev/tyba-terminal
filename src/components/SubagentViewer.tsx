@@ -198,7 +198,15 @@ function TestList({ report }: { report: TestReport }) {
   return (
     <div className="my-1.5 whitespace-normal break-normal rounded-[8px] bg-tyba-text/[.04] px-2 py-1.5 text-[11.5px]">
       <div className="flex items-center gap-2.5 text-tyba-text">
-        <span>{t("subagentTestsTotal", { count: report.total })}</span>
+        <span>
+          {/* go sem -v só conta pacotes */}
+          {t(
+            report.runner === "go" && report.groups.every((g) => g.total == null)
+              ? "subagentTestsPackages"
+              : "subagentTestsTotal",
+            { count: report.total },
+          )}
+        </span>
         <span className="text-tyba-green">✓ {report.passed}</span>
         {report.failed > 0 && (
           <span className="text-tyba-red">✗ {report.failed}</span>
