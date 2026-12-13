@@ -136,6 +136,7 @@ impl PaneNode {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn leaf_session(&self, pane: PaneId) -> Option<SessionId> {
         match self {
             PaneNode::Leaf { id, session_id } if *id == pane => Some(*session_id),
