@@ -587,24 +587,12 @@ impl Pairings {
     }
 }
 
-/// Quanto [`Pairings::open`]/[`Pairings::reset`] esperam a trava ocupada.
-pub const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Quanto [`Pairings::open`]/[`Pairings::reset`] esperam a trava ocupada
+/// ([`super::statedir::lock_file_waiting`]).
+pub const BUSY_WAIT: std::time::Duration = super::statedir::BUSY_WAIT;
 
-/// A trava, esperando até [`BUSY_WAIT`] se ela estiver ocupada. O fd é
-/// `O_CLOEXEC`, mas um `fork` de outra thread (PTY, git, o auxiliar) o herda
-/// até o `exec`, e o `flock` vai junto: logo depois de soltar, a reabertura
-/// pode dar `busy` por um instante sem que haja outra instância. Uma
-/// instância de verdade segura a trava por mais que isso: `busy` no fim.
 fn lock_waiting(dir: &OwnedFd) -> Result<OwnedFd, String> {
-    let deadline = std::time::Instant::now() + BUSY_WAIT;
-    loop {
-        match super::statedir::lock_file(dir, LOCK_FILE) {
-            Err(e) if e == "busy" && std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10))
-            }
-            r => return r,
-        }
-    }
+    super::statedir::lock_file_waiting(dir, LOCK_FILE)
 }
 
 fn take_live(inner: &mut Inner, pick: impl Fn(&LiveConn) -> bool) -> Vec<LiveConn> {

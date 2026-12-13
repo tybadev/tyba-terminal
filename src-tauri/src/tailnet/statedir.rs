@@ -17,7 +17,9 @@
 //! [`LOCK_FILE`] dentro da pasta do nó e o [`StateDir`] guarda a trava enquanto
 //! vive (o `Session` o guarda enquanto o auxiliar vive). Um segundo nó na
 //! mesma pasta — outra instância do app — recebe `busy` em vez de dois
-//! `tsnet` escrevendo o mesmo `tailscaled.state`.
+//! `tsnet` escrevendo o mesmo `tailscaled.state`. A trava ocupada espera até
+//! [`BUSY_WAIT`] antes do `busy` ([`lock_file_waiting`]: o fd herdado por um
+//! `fork` de outra thread até o `exec`).
 
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -66,7 +68,7 @@ impl StateDir {
 pub fn prepare(base: &Path) -> Result<StateDir, String> {
     let base = std::fs::canonicalize(base).map_err(|_| "state_base".to_string())?;
     let (fd, id) = walk(&base, true)?;
-    let lock = lock_file(&fd, LOCK_FILE)?;
+    let lock = lock_file_waiting(&fd, LOCK_FILE)?;
     let mut path = base;
     for c in COMPONENTS {
         path.push(c);
@@ -100,6 +102,26 @@ pub(super) fn lock_file(dir: &OwnedFd, name: &str) -> Result<OwnedFd, String> {
         Ok(()) => Ok(fd),
         Err(rustix::io::Errno::WOULDBLOCK) => Err("busy".into()),
         Err(_) => Err("state_dir".into()),
+    }
+}
+
+/// Quanto [`lock_file_waiting`] espera a trava ocupada.
+pub(super) const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`lock_file`], esperando até [`BUSY_WAIT`] se a trava estiver ocupada. O
+/// fd é `O_CLOEXEC`, mas um `fork` de outra thread (PTY, git, o auxiliar) o
+/// herda até o `exec`, e o `flock` vai junto: logo depois de soltar, a
+/// reabertura pode dar `busy` por um instante sem que haja outra instância.
+/// Uma instância de verdade segura a trava por mais que isso: `busy` no fim.
+pub(super) fn lock_file_waiting(dir: &OwnedFd, name: &str) -> Result<OwnedFd, String> {
+    let deadline = std::time::Instant::now() + BUSY_WAIT;
+    loop {
+        match lock_file(dir, name) {
+            Err(e) if e == "busy" && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            r => return r,
+        }
     }
 }
 
@@ -194,7 +216,9 @@ mod tests {
     fn second_node_in_the_same_dir_is_busy_until_the_first_ends() {
         let b = base();
         let first = prepare(b.path()).unwrap();
+        let t = std::time::Instant::now();
         assert_eq!(prepare(b.path()).unwrap_err(), "busy");
+        assert!(t.elapsed() >= BUSY_WAIT, "esperou antes de dar busy");
         drop(first);
         let second = prepare(b.path()).unwrap();
         assert_eq!(
