@@ -11,6 +11,7 @@
 //! `TYBA_PANE` no env de todo pane.
 
 pub mod events;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod from_daemon;
 pub mod help;
 pub mod idempotency;
