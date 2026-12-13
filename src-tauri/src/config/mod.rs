@@ -149,6 +149,7 @@ fn diff(old: &Values, new: &Values) -> (bool, bool, bool) {
         if old.get(key) != new.get(key) {
             if *key == schema::KEY_ORBIT_NOTES_DIR
                 || *key == schema::KEY_EXPERIMENTAL_CODEX_APP_SERVER
+                || *key == schema::KEY_EXPERIMENTAL_TAILNET
                 || *key == schema::KEY_SECURITY_GIT_JAIL
             {
                 // Lidas a cada uso (notas do Orbit, sessão do Codex): sem evento.

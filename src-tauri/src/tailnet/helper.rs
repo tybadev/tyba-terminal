@@ -1,0 +1,392 @@
+//! O processo `tyba-tailnet`: onde fica, conferência do sha256 e spawn.
+//!
+//! - **Integridade:** o sha256 vem compilado no app (`TYBA_TAILNET_SHA256`,
+//!   posto pelo build do release no T8, como o `tyba-ptyd` do R1). O arquivo
+//!   ao lado do executável é só a fonte dos bytes. Arquivo e pasta têm de ser
+//!   do usuário (ou root) e sem escrita de grupo/outros: assim, trocar o
+//!   binário entre a conferência e o `exec` pede o próprio uid ou root, que já
+//!   ganham de qualquer jeito. Divergiu → não executa.
+//! - **Spawn** pela trait `Sandbox` (princípio 2; passthrough), com o
+//!   socketpair de controle no stdin, **env vazio** e grupo de processo próprio
+//!   (`killpg` ao parar, princípio 9).
+//!
+//! Env vazio, sem exceção: o auxiliar não lê nada do env (a pasta vem por
+//! `-state`, os logs saem por tag, não há `HOME`/`PATH` a resolver) e recusa
+//! subir com qualquer `TS_*`/`TSNET_*`. Consequência registrada: proxy HTTP por
+//! env (`HTTPS_PROXY`) não chega ao coordenador; reavaliar no T8.
+
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use portable_pty::CommandBuilder;
+use sha2::{Digest, Sha256};
+
+use crate::sandbox::Sandbox;
+
+/// Nome do binário ao lado do executável do app (convenção do `externalBin`
+/// do Tauri, que tira o triplo do nome; o bundle é do T8).
+pub const BINARY: &str = "tyba-tailnet";
+
+/// Teto do arquivo lido para o hash (o binário tem ~20 MB).
+const MAX_BINARY: u64 = 128 << 20;
+
+/// O hash compilado; `None` em dev (sem a variável) ou fora do formato.
+pub fn expected() -> Option<[u8; 32]> {
+    parse_hex(option_env!("TYBA_TAILNET_SHA256")?)
+}
+
+/// 64 hex minúsculo, nada mais.
+fn parse_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Onde o binário do bundle fica: ao lado do executável do app.
+pub fn bundled_path() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join(BINARY))
+}
+
+/// Confere o binário antes de executar. Os motivos são os do `Failed`.
+pub fn verify(path: &Path, expected: Option<[u8; 32]>) -> Result<(), &'static str> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Err("missing"),
+    };
+    let expected = expected.ok_or("no_hash")?;
+    // SAFETY: geteuid não tem pré-condição nem falha.
+    let me = unsafe { libc::geteuid() };
+    let safe = |uid: u32, mode: u32| (uid == me || uid == 0) && mode & 0o022 == 0;
+    if !meta.file_type().is_file() || !safe(meta.uid(), meta.mode()) {
+        return Err("binary_perms");
+    }
+    let parent = path.parent().ok_or("binary_perms")?;
+    let pmeta = std::fs::symlink_metadata(parent).map_err(|_| "binary_perms")?;
+    if !pmeta.is_dir() || !safe(pmeta.uid(), pmeta.mode()) {
+        return Err("binary_perms");
+    }
+    let file = std::fs::File::open(path).map_err(|_| "missing")?;
+    let mut hasher = Sha256::new();
+    let mut reader = file.take(MAX_BINARY + 1);
+    let mut buf = vec![0u8; 1 << 16];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|_| "missing")?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    if total > MAX_BINARY {
+        return Err("integrity");
+    }
+    let got: [u8; 32] = hasher.finalize().into();
+    if got != expected {
+        return Err("integrity");
+    }
+    Ok(())
+}
+
+/// Recusa nome de env que o auxiliar recusaria (e que nunca deve sair daqui).
+fn ts_env(key: &str) -> bool {
+    key.starts_with("TS_") || key.starts_with("TSNET_")
+}
+
+/// O processo vivo. Reaper e `killpg` passam pelo mesmo lock: o pid nunca é
+/// sinalizado depois de colhido (não acerta um processo que reusou o pid).
+pub struct Helper {
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+/// Dá para matar de outra thread (o leitor, num fatal) sem colher.
+#[derive(Clone)]
+pub struct Killer(Arc<Mutex<Option<Child>>>);
+
+impl Killer {
+    pub fn kill(&self) {
+        if let Some(child) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            // SAFETY: o filho ainda não foi colhido (está no Option), então o
+            // grupo dele é o nosso.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Helper {
+    /// O pid (= o grupo), enquanto não colhido.
+    pub fn pid(&self) -> Option<i32> {
+        let slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().map(|c| c.id() as i32)
+    }
+
+    pub fn killer(&self) -> Killer {
+        Killer(self.child.clone())
+    }
+
+    /// Espera o processo sair por até `grace` (sem colher), depois `killpg`
+    /// no grupo inteiro e colhe. Devolve o código de saída (`None` = sinal).
+    pub fn stop(&self, grace: Duration) -> Option<i32> {
+        let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let mut child = slot.take()?;
+        let pid = child.id() as libc::pid_t;
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline && !exited(pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: ainda não colhido: o grupo é o do filho.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+        child.wait().ok()?.code()
+    }
+}
+
+/// Saiu, sem colher (`WNOWAIT`): o pid continua reservado para o `killpg`.
+fn exited(pid: libc::pid_t) -> bool {
+    // SAFETY: siginfo zerado é válido; waitid só escreve nele.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let r = libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        r == 0 && info.si_pid() != 0
+    }
+}
+
+/// O par de controle: a ponta do core (CLOEXEC) e a do filho.
+fn control_pair() -> std::io::Result<(UnixStream, OwnedFd)> {
+    // `UnixStream::pair` já cria as duas pontas CLOEXEC (SOCK_CLOEXEC no
+    // Linux; `fcntl` logo depois no macOS). A do filho vira o stdin dele no
+    // `dup2`, que limpa o CLOEXEC só na cópia.
+    let (core, child) = UnixStream::pair()?;
+    Ok((core, child.into()))
+}
+
+/// Sobe o auxiliar com `-state <pasta>` e env vazio; devolve o processo e a
+/// ponta do core do canal.
+pub fn spawn(binary: &Path, state: &Path) -> Result<(Helper, UnixStream), &'static str> {
+    spawn_with(binary, state, &[], false)
+}
+
+/// `env`/`allow_ts` só nos testes: provam que o próprio auxiliar recusa `TS_*`.
+pub(super) fn spawn_with(
+    binary: &Path,
+    state: &Path,
+    env: &[(&str, &str)],
+    allow_ts: bool,
+) -> Result<(Helper, UnixStream), &'static str> {
+    let mut cmd = CommandBuilder::new(binary);
+    cmd.env_clear();
+    cmd.arg("-state");
+    cmd.arg(state);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let cmd = crate::sandbox::passthrough::PassthroughSandbox
+        .wrap(cmd, &spec(binary, state))
+        .map_err(|_| "spawn")?;
+    let argv = cmd.get_argv();
+    let program = argv.first().ok_or("spawn")?;
+    let (core, child_end) = control_pair().map_err(|_| "spawn")?;
+    let mut std_cmd = Command::new(program);
+    std_cmd.args(&argv[1..]);
+    std_cmd.env_clear();
+    for (k, v) in cmd.iter_full_env_as_str() {
+        if !allow_ts && ts_env(k) {
+            return Err("ts_env");
+        }
+        std_cmd.env(k, v);
+    }
+    std_cmd.current_dir("/");
+    std_cmd.stdin(Stdio::from(child_end));
+    std_cmd.stdout(Stdio::null());
+    std_cmd.stderr(Stdio::null());
+    std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
+    let child = std_cmd.spawn().map_err(|_| "spawn")?;
+    // A ponta do filho mora no `Command` (o `Stdio`): sem soltar aqui, o
+    // auxiliar nunca veria EOF quando o core morre.
+    drop(std_cmd);
+    Ok((
+        Helper {
+            child: Arc::new(Mutex::new(Some(child))),
+        },
+        core,
+    ))
+}
+
+/// O `SandboxSpec` do passthrough: nada nele é usado (o comando sai como
+/// entrou), mas o spawn passa pelo mesmo ponto único dos agentes.
+fn spec(binary: &Path, state: &Path) -> crate::sandbox::SandboxSpec {
+    crate::sandbox::SandboxSpec {
+        writable_root: state.to_path_buf(),
+        readable_root: state.to_path_buf(),
+        allow_network: true,
+        repo_git_dir: PathBuf::new(),
+        worktree_git_dir: PathBuf::new(),
+        runtime_dir: state.to_path_buf(),
+        hook_socket: PathBuf::new(),
+        tyba_exe: binary.to_path_buf(),
+        tyba_data_dir: PathBuf::new(),
+        home: PathBuf::new(),
+        tmpdir: None,
+        exec_path_dirs: Vec::new(),
+        agent: Default::default(),
+        read_allow_extra: Vec::new(),
+        data_dir_reads: Vec::new(),
+    }
+}
+
+/// O motivo do `Failed` pelo código de saída do auxiliar (README).
+pub fn exit_reason(code: Option<i32>) -> &'static str {
+    match code {
+        Some(0) => "exited",
+        Some(1) => "protocol",
+        Some(2) => "usage",
+        Some(3) => "state_dir",
+        Some(4) => "control_channel",
+        Some(5) => "build",
+        Some(6) => "ts_env",
+        Some(_) => "exited",
+        None => "killed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn compiled_hash_format_is_strict() {
+        assert!(parse_hex(&"0a".repeat(32)).is_some());
+        for bad in [
+            "",
+            &"A".repeat(64),
+            &"a".repeat(63),
+            &format!("{}\n", "a".repeat(64)),
+        ] {
+            assert_eq!(parse_hex(bad), None, "{bad:?}");
+        }
+    }
+
+    fn private_dir() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        d
+    }
+
+    #[test]
+    fn verify_reasons() {
+        let d = private_dir();
+        let bin = d.path().join(BINARY);
+        let good: [u8; 32] = Sha256::digest(b"binary").into();
+        assert_eq!(verify(&bin, Some(good)), Err("missing"));
+        std::fs::write(&bin, b"binary").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(verify(&bin, None), Err("no_hash"));
+        assert_eq!(verify(&bin, Some(good)), Ok(()));
+        assert_eq!(verify(&bin, Some([0; 32])), Err("integrity"));
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(verify(&bin, Some(good)), Err("binary_perms"));
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(verify(&bin, Some(good)), Err("binary_perms"));
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&bin, &link).unwrap();
+        assert_eq!(verify(&link, Some(good)), Err("binary_perms"));
+    }
+
+    #[test]
+    fn ts_env_is_refused_before_spawning() {
+        let d = private_dir();
+        let r = spawn_with(
+            Path::new("/bin/true"),
+            d.path(),
+            &[("TS_AUTHKEY", "x")],
+            false,
+        );
+        assert_eq!(r.err(), Some("ts_env"));
+    }
+
+    #[test]
+    fn ts_env_prefixes() {
+        assert!(ts_env("TS_AUTHKEY"));
+        assert!(ts_env("TSNET_FORCE_LOGIN"));
+        assert!(!ts_env("HOME"));
+        assert!(!ts_env("XTS_A"));
+    }
+
+    #[test]
+    fn exit_codes_map_to_reasons() {
+        assert_eq!(exit_reason(Some(6)), "ts_env");
+        assert_eq!(exit_reason(Some(3)), "state_dir");
+        assert_eq!(exit_reason(None), "killed");
+    }
+
+    /// Um "auxiliar" de shell: confere env vazio, stdin socket, e o grupo
+    /// próprio que o `killpg` derruba junto com um neto.
+    #[test]
+    fn spawn_has_empty_env_own_group_and_stop_kills_group() {
+        let d = private_dir();
+        let script = d.path().join("fake");
+        let out = d.path().join("out");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nenv > {o}.env\n[ -S /dev/stdin ] && echo sock > {o}.stdin\nsleep 60 &\necho $! > {o}.grandchild\nwait\n",
+                o = out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (helper, core) = spawn(&script, d.path()).unwrap();
+        let grandchild = {
+            let p = out.with_extension("grandchild");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(s) = std::fs::read_to_string(&p) {
+                    if let Ok(pid) = s.trim().parse::<i32>() {
+                        break pid;
+                    }
+                }
+                assert!(Instant::now() < deadline, "o script não rodou");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let env = std::fs::read_to_string(out.with_extension("env")).unwrap();
+        // `sh` acrescenta PWD/SHLVL/_ sozinho; nada herdado do teste.
+        for line in env.lines() {
+            let key = line.split('=').next().unwrap();
+            assert!(matches!(key, "PWD" | "SHLVL" | "_" | "OLDPWD"), "{line}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(out.with_extension("stdin"))
+                .unwrap()
+                .trim(),
+            "sock"
+        );
+        drop(core);
+        helper.stop(Duration::from_millis(100));
+        // SAFETY: só pergunta se o pid existe.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unsafe { libc::kill(grandchild, 0) } == 0 {
+            assert!(Instant::now() < deadline, "o neto sobreviveu ao killpg");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

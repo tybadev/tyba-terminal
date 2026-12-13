@@ -48,6 +48,8 @@ pub const DEFAULT_ORBIT_NOTES_DIR: &str = ".tyba/notas";
 /// no SQLite nem na UI, desligado por padrão (ausente = `false`); lido a cada
 /// sessão por [`crate::agent::codex_app_server`].
 pub const KEY_EXPERIMENTAL_CODEX_APP_SERVER: &str = "experimental.codex_app_server";
+/// Tailscale embutido ([`crate::tailnet`]): sem `true` o nó nunca sobe.
+pub const KEY_EXPERIMENTAL_TAILNET: &str = "experimental.tailnet";
 /// `[security] git_jail`: todo git que o TYBA dispara roda na jaula. Ausente =
 /// ligada; `false` volta ao detector (só repositório com config perigosa
 /// vista). Ver [`crate::sandbox::git::wrap`].
@@ -143,6 +145,12 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Bool,
     },
     Field {
+        section: "experimental",
+        name: "tailnet",
+        key: KEY_EXPERIMENTAL_TAILNET,
+        kind: Kind::Bool,
+    },
+    Field {
         section: "security",
         name: "git_jail",
         key: KEY_SECURITY_GIT_JAIL,
@@ -169,6 +177,7 @@ pub const FILE_KEYS: &[&str] = &[
     KEY_UI_SCALE,
     KEY_ORBIT_NOTES_DIR,
     KEY_EXPERIMENTAL_CODEX_APP_SERVER,
+    KEY_EXPERIMENTAL_TAILNET,
     KEY_SECURITY_GIT_JAIL,
 ];
 
