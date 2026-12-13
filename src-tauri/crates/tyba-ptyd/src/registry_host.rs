@@ -1,17 +1,24 @@
 //! O registro de sessões dentro do daemon (S2, protocolo v9): a árvore
 //! sessão → aba → pane do `tyba-registry`, guardada num arquivo próprio
-//! (`FileStorage`, JSON atômico, 0600) numa pasta privada conferida (0700,
-//! do usuário, sem symlink) e com trava de escritor único.
+//! (`SharedRegistry`, JSON atômico, 0600) numa pasta privada conferida (0700,
+//! do usuário, sem symlink).
 //!
 //! - **Só metadado** vai ao disco: o `Layout` (ids, rótulos, pastas,
 //!   splits). Scrollback e tela continuam só na memória do host.
-//! - **Abre tarde:** o arquivo só é aberto (e travado) no primeiro pedido de
-//!   registro. Um daemon de versão anterior que segue vivo só por sessões
-//!   antigas nunca recebe pedido de registro (o app novo só lhe manda
-//!   `hello`/`list`/`kill`) e por isso nunca segura a trava do novo.
+//! - **Trava por pedido:** cada pedido toma a trava do arquivo, relê se outro
+//!   processo mudou, aplica, grava e solta. Numa atualização com PTYs vivos o
+//!   daemon antigo segue de pé no mesmo perfil, e o novo atende o registro
+//!   do mesmo jeito; o antigo, se ainda for atendido, vê o estado do novo
+//!   (ou recusa a troca como `Stale`). A `instance` é a do arquivo, não a de
+//!   cada abertura.
 //! - **Leitura que falha não apaga nada:** arquivo ilegível, de versão
-//!   desconhecida ou fundo demais dá erro a cada pedido, e o arquivo fica
-//!   como está para quem souber lê-lo.
+//!   desconhecida, fundo demais ou acima do teto dá erro a cada pedido, e o
+//!   arquivo fica como está para quem souber lê-lo (acima do teto, a
+//!   mensagem diz como recomeçar).
+//! - **Teto:** cada texto tem teto próprio (no crate) e o snapshot redigido
+//!   serializado é medido depois de cada `Change`/`Replace`, antes de aceitar,
+//!   contra [`MAX_REGISTRY_BYTES`] — metade do corpo de um quadro, então o
+//!   `Get` sempre cabe.
 //! - **Redação na saída:** o snapshot sai com rótulos e títulos redigidos,
 //!   como no disco; o resultado das mutações só tem ids; os erros saem sem
 //!   caminho e sem trecho do arquivo (`public_message`).
@@ -20,8 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use tyba_registry::{Change, FileStorage, Layout, Outcome, Registry, RegistryError};
-use uuid::Uuid;
+use tyba_registry::{Change, Layout, Outcome, ReplaceGuard, SharedRegistry, Stamp};
 
 use crate::protocol::{RegistryVersion, MAX_BODY_BYTES};
 
@@ -38,47 +44,19 @@ pub struct RegistrySetup {
     pub redact: SharedRedact,
 }
 
-/// Teto do layout serializado. Metade do corpo de um quadro: o snapshot
-/// redigido (a marca pode ser mais longa que o segredo curto) ainda cabe.
+/// Teto do snapshot redigido serializado (e do arquivo). Metade do corpo de
+/// um quadro: o `Get` serializa o mesmo snapshot e cabe com folga.
 pub const MAX_REGISTRY_BYTES: usize = MAX_BODY_BYTES as usize / 2;
-
-struct Open {
-    registry: Registry,
-    instance: Uuid,
-}
 
 pub struct RegistryHost {
     setup: Option<RegistrySetup>,
-    open: Mutex<Option<Arc<Open>>>,
+    open: Mutex<Option<Arc<SharedRegistry>>>,
 }
 
-/// Erro de uma mutação: o do registro, ou o layout que passaria do teto.
-enum Refused {
-    Registry(RegistryError),
-    TooBig,
-}
-
-impl From<RegistryError> for Refused {
-    fn from(e: RegistryError) -> Self {
-        Refused::Registry(e)
-    }
-}
-
-impl Refused {
-    fn message(&self) -> String {
-        match self {
-            Refused::Registry(e) => e.public_message(),
-            Refused::TooBig => {
-                format!("o registro passaria de {MAX_REGISTRY_BYTES} bytes; nada mudou")
-            }
-        }
-    }
-}
-
-fn fits(layout: &Layout) -> Result<(), Refused> {
-    match serde_json::to_vec(layout) {
-        Ok(bytes) if bytes.len() <= MAX_REGISTRY_BYTES => Ok(()),
-        _ => Err(Refused::TooBig),
+fn version(stamp: Stamp) -> RegistryVersion {
+    RegistryVersion {
+        instance: stamp.instance,
+        generation: stamp.generation,
     }
 }
 
@@ -90,9 +68,10 @@ impl RegistryHost {
         }
     }
 
-    /// O registro aberto, abrindo na primeira vez. Sem `setup` (o
-    /// `tyba-ptyd` remoto, por ora), recusa.
-    fn registry(&self) -> Result<Arc<Open>, String> {
+    /// O registro, aberto (a pasta conferida) no primeiro pedido. Abrir não
+    /// trava nada: a trava é de cada pedido. Sem `setup` (o `tyba-ptyd`
+    /// remoto, por ora), recusa.
+    fn registry(&self) -> Result<Arc<SharedRegistry>, String> {
         let setup = self
             .setup
             .as_ref()
@@ -108,65 +87,65 @@ impl RegistryHost {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("registro: falha de E/S ({:?})", e.kind()))?;
         }
-        let storage = FileStorage::open(&setup.dir).map_err(|e| e.public_message())?;
         let redact = Arc::clone(&setup.redact);
-        let registry = Registry::open(Box::new(storage), Box::new(move |s| redact(s)))
-            .map_err(|e| e.public_message())?;
-        let opened = Arc::new(Open {
-            registry,
-            instance: Uuid::new_v4(),
-        });
+        let registry =
+            SharedRegistry::open(&setup.dir, Box::new(move |s| redact(s)), MAX_REGISTRY_BYTES)
+                .map_err(|e| e.public_message())?;
+        let opened = Arc::new(registry);
         *open = Some(Arc::clone(&opened));
         Ok(opened)
     }
 
     /// O snapshot redigido, em JSON (o corpo do `Registry`).
     pub fn get(&self) -> Result<(RegistryVersion, Vec<u8>), String> {
-        let open = self.registry()?;
-        let (generation, layout) = open.registry.snapshot_redacted();
+        let registry = self.registry()?;
+        let (stamp, layout) = registry
+            .snapshot_redacted()
+            .map_err(|e| e.public_message())?;
         let body = serde_json::to_vec(&layout).map_err(|_| "registro: falha ao serializar")?;
         if body.len() > MAX_BODY_BYTES as usize {
             return Err(format!(
                 "o registro passa de {MAX_BODY_BYTES} bytes e não cabe na resposta"
             ));
         }
-        Ok((
-            RegistryVersion {
-                instance: open.instance,
-                generation,
-            },
-            body,
-        ))
+        Ok((version(stamp), body))
     }
 
     pub fn change(&self, change: Change) -> Result<(RegistryVersion, Outcome), String> {
-        let open = self.registry()?;
-        let (generation, outcome) = open
-            .registry
-            .update_at(None, |l| -> Result<Outcome, Refused> {
-                let out = l.apply(change)?;
-                fits(l)?;
-                Ok(out)
-            })
-            .map_err(|e| e.message())?;
-        Ok((
-            RegistryVersion {
-                instance: open.instance,
-                generation,
-            },
-            outcome,
-        ))
+        let registry = self.registry()?;
+        let (stamp, outcome) = registry.change(change).map_err(|e| e.public_message())?;
+        Ok((version(stamp), outcome))
     }
 
-    /// Troca o layout inteiro pelo do corpo (JSON).
+    /// Troca o layout inteiro pelo do corpo (JSON). Sempre guardada: com
+    /// `expect` (o snapshot em cima do qual o layout foi feito) ou, só no
+    /// registro nunca gravado, com `migrate` (a migração do SQLite do app).
     pub fn replace(
         &self,
         body: &[u8],
         expect: Option<RegistryVersion>,
+        migrate: bool,
     ) -> Result<RegistryVersion, String> {
-        let open = self.registry()?;
+        let guard =
+            match (expect, migrate) {
+                (Some(v), false) => ReplaceGuard::Version(Stamp {
+                    instance: v.instance,
+                    generation: v.generation,
+                }),
+                (None, true) => ReplaceGuard::Empty,
+                (Some(_), true) => return Err("troca com `expect` e `migrate`: escolha um".into()),
+                (None, false) => return Err(
+                    "troca sem `expect`: mande o snapshot de base (ou `migrate` no registro vazio)"
+                        .into(),
+                ),
+            };
+        let registry = self.registry()?;
+        // O corpo mede o que chega; o teto que vale é o do snapshot redigido,
+        // conferido pelo registro antes de aceitar.
         if body.len() > MAX_REGISTRY_BYTES {
-            return Err(Refused::TooBig.message());
+            return Err(format!(
+                "o registro passaria de {MAX_REGISTRY_BYTES} bytes; nada mudou"
+            ));
         }
         // O erro do `serde_json` cita o trecho que não leu: sai só a posição.
         let layout: Layout = serde_json::from_slice(body).map_err(|e| {
@@ -176,20 +155,9 @@ impl RegistryHost {
                 e.column()
             )
         })?;
-        let expect = match expect {
-            Some(v) if v.instance != open.instance => {
-                return Err("o registro foi reaberto desde aquele snapshot; nada mudou".into())
-            }
-            Some(v) => Some(v.generation),
-            None => None,
-        };
-        let generation = open
-            .registry
-            .replace(layout, expect)
+        let stamp = registry
+            .replace(layout, guard)
             .map_err(|e| e.public_message())?;
-        Ok(RegistryVersion {
-            instance: open.instance,
-            generation,
-        })
+        Ok(version(stamp))
     }
 }

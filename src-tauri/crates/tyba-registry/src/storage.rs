@@ -18,6 +18,18 @@
 //! tem de ser dele e é fechada para 0700), arquivo 0600. Symlink no lugar da
 //! pasta ou do arquivo é recusado; o arquivo é aberto sem seguir symlink e
 //! conferido pelo descritor aberto.
+//!
+//! **Mais de um processo.** Numa atualização com PTYs vivos o daemon antigo
+//! segue de pé e o novo abre o mesmo arquivo. A trava (`registry.lock`) só
+//! dura um pedido ([`FileStorage::lock`]): quem a toma relê o arquivo, aplica,
+//! grava e solta. O arquivo leva a própria identidade ([`Stamp`]: `instance`,
+//! que nasce na primeira gravação, e `generation`, que sobe a cada uma): é
+//! por ela que cada processo sabe se o que tem na memória ainda é o atual.
+//!
+//! **Arquivo acima do teto.** Erro claro a cada pedido, e o arquivo fica como
+//! está. Recuperação: mover o `registry.json` para fora da pasta do registro
+//! (ex.: `registry.json.bak`); o registro recomeça vazio e a migração do app
+//! o enche de novo.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -32,9 +44,14 @@ pub const FILE_NAME: &str = "registry.json";
 /// Versão do formato do arquivo. Versão desconhecida é erro: o registro não
 /// regrava por cima do que não entende (um TYBA mais novo pode ter escrito).
 pub const FORMAT_VERSION: u32 = 1;
-/// Teto de leitura: metadado de layout não chega perto disso; um arquivo
-/// maior é lixo e não vai para a memória.
+/// Teto de leitura padrão: metadado de layout não chega perto disso; um
+/// arquivo maior é lixo e não vai para a memória. Quem grava pode pedir um
+/// teto menor ([`FileStorage::with_max_bytes`]), que vale nos dois sentidos.
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Quanto um pedido espera a trava de outro processo antes de desistir
+/// (`Busy`). Um pedido segura a trava por milissegundos.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -51,9 +68,15 @@ pub enum StorageError {
     /// Armazenamento de fora do crate (o SQLite do app na S1b).
     #[error("registro: {0}")]
     Other(String),
-    /// Outro processo já segura o arquivo (um só escritor por pasta).
-    #[error("registro aberto por outro processo")]
+    /// Outro processo segurou a trava por mais que a espera de um pedido.
+    #[error("registro ocupado por outro processo")]
     Busy,
+    /// O arquivo no disco passa do teto: fica como está.
+    #[error(
+        "o registro no disco passa de {max} bytes; para recomeçar, mova o \
+         registry.json para fora da pasta do registro"
+    )]
+    TooBig { max: u64 },
 }
 
 impl StorageError {
@@ -70,9 +93,10 @@ impl StorageError {
                 "registro inseguro: a pasta ou o arquivo não é privado do usuário".into()
             }
             StorageError::Other(_) => "registro: falha do armazenamento".into(),
-            StorageError::UnknownVersion(_) | StorageError::TooDeep(_) | StorageError::Busy => {
-                self.to_string()
-            }
+            StorageError::UnknownVersion(_)
+            | StorageError::TooDeep(_)
+            | StorageError::Busy
+            | StorageError::TooBig { .. } => self.to_string(),
         }
     }
 }
@@ -107,16 +131,32 @@ impl Storage for MemoryStorage {
     }
 }
 
+/// A identidade do arquivo: `instance` nasce na primeira gravação e fica;
+/// `generation` sobe a cada gravação. Dois processos com o mesmo `Stamp`
+/// viram o mesmo arquivo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    pub instance: uuid::Uuid,
+    pub generation: u64,
+}
+
 #[derive(Serialize)]
 struct FileOut<'a> {
     version: u32,
     #[serde(flatten)]
+    stamp: Stamp,
+    #[serde(flatten)]
     layout: &'a Layout,
 }
 
-/// A versão já foi conferida antes (ver `load`).
+/// A versão já foi conferida antes (ver `load`). Arquivo sem `instance`
+/// (gravado antes dela existir) lê com a nula: a próxima gravação dá uma.
 #[derive(Deserialize)]
 struct FileIn {
+    #[serde(default)]
+    instance: uuid::Uuid,
+    #[serde(default)]
+    generation: u64,
     #[serde(flatten)]
     layout: Layout,
 }
@@ -124,38 +164,69 @@ struct FileIn {
 /// O arquivo do registro: `<dir>/registry.json`.
 pub struct FileStorage {
     dir: PathBuf,
-    /// A trava de `<dir>/registry.lock`, segura enquanto este valor vive:
-    /// um escritor só por pasta. Dois daemons de versões diferentes do app
-    /// (mesmo perfil, mesma pasta de dados) não regravam o arquivo um por
-    /// cima do outro — o segundo recebe [`StorageError::Busy`].
-    _lock: std::fs::File,
+    max_bytes: u64,
 }
 
 /// O nome da trava, ao lado do arquivo.
 pub const LOCK_NAME: &str = "registry.lock";
 
+/// A trava de `<dir>/registry.lock`, segura enquanto este valor vive.
+pub struct FileLock(#[allow(dead_code)] std::fs::File);
+
 impl FileStorage {
-    /// Cria (0700) ou confere a pasta privada `dir`, pega a trava de
-    /// escritor único e só então apaga temporários órfãos de gravação
-    /// interrompida (com a trava, nenhum outro processo está gravando).
-    /// Pastas acima dela têm de existir.
+    /// Cria (0700) ou confere a pasta privada `dir` e, com a trava, apaga
+    /// temporários órfãos de gravação interrompida (com a trava, nenhum
+    /// outro processo está gravando). Pastas acima dela têm de existir. A
+    /// trava não fica: cada pedido a toma de novo ([`Self::lock`]).
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let dir = dir.into();
         create_private_dir(&dir)?;
-        let lock = lock_dir(&dir)?;
-        remove_orphan_temps(&dir)?;
-        Ok(Self { dir, _lock: lock })
+        let storage = Self {
+            dir,
+            max_bytes: MAX_FILE_BYTES,
+        };
+        let _lock = storage.lock()?;
+        remove_orphan_temps(&storage.dir)?;
+        Ok(storage)
+    }
+
+    /// Teto do arquivo, ao ler e ao gravar (acima: [`StorageError::TooBig`]
+    /// ao ler; ao gravar, quem chama confere antes com [`Self::encode`]).
+    pub fn with_max_bytes(mut self, max: u64) -> Self {
+        self.max_bytes = max.min(MAX_FILE_BYTES);
+        self
     }
 
     pub fn path(&self) -> PathBuf {
         self.dir.join(FILE_NAME)
     }
-}
 
-impl Storage for FileStorage {
-    fn load(&self) -> Result<Option<Layout>, StorageError> {
+    /// Toma a trava de escritor, esperando até [`LOCK_WAIT`] por outro
+    /// processo que esteja no meio de um pedido.
+    pub fn lock(&self) -> Result<FileLock, StorageError> {
+        self.lock_within(LOCK_WAIT)
+    }
+
+    fn lock_within(&self, wait: std::time::Duration) -> Result<FileLock, StorageError> {
+        let file = open_lock_file(&self.dir)?;
+        let until = std::time::Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(FileLock(file)),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(LOCK_POLL)
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(StorageError::Busy),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// O arquivo com a identidade dele; `None` se nunca foi gravado. Pede a
+    /// trava (de quem chama) para que leitura e gravação não se cruzem.
+    pub fn read(&self, _lock: &FileLock) -> Result<Option<(Stamp, Layout)>, StorageError> {
         let path = self.path();
-        let Some(bytes) = read_private_file(&path)? else {
+        let Some(bytes) = read_private_file(&path, self.max_bytes)? else {
             return Ok(None);
         };
         let version = serde_json::from_slice::<serde_json::Value>(&bytes)?
@@ -165,20 +236,67 @@ impl Storage for FileStorage {
         if version != u64::from(FORMAT_VERSION) {
             return Err(StorageError::UnknownVersion(version));
         }
-        let mut layout = serde_json::from_slice::<FileIn>(&bytes)?.layout;
+        let file = serde_json::from_slice::<FileIn>(&bytes)?;
+        let mut layout = file.layout;
         check_depth(&layout)?;
         layout.repair_refs();
-        Ok(Some(layout))
+        let stamp = Stamp {
+            instance: file.instance,
+            generation: file.generation,
+        };
+        Ok(Some((stamp, layout)))
+    }
+
+    /// Os bytes que [`Self::write`] gravaria: quem chama mede antes de
+    /// aceitar a mudança.
+    pub fn encode(stamp: Stamp, layout: &Layout) -> Result<Vec<u8>, StorageError> {
+        check_depth(layout)?;
+        Ok(serde_json::to_vec(&FileOut {
+            version: FORMAT_VERSION,
+            stamp,
+            layout,
+        })?)
+    }
+
+    /// Grava `bytes` (de [`Self::encode`]) por cima, atômico.
+    pub fn write(&self, _lock: &FileLock, bytes: &[u8]) -> Result<(), StorageError> {
+        if bytes.len() as u64 > self.max_bytes {
+            return Err(StorageError::TooBig {
+                max: self.max_bytes,
+            });
+        }
+        write_atomic(&self.dir, &self.path(), bytes)?;
+        Ok(())
+    }
+}
+
+/// Pelo [`crate::Registry`] (um processo só, como o app no Windows): cada
+/// gravação toma a trava e sobe a geração do arquivo, para que um
+/// [`crate::SharedRegistry`] na mesma pasta veja a mudança.
+impl Storage for FileStorage {
+    fn load(&self) -> Result<Option<Layout>, StorageError> {
+        let lock = self.lock()?;
+        Ok(self.read(&lock)?.map(|(_, layout)| layout))
     }
 
     fn save(&self, layout: &Layout) -> Result<(), StorageError> {
-        check_depth(layout)?;
-        let bytes = serde_json::to_vec(&FileOut {
-            version: FORMAT_VERSION,
-            layout,
-        })?;
-        write_atomic(&self.dir, &self.path(), &bytes)?;
-        Ok(())
+        let lock = self.lock()?;
+        let stamp = match self.read(&lock) {
+            Ok(Some((stamp, _))) if !stamp.instance.is_nil() => Stamp {
+                generation: stamp.generation + 1,
+                ..stamp
+            },
+            Ok(Some((stamp, _))) => Stamp {
+                instance: uuid::Uuid::new_v4(),
+                generation: stamp.generation + 1,
+            },
+            // Nada gravado, ou ilegível: o `Registry` já decidiu regravar.
+            _ => Stamp {
+                instance: uuid::Uuid::new_v4(),
+                generation: 1,
+            },
+        };
+        self.write(&lock, &Self::encode(stamp, layout)?)
     }
 }
 
@@ -193,8 +311,8 @@ fn check_depth(layout: &Layout) -> Result<(), StorageError> {
 
 /// Lê o arquivo sem seguir symlink (`O_NOFOLLOW`; `O_NONBLOCK` para um FIFO
 /// no lugar não travar a abertura) e confere pelo descritor aberto: arquivo
-/// regular, do próprio usuário, até [`MAX_FILE_BYTES`]. `None` se não existe.
-fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
+/// regular, do próprio usuário, até `max` bytes. `None` se não existe.
+fn read_private_file(path: &Path, max: u64) -> Result<Option<Vec<u8>>, StorageError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -232,27 +350,20 @@ fn read_private_file(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
             )));
         }
     }
-    let too_big = || {
-        StorageError::Unsafe(format!(
-            "{} passa de {MAX_FILE_BYTES} bytes",
-            path.display()
-        ))
-    };
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(too_big());
+    if meta.len() > max {
+        return Err(StorageError::TooBig { max });
     }
     // O tamanho pode crescer entre o `fstat` e a leitura: o teto vale de novo.
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(too_big());
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(StorageError::TooBig { max });
     }
     Ok(Some(bytes))
 }
 
-/// Abre `<dir>/registry.lock` (0600, sem seguir symlink) e pega a trava
-/// exclusiva sem esperar.
-fn lock_dir(dir: &Path) -> Result<std::fs::File, StorageError> {
+/// Abre `<dir>/registry.lock` (0600, sem seguir symlink).
+fn open_lock_file(dir: &Path) -> Result<std::fs::File, StorageError> {
     let path = dir.join(LOCK_NAME);
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -280,11 +391,7 @@ fn lock_dir(dir: &Path) -> Result<std::fs::File, StorageError> {
             path.display()
         )));
     }
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(StorageError::Busy),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
-    }
+    Ok(file)
 }
 
 /// Prefixo e sufixo do temporário: `.registry.json.<uuid>.tmp`.
@@ -521,6 +628,10 @@ mod tests {
         // ...e um arquivo assim (escrito por fora) não abre vazio: dá erro.
         let bytes = serde_json::to_vec(&FileOut {
             version: FORMAT_VERSION,
+            stamp: Stamp {
+                instance: Uuid::new_v4(),
+                generation: 1,
+            },
             layout: &deep,
         })
         .unwrap();
@@ -554,17 +665,19 @@ mod tests {
         let link = tmp.path().join("link.json");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(matches!(
-            read_private_file(&link),
+            read_private_file(&link, MAX_FILE_BYTES),
             Err(StorageError::Unsafe(_))
         ));
-        assert!(read_private_file(&target).unwrap().is_some());
+        assert!(read_private_file(&target, MAX_FILE_BYTES)
+            .unwrap()
+            .is_some());
 
         let fifo = tmp.path().join("fifo.json");
         let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: `c` é um caminho C válido até o fim da chamada.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         assert!(matches!(
-            read_private_file(&fifo),
+            read_private_file(&fifo, MAX_FILE_BYTES),
             Err(StorageError::Unsafe(_))
         ));
     }
@@ -659,16 +772,67 @@ mod tests {
         assert!(matches!(storage.load(), Err(StorageError::Unsafe(_))));
     }
 
-    /// Um escritor só por pasta: o segundo `open` recebe `Busy` enquanto o
-    /// primeiro vive, e abre depois que ele sai.
+    /// A trava só dura um pedido: enquanto um processo a segura, o outro
+    /// espera e, passada a espera, recebe `Busy`; solta, o outro a toma.
     #[test]
-    fn a_second_writer_is_busy_until_the_first_goes_away() {
+    fn the_lock_is_held_per_request_not_per_open() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("reg");
         let first = FileStorage::open(&dir).unwrap();
-        assert!(matches!(FileStorage::open(&dir), Err(StorageError::Busy)));
-        drop(first);
-        FileStorage::open(&dir).unwrap();
+        // Abrir não segura a trava: outro abre a mesma pasta.
+        let second = FileStorage::open(&dir).unwrap();
+        let held = first.lock().unwrap();
+        assert!(matches!(
+            second.lock_within(std::time::Duration::from_millis(30)),
+            Err(StorageError::Busy)
+        ));
+        drop(held);
+        second.lock().unwrap();
+    }
+
+    /// Cada gravação pelo `Storage` sobe a geração do arquivo e guarda a
+    /// mesma `instance`.
+    #[test]
+    fn saves_keep_the_instance_and_bump_the_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FileStorage::open(tmp.path().join("reg")).unwrap();
+        storage.save(&sample()).unwrap();
+        let lock = storage.lock().unwrap();
+        let (a, _) = storage.read(&lock).unwrap().unwrap();
+        drop(lock);
+        storage.save(&sample()).unwrap();
+        let lock = storage.lock().unwrap();
+        let (b, _) = storage.read(&lock).unwrap().unwrap();
+        assert!(!a.instance.is_nil());
+        assert_eq!(b.instance, a.instance);
+        assert_eq!(b.generation, a.generation + 1);
+    }
+
+    /// Arquivo acima do teto: erro claro com o caminho de recuperação, e o
+    /// arquivo fica como está.
+    #[test]
+    fn a_file_above_the_cap_is_a_clear_error_and_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FileStorage::open(tmp.path().join("reg"))
+            .unwrap()
+            .with_max_bytes(64);
+        let big = format!(
+            r#"{{"version":1,"sessions":[],"pad":"{}"}}"#,
+            "x".repeat(100)
+        );
+        std::fs::write(storage.path(), &big).unwrap();
+        let err = storage.load().unwrap_err();
+        assert!(matches!(err, StorageError::TooBig { max: 64 }));
+        assert!(
+            err.public_message().contains("mova o registry.json"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(storage.path()).unwrap(), big);
+        let lock = storage.lock().unwrap();
+        assert!(matches!(
+            storage.write(&lock, big.as_bytes()),
+            Err(StorageError::TooBig { .. })
+        ));
     }
 
     /// O erro que sai do processo não leva caminho nem trecho do arquivo.

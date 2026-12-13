@@ -979,6 +979,125 @@ impl Layout {
     }
 }
 
+// ---- tetos e conferência do layout inteiro ----
+
+/// Teto do rótulo da sessão e do título da aba, em bytes. A redação pode
+/// alongar o texto (a marca é maior que um segredo curto): o teto por campo
+/// limita quanto, e o teto do snapshot inteiro fica com quem grava.
+pub const MAX_LABEL_BYTES: usize = 512;
+/// Teto da pasta da sessão (`PATH_MAX` do Linux).
+pub const MAX_PATH_BYTES: usize = 4096;
+/// Teto da cor (um nome ou `#rrggbb`).
+pub const MAX_COLOR_BYTES: usize = 64;
+/// Teto do grupo da lateral.
+pub const MAX_GROUP_BYTES: usize = 256;
+/// Teto das telas opacas (`view`, `side_view`).
+pub const MAX_VIEW_BYTES: usize = 1024;
+
+/// Recusa o texto acima de `max` bytes.
+pub(crate) fn check_len(
+    field: &'static str,
+    text: Option<&str>,
+    max: usize,
+) -> Result<(), RegistryError> {
+    match text {
+        Some(t) if t.len() > max => Err(RegistryError::FieldTooLong { field, max }),
+        _ => Ok(()),
+    }
+}
+
+impl Layout {
+    /// O layout inteiro dentro das regras que as operações garantem e que um
+    /// layout vindo de fora (a troca inteira, o arquivo) pode furar: cada
+    /// texto no teto dele e nenhum id repetido (sessão, aba, pane, PTY).
+    pub fn validate(&self) -> Result<(), RegistryError> {
+        let (mut sessions, mut tabs, mut panes, mut ptys) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for session in &self.sessions {
+            sessions.push(session.id);
+            check_len("label", Some(&session.label), MAX_LABEL_BYTES)?;
+            check_len("repo_root", session.repo_root.as_deref(), MAX_PATH_BYTES)?;
+            check_len("color", session.color.as_deref(), MAX_COLOR_BYTES)?;
+            check_len("group", session.group.as_deref(), MAX_GROUP_BYTES)?;
+            check_len("side_view", session.side_view.as_deref(), MAX_VIEW_BYTES)?;
+            for tab in &session.tabs {
+                tabs.push(tab.id);
+                check_len("title", tab.title.as_deref(), MAX_LABEL_BYTES)?;
+                check_len("view", tab.view.as_deref(), MAX_VIEW_BYTES)?;
+                if let Some(root) = &tab.root {
+                    root.collect_ids(&mut panes, &mut ptys);
+                }
+            }
+        }
+        for ids in [sessions, tabs, panes, ptys] {
+            let mut seen = HashSet::with_capacity(ids.len());
+            if let Some(id) = ids.into_iter().find(|id| !seen.insert(*id)) {
+                return Err(RegistryError::DuplicateId(id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Leva o histórico de abas de `old` para as sessões que continuam em
+    /// `self` (o histórico não vai ao disco nem pelo fio): só as abas que
+    /// ainda existem e não são a ativa.
+    pub fn carry_history_from(&mut self, old: &Layout) {
+        for session in self.sessions.iter_mut() {
+            let Some(before) = old.session(session.id) else {
+                continue;
+            };
+            let alive: HashSet<TabId> = session.tabs.iter().map(|t| t.id).collect();
+            session.history = before
+                .history
+                .iter()
+                .copied()
+                .filter(|t| alive.contains(t) && Some(*t) != session.active_tab)
+                .collect();
+        }
+    }
+
+    /// O painel ao lado da coluna de abas: tela (opaca), proporção e se está
+    /// expandido. Proporção fora de 0.1–0.9 é trazida para dentro; NaN e
+    /// infinito são recusados.
+    pub fn set_side_panel(
+        &mut self,
+        session: SessionId,
+        side_view: Option<String>,
+        side_ratio: f64,
+        side_expanded: bool,
+    ) -> Result<(), RegistryError> {
+        if !side_ratio.is_finite() {
+            return Err(RegistryError::InvalidRatio(side_ratio));
+        }
+        check_len("side_view", side_view.as_deref(), MAX_VIEW_BYTES)?;
+        let idx = self.session_index(session)?;
+        let s = &mut self.sessions[idx];
+        s.side_view = side_view;
+        s.side_ratio = side_ratio.clamp(MIN_RATIO, MAX_RATIO);
+        s.side_expanded = side_expanded;
+        Ok(())
+    }
+
+    /// Maximiza `pane` na aba `tab` (e lhe dá o foco), ou desfaz com `None`.
+    /// Como o `restore_zoom` do app: só um pane de um split.
+    pub fn set_zoom(&mut self, tab: TabId, pane: Option<PaneId>) -> Result<(), RegistryError> {
+        let (si, ti) = self.tab_index(tab)?;
+        let tab = &mut self.sessions[si].tabs[ti];
+        let Some(pane) = pane else {
+            tab.zoomed = None;
+            return Ok(());
+        };
+        match tab.root.as_ref() {
+            Some(root @ PaneNode::Split { .. }) if root.is_leaf(pane) => {}
+            Some(root) if root.is_leaf(pane) => return Err(RegistryError::NotASplit(pane)),
+            _ => return Err(RegistryError::PaneNotFound(pane)),
+        }
+        tab.active_pane = Some(pane);
+        tab.zoomed = Some(pane);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

@@ -4,7 +4,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{SendError, SyncSender, TrySendError};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -43,8 +44,74 @@ const AGENT_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const AGENT_TREE_DEPTH: usize = 64;
 
-/// Quem recebe a saída: a fila de saída de uma conexão.
-pub type Outbox = SyncSender<Frame<Reply>>;
+/// Quem recebe a saída: a fila de saída de uma conexão, com teto em quadros
+/// (cheia, `send` espera e `try_send` devolve `Full`) e em bytes à espera
+/// (passou, a conexão cai: `cut` a derruba e o quadro é recusado como se a
+/// fila tivesse fechado). Só o teto de quadros deixaria uma conexão que não
+/// lê acumular 1024 anéis de 1 MiB ou snapshots de 4 MiB.
+#[derive(Clone)]
+pub struct Outbox {
+    tx: SyncSender<Frame<Reply>>,
+    queued: Arc<AtomicUsize>,
+    max_bytes: usize,
+    cut: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// O que um quadro conta na fila: o corpo e uma folga pelo cabeçalho.
+pub fn queued_bytes(frame: &Frame<Reply>) -> usize {
+    frame.body.len() + 256
+}
+
+// `send`/`try_send` devolvem o quadro no erro, como os do `SyncSender`.
+#[allow(clippy::result_large_err)]
+impl Outbox {
+    /// `queued` é o contador de bytes à espera: quem tira da fila desconta
+    /// ([`queued_bytes`]).
+    pub fn new(
+        tx: SyncSender<Frame<Reply>>,
+        queued: Arc<AtomicUsize>,
+        max_bytes: usize,
+        cut: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Outbox {
+            tx,
+            queued,
+            max_bytes,
+            cut,
+        }
+    }
+
+    /// Reserva os bytes do quadro; passou do teto, derruba a conexão.
+    fn reserve(&self, cost: usize) -> bool {
+        let before = self.queued.fetch_add(cost, Ordering::SeqCst);
+        if before.saturating_add(cost) > self.max_bytes {
+            self.queued.fetch_sub(cost, Ordering::SeqCst);
+            (self.cut)();
+            return false;
+        }
+        true
+    }
+
+    pub fn send(&self, frame: Frame<Reply>) -> Result<(), SendError<Frame<Reply>>> {
+        let cost = queued_bytes(&frame);
+        if !self.reserve(cost) {
+            return Err(SendError(frame));
+        }
+        self.tx.send(frame).inspect_err(|_| {
+            self.queued.fetch_sub(cost, Ordering::SeqCst);
+        })
+    }
+
+    pub fn try_send(&self, frame: Frame<Reply>) -> Result<(), TrySendError<Frame<Reply>>> {
+        let cost = queued_bytes(&frame);
+        if !self.reserve(cost) {
+            return Err(TrySendError::Disconnected(frame));
+        }
+        self.tx.try_send(frame).inspect_err(|_| {
+            self.queued.fetch_sub(cost, Ordering::SeqCst);
+        })
+    }
+}
 
 struct Output {
     ring: VecDeque<u8>,
@@ -966,6 +1033,46 @@ fn reap(pty: &Pty) -> Option<i32> {
 mod tests {
     use super::*;
 
+    /// Fila de `cap` quadros sem teto de bytes (o teto tem teste próprio).
+    fn channel(cap: usize) -> (Outbox, std::sync::mpsc::Receiver<Frame<Reply>>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(cap);
+        let outbox = Outbox::new(tx, Arc::default(), usize::MAX, Arc::new(|| {}));
+        (outbox, rx)
+    }
+
+    /// Passar do teto de bytes à espera derruba a conexão e recusa o
+    /// quadro; o que sai da fila libera espaço.
+    #[test]
+    fn the_outbox_cuts_the_connection_past_its_byte_cap() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cutter = Arc::clone(&cut);
+        let outbox = Outbox::new(
+            tx,
+            Arc::clone(&queued),
+            4096,
+            Arc::new(move || cutter.store(true, Ordering::SeqCst)),
+        );
+        let id = Uuid::new_v4();
+        let chunk = || Frame::with_body(Reply::Output { id }, vec![0u8; 1500]);
+        outbox.send(chunk()).unwrap();
+        outbox.try_send(chunk()).unwrap();
+        assert!(!cut.load(Ordering::SeqCst));
+        assert!(matches!(
+            outbox.try_send(chunk()),
+            Err(TrySendError::Disconnected(_))
+        ));
+        assert!(cut.load(Ordering::SeqCst));
+        assert!(outbox.send(chunk()).is_err());
+        // Quem escreve no socket desconta o que tirou.
+        let frame = rx.recv().unwrap();
+        queued.fetch_sub(queued_bytes(&frame), Ordering::SeqCst);
+        cut.store(false, Ordering::SeqCst);
+        outbox.send(chunk()).unwrap();
+        assert!(!cut.load(Ordering::SeqCst));
+    }
+
     /// Um master que não consegue duplicar o fd de leitura (o `EMFILE` real).
     struct NoReader(Box<dyn MasterPty + Send>);
 
@@ -1041,7 +1148,7 @@ mod tests {
     /// onde ela foi, e o que entrasse agora voltaria como não visto.
     #[test]
     fn a_chunk_late_for_a_closed_delivery_does_not_reach_the_queue() {
-        let (outbox, queue) = std::sync::mpsc::sync_channel(4);
+        let (outbox, queue) = channel(4);
         let delivery = Mutex::new(Delivery { pos: 3, open: true });
         let id = Uuid::new_v4();
         assert!(deliver(
@@ -1067,7 +1174,7 @@ mod tests {
 
     #[test]
     fn a_queue_that_fell_drops_the_subscriber() {
-        let (outbox, queue) = std::sync::mpsc::sync_channel(4);
+        let (outbox, queue) = channel(4);
         drop(queue);
         let delivery = Mutex::new(Delivery { pos: 0, open: true });
         let frame = Frame::with_body(Reply::Output { id: Uuid::new_v4() }, b"x".to_vec());
@@ -1196,7 +1303,7 @@ mod tests {
 
     /// Liga uma fila de `cap` quadros e tira o `Attached` dela.
     fn attached(host: &Host, id: Uuid, conn: u64, cap: usize) -> (Outbox, Queue) {
-        let (outbox, queue) = std::sync::mpsc::sync_channel(cap);
+        let (outbox, queue) = channel(cap);
         host.attach(id, conn, conn, &outbox).unwrap();
         assert!(matches!(
             queue.recv().unwrap().header,

@@ -129,6 +129,24 @@ impl PaneNode {
         }
     }
 
+    /// Os ids da árvore: os panes (folhas e splits) em `panes`, os PTYs
+    /// das folhas em `ptys`.
+    pub fn collect_ids(&self, panes: &mut Vec<PaneId>, ptys: &mut Vec<PtyId>) {
+        match self {
+            PaneNode::Leaf { id, pty } => {
+                panes.push(*id);
+                ptys.push(*pty);
+            }
+            PaneNode::Split {
+                id, first, second, ..
+            } => {
+                panes.push(*id);
+                first.collect_ids(panes, ptys);
+                second.collect_ids(panes, ptys);
+            }
+        }
+    }
+
     pub fn leaf_ptys(&self, out: &mut Vec<PtyId>) {
         match self {
             PaneNode::Leaf { pty, .. } => out.push(*pty),

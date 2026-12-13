@@ -11,17 +11,21 @@ use std::sync::Arc;
 
 use tyba_ptyd::host::Host;
 use tyba_ptyd::protocol::{
-    read_frame, write_frame, Frame, RegistryVersion, Reply, Request, PROTOCOL_VERSION,
+    read_frame, write_frame, Frame, RegistryVersion, Reply, Request, Sweep, MAX_BODY_BYTES,
+    PROTOCOL_VERSION,
 };
-use tyba_ptyd::registry_host::{RegistrySetup, SharedRedact};
+use tyba_ptyd::registry_host::{RegistrySetup, SharedRedact, MAX_REGISTRY_BYTES};
 use tyba_ptyd::server::Server;
 use tyba_registry::{Change, Layout, Outcome, SplitKind};
 use uuid::Uuid;
 
-/// Redator sintético: a palavra que começa com `sk-` vira marca.
+/// Redator sintético: a palavra que começa com `sk-` vira marca, e a senha
+/// de URL `:x@` também (a marca é mais longa: a redação alonga o texto, como
+/// a do app em `a://:x@`).
 fn fake_redact() -> SharedRedact {
     Arc::new(|s: &str| {
-        s.split(' ')
+        s.replace(":x@", ":[REDACTED]@")
+            .split(' ')
             .map(|w| {
                 if w.starts_with("sk-") {
                     "[REDACTED]"
@@ -165,8 +169,24 @@ impl Conn {
         body: Vec<u8>,
         expect: Option<RegistryVersion>,
     ) -> Result<RegistryVersion, String> {
+        self.replace_with(body, expect, false)
+    }
+
+    fn replace_with(
+        &mut self,
+        body: Vec<u8>,
+        expect: Option<RegistryVersion>,
+        migrate: bool,
+    ) -> Result<RegistryVersion, String> {
         let seq = self.seq();
-        self.send(Request::RegistryReplace { seq, expect }, body);
+        self.send(
+            Request::RegistryReplace {
+                seq,
+                expect,
+                migrate,
+            },
+            body,
+        );
         match self.next().header {
             Reply::RegistryChanged {
                 version, outcome, ..
@@ -254,12 +274,13 @@ fn the_daemon_keeps_the_registry_in_a_private_file() {
     assert_eq!(app.get().unwrap().0, v2);
 }
 
-/// O registro sobrevive à troca de daemon (atualização): enquanto o
-/// primeiro vive, ele segura a trava e o segundo recebe erro claro em vez de
-/// regravar por cima; quando o primeiro sai, o segundo reabre o mesmo
-/// layout, com outra `instance`.
+/// O registro sobrevive à troca de daemon (atualização com PTYs vivos): o
+/// daemon antigo segue de pé com um PTY e o registro já aberto; o novo, de
+/// outra versão (outro socket), no mesmo perfil, lê e muda o registro; o
+/// antigo, atendido depois, vê o estado do novo, e a troca dele em cima do
+/// snapshot velho é recusada.
 #[test]
-fn another_daemon_reopens_the_same_registry_once_the_first_is_gone() {
+fn a_new_daemon_serves_the_registry_while_the_old_one_lives() {
     // A pasta de dados fora dos temporários dos daemons: sobrevive a eles.
     let data = tempfile::Builder::new()
         .prefix("treg")
@@ -272,32 +293,55 @@ fn another_daemon_reopens_the_same_registry_once_the_first_is_gone() {
             .tempdir_in("/tmp")
             .unwrap()
     };
-    let first = Daemon::start_in(socket_dir(), registry.clone(), true);
-    let p0 = Uuid::new_v4();
-    let before = {
-        let mut app = Conn::open(&first.socket);
-        app.change(create_session("dev", p0)).unwrap();
-        app.get().unwrap().0
-    };
-    let second = Daemon::start_in(socket_dir(), registry, true);
-    let mut app = Conn::open(&second.socket);
-    assert_eq!(app.get().unwrap_err(), "registro aberto por outro processo");
+    let old = Daemon::start_in(socket_dir(), registry.clone(), true);
+    let mut old_app = Conn::open(&old.socket);
+    let pty = Uuid::new_v4();
+    let seq = old_app.seq();
+    old_app.send(
+        Request::Spawn {
+            seq,
+            id: pty,
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            meta: None,
+            sweep: Sweep::Never,
+            label: None,
+        },
+        Vec::new(),
+    );
+    assert!(matches!(old_app.next().header, Reply::Spawned { .. }));
+    old_app.change(create_session("dev", pty)).unwrap();
+    let (before, _) = old_app.get().unwrap();
 
-    // O registro (e a trava) do primeiro cai quando o servidor dele sai.
-    drop(first);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let (after, layout) = loop {
-        match app.get() {
-            Ok(got) => break got,
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(50))
-            }
-            Err(e) => panic!("{e}"),
-        }
-    };
-    assert_ne!(after.instance, before.instance);
-    assert_eq!(after.generation, 0);
-    assert!(layout.locate_pty(p0).is_some());
+    let new = Daemon::start_in(socket_dir(), registry, true);
+    let mut new_app = Conn::open(&new.socket);
+    let (seen, layout) = new_app.get().unwrap();
+    assert_eq!(seen, before);
+    assert!(layout.locate_pty(pty).is_some());
+    let other = Uuid::new_v4();
+    let (after, _) = new_app.change(create_session("novo", other)).unwrap();
+    assert_eq!(after.instance, before.instance);
+    assert_eq!(after.generation, before.generation + 1);
+
+    // O antigo, atendido depois, vê o que o novo gravou...
+    let (seen, layout) = old_app.get().unwrap();
+    assert_eq!(seen, after);
+    assert!(layout.locate_pty(other).is_some());
+    // ...e a troca em cima do snapshot de antes não entra.
+    let err = old_app
+        .replace(
+            serde_json::to_vec(&Layout::default()).unwrap(),
+            Some(before),
+        )
+        .unwrap_err();
+    assert!(err.starts_with("o registro mudou"), "{err}");
+    assert_eq!(new_app.get().unwrap().0, after);
+
+    let seq = old_app.seq();
+    old_app.send(Request::Kill { seq, id: pty }, Vec::new());
 }
 
 /// Reabrir de fato: o arquivo escrito por um daemon que já saiu volta igual.
@@ -322,7 +366,7 @@ fn a_saved_registry_comes_back_after_the_daemon_is_gone() {
     let daemon = Daemon::start_in(dir, registry, true);
     let mut app = Conn::open(&daemon.socket);
     let (v, layout) = app.get().unwrap();
-    assert_eq!(v.generation, 0);
+    assert_eq!(v.generation, 1);
     assert!(layout.locate_pty(p0).is_some());
 }
 
@@ -390,21 +434,183 @@ fn replace_refuses_stale_deep_and_garbage_layouts() {
         .split_leaf(pane, SplitKind::H, Uuid::new_v4())
         .unwrap();
     let err = app
-        .replace(serde_json::to_vec(&deep).unwrap(), None)
+        .replace(serde_json::to_vec(&deep).unwrap(), Some(v1))
         .unwrap_err();
     assert!(err.contains("níveis"), "{err}");
 
     let err = app
-        .replace(br#"{"sessions":"sk-FAKE-segredo"}"#.to_vec(), None)
+        .replace(br#"{"sessions":"sk-FAKE-segredo"}"#.to_vec(), Some(v1))
         .unwrap_err();
     assert!(err.starts_with("layout ilegível"), "{err}");
     assert!(!err.contains("sk-FAKE"), "{err}");
     assert_eq!(app.get().unwrap().0, v1);
 
-    // Sem `expect`, a troca entra.
-    let v2 = app.replace(body, None).unwrap();
+    // Sem `expect` não entra (nem como migração: o registro já foi
+    // gravado); com o snapshot atual, entra.
+    let err = app.replace(body.clone(), None).unwrap_err();
+    assert!(err.starts_with("troca sem `expect`"), "{err}");
+    let err = app.replace_with(body.clone(), None, true).unwrap_err();
+    assert!(err.starts_with("a migração só vale"), "{err}");
+    assert!(app.replace_with(body.clone(), Some(v1), true).is_err());
+    assert_eq!(app.get().unwrap().0, v1);
+    let v2 = app.replace(body, Some(v1)).unwrap();
     assert_eq!(v2.generation, 2);
     assert_eq!(app.get().unwrap().1.sessions[0].label, "novo");
+}
+
+/// A migração (troca sem `expect`) só vale no registro nunca gravado.
+#[test]
+fn migration_only_fills_an_empty_registry() {
+    let daemon = Daemon::start(true);
+    let mut app = Conn::open(&daemon.socket);
+    let mut old = Layout::default();
+    old.create_session("do sqlite", None, Uuid::new_v4(), Default::default())
+        .unwrap();
+    let body = serde_json::to_vec(&old).unwrap();
+    let v = app.replace_with(body.clone(), None, true).unwrap();
+    assert_eq!(v.generation, 1);
+    assert_eq!(app.get().unwrap().1.sessions[0].label, "do sqlite");
+    let err = app.replace_with(body, None, true).unwrap_err();
+    assert!(err.starts_with("a migração só vale"), "{err}");
+}
+
+/// Troca com id repetido (sessão, aba, pane, PTY) é recusada.
+#[test]
+fn replace_refuses_duplicate_ids() {
+    let daemon = Daemon::start(true);
+    let mut app = Conn::open(&daemon.socket);
+    let p0 = Uuid::new_v4();
+    app.change(create_session("dev", p0)).unwrap();
+    let (v, layout) = app.get().unwrap();
+    let pane = layout.locate_pty(p0).unwrap().2;
+
+    let mut two_sessions = layout.clone();
+    let mut copy = two_sessions.sessions[0].clone();
+    copy.tabs.clear();
+    two_sessions.sessions.push(copy);
+    let mut two_tabs = layout.clone();
+    let mut tab = two_tabs.sessions[0].tabs[0].clone();
+    tab.root = None;
+    two_tabs.sessions[0].tabs.push(tab);
+    let mut two_ptys = layout.clone();
+    two_ptys.split_pane(pane, SplitKind::V, p0).unwrap_err();
+    two_ptys.sessions[0].tabs[0]
+        .root
+        .as_mut()
+        .unwrap()
+        .split_leaf(pane, SplitKind::V, p0)
+        .unwrap();
+    let mut two_panes = layout.clone();
+    let mut tab = two_panes.sessions[0].tabs[0].clone();
+    tab.id = Uuid::new_v4();
+    if let Some(tyba_registry::PaneNode::Leaf { pty, .. }) = tab.root.as_mut() {
+        *pty = Uuid::new_v4();
+    }
+    two_panes.sessions[0].tabs.push(tab);
+    for bad in [two_sessions, two_tabs, two_ptys, two_panes] {
+        let err = app
+            .replace(serde_json::to_vec(&bad).unwrap(), Some(v))
+            .unwrap_err();
+        assert!(err.starts_with("id repetido"), "{err}");
+    }
+    assert_eq!(app.get().unwrap().0, v);
+}
+
+/// Ataque 1: rótulos que a redação alonga (`a://:x@` → `a://:[REDACTED]@`,
+/// 2,3x) até passar do teto. O rótulo longo demais nem entra; os que cabem
+/// entram até o snapshot redigido chegar ao teto, e depois disso cada
+/// mudança é recusada — o `Get` continua cabendo no quadro. (O registro é
+/// enchido antes por uma troca sem texto que a redação mexa, para o teste
+/// não regravar megabytes mil vezes.)
+#[test]
+fn labels_that_redaction_grows_cannot_push_the_registry_past_the_frame() {
+    let daemon = Daemon::start(true);
+    let mut app = Conn::open(&daemon.socket);
+    let err = app
+        .change(create_session(&"a://:x@".repeat(74), Uuid::new_v4()))
+        .unwrap_err();
+    assert!(err.starts_with("o campo label passa de 512 bytes"), "{err}");
+
+    let (v, _) = app.get().unwrap();
+    let mut filled = Layout::default();
+    let one = |l: &mut Layout| {
+        let p = Uuid::new_v4();
+        l.create_session("dev", Some("/".repeat(4000)), p, Default::default())
+            .unwrap();
+    };
+    one(&mut filled);
+    let each = serde_json::to_vec(&filled).unwrap().len();
+    while (filled.sessions.len() + 1) * each < MAX_REGISTRY_BYTES - 32 * 1024 {
+        one(&mut filled);
+    }
+    app.replace(serde_json::to_vec(&filled).unwrap(), Some(v))
+        .unwrap();
+
+    let label = "a://:x@".repeat(73);
+    let mut accepted = 0;
+    let err = loop {
+        match app.change(create_session(&label, Uuid::new_v4())) {
+            Ok(_) => accepted += 1,
+            Err(e) => break e,
+        }
+        assert!(accepted < 1000, "o teto nunca chegou");
+    };
+    assert!(accepted > 0);
+    assert!(err.starts_with("o registro passaria de"), "{err}");
+    let seq = app.seq();
+    app.send(Request::RegistryGet { seq }, Vec::new());
+    let frame = app.next();
+    assert!(matches!(frame.header, Reply::Registry { .. }));
+    assert!(
+        frame.body.len() <= MAX_REGISTRY_BYTES,
+        "{}",
+        frame.body.len()
+    );
+    assert!(frame.body.len() > MAX_REGISTRY_BYTES - 4096);
+    let layout: Layout = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(layout.sessions.len(), filled.sessions.len() + accepted);
+    assert!(layout.sessions.last().unwrap().label.contains("[REDACTED]"));
+}
+
+/// Ataque 2: uma troca compacta cujo snapshot redigido é ~1,95x o corpo. O
+/// corpo cabe no teto, o snapshot não: recusada antes de entrar, e o `Get`
+/// segue respondendo o estado de antes.
+#[test]
+fn a_compact_replace_that_redaction_doubles_is_refused() {
+    let daemon = Daemon::start(true);
+    let mut app = Conn::open(&daemon.socket);
+    app.change(create_session("dev", Uuid::new_v4())).unwrap();
+    let (v, mut layout) = app.get().unwrap();
+    let title = "a://:x@".repeat(73);
+    let mut template = layout.sessions[0].tabs[0].clone();
+    template.root = None;
+    template.active_pane = None;
+    template.title = Some(title);
+    let each = serde_json::to_vec(&template).unwrap().len() + 1;
+    let base = serde_json::to_vec(&layout).unwrap().len();
+    let count = (MAX_REGISTRY_BYTES - 4096 - base) / each;
+    for _ in 0..count {
+        let mut tab = template.clone();
+        tab.id = Uuid::new_v4();
+        layout.sessions[0].tabs.push(tab);
+    }
+    let body = serde_json::to_vec(&layout).unwrap();
+    assert!(body.len() <= MAX_REGISTRY_BYTES);
+    let mut redacted = layout.clone();
+    for tab in redacted.sessions[0].tabs.iter_mut() {
+        if let Some(t) = tab.title.as_mut() {
+            *t = t.replace(":x@", ":[REDACTED]@");
+        }
+    }
+    let grown = serde_json::to_vec(&redacted).unwrap().len();
+    let ratio = grown as f64 / body.len() as f64;
+    assert!(ratio > 1.9, "{ratio}");
+    assert!(grown > MAX_BODY_BYTES as usize / 2);
+    let err = app.replace(body, Some(v)).unwrap_err();
+    assert!(err.starts_with("o registro passaria de"), "{err}");
+    let (now, layout) = app.get().unwrap();
+    assert_eq!(now, v);
+    assert_eq!(layout.sessions[0].tabs.len(), 1);
 }
 
 /// Arquivo ilegível no disco: erro a cada pedido, sem caminho da home nem

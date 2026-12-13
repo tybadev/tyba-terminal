@@ -2,12 +2,19 @@
 //! daemon (macOS e Linux) e dentro do app (Windows). Cada [`Change`] é uma
 //! operação do [`Layout`]; o [`Outcome`] devolve só ids, nunca texto.
 //!
-//! O que é opaco para o registro (`view`, `side_view`, zoom) não tem
-//! mutação própria aqui: o app o grava pelo [`crate::Registry::replace`].
+//! O que é opaco para o registro (`view`, `side_view`, zoom) tem mutação
+//! própria ([`Change::SetSidePanel`], [`Change::SetZoom`], as abas de tela):
+//! o app não precisa trocar o layout inteiro para isso.
+//!
+//! Texto acima do teto do campo (`MAX_*_BYTES` em [`crate::layout`]) é
+//! recusado antes de mexer em qualquer coisa.
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{Layout, Side, Tag};
+use crate::layout::{
+    check_len, Layout, Side, Tag, MAX_COLOR_BYTES, MAX_GROUP_BYTES, MAX_LABEL_BYTES,
+    MAX_PATH_BYTES, MAX_VIEW_BYTES,
+};
 use crate::tree::SplitKind;
 use crate::{PaneId, PtyId, RegistryError, SessionId, TabId};
 
@@ -96,6 +103,39 @@ pub enum Change {
         old: PtyId,
         new: PtyId,
     },
+    /// O pane passa a ocupar `share` do split em volta dele.
+    SetPaneShare {
+        pane: PaneId,
+        share: f64,
+    },
+    /// Volta para a aba usada antes da atual na sessão ativa. Devolve
+    /// `Tab` com a aba que ficou ativa, ou `Done` se não havia para onde.
+    BackTab,
+    /// Abre (ou foca) a aba de tela `view` na sessão dada ou na ativa.
+    OpenContentTab {
+        #[serde(default)]
+        session: Option<SessionId>,
+        view: String,
+    },
+    /// Abre (ou foca) a página `view` numa sessão própria de rótulo `label`.
+    OpenViewSession {
+        label: String,
+        view: String,
+    },
+    /// O painel ao lado da coluna de abas: tela opaca, proporção, expandido.
+    SetSidePanel {
+        session: SessionId,
+        #[serde(default)]
+        side_view: Option<String>,
+        side_ratio: f64,
+        side_expanded: bool,
+    },
+    /// Maximiza um pane da aba (`None` desfaz).
+    SetZoom {
+        tab: TabId,
+        #[serde(default)]
+        pane: Option<PaneId>,
+    },
 }
 
 /// O `Debug` só diz qual mutação: rótulo, pasta, cor e grupo podem trazer
@@ -134,6 +174,7 @@ impl Layout {
     /// Aplica `change`. Com erro, o layout pode ter mudado pela metade: quem
     /// chama trabalha numa cópia (o [`crate::Registry`] já faz isso).
     pub fn apply(&mut self, change: Change) -> Result<Outcome, RegistryError> {
+        change.check_lengths()?;
         Ok(match change {
             Change::CreateSession {
                 label,
@@ -220,7 +261,79 @@ impl Layout {
             Change::ReplacePty { old, new } => Outcome::Pane {
                 id: self.replace_pty(old, new)?,
             },
+            Change::SetPaneShare { pane, share } => {
+                self.set_pane_share(pane, share)?;
+                Outcome::Done
+            }
+            Change::BackTab => match self.back_tab()? {
+                true => {
+                    let active = self
+                        .active_session
+                        .and_then(|id| self.session(id))
+                        .and_then(|s| s.active_tab);
+                    match active {
+                        Some(id) => Outcome::Tab { id },
+                        None => Outcome::Done,
+                    }
+                }
+                false => Outcome::Done,
+            },
+            Change::OpenContentTab { session, view } => Outcome::Tab {
+                id: self.open_content_tab(session, &view)?,
+            },
+            Change::OpenViewSession { label, view } => Outcome::Session {
+                id: self.open_view_session(&label, &view),
+            },
+            Change::SetSidePanel {
+                session,
+                side_view,
+                side_ratio,
+                side_expanded,
+            } => {
+                self.set_side_panel(session, side_view, side_ratio, side_expanded)?;
+                Outcome::Done
+            }
+            Change::SetZoom { tab, pane } => {
+                self.set_zoom(tab, pane)?;
+                Outcome::Done
+            }
         })
+    }
+}
+
+impl Change {
+    /// Cada texto no teto do campo dele.
+    fn check_lengths(&self) -> Result<(), RegistryError> {
+        match self {
+            Change::CreateSession {
+                label,
+                repo_root,
+                color,
+                group,
+                ..
+            } => {
+                check_len("label", Some(label), MAX_LABEL_BYTES)?;
+                check_len("repo_root", repo_root.as_deref(), MAX_PATH_BYTES)?;
+                check_len("color", color.as_deref(), MAX_COLOR_BYTES)?;
+                check_len("group", group.as_deref(), MAX_GROUP_BYTES)
+            }
+            Change::RenameSession { label, .. } => check_len("label", Some(label), MAX_LABEL_BYTES),
+            Change::SetSessionColor { color, .. } => {
+                check_len("color", color.as_deref(), MAX_COLOR_BYTES)
+            }
+            Change::SetSessionGroup { group, .. } => {
+                check_len("group", group.as_deref(), MAX_GROUP_BYTES)
+            }
+            Change::OpenContentTab { view, .. } => check_len("view", Some(view), MAX_VIEW_BYTES),
+            Change::OpenViewSession { label, view } => {
+                check_len("label", Some(label), MAX_LABEL_BYTES)?;
+                check_len("view", Some(view), MAX_VIEW_BYTES)
+            }
+            Change::SetSidePanel { side_view, .. } => {
+                check_len("side_view", side_view.as_deref(), MAX_VIEW_BYTES)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -286,6 +399,128 @@ mod tests {
             Uuid::new_v4()
         );
         assert!(serde_json::from_str::<Change>(&json).is_err());
+    }
+
+    /// As ops que o app usa sem trocar o layout inteiro: share do pane,
+    /// voltar aba, abas e sessões de tela, painel lateral e zoom.
+    #[test]
+    fn the_frequent_app_ops_apply() {
+        let mut l = Layout::default();
+        let p0 = Uuid::new_v4();
+        let Outcome::Session { id: s } = l
+            .apply(Change::CreateSession {
+                label: "dev".into(),
+                repo_root: None,
+                pty: p0,
+                lock_label: false,
+                color: None,
+                group: None,
+            })
+            .unwrap()
+        else {
+            panic!("sessão");
+        };
+        let tab0 = l.sessions[0].tabs[0].id;
+        let pane0 = l.locate_pty(p0).unwrap().2;
+        let Outcome::Pane { id: pane1 } = l
+            .apply(Change::SplitPane {
+                pane: pane0,
+                split: SplitKind::V,
+                pty: Uuid::new_v4(),
+            })
+            .unwrap()
+        else {
+            panic!("pane");
+        };
+        l.apply(Change::SetPaneShare {
+            pane: pane1,
+            share: 0.3,
+        })
+        .unwrap();
+        l.apply(Change::SetZoom {
+            tab: tab0,
+            pane: Some(pane0),
+        })
+        .unwrap();
+        assert_eq!(l.sessions[0].tabs[0].zoomed, Some(pane0));
+        assert_eq!(l.sessions[0].tabs[0].active_pane, Some(pane0));
+        l.apply(Change::SetZoom {
+            tab: tab0,
+            pane: None,
+        })
+        .unwrap();
+        assert_eq!(l.sessions[0].tabs[0].zoomed, None);
+
+        let Outcome::Tab { id: view_tab } = l
+            .apply(Change::OpenContentTab {
+                session: Some(s),
+                view: "git:abc".into(),
+            })
+            .unwrap()
+        else {
+            panic!("aba");
+        };
+        assert_eq!(l.sessions[0].active_tab, Some(view_tab));
+        assert_eq!(l.apply(Change::BackTab).unwrap(), Outcome::Tab { id: tab0 });
+        assert_eq!(l.apply(Change::BackTab).unwrap(), Outcome::Done);
+
+        l.apply(Change::SetSidePanel {
+            session: s,
+            side_view: Some("diff".into()),
+            side_ratio: 0.7,
+            side_expanded: true,
+        })
+        .unwrap();
+        assert_eq!(l.sessions[0].side_view.as_deref(), Some("diff"));
+        assert_eq!(l.sessions[0].side_ratio, 0.7);
+        assert!(l.sessions[0].side_expanded);
+
+        let Outcome::Session { id: settings } = l
+            .apply(Change::OpenViewSession {
+                label: "Configurações".into(),
+                view: "settings".into(),
+            })
+            .unwrap()
+        else {
+            panic!("sessão");
+        };
+        assert_eq!(l.active_session, Some(settings));
+        let wire = r#"{"change":"back_tab"}"#;
+        assert_eq!(
+            serde_json::from_str::<Change>(wire).unwrap(),
+            Change::BackTab
+        );
+    }
+
+    /// Texto acima do teto do campo é recusado e nada muda.
+    #[test]
+    fn text_above_the_field_cap_is_refused() {
+        let mut l = Layout::default();
+        let long = "a://:x@".repeat(100);
+        let err = l
+            .apply(Change::CreateSession {
+                label: long.clone(),
+                repo_root: None,
+                pty: Uuid::new_v4(),
+                lock_label: false,
+                color: None,
+                group: None,
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RegistryError::FieldTooLong {
+                field: "label",
+                max: crate::layout::MAX_LABEL_BYTES
+            }
+        ));
+        assert!(l.sessions.is_empty());
+        assert!(l
+            .apply(Change::OpenViewSession {
+                label: "ok".into(),
+                view: "v".repeat(crate::layout::MAX_VIEW_BYTES + 1),
+            })
+            .is_err());
     }
 
     #[test]

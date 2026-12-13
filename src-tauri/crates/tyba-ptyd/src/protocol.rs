@@ -252,19 +252,23 @@ pub enum Request {
         seq: u64,
         change: tyba_registry::Change,
     },
-    /// Troca o layout inteiro (v9; a migração do SQLite do app e o que é
-    /// opaco para o registro): o layout em JSON no corpo. Com `expect`, só
-    /// troca se o registro ainda é aquele (`instance` e `generation` de um
-    /// `Registry`/`RegistryChanged`); senão, `Error` e nada muda.
+    /// Troca o layout inteiro (v9): o layout em JSON no corpo. Sempre
+    /// guardada: com `expect`, só troca se o registro ainda é aquele
+    /// (`instance` e `generation` de um `Registry`/`RegistryChanged`); com
+    /// `migrate` (a migração do SQLite do app), só no registro nunca
+    /// gravado. Sem nenhum dos dois, ou com os dois, `Error` e nada muda.
     RegistryReplace {
         seq: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect: Option<RegistryVersion>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        migrate: bool,
     },
 }
 
-/// Qual estado do registro: `instance` muda a cada vez que um daemon abre o
-/// arquivo (a geração recomeça do zero), `generation` sobe a cada mudança.
+/// Qual estado do registro: `instance` é a do arquivo (nasce na primeira
+/// gravação e só muda se o arquivo recomeça), `generation` sobe a cada
+/// gravação — de qualquer daemon na mesma pasta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryVersion {
     pub instance: Uuid,

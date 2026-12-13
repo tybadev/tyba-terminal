@@ -83,10 +83,15 @@ impl From<RegistryError> for LayoutError {
             RegistryError::TooDeep(id) => LayoutError::TooDeep(id),
             RegistryError::InvalidRatio(r) => LayoutError::InvalidRatio(r),
             RegistryError::Storage(e) => LayoutError::Storage(e),
-            // Só do `replace`/`update_at`, que o app ainda não usa (S2b).
-            e @ (RegistryError::Stale { .. } | RegistryError::TreeTooDeep(_)) => {
-                LayoutError::Registry(e.to_string())
-            }
+            // Só do `replace`/`update_at`/`apply` e do registro no arquivo,
+            // que o app ainda não usa (S2b).
+            e @ (RegistryError::Stale { .. }
+            | RegistryError::TreeTooDeep(_)
+            | RegistryError::FieldTooLong { .. }
+            | RegistryError::DuplicateId(_)
+            | RegistryError::TooBig { .. }
+            | RegistryError::Recreated
+            | RegistryError::AlreadyWritten) => LayoutError::Registry(e.to_string()),
         }
     }
 }
@@ -629,13 +634,11 @@ impl LayoutManager {
     ) -> Result<R, LayoutError> {
         let mut extras = self.extras.write();
         let mut staged = extras.clone();
-        let mut applied = false;
         let run = |layout: &mut Layout| -> Result<R, LayoutError> {
             let out = f(layout, &mut staged)?;
             arrange::normalize_zoom(layout, &mut staged);
             arrange::track_focus(layout, &mut staged);
             staged.screens.retain(|id, _| layout.session(*id).is_some());
-            applied = true;
             Ok(out)
         };
         let result = if save {
@@ -643,12 +646,10 @@ impl LayoutManager {
         } else {
             self.registry.update_unsaved(run)
         };
-        // Erro da gravação deixa a mudança na memória (o registro já trocou
-        // o layout): as coisas do app acompanham.
-        if applied {
-            *extras = staged;
-        }
+        // Erro de `f` ou da gravação: o registro não trocou o layout, e as
+        // coisas do app também ficam como estavam.
         let out = result?;
+        *extras = staged;
         if save {
             self.save_file_screens(&extras)?;
         }
