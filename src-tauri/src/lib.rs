@@ -525,6 +525,28 @@ fn poll_agent_probers(app: &AppHandle) {
             drive_disk_observer(app, &state, &leader_by_session, session_id, Some(&detected));
         }
     }
+    // A pasta do pane com agente vem do processo, não só do `OSC 7`: o
+    // `cd x && claude` numa linha só não passa pelo `precmd`. Uma leitura por
+    // DETECÇÃO (o agente apareceu ou trocou de pid), nunca a cada tick, e só
+    // com o agente na frente do terminal e rodando: suspenso ou em segundo
+    // plano, ele desfaria o `cd` que o shell fez depois (ver `pty::pane_cwd`).
+    for (session_id, detected) in &changes {
+        let Some(agent) = detected else {
+            continue;
+        };
+        let Some(leader) = leader_by_session.get(session_id) else {
+            continue;
+        };
+        if !pty::offers_process_cwd(
+            agent_group_in_front(&state, *session_id, agent.pid),
+            repo::process_stopped(agent.pid),
+        ) {
+            continue;
+        }
+        if let Some(dir) = repo::process_cwd(agent.pid).or_else(|| repo::process_cwd(*leader)) {
+            state.pty_pool.offer_process_cwd(app, *session_id, &dir);
+        }
+    }
     let live: std::collections::HashSet<SessionId> = leader_by_session.keys().copied().collect();
     state
         .disk_observer
@@ -544,6 +566,20 @@ fn poll_agent_probers(app: &AppHandle) {
             agent_payload(session_id, detected),
         );
     }
+}
+
+/// O grupo de processos do agente é o da frente do terminal do pane? `None`
+/// quando não dá para conferir (Windows, pid morto, terminal remoto).
+#[cfg(unix)]
+fn agent_group_in_front(state: &AppState, id: SessionId, pid: u32) -> Option<bool> {
+    let group = unsafe { libc::getpgid(pid as libc::pid_t) };
+    let group = u32::try_from(group).ok().filter(|g| *g > 0)?;
+    Some(state.pty_pool.foreground_group(id)? == group)
+}
+
+#[cfg(not(unix))]
+fn agent_group_in_front(_state: &AppState, _id: SessionId, _pid: u32) -> Option<bool> {
+    None
 }
 
 /// O payload de detecção de uma sessão. Track C (tech-spec §7): derivado do
@@ -7043,6 +7079,9 @@ async fn session_cwd(
     state: State<'_, AppState>,
     id: SessionId,
 ) -> Result<Option<pty::SessionCwdPayload>, String> {
+    if let Some(shown) = state.pty_pool.shown_cwd(id) {
+        return Ok(Some(shown));
+    }
     let Some(pid) = state.pty_pool.leader_pid(id) else {
         return Ok(None);
     };
@@ -15559,12 +15598,17 @@ pub fn run() {
                             return cli_layout(&control_app, &request);
                         }
                         let state = control_app.state::<AppState>();
-                        cli::handle(
-                            &request,
-                            &state.layout.state(),
-                            &state.sessions.list(),
-                            |id| state.pty_pool.scrollback_rows(id),
-                        )
+                        // A pasta de cada pane é a que ele mostra agora (`OSC 7`
+                        // ou o processo do agente), não a do spawn.
+                        let mut sessions = state.sessions.list();
+                        for s in &mut sessions {
+                            if let Some(shown) = state.pty_pool.shown_cwd(s.id) {
+                                s.cwd = Some(std::path::PathBuf::from(shown.cwd));
+                            }
+                        }
+                        cli::handle(&request, &state.layout.state(), &sessions, |id| {
+                            state.pty_pool.scrollback_rows(id)
+                        })
                     });
                 let events_app = app.handle().clone();
                 let events = cli::server::EventsFeed {
