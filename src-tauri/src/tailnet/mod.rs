@@ -1,8 +1,10 @@
 //! Tailscale embutido, bloco T2: o ciclo do nó no core. Sobe o `tyba-tailnet`
 //! (o cano em Go, `src-tauri/tailnet/`) conferido por hash, fala o protocolo v1
 //! com ele e mantém o estado `Off`/`Starting`/`NeedsLogin`/`NeedsApproval`/`Running`/`Failed`.
-//! Sem tela (T7). Cada conexão `incoming` vai ao portão ([`gate`], T5) que
-//! [`Options::incoming`] trouxer; sem ele, é recusada aqui.
+//! Sem tela (T7). Com o portão ([`gate`], T5) em [`Options::incoming`], o nó
+//! escuta [`GATE_PORT`] ao chegar a `Running` e cada conexão `incoming` vai a
+//! ele; sem portão, nada escuta (e o que chegasse seria recusado aqui). O
+//! lado que disca (T6, [`connect`]) usa [`Node::dial`].
 //!
 //! Atrás da flag `[experimental] tailnet`, desligada por padrão: sem ela,
 //! [`Node::start`] fica em `Off` e não toca em disco nem em processo.
@@ -11,6 +13,8 @@
 //! `Failed("unsupported")`: o canal é socketpair com `SCM_RIGHTS`, que lá não
 //! existe (e o Windows ficou fora do primeiro corte, decisão de 2026-12-10).
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod connect;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod gate;
 pub mod identity;
@@ -33,6 +37,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 pub use state::{login_url, NodeState, PeerInfo, SelfInfo};
+
+/// A porta do portão no nó do tailnet. Só existe dentro do tailnet: o nó
+/// roda no netstack do `tsnet`, e nada escuta no host.
+pub const GATE_PORT: u16 = 47_470;
 
 /// A flag, pelo valor de [`crate::config::schema::KEY_EXPERIMENTAL_TAILNET`].
 /// Só `"true"` liga.
@@ -131,6 +139,13 @@ type Opener =
 #[cfg(unix)]
 const POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Teto do `dial` deste lado. **Menor** que o do auxiliar (`dialTimeout` de
+/// 30 s mais o WhoIs de 5 s, até ~40 s com o canal): um `dial` lento desiste
+/// aqui antes de o auxiliar desistir lá. Alinhar os dois prazos fica para o
+/// T8 (gate do T6a).
+#[cfg(unix)]
+const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 impl Node {
     /// Liga o nó numa thread própria. Com a flag desligada não faz nada.
     pub fn start(opts: Options, on_change: impl Fn(&NodeState) + Send + Sync + 'static) -> Node {
@@ -213,6 +228,44 @@ impl Node {
             .clone()
     }
 
+    /// Este nó, só em `Running` (o `check_peer` e o prólogo do Noise usam).
+    pub fn me(&self) -> Option<SelfInfo> {
+        match self.state() {
+            NodeState::Running { me } => Some(me),
+            _ => None,
+        }
+    }
+
+    /// Disca `host:port` pelo tailnet (T6). Devolve o WhoIs do par (texto já
+    /// limpo; quem decide é o [`pairing::check_peer`]) e o descritor da
+    /// conexão. Fora de `Running`, `not_running` sem tocar no auxiliar.
+    #[cfg(unix)]
+    pub fn dial(&self, host: &str, port: u16) -> Result<(PeerInfo, std::os::fd::OwnedFd), String> {
+        if self.me().is_none() {
+            return Err("not_running".into());
+        }
+        let channel = self
+            .shared
+            .channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or("not_running")?;
+        let mut req = proto::request(0, "dial");
+        req.host = Some(host.to_string());
+        req.port = Some(port);
+        match channel.call(req, DIAL_TIMEOUT) {
+            Ok((r, fd)) if r.ok => match (r.peer, fd) {
+                (Some(peer), Some(fd)) => Ok((PeerInfo::from_raw(&peer), fd)),
+                _ => Err("internal".into()),
+            },
+            Ok((r, _)) => Err(session::reply_err(&r)),
+            Err(client::CallError::Timeout) => Err("timeout".into()),
+            Err(client::CallError::TooLarge) => Err("too_large".into()),
+            Err(client::CallError::Closed) => Err("closed".into()),
+        }
+    }
+
     /// Derruba o auxiliar e volta a `Off`. Fecha o canal na hora: um pedido
     /// em andamento (`up` de 30 s, `hello`, `status`) volta já, sem esperar o
     /// prazo; depois EOF, espera curta e `killpg`.
@@ -292,6 +345,8 @@ mod session {
         dir: StateDir,
         closed: mpsc::Receiver<Closed>,
         hello: bool,
+        /// Há portão: o nó escuta [`super::GATE_PORT`] em `Running`.
+        serving: bool,
     }
 
     pub(super) fn reply_err(r: &Response) -> String {
@@ -349,6 +404,7 @@ mod session {
             incoming: Option<Incoming>,
         ) -> Result<Session, String> {
             let killer = helper.killer();
+            let serving = incoming.is_some();
             let (tx, closed) = mpsc::channel();
             let client = Client::start(
                 stream,
@@ -380,6 +436,7 @@ mod session {
                 dir,
                 closed,
                 hello: false,
+                serving,
             };
             let mut hello = proto::request(0, "hello");
             hello.proto = Some(proto::PROTO_VERSION);
@@ -460,6 +517,24 @@ mod session {
             }
         }
 
+        /// Há portão para atender o que chegar.
+        pub fn serving(&self) -> bool {
+            self.serving
+        }
+
+        /// Escuta `port` (uma vez por auxiliar; o `tsnet` mantém a escuta
+        /// quando o nó sai e volta de `Running`).
+        pub fn listen(&self, port: u16) -> Result<(), String> {
+            let mut req = proto::request(0, "listen");
+            req.port = Some(port);
+            let r = self.call(req, STATUS_TIMEOUT)?;
+            if r.ok {
+                Ok(())
+            } else {
+                Err(reply_err(&r))
+            }
+        }
+
         pub fn login(&self) -> Result<(), String> {
             let r = self.call(proto::request(0, "login"), STATUS_TIMEOUT)?;
             if r.ok {
@@ -529,6 +604,7 @@ fn run(shared: &Shared, open: Opener, hostname: &str, poll: std::time::Duration)
     }
     let mut tracker = state::Tracker::default();
     let mut status_fails = 0u32;
+    let mut listening = false;
     loop {
         if shared.stopping() {
             session.stop();
@@ -569,6 +645,14 @@ fn run(shared: &Shared, open: Opener, hostname: &str, poll: std::time::Duration)
         };
         if let NodeState::Failed { reason } = &step.state {
             return failed(session, reason);
+        }
+        // Escuta antes de anunciar `Running`: quem vê `Running` (o portão,
+        // pelo `on_change`) já recebe conexões.
+        if !listening && session.serving() && matches!(step.state, NodeState::Running { .. }) {
+            if let Err(e) = session.listen(GATE_PORT) {
+                return failed(session, &format!("listen:{e}"));
+            }
+            listening = true;
         }
         shared.set(step.state);
         if step.request_login {

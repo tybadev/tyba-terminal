@@ -305,8 +305,19 @@ fn script(
 fn fake(
     base: PathBuf,
     code: i32,
+    script: impl FnMut(&Value) -> Reply + Send + 'static,
+    pid: mpsc::Sender<i32>,
+) -> Opener {
+    fake_with(base, code, script, pid, None)
+}
+
+/// [`fake`] com um portão (`incoming`): o nó escuta em `Running`.
+fn fake_with(
+    base: PathBuf,
+    code: i32,
     mut script: impl FnMut(&Value) -> Reply + Send + 'static,
     pid: mpsc::Sender<i32>,
+    incoming: Option<Incoming>,
 ) -> Opener {
     Box::new(move |register| {
         let dir = statedir::prepare(&base)?;
@@ -348,7 +359,13 @@ fn fake(
                 }
             }
         });
-        Session::attach(helper::Helper::from_child(child), core, dir, register, None)
+        Session::attach(
+            helper::Helper::from_child(child),
+            core,
+            dir,
+            register,
+            incoming,
+        )
     })
 }
 
@@ -438,6 +455,57 @@ fn panic_in_on_change_does_not_leave_the_helper_alive() {
     let pid = pid_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     wait_gone(pid);
     drop(node);
+}
+
+/// Com portão, o nó escuta a porta do portão uma vez, ao chegar a
+/// `Running`; sem portão, nada escuta. O `dial` só sai em `Running`.
+#[test]
+fn with_a_gate_the_node_listens_once_and_dials_only_when_running() {
+    let off = Node::start(
+        Options {
+            enabled: false,
+            base: private_base().path().to_path_buf(),
+            hostname: random_hostname(),
+            incoming: None,
+        },
+        |_| {},
+    );
+    assert_eq!(off.dial("x", 1).unwrap_err(), "not_running");
+
+    for serving in [true, false] {
+        let base = private_base();
+        let (pid_tx, _p) = mpsc::channel();
+        let (port_tx, port_rx) = mpsc::channel();
+        let s = move |req: &Value| match req["op"].as_str().unwrap_or("") {
+            "hello" => ok(json!({"proto": proto::PROTO_VERSION})),
+            "up" => ok(json!({})),
+            "listen" => {
+                let _ = port_tx.send(req["port"].as_u64());
+                ok(json!({}))
+            }
+            "dial" => err("dial_failed"),
+            _ => running(),
+        };
+        let incoming: Option<Incoming> =
+            serving.then(|| Arc::new(|_: PeerInfo, fd: std::os::fd::OwnedFd| drop(fd)) as Incoming);
+        let node = Node::start_with(
+            on(base.path()),
+            |_| {},
+            fake_with(base.path().into(), 0, s, pid_tx, incoming),
+            FAST,
+        );
+        wait_for(&node, |s| matches!(s, NodeState::Running { .. }));
+        // Várias leituras de estado depois.
+        std::thread::sleep(FAST * 10);
+        let ports: Vec<_> = port_rx.try_iter().collect();
+        if serving {
+            assert_eq!(ports, vec![Some(u64::from(GATE_PORT))]);
+        } else {
+            assert!(ports.is_empty(), "{ports:?}");
+        }
+        assert_eq!(node.dial("tyba-x", GATE_PORT).unwrap_err(), "dial_failed");
+        assert!(node.me().is_some());
+    }
 }
 
 #[test]

@@ -104,20 +104,29 @@ pub trait Dial: Send + Sync {
 /// - `Forwarded`: o socket local de um `-O forward` (`ssh::stream_forward`)
 ///   até o daemon de um host SSH.
 /// - `Bridge`: a ponte por stdio até o daemon de um host SSH.
+/// - `Tailnet`: o portão do TYBA de outro aparelho pelo tailnet (T6), pela
+///   ponte cifrada de [`crate::tailnet::connect`]. O spawn não leva `argv`
+///   nem `env`: quem monta é o portão de lá ([`DaemonClient::spawn_tailnet`]).
 ///
-/// Os dois remotos nunca sobem nada local: quem põe o daemon de lá de pé é o
-/// `_remote ensure`, antes do conector existir. Os pids que vêm deles são de
-/// outra máquina e não saem do cliente (ver [`DaemonClient::is_remote`]).
+/// Os remotos nunca sobem nada local: quem põe o daemon de lá de pé é o
+/// `_remote ensure` (ou o app de lá, no tailnet), antes do conector existir.
+/// Os pids que vêm deles são de outra máquina e não saem do cliente (ver
+/// [`DaemonClient::is_remote`]).
 #[derive(Clone)]
 pub enum Connector {
     Local(PathBuf),
     Forwarded(PathBuf),
     Bridge(Arc<dyn Dial>),
+    Tailnet(Arc<dyn Dial>),
 }
 
 impl Connector {
     fn is_remote(&self) -> bool {
         !matches!(self, Connector::Local(_))
+    }
+
+    fn is_tailnet(&self) -> bool {
+        matches!(self, Connector::Tailnet(_))
     }
 
     fn deadlines(&self) -> Deadlines {
@@ -157,7 +166,9 @@ impl Connector {
                 None => UnixStream::connect(socket).map_err(|e| e.to_string()),
             }
             .map(|stream| (stream, None)),
-            Connector::Bridge(bridge) => bridge.dial().map(|(stream, keep)| (stream, Some(keep))),
+            Connector::Bridge(dial) | Connector::Tailnet(dial) => {
+                dial.dial().map(|(stream, keep)| (stream, Some(keep)))
+            }
         }
     }
 }
@@ -189,6 +200,11 @@ pub struct RemoteSpawn {
 
 /// O par que o `PtyPool` recebe, igual ao do spawn enjaulado.
 pub type PtyPair = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
+
+/// A recusa do filtro do portão do tailnet a um id que o par não pode
+/// tocar (`tailnet::gate::filter::UNKNOWN_ID`): o pedido não chegou ao
+/// daemon de lá. Aqui para o cliente distinguir de "não existe" no daemon.
+pub const GATE_UNKNOWN_ID: &str = "sessão fora do alcance do tailnet";
 
 /// Por que um pedido não deu certo — e, no `spawn`, se o app pode subir o
 /// processo no lugar do daemon.
@@ -841,16 +857,18 @@ impl DaemonClient {
         let mut unsent = Vec::new();
         for id in pending.into_values() {
             let answered = unsent.is_empty()
-                && !matches!(
-                    self.send(
-                        |seq| Request::Kill { seq, id },
-                        Vec::new(),
-                        self.connector.deadlines().reply,
-                        None,
-                    ),
-                    // `Refused`: o daemon respondeu (não havia o que matar).
-                    Err(Failure::Uncertain(_))
-                )
+                && match self.send(
+                    |seq| Request::Kill { seq, id },
+                    Vec::new(),
+                    self.connector.deadlines().reply,
+                    None,
+                ) {
+                    Ok(_) => true,
+                    // O portão do tailnet recusou sem perguntar ao daemon (o
+                    // id não chegou a ele): não é "não havia".
+                    Err(Failure::Refused(why)) => !self.gate_refused(&why),
+                    Err(Failure::Uncertain(_)) => false,
+                }
                 && !self.is_closed();
             if !answered {
                 unsent.push(id);
@@ -885,6 +903,17 @@ impl DaemonClient {
     /// nada local (prober, cwd, pausa, kill) recebe pid dele.
     pub fn is_remote(&self) -> bool {
         self.connector.is_remote()
+    }
+
+    /// O conector é o do tailnet ([`Connector::Tailnet`]).
+    pub fn is_tailnet(&self) -> bool {
+        self.connector.is_tailnet()
+    }
+
+    /// A recusa veio do filtro do portão do tailnet ([`GATE_UNKNOWN_ID`]),
+    /// não do daemon: o pedido não chegou a ele, e nada se sabe do id lá.
+    fn gate_refused(&self, why: &str) -> bool {
+        self.connector.is_tailnet() && why == GATE_UNKNOWN_ID
     }
 
     /// O pid que o daemon disse, só se ele é desta máquina.
@@ -1169,6 +1198,11 @@ impl DaemonClient {
                 "spawn_remote é só para o daemon remoto".into(),
             ));
         }
+        if self.connector.is_tailnet() {
+            return Err(Failure::Refused(
+                "pelo tailnet o spawn é montado do outro lado (spawn_tailnet)".into(),
+            ));
+        }
         if remote.argv.is_empty() {
             return Err(Failure::Refused("spawn sem comando".into()));
         }
@@ -1179,6 +1213,33 @@ impl DaemonClient {
             label,
         } = remote;
         self.spawn_request(id, argv, env, cwd, None, size, sweep, label)
+    }
+
+    /// Sessão nova no aparelho do outro lado do tailnet (T6): só o id, o
+    /// tamanho e o nome. O `argv`, o `env` e a pasta saem do portão de lá
+    /// (shell de login com o guarda-corpo, `tailnet::gate`); o que este lado
+    /// mandasse seria recusado. Só no conector `Tailnet`.
+    pub fn spawn_tailnet(
+        self: &Arc<Self>,
+        id: Uuid,
+        size: PtySize,
+        label: Option<String>,
+    ) -> Result<PtyPair, Failure> {
+        if !self.connector.is_tailnet() {
+            return Err(Failure::Refused(
+                "spawn_tailnet é só para o daemon do tailnet".into(),
+            ));
+        }
+        self.spawn_request(
+            id,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            size,
+            Sweep::Never,
+            label,
+        )
     }
 
     /// O `Spawn` e o `attach` que liga a saída.

@@ -211,7 +211,7 @@ impl Device {
     }
 }
 
-mod hex_key {
+pub(crate) mod hex_key {
     use super::PublicKey;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -259,9 +259,19 @@ fn me() -> u32 {
 
 type Closer = Box<dyn Fn() + Send + Sync>;
 
+/// De que lado uma conexão viva está: o portão deste aparelho a recebeu
+/// (`In`) ou o cliente deste aparelho a abriu (`Out`). Os tetos e o "quem
+/// está aqui" da T7 são por direção.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    In,
+    Out,
+}
+
 struct LiveConn {
     id: u64,
     key: PublicKey,
+    direction: Direction,
     revoked: Arc<AtomicBool>,
     close: Closer,
 }
@@ -332,7 +342,7 @@ impl Pairings {
             return Err("disabled".into());
         }
         let dir = super::statedir::private_dir(base, &DIR)?;
-        let lock = super::statedir::lock_file(&dir, LOCK_FILE)?;
+        let lock = lock_waiting(&dir)?;
         let (node, devices) = load(&dir)?;
         Ok(Pairings::with(dir, lock, node, devices))
     }
@@ -346,7 +356,7 @@ impl Pairings {
             return Err("disabled".into());
         }
         let dir = super::statedir::private_dir(base, &DIR)?;
-        let lock = super::statedir::lock_file(&dir, LOCK_FILE)?;
+        let lock = lock_waiting(&dir)?;
         let aside = format!(
             "{FILE}.bad-{}-{}",
             now(),
@@ -394,7 +404,9 @@ impl Pairings {
     }
 
     /// Depois de `accept` `Ok`: confere de novo, recusa acima de `max_live`
-    /// conexões vivas do aparelho (`too_many`), registra a conexão viva com o
+    /// conexões vivas do aparelho **na mesma direção** (`too_many`: as que
+    /// este aparelho abriu para ele não ocupam as vagas das que ele abre
+    /// aqui, e vice-versa), registra a conexão viva com o
     /// fechador (chamado na revogação) e anota o "último uso". O "último uso"
     /// é metadado: vai ao disco no máximo a cada [`LAST_USED_EVERY`]; se a
     /// gravação falha, a conexão segue e a data fica só na memória até a
@@ -403,6 +415,7 @@ impl Pairings {
         &self,
         key: &PublicKey,
         peer: &VerifiedPeer,
+        direction: Direction,
         max_live: usize,
         close: impl Fn() + Send + Sync + 'static,
     ) -> Result<Live, String> {
@@ -410,7 +423,8 @@ impl Pairings {
         let Some(i) = inner.devices.iter().position(|d| d.matches(key, peer)) else {
             return Err("unauthorized".into());
         };
-        if inner.live.iter().filter(|c| c.key == *key).count() >= max_live {
+        let same = |c: &&LiveConn| c.key == *key && c.direction == direction;
+        if inner.live.iter().filter(same).count() >= max_live {
             return Err("too_many".into());
         }
         let t = now();
@@ -428,6 +442,7 @@ impl Pairings {
         inner.live.push(LiveConn {
             id,
             key: *key,
+            direction,
             revoked: revoked.clone(),
             close: Box::new(close),
         });
@@ -559,15 +574,25 @@ impl Pairings {
         saved
     }
 
-    /// Quantas conexões vivas daquele aparelho (para a tela e os testes).
+    /// Quantas conexões vivas daquele aparelho **neste portão** (`In`: o
+    /// "quem está aqui" da T7). As que este aparelho abriu para ele não
+    /// contam.
     pub fn live_count(&self, key: &PublicKey) -> usize {
         self.shared
             .inner()
             .live
             .iter()
-            .filter(|c| c.key == *key)
+            .filter(|c| c.key == *key && c.direction == Direction::In)
             .count()
     }
+}
+
+/// Quanto [`Pairings::open`]/[`Pairings::reset`] esperam a trava ocupada
+/// ([`super::statedir::lock_file_waiting`]).
+pub const BUSY_WAIT: std::time::Duration = super::statedir::BUSY_WAIT;
+
+fn lock_waiting(dir: &OwnedFd) -> Result<OwnedFd, String> {
+    super::statedir::lock_file_waiting(dir, LOCK_FILE)
 }
 
 fn take_live(inner: &mut Inner, pick: impl Fn(&LiveConn) -> bool) -> Vec<LiveConn> {
