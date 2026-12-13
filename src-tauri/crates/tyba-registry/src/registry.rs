@@ -119,6 +119,25 @@ impl Registry {
         .map(|(generation, ())| generation)
     }
 
+    /// Só para o app, com o armazenamento no mesmo processo (o SQLite de
+    /// hoje): a mudança entra na memória e sobe a geração MESMO se a gravação
+    /// falhar; o erro da gravação volta a quem chamou, que o registra. Disco
+    /// cheio não pode impedir o dono de abrir aba ou fechar pane. O daemon
+    /// nunca usa isto: o cliente do outro lado precisa de "nada mudou".
+    pub fn update_best_effort<R, E: From<RegistryError>>(
+        &self,
+        f: impl FnOnce(&mut Layout) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let mut layout = self.lock.write();
+        let mut next = layout.clone();
+        let out = f(&mut next)?;
+        *layout = next;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.save_locked(&layout)
+            .map_err(|e| E::from(RegistryError::from(e)))?;
+        Ok(out)
+    }
+
     /// Muda sem gravar: o arrasto do divisor, que grava só ao soltar.
     pub fn update_unsaved<R, E>(
         &self,
@@ -380,6 +399,18 @@ mod tests {
             .unwrap();
         assert!(reg.replace(next, Some(0)).is_err());
         assert_eq!(reg.snapshot(), (0, Layout::default()));
+    }
+
+    /// O caminho do app: com a gravação falhando, a mudança fica na memória
+    /// (e a geração sobe), e o erro volta.
+    #[test]
+    fn best_effort_keeps_the_change_when_the_save_fails() {
+        let reg = Registry::open(Box::new(Failing), fake_redact()).unwrap();
+        let err = reg
+            .update_best_effort(|l| l.create_session("dev", None, Uuid::new_v4(), Tag::default()));
+        assert!(matches!(err, Err(RegistryError::Storage(_))));
+        assert_eq!(reg.snapshot().0, 1);
+        assert_eq!(reg.read(|l| l.sessions.len()), 1);
     }
 
     /// A troca inteira guarda o histórico de abas das sessões que continuam
