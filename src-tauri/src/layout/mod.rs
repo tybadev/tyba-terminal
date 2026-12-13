@@ -63,6 +63,8 @@ pub enum LayoutError {
     Storage(tyba_registry::StorageError),
     #[error("store: {0}")]
     Store(#[from] crate::session::store::StoreError),
+    #[error("{0}")]
+    Registry(String),
 }
 
 /// As recusas do registro com o nome que o app (e a tela) já usam.
@@ -81,6 +83,15 @@ impl From<RegistryError> for LayoutError {
             RegistryError::TooDeep(id) => LayoutError::TooDeep(id),
             RegistryError::InvalidRatio(r) => LayoutError::InvalidRatio(r),
             RegistryError::Storage(e) => LayoutError::Storage(e),
+            // Só do `replace`/`update_at`/`apply` e do registro no arquivo,
+            // que o app ainda não usa (S2b).
+            e @ (RegistryError::Stale { .. }
+            | RegistryError::TreeTooDeep(_)
+            | RegistryError::FieldTooLong { .. }
+            | RegistryError::DuplicateId(_)
+            | RegistryError::TooBig { .. }
+            | RegistryError::Recreated
+            | RegistryError::AlreadyWritten) => LayoutError::Registry(e.to_string()),
         }
     }
 }
@@ -632,13 +643,14 @@ impl LayoutManager {
             applied = true;
             Ok(out)
         };
+        // `update_best_effort`: erro da gravação (disco cheio, E/S do
+        // SQLite) deixa a mudança na memória — o dono segue abrindo aba e
+        // fechando pane — e volta como erro, que quem chama registra.
         let result = if save {
-            self.registry.update(run)
+            self.registry.update_best_effort(run)
         } else {
             self.registry.update_unsaved(run)
         };
-        // Erro da gravação deixa a mudança na memória (o registro já trocou
-        // o layout): as coisas do app acompanham.
         if applied {
             *extras = staged;
         }
@@ -1691,6 +1703,48 @@ mod tests {
 
     fn manager() -> LayoutManager {
         LayoutManager::new(Arc::new(Store::open_in_memory().unwrap()))
+    }
+
+    /// Disco que recusa toda gravação (cheio, E/S do SQLite).
+    struct FailingStorage;
+
+    impl tyba_registry::Storage for FailingStorage {
+        fn load(&self) -> Result<Option<Layout>, tyba_registry::StorageError> {
+            Ok(None)
+        }
+        fn save(&self, _: &Layout) -> Result<(), tyba_registry::StorageError> {
+            Err(tyba_registry::StorageError::Io(std::io::Error::other(
+                "disco cheio",
+            )))
+        }
+    }
+
+    /// Com a gravação falhando, a mudança vale na memória (o dono segue
+    /// abrindo aba, dividindo e fechando pane) e o erro volta a quem chamou.
+    #[test]
+    fn a_failed_save_keeps_the_change_in_memory() {
+        let mgr = LayoutManager {
+            store: Arc::new(Store::open_in_memory().unwrap()),
+            registry: Registry::new(
+                Layout::default(),
+                Box::new(FailingStorage),
+                Box::new(|s| s.to_string()),
+            ),
+            extras: RwLock::new(Extras::default()),
+        };
+        let s0 = sid();
+        assert!(matches!(
+            mgr.create_workspace("dev", None, s0),
+            Err(LayoutError::Storage(_))
+        ));
+        let state = mgr.state();
+        assert_eq!(state.workspaces.len(), 1);
+        let pane = mgr.pane_of_session(s0).unwrap();
+        let s1 = sid();
+        assert!(mgr.split_pane(pane, SplitKind::V, s1).is_err());
+        let pane1 = mgr.pane_of_session(s1).expect("split na memória");
+        assert!(mgr.close_pane(pane1).is_err());
+        assert!(mgr.pane_of_session(s1).is_none());
     }
 
     fn sid() -> SessionId {

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::registry_host::RegistrySetup;
 use crate::{endpoint, host, server};
 
 /// Teto do limite de arquivos abertos que o daemon pede. No macOS o kernel
@@ -35,7 +36,9 @@ pub fn raise_open_files_limit() -> std::io::Result<libc::rlim_t> {
 }
 
 /// O daemon inteiro em `socket`: devolve o código de saída do processo.
-pub fn run(socket: &Path) -> i32 {
+/// `registry`: onde guardar o registro de sessões (v9); `None` recusa os
+/// pedidos de registro (o `tyba-ptyd` remoto, até a S6).
+pub fn run(socket: &Path, registry: Option<RegistrySetup>) -> i32 {
     if let Err(e) = raise_open_files_limit() {
         eprintln!("tyba _daemon: limite de arquivos abertos não subiu ({e})");
     }
@@ -48,7 +51,7 @@ pub fn run(socket: &Path) -> i32 {
     // fechado derrubaria o daemon (EPIPE). Só no processo do daemon, nunca
     // no `serve_until_idle` dos testes.
     silence_stderr();
-    serve(published, server::IDLE_EXIT)
+    serve(published, server::IDLE_EXIT, registry)
 }
 
 /// Quanto o daemon novo espera a trava de um anterior que está saindo por
@@ -62,7 +65,7 @@ const LOCK_PATIENCE: Duration = Duration::from_secs(2);
 /// `endpoint`), e o próximo daemon o troca.
 pub fn serve_until_idle(socket: &Path, grace: Duration) -> i32 {
     match publish_patiently(socket) {
-        Ok(published) => serve(published, grace),
+        Ok(published) => serve(published, grace, None),
         Err(code) => code,
     }
 }
@@ -87,8 +90,8 @@ fn publish_patiently(socket: &Path) -> Result<endpoint::Published, i32> {
     }
 }
 
-fn serve(published: endpoint::Published, grace: Duration) -> i32 {
-    let server = server::Server::new(Arc::new(host::Host::new()));
+fn serve(published: endpoint::Published, grace: Duration, registry: Option<RegistrySetup>) -> i32 {
+    let server = server::Server::with_registry(Arc::new(host::Host::new()), registry);
     server.exit_when_idle(grace);
     // `published` (listener e trava) vive enquanto o daemon serve.
     server.serve(&published.listener);

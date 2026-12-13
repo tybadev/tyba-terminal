@@ -10,11 +10,16 @@
 //!   mover, split, swap, resize, ativo).
 //! - [`Registry`]: o layout vivo atrás de um lock com geração, gravado a
 //!   cada mudança com rótulos e títulos redigidos.
+//! - [`SharedRegistry`]: o registro no arquivo próprio, para mais de um
+//!   processo (o daemon e o da versão seguinte, numa atualização): a trava
+//!   só dura um pedido e cada pedido relê o arquivo se ele mudou.
 //! - [`Storage`]: onde ele vive; [`FileStorage`] é o arquivo próprio.
 
 mod history;
 pub mod layout;
+pub mod ops;
 pub mod registry;
+pub mod shared;
 pub mod short_id;
 pub mod storage;
 pub mod tree;
@@ -22,9 +27,11 @@ pub mod tree;
 use uuid::Uuid;
 
 pub use layout::{Layout, Session, SessionKind, Side, Tab, Tag};
+pub use ops::{Change, Outcome};
 pub use registry::{Redact, Registry};
+pub use shared::{ReplaceGuard, SharedRegistry};
 pub use short_id::short_ids;
-pub use storage::{FileStorage, MemoryStorage, Storage, StorageError};
+pub use storage::{FileStorage, MemoryStorage, Stamp, Storage, StorageError};
 pub use tree::{PaneNode, SplitKind};
 
 /// A sessão da lateral (no código do app, *workspace*).
@@ -58,6 +65,33 @@ pub enum RegistryError {
     LastPaneOfSession(PaneId),
     #[error("proporção inválida: {0}")]
     InvalidRatio(f64),
+    #[error("o registro mudou (geração {current}, esperada {expected})")]
+    Stale { expected: u64, current: u64 },
+    #[error("árvore de panes com {0} níveis, o teto é {max}", max = tree::MAX_PANE_DEPTH)]
+    TreeTooDeep(usize),
+    #[error("o campo {field} passa de {max} bytes")]
+    FieldTooLong { field: &'static str, max: usize },
+    #[error("id repetido no layout: {0}")]
+    DuplicateId(Uuid),
+    #[error("o registro passaria de {max} bytes; nada mudou")]
+    TooBig { max: usize },
+    #[error("o registro foi recriado desde aquele snapshot; nada mudou")]
+    Recreated,
+    #[error("a migração só vale com o registro vazio; este já foi escrito")]
+    AlreadyWritten,
     #[error(transparent)]
     Storage(#[from] StorageError),
+}
+
+impl RegistryError {
+    /// A mensagem que pode sair do processo (para a CLI, o app pelo socket,
+    /// o remoto): sem caminho (que traz a home) e sem trecho do arquivo (o
+    /// erro do `serde_json` cita o valor que não leu). As demais só têm ids
+    /// e números.
+    pub fn public_message(&self) -> String {
+        match self {
+            RegistryError::Storage(e) => e.public_message(),
+            other => other.to_string(),
+        }
+    }
 }

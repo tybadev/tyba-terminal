@@ -45,8 +45,37 @@ pub fn maybe_run_daemon_mode() -> Option<i32> {
     if std::env::args().nth(1).as_deref() != Some(DAEMON_MODE) {
         return None;
     }
-    Some(tyba_ptyd::run::run(&resolve_daemon_socket_path()))
+    Some(tyba_ptyd::run::run(
+        &resolve_daemon_socket_path(),
+        registry_setup(),
+    ))
 }
+
+/// O registro de sessões que o daemon guarda (S2, protocolo v9): a pasta
+/// `registry` dentro da pasta de dados do perfil (no macOS
+/// `~/Library/Application Support/<identificador>`, no Linux
+/// `$XDG_DATA_HOME/<identificador>`), e não a pasta dos sockets: a do runtime
+/// é apagada no logout (Linux) e varrida pelo sistema (macOS), e o registro
+/// sobrevive à troca de daemon numa atualização. Calculada pelo próprio
+/// daemon, nunca recebida de quem o chama; o `TYBA_DATA_DIR` de uma
+/// instância não muda o registro do daemon (que é um só por perfil). A
+/// redação ao gravar e ao responder é a do app (a S4 a leva a um crate
+/// comum).
+///
+/// No Windows não há daemon: o registro roda como biblioteca dentro do app
+/// (decisão 3 da ADR), no AppData **Local** (`%LOCALAPPDATA%`), não no
+/// Roaming — metadado desta máquina (pastas, PTYs vivos aqui) não deve
+/// viajar com o perfil móvel.
+fn registry_setup() -> Option<tyba_ptyd::registry_host::RegistrySetup> {
+    let dir = crate::lsp::resolve_data_dir()?.join(REGISTRY_DIR);
+    Some(tyba_ptyd::registry_host::RegistrySetup {
+        dir,
+        redact: std::sync::Arc::new(|s: &str| crate::session::redact::redact(s).into_owned()),
+    })
+}
+
+/// A pasta do registro dentro da pasta de dados do perfil.
+pub const REGISTRY_DIR: &str = "registry";
 
 #[cfg(test)]
 mod version_tests {
@@ -57,17 +86,17 @@ mod version_tests {
         assert_eq!(tyba_ptyd::VERSION, env!("CARGO_PKG_VERSION"));
     }
 
-    /// SSH fase 2, bloco 3: a v8 traz o `AgentEvent` e o `Agent`. O nome do
-    /// socket muda com ela, e o daemon v7 da mesma versão do app segue sendo
-    /// de outra versão (o `previous` lista e encerra o dele).
+    /// S2: a v9 traz o registro de sessões. O nome do socket muda com ela,
+    /// e o daemon v8 da mesma versão do app segue sendo de outra versão (o
+    /// `previous` lista e encerra o dele).
     #[test]
-    fn the_protocol_is_v8_and_a_v7_daemon_is_another_version() {
+    fn the_protocol_is_v9_and_a_v8_daemon_is_another_version() {
         use tyba_ptyd::paths::socket_name;
         use tyba_ptyd::protocol::PROTOCOL_VERSION;
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
         let app = env!("CARGO_PKG_VERSION");
         let current = socket_name(PROTOCOL_VERSION, app);
-        assert_eq!(current, format!("daemon-v8-{app}.sock"));
-        assert_ne!(socket_name(7, app), current);
+        assert_eq!(current, format!("daemon-v9-{app}.sock"));
+        assert_ne!(socket_name(8, app), current);
     }
 }

@@ -92,7 +92,8 @@ fn dispatch(args: &[std::ffi::OsString]) -> i32 {
         _ => return usage(),
     };
     if mode == "daemon" {
-        return tyba_ptyd::run::run(&socket);
+        // O registro de sessões no remoto entra com o Tailscale (S6).
+        return tyba_ptyd::run::run(&socket, None);
     }
     if mode == "bridge" {
         return match tyba_ptyd::remote::bridge(&socket, std::io::stdin(), std::io::stdout()) {

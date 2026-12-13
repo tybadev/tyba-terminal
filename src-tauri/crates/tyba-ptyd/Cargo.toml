@@ -14,6 +14,8 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 parking_lot = "0.12"
 portable-pty = "0.9"
+# O registro de sessões (S2): o daemon o guarda e o serve pelo socket.
+tyba-registry = { path = "../tyba-registry" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

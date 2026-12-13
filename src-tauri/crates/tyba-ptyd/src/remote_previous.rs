@@ -1,5 +1,6 @@
 //! O daemon anterior do remoto (SSH fase 2, decisão 7): um `tyba-ptyd` de
-//! protocolo v7 que segue vivo no servidor depois da atualização. As sessões
+//! protocolo anterior (v7 ou v8, ver [`PREVIOUS_PROTOCOLS`]) que segue vivo
+//! no servidor depois da atualização. As sessões
 //! dele não mandam estado de agente ao TYBA, e o app novo não fala com ele.
 //!
 //! `_remote previous` acha esse daemon pela pasta dos sockets e conta as
@@ -8,7 +9,8 @@
 //! varredura que ele anotou quando o PTY nasceu). Nada aqui manda sinal a processo: o daemon antigo sai sozinho
 //! quando fica sem sessão. Mesma regra do `daemon/previous.rs` do app:
 //! - só sockets da pasta privada conferida (do usuário, 0700, sem symlink),
-//!   pelo nome por versão (`daemon-v7-<app>.sock` ou `daemon-v7.sock`) e
+//!   pelo nome por versão (`daemon-v7-<app>.sock`, `daemon-v7.sock` e o
+//!   mesmo com v8) e
 //!   com o peer do mesmo usuário;
 //! - o PTY ligado a um app (`attached`) é de outra instância: fica (`held`);
 //! - toda conversa tem prazo: um daemon travado não segura o servidor;
@@ -27,8 +29,10 @@ use uuid::Uuid;
 
 use crate::protocol::{read_frame, write_frame, Frame, PtyInfo, Reply, Request};
 
-/// O protocolo do daemon anterior a este (SSH fase 2 subiu para a v8).
-pub const PREVIOUS_PROTOCOL: u32 = 7;
+/// Os protocolos anteriores a este que o remoto ainda acha: a v7 (antes da
+/// SSH fase 2) e a v8 (antes do registro de sessões, S2). Cada um fala só
+/// `hello`/`list`/`kill`, que nunca mudam de forma.
+pub const PREVIOUS_PROTOCOLS: [u32; 2] = [7, 8];
 /// Teto de cada passo, do `connect` à resposta.
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// Prazo total da conversa com cada socket no `find`.
@@ -59,24 +63,31 @@ pub struct Ended {
     pub changed: bool,
 }
 
-/// O nome é de um daemon v7: `daemon-v7-<app>.sock` (o app só com
-/// `[0-9A-Za-z.+-]`) ou `daemon-v7.sock`.
-pub fn is_previous_name(name: &str) -> bool {
-    if name == format!("daemon-v{PREVIOUS_PROTOCOL}.sock") {
-        return true;
-    }
-    let prefix = format!("daemon-v{PREVIOUS_PROTOCOL}-");
-    name.strip_prefix(&prefix)
-        .and_then(|rest| rest.strip_suffix(".sock"))
-        .is_some_and(|app| {
-            !app.is_empty()
-                && app
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
-        })
+/// O protocolo do nome, se é de um daemon anterior: `daemon-v{N}-<app>.sock`
+/// (o app só com `[0-9A-Za-z.+-]`) ou `daemon-v{N}.sock`, com N em
+/// [`PREVIOUS_PROTOCOLS`].
+pub fn previous_protocol(name: &str) -> Option<u32> {
+    PREVIOUS_PROTOCOLS.into_iter().find(|v| {
+        if name == format!("daemon-v{v}.sock") {
+            return true;
+        }
+        let prefix = format!("daemon-v{v}-");
+        name.strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".sock"))
+            .is_some_and(|app| {
+                !app.is_empty()
+                    && app
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+            })
+    })
 }
 
-/// Os sockets v7 nas pastas `dirs` que se conferem. Pasta que não é privada
+pub fn is_previous_name(name: &str) -> bool {
+    previous_protocol(name).is_some()
+}
+
+/// Os sockets anteriores nas pastas `dirs` que se conferem. Pasta que não é privada
 /// nem é lida.
 pub fn candidates(dirs: &[&Path]) -> Vec<PathBuf> {
     let mut found = Vec::new();
@@ -100,7 +111,7 @@ pub fn candidates(dirs: &[&Path]) -> Vec<PathBuf> {
     found
 }
 
-/// Os daemons v7 vivos nas pastas `dirs`, com o que têm. Quem não responde
+/// Os daemons anteriores vivos nas pastas `dirs`, com o que têm. Quem não responde
 /// a tempo, não é do usuário ou não tem sessão viva fica de fora.
 pub fn find(dirs: &[&Path]) -> Vec<Found> {
     candidates(dirs)
@@ -152,7 +163,7 @@ pub fn parse_ids(raw: &str) -> Option<Vec<Uuid>> {
         .collect()
 }
 
-/// Encerra as sessões do daemon v7 em `socket` pelo protocolo dele. Só vale
+/// Encerra as sessões do daemon anterior em `socket` pelo protocolo dele. Só vale
 /// um socket que [`candidates`] acharia nas mesmas `dirs` (o que o app viu
 /// no `previous`); as ligadas a um app ficam. Com as vivas sem app ligado
 /// iguais às `confirmed`, mata essas (e tira as que já saíram); senão nada
@@ -245,9 +256,14 @@ struct Conn {
 }
 
 impl Conn {
-    /// Conecta (com prazo), confere o peer e faz o `hello` na v7. Toda a
-    /// conversa desta conexão termina até `until`.
+    /// Conecta (com prazo), confere o peer e faz o `hello` na versão do
+    /// nome do socket. Toda a conversa desta conexão termina até `until`.
     fn open(socket: &Path, until: Instant) -> Result<Conn, String> {
+        let v = socket
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(previous_protocol)
+            .ok_or("o socket não é de um daemon anterior")?;
         let left = until.saturating_duration_since(Instant::now());
         let stream = connect_within(socket, left.min(TIMEOUT))?;
         let own_uid = unsafe { libc::getuid() };
@@ -265,13 +281,11 @@ impl Conn {
             input,
             seq: 0,
         };
-        conn.send(Request::Hello {
-            v: PREVIOUS_PROTOCOL,
-        })?;
+        conn.send(Request::Hello { v })?;
         match conn.next()? {
-            Reply::HelloOk { v, .. } if v == PREVIOUS_PROTOCOL => Ok(conn),
+            Reply::HelloOk { v: got, .. } if got == v => Ok(conn),
             _ => Err(format!(
-                "hello v{PREVIOUS_PROTOCOL} recusado: resposta inesperada do daemon"
+                "hello v{v} recusado: resposta inesperada do daemon"
             )),
         }
     }
@@ -358,6 +372,14 @@ mod tests {
     /// ids que mandaram matar. A tabela é uma só entre conexões, e o teste
     /// pode mexer nela (uma sessão que nasce entre o `find` e o `end`).
     fn fake_v7(socket: &Path, ptys: Vec<PtyInfo>) -> (Shared<Uuid>, Shared<PtyInfo>) {
+        fake_previous(socket, 7, ptys)
+    }
+
+    fn fake_previous(
+        socket: &Path,
+        version: u32,
+        ptys: Vec<PtyInfo>,
+    ) -> (Shared<Uuid>, Shared<PtyInfo>) {
         let listener = UnixListener::bind(socket).unwrap();
         let killed = Arc::new(Mutex::new(Vec::new()));
         let table = Arc::new(Mutex::new(ptys));
@@ -370,12 +392,10 @@ mod tests {
                 let mut out = stream;
                 while let Ok(Some(frame)) = read_frame::<Request>(&mut input) {
                     let reply = match frame.header {
-                        Request::Hello { v } if v == PREVIOUS_PROTOCOL => {
-                            Reply::HelloOk { v, pid: 1 }
-                        }
+                        Request::Hello { v } if v == version => Reply::HelloOk { v, pid: 1 },
                         Request::Hello { .. } => Reply::Error {
                             seq: 0,
-                            message: format!("protocolo do daemon é a versão {PREVIOUS_PROTOCOL}"),
+                            message: format!("protocolo do daemon é a versão {version}"),
                         },
                         Request::List { seq } => Reply::Ptys {
                             seq,
@@ -401,11 +421,13 @@ mod tests {
     }
 
     #[test]
-    fn the_previous_name_is_only_the_v7_one() {
+    fn the_previous_names_are_the_v7_and_v8_ones() {
         assert!(is_previous_name("daemon-v7-2.0.1.sock"));
         assert!(is_previous_name("daemon-v7-2.1.0-beta.1+b.sock"));
         assert!(is_previous_name("daemon-v7.sock"));
-        assert!(!is_previous_name("daemon-v8-2.1.0.sock"));
+        assert!(is_previous_name("daemon-v8-2.0.0.sock"));
+        assert!(is_previous_name("daemon-v8.sock"));
+        assert!(!is_previous_name("daemon-v9-2.1.0.sock"));
         assert!(!is_previous_name("daemon-v7-.sock"));
         assert!(!is_previous_name("daemon-v7-2.0/../x.sock"));
         assert!(!is_previous_name("daemon-v70-1.sock"));
@@ -427,7 +449,7 @@ mod tests {
             ],
         );
         // O daemon desta versão ao lado não entra.
-        let _own = UnixListener::bind(dir.path().join("daemon-v8-2.1.0.sock")).unwrap();
+        let _own = UnixListener::bind(dir.path().join("daemon-v9-2.1.0.sock")).unwrap();
 
         let found = find(&[dir.path()]);
         assert_eq!(
@@ -473,12 +495,26 @@ mod tests {
         );
     }
 
+    /// S2 subiu o protocolo para a v9: o daemon v8 (o do 2.0) é anterior, e
+    /// o `hello` vai na versão dele.
+    #[test]
+    fn a_v8_daemon_is_found_and_ended_by_its_own_protocol() {
+        let dir = private_dir();
+        let socket = dir.path().join("daemon-v8-2.0.0.sock");
+        let (killed, _) = fake_previous(&socket, 8, vec![pty(1, false, None)]);
+        let found = find(&[dir.path()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].ids, vec![Uuid::from_u128(1)]);
+        end(&[dir.path()], &socket, &found[0].ids).unwrap();
+        assert_eq!(*killed.lock().unwrap(), vec![Uuid::from_u128(1)]);
+    }
+
     /// Só vale o socket que o `previous` acharia: outro nome, outra pasta ou
     /// pasta que não é privada são recusados sem conectar.
     #[test]
     fn end_refuses_a_socket_that_is_not_a_previous_candidate() {
         let dir = private_dir();
-        let own = dir.path().join("daemon-v8-2.1.0.sock");
+        let own = dir.path().join("daemon-v9-2.1.0.sock");
         let confirmed = [Uuid::from_u128(1)];
         let (killed, _) = fake_v7(&own, vec![pty(1, false, None)]);
         assert!(end(&[dir.path()], &own, &confirmed).is_err());
