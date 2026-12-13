@@ -664,22 +664,18 @@ mod tests {
         assert!(in_flight(&v, 1 << 40));
     }
 
-    /// O registro de sessões não passa pelo portão: nem a inscrição nos
-    /// avisos (S2b-2) nem a mudança com `expect` (S2b-2b).
+    /// A mudança com `expect` (S2b-2b) também não passa pelo portão (a
+    /// inscrição `RegistryWatch` já é coberta em `gate/tests.rs`).
     #[test]
-    fn registry_requests_never_reach_the_daemon() {
+    fn registry_change_never_reaches_the_daemon() {
         let known = Known::default();
         let pending = Pending::default();
-        for request in [
-            Request::RegistryWatch { seq: 1 },
-            Request::RegistryChange {
-                seq: 2,
-                change: tyba_registry::Change::BackTab,
-                expect: None,
-            },
-        ] {
-            assert!(matches!(req(request, &known, &pending), Verdict::Refuse(_)));
-        }
+        let request = Request::RegistryChange {
+            seq: 2,
+            change: tyba_registry::Change::BackTab,
+            expect: None,
+        };
+        assert!(matches!(req(request, &known, &pending), Verdict::Refuse(_)));
     }
 
     /// Campo a campo: o que não está na allowlist não sai (o `pid` e o `meta`

@@ -28,8 +28,11 @@
 //! - **Avisos de outro cliente (S2b-2a):** a tela ouve `RegistryUpdated`
 //!   numa conexão própria e relê o que não é dela
 //!   (`LayoutManager::watch_daemon_registry`).
-//! - **Falhou, a mudança fica na tela.** A memória já mudou; o erro volta a
-//!   quem chamou e a mutação fica à espera, marcada como não gravada.
+//! - **Falhou, a mudança fica na tela.** A memória já mudou; a mutação
+//!   fica à espera, marcada como não gravada, e o erro vai para o log e o
+//!   aviso ao dono — quem chamou recebe `Ok` e emite o layout (gate da
+//!   S2b-2b). A `Change` recusada sai da fila e a tela volta ao registro
+//!   para ela; o registro recriado (vazio) nunca entra por cima da tela.
 
 use std::sync::Arc;
 
@@ -245,14 +248,18 @@ mod daemon {
         /// O daemon recusou o conteúdo (teto, id repetido): reler não muda
         /// nada.
         Refused(String),
+        /// O daemon recusou uma `Change` da fila (a da cabeça): ela sai da
+        /// fila e a tela volta ao registro para ela (gate da S2b-2b).
+        RefusedChange(String),
     }
 
     impl std::fmt::Display for WriteError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
-                WriteError::Conflict(why) | WriteError::Down(why) | WriteError::Refused(why) => {
-                    f.write_str(why)
-                }
+                WriteError::Conflict(why)
+                | WriteError::Down(why)
+                | WriteError::Refused(why)
+                | WriteError::RefusedChange(why) => f.write_str(why),
             }
         }
     }
@@ -267,6 +274,18 @@ mod daemon {
             Failure::Refused(why) if why.starts_with(DROPPED) => WriteError::Down(why),
             Failure::Refused(why) => WriteError::Refused(why),
         }
+    }
+
+    /// A falha que o teste encomenda para a próxima gravação.
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    pub(in crate::layout) enum Fail {
+        /// O daemon aplica, mas a resposta não chega no prazo.
+        LoseReply,
+        /// O daemon não responde (nada sai).
+        Down,
+        /// O daemon recusa o conteúdo.
+        Refuse,
     }
 
     /// O que este app sabe do registro do daemon.
@@ -303,6 +322,9 @@ mod daemon {
         /// Quantas `Change` e trocas inteiras saíram (os testes contam).
         #[cfg(test)]
         pub(in crate::layout) sent: Mutex<(u64, u64)>,
+        /// A falha encomendada para a próxima gravação (os testes).
+        #[cfg(test)]
+        pub(in crate::layout) fail_next: Mutex<Option<Fail>>,
     }
 
     impl DaemonRegistry {
@@ -331,6 +353,8 @@ mod daemon {
                 slow: Mutex::new(std::time::Duration::ZERO),
                 #[cfg(test)]
                 sent: Mutex::new((0, 0)),
+                #[cfg(test)]
+                fail_next: Mutex::new(None),
             })
         }
 
@@ -408,6 +432,25 @@ mod daemon {
         #[cfg(not(test))]
         fn wait_if_slow(&self) {}
 
+        /// A gravação com a falha encomendada pelo teste, se há.
+        #[cfg(test)]
+        fn sending<T>(&self, send: impl FnOnce() -> Result<T, Failure>) -> Result<T, WriteError> {
+            match self.fail_next.lock().take() {
+                None => send().map_err(classify),
+                Some(Fail::LoseReply) => {
+                    let _ = send();
+                    Err(classify(Failure::Uncertain("sem resposta no prazo".into())))
+                }
+                Some(Fail::Down) => Err(classify(Failure::Uncertain("sem daemon".into()))),
+                Some(Fail::Refuse) => Err(classify(Failure::Refused("recusado".into()))),
+            }
+        }
+
+        #[cfg(not(test))]
+        fn sending<T>(&self, send: impl FnOnce() -> Result<T, Failure>) -> Result<T, WriteError> {
+            send().map_err(classify)
+        }
+
         /// O `Get` da releitura (S2b-2).
         pub(in crate::layout) fn reread(&self) -> Result<(RegistryVersion, Layout), WriteError> {
             #[cfg(test)]
@@ -427,9 +470,7 @@ mod daemon {
             {
                 self.sent.lock().1 += 1;
             }
-            self.client()
-                .registry_replace(layout, base)
-                .map_err(classify)
+            self.sending(|| self.client().registry_replace(layout, base))
         }
 
         /// Uma mutação em cima de `expect` (S2b-2b).
@@ -443,9 +484,7 @@ mod daemon {
             {
                 self.sent.lock().0 += 1;
             }
-            self.client()
-                .registry_change(change, expect)
-                .map_err(classify)
+            self.sending(|| self.client().registry_change(change, expect))
         }
     }
 
@@ -470,7 +509,11 @@ mod daemon {
                     return Ok(());
                 }
                 // Queda ou recusa do conteúdo: reler não adianta (S2b-2b).
-                Err(e @ (WriteError::Down(_) | WriteError::Refused(_))) => return Err(other(e)),
+                Err(
+                    e @ (WriteError::Down(_)
+                    | WriteError::Refused(_)
+                    | WriteError::RefusedChange(_)),
+                ) => return Err(other(e)),
                 Err(WriteError::Conflict(why)) => why,
             };
             // Outro cliente gravou no meio (`Stale`, `AlreadyWritten`) ou o
@@ -931,10 +974,11 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let valid = sqlite_with_layout(&store);
         {
-            let mgr = manager(&store);
-            mgr.load_remapped(&valid, &HashMap::new());
-            let ws = mgr.state().workspaces[0].id;
-            mgr.rename_workspace(ws, &"n".repeat(600)).unwrap();
+            // O nome acima do teto, gravado por um build de antes do teto
+            // no `rename_workspace`.
+            let mut rows = store.load_layout().unwrap();
+            rows.workspaces[0].name = "n".repeat(600);
+            store.save_layout(&rows).unwrap();
         }
         let mgr = manager(&store);
         boot(&mgr, daemon.client(), &valid);
@@ -946,23 +990,24 @@ mod tests {
         assert_eq!(store.load_layout().unwrap().workspaces[0].name, "api");
     }
 
-    /// O daemon recusou a gravação: a mudança continua na tela, e o erro
-    /// volta a quem chamou.
+    /// Gate da S2b-2b: o nome acima do teto do registro é recusado no core,
+    /// antes de aplicar — nada muda na tela nem no registro, e o erro diz o
+    /// porquê.
     #[test]
-    fn a_failed_save_keeps_the_change_on_screen() {
+    fn a_name_over_the_limit_is_refused_before_applying() {
         let daemon = Daemon::start(true);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let valid = sqlite_with_layout(&store);
         let mgr = manager(&store);
         boot(&mgr, daemon.client(), &valid);
         let ws = mgr.state().workspaces[0].id;
-        let long = "n".repeat(600);
-        assert!(mgr.rename_workspace(ws, &long).is_err());
-        assert_eq!(mgr.state().workspaces[0].name, long);
-        assert!(mgr.in_daemon_registry());
+        let err = mgr.rename_workspace(ws, &"n".repeat(513)).unwrap_err();
+        assert!(err.to_string().contains("512"), "{err}");
+        assert_eq!(mgr.state().workspaces[0].name, "dev");
+        mgr.rename_workspace(ws, &"n".repeat(512)).unwrap();
         assert_eq!(
             daemon.client().registry_get().unwrap().1.sessions[0].label,
-            "dev"
+            "n".repeat(512)
         );
     }
 
@@ -1379,11 +1424,11 @@ mod tests {
         assert_eq!(mgr.read(ratio), 0.3);
 
         let ws = mgr.state().workspaces[0].id;
-        let long = "n".repeat(600);
-        assert!(mgr.rename_workspace(ws, &long).is_err());
+        fail_next(&mgr, super::daemon::Fail::Down);
+        mgr.rename_workspace(ws, "nao gravado").unwrap();
         rename_from_outside(&daemon, "de fora de novo");
         assert!(!mgr.refresh_from_daemon_registry(None, &valid).unwrap());
-        assert_eq!(mgr.state().workspaces[0].name, long);
+        assert_eq!(mgr.state().workspaces[0].name, "nao gravado");
     }
 
     /// Gate da S2b-2a: a tela gravou entre o `Get` da releitura e a
@@ -1552,6 +1597,11 @@ mod tests {
         );
     }
 
+    /// A próxima gravação de `mgr` falha como pedido.
+    fn fail_next(mgr: &LayoutManager, fail: super::daemon::Fail) {
+        *mgr.target.daemon().unwrap().fail_next.lock() = Some(fail);
+    }
+
     /// As `Change` e trocas inteiras que `mgr` mandou.
     fn sent(mgr: &LayoutManager) -> (u64, u64) {
         *mgr.target.daemon().unwrap().sent.lock()
@@ -1599,8 +1649,8 @@ mod tests {
         daemon.die(&mgr);
         let before = sent(&mgr);
         let ws = mgr.state().workspaces[0].id;
-        assert!(mgr.rename_workspace(ws, "fora").is_err());
-        assert!(mgr.rename_workspace(ws, "fora 2").is_err());
+        mgr.rename_workspace(ws, "fora").unwrap();
+        mgr.rename_workspace(ws, "fora 2").unwrap();
         assert_eq!(rereads(&mgr), 0);
         assert_eq!(sent(&mgr), (before.0 + 2, before.1));
         assert_eq!(mgr.state().workspaces[0].name, "fora 2");
@@ -1646,7 +1696,7 @@ mod tests {
         mgr.reconnect_daemon_registry_with(daemon.reconnect());
         daemon.die(&mgr);
         let ws = mgr.state().workspaces[0].id;
-        assert!(mgr.rename_workspace(ws, "offline").is_err());
+        mgr.rename_workspace(ws, "offline").unwrap();
         assert!(mgr.recover_daemon_registry().is_err());
 
         daemon.come_back();
@@ -1663,7 +1713,8 @@ mod tests {
     }
 
     /// S2b-2b: o daemon cai e, na volta, o registro mudou (outro cliente
-    /// gravou) — o registro vence, a mudança da tela feita nesse meio sai e
+    /// gravou) de um jeito em que a fila não cabe (fechou a aba que a tela
+    /// ativou) — o registro vence, a mudança da tela feita nesse meio sai e
     /// o dono é avisado.
     #[test]
     fn a_daemon_that_comes_back_changed_wins() {
@@ -1671,15 +1722,23 @@ mod tests {
         let (_store, _valid, mgr) = booted(&daemon);
         let told = notices(&mgr);
         mgr.reconnect_daemon_registry_with(daemon.reconnect());
-        daemon.die(&mgr);
         let ws = mgr.state().workspaces[0].id;
-        assert!(mgr.rename_workspace(ws, "offline").is_err());
+        let first = mgr.state().workspaces[0].tabs[0].id;
+        mgr.create_tab(Uuid::new_v4(), Some(ws)).unwrap();
+        let second = mgr.state().workspaces[0].tabs[1].id;
+        mgr.activate_tab(first).unwrap();
+        daemon.die(&mgr);
+        mgr.activate_tab(second).unwrap();
         assert_eq!(told.try_recv().unwrap(), super::super::NOTICE_DAEMON_DOWN);
 
         daemon.come_back();
-        rename_from_outside(&daemon, "de fora");
+        change_from_outside(&daemon, |l| {
+            l.close_tab(second).unwrap();
+            l.sessions[0].label = "de fora".into();
+        });
         assert!(mgr.recover_daemon_registry().unwrap());
         assert_eq!(mgr.state().workspaces[0].name, "de fora");
+        assert_eq!(mgr.state().workspaces[0].tabs.len(), 1);
         assert_eq!(told.try_recv().unwrap(), super::super::NOTICE_REGISTRY_WON);
         mgr.rename_workspace(ws, "depois").unwrap();
         assert_eq!(
@@ -1747,5 +1806,184 @@ mod tests {
         let saved = daemon.client().registry_get().unwrap().1;
         assert_eq!(saved.sessions[0].label, "de fora");
         assert_eq!(told.try_recv().unwrap(), super::super::NOTICE_SCREEN_WON);
+    }
+
+    /// O rótulo da sessão no registro do daemon.
+    fn saved_label(daemon: &Daemon) -> String {
+        daemon.client().registry_get().unwrap().1.sessions[0]
+            .label
+            .clone()
+    }
+
+    /// A proporção do split da primeira aba.
+    fn ratio(l: &tyba_registry::Layout) -> f64 {
+        match l.sessions[0].tabs[0].root.as_ref() {
+            Some(tyba_registry::PaneNode::Split { ratio, .. }) => *ratio,
+            _ => panic!("split"),
+        }
+    }
+
+    /// Gate da S2b-2b: o daemon volta com o registro recriado (vazio — aqui,
+    /// a pasta do registro movida, o procedimento de recuperação) — a tela
+    /// nunca é trocada por ele: fica intacta e é gravada como migração, e o
+    /// dono é avisado. Vale na releitura da inscrição e na volta.
+    #[test]
+    fn a_recreated_registry_never_blanks_the_screen() {
+        let mut daemon = Daemon::start(true);
+        let (_store, valid, mgr) = booted(&daemon);
+        let told = notices(&mgr);
+        mgr.reconnect_daemon_registry_with(daemon.reconnect());
+        let json = |m: &LayoutManager| serde_json::to_value(m.state()).unwrap();
+        let before = json(&mgr);
+        let registry = daemon._dir.path().join("data").join("registry");
+
+        // A releitura da inscrição (o `refresh(None)` ao reabrir).
+        daemon.die(&mgr);
+        std::fs::rename(&registry, daemon._dir.path().join("movido-1")).unwrap();
+        daemon.come_back();
+        mgr.target.daemon().unwrap().reconnect().unwrap();
+        assert!(!mgr.refresh_from_daemon_registry(None, &valid).unwrap());
+        assert_eq!(json(&mgr), before);
+        let (version, saved) = daemon.client().registry_get().unwrap();
+        assert_eq!(version.generation, 1);
+        assert_eq!(saved.sessions.len(), 1);
+        assert_eq!(saved.sessions[0].label, "dev");
+        assert_eq!(
+            told.try_recv().unwrap(),
+            super::super::NOTICE_REGISTRY_EMPTY
+        );
+
+        // A volta do daemon.
+        daemon.die(&mgr);
+        std::fs::rename(&registry, daemon._dir.path().join("movido-2")).unwrap();
+        daemon.come_back();
+        assert!(!mgr.recover_daemon_registry().unwrap());
+        assert_eq!(json(&mgr), before);
+        assert_eq!(saved_label(&daemon), "dev");
+        assert_eq!(
+            told.try_recv().unwrap(),
+            super::super::NOTICE_REGISTRY_EMPTY
+        );
+    }
+
+    /// Gate da S2b-2b: a gravação de M entra no daemon mas a resposta
+    /// estoura o prazo (vira queda); M2 e M3 ficam na fila com o daemon
+    /// fora. Na volta o registro "mudou" — foi a própria gravação: a fila é
+    /// refeita por cima e M, M2 e M3 ficam no registro e na tela, sem o aviso
+    /// de que o registro venceu.
+    #[test]
+    fn a_lost_reply_keeps_the_queue_on_the_way_back() {
+        let mut daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        let told = notices(&mgr);
+        mgr.reconnect_daemon_registry_with(daemon.reconnect());
+        let ws = mgr.state().workspaces[0].id;
+        let first = mgr.state().workspaces[0].tabs[0].id;
+        let split = mgr.read(|l| l.sessions[0].tabs[0].root.as_ref().unwrap().id());
+        mgr.create_tab(Uuid::new_v4(), Some(ws)).unwrap();
+
+        fail_next(&mgr, super::daemon::Fail::LoseReply);
+        mgr.rename_workspace(ws, "um").unwrap();
+        assert_eq!(saved_label(&daemon), "um");
+        daemon.die(&mgr);
+        mgr.set_split_ratio(split, 0.3, true).unwrap();
+        mgr.activate_tab(first).unwrap();
+        assert_eq!(told.try_recv().unwrap(), super::super::NOTICE_DAEMON_DOWN);
+
+        daemon.come_back();
+        mgr.recover_daemon_registry().unwrap();
+        let saved = daemon.client().registry_get().unwrap().1;
+        assert_eq!(saved.sessions[0].label, "um");
+        assert_eq!(ratio(&saved), 0.3);
+        assert_eq!(saved.sessions[0].active_tab, Some(first));
+        let state = mgr.state();
+        assert_eq!(state.workspaces[0].name, "um");
+        assert_eq!(mgr.read(ratio), 0.3);
+        assert_eq!(mgr.read(|l| l.sessions[0].active_tab), Some(first));
+        assert!(told.try_recv().is_err());
+    }
+
+    /// Gate da S2b-2b: na volta, a tela vence com a fila atrás (uma mudança
+    /// de fora chegou com o arrasto em curso) — a gravação traz a de fora
+    /// para a tela, e a volta diz que a tela mudou (quem chama emite o
+    /// layout).
+    #[test]
+    fn the_way_back_tells_when_the_screen_changed() {
+        let mut daemon = Daemon::start(true);
+        let (_store, valid, mgr) = booted(&daemon);
+        mgr.reconnect_daemon_registry_with(daemon.reconnect());
+        let split = mgr.read(|l| l.sessions[0].tabs[0].root.as_ref().unwrap().id());
+        mgr.set_split_ratio(split, 0.3, false).unwrap();
+        rename_from_outside(&daemon, "de fora");
+        assert!(!mgr.refresh_from_daemon_registry(None, &valid).unwrap());
+        daemon.die(&mgr);
+        daemon.come_back();
+
+        assert!(mgr.recover_daemon_registry().unwrap());
+        assert_eq!(mgr.state().workspaces[0].name, "de fora");
+        let saved = daemon.client().registry_get().unwrap().1;
+        assert_eq!(saved.sessions[0].label, "de fora");
+        assert_eq!(ratio(&saved), 0.3);
+    }
+
+    /// Gate da S2b-2b: com o daemon fora, os comandos de layout (ativar e
+    /// mover aba, fechar aba e pane) dão `Ok` — a mudança está na memória e
+    /// o comando emite o layout; fechar devolve as sessões para descartar.
+    /// Só o erro da própria mudança volta.
+    #[test]
+    fn layout_commands_succeed_with_the_daemon_down() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        let ws = mgr.state().workspaces[0].id;
+        let first = mgr.state().workspaces[0].tabs[0].id;
+        let (b, c) = (Uuid::new_v4(), Uuid::new_v4());
+        mgr.create_tab(b, Some(ws)).unwrap();
+        mgr.create_tab(c, Some(ws)).unwrap();
+        let tabs: Vec<_> = mgr.state().workspaces[0]
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        daemon.die(&mgr);
+
+        mgr.activate_tab(first).unwrap();
+        assert_eq!(mgr.read(|l| l.sessions[0].active_tab), Some(first));
+        mgr.move_tab(first, 2).unwrap();
+        assert_eq!(mgr.state().workspaces[0].tabs[2].id, first);
+        assert_eq!(mgr.close_tab(tabs[2]).unwrap(), vec![c]);
+        assert!(!mgr.state().workspaces[0]
+            .tabs
+            .iter()
+            .any(|t| t.id == tabs[2]));
+        let pane = mgr.pane_of_session(b).unwrap();
+        assert_eq!(mgr.close_pane(pane).unwrap(), vec![b]);
+        assert!(mgr.pane_of_session(b).is_none());
+        // O erro da própria mudança (antes de aplicar) ainda volta.
+        assert!(mgr.activate_tab(Uuid::new_v4()).is_err());
+    }
+
+    /// Gate da S2b-2b: o daemon recusa uma `Change` — ela sai da fila, a
+    /// tela volta ao registro para ela, o dono é avisado e a fila segue.
+    #[test]
+    fn a_refused_change_leaves_the_queue_and_the_screen() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        let told = notices(&mgr);
+        let split = mgr.read(|l| l.sessions[0].tabs[0].root.as_ref().unwrap().id());
+        let before = mgr.read(ratio);
+        fail_next(&mgr, super::daemon::Fail::Refuse);
+        mgr.set_split_ratio(split, 0.3, true).unwrap();
+        assert_eq!(
+            told.try_recv().unwrap(),
+            super::super::NOTICE_CHANGE_REFUSED
+        );
+        assert_eq!(mgr.read(ratio), before);
+        assert_eq!(ratio(&daemon.client().registry_get().unwrap().1), before);
+
+        let ws = mgr.state().workspaces[0].id;
+        mgr.rename_workspace(ws, "depois").unwrap();
+        assert_eq!(saved_label(&daemon), "depois");
+        assert_eq!(mgr.read(ratio), before);
+        assert!(told.try_recv().is_err());
     }
 }

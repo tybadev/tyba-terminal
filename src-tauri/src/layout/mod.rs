@@ -68,6 +68,8 @@ pub enum LayoutError {
     TooDeep(PaneId),
     #[error("proporção inválida: {0}")]
     InvalidRatio(f64),
+    #[error("o nome do workspace passa do limite de {0} bytes")]
+    NameTooLong(usize),
     #[error(transparent)]
     Storage(tyba_registry::StorageError),
     #[error("store: {0}")]
@@ -789,10 +791,21 @@ type Notice = Box<dyn Fn(&str) + Send + Sync>;
 
 /// O daemon caiu no meio de uma gravação (S2b-2b).
 pub const NOTICE_DAEMON_DOWN: &str = "O daemon de sessões parou de responder. O layout continua na tela e volta a ser gravado quando ele voltar.";
-/// O daemon voltou com o layout salvo mudado por outro cliente.
-pub const NOTICE_REGISTRY_WON: &str = "O layout salvo mudou enquanto o daemon de sessões estava fora. A tela passou a mostrar o salvo; o que você mudou nesse meio não foi gravado.";
+/// O daemon voltou com o layout salvo diferente do que a tela gravou por
+/// último, e as mudanças à espera não couberam por cima dele. Não se sabe
+/// quem mudou: outro cliente, ou a última gravação desta tela que entrou sem
+/// resposta.
+pub const NOTICE_REGISTRY_WON: &str = "O daemon de sessões voltou com um layout salvo diferente do desta tela, e as mudanças feitas com ele fora não couberam nele. A tela passou a mostrar o salvo.";
 /// A mudança de fora e a desta tela não se juntaram.
-pub const NOTICE_SCREEN_WON: &str = "O layout mudou em outra janela ao mesmo tempo que nesta e não deu para juntar as duas mudanças. Ficou o desta janela.";
+pub const NOTICE_SCREEN_WON: &str =
+    "O layout salvo mudou enquanto esta janela tinha mudanças não gravadas; ficou o desta tela.";
+/// O daemon voltou com o registro recriado (vazio): a tela vence e é
+/// gravada como migração (gate da S2b-2b).
+pub const NOTICE_REGISTRY_EMPTY: &str =
+    "O daemon de sessões voltou com o layout salvo vazio. Ficou o desta tela, gravado de novo.";
+/// O daemon recusou uma mudança da fila.
+pub const NOTICE_CHANGE_REFUSED: &str =
+    "O daemon de sessões recusou uma mudança no layout; ela foi desfeita na tela.";
 
 pub type SharedLayout = Arc<LayoutManager>;
 
@@ -899,6 +912,10 @@ impl LayoutManager {
                 // base no meio de uma.
                 let daemon = Arc::clone(&fetched.daemon);
                 let _writer = daemon.writer();
+                if fetched.version.generation == 0 {
+                    self.screen_over_empty(&daemon)?;
+                    return Ok(false);
+                }
                 self.apply_registry(fetched, known)
             }
             None => Ok(false),
@@ -953,8 +970,14 @@ impl LayoutManager {
     /// - **Queda não relê.** Sem daemon, o erro volta (a mudança fica na
     ///   tela, à espera) e o dono é avisado uma vez; a volta é do
     ///   [`Self::recover_daemon_registry`].
+    /// - **Recusa não trava a fila (gate da S2b-2b).** A `Change` recusada
+    ///   sai da cabeça da fila, a tela volta ao registro para ela (as
+    ///   seguintes são refeitas por cima) e o dono é avisado.
+    /// - **Registro recriado não entra por cima da tela.** A releitura que
+    ///   acha o registro vazio grava a tela como migração.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn flush(&self) -> Result<(), LayoutError> {
+        use crate::daemon::client::RegistryBase;
         use target::WriteError;
         let Some(daemon) = self.target.daemon() else {
             return Ok(());
@@ -983,6 +1006,30 @@ impl LayoutManager {
                     return Ok(());
                 }
                 Err(WriteError::Conflict(why)) if !reread => why,
+                Err(WriteError::RefusedChange(why)) => {
+                    eprintln!(
+                        "[tyba] o registro do daemon recusou uma mudança ({why}); desfeita na tela"
+                    );
+                    let rest = {
+                        let mut extras = self.extras.write();
+                        extras.settle(1);
+                        extras.pending.len()
+                    };
+                    self.notify(NOTICE_CHANGE_REFUSED);
+                    let synced = daemon.synced();
+                    if rest == 0 {
+                        if let (RegistryBase::Version(version), Some(layout)) =
+                            (synced.base, synced.layout)
+                        {
+                            self.adopt(&daemon, version, layout);
+                        }
+                        return Ok(());
+                    }
+                    // As seguintes são refeitas em cima do registro, que não
+                    // tem a recusada; o resultado volta à tela.
+                    daemon.set_synced(synced.base, synced.layout, true);
+                    continue;
+                }
                 Err(WriteError::Down(why)) => {
                     if daemon.mark_down() {
                         self.notify(NOTICE_DAEMON_DOWN);
@@ -999,12 +1046,34 @@ impl LayoutManager {
                 .reread()
                 .map_err(|e| LayoutError::Registry(format!("registro do daemon: {e}")))?;
             checked(&layout).map_err(LayoutError::Registry)?;
-            daemon.set_synced(
-                crate::daemon::client::RegistryBase::Version(version),
-                Some(layout),
-                true,
-            );
+            if version.generation == 0 {
+                return self
+                    .screen_over_empty(&daemon)
+                    .map_err(LayoutError::Registry);
+            }
+            daemon.set_synced(RegistryBase::Version(version), Some(layout), true);
         }
+    }
+
+    /// O registro do daemon recriado (vazio: `generation == 0`, inclusive
+    /// pelo procedimento de recuperação de mover o `registry.json`) nunca
+    /// entra por cima da tela (gate da S2b-2b): a tela é gravada como
+    /// migração, como no boot, e o dono é avisado. Com a trava do `writer`
+    /// na mão.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn screen_over_empty(&self, daemon: &target::DaemonRegistry) -> Result<(), String> {
+        use crate::daemon::client::RegistryBase;
+        let (count, screen) = {
+            let extras = self.extras.read();
+            (extras.pending.len(), self.registry.snapshot_redacted().1)
+        };
+        let version = daemon
+            .replace(&screen, RegistryBase::Migrate)
+            .map_err(|e| format!("registro do daemon: {e}"))?;
+        daemon.set_synced(RegistryBase::Version(version), Some(screen), false);
+        self.extras.write().settle(count);
+        self.notify(NOTICE_REGISTRY_EMPTY);
+        Ok(())
     }
 
     /// Uma volta do [`Self::flush`]: manda e acerta a base e as mutações à
@@ -1070,7 +1139,10 @@ impl LayoutManager {
     ) -> Result<crate::daemon::protocol::RegistryVersion, target::WriteError> {
         use crate::daemon::client::RegistryBase;
         for change in changes {
-            let version = daemon.change(change, expect)?;
+            let version = daemon.change(change, expect).map_err(|e| match e {
+                target::WriteError::Refused(why) => target::WriteError::RefusedChange(why),
+                e => e,
+            })?;
             let _ = layout.apply(change.clone());
             daemon.set_synced(RegistryBase::Version(version), Some(layout.clone()), behind);
             self.extras.write().settle(1);
@@ -1123,10 +1195,17 @@ impl LayoutManager {
     }
 
     /// A volta do daemon (S2b-2b): se o registro do daemon não responde,
-    /// abre uma conexão nova com o que serve agora e relê. Se o registro não
-    /// mudou desde a última gravação desta tela, a tela vence (as mutações à
-    /// espera vão); se mudou, o registro vence, as mutações à espera são
-    /// descartadas e o dono é avisado. `true` quando a tela mudou.
+    /// abre uma conexão nova com o que serve agora e relê.
+    ///
+    /// - **Não mudou** desde a última gravação desta tela: a tela vence (as
+    ///   mutações à espera vão).
+    /// - **Mudou** (outro cliente gravou, ou a última gravação daqui entrou
+    ///   sem resposta): as mutações à espera são refeitas por cima da versão
+    ///   de agora, como no `Stale`. Só se não couberem o registro vence, a
+    ///   fila sai e o dono é avisado.
+    /// - **Recriado** (vazio): a tela vence e é gravada como migração.
+    ///
+    /// `true` quando a tela mudou (quem chama emite o layout).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn recover_daemon_registry(&self) -> Result<bool, String> {
         use crate::daemon::client::RegistryBase;
@@ -1146,24 +1225,47 @@ impl LayoutManager {
         };
         checked(&layout)?;
         daemon.mark_up();
-        let synced = daemon.synced();
-        if synced.base == RegistryBase::Version(version) {
-            eprintln!("[tyba] o daemon de sessões voltou; o registro não mudou e a tela segue");
-            drop(writer);
-            self.flush().map_err(|e| e.to_string())?;
+        if version.generation == 0 {
+            self.screen_over_empty(&daemon)?;
             return Ok(false);
         }
-        let dropped = {
-            let mut extras = self.extras.write();
-            let dropped = extras.unsaved();
-            extras.pending.clear();
-            dropped
-        };
-        let applied = self.adopt(&daemon, version, layout);
-        if dropped {
-            self.notify(NOTICE_REGISTRY_WON);
+        if daemon.base() != RegistryBase::Version(version) {
+            let pending: Vec<Pending> = {
+                let extras = self.extras.read();
+                extras
+                    .pending
+                    .iter()
+                    .map(|c| c.as_ref().map(redact_change))
+                    .collect()
+            };
+            if pending.is_empty() {
+                return Ok(self.adopt(&daemon, version, layout));
+            }
+            if target::replay(&layout, &pending).is_none() {
+                self.extras.write().pending.clear();
+                let applied = self.adopt(&daemon, version, layout);
+                self.notify(NOTICE_REGISTRY_WON);
+                return Ok(applied);
+            }
+            eprintln!("[tyba] o daemon de sessões voltou com o registro mudado; a fila é refeita por cima");
+            daemon.set_synced(RegistryBase::Version(version), Some(layout), true);
+        } else {
+            eprintln!("[tyba] o daemon de sessões voltou; o registro não mudou e a tela segue");
         }
-        Ok(applied)
+        drop(writer);
+        // A gravação pode trazer à tela o que estava no registro (a fila
+        // refeita por cima): a geração da memória diz se a tela mudou.
+        let before = self.registry.snapshot().0;
+        let flushed = self.flush();
+        let changed = self.registry.snapshot().0 != before;
+        match flushed {
+            Ok(()) => Ok(changed),
+            Err(e) if changed => {
+                eprintln!("[tyba] layout não gravado na volta do daemon ({e})");
+                Ok(true)
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// Põe na tela o que [`Self::fetch_registry`] trouxe. Nada é gravado: a
@@ -1401,9 +1503,11 @@ impl LayoutManager {
     /// troca inteira quando leva a base exatamente à tela (S2b-2b).
     ///
     /// Muda a memória sob o lock do layout; a gravação no daemon sai depois,
-    /// fora dele ([`Self::flush`]). Com erro da gravação a mudança fica na
-    /// memória (o dono segue abrindo aba e fechando pane), marcada como não
-    /// gravada, e o erro volta a quem chamou.
+    /// fora dele ([`Self::flush`]). Com erro da gravação no daemon (fora,
+    /// conflito, recusa) a mudança fica na memória (o dono segue abrindo aba
+    /// e fechando pane), marcada como não gravada, e o erro vai para o log e
+    /// o aviso — quem chamou recebe `Ok` e emite o layout (gate da S2b-2b).
+    /// Só a recusa da própria mudança, antes de aplicar, volta como erro.
     fn mutate_as<R>(
         &self,
         hint: impl FnOnce(&Layout) -> Option<tyba_registry::Change>,
@@ -1416,7 +1520,7 @@ impl LayoutManager {
             let saved = self.save_locked(&mut extras);
             (out, saved)
         };
-        self.flush()?;
+        self.flush_logged();
         saved?;
         Ok(out)
     }
@@ -1471,7 +1575,7 @@ impl LayoutManager {
             let saved = self.save_locked(&mut extras);
             (out, saved)
         };
-        self.flush()?;
+        self.flush_logged();
         saved?;
         Ok(out)
     }
@@ -1495,7 +1599,7 @@ impl LayoutManager {
             let saved = self.save_locked(&mut extras);
             (out, saved)
         };
-        self.flush()?;
+        self.flush_logged();
         saved?;
         Ok(out)
     }
@@ -1515,6 +1619,15 @@ impl LayoutManager {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn flush(&self) -> Result<(), LayoutError> {
         Ok(())
+    }
+
+    /// A gravação no daemon depois de uma mutação: o erro não volta a quem
+    /// chamou (a mudança já está na memória e tem de chegar à tela); vai
+    /// para o log, e a queda e a recusa avisam o dono no [`Self::flush`].
+    fn flush_logged(&self) {
+        if let Err(e) = self.flush() {
+            eprintln!("[tyba] layout não gravado ({e}); a mudança segue na tela, à espera");
+        }
     }
 
     /// Mescla com o que está gravado: a entrada de um workspace que esta
@@ -1826,6 +1939,13 @@ impl LayoutManager {
     pub fn rename_workspace(&self, id: WorkspaceId, name: &str) -> Result<(), LayoutError> {
         if name.trim().is_empty() {
             return Ok(());
+        }
+        // O teto do registro (gate da S2b-2b): recusado antes de aplicar, e
+        // não depois, pelo daemon, com a mudança já na tela.
+        if name.len() > tyba_registry::layout::MAX_LABEL_BYTES {
+            return Err(LayoutError::NameTooLong(
+                tyba_registry::layout::MAX_LABEL_BYTES,
+            ));
         }
         self.mutate_as(
             |_| {

@@ -8200,6 +8200,7 @@ export default function App() {
             ? (prompt.ws.group ?? "")
             : (prompt?.ws.name ?? "")
         }
+        maxLength={prompt?.kind === "rename" ? 512 : undefined}
         onSubmit={(value) => {
           if (!prompt) return;
           if (prompt.kind === "rename") {
