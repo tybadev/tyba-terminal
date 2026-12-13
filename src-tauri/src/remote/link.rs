@@ -76,6 +76,21 @@ const BRIDGE_LIMIT_REASON: &str = "a ponte por stdio deste host já usa 8 conex�
      e o SFTP). Feche uma aba do daemon ou peça para ligar \
      AllowStreamLocalForwarding no servidor";
 
+/// O espaço de nomes dos aparelhos do tailnet no registro: o `host_id` do
+/// SSH vem do banco e nunca tem este prefixo, e o do tailnet sempre tem. Um
+/// não cai no link do outro ([`Links::connect`] e [`Links::connect_tailnet`]
+/// recusam o id do outro tipo, e o reuso confere o tipo do cliente).
+pub const TAILNET_PREFIX: &str = "tailnet:";
+
+/// Se `host_id` é de um aparelho do tailnet ([`TAILNET_PREFIX`]).
+pub fn is_tailnet_id(host_id: &str) -> bool {
+    host_id.starts_with(TAILNET_PREFIX)
+}
+
+/// A recusa de um `host_id` do tipo errado (o do SSH no tailnet, ou o
+/// contrário).
+const WRONG_KIND: &str = "host_id de outro tipo de link";
+
 /// A recusa de um link de host esquecido.
 const FORGOTTEN_REASON: &str = "o host mudou de destino ou o daemon foi removido: \
      este link não abre conexão nova";
@@ -109,7 +124,9 @@ pub enum LinkState {
 pub struct LinkEvent {
     pub host_id: String,
     pub state: LinkState,
-    /// Só no `Up`.
+    /// Por onde o link do SSH subiu: só no `Up` de um host SSH. `None` em
+    /// todo o resto, inclusive no `Up` de um aparelho do tailnet (que não
+    /// tem forward nem ponte).
     pub via: Option<Via>,
 }
 
@@ -562,7 +579,13 @@ impl Inner {
             .get(host_id)
             .filter(|host| host.state == Some(LinkState::Up))
             .and_then(|host| host.current.upgrade());
-        candidate.filter(|link| !link.client.is_closed() && !link.forgotten.load(Ordering::SeqCst))
+        // Nunca o link de outro tipo: o `host_id` do tailnet tem prefixo
+        // próprio, e o tipo do cliente tem de bater com ele.
+        candidate.filter(|link| {
+            link.client.is_tailnet() == is_tailnet_id(host_id)
+                && !link.client.is_closed()
+                && !link.forgotten.load(Ordering::SeqCst)
+        })
     }
 
     fn ensure(&self, host: &str, alias: &str, path: &str) -> Result<Ensured, LinkError> {
@@ -783,20 +806,27 @@ impl Links {
     /// O link de pé do host, ou um novo. Sem laço de reconexão: cada
     /// chamada é uma tentativa (o bloco 5 decide quando chamar).
     pub fn connect(&self, host_id: &str, alias: &str) -> Result<Arc<Link>, LinkError> {
+        if is_tailnet_id(host_id) {
+            return Err(LinkError::Path(HelloListError::Daemon(WRONG_KIND.into())));
+        }
         self.connect_by(host_id, |inner, bridges, forgotten, before| {
             let opened = inner.open(host_id, alias, bridges, forgotten)?;
             Ok(inner.prefer_before(host_id, alias, opened, before, bridges, forgotten))
         })
     }
 
-    /// O link de pé com o aparelho `host_id` do tailnet (T6), ou um novo
-    /// pelo `dial` (o `TailnetDial` do aparelho pareado). Mesmo registro,
-    /// mesmos estados e a mesma volta do SSH; ver o topo do módulo.
+    /// O link de pé com o aparelho `host_id` do tailnet (T6, sempre com o
+    /// prefixo [`TAILNET_PREFIX`]), ou um novo pelo `dial` (o `TailnetDial`
+    /// do aparelho pareado). Mesmo registro, mesmos estados e a mesma volta
+    /// do SSH; ver o topo do módulo.
     pub fn connect_tailnet(
         &self,
         host_id: &str,
         dial: Arc<dyn Dial>,
     ) -> Result<Arc<Link>, LinkError> {
+        if !is_tailnet_id(host_id) {
+            return Err(LinkError::Path(HelloListError::Daemon(WRONG_KIND.into())));
+        }
         self.connect_by(host_id, |inner, _, forgotten, _| {
             let client = match DaemonClient::connect_via(
                 Connector::Tailnet(dial),

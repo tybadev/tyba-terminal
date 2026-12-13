@@ -54,19 +54,11 @@ fn key(n: u8) -> PublicKey {
     PublicKey([n; 32])
 }
 
-/// Reabrir logo depois de soltar pode dar `busy` por um instante: um
-/// `fork` de outro teste (PTY, git) herda o fd da trava até o `exec` (o
-/// `CLOEXEC` só fecha no `exec`), e o `flock` vai junto com ele.
+/// Reabrir logo depois de soltar pode dar `busy` por um instante (um
+/// `fork` de outro teste herda o fd da trava até o `exec`): o próprio
+/// [`Pairings::open`] espera ([`BUSY_WAIT`]).
 fn open(b: &Path) -> Pairings {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match Pairings::open(true, b) {
-            Err(e) if e == "busy" && std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            r => return r.unwrap(),
-        }
-    }
+    Pairings::open(true, b).unwrap()
 }
 
 // --- WhoIs -------------------------------------------------------------------
@@ -146,9 +138,32 @@ fn pairs_persist_private_and_reread() {
 fn second_writer_is_busy() {
     let b = base();
     let first = open(b.path());
+    let t = std::time::Instant::now();
     assert_eq!(Pairings::open(true, b.path()).err().unwrap(), "busy");
+    assert!(t.elapsed() >= BUSY_WAIT, "esperou antes de dar busy");
     drop(first);
     open(b.path());
+}
+
+/// A trava solta logo depois (o `fork` de outra thread que herdou o fd
+/// chegou ao `exec`): o `open` e o `reset` esperam em vez de dar `busy`.
+#[test]
+fn a_lock_released_shortly_after_is_waited_for() {
+    let b = base();
+    for reset in [false, true] {
+        let first = open(b.path());
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(first);
+        });
+        let again = if reset {
+            Pairings::reset(true, b.path())
+        } else {
+            Pairings::open(true, b.path())
+        };
+        assert!(again.is_ok(), "{:?}", again.err());
+        releaser.join().unwrap();
+    }
 }
 
 #[test]
@@ -257,10 +272,22 @@ fn admit_records_last_use_and_refuses_unknown() {
     let s = open(b.path());
     s.pair(&key(1), &verified("nPEER")).unwrap();
     assert!(s
-        .admit(&key(2), &verified("nPEER"), usize::MAX, || {})
+        .admit(
+            &key(2),
+            &verified("nPEER"),
+            Direction::In,
+            usize::MAX,
+            || {}
+        )
         .is_err());
     let live = s
-        .admit(&key(1), &verified("nPEER"), usize::MAX, || {})
+        .admit(
+            &key(1),
+            &verified("nPEER"),
+            Direction::In,
+            usize::MAX,
+            || {},
+        )
         .unwrap();
     assert_eq!(s.live_count(&key(1)), 1);
     drop(s);
@@ -279,7 +306,7 @@ fn live_conn(s: &Pairings, k: &PublicKey, node: &str) -> (Live, std::thread::Joi
     let (ours, theirs) = UnixStream::pair().unwrap();
     let closer = ours.try_clone().unwrap();
     let live = s
-        .admit(k, &verified(node), usize::MAX, move || {
+        .admit(k, &verified(node), Direction::In, usize::MAX, move || {
             let _ = closer.shutdown(std::net::Shutdown::Both);
         })
         .unwrap();
@@ -312,7 +339,13 @@ fn revoke_drops_live_connections_at_once_and_persists() {
     assert_eq!(s.live_count(&key(2)), 1);
     assert!(!s.authorize(&key(1), &verified("nPEER")));
     assert!(s
-        .admit(&key(1), &verified("nPEER"), usize::MAX, || {})
+        .admit(
+            &key(1),
+            &verified("nPEER"),
+            Direction::In,
+            usize::MAX,
+            || {}
+        )
         .is_err());
     assert_eq!(s.revoke(&key(1)), Ok(false));
 
@@ -499,7 +532,13 @@ fn a_live_connection_does_not_hold_the_lock() {
     let s = open(b.path());
     s.pair(&key(1), &verified("nPEER")).unwrap();
     let live = s
-        .admit(&key(1), &verified("nPEER"), usize::MAX, || {})
+        .admit(
+            &key(1),
+            &verified("nPEER"),
+            Direction::In,
+            usize::MAX,
+            || {},
+        )
         .unwrap();
     drop(s);
     let again = open(b.path());
@@ -515,16 +554,48 @@ fn admit_refuses_above_the_per_device_cap_and_frees_the_slot_on_drop() {
     let s = open(b.path());
     s.pair(&key(1), &verified("nPEER")).unwrap();
     s.pair(&key(2), &verified("nOTHER")).unwrap();
-    let a = s.admit(&key(1), &verified("nPEER"), 2, || {}).unwrap();
-    let _b = s.admit(&key(1), &verified("nPEER"), 2, || {}).unwrap();
+    let a = s
+        .admit(&key(1), &verified("nPEER"), Direction::In, 2, || {})
+        .unwrap();
+    let _b = s
+        .admit(&key(1), &verified("nPEER"), Direction::In, 2, || {})
+        .unwrap();
     assert_eq!(
-        s.admit(&key(1), &verified("nPEER"), 2, || {}).err(),
+        s.admit(&key(1), &verified("nPEER"), Direction::In, 2, || {})
+            .err(),
         Some("too_many".into())
     );
     // O teto é por aparelho.
-    let _c = s.admit(&key(2), &verified("nOTHER"), 2, || {}).unwrap();
+    let _c = s
+        .admit(&key(2), &verified("nOTHER"), Direction::In, 2, || {})
+        .unwrap();
     drop(a);
-    assert!(s.admit(&key(1), &verified("nPEER"), 2, || {}).is_ok());
+    assert!(s
+        .admit(&key(1), &verified("nPEER"), Direction::In, 2, || {})
+        .is_ok());
+}
+
+/// Entrada e saída com o mesmo aparelho (ele serve e disca este, que
+/// também serve): tetos separados, e o "quem está aqui" só conta entrada.
+#[test]
+fn incoming_and_outgoing_connections_are_counted_apart() {
+    let b = base();
+    let s = open(b.path());
+    s.pair(&key(1), &verified("nPEER")).unwrap();
+    let admit = |d| s.admit(&key(1), &verified("nPEER"), d, 2, || {});
+    let out: Vec<_> = (0..2).map(|_| admit(Direction::Out).unwrap()).collect();
+    assert_eq!(admit(Direction::Out).err(), Some("too_many".into()));
+    assert_eq!(s.live_count(&key(1)), 0, "as que abro não estão aqui");
+    // As de saída não ocupam as vagas de entrada.
+    let inc = admit(Direction::In).unwrap();
+    let _inc2 = admit(Direction::In).unwrap();
+    assert_eq!(admit(Direction::In).err(), Some("too_many".into()));
+    assert_eq!(s.live_count(&key(1)), 2);
+    drop(inc);
+    assert_eq!(s.live_count(&key(1)), 1);
+    // A revogação derruba as duas direções.
+    assert_eq!(s.revoke(&key(1)), Ok(true));
+    assert!(out.iter().all(|l| l.revoked()));
 }
 
 #[test]
@@ -533,7 +604,13 @@ fn last_use_is_written_at_most_once_per_interval() {
     let s = open(b.path());
     s.pair(&key(1), &verified("nPEER")).unwrap();
     let _first = s
-        .admit(&key(1), &verified("nPEER"), usize::MAX, || {})
+        .admit(
+            &key(1),
+            &verified("nPEER"),
+            Direction::In,
+            usize::MAX,
+            || {},
+        )
         .unwrap();
     use std::os::unix::fs::MetadataExt;
     let ino = || std::fs::metadata(file(b.path())).unwrap().ino();
@@ -544,7 +621,13 @@ fn last_use_is_written_at_most_once_per_interval() {
     // prova que nada foi gravado.
     for _ in 0..5 {
         let _l = s
-            .admit(&key(1), &verified("nPEER"), usize::MAX, || {})
+            .admit(
+                &key(1),
+                &verified("nPEER"),
+                Direction::In,
+                usize::MAX,
+                || {},
+            )
             .unwrap();
     }
     assert_eq!(ino(), written);

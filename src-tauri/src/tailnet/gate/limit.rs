@@ -187,7 +187,13 @@ pub enum Full {
     Cap,
     /// O id já está na tabela.
     Taken,
+    /// A tabela não foi guardada ([`super::owners`]): sem isso, depois de o
+    /// app reiniciar, a revogação não mataria esta sessão.
+    Store,
 }
+
+/// Grava a tabela inteira (id → aparelho), a cada mudança.
+pub type Store = Box<dyn Fn(&[(Uuid, PublicKey)]) -> Result<(), String> + Send + Sync>;
 
 /// As sessões que o portão abriu, com o aparelho de cada uma (id →
 /// aparelho): o teto no total e por aparelho, o que a revogação mata e o
@@ -199,6 +205,7 @@ pub struct Sessions {
     max_total: usize,
     max_per_device: usize,
     inner: Mutex<HashMap<Uuid, (PublicKey, Phase)>>,
+    store: Option<Store>,
 }
 
 impl Sessions {
@@ -207,11 +214,46 @@ impl Sessions {
             max_total,
             max_per_device,
             inner: Mutex::default(),
+            store: None,
+        }
+    }
+
+    /// Com a tabela guardada: `loaded` (a de antes de o app reiniciar) entra
+    /// aberta, e cada mudança é gravada por `store`. A reserva que não é
+    /// gravada não acontece; as remoções que falham ao gravar ficam só na
+    /// memória (no pior caso, o próximo app tenta matar um id que já não
+    /// existe).
+    pub fn with_store(
+        max_total: usize,
+        max_per_device: usize,
+        loaded: Vec<(Uuid, PublicKey)>,
+        store: Store,
+    ) -> Sessions {
+        let inner = loaded
+            .into_iter()
+            .map(|(id, k)| (id, (k, Phase::Open)))
+            .collect();
+        Sessions {
+            max_total,
+            max_per_device,
+            inner: Mutex::new(inner),
+            store: Some(store),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, (PublicKey, Phase)>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Grava a tabela (sob a trava: as gravações saem na ordem das
+    /// mudanças). A que está abrindo também vai: o spawn dela pode ter
+    /// chegado ao daemon.
+    fn persist(&self, m: &HashMap<Uuid, (PublicKey, Phase)>) -> Result<(), String> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let all: Vec<(Uuid, PublicKey)> = m.iter().map(|(id, (k, _))| (*id, *k)).collect();
+        store(&all)
     }
 
     /// Reserva `id` para `device`, antes de mandar o spawn.
@@ -225,6 +267,10 @@ impl Sessions {
             return Err(Full::Cap);
         }
         m.insert(id, (*device, Phase::Opening));
+        if self.persist(&m).is_err() {
+            m.remove(&id);
+            return Err(Full::Store);
+        }
         Ok(())
     }
 
@@ -245,6 +291,15 @@ impl Sessions {
         let mut m = self.lock();
         if m.get(&id).is_some_and(|(_, p)| *p == Phase::Opening) {
             m.remove(&id);
+            let _ = self.persist(&m);
+        }
+    }
+
+    /// A sessão morreu (o portão a matou): sai da tabela, aberta ou não.
+    pub fn forget(&self, id: Uuid) {
+        let mut m = self.lock();
+        if m.remove(&id).is_some() {
+            let _ = self.persist(&m);
         }
     }
 
@@ -253,6 +308,7 @@ impl Sessions {
     /// `Spawned` delas acha a tabela sem a reserva ([`Sessions::confirm`]).
     pub fn take(&self, device: Option<&PublicKey>) -> Vec<Uuid> {
         let mut m = self.lock();
+        let before = m.len();
         let mut open = Vec::new();
         m.retain(|id, (k, phase)| {
             if device.is_some_and(|d| d != k) {
@@ -263,13 +319,20 @@ impl Sessions {
             }
             false
         });
+        if m.len() != before {
+            let _ = self.persist(&m);
+        }
         open
     }
 
     /// Esquece as abertas que o daemon não tem mais vivas.
     pub fn retain_alive(&self, alive: &[Uuid]) {
-        self.lock()
-            .retain(|id, (_, phase)| *phase == Phase::Opening || alive.contains(id));
+        let mut m = self.lock();
+        let before = m.len();
+        m.retain(|id, (_, phase)| *phase == Phase::Opening || alive.contains(id));
+        if m.len() != before {
+            let _ = self.persist(&m);
+        }
     }
 
     /// As sessões abertas e o aparelho de cada uma (para a T7).
@@ -386,6 +449,43 @@ mod tests {
         s.retain_alive(&[]);
         assert!(s.open().is_empty());
         assert_eq!(s.reserve(id(5), &a), Ok(()), "a vaga voltou");
+    }
+
+    /// Com a tabela guardada: a de antes entra aberta e conta no teto, cada
+    /// mudança grava, e a reserva que não grava não acontece.
+    #[test]
+    fn a_stored_table_loads_open_counts_and_refuses_when_unsaved() {
+        let (a, b) = (PublicKey([1; 32]), PublicKey([2; 32]));
+        let id = Uuid::from_u128;
+        let saved: Arc<Mutex<Vec<(Uuid, PublicKey)>>> = Arc::default();
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log, broken) = (saved.clone(), fail.clone());
+        let s = Sessions::with_store(
+            16,
+            2,
+            vec![(id(1), a)],
+            Box::new(move |all| {
+                if broken.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("x".into());
+                }
+                let mut all = all.to_vec();
+                all.sort_by_key(|(id, _)| *id);
+                *log.lock().unwrap() = all;
+                Ok(())
+            }),
+        );
+        assert_eq!(s.open(), vec![(id(1), a)]);
+        assert_eq!(s.reserve(id(2), &a), Ok(()));
+        assert_eq!(*saved.lock().unwrap(), vec![(id(1), a), (id(2), a)]);
+        assert_eq!(s.reserve(id(3), &a), Err(Full::Cap), "a de antes conta");
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(s.reserve(id(4), &b), Err(Full::Store));
+        assert!(s.confirm(id(2)));
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(s.reserve(id(4), &b), Ok(()), "a recusada não ficou");
+        s.forget(id(2));
+        assert_eq!(s.take(Some(&a)), vec![id(1)]);
+        assert_eq!(*saved.lock().unwrap(), vec![(id(4), b)]);
     }
 
     #[test]

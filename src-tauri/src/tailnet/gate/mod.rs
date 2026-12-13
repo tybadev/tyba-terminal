@@ -36,7 +36,10 @@
 //! ## Sessões do portão
 //! O portão guarda o aparelho de cada sessão que abriu ([`Gate::sessions`],
 //! o "aparelho X nesta sessão" da T7), com teto no total e por aparelho
-//! (o `Spawn` além dele não chega ao daemon). Revogar o aparelho
+//! (o `Spawn` além dele não chega ao daemon). O mapa fica em disco
+//! ([`owners`]) e volta no [`Gate::new`], conferido contra o `List` do
+//! daemon: o app que serve reinicia e as sessões de antes seguem do aparelho
+//! (contam no teto, morrem na revogação). Revogar o aparelho
 //! ([`Gate::revoke`]), o logout ([`Gate::logout`]) e a troca de nó derrubam
 //! a ponte **e matam** essas sessões no daemon.
 //!
@@ -46,7 +49,11 @@
 //! `Closed` limpo do Noise: EOF entre quadros não é autenticado (um
 //! intermediário corta onde quiser), então nunca é fim proposital do par.
 //! A queda só fecha a ponte: as sessões seguem no daemon, como no R2. Só a
-//! revogação as mata.
+//! revogação as mata. A exceção é o `Spawn` em voo (gate do T6a): a ponte
+//! que cai entre o `Spawn` e o `Spawned` deixaria no daemon uma sessão que o
+//! cliente não conhece e cujo `Kill` o filtro recusaria (o id não chegou ao
+//! [`Known`]). O fim da ponte espera a resposta do daemon pela mesma
+//! conexão e mata a sessão que nasceu sem o `Spawned` chegar ao par.
 //!
 //! Atrás da flag `[experimental] tailnet`: sem ela, [`Gate::new`] recusa.
 //! Ainda sem a janela de pareamento na mesma porta (T7) e sem quem ligue o
@@ -56,6 +63,7 @@
 
 pub mod filter;
 pub mod limit;
+pub mod owners;
 pub mod salt;
 #[cfg(test)]
 mod tests;
@@ -81,7 +89,7 @@ use self::limit::{Full, KeySlots, Rate, RateLimit, Sessions, Slot};
 use super::identity::{DeviceKey, PublicKey};
 use super::noise::{self, Binding, Receiver, Sender, Transport, MAX_PLAINTEXT};
 use super::pairing::flow::Until;
-use super::pairing::{check_peer, Pairings, Refusal, VerifiedPeer};
+use super::pairing::{check_peer, Direction, Pairings, Refusal, VerifiedPeer};
 use super::state::{NodeState, PeerInfo, SelfInfo};
 use crate::remote::spawn::{agent_vars, guarded_spawn, RemotePasswd};
 
@@ -193,6 +201,9 @@ pub struct Config {
     /// O sal do pid mascarado, guardado ([`salt::pid_salt`]): o mesmo daemon
     /// dá o mesmo pid ao par depois de o app reiniciar.
     pub pid_salt: [u8; salt::LEN],
+    /// A pasta de dados privada do app: o aparelho de cada sessão aberta
+    /// fica em `<base>/tailnet/gate` ([`owners`]).
+    pub base: PathBuf,
 }
 
 /// Por que uma conexão foi recusada antes do handshake (o fd fechou).
@@ -227,6 +238,8 @@ pub const SESSION_TAKEN: &str = "sessão já em uso";
 
 /// Prazo de cada conversa do portão com o daemon (matar, listar).
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(5);
+/// Quanto o fim da ponte espera a resposta dos `Spawn` em voo.
+const SPAWN_DRAIN: Duration = Duration::from_secs(10);
 
 pub struct Gate {
     cfg: Config,
@@ -249,8 +262,16 @@ impl Gate {
             return Err("disabled".into());
         }
         let rate = RateLimit::new(cfg.limits.node_rate, cfg.limits.global_rate);
-        let sessions = Sessions::new(cfg.limits.max_sessions, cfg.limits.max_sessions_per_device);
-        Ok(Arc::new(Gate {
+        let store = owners::Owners::open(&cfg.base)?;
+        let loaded = store.load()?;
+        let checked = !loaded.is_empty();
+        let sessions = Sessions::with_store(
+            cfg.limits.max_sessions,
+            cfg.limits.max_sessions_per_device,
+            loaded,
+            Box::new(move |all| store.save(all)),
+        );
+        let gate = Gate {
             cfg,
             me: Mutex::new(None),
             rate,
@@ -259,7 +280,13 @@ impl Gate {
             total: Default::default(),
             known: Default::default(),
             sessions,
-        }))
+        };
+        // As de antes que o daemon não tem mais saem. Sem daemon agora,
+        // ficam: matar um id que já não existe não faz mal.
+        if checked {
+            gate.prune();
+        }
+        Ok(Arc::new(gate))
     }
 
     /// O estado do nó (o `on_change` do [`super::Node`]). Só serve em
@@ -376,12 +403,15 @@ impl Gate {
         let Ok(closer) = stream.try_clone() else {
             return End::Dropped;
         };
-        let live = match self
-            .cfg
-            .pairings
-            .admit(&key, peer, lim.max_per_device, move || {
+        let live = match self.cfg.pairings.admit(
+            &key,
+            peer,
+            Direction::In,
+            lim.max_per_device,
+            move || {
                 let _ = closer.shutdown(Shutdown::Both);
-            }) {
+            },
+        ) {
             Ok(l) => l,
             Err(e) => return End::Admit(e),
         };
@@ -435,20 +465,36 @@ impl Gate {
         }
 
         let pending = Arc::new(Pending::default());
+        // Sessões que nasceram no daemon sem que o `Spawned` chegasse ao par.
+        let undelivered: Arc<Mutex<Vec<uuid::Uuid>>> = Arc::default();
         let replies = {
             let (gate, pending, to_peer) = (self.clone(), pending.clone(), to_peer.clone());
+            let undelivered = undelivered.clone();
             std::thread::Builder::new()
                 .name("tailnet-gate-replies".into())
                 .spawn(move || {
                     let mut input = BufReader::new(daemon_in);
+                    let mut peer_gone = false;
+                    // Segue lendo depois de o par cair: o `Spawned` de um
+                    // `Spawn` em voo ainda tem de chegar (ver o fim da ponte).
                     while let Ok(Some(f)) = read_frame::<Reply>(&mut input) {
-                        let spawned = |id, ok| gate.spawn_resolved(id, ok);
+                        let mut born = Vec::new();
+                        let spawned = |id, ok| {
+                            gate.spawn_resolved(id, ok);
+                            if ok {
+                                born.push(id);
+                            }
+                        };
                         let mask = |p| mask(&gate.cfg.pid_salt, p);
                         let Some(f) = filter::reply(f, &gate.known, &pending, mask, spawned) else {
                             continue;
                         };
-                        if write_frame(&mut *lock(&to_peer), &f).is_err() {
-                            break;
+                        if !peer_gone && write_frame(&mut *lock(&to_peer), &f).is_err() {
+                            peer_gone = true;
+                            let _ = peer_closer.shutdown(Shutdown::Both);
+                        }
+                        if peer_gone {
+                            lock(&undelivered).extend(born);
                         }
                     }
                     let _ = peer_closer.shutdown(Shutdown::Both);
@@ -483,10 +529,26 @@ impl Gate {
                 break;
             }
         }
-        let _ = daemon.shutdown(Shutdown::Both);
         let _ = stream.shutdown(Shutdown::Both);
+        // `Spawn` em voo: o daemon pode criar a sessão depois de o par cair
+        // (`Sweep::Never`, sem dono). Espera a resposta dele pela mesma
+        // conexão (o daemon atende cada conexão em ordem) e mata a que
+        // nasceu sem o `Spawned` chegar ao par. Nunca um `Kill` às cegas: o
+        // id pode ser o de uma sessão que não é do portão, e o daemon
+        // recusaria o spawn.
+        let until = Instant::now() + SPAWN_DRAIN;
+        while !pending.spawns().is_empty() && !replies.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = daemon.shutdown(Shutdown::Both);
         let _ = replies.join();
-        // Spawn sem resposta: a reserva sai (o id pode nem ser do portão).
+        let orphans = std::mem::take(&mut *lock(&undelivered));
+        self.kill(orphans.clone());
+        for id in orphans {
+            self.sessions.forget(id);
+        }
+        // Spawn sem resposta nem no prazo: a reserva sai (o id pode nem ser
+        // do portão).
         for id in pending.spawns() {
             self.sessions.cancel(id);
         }
@@ -521,6 +583,7 @@ impl Gate {
             Ok(()) => Ok(spawn),
             Err(Full::Cap) => Err(SESSIONS_FULL),
             Err(Full::Taken) => Err(SESSION_TAKEN),
+            Err(Full::Store) => Err(SPAWN_REFUSED),
         }
     }
 

@@ -201,6 +201,11 @@ pub struct RemoteSpawn {
 /// O par que o `PtyPool` recebe, igual ao do spawn enjaulado.
 pub type PtyPair = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
 
+/// A recusa do filtro do portão do tailnet a um id que o par não pode
+/// tocar (`tailnet::gate::filter::UNKNOWN_ID`): o pedido não chegou ao
+/// daemon de lá. Aqui para o cliente distinguir de "não existe" no daemon.
+pub const GATE_UNKNOWN_ID: &str = "sessão fora do alcance do tailnet";
+
 /// Por que um pedido não deu certo — e, no `spawn`, se o app pode subir o
 /// processo no lugar do daemon.
 #[derive(Debug)]
@@ -852,16 +857,18 @@ impl DaemonClient {
         let mut unsent = Vec::new();
         for id in pending.into_values() {
             let answered = unsent.is_empty()
-                && !matches!(
-                    self.send(
-                        |seq| Request::Kill { seq, id },
-                        Vec::new(),
-                        self.connector.deadlines().reply,
-                        None,
-                    ),
-                    // `Refused`: o daemon respondeu (não havia o que matar).
-                    Err(Failure::Uncertain(_))
-                )
+                && match self.send(
+                    |seq| Request::Kill { seq, id },
+                    Vec::new(),
+                    self.connector.deadlines().reply,
+                    None,
+                ) {
+                    Ok(_) => true,
+                    // O portão do tailnet recusou sem perguntar ao daemon (o
+                    // id não chegou a ele): não é "não havia".
+                    Err(Failure::Refused(why)) => !self.gate_refused(&why),
+                    Err(Failure::Uncertain(_)) => false,
+                }
                 && !self.is_closed();
             if !answered {
                 unsent.push(id);
@@ -896,6 +903,17 @@ impl DaemonClient {
     /// nada local (prober, cwd, pausa, kill) recebe pid dele.
     pub fn is_remote(&self) -> bool {
         self.connector.is_remote()
+    }
+
+    /// O conector é o do tailnet ([`Connector::Tailnet`]).
+    pub fn is_tailnet(&self) -> bool {
+        self.connector.is_tailnet()
+    }
+
+    /// A recusa veio do filtro do portão do tailnet ([`GATE_UNKNOWN_ID`]),
+    /// não do daemon: o pedido não chegou a ele, e nada se sabe do id lá.
+    fn gate_refused(&self, why: &str) -> bool {
+        self.connector.is_tailnet() && why == GATE_UNKNOWN_ID
     }
 
     /// O pid que o daemon disse, só se ele é desta máquina.

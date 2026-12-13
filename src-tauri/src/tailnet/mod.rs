@@ -139,7 +139,10 @@ type Opener =
 #[cfg(unix)]
 const POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Teto do `dial` (o auxiliar tem o dele; folga para o canal).
+/// Teto do `dial` deste lado. **Menor** que o do auxiliar (`dialTimeout` de
+/// 30 s mais o WhoIs de 5 s, até ~40 s com o canal): um `dial` lento desiste
+/// aqui antes de o auxiliar desistir lá. Alinhar os dois prazos fica para o
+/// T8 (gate do T6a).
 #[cfg(unix)]
 const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 

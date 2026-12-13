@@ -75,6 +75,9 @@ struct FakeNode {
     answers_as: Mutex<String>,
     conns: Mutex<Vec<UnixStream>>,
     dials: AtomicUsize,
+    /// Em vez de entregar a ponta ao portão, guarda-a: o teste confere que
+    /// nada chegou ao "portão".
+    captured: Mutex<Option<Vec<UnixStream>>>,
 }
 
 impl FakeNode {
@@ -84,6 +87,7 @@ impl FakeNode {
             answers_as: Mutex::new(SERVER_NODE.into()),
             conns: Mutex::new(Vec::new()),
             dials: AtomicUsize::new(0),
+            captured: Mutex::new(None),
         })
     }
 
@@ -108,9 +112,13 @@ impl Dialer for FakeNode {
         assert_eq!((host, port), (SERVER_HOST, GATE_PORT));
         self.dials.fetch_add(1, Ordering::SeqCst);
         let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
-        let gate = self.gate.lock().unwrap().clone().ok_or("dial_failed")?;
-        // O portão recusa fechando o fd: o cliente vê EOF no handshake.
-        let _ = gate.incoming(whois(CLIENT_NODE), OwnedFd::from(theirs));
+        if let Some(held) = self.captured.lock().unwrap().as_mut() {
+            held.push(theirs);
+        } else {
+            let gate = self.gate.lock().unwrap().clone().ok_or("dial_failed")?;
+            // O portão recusa fechando o fd: o cliente vê EOF no handshake.
+            let _ = gate.incoming(whois(CLIENT_NODE), OwnedFd::from(theirs));
+        }
         self.conns.lock().unwrap().push(ours.try_clone().unwrap());
         let node = self.answers_as.lock().unwrap().clone();
         Ok((whois(&node), OwnedFd::from(ours)))
@@ -138,6 +146,11 @@ impl Daemon {
             socket,
             server,
         }
+    }
+
+    fn dial(&self) -> gate::DaemonDial {
+        let socket = self.socket.clone();
+        Arc::new(move || UnixStream::connect(&socket))
     }
 
     /// Uma sessão viva no daemon, perguntada direto a ele (o lado que serve).
@@ -204,9 +217,9 @@ impl Rig {
         client_pairings
             .pair(&server_key.public(), &as_seen(CLIENT_NODE, SERVER_NODE))
             .unwrap();
-        let salt = gate::salt::pid_salt(server_base.path()).unwrap();
+        let salt = gate::salt::pid_salt(true, server_base.path()).unwrap();
         let gate = Self::gate(
-            &daemon,
+            daemon.dial(),
             server_base.path(),
             home.path(),
             &server_key,
@@ -248,14 +261,13 @@ impl Rig {
 
     /// Um portão (o app que serve), ligado ao nó `Running`.
     fn gate(
-        daemon: &Daemon,
+        daemon: gate::DaemonDial,
         base: &Path,
         home: &Path,
         key: &Arc<DeviceKey>,
         pairings: &Pairings,
         pid_salt: [u8; 16],
     ) -> Arc<Gate> {
-        let socket = daemon.socket.clone();
         let hooks_dir = base.join("git-hooks");
         let agent = fake_agent(base);
         let gate = Gate::new(
@@ -263,7 +275,7 @@ impl Rig {
             Config {
                 key: key.clone(),
                 pairings: pairings.clone(),
-                daemon: Arc::new(move || UnixStream::connect(&socket)),
+                daemon,
                 account: RemotePasswd {
                     user: "dev".into(),
                     home: home.to_str().unwrap().into(),
@@ -276,6 +288,7 @@ impl Rig {
                 agent: Arc::new(move || Ok(agent.clone())),
                 limits: gate::Limits::default(),
                 pid_salt,
+                base: base.to_path_buf(),
             },
         )
         .unwrap();
@@ -288,10 +301,16 @@ impl Rig {
     /// O app que serve "reiniciou": outro portão, com o sal guardado na
     /// pasta (`pid_salt`) ou com `salt`.
     fn restart_gate(&mut self, salt: Option<[u8; 16]>) {
-        let salt = salt.unwrap_or_else(|| gate::salt::pid_salt(self.server_base.path()).unwrap());
+        self.restart_gate_with(salt, self.daemon.dial());
+    }
+
+    /// [`Rig::restart_gate`] com o daemon visto por `dial`.
+    fn restart_gate_with(&mut self, salt: Option<[u8; 16]>, dial: gate::DaemonDial) {
+        let salt =
+            salt.unwrap_or_else(|| gate::salt::pid_salt(true, self.server_base.path()).unwrap());
         self.node.cut();
         self.gate = Self::gate(
-            &self.daemon,
+            dial,
             self.server_base.path(),
             self.home.path(),
             &self.server_key,
@@ -499,10 +518,10 @@ fn the_bridge_drops_and_comes_back_to_the_same_session() {
 }
 
 /// O app que serve reinicia (portão novo, o mesmo `tyba-ptyd`): com o sal
-/// guardado, o pid mascarado é o mesmo e a volta religa a sessão; o mesmo
-/// cliente reabre a conexão de controle sozinho (o `reopen` do R2). Com um
-/// sal novo, o R2 daria tudo por perdido (`Gone`): é por isso que o sal é
-/// guardado.
+/// guardado, o pid mascarado é o mesmo e a volta religa a sessão (`list` e
+/// `reattach`, com a tela de antes); o mesmo cliente reabre a conexão de
+/// controle sozinho (o `reopen` do R2). Com um sal novo, o R2 daria tudo por
+/// perdido (`Gone`): é por isso que o sal é guardado.
 #[test]
 fn a_restarted_gate_keeps_the_masked_pid_so_nothing_is_lost() {
     let mut r = Rig::new();
@@ -510,6 +529,10 @@ fn a_restarted_gate_keeps_the_masked_pid_so_nothing_is_lost() {
     let id = Uuid::new_v4();
     let (master, _child) = link.client().spawn_tailnet(id, size(24, 80), None).unwrap();
     let rx = pump(&*master);
+    let mut writer = master.take_writer().unwrap();
+    let mut seen = Vec::new();
+    writer.write_all(b"echo ANTES_$((3+4))\n").unwrap();
+    wait_for(&rx, &mut seen, "ANTES_7");
 
     r.restart_gate(None);
     r.wait_state(LinkState::Down);
@@ -519,6 +542,22 @@ fn a_restarted_gate_keeps_the_masked_pid_so_nothing_is_lost() {
     let back = r.connect().unwrap();
     assert!(!back.replaced());
     assert!(!r.states().contains(&LinkState::Gone), "{:?}", r.states());
+    // A volta religa a sessão de antes, com a tela de antes.
+    let info = back
+        .client()
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .expect("a sessão segue listada depois do reinício");
+    let again = back.client().reattach(&info).unwrap();
+    let rx = pump(&*again.pair.0);
+    let mut seen = Vec::new();
+    wait_for(&rx, &mut seen, "ANTES_7");
+    let mut writer = again.pair.0.take_writer().unwrap();
+    writer.write_all(b"echo DEPOIS_$((4+4))\n").unwrap();
+    wait_for(&rx, &mut seen, "DEPOIS_8");
+    drop(again);
 
     // Contraprova: o sal que muda a cada subida vira "outro daemon".
     r.restart_gate(Some([9; 16]));
@@ -595,12 +634,191 @@ fn an_unpaired_device_does_not_connect() {
     assert_eq!(r.node.dials.load(Ordering::SeqCst), dials);
 }
 
+/// O "último uso" do aparelho, dos dois lados.
+fn last_used(p: &Pairings, key: &PublicKey) -> Option<i64> {
+    p.list()
+        .into_iter()
+        .find(|d| d.device_pubkey == *key)
+        .expect("pareado")
+        .last_used_at
+}
+
 /// O `dial` chegou a outro nó (o coordenador desviou): recusado pelo WhoIs,
-/// antes de qualquer byte do Noise.
+/// antes de qualquer byte do Noise. Nada chega ao outro lado, e nada é
+/// anotado como uso.
 #[test]
 fn a_dial_that_lands_on_another_node_is_refused() {
     let r = Rig::new();
+    *r.node.captured.lock().unwrap() = Some(Vec::new());
     *r.node.answers_as.lock().unwrap() = "nOUTRO".into();
     let err = r.connect().unwrap_err();
     assert!(err.contains("other_device"), "{err}");
+    let held = r.node.captured.lock().unwrap().take().unwrap();
+    assert_eq!(held.len(), 1, "o dial aconteceu");
+    for conn in &held {
+        conn.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 64];
+        match (&*conn).read(&mut buf) {
+            Ok(0) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            other => panic!("chegou algo ao outro nó: {other:?}"),
+        }
+    }
+    assert_eq!(last_used(&r.client_pairings, &r.server_key.public()), None);
+    assert_eq!(last_used(&r.server_pairings, &r.client_key.public()), None);
+}
+
+/// O coordenador comprometido: o WhoIs diz o nó e o login pareados, mas
+/// quem atende é outro portão, com outra chave estática (um aparelho da
+/// mesma conta que pareou com este cliente). O IK com a chave fixada falha:
+/// nenhum `admit` (nem "último uso") de nenhum dos lados.
+#[test]
+fn the_right_whois_with_another_static_key_is_refused() {
+    let r = Rig::new();
+    let impostor_base = tmp();
+    let impostor_key = Arc::new(DeviceKey::generate().unwrap());
+    let impostor_pairings = Pairings::open(true, impostor_base.path()).unwrap();
+    let seen = check_peer(&self_info(SERVER_NODE), &whois(CLIENT_NODE)).unwrap();
+    impostor_pairings
+        .pair(&r.client_key.public(), &seen)
+        .unwrap();
+    let impostor = Rig::gate(
+        r.daemon.dial(),
+        impostor_base.path(),
+        r.home.path(),
+        &impostor_key,
+        &impostor_pairings,
+        [7; 16],
+    );
+    r.node.swap(impostor.clone());
+    let err = r.connect().unwrap_err();
+    assert!(err.contains("handshake"), "{err}");
+    assert_eq!(last_used(&r.client_pairings, &r.server_key.public()), None);
+    assert_eq!(last_used(&impostor_pairings, &r.client_key.public()), None);
+    assert_eq!(impostor_pairings.live_count(&r.client_key.public()), 0);
+    assert_eq!(r.server_pairings.live_count(&r.client_key.public()), 0);
+}
+
+// --- gate do T6a ------------------------------------------------------------
+
+/// O daemon como o portão o vê, por um intermediário que chama `on_spawn`
+/// quando um `Spawn` passa (antes de entregá-lo) e avisa em `spawned` cada
+/// `Spawned` que o daemon devolve.
+fn spying_dial(
+    socket: PathBuf,
+    on_spawn: Arc<dyn Fn() + Send + Sync>,
+    spawned: Arc<AtomicUsize>,
+) -> gate::DaemonDial {
+    use tyba_ptyd::protocol::{read_frame, write_frame, Reply, Request};
+    Arc::new(move || {
+        let daemon = UnixStream::connect(&socket)?;
+        let (gate_end, ours) = UnixStream::pair()?;
+        let (up_in, mut up_out) = (ours.try_clone()?, daemon.try_clone()?);
+        let on_spawn = on_spawn.clone();
+        std::thread::spawn(move || {
+            let mut input = io::BufReader::new(up_in);
+            while let Ok(Some(f)) = read_frame::<Request>(&mut input) {
+                if matches!(f.header, Request::Spawn { .. }) {
+                    on_spawn();
+                }
+                if write_frame(&mut up_out, &f).is_err() {
+                    break;
+                }
+            }
+            let _ = up_out.shutdown(Shutdown::Write);
+        });
+        let (down_in, mut down_out) = (daemon, ours);
+        let spawned = spawned.clone();
+        std::thread::spawn(move || {
+            let mut input = io::BufReader::new(down_in);
+            while let Ok(Some(f)) = read_frame::<Reply>(&mut input) {
+                if matches!(f.header, Reply::Spawned { .. }) {
+                    spawned.fetch_add(1, Ordering::SeqCst);
+                }
+                if write_frame(&mut down_out, &f).is_err() {
+                    break;
+                }
+            }
+            let _ = down_out.shutdown(Shutdown::Both);
+        });
+        Ok(gate_end)
+    })
+}
+
+/// A ponte cai entre o `Spawn` e o `Spawned`: o daemon de lá cria a sessão
+/// (`Sweep::Never`), o `Spawned` não chega ao cliente, e o `Kill` dele seria
+/// recusado pelo filtro (o id nunca chegou ao `Known`). O portão mata a
+/// sessão que nasceu sem dono: nenhuma sobra viva.
+#[test]
+fn a_bridge_that_drops_between_spawn_and_spawned_leaves_nothing_alive() {
+    let mut r = Rig::new();
+    let node = r.node.clone();
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let cut: Arc<dyn Fn() + Send + Sync> = Arc::new(move || node.cut());
+    let dial = spying_dial(r.daemon.socket.clone(), cut, spawned.clone());
+    r.restart_gate_with(None, dial);
+    let link = r.connect().unwrap();
+    let id = Uuid::new_v4();
+    assert!(link.client().spawn_tailnet(id, size(24, 80), None).is_err());
+    // O daemon criou a sessão (o `Spawned` voltou ao portão)...
+    let until = Instant::now() + WAIT;
+    while spawned.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until, "o spawn não chegou ao daemon");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // ...e ela não fica viva (nem na tabela do portão).
+    while r.daemon.alive(id) || !r.gate.sessions().is_empty() {
+        assert!(Instant::now() < until, "a sessão ficou viva sem dono");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Gate do T6a: o app que serve reinicia e o portão novo ainda sabe de quem
+/// é cada sessão de antes; revogar o aparelho a mata.
+#[test]
+fn revoking_after_a_restart_kills_the_sessions_from_before() {
+    let mut r = Rig::new();
+    let link = r.connect().unwrap();
+    let id = Uuid::new_v4();
+    let (_master, _child) = link.client().spawn_tailnet(id, size(24, 80), None).unwrap();
+    r.restart_gate(None);
+    assert_eq!(r.gate.sessions(), vec![(id, r.client_key.public())]);
+    assert!(r.daemon.alive(id));
+    assert_eq!(r.gate.revoke(&r.client_key.public()), Ok(true));
+    assert!(!r.daemon.alive(id), "a sessão de antes do reinício morre");
+}
+
+/// A recusa do filtro do portão (id fora do alcance) não é "não havia o
+/// que matar": o `close_control` devolve o id para o próximo cliente.
+#[test]
+fn a_gate_refusal_is_not_taken_as_nothing_to_kill() {
+    let r = Rig::new();
+    let link = r.connect().unwrap();
+    let id = Uuid::new_v4();
+    link.client().lose_spawn_answer(id);
+    assert_eq!(link.client().close_control(), vec![id]);
+    // O daemon local que diz "não existe" é "não havia".
+    let local = DaemonClient::connect(&r.daemon.socket).unwrap();
+    local.lose_spawn_answer(id);
+    assert!(local.close_control().is_empty());
+}
+
+/// O `host_id` do tailnet tem espaço de nomes próprio: o caminho do SSH
+/// nunca devolve o link do tailnet (nem o contrário), e um id sem o
+/// prefixo não abre link do tailnet.
+#[test]
+fn tailnet_host_ids_have_their_own_namespace() {
+    use crate::remote::link::{is_tailnet_id, TAILNET_PREFIX};
+    let r = Rig::new();
+    assert!(HOST_ID.starts_with(TAILNET_PREFIX) && is_tailnet_id(HOST_ID));
+    let link = r.connect().unwrap();
+    assert!(Arc::ptr_eq(&r.links.live(HOST_ID).unwrap(), &link));
+    assert!(
+        r.links.connect(HOST_ID, "alias").is_err(),
+        "o SSH não reusa o link do tailnet"
+    );
+    let dials = r.node.dials.load(Ordering::SeqCst);
+    assert!(r.links.connect_tailnet(SERVER_NODE, r.dial()).is_err());
+    assert_eq!(r.node.dials.load(Ordering::SeqCst), dials, "nem disca");
+    assert!(Arc::ptr_eq(&r.links.live(HOST_ID).unwrap(), &link));
 }

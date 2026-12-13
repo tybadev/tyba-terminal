@@ -170,6 +170,7 @@ fn fake_conn(conn: UnixStream, seen: &Mutex<Vec<Request>>, alive: &Mutex<Vec<Uui
 struct Rig {
     _base: tempfile::TempDir,
     home: tempfile::TempDir,
+    key: Arc<DeviceKey>,
     gate: Arc<Gate>,
     pairings: Pairings,
     server: PublicKey,
@@ -182,7 +183,7 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
     let base = tmp();
     let home = tmp();
     let pairings = Pairings::open(true, base.path()).unwrap();
-    let key = DeviceKey::generate().unwrap();
+    let key = Arc::new(DeviceKey::generate().unwrap());
     let server = key.public();
     let peer_key = DeviceKey::generate().unwrap();
     let verified = check_peer(&me(), &whois(PEER_NODE, OWNER)).unwrap();
@@ -192,7 +193,7 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
     let gate = Gate::new(
         true,
         Config {
-            key: Arc::new(key),
+            key: key.clone(),
             pairings: pairings.clone(),
             daemon,
             account: RemotePasswd {
@@ -207,6 +208,7 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
             agent: Arc::new(move || Ok(agent.clone())),
             limits,
             pid_salt: [3; 16],
+            base: base.path().to_path_buf(),
         },
     )
     .unwrap();
@@ -214,6 +216,7 @@ fn rig_with(daemon: DaemonDial, limits: Limits) -> Rig {
     Rig {
         _base: base,
         home,
+        key,
         gate,
         pairings,
         server,
@@ -920,6 +923,7 @@ fn a_frame_above_the_cap_closes_without_reaching_the_daemon() {
 fn disabled_flag_builds_nothing() {
     let d = FakeDaemon::start();
     let r = rig(d.dial());
+    let untouched = tmp();
     let cfg = Config {
         key: Arc::new(DeviceKey::generate().unwrap()),
         pairings: r.pairings.clone(),
@@ -933,8 +937,10 @@ fn disabled_flag_builds_nothing() {
         agent: Arc::new(|| Err("x".into())),
         limits: Limits::default(),
         pid_salt: [3; 16],
+        base: untouched.path().to_path_buf(),
     };
     assert_eq!(Gate::new(false, cfg).err().as_deref(), Some("disabled"));
+    assert!(!untouched.path().join("tailnet").exists(), "nada em disco");
 }
 
 /// Sem guarda-corpo, não há sessão: o daemon não recebe o spawn.
@@ -957,6 +963,7 @@ fn no_hooks_no_session() {
             agent: Arc::new(|| Err("sem pasta".into())),
             limits: Limits::default(),
             pid_salt: [3; 16],
+            base: r._base.path().to_path_buf(),
         },
     )
     .unwrap();
@@ -1088,6 +1095,7 @@ fn no_agent_dir_no_session() {
             }),
             limits: Limits::default(),
             pid_salt: [3; 16],
+            base: r._base.path().to_path_buf(),
         },
     )
     .unwrap();
@@ -1254,4 +1262,90 @@ fn sessions_opened_through_the_gate_are_capped() {
     assert_eq!(spawns(&d), 3);
     drop(p);
     assert_eq!(join(h), End::Dropped);
+}
+
+/// O app que serve reiniciou: outro portão, com a mesma chave, a mesma
+/// pasta e os mesmos pareamentos, ligado ao nó `Running`.
+fn regate(r: &Rig, daemon: DaemonDial, limits: Limits) -> Arc<Gate> {
+    let hooks_dir = r._base.path().join("git-hooks");
+    let agent = fake_agent(r._base.path());
+    let gate = Gate::new(
+        true,
+        Config {
+            key: r.key.clone(),
+            pairings: r.pairings.clone(),
+            daemon,
+            account: RemotePasswd {
+                user: "dev".into(),
+                home: r.home.path().to_str().unwrap().into(),
+                shell: "/bin/sh".into(),
+            },
+            hooks: Arc::new(move || {
+                crate::agent::git_hooks::ensure_hooks(&hooks_dir).map_err(|e| e.to_string())?;
+                Ok(hooks_dir.clone())
+            }),
+            agent: Arc::new(move || Ok(agent.clone())),
+            limits,
+            pid_salt: [3; 16],
+            base: r._base.path().to_path_buf(),
+        },
+    )
+    .unwrap();
+    gate.set_node(&NodeState::Running { me: me() });
+    gate
+}
+
+/// Gate do T6a: o app que serve reinicia (portão novo, o mesmo daemon e a
+/// mesma pasta). O mapa id → aparelho volta do disco, conferido contra o
+/// `List` (a que morreu enquanto isso sai); as de antes contam no teto do
+/// aparelho, seguem em `sessions()` e morrem no logout.
+#[test]
+fn a_restarted_gate_still_knows_whose_sessions_they_are() {
+    let d = FakeDaemon::start();
+    let limits = Limits {
+        max_sessions_per_device: 2,
+        ..Limits::default()
+    };
+    let mut r = rig_with(d.dial(), limits.clone());
+    let (mut p, h) = dial(&r);
+    let ids = open_two(&r, &mut p);
+    // Uma das duas morre (o processo saiu): o daemon não a lista mais.
+    let (alive, dead) = (ids[0], ids[1]);
+    let seq = p.seq();
+    p.send(Request::Kill { seq, id: dead });
+    assert_eq!(p.recv(), Some(Reply::Ok { seq }));
+    drop(p);
+    assert_eq!(join(h), End::Dropped);
+
+    r.gate = regate(&r, d.dial(), limits);
+    let key = r.peer_key.public();
+    assert_eq!(
+        r.gate.sessions(),
+        vec![(alive, key)],
+        "a morta saiu no List"
+    );
+
+    // O teto do aparelho (2) conta a de antes: cabe só mais uma.
+    let (mut p, h) = dial(&r);
+    p.hello();
+    let next = Uuid::new_v4();
+    assert!(matches!(p.new_session(next), Some(Reply::Spawned { .. })));
+    let seq = p.seq + 1;
+    assert_eq!(
+        p.new_session(Uuid::new_v4()),
+        Some(Reply::Error {
+            seq,
+            message: SESSIONS_FULL.into()
+        })
+    );
+
+    // O logout mata a de antes e a nova.
+    let before = killed(&d);
+    r.gate.logout().unwrap();
+    peer_sees_end(&mut p);
+    assert_eq!(join(h), End::Revoked);
+    let after = killed(&d);
+    assert_eq!(after.len(), before.len() + 2, "{after:?}");
+    assert!(after.contains(&alive) && after.contains(&next));
+    assert!(r.gate.sessions().is_empty());
 }

@@ -31,8 +31,12 @@ fn me() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// O sal guardado, ou um novo (gravado) se ainda não há.
-pub fn pid_salt(base: &Path) -> Result<[u8; LEN], String> {
+/// O sal guardado, ou um novo (gravado) se ainda não há. Flag desligada →
+/// `disabled`, sem tocar em disco (como [`super::super::pairing::Pairings::open`]).
+pub fn pid_salt(enabled: bool, base: &Path) -> Result<[u8; LEN], String> {
+    if !enabled {
+        return Err("disabled".into());
+    }
     let dir = super::super::statedir::private_dir(base, &DIR)?;
     if let Some(s) = load(&dir)? {
         return Ok(s);
@@ -110,33 +114,45 @@ mod tests {
     #[test]
     fn the_salt_survives_a_restart_and_is_private() {
         let b = base();
-        let first = pid_salt(b.path()).unwrap();
-        assert_eq!(pid_salt(b.path()).unwrap(), first, "mesmo sal na volta");
+        let first = pid_salt(true, b.path()).unwrap();
+        assert_eq!(
+            pid_salt(true, b.path()).unwrap(),
+            first,
+            "mesmo sal na volta"
+        );
         let path = b.path().join("tailnet/gate").join(FILE);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o600);
         let dir = std::fs::metadata(path.parent().unwrap()).unwrap();
         assert_eq!(dir.permissions().mode() & 0o7777, 0o700);
         // Outra base, outro sal.
-        assert_ne!(pid_salt(base().path()).unwrap(), first);
+        assert_ne!(pid_salt(true, base().path()).unwrap(), first);
+    }
+
+    /// Com a flag desligada, nada é criado: nem a pasta do portão.
+    #[test]
+    fn disabled_flag_touches_nothing() {
+        let b = base();
+        assert_eq!(pid_salt(false, b.path()), Err("disabled".into()));
+        assert!(!b.path().join("tailnet").exists());
     }
 
     #[test]
     fn a_link_or_a_loose_file_is_refused_and_never_rewritten() {
         let b = base();
-        pid_salt(b.path()).unwrap();
+        pid_salt(true, b.path()).unwrap();
         let path = b.path().join("tailnet/gate").join(FILE);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(pid_salt(b.path()), Err("salt_file".into()));
+        assert_eq!(pid_salt(true, b.path()), Err("salt_file".into()));
         std::fs::remove_file(&path).unwrap();
         let other = b.path().join("outro");
         std::fs::write(&other, [0u8; LEN]).unwrap();
         std::os::unix::fs::symlink(&other, &path).unwrap();
-        assert_eq!(pid_salt(b.path()), Err("salt_file".into()));
+        assert_eq!(pid_salt(true, b.path()), Err("salt_file".into()));
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, [1u8; 3]).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(pid_salt(b.path()), Err("salt_corrupt".into()));
+        assert_eq!(pid_salt(true, b.path()), Err("salt_corrupt".into()));
         assert_eq!(
             std::fs::read(&path).unwrap(),
             vec![1u8; 3],

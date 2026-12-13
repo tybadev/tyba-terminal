@@ -163,7 +163,10 @@ fn refuse(seq: u64, message: &str) -> Verdict {
     }))
 }
 
-pub const UNKNOWN_ID: &str = "sessão fora do alcance do tailnet";
+/// O mesmo texto que o cliente reconhece
+/// ([`crate::daemon::client::GATE_UNKNOWN_ID`]): a recusa é do portão, não
+/// do daemon.
+pub const UNKNOWN_ID: &str = crate::daemon::client::GATE_UNKNOWN_ID;
 pub const SPAWN_FROM_PEER: &str = "o par não monta o spawn";
 pub const OUTSIDE: &str = "pedido fora do protocolo do tailnet";
 pub const IN_FLIGHT: &str = "seq ainda em voo";

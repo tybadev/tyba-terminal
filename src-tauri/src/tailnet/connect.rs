@@ -42,7 +42,7 @@ use super::gate::{NoiseRead, NoiseWrite};
 use super::identity::{DeviceKey, PublicKey};
 use super::noise::{self, Binding};
 use super::pairing::flow::Until;
-use super::pairing::{check_peer, Pairings};
+use super::pairing::{check_peer, Direction, Pairings};
 use super::state::{PeerInfo, SelfInfo};
 use crate::daemon::client::{Dial, Keep};
 
@@ -145,11 +145,15 @@ impl Dial for TailnetDial {
         .map_err(|e| format!("handshake:{e}"))?;
         stream.set_read_timeout(None).map_err(|e| e.to_string())?;
         let closer = stream.try_clone().map_err(|e| e.to_string())?;
-        let live = self
-            .pairings
-            .admit(&self.device, &verified, lim.max_live, move || {
+        let live = self.pairings.admit(
+            &self.device,
+            &verified,
+            Direction::Out,
+            lim.max_live,
+            move || {
                 let _ = closer.shutdown(Shutdown::Both);
-            })?;
+            },
+        )?;
         let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
         let pump = Pump::start(stream, ours, transport, live).map_err(|e| e.to_string())?;
         Ok((theirs, Arc::new(pump)))
