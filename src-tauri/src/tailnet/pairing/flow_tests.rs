@@ -1,0 +1,497 @@
+//! O fluxo entre dois lados em memória (socket local, Noise real do T3),
+//! cada um com a própria pasta temporária. Tudo sintético.
+
+use super::super::tests::{base, me, peer};
+use super::*;
+use std::thread;
+
+// --- máquina de estados pura ---------------------------------------------------
+
+fn remote(b: &[u8]) -> Input {
+    Input::Remote(Ok(b.to_vec()))
+}
+
+#[test]
+fn confirmation_needs_both_sides_in_any_order() {
+    let mut c = Confirmation::default();
+    assert_eq!(
+        c.step(Input::Local(Decision::Confirm)),
+        Step::go(Some(CONFIRM))
+    );
+    assert_eq!(
+        c.step(Input::Local(Decision::Confirm)),
+        Step::go(None),
+        "confirmar de novo não manda de novo"
+    );
+    assert_eq!(c.step(remote(&[CONFIRM])), Step::end(None, Ok(())));
+    assert_eq!(c.step(Input::Timeout), Step::go(None), "acabou, acabou");
+
+    let mut c = Confirmation::default();
+    assert_eq!(c.step(remote(&[CONFIRM])), Step::go(None));
+    assert_eq!(
+        c.step(Input::Local(Decision::Confirm)),
+        Step::end(Some(CONFIRM), Ok(()))
+    );
+}
+
+#[test]
+fn confirmation_failures_are_never_silent() {
+    let fail = |inputs: Vec<Input>| {
+        let mut c = Confirmation::default();
+        inputs
+            .into_iter()
+            .map(|i| c.step(i))
+            .find_map(|s| s.end)
+            .unwrap()
+    };
+    assert_eq!(
+        fail(vec![remote(&[CONFIRM]), remote(&[CONFIRM])]),
+        Err(Failure::Protocol)
+    );
+    assert_eq!(fail(vec![remote(b"x")]), Err(Failure::Protocol));
+    assert_eq!(fail(vec![remote(&[])]), Err(Failure::Protocol));
+    assert_eq!(fail(vec![remote(&[CANCEL])]), Err(Failure::RemoteCancelled));
+    assert_eq!(
+        fail(vec![Input::Local(Decision::Confirm), Input::Timeout]),
+        Err(Failure::TimedOut)
+    );
+    assert_eq!(
+        fail(vec![Input::Local(Decision::Cancel)]),
+        Err(Failure::Cancelled)
+    );
+    // `Closed` não é fim proposital.
+    assert_eq!(
+        fail(vec![
+            Input::Local(Decision::Confirm),
+            Input::Remote(Err(noise::Error::Closed))
+        ]),
+        Err(Failure::Channel(noise::Error::Closed))
+    );
+    let mut c = Confirmation::default();
+    assert_eq!(c.step(Input::Timeout).send, Some(CANCEL));
+}
+
+// --- dois lados ------------------------------------------------------------------
+
+struct Side {
+    _dir: tempfile::TempDir,
+    store: Pairings,
+    key: DeviceKey,
+    me: SelfInfo,
+    peer: PeerInfo,
+}
+
+fn side(my_id: &str, peer_id: &str) -> Side {
+    let dir = base();
+    let store = Pairings::open(true, dir.path()).unwrap();
+    Side {
+        _dir: dir,
+        store,
+        key: DeviceKey::generate().unwrap(),
+        me: me(my_id),
+        peer: peer(peer_id),
+    }
+}
+
+impl Side {
+    fn ctx(&self, timeout: Duration) -> Ctx<'_> {
+        Ctx {
+            key: &self.key,
+            me: &self.me,
+            peer: &self.peer,
+            store: &self.store,
+            confirm_timeout: timeout,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Plan {
+    Confirm,
+    Cancel,
+    Nothing,
+}
+
+fn act(c: &Control, p: Plan) {
+    match p {
+        Plan::Confirm => c.confirm(),
+        Plan::Cancel => c.cancel(),
+        Plan::Nothing => {}
+    }
+}
+
+type Out = (Result<Device, Failure>, Option<Sas>);
+
+/// A disca, B atende na `window`.
+fn run(
+    a: &Side,
+    b: &Side,
+    window: &Window,
+    plans: (Plan, Plan),
+    timeouts: (u64, u64),
+) -> (Out, Out) {
+    let (ta, tb) = UnixStream::pair().unwrap();
+    thread::scope(|s| {
+        let ha = s.spawn(|| {
+            let mut sas = None;
+            let ctx = a.ctx(Duration::from_millis(timeouts.0));
+            let r = initiate(&ctx, ta, |x, _, ctl| {
+                sas = Some(x);
+                act(&ctl, plans.0);
+            });
+            (r, sas)
+        });
+        let hb = s.spawn(|| {
+            let mut sas = None;
+            let ctx = b.ctx(Duration::from_millis(timeouts.1));
+            let r = respond(window, &ctx, tb, |x, p, ctl| {
+                assert_eq!(p.stable_node_id(), "nA");
+                sas = Some(x);
+                act(&ctl, plans.1);
+            });
+            (r, sas)
+        });
+        (ha.join().unwrap(), hb.join().unwrap())
+    })
+}
+
+#[test]
+fn both_confirm_pairs_both_sides_with_the_same_sas() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let w = Window::open();
+    let ((ra, sa), (rb, sb)) = run(&a, &b, &w, (Plan::Confirm, Plan::Confirm), (5000, 5000));
+    let (da, db) = (ra.unwrap(), rb.unwrap());
+    assert_eq!(sa.unwrap(), sb.unwrap());
+    assert_eq!(da.device_pubkey, b.key.public());
+    assert_eq!(da.stable_node_id, "nB");
+    assert_eq!(db.device_pubkey, a.key.public());
+    assert_eq!(db.stable_node_id, "nA");
+    assert_eq!(a.store.list(), vec![da]);
+    assert_eq!(b.store.list(), vec![db]);
+    assert!(!w.is_open(), "a janela foi usada");
+
+    // E o pareamento serve ao IK: cada lado autoriza o outro.
+    let va = check_peer(&b.me, &b.peer).unwrap();
+    assert!(b.store.authorize(&a.key.public(), &va));
+}
+
+#[test]
+fn confirmation_on_one_side_only_saves_nothing() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let w = Window::open();
+    // A confirma; o dono de B não faz nada e o prazo de B passa.
+    let ((ra, sa), (rb, sb)) = run(&a, &b, &w, (Plan::Confirm, Plan::Nothing), (5000, 300));
+    assert!(sa.is_some() && sb.is_some());
+    assert_eq!(rb.unwrap_err(), Failure::TimedOut);
+    assert_eq!(ra.unwrap_err(), Failure::RemoteCancelled);
+    assert!(
+        a.store.list().is_empty(),
+        "A tinha a própria confirmação, não a de B"
+    );
+    assert!(b.store.list().is_empty());
+}
+
+#[test]
+fn cancel_on_either_side_saves_nothing() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let ((ra, _), (rb, _)) = run(
+        &a,
+        &b,
+        &Window::open(),
+        (Plan::Confirm, Plan::Cancel),
+        (5000, 5000),
+    );
+    assert_eq!(rb.unwrap_err(), Failure::Cancelled);
+    assert_eq!(ra.unwrap_err(), Failure::RemoteCancelled);
+    assert!(a.store.list().is_empty() && b.store.list().is_empty());
+}
+
+#[test]
+fn window_used_twice_is_refused_visibly() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let w = Window::open();
+    // A primeira tentativa acaba sem gravar...
+    let (_, (rb, _)) = run(&a, &b, &w, (Plan::Cancel, Plan::Nothing), (5000, 5000));
+    assert_eq!(rb.unwrap_err(), Failure::RemoteCancelled);
+    // ... e a janela já não aceita outra, nem com os dois confirmando.
+    let ((ra, sa), (rb, sb)) = run(&a, &b, &w, (Plan::Confirm, Plan::Confirm), (5000, 5000));
+    assert_eq!(rb.unwrap_err(), Failure::WindowClosed);
+    // B fecha sem ler nem responder: A vê o canal cair (no handshake ou já
+    // ao preparar o socket, conforme a ordem).
+    assert!(ra.is_err());
+    assert!(sa.is_none() && sb.is_none());
+    assert!(a.store.list().is_empty() && b.store.list().is_empty());
+}
+
+#[test]
+fn expired_window_is_refused() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let w = Window::open_for(Duration::ZERO);
+    let ((ra, _), (rb, _)) = run(&a, &b, &w, (Plan::Confirm, Plan::Confirm), (5000, 5000));
+    assert_eq!(rb.unwrap_err(), Failure::WindowExpired);
+    assert!(ra.is_err());
+}
+
+#[test]
+fn whois_refusal_exchanges_no_byte_and_keeps_the_window() {
+    type Case = (&'static str, fn(&mut PeerInfo), Refusal);
+    let cases: [Case; 4] = [
+        ("tag", |p| p.tagged = true, Refusal::Tagged),
+        ("compartilhado", |p| p.shared = true, Refusal::Shared),
+        ("outro usuário", |p| p.user_id = 7, Refusal::OtherUser),
+        (
+            "outro login",
+            |p| p.login = Some("outra@example.com".into()),
+            Refusal::OtherUser,
+        ),
+    ];
+    for (what, tweak, why) in cases {
+        let mut b = side("nB", "nA");
+        tweak(&mut b.peer);
+        let w = Window::open();
+        let (mut other, conn) = UnixStream::pair().unwrap();
+        // O "par" já mandou bytes: a recusa nem os lê.
+        other.write_all(&[0, 32]).unwrap();
+        let r = respond(&w, &b.ctx(CONFIRM_TIMEOUT), conn, |_, _, _| {
+            panic!("sem SAS")
+        });
+        assert_eq!(r.unwrap_err(), Failure::Refused(why), "{what}");
+        assert!(w.is_open(), "{what}: a janela segue aberta");
+        let mut buf = [0u8; 4];
+        // No Linux, fechar um socket Unix com bytes não lidos chega ao par como
+        // ECONNRESET em vez de EOF; os dois dizem "nada respondido".
+        match other.read(&mut buf) {
+            Ok(n) => assert_eq!(n, 0, "{what}: nada respondido"),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{what}"),
+        }
+        assert!(b.store.list().is_empty());
+
+        // O mesmo vale para quem disca.
+        let mut a = side("nA", "nB");
+        tweak(&mut a.peer);
+        let (mut other, conn) = UnixStream::pair().unwrap();
+        let r = initiate(&a.ctx(CONFIRM_TIMEOUT), conn, |_, _, _| panic!("sem SAS"));
+        assert_eq!(r.unwrap_err(), Failure::Refused(why), "{what}");
+        assert_eq!(other.read(&mut buf).unwrap(), 0, "{what}: nada mandado");
+    }
+}
+
+// --- achados do gate do T4 ---------------------------------------------------
+
+/// O `Control` só nasce no SAS e vale só para a sua tentativa: o de uma
+/// tentativa anterior, confirmado antes (e durante) a seguinte, não conta.
+#[test]
+fn confirmation_from_before_the_sas_does_not_count() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    // 1ª tentativa: B guarda o controle; A cancela.
+    let (ta, tb) = UnixStream::pair().unwrap();
+    let stale: Mutex<Option<Control>> = Mutex::new(None);
+    thread::scope(|s| {
+        s.spawn(|| initiate(&a.ctx(Duration::from_secs(5)), ta, |_, _, c| c.cancel()));
+        let r = respond(
+            &Window::open(),
+            &b.ctx(Duration::from_secs(5)),
+            tb,
+            |_, _, c| {
+                *stale.lock().unwrap() = Some(c);
+            },
+        );
+        assert_eq!(r.unwrap_err(), Failure::RemoteCancelled);
+    });
+    let stale = stale.into_inner().unwrap().unwrap();
+    // 2ª: o controle velho confirma antes do handshake e antes do SAS novo;
+    // A confirma; o dono de B não faz nada nesta. Nada grava.
+    stale.confirm();
+    let (ta, tb) = UnixStream::pair().unwrap();
+    let ((ra, _), (rb, sb)) = thread::scope(|s| {
+        let ha = s.spawn(|| {
+            let r = initiate(&a.ctx(Duration::from_secs(5)), ta, |x, _, c| {
+                stale.confirm();
+                c.confirm();
+                let _ = x;
+            });
+            (r, ())
+        });
+        let hb = s.spawn(|| {
+            let mut sas = None;
+            let r = respond(
+                &Window::open(),
+                &b.ctx(Duration::from_millis(300)),
+                tb,
+                |x, _, _| {
+                    stale.confirm();
+                    sas = Some(x);
+                },
+            );
+            (r, sas)
+        });
+        (ha.join().unwrap(), hb.join().unwrap())
+    });
+    assert!(sb.is_some());
+    assert_eq!(rb.unwrap_err(), Failure::TimedOut);
+    assert_eq!(ra.unwrap_err(), Failure::RemoteCancelled);
+    assert!(a.store.list().is_empty() && b.store.list().is_empty());
+}
+
+/// O probe do revisor: um iniciador que solta 20 bytes a cada 300 ms contra
+/// uma janela de 500 ms. Cada leitura chega antes do prazo de leitura, mas o
+/// prazo é absoluto: acaba sem SAS logo depois dos 500 ms.
+#[test]
+fn slow_drip_cannot_stretch_the_window() {
+    let b = side("nB", "nA");
+    let w = Window::open_for(Duration::from_millis(500));
+    let (mut other, conn) = UnixStream::pair().unwrap();
+    let drip = thread::spawn(move || {
+        // Um tamanho de msg 1 aceitável e depois o corpo, devagar.
+        let mut first = vec![0u8, 200];
+        first.extend([0u8; 18]);
+        let mut chunk = first;
+        for _ in 0..20 {
+            if other.write_all(&chunk).is_err() {
+                return;
+            }
+            chunk = vec![0u8; 20];
+            thread::sleep(Duration::from_millis(300));
+        }
+    });
+    let started = Instant::now();
+    let r = respond(&w, &b.ctx(CONFIRM_TIMEOUT), conn, |_, _, _| {
+        panic!("sem SAS")
+    });
+    let took = started.elapsed();
+    assert!(
+        matches!(r, Err(Failure::Handshake(noise::Error::Io(_)))),
+        "{r:?}"
+    );
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    assert!(!w.is_open());
+    assert!(b.store.list().is_empty());
+    drip.join().unwrap();
+}
+
+/// A msg 1 que chega inteira depois do prazo é recusada (o `claim` confere).
+#[test]
+fn first_message_after_the_deadline_is_refused() {
+    let w = PairingWindow::open_until(Instant::now());
+    assert!(!w.is_open());
+    let key = DeviceKey::generate().unwrap();
+    let b = Binding {
+        initiator: "nA",
+        responder: "nB",
+    };
+    let (mut ta, mut tb) = UnixStream::pair().unwrap();
+    let ka = DeviceKey::generate().unwrap();
+    let h = thread::spawn(move || {
+        let _ = noise::pair_initiate(
+            &ka,
+            &Binding {
+                initiator: "nA",
+                responder: "nB",
+            },
+            &mut ta,
+        );
+    });
+    let r = noise::pair_respond(&w, &key, &b, &mut tb);
+    assert_eq!(r.unwrap_err(), noise::Error::WindowClosed);
+    drop(tb);
+    h.join().unwrap();
+}
+
+/// Fechar a janela derruba o handshake em curso e impede tentativa nova.
+#[test]
+fn closing_the_window_aborts_the_attempt_in_progress() {
+    let b = side("nB", "nA");
+    let w = Window::open();
+    // O "par" conecta e fica calado: B espera a msg 1.
+    let (_other, conn) = UnixStream::pair().unwrap();
+    let started = Instant::now();
+    let r = thread::scope(|s| {
+        let h = s.spawn(|| {
+            respond(&w, &b.ctx(CONFIRM_TIMEOUT), conn, |_, _, _| {
+                panic!("sem SAS")
+            })
+        });
+        thread::sleep(Duration::from_millis(100));
+        w.close();
+        h.join().unwrap()
+    });
+    assert_eq!(r.unwrap_err(), Failure::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!w.is_open());
+    let (_other, conn) = UnixStream::pair().unwrap();
+    let r = respond(&w, &b.ctx(CONFIRM_TIMEOUT), conn, |_, _, _| {
+        panic!("sem SAS")
+    });
+    assert_eq!(r.unwrap_err(), Failure::WindowClosed);
+    assert!(b.store.list().is_empty());
+}
+
+/// Uma conexão cuja escrita passa a falhar quando o teste manda.
+struct FailWrite {
+    inner: UnixStream,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Read for FailWrite {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Write for FailWrite {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Conn for FailWrite {
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(FailWrite {
+            inner: self.inner.try_clone()?,
+            fail: self.fail.clone(),
+        })
+    }
+    fn shutdown(&self) {
+        Conn::shutdown(&self.inner)
+    }
+    fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(d)
+    }
+}
+
+/// B já tem a confirmação de A; a do dono de B fecharia em `Ok`, mas o
+/// `CONFIRM` final não sai: B não grava, e A também não.
+#[test]
+fn final_confirm_that_is_not_sent_saves_nothing() {
+    let (a, b) = (side("nA", "nB"), side("nB", "nA"));
+    let (ta, tb) = UnixStream::pair().unwrap();
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tb = FailWrite {
+        inner: tb,
+        fail: fail.clone(),
+    };
+    let w = Window::open();
+    let (ra, rb) = thread::scope(|s| {
+        let ha = s.spawn(|| initiate(&a.ctx(Duration::from_secs(5)), ta, |_, _, c| c.confirm()));
+        let hb = s.spawn(|| {
+            respond(&w, &b.ctx(Duration::from_secs(5)), tb, move |_, _, c| {
+                thread::spawn(move || {
+                    // Tempo de sobra para o CONFIRM de A chegar antes.
+                    thread::sleep(Duration::from_millis(300));
+                    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+                    c.confirm();
+                });
+            })
+        });
+        (ha.join().unwrap(), hb.join().unwrap())
+    });
+    assert!(matches!(rb, Err(Failure::Channel(_))), "{rb:?}");
+    assert!(matches!(ra, Err(Failure::Channel(_))), "{ra:?}");
+    assert!(a.store.list().is_empty() && b.store.list().is_empty());
+}

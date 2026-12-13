@@ -66,7 +66,7 @@ impl StateDir {
 pub fn prepare(base: &Path) -> Result<StateDir, String> {
     let base = std::fs::canonicalize(base).map_err(|_| "state_base".to_string())?;
     let (fd, id) = walk(&base, true)?;
-    let lock = lock(&fd)?;
+    let lock = lock_file(&fd, LOCK_FILE)?;
     let mut path = base;
     for c in COMPONENTS {
         path.push(c);
@@ -79,11 +79,12 @@ pub fn prepare(base: &Path) -> Result<StateDir, String> {
     })
 }
 
-/// Abre (ou cria, `0600`) o arquivo de trava pelo descritor da pasta e toma
-/// a trava exclusiva sem esperar. Ocupada → `busy`.
-fn lock(dir: &OwnedFd) -> Result<OwnedFd, String> {
+/// Abre (ou cria, `0600`) o arquivo de trava `name` pelo descritor da pasta e
+/// toma a trava exclusiva sem esperar. Ocupada → `busy`. Também usada pelos
+/// pareamentos ([`super::pairing`]).
+pub(super) fn lock_file(dir: &OwnedFd, name: &str) -> Result<OwnedFd, String> {
     let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rfs::openat(dir, LOCK_FILE, flags, Mode::from_raw_mode(0o600))
+    let fd = rfs::openat(dir, name, flags, Mode::from_raw_mode(0o600))
         .map_err(|_| "state_dir".to_string())?;
     let st = rfs::fstat(&fd).map_err(|_| "state_dir".to_string())?;
     // SAFETY: geteuid não tem pré-condição nem falha.

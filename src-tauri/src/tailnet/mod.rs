@@ -12,6 +12,8 @@
 
 pub mod identity;
 pub mod noise;
+#[cfg(unix)]
+pub mod pairing;
 pub mod proto;
 pub mod state;
 
