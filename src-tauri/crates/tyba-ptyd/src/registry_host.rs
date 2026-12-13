@@ -40,9 +40,11 @@ use tyba_registry::{Change, Layout, Outcome, ReplaceGuard, SharedRegistry, Stamp
 use crate::host::Outbox;
 use crate::protocol::{Frame, RegistryVersion, Reply, MAX_BODY_BYTES};
 
-/// A redação de segredos que o daemon aplica ao gravar e ao responder. No
-/// `tyba _daemon` é a do app (`session::redact`); a S4 a leva para um crate
-/// comum.
+/// A redação de segredos que o daemon aplica ao gravar e ao responder, além
+/// dos padrões do `tyba-redact`. No `tyba _daemon` é a do app
+/// (`session::redact`, com os literais e as impressões); os padrões entram
+/// sempre por cima, como piso ([`RegistryHost`]), então um daemon sem a do
+/// app nunca grava nem responde sem redação.
 pub type SharedRedact = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 /// Onde e como o daemon guarda o registro.
@@ -100,9 +102,11 @@ impl RegistryHost {
                 .map_err(|e| format!("registro: falha de E/S ({:?})", e.kind()))?;
         }
         let redact = Arc::clone(&setup.redact);
-        let registry =
-            SharedRegistry::open(&setup.dir, Box::new(move |s| redact(s)), MAX_REGISTRY_BYTES)
-                .map_err(|e| e.public_message())?;
+        // A injetada primeiro (os literais casam com o texto cru), os padrões
+        // depois, sempre: o piso não depende de quem montou o daemon.
+        let floor = move |s: &str| tyba_redact::redact(&redact(s)).into_owned();
+        let registry = SharedRegistry::open(&setup.dir, Box::new(floor), MAX_REGISTRY_BYTES)
+            .map_err(|e| e.public_message())?;
         let opened = Arc::new(registry);
         *open = Some(Arc::clone(&opened));
         Ok(opened)
@@ -294,5 +298,40 @@ mod tests {
         let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap().header;
         assert_eq!(next(), Reply::Ok { seq: 1 });
         assert_eq!(next(), Reply::RegistryUpdated { version: accepted });
+    }
+
+    /// Gate da S4: com a redação injetada sem fazer nada (um `tyba-ptyd`
+    /// sozinho), o segredo de padrão no rótulo não chega ao disco nem ao
+    /// snapshot. Valor sintético, montado em runtime.
+    #[test]
+    fn pattern_secrets_are_redacted_even_with_an_identity_redact() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_dir = dir.path().join("registry");
+        let host = RegistryHost::new(Some(RegistrySetup {
+            dir: reg_dir.clone(),
+            redact: Arc::new(|s: &str| s.to_string()),
+        }));
+        let secret = format!("AKIA{}", "FAKE".repeat(4));
+        host.change(
+            tyba_registry::Change::CreateSession {
+                label: format!("deploy {secret}"),
+                repo_root: None,
+                pty: Uuid::new_v4(),
+                lock_label: false,
+                color: None,
+                group: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let disk =
+            std::fs::read_to_string(reg_dir.join(tyba_registry::storage::FILE_NAME)).unwrap();
+        assert!(!disk.contains(&secret), "{disk}");
+        assert!(disk.contains("deploy [REDACTED]"), "{disk}");
+
+        let (_, body) = host.get().unwrap();
+        let layout: Layout = serde_json::from_slice(&body).unwrap();
+        assert_eq!(layout.sessions[0].label, "deploy [REDACTED]");
     }
 }

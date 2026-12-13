@@ -16,6 +16,8 @@ parking_lot = "0.12"
 portable-pty = "0.9"
 # O registro de sessões (S2): o daemon o guarda e o serve pelo socket.
 tyba-registry = { path = "../tyba-registry" }
+# Os padrões de redação (S4): piso do registro, com ou sem a do app.
+tyba-redact = { path = "../tyba-redact" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

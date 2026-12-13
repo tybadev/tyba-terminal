@@ -5526,6 +5526,7 @@ dependencies = [
  "toml_edit 0.20.2",
  "trash",
  "tyba-ptyd",
+ "tyba-redact",
  "tyba-registry",
  "uuid",
  "vt100",
@@ -5549,8 +5550,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tyba-redact",
  "tyba-registry",
  "uuid",
+]
+
+[[package]]
+name = "tyba-redact"
+version = "2.0.0"
+dependencies = [
+ "regex",
 ]
 
 [[package]]
