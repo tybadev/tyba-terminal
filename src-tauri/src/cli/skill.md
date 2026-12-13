@@ -58,6 +58,10 @@ session or tab: `tyba capture -s api 2` is the second pane of session `api`.
 `tyba tab ls -s <S>` lists the tabs. The JSON says `sessions`; the old
 `workspaces` key (and `name`) are deprecated copies.
 
+With TYBA closed, `session ls`, `tab ls` and `pane ls` still answer from the
+session daemon (no pane labels or agents, kind `unknown`, `"source": "daemon"`
+in the JSON); every other command exits with 4.
+
 ## Follow changes
 
 ```bash
