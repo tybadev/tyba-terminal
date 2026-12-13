@@ -1756,22 +1756,41 @@ mod tests {
         );
     }
 
-    /// S3b: uma rajada de mutações com a gravação em segundo plano — a
-    /// ordem vale (a última chega ao registro) e nenhuma se perde.
+    /// S3b: mutações que chegam com uma gravação em curso (daemon lento)
+    /// — a ordem vale (a última chega ao registro) e nenhuma se perde.
     #[test]
     fn background_writes_keep_the_order() {
         let daemon = Daemon::start(true);
         let (_store, _valid, mgr) = booted(&daemon);
         mgr.write_in_background(|| {});
+        *mgr.target.daemon().unwrap().slow.lock() = Duration::from_millis(300);
         let ws = mgr.state().workspaces[0].id;
-        for i in 0..20 {
+        mgr.rename_workspace(ws, "n0").unwrap();
+        eventually("a gravação de n0 está em curso", || {
+            mgr.extras.read().in_flight > 0
+        });
+        for i in 1..20 {
             mgr.rename_workspace(ws, &format!("n{i}")).unwrap();
         }
         mgr.create_tab(Uuid::new_v4(), Some(ws)).unwrap();
         mgr.wait_written();
+        assert!(mgr.extras.read().pending.is_empty());
         let (_, got) = daemon.client().registry_get().unwrap();
         assert_eq!(got.sessions[0].label, "n19");
         assert_eq!(got.sessions[0].tabs.len(), 2);
+    }
+
+    /// S3b: o ⌘Q com o daemon fora não espera o prazo do cliente.
+    #[test]
+    fn flush_now_with_the_daemon_down_returns_at_once() {
+        let daemon = Daemon::start(true);
+        let (_store, _valid, mgr) = booted(&daemon);
+        daemon.die(&mgr);
+        let ws = mgr.state().workspaces[0].id;
+        mgr.rename_workspace(ws, "fora").unwrap();
+        let started = std::time::Instant::now();
+        mgr.flush_now();
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 
     /// S3b: na volta do daemon, quem pediu (o `PtyPool`) recebe a conexão

@@ -983,9 +983,8 @@ impl LayoutManager {
     /// Acaba quando o `LayoutManager` some.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn write_in_background(self: &Arc<Self>, changed: impl Fn() + Send + 'static) {
-        self.background.writes.lock().on = true;
         let me = Arc::downgrade(self);
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("tyba-layout-registry-write".into())
             .spawn(move || loop {
                 let Some(me) = me.upgrade() else {
@@ -1013,11 +1012,29 @@ impl LayoutManager {
                     me.background.wake.notify_all();
                 }
             });
+        // Sem a thread, a gravação segue síncrona (como antes da S3b): nunca
+        // uma fila que ninguém grava (gate da S3b).
+        match spawned {
+            Ok(_) => self.background.writes.lock().on = true,
+            Err(e) => eprintln!(
+                "[tyba] gravação do layout em segundo plano não abriu ({e}); segue síncrona"
+            ),
+        }
     }
 
     /// Grava agora o que ainda está à espera, esperando a gravação em curso
     /// (o ⌘Q: a thread de segundo plano não sobrevive ao processo).
     pub fn flush_now(&self) {
+        // Daemon já fora (inclusive a gravação em curso, que esperamos aqui,
+        // acabou de achá-lo fora): nada a ganhar, e cada tentativa esperaria
+        // o prazo inteiro do cliente com o ⌘Q parado (gate da S3b).
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(daemon) = self.target.daemon() {
+            let _writer = daemon.writer();
+            if daemon.is_down() {
+                return;
+            }
+        }
         self.flush_logged();
     }
 

@@ -9628,8 +9628,17 @@ async fn container_open_tab(
         .await?
         .map_err(|e| e.to_string())?;
     // A mudança de sessão ativa vale para esta janela (S3b): depois do
-    // último `await` (o guarda não é `Send`).
+    // último `await` (o guarda não é `Send`). O clique pode chegar antes do
+    // foco da janela: ela vira a da vez aqui, e todos os ramos abaixo agem na
+    // sessão que ela mostra (gate da S3b).
     let _in_window = layout::in_window(window.label());
+    if state
+        .layout
+        .window_focused(window.label())
+        .map_err(|e| e.to_string())?
+    {
+        emit_layout(&app, &state);
+    }
     match (kind.as_str(), host.as_deref()) {
         ("shell", _) => open_container_tab(
             &app,
@@ -9649,12 +9658,7 @@ async fn container_open_tab(
         ),
         ("logs", None) => {
             let view = format!("{}{container_id}", layout::VIEW_CONTAINER_LOGS_PREFIX);
-            // A sessão que esta janela mostra, não a da janela da vez.
-            let ws = match state
-                .layout
-                .state_for_window(window.label())
-                .active_workspace
-            {
+            let ws = match state.layout.state().active_workspace {
                 Some(ws) => ws,
                 None => state.layout.docker_workspace().map_err(|e| e.to_string())?,
             };
