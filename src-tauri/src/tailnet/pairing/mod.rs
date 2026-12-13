@@ -17,8 +17,15 @@
 //! `fsync`, `renameat` e `fsync` da pasta). Um arquivo que não passa na
 //! leitura (corrompido, versão desconhecida, modo/dono errado, link) é erro
 //! claro e **nunca** é sobrescrito: [`Pairings::open`] falha e nada grava.
+//! A saída (a T7 oferece depois de um `pairings_*`) é [`Pairings::reset`]:
+//! põe o arquivo de lado como `devices.json.bad-<ts>-<id>` e começa vazio —
+//! sem pareamentos é falhar fechado; os aparelhos pareiam de novo.
+//! Tetos iguais na leitura e na escrita: [`MAX_FILE`] bytes e
+//! [`MAX_DEVICES`] aparelhos; a gravação recusa antes de escrever, e
+//! [`Pairings::pair`] recusa o aparelho que a leitura recusaria.
 //! Uma instância por pasta: `flock` exclusivo em [`LOCK_FILE`] enquanto o
-//! [`Pairings`] vive (a segunda recebe `busy`).
+//! [`Pairings`] vive (a segunda recebe `busy`); uma conexão viva ([`Live`])
+//! não segura a trava.
 //!
 //! ## Autorização e uso
 //! - [`Pairings::authorize`] é a consulta do `authorize` do IK
@@ -33,10 +40,14 @@
 //! ## Revogação e logout
 //! - [`Pairings::revoke`] tira o pareamento e chama, na hora, o fechador de
 //!   toda conexão viva daquele aparelho (o T5 passa um `shutdown` do socket).
+//!   Grava **antes** de mexer na memória: se a gravação falha, a lista não
+//!   muda (o erro vai para a tela, e tentar de novo grava de verdade), mas as
+//!   conexões do aparelho caem do mesmo jeito — derrubar é sempre seguro.
 //! - [`Pairings::logout`] (decisão 8): o nó saiu do tailnet, e entrar de novo
 //!   dá outro `StableNodeID`. Os aparelhos continuam na lista, marcados
 //!   `needs_repair` (a tela mostra "parear de novo"), deixam de autorizar, e
-//!   toda conexão viva cai. **Expiração da chave não chama nada:** o login
+//!   toda conexão viva cai. Gravação que falha como na revogação: nada muda
+//!   na lista, as conexões caem. **Expiração da chave não chama nada:** o login
 //!   renovado mantém o `StableNodeID` e o pareamento.
 //!
 //! Atrás da flag `[experimental] tailnet`: sem ela, [`Pairings::open`] recusa
@@ -48,7 +59,7 @@ use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use rustix::fs::{self as rfs, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -62,8 +73,10 @@ use super::state::{PeerInfo, SelfInfo};
 const DIR: [&str; 2] = ["tailnet", "pairing"];
 pub const FILE: &str = "devices.json";
 pub const LOCK_FILE: &str = "devices.lock";
-/// Teto do arquivo na leitura: muito acima de qualquer lista real.
-const MAX_FILE: u64 = 1 << 20;
+/// Teto do arquivo, na leitura e na escrita: muito acima de qualquer lista real.
+pub const MAX_FILE: u64 = 1 << 20;
+/// Teto de aparelhos pareados, na leitura e na escrita.
+pub const MAX_DEVICES: usize = 64;
 const FORMAT_VERSION: u32 = 1;
 
 // --- WhoIs -------------------------------------------------------------------
@@ -265,11 +278,12 @@ pub struct Pairings {
     shared: Arc<Shared>,
 }
 
-/// Uma conexão viva admitida. Solta (drop) ao fim da conexão.
+/// Uma conexão viva admitida. Solta (drop) ao fim da conexão. Não segura o
+/// [`Shared`] (nem a trava): sem o [`Pairings`], não há de onde sair.
 pub struct Live {
     id: u64,
     revoked: Arc<AtomicBool>,
-    shared: Arc<Shared>,
+    shared: Weak<Shared>,
 }
 
 impl Live {
@@ -281,7 +295,9 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        self.shared.inner().live.retain(|c| c.id != self.id);
+        if let Some(shared) = self.shared.upgrade() {
+            shared.inner().live.retain(|c| c.id != self.id);
+        }
     }
 }
 
@@ -303,7 +319,34 @@ impl Pairings {
         let dir = super::statedir::private_dir(base, &DIR)?;
         let lock = super::statedir::lock_file(&dir, LOCK_FILE)?;
         let devices = load(&dir)?;
-        Ok(Pairings {
+        Ok(Pairings::with(dir, lock, devices))
+    }
+
+    /// A saída de um arquivo que [`Pairings::open`] recusa (`pairings_*`):
+    /// põe o arquivo de lado como `devices.json.bad-<ts>-<id>` (nada se
+    /// apaga) e abre vazio. Sem pareamentos é falhar fechado: os aparelhos
+    /// pareiam de novo. A T7 só oferece isto depois da falha, à mão.
+    pub fn reset(enabled: bool, base: &Path) -> Result<Pairings, String> {
+        if !enabled {
+            return Err("disabled".into());
+        }
+        let dir = super::statedir::private_dir(base, &DIR)?;
+        let lock = super::statedir::lock_file(&dir, LOCK_FILE)?;
+        let aside = format!(
+            "{FILE}.bad-{}-{}",
+            now(),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        match rfs::renameat(&dir, FILE, &dir, aside.as_str()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(_) => return Err("pairings_file".into()),
+        }
+        let _ = rfs::fsync(&dir);
+        Ok(Pairings::with(dir, lock, Vec::new()))
+    }
+
+    fn with(dir: OwnedFd, lock: OwnedFd, devices: Vec<Device>) -> Pairings {
+        Pairings {
             shared: Arc::new(Shared {
                 dir,
                 _lock: lock,
@@ -313,7 +356,7 @@ impl Pairings {
                     next_id: 0,
                 }),
             }),
-        })
+        }
     }
 
     pub fn list(&self) -> Vec<Device> {
@@ -357,14 +400,14 @@ impl Pairings {
         Ok(Live {
             id,
             revoked,
-            shared: self.shared.clone(),
+            shared: Arc::downgrade(&self.shared),
         })
     }
 
     /// Grava o pareamento confirmado dos dois lados. Substitui o que houver
     /// com a mesma chave ou o mesmo `StableNodeID` (pareamento refeito) e
-    /// derruba as conexões vivas do que foi substituído. Falha ao gravar →
-    /// nada muda.
+    /// derruba as conexões vivas do que foi substituído. Aparelho que a
+    /// leitura recusaria → `pairing_invalid`. Falha ao gravar → nada muda.
     pub fn pair(&self, key: &PublicKey, peer: &VerifiedPeer) -> Result<Device, String> {
         let device = Device {
             device_pubkey: *key,
@@ -375,6 +418,9 @@ impl Pairings {
             last_used_at: None,
             needs_repair: false,
         };
+        if !device.valid() {
+            return Err("pairing_invalid".into());
+        }
         let mut inner = self.shared.inner();
         let replaced =
             |d: &Device| d.device_pubkey == *key || d.stable_node_id == device.stable_node_id;
@@ -400,34 +446,46 @@ impl Pairings {
     }
 
     /// Tira o pareamento e derruba na hora as conexões vivas daquele aparelho.
-    /// `Ok(false)` se não havia. Se a gravação falha, o pareamento já saiu da
-    /// memória e as conexões já caíram (a revogação vale nesta execução), e o
-    /// erro volta para a tela dizer que não ficou gravado.
+    /// `Ok(false)` se não havia. Grava antes de mexer na memória: se a
+    /// gravação falha, a lista fica como estava e o erro volta para a tela
+    /// (tentar de novo grava de verdade), mas as conexões caem mesmo assim.
     pub fn revoke(&self, key: &PublicKey) -> Result<bool, String> {
         let mut inner = self.shared.inner();
-        let before = inner.devices.len();
-        inner.devices.retain(|d| d.device_pubkey != *key);
-        let found = inner.devices.len() != before;
-        let conns = take_live(&mut inner, |c| c.key == *key);
+        let next: Vec<Device> = inner
+            .devices
+            .iter()
+            .filter(|d| d.device_pubkey != *key)
+            .cloned()
+            .collect();
+        let found = next.len() != inner.devices.len();
         let saved = if found {
-            save(&self.shared.dir, &inner.devices)
+            save(&self.shared.dir, &next)
         } else {
             Ok(())
         };
+        if saved.is_ok() {
+            inner.devices = next;
+        }
+        let conns = take_live(&mut inner, |c| c.key == *key);
         drop(inner);
         close_all(conns);
         saved.map(|()| found)
     }
 
     /// Logout do nó (decisão 8): todos passam a `needs_repair` e toda conexão
-    /// viva cai. Erro de gravação como em [`Pairings::revoke`].
+    /// viva cai. Gravação que falha como em [`Pairings::revoke`]: a lista
+    /// não muda, as conexões caem.
     pub fn logout(&self) -> Result<(), String> {
         let mut inner = self.shared.inner();
-        for d in &mut inner.devices {
+        let mut next = inner.devices.clone();
+        for d in &mut next {
             d.needs_repair = true;
         }
+        let saved = save(&self.shared.dir, &next);
+        if saved.is_ok() {
+            inner.devices = next;
+        }
         let conns = take_live(&mut inner, |_| true);
-        let saved = save(&self.shared.dir, &inner.devices);
         drop(inner);
         close_all(conns);
         saved
@@ -479,6 +537,9 @@ fn load(dir: &OwnedFd) -> Result<Vec<Device>, String> {
     if parsed.version != FORMAT_VERSION {
         return Err("pairings_version".into());
     }
+    if parsed.devices.len() > MAX_DEVICES {
+        return Err("pairings_corrupt".into());
+    }
     let mut keys = std::collections::HashSet::new();
     let mut nodes = std::collections::HashSet::new();
     for d in &parsed.devices {
@@ -490,13 +551,20 @@ fn load(dir: &OwnedFd) -> Result<Vec<Device>, String> {
 }
 
 /// Escrita atômica: temporário único (`O_EXCL`, `0600`, `fsync`) e
-/// `renameat` por cima do final, depois `fsync` da pasta.
+/// `renameat` por cima do final, depois `fsync` da pasta. Recusa, antes de
+/// escrever, o que a leitura recusaria por tamanho (`pairings_full`).
 fn save(dir: &OwnedFd, devices: &[Device]) -> Result<(), String> {
+    if devices.len() > MAX_DEVICES {
+        return Err("pairings_full".into());
+    }
     let body = serde_json::to_vec_pretty(&FileFormat {
         version: FORMAT_VERSION,
         devices: devices.to_vec(),
     })
     .map_err(|_| "pairings_file".to_string())?;
+    if body.len() as u64 > MAX_FILE {
+        return Err("pairings_full".into());
+    }
     let tmp = format!(
         ".{FILE}.{}.{}.tmp",
         std::process::id(),

@@ -81,6 +81,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use snow::params::NoiseParams;
@@ -381,9 +382,13 @@ pub fn pair_initiate<S: Read + Write>(
 /// mostra na tela toda falha (inclusive [`Error::WindowClosed`]) e, para tentar
 /// de novo, pede que ela abra outra. Várias conexões podem esperar na mesma
 /// janela; só a primeira msg 1 passa.
+///
+/// Com prazo ([`PairingWindow::open_until`]), uma msg 1 que chega depois dele
+/// é recusada como a de uma janela já usada (e a fecha).
 #[derive(Debug, Default)]
 pub struct PairingWindow {
     closed: AtomicBool,
+    deadline: Option<Instant>,
 }
 
 impl PairingWindow {
@@ -391,13 +396,29 @@ impl PairingWindow {
         PairingWindow::default()
     }
 
-    pub fn is_open(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst)
+    pub fn open_until(deadline: Instant) -> PairingWindow {
+        PairingWindow {
+            closed: AtomicBool::new(false),
+            deadline: Some(deadline),
+        }
     }
 
-    /// Fecha; `Err` se já estava fechada.
+    pub fn is_open(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst) && !self.expired()
+    }
+
+    /// Fecha à mão: nenhuma msg 1 passa depois.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// Fecha; `Err` se já estava fechada ou se o prazo venceu.
     fn claim(&self) -> Result<(), Error> {
-        if self.closed.swap(true, Ordering::SeqCst) {
+        if self.closed.swap(true, Ordering::SeqCst) || self.expired() {
             return Err(Error::WindowClosed);
         }
         Ok(())

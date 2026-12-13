@@ -6,11 +6,20 @@
 //! 2. **Janela** ([`Window`]): aberta à mão no lado que atende, vale
 //!    [`WINDOW`] e **um** handshake: a primeira msg 1 a fecha, dê certo ou não
 //!    (requisito do gate do T3; ver `noise.rs`). Tentar de novo é abrir outra.
+//!    O prazo é **absoluto** e vale para o handshake inteiro até o SAS: cada
+//!    leitura recalcula quanto falta (um par que pinga bytes devagar não o
+//!    estica), e a msg 1 que chega depois dele é recusada. [`Window::close`]
+//!    cancela a janela: nenhuma tentativa nova passa e a que está em curso
+//!    tem a conexão derrubada.
 //! 3. **Noise XX** com compromisso, que dá o [`Sas`] aos dois lados.
 //! 4. **Confirmação dos dois lados** ([`Confirmation`]): cada lado manda
 //!    `CONFIRM` pelo canal cifrado quando o próprio dono confirma, e só grava
 //!    quando tem as duas — a do dono **e** a do outro lado. Cancelar manda
-//!    `CANCEL`. Sem as duas em [`CONFIRM_TIMEOUT`], acaba sem gravar.
+//!    `CANCEL`. Sem as duas em [`CONFIRM_TIMEOUT`], acaba sem gravar. O
+//!    [`Control`] que confirma **só nasce no SAS** (o `on_sas` o recebe):
+//!    não existe confirmação anterior ao código mostrado, e o de uma
+//!    tentativa não vale em outra. Se o envio do último `CONFIRM` falha, não
+//!    grava (o outro lado não o recebeu).
 //!
 //! Toda saída que não é o pareamento gravado é uma [`Failure`] com código
 //! para a tela: nada acaba calado. `Closed` (EOF entre quadros) **não** é fim
@@ -20,13 +29,14 @@
 //! última confirmação, só um lado fica pareado; o outro mostra a falha e a
 //! pessoa pareia de novo (o novo substitui o antigo).
 //!
-//! Cancelar durante o handshake (antes do SAS) é fechar a conexão: o
-//! [`Control`] só vale depois do SAS.
+//! Cancelar durante o handshake (antes do SAS) é fechar a conexão: no lado
+//! que atende, [`Window::close`]; no que disca, quem chama derruba a conexão
+//! (um `try_clone` dela, guardado antes).
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::super::identity::DeviceKey;
@@ -38,17 +48,27 @@ use super::{check_peer, Device, Pairings, Refusal, VerifiedPeer};
 pub const WINDOW: Duration = Duration::from_secs(120);
 /// Quanto os dois donos têm para confirmar depois do SAS.
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
-/// Prazo de cada leitura do handshake.
+/// Prazo do handshake inteiro (msg 1 até o SAS), contado do começo.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const CONFIRM: u8 = 1;
 const CANCEL: u8 = 2;
 
-/// Uma janela de pareamento: a [`PairingWindow`] do T3 (uso único) com prazo.
-#[derive(Debug)]
+type Closer = Box<dyn Fn() + Send>;
+
+#[derive(Default)]
+struct Running {
+    cancelled: bool,
+    next: u64,
+    conns: Vec<(u64, Closer)>,
+}
+
+/// Uma janela de pareamento: a [`PairingWindow`] do T3 (uso único) com prazo
+/// e com o fechador das conexões que estão tentando nela.
 pub struct Window {
     once: PairingWindow,
     deadline: Instant,
+    running: Mutex<Running>,
 }
 
 impl Window {
@@ -58,14 +78,111 @@ impl Window {
     }
 
     pub fn open_for(d: Duration) -> Window {
+        let deadline = Instant::now() + d;
         Window {
-            once: PairingWindow::open(),
-            deadline: Instant::now() + d,
+            once: PairingWindow::open_until(deadline),
+            deadline,
+            running: Mutex::new(Running::default()),
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.once.is_open() && Instant::now() < self.deadline
+        self.once.is_open()
+    }
+
+    /// Cancela a janela (a pessoa fechou a tela): nenhuma tentativa nova
+    /// passa, e a que está em curso tem a conexão derrubada e acaba em
+    /// [`Failure::Cancelled`] sem gravar.
+    pub fn close(&self) {
+        self.once.close();
+        let conns = {
+            let mut r = self.running();
+            r.cancelled = true;
+            std::mem::take(&mut r.conns)
+        };
+        for (_, close) in conns {
+            close();
+        }
+    }
+
+    fn running(&self) -> MutexGuard<'_, Running> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.running().cancelled
+    }
+
+    /// Registra a conexão para [`Window::close`] a derrubar.
+    fn enter<C: Conn>(&self, conn: &C) -> Result<Entered<'_>, Failure> {
+        let closer = conn.try_clone().map_err(io_failure)?;
+        let mut r = self.running();
+        if r.cancelled {
+            return Err(Failure::WindowClosed);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(Failure::WindowExpired);
+        }
+        if !self.once.is_open() {
+            return Err(Failure::WindowClosed);
+        }
+        let id = r.next;
+        r.next += 1;
+        r.conns.push((id, Box::new(move || closer.shutdown())));
+        Ok(Entered { window: self, id })
+    }
+
+    /// A falha do handshake, dita do jeito que a tela entende.
+    fn failure(&self, e: noise::Error) -> Failure {
+        if self.cancelled() {
+            Failure::Cancelled
+        } else if e == noise::Error::WindowClosed && Instant::now() >= self.deadline {
+            Failure::WindowExpired
+        } else if e == noise::Error::WindowClosed {
+            Failure::WindowClosed
+        } else {
+            Failure::Handshake(e)
+        }
+    }
+}
+
+struct Entered<'a> {
+    window: &'a Window,
+    id: u64,
+}
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.window.running().conns.retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// A conexão durante o handshake: cada leitura tem só o que falta até o
+/// prazo absoluto.
+struct Until<'a, C: Conn> {
+    conn: &'a mut C,
+    deadline: Instant,
+}
+
+impl<C: Conn> Read for Until<'_, C> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // No macOS o `setsockopt` dá EINVAL num socket cujo par já fechou;
+        // aí a leitura não bloqueia (volta o que sobrou ou EOF).
+        let _ = self.conn.set_read_timeout(Some(left));
+        self.conn.read(buf)
+    }
+}
+
+impl<C: Conn> Write for Until<'_, C> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.conn.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.conn.flush()
     }
 }
 
@@ -184,7 +301,8 @@ impl Confirmation {
     }
 }
 
-/// O lado da tela: confirmar ou cancelar diante do SAS.
+/// O lado da tela: confirmar ou cancelar diante do SAS. Só o `on_sas` o
+/// entrega, e ele vale só para aquela tentativa.
 #[derive(Clone)]
 pub struct Control(mpsc::Sender<Input>);
 
@@ -195,17 +313,6 @@ impl Control {
     pub fn cancel(&self) {
         let _ = self.0.send(Input::Local(Decision::Cancel));
     }
-}
-
-/// O lado do fluxo: as decisões da pessoa e as mensagens do par numa fila só.
-pub struct Inbox {
-    tx: mpsc::Sender<Input>,
-    rx: mpsc::Receiver<Input>,
-}
-
-pub fn control() -> (Control, Inbox) {
-    let (tx, rx) = mpsc::channel();
-    (Control(tx.clone()), Inbox { tx, rx })
 }
 
 /// Uma conexão que dá para dividir em leitura e escrita e fechar de fora.
@@ -264,55 +371,53 @@ fn io_failure(e: io::Error) -> Failure {
 }
 
 /// Lado que atende, dentro de uma janela aberta à mão. `on_sas` recebe o
-/// código e o par para a tela; a decisão volta pelo [`Control`].
+/// código, o par e o [`Control`] desta tentativa para a tela.
 pub fn respond<C: Conn>(
     window: &Window,
     ctx: &Ctx,
     mut conn: C,
-    inbox: Inbox,
-    on_sas: impl FnOnce(Sas, &VerifiedPeer),
+    on_sas: impl FnOnce(Sas, &VerifiedPeer, Control),
 ) -> Result<Device, Failure> {
     let peer = check_peer(ctx.me, ctx.peer).map_err(Failure::Refused)?;
     let my_id = ctx.my_id()?;
-    if !window.once.is_open() {
-        return Err(Failure::WindowClosed);
-    }
-    let left = window
-        .deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or(Failure::WindowExpired)?;
-    conn.set_read_timeout(Some(left.min(HANDSHAKE_TIMEOUT)))
-        .map_err(io_failure)?;
+    // Até o fim (confirmação inclusive): fechar a janela derruba a tentativa.
+    let _entered = window.enter(&conn)?;
+    let deadline = window.deadline.min(Instant::now() + HANDSHAKE_TIMEOUT);
     let b = Binding {
         initiator: peer.stable_node_id(),
         responder: my_id,
     };
+    let mut io = Until {
+        conn: &mut conn,
+        deadline,
+    };
     let paired =
-        noise::pair_respond(&window.once, ctx.key, &b, &mut conn).map_err(|e| match e {
-            noise::Error::WindowClosed => Failure::WindowClosed,
-            e => Failure::Handshake(e),
-        })?;
-    confirm(ctx, conn, paired, peer, inbox, on_sas)
+        noise::pair_respond(&window.once, ctx.key, &b, &mut io).map_err(|e| window.failure(e))?;
+    match confirm(ctx, conn, paired, peer, on_sas) {
+        // Derrubada pela janela: não é o outro lado que sumiu.
+        Err(_) if window.cancelled() => Err(Failure::Cancelled),
+        r => r,
+    }
 }
 
 /// Lado que disca.
 pub fn initiate<C: Conn>(
     ctx: &Ctx,
     mut conn: C,
-    inbox: Inbox,
-    on_sas: impl FnOnce(Sas, &VerifiedPeer),
+    on_sas: impl FnOnce(Sas, &VerifiedPeer, Control),
 ) -> Result<Device, Failure> {
     let peer = check_peer(ctx.me, ctx.peer).map_err(Failure::Refused)?;
     let my_id = ctx.my_id()?;
-    conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))
-        .map_err(io_failure)?;
     let b = Binding {
         initiator: my_id,
         responder: peer.stable_node_id(),
     };
-    let paired = noise::pair_initiate(ctx.key, &b, &mut conn).map_err(Failure::Handshake)?;
-    confirm(ctx, conn, paired, peer, inbox, on_sas)
+    let mut io = Until {
+        conn: &mut conn,
+        deadline: Instant::now() + HANDSHAKE_TIMEOUT,
+    };
+    let paired = noise::pair_initiate(ctx.key, &b, &mut io).map_err(Failure::Handshake)?;
+    confirm(ctx, conn, paired, peer, on_sas)
 }
 
 fn confirm<C: Conn>(
@@ -320,8 +425,7 @@ fn confirm<C: Conn>(
     conn: C,
     paired: Paired,
     peer: VerifiedPeer,
-    inbox: Inbox,
-    on_sas: impl FnOnce(Sas, &VerifiedPeer),
+    on_sas: impl FnOnce(Sas, &VerifiedPeer, Control),
 ) -> Result<Device, Failure> {
     // Sem prazo de leitura: o prazo agora é o da confirmação. No macOS o
     // `setsockopt` dá EINVAL num socket cujo par já fechou; aí a leitura
@@ -331,9 +435,10 @@ fn confirm<C: Conn>(
     let closer = conn.try_clone().map_err(io_failure)?;
     let remote = paired.remote;
     let (mut rx, mut tx) = paired.transport.split(reader, conn);
-    on_sas(paired.sas, &peer);
+    // A fila nasce aqui: nada posto antes do SAS chega a ela.
+    let (fwd, inbox) = mpsc::channel();
+    on_sas(paired.sas, &peer, Control(fwd.clone()));
 
-    let fwd = inbox.tx.clone();
     let pump = std::thread::spawn(move || loop {
         let r = rx.recv();
         let end = r.is_err();
@@ -346,14 +451,18 @@ fn confirm<C: Conn>(
     let mut state = Confirmation::default();
     let result = loop {
         let input = match deadline.checked_duration_since(Instant::now()) {
-            Some(left) if !left.is_zero() => inbox.rx.recv_timeout(left).unwrap_or(Input::Timeout),
+            Some(left) if !left.is_zero() => inbox.recv_timeout(left).unwrap_or(Input::Timeout),
             _ => Input::Timeout,
         };
         let step = state.step(input);
         if let Some(b) = step.send {
-            let sent = tx.send(&[b]);
-            if let (Err(e), None) = (sent, &step.end) {
-                break Err(Failure::Channel(e));
+            // `CANCEL` que não sai não muda a falha; `CONFIRM` que não sai
+            // (inclusive o último, que acabaria em `Ok`) é falha de canal: o
+            // outro lado não o recebeu, então este não grava.
+            if let Err(e) = tx.send(&[b]) {
+                if !matches!(step.end, Some(Err(_))) {
+                    break Err(Failure::Channel(e));
+                }
             }
         }
         if let Some(end) = step.end {

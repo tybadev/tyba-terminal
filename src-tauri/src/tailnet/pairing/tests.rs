@@ -299,7 +299,7 @@ fn revoke_drops_live_connections_at_once_and_persists() {
     assert!(s.admit(&key(1), &verified("nPEER"), || {}).is_err());
     assert_eq!(s.revoke(&key(1)), Ok(false));
 
-    let _ = s.revoke(&key(2));
+    assert_eq!(s.revoke(&key(2)), Ok(true));
     drop((s, live1, live2));
     assert!(open(b.path()).list().is_empty());
 }
@@ -337,4 +337,153 @@ fn logout_requires_new_pairing_and_drops_everything() {
     // Parear de novo volta a autorizar.
     s.pair(&key(1), &verified("nPEER")).unwrap();
     assert!(s.authorize(&key(1), &verified("nPEER")));
+}
+
+// --- achados do gate do T4 ---------------------------------------------------
+
+fn pairing_dir(b: &Path) -> PathBuf {
+    b.join("tailnet/pairing")
+}
+
+/// A gravação passa a falhar: a pasta fica sem escrita.
+fn break_saves(b: &Path, broken: bool) {
+    let m = if broken { 0o500 } else { 0o700 };
+    std::fs::set_permissions(pairing_dir(b), std::fs::Permissions::from_mode(m)).unwrap();
+}
+
+#[test]
+fn failed_revoke_changes_nothing_but_drops_connections_and_retry_works() {
+    let b = base();
+    let s = open(b.path());
+    s.pair(&key(1), &verified("nPEER")).unwrap();
+    let (live, reader) = live_conn(&s, &key(1), "nPEER");
+    let before = std::fs::read(file(b.path())).unwrap();
+    let list = s.list();
+
+    break_saves(b.path(), true);
+    assert_eq!(s.revoke(&key(1)), Err("pairings_file".into()));
+    assert_eq!(reader.join().unwrap(), 0, "a conexão caiu mesmo assim");
+    assert!(live.revoked());
+    assert_eq!(s.list(), list, "a lista não mudou");
+    assert_eq!(std::fs::read(file(b.path())).unwrap(), before);
+
+    break_saves(b.path(), false);
+    assert_eq!(s.revoke(&key(1)), Ok(true), "tentar de novo grava");
+    assert!(!s.authorize(&key(1), &verified("nPEER")));
+    drop((s, live));
+    assert!(open(b.path()).list().is_empty());
+}
+
+#[test]
+fn failed_logout_changes_nothing_but_drops_connections_and_retry_works() {
+    let b = base();
+    let s = open(b.path());
+    s.pair(&key(1), &verified("nPEER")).unwrap();
+    let (live, reader) = live_conn(&s, &key(1), "nPEER");
+    let list = s.list();
+
+    break_saves(b.path(), true);
+    assert!(s.logout().is_err());
+    assert_eq!(reader.join().unwrap(), 0);
+    assert!(live.revoked());
+    assert_eq!(s.list(), list);
+    assert!(!s.list()[0].needs_repair);
+
+    break_saves(b.path(), false);
+    s.logout().unwrap();
+    assert!(s.list()[0].needs_repair);
+    drop((s, live));
+    assert!(open(b.path()).list()[0].needs_repair);
+}
+
+#[test]
+fn pair_refuses_what_load_would_refuse() {
+    let b = base();
+    let s = open(b.path());
+    let mut p = peer("nPEER");
+    p.node_name = Some("tyba\u{202e}abc".into());
+    let v = check_peer(&me("nSELF"), &p).unwrap();
+    assert_eq!(s.pair(&key(1), &v), Err("pairing_invalid".into()));
+    assert!(s.list().is_empty());
+    assert!(!file(b.path()).exists());
+}
+
+#[test]
+fn save_has_the_same_caps_as_load() {
+    let b = base();
+    let s = open(b.path());
+    for i in 0..MAX_DEVICES {
+        s.pair(&key(i as u8), &verified(&format!("n{i}"))).unwrap();
+    }
+    let before = std::fs::read(file(b.path())).unwrap();
+    assert_eq!(
+        s.pair(&key(200), &verified("nMORE")),
+        Err("pairings_full".into())
+    );
+    assert_eq!(s.list().len(), MAX_DEVICES);
+    assert_eq!(std::fs::read(file(b.path())).unwrap(), before);
+    // Refazer um que já está não conta como a mais.
+    s.pair(&key(201), &verified("n0")).unwrap();
+    drop(s);
+    assert_eq!(open(b.path()).list().len(), MAX_DEVICES);
+
+    // Bytes: recusa antes de escrever.
+    let mut big = open(b.path()).list()[0].clone();
+    big.name = Some("x".repeat(MAX_FILE as usize));
+    let dir = super::super::statedir::private_dir(b.path(), &DIR).unwrap();
+    let before = std::fs::read(file(b.path())).unwrap();
+    assert_eq!(save(&dir, &[big]), Err("pairings_full".into()));
+    assert_eq!(std::fs::read(file(b.path())).unwrap(), before);
+}
+
+#[test]
+fn reset_sets_an_unusable_file_aside_and_starts_empty() {
+    for bad in [
+        "{".to_string(),
+        r#"{"version": 9, "devices": []}"#.to_string(),
+    ] {
+        let b = base();
+        open(b.path()).pair(&key(1), &verified("nPEER")).unwrap();
+        std::fs::write(file(b.path()), &bad).unwrap();
+        assert!(Pairings::open(true, b.path()).is_err());
+
+        let s = Pairings::reset(true, b.path()).unwrap();
+        assert!(s.list().is_empty(), "sem pareamentos: falha fechado");
+        assert!(!s.authorize(&key(1), &verified("nPEER")));
+        let aside: Vec<_> = std::fs::read_dir(pairing_dir(b.path()))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("devices.json.bad-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&aside[0]).unwrap(),
+            bad,
+            "nada se perde"
+        );
+        s.pair(&key(2), &verified("nPEER")).unwrap();
+        drop(s);
+        assert_eq!(open(b.path()).list().len(), 1);
+    }
+    assert_eq!(
+        Pairings::reset(false, base().path()).err().unwrap(),
+        "disabled"
+    );
+}
+
+#[test]
+fn a_live_connection_does_not_hold_the_lock() {
+    let b = base();
+    let s = open(b.path());
+    s.pair(&key(1), &verified("nPEER")).unwrap();
+    let live = s.admit(&key(1), &verified("nPEER"), || {}).unwrap();
+    drop(s);
+    let again = open(b.path());
+    assert_eq!(again.live_count(&key(1)), 0);
+    drop(live);
 }
