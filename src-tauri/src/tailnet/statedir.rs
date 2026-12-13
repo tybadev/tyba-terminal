@@ -103,6 +103,22 @@ fn lock(dir: &OwnedFd) -> Result<OwnedFd, String> {
 }
 
 fn walk(base: &Path, create: bool) -> Result<(OwnedFd, (u64, u64)), String> {
+    walk_in(base, &COMPONENTS, create)
+}
+
+/// Uma pasta privada qualquer abaixo da base (cria o que faltar), com as
+/// mesmas conferências da pasta do nó. Usada pela chave do aparelho
+/// ([`super::identity`]).
+pub(super) fn private_dir(base: &Path, components: &[&str]) -> Result<OwnedFd, String> {
+    let base = std::fs::canonicalize(base).map_err(|_| "state_base".to_string())?;
+    walk_in(&base, components, true).map(|(fd, _)| fd)
+}
+
+fn walk_in(
+    base: &Path,
+    components: &[&str],
+    create: bool,
+) -> Result<(OwnedFd, (u64, u64)), String> {
     // SAFETY: geteuid não tem pré-condição nem falha.
     let me = unsafe { libc::geteuid() };
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -110,7 +126,7 @@ fn walk(base: &Path, create: bool) -> Result<(OwnedFd, (u64, u64)), String> {
     let st = rfs::fstat(&fd).map_err(|_| "state_base".to_string())?;
     check_base(st.st_uid, st.st_mode as u32, me)?;
     let mut id = (0, 0);
-    for c in COMPONENTS {
+    for &c in components {
         if create {
             match rfs::mkdirat(&fd, c, Mode::from_raw_mode(0o700)) {
                 Ok(()) | Err(rustix::io::Errno::EXIST) => {}

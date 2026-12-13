@@ -52,6 +52,12 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 tyba-ptyd = { path = "crates/tyba-ptyd" }
 # A árvore sessão → aba → pane (S1b: o `LayoutManager` delega a ela).
 tyba-registry = { path = "crates/tyba-registry" }
+# Tailscale embutido, T3 (`tailnet::noise`): Noise XX/IK sobre o canal do
+# tailnet. Só as primitivas dos dois padrões (25519, ChaChaPoly, BLAKE2s), todas
+# RustCrypto em Rust puro; nada de `ring` nem de C.
+snow = { version = "0.10", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+# A chave do aparelho zerada na memória (`tailnet::identity`); já vinha no lockfile.
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
