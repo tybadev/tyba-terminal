@@ -421,11 +421,146 @@ pub fn request(id: PermissionId) -> Result<PermissionState, String> {
     Err("só no macOS".into())
 }
 
+/// As três recomendadas, que o convite da primeira abertura mostra (quadro
+/// M3).
+pub const RECOMMENDED: [PermissionId; 3] = [
+    PermissionId::FullDiskAccess,
+    PermissionId::Notifications,
+    PermissionId::AppData,
+];
+
+/// A chave (tabela `settings`) que diz que o convite já foi decidido.
+pub const INVITE_SHOWN_KEY: &str = "permissions.invite_shown";
+
+/// Mostrar o convite? Só se nunca foi decidido e falta alguma recomendada.
+/// "O macOS não informa" conta como faltando (o quadro dá "Ligar" a Dados de
+/// outros apps). Fora do macOS o relatório é vazio: nunca.
+pub fn invite_due(shown: bool, items: &[PermissionStatus]) -> bool {
+    !shown
+        && items
+            .iter()
+            .any(|i| RECOMMENDED.contains(&i.id) && i.state != PermissionState::Granted)
+}
+
+/// O convite ainda está por decidir: o banco é o do disco e a chave não foi
+/// gravada. Barato, sem ler o sistema: quem chama confere isto antes de
+/// [`status`]. Banco caído para a memória não guarda a chave entre aberturas,
+/// então conta como decidido (o convite voltaria a cada abertura).
+pub fn invite_pending(store: &crate::session::store::Store) -> bool {
+    store.is_on_disk()
+        && store
+            .get_setting(INVITE_SHOWN_KEY)
+            .is_ok_and(|v| v.is_none_or(|v| v.is_empty()))
+}
+
+/// Decide o convite uma vez só: a primeira leitura no Mac grava a chave,
+/// mostre ou não ("Agora não" não volta a perguntar). Sem conseguir gravar
+/// no disco, não mostra: melhor perder o convite que repeti-lo a cada
+/// abertura. Fora do macOS (relatório vazio) nada é gravado.
+pub fn take_invite(store: &crate::session::store::Store, items: &[PermissionStatus]) -> bool {
+    if items.is_empty() || !invite_pending(store) {
+        return false;
+    }
+    store.set_setting(INVITE_SHOWN_KEY, "1").is_ok() && invite_due(false, items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
     use std::time::Duration;
+
+    fn item(id: PermissionId, state: PermissionState) -> PermissionStatus {
+        PermissionStatus { id, state }
+    }
+
+    fn recommended(
+        fda: PermissionState,
+        notify: PermissionState,
+        app: PermissionState,
+    ) -> Vec<PermissionStatus> {
+        vec![
+            item(PermissionId::FullDiskAccess, fda),
+            item(PermissionId::Notifications, notify),
+            item(PermissionId::AppData, app),
+            item(PermissionId::Microphone, PermissionState::NotAsked),
+        ]
+    }
+
+    #[test]
+    fn invite_only_when_a_recommended_one_is_missing() {
+        use PermissionState::*;
+        assert!(invite_due(false, &recommended(Denied, Granted, Granted)));
+        assert!(invite_due(false, &recommended(Granted, NotAsked, Granted)));
+        // Sem API de leitura conta como faltando.
+        assert!(invite_due(false, &recommended(Granted, Granted, Unknown)));
+        // As três prontas: as de "quando precisar" não chamam o convite.
+        assert!(!invite_due(false, &recommended(Granted, Granted, Granted)));
+        // Já decidido, nunca mais.
+        assert!(!invite_due(true, &recommended(Denied, Denied, Unknown)));
+        // Fora do macOS o relatório é vazio.
+        assert!(!invite_due(false, &[]));
+    }
+
+    /// O convite só vale com o banco do disco.
+    fn disk_store() -> (tempfile::TempDir, crate::session::store::Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::store::Store::open(&dir.path().join("tyba.db")).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn invite_is_decided_once_and_persisted() {
+        use crate::session::store::Store;
+        use PermissionState::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tyba.db");
+        let store = Store::open(&path).unwrap();
+        assert!(invite_pending(&store));
+        let missing = recommended(Denied, Granted, Unknown);
+        assert!(take_invite(&store, &missing));
+        assert_eq!(
+            store.get_setting(INVITE_SHOWN_KEY).unwrap().as_deref(),
+            Some("1")
+        );
+        assert!(!take_invite(&store, &missing), "só na primeira abertura");
+        drop(store);
+        // Reabrir o app: a chave ficou no disco.
+        let reopened = Store::open(&path).unwrap();
+        assert!(!invite_pending(&reopened));
+        assert!(!take_invite(&reopened, &missing));
+    }
+
+    #[test]
+    fn invite_never_shows_on_a_memory_store() {
+        use crate::session::store::Store;
+        use PermissionState::*;
+        // O `open_store` cai para a memória quando o banco do disco não abre:
+        // a chave sumiria ao fechar e o convite voltaria a cada abertura.
+        let store = Store::open_in_memory().unwrap();
+        assert!(!invite_pending(&store));
+        assert!(!take_invite(&store, &recommended(Denied, Granted, Unknown)));
+    }
+
+    #[test]
+    fn invite_not_due_still_counts_as_the_first_opening() {
+        use PermissionState::*;
+        let (_dir, store) = disk_store();
+        assert!(!take_invite(
+            &store,
+            &recommended(Granted, Granted, Granted)
+        ));
+        // Revogar depois não traz o convite de volta: mora na seção.
+        assert!(!take_invite(&store, &recommended(Denied, Granted, Granted)));
+    }
+
+    #[test]
+    fn invite_off_the_mac_touches_nothing() {
+        let (_dir, store) = disk_store();
+        assert!(!take_invite(&store, &[]));
+        assert_eq!(store.get_setting(INVITE_SHOWN_KEY).unwrap(), None);
+        assert!(invite_pending(&store));
+    }
 
     #[test]
     fn serializes_snake_case() {
