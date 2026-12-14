@@ -620,14 +620,14 @@ struct EventsSlot;
 impl EventsSlot {
     fn take() -> Option<Self> {
         use std::sync::atomic::Ordering;
-        let taken = REMOTE_EVENTS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-            (n < MAX_REMOTE_EVENTS).then_some(n + 1)
-        });
-        // A vaga recusada não pode nascer: ao cair, devolveria uma vaga que
-        // não tomou (por isso nada de `then_some(EventsSlot)`).
-        match taken {
-            Ok(_) => Some(EventsSlot),
-            Err(_) => None,
+        // Toma e devolve na hora se passou do teto (sem `fetch_update`, que o
+        // stable novo marca como deprecated). A vaga recusada não pode nascer:
+        // ao cair, devolveria uma vaga que não tomou.
+        if REMOTE_EVENTS.fetch_add(1, Ordering::SeqCst) < MAX_REMOTE_EVENTS {
+            Some(EventsSlot)
+        } else {
+            REMOTE_EVENTS.fetch_sub(1, Ordering::SeqCst);
+            None
         }
     }
 }
