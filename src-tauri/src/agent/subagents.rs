@@ -39,7 +39,7 @@ const MAX_RECENT_ACTIVITY: usize = 2;
 
 /// Quanto a gaveta aberta sozinha fica na tela depois que a rodada assenta,
 /// antes de o core recolhê-la para a pílula.
-pub const PANEL_AUTO_CLOSE_MS: u64 = 10_000;
+pub const PANEL_AUTO_CLOSE_MS: u64 = 3_000;
 
 /// Um `agent_id` real de subagente do Claude Code é hexadecimal (17 chars nesta
 /// máquina). Item de fila / prompt enfileirado não carrega um id assim — o gate
