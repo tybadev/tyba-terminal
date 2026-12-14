@@ -30,10 +30,20 @@
 /// O SID a varrer no kill: o próprio pid do líder, só se ele É líder de
 /// sessão. Um líder que não abriu sessão própria está na sessão de outro — a
 /// do app, num caso torto — e varrer essa seria matar o terminal do dono.
+///
+/// Líder saindo ou já zumbi: no macOS ele não responde mais ao `getsid`
+/// (ESRCH), e um shell rápido sai antes desta leitura. Ainda filho nosso, não
+/// colhido, e nascido pelo `portable-pty`, que só sobe depois do `setsid`,
+/// ele foi líder da própria sessão: o SID é o pid dele. Se não tivesse sido,
+/// o número segue preso nele e nenhum processo carrega esse SID: varrer não
+/// acha nada.
 #[cfg(unix)]
 pub fn session_of_leader(leader_pid: u32) -> Option<u32> {
     let pid = libc::pid_t::try_from(leader_pid).ok()?;
-    let sid = unsafe { libc::getsid(pid) };
+    let sid = match unsafe { libc::getsid(pid) } {
+        -1 if leader_state(leader_pid) != Leader::Gone => pid,
+        sid => sid,
+    };
     let own = unsafe { libc::getsid(0) };
     (sid == pid && sid > 1 && sid != own).then_some(leader_pid)
 }

@@ -62,3 +62,11 @@ export function newlyGranted(prev: PermissionsReport | null, next: PermissionsRe
     .map((i) => i.id)
     .sort((a, b) => order.indexOf(a) - order.indexOf(b));
 }
+
+/** O convite da primeira abertura (quadro M3): só as três recomendadas, na
+ *  ordem do quadro, com as prontas descendo para o fim. */
+export function inviteRows(report: PermissionsReport): PermissionItem[] {
+  const { recommended } = groupPermissions(report);
+  const ready = (i: PermissionItem) => i.state === "granted";
+  return [...recommended.filter((i) => !ready(i)), ...recommended.filter(ready)];
+}

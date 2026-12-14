@@ -36,7 +36,7 @@ import { useWindowActive } from "../../lib/useWindowActive";
 import { SettingButton, SettingGroup, SettingLine, SettingNote, SettingStatus } from "./rows";
 
 /** Ícone colorido de cada linha (quadro: `.pico`, 30px, glifo branco). */
-const ICON: Record<PermissionId, { bg: string; glyph: React.ReactNode }> = {
+export const ICON: Record<PermissionId, { bg: string; glyph: React.ReactNode }> = {
   full_disk_access: { bg: "#8e8e93", glyph: <HardDrive size={16} /> },
   notifications: { bg: "#f0503c", glyph: <Bell size={16} /> },
   app_data: { bg: "#2f7cf6", glyph: <SquaresFour size={16} /> },
