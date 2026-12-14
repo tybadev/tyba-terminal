@@ -495,7 +495,7 @@ fn client_of(server: &Dev, key: Arc<DeviceKey>, base: &Path) -> (TailnetDial, Ar
 /// Revogar pelo serviço vai pelo portão: a ponte cai e a sessão que o
 /// aparelho abriu aqui morre no daemon. "Derrubar" faz o mesmo sem revogar.
 #[test]
-fn revoke_and_drop_go_through_the_gate_and_kill_the_device_sessions() {
+fn revoke_kills_the_device_sessions_and_drop_only_disconnects() {
     let daemon = Daemon::start();
     let s = side("nSERVER", None, Some(&daemon));
     running(&s);
@@ -519,10 +519,14 @@ fn revoke_and_drop_go_through_the_gate_and_kill_the_device_sessions() {
         pixel_height: 0,
     };
 
-    // "Derrubar": a sessão morre, o aparelho segue pareado.
+    // "Derrubar" (T7b, escolha 24): a conexão cai, a sessão fica aberta e
+    // segue dele; o aparelho segue pareado.
     let link = links.connect_tailnet("tailnet:srv", dial.clone()).unwrap();
     let first = uuid::Uuid::new_v4();
-    let _pair = link.client().spawn_tailnet(first, size, None).unwrap();
+    let _pair = link
+        .client()
+        .spawn_tailnet(first, size, Some("build · api".into()))
+        .unwrap();
     assert!(daemon.alive(first));
     // Gate do T6b: o aviso `Here` vem quando a sessão já aparece em
     // `here()` (no `Opening`→`Open`), não só na reserva.
@@ -533,21 +537,49 @@ fn revoke_and_drop_go_through_the_gate_and_kill_the_device_sessions() {
             .iter()
             .any(|ids| ids.contains(&first))
     });
+    // O `spawn` liga a saída: o aparelho está na sessão agora (T4g).
     wait("aqui", || {
-        s.svc.here().unwrap().iter().any(|h| h.session_id == first)
+        s.svc
+            .here()
+            .unwrap()
+            .iter()
+            .any(|h| h.session_id == first && h.here)
     });
     let here = s.svc.here().unwrap();
+    assert_eq!(here.len(), 1, "um por (sessão, aparelho): {here:?}");
     assert_eq!(here[0].device, client_id);
     assert_eq!(here[0].name.as_deref(), Some("tyba-cli001"));
+    assert!(here[0].opened && here[0].since.is_some());
+    // O nome da sessão, para a revogação dizer o que fecha (gate do T7a).
+    assert_eq!(here[0].label.as_deref(), Some("build · api"));
+    // O aviso do SO da primeira entrada (escolha 25).
+    wait("aviso de entrada", || {
+        s.events.lock().unwrap().iter().any(|e| {
+            matches!(e, Event::Entered(x) if x.session_id == first
+                && x.device == "tyba-cli001"
+                && x.label.as_deref() == Some("build · api"))
+        })
+    });
     assert!(s.svc.devices().unwrap()[0].connected_here > 0);
     s.svc.drop_device(&client_id).unwrap();
-    wait("derrubada", || !daemon.alive(first));
-    assert!(s.svc.here().unwrap().is_empty());
+    wait("derrubada", || {
+        s.svc.devices().unwrap()[0].connected_here == 0
+    });
+    wait("saiu da sessão", || {
+        s.svc.here().unwrap().iter().all(|h| !h.here)
+    });
+    assert!(daemon.alive(first), "derrubar não fecha a sessão");
+    let here = s.svc.here().unwrap();
+    assert!(
+        here.len() == 1 && here[0].opened && here[0].session_id == first,
+        "segue dele: {here:?}"
+    );
     assert_eq!(s.svc.devices().unwrap().len(), 1, "segue pareado");
     drop(_pair);
     drop(link);
 
-    // Revogar: a sessão nova morre, o aparelho sai e não entra mais.
+    // Revogar: as sessões que ele abriu (a de antes e a nova) morrem, o
+    // aparelho sai e não entra mais.
     wait("link caiu", || {
         links.state("tailnet:srv") != Some(LinkState::Up)
     });
@@ -556,12 +588,12 @@ fn revoke_and_drop_go_through_the_gate_and_kill_the_device_sessions() {
     let _pair = link.client().spawn_tailnet(second, size, None).unwrap();
     assert!(daemon.alive(second));
     assert_eq!(s.svc.revoke(&client_id), Ok(true));
-    wait("revogada", || !daemon.alive(second));
+    wait("revogada", || !daemon.alive(second) && !daemon.alive(first));
     wait("link caiu", || {
         links.state("tailnet:srv") == Some(LinkState::Down)
     });
     assert!(s.svc.devices().unwrap().is_empty());
-    assert!(s.svc.here().unwrap().is_empty());
+    wait("ninguém aqui", || s.svc.here().unwrap().is_empty());
     let ev = s.events.lock().unwrap();
     assert!(ev.iter().any(|e| matches!(e, Event::Devices)));
     assert!(ev.iter().any(|e| matches!(e, Event::Here)));

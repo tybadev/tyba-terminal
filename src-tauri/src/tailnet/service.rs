@@ -61,15 +61,30 @@ pub enum Event {
     Pairing(PairingEvent),
     /// A lista de aparelhos mudou: a tela relê [`Service::devices`].
     Devices,
-    /// As sessões abertas por aparelhos mudaram: a tela relê
-    /// [`Service::here`].
+    /// As sessões abertas por aparelhos (ou em que um aparelho está) mudaram:
+    /// a tela relê [`Service::here`].
     Here,
+    /// Um aparelho entrou numa sessão deste lado (T7b, escolha 25): o aviso
+    /// do SO.
+    Entered(Entered),
+}
+
+/// "work-laptop entrou em claude · tyba-service".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entered {
+    pub session_id: uuid::Uuid,
+    /// O nome do aparelho (o que o dono deu lá, ou o do nó).
+    pub device: String,
+    /// O nome da sessão no daemon, se houver.
+    pub label: Option<String>,
 }
 
 pub const EVENT_STATE: &str = "tailnet://state";
 pub const EVENT_PAIRING: &str = "tailnet://pairing";
 pub const EVENT_DEVICES: &str = "tailnet://devices";
 pub const EVENT_HERE: &str = "tailnet://here";
+pub const EVENT_ENTERED: &str = "tailnet://entered";
 
 impl Event {
     pub fn name(&self) -> &'static str {
@@ -78,6 +93,7 @@ impl Event {
             Event::Pairing(_) => EVENT_PAIRING,
             Event::Devices => EVENT_DEVICES,
             Event::Here => EVENT_HERE,
+            Event::Entered(_) => EVENT_ENTERED,
         }
     }
 }
@@ -166,13 +182,24 @@ pub struct DeviceView {
     pub connected_here: usize,
 }
 
-/// Uma sessão deste aparelho aberta por outro ("aparelho X nesta sessão").
+/// Uma sessão deste aparelho e um aparelho de fora nela: aberta por ele
+/// (`opened`), com ele ligado agora (`here`), ou os dois ("aparelho X nesta
+/// sessão", T4g; as que caem na revogação, T2b).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HereView {
     pub session_id: uuid::Uuid,
     pub device: String,
+    /// O nome do aparelho (o que o dono deu lá, ou o do nó).
     pub name: Option<String>,
+    /// O nome da sessão no daemon (o que a revogação diz que fecha).
+    pub label: Option<String>,
+    /// O aparelho abriu esta sessão: ela morre se ele for revogado.
+    pub opened: bool,
+    /// O aparelho está ligado a ela agora (vê a tela e pode digitar).
+    pub here: bool,
+    /// Desde quando (segundos Unix), com `here`.
+    pub since: Option<i64>,
 }
 
 /// O `host_id` de um aparelho pareado.
@@ -376,6 +403,15 @@ impl Service {
             },
         )?;
         let weak = Arc::downgrade(self);
+        gate.on_enter(Some(Arc::new(move |device, session| {
+            if let Some(s) = weak.upgrade() {
+                // O nome da sessão pede o daemon: fora da thread da ponte.
+                let _ = std::thread::Builder::new()
+                    .name("tailnet-entered".into())
+                    .spawn(move || s.entered(device, session));
+            }
+        })));
+        let weak = Arc::downgrade(self);
         gate.on_sessions(Some(Arc::new(move || {
             if let Some(s) = weak.upgrade() {
                 s.emit(Event::Here);
@@ -545,8 +581,8 @@ impl Service {
         r
     }
 
-    /// "Derrubar": as sessões que o aparelho abriu aqui morrem e as conexões
-    /// dele aqui caem; segue pareado.
+    /// "Derrubar" (escolha 24): as conexões dele aqui caem e as sessões
+    /// ficam abertas; segue pareado.
     pub fn drop_device(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let core = self.core()?;
         core.gate.drop_device(&Self::key_of(id)?);
@@ -554,23 +590,78 @@ impl Service {
         Ok(())
     }
 
-    /// As sessões deste aparelho abertas por outros.
+    /// As sessões deste aparelho com um aparelho de fora: as que ele abriu
+    /// ([`Gate::sessions`]) e as em que ele está agora
+    /// ([`Gate::presence`]), uma por (sessão, aparelho), com o nome da
+    /// sessão no daemon.
     pub fn here(self: &Arc<Self>) -> Result<Vec<HereView>, String> {
         let core = self.core()?;
         let devices = core.pairings.list();
-        Ok(core
-            .gate
-            .sessions()
-            .into_iter()
-            .map(|(session_id, key)| HereView {
+        let name = |key: &PublicKey| {
+            devices
+                .iter()
+                .find(|d| d.device_pubkey == *key)
+                .and_then(|d| d.label.clone().or_else(|| d.name.clone()))
+        };
+        let mut out: Vec<HereView> = Vec::new();
+        for (session_id, key) in core.gate.sessions() {
+            out.push(HereView {
                 session_id,
                 device: device_id(&key),
-                name: devices
-                    .iter()
-                    .find(|d| d.device_pubkey == key)
-                    .and_then(|d| d.name.clone()),
-            })
-            .collect())
+                name: name(&key),
+                label: None,
+                opened: true,
+                here: false,
+                since: None,
+            });
+        }
+        for p in core.gate.presence() {
+            let id = device_id(&p.device);
+            match out
+                .iter_mut()
+                .find(|h| h.session_id == p.session && h.device == id)
+            {
+                Some(h) => {
+                    h.here = true;
+                    h.since = Some(p.since);
+                }
+                None => out.push(HereView {
+                    session_id: p.session,
+                    device: id,
+                    name: name(&p.device),
+                    label: None,
+                    opened: false,
+                    here: true,
+                    since: Some(p.since),
+                }),
+            }
+        }
+        let ids: Vec<uuid::Uuid> = out.iter().map(|h| h.session_id).collect();
+        let labels = core.gate.labels(&ids);
+        for h in &mut out {
+            h.label = labels.get(&h.session_id).cloned();
+        }
+        Ok(out)
+    }
+
+    /// Um aparelho entrou numa sessão: o aviso, com os nomes.
+    fn entered(&self, device: PublicKey, session: uuid::Uuid) {
+        let Some(core) = lock(&self.core).clone() else {
+            return;
+        };
+        let name = core
+            .pairings
+            .list()
+            .into_iter()
+            .find(|d| d.device_pubkey == device)
+            .and_then(|d| d.label.or(d.name))
+            .unwrap_or_else(|| hostname_for(&device));
+        let label = core.gate.labels(&[session]).remove(&session);
+        self.emit(Event::Entered(Entered {
+            session_id: session,
+            device: name,
+            label,
+        }));
     }
 
     /// O conector do cliente para o aparelho `id` (pareado, sem

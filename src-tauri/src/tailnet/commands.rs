@@ -162,6 +162,10 @@ pub fn install(app: &AppHandle, enabled: bool) {
             Event::Pairing(p) => handle.emit(name, p),
             Event::Devices => handle.emit(EVENT_DEVICES, ()),
             Event::Here => handle.emit(EVENT_HERE, ()),
+            Event::Entered(e) => {
+                entered_notice(&handle, &e);
+                handle.emit(name, e)
+            }
         };
     });
     service.set_label(recall(app, KEY_LABEL));
@@ -174,6 +178,31 @@ pub fn install(app: &AppHandle, enabled: bool) {
                     eprintln!("[tyba] tailnet: o nó não subiu ({})", redact(&e));
                 }
             });
+    }
+}
+
+/// O texto do aviso do SO quando um aparelho entra numa sessão (escolha
+/// 25, quadro T4g): "work-laptop entrou em claude · tyba-service". Os nomes
+/// vêm do par (o do aparelho, no pareamento; o da sessão, às vezes do
+/// `Spawn` dele): redigidos.
+pub fn entered_text(e: &super::service::Entered) -> String {
+    let text = match &e.label {
+        Some(l) => format!("{} entrou em {l}", e.device),
+        None => format!("{} entrou numa sessão deste computador", e.device),
+    };
+    redact(&text)
+}
+
+fn entered_notice(app: &AppHandle, e: &super::service::Entered) {
+    use tauri_plugin_notification::NotificationExt;
+    let shown = app
+        .notification()
+        .builder()
+        .title("Tyba — tailnet")
+        .body(entered_text(e))
+        .show();
+    if let Err(err) = shown {
+        eprintln!("[tyba] tailnet: aviso de entrada falhou ({err})");
     }
 }
 
@@ -389,6 +418,25 @@ mod tests {
         assert!(!boot_up(true, Some("off")));
         assert!(!boot_up(true, None), "padrão: desligado");
         assert!(!boot_up(false, Some("on")), "sem a flag, nunca");
+    }
+
+    #[test]
+    fn entered_text_names_device_and_session_and_redacts() {
+        let e = |label: Option<&str>| super::super::service::Entered {
+            session_id: uuid::Uuid::nil(),
+            device: "work-laptop".into(),
+            label: label.map(String::from),
+        };
+        assert_eq!(
+            entered_text(&e(Some("claude · tyba-service"))),
+            "work-laptop entrou em claude · tyba-service"
+        );
+        assert_eq!(
+            entered_text(&e(None)),
+            "work-laptop entrou numa sessão deste computador"
+        );
+        let leaked = entered_text(&e(Some("AKIAABCDEFGHIJKLMNOP")));
+        assert!(!leaked.contains("AKIAABCDEFGHIJKLMNOP"), "{leaked}");
     }
 
     #[test]
