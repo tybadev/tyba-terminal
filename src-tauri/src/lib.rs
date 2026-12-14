@@ -23,6 +23,7 @@ pub mod lsp;
 pub mod menu;
 pub mod notifications;
 pub mod orbit;
+pub mod permissions;
 pub mod profile;
 pub mod pty;
 pub mod quit;
@@ -9927,6 +9928,79 @@ async fn notification_permission() -> Option<notifications::permission::NotifyPe
         .flatten()
 }
 
+/// "Permissões do Mac": o estado de cada uma, o aviso de assinatura local e
+/// os panes abertos antes do acesso total ao disco. Vazio fora do macOS.
+#[tauri::command]
+async fn permissions_status(app: AppHandle) -> Result<permissions::PermissionsReport, String> {
+    off_main(app, |app, state| {
+        let dir = std::env::var_os("TYBA_DATA_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| app.path().app_data_dir().ok());
+        permissions::status(&state.sessions.live_local_spawns(), dir.as_deref())
+    })
+    .await
+}
+
+/// Abre o painel dos Ajustes da permissão (URL fixa por id).
+#[tauri::command]
+async fn permissions_open(id: permissions::PermissionId) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || permissions::open(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// O pedido nativo do macOS (só microfone e notificações). Espera a resposta
+/// do dono e devolve o estado depois dela.
+#[tauri::command]
+async fn permissions_request(
+    id: permissions::PermissionId,
+) -> Result<permissions::PermissionState, String> {
+    tauri::async_runtime::spawn_blocking(move || permissions::request(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// "Reabrir os N panes" (Permissões do Mac): cada pane aberto antes do
+/// acesso total ao disco é morto (o grupo inteiro, pelo `dispose` de sempre) e
+/// vira um shell novo na mesma pasta e no mesmo lugar do layout. O pane com
+/// agente na frente fica e é contado. Um de cada vez
+/// ([`permissions::REOPENING`]): o segundo clique espera e recalcula.
+#[tauri::command]
+async fn permissions_reopen_stale(app: AppHandle) -> Result<permissions::ReopenReport, String> {
+    off_main(app, |app, state| {
+        let _one = permissions::REOPENING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stale = permissions::stale_now(&state.sessions.live_local_spawns());
+        let panes = stale.into_iter().filter_map(|id| {
+            let s = state.sessions.get(id)?;
+            Some((id, s.has_foreground_agent()))
+        });
+        let (reopen, skipped_agents) = permissions::split_reopen(panes);
+        let mut reopened = 0;
+        for id in reopen {
+            // De novo, logo antes: pode ter fechado, saído do layout ou
+            // aberto um agente desde a lista.
+            let agent = state.sessions.get(id).map(|s| s.has_foreground_agent());
+            let in_layout = state.layout.pane_of_session(id).is_some();
+            if !permissions::may_reopen(agent, in_layout) {
+                continue;
+            }
+            // A pasta real do processo (kernel), nunca o OSC 7: um programa
+            // no pane (ssh, `tail -f`) forja esse.
+            let cwd = state.pty_pool.leader_pid(id).and_then(repo::process_cwd);
+            if reopen_tab_shell_in(app, id, cwd) {
+                reopened += 1;
+            }
+        }
+        permissions::ReopenReport {
+            reopened,
+            skipped_agents,
+        }
+    })
+    .await
+}
+
 /// Um `.tyba/config.toml` aprovado, para "Ver aprovados" (Segurança).
 /// `current`: o arquivo de hoje é o mesmo que foi aprovado (mudou, vale de
 /// novo só depois de outra aprovação).
@@ -15232,6 +15306,39 @@ const PREVIOUS_CHANGED_EVENT: &str = "daemon://previous-changed";
 /// pane (como o boot faria). Aba de agente fica como as mortas de sempre
 /// (o "Retomar conversa" dela já não abre um segundo). Devolve se reabriu.
 fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
+    reopen_tab_shell_in(app, old, None)
+}
+
+/// A primeira pasta que existe: a dada e depois a da sessão.
+fn first_dir(
+    candidates: impl IntoIterator<Item = Option<std::path::PathBuf>>,
+) -> Option<std::path::PathBuf> {
+    candidates.into_iter().flatten().find(|p| p.is_dir())
+}
+
+/// Troca o pane para a sessão nova; sem troca, a nova sai (`dispose_fresh`)
+/// e a velha fica onde estava. Devolve se trocou.
+fn swap_or_discard<E: std::fmt::Display>(
+    replace: impl FnOnce() -> Result<(), E>,
+    dispose_old: impl FnOnce(),
+    dispose_fresh: impl FnOnce(),
+) -> bool {
+    match replace() {
+        Ok(()) => {
+            dispose_old();
+            true
+        }
+        Err(e) => {
+            eprintln!("tyba: a aba não trocou de sessão ({e})");
+            dispose_fresh();
+            false
+        }
+    }
+}
+
+/// [`reopen_tab_shell`] numa pasta dada (a do processo do pane); sem ela,
+/// ou se não existe mais, a da sessão.
+fn reopen_tab_shell_in(app: &AppHandle, old: SessionId, cwd: Option<std::path::PathBuf>) -> bool {
     let state = app.state::<AppState>();
     let Some(session) = state.sessions.get(old) else {
         return false;
@@ -15243,7 +15350,7 @@ fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
     let opts = CreateSessionOpts {
         kind: SessionKind::Shell,
         title: Some(session.title.clone()),
-        cwd: session.cwd.clone().filter(|cwd| cwd.is_dir()),
+        cwd: first_dir([cwd, session.cwd.clone()]),
         cols: 100,
         rows: 30,
         worktree_task: None,
@@ -15263,13 +15370,15 @@ fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
             session_exited(&handle, id)
         }) {
         Ok(fresh) => {
-            if let Err(e) = state.layout.replace_session(old, fresh.id) {
-                eprintln!("tyba: a aba {old} não trocou de sessão ({e})");
-            }
-            // O handle morto (se houver) sai do pool junto com a sessão.
-            state.sessions.dispose(&state.pty_pool, old);
+            let swapped = swap_or_discard(
+                || state.layout.replace_session(old, fresh.id).map(|_| ()),
+                // O handle morto (se houver) sai do pool junto com a sessão.
+                || state.sessions.dispose(&state.pty_pool, old),
+                // Sem pane, o shell novo ficaria vivo e órfão.
+                || state.sessions.dispose(&state.pty_pool, fresh.id),
+            );
             emit_layout(app, &state);
-            true
+            swapped
         }
         Err(e) => {
             eprintln!("tyba: shell novo na aba {old} não abriu: {e}");
@@ -16524,6 +16633,10 @@ pub fn run() {
             test_notification,
             set_notification_deny_label,
             notification_permission,
+            permissions_status,
+            permissions_open,
+            permissions_request,
+            permissions_reopen_stale,
             list_approved_configs,
             splash::splash_done,
         ])
@@ -17147,6 +17260,43 @@ mod tests {
         let fallback = Some(std::path::PathBuf::from("/repo/root"));
         assert_eq!(inherited_shell_cwd(fallback.clone(), None), fallback);
         assert_eq!(inherited_shell_cwd(None, None), None);
+    }
+
+    /// Reabrir (Permissões do Mac): a pasta do processo, se existe; senão a
+    /// da sessão, se existe; senão nenhuma ($HOME). Cada uma conferida sozinha.
+    #[test]
+    fn reopen_cwd_falls_back_one_existing_dir_at_a_time() {
+        let live = tempfile::tempdir().unwrap();
+        let saved = tempfile::tempdir().unwrap();
+        let gone = live.path().join("gone");
+        let p = |d: &std::path::Path| Some(d.to_path_buf());
+        assert_eq!(first_dir([p(live.path()), p(saved.path())]), p(live.path()));
+        assert_eq!(first_dir([p(&gone), p(saved.path())]), p(saved.path()));
+        assert_eq!(first_dir([None, p(saved.path())]), p(saved.path()));
+        assert_eq!(first_dir([p(&gone), None]), None);
+        assert_eq!(first_dir([None, p(&gone)]), None);
+    }
+
+    /// Sem troca no layout, a sessão nova sai e a velha fica.
+    #[test]
+    fn failed_swap_discards_the_fresh_session_not_the_old() {
+        let disposed = std::cell::RefCell::new(Vec::new());
+        let ok = swap_or_discard(
+            || Err::<(), _>("sem pane"),
+            || disposed.borrow_mut().push("old"),
+            || disposed.borrow_mut().push("fresh"),
+        );
+        assert!(!ok);
+        assert_eq!(*disposed.borrow(), vec!["fresh"]);
+
+        disposed.borrow_mut().clear();
+        let ok = swap_or_discard(
+            || Ok::<(), &str>(()),
+            || disposed.borrow_mut().push("old"),
+            || disposed.borrow_mut().push("fresh"),
+        );
+        assert!(ok);
+        assert_eq!(*disposed.borrow(), vec!["old"]);
     }
 
     fn host_form(alias: &str) -> crate::ssh::HostInput {
