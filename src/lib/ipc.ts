@@ -2662,6 +2662,33 @@ export interface TranscriptEntry {
   /** Linhas da saída inteira, antes do teto. */
   output_total?: number | null;
   is_error?: boolean;
+  /** Lista de testes de um Bash que rodou um executor conhecido, montada
+   * pelo core da saída inteira já redigida. */
+  tests?: TestReport | null;
+  /** O Bash roda um executor de testes conhecido (a lista vem no fim). */
+  runs_tests?: boolean;
+}
+
+export interface TestReport {
+  /** `cargo`, `bun`, `vitest`, `jest`, `pytest` ou `go`. */
+  runner: string;
+  total: number;
+  passed: number;
+  failed: number;
+  duration?: string | null;
+  /** Quantos arquivos ou módulos rodaram; 0 quando não se sabe. */
+  groups_total: number;
+  /** Com falha primeiro; arquivo ou módulo, o que o executor der. O de
+   * nome vazio junta as falhas sem arquivo conhecido. */
+  groups: TestGroup[];
+}
+
+export interface TestGroup {
+  name: string;
+  passed?: number | null;
+  total?: number | null;
+  failed: number;
+  failures: { name: string; error?: string | null }[];
 }
 
 /** Cada linha começa com `+`, `-` ou espaço (contexto). */
