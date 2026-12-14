@@ -28,6 +28,7 @@ import type {
   SubagentContext,
   SubagentRun,
   SubagentSnapshot,
+  TestReport,
   TranscriptEntry,
 } from "@/lib/ipc";
 import {
@@ -48,6 +49,7 @@ import {
   stepMatches,
   toolCount,
   toolLabel,
+  testRows,
   testTone,
   visibleLines,
   visibleOutput,
@@ -159,7 +161,16 @@ function useSubagentEntries(sessionId: SessionId, run: SubagentRun | null) {
 type Loaded = ReturnType<typeof useSubagentEntries>;
 
 /** "+ N linhas": abre no lugar o que estava recolhido. */
-function MoreLines({ count, onClick }: { count: number; onClick: () => void }) {
+function MoreLines({
+  count,
+  output = false,
+  onClick,
+}: {
+  count: number;
+  /** Ao lado da lista de testes: "+ N linhas da saída". */
+  output?: boolean;
+  onClick: () => void;
+}) {
   const { t } = useTranslation();
   return (
     <button
@@ -167,8 +178,91 @@ function MoreLines({ count, onClick }: { count: number; onClick: () => void }) {
       onClick={onClick}
       className="mt-0.5 inline-block text-tyba-blue underline decoration-dotted"
     >
-      {t("subagentMoreLines", { count })}
+      {t(output ? "subagentOutputMore" : "subagentMoreLines", { count })}
     </button>
+  );
+}
+
+/** Cargo e go agrupam por módulo; os outros, por arquivo. */
+const BY_MODULE = new Set(["cargo", "go"]);
+
+/** A lista ✓/✗ de um comando de teste que terminou (quadro
+ * `TestesNoSubagente.html`): falhas em cima e abertas, verdes recolhidos. */
+function TestList({ report }: { report: TestReport }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const unit = BY_MODULE.has(report.runner) ? "Modules" : "Files";
+  const { failing, greenShown, greenHidden } = testRows(report, open);
+  const count = (g: TestReport["groups"][number]) =>
+    g.total != null ? `${g.passed ?? g.total - g.failed}/${g.total}` : null;
+  return (
+    <div className="my-1.5 whitespace-normal break-normal rounded-[8px] bg-tyba-text/[.04] px-2 py-1.5 text-[11.5px]">
+      <div className="flex items-center gap-2.5 text-tyba-text">
+        <span>
+          {/* go sem -v só conta pacotes */}
+          {t(
+            report.runner === "go" && report.groups.every((g) => g.total == null)
+              ? "subagentTestsPackages"
+              : "subagentTestsTotal",
+            { count: report.total },
+          )}
+        </span>
+        <span className="text-tyba-green">✓ {report.passed}</span>
+        {report.failed > 0 && (
+          <span className="text-tyba-red">✗ {report.failed}</span>
+        )}
+        <span className="ml-auto text-tyba-text-faint">
+          {[
+            report.groups_total > 0 &&
+              t(`subagentTests${unit}`, { count: report.groups_total }),
+            report.duration,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </span>
+      </div>
+      {failing.map((g) => (
+        <div key={g.name}>
+          {/* Falha sem arquivo conhecido (saída cortada): sem cabeçalho. */}
+          {g.name && (
+            <div className="flex items-center gap-2 pt-[3px] text-tyba-red">
+              <span className="w-3 text-center">✗</span>
+              <span className="min-w-0 flex-1 truncate">{g.name}</span>
+              <span className="text-tyba-text-faint">{count(g)}</span>
+            </div>
+          )}
+          {g.failures.map((f, i) => (
+            <div key={i} className="py-0.5 pl-5 text-tyba-red">
+              ✗ {f.name}
+              {f.error && (
+                <span className="block truncate pl-3 text-tyba-text-faint">
+                  {f.error}
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      ))}
+      {greenShown.map((g) => (
+        <div
+          key={g.name}
+          className="flex items-center gap-2 pt-[3px] text-tyba-text-muted"
+        >
+          <span className="w-3 text-center text-tyba-green">✓</span>
+          <span className="min-w-0 flex-1 truncate">{g.name}</span>
+          <span className="text-tyba-text-faint">{count(g)}</span>
+        </div>
+      ))}
+      {greenHidden > 0 && (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="pt-1 text-tyba-blue underline decoration-dotted"
+        >
+          {t(`subagentTestsGreen${unit}`, { count: greenHidden })}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -224,6 +318,7 @@ function StepBody({
   let hidden = 0;
   let isDiff = false;
   let isTest = false;
+  const tests = !diff && result ? (result.tests ?? null) : null;
   if (diff) {
     isDiff = true;
     head = `+${diff.added} −${diff.removed}`;
@@ -232,7 +327,18 @@ function StepBody({
     hidden = open ? Math.max(0, diff.total - diff.lines.length) : v.hidden;
   } else if (!result) {
     if (!live) return null;
-    head = t("subagentRunning");
+    head = use?.runs_tests ? t("subagentTestsLater") : t("subagentRunning");
+  } else if (tests) {
+    // A lista resume; a saída inteira segue no "+ N linhas da saída", sem
+    // a linha que já está no topo.
+    const all = result.output_lines ?? [];
+    let at = all.length - 1;
+    while (at >= 0 && !all[at].trim()) at--;
+    head = at >= 0 ? all[at] : null;
+    lines = open ? all.filter((_, i) => i !== at) : [];
+    hidden =
+      Math.max(result.output_total ?? all.length, all.length) -
+      (at >= 0 ? 1 : 0);
   } else if (name === "Read" && !result.is_error) {
     head = t("subagentReadLines", { count: result.output_total ?? 0 });
   } else {
@@ -254,6 +360,7 @@ function StepBody({
       <span>⎿</span>
       <div className="min-w-0 whitespace-pre-wrap break-all">
         {head && <span className="block">{head}</span>}
+        {tests && <TestList report={tests} />}
         {isDiff
           ? lines.map((line, i) => (
               <DiffLine
@@ -283,7 +390,11 @@ function StepBody({
               })
             : lines.length > 0 && <span className="block">{lines.join("\n")}</span>}
         {hidden > 0 && !open && (
-          <MoreLines count={hidden} onClick={() => setOpen(true)} />
+          <MoreLines
+            count={hidden}
+            output={!!tests}
+            onClick={() => setOpen(true)}
+          />
         )}
       </div>
     </div>

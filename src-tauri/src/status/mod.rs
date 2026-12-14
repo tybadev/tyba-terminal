@@ -14,6 +14,7 @@ pub mod remote_agent;
 pub mod subagent_completion;
 pub mod subagent_context;
 pub mod subagent_transcript;
+pub mod test_report;
 pub mod transcript;
 
 pub mod auth_scan;

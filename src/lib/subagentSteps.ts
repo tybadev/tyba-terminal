@@ -1,4 +1,4 @@
-import type { TranscriptEntry } from "./ipc";
+import type { TestReport, TranscriptEntry } from "./ipc";
 
 /**
  * O transcript de um subagente em passos, no desenho do Claude: a chamada
@@ -155,6 +155,16 @@ export function visibleOutput(
   }
   const shown = [...results, ...summary];
   return { shown, hidden: Math.max(total, lines.length) - shown.length, test: true };
+}
+
+/** Quais grupos da lista de testes aparecem (quadro `TestesNoSubagente`):
+ * todos os com falha, e dos verdes 3 quando tudo passou ou 1 quando há
+ * falha; aberto, todos. */
+export function testRows(report: TestReport, open: boolean) {
+  const failing = report.groups.filter((g) => g.failed > 0);
+  const green = report.groups.filter((g) => g.failed === 0);
+  const greenShown = open ? green : green.slice(0, failing.length ? 1 : 3);
+  return { failing, greenShown, greenHidden: green.length - greenShown.length };
 }
 
 /** Texto para "Copiar resultado": a última fala do subagente. */
