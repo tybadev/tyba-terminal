@@ -23,6 +23,7 @@ pub mod lsp;
 pub mod menu;
 pub mod notifications;
 pub mod orbit;
+pub mod permissions;
 pub mod profile;
 pub mod pty;
 pub mod quit;
@@ -9927,6 +9928,66 @@ async fn notification_permission() -> Option<notifications::permission::NotifyPe
         .flatten()
 }
 
+/// "Permissões do Mac": o estado de cada uma, o aviso de assinatura local e
+/// os panes abertos antes do acesso total ao disco. Vazio fora do macOS.
+#[tauri::command]
+async fn permissions_status(app: AppHandle) -> Result<permissions::PermissionsReport, String> {
+    off_main(app, |_, state| {
+        permissions::status(&state.sessions.live_local_spawns())
+    })
+    .await
+}
+
+/// Abre o painel dos Ajustes da permissão (URL fixa por id).
+#[tauri::command]
+async fn permissions_open(id: permissions::PermissionId) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || permissions::open(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// O pedido nativo do macOS (só microfone e notificações). Espera a resposta
+/// do dono e devolve o estado depois dela.
+#[tauri::command]
+async fn permissions_request(
+    id: permissions::PermissionId,
+) -> Result<permissions::PermissionState, String> {
+    tauri::async_runtime::spawn_blocking(move || permissions::request(id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// "Reabrir os N panes" (Permissões do Mac): cada pane aberto antes do
+/// acesso total ao disco é morto (o grupo inteiro, pelo `dispose` de sempre) e
+/// vira um shell novo na mesma pasta e no mesmo lugar do layout. O pane com
+/// agente na frente fica e é contado.
+#[tauri::command]
+async fn permissions_reopen_stale(app: AppHandle) -> Result<permissions::ReopenReport, String> {
+    off_main(app, |app, state| {
+        let stale = permissions::stale_now(&state.sessions.live_local_spawns());
+        let panes = stale.into_iter().filter_map(|id| {
+            let s = state.sessions.get(id)?;
+            Some((id, s.has_foreground_agent()))
+        });
+        let (reopen, skipped_agents) = permissions::split_reopen(panes);
+        let mut reopened = 0;
+        for id in reopen {
+            let cwd = state
+                .pty_pool
+                .shown_cwd(id)
+                .map(|shown| std::path::PathBuf::from(shown.cwd));
+            if reopen_tab_shell_in(app, id, cwd) {
+                reopened += 1;
+            }
+        }
+        permissions::ReopenReport {
+            reopened,
+            skipped_agents,
+        }
+    })
+    .await
+}
+
 /// Um `.tyba/config.toml` aprovado, para "Ver aprovados" (Segurança).
 /// `current`: o arquivo de hoje é o mesmo que foi aprovado (mudou, vale de
 /// novo só depois de outra aprovação).
@@ -15232,6 +15293,12 @@ const PREVIOUS_CHANGED_EVENT: &str = "daemon://previous-changed";
 /// pane (como o boot faria). Aba de agente fica como as mortas de sempre
 /// (o "Retomar conversa" dela já não abre um segundo). Devolve se reabriu.
 fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
+    reopen_tab_shell_in(app, old, None)
+}
+
+/// [`reopen_tab_shell`] numa pasta dada (a que o pane mostra agora); sem
+/// ela, a da sessão.
+fn reopen_tab_shell_in(app: &AppHandle, old: SessionId, cwd: Option<std::path::PathBuf>) -> bool {
     let state = app.state::<AppState>();
     let Some(session) = state.sessions.get(old) else {
         return false;
@@ -15243,7 +15310,9 @@ fn reopen_tab_shell(app: &AppHandle, old: SessionId) -> bool {
     let opts = CreateSessionOpts {
         kind: SessionKind::Shell,
         title: Some(session.title.clone()),
-        cwd: session.cwd.clone().filter(|cwd| cwd.is_dir()),
+        cwd: cwd
+            .or_else(|| session.cwd.clone())
+            .filter(|cwd| cwd.is_dir()),
         cols: 100,
         rows: 30,
         worktree_task: None,
@@ -16524,6 +16593,10 @@ pub fn run() {
             test_notification,
             set_notification_deny_label,
             notification_permission,
+            permissions_status,
+            permissions_open,
+            permissions_request,
+            permissions_reopen_stale,
             list_approved_configs,
             splash::splash_done,
         ])
