@@ -1,0 +1,52 @@
+import { describe, expect, it } from "bun:test";
+
+import type { PermissionHelperView } from "./ipc";
+import { helperFooter, movedEnough, returnBar } from "./permissionHelper";
+
+const view = (over: Partial<PermissionHelperView> = {}): PermissionHelperView => ({
+  id: "full_disk_access",
+  readable: true,
+  granted: false,
+  return_in: null,
+  stale_panes: 0,
+  settings_side: "left",
+  ...over,
+});
+
+describe("helperFooter", () => {
+  it("espera o macOS quando ele informa o estado", () => {
+    expect(helperFooter(view())).toBe("waiting");
+  });
+
+  it("pede 'Já liguei' quando o macOS não informa", () => {
+    expect(helperFooter(view({ id: "developer_tools", readable: false }))).toBe("manual");
+  });
+
+  it("conta até voltar depois da confirmação, e para no 'Ficar aqui'", () => {
+    expect(helperFooter(view({ granted: true, return_in: 3 }))).toBe("counting");
+    expect(helperFooter(view({ granted: true, return_in: null }))).toBe("staying");
+  });
+});
+
+describe("returnBar", () => {
+  it("começa onde a contagem está e enche só no fim dela", () => {
+    expect(returnBar(3)).toEqual({ from: 0, seconds: 3 });
+    expect(returnBar(2).from).toBeCloseTo(1 / 3);
+    expect(returnBar(2).seconds).toBe(2);
+    expect(returnBar(1).from).toBeCloseTo(2 / 3);
+    expect(returnBar(1).seconds).toBe(1);
+  });
+
+  it("nunca sai dos limites", () => {
+    expect(returnBar(0)).toEqual({ from: 1, seconds: 0 });
+    expect(returnBar(9)).toEqual({ from: 0, seconds: 3 });
+  });
+});
+
+describe("movedEnough", () => {
+  it("só vira arraste depois de alguns pontos", () => {
+    expect(movedEnough({ x: 10, y: 10 }, { x: 12, y: 11 })).toBe(false);
+    expect(movedEnough({ x: 10, y: 10 }, { x: 14, y: 10 })).toBe(true);
+    expect(movedEnough({ x: 10, y: 10 }, { x: 7, y: 7 })).toBe(true);
+  });
+});

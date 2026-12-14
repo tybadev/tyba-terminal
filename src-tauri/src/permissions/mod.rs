@@ -5,6 +5,9 @@
 //! Só leitura do sistema: nenhuma leitura dispara pedido. O que o macOS não
 //! informa fica `Unknown`, nunca chutado. Fora do macOS o relatório é vazio.
 
+pub mod helper;
+#[cfg(target_os = "macos")]
+mod helper_macos;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -396,6 +399,25 @@ pub fn status(
     let (states, local) = (Vec::new(), false);
     let mut slot = FULL_DISK.lock().unwrap_or_else(|e| e.into_inner());
     report_from(states, local, &mut slot, data_dir, now, spawns)
+}
+
+/// Só esta permissão, para a releitura a cada segundo da janelinha
+/// ([`helper`]): a do disco também é anotada, e os panes velhos saem dela.
+pub fn status_of(
+    id: PermissionId,
+    spawns: &[(SessionId, Option<Instant>)],
+    data_dir: Option<&Path>,
+) -> PermissionsReport {
+    let now = Instant::now();
+    #[cfg(target_os = "macos")]
+    let states = vec![(id, macos::read(id))];
+    #[cfg(not(target_os = "macos"))]
+    let states = {
+        let _ = id;
+        Vec::new()
+    };
+    let mut slot = FULL_DISK.lock().unwrap_or_else(|e| e.into_inner());
+    report_from(states, false, &mut slot, data_dir, now, spawns)
 }
 
 /// Abre o painel dos Ajustes desta permissão.
