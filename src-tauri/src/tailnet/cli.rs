@@ -285,6 +285,8 @@ struct Found {
     id: uuid::Uuid,
     rows: u16,
     cols: u16,
+    /// O processo do pane já saiu lá (o PTY segue listado até o kill).
+    exited: bool,
 }
 
 /// Conecta, lê a lista de lá e acha o pane, tudo no prazo do `-S`. A dica
@@ -308,6 +310,7 @@ fn find_pane(
             .and_then(|id| ptys.iter().find(|p| p.id == id))
             .ok_or("the pane has no live terminal")?;
         Ok(Ok(Found {
+            exited: pty.exited.is_some(),
             id: pty.id,
             rows: pty.rows,
             cols: pty.cols,
@@ -375,6 +378,8 @@ pub fn capture_on(
         id,
         rows,
         cols,
+        // O anel de um pane que já saiu ainda se lê (a tela que ficou).
+        exited: _,
     } = found;
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
@@ -382,7 +387,7 @@ pub fn capture_on(
         .spawn(move || {
             let mut ring = Vec::new();
             let r = client.observe(id, &mut |seen| {
-                if let Seen::Ring(bytes) = seen {
+                if let Seen::Ring { bytes, .. } = seen {
                     ring = bytes.to_vec();
                 }
                 false
@@ -454,7 +459,8 @@ impl Marks {
 /// `capture -S`, aberto até o comando de lá fechar. Quem diz o ciclo são os
 /// marcadores OSC 133 do anel e da saída ao vivo ([`Marks`]); sem nenhum no
 /// anel, não há como saber (shell sem integração, ou o comando empurrou os
-/// marcadores para fora do anel) e o pedido é recusado, como o local.
+/// marcadores para fora do anel) e o pedido é recusado, como o local. Pane
+/// cujo shell já saiu também, como o local.
 pub fn wait_on(
     connector: Connector,
     host: HostRef,
@@ -462,15 +468,22 @@ pub fn wait_on(
     connected: &dyn Fn() -> bool,
 ) -> ControlResponse {
     let Found {
-        client, pane, id, ..
+        client,
+        pane,
+        id,
+        exited,
+        ..
     } = match find_pane(connector, &host, request) {
         Ok(f) => f,
         Err(r) => return r,
     };
+    if exited {
+        return ControlResponse::error(EXIT_FAILURE, NO_TERMINAL);
+    }
     let deadline = request
         .timeout_ms
         .map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
-    match wait_for(&client, id, deadline, connected) {
+    match wait_for(client, id, deadline, connected) {
         Ok((exit_code, waited)) => to_response(&WaitResult {
             pane,
             exit_code,
@@ -482,7 +495,7 @@ pub fn wait_on(
             format!("the command in pane {pane} is still running; --for timed out"),
         ),
         Err(WaitEnd::Fail(message)) => ControlResponse::error(EXIT_FAILURE, message),
-        Err(WaitEnd::Lost(e)) => read_failure(&host, ReadFailure::Refused(e)),
+        Err(WaitEnd::Lost(e)) => read_failure(&host, ReadFailure::Unreachable(e)),
     }
 }
 
@@ -491,56 +504,105 @@ pub enum WaitEnd {
     Timeout,
     /// A mensagem da CLI (fixa, nada do outro lado).
     Fail(&'static str),
-    /// A conexão com o aparelho falhou.
+    /// A conexão com o aparelho falhou (ou não respondeu no prazo).
     Lost(String),
 }
 
+/// De quanto em quanto tempo o [`wait_for`] confere quem chamou e o prazo,
+/// venha saída ou não.
+const WAIT_TICK: Duration = Duration::from_millis(250);
+
 /// O ciclo do [`wait_on`]: `(exit_code, waited)` como o `WaitResult`.
+///
+/// O `observe` roda numa thread; esta confere a cada [`WAIT_TICK`] o
+/// `--for` e se quem chamou ainda está lá, chegue saída ou não (gate da
+/// S6b: um pane que imprime sem parar nunca deixava o prazo vencer). O
+/// anel tem de chegar em [`LISTING_DEADLINE`] (ou no `--for`, se antes):
+/// senão é "não alcançou". Quem desiste daqui manda a thread parar no
+/// próximo pedaço; a conexão fecha quando ela acaba.
 pub fn wait_for(
-    client: &DaemonClient,
+    client: Arc<DaemonClient>,
     id: uuid::Uuid,
     deadline: Option<std::time::Instant>,
     connected: &dyn Fn() -> bool,
 ) -> Result<(Option<i32>, bool), WaitEnd> {
-    let mut parser = OscParser::new();
-    let mut marks = Marks::default();
-    let mut outcome: Option<Result<(Option<i32>, bool), WaitEnd>> = None;
-    let observed = client.observe(id, &mut |seen| {
-        match seen {
-            Seen::Ring(bytes) => {
-                marks.feed(&mut parser, bytes);
-                // O que fechou no anel é passado.
-                marks.ended = None;
-                if !marks.seen {
-                    outcome = Some(Err(WaitEnd::Fail(NO_MARKS)));
-                } else if !marks.running {
-                    outcome = Some(Ok((marks.last_exit, false)));
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    let stop = Arc::new(AtomicBool::new(false));
+    let attached = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (worker_stop, worker_attached) = (Arc::clone(&stop), Arc::clone(&attached));
+    let spawned = std::thread::Builder::new()
+        .name("tyba-cli-tailnet-wait".into())
+        .spawn(move || {
+            let mut parser = OscParser::new();
+            let mut marks = Marks::default();
+            let mut outcome: Option<Result<(Option<i32>, bool), WaitEnd>> = None;
+            let observed = client.observe(id, &mut |seen| {
+                match seen {
+                    Seen::Ring { exited: true, .. } => {
+                        outcome = Some(Err(WaitEnd::Fail(NO_TERMINAL)));
+                    }
+                    Seen::Ring { bytes, .. } => {
+                        worker_attached.store(true, Ordering::SeqCst);
+                        marks.feed(&mut parser, bytes);
+                        // O que fechou no anel é passado.
+                        marks.ended = None;
+                        if !marks.seen {
+                            outcome = Some(Err(WaitEnd::Fail(NO_MARKS)));
+                        } else if !marks.running {
+                            outcome = Some(Ok((marks.last_exit, false)));
+                        }
+                    }
+                    Seen::Output(bytes) => {
+                        marks.feed(&mut parser, bytes);
+                        if let Some(code) = marks.ended {
+                            outcome = Some(Ok((Some(code), true)));
+                        }
+                    }
+                    Seen::Exit(_) => outcome = Some(Err(WaitEnd::Fail(CLOSED_FIRST))),
+                    Seen::Tick => {}
                 }
-            }
-            Seen::Output(bytes) => {
-                marks.feed(&mut parser, bytes);
-                if let Some(code) = marks.ended {
-                    outcome = Some(Ok((Some(code), true)));
-                }
-            }
-            Seen::Exit(_) => outcome = Some(Err(WaitEnd::Fail(CLOSED_FIRST))),
-            Seen::Tick => {
-                if !connected() {
-                    outcome = Some(Err(WaitEnd::Fail("the caller stopped waiting")));
-                } else if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                    outcome = Some(Err(WaitEnd::Timeout));
-                }
-            }
+                outcome.is_none() && !worker_stop.load(Ordering::SeqCst)
+            });
+            let r = match (outcome, observed) {
+                (Some(r), _) => r,
+                (None, Err(e)) => Err(WaitEnd::Lost(e)),
+                (None, Ok(())) => Err(WaitEnd::Fail(CLOSED_FIRST)),
+            };
+            let _ = tx.send(r);
+        });
+    if spawned.is_err() {
+        return Err(WaitEnd::Lost("no thread".into()));
+    }
+    let attach_by = std::time::Instant::now() + LISTING_DEADLINE;
+    let give_up = |end: WaitEnd| {
+        stop.store(true, Ordering::SeqCst);
+        Err(end)
+    };
+    loop {
+        match rx.recv_timeout(WAIT_TICK) {
+            Ok(r) => return r,
+            Err(RecvTimeoutError::Disconnected) => return give_up(WaitEnd::Fail(CLOSED_FIRST)),
+            Err(RecvTimeoutError::Timeout) => {}
         }
-        outcome.is_none()
-    });
-    match (outcome, observed) {
-        (Some(r), _) => r,
-        (None, Err(e)) => Err(WaitEnd::Lost(e)),
-        (None, Ok(())) => Err(WaitEnd::Fail(CLOSED_FIRST)),
+        let now = std::time::Instant::now();
+        if !connected() {
+            return give_up(WaitEnd::Fail("the caller stopped waiting"));
+        }
+        if deadline.is_some_and(|d| now >= d) {
+            return give_up(WaitEnd::Timeout);
+        }
+        if !attached.load(Ordering::SeqCst) && now >= attach_by {
+            return give_up(WaitEnd::Lost(format!(
+                "no answer in {} s",
+                LISTING_DEADLINE.as_secs()
+            )));
+        }
     }
 }
 
+const NO_TERMINAL: &str = "the pane has no live terminal";
 const NO_MARKS: &str = "cannot tell when the command ends: the pane shows no TYBA shell integration in its recent output (bash and zsh only)";
 const CLOSED_FIRST: &str = "the terminal closed before the command finished";
 
@@ -604,12 +666,46 @@ pub fn events(
     stream_events(
         host,
         listing,
-        || remote_listing(&client),
+        || reread(&client, LISTING_DEADLINE, alive),
         REMOTE_EVENTS_POLL,
         emit,
         alive,
     );
     Ok(())
+}
+
+/// Uma releitura do [`events`] numa thread, no prazo do `-S` (os prazos do
+/// cliente remoto passam de 20 s por pedido) e olhando `alive` enquanto
+/// espera: quem chamou e saiu solta a vaga logo (gate da S6b).
+fn reread(
+    client: &Arc<DaemonClient>,
+    deadline: Duration,
+    alive: &dyn Fn() -> bool,
+) -> Result<Listing, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let client = Arc::clone(client);
+    std::thread::Builder::new()
+        .name("tyba-cli-tailnet-events".into())
+        .spawn(move || {
+            let _ = tx.send(remote_listing(&client));
+        })
+        .map_err(|e| e.to_string())?;
+    let until = std::time::Instant::now() + deadline;
+    loop {
+        match rx.recv_timeout(WAIT_TICK) {
+            Ok(r) => return r,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("the reread stopped".into())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if !alive() {
+            return Err("the caller left".into());
+        }
+        if std::time::Instant::now() >= until {
+            return Err(format!("no answer in {} s", deadline.as_secs()));
+        }
+    }
 }
 
 /// O fluxo do [`events`], com a releitura em `read` (o teste a troca).
@@ -652,6 +748,8 @@ pub fn stream_events(
         }
         let fresh = match read() {
             Ok(l) => l,
+            // Quem chamou saiu durante a releitura: nada a avisar.
+            Err(_) if !alive() => return,
             Err(_) => {
                 let _ = emit(Pending {
                     kind: "closed",
@@ -661,6 +759,9 @@ pub fn stream_events(
                 return;
             }
         };
+        if !alive() {
+            return;
+        }
         if fresh == current {
             continue;
         }
@@ -913,6 +1014,15 @@ mod tests {
         live: Vec<Vec<u8>>,
         exit: Option<Option<i32>>,
         seen: Arc<std::sync::Mutex<Vec<tyba_ptyd::protocol::Request>>>,
+        /// O processo do PTY já saiu (no `List` e no `Attached`).
+        dead: bool,
+        /// Tamanho que o `List` diz.
+        size: (u16, u16),
+        /// O `Attach` é recusado (o portão de lá falhou).
+        refuse_attach: bool,
+        /// Ligado: `List`, `RegistryGet` e `Attach` ficam sem resposta
+        /// (aparelho que parou de responder).
+        mute: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Device {
@@ -923,6 +1033,10 @@ mod tests {
                 live: Vec::new(),
                 exit: None,
                 seen: Arc::default(),
+                dead: false,
+                size: (4, 20),
+                refuse_attach: false,
+                mute: Arc::default(),
             }
         }
 
@@ -961,16 +1075,31 @@ mod tests {
                 let mut input = std::io::BufReader::new(theirs);
                 while let Ok(Some(f)) = read_frame::<Request>(&mut input) {
                     me.seen.lock().unwrap().push(f.header.clone());
+                    let muted = me.mute.load(std::sync::atomic::Ordering::SeqCst);
+                    let dead = me.dead.then_some(Some(0));
                     let frames = match f.header {
+                        Request::List { .. }
+                        | Request::RegistryGet { .. }
+                        | Request::Attach { .. }
+                            if muted =>
+                        {
+                            continue
+                        }
+                        Request::Attach { seq, .. } if me.refuse_attach => {
+                            vec![Frame::new(Reply::Error {
+                                seq,
+                                message: "portão fora".into(),
+                            })]
+                        }
                         Request::Hello { v } => vec![Frame::new(Reply::HelloOk { v, pid: 1 })],
                         Request::List { seq } => vec![Frame::new(Reply::Ptys {
                             seq,
                             ptys: vec![PtyInfo {
                                 id: me.pty,
                                 pid: None,
-                                cols: 20,
-                                rows: 4,
-                                exited: None,
+                                cols: me.size.1,
+                                rows: me.size.0,
+                                exited: dead,
                                 meta: None,
                                 sweep: Sweep::Never,
                                 attached: true,
@@ -992,7 +1121,7 @@ mod tests {
                                 Reply::Attached {
                                     seq,
                                     id,
-                                    exited: None,
+                                    exited: dead,
                                     seen: 0,
                                     lost: 0,
                                     start: Some(0),
@@ -1172,10 +1301,8 @@ mod tests {
         device: &Device,
         timeout: Option<Duration>,
     ) -> Result<(Option<i32>, bool), WaitEnd> {
-        let client = DaemonClient::connect_via(device.connector(), Duration::from_secs(5)).unwrap();
-        client.list().unwrap();
         wait_for(
-            &client,
+            connected_client(device),
             device.pty,
             timeout.map(|t| std::time::Instant::now() + t),
             &|| true,
@@ -1217,13 +1344,121 @@ mod tests {
         assert_read_only(&slow);
     }
 
-    #[test]
-    fn wait_stops_when_the_caller_leaves() {
-        let device = Device::new(b"\x1b]133;C\x07x");
+    /// Um pane rodando que imprime sem parar (um pedaço a cada 20 ms por
+    /// 4 s): nunca fica 250 ms sem saída.
+    fn noisy() -> Device {
+        let mut d = Device::new(b"\x1b]133;A\x07$ \x1b]133;C\x07");
+        d.live = vec![b"tick\r\n".to_vec(); 200];
+        d
+    }
+
+    fn connected_client(device: &Device) -> Arc<DaemonClient> {
         let client = DaemonClient::connect_via(device.connector(), Duration::from_secs(5)).unwrap();
         client.list().unwrap();
-        let r = wait_for(&client, device.pty, None, &|| false);
+        client
+    }
+
+    /// Gate da S6b: quem chamou e saiu é visto mesmo com saída contínua.
+    #[test]
+    fn wait_stops_when_the_caller_leaves() {
+        let device = noisy();
+        let started = std::time::Instant::now();
+        let r = wait_for(connected_client(&device), device.pty, None, &|| false);
         assert_eq!(r, Err(WaitEnd::Fail("the caller stopped waiting")));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Gate da S6b: o `--for` vence mesmo com saída contínua.
+    #[test]
+    fn wait_times_out_while_the_pane_keeps_printing() {
+        let device = noisy();
+        let started = std::time::Instant::now();
+        let r = wait_now(&device, Some(Duration::from_millis(300)));
+        assert_eq!(r, Err(WaitEnd::Timeout));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Gate da S6b: o `Attach` que não responde não prende além do `--for`
+    /// (antes, 20 s do prazo do cliente remoto).
+    #[test]
+    fn wait_gives_up_on_an_attach_that_never_answers() {
+        let device = Device::new(b"\x1b]133;C\x07");
+        let client = connected_client(&device);
+        device.mute.store(true, std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let r = wait_for(
+            client,
+            device.pty,
+            Some(std::time::Instant::now() + Duration::from_millis(300)),
+            &|| true,
+        );
+        assert_eq!(r, Err(WaitEnd::Timeout));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Gate da S6b: pane cujo shell já saiu é recusado como no local, pela
+    /// lista e (se saiu entre a lista e o `Attach`) pelo anel.
+    #[test]
+    fn wait_refuses_a_pane_whose_shell_exited() {
+        let mut device = Device::new(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        device.dead = true;
+        let r = wait_on(device.connector(), host(), &request("wait", "1"), &|| true);
+        assert_eq!(r.error.as_deref(), Some(NO_TERMINAL), "{r:?}");
+        assert_eq!(r.code, Some(EXIT_FAILURE));
+        assert_eq!(wait_now(&device, None), Err(WaitEnd::Fail(NO_TERMINAL)));
+    }
+
+    /// Gate da S6b: o aparelho que falha no meio do `wait -S` diz "could
+    /// not reach", como os outros `-S`.
+    #[test]
+    fn wait_on_a_device_that_fails_says_could_not_reach() {
+        let mut device = Device::new(b"\x1b]133;C\x07");
+        device.refuse_attach = true;
+        let r = wait_on(device.connector(), host(), &request("wait", "1"), &|| true);
+        let error = r.error.unwrap();
+        assert!(error.starts_with("could not reach tyba-a1b2c3"), "{error}");
+    }
+
+    /// Gate da S6b: a releitura do `events -S` tem prazo e larga quando quem
+    /// chamou sai (antes, até 20 s + 20 s sem olhar).
+    #[test]
+    fn an_events_reread_has_a_deadline_and_sees_the_caller_leave() {
+        let device = Device::new(b"x");
+        let client = connected_client(&device);
+        assert!(reread(&client, Duration::from_secs(5), &|| true).is_ok());
+        device.mute.store(true, std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        assert!(reread(&client, Duration::from_millis(300), &|| true).is_err());
+        assert!(reread(&client, Duration::from_secs(8), &|| false).is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Gate da S6b: o tamanho que o par diz fica no teto (65535×65535
+    /// alocaria ~137 GB no vt100).
+    #[test]
+    fn capture_caps_the_size_the_peer_claims() {
+        let mut device = Device::new(b"$ ls\r\n");
+        device.size = (u16::MAX, u16::MAX);
+        let r = capture_on(device.connector(), host(), &request("capture", "1"));
+        let result: CaptureResult = serde_json::from_value(json(&r)).unwrap();
+        assert_eq!(result.lines[0], "$ ls");
+        assert!(result.lines.len() <= usize::from(crate::pty::MAX_PEER_ROWS));
     }
 
     /// `events -S`: o `snapshot` leva o aparelho; cada releitura que muda

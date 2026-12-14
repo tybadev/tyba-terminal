@@ -597,8 +597,9 @@ pub(crate) fn foreign_label(label: Option<String>) -> Option<String> {
 /// O que [`DaemonClient::observe`] entrega a quem olha.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Seen<'a> {
-    /// O anel do PTY (a resposta do `Attach`).
-    Ring(&'a [u8]),
+    /// O anel do PTY (a resposta do `Attach`). `exited`: o processo já
+    /// tinha saído (o `Exit` vem logo depois).
+    Ring { bytes: &'a [u8], exited: bool },
     /// Saída nova.
     Output(&'a [u8]),
     /// O processo saiu (`None`: sem código).
@@ -1418,7 +1419,10 @@ impl DaemonClient {
         };
         // Já tinha saído: o daemon não liga ninguém (nada a desligar).
         if let Some(code) = exited {
-            if see(Seen::Ring(&ring)) {
+            if see(Seen::Ring {
+                bytes: &ring,
+                exited: true,
+            }) {
                 see(Seen::Exit(code));
             }
             return Ok(());
@@ -1439,7 +1443,10 @@ impl DaemonClient {
             })
             .map_err(|e| e.to_string())?;
         let mut result = Ok(());
-        if see(Seen::Ring(&ring)) {
+        if see(Seen::Ring {
+            bytes: &ring,
+            exited: false,
+        }) {
             loop {
                 match rx.recv_timeout(OBSERVE_TICK) {
                     Ok(Frame {

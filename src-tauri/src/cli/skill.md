@@ -68,7 +68,8 @@ read-only (`"source": "host"` and `"host": {"id", "name"}`, the device that
 answered, in the JSON; panes have no label or agent, kind `unknown`).
 `tyba capture <pane> -S <device>`, `tyba wait <pane> -S <device>` and
 `tyba events -S <device>` read a pane or the changes over there the same way
-(read-only: `run` and `send` never cross the tailnet). `-S` needs TYBA open on
+(read-only: `run` and `send` never cross the tailnet). `events -S` has no agent
+state and rereads the other device every 2 s. `-S` needs TYBA open on
 both.
 
 ## Follow changes
