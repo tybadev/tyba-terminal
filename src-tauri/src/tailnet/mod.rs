@@ -90,6 +90,9 @@ struct Shared {
     serving: Mutex<Serving>,
     on_change: OnChange,
     stopping: std::sync::atomic::AtomicBool,
+    /// "Sair do tailnet" em curso: o auxiliar sai sozinho depois do
+    /// `logout`, e essa saída não é queda (nada de `Failed`).
+    logging_out: std::sync::atomic::AtomicBool,
     wake: std::sync::Condvar,
     wake_lock: Mutex<()>,
     /// O canal do auxiliar atual, para o `stop` fechar e acordar quem espera
@@ -116,6 +119,12 @@ impl Shared {
     #[cfg(unix)]
     fn stopping(&self) -> bool {
         self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Parando ou saindo do tailnet: erro do canal não vira `Failed`.
+    #[cfg(unix)]
+    fn quiet(&self) -> bool {
+        self.stopping() || self.logging_out.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Dorme até `d` ou até o `stop`.
@@ -156,6 +165,10 @@ const POLL: std::time::Duration = std::time::Duration::from_secs(1);
 #[cfg(unix)]
 const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// O auxiliar dá 15 s ao `Logout` no coordenador; folga para o canal.
+#[cfg(unix)]
+const LOGOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 impl Node {
     /// Liga o nó numa thread própria. Com a flag desligada não faz nada.
     pub fn start(opts: Options, on_change: impl Fn(&NodeState) + Send + Sync + 'static) -> Node {
@@ -191,6 +204,7 @@ impl Node {
             serving: Mutex::new(Serving::No),
             on_change,
             stopping: Default::default(),
+            logging_out: Default::default(),
             wake: Default::default(),
             wake_lock: Mutex::new(()),
             #[cfg(unix)]
@@ -284,6 +298,35 @@ impl Node {
             Err(client::CallError::TooLarge) => Err("too_large".into()),
             Err(client::CallError::Closed) => Err("closed".into()),
         }
+    }
+
+    /// "Sair do tailnet" (T7): pede o `Logout` ao coordenador e para o nó. O
+    /// auxiliar sai sozinho depois do `logout` (essa saída não é queda). O
+    /// erro do pedido volta, mas o nó para de qualquer jeito; apagar a
+    /// pasta do nó é de quem chama ([`statedir::wipe`]), depois do `stop`.
+    #[cfg(unix)]
+    pub fn logout(&self) -> Result<(), String> {
+        self.shared
+            .logging_out
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let channel = self
+            .shared
+            .channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let r = match channel {
+            None => Err("not_running".to_string()),
+            Some(c) => match c.call(proto::request(0, "logout"), LOGOUT_TIMEOUT) {
+                Ok((r, _)) if r.ok => Ok(()),
+                Ok((r, _)) => Err(session::reply_err(&r)),
+                Err(client::CallError::Timeout) => Err("timeout".into()),
+                Err(client::CallError::TooLarge) => Err("too_large".into()),
+                Err(client::CallError::Closed) => Err("closed".into()),
+            },
+        };
+        self.stop();
+        r
     }
 
     /// Derruba o auxiliar e volta a `Off`. Fecha o canal na hora: um pedido
@@ -607,14 +650,14 @@ const STATUS_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200
 fn run(shared: &Shared, open: Opener, hostname: &str, poll: std::time::Duration) {
     let failed = |session: Session, fallback: &str| {
         let reason = session.fail(fallback);
-        if !shared.stopping() {
+        if !shared.quiet() {
             shared.set(NodeState::failed(&reason));
         }
     };
     let session = match open(&|c| shared.register(c)) {
         Ok(s) => s,
         Err(reason) => {
-            if !shared.stopping() {
+            if !shared.quiet() {
                 shared.set(NodeState::failed(&reason));
             }
             return;
@@ -643,7 +686,7 @@ fn run(shared: &Shared, open: Opener, hostname: &str, poll: std::time::Duration)
             return match why {
                 client::Closed::Fatal(w) => {
                     session.stop();
-                    if !shared.stopping() {
+                    if !shared.quiet() {
                         shared.set(NodeState::failed(&session::fatal_reason(w)));
                     }
                 }

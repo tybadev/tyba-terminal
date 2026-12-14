@@ -38,7 +38,7 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -91,6 +91,9 @@ pub struct Status {
     pub serving: Serving,
     /// O nome deste aparelho no tailnet (o que o outro digita para parear).
     pub hostname: Option<String>,
+    /// Em `needsLogin`, este aparelho já esteve no tailnet com este nó (a
+    /// tela diz "login expirado" em vez de "entrar"; T7).
+    pub relogin: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -238,7 +241,8 @@ struct Attempt {
 }
 
 pub struct Service {
-    enabled: bool,
+    /// A flag; muda em runtime pelo `config.toml` ([`Service::set_enabled`], T7).
+    enabled: AtomicBool,
     base: PathBuf,
     deps: Deps,
     sink: Sink,
@@ -269,7 +273,7 @@ impl Service {
         sink: impl Fn(Event) + Send + Sync + 'static,
     ) -> Arc<Service> {
         Arc::new(Service {
-            enabled,
+            enabled: AtomicBool::new(enabled),
             base,
             deps,
             sink: Arc::new(sink),
@@ -288,7 +292,7 @@ impl Service {
     }
 
     fn core(self: &Arc<Self>) -> Result<Arc<Core>, String> {
-        if !self.enabled {
+        if !self.enabled.load(Ordering::SeqCst) {
             return Err("disabled".into());
         }
         if let Some(c) = lock(&self.core).clone() {
@@ -298,14 +302,19 @@ impl Service {
         if let Some(c) = lock(&self.core).clone() {
             return Ok(c);
         }
-        let c = Arc::new(self.open_core()?);
+        let c = Arc::new(self.open_core(None)?);
         *lock(&self.core) = Some(c.clone());
         Ok(c)
     }
 
-    fn open_core(self: &Arc<Self>) -> Result<Core, String> {
+    /// `pairings`: a lista já aberta (a recomeçada de
+    /// [`Service::reset_pairings`]); `None` abre a do disco.
+    fn open_core(self: &Arc<Self>, pairings: Option<Pairings>) -> Result<Core, String> {
         let key = Arc::new((self.deps.key)()?);
-        let pairings = Pairings::open(true, &self.base)?;
+        let pairings = match pairings {
+            Some(p) => p,
+            None => Pairings::open(true, &self.base)?,
+        };
         let account = (self.deps.account)().ok_or("account")?;
         let gate = Gate::new(
             true,
@@ -343,11 +352,17 @@ impl Service {
 
     pub fn status(&self) -> Status {
         let node = self.running_node();
+        let core = lock(&self.core).clone();
+        let state = node.as_ref().map_or(NodeState::Off, |n| n.state());
         Status {
-            enabled: self.enabled,
-            node: node.as_ref().map_or(NodeState::Off, |n| n.state()),
+            enabled: self.enabled.load(Ordering::SeqCst),
+            relogin: matches!(state, NodeState::NeedsLogin { .. })
+                && core
+                    .as_ref()
+                    .is_some_and(|c| c.pairings.bound_node().is_some()),
+            node: state,
             serving: node.as_ref().map_or(Serving::No, |n| n.serving()),
-            hostname: lock(&self.core).as_ref().map(|c| c.hostname.clone()),
+            hostname: core.as_ref().map(|c| c.hostname.clone()),
         }
     }
 
@@ -802,6 +817,9 @@ impl Service {
         Ok(())
     }
 }
+
+#[path = "service_ui.rs"]
+mod ui;
 
 #[cfg(test)]
 #[path = "service_tests.rs"]

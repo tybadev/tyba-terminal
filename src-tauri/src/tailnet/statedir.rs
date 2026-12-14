@@ -125,6 +125,53 @@ pub(super) fn lock_file_waiting(dir: &OwnedFd, name: &str) -> Result<OwnedFd, St
     }
 }
 
+/// "Sair do tailnet" (T7): apaga a identidade do nó — tudo dentro de
+/// `<base>/tailnet/node` menos a trava —, com as conferências de
+/// [`prepare`] e sem seguir link (um link lá dentro é apagado como link,
+/// nunca o que ele aponta). Toma a trava antes: com um nó vivo na pasta,
+/// `busy` e nada se apaga. A próxima subida entra como nó novo.
+pub fn wipe(base: &Path) -> Result<(), String> {
+    let base = std::fs::canonicalize(base).map_err(|_| "state_base".to_string())?;
+    let (fd, _) = walk(&base, true)?;
+    let _lock = lock_file_waiting(&fd, LOCK_FILE)?;
+    clear(&fd, Some(LOCK_FILE), 0)?;
+    let _ = rfs::fsync(&fd);
+    Ok(())
+}
+
+/// Esvazia a pasta `dir` (menos `keep`). Subpasta: abre sem seguir link,
+/// esvazia e remove. Fundura limitada: o `tsnet` só grava arquivos soltos.
+fn clear(dir: &OwnedFd, keep: Option<&str>, depth: u32) -> Result<(), String> {
+    if depth > 4 {
+        return Err("state_dir".into());
+    }
+    let names: Vec<std::ffi::CString> = rfs::Dir::read_from(dir)
+        .map_err(|_| "state_dir".to_string())?
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_owned())
+        .filter(|n| {
+            let b = n.as_bytes();
+            b != b"." && b != b".." && keep.is_none_or(|k| b != k.as_bytes())
+        })
+        .collect();
+    for name in names {
+        match rfs::unlinkat(dir, name.as_c_str(), rfs::AtFlags::empty()) {
+            Ok(()) => {}
+            // Pasta (o Linux diz EISDIR; o macOS, EPERM).
+            Err(rustix::io::Errno::ISDIR | rustix::io::Errno::PERM) => {
+                let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                let sub = rfs::openat(dir, name.as_c_str(), flags, Mode::empty())
+                    .map_err(|_| "state_dir".to_string())?;
+                clear(&sub, None, depth + 1)?;
+                rfs::unlinkat(dir, name.as_c_str(), rfs::AtFlags::REMOVEDIR)
+                    .map_err(|_| "state_dir".to_string())?;
+            }
+            Err(_) => return Err("state_dir".into()),
+        }
+    }
+    Ok(())
+}
+
 fn walk(base: &Path, create: bool) -> Result<(OwnedFd, (u64, u64)), String> {
     walk_in(base, &COMPONENTS, create)
 }
@@ -194,6 +241,37 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// O logout apaga a identidade do nó (arquivos, subpastas e links como
+    /// links), deixa a trava e não toca no que um link aponta; com um nó
+    /// vivo na pasta, `busy` e nada some.
+    #[test]
+    fn wipe_clears_the_node_but_not_what_links_point_to() {
+        let b = base();
+        let node = b.path().join("tailnet/node");
+        {
+            let _dir = prepare(b.path()).unwrap();
+            std::fs::write(node.join("tailscaled.state"), b"synthetic").unwrap();
+            std::fs::create_dir(node.join("sub")).unwrap();
+            std::fs::write(node.join("sub/inner"), b"x").unwrap();
+            let outside = b.path().join("outside");
+            std::fs::write(&outside, b"keep").unwrap();
+            symlink(&outside, node.join("link")).unwrap();
+            assert_eq!(wipe(b.path()).unwrap_err(), "busy", "nó vivo na pasta");
+            assert!(node.join("tailscaled.state").exists());
+        }
+        wipe(b.path()).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&node)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![LOCK_FILE]);
+        assert_eq!(std::fs::read(b.path().join("outside")).unwrap(), b"keep");
+        assert_eq!(mode(&node), 0o700);
+        // Sem pasta ainda: cria a cadeia e não há o que apagar.
+        let fresh = base();
+        wipe(fresh.path()).unwrap();
     }
 
     #[test]

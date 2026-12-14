@@ -659,3 +659,33 @@ fn bind_node_keeps_the_first_and_a_new_node_requires_repairing() {
     assert_eq!(s.bind_node("nNEW"), Ok(false));
     assert_eq!(s.bind_node(""), Err("node_invalid".into()));
 }
+
+// --- T7: o logout solta a lista do nó ------------------------------------------
+
+/// Depois do logout a lista não está presa a nó nenhum (a tela diz "entrar",
+/// não "login expirado"); o nó novo se prende sem "troca", e todos seguem em
+/// `needs_repair`. Logout que não grava deixa a lista presa ao nó antigo, e
+/// o nó novo marca todos pela troca.
+#[test]
+fn logout_unbinds_the_node_and_the_next_node_still_needs_repair() {
+    let b = base();
+    let s = open(b.path());
+    assert_eq!(s.bound_node(), None);
+    s.bind_node("nSELF1").unwrap();
+    assert_eq!(s.bound_node().as_deref(), Some("nSELF1"));
+    s.pair(&key(1), &verified("nPEER")).unwrap();
+
+    break_saves(b.path(), true);
+    assert!(s.logout().is_err());
+    assert_eq!(s.bound_node().as_deref(), Some("nSELF1"), "não gravou");
+    break_saves(b.path(), false);
+
+    s.logout().unwrap();
+    assert_eq!(s.bound_node(), None);
+    drop(s);
+    let s = open(b.path());
+    assert_eq!(s.bound_node(), None, "gravado");
+    assert_eq!(s.bind_node("nSELF2"), Ok(false));
+    assert!(s.list()[0].needs_repair);
+    assert!(!s.authorize(&key(1), &verified("nPEER")));
+}

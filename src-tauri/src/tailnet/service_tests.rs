@@ -150,7 +150,11 @@ where
     let agent_base = b.join("agent");
     std::fs::create_dir_all(&agent_base).unwrap();
     let hooks_dir = b.join("git-hooks");
-    let key = Mutex::new(Some(DeviceKey::generate().unwrap()));
+    // A mesma chave a cada abertura do núcleo (o "Recomeçar lista" abre de
+    // novo), como o Keychain.
+    let mut secret = [0u8; 32];
+    secret[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    secret[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     let deps = Deps {
         start_node: Box::new(move |opts: Options, on_change| {
             let (pid, _) = std::sync::mpsc::channel();
@@ -163,7 +167,7 @@ where
                 FAST,
             )
         }),
-        key: Box::new(move || key.lock().unwrap().take().ok_or("again".into())),
+        key: Box::new(move || Ok(DeviceKey::from_secret(&secret))),
         daemon: Arc::new(move || {
             counted.fetch_add(1, Ordering::SeqCst);
             match &socket {
@@ -889,4 +893,152 @@ fn dial_for_a_device_that_needs_repair_says_so() {
         s.svc.dial_for(&unknown).map(|_| ()),
         Err("not_paired".into())
     );
+}
+
+// --- T7: flag em runtime, logout, recomeçar lista ----------------------------------
+
+/// Desligar a flag no `config.toml` com o nó de pé: o nó para, tudo recusa
+/// com `disabled` e a tela sabe. Ligar de novo não sobe o nó sozinho.
+#[test]
+fn the_flag_off_at_runtime_stops_the_node_and_refuses_everything() {
+    let a = side("nA", None, None);
+    running(&a);
+    a.svc.set_enabled(false);
+    let st = a.svc.status();
+    assert!(!st.enabled);
+    assert_eq!(st.node, NodeState::Off);
+    assert_eq!(a.svc.devices().unwrap_err(), "disabled");
+    assert_eq!(a.svc.start().unwrap_err(), "disabled");
+    assert_eq!(a.svc.pair_open().unwrap_err(), "disabled");
+    assert!(a
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, Event::State(Status { enabled: false, .. }))));
+    a.svc.set_enabled(true);
+    assert!(a.svc.status().enabled);
+    assert_eq!(
+        a.svc.status().node,
+        NodeState::Off,
+        "ligar a flag não sobe o nó"
+    );
+    running(&a);
+}
+
+/// "Sair do tailnet": o nó pede o `logout` e para (sem `Failed`), toda
+/// ponte cai, todos os aparelhos ficam em "parear de novo", a lista se solta
+/// do nó e a identidade do nó some da pasta.
+#[test]
+fn logout_leaves_the_tailnet_wipes_the_node_and_needs_new_pairing() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = asked.clone();
+    let a = side_with(None, Duration::from_secs(10), move || {
+        let seen = seen.clone();
+        let mut base = script("nA", None);
+        move |req: &Value| {
+            if req["op"] == "logout" {
+                seen.fetch_add(1, Ordering::SeqCst);
+                return ok(json!({}));
+            }
+            base(req)
+        }
+    });
+    running(&a);
+    let (pairings, _, _) = a.svc.parts();
+    let peer = check_peer(&self_info("nA"), &whois("nPEER", "tyba-ppp")).unwrap();
+    let peer_key = DeviceKey::generate().unwrap().public();
+    pairings.pair(&peer_key, &peer).unwrap();
+    let node_dir = a._base.path().join("tailnet/node");
+    std::fs::write(node_dir.join("tailscaled.state"), b"synthetic").unwrap();
+    assert_eq!(pairings.bound_node().as_deref(), Some("nA"));
+
+    a.svc.logout().unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let st = a.svc.status();
+    assert_eq!(st.node, NodeState::Off);
+    assert!(!st.relogin);
+    let devices = a.svc.devices().unwrap();
+    assert!(devices[0].needs_repair);
+    assert_eq!(pairings.bound_node(), None);
+    assert!(!node_dir.join("tailscaled.state").exists());
+    let events = a.events.lock().unwrap();
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::State(Status {
+                node: NodeState::Failed { .. },
+                ..
+            })
+        )),
+        "sair não é cair"
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::Devices)));
+}
+
+/// Uma lista estragada recusa tudo (`pairings_corrupt`, nenhum aparelho
+/// entra); "Recomeçar lista" a põe de lado e abre vazia. Com a lista boa,
+/// recomeçar não mexe em nada.
+#[test]
+fn reset_pairings_only_replaces_a_refused_list() {
+    let a = side("nA", None, None);
+    let base = a._base.path().to_path_buf();
+    drop(Pairings::open(true, &base).unwrap());
+    let file = base.join("tailnet/pairing/devices.json");
+    std::fs::write(&file, b"{not json").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(a.svc.devices().unwrap_err(), "pairings_corrupt");
+    assert_eq!(a.svc.start().unwrap_err(), "pairings_corrupt");
+
+    a.svc.reset_pairings().unwrap();
+    assert!(a.svc.devices().unwrap().is_empty());
+    let aside = std::fs::read_dir(base.join("tailnet/pairing"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("devices.json.bad-")
+        })
+        .count();
+    assert_eq!(aside, 1, "o estragado fica guardado ao lado");
+    assert!(a
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, Event::Devices)));
+
+    // Lista boa: nada a recomeçar, nada posto de lado.
+    a.svc.reset_pairings().unwrap();
+    let aside_after = std::fs::read_dir(base.join("tailnet/pairing"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("devices.json.bad-")
+        })
+        .count();
+    assert_eq!(aside_after, 1);
+    running(&a);
+}
+
+/// O nome de um aparelho pareado sai para os lookups de Host; fora da
+/// lista (ou id que não é do tailnet), `None`.
+#[test]
+fn device_name_answers_only_for_paired_devices() {
+    let a = side("nA", None, None);
+    running(&a);
+    let (pairings, _, _) = a.svc.parts();
+    let peer = check_peer(&self_info("nA"), &whois("nPEER", "tyba-ppp")).unwrap();
+    let k = DeviceKey::generate().unwrap().public();
+    pairings.pair(&k, &peer).unwrap();
+    assert_eq!(
+        a.svc.device_name(&device_id(&k)).as_deref(),
+        Some("tyba-ppp")
+    );
+    let other = DeviceKey::generate().unwrap().public();
+    assert_eq!(a.svc.device_name(&device_id(&other)), None);
+    assert_eq!(a.svc.device_name("host-1"), None);
 }
