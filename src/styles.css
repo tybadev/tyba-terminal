@@ -2405,3 +2405,34 @@ html {
 @media (prefers-reduced-motion: reduce) {
   .tyba-hud-dot.is-running::after { animation: none; }
 }
+
+/* Permissões do Mac, a janelinha encostada nos Ajustes (quadro PermissoesMac,
+   M2a): um fantasma do ícone sai dele e desliza para o lado dos Ajustes, em
+   laço. Com "reduzir movimento", só os passos. */
+.tyba-perm-ghost {
+  --tyba-ghost-dx: -220px;
+  animation: tyba-perm-ghost 3.6s cubic-bezier(0.45, 0.05, 0.3, 1) infinite;
+}
+.tyba-perm-ghost[data-side="right"] {
+  --tyba-ghost-dx: 220px;
+}
+@keyframes tyba-perm-ghost {
+  0% { transform: translate(0, 0) scale(1); opacity: 0; }
+  12% { opacity: 0.9; }
+  70% { transform: translate(var(--tyba-ghost-dx), 60px) scale(0.55); opacity: 0.9; }
+  82% { transform: translate(var(--tyba-ghost-dx), 60px) scale(0.45); opacity: 0; }
+  100% { opacity: 0; }
+}
+/* A barra da M2b enche junto com a contagem até voltar ao TYBA. */
+.tyba-perm-return {
+  width: 100%;
+  animation: tyba-perm-return linear both;
+}
+@keyframes tyba-perm-return {
+  from { width: var(--tyba-return-from); }
+  to { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tyba-perm-ghost { animation: none; display: none; }
+  .tyba-perm-return { animation: none; width: var(--tyba-return-from); }
+}

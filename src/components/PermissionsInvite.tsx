@@ -19,10 +19,10 @@ import { toastError } from "@/lib/toast";
 import { useWindowActive } from "@/lib/useWindowActive";
 
 /**
- * O "Ligar" do convite, num ponto só. Hoje abre o painel certo dos Ajustes
- * direto (ou o pedido do próprio macOS, para notificações ainda não pedidas).
- * Quando a janelinha encostada nos Ajustes (F3, quadro M2) existir, é aqui
- * que se troca.
+ * O "Ligar" do convite, num ponto só: abre o painel certo dos Ajustes (ou o
+ * pedido do próprio macOS, para notificações ainda não pedidas). Nas
+ * permissões com lista e "+" o core abre junto a janelinha encostada nos
+ * Ajustes (F3, quadro M2), sem nada a trocar aqui.
  */
 export function enablePermission(item: PermissionItem): Promise<unknown> {
   return permissionAction(item) === "request"
