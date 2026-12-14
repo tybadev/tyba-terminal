@@ -34,6 +34,7 @@ import {
   failureReason,
   pairFailure,
   pairReducer,
+  routePairEvent,
   sasGroups,
   type PairSide,
 } from "../../lib/tailnet";
@@ -127,6 +128,21 @@ function Wait({ children }: { children: React.ReactNode }) {
   );
 }
 
+/** Conexões a mais recusadas na mesma janela (T3 f5), em qualquer passo. */
+function RefusedNote({ codes }: { codes: string[] }) {
+  const { t } = useTranslation();
+  if (codes.length === 0) return null;
+  return (
+    <div className="flex items-start gap-2 text-[12px] leading-[18px] text-tyba-amber">
+      <Warning size={14} className="mt-0.5 shrink-0" />
+      <span>
+        {t("tailnetPairRefusedExtra", { count: codes.length })}{" "}
+        <span className="font-mono text-[11px] text-tyba-text-faint">{codes.join(" · ")}</span>
+      </span>
+    </div>
+  );
+}
+
 /** A contagem da janela com o anel (quadro `.timer`). */
 function Timer({ deadline, window }: { deadline: number; window: number }) {
   const [now, setNow] = useState(() => Date.now());
@@ -172,36 +188,51 @@ export function TailnetPairDialog({
   const [host, setHost] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // Eventos que chegam antes de o `invoke` devolver o `attempt`.
+  // Eventos que chegam antes de o `invoke` devolver o `attempt` (o
+  // `waiting` da janela nova chega antes do id, inclusive na segunda).
   const early = useRef<TailnetPairingEvent[]>([]);
+  const opening = useRef(false);
   const live = useRef(state);
   live.current = state;
 
   useEffect(() => {
     const off = onTailnetPairing((event) => {
-      if (event.side !== side) return;
-      if (live.current.attempt === null) {
-        early.current.push(event);
-        return;
-      }
-      dispatch({ type: "event", event, now: Date.now() });
+      const route = routePairEvent(opening.current, live.current.attempt, event, side);
+      if (route === "buffer") early.current.push(event);
+      if (route === "apply") dispatch({ type: "event", event, now: Date.now() });
     });
     return () => void off.then((f) => f());
   }, [side]);
+
+  // Fechar a tela de qualquer jeito (desmontar) cancela a tentativa no core.
+  useEffect(
+    () => () => {
+      const s = live.current;
+      if (s.attempt !== null && s.step !== "paired" && s.step !== "failed") {
+        void tailnetPairCancel(s.attempt).catch(() => {});
+      }
+    },
+    [],
+  );
 
   const begin = async () => {
     setError(null);
     setBusy(true);
     early.current = [];
+    opening.current = true;
     try {
       const attempt = side === "respond" ? await tailnetPairOpen() : await tailnetPairDial(host.trim());
       dispatch({ type: "begin", attempt });
+      // O ref já vale a tentativa nova antes do próximo render.
+      live.current = { ...PAIR_START, attempt, step: "waiting" };
+      opening.current = false;
       for (const event of early.current.splice(0)) {
         if (event.attempt === attempt) dispatch({ type: "event", event, now: Date.now() });
       }
     } catch (err) {
       setError(failureReason(err) ?? translateError(err, t));
     } finally {
+      opening.current = false;
       setBusy(false);
     }
   };
@@ -228,11 +259,11 @@ export function TailnetPairDialog({
   // Quem serve abre outra janela direto (f1–f5); quem pede volta ao nome.
   const restart = () => {
     setError(null);
+    dispatch({ type: "reset" });
     if (side === "respond") {
       void begin();
       return;
     }
-    dispatch({ type: "reset" });
   };
 
   const peerName = state.peerName ?? (side === "initiate" ? host.trim() : t("tailnetPairPeerFallback"));
@@ -325,6 +356,7 @@ export function TailnetPairDialog({
             <p className="m-0 text-[12px]">{t("tailnetPairConnectingNote")}</p>
           </>
         )}
+        <RefusedNote codes={state.refused} />
       </Shell>
     );
   }
@@ -351,7 +383,11 @@ export function TailnetPairDialog({
           </>
         }
       >
-        <Peer icon={side === "respond" ? Laptop : Desktop} name={peerName} sub={state.peerName ?? ""} />
+        <Peer
+          icon={side === "respond" ? Laptop : Desktop}
+          name={peerName}
+          sub={[state.peerLogin, state.peerName].filter(Boolean).join(" · ")}
+        />
         <div className="flex justify-center gap-[18px] pt-3.5 pb-2.5 font-mono text-[40px] leading-none font-bold tracking-[.14em] text-tyba-text">
           {a}
           <span>{b}</span>
@@ -364,8 +400,13 @@ export function TailnetPairDialog({
             {t("tailnetPairConfirmedWait", { peer: peerName })}
           </div>
         ) : (
-          <p className="m-0 text-center text-[12px]">{t("tailnetPairSasAsk", { peer: peerName })}</p>
+          <p className="m-0 text-center text-[12px]">
+            {state.peerConfirmed
+              ? t("tailnetPairPeerAlreadyConfirmed", { peer: peerName })
+              : t("tailnetPairSasAsk", { peer: peerName })}
+          </p>
         )}
+        <RefusedNote codes={state.refused} />
         {error && <span className="font-mono text-[11px] text-tyba-red">{error}</span>}
       </Shell>
     );
@@ -389,6 +430,7 @@ export function TailnetPairDialog({
         <p className="m-0">
           {side === "respond" ? t("tailnetPairedServeBody", { peer: name }) : t("tailnetPairedDialBody", { peer: name })}
         </p>
+        <RefusedNote codes={state.refused} />
       </Shell>
     );
   }

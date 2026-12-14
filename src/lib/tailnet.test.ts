@@ -12,6 +12,8 @@ import {
   pairFailure,
   pairReducer,
   pairingsBroken,
+  pairingsResettable,
+  routePairEvent,
   sasGroups,
   splitLoginUrl,
   switchOn,
@@ -25,6 +27,7 @@ const status = (over: Partial<TailnetStatus> = {}): TailnetStatus =>
     serving: "no",
     hostname: "tyba-k3x9",
     relogin: false,
+    pairingsError: null,
     ...over,
   }) as TailnetStatus;
 
@@ -166,6 +169,14 @@ describe("pareamento (T3)", () => {
       title: "tailnetPairRefusedOtherUser",
     });
     expect(pairFailure("handshake:closed", "initiate").title).toBe("tailnetPairNoWindowTitle");
+    // L: nome que não existe no tailnet não é "recusou".
+    expect(pairFailure("dial:dial_failed", "initiate").title).toBe("tailnetPairNotFoundTitle");
+    // G: quem disca recusou o outro pelo WhoIs: sem "a janela fechou".
+    expect(pairFailure("refused:other_user", "initiate")).toMatchObject({
+      title: "tailnetPairNotYoursOtherUser",
+      body: "tailnetPairNotYoursBody",
+    });
+    expect(pairFailure("refused:other_user", "respond").body).toBe("tailnetPairRefusedBody");
     expect(pairFailure("handshake:closed", "respond").title).toBe("tailnetPairFailedTitle");
   });
 });
@@ -178,5 +189,50 @@ describe("recusa do core", () => {
     expect(failureReason(JSON.stringify({ code: "tailnet.disabled", params: {} }))).toBe("disabled");
     expect(failureReason({ code: "other", params: { reason: "x" } })).toBeNull();
     expect(failureReason("texto solto")).toBeNull();
+  });
+});
+
+describe("gate do T7a", () => {
+  const ev = (phase: object, attempt = 7) =>
+    ({ type: "event", now: 1_000, event: { attempt, side: "respond", ...phase } }) as const;
+
+  test("J: a recusa a mais segue visível em espera, código e pareado", () => {
+    let s = pairReducer(PAIR_START, { type: "begin", attempt: 7 });
+    s = pairReducer(s, ev({ phase: "refused", code: "window_closed" }) as never);
+    s = pairReducer(s, ev({ phase: "sas", code: "482913", peerName: "tyba-p2w7", peerLogin: "alex@example.com" }) as never);
+    expect(s.refused).toEqual(["window_closed"]);
+    s = pairReducer(s, ev({ phase: "refused", code: "refused:other_user" }) as never);
+    s = pairReducer(s, ev({ phase: "paired", device: device() }) as never);
+    expect(s.step).toBe("paired");
+    expect(s.refused).toEqual(["window_closed", "refused:other_user"]);
+  });
+
+  test("K: o evento que chega antes do id é guardado, também na segunda janela", () => {
+    const e = { attempt: 9, side: "respond", phase: "waiting", expiresInMs: 120_000 } as const;
+    // Segunda janela: ainda há o id velho (7), mas o `invoke` não voltou.
+    expect(routePairEvent(true, 7, e, "respond")).toBe("buffer");
+    expect(routePairEvent(false, null, e, "respond")).toBe("buffer");
+    expect(routePairEvent(false, 9, e, "respond")).toBe("apply");
+    expect(routePairEvent(false, 9, e, "initiate")).toBe("drop");
+    // E o `waiting` guardado, aplicado depois do `begin`, liga a contagem.
+    let s = pairReducer(PAIR_START, { type: "begin", attempt: 9 });
+    s = pairReducer(s, { type: "event", event: e, now: 0 });
+    expect(s.deadline).toBe(120_000);
+  });
+
+  test("H e I: conta do par e o outro lado já confirmou", () => {
+    let s = pairReducer(PAIR_START, { type: "begin", attempt: 7 });
+    s = pairReducer(s, ev({ phase: "sas", code: "482913", peerName: "tyba-p2w7", peerLogin: "alex@example.com" }) as never);
+    expect(s.peerLogin).toBe("alex@example.com");
+    expect(s.peerConfirmed).toBe(false);
+    s = pairReducer(s, ev({ phase: "peerConfirmed" }) as never);
+    expect(s.peerConfirmed).toBe(true);
+  });
+
+  test("E: só erro de conteúdo recomeça a lista", () => {
+    expect(pairingsResettable("pairings_corrupt")).toBe(true);
+    expect(pairingsResettable("pairings_version")).toBe(true);
+    expect(pairingsResettable("pairings_file")).toBe(false);
+    expect(pairingsBroken("pairings_file")).toBe(true);
   });
 });

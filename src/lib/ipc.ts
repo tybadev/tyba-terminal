@@ -1604,6 +1604,8 @@ export type TailnetStatus = TailnetServing & {
   hostname: string | null;
   /** Em `needsLogin`: já esteve no tailnet com este nó ("login expirado"). */
   relogin: boolean;
+  /** A lista de aparelhos não abriu (`pairings_*`): T2c com o código. */
+  pairingsError: string | null;
 };
 /** Espelho de `tailnet::service::DeviceView`. */
 export interface TailnetDevice {
@@ -1629,7 +1631,9 @@ export interface TailnetHere {
 /** Espelho de `tailnet::service::PairingEvent`. Uma tentativa por vez. */
 export type TailnetPairingEvent = { attempt: number; side: "respond" | "initiate" } & (
   | { phase: "waiting"; expiresInMs: number }
-  | { phase: "sas"; code: string; peerName: string | null }
+  | { phase: "sas"; code: string; peerName: string | null; peerLogin: string | null }
+  /** O outro lado já confirmou; este ainda não. */
+  | { phase: "peerConfirmed" }
   | { phase: "paired"; device: TailnetDevice }
   | { phase: "failed"; code: string }
   /** Uma conexão a mais na mesma janela foi recusada; a tentativa segue. */

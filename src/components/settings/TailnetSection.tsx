@@ -54,6 +54,7 @@ import {
   failureReason,
   nodeFailureKey,
   pairingsBroken,
+  pairingsResettable,
   splitLoginUrl,
   switchOn,
   tailnetCard,
@@ -276,7 +277,10 @@ export function TailnetSection() {
   const connected = connectedDevices(devices);
   const me = status.node.state === "running" ? status.node.me : null;
   const days = daysUntil(me?.keyExpiry ?? null);
-  const broken = pairingsBroken(listError);
+  // O erro vem do core como estado (também no boot com o nó parado) ou da
+  // leitura da lista.
+  const listCode = status.pairingsError ?? listError;
+  const broken = pairingsBroken(listCode);
 
   const statusChip = (() => {
     switch (card.kind) {
@@ -483,14 +487,19 @@ export function TailnetSection() {
           title={t("tailnetDevices")}
           note={
             broken ? undefined : (
-              <SettingButton
-                icon={<Plus size={14} />}
-                disabled={devices.length >= MAX_DEVICES}
+              // Botão desligado não recebe o ponteiro: a dica fica no span.
+              <span
+                className="inline-flex"
                 title={devices.length >= MAX_DEVICES ? t("tailnetDevicesFull") : undefined}
-                onClick={() => setDialog("pair")}
               >
-                {t("tailnetPairDevice")}
-              </SettingButton>
+                <SettingButton
+                  icon={<Plus size={14} />}
+                  disabled={devices.length >= MAX_DEVICES}
+                  onClick={() => setDialog("pair")}
+                >
+                  {t("tailnetPairDevice")}
+                </SettingButton>
+              </span>
             )
           }
         >
@@ -503,8 +512,9 @@ export function TailnetSection() {
                 acts={
                   <div className="grid gap-2.5">
                     <span className="font-mono text-[11px] text-tyba-text-faint">
-                      {listError} · tailnet/pairing/devices.json
+                      {listCode} · tailnet/pairing/devices.json
                     </span>
+                    {pairingsResettable(listCode) ? (
                     <div className="flex flex-wrap items-center gap-2">
                       <SettingButton
                         tone="danger"
@@ -518,10 +528,13 @@ export function TailnetSection() {
                         {t("tailnetListResetNote")}
                       </span>
                     </div>
+                    ) : (
+                      <span className="text-[12px] text-tyba-text-faint">{t("tailnetListFileNote")}</span>
+                    )}
                   </div>
                 }
               >
-                {t("tailnetListBrokenBody")}
+                {t(pairingsResettable(listCode) ? "tailnetListBrokenBody" : "tailnetListFileBody")}
               </ErrLine>
             </div>
           ) : (

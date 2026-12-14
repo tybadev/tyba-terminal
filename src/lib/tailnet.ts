@@ -73,8 +73,16 @@ export function connectedDevices(devices: TailnetDevice[]): number {
 export const MAX_DEVICES = 64;
 
 /** O erro do core que diz que a lista de aparelhos não abre (T2c). */
-export function pairingsBroken(reason: string | null): boolean {
+export function pairingsBroken(reason: string | null | undefined): boolean {
   return !!reason && reason.startsWith("pairings_") && reason !== "pairings_full";
+}
+
+/**
+ * Se "Recomeçar lista" vale: só para erro de conteúdo (o core recusa o
+ * resto; `pairings_file` pode ser I/O passageiro).
+ */
+export function pairingsResettable(reason: string | null | undefined): boolean {
+  return reason === "pairings_corrupt" || reason === "pairings_version";
 }
 
 /** O texto do motivo de um nó que não subiu (T1e): chave i18n conhecida ou genérica. */
@@ -112,8 +120,12 @@ export interface PairState {
   window: number | null;
   sas: string | null;
   peerName: string | null;
+  /** A conta do par, do WhoIs ("nome · conta", T3c). */
+  peerLogin: string | null;
   /** Este lado já confirmou e espera o outro (T3d). */
   confirmed: boolean;
+  /** O outro lado já confirmou (escolha 31). */
+  peerConfirmed: boolean;
   device: TailnetDevice | null;
   failure: string | null;
   /** Conexões a mais recusadas na mesma janela (T3 f5). */
@@ -127,7 +139,9 @@ export const PAIR_START: PairState = {
   window: null,
   sas: null,
   peerName: null,
+  peerLogin: null,
   confirmed: false,
+  peerConfirmed: false,
   device: null,
   failure: null,
   refused: [],
@@ -165,7 +179,17 @@ export function pairReducer(state: PairState, action: PairAction): PairState {
             window: e.expiresInMs,
           };
         case "sas":
-          return { ...state, step: "sas", sas: e.code, peerName: e.peerName, confirmed: false };
+          return {
+            ...state,
+            step: "sas",
+            sas: e.code,
+            peerName: e.peerName,
+            peerLogin: e.peerLogin,
+            confirmed: false,
+            peerConfirmed: false,
+          };
+        case "peerConfirmed":
+          return { ...state, peerConfirmed: true };
         case "paired":
           return { ...state, step: "paired", device: e.device };
         case "failed":
@@ -176,6 +200,23 @@ export function pairReducer(state: PairState, action: PairAction): PairState {
     }
   }
   return state;
+}
+
+/**
+ * Para onde vai um evento de pareamento que chega: `buffer` enquanto o
+ * `invoke` que abre a tentativa não voltou (o `waiting` da nova chega antes
+ * do id, inclusive na segunda janela, quando ainda há um id velho);
+ * `apply` com uma tentativa de pé; `drop` de outro lado.
+ */
+export function routePairEvent(
+  opening: boolean,
+  attempt: number | null,
+  event: TailnetPairingEvent,
+  side: PairSide,
+): "buffer" | "apply" | "drop" {
+  if (event.side !== side) return "drop";
+  if (opening || attempt === null) return "buffer";
+  return "apply";
 }
 
 /** "482 913": os 6 dígitos em dois grupos de 3 (quadro T3c). */
@@ -232,6 +273,25 @@ export function pairFailure(code: string, side: PairSide): PairFailure {
   if (code === "window_closed") {
     return { tone: "red", icon: "xCircle", title: "tailnetPairWindowClosedTitle", body: "tailnetPairWindowClosedBody" };
   }
+  if (head === "dial") {
+    // Quem disca não achou o nome no tailnet (ou ele não atende).
+    return { tone: "red", icon: "xCircle", title: "tailnetPairNotFoundTitle", body: "tailnetPairNotFoundBody" };
+  }
+  if (head === "refused" && side === "initiate") {
+    // Quem disca recusou o outro pelo WhoIs dele: não há janela nisso.
+    const why = code.split(":")[1] ?? "";
+    const titles: Record<string, string> = {
+      other_user: "tailnetPairNotYoursOtherUser",
+      tagged: "tailnetPairNotYoursTagged",
+      shared: "tailnetPairNotYoursShared",
+    };
+    return {
+      tone: "red",
+      icon: "prohibit",
+      title: titles[why] ?? "tailnetPairNotYoursOther",
+      body: "tailnetPairNotYoursBody",
+    };
+  }
   if (head === "refused") {
     const why = code.split(":")[1] ?? "";
     const titles: Record<string, string> = {
@@ -246,7 +306,7 @@ export function pairFailure(code: string, side: PairSide): PairFailure {
       body: "tailnetPairRefusedBody",
     };
   }
-  if (side === "initiate" && (head === "handshake" || head === "channel" || head === "dial")) {
+  if (side === "initiate" && (head === "handshake" || head === "channel")) {
     // Quem disca não distingue "janela fechada lá" de rede: o portão fecha
     // sem um byte quando não há janela.
     return { tone: "red", icon: "xCircle", title: "tailnetPairNoWindowTitle", body: "tailnetPairNoWindowBody" };
